@@ -162,7 +162,7 @@ impl Component {
         best
     }
 
-    fn axis_shift(&self, plane: Plane<'_>, left: usize, width: usize, range: i32) -> Mv {
+    pub(super) fn axis_shift(&self, plane: Plane<'_>, left: usize, width: usize, range: i32) -> Mv {
         let margin = (range as usize)
             .min(width.saturating_sub(16) / 2)
             .min(self.height.saturating_sub(16) / 2);

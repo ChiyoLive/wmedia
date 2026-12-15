@@ -154,19 +154,26 @@ impl Writer<'_> {
         self.bin(24 + count, skip);
     }
 
-    // B_Bi_16x16 with one active picture in each list. Opposite vectors
-    // have opposite predictors and identical absolute neighbour contexts.
-    pub fn bi(&mut self, neighbours: [Option<Meta>; 2], delta: Mv) {
+    // B_L0, B_L1 and B_Bi with one active reference per list.
+    pub fn b_inter(&mut self, neighbours: [Option<Meta>; 2], delta: [Option<Mv>; 2]) {
         let count = neighbours.into_iter().flatten().filter(|m| !m.skip).count();
         self.bin(27 + count, true);
-        self.bin(30, true);
-        self.bin(31, false);
-        for _ in 0..3 {
-            self.bin(32, false);
+        if delta.iter().all(Option::is_some) {
+            self.bin(30, true);
+            self.bin(31, false);
+            for _ in 0..3 {
+                self.bin(32, false);
+            }
+        } else {
+            self.bin(30, false);
+            self.bin(32, delta[1].is_some());
         }
-        let [left, top] = neighbours.map(|n| n.unwrap_or_default().mvd[0]);
-        self.vector(delta, left, top);
-        self.vector(Mv(-delta.0, -delta.1), left, top);
+        for (list, d) in delta.into_iter().enumerate() {
+            if let Some(v) = d {
+                let [left, top] = neighbours.map(|n| n.unwrap_or_default().mvd[list]);
+                self.vector(v, left, top);
+            }
+        }
     }
 
     pub fn intra(&mut self, neighbours: [Option<Meta>; 2], p_slice: bool, pcm: bool) {

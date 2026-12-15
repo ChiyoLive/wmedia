@@ -122,7 +122,7 @@ struct Plan<'a> {
     qp: u8,
     p_slice: bool,
     inter: Option<Prediction<'a>>,
-    backward: Option<&'a Picture>,
+    b_prediction: Option<bipred::Blend<'a>>,
     neighbours: [Option<Meta>; 2],
     price: Option<u32>,
     delta: i8,
@@ -404,7 +404,7 @@ impl Component {
         x: usize,
         y: usize,
         q: &Quant,
-        reference: Option<(&Component, [Mv; 4], Option<&Component>)>,
+        reference: Option<ChromaRef<'_>>,
         mode: ChromaMode,
     ) -> Chroma {
         // Chroma DC reads only the outer edges of this 8×8 macroblock.
@@ -412,8 +412,8 @@ impl Component {
             if let Some((r, mv, back)) = reference {
                 let v = mv[dy / 4 * 2 + dx / 4];
                 let a = r.predict(x + dx, y + dy, v, true);
-                if let Some(other) = back {
-                    let b = other.predict(x + dx, y + dy, Mv(-v.0, -v.1), true);
+                if let Some((other, motion)) = back {
+                    let b = other.predict(x + dx, y + dy, motion, true);
                     return std::array::from_fn(|i| (a[i] + b[i] + 1) >> 1);
                 }
                 return a;
@@ -494,6 +494,8 @@ enum ChromaMode {
     Horizontal,
     Vertical,
 }
+
+type ChromaRef<'a> = (&'a Component, [Mv; 4], Option<(&'a Component, Mv)>);
 
 struct Chroma {
     dc: [i32; 4],
@@ -673,7 +675,7 @@ impl Picture {
                             previous_delta,
                             p_slice: reference.is_some(),
                             inter: pred,
-                            backward: None,
+                            b_prediction: None,
                             neighbours,
                             price: tools.mode_decision.then(|| decision::lambda(qp)),
                         },
@@ -792,7 +794,7 @@ impl Picture {
             qp,
             p_slice,
             inter,
-            backward,
+            b_prediction,
             neighbours,
             price,
             delta,
@@ -807,7 +809,7 @@ impl Picture {
         if let Some(p) = inter {
             self.meta[idx].mvd = p.mvd;
             if let Some(c) = &mut state {
-                if backward.is_none() {
+                if b_prediction.is_none() {
                     c.writer(w).inter(neighbours, p.shape, p.mvd);
                 }
             } else {
@@ -836,7 +838,7 @@ impl Picture {
             trial.load(&self.y, y, mx, my);
         }
         if let Some(p) = inter {
-            if backward.is_none() {
+            if b_prediction.is_none() {
                 trial.complete(&self.y, y, mx, my, p);
             }
             let mut mask = 0;
@@ -948,7 +950,13 @@ impl Picture {
                 mx / 2,
                 my / 2,
                 &self.chroma,
-                inter.map(|p| (&p.reference.uv[0], p.mv, backward.map(|b| &b.uv[0]))),
+                inter.map(|p| {
+                    (
+                        &p.reference.uv[0],
+                        p.mv,
+                        b_prediction.and_then(|b| b.chroma(0)),
+                    )
+                }),
                 chroma_mode,
             ),
             self.uv[1].chroma_blocks(
@@ -956,7 +964,13 @@ impl Picture {
                 mx / 2,
                 my / 2,
                 &self.chroma,
-                inter.map(|p| (&p.reference.uv[1], p.mv, backward.map(|b| &b.uv[1]))),
+                inter.map(|p| {
+                    (
+                        &p.reference.uv[1],
+                        p.mv,
+                        b_prediction.and_then(|b| b.chroma(1)),
+                    )
+                }),
                 chroma_mode,
             ),
         ];
@@ -970,7 +984,7 @@ impl Picture {
         } else if has_dc {
             pattern |= 16;
         }
-        if pattern == 0 && backward.is_none() && inter.is_some_and(|p| p.mv == [p.skip; 4]) {
+        if pattern == 0 && b_prediction.is_none() && inter.is_some_and(|p| p.mv == [p.skip; 4]) {
             self.y.clear_counts(mx, my, 16);
             for c in &mut self.uv {
                 c.clear_counts(mx / 2, my / 2, 8);
