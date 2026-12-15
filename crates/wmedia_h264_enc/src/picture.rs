@@ -3,6 +3,7 @@ mod cabac;
 mod decision;
 mod filter;
 mod motion;
+mod skip;
 use crate::quant::{Quant, scan};
 use crate::{CodingTools, Entropy};
 use motion::{Mv, Prediction, Shape};
@@ -409,6 +410,28 @@ impl Picture {
             } else {
                 qp
             };
+            let neighbours = [
+                (mx > 0).then(|| self.meta[idx - 1]),
+                (my > 0).then(|| self.meta[idx - cols]),
+            ];
+            if self.high
+                && tools.mode_decision
+                && let Some(r) = reference
+                && let Some(mv) = self.early_skip(r, [y, u, v], idx, qp)
+            {
+                if let Some(c) = &mut state {
+                    c.writer(w).skip(neighbours, true);
+                }
+                self.motion[idx] = Some([mv; 4]);
+                self.meta[idx] = Meta {
+                    qp: previous_qp,
+                    skip: true,
+                    ..Meta::default()
+                };
+                previous_delta = false;
+                run += 1;
+                continue;
+            }
             if qp != quantizer {
                 self.luma = Quant::new(qp);
                 self.chroma = Quant::new(Quant::chroma_qp(qp));
@@ -431,10 +454,6 @@ impl Picture {
             }
             self.motion[idx] = pred.map(|p| p.mv);
             self.meta[idx] = Meta::default();
-            let neighbours = [
-                (mx > 0).then(|| self.meta[idx - 1]),
-                (my > 0).then(|| self.meta[idx - cols]),
-            ];
             let exact = pred.is_some_and(|p| self.try_exact_skip(p, [y, u, v], mx, my));
             let mut skip = exact;
             // Discard both pending bits and adapted contexts on skip or I_PCM.

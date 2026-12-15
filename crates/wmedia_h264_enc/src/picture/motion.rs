@@ -180,7 +180,7 @@ impl Picture {
     }
 
     // H.264 §§8.4.1.1–3. Prediction for a whole 16×16 partition with one reference.
-    fn predictors(&self, index: usize) -> (Mv, Mv) {
+    pub(super) fn predictors(&self, index: usize) -> (Mv, Mv) {
         let cols = self.y.stride / 16;
         let left = !index.is_multiple_of(cols);
         let top = index >= cols;

@@ -282,7 +282,9 @@ impl Run {
             ],
         )?;
         self.verify(ours)?;
-        let filters = if self.vmaf {
+        let filters = if self.vmaf && self.high.is_some() {
+            "[0:v]split=3[d0][d1][d2];[1:v]split=3[r0][r1][r2];[d0][r0]psnr;[d1][r1]ssim;[d2][r2]libvmaf=n_threads=4"
+        } else if self.vmaf {
             "[0:v]split=3[d0][d1][d2];[1:v]split=3[r0][r1][r2];[d0][r0]psnr;[d1][r1]ssim;[d2][r2]libvmaf"
         } else {
             "[0:v]split[d0][d1];[1:v]split[r0][r1];[d0][r0]psnr;[d1][r1]ssim"

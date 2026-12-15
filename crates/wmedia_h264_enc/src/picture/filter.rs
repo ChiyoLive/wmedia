@@ -12,6 +12,11 @@ impl Picture {
                 let across = if vertical { 1 } else { cols };
                 let block_step = if vertical { 1 } else { self.y.stride / 4 };
                 for edge in (0..16).step_by(4) {
+                    // P_Skip has one vector and no residuals. Only external
+                    // boundaries can have nonzero filter strength.
+                    if edge != 0 && self.meta[idx].skip {
+                        break;
+                    }
                     if edge == 0 && (if vertical { x } else { y }) == 0 {
                         continue;
                     }
