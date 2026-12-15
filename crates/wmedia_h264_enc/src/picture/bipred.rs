@@ -21,6 +21,28 @@ impl<'a> Blend<'a> {
 
 type Motion = [Option<Mv>; 2];
 
+#[derive(Clone, Copy)]
+struct MotionCost {
+    predictor: [Mv; 2],
+    direct: Option<Motion>,
+    price: u32,
+}
+
+impl MotionCost {
+    // Approximate signalling in SAD units. Direct motion can become a
+    // skip once quantization has removed the residual. An explicit second
+    // list costs more even when both vector differences are zero.
+    fn direction(self, motion: Motion) -> u32 {
+        if self.direct == Some(motion) {
+            0
+        } else if motion.iter().all(Option::is_some) {
+            self.price * 22
+        } else {
+            self.price * 16
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Scratch {
     row: Vec<Motion>,
@@ -98,19 +120,24 @@ impl Picture {
             // With spatial direct prediction, a near-zero colocated vector
             // can zero some 8x8 partitions. Use only unambiguous whole blocks.
             let stable = colocated.is_none_or(|m| m.iter().all(|v| v.0.abs() > 1 || v.1.abs() > 1));
-            let direct =
-                [0, 1].map(|i| (active[i] || !active.contains(&true)).then_some(predictor[i]));
+            let direct = (stable || predictor == [Mv::default(); 2]).then(|| {
+                [0, 1].map(|i| (active[i] || !active.contains(&true)).then_some(predictor[i]))
+            });
+            let rates = MotionCost {
+                predictor,
+                direct,
+                price: price.min(12),
+            };
             trial.load(&self.y, planes[0], x, y);
             let (mut selected, cost) = trial.choose(
                 [past, future],
                 [x, y],
                 idx,
-                predictor,
                 hints[x / super::motion::STRIP],
-                price,
+                rates,
             );
-            // A strip cannot describe a turning object. When the average
-            // residual exceeds four luma levels, search list 0 and use the
+            // A strip cannot describe a turning object. When the score
+            // exceeds four units per luma sample, search list 0 and use the
             // anchor displacement to infer a corresponding list 1 candidate.
             if cost > 4 * 256 {
                 let mv = self
@@ -119,7 +146,7 @@ impl Picture {
                 let other = colocated.map_or(predictor[1], |v| mv.minus(v[0]));
                 let saved = trial.pred;
                 let (candidate, revised) =
-                    trial.choose([past, future], [x, y], idx, predictor, [mv, other], price);
+                    trial.choose([past, future], [x, y], idx, [mv, other], rates);
                 if revised < cost {
                     selected = candidate;
                 } else {
@@ -127,7 +154,7 @@ impl Picture {
                 }
             }
             self.motion[idx] = selected[0].map(|v| [v; 4]);
-            let can_skip = selected == direct && (stable || predictor == [Mv::default(); 2]);
+            let can_skip = direct == Some(selected);
             row[col] = selected;
             let delta = [0, 1].map(|i| selected[i].map(|v| v.minus(predictor[i])));
             let (reference, v, b_prediction) = match selected {
@@ -205,15 +232,19 @@ impl LumaTrial {
         refs: [&Picture; 2],
         [x, y]: [usize; 2],
         idx: usize,
-        predictor: [Mv; 2],
         hint: [Mv; 2],
-        price: u32,
+        rates: MotionCost,
     ) -> (Motion, u32) {
         let mut pred = [[[0u8; 16]; 16]; 2];
         let mut vectors = [Mv::default(); 2];
         let mut best = [u32::MAX; 2];
         let mut rate = [0; 2];
-        let price = price.min(12);
+        let MotionCost {
+            price,
+            predictor,
+            direct,
+        } = rates;
+        let mut scores = [0; 2];
         let seed = refs[1].motion[idx].map(|m| m[0]).unwrap_or_default();
         for l in 0..2 {
             let r = refs[l];
@@ -245,11 +276,20 @@ impl LumaTrial {
                     * 2
                     * ((2 * diff.0.unsigned_abs() + 1).ilog2()
                         + (2 * diff.1.unsigned_abs() + 1).ilog2());
-                let cost = sad(&self.src, &pixels) + bias;
+                // Retain a near-tied direct vector in the shortlist. Charge
+                // the full direction cost only once when comparing modes.
+                let score = sad(&self.src, &pixels) + bias;
+                let cost = score
+                    + if direct.is_some_and(|m| m[l] == Some(v)) {
+                        0
+                    } else {
+                        price * 6
+                    };
                 if cost < best[l] {
                     pred[l] = pixels;
                     vectors[l] = v;
                     best[l] = cost;
+                    scores[l] = score;
                     rate[l] = bias;
                 }
                 if best[l] <= price * 40 {
@@ -262,15 +302,16 @@ impl LumaTrial {
                 *v = (u16::from(pred[0][j][k]) + u16::from(pred[1][j][k])).div_ceil(2) as u8;
             }
         }
-        let uni = usize::from(best[1] < best[0]);
-        let bi = sad(&self.src, &self.pred) + rate[0] + rate[1];
-        if bi <= best[uni] {
-            (vectors.map(Some), bi)
+        let single = [[Some(vectors[0]), None], [None, Some(vectors[1])]];
+        let uni_cost = [0, 1].map(|i| scores[i] + rates.direction(single[i]));
+        let uni = usize::from(uni_cost[1] < uni_cost[0]);
+        let both = vectors.map(Some);
+        let bi = sad(&self.src, &self.pred) + rate[0] + rate[1] + rates.direction(both);
+        if bi <= uni_cost[uni] {
+            (both, bi)
         } else {
             self.pred = pred[uni];
-            let mut choice = [None; 2];
-            choice[uni] = Some(vectors[uni]);
-            (choice, best[uni])
+            (single[uni], uni_cost[uni])
         }
     }
 }
@@ -282,4 +323,48 @@ fn sad(a: &super::Luma16, b: &super::Luma16) -> u32 {
         }
     }
     lanes.iter().sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wmedia_core::Video;
+    use wmedia_dsp::h264::DspFns;
+
+    #[test]
+    fn prefer_direct_on_a_tie_but_keep_distinct_predictions() {
+        let size = Video {
+            width: 16.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
+        };
+        let mut past = Picture::new(size, DspFns::scalar());
+        let mut future = Picture::new(size, DspFns::scalar());
+        past.y.pixels.fill(32);
+        future.y.pixels.fill(32);
+        let predictor = [Mv::default(); 2];
+        let forward = [Some(Mv::default()), None];
+        let backward = [None, Some(Mv::default())];
+        let both = predictor.map(Some);
+        let check = |future: &Picture, value, direct, expected| {
+            let mut trial = LumaTrial {
+                src: [[value; 16]; 16],
+                ..Default::default()
+            };
+            let rates = MotionCost {
+                predictor,
+                direct,
+                price: 8,
+            };
+            let (selected, _) = trial.choose([&past, future], [0, 0], 0, predictor, rates);
+            assert_eq!(selected, expected);
+            assert_eq!(trial.pred, trial.src);
+        };
+        check(&future, 32, Some(backward), backward);
+        check(&future, 32, Some(both), both);
+        check(&future, 32, None, forward);
+        future.y.pixels.fill(128);
+        check(&future, 32, Some(both), forward);
+        check(&future, 128, Some(forward), backward);
+        check(&future, 80, Some(forward), both);
+    }
 }

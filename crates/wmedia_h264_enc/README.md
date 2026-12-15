@@ -32,7 +32,7 @@ Enable this experiment on a fresh or reset High session after selecting Live or 
 
 For display frames 0, 1, 2 the encoder can deliver I0, P2, B1. In frame ticks this gives PTS 0, 2, 1 and DTS −1, 0, 1. The first DTS may be negative even if no pair is ultimately selected. Consume packets in decode order and associate `reconstruction()` with the returned packet's PTS. Drain the queue on finish. Both modes keep their original input bounds.
 
-A B picture uses one reference in each direction. Each 16×16 block selects a forward, backward or averaged candidate. Spatial direct skip is used when its inferred motion matches and no coefficients remain. A disposable B picture skips deblocking and never becomes a reference. Outside fixed QP its initial quantizer is six steps coarser. Pairing requires motion on both sides and enough rate-control headroom. Cuts, flash detection, queued controls and the GOP boundary can shorten a group. No frame-level parallelism is implemented.
+A B picture uses one reference in each direction. Each 16×16 block selects a forward, backward or averaged candidate using luma error and estimated costs for vector differences and prediction direction. Spatial direct skip is used when its inferred motion matches and no coefficients remain. A disposable B picture skips deblocking and never becomes a reference. Outside fixed QP its initial quantizer is nine steps coarser. Pairing requires motion on both sides and enough rate-control headroom. Cuts, flash detection, queued controls and the GOP boundary can shorten a group. No frame-level parallelism is implemented.
 
 ## Immediate IDR/P encoding
 

@@ -140,7 +140,7 @@ impl Lookahead {
             let mut packet = encoder.encode(
                 &head.frame,
                 Slice::Bidirectional(encoder.next_reference),
-                6,
+                9,
                 encoder.position - 1,
             )?;
             packet.timing.dts = head.dts;
