@@ -63,6 +63,8 @@ Enable `subpixel` to refine the integer winner at half- and quarter-sample offse
 
 Enable `mode_decision` for rate-weighted SATD comparisons between 16×16, 16×8, 8×16 and 8×8 P partitions. The encoder tries Intra4×4 on expensive P macroblocks and estimates the cost of dropping weak inter luma residuals. P_Skip still requires its inferred vector and zero coded residual. This is a single-reference approximation with a shared candidate set. It can trade quality for bitrate at the same QP.
 
+On High, the motion search probes spatial and temporal neighbours when the initial match is poor. A partition can reuse a neighbour or a strip translation even when the whole block preferred another vector. This changes encoder decisions only. The decoder still infers the same motion predictor from the coded neighbours. See the [P-picture comparison](../wmedia_bench/results/anchor_review.md).
+
 Enable `variance_aq` to adjust QP by at most three steps per macroblock. The activity is the integer log₂ of one plus visible luma variance. Weight the frame mean by activity to keep flat backgrounds from dominating screen content. Low-activity areas receive lower QPs. The offsets taper to zero at base QP 51. A skipped or zero-pattern block inherits the running QP. The slice QP remains available via `last_qp()`.
 
 ```rust

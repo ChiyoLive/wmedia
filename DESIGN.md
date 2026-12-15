@@ -184,6 +184,8 @@ Presets must respect mode latency guarantees. Buffered modes declare queue bound
 
 The [M1 B-picture comparison](crates/wmedia_bench/results/b_review.md) keeps the original x264 references and reports the optional path separately. Each 16×16 block compares list 0, list 1 and their average. Motion cost includes the vector differences and the prediction direction, with a preference for spatial direct motion when errors are close. The first B trial allocates a third picture per slice. Subsequent groups reuse that storage. On 1080p game recording the SSIM gap narrowed while VMAF regressed, so IDR/P remains the default.
 
+[High P-picture search](crates/wmedia_bench/results/anchor_review.md) uses neighbouring motion from the current picture and the previous reference to initialize the search. A partition can reuse a candidate that lost on the whole block. This preserves the syntax predictor and queue bounds. Keep the B comparison separate from the default acceptance results.
+
 A reordered session requires strictly increasing input PTS after rescaling. The first DTS is one nominal frame before the first PTS. Subsequent decode slots use the preceding input timestamps, including capture gaps. Output packets arrive in decode order. MP4, fMP4 and FLV carry nonnegative presentation offsets, with audio measured from the same decode epoch. A consumer joins on an IDR and discards earlier audio by presentation time.
 
 ## 5. Performance architecture

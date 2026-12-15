@@ -95,4 +95,4 @@ See the [macroblock and 8×8 update](batch_review.md) for the latest six-clip re
 
 ## P2.6 per-mode comparisons
 
-See the [fixed references and reproduction commands](tracks_protocol.md) and the [Apple Silicon review](tracks_review.md) for ZeroLatency, Live and Recording.
+See the [fixed references and reproduction commands](tracks_protocol.md) and the [Apple Silicon review](tracks_review.md) for ZeroLatency, Live and Recording. Follow-ups cover [adaptive B pictures](b_review.md) and [P-picture motion search](anchor_review.md).

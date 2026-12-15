@@ -1,6 +1,6 @@
 # wmedia_bench
 
-See the [P2.6 protocol](results/tracks_protocol.md) for ZeroLatency, Live and Recording comparisons. The [adaptive B-picture review](results/b_review.md) includes commands for the optional `aq-b` configuration.
+See the [P2.6 protocol](results/tracks_protocol.md) for ZeroLatency, Live and Recording comparisons. The [adaptive B-picture review](results/b_review.md) includes commands for the optional `aq-b` configuration. The [P-picture search review](results/anchor_review.md) compares the new High motion candidates with both earlier paths.
 
 Private codec comparison harness. Requires external `x264` and `ffmpeg` executables on PATH. VMAF is optional and detected from FFmpeg's filter list. No reference codec is linked into the Rust libraries.
 
