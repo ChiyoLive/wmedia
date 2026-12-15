@@ -68,12 +68,16 @@ pub enum Sampling {
 pub struct DspFns {
     luma: fn(Window<'_>) -> Block,
     chroma: fn(Window<'_>) -> Block,
+    predict_mb: fn(Window<'_>, &mut Luma16),
+    cost_mb: fn(&Luma16, &Luma16) -> [u32; 4],
     fractional_sad: fn(Plane8<'_>, Window<'_>, Sampling, u32) -> u32,
 }
 
 static SCALAR: DspFns = DspFns {
     luma: luma_block,
     chroma: chroma_block,
+    predict_mb,
+    cost_mb,
     fractional_sad,
 };
 
@@ -267,4 +271,100 @@ fn score<const EDGE: bool>(src: Plane8<'_>, r: Window<'_>, sampling: Sampling, l
         }
     }
     sad
+}
+
+/// One raster-order macroblock of 8-bit luma.
+pub type Luma16 = [[u8; 16]; 16];
+
+impl DspFns {
+    /// Predict a complete macroblock in raster order at an absolute quarter-pixel
+    /// position. An invalid integer footprint leaves the destination unchanged.
+    #[inline]
+    pub fn luma_16x16(
+        &self,
+        reference: Plane8<'_>,
+        position: [usize; 2],
+        dst: &mut Luma16,
+    ) -> Option<()> {
+        let r = reference.window(position, 2, 16, 16)?;
+        if r.integer() {
+            for (y, line) in dst.iter_mut().enumerate() {
+                line.copy_from_slice(&r.plane.data[r.offset(0, y)..][..16]);
+            }
+        } else {
+            (self.predict_mb)(r, dst);
+        }
+        Some(())
+    }
+
+    /// Sum normalized 4×4 SATDs within each 8×8 quadrant in raster order.
+    #[inline]
+    pub fn satd_16x16(&self, source: &Luma16, prediction: &Luma16) -> [u32; 4] {
+        (self.cost_mb)(source, prediction)
+    }
+}
+
+fn predict_mb(r: Window<'_>, dst: &mut Luma16) {
+    for (y, line) in dst.iter_mut().enumerate() {
+        for (x, pixel) in line.iter_mut().enumerate() {
+            *pixel = r.luma::<true>(x, y) as u8;
+        }
+    }
+}
+
+fn cost_mb(a: &Luma16, b: &Luma16) -> [u32; 4] {
+    let mut costs = [0; 4];
+    for y in (0..16).step_by(4) {
+        for x in (0..16).step_by(4) {
+            costs[y / 8 * 2 + x / 8] += super::satd(std::array::from_fn(|k| {
+                let (i, j) = (y + k / 4, x + k % 4);
+                i32::from(a[i][j]) - i32::from(b[i][j])
+            }));
+        }
+    }
+    costs
+}
+
+#[test]
+fn macroblocks_match_individual_predictions_and_costs() {
+    let stride = 37;
+    let mut seed = 7u32;
+    let bytes: Vec<_> = (0..stride * 31 + 32)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let view = Plane8::new(
+        Plane {
+            data: &bytes,
+            stride,
+        },
+        32,
+        32,
+    )
+    .unwrap();
+    let src = std::array::from_fn(|y| std::array::from_fn(|x| bytes[16 * y + x]));
+    for dsp in [DspFns::scalar(), DspFns::detect()] {
+        let mut dst = [[77; 16]; 16];
+        assert_eq!(dsp.luma_16x16(view, [68, 0], &mut dst), None);
+        assert_eq!(dst, [[77; 16]; 16]);
+        for (x, y) in [(0, 0), (1, 8), (2, 2), (13, 13), (14, 2), (16, 16), (7, 9)] {
+            for phase in 0..16 {
+                let (a, b) = (4 * x + phase % 4, 4 * y + phase / 4);
+                dsp.luma_16x16(view, [a, b], &mut dst).unwrap();
+                for i in 0..16 {
+                    let (col, row) = (i % 4 * 4, i / 4 * 4);
+                    let block = DspFns::scalar()
+                        .luma_4x4(view, [a + 4 * col, b + 4 * row])
+                        .unwrap();
+                    for k in 0..16 {
+                        assert_eq!(i32::from(dst[row + k / 4][col + k % 4]), block[k]);
+                    }
+                }
+                assert_eq!(dsp.satd_16x16(&src, &dst), cost_mb(&src, &dst));
+            }
+        }
+        assert_eq!(dsp.satd_16x16(&[[0; 16]; 16], &[[255; 16]; 16]), [8160; 4]);
+    }
 }

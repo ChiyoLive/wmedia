@@ -6,6 +6,8 @@ use std::arch::aarch64::*;
 pub(super) static TABLE: DspFns = DspFns {
     luma: predict,
     chroma,
+    predict_mb,
+    cost_mb,
     fractional_sad: sad,
 };
 
@@ -184,4 +186,105 @@ fn score(src: Plane8<'_>, r: Window<'_>, sampling: Sampling, limit: u32) -> u32 
         }
     }
     sum
+}
+
+fn predict_mb(r: Window<'_>, dst: &mut super::Luma16) {
+    if !r.interior(16, 16) || !std::arch::is_aarch64_feature_detected!("neon") {
+        return super::predict_mb(r, dst);
+    }
+    // SAFETY: the runtime check enables NEON. The entire 21×21 footprint fits.
+    unsafe { predict_rows(r, dst) }
+}
+
+#[target_feature(enable = "neon")]
+fn predict_rows(r: Window<'_>, dst: &mut super::Luma16) {
+    for x in [0, 8] {
+        // A diagonal predictor needs six intermediate rows per output.
+        // Filter each row just once for all 16 outputs in this strip.
+        let mut horizontal = [vdupq_n_s16(0); 21];
+        let mid = r.dx != 0 && r.dy != 0 && (r.dx == 2 || r.dy == 2);
+        if mid {
+            for (y, h) in horizontal.iter_mut().enumerate() {
+                let start = (r.row + y - 2) * r.plane.stride + (r.col + x - 2);
+                let line = &r.plane.data[start..][..13];
+                *h = six(std::array::from_fn(|i| load::<8>(&line[i..])));
+            }
+        }
+        for (y, line) in dst.iter_mut().enumerate() {
+            let v = if mid {
+                let d = diagonal(*horizontal[y..].first_chunk().unwrap());
+                if r.dy != 2 {
+                    vrhadd_u8(
+                        d,
+                        vqrshrun_n_s16::<5>(horizontal[y + 2 + usize::from(r.dy == 3)]),
+                    )
+                } else if r.dx != 2 {
+                    let col = r.col + x + usize::from(r.dx == 3);
+                    let values = std::array::from_fn(|i| {
+                        load::<8>(&r.plane.data[(r.row + y + i - 2) * r.plane.stride + col..])
+                    });
+                    vrhadd_u8(d, vqrshrun_n_s16::<5>(six(values)))
+                } else {
+                    d
+                }
+            } else {
+                row::<8>(r, x, y)
+            };
+            line[x..x + 8]
+                .copy_from_slice(&vget_lane_u64::<0>(vreinterpret_u64_u8(v)).to_le_bytes());
+        }
+    }
+}
+
+fn cost_mb(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
+    if !std::arch::is_aarch64_feature_detected!("neon") {
+        return super::cost_mb(a, b);
+    }
+    // SAFETY: NEON checked here. All loads use checked array slices.
+    unsafe { satd_mb(a, b) }
+}
+
+#[target_feature(enable = "neon")]
+fn satd_mb(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
+    let butterfly = |[a, b, c, d]: [int16x8_t; 4]| {
+        let s = vaddq_s16(a, b);
+        let t = vaddq_s16(c, d);
+        let u = vsubq_s16(a, b);
+        let v = vsubq_s16(c, d);
+        [
+            vaddq_s16(s, t),
+            vaddq_s16(u, v),
+            vsubq_s16(s, t),
+            vsubq_s16(u, v),
+        ]
+    };
+    std::array::from_fn(|q| {
+        let x = q % 2 * 8;
+        let mut total = vdupq_n_u16(0);
+        for y in [q / 2 * 8, q / 2 * 8 + 4] {
+            let [a, b, c, d] = butterfly(std::array::from_fn(|i| {
+                vreinterpretq_s16_u16(vsubl_u8(
+                    load::<8>(&a[y + i][x..]),
+                    load::<8>(&b[y + i][x..]),
+                ))
+            }));
+            // Transpose two 4×4 blocks in parallel before the second pass.
+            let pair = |v| vreinterpretq_s32_s16(v);
+            let lo = pair(vtrn1q_s16(a, b));
+            let hi = pair(vtrn2q_s16(a, b));
+            let lo2 = pair(vtrn1q_s16(c, d));
+            let hi2 = pair(vtrn2q_s16(c, d));
+            for v in butterfly([
+                vreinterpretq_s16_s32(vtrn1q_s32(lo, lo2)),
+                vreinterpretq_s16_s32(vtrn1q_s32(hi, hi2)),
+                vreinterpretq_s16_s32(vtrn2q_s32(lo, lo2)),
+                vreinterpretq_s16_s32(vtrn2q_s32(hi, hi2)),
+            ]) {
+                // 8 magnitudes per lane, each at most 16*255.
+                total = vaddq_u16(total, vreinterpretq_u16_s16(vabsq_s16(v)));
+            }
+        }
+        // All coefficients of a 4×4 Hadamard have the same parity.
+        vaddlvq_u16(total) / 2
+    })
 }

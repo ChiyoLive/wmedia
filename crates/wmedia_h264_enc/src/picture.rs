@@ -8,7 +8,7 @@ use crate::quant::{Quant, scan};
 use crate::{CodingTools, Entropy};
 use motion::{Mv, Prediction, Shape};
 use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
-use wmedia_dsp::h264::{Block, DspFns, forward};
+use wmedia_dsp::h264::{Block, DspFns, Luma16, forward};
 use wmedia_h264::{Error, bits::BitWriter, cavlc};
 
 // H.264 visits the four 8×8 groups in raster order, then four blocks in each.
@@ -51,9 +51,18 @@ struct Meta {
 // One per slice. Reuse only inside the macroblock that filled it.
 #[derive(Default)]
 struct LumaTrial {
-    src: [Block; 16],
-    pred: [Block; 16],
+    src: Luma16,
+    pred: Luma16,
     mv: Option<Mv>,
+}
+
+#[inline]
+fn tile_block(tile: &Luma16, x: usize, y: usize) -> Block {
+    let mut out = [0; 16];
+    for (k, row) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *row = tile[y + k][x..].first_chunk::<4>().unwrap().map(i32::from);
+    }
+    out
 }
 
 struct Plan<'a> {
@@ -688,12 +697,12 @@ impl Picture {
         for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
             let (x, y0) = (mx + dx, my + dy);
             let src = if trial.mv.is_some() {
-                trial.src[i]
+                tile_block(&trial.src, dx, dy)
             } else {
                 self.y.load(y, x, y0)
             };
             let pred = match inter {
-                Some(p) if Some(p.mv[i / 4]) == trial.mv => trial.pred[i],
+                Some(p) if Some(p.mv[i / 4]) == trial.mv => tile_block(&trial.pred, dx, dy),
                 Some(p) => p.reference.y.predict(x, y0, p.mv[i / 4], false),
                 None => {
                     let (block, mode) = self.y.luma_prediction(

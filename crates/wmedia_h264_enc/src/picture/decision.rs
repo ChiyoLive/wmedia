@@ -4,7 +4,7 @@ use super::{
     motion::{Mv, Prediction, Shape},
 };
 use wmedia_core::Plane;
-use wmedia_dsp::h264::{Block, satd};
+use wmedia_dsp::h264::{Block, Luma16, satd};
 
 fn bits(mv: Mv) -> u32 {
     [mv.0, mv.1]
@@ -74,25 +74,28 @@ impl Picture {
         let (x, y) = (idx % cols * 16, idx / cols * 16);
         let price = lambda(qp).max(1);
         trial.mv = Some(p.mv[0]);
-        for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
-            trial.src[i] = self.y.load(plane, x + dx, y + dy);
+        for (j, line) in trial.src.iter_mut().enumerate() {
+            let offset = (y + j).min(self.y.height - 1) * plane.stride + x;
+            let w = (self.y.width - x).min(16);
+            let row = &plane.data[offset..][..w];
+            line[..w].copy_from_slice(row);
+            line[w..].fill(row[w - 1]);
         }
         let src = &trial.src;
         let reference = &p.reference.y;
-        let score = |v: Mv, mut save: Option<&mut [Block; 16]>| {
-            let mut costs = [0u32; 4];
-            for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
-                let pred = reference.predict(x + dx, y + dy, v, false);
-                if let Some(blocks) = &mut save {
-                    blocks[i] = pred;
-                }
-                costs[i / 4] += satd(std::array::from_fn(|k| src[i][k] - pred[k]));
-            }
-            costs
+        let coded = reference.coded();
+        let score = |v: Mv, dst: &mut Luma16| {
+            let pos = [(x as i32 * 4 + v.0) as usize, (y as i32 * 4 + v.1) as usize];
+            reference
+                .dsp
+                .luma_16x16(coded, pos, dst)
+                .expect("bounded motion candidate");
+            reference.dsp.satd_16x16(src, dst)
         };
+        let mut scratch = [[0; 16]; 16];
         let mut candidates = [(Mv::default(), [0; 4]); 7];
         let mut count = 1;
-        candidates[0] = (p.mv[0], score(p.mv[0], Some(&mut trial.pred)));
+        candidates[0] = (p.mv[0], score(p.mv[0], &mut trial.pred));
         let distortion = candidates[0].1.iter().sum::<u32>();
         if distortion == 0 && p.mv[0] == p.skip {
             return Some(p);
@@ -104,7 +107,7 @@ impl Picture {
         };
         let mut add = |v| {
             if valid(v) && !candidates[..count].iter().any(|(m, _)| *m == v) {
-                candidates[count] = (v, score(v, None));
+                candidates[count] = (v, score(v, &mut scratch));
                 count += 1;
             }
         };
@@ -233,13 +236,13 @@ impl Component {
         best
     }
 
-    fn intra_cost(&self, src: &[Block; 16], [x, y]: [usize; 2], price: u32, limit: u32) -> u32 {
+    fn intra_cost(&self, src: &Luma16, [x, y]: [usize; 2], price: u32, limit: u32) -> u32 {
         let mut total = price * 32;
-        for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
-            let idx = |a: usize, b: usize| (b / 8 * 2 + a / 8) * 4 + (b % 8 / 4) * 2 + a % 8 / 4;
+        for (dx, dy) in LUMA {
+            let block = super::tile_block(src, dx, dy);
             let left: [i32; 4] = std::array::from_fn(|k| {
                 if dx > 0 {
-                    src[idx(dx - 4, dy)][4 * k + 3]
+                    src[dy + k][dx - 1].into()
                 } else if x > 0 {
                     self.pixels[(y + dy + k) * self.stride + x - 1].into()
                 } else {
@@ -248,7 +251,7 @@ impl Component {
             });
             let top: [i32; 4] = std::array::from_fn(|k| {
                 if dy > 0 {
-                    src[idx(dx, dy - 4)][12 + k]
+                    src[dy - 1][dx + k].into()
                 } else if y > 0 {
                     self.pixels[(y - 1) * self.stride + x + dx + k].into()
                 } else {
@@ -259,12 +262,12 @@ impl Component {
                 (x + dx > 0).then(|| left.iter().sum()),
                 (y + dy > 0).then(|| top.iter().sum()),
             );
-            let mut cost = satd(src[i].map(|v| v - dc));
+            let mut cost = satd(block.map(|v| v - dc));
             if x + dx > 0 {
-                cost = cost.min(satd(std::array::from_fn(|k| src[i][k] - left[k / 4])));
+                cost = cost.min(satd(std::array::from_fn(|k| block[k] - left[k / 4])));
             }
             if y + dy > 0 {
-                cost = cost.min(satd(std::array::from_fn(|k| src[i][k] - top[k % 4])));
+                cost = cost.min(satd(std::array::from_fn(|k| block[k] - top[k % 4])));
             }
             total += cost;
             if total >= limit {

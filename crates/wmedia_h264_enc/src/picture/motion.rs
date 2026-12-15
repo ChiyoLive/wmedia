@@ -464,7 +464,7 @@ impl Component {
     // Motion compensation addresses the complete coded reference, including
     // reconstructed crop padding. Visible input and output views stay separate.
     #[inline]
-    fn coded(&self) -> Plane8<'_> {
+    pub(super) fn coded(&self) -> Plane8<'_> {
         Plane8::new(
             Plane {
                 data: &self.pixels,

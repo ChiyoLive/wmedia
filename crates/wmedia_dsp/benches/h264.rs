@@ -76,6 +76,22 @@ mod native {
                         .unwrap()
                 })
             });
+            let src = std::array::from_fn(|y| std::array::from_fn(|x| bytes[y * 32 + x]));
+            let mut dst = [[0; 16]; 16];
+            group.bench_function("mb_diagonal", |b| {
+                b.iter(|| {
+                    black_box(table)
+                        .luma_16x16(
+                            black_box(reference),
+                            black_box([34, 34]),
+                            black_box(&mut dst),
+                        )
+                        .unwrap()
+                })
+            });
+            group.bench_function("mb_satd", |b| {
+                b.iter(|| black_box(table).satd_16x16(black_box(&src), black_box(&dst)))
+            });
             group.finish();
         }
     }
