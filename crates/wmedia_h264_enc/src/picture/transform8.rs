@@ -23,6 +23,9 @@ struct Factors {
     scale: [i32; 64],
 }
 
+// Squared row norms of the unrounded inverse basis, multiplied by 32.
+const NORM: [i64; 4] = [256, 289, 160, 289];
+
 const fn factors() -> [Factors; 6] {
     let mut table = [const {
         Factors {
@@ -30,8 +33,6 @@ const fn factors() -> [Factors; 6] {
             scale: [0; 64],
         }
     }; 6];
-    // Squared row norms of the unrounded inverse basis, multiplied by 32.
-    let norm = [256i64, 289, 160, 289];
     let mut row = 0;
     while row < 6 {
         let mut i = 0;
@@ -39,7 +40,7 @@ const fn factors() -> [Factors; 6] {
             let (x, y) = (i % 4, i / 8 % 4);
             let class = [[0, 1, 2, 1], [1, 3, 4, 3], [2, 4, 5, 4], [1, 3, 4, 3]][y][x];
             let scale = SCALE[row][class];
-            let divisor = norm[x] * norm[y] * scale as i64;
+            let divisor = NORM[x] * NORM[y] * scale as i64;
             table[row].mul[i] = (((1i64 << 34) + divisor / 2) / divisor) as i32;
             table[row].scale[i] = scale;
             i += 1;
@@ -119,14 +120,82 @@ pub(super) fn encode(
     qp: u8,
     levels: &mut [[i32; 64]; 4],
     reduce_bias: bool,
+    pricing: Option<(&super::cabac::State, u8)>,
 ) -> u8 {
     let mut pattern = 0;
     for (q, scanned) in levels.iter_mut().enumerate() {
-        if encode_block(trial, qp, scanned, q, reduce_bias) {
+        if encode_block(trial, qp, scanned, q, reduce_bias, pricing) {
             pattern |= 1 << q;
         }
     }
     pattern
+}
+
+// Two scan states: the prefix can continue or end on a nonzero.
+// Distortion is relative to all-zero, in Q8. The inverse basis norms
+// include both transform shifts. The full mode trial still encodes CABAC
+// and scores the clipped reconstruction after this shortlist.
+fn trellis(coeff: &[i32; 64], qp: u8, state: &super::cabac::State, weight: u8) -> [i32; 64] {
+    let f = &FACTORS[usize::from(qp % 6)];
+    let exp = qp / 6;
+    let lambda = super::rdo::price_q8(qp) as i64 * i64::from(weight);
+    let rate = |bits: i64| (lambda * bits + 2048) >> 12;
+    let mut raster = [0; 64];
+    // Quantize in raster order first. The inexpensive all-zero check
+    // avoids scanning smooth predictions, and sparse tails cost no bins.
+    let levels: [i32; 64] =
+        std::array::from_fn(|i| (coeff[i].abs() * f.mul[i] + (1 << (15 + exp))) >> (16 + exp));
+    if levels == [0; 64] {
+        return raster;
+    }
+    let tail = SCAN.iter().rposition(|&i| levels[i] != 0).unwrap();
+    let mut prefix = 0;
+    let mut best = 0;
+    let mut end = None;
+    for (pos, &i) in SCAN[..=tail].iter().enumerate() {
+        let v = coeff[i].abs();
+        let nearest = levels[i];
+        let [zero, more, last] = state.flags8(pos);
+        if nearest == 0 {
+            prefix += rate(zero);
+            continue;
+        }
+        let step = i64::from(f.scale[i]) << exp;
+        let square = NORM[i % 4] * NORM[(i / 8) % 4] * step * step;
+        let score = |n: i32| {
+            let x = i64::from(n);
+            ((x * x * square + (1 << 17)) >> 18) - 2 * x * i64::from(v) * step
+                + rate(state.magnitude8(n as u32))
+        };
+        let mut level = nearest;
+        let mut value = score(level);
+        if level > 1 {
+            let lower = score(level - 1);
+            if lower < value {
+                level -= 1;
+                value = lower;
+            }
+        }
+        let signed = level * coeff[i].signum();
+        if prefix + value + rate(last) < best {
+            best = prefix + value + rate(last);
+            end = Some((pos, signed));
+        }
+        if value + rate(more) < rate(zero) {
+            raster[i] = signed;
+            prefix += value + rate(more);
+        } else {
+            prefix += rate(zero);
+        }
+    }
+    let Some((pos, level)) = end else {
+        return [0; 64];
+    };
+    raster[SCAN[pos]] = level;
+    for &i in &SCAN[pos + 1..tail + 1] {
+        raster[i] = 0;
+    }
+    raster
 }
 
 fn encode_block(
@@ -135,6 +204,7 @@ fn encode_block(
     scanned: &mut [i32; 64],
     q: usize,
     reduce_bias: bool,
+    pricing: Option<(&super::cabac::State, u8)>,
 ) -> bool {
     let f = &FACTORS[usize::from(qp % 6)];
     let exp = qp / 6;
@@ -148,10 +218,14 @@ fn encode_block(
     let coeff = transform(src, forward);
     // Keep frequency scaling contiguous. Only gather scan-order
     // levels and run the inverse pass for nonempty quadrants.
-    let raster: [i32; 64] = std::array::from_fn(|i| {
-        let v = coeff[i];
-        v.signum() * ((v.abs() * f.mul[i] + bias) >> shift)
-    });
+    let raster: [i32; 64] = if let Some((state, weight)) = pricing {
+        trellis(&coeff, qp, state, weight)
+    } else {
+        std::array::from_fn(|i| {
+            let v = coeff[i];
+            v.signum() * ((v.abs() * f.mul[i] + bias) >> shift)
+        })
+    };
     if raster == [0; 64] {
         return false;
     }
@@ -298,7 +372,7 @@ impl super::Component {
             for start in [idx, idx + pitch] {
                 self.modes[start..start + 2].fill(m);
             }
-            if encode_block(trial, qp, block, q, false) {
+            if encode_block(trial, qp, block, q, false, None) {
                 pattern |= 1 << q;
             }
             for j in 0..8 {
@@ -320,7 +394,7 @@ fn flat_residual_has_only_dc_and_reconstructs_at_qp_zero() {
         };
         let mut levels = [[0; 64]; 4];
         assert_eq!(
-            encode(&mut trial, 0, &mut levels, false),
+            encode(&mut trial, 0, &mut levels, false, None),
             if value == 128 { 0 } else { 15 }
         );
         assert_eq!(trial.pred, trial.src);
@@ -341,7 +415,7 @@ fn residual_correlation_distinguishes_smooth_motion_from_fine_edges() {
     }
     assert!(correlated(&trial));
     let mut levels = [[0; 64]; 4];
-    assert_eq!(encode(&mut trial, 6, &mut levels, false), 15);
+    assert_eq!(encode(&mut trial, 6, &mut levels, false, None), 15);
     assert!(levels.iter().all(|b| b[1..].iter().any(|&v| v != 0)));
     for (src, pred) in trial.src.iter().flatten().zip(trial.pred.iter().flatten()) {
         assert!(src.abs_diff(*pred) <= 3);
@@ -363,4 +437,79 @@ fn smooth_intra_keeps_sharp_edges_on_the_small_basis() {
     trial.src = [[0; 16]; 16];
     trial.src[8..].fill([255; 16]);
     assert!(!trial.smooth());
+}
+
+#[test]
+fn priced_scan_matches_exhaustive_short_prefixes() {
+    use super::cabac::State;
+    // Enumerate signed levels 0 and ±1 for four scan positions. Price a
+    // finished candidate as a whole, including gaps preceding its last flag.
+    for qp in [12, 24, 36, 48] {
+        let state = State::new(qp, true);
+        let step = 1i64 << (qp / 6);
+        for weight in [1, 8, 16, 64, 255] {
+            let mut coeff = [0; 64];
+            for (i, value) in [5, -4, 6, 3].into_iter().enumerate() {
+                coeff[SCAN[i]] = value * step as i32;
+            }
+            let price =
+                |bits| (super::rdo::price_q8(qp) as i64 * i64::from(weight) * bits + 2048) >> 12;
+            let score = |levels: [i32; 64]| -> i64 {
+                let Some(end) = SCAN.iter().rposition(|&i| levels[i] != 0) else {
+                    return 0;
+                };
+                let mut total = 0;
+                for (pos, &i) in SCAN[..=end].iter().enumerate() {
+                    let [zero, more, last] = state.flags8(pos);
+                    if levels[i] == 0 {
+                        total += price(zero);
+                    } else {
+                        let scale = i64::from(FACTORS[0].scale[i]) * step * i64::from(levels[i]);
+                        total += ((scale * scale * NORM[i % 4] * NORM[i / 8 % 4] + (1 << 17))
+                            >> 18)
+                            - 2 * i64::from(coeff[i]) * scale;
+                        total += price(if pos == end { last } else { more })
+                            + price(state.magnitude8(levels[i].unsigned_abs()));
+                    }
+                }
+                total
+            };
+            let best = (0..16)
+                .map(|mask| {
+                    let mut levels = [0; 64];
+                    for (j, &i) in SCAN[..4].iter().enumerate() {
+                        if mask & (1 << j) != 0 {
+                            levels[i] = coeff[i].signum();
+                        }
+                    }
+                    score(levels)
+                })
+                .min()
+                .unwrap();
+            assert_eq!(score(trellis(&coeff, qp, &state, weight)), best);
+        }
+    }
+}
+
+#[test]
+fn priced_scan_handles_implicit_final_flag_and_full_range() {
+    for qp in 0..=51 {
+        let state = super::cabac::State::new(qp, true);
+        assert_eq!(trellis(&[0; 64], qp, &state, 255), [0; 64]);
+        let mut tail = [0; 64];
+        tail[63] = -16320;
+        let levels = trellis(&tail, qp, &state, 1);
+        assert!(levels[63] < 0);
+        assert_eq!(levels[..63], [0; 63]);
+        for value in [255, -255] {
+            let coeff = transform([value; 64], forward);
+            let levels = trellis(&coeff, qp, &state, 16);
+            assert_eq!(levels[0].signum(), value.signum());
+            // An extreme price may discard even a full-scale DC term.
+            let costly = trellis(&coeff, qp, &state, 255);
+            assert!(costly[0].abs() <= levels[0].abs());
+            assert_eq!(costly[1..], [0; 63]);
+            assert_eq!(levels[1..], [0; 63]);
+        }
+    }
 }

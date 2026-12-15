@@ -179,6 +179,9 @@ pub struct Tuning {
     pub b_dependency_strength: u8,
     /// P prediction and early exit.
     pub motion: MotionTuning,
+    /// CABAC price for 8×8 inter coefficient decisions, in sixteenths of
+    /// the RDO bit price. Zero keeps scalar rounding. Requires High RDO.
+    pub inter8_rate: u8,
     /// Picture-level quantizer offsets.
     pub qp: TemporalQp,
     /// B-group scheduling policy.
@@ -191,6 +194,7 @@ impl Default for Tuning {
             b_prediction: Default::default(),
             dependency_thresholds: [352, 704, 1408],
             b_dependency_strength: 0,
+            inter8_rate: 0,
             motion: Default::default(),
             qp: Default::default(),
             groups: Default::default(),

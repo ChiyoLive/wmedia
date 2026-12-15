@@ -56,6 +56,7 @@ pub(super) struct Job<'a> {
     pub tools: CodingTools,
     pub rdo: Option<crate::EncodingMode>,
     pub stationary: bool,
+    pub inter8_rate: u8,
     pub search: crate::tuning::MotionTuning,
     pub b_prediction: crate::tuning::BPrediction,
     pub angular: bool,
@@ -178,6 +179,7 @@ impl Inputs<'_> {
         let b = matches!(job.kind, Slice::Bidirectional(_));
         let reference = (!matches!(job.kind, Slice::Idr(_))).then_some(self.reference);
         if job.prepare {
+            current.inter8_rate = job.inter8_rate;
             current.search_policy = job.search;
             if !b && let Some(r) = reference {
                 current.prepare_motion(planes[0], r, job.stationary);

@@ -562,6 +562,12 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         tuning.b_prediction.partition_cost =
             Some(v.to_str().ok_or("invalid partition cost")?.parse()?);
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_INTER8_RATE") {
+        if !rdo {
+            return Err("8x8 coefficient pricing requires RDO".into());
+        }
+        tuning.inter8_rate = v.to_str().ok_or("invalid coefficient price")?.parse()?;
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_SEARCH") {
         let text = v.to_str().ok_or("invalid search parameters")?;
         let mut values = text.split(',');

@@ -17,7 +17,81 @@ pub(super) struct State {
     first: bool,
 }
 
+// H.264 §9.3.3.1, frame scan ctxIdxInc values for ctxBlockCat 5.
+const SIG: [usize; 63] = [
+    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
+    7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12,
+    13, 11, 14, 10, 12,
+];
+fn last8(i: usize) -> usize {
+    let last = match i {
+        0 => 0,
+        1..=15 => 1,
+        16..=31 => 2,
+        32..=39 => 3,
+        40..=47 => 4,
+        48..=51 => 5,
+        52..=55 => 6,
+        56..=59 => 7,
+        _ => 8,
+    };
+    294 + last
+}
 impl State {
+    // Freeze the current contexts while estimating alternative coefficient
+    // paths. Use the centre of one range bucket for both outcomes.
+    fn cost(&self, ctx: usize, bit: bool) -> i64 {
+        const PRICE: [[u16; 2]; 64] = {
+            let mut p = [[0; 2]; 64];
+            let mut i = 0;
+            while i < 64 {
+                let lps = tables::LPS[i][2] as usize;
+                let mut j = 0;
+                while j < 2 {
+                    let mut r = if j == 0 { 416 - lps } else { lps };
+                    let mut shifts = 0;
+                    while r < 256 {
+                        r *= 2;
+                        shifts += 1;
+                    }
+                    p[i][j] = shifts * 256 + RANGE_COST[r - 256] - RANGE_COST[416 - 256];
+                    j += 1;
+                }
+                i += 1;
+            }
+            p
+        };
+        let model = self.models[ctx] as usize;
+        i64::from(PRICE[model >> 1][(model & 1) ^ usize::from(bit)])
+    }
+
+    pub(super) fn flags8(&self, i: usize) -> [i64; 3] {
+        if i == 63 {
+            return [0; 3];
+        }
+        let sig = 279 + SIG[i];
+        let one = self.cost(sig, true);
+        [
+            self.cost(sig, false),
+            one + self.cost(last8(i), false),
+            one + self.cost(last8(i), true),
+        ]
+    }
+
+    // Use the initial magnitude contexts for each nonzero, plus sign.
+    pub(super) fn magnitude8(&self, n: u32) -> i64 {
+        let first = 256 + self.cost(304, n > 1);
+        if n == 1 {
+            return first;
+        }
+        let prefix = first + self.cost(308, true) * i64::from(n.min(15) - 2);
+        if n < 15 {
+            prefix + self.cost(308, false)
+        } else {
+            prefix + 256 * i64::from(1 + 2 * (n - 14).ilog2())
+        }
+    }
+
     pub fn new(qp: u8, inter: bool) -> Self {
         let init = if inter {
             &tables::INIT_P
@@ -468,12 +542,6 @@ impl Writer<'_> {
     }
 
     pub fn residual8(&mut self, coeffs: &[i32; 64]) {
-        // H.264 §9.3.3.1, frame scan ctxIdxInc values for ctxBlockCat 5.
-        const SIG: [usize; 63] = [
-            0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10,
-            9, 8, 7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14,
-            10, 9, 11, 12, 13, 11, 14, 10, 12,
-        ];
         let end = coeffs
             .iter()
             .rposition(|&v| v != 0)
@@ -481,18 +549,7 @@ impl Writer<'_> {
         for i in 0..=end.min(62) {
             self.bin(279 + SIG[i], coeffs[i] != 0);
             if coeffs[i] != 0 {
-                let last = match i {
-                    0 => 0,
-                    1..=15 => 1,
-                    16..=31 => 2,
-                    32..=39 => 3,
-                    40..=47 => 4,
-                    48..=51 => 5,
-                    52..=55 => 6,
-                    56..=59 => 7,
-                    _ => 8,
-                };
-                self.bin(294 + last, i == end);
+                self.bin(last8(i), i == end);
             }
         }
         self.levels(&coeffs[..=end], 303, 4);

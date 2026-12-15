@@ -87,6 +87,10 @@ impl Component {
     }
 }
 
+pub(super) fn price_q8(qp: u8) -> u64 {
+    [14u64, 17, 22][usize::from(qp % 3)] << (qp / 3)
+}
+
 impl Picture {
     pub(super) fn rd_cost(
         &self,
@@ -100,7 +104,7 @@ impl Picture {
             + self.uv[1].distortion::<8>(v, x / 2, row / 2);
         // Squared-error price doubles every three QP steps. Keep fractional
         // precision at low QP and enough headroom for PCM-sized trials at 51.
-        let lambda_q8 = [14u64, 17, 22][usize::from(qp % 3)] << (qp / 3);
+        let lambda_q8 = price_q8(qp);
         (u64::from(sse) << 16) + lambda_q8 * bits_q8
     }
 }
