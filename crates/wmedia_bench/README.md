@@ -99,3 +99,14 @@ The optional final slice count on `soak` selects High profile. The example write
 cargo run --release --locked -p wmedia_bench --features rayon --example shared -- game1080.yuv 1080
 cargo run --release --locked -p wmedia_bench --example soak -- target/soak-high foreman.yuv aq 4
 ```
+
+## Encode-only process timing
+
+Use `--encode-only TOOLS QP` in place of `--probe TOOLS QP` with a packed I420 file. This reads the specified number of frames directly, checks packet timing and flags, writes Annex B and a latency CSV, and prints send-through-receive fps. It skips source staging, reconstruction output, external tools and metrics. Check the output against a separate verified probe before interpreting the timing.
+
+The [Mac screen driver](results/mac_screen.py) times both command-line processes from launch to exit, including input reads and stream writes. It requires Python 3 and x264 on PATH. Use the six [protocol inputs](results/mac_protocol.md) named `game720.yuv`, `game1080.yuv` and likewise for `camera` and `screen`.
+
+```sh
+cargo build --release --locked -p wmedia_bench
+python3 crates/wmedia_bench/results/mac_screen.py target/release/wmedia_bench target/inputs target/screen
+```

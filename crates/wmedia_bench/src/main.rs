@@ -102,7 +102,7 @@ impl Run {
         Ok(log)
     }
 
-    fn encode(&self, qp: u8, path: &str) -> Result<f64> {
+    fn encode(&self, qp: u8, path: &str, direct: Option<&Path>) -> Result<f64> {
         let base = TimeBase::new(1, self.fps).ok_or("invalid rate")?;
         let mut encoder = if let Some(count) = self.high {
             H264Encoder::high(
@@ -120,9 +120,14 @@ impl Run {
             H264Encoder::new(self.size, base, base, qp)?
         };
         let mut pool = FramePool::new(self.size, 1).ok_or("cannot allocate input")?;
-        let mut input = BufReader::new(File::open(self.dir.join("source.yuv"))?);
+        let source = self.dir.join("source.yuv");
+        let mut input = BufReader::new(File::open(direct.unwrap_or(&source))?);
         let mut file = BufWriter::new(File::create(self.dir.join(path))?);
-        let mut recon = BufWriter::new(File::create(self.dir.join("recon.yuv"))?);
+        let mut recon = if direct.is_none() {
+            Some(BufWriter::new(File::create(self.dir.join("recon.yuv"))?))
+        } else {
+            None
+        };
         let mut timings = BufWriter::new(File::create(self.dir.join(format!("latency_{qp}.csv")))?);
         writeln!(timings, "frame,encode_ns,packet_bytes,pts,dts,idr")?;
         let mut elapsed = std::time::Duration::ZERO;
@@ -161,6 +166,7 @@ impl Run {
                 packet.data.len()
             )?;
             file.write_all(&packet.data)?;
+            let Some(recon) = &mut recon else { continue };
             for (p, (width, _)) in encoder
                 .reconstruction()
                 .ok_or("missing reconstruction")?
@@ -176,7 +182,9 @@ impl Run {
         if !matches!(encoder.receive()?, Output::End) {
             return Err("encoder did not drain".into());
         }
-        recon.flush()?;
+        if let Some(mut recon) = recon {
+            recon.flush()?;
+        }
         file.flush()?;
         timings.flush()?;
         Ok(f64::from(self.frames) / elapsed.as_secs_f64())
@@ -209,7 +217,7 @@ impl Run {
         let name = if ours { "wmedia" } else { "x264" };
         let path = format!("{name}_{qp}.264");
         let fps = if ours {
-            self.encode(qp, &path)?
+            self.encode(qp, &path, None)?
         } else {
             let threads = self.high.map_or(1, |n| n.get()).to_string();
             let preset = self.preset.clone();
@@ -401,7 +409,8 @@ fn main() -> Result<()> {
     } else {
         "veryfast".into()
     };
-    let probe = args.next_if(|s| s == "--probe").is_some();
+    let direct = args.next_if(|s| s == "--encode-only").is_some();
+    let probe = direct || args.next_if(|s| s == "--probe").is_some();
     let inter = probe || args.next_if(|s| s == "--inter").is_some();
     let tools = if probe || (inter && args.next_if(|s| s == "--tools").is_some()) {
         let name = args.next().ok_or("missing tool set")?;
@@ -411,7 +420,7 @@ fn main() -> Result<()> {
         CodingTools::default()
     };
     if high.is_some() && (!inter || tools.entropy != wmedia_h264_enc::Entropy::Cabac) {
-        return Err("High requires --inter --tools or --probe with a CABAC tool set".into());
+        return Err("High requires a CABAC tool set".into());
     }
     let qps = if probe {
         let qp = args.next().ok_or("missing probe QP")?;
@@ -429,7 +438,7 @@ fn main() -> Result<()> {
     let args = args.collect::<Vec<_>>();
     if !(5..=6).contains(&args.len()) {
         return Err(
-            "usage: wmedia_bench [--high N [--preset PRESET]] [--inter [--tools TOOLS] [--qps Q1,Q2,...] | --probe TOOLS QP] NEW_DIR WIDTH HEIGHT FPS FRAMES [INPUT.yuv]".into(),
+            "usage: wmedia_bench [--high N [--preset PRESET]] [--inter [--tools TOOLS] [--qps Q1,Q2,...] | --probe TOOLS QP | --encode-only TOOLS QP] NEW_DIR WIDTH HEIGHT FPS FRAMES [INPUT.yuv]".into(),
         );
     }
     let num = |i: usize| -> Result<u32> { Ok(args[i].to_str().ok_or("invalid number")?.parse()?) };
@@ -444,6 +453,10 @@ fn main() -> Result<()> {
     }
     let base = TimeBase::new(1, fps).ok_or("invalid rate")?;
     wmedia_h264::ParameterSets::baseline(size, base)?;
+    let input = args.get(5).map(Path::new);
+    if direct && input.is_none() {
+        return Err("--encode-only requires an I420 input file".into());
+    }
     let dir = PathBuf::from(&args[0]);
     fs::create_dir(&dir)?;
     let log = File::create(dir.join("run.log"))?;
@@ -464,6 +477,16 @@ fn main() -> Result<()> {
         "{tools:?} high_slices={high:?} preset={}",
         run.preset
     )?;
+    if direct {
+        let qp = qps[0];
+        writeln!(
+            run.log,
+            "input={input:?} size={size:?} frames={frames} fps={fps} qp={qp}"
+        )?;
+        let throughput = run.encode(qp, &format!("wmedia_{qp}.264"), input)?;
+        println!("encode_fps={throughput:.3}");
+        return Ok(());
+    }
     if !probe {
         run.command("x264", &["--version"])?;
     }
@@ -471,7 +494,7 @@ fn main() -> Result<()> {
     run.vmaf = run
         .command("ffmpeg", &["-hide_banner", "-filters"])?
         .contains(" libvmaf ");
-    run.prepare(args.get(5).map(Path::new))?;
+    run.prepare(input)?;
     let mut csv = File::create(run.dir.join("points.csv"))?;
     let mut ours = Vec::new();
     let mut reference = Vec::new();
