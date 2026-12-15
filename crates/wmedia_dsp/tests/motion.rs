@@ -91,7 +91,14 @@ fn selects_expected_motion_table() {
     let neon = std::arch::is_aarch64_feature_detected!("neon");
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     let neon = false;
-    assert_eq!(!std::ptr::eq(DspFns::detect(), DspFns::scalar()), neon);
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2 = false;
+    assert_eq!(
+        !std::ptr::eq(DspFns::detect(), DspFns::scalar()),
+        neon || avx2
+    );
 }
 
 fn check_interior(data: &[u8], src: &[u8], height: usize, limit: u32) {
