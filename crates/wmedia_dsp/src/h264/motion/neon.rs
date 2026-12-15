@@ -1,5 +1,5 @@
-//! AArch64 motion kernels. Row loads use checked slices, including for a
-//! four-pixel prediction with exactly three more filter samples on its right.
+//! AArch64 motion kernels. Validate each load or the complete footprint,
+//! including the last row without stride padding.
 use super::{Block, DspFns, Plane8, Sampling, Window};
 use std::arch::aarch64::*;
 
@@ -431,21 +431,43 @@ fn integer16(src: Plane8<'_>, r: Window<'_>, limit: u32) -> u32 {
     if !std::arch::is_aarch64_feature_detected!("neon") {
         return super::integer_sad(src, r, 16, limit);
     }
-    // SAFETY: dispatch checked NEON, both windows have 16 readable pixels
-    // for every row up to src.height, including an unpadded final row.
+    // Validate the full footprint once, including a short final row.
+    assert!(src.width == 16 && src.height <= 16);
+    assert!(r.plane.width >= 16 && r.col <= r.plane.width - 16);
+    assert!(r.plane.height >= src.height && r.row <= r.plane.height - src.height);
+    // SAFETY: NEON is available and both validated planes contain
+    // src.height rows of 16 readable samples at their respective origins.
     unsafe { integer_rows(src, r, limit) }
 }
 
+// SAFETY: require NEON and the two 16-wide footprints checked in integer16.
 #[target_feature(enable = "neon")]
-fn integer_rows(src: Plane8<'_>, r: Window<'_>, limit: u32) -> u32 {
+unsafe fn integer_rows(src: Plane8<'_>, r: Window<'_>, limit: u32) -> u32 {
+    let diff = |y| {
+        // SAFETY: Plane8::new checks the last visible byte. integer16
+        // validates the 16-wide footprints. Both loops keep y below
+        // src.height. The loads are unaligned and need no row padding.
+        unsafe {
+            let a = vld1q_u8(src.data.as_ptr().add(y * src.stride));
+            let b = vld1q_u8(r.plane.data.as_ptr().add(r.offset(0, y)));
+            vabdq_u8(a, b)
+        }
+    };
     let mut sums = vdupq_n_u16(0);
-    for y in 0..src.height {
-        let a = read16(&src.data[y * src.stride..]);
-        let b = read16(&r.plane.data[r.offset(0, y)..]);
-        sums = vpadalq_u8(sums, vabdq_u8(a, b));
-        if y % 4 == 3 && vaddlvq_u16(sums) >= limit {
+    let mut y = 0;
+    // Keep the four-row rejection cadence. Independent pairwise sums
+    // allow loads and differences for the next two rows to overlap.
+    while y + 4 <= src.height {
+        let a = vpadalq_u8(sums, diff(y));
+        let b = vpaddlq_u8(diff(y + 1));
+        sums = vaddq_u16(vpadalq_u8(a, diff(y + 2)), vpadalq_u8(b, diff(y + 3)));
+        if vaddlvq_u16(sums) >= limit {
             return limit;
         }
+        y += 4;
+    }
+    for row in y..src.height {
+        sums = vpadalq_u8(sums, diff(row));
     }
     vaddlvq_u16(sums).min(limit)
 }

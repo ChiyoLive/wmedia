@@ -257,7 +257,7 @@ fn exact_edge_sad_on_short_rows_and_cropped_sources() {
     let pixels: [u8; LEN] = std::array::from_fn(|i| ((i * 77) ^ (i * i)) as u8);
     let scalar = DspFns::scalar();
     let detected = DspFns::detect();
-    for height in [1, 2, 7, 8, 15, 16] {
+    for height in 1..=16 {
         let source = view(&pixels[1..], STRIDE, 16, height);
         for (x, y, w, h) in [
             (0, 0, 16, height),
@@ -288,6 +288,31 @@ fn exact_edge_sad_on_short_rows_and_cropped_sources() {
                     assert_eq!(actual, expected);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn integer_sad_rejects_at_group_boundaries_without_reading_stride_padding() {
+    let a = [0; 16 * 16];
+    let b = [255; 17 * 16 + 17];
+    for height in 1..=16 {
+        let src = view(&a, 16, 16, height);
+        let reference = view(&b, 17, 17, height + 1);
+        let total = 255 * 16 * height as u32;
+        for limit in [
+            0,
+            1,
+            255 * 16 * 4 - 1,
+            255 * 16 * 4,
+            total - 1,
+            total,
+            u32::MAX,
+        ] {
+            assert_eq!(
+                DspFns::detect().luma_sad(src, reference, [4, 4], Sampling::Full, limit),
+                Some(total.min(limit))
+            );
         }
     }
 }
