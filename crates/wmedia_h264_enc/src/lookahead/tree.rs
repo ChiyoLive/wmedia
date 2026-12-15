@@ -1,5 +1,5 @@
-//! Display-order block dependencies. Two rolling quarter-resolution luma
-//! grids and one compact motion field per queued successor.
+//! Display-order block dependencies. Rolling quarter-resolution luma grids
+//! and one compact motion field per queued successor.
 use super::{Entry, Frame, Yuv420p};
 use std::collections::VecDeque;
 
@@ -33,6 +33,27 @@ impl Image {
                     >> 2) as u8;
             }
         }
+    }
+
+    // Sample whole 4x4 cells across the quarter-size image. Search each
+    // pair only once at admission. The planning window reuses scalar costs.
+    fn cost(&self, reference: &Self) -> u32 {
+        let cols = self.stride / 4;
+        let n = self.data.len() / 16;
+        let mut seed = Link::default();
+        let mut sum = 0;
+        for i in (0..n).step_by(n.div_ceil(160)) {
+            let (x, y) = (i % cols * 4, i / cols * 4);
+            let src = self.block(x, y);
+            seed = Link::estimate(src, reference, x, y, seed, Link::default());
+            let pred = reference.block(
+                x.wrapping_add_signed(seed.dx as isize),
+                y.wrapping_add_signed(seed.dy as isize),
+            );
+            let err = sad(src, pred);
+            sum += 16 + err.min(512);
+        }
+        sum
     }
 
     fn block(&self, x: usize, y: usize) -> [u8; 16] {
@@ -148,6 +169,7 @@ impl Link {
 #[derive(Default)]
 pub(super) struct Field {
     links: Vec<Link>,
+    costs: [u32; 4],
     offsets: Vec<i8>,
 }
 
@@ -160,6 +182,8 @@ impl Field {
 #[derive(Default)]
 pub(super) struct Tree {
     previous: Image,
+    history: [Image; 3],
+    available: usize,
     current: Image,
     pub(super) spare: Field,
     incoming: Vec<u32>,
@@ -167,7 +191,12 @@ pub(super) struct Tree {
 }
 
 impl Tree {
-    pub(super) fn analyze(&mut self, frame: &Frame<Yuv420p>, boundary: bool) -> Field {
+    pub(super) fn analyze(
+        &mut self,
+        frame: &Frame<Yuv420p>,
+        boundary: bool,
+        max_b: usize,
+    ) -> Field {
         self.current.load(frame);
         let mut field = std::mem::take(&mut self.spare);
         field.offsets.clear();
@@ -193,6 +222,28 @@ impl Tree {
                     top,
                 ));
             }
+        }
+        // A group of k B pictures needs distances 1..=k+1. Only the
+        // extra k grids are retained, independently of lookahead depth.
+        // Zero is reserved for unreachable predecessors across a boundary.
+        field.costs = [0; 4];
+        if max_b > 1 {
+            if boundary {
+                self.available = 0;
+            }
+            for (cost, r) in field
+                .costs
+                .iter_mut()
+                .zip(std::iter::once(&self.previous).chain(&self.history))
+                .take(self.available)
+            {
+                *cost = self.current.cost(r);
+            }
+            std::mem::swap(&mut self.history[max_b - 1], &mut self.previous);
+            self.history[..max_b].rotate_right(1);
+            self.available = (self.available + 1).min(max_b + 1);
+        } else {
+            self.available = 0;
         }
         std::mem::swap(&mut self.previous, &mut self.current);
         field
@@ -237,7 +288,7 @@ impl Tree {
             // Plan the front quarter together. As new inputs arrive the
             // next batch will use a fresh window. Never cross a boundary.
             if i - start <= count.div_ceil(4) {
-                let Field { links, offsets } = &mut queue[i - 1].analysis;
+                let Field { links, offsets, .. } = &mut queue[i - 1].analysis;
                 let independent = (idr && i == start + 1) || links.is_empty();
                 offsets.resize(n, 0);
                 for (j, (qp, &importance)) in offsets.iter_mut().zip(&self.incoming).enumerate() {
@@ -263,9 +314,100 @@ impl Tree {
     }
 }
 
+const HORIZON: usize = 12;
+
+// Compare complete groups over a common horizon. A B picture can
+// predict from either end, at a coarser QP than its anchor. The endpoint
+// is fixed, so a long interval cannot win simply by deferring its cost.
+pub(super) fn group_limit(queue: &VecDeque<Entry>, max_b: usize, remaining: u32) -> usize {
+    if queue[0].analysis.costs[0] == 0 {
+        return max_b;
+    }
+    let mut costs = [[0; 4]; HORIZON];
+    let mut n = 0;
+    for entry in queue
+        .iter()
+        .take(HORIZON.min(remaining.saturating_add(1) as usize))
+    {
+        if entry.analysis.costs[0] == 0 {
+            break;
+        }
+        costs[n] = entry.analysis.costs;
+        n += 1;
+    }
+    select(&costs[..n], max_b)
+}
+
+fn select(costs: &[[u32; 4]], max_b: usize) -> usize {
+    // The sparse search underprices occlusion and motion beyond its
+    // radius. Increase the anchor cost for wider gaps. A disposable B
+    // picture at +9 QP is provisionally priced at a third of its best
+    // one-sided prediction. These are relative costs, not VBV budgets.
+    const ANCHOR_TENTHS: [u32; 4] = [10, 11, 16, 23];
+    let mut best = [0; HORIZON + 1];
+    let mut first = 0;
+    for start in (0..costs.len()).rev() {
+        best[start] = u32::MAX;
+        for b in 0..=max_b.min(costs.len() - start - 1) {
+            let end = start + b;
+            let mut cost = costs[end][b] * ANCHOR_TENTHS[b] / 10;
+            if cost == 0 {
+                continue;
+            }
+            for i in start..end {
+                cost += costs[i][i - start].min(costs[end][end - i - 1]) / 3;
+            }
+            cost += best[end + 1];
+            if cost < best[start] {
+                best[start] = cost;
+                if start == 0 {
+                    first = b;
+                }
+            }
+        }
+    }
+    first
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups_charge_each_intermediate_and_optimize_the_remaining_suffix() {
+        let flat = [90; 4];
+        assert_eq!(select(&[flat], 3), 0);
+        assert_eq!(select(&[flat; 2], 3), 1);
+        // The first pair wins alone. Over three frames the second
+        // pair has a much cheaper endpoint, so a P should come first.
+        let cheap = [90, 10, 300, 0];
+        assert_eq!(select(&[flat, flat, cheap], 2), 0);
+        assert_eq!(select(&[flat, flat, [90, 90, 5, 0]], 2), 2);
+        assert_eq!(select(&[flat, flat, flat, [90, 90, 90, 5]], 3), 3);
+        assert_eq!(select(&[flat, flat, flat, [90, 90, 90, 5]], 1), 1);
+    }
+
+    #[test]
+    fn anchor_history_rotates_at_admission_and_clears_at_cuts() {
+        let size = wmedia_core::Video {
+            width: 16.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
+        };
+        let mut pool = wmedia_core::FramePool::<Yuv420p>::new(size, 1).unwrap();
+        let mut tree = Tree::default();
+        let mut push = |value: u8, boundary| {
+            let mut f = pool.try_acquire().unwrap();
+            f.plane_mut(0).unwrap().0.fill(value);
+            tree.analyze(&f.freeze(), boundary, 3).costs
+        };
+        assert_eq!(push(0, true), [0; 4]);
+        for value in 1..4 {
+            push(value, false);
+        }
+        assert_eq!(push(4, false), [32, 48, 64, 80]);
+        assert_eq!(push(5, true), [0; 4]);
+        assert_eq!(push(6, false), [32, 0, 0, 0]);
+    }
 
     #[test]
     fn fractional_motion_splits_dependency_and_bounds_fan_in() {

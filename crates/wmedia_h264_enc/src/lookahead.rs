@@ -115,7 +115,14 @@ impl Lookahead {
         }
     }
 
-    pub fn push(&mut self, frame: Frame<Yuv420p>, force: bool, pts: Option<i64>, dts: Option<i64>) {
+    pub fn push(
+        &mut self,
+        frame: Frame<Yuv420p>,
+        force: bool,
+        pts: Option<i64>,
+        dts: Option<i64>,
+        plan: bool,
+    ) {
         self.last_pts = pts;
         let preview = Preview::new(&frame);
         let analysis = self
@@ -128,7 +135,7 @@ impl Lookahead {
                         .queue
                         .back()
                         .is_none_or(|last| last.preview.cut(&preview));
-                tree.analyze(&frame, boundary)
+                tree.analyze(&frame, boundary, if plan { self.max_b } else { 0 })
             });
         self.queue.push_back(Entry {
             preview,
@@ -232,11 +239,13 @@ impl Lookahead {
             && let Some(old) = &self.previous
             && old.distance(&head.preview) > motion_floor
             && !old.cut(&next.preview)
+            && let limit = tree::group_limit(&self.queue, self.max_b, remaining)
+            && limit > 0
         {
             let mut count = 1;
             // A future anchor moves ahead of its disposable pictures.
             // Never span a rate change, forced cut, flash or stationary pair.
-            while count < self.max_b.min(remaining as usize) {
+            while count < limit.min(remaining as usize) {
                 let Some(later) = self.queue.get(count + 1) else {
                     break;
                 };

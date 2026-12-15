@@ -455,7 +455,9 @@ impl Encoder for H264Encoder {
             } else {
                 None
             };
-            queue.push(frame, std::mem::take(&mut self.force), pts, dts);
+            let plan =
+                self.reordered && self.rate.is_crf() && self.rdo == Some(EncodingMode::Recording);
+            queue.push(frame, std::mem::take(&mut self.force), pts, dts, plan);
             return Ok(());
         }
         let kind = if self.force || self.position == 0 {
