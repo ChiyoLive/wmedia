@@ -303,7 +303,7 @@ impl H264Encoder {
         self.stream = super::StreamDesc::for_codec::<super::H264>(&sets, self.stream.time_base);
         self.reordered = enabled;
         for band in &mut self.bands {
-            band.reorder(enabled);
+            band.clear_reorder();
         }
         Ok(())
     }

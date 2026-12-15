@@ -79,19 +79,27 @@ impl Band {
         self.current.high
     }
 
-    pub fn reorder(&mut self, enabled: bool) {
+    pub fn clear_reorder(&mut self) {
         self.display_past = false;
         self.scratch = Default::default();
-        self.past = enabled.then(|| {
-            let mut p = Picture::band(
+        self.past = None;
+    }
+
+    // Until the first B picture, committing its future anchor leaves
+    // the preceding anchor in current. Preserve it before starting the
+    // trial. Later commits rotate all three buffers, including on a
+    // return to IP coding. Retries must not rotate the anchors again.
+    fn prepare_b(&mut self) {
+        if self.past.is_none() {
+            let mut work = Picture::band(
                 self.size,
                 wmedia_dsp::h264::DspFns::detect(),
                 self.neighbours,
             );
-            p.independent = self.current.independent;
-            p.high = true;
-            Box::new(p)
-        });
+            work.independent = self.current.independent;
+            work.high = self.current.high;
+            self.past = Some(Box::new(std::mem::replace(&mut self.current, work)));
+        }
     }
 
     fn encode(&mut self, job: Job<'_>) -> Result<Trial, Error> {
@@ -113,8 +121,11 @@ impl Band {
             },
         ];
         let frame = FrameRef::new(self.size, &planes).ok_or(Error::Range)?;
-        let reference = (!matches!(job.kind, Slice::Idr(_))).then_some(&self.reference);
         let b = matches!(job.kind, Slice::Bidirectional(_));
+        if b {
+            self.prepare_b();
+        }
+        let reference = (!matches!(job.kind, Slice::Idr(_))).then_some(&self.reference);
         if job.prepare {
             if !b && let Some(r) = reference {
                 self.current.prepare_motion(planes[0], r);
@@ -252,4 +263,33 @@ impl Executor {
             Ok(result)
         })
     }
+}
+
+#[test]
+fn first_b_trial_retains_both_anchors_across_retries() {
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let mut bands = Band::split(size, 2.try_into().unwrap(), true).unwrap();
+    let pixels = |p: &Picture| p.planes()[0].data.as_ptr();
+    Band::commit(&mut bands);
+    let past = pixels(&bands[0].reference);
+    let future = pixels(&bands[0].current);
+    Band::commit(&mut bands);
+    let band = &mut bands[0];
+    assert!(band.past.is_none());
+    band.prepare_b();
+    let work = pixels(&band.current);
+    assert_ne!(work, past);
+    assert_ne!(work, future);
+    band.prepare_b();
+    assert_eq!(pixels(&band.current), work);
+    assert_eq!(pixels(band.past.as_ref().unwrap()), past);
+    assert_eq!(pixels(&band.reference), future);
+    band.present_b();
+    assert_eq!(band.planes(false)[0].data.as_ptr(), work);
+    band.clear_reorder();
+    assert!(band.past.is_none());
+    assert_eq!(band.planes(false)[0].data.as_ptr(), future);
 }
