@@ -488,6 +488,15 @@ The P1 review covers correctness, architecture and known risks. Keep P1 as a bas
 | P2.4.4 | Cross-platform review | Recheck scalar fallback, instruction set selection, encoded bytes and real footage performance |
 | P2.5 | Slice and frame parallelism, tuning and formal comparison with x264 | Match speed under §4.1. Also measure low latency, shared pools, scene cuts and forced IDR spikes during bitrate drops |
 
+The Apple Silicon P2.5 track keeps one frame in flight. No lookahead or added frame delay. Use the [fixed Mac protocol](crates/wmedia_bench/results/mac_protocol.md) throughout.
+
+| Step | Work | Check |
+|---|---|---|
+| P2.5.1 | Batch prediction and SATD across macroblocks and quadrants | Compare with the 4×4 path for all motion phases, including edges |
+| P2.5.2 | Fuse residual calculation, transform, quantization and reconstruction | Require identical packets and reconstructed samples before changing coding decisions |
+| P2.5.3 | Add 8×8 transform selection and CABAC syntax | Validate against an independent decoder and isolate the rate and distortion change |
+| P2.5.4 | Revisit mode costs and measure the combined encoder | Repeat §4.1 with the same speed and quality gates |
+
 Verify the two classes of changes separately so that algorithm changes cannot mask implementation errors.
 
 - **Bitstream-preserving implementation changes**. Compare every encoded packet byte for byte on identical inputs, configuration and control events. Check timing, random access flags and reconstructed pictures.
