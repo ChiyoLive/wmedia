@@ -15,6 +15,23 @@ fn separable(mut b: Block, f: fn([i32; 4]) -> [i32; 4]) -> Block {
     b
 }
 
+/// Sum of absolute 4×4 Hadamard coefficients, normalized by two.
+pub fn satd(residual: Block) -> u32 {
+    let transformed = separable(residual, |[a, b, c, d]| {
+        let (s, t, u, v) = (a + b, c + d, a - b, c - d);
+        [s + t, u + v, s - t, u - v]
+    });
+    transformed.iter().map(|v| v.unsigned_abs()).sum::<u32>() / 2
+}
+
+#[test]
+fn satd_flat_and_impulse() {
+    assert_eq!(satd([3; 16]), 24);
+    let mut b = [0; 16];
+    b[7] = -7;
+    assert_eq!(satd(b), 56);
+}
+
 /// Forward core transform for 8-bit pixel differences in -255..=255.
 pub fn forward(b: Block) -> Block {
     separable(b, |[a, b, c, d]| {

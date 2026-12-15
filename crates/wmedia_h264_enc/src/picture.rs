@@ -1,9 +1,10 @@
 mod cabac;
+mod decision;
 mod filter;
 mod motion;
 use crate::quant::{Quant, scan};
 use crate::{CodingTools, Entropy};
-use motion::{Mv, Prediction};
+use motion::{Mv, Prediction, Shape};
 use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
 use wmedia_dsp::h264::{Block, forward};
 use wmedia_h264::{Error, bits::BitWriter, cavlc};
@@ -39,13 +40,20 @@ struct Meta {
     pcm: bool,
     skip: bool,
     pattern: u8,
-    mvd: Mv,
+    mvd: [Mv; 4],
     dc: [bool; 2],
+}
+
+struct Plan<'a> {
+    p_slice: bool,
+    inter: Option<Prediction<'a>>,
+    neighbours: [Option<Meta>; 2],
+    price: Option<u32>,
 }
 
 pub(super) struct Picture {
     meta: Vec<Meta>,
-    motion: Vec<Option<Mv>>,
+    motion: Vec<Option<[Mv; 4]>>,
     hints: Vec<Mv>,
     local_hints: Vec<Option<Mv>>,
 
@@ -204,12 +212,12 @@ impl Component {
         x: usize,
         y: usize,
         q: &Quant,
-        reference: Option<(&Component, Mv)>,
+        reference: Option<(&Component, [Mv; 4])>,
     ) -> Chroma {
         // Chroma DC reads only the outer edges of this 8×8 macroblock.
         let pred = CHROMA.map(|(dx, dy)| {
             if let Some((r, mv)) = reference {
-                return r.predict(x + dx, y + dy, mv, true);
+                return r.predict(x + dx, y + dy, mv[dy / 4 * 2 + dx / 4], true);
             }
             let left = (x > 0).then(|| {
                 (0..4)
@@ -328,11 +336,11 @@ impl Picture {
         x: usize,
         y0: usize,
     ) -> bool {
-        if !p.exact_luma || p.mv != p.skip || (p.mv.0 | p.mv.1) & 7 != 0 {
+        if !p.exact_luma || p.mv != [p.skip; 4] || (p.mv[0].0 | p.mv[0].1) & 7 != 0 {
             return false;
         }
-        let rx = (x as i32 + p.mv.0 / 4) as usize / 2;
-        let ry = (y0 as i32 + p.mv.1 / 4) as usize / 2;
+        let rx = (x as i32 + p.mv[0].0 / 4) as usize / 2;
+        let ry = (y0 as i32 + p.mv[0].1 / 4) as usize / 2;
         for (r, plane) in p.reference.uv.iter().zip([u, v]) {
             for row in 0..8 {
                 let a = (ry + row) * r.stride + rx;
@@ -379,6 +387,19 @@ impl Picture {
             }
             let (mx, my) = (idx % cols * 16, idx / cols * 16);
             let pred = reference.map(|r| self.search(r, y, mx, my, idx, tools.subpixel));
+            let pred = if tools.mode_decision {
+                pred.and_then(|p| self.decide(y, idx, p, qp))
+            } else {
+                pred
+            };
+            if reference.is_some() && pred.is_some() && tools.mode_decision {
+                // Inter neighbours contribute DC to Intra4x4 mode prediction.
+                let stride = self.y.stride / 4;
+                for row in 0..4 {
+                    let start = (my / 4 + row) * stride + mx / 4;
+                    self.y.modes[start..start + 4].fill(2);
+                }
+            }
             self.motion[idx] = pred.map(|p| p.mv);
             self.meta[idx] = Meta::default();
             let neighbours = [
@@ -392,13 +413,24 @@ impl Picture {
             let coded = !exact
                 && w.try_bounded(384 * 8, |w| {
                     if let Some(c) = &mut state {
-                        if pred.is_some() {
+                        if reference.is_some() {
                             c.writer(w).skip(neighbours, false);
                         }
-                    } else if pred.is_some() {
+                    } else if reference.is_some() {
                         w.ue(run);
                     }
-                    match self.macroblock(w, [y, u, v], idx, pred, neighbours, state.as_mut())? {
+                    match self.macroblock(
+                        w,
+                        [y, u, v],
+                        idx,
+                        Plan {
+                            p_slice: reference.is_some(),
+                            inter: pred,
+                            neighbours,
+                            price: tools.mode_decision.then(|| decision::lambda(qp)),
+                        },
+                        state.as_mut(),
+                    )? {
                         Coding::Residual => Ok(true),
                         Coding::Skip => {
                             skip = true;
@@ -424,15 +456,15 @@ impl Picture {
             if !coded {
                 if let Some(c) = &mut state {
                     let mut b = c.writer(w);
-                    if pred.is_some() {
+                    if reference.is_some() {
                         b.skip(neighbours, false);
                     }
-                    b.intra(neighbours, pred.is_some(), true);
+                    b.intra(neighbours, reference.is_some(), true);
                 } else {
-                    if pred.is_some() {
+                    if reference.is_some() {
                         w.ue(run);
                     }
-                    w.ue(if pred.is_some() { 30 } else { 25 });
+                    w.ue(if reference.is_some() { 30 } else { 25 });
                     w.align_zero();
                 }
                 self.motion[idx] = None;
@@ -463,8 +495,12 @@ impl Picture {
         w: &mut BitWriter,
         [y, u, v]: [Plane<'_>; 3],
         idx: usize,
-        inter: Option<Prediction<'_>>,
-        neighbours: [Option<Meta>; 2],
+        Plan {
+            p_slice,
+            inter,
+            neighbours,
+            price,
+        }: Plan<'_>,
         mut state: Option<&mut cabac::State>,
     ) -> Result<Coding, Error> {
         let cols = self.y.stride / 16;
@@ -472,19 +508,25 @@ impl Picture {
         let mut modes = [None; 16];
         let intra = inter.is_none();
         if let Some(p) = inter {
-            let mvd = Mv(p.mv.0 - p.predictor.0, p.mv.1 - p.predictor.1);
-            self.meta[idx].mvd = mvd;
+            self.meta[idx].mvd = p.mvd;
             if let Some(c) = &mut state {
-                c.writer(w).inter(neighbours, mvd);
+                c.writer(w).inter(neighbours, p.shape, p.mvd);
             } else {
-                w.ue(0);
-                w.se(mvd.0);
-                w.se(mvd.1);
+                w.ue(p.shape as u32);
+                if p.shape == Shape::Quads {
+                    for _ in 0..4 {
+                        w.ue(0);
+                    }
+                }
+                for &i in p.shape.starts() {
+                    w.se(p.mvd[i].0);
+                    w.se(p.mvd[i].1);
+                }
             }
         } else if let Some(c) = &mut state {
-            c.writer(w).intra(neighbours, false, false);
+            c.writer(w).intra(neighbours, p_slice, false);
         } else {
-            w.ue(0);
+            w.ue(if p_slice { 5 } else { 0 });
         }
         let mut luma = [[0; 16]; 16];
         let mut pattern = 0u8;
@@ -492,7 +534,7 @@ impl Picture {
             let (x, y0) = (mx + dx, my + dy);
             let src = self.y.load(y, x, y0);
             let pred = match inter {
-                Some(p) => p.reference.y.predict(x, y0, p.mv, false),
+                Some(p) => p.reference.y.predict(x, y0, p.mv[i / 4], false),
                 None => {
                     let (block, mode) = self.y.luma_prediction(x, y0, &src);
                     modes[i] = mode;
@@ -504,8 +546,14 @@ impl Picture {
             if levels == [0; 16] {
                 self.y.store(x, y0, pred, [0; 16]);
             } else {
-                self.y
-                    .store(x, y0, pred, self.luma.reconstruct(&levels, None));
+                let recon = self.luma.reconstruct(&levels, None);
+                if !intra
+                    && price.is_some_and(|cost| decision::discard(residual, recon, &levels, cost))
+                {
+                    self.y.store(x, y0, pred, [0; 16]);
+                    continue;
+                }
+                self.y.store(x, y0, pred, recon);
                 pattern |= 1 << (i / 4);
                 luma[i] = scan(&levels);
             }
@@ -549,7 +597,7 @@ impl Picture {
         } else if has_dc {
             pattern |= 16;
         }
-        if pattern == 0 && inter.is_some_and(|p| p.mv == p.skip) {
+        if pattern == 0 && inter.is_some_and(|p| p.mv == [p.skip; 4]) {
             self.y.clear_counts(mx, my, 16);
             for c in &mut self.uv {
                 c.clear_counts(mx / 2, my / 2, 8);

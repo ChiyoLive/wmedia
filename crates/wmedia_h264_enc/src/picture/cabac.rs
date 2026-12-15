@@ -1,6 +1,9 @@
 //! Binary arithmetic encoding for progressive 4:2:0 I/P slices (H.264 §9.3).
 mod tables;
-use super::{Meta, motion::Mv};
+use super::{
+    Meta,
+    motion::{Mv, Shape},
+};
 use wmedia_h264::bits::BitWriter;
 
 #[derive(Clone)]
@@ -170,22 +173,33 @@ impl Writer<'_> {
         self.bin(64, false); // chroma DC
     }
 
-    pub fn inter(&mut self, neighbours: [Option<Meta>; 2], mvd: Mv) {
+    pub fn inter(&mut self, neighbours: [Option<Meta>; 2], shape: Shape, mvd: [Mv; 4]) {
         self.bin(14, false);
-        self.bin(15, false);
-        self.bin(16, false);
-        for (base, value) in [(40, mvd.0), (47, mvd.1)] {
-            let sum = neighbours
-                .into_iter()
-                .flatten()
-                .map(|m| {
-                    if base == 40 {
-                        m.mvd.0.abs()
-                    } else {
-                        m.mvd.1.abs()
-                    }
-                })
-                .sum::<i32>();
+        let split = matches!(shape, Shape::Horizontal | Shape::Vertical);
+        self.bin(15, split);
+        if split {
+            self.bin(17, shape == Shape::Horizontal);
+        } else {
+            self.bin(16, shape == Shape::Quads);
+        }
+        if shape == Shape::Quads {
+            for _ in 0..4 {
+                self.bin(21, true);
+            }
+        }
+        let [a, b] = neighbours.map(|n| n.unwrap_or_default().mvd);
+        for &i in shape.starts() {
+            let left = if i & 1 == 0 { a[i + 1] } else { mvd[i - 1] };
+            let top = if i < 2 { b[i + 2] } else { mvd[i - 2] };
+            self.vector(mvd[i], left, top);
+        }
+    }
+
+    fn vector(&mut self, mvd: Mv, left: Mv, top: Mv) {
+        for (base, value, sum) in [
+            (40, mvd.0, left.0.abs() + top.0.abs()),
+            (47, mvd.1, left.1.abs() + top.1.abs()),
+        ] {
             let mag = value.unsigned_abs();
             self.bin(
                 base + usize::from(sum >= 3) + usize::from(sum > 32),

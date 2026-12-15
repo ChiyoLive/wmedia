@@ -1,0 +1,344 @@
+//! Scalar single-reference mode decision. Costs are estimates in SATD units.
+use super::{
+    Component, LUMA, Picture,
+    motion::{Mv, Prediction, Shape},
+};
+use wmedia_core::Plane;
+use wmedia_dsp::h264::{Block, satd};
+
+fn bits(mv: Mv) -> u32 {
+    [mv.0, mv.1]
+        .into_iter()
+        .map(|v| 1 + 2 * (2 * v.unsigned_abs() + 1).ilog2())
+        .sum()
+}
+
+pub(super) fn lambda(qp: u8) -> u32 {
+    // Approximately double the bit price every six QP steps.
+    (([16, 18, 20, 23, 25, 29][usize::from(qp % 6)] << (qp / 6)) + 32) >> 6
+}
+
+impl Picture {
+    // H.264 §8.4.1.3. A missing top-right partition falls back to top-left.
+    // A present intra neighbour has no vector but still counts as available.
+    fn partition_predictor(&self, idx: usize, shape: Shape, part: usize, done: [Mv; 4]) -> Mv {
+        let cols = self.y.stride / 16;
+        let (x, y) = (
+            (idx % cols * 2 + part % 2) as isize,
+            (idx / cols * 2 + part / 2) as isize,
+        );
+        let width = if matches!(shape, Shape::Whole | Shape::Horizontal) {
+            2
+        } else {
+            1
+        };
+        let at = |x: isize, y: isize| -> Option<Option<Mv>> {
+            if x < 0 || y < 0 || x >= 2 * cols as isize {
+                return None;
+            }
+            let (x, y) = (x as usize, y as usize);
+            let n = y / 2 * cols + x / 2;
+            let k = y % 2 * 2 + x % 2;
+            if n < idx {
+                Some(self.motion[n].map(|v| v[k]))
+            } else if n == idx && k < part {
+                Some(Some(done[k]))
+            } else {
+                None
+            }
+        };
+        let a = at(x - 1, y).flatten();
+        let b = at(x, y - 1).flatten();
+        let c = at(x + width, y - 1).unwrap_or_else(|| at(x - 1, y - 1).flatten());
+        let preferred = match (shape, part) {
+            (Shape::Horizontal, 0) => b,
+            (Shape::Horizontal, 2) | (Shape::Vertical, 0) => a,
+            (Shape::Vertical, 1) => c,
+            _ => None,
+        };
+        preferred.unwrap_or_else(|| Mv::median([a, b, c]))
+    }
+
+    pub(super) fn decide<'a>(
+        &self,
+        plane: Plane<'_>,
+        idx: usize,
+        mut p: Prediction<'a>,
+        qp: u8,
+    ) -> Option<Prediction<'a>> {
+        if p.exact_luma {
+            return Some(p);
+        }
+        let cols = self.y.stride / 16;
+        let (x, y) = (idx % cols * 16, idx / cols * 16);
+        let price = lambda(qp).max(1);
+        let src = LUMA.map(|(dx, dy)| self.y.load(plane, x + dx, y + dy));
+        let reference = &p.reference.y;
+        let score = |v: Mv| {
+            let mut costs = [0u32; 4];
+            for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
+                let pred = reference.predict(x + dx, y + dy, v, false);
+                costs[i / 4] += satd(std::array::from_fn(|k| src[i][k] - pred[k]));
+            }
+            costs
+        };
+        let mut candidates = [(Mv::default(), [0; 4]); 7];
+        let mut count = 1;
+        candidates[0] = (p.mv[0], score(p.mv[0]));
+        let distortion = candidates[0].1.iter().sum::<u32>();
+        if distortion == 0 && p.mv[0] == p.skip {
+            return Some(p);
+        }
+        let valid = |v: Mv| {
+            (0..=(reference.stride as i32 - 16) * 4).contains(&(x as i32 * 4 + v.0))
+                && (0..=(reference.pixels.len() as i32 / reference.stride as i32 - 16) * 4)
+                    .contains(&(y as i32 * 4 + v.1))
+        };
+        let mut add = |v| {
+            if valid(v) && !candidates[..count].iter().any(|(m, _)| *m == v) {
+                candidates[count] = (v, score(v));
+                count += 1;
+            }
+        };
+        add(Mv::default());
+        add(p.skip);
+        // Expensive blocks can nominate independent integer offsets for each
+        // quadrant. Reuse the same SATD matrix for all four partition shapes.
+        let detailed = distortion > price * 48;
+        if detailed {
+            for i in 0..4 {
+                add(reference.local_vector(plane, [x, y], i, p.mv[0]));
+            }
+        }
+        let mut best = u32::MAX;
+        for shape in [
+            Shape::Whole,
+            Shape::Horizontal,
+            Shape::Vertical,
+            Shape::Quads,
+        ] {
+            if shape != Shape::Whole && (!detailed || count == 1) {
+                continue;
+            }
+            let mut cost = price
+                * match shape {
+                    Shape::Whole => 1,
+                    Shape::Quads => 9,
+                    _ => 3,
+                };
+            let mut motion = [Mv::default(); 4];
+            let mut delta = motion;
+            for &part in shape.starts() {
+                let pred = self.partition_predictor(idx, shape, part, motion);
+                let covers = |i: usize| match shape {
+                    Shape::Whole => true,
+                    Shape::Horizontal => i / 2 == part / 2,
+                    Shape::Vertical => i % 2 == part % 2,
+                    Shape::Quads => i == part,
+                };
+                let (value, v) = candidates[..count]
+                    .iter()
+                    .map(|&(v, d)| {
+                        let rate = if shape == Shape::Whole && v == p.skip {
+                            0
+                        } else {
+                            bits(v.minus(pred))
+                        };
+                        let error = (0..4).filter(|&k| covers(k)).map(|k| d[k]).sum::<u32>();
+                        (error + rate * price, v)
+                    })
+                    .min_by_key(|c| c.0)
+                    .unwrap();
+                cost += value;
+                for i in 0..4 {
+                    if covers(i) {
+                        motion[i] = v;
+                        delta[i] = v.minus(pred);
+                    }
+                }
+            }
+            if cost < best {
+                best = cost;
+                p.shape = shape;
+                p.mv = motion;
+                p.mvd = delta;
+            }
+        }
+        // Evaluate intra against the original inner edges before committing
+        // pixels. Actual Intra4x4 prediction uses reconstructed neighbours.
+        if best > price * 160 && self.y.intra_cost(&src, [x, y], price, best) * 5 < best * 4 {
+            None
+        } else {
+            Some(p)
+        }
+    }
+}
+
+impl Component {
+    fn local_vector(&self, plane: Plane<'_>, [x, y]: [usize; 2], i: usize, seed: Mv) -> Mv {
+        let (bx, by) = (x + i % 2 * 8, y + i / 2 * 8);
+        let mut best = Mv((seed.0 + 2) & !3, (seed.1 + 2) & !3);
+        let mut score = u32::MAX;
+        for step in [16, 8, 4] {
+            let Mv(a, b) = best;
+            for v in [
+                best,
+                Mv(a - step, b),
+                Mv(a + step, b),
+                Mv(a, b - step),
+                Mv(a, b + step),
+            ] {
+                let (rx, ry) = (x as i32 + v.0 / 4, y as i32 + v.1 / 4);
+                if v.0.abs() > 64
+                    || v.1.abs() > 64
+                    || rx < 0
+                    || ry < 0
+                    || rx as usize > self.stride - 16
+                    || ry as usize > self.pixels.len() / self.stride - 16
+                {
+                    continue;
+                }
+                let mut sad = 0;
+                for dy in (0..8).step_by(2) {
+                    let row = (by + dy).min(self.height - 1) * plane.stride;
+                    let r = (by as i32 + dy as i32 + v.1 / 4) as usize * self.stride
+                        + (bx as i32 + v.0 / 4) as usize;
+                    for dx in (0..8).step_by(2) {
+                        sad += u32::from(
+                            plane.data[row + (bx + dx).min(self.width - 1)]
+                                .abs_diff(self.pixels[r + dx]),
+                        );
+                    }
+                    if sad >= score {
+                        break;
+                    }
+                }
+                if sad < score {
+                    score = sad;
+                    best = v;
+                }
+                if score == 0 {
+                    return best;
+                }
+            }
+        }
+        best
+    }
+
+    fn intra_cost(&self, src: &[Block; 16], [x, y]: [usize; 2], price: u32, limit: u32) -> u32 {
+        let mut total = price * 32;
+        for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
+            let idx = |a: usize, b: usize| (b / 8 * 2 + a / 8) * 4 + (b % 8 / 4) * 2 + a % 8 / 4;
+            let left: [i32; 4] = std::array::from_fn(|k| {
+                if dx > 0 {
+                    src[idx(dx - 4, dy)][4 * k + 3]
+                } else if x > 0 {
+                    self.pixels[(y + dy + k) * self.stride + x - 1].into()
+                } else {
+                    128
+                }
+            });
+            let top: [i32; 4] = std::array::from_fn(|k| {
+                if dy > 0 {
+                    src[idx(dx, dy - 4)][12 + k]
+                } else if y > 0 {
+                    self.pixels[(y - 1) * self.stride + x + dx + k].into()
+                } else {
+                    128
+                }
+            });
+            let dc = super::average(
+                (x + dx > 0).then(|| left.iter().sum()),
+                (y + dy > 0).then(|| top.iter().sum()),
+            );
+            let mut cost = satd(src[i].map(|v| v - dc));
+            if x + dx > 0 {
+                cost = cost.min(satd(std::array::from_fn(|k| src[i][k] - left[k / 4])));
+            }
+            if y + dy > 0 {
+                cost = cost.min(satd(std::array::from_fn(|k| src[i][k] - top[k % 4])));
+            }
+            total += cost;
+            if total >= limit {
+                break;
+            }
+        }
+        total
+    }
+}
+
+// Compare leaving the predictor untouched with coding its quantized residual.
+// Approximate signalling cost by significance, sign and level magnitude.
+pub(super) fn discard(residual: Block, recon: Block, levels: &Block, price: u32) -> bool {
+    let mut gain = 0;
+    let mut rate = 2;
+    for i in 0..16 {
+        let v = levels[i].unsigned_abs();
+        if v != 0 {
+            rate += 2 + 2 * v.ilog2();
+        }
+        gain += residual[i].pow(2) - (residual[i] - recon[i]).pow(2);
+    }
+    gain <= (price * price * rate) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wmedia_core::Video;
+    #[test]
+    fn moving_quadrants_select_each_partition_shape() {
+        let size = Video {
+            width: 48.try_into().unwrap(),
+            height: 48.try_into().unwrap(),
+        };
+        let mut reference = Picture::new(size);
+        let current = Picture::new(size);
+        let mut noise = 7u32;
+        for v in &mut reference.y.pixels {
+            noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (noise >> 24) as u8;
+        }
+        let zero = Mv::default();
+        let right = Mv(16, 0);
+        let down = Mv(0, 16);
+        let left = Mv(-16, 0);
+        for (shape, vectors) in [
+            (Shape::Whole, [zero; 4]),
+            (Shape::Horizontal, [zero, zero, right, right]),
+            (Shape::Vertical, [zero, right, zero, right]),
+            (Shape::Quads, [zero, right, down, left]),
+        ] {
+            let mut data = reference.y.pixels.clone();
+            for y in 16..32 {
+                for x in 16..32 {
+                    let v = vectors[(y - 16) / 8 * 2 + (x - 16) / 8];
+                    let col = (x as i32 + v.0 / 4) as usize;
+                    let row = (y as i32 + v.1 / 4) as usize;
+                    data[y * 48 + x] = reference.y.pixels[row * 48 + col];
+                }
+            }
+            let p = Prediction {
+                reference: &reference,
+                mv: [zero; 4],
+                mvd: [zero; 4],
+                shape: Shape::Whole,
+                skip: zero,
+                exact_luma: false,
+            };
+            let result = current
+                .decide(
+                    Plane {
+                        data: &data,
+                        stride: 48,
+                    },
+                    4,
+                    p,
+                    24,
+                )
+                .unwrap();
+            assert_eq!(result.shape, shape);
+            assert_eq!(result.mv, vectors);
+        }
+    }
+}

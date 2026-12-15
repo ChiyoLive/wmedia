@@ -16,13 +16,6 @@ impl Picture {
                         continue;
                     }
                     let prev = if edge == 0 { idx - across } else { idx };
-                    let base = match (self.motion[prev], self.motion[idx]) {
-                        (Some(a), Some(b)) => {
-                            u8::from(a.0.abs_diff(b.0) >= 4 || a.1.abs_diff(b.1) >= 4)
-                        }
-                        _ if edge == 0 => 4,
-                        _ => 3,
-                    };
                     let luma = (q(prev) + q(idx)).div_ceil(2);
                     let chroma = (Quant::chroma_qp(q(prev)) + Quant::chroma_qp(q(idx))).div_ceil(2);
                     for offset in (0..16).step_by(4) {
@@ -33,6 +26,19 @@ impl Picture {
                         };
                         let (a, b) = (x + dx, y + dy);
                         let i = b / 4 * (self.y.stride / 4) + a / 4;
+                        let base = match (self.motion[prev], self.motion[idx]) {
+                            (Some(p), Some(q)) => {
+                                let prev_x = (dx + 16 - usize::from(vertical)) % 16;
+                                let prev_y = (dy + 16 - usize::from(!vertical)) % 16;
+                                let left = p[prev_y / 8 * 2 + prev_x / 8];
+                                let right = q[dy / 8 * 2 + dx / 8];
+                                u8::from(
+                                    left.0.abs_diff(right.0) >= 4 || left.1.abs_diff(right.1) >= 4,
+                                )
+                            }
+                            _ if edge == 0 => 4,
+                            _ => 3,
+                        };
                         let bs = if base < 2
                             && (self.y.counts[i] != 0 || self.y.counts[i - block_step] != 0)
                         {

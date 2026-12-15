@@ -21,13 +21,15 @@ The GOP length includes the IDR. The next accepted frame consumes an IDR request
 - One filtered short-term reference, 16×16 full-pel diamond search within ±16 samples, chroma interpolation, motion-vector prediction, CAVLC residuals and P_Skip. The reconstructed planes include in-loop filtering.
 - `Cqp` sets the slice QP. `Crf` adjusts a base factor by sparse luma activity and picture type. Both accept 0–51. The factor is specific to this encoder.
 - `Cbr` starts with a full bit budget. Each accepted frame refills it at the nominal frame interval, carrying fractional bits. The controller adjusts QP, retries over-budget frames up to QP 51 and adds filler NALs for unused credit when space permits. An impossible frame returns `SubmitError::Failed(frame, Error::BufferExceeded)`. Re-encoding can increase latency. Targets are capped at 50 Mbit/s and buffers at 62.5 Mbit. The buffer must hold at least one nominal interval and the interval must allow at least 48 bits.
-- This is an initial frame-level controller. No wall-clock pacing, HRD signalling, lookahead, partition search, SIMD or worker pools. Signalled level alone does not guarantee rate conformance.
+- This is an initial frame-level controller. No wall-clock pacing, HRD signalling, lookahead, SIMD or worker pools. Signalled level alone does not guarantee rate conformance.
 
 ## Optional coding tools
 
 Use `H264Encoder::with_tools` with the same arguments as `live` and a final `CodingTools` value. The defaults preserve the CAVLC path. Set `entropy` to `Entropy::Cabac` for progressive Main profile. This changes the SPS and PPS before the first packet and uses initialization set 0 on P slices. Contexts restart on each slice and retry. The frame context and range tables use numeric data from [OpenH264 v2.6.0](https://github.com/cisco/openh264/blob/v2.6.0/codec/common/src/common_tables.cpp). Include [the BSD notice](LICENSE-OpenH264) in distributions.
 
 Enable `subpixel` to refine the integer winner at half- and quarter-sample offsets. A sparse diamond search nominates a candidate for a full visible-block cost check. The reference path uses six-tap luma filtering with an unrounded diagonal intermediate and bilinear chroma interpolation at eighth-sample resolution. Motion prediction and deblocking use quarter-sample units. Both entropy modes support refinement.
+
+Enable `mode_decision` for rate-weighted SATD comparisons between 16×16, 16×8, 8×16 and 8×8 P partitions. The encoder tries Intra4×4 on expensive P macroblocks and estimates the cost of dropping weak inter luma residuals. P_Skip still requires its inferred vector and zero coded residual. This is a single-reference approximation with a shared candidate set. It can trade quality for bitrate at the same QP.
 
 ## P2.1 scalar search and skip
 

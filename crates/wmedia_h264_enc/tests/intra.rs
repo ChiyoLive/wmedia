@@ -80,9 +80,26 @@ fn subpel_roundtrip() {
         let tools = CodingTools {
             entropy,
             subpixel: true,
+            ..CodingTools::default()
         };
         verify_tools(66, 50, &[0, 24, 41, 51], true, tools);
         verify_tools(6, 10, &[21], true, tools);
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn modes_roundtrip() {
+    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+        for subpixel in [false, true] {
+            let tools = CodingTools {
+                entropy,
+                subpixel,
+                mode_decision: true,
+            };
+            verify_tools(82, 66, &[0, 24, 41, 51], true, tools);
+            verify_tools(6, 10, &[21], true, tools);
+        }
     }
 }
 

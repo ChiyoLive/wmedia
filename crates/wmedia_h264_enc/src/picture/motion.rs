@@ -9,10 +9,49 @@ pub(super) struct Mv(pub i32, pub i32);
 #[derive(Clone, Copy)]
 pub(super) struct Prediction<'a> {
     pub reference: &'a Picture,
-    pub mv: Mv,
-    pub predictor: Mv,
+    pub mv: [Mv; 4],
+    pub mvd: [Mv; 4],
+    pub shape: Shape,
     pub skip: Mv,
     pub exact_luma: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Shape {
+    Whole,
+    Horizontal,
+    Vertical,
+    Quads,
+}
+
+impl Shape {
+    // Top-left 8×8 indices in syntax order.
+    pub fn starts(self) -> &'static [usize] {
+        match self {
+            Self::Whole => &[0],
+            Self::Horizontal => &[0, 2],
+            Self::Vertical => &[0, 1],
+            Self::Quads => &[0, 1, 2, 3],
+        }
+    }
+}
+
+impl Mv {
+    pub fn minus(self, other: Self) -> Self {
+        Self(self.0 - other.0, self.1 - other.1)
+    }
+    pub fn median([a, b, c]: [Option<Mv>; 3]) -> Mv {
+        let mut candidates = [a, b, c].into_iter().flatten();
+        let first = candidates.next().unwrap_or_default();
+        if candidates.next().is_none() {
+            return first;
+        }
+        let [a, b, c] = [a, b, c].map(Option::unwrap_or_default);
+        fn median(x: i32, y: i32, z: i32) -> i32 {
+            x + y + z - x.min(y).min(z) - x.max(y).max(z)
+        }
+        Mv(median(a.0, b.0, c.0), median(a.1, b.1, c.1))
+    }
 }
 
 const RANGE: i32 = 16;
@@ -124,7 +163,7 @@ impl Component {
 }
 
 impl Picture {
-    // H.264 §§8.4.1.1–3. Only one reference, and one partition per macroblock.
+    // H.264 §§8.4.1.1–3. Prediction for a whole 16×16 partition with one reference.
     fn predictors(&self, index: usize) -> (Mv, Mv) {
         let cols = self.y.stride / 16;
         let left = !index.is_multiple_of(cols);
@@ -140,17 +179,12 @@ impl Picture {
         } else {
             None
         };
-        let mut candidates = [a, b, c].into_iter().flatten();
-        let first = candidates.next().unwrap_or_default();
-        let predictor = if candidates.next().is_none() {
-            first
-        } else {
-            let [a, b, c] = [a, b, c].map(Option::unwrap_or_default);
-            fn median(x: i32, y: i32, z: i32) -> i32 {
-                x + y + z - x.min(y).min(z) - x.max(y).max(z)
-            }
-            Mv(median(a.0, b.0, c.0), median(a.1, b.1, c.1))
-        };
+        let (a, b, c) = (
+            a.map(|v| v[1]),
+            b.map(|v| v[2]),
+            c.map(|v| v[if index % cols + 1 < cols { 2 } else { 3 }]),
+        );
+        let predictor = Mv::median([a, b, c]);
         let skip = if !left || !top || a == Some(Mv::default()) || b == Some(Mv::default()) {
             Mv::default()
         } else {
@@ -237,9 +271,15 @@ impl Picture {
         if lowest > poor {
             let cols = r.stride / 16;
             for candidate in [
-                reference.motion[index],
-                (x != 0).then(|| self.motion[index - 1]).flatten(),
-                (y != 0).then(|| self.motion[index - cols]).flatten(),
+                reference.motion[index].map(|v| v[0]),
+                (x != 0)
+                    .then(|| self.motion[index - 1])
+                    .flatten()
+                    .map(|v| v[1]),
+                (y != 0)
+                    .then(|| self.motion[index - cols])
+                    .flatten()
+                    .map(|v| v[2]),
             ]
             .into_iter()
             .flatten()
@@ -278,8 +318,9 @@ impl Picture {
         }
         Prediction {
             reference,
-            mv: best,
-            predictor,
+            mv: [best; 4],
+            mvd: [best.minus(predictor); 4],
+            shape: Shape::Whole,
             skip,
             exact_luma: lowest == 0 && width == 16 && height == 16,
         }

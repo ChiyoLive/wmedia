@@ -35,6 +35,8 @@ pub struct CodingTools {
     pub entropy: Entropy,
     /// Refine the integer search at half- and quarter-luma resolution.
     pub subpixel: bool,
+    /// Compare inter partitions and Intra4x4 with a rate-weighted SATD cost.
+    pub mode_decision: bool,
 }
 
 /// Zero-delay encoder with a single output slot and one short-term reference.
