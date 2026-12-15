@@ -1,4 +1,4 @@
-//! AArch64 interior kernels. Row loads use checked slices, including for a
+//! AArch64 motion kernels. Row loads use checked slices, including for a
 //! four-pixel prediction with exactly three more filter samples on its right.
 use super::{Block, DspFns, Plane8, Sampling, Window};
 use std::arch::aarch64::*;
@@ -65,21 +65,63 @@ fn predict(r: Window<'_>) -> Block {
     unsafe { block(r) }
 }
 
-fn sad(src: Plane8<'_>, r: Window<'_>, sampling: Sampling, limit: u32) -> u32 {
-    if src.width != 16
-        || !r.interior(16, src.height)
-        || !std::arch::is_aarch64_feature_detected!("neon")
+// Replicate only on the slow path. A 16-wide candidate needs at most
+// 21 samples per row. Fetch from the active row, never stride padding.
+#[inline(never)]
+fn with_border<T>(r: Window<'_>, height: usize, f: impl FnOnce(Window<'_>) -> T) -> T {
+    let mut patch = [0; 21 * 21];
+    let p = r.plane;
+    let x = r.col.saturating_sub(2);
+    let left = 2usize.saturating_sub(r.col);
+    let end = left + (p.width - x).min(21 - left);
+    for (i, row) in patch
+        .as_chunks_mut::<21>()
+        .0
+        .iter_mut()
+        .take(height + 5)
+        .enumerate()
     {
+        let y = (r.row + i).saturating_sub(2).min(p.height - 1);
+        let start = y * p.stride + x;
+        let data = &p.data[start..][..end - left];
+        row[..left].fill(data[0]);
+        row[left..end].copy_from_slice(data);
+        row[end..].fill(data[data.len() - 1]);
+    }
+    f(Window {
+        plane: Plane8 {
+            data: &patch,
+            stride: 21,
+            width: 21,
+            height: height + 5,
+        },
+        col: 2,
+        row: 2,
+        dx: r.dx,
+        dy: r.dy,
+    })
+}
+
+fn sad(src: Plane8<'_>, r: Window<'_>, sampling: Sampling, limit: u32) -> u32 {
+    if src.width != 16 || !std::arch::is_aarch64_feature_detected!("neon") {
         return super::fractional_sad(src, r, sampling, limit);
     }
-    // SAFETY: NEON is available, as checked above.
-    unsafe {
-        match (r.dx, r.dy) {
-            (0, 0) => axial::<false, false>(src, r, sampling, limit),
-            (_, 0) => axial::<true, false>(src, r, sampling, limit),
-            (0, _) => axial::<false, true>(src, r, sampling, limit),
-            _ => score(src, r, sampling, limit),
+    // SAFETY: NEON is available. Axial filters need padding only along
+    // their filter direction. Mixed phases use the complete footprint.
+    let run = |w: Window<'_>| unsafe {
+        match (w.dx, w.dy) {
+            (0, 0) => axial::<false, false>(src, w, sampling, limit),
+            (_, 0) => axial::<true, false>(src, w, sampling, limit),
+            (0, _) => axial::<false, true>(src, w, sampling, limit),
+            _ => score(src, w, sampling, limit),
         }
+    };
+    if (r.dx == 0 || (r.col >= 2 && r.plane.width - r.col >= 19))
+        && (r.dy == 0 || (r.row >= 2 && r.plane.height - r.row >= src.height + 3))
+    {
+        run(r)
+    } else {
+        with_border(r, src.height, run)
     }
 }
 
@@ -199,11 +241,15 @@ fn score(src: Plane8<'_>, r: Window<'_>, sampling: Sampling, limit: u32) -> u32 
 }
 
 fn predict_mb(r: Window<'_>, dst: &mut super::Luma16) {
-    if !r.interior(16, 16) || !std::arch::is_aarch64_feature_detected!("neon") {
+    if !std::arch::is_aarch64_feature_detected!("neon") {
         return super::predict_mb(r, dst);
     }
     // SAFETY: the runtime check enables NEON. The entire 21×21 footprint fits.
-    unsafe { predict_rows(r, dst) }
+    if r.interior(16, 16) {
+        unsafe { predict_rows(r, dst) }
+    } else {
+        with_border(r, 16, |w| unsafe { predict_rows(w, dst) })
+    }
 }
 
 #[target_feature(enable = "neon")]

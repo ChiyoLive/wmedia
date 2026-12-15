@@ -251,3 +251,43 @@ fn chroma_minimum_footprint_without_padding() {
         );
     }
 }
+
+#[test]
+fn exact_edge_sad_on_short_rows_and_cropped_sources() {
+    let pixels: [u8; LEN] = std::array::from_fn(|i| ((i * 77) ^ (i * i)) as u8);
+    let scalar = DspFns::scalar();
+    let detected = DspFns::detect();
+    for height in [1, 2, 7, 8, 15, 16] {
+        let source = view(&pixels[1..], STRIDE, 16, height);
+        for (x, y, w, h) in [
+            (0, 0, 16, height),
+            (1, 1, 17, height + 1),
+            (0, 7, 23, 23),
+            (7, 0, 23, 23),
+            (7, 7, 23, 23),
+        ] {
+            let reference = view(&pixels, STRIDE, w, h);
+            for phase in 0..16 {
+                let pos = [x * 4 + phase % 4, y * 4 + phase / 4];
+                for sampling in [Sampling::Full, Sampling::Staggered] {
+                    let cost = scalar
+                        .luma_sad(source, reference, pos, sampling, u32::MAX)
+                        .unwrap();
+                    for limit in [0, cost / 2, u32::MAX] {
+                        assert_eq!(
+                            detected.luma_sad(source, reference, pos, sampling, limit),
+                            Some(cost.min(limit))
+                        );
+                    }
+                }
+                if height == 16 {
+                    let mut expected = [[0; 16]; 16];
+                    let mut actual = expected;
+                    scalar.luma_16x16(reference, pos, &mut expected).unwrap();
+                    detected.luma_16x16(reference, pos, &mut actual).unwrap();
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+}
