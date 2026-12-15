@@ -107,13 +107,14 @@ impl H264Encoder {
             Entropy::Cavlc => ParameterSets::baseline(size, interval)?,
             Entropy::Cabac => ParameterSets::main(size, interval)?,
         };
+        let dsp = wmedia_dsp::h264::DspFns::detect();
         Ok(Self {
             tools,
             rate: rate::Controller::new(mode, interval)?,
             stream: StreamDesc::for_codec::<H264>(&sets, time_base),
-            picture: Picture::new(size),
+            picture: Picture::new(size, dsp),
             slice_buffer: Vec::with_capacity(size.width.get() as usize),
-            reference: Picture::new(size),
+            reference: Picture::new(size, dsp),
             filter: true,
             interval: keyframe_interval,
             position: 0,

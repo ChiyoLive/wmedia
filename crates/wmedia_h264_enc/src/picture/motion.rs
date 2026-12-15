@@ -1,6 +1,6 @@
 use super::{Component, Picture};
 use wmedia_core::Plane;
-use wmedia_dsp::h264::Block;
+use wmedia_dsp::h264::{Block, Plane8, Sampling};
 
 /// Quarter-luma units throughout prediction, filtering and bitstream syntax.
 #[derive(Default, Copy, Clone, Debug, Eq, PartialEq)]
@@ -206,6 +206,16 @@ impl Picture {
         let r = &reference.y;
         let width = (r.width - x).min(16);
         let height = (r.height - y).min(16);
+        let source = Plane8::new(
+            Plane {
+                data: &plane.data[y * plane.stride + x..],
+                stride: plane.stride,
+            },
+            width,
+            height,
+        )
+        .expect("visible input block");
+        let coded = r.coded();
         let mut best = Mv::default();
         let mut lowest = u32::MAX;
         // Bounded diamond search. Every candidate covers a complete padded MB.
@@ -214,24 +224,28 @@ impl Picture {
             let rx = (x as i32 + mv.0 / 4) as usize;
             let ry = (y as i32 + mv.1 / 4) as usize;
             if rx > r.stride - 16
-                || ry > r.pixels.len() / r.stride - 16
+                || ry > r.coded_height - 16
                 || mv.0.abs() > 4 * RANGE
                 || mv.1.abs() > 4 * RANGE
             {
                 return;
             }
-            let mut cost = (mv.0.abs_diff(predictor.0) + mv.1.abs_diff(predictor.1)).div_ceil(2);
-            for j in 0..height {
-                let a = (y + j) * plane.stride + x;
-                let b = (ry + j) * r.stride + rx;
-                cost += plane.data[a..a + width]
-                    .iter()
-                    .zip(&r.pixels[b..b + width])
-                    .map(|(&a, &b)| u32::from(a.abs_diff(b)))
-                    .sum::<u32>();
-                if cost >= *lowest {
-                    return;
-                }
+            let bias = (mv.0.abs_diff(predictor.0) + mv.1.abs_diff(predictor.1)).div_ceil(2);
+            if bias >= *lowest {
+                return;
+            }
+            let cost = bias
+                + r.dsp
+                    .luma_sad(
+                        source,
+                        coded,
+                        [rx * 4, ry * 4],
+                        Sampling::Full,
+                        *lowest - bias,
+                    )
+                    .expect("bounded integer candidate");
+            if cost >= *lowest {
+                return;
             }
             *best = mv;
             *lowest = cost;
@@ -314,7 +328,7 @@ impl Picture {
             }
         }
         if subpixel && lowest > 0 {
-            best = r.refine(plane, [x, y], best, predictor, lowest);
+            best = r.refine(source, [x, y], best, predictor, lowest);
         }
         Prediction {
             reference,
@@ -332,42 +346,43 @@ impl Component {
     // the full integer SAD. Restrict block origins to the coded picture.
     fn refine(
         &self,
-        plane: Plane<'_>,
+        source: Plane8<'_>,
         [x, y]: [usize; 2],
         integer: Mv,
         predictor: Mv,
         limit: u32,
     ) -> Mv {
-        let (w, h) = ((self.width - x).min(16), (self.height - y).min(16));
+        let coded = self.coded();
         let cost = |mv: Mv, sparse: bool, stop: u32| {
             let (rx, ry) = (4 * x as i32 + mv.0, 4 * y as i32 + mv.1);
             if rx < 0
                 || ry < 0
                 || rx as usize > 4 * (self.stride - 16)
-                || ry as usize > 4 * (self.pixels.len() / self.stride - 16)
+                || ry as usize > 4 * (self.coded_height - 16)
                 || mv.0.abs() > 4 * RANGE
                 || mv.1.abs() > 4 * RANGE
             {
                 return u32::MAX;
             }
-            let step = if sparse { 2 } else { 1 };
-            let mut sad = (mv.0.abs_diff(predictor.0) + mv.1.abs_diff(predictor.1))
-                .div_ceil(2 * step as u32 * step as u32);
-            for j in (0..h).step_by(step) {
-                let offset = (y + j) * plane.stride + x;
-                for i in ((j / 2) % step..w).step_by(step) {
-                    sad += i32::from(plane.data[offset + i]).abs_diff(self.sample(
-                        x + i,
-                        y + j,
-                        mv,
-                        false,
-                    ));
-                }
-                if sad >= stop {
-                    break;
-                }
+            let (sampling, divisor) = if sparse {
+                (Sampling::Staggered, 8)
+            } else {
+                (Sampling::Full, 2)
+            };
+            let bias = (mv.0.abs_diff(predictor.0) + mv.1.abs_diff(predictor.1)).div_ceil(divisor);
+            if bias >= stop {
+                return stop;
             }
-            sad
+            bias + self
+                .dsp
+                .luma_sad(
+                    source,
+                    coded,
+                    [rx as usize, ry as usize],
+                    sampling,
+                    stop - bias,
+                )
+                .expect("bounded fractional candidate")
         };
         let mut best = integer;
         let mut score = cost(best, true, u32::MAX);
@@ -400,34 +415,32 @@ impl Component {
         }
     }
 
+    // Motion compensation addresses the complete coded reference, including
+    // reconstructed crop padding. Visible input and output views stay separate.
     #[inline]
-    fn sample(&self, x: usize, y: usize, mv: Mv, chroma: bool) -> i32 {
-        let shift = if chroma { 3 } else { 2 };
-        let mask = (1 << shift) - 1;
-        let (dx, dy) = ((mv.0 & mask) as u8, (mv.1 & mask) as u8);
-        let x = x as i32 + (mv.0 >> shift);
-        let y = y as i32 + (mv.1 >> shift);
-        let at = |i: i32, j: i32| {
-            let col = (x + i).clamp(0, self.stride as i32 - 1) as usize;
-            let row = (y + j).clamp(0, (self.pixels.len() / self.stride) as i32 - 1) as usize;
-            self.pixels[row * self.stride + col]
-        };
-        if chroma {
-            wmedia_dsp::h264::chroma_eighth([at(0, 0), at(1, 0), at(0, 1), at(1, 1)], dx, dy)
-        } else {
-            wmedia_dsp::h264::luma_qpel(dx, dy, at)
-        }
+    fn coded(&self) -> Plane8<'_> {
+        Plane8::new(
+            Plane {
+                data: &self.pixels,
+                stride: self.stride,
+            },
+            self.stride,
+            self.coded_height,
+        )
+        .expect("allocated coded reference")
     }
 
     pub(super) fn predict(&self, x: usize, y: usize, mv: Mv, chroma: bool) -> Block {
-        let shift = if chroma { 3 } else { 2 };
-        if (mv.0 | mv.1) & ((1 << shift) - 1) == 0 {
-            let start = (y as i32 + (mv.1 >> shift)) as usize * self.stride
-                + (x as i32 + (mv.0 >> shift)) as usize;
-            return std::array::from_fn(|i| {
-                i32::from(self.pixels[start + i / 4 * self.stride + i % 4])
-            });
+        let scale = if chroma { 8 } else { 4 };
+        let position = [
+            (x as i32 * scale + mv.0) as usize,
+            (y as i32 * scale + mv.1) as usize,
+        ];
+        if chroma {
+            self.dsp.chroma_4x4(self.coded(), position)
+        } else {
+            self.dsp.luma_4x4(self.coded(), position)
         }
-        std::array::from_fn(|i| self.sample(x + i % 4, y + i / 4, mv, chroma))
+        .expect("motion candidates stay inside the coded reference")
     }
 }

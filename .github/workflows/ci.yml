@@ -12,6 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --workspace --all-features --locked --release
+      - run: cargo bench --locked -p wmedia_dsp --bench h264 -- --test
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
   portable:
     runs-on: ubuntu-latest
@@ -26,6 +27,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - run: cargo install cargo-deny --locked
       - run: cargo deny check licenses
+      - run: cargo deny --config deny-dev.toml check licenses
   h264:
     runs-on: ubuntu-latest
     steps:

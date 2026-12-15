@@ -91,8 +91,7 @@ impl Picture {
         }
         let valid = |v: Mv| {
             (0..=(reference.stride as i32 - 16) * 4).contains(&(x as i32 * 4 + v.0))
-                && (0..=(reference.pixels.len() as i32 / reference.stride as i32 - 16) * 4)
-                    .contains(&(y as i32 * 4 + v.1))
+                && (0..=(reference.coded_height as i32 - 16) * 4).contains(&(y as i32 * 4 + v.1))
         };
         let mut add = |v| {
             if valid(v) && !candidates[..count].iter().any(|(m, _)| *m == v) {
@@ -194,7 +193,7 @@ impl Component {
                     || rx < 0
                     || ry < 0
                     || rx as usize > self.stride - 16
-                    || ry as usize > self.pixels.len() / self.stride - 16
+                    || ry as usize > self.coded_height - 16
                 {
                     continue;
                 }
@@ -292,8 +291,8 @@ mod tests {
             width: 48.try_into().unwrap(),
             height: 48.try_into().unwrap(),
         };
-        let mut reference = Picture::new(size);
-        let current = Picture::new(size);
+        let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        let current = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
         let mut noise = 7u32;
         for v in &mut reference.y.pixels {
             noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);

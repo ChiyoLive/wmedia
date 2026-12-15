@@ -1,0 +1,121 @@
+//! Native microbenchmarks. Fixtures are prepared outside the timed loops.
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use criterion::Criterion;
+    use std::hint::black_box;
+    use wmedia_core::Plane;
+    use wmedia_dsp::h264::{self, DspFns, Plane8, Sampling};
+
+    fn motion(c: &mut Criterion) {
+        let bytes: [u8; 32 * 32] = std::array::from_fn(|i| ((i * 101) ^ (i * i / 11)) as u8);
+        let reference = Plane8::new(
+            Plane {
+                data: &bytes,
+                stride: 32,
+            },
+            32,
+            32,
+        )
+        .unwrap();
+        let source = Plane8::new(
+            Plane {
+                data: &bytes[1..],
+                stride: 32,
+            },
+            16,
+            16,
+        )
+        .unwrap();
+        let mut kernels = vec![("scalar", DspFns::scalar())];
+        if !std::ptr::eq(DspFns::detect(), DspFns::scalar()) {
+            kernels.push(("detected", DspFns::detect()));
+        }
+        for (backend, table) in kernels {
+            let mut group = c.benchmark_group(format!("motion/{backend}"));
+            for (name, position, sampling, limit) in [
+                ("integer_sad", [32, 32], Sampling::Full, u32::MAX),
+                ("integer_reject", [32, 32], Sampling::Full, 500),
+                ("half_sad", [34, 32], Sampling::Full, u32::MAX),
+                ("quarter_sad", [33, 34], Sampling::Full, u32::MAX),
+                ("quarter_staggered", [33, 34], Sampling::Staggered, u32::MAX),
+                ("quarter_edge", [1, 2], Sampling::Staggered, u32::MAX),
+            ] {
+                group.bench_function(name, |b| {
+                    b.iter(|| {
+                        black_box(table)
+                            .luma_sad(
+                                black_box(source),
+                                black_box(reference),
+                                black_box(position),
+                                sampling,
+                                limit,
+                            )
+                            .unwrap()
+                    })
+                });
+            }
+            for (name, position) in [
+                ("luma_integer", [32, 32]),
+                ("luma_horizontal", [34, 32]),
+                ("luma_diagonal", [34, 34]),
+                ("luma_quarter", [33, 34]),
+                ("luma_edge", [1, 2]),
+            ] {
+                group.bench_function(name, |b| {
+                    b.iter(|| {
+                        black_box(table)
+                            .luma_4x4(black_box(reference), black_box(position))
+                            .unwrap()
+                    })
+                });
+            }
+            group.bench_function("chroma_eighth", |b| {
+                b.iter(|| {
+                    black_box(table)
+                        .chroma_4x4(black_box(reference), black_box([67, 69]))
+                        .unwrap()
+                })
+            });
+            group.finish();
+        }
+    }
+
+    fn blocks(c: &mut Criterion) {
+        let mut group = c.benchmark_group("blocks");
+        let input = std::array::from_fn(|i| (i as i32 * 47) % 511 - 255);
+        let scaled = h264::forward(input);
+        group.bench_function("forward", |b| b.iter(|| h264::forward(black_box(input))));
+        group.bench_function("inverse", |b| b.iter(|| h264::inverse(black_box(scaled))));
+        group.bench_function("satd", |b| b.iter(|| h264::satd(black_box(input))));
+        group.bench_function("hadamard_dc", |b| {
+            b.iter(|| h264::hadamard(black_box([17, 29, -41, 13])))
+        });
+        for (name, bs, chroma) in [
+            ("weak_luma", 2, false),
+            ("strong_luma", 4, false),
+            ("weak_chroma", 2, true),
+            ("strong_chroma", 4, true),
+        ] {
+            group.bench_function(name, |b| {
+                b.iter(|| {
+                    let mut line = black_box([92, 93, 94, 96, 103, 105, 107, 108]);
+                    h264::deblock(&mut line, black_box(36), black_box(bs), black_box(chroma));
+                    line
+                })
+            });
+        }
+        group.finish();
+    }
+
+    pub(super) fn run() {
+        let mut criterion = Criterion::default().configure_from_args();
+        motion(&mut criterion);
+        blocks(&mut criterion);
+        criterion.final_summary();
+    }
+}
+
+fn main() {
+    #[cfg(not(target_arch = "wasm32"))]
+    native::run();
+}

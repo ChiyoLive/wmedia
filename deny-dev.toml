@@ -1,0 +1,8 @@
+# Additional check including test/benchmark tools. Always check deny.toml
+# separately so production dependencies never inherit this exception.
+[licenses]
+include-dev = true
+allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause"]
+
+# Unicode identifier tables used by the procedural macro toolchain.
+exceptions = [{ name = "unicode-ident", version = "=1.0.27", allow = ["Unicode-3.0"] }]

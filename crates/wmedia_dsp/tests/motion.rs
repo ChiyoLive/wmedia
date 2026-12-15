@@ -1,0 +1,171 @@
+//! Compare both function tables against direct pixel formulas, including
+//! discontiguous rows and borders with no accessible byte after the last pixel.
+#![cfg(not(target_arch = "wasm32"))]
+use proptest::prelude::*;
+use wmedia_core::Plane;
+use wmedia_dsp::h264::{DspFns, Plane8, Sampling};
+
+const SIDE: usize = 23;
+const STRIDE: usize = 29;
+const LEN: usize = STRIDE * (SIDE - 1) + SIDE;
+
+fn view(data: &[u8], stride: usize, w: usize, h: usize) -> Plane8<'_> {
+    Plane8::new(Plane { data, stride }, w, h).unwrap()
+}
+
+fn pixel(data: &[u8], x: i32, y: i32) -> i32 {
+    let clamp = |i: i32| i.clamp(0, SIDE as i32 - 1) as usize;
+    i32::from(data[clamp(y) * STRIDE + clamp(x)])
+}
+
+// Independent half-pel lattice. Compute diagonals as a 36-term dot product.
+fn luma(data: &[u8], x: usize, y: usize) -> i32 {
+    let (a, b) = ((x / 4) as i32, (y / 4) as i32);
+    let taps = [1, -5, 20, 20, -5, 1];
+    let half = |i: i32, j: i32| {
+        let mut sum = 0;
+        for (r, fy) in taps.iter().enumerate() {
+            for (c, fx) in taps.iter().enumerate() {
+                let weight = |phase, index, f| {
+                    if phase == 2 {
+                        f
+                    } else if index == 2 + phase / 4 {
+                        32
+                    } else {
+                        0
+                    }
+                };
+                let w = weight(i, c as i32, *fx) * weight(j, r as i32, *fy);
+                sum += w * pixel(data, a + c as i32 - 2, b + r as i32 - 2);
+            }
+        }
+        ((sum + 512) >> 10).clamp(0, 255)
+    };
+    let (dx, dy) = ((x % 4) as i32, (y % 4) as i32);
+    if dx % 2 == 0 && dy % 2 == 0 {
+        return half(dx, dy);
+    }
+    let (first, second) = if dx % 2 != 0 && dy % 2 != 0 {
+        (half(2, dy / 2 * 4), half(dx / 2 * 4, 2))
+    } else {
+        (half(dx & !1, dy & !1), half((dx + 1) & !1, (dy + 1) & !1))
+    };
+    (first + second + 1) / 2
+}
+
+fn chroma(data: &[u8], x: usize, y: usize) -> i32 {
+    let (a, b) = ((x / 8) as i32, (y / 8) as i32);
+    let (dx, dy) = ((x % 8) as i32, (y % 8) as i32);
+    let p = pixel(data, a, b) * (8 - dx) * (8 - dy)
+        + pixel(data, a + 1, b) * dx * (8 - dy)
+        + pixel(data, a, b + 1) * (8 - dx) * dy
+        + pixel(data, a + 1, b + 1) * dx * dy;
+    (p + 32) / 64
+}
+
+#[test]
+fn every_interpolation_phase_at_borders_and_interior() {
+    let data: Vec<_> = (0..LEN).map(|i| ((i * 101) ^ (i * i / 11)) as u8).collect();
+    let reference = view(&data, STRIDE, SIDE, SIDE);
+    for table in [DspFns::scalar(), DspFns::detect()] {
+        for (x, y) in [(0, 0), (19, 19), (0, 19), (19, 0), (7, 6)] {
+            for phase in 0..64 {
+                let (a, b) = (x * 8 + phase % 8, y * 8 + phase / 8);
+                let expected =
+                    std::array::from_fn(|i| chroma(&data, a + 8 * (i % 4), b + 8 * (i / 4)));
+                assert_eq!(table.chroma_4x4(reference, [a, b]), Some(expected));
+                if phase < 16 {
+                    let (a, b) = (x * 4 + phase % 4, y * 4 + phase / 4);
+                    let expected =
+                        std::array::from_fn(|i| luma(&data, a + 4 * (i % 4), b + 4 * (i / 4)));
+                    assert_eq!(table.luma_4x4(reference, [a, b]), Some(expected));
+                }
+            }
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn cropped_motion_cost(
+        data in prop::collection::vec(any::<u8>(), LEN),
+        src in prop::collection::vec(any::<u8>(), 19 * 16),
+        width in 1..=16usize, height in 1..=16usize,
+        x in 0..32usize, y in 0..32usize,
+        limit in 0..=65280u32,
+    ) {
+        let reference = view(&data, STRIDE, SIDE, SIDE);
+        let source = view(&src[..(height - 1) * 19 + width], 19, width, height);
+        for sampling in [Sampling::Staggered, Sampling::Full] {
+            let mut sad = 0;
+            for j in 0..height {
+                for i in 0..width {
+                    if sampling == Sampling::Staggered && (j % 2 != 0 || i % 2 != j / 2 % 2) {
+                        continue;
+                    }
+                    sad += i32::from(src[j * 19 + i]).abs_diff(luma(&data, x + i * 4, y + j * 4));
+                }
+            }
+            for table in [DspFns::scalar(), DspFns::detect()] {
+                for cap in [0, limit, sad.saturating_sub(1), sad, u32::MAX] {
+                    prop_assert_eq!(
+                        table.luma_sad(source, reference, [x, y], sampling, cap),
+                        Some(sad.min(cap))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_prediction(
+        data in prop::collection::vec(any::<u8>(), LEN),
+        x in 0..160usize, y in 0..160usize,
+    ) {
+        let reference = view(&data, STRIDE, SIDE, SIDE);
+        let y4 = std::array::from_fn(|i| luma(&data, x / 2 + 4 * (i % 4), y / 2 + 4 * (i / 4)));
+        let uv4 = std::array::from_fn(|i| chroma(&data, x + 8 * (i % 4), y + 8 * (i / 4)));
+        for table in [DspFns::scalar(), DspFns::detect()] {
+            prop_assert_eq!(table.luma_4x4(reference, [x / 2, y / 2]), Some(y4));
+            prop_assert_eq!(table.chroma_4x4(reference, [x, y]), Some(uv4));
+        }
+    }
+}
+
+#[test]
+fn rejects_bad_geometry_before_dispatch() {
+    let data = [0; LEN];
+    for (stride, w, h) in [
+        (STRIDE, 0, 1),
+        (STRIDE, 1, 0),
+        (3, 4, 4),
+        (usize::MAX, 4, 2),
+        (STRIDE, SIDE + 1, SIDE),
+    ] {
+        assert!(
+            Plane8::new(
+                Plane {
+                    data: &data,
+                    stride
+                },
+                w,
+                h
+            )
+            .is_none()
+        );
+    }
+    let dsp = DspFns::detect();
+    let plane = view(&data, STRIDE, SIDE, SIDE);
+    let tiny = view(&data, 3, 3, 3);
+    assert!(dsp.luma_4x4(tiny, [0, 0]).is_none());
+    assert!(dsp.chroma_4x4(plane, [usize::MAX, 0]).is_none());
+    assert!(dsp.luma_4x4(plane, [0, 80]).is_none());
+    assert!(
+        dsp.luma_sad(plane, plane, [0, 0], Sampling::Full, 1)
+            .is_none()
+    );
+    assert!(
+        dsp.luma_sad(tiny, plane, [84, 0], Sampling::Full, 1)
+            .is_none()
+    );
+}

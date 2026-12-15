@@ -52,10 +52,13 @@ mod tests {
 
     #[test]
     fn variance_ignores_stride_padding_and_protects_flat_regions() {
-        let mut picture = Picture::new(Video {
-            width: 18.try_into().unwrap(),
-            height: 10.try_into().unwrap(),
-        });
+        let mut picture = Picture::new(
+            Video {
+                width: 18.try_into().unwrap(),
+                height: 10.try_into().unwrap(),
+            },
+            wmedia_dsp::h264::DspFns::scalar(),
+        );
         let mut pixels = [0u8; 320];
         for row in pixels.as_chunks_mut::<32>().0 {
             row[..18].fill(90);

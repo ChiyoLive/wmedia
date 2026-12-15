@@ -1,0 +1,263 @@
+//! Block-level dispatch for single-reference, progressive 8-bit motion.
+use super::{Block, chroma_eighth, luma_qpel};
+use wmedia_core::Plane;
+
+/// Read-only sample extent. Stride padding is never part of the picture.
+/// Supply coded dimensions for a reconstructed reference and the visible
+/// dimensions of the current macroblock for a search source.
+#[derive(Clone, Copy)]
+pub struct Plane8<'a> {
+    data: &'a [u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+}
+
+impl<'a> Plane8<'a> {
+    /// Validate even a short final row without requiring an external border.
+    #[inline]
+    pub fn new(plane: Plane<'a>, width: usize, height: usize) -> Option<Self> {
+        let used = height
+            .checked_sub(1)?
+            .checked_mul(plane.stride)?
+            .checked_add(width)?;
+        if width == 0 || width > plane.stride || used > plane.data.len() {
+            return None;
+        }
+        Some(Self {
+            data: &plane.data[..used],
+            stride: plane.stride,
+            width,
+            height,
+        })
+    }
+
+    // The integer footprint must fit. Taps outside the extent replicate edges.
+    #[inline]
+    fn window(self, [x, y]: [usize; 2], shift: usize, w: usize, h: usize) -> Option<Window<'a>> {
+        let (col, row) = (x >> shift, y >> shift);
+        if col > self.width.checked_sub(w)? || row > self.height.checked_sub(h)? {
+            return None;
+        }
+        let mask = (1 << shift) - 1;
+        Some(Window {
+            plane: self,
+            col,
+            row,
+            dx: (x & mask) as u8,
+            dy: (y & mask) as u8,
+        })
+    }
+}
+
+/// Which luma samples contribute to a candidate's absolute difference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sampling {
+    /// Every visible pixel.
+    Full,
+    /// Even rows, every other column, alternating the first column between rows.
+    Staggered,
+}
+
+/// Function table selected once when opening an encoder. Kernels operate on
+/// validated blocks, without indirect calls inside the pixel loop.
+pub struct DspFns {
+    luma: fn(Window<'_>) -> Block,
+    chroma: fn(Window<'_>) -> Block,
+    fractional_sad: fn(Plane8<'_>, Window<'_>, Sampling, u32) -> u32,
+}
+
+static SCALAR: DspFns = DspFns {
+    luma: luma_block,
+    chroma: chroma_block,
+    fractional_sad,
+};
+
+impl DspFns {
+    /// Portable reference implementation for differential testing.
+    pub fn scalar() -> &'static Self {
+        &SCALAR
+    }
+
+    /// Select the best available implementation. Only scalar kernels are
+    /// registered until architecture-specific implementations are verified.
+    pub fn detect() -> &'static Self {
+        Self::scalar()
+    }
+
+    /// Predict a 4×4 luma block. Coordinates are absolute quarter samples.
+    /// Returns None when the integer footprint extends beyond the reference.
+    #[inline]
+    pub fn luma_4x4(&self, reference: Plane8<'_>, position: [usize; 2]) -> Option<Block> {
+        let r = reference.window(position, 2, 4, 4)?;
+        // A plain copy is cheaper than an indirect interpolation call.
+        Some(if r.integer() {
+            r.integer_block()
+        } else {
+            (self.luma)(r)
+        })
+    }
+
+    /// Predict a 4×4 chroma block. Coordinates are absolute eighth samples.
+    /// Returns None when the integer footprint extends beyond the reference.
+    #[inline]
+    pub fn chroma_4x4(&self, reference: Plane8<'_>, position: [usize; 2]) -> Option<Block> {
+        let r = reference.window(position, 3, 4, 4)?;
+        // A plain copy is cheaper than an indirect interpolation call.
+        Some(if r.integer() {
+            r.integer_block()
+        } else {
+            (self.chroma)(r)
+        })
+    }
+
+    /// Absolute difference against a quarter-sample luma candidate, capped
+    /// at `limit`. The source may be a cropped block up to 16×16. An invalid
+    /// source size or reference footprint returns None.
+    #[inline]
+    pub fn luma_sad(
+        &self,
+        source: Plane8<'_>,
+        reference: Plane8<'_>,
+        position: [usize; 2],
+        sampling: Sampling,
+        limit: u32,
+    ) -> Option<u32> {
+        if source.width > 16 || source.height > 16 {
+            return None;
+        }
+        let window = reference.window(position, 2, source.width, source.height)?;
+        // Full integer candidates dominate the default path. Keep the
+        // early-out loop inline instead of dispatching a few rows at a time.
+        if sampling == Sampling::Full && window.integer() {
+            if source.width == 16 {
+                return Some(integer_sad(source, window, 16, limit));
+            }
+            return Some(integer_sad(source, window, source.width, limit));
+        }
+        Some((self.fractional_sad)(source, window, sampling, limit))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Window<'a> {
+    plane: Plane8<'a>,
+    col: usize,
+    row: usize,
+    dx: u8,
+    dy: u8,
+}
+
+impl Window<'_> {
+    #[inline]
+    fn integer(&self) -> bool {
+        self.dx | self.dy == 0
+    }
+
+    #[inline]
+    fn offset(&self, x: usize, y: usize) -> usize {
+        (self.row + y) * self.plane.stride + self.col + x
+    }
+
+    #[inline]
+    fn integer_block(&self) -> Block {
+        std::array::from_fn(|i| i32::from(self.plane.data[self.offset(i % 4, i / 4)]))
+    }
+
+    // Select the edge path once for the entire candidate, never per tap.
+    #[inline]
+    fn interior(&self, w: usize, h: usize) -> bool {
+        self.col >= 2
+            && self.row >= 2
+            && self.plane.width - self.col >= w + 3
+            && self.plane.height - self.row >= h + 3
+    }
+
+    #[inline]
+    fn luma<const EDGE: bool>(&self, x: usize, y: usize) -> i32 {
+        let (col, row) = (self.col + x, self.row + y);
+        let p = self.plane;
+        luma_qpel(self.dx, self.dy, |i, j| {
+            let (a, b) = if EDGE {
+                (
+                    col.saturating_add_signed(i as isize).min(p.width - 1),
+                    row.saturating_add_signed(j as isize).min(p.height - 1),
+                )
+            } else {
+                (
+                    col.wrapping_add_signed(i as isize),
+                    row.wrapping_add_signed(j as isize),
+                )
+            };
+            p.data[b * p.stride + a]
+        })
+    }
+}
+
+fn luma_block(r: Window<'_>) -> Block {
+    if r.interior(4, 4) {
+        std::array::from_fn(|i| r.luma::<false>(i % 4, i / 4))
+    } else {
+        std::array::from_fn(|i| r.luma::<true>(i % 4, i / 4))
+    }
+}
+
+fn chroma_block(r: Window<'_>) -> Block {
+    let p = r.plane;
+    std::array::from_fn(|i| {
+        let (x, y) = (r.col + i % 4, r.row + i / 4);
+        let right = (x + 1).min(p.width - 1);
+        let bottom = (y + 1).min(p.height - 1);
+        let row = |j: usize| &p.data[j * p.stride..][..p.width];
+        chroma_eighth(
+            [row(y)[x], row(y)[right], row(bottom)[x], row(bottom)[right]],
+            r.dx,
+            r.dy,
+        )
+    })
+}
+
+fn fractional_sad(src: Plane8<'_>, r: Window<'_>, sampling: Sampling, limit: u32) -> u32 {
+    if r.interior(src.width, src.height) {
+        score::<false>(src, r, sampling, limit)
+    } else {
+        score::<true>(src, r, sampling, limit)
+    }
+}
+
+#[inline]
+fn integer_sad(src: Plane8<'_>, r: Window<'_>, width: usize, limit: u32) -> u32 {
+    let mut sad = 0;
+    for y in 0..src.height {
+        let a = &src.data[y * src.stride..][..width];
+        let b = &r.plane.data[r.offset(0, y)..][..width];
+        sad += a
+            .iter()
+            .zip(b)
+            .map(|(&a, &b)| u32::from(a.abs_diff(b)))
+            .sum::<u32>();
+        if sad >= limit {
+            return limit;
+        }
+    }
+    sad
+}
+
+fn score<const EDGE: bool>(src: Plane8<'_>, r: Window<'_>, sampling: Sampling, limit: u32) -> u32 {
+    let step = if sampling == Sampling::Staggered {
+        2
+    } else {
+        1
+    };
+    let mut sad = 0;
+    for y in (0..src.height).step_by(step) {
+        let start = y * src.stride;
+        for x in ((y / 2) % step..src.width).step_by(step) {
+            sad += i32::from(src.data[start + x]).abs_diff(r.luma::<EDGE>(x, y));
+        }
+        if sad >= limit {
+            return limit;
+        }
+    }
+    sad
+}

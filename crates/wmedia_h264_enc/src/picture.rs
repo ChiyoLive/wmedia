@@ -7,7 +7,7 @@ use crate::quant::{Quant, scan};
 use crate::{CodingTools, Entropy};
 use motion::{Mv, Prediction, Shape};
 use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
-use wmedia_dsp::h264::{Block, forward};
+use wmedia_dsp::h264::{Block, DspFns, forward};
 use wmedia_h264::{Error, bits::BitWriter, cavlc};
 
 // H.264 visits the four 8×8 groups in raster order, then four blocks in each.
@@ -69,6 +69,8 @@ pub(super) struct Picture {
 }
 
 struct Component {
+    dsp: &'static DspFns,
+    coded_height: usize,
     width: usize,
     height: usize,
     stride: usize,
@@ -78,10 +80,13 @@ struct Component {
 }
 
 impl Component {
-    fn new(w: usize, h: usize, mb: usize) -> Self {
+    fn new(w: usize, h: usize, mb: usize, dsp: &'static DspFns) -> Self {
         let stride = w.next_multiple_of(mb);
-        let len = stride * h.next_multiple_of(mb);
+        let coded_height = h.next_multiple_of(mb);
+        let len = stride * coded_height;
         Self {
+            dsp,
+            coded_height,
             width: w,
             height: h,
             stride,
@@ -314,7 +319,7 @@ struct Chroma {
 }
 
 impl Picture {
-    pub fn new(size: Video) -> Self {
+    pub fn new(size: Video, dsp: &'static DspFns) -> Self {
         let (w, h) = (size.width.get() as usize, size.height.get() as usize);
         Self {
             hints: vec![Mv::default(); w.div_ceil(motion::STRIP)],
@@ -322,8 +327,8 @@ impl Picture {
             motion: vec![None; w.div_ceil(16) * h.div_ceil(16)],
             offsets: Vec::new(),
             meta: vec![Meta::default(); w.div_ceil(16) * h.div_ceil(16)],
-            y: Component::new(w, h, 16),
-            uv: std::array::from_fn(|_| Component::new(w / 2, h / 2, 8)),
+            y: Component::new(w, h, 16, dsp),
+            uv: std::array::from_fn(|_| Component::new(w / 2, h / 2, 8, dsp)),
             luma: Quant::new(0),
             chroma: Quant::new(0),
         }
