@@ -28,7 +28,7 @@ pub enum Entropy {
     Cabac,
 }
 
-/// Scalar coding tools. Defaults preserve the original live configuration.
+/// Optional coding tools. Defaults preserve the original live configuration.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodingTools {
     /// Slice entropy coding.

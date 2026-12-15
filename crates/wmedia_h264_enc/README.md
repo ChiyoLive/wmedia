@@ -1,6 +1,6 @@
 # wmedia_h264_enc
 
-A scalar, pure Rust H.264 encoder for 8-bit progressive YUV420P. Each accepted frame immediately produces one Annex B access unit. IDRs include SPS and PPS. The stream snapshot carries configuration for late consumers.
+A pure Rust H.264 encoder for 8-bit progressive YUV420P. Fractional luma motion search and prediction use NEON on supported little-endian AArch64 processors, with portable scalar fallback. Each accepted frame immediately produces one Annex B access unit. IDRs include SPS and PPS. The stream snapshot carries configuration for late consumers.
 
 ## Live IDR/P encoding
 
@@ -21,7 +21,7 @@ The GOP length includes the IDR. The next accepted frame consumes an IDR request
 - One filtered short-term reference, 16×16 full-pel diamond search within ±16 samples, chroma interpolation, motion-vector prediction, CAVLC residuals and P_Skip. The reconstructed planes include in-loop filtering.
 - `Cqp` sets the slice QP. `Crf` adjusts a base factor by sparse luma activity and picture type. Both accept 0–51. The factor is specific to this encoder.
 - `Cbr` starts with a full bit budget. Each accepted frame refills it at the nominal frame interval, carrying fractional bits. The controller adjusts QP, retries over-budget frames up to QP 51 and adds filler NALs for unused credit when space permits. An impossible frame returns `SubmitError::Failed(frame, Error::BufferExceeded)`. Re-encoding can increase latency. Targets are capped at 50 Mbit/s and buffers at 62.5 Mbit. The buffer must hold at least one nominal interval and the interval must allow at least 48 bits.
-- This is an initial frame-level controller. No wall-clock pacing, HRD signalling, lookahead, SIMD or worker pools. Signalled level alone does not guarantee rate conformance.
+- This is an initial frame-level controller. No wall-clock pacing, HRD signalling, lookahead or worker pools. Signalled level alone does not guarantee rate conformance.
 
 ## Optional coding tools
 

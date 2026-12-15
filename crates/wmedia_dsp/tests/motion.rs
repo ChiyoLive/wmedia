@@ -85,7 +85,76 @@ fn every_interpolation_phase_at_borders_and_interior() {
     }
 }
 
+#[test]
+fn selects_expected_motion_table() {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let neon = std::arch::is_aarch64_feature_detected!("neon");
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    let neon = false;
+    assert_eq!(!std::ptr::eq(DspFns::detect(), DspFns::scalar()), neon);
+}
+
+fn check_interior(data: &[u8], src: &[u8], height: usize, limit: u32) {
+    let scalar = DspFns::scalar();
+    let detected = DspFns::detect();
+    // Exactly the required halo, with the last tap on the final byte.
+    let reference = view(data, 21, 21, height + 5);
+    let source = view(src, 16, 16, height);
+    for phase in 0..16 {
+        let pos = [8 + phase % 4, 8 + phase / 4];
+        for sampling in [Sampling::Full, Sampling::Staggered] {
+            let exact = scalar
+                .luma_sad(source, reference, pos, sampling, u32::MAX)
+                .unwrap();
+            for cap in [0, limit, exact.saturating_sub(1), exact, u32::MAX] {
+                assert_eq!(
+                    detected.luma_sad(source, reference, pos, sampling, cap),
+                    Some(exact.min(cap)),
+                    "phase {phase}, height {height}, {sampling:?}, limit {cap}"
+                );
+            }
+        }
+        // Move the 4×4 prediction to the last possible interior origin.
+        if height >= 4 {
+            let bottom = [pos[0] + 12 * 4, pos[1] + (height - 4) * 4];
+            assert_eq!(
+                detected.luma_4x4(reference, bottom),
+                scalar.luma_4x4(reference, bottom)
+            );
+        }
+    }
+}
+
+#[test]
+fn extreme_filter_inputs() {
+    let src: [u8; 256] = std::array::from_fn(|i| (i * 107) as u8);
+    for value in [0, 255] {
+        check_interior(&[value; 441], &src, 16, 32768);
+        // Align an extreme pattern with the positive and negative products
+        // of the diagonal filter to exercise widening and both clip limits.
+        let positive = |i: usize| !matches!(i % 6, 1 | 4);
+        let data: [u8; 441] = std::array::from_fn(|i| {
+            if positive(i % 21) == positive(i / 21) {
+                value
+            } else {
+                255 - value
+            }
+        });
+        check_interior(&data, &src, 16, 1071);
+    }
+}
+
 proptest! {
+    #[test]
+    fn full_width_all_phases(
+        data in prop::collection::vec(any::<u8>(), 441),
+        src in prop::collection::vec(any::<u8>(), 256),
+        height in 1..=16usize,
+        limit in 0..=65280u32,
+    ) {
+        check_interior(&data, &src, height, limit);
+    }
+
     #[test]
     fn cropped_motion_cost(
         data in prop::collection::vec(any::<u8>(), LEN),

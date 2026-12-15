@@ -2,6 +2,10 @@
 use super::{Block, chroma_eighth, luma_qpel};
 use wmedia_core::Plane;
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[allow(unsafe_code)]
+mod neon;
+
 /// Read-only sample extent. Stride padding is never part of the picture.
 /// Supply coded dimensions for a reconstructed reference and the visible
 /// dimensions of the current macroblock for a search source.
@@ -79,9 +83,12 @@ impl DspFns {
         &SCALAR
     }
 
-    /// Select the best available implementation. Only scalar kernels are
-    /// registered until architecture-specific implementations are verified.
+    /// Select NEON on supported little-endian AArch64 CPUs, otherwise scalar.
     pub fn detect() -> &'static Self {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return &neon::TABLE;
+        }
         Self::scalar()
     }
 

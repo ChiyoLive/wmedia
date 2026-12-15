@@ -1,4 +1,4 @@
-//! Scalar H.264 motion, transform and filtering kernels.
+//! H.264 motion, transform and filtering kernels.
 
 mod motion;
 pub use motion::{DspFns, Plane8, Sampling};
