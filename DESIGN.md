@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh.md)
 
-> Status: design draft v1, P0 intra-only encoding implemented
+> Status: design draft v1, P1 scalar inter encoding and recording verified locally
 > License: Apache-2.0
 > Naming convention: crate, module and file names always use underscores `_`, never hyphens `-`.
 
@@ -71,7 +71,7 @@ Rules:
 
 The Rust 2024 Cargo workspace exposes `wmedia_core` by default through the `wmedia` facade. Enable other modules by feature, for example `format` or `h264_enc`. Default software implementations stay pure Rust. Platform APIs and native third-party libraries require separate opt-ins. No path links or bundles FFmpeg or x264.
 
-The current implementation includes core contracts, CPU frames and pools, time conversion, the MP4 mapping interface, scalar intra-only H.264 encoding and a [benchmark harness](crates/wmedia_bench/README.md). P0 uses Constrained Baseline, constant QP, one slice and CAVLC with deblocking disabled. Other formats, platform backends and long-term performance targets remain planned work.
+Core contracts, CPU pools, time conversion, scalar H.264 encoding, [muxing](crates/wmedia_format/README.md) and the [benchmark harness](crates/wmedia_bench/README.md) are implemented. The P0 intra-only constructor remains available. P1 live encoding uses Constrained Baseline, one CAVLC slice, one short-term reference, 16×16 full-pel search, P_Skip and in-loop deblocking. Rate control includes fixed QP, an initial spatial-activity CRF heuristic and CBR/VBV refilled at the nominal frame interval. Retry over-budget pictures at higher QP and return the input if they still cannot fit. No HRD signalling or wall-clock rate guarantee is provided.
 
 Arrows point from consumers to dependencies. The diagram expands optional facade components. The application supplies third-party adapters.
 
@@ -91,6 +91,7 @@ flowchart TD
     syntax --> core
     dsp --> core
     fmt --> core
+    fmt --> syntax
     back --> core
     app --> adapter["Third-party mapping"]
     adapter --> fmt
@@ -107,14 +108,14 @@ flowchart TD
 | `wmedia_h264` | H.264 bitstream reading and writing (bit reader/writer, Exp-Golomb), NAL, SPS/PPS/slice header, Annex B ↔ AVCC, `avcC`, CAVLC/CABAC tables | core |
 | `wmedia_h264_enc` | H.264 software encoder | core, dsp, h264 |
 | `wmedia_h264_dec` | H.264 software decoder | core, dsp, h264 |
-| `wmedia_format` | sans-IO containers and independent mappings for MP4, fMP4, FLV and later MPEG-TS | core |
+| `wmedia_format` | sans-IO containers and independent mappings for MP4, fMP4, FLV and later MPEG-TS | core, h264 |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
 | `wmedia_audio` | Resampling; adapters for Opus and platform AAC | core |
 | `wmedia_hw` | Platform hardware backends: VideoToolbox, Media Foundation, WebCodecs | core |
 | `wmedia` | Feature-gated facade | core, other components optional |
 | `wmedia_bench` | Benchmark and quality harness against x264 / FFmpeg (not published) | core, h264, h264_enc |
 
-The [downstream test crate](tests/external_codec) depends only on core. The [interoperability test](crates/wmedia_format/tests/interop.rs) implements a mapping externally and exercises retries, configuration changes, late joins and snapshot sharing through public APIs. It uses synthetic payloads. Real encoding and MP4 writing remain future work.
+The [downstream test crate](tests/external_codec) depends only on core. The [interoperability test](crates/wmedia_format/tests/interop.rs) writes synthetic samples to MP4 and fMP4 using an external mapping and checks retries, configuration changes and shared snapshots. The [recording test](crates/wmedia_format/tests/recording.rs) uses real H.264 and prepared AAC-LC for late joins, cancellation, audio offsets, configuration rejection and independent stopping (§11.2). It also checks playback of complete fragments after truncation.
 
 ## 4. H.264 software encoder (`wmedia_h264_enc`)
 
@@ -135,7 +136,7 @@ Measurement requirements:
 
 Pin the reference binary, command, input hashes, GOP, VBV, thread budget, timing window and repetitions. In P2, publish the speed tolerance, candidate selection, aggregation and pass rules for all three metrics, quality interval and interpolation method before comparisons. Mark disjoint quality ranges incomparable and add measurements. Report p95/p99 submission latency, deadline misses, in-flight frames, forced IDR spikes, bitrate convergence and concurrent load on a shared pool separately.
 
-The [P0 measurements](crates/wmedia_bench/results/README.md) compare two intra-only modes and report observed throughput and quality curves without speed matching.
+The [P0 measurements](crates/wmedia_bench/results/README.md) compare two intra-only modes and report observed throughput and quality curves without speed matching. [P1 measurements](crates/wmedia_bench/results/README.md#p1-inter-prediction) enable inter prediction and filtering. Matched-speed tests on real footage are still needed.
 
 ### 4.2 Feature scope
 

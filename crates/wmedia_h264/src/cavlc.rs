@@ -1,4 +1,4 @@
-//! Intra coded block patterns and residual syntax (ITU-T H.264 §9.2).
+//! Intra and inter coded block patterns and residual syntax (ITU-T H.264 §9.2).
 mod tables;
 use crate::{Error, bits::BitWriter};
 
@@ -8,6 +8,16 @@ pub fn intra_pattern(w: &mut BitWriter, pattern: u8) -> Result<(), Error> {
         .get(usize::from(pattern))
         .ok_or(Error::Range)?;
     w.ue((*code).into());
+    Ok(())
+}
+
+/// Map an inter coded block pattern to codeNum (H.264 Table 9-4).
+pub fn inter_pattern(w: &mut BitWriter, pattern: u8) -> Result<(), Error> {
+    const CODE: [u8; 48] = [
+        0, 2, 3, 7, 4, 8, 17, 13, 5, 18, 9, 14, 10, 15, 16, 11, 1, 32, 33, 36, 34, 37, 44, 40, 35,
+        45, 38, 41, 39, 42, 43, 19, 6, 24, 25, 20, 26, 21, 46, 28, 27, 47, 22, 29, 23, 30, 31, 12,
+    ];
+    w.ue((*CODE.get(usize::from(pattern)).ok_or(Error::Range)?).into());
     Ok(())
 }
 

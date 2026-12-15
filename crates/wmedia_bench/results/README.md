@@ -21,3 +21,14 @@ Run from the repository root with fresh output paths.
 ffmpeg -v error -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 6 -f rawvideo target/test.yuv
 cargo run --release --locked -p wmedia_bench -- target/file_sample 320 180 30 6 target/test.yuv
 ```
+
+## P1 inter prediction
+
+The [inter mode](../README.md#inter-mode) used the same M1, tool versions, QPs, input hashes and 60-frame runs as P0. Each sequence starts with one IDR followed by 59 P pictures. Each encoder used one thread, Baseline and deblocking. All 600 wmedia reconstructions matched external decoding byte for byte. [Raw measurements](p1_m1.csv) include latency and missed frame budgets.
+
+| Size | QP 30 fps | p95 ms | Frames over 16.67 ms | PSNR BD-rate | SSIM BD-rate | VMAF BD-rate |
+|---|---:|---:|---:|---:|---:|---:|
+| 1280×720 | 112.030 | 9.490 | 1/60 | −0.586% | −0.039% | +6.306% |
+| 1920×1080 | 48.287 | 22.055 | 60/60 | −1.457% | −0.958% | +5.748% |
+
+Positive values mean extra bitrate relative to x264 at equal measured quality. The synthetic pattern moves by a constant integer step, favouring the simple motion search. VMAF approaches saturation at the highest rates. The timers differ and the encoders were not speed matched. These figures do not establish P2 performance or live CBR quality.

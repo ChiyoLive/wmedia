@@ -1,6 +1,31 @@
 # wmedia_h264_enc
 
-A scalar, pure Rust, intra-only H.264 encoder for 8-bit progressive YUV420P. Each accepted frame immediately produces one Annex B access unit containing SPS, PPS and an IDR slice.
+A scalar, pure Rust H.264 encoder for 8-bit progressive YUV420P. Each accepted frame immediately produces one Annex B access unit. IDRs include SPS and PPS. The stream snapshot carries configuration for late consumers.
+
+## Live IDR/P encoding
+
+```rust
+use wmedia_core::{TimeBase,Video};
+use wmedia_h264_enc::{H264Encoder,RateControl};
+let size=Video{width:1280.try_into().unwrap(),height:720.try_into().unwrap()};
+let interval=TimeBase::new(1,60).unwrap();
+let clock=TimeBase::new(1,90_000).unwrap();
+let rate=RateControl::Cbr{bitrate:6_000_000,vbv_buffer:6_000_000};
+let mut encoder=H264Encoder::live(size,interval,clock,120,rate).unwrap();
+encoder.set_bitrate(4_500_000).unwrap();
+encoder.request_idr();
+```
+
+The GOP length includes the IDR. The next accepted frame consumes an IDR request and restarts the GOP. Backpressure, unsupported input and failed encoding leave the previous reference and request intact. A reset clears both and starts at an IDR. Bitrate updates affect the next accepted frame. The queued packet stays unchanged.
+
+- One filtered short-term reference, 16×16 full-pel diamond search within ±16 samples, chroma interpolation, motion-vector prediction, CAVLC residuals and P_Skip. The reconstructed planes include in-loop filtering.
+- `Cqp` sets the slice QP. `Crf` adjusts a base factor by sparse luma activity and picture type. Both accept 0–51. The factor is specific to this encoder.
+- `Cbr` starts with a full bit budget. Each accepted frame refills it at the nominal frame interval, carrying fractional bits. The controller adjusts QP, retries over-budget frames up to QP 51 and adds filler NALs for unused credit when space permits. An impossible frame returns `SubmitError::Failed(frame, Error::BufferExceeded)`. Re-encoding can increase latency. Targets are capped at 50 Mbit/s and buffers at 62.5 Mbit. The buffer must hold at least one nominal interval and the interval must allow at least 48 bits.
+- This is an initial frame-level controller. No wall-clock pacing, HRD signalling, lookahead, sub-pixel luma search, partition search, SIMD or worker pools. Signalled level alone does not guarantee rate conformance.
+
+## P0 intra-only compatibility
+
+`IntraEncoder::new` keeps the unfiltered, constant-QP, all-IDR comparison path. The submission and draining API below is shared by both modes.
 
 ```rust
 use wmedia_core::{Encoder, FramePool, Output, Session, TimeBase, Timestamp, Video, Yuv420p};
@@ -31,7 +56,7 @@ assert!(matches!(encoder.receive(), Ok(Output::End)));
 - Even visible dimensions, with edge replication and SPS cropping to cover non-multiple-of-16 sizes. The constructor limits picture dimensions and nominal macroblock rate for level 4.2. Constant QP has no VBV or bitrate enforcement. A signalled level does not guarantee rate conformance.
 - QP 0–51, Constrained Baseline, one slice, CAVLC, Intra4×4 vertical/horizontal/DC luma selection, chroma DC prediction, integer transforms and in-loop reconstruction. An oversized or unrepresentable block uses I_PCM. QP 0 is still lossy. Deblocking is disabled in the slice header.
 - One output slot. Drain it before sending again or recover the frame from `SubmitError::Full`. PTS maps directly to the configured packet time base. Raw Annex B cannot preserve arbitrary application timestamps by itself.
-- Picture buffers are reused. Output bitstreams still allocate. P-frames, rate control, live reconfiguration, SIMD and worker pools are future work.
+- Picture buffers are reused. Output bitstreams still allocate. Use the live constructor above for inter prediction and rate control.
 
 To compare all three reconstructed planes against a separately installed FFmpeg executable, run the following command from the repository root.
 

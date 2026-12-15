@@ -1,4 +1,7 @@
+mod filter;
+mod motion;
 use crate::quant::{Quant, scan};
+use motion::{Mv, Prediction};
 use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
 use wmedia_dsp::h264::{Block, forward};
 use wmedia_h264::{Error, bits::BitWriter, cavlc};
@@ -25,6 +28,8 @@ const LUMA: [(usize, usize); 16] = [
 const CHROMA: [(usize, usize); 4] = [(0, 0), (4, 0), (0, 4), (4, 4)];
 
 pub(super) struct Picture {
+    motion: Vec<Option<Mv>>,
+    pcm: Vec<bool>,
     y: Component,
     uv: [Component; 2],
     luma: Quant,
@@ -165,9 +170,19 @@ impl Component {
         Ok(best)
     }
 
-    fn chroma_blocks(&mut self, plane: Plane<'_>, x: usize, y: usize, q: &Quant) -> Chroma {
+    fn chroma_blocks(
+        &mut self,
+        plane: Plane<'_>,
+        x: usize,
+        y: usize,
+        q: &Quant,
+        reference: Option<(&Component, Mv)>,
+    ) -> Chroma {
         // Chroma DC reads only the outer edges of this 8×8 macroblock.
         let pred = CHROMA.map(|(dx, dy)| {
+            if let Some((r, mv)) = reference {
+                return r.predict(x + dx, y + dy, mv, true);
+            }
             let left = (x > 0).then(|| {
                 (0..4)
                     .map(|j| i32::from(self.pixels[(y + dy + j) * self.stride + x - 1]))
@@ -178,15 +193,16 @@ impl Component {
                     .map(|j| i32::from(self.pixels[(y - 1) * self.stride + x + dx + j]))
                     .sum()
             });
-            match (dx, dy, left, top) {
+            [match (dx, dy, left, top) {
                 (4, 0, _, Some(t)) => (t + 2) >> 2,
                 (0, 4, Some(l), _) => (l + 2) >> 2,
                 _ => average(left, top),
-            }
+            }; 16]
         });
         let mut blocks = std::array::from_fn::<_, 4, _>(|i| {
             let (dx, dy) = CHROMA[i];
-            forward(self.load(plane, x + dx, y + dy).map(|v| v - pred[i]))
+            let src = self.load(plane, x + dx, y + dy);
+            forward(std::array::from_fn(|j| src[j] - pred[i][j]))
         });
         let (dc, scaled) = q.chroma_dc(blocks.map(|b| b[0]));
         for (i, (dx, dy)) in CHROMA.into_iter().enumerate() {
@@ -195,7 +211,7 @@ impl Component {
             self.store(
                 x + dx,
                 y + dy,
-                [pred[i]; 16],
+                pred[i],
                 q.reconstruct(&levels, Some(scaled[i])),
             );
             blocks[i] = scan(&levels);
@@ -241,13 +257,15 @@ struct Chroma {
 }
 
 impl Picture {
-    pub fn new(size: Video, qp: u8) -> Self {
+    pub fn new(size: Video) -> Self {
         let (w, h) = (size.width.get() as usize, size.height.get() as usize);
         Self {
+            motion: vec![None; w.div_ceil(16) * h.div_ceil(16)],
+            pcm: vec![false; w.div_ceil(16) * h.div_ceil(16)],
             y: Component::new(w, h, 16),
             uv: std::array::from_fn(|_| Component::new(w / 2, h / 2, 8)),
-            luma: Quant::new(qp),
-            chroma: Quant::chroma(qp),
+            luma: Quant::new(0),
+            chroma: Quant::new(0),
         }
     }
 
@@ -255,22 +273,63 @@ impl Picture {
         [self.y.view(), self.uv[0].view(), self.uv[1].view()]
     }
 
-    pub fn encode(&mut self, w: &mut BitWriter, frame: FrameRef<'_, Yuv420p>) -> Result<(), Error> {
+    pub fn encode(
+        &mut self,
+        w: &mut BitWriter,
+        frame: FrameRef<'_, Yuv420p>,
+        reference: Option<&Self>,
+        qp: u8,
+        filter: bool,
+    ) -> Result<(), Error> {
         let [Some(y), Some(u), Some(v)] = [0, 1, 2].map(|i| frame.plane(i)) else {
             return Err(Error::Range);
         };
-        for my in (0..self.y.height).step_by(16) {
-            for mx in (0..self.y.width).step_by(16) {
-                // Try the CAVLC mode first. Escape to raw samples if it costs
-                // more than the pixels themselves or a level is unrepresentable.
-                if !w.try_bounded(384 * 8, |w| self.macroblock(w, [y, u, v], mx, my))? {
-                    w.ue(25); // I_PCM
-                    w.align_zero();
-                    self.y.pcm(w, y, mx, my, 16)?;
-                    self.uv[0].pcm(w, u, mx / 2, my / 2, 8)?;
-                    self.uv[1].pcm(w, v, mx / 2, my / 2, 8)?;
+        self.luma = Quant::new(qp);
+        self.chroma = Quant::new(Quant::chroma_qp(qp));
+        let mut run = 0;
+        for idx in 0..self.motion.len() {
+            let cols = self.y.stride / 16;
+            let (mx, my) = (idx % cols * 16, idx / cols * 16);
+            let pred = reference.map(|r| self.search(r, y, mx, my, idx));
+            let mut skip = false;
+            let coded = w.try_bounded(384 * 8, |w| {
+                if pred.is_some() {
+                    w.ue(run);
                 }
+                match self.macroblock(w, [y, u, v], mx, my, pred)? {
+                    Coding::Residual => Ok(true),
+                    Coding::Skip => {
+                        skip = true;
+                        Ok(false)
+                    }
+                    Coding::Pcm => Ok(false),
+                }
+            })?;
+            self.pcm[idx] = !coded && !skip;
+            self.motion[idx] = pred.map(|p| p.mv);
+            if skip {
+                // A zero residual already left the correct pixels and counts.
+                run += 1;
+                continue;
             }
+            if !coded {
+                if pred.is_some() {
+                    w.ue(run);
+                }
+                w.ue(if pred.is_some() { 30 } else { 25 });
+                w.align_zero();
+                self.motion[idx] = None;
+                self.y.pcm(w, y, mx, my, 16)?;
+                self.uv[0].pcm(w, u, mx / 2, my / 2, 8)?;
+                self.uv[1].pcm(w, v, mx / 2, my / 2, 8)?;
+            }
+            run = 0;
+        }
+        if run > 0 {
+            w.ue(run)
+        }
+        if filter {
+            self.filter(qp);
         }
         Ok(())
     }
@@ -281,14 +340,22 @@ impl Picture {
         [y, u, v]: [Plane<'_>; 3],
         mx: usize,
         my: usize,
-    ) -> Result<bool, Error> {
-        w.ue(0); // I_NxN, transform_size_8x8_flag absent
+        inter: Option<Prediction<'_>>,
+    ) -> Result<Coding, Error> {
+        w.ue(0); // I_NxN or P_L0_16x16
+        if let Some(p) = inter {
+            w.se(4 * (p.mv.0 - p.predictor.0));
+            w.se(4 * (p.mv.1 - p.predictor.1));
+        }
         let mut luma = [[0; 16]; 16];
         let mut pattern = 0u8;
         for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
             let (x, y0) = (mx + dx, my + dy);
             let src = self.y.load(y, x, y0);
-            let pred = self.y.luma_prediction(w, x, y0, &src)?;
+            let pred = match inter {
+                Some(p) => p.reference.y.predict(x, y0, p.mv, false),
+                None => self.y.luma_prediction(w, x, y0, &src)?,
+            };
             let residual = std::array::from_fn(|j| src[j] - pred[j]);
             let levels = self.luma.quantize(forward(residual));
             self.y
@@ -298,13 +365,27 @@ impl Picture {
             }
             luma[i] = scan(&levels);
         }
-        w.ue(0); // intra_chroma_pred_mode: DC
+        if inter.is_none() {
+            w.ue(0);
+        } // intra_chroma_pred_mode: DC
         let chroma = [
-            self.uv[0].chroma_blocks(u, mx / 2, my / 2, &self.chroma),
-            self.uv[1].chroma_blocks(v, mx / 2, my / 2, &self.chroma),
+            self.uv[0].chroma_blocks(
+                u,
+                mx / 2,
+                my / 2,
+                &self.chroma,
+                inter.map(|p| (&p.reference.uv[0], p.mv)),
+            ),
+            self.uv[1].chroma_blocks(
+                v,
+                mx / 2,
+                my / 2,
+                &self.chroma,
+                inter.map(|p| (&p.reference.uv[1], p.mv)),
+            ),
         ];
         if chroma.iter().flat_map(|c| c.dc).any(|v| v.abs() > 2063) {
-            return Ok(false);
+            return Ok(Coding::Pcm);
         }
         let has_ac = chroma.iter().any(|c| c.ac != [[0; 16]; 4]);
         let has_dc = chroma.iter().any(|c| c.dc != [0; 4]);
@@ -313,7 +394,11 @@ impl Picture {
         } else if has_dc {
             pattern |= 16;
         }
-        cavlc::intra_pattern(w, pattern)?;
+        if inter.is_some() {
+            cavlc::inter_pattern(w, pattern)?;
+        } else {
+            cavlc::intra_pattern(w, pattern)?;
+        }
         if pattern != 0 {
             w.se(0);
         } // mb_qp_delta
@@ -337,6 +422,16 @@ impl Picture {
                 )?;
             }
         }
-        Ok(true)
+        Ok(if pattern == 0 && inter.is_some_and(|p| p.mv == p.skip) {
+            Coding::Skip
+        } else {
+            Coding::Residual
+        })
     }
+}
+
+enum Coding {
+    Residual,
+    Skip,
+    Pcm,
 }

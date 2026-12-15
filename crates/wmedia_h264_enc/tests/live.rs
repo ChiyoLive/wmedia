@@ -1,0 +1,148 @@
+//! Live control and submission invariants.
+use wmedia_core::{Encoder, FramePool, Output, Session, SubmitError, TimeBase, Video};
+use wmedia_h264_enc::{Error, H264Encoder, RateControl};
+
+fn size() -> Video {
+    Video {
+        width: 64.try_into().unwrap(),
+        height: 48.try_into().unwrap(),
+    }
+}
+fn live(mode: RateControl) -> H264Encoder {
+    let tb = TimeBase::new(1, 30).unwrap();
+    H264Encoder::live(size(), tb, tb, 4, mode).unwrap()
+}
+fn drain(enc: &mut H264Encoder) -> (bool, usize) {
+    let Output::Ready(p) = enc.receive().unwrap() else {
+        panic!()
+    };
+    (p.flags.random_access, p.data.len())
+}
+
+#[test]
+fn idr_survives_backpressure_and_restarts_gop() {
+    let mut enc = live(RateControl::Cqp(27));
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let frame = pool.try_acquire().unwrap().freeze();
+    enc.send(frame.clone()).unwrap();
+    let (key, bytes) = drain(&mut enc);
+    assert!(key);
+    enc.send(frame.clone()).unwrap();
+    enc.request_idr();
+    let Err(SubmitError::Full(retry)) = enc.send(frame.clone()) else {
+        panic!()
+    };
+    let (key, p) = drain(&mut enc);
+    assert!(!key && p < bytes);
+    enc.send(retry).unwrap();
+    assert!(drain(&mut enc).0);
+    for expected in [false, false, false, true, false] {
+        enc.send(frame.clone()).unwrap();
+        assert_eq!(drain(&mut enc).0, expected);
+    }
+    enc.reset().unwrap();
+    enc.send(frame).unwrap();
+    assert!(drain(&mut enc).0);
+}
+
+#[test]
+fn change_rate_without_reopening_or_rewriting_queued_packet() {
+    let mut enc = live(RateControl::Cbr {
+        bitrate: 240_000,
+        vbv_buffer: 240_000,
+    });
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let frame = pool.try_acquire().unwrap().freeze();
+    enc.send(frame.clone()).unwrap();
+    enc.set_bitrate(120_000).unwrap();
+    assert!(enc.set_bitrate(0).is_err());
+    assert_eq!(drain(&mut enc), (true, 1000));
+    for i in 1..=60 {
+        enc.send(frame.clone()).unwrap();
+        assert_eq!(drain(&mut enc), (i % 4 == 0, 500));
+    }
+    let mut limited = live(RateControl::Cbr {
+        bitrate: 1440,
+        vbv_buffer: 48,
+    });
+    let Err(SubmitError::Failed(_, Error::BufferExceeded)) = limited.send(frame) else {
+        panic!()
+    };
+    assert!(limited.reconstruction().is_none());
+    assert!(matches!(limited.receive(), Ok(Output::NeedInput)));
+}
+
+#[test]
+fn crf_adjusts_for_detail() {
+    let mut enc = live(RateControl::Crf(28));
+    assert!(enc.set_bitrate(1).is_err());
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    enc.send(pool.try_acquire().unwrap().freeze()).unwrap();
+    let flat = enc.last_qp();
+    drain(&mut enc);
+    let mut noisy = pool.try_acquire().unwrap();
+    for row in noisy.plane_mut(0).unwrap().0.as_chunks_mut::<2>().0 {
+        row[1] = 255;
+    }
+    enc.request_idr();
+    enc.send(noisy.freeze()).unwrap();
+    assert!(enc.last_qp() > flat);
+}
+
+#[test]
+fn failed_reencode_keeps_last_reference_and_pending_request() {
+    let mut enc = live(RateControl::Cbr {
+        bitrate: 48000,
+        vbv_buffer: 1600,
+    });
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let flat = pool.try_acquire().unwrap().freeze();
+    enc.send(flat).unwrap();
+    drain(&mut enc);
+    let before = enc.reconstruction().unwrap()[0].data.to_vec();
+    let mut noisy = pool.try_acquire().unwrap();
+    let mut rng = 42u32;
+    for i in 0..3 {
+        for v in noisy.plane_mut(i).unwrap().0 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (rng >> 24) as u8;
+        }
+    }
+    enc.request_idr();
+    assert!(matches!(
+        enc.send(noisy.freeze()),
+        Err(SubmitError::Failed(_, Error::BufferExceeded))
+    ));
+    assert_eq!(enc.reconstruction().unwrap()[0].data, before);
+    let mut retry = pool.try_acquire().unwrap();
+    for i in 0..3 {
+        retry.plane_mut(i).unwrap().0.fill(0);
+    }
+    enc.send(retry.freeze()).unwrap();
+    assert!(drain(&mut enc).0);
+}
+
+#[test]
+fn fractional_rate_tracks_total_budget() {
+    let interval = TimeBase::new(1001, 30000).unwrap();
+    let mut enc = H264Encoder::live(
+        size(),
+        interval,
+        interval,
+        60,
+        RateControl::Cbr {
+            bitrate: 100_001,
+            vbv_buffer: 100_001,
+        },
+    )
+    .unwrap();
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let frame = pool.try_acquire().unwrap().freeze();
+    let mut bits = 0u64;
+    for t in 1..=120 {
+        enc.send(frame.clone()).unwrap();
+        bits += drain(&mut enc).1 as u64 * 8;
+        let target = t * 100_001 * 1001 / 30000;
+        assert!(bits.abs_diff(target) < 8);
+    }
+}

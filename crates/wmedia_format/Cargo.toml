@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 wmedia_core.workspace = true
+wmedia_h264.workspace = true
 
 [dev-dependencies]
 external_codec = { path = "../../tests/external_codec" }
+wmedia_h264_enc.workspace = true

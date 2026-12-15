@@ -38,15 +38,15 @@ impl Quant {
         }
     }
 
-    pub fn chroma(qp: u8) -> Self {
+    pub fn chroma_qp(qp: u8) -> u8 {
         const HIGH: [u8; 22] = [
             29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
         ];
-        Self::new(if qp < 30 {
+        if qp < 30 {
             qp
         } else {
             HIGH[usize::from(qp - 30)]
-        })
+        }
     }
 
     pub fn quantize(&self, block: Block) -> Block {

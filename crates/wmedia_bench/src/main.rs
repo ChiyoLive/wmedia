@@ -1,4 +1,4 @@
-//! Local P0 benchmark driver. All reference tools run as separate processes.
+//! Local benchmark driver. All reference tools run as separate processes.
 #![forbid(unsafe_code)]
 use std::{
     env,
@@ -10,7 +10,7 @@ use std::{
 };
 use wmedia_bench::{Point, bd_rate};
 use wmedia_core::{Encoder, FramePool, Output, Session, TimeBase, Timestamp, Video};
-use wmedia_h264_enc::IntraEncoder;
+use wmedia_h264_enc::{H264Encoder, RateControl};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -21,6 +21,7 @@ struct Run {
     frames: u32,
     log: File,
     vmaf: bool,
+    inter: bool,
 }
 
 impl Run {
@@ -100,7 +101,11 @@ impl Run {
 
     fn encode(&self, qp: u8, path: &str) -> Result<f64> {
         let base = TimeBase::new(1, self.fps).ok_or("invalid rate")?;
-        let mut encoder = IntraEncoder::new(self.size, base, base, qp)?;
+        let mut encoder = if self.inter {
+            H264Encoder::live(self.size, base, base, 60, RateControl::Cqp(qp))?
+        } else {
+            H264Encoder::new(self.size, base, base, qp)?
+        };
         let mut pool = FramePool::new(self.size, 1).ok_or("cannot allocate input")?;
         let mut input = BufReader::new(File::open(self.dir.join("source.yuv"))?);
         let mut file = BufWriter::new(File::create(self.dir.join(path))?);
@@ -192,14 +197,18 @@ impl Run {
                     "--profile",
                     "baseline",
                     "--keyint",
-                    "1",
+                    if self.inter { "60" } else { "1" },
                     "--threads",
                     "1",
                     "--qp",
                     &qp.to_string(),
                     "--ipratio",
                     "1",
-                    "--no-deblock",
+                    if self.inter {
+                        "--no-scenecut"
+                    } else {
+                        "--no-deblock"
+                    },
                     "--fps",
                     &self.fps.to_string(),
                     "--input-res",
@@ -320,9 +329,13 @@ fn compare(reference: &[Sample], candidate: &[Sample], quality: fn(&Sample) -> f
 }
 
 fn main() -> Result<()> {
-    let args = env::args_os().skip(1).collect::<Vec<_>>();
+    let mut args = env::args_os().skip(1).peekable();
+    let inter = args.next_if(|s| s == "--inter").is_some();
+    let args = args.collect::<Vec<_>>();
     if !(5..=6).contains(&args.len()) {
-        return Err("usage: wmedia_bench NEW_DIR WIDTH HEIGHT FPS FRAMES [INPUT.yuv]".into());
+        return Err(
+            "usage: wmedia_bench [--inter] NEW_DIR WIDTH HEIGHT FPS FRAMES [INPUT.yuv]".into(),
+        );
     }
     let num = |i: usize| -> Result<u32> { Ok(args[i].to_str().ok_or("invalid number")?.parse()?) };
     let size = Video {
@@ -346,6 +359,7 @@ fn main() -> Result<()> {
         frames,
         log,
         vmaf: false,
+        inter,
     };
     run.command("x264", &["--version"])?;
     run.command("ffmpeg", &["-version"])?;
@@ -377,7 +391,8 @@ fn main() -> Result<()> {
     let vmaf = compare(&reference, &ours, |s| {
         -10. * (1. - s.vmaf.unwrap_or(f64::NAN) / 100.).log10()
     });
-    println!("Intra-only BD-rate (%) vs x264: PSNR {psnr}, SSIM {ssim}, VMAF {vmaf}");
+    let mode = if inter { "IDR/P" } else { "Intra-only" };
+    println!("{mode} BD-rate (%) vs x264: PSNR {psnr}, SSIM {ssim}, VMAF {vmaf}");
     fs::write(
         run.dir.join("bd_rate.csv"),
         format!("psnr_percent,ssim_percent,vmaf_percent\n{psnr},{ssim},{vmaf}\n"),

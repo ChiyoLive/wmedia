@@ -1,0 +1,76 @@
+use super::{Component, Picture, Quant};
+use wmedia_dsp::h264::deblock;
+
+impl Picture {
+    pub(super) fn filter(&mut self, qp: u8) {
+        let cols = self.y.stride / 16;
+        let q = |idx: usize| if self.pcm[idx] { 0 } else { qp };
+        for idx in 0..self.motion.len() {
+            let (x, y) = (idx % cols * 16, idx / cols * 16);
+            // Raster macroblock order, vertical edges before horizontal.
+            for vertical in [true, false] {
+                let across = if vertical { 1 } else { cols };
+                let block_step = if vertical { 1 } else { self.y.stride / 4 };
+                for edge in (0..16).step_by(4) {
+                    if edge == 0 && (if vertical { x } else { y }) == 0 {
+                        continue;
+                    }
+                    let prev = if edge == 0 { idx - across } else { idx };
+                    let base = match (self.motion[prev], self.motion[idx]) {
+                        (Some(a), Some(b)) => u8::from(a != b),
+                        _ if edge == 0 => 4,
+                        _ => 3,
+                    };
+                    let luma = (q(prev) + q(idx)).div_ceil(2);
+                    let chroma = (Quant::chroma_qp(q(prev)) + Quant::chroma_qp(q(idx))).div_ceil(2);
+                    for offset in (0..16).step_by(4) {
+                        let (dx, dy) = if vertical {
+                            (edge, offset)
+                        } else {
+                            (offset, edge)
+                        };
+                        let (a, b) = (x + dx, y + dy);
+                        let i = b / 4 * (self.y.stride / 4) + a / 4;
+                        let bs = if base < 2
+                            && (self.y.counts[i] != 0 || self.y.counts[i - block_step] != 0)
+                        {
+                            2
+                        } else {
+                            base
+                        };
+                        if bs == 0 {
+                            continue;
+                        }
+                        self.y.edge(a, b, vertical, bs, luma, false);
+                        if edge % 8 == 0 {
+                            for c in &mut self.uv {
+                                c.edge(a / 2, b / 2, vertical, bs, chroma, true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Component {
+    fn edge(&mut self, x: usize, y: usize, vertical: bool, bs: u8, qp: u8, chroma: bool) {
+        if qp < 16 {
+            return;
+        }
+        let (step, along) = if vertical {
+            (1, self.stride)
+        } else {
+            (self.stride, 1)
+        };
+        for j in 0..if chroma { 2 } else { 4 } {
+            let start = y * self.stride + x + j * along - 4 * step;
+            let mut line = std::array::from_fn(|i| self.pixels[start + i * step]);
+            deblock(&mut line, qp, bs, chroma);
+            for (i, v) in line.into_iter().enumerate().take(7).skip(1) {
+                self.pixels[start + i * step] = v;
+            }
+        }
+    }
+}

@@ -24,3 +24,8 @@ pub trait Mp4CodecMapping {
         time_base: TimeBase,
     ) -> Result<StreamDesc<Self::Media>, Self::Error>;
 }
+
+pub mod flv;
+mod mp4;
+mod recording;
+pub use recording::{Container, MuxError, Recording, aac_lc};

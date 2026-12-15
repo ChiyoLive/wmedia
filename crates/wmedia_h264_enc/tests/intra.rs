@@ -57,16 +57,22 @@ fn session_and_headers() {
     assert!(matches!(enc.receive(), Ok(Output::NeedInput)));
 }
 
-fn verify(w: usize, h: usize, qps: &[u8]) {
+fn verify(w: usize, h: usize, qps: &[u8], live: bool) {
     let size = size(w as u32, h as u32);
     let base = TimeBase::new(1001, 30000).unwrap();
     let mut pool = FramePool::new(size, 1).unwrap();
     let mut stream = Vec::new();
     let mut expected = Vec::new();
     let mut rng = 123456789u32;
+    let frames = if live { 38 } else { 6 };
     for &qp in qps {
-        let mut enc = IntraEncoder::new(size, base, base, qp).unwrap();
-        for frame in 0..6 {
+        let mut enc = if live {
+            IntraEncoder::live(size, base, base, 35, wmedia_h264_enc::RateControl::Cqp(qp))
+        } else {
+            IntraEncoder::new(size, base, base, qp)
+        }
+        .unwrap();
+        for frame in 0..frames {
             let mut input = pool.try_acquire().unwrap();
             for (i, (pw, ph)) in [(w, h), (w / 2, h / 2), (w / 2, h / 2)]
                 .into_iter()
@@ -87,6 +93,10 @@ fn verify(w: usize, h: usize, qps: &[u8]) {
                                 } else {
                                     255
                                 }
+                            }
+                            6..=9 => 128,
+                            10.. => {
+                                (((x + frame) * 11 + (y + frame / 2) * 3 + i * 25) % 192 + 32) as u8
                             }
                             _ => {
                                 if x % 17 == 0 && y % 13 == 0 {
@@ -156,8 +166,8 @@ fn verify(w: usize, h: usize, qps: &[u8]) {
         let n = w * h * 3 / 2;
         panic!(
             "size {w}x{h}, qp {}, frame {}, byte {}: decoder {}, encoder {}",
-            qps[i / n / 6],
-            i / n % 6,
+            qps[i / n / frames],
+            i / n % frames,
             i % n,
             output.stdout[i],
             expected[i]
@@ -168,7 +178,15 @@ fn verify(w: usize, h: usize, qps: &[u8]) {
 #[test]
 #[ignore = "requires external ffmpeg"]
 fn independent_reconstruction() {
-    verify(2, 2, &[0, 26, 51]);
-    verify(50, 34, &(0..=51).collect::<Vec<_>>());
-    verify(320, 180, &[0, 17, 32, 51]);
+    verify(2, 2, &[0, 26, 51], false);
+    verify(50, 34, &(0..=51).collect::<Vec<_>>(), false);
+    verify(320, 180, &[0, 17, 32, 51], false);
+}
+
+#[test]
+#[ignore = "requires external ffmpeg"]
+fn filtered_inter_reconstruction() {
+    verify(2, 2, &[0, 26, 51], true);
+    verify(50, 34, &(0..=51).collect::<Vec<_>>(), true);
+    verify(320, 180, &[0, 17, 32, 51], true);
 }

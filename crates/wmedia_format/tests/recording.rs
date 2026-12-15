@@ -1,0 +1,250 @@
+//! One stream, independent live and recording consumers, no filesystem IO.
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+    sync::Arc,
+};
+use wmedia_core::{
+    Audio, Bytes, Encoder, FramePool, Output, Packet, PacketFlags, PacketTiming, StreamDesc,
+    TimeBase, Timestamp, Video,
+};
+use wmedia_format::{Container, MuxError, Recording, aac_lc};
+use wmedia_h264_enc::{H264Encoder, RateControl};
+
+const KINDS: [Container; 3] = [Container::FragmentedMp4, Container::Mp4, Container::Flv];
+
+fn audio() -> Arc<StreamDesc<Audio>> {
+    aac_lc(Audio {
+        sample_rate: 48000.try_into().unwrap(),
+        channels: 2.try_into().unwrap(),
+    })
+    .unwrap()
+}
+
+fn silence(desc: &Arc<StreamDesc<Audio>>, pts: i64) -> Packet<Audio> {
+    // One silent raw stereo AAC-LC frame, 48 kHz, 1024 samples per channel.
+    Packet {
+        stream: desc.clone(),
+        data: Bytes::from_static(&[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]),
+        timing: PacketTiming {
+            pts: Some(pts),
+            dts: Some(pts),
+            duration: Some(1024),
+        },
+        flags: PacketFlags {
+            random_access: true,
+        },
+    }
+}
+
+fn timeline(kind: Container, rate: RateControl) -> Vec<u8> {
+    let size = Video {
+        width: 66.try_into().unwrap(),
+        height: 34.try_into().unwrap(),
+    };
+    let interval = TimeBase::new(1, 30).unwrap();
+    let mut enc =
+        H264Encoder::live(size, interval, TimeBase::new(1, 90000).unwrap(), 60, rate).unwrap();
+    let mut pool = FramePool::new(size, 1).unwrap();
+    let mut live = Recording::new(Container::Flv, None).unwrap();
+    let audio = audio();
+    let mut recording = None;
+    let mut bytes = Vec::new();
+    let mut a = 0;
+    for i in 0..10 {
+        if i == 3 {
+            enc.request_idr();
+        }
+        let mut handle = pool.try_acquire().unwrap();
+        for p in 0..3 {
+            let (pixels, _) = handle.plane_mut(p).unwrap();
+            for (j, x) in pixels.iter_mut().enumerate() {
+                *x = (j + 7 * i + 31 * p) as u8;
+            }
+        }
+        let mut frame = handle.freeze();
+        frame.pts = Some(Timestamp {
+            ticks: 23110 + i as i64,
+            time_base: interval,
+        });
+        enc.send(frame).unwrap();
+        let Output::Ready(packet) = enc.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(packet.flags.random_access, i == 0 || i == 3);
+        if i == 2 {
+            let mut canceled = Recording::new(kind, None).unwrap();
+            assert!(canceled.video(&packet).unwrap().is_empty());
+            assert!(canceled.finish().unwrap().is_empty());
+            recording = Some(Recording::new(kind, Some(audio.clone())).unwrap());
+        }
+        if let Some(r) = &mut recording {
+            let chunk = r.video(&packet).unwrap();
+            assert_eq!(chunk.is_empty(), i == 2);
+            bytes.extend_from_slice(&chunk);
+            let origin = 23113 * 1600;
+            if i <= 3 {
+                assert!(r.audio(&silence(&audio, origin - 544)).unwrap().is_empty());
+            }
+            if i == 3 {
+                assert_eq!(r.video(&packet), Err(MuxError::Timestamp));
+                let mut changed = packet.clone();
+                Arc::make_mut(&mut changed.stream).media.width = 128.try_into().unwrap();
+                assert_eq!(r.video(&changed), Err(MuxError::ConfigurationChanged));
+            }
+            if i >= 3 {
+                while 480 + a * 1024 < (i as i64 - 2) * 1600 {
+                    bytes.extend_from_slice(
+                        &r.audio(&silence(&audio, origin + 480 + a * 1024)).unwrap(),
+                    );
+                    a += 1;
+                }
+            }
+        }
+        if i == 6 {
+            bytes.extend_from_slice(&recording.take().unwrap().finish().unwrap());
+        }
+        // The source epoch and live consumer must survive the stop.
+        assert_eq!(packet.timing.pts, Some((23110 + i as i64) * 3000));
+        assert!(!live.video(&packet).unwrap().is_empty());
+    }
+    assert_eq!(a, 6);
+    bytes
+}
+
+fn atoms(mut data: &[u8]) -> Vec<(&[u8], &[u8])> {
+    let mut out = vec![];
+    while data.len() >= 8 {
+        let n = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+        assert!(n >= 8);
+        if n > data.len() {
+            break;
+        }
+        out.push((&data[4..8], &data[..n]));
+        data = &data[n..];
+    }
+    out
+}
+
+#[test]
+fn late_join_and_stop() {
+    for kind in KINDS {
+        let data = timeline(kind, RateControl::Crf(24));
+        match kind {
+            Container::Flv => assert!(data.starts_with(b"FLV\x01\x05")),
+            Container::Mp4 => {
+                let boxes = atoms(&data);
+                assert_eq!(boxes.last().unwrap().0, b"moov");
+                assert_eq!(boxes.len(), 12);
+            }
+            Container::FragmentedMp4 => {
+                let boxes = atoms(&data);
+                assert_eq!(boxes[1].0, b"moov");
+                assert_eq!(boxes.len(), 22);
+                for pair in boxes[2..].as_chunks::<2>().0 {
+                    assert_eq!(pair[0].0, b"moof");
+                    assert_eq!(pair[1].0, b"mdat");
+                }
+                assert_eq!(atoms(&data[..data.len() - 1]).len(), 21);
+            }
+        }
+    }
+}
+
+fn run(name: &str, args: &[&str], bytes: &[u8]) -> String {
+    let mut child = Command::new(name)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn verify(data: &[u8], audio: usize) {
+    run(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-xerror",
+            "-err_detect",
+            "explode",
+            "-i",
+            "pipe:0",
+            "-map",
+            "0:v",
+            "-map",
+            "0:a",
+            "-f",
+            "null",
+            "-",
+        ],
+        data,
+    );
+    let packets = run(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-show_entries",
+            "packet=stream_index,pts_time,flags",
+            "-of",
+            "csv=p=0",
+            "pipe:0",
+        ],
+        data,
+    );
+    for (id, n, start, step) in [("0", 4, 0., 1. / 30.), ("1", audio, 0.01, 1024. / 48000.)] {
+        let rows: Vec<_> = packets.lines().filter(|s| s.starts_with(id)).collect();
+        assert_eq!(rows.len(), n, "{packets}");
+        assert!(rows[0].contains('K'));
+        for (i, row) in rows.iter().enumerate() {
+            let pts = row.split(',').nth(1).unwrap().parse::<f64>().unwrap();
+            assert!((pts - start - i as f64 * step).abs() < 0.00051, "{packets}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires ffprobe and ffmpeg"]
+fn independent_playback() {
+    for kind in KINDS {
+        let data = timeline(kind, RateControl::Crf(24));
+        verify(&data, 6);
+        if kind == Container::FragmentedMp4 {
+            // Simulate a torn last mdat. Discard the matching incomplete fragment.
+            let torn = atoms(&data[..data.len() - 1]);
+            let valid = torn[..torn.len() - 1]
+                .iter()
+                .map(|(_, b)| b.len())
+                .sum::<usize>();
+            verify(&data[..valid], 5);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires ffprobe and ffmpeg"]
+fn playback_with_vbv_and_filler() {
+    let data = timeline(
+        Container::FragmentedMp4,
+        RateControl::Cbr {
+            bitrate: 1_200_000,
+            vbv_buffer: 1_200_000,
+        },
+    );
+    assert!(
+        data.windows(8)
+            .any(|b| b == [0x0c, 255, 255, 255, 255, 255, 255, 255])
+    );
+    verify(&data, 6);
+}

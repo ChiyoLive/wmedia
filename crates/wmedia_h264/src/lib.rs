@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+pub mod avc;
 pub mod bits;
 pub mod cavlc;
 pub mod nal;
@@ -15,6 +16,8 @@ use wmedia_core::{Bytes, Codec, CodecId, FramingId, TimeBase, Video};
 pub enum Error {
     /// Syntax element or configuration outside the supported range.
     Range,
+    /// Even the maximum QP exceeded the available VBV budget.
+    BufferExceeded,
     /// Unexpected end of bitstream.
     Truncated,
     /// Malformed Annex B framing or emulation prevention.
@@ -25,6 +28,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Range => "unsupported H.264 syntax value or configuration",
+            Self::BufferExceeded => "frame exceeds available VBV budget",
             Self::Truncated => "truncated H.264 syntax element",
             Self::InvalidNal => "invalid H.264 NAL unit",
         })
@@ -121,16 +125,43 @@ impl ParameterSets {
 
 /// Start an IDR I-slice using PPS zero. Loop filtering is disabled in P0.
 pub fn idr_header(w: &mut BitWriter, id: u16, qp: u8) -> Result<(), Error> {
-    if qp > 51 {
+    slice_header(w, Slice::Idr(id), qp, false)
+}
+
+/// Single-reference progressive pictures with POC type 2.
+#[derive(Clone, Copy, Debug)]
+pub enum Slice {
+    /// Random access, resets frame_num to zero.
+    Idr(u16),
+    /// Short-term reference, with a four-bit frame_num.
+    Predicted(u8),
+}
+
+/// Write the slice header for the baseline parameter sets, with zero filter offsets.
+pub fn slice_header(w: &mut BitWriter, slice: Slice, qp: u8, filter: bool) -> Result<(), Error> {
+    if qp > 51 || matches!(slice, Slice::Predicted(16..)) {
         return Err(Error::Range);
     }
-    w.ue(0); // first macroblock
-    w.ue(2); // I
-    w.ue(0); // PPS
-    w.bits(0, 4)?; // frame_num
-    w.ue(id.into());
-    w.bits(0, 2)?; // reference picture marking
+    w.ue(0);
+    w.ue(if matches!(slice, Slice::Idr(_)) { 2 } else { 0 });
+    w.ue(0);
+    match slice {
+        Slice::Idr(id) => {
+            w.bits(0, 4)?;
+            w.ue(id.into());
+            w.bits(0, 2)?;
+        }
+        Slice::Predicted(num) => {
+            w.bits(num.into(), 4)?;
+            // Default reference count, no reordering, sliding window marking.
+            w.bits(0, 3)?;
+        }
+    }
     w.se(i32::from(qp) - 26);
-    w.ue(1); // disable_deblocking_filter_idc
+    w.ue(u32::from(!filter));
+    if filter {
+        w.se(0);
+        w.se(0);
+    }
     Ok(())
 }

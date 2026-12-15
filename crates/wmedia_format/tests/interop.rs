@@ -5,9 +5,9 @@ use wmedia_core::{
     Bytes, CodecId, CodecParameters, Encoder, Frame, FramePool, FramingId, Output, Packet, Session,
     StreamDesc, SubmitError, TimeBase, Timestamp, Video, Yuv420p,
 };
-use wmedia_format::Mp4CodecMapping;
+use wmedia_format::{Container, Mp4CodecMapping, Recording};
 
-// A toy entry for a fixed size video. No actual MP4 boxes are written.
+// Synthetic visual entry with a private revision byte.
 struct Mapping(Video);
 impl Mp4CodecMapping for Mapping {
     type Media = Video;
@@ -22,7 +22,14 @@ impl Mp4CodecMapping for Mapping {
         {
             return Err("unsupported descriptor");
         }
-        Ok(params.init_data.clone())
+        let mut entry = vec![0_u8; 87];
+        entry[..4].copy_from_slice(&87u32.to_be_bytes());
+        entry[4..8].copy_from_slice(b"demo");
+        entry[15] = 1;
+        entry[24..26].copy_from_slice(&(self.0.width.get() as u16).to_be_bytes());
+        entry[26..28].copy_from_slice(&(self.0.height.get() as u16).to_be_bytes());
+        entry[86] = params.init_data[0];
+        Ok(entry.into())
     }
 
     fn stream_desc(
@@ -30,7 +37,7 @@ impl Mp4CodecMapping for Mapping {
         entry: Bytes,
         time_base: TimeBase,
     ) -> Result<StreamDesc<Video>, Self::Error> {
-        if entry.len() != 1 {
+        if entry.len() != 87 || &entry[4..8] != b"demo" {
             return Err("invalid entry");
         }
         Ok(StreamDesc {
@@ -38,7 +45,7 @@ impl Mp4CodecMapping for Mapping {
             codec: CodecParameters {
                 codec: CodecId("example.org/demo"),
                 framing: FramingId("example.org/demo/frame-v1"),
-                init_data: entry,
+                init_data: entry.slice(86..),
             },
             time_base,
         })
@@ -112,13 +119,30 @@ fn late_join_after_dropped_update_preserves_both_snapshots() {
     assert_ne!(live.timing, recording.timing);
     assert!(Arc::ptr_eq(&live.stream, &recording.stream));
     assert_eq!(live.data.as_ptr(), recording.data.as_ptr());
-    assert_eq!(mapping.sample_entry(&queued.stream).unwrap().as_ref(), &[1]);
+    assert_eq!(mapping.sample_entry(&queued.stream).unwrap()[86], 1);
     let entry = mapping.sample_entry(&recording.stream).unwrap();
-    assert_eq!(entry.as_ref(), &[2]);
+    assert_eq!(entry[86], 2);
     let mut parsed = mapping
         .stream_desc(entry, recording.stream.time_base)
         .unwrap();
     assert_eq!(parsed, *recording.stream);
     parsed.codec.framing = FramingId("example.org/unknown");
     assert!(mapping.sample_entry(&parsed).is_err());
+}
+
+#[test]
+fn downstream_codec_reaches_real_mp4_tables() {
+    let (config, mut enc, frame) = fixture();
+    enc.send(frame).unwrap();
+    let mut packet = take(&mut enc);
+    let mapping = Mapping(config.size);
+    let entry = mapping.sample_entry(&packet.stream).unwrap();
+    packet.timing.duration = Some(3000);
+    for kind in [Container::Mp4, Container::FragmentedMp4] {
+        let mut mux = Recording::mapped_video(kind, None, packet.stream.clone(), &mapping).unwrap();
+        let mut bytes = mux.video(&packet).unwrap().to_vec();
+        bytes.extend_from_slice(&mux.finish().unwrap());
+        assert!(bytes.windows(entry.len()).any(|s| s == entry.as_ref()));
+        assert!(bytes.windows(10).any(|s| s == b"mdatsample"));
+    }
 }

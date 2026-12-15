@@ -1,6 +1,6 @@
 # wmedia_bench
 
-Private P0 comparison harness. Requires external `x264` and `ffmpeg` executables on PATH. VMAF is optional and detected from FFmpeg's filter list. No reference codec is linked into the Rust libraries.
+Private P0/P1 comparison harness. Requires external `x264` and `ffmpeg` executables on PATH. VMAF is optional and detected from FFmpeg's filter list. No reference codec is linked into the Rust libraries.
 
 ## Run
 
@@ -13,7 +13,16 @@ cargo run --release --locked -p wmedia_bench -- target/p0_1080 1920 1080 60 60
 
 The output directory must not already exist. Retained data includes the input, ten elementary streams, the latest reconstruction and decode scratch files, command and version logs, per-frame timing CSVs, `points.csv` and `bd_rate.csv`. Reserve disk space for at least three uncompressed sequences plus all streams. The log includes an FNV-1a 64-bit input fingerprint for reproducibility.
 
-## Measurement protocol
+## Inter mode
+
+Place `--inter` before the output directory to enable filtered IDR/P coding with a 60-frame GOP. In this mode x264 uses `--keyint 60 --no-scenecut` and its default loop filter. The other settings, verification, measurements and output files follow the protocol below.
+
+```sh
+cargo run --release --locked -p wmedia_bench -- --inter target/p1_720 1280 720 60 60
+cargo run --release --locked -p wmedia_bench -- --inter target/p1_1080 1920 1080 60 60
+```
+
+## Default intra-only measurement protocol
 
 1. Run QP 18, 24, 30, 36 and 42 once each. Both encoders use one thread, Baseline, all IDR, CAVLC and no loop filter. Reference arguments include `--preset veryfast --tune zerolatency --profile baseline --keyint 1 --threads 1 --ipratio 1 --no-deblock`. No VBV. Count all Annex B bytes, including headers.
 2. Report wmedia throughput as frames divided by total send/receive time, excluding input fill, file IO and verification. Record elapsed nanoseconds and packet size per frame. The x264 speed comes from its own summary and has a different timing boundary. Shared CI runner speeds are diagnostic only.

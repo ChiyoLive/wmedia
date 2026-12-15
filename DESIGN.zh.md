@@ -2,7 +2,7 @@
 
 [English](DESIGN.md) | 简体中文
 
-> 状态：设计草案 v1，已实现 P0 全帧内编码路径
+> 状态：设计草案 v1，P1 标量帧间编码与录制路径已通过本地验证
 > 许可证：Apache-2.0
 > 命名约定：crate、模块、文件名一律使用下划线 `_`，不使用连字符 `-`。
 
@@ -71,7 +71,7 @@ wmedia 以 **Apache-2.0** 发布，因此：
 
 Cargo workspace 采用 Rust 2024。门面 `wmedia` 默认仅导出 `wmedia_core`，通过同名模块 feature 启用其他组件，例如 `format`、`h264_enc`。默认软件实现保持纯 Rust，平台 API 和第三方原生库分别显式启用。任何路径都不链接或捆绑 FFmpeg、x264。
 
-当前已实现核心契约、CPU 帧池、时间换算、MP4 映射接口、标量 H.264 全帧内编码与[性能测试台](crates/wmedia_bench/README.md)。P0 使用 Constrained Baseline、固定 QP、单 slice 和 CAVLC，关闭去块。其余格式、平台后端和长期性能目标仍在开发计划内。
+当前已实现核心契约、CPU 帧池、时间换算、标量 H.264 编码、[封装](crates/wmedia_format/README.md)与[性能测试台](crates/wmedia_bench/README.md)。保留 P0 全帧内构造函数。P1 直播路径采用 Constrained Baseline、单 slice、CAVLC、一个短期参考帧、16×16 整像素运动搜索、P_Skip 与环路去块。支持固定 QP、按画面细节调整的初版 CRF 和按标称帧间隔补充预算的 CBR/VBV。预算不足时提高 QP 重试，仍无法容纳时退回输入。没有 HRD 信令或基于实际采集间隔的码率保证。
 
 箭头从使用方指向依赖项。图中展开了门面的可选组件，第三方适配器在应用侧组合。
 
@@ -91,6 +91,7 @@ flowchart TD
     syntax --> core
     dsp --> core
     fmt --> core
+    fmt --> syntax
     back --> core
     app --> adapter["Third-party mapping"]
     adapter --> fmt
@@ -107,14 +108,14 @@ flowchart TD
 | `wmedia_h264` | H.264 码流读写（bit reader/writer、Exp-Golomb）、NAL、SPS/PPS/slice header、Annex B ↔ AVCC、`avcC`、CAVLC/CABAC 表 | core |
 | `wmedia_h264_enc` | H.264 软件编码器 | core, dsp, h264 |
 | `wmedia_h264_dec` | H.264 软件解码器 | core, dsp, h264 |
-| `wmedia_format` | sans-IO 容器和独立格式映射，MP4、fMP4、FLV，之后 MPEG-TS | core |
+| `wmedia_format` | sans-IO 容器和独立格式映射，MP4、fMP4、FLV，之后 MPEG-TS | core, h264 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
 | `wmedia_audio` | 重采样；Opus、平台 AAC 的适配层 | core |
 | `wmedia_hw` | 平台硬件后端：VideoToolbox、Media Foundation、WebCodecs | core |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
 | `wmedia_bench` | 对比 x264 / FFmpeg 的 benchmark 与质量测试台（不发布） | core, h264, h264_enc |
 
-[第三方测试 crate](tests/external_codec) 只依赖 core。[互操作测试](crates/wmedia_format/tests/interop.rs) 在外部实现映射，通过公开接口验证提交重试、配置切换、消费者晚加入和快照共享。测试使用合成负载，不代表已能编解码或写入 MP4。
+[第三方测试 crate](tests/external_codec) 只依赖 core。[互操作测试](crates/wmedia_format/tests/interop.rs) 在外部实现映射，把合成样本写入 MP4 与 fMP4，另测重试、配置切换与快照共享。[录制测试](crates/wmedia_format/tests/recording.rs) 用真实 H.264 与预制 AAC-LC 验证 §11.2 的中途起录、取消、音频偏移、配置拒绝与停止，覆盖 fMP4 尾部截断后仅保留完整分片的场景。
 
 ## 4. H.264 软件编码器（`wmedia_h264_enc`）
 
@@ -135,7 +136,7 @@ flowchart TD
 
 固定参考程序版本、完整命令、输入摘要、GOP、VBV、线程预算、计时范围和重复次数。P2 在同速对比前公布同速容差、候选设置选择规则、三项指标的聚合与通过判据、质量区间和插值方法。无共同质量区间时标记不可比并补测。另报 p95/p99 提交至产出耗时、超时比例、在途帧数、强制 IDR 峰值、码率收敛及多路共享池负载。
 
-P0 的[初始测量](crates/wmedia_bench/results/README.md)单独比较两种全帧内模式，报告实测速度与质量曲线，尚未进行同速匹配。
+P0 的[初始测量](crates/wmedia_bench/results/README.md)单独比较两种全帧内模式，报告实测速度与质量曲线，尚未进行同速匹配。 [P1 实测](crates/wmedia_bench/results/README.md#p1-inter-prediction)启用帧间预测和去块，仍需在真实素材和相同速度下验证。
 
 ### 4.2 功能范围
 

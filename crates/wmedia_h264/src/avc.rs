@@ -1,0 +1,97 @@
+//! Conversion from the encoder's Annex B representation to AVC samples.
+use crate::{BaselineInfo, Error, nal::split_annex_b};
+use wmedia_core::Bytes;
+
+/// Validated framing for one progressive Baseline SPS and one PPS.
+#[derive(Debug)]
+pub struct AvcConfig {
+    sps: Bytes,
+    pps: Bytes,
+    info: BaselineInfo,
+}
+
+impl AvcConfig {
+    /// Extract the two parameter sets in order. Validates SPS metadata and
+    /// framing only. This does not parse the full PPS or validate slice data.
+    pub fn new(data: &[u8]) -> Result<Self, Error> {
+        let units = split_annex_b(data)?;
+        let [sps, pps] = units.as_slice() else {
+            return Err(Error::InvalidNal);
+        };
+        if pps[0] & 31 != 8 || pps.len() < 2 || sps.len() > 65535 || pps.len() > 65535 {
+            return Err(Error::InvalidNal);
+        }
+        let info = BaselineInfo::read(sps)?;
+        Ok(Self {
+            sps: Bytes::copy_from_slice(sps),
+            pps: Bytes::copy_from_slice(pps),
+            info,
+        })
+    }
+
+    /// Probed stream metadata.
+    pub fn info(&self) -> &BaselineInfo {
+        &self.info
+    }
+
+    /// AVCDecoderConfigurationRecord with four-byte NAL lengths.
+    pub fn record(&self) -> Bytes {
+        let mut out = vec![1, self.sps[1], self.sps[2], self.sps[3], 255, 225];
+        out.extend_from_slice(&(self.sps.len() as u16).to_be_bytes());
+        out.extend_from_slice(&self.sps);
+        out.push(1);
+        out.extend_from_slice(&(self.pps.len() as u16).to_be_bytes());
+        out.extend_from_slice(&self.pps);
+        out.into()
+    }
+
+    /// Convert a complete access unit to avc1 framing. Remove matching
+    /// parameter sets and require the declared random-access flag to match.
+    pub fn sample(&self, data: &[u8], random_access: bool) -> Result<Bytes, Error> {
+        let mut out = Vec::with_capacity(data.len());
+        let mut picture = false;
+        for unit in split_annex_b(data)? {
+            match unit[0] & 31 {
+                7 if unit == self.sps.as_ref() => continue,
+                8 if unit == self.pps.as_ref() => continue,
+                1 | 5 if (unit[0] & 31 == 5) == random_access && unit.len() > 1 => picture = true,
+                6 | 9 | 12 => (),
+                _ => return Err(Error::InvalidNal),
+            }
+            let n = u32::try_from(unit.len()).map_err(|_| Error::Range)?;
+            out.extend_from_slice(&n.to_be_bytes());
+            out.extend_from_slice(unit);
+        }
+        if !picture {
+            return Err(Error::InvalidNal);
+        }
+        Ok(out.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ParameterSets;
+    use wmedia_core::{TimeBase, Video};
+
+    #[test]
+    fn rejects_inconsistent_picture_and_parameter_sets() {
+        let size = Video {
+            width: 16.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
+        };
+        let sets = ParameterSets::baseline(size, TimeBase::new(1, 30).unwrap()).unwrap();
+        let config = AvcConfig::new(&sets.data).unwrap();
+        let mut access = sets.data.to_vec();
+        assert_eq!(config.sample(&access, true), Err(Error::InvalidNal));
+        access.extend_from_slice(&[0, 0, 1, 0x65, 0x80]);
+        assert_eq!(
+            config.sample(&access, true).unwrap().as_ref(),
+            [0, 0, 0, 2, 0x65, 0x80]
+        );
+        assert_eq!(config.sample(&access, false), Err(Error::InvalidNal));
+        access[sets.data.len() - 1] ^= 4;
+        assert_eq!(config.sample(&access, true), Err(Error::InvalidNal));
+    }
+}
