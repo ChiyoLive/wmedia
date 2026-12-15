@@ -39,6 +39,19 @@ The [updated curves](b_priced_quality.csv) reuse all 48 x264 rows and 16 unchang
 
 Keep this path opt-in. Live game720 improved on all three metrics, but Recording game1080 VMAF BD-rate stayed above the IP result. On camera1080 only one B picture appeared at CRF 27. More work on anchor prediction and bit allocation is needed even if every B picture were free.
 
+### Can savings on B packets alone reach the target?
+
+Keep every decoded quality point, the selected pictures and the reference curves fixed. In a temporary copy of the quality CSV replace wmedia kbps by `0.004 × (idr_bytes + inter_bytes − b_bytes)` from the corresponding cost row. Run `track_bd` on that copy. For a second comparison use `0.004 × (inter_bytes − b_bytes)`. The factor converts bytes to kbps for exactly two seconds. The table gives SSIM BD-rate. Both hypothetical columns exclude bytes required for decoding and are ineligible for acceptance.
+
+| Mode | Clip | Actual | Free B packets | Free B and IDR packets |
+|---|---|---:|---:|---:|
+| Live | game1080 | +59.4% | +53.3% | +27.1% |
+| Live | camera1080 | +51.8% | +51.5% | +42.1% |
+| Recording | game1080 | +103.7% | +85.5% | +57.2% |
+| Recording | camera1080 | +66.9% | +66.0% | +56.2% |
+
+At fixed reconstruction, even eliminating both packet classes leaves these inputs above +10%. This calculation bounds direct byte savings only. Changing anchor quality, motion compensation or placement could change later residuals. Prioritize reference P pictures and the cost of coding their residuals. Separately, two bit-exact AQ speed probes used fixed-width column sums or detected flat blocks before computing variance. Neither produced a repeatable speedup on the 720p desktop input. Both were discarded.
+
 ## Initial adaptive placement
 
 At `50145ef` only **Live screen1080** cleared the four-point check with this option enabled. No B picture was selected on either desktop clip. The [picture counts](b_cost.csv) include 595 B pictures across 48 encodes. The 48 candidate streams matched independent FFmpeg decoding in display order for all 5,760 frames. A final re-encode reproduced their SHA-256 hashes and all 72 [default hashes](tracks_quality.csv). The x264 quality rows are the original 48 buffered reference runs. Multithreaded ABR can vary, so each timing trial launches x264 again.
