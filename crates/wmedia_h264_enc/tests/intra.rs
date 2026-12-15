@@ -530,14 +530,16 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         mode_decision: true,
         variance_aq: true,
     };
-    for (count, qp, tree, rdo) in [
-        (1, 0, false, false),
-        (4, 27, false, false),
-        (2, 51, false, false),
-        (4, 27, true, false),
-        (4, 27, true, true),
-        (1, 0, false, true),
-        (2, 51, false, true),
+    for (count, qp, tree, rdo, limit) in [
+        (1, 0, false, false, 1),
+        (4, 27, false, false, 1),
+        (2, 51, false, false, 1),
+        (4, 27, true, false, 1),
+        (4, 27, true, true, 1),
+        (1, 0, false, true, 1),
+        (2, 51, false, true, 1),
+        (4, 27, true, true, 3),
+        (2, 27, false, true, 2),
     ] {
         let mut enc = IntraEncoder::high(
             size(w, h),
@@ -557,12 +559,13 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         enc.set_mb_tree(tree).unwrap();
         enc.set_rdo(rdo).unwrap();
         enc.set_directional_intra(rdo).unwrap();
-        enc.set_b_frames(true).unwrap();
+        enc.set_max_b_frames(limit).unwrap();
         let mut pool = FramePool::new(size(w, h), 11).unwrap();
         let mut stream = Vec::new();
         let mut decoded = vec![Vec::new(); frames];
         let mut outputs = 0;
         let mut reordered = 0;
+        let mut max_lead = 0;
         for n in 0..frames + 10 {
             if n < frames {
                 if n == 134 {
@@ -599,6 +602,7 @@ fn bidirectional_wrap_crop_and_forced_cut() {
             assert_eq!(packet.flags.random_access, matches!(t, 0 | 5 | 134));
             assert!(decoded[t].is_empty());
             reordered += usize::from(t != outputs);
+            max_lead = max_lead.max(t.saturating_sub(outputs));
             outputs += 1;
             stream.extend_from_slice(&packet.data);
             for (plane, width) in enc.reconstruction().unwrap().iter().zip([w, w / 2, w / 2]) {
@@ -609,6 +613,7 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         }
         assert_eq!(outputs, frames);
         assert!(reordered > 100);
+        assert_eq!(max_lead, usize::from(limit));
         assert!(matches!(enc.receive(), Ok(Output::End)));
         compare_decode(
             stream,

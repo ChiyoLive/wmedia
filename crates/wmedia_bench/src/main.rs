@@ -24,7 +24,7 @@ struct Run {
     inter: bool,
     tools: CodingTools,
     track: EncodingMode,
-    b_frames: bool,
+    b_frames: u8,
     mb_tree: bool,
     rdo: bool,
     angular: bool,
@@ -147,8 +147,8 @@ impl Run {
         if self.mb_tree {
             encoder.set_mb_tree(true)?;
         }
-        if self.b_frames {
-            encoder.set_b_frames(true)?;
+        if self.b_frames > 0 {
+            encoder.set_max_b_frames(self.b_frames)?;
         }
         let depth = self.track.lookahead();
         let mut submitted = std::collections::VecDeque::with_capacity(depth + 1);
@@ -225,7 +225,7 @@ impl Run {
             let required = !self.inter || t == 0 || t - last_idr >= 60;
             if pts.abs_diff(i64::from(t)) > u64::from(self.b_frames)
                 || (idr && pts != i64::from(t))
-                || dts != i64::from(t) - i64::from(self.b_frames)
+                || dts != i64::from(t) - i64::from(self.b_frames > 0)
                 || (required && !idr)
                 || (depth == 0 && idr != required)
             {
@@ -247,7 +247,7 @@ impl Run {
             t += 1;
             file.write_all(&packet.data)?;
             let Some(recon) = &mut recon else { continue };
-            if self.b_frames {
+            if self.b_frames > 0 {
                 use std::io::{Seek, SeekFrom};
                 recon.seek(SeekFrom::Start(pts as u64 * self.frame_len() as u64))?;
             }
@@ -478,10 +478,18 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     let name = name.strip_suffix("-angles").unwrap_or(name);
     let rdo = name.ends_with("-rdo");
     let name = name.strip_suffix("-rdo").unwrap_or(name);
-    let b_frames = matches!(name, "aq-b" | "aq-tree-b");
-    let mb_tree = matches!(name, "aq-tree" | "aq-tree-b");
-    let mut tools = wmedia_bench::coding_tools(if b_frames || mb_tree { "aq" } else { name })
-        .ok_or("unknown tool set")?;
+    let (name, b_frames) = if let Some(n) = name.strip_suffix("-b3") {
+        (n, 3)
+    } else if let Some(n) = name.strip_suffix("-b2") {
+        (n, 2)
+    } else if let Some(n) = name.strip_suffix("-b") {
+        (n, 1)
+    } else {
+        (name, 0)
+    };
+    let mb_tree = name == "aq-tree";
+    let mut tools =
+        wmedia_bench::coding_tools(if mb_tree { "aq" } else { name }).ok_or("unknown tool set")?;
     let height = arg(3)?.parse::<u32>()?;
     let frames = arg(4)?.parse::<u32>()?;
     if !matches!(height, 720 | 1080) || frames == 0 {
@@ -629,7 +637,7 @@ fn main() -> Result<()> {
         inter,
         tools,
         track: EncodingMode::ZeroLatency,
-        b_frames: false,
+        b_frames: 0,
         mb_tree: false,
         rdo: false,
         angular: false,

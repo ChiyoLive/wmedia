@@ -94,7 +94,9 @@ pub(super) struct Lookahead {
     previous: Option<Preview>,
     pub next_rate: Option<u32>,
     last_pts: Option<i64>,
-    pending_b: bool,
+    pending_b: usize,
+    span: usize,
+    max_b: usize,
     tree: Option<tree::Tree>,
 }
 
@@ -142,7 +144,8 @@ impl Lookahead {
         self.queue.clear();
         self.previous = None;
         self.last_pts = None;
-        self.pending_b = false;
+        self.pending_b = 0;
+        self.span = 0;
         self.next_rate = None;
     }
 
@@ -153,13 +156,14 @@ impl Lookahead {
         let Some(head) = self.queue.front() else {
             return Ok(Output::End);
         };
-        if self.pending_b {
+        if self.pending_b > 0 {
             let mut packet = encoder.encode(
                 &head.frame,
                 Slice::Bidirectional(encoder.next_reference),
                 9,
                 encoder.position - 1,
                 None,
+                Some([self.span - self.pending_b, self.pending_b]),
             )?;
             packet.timing.dts = head.dts;
             if let Some(entry) = self.queue.pop_front()
@@ -167,7 +171,7 @@ impl Lookahead {
             {
                 tree.spare = entry.analysis;
             }
-            self.pending_b = false;
+            self.pending_b -= 1;
             return Ok(Output::Ready(packet));
         }
         let future = self.queue.get(1);
@@ -217,29 +221,53 @@ impl Lookahead {
             && next.rate.is_none()
             && head.preview.distance(&next.preview) > REUSE_DISTANCE
             && !head.preview.cut(&next.preview)
-            && self.previous.as_ref().is_some_and(|old| {
-                old.distance(&head.preview) > REUSE_DISTANCE && !old.cut(&next.preview)
-            })
+            && let Some(old) = &self.previous
+            && old.distance(&head.preview) > REUSE_DISTANCE
+            && !old.cut(&next.preview)
         {
-            if let Some(tree) = &mut self.tree {
-                tree.plan(&mut self.queue, 1, remaining - 1, false);
+            let mut count = 1;
+            // A future anchor moves ahead of its disposable pictures.
+            // Never span a rate change, forced cut, flash or stationary pair.
+            while count < self.max_b.min(remaining as usize) {
+                let Some(later) = self.queue.get(count + 1) else {
+                    break;
+                };
+                let current = &self.queue[count].preview;
+                if later.force
+                    || later.rate.is_some()
+                    || current.cut(&later.preview)
+                    || old.cut(&later.preview)
+                    || current.distance(&later.preview) <= REUSE_DISTANCE
+                {
+                    break;
+                }
+                count += 1;
             }
-            let next = &self.queue[1];
+            if let Some(tree) = &mut self.tree {
+                tree.plan(&mut self.queue, count, remaining - count as u32, false);
+            }
+            let next = &self.queue[count];
             let mut packet = encoder.encode(
                 &next.frame,
                 Slice::Predicted(encoder.next_reference),
                 0,
-                encoder.position + 1,
+                encoder.position + count as u32,
                 next.analysis.offsets(),
+                None,
             )?;
             packet.timing.dts = self.queue[0].dts;
-            let anchor = self.queue.remove(1).expect("paired input");
-            self.queue[0].dts = anchor.dts;
+            // Rotate only after success. Decode slots follow submission order
+            // even for irregular PTS and partial groups at the end of a GOP.
+            for i in 0..count {
+                self.queue[i].dts = self.queue[i + 1].dts;
+            }
+            let anchor = self.queue.remove(count).expect("future anchor");
             if let Some(tree) = &mut self.tree {
                 tree.spare = anchor.analysis;
             }
             self.previous = Some(anchor.preview);
-            self.pending_b = true;
+            self.pending_b = count;
+            self.span = count + 1;
             return Ok(Output::Ready(packet));
         }
         if (idr || !flash)
@@ -269,6 +297,7 @@ impl Lookahead {
             } else {
                 head.analysis.offsets()
             },
+            None,
         ) {
             Ok(packet) => packet,
             Err(error) => {
@@ -313,7 +342,9 @@ impl H264Encoder {
                 queue: VecDeque::with_capacity(mode.lookahead() + 1),
                 previous: None,
                 next_rate: None,
-                pending_b: false,
+                pending_b: 0,
+                span: 0,
+                max_b: 1,
                 tree: None,
                 last_pts: None,
             })
@@ -368,11 +399,29 @@ impl H264Encoder {
         Ok(())
     }
 
+    /// Allow up to three consecutive disposable B pictures in buffered High
+    /// sessions. Zero disables reordering. The decoder still holds just one
+    /// future anchor. Selecting a new buffered mode restores a limit of one.
+    pub fn set_max_b_frames(&mut self, count: u8) -> Result<(), Error> {
+        if count > 3 {
+            return Err(Error::Range);
+        }
+        self.configure_reorder(count > 0)?;
+        if let Some(q) = &mut self.lookahead {
+            q.max_b = usize::from(count.max(1));
+        }
+        Ok(())
+    }
+
     /// Opt in to one disposable B picture between High-profile anchors.
     /// Select Live or Recording first. This changes the stream descriptor,
     /// requires strictly increasing input PTS and returns packets in decode
     /// order. The first DTS precedes the first PTS by one nominal frame.
     pub fn set_b_frames(&mut self, enabled: bool) -> Result<(), Error> {
+        self.set_max_b_frames(u8::from(enabled))
+    }
+
+    fn configure_reorder(&mut self, enabled: bool) -> Result<(), Error> {
         if self.finished || self.last_qp.is_some() || self.in_flight() != 0 {
             return Err(Error::Range);
         }

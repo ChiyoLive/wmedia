@@ -286,6 +286,7 @@ impl H264Encoder {
         offset: i8,
         display: u32,
         temporal: Option<&[i8]>,
+        distances: Option<[usize; 2]>,
     ) -> Result<Packet<Video>, Error> {
         let pts = Self::pts(self.stream.time_base, input)?;
         let idr = matches!(kind, Slice::Idr(_));
@@ -318,6 +319,7 @@ impl H264Encoder {
                 slices::Job {
                     frame: &frame,
                     temporal,
+                    distances,
                     kind,
                     poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
                     tools: self.tools,
@@ -365,7 +367,7 @@ impl H264Encoder {
         self.joined.take();
         if matches!(kind, Slice::Bidirectional(_)) {
             for band in &mut self.bands {
-                band.present_b();
+                band.present_b(distances.is_some_and(|d| d[1] > 1));
             }
         } else if matches!(kind, Slice::Disposable(_)) {
             // Retain a diagnostic copy across retries, without replacing
@@ -458,7 +460,7 @@ impl Encoder for H264Encoder {
         } else {
             Slice::Predicted(self.next_reference)
         };
-        match self.encode(&frame, kind, 0, 0, None) {
+        match self.encode(&frame, kind, 0, 0, None, None) {
             Ok(packet) => {
                 self.force = false;
                 self.ready = Some(packet);

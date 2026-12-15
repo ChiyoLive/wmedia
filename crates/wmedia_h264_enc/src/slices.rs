@@ -4,6 +4,12 @@ use crate::{CodingTools, Entropy, Error, Picture, Trial};
 use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
 use wmedia_h264::{Slice, bits::BitWriter, independent_header, progressive_header};
 
+enum Display {
+    Anchor,
+    Intermediate,
+    Last,
+}
+
 pub(super) struct Band {
     top: usize,
     size: Video,
@@ -12,7 +18,8 @@ pub(super) struct Band {
     reference: Picture,
     past: Option<Box<Picture>>,
     scratch: crate::picture::Scratch,
-    display_past: bool,
+    display: Display,
+    intermediate: Option<Box<Picture>>,
     neighbours: [usize; 2],
     pub rbsp: Vec<u8>,
 }
@@ -20,6 +27,7 @@ pub(super) struct Band {
 #[derive(Clone, Copy)]
 pub(super) struct Job<'a> {
     pub temporal: Option<&'a [i8]>,
+    pub distances: Option<[usize; 2]>,
     pub frame: &'a FrameRef<'a, Yuv420p>,
     pub kind: Slice,
     pub poc: Option<u8>,
@@ -70,7 +78,8 @@ impl Band {
                     neighbours,
                     past: None,
                     scratch: Default::default(),
-                    display_past: false,
+                    display: Display::Anchor,
+                    intermediate: None,
                     reference: picture(),
                     rbsp: Vec::with_capacity(size.width.get() as usize),
                 })
@@ -83,7 +92,8 @@ impl Band {
     }
 
     pub fn clear_reorder(&mut self) {
-        self.display_past = false;
+        self.display = Display::Anchor;
+        self.intermediate = None;
         self.scratch = Default::default();
         self.past = None;
     }
@@ -175,19 +185,32 @@ impl Band {
         Ok(trial)
     }
 
-    // A disposable B closes the pair. Reuse the retired anchor for the
-    // next trial and keep the B reconstruction intact even if it fails.
-    pub fn present_b(&mut self) {
-        std::mem::swap(
-            &mut self.current,
-            self.past.as_deref_mut().expect("B reference pair"),
-        );
-        self.display_past = true;
+    // Retire the old anchor only on the final B. Earlier Bs need a
+    // separate display slot so the next failed trial cannot overwrite
+    // the last reconstruction or either motion reference.
+    pub fn present_b(&mut self, more: bool) {
+        let slot = if more {
+            self.display = Display::Intermediate;
+            self.intermediate.get_or_insert_with(|| {
+                let mut work = Picture::band(
+                    self.size,
+                    wmedia_dsp::h264::DspFns::detect(),
+                    self.neighbours,
+                );
+                work.independent = self.current.independent;
+                work.high = self.current.high;
+                Box::new(work)
+            })
+        } else {
+            self.display = Display::Last;
+            self.past.as_mut().expect("B reference pair")
+        };
+        std::mem::swap(&mut self.current, slot.as_mut());
     }
 
     pub fn commit(bands: &mut [Self]) {
         for band in &mut *bands {
-            band.display_past = false;
+            band.display = Display::Anchor;
             std::mem::swap(&mut band.current, &mut band.reference);
             if let Some(past) = band.past.as_deref_mut() {
                 std::mem::swap(&mut band.current, past);
@@ -202,10 +225,16 @@ impl Band {
     pub fn planes(&self, disposable: bool) -> [Plane<'_>; 3] {
         if disposable {
             self.current.planes()
-        } else if self.display_past {
-            self.past.as_deref().expect("last B picture").planes()
         } else {
-            self.reference.planes()
+            match self.display {
+                Display::Anchor => self.reference.planes(),
+                Display::Last => self.past.as_deref().expect("last B picture").planes(),
+                Display::Intermediate => self
+                    .intermediate
+                    .as_deref()
+                    .expect("intermediate B")
+                    .planes(),
+            }
         }
     }
 }
@@ -292,9 +321,17 @@ fn first_b_trial_retains_both_anchors_across_retries() {
     assert_eq!(pixels(&band.current), work);
     assert_eq!(pixels(band.past.as_ref().unwrap()), past);
     assert_eq!(pixels(&band.reference), future);
-    band.present_b();
+    band.present_b(true);
     assert_eq!(band.planes(false)[0].data.as_ptr(), work);
+    band.prepare_b();
+    assert_eq!(pixels(band.past.as_ref().unwrap()), past);
+    assert_eq!(pixels(&band.reference), future);
+    let last = pixels(&band.current);
+    assert_ne!(last, work);
+    band.present_b(false);
+    assert_eq!(band.planes(false)[0].data.as_ptr(), last);
     band.clear_reorder();
+    assert!(band.intermediate.is_none());
     assert!(band.past.is_none());
     assert_eq!(band.planes(false)[0].data.as_ptr(), future);
 }

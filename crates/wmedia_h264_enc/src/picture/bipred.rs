@@ -26,6 +26,7 @@ struct MotionCost {
     predictor: [Mv; 2],
     direct: Option<Motion>,
     price: u32,
+    distances: [usize; 2],
 }
 
 impl MotionCost {
@@ -127,6 +128,7 @@ impl Picture {
                 predictor,
                 direct,
                 price: price.min(12),
+                distances: job.distances.expect("B distances"),
             };
             trial.load(&self.y, planes[0], x, y);
             let (mut selected, cost) = trial.choose(
@@ -243,6 +245,7 @@ impl LumaTrial {
         let mut rate = [0; 2];
         let MotionCost {
             price,
+            distances,
             predictor,
             direct,
         } = rates;
@@ -250,12 +253,17 @@ impl LumaTrial {
         let seed = refs[1].motion[idx].map(|m| m[0]).unwrap_or_default();
         for l in 0..2 {
             let r = refs[l];
-            let div = if l == 0 { 2 } else { -2 };
+            let div = (distances[0] + distances[1]) as i32;
+            let factor = if l == 0 {
+                distances[0] as i32
+            } else {
+                -(distances[1] as i32)
+            };
             let candidates = [
                 predictor[l],
                 hint[l],
                 Mv::default(),
-                Mv(seed.0 / div, seed.1 / div),
+                Mv(seed.0 * factor / div, seed.1 * factor / div),
             ];
             for (i, &v) in candidates.iter().enumerate() {
                 if candidates[..i].contains(&v) {
@@ -356,6 +364,7 @@ mod tests {
                 predictor,
                 direct,
                 price: 8,
+                distances: [1, 1],
             };
             let (selected, _) = trial.choose([&past, future], [0, 0], 0, predictor, rates);
             assert_eq!(selected, expected);

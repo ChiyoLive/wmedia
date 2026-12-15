@@ -473,3 +473,71 @@ fn rdo_requires_buffered_high_mode_decision_and_survives_reset() {
         assert_eq!(control, run(&mut enc));
     }
 }
+
+#[test]
+fn longer_b_groups_preserve_decode_slots_and_stop_before_controls() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let mut enc = H264Encoder::high(
+        size(),
+        time(),
+        time(),
+        30,
+        RateControl::Abr {
+            bitrate: 480000,
+            vbv_buffer: 480000,
+        },
+        CodingTools {
+            entropy: Entropy::Cabac,
+            ..Default::default()
+        },
+        1.try_into().unwrap(),
+    )
+    .unwrap();
+    assert!(enc.set_max_b_frames(3).is_err());
+    enc.set_encoding_mode(EncodingMode::Recording).unwrap();
+    enc.set_max_b_frames(3).unwrap();
+    assert!(enc.set_max_b_frames(4).is_err());
+    let mut pool = FramePool::new(size(), 16).unwrap();
+    let pts = [0, 1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 66, 78, 91, 105];
+    for (i, t) in pts.into_iter().enumerate() {
+        if i == 8 {
+            enc.request_idr();
+        }
+        if i == 11 {
+            enc.set_bitrate(420000).unwrap();
+        }
+        enc.send(input(&mut pool, t, 20 + 10 * (i % 4) as u8))
+            .unwrap();
+    }
+    enc.finish().unwrap();
+    assert!(enc.set_max_b_frames(0).is_err());
+    for (i, k) in [0, 4, 1, 2, 3, 7, 5, 6, 8, 10, 9, 11, 14, 12, 13]
+        .into_iter()
+        .enumerate()
+    {
+        let Output::Ready(packet) = enc.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(packet.timing.pts, Some(pts[k]));
+        assert_eq!(
+            packet.timing.dts,
+            Some(if i == 0 { -1 } else { pts[i - 1] })
+        );
+        assert_eq!(packet.flags.random_access, matches!(k, 0 | 8));
+    }
+    assert!(matches!(enc.receive(), Ok(Output::End)));
+    enc.reset().unwrap();
+    for i in 0..5 {
+        enc.send(input(&mut pool, i, 40 + 10 * (i % 4) as u8))
+            .unwrap();
+    }
+    enc.finish().unwrap();
+    assert!(matches!(enc.receive(), Ok(Output::Ready(_))));
+    let Output::Ready(anchor) = enc.receive().unwrap() else {
+        panic!()
+    };
+    assert_eq!(anchor.timing.pts, Some(4));
+    enc.reset().unwrap();
+    assert_eq!(enc.in_flight(), 0);
+    enc.set_max_b_frames(0).unwrap();
+}
