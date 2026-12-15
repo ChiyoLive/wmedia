@@ -27,9 +27,15 @@ const LUMA: [(usize, usize); 16] = [
 ];
 const CHROMA: [(usize, usize); 4] = [(0, 0), (4, 0), (0, 4), (4, 4)];
 
+pub(super) enum Trial {
+    Complete { all_skip: bool },
+    OverBudget { early: bool },
+}
+
 pub(super) struct Picture {
     motion: Vec<Option<Mv>>,
     hints: Vec<Mv>,
+    local_hints: Vec<Option<Mv>>,
     pcm: Vec<bool>,
     y: Component,
     uv: [Component; 2],
@@ -278,6 +284,7 @@ impl Picture {
         let (w, h) = (size.width.get() as usize, size.height.get() as usize);
         Self {
             hints: vec![Mv::default(); w.div_ceil(motion::STRIP)],
+            local_hints: vec![None; w.div_ceil(motion::TILE) * h.div_ceil(motion::TILE)],
             motion: vec![None; w.div_ceil(16) * h.div_ceil(16)],
             pcm: vec![false; w.div_ceil(16) * h.div_ceil(16)],
             y: Component::new(w, h, 16),
@@ -323,22 +330,26 @@ impl Picture {
     pub fn encode(
         &mut self,
         w: &mut BitWriter,
-        frame: FrameRef<'_, Yuv420p>,
+        frame: &FrameRef<'_, Yuv420p>,
         reference: Option<&Self>,
         qp: u8,
-        filter: bool,
-    ) -> Result<(), Error> {
+        limit: usize,
+    ) -> Result<Trial, Error> {
         let [Some(y), Some(u), Some(v)] = [0, 1, 2].map(|i| frame.plane(i)) else {
             return Err(Error::Range);
         };
         self.luma = Quant::new(qp);
         self.chroma = Quant::new(Quant::chroma_qp(qp));
-        if let Some(r) = reference {
-            self.scroll_hints(y, r);
-        }
         let mut run = 0;
+        let cols = self.y.stride / 16;
         for idx in 0..self.motion.len() {
-            let cols = self.y.stride / 16;
+            // A committed row cannot shrink. Do not count pending skips or
+            // escape bytes here, so this is a safe lower bound.
+            if limit != usize::MAX && idx.is_multiple_of(cols) && w.rbsp_len() > limit {
+                return Ok(Trial::OverBudget {
+                    early: idx * 2 <= self.motion.len(),
+                });
+            }
             let (mx, my) = (idx % cols * 16, idx / cols * 16);
             let pred = reference.map(|r| self.search(r, y, mx, my, idx));
             self.motion[idx] = pred.map(|p| p.mv);
@@ -383,12 +394,9 @@ impl Picture {
         if run > 0 {
             w.ue(run)
         }
-        // In an all-skip slice every inferred vector is zero and every
-        // block has zero coefficients, so every boundary strength is zero.
-        if filter && run as usize != self.motion.len() {
-            self.filter(qp);
-        }
-        Ok(())
+        Ok(Trial::Complete {
+            all_skip: run as usize == self.motion.len(),
+        })
     }
 
     fn macroblock(

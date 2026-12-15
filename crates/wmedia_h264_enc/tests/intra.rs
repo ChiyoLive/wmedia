@@ -208,7 +208,8 @@ fn screen_sequence(check_decode: bool) {
             if rng >> 30 == 0 { 16 } else { 235 }
         })
         .collect();
-    for (dx, dy) in [(0, 16), (0, -15), (14, 0), (-16, 0)] {
+    const SHIFTS: [(i32, i32); 6] = [(0, 16), (0, -15), (14, 0), (-16, 0), (11, 7), (-11, -7)];
+    for (dx, dy) in SHIFTS {
         let mut enc =
             IntraEncoder::live(size, base, base, 60, wmedia_h264_enc::RateControl::Cqp(26))
                 .unwrap();
@@ -264,7 +265,7 @@ fn screen_sequence(check_decode: bool) {
         );
     }
     if check_decode {
-        compare_decode(stream, &expected, W, H, &[26; 4], FRAMES);
+        compare_decode(stream, &expected, W, H, &[26; SHIFTS.len()], FRAMES);
     }
 }
 

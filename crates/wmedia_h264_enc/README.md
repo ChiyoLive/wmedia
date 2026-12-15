@@ -25,7 +25,13 @@ The GOP length includes the IDR. The next accepted frame consumes an IDR request
 
 ## P2.1 scalar search and skip
 
-The integer search checks a horizontal or vertical scroll candidate within ±16 pixels after the diamond search. A staggered 16×16 luma sample grid per 256-pixel-wide strip keeps a static sidebar independent of a moving viewport. Quiet or narrow strips use the original search. A candidate must halve the sampled difference from zero motion and win on full macroblock cost to replace the local result.
+The integer search checks a horizontal or vertical scroll candidate within ±16 pixels after the diamond search. A staggered 16×16 luma sample grid per 256-pixel-wide strip keeps a static sidebar independent of a moving viewport. Quiet or narrow strips omit the strip candidate. A candidate must halve the sampled difference from zero motion and win on full macroblock cost to replace the local result.
+
+When the best match still has a high cost, the search also considers the previous picture's co-located vector and individual neighbours. A 64×64 region can request a sparse two-dimensional search in its interior. The result is cached across macroblocks and QP retries for this input. Only the full-block cost can select the vector.
+
+CBR retries reuse the slice allocation and motion hints. At row boundaries, a lower bound on Annex B size can reject an over-budget trial before it finishes. The encoder increases QP by eight on early overruns below QP 36 and by four otherwise, up to 51. Completed trials are checked again after escaping. Deblocking runs only on the accepted picture.
+
+The controller responds to a bitrate drop on the next accepted frame, including a forced IDR. The starting QP increases by roughly six per halving, capped at twelve. It compares the last accepted rate with the latest request, so superseded updates and rejected submissions do not compound the increase. All-skip P pictures stop lowering QP once it reaches 26 or below. The [live diagnostic](../wmedia_bench/results/README.md#p21-local-motion-and-rate-control) reports the trade-off between peak packet size, quality and subsequent buffer use.
 
 A zero-cost luma match can bypass the transform and entropy trial only for complete macroblocks with the inferred skip vector, integral chroma positions and identical U and V. Cropped blocks and odd vectors keep the general residual path. Zero luma coefficients bypass inverse transformation. An all-skip slice has zero boundary strengths throughout.
 

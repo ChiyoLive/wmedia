@@ -34,6 +34,13 @@ jobs:
       - run: cargo test --locked --release -p wmedia_h264_enc -p wmedia_format -- --include-ignored
       - run: cargo run --locked --release -p wmedia_bench -- target/p0_smoke 320 180 30 10
       - run: cargo run --locked --release -p wmedia_bench -- --inter target/p1_smoke 320 180 30 20
+      - name: Check local motion and live bitrate changes
+        shell: bash
+        run: |
+          cargo run --locked --release -p wmedia_bench --example live -- target/live
+          for case in local cut idr drop; do
+            ffmpeg -v error -xerror -err_detect explode -i "target/live/$case.264" -fps_mode passthrough -pix_fmt yuv420p -f rawvideo pipe:1 | cmp - "target/live/$case.yuv"
+          done
       - name: Publish smoke measurements
         run: |
           echo '### Intra-only smoke test (shared CI runner)' >> "$GITHUB_STEP_SUMMARY"

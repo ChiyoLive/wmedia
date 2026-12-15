@@ -2,7 +2,7 @@ use super::{Component, Picture, Quant};
 use wmedia_dsp::h264::deblock;
 
 impl Picture {
-    pub(super) fn filter(&mut self, qp: u8) {
+    pub(crate) fn filter(&mut self, qp: u8) {
         let cols = self.y.stride / 16;
         let q = |idx: usize| if self.pcm[idx] { 0 } else { qp };
         for idx in 0..self.motion.len() {

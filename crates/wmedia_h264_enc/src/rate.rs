@@ -24,6 +24,7 @@ pub(super) struct Controller {
     credit: u64,
     fraction: u64,
     qp: u8,
+    applied_bitrate: Option<u32>,
 }
 
 impl Controller {
@@ -34,6 +35,7 @@ impl Controller {
             credit: 0,
             fraction: 0,
             qp: 26,
+            applied_bitrate: None,
         };
         match mode {
             RateControl::Cqp(q) | RateControl::Crf(q) if q > 51 => return Err(Error::Range),
@@ -52,6 +54,7 @@ impl Controller {
     pub fn reset(&mut self) {
         self.fraction = 0;
         self.qp = 26;
+        self.applied_bitrate = None;
         if let RateControl::Cbr { vbv_buffer, .. } = self.mode {
             self.credit = vbv_buffer.into();
         }
@@ -78,10 +81,32 @@ impl Controller {
         Ok(())
     }
 
-    pub fn start(&self, frame: FrameRef<'_, Yuv420p>, idr: bool) -> u8 {
+    pub fn payload_limit(&self, overhead: usize) -> usize {
+        match self.mode {
+            RateControl::Cbr { .. } => (self.credit as usize / 8).saturating_sub(overhead),
+            _ => usize::MAX,
+        }
+    }
+
+    pub fn start(&self, frame: &FrameRef<'_, Yuv420p>, idr: bool) -> u8 {
         match self.mode {
             RateControl::Cqp(q) => q,
-            RateControl::Cbr { .. } => self.qp.saturating_sub(if idr { 2 } else { 0 }),
+            RateControl::Cbr { bitrate, .. } => {
+                // React on the affected input, including a simultaneous IDR.
+                // Approximate +6 QP per halving, capped at two halvings.
+                let previous = self.applied_bitrate.unwrap_or(bitrate);
+                let drop = if previous > bitrate {
+                    let excess = previous - bitrate;
+                    if excess <= bitrate {
+                        (6 * excess + bitrate / 2) / bitrate
+                    } else {
+                        6 + ((3 * (excess - bitrate) + bitrate / 2) / bitrate).min(6)
+                    }
+                } else {
+                    0
+                };
+                (self.qp.saturating_sub(if idr { 2 } else { 0 }) + drop as u8).min(51)
+            }
             RateControl::Crf(q) => {
                 // Estimate spatial activity on a sparse luma grid. Increase QP
                 // on detail that masks quantization, protect smooth gradients.
@@ -108,22 +133,19 @@ impl Controller {
     }
 
     // Only commit the controller after the complete access unit fits.
-    pub fn accept(&mut self, data: &mut Vec<u8>, qp: u8) -> Result<bool, Error> {
+    pub fn accept(&mut self, data: &mut Vec<u8>, qp: u8, all_skip: bool) -> bool {
         let RateControl::Cbr {
             bitrate,
             vbv_buffer,
         } = self.mode
         else {
-            return Ok(true);
+            return true;
         };
         let bits = data.len() as u64 * 8;
         if bits > self.credit {
-            return if qp == 51 {
-                Err(Error::BufferExceeded)
-            } else {
-                Ok(false)
-            };
+            return false;
         }
+        self.applied_bitrate = Some(bitrate);
         let (n, d) = self.interval.ratio();
         let refill = u64::from(n) * u64::from(bitrate) + self.fraction;
         let target = refill / u64::from(d);
@@ -140,16 +162,22 @@ impl Controller {
             self.credit -= bytes * 8;
         }
         self.credit = self.credit.min(capacity);
-        let step = if self.credit < capacity / 4 || bits > target * 2 {
+        // When a large picture has depleted credit, below-target frames
+        // already rebuild the buffer. Avoid repeatedly increasing their QP.
+        // A run of skips gives no evidence that a new scene can afford QP 0.
+        let step = if (self.credit < capacity / 4 && bits > target) || bits > target * 2 {
             3
         } else if bits > target * 5 / 4 {
             1
-        } else if bits < target * 3 / 4 && self.credit > capacity / 2 {
+        } else if bits < target * 3 / 4
+            && (self.credit > capacity / 2 || qp > 26)
+            && (!all_skip || qp > 26)
+        {
             -1
         } else {
             0
         };
         self.qp = (i32::from(qp) + step).clamp(0, 51) as u8;
-        Ok(true)
+        true
     }
 }

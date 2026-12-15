@@ -146,3 +146,94 @@ fn fractional_rate_tracks_total_budget() {
         assert!(bits.abs_diff(target) < 8);
     }
 }
+
+#[test]
+fn simultaneous_idr_and_rate_cut_survive_backpressure() {
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let mut image = pool.try_acquire().unwrap();
+    let (luma, stride) = image.plane_mut(0).unwrap();
+    for (y, row) in luma.chunks_exact_mut(stride).enumerate() {
+        for (x, v) in row.iter_mut().enumerate() {
+            *v = ((x * 13) ^ (y * 73)) as u8;
+        }
+    }
+    let frame = image.freeze();
+    let run = |cut: bool| {
+        let mut enc = live(RateControl::Cbr {
+            bitrate: 120_000,
+            vbv_buffer: 120_000,
+        });
+        enc.send(frame.clone()).unwrap();
+        enc.request_idr();
+        if cut {
+            enc.set_bitrate(90_000).unwrap();
+            enc.set_bitrate(60_000).unwrap();
+            assert!(enc.set_bitrate(0).is_err());
+        }
+        let Err(SubmitError::Full(f)) = enc.send(frame.clone()) else {
+            panic!()
+        };
+        let first = drain(&mut enc);
+        enc.send(f).unwrap();
+        let (key, n) = drain(&mut enc);
+        assert!(key);
+        (first, enc.last_qp().unwrap(), n)
+    };
+    let control = run(false);
+    let cut = run(true);
+    assert_eq!(control.0, cut.0);
+    assert!(
+        cut.1 > control.1 && cut.2 < control.2,
+        "{control:?} vs {cut:?}"
+    );
+}
+
+#[test]
+fn skips_preserve_headroom_for_a_cut_and_vbv_retries() {
+    let tb = TimeBase::new(1, 30).unwrap();
+    let mut enc = H264Encoder::live(
+        size(),
+        tb,
+        tb,
+        90,
+        RateControl::Cbr {
+            bitrate: 60_000,
+            vbv_buffer: 12_000,
+        },
+    )
+    .unwrap();
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let mut flat = pool.try_acquire().unwrap();
+    for i in 0..3 {
+        flat.plane_mut(i).unwrap().0.fill(128);
+    }
+    let flat = flat.freeze();
+    for _ in 0..40 {
+        enc.send(flat.clone()).unwrap();
+        assert_eq!(drain(&mut enc).1, 250);
+    }
+    let prior = enc.last_qp().unwrap();
+    assert!(prior >= 20);
+    drop(flat);
+    let mut detail = pool.try_acquire().unwrap();
+    let mut rng = 123u32;
+    for p in detail.plane_mut(0).unwrap().0 {
+        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        *p = (rng >> 24) as u8;
+    }
+    for i in [1, 2] {
+        detail.plane_mut(i).unwrap().0.fill(128);
+    }
+    let detail = detail.freeze();
+    let mut credit = 12_000;
+    for t in 0..20 {
+        enc.send(detail.clone()).unwrap();
+        let (idr, n) = drain(&mut enc);
+        assert!(!idr);
+        if t == 0 {
+            assert!(enc.last_qp().unwrap() > prior);
+        }
+        assert!(n * 8 <= credit);
+        credit = (credit - n * 8 + 2_000).min(12_000);
+    }
+}

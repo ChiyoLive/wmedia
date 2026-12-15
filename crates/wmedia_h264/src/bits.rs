@@ -18,6 +18,21 @@ impl BitWriter {
         }
     }
 
+    /// Reuse the allocation returned by a previous [Self::finish_rbsp].
+    pub fn with_buffer(mut bytes: Vec<u8>) -> Self {
+        bytes.clear();
+        Self {
+            bytes,
+            ..Self::default()
+        }
+    }
+
+    /// Payload size if terminated here, including the stop bit and padding.
+    /// Emulation prevention may increase this when forming a NAL.
+    pub fn rbsp_len(&self) -> usize {
+        self.bytes.len() + 1
+    }
+
     // The accumulator has at most 7 live bits on entry. The largest
     // Exp-Golomb suffix including its stop bit is 33 bits.
     fn put(&mut self, value: u64, width: u8) {
@@ -224,6 +239,20 @@ mod tests {
             .unwrap()
         );
         assert_eq!(w.finish_rbsp(), [0b10101101]);
+    }
+
+    #[test]
+    fn reusable_payload_length_includes_stop_bit() {
+        let mut buf = Vec::with_capacity(16);
+        for bits in 0..=32 {
+            let mut w = BitWriter::with_buffer(buf);
+            w.bits(0, bits).unwrap();
+            let len = w.rbsp_len();
+            buf = w.finish_rbsp();
+            assert_eq!(len, buf.len());
+            assert_eq!(buf.len(), 1 + usize::from(bits) / 8);
+            assert_eq!(buf.last(), Some(&(128 >> (bits % 8))));
+        }
     }
 
     #[test]

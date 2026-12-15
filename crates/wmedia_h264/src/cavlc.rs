@@ -35,15 +35,18 @@ pub fn residual(w: &mut BitWriter, scan: &[i32], nc: u8) -> Result<u8, Error> {
         },
         _ => return Err(Error::Range),
     };
-    let mut positions = [0usize; 16];
+    let mut positions = [0u8; 16];
     let mut total = 0;
     for (i, &v) in scan.iter().enumerate() {
-        if v != 0 {
-            positions[total] = i;
-            total += 1;
-        }
+        // The input has at most 16 coefficients. Zeroes leave the slot
+        // available for the next nonzero, without a data-dependent branch.
+        positions[total] = i as u8;
+        total += usize::from(v != 0);
     }
-    let mut levels = positions[..total].iter().rev().map(|&i| scan[i]).peekable();
+    let mut levels = positions[..total]
+        .iter()
+        .rev()
+        .map(|&i| scan[usize::from(i)]);
     let trailing = levels
         .clone()
         .take(3)
@@ -72,7 +75,7 @@ pub fn residual(w: &mut BitWriter, scan: &[i32], nc: u8) -> Result<u8, Error> {
             suffix += 1;
         }
     }
-    let mut left = positions[total - 1] + 1 - total;
+    let mut left = usize::from(positions[total - 1]) + 1 - total;
     if total < scan.len() {
         let zeros = if scan.len() == 4 {
             &tables::CHROMA_ZEROS[..]
@@ -85,7 +88,7 @@ pub fn residual(w: &mut BitWriter, scan: &[i32], nc: u8) -> Result<u8, Error> {
         if left == 0 {
             break;
         }
-        let run = pair[1] - pair[0] - 1;
+        let run = usize::from(pair[1] - pair[0] - 1);
         vlc(w, tables::RUN[left.min(7) - 1][run])?;
         left -= run;
     }

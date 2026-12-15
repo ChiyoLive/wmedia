@@ -53,3 +53,20 @@ Each row uses 30 frames at 640×360, 30 fps, CQP 26, GOP 60, one thread. Each ru
 The local page used black Menlo 14 px text, line spacing 4, on white. Its 640×900 I420 SHA-256 was `e4f8edcc9c1ae9dee76cfbdf1af70d63fe9ff874db253bed01c8264f219eb57e`. Font rendering varies across systems. The [portable regression fixture](../../wmedia_h264_enc/tests/intra.rs) generates its own high-contrast pattern with a fixed sidebar, motion along both axes and cropped edges. Run `cargo test --release --locked -p wmedia_h264_enc --test intra -- --include-ignored` with FFmpeg installed.
 
 A separate [720p inter sweep](p21_720.csv) repeated the P1 synthetic benchmark over five QPs and 300 wmedia frames. At QP 30 the observed throughput was 131.035 fps versus 112.030 in the earlier P1 run. VMAF at QP 42 fell from 75.594 to 75.273 while average PSNR rose from 29.889 to 29.898 dB. The large savings above apply to fast text scrolling. General content and matched-speed acceptance remain open.
+
+## P2.1 local motion and rate control
+
+The [live example](../README.md#local-motion-and-live-control) was run on the same Apple M1 with the encoder at `62d2032` and with the second P2.1 changes. To reproduce the baseline, use the same example file with that revision. Three alternating release runs per build were ordered AB, BA, AB. Times below are medians across runs of each run's median send/receive time over the specified frames. Luma PSNR aggregates squared error over the window. The [per-frame CSV](p21_live.csv) includes all three timings and the first run's quality and frame size for each build.
+
+| Case and frame indices | Mean bytes before → after | Time in ms before → after | Y-PSNR in dB before → after |
+|---|---:|---:|---:|
+| Local motion 1–29 | 40,174 → 5,360 | 2.418 → 1.158 | 41.41 → 43.81 |
+| Cut 20 | 46,957 → 56,486 | 57.889 → 12.984 | 18.44 → 20.90 |
+| Cut 20–29 | 12,500 → 12,500 | 1.583 → 2.045 | 19.36 → 21.66 |
+| Forced IDR 12, no rate change | 133,863 → 133,863 | 5.486 → 5.443 | 34.22 → 34.22 |
+| Forced IDR 12, rate halved | 133,863 → 104,715 | 5.485 → 5.464 | 34.22 → 32.79 |
+| Rate cut 13–29 | 1,380 → 3,664 | 1.439 → 1.629 | 25.30 → 31.94 |
+
+A smaller IDR came at a cost of 1.43 dB on that picture. Including the IDR, frames 12–29 used 167,006 bytes versus 157,330 before. Both fit the available VBV credit. Short-term output can exceed the new nominal rate. The cut picture got faster while the median over the ten-frame cut window increased. This short test does not measure long-term convergence.
+
+Before changing rate decisions or motion candidates, the implementation-only pass produced identical packets, timing metadata and reconstructed planes on the 120-frame example. The final streams decoded byte-identically to the encoder reconstruction in FFmpeg. The separate 720p sweep matched the previous P2.1 streams at QP 18 through 36. QP 42 changed slightly (VMAF 75.273336 → 75.273320). The QP 30 run measured 128.667 fps versus 131.035 previously. The local-motion speedup is specific to this fixture.

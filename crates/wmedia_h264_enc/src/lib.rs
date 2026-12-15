@@ -6,7 +6,7 @@ mod quant;
 mod rate;
 pub use rate::RateControl;
 
-use picture::Picture;
+use picture::{Picture, Trial};
 use std::sync::Arc;
 use wmedia_core::{
     Encoder, Frame, Output, Packet, PacketFlags, PacketTiming, Plane, Rounding, Session,
@@ -22,6 +22,7 @@ pub type IntraEncoder = H264Encoder;
 pub struct H264Encoder {
     stream: Arc<StreamDesc<Video>>,
     picture: Picture,
+    slice_buffer: Vec<u8>,
     reference: Picture,
     rate: rate::Controller,
     filter: bool,
@@ -64,6 +65,7 @@ impl H264Encoder {
             rate: rate::Controller::new(mode, interval)?,
             stream: StreamDesc::for_codec::<H264>(&sets, time_base),
             picture: Picture::new(size),
+            slice_buffer: Vec::with_capacity(size.width.get() as usize),
             reference: Picture::new(size),
             filter: true,
             interval: keyframe_interval,
@@ -117,31 +119,50 @@ impl H264Encoder {
         } else {
             Slice::Predicted((self.position % 16) as u8)
         };
-        let mut qp = self.rate.start(input.view(), idr);
+        let frame = input.view();
+        let reference = (!idr).then_some(&self.reference);
+        if let Some(r) = reference {
+            // These samples and the previous filtered picture are independent of QP.
+            self.picture
+                .prepare_motion(frame.plane(0).ok_or(Error::Range)?, r);
+        }
+        let mut qp = self.rate.start(&frame, idr);
         let mut data = Vec::new();
+        if idr {
+            data.extend_from_slice(&self.stream.codec.init_data);
+        }
+        let prefix = data.len();
+        let limit = self.rate.payload_limit(prefix + 5);
         loop {
-            let mut slice = BitWriter::with_capacity(self.stream.media.width.get() as usize);
+            let mut slice = BitWriter::with_buffer(std::mem::take(&mut self.slice_buffer));
             slice_header(&mut slice, kind, qp, self.filter)?;
-            self.picture.encode(
-                &mut slice,
-                input.view(),
-                (!idr).then_some(&self.reference),
-                qp,
-                self.filter,
-            )?;
-            data.clear();
-            if idr {
-                data.extend_from_slice(&self.stream.codec.init_data);
+            let trial = self
+                .picture
+                .encode(&mut slice, &frame, reference, qp, limit)?;
+            self.slice_buffer = slice.finish_rbsp();
+            if let Trial::Complete { all_skip } = trial {
+                data.truncate(prefix);
+                nal::append_annex_b(&mut data, if idr { 0x65 } else { 0x41 }, &self.slice_buffer)?;
+                if self.rate.accept(&mut data, qp, all_skip) {
+                    // A rejected trial never becomes a reference. In an all-skip
+                    // slice all inferred vectors and boundary strengths are zero.
+                    if self.filter && !all_skip {
+                        self.picture.filter(qp);
+                    }
+                    break;
+                }
             }
-            nal::append_annex_b(
-                &mut data,
-                if idr { 0x65 } else { 0x41 },
-                &slice.finish_rbsp(),
-            )?;
-            if self.rate.accept(&mut data, qp)? {
-                break;
+            if qp == 51 {
+                return Err(Error::BufferExceeded);
             }
-            qp = (qp + 4).min(51);
+            // Spending the whole budget in half a picture warrants a larger
+            // step. Keep the last few steps small and always try QP 51.
+            let step = if qp < 36 && matches!(trial, Trial::OverBudget { early: true }) {
+                8
+            } else {
+                4
+            };
+            qp = (qp + step).min(51);
         }
         std::mem::swap(&mut self.picture, &mut self.reference);
         self.last_qp = Some(qp);

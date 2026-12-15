@@ -30,3 +30,21 @@ cargo run --release --locked -p wmedia_bench -- --inter target/p1_1080 1920 1080
 4. Fit PCHIP to natural log bitrate as a function of quality. Use PSNR directly, -10 log10(1 − SSIM) and -10 log10(1 − VMAF/100). Integrate analytically over the intersection of the two quality ranges. A positive BD-rate means extra bitrate for wmedia. Report `n/a` for missing, non-finite, duplicate, non-monotone, disjoint or insufficient points. Saturated metrics can make small differences unstable.
 
 This tests intra-only correctness and establishes a repeatable baseline. P2 will require speed matching, realistic sequences, High profile and inter prediction. A single synthetic run cannot establish that release target.
+
+## Local motion and live control
+
+Run the [standalone example](examples/live.rs) with a new output directory. Each case writes an Annex B stream, the encoder's visible I420 reconstruction and rows in a shared CSV. It uses the public encoder API and checks timestamps, keyframe placement and a separate integer VBV budget including filler. The example needs no external executable. The comparison below uses an external FFmpeg process.
+
+```sh
+cargo run --release --locked -p wmedia_bench --example live -- target/live
+for case in local cut idr drop; do
+  ffmpeg -v error -xerror -err_detect explode -i "target/live/$case.264" -fps_mode passthrough -pix_fmt yuv420p -f rawvideo pipe:1 | cmp - "target/live/$case.yuv"
+done
+```
+
+All four synthetic inputs are 640×360, 30 fps, 30 frames, GOP 60. Frame indices start at zero. Timing covers synchronous send and receive. Input generation, reconstruction checks and file writes are outside this window.
+
+- `local` moves a textured rectangle diagonally by 11 and 7 pixels, then reverses it. CQP 26.
+- `cut` switches from flat grey to a high-contrast texture at frame 20. CBR 3 Mbit/s with a 480 kbit buffer.
+- `idr` scrolls by three rows per frame and forces an IDR at frame 12. CBR 2 Mbit/s with a 2 Mbit buffer.
+- `drop` repeats `idr` and lowers the target to 1 Mbit/s immediately before submitting frame 12. Buffer capacity stays unchanged.
