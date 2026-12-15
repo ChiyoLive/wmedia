@@ -2,6 +2,10 @@
 use super::{Block, chroma_eighth, luma_qpel};
 use wmedia_core::Plane;
 
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+mod avx2;
+
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[allow(unsafe_code)]
 mod neon;
@@ -93,8 +97,12 @@ impl DspFns {
         &SCALAR
     }
 
-    /// Select NEON on supported little-endian AArch64 CPUs, otherwise scalar.
+    /// Select AVX2 on x86-64 or NEON on little-endian AArch64 when available.
     pub fn detect() -> &'static Self {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            return &avx2::TABLE;
+        }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if std::arch::is_aarch64_feature_detected!("neon") {
             return &neon::TABLE;
@@ -425,6 +433,26 @@ fn levels(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 
         }
     }
     mask
+}
+
+#[test]
+fn isolated_residual_preserves_block_and_frequency_order() {
+    let pred = [[128; 16]; 16];
+    let q = Quant4::new([13107, 8066, 5243], 15).unwrap();
+    for i in 0..16 {
+        let mut src = pred;
+        // An asymmetric impulse distinguishes horizontal and vertical AC.
+        let x = i / 4 % 2 * 8 + i % 2 * 4;
+        let y = i / 8 * 8 + i / 2 % 2 * 4;
+        src[y][x + 1] = 255;
+        let mut expected = [[-1; 16]; 16];
+        let mut actual = expected;
+        assert_eq!(levels(&src, &pred, q, &mut expected), 1 << i);
+        let dsp = DspFns::detect();
+        assert_eq!(dsp.inter_levels(&src, &pred, q, &mut actual), 1 << i);
+        assert_eq!(actual, expected);
+        assert_eq!(dsp.satd_16x16(&src, &pred), cost_mb(&src, &pred));
+    }
 }
 
 #[test]

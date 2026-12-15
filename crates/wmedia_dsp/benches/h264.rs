@@ -92,6 +92,18 @@ mod native {
             group.bench_function("mb_satd", |b| {
                 b.iter(|| black_box(table).satd_16x16(black_box(&src), black_box(&dst)))
             });
+            let q = h264::Quant4::new([13107, 8066, 5243], 20).unwrap();
+            let mut levels = [[0; 16]; 16];
+            group.bench_function("inter_levels", |b| {
+                b.iter(|| {
+                    black_box(table).inter_levels(
+                        black_box(&src),
+                        black_box(&dst),
+                        black_box(q),
+                        black_box(&mut levels),
+                    )
+                })
+            });
             group.finish();
         }
     }
