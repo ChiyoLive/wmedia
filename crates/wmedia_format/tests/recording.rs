@@ -248,3 +248,42 @@ fn playback_with_vbv_and_filler() {
     );
     verify(&data, 6);
 }
+
+#[test]
+fn decode_epoch_and_rejection_preserve_pending_samples() {
+    let size = Video {
+        width: 16.try_into().unwrap(),
+        height: 16.try_into().unwrap(),
+    };
+    let base = TimeBase::new(1, 30).unwrap();
+    let mut enc = H264Encoder::live(size, base, base, 60, RateControl::Cqp(28)).unwrap();
+    let mut pool = FramePool::new(size, 1).unwrap();
+    enc.send(pool.try_acquire().unwrap().freeze()).unwrap();
+    let Output::Ready(mut pkt) = enc.receive().unwrap() else {
+        panic!()
+    };
+    let audio = audio();
+    for kind in KINDS {
+        let mut mux = Recording::new(kind, Some(audio.clone())).unwrap();
+        pkt.timing.dts = Some(-1);
+        pkt.timing.pts = Some(-2);
+        assert_eq!(mux.video(&pkt), Err(MuxError::Timestamp));
+        pkt.timing.pts = Some(i64::MAX);
+        assert_eq!(mux.video(&pkt), Err(MuxError::Timestamp));
+        pkt.timing.pts = Some(0);
+        assert!(!mux.video(&pkt).unwrap().is_empty());
+        assert!(mux.audio(&silence(&audio, -1)).unwrap().is_empty());
+        assert!(!mux.audio(&silence(&audio, 0)).unwrap().is_empty());
+        pkt.timing.pts = Some(2);
+        assert_eq!(mux.video(&pkt), Err(MuxError::Timestamp));
+        pkt.timing.dts = Some(0);
+        assert!(!mux.video(&pkt).unwrap().is_empty());
+        pkt.timing.dts = Some(1);
+        pkt.timing.pts = Some(1);
+        assert!(!mux.video(&pkt).unwrap().is_empty());
+        let end = mux.finish().unwrap();
+        if kind == Container::Mp4 {
+            assert!(end.windows(4).any(|w| w == b"ctts"));
+        }
+    }
+}

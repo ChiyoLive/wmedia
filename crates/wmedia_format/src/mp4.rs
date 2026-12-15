@@ -9,6 +9,7 @@ const UNIT: [u32; 9] = [65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30];
 pub(crate) struct Sample {
     pub audio: bool,
     pub time: u64,
+    pub delay: u32,
     pub duration: u32,
     pub key: bool,
     pub bytes: Bytes,
@@ -17,6 +18,7 @@ struct Entry {
     offset: u64,
     size: u32,
     time: u64,
+    delay: u32,
     duration: u32,
     key: bool,
 }
@@ -172,7 +174,7 @@ impl Movie {
                 b.atom(b"traf", |b| {
                     b.full(b"tfhd", 0x020000, |b| b.word(track.id));
                     b.full(b"tfdt", 1 << 24, |b| b.long(s.time));
-                    b.full(b"trun", 0x701, |b| {
+                    b.full(b"trun", if s.delay == 0 { 0x701 } else { 0xf01 }, |b| {
                         b.word(1);
                         patch = b.0.len();
                         b.words(&[
@@ -181,6 +183,9 @@ impl Movie {
                             len,
                             if s.key { 0x02000000 } else { 0x01010000 },
                         ]);
+                        if s.delay != 0 {
+                            b.word(s.delay);
+                        }
                     });
                 });
             });
@@ -188,11 +193,11 @@ impl Movie {
             frag.0[patch..patch + 4].copy_from_slice(&offset.to_be_bytes());
             out.extend_from_slice(&frag.0);
         } else {
-            // At most 24 bytes of table data per sample plus fixed headers.
+            // At most 32 bytes of table data per sample plus fixed headers.
             if sequence > 100_000_000 {
                 return Err(MuxError::Limit);
             }
-            let end = s.time + u64::from(s.duration);
+            let end = s.time + u64::from(s.duration) + u64::from(s.delay);
             if u128::from(end) * u128::from(MOVIE_SCALE)
                 > u128::from(u64::MAX) * u128::from(track.scale)
             {
@@ -208,12 +213,22 @@ impl Movie {
                 if s.audio && delta != prev.duration {
                     return Err(MuxError::Timestamp);
                 }
+                let prev_end = s
+                    .time
+                    .checked_add(u64::from(prev.delay))
+                    .ok_or(MuxError::Timestamp)?;
+                if u128::from(prev_end) * u128::from(MOVIE_SCALE)
+                    > u128::from(u64::MAX) * u128::from(track.scale)
+                {
+                    return Err(MuxError::Timestamp);
+                }
                 prev.duration = delta;
             }
             track.index.push(Entry {
                 offset,
                 size: len,
                 time: s.time,
+                delay: s.delay,
                 duration: s.duration,
                 key: s.key,
             });
@@ -265,8 +280,10 @@ impl Movie {
 impl Track {
     fn end(&self) -> u64 {
         self.index
-            .last()
-            .map_or(0, |e| e.time + u64::from(e.duration))
+            .iter()
+            .map(|e| e.time + u64::from(e.duration) + u64::from(e.delay))
+            .max()
+            .unwrap_or(0)
     }
     fn movie_time(&self, t: u64) -> u64 {
         ((u128::from(t) * u128::from(MOVIE_SCALE) + u128::from(self.scale) / 2)
@@ -340,6 +357,14 @@ impl Track {
                     b.words(&[1, e.duration]);
                 }
             });
+            if self.index.iter().any(|e| e.delay != 0) {
+                b.full(b"ctts", 0, |b| {
+                    b.word(n);
+                    for e in &self.index {
+                        b.words(&[1, e.delay]);
+                    }
+                });
+            }
             if self.id == 1 && n > 0 {
                 b.full(b"stss", 0, |b| {
                     b.word(self.index.iter().filter(|e| e.key).count() as u32);

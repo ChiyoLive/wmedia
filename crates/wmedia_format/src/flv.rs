@@ -27,9 +27,9 @@ pub(crate) fn header(avcc: &[u8], audio: Option<&StreamDesc<Audio>>) -> Result<V
     if audio.is_some() {
         out[4] |= 4;
     }
-    tag(&mut out, 0, false, true, true, avcc)?;
+    tag(&mut out, 0, 0, false, true, true, avcc)?;
     if let Some(a) = audio {
-        tag(&mut out, 0, true, true, true, &a.codec.init_data)?;
+        tag(&mut out, 0, 0, true, true, true, &a.codec.init_data)?;
     }
     Ok(out)
 }
@@ -37,6 +37,7 @@ pub(crate) fn header(avcc: &[u8], audio: Option<&StreamDesc<Audio>>) -> Result<V
 pub(crate) fn tag(
     out: &mut Vec<u8>,
     ms: u32,
+    delay: u32,
     audio: bool,
     sequence: bool,
     key: bool,
@@ -48,7 +49,9 @@ pub(crate) fn tag(
     let body = if audio {
         aac_payload(sequence, data)
     } else {
-        avc_payload(key, sequence, data)
+        let mut payload = avc_payload(key, sequence, data);
+        payload[2..5].copy_from_slice(&delay.to_be_bytes()[1..]);
+        payload
     };
     let len = body.len() as u32;
     out.push(if audio { 8 } else { 9 });

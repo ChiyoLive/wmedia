@@ -24,7 +24,7 @@ pub enum MuxError {
     Unsupported,
     /// Start a new recording for this stream configuration.
     ConfigurationChanged,
-    /// Missing, out-of-order, reordered or unrepresentable media time.
+    /// Missing or non-monotonic decode time, negative composition delay or timestamp overflow.
     Timestamp,
     /// Container field or sample count limit exceeded.
     Limit,
@@ -68,6 +68,7 @@ pub fn aac_lc(media: Audio) -> Result<Arc<StreamDesc<Audio>>, MuxError> {
 
 struct Started {
     origin: Timestamp,
+    first_pts: Timestamp,
     stream: Arc<StreamDesc<Video>>,
     avc: Option<AvcConfig>,
     movie: mp4::Movie,
@@ -137,6 +138,15 @@ impl Recording {
     /// The first accepted packet supplies both parameter sets and the epoch.
     pub fn video(&mut self, pkt: &Packet<Video>) -> Result<Bytes, MuxError> {
         let key = pkt.flags.random_access;
+        if self.state.is_none() && !key {
+            return Ok(Bytes::new());
+        }
+        let pts = pkt.timing.pts.ok_or(MuxError::Timestamp)?;
+        let dts = pkt.timing.dts.unwrap_or(pts);
+        let (n, d) = pkt.stream.time_base.ratio();
+        let delay = u32::try_from((i128::from(pts) - i128::from(dts)) * i128::from(n))
+            .map_err(|_| MuxError::Timestamp)?;
+
         let stream = &pkt.stream;
         let mut out = Vec::new();
         let mut initial = None;
@@ -146,11 +156,8 @@ impl Recording {
             }
             s
         } else {
-            if !key {
-                return Ok(Bytes::new());
-            }
             let origin = Timestamp {
-                ticks: stamp(pkt)?,
+                ticks: dts,
                 time_base: stream.time_base,
             };
             let (avc, entry) = if let Some((expected, entry)) = &self.mapped {
@@ -181,14 +188,20 @@ impl Recording {
             }
             initial.insert(Started {
                 origin,
+                first_pts: Timestamp {
+                    ticks: pts,
+                    time_base: stream.time_base,
+                },
                 stream: stream.clone(),
                 avc,
                 movie,
                 last: [None, None],
             })
         };
-        let (n, d) = stream.time_base.ratio();
-        let delta = stamp(pkt)?
+        if pts < state.first_pts.ticks {
+            return Err(MuxError::Timestamp);
+        }
+        let delta = dts
             .checked_sub(state.origin.ticks)
             .ok_or(MuxError::Timestamp)?;
         let time = u64::try_from(delta)
@@ -219,6 +232,7 @@ impl Recording {
             self.kind,
             mp4::Sample {
                 audio: false,
+                delay,
                 time,
                 duration,
                 key,
@@ -246,9 +260,15 @@ impl Recording {
             .origin
             .rescale(desc.time_base, Rounding::Nearest)
             .ok_or(MuxError::Timestamp)?;
-        let delta = stamp(pkt)?
-            .checked_sub(origin.ticks)
+        let pts = stamp(pkt)?;
+        let start = state
+            .first_pts
+            .rescale(desc.time_base, Rounding::Nearest)
             .ok_or(MuxError::Timestamp)?;
+        if pts < start.ticks {
+            return Ok(Bytes::new());
+        }
+        let delta = pts.checked_sub(origin.ticks).ok_or(MuxError::Timestamp)?;
         if delta < 0 {
             return Ok(Bytes::new());
         }
@@ -260,6 +280,7 @@ impl Recording {
             self.kind,
             mp4::Sample {
                 audio: true,
+                delay: 0,
                 time: delta as u64,
                 duration: 1024,
                 key: true,
@@ -294,13 +315,27 @@ impl Started {
         }
         sample
             .time
-            .checked_add(sample.duration.into())
+            .checked_add(u64::from(sample.duration) + u64::from(sample.delay))
             .ok_or(MuxError::Timestamp)?;
         if kind == Container::Flv {
             let scale = self.movie.scale(sample.audio);
-            let ms = (u128::from(sample.time) * 1000 + u128::from(scale) / 2) / u128::from(scale);
+            let millis =
+                |t: u64| (u128::from(t) * 1000 + u128::from(scale) / 2) / u128::from(scale);
+            let ms = millis(sample.time);
+            let offset = millis(sample.time + u64::from(sample.delay)) - ms;
+            if offset > 0x7fffff {
+                return Err(MuxError::Timestamp);
+            }
             let ms = u32::try_from(ms).map_err(|_| MuxError::Timestamp)?;
-            flv::tag(out, ms, sample.audio, false, sample.key, &sample.bytes)?;
+            flv::tag(
+                out,
+                ms,
+                offset as u32,
+                sample.audio,
+                false,
+                sample.key,
+                &sample.bytes,
+            )?;
         } else {
             self.movie
                 .push(&sample, kind == Container::FragmentedMp4, out)?;
