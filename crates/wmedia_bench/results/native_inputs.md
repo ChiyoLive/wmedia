@@ -31,3 +31,17 @@ Prefer native progressive 1920×1080 at 60 fps in SDR, with no scaling or frame 
 1. Record capture device or URL, source resolution and time base, color metadata, pixel format, recorder settings, and any dropped frames. Inspect presentation timestamps and frame differences in moving regions. Repeated static UI frames alone do not indicate a capture fault.
 2. Record the source digest, exact frame boundaries, conversion command and SHA-256 of the resulting 8-bit I420 bytes. Label scaled variants separately. Preserve source files.
 3. The current driver expects 120 consecutive frames at 60 Hz. For screening, preselect windows containing steady and changing content and report each independently. A series of cold starts cannot measure continuous VBV behavior. Reserve the full take for a continuous run with startup and drain counted once.
+
+## Measuring supplemental inputs
+
+`tools/tracks.py` accepts `--format WIDTHxHEIGHT@FPS` for Live and Recording. Both encoders receive the same visible I420 geometry, 30 or 60 Hz playback rate and GOP limit of 60 pictures. The rate ladder follows the height (through 720 lines or above). Use `--frames N` for continuous runs of at least 41 pictures. File length must match exactly. Without these options the existing 120-picture 720p60 and 1080p60 protocol is unchanged. Keep different formats, frame counts and experiments in separate reports with distinct input names. The original 60 fps acceptance gates apply to the regression suite.
+
+For example, from the workspace root, set D to a local directory of prepared I420 files.
+
+```sh
+B=crates/wmedia_bench
+cargo build --release --locked -p wmedia_bench --features rayon --bins --example track_bd
+python3 "$B/tools/tracks.py" recording quality "$D/wide.yuv" --format 2340x1080@30 --tools aq-tree-b-rdo-angles > wide.csv
+python3 "$B/tools/tracks.py" live quality "$D/continuous1080.yuv" --frames 600 --tools aq-tree-b-rdo-angles > continuous.csv
+target/release/examples/track_bd wide.csv
+```

@@ -502,9 +502,52 @@ fn parse_qps(list: &str) -> Result<Vec<u8>> {
 }
 
 // Encode a single operating point for the external matched-process driver.
+// Bare heights retain the fixed 60 Hz comparison protocol. Explicit
+// formats are for supplemental footage whose native geometry differs.
+fn track_format(value: &str) -> Result<(u32, u32, u32)> {
+    let (w, h, fps) = match value {
+        "720" => (1280, 720, 60),
+        "1080" => (1920, 1080, 60),
+        _ => {
+            let (size, rate) = value.split_once('@').ok_or("expected WIDTHxHEIGHT@FPS")?;
+            let (width, height) = size.split_once('x').ok_or("expected WIDTHxHEIGHT@FPS")?;
+            (width.parse()?, height.parse()?, rate.parse()?)
+        }
+    };
+    if !(2..=4096).contains(&w)
+        || !(64..=2160).contains(&h)
+        || w % 2 != 0
+        || h % 2 != 0
+        || !matches!(fps, 30 | 60)
+    {
+        return Err("expected even I420 dimensions and 30 or 60 fps".into());
+    }
+    Ok((w, h, fps))
+}
+
+#[test]
+fn track_formats_preserve_legacy_inputs_and_native_crops() {
+    assert_eq!(track_format("1080").unwrap(), (1920, 1080, 60));
+    assert_eq!(track_format("720").unwrap(), (1280, 720, 60));
+    assert_eq!(track_format("2340x1080@30").unwrap(), (2340, 1080, 30));
+    assert_eq!(track_format("1280x590@30").unwrap(), (1280, 590, 30));
+    for bad in [
+        "590",
+        "1280x590",
+        "1921x1080@30",
+        "1920x1079@30",
+        "0x0@60",
+        "1920x1080@0",
+    ] {
+        assert!(track_format(bad).is_err());
+    }
+}
+
 fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     if !(6..=7).contains(&args.len()) || (args.len() == 7 && args[6] != "--verify") {
-        return Err("--track MODE TOOLS POINT HEIGHT FRAMES INPUT [--verify]".into());
+        return Err(
+            "--track MODE TOOLS POINT HEIGHT|WIDTHxHEIGHT@FPS FRAMES INPUT [--verify]".into(),
+        );
     }
     let arg = |i: usize| args[i].to_str().ok_or("invalid argument");
     let name = arg(1)?;
@@ -524,9 +567,9 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     let mb_tree = name == "aq-tree";
     let mut tools =
         wmedia_bench::coding_tools(if mb_tree { "aq" } else { name }).ok_or("unknown tool set")?;
-    let height = arg(3)?.parse::<u32>()?;
+    let (width, height, fps) = track_format(arg(3)?)?;
     let frames = arg(4)?.parse::<u32>()?;
-    if !matches!(height, 720 | 1080) || frames == 0 {
+    if frames == 0 {
         return Err("invalid geometry or frame count".into());
     }
     let track = match arg(0)? {
@@ -666,10 +709,10 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         live_budget,
         dir: PathBuf::from("."),
         size: Video {
-            width: (height * 16 / 9).try_into()?,
+            width: width.try_into()?,
             height: height.try_into()?,
         },
-        fps: 60,
+        fps,
         frames,
         log: File::create("run.log")?,
         vmaf: false,
