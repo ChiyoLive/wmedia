@@ -310,6 +310,24 @@ impl H264Encoder {
         self.last_qp
     }
 
+    /// Committed CABAC residual costs in 1/256 bits on the last output.
+    /// The entries are intra luma, inter 4×4 luma, inter 8×8 luma and chroma.
+    /// Excludes block patterns, QP deltas, PCM, termination and NAL escaping.
+    /// Returns None before output, after reset and for CAVLC.
+    #[cfg(feature = "residual-stats")]
+    pub fn residual_bits_q8(&self) -> Option<[u64; 4]> {
+        self.last_qp?;
+        (self.tools.entropy == Entropy::Cabac).then(|| {
+            let mut total = [0; 4];
+            for band in &self.bands {
+                for (sum, bits) in total.iter_mut().zip(band.displayed().residual_q8) {
+                    *sum += bits;
+                }
+            }
+            total
+        })
+    }
+
     /// Visible rows of the last successfully encoded frame, with padded strides.
     /// Valid until the next successful encode or reset.
     pub fn reconstruction(&self) -> Option<[Plane<'_>; 3]> {

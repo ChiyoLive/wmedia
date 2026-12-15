@@ -862,6 +862,9 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             let mut policy = enc.tuning();
             policy.groups.anchor_tenths = [10, 11, 12, 12];
             policy.b_dependency_strength = 16;
+            policy.inter8_rate = 16;
+            #[cfg(feature = "residual-stats")]
+            assert_eq!(enc.residual_bits_q8(), None);
             policy.motion.subpartition_cost = Some(3);
             policy.b_prediction.partition_cost = Some(8);
             enc.set_tuning(policy).unwrap();
@@ -908,11 +911,28 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
                         .iter()
                         .flat_map(|plane| plane.data.iter().copied())
                         .collect::<Vec<_>>();
-                    output.push((p.timing.pts, p.timing.dts, p.data.to_vec(), pixels));
+                    output.push((
+                        p.timing.pts,
+                        p.timing.dts,
+                        p.data.to_vec(),
+                        pixels,
+                        #[cfg(feature = "residual-stats")]
+                        {
+                            let costs = enc.residual_bits_q8().unwrap();
+                            assert!(costs.iter().sum::<u64>() <= (p.data.len() as u64) * 2048);
+                            costs
+                        },
+                    ));
                 }
             }
             assert!(matches!(enc.receive().unwrap(), Output::End));
             assert_eq!(output.len(), 108);
+            #[cfg(feature = "residual-stats")]
+            {
+                assert!(output.iter().any(|p| p.4[0] > 0));
+                enc.reset().unwrap();
+                assert_eq!(enc.residual_bits_q8(), None);
+            }
             output
         };
         let serial = run(false);

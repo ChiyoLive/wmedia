@@ -245,6 +245,10 @@ impl Run {
                 .ok_or("duplicate or unknown output PTS")?;
             let latency = submitted.remove(index).unwrap().1.elapsed();
             let dts = packet.timing.dts.ok_or("missing DTS")?;
+            #[cfg(feature = "residual-stats")]
+            if let Some([intra, small, large, chroma]) = encoder.residual_bits_q8() {
+                eprintln!("residual_q8,{t},{pts},{intra},{small},{large},{chroma}");
+            }
             let idr = packet.flags.random_access;
             let required = !self.inter || t == 0 || t - last_idr >= 60;
             if pts.abs_diff(i64::from(t)) > u64::from(self.b_frames)

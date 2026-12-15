@@ -11,6 +11,9 @@ use wmedia_h264::bits::BitWriter;
 pub(super) struct State {
     // High bits hold pStateIdx, low bit holds valMPS.
     models: [u8; 313],
+    // Clone with the arithmetic state so losing RDO trials leave no trace.
+    #[cfg(feature = "residual-stats")]
+    pub(super) residual_q8: [u64; 4],
     low: u32,
     range: u32,
     outstanding: usize,
@@ -108,6 +111,8 @@ impl State {
         });
         Self {
             models,
+            #[cfg(feature = "residual-stats")]
+            residual_q8: [0; 4],
             low: 0,
             range: 510,
             outstanding: 0,

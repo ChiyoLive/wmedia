@@ -356,6 +356,10 @@ impl Picture {
             }
             self.meta[idx].qp = prior;
         }
+        #[cfg(feature = "residual-stats")]
+        {
+            self.residual_q8 = cabac.residual_q8;
+        }
         cabac.writer(w).terminate(true);
         Ok(Trial::Complete { all_skip })
     }

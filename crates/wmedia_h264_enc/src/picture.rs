@@ -150,6 +150,8 @@ pub(super) struct Picture {
     subs: Vec<sub::Fine>,
     offsets: Vec<i8>,
     motion: Vec<Option<[Mv; 4]>>,
+    #[cfg(feature = "residual-stats")]
+    pub(super) residual_q8: [u64; 4],
     pub(crate) inter8_rate: u8,
     pub(crate) search_policy: crate::tuning::MotionTuning,
     quiet: bool,
@@ -561,6 +563,8 @@ impl Picture {
         Self {
             independent: false,
             high: false,
+            #[cfg(feature = "residual-stats")]
+            residual_q8: [0; 4],
             inter8_rate: 0,
             search_policy: Default::default(),
             quiet: false,
@@ -918,6 +922,10 @@ impl Picture {
             run = 0;
         }
         if let Some(c) = &mut state {
+            #[cfg(feature = "residual-stats")]
+            {
+                self.residual_q8 = c.residual_q8;
+            }
             c.writer(w).terminate(true);
         } else if run > 0 {
             w.ue(run);
@@ -1263,6 +1271,8 @@ impl Picture {
                 w.se(i32::from(delta));
             }
         }
+        #[cfg(feature = "residual-stats")]
+        let start = state.as_deref().map_or(0, |c| c.position(w));
         if let Some(block) = whole {
             let mut writer = state.as_mut().expect("High requires CABAC").writer(w);
             let [a, b] = neighbours.map(|n| n.is_none_or(|m| m.pcm || m.luma_dc));
@@ -1304,6 +1314,8 @@ impl Picture {
                 )?;
             }
         }
+        #[cfg(feature = "residual-stats")]
+        let chroma_start = state.as_deref().map_or(0, |c| c.position(w));
         if has_dc || has_ac {
             for (i, c) in chroma.iter().enumerate() {
                 if let Some(b) = &mut state {
@@ -1325,6 +1337,18 @@ impl Picture {
                     intra,
                 )?;
             }
+        }
+        #[cfg(feature = "residual-stats")]
+        if let Some(c) = state {
+            let category = if intra {
+                0
+            } else if large {
+                2
+            } else {
+                1
+            };
+            c.residual_q8[category] += chroma_start - start;
+            c.residual_q8[3] += c.position(w) - chroma_start;
         }
         Ok(Coding::Residual)
     }

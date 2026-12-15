@@ -384,20 +384,20 @@ impl Band {
         }
     }
 
+    pub fn displayed(&self) -> &Picture {
+        match self.display {
+            Display::Anchor => &self.reference,
+            Display::Middle => self.middle.as_deref().expect("reference B"),
+            Display::Last => self.past.as_deref().expect("last B picture"),
+            Display::Intermediate => self.intermediate.as_deref().expect("intermediate B"),
+        }
+    }
+
     pub fn planes(&self, disposable: bool) -> [Plane<'_>; 3] {
         if disposable {
             self.current.planes()
         } else {
-            match self.display {
-                Display::Anchor => self.reference.planes(),
-                Display::Middle => self.middle.as_deref().expect("reference B").planes(),
-                Display::Last => self.past.as_deref().expect("last B picture").planes(),
-                Display::Intermediate => self
-                    .intermediate
-                    .as_deref()
-                    .expect("intermediate B")
-                    .planes(),
-            }
+            self.displayed().planes()
         }
     }
 }
