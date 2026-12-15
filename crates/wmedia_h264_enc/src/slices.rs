@@ -10,6 +10,8 @@ pub(super) struct Band {
     first: u32,
     current: Picture,
     reference: Picture,
+    past: Option<Box<Picture>>,
+    neighbours: [usize; 2],
     pub rbsp: Vec<u8>,
 }
 
@@ -17,6 +19,7 @@ pub(super) struct Band {
 pub(super) struct Job<'a> {
     pub frame: &'a FrameRef<'a, Yuv420p>,
     pub kind: Slice,
+    pub poc: Option<u8>,
     pub tools: CodingTools,
     pub qp: u8,
     pub limit: usize,
@@ -44,11 +47,11 @@ impl Band {
                         .try_into()
                         .map_err(|_| Error::Range)?,
                 };
+                let neighbours = [
+                    if i > 0 { height(i - 1) } else { 0 },
+                    if i + 1 < n { height(i + 1) } else { 0 },
+                ];
                 let picture = || {
-                    let neighbours = [
-                        if i > 0 { height(i - 1) } else { 0 },
-                        if i + 1 < n { height(i + 1) } else { 0 },
-                    ];
                     let mut p = Picture::band(band, dsp, neighbours);
                     p.independent = n > 1;
                     p.high = high;
@@ -59,11 +62,30 @@ impl Band {
                     size: band,
                     first: first_row * size.width.get().div_ceil(16),
                     current: picture(),
+                    neighbours,
+                    past: None,
                     reference: picture(),
                     rbsp: Vec::with_capacity(size.width.get() as usize),
                 })
             })
             .collect()
+    }
+
+    pub fn high(&self) -> bool {
+        self.current.high
+    }
+
+    pub fn reorder(&mut self, enabled: bool) {
+        self.past = enabled.then(|| {
+            let mut p = Picture::band(
+                self.size,
+                wmedia_dsp::h264::DspFns::detect(),
+                self.neighbours,
+            );
+            p.independent = self.current.independent;
+            p.high = true;
+            Box::new(p)
+        });
     }
 
     fn encode(&mut self, job: Job<'_>) -> Result<Trial, Error> {
@@ -86,8 +108,9 @@ impl Band {
         ];
         let frame = FrameRef::new(self.size, &planes).ok_or(Error::Range)?;
         let reference = (!matches!(job.kind, Slice::Idr(_))).then_some(&self.reference);
+        let b = matches!(job.kind, Slice::Bidirectional(_));
         if job.prepare {
-            if let Some(r) = reference {
+            if !b && let Some(r) = reference {
                 self.current.prepare_motion(planes[0], r);
             }
             if job.tools.variance_aq {
@@ -96,14 +119,32 @@ impl Band {
         }
         let mut writer = BitWriter::with_buffer(std::mem::take(&mut self.rbsp));
         let cabac = job.tools.entropy == Entropy::Cabac;
-        if job.split {
+        if let Some(poc) = job.poc {
+            wmedia_h264::reordered_header(
+                &mut writer,
+                job.kind,
+                job.qp,
+                self.first,
+                job.split,
+                poc,
+            )?;
+        } else if job.split {
             independent_header(&mut writer, job.kind, job.qp, cabac, self.first)?;
         } else {
             progressive_header(&mut writer, job.kind, job.qp, job.filter, cabac)?;
         }
-        let trial =
+        let trial = if b {
+            self.current.encode_b(
+                &mut writer,
+                planes,
+                self.past.as_deref().ok_or(Error::Range)?,
+                &self.reference,
+                job,
+            )?
+        } else {
             self.current
-                .encode(&mut writer, &frame, reference, job.qp, job.limit, job.tools)?;
+                .encode(&mut writer, &frame, reference, job.qp, job.limit, job.tools)?
+        };
         self.rbsp = writer.finish_rbsp();
         if job.filter && matches!(trial, Trial::Complete { all_skip: false }) {
             self.current.filter();
@@ -114,6 +155,9 @@ impl Band {
     pub fn commit(bands: &mut [Self]) {
         for band in &mut *bands {
             std::mem::swap(&mut band.current, &mut band.reference);
+            if let Some(past) = band.past.as_deref_mut() {
+                std::mem::swap(&mut band.current, past);
+            }
         }
         for i in 1..bands.len() {
             let (above, below) = bands.split_at_mut(i);

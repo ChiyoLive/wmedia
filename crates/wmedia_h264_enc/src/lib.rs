@@ -44,7 +44,7 @@ pub struct CodingTools {
     pub variance_aq: bool,
 }
 
-/// IDR/P encoder with one short-term reference. Defaults to immediate output.
+/// Progressive H.264 encoder. Defaults to immediate IDR/P output.
 pub struct H264Encoder {
     stream: Arc<StreamDesc<Video>>,
     tools: CodingTools,
@@ -53,6 +53,8 @@ pub struct H264Encoder {
     joined: OnceLock<[Vec<u8>; 3]>,
     rate: rate::Controller,
     filter: bool,
+    period: TimeBase,
+    reordered: bool,
     interval: u32,
     position: u32,
     next_reference: u8,
@@ -187,6 +189,8 @@ impl H264Encoder {
             executor: slices::Executor::default(),
             joined: OnceLock::new(),
             filter: true,
+            period: interval,
+            reordered: false,
             interval: keyframe_interval,
             position: 0,
             next_reference: 1,
@@ -276,13 +280,14 @@ impl H264Encoder {
         input: &Frame<Yuv420p>,
         kind: Slice,
         offset: i8,
+        display: u32,
     ) -> Result<Packet<Video>, Error> {
         let pts = Self::pts(self.stream.time_base, input)?;
         let idr = matches!(kind, Slice::Idr(_));
         let nal_header = match kind {
             Slice::Idr(_) => 0x65,
             Slice::Predicted(_) => 0x41,
-            Slice::Disposable(_) => 0x01,
+            Slice::Disposable(_) | Slice::Bidirectional(_) => 0x01,
         };
         let frame = input.view();
         let nominal = self.rate.start(&frame, idr);
@@ -308,10 +313,11 @@ impl H264Encoder {
                 slices::Job {
                     frame: &frame,
                     kind,
+                    poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
                     tools: self.tools,
                     qp,
                     limit,
-                    filter: self.filter,
+                    filter: self.filter && !matches!(kind, Slice::Bidirectional(_)),
                     prepare,
                     split,
                 },
@@ -349,7 +355,7 @@ impl H264Encoder {
             qp = (qp + step).min(51);
         }
         self.joined.take();
-        if matches!(kind, Slice::Disposable(_)) {
+        if matches!(kind, Slice::Disposable(_) | Slice::Bidirectional(_)) {
             // Retain a diagnostic copy across retries, without replacing
             // the pre-flash reference used for the next prediction.
             self.joined.get_or_init(|| self.gather(true));
@@ -417,10 +423,22 @@ impl Encoder for H264Encoder {
             return Err(SubmitError::Unsupported(frame));
         }
         if let Some(queue) = &mut self.lookahead {
-            if let Err(error) = Self::pts(self.stream.time_base, &frame) {
-                return Err(SubmitError::Failed(frame, error));
-            }
-            queue.push(frame, std::mem::take(&mut self.force));
+            let pts = match Self::pts(self.stream.time_base, &frame) {
+                Ok(t) => t,
+                Err(error) => return Err(SubmitError::Failed(frame, error)),
+            };
+            let dts = if self.reordered {
+                let step = self
+                    .period
+                    .rescale(1, self.stream.time_base, Rounding::Nearest);
+                let Some(decode) = queue.decode_time(pts, step) else {
+                    return Err(SubmitError::Failed(frame, Error::Range));
+                };
+                Some(decode)
+            } else {
+                None
+            };
+            queue.push(frame, std::mem::take(&mut self.force), pts, dts);
             return Ok(());
         }
         let kind = if self.force || self.position == 0 {
@@ -428,7 +446,7 @@ impl Encoder for H264Encoder {
         } else {
             Slice::Predicted(self.next_reference)
         };
-        match self.encode(&frame, kind, 0) {
+        match self.encode(&frame, kind, 0, 0) {
             Ok(packet) => {
                 self.force = false;
                 self.ready = Some(packet);

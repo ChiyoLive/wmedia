@@ -516,3 +516,92 @@ fn transient_non_reference_pictures_cross_frame_num_wrap() {
         compare_decode(stream, &expected, 50, 34, &[24], 40);
     }
 }
+
+#[test]
+#[ignore = "requires external ffmpeg"]
+fn bidirectional_wrap_crop_and_forced_cut() {
+    use wmedia_h264_enc::{EncodingMode, RateControl};
+    let (w, h) = (82, 66);
+    let base = TimeBase::new(1, 60).unwrap();
+    let frames = 143;
+    let tools = CodingTools {
+        entropy: Entropy::Cabac,
+        subpixel: true,
+        mode_decision: true,
+        variance_aq: true,
+    };
+    for (count, qp) in [(1, 0), (4, 27), (2, 51)] {
+        let mut enc = IntraEncoder::high(
+            size(w, h),
+            base,
+            base,
+            140,
+            RateControl::Cqp(qp),
+            tools,
+            count.try_into().unwrap(),
+        )
+        .unwrap();
+        enc.set_encoding_mode(EncodingMode::Live).unwrap();
+        enc.set_b_frames(true).unwrap();
+        let mut pool = FramePool::new(size(w, h), 11).unwrap();
+        let mut stream = Vec::new();
+        let mut decoded = vec![Vec::new(); frames];
+        let mut outputs = 0;
+        let mut reordered = 0;
+        for n in 0..frames + 10 {
+            if n < frames {
+                if n == 134 {
+                    enc.request_idr();
+                }
+                let mut handle = pool.try_acquire().unwrap();
+                for i in 0..3 {
+                    let (bytes, stride) = handle.plane_mut(i).unwrap();
+                    for (y, row) in bytes.chunks_mut(stride).enumerate() {
+                        for (x, v) in row.iter_mut().enumerate() {
+                            *v = if n < 5 {
+                                128
+                            } else {
+                                ((x * 7 + y * 13 + n * 5 + i * 31) % 192 + 32) as u8
+                            };
+                        }
+                    }
+                }
+                let mut f = handle.freeze();
+                f.pts = Some(Timestamp {
+                    ticks: n as i64,
+                    time_base: base,
+                });
+                enc.send(f).unwrap();
+            } else {
+                enc.finish().unwrap();
+            }
+            let Output::Ready(packet) = enc.receive().unwrap() else {
+                assert!(n < 10);
+                continue;
+            };
+            assert_eq!(packet.timing.dts, Some(outputs as i64 - 1));
+            let t = packet.timing.pts.unwrap() as usize;
+            assert_eq!(packet.flags.random_access, matches!(t, 0 | 5 | 134));
+            assert!(decoded[t].is_empty());
+            reordered += usize::from(t != outputs);
+            outputs += 1;
+            stream.extend_from_slice(&packet.data);
+            for (plane, width) in enc.reconstruction().unwrap().iter().zip([w, w / 2, w / 2]) {
+                for row in plane.data.chunks_exact(plane.stride) {
+                    decoded[t].extend_from_slice(&row[..width as usize]);
+                }
+            }
+        }
+        assert_eq!(outputs, frames);
+        assert!(reordered > 100);
+        assert!(matches!(enc.receive(), Ok(Output::End)));
+        compare_decode(
+            stream,
+            &decoded.concat(),
+            w as usize,
+            h as usize,
+            &[qp],
+            frames,
+        );
+    }
+}

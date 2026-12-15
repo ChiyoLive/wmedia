@@ -24,6 +24,7 @@ struct Run {
     inter: bool,
     tools: CodingTools,
     track: EncodingMode,
+    b_frames: bool,
     slices: Option<std::num::NonZeroU8>,
     preset: String,
 }
@@ -134,6 +135,9 @@ impl Run {
             )));
         }
         encoder.set_encoding_mode(self.track)?;
+        if self.b_frames {
+            encoder.set_b_frames(true)?;
+        }
         let depth = self.track.lookahead();
         let mut submitted = std::collections::VecDeque::with_capacity(depth + 1);
         let mut pool = FramePool::new(self.size, depth + 1).ok_or("cannot allocate input")?;
@@ -181,7 +185,7 @@ impl Run {
                 encoder
                     .send(frame)
                     .map_err(|e| format!("input rejected: {e:?}"))?;
-                submitted.push_back(start);
+                submitted.push_back((n as i64, start));
             } else {
                 start = Instant::now();
                 if n == u64::from(self.frames) {
@@ -198,16 +202,18 @@ impl Run {
                 }
                 return Err("unexpected output or drain state".into());
             };
-            let latency = submitted
-                .pop_front()
-                .ok_or("unexpected extra output")?
-                .elapsed();
             let pts = packet.timing.pts.ok_or("missing PTS")?;
+            let index = submitted
+                .iter()
+                .position(|&(p, _)| p == pts)
+                .ok_or("duplicate or unknown output PTS")?;
+            let latency = submitted.remove(index).unwrap().1.elapsed();
             let dts = packet.timing.dts.ok_or("missing DTS")?;
             let idr = packet.flags.random_access;
             let required = !self.inter || t == 0 || t - last_idr >= 60;
-            if pts != i64::from(t)
-                || dts != pts
+            if pts.abs_diff(i64::from(t)) > u64::from(self.b_frames)
+                || (idr && pts != i64::from(t))
+                || dts != i64::from(t) - i64::from(self.b_frames)
                 || (required && !idr)
                 || (depth == 0 && idr != required)
             {
@@ -229,6 +235,10 @@ impl Run {
             t += 1;
             file.write_all(&packet.data)?;
             let Some(recon) = &mut recon else { continue };
+            if self.b_frames {
+                use std::io::{Seek, SeekFrom};
+                recon.seek(SeekFrom::Start(pts as u64 * self.frame_len() as u64))?;
+            }
             for (p, (width, _)) in encoder
                 .reconstruction()
                 .ok_or("missing reconstruction")?
@@ -451,7 +461,9 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         return Err("--track MODE TOOLS POINT HEIGHT FRAMES INPUT [--verify]".into());
     }
     let arg = |i: usize| args[i].to_str().ok_or("invalid argument");
-    let mut tools = wmedia_bench::coding_tools(arg(1)?).ok_or("unknown tool set")?;
+    let b_frames = arg(1)? == "aq-b";
+    let mut tools = wmedia_bench::coding_tools(if b_frames { "aq" } else { arg(1)? })
+        .ok_or("unknown tool set")?;
     let height = arg(3)?.parse::<u32>()?;
     let frames = arg(4)?.parse::<u32>()?;
     if !matches!(height, 720 | 1080) || frames == 0 {
@@ -492,6 +504,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         inter: true,
         tools,
         track,
+        b_frames,
         slices: Some(4.try_into()?),
         preset: String::new(),
     };
@@ -595,6 +608,7 @@ fn main() -> Result<()> {
         inter,
         tools,
         track: EncodingMode::ZeroLatency,
+        b_frames: false,
         slices: high,
         preset,
     };

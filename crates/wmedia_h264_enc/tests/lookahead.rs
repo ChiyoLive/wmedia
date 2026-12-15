@@ -170,3 +170,65 @@ fn flash_does_not_displace_reference_or_consume_forced_idr() {
         assert!(enc.reconstruction().unwrap()[0].data[0] < 100);
     }
 }
+
+#[test]
+fn reordered_controls_and_irregular_decode_clock() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let mut baseline = open(EncodingMode::Live, RateControl::Cqp(24));
+    assert!(baseline.set_b_frames(true).is_err());
+    let mut enc = H264Encoder::high(
+        size(),
+        time(),
+        time(),
+        5,
+        RateControl::Abr {
+            bitrate: 480000,
+            vbv_buffer: 480000,
+        },
+        CodingTools {
+            entropy: Entropy::Cabac,
+            ..Default::default()
+        },
+        1.try_into().unwrap(),
+    )
+    .unwrap();
+    let original = enc.stream().clone();
+    assert!(enc.set_b_frames(true).is_err());
+    enc.set_encoding_mode(EncodingMode::Recording).unwrap();
+    enc.set_b_frames(true).unwrap();
+    assert_ne!(*enc.stream(), original);
+    let mut pool = FramePool::new(size(), 13).unwrap();
+    assert!(matches!(
+        enc.send(pool.try_acquire().unwrap().freeze()),
+        Err(SubmitError::Failed(_, Error::Range))
+    ));
+    assert!(enc.send(input(&mut pool, i64::MIN, 100)).is_err());
+    for n in [0, 1, 3, 4, 7, 8, 9, 10, 12, 14, 17, 20] {
+        if n == 7 {
+            enc.request_idr();
+        }
+        if n == 9 {
+            enc.set_bitrate(420000).unwrap();
+        }
+        enc.send(input(&mut pool, n, 100)).unwrap();
+        assert!(enc.send(input(&mut pool, n, 100)).is_err());
+    }
+    assert!(enc.set_b_frames(false).is_err());
+    enc.finish().unwrap();
+    for (pts, dts) in [0, 3, 1, 4, 7, 8, 9, 12, 10, 14, 20, 17]
+        .into_iter()
+        .zip([-1, 0, 1, 3, 4, 7, 8, 9, 10, 12, 14, 17])
+    {
+        let Output::Ready(p) = enc.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!((p.timing.pts, p.timing.dts), (Some(pts), Some(dts)));
+        assert_eq!(p.flags.random_access, matches!(pts, 0 | 7 | 14));
+    }
+    assert!(matches!(enc.receive(), Ok(Output::End)));
+    enc.reset().unwrap();
+    enc.set_encoding_mode(EncodingMode::ZeroLatency).unwrap();
+    assert_eq!(*enc.stream(), original);
+    enc.send(input(&mut pool, 0, 100)).unwrap();
+    check(&mut enc, 0, true);
+}

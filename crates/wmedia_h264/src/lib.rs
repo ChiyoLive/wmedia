@@ -58,20 +58,31 @@ impl ParameterSets {
     /// A single-slice progressive sequence at level 4.2. The nominal frame
     /// interval is independent of the application's packet time base.
     pub fn baseline(size: Video, interval: TimeBase) -> Result<Self, Error> {
-        Self::progressive(size, interval, 66)
+        Self::progressive(size, interval, 66, false)
     }
 
     /// Main profile with CABAC and one progressive reference.
     pub fn main(size: Video, interval: TimeBase) -> Result<Self, Error> {
-        Self::progressive(size, interval, 77)
+        Self::progressive(size, interval, 77, false)
     }
 
     /// High profile, 8-bit 4:2:0, CABAC, flat scaling and optional 8×8 transforms.
     pub fn high(size: Video, interval: TimeBase) -> Result<Self, Error> {
-        Self::progressive(size, interval, 100)
+        Self::progressive(size, interval, 100, false)
     }
 
-    fn progressive(size: Video, interval: TimeBase, profile: u32) -> Result<Self, Error> {
+    /// High profile with two short-term references, explicit eight-bit POC
+    /// and one frame of display reordering. Use [reordered_header].
+    pub fn high_reordered(size: Video, interval: TimeBase) -> Result<Self, Error> {
+        Self::progressive(size, interval, 100, true)
+    }
+
+    fn progressive(
+        size: Video,
+        interval: TimeBase,
+        profile: u32,
+        reorder: bool,
+    ) -> Result<Self, Error> {
         let cabac = profile != 66;
         let (width, height) = (size.width.get(), size.height.get());
         let (cols, rows) = (width.div_ceil(16), height.div_ceil(16));
@@ -106,8 +117,14 @@ impl ParameterSets {
             s.flag(false); // no scaling list
         }
         s.ue(0); // four frame_num bits
-        s.ue(2); // POC derived from frame_num
-        s.ue(1); // one reference
+        if reorder {
+            s.ue(0);
+            s.ue(4); // log2_max_pic_order_cnt_lsb_minus4
+            s.ue(2);
+        } else {
+            s.ue(2); // POC derived from frame_num
+            s.ue(1); // one reference
+        }
         s.flag(false); // no frame_num gaps
         s.ue(cols - 1);
         s.ue(rows - 1);
@@ -126,7 +143,14 @@ impl ParameterSets {
         s.bits(num, 32)?;
         s.bits(scale, 32)?;
         s.flag(false); // permit capture gaps
-        s.bits(0, 4)?; // no HRD, pic_struct or restrictions
+        s.bits(0, 3)?; // no HRD or pic_struct
+        s.flag(reorder);
+        if reorder {
+            s.flag(true); // motion_vectors_over_pic_boundaries_flag
+            for n in [2, 1, 16, 16, 1, 2] {
+                s.ue(n);
+            }
+        }
         nal::append_annex_b(&mut data, 0x67, &s.finish_rbsp())?;
 
         let mut p = BitWriter::default();
@@ -162,7 +186,7 @@ pub fn idr_header(w: &mut BitWriter, id: u16, qp: u8) -> Result<(), Error> {
     slice_header(w, Slice::Idr(id), qp, false)
 }
 
-/// Single-reference progressive pictures with POC type 2.
+/// Progressive slices. B pictures require [reordered_header].
 #[derive(Clone, Copy, Debug)]
 pub enum Slice {
     /// Random access, resets frame_num to zero.
@@ -172,6 +196,8 @@ pub enum Slice {
     /// Non-reference P picture. Use NAL ref_idc zero and repeat this
     /// frame_num on the next reference P picture with POC type 2.
     Disposable(u8),
+    /// Non-reference B picture between two reference anchors.
+    Bidirectional(u8),
 }
 
 /// Write the slice header for the baseline parameter sets, with zero filter offsets.
@@ -188,7 +214,7 @@ pub fn progressive_header(
     filter: bool,
     cabac: bool,
 ) -> Result<(), Error> {
-    write_header(w, slice, qp, u32::from(!filter), cabac, 0)
+    write_header(w, slice, qp, u32::from(!filter), cabac, 0, None)
 }
 
 /// Start a row-aligned slice with filtering confined to the slice.
@@ -203,7 +229,31 @@ pub fn independent_header(
     if first_mb >= 8704 {
         return Err(Error::Range);
     }
-    write_header(w, slice, qp, 2, cabac, first_mb)
+    write_header(w, slice, qp, 2, cabac, first_mb, None)
+}
+
+/// Write a High slice with explicit display order. The picture order count
+/// advances by two per display frame, wrapping modulo 256. B pictures are
+/// disposable and use spatial direct prediction without in-loop filtering.
+pub fn reordered_header(
+    w: &mut BitWriter,
+    slice: Slice,
+    qp: u8,
+    first_mb: u32,
+    split: bool,
+    poc: u8,
+) -> Result<(), Error> {
+    if first_mb >= 8704 || (!split && first_mb != 0) || matches!(slice, Slice::Idr(_)) && poc != 0 {
+        return Err(Error::Range);
+    }
+    let deblock = if matches!(slice, Slice::Bidirectional(_)) {
+        1
+    } else if split {
+        2
+    } else {
+        0
+    };
+    write_header(w, slice, qp, deblock, true, first_mb, Some(poc))
 }
 
 fn write_header(
@@ -213,24 +263,48 @@ fn write_header(
     deblock_idc: u32,
     cabac: bool,
     first_mb: u32,
+    poc: Option<u8>,
 ) -> Result<(), Error> {
-    if qp > 51 || matches!(slice, Slice::Predicted(16..) | Slice::Disposable(16..)) {
+    let b = matches!(slice, Slice::Bidirectional(_));
+    if b && poc.is_none()
+        || qp > 51
+        || matches!(
+            slice,
+            Slice::Predicted(16..) | Slice::Disposable(16..) | Slice::Bidirectional(16..)
+        )
+    {
         return Err(Error::Range);
     }
     w.ue(first_mb);
-    w.ue(if matches!(slice, Slice::Idr(_)) { 2 } else { 0 });
+    w.ue(if matches!(slice, Slice::Idr(_)) {
+        2
+    } else {
+        u32::from(b)
+    });
     w.ue(0);
     match slice {
         Slice::Idr(id) => {
             w.bits(0, 4)?;
             w.ue(id.into());
+            if poc.is_some() {
+                w.bits(0, 8)?;
+            }
             w.bits(0, 2)?;
         }
-        Slice::Predicted(num) | Slice::Disposable(num) => {
+        Slice::Predicted(num) | Slice::Disposable(num) | Slice::Bidirectional(num) => {
             w.bits(num.into(), 4)?;
+            if let Some(n) = poc {
+                w.bits(n.into(), 8)?;
+            }
+            if b {
+                w.flag(true);
+            } // direct_spatial_mv_pred_flag
             // Default reference count and no list modification. Only
             // reference pictures signal decoded reference marking.
             w.bits(0, 2)?;
+            if b {
+                w.flag(false);
+            } // list 1
             if matches!(slice, Slice::Predicted(_)) {
                 w.flag(false);
             }

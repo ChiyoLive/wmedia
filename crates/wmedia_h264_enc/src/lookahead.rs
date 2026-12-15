@@ -15,7 +15,7 @@ pub enum EncodingMode {
 }
 
 impl EncodingMode {
-    /// Future frames needed before steady-state output. No reordering yet.
+    /// Future frames needed before steady-state output.
     pub const fn lookahead(self) -> usize {
         match self {
             Self::ZeroLatency => 0,
@@ -80,6 +80,7 @@ struct Entry {
     preview: Preview,
     force: bool,
     rate: Option<u32>,
+    dts: Option<i64>,
 }
 
 pub(super) struct Lookahead {
@@ -87,6 +88,8 @@ pub(super) struct Lookahead {
     queue: VecDeque<Entry>,
     previous: Option<Preview>,
     pub next_rate: Option<u32>,
+    last_pts: Option<i64>,
+    pending_b: bool,
 }
 
 impl Lookahead {
@@ -94,11 +97,23 @@ impl Lookahead {
         self.queue.len() > self.mode.lookahead()
     }
 
-    pub fn push(&mut self, frame: Frame<Yuv420p>, force: bool) {
+    // Reserve decode slots in display order. A pair exchanges frame ownership
+    // while its slots stay in order, including irregular capture intervals.
+    pub fn decode_time(&self, pts: Option<i64>, step: Option<i64>) -> Option<i64> {
+        let pts = pts?;
+        match self.last_pts {
+            Some(last) => (pts > last).then_some(last),
+            None => pts.checked_sub(step.filter(|&n| n > 0)?),
+        }
+    }
+
+    pub fn push(&mut self, frame: Frame<Yuv420p>, force: bool, pts: Option<i64>, dts: Option<i64>) {
+        self.last_pts = pts;
         self.queue.push_back(Entry {
             preview: Preview::new(&frame),
             frame,
             force,
+            dts,
             rate: self.next_rate.take(),
         });
     }
@@ -106,6 +121,8 @@ impl Lookahead {
     pub fn clear(&mut self) {
         self.queue.clear();
         self.previous = None;
+        self.last_pts = None;
+        self.pending_b = false;
         self.next_rate = None;
     }
 
@@ -116,6 +133,18 @@ impl Lookahead {
         let Some(head) = self.queue.front() else {
             return Ok(Output::End);
         };
+        if self.pending_b {
+            let mut packet = encoder.encode(
+                &head.frame,
+                Slice::Bidirectional(encoder.next_reference),
+                3,
+                encoder.position - 1,
+            )?;
+            packet.timing.dts = head.dts;
+            self.queue.pop_front();
+            self.pending_b = false;
+            return Ok(Output::Ready(packet));
+        }
         let future = self.queue.get(1);
         let changed = self.previous.as_ref().is_some_and(|p| p.cut(&head.preview));
         // A one-frame flash returns to the old scene. Keep the old anchor
@@ -147,6 +176,34 @@ impl Lookahead {
         } else {
             0
         };
+        // Never exchange pictures across an IDR, flash, cut or rate step.
+        if encoder.reordered
+            && !idr
+            && !flash
+            && remaining > 0
+            && head.rate.is_none()
+            && let Some(next) = future
+            && !next.force
+            && next.rate.is_none()
+            && !head.preview.cut(&next.preview)
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|old| !old.cut(&next.preview))
+        {
+            let mut packet = encoder.encode(
+                &next.frame,
+                Slice::Predicted(encoder.next_reference),
+                -1,
+                encoder.position + 1,
+            )?;
+            packet.timing.dts = head.dts;
+            let anchor = self.queue.remove(1).expect("paired input");
+            self.queue[0].dts = anchor.dts;
+            self.previous = Some(anchor.preview);
+            self.pending_b = true;
+            return Ok(Output::Ready(packet));
+        }
         let prior = encoder.rate;
         if let Some(rate) = head.rate {
             encoder.rate.set_bitrate(rate)?;
@@ -158,7 +215,12 @@ impl Lookahead {
         } else {
             Slice::Predicted(encoder.next_reference)
         };
-        let packet = match encoder.encode(&head.frame, kind, offset) {
+        let mut packet = match encoder.encode(
+            &head.frame,
+            kind,
+            offset,
+            if idr { 0 } else { encoder.position },
+        ) {
             Ok(packet) => packet,
             Err(error) => {
                 // Accepted frames are owned by the session. Never advance
@@ -167,6 +229,9 @@ impl Lookahead {
                 return Err(error);
             }
         };
+        if encoder.reordered {
+            packet.timing.dts = head.dts;
+        }
         let emitted = self.queue.pop_front().expect("queued input");
         if !flash || idr {
             self.previous = Some(emitted.preview);
@@ -182,6 +247,9 @@ impl H264Encoder {
         if self.finished || self.last_qp.is_some() || self.in_flight() != 0 {
             return Err(Error::Range);
         }
+        if self.reordered && mode == EncodingMode::ZeroLatency {
+            self.set_b_frames(false)?;
+        }
         if let Some(rate) = self.lookahead.as_ref().and_then(|l| l.next_rate) {
             self.rate.set_bitrate(rate)?;
         }
@@ -191,8 +259,38 @@ impl H264Encoder {
                 queue: VecDeque::with_capacity(mode.lookahead() + 1),
                 previous: None,
                 next_rate: None,
+                pending_b: false,
+                last_pts: None,
             })
         });
+        Ok(())
+    }
+
+    /// Opt in to one disposable B picture between High-profile anchors.
+    /// Select Live or Recording first. This changes the stream descriptor,
+    /// requires strictly increasing input PTS and returns packets in decode
+    /// order. The first DTS precedes the first PTS by one nominal frame.
+    pub fn set_b_frames(&mut self, enabled: bool) -> Result<(), Error> {
+        if self.finished || self.last_qp.is_some() || self.in_flight() != 0 {
+            return Err(Error::Range);
+        }
+        if enabled == self.reordered {
+            return Ok(());
+        }
+        if self.lookahead.is_none() || !self.bands[0].high() {
+            return Err(Error::Range);
+        }
+        let sets = if enabled {
+            super::ParameterSets::high_reordered
+        } else {
+            super::ParameterSets::high
+        };
+        let sets = sets(self.stream.media, self.period)?;
+        self.stream = super::StreamDesc::for_codec::<super::H264>(&sets, self.stream.time_base);
+        self.reordered = enabled;
+        for band in &mut self.bands {
+            band.reorder(enabled);
+        }
         Ok(())
     }
 

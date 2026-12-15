@@ -287,3 +287,105 @@ fn decode_epoch_and_rejection_preserve_pending_samples() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires ffprobe and ffmpeg"]
+fn verify_real_b_frames_and_audio_start() {
+    use wmedia_core::Session;
+    use wmedia_h264_enc::{CodingTools, EncodingMode, Entropy};
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let base = TimeBase::new(1, 30).unwrap();
+    let mut enc = H264Encoder::high(
+        size,
+        base,
+        base,
+        5,
+        RateControl::Cqp(24),
+        CodingTools {
+            entropy: Entropy::Cabac,
+            ..Default::default()
+        },
+        2.try_into().unwrap(),
+    )
+    .unwrap();
+    enc.set_encoding_mode(EncodingMode::Live).unwrap();
+    enc.set_b_frames(true).unwrap();
+    let mut pool = FramePool::new(size, 5).unwrap();
+    for i in 0..5 {
+        let mut h = pool.try_acquire().unwrap();
+        for (j, s) in h.plane_mut(0).unwrap().0.iter_mut().enumerate() {
+            *s = (j + i * 3) as u8;
+        }
+        let mut input = h.freeze();
+        input.pts = Some(Timestamp {
+            ticks: i as i64,
+            time_base: base,
+        });
+        enc.send(input).unwrap();
+    }
+    enc.finish().unwrap();
+    let mut packets = vec![];
+    while let Output::Ready(p) = enc.receive().unwrap() {
+        packets.push(p);
+    }
+    assert_eq!(packets.len(), 5);
+    for kind in KINDS {
+        let track = audio();
+        let mut mux = Recording::new(kind, Some(track.clone())).unwrap();
+        let mut data = vec![];
+        for (i, p) in packets.iter().enumerate() {
+            data.extend_from_slice(&mux.video(p).unwrap());
+            if i == 0 {
+                data.extend_from_slice(&mux.audio(&silence(&track, 0)).unwrap());
+            }
+        }
+        data.extend_from_slice(&mux.finish().unwrap());
+        run(
+            "ffmpeg",
+            &["-v", "error", "-xerror", "-i", "pipe:0", "-f", "null", "-"],
+            &data,
+        );
+        let probe = run(
+            "ffprobe",
+            &[
+                "-v",
+                "error",
+                "-show_entries",
+                "packet=stream_index,pts_time,dts_time",
+                "-of",
+                "csv=p=0",
+                "pipe:0",
+            ],
+            &data,
+        );
+        let video: Vec<_> = probe.lines().filter(|r| r.starts_with("0,")).collect();
+        assert_eq!(video.len(), 5, "{probe}");
+        for (i, display) in [1, 3, 2, 5, 4].into_iter().enumerate() {
+            let mut times = video[i]
+                .split(',')
+                .skip(1)
+                .map(|s| s.parse::<f64>().unwrap());
+            assert!(
+                (times.next().unwrap() - f64::from(display) / 30.).abs() < 0.00051,
+                "{kind:?} {probe}"
+            );
+            assert!(
+                (times.next().unwrap() - i as f64 / 30.).abs() < 0.00051,
+                "{kind:?} {probe}"
+            );
+        }
+        let start = probe
+            .lines()
+            .find(|r| r.starts_with("1,"))
+            .unwrap()
+            .split(',')
+            .nth(1)
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        assert!((start - 1. / 30.).abs() < 0.00051, "{kind:?} {probe}");
+    }
+}

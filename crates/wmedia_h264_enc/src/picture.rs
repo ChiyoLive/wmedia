@@ -1,4 +1,5 @@
 mod aq;
+mod bipred;
 mod cabac;
 mod decision;
 mod filter;
@@ -121,6 +122,7 @@ struct Plan<'a> {
     qp: u8,
     p_slice: bool,
     inter: Option<Prediction<'a>>,
+    backward: Option<&'a Picture>,
     neighbours: [Option<Meta>; 2],
     price: Option<u32>,
     delta: i8,
@@ -402,13 +404,19 @@ impl Component {
         x: usize,
         y: usize,
         q: &Quant,
-        reference: Option<(&Component, [Mv; 4])>,
+        reference: Option<(&Component, [Mv; 4], Option<&Component>)>,
         mode: ChromaMode,
     ) -> Chroma {
         // Chroma DC reads only the outer edges of this 8×8 macroblock.
         let pred = CHROMA.map(|(dx, dy)| {
-            if let Some((r, mv)) = reference {
-                return r.predict(x + dx, y + dy, mv[dy / 4 * 2 + dx / 4], true);
+            if let Some((r, mv, back)) = reference {
+                let v = mv[dy / 4 * 2 + dx / 4];
+                let a = r.predict(x + dx, y + dy, v, true);
+                if let Some(other) = back {
+                    let b = other.predict(x + dx, y + dy, Mv(-v.0, -v.1), true);
+                    return std::array::from_fn(|i| (a[i] + b[i] + 1) >> 1);
+                }
+                return a;
             }
             self.chroma_pred(x, y, dx, dy, mode)
         });
@@ -665,6 +673,7 @@ impl Picture {
                             previous_delta,
                             p_slice: reference.is_some(),
                             inter: pred,
+                            backward: None,
                             neighbours,
                             price: tools.mode_decision.then(|| decision::lambda(qp)),
                         },
@@ -783,6 +792,7 @@ impl Picture {
             qp,
             p_slice,
             inter,
+            backward,
             neighbours,
             price,
             delta,
@@ -797,7 +807,9 @@ impl Picture {
         if let Some(p) = inter {
             self.meta[idx].mvd = p.mvd;
             if let Some(c) = &mut state {
-                c.writer(w).inter(neighbours, p.shape, p.mvd);
+                if backward.is_none() {
+                    c.writer(w).inter(neighbours, p.shape, p.mvd);
+                }
             } else {
                 w.ue(p.shape as u32);
                 if p.shape == Shape::Quads {
@@ -824,7 +836,9 @@ impl Picture {
             trial.load(&self.y, y, mx, my);
         }
         if let Some(p) = inter {
-            trial.complete(&self.y, y, mx, my, p);
+            if backward.is_none() {
+                trial.complete(&self.y, y, mx, my, p);
+            }
             let mut mask = 0;
             if self.high
                 && price.is_some()
@@ -934,7 +948,7 @@ impl Picture {
                 mx / 2,
                 my / 2,
                 &self.chroma,
-                inter.map(|p| (&p.reference.uv[0], p.mv)),
+                inter.map(|p| (&p.reference.uv[0], p.mv, backward.map(|b| &b.uv[0]))),
                 chroma_mode,
             ),
             self.uv[1].chroma_blocks(
@@ -942,7 +956,7 @@ impl Picture {
                 mx / 2,
                 my / 2,
                 &self.chroma,
-                inter.map(|p| (&p.reference.uv[1], p.mv)),
+                inter.map(|p| (&p.reference.uv[1], p.mv, backward.map(|b| &b.uv[1]))),
                 chroma_mode,
             ),
         ];
@@ -956,7 +970,7 @@ impl Picture {
         } else if has_dc {
             pattern |= 16;
         }
-        if pattern == 0 && inter.is_some_and(|p| p.mv == [p.skip; 4]) {
+        if pattern == 0 && backward.is_none() && inter.is_some_and(|p| p.mv == [p.skip; 4]) {
             self.y.clear_counts(mx, my, 16);
             for c in &mut self.uv {
                 c.clear_counts(mx / 2, my / 2, 8);
