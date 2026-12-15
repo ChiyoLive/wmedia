@@ -125,7 +125,7 @@ wmedia 以 [Apache-2.0](LICENSE) 许可证发布。除非你另有明确声明�
 
 ## 参与贡献
 
-欢迎提交 issue 和 PR。由于项目处于早期阶段，较大的改动请先开 issue 讨论。
+欢迎提交 issue 和 PR。较大的改动请先开 issue 讨论。请按[贡献指南](CONTRIBUTING.zh.md)在自己的 fork 中创建分支、运行 CI，并向上游 `main` 提交 PR。
 
 ### AI 使用与 Human in the loop
 
