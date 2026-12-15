@@ -635,7 +635,11 @@ impl Picture {
             }
             let (mx, my) = (idx % cols * 16, idx / cols * 16);
             let qp = if tools.variance_aq {
-                self.target_qp(idx, qp)
+                if rdo.is_some() && reference.is_some() {
+                    self.anchor_qp(idx, qp, previous_qp)
+                } else {
+                    self.target_qp(idx, qp)
+                }
             } else {
                 qp
             };
@@ -948,8 +952,9 @@ impl Picture {
                 && price.is_some()
                 && (basis == Basis::Large
                     || (basis == Basis::Auto
-                        && !p.simple
-                        && p.shape == Shape::Whole
+                        // P partitions cover complete 8×8 quadrants. Test
+                        // residual correlation even across motion boundaries.
+                        && (refine || (!p.simple && p.shape == Shape::Whole))
                         && transform8::correlated(trial)))
             {
                 pattern = transform8::encode(trial, qp, &mut big, refine);

@@ -45,6 +45,17 @@ impl Picture {
         }
     }
 
+    // A one-step AQ change can cost two deltas on an isolated P block.
+    // Compare with the last signalled QP, including across skipped blocks.
+    pub(super) fn anchor_qp(&self, idx: usize, base: u8, previous: u8) -> u8 {
+        let target = self.target_qp(idx, base);
+        if target.abs_diff(previous) <= 1 {
+            previous
+        } else {
+            target
+        }
+    }
+
     pub(super) fn target_qp(&self, idx: usize, base: u8) -> u8 {
         // Keep QP 51 as the final, maximum-compression VBV retry.
         let room = (51 - base) as i8;
@@ -56,6 +67,24 @@ impl Picture {
 mod tests {
     use super::*;
     use wmedia_core::Video;
+
+    #[test]
+    fn anchor_qp_ignores_single_steps_but_follows_sustained_changes() {
+        let size = Video {
+            width: 64.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
+        };
+        let mut picture = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        picture.offsets = vec![-1, -2, -1, 1];
+        let mut previous = 30;
+        let actual = [0, 1, 2, 3].map(|i| {
+            previous = picture.anchor_qp(i, 30, previous);
+            previous
+        });
+        assert_eq!(actual, [30, 28, 28, 31]);
+        assert_eq!(picture.anchor_qp(1, 51, 51), 51);
+        assert_eq!(picture.anchor_qp(1, 0, 0), 0);
+    }
 
     #[test]
     fn variance_ignores_stride_padding_and_protects_flat_regions() {
