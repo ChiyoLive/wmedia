@@ -8,13 +8,15 @@ import sys
 import tempfile
 
 
-def costs(encoder, directory, row, b_frames):
+def costs(encoder, directory, row, b_frames, mb_tree=False):
     mode, clip, point = (row[k] for k in ("mode", "clip", "point"))
     tools = "modes" if mode == "zero" else "aq"
+    if mode == "zero" and (b_frames or mb_tree):
+        raise ValueError("B pictures and MB-tree require a buffered mode")
+    if mb_tree:
+        tools += "-tree"
     if b_frames:
-        if mode == "zero":
-            raise ValueError("B pictures require a buffered mode")
-        tools = "aq-b"
+        tools += "-b"
     height = "1080" if clip.endswith("1080") else "720"
     source = directory / (clip + ".yuv")
     if source.parent != directory or mode not in ("zero", "live", "recording"):
@@ -46,6 +48,7 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
     parser.add_argument("--b-frames", action="store_true", help="count reordered aq-b outputs")
+    parser.add_argument("--mb-tree", action="store_true", help="verify temporal AQ outputs")
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     columns = "mode,clip,point,idr_bytes,inter_bytes,idr_percent".split(",")
@@ -53,7 +56,8 @@ def main():
     with args.quality.open() as file:
         for row in csv.DictReader(file):
             if row["side"] == "wmedia":
-                writer.writerow(costs(args.encoder.resolve(), args.directory.resolve(), row, args.b_frames))
+                writer.writerow(costs(args.encoder.resolve(), args.directory.resolve(), row,
+                                      args.b_frames, args.mb_tree))
 
 
 if __name__ == "__main__":

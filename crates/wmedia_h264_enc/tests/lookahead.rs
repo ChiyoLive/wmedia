@@ -291,3 +291,131 @@ fn reset_discards_pending_b_and_rejects_unrepresentable_clock() {
     }
     assert!(matches!(enc.receive(), Ok(Output::End)));
 }
+
+// Textured inputs with an unaligned last row exercise both AQ stages.
+fn textured(pool: &mut FramePool<Yuv420p>, level: u8) -> Frame<Yuv420p> {
+    let mut frame = pool.try_acquire().unwrap();
+    let (data, stride) = frame.plane_mut(0).unwrap();
+    for (y, row) in data.chunks_mut(stride).enumerate() {
+        for (x, p) in row.iter_mut().enumerate() {
+            *p = level + ((x * 11 + y * 7 + x * y) % 80) as u8;
+        }
+    }
+    frame.freeze()
+}
+
+fn adaptive(rate: RateControl, interval: u32) -> H264Encoder {
+    let tools = wmedia_h264_enc::CodingTools {
+        variance_aq: true,
+        ..Default::default()
+    };
+    H264Encoder::with_tools(size(), time(), time(), interval, rate, tools).unwrap()
+}
+
+#[test]
+fn temporal_aq_is_opt_in_and_scoped_to_buffered_adaptive_sessions() {
+    let rate = RateControl::Crf(32);
+    let mut enc = adaptive(rate, 60);
+    assert!(enc.set_mb_tree(true).is_err());
+    assert!(open(EncodingMode::Live, rate).set_mb_tree(true).is_err());
+    let mut fixed = adaptive(RateControl::Cqp(32), 60);
+    fixed.set_encoding_mode(EncodingMode::Live).unwrap();
+    assert!(fixed.set_mb_tree(true).is_err());
+
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let frame = textured(&mut pool, 40);
+    let run = |enc: &mut H264Encoder| {
+        for _ in 0..=enc.encoding_mode().lookahead() {
+            enc.send(frame.clone()).unwrap();
+        }
+        assert!(matches!(enc.send(frame.clone()), Err(SubmitError::Full(_))));
+        assert!(enc.set_mb_tree(false).is_err());
+        let Output::Ready(first) = enc.receive().unwrap() else {
+            panic!()
+        };
+        enc.finish().unwrap();
+        for _ in 0..enc.encoding_mode().lookahead() {
+            assert!(matches!(enc.receive(), Ok(Output::Ready(_))));
+        }
+        assert!(matches!(enc.receive(), Ok(Output::End)));
+        assert!(enc.set_mb_tree(false).is_err());
+        enc.reset().unwrap();
+        first.data
+    };
+    for mode in [EncodingMode::Live, EncodingMode::Recording] {
+        enc.set_encoding_mode(mode).unwrap();
+        let control = run(&mut enc);
+        enc.set_mb_tree(true).unwrap();
+        let enabled = run(&mut enc);
+        assert_ne!(enabled, control);
+        assert_eq!(run(&mut enc), enabled);
+        enc.set_encoding_mode(mode).unwrap();
+        assert_eq!(run(&mut enc), control);
+    }
+}
+
+#[test]
+fn temporal_aq_stops_at_control_boundaries_and_cuts() {
+    let mut pool = FramePool::new(size(), 2).unwrap();
+    let frame = textured(&mut pool, 16);
+    let bright = textured(&mut pool, 144);
+    let first = |interval, force, drop_rate, future: Option<&Frame<Yuv420p>>| {
+        let mut enc = adaptive(
+            RateControl::Abr {
+                bitrate: 48000,
+                vbv_buffer: 48000,
+            },
+            interval,
+        );
+        enc.set_encoding_mode(EncodingMode::Live).unwrap();
+        enc.set_mb_tree(true).unwrap();
+        enc.send(frame.clone()).unwrap();
+        if force {
+            enc.request_idr();
+        }
+        if drop_rate {
+            enc.set_bitrate(24000).unwrap();
+        }
+        if let Some(next) = future {
+            for _ in 0..8 {
+                enc.send(next.clone()).unwrap();
+            }
+        }
+        enc.finish().unwrap();
+        let Output::Ready(packet) = enc.receive().unwrap() else {
+            panic!()
+        };
+        packet.data
+    };
+    let lone = first(60, false, false, None);
+    assert_ne!(lone, first(60, false, false, Some(&frame)));
+    assert_eq!(lone, first(60, true, false, Some(&frame)));
+    assert_eq!(lone, first(60, false, true, Some(&frame)));
+    assert_eq!(lone, first(60, false, false, Some(&bright)));
+    assert_eq!(lone, first(1, false, false, Some(&frame)));
+}
+
+#[test]
+fn temporal_aq_vbv_failure_keeps_the_batch_until_reset() {
+    let mut enc = adaptive(
+        RateControl::Abr {
+            bitrate: 2880,
+            vbv_buffer: 48,
+        },
+        60,
+    );
+    enc.set_encoding_mode(EncodingMode::Live).unwrap();
+    enc.set_mb_tree(true).unwrap();
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let frame = textured(&mut pool, 40);
+    for _ in 0..11 {
+        enc.send(frame.clone()).unwrap();
+    }
+    for _ in 0..2 {
+        assert!(matches!(enc.receive(), Err(Error::BufferExceeded)));
+        assert_eq!(enc.in_flight(), 11);
+        assert_eq!(enc.last_qp(), None);
+    }
+    enc.reset().unwrap();
+    assert_eq!(enc.in_flight(), 0);
+}

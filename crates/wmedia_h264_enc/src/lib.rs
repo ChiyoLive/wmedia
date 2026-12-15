@@ -281,6 +281,7 @@ impl H264Encoder {
         kind: Slice,
         offset: i8,
         display: u32,
+        temporal: Option<&[i8]>,
     ) -> Result<Packet<Video>, Error> {
         let pts = Self::pts(self.stream.time_base, input)?;
         let idr = matches!(kind, Slice::Idr(_));
@@ -312,6 +313,7 @@ impl H264Encoder {
                 &mut self.bands,
                 slices::Job {
                     frame: &frame,
+                    temporal,
                     kind,
                     poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
                     tools: self.tools,
@@ -450,7 +452,7 @@ impl Encoder for H264Encoder {
         } else {
             Slice::Predicted(self.next_reference)
         };
-        match self.encode(&frame, kind, 0, 0) {
+        match self.encode(&frame, kind, 0, 0, None) {
             Ok(packet) => {
                 self.force = false;
                 self.ready = Some(packet);

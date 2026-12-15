@@ -10,6 +10,12 @@ The first buffered implementation uses a 32×18 luma preview, histogram changes 
 
 Queued controls take effect on their designated input. A buffered encode error is reported on receive and blocks further output until reset. Reset discards queued pictures and unapplied controls. The immediate mode returns a rejected input to the caller on encode failure.
 
+## Temporal allocation
+
+After choosing Live or Recording, call `encoder.set_mb_tree(true)?` before submitting frames. Enable `CodingTools::variance_aq` and use ABR, CBR or CRF. This experimental option is off by default. Reset preserves the setting. Calling `set_encoding_mode` clears it. The stream description, timestamp rules and queue bounds stay the same.
+
+A low-resolution motion search estimates how much future pictures depend on each block. The encoder combines a bounded temporal QP reduction with spatial AQ on reference pictures. It stops propagation at detected cuts, forced and periodic IDRs and bitrate changes. Short tails use only the remaining inputs. With adaptive B pictures, this estimate follows adjacent display frames and does not model both reference lists.
+
 ## Adaptive B pictures
 
 ```rust

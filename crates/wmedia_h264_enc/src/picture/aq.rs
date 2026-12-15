@@ -38,6 +38,13 @@ impl Picture {
         }
     }
 
+    pub(crate) fn apply_temporal(&mut self, offsets: &[i8]) {
+        debug_assert!(offsets.len() >= self.offsets.len());
+        for (spatial, &temporal) in self.offsets.iter_mut().zip(offsets) {
+            *spatial = (*spatial + temporal).clamp(-5, 4);
+        }
+    }
+
     pub(super) fn target_qp(&self, idx: usize, base: u8) -> u8 {
         // Keep QP 51 as the final, maximum-compression VBV retry.
         let room = (51 - base) as i8;
@@ -91,6 +98,10 @@ mod tests {
             assert!(picture.target_qp(0, base) <= base);
             assert!((base..=51).contains(&picture.target_qp(1, base)));
         }
+        picture.apply_temporal(&[-3, -1]);
+        assert_eq!(picture.offsets[0], -5);
+        assert_eq!(picture.target_qp(0, 2), 0);
+        assert_eq!(picture.target_qp(0, 50), 49);
         assert_eq!(picture.target_qp(0, 51), 51);
     }
 }

@@ -19,6 +19,7 @@ pub(super) struct Band {
 
 #[derive(Clone, Copy)]
 pub(super) struct Job<'a> {
+    pub temporal: Option<&'a [i8]>,
     pub frame: &'a FrameRef<'a, Yuv420p>,
     pub kind: Slice,
     pub poc: Option<u8>,
@@ -132,6 +133,9 @@ impl Band {
             }
             if job.tools.variance_aq {
                 self.current.prepare_aq(planes[0]);
+                if let Some(map) = job.temporal {
+                    self.current.apply_temporal(&map[self.first as usize..]);
+                }
             }
         }
         let mut writer = BitWriter::with_buffer(std::mem::take(&mut self.rbsp));

@@ -25,6 +25,7 @@ struct Run {
     tools: CodingTools,
     track: EncodingMode,
     b_frames: bool,
+    mb_tree: bool,
     slices: Option<std::num::NonZeroU8>,
     preset: String,
 }
@@ -135,6 +136,9 @@ impl Run {
             )));
         }
         encoder.set_encoding_mode(self.track)?;
+        if self.mb_tree {
+            encoder.set_mb_tree(true)?;
+        }
         if self.b_frames {
             encoder.set_b_frames(true)?;
         }
@@ -461,8 +465,9 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         return Err("--track MODE TOOLS POINT HEIGHT FRAMES INPUT [--verify]".into());
     }
     let arg = |i: usize| args[i].to_str().ok_or("invalid argument");
-    let b_frames = arg(1)? == "aq-b";
-    let mut tools = wmedia_bench::coding_tools(if b_frames { "aq" } else { arg(1)? })
+    let b_frames = matches!(arg(1)?, "aq-b" | "aq-tree-b");
+    let mb_tree = matches!(arg(1)?, "aq-tree" | "aq-tree-b");
+    let mut tools = wmedia_bench::coding_tools(if b_frames || mb_tree { "aq" } else { arg(1)? })
         .ok_or("unknown tool set")?;
     let height = arg(3)?.parse::<u32>()?;
     let frames = arg(4)?.parse::<u32>()?;
@@ -505,6 +510,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         tools,
         track,
         b_frames,
+        mb_tree,
         slices: Some(4.try_into()?),
         preset: String::new(),
     };
@@ -609,6 +615,7 @@ fn main() -> Result<()> {
         tools,
         track: EncodingMode::ZeroLatency,
         b_frames: false,
+        mb_tree: false,
         slices: high,
         preset,
     };

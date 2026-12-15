@@ -1,6 +1,7 @@
 //! Bounded display-order analysis shared by streaming and recording.
 use super::{Error, Frame, H264Encoder, Output, Packet, Slice, Video, Yuv420p};
 use std::collections::VecDeque;
+mod tree;
 
 /// Frame buffering policy, independent of profile and search effort.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -81,6 +82,7 @@ impl Preview {
 struct Entry {
     frame: Frame<Yuv420p>,
     preview: Preview,
+    analysis: tree::Field,
     force: bool,
     rate: Option<u32>,
     dts: Option<i64>,
@@ -93,6 +95,7 @@ pub(super) struct Lookahead {
     pub next_rate: Option<u32>,
     last_pts: Option<i64>,
     pending_b: bool,
+    tree: Option<tree::Tree>,
 }
 
 impl Lookahead {
@@ -112,8 +115,22 @@ impl Lookahead {
 
     pub fn push(&mut self, frame: Frame<Yuv420p>, force: bool, pts: Option<i64>, dts: Option<i64>) {
         self.last_pts = pts;
+        let preview = Preview::new(&frame);
+        let analysis = self
+            .tree
+            .as_mut()
+            .map_or_else(tree::Field::default, |tree| {
+                let boundary = force
+                    || self.next_rate.is_some()
+                    || self
+                        .queue
+                        .back()
+                        .is_none_or(|last| last.preview.cut(&preview));
+                tree.analyze(&frame, boundary)
+            });
         self.queue.push_back(Entry {
-            preview: Preview::new(&frame),
+            preview,
+            analysis,
             frame,
             force,
             dts,
@@ -142,9 +159,14 @@ impl Lookahead {
                 Slice::Bidirectional(encoder.next_reference),
                 9,
                 encoder.position - 1,
+                None,
             )?;
             packet.timing.dts = head.dts;
-            self.queue.pop_front();
+            if let Some(entry) = self.queue.pop_front()
+                && let Some(tree) = &mut self.tree
+            {
+                tree.spare = entry.analysis;
+            }
             self.pending_b = false;
             return Ok(Output::Ready(packet));
         }
@@ -161,14 +183,16 @@ impl Lookahead {
         let idr = head.force || encoder.position == 0 || (changed && !flash);
         // Count likely reuses of the current picture, ending at the
         // next random access point or when the scene no longer resembles
-        // this frame. Do not carry importance across a requested cut.
+        // this frame. Stop at queued rate changes and requested cuts.
         let remaining = encoder.interval - if idr { 1 } else { encoder.position + 1 };
         let reuse = self
             .queue
             .iter()
             .skip(1)
             .take(remaining as usize)
-            .take_while(|n| !n.force && head.preview.distance(&n.preview) <= REUSE_DISTANCE)
+            .take_while(|n| {
+                !n.force && n.rate.is_none() && head.preview.distance(&n.preview) <= REUSE_DISTANCE
+            })
             .count();
         let offset = if flash && !idr {
             3
@@ -197,19 +221,33 @@ impl Lookahead {
                 old.distance(&head.preview) > REUSE_DISTANCE && !old.cut(&next.preview)
             })
         {
+            if let Some(tree) = &mut self.tree {
+                tree.plan(&mut self.queue, 1, remaining - 1, false);
+            }
+            let next = &self.queue[1];
             let mut packet = encoder.encode(
                 &next.frame,
                 Slice::Predicted(encoder.next_reference),
                 0,
                 encoder.position + 1,
+                next.analysis.offsets(),
             )?;
-            packet.timing.dts = head.dts;
+            packet.timing.dts = self.queue[0].dts;
             let anchor = self.queue.remove(1).expect("paired input");
             self.queue[0].dts = anchor.dts;
+            if let Some(tree) = &mut self.tree {
+                tree.spare = anchor.analysis;
+            }
             self.previous = Some(anchor.preview);
             self.pending_b = true;
             return Ok(Output::Ready(packet));
         }
+        if (idr || !flash)
+            && let Some(tree) = &mut self.tree
+        {
+            tree.plan(&mut self.queue, 0, remaining, idr);
+        }
+        let head = &self.queue[0];
         let prior = encoder.rate;
         if let Some(rate) = head.rate {
             encoder.rate.set_bitrate(rate)?;
@@ -226,6 +264,11 @@ impl Lookahead {
             kind,
             offset,
             if idr { 0 } else { encoder.position },
+            if flash && !idr {
+                None
+            } else {
+                head.analysis.offsets()
+            },
         ) {
             Ok(packet) => packet,
             Err(error) => {
@@ -239,6 +282,9 @@ impl Lookahead {
             packet.timing.dts = head.dts;
         }
         let emitted = self.queue.pop_front().expect("queued input");
+        if let Some(tree) = &mut self.tree {
+            tree.spare = emitted.analysis;
+        }
         if !flash || idr {
             self.previous = Some(emitted.preview);
         }
@@ -266,9 +312,28 @@ impl H264Encoder {
                 previous: None,
                 next_rate: None,
                 pending_b: false,
+                tree: None,
                 last_pts: None,
             })
         });
+        Ok(())
+    }
+
+    /// Enable experimental temporal AQ after selecting Live or Recording.
+    /// Requires spatial variance AQ and non-CQP rate control. Selecting a
+    /// new encoding mode clears this option. Reset preserves the setting.
+    pub fn set_mb_tree(&mut self, enabled: bool) -> Result<(), Error> {
+        if self.finished
+            || self.last_qp.is_some()
+            || self.in_flight() != 0
+            || (enabled && (self.rate.fixed_qp() || !self.tools.variance_aq))
+        {
+            return Err(Error::Range);
+        }
+        let Some(queue) = &mut self.lookahead else {
+            return if enabled { Err(Error::Range) } else { Ok(()) };
+        };
+        queue.tree = enabled.then(tree::Tree::default);
         Ok(())
     }
 

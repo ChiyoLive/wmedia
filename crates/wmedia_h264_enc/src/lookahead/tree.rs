@@ -1,0 +1,335 @@
+//! Display-order block dependencies. Two rolling quarter-resolution luma
+//! grids and one compact motion field per queued successor.
+use super::{Entry, Frame, Yuv420p};
+use std::collections::VecDeque;
+
+#[derive(Default)]
+struct Image {
+    data: Vec<u8>,
+    stride: usize,
+    rows: usize,
+}
+
+impl Image {
+    fn load(&mut self, input: &Frame<Yuv420p>) {
+        let frame = input.view();
+        let y = frame.plane(0).expect("I420 luma");
+        let width = frame.size().width.get() as usize;
+        let height = frame.size().height.get() as usize;
+        self.stride = width.div_ceil(16) * 4;
+        self.rows = height.div_ceil(16) * 4;
+        self.data.resize(self.stride * self.rows, 0);
+        // Average the centre 2x2 of each 4x4 cell. Extend the visible
+        // edge for a partial macroblock, never sample stride padding.
+        for (j, row) in self.data.chunks_exact_mut(self.stride).enumerate() {
+            let top = (4 * j + 1).min(height - 1);
+            let bottom = (4 * j + 2).min(height - 1);
+            let a = &y.data[top * y.stride..][..width];
+            let b = &y.data[bottom * y.stride..][..width];
+            for (i, v) in row.iter_mut().enumerate() {
+                let l = (4 * i + 1).min(width - 1);
+                let r = (4 * i + 2).min(width - 1);
+                *v = ((u16::from(a[l]) + u16::from(a[r]) + u16::from(b[l]) + u16::from(b[r]) + 2)
+                    >> 2) as u8;
+            }
+        }
+    }
+
+    fn block(&self, x: usize, y: usize) -> [u8; 16] {
+        let mut block = [0; 16];
+        for (j, row) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let offset = (y + j) * self.stride + x;
+            row.copy_from_slice(&self.data[offset..offset + 4]);
+        }
+        block
+    }
+}
+
+// Fraction of the cost of coding the current block independently that
+// was saved by prediction. Motion is in quarter-macroblock units.
+#[derive(Default, Clone, Copy)]
+struct Link {
+    dx: i8,
+    dy: i8,
+    weight: u8,
+}
+
+fn sad(a: [u8; 16], b: [u8; 16]) -> u32 {
+    a.into_iter()
+        .zip(b)
+        .map(|(l, r)| u32::from(l.abs_diff(r)))
+        .sum()
+}
+
+impl Link {
+    fn estimate(
+        src: [u8; 16],
+        reference: &Image,
+        x: usize,
+        y: usize,
+        left: Self,
+        top: Self,
+    ) -> Self {
+        let mean = (src.iter().map(|&p| u32::from(p)).sum::<u32>() + 8) >> 4;
+        let intra = sad(src, [mean as u8; 16]);
+        if intra < 32 {
+            return Self::default();
+        }
+        let mut best = (sad(src, reference.block(x, y)), 0i8, 0i8);
+        if best.0 > 16 {
+            let probe = |best: &mut (u32, i8, i8), dx: i8, dy: i8| {
+                let rx = x.wrapping_add_signed(dx as isize);
+                let ry = y.wrapping_add_signed(dy as isize);
+                if dx.unsigned_abs() > 12
+                    || dy.unsigned_abs() > 12
+                    || rx > reference.stride - 4
+                    || ry > reference.rows - 4
+                {
+                    return;
+                }
+                let cost = sad(src, reference.block(rx, ry)) + 4;
+                if cost < best.0 {
+                    *best = (cost, dx, dy);
+                }
+            };
+            if left.weight > 0 {
+                probe(&mut best, left.dx, left.dy);
+            }
+            if top.weight > 0 {
+                probe(&mut best, top.dx, top.dy);
+            }
+            for step in [4, 2, 1] {
+                if best.0 <= 4 {
+                    break;
+                }
+                let (_, a, b) = best;
+                for (dx, dy) in [(a - step, b), (a + step, b), (a, b - step), (a, b + step)] {
+                    probe(&mut best, dx, dy);
+                }
+            }
+        }
+        let weight = (intra.saturating_sub(best.0) * 224 / intra) as u8;
+        Self {
+            dx: best.1,
+            dy: best.2,
+            weight,
+        }
+    }
+
+    fn propagate(self, index: usize, cols: usize, future: u32, dst: &mut [u32]) {
+        if self.weight == 0 {
+            return;
+        }
+        // Each dependent block contributes one unit plus its descendants.
+        // Saturate dense fan-in before scaling. A zero vector is common.
+        let amount = ((256 + future.min(65535)) * u32::from(self.weight) + 128) >> 8;
+        if self.dx == 0 && self.dy == 0 {
+            dst[index] += amount;
+            return;
+        }
+        let (x, y) = (i32::from(self.dx), i32::from(self.dy));
+        let origin =
+            index.wrapping_add_signed((x >> 2) as isize + (y >> 2) as isize * cols as isize);
+        let (u, v) = ((x & 3) as u32, (y & 3) as u32);
+        // The search bounds ensure every nonzero overlap is in the grid.
+        dst[origin] += (amount * (4 - u) * (4 - v) + 8) >> 4;
+        if u != 0 {
+            dst[origin + 1] += (amount * u * (4 - v) + 8) >> 4;
+        }
+        if v != 0 {
+            dst[origin + cols] += (amount * (4 - u) * v + 8) >> 4;
+            if u != 0 {
+                dst[origin + cols + 1] += (amount * u * v + 8) >> 4;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Field {
+    links: Vec<Link>,
+    offsets: Vec<i8>,
+}
+
+impl Field {
+    pub(super) fn offsets(&self) -> Option<&[i8]> {
+        (!self.offsets.is_empty()).then_some(&self.offsets)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Tree {
+    previous: Image,
+    current: Image,
+    pub(super) spare: Field,
+    incoming: Vec<u32>,
+    outgoing: Vec<u32>,
+}
+
+impl Tree {
+    pub(super) fn analyze(&mut self, frame: &Frame<Yuv420p>, boundary: bool) -> Field {
+        self.current.load(frame);
+        let mut field = std::mem::take(&mut self.spare);
+        field.offsets.clear();
+        let links = &mut field.links;
+        links.clear();
+        if !boundary {
+            let cols = self.current.stride / 4;
+            links.reserve(self.current.data.len() / 16);
+            for i in 0..self.current.data.len() / 16 {
+                let (x, y) = (i % cols * 4, i / cols * 4);
+                let left = if x > 0 { links[i - 1] } else { Link::default() };
+                let top = if y > 0 {
+                    links[i - cols]
+                } else {
+                    Link::default()
+                };
+                links.push(Link::estimate(
+                    self.current.block(x, y),
+                    &self.previous,
+                    x,
+                    y,
+                    left,
+                    top,
+                ));
+            }
+        }
+        std::mem::swap(&mut self.previous, &mut self.current);
+        field
+    }
+
+    pub(super) fn plan(
+        &mut self,
+        queue: &mut VecDeque<Entry>,
+        start: usize,
+        remaining: u32,
+        idr: bool,
+    ) {
+        if queue[start].analysis.offsets().is_some() {
+            return;
+        }
+        let count = queue
+            .iter()
+            .skip(start + 1)
+            .take(remaining as usize)
+            .take_while(|e| !e.analysis.links.is_empty())
+            .count();
+        if count == 0 {
+            return;
+        }
+        let cols = self.previous.stride / 4;
+        let n = self.previous.data.len() / 16;
+        self.incoming.resize(n, 0);
+        self.outgoing.resize(n, 0);
+        self.incoming.fill(0);
+        for i in (start + 1..=start + count).rev() {
+            self.outgoing.fill(0);
+            for (j, (&link, &future)) in queue[i]
+                .analysis
+                .links
+                .iter()
+                .zip(&self.incoming)
+                .enumerate()
+            {
+                link.propagate(j, cols, future, &mut self.outgoing);
+            }
+            std::mem::swap(&mut self.incoming, &mut self.outgoing);
+            // Plan the front quarter together. As new inputs arrive the
+            // next batch will use a fresh window. Never cross a boundary.
+            if i - start <= count.div_ceil(4) {
+                let Field { links, offsets } = &mut queue[i - 1].analysis;
+                let independent = (idr && i == start + 1) || links.is_empty();
+                offsets.resize(n, 0);
+                for (j, (qp, &importance)) in offsets.iter_mut().zip(&self.incoming).enumerate() {
+                    // Prefer new detail that later pictures will depend on.
+                    let inherited = if independent {
+                        0
+                    } else {
+                        u32::from(links[j].weight)
+                    };
+                    let benefit = (importance * (256 - inherited)) >> 8;
+                    // One fully dependent block counts as 256. Keep the
+                    // absolute scale so a reference can earn a lower mean
+                    // QP than a disposable picture.
+                    *qp = match benefit {
+                        0..=351 => 0,
+                        352..=703 => -1,
+                        704..=1407 => -2,
+                        _ => -3,
+                    };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fractional_motion_splits_dependency_and_bounds_fan_in() {
+        let mut dst = [0; 4];
+        let link = Link {
+            dx: -1,
+            dy: -1,
+            weight: 128,
+        };
+        link.propagate(3, 2, 0, &mut dst);
+        assert_eq!(dst, [8, 24, 24, 72]);
+        let mut reverse = [0; 4];
+        Link {
+            dx: 1,
+            dy: 1,
+            weight: 128,
+        }
+        .propagate(0, 2, 256, &mut reverse);
+        assert_eq!(reverse, [144, 48, 48, 16]);
+
+        let mut bounded = [0];
+        Link {
+            weight: 224,
+            ..Link::default()
+        }
+        .propagate(0, 1, u32::MAX, &mut bounded);
+        assert_eq!(bounded, [57567]);
+    }
+
+    #[test]
+    fn downsampling_extends_visible_pixels_at_both_edges() {
+        let size = wmedia_core::Video {
+            width: 18.try_into().unwrap(),
+            height: 18.try_into().unwrap(),
+        };
+        let mut pool = wmedia_core::FramePool::<Yuv420p>::new(size, 1).unwrap();
+        let mut frame = pool.try_acquire().unwrap();
+        let (data, stride) = frame.plane_mut(0).unwrap();
+        data.fill(255);
+        for (y, row) in data.chunks_mut(stride).take(18).enumerate() {
+            for (x, v) in row[..18].iter_mut().enumerate() {
+                *v = (x + 2 * y) as u8;
+            }
+        }
+        let mut preview = Image::default();
+        preview.load(&frame.freeze());
+        assert_eq!(preview.block(4, 4), [51; 16]);
+        assert_eq!(preview.data[0], 5);
+    }
+
+    #[test]
+    fn flat_static_and_translated_detail_have_distinct_dependencies() {
+        let reference = Image {
+            data: (0..32).map(|i| ((i % 8) * 27) as u8).collect(),
+            stride: 8,
+            rows: 4,
+        };
+        let estimate =
+            |src| Link::estimate(src, &reference, 4, 0, Link::default(), Link::default());
+        assert_eq!(estimate([128; 16]).weight, 0);
+        let still = estimate(reference.block(4, 0));
+        assert_eq!((still.dx, still.dy, still.weight), (0, 0, 224));
+        let shifted = estimate(reference.block(3, 0));
+        assert_eq!((shifted.dx, shifted.dy), (-1, 0));
+        assert!(shifted.weight > 200);
+    }
+}
