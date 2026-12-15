@@ -17,7 +17,9 @@ impl Picture {
                     }
                     let prev = if edge == 0 { idx - across } else { idx };
                     let base = match (self.motion[prev], self.motion[idx]) {
-                        (Some(a), Some(b)) => u8::from(a != b),
+                        (Some(a), Some(b)) => {
+                            u8::from(a.0.abs_diff(b.0) >= 4 || a.1.abs_diff(b.1) >= 4)
+                        }
                         _ if edge == 0 => 4,
                         _ => 3,
                     };

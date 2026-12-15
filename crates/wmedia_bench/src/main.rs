@@ -351,8 +351,13 @@ fn main() -> Result<()> {
         let name = args.next().ok_or("missing tool set")?;
         match name.to_str() {
             Some("baseline") => CodingTools::default(),
+            Some("subpel") => CodingTools {
+                entropy: Entropy::Cabac,
+                subpixel: true,
+            },
             Some("cabac") => CodingTools {
                 entropy: Entropy::Cabac,
+                ..CodingTools::default()
             },
             _ => return Err("unknown tool set".into()),
         }

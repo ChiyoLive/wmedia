@@ -67,4 +67,4 @@ ffmpeg -v error -xerror -err_detect explode -i target/soak/stream.264 -fps_mode 
 
 ## Coding tool probes
 
-Use `--probe baseline 30` or `--probe cabac 30` in place of `--inter` for a single wmedia measurement at the indicated QP. The probe checks reconstruction with FFmpeg, logs the selected configuration and writes the same metrics without running x264 or fitting a curve.
+Use `--probe baseline 30`, `--probe cabac 30` or `--probe subpel 30` in place of `--inter` for a single wmedia measurement at the indicated QP. The probe checks reconstruction with FFmpeg, logs the selected configuration and writes the same metrics without running x264 or fitting a curve.

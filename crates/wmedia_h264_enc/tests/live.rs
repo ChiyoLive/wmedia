@@ -245,6 +245,7 @@ fn main_profile_and_packet_conversion_survive_reset() {
     let tb = TimeBase::new(1, 30).unwrap();
     let tools = CodingTools {
         entropy: Entropy::Cabac,
+        ..CodingTools::default()
     };
     let mut enc = H264Encoder::with_tools(size(), tb, tb, 60, RateControl::Cqp(28), tools).unwrap();
     let config = AvcConfig::new(&enc.stream().codec.init_data).unwrap();

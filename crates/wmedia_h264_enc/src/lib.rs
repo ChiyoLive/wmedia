@@ -33,6 +33,8 @@ pub enum Entropy {
 pub struct CodingTools {
     /// Slice entropy coding.
     pub entropy: Entropy,
+    /// Refine the integer search at half- and quarter-luma resolution.
+    pub subpixel: bool,
 }
 
 /// Zero-delay encoder with a single output slot and one short-term reference.

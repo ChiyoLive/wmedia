@@ -2,7 +2,7 @@ use super::{Component, Picture};
 use wmedia_core::Plane;
 use wmedia_dsp::h264::Block;
 
-/// Full luma samples, converted to quarter samples only at the syntax boundary.
+/// Quarter-luma units throughout prediction, filtering and bitstream syntax.
 #[derive(Default, Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) struct Mv(pub i32, pub i32);
 
@@ -66,7 +66,7 @@ impl Component {
                     }
                 }
                 limit = sad;
-                best = Mv(dx, dy);
+                best = Mv(dx * 4, dy * 4);
                 if sad == 0 {
                     return best;
                 }
@@ -114,12 +114,12 @@ impl Component {
                     best = mv;
                     limit = sad;
                     if sad == 0 {
-                        return best;
+                        return Mv(best.0 * 4, best.1 * 4);
                     }
                 }
             }
         }
-        best
+        Mv(best.0 * 4, best.1 * 4)
     }
 }
 
@@ -166,6 +166,7 @@ impl Picture {
         x: usize,
         y: usize,
         index: usize,
+        subpixel: bool,
     ) -> Prediction<'a> {
         let (predictor, skip) = self.predictors(index);
         let r = &reference.y;
@@ -175,16 +176,17 @@ impl Picture {
         let mut lowest = u32::MAX;
         // Bounded diamond search. Every candidate covers a complete padded MB.
         let evaluate = |mv: Mv, best: &mut Mv, lowest: &mut u32| {
-            let rx = (x as i32 + mv.0) as usize;
-            let ry = (y as i32 + mv.1) as usize;
+            let mv = Mv((mv.0 + 2) & !3, (mv.1 + 2) & !3);
+            let rx = (x as i32 + mv.0 / 4) as usize;
+            let ry = (y as i32 + mv.1 / 4) as usize;
             if rx > r.stride - 16
                 || ry > r.pixels.len() / r.stride - 16
-                || mv.0.abs() > RANGE
-                || mv.1.abs() > RANGE
+                || mv.0.abs() > 4 * RANGE
+                || mv.1.abs() > 4 * RANGE
             {
                 return;
             }
-            let mut cost = 2 * (mv.0.abs_diff(predictor.0) + mv.1.abs_diff(predictor.1));
+            let mut cost = (mv.0.abs_diff(predictor.0) + mv.1.abs_diff(predictor.1)).div_ceil(2);
             for j in 0..height {
                 let a = (y + j) * plane.stride + x;
                 let b = (ry + j) * r.stride + rx;
@@ -204,7 +206,7 @@ impl Picture {
         if predictor != Mv::default() {
             evaluate(Mv::default(), &mut best, &mut lowest);
         }
-        for step in [4, 2, 1] {
+        for step in [16, 8, 4] {
             for _ in 0..4 {
                 if lowest == 0 {
                     break;
@@ -271,6 +273,9 @@ impl Picture {
                 evaluate(candidate, &mut best, &mut lowest);
             }
         }
+        if subpixel && lowest > 0 {
+            best = r.refine(plane, [x, y], best, predictor, lowest);
+        }
         Prediction {
             reference,
             mv: best,
@@ -282,20 +287,106 @@ impl Picture {
 }
 
 impl Component {
-    pub(super) fn predict(&self, x: usize, y: usize, mv: Mv, chroma: bool) -> Block {
-        let scale = if chroma { 2 } else { 1 };
-        let (a, b) = (x as i32 * scale + mv.0, y as i32 * scale + mv.1);
-        let start = (b / scale) as usize * self.stride + (a / scale) as usize;
-        // Odd full-pel vectors land halfway between chroma samples.
-        std::array::from_fn(|i| {
-            let j = start + i / 4 * self.stride + i % 4;
-            let p = |k: usize| i32::from(self.pixels[k]);
-            match (a % scale, b % scale) {
-                (0, 0) => p(j),
-                (1, 0) => (p(j) + p(j + 1) + 1) >> 1,
-                (0, 1) => (p(j) + p(j + self.stride) + 1) >> 1,
-                _ => (p(j) + p(j + 1) + p(j + self.stride) + p(j + self.stride + 1) + 2) >> 2,
+    // Shortlist on a staggered sample grid, then verify the winner against
+    // the full integer SAD. Restrict block origins to the coded picture.
+    fn refine(
+        &self,
+        plane: Plane<'_>,
+        [x, y]: [usize; 2],
+        integer: Mv,
+        predictor: Mv,
+        limit: u32,
+    ) -> Mv {
+        let (w, h) = ((self.width - x).min(16), (self.height - y).min(16));
+        let cost = |mv: Mv, sparse: bool, stop: u32| {
+            let (rx, ry) = (4 * x as i32 + mv.0, 4 * y as i32 + mv.1);
+            if rx < 0
+                || ry < 0
+                || rx as usize > 4 * (self.stride - 16)
+                || ry as usize > 4 * (self.pixels.len() / self.stride - 16)
+                || mv.0.abs() > 4 * RANGE
+                || mv.1.abs() > 4 * RANGE
+            {
+                return u32::MAX;
             }
-        })
+            let step = if sparse { 2 } else { 1 };
+            let mut sad = (mv.0.abs_diff(predictor.0) + mv.1.abs_diff(predictor.1))
+                .div_ceil(2 * step as u32 * step as u32);
+            for j in (0..h).step_by(step) {
+                let offset = (y + j) * plane.stride + x;
+                for i in ((j / 2) % step..w).step_by(step) {
+                    sad += i32::from(plane.data[offset + i]).abs_diff(self.sample(
+                        x + i,
+                        y + j,
+                        mv,
+                        false,
+                    ));
+                }
+                if sad >= stop {
+                    break;
+                }
+            }
+            sad
+        };
+        let mut best = integer;
+        let mut score = cost(best, true, u32::MAX);
+        for step in [2, 1] {
+            let Mv(a, b) = best;
+            for candidate in [
+                Mv(a - step, b),
+                Mv(a + step, b),
+                Mv(a, b - step),
+                Mv(a, b + step),
+                predictor,
+            ] {
+                if score == 0 {
+                    break;
+                }
+                if candidate == best {
+                    continue;
+                }
+                let sad = cost(candidate, true, score);
+                if sad < score {
+                    score = sad;
+                    best = candidate;
+                }
+            }
+        }
+        if best != integer && cost(best, false, limit) < limit {
+            best
+        } else {
+            integer
+        }
+    }
+
+    #[inline]
+    fn sample(&self, x: usize, y: usize, mv: Mv, chroma: bool) -> i32 {
+        let shift = if chroma { 3 } else { 2 };
+        let mask = (1 << shift) - 1;
+        let (dx, dy) = ((mv.0 & mask) as u8, (mv.1 & mask) as u8);
+        let x = x as i32 + (mv.0 >> shift);
+        let y = y as i32 + (mv.1 >> shift);
+        let at = |i: i32, j: i32| {
+            let col = (x + i).clamp(0, self.stride as i32 - 1) as usize;
+            let row = (y + j).clamp(0, (self.pixels.len() / self.stride) as i32 - 1) as usize;
+            self.pixels[row * self.stride + col]
+        };
+        if chroma {
+            wmedia_dsp::h264::chroma_eighth([at(0, 0), at(1, 0), at(0, 1), at(1, 1)], dx, dy)
+        } else {
+            wmedia_dsp::h264::luma_qpel(dx, dy, at)
+        }
+    }
+
+    pub(super) fn predict(&self, x: usize, y: usize, mv: Mv, chroma: bool) -> Block {
+        let shift = if chroma { 3 } else { 2 };
+        if (mv.0 | mv.1) & ((1 << shift) - 1) == 0 {
+            let start = (y as i32 + (mv.1 >> shift)) as usize * self.stride
+                + (x as i32 + (mv.0 >> shift)) as usize;
+            return std::array::from_fn(|i| {
+                i32::from(self.pixels[start + i / 4 * self.stride + i % 4])
+            });
+        }
+        std::array::from_fn(|i| self.sample(x + i % 4, y + i / 4, mv, chroma))
     }
 }

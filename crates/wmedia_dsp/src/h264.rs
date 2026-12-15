@@ -38,6 +38,60 @@ pub fn hadamard([a, b, c, d]: [i32; 4]) -> [i32; 4] {
     [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d]
 }
 
+/// Luma interpolation at a quarter-pel phase (both components in 0..4).
+/// The callback reads edge-extended samples relative to the integer anchor.
+/// H.264 §8.4.2.2.1 requires unrounded first-pass values at the centre.
+#[inline]
+pub fn luma_qpel(dx: u8, dy: u8, sample: impl Fn(i32, i32) -> u8) -> i32 {
+    fn six(f: impl Fn(i32) -> i32) -> i32 {
+        f(-2) + f(3) - 5 * (f(-1) + f(2)) + 20 * (f(0) + f(1))
+    }
+    let p = |x, y| i32::from(sample(x, y));
+    let raw = |y| six(|x| p(x, y));
+    let h = |y| ((raw(y) + 16) >> 5).clamp(0, 255);
+    let v = |x| ((six(|y| p(x, y)) + 16) >> 5).clamp(0, 255);
+    let mid = || ((six(raw) + 512) >> 10).clamp(0, 255);
+    let avg = |a, b| (a + b + 1) >> 1;
+    let (x, y) = (i32::from(dx == 3), i32::from(dy == 3));
+    match (dx, dy) {
+        (0, 0) => p(0, 0),
+        (2, 0) => h(0),
+        (0, 2) => v(0),
+        (2, 2) => mid(),
+        (_, 0) => avg(h(0), p(x, 0)),
+        (0, _) => avg(v(0), p(0, y)),
+        (2, _) => avg(mid(), h(y)),
+        (_, 2) => avg(mid(), v(x)),
+        _ => avg(h(y), v(x)),
+    }
+}
+
+/// Bilinear 4:2:0 prediction at an eighth-sample phase. Input is in raster order.
+#[inline]
+pub fn chroma_eighth([a, b, c, d]: [u8; 4], dx: u8, dy: u8) -> i32 {
+    let (x, y) = (i32::from(dx), i32::from(dy));
+    let top = (8 - x) * i32::from(a) + x * i32::from(b);
+    let bottom = (8 - x) * i32::from(c) + x * i32::from(d);
+    ((8 - y) * top + y * bottom + 32) >> 6
+}
+
+#[test]
+fn fractional_ramp_and_clipping() {
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(
+                luma_qpel(x, y, |i, j| (100 + 8 * i + 12 * j) as u8),
+                100 + 2 * i32::from(x) + 3 * i32::from(y)
+            );
+        }
+    }
+    assert_eq!(
+        luma_qpel(2, 0, |i, _| if i == 0 || i == 1 { 255 } else { 0 }),
+        255
+    );
+    assert_eq!(chroma_eighth([16, 24, 32, 40], 7, 1), 25);
+}
+
 /// Filter a single progressive edge line [p3, p2, p1, p0, q0, q1, q2, q3].
 /// Zero slice offsets. QP outside 16..=51 or strength outside 1..=4 is a no-op.
 pub fn deblock(line: &mut [u8; 8], qp: u8, strength: u8, chroma: bool) {

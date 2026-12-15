@@ -66,10 +66,24 @@ fn verify(w: usize, h: usize, qps: &[u8], live: bool) {
 fn cabac_roundtrip() {
     let tools = CodingTools {
         entropy: Entropy::Cabac,
+        ..CodingTools::default()
     };
     verify_tools(16, 16, &[26], true, tools);
     verify_tools(66, 50, &[26, 0, 12, 39, 51], true, tools);
     verify_tools(2, 2, &[0, 51], true, tools);
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn subpel_roundtrip() {
+    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+        let tools = CodingTools {
+            entropy,
+            subpixel: true,
+        };
+        verify_tools(66, 50, &[0, 24, 41, 51], true, tools);
+        verify_tools(6, 10, &[21], true, tools);
+    }
 }
 
 fn verify_tools(w: usize, h: usize, qps: &[u8], live: bool, tools: CodingTools) {

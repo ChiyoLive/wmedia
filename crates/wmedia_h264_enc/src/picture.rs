@@ -328,11 +328,11 @@ impl Picture {
         x: usize,
         y0: usize,
     ) -> bool {
-        if !p.exact_luma || p.mv != p.skip || (p.mv.0 | p.mv.1) & 1 != 0 {
+        if !p.exact_luma || p.mv != p.skip || (p.mv.0 | p.mv.1) & 7 != 0 {
             return false;
         }
-        let rx = (x as i32 + p.mv.0) as usize / 2;
-        let ry = (y0 as i32 + p.mv.1) as usize / 2;
+        let rx = (x as i32 + p.mv.0 / 4) as usize / 2;
+        let ry = (y0 as i32 + p.mv.1 / 4) as usize / 2;
         for (r, plane) in p.reference.uv.iter().zip([u, v]) {
             for row in 0..8 {
                 let a = (ry + row) * r.stride + rx;
@@ -378,7 +378,7 @@ impl Picture {
                 c.writer(w).terminate(false);
             }
             let (mx, my) = (idx % cols * 16, idx / cols * 16);
-            let pred = reference.map(|r| self.search(r, y, mx, my, idx));
+            let pred = reference.map(|r| self.search(r, y, mx, my, idx, tools.subpixel));
             self.motion[idx] = pred.map(|p| p.mv);
             self.meta[idx] = Meta::default();
             let neighbours = [
@@ -472,7 +472,7 @@ impl Picture {
         let mut modes = [None; 16];
         let intra = inter.is_none();
         if let Some(p) = inter {
-            let mvd = Mv(4 * (p.mv.0 - p.predictor.0), 4 * (p.mv.1 - p.predictor.1));
+            let mvd = Mv(p.mv.0 - p.predictor.0, p.mv.1 - p.predictor.1);
             self.meta[idx].mvd = mvd;
             if let Some(c) = &mut state {
                 c.writer(w).inter(neighbours, mvd);
