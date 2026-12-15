@@ -56,6 +56,52 @@ struct LumaTrial {
     mv: Option<Mv>,
 }
 
+impl LumaTrial {
+    fn load(&mut self, luma: &Component, plane: Plane<'_>, x: usize, y: usize) {
+        for (j, line) in self.src.iter_mut().enumerate() {
+            let offset = (y + j).min(luma.height - 1) * plane.stride + x;
+            let w = (luma.width - x).min(16);
+            let row = &plane.data[offset..][..w];
+            line[..w].copy_from_slice(row);
+            line[w..].fill(row[w - 1]);
+        }
+    }
+
+    fn complete(
+        &mut self,
+        luma: &Component,
+        plane: Plane<'_>,
+        x: usize,
+        y: usize,
+        p: Prediction<'_>,
+    ) {
+        if self.mv.is_none() {
+            self.load(luma, plane, x, y);
+        }
+        let r = &p.reference.y;
+        if p.mv == [p.mv[0]; 4] {
+            let v = p.mv[0];
+            if self.mv != Some(v) {
+                let pos = [(x as i32 * 4 + v.0) as usize, (y as i32 * 4 + v.1) as usize];
+                r.dsp
+                    .luma_16x16(r.coded(), pos, &mut self.pred)
+                    .expect("bounded motion candidate");
+            }
+        } else {
+            for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
+                let v = p.mv[i / 4];
+                if self.mv == Some(v) {
+                    continue;
+                }
+                let block = r.predict(x + dx, y + dy, v, false);
+                for (k, row) in block.as_chunks::<4>().0.iter().enumerate() {
+                    self.pred[dy + k][dx..dx + 4].copy_from_slice(&row.map(|v| v as u8));
+                }
+            }
+        }
+    }
+}
+
 #[inline]
 fn tile_block(tile: &Luma16, x: usize, y: usize) -> Block {
     let mut out = [0; 16];
@@ -66,7 +112,7 @@ fn tile_block(tile: &Luma16, x: usize, y: usize) -> Block {
 }
 
 struct Plan<'a> {
-    trial: &'a LumaTrial,
+    trial: &'a mut LumaTrial,
     p_slice: bool,
     inter: Option<Prediction<'a>>,
     neighbours: [Option<Meta>; 2],
@@ -538,7 +584,7 @@ impl Picture {
                         [y, u, v],
                         idx,
                         Plan {
-                            trial: &trial,
+                            trial: &mut trial,
                             delta,
                             previous_delta,
                             p_slice: reference.is_some(),
@@ -694,46 +740,58 @@ impl Picture {
         }
         let mut luma = [[0; 16]; 16];
         let mut pattern = 0u8;
-        for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
-            let (x, y0) = (mx + dx, my + dy);
-            let src = if trial.mv.is_some() {
-                tile_block(&trial.src, dx, dy)
-            } else {
-                self.y.load(y, x, y0)
-            };
-            let pred = match inter {
-                Some(p) if Some(p.mv[i / 4]) == trial.mv => tile_block(&trial.pred, dx, dy),
-                Some(p) => p.reference.y.predict(x, y0, p.mv[i / 4], false),
-                None => {
-                    let (block, mode) = self.y.luma_prediction(
-                        x,
-                        y0,
-                        &src,
-                        if self.high {
-                            price.unwrap_or(0) as i32 * 2
-                        } else {
-                            0
-                        },
-                    );
-                    modes[i] = mode;
-                    block
-                }
-            };
-            let residual = std::array::from_fn(|j| src[j] - pred[j]);
-            let levels = self.luma.quantize(forward(residual));
-            if levels == [0; 16] {
-                self.y.store(x, y0, pred, [0; 16]);
-            } else {
+        if let Some(p) = inter {
+            trial.complete(&self.y, y, mx, my, p);
+            let mut mask =
+                self.y
+                    .dsp
+                    .inter_levels(&trial.src, &trial.pred, self.luma.batch(), &mut luma);
+            for (j, row) in trial.pred.iter().enumerate() {
+                let start = (my + j) * self.y.stride + mx;
+                self.y.pixels[start..start + 16].copy_from_slice(row);
+            }
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let (dx, dy) = LUMA[i];
+                let pred = tile_block(&trial.pred, dx, dy);
+                let levels = luma[i];
                 let recon = self.luma.reconstruct(&levels, None);
-                if !intra
-                    && price.is_some_and(|cost| decision::discard(residual, recon, &levels, cost))
-                {
-                    self.y.store(x, y0, pred, [0; 16]);
-                    continue;
+                if let Some(cost) = price {
+                    let src = tile_block(&trial.src, dx, dy);
+                    let residual = std::array::from_fn(|j| src[j] - pred[j]);
+                    if decision::discard(residual, recon, &levels, cost) {
+                        luma[i] = [0; 16];
+                        continue;
+                    }
                 }
-                self.y.store(x, y0, pred, recon);
+                self.y.store(mx + dx, my + dy, pred, recon);
                 pattern |= 1 << (i / 4);
                 luma[i] = scan(&levels);
+            }
+        } else {
+            // Each Intra4×4 prediction reads reconstructed neighbours.
+            let penalty = if self.high {
+                price.unwrap_or(0) as i32 * 2
+            } else {
+                0
+            };
+            for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
+                let (x, y0) = (mx + dx, my + dy);
+                let src = self.y.load(y, x, y0);
+                let (pred, mode) = self.y.luma_prediction(x, y0, &src, penalty);
+                modes[i] = mode;
+                let levels = self
+                    .luma
+                    .quantize(forward(std::array::from_fn(|j| src[j] - pred[j])));
+                let recon = if levels == [0; 16] {
+                    [0; 16]
+                } else {
+                    pattern |= 1 << (i / 4);
+                    luma[i] = scan(&levels);
+                    self.luma.reconstruct(&levels, None)
+                };
+                self.y.store(x, y0, pred, recon);
             }
         }
         let chroma_mode = if intra

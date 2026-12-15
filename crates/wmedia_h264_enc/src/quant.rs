@@ -49,6 +49,11 @@ impl Quant {
         }
     }
 
+    pub fn batch(&self) -> wmedia_dsp::h264::Quant4 {
+        let factors = [self.mul[0], self.mul[1], self.mul[5]].map(|v| v as i16);
+        wmedia_dsp::h264::Quant4::new(factors, self.shift).expect("valid 8-bit quantizer")
+    }
+
     pub fn quantize(&self, block: Block) -> Block {
         std::array::from_fn(|i| round_level(block[i], self.mul[i], self.shift))
     }

@@ -69,6 +69,7 @@ pub struct DspFns {
     luma: fn(Window<'_>) -> Block,
     chroma: fn(Window<'_>) -> Block,
     predict_mb: fn(Window<'_>, &mut Luma16),
+    levels: fn(&Luma16, &Luma16, Quant4, &mut [Block; 16]) -> u16,
     cost_mb: fn(&Luma16, &Luma16) -> [u32; 4],
     fractional_sad: fn(Plane8<'_>, Window<'_>, Sampling, u32) -> u32,
 }
@@ -78,6 +79,7 @@ static SCALAR: DspFns = DspFns {
     chroma: chroma_block,
     predict_mb,
     cost_mb,
+    levels,
     fractional_sad,
 };
 
@@ -366,5 +368,95 @@ fn macroblocks_match_individual_predictions_and_costs() {
             }
         }
         assert_eq!(dsp.satd_16x16(&[[0; 16]; 16], &[[255; 16]; 16]), [8160; 4]);
+    }
+}
+
+/// Quantizer for 4×4 coefficients. The three multipliers select even/even,
+/// mixed parity and odd/odd frequencies. Rounding uses a one-third bias.
+#[derive(Clone, Copy)]
+pub struct Quant4 {
+    mul: [i16; 3],
+    shift: u32,
+}
+
+impl Quant4 {
+    /// Accept nonnegative factors and the range of shifts for 8-bit QP 0..51.
+    pub fn new(mul: [i16; 3], shift: u32) -> Option<Self> {
+        (mul.iter().all(|&v| v >= 0) && (15..=23).contains(&shift)).then_some(Self { mul, shift })
+    }
+}
+
+impl DspFns {
+    /// Subtract, transform and quantize sixteen 4×4 luma blocks in H.264
+    /// syntax order. Only blocks marked nonzero in the return mask are written.
+    #[inline]
+    pub fn inter_levels(
+        &self,
+        src: &Luma16,
+        pred: &Luma16,
+        q: Quant4,
+        out: &mut [Block; 16],
+    ) -> u16 {
+        (self.levels)(src, pred, q, out)
+    }
+}
+
+fn levels(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
+    let mut mask = 0;
+    for (i, dst) in out.iter_mut().enumerate() {
+        let x = i / 4 % 2 * 8 + i % 2 * 4;
+        let y = i / 8 * 8 + i / 2 % 2 * 4;
+        let coeff = super::forward(std::array::from_fn(|j| {
+            let (a, b) = (y + j / 4, x + j % 4);
+            i32::from(src[a][b]) - i32::from(pred[a][b])
+        }));
+        let values = std::array::from_fn(|j| {
+            let m = i32::from(q.mul[j % 2 + j / 4 % 2]);
+            let c = coeff[j];
+            c.signum() * ((c.abs() * m + (1 << q.shift) / 3) >> q.shift)
+        });
+        if values != [0; 16] {
+            *dst = values;
+            mask |= 1 << i;
+        }
+    }
+    mask
+}
+
+#[test]
+fn fused_levels_match_separate_operations() {
+    let mut seed = 11u32;
+    let mut tile = || {
+        std::array::from_fn(|_| {
+            std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+        })
+    };
+    let a = tile();
+    let b = tile();
+    let mut one = a;
+    one[15][7] ^= 255;
+    assert!(Quant4::new([-1, 0, 1], 15).is_none());
+    assert!(Quant4::new([1; 3], 24).is_none());
+    for shift in 15..=23 {
+        for factors in [[13107, 8066, 5243], [i16::MAX; 3], [0, 1, 8]] {
+            let q = Quant4::new(factors, shift).unwrap();
+            for (a, b) in [
+                (&a, &b),
+                (&a, &a),
+                (&one, &a),
+                (&[[0; 16]; 16], &[[255; 16]; 16]),
+            ] {
+                let mut x = [[9; 16]; 16];
+                let mut y = x;
+                assert_eq!(
+                    levels(a, b, q, &mut x),
+                    DspFns::detect().inter_levels(a, b, q, &mut y)
+                );
+                assert_eq!(x, y);
+            }
+        }
     }
 }

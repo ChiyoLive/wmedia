@@ -74,13 +74,7 @@ impl Picture {
         let (x, y) = (idx % cols * 16, idx / cols * 16);
         let price = lambda(qp).max(1);
         trial.mv = Some(p.mv[0]);
-        for (j, line) in trial.src.iter_mut().enumerate() {
-            let offset = (y + j).min(self.y.height - 1) * plane.stride + x;
-            let w = (self.y.width - x).min(16);
-            let row = &plane.data[offset..][..w];
-            line[..w].copy_from_slice(row);
-            line[w..].fill(row[w - 1]);
-        }
+        trial.load(&self.y, plane, x, y);
         let src = &trial.src;
         let reference = &p.reference.y;
         let coded = reference.coded();

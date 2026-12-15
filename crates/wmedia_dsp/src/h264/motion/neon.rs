@@ -8,6 +8,7 @@ pub(super) static TABLE: DspFns = DspFns {
     chroma,
     predict_mb,
     cost_mb,
+    levels,
     fractional_sad: sad,
 };
 
@@ -269,17 +270,7 @@ fn satd_mb(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
                 ))
             }));
             // Transpose two 4×4 blocks in parallel before the second pass.
-            let pair = |v| vreinterpretq_s32_s16(v);
-            let lo = pair(vtrn1q_s16(a, b));
-            let hi = pair(vtrn2q_s16(a, b));
-            let lo2 = pair(vtrn1q_s16(c, d));
-            let hi2 = pair(vtrn2q_s16(c, d));
-            for v in butterfly([
-                vreinterpretq_s16_s32(vtrn1q_s32(lo, lo2)),
-                vreinterpretq_s16_s32(vtrn1q_s32(hi, hi2)),
-                vreinterpretq_s16_s32(vtrn2q_s32(lo, lo2)),
-                vreinterpretq_s16_s32(vtrn2q_s32(hi, hi2)),
-            ]) {
+            for v in butterfly(transpose([a, b, c, d])) {
                 // 8 magnitudes per lane, each at most 16*255.
                 total = vaddq_u16(total, vreinterpretq_u16_s16(vabsq_s16(v)));
             }
@@ -287,4 +278,96 @@ fn satd_mb(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
         // All coefficients of a 4×4 Hadamard have the same parity.
         vaddlvq_u16(total) / 2
     })
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn transpose([a, b, c, d]: [int16x8_t; 4]) -> [int16x8_t; 4] {
+    let pair = |v| vreinterpretq_s32_s16(v);
+    let lo = pair(vtrn1q_s16(a, b));
+    let hi = pair(vtrn2q_s16(a, b));
+    let lo2 = pair(vtrn1q_s16(c, d));
+    let hi2 = pair(vtrn2q_s16(c, d));
+    [
+        vreinterpretq_s16_s32(vtrn1q_s32(lo, lo2)),
+        vreinterpretq_s16_s32(vtrn1q_s32(hi, hi2)),
+        vreinterpretq_s16_s32(vtrn2q_s32(lo, lo2)),
+        vreinterpretq_s16_s32(vtrn2q_s32(hi, hi2)),
+    ]
+}
+
+fn levels(a: &super::Luma16, b: &super::Luma16, q: super::Quant4, out: &mut [Block; 16]) -> u16 {
+    if !std::arch::is_aarch64_feature_detected!("neon") {
+        return super::levels(a, b, q, out);
+    }
+    // SAFETY: checked NEON. Source, predictor and output are fixed-size arrays.
+    unsafe { quant_mb(a, b, q, out) }
+}
+
+#[target_feature(enable = "neon")]
+fn quant_mb(a: &super::Luma16, b: &super::Luma16, q: super::Quant4, out: &mut [Block; 16]) -> u16 {
+    let [u, v, w] = q.mul;
+    let factors = [(u, v), (v, w)]
+        .map(|(a, b)| vreinterpret_s16_s32(vdup_n_s32(i32::from(a) | (i32::from(b) << 16))));
+    let shift = vdupq_n_s32(-(q.shift as i32));
+    let bias = vdupq_n_s32((1 << q.shift) / 3);
+    let transform = |[a, b, c, d]: [int16x8_t; 4]| {
+        let s = vaddq_s16(a, d);
+        let t = vaddq_s16(b, c);
+        let u = vsubq_s16(b, c);
+        let v = vsubq_s16(a, d);
+        [
+            vaddq_s16(s, t),
+            vaddq_s16(vshlq_n_s16::<1>(v), u),
+            vsubq_s16(s, t),
+            vsubq_s16(v, vshlq_n_s16::<1>(u)),
+        ]
+    };
+    let mut mask = 0;
+    for i in (0..16).step_by(2) {
+        let x = i / 4 % 2 * 8;
+        let y = i / 8 * 8 + i / 2 % 2 * 4;
+        // Separable integer forward transform. Two adjacent 4×4 blocks
+        // occupy the low and high halves. Max magnitude is 36*255.
+        let rows = transform(std::array::from_fn(|k| {
+            vreinterpretq_s16_u16(vsubl_u8(
+                load::<8>(&a[y + k][x..]),
+                load::<8>(&b[y + k][x..]),
+            ))
+        }));
+        let coeff = transpose(transform(transpose(rows)));
+        let mut any = vdupq_n_s16(0);
+        let levels = std::array::from_fn::<_, 4, _>(|j| {
+            let c = coeff[j];
+            let f = factors[j % 2];
+            let mag = vabsq_s16(c);
+            let quant = |m| vshlq_s32(vmlal_s16(bias, m, f), shift);
+            let abs = vcombine_s16(
+                vmovn_s32(quant(vget_low_s16(mag))),
+                vmovn_s32(quant(vget_high_s16(mag))),
+            );
+            any = vorrq_s16(any, abs);
+            vbslq_s16(vcltzq_s16(c), vnegq_s16(abs), abs)
+        });
+        let flags = vreinterpretq_u64_s16(any);
+        for (k, nonzero) in [vgetq_lane_u64::<0>(flags), vgetq_lane_u64::<1>(flags)]
+            .into_iter()
+            .enumerate()
+        {
+            if nonzero == 0 {
+                continue;
+            }
+            mask |= 1 << (i + k);
+            for (row, c) in out[i + k].as_chunks_mut::<4>().0.iter_mut().zip(levels) {
+                let part = if k == 0 {
+                    vget_low_s16(c)
+                } else {
+                    vget_high_s16(c)
+                };
+                // SAFETY: row contains exactly four writable i32 lanes.
+                unsafe { vst1q_s32(row.as_mut_ptr(), vmovl_s16(part)) };
+            }
+        }
+    }
+    mask
 }
