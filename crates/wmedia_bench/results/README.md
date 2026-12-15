@@ -32,3 +32,24 @@ The [inter mode](../README.md#inter-mode) used the same M1, tool versions, QPs, 
 | 1920×1080 | 48.287 | 22.055 | 60/60 | −1.457% | −0.958% | +5.748% |
 
 Positive values mean extra bitrate relative to x264 at equal measured quality. The synthetic pattern moves by a constant integer step, favouring the simple motion search. VMAF approaches saturation at the highest rates. The timers differ and the encoders were not speed matched. These figures do not establish P2 performance or live CBR quality.
+
+## P2.1 scalar search and skip
+
+Local comparison against P1 commit `b86eaff` on the same M1. The first pass changed only skip and zero-coefficient handling. Concatenated Annex B bytes and reconstructed YUV matched P1 exactly across 390 frames including two CBR sequences. The second pass also changed motion decisions. FFmpeg independently reproduced all 390 frames of that pass byte for byte.
+
+Each row uses 30 frames at 640×360, 30 fps, CQP 26, GOP 60, one thread. Each run starts at the top of the same page and advances by the indicated number of rows per frame. The IDR was 70,163 bytes in both builds. Sizes and aggregate luma PSNR cover the remaining 29 P pictures. Times are the median of three per-run median send/receive times, excluding I/O. Timing is diagnostic only.
+
+| Scroll (px/frame) | P1 bytes/P | P2.1 bytes/P | P1 ms | P2.1 ms | P1 Y-PSNR (dB) | P2.1 Y-PSNR (dB) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 190.4 | 190.4 | 1.597 | 1.117 | 39.540 | 39.540 |
+| 3 | 3575.9 | 3574.3 | 1.814 | 1.485 | 40.587 | 40.587 |
+| 8 | 3878.9 | 3878.9 | 1.780 | 1.411 | 39.084 | 39.084 |
+| 12 | 8386.5 | 4462.2 | 1.898 | 1.465 | 38.925 | 39.036 |
+| 13 | 14731.2 | 5552.4 | 2.405 | 1.652 | 39.534 | 40.113 |
+| 14 | 40502.3 | 5596.3 | 3.296 | 1.545 | 38.282 | 39.410 |
+| 15 | 45736.9 | 6255.8 | 4.797 | 1.687 | 38.369 | 39.967 |
+| 16 | 49139.8 | 5134.1 | 4.931 | 1.471 | 38.116 | 38.890 |
+
+The local page used black Menlo 14 px text, line spacing 4, on white. Its 640×900 I420 SHA-256 was `e4f8edcc9c1ae9dee76cfbdf1af70d63fe9ff874db253bed01c8264f219eb57e`. Font rendering varies across systems. The [portable regression fixture](../../wmedia_h264_enc/tests/intra.rs) generates its own high-contrast pattern with a fixed sidebar, motion along both axes and cropped edges. Run `cargo test --release --locked -p wmedia_h264_enc --test intra -- --include-ignored` with FFmpeg installed.
+
+A separate [720p inter sweep](p21_720.csv) repeated the P1 synthetic benchmark over five QPs and 300 wmedia frames. At QP 30 the observed throughput was 131.035 fps versus 112.030 in the earlier P1 run. VMAF at QP 42 fell from 75.594 to 75.273 while average PSNR rose from 29.889 to 29.898 dB. The large savings above apply to fast text scrolling. General content and matched-speed acceptance remain open.

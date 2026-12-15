@@ -2,7 +2,7 @@
 
 [English](DESIGN.md) | 简体中文
 
-> 状态：设计草案 v1，P1 标量帧间编码与录制路径已通过本地验证
+> 状态：设计草案 v1，P1 已完成轻量审查，P2.1 标量优化进行中
 > 许可证：Apache-2.0
 > 命名约定：crate、模块、文件名一律使用下划线 `_`，不使用连字符 `-`。
 
@@ -429,7 +429,8 @@ enc.request_idr()?;
 | rav1e | BSD-2-Clause | 0.8.1 / 2025-06 | **编码器工程实践**：DSP 分发、tile 并行、码率控制与 lookahead 组织、与 C/asm 的一致性测试 |
 | v_frame（现归 rust-av 组织） | BSD-2-Clause | 0.7.0 / 2026-06 | 帧平面结构（边框、对齐） |
 | rav1d | BSD-2-Clause | 1.1.0 / 2025-05 | 解码器 SIMD 分发、帧级多线程、追平 C 版本性能的经验 |
-| openh264（cisco/openh264） | BSD-2-Clause | — | H.264 算法细节（唯一可合法参考的完整实现） |
+| openh264（cisco/openh264） | BSD-2-Clause | — | H.264 算法细节 |
+| [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | [0.17.4](https://github.com/remade-with-rust/rusty_h264/pull/40) | [编码器优化验证方法](https://github.com/remade-with-rust/rusty_h264/blob/main/CHANGELOG.md)、[屏幕滚动回归测试](https://github.com/remade-with-rust/rusty_h264/commit/48405e5220eb988397bb1a3ec60c0d8c82583a58) |
 | less-avc | MIT OR Apache-2.0 | 0.1.6 / 2026-12 | 纯 Rust H.264 码流写入入门参考 |
 | h264-reader | MIT OR Apache-2.0 | 0.10.0 / 2026-12 | 推送式 NAL / SPS / PPS 解析器的 API 设计 |
 | scuffle（`scuffle-h264`/`-flv`/`-mp4`/`-amf0`/`-rtmp`） | 库：MIT OR Apache-2.0；**仓库中的可执行程序：AGPL-3.0** | 0.1–0.2 / 2025-05~06 | 基于 `bytes` 的零拷贝 mux/demux，直播场景。只能参考/依赖库 crate，不要碰其可执行程序代码 |
@@ -465,10 +466,27 @@ enc.request_idr()?;
 |---|---|---|
 | **P0** | 核心类型与契约测试、H.264 码流写入、benchmark、纯 I 帧 CAVLC 编码器 | 独立 crate 互操作、帧池、时间与状态测试通过。外部 FFmpeg 能解码，重建逐字节一致，测试台输出 fps 与可比较的 BD-rate |
 | **P1** | 标量 P 帧、运动估计、去块、CBR/VBV/CRF、fMP4/MP4/FLV mux | 真实 H.264 配合预制 AAC 样本通过中途起录、停止与时间偏移测试（§11） |
-| **P2** | `wmedia_dsp` SIMD（AVX2 / NEON / simd128）、sliced + frame threads、CABAC、variance AQ | **达到 §4.1 的目标**（预期是耗时最长的阶段） |
+| **P2** | 标量算法、编码工具、性能分析、SIMD、并行（§10.1） | 在 P2.5 按 §4.1 与 x264 同速验收 |
 | **P3** | 以 Universal 验证软件编码集成，H.264 解码、MP4/MOV demux、像素处理 | 验证 1080p60 直播与导入、seek、缩放、再编码。明确含重排帧的输入支持范围 |
 | **P4** | 硬件后端、音频组件、解码性能 | 在声明支持的平台验证直播、录制和 H.264/AAC 文件路径。分别公布纯 Rust、平台和可选原生能力 |
 | **P5** | B 帧、lookahead、MB-tree、trellis、psy-rd；MPEG-TS demux | 对标 x264 `medium`，用于录制 |
+
+### 10.1 P2 实施顺序与验证
+
+P1 轻量审查确认正确性、架构边界与已知风险。保留 P1 作为对照，用同一输入和设置跟踪每次变化。早期测量用于发现回归，正式性能验收安排在 P2.5。
+
+| 阶段 | 工作 | 验证重点 |
+|---|---|---|
+| P2.1 | 完善标量运动搜索、快速 P_Skip、消除重复计算 | 静止、局部变化、快速滚动、裁剪边缘和色度变化。记录耗时、大小和画质，见[首轮实测](crates/wmedia_bench/results/README.md#p21-scalar-search-and-skip) |
+| P2.2 | CABAC、亚像素运动估计、模式决策、方差 AQ | 分别测量各工具的率失真收益和计算成本，保留 CAVLC 基线 |
+| P2.3 | 性能分析、热点排序、DSP 分发设计 | 在游戏、摄像头和屏幕文字素材上定位热点，确定标量参考和内核边界 |
+| P2.4 | NEON、AVX2、simd128 | 内核与标量参考逐位一致，验证平台分发、回退和端到端收益 |
+| P2.5 | slice 与帧级并行、性能调优、正式对标 x264 | 按 §4.1 同速比较，另测低延迟、共享线程池、场景切换与降码率时的强制 IDR 峰值 |
+
+两类优化分开验证，避免算法变化掩盖实现错误。
+
+- **保持码流的实现优化**。对同一输入、配置和控制序列，逐包比较编码字节，检查时间、随机访问标志和重建画面。
+- **改变码流的算法优化**。每帧重建须与独立解码结果逐字节一致，同时报告速度、码率与画质的变化。单个合成样例只能说明相应场景。
 
 ## 11. 面向 chiyocast_universal 的集成验证
 

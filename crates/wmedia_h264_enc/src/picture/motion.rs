@@ -12,6 +12,72 @@ pub(super) struct Prediction<'a> {
     pub mv: Mv,
     pub predictor: Mv,
     pub skip: Mv,
+    pub exact_luma: bool,
+}
+
+const RANGE: i32 = 16;
+// A strip is wide enough to sample a text region independently of a sidebar.
+pub(super) const STRIP: usize = 256;
+
+impl Picture {
+    // Probe sparse luma samples once per strip. The hint is only a candidate:
+    // the regular full-block cost still decides each motion vector.
+    pub(super) fn scroll_hints(&mut self, plane: Plane<'_>, reference: &Self) {
+        let r = &reference.y;
+        for (i, hint) in self.hints.iter_mut().enumerate() {
+            let x = i * STRIP;
+            *hint = r.axis_shift(plane, x, (r.width - x).min(STRIP));
+        }
+    }
+}
+
+impl Component {
+    fn axis_shift(&self, plane: Plane<'_>, left: usize, width: usize) -> Mv {
+        let margin = RANGE as usize;
+        if width < 2 * margin + 16 || self.height < 2 * margin + 16 {
+            return Mv::default();
+        }
+        // Stagger points to avoid sampling the same part of each glyph or row.
+        let mut samples = [(0usize, 0u8); 256];
+        for (i, slot) in samples.iter_mut().enumerate() {
+            let x =
+                left + margin + ((i % 16) * 16 + (i / 16 * 7) % 16) * (width - 2 * margin) / 256;
+            let y = margin + ((i / 16) * 16 + (i * 11) % 16) * (self.height - 2 * margin) / 256;
+            *slot = (y * self.stride + x, plane.data[y * plane.stride + x]);
+        }
+        let cost = |mv: Mv, limit: u32| {
+            let delta = mv.1 as isize * self.stride as isize + mv.0 as isize;
+            let mut sad = 0;
+            for &(pos, value) in &samples {
+                sad += u32::from(value.abs_diff(self.pixels[(pos as isize + delta) as usize]));
+                if sad >= limit {
+                    break;
+                }
+            }
+            sad
+        };
+        let zero = cost(Mv::default(), u32::MAX);
+        // Quiet strips need no search. Require a substantial improvement over
+        // zero motion before spending another full SAD per macroblock.
+        if zero < 6 * samples.len() as u32 {
+            return Mv::default();
+        }
+        let mut best = Mv::default();
+        let mut limit = zero / 2;
+        for step in 1..=RANGE {
+            for mv in [Mv(0, step), Mv(0, -step), Mv(step, 0), Mv(-step, 0)] {
+                let sad = cost(mv, limit);
+                if sad < limit {
+                    best = mv;
+                    limit = sad;
+                    if sad == 0 {
+                        return best;
+                    }
+                }
+            }
+        }
+        best
+    }
 }
 
 impl Picture {
@@ -70,8 +136,8 @@ impl Picture {
             let ry = (y as i32 + mv.1) as usize;
             if rx > r.stride - 16
                 || ry > r.pixels.len() / r.stride - 16
-                || mv.0.abs() > 16
-                || mv.1.abs() > 16
+                || mv.0.abs() > RANGE
+                || mv.1.abs() > RANGE
             {
                 return;
             }
@@ -114,11 +180,16 @@ impl Picture {
                 }
             }
         }
+        let hint = self.hints[x / STRIP];
+        if lowest != 0 && hint != Mv::default() && hint != predictor && hint != best {
+            evaluate(hint, &mut best, &mut lowest);
+        }
         Prediction {
             reference,
             mv: best,
             predictor,
             skip,
+            exact_luma: lowest == 0 && width == 16 && height == 16,
         }
     }
 }

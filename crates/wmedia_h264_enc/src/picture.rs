@@ -29,6 +29,7 @@ const CHROMA: [(usize, usize); 4] = [(0, 0), (4, 0), (0, 4), (4, 4)];
 
 pub(super) struct Picture {
     motion: Vec<Option<Mv>>,
+    hints: Vec<Mv>,
     pcm: Vec<bool>,
     y: Component,
     uv: [Component; 2],
@@ -84,6 +85,22 @@ impl Component {
             self.pixels[(y + i / 4) * self.stride + x + i % 4] =
                 (pred[i] + residual[i]).clamp(0, 255) as u8;
         }
+    }
+
+    fn clear_counts(&mut self, x: usize, y: usize, side: usize) {
+        for row in 0..side / 4 {
+            let start = (y / 4 + row) * (self.stride / 4) + x / 4;
+            self.counts[start..start + side / 4].fill(0);
+        }
+    }
+
+    fn copy_exact(&mut self, plane: Plane<'_>, x: usize, y: usize, side: usize) {
+        for row in y..y + side {
+            let dst = row * self.stride + x;
+            let src = row * plane.stride + x;
+            self.pixels[dst..dst + side].copy_from_slice(&plane.data[src..src + side]);
+        }
+        self.clear_counts(x, y, side);
     }
 
     fn pcm(
@@ -260,6 +277,7 @@ impl Picture {
     pub fn new(size: Video) -> Self {
         let (w, h) = (size.width.get() as usize, size.height.get() as usize);
         Self {
+            hints: vec![Mv::default(); w.div_ceil(motion::STRIP)],
             motion: vec![None; w.div_ceil(16) * h.div_ceil(16)],
             pcm: vec![false; w.div_ceil(16) * h.div_ceil(16)],
             y: Component::new(w, h, 16),
@@ -271,6 +289,35 @@ impl Picture {
 
     pub fn planes(&self) -> [Plane<'_>; 3] {
         [self.y.view(), self.uv[0].view(), self.uv[1].view()]
+    }
+
+    // A zero search cost proves equality of every luma sample only for a
+    // complete MB. Odd vectors require chroma interpolation, so fall back.
+    fn try_exact_skip(
+        &mut self,
+        p: Prediction<'_>,
+        [y, u, v]: [Plane<'_>; 3],
+        x: usize,
+        y0: usize,
+    ) -> bool {
+        if !p.exact_luma || p.mv != p.skip || (p.mv.0 | p.mv.1) & 1 != 0 {
+            return false;
+        }
+        let rx = (x as i32 + p.mv.0) as usize / 2;
+        let ry = (y0 as i32 + p.mv.1) as usize / 2;
+        for (r, plane) in p.reference.uv.iter().zip([u, v]) {
+            for row in 0..8 {
+                let a = (ry + row) * r.stride + rx;
+                let b = (y0 / 2 + row) * plane.stride + x / 2;
+                if r.pixels[a..a + 8] != plane.data[b..b + 8] {
+                    return false;
+                }
+            }
+        }
+        self.y.copy_exact(y, x, y0, 16);
+        self.uv[0].copy_exact(u, x / 2, y0 / 2, 8);
+        self.uv[1].copy_exact(v, x / 2, y0 / 2, 8);
+        true
     }
 
     pub fn encode(
@@ -286,11 +333,20 @@ impl Picture {
         };
         self.luma = Quant::new(qp);
         self.chroma = Quant::new(Quant::chroma_qp(qp));
+        if let Some(r) = reference {
+            self.scroll_hints(y, r);
+        }
         let mut run = 0;
         for idx in 0..self.motion.len() {
             let cols = self.y.stride / 16;
             let (mx, my) = (idx % cols * 16, idx / cols * 16);
             let pred = reference.map(|r| self.search(r, y, mx, my, idx));
+            self.motion[idx] = pred.map(|p| p.mv);
+            self.pcm[idx] = false;
+            if pred.is_some_and(|p| self.try_exact_skip(p, [y, u, v], mx, my)) {
+                run += 1;
+                continue;
+            }
             let mut skip = false;
             let coded = w.try_bounded(384 * 8, |w| {
                 if pred.is_some() {
@@ -305,8 +361,6 @@ impl Picture {
                     Coding::Pcm => Ok(false),
                 }
             })?;
-            self.pcm[idx] = !coded && !skip;
-            self.motion[idx] = pred.map(|p| p.mv);
             if skip {
                 // A zero residual already left the correct pixels and counts.
                 run += 1;
@@ -319,6 +373,7 @@ impl Picture {
                 w.ue(if pred.is_some() { 30 } else { 25 });
                 w.align_zero();
                 self.motion[idx] = None;
+                self.pcm[idx] = true;
                 self.y.pcm(w, y, mx, my, 16)?;
                 self.uv[0].pcm(w, u, mx / 2, my / 2, 8)?;
                 self.uv[1].pcm(w, v, mx / 2, my / 2, 8)?;
@@ -328,7 +383,9 @@ impl Picture {
         if run > 0 {
             w.ue(run)
         }
-        if filter {
+        // In an all-skip slice every inferred vector is zero and every
+        // block has zero coefficients, so every boundary strength is zero.
+        if filter && run as usize != self.motion.len() {
             self.filter(qp);
         }
         Ok(())
@@ -358,12 +415,14 @@ impl Picture {
             };
             let residual = std::array::from_fn(|j| src[j] - pred[j]);
             let levels = self.luma.quantize(forward(residual));
-            self.y
-                .store(x, y0, pred, self.luma.reconstruct(&levels, None));
-            if levels != [0; 16] {
+            if levels == [0; 16] {
+                self.y.store(x, y0, pred, [0; 16]);
+            } else {
+                self.y
+                    .store(x, y0, pred, self.luma.reconstruct(&levels, None));
                 pattern |= 1 << (i / 4);
+                luma[i] = scan(&levels);
             }
-            luma[i] = scan(&levels);
         }
         if inter.is_none() {
             w.ue(0);
@@ -394,6 +453,13 @@ impl Picture {
         } else if has_dc {
             pattern |= 16;
         }
+        if pattern == 0 && inter.is_some_and(|p| p.mv == p.skip) {
+            self.y.clear_counts(mx, my, 16);
+            for c in &mut self.uv {
+                c.clear_counts(mx / 2, my / 2, 8);
+            }
+            return Ok(Coding::Skip);
+        }
         if inter.is_some() {
             cavlc::inter_pattern(w, pattern)?;
         } else {
@@ -422,11 +488,7 @@ impl Picture {
                 )?;
             }
         }
-        Ok(if pattern == 0 && inter.is_some_and(|p| p.mv == p.skip) {
-            Coding::Skip
-        } else {
-            Coding::Residual
-        })
+        Ok(Coding::Residual)
     }
 }
 

@@ -23,6 +23,12 @@ The GOP length includes the IDR. The next accepted frame consumes an IDR request
 - `Cbr` starts with a full bit budget. Each accepted frame refills it at the nominal frame interval, carrying fractional bits. The controller adjusts QP, retries over-budget frames up to QP 51 and adds filler NALs for unused credit when space permits. An impossible frame returns `SubmitError::Failed(frame, Error::BufferExceeded)`. Re-encoding can increase latency. Targets are capped at 50 Mbit/s and buffers at 62.5 Mbit. The buffer must hold at least one nominal interval and the interval must allow at least 48 bits.
 - This is an initial frame-level controller. No wall-clock pacing, HRD signalling, lookahead, sub-pixel luma search, partition search, SIMD or worker pools. Signalled level alone does not guarantee rate conformance.
 
+## P2.1 scalar search and skip
+
+The integer search checks a horizontal or vertical scroll candidate within ±16 pixels after the diamond search. A staggered 16×16 luma sample grid per 256-pixel-wide strip keeps a static sidebar independent of a moving viewport. Quiet or narrow strips use the original search. A candidate must halve the sampled difference from zero motion and win on full macroblock cost to replace the local result.
+
+A zero-cost luma match can bypass the transform and entropy trial only for complete macroblocks with the inferred skip vector, integral chroma positions and identical U and V. Cropped blocks and odd vectors keep the general residual path. Zero luma coefficients bypass inverse transformation. An all-skip slice has zero boundary strengths throughout.
+
 ## P0 intra-only compatibility
 
 `IntraEncoder::new` keeps the unfiltered, constant-QP, all-IDR comparison path. The submission and draining API below is shared by both modes.

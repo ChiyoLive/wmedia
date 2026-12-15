@@ -94,7 +94,7 @@ See the [design document](DESIGN.md) for the architecture and trade-offs in deta
 |---|---|
 | P0 | Core types, H.264 bitstream writing, benchmark harness; an intra-only encoder |
 | P1 | P-frames, motion estimation, rate control; MP4 / fMP4 / FLV muxing |
-| P2 | SIMD (AVX2 / NEON / simd128), multithreading, CABAC, AQ; **reach the x264 target** |
+| [P2](DESIGN.md#101-p2-implementation-order-and-verification) | P2.1 scalar improvements → P2.2 coding tools → P2.3 profiling and DSP dispatch → P2.4 SIMD → P2.5 parallelism and matched-speed validation against x264 |
 | P3 | Validate integration with ChiyoCast; H.264 decoder, MP4 demuxing, pixel processing |
 | P4 | Platform hardware backends, audio components |
 | P5 | B-frames, lookahead, trellis and other high-quality features for recording |

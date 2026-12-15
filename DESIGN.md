@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh.md)
 
-> Status: design draft v1, P1 scalar inter encoding and recording verified locally
+> Status: design draft v1, P1 review complete, P2.1 scalar improvements in progress
 > License: Apache-2.0
 > Naming convention: crate, module and file names always use underscores `_`, never hyphens `-`.
 
@@ -429,7 +429,8 @@ Default to fMP4, emit the initialization segment early and commit complete fragm
 | rav1e | BSD-2-Clause | 0.8.1 / 2025-06 | **Encoder engineering practice**: DSP dispatch, tile parallelism, organization of rate control and lookahead, consistency tests against C/asm |
 | v_frame (now under the rust-av organization) | BSD-2-Clause | 0.7.0 / 2026-06 | Frame plane structure (borders, alignment) |
 | rav1d | BSD-2-Clause | 1.1.0 / 2025-05 | Decoder SIMD dispatch, frame-level multithreading, lessons from catching up with the C version's performance |
-| openh264 (cisco/openh264) | BSD-2-Clause | — | H.264 algorithm details (the only complete implementation we may legally reference) |
+| openh264 (cisco/openh264) | BSD-2-Clause | — | H.264 algorithm details |
+| [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | [0.17.4](https://github.com/remade-with-rust/rusty_h264/pull/40) | [Encoder optimization methodology](https://github.com/remade-with-rust/rusty_h264/blob/main/CHANGELOG.md) and [scroll regression tests](https://github.com/remade-with-rust/rusty_h264/commit/48405e5220eb988397bb1a3ec60c0d8c82583a58) |
 | less-avc | MIT OR Apache-2.0 | 0.1.6 / 2026-12 | Introductory reference for writing H.264 bitstreams in pure Rust |
 | h264-reader | MIT OR Apache-2.0 | 0.10.0 / 2026-12 | API design of a push-based NAL / SPS / PPS parser |
 | scuffle (`scuffle-h264`/`-flv`/`-mp4`/`-amf0`/`-rtmp`) | Libraries: MIT OR Apache-2.0; **executables in the repo: AGPL-3.0** | 0.1–0.2 / 2025-05~06 | Zero-copy mux/demux on `bytes`, live streaming scenarios. Only reference or depend on the library crates; stay away from the executables' code |
@@ -465,10 +466,27 @@ Reference priorities: rav1e for the encoder core; scuffle + h264-reader for the 
 |---|---|---|
 | **P0** | Core contracts, H.264 bitstream writing, benchmarks and I-only CAVLC encoder | Independent crate interop, pool, time and lifecycle tests pass. External FFmpeg decodes the stream, reconstruction matches byte for byte and the harness reports fps and comparable BD-rate |
 | **P1** | Scalar P-frames, motion estimation, deblocking, CBR/VBV/CRF and fMP4/MP4/FLV mux | Real H.264 and prepared AAC samples pass late recording, stopping and timestamp offset tests (§11) |
-| **P2** | `wmedia_dsp` SIMD (AVX2 / NEON / simd128), sliced + frame threads, CABAC, variance AQ | **Reaches the target in §4.1** (expected to be the longest phase) |
+| **P2** | Scalar algorithms, coding tools, profiling, SIMD and parallelism (§10.1) | Validate against x264 at matched speed in P2.5 using §4.1 |
 | **P3** | Validate software encoding with Universal, H.264 decoding, MP4/MOV demux and pixel processing | Verify 1080p60 live output, import, seek, scale and re-encode. Document supported input reordering |
 | **P4** | Hardware backends, audio and decoder performance | Validate live, recording and H.264/AAC file paths on supported platforms. Publish pure Rust, platform and optional native coverage separately |
 | **P5** | B-frames, lookahead, MB-tree, trellis, psy-rd; MPEG-TS demuxing | Matches x264 `medium`, for recording |
+
+### 10.1 P2 implementation order and verification
+
+The P1 review covers correctness, architecture and known risks. Keep P1 as a baseline and compare changes on identical inputs and settings. Early measurements detect regressions. Formal performance acceptance takes place in P2.5.
+
+| Phase | Work | Verification |
+|---|---|---|
+| P2.1 | Refine scalar motion search, accelerate P_Skip and eliminate redundant work | Test static scenes, local changes, fast scrolling, cropped edges and chroma changes. Track frame time, size and quality. See [first results](crates/wmedia_bench/results/README.md#p21-scalar-search-and-skip) |
+| P2.2 | CABAC, sub-pixel motion estimation, mode decisions and variance AQ | Measure rate-distortion and computation cost per tool. Retain the CAVLC baseline |
+| P2.3 | Profile, rank hotspots and design DSP dispatch | Use game, camera and screen text clips to identify hot paths and define scalar references and kernel boundaries |
+| P2.4 | NEON, AVX2 and simd128 | Require bit equality with scalar kernels. Verify dispatch, fallback and end-to-end benefit |
+| P2.5 | Slice and frame parallelism, tuning and formal comparison with x264 | Match speed under §4.1. Also measure low latency, shared pools, scene cuts and forced IDR spikes during bitrate drops |
+
+Verify the two classes of changes separately so that algorithm changes cannot mask implementation errors.
+
+- **Bitstream-preserving implementation changes**. Compare every encoded packet byte for byte on identical inputs, configuration and control events. Check timing, random access flags and reconstructed pictures.
+- **Bitstream-changing algorithms**. Require byte-exact agreement between each reconstructed frame and independent decoding. Report speed, bitrate and quality changes together. A synthetic fixture describes only its own workload.
 
 ## 11. Integration with chiyocast_universal
 

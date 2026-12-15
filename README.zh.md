@@ -94,7 +94,7 @@ cargo test --workspace --all-features --release --locked
 |---|---|
 | P0 | 核心类型、H.264 码流写入、benchmark 测试台；只有 I 帧的编码器 |
 | P1 | P 帧、运动估计、码率控制；MP4 / fMP4 / FLV 封装 |
-| P2 | SIMD（AVX2 / NEON / simd128）、多线程、CABAC、AQ；**达到对标 x264 的目标** |
+| [P2](DESIGN.zh.md#101-p2-实施顺序与验证) | P2.1 标量优化 → P2.2 编码工具 → P2.3 性能分析与 DSP 分发 → P2.4 SIMD → P2.5 并行与 x264 同速验收 |
 | P3 | 在 ChiyoCast 中验证集成；H.264 解码器、MP4 解封装、像素处理 |
 | P4 | 平台硬件后端、音频组件 |
 | P5 | B 帧、lookahead、trellis 等面向录制场景的高画质特性 |

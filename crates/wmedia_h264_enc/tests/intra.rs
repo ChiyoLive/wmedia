@@ -121,6 +121,10 @@ fn verify(w: usize, h: usize, qps: &[u8], live: bool) {
             }
         }
     }
+    compare_decode(stream, &expected, w, h, qps, frames);
+}
+
+fn compare_decode(stream: Vec<u8>, expected: &[u8], w: usize, h: usize, qps: &[u8], frames: usize) {
     let mut child = Command::new("ffmpeg")
         .args([
             "-v",
@@ -157,12 +161,7 @@ fn verify(w: usize, h: usize, qps: &[u8], live: bool) {
     );
     writer.join().unwrap().unwrap();
     assert_eq!(output.stdout.len(), expected.len());
-    if let Some(i) = output
-        .stdout
-        .iter()
-        .zip(&expected)
-        .position(|(a, b)| a != b)
-    {
+    if let Some(i) = output.stdout.iter().zip(expected).position(|(a, b)| a != b) {
         let n = w * h * 3 / 2;
         panic!(
             "size {w}x{h}, qp {}, frame {}, byte {}: decoder {}, encoder {}",
@@ -189,4 +188,122 @@ fn filtered_inter_reconstruction() {
     verify(2, 2, &[0, 26, 51], true);
     verify(50, 34, &(0..=51).collect::<Vec<_>>(), true);
     verify(320, 180, &[0, 17, 32, 51], true);
+}
+
+// A stationary sidebar and a scrolling region with repeated glyph-sized gaps.
+// The last strip and bottom macroblock are cropped. No font dependency.
+fn screen_sequence(check_decode: bool) {
+    const W: usize = 530;
+    const H: usize = 186;
+    const FRAMES: usize = 10;
+    let size = size(W as u32, H as u32);
+    let base = TimeBase::new(1, 30).unwrap();
+    let mut pool = FramePool::new(size, 1).unwrap();
+    let mut stream = Vec::new();
+    let mut expected = Vec::new();
+    let mut rng = 32733u32;
+    let page: Vec<u8> = (0..(W + 160) * (H + 160))
+        .map(|_| {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            if rng >> 30 == 0 { 16 } else { 235 }
+        })
+        .collect();
+    for (dx, dy) in [(0, 16), (0, -15), (14, 0), (-16, 0)] {
+        let mut enc =
+            IntraEncoder::live(size, base, base, 60, wmedia_h264_enc::RateControl::Cqp(26))
+                .unwrap();
+        let mut idr = 0;
+        let mut predicted = 0;
+        for t in 0..FRAMES {
+            let mut image = pool.try_acquire().unwrap();
+            let (data, stride) = image.plane_mut(0).unwrap();
+            for y in 0..H {
+                for x in 0..W {
+                    let offset = |step: i32| {
+                        if x < 256 {
+                            0
+                        } else if step < 0 {
+                            (FRAMES - 1 - t) * step.unsigned_abs() as usize
+                        } else {
+                            t * step as usize
+                        }
+                    };
+                    let col = x + offset(dx);
+                    let row = y + offset(dy);
+                    data[y * stride + x] = if row % 19 < 3 || col % 9 == 0 {
+                        235
+                    } else {
+                        page[row * (W + 160) + col]
+                    };
+                }
+            }
+            image.plane_mut(1).unwrap().0.fill(128);
+            image.plane_mut(2).unwrap().0.fill(128);
+            enc.send(image.freeze()).unwrap();
+            let Output::Ready(packet) = enc.receive().unwrap() else {
+                panic!()
+            };
+            if t == 0 {
+                idr = packet.data.len()
+            } else {
+                predicted += packet.data.len();
+            }
+            if check_decode {
+                stream.extend_from_slice(&packet.data);
+                for (plane, width) in enc.reconstruction().unwrap().iter().zip([W, W / 2, W / 2]) {
+                    for row in plane.data.chunks_exact(plane.stride) {
+                        expected.extend_from_slice(&row[..width]);
+                    }
+                }
+            }
+        }
+        // A full lost search would re-code nearly the entire moving half.
+        assert!(
+            4 * predicted < (FRAMES - 1) * idr,
+            "shift {dx},{dy}: {predicted} P bytes, IDR {idr}"
+        );
+    }
+    if check_decode {
+        compare_decode(stream, &expected, W, H, &[26; 4], FRAMES);
+    }
+}
+
+#[test]
+fn large_scroll_beside_static_sidebar() {
+    screen_sequence(false);
+}
+
+#[test]
+#[ignore = "requires external ffmpeg"]
+fn scroll_reconstruction() {
+    screen_sequence(true);
+}
+
+#[test]
+fn equal_luma_does_not_hide_chroma_changes() {
+    let size = size(48, 32);
+    let base = TimeBase::new(1, 30).unwrap();
+    let mut enc =
+        IntraEncoder::live(size, base, base, 60, wmedia_h264_enc::RateControl::Cqp(26)).unwrap();
+    let mut pool = FramePool::new(size, 1).unwrap();
+    for changed in [None, None, Some(1), Some(2), None, None] {
+        let mut image = pool.try_acquire().unwrap();
+        for i in 0..3 {
+            let (plane, stride) = image.plane_mut(i).unwrap();
+            plane.fill(128);
+            if changed == Some(i) {
+                for row in plane.chunks_exact_mut(stride).skip(8).take(8) {
+                    row[8..16].fill(208);
+                }
+            }
+        }
+        enc.send(image.freeze()).unwrap();
+        assert!(matches!(enc.receive(), Ok(Output::Ready(_))));
+        for i in [1, 2] {
+            let plane = enc.reconstruction().unwrap()[i];
+            let actual = plane.data[12 * plane.stride + 12];
+            let expected = if changed == Some(i) { 208 } else { 128 };
+            assert!(actual.abs_diff(expected) <= 3);
+        }
+    }
 }
