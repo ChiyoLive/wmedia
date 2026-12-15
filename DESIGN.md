@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh.md)
 
-> Design draft v1. P2.7 temporal allocation in progress. All three targets and P2.4.2–P2.4.4 remain open.
+> Design draft v1. P2.7 temporal allocation is available as an experiment. P2.8 layered RDO is next. All three targets and P2.4.2–P2.4.4 remain open.
 > License: Apache-2.0
 > Naming convention: crate, module and file names always use underscores `_`, never hyphens `-`.
 
@@ -185,6 +185,8 @@ Presets must respect mode latency guarantees. Buffered modes declare queue bound
 The [M1 B-picture comparison](crates/wmedia_bench/results/b_review.md) keeps the original x264 references and reports the optional path separately. Each 16×16 block compares list 0, list 1 and their average. Motion cost includes the vector differences and the prediction direction, with a preference for spatial direct motion when errors are close. The first B trial allocates a third picture per slice. Subsequent groups reuse that storage. On 1080p game recording the SSIM gap narrowed while VMAF regressed, so IDR/P remains the default.
 
 [High P-picture search](crates/wmedia_bench/results/anchor_review.md) uses neighbouring motion from the current picture and the previous reference to initialize the search. A partition can reuse a candidate that lost on the whole block. This preserves the syntax predictor and queue bounds. Keep the B comparison separate from the default acceptance results.
+
+[P2.7 temporal allocation](crates/wmedia_bench/results/tree_review.md) is opt-in via `set_mb_tree(true)` after selecting Live or Recording with variance AQ and ABR, CBR or CRF. A quarter-resolution luma search estimates how much independent coding cost is saved by prediction. The encoder propagates that saving backwards along motion paths, accounts for detail already supplied by the preceding picture and combines the resulting QP reduction with spatial AQ. It preserves differences in mean importance between pictures. A batch covers the first quarter of the available future span, rounded up. Cuts, IDRs and rate changes bound propagation. The queue depth stays fixed. The first model uses adjacent display pictures, including when B pictures are enabled. Only references receive temporal offsets. Modelling both B prediction lists remains open.
 
 A reordered session requires strictly increasing input PTS after rescaling. The first DTS is one nominal frame before the first PTS. Subsequent decode slots use the preceding input timestamps, including capture gaps. Output packets arrive in decode order. MP4, fMP4 and FLV carry nonnegative presentation offsets, with audio measured from the same decode epoch. A consumer joins on an IDR and discards earlier audio by presentation time.
 

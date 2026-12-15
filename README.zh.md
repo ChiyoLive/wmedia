@@ -14,6 +14,8 @@ P2.3 根据[摄像头、游戏和录屏素材的性能分析](crates/wmedia_benc
 
 P2.6 支持三种编码模式。现有构造函数默认当帧输出，可在首次提交前调用 `set_encoding_mode`，为直播或录制启用 10 帧或 40 帧前视。默认输出 IDR/P。High 配置的 Live 和 Recording 可用 `set_b_frames(true)` 开启自适应 B 帧，每两个参考帧之间最多插入一帧。[Apple Silicon 分场景实测](crates/wmedia_bench/results/tracks_review.md)显示三条主线都还没有通过全部验收。[B 帧对照实验](crates/wmedia_bench/results/b_review.md)中，游戏片段的 SSIM 码率差缩小，VMAF 结果因分辨率和模式而异。[P 帧运动搜索优化](crates/wmedia_bench/results/anchor_review.md)进一步缩小了游戏和摄像头素材的码率差距。
 
+P2.7 为 Live 和 Recording 加入实验性的[块级时域码率分配](crates/wmedia_bench/results/tree_review.md)。开启方差 AQ 并使用 ABR、CBR 或 CRF 后，可调用 `set_mb_tree(true)` 启用，队列上限不变。
+
 ```sh
 cargo build --workspace --locked
 cargo test --workspace --all-features --release --locked
@@ -104,10 +106,10 @@ cargo test --workspace --all-features --release --locked
 |---|---|
 | P0 | 核心类型、H.264 码流写入、benchmark 测试台；只有 I 帧的编码器 |
 | P1 | P 帧、运动估计、码率控制；MP4 / fMP4 / FLV 封装 |
-| [P2](DESIGN.zh.md#101-p2-实施顺序与验证) | P2.1 标量优化 → P2.2 编码工具 → P2.3 性能分析与 DSP 分发 → P2.4 SIMD → P2.5 并行 → P2.6 分场景验收 |
+| [P2](DESIGN.zh.md#101-p2-实施顺序与验证) | P2.1 标量优化 → P2.2 编码工具 → P2.3 性能分析与 DSP 分发 → P2.4 SIMD → P2.5 High 配置 → P2.6 分场景基线 → P2.7 时域分配 → P2.8 RDO → P2.9 预测与 GOP → P2.10 并行 → P2.11 量化 → P2.12 验收 |
 | P3 | 在 ChiyoCast 中验证集成；H.264 解码器、MP4 解封装、像素处理 |
 | P4 | 平台硬件后端、音频组件 |
-| P5 | trellis 等面向录制场景的高画质特性 |
+| P5 | 录制调优、psy-rd 和 MPEG-TS 解封装 |
 
 ChiyoCast 是首个用于验证设计的实际应用。wmedia 第一版的发布与 ChiyoCast 完全移除 FFmpeg 是两个独立的里程碑。
 

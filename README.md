@@ -14,6 +14,8 @@ P2.3 moves fractional motion search costs and prediction into [DSP kernels](crat
 
 P2.6 adds three encoding modes. Existing constructors default to immediate output. Before submitting the first frame, use `set_encoding_mode` for 10 future frames in Live or 40 in Recording. High-profile Live and Recording can opt into one adaptive B picture between anchors with `set_b_frames(true)`. IDR/P output remains the default. [Apple Silicon results](crates/wmedia_bench/results/tracks_review.md) show that all three modes still have unmet targets. The [B-picture trials](crates/wmedia_bench/results/b_review.md) improved game SSIM but showed mixed VMAF results. The [P-picture search update](crates/wmedia_bench/results/anchor_review.md) reduces bitrate gaps on both camera and game inputs.
 
+P2.7 adds experimental [block-level temporal allocation](crates/wmedia_bench/results/tree_review.md) to Live and Recording. Use `set_mb_tree(true)` with variance AQ and ABR, CBR or CRF. It adds no extra queue slots.
+
 ```sh
 cargo build --workspace --locked
 cargo test --workspace --all-features --release --locked
@@ -104,10 +106,10 @@ See the [design document](DESIGN.md) for the architecture and trade-offs in deta
 |---|---|
 | P0 | Core types, H.264 bitstream writing, benchmark harness; an intra-only encoder |
 | P1 | P-frames, motion estimation, rate control; MP4 / fMP4 / FLV muxing |
-| [P2](DESIGN.md#101-p2-implementation-order-and-verification) | P2.1 scalar improvements → P2.2 coding tools → P2.3 profiling and DSP dispatch → P2.4 SIMD → P2.5 parallelism → P2.6 per-mode validation |
+| [P2](DESIGN.md#101-p2-implementation-order-and-verification) | P2.1 scalar improvements → P2.2 coding tools → P2.3 profiling and DSP dispatch → P2.4 SIMD → P2.5 High profile → P2.6 per-mode baselines → P2.7 temporal allocation → P2.8 RDO → P2.9 prediction and GOP → P2.10 parallelism → P2.11 quantization → P2.12 acceptance |
 | P3 | Validate integration with ChiyoCast; H.264 decoder, MP4 demuxing, pixel processing |
 | P4 | Platform hardware backends, audio components |
-| P5 | Trellis and other high-quality features for recording |
+| P5 | Recording tuning, psy-rd and MPEG-TS demuxing |
 
 ChiyoCast is the first real-world application we use to validate the design. Shipping the first release of wmedia and removing FFmpeg entirely from ChiyoCast are separate milestones.
 
