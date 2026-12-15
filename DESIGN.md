@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh.md)
 
-> Status: design draft v1, P0 scaffold in place
+> Status: design draft v1, P0 intra-only encoding implemented
 > License: Apache-2.0
 > Naming convention: crate, module and file names always use underscores `_`, never hyphens `-`.
 
@@ -71,7 +71,7 @@ Rules:
 
 The Rust 2024 Cargo workspace exposes `wmedia_core` by default through the `wmedia` facade. Enable other modules by feature, for example `format` or `h264_enc`. Default software implementations stay pure Rust. Platform APIs and native third-party libraries require separate opt-ins. No path links or bundles FFmpeg or x264.
 
-The scaffold provides core types, a CPU frame pool, time conversion, session traits and an MP4 mapping interface. Other components currently establish dependency boundaries only. Algorithms, platform support, builders and performance targets below are planned work.
+The current implementation includes core contracts, CPU frames and pools, time conversion, the MP4 mapping interface, scalar intra-only H.264 encoding and a [benchmark harness](crates/wmedia_bench/README.md). P0 uses Constrained Baseline, constant QP, one slice and CAVLC with deblocking disabled. Other formats, platform backends and long-term performance targets remain planned work.
 
 Arrows point from consumers to dependencies. The diagram expands optional facade components. The application supplies third-party adapters.
 
@@ -112,7 +112,7 @@ flowchart TD
 | `wmedia_audio` | Resampling; adapters for Opus and platform AAC | core |
 | `wmedia_hw` | Platform hardware backends: VideoToolbox, Media Foundation, WebCodecs | core |
 | `wmedia` | Feature-gated facade | core, other components optional |
-| `wmedia_bench` | Benchmark and quality harness against x264 / FFmpeg (not published) | — |
+| `wmedia_bench` | Benchmark and quality harness against x264 / FFmpeg (not published) | core, h264, h264_enc |
 
 The [downstream test crate](tests/external_codec) depends only on core. The [interoperability test](crates/wmedia_format/tests/interop.rs) implements a mapping externally and exercises retries, configuration changes, late joins and snapshot sharing through public APIs. It uses synthetic payloads. Real encoding and MP4 writing remain future work.
 
@@ -133,7 +133,9 @@ Measurement requirements:
 - Must be tested on both Windows x86_64 (AVX2) and Apple Silicon (NEON) machines.
 - The harness is built in the first week (see §10 P0), so that every PR shows its effect on speed and quality.
 
-Pin the reference binary, command, input hashes, GOP, VBV, thread budget, timing window and repetitions. In P0, publish the speed tolerance, candidate selection, aggregation and pass rules for all three metrics, quality interval and interpolation method before comparisons. Mark disjoint quality ranges incomparable and add measurements. Report p95/p99 submission latency, deadline misses, in-flight frames, forced IDR spikes, bitrate convergence and concurrent load on a shared pool separately.
+Pin the reference binary, command, input hashes, GOP, VBV, thread budget, timing window and repetitions. In P2, publish the speed tolerance, candidate selection, aggregation and pass rules for all three metrics, quality interval and interpolation method before comparisons. Mark disjoint quality ranges incomparable and add measurements. Report p95/p99 submission latency, deadline misses, in-flight frames, forced IDR spikes, bitrate convergence and concurrent load on a shared pool separately.
+
+The [P0 measurements](crates/wmedia_bench/results/README.md) compare two intra-only modes and report observed throughput and quality curves without speed matching.
 
 ### 4.2 Feature scope
 
@@ -175,7 +177,7 @@ The first release uses `VeryFast` with `ZeroLatency` as its acceptance baseline.
 
 ### 5.1 DSP kernels and runtime dispatch (`wmedia_dsp`)
 
-All hot operations live in `wmedia_dsp`, exposed as a function table whose implementations are chosen at initialization according to CPU features:
+The P0 implementation provides scalar integer transforms. Hot operations will live in `wmedia_dsp` with an initialization-time dispatch table such as the following.
 
 ```rust
 pub struct DspFns {

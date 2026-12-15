@@ -2,7 +2,7 @@
 
 [English](DESIGN.md) | 简体中文
 
-> 状态：设计草案 v1，已建立 P0 骨架
+> 状态：设计草案 v1，已实现 P0 全帧内编码路径
 > 许可证：Apache-2.0
 > 命名约定：crate、模块、文件名一律使用下划线 `_`，不使用连字符 `-`。
 
@@ -71,7 +71,7 @@ wmedia 以 **Apache-2.0** 发布，因此：
 
 Cargo workspace 采用 Rust 2024。门面 `wmedia` 默认仅导出 `wmedia_core`，通过同名模块 feature 启用其他组件，例如 `format`、`h264_enc`。默认软件实现保持纯 Rust，平台 API 和第三方原生库分别显式启用。任何路径都不链接或捆绑 FFmpeg、x264。
 
-当前骨架提供核心类型、CPU 帧池、时间换算、会话 trait 和 MP4 映射接口。其余组件仅建立依赖边界。下文的算法、平台支持、builder 和性能目标是开发计划。
+当前已实现核心契约、CPU 帧池、时间换算、MP4 映射接口、标量 H.264 全帧内编码与[性能测试台](crates/wmedia_bench/README.md)。P0 使用 Constrained Baseline、固定 QP、单 slice 和 CAVLC，关闭去块。其余格式、平台后端和长期性能目标仍在开发计划内。
 
 箭头从使用方指向依赖项。图中展开了门面的可选组件，第三方适配器在应用侧组合。
 
@@ -112,7 +112,7 @@ flowchart TD
 | `wmedia_audio` | 重采样；Opus、平台 AAC 的适配层 | core |
 | `wmedia_hw` | 平台硬件后端：VideoToolbox、Media Foundation、WebCodecs | core |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
-| `wmedia_bench` | 对比 x264 / FFmpeg 的 benchmark 与质量测试台（不发布） | — |
+| `wmedia_bench` | 对比 x264 / FFmpeg 的 benchmark 与质量测试台（不发布） | core, h264, h264_enc |
 
 [第三方测试 crate](tests/external_codec) 只依赖 core。[互操作测试](crates/wmedia_format/tests/interop.rs) 在外部实现映射，通过公开接口验证提交重试、配置切换、消费者晚加入和快照共享。测试使用合成负载，不代表已能编解码或写入 MP4。
 
@@ -133,7 +133,9 @@ flowchart TD
 - 必须在 Windows x86_64（AVX2）和 Apple Silicon（NEON）两类机器上测试。
 - 测试台在第一周就要建好（见 §10 P0），之后每个 PR 都能看到性能和画质变化。
 
-固定参考程序版本、完整命令、输入摘要、GOP、VBV、线程预算、计时范围和重复次数。P0 在对比前公布同速容差、候选设置选择规则、三项指标的聚合与通过判据、质量区间和插值方法。无共同质量区间时标记不可比并补测。另报 p95/p99 提交至产出耗时、超时比例、在途帧数、强制 IDR 峰值、码率收敛及多路共享池负载。
+固定参考程序版本、完整命令、输入摘要、GOP、VBV、线程预算、计时范围和重复次数。P2 在同速对比前公布同速容差、候选设置选择规则、三项指标的聚合与通过判据、质量区间和插值方法。无共同质量区间时标记不可比并补测。另报 p95/p99 提交至产出耗时、超时比例、在途帧数、强制 IDR 峰值、码率收敛及多路共享池负载。
+
+P0 的[初始测量](crates/wmedia_bench/results/README.md)单独比较两种全帧内模式，报告实测速度与质量曲线，尚未进行同速匹配。
 
 ### 4.2 功能范围
 
@@ -175,7 +177,7 @@ pub enum Tune { None, ZeroLatency, Film, Animation, Screen }
 
 ### 5.1 DSP kernel 与运行时分发（`wmedia_dsp`）
 
-所有热点运算集中在 `wmedia_dsp`，以函数表形式提供，在初始化时根据 CPU 特性选择实现：
+计划将热点运算集中在 `wmedia_dsp`，初始化时根据 CPU 特性选择函数。P0 已提供标量整数变换，以下为计划中的分发表。
 
 ```rust
 pub struct DspFns {

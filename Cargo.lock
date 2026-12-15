@@ -40,6 +40,11 @@ dependencies = [
 [[package]]
 name = "wmedia_bench"
 version = "0.1.0"
+dependencies = [
+ "wmedia_core",
+ "wmedia_h264",
+ "wmedia_h264_enc",
+]
 
 [[package]]
 name = "wmedia_core"

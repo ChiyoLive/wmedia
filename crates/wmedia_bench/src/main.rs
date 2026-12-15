@@ -1,0 +1,386 @@
+//! Local P0 benchmark driver. All reference tools run as separate processes.
+#![forbid(unsafe_code)]
+use std::{
+    env,
+    fs::{self, File},
+    io::{BufReader, BufWriter, Read, Write},
+    path::{Path, PathBuf},
+    process::Command,
+    time::Instant,
+};
+use wmedia_bench::{Point, bd_rate};
+use wmedia_core::{Encoder, FramePool, Output, Session, TimeBase, Timestamp, Video};
+use wmedia_h264_enc::IntraEncoder;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+struct Run {
+    dir: PathBuf,
+    size: Video,
+    fps: u32,
+    frames: u32,
+    log: File,
+    vmaf: bool,
+}
+
+impl Run {
+    fn planes(&self) -> [(usize, usize); 3] {
+        let (w, h) = (
+            self.size.width.get() as usize,
+            self.size.height.get() as usize,
+        );
+        [(w, h), (w / 2, h / 2), (w / 2, h / 2)]
+    }
+
+    fn frame_len(&self) -> usize {
+        self.planes().iter().map(|(w, h)| w * h).sum()
+    }
+
+    fn prepare(&mut self, source: Option<&Path>) -> Result<()> {
+        let mut output = BufWriter::new(File::create(self.dir.join("source.yuv"))?);
+        let mut input = source.map(File::open).transpose()?;
+        let mut bytes = vec![0u8; self.frame_len()];
+        let mut hash = 0xcbf29ce484222325u64;
+        for t in 0..self.frames as usize {
+            if let Some(f) = &mut input {
+                f.read_exact(&mut bytes)?;
+            } else {
+                // Deterministic moving edges, chroma ramps and low-amplitude texture.
+                let mut cursor = 0;
+                for (p, (w, h)) in self.planes().into_iter().enumerate() {
+                    for y in 0..h {
+                        for x in 0..w {
+                            let u = x.wrapping_add(t * 3);
+                            let texture = ((u * 13) ^ (y * 23) ^ (u * y)) % 13;
+                            bytes[cursor] = match p {
+                                0 => {
+                                    (16 + (u / 32 + y / 24) % 2 * 60 + (u + 2 * y) % 144 + texture)
+                                        as u8
+                                }
+                                1 => (48 + (u + 2 * y) % 160) as u8,
+                                _ => (80 + (u / 10 + y / 9) % 2 * 96) as u8,
+                            };
+                            cursor += 1;
+                        }
+                    }
+                }
+            }
+            for b in &bytes {
+                hash = (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+            }
+            output.write_all(&bytes)?;
+        }
+        output.flush()?;
+        writeln!(
+            self.log,
+            "source={source:?} fnv1a64={hash:016x} size={:?} frames={} fps={}",
+            self.size, self.frames, self.fps
+        )?;
+        Ok(())
+    }
+
+    fn command(&mut self, program: &str, args: &[&str]) -> Result<String> {
+        writeln!(self.log, "{program} {args:?}")?;
+        let out = Command::new(program)
+            .args(args)
+            .current_dir(&self.dir)
+            .output()
+            .map_err(|e| format!("cannot launch {program}: {e}"))?;
+        let log = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        writeln!(self.log, "{log}")?;
+        if !out.status.success() {
+            return Err(format!("{program} failed: {log}").into());
+        }
+        Ok(log)
+    }
+
+    fn encode(&self, qp: u8, path: &str) -> Result<f64> {
+        let base = TimeBase::new(1, self.fps).ok_or("invalid rate")?;
+        let mut encoder = IntraEncoder::new(self.size, base, base, qp)?;
+        let mut pool = FramePool::new(self.size, 1).ok_or("cannot allocate input")?;
+        let mut input = BufReader::new(File::open(self.dir.join("source.yuv"))?);
+        let mut file = BufWriter::new(File::create(self.dir.join(path))?);
+        let mut recon = BufWriter::new(File::create(self.dir.join("recon.yuv"))?);
+        let mut timings = BufWriter::new(File::create(self.dir.join(format!("latency_{qp}.csv")))?);
+        writeln!(timings, "frame,encode_ns,packet_bytes")?;
+        let mut elapsed = std::time::Duration::ZERO;
+        for t in 0..self.frames {
+            let mut frame = pool.try_acquire().ok_or("pool exhausted")?;
+            for (i, (width, height)) in self.planes().into_iter().enumerate() {
+                let (data, stride) = frame.plane_mut(i).ok_or("missing plane")?;
+                for row in data.chunks_exact_mut(stride).take(height) {
+                    input.read_exact(&mut row[..width])?;
+                }
+            }
+            let mut frame = frame.freeze();
+            frame.pts = Some(Timestamp {
+                ticks: i64::from(t),
+                time_base: base,
+            });
+            let start = Instant::now();
+            encoder
+                .send(frame)
+                .map_err(|e| format!("input rejected: {e:?}"))?;
+            let Output::Ready(packet) = encoder.receive()? else {
+                return Err("expected immediate output".into());
+            };
+            let duration = start.elapsed();
+            elapsed += duration;
+            writeln!(timings, "{t},{},{}", duration.as_nanos(), packet.data.len())?;
+            file.write_all(&packet.data)?;
+            for (p, (width, _)) in encoder
+                .reconstruction()
+                .ok_or("missing reconstruction")?
+                .iter()
+                .zip(self.planes())
+            {
+                for row in p.data.chunks_exact(p.stride) {
+                    recon.write_all(&row[..width])?;
+                }
+            }
+        }
+        encoder.finish()?;
+        if !matches!(encoder.receive()?, Output::End) {
+            return Err("encoder did not drain".into());
+        }
+        recon.flush()?;
+        file.flush()?;
+        timings.flush()?;
+        Ok(f64::from(self.frames) / elapsed.as_secs_f64())
+    }
+
+    fn verify(&self, ours: bool) -> Result<()> {
+        let path = self.dir.join("decoded.yuv");
+        let len = u64::from(self.frames) * self.frame_len() as u64;
+        if fs::metadata(&path)?.len() != len {
+            return Err("decoded size mismatch".into());
+        }
+        if ours {
+            let mut decoded = File::open(path)?;
+            let mut recon = File::open(self.dir.join("recon.yuv"))?;
+            let mut a = vec![0; self.frame_len()];
+            let mut b = a.clone();
+            for t in 0..self.frames {
+                decoded.read_exact(&mut a)?;
+                recon.read_exact(&mut b)?;
+                if let Some(i) = a.iter().zip(&b).position(|(a, b)| a != b) {
+                    return Err(format!("reconstruction mismatch at frame {t}, byte {i}").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn measure(&mut self, qp: u8, ours: bool) -> Result<Sample> {
+        let size = format!("{}x{}", self.size.width, self.size.height);
+        let name = if ours { "wmedia" } else { "x264" };
+        let path = format!("{name}_{qp}.264");
+        let fps = if ours {
+            self.encode(qp, &path)?
+        } else {
+            let log = self.command(
+                "x264",
+                &[
+                    "--preset",
+                    "veryfast",
+                    "--tune",
+                    "zerolatency",
+                    "--profile",
+                    "baseline",
+                    "--keyint",
+                    "1",
+                    "--threads",
+                    "1",
+                    "--qp",
+                    &qp.to_string(),
+                    "--ipratio",
+                    "1",
+                    "--no-deblock",
+                    "--fps",
+                    &self.fps.to_string(),
+                    "--input-res",
+                    &size,
+                    "--input-csp",
+                    "i420",
+                    "--no-progress",
+                    "-o",
+                    &path,
+                    "source.yuv",
+                ],
+            )?;
+            log.rsplit_once(" fps,")
+                .and_then(|(s, _)| s.split_whitespace().last())
+                .ok_or("missing x264 speed")?
+                .parse()?
+        };
+        let kbps = fs::metadata(self.dir.join(&path))?.len() as f64 * 8. * f64::from(self.fps)
+            / 1000.
+            / f64::from(self.frames);
+        self.command(
+            "ffmpeg",
+            &[
+                "-v",
+                "error",
+                "-xerror",
+                "-err_detect",
+                "explode",
+                "-f",
+                "h264",
+                "-i",
+                &path,
+                "-fps_mode",
+                "passthrough",
+                "-pix_fmt",
+                "yuv420p",
+                "-f",
+                "rawvideo",
+                "-y",
+                "decoded.yuv",
+            ],
+        )?;
+        self.verify(ours)?;
+        let filters = if self.vmaf {
+            "[0:v]split=3[d0][d1][d2];[1:v]split=3[r0][r1][r2];[d0][r0]psnr;[d1][r1]ssim;[d2][r2]libvmaf"
+        } else {
+            "[0:v]split[d0][d1];[1:v]split[r0][r1];[d0][r0]psnr;[d1][r1]ssim"
+        };
+        let log = self.command(
+            "ffmpeg",
+            &[
+                "-nostats",
+                "-hide_banner",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "yuv420p",
+                "-s",
+                &size,
+                "-i",
+                "decoded.yuv",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "yuv420p",
+                "-s",
+                &size,
+                "-i",
+                "source.yuv",
+                "-filter_complex",
+                filters,
+                "-f",
+                "null",
+                "-",
+            ],
+        )?;
+        let metric = |key: &str| -> Result<f64> {
+            Ok(log
+                .rsplit_once(key)
+                .and_then(|(_, v)| v.split_whitespace().next())
+                .ok_or_else(|| format!("missing {key}"))?
+                .parse()?)
+        };
+        Ok(Sample {
+            fps,
+            kbps,
+            psnr: metric("average:")?,
+            ssim: metric("All:")?,
+            vmaf: if self.vmaf {
+                Some(metric("VMAF score:")?)
+            } else {
+                None
+            },
+        })
+    }
+}
+
+struct Sample {
+    fps: f64,
+    kbps: f64,
+    psnr: f64,
+    ssim: f64,
+    vmaf: Option<f64>,
+}
+
+fn compare(reference: &[Sample], candidate: &[Sample], quality: fn(&Sample) -> f64) -> String {
+    let curve = |samples: &[Sample]| {
+        samples
+            .iter()
+            .map(|s| Point {
+                rate: s.kbps,
+                quality: quality(s),
+            })
+            .collect::<Vec<_>>()
+    };
+    bd_rate(&curve(reference), &curve(candidate))
+        .map_or_else(|| "n/a".into(), |d| format!("{d:+.3}"))
+}
+
+fn main() -> Result<()> {
+    let args = env::args_os().skip(1).collect::<Vec<_>>();
+    if !(5..=6).contains(&args.len()) {
+        return Err("usage: wmedia_bench NEW_DIR WIDTH HEIGHT FPS FRAMES [INPUT.yuv]".into());
+    }
+    let num = |i: usize| -> Result<u32> { Ok(args[i].to_str().ok_or("invalid number")?.parse()?) };
+    let size = Video {
+        width: num(1)?.try_into()?,
+        height: num(2)?.try_into()?,
+    };
+    let fps = num(3)?;
+    let frames = num(4)?;
+    if frames == 0 || fps == 0 {
+        return Err("fps and frame count must be positive".into());
+    }
+    let base = TimeBase::new(1, fps).ok_or("invalid rate")?;
+    wmedia_h264::ParameterSets::baseline(size, base)?;
+    let dir = PathBuf::from(&args[0]);
+    fs::create_dir(&dir)?;
+    let log = File::create(dir.join("run.log"))?;
+    let mut run = Run {
+        dir,
+        size,
+        fps,
+        frames,
+        log,
+        vmaf: false,
+    };
+    run.command("x264", &["--version"])?;
+    run.command("ffmpeg", &["-version"])?;
+    run.vmaf = run
+        .command("ffmpeg", &["-hide_banner", "-filters"])?
+        .contains(" libvmaf ");
+    run.prepare(args.get(5).map(Path::new))?;
+    let mut csv = File::create(run.dir.join("points.csv"))?;
+    let mut ours = Vec::new();
+    let mut reference = Vec::new();
+    let header = "encoder,qp,kbps,fps,psnr,ssim,vmaf";
+    println!("{header}");
+    writeln!(csv, "{header}")?;
+    for qp in [18, 24, 30, 36, 42] {
+        for (name, samples) in [("wmedia", &mut ours), ("x264", &mut reference)] {
+            let s = run.measure(qp, name == "wmedia")?;
+            let vmaf = s.vmaf.map_or_else(|| "n/a".into(), |v| v.to_string());
+            let row = format!(
+                "{name},{qp},{:.6},{:.3},{},{},{vmaf}",
+                s.kbps, s.fps, s.psnr, s.ssim
+            );
+            println!("{row}");
+            writeln!(csv, "{row}")?;
+            samples.push(s);
+        }
+    }
+    let psnr = compare(&reference, &ours, |s| s.psnr);
+    let ssim = compare(&reference, &ours, |s| -10. * (1. - s.ssim).log10());
+    let vmaf = compare(&reference, &ours, |s| {
+        -10. * (1. - s.vmaf.unwrap_or(f64::NAN) / 100.).log10()
+    });
+    println!("Intra-only BD-rate (%) vs x264: PSNR {psnr}, SSIM {ssim}, VMAF {vmaf}");
+    fs::write(
+        run.dir.join("bd_rate.csv"),
+        format!("psnr_percent,ssim_percent,vmaf_percent\n{psnr},{ssim},{vmaf}\n"),
+    )?;
+    Ok(())
+}

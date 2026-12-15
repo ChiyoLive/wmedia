@@ -1,0 +1,78 @@
+use wmedia_dsp::h264::{Block, hadamard, inverse};
+
+// Three normalization classes: even/even, mixed, odd/odd.
+// Flat scaling matrix. Forward multipliers approximate the normalized
+// transform in Q15. Inverse scaling follows ITU-T H.264 §8.5.
+const FORWARD: [[i32; 3]; 6] = [
+    [13107, 8066, 5243],
+    [11916, 7490, 4660],
+    [10082, 6554, 4194],
+    [9362, 5825, 3647],
+    [8192, 5243, 3355],
+    [7282, 4559, 2893],
+];
+const INVERSE: [[i32; 3]; 6] = [
+    [10, 13, 16],
+    [11, 14, 18],
+    [13, 16, 20],
+    [14, 18, 23],
+    [16, 20, 25],
+    [18, 23, 29],
+];
+
+pub(super) struct Quant {
+    mul: [i32; 16],
+    scale: [i32; 16],
+    shift: u32,
+}
+
+impl Quant {
+    pub fn new(qp: u8) -> Self {
+        let row = usize::from(qp % 6);
+        let exp = u32::from(qp / 6);
+        let class = |i: usize| (i & 1) + ((i >> 2) & 1);
+        Self {
+            mul: std::array::from_fn(|i| FORWARD[row][class(i)]),
+            scale: std::array::from_fn(|i| INVERSE[row][class(i)] << exp),
+            shift: 15 + exp,
+        }
+    }
+
+    pub fn chroma(qp: u8) -> Self {
+        const HIGH: [u8; 22] = [
+            29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
+        ];
+        Self::new(if qp < 30 {
+            qp
+        } else {
+            HIGH[usize::from(qp - 30)]
+        })
+    }
+
+    pub fn quantize(&self, block: Block) -> Block {
+        std::array::from_fn(|i| round_level(block[i], self.mul[i], self.shift))
+    }
+
+    pub fn reconstruct(&self, levels: &Block, dc: Option<i32>) -> Block {
+        let mut scaled = std::array::from_fn(|i| levels[i] * self.scale[i]);
+        if let Some(dc) = dc {
+            scaled[0] = dc;
+        }
+        inverse(scaled)
+    }
+
+    pub fn chroma_dc(&self, dc: [i32; 4]) -> ([i32; 4], [i32; 4]) {
+        let levels = hadamard(dc).map(|v| round_level(v, self.mul[0], self.shift + 1));
+        let scaled = hadamard(levels).map(|v| (v * self.scale[0]) >> 1);
+        (levels, scaled)
+    }
+}
+
+fn round_level(v: i32, mul: i32, shift: u32) -> i32 {
+    let bias = (1 << shift) / 3;
+    v.signum() * ((v.abs() * mul + bias) >> shift)
+}
+
+pub(super) fn scan(block: &Block) -> Block {
+    [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15].map(|i| block[i])
+}

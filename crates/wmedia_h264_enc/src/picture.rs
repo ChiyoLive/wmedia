@@ -1,0 +1,342 @@
+use crate::quant::{Quant, scan};
+use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
+use wmedia_dsp::h264::{Block, forward};
+use wmedia_h264::{Error, bits::BitWriter, cavlc};
+
+// H.264 visits the four 8×8 groups in raster order, then four blocks in each.
+const LUMA: [(usize, usize); 16] = [
+    (0, 0),
+    (4, 0),
+    (0, 4),
+    (4, 4),
+    (8, 0),
+    (12, 0),
+    (8, 4),
+    (12, 4),
+    (0, 8),
+    (4, 8),
+    (0, 12),
+    (4, 12),
+    (8, 8),
+    (12, 8),
+    (8, 12),
+    (12, 12),
+];
+const CHROMA: [(usize, usize); 4] = [(0, 0), (4, 0), (0, 4), (4, 4)];
+
+pub(super) struct Picture {
+    y: Component,
+    uv: [Component; 2],
+    luma: Quant,
+    chroma: Quant,
+}
+
+struct Component {
+    width: usize,
+    height: usize,
+    stride: usize,
+    pixels: Vec<u8>,
+    counts: Vec<u8>,
+    modes: Vec<u8>,
+}
+
+impl Component {
+    fn new(w: usize, h: usize, mb: usize) -> Self {
+        let stride = w.next_multiple_of(mb);
+        let len = stride * h.next_multiple_of(mb);
+        Self {
+            width: w,
+            height: h,
+            stride,
+            pixels: vec![0; len],
+            counts: vec![0; len / 16],
+            modes: if mb == 16 {
+                vec![2; len / 16]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn view(&self) -> Plane<'_> {
+        Plane {
+            data: &self.pixels[..self.stride * self.height],
+            stride: self.stride,
+        }
+    }
+
+    fn load(&self, plane: Plane<'_>, x: usize, y: usize) -> Block {
+        // Edge extension for cropped macroblocks, including sub-4×4 pictures.
+        std::array::from_fn(|i| {
+            let row = (y + i / 4).min(self.height - 1);
+            let col = (x + i % 4).min(self.width - 1);
+            i32::from(plane.data[row * plane.stride + col])
+        })
+    }
+
+    fn store(&mut self, x: usize, y: usize, pred: Block, residual: Block) {
+        for i in 0..16 {
+            self.pixels[(y + i / 4) * self.stride + x + i % 4] =
+                (pred[i] + residual[i]).clamp(0, 255) as u8;
+        }
+    }
+
+    fn pcm(
+        &mut self,
+        w: &mut BitWriter,
+        plane: Plane<'_>,
+        x: usize,
+        y: usize,
+        side: usize,
+    ) -> Result<(), Error> {
+        for dy in 0..side {
+            for dx in 0..side {
+                let sample = plane.data
+                    [(y + dy).min(self.height - 1) * plane.stride + (x + dx).min(self.width - 1)];
+                self.pixels[(y + dy) * self.stride + x + dx] = sample;
+                w.bits(u32::from(sample), 8)?;
+            }
+        }
+        // Neighbours treat I_PCM as 16 nonzero coefficients and predict DC.
+        for dy in (0..side).step_by(4) {
+            for dx in (0..side).step_by(4) {
+                let idx = (y + dy) / 4 * (self.stride / 4) + (x + dx) / 4;
+                self.counts[idx] = 16;
+                if !self.modes.is_empty() {
+                    self.modes[idx] = 2;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn luma_prediction(
+        &mut self,
+        w: &mut BitWriter,
+        x: usize,
+        y: usize,
+        src: &Block,
+    ) -> Result<Block, Error> {
+        let idx = (y / 4) * (self.stride / 4) + x / 4;
+        let predicted = if x == 0 || y == 0 {
+            2
+        } else {
+            self.modes[idx - 1].min(self.modes[idx - self.stride / 4])
+        };
+        let top: [i32; 4] = if y == 0 {
+            [128; 4]
+        } else {
+            std::array::from_fn(|i| self.pixels[(y - 1) * self.stride + x + i].into())
+        };
+        let left: [i32; 4] = if x == 0 {
+            [128; 4]
+        } else {
+            std::array::from_fn(|i| self.pixels[(y + i) * self.stride + x - 1].into())
+        };
+        let dc = average(
+            (x != 0).then(|| left.iter().sum()),
+            (y != 0).then(|| top.iter().sum()),
+        );
+        let mut best = [dc; 16];
+        let mut mode = 2;
+        let cost = |p: &Block| src.iter().zip(p).map(|(a, b)| (a - b).abs()).sum::<i32>();
+        let mut score = cost(&best);
+        if y != 0 {
+            let vertical = std::array::from_fn(|i| top[i % 4]);
+            let sad = cost(&vertical);
+            if sad < score {
+                mode = 0;
+                best = vertical;
+                score = sad;
+            }
+        }
+        if x != 0 {
+            let horizontal = std::array::from_fn(|i| left[i / 4]);
+            if cost(&horizontal) < score {
+                mode = 1;
+                best = horizontal;
+            }
+        }
+        self.modes[idx] = mode;
+        w.flag(mode == predicted);
+        if mode != predicted {
+            w.bits(u32::from(mode - u8::from(mode > predicted)), 3)?;
+        }
+        Ok(best)
+    }
+
+    fn chroma_blocks(&mut self, plane: Plane<'_>, x: usize, y: usize, q: &Quant) -> Chroma {
+        // Chroma DC reads only the outer edges of this 8×8 macroblock.
+        let pred = CHROMA.map(|(dx, dy)| {
+            let left = (x > 0).then(|| {
+                (0..4)
+                    .map(|j| i32::from(self.pixels[(y + dy + j) * self.stride + x - 1]))
+                    .sum()
+            });
+            let top = (y > 0).then(|| {
+                (0..4)
+                    .map(|j| i32::from(self.pixels[(y - 1) * self.stride + x + dx + j]))
+                    .sum()
+            });
+            match (dx, dy, left, top) {
+                (4, 0, _, Some(t)) => (t + 2) >> 2,
+                (0, 4, Some(l), _) => (l + 2) >> 2,
+                _ => average(left, top),
+            }
+        });
+        let mut blocks = std::array::from_fn::<_, 4, _>(|i| {
+            let (dx, dy) = CHROMA[i];
+            forward(self.load(plane, x + dx, y + dy).map(|v| v - pred[i]))
+        });
+        let (dc, scaled) = q.chroma_dc(blocks.map(|b| b[0]));
+        for (i, (dx, dy)) in CHROMA.into_iter().enumerate() {
+            blocks[i][0] = 0;
+            let levels = q.quantize(blocks[i]);
+            self.store(
+                x + dx,
+                y + dy,
+                [pred[i]; 16],
+                q.reconstruct(&levels, Some(scaled[i])),
+            );
+            blocks[i] = scan(&levels);
+        }
+        Chroma { dc, ac: blocks }
+    }
+
+    fn write_block(
+        &mut self,
+        w: &mut BitWriter,
+        x: usize,
+        y: usize,
+        coeffs: Option<&[i32]>,
+    ) -> Result<(), Error> {
+        let stride = self.stride / 4;
+        let i = y / 4 * stride + x / 4;
+        self.counts[i] = if let Some(coeffs) = coeffs {
+            let nc = match (x > 0, y > 0) {
+                (true, true) => (self.counts[i - 1] + self.counts[i - stride]).div_ceil(2),
+                (true, false) => self.counts[i - 1],
+                (false, true) => self.counts[i - stride],
+                _ => 0,
+            };
+            cavlc::residual(w, coeffs, nc)?
+        } else {
+            0
+        };
+        Ok(())
+    }
+}
+
+fn average(left: Option<i32>, top: Option<i32>) -> i32 {
+    match (left, top) {
+        (Some(a), Some(b)) => (a + b + 4) >> 3,
+        (Some(v), _) | (_, Some(v)) => (v + 2) >> 2,
+        _ => 128,
+    }
+}
+
+struct Chroma {
+    dc: [i32; 4],
+    ac: [Block; 4],
+}
+
+impl Picture {
+    pub fn new(size: Video, qp: u8) -> Self {
+        let (w, h) = (size.width.get() as usize, size.height.get() as usize);
+        Self {
+            y: Component::new(w, h, 16),
+            uv: std::array::from_fn(|_| Component::new(w / 2, h / 2, 8)),
+            luma: Quant::new(qp),
+            chroma: Quant::chroma(qp),
+        }
+    }
+
+    pub fn planes(&self) -> [Plane<'_>; 3] {
+        [self.y.view(), self.uv[0].view(), self.uv[1].view()]
+    }
+
+    pub fn encode(&mut self, w: &mut BitWriter, frame: FrameRef<'_, Yuv420p>) -> Result<(), Error> {
+        let [Some(y), Some(u), Some(v)] = [0, 1, 2].map(|i| frame.plane(i)) else {
+            return Err(Error::Range);
+        };
+        for my in (0..self.y.height).step_by(16) {
+            for mx in (0..self.y.width).step_by(16) {
+                // Try the CAVLC mode first. Escape to raw samples if it costs
+                // more than the pixels themselves or a level is unrepresentable.
+                if !w.try_bounded(384 * 8, |w| self.macroblock(w, [y, u, v], mx, my))? {
+                    w.ue(25); // I_PCM
+                    w.align_zero();
+                    self.y.pcm(w, y, mx, my, 16)?;
+                    self.uv[0].pcm(w, u, mx / 2, my / 2, 8)?;
+                    self.uv[1].pcm(w, v, mx / 2, my / 2, 8)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn macroblock(
+        &mut self,
+        w: &mut BitWriter,
+        [y, u, v]: [Plane<'_>; 3],
+        mx: usize,
+        my: usize,
+    ) -> Result<bool, Error> {
+        w.ue(0); // I_NxN, transform_size_8x8_flag absent
+        let mut luma = [[0; 16]; 16];
+        let mut pattern = 0u8;
+        for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
+            let (x, y0) = (mx + dx, my + dy);
+            let src = self.y.load(y, x, y0);
+            let pred = self.y.luma_prediction(w, x, y0, &src)?;
+            let residual = std::array::from_fn(|j| src[j] - pred[j]);
+            let levels = self.luma.quantize(forward(residual));
+            self.y
+                .store(x, y0, pred, self.luma.reconstruct(&levels, None));
+            if levels != [0; 16] {
+                pattern |= 1 << (i / 4);
+            }
+            luma[i] = scan(&levels);
+        }
+        w.ue(0); // intra_chroma_pred_mode: DC
+        let chroma = [
+            self.uv[0].chroma_blocks(u, mx / 2, my / 2, &self.chroma),
+            self.uv[1].chroma_blocks(v, mx / 2, my / 2, &self.chroma),
+        ];
+        if chroma.iter().flat_map(|c| c.dc).any(|v| v.abs() > 2063) {
+            return Ok(false);
+        }
+        let has_ac = chroma.iter().any(|c| c.ac != [[0; 16]; 4]);
+        let has_dc = chroma.iter().any(|c| c.dc != [0; 4]);
+        if has_ac {
+            pattern |= 32;
+        } else if has_dc {
+            pattern |= 16;
+        }
+        cavlc::intra_pattern(w, pattern)?;
+        if pattern != 0 {
+            w.se(0);
+        } // mb_qp_delta
+        for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
+            let coded = pattern & (1 << (i / 4)) != 0;
+            self.y
+                .write_block(w, mx + dx, my + dy, coded.then_some(&luma[i][..]))?;
+        }
+        if has_dc || has_ac {
+            for c in &chroma {
+                cavlc::residual(w, &c.dc, 0)?;
+            }
+        }
+        for (component, c) in self.uv.iter_mut().zip(chroma) {
+            for (i, (dx, dy)) in CHROMA.into_iter().enumerate() {
+                component.write_block(
+                    w,
+                    mx / 2 + dx,
+                    my / 2 + dy,
+                    has_ac.then_some(&c.ac[i][1..]),
+                )?;
+            }
+        }
+        Ok(true)
+    }
+}

@@ -1,5 +1,23 @@
 # wmedia_bench
 
-Private benchmark harness for speed, quality and latency. No runtime dependencies for library users.
+Private P0 comparison harness. Requires external `x264` and `ffmpeg` executables on PATH. VMAF is optional and detected from FFmpeg's filter list. No reference codec is linked into the Rust libraries.
 
-Planned component. This crate currently reserves its workspace boundary and has no implementation.
+## Run
+
+From the repository root, pass a new directory, even width and height, integer frame rate and frame count. An optional final argument supplies a packed, planar 8-bit I420 file. The harness reads exactly the requested number of frames from the beginning. Otherwise it generates deterministic moving edges, gradients and texture.
+
+```sh
+cargo run --release --locked -p wmedia_bench -- target/p0_720 1280 720 60 60
+cargo run --release --locked -p wmedia_bench -- target/p0_1080 1920 1080 60 60
+```
+
+The output directory must not already exist. Retained data includes the input, ten elementary streams, the latest reconstruction and decode scratch files, command and version logs, per-frame timing CSVs, `points.csv` and `bd_rate.csv`. Reserve disk space for at least three uncompressed sequences plus all streams. The log includes an FNV-1a 64-bit input fingerprint for reproducibility.
+
+## Measurement protocol
+
+1. Run QP 18, 24, 30, 36 and 42 once each. Both encoders use one thread, Baseline, all IDR, CAVLC and no loop filter. Reference arguments include `--preset veryfast --tune zerolatency --profile baseline --keyint 1 --threads 1 --ipratio 1 --no-deblock`. No VBV. Count all Annex B bytes, including headers.
+2. Report wmedia throughput as frames divided by total send/receive time, excluding input fill, file IO and verification. Record elapsed nanoseconds and packet size per frame. The x264 speed comes from its own summary and has a different timing boundary. Shared CI runner speeds are diagnostic only.
+3. Decode both streams in an external FFmpeg process. Require the expected number of bytes and compare every visible Y, U and V byte of wmedia reconstruction with the decode. Compare each decode to the original with FFmpeg's aggregate PSNR, SSIM and optional default libvmaf model.
+4. Fit PCHIP to natural log bitrate as a function of quality. Use PSNR directly, -10 log10(1 − SSIM) and -10 log10(1 − VMAF/100). Integrate analytically over the intersection of the two quality ranges. A positive BD-rate means extra bitrate for wmedia. Report `n/a` for missing, non-finite, duplicate, non-monotone, disjoint or insufficient points. Saturated metrics can make small differences unstable.
+
+This tests intra-only correctness and establishes a repeatable baseline. P2 will require speed matching, realistic sequences, High profile and inter prediction. A single synthetic run cannot establish that release target.

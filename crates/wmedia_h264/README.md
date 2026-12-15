@@ -1,5 +1,10 @@
 # wmedia_h264
 
-H.264 bitstream syntax, parameter sets and framing. Encoding and decoding live in separate crates.
+H.264 bitstream tools shared by codecs and container adapters. This crate has no platform or IO dependencies.
 
-Planned component. This crate currently reserves its workspace boundary and has no implementation.
+- MSB-first fixed fields, signed and unsigned Exp-Golomb, and RBSP trailing bits.
+- Annex B splitting, NAL escaping and unescaping. Callers supply complete byte sequences.
+- Constrained Baseline SPS, PPS and IDR slice header writing. `BaselineInfo::read` probes visible dimensions, level and nominal frame interval from a progressive Baseline SPS. It does not validate a whole stream.
+- Intra4×4 coded block patterns and CAVLC residual writing for 8-bit 4:2:0. Coefficients must already be in scan order. The caller supplies the neighbouring-block context.
+
+The syntax and numeric code assignments follow [ITU-T H.264 (05/2003)](https://www.itu.int/rec/T-REC-H.264-200305-S/en), sections 7–9, especially Tables 9-4, 9-5 and 9-7 through 9-10. Tests use external decoders only as black boxes. AVCC sample conversion, CABAC and full decoding are outside this initial subset.

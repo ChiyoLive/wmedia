@@ -1,5 +1,5 @@
 # wmedia_dsp
 
-Scalar and SIMD kernels for codecs and pixel processing. No stream or session management.
+Scalar reference kernels for media processing. The H.264 module implements a separable 4×4 integer transform, the decoder's inverse transform and a 2×2 Hadamard for 4:2:0 chroma DC. All take row-major arrays. Quantization policy belongs to the encoder.
 
-Planned component. This crate currently reserves its workspace boundary and has no implementation.
+SIMD implementations and CPU feature dispatch are planned for P2.
