@@ -16,6 +16,13 @@ After choosing Live or Recording, call `encoder.set_mb_tree(true)?` before submi
 
 A low-resolution motion search estimates how much future pictures depend on each block. The encoder combines a bounded temporal QP reduction with spatial AQ on reference pictures. It stops propagation at detected cuts, forced and periodic IDRs and bitrate changes. Short tails use only the remaining inputs. With adaptive B pictures, this estimate follows adjacent display frames and does not model both reference lists.
 
+## Buffered mode decisions
+
+Use a High session with `CodingTools::mode_decision` and select Live or Recording before enabling these independent experiments. Both are off by default. Call the setters before submitting frames. Reset preserves the flags and selecting an encoding mode clears them.
+
+- `set_rdo(true)` compares two finalists on ambiguous I/P macroblocks. It uses visible reconstructed YUV squared error and the fractional CABAC cost of the complete macroblock. It considers Intra16×16 on smooth regions, tightens the early skip test and reduces the rounding bias for 8×8 inter residuals. Recording also compares transform sizes on costly whole-block inter predictions.
+- `set_directional_intra(true)` adds six directions for Intra4×4 and Intra8×8. The search checks reconstructed edge availability and skips additional directions when an orthogonal or DC prediction already has low cost.
+
 ## Adaptive B pictures
 
 ```rust
@@ -38,7 +45,11 @@ Enable this experiment on a fresh or reset High session after selecting Live or 
 
 For display frames 0, 1, 2 the encoder can deliver I0, P2, B1. In frame ticks this gives PTS 0, 2, 1 and DTS −1, 0, 1. The first DTS may be negative even if no pair is ultimately selected. Consume packets in decode order and associate `reconstruction()` with the returned packet's PTS. Drain the queue on finish. Both modes keep their original input bounds.
 
-The encoder allocates a third picture buffer per slice on the first B picture and reuses it through subsequent groups. A B picture uses one reference in each direction. Each 16×16 block selects a forward, backward or averaged candidate using luma error and estimated costs for vector differences and prediction direction. Spatial direct skip is used when its inferred motion matches and no coefficients remain. A disposable B picture skips deblocking and never becomes a reference. Outside fixed QP its initial quantizer is nine steps coarser. Pairing requires motion on both sides and enough rate-control headroom. Cuts, flash detection, queued controls and the GOP boundary can shorten a group. No frame-level parallelism is implemented.
+With RDO enabled, coded B blocks use spatial Direct when both lists match the inferred motion, even if coefficients remain. Recording CRF with RDO also allows pairing at lower motion than Live.
+
+The shorthand `set_b_frames(true)` limits each group to one B picture. Call `set_max_b_frames` with a value from 0 to 3 to disable B pictures or allow longer groups. For example, with a limit of three, I0, P4, B1, B2, B3 have PTS 0, 4, 1, 2, 3 and DTS −1, 0, 1, 2, 3. Only one future anchor waits for presentation. Reset preserves the limit. Selecting a new buffered mode while reordering is active restores the limit to one.
+
+The encoder allocates a third picture buffer per slice on the first B picture and reuses it through subsequent groups. A fourth buffer is allocated lazily for intermediate B reconstructions when a group has two or three B pictures. A B picture uses one reference in each direction. Each 16×16 block selects a forward, backward or averaged candidate using luma error and estimated costs for vector differences and prediction direction. Spatial direct skip is used when its inferred motion matches and no coefficients remain. A disposable B picture skips deblocking and never becomes a reference. Outside fixed QP its initial quantizer is nine steps coarser. Pairing requires motion on both sides and enough rate-control headroom. Cuts, flash detection, queued controls and the GOP boundary can shorten a group. No frame-level parallelism is implemented.
 
 ## Immediate IDR/P encoding
 
