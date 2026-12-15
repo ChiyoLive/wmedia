@@ -87,13 +87,18 @@ impl Mv {
 // The staggered grid visits one quarter of the pixels. Keep the vector
 // penalty on the same scale, including when verifying the full candidate.
 #[inline]
-fn vector_cost(mv: Mv, predictor: Mv, price: u32, sparse: bool) -> u32 {
+fn vector_cost(mv: Mv, predictor: Mv, price: u32, zero_penalty: i8, sparse: bool) -> u32 {
     let dx = mv.0.abs_diff(predictor.0);
     let dy = mv.1.abs_diff(predictor.1);
     if price == 0 {
         return (dx + dy).div_ceil(if sparse { 8 } else { 2 });
     }
-    let cost = 2 * price * ((dx * 2 + 1).ilog2() + (dy * 2 + 1).ilog2());
+    let surcharge = if mv == Mv::default() {
+        zero_penalty.max(0) as u32
+    } else {
+        u32::from(zero_penalty.min(0).unsigned_abs())
+    };
+    let cost = price * (2 * ((dx * 2 + 1).ilog2() + (dy * 2 + 1).ilog2()) + surcharge);
     if sparse { cost.div_ceil(4) } else { cost }
 }
 
@@ -124,10 +129,10 @@ impl Picture {
         // the skip probe. Every accepted skip still checks all three planes.
         // Allow sparse changes such as a moving cursor. High requires
         // a stationary frame as well as a quiet band.
-        const MAX_CHANGED: usize = 5;
+        let max_changed = self.search_policy.stationary_misses;
         self.quiet =
             self.independent && (!self.high || stationary) && r.width >= 64 && r.height >= 32 && {
-                let mut changed = 0;
+                let mut changed = 0u16;
                 for i in 0..256 {
                     let x = ((i % 16) * 16 + (i * 11 / 16) % 16) * r.width / 256;
                     let y = ((i / 16) * 16 + (i * 7) % 16) * r.height / 256;
@@ -138,12 +143,12 @@ impl Picture {
                         > qp.saturating_sub(18).clamp(8, 16)
                     {
                         changed += 1;
-                        if changed > MAX_CHANGED {
+                        if changed > u16::from(max_changed) {
                             break;
                         }
                     }
                 }
-                changed <= MAX_CHANGED
+                changed <= u16::from(max_changed)
             };
         let range = self.range();
         for (i, hint) in self.hints.iter_mut().enumerate() {
@@ -325,7 +330,7 @@ impl Picture {
             {
                 return;
             }
-            let bias = vector_cost(mv, predictor, price, false);
+            let bias = vector_cost(mv, predictor, price, self.search_policy.zero_penalty, false);
             if bias >= *lowest {
                 return;
             }
@@ -397,10 +402,11 @@ impl Picture {
         }
         // A good whole-block match leaves little error for a wider search
         // to recover. Use the same QP scale as the partition decisions.
-        let simple_limit = price * (width * height) as u32 / 5;
+        let simple_limit =
+            price * (width * height) as u32 / u32::from(self.search_policy.early_exit_divisor);
         for step in [16, 8, 4] {
             let mut prior = best;
-            for _ in 0..4 {
+            for _ in 0..self.search_policy.diamond_iterations {
                 if lowest <= simple_limit {
                     break;
                 }
@@ -482,7 +488,14 @@ impl Picture {
             }
         }
         if subpixel && lowest > simple_limit {
-            best = reference.refine(source, [x, y], best, predictor, lowest, price);
+            best = reference.refine(
+                source,
+                [x, y],
+                best,
+                predictor,
+                lowest,
+                (price, self.search_policy.zero_penalty),
+            );
         }
         Prediction {
             index: Reference::Implicit,
@@ -507,7 +520,7 @@ impl Picture {
         integer: Mv,
         predictor: Mv,
         limit: u32,
-        price: u32,
+        (price, zero_penalty): (u32, i8),
     ) -> Mv {
         let coded = self.y.coded();
         let cost = |mv: Mv, sparse: bool, stop: u32| {
@@ -527,7 +540,7 @@ impl Picture {
             } else {
                 Sampling::Full
             };
-            let bias = vector_cost(mv, predictor, price, sparse);
+            let bias = vector_cost(mv, predictor, price, zero_penalty, sparse);
             if bias >= stop {
                 return stop;
             }
@@ -747,4 +760,15 @@ fn matching_reference_overrides_the_median_and_skip_uses_index_zero() {
     assert_eq!(pic.predictors(4).1, Mv::default());
     pic.meta[3].older = true;
     assert_eq!(pic.predictors(4).1, Mv(8, 4));
+}
+
+#[test]
+fn zero_motion_penalty_is_signed_and_scaled_with_sampling() {
+    let zero = Mv::default();
+    let step = Mv(4, 0);
+    assert_eq!(vector_cost(zero, zero, 8, 3, false), 24);
+    assert_eq!(vector_cost(zero, zero, 8, 3, true), 6);
+    assert_eq!(vector_cost(step, step, 8, -3, false), 24);
+    assert_eq!(vector_cost(step, step, 8, 3, false), 0);
+    assert_eq!(vector_cost(zero, zero, 8, i8::MIN, false), 0);
 }

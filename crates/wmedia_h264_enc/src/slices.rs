@@ -36,6 +36,7 @@ pub(super) struct Job<'a> {
     pub tools: CodingTools,
     pub rdo: Option<crate::EncodingMode>,
     pub stationary: bool,
+    pub search: crate::tuning::MotionTuning,
     pub angular: bool,
     pub qp: u8,
     pub limit: usize,
@@ -144,6 +145,7 @@ impl Band {
         }
         let reference = (!matches!(job.kind, Slice::Idr(_))).then_some(&self.reference);
         if job.prepare {
+            self.current.search_policy = job.search;
             if !b && let Some(r) = reference {
                 self.current.prepare_motion(planes[0], r, job.stationary);
             }

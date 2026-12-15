@@ -520,6 +520,9 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         EncodingMode::Recording => RateControl::Crf(arg(2)?.parse()?),
     };
     let mut tuning = wmedia_h264_enc::Tuning::default();
+    if let Some(v) = env::var_os("WMEDIA_BENCH_ZERO_PENALTY") {
+        tuning.motion.zero_penalty = v.to_str().ok_or("invalid zero penalty")?.parse()?;
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_B_QP") {
         if b_frames == 0 {
             return Err("B QP override requires B pictures".into());

@@ -146,6 +146,7 @@ pub(super) struct Picture {
     meta: Vec<Meta>,
     offsets: Vec<i8>,
     motion: Vec<Option<[Mv; 4]>>,
+    pub(crate) search_policy: crate::tuning::MotionTuning,
     quiet: bool,
     hints: Vec<Mv>,
     local_hints: Vec<Option<Mv>>,
@@ -544,6 +545,7 @@ impl Picture {
         Self {
             independent: false,
             high: false,
+            search_policy: Default::default(),
             quiet: false,
             hints: vec![Mv::default(); w.div_ceil(motion::STRIP)],
             local_hints: vec![None; w.div_ceil(motion::TILE) * h.div_ceil(motion::TILE)],

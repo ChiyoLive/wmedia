@@ -679,3 +679,33 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     e.finish().unwrap();
     assert!(e.set_tuning(t).is_err());
 }
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn live_feedback_is_opt_in_and_mode_local() {
+    use std::time::Duration;
+    let mut e = H264Encoder::with_tools(
+        size(),
+        time(),
+        time(),
+        60,
+        RateControl::Crf(27),
+        wmedia_h264_enc::CodingTools {
+            mode_decision: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let target = Some(Duration::from_millis(12));
+    assert!(e.set_live_search_budget(target).is_err());
+    e.set_encoding_mode(EncodingMode::Live).unwrap();
+    assert!(e.set_live_search_budget(Some(Duration::ZERO)).is_err());
+    e.set_live_search_budget(target).unwrap();
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    e.send(input(&mut pool, 0, 80)).unwrap();
+    assert!(e.set_live_search_budget(None).is_err());
+    e.reset().unwrap();
+    assert_eq!(e.effective_motion_tuning(), e.tuning().motion);
+    e.set_encoding_mode(EncodingMode::Recording).unwrap();
+    assert!(e.set_live_search_budget(target).is_err());
+}

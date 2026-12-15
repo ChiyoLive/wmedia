@@ -139,7 +139,13 @@ impl Picture {
         add(p.skip);
         // Expensive blocks can nominate independent integer offsets for each
         // quadrant. Reuse the same SATD matrix for all four partition shapes.
-        let detailed = distortion > price * if self.priced_search() { 180 } else { 48 };
+        let detailed = distortion
+            > price
+                * if self.priced_search() {
+                    u32::from(self.search_policy.partition_threshold)
+                } else {
+                    48
+                };
         if detailed {
             // A vector rejected for the whole block can still explain
             // one partition, even beyond the local search radius.
@@ -392,7 +398,7 @@ impl Picture {
                 continue;
             }
             let delta = v.minus(predicted);
-            let rate = (bits(delta) + 4) * price;
+            let rate = (bits(delta) + u32::from(self.search_policy.older_reference_bits)) * price;
             if rate >= best {
                 continue;
             }

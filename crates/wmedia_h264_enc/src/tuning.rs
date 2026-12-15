@@ -82,10 +82,44 @@ impl Default for GroupTuning {
     }
 }
 
+/// Integer and fractional P motion search. Costs are expressed in estimated bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MotionTuning {
+    /// Extra cost of zero motion, or of nonzero motion for negative values.
+    /// Applies to priced searches. Zero preserves predictor-relative costs.
+    pub zero_penalty: i8,
+    /// Maximum diamond moves per scale, 1..=16.
+    pub diamond_iterations: u8,
+    /// Early exit at price × visible pixels / divisor. Must be positive.
+    pub early_exit_divisor: u8,
+    /// Number of sampled changes allowed in a stationary band.
+    pub stationary_misses: u8,
+    /// SATD price multiplier for testing P partitions in priced searches.
+    pub partition_threshold: u16,
+    /// Estimated overhead of a candidate from the older P reference.
+    pub older_reference_bits: u8,
+}
+
+impl Default for MotionTuning {
+    fn default() -> Self {
+        Self {
+            zero_penalty: 0,
+            diamond_iterations: 4,
+            early_exit_divisor: 5,
+            stationary_misses: 5,
+            partition_threshold: 180,
+            older_reference_bits: 4,
+        }
+    }
+}
+
 /// Codec-local tuning. Start from the measured defaults and override individual values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct Tuning {
+    /// P prediction and early exit.
+    pub motion: MotionTuning,
     /// Picture-level quantizer offsets.
     pub qp: TemporalQp,
     /// B-group scheduling policy.
@@ -106,6 +140,8 @@ impl H264Encoder {
         if self.finished
             || self.last_qp.is_some()
             || self.in_flight() != 0
+            || !(1..=16).contains(&tuning.motion.diamond_iterations)
+            || tuning.motion.early_exit_divisor == 0
             || g.motion_floor > g.reuse_distance
             || g.pair_qp.iter().any(|&p| p > 51)
             || g.b_cost_divisor == 0
@@ -145,4 +181,112 @@ fn temporal_positions_keep_parity_at_frame_num_wrap() {
     assert_eq!(qp.disposable(0, 2, 1), 5);
     assert_eq!(qp.disposable(3, 3, 1), 7);
     assert_eq!([3, 2, 1].map(|n| qp.disposable(3, 4, n)), [10, 7, 10]);
+}
+
+use std::time::Duration;
+
+/// Feedback only affects subsequent pictures. Keep all slices and retries of
+/// one picture on identical settings. No wall clock is read in fixed mode.
+#[derive(Default)]
+pub(crate) struct Feedback {
+    pub(crate) target: Option<Duration>,
+    debt: Duration,
+}
+
+impl Feedback {
+    pub(crate) fn reset(&mut self) {
+        self.debt = Duration::ZERO;
+    }
+
+    pub(crate) fn record(&mut self, elapsed: Duration) {
+        if let Some(target) = self.target {
+            // Allow an expensive anchor to borrow from the following B.
+            // Bound recovery after a stall to three complete frame budgets.
+            self.debt = self
+                .debt
+                .saturating_add(elapsed)
+                .saturating_sub(target)
+                .min(target.saturating_mul(3));
+        }
+    }
+
+    fn effective(&self, mut search: MotionTuning) -> MotionTuning {
+        if let Some(target) = self.target
+            && self.debt >= target
+        {
+            let urgent = self.debt >= target.saturating_mul(2);
+            search.diamond_iterations = if urgent {
+                1
+            } else {
+                search.diamond_iterations.div_ceil(2)
+            };
+            search.early_exit_divisor = search.early_exit_divisor.min(if urgent { 2 } else { 3 });
+            search.partition_threshold =
+                search
+                    .partition_threshold
+                    .saturating_mul(if urgent { 3 } else { 2 });
+        }
+        search
+    }
+}
+
+impl H264Encoder {
+    /// Set a soft wall-time target per emitted Live picture. Includes retries,
+    /// excludes capture, queue residence and application work. Opting in can
+    /// produce different bitstreams on different runs. None is deterministic.
+    /// Select Live first. Reset clears debt and retains the target. Changing
+    /// mode disables feedback. Unavailable on wasm32 without a host clock.
+    pub fn set_live_search_budget(&mut self, target: Option<Duration>) -> Result<(), Error> {
+        if self.finished
+            || self.last_qp.is_some()
+            || self.in_flight() != 0
+            || target.is_some_and(|t| {
+                t.is_zero()
+                    || self.encoding_mode() != crate::EncodingMode::Live
+                    || !self.tools.mode_decision
+                    || cfg!(target_arch = "wasm32")
+            })
+        {
+            return Err(Error::Range);
+        }
+        self.feedback = Feedback {
+            target,
+            ..Default::default()
+        };
+        Ok(())
+    }
+
+    /// Effective P motion policy for the next picture, including Live feedback.
+    pub fn effective_motion_tuning(&self) -> MotionTuning {
+        self.feedback.effective(self.tuning.motion)
+    }
+}
+
+#[test]
+fn bounded_debt_preserves_user_limits_and_recovers() {
+    let target = Duration::from_millis(5);
+    let mut fb = Feedback {
+        target: Some(target),
+        ..Default::default()
+    };
+    let normal = MotionTuning::default();
+    fb.record(target * 2);
+    assert_eq!(fb.effective(normal).diamond_iterations, 2);
+    fb.record(Duration::MAX);
+    assert_eq!(fb.effective(normal).diamond_iterations, 1);
+    for _ in 0..3 {
+        fb.record(Duration::ZERO);
+    }
+    assert_eq!(fb.effective(normal), normal);
+    fb.record(target * 2);
+    assert_eq!(
+        fb.effective(MotionTuning {
+            diamond_iterations: 1,
+            ..normal
+        })
+        .diamond_iterations,
+        1
+    );
+    fb.reset();
+    assert_eq!(fb.effective(normal), normal);
 }

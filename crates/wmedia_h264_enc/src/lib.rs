@@ -56,6 +56,7 @@ pub struct H264Encoder {
     executor: slices::Executor,
     joined: OnceLock<[Vec<u8>; 3]>,
     tuning: Tuning,
+    feedback: tuning::Feedback,
     rate: rate::Controller,
     filter: bool,
     period: TimeBase,
@@ -201,6 +202,7 @@ impl H264Encoder {
             rdo: None,
             angular: false,
             tuning: Tuning::default(),
+            feedback: Default::default(),
             rate: rate::Controller::new(mode, interval)?,
             stream,
             bands,
@@ -316,6 +318,7 @@ impl H264Encoder {
             } => (temporal, stationary, None),
             Analysis::Bidirectional(distances) => (None, false, Some(distances)),
         };
+        let search = self.effective_motion_tuning();
         let nominal = self.rate.start(&frame, idr);
         let start = if self.rate.fixed_qp() {
             nominal
@@ -345,6 +348,7 @@ impl H264Encoder {
                     tools: self.tools,
                     rdo: self.rdo,
                     stationary,
+                    search,
                     angular: self.angular,
                     qp,
                     limit,
@@ -442,6 +446,7 @@ impl Session for H264Encoder {
         self.position = 0;
         self.force = false;
         self.rate.reset();
+        self.feedback.reset();
         self.last_qp = None;
         Ok(())
     }
@@ -506,7 +511,13 @@ impl Encoder for H264Encoder {
     }
     fn receive(&mut self) -> Result<Output<Packet<Video>>, Error> {
         if let Some(mut queue) = self.lookahead.take() {
+            let start = self.feedback.target.map(|_| std::time::Instant::now());
             let output = queue.receive(self);
+            if let Some(start) = start
+                && matches!(output, Ok(Output::Ready(_)))
+            {
+                self.feedback.record(start.elapsed());
+            }
             self.lookahead = Some(queue);
             return output;
         }

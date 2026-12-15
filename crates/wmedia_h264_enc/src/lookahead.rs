@@ -398,6 +398,7 @@ impl H264Encoder {
         if let Some(rate) = self.lookahead.as_ref().and_then(|l| l.next_rate) {
             self.rate.set_bitrate(rate)?;
         }
+        self.feedback = Default::default();
         self.rdo = None;
         self.angular = false;
         self.lookahead = (mode != EncodingMode::ZeroLatency).then(|| {
