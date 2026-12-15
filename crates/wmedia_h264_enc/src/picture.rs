@@ -452,6 +452,11 @@ impl Picture {
         }
     }
 
+    // Rate-weighted search is independent of 8x8 transform syntax.
+    fn priced_search(&self) -> bool {
+        self.high || self.independent
+    }
+
     pub fn planes(&self) -> [Plane<'_>; 3] {
         [self.y.view(), self.uv[0].view(), self.uv[1].view()]
     }
@@ -528,7 +533,7 @@ impl Picture {
                 (mx > 0).then(|| self.meta[idx - 1]),
                 (my > 0).then(|| self.meta[idx - cols]),
             ];
-            if self.high
+            if self.priced_search()
                 && tools.mode_decision
                 && let Some(r) = reference
                 && let Some(mv) = self.early_skip(r, [y, u, v], idx, qp)
@@ -799,7 +804,7 @@ impl Picture {
                 .intra8(trial, [mx, my], qp, cost, &mut big, &mut modes);
         } else {
             // Each Intra4×4 prediction reads reconstructed neighbours.
-            let penalty = if self.high {
+            let penalty = if self.priced_search() {
                 price.unwrap_or(0) as i32 * 2
             } else {
                 0
@@ -827,7 +832,7 @@ impl Picture {
             }
         }
         let chroma_mode = if intra
-            && self.high
+            && self.priced_search()
             && let Some(price) = price
         {
             self.chroma_mode([u, v], mx / 2, my / 2, price)
@@ -853,7 +858,7 @@ impl Picture {
                         w.bits(u32::from(rem), 3)?;
                     }
                 }
-                w.ue(0);
+                w.ue(chroma_mode as u32);
             }
         }
         let chroma = [

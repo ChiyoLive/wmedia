@@ -109,7 +109,7 @@ impl Picture {
         add(p.skip);
         // Expensive blocks can nominate independent integer offsets for each
         // quadrant. Reuse the same SATD matrix for all four partition shapes.
-        let detailed = distortion > price * if self.high { 180 } else { 48 };
+        let detailed = distortion > price * if self.priced_search() { 180 } else { 48 };
         if detailed {
             for i in 0..4 {
                 add(reference.local_vector(plane, [x, y], i, p.mv[0]));

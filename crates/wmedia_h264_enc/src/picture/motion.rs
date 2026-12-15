@@ -73,7 +73,7 @@ impl Picture {
     // Allow large translations in the shared strip search without growing
     // the quadratic local search window on every difficult tile.
     fn range(&self) -> i32 {
-        if self.high { 48 } else { RANGE }
+        if self.priced_search() { 48 } else { RANGE }
     }
 }
 // A strip is wide enough to sample a text region independently of a sidebar.
@@ -233,7 +233,7 @@ impl Picture {
         qp: u8,
     ) -> Prediction<'a> {
         let (predictor, skip) = self.predictors(index);
-        let price = if self.high {
+        let price = if self.priced_search() {
             super::decision::lambda(qp).max(1)
         } else {
             0
@@ -290,7 +290,7 @@ impl Picture {
             evaluate(Mv::default(), &mut best, &mut lowest);
         }
         let hint = self.hints[x / STRIP];
-        if self.high && hint != Mv::default() && hint != predictor {
+        if self.priced_search() && hint != Mv::default() && hint != predictor {
             evaluate(hint, &mut best, &mut lowest);
         }
         // A good whole-block match leaves little error for a wider search
@@ -315,7 +315,12 @@ impl Picture {
                 }
             }
         }
-        if !self.high && lowest != 0 && hint != Mv::default() && hint != predictor && hint != best {
+        if !self.priced_search()
+            && lowest != 0
+            && hint != Mv::default()
+            && hint != predictor
+            && hint != best
+        {
             evaluate(hint, &mut best, &mut lowest);
         }
         // A moving window can be smaller than a strip and change direction.
@@ -377,7 +382,7 @@ impl Picture {
             mvd: [best.minus(predictor); 4],
             shape: Shape::Whole,
             skip,
-            simple: self.high && lowest <= simple_limit,
+            simple: self.priced_search() && lowest <= simple_limit,
             exact_luma: lowest == 0 && width == 16 && height == 16,
         }
     }
