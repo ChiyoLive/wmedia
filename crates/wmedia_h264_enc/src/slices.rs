@@ -25,6 +25,7 @@ pub(super) struct Job<'a> {
     pub poc: Option<u8>,
     pub tools: CodingTools,
     pub rdo: Option<crate::EncodingMode>,
+    pub angular: bool,
     pub qp: u8,
     pub limit: usize,
     pub filter: bool,

@@ -1,3 +1,4 @@
+mod angular;
 mod aq;
 mod bipred;
 pub(crate) use bipred::Scratch;
@@ -189,6 +190,7 @@ struct Component {
     pixels: Pixels,
     counts: Vec<u8>,
     modes: Vec<u8>,
+    angular: bool,
 }
 
 impl Component {
@@ -217,6 +219,7 @@ impl Component {
                 len,
             },
             counts: vec![0; len / 16],
+            angular: false,
             modes: if mb == 16 {
                 vec![2; len / 16]
             } else {
@@ -359,10 +362,25 @@ impl Component {
         }
         if x != 0 {
             let horizontal = std::array::from_fn(|i| left[i / 4]);
-            if cost(&horizontal) + i32::from(predicted != 1) * penalty < score {
+            let sad = cost(&horizontal) + i32::from(predicted != 1) * penalty;
+            if sad < score {
                 mode = 1;
                 best = horizontal;
+                score = sad;
             }
+        }
+        if self.angular
+            && score > penalty * 2
+            && let Some((m, block)) = self.angular::<4>(
+                [x, y],
+                std::array::from_fn(|j| std::array::from_fn(|i| src[j * 4 + i] as u8)),
+                predicted,
+                penalty as u32,
+                score as u32,
+            )
+        {
+            mode = m;
+            best = std::array::from_fn(|i| i32::from(block[i / 4][i % 4]));
         }
         self.modes[idx] = mode;
         (
@@ -588,6 +606,7 @@ impl Picture {
         let [Some(y), Some(u), Some(v)] = [0, 1, 2].map(|i| frame.plane(i)) else {
             return Err(Error::Range);
         };
+        self.y.angular = job.angular;
         self.luma = Quant::new(qp);
         self.chroma = Quant::new(Quant::chroma_qp(qp));
         let mut state =

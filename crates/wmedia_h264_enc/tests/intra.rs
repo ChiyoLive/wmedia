@@ -556,6 +556,7 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         enc.set_encoding_mode(EncodingMode::Live).unwrap();
         enc.set_mb_tree(tree).unwrap();
         enc.set_rdo(rdo).unwrap();
+        enc.set_directional_intra(rdo).unwrap();
         enc.set_b_frames(true).unwrap();
         let mut pool = FramePool::new(size(w, h), 11).unwrap();
         let mut stream = Vec::new();

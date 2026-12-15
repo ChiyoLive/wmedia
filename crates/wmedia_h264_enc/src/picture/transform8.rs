@@ -266,12 +266,28 @@ impl super::Component {
             if x > 0 && costs[1] < costs[mode] {
                 mode = 1;
             }
-            for (j, &l) in left.iter().enumerate() {
-                let line = &mut trial.pred[dy + j][dx..dx + 8];
-                match mode {
-                    0 => line.copy_from_slice(&top),
-                    1 => line.fill(l),
-                    _ => line.fill(dc),
+            if self.angular
+                && costs[mode] > price * 12
+                && let Some((m, block)) = self.angular::<8>(
+                    [x, y],
+                    std::array::from_fn(|j| trial.src[dy + j][dx..dx + 8].try_into().unwrap()),
+                    predicted,
+                    price * 3,
+                    costs[mode],
+                )
+            {
+                mode = usize::from(m);
+                for (j, row) in block.iter().enumerate() {
+                    trial.pred[dy + j][dx..dx + 8].copy_from_slice(row);
+                }
+            } else {
+                for (j, &l) in left.iter().enumerate() {
+                    let line = &mut trial.pred[dy + j][dx..dx + 8];
+                    match mode {
+                        0 => line.copy_from_slice(&top),
+                        1 => line.fill(l),
+                        _ => line.fill(dc),
+                    }
                 }
             }
             let m = mode as u8;

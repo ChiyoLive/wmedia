@@ -442,13 +442,16 @@ fn rdo_requires_buffered_high_mode_decision_and_survives_reset() {
     let mut disabled = create(false);
     disabled.set_encoding_mode(EncodingMode::Recording).unwrap();
     assert!(disabled.set_rdo(true).is_err());
+    assert!(disabled.set_directional_intra(true).is_err());
     let mut enc = create(true);
     assert!(enc.set_rdo(true).is_err());
+    assert!(enc.set_directional_intra(true).is_err());
     let mut pool = FramePool::new(size(), 1).unwrap();
     let input = textured(&mut pool, 40);
     let run = |e: &mut H264Encoder| {
         e.send(input.clone()).unwrap();
         assert!(e.set_rdo(false).is_err());
+        assert!(e.set_directional_intra(false).is_err());
         e.finish().unwrap();
         let Output::Ready(first) = e.receive().unwrap() else {
             panic!()
@@ -463,6 +466,9 @@ fn rdo_requires_buffered_high_mode_decision_and_survives_reset() {
         enc.set_rdo(true).unwrap();
         let enabled = run(&mut enc);
         assert_eq!(enabled, run(&mut enc));
+        enc.set_directional_intra(true).unwrap();
+        let directions = run(&mut enc);
+        assert_eq!(directions, run(&mut enc));
         enc.set_encoding_mode(mode).unwrap();
         assert_eq!(control, run(&mut enc));
     }

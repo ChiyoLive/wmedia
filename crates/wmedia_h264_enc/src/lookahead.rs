@@ -306,6 +306,7 @@ impl H264Encoder {
             self.rate.set_bitrate(rate)?;
         }
         self.rdo = None;
+        self.angular = false;
         self.lookahead = (mode != EncodingMode::ZeroLatency).then(|| {
             Box::new(Lookahead {
                 mode,
@@ -320,10 +321,24 @@ impl H264Encoder {
         Ok(())
     }
 
+    /// Search six additional directional modes in High-profile Intra4x4 and
+    /// Intra8x8 blocks. Same session requirements as [Self::set_rdo].
+    pub fn set_directional_intra(&mut self, enabled: bool) -> Result<(), Error> {
+        self.check_search(enabled)?;
+        self.angular = enabled;
+        Ok(())
+    }
+
     /// Compare shortlisted High-profile I/P modes using reconstructed samples
     /// and CABAC cost. Select Live or Recording first, with mode decision on.
     /// Reset preserves the setting. Selecting an encoding mode clears it.
     pub fn set_rdo(&mut self, enabled: bool) -> Result<(), Error> {
+        self.check_search(enabled)?;
+        self.rdo = enabled.then(|| self.encoding_mode());
+        Ok(())
+    }
+
+    fn check_search(&self, enabled: bool) -> Result<(), Error> {
         if self.finished
             || self.last_qp.is_some()
             || self.in_flight() != 0
@@ -332,7 +347,6 @@ impl H264Encoder {
         {
             return Err(Error::Range);
         }
-        self.rdo = enabled.then(|| self.encoding_mode());
         Ok(())
     }
 

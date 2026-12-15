@@ -27,6 +27,7 @@ struct Run {
     b_frames: bool,
     mb_tree: bool,
     rdo: bool,
+    angular: bool,
     slices: Option<std::num::NonZeroU8>,
     preset: String,
 }
@@ -137,6 +138,9 @@ impl Run {
             )));
         }
         encoder.set_encoding_mode(self.track)?;
+        if self.angular {
+            encoder.set_directional_intra(true)?;
+        }
         if self.rdo {
             encoder.set_rdo(true)?;
         }
@@ -470,6 +474,8 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
     let arg = |i: usize| args[i].to_str().ok_or("invalid argument");
     let name = arg(1)?;
+    let angular = name.ends_with("-angles");
+    let name = name.strip_suffix("-angles").unwrap_or(name);
     let rdo = name.ends_with("-rdo");
     let name = name.strip_suffix("-rdo").unwrap_or(name);
     let b_frames = matches!(name, "aq-b" | "aq-tree-b");
@@ -519,6 +525,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         b_frames,
         mb_tree,
         rdo,
+        angular,
         slices: Some(4.try_into()?),
         preset: String::new(),
     };
@@ -625,6 +632,7 @@ fn main() -> Result<()> {
         b_frames: false,
         mb_tree: false,
         rdo: false,
+        angular: false,
         slices: high,
         preset,
     };
