@@ -6,10 +6,12 @@ The [P2.7 review](results/tree_review.md) covers `--tools aq-tree` and the spati
 
 The [RDO and prediction review](results/rdo_review.md) compares the buffered tools. The [P-picture follow-up](results/anchor_rdo_review.md) covers QP stability, partition transforms and reference structure. The [two-reference review](results/dual_review.md) covers P reference selection, group planning, anchor allocation and Live skip checks. Append `-b`, `-b2` or `-b3` for an optional B group limit, then optionally `-rdo` and `-angles` in that order. For example, `--tools aq-tree-b-rdo-angles` combines both AQ stages, up to one B picture, RDO and directional intra search.
 
-The [partition and concurrency review](results/partition_review.md) covers split motion, reference B groups, parallel analysis and disposable pictures. The [policy review](results/policy_review.md) includes the Live game policy, B offsets, search limits and scheduled B dependencies. The following overrides apply only to the benchmark's `--track` command. Use command-local variables so that a later baseline run starts with defaults. The driver logs overrides to stderr.
+The [coefficient review](results/coeff_review.md) reports 8×8 quantization and CABAC residual statistics. The [partition and concurrency review](results/partition_review.md) covers split motion, reference B groups, parallel analysis and disposable pictures. The [policy review](results/policy_review.md) includes the Live game policy, B offsets, search limits and scheduled B dependencies. The following overrides apply only to the benchmark's `--track` command. Use command-local variables so that a later baseline run starts with defaults. The driver logs overrides to stderr.
 
 | Variable | Value |
 |---|---|
+| `WMEDIA_BENCH_P_VECTOR_RATE` | Recent-reference P vector price in sixteenths of the SATD bit price, 0–16, default 16 |
+| `WMEDIA_BENCH_INTER8_RATE` | P-picture 8×8 luma trellis weight in sixteenths of the RDO price, zero disables, requires RDO |
 | `WMEDIA_BENCH_B_PARTITION` | Estimated price per additional B partition, requires B pictures |
 | `WMEDIA_BENCH_P_SUB` | Estimated price per P subdivision below 8×8, requires RDO |
 | `WMEDIA_BENCH_B_PYRAMID` | Reference midpoint QP offset, requires `-b3` and reserves two initial DTS slots |

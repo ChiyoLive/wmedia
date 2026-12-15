@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh.md)
 
-> Design draft v1. P2.8 layered RDO is opt-in. P2.9 prediction and adaptive GOP work is in progress. All three targets and P2.4.2–P2.4.4 remain open.
+> Design draft v1. P2.8–P2.11 include opt-in RDO, prediction, concurrency and coefficient experiments. All three targets and P2.4.2–P2.4.4 remain open.
 > License: Apache-2.0
 > Naming convention: crate, module and file names always use underscores `_`, never hyphens `-`.
 
@@ -209,6 +209,8 @@ Buffered High sessions may call `set_b_pyramid(true)` after `set_max_b_frames(3)
 Reordered sessions require strictly increasing rescaled PTS. Flat groups start DTS one nominal period early. Pyramids reserve two initial decode slots even on short tails. Subsequent decode slots use input PTS in order, preserving capture gaps. Packets arrive in decode order. MP4, fMP4 and FLV carry nonnegative presentation offsets, with audio measured from the same decode epoch. A consumer joins on an IDR and discards earlier audio by presentation time.
 
 Native Rayon sessions have two independent opt-in policies on the application pool. `set_parallel_lookahead` overlaps analysis of the newest input with encoding only when the current decision is independent of that analysis. `set_parallel_b_frames` can encode two disposable B pictures sharing committed references, using one extra work picture and slice output. Recheck QP and VBV in decode order and encode again when necessary. Timing feedback disables both policies. All tasks join before receive returns. Input limits remain 11 or 41. Overlap across partially filtered reference rows remains open.
+
+The [P2.11 coefficient experiment](crates/wmedia_bench/results/coeff_review.md) adds a two-state trellis for High RDO P-picture 8×8 luma. `Tuning::inter8_rate` controls rate weighting. Its default of zero preserves existing quantization. The search estimates coefficient and scan termination costs using the current CABAC contexts. The optional `residual-stats` feature counts only committed residuals, excluding losing candidates, failed VBV attempts and discarded speculative work. Other transforms and picture types remain open.
 
 ## 5. Performance architecture
 
