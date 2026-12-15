@@ -65,6 +65,29 @@ The [packet counts](rdo_cost.csv) come from a second encode that verifies each c
 
 Even removing both costs leaves +17.57% and +27.76% SSIM BD-rate for Recording game at 720p and 1080p, and +30.25% and +30.28% for Live camera. Removing only B bytes leaves Recording game1080 at +53.87%. Optimizing disposable picture syntax alone cannot close those gaps with the present anchors. The next experiments should target P residuals and how reference quality affects dependent pictures.
 
+## Restricting the reference encoder
+
+The [x264 diagnostic](rdo_flat.csv) runs the same four-point controls again with `--ref 1 --bframes 1 --b-pyramid none`. The benchmark labels these rows `x264-flat` and rejects mixing them with wmedia candidates. The table compares restricted x264 to the original x264 controls. It isolates the combined effect of these settings, including changes in rate control and mode choice. It does not force identical picture placement, slice boundaries, search effort or weighting. The original acceptance targets remain unchanged.
+
+| Mode | Clip | PSNR | SSIM | VMAF |
+|---|---|---:|---:|---:|
+| Live | camera1080 | +4.89% | +6.40% | +2.83% |
+| Live | camera720 | +4.98% | +7.00% | +3.73% |
+| Live | game1080 | +1.90% | +2.78% | -0.67% |
+| Live | game720 | +2.69% | +3.45% | +1.56% |
+| Live | screen1080 | +8.65% | +9.95% | +3.59% |
+| Live | screen720 | +8.20% | +9.11% | +4.13% |
+| Recording | camera1080 | +6.95% | +8.02% | +2.84% |
+| Recording | camera720 | +8.02% | +8.73% | +4.67% |
+| Recording | game1080 | +10.35% | +11.24% | +8.25% |
+| Recording | game720 | +11.86% | +13.43% | +7.01% |
+| Recording | screen1080 | -0.12% | +1.62% | -0.39% |
+| Recording | screen720 | +1.04% | +2.44% | +2.41% |
+
+Both Recording game curves fail the PSNR and SSIM limits even for x264 with those restrictions. All Live curves pass the three quality limits under the same restrictions. This motivates testing hierarchical references for Recording while continuing to improve P-picture coding on both tracks. The x264 differences cannot be subtracted from wmedia's BD-rates to predict that improvement.
+
+To reproduce, add `--flat-b --side reference` to each quality command in place of `--side candidate`. Combine the resulting rows with the original reference rows and use `target/release/examples/track_bd` on the combined CSV. Threaded ABR may vary between runs.
+
 ## Reproduction
 
 Set D to the directory with the six [pinned inputs](mac_protocol.md) and use the tools from the [tracks protocol](tracks_protocol.md). Run at the repository root with fresh output filenames. Preserve the original reference rows so threaded reference rate-control variation does not change the comparison.

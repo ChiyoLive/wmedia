@@ -21,6 +21,8 @@ def command(args, source, height, point, ours):
           ["--preset", "veryfast", "--bitrate", point//1000, "--vbv-maxrate",
            point//1000, "--vbv-bufsize", point//1000])
     extra = ["--bframes", 0] if args.no_bframes else []
+    if args.flat_b:
+        extra = ["--ref", 1, "--bframes", 1, "--b-pyramid", "none"]
     return ["x264", *rc, *extra, "--profile", "high", "--threads", 4, "--keyint", 60,
             "--input-csp", "i420", "--fps", 60, "--input-res", f"{height*16//9}x{height}",
             "--frames", 120, "--no-progress", "-o", "stream.264", source]
@@ -87,6 +89,8 @@ def measure(args, source, height, point, ours, pair):
             resource = [""] * 3  # Reconstruction I/O makes process costs asymmetric.
         filler = sum(len(n)+4 for n in stream.split(b"\0\0\0\1")[1:] if n and n[0]&31 == 12)
         label = "x264-ip" if args.no_bframes else ("wmedia" if ours else "reference")
+        if args.flat_b:
+            label = "x264-flat"
         return [args.mode, source.stem, point, label, pair,
                 len(stream)*.004, filler*.004, *resource, *times, *metrics,
                 hashlib.sha256(stream).hexdigest()]
@@ -101,11 +105,15 @@ def main():
     parser.add_argument("--openh264", type=Path)
     parser.add_argument("--side", choices=["reference", "candidate", "both"], default="both")
     parser.add_argument("--tools", default="aq")
-    parser.add_argument("--no-bframes", action="store_true",
-                        help="diagnostic x264 quality sweep with --bframes 0")
+    diagnostic = parser.add_mutually_exclusive_group()
+    diagnostic.add_argument("--no-bframes", action="store_true",
+                            help="diagnostic x264 quality sweep with --bframes 0")
+    diagnostic.add_argument("--flat-b", action="store_true",
+                            help="diagnostic x264 sweep with --ref 1 --bframes 1 --b-pyramid none")
     args = parser.parse_args()
-    if args.no_bframes and (args.mode == "zero" or args.side != "reference" or args.test != "quality"):
-        parser.error("--no-bframes is only for Live or Recording quality --side reference")
+    if args.no_bframes or args.flat_b:
+        if args.mode == "zero" or args.side != "reference" or args.test != "quality":
+            parser.error("x264 diagnostics require Live or Recording quality --side reference")
     if args.mode == "zero" and args.side != "candidate" and not args.openh264:
         parser.error("zero needs --openh264 PATH")
     writer = csv.writer(sys.stdout, lineterminator="\n")

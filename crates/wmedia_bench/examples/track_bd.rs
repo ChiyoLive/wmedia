@@ -17,12 +17,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let key = format!("{},{}", fields[0], fields[1]);
             let side = match fields[3] {
                 "reference" => 0,
-                label @ ("wmedia" | "x264-ip") => {
+                label @ ("wmedia" | "x264-ip" | "x264-flat") => {
                     if candidate_label
                         .replace(label.to_owned())
                         .is_some_and(|prior| prior != label)
                     {
-                        return Err("cannot mix wmedia and diagnostic x264 candidates".into());
+                        return Err("cannot mix candidate labels".into());
                     }
                     1
                 }
