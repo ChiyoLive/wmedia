@@ -186,6 +186,9 @@ impl Inputs<'_> {
             }
             current.inter8_rate = job.inter8_rate;
             current.search_policy = job.search;
+            if job.rdo.is_none() {
+                current.search_policy.intra_probe = None;
+            }
             if !b && let Some(r) = reference {
                 current.prepare_motion(planes[0], r, job.stationary);
             }

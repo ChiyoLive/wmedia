@@ -25,6 +25,10 @@ impl<'a> Decision<'a> {
         edge: u8,
         qp: u8,
     ) -> (Candidate<'a>, Option<Candidate<'a>>) {
+        if let Some(basis) = self.fast_intra {
+            debug_assert!(mode.is_some() && self.primary.is_none() && qp >= 12);
+            return (Candidate { inter: None, basis }, None);
+        }
         let mut first = Candidate {
             inter: self.primary,
             basis: Basis::Auto,

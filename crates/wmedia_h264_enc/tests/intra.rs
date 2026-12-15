@@ -553,6 +553,7 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         (live, 2, 27, true, true, 2, Two),
         (recording, 1, 27, false, true, 3, Two),
         (live, 3, 27, true, true, 3, One),
+        (live, 3, 32, true, true, 1, Auto),
     ] {
         let mut enc = IntraEncoder::high(
             size(w, h),
@@ -581,6 +582,12 @@ fn bidirectional_wrap_crop_and_forced_cut() {
             let mut tuning = enc.tuning();
             tuning.b_prediction.partition_cost = Some(3);
             tuning.motion.subpartition_cost = Some(1);
+            if qp == 32 {
+                let mut probe = wmedia_h264_enc::tuning::IntraProbe::default();
+                probe.change_percent = 0;
+                tuning.motion.intra_probe = Some(probe);
+                tuning.motion.scroll = Some(Default::default());
+            }
             enc.set_tuning(tuning).unwrap();
         }
         if references == Two && limit > 0 {

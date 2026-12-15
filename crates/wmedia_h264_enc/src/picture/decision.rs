@@ -19,6 +19,7 @@ pub(super) fn lambda(qp: u8) -> u32 {
 }
 
 pub(super) struct Decision<'a> {
+    pub fast_intra: Option<super::Basis>,
     pub detailed: bool,
     pub inter_cost: u32,
     pub primary: Option<Prediction<'a>>,
@@ -86,6 +87,7 @@ impl Picture {
         trial: &mut super::LumaTrial,
     ) -> Decision<'a> {
         let clear = |p| Decision {
+            fast_intra: None,
             detailed: false,
             inter_cost: 0,
             primary: Some(p),
@@ -226,6 +228,21 @@ impl Picture {
                 p.mvd = delta;
             }
         }
+        // A smooth newly exposed region can be cheap to code even below
+        // the threshold for the directional 4x4 search. Use the same SATD
+        // units as inter and keep the existing low-QP Intra16 guard.
+        if qp >= 12
+            && let Some(probe) = self.search_policy.intra_probe
+            && let Some(basis) = self.y.probe_intra(trial, probe, price, best)
+        {
+            return Decision {
+                fast_intra: Some(basis),
+                primary: None,
+                contested: None,
+                detailed: false,
+                inter_cost: best,
+            };
+        }
         // Evaluate intra against the original inner edges before committing
         // pixels. Actual Intra4x4 prediction uses reconstructed neighbours.
         if best <= price * u32::from(self.search_policy.intra_threshold) {
@@ -233,6 +250,7 @@ impl Picture {
         }
         let intra = self.y.intra_cost(src, [x, y], price, best);
         Decision {
+            fast_intra: None,
             detailed: best > price * u32::from(self.search_policy.transform_threshold),
             inter_cost: best,
             primary: (intra * 5 >= best * 4).then_some(p),
@@ -295,6 +313,47 @@ impl Component {
             }
         }
         best
+    }
+
+    fn probe_intra(
+        &self,
+        trial: &super::LumaTrial,
+        probe: crate::tuning::IntraProbe,
+        price: u32,
+        inter: u32,
+    ) -> Option<super::Basis> {
+        let rate = price * u32::from(probe.bits);
+        if rate >= inter {
+            return None;
+        }
+        // These means estimate spatial activity only. No source samples
+        // enter the bitstream as predictors.
+        let mut flat = [[0u8; 16]; 16];
+        for (rows, prediction) in trial
+            .src
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(flat.as_chunks_mut::<8>().0)
+        {
+            for x in [0, 8] {
+                let sum = rows
+                    .iter()
+                    .map(|row| row[x..x + 8].iter().map(|&v| u32::from(v)).sum::<u32>())
+                    .sum::<u32>();
+                for row in prediction.iter_mut() {
+                    row[x..x + 8].fill(((sum + 32) / 64) as u8);
+                }
+            }
+        }
+        let cost = rate + self.dsp.satd_16x16(&trial.src, &flat).iter().sum::<u32>();
+        (cost < inter).then(|| {
+            if trial.edge_strength() < probe.edge_threshold {
+                super::Basis::Intra16
+            } else {
+                super::Basis::Large
+            }
+        })
     }
 
     fn intra_cost(&self, src: &Luma16, [x, y]: [usize; 2], price: u32, limit: u32) -> u32 {
@@ -431,6 +490,48 @@ impl Picture {
 mod tests {
     use super::*;
     use wmedia_core::Video;
+    #[test]
+    fn intra_probe_prices_local_means_and_requires_strict_improvement() {
+        use super::super::{Basis, LumaTrial};
+        let size = Video {
+            width: 16.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
+        };
+        let picture = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        let mut trial = LumaTrial::default();
+        trial.src.fill([128; 16]);
+        let mut policy = crate::tuning::IntraProbe::default();
+        let price = 7;
+        let rate = price * u32::from(policy.bits);
+        assert!(picture.y.probe_intra(&trial, policy, price, rate).is_none());
+        assert!(matches!(
+            picture.y.probe_intra(&trial, policy, price, rate + 1),
+            Some(Basis::Intra16)
+        ));
+        // A sharp boundary aligned to the quadrant edge has no within-cell
+        // activity. Each quadrant must still get its own predictor.
+        for row in &mut trial.src[..8] {
+            row[..8].fill(255);
+        }
+        assert!(matches!(
+            picture.y.probe_intra(&trial, policy, price, rate + 1),
+            Some(Basis::Large)
+        ));
+        trial.src[3][2] = 0;
+        assert!(
+            picture
+                .y
+                .probe_intra(&trial, policy, price, rate + 1)
+                .is_none()
+        );
+        policy.edge_threshold = 0;
+        trial.src.fill([0; 16]);
+        assert!(matches!(
+            picture.y.probe_intra(&trial, policy, price, rate + 1),
+            Some(Basis::Large)
+        ));
+    }
+
     #[test]
     fn partition_recovers_a_long_translation_from_the_top_neighbour() {
         let size = Video {

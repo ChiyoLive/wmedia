@@ -93,7 +93,7 @@ enum Branch {
 // consume an AQ map or use a scene-level stationary hint.
 enum Analysis<'a> {
     Anchor {
-        scroll: bool,
+        search: tuning::MotionTuning,
         temporal: Option<&'a [i8]>,
         stationary: bool,
     },
@@ -409,19 +409,15 @@ impl H264Encoder {
         } else {
             None
         };
-        let mut search = self.effective_motion_tuning();
-        let (temporal, stationary, peer) = match analysis {
+        let (temporal, stationary, peer, search) = match analysis {
             Analysis::Anchor {
                 temporal,
                 stationary,
-                scroll,
-            } => {
-                if !scroll {
-                    search.scroll = None;
-                }
-                (temporal, stationary, None)
+                search,
+            } => (temporal, stationary, None, search),
+            Analysis::Bidirectional(_, map, peer) => {
+                (map, false, peer, self.effective_motion_tuning())
             }
-            Analysis::Bidirectional(_, map, peer) => (map, false, peer),
         };
         let nominal = self.rate.start(&frame, idr);
         let start = if self.rate.fixed_qp() {
@@ -655,7 +651,7 @@ impl Encoder for H264Encoder {
                 frame,
                 std::mem::take(&mut self.force),
                 [pts, dts],
-                self.tuning.motion.scroll,
+                self.tuning.motion,
                 plan,
                 overlap,
             );
@@ -676,7 +672,7 @@ impl Encoder for H264Encoder {
                 self.position
             },
             Analysis::Anchor {
-                scroll: true,
+                search: self.effective_motion_tuning(),
                 temporal: None,
                 stationary: false,
             },

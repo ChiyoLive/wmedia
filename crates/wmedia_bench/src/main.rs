@@ -595,6 +595,21 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         EncodingMode::Recording => RateControl::Crf(arg(2)?.parse()?),
     };
     let mut tuning = wmedia_h264_enc::Tuning::default();
+    if let Some(v) = env::var_os("WMEDIA_BENCH_INTRA_PROBE") {
+        if !rdo {
+            return Err("intra probe requires RDO".into());
+        }
+        let mut policy = wmedia_h264_enc::tuning::IntraProbe::default();
+        let mut fields = v.to_str().ok_or("invalid intra probe")?.split(',');
+        policy.bits = fields.next().ok_or("missing intra probe cost")?.parse()?;
+        if let Some(percent) = fields.next() {
+            policy.change_percent = percent.parse()?;
+        }
+        if fields.next().is_some() {
+            return Err("expected bits[,change_percent]".into());
+        }
+        tuning.motion.intra_probe = Some(policy);
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_SCROLL") {
         let mut policy = wmedia_h264_enc::tuning::ScrollSearch::default();
         policy.distance = v.to_str().ok_or("invalid scroll distance")?.parse()?;

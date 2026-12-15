@@ -748,18 +748,20 @@ impl Picture {
             let decision = match pred {
                 Some(p) if tools.mode_decision => self.decide(y, idx, p, qp, &mut trial),
                 _ => decision::Decision {
+                    fast_intra: None,
                     detailed: false,
                     inter_cost: 0,
                     primary: pred,
                     contested: None,
                 },
             };
-            let edge = if rdo.is_some() && decision.primary.is_none() {
-                trial.load(&self.y, y, mx, my);
-                trial.edge_strength()
-            } else {
-                u8::MAX
-            };
+            let edge =
+                if rdo.is_some() && decision.primary.is_none() && decision.fast_intra.is_none() {
+                    trial.load(&self.y, y, mx, my);
+                    trial.edge_strength()
+                } else {
+                    u8::MAX
+                };
             let alternate = older.and_then(|old| {
                 let recent = decision.primary.or(decision.contested)?;
                 self.older_candidate(old, idx, recent, &trial.src, qp, decision.inter_cost)

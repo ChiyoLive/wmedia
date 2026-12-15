@@ -65,6 +65,37 @@ impl Preview {
             / (W * H) as u32
     }
 
+    // Measure local gradients at the preview positions in the current
+    // source. A translation over smooth regions can be much more expensive
+    // than predicting them spatially. Accumulate before dividing so a
+    // small change in a nearly flat picture does not dominate the ratio.
+    fn changes_faster_than_detail(
+        &self,
+        previous: &Self,
+        input: &Frame<Yuv420p>,
+        percent: u16,
+    ) -> bool {
+        let change = self.distance(previous);
+        if change == 0 {
+            return false;
+        }
+        let frame = input.view();
+        let y = frame.plane(0).expect("I420 luma");
+        let size = frame.size();
+        let width = size.width.get() as usize;
+        let height = size.height.get() as usize;
+        let mut detail = 0u64;
+        for i in 0..W * H {
+            let x = ((2 * (i % W) + 1) * width / (2 * W)).min(width - 2);
+            let row = ((2 * (i / W) + 1) * height / (2 * H)).min(height - 2);
+            let pixel = y.data[row * y.stride + x];
+            let right = y.data[row * y.stride + (x + 4).min(width - 1)];
+            let below = y.data[(row + 4).min(height - 1) * y.stride + x];
+            detail += u64::from(pixel.abs_diff(right)) + u64::from(pixel.abs_diff(below));
+        }
+        u64::from(change) * 200 * (W * H) as u64 >= detail * u64::from(percent)
+    }
+
     fn cut(&self, other: &Self) -> bool {
         let change: usize = self
             .hist
@@ -77,6 +108,7 @@ impl Preview {
 }
 
 struct Entry {
+    prefer_intra: bool,
     scroll: bool,
     frame: Frame<Yuv420p>,
     preview: Preview,
@@ -127,7 +159,7 @@ impl Lookahead {
         frame: Frame<Yuv420p>,
         force: bool,
         [pts, dts]: [Option<i64>; 2],
-        scroll: Option<crate::tuning::ScrollSearch>,
+        motion: crate::tuning::MotionTuning,
         plan: bool,
         overlap: bool,
     ) {
@@ -164,17 +196,45 @@ impl Lookahead {
             });
         // Check each source pair once. A positive match anywhere in the
         // bounded window reserves the wider reference margins in advance.
-        let scroll = scroll.zip(self.queue.back()).is_some_and(|(policy, last)| {
-            let current = frame.view();
-            let previous = last.frame.view();
-            let size = current.size();
-            let width = size.width.get() as usize;
-            let height = size.height.get() as usize;
-            let reference = previous.plane(0).expect("I420 luma");
-            let plane = current.plane(0).expect("I420 luma");
-            policy.detect_scroll(reference, plane, width, height)
-        });
+        let scroll = motion
+            .scroll
+            .zip(self.queue.back())
+            .is_some_and(|(policy, last)| {
+                let current = frame.view();
+                let previous = last.frame.view();
+                let size = current.size();
+                let width = size.width.get() as usize;
+                let height = size.height.get() as usize;
+                let reference = previous.plane(0).expect("I420 luma");
+                let plane = current.plane(0).expect("I420 luma");
+                policy.detect_scroll(reference, plane, width, height)
+            });
+        // Enter on a large temporal change relative to local detail.
+        // Use the bounded queue as history so intermittent motion can
+        // keep the probe active without retaining another source frame.
+        let prefer_intra =
+            motion
+                .intra_probe
+                .zip(self.queue.back())
+                .is_some_and(|(probe, last)| {
+                    if force || probe.change_percent == 0 {
+                        return false;
+                    }
+                    let threshold = if self
+                        .queue
+                        .iter()
+                        .rev()
+                        .take_while(|e| !e.force)
+                        .any(|e| e.prefer_intra)
+                    {
+                        probe.sustain_percent.min(probe.change_percent)
+                    } else {
+                        probe.change_percent
+                    };
+                    preview.changes_faster_than_detail(&last.preview, &frame, threshold)
+                });
         self.queue.push_back(Entry {
+            prefer_intra,
             scroll,
             preview,
             analysis,
@@ -242,6 +302,21 @@ impl Lookahead {
                         .iter()
                         .skip(1)
                         .all(|e| head.preview.distance(&e.preview) == 0)));
+        let mut search = encoder.effective_motion_tuning();
+        if !scroll {
+            search.scroll = None;
+        }
+        if search
+            .intra_probe
+            .is_some_and(|probe| probe.change_percent > 0)
+            && !self
+                .queue
+                .iter()
+                .take_while(|e| !e.force)
+                .any(|e| e.prefer_intra)
+        {
+            search.intra_probe = None;
+        }
         if let Some((group, remaining)) = self.pending {
             use crate::Branch;
             // Decode P4, reference B2, B1, B3. Ownership moves only after
@@ -446,7 +521,7 @@ impl Lookahead {
                 anchor_offset,
                 group.future.0,
                 Analysis::Anchor {
-                    scroll,
+                    search,
                     temporal,
                     stationary: false,
                 },
@@ -494,7 +569,7 @@ impl Lookahead {
             offset,
             if idr { 0 } else { encoder.position },
             Analysis::Anchor {
-                scroll,
+                search,
                 temporal: if flash && !idr {
                     None
                 } else {
@@ -706,4 +781,43 @@ impl H264Encoder {
             .as_ref()
             .map_or(usize::from(self.ready.is_some()), |l| l.queue.len())
     }
+}
+
+#[test]
+fn spatial_detail_limits_the_intra_probe_and_forced_idr_clears_its_history() {
+    use wmedia_core::{FramePool, TimeBase};
+    let size = wmedia_core::Video {
+        width: 256.try_into().unwrap(),
+        height: 144.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 60).unwrap();
+    let mut enc = H264Encoder::live(size, time, time, 60, crate::RateControl::Crf(27)).unwrap();
+    enc.set_encoding_mode(EncodingMode::Live).unwrap();
+    let queue = enc.lookahead.as_mut().unwrap();
+    let mut pool = FramePool::<Yuv420p>::new(size, 7).unwrap();
+    let motion = crate::tuning::MotionTuning {
+        intra_probe: Some(Default::default()),
+        ..Default::default()
+    };
+    let mut push = |base: u8, force: bool| {
+        let mut input = pool.try_acquire().unwrap();
+        let (bytes, stride) = input.plane_mut(0).unwrap();
+        for row in bytes.chunks_mut(stride).take(144) {
+            for (x, p) in row[..256].iter_mut().enumerate() {
+                *p = base + ((x / 4) % 2) as u8 * 20;
+            }
+        }
+        queue.push(input.freeze(), force, [None; 2], motion, false, false);
+        queue.queue.back().unwrap().prefer_intra
+    };
+    // Local detail is 10, averaged over horizontal and vertical gradients.
+    assert!(!push(40, false));
+    assert!(!push(55, false));
+    assert!(push(95, false));
+    assert!(!push(95, false));
+    assert!(push(110, false));
+    assert!(!push(160, true));
+    assert!(!push(175, false));
+    queue.clear();
+    assert!(queue.queue.is_empty());
 }

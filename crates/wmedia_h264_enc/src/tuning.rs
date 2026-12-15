@@ -117,6 +117,36 @@ impl Default for ScrollSearch {
     }
 }
 
+/// Fast intra candidate for costly P predictions in High RDO.
+/// Compare the SATD around four local luma means with the inter cost.
+/// The actual intra mode always uses reconstructed neighbours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IntraProbe {
+    /// Start probing when frame change reaches this percentage of local
+    /// detail. Zero enables the probe regardless of picture content.
+    pub change_percent: u16,
+    /// Lower threshold while an active transition remains in the queue.
+    /// Capped by change_percent. A stationary pair never renews the probe.
+    pub sustain_percent: u16,
+    /// Charge this many estimated bits in addition to the luma error.
+    pub bits: u8,
+    /// Prefer Intra16x16 below this maximum adjacent sample difference.
+    /// Zero always chooses Intra8x8.
+    pub edge_threshold: u8,
+}
+
+impl Default for IntraProbe {
+    fn default() -> Self {
+        Self {
+            change_percent: 250,
+            sustain_percent: 100,
+            bits: 12,
+            edge_threshold: 8,
+        }
+    }
+}
+
 /// Integer and fractional motion search for P and the B search fallback. Costs are expressed in estimated bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -143,6 +173,9 @@ pub struct MotionTuning {
     /// Extra bit price per P subdivision below 8x8. Requires buffered
     /// High RDO. None omits the fine search and its motion storage.
     pub subpartition_cost: Option<u8>,
+    /// Optional inexpensive intra test before the regular SATD threshold.
+    /// Requires High RDO and QP >= 12. Disabled by default.
+    pub intra_probe: Option<IntraProbe>,
     /// SATD price multiplier above which intra can challenge inter.
     pub intra_threshold: u16,
     /// SATD price multiplier above which to compare inter transforms.
@@ -166,6 +199,7 @@ impl Default for MotionTuning {
             partition_threshold: 180,
             subpartition_cost: None,
             older_reference_bits: 4,
+            intra_probe: None,
             intra_threshold: 160,
             transform_threshold: 320,
             skip_qp_discount: 4,

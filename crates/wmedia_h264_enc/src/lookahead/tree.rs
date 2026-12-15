@@ -648,6 +648,7 @@ fn scheduled_credit_is_local_and_retries_do_not_accumulate() {
             let frame = frame.freeze();
             Entry {
                 scroll: false,
+                prefer_intra: false,
                 preview: super::Preview::new(&frame),
                 frame,
                 force: false,

@@ -18,6 +18,14 @@ During encoding a stationary band or two adjacent strips agreeing on a long disp
 
 Each reference can read up to one neighbouring slice in either direction. More slices can limit reach. Larger reference margins use extra memory and copy bandwidth. Leave this disabled for ordinary camera and game footage.
 
+## Intra prediction on P pictures
+
+High sessions with RDO can set `tuning.motion.intra_probe = Some(Default::default())`. The lookahead compares the mean luma change between successive previews with horizontal and vertical detail sampled four pixels away. A ratio of at least 250% activates the probe. While evidence remains in the queue, a ratio of 100% can sustain it. A stationary pair cannot renew the signal. Forced IDRs separate the histories. Set `change_percent` to zero to run the probe unconditionally.
+
+After inter partition selection, the optional probe estimates how much texture remains after subtracting the mean of each 8×8 luma quadrant. It adds a configurable price of 12 estimated bits. When the result beats the best inter cost at QP 12 or higher, the encoder uses Intra16×16 for smooth blocks and Intra8×8 otherwise. The largest difference between adjacent luma samples must be below `edge_threshold` for Intra16×16. The default threshold is 8. The source means are used only to select a mode. Actual predictions use reconstructed neighbours.
+
+The probe can spend fewer bits on newly exposed smooth regions in fast motion. It can also displace a good reference match. It bypasses the regular intra and older-reference comparison on a win. It is disabled by default and inactive without RDO.
+
 ## Temporal allocation
 
 After choosing Live or Recording, call `encoder.set_mb_tree(true)?` before submitting frames. Enable `CodingTools::variance_aq` and use ABR, CBR or CRF. This experimental option is off by default. Reset preserves the setting. Calling `set_encoding_mode` clears it. The stream description, timestamp rules and queue bounds stay the same.
