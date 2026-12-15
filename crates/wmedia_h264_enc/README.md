@@ -12,7 +12,11 @@ Queued controls take effect on their designated input. A buffered encode error i
 
 ## Scrolling screen captures
 
-For High profile, set `tuning.motion.scroll = Some(Default::default())` before calling `set_tuning`. A P picture can propose a longer vertical displacement when the normal strip search finds no translation. The full block still competes on prediction cost. `ScrollSearch` exposes the distance in luma pixels, the minimum mean change and the maximum relative error of a hint. The default policy reaches 256 pixels. Each reference can read up to one neighbouring slice in either direction. More slices can limit reach. Larger reference margins use extra memory and copy bandwidth. Leave this disabled for ordinary camera and game footage.
+For High profile, set `tuning.motion.scroll = Some(Default::default())` before calling `set_tuning`. A P picture can propose a longer vertical displacement when the normal strip search finds no translation. The full block still competes on prediction cost. `ScrollSearch` exposes the distance in luma pixels, the minimum mean change and the maximum relative error of a hint. The default policy reaches 256 pixels. In buffered modes the encoder checks adjacent input pictures for a common vertical shift in multiple strips. Live also recognizes a still window when every following preview differs by less than one luma unit on average. Only a matching window enables the extended reference margins. Immediate mode reserves them unconditionally when the policy is enabled.
+
+During encoding a stationary band or two adjacent strips agreeing on a long displacement can use less search effort. The policy caps diamond iterations, the early exit divisor and the skip QP discount at 1, 2 and 0 respectively. To keep the ordinary search effort, set the three caps to the corresponding values from `tuning.motion`. The caps last for one picture and its retries.
+
+Each reference can read up to one neighbouring slice in either direction. More slices can limit reach. Larger reference margins use extra memory and copy bandwidth. Leave this disabled for ordinary camera and game footage.
 
 ## Temporal allocation
 

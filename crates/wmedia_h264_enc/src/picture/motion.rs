@@ -165,9 +165,139 @@ impl Picture {
                 && !self.quiet
                 && let Some(policy) = self.search_policy.scroll
             {
-                *hint = r.scroll_shift(plane, x, width, policy);
+                let rows = Plane {
+                    data: &r.pixels.data,
+                    stride: r.stride,
+                };
+                *hint = Mv(
+                    0,
+                    4 * policy.scroll_shift(rows, plane, [x, r.origin], [width, r.height]),
+                );
             }
         }
+        // A single strip can latch onto repeated detail by chance.
+        // Require neighbouring strips to agree before reducing effort.
+        // These limits apply only to this picture, including VBV retries.
+        if let Some(scroll) = self.search_policy.scroll
+            && (self.quiet
+                || self
+                    .hints
+                    .windows(2)
+                    .any(|pair| pair[0] == pair[1] && pair[0].1.abs() > 4 * PAN as i32))
+        {
+            let search = &mut self.search_policy;
+            search.diamond_iterations = search.diamond_iterations.min(scroll.diamond_iterations);
+            search.early_exit_divisor = search.early_exit_divisor.min(scroll.early_exit_divisor);
+            search.skip_qp_discount = search.skip_qp_discount.min(scroll.skip_qp_discount);
+        }
+    }
+}
+
+impl crate::tuning::ScrollSearch {
+    // A coarse check on source pictures avoids allocating long margins
+    // on ordinary motion. Sample the interior to exclude newly exposed
+    // rows. Require corroboration from a second strip where possible.
+    pub(crate) fn detect_scroll(
+        self,
+        reference: Plane<'_>,
+        plane: Plane<'_>,
+        width: usize,
+        height: usize,
+    ) -> bool {
+        let margin = usize::from(self.distance).min(height / 3);
+        let reference = Plane {
+            data: &reference.data[..(height - 1) * reference.stride + width],
+            stride: reference.stride,
+        };
+        let plane = Plane {
+            data: &plane.data[margin * plane.stride..],
+            stride: plane.stride,
+        };
+        let mut previous = 0;
+        for left in (0..width).step_by(STRIP) {
+            let delta = self.scroll_shift(
+                reference,
+                plane,
+                [left, margin],
+                [(width - left).min(STRIP), height - 2 * margin],
+            );
+            if delta != 0 {
+                if width <= STRIP || previous == delta {
+                    return true;
+                }
+                previous = delta;
+            }
+        }
+        false
+    }
+
+    // Stagger samples both across text lines and within glyphs. At an
+    // outer picture edge compare only rows available at both positions.
+    // Prefix costs let us reject a candidate before reading every sample.
+    fn scroll_shift(
+        self,
+        reference: Plane<'_>,
+        plane: Plane<'_>,
+        [left, origin]: [usize; 2],
+        [width, height]: [usize; 2],
+    ) -> i32 {
+        const N: usize = 128;
+        let data = reference.data;
+        let mut samples = [(0usize, 0u8); N];
+        let mut prefix = [0u32; N + 1];
+        for (i, slot) in samples.iter_mut().enumerate() {
+            let x = left + (i * 53 % N) * width / N;
+            let y = (2 * i + 1) * height / (2 * N);
+            let pos = (origin + y) * reference.stride + x;
+            let value = plane.data[y * plane.stride + x];
+            *slot = (pos, value);
+            prefix[i + 1] = prefix[i] + u32::from(value.abs_diff(data[pos]));
+        }
+        if prefix[N] < N as u32 * u32::from(self.min_change) {
+            return 0;
+        }
+        let mut best = 0;
+        let mut ratio = u32::from(self.max_cost_percent);
+        let mut scale = 100;
+        let reach = usize::from(self.distance).min((data.len() - 1) / reference.stride);
+        for sign in [1isize, -1] {
+            let (mut start, mut end) = (0, samples.len());
+            'step: for step in PAN + 1..=reach {
+                let delta = step * reference.stride;
+                if sign > 0 {
+                    while end > 0 && samples[end - 1].0 >= data.len() - delta {
+                        end -= 1;
+                    }
+                } else {
+                    while start < end && samples[start].0 < delta {
+                        start += 1;
+                    }
+                }
+                if end - start < samples.len() / 4 {
+                    break;
+                }
+                let zero = prefix[end] - prefix[start];
+                let limit = (zero * ratio).div_ceil(scale);
+                if limit == 0 {
+                    continue;
+                }
+                let offset = sign * delta as isize;
+                let mut sad = 0;
+                for &(pos, value) in &samples[start..end] {
+                    sad += u32::from(value.abs_diff(data[pos.wrapping_add_signed(offset)]));
+                    if sad >= limit {
+                        continue 'step;
+                    }
+                }
+                best = sign as i32 * step as i32;
+                if sad == 0 {
+                    return best;
+                }
+                ratio = sad;
+                scale = zero;
+            }
+        }
+        best
     }
 }
 
@@ -208,73 +338,6 @@ impl Component {
                 if sad == 0 {
                     return best;
                 }
-            }
-        }
-        best
-    }
-
-    // Stagger samples both across text lines and within glyphs. At an
-    // outer picture edge compare only rows available at both positions.
-    // Prefix costs let us reject a candidate before reading every sample.
-    fn scroll_shift(
-        &self,
-        plane: Plane<'_>,
-        left: usize,
-        width: usize,
-        policy: crate::tuning::ScrollSearch,
-    ) -> Mv {
-        let data = &self.pixels.data;
-        let mut samples = [(0usize, 0u8); 128];
-        let mut prefix = [0u32; 129];
-        for (i, slot) in samples.iter_mut().enumerate() {
-            let x = left + (i * 53 % 128) * width / 128;
-            let y = (2 * i + 1) * self.height / 256;
-            let pos = (self.origin + y) * self.stride + x;
-            let value = plane.data[y * plane.stride + x];
-            *slot = (pos, value);
-            prefix[i + 1] = prefix[i] + u32::from(value.abs_diff(data[pos]));
-        }
-        if prefix[128] < 128 * u32::from(policy.min_change) {
-            return Mv::default();
-        }
-        let mut best = Mv::default();
-        let mut ratio = u32::from(policy.max_cost_percent);
-        let mut scale = 100;
-        for sign in [1isize, -1] {
-            let (mut start, mut end) = (0, samples.len());
-            'step: for step in PAN + 1..=usize::from(policy.distance) {
-                let delta = step * self.stride;
-                if sign > 0 {
-                    while end > 0 && samples[end - 1].0 + delta >= data.len() {
-                        end -= 1;
-                    }
-                } else {
-                    while start < end && samples[start].0 < delta {
-                        start += 1;
-                    }
-                }
-                if end - start < samples.len() / 4 {
-                    break;
-                }
-                let zero = prefix[end] - prefix[start];
-                let limit = (zero * ratio).div_ceil(scale);
-                if limit == 0 {
-                    continue;
-                }
-                let offset = sign * delta as isize;
-                let mut sad = 0;
-                for &(pos, value) in &samples[start..end] {
-                    sad += u32::from(value.abs_diff(data[pos.wrapping_add_signed(offset)]));
-                    if sad >= limit {
-                        continue 'step;
-                    }
-                }
-                best = Mv(0, 4 * sign as i32 * step as i32);
-                if sad == 0 {
-                    return best;
-                }
-                ratio = sad;
-                scale = zero;
             }
         }
         best
@@ -916,4 +979,45 @@ fn scroll_hint_crosses_both_slice_boundaries_with_odd_distance_and_stride() {
     middle.prepare_anchor([128, 128], Default::default());
     assert_eq!(middle.y.origin, PAN + 4);
     assert_eq!(middle.y.view().data.len(), 128 * 128);
+}
+
+#[test]
+fn source_scroll_requires_matching_strips_and_handles_cropped_rows() {
+    use crate::tuning::ScrollSearch;
+    let policy = ScrollSearch::default();
+    let (w, h) = (512, 540);
+    let mut seed = 42u32;
+    let pixels: Vec<u8> = (0..w * h)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let reference = Plane {
+        data: &pixels,
+        stride: w,
+    };
+    let mut target = vec![0; (h - 1) * (w + 8) + w];
+    let detects = |data: &[u8]| {
+        policy.detect_scroll(
+            reference,
+            Plane {
+                data,
+                stride: w + 8,
+            },
+            w,
+            h,
+        )
+    };
+    assert!(!policy.detect_scroll(reference, reference, w, h));
+    for dy in [-83isize, 131] {
+        for column in [0, STRIP] {
+            for y in 0..h {
+                let src = y.wrapping_add_signed(dy).min(h - 1) * w + column;
+                let dst = y * (w + 8) + column;
+                target[dst..dst + STRIP].copy_from_slice(&pixels[src..src + STRIP]);
+            }
+            assert_eq!(detects(&target), column != 0);
+        }
+    }
 }

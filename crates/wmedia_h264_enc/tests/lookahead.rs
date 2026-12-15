@@ -983,6 +983,15 @@ fn scroll_search_checks_profile_and_policy_before_changing_state() {
         assert!(encoder.set_tuning(t).is_err());
         assert_eq!(encoder.tuning(), Default::default());
     }
+    for (iterations, divisor, discount) in [(0, 1, 1), (17, 1, 1), (1, 0, 1), (1, 1, 52)] {
+        let mut scroll = ScrollSearch::default();
+        scroll.diamond_iterations = iterations;
+        scroll.early_exit_divisor = divisor;
+        scroll.skip_qp_discount = discount;
+        t.motion.scroll = Some(scroll);
+        assert!(encoder.set_tuning(t).is_err());
+        assert_eq!(encoder.tuning(), Default::default());
+    }
     t.motion.scroll = Some(Default::default());
     encoder.set_tuning(t).unwrap();
     assert_eq!(encoder.tuning(), t);

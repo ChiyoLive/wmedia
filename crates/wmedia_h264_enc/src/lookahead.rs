@@ -77,6 +77,7 @@ impl Preview {
 }
 
 struct Entry {
+    scroll: bool,
     frame: Frame<Yuv420p>,
     preview: Preview,
     analysis: tree::Field,
@@ -125,8 +126,8 @@ impl Lookahead {
         &mut self,
         frame: Frame<Yuv420p>,
         force: bool,
-        pts: Option<i64>,
-        dts: Option<i64>,
+        [pts, dts]: [Option<i64>; 2],
+        scroll: Option<crate::tuning::ScrollSearch>,
         plan: bool,
         overlap: bool,
     ) {
@@ -161,7 +162,20 @@ impl Lookahead {
                     tree.input.analyze(&frame, boundary, max_b)
                 }
             });
+        // Check each source pair once. A positive match anywhere in the
+        // bounded window reserves the wider reference margins in advance.
+        let scroll = scroll.zip(self.queue.back()).is_some_and(|(policy, last)| {
+            let current = frame.view();
+            let previous = last.frame.view();
+            let size = current.size();
+            let width = size.width.get() as usize;
+            let height = size.height.get() as usize;
+            let reference = previous.plane(0).expect("I420 luma");
+            let plane = current.plane(0).expect("I420 luma");
+            policy.detect_scroll(reference, plane, width, height)
+        });
         self.queue.push_back(Entry {
+            scroll,
             preview,
             analysis,
             frame,
@@ -219,6 +233,15 @@ impl Lookahead {
             return Ok(Output::End);
         };
         let policy = encoder.tuning;
+        let scroll = policy.motion.scroll.is_some()
+            && (self.queue.iter().any(|e| e.scroll)
+                || (self.mode == EncodingMode::Live
+                    && self.queue.len() > 1
+                    && self
+                        .queue
+                        .iter()
+                        .skip(1)
+                        .all(|e| head.preview.distance(&e.preview) == 0)));
         if let Some((group, remaining)) = self.pending {
             use crate::Branch;
             // Decode P4, reference B2, B1, B3. Ownership moves only after
@@ -423,6 +446,7 @@ impl Lookahead {
                 anchor_offset,
                 group.future.0,
                 Analysis::Anchor {
+                    scroll,
                     temporal,
                     stationary: false,
                 },
@@ -470,6 +494,7 @@ impl Lookahead {
             offset,
             if idr { 0 } else { encoder.position },
             Analysis::Anchor {
+                scroll,
                 temporal: if flash && !idr {
                     None
                 } else {

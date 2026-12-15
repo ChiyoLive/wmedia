@@ -96,6 +96,12 @@ pub struct ScrollSearch {
     pub min_change: u8,
     /// Maximum residual SAD as a percentage of colocated SAD (1..=100).
     pub max_cost_percent: u8,
+    /// Cap diamond moves per scale for stationary or scrolling bands.
+    pub diamond_iterations: u8,
+    /// Cap the early exit divisor on the same bands.
+    pub early_exit_divisor: u8,
+    /// Cap the RDO skip discount on the same bands.
+    pub skip_qp_discount: u8,
 }
 
 impl Default for ScrollSearch {
@@ -104,6 +110,9 @@ impl Default for ScrollSearch {
             distance: 256,
             min_change: 3,
             max_cost_percent: 67,
+            diamond_iterations: 1,
+            early_exit_divisor: 2,
+            skip_qp_discount: 0,
         }
     }
 }
@@ -295,6 +304,9 @@ impl H264Encoder {
                 !self.bands[0].high()
                     || !(49..=256).contains(&s.distance)
                     || !(1..=100).contains(&s.max_cost_percent)
+                    || !(1..=16).contains(&s.diamond_iterations)
+                    || s.early_exit_divisor == 0
+                    || s.skip_qp_discount > 51
             })
             || tuning.motion.early_exit_divisor == 0
             || tuning
