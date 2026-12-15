@@ -100,6 +100,9 @@ pub struct MotionTuning {
     pub stationary_misses: u8,
     /// SATD price multiplier for testing P partitions in priced searches.
     pub partition_threshold: u16,
+    /// Extra bit price per P subdivision below 8x8. Requires buffered
+    /// High RDO. None omits the fine search and its motion storage.
+    pub subpartition_cost: Option<u8>,
     /// SATD price multiplier above which intra can challenge inter.
     pub intra_threshold: u16,
     /// SATD price multiplier above which to compare inter transforms.
@@ -119,6 +122,7 @@ impl Default for MotionTuning {
             early_exit_divisor: 5,
             stationary_misses: 5,
             partition_threshold: 180,
+            subpartition_cost: None,
             older_reference_bits: 4,
             intra_threshold: 160,
             transform_threshold: 320,

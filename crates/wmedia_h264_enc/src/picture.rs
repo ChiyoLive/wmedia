@@ -10,6 +10,7 @@ mod motion;
 use rdo::Basis;
 mod rdo;
 mod skip;
+mod sub;
 mod transform8;
 use crate::Entropy;
 use crate::quant::{Quant, scan};
@@ -55,6 +56,7 @@ struct Meta {
     older: bool,
     pattern: u8,
     mvd: [Mv; 4],
+    fine: u16,
     dc: [bool; 2],
     directional: bool,
     large: bool,
@@ -134,6 +136,7 @@ struct Plan<'a> {
     p_slice: bool,
     inter: Option<Prediction<'a>>,
     b_prediction: Option<bipred::Blend<'a>>,
+    sub: Option<&'a sub::Fine>,
     neighbours: [Option<Meta>; 2],
     price: Option<u32>,
     delta: i8,
@@ -144,6 +147,7 @@ pub(super) struct Picture {
     pub(super) independent: bool,
     pub(super) high: bool,
     meta: Vec<Meta>,
+    subs: Vec<sub::Fine>,
     offsets: Vec<i8>,
     motion: Vec<Option<[Mv; 4]>>,
     pub(crate) search_policy: crate::tuning::MotionTuning,
@@ -438,8 +442,11 @@ impl Component {
     ) -> Chroma {
         // Chroma DC reads only the outer edges of this 8×8 macroblock.
         let pred = CHROMA.map(|(dx, dy)| {
-            if let Some((r, mv, back)) = reference {
+            if let Some((r, mv, back, sub)) = reference {
                 let k = dy / 4 * 2 + dx / 4;
+                if let Some(s) = sub {
+                    return s.chroma(r, x + dx, y + dy, k);
+                }
                 if let Some((other, motion)) = back
                     && let Some(v) = motion[k][1]
                 {
@@ -531,6 +538,7 @@ type ChromaRef<'a> = (
     &'a Component,
     [Mv; 4],
     Option<(&'a Component, [bipred::Motion; 4])>,
+    Option<&'a sub::Fine>,
 );
 
 struct Chroma {
@@ -558,6 +566,7 @@ impl Picture {
             local_hints: vec![None; w.div_ceil(motion::TILE) * h.div_ceil(motion::TILE)],
             motion: vec![None; w.div_ceil(16) * h.div_ceil(16)],
             offsets: Vec::new(),
+            subs: Vec::new(),
             meta: vec![Meta::default(); w.div_ceil(16) * h.div_ceil(16)],
             y: Component::new(w, h, 16, dsp, extra),
             uv: std::array::from_fn(|_| Component::new(w / 2, h / 2, 8, dsp, extra.map(|n| n / 2))),
@@ -626,6 +635,7 @@ impl Picture {
         let [Some(y), Some(u), Some(v)] = [0, 1, 2].map(|i| frame.plane(i)) else {
             return Err(Error::Range);
         };
+        self.subs.clear();
         self.y.angular = job.angular;
         self.luma = Quant::new(qp);
         self.chroma = Quant::new(Quant::chroma_qp(qp));
@@ -732,6 +742,25 @@ impl Picture {
                     basis: Basis::Auto,
                 });
             }
+            // Keep the existing intra and older-reference contests intact.
+            let sub = if let Some(extra) = self.search_policy.subpartition_cost
+                && rdo.is_some()
+                && challenger.is_none()
+                && let Some(p) = candidate.inter
+            {
+                self.sub_candidate(idx, p, &trial.src, qp, extra)
+            } else {
+                None
+            };
+            if let Some(fine) = &sub {
+                let mut p = candidate.inter.expect("inter candidate");
+                p.mv = sub::BASE.map(|k| fine.mv[k]);
+                p.shape = Shape::Quads;
+                challenger = Some(rdo::Candidate {
+                    inter: Some(p),
+                    basis: Basis::Sub,
+                });
+            }
             // Each trial writes only this MB and reads previously completed
             // neighbours. The next trial overwrites its pixels, modes and
             // counts in decoding order. Never reuse a mutated prediction.
@@ -786,6 +815,11 @@ impl Picture {
                             p_slice: reference.is_some(),
                             inter: pred,
                             b_prediction: None,
+                            sub: if choice.basis == Basis::Sub {
+                                sub.as_ref()
+                            } else {
+                                None
+                            },
                             neighbours,
                             price: tools.mode_decision.then(|| decision::lambda(qp)),
                         },
@@ -865,6 +899,10 @@ impl Picture {
                 self.uv[0].pcm(w, u, mx / 2, my / 2, 8)?;
                 self.uv[1].pcm(w, v, mx / 2, my / 2, 8)?;
             }
+            if coded && candidate.basis == Basis::Sub {
+                self.subs.push(sub.expect("fine motion"));
+                self.meta[idx].fine = self.subs.len() as u16;
+            }
             // P_Skip, I_PCM and zero-CBP blocks cannot signal a delta.
             // I_PCM filters at QP zero but leaves the running QP unchanged.
             let signalled = coded && (self.meta[idx].pattern != 0 || self.meta[idx].intra16);
@@ -932,6 +970,7 @@ impl Picture {
             p_slice,
             inter,
             b_prediction,
+            sub,
             neighbours,
             price,
             delta,
@@ -948,7 +987,43 @@ impl Picture {
             self.meta[idx].older = p.index == motion::Reference::Older;
             if let Some(c) = &mut state {
                 if b_prediction.is_none() {
-                    c.writer(w).inter(neighbours, p.shape, p.mvd, p.index);
+                    let mut context = neighbours;
+                    if let Some(left) = &mut context[0]
+                        && left.fine != 0
+                    {
+                        left.mvd[1] = self.delta_cell(idx - 1, 3, 0);
+                        left.mvd[3] = self.delta_cell(idx - 1, 3, 2);
+                    }
+                    if let Some(top) = &mut context[1]
+                        && top.fine != 0
+                    {
+                        top.mvd[2] = self.delta_cell(idx - cols, 0, 3);
+                        top.mvd[3] = self.delta_cell(idx - cols, 2, 3);
+                    }
+                    let mut writer = c.writer(w);
+                    writer.inter(context, p.shape, p.mvd, p.index, sub);
+                    if let Some(fine) = sub {
+                        for (base, part) in sub::BASE.into_iter().zip(fine.parts) {
+                            for &i in part.starts() {
+                                let k = base + i;
+                                let a = if k % 4 != 0 {
+                                    fine.delta[k - 1]
+                                } else if mx != 0 {
+                                    self.delta_cell(idx - 1, 3, k / 4)
+                                } else {
+                                    Mv::default()
+                                };
+                                let b = if k >= 4 {
+                                    fine.delta[k - 4]
+                                } else if my != 0 {
+                                    self.delta_cell(idx - cols, k % 4, 3)
+                                } else {
+                                    Mv::default()
+                                };
+                                writer.vector(fine.delta[k], a, b);
+                            }
+                        }
+                    }
                 }
             } else {
                 w.ue(p.shape as u32);
@@ -980,7 +1055,9 @@ impl Picture {
             trial.load(&self.y, y, mx, my);
         }
         if let Some(p) = inter {
-            if b_prediction.is_none() {
+            if let Some(fine) = sub {
+                fine.luma(&mut trial.pred, &p.reference.y, mx, my);
+            } else if b_prediction.is_none() {
                 trial.complete(&self.y, y, mx, my, p);
             }
             let mut mask = 0;
@@ -1107,7 +1184,14 @@ impl Picture {
                 mx / 2,
                 my / 2,
                 &self.chroma,
-                inter.map(|p| (&p.reference.uv[0], p.mv, b_prediction.map(|b| b.chroma(0)))),
+                inter.map(|p| {
+                    (
+                        &p.reference.uv[0],
+                        p.mv,
+                        b_prediction.map(|b| b.chroma(0)),
+                        sub,
+                    )
+                }),
                 chroma_mode,
             ),
             self.uv[1].chroma_blocks(
@@ -1115,7 +1199,14 @@ impl Picture {
                 mx / 2,
                 my / 2,
                 &self.chroma,
-                inter.map(|p| (&p.reference.uv[1], p.mv, b_prediction.map(|b| b.chroma(1)))),
+                inter.map(|p| {
+                    (
+                        &p.reference.uv[1],
+                        p.mv,
+                        b_prediction.map(|b| b.chroma(1)),
+                        sub,
+                    )
+                }),
                 chroma_mode,
             ),
         ];
@@ -1131,6 +1222,7 @@ impl Picture {
         }
         if pattern == 0
             && b_prediction.is_none()
+            && sub.is_none()
             && inter.is_some_and(|p| p.index != motion::Reference::Older && p.mv == [p.skip; 4])
         {
             self.y.clear_counts(mx, my, 16);
@@ -1148,7 +1240,7 @@ impl Picture {
             } else {
                 c.writer(w).pattern(neighbours, pattern);
             }
-            if self.high && !intra && pattern & 15 != 0 {
+            if self.high && !intra && sub.is_none() && pattern & 15 != 0 {
                 self.meta[idx].large = large;
                 c.writer(w).transform_size(neighbours, large);
             }

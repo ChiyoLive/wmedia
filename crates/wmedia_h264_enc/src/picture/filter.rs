@@ -46,8 +46,8 @@ impl Picture {
                             (Some(p), Some(q)) => {
                                 let prev_x = (dx + 16 - usize::from(vertical)) % 16;
                                 let prev_y = (dy + 16 - usize::from(!vertical)) % 16;
-                                let left = p[prev_y / 8 * 2 + prev_x / 8];
-                                let right = q[dy / 8 * 2 + dx / 8];
+                                let left = self.cell(prev, prev_x / 4, prev_y / 4, p);
+                                let right = self.cell(idx, dx / 4, dy / 4, q);
                                 u8::from(
                                     self.meta[prev].older != self.meta[idx].older
                                         || left.0.abs_diff(right.0) >= 4

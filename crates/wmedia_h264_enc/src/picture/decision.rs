@@ -6,7 +6,7 @@ use super::{
 use wmedia_core::Plane;
 use wmedia_dsp::h264::{Block, Luma16, satd};
 
-fn bits(mv: Mv) -> u32 {
+pub(super) fn bits(mv: Mv) -> u32 {
     [mv.0, mv.1]
         .into_iter()
         .map(|v| 1 + 2 * (2 * v.unsigned_abs() + 1).ilog2())
@@ -39,23 +39,23 @@ impl Picture {
     ) -> Mv {
         let cols = self.y.stride / 16;
         let (x, y) = (
-            (idx % cols * 2 + part % 2) as isize,
-            (idx / cols * 2 + part / 2) as isize,
+            (idx % cols * 4 + part % 2 * 2) as isize,
+            (idx / cols * 4 + part / 2 * 2) as isize,
         );
         let width = if matches!(shape, Shape::Whole | Shape::Horizontal) {
-            2
+            4
         } else {
-            1
+            2
         };
         let at = |x: isize, y: isize| -> Option<Option<(Mv, bool)>> {
-            if x < 0 || y < 0 || x >= 2 * cols as isize {
+            if x < 0 || y < 0 || x >= 4 * cols as isize {
                 return None;
             }
             let (x, y) = (x as usize, y as usize);
-            let n = y / 2 * cols + x / 2;
-            let k = y % 2 * 2 + x % 2;
+            let n = y / 4 * cols + x / 4;
+            let k = y % 4 / 2 * 2 + x % 4 / 2;
             if n < idx {
-                Some(self.motion[n].map(|v| (v[k], self.meta[n].older)))
+                Some(self.motion[n].map(|v| (self.cell(n, x % 4, y % 4, v), self.meta[n].older)))
             } else if n == idx && k < part {
                 Some(Some((done[k], older)))
             } else {

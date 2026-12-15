@@ -576,6 +576,7 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         if rdo && limit > 0 {
             let mut tuning = enc.tuning();
             tuning.b_prediction.partition_cost = Some(3);
+            tuning.motion.subpartition_cost = Some(1);
             enc.set_tuning(tuning).unwrap();
         }
         if references == Two && limit > 0 {

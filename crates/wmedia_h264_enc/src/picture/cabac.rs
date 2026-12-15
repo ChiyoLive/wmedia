@@ -350,6 +350,7 @@ impl Writer<'_> {
         shape: Shape,
         mvd: [Mv; 4],
         reference: Reference,
+        sub: Option<&super::sub::Fine>,
     ) {
         self.bin(14, false);
         let split = matches!(shape, Shape::Horizontal | Shape::Vertical);
@@ -360,8 +361,15 @@ impl Writer<'_> {
             self.bin(16, shape == Shape::Quads);
         }
         if shape == Shape::Quads {
-            for _ in 0..4 {
-                self.bin(21, true);
+            use super::sub::Part;
+            for part in sub.map_or([Part::Square; 4], |s| s.parts) {
+                self.bin(21, part == Part::Square);
+                if part != Part::Square {
+                    self.bin(22, part != Part::Rows);
+                    if part != Part::Rows {
+                        self.bin(23, part == Part::Columns);
+                    }
+                }
             }
         }
         // Unary ref_idx_l0 precedes all motion differences. Index one
@@ -378,6 +386,9 @@ impl Writer<'_> {
                 }
             }
         }
+        if sub.is_some() {
+            return;
+        }
         let [a, b] = neighbours.map(|n| n.unwrap_or_default().mvd);
         for &i in shape.starts() {
             let left = if i & 1 == 0 { a[i + 1] } else { mvd[i - 1] };
@@ -386,7 +397,7 @@ impl Writer<'_> {
         }
     }
 
-    fn vector(&mut self, mvd: Mv, left: Mv, top: Mv) {
+    pub(super) fn vector(&mut self, mvd: Mv, left: Mv, top: Mv) {
         for (base, value, sum) in [
             (40, mvd.0, left.0.abs() + top.0.abs()),
             (47, mvd.1, left.1.abs() + top.1.abs()),

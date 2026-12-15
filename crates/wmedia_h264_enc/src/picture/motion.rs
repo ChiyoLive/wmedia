@@ -263,7 +263,14 @@ impl Picture {
         let cols = self.y.stride / 16;
         let left = !index.is_multiple_of(cols);
         let top = index >= cols;
-        let at = |i: usize, part: usize| self.motion[i].map(|m| (m[part], self.meta[i].older));
+        let at = |i: usize, part: usize| {
+            self.motion[i].map(|m| {
+                (
+                    self.cell(i, part % 2 * 3, part / 2 * 3, m),
+                    self.meta[i].older,
+                )
+            })
+        };
         let a = left.then(|| at(index - 1, 1)).flatten();
         let b = top.then(|| at(index - cols, 2)).flatten();
         let c = if !top {

@@ -7,6 +7,7 @@ use wmedia_core::Plane;
 pub(super) enum Basis {
     Auto,
     Small,
+    Sub,
     Large,
     Intra16,
 }
