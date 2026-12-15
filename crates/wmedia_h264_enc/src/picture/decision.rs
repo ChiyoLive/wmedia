@@ -65,6 +65,7 @@ impl Picture {
         idx: usize,
         mut p: Prediction<'a>,
         qp: u8,
+        trial: &mut super::LumaTrial,
     ) -> Option<Prediction<'a>> {
         if p.exact_luma || p.simple {
             return Some(p);
@@ -72,19 +73,26 @@ impl Picture {
         let cols = self.y.stride / 16;
         let (x, y) = (idx % cols * 16, idx / cols * 16);
         let price = lambda(qp).max(1);
-        let src = LUMA.map(|(dx, dy)| self.y.load(plane, x + dx, y + dy));
+        trial.mv = Some(p.mv[0]);
+        for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
+            trial.src[i] = self.y.load(plane, x + dx, y + dy);
+        }
+        let src = &trial.src;
         let reference = &p.reference.y;
-        let score = |v: Mv| {
+        let score = |v: Mv, mut save: Option<&mut [Block; 16]>| {
             let mut costs = [0u32; 4];
             for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
                 let pred = reference.predict(x + dx, y + dy, v, false);
+                if let Some(blocks) = &mut save {
+                    blocks[i] = pred;
+                }
                 costs[i / 4] += satd(std::array::from_fn(|k| src[i][k] - pred[k]));
             }
             costs
         };
         let mut candidates = [(Mv::default(), [0; 4]); 7];
         let mut count = 1;
-        candidates[0] = (p.mv[0], score(p.mv[0]));
+        candidates[0] = (p.mv[0], score(p.mv[0], Some(&mut trial.pred)));
         let distortion = candidates[0].1.iter().sum::<u32>();
         if distortion == 0 && p.mv[0] == p.skip {
             return Some(p);
@@ -96,7 +104,7 @@ impl Picture {
         };
         let mut add = |v| {
             if valid(v) && !candidates[..count].iter().any(|(m, _)| *m == v) {
-                candidates[count] = (v, score(v));
+                candidates[count] = (v, score(v, None));
                 count += 1;
             }
         };
@@ -166,7 +174,7 @@ impl Picture {
         }
         // Evaluate intra against the original inner edges before committing
         // pixels. Actual Intra4x4 prediction uses reconstructed neighbours.
-        if best > price * 160 && self.y.intra_cost(&src, [x, y], price, best) * 5 < best * 4 {
+        if best > price * 160 && self.y.intra_cost(src, [x, y], price, best) * 5 < best * 4 {
             None
         } else {
             Some(p)
@@ -336,6 +344,7 @@ mod tests {
                     4,
                     p,
                     24,
+                    &mut Default::default(),
                 )
                 .unwrap();
             assert_eq!(result.shape, shape);

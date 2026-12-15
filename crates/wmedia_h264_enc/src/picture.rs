@@ -48,7 +48,16 @@ struct Meta {
     directional: bool,
 }
 
+// One per slice. Reuse only inside the macroblock that filled it.
+#[derive(Default)]
+struct LumaTrial {
+    src: [Block; 16],
+    pred: [Block; 16],
+    mv: Option<Mv>,
+}
+
 struct Plan<'a> {
+    trial: &'a LumaTrial,
     p_slice: bool,
     inter: Option<Prediction<'a>>,
     neighbours: [Option<Meta>; 2],
@@ -438,6 +447,7 @@ impl Picture {
         let mut previous_delta = false;
         let mut quantizer = qp;
         let mut run = 0u32;
+        let mut trial = LumaTrial::default();
         let cols = self.y.stride / 16;
         for idx in 0..self.motion.len() {
             if limit != usize::MAX && idx.is_multiple_of(cols) && w.rbsp_len() > limit {
@@ -485,8 +495,9 @@ impl Picture {
             }
             let delta = qp as i8 - previous_qp as i8;
             let pred = reference.map(|r| self.search(r, y, [mx, my], idx, tools.subpixel, qp));
+            trial.mv = None;
             let pred = if tools.mode_decision {
-                pred.and_then(|p| self.decide(y, idx, p, qp))
+                pred.and_then(|p| self.decide(y, idx, p, qp, &mut trial))
             } else {
                 pred
             };
@@ -518,6 +529,7 @@ impl Picture {
                         [y, u, v],
                         idx,
                         Plan {
+                            trial: &trial,
                             delta,
                             previous_delta,
                             p_slice: reference.is_some(),
@@ -636,6 +648,7 @@ impl Picture {
         [y, u, v]: [Plane<'_>; 3],
         idx: usize,
         Plan {
+            trial,
             p_slice,
             inter,
             neighbours,
@@ -674,8 +687,13 @@ impl Picture {
         let mut pattern = 0u8;
         for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
             let (x, y0) = (mx + dx, my + dy);
-            let src = self.y.load(y, x, y0);
+            let src = if trial.mv.is_some() {
+                trial.src[i]
+            } else {
+                self.y.load(y, x, y0)
+            };
             let pred = match inter {
+                Some(p) if Some(p.mv[i / 4]) == trial.mv => trial.pred[i],
                 Some(p) => p.reference.y.predict(x, y0, p.mv[i / 4], false),
                 None => {
                     let (block, mode) = self.y.luma_prediction(
