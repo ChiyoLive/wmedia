@@ -78,3 +78,7 @@ See [real footage, rate convergence and allocations](p21_review.md) for the clos
 ## P2.2 coding tools
 
 See the [cumulative tool comparison](p22_review.md) for fixed-QP probes, full-tool curves and continuous CBR validation.
+
+## P2.3 profiling and DSP dispatch
+
+See [stack samples, byte comparisons and scalar kernel timings](p23_review.md) for the motion kernel boundaries and SIMD priorities.

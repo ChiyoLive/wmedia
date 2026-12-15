@@ -10,6 +10,8 @@ P1 provides a [pure Rust H.264 live encoder](crates/wmedia_h264_enc/README.md), 
 
 P2.2 adds optional Main profile CABAC, quarter-pel motion estimation, macroblock mode decisions and variance AQ. CAVLC remains the default. [Real footage measurements](crates/wmedia_bench/results/p22_review.md) show improved compression. The scalar encoder still falls short of the 1080p60 live target.
 
+P2.3 moves fractional motion search costs and prediction into [DSP kernels](crates/wmedia_dsp/README.md) based on [camera, game and screen profiles](crates/wmedia_bench/results/p23_review.md). Dispatch currently selects scalar code. SIMD validation follows in P2.4.
+
 ```sh
 cargo build --workspace --locked
 cargo test --workspace --all-features --release --locked

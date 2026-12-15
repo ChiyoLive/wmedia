@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh.md)
 
-> Status: design draft v1, P2.2.1–P2.2.4 complete, P2.3 profiling and DSP dispatch next
+> Status: design draft v1, P2.3 complete, P2.4 SIMD next
 > License: Apache-2.0
 > Naming convention: crate, module and file names always use underscores `_`, never hyphens `-`.
 
@@ -64,7 +64,7 @@ Rules:
 
 1. **Do not read or port x264 / FFmpeg source code** to implement codecs. Implementations are based on the ITU-T H.264 specification, published papers, and the BSD-licensed openh264.
 2. x264 and FFmpeg appear only in **benchmarks and tests**, invoked as external executables; never linked or distributed.
-3. Check the LICENSE file of every dependency before adding it, and enforce a license allowlist in `deny.toml` (cargo-deny).
+3. Check the LICENSE file of every dependency before adding it, and enforce a license allowlist in `deny.toml` (cargo-deny). Also audit the graph including tests and benchmarks with `deny-dev.toml`. Only this second check allows Unicode-3.0 for `unicode-ident =1.0.27`.
 4. **H.264 patents**: patent liability for a self-developed software encoder must be assessed specifically before the first public release (some patents have expired, some are still in force). This document is not legal advice.
 
 ## 3. Overall architecture
@@ -180,20 +180,13 @@ The first release uses `VeryFast` with `ZeroLatency` as its acceptance baseline.
 
 ### 5.1 DSP kernels and runtime dispatch (`wmedia_dsp`)
 
-The P0 implementation provides scalar integer transforms. Hot operations will live in `wmedia_dsp` with an initialization-time dispatch table such as the following.
+In the [P2.3 profiles](crates/wmedia_bench/results/p23_review.md), interpolation and sample reads accounted for 62–80% of encoder samples with all coding tools enabled. Each encoder session calls `wmedia_dsp::h264::DspFns::detect()` once. It currently returns `DspFns::scalar()`. P2.4 will prioritize fractional SAD and luma interpolation and measure end-to-end gains before enabling each architecture's implementations.
 
-```rust
-pub struct DspFns {
-    pub sad_16x16: fn(&[u8], usize, &[u8], usize) -> u32,
-    pub satd_8x8: fn(&[u8], usize, &[u8], usize) -> u32,
-    pub fdct_4x4: fn(&mut [i16; 16]),
-    // ...
-}
+- `Plane8` borrows a `wmedia_core::Plane` and validates dimensions, stride and the final row. Search scores only visible source pixels. Prediction uses the entire coded reference. The integer footprint must fit and outlying filter taps replicate edge pixels.
+- `luma_4x4` and `chroma_4x4` take absolute positions in quarter and eighth samples respectively. Dispatch once per fractional prediction block. Integer copies can be inlined.
+- `luma_sad` fuses interpolation and absolute differences over a candidate up to 16×16. It supports full and staggered sampling and returns the smaller of SAD and the early termination limit. Full integer SAD can be inlined. Other cases dispatch once per candidate. Motion vector costs and candidate ranking stay in the encoder.
 
-impl DspFns {
-    pub fn detect() -> &'static DspFns; // is_x86_feature_detected! / aarch64 / wasm at compile time
-}
-```
+Native tests compare both entry points to independent pixel formulas for all interpolation phases, edges, crops and random inputs. Criterion measures the kernels individually. Encoder changes still require the comparisons in §10.1.
 
 Kernels in the first release:
 
@@ -484,7 +477,7 @@ The P1 review covers correctness, architecture and known risks. Keep P1 as a bas
 | P2.2.2 | Half- and quarter-sample motion refinement | Test six-tap luma filtering, eighth-sample chroma interpolation, edge extension and deblocking strengths |
 | P2.2.3 | Mode decisions | Use rate-weighted SATD for 16×16, 16×8, 8×16 and 8×8 inter partitions versus Intra4×4. Estimate the cost of coding weak residuals |
 | P2.2.4 | Variance AQ | Adjust macroblock QP using visible luma variance. Verify delta signalling, deblocking and VBV retries. Track [real input rate, quality and cost](crates/wmedia_bench/results/p22_review.md) |
-| P2.3 | Profile, rank hotspots and design DSP dispatch | Use game, camera and screen text clips to identify hot paths and define scalar references and kernel boundaries |
+| P2.3 | Profile, rank hotspots and design DSP dispatch | [Profiles, microbenchmarks and byte comparisons](crates/wmedia_bench/results/p23_review.md) for candidate SAD and block prediction |
 | P2.4 | NEON, AVX2 and simd128 | Require bit equality with scalar kernels. Verify dispatch, fallback and end-to-end benefit |
 | P2.5 | Slice and frame parallelism, tuning and formal comparison with x264 | Match speed under §4.1. Also measure low latency, shared pools, scene cuts and forced IDR spikes during bitrate drops |
 

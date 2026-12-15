@@ -65,6 +65,10 @@ ffmpeg -v error -xerror -err_detect explode -i target/soak/stream.264 -fps_mode 
 
 `allocations` uses a development-only counting allocator on the current thread. The second pass measures input pool reuse, send, receive and two packet clones. It checks payload sharing and allocation-free input reuse, receive and subsequent cloning. The warm CQP run also checks for zero net growth and at most three allocation requests per frame on average. CBR decisions may change between passes. CI uses FFmpeg's synthetic `testsrc2` for the allocation checks.
 
+## Frame comparisons
+
+For each wmedia run, `latency_<qp>.csv` records the frame index, encode time in nanoseconds, packet size in bytes, PTS, DTS and IDR flag. The harness checks timestamps and random access against the configured GOP. For implementation changes, compare all fields except elapsed time along with the elementary stream and the reconstructed frames. See [P2.3 profiling and DSP dispatch](results/p23_review.md) for commands and measurements.
+
 ## Coding tool probes
 
 Use `--probe TOOLS QP` in place of `--inter` for a single wmedia measurement. The probe checks reconstruction with FFmpeg, logs the selected configuration and writes the same metrics without running x264 or fitting a curve. The cumulative settings are `baseline`, `cabac`, `subpel`, `modes` and `aq`.

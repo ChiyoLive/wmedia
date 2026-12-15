@@ -10,6 +10,8 @@ P1 已提供[纯 Rust H.264 直播编码器](crates/wmedia_h264_enc/README.md)�
 
 P2.2 增加可选的 Main Profile CABAC、四分之一像素运动估计、宏块模式决策和方差 AQ。默认仍为 CAVLC。[真实素材对照](crates/wmedia_bench/results/p22_review.md)显示压缩效率已有改善，当前标量路径尚未达到 1080p60 直播目标。
 
+P2.3 根据[摄像头、游戏和录屏素材的性能分析](crates/wmedia_bench/results/p23_review.md)，将分数像素搜索与预测移入 [DSP 内核](crates/wmedia_dsp/README.md)。当前使用标量实现，P2.4 将验证 SIMD 加速。
+
 ```sh
 cargo build --workspace --locked
 cargo test --workspace --all-features --release --locked
