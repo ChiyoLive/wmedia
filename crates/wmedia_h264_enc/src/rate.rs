@@ -62,6 +62,17 @@ impl Controller {
         Ok(rc)
     }
 
+    // A longer reference interval and signalling two motion lists both
+    // need headroom. At coarse QPs the adjacent P predictor costs less.
+    pub fn pair_allowed(&self) -> bool {
+        match self.mode {
+            RateControl::Abr { vbv_buffer, .. } | RateControl::Cbr { vbv_buffer, .. } => {
+                self.qp <= 32 && self.credit * 2 >= u64::from(vbv_buffer)
+            }
+            _ => true,
+        }
+    }
+
     pub fn fixed_qp(&self) -> bool {
         matches!(self.mode, RateControl::Cqp(_))
     }

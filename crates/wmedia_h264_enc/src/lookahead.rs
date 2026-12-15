@@ -137,7 +137,7 @@ impl Lookahead {
             let mut packet = encoder.encode(
                 &head.frame,
                 Slice::Bidirectional(encoder.next_reference),
-                3,
+                6,
                 encoder.position - 1,
             )?;
             packet.timing.dts = head.dts;
@@ -176,8 +176,11 @@ impl Lookahead {
         } else {
             0
         };
+        // B prediction needs motion on both sides. A quiet or duplicated
+        // neighbour is cheaper to represent by copying the adjacent anchor.
         // Never exchange pictures across an IDR, flash, cut or rate step.
         if encoder.reordered
+            && encoder.rate.pair_allowed()
             && !idr
             && !flash
             && remaining > 0
@@ -185,16 +188,17 @@ impl Lookahead {
             && let Some(next) = future
             && !next.force
             && next.rate.is_none()
+            && head.preview.distance(&next.preview) > 1
             && !head.preview.cut(&next.preview)
             && self
                 .previous
                 .as_ref()
-                .is_some_and(|old| !old.cut(&next.preview))
+                .is_some_and(|old| old.distance(&head.preview) > 1 && !old.cut(&next.preview))
         {
             let mut packet = encoder.encode(
                 &next.frame,
                 Slice::Predicted(encoder.next_reference),
-                -1,
+                0,
                 encoder.position + 1,
             )?;
             packet.timing.dts = head.dts;

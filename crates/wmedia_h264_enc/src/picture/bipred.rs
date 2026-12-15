@@ -44,6 +44,12 @@ impl Picture {
                 })
             })
             .collect();
+        if job.prepare {
+            self.local_hints.fill(None);
+            for (slot, hint) in self.hints.iter_mut().zip(&hints) {
+                *slot = hint[0];
+            }
+        }
         let mut prior = job.qp;
         let mut changed = false;
         let mut quant = None;
@@ -88,7 +94,7 @@ impl Picture {
             let direct =
                 [0, 1].map(|i| (active[i] || !active.contains(&true)).then_some(predictor[i]));
             trial.load(&self.y, planes[0], x, y);
-            let selected = trial.choose(
+            let (mut selected, cost) = trial.choose(
                 [past, future],
                 [x, y],
                 idx,
@@ -96,6 +102,24 @@ impl Picture {
                 hints[x / super::motion::STRIP],
                 price,
             );
+            // A strip cannot describe a turning object. When the average
+            // residual exceeds four luma levels, search list 0 and use the
+            // anchor displacement to infer a corresponding list 1 candidate.
+            if cost > 4 * 256 {
+                let mv = self
+                    .search(past, planes[0], [x, y], idx, job.tools.subpixel, qp)
+                    .mv[0];
+                let other = colocated.map_or(predictor[1], |v| mv.minus(v[0]));
+                let saved = trial.pred;
+                let (candidate, revised) =
+                    trial.choose([past, future], [x, y], idx, predictor, [mv, other], price);
+                if revised < cost {
+                    selected = candidate;
+                } else {
+                    trial.pred = saved;
+                }
+            }
+            self.motion[idx] = selected[0].map(|v| [v; 4]);
             let can_skip = selected == direct && (stable || predictor == [Mv::default(); 2]);
             row[col] = selected;
             let delta = [0, 1].map(|i| selected[i].map(|v| v.minus(predictor[i])));
@@ -177,7 +201,7 @@ impl LumaTrial {
         predictor: [Mv; 2],
         hint: [Mv; 2],
         price: u32,
-    ) -> Motion {
+    ) -> (Motion, u32) {
         let mut pred = [[[0u8; 16]; 16]; 2];
         let mut vectors = [Mv::default(); 2];
         let mut best = [u32::MAX; 2];
@@ -232,13 +256,14 @@ impl LumaTrial {
             }
         }
         let uni = usize::from(best[1] < best[0]);
-        if sad(&self.src, &self.pred) + rate[0] + rate[1] <= best[uni] {
-            vectors.map(Some)
+        let bi = sad(&self.src, &self.pred) + rate[0] + rate[1];
+        if bi <= best[uni] {
+            (vectors.map(Some), bi)
         } else {
             self.pred = pred[uni];
             let mut choice = [None; 2];
             choice[uni] = Some(vectors[uni]);
-            choice
+            (choice, best[uni])
         }
     }
 }

@@ -210,7 +210,7 @@ fn reordered_controls_and_irregular_decode_clock() {
         if n == 9 {
             enc.set_bitrate(420000).unwrap();
         }
-        enc.send(input(&mut pool, n, 100)).unwrap();
+        enc.send(input(&mut pool, n, 100 + 3 * n as u8)).unwrap();
         assert!(enc.send(input(&mut pool, n, 100)).is_err());
     }
     assert!(enc.set_b_frames(false).is_err());
