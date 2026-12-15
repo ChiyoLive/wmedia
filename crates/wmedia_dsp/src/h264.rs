@@ -119,6 +119,7 @@ fn fractional_ramp_and_clipping() {
 
 /// Filter a single progressive edge line [p3, p2, p1, p0, q0, q1, q2, q3].
 /// Zero slice offsets. QP outside 16..=51 or strength outside 1..=4 is a no-op.
+#[inline]
 pub fn deblock(line: &mut [u8; 8], qp: u8, strength: u8, chroma: bool) {
     // H.264 §8.7, Tables 8-14/15, indexed from the first nonzero alpha.
     const LIMITS: [[i32; 36]; 5] = [

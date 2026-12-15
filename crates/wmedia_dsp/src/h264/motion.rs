@@ -71,6 +71,7 @@ pub struct DspFns {
     predict_mb: fn(Window<'_>, &mut Luma16),
     levels: fn(&Luma16, &Luma16, Quant4, &mut [Block; 16]) -> u16,
     cost_mb: fn(&Luma16, &Luma16) -> [u32; 4],
+    integer16: fn(Plane8<'_>, Window<'_>, u32) -> u32,
     fractional_sad: fn(Plane8<'_>, Window<'_>, Sampling, u32) -> u32,
 }
 
@@ -80,6 +81,7 @@ static SCALAR: DspFns = DspFns {
     predict_mb,
     cost_mb,
     levels,
+    integer16: |src, r, limit| integer_sad(src, r, 16, limit),
     fractional_sad,
 };
 
@@ -144,7 +146,7 @@ impl DspFns {
         // early-out loop inline instead of dispatching a few rows at a time.
         if sampling == Sampling::Full && window.integer() {
             if source.width == 16 {
-                return Some(integer_sad(source, window, 16, limit));
+                return Some((self.integer16)(source, window, limit));
             }
             return Some(integer_sad(source, window, source.width, limit));
         }

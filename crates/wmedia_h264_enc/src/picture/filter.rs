@@ -25,6 +25,13 @@ impl Picture {
                         continue;
                     }
                     let prev = if edge == 0 { idx - across } else { idx };
+                    if edge == 0
+                        && self.meta[prev].skip
+                        && self.meta[idx].skip
+                        && self.motion[prev] == self.motion[idx]
+                    {
+                        continue;
+                    }
                     let luma = (q(prev) + q(idx)).div_ceil(2);
                     let chroma = (Quant::chroma_qp(q(prev)) + Quant::chroma_qp(q(idx))).div_ceil(2);
                     for offset in (0..16).step_by(4) {
@@ -83,10 +90,22 @@ impl Component {
         };
         for j in 0..if chroma { 2 } else { 4 } {
             let start = y * self.stride + x + j * along - 4 * step;
-            let mut line = std::array::from_fn(|i| self.pixels[start + i * step]);
-            deblock(&mut line, qp, bs, chroma);
-            for (i, v) in line.into_iter().enumerate().take(7).skip(1) {
-                self.pixels[start + i * step] = v;
+            if vertical {
+                let line = self.pixels[start..].first_chunk_mut::<8>().unwrap();
+                deblock(line, qp, bs, chroma);
+            } else {
+                let mut line = std::array::from_fn(|i| self.pixels[start + i * step]);
+                deblock(&mut line, qp, bs, chroma);
+                let margin = if chroma {
+                    3
+                } else if bs == 4 {
+                    1
+                } else {
+                    2
+                };
+                for (i, v) in line.into_iter().enumerate().take(8 - margin).skip(margin) {
+                    self.pixels[start + i * step] = v;
+                }
             }
         }
     }

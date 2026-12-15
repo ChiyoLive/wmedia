@@ -431,6 +431,8 @@ impl Picture {
         };
         let mut best = integer;
         let mut score = cost(best, true, u32::MAX);
+        // The predictor is already tested in the half-pel pass. Neither it
+        // nor the integer seed can beat a later, lower shortlist score.
         for step in [2, 1] {
             let Mv(a, b) = best;
             for candidate in [
@@ -443,7 +445,10 @@ impl Picture {
                 if score == 0 {
                     break;
                 }
-                if candidate == best {
+                if candidate == best
+                    || candidate == integer
+                    || (step == 1 && candidate == predictor)
+                {
                     continue;
                 }
                 let sad = cost(candidate, true, score);

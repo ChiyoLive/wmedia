@@ -79,6 +79,30 @@ impl Component {
                 }
                 self.pixels[(y + j) * self.stride + x..][..N].copy_from_slice(b);
             }
+        } else if N == 16 {
+            let mut pred = [[0; 16]; 16];
+            let pos = [
+                (x as i32 * 4 + mv.0) as usize,
+                (y as i32 * 4 + mv.1) as usize,
+            ];
+            reference
+                .dsp
+                .luma_16x16(reference.coded(), pos, &mut pred)
+                .expect("validated skip");
+            for (j, line) in pred.iter().enumerate() {
+                let start = (y + j) * src.stride + x;
+                let row = &src.data[start..][..16];
+                error += row
+                    .iter()
+                    .zip(line)
+                    .map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2))
+                    .sum::<u32>();
+                if error > limit {
+                    return false;
+                }
+                let start = (y + j) * self.stride + x;
+                self.pixels[start..start + 16].copy_from_slice(line);
+            }
         } else {
             for j in (y..y + N).step_by(4) {
                 for i in (x..x + N).step_by(4) {

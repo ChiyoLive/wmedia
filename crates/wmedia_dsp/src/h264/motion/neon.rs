@@ -9,6 +9,7 @@ pub(super) static TABLE: DspFns = DspFns {
     predict_mb,
     cost_mb,
     levels,
+    integer16,
     fractional_sad: sad,
 };
 
@@ -370,4 +371,32 @@ fn quant_mb(a: &super::Luma16, b: &super::Luma16, q: super::Quant4, out: &mut [B
         }
     }
     mask
+}
+
+fn integer16(src: Plane8<'_>, r: Window<'_>, limit: u32) -> u32 {
+    if !std::arch::is_aarch64_feature_detected!("neon") {
+        return super::integer_sad(src, r, 16, limit);
+    }
+    // SAFETY: dispatch checked NEON, both windows have 16 readable pixels
+    // for every row up to src.height, including an unpadded final row.
+    unsafe { integer_rows(src, r, limit) }
+}
+
+#[target_feature(enable = "neon")]
+fn integer_rows(src: Plane8<'_>, r: Window<'_>, limit: u32) -> u32 {
+    let mut sums = vdupq_n_u16(0);
+    for y in 0..src.height {
+        // SAFETY: slice checks cover the full 16-byte load on each side.
+        let (a, b) = unsafe {
+            (
+                vld1q_u8(src.data[y * src.stride..][..16].as_ptr()),
+                vld1q_u8(r.plane.data[r.offset(0, y)..][..16].as_ptr()),
+            )
+        };
+        sums = vpadalq_u8(sums, vabdq_u8(a, b));
+        if y % 4 == 3 && vaddlvq_u16(sums) >= limit {
+            return limit;
+        }
+    }
+    vaddlvq_u16(sums).min(limit)
 }
