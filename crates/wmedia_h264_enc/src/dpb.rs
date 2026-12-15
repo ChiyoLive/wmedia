@@ -1,0 +1,166 @@
+//! Session-wide picture identities. Pixel storage is sharded by slice.
+//! Only completed, budget-approved reference pictures advance the slots.
+use super::{EncodingMode, Error, H264Encoder, Slice};
+
+/// Maximum short-term P search depth. Independent of the disposable B limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PReferences {
+    /// Two for reordered Recording RDO, one elsewhere.
+    #[default]
+    Auto,
+    /// Restrict P prediction to the last anchor.
+    One,
+    /// Advertise two slots, even without B pictures. RDO may search both.
+    Two,
+}
+
+// Display position within the current GOP. Never use the wrapping bitstream
+// POC or frame_num to index pixel storage or identify a lookahead entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct PictureId(pub u32);
+
+#[derive(Default)]
+pub(super) struct Dpb {
+    recent: Option<PictureId>,
+    older: Option<PictureId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum References {
+    Intra,
+    Recent,
+    Both,
+    Bidirectional([usize; 2]),
+}
+
+impl Dpb {
+    pub fn references(
+        &self,
+        kind: Slice,
+        current: PictureId,
+        dual: bool,
+    ) -> Result<References, Error> {
+        if matches!(kind, Slice::Idr(_)) {
+            return Ok(References::Intra);
+        }
+        let recent = self.recent.ok_or(Error::Range)?;
+        if matches!(kind, Slice::Bidirectional(_)) {
+            let older = self.older.ok_or(Error::Range)?;
+            if !(older < current && current < recent) {
+                return Err(Error::Range);
+            }
+            return Ok(References::Bidirectional([
+                (current.0 - older.0) as usize,
+                (recent.0 - current.0) as usize,
+            ]));
+        }
+        if current <= recent {
+            return Err(Error::Range);
+        }
+        Ok(
+            if dual && self.older.is_some() && matches!(kind, Slice::Predicted(_)) {
+                References::Both
+            } else {
+                References::Recent
+            },
+        )
+    }
+
+    pub fn commit(&mut self, id: PictureId, keep_previous: bool) {
+        self.older = if keep_previous { self.recent } else { None };
+        self.recent = Some(id);
+    }
+    pub fn retire_older(&mut self) {
+        self.older = None
+    }
+}
+
+impl H264Encoder {
+    /// P prediction policy retained across resets and mode changes.
+    pub fn p_references(&self) -> PReferences {
+        self.p_references
+    }
+
+    /// Select P search depth on a fresh or reset High session. Obtain the
+    /// stream snapshot after configuration. Two reserves decoder capacity
+    /// independently of RDO. No change to input timestamps or queue depth.
+    pub fn set_p_references(&mut self, policy: PReferences) -> Result<(), Error> {
+        if self.finished || self.in_flight() != 0 || self.last_qp.is_some() || !self.bands[0].high()
+        {
+            return Err(Error::Range);
+        }
+        if !self.reordered
+            && (self.p_references == PReferences::Two) != (policy == PReferences::Two)
+        {
+            self.publish_layout(false, policy)?;
+        }
+        self.p_references = policy;
+        Ok(())
+    }
+
+    pub(super) fn dual_search(&self) -> bool {
+        match self.p_references {
+            PReferences::Auto => self.reordered && self.rdo == Some(EncodingMode::Recording),
+            PReferences::One => false,
+            PReferences::Two => self.rdo.is_some(),
+        }
+    }
+
+    pub(super) fn publish_layout(
+        &mut self,
+        reordered: bool,
+        policy: PReferences,
+    ) -> Result<(), Error> {
+        let constructor = if reordered {
+            super::ParameterSets::high_reordered
+        } else if policy == PReferences::Two {
+            super::ParameterSets::high_dual
+        } else {
+            super::ParameterSets::high
+        };
+        let sets = constructor(self.stream.media, self.period)?;
+        self.stream = super::StreamDesc::for_codec::<super::H264>(&sets, self.stream.time_base);
+        self.reordered = reordered;
+        self.dpb = Dpb::default();
+        for band in &mut self.bands {
+            band.clear_reorder()
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn planned_references_survive_wrap_retries_and_disposable_pictures() {
+    let mut dpb = Dpb::default();
+    dpb.commit(PictureId(126), false);
+    assert_eq!(
+        dpb.references(Slice::Predicted(0), PictureId(130), true),
+        Ok(References::Recent)
+    );
+    dpb.commit(PictureId(130), true);
+    for _ in 0..2 {
+        assert_eq!(
+            dpb.references(Slice::Bidirectional(1), PictureId(127), false),
+            Ok(References::Bidirectional([1, 3]))
+        );
+        assert_eq!(
+            dpb.references(Slice::Disposable(1), PictureId(131), true),
+            Ok(References::Recent)
+        );
+        assert_eq!(
+            dpb.references(Slice::Predicted(1), PictureId(132), true),
+            Ok(References::Both)
+        );
+    }
+    dpb.retire_older();
+    assert!(
+        dpb.references(Slice::Bidirectional(1), PictureId(127), true)
+            .is_err()
+    );
+    dpb.commit(PictureId(0), false);
+    assert_eq!(
+        dpb.references(Slice::Predicted(1), PictureId(1), true),
+        Ok(References::Recent)
+    );
+}

@@ -54,35 +54,48 @@ impl Codec for H264 {
     }
 }
 
+enum Layout {
+    Single,
+    Dual,
+    Reordered,
+}
+
 impl ParameterSets {
     /// A single-slice progressive sequence at level 4.2. The nominal frame
     /// interval is independent of the application's packet time base.
     pub fn baseline(size: Video, interval: TimeBase) -> Result<Self, Error> {
-        Self::progressive(size, interval, 66, false)
+        Self::progressive(size, interval, 66, Layout::Single)
     }
 
     /// Main profile with CABAC and one progressive reference.
     pub fn main(size: Video, interval: TimeBase) -> Result<Self, Error> {
-        Self::progressive(size, interval, 77, false)
+        Self::progressive(size, interval, 77, Layout::Single)
     }
 
     /// High profile, 8-bit 4:2:0, CABAC, flat scaling and optional 8×8 transforms.
     pub fn high(size: Video, interval: TimeBase) -> Result<Self, Error> {
-        Self::progressive(size, interval, 100, false)
+        Self::progressive(size, interval, 100, Layout::Single)
     }
 
     /// High profile with two short-term references, explicit eight-bit POC
     /// and one frame of display reordering. Use [reordered_header].
     pub fn high_reordered(size: Video, interval: TimeBase) -> Result<Self, Error> {
-        Self::progressive(size, interval, 100, true)
+        Self::progressive(size, interval, 100, Layout::Reordered)
+    }
+
+    /// High profile with two short-term references, no B pictures and
+    /// display order inferred from frame_num. No DTS shift is required.
+    pub fn high_dual(size: Video, interval: TimeBase) -> Result<Self, Error> {
+        Self::progressive(size, interval, 100, Layout::Dual)
     }
 
     fn progressive(
         size: Video,
         interval: TimeBase,
         profile: u32,
-        reorder: bool,
+        layout: Layout,
     ) -> Result<Self, Error> {
+        let reorder = matches!(layout, Layout::Reordered);
         let cabac = profile != 66;
         let (width, height) = (size.width.get(), size.height.get());
         let (cols, rows) = (width.div_ceil(16), height.div_ceil(16));
@@ -123,7 +136,7 @@ impl ParameterSets {
             s.ue(2);
         } else {
             s.ue(2); // POC derived from frame_num
-            s.ue(1); // one reference
+            s.ue(if matches!(layout, Layout::Dual) { 2 } else { 1 });
         }
         s.flag(false); // no frame_num gaps
         s.ue(cols - 1);
@@ -144,10 +157,11 @@ impl ParameterSets {
         s.bits(scale, 32)?;
         s.flag(false); // permit capture gaps
         s.bits(0, 3)?; // no HRD or pic_struct
-        s.flag(reorder);
-        if reorder {
+        let restricted = !matches!(layout, Layout::Single);
+        s.flag(restricted);
+        if restricted {
             s.flag(true); // motion_vectors_over_pic_boundaries_flag
-            for n in [2, 1, 16, 16, 1, 2] {
+            for n in [2, 1, 16, 16, u32::from(reorder), 2] {
                 s.ue(n);
             }
         }
@@ -214,7 +228,7 @@ pub fn progressive_header(
     filter: bool,
     cabac: bool,
 ) -> Result<(), Error> {
-    write_header(w, slice, qp, u32::from(!filter), cabac, 0, None)
+    write_header(w, slice, qp, u32::from(!filter), cabac, 0, Order::Inferred)
 }
 
 /// Start a row-aligned slice with filtering confined to the slice.
@@ -229,7 +243,7 @@ pub fn independent_header(
     if first_mb >= 8704 {
         return Err(Error::Range);
     }
-    write_header(w, slice, qp, 2, cabac, first_mb, None)
+    write_header(w, slice, qp, 2, cabac, first_mb, Order::Inferred)
 }
 
 /// Write a High slice with explicit display order. The picture order count
@@ -253,10 +267,11 @@ pub fn reordered_header(
     } else {
         0
     };
-    write_header(w, slice, qp, deblock, true, first_mb, Some((poc, false)))
+    write_header(w, slice, qp, deblock, true, first_mb, Order::Explicit(poc))
 }
 
-/// High-profile reordered P slice with two active short-term list 0 entries.
+/// High-profile P slice with two active short-term list 0 entries.
+/// Supply an explicit POC for reordered streams and None for [ParameterSets::high_dual].
 /// Requires both anchors to be available and ref_idx_l0 for each inter partition.
 pub fn two_reference_p_header(
     w: &mut BitWriter,
@@ -264,7 +279,7 @@ pub fn two_reference_p_header(
     qp: u8,
     first_mb: u32,
     split: bool,
-    poc: u8,
+    poc: impl Into<Option<u8>>,
 ) -> Result<(), Error> {
     if first_mb >= 8704 || (!split && first_mb != 0) {
         return Err(Error::Range);
@@ -276,8 +291,14 @@ pub fn two_reference_p_header(
         if split { 2 } else { 0 },
         true,
         first_mb,
-        Some((poc, true)),
+        Order::Dual(poc.into()),
     )
+}
+
+enum Order {
+    Inferred,
+    Explicit(u8),
+    Dual(Option<u8>),
 }
 
 fn write_header(
@@ -287,8 +308,13 @@ fn write_header(
     deblock_idc: u32,
     cabac: bool,
     first_mb: u32,
-    poc: Option<(u8, bool)>,
+    order: Order,
 ) -> Result<(), Error> {
+    let (poc, two) = match order {
+        Order::Inferred => (None, false),
+        Order::Explicit(n) => (Some(n), false),
+        Order::Dual(n) => (n, true),
+    };
     let b = matches!(slice, Slice::Bidirectional(_));
     if b && poc.is_none()
         || qp > 51
@@ -317,13 +343,12 @@ fn write_header(
         }
         Slice::Predicted(num) | Slice::Disposable(num) | Slice::Bidirectional(num) => {
             w.bits(num.into(), 4)?;
-            if let Some((n, _)) = poc {
+            if let Some(n) = poc {
                 w.bits(n.into(), 8)?;
             }
             if b {
                 w.flag(true);
             } // direct_spatial_mv_pred_flag
-            let two = poc.is_some_and(|(_, two)| two);
             w.flag(two);
             if two {
                 w.ue(1); // num_ref_idx_l0_active_minus1

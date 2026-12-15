@@ -1,6 +1,9 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+mod dpb;
+pub use dpb::PReferences;
+use dpb::{PictureId, References};
 mod lookahead;
 pub use lookahead::EncodingMode;
 mod picture;
@@ -60,6 +63,8 @@ pub struct H264Encoder {
     rate: rate::Controller,
     filter: bool,
     period: TimeBase,
+    dpb: dpb::Dpb,
+    p_references: PReferences,
     reordered: bool,
     interval: u32,
     position: u32,
@@ -79,7 +84,7 @@ enum Analysis<'a> {
         temporal: Option<&'a [i8]>,
         stationary: bool,
     },
-    Bidirectional([usize; 2]),
+    Bidirectional,
 }
 
 impl H264Encoder {
@@ -210,6 +215,8 @@ impl H264Encoder {
             joined: OnceLock::new(),
             filter: true,
             period: interval,
+            dpb: Default::default(),
+            p_references: PReferences::Auto,
             reordered: false,
             interval: keyframe_interval,
             position: 0,
@@ -311,12 +318,15 @@ impl H264Encoder {
             Slice::Disposable(_) | Slice::Bidirectional(_) => 0x01,
         };
         let frame = input.view();
-        let (temporal, stationary, distances) = match analysis {
+        let picture = PictureId(display);
+        let dual = self.dual_search();
+        let references = self.dpb.references(kind, picture, dual)?;
+        let (temporal, stationary) = match analysis {
             Analysis::Anchor {
                 temporal,
                 stationary,
-            } => (temporal, stationary, None),
-            Analysis::Bidirectional(distances) => (None, false, Some(distances)),
+            } => (temporal, stationary),
+            Analysis::Bidirectional => (None, false),
         };
         let search = self.effective_motion_tuning();
         let nominal = self.rate.start(&frame, idr);
@@ -342,7 +352,7 @@ impl H264Encoder {
                 slices::Job {
                     frame: &frame,
                     temporal,
-                    distances,
+                    references,
                     kind,
                     poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
                     tools: self.tools,
@@ -390,19 +400,22 @@ impl H264Encoder {
             qp = (qp + step).min(51);
         }
         self.joined.take();
-        if matches!(kind, Slice::Bidirectional(_)) {
+        if let References::Bidirectional([_, remaining]) = references {
+            let keep = remaining > 1 || dual;
             for band in &mut self.bands {
-                band.present_b(distances.is_some_and(|d| d[1] > 1));
+                band.present_b(keep)
+            }
+            if !keep {
+                self.dpb.retire_older()
             }
         } else if matches!(kind, Slice::Disposable(_)) {
             // Retain a diagnostic copy across retries, without replacing
             // the pre-flash reference used for the next prediction.
             self.joined.get_or_init(|| self.gather(true));
         } else {
-            slices::Band::commit(
-                &mut self.bands,
-                !idr && self.reordered && self.rdo == Some(EncodingMode::Recording),
-            );
+            let keep = !idr && (dual || display > self.position);
+            slices::Band::commit(&mut self.bands, keep);
+            self.dpb.commit(picture, keep);
             self.next_reference = if idr {
                 1
             } else {
@@ -447,6 +460,7 @@ impl Session for H264Encoder {
         self.force = false;
         self.rate.reset();
         self.feedback.reset();
+        self.dpb = Default::default();
         self.last_qp = None;
         Ok(())
     }
@@ -495,7 +509,11 @@ impl Encoder for H264Encoder {
             &frame,
             kind,
             0,
-            0,
+            if matches!(kind, Slice::Idr(_)) {
+                0
+            } else {
+                self.position
+            },
             Analysis::Anchor {
                 temporal: None,
                 stationary: false,

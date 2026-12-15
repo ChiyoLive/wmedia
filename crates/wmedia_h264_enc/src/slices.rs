@@ -1,6 +1,6 @@
 //! Each band owns its entropy state, neighbours and two reference buffers.
 //! Only complete, budget-approved access units advance the reference pictures.
-use crate::{CodingTools, Entropy, Error, Picture, Trial};
+use crate::{CodingTools, Entropy, Error, Picture, References, Trial};
 use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
 use wmedia_h264::{Slice, bits::BitWriter, independent_header, progressive_header};
 
@@ -17,8 +17,6 @@ pub(super) struct Band {
     current: Picture,
     reference: Picture,
     past: Option<Box<Picture>>,
-    // Both anchors remain live beyond the last disposable B picture.
-    pair: bool,
     scratch: crate::picture::Scratch,
     display: Display,
     intermediate: Option<Box<Picture>>,
@@ -29,7 +27,7 @@ pub(super) struct Band {
 #[derive(Clone, Copy)]
 pub(super) struct Job<'a> {
     pub temporal: Option<&'a [i8]>,
-    pub distances: Option<[usize; 2]>,
+    pub references: References,
     pub frame: &'a FrameRef<'a, Yuv420p>,
     pub kind: Slice,
     pub poc: Option<u8>,
@@ -81,7 +79,6 @@ impl Band {
                     current: picture(),
                     neighbours,
                     past: None,
-                    pair: false,
                     scratch: Default::default(),
                     display: Display::Anchor,
                     intermediate: None,
@@ -101,7 +98,6 @@ impl Band {
         self.intermediate = None;
         self.scratch = Default::default();
         self.past = None;
-        self.pair = false;
     }
 
     // Before the first use of two anchors, the older one still occupies
@@ -140,9 +136,6 @@ impl Band {
         ];
         let frame = FrameRef::new(self.size, &planes).ok_or(Error::Range)?;
         let b = matches!(job.kind, Slice::Bidirectional(_));
-        if b || self.pair {
-            self.preserve_past();
-        }
         let reference = (!matches!(job.kind, Slice::Idr(_))).then_some(&self.reference);
         if job.prepare {
             self.current.search_policy = job.search;
@@ -158,18 +151,19 @@ impl Band {
         }
         let mut writer = BitWriter::with_buffer(std::mem::take(&mut self.rbsp));
         let cabac = job.tools.entropy == Entropy::Cabac;
-        let older = match job.kind {
-            Slice::Predicted(_) if self.pair => self.past.as_deref(),
-            _ => None,
+        let older = if job.references == References::Both {
+            Some(self.past.as_deref().ok_or(Error::Range)?)
+        } else {
+            None
         };
-        if let (Some(_), Slice::Predicted(num), Some(poc)) = (older, job.kind, job.poc) {
+        if let (Some(_), Slice::Predicted(num)) = (older, job.kind) {
             wmedia_h264::two_reference_p_header(
                 &mut writer,
                 num,
                 job.qp,
                 self.first,
                 job.split,
-                poc,
+                job.poc,
             )?;
         } else if let Some(poc) = job.poc {
             wmedia_h264::reordered_header(
@@ -207,8 +201,8 @@ impl Band {
 
     // Only the last B in single-reference mode can retire the old
     // anchor. Otherwise keep a separate slot for the displayed result.
-    pub fn present_b(&mut self, more: bool) {
-        let slot = if more || self.pair {
+    pub fn present_b(&mut self, keep_anchors: bool) {
+        let slot = if keep_anchors {
             self.display = Display::Intermediate;
             self.intermediate.get_or_insert_with(|| {
                 let mut work = Picture::band(
@@ -227,13 +221,14 @@ impl Band {
         std::mem::swap(&mut self.current, slot.as_mut());
     }
 
-    pub fn commit(bands: &mut [Self], pair: bool) {
+    pub fn commit(bands: &mut [Self], keep_previous: bool) {
         for band in &mut *bands {
             band.display = Display::Anchor;
-            band.pair = pair;
             std::mem::swap(&mut band.current, &mut band.reference);
             if let Some(past) = band.past.as_deref_mut() {
                 std::mem::swap(&mut band.current, past);
+            } else if keep_previous {
+                band.preserve_past();
             }
         }
         for i in 1..bands.len() {
@@ -330,10 +325,9 @@ fn first_b_trial_retains_both_anchors_across_retries() {
     Band::commit(&mut bands, false);
     let past = pixels(&bands[0].reference);
     let future = pixels(&bands[0].current);
-    Band::commit(&mut bands, false);
+    assert!(bands[0].past.is_none());
+    Band::commit(&mut bands, true);
     let band = &mut bands[0];
-    assert!(band.past.is_none());
-    band.preserve_past();
     let work = pixels(&band.current);
     assert_ne!(work, past);
     assert_ne!(work, future);
@@ -371,7 +365,7 @@ fn dual_references_survive_final_b_and_rotate_only_on_commit() {
     let b = &mut bands[0];
     b.preserve_past();
     let display = pixels(&b.current);
-    b.present_b(false);
+    b.present_b(true);
     for _ in 0..2 {
         b.preserve_past();
         assert_eq!(pixels(b.past.as_deref().unwrap()), idr);
@@ -381,5 +375,5 @@ fn dual_references_survive_final_b_and_rotate_only_on_commit() {
     Band::commit(&mut bands, true);
     assert_eq!(pixels(bands[0].past.as_deref().unwrap()), recent);
     Band::commit(&mut bands, false);
-    assert!(!bands[0].pair);
+    assert_ne!(pixels(&bands[0].reference), recent);
 }

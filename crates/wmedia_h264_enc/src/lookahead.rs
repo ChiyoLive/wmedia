@@ -171,7 +171,7 @@ impl Lookahead {
                     .qp
                     .disposable(encoder.next_reference, self.span, self.pending_b),
                 encoder.position - 1,
-                Analysis::Bidirectional([self.span - self.pending_b, self.pending_b]),
+                Analysis::Bidirectional,
             )?;
             packet.timing.dts = head.dts;
             if let Some(entry) = self.queue.pop_front()
@@ -505,18 +505,7 @@ impl H264Encoder {
         {
             return Err(Error::Range);
         }
-        let sets = if enabled {
-            super::ParameterSets::high_reordered
-        } else {
-            super::ParameterSets::high
-        };
-        let sets = sets(self.stream.media, self.period)?;
-        self.stream = super::StreamDesc::for_codec::<super::H264>(&sets, self.stream.time_base);
-        self.reordered = enabled;
-        for band in &mut self.bands {
-            band.clear_reorder();
-        }
-        Ok(())
+        self.publish_layout(enabled, self.p_references)
     }
 
     /// Current software buffering policy.

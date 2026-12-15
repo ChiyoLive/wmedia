@@ -60,6 +60,9 @@ impl Picture {
         job: Job<'_>,
         scratch: &mut Scratch,
     ) -> Result<Trial, Error> {
+        let crate::References::Bidirectional(distances) = job.references else {
+            return Err(Error::Range);
+        };
         let cols = self.y.stride / 16;
         let mut cabac = cabac::State::new(job.qp, true);
         // Only the previous row and the current left neighbour are needed.
@@ -128,7 +131,7 @@ impl Picture {
                 predictor,
                 direct,
                 price: price.min(12),
-                distances: job.distances.expect("B distances"),
+                distances,
             };
             trial.load(&self.y, planes[0], x, y);
             let (mut selected, cost) = trial.choose(

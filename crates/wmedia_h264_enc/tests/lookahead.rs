@@ -709,3 +709,43 @@ fn live_feedback_is_opt_in_and_mode_local() {
     e.set_encoding_mode(EncodingMode::Recording).unwrap();
     assert!(e.set_live_search_budget(target).is_err());
 }
+
+#[test]
+fn p_capacity_and_reordering_publish_independent_stream_snapshots() {
+    use wmedia_h264_enc::{CodingTools, Entropy, PReferences};
+    let mut e = H264Encoder::high(
+        size(),
+        time(),
+        time(),
+        60,
+        RateControl::Crf(27),
+        CodingTools {
+            entropy: Entropy::Cabac,
+            mode_decision: true,
+            ..Default::default()
+        },
+        1.try_into().unwrap(),
+    )
+    .unwrap();
+    e.set_encoding_mode(EncodingMode::Recording).unwrap();
+    let original = e.stream().clone();
+    e.set_p_references(PReferences::Two).unwrap();
+    let dual = e.stream().clone();
+    assert_ne!(original.codec.init_data, dual.codec.init_data);
+    e.set_rdo(true).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&dual, e.stream()));
+    e.set_b_frames(true).unwrap();
+    let b = e.stream().clone();
+    assert_ne!(b.codec.init_data, dual.codec.init_data);
+    e.set_p_references(PReferences::One).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&b, e.stream()));
+    e.set_b_frames(false).unwrap();
+    assert_eq!(e.stream().codec.init_data, original.codec.init_data);
+    e.set_p_references(PReferences::Two).unwrap();
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    e.send(input(&mut pool, 0, 64)).unwrap();
+    assert!(e.set_p_references(PReferences::Auto).is_err());
+    e.reset().unwrap();
+    assert_eq!(e.p_references(), PReferences::Two);
+    assert_eq!(e.stream().codec.init_data, dual.codec.init_data);
+}
