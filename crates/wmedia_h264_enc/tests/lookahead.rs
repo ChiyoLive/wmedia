@@ -669,7 +669,14 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     assert!(e.set_tuning(t).is_err());
     assert_eq!(e.tuning(), Default::default());
     t.qp.b_after_odd = 6;
+    t.motion.live_iteration_floor = 0;
+    assert!(e.set_tuning(t).is_err());
+    t.motion = wmedia_h264_enc::Tuning::live_game().motion;
+    t.dependency_thresholds = [1, 2, 2];
+    assert!(e.set_tuning(t).is_err());
+    t.dependency_thresholds = [1, 2, 3];
     e.set_tuning(t).unwrap();
+    assert_eq!(e.effective_motion_tuning().zero_penalty, 3);
     assert!(std::sync::Arc::ptr_eq(&original, e.stream()));
     let mut pool = FramePool::new(size(), 1).unwrap();
     e.send(input(&mut pool, 0, 64)).unwrap();

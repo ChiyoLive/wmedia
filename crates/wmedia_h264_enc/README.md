@@ -14,7 +14,7 @@ Queued controls take effect on their designated input. A buffered encode error i
 
 After choosing Live or Recording, call `encoder.set_mb_tree(true)?` before submitting frames. Enable `CodingTools::variance_aq` and use ABR, CBR or CRF. This experimental option is off by default. Reset preserves the setting. Calling `set_encoding_mode` clears it. The stream description, timestamp rules and queue bounds stay the same.
 
-A low-resolution motion search estimates how much future pictures depend on each block. The encoder combines a bounded temporal QP reduction with spatial AQ on reference pictures. It stops propagation at detected cuts, forced and periodic IDRs and bitrate changes. Short tails use only the remaining inputs. With adaptive B pictures, this estimate follows adjacent display frames and does not model both reference lists.
+A low-resolution motion search estimates how much future pictures depend on each block. The encoder combines a bounded temporal QP reduction with spatial AQ on reference pictures. It stops propagation at detected cuts, forced and periodic IDRs and bitrate changes. Short tails use only the remaining inputs. The base estimate follows adjacent display frames. With temporal AQ and B pictures enabled, a positive `Tuning::b_dependency_strength` adds protection to the scheduled future P anchor. Each B preview compares its motion matches against the reconstructed past and the source of that future anchor. The strength is in sixteenths of a QP step per full dependency. Zero skips this extra analysis.
 
 ## Buffered mode decisions
 
@@ -22,6 +22,30 @@ Use a High session with `CodingTools::mode_decision` and select Live or Recordin
 
 - `set_rdo(true)` compares two finalists on ambiguous I/P macroblocks. It uses visible reconstructed YUV squared error and the fractional CABAC cost of the complete macroblock. It considers Intra16×16 on smooth regions, tightens the early skip test and reduces the rounding bias for 8×8 inter residuals. Simple and partitioned P predictions can also use 8×8 transforms when residuals are correlated. With AQ, one-step P block QP changes reuse the previous signalled value. Recording also compares transform sizes on costly whole-block inter predictions.
 - `set_directional_intra(true)` adds six directions for Intra4×4 and Intra8×8. The search checks reconstructed edge availability and skips additional directions when an orthogonal or DC prediction already has low cost.
+
+## Tuning and reference capacity
+
+`Tuning::default()` preserves the measured policy. Read `encoder.tuning()` to change individual settings. Apply the changes before submitting input or after reset. Invalid combinations leave the previous settings intact. Reset preserves the policy. Changing costs leaves the stream snapshot intact.
+
+```rust
+use std::time::Duration;
+use wmedia_h264_enc::{EncodingMode, H264Encoder, Tuning};
+# fn configure(encoder: &mut H264Encoder) -> Result<(), wmedia_h264_enc::Error> {
+// Start with a native encoder built with mode_decision.
+encoder.set_encoding_mode(EncodingMode::Live)?;
+let mut tuning = Tuning::live_game();
+tuning.motion.live_iteration_floor = 3;
+encoder.set_tuning(tuning)?;
+encoder.set_live_search_budget(Some(Duration::from_millis(15)))?;
+# Ok(())
+# }
+```
+
+`Tuning::live_game()` adds three estimated bits of cost to zero displacement during priced motion search. It leaves the coding tools and buffering mode to the caller. A negative `motion.zero_penalty` penalizes nonzero displacement instead. See the [quality and speed trials](../wmedia_bench/results/policy_review.md).
+
+The optional Live budget measures work inside receive for each emitted picture, including retries. It excludes input submission, time in the queue and application work. When cumulative excess time reaches one budget, the next picture gets one fewer diamond iteration per scale. At two budgets the cap drops to the configured floor, bounded by the original cap. All slices and retries use the same policy. Spare time restores depth. Inspect `effective_motion_tuning()` for the next picture. This soft target cannot guarantee a deadline and can change the encoded bytes between runs. The default `None` avoids clock reads. Reset clears accumulated debt and keeps the target. Selecting an encoding mode disables feedback. Timed search requires Live with mode decision on a native target.
+
+For High sessions, `set_p_references(PReferences::Two)` reserves two short-term slots even without B pictures. RDO can then try the older anchor on P pictures. `One` restricts P search while retaining both prediction directions for B. The default `Auto` searches both only in reordered Recording RDO. Configure reference capacity and reordering before taking the stream snapshot, since either can replace the parameter sets. P search depth alone leaves timestamps and input limits unchanged.
 
 ## Adaptive B pictures
 
@@ -51,7 +75,7 @@ In reordered Recording with RDO, eligible P macroblocks also test an older short
 
 The shorthand `set_b_frames(true)` limits each group to one B picture. Call `set_max_b_frames` with a value from 0 to 3 to disable B pictures or allow longer groups. For example, with a limit of three, I0, P4, B1, B2, B3 have PTS 0, 4, 1, 2, 3 and DTS −1, 0, 1, 2, 3. Only one future anchor waits for presentation. Reset preserves the limit. Selecting a new buffered mode while reordering is active restores the limit to one.
 
-Each slice allocates a third picture buffer when an older anchor must survive the next trial. A fourth buffer is allocated lazily for B output when another B picture follows or both anchors are needed for P prediction. A B picture uses one reference in each direction. Each 16×16 block selects a forward, backward or averaged candidate using luma error and estimated costs for vector differences and prediction direction. Spatial direct skip is used when its inferred motion matches and no coefficients remain. A disposable B picture skips deblocking and never becomes a reference. Outside fixed QP its initial quantizer is nine steps coarser. Pairing requires motion on both sides and enough rate-control headroom. Cuts, flash detection, queued controls and the GOP boundary can shorten a group. No frame-level parallelism is implemented.
+Each slice allocates a third picture buffer when an older anchor must survive the next trial. A fourth buffer is allocated lazily for B output when another B picture follows or both anchors are needed for P prediction. A B picture uses one reference in each direction. Each 16×16 block selects a forward, backward or averaged candidate using luma error and estimated costs for vector differences and prediction direction. Spatial direct skip is used when its inferred motion matches and no coefficients remain. A disposable B picture skips deblocking and never becomes a reference. Outside fixed QP the default B offset is +9 from that picture’s own nominal QP. The final gap to a neighbouring P can differ under rate control. Set `qp.b_after_odd` and `qp.b_after_even` by the paired P reference number, and `qp.outer_b_delta` for the two outer positions of a three-B group. All B pictures remain disposable. Pairing requires motion on both sides and enough rate-control headroom. Cuts, flash detection, queued controls and the GOP boundary can shorten a group. No frame-level parallelism is implemented.
 
 ## Immediate IDR/P encoding
 

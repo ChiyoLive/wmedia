@@ -82,7 +82,7 @@ impl Default for GroupTuning {
     }
 }
 
-/// Integer and fractional P motion search. Costs are expressed in estimated bits.
+/// Integer and fractional motion search for P and the B search fallback. Costs are expressed in estimated bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MotionTuning {
@@ -91,6 +91,9 @@ pub struct MotionTuning {
     pub zero_penalty: i8,
     /// Maximum diamond moves per scale, 1..=16.
     pub diamond_iterations: u8,
+    /// Smallest diamond iteration cap under Live timing pressure, 1..=16.
+    /// A smaller configured search is never enlarged.
+    pub live_iteration_floor: u8,
     /// Early exit at price × visible pixels / divisor. Must be positive.
     pub early_exit_divisor: u8,
     /// Number of sampled changes allowed in a stationary band.
@@ -112,6 +115,7 @@ impl Default for MotionTuning {
         Self {
             zero_penalty: 0,
             diamond_iterations: 4,
+            live_iteration_floor: 3,
             early_exit_divisor: 5,
             stationary_misses: 5,
             partition_threshold: 180,
@@ -184,6 +188,20 @@ impl Default for Tuning {
     }
 }
 
+impl Tuning {
+    /// Experimental Live game policy. Charge three additional motion bit
+    /// units for zero displacement. Does not enable coding tools or timing.
+    pub fn live_game() -> Self {
+        Self {
+            motion: MotionTuning {
+                zero_penalty: 3,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
 impl H264Encoder {
     /// Current policy, retained across reset.
     pub fn tuning(&self) -> Tuning {
@@ -199,6 +217,7 @@ impl H264Encoder {
             || self.last_qp.is_some()
             || self.in_flight() != 0
             || !(1..=16).contains(&tuning.motion.diamond_iterations)
+            || !(1..=16).contains(&tuning.motion.live_iteration_floor)
             || tuning.motion.early_exit_divisor == 0
             || tuning.motion.skip_qp_discount > 51
             || tuning.dependency_thresholds[0] == 0
@@ -275,17 +294,14 @@ impl Feedback {
         if let Some(target) = self.target
             && self.debt >= target
         {
-            let urgent = self.debt >= target.saturating_mul(2);
-            search.diamond_iterations = if urgent {
-                1
+            // Losing an entire motion track is expensive. Preserve the
+            // error and partition tests even when the deadline is missed.
+            let floor = search.live_iteration_floor.min(search.diamond_iterations);
+            search.diamond_iterations = if self.debt >= target.saturating_mul(2) {
+                floor
             } else {
-                search.diamond_iterations.div_ceil(2)
+                search.diamond_iterations.saturating_sub(1).max(floor)
             };
-            search.early_exit_divisor = search.early_exit_divisor.min(if urgent { 2 } else { 3 });
-            search.partition_threshold =
-                search
-                    .partition_threshold
-                    .saturating_mul(if urgent { 3 } else { 2 });
         }
         search
     }
@@ -317,7 +333,7 @@ impl H264Encoder {
         Ok(())
     }
 
-    /// Effective P motion policy for the next picture, including Live feedback.
+    /// Effective motion policy for the next picture, including Live feedback.
     pub fn effective_motion_tuning(&self) -> MotionTuning {
         self.feedback.effective(self.tuning.motion)
     }
@@ -332,9 +348,24 @@ fn bounded_debt_preserves_user_limits_and_recovers() {
     };
     let normal = MotionTuning::default();
     fb.record(target * 2);
-    assert_eq!(fb.effective(normal).diamond_iterations, 2);
+    assert_eq!(fb.effective(normal).diamond_iterations, 3);
     fb.record(Duration::MAX);
-    assert_eq!(fb.effective(normal).diamond_iterations, 1);
+    let bounded = fb.effective(normal);
+    assert_eq!(
+        bounded,
+        MotionTuning {
+            diamond_iterations: 3,
+            ..normal
+        }
+    );
+    assert_eq!(
+        fb.effective(MotionTuning {
+            live_iteration_floor: 1,
+            ..normal
+        })
+        .diamond_iterations,
+        1
+    );
     for _ in 0..3 {
         fb.record(Duration::ZERO);
     }
