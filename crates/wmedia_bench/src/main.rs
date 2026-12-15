@@ -23,7 +23,7 @@ struct Run {
     vmaf: bool,
     inter: bool,
     tools: CodingTools,
-    high: Option<std::num::NonZeroU8>,
+    slices: Option<std::num::NonZeroU8>,
     preset: String,
 }
 
@@ -102,33 +102,42 @@ impl Run {
         Ok(log)
     }
 
-    fn encode(&self, qp: u8, path: &str, direct: Option<&Path>) -> Result<f64> {
+    fn encode(
+        &self,
+        mode: RateControl,
+        path: &str,
+        direct: Option<&Path>,
+        verify: bool,
+    ) -> Result<f64> {
         let base = TimeBase::new(1, self.fps).ok_or("invalid rate")?;
-        let mut encoder = if let Some(count) = self.high {
-            H264Encoder::high(
-                self.size,
-                base,
-                base,
-                60,
-                RateControl::Cqp(qp),
-                self.tools,
-                count,
-            )?
+        let mut encoder = if let Some(count) = self.slices {
+            let open = match self.tools.entropy {
+                wmedia_h264_enc::Entropy::Cabac => H264Encoder::high,
+                wmedia_h264_enc::Entropy::Cavlc => H264Encoder::with_slices,
+            };
+            open(self.size, base, base, 60, mode, self.tools, count)?
         } else if self.inter {
-            H264Encoder::with_tools(self.size, base, base, 60, RateControl::Cqp(qp), self.tools)?
+            H264Encoder::with_tools(self.size, base, base, 60, mode, self.tools)?
         } else {
+            let RateControl::Cqp(qp) = mode else {
+                return Err("intra requires CQP".into());
+            };
             H264Encoder::new(self.size, base, base, qp)?
         };
         let mut pool = FramePool::new(self.size, 1).ok_or("cannot allocate input")?;
         let source = self.dir.join("source.yuv");
         let mut input = BufReader::new(File::open(direct.unwrap_or(&source))?);
         let mut file = BufWriter::new(File::create(self.dir.join(path))?);
-        let mut recon = if direct.is_none() {
+        let mut recon = if verify {
             Some(BufWriter::new(File::create(self.dir.join("recon.yuv"))?))
         } else {
             None
         };
-        let mut timings = BufWriter::new(File::create(self.dir.join(format!("latency_{qp}.csv")))?);
+        let name = match mode {
+            RateControl::Cqp(qp) => format!("latency_{qp}.csv"),
+            _ => "latency.csv".into(),
+        };
+        let mut timings = BufWriter::new(File::create(self.dir.join(name))?);
         writeln!(timings, "frame,encode_ns,packet_bytes,pts,dts,idr")?;
         let mut elapsed = std::time::Duration::ZERO;
         for t in 0..self.frames {
@@ -217,9 +226,9 @@ impl Run {
         let name = if ours { "wmedia" } else { "x264" };
         let path = format!("{name}_{qp}.264");
         let fps = if ours {
-            self.encode(qp, &path, None)?
+            self.encode(RateControl::Cqp(qp), &path, None, true)?
         } else {
-            let threads = self.high.map_or(1, |n| n.get()).to_string();
+            let threads = self.slices.map_or(1, |n| n.get()).to_string();
             let preset = self.preset.clone();
             let log = self.command(
                 "x264",
@@ -229,7 +238,7 @@ impl Run {
                     "--tune",
                     "zerolatency",
                     "--profile",
-                    if self.high.is_some() {
+                    if self.slices.is_some() {
                         "high"
                     } else {
                         "baseline"
@@ -290,7 +299,7 @@ impl Run {
             ],
         )?;
         self.verify(ours)?;
-        let filters = if self.vmaf && self.high.is_some() {
+        let filters = if self.vmaf && self.slices.is_some() {
             "[0:v]split=3[d0][d1][d2];[1:v]split=3[r0][r1][r2];[d0][r0]psnr;[d1][r1]ssim;[d2][r2]libvmaf=n_threads=4"
         } else if self.vmaf {
             "[0:v]split=3[d0][d1][d2];[1:v]split=3[r0][r1][r2];[d0][r0]psnr;[d1][r1]ssim;[d2][r2]libvmaf"
@@ -383,8 +392,59 @@ fn parse_qps(list: &str) -> Result<Vec<u8>> {
     Ok(qps)
 }
 
+// Encode a single operating point for the external matched-process driver.
+fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
+    if !(6..=7).contains(&args.len()) || (args.len() == 7 && args[6] != "--verify") {
+        return Err("--track MODE TOOLS POINT HEIGHT FRAMES INPUT [--verify]".into());
+    }
+    let arg = |i: usize| args[i].to_str().ok_or("invalid argument");
+    let mut tools = wmedia_bench::coding_tools(arg(1)?).ok_or("unknown tool set")?;
+    let height = arg(3)?.parse::<u32>()?;
+    let frames = arg(4)?.parse::<u32>()?;
+    if !matches!(height, 720 | 1080) || frames == 0 {
+        return Err("invalid geometry or frame count".into());
+    }
+    let mode = match arg(0)? {
+        "zero" => {
+            tools.entropy = wmedia_h264_enc::Entropy::Cavlc;
+            let bitrate = arg(2)?.parse()?;
+            RateControl::Cbr {
+                bitrate,
+                vbv_buffer: bitrate,
+            }
+        }
+        _ => return Err("unsupported encoding mode".into()),
+    };
+    let run = Run {
+        dir: PathBuf::from("."),
+        size: Video {
+            width: (height * 16 / 9).try_into()?,
+            height: height.try_into()?,
+        },
+        fps: 60,
+        frames,
+        log: File::create("run.log")?,
+        vmaf: false,
+        inter: true,
+        tools,
+        slices: Some(4.try_into()?),
+        preset: String::new(),
+    };
+    let fps = run.encode(
+        mode,
+        "stream.264",
+        Some(Path::new(&args[5])),
+        args.len() == 7,
+    )?;
+    println!("encode_fps={fps:.3}");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1).peekable();
+    if args.next_if(|s| s == "--track").is_some() {
+        return track(args.collect());
+    }
     let high: Option<std::num::NonZeroU8> = if args.next_if(|s| s == "--high").is_some() {
         Some(
             args.next()
@@ -469,7 +529,7 @@ fn main() -> Result<()> {
         vmaf: false,
         inter,
         tools,
-        high,
+        slices: high,
         preset,
     };
     writeln!(
@@ -483,7 +543,12 @@ fn main() -> Result<()> {
             run.log,
             "input={input:?} size={size:?} frames={frames} fps={fps} qp={qp}"
         )?;
-        let throughput = run.encode(qp, &format!("wmedia_{qp}.264"), input)?;
+        let throughput = run.encode(
+            RateControl::Cqp(qp),
+            &format!("wmedia_{qp}.264"),
+            input,
+            false,
+        )?;
         println!("encode_fps={throughput:.3}");
         return Ok(());
     }
