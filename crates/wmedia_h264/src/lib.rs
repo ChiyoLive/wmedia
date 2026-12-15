@@ -324,3 +324,39 @@ fn write_header(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod reordered_tests {
+    use super::*;
+    #[test]
+    fn only_explicit_order_can_signal_a_b_slice() {
+        let mut w = BitWriter::default();
+        let b = Slice::Bidirectional(1);
+        assert_eq!(
+            progressive_header(&mut w, b, 26, true, true),
+            Err(Error::Range)
+        );
+        assert_eq!(
+            reordered_header(&mut w, Slice::Idr(0), 26, 0, true, 2),
+            Err(Error::Range)
+        );
+        assert_eq!(
+            reordered_header(&mut w, Slice::Bidirectional(16), 26, 0, true, 2),
+            Err(Error::Range)
+        );
+        assert_eq!(
+            reordered_header(&mut w, b, 26, 1, false, 2),
+            Err(Error::Range)
+        );
+        reordered_header(&mut w, b, 26, 0, true, 254).unwrap();
+        let bytes = w.finish_rbsp();
+        let mut r = bits::BitReader::new(&bytes);
+        assert_eq!([r.ue(), r.ue(), r.ue()], [Ok(0), Ok(1), Ok(0)]);
+        assert_eq!(r.bits(4), Ok(1));
+        assert_eq!(r.bits(8), Ok(254));
+        assert_eq!(r.bits(4), Ok(8));
+        assert_eq!(r.ue(), Ok(0));
+        assert_eq!(r.se(), Ok(0));
+        assert_eq!(r.ue(), Ok(1));
+    }
+}

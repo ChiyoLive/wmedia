@@ -561,7 +561,7 @@ fn bidirectional_wrap_crop_and_forced_cut() {
                             *v = if n < 5 {
                                 128
                             } else {
-                                ((x * 7 + y * 13 + n * 5 + i * 31) % 192 + 32) as u8
+                                ((x * 7 + y * 13 + n * 10 + i * 31) % 192 + 32) as u8
                             };
                         }
                     }

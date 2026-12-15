@@ -317,7 +317,7 @@ fn verify_real_b_frames_and_audio_start() {
     for i in 0..5 {
         let mut h = pool.try_acquire().unwrap();
         for (j, s) in h.plane_mut(0).unwrap().0.iter_mut().enumerate() {
-            *s = (j + i * 3) as u8;
+            *s = (j % 128 + i * 12) as u8;
         }
         let mut input = h.freeze();
         input.pts = Some(Timestamp {

@@ -25,6 +25,9 @@ impl EncodingMode {
     }
 }
 
+// Mean absolute luma change on the preview grid. Below this threshold
+// neighbouring pictures often reuse the same prediction.
+const REUSE_DISTANCE: u32 = 8;
 const W: usize = 32;
 const H: usize = 18;
 
@@ -165,7 +168,7 @@ impl Lookahead {
             .iter()
             .skip(1)
             .take(remaining as usize)
-            .take_while(|n| !n.force && head.preview.distance(&n.preview) <= 8)
+            .take_while(|n| !n.force && head.preview.distance(&n.preview) <= REUSE_DISTANCE)
             .count();
         let offset = if flash && !idr {
             3
@@ -188,12 +191,11 @@ impl Lookahead {
             && let Some(next) = future
             && !next.force
             && next.rate.is_none()
-            && head.preview.distance(&next.preview) > 1
+            && head.preview.distance(&next.preview) > REUSE_DISTANCE
             && !head.preview.cut(&next.preview)
-            && self
-                .previous
-                .as_ref()
-                .is_some_and(|old| old.distance(&head.preview) > 1 && !old.cut(&next.preview))
+            && self.previous.as_ref().is_some_and(|old| {
+                old.distance(&head.preview) > REUSE_DISTANCE && !old.cut(&next.preview)
+            })
         {
             let mut packet = encoder.encode(
                 &next.frame,
@@ -282,6 +284,14 @@ impl H264Encoder {
             return Ok(());
         }
         if self.lookahead.is_none() || !self.bands[0].high() {
+            return Err(Error::Range);
+        }
+        if enabled
+            && self
+                .period
+                .rescale(1, self.stream.time_base, super::Rounding::Nearest)
+                .is_none_or(|t| t <= 0)
+        {
             return Err(Error::Range);
         }
         let sets = if enabled {

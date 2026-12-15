@@ -203,14 +203,17 @@ fn reordered_controls_and_irregular_decode_clock() {
         Err(SubmitError::Failed(_, Error::Range))
     ));
     assert!(enc.send(input(&mut pool, i64::MIN, 100)).is_err());
-    for n in [0, 1, 3, 4, 7, 8, 9, 10, 12, 14, 17, 20] {
+    for (i, n) in [0, 1, 3, 4, 7, 8, 9, 10, 12, 14, 17, 20]
+        .into_iter()
+        .enumerate()
+    {
         if n == 7 {
             enc.request_idr();
         }
         if n == 9 {
             enc.set_bitrate(420000).unwrap();
         }
-        enc.send(input(&mut pool, n, 100 + 3 * n as u8)).unwrap();
+        enc.send(input(&mut pool, n, 20 + 10 * i as u8)).unwrap();
         assert!(enc.send(input(&mut pool, n, 100)).is_err());
     }
     assert!(enc.set_b_frames(false).is_err());
@@ -231,4 +234,60 @@ fn reordered_controls_and_irregular_decode_clock() {
     assert_eq!(*enc.stream(), original);
     enc.send(input(&mut pool, 0, 100)).unwrap();
     check(&mut enc, 0, true);
+}
+
+#[test]
+fn reset_discards_pending_b_and_rejects_unrepresentable_clock() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let open = |clock| {
+        H264Encoder::high(
+            size(),
+            time(),
+            clock,
+            8,
+            RateControl::Cqp(26),
+            CodingTools {
+                entropy: Entropy::Cabac,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap()
+    };
+    let mut coarse = open(TimeBase::new(1, 1).unwrap());
+    coarse.set_encoding_mode(EncodingMode::Live).unwrap();
+    let before = coarse.stream().clone();
+    assert_eq!(coarse.set_b_frames(true), Err(Error::Range));
+    assert_eq!(before, *coarse.stream());
+    let mut enc = open(time());
+    enc.set_encoding_mode(EncodingMode::Live).unwrap();
+    enc.set_b_frames(true).unwrap();
+    let mut pool = FramePool::new(size(), 3).unwrap();
+    for n in 0..3 {
+        enc.send(input(&mut pool, n, 80 + 12 * n as u8)).unwrap();
+    }
+    enc.finish().unwrap();
+    for t in [0, 2] {
+        let Output::Ready(p) = enc.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.timing.pts, Some(t));
+    }
+    assert_eq!(enc.in_flight(), 1);
+    enc.reset().unwrap();
+    assert_eq!(enc.in_flight(), 0);
+    assert!(matches!(enc.receive(), Ok(Output::NeedInput)));
+    for n in 0..3 {
+        enc.send(input(&mut pool, n, 110)).unwrap();
+    }
+    enc.finish().unwrap();
+    // A repeated frame should stay adjacent even with B support enabled.
+    for t in 0..3 {
+        let Output::Ready(p) = enc.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!((p.timing.pts, p.timing.dts), (Some(t), Some(t - 1)));
+        assert_eq!(p.flags.random_access, t == 0);
+    }
+    assert!(matches!(enc.receive(), Ok(Output::End)));
 }
