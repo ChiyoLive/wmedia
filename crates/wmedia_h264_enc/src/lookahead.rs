@@ -205,7 +205,18 @@ impl Lookahead {
                 !n.force && n.rate.is_none() && head.preview.distance(&n.preview) <= REUSE_DISTANCE
             })
             .count();
-        let offset = if flash && !idr {
+        let adaptive =
+            encoder.rdo == Some(EncodingMode::Live) && encoder.rate.is_abr() && encoder.reordered;
+        // Early motion can hide reuse of translated detail from the
+        // fixed preview grid. Preserve a finer random-access anchor.
+        let offset = if idr
+            && adaptive
+            && remaining > 0
+            && reuse == 0
+            && future.is_some_and(|n| !n.force && n.rate.is_none() && !head.preview.cut(&n.preview))
+        {
+            -3
+        } else if flash && !idr {
             3
         } else if !idr && future.is_some_and(|n| n.force || head.preview.cut(&n.preview)) {
             2
@@ -214,9 +225,9 @@ impl Lookahead {
         } else {
             0
         };
-        // Low-amplitude motion still benefits from a future anchor in CRF
-        // recording. Keep the conservative pairing test for live VBV.
-        let motion_floor = if encoder.rdo == Some(EncodingMode::Recording) && encoder.rate.is_crf()
+        // Retain the existing VBV headroom check for low-amplitude motion.
+        let motion_floor = if adaptive
+            || (encoder.rdo == Some(EncodingMode::Recording) && encoder.rate.is_crf())
         {
             1
         } else {
@@ -226,7 +237,7 @@ impl Lookahead {
         // neighbour is cheaper to represent by copying the adjacent anchor.
         // Never exchange pictures across an IDR, flash, cut or rate step.
         if encoder.reordered
-            && encoder.rate.pair_allowed()
+            && encoder.rate.pair_allowed(adaptive)
             && !idr
             && !flash
             && remaining > 0

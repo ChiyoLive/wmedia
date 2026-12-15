@@ -530,16 +530,22 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         mode_decision: true,
         variance_aq: true,
     };
-    for (count, qp, tree, rdo, limit) in [
-        (1, 0, false, false, 1),
-        (4, 27, false, false, 1),
-        (2, 51, false, false, 1),
-        (4, 27, true, false, 1),
-        (4, 27, true, true, 1),
-        (1, 0, false, true, 1),
-        (2, 51, false, true, 1),
-        (4, 27, true, true, 3),
-        (2, 27, false, true, 2),
+    let live = EncodingMode::Live;
+    let recording = EncodingMode::Recording;
+    for (mode, count, qp, tree, rdo, limit) in [
+        (live, 1, 0, false, false, 1),
+        (live, 4, 27, false, false, 1),
+        (live, 2, 51, false, false, 1),
+        (live, 4, 27, true, false, 1),
+        (live, 4, 27, true, true, 1),
+        (live, 1, 0, false, true, 1),
+        (live, 2, 51, false, true, 1),
+        (live, 4, 27, true, true, 3),
+        (live, 2, 27, false, true, 2),
+        (recording, 4, 27, true, true, 1),
+        (recording, 2, 27, true, true, 3),
+        (recording, 1, 0, false, true, 1),
+        (recording, 4, 51, false, true, 2),
     ] {
         let mut enc = IntraEncoder::high(
             size(w, h),
@@ -555,18 +561,19 @@ fn bidirectional_wrap_crop_and_forced_cut() {
             count.try_into().unwrap(),
         )
         .unwrap();
-        enc.set_encoding_mode(EncodingMode::Live).unwrap();
+        enc.set_encoding_mode(mode).unwrap();
+        let depth = mode.lookahead();
         enc.set_mb_tree(tree).unwrap();
         enc.set_rdo(rdo).unwrap();
         enc.set_directional_intra(rdo).unwrap();
         enc.set_max_b_frames(limit).unwrap();
-        let mut pool = FramePool::new(size(w, h), 11).unwrap();
+        let mut pool = FramePool::new(size(w, h), depth + 1).unwrap();
         let mut stream = Vec::new();
         let mut decoded = vec![Vec::new(); frames];
         let mut outputs = 0;
         let mut reordered = 0;
         let mut max_lead = 0;
-        for n in 0..frames + 10 {
+        for n in 0..frames + depth {
             if n < frames {
                 if n == 134 {
                     enc.request_idr();
@@ -594,7 +601,7 @@ fn bidirectional_wrap_crop_and_forced_cut() {
                 enc.finish().unwrap();
             }
             let Output::Ready(packet) = enc.receive().unwrap() else {
-                assert!(n < 10);
+                assert!(n < depth);
                 continue;
             };
             assert_eq!(packet.timing.dts, Some(outputs as i64 - 1));
@@ -612,8 +619,13 @@ fn bidirectional_wrap_crop_and_forced_cut() {
             }
         }
         assert_eq!(outputs, frames);
-        assert!(reordered > 100);
-        assert_eq!(max_lead, usize::from(limit));
+        if mode == recording && tree && limit > 1 {
+            assert!(reordered > 0);
+            assert!((1..=usize::from(limit)).contains(&max_lead));
+        } else {
+            assert!(reordered > 100);
+            assert_eq!(max_lead, usize::from(limit));
+        }
         assert!(matches!(enc.receive(), Ok(Output::End)));
         compare_decode(
             stream,

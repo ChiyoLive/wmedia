@@ -376,7 +376,7 @@ impl H264Encoder {
         } else {
             slices::Band::commit(
                 &mut self.bands,
-                !idr && self.reordered && self.rdo.is_some(),
+                !idr && self.reordered && self.rdo == Some(EncodingMode::Recording),
             );
             self.next_reference = if idr {
                 1

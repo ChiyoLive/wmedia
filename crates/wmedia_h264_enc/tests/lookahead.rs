@@ -543,7 +543,7 @@ fn longer_b_groups_preserve_decode_slots_and_stop_before_controls() {
 }
 
 #[test]
-fn small_motion_only_triggers_extra_b_groups_in_recording_crf_with_rdo() {
+fn small_motion_pairing_respects_mode_rate_control_and_rdo() {
     use wmedia_h264_enc::{CodingTools, Entropy};
     let next = |mode, rate, rdo, change| {
         let mut enc = H264Encoder::high(
@@ -578,6 +578,13 @@ fn small_motion_only_triggers_extra_b_groups_in_recording_crf_with_rdo() {
         };
         p.timing.pts.unwrap()
     };
+    let abr = RateControl::Abr {
+        bitrate: 480000,
+        vbv_buffer: 480000,
+    };
+    assert_eq!(next(EncodingMode::Live, abr, true, 3), 2);
+    assert_eq!(next(EncodingMode::Live, abr, false, 3), 1);
+    assert_eq!(next(EncodingMode::Live, abr, true, 1), 1);
     let crf = RateControl::Crf(27);
     assert_eq!(next(EncodingMode::Recording, crf, true, 3), 2);
     assert_eq!(next(EncodingMode::Recording, crf, true, 1), 1);
