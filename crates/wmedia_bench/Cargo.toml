@@ -16,3 +16,13 @@ wmedia_h264_enc.workspace = true
 
 [dev-dependencies]
 allocation-counter = "0.8.1"
+
+[features]
+rayon = ["wmedia_h264_enc/rayon", "dep:rayon-core"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon-core = { version = "1.13", optional = true }
+
+[[example]]
+name = "shared"
+required-features = ["rayon"]

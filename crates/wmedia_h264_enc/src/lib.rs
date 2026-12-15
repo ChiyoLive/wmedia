@@ -47,6 +47,7 @@ pub struct H264Encoder {
     stream: Arc<StreamDesc<Video>>,
     tools: CodingTools,
     bands: Vec<slices::Band>,
+    executor: slices::Executor,
     joined: OnceLock<[Vec<u8>; 3]>,
     rate: rate::Controller,
     filter: bool,
@@ -116,7 +117,7 @@ impl H264Encoder {
     }
 
     /// High profile with CABAC, 4×4 transforms and one to sixteen row slices.
-    /// Each slice consumes one worker, including the caller. The slice count
+    /// By default, each slice uses one worker, including the caller. The slice count
     /// cannot exceed the number of macroblock rows. Wasm supports one slice.
     pub fn high(
         size: Video,
@@ -159,6 +160,7 @@ impl H264Encoder {
             rate: rate::Controller::new(mode, interval)?,
             stream,
             bands: slices::Band::split(size, high)?,
+            executor: slices::Executor::default(),
             joined: OnceLock::new(),
             filter: true,
             interval: keyframe_interval,
@@ -169,6 +171,14 @@ impl H264Encoder {
             ready: None,
             finished: false,
         })
+    }
+
+    /// Share an application-owned bounded Rayon pool between sessions.
+    /// Pass None to return to scoped workers. The slice count and bitstream
+    /// are independent of scheduling. Single-slice sessions stay on the caller.
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    pub fn set_slice_pool(&mut self, pool: Option<Arc<rayon_core::ThreadPool>>) {
+        self.executor.pool = pool;
     }
 
     /// Start a fresh GOP on the next accepted input. Rejected sends preserve the request.
@@ -245,7 +255,7 @@ impl H264Encoder {
         let mut prepare = true;
         loop {
             let split = self.bands.len() > 1;
-            let trial = slices::encode(
+            let trial = self.executor.encode(
                 &mut self.bands,
                 slices::Job {
                     frame: &frame,

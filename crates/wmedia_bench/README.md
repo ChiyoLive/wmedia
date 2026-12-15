@@ -88,3 +88,14 @@ Prefix `--inter --tools aq` or `--probe aq` with `--high N` for N row slices and
 ```sh
 target/release/wmedia_bench --high 4 --inter --tools aq --qps 22,27,32,37 target/high 1920 1080 60 120 game1080.yuv
 ```
+
+### Shared pool and bitrate changes
+
+The native `shared` example preloads 120 frames of 1280×720 or 1920×1080 I420 and compares scoped workers, one session using four pooled workers and two simultaneous sessions sharing those same four workers. All four runs must produce identical packets. Frame latency includes waiting on the pool. Each run uses QP 30 and four slices. Each pair starts at a barrier and runs without pacing.
+
+The optional final slice count on `soak` selects High profile. The example writes `latency.csv` for individual packet times, sizes, IDR flags and rate steps in addition to the per-second summary.
+
+```sh
+cargo run --release --locked -p wmedia_bench --features rayon --example shared -- game1080.yuv 1080
+cargo run --release --locked -p wmedia_bench --example soak -- target/soak-high foreman.yuv aq 4
+```

@@ -115,32 +115,62 @@ impl Band {
     }
 }
 
-pub(super) fn encode(bands: &mut [Band], job: Job<'_>) -> Result<Trial, Error> {
-    let (first, others) = bands.split_first_mut().ok_or(Error::Range)?;
-    if others.is_empty() {
-        return first.encode(job);
+fn merge(a: Trial, b: Trial) -> Trial {
+    match (a, b) {
+        (Trial::Complete { all_skip: a }, Trial::Complete { all_skip: b }) => {
+            Trial::Complete { all_skip: a && b }
+        }
+        (Trial::OverBudget { early }, _) | (_, Trial::OverBudget { early }) => {
+            Trial::OverBudget { early }
+        }
     }
-    std::thread::scope(|scope| {
-        let mut workers = Vec::with_capacity(others.len());
-        for band in others {
-            workers.push(
-                std::thread::Builder::new()
-                    .spawn_scoped(scope, move || band.encode(job))
-                    .map_err(|_| Error::Range)?,
-            );
+}
+
+#[derive(Default)]
+pub(super) struct Executor {
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    pub pool: Option<std::sync::Arc<rayon_core::ThreadPool>>,
+}
+
+// Always entered through pool.install. The leftmost failure or over-budget
+// trial wins regardless of which worker finishes first.
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+fn split_work(bands: &mut [Band], job: Job<'_>) -> Result<Trial, Error> {
+    if let [band] = bands {
+        return band.encode(job);
+    }
+    let (a, b) = bands.split_at_mut(bands.len() / 2);
+    let (left, right) = rayon_core::join(|| split_work(a, job), || split_work(b, job));
+    Ok(merge(left?, right?))
+}
+
+impl Executor {
+    pub fn encode(&self, bands: &mut [Band], job: Job<'_>) -> Result<Trial, Error> {
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        if bands.len() > 1
+            && let Some(pool) = &self.pool
+        {
+            return pool.install(|| split_work(bands, job));
         }
-        let mut result = first.encode(job)?;
-        for worker in workers {
-            let next = worker.join().expect("slice worker panicked")?;
-            result = match (result, next) {
-                (Trial::Complete { all_skip: a }, Trial::Complete { all_skip: b }) => {
-                    Trial::Complete { all_skip: a && b }
-                }
-                (Trial::OverBudget { early }, _) | (_, Trial::OverBudget { early }) => {
-                    Trial::OverBudget { early }
-                }
-            };
+        let (first, others) = bands.split_first_mut().ok_or(Error::Range)?;
+        if others.is_empty() {
+            return first.encode(job);
         }
-        Ok(result)
-    })
+        std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(others.len());
+            for band in others {
+                workers.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || band.encode(job))
+                        .map_err(|_| Error::Range)?,
+                );
+            }
+            let mut result = first.encode(job)?;
+            for worker in workers {
+                let next = worker.join().expect("slice worker panicked")?;
+                result = merge(result, next);
+            }
+            Ok(result)
+        })
+    }
 }

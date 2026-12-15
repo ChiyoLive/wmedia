@@ -340,3 +340,63 @@ fn high_slice_addresses_and_limits() {
         assert_eq!(first, [0, 4, 8]);
     }
 }
+
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+#[test]
+fn pool_can_change_between_frames_without_changing_packets() {
+    use std::sync::Arc;
+    let workers = Arc::new(
+        rayon_core::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
+    let tb = TimeBase::new(1, 30).unwrap();
+    let tools = CodingTools {
+        entropy: Entropy::Cabac,
+        subpixel: true,
+        mode_decision: true,
+        variance_aq: true,
+    };
+    let open = || {
+        H264Encoder::high(
+            size(),
+            tb,
+            tb,
+            20,
+            RateControl::Cbr {
+                bitrate: 240000,
+                vbv_buffer: 32000,
+            },
+            tools,
+            3.try_into().unwrap(),
+        )
+        .unwrap()
+    };
+    let (mut a, mut b) = (open(), open());
+    let mut source = FramePool::new(size(), 1).unwrap();
+    for i in 0..25 {
+        let mut frame = source.try_acquire().unwrap();
+        for (j, p) in frame.plane_mut(0).unwrap().0.iter_mut().enumerate() {
+            *p = (j * 31 + i * 11) as u8;
+        }
+        let frame = frame.freeze();
+        b.set_slice_pool((i % 3 != 0).then(|| workers.clone()));
+        let encode = |enc: &mut H264Encoder| {
+            if i == 11 {
+                enc.request_idr();
+                enc.set_bitrate(120000).unwrap();
+            }
+            enc.send(frame.clone()).unwrap();
+            let Output::Ready(p) = enc.receive().unwrap() else {
+                panic!()
+            };
+            p.data
+        };
+        assert_eq!(encode(&mut a), encode(&mut b));
+        assert_eq!(
+            a.reconstruction().unwrap()[0].data,
+            b.reconstruction().unwrap()[0].data
+        );
+    }
+}

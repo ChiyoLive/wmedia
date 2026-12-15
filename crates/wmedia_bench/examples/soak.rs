@@ -6,6 +6,7 @@ use std::{
     fs::{self, File},
     io::{BufWriter, Write},
     path::PathBuf,
+    time::Instant,
 };
 use wmedia_core::{Encoder, FramePool, Output, TimeBase};
 use wmedia_h264::nal::split_annex_b;
@@ -31,10 +32,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("unknown tool set")?,
         None => Default::default(),
     };
-    let mut encoder = H264Encoder::with_tools(size, tb, tb, 60, mode, tools)?;
+    let mut encoder = if let Some(count) = args.next() {
+        let count = count
+            .to_str()
+            .ok_or("invalid slices")?
+            .parse::<std::num::NonZeroU8>()?;
+        H264Encoder::high(size, tb, tb, 60, mode, tools, count)?
+    } else {
+        H264Encoder::with_tools(size, tb, tb, 60, mode, tools)?
+    };
+    if args.next().is_some() {
+        return Err("expected NEW_DIR INPUT.yuv [TOOLS [SLICES]]".into());
+    }
     fs::create_dir(&dir)?;
     let mut stream = BufWriter::new(File::create(dir.join("stream.264"))?);
     let mut recon = BufWriter::new(File::create(dir.join("recon.yuv"))?);
+    let mut latency = BufWriter::new(File::create(dir.join("latency.csv"))?);
+    writeln!(latency, "frame,encode_ns,packet_bytes,idr,rate_step")?;
     let mut csv = BufWriter::new(File::create(dir.join("seconds.csv"))?);
     writeln!(
         csv,
@@ -60,12 +74,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for f in 0..FPS {
                 let t = (second * FPS + f) as i64;
                 let frame = cif::frame(&mut pool, inputs.next().unwrap(), t);
+                let begin = Instant::now();
                 encoder
                     .send(frame)
                     .map_err(|e| format!("frame {t}: {e:?}"))?;
                 let Output::Ready(packet) = encoder.receive()? else {
                     return Err("expected immediate packet".into());
                 };
+                let ns = begin.elapsed().as_nanos();
+                writeln!(
+                    latency,
+                    "{t},{ns},{},{},{}",
+                    packet.data.len(),
+                    packet.flags.random_access,
+                    stage != 0 && sec == 0 && f == 0
+                )?;
                 assert_eq!(packet.timing.pts, Some(t));
                 assert_eq!(packet.timing.dts, Some(t));
                 assert_eq!(
@@ -116,6 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             STAGE - 9
         );
     }
+    latency.flush()?;
     csv.flush()?;
     stream.flush()?;
     recon.flush()?;

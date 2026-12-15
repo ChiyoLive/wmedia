@@ -108,3 +108,7 @@ cargo test --locked --release -p wmedia_h264_enc --test intra -- --include-ignor
 `H264Encoder::high` takes the same arguments as `with_tools` followed by a nonzero slice count. Use CABAC. The current High subset uses 8-bit 4:2:0, flat scaling and 4×4 transforms. Each access unit contains one to sixteen row slices, at most one per macroblock row. Wasm supports a single slice.
 
 Each slice owns its reference, entropy state and motion search. Multi-slice encoding uses scoped workers including the caller, with no global pool. AQ statistics are local to a slice. Prediction and filtering respect independent slice boundaries. A frame commits all references together after the complete packet fits the VBV budget. The optional contiguous reconstruction is assembled on first access. Slice count can change the encoded bytes and compression efficiency.
+
+### Shared scheduling
+
+On native targets, enable the optional `rayon` feature (`h264_rayon` on the facade) and pass an application-owned `Arc<rayon_core::ThreadPool>` to `encoder.set_slice_pool(Some(pool))`. Multiple sessions can share the same fixed worker budget. Pass `None` to restore scoped workers. The pool schedules the existing slice partition, so a different worker count does not change the bitstream. A single-slice encoder always uses the caller. The encoder never initializes a global pool.
