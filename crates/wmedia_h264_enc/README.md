@@ -1,8 +1,16 @@
 # wmedia_h264_enc
 
-A pure Rust H.264 encoder for 8-bit progressive YUV420P. Fractional luma motion search and prediction use NEON on supported little-endian AArch64 processors, with portable scalar fallback. Each accepted frame immediately produces one Annex B access unit. IDRs include SPS and PPS. The stream snapshot carries configuration for late consumers.
+A pure Rust H.264 encoder for 8-bit progressive YUV420P. Fractional luma motion search and prediction use NEON on supported little-endian AArch64 processors, with portable scalar fallback. By default each accepted frame immediately produces one Annex B access unit. IDRs include SPS and PPS. The stream snapshot carries configuration for late consumers.
 
-## Live IDR/P encoding
+## Buffering and lookahead
+
+All constructors default to `EncodingMode::ZeroLatency`, including the historical `live` constructor. Use `set_encoding_mode` before the first submission or after reset. `Live` inspects ten future pictures and `Recording` forty. Provide at least 11 or 41 input pool slots respectively. A successful submission retains one frame until its packet is returned. Query `in_flight()` for the current count. When full, drain before retrying. Call `finish` and receive up to `Output::End` even for a short clip.
+
+The first buffered implementation uses a 32×18 luma preview, histogram changes and a following frame to distinguish cuts from flashes. It protects long-lived anchors and spends less on transient frames outside CQP. These are frame-level heuristics. The stream still uses display-order IDR/P pictures, PTS equals DTS, and no frame parallelism or B-frames are active. Extra queueing delay is independent of encoding time.
+
+Queued controls take effect on their designated input. A buffered encode error is reported on receive and blocks further output until reset. Reset discards queued pictures and unapplied controls. The immediate mode returns a rejected input to the caller on encode failure.
+
+## Immediate IDR/P encoding
 
 ```rust
 use wmedia_core::{TimeBase,Video};
@@ -21,7 +29,7 @@ The GOP length includes the IDR. The next accepted frame consumes an IDR request
 - One filtered short-term reference, 16×16 full-pel diamond search within ±16 samples, chroma interpolation, motion-vector prediction, CAVLC residuals and P_Skip. The reconstructed planes include in-loop filtering.
 - `Cqp` sets the slice QP. `Crf` adjusts a base factor by sparse luma activity and picture type. Both accept 0–51. The factor is specific to this encoder.
 - `Cbr` starts with a full bit budget. Each accepted frame refills it at the nominal frame interval, carrying fractional bits. The controller adjusts QP, retries over-budget frames up to QP 51 and adds filler NALs for unused credit when space permits. An impossible frame returns `SubmitError::Failed(frame, Error::BufferExceeded)`. Re-encoding can increase latency. Targets are capped at 50 Mbit/s and buffers at 62.5 Mbit. The buffer must hold at least one nominal interval and the interval must allow at least 48 bits.
-- This is an initial frame-level controller. No wall-clock pacing, HRD signalling or lookahead. Signalled level alone does not guarantee rate conformance.
+- This is an initial frame-level controller. No wall-clock pacing or HRD signalling. Signalled level alone does not guarantee rate conformance.
 
 ## Optional coding tools
 

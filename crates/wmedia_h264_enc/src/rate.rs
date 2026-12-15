@@ -62,6 +62,10 @@ impl Controller {
         Ok(rc)
     }
 
+    pub fn fixed_qp(&self) -> bool {
+        matches!(self.mode, RateControl::Cqp(_))
+    }
+
     pub fn reset(&mut self) {
         self.fraction = 0;
         self.qp = 26;

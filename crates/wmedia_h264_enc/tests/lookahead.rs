@@ -1,0 +1,147 @@
+//! Bounded submission, control boundaries and delayed output.
+use wmedia_core::{
+    Encoder, Frame, FramePool, Output, Session, SubmitError, TimeBase, Timestamp, Video, Yuv420p,
+};
+use wmedia_h264_enc::{EncodingMode, Error, H264Encoder, RateControl};
+
+fn size() -> Video {
+    Video {
+        width: 32.try_into().unwrap(),
+        height: 18.try_into().unwrap(),
+    }
+}
+fn time() -> TimeBase {
+    TimeBase::new(1, 60).unwrap()
+}
+fn open(mode: EncodingMode, rate: RateControl) -> H264Encoder {
+    let mut encoder = H264Encoder::live(size(), time(), time(), 60, rate).unwrap();
+    assert_eq!(encoder.encoding_mode(), EncodingMode::ZeroLatency);
+    encoder.set_encoding_mode(mode).unwrap();
+    encoder
+}
+fn input(pool: &mut FramePool<Yuv420p>, n: i64, luma: u8) -> Frame<Yuv420p> {
+    let mut frame = pool.try_acquire().unwrap();
+    frame.plane_mut(0).unwrap().0.fill(luma);
+    let mut frame = frame.freeze();
+    frame.pts = Some(Timestamp {
+        ticks: n,
+        time_base: time(),
+    });
+    frame
+}
+fn check(encoder: &mut H264Encoder, n: i64, idr: bool) -> usize {
+    let Output::Ready(packet) = encoder.receive().unwrap() else {
+        panic!()
+    };
+    assert_eq!(packet.timing.pts, Some(n));
+    assert_eq!(packet.timing.dts, Some(n));
+    assert_eq!(packet.flags.random_access, idr);
+    packet.data.len()
+}
+
+#[test]
+fn queued_controls_survive_full_and_do_not_rewrite_earlier_frames() {
+    for mode in [EncodingMode::Live, EncodingMode::Recording] {
+        let mut enc = open(
+            mode,
+            RateControl::Cbr {
+                bitrate: 480_000,
+                vbv_buffer: 480_000,
+            },
+        );
+        let depth = mode.lookahead();
+        let mut pool = FramePool::new(size(), depth + 2).unwrap();
+        for n in 0..=depth {
+            enc.send(input(&mut pool, n as i64, 100)).unwrap();
+            assert_eq!(enc.in_flight(), n + 1);
+            if n < depth {
+                assert!(matches!(enc.receive(), Ok(Output::NeedInput)));
+            }
+        }
+        enc.request_idr();
+        enc.set_bitrate(240_000).unwrap();
+        assert!(enc.set_bitrate(0).is_err());
+        assert!(enc.set_encoding_mode(EncodingMode::ZeroLatency).is_err());
+        let last = depth as i64 + 1;
+        let Err(SubmitError::Full(retry)) = enc.send(input(&mut pool, last, 100)) else {
+            panic!()
+        };
+        assert_eq!(check(&mut enc, 0, true), 1000);
+        enc.send(retry).unwrap();
+        enc.finish().unwrap();
+        enc.finish().unwrap();
+        assert!(matches!(
+            enc.send(input(&mut pool, 99, 0)),
+            Err(SubmitError::Finished(_))
+        ));
+        for i in 1..last {
+            assert_eq!(check(&mut enc, i, false), 1000);
+        }
+        assert_eq!(check(&mut enc, last, true), 500);
+        assert_eq!(enc.in_flight(), 0);
+        assert!(matches!(enc.receive(), Ok(Output::End)));
+        enc.reset().unwrap();
+        enc.set_encoding_mode(EncodingMode::ZeroLatency).unwrap();
+        enc.send(input(&mut pool, 100, 60)).unwrap();
+        assert_eq!(check(&mut enc, 100, true), 500);
+    }
+}
+
+#[test]
+fn short_tail_distinguishes_flash_from_cut_and_preserves_cqp() {
+    let mut enc = open(EncodingMode::Live, RateControl::Cqp(24));
+    let mut pool = FramePool::new(size(), 6).unwrap();
+    for (n, value) in [10, 10, 235, 10, 150, 150].into_iter().enumerate() {
+        enc.send(input(&mut pool, n as i64, value)).unwrap();
+    }
+    enc.finish().unwrap();
+    for n in 0..6 {
+        check(&mut enc, n, n == 0 || n == 4);
+        assert_eq!(enc.last_qp(), Some(24));
+    }
+    assert!(matches!(enc.receive(), Ok(Output::End)));
+}
+
+#[test]
+fn reset_releases_frames_and_clears_pending_control_and_errors() {
+    let mut enc = open(
+        EncodingMode::Live,
+        RateControl::Abr {
+            bitrate: 2880,
+            vbv_buffer: 48,
+        },
+    );
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    enc.send(input(&mut pool, 0, 123)).unwrap();
+    assert!(pool.try_acquire().is_none());
+    enc.finish().unwrap();
+    for _ in 0..2 {
+        assert!(matches!(enc.receive(), Err(Error::BufferExceeded)));
+    }
+    assert_eq!(enc.in_flight(), 1);
+    enc.reset().unwrap();
+    assert!(pool.try_acquire().is_some());
+    assert!(matches!(enc.receive(), Ok(Output::NeedInput)));
+    enc.finish().unwrap();
+    assert!(matches!(enc.receive(), Ok(Output::End)));
+}
+
+#[test]
+fn longer_reuse_protects_the_anchor() {
+    let mut qps = Vec::new();
+    for mode in [
+        EncodingMode::ZeroLatency,
+        EncodingMode::Live,
+        EncodingMode::Recording,
+    ] {
+        let mut enc = open(mode, RateControl::Crf(28));
+        let mut pool = FramePool::new(size(), 1).unwrap();
+        let frame = input(&mut pool, 0, 128);
+        for _ in 0..=mode.lookahead() {
+            enc.send(frame.clone()).unwrap();
+        }
+        check(&mut enc, 0, true);
+        qps.push(enc.last_qp().unwrap());
+    }
+    assert_eq!(qps, [24, 23, 22]);
+}

@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+mod lookahead;
+pub use lookahead::EncodingMode;
 mod picture;
 mod quant;
 mod rate;
@@ -42,7 +44,7 @@ pub struct CodingTools {
     pub variance_aq: bool,
 }
 
-/// Zero-delay encoder with a single output slot and one short-term reference.
+/// IDR/P encoder with one short-term reference. Defaults to immediate output.
 pub struct H264Encoder {
     stream: Arc<StreamDesc<Video>>,
     tools: CodingTools,
@@ -56,6 +58,7 @@ pub struct H264Encoder {
     force: bool,
     last_qp: Option<u8>,
     id: u16,
+    lookahead: Option<Box<lookahead::Lookahead>>,
     ready: Option<Packet<Video>>,
     finished: bool,
 }
@@ -188,6 +191,7 @@ impl H264Encoder {
             force: false,
             last_qp: None,
             id: 0,
+            lookahead: None,
             ready: None,
             finished: false,
         })
@@ -208,16 +212,23 @@ impl H264Encoder {
 
     /// Change the CBR or ABR target for the next accepted frame, preserving buffer credit.
     pub fn set_bitrate(&mut self, bits_per_second: u32) -> Result<(), Error> {
-        self.rate.set_bitrate(bits_per_second)
+        if let Some(queue) = &mut self.lookahead {
+            let mut check = self.rate;
+            check.set_bitrate(bits_per_second)?;
+            queue.next_rate = Some(bits_per_second);
+            Ok(())
+        } else {
+            self.rate.set_bitrate(bits_per_second)
+        }
     }
 
-    /// Slice quantizer of the most recently accepted frame.
+    /// Slice quantizer of the most recently encoded frame.
     pub fn last_qp(&self) -> Option<u8> {
         self.last_qp
     }
 
     /// Visible rows of the last successfully encoded frame, with padded strides.
-    /// Valid until the next accepted submission or reset.
+    /// Valid until the next successful encode or reset.
     pub fn reconstruction(&self) -> Option<[Plane<'_>; 3]> {
         self.last_qp?;
         let first = self.bands[0].planes();
@@ -247,23 +258,37 @@ impl H264Encoder {
         &self.stream
     }
 
-    fn encode(&mut self, input: &Frame<Yuv420p>) -> Result<Packet<Video>, Error> {
-        let pts = input
+    fn pts(time_base: TimeBase, input: &Frame<Yuv420p>) -> Result<Option<i64>, Error> {
+        input
             .pts
             .map(|t| {
-                t.rescale(self.stream.time_base, Rounding::Nearest)
+                t.rescale(time_base, Rounding::Nearest)
                     .map(|t| t.ticks)
                     .ok_or(Error::Range)
             })
-            .transpose()?;
-        let idr = self.force || self.position == 0;
+            .transpose()
+    }
+
+    fn encode(
+        &mut self,
+        input: &Frame<Yuv420p>,
+        idr: bool,
+        offset: i8,
+    ) -> Result<Packet<Video>, Error> {
+        let pts = Self::pts(self.stream.time_base, input)?;
         let kind = if idr {
             Slice::Idr(self.id)
         } else {
             Slice::Predicted((self.position % 16) as u8)
         };
         let frame = input.view();
-        let mut qp = self.rate.start(&frame, idr);
+        let nominal = self.rate.start(&frame, idr);
+        let start = if self.rate.fixed_qp() {
+            nominal
+        } else {
+            nominal.saturating_add_signed(offset).min(51)
+        };
+        let mut qp = start;
         let mut data = Vec::new();
         let prefix: &[u8] = if idr {
             &self.stream.codec.init_data
@@ -302,7 +327,10 @@ impl H264Encoder {
                     for band in &self.bands {
                         nal::append_annex_b(&mut data, if idr { 0x65 } else { 0x41 }, &band.rbsp)?;
                     }
-                    if self.rate.accept(&mut data, qp, all_skip, idr) {
+                    // A transient lookahead adjustment must not carry into the
+                    // controller's base QP. Preserve genuine VBV retries.
+                    let feedback = if qp == start { nominal } else { qp };
+                    if self.rate.accept(&mut data, feedback, all_skip, idr) {
                         break;
                     }
                 } else if split && payload >= limit.saturating_mul(3) / 2 {
@@ -327,7 +355,6 @@ impl H264Encoder {
             self.position = 0;
         }
         self.position = (self.position + 1) % self.interval;
-        self.force = false;
         Ok(Packet {
             stream: self.stream.clone(),
             data: data.into(),
@@ -349,6 +376,9 @@ impl Session for H264Encoder {
     }
     fn reset(&mut self) -> Result<(), Error> {
         self.ready = None;
+        if let Some(queue) = &mut self.lookahead {
+            queue.clear();
+        }
         self.finished = false;
         self.id = 0;
         self.position = 0;
@@ -366,14 +396,22 @@ impl Encoder for H264Encoder {
         if self.finished {
             return Err(SubmitError::Finished(frame));
         }
-        if self.ready.is_some() {
+        if self.ready.is_some() || self.lookahead.as_ref().is_some_and(|l| l.full()) {
             return Err(SubmitError::Full(frame));
         }
         if frame.view().size() != self.stream.media {
             return Err(SubmitError::Unsupported(frame));
         }
-        match self.encode(&frame) {
+        if let Some(queue) = &mut self.lookahead {
+            if let Err(error) = Self::pts(self.stream.time_base, &frame) {
+                return Err(SubmitError::Failed(frame, error));
+            }
+            queue.push(frame, std::mem::take(&mut self.force));
+            return Ok(());
+        }
+        match self.encode(&frame, self.force || self.position == 0, 0) {
             Ok(packet) => {
+                self.force = false;
                 self.ready = Some(packet);
                 Ok(())
             }
@@ -381,6 +419,11 @@ impl Encoder for H264Encoder {
         }
     }
     fn receive(&mut self) -> Result<Output<Packet<Video>>, Error> {
+        if let Some(mut queue) = self.lookahead.take() {
+            let output = queue.receive(self);
+            self.lookahead = Some(queue);
+            return output;
+        }
         Ok(match self.ready.take() {
             Some(packet) => Output::Ready(packet),
             None if self.finished => Output::End,
