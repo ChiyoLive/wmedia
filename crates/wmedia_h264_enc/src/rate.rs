@@ -8,6 +8,13 @@ pub enum RateControl {
     Cqp(u8),
     /// Quality factor in 0..=51. Higher values trade quality for fewer bits.
     Crf(u8),
+    /// Target average bits per second with a bounded burst and no filler.
+    Abr {
+        /// Target bits per second.
+        bitrate: u32,
+        /// Maximum accumulated bit credit.
+        vbv_buffer: u32,
+    },
     /// Nominal bits per second and capacity in bits. No HRD signalling.
     Cbr {
         /// Target bits per second.
@@ -42,6 +49,10 @@ impl Controller {
             RateControl::Cbr {
                 bitrate,
                 vbv_buffer,
+            }
+            | RateControl::Abr {
+                bitrate,
+                vbv_buffer,
             } => {
                 rc.credit = vbv_buffer.into();
                 rc.set_bitrate(bitrate)?;
@@ -55,16 +66,21 @@ impl Controller {
         self.fraction = 0;
         self.qp = 26;
         self.applied_bitrate = None;
-        if let RateControl::Cbr { vbv_buffer, .. } = self.mode {
+        if let RateControl::Cbr { vbv_buffer, .. } | RateControl::Abr { vbv_buffer, .. } = self.mode
+        {
             self.credit = vbv_buffer.into();
         }
     }
 
     pub fn set_bitrate(&mut self, rate: u32) -> Result<(), Error> {
-        let RateControl::Cbr {
+        let (RateControl::Cbr {
             bitrate,
             vbv_buffer,
-        } = &mut self.mode
+        }
+        | RateControl::Abr {
+            bitrate,
+            vbv_buffer,
+        }) = &mut self.mode
         else {
             return Err(Error::Range);
         };
@@ -83,7 +99,9 @@ impl Controller {
 
     pub fn payload_limit(&self, overhead: usize) -> usize {
         match self.mode {
-            RateControl::Cbr { .. } => (self.credit as usize / 8).saturating_sub(overhead),
+            RateControl::Cbr { .. } | RateControl::Abr { .. } => {
+                (self.credit as usize / 8).saturating_sub(overhead)
+            }
             _ => usize::MAX,
         }
     }
@@ -91,7 +109,16 @@ impl Controller {
     pub fn start(&self, frame: &FrameRef<'_, Yuv420p>, idr: bool) -> u8 {
         match self.mode {
             RateControl::Cqp(q) => q,
-            RateControl::Cbr { bitrate, .. } => {
+            RateControl::Abr { bitrate, .. } if self.applied_bitrate.is_none() => {
+                // Cold start from pixels per available bit. The first IDR
+                // should leave room for motion before feedback is available.
+                let (n, d) = self.interval.ratio();
+                let size = frame.size();
+                let pixels = f64::from(size.width.get()) * f64::from(size.height.get());
+                let bpp = f64::from(bitrate) * f64::from(n) / (pixels * f64::from(d));
+                (11.0 - 4.0 * bpp.log2()).round().clamp(12., 46.) as u8
+            }
+            RateControl::Cbr { bitrate, .. } | RateControl::Abr { bitrate, .. } => {
                 // React on the affected input, including a simultaneous IDR.
                 // Approximate +6 QP per halving, capped at two halvings.
                 let previous = self.applied_bitrate.unwrap_or(bitrate);
@@ -133,11 +160,15 @@ impl Controller {
     }
 
     // Only commit the controller after the complete access unit fits.
-    pub fn accept(&mut self, data: &mut Vec<u8>, qp: u8, all_skip: bool) -> bool {
-        let RateControl::Cbr {
+    pub fn accept(&mut self, data: &mut Vec<u8>, qp: u8, all_skip: bool, idr: bool) -> bool {
+        let (RateControl::Cbr {
             bitrate,
             vbv_buffer,
-        } = self.mode
+        }
+        | RateControl::Abr {
+            bitrate,
+            vbv_buffer,
+        }) = self.mode
         else {
             return true;
         };
@@ -153,6 +184,26 @@ impl Controller {
         let capacity = u64::from(vbv_buffer);
         self.credit = self.credit - bits + target;
         let excess = self.credit.saturating_sub(capacity);
+        if matches!(self.mode, RateControl::Abr { .. }) {
+            self.credit = self.credit.min(capacity);
+            // Repay a burst gradually instead of comparing an IDR with a
+            // single P-frame budget. Never let a static run drive QP to zero.
+            let debt = capacity - self.credit;
+            let goal = target - (debt / 24).min(target / 2);
+            let step = if idr {
+                if bits > target * 16 { 4 } else { 2 }
+            } else if bits > goal * 2 {
+                3
+            } else if bits > goal * 5 / 4 {
+                1
+            } else if !all_skip && bits < goal * 3 / 4 {
+                -1
+            } else {
+                0
+            };
+            self.qp = (i32::from(qp) + step).clamp(14, 51) as u8;
+            return true;
+        }
         // Filler data NAL. Carry sub-byte rounding through the buffer.
         if excess != 0 && self.credit - target >= excess.div_ceil(8).max(6) * 8 {
             let bytes = excess.div_ceil(8).max(6);

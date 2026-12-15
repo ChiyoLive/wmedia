@@ -408,7 +408,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         "zero" => {
             tools.entropy = wmedia_h264_enc::Entropy::Cavlc;
             let bitrate = arg(2)?.parse()?;
-            RateControl::Cbr {
+            RateControl::Abr {
                 bitrate,
                 vbv_buffer: bitrate,
             }

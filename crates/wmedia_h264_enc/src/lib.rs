@@ -206,7 +206,7 @@ impl H264Encoder {
         self.force = true;
     }
 
-    /// Change the CBR target for the next accepted frame, preserving buffer credit.
+    /// Change the CBR or ABR target for the next accepted frame, preserving buffer credit.
     pub fn set_bitrate(&mut self, bits_per_second: u32) -> Result<(), Error> {
         self.rate.set_bitrate(bits_per_second)
     }
@@ -302,7 +302,7 @@ impl H264Encoder {
                     for band in &self.bands {
                         nal::append_annex_b(&mut data, if idr { 0x65 } else { 0x41 }, &band.rbsp)?;
                     }
-                    if self.rate.accept(&mut data, qp, all_skip) {
+                    if self.rate.accept(&mut data, qp, all_skip, idr) {
                         break;
                     }
                 } else if split && payload >= limit.saturating_mul(3) / 2 {

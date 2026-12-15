@@ -400,3 +400,35 @@ fn pool_can_change_between_frames_without_changing_packets() {
         );
     }
 }
+
+#[test]
+fn abr_respects_credit_without_padding_and_restarts_deterministically() {
+    let mut enc = live(RateControl::Abr {
+        bitrate: 240_000,
+        vbv_buffer: 240_000,
+    });
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let frame = pool.try_acquire().unwrap().freeze();
+    enc.send(frame.clone()).unwrap();
+    let first = drain(&mut enc);
+    assert!(first.0 && first.1 < 1000);
+    enc.set_bitrate(120_000).unwrap();
+    assert!(enc.set_bitrate(0).is_err());
+    for _ in 0..10 {
+        enc.send(frame.clone()).unwrap();
+        assert!(drain(&mut enc).1 < 500);
+    }
+    enc.set_bitrate(240_000).unwrap();
+    enc.reset().unwrap();
+    enc.send(frame.clone()).unwrap();
+    assert_eq!(drain(&mut enc), first);
+    let mut limited = live(RateControl::Abr {
+        bitrate: 1440,
+        vbv_buffer: 48,
+    });
+    assert!(matches!(
+        limited.send(frame),
+        Err(SubmitError::Failed(_, Error::BufferExceeded))
+    ));
+    assert!(limited.reconstruction().is_none());
+}
