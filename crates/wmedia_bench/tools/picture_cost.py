@@ -8,6 +8,27 @@ import sys
 import tempfile
 
 
+def b_sizes(packets, limit):
+    # The benchmark assigns consecutive PTS from zero. Each anchor starts a
+    # group and all following pictures with lower PTS belong to it. A reference
+    # midpoint can have PTS equal to its decode index in a three-B group.
+    order = [int(p["pts"]) for p in packets]
+    if sorted(order) != list(range(len(order))):
+        raise ValueError("expected consecutive benchmark PTS")
+    anchor = -1
+    sizes = []
+    for index, (pts, packet) in enumerate(zip(order, packets)):
+        if index > anchor:
+            if not index <= pts <= index + limit:
+                raise ValueError("invalid anchor interval")
+            anchor = pts
+        else:
+            if pts >= anchor or packet["idr"] == "true":
+                raise ValueError("invalid B group")
+            sizes.append(int(packet["packet_bytes"]))
+    return sizes
+
+
 def costs(encoder, directory, row, b_frames, mb_tree=False, rdo=False, angles=False):
     mode, clip, point = (row[k] for k in ("mode", "clip", "point"))
     tools = "modes" if mode == "zero" else "aq"
@@ -39,9 +60,7 @@ def costs(encoder, directory, row, b_frames, mb_tree=False, rdo=False, angles=Fa
         raise ValueError(f"invalid packet accounting {mode} {clip} {point}")
     result = [mode, clip, point, idr, inter, round(100 * idr / len(stream), 2)]
     if b_frames:
-        # A future anchor moves ahead of its group. All disposable B
-        # packets follow their display index by exactly one decode slot.
-        b = [int(p["packet_bytes"]) for p in packets if int(p["pts"]) < int(p["frame"])]
+        b = b_sizes(packets, b_frames)
         result.extend([len(b), sum(b)])
     return result
 

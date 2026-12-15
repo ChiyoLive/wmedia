@@ -73,7 +73,7 @@ Cargo workspace 采用 Rust 2024。门面 `wmedia` 默认仅导出 `wmedia_core`
 
 当前已实现核心契约、CPU 帧池、时间换算、支持标量和 NEON 内核的 H.264 编码、[封装](crates/wmedia_format/README.md)与[性能测试台](crates/wmedia_bench/README.md)。保留 P0 全帧内构造函数。P1 直播路径采用 Constrained Baseline、单 slice、CAVLC、一个短期参考帧、16×16 整像素运动搜索、P_Skip 与环路去块。支持固定 QP、按画面细节调整的初版 CRF 和按标称帧间隔补充预算的 CBR/VBV。预算不足时提高 QP 重试，仍无法容纳时退回输入。没有 HRD 信令或基于实际采集间隔的码率保证。
 
-P2.2 通过 `H264Encoder::with_tools` 显式配置 `CodingTools`。原有 `live` 构造函数保留 CAVLC 和整像素基线。CABAC 对应 Main Profile，初始化参数在创建流描述时确定。亚像素搜索、模式决策和方差 AQ 可以独立启用。单线程标量路径的[实测结果](crates/wmedia_bench/results/p22_review.md)用于评估码率、画质与计算量。[Apple Silicon 对照](crates/wmedia_bench/results/batch_review.md)使用 `H264Encoder::high`，启用 CABAC、4×4 与 8×8 亮度变换自适应选择和独立行 slice。所有 slice 合计符合 VBV 预算后才提交整帧，无跨帧队列。帧级并行和正式验收仍待完成。
+P2.2 通过 `H264Encoder::with_tools` 显式配置 `CodingTools`。原有 `live` 构造函数保留 CAVLC 和整像素基线。CABAC 对应 Main Profile，初始化参数在创建流描述时确定。亚像素搜索、模式决策和方差 AQ 可以独立启用。单线程标量路径的[实测结果](crates/wmedia_bench/results/p22_review.md)用于评估码率、画质与计算量。[Apple Silicon 对照](crates/wmedia_bench/results/batch_review.md)使用 `H264Encoder::high`，启用 CABAC、4×4 与 8×8 亮度变换自适应选择和独立行 slice。所有 slice 合计符合 VBV 预算后才提交整帧，无跨帧队列。完整的跨参考帧并行和正式验收仍待完成。
 
 箭头从使用方指向依赖项。图中展开了门面的可选组件，第三方适配器在应用侧组合。
 
@@ -180,7 +180,7 @@ pub enum Preset { Fast, Balanced, Quality }
 
 预设不能改变模式的延迟保证。缓存模式须声明队列上限、前视和重排深度，区分 PTS 与 DTS。接收端可返回 NeedInput，finish 后须排空尾帧。强制 IDR 和改码率绑定下一次成功提交，背压不能消耗请求或改写已排队帧。
 
-[P2.6 实现与验证](crates/wmedia_bench/results/tracks_review.md)已接入 `EncodingMode`。现有构造函数默认 `ZeroLatency`，通过 `set_encoding_mode` 选择模式。Live 和 Recording 分别最多持有 11 帧和 41 帧输入，默认按显示顺序输出 IDR/P。High 配置可在共享流描述前调用 `set_b_frames(true)` 启用[自适应 B 帧](crates/wmedia_h264_enc/README.md#adaptive-b-pictures)。该模式使用两个短期参考帧，显式传递显示顺序，重排深度最多一帧。遇到场景切换、闪光、控制边界或缓冲预算不足时不配对。非参考 P 帧可保留闪光前的参考图像。预设枚举和帧级并行仍在规划中。
+[P2.6 实现与验证](crates/wmedia_bench/results/tracks_review.md)已接入 `EncodingMode`。现有构造函数默认 `ZeroLatency`，通过 `set_encoding_mode` 选择模式。Live 和 Recording 分别最多持有 11 帧和 41 帧输入，默认按显示顺序输出 IDR/P。High 配置可在共享流描述前调用 `set_b_frames(true)` 启用[自适应 B 帧](crates/wmedia_h264_enc/README.md#adaptive-b-pictures)。该模式使用两个短期参考帧，显式传递显示顺序，重排深度最多一帧。遇到场景切换、闪光、控制边界或缓冲预算不足时不配对。非参考 P 帧可保留闪光前的参考图像。预设枚举仍在规划中。
 
 [M1 的 B 帧对照实验](crates/wmedia_bench/results/b_review.md)沿用原有 x264 对照，单独报告可选路径的表现。每个 16×16 块比较前向预测、后向预测和两者的平均值。运动代价包括矢量差和预测方向的编码开销，误差接近时优先选择可用的空间直接预测。首次需要保留较早参考帧时为每个切片分配第三块图像缓冲区，后续复用。1080p 游戏录制的 SSIM 码率差缩小，但 VMAF 码率差扩大，因此默认仍使用 IDR/P。
 
@@ -198,13 +198,17 @@ P2.9 通过 `set_directional_intra(true)` 为 Intra4×4 和 Intra8×8 各增加�
 
 [决策策略与实测](crates/wmedia_bench/results/policy_review.md)将 P 帧参考深度与 B 帧重排解耦。High 会话可通过 `set_p_references` 选择 `Auto`、`One` 或 `Two`。默认仅在 Recording 开启重排和 RDO 时搜索两个参考帧。`Two` 允许在无 B 帧时声明两个短期参考位置，保持显示顺序输出。应在配置容量与重排后取得流描述快照。改变搜索代价、RDO 或时间预算不会替换快照。
 
-解码图像缓冲区（DPB）按 GOP 内的显示位置标识两个参考帧，像素按切片存储。仅在整帧通过 VBV 检查后提交。前瞻、编码和时域 AQ 共享已确定的 B 帧组。可选的 `b_dependency_strength` 根据 B 帧对已重建的过去参考帧和未来 P 帧源图像的匹配程度，进一步保护未来 P 帧。默认值为零。当前 B 帧均不作参考，按位置设置 QP 偏移仍属于平坦的 B 帧结构。
+解码图像缓冲区（DPB）按 GOP 内的显示位置标识两个参考帧，像素按切片存储。仅在整帧通过 VBV 检查后提交。前瞻、编码和时域 AQ 共享已确定的 B 帧组。可选的 `b_dependency_strength` 根据 B 帧对已重建的过去参考帧和未来 P 帧源图像的匹配程度，进一步保护未来 P 帧。默认值为零。默认 B 帧不作参考。
 
 经验权重通过 H.264 专属的 `Tuning` 分组开放，保留经过实测的默认值。码流语法、内存边界和时间戳约束由编码器保证。首次输入前或重置后可原子更新策略。Live 优先评估游戏运动，单独检查相机和桌面。可选的 `Tuning::live_game()` 对零运动增加少量代价。原生平台上的 `set_live_search_budget` 按已输出帧的耗时调整后续搜索深度，保留匹配和分块门槛。预算只覆盖接收阶段，默认关闭，启用后码流可能随负载变化。
 
-三条主线的验收标准不变。P 帧已有 16×16、16×8、8×16 和 8×8 分块，B 帧目前仅有 16×16。下一步分别评估更小的 P 分块、B 分块和参考 B 帧。扩大 DPB 或引入帧级并行之前，先确定 SPS、重排时延、内存上限和参考行就绪条件。
+[分块、分层预测与并行实验](crates/wmedia_bench/results/partition_review.md)沿用三条主线的原验收标准。B 帧默认选择 16×16，设置 `b_prediction.partition_cost` 后增加 16×8、8×16、8×8。各分区复用两张参考帧的整块运动搜索结果，分别选择前向、后向或双向预测。P 帧已有 16×16、16×8、8×16 和 8×8，设置 `motion.subpartition_cost` 后，High RDO 可在 8×8 内测试 8×4、4×8 和 4×4。RDO 比较整宏块的重建 YUV 失真和 CABAC 代价。两个开关默认关闭。
 
-启用重排时，输入 PTS 在换算后必须严格递增。首个 DTS 比首个 PTS 提前一个标称帧间隔，其余解码时刻使用前一份输入的时间戳，保留采集间隔。编码器按解码顺序交付数据包。MP4、fMP4 和 FLV 支持非负的显示时间偏移，音频与视频使用同一解码时间原点。消费者从 IDR 开始，按显示时间丢弃更早的音频。
+High 缓存会话可在 `set_max_b_frames(3)` 后启用 `set_b_pyramid(true)`。完整组按 P4、参考 B2、B1、B3 编码，短组保留平坦结构。SPS 声明四个短期参考位置和两帧重排深度。编码侧按需增加一张中间参考图像。P 预测列表跳过中间 B 帧，P 的 QP 交替计数只随 P 参考帧推进。启用时域 AQ 和 B 依赖分析后，先把两侧 B 帧的依赖传给中间参考帧，再把累计依赖传给未来 P 帧。更远的组尚未确定，仍按显示顺序估算。
+
+启用重排时，输入 PTS 换算后必须严格递增。平坦组的初始 DTS 提前一个标称周期。分层模式预留两个解码时隙，即使短尾没有完整组也保持此约定。初始时隙结束后依次使用输入 PTS，保留采集间隔。按解码顺序交付数据包。MP4、fMP4 和 FLV 支持非负的显示时间偏移，音频与视频使用同一解码时间原点。消费者从 IDR 开始，按显示时间丢弃更早的音频。
+
+原生 Rayon 会话有两个独立的可选并行策略，均使用应用提供的共享线程池。只有当前决策不依赖最新输入的分析结果时，`set_parallel_lookahead` 才允许前视与编码重叠。`set_parallel_b_frames` 可并行编码两张只读已提交参考帧的非参考 B 帧，额外保留一张工作图像和一份切片输出。按解码顺序重新核对 QP 和 VBV，条件不符就重新编码。开启计时反馈时两种并行均停用。任务不会延续到 receive 返回后，输入上限仍为 11 或 41。依赖尚未滤波完成的参考行的帧级并行仍待验证。
 
 ## 5. 性能架构
 

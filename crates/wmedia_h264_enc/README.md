@@ -65,7 +65,7 @@ encoder.set_b_frames(true).unwrap();
 let stream = encoder.stream().clone();
 ```
 
-Enable this experiment on a fresh or reset High session after selecting Live or Recording. The call replaces the immutable stream description. Share the new snapshot with downstream consumers. Switching back to ZeroLatency disables reordering. Input timestamps must be present and strictly increasing in the packet clock. Select a clock fine enough for the nominal frame period.
+Enable this experiment on a fresh or reset High session after selecting Live or Recording. Changing the advertised layout replaces the immutable stream description. Share the new snapshot with downstream consumers. Switching back to ZeroLatency disables reordering. Input timestamps must be present and strictly increasing in the packet clock. Select a clock fine enough for the nominal frame period.
 
 For display frames 0, 1, 2 the encoder can deliver I0, P2, B1. In frame ticks this gives PTS 0, 2, 1 and DTS −1, 0, 1. The first DTS may be negative even if no pair is ultimately selected. Consume packets in decode order and associate `reconstruction()` with the returned packet's PTS. Drain the queue on finish. Both modes keep their original input bounds.
 
@@ -75,7 +75,28 @@ In reordered Recording with RDO, eligible P macroblocks also test an older short
 
 The shorthand `set_b_frames(true)` limits each group to one B picture. Call `set_max_b_frames` with a value from 0 to 3 to disable B pictures or allow longer groups. For example, with a limit of three, I0, P4, B1, B2, B3 have PTS 0, 4, 1, 2, 3 and DTS −1, 0, 1, 2, 3. Only one future anchor waits for presentation. Reset preserves the limit. Selecting a new buffered mode while reordering is active restores the limit to one.
 
-Each slice allocates a third picture buffer when an older anchor must survive the next trial. A fourth buffer is allocated lazily for B output when another B picture follows or both anchors are needed for P prediction. A B picture uses one reference in each direction. Each 16×16 block selects a forward, backward or averaged candidate using luma error and estimated costs for vector differences and prediction direction. Spatial direct skip is used when its inferred motion matches and no coefficients remain. A disposable B picture skips deblocking and never becomes a reference. Outside fixed QP the default B offset is +9 from that picture’s own nominal QP. The final gap to a neighbouring P can differ under rate control. Set `qp.b_after_odd` and `qp.b_after_even` by the paired P reference number, and `qp.outer_b_delta` for the two outer positions of a three-B group. All B pictures remain disposable. Pairing requires motion on both sides and enough rate-control headroom. Cuts, flash detection, queued controls and the GOP boundary can shorten a group. No frame-level parallelism is implemented.
+Each slice allocates a third picture buffer when an older anchor must survive the next trial. A fourth buffer is allocated lazily for B output when another B picture follows or both anchors are needed for P prediction. A B picture uses one reference in each direction. Each 16×16 block selects a forward, backward or averaged candidate using luma error and estimated costs for vector differences and prediction direction. Spatial direct skip is used when its inferred motion matches and no coefficients remain. A disposable B picture skips deblocking and never becomes a reference. Outside fixed QP the default B offset is +9 from that picture’s own nominal QP. The final gap to a neighbouring P can differ under rate control. Set `qp.b_after_odd` and `qp.b_after_even` by the ordinal of the paired P anchor, and `qp.outer_b_delta` for the two outer positions of a three-B group. These offsets apply to disposable B pictures. Pairing requires motion on both sides and enough rate-control headroom. Cuts, flash detection, queued controls and the GOP boundary can shorten a group.
+
+### Optional partitions and hierarchical B groups
+
+Set `tuning.b_prediction.partition_cost = Some(8)` to try 16×8, 8×16 and 8×8 B partitions. Each can select either list or their average using the two whole-block motion winners. With RDO, the winner challenges the unsplit prediction on reconstructed YUV and CABAC cost. Setting `tuning.motion.subpartition_cost = Some(3)` also lets High RDO try 8×4, 4×8 and 4×4 P partitions where coarse motion differs. Both values price each extra partition in estimated bits. Both default to `None`. See [measured tradeoffs](../wmedia_bench/results/partition_review.md).
+
+```rust
+# use wmedia_h264_enc::{H264Encoder, EncodingMode};
+# fn configure(encoder: &mut H264Encoder) -> Result<(), wmedia_h264_enc::Error> {
+encoder.set_encoding_mode(EncodingMode::Recording)?;
+encoder.set_max_b_frames(3)?;
+encoder.set_b_pyramid(true)?;
+let mut tuning = encoder.tuning();
+tuning.qp.reference_b = 6;
+tuning.b_prediction.partition_cost = Some(8);
+encoder.set_tuning(tuning)?;
+let stream = encoder.stream().clone();
+# Ok(())
+# }
+```
+
+A full group emits I0, P4, B2, B1, B3 with DTS −2, −1, 0, 1, 2 in frame ticks. B2 can be referenced by B1 and B3. Short groups use disposable B pictures and retain two slots of initial DTS lead. The stream advertises four reference slots. The encoder holds up to five pictures per slice for the two P anchors, the midpoint, the last output and ongoing work. Reset preserves the option. Changing mode or reducing the limit clears it. The group planner may still select a shorter interval.
 
 ## Immediate IDR/P encoding
 
@@ -193,3 +214,5 @@ Each slice owns its reference, entropy state and motion search. Multi-slice enco
 ### Shared scheduling
 
 On native targets, enable the optional `rayon` feature (`h264_rayon` on the facade) and pass an application-owned `Arc<rayon_core::ThreadPool>` to `encoder.set_slice_pool(Some(pool))`. Multiple sessions can share the same fixed worker budget. Pass `None` to restore scoped workers. The pool schedules the existing slice partition, so a different worker count does not change the bitstream. A single-slice encoder always uses the caller. The encoder never initializes a global pool.
+
+With the native `rayon` feature, `set_parallel_lookahead(true)` allows temporal AQ of the newest queued input to run alongside an independent encoding decision. `set_parallel_b_frames(true)` allows a pair of disposable B pictures to run together when a group has at least two. This reserves one extra working picture, scratch storage and slice payloads on demand. Each output still commits in decode order. A QP mismatch or insufficient VBV credit can discard speculative work. Select these options before input or after reset. Both default to off, use only an injected pool with at least two workers, and stay inactive under a Live time budget. Neither changes queue depth. All work finishes inside receive.

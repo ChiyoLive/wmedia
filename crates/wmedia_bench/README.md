@@ -6,10 +6,16 @@ The [P2.7 review](results/tree_review.md) covers `--tools aq-tree` and the spati
 
 The [RDO and prediction review](results/rdo_review.md) compares the buffered tools. The [P-picture follow-up](results/anchor_rdo_review.md) covers QP stability, partition transforms and reference structure. The [two-reference review](results/dual_review.md) covers P reference selection, group planning, anchor allocation and Live skip checks. Append `-b`, `-b2` or `-b3` for an optional B group limit, then optionally `-rdo` and `-angles` in that order. For example, `--tools aq-tree-b-rdo-angles` combines both AQ stages, up to one B picture, RDO and directional intra search.
 
-The [policy review](results/policy_review.md) includes the Live game policy, B offsets, search limits and scheduled B dependencies. The following overrides apply only to the benchmark's `--track` command. Use command-local variables so that a later baseline run starts with defaults. The driver logs overrides to stderr.
+The [partition and concurrency review](results/partition_review.md) covers split motion, reference B groups, parallel analysis and disposable pictures. The [policy review](results/policy_review.md) includes the Live game policy, B offsets, search limits and scheduled B dependencies. The following overrides apply only to the benchmark's `--track` command. Use command-local variables so that a later baseline run starts with defaults. The driver logs overrides to stderr.
 
 | Variable | Value |
 |---|---|
+| `WMEDIA_BENCH_B_PARTITION` | Estimated price per additional B partition, requires B pictures |
+| `WMEDIA_BENCH_P_SUB` | Estimated price per P subdivision below 8×8, requires RDO |
+| `WMEDIA_BENCH_B_PYRAMID` | Reference midpoint QP offset, requires `-b3` and reserves two initial DTS slots |
+| `WMEDIA_BENCH_B_ANCHORS` | Four relative anchor costs in tenths for Recording with `aq-tree-b3-rdo`, default `10,11,16,23` |
+| `WMEDIA_BENCH_OVERLAP` | `1` overlaps independent lookahead analysis on the injected Rayon pool, requires temporal AQ |
+| `WMEDIA_BENCH_PARALLEL_B` | `1` allows disposable B pairs to run on that pool, requires `-b2` or `-b3` |
 | `WMEDIA_BENCH_B_QP` | Offsets after odd and even anchors, then the extra outer offset in a three-B group, e.g. `6,6,4` |
 | `WMEDIA_BENCH_B_DEPENDENCY` | Future anchor protection in sixteenths of a QP step, requires temporal AQ and B pictures |
 | `WMEDIA_BENCH_ZERO_PENALTY` | Signed zero displacement penalty in estimated bits, `3` selects the current game weighting |
