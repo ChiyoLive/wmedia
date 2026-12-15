@@ -86,3 +86,7 @@ See [stack samples, byte comparisons and scalar kernel timings](p23_review.md) f
 ## P2.4.1 AArch64 NEON
 
 See [NEON versus scalar](p241_review.md) for paired real footage measurements, frame budgets, motion kernel timings and the continuous bitrate test.
+
+## P2.5 Apple Silicon diagnostics
+
+The [Mac comparison](mac_review.md) covers speed, quality, deadline misses, shared workers and VBV controls under the [predefined protocol](mac_protocol.md). Matched-speed acceptance remains open.

@@ -4,7 +4,7 @@ H.264 bitstream tools shared by codecs and container adapters. This crate has no
 
 - MSB-first fixed fields, signed and unsigned Exp-Golomb, and RBSP trailing bits.
 - Annex B splitting, NAL escaping and unescaping. Callers supply complete byte sequences.
-- Constrained Baseline and Main SPS, PPS and IDR/P slice header writing. `BaselineInfo::read` probes visible dimensions, level and nominal frame interval from a progressive Baseline or Main SPS. It does not validate a whole stream.
+- Constrained Baseline, Main and 8-bit 4:2:0 High SPS, PPS and IDR/P slice header writing. `BaselineInfo::read` probes visible dimensions, level and nominal frame interval from a progressive Baseline, Main or supported High SPS. It does not validate a whole stream.
 - Intra4×4 and inter coded block patterns and CAVLC residual writing for 8-bit 4:2:0. Coefficients must already be in scan order. The caller supplies the neighbouring-block context.
 
-The syntax and numeric code assignments follow [ITU-T H.264 (05/2003)](https://www.itu.int/rec/T-REC-H.264-200305-S/en), sections 7–9, especially Tables 9-4, 9-5 and 9-7 through 9-10. Tests use external decoders only as black boxes. The `avc` module builds configuration records and four-byte length-prefixed samples from the supported Annex B subset. CABAC and full decoding are outside this initial subset.
+For the original Baseline syntax and numeric code assignments see [ITU-T H.264 (05/2003)](https://www.itu.int/rec/T-REC-H.264-200305-S/en), sections 7–9, especially Tables 9-4, 9-5 and 9-7 through 9-10. Tests use external decoders only as black boxes. The `avc` module builds configuration records and four-byte length-prefixed samples from the supported Annex B subset. CABAC and full decoding are outside this initial subset.

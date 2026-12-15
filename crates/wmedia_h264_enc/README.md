@@ -105,7 +105,7 @@ cargo test --locked --release -p wmedia_h264_enc --test intra -- --include-ignor
 
 ## High profile and slice workers
 
-`H264Encoder::high` takes the same arguments as `with_tools` followed by a nonzero slice count. Use CABAC. The current High subset uses 8-bit 4:2:0, flat scaling and 4×4 transforms. Each access unit contains one to sixteen row slices, at most one per macroblock row. Wasm supports a single slice.
+`H264Encoder::high` takes the same arguments as `with_tools` followed by a nonzero slice count. Use CABAC. The current High subset uses 8-bit 4:2:0, flat scaling and 4×4 transforms. It can seed the search with a shared translation up to 48 pixels and uses a QP-dependent motion cost. Mode decisions include an early P_Skip test on all three planes, directional chroma prediction and a signalling cost for Intra4×4 luma modes. Each access unit contains one to sixteen row slices, at most one per macroblock row. Wasm supports a single slice.
 
 Each slice owns its reference, entropy state and motion search. Multi-slice encoding uses scoped workers including the caller, with no global pool. AQ statistics are local to a slice. Prediction and filtering respect independent slice boundaries. A frame commits all references together after the complete packet fits the VBV budget. The optional contiguous reconstruction is assembled on first access. Slice count can change the encoded bytes and compression efficiency.
 

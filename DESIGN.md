@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh.md)
 
-> Status: design draft v1, P2.4.1 NEON complete, P2.4.2 AVX2 next
+> Status: design draft v1. Apple Silicon P2.5 measurements underway. Matched-speed acceptance and P2.4.2–P2.4.4 remain open.
 > License: Apache-2.0
 > Naming convention: crate, module and file names always use underscores `_`, never hyphens `-`.
 
@@ -73,7 +73,7 @@ The Rust 2024 Cargo workspace exposes `wmedia_core` by default through the `wmed
 
 Core contracts, CPU pools, time conversion, H.264 encoding with scalar and NEON kernels, [muxing](crates/wmedia_format/README.md) and the [benchmark harness](crates/wmedia_bench/README.md) are implemented. The P0 intra-only constructor remains available. P1 live encoding uses Constrained Baseline, one CAVLC slice, one short-term reference, 16×16 full-pel search, P_Skip and in-loop deblocking. Rate control includes fixed QP, an initial spatial-activity CRF heuristic and CBR/VBV refilled at the nominal frame interval. Retry over-budget pictures at higher QP and return the input if they still cannot fit. No HRD signalling or wall-clock rate guarantee is provided.
 
-P2.2 exposes `CodingTools` through `H264Encoder::with_tools`. The original `live` constructor keeps the integer-motion CAVLC control. Selecting CABAC sets up a Main profile stream before publishing the descriptor. Subpixel search, mode decisions and variance AQ are independently selectable. The [single-threaded scalar measurements](crates/wmedia_bench/results/p22_review.md) track bitrate, quality and compute cost. High profile, 8×8 transforms and real-time acceptance remain open.
+P2.2 exposes `CodingTools` through `H264Encoder::with_tools`. The original `live` constructor keeps the integer-motion CAVLC control. Selecting CABAC sets up a Main profile stream before publishing the descriptor. Subpixel search, mode decisions and variance AQ are independently selectable. The [single-threaded scalar measurements](crates/wmedia_bench/results/p22_review.md) track bitrate, quality and compute cost. The [Apple Silicon comparison](crates/wmedia_bench/results/mac_review.md) uses `H264Encoder::high` with CABAC, 4×4 transforms and independent row slices. Each frame commits only after all slices fit the VBV budget. There is no inter-frame queue. 8×8 transforms, frame parallelism and real-time acceptance remain open.
 
 Arrows point from consumers to dependencies. The diagram expands optional facade components. The application supplies third-party adapters.
 
@@ -223,6 +223,8 @@ Start with intrinsics everywhere. Use `asm!` for individual kernels only when pr
 - CI runs the scalar paths under Miri, and fuzzes decoders and demuxers with cargo-fuzz.
 
 ### 5.4 Threading model
+
+The native H.264 encoder accepts an application-owned Rayon pool through `set_slice_pool` with the optional `rayon` feature. Scoped workers are the fallback for multiple slices. Single-slice sessions run on the caller.
 
 - Encoders and decoders never create global thread pools of their own. A thread pool can be **injected from outside** (for example a shared rayon pool), so that multiple encoders in chiyocast do not each spawn their own threads and fight over the CPU.
 - Without an injected pool, support single-threaded operation or a bounded pool with explicit session lifetime. After warmup at fixed dimensions and capacity, measure allocations and copied bytes separately for pixels, shared handles, packets and the entire pipeline. Frame reuse alone cannot establish zero allocations across the pipeline.
