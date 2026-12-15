@@ -96,9 +96,26 @@ fn modes_roundtrip() {
                 entropy,
                 subpixel,
                 mode_decision: true,
+                ..CodingTools::default()
             };
             verify_tools(82, 66, &[0, 24, 41, 51], true, tools);
             verify_tools(6, 10, &[21], true, tools);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn aq_roundtrip() {
+    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+        for mode_decision in [false, true] {
+            let tools = CodingTools {
+                entropy,
+                subpixel: mode_decision,
+                mode_decision,
+                variance_aq: true,
+            };
+            verify_tools(82, 66, &[0, 1, 18, 27, 39, 50, 51], true, tools);
         }
     }
 }

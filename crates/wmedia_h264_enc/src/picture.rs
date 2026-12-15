@@ -1,3 +1,4 @@
+mod aq;
 mod cabac;
 mod decision;
 mod filter;
@@ -37,6 +38,7 @@ pub(super) enum Trial {
 
 #[derive(Default, Clone, Copy)]
 struct Meta {
+    qp: u8,
     pcm: bool,
     skip: bool,
     pattern: u8,
@@ -49,10 +51,13 @@ struct Plan<'a> {
     inter: Option<Prediction<'a>>,
     neighbours: [Option<Meta>; 2],
     price: Option<u32>,
+    delta: i8,
+    previous_delta: bool,
 }
 
 pub(super) struct Picture {
     meta: Vec<Meta>,
+    offsets: Vec<i8>,
     motion: Vec<Option<[Mv; 4]>>,
     hints: Vec<Mv>,
     local_hints: Vec<Option<Mv>>,
@@ -315,6 +320,7 @@ impl Picture {
             hints: vec![Mv::default(); w.div_ceil(motion::STRIP)],
             local_hints: vec![None; w.div_ceil(motion::TILE) * h.div_ceil(motion::TILE)],
             motion: vec![None; w.div_ceil(16) * h.div_ceil(16)],
+            offsets: Vec::new(),
             meta: vec![Meta::default(); w.div_ceil(16) * h.div_ceil(16)],
             y: Component::new(w, h, 16),
             uv: std::array::from_fn(|_| Component::new(w / 2, h / 2, 8)),
@@ -372,6 +378,9 @@ impl Picture {
         self.chroma = Quant::new(Quant::chroma_qp(qp));
         let mut state =
             (tools.entropy == Entropy::Cabac).then(|| cabac::State::new(qp, reference.is_some()));
+        let mut previous_qp = qp;
+        let mut previous_delta = false;
+        let mut quantizer = qp;
         let mut run = 0u32;
         let cols = self.y.stride / 16;
         for idx in 0..self.motion.len() {
@@ -386,6 +395,17 @@ impl Picture {
                 c.writer(w).terminate(false);
             }
             let (mx, my) = (idx % cols * 16, idx / cols * 16);
+            let qp = if tools.variance_aq {
+                self.target_qp(idx, qp)
+            } else {
+                qp
+            };
+            if qp != quantizer {
+                self.luma = Quant::new(qp);
+                self.chroma = Quant::new(Quant::chroma_qp(qp));
+                quantizer = qp;
+            }
+            let delta = qp as i8 - previous_qp as i8;
             let pred = reference.map(|r| self.search(r, y, mx, my, idx, tools.subpixel));
             let pred = if tools.mode_decision {
                 pred.and_then(|p| self.decide(y, idx, p, qp))
@@ -424,6 +444,8 @@ impl Picture {
                         [y, u, v],
                         idx,
                         Plan {
+                            delta,
+                            previous_delta,
                             p_slice: reference.is_some(),
                             inter: pred,
                             neighbours,
@@ -447,9 +469,11 @@ impl Picture {
                     c.writer(w).skip(neighbours, true);
                 }
                 self.meta[idx] = Meta {
+                    qp: previous_qp,
                     skip: true,
                     ..Meta::default()
                 };
+                previous_delta = false;
                 run += 1;
                 continue;
             }
@@ -478,6 +502,16 @@ impl Picture {
                 self.uv[0].pcm(w, u, mx / 2, my / 2, 8)?;
                 self.uv[1].pcm(w, v, mx / 2, my / 2, 8)?;
             }
+            // P_Skip, I_PCM and zero-CBP blocks cannot signal a delta.
+            // I_PCM filters at QP zero but leaves the running QP unchanged.
+            let signalled = coded && self.meta[idx].pattern != 0;
+            previous_delta = signalled && delta != 0;
+            if signalled {
+                previous_qp = qp;
+            }
+            if coded {
+                self.meta[idx].qp = previous_qp;
+            }
             run = 0;
         }
         if let Some(c) = &mut state {
@@ -500,6 +534,8 @@ impl Picture {
             inter,
             neighbours,
             price,
+            delta,
+            previous_delta,
         }: Plan<'_>,
         mut state: Option<&mut cabac::State>,
     ) -> Result<Coding, Error> {
@@ -607,6 +643,9 @@ impl Picture {
         self.meta[idx].pattern = pattern;
         if let Some(c) = &mut state {
             c.writer(w).pattern(neighbours, pattern);
+            if pattern != 0 {
+                c.writer(w).qp_delta(delta, previous_delta);
+            }
         } else {
             if intra {
                 cavlc::intra_pattern(w, pattern)?;
@@ -614,7 +653,7 @@ impl Picture {
                 cavlc::inter_pattern(w, pattern)?;
             }
             if pattern != 0 {
-                w.se(0);
+                w.se(i32::from(delta));
             }
         }
         for (i, (dx, dy)) in LUMA.into_iter().enumerate() {

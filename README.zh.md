@@ -6,7 +6,9 @@ wmedia 是一套 Rust 原生的音视频处理生态，以 [Apache-2.0](LICENSE)
 
 部分功能已在我们的跨端云导播软件 [ChiyoCast](https://chiyocast.com) 中投入使用并得到验证，但本仓库整体仍处于早期阶段，API 随时可能发生不兼容的变化。
 
-P1 已提供[纯 Rust H.264 直播编码器](crates/wmedia_h264_enc/README.md)、[核心类型](crates/wmedia_core/README.md)和 [fMP4、MP4、FLV 录制](crates/wmedia_format/README.md)。[测试台](crates/wmedia_bench/README.md)分别测量全帧内和帧间编码。[首轮帧间结果](crates/wmedia_bench/results/README.md#p1-inter-prediction)来自单线程合成序列，尚未达到 1080p60。
+P1 已提供[纯 Rust H.264 直播编码器](crates/wmedia_h264_enc/README.md)、[核心类型](crates/wmedia_core/README.md)和 [fMP4、MP4、FLV 录制](crates/wmedia_format/README.md)。[测试台](crates/wmedia_bench/README.md)分别测量全帧内和帧间编码。
+
+P2.2 增加可选的 Main Profile CABAC、四分之一像素运动估计、宏块模式决策和方差 AQ。默认仍为 CAVLC。[真实素材对照](crates/wmedia_bench/results/p22_review.md)显示压缩效率已有改善，当前标量路径尚未达到 1080p60 直播目标。
 
 ```sh
 cargo build --workspace --locked

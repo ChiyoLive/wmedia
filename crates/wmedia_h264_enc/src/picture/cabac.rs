@@ -249,8 +249,13 @@ impl Writer<'_> {
                 cbp >= 32,
             );
         }
-        if cbp != 0 {
-            self.bin(60, false);
+    }
+
+    pub fn qp_delta(&mut self, delta: i8, previous: bool) {
+        let code = 2 * delta.unsigned_abs() - u8::from(delta > 0);
+        self.bin(60 + usize::from(previous), code != 0);
+        for i in 1..=code {
+            self.bin(if i == 1 { 62 } else { 63 }, i < code);
         }
     }
 

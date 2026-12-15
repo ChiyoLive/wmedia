@@ -74,3 +74,7 @@ Before changing rate decisions or motion candidates, the implementation-only pas
 ## P2.1 review
 
 See [real footage, rate convergence and allocations](p21_review.md) for the closing measurements, input fingerprints and commands.
+
+## P2.2 coding tools
+
+See the [cumulative tool comparison](p22_review.md) for fixed-QP probes, full-tool curves and continuous CBR validation.

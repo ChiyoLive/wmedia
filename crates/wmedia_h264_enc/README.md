@@ -31,6 +31,25 @@ Enable `subpixel` to refine the integer winner at half- and quarter-sample offse
 
 Enable `mode_decision` for rate-weighted SATD comparisons between 16×16, 16×8, 8×16 and 8×8 P partitions. The encoder tries Intra4×4 on expensive P macroblocks and estimates the cost of dropping weak inter luma residuals. P_Skip still requires its inferred vector and zero coded residual. This is a single-reference approximation with a shared candidate set. It can trade quality for bitrate at the same QP.
 
+Enable `variance_aq` to adjust QP by at most three steps per macroblock. The activity is the integer log₂ of one plus visible luma variance. Weight the frame mean by activity to keep flat backgrounds from dominating screen content. Low-activity areas receive lower QPs. The offsets taper to zero at base QP 51. A skipped or zero-pattern block inherits the running QP. The slice QP remains available via `last_qp()`.
+
+```rust
+use wmedia_core::{TimeBase, Video};
+use wmedia_h264_enc::{CodingTools, Entropy, H264Encoder, RateControl};
+
+let size = Video { width: 1280.try_into().unwrap(), height: 720.try_into().unwrap() };
+let interval = TimeBase::new(1, 30).unwrap();
+let tools = CodingTools {
+    entropy: Entropy::Cabac,
+    subpixel: true,
+    mode_decision: true,
+    variance_aq: true,
+};
+let encoder = H264Encoder::with_tools(
+    size, interval, interval, 60, RateControl::Cqp(30), tools,
+).unwrap();
+```
+
 ## P2.1 scalar search and skip
 
 The integer search checks a horizontal or vertical scroll candidate within ±16 pixels after the diamond search. A staggered 16×16 luma sample grid per 256-pixel-wide strip keeps a static sidebar independent of a moving viewport. Quiet or narrow strips omit the strip candidate. A candidate must halve the sampled difference from zero motion and win on full macroblock cost to replace the local result.

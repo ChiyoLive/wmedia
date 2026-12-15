@@ -2,9 +2,9 @@ use super::{Component, Picture, Quant};
 use wmedia_dsp::h264::deblock;
 
 impl Picture {
-    pub(crate) fn filter(&mut self, qp: u8) {
+    pub(crate) fn filter(&mut self) {
         let cols = self.y.stride / 16;
-        let q = |idx: usize| if self.meta[idx].pcm { 0 } else { qp };
+        let q = |idx: usize| self.meta[idx].qp;
         for idx in 0..self.motion.len() {
             let (x, y) = (idx % cols * 16, idx / cols * 16);
             // Raster macroblock order, vertical edges before horizontal.

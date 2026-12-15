@@ -6,7 +6,9 @@ wmedia is a Rust-native audio and video processing ecosystem, released under the
 
 Parts of it are already in use, and proven, in our cross-platform cloud live production software [ChiyoCast](https://chiyocast.com). The repository as a whole, however, is still at an early stage, and its APIs may change incompatibly at any time.
 
-P1 provides a [pure Rust H.264 live encoder](crates/wmedia_h264_enc/README.md), [core types](crates/wmedia_core/README.md) and [fMP4, MP4 and FLV recording](crates/wmedia_format/README.md). The [benchmark harness](crates/wmedia_bench/README.md) measures intra and inter modes separately. The [first inter measurements](crates/wmedia_bench/results/README.md#p1-inter-prediction) use a single thread and synthetic input. The encoder falls short of 1080p60.
+P1 provides a [pure Rust H.264 live encoder](crates/wmedia_h264_enc/README.md), [core types](crates/wmedia_core/README.md) and [fMP4, MP4 and FLV recording](crates/wmedia_format/README.md). The [benchmark harness](crates/wmedia_bench/README.md) measures intra and inter modes separately.
+
+P2.2 adds optional Main profile CABAC, quarter-pel motion estimation, macroblock mode decisions and variance AQ. CAVLC remains the default. [Real footage measurements](crates/wmedia_bench/results/p22_review.md) show improved compression. The scalar encoder still falls short of the 1080p60 live target.
 
 ```sh
 cargo build --workspace --locked

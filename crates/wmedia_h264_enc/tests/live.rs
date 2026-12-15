@@ -1,6 +1,6 @@
 //! Live control and submission invariants.
 use wmedia_core::{Encoder, FramePool, Output, Session, SubmitError, TimeBase, Video};
-use wmedia_h264_enc::{Error, H264Encoder, RateControl};
+use wmedia_h264_enc::{CodingTools, Entropy, Error, H264Encoder, RateControl};
 
 fn size() -> Video {
     Video {
@@ -91,10 +91,29 @@ fn crf_adjusts_for_detail() {
 
 #[test]
 fn failed_reencode_keeps_last_reference_and_pending_request() {
-    let mut enc = live(RateControl::Cbr {
-        bitrate: 48000,
-        vbv_buffer: 1600,
+    check_failure(CodingTools::default());
+    check_failure(CodingTools {
+        entropy: Entropy::Cabac,
+        subpixel: true,
+        mode_decision: true,
+        variance_aq: true,
     });
+}
+
+fn check_failure(tools: CodingTools) {
+    let tb = TimeBase::new(1, 30).unwrap();
+    let mut enc = H264Encoder::with_tools(
+        size(),
+        tb,
+        tb,
+        4,
+        RateControl::Cbr {
+            bitrate: 48000,
+            vbv_buffer: 1600,
+        },
+        tools,
+    )
+    .unwrap();
     let mut pool = FramePool::new(size(), 1).unwrap();
     let flat = pool.try_acquire().unwrap().freeze();
     enc.send(flat).unwrap();
@@ -190,8 +209,18 @@ fn simultaneous_idr_and_rate_cut_survive_backpressure() {
 
 #[test]
 fn skips_preserve_headroom_for_a_cut_and_vbv_retries() {
+    check_cut(CodingTools::default());
+    check_cut(CodingTools {
+        entropy: Entropy::Cabac,
+        subpixel: true,
+        mode_decision: true,
+        variance_aq: true,
+    });
+}
+
+fn check_cut(tools: CodingTools) {
     let tb = TimeBase::new(1, 30).unwrap();
-    let mut enc = H264Encoder::live(
+    let mut enc = H264Encoder::with_tools(
         size(),
         tb,
         tb,
@@ -200,6 +229,7 @@ fn skips_preserve_headroom_for_a_cut_and_vbv_retries() {
             bitrate: 60_000,
             vbv_buffer: 12_000,
         },
+        tools,
     )
     .unwrap();
     let mut pool = FramePool::new(size(), 1).unwrap();
@@ -241,7 +271,7 @@ fn skips_preserve_headroom_for_a_cut_and_vbv_retries() {
 #[test]
 fn main_profile_and_packet_conversion_survive_reset() {
     use wmedia_h264::avc::AvcConfig;
-    use wmedia_h264_enc::{CodingTools, Entropy};
+
     let tb = TimeBase::new(1, 30).unwrap();
     let tools = CodingTools {
         entropy: Entropy::Cabac,

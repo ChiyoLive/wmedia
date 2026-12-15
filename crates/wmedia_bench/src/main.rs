@@ -10,7 +10,7 @@ use std::{
 };
 use wmedia_bench::{Point, bd_rate};
 use wmedia_core::{Encoder, FramePool, Output, Session, TimeBase, Timestamp, Video};
-use wmedia_h264_enc::{CodingTools, Entropy, H264Encoder, RateControl};
+use wmedia_h264_enc::{CodingTools, H264Encoder, RateControl};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -347,30 +347,14 @@ fn parse_qps(list: &str) -> Result<Vec<u8>> {
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1).peekable();
     let probe = args.next_if(|s| s == "--probe").is_some();
-    let tools = if probe {
+    let inter = probe || args.next_if(|s| s == "--inter").is_some();
+    let tools = if probe || (inter && args.next_if(|s| s == "--tools").is_some()) {
         let name = args.next().ok_or("missing tool set")?;
-        match name.to_str() {
-            Some("baseline") => CodingTools::default(),
-            Some("modes") => CodingTools {
-                entropy: Entropy::Cabac,
-                subpixel: true,
-                mode_decision: true,
-            },
-            Some("subpel") => CodingTools {
-                entropy: Entropy::Cabac,
-                subpixel: true,
-                ..CodingTools::default()
-            },
-            Some("cabac") => CodingTools {
-                entropy: Entropy::Cabac,
-                ..CodingTools::default()
-            },
-            _ => return Err("unknown tool set".into()),
-        }
+        wmedia_bench::coding_tools(name.to_str().ok_or("invalid tool set")?)
+            .ok_or("unknown tool set")?
     } else {
         CodingTools::default()
     };
-    let inter = probe || args.next_if(|s| s == "--inter").is_some();
     let qps = if probe {
         let qp = args.next().ok_or("missing probe QP")?;
         let qp = qp.to_str().ok_or("invalid QP")?.parse::<u8>()?;
@@ -387,7 +371,7 @@ fn main() -> Result<()> {
     let args = args.collect::<Vec<_>>();
     if !(5..=6).contains(&args.len()) {
         return Err(
-            "usage: wmedia_bench [--inter [--qps Q1,Q2,...] | --probe TOOLS QP] NEW_DIR WIDTH HEIGHT FPS FRAMES [INPUT.yuv]".into(),
+            "usage: wmedia_bench [--inter [--tools TOOLS] [--qps Q1,Q2,...] | --probe TOOLS QP] NEW_DIR WIDTH HEIGHT FPS FRAMES [INPUT.yuv]".into(),
         );
     }
     let num = |i: usize| -> Result<u32> { Ok(args[i].to_str().ok_or("invalid number")?.parse()?) };
@@ -415,9 +399,8 @@ fn main() -> Result<()> {
         inter,
         tools,
     };
-    if probe {
-        writeln!(run.log, "{tools:?}")?;
-    } else {
+    writeln!(run.log, "{tools:?}")?;
+    if !probe {
         run.command("x264", &["--version"])?;
     }
     run.command("ffmpeg", &["-version"])?;

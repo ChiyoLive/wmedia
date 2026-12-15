@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh.md)
 
-> Status: design draft v1, P2.1 scalar work and verification complete, P2.2 coding tools next
+> Status: design draft v1, P2.2.1–P2.2.4 complete, P2.3 profiling and DSP dispatch next
 > License: Apache-2.0
 > Naming convention: crate, module and file names always use underscores `_`, never hyphens `-`.
 
@@ -72,6 +72,8 @@ Rules:
 The Rust 2024 Cargo workspace exposes `wmedia_core` by default through the `wmedia` facade. Enable other modules by feature, for example `format` or `h264_enc`. Default software implementations stay pure Rust. Platform APIs and native third-party libraries require separate opt-ins. No path links or bundles FFmpeg or x264.
 
 Core contracts, CPU pools, time conversion, scalar H.264 encoding, [muxing](crates/wmedia_format/README.md) and the [benchmark harness](crates/wmedia_bench/README.md) are implemented. The P0 intra-only constructor remains available. P1 live encoding uses Constrained Baseline, one CAVLC slice, one short-term reference, 16×16 full-pel search, P_Skip and in-loop deblocking. Rate control includes fixed QP, an initial spatial-activity CRF heuristic and CBR/VBV refilled at the nominal frame interval. Retry over-budget pictures at higher QP and return the input if they still cannot fit. No HRD signalling or wall-clock rate guarantee is provided.
+
+P2.2 exposes `CodingTools` through `H264Encoder::with_tools`. The original `live` constructor keeps the integer-motion CAVLC control. Selecting CABAC sets up a Main profile stream before publishing the descriptor. Subpixel search, mode decisions and variance AQ are independently selectable. The [single-threaded scalar measurements](crates/wmedia_bench/results/p22_review.md) track bitrate, quality and compute cost. High profile, 8×8 transforms and real-time acceptance remain open.
 
 Arrows point from consumers to dependencies. The diagram expands optional facade components. The application supplies third-party adapters.
 
@@ -478,7 +480,10 @@ The P1 review covers correctness, architecture and known risks. Keep P1 as a bas
 | Phase | Work | Verification |
 |---|---|---|
 | P2.1 | Refine scalar motion search, accelerate P_Skip and eliminate redundant work | Test static scenes, local changes, fast scrolling, cropped edges and chroma changes. Track frame time, size and quality. See [first results](crates/wmedia_bench/results/README.md#p21-scalar-search-and-skip) and [real footage, rate convergence and allocations](crates/wmedia_bench/results/p21_review.md) |
-| P2.2 | CABAC, sub-pixel motion estimation, mode decisions and variance AQ | Measure rate-distortion and computation cost per tool. Retain the CAVLC baseline. Track the bitrate gap on real footage and the high-QP increase in P-picture size on screen content |
+| P2.2.1 | CABAC and Main profile signalling | Keep a CAVLC control. Verify I/P slices, I_PCM, P_Skip, retries and AVC framing |
+| P2.2.2 | Half- and quarter-sample motion refinement | Test six-tap luma filtering, eighth-sample chroma interpolation, edge extension and deblocking strengths |
+| P2.2.3 | Mode decisions | Use rate-weighted SATD for 16×16, 16×8, 8×16 and 8×8 inter partitions versus Intra4×4. Estimate the cost of coding weak residuals |
+| P2.2.4 | Variance AQ | Adjust macroblock QP using visible luma variance. Verify delta signalling, deblocking and VBV retries. Track [real input rate, quality and cost](crates/wmedia_bench/results/p22_review.md) |
 | P2.3 | Profile, rank hotspots and design DSP dispatch | Use game, camera and screen text clips to identify hot paths and define scalar references and kernel boundaries |
 | P2.4 | NEON, AVX2 and simd128 | Require bit equality with scalar kernels. Verify dispatch, fallback and end-to-end benefit |
 | P2.5 | Slice and frame parallelism, tuning and formal comparison with x264 | Match speed under §4.1. Also measure low latency, shared pools, scene cuts and forced IDR spikes during bitrate drops |

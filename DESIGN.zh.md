@@ -2,7 +2,7 @@
 
 [English](DESIGN.md) | 简体中文
 
-> 状态：设计草案 v1，P2.1 标量优化与验证已完成，下一步为 P2.2 编码工具
+> 状态：设计草案 v1，P2.2.1–P2.2.4 已完成，下一步为 P2.3 性能分析与 DSP 分发
 > 许可证：Apache-2.0
 > 命名约定：crate、模块、文件名一律使用下划线 `_`，不使用连字符 `-`。
 
@@ -72,6 +72,8 @@ wmedia 以 **Apache-2.0** 发布，因此：
 Cargo workspace 采用 Rust 2024。门面 `wmedia` 默认仅导出 `wmedia_core`，通过同名模块 feature 启用其他组件，例如 `format`、`h264_enc`。默认软件实现保持纯 Rust，平台 API 和第三方原生库分别显式启用。任何路径都不链接或捆绑 FFmpeg、x264。
 
 当前已实现核心契约、CPU 帧池、时间换算、标量 H.264 编码、[封装](crates/wmedia_format/README.md)与[性能测试台](crates/wmedia_bench/README.md)。保留 P0 全帧内构造函数。P1 直播路径采用 Constrained Baseline、单 slice、CAVLC、一个短期参考帧、16×16 整像素运动搜索、P_Skip 与环路去块。支持固定 QP、按画面细节调整的初版 CRF 和按标称帧间隔补充预算的 CBR/VBV。预算不足时提高 QP 重试，仍无法容纳时退回输入。没有 HRD 信令或基于实际采集间隔的码率保证。
+
+P2.2 通过 `H264Encoder::with_tools` 显式配置 `CodingTools`。原有 `live` 构造函数保留 CAVLC 和整像素基线。CABAC 对应 Main Profile，初始化参数在创建流描述时确定。亚像素搜索、模式决策和方差 AQ 可以独立启用。单线程标量路径的[实测结果](crates/wmedia_bench/results/p22_review.md)用于评估码率、画质与计算量。High Profile、8×8 变换和完整实时性能验收仍待完成。
 
 箭头从使用方指向依赖项。图中展开了门面的可选组件，第三方适配器在应用侧组合。
 
@@ -478,7 +480,10 @@ P1 轻量审查确认正确性、架构边界与已知风险。保留 P1 作为�
 | 阶段 | 工作 | 验证重点 |
 |---|---|---|
 | P2.1 | 完善标量运动搜索、快速 P_Skip、消除重复计算 | 静止、局部变化、快速滚动、裁剪边缘和色度变化。记录耗时、大小和画质，见[首轮实测](crates/wmedia_bench/results/README.md#p21-scalar-search-and-skip)及[真实素材、码率收敛与内存分配](crates/wmedia_bench/results/p21_review.md) |
-| P2.2 | CABAC、亚像素运动估计、模式决策、方差 AQ | 分别测量各工具的率失真收益和计算成本，保留 CAVLC 基线。跟踪真实素材的码率差距及录屏高 QP 下 P 帧码率反升的问题 |
+| P2.2.1 | CABAC 与 Main Profile 参数集 | 保留 CAVLC 对照。验证 I/P slice、I_PCM、P_Skip、重试与 AVC 封装 |
+| P2.2.2 | 半像素与四分之一像素运动估计 | 六抽头亮度滤波、八分之一像素色度插值、边界延拓和去块强度 |
+| P2.2.3 | 模式决策 | 按 SATD 和估算码率选择 16×16、16×8、8×16、8×8 帧间分区或 Intra4×4，比较弱残差的编码代价 |
+| P2.2.4 | 方差 AQ | 按可见亮度方差调整宏块 QP，验证差值信令、去块和 VBV 重试。跟踪[真实素材上的码率、质量与耗时](crates/wmedia_bench/results/p22_review.md) |
 | P2.3 | 性能分析、热点排序、DSP 分发设计 | 在游戏、摄像头和屏幕文字素材上定位热点，确定标量参考和内核边界 |
 | P2.4 | NEON、AVX2、simd128 | 内核与标量参考逐位一致，验证平台分发、回退和端到端收益 |
 | P2.5 | slice 与帧级并行、性能调优、正式对标 x264 | 按 §4.1 同速比较，另测低延迟、共享线程池、场景切换与降码率时的强制 IDR 峰值 |

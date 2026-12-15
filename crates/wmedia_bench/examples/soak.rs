@@ -26,7 +26,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bitrate: RATES[0],
         vbv_buffer: VBV,
     };
-    let mut encoder = H264Encoder::live(size, tb, tb, 60, mode)?;
+    let tools = match args.next() {
+        Some(name) => wmedia_bench::coding_tools(name.to_str().ok_or("invalid tool set")?)
+            .ok_or("unknown tool set")?,
+        None => Default::default(),
+    };
+    let mut encoder = H264Encoder::with_tools(size, tb, tb, 60, mode, tools)?;
     fs::create_dir(&dir)?;
     let mut stream = BufWriter::new(File::create(dir.join("stream.264"))?);
     let mut recon = BufWriter::new(File::create(dir.join("recon.yuv"))?);

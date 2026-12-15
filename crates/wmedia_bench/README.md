@@ -67,4 +67,12 @@ ffmpeg -v error -xerror -err_detect explode -i target/soak/stream.264 -fps_mode 
 
 ## Coding tool probes
 
-Use `--probe baseline 30`, `--probe cabac 30`, `--probe subpel 30` or `--probe modes 30` in place of `--inter` for a single wmedia measurement at the indicated QP. The probe checks reconstruction with FFmpeg, logs the selected configuration and writes the same metrics without running x264 or fitting a curve.
+Use `--probe TOOLS QP` in place of `--inter` for a single wmedia measurement. The probe checks reconstruction with FFmpeg, logs the selected configuration and writes the same metrics without running x264 or fitting a curve. The cumulative settings are `baseline`, `cabac`, `subpel`, `modes` and `aq`.
+
+Use `--inter --tools TOOLS` for a sweep. The x264 control stays on the original Baseline configuration to isolate changes in wmedia. An optional tool set after the input file selects the same configuration for `soak`. See the [P2.2 measurements](results/p22_review.md).
+
+```sh
+target/release/wmedia_bench --probe modes 30 target/modes30 352 288 30 300 foreman.yuv
+target/release/wmedia_bench --inter --tools aq target/all-tools 352 288 30 300 foreman.yuv
+cargo run --release --locked -p wmedia_bench --example soak -- target/soak-aq foreman.yuv aq
+```

@@ -1,0 +1,93 @@
+//! Frame-relative luma variance AQ. Use visible pixels only, once per input.
+use super::Picture;
+use wmedia_core::Plane;
+
+impl Picture {
+    pub(crate) fn prepare_aq(&mut self, plane: Plane<'_>) {
+        let cols = self.y.stride / 16;
+        self.offsets.resize(self.motion.len(), 0);
+        let (mut total, mut weight) = (0, 0);
+        for (idx, activity) in self.offsets.iter_mut().enumerate() {
+            let (x, y) = (idx % cols * 16, idx / cols * 16);
+            let w = (self.y.width - x).min(16);
+            let h = (self.y.height - y).min(16);
+            let (mut sum, mut squares) = (0u32, 0u32);
+            for j in y..y + h {
+                let start = j * plane.stride + x;
+                for &sample in &plane.data[start..start + w] {
+                    let v = u32::from(sample);
+                    sum += v;
+                    squares += v * v;
+                }
+            }
+            // At most 256 samples. Both products fit in u32.
+            let n = (w * h) as u32;
+            let variance = (squares * n - sum * sum) / (n * n);
+            *activity = (1 + variance).ilog2() as i8;
+            // Weight the log variance by activity. Uniform areas have no
+            // texture bits to give back, even when they dominate a screen.
+            let a = i32::from(*activity);
+            total += a * a;
+            weight += a;
+        }
+        let mean = ((total + weight / 2) / weight.max(1)) as i8;
+        for activity in &mut self.offsets {
+            // Protect low-variance areas. Limit changes to avoid large
+            // boundary discontinuities and expensive delta signalling.
+            *activity = ((*activity - mean) / 2).clamp(-3, 3);
+        }
+    }
+
+    pub(super) fn target_qp(&self, idx: usize, base: u8) -> u8 {
+        // Keep QP 51 as the final, maximum-compression VBV retry.
+        let room = (51 - base) as i8;
+        base.saturating_add_signed(self.offsets[idx].clamp(-room, room))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wmedia_core::Video;
+
+    #[test]
+    fn variance_ignores_stride_padding_and_protects_flat_regions() {
+        let mut picture = Picture::new(Video {
+            width: 18.try_into().unwrap(),
+            height: 10.try_into().unwrap(),
+        });
+        let mut pixels = [0u8; 320];
+        for row in pixels.as_chunks_mut::<32>().0 {
+            row[..18].fill(90);
+        }
+        picture.prepare_aq(Plane {
+            data: &pixels,
+            stride: 32,
+        });
+        assert_eq!(picture.offsets, [0, 0]);
+        for row in pixels.as_chunks_mut::<32>().0 {
+            row[16] = 255;
+            row[17] = 0;
+        }
+        picture.prepare_aq(Plane {
+            data: &pixels,
+            stride: 32,
+        });
+        assert_eq!(picture.offsets, [-3, 0]);
+        for row in pixels.as_chunks_mut::<32>().0 {
+            for pair in row[..16].as_chunks_mut::<2>().0 {
+                pair[1] = 114;
+            }
+        }
+        picture.prepare_aq(Plane {
+            data: &pixels,
+            stride: 32,
+        });
+        assert!(picture.offsets[0] < 0 && picture.offsets[1] > 0);
+        for base in 0..=51 {
+            assert!(picture.target_qp(0, base) <= base);
+            assert!((base..=51).contains(&picture.target_qp(1, base)));
+        }
+        assert_eq!(picture.target_qp(0, 51), 51);
+    }
+}

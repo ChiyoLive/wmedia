@@ -37,6 +37,8 @@ pub struct CodingTools {
     pub subpixel: bool,
     /// Compare inter partitions and Intra4x4 with a rate-weighted SATD cost.
     pub mode_decision: bool,
+    /// Redistribute slice QP by local luma variance (up to three QP steps).
+    pub variance_aq: bool,
 }
 
 /// Zero-delay encoder with a single output slot and one short-term reference.
@@ -171,6 +173,9 @@ impl H264Encoder {
             self.picture
                 .prepare_motion(frame.plane(0).ok_or(Error::Range)?, r);
         }
+        if self.tools.variance_aq {
+            self.picture.prepare_aq(frame.plane(0).ok_or(Error::Range)?);
+        }
         let mut qp = self.rate.start(&frame, idr);
         let mut data = Vec::new();
         let prefix: &[u8] = if idr {
@@ -204,7 +209,7 @@ impl H264Encoder {
                     // A rejected trial never becomes a reference. In an all-skip
                     // slice all inferred vectors and boundary strengths are zero.
                     if self.filter && !all_skip {
-                        self.picture.filter(qp);
+                        self.picture.filter();
                     }
                     break;
                 }
