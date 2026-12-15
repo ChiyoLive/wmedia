@@ -250,7 +250,10 @@ impl Picture {
     ) -> Prediction<'a> {
         let (predictor, skip) = self.predictors(index);
         let price = if self.priced_search() {
-            super::decision::lambda(qp).max(1)
+            // Very coarse quantizers should not suppress the search for a
+            // good predictor. Leave headroom for a last-resort VBV retry.
+            let cap = if !self.high && qp >= 46 { u32::MAX } else { 12 };
+            super::decision::lambda(qp).clamp(1, cap)
         } else {
             0
         };
@@ -306,6 +309,14 @@ impl Picture {
             evaluate(Mv::default(), &mut best, &mut lowest);
         }
         let hint = self.hints[x / STRIP];
+        if self.priced_search()
+            && lowest > price * 48
+            && let Some(mvs) = reference.motion[index]
+            && mvs[0] != predictor
+            && mvs[0] != Mv::default()
+        {
+            evaluate(mvs[0], &mut best, &mut lowest);
+        }
         if self.priced_search() && hint != Mv::default() && hint != predictor {
             evaluate(hint, &mut best, &mut lowest);
         }

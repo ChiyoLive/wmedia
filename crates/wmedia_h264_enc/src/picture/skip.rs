@@ -41,6 +41,15 @@ impl Picture {
             } else {
                 8
             };
+        // Avoid accepting visible motion as quantization noise. At very
+        // low Baseline rates, retain a way to shed CAVLC signalling cost.
+        let budget = if self.quiet || (!self.high && qp >= 46) {
+            budget
+        } else if self.high {
+            budget.min(16)
+        } else {
+            budget.min(24)
+        };
         // A failed probe may write inside the current macroblock. The normal
         // path reconstructs it in full and only reads completed neighbours.
         if !self
@@ -300,4 +309,30 @@ fn cropped_skip_checks_last_visible_chroma_and_copies_padding() {
     );
     assert_eq!(picture.y.pixels.last(), Some(&90));
     assert_eq!(picture.uv[1].pixels.last(), Some(&128));
+}
+
+#[test]
+fn coarse_quantization_does_not_hide_motion_in_high_profile() {
+    let size = wmedia_core::Video {
+        width: 16.try_into().unwrap(),
+        height: 16.try_into().unwrap(),
+    };
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let reference = Picture::new(size, dsp);
+    let mut picture = Picture::new(size, dsp);
+    picture.high = true;
+    let y = Plane {
+        data: &[12; 256],
+        stride: 16,
+    };
+    let uv = Plane {
+        data: &[0; 64],
+        stride: 8,
+    };
+    assert_eq!(picture.early_skip(&reference, [y, uv, uv], 0, 48), None);
+    picture.high = false;
+    assert_eq!(
+        picture.early_skip(&reference, [y, uv, uv], 0, 48),
+        Some(Mv::default())
+    );
 }

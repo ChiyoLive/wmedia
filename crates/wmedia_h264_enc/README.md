@@ -70,7 +70,7 @@ CBR and ABR retries reuse the slice allocation and motion hints. At row boundari
 
 The CBR controller responds to a bitrate drop on the next accepted frame, including a forced IDR. The starting QP increases by roughly six per halving, capped at twelve. It compares the last accepted rate with the latest request, so superseded updates and rejected submissions do not compound the increase. All-skip P pictures stop lowering QP once it reaches 26 or below. The [live diagnostic](../wmedia_bench/results/README.md#p21-local-motion-and-rate-control) reports the trade-off between peak packet size, quality and subsequent buffer use.
 
-A zero-cost luma match can bypass the transform and entropy trial only for complete macroblocks with the inferred skip vector, integral chroma positions and identical U and V. Cropped blocks and odd vectors keep the general residual path. Zero luma coefficients bypass inverse transformation. An all-skip slice has zero boundary strengths throughout.
+In the exact-match path a zero-cost luma match can bypass the transform and entropy trial only for complete macroblocks with the inferred skip vector, integral chroma positions and identical U and V. Separately, the early P_Skip probe checks visible luma and chroma error at the inferred vector. A zero-vector probe on cropped blocks copies the complete reference footprint to preserve coded padding. Zero luma coefficients bypass inverse transformation. An all-skip slice has zero boundary strengths throughout.
 
 ## P0 intra-only compatibility
 
@@ -113,7 +113,9 @@ To compare all three reconstructed planes against a separately installed FFmpeg 
 cargo test --locked --release -p wmedia_h264_enc --test intra -- --include-ignored
 ```
 
-## High profile and slice workers
+## Profiles and slice workers
+
+`H264Encoder::with_slices` accepts the same arguments as `with_tools` plus a nonzero slice count. It selects Constrained Baseline for CAVLC and Main for CABAC. Independent slices use the same rate-weighted search as High, with a more permissive zero-motion error budget on near-static regions. All three planes are checked before committing a skip. At coarse QPs the motion price and skip error budget are capped to protect moving detail. Non-High profiles lift the cap from QP 46 to leave room for tight buffer retries.
 
 `H264Encoder::high` takes the same arguments as `with_tools` followed by a nonzero slice count. Use CABAC. The High subset uses 8-bit 4:2:0 and flat scaling. With mode decisions enabled, smooth intra regions can use Intra8×8 with filtered DC, horizontal or vertical prediction. Sharp edges retain Intra4×4. Correlated whole-block inter residuals can use the 8×8 luma transform. The PPS advertises transform-size signalling. It can seed the search with a shared translation up to 48 pixels and uses a QP-dependent motion cost. Mode decisions include an early P_Skip test on all three planes, directional chroma prediction and a signalling cost for Intra4×4 luma modes. Each access unit contains one to sixteen row slices, at most one per macroblock row. Wasm supports a single slice.
 
