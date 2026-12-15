@@ -10,7 +10,7 @@ use std::{
 };
 use wmedia_bench::{Point, bd_rate};
 use wmedia_core::{Encoder, FramePool, Output, Session, TimeBase, Timestamp, Video};
-use wmedia_h264_enc::{CodingTools, H264Encoder, RateControl};
+use wmedia_h264_enc::{CodingTools, EncodingMode, H264Encoder, RateControl};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -23,6 +23,7 @@ struct Run {
     vmaf: bool,
     inter: bool,
     tools: CodingTools,
+    track: EncodingMode,
     slices: Option<std::num::NonZeroU8>,
     preset: String,
 }
@@ -125,14 +126,17 @@ impl Run {
             H264Encoder::new(self.size, base, base, qp)?
         };
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-        if matches!(mode, RateControl::Abr { .. }) {
+        if !matches!(mode, RateControl::Cqp(_)) {
             encoder.set_slice_pool(Some(std::sync::Arc::new(
                 rayon_core::ThreadPoolBuilder::new()
                     .num_threads(4)
                     .build()?,
             )));
         }
-        let mut pool = FramePool::new(self.size, 1).ok_or("cannot allocate input")?;
+        encoder.set_encoding_mode(self.track)?;
+        let depth = self.track.lookahead();
+        let mut submitted = std::collections::VecDeque::with_capacity(depth + 1);
+        let mut pool = FramePool::new(self.size, depth + 1).ok_or("cannot allocate input")?;
         let source = self.dir.join("source.yuv");
         let mut input = BufReader::new(File::open(direct.unwrap_or(&source))?);
         let mut file = BufWriter::new(File::create(self.dir.join(path))?);
@@ -146,42 +150,83 @@ impl Run {
             _ => "latency.csv".into(),
         };
         let mut timings = BufWriter::new(File::create(self.dir.join(name))?);
-        writeln!(timings, "frame,encode_ns,packet_bytes,pts,dts,idr")?;
+        if depth == 0 {
+            writeln!(timings, "frame,encode_ns,packet_bytes,pts,dts,idr")?;
+        } else {
+            writeln!(
+                timings,
+                "frame,encode_ns,packet_bytes,pts,dts,idr,latency_ns,in_flight"
+            )?;
+        }
         let mut elapsed = std::time::Duration::ZERO;
-        for t in 0..self.frames {
-            let mut frame = pool.try_acquire().ok_or("pool exhausted")?;
-            for (i, (width, height)) in self.planes().into_iter().enumerate() {
-                let (data, stride) = frame.plane_mut(i).ok_or("missing plane")?;
-                for row in data.chunks_exact_mut(stride).take(height) {
-                    input.read_exact(&mut row[..width])?;
+        let mut t = 0;
+        let mut last_idr = 0;
+        for n in 0..u64::from(self.frames) + depth.min(self.frames as usize) as u64 {
+            let sending = n < u64::from(self.frames);
+            let start;
+            if sending {
+                let mut frame = pool.try_acquire().ok_or("pool exhausted")?;
+                for (i, (width, height)) in self.planes().into_iter().enumerate() {
+                    let (data, stride) = frame.plane_mut(i).ok_or("missing plane")?;
+                    for row in data.chunks_exact_mut(stride).take(height) {
+                        input.read_exact(&mut row[..width])?;
+                    }
+                }
+                let mut frame = frame.freeze();
+                frame.pts = Some(Timestamp {
+                    ticks: n as i64,
+                    time_base: base,
+                });
+                start = Instant::now();
+                encoder
+                    .send(frame)
+                    .map_err(|e| format!("input rejected: {e:?}"))?;
+                submitted.push_back(start);
+            } else {
+                start = Instant::now();
+                if n == u64::from(self.frames) {
+                    encoder.finish()?;
                 }
             }
-            let mut frame = frame.freeze();
-            frame.pts = Some(Timestamp {
-                ticks: i64::from(t),
-                time_base: base,
-            });
-            let start = Instant::now();
-            encoder
-                .send(frame)
-                .map_err(|e| format!("input rejected: {e:?}"))?;
-            let Output::Ready(packet) = encoder.receive()? else {
-                return Err("expected immediate output".into());
-            };
+            let pending = encoder.in_flight();
+            let output = encoder.receive()?;
             let duration = start.elapsed();
             elapsed += duration;
+            let Output::Ready(packet) = output else {
+                if sending && n < depth as u64 && matches!(output, Output::NeedInput) {
+                    continue;
+                }
+                return Err("unexpected output or drain state".into());
+            };
+            let latency = submitted
+                .pop_front()
+                .ok_or("unexpected extra output")?
+                .elapsed();
             let pts = packet.timing.pts.ok_or("missing PTS")?;
             let dts = packet.timing.dts.ok_or("missing DTS")?;
             let idr = packet.flags.random_access;
-            if pts != i64::from(t) || dts != pts || idr != (!self.inter || t % 60 == 0) {
+            let required = !self.inter || t == 0 || t - last_idr >= 60;
+            if pts != i64::from(t)
+                || dts != pts
+                || (required && !idr)
+                || (depth == 0 && idr != required)
+            {
                 return Err(format!("unexpected timing or access flag at frame {t}").into());
             }
-            writeln!(
+            if idr {
+                last_idr = t;
+            }
+            write!(
                 timings,
                 "{t},{},{},{pts},{dts},{idr}",
                 duration.as_nanos(),
                 packet.data.len()
             )?;
+            if depth > 0 {
+                write!(timings, ",{},{pending}", latency.as_nanos())?;
+            }
+            writeln!(timings)?;
+            t += 1;
             file.write_all(&packet.data)?;
             let Some(recon) = &mut recon else { continue };
             for (p, (width, _)) in encoder
@@ -196,7 +241,7 @@ impl Run {
             }
         }
         encoder.finish()?;
-        if !matches!(encoder.receive()?, Output::End) {
+        if t != self.frames || !submitted.is_empty() || !matches!(encoder.receive()?, Output::End) {
             return Err("encoder did not drain".into());
         }
         if let Some(mut recon) = recon {
@@ -412,16 +457,27 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     if !matches!(height, 720 | 1080) || frames == 0 {
         return Err("invalid geometry or frame count".into());
     }
-    let mode = match arg(0)? {
+    let track = match arg(0)? {
         "zero" => {
             tools.entropy = wmedia_h264_enc::Entropy::Cavlc;
+            EncodingMode::ZeroLatency
+        }
+        "live" => EncodingMode::Live,
+        "recording" => EncodingMode::Recording,
+        _ => return Err("unsupported encoding mode".into()),
+    };
+    if track != EncodingMode::ZeroLatency && tools.entropy != wmedia_h264_enc::Entropy::Cabac {
+        return Err("buffered tracks require CABAC".into());
+    }
+    let mode = match track {
+        EncodingMode::ZeroLatency | EncodingMode::Live => {
             let bitrate = arg(2)?.parse()?;
             RateControl::Abr {
                 bitrate,
                 vbv_buffer: bitrate,
             }
         }
-        _ => return Err("unsupported encoding mode".into()),
+        EncodingMode::Recording => RateControl::Crf(arg(2)?.parse()?),
     };
     let run = Run {
         dir: PathBuf::from("."),
@@ -435,6 +491,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         vmaf: false,
         inter: true,
         tools,
+        track,
         slices: Some(4.try_into()?),
         preset: String::new(),
     };
@@ -537,6 +594,7 @@ fn main() -> Result<()> {
         vmaf: false,
         inter,
         tools,
+        track: EncodingMode::ZeroLatency,
         slices: high,
         preset,
     };

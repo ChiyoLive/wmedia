@@ -72,9 +72,14 @@ def measure(args, source, height, point, ours, pair):
             with latency.open() as file:
                 rows = list(csv.DictReader(file))
             ns = sorted(int(r["encode_ns"]) for r in rows)
+            latency_ns = sorted(int(r.get("latency_ns", r["encode_ns"])) for r in rows)
+            depth = max(int(r.get("in_flight",1)) for r in rows)
+            if depth != {"zero":1, "live":11, "recording":41}[args.mode]:
+                raise ValueError("wrong queue depth")
+            print(f"max_in_flight={depth}", file=sys.stderr)
             if len(ns) != 120 or sum(int(r["packet_bytes"]) for r in rows) != len(stream):
                 raise ValueError("packet count or length")
-            times = [120e9/sum(ns), ns[113]/1e6, ns[118]/1e6, sum(n*60 > 1e9 for n in ns)]
+            times = [120e9/sum(ns), latency_ns[113]/1e6, latency_ns[118]/1e6, sum(n*60 > 1e9 for n in latency_ns)]
         metrics = [""] * 3
         if args.test == "quality":
             metrics = verify(cwd, source, height, ours)

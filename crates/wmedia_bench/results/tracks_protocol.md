@@ -26,8 +26,8 @@ python3 "$B/tools/tracks.py" zero quality --tools modes "$D"/{game,camera,screen
 target/release/examples/track_bd quality.csv
 ```
 
-Use `confirm` for the repeated speed ladder. Compare bitstream hashes against verified encodes. Use `--side reference` for reference-only runs with `live` or `recording` until each candidate exists. The POSIX driver measures individual process costs via wait4. x264 CLI does not provide per-frame latency. Quality runs include separate reconstruction output and are excluded from process comparisons.
+Use `confirm` for the repeated speed ladder. Compare bitstream hashes against verified encodes. Use `live` or `recording` in place of `zero`, with `--tools aq` and without `--openh264`. Use `--side reference` or `--side candidate` to isolate an encoder. The POSIX driver measures individual process costs via wait4. x264 CLI does not provide per-frame latency. Quality runs include separate reconstruction output and are excluded from process comparisons.
 
-The ZeroLatency candidate uses the modes tool set (CAVLC, subpixel, mode decision, no AQ) and a four-thread persistent Rayon pool.
+The ZeroLatency candidate uses the modes tool set (CAVLC, subpixel, mode decision, no AQ). The buffered candidates use High with AQ and 10 or 40 future frames. All use four independent slices and a persistent four-thread Rayon pool. Check peak outstanding inputs (1, 11, 41 respectively). Buffered p95/p99 include queue residence in an unpaced run. The late count measures residence above one frame period, which is expected for buffered modes. Quality passes include reconstruction writes and do not establish latency. The buffered encode clock excludes priming calls that produced no packet. Use the process clock including priming and drain to compare throughput.
 
 OpenH264 reports AQ disabled on parameter readback even when requested in this configuration. Pin it off and check readback. OpenH264 also warns about rate control without skips. Keep skips disabled and measure deviations. The driver checks output timestamps, lengths and IDR cadence.
