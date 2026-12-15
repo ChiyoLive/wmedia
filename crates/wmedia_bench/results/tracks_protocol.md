@@ -49,3 +49,7 @@ target/release/examples/track_bd defaults.csv ip-live.csv ip-recording.csv
 ```
 
 The [archived comparison](tracks_bframes.csv) includes the corresponding default x264 rows. Run `target/release/examples/track_bd crates/wmedia_bench/results/tracks_bframes.csv` directly on that file.
+
+## IDR and inter bytes
+
+Run `python3 crates/wmedia_bench/tools/picture_cost.py crates/wmedia_bench/results/tracks_quality.csv "$D" > costs.csv`. The driver re-encodes each wmedia point and verifies its SHA-256 before summing packet lengths by IDR flag. Reject incomplete runs. All Annex B overhead stays with its access unit. Compare with [the recorded split](tracks_cost.csv). Use the original full-stream rates for acceptance.

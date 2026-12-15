@@ -69,3 +69,21 @@ The [720p x264 diagnostic](tracks_bframes.csv) changes only the CLI option `--bf
 | medium CRF | screen720 | −1.4% | +1.4% | −1.5% |
 
 Motion content warrants testing a future reference. Recording screen720 has a +33.4% SSIM gap while x264 medium changes by just +1.4% here. Inspect intra refresh cost and the rate spent on changes between near-static pictures separately. For end-to-end reordered video, the recording path also needs to carry composition time. Its current timestamp check rejects distinct PTS and DTS.
+
+## Which pictures account for the remaining bytes?
+
+[Packet counts by type](tracks_cost.csv) use the verified wmedia bitstreams above. At CRF 27 the two IDRs account for 66.78% of screen720, 63.96% of screen1080, 12.83% of game720, 10.45% of game1080 and less than 5% of both camera sequences. Parameter sets count toward the IDR that carries them.
+
+As a diagnostic, retain the decoded quality of each point and count only its inter bytes. Use `inter_bytes × 0.004` as candidate kbps for these two-second clips, leave the reference untouched and repeat the same integration. Even with **zero IDR bytes**, game1080 SSIM BD-rate would be +39.25% for Live and +95.73% for Recording. This accounting exercise isolates direct byte savings. It ignores the effect of a better IDR on subsequent prediction and cannot count toward acceptance.
+
+Exploratory reconstruction probes on Recording screen720, CRF 27, used these alternatives to the existing adaptive 4×4 and 8×8 intra selection. No alternative changed the published settings.
+
+| Trial | kbps | PSNR (dB) | SSIM |
+|---|---:|---:|---:|
+| Current | 666.8 | 46.54 | 0.997055 |
+| Always Intra8×8 for intra blocks | 815 | 46.29 | 0.996608 |
+| Always Intra4×4 for intra blocks | 667 | 46.39 | 0.997133 |
+| Intra4×4 Hadamard cost and higher mode price | 668 | 46.52 | 0.997044 |
+| Three additional Intra4×4 directions | 657 | 46.54 | 0.997051 |
+
+Extra directions saved about 1.5% here. They increased game720 at CRF 37 from 2,385 to 2,426 kbps at almost unchanged PSNR. Varying the reference QP advantage also moved both bitrate and quality. At CRF 27, removing the advantage on a long stable run gave 604 kbps at 44.55 dB. Doubling it gave 789 kbps at 48.23 dB. Neither observation on its own establishes a coding gain.
