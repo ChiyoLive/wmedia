@@ -1,7 +1,7 @@
 use crate::{Error, bits::BitReader, nal::unescape};
 use wmedia_core::{TimeBase, Video};
 
-/// Metadata from a progressive Baseline sequence parameter set.
+/// Metadata from a progressive Baseline or Main sequence parameter set.
 #[derive(Debug, PartialEq, Eq)]
 pub struct BaselineInfo {
     /// Visible size after cropping.
@@ -23,7 +23,7 @@ impl BaselineInfo {
         }
         let raw = unescape(payload)?;
         let mut r = BitReader::new(&raw);
-        if r.bits(8)? != 66 || r.bits(8)? & 3 != 0 {
+        if !matches!(r.bits(8)?, 66 | 77) || r.bits(8)? & 3 != 0 {
             return Err(Error::Range);
         }
         let level_idc = r.bits(8)? as u8;

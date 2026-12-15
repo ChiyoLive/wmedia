@@ -1,0 +1,290 @@
+//! Binary arithmetic encoding for progressive 4:2:0 I/P slices (H.264 §9.3).
+mod tables;
+use super::{Meta, motion::Mv};
+use wmedia_h264::bits::BitWriter;
+
+#[derive(Clone)]
+pub(super) struct State {
+    // High bits hold pStateIdx, low bit holds valMPS.
+    models: [u8; 276],
+    low: u32,
+    range: u32,
+    outstanding: usize,
+    first: bool,
+}
+
+impl State {
+    pub fn new(qp: u8, inter: bool) -> Self {
+        let init = if inter {
+            &tables::INIT_P
+        } else {
+            &tables::INIT_I
+        };
+        let models = init.map(|[m, n]| {
+            let p = (((i32::from(m) * i32::from(qp)) >> 4) + i32::from(n)).clamp(1, 126) as u8;
+            if p <= 63 {
+                (63 - p) * 2
+            } else {
+                (p - 64) * 2 + 1
+            }
+        });
+        Self {
+            models,
+            low: 0,
+            range: 510,
+            outstanding: 0,
+            first: true,
+        }
+    }
+    pub fn writer<'a>(&'a mut self, w: &'a mut BitWriter) -> Writer<'a> {
+        Writer { s: self, w }
+    }
+}
+
+pub(super) struct Writer<'a> {
+    s: &'a mut State,
+    w: &'a mut BitWriter,
+}
+
+impl Writer<'_> {
+    fn emit(&mut self, bit: bool) {
+        if self.s.first {
+            self.s.first = false;
+        } else {
+            self.w.flag(bit);
+        }
+        for _ in 0..self.s.outstanding {
+            self.w.flag(!bit);
+        }
+        self.s.outstanding = 0;
+    }
+    // Resolve carry only when the entire interval is on one side.
+    fn renorm(&mut self) {
+        while self.s.range < 256 {
+            match self.s.low {
+                0..=255 => self.emit(false),
+                256..=511 => {
+                    self.s.outstanding += 1;
+                    self.s.low -= 256;
+                }
+                _ => {
+                    self.emit(true);
+                    self.s.low -= 512;
+                }
+            }
+            self.s.low *= 2;
+            self.s.range *= 2;
+        }
+    }
+    fn bin(&mut self, ctx: usize, bit: bool) {
+        let model = self.s.models[ctx];
+        let state = usize::from(model >> 1);
+        let mps = model & 1;
+        let lps = u32::from(tables::LPS[state][(self.s.range as usize >> 6) & 3]);
+        self.s.range -= lps;
+        let hit = u8::from(bit) == mps;
+        if !hit {
+            self.s.low += self.s.range;
+            self.s.range = lps;
+        }
+        self.s.models[ctx] =
+            2 * tables::NEXT[state][hit as usize] + (mps ^ u8::from(!hit && state == 0));
+        self.renorm();
+    }
+    fn bypass(&mut self, bit: bool) {
+        self.s.low *= 2;
+        if bit {
+            self.s.low += self.s.range;
+        }
+        match self.s.low {
+            0..=511 => self.emit(false),
+            512..=1023 => {
+                self.s.outstanding += 1;
+                self.s.low -= 512;
+            }
+            _ => {
+                self.emit(true);
+                self.s.low -= 1024;
+            }
+        }
+    }
+    fn exp(&mut self, mut n: u32, mut k: u32) {
+        while n >= 1 << k {
+            self.bypass(true);
+            n -= 1 << k;
+            k += 1;
+        }
+        self.bypass(false);
+        for i in (0..k).rev() {
+            self.bypass(n & (1 << i) != 0);
+        }
+    }
+    pub fn terminate(&mut self, end: bool) {
+        self.s.range -= 2;
+        if end {
+            self.s.low += self.s.range;
+            self.s.range = 2;
+        }
+        self.renorm();
+        if end {
+            self.emit(self.s.low & 512 != 0);
+            self.w.flag(self.s.low & 256 != 0);
+            // The caller supplies the final stop bit and alignment.
+            self.s.first = true;
+            self.s.low = 0;
+            self.s.range = 510;
+        }
+    }
+
+    pub fn skip(&mut self, neighbours: [Option<Meta>; 2], skip: bool) {
+        let n = neighbours.into_iter().flatten().filter(|m| !m.skip).count();
+        self.bin(11 + n, skip);
+    }
+
+    pub fn intra(&mut self, neighbours: [Option<Meta>; 2], p_slice: bool, pcm: bool) {
+        if p_slice {
+            self.bin(14, true);
+            self.bin(17, pcm);
+        } else {
+            self.bin(
+                3 + neighbours.into_iter().flatten().filter(|m| m.pcm).count(),
+                pcm,
+            );
+        }
+        if pcm {
+            self.terminate(true);
+            self.w.flag(true);
+            self.w.align_zero();
+        }
+    }
+
+    pub fn modes(&mut self, modes: [Option<u8>; 16]) {
+        for mode in modes {
+            self.bin(68, mode.is_none());
+            if let Some(rem) = mode {
+                for bit in 0..3 {
+                    self.bin(69, rem & (1 << bit) != 0);
+                }
+            }
+        }
+        self.bin(64, false); // chroma DC
+    }
+
+    pub fn inter(&mut self, neighbours: [Option<Meta>; 2], mvd: Mv) {
+        self.bin(14, false);
+        self.bin(15, false);
+        self.bin(16, false);
+        for (base, value) in [(40, mvd.0), (47, mvd.1)] {
+            let sum = neighbours
+                .into_iter()
+                .flatten()
+                .map(|m| {
+                    if base == 40 {
+                        m.mvd.0.abs()
+                    } else {
+                        m.mvd.1.abs()
+                    }
+                })
+                .sum::<i32>();
+            let mag = value.unsigned_abs();
+            self.bin(
+                base + usize::from(sum >= 3) + usize::from(sum > 32),
+                mag != 0,
+            );
+            if mag == 0 {
+                continue;
+            }
+            for i in 1..=8 {
+                self.bin(base + 2 + i.min(4), mag > i as u32);
+                if mag == i as u32 {
+                    break;
+                }
+            }
+            if mag >= 9 {
+                self.exp(mag - 9, 3);
+            }
+            self.bypass(value < 0);
+        }
+    }
+
+    pub fn pattern(&mut self, [left, top]: [Option<Meta>; 2], cbp: u8) {
+        let [a, b] = [left, top].map(|m| m.map_or(15, |m| m.pattern));
+        for i in 0..4 {
+            let l = if i & 1 == 0 {
+                a & (2 << i) != 0
+            } else {
+                cbp & (1 << (i - 1)) != 0
+            };
+            let t = if i < 2 {
+                b & (4 << i) != 0
+            } else {
+                cbp & (1 << (i - 2)) != 0
+            };
+            self.bin(
+                73 + usize::from(!l) + 2 * usize::from(!t),
+                cbp & (1 << i) != 0,
+            );
+        }
+        self.bin(
+            77 + usize::from(a >= 16) + 2 * usize::from(b >= 16),
+            cbp >= 16,
+        );
+        if cbp >= 16 {
+            self.bin(
+                81 + usize::from(a >= 32) + 2 * usize::from(b >= 32),
+                cbp >= 32,
+            );
+        }
+        if cbp != 0 {
+            self.bin(60, false);
+        }
+    }
+
+    pub fn residual(&mut self, coeffs: &[i32], left: bool, top: bool) -> u8 {
+        // coded_block_flag, significant_coeff_flag, last_significant_coeff_flag,
+        // coeff_abs_level_minus1, saturation of numDecodAbsLevelGt1.
+        let (coded, sig, last, level, cap) = match coeffs.len() {
+            16 => (93, 134, 195, 247, 4),
+            4 => (97, 149, 210, 257, 3),
+            15 => (101, 152, 213, 266, 4),
+            _ => unreachable!(),
+        };
+        let end = coeffs.iter().rposition(|&v| v != 0);
+        self.bin(
+            coded + usize::from(left) + 2 * usize::from(top),
+            end.is_some(),
+        );
+        let Some(end) = end else { return 0 };
+        for (i, &v) in coeffs[..=end].iter().enumerate() {
+            if i == coeffs.len() - 1 {
+                break;
+            }
+            self.bin(sig + i, v != 0);
+            if v != 0 {
+                self.bin(last + i, i == end);
+            }
+        }
+        let (mut ones, mut larger) = (0usize, 0usize);
+        for &v in coeffs[..=end].iter().rev().filter(|&&v| v != 0) {
+            let n = v.unsigned_abs();
+            self.bin(level + if larger == 0 { 1 + ones.min(3) } else { 0 }, n > 1);
+            if n == 1 {
+                ones += 1;
+            } else {
+                let ctx = level + 5 + larger.min(cap);
+                for i in 2..=14 {
+                    self.bin(ctx, n > i);
+                    if n == i {
+                        break;
+                    }
+                }
+                if n >= 15 {
+                    self.exp(n - 15, 0);
+                }
+                larger += 1;
+            }
+            self.bypass(v < 0);
+        }
+        (ones + larger) as u8
+    }
+}

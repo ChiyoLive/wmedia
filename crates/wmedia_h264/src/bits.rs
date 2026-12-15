@@ -44,6 +44,13 @@ impl BitWriter {
         }
     }
 
+    /// Pad with one bits for cabac_alignment_one_bit.
+    pub fn align_one(&mut self) {
+        while self.used != 0 {
+            self.flag(true);
+        }
+    }
+
     /// Pad with zeroes up to the next byte boundary (for I_PCM).
     pub fn align_zero(&mut self) {
         if self.used != 0 {

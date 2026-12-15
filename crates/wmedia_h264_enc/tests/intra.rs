@@ -8,7 +8,7 @@ use wmedia_h264::{
     bits::BitReader,
     nal::{split_annex_b, unescape},
 };
-use wmedia_h264_enc::IntraEncoder;
+use wmedia_h264_enc::{CodingTools, Entropy, IntraEncoder};
 
 fn size(width: u32, height: u32) -> Video {
     Video {
@@ -58,6 +58,21 @@ fn session_and_headers() {
 }
 
 fn verify(w: usize, h: usize, qps: &[u8], live: bool) {
+    verify_tools(w, h, qps, live, CodingTools::default());
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn cabac_roundtrip() {
+    let tools = CodingTools {
+        entropy: Entropy::Cabac,
+    };
+    verify_tools(16, 16, &[26], true, tools);
+    verify_tools(66, 50, &[26, 0, 12, 39, 51], true, tools);
+    verify_tools(2, 2, &[0, 51], true, tools);
+}
+
+fn verify_tools(w: usize, h: usize, qps: &[u8], live: bool, tools: CodingTools) {
     let size = size(w as u32, h as u32);
     let base = TimeBase::new(1001, 30000).unwrap();
     let mut pool = FramePool::new(size, 1).unwrap();
@@ -67,7 +82,14 @@ fn verify(w: usize, h: usize, qps: &[u8], live: bool) {
     let frames = if live { 38 } else { 6 };
     for &qp in qps {
         let mut enc = if live {
-            IntraEncoder::live(size, base, base, 35, wmedia_h264_enc::RateControl::Cqp(qp))
+            IntraEncoder::with_tools(
+                size,
+                base,
+                base,
+                35,
+                wmedia_h264_enc::RateControl::Cqp(qp),
+                tools,
+            )
         } else {
             IntraEncoder::new(size, base, base, qp)
         }

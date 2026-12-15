@@ -2,7 +2,7 @@
 use crate::{BaselineInfo, Error, nal::split_annex_b};
 use wmedia_core::Bytes;
 
-/// Validated framing for one progressive Baseline SPS and one PPS.
+/// Validated framing for one progressive Baseline or Main SPS and one PPS.
 #[derive(Debug)]
 pub struct AvcConfig {
     sps: Bytes,

@@ -64,3 +64,7 @@ ffmpeg -v error -xerror -err_detect explode -i target/soak/stream.264 -fps_mode 
 `soak` needs a fresh directory and about 1.5 GB. It writes an elementary stream, the visible reconstruction and per-second counts. It checks timestamps, IDR placement and the VBV budget independently on every packet. The summary on stdout includes filler-free rates and ten-second windows within ±5% of the target. This tolerance is diagnostic.
 
 `allocations` uses a development-only counting allocator on the current thread. The second pass measures input pool reuse, send, receive and two packet clones. It checks payload sharing and allocation-free input reuse, receive and subsequent cloning. The warm CQP run also checks for zero net growth and at most three allocation requests per frame on average. CBR decisions may change between passes. CI uses FFmpeg's synthetic `testsrc2` for the allocation checks.
+
+## Coding tool probes
+
+Use `--probe baseline 30` or `--probe cabac 30` in place of `--inter` for a single wmedia measurement at the indicated QP. The probe checks reconstruction with FFmpeg, logs the selected configuration and writes the same metrics without running x264 or fitting a curve.

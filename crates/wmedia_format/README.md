@@ -15,7 +15,7 @@ fn record(packets:&[Packet<Video>])->Result<Vec<u8>,MuxError> {
 }
 ```
 
-Append chunks in call order. Send packets from the same source epoch with increasing PTS per track and no reordering. Pass an optional descriptor from `aac_lc` at construction and interleave `audio` calls in timestamp order. Supply raw AAC-LC access units of 1024 samples at 44.1 or 48 kHz, mono or stereo. The built-in video adapter expects progressive Baseline AVC in Annex B with SPS and PPS in the stream description.
+Append chunks in call order. Send packets from the same source epoch with increasing PTS per track and no reordering. Pass an optional descriptor from `aac_lc` at construction and interleave `audio` calls in timestamp order. Supply raw AAC-LC access units of 1024 samples at 44.1 or 48 kHz, mono or stereo. The built-in video adapter expects progressive Baseline or Main AVC in Annex B with SPS and PPS in the stream description.
 
 The mux waits for a random access picture. Cancellation before it produces no output. Video starts at zero. The same epoch is rounded to the nearest audio sample, and AAC units beginning earlier are dropped whole. Later configuration changes are rejected, so the application can start a new recording. Stopping the mux leaves all other consumers and the encoder running.
 

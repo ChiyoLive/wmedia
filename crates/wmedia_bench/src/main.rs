@@ -10,7 +10,7 @@ use std::{
 };
 use wmedia_bench::{Point, bd_rate};
 use wmedia_core::{Encoder, FramePool, Output, Session, TimeBase, Timestamp, Video};
-use wmedia_h264_enc::{H264Encoder, RateControl};
+use wmedia_h264_enc::{CodingTools, Entropy, H264Encoder, RateControl};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -22,6 +22,7 @@ struct Run {
     log: File,
     vmaf: bool,
     inter: bool,
+    tools: CodingTools,
 }
 
 impl Run {
@@ -102,7 +103,7 @@ impl Run {
     fn encode(&self, qp: u8, path: &str) -> Result<f64> {
         let base = TimeBase::new(1, self.fps).ok_or("invalid rate")?;
         let mut encoder = if self.inter {
-            H264Encoder::live(self.size, base, base, 60, RateControl::Cqp(qp))?
+            H264Encoder::with_tools(self.size, base, base, 60, RateControl::Cqp(qp), self.tools)?
         } else {
             H264Encoder::new(self.size, base, base, qp)?
         };
@@ -345,8 +346,28 @@ fn parse_qps(list: &str) -> Result<Vec<u8>> {
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1).peekable();
-    let inter = args.next_if(|s| s == "--inter").is_some();
-    let qps = if args.next_if(|s| s == "--qps").is_some() {
+    let probe = args.next_if(|s| s == "--probe").is_some();
+    let tools = if probe {
+        let name = args.next().ok_or("missing tool set")?;
+        match name.to_str() {
+            Some("baseline") => CodingTools::default(),
+            Some("cabac") => CodingTools {
+                entropy: Entropy::Cabac,
+            },
+            _ => return Err("unknown tool set".into()),
+        }
+    } else {
+        CodingTools::default()
+    };
+    let inter = probe || args.next_if(|s| s == "--inter").is_some();
+    let qps = if probe {
+        let qp = args.next().ok_or("missing probe QP")?;
+        let qp = qp.to_str().ok_or("invalid QP")?.parse::<u8>()?;
+        if qp > 51 {
+            return Err("QP must be in 0..=51".into());
+        }
+        vec![qp]
+    } else if args.next_if(|s| s == "--qps").is_some() {
         let list = args.next().ok_or("missing QP list")?;
         parse_qps(list.to_str().ok_or("invalid QP list")?)?
     } else {
@@ -355,7 +376,7 @@ fn main() -> Result<()> {
     let args = args.collect::<Vec<_>>();
     if !(5..=6).contains(&args.len()) {
         return Err(
-            "usage: wmedia_bench [--inter] [--qps Q1,Q2,...] NEW_DIR WIDTH HEIGHT FPS FRAMES [INPUT.yuv]".into(),
+            "usage: wmedia_bench [--inter [--qps Q1,Q2,...] | --probe TOOLS QP] NEW_DIR WIDTH HEIGHT FPS FRAMES [INPUT.yuv]".into(),
         );
     }
     let num = |i: usize| -> Result<u32> { Ok(args[i].to_str().ok_or("invalid number")?.parse()?) };
@@ -381,8 +402,13 @@ fn main() -> Result<()> {
         log,
         vmaf: false,
         inter,
+        tools,
     };
-    run.command("x264", &["--version"])?;
+    if probe {
+        writeln!(run.log, "{tools:?}")?;
+    } else {
+        run.command("x264", &["--version"])?;
+    }
     run.command("ffmpeg", &["-version"])?;
     run.vmaf = run
         .command("ffmpeg", &["-hide_banner", "-filters"])?
@@ -396,6 +422,9 @@ fn main() -> Result<()> {
     writeln!(csv, "{header}")?;
     for qp in qps {
         for (name, samples) in [("wmedia", &mut ours), ("x264", &mut reference)] {
+            if probe && name == "x264" {
+                continue;
+            }
             let s = run.measure(qp, name == "wmedia")?;
             let vmaf = s.vmaf.map_or_else(|| "n/a".into(), |v| v.to_string());
             let row = format!(
@@ -406,6 +435,9 @@ fn main() -> Result<()> {
             writeln!(csv, "{row}")?;
             samples.push(s);
         }
+    }
+    if probe {
+        return Ok(());
     }
     let psnr = compare(&reference, &ours, |s| s.psnr);
     let ssim = compare(&reference, &ours, |s| -10. * (1. - s.ssim).log10());

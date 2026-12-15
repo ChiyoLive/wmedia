@@ -39,7 +39,7 @@ impl std::error::Error for Error {}
 /// H.264 video with one complete access unit per packet.
 pub struct H264;
 
-/// Validated Constrained Baseline parameter sets in Annex B format.
+/// Validated Constrained Baseline or Main parameter sets in Annex B format.
 pub struct ParameterSets {
     size: Video,
     data: Bytes,
@@ -58,6 +58,15 @@ impl ParameterSets {
     /// A single-slice progressive sequence at level 4.2. The nominal frame
     /// interval is independent of the application's packet time base.
     pub fn baseline(size: Video, interval: TimeBase) -> Result<Self, Error> {
+        Self::progressive(size, interval, false)
+    }
+
+    /// Main profile with CABAC and one progressive reference.
+    pub fn main(size: Video, interval: TimeBase) -> Result<Self, Error> {
+        Self::progressive(size, interval, true)
+    }
+
+    fn progressive(size: Video, interval: TimeBase, cabac: bool) -> Result<Self, Error> {
         let (width, height) = (size.width.get(), size.height.get());
         let (cols, rows) = (width.div_ceil(16), height.div_ceil(16));
         let (num, den) = interval.ratio();
@@ -72,8 +81,8 @@ impl ParameterSets {
         }
         let mut data = Vec::new();
         let mut s = BitWriter::default();
-        s.bits(66, 8)?; // profile_idc
-        s.bits(0xc0, 8)?; // constraint sets 0 and 1
+        s.bits(if cabac { 77 } else { 66 }, 8)?; // profile_idc
+        s.bits(if cabac { 0x40 } else { 0xc0 }, 8)?;
         s.bits(42, 8)?;
         s.ue(0); // SPS
         s.ue(0); // four frame_num bits
@@ -103,7 +112,7 @@ impl ParameterSets {
         let mut p = BitWriter::default();
         p.ue(0); // PPS
         p.ue(0); // SPS
-        p.flag(false); // CAVLC
+        p.flag(cabac); // entropy_coding_mode_flag
         p.flag(false); // no field POC
         p.ue(0); // one slice group
         p.ue(0);
@@ -139,6 +148,18 @@ pub enum Slice {
 
 /// Write the slice header for the baseline parameter sets, with zero filter offsets.
 pub fn slice_header(w: &mut BitWriter, slice: Slice, qp: u8, filter: bool) -> Result<(), Error> {
+    progressive_header(w, slice, qp, filter, false)
+}
+
+/// Write a progressive slice header matching the selected PPS. CABAC uses
+/// initialization set zero and starts on a byte boundary.
+pub fn progressive_header(
+    w: &mut BitWriter,
+    slice: Slice,
+    qp: u8,
+    filter: bool,
+    cabac: bool,
+) -> Result<(), Error> {
     if qp > 51 || matches!(slice, Slice::Predicted(16..)) {
         return Err(Error::Range);
     }
@@ -155,6 +176,9 @@ pub fn slice_header(w: &mut BitWriter, slice: Slice, qp: u8, filter: bool) -> Re
             w.bits(num.into(), 4)?;
             // Default reference count, no reordering, sliding window marking.
             w.bits(0, 3)?;
+            if cabac {
+                w.ue(0);
+            }
         }
     }
     w.se(i32::from(qp) - 26);
@@ -162,6 +186,9 @@ pub fn slice_header(w: &mut BitWriter, slice: Slice, qp: u8, filter: bool) -> Re
     if filter {
         w.se(0);
         w.se(0);
+    }
+    if cabac {
+        w.align_one();
     }
     Ok(())
 }

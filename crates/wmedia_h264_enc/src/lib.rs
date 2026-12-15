@@ -13,14 +13,32 @@ use wmedia_core::{
     StreamDesc, SubmitError, TimeBase, Video, Yuv420p,
 };
 pub use wmedia_h264::Error;
-use wmedia_h264::{H264, ParameterSets, Slice, bits::BitWriter, nal, slice_header};
+use wmedia_h264::{H264, ParameterSets, Slice, bits::BitWriter, nal, progressive_header};
 
 /// Backwards-compatible name for the P0 intra-only constructor.
 pub type IntraEncoder = H264Encoder;
 
-/// Zero-delay Baseline encoder with a single output slot and one short-term reference.
+/// Entropy coding and corresponding profile.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entropy {
+    /// Constrained Baseline.
+    #[default]
+    Cavlc,
+    /// Main profile, P slices use cabac_init_idc zero.
+    Cabac,
+}
+
+/// Scalar coding tools. Defaults preserve the original live configuration.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodingTools {
+    /// Slice entropy coding.
+    pub entropy: Entropy,
+}
+
+/// Zero-delay encoder with a single output slot and one short-term reference.
 pub struct H264Encoder {
     stream: Arc<StreamDesc<Video>>,
+    tools: CodingTools,
     picture: Picture,
     slice_buffer: Vec<u8>,
     reference: Picture,
@@ -57,11 +75,34 @@ impl H264Encoder {
         keyframe_interval: u32,
         mode: RateControl,
     ) -> Result<Self, Error> {
+        Self::with_tools(
+            size,
+            interval,
+            time_base,
+            keyframe_interval,
+            mode,
+            CodingTools::default(),
+        )
+    }
+
+    /// Configure the live encoder before creating the stream description.
+    pub fn with_tools(
+        size: Video,
+        interval: TimeBase,
+        time_base: TimeBase,
+        keyframe_interval: u32,
+        mode: RateControl,
+        tools: CodingTools,
+    ) -> Result<Self, Error> {
         if keyframe_interval == 0 {
             return Err(Error::Range);
         }
-        let sets = ParameterSets::baseline(size, interval)?;
+        let sets = match tools.entropy {
+            Entropy::Cavlc => ParameterSets::baseline(size, interval)?,
+            Entropy::Cabac => ParameterSets::main(size, interval)?,
+        };
         Ok(Self {
+            tools,
             rate: rate::Controller::new(mode, interval)?,
             stream: StreamDesc::for_codec::<H264>(&sets, time_base),
             picture: Picture::new(size),
@@ -137,10 +178,16 @@ impl H264Encoder {
         let limit = self.rate.payload_limit(overhead);
         loop {
             let mut slice = BitWriter::with_buffer(std::mem::take(&mut self.slice_buffer));
-            slice_header(&mut slice, kind, qp, self.filter)?;
+            progressive_header(
+                &mut slice,
+                kind,
+                qp,
+                self.filter,
+                self.tools.entropy == Entropy::Cabac,
+            )?;
             let trial = self
                 .picture
-                .encode(&mut slice, &frame, reference, qp, limit)?;
+                .encode(&mut slice, &frame, reference, qp, limit, self.tools)?;
             self.slice_buffer = slice.finish_rbsp();
             if let Trial::Complete { all_skip } = trial {
                 // Reserve the known size once. Escapes and CBR filler can grow

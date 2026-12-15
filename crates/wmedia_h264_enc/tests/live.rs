@@ -237,3 +237,33 @@ fn skips_preserve_headroom_for_a_cut_and_vbv_retries() {
         credit = (credit - n * 8 + 2_000).min(12_000);
     }
 }
+
+#[test]
+fn main_profile_and_packet_conversion_survive_reset() {
+    use wmedia_h264::avc::AvcConfig;
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let tb = TimeBase::new(1, 30).unwrap();
+    let tools = CodingTools {
+        entropy: Entropy::Cabac,
+    };
+    let mut enc = H264Encoder::with_tools(size(), tb, tb, 60, RateControl::Cqp(28), tools).unwrap();
+    let config = AvcConfig::new(&enc.stream().codec.init_data).unwrap();
+    assert_eq!(config.record()[1], 77);
+    assert_eq!(config.info().size, size());
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let mut idr = None;
+    for _ in 0..2 {
+        enc.reset().unwrap();
+        for i in 0..3 {
+            enc.send(pool.try_acquire().unwrap().freeze()).unwrap();
+            let Output::Ready(p) = enc.receive().unwrap() else {
+                panic!()
+            };
+            assert_eq!(p.flags.random_access, i == 0);
+            assert!(!config.sample(&p.data, i == 0).unwrap().is_empty());
+            if i == 0 {
+                assert_eq!(idr.get_or_insert_with(|| p.data.clone()), &p.data);
+            }
+        }
+    }
+}

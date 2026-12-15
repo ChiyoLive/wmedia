@@ -1,6 +1,8 @@
+mod cabac;
 mod filter;
 mod motion;
 use crate::quant::{Quant, scan};
+use crate::{CodingTools, Entropy};
 use motion::{Mv, Prediction};
 use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
 use wmedia_dsp::h264::{Block, forward};
@@ -32,11 +34,21 @@ pub(super) enum Trial {
     OverBudget { early: bool },
 }
 
+#[derive(Default, Clone, Copy)]
+struct Meta {
+    pcm: bool,
+    skip: bool,
+    pattern: u8,
+    mvd: Mv,
+    dc: [bool; 2],
+}
+
 pub(super) struct Picture {
+    meta: Vec<Meta>,
     motion: Vec<Option<Mv>>,
     hints: Vec<Mv>,
     local_hints: Vec<Option<Mv>>,
-    pcm: Vec<bool>,
+
     y: Component,
     uv: [Component; 2],
     luma: Quant,
@@ -138,13 +150,7 @@ impl Component {
         Ok(())
     }
 
-    fn luma_prediction(
-        &mut self,
-        w: &mut BitWriter,
-        x: usize,
-        y: usize,
-        src: &Block,
-    ) -> Result<Block, Error> {
+    fn luma_prediction(&mut self, x: usize, y: usize, src: &Block) -> (Block, Option<u8>) {
         let idx = (y / 4) * (self.stride / 4) + x / 4;
         let predicted = if x == 0 || y == 0 {
             2
@@ -186,11 +192,10 @@ impl Component {
             }
         }
         self.modes[idx] = mode;
-        w.flag(mode == predicted);
-        if mode != predicted {
-            w.bits(u32::from(mode - u8::from(mode > predicted)), 3)?;
-        }
-        Ok(best)
+        (
+            best,
+            (mode != predicted).then(|| mode - u8::from(mode > predicted)),
+        )
     }
 
     fn chroma_blocks(
@@ -248,10 +253,26 @@ impl Component {
         x: usize,
         y: usize,
         coeffs: Option<&[i32]>,
+        cabac: Option<&mut cabac::State>,
+        intra: bool,
     ) -> Result<(), Error> {
         let stride = self.stride / 4;
         let i = y / 4 * stride + x / 4;
         self.counts[i] = if let Some(coeffs) = coeffs {
+            if let Some(state) = cabac {
+                let left = if x > 0 {
+                    self.counts[i - 1] != 0
+                } else {
+                    intra
+                };
+                let top = if y > 0 {
+                    self.counts[i - stride] != 0
+                } else {
+                    intra
+                };
+                self.counts[i] = state.writer(w).residual(coeffs, left, top);
+                return Ok(());
+            }
             let nc = match (x > 0, y > 0) {
                 (true, true) => (self.counts[i - 1] + self.counts[i - stride]).div_ceil(2),
                 (true, false) => self.counts[i - 1],
@@ -286,7 +307,7 @@ impl Picture {
             hints: vec![Mv::default(); w.div_ceil(motion::STRIP)],
             local_hints: vec![None; w.div_ceil(motion::TILE) * h.div_ceil(motion::TILE)],
             motion: vec![None; w.div_ceil(16) * h.div_ceil(16)],
-            pcm: vec![false; w.div_ceil(16) * h.div_ceil(16)],
+            meta: vec![Meta::default(); w.div_ceil(16) * h.div_ceil(16)],
             y: Component::new(w, h, 16),
             uv: std::array::from_fn(|_| Component::new(w / 2, h / 2, 8)),
             luma: Quant::new(0),
@@ -334,65 +355,103 @@ impl Picture {
         reference: Option<&Self>,
         qp: u8,
         limit: usize,
+        tools: CodingTools,
     ) -> Result<Trial, Error> {
         let [Some(y), Some(u), Some(v)] = [0, 1, 2].map(|i| frame.plane(i)) else {
             return Err(Error::Range);
         };
         self.luma = Quant::new(qp);
         self.chroma = Quant::new(Quant::chroma_qp(qp));
-        let mut run = 0;
+        let mut state =
+            (tools.entropy == Entropy::Cabac).then(|| cabac::State::new(qp, reference.is_some()));
+        let mut run = 0u32;
         let cols = self.y.stride / 16;
         for idx in 0..self.motion.len() {
-            // A committed row cannot shrink. Do not count pending skips or
-            // escape bytes here, so this is a safe lower bound.
             if limit != usize::MAX && idx.is_multiple_of(cols) && w.rbsp_len() > limit {
                 return Ok(Trial::OverBudget {
                     early: idx * 2 <= self.motion.len(),
                 });
             }
+            if idx > 0
+                && let Some(c) = &mut state
+            {
+                c.writer(w).terminate(false);
+            }
             let (mx, my) = (idx % cols * 16, idx / cols * 16);
             let pred = reference.map(|r| self.search(r, y, mx, my, idx));
             self.motion[idx] = pred.map(|p| p.mv);
-            self.pcm[idx] = false;
-            if pred.is_some_and(|p| self.try_exact_skip(p, [y, u, v], mx, my)) {
-                run += 1;
-                continue;
-            }
-            let mut skip = false;
-            let coded = w.try_bounded(384 * 8, |w| {
-                if pred.is_some() {
-                    w.ue(run);
-                }
-                match self.macroblock(w, [y, u, v], mx, my, pred)? {
-                    Coding::Residual => Ok(true),
-                    Coding::Skip => {
-                        skip = true;
-                        Ok(false)
+            self.meta[idx] = Meta::default();
+            let neighbours = [
+                (mx > 0).then(|| self.meta[idx - 1]),
+                (my > 0).then(|| self.meta[idx - cols]),
+            ];
+            let exact = pred.is_some_and(|p| self.try_exact_skip(p, [y, u, v], mx, my));
+            let mut skip = exact;
+            // Discard both pending bits and adapted contexts on skip or I_PCM.
+            let saved = state.clone();
+            let coded = !exact
+                && w.try_bounded(384 * 8, |w| {
+                    if let Some(c) = &mut state {
+                        if pred.is_some() {
+                            c.writer(w).skip(neighbours, false);
+                        }
+                    } else if pred.is_some() {
+                        w.ue(run);
                     }
-                    Coding::Pcm => Ok(false),
-                }
-            })?;
+                    match self.macroblock(w, [y, u, v], idx, pred, neighbours, state.as_mut())? {
+                        Coding::Residual => Ok(true),
+                        Coding::Skip => {
+                            skip = true;
+                            Ok(false)
+                        }
+                        Coding::Pcm => Ok(false),
+                    }
+                })?;
+            if !coded {
+                state = saved;
+            }
             if skip {
-                // A zero residual already left the correct pixels and counts.
+                if let Some(c) = &mut state {
+                    c.writer(w).skip(neighbours, true);
+                }
+                self.meta[idx] = Meta {
+                    skip: true,
+                    ..Meta::default()
+                };
                 run += 1;
                 continue;
             }
             if !coded {
-                if pred.is_some() {
-                    w.ue(run);
+                if let Some(c) = &mut state {
+                    let mut b = c.writer(w);
+                    if pred.is_some() {
+                        b.skip(neighbours, false);
+                    }
+                    b.intra(neighbours, pred.is_some(), true);
+                } else {
+                    if pred.is_some() {
+                        w.ue(run);
+                    }
+                    w.ue(if pred.is_some() { 30 } else { 25 });
+                    w.align_zero();
                 }
-                w.ue(if pred.is_some() { 30 } else { 25 });
-                w.align_zero();
                 self.motion[idx] = None;
-                self.pcm[idx] = true;
+                self.meta[idx] = Meta {
+                    pcm: true,
+                    pattern: 47,
+                    dc: [true; 2],
+                    ..Meta::default()
+                };
                 self.y.pcm(w, y, mx, my, 16)?;
                 self.uv[0].pcm(w, u, mx / 2, my / 2, 8)?;
                 self.uv[1].pcm(w, v, mx / 2, my / 2, 8)?;
             }
             run = 0;
         }
-        if run > 0 {
-            w.ue(run)
+        if let Some(c) = &mut state {
+            c.writer(w).terminate(true);
+        } else if run > 0 {
+            w.ue(run);
         }
         Ok(Trial::Complete {
             all_skip: run as usize == self.motion.len(),
@@ -403,14 +462,29 @@ impl Picture {
         &mut self,
         w: &mut BitWriter,
         [y, u, v]: [Plane<'_>; 3],
-        mx: usize,
-        my: usize,
+        idx: usize,
         inter: Option<Prediction<'_>>,
+        neighbours: [Option<Meta>; 2],
+        mut state: Option<&mut cabac::State>,
     ) -> Result<Coding, Error> {
-        w.ue(0); // I_NxN or P_L0_16x16
+        let cols = self.y.stride / 16;
+        let (mx, my) = (idx % cols * 16, idx / cols * 16);
+        let mut modes = [None; 16];
+        let intra = inter.is_none();
         if let Some(p) = inter {
-            w.se(4 * (p.mv.0 - p.predictor.0));
-            w.se(4 * (p.mv.1 - p.predictor.1));
+            let mvd = Mv(4 * (p.mv.0 - p.predictor.0), 4 * (p.mv.1 - p.predictor.1));
+            self.meta[idx].mvd = mvd;
+            if let Some(c) = &mut state {
+                c.writer(w).inter(neighbours, mvd);
+            } else {
+                w.ue(0);
+                w.se(mvd.0);
+                w.se(mvd.1);
+            }
+        } else if let Some(c) = &mut state {
+            c.writer(w).intra(neighbours, false, false);
+        } else {
+            w.ue(0);
         }
         let mut luma = [[0; 16]; 16];
         let mut pattern = 0u8;
@@ -419,7 +493,11 @@ impl Picture {
             let src = self.y.load(y, x, y0);
             let pred = match inter {
                 Some(p) => p.reference.y.predict(x, y0, p.mv, false),
-                None => self.y.luma_prediction(w, x, y0, &src)?,
+                None => {
+                    let (block, mode) = self.y.luma_prediction(x, y0, &src);
+                    modes[i] = mode;
+                    block
+                }
             };
             let residual = std::array::from_fn(|j| src[j] - pred[j]);
             let levels = self.luma.quantize(forward(residual));
@@ -432,9 +510,19 @@ impl Picture {
                 luma[i] = scan(&levels);
             }
         }
-        if inter.is_none() {
-            w.ue(0);
-        } // intra_chroma_pred_mode: DC
+        if intra {
+            if let Some(c) = &mut state {
+                c.writer(w).modes(modes);
+            } else {
+                for mode in modes {
+                    w.flag(mode.is_none());
+                    if let Some(rem) = mode {
+                        w.bits(u32::from(rem), 3)?;
+                    }
+                }
+                w.ue(0);
+            }
+        }
         let chroma = [
             self.uv[0].chroma_blocks(
                 u,
@@ -468,22 +556,38 @@ impl Picture {
             }
             return Ok(Coding::Skip);
         }
-        if inter.is_some() {
-            cavlc::inter_pattern(w, pattern)?;
+        self.meta[idx].pattern = pattern;
+        if let Some(c) = &mut state {
+            c.writer(w).pattern(neighbours, pattern);
         } else {
-            cavlc::intra_pattern(w, pattern)?;
+            if intra {
+                cavlc::intra_pattern(w, pattern)?;
+            } else {
+                cavlc::inter_pattern(w, pattern)?;
+            }
+            if pattern != 0 {
+                w.se(0);
+            }
         }
-        if pattern != 0 {
-            w.se(0);
-        } // mb_qp_delta
         for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
             let coded = pattern & (1 << (i / 4)) != 0;
-            self.y
-                .write_block(w, mx + dx, my + dy, coded.then_some(&luma[i][..]))?;
+            self.y.write_block(
+                w,
+                mx + dx,
+                my + dy,
+                coded.then_some(&luma[i][..]),
+                state.as_deref_mut(),
+                intra,
+            )?;
         }
         if has_dc || has_ac {
-            for c in &chroma {
-                cavlc::residual(w, &c.dc, 0)?;
+            for (i, c) in chroma.iter().enumerate() {
+                if let Some(b) = &mut state {
+                    let [left, top] = neighbours.map(|n| n.map_or(intra, |m| m.dc[i]));
+                    self.meta[idx].dc[i] = b.writer(w).residual(&c.dc, left, top) != 0;
+                } else {
+                    cavlc::residual(w, &c.dc, 0)?;
+                }
             }
         }
         for (component, c) in self.uv.iter_mut().zip(chroma) {
@@ -493,6 +597,8 @@ impl Picture {
                     mx / 2 + dx,
                     my / 2 + dy,
                     has_ac.then_some(&c.ac[i][1..]),
+                    state.as_deref_mut(),
+                    intra,
                 )?;
             }
         }
