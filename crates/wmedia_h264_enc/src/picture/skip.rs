@@ -12,10 +12,22 @@ impl Picture {
     ) -> Option<Mv> {
         let cols = self.y.stride / 16;
         let (x, y) = (idx % cols * 16, idx / cols * 16);
-        if x + 16 > self.y.width || y + 16 > self.y.height {
+        // A zero left or upper neighbour forces a zero skip vector. Avoid
+        // computing a three-way median for runs of stationary macroblocks.
+        let zero = Mv::default();
+        let mv = if x == 0
+            || y == 0
+            || self.motion[idx - 1].is_some_and(|v| v[1] == zero)
+            || self.motion[idx - cols].is_some_and(|v| v[2] == zero)
+        {
+            zero
+        } else {
+            self.predictors(idx).1
+        };
+        let cropped = x + 16 > self.y.width || y + 16 > self.y.height;
+        if cropped && mv != zero {
             return None;
         }
-        let (_, mv) = self.predictors(idx);
         let (rx, ry) = (4 * x as i32 + mv.0, 4 * y as i32 + mv.1);
         if !(0..=4 * (self.y.stride as i32 - 16)).contains(&rx)
             || !(0..=4 * (self.y.coded_height as i32 - 16)).contains(&ry)
@@ -71,19 +83,41 @@ impl Component {
                 (x as i32 + mv.0 / scale) as usize,
                 (y as i32 + mv.1 / scale) as usize,
             );
+            let w = N.min(self.width - x);
+            let h = N.min(self.height - y);
+            if w < N || h < N {
+                // Only the visible samples contribute to error. Copy the
+                // full reference footprint, including decoder crop padding.
+                for j in 0..N {
+                    let b = &reference.pixels[(ry + j) * reference.stride + rx..][..N];
+                    if j < h {
+                        let a = &src.data[(y + j) * src.stride + x..][..w];
+                        error += a
+                            .iter()
+                            .zip(b)
+                            .map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2))
+                            .sum::<u32>();
+                        if error > budget * (w * h) as u32 {
+                            return false;
+                        }
+                    }
+                    self.pixels[(y + j) * self.stride + x..][..N].copy_from_slice(b);
+                }
+                return true;
+            }
+            let mut sums = [0u32; N];
             for j in 0..N {
                 let a = &src.data[(y + j) * src.stride + x..][..N];
                 let b = &reference.pixels[(ry + j) * reference.stride + rx..][..N];
-                error += a
-                    .iter()
-                    .zip(b)
-                    .map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2))
-                    .sum::<u32>();
-                if error > limit {
+                for i in 0..N {
+                    sums[i] += u32::from(a[i].abs_diff(b[i])).pow(2);
+                }
+                if j == 1 && sums.iter().sum::<u32>() > limit {
                     return false;
                 }
                 self.pixels[(y + j) * self.stride + x..][..N].copy_from_slice(b);
             }
+            return sums.iter().sum::<u32>() <= limit;
         } else if N == 16 {
             let mut pred = [[0; 16]; 16];
             let pos = [
@@ -207,4 +241,63 @@ fn quiet_band_still_checks_local_motion_and_chroma() {
             .early_skip(&reference, [luma, chroma, chroma], 0, 30)
             .is_none()
     );
+}
+
+#[test]
+fn cropped_skip_checks_last_visible_chroma_and_copies_padding() {
+    let size = wmedia_core::Video {
+        width: 18.try_into().unwrap(),
+        height: 18.try_into().unwrap(),
+    };
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let mut picture = Picture::new(size, dsp);
+    let mut reference = Picture::new(size, dsp);
+    reference.y.pixels.fill(90);
+    reference.uv[1].pixels.fill(128);
+    let y = Plane {
+        data: &[90; 18 * 18],
+        stride: 18,
+    };
+    let u = Plane {
+        data: &[0; 9 * 9],
+        stride: 9,
+    };
+    let mut pixels = [128; 9 * 9];
+    pixels[80] = 0;
+    assert!(
+        picture
+            .early_skip(
+                &reference,
+                [
+                    y,
+                    u,
+                    Plane {
+                        data: &pixels,
+                        stride: 9
+                    }
+                ],
+                3,
+                24
+            )
+            .is_none()
+    );
+    pixels[80] = 128;
+    assert_eq!(
+        picture.early_skip(
+            &reference,
+            [
+                y,
+                u,
+                Plane {
+                    data: &pixels,
+                    stride: 9
+                }
+            ],
+            3,
+            24
+        ),
+        Some(Mv::default())
+    );
+    assert_eq!(picture.y.pixels.last(), Some(&90));
+    assert_eq!(picture.uv[1].pixels.last(), Some(&128));
 }
