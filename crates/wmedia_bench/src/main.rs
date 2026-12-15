@@ -112,7 +112,7 @@ impl Run {
         let mut file = BufWriter::new(File::create(self.dir.join(path))?);
         let mut recon = BufWriter::new(File::create(self.dir.join("recon.yuv"))?);
         let mut timings = BufWriter::new(File::create(self.dir.join(format!("latency_{qp}.csv")))?);
-        writeln!(timings, "frame,encode_ns,packet_bytes")?;
+        writeln!(timings, "frame,encode_ns,packet_bytes,pts,dts,idr")?;
         let mut elapsed = std::time::Duration::ZERO;
         for t in 0..self.frames {
             let mut frame = pool.try_acquire().ok_or("pool exhausted")?;
@@ -136,7 +136,18 @@ impl Run {
             };
             let duration = start.elapsed();
             elapsed += duration;
-            writeln!(timings, "{t},{},{}", duration.as_nanos(), packet.data.len())?;
+            let pts = packet.timing.pts.ok_or("missing PTS")?;
+            let dts = packet.timing.dts.ok_or("missing DTS")?;
+            let idr = packet.flags.random_access;
+            if pts != i64::from(t) || dts != pts || idr != (!self.inter || t % 60 == 0) {
+                return Err(format!("unexpected timing or access flag at frame {t}").into());
+            }
+            writeln!(
+                timings,
+                "{t},{},{},{pts},{dts},{idr}",
+                duration.as_nanos(),
+                packet.data.len()
+            )?;
             file.write_all(&packet.data)?;
             for (p, (width, _)) in encoder
                 .reconstruction()
