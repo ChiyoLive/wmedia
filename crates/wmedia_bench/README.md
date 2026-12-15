@@ -4,7 +4,7 @@ See the [P2.6 protocol](results/tracks_protocol.md) for ZeroLatency, Live and Re
 
 The [P2.7 review](results/tree_review.md) covers `--tools aq-tree` and the spatial AQ control. Use `aq-tree-b` to combine the two experiments. For packet accounting pass `--mb-tree` and optionally `--b-frames` to `tools/picture_cost.py`. Use `tools/tool_cost.py` to time two tool sets on the same binary against their verified midpoint hashes.
 
-The [RDO and prediction review](results/rdo_review.md) compares the buffered tools. Append `-b`, `-b2` or `-b3` for an optional B group limit, then optionally `-rdo` and `-angles` in that order. For example, `--tools aq-tree-b-rdo-angles` combines both AQ stages, up to one B picture, RDO and directional intra search.
+The [RDO and prediction review](results/rdo_review.md) compares the buffered tools. The [P-picture follow-up](results/anchor_rdo_review.md) covers QP stability, partition transforms and reference structure. Append `-b`, `-b2` or `-b3` for an optional B group limit, then optionally `-rdo` and `-angles` in that order. For example, `--tools aq-tree-b-rdo-angles` combines both AQ stages, up to one B picture, RDO and directional intra search.
 
 Private codec comparison harness. Requires external `x264` and `ffmpeg` executables on PATH. VMAF is optional and detected from FFmpeg's filter list. No reference codec is linked into the Rust libraries.
 

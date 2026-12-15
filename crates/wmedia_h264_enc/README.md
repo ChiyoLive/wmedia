@@ -20,7 +20,7 @@ A low-resolution motion search estimates how much future pictures depend on each
 
 Use a High session with `CodingTools::mode_decision` and select Live or Recording before enabling these independent experiments. Both are off by default. Call the setters before submitting frames. Reset preserves the flags and selecting an encoding mode clears them.
 
-- `set_rdo(true)` compares two finalists on ambiguous I/P macroblocks. It uses visible reconstructed YUV squared error and the fractional CABAC cost of the complete macroblock. It considers Intra16×16 on smooth regions, tightens the early skip test and reduces the rounding bias for 8×8 inter residuals. Recording also compares transform sizes on costly whole-block inter predictions.
+- `set_rdo(true)` compares two finalists on ambiguous I/P macroblocks. It uses visible reconstructed YUV squared error and the fractional CABAC cost of the complete macroblock. It considers Intra16×16 on smooth regions, tightens the early skip test and reduces the rounding bias for 8×8 inter residuals. Simple and partitioned P predictions can also use 8×8 transforms when residuals are correlated. With AQ, one-step P block QP changes reuse the previous signalled value. Recording also compares transform sizes on costly whole-block inter predictions.
 - `set_directional_intra(true)` adds six directions for Intra4×4 and Intra8×8. The search checks reconstructed edge availability and skips additional directions when an orthogonal or DC prediction already has low cost.
 
 ## Adaptive B pictures

@@ -190,7 +190,9 @@ pub enum Preset { Fast, Balanced, Quality }
 
 [P2.8 分层率失真优化](crates/wmedia_bench/results/rdo_review.md)在 Live 或 Recording 的 High 配置下使用 `set_rdo(true)` 启用，要求开启模式决策。先用 SAD、SATD 筛选预测和分块，再对接近的候选比较可见 YUV 重建平方误差与 CABAC 比特代价。候选共用已完成邻块，只在当前宏块内写入，淘汰时回滚比特流和熵状态。Recording 还会复选高代价整块帧间预测的变换尺寸。
 
-P2.9 通过 `set_directional_intra(true)` 为 Intra4×4 和 Intra8×8 各增加六个方向。RDO 在平滑区域考虑 Intra16×16。启用 RDO 和 B 帧时，若空间 Direct 可推导出相同的运动矢量，有残差的 B 宏块也能省略矢量差值。仅 Recording 的 CRF 模式在启用 RDO 时降低 B 帧配对的运动门槛。默认仍按 IDR/P 输出。可用 `set_max_b_frames` 将连续非参考 B 帧上限设为 0 到 3。多 B 帧组只提前编码一个未来参考帧，按显示顺序编码组内 B 帧。首次输出中间 B 帧时每切片增加一块复用缓冲区，保护两个参考帧和最近一次成功重建。B 帧分块、分层参考和按真实参考列表传播重要性仍待实现。
+P2.9 通过 `set_directional_intra(true)` 为 Intra4×4 和 Intra8×8 各增加六个方向。RDO 在平滑区域考虑 Intra16×16。[P 帧优化](crates/wmedia_bench/results/anchor_rdo_review.md)在 RDO 下也对简单预测和分块预测检查残差相关性，以选择变换尺寸。启用 AQ 时，P 宏块的目标 QP 与上一次写入值只差一级就沿用原值。启用 RDO 和 B 帧时，若空间 Direct 可推导出相同的运动矢量，有残差的 B 宏块也能省略矢量差值。仅 Recording 的 CRF 模式在启用 RDO 时降低 B 帧配对的运动门槛。默认仍按 IDR/P 输出。可用 `set_max_b_frames` 将连续非参考 B 帧上限设为 0 到 3。多 B 帧组只提前编码一个未来参考帧，按显示顺序编码组内 B 帧。首次输出中间 B 帧时每切片增加一块复用缓冲区，保护两个参考帧和最近一次成功重建。B 帧分块、分层参考和按真实参考列表传播重要性仍待实现。
+
+[P 帧与参考结构对照](crates/wmedia_bench/results/anchor_rdo_review.md#recording-game-reference-controls)显示，当前实现拉长非参考 B 帧组会增加游戏录制的等画质码率。固定重建画质和 P 帧字节数时，即使扣除 B 帧与 IDR 的全部字节，游戏录制和相机直播仍有曲线超标。P2.9 下一步优先评估 P 帧多短期参考和跨帧代价。对比选择不同参考帧的信令、残差与后续预测成本，按整组代价决定参考帧间距。先维持现有重排深度，单独评估参考 B 帧和更深的重排。
 
 启用重排时，输入 PTS 在换算后必须严格递增。首个 DTS 比首个 PTS 提前一个标称帧间隔，其余解码时刻使用前一份输入的时间戳，保留采集间隔。编码器按解码顺序交付数据包。MP4、fMP4 和 FLV 支持非负的显示时间偏移，音频与视频使用同一解码时间原点。消费者从 IDR 开始，按显示时间丢弃更早的音频。
 
