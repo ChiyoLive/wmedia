@@ -114,21 +114,32 @@ pub(super) fn correlated(trial: &LumaTrial) -> bool {
     sum > 2 * diff
 }
 
-pub(super) fn encode(trial: &mut LumaTrial, qp: u8, levels: &mut [[i32; 64]; 4]) -> u8 {
+pub(super) fn encode(
+    trial: &mut LumaTrial,
+    qp: u8,
+    levels: &mut [[i32; 64]; 4],
+    reduce_bias: bool,
+) -> u8 {
     let mut pattern = 0;
     for (q, scanned) in levels.iter_mut().enumerate() {
-        if encode_block(trial, qp, scanned, q) {
+        if encode_block(trial, qp, scanned, q, reduce_bias) {
             pattern |= 1 << q;
         }
     }
     pattern
 }
 
-fn encode_block(trial: &mut LumaTrial, qp: u8, scanned: &mut [i32; 64], q: usize) -> bool {
+fn encode_block(
+    trial: &mut LumaTrial,
+    qp: u8,
+    scanned: &mut [i32; 64],
+    q: usize,
+    reduce_bias: bool,
+) -> bool {
     let f = &FACTORS[usize::from(qp % 6)];
     let exp = qp / 6;
     let shift = 16 + exp;
-    let bias = (1 << shift) / 3;
+    let bias = (1 << shift) / if reduce_bias { 4 } else { 3 };
     let (x, y) = (q % 2 * 8, q / 2 * 8);
     let src = std::array::from_fn(|i| {
         let (x, y) = (x + i % 8, y + i / 8);
@@ -268,7 +279,7 @@ impl super::Component {
             for start in [idx, idx + pitch] {
                 self.modes[start..start + 2].fill(m);
             }
-            if encode_block(trial, qp, block, q) {
+            if encode_block(trial, qp, block, q, false) {
                 pattern |= 1 << q;
             }
             for j in 0..8 {
@@ -290,7 +301,7 @@ fn flat_residual_has_only_dc_and_reconstructs_at_qp_zero() {
         };
         let mut levels = [[0; 64]; 4];
         assert_eq!(
-            encode(&mut trial, 0, &mut levels),
+            encode(&mut trial, 0, &mut levels, false),
             if value == 128 { 0 } else { 15 }
         );
         assert_eq!(trial.pred, trial.src);
@@ -311,7 +322,7 @@ fn residual_correlation_distinguishes_smooth_motion_from_fine_edges() {
     }
     assert!(correlated(&trial));
     let mut levels = [[0; 64]; 4];
-    assert_eq!(encode(&mut trial, 6, &mut levels), 15);
+    assert_eq!(encode(&mut trial, 6, &mut levels, false), 15);
     assert!(levels.iter().all(|b| b[1..].iter().any(|&v| v != 0)));
     for (src, pred) in trial.src.iter().flatten().zip(trial.pred.iter().flatten()) {
         assert!(src.abs_diff(*pred) <= 3);

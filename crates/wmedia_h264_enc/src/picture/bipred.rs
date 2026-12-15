@@ -180,6 +180,7 @@ impl Picture {
                     Plan {
                         trial: &mut trial,
                         basis: None,
+                        refine: false,
                         qp,
                         p_slice: false,
                         neighbours,

@@ -32,7 +32,7 @@ impl<'a> Decision<'a> {
                 })
             }
             (Some(EncodingMode::Recording), _, Some(p))
-                if !p.simple && !p.exact_luma && p.shape == Shape::Whole =>
+                if self.detailed && p.shape == Shape::Whole =>
             {
                 first.basis = Some(false);
                 Some(Candidate {

@@ -19,6 +19,7 @@ pub(super) fn lambda(qp: u8) -> u32 {
 }
 
 pub(super) struct Decision<'a> {
+    pub detailed: bool,
     pub primary: Option<Prediction<'a>>,
     // The other prediction family when the SATD scores are close.
     pub contested: Option<Prediction<'a>>,
@@ -74,6 +75,7 @@ impl Picture {
         trial: &mut super::LumaTrial,
     ) -> Decision<'a> {
         let clear = |p| Decision {
+            detailed: false,
             primary: Some(p),
             contested: None,
         };
@@ -210,6 +212,7 @@ impl Picture {
         }
         let intra = self.y.intra_cost(src, [x, y], price, best);
         Decision {
+            detailed: best > price * 320,
             primary: (intra * 5 >= best * 4).then_some(p),
             contested: (intra * 2 > best && intra < best).then_some(p),
         }

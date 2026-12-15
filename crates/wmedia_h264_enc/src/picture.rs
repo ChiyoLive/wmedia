@@ -122,6 +122,7 @@ fn tile_block(tile: &Luma16, x: usize, y: usize) -> Block {
 struct Plan<'a> {
     trial: &'a mut LumaTrial,
     basis: Option<bool>,
+    refine: bool,
     qp: u8,
     p_slice: bool,
     inter: Option<Prediction<'a>>,
@@ -621,7 +622,16 @@ impl Picture {
             if self.priced_search()
                 && tools.mode_decision
                 && let Some(r) = reference
-                && let Some(mv) = self.early_skip(r, [y, u, v], idx, qp)
+                && let Some(mv) = self.early_skip(
+                    r,
+                    [y, u, v],
+                    idx,
+                    if rdo.is_some() {
+                        qp.saturating_sub(4)
+                    } else {
+                        qp
+                    },
+                )
             {
                 if let Some(c) = &mut state {
                     c.writer(w).skip(neighbours, true);
@@ -647,6 +657,7 @@ impl Picture {
             let decision = match pred {
                 Some(p) if tools.mode_decision => self.decide(y, idx, p, qp, &mut trial),
                 _ => decision::Decision {
+                    detailed: false,
                     primary: pred,
                     contested: None,
                 },
@@ -698,6 +709,7 @@ impl Picture {
                         Plan {
                             trial: &mut trial,
                             basis: choice.basis,
+                            refine: rdo.is_some(),
                             qp,
                             delta,
                             previous_delta,
@@ -845,6 +857,7 @@ impl Picture {
         Plan {
             trial,
             basis,
+            refine,
             qp,
             p_slice,
             inter,
@@ -902,7 +915,7 @@ impl Picture {
                     !p.simple && p.shape == Shape::Whole && transform8::correlated(trial)
                 })
             {
-                pattern = transform8::encode(trial, qp, &mut big);
+                pattern = transform8::encode(trial, qp, &mut big, refine);
                 large = pattern != 0;
             } else {
                 mask =
