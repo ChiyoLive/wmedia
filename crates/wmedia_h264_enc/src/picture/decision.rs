@@ -169,6 +169,9 @@ impl Picture {
                 add(reference.local_vector(plane, [x, y], i, p.mv[0]));
             }
         }
+        // Scale vector signalling alone. Keep partition/intra screening
+        // and the SATD distortion scale independent of the multiplier.
+        let motion_rate = u32::from(self.search_policy.p_vector_rate);
         let mut best = u32::MAX;
         for shape in [
             Shape::Whole,
@@ -204,7 +207,7 @@ impl Picture {
                             bits(v.minus(pred))
                         };
                         let error = (0..4).filter(|&k| covers(k)).map(|k| d[k]).sum::<u32>();
-                        (error + rate * price, v)
+                        (error + ((rate * price * motion_rate + 8) >> 4), v)
                     })
                     .min_by_key(|c| c.0)
                     .unwrap();

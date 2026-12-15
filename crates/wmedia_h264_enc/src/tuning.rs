@@ -91,6 +91,9 @@ pub struct MotionTuning {
     /// Extra cost of zero motion, or of nonzero motion for negative values.
     /// Applies to priced searches. Zero preserves predictor-relative costs.
     pub zero_penalty: i8,
+    /// P partition candidate vector cost in sixteenths of the SATD
+    /// bit price (0..=16). Applies to the recent-reference shortlist only.
+    pub p_vector_rate: u8,
     /// Maximum diamond moves per scale, 1..=16.
     pub diamond_iterations: u8,
     /// Smallest diamond iteration cap under Live timing pressure, 1..=16.
@@ -119,6 +122,7 @@ impl Default for MotionTuning {
     fn default() -> Self {
         Self {
             zero_penalty: 0,
+            p_vector_rate: 16,
             diamond_iterations: 4,
             live_iteration_floor: 3,
             early_exit_divisor: 5,
@@ -233,6 +237,7 @@ impl H264Encoder {
             || !(1..=16).contains(&tuning.motion.diamond_iterations)
             || !(1..=16).contains(&tuning.motion.live_iteration_floor)
             || tuning.motion.early_exit_divisor == 0
+            || tuning.motion.p_vector_rate > 16
             || tuning.motion.skip_qp_discount > 51
             || tuning.dependency_thresholds[0] == 0
             || !tuning.dependency_thresholds.windows(2).all(|w| w[0] < w[1])

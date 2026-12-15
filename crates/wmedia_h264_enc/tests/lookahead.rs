@@ -661,6 +661,9 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     let original = e.stream().clone();
     let mut t = e.tuning();
     assert_eq!(t, wmedia_h264_enc::Tuning::default());
+    t.motion.p_vector_rate = 17;
+    assert!(e.set_tuning(t).is_err());
+    t.motion.p_vector_rate = 16;
     t.groups.b_cost_divisor = 0;
     assert!(e.set_tuning(t).is_err());
     t.groups.b_cost_divisor = 2;
