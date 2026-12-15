@@ -190,7 +190,7 @@ impl Run {
         } else {
             writeln!(
                 timings,
-                "frame,encode_ns,packet_bytes,pts,dts,idr,latency_ns,in_flight"
+                "frame,encode_ns,packet_bytes,pts,dts,idr,latency_ns,in_flight,slice_qp"
             )?;
         }
         let mut elapsed = std::time::Duration::ZERO;
@@ -269,7 +269,8 @@ impl Run {
                 packet.data.len()
             )?;
             if depth > 0 {
-                write!(timings, ",{},{pending}", latency.as_nanos())?;
+                let qp = encoder.last_qp().ok_or("missing slice QP")?;
+                write!(timings, ",{},{pending},{qp}", latency.as_nanos())?;
             }
             writeln!(timings)?;
             t += 1;

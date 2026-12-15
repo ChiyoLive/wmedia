@@ -10,6 +10,8 @@ The [coefficient review](results/coeff_review.md) reports 8×8 quantization and 
 
 The [scroll search review](results/scroll_review.md) covers long vertical motion and static bands. The [P-picture intra probe review](results/intra_probe_review.md) includes the combined Live configuration, activation trade-offs and paired timings. Keep the same environment for quality and timing runs. The report rejects any timed wmedia stream with a different hash.
 
+For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records the accepted slice QP after any VBV retries, before macroblock AQ deltas. Use `pts` to join packets to display-order source statistics.
+
 | Variable | Value |
 |---|---|
 | `WMEDIA_BENCH_INTRA_PROBE` | `bits[,change_percent]` for the P-picture intra probe. Requires RDO. Use `12` for adaptive activation or `12,0` for unconditional probing. Unset disables it |
