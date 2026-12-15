@@ -70,3 +70,7 @@ The [live example](../README.md#local-motion-and-live-control) was run on the sa
 A smaller IDR came at a cost of 1.43 dB on that picture. Including the IDR, frames 12–29 used 167,006 bytes versus 157,330 before. Both fit the available VBV credit. Short-term output can exceed the new nominal rate. The cut picture got faster while the median over the ten-frame cut window increased. This short test does not measure long-term convergence.
 
 Before changing rate decisions or motion candidates, the implementation-only pass produced identical packets, timing metadata and reconstructed planes on the 120-frame example. The final streams decoded byte-identically to the encoder reconstruction in FFmpeg. The separate 720p sweep matched the previous P2.1 streams at QP 18 through 36. QP 42 changed slightly (VMAF 75.273336 → 75.273320). The QP 30 run measured 128.667 fps versus 131.035 previously. The local-motion speedup is specific to this fixture.
+
+## P2.1 review
+
+See [real footage, rate convergence and allocations](p21_review.md) for the closing measurements, input fingerprints and commands.

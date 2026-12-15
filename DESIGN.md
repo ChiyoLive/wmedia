@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh.md)
 
-> Status: design draft v1, P1 review complete, P2.1 scalar improvements in progress
+> Status: design draft v1, P2.1 scalar work and verification complete, P2.2 coding tools next
 > License: Apache-2.0
 > Naming convention: crate, module and file names always use underscores `_`, never hyphens `-`.
 
@@ -477,8 +477,8 @@ The P1 review covers correctness, architecture and known risks. Keep P1 as a bas
 
 | Phase | Work | Verification |
 |---|---|---|
-| P2.1 | Refine scalar motion search, accelerate P_Skip and eliminate redundant work | Test static scenes, local changes, fast scrolling, cropped edges and chroma changes. Track frame time, size and quality. See [first results](crates/wmedia_bench/results/README.md#p21-scalar-search-and-skip) |
-| P2.2 | CABAC, sub-pixel motion estimation, mode decisions and variance AQ | Measure rate-distortion and computation cost per tool. Retain the CAVLC baseline |
+| P2.1 | Refine scalar motion search, accelerate P_Skip and eliminate redundant work | Test static scenes, local changes, fast scrolling, cropped edges and chroma changes. Track frame time, size and quality. See [first results](crates/wmedia_bench/results/README.md#p21-scalar-search-and-skip) and [real footage, rate convergence and allocations](crates/wmedia_bench/results/p21_review.md) |
+| P2.2 | CABAC, sub-pixel motion estimation, mode decisions and variance AQ | Measure rate-distortion and computation cost per tool. Retain the CAVLC baseline. Track the bitrate gap on real footage and the high-QP increase in P-picture size on screen content |
 | P2.3 | Profile, rank hotspots and design DSP dispatch | Use game, camera and screen text clips to identify hot paths and define scalar references and kernel boundaries |
 | P2.4 | NEON, AVX2 and simd128 | Require bit equality with scalar kernels. Verify dispatch, fallback and end-to-end benefit |
 | P2.5 | Slice and frame parallelism, tuning and formal comparison with x264 | Match speed under §4.1. Also measure low latency, shared pools, scene cuts and forced IDR spikes during bitrate drops |

@@ -328,13 +328,34 @@ fn compare(reference: &[Sample], candidate: &[Sample], quality: fn(&Sample) -> f
         .map_or_else(|| "n/a".into(), |d| format!("{d:+.3}"))
 }
 
+fn parse_qps(list: &str) -> Result<Vec<u8>> {
+    let qps = list
+        .split(',')
+        .map(str::parse::<u8>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    // x264 lossless QP 0 is incompatible with the Baseline reference.
+    if qps.len() < 4
+        || qps.iter().any(|qp| !(1..=51).contains(qp))
+        || qps.windows(2).any(|p| p[0] >= p[1])
+    {
+        return Err("expected at least four increasing QPs in 1..=51".into());
+    }
+    Ok(qps)
+}
+
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1).peekable();
     let inter = args.next_if(|s| s == "--inter").is_some();
+    let qps = if args.next_if(|s| s == "--qps").is_some() {
+        let list = args.next().ok_or("missing QP list")?;
+        parse_qps(list.to_str().ok_or("invalid QP list")?)?
+    } else {
+        vec![18, 24, 30, 36, 42]
+    };
     let args = args.collect::<Vec<_>>();
     if !(5..=6).contains(&args.len()) {
         return Err(
-            "usage: wmedia_bench [--inter] NEW_DIR WIDTH HEIGHT FPS FRAMES [INPUT.yuv]".into(),
+            "usage: wmedia_bench [--inter] [--qps Q1,Q2,...] NEW_DIR WIDTH HEIGHT FPS FRAMES [INPUT.yuv]".into(),
         );
     }
     let num = |i: usize| -> Result<u32> { Ok(args[i].to_str().ok_or("invalid number")?.parse()?) };
@@ -373,7 +394,7 @@ fn main() -> Result<()> {
     let header = "encoder,qp,kbps,fps,psnr,ssim,vmaf";
     println!("{header}");
     writeln!(csv, "{header}")?;
-    for qp in [18, 24, 30, 36, 42] {
+    for qp in qps {
         for (name, samples) in [("wmedia", &mut ours), ("x264", &mut reference)] {
             let s = run.measure(qp, name == "wmedia")?;
             let vmaf = s.vmaf.map_or_else(|| "n/a".into(), |v| v.to_string());
@@ -398,4 +419,19 @@ fn main() -> Result<()> {
         format!("psnr_percent,ssim_percent,vmaf_percent\n{psnr},{ssim},{vmaf}\n"),
     )?;
     Ok(())
+}
+
+#[test]
+fn requires_a_comparable_qp_grid() {
+    assert_eq!(parse_qps("1,22,30,51").unwrap(), [1, 22, 30, 51]);
+    for list in [
+        "0,10,20,30",
+        "10,20,30,52",
+        "10,20,30",
+        "10,20,20,30",
+        "10,30,20,40",
+        "10,20,,40",
+    ] {
+        assert!(parse_qps(list).is_err(), "{list}");
+    }
 }

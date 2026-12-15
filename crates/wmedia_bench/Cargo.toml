@@ -13,3 +13,6 @@ workspace = true
 wmedia_core.workspace = true
 wmedia_h264.workspace = true
 wmedia_h264_enc.workspace = true
+
+[dev-dependencies]
+allocation-counter = "0.8.1"

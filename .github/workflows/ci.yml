@@ -41,6 +41,10 @@ jobs:
           for case in local cut idr drop; do
             ffmpeg -v error -xerror -err_detect explode -i "target/live/$case.264" -fps_mode passthrough -pix_fmt yuv420p -f rawvideo pipe:1 | cmp - "target/live/$case.yuv"
           done
+      - name: Check steady-state encoder allocations
+        run: |
+          ffmpeg -v error -f lavfi -i testsrc2=size=352x288:rate=30 -frames:v 300 -pix_fmt yuv420p -f rawvideo target/cif.yuv
+          cargo run --locked --release -p wmedia_bench --example allocations -- target/cif.yuv
       - name: Publish smoke measurements
         run: |
           echo '### Intra-only smoke test (shared CI runner)' >> "$GITHUB_STEP_SUMMARY"

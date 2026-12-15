@@ -1,6 +1,6 @@
 # wmedia_bench
 
-Private P0/P1 comparison harness. Requires external `x264` and `ffmpeg` executables on PATH. VMAF is optional and detected from FFmpeg's filter list. No reference codec is linked into the Rust libraries.
+Private codec comparison harness. Requires external `x264` and `ffmpeg` executables on PATH. VMAF is optional and detected from FFmpeg's filter list. No reference codec is linked into the Rust libraries.
 
 ## Run
 
@@ -11,7 +11,7 @@ cargo run --release --locked -p wmedia_bench -- target/p0_720 1280 720 60 60
 cargo run --release --locked -p wmedia_bench -- target/p0_1080 1920 1080 60 60
 ```
 
-The output directory must not already exist. Retained data includes the input, ten elementary streams, the latest reconstruction and decode scratch files, command and version logs, per-frame timing CSVs, `points.csv` and `bd_rate.csv`. Reserve disk space for at least three uncompressed sequences plus all streams. The log includes an FNV-1a 64-bit input fingerprint for reproducibility.
+The output directory must not already exist. Retained data includes the input, two elementary streams per QP, the latest reconstruction and decode scratch files, command and version logs, per-frame timing CSVs, `points.csv` and `bd_rate.csv`. Reserve disk space for at least three uncompressed sequences plus all streams. The log includes an FNV-1a 64-bit input fingerprint for reproducibility.
 
 ## Inter mode
 
@@ -21,6 +21,8 @@ Place `--inter` before the output directory to enable filtered IDR/P coding with
 cargo run --release --locked -p wmedia_bench -- --inter target/p1_720 1280 720 60 60
 cargo run --release --locked -p wmedia_bench -- --inter target/p1_1080 1920 1080 60 60
 ```
+
+For a supplementary sweep, place `--qps 18,22,26,30,34` immediately before the output directory. Supply at least four strictly increasing integers from 1 through 51. Keep the default sweep alongside any narrower comparison.
 
 ## Default intra-only measurement protocol
 
@@ -48,3 +50,17 @@ All four synthetic inputs are 640×360, 30 fps, 30 frames, GOP 60. Frame indices
 - `cut` switches from flat grey to a high-contrast texture at frame 20. CBR 3 Mbit/s with a 480 kbit buffer.
 - `idr` scrolls by three rows per frame and forces an IDR at frame 12. CBR 2 Mbit/s with a 2 Mbit buffer.
 - `drop` repeats `idr` and lowers the target to 1 Mbit/s immediately before submitting frame 12. Buffer capacity stays unchanged.
+
+## Rate convergence and allocation checks
+
+Both examples take 300 packed 352×288 I420 frames at 30 fps. See the [P2.1 review](results/p21_review.md) for public inputs, measured results and limitations.
+
+```sh
+cargo run --release --locked -p wmedia_bench --example allocations -- foreman.yuv
+cargo run --release --locked -p wmedia_bench --example soak -- target/soak foreman.yuv
+ffmpeg -v error -xerror -err_detect explode -i target/soak/stream.264 -fps_mode passthrough -pix_fmt yuv420p -f rawvideo pipe:1 | cmp - target/soak/recon.yuv
+```
+
+`soak` needs a fresh directory and about 1.5 GB. It writes an elementary stream, the visible reconstruction and per-second counts. It checks timestamps, IDR placement and the VBV budget independently on every packet. The summary on stdout includes filler-free rates and ten-second windows within ±5% of the target. This tolerance is diagnostic.
+
+`allocations` uses a development-only counting allocator on the current thread. The second pass measures input pool reuse, send, receive and two packet clones. It checks payload sharing and allocation-free input reuse, receive and subsequent cloning. The warm CQP run also checks for zero net growth and at most three allocation requests per frame on average. CBR decisions may change between passes. CI uses FFmpeg's synthetic `testsrc2` for the allocation checks.

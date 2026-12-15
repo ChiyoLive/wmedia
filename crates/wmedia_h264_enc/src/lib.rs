@@ -128,11 +128,13 @@ impl H264Encoder {
         }
         let mut qp = self.rate.start(&frame, idr);
         let mut data = Vec::new();
-        if idr {
-            data.extend_from_slice(&self.stream.codec.init_data);
-        }
-        let prefix = data.len();
-        let limit = self.rate.payload_limit(prefix + 5);
+        let prefix: &[u8] = if idr {
+            &self.stream.codec.init_data
+        } else {
+            &[]
+        };
+        let overhead = prefix.len() + 5;
+        let limit = self.rate.payload_limit(overhead);
         loop {
             let mut slice = BitWriter::with_buffer(std::mem::take(&mut self.slice_buffer));
             slice_header(&mut slice, kind, qp, self.filter)?;
@@ -141,7 +143,11 @@ impl H264Encoder {
                 .encode(&mut slice, &frame, reference, qp, limit)?;
             self.slice_buffer = slice.finish_rbsp();
             if let Trial::Complete { all_skip } = trial {
-                data.truncate(prefix);
+                // Reserve the known size once. Escapes and CBR filler can grow
+                // the packet further. Reuse its capacity if VBV forces a retry.
+                data.clear();
+                data.reserve_exact(overhead + self.slice_buffer.len());
+                data.extend_from_slice(prefix);
                 nal::append_annex_b(&mut data, if idr { 0x65 } else { 0x41 }, &self.slice_buffer)?;
                 if self.rate.accept(&mut data, qp, all_skip) {
                     // A rejected trial never becomes a reference. In an all-skip
