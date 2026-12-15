@@ -9,6 +9,7 @@ pub(super) static TABLE: DspFns = DspFns {
     predict_mb,
     cost_mb,
     levels,
+    weak_luma,
     integer16,
     fractional_sad: sad,
 };
@@ -462,4 +463,67 @@ fn axial<const H: bool, const V: bool>(
         }
     }
     sum
+}
+
+fn weak_luma(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, strength: u8) {
+    if !std::arch::is_aarch64_feature_detected!("neon") {
+        return super::weak_luma(pixels, stride, vertical, qp, strength);
+    }
+    // SAFETY: NEON checked, weak_luma validated the 8×4 or 4×8 footprint.
+    unsafe { weak_lines(pixels, stride, vertical, qp, strength) }
+}
+
+#[target_feature(enable = "neon")]
+fn weak_lines(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, strength: u8) {
+    let (along, step) = if vertical { (stride, 1) } else { (1, stride) };
+    let load = |i: usize| {
+        let a: [u8; 4] = std::array::from_fn(|j| pixels[j * along + i * step]);
+        let v = vcreate_u8(u64::from(u32::from_le_bytes(a)));
+        vreinterpret_s16_u16(vget_low_u16(vmovl_u8(v)))
+    };
+    let [p2, p1, p, q, q1, q2] = [1, 2, 3, 4, 5, 6].map(load);
+    let threshold = |i: usize| vdup_n_s16(super::super::LIMITS[i][usize::from(qp - 16)] as i16);
+    let (alpha, beta, tc0) = (
+        threshold(0),
+        threshold(1),
+        threshold(usize::from(strength) + 1),
+    );
+    let enable = vand_u16(
+        vclt_s16(vabd_s16(p, q), alpha),
+        vclt_s16(vmax_s16(vabd_s16(p1, p), vabd_s16(q1, q)), beta),
+    );
+    let ap = vclt_s16(vabd_s16(p2, p), beta);
+    let aq = vclt_s16(vabd_s16(q2, q), beta);
+    let clip = |v, t| vmax_s16(vneg_s16(t), vmin_s16(t, v));
+    let avg = vrhadd_s16(p, q);
+    let outer = |a, b, active| {
+        let change = clip(vsub_s16(vhadd_s16(a, avg), b), tc0);
+        vadd_s16(
+            b,
+            vreinterpret_s16_u16(vand_u16(
+                vand_u16(enable, active),
+                vreinterpret_u16_s16(change),
+            )),
+        )
+    };
+    // True comparisons are -1 in signed lanes.
+    let tc = vsub_s16(
+        vsub_s16(tc0, vreinterpret_s16_u16(ap)),
+        vreinterpret_s16_u16(aq),
+    );
+    let raw = vrshr_n_s16::<3>(vadd_s16(vshl_n_s16::<2>(vsub_s16(q, p)), vsub_s16(p1, q1)));
+    let delta = vbsl_s16(enable, clip(raw, tc), vdup_n_s16(0));
+    let inner = [
+        outer(p2, p1, ap),
+        vadd_s16(p, delta),
+        vsub_s16(q, delta),
+        outer(q2, q1, aq),
+    ];
+    for (i, v) in inner.into_iter().enumerate() {
+        let bytes = vqmovun_s16(vcombine_s16(v, v));
+        let lanes = vget_lane_u32::<0>(vreinterpret_u32_u8(bytes)).to_le_bytes();
+        for (j, value) in lanes.into_iter().enumerate() {
+            pixels[j * along + (i + 2) * step] = value;
+        }
+    }
 }

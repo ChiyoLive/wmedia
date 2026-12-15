@@ -71,6 +71,7 @@ pub struct DspFns {
     predict_mb: fn(Window<'_>, &mut Luma16),
     levels: fn(&Luma16, &Luma16, Quant4, &mut [Block; 16]) -> u16,
     cost_mb: fn(&Luma16, &Luma16) -> [u32; 4],
+    weak_luma: fn(&mut [u8], usize, bool, u8, u8),
     integer16: fn(Plane8<'_>, Window<'_>, u32) -> u32,
     fractional_sad: fn(Plane8<'_>, Window<'_>, Sampling, u32) -> u32,
 }
@@ -81,6 +82,7 @@ static SCALAR: DspFns = DspFns {
     predict_mb,
     cost_mb,
     levels,
+    weak_luma,
     integer16: |src, r, limit| integer_sad(src, r, 16, limit),
     fractional_sad,
 };
@@ -458,6 +460,76 @@ fn fused_levels_match_separate_operations() {
                     DspFns::detect().inter_levels(a, b, q, &mut y)
                 );
                 assert_eq!(x, y);
+            }
+        }
+    }
+}
+
+impl DspFns {
+    /// Apply a weak filter to four luma lines. The slice starts at p3 of
+    /// the first line. A vertical boundary needs an 8×4 region, horizontal
+    /// needs 4×8. Reject an incomplete region without modifying the pixels.
+    #[inline]
+    pub fn weak_luma(
+        &self,
+        pixels: &mut [u8],
+        stride: usize,
+        vertical: bool,
+        qp: u8,
+        strength: u8,
+    ) -> Option<()> {
+        let (width, height) = if vertical { (8, 4) } else { (4, 8) };
+        let len = stride.checked_mul(height - 1)?.checked_add(width)?;
+        if stride < width || !(1..=3).contains(&strength) || qp > 51 {
+            return None;
+        }
+        let data = pixels.get_mut(..len)?;
+        if qp >= 16 {
+            (self.weak_luma)(data, stride, vertical, qp, strength);
+        }
+        Some(())
+    }
+}
+
+fn weak_luma(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, strength: u8) {
+    let (along, step) = if vertical { (stride, 1) } else { (1, stride) };
+    for j in 0..4 {
+        let mut line = std::array::from_fn(|i| pixels[j * along + i * step]);
+        super::deblock(&mut line, qp, strength, false);
+        for i in 2..6 {
+            pixels[j * along + i * step] = line[i];
+        }
+    }
+}
+
+#[test]
+fn weak_filter_matches_individual_lines() {
+    let mut seed = 93u32;
+    for vertical in [false, true] {
+        let len = if vertical { 3 * 11 + 8 } else { 7 * 11 + 4 };
+        let dsp = DspFns::detect();
+        let mut pixels = [0; 81];
+        assert_eq!(
+            dsp.weak_luma(&mut pixels[..len - 1], 11, vertical, 24, 2),
+            None
+        );
+        assert_eq!(
+            dsp.weak_luma(&mut pixels, usize::MAX, vertical, 24, 2),
+            None
+        );
+        for qp in 0..=51 {
+            for strength in 1..=3 {
+                for base in [0, 32, 128, 255] {
+                    for v in &mut pixels {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *v = (base + (seed >> 27) as i32 - 16).clamp(0, 255) as u8;
+                    }
+                    let mut reference = pixels;
+                    weak_luma(&mut reference, 11, vertical, qp, strength);
+                    dsp.weak_luma(&mut pixels[..len], 11, vertical, qp, strength)
+                        .unwrap();
+                    assert_eq!(pixels, reference);
+                }
             }
         }
     }

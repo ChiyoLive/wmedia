@@ -83,6 +83,17 @@ impl Component {
         if qp < 16 {
             return;
         }
+        if !chroma && bs < 4 {
+            let start = if vertical {
+                y * self.stride + x - 4
+            } else {
+                (y - 4) * self.stride + x
+            };
+            self.dsp
+                .weak_luma(&mut self.pixels[start..], self.stride, vertical, qp, bs)
+                .expect("coded edge extent");
+            return;
+        }
         let (step, along) = if vertical {
             (1, self.stride)
         } else {
