@@ -6,9 +6,18 @@ use wmedia_dsp::h264::{Block, Plane8, Sampling};
 #[derive(Default, Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) struct Mv(pub i32, pub i32);
 
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Reference {
+    #[default]
+    Implicit,
+    Recent,
+    Older,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Prediction<'a> {
     pub reference: &'a Picture,
+    pub index: Reference,
     pub mv: [Mv; 4],
     pub mvd: [Mv; 4],
     pub shape: Shape,
@@ -41,6 +50,26 @@ impl Mv {
     pub fn minus(self, other: Self) -> Self {
         Self(self.0 - other.0, self.1 - other.1)
     }
+    // A unique matching reference wins. Otherwise take the median of
+    // all vectors, including those pointing to a different anchor.
+    pub(super) fn matching(
+        neighbours: [Option<(Mv, bool)>; 3],
+        older: bool,
+        top_missing: bool,
+    ) -> Mv {
+        let [a, b, c] = neighbours;
+        if top_missing {
+            return a.map(|v| v.0).unwrap_or_default();
+        }
+        let mut same = neighbours.into_iter().flatten().filter(|v| v.1 == older);
+        if let Some((v, _)) = same.next()
+            && same.next().is_none()
+        {
+            return v;
+        }
+        Self::median([a, b, c].map(|n| Some(n.unwrap_or_default().0)))
+    }
+
     pub fn median([a, b, c]: [Option<Mv>; 3]) -> Mv {
         let mut candidates = [a, b, c].into_iter().flatten();
         let first = candidates.next().unwrap_or_default();
@@ -219,29 +248,27 @@ impl Picture {
         !self.independent || ry & 3 == 0 || (ry >= 8 && ry as usize / 4 + 19 <= self.y.rows)
     }
 
-    // H.264 §§8.4.1.1–3. Prediction for a whole 16×16 partition with one reference.
+    // P_Skip is always list 0 index zero, even if another reference
+    // has a zero vector to the left or above.
     pub(super) fn predictors(&self, index: usize) -> (Mv, Mv) {
         let cols = self.y.stride / 16;
         let left = !index.is_multiple_of(cols);
         let top = index >= cols;
-        let a = left.then(|| self.motion[index - 1]).flatten();
-        let b = top.then(|| self.motion[index - cols]).flatten();
+        let at = |i: usize, part: usize| self.motion[i].map(|m| (m[part], self.meta[i].older));
+        let a = left.then(|| at(index - 1, 1)).flatten();
+        let b = top.then(|| at(index - cols, 2)).flatten();
         let c = if !top {
             None
         } else if index % cols + 1 < cols {
-            self.motion[index - cols + 1]
+            at(index - cols + 1, 2)
         } else if left {
-            self.motion[index - cols - 1]
+            at(index - cols - 1, 3)
         } else {
             None
         };
-        let (a, b, c) = (
-            a.map(|v| v[1]),
-            b.map(|v| v[2]),
-            c.map(|v| v[if index % cols + 1 < cols { 2 } else { 3 }]),
-        );
-        let predictor = Mv::median([a, b, c]);
-        let skip = if !left || !top || a == Some(Mv::default()) || b == Some(Mv::default()) {
+        let predictor = Mv::matching([a, b, c], false, !top);
+        let zero = Some((Mv::default(), false));
+        let skip = if !left || !top || a == zero || b == zero {
             Mv::default()
         } else {
             predictor
@@ -454,6 +481,7 @@ impl Picture {
             best = reference.refine(source, [x, y], best, predictor, lowest, price);
         }
         Prediction {
+            index: Reference::Implicit,
             reference,
             mv: [best; 4],
             mvd: [best.minus(predictor); 4],
@@ -690,4 +718,29 @@ fn motion_boundary_can_recover_a_non_median_translation() {
     current.motion[idx - 5] = None;
     reference.motion[idx + 1] = Some([shift; 4]);
     assert_eq!(search(&mut current, &reference), [shift; 4]);
+}
+
+#[test]
+fn matching_reference_overrides_the_median_and_skip_uses_index_zero() {
+    let slow = Some((Mv(8, 4), false));
+    let fast = Some((Mv(16, 8), true));
+    let zero = Some((Mv::default(), true));
+    assert_eq!(Mv::matching([fast, slow, slow], true, false), Mv(16, 8));
+    assert_eq!(Mv::matching([fast, slow, zero], false, false), Mv(8, 4));
+    assert_eq!(
+        Mv::matching([fast, None, None], false, false),
+        Mv::default()
+    );
+    assert_eq!(Mv::matching([fast, None, None], false, true), Mv(16, 8));
+    let size = wmedia_core::Video {
+        width: 48.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let mut pic = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+    pic.motion[3] = Some([Mv::default(); 4]);
+    pic.motion[1] = Some([Mv(8, 4); 4]);
+    pic.motion[2] = Some([Mv(8, 4); 4]);
+    assert_eq!(pic.predictors(4).1, Mv::default());
+    pic.meta[3].older = true;
+    assert_eq!(pic.predictors(4).1, Mv(8, 4));
 }

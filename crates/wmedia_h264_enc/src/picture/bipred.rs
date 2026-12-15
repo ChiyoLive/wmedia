@@ -192,6 +192,7 @@ impl Picture {
                         b_prediction: Some(b_prediction),
                         price: Some(price),
                         inter: Some(Prediction {
+                            index: super::motion::Reference::Implicit,
                             reference,
                             mv: [v; 4],
                             mvd: [

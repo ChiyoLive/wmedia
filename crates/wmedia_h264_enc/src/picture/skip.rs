@@ -17,8 +17,9 @@ impl Picture {
         let zero = Mv::default();
         let mv = if x == 0
             || y == 0
-            || self.motion[idx - 1].is_some_and(|v| v[1] == zero)
-            || self.motion[idx - cols].is_some_and(|v| v[2] == zero)
+            || (!self.meta[idx - 1].older && self.motion[idx - 1].is_some_and(|v| v[1] == zero))
+            || (!self.meta[idx - cols].older
+                && self.motion[idx - cols].is_some_and(|v| v[2] == zero))
         {
             zero
         } else {

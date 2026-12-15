@@ -1,4 +1,4 @@
-//! Scalar single-reference mode decision. Costs are estimates in SATD units.
+//! Scalar mode decision. Costs are estimates in SATD units.
 use super::{
     Component, LUMA, Picture,
     motion::{Mv, Prediction, Shape},
@@ -20,6 +20,7 @@ pub(super) fn lambda(qp: u8) -> u32 {
 
 pub(super) struct Decision<'a> {
     pub detailed: bool,
+    pub inter_cost: u32,
     pub primary: Option<Prediction<'a>>,
     // The other prediction family when the SATD scores are close.
     pub contested: Option<Prediction<'a>>,
@@ -28,7 +29,14 @@ pub(super) struct Decision<'a> {
 impl Picture {
     // H.264 §8.4.1.3. A missing top-right partition falls back to top-left.
     // A present intra neighbour has no vector but still counts as available.
-    fn partition_predictor(&self, idx: usize, shape: Shape, part: usize, done: [Mv; 4]) -> Mv {
+    fn partition_predictor(
+        &self,
+        idx: usize,
+        shape: Shape,
+        part: usize,
+        done: [Mv; 4],
+        older: bool,
+    ) -> Mv {
         let cols = self.y.stride / 16;
         let (x, y) = (
             (idx % cols * 2 + part % 2) as isize,
@@ -39,7 +47,7 @@ impl Picture {
         } else {
             1
         };
-        let at = |x: isize, y: isize| -> Option<Option<Mv>> {
+        let at = |x: isize, y: isize| -> Option<Option<(Mv, bool)>> {
             if x < 0 || y < 0 || x >= 2 * cols as isize {
                 return None;
             }
@@ -47,9 +55,9 @@ impl Picture {
             let n = y / 2 * cols + x / 2;
             let k = y % 2 * 2 + x % 2;
             if n < idx {
-                Some(self.motion[n].map(|v| v[k]))
+                Some(self.motion[n].map(|v| (v[k], self.meta[n].older)))
             } else if n == idx && k < part {
-                Some(Some(done[k]))
+                Some(Some((done[k], older)))
             } else {
                 None
             }
@@ -63,7 +71,10 @@ impl Picture {
             (Shape::Vertical, 1) => c,
             _ => None,
         };
-        preferred.unwrap_or_else(|| Mv::median([a, b, c]))
+        preferred
+            .filter(|v| v.1 == older)
+            .map(|v| v.0)
+            .unwrap_or_else(|| Mv::matching([a, b, c], older, y == 0))
     }
 
     pub(super) fn decide<'a>(
@@ -76,6 +87,7 @@ impl Picture {
     ) -> Decision<'a> {
         let clear = |p| Decision {
             detailed: false,
+            inter_cost: 0,
             primary: Some(p),
             contested: None,
         };
@@ -170,7 +182,7 @@ impl Picture {
             let mut motion = [Mv::default(); 4];
             let mut delta = motion;
             for &part in shape.starts() {
-                let pred = self.partition_predictor(idx, shape, part, motion);
+                let pred = self.partition_predictor(idx, shape, part, motion, false);
                 let covers = |i: usize| match shape {
                     Shape::Whole => true,
                     Shape::Horizontal => i / 2 == part / 2,
@@ -213,6 +225,7 @@ impl Picture {
         let intra = self.y.intra_cost(src, [x, y], price, best);
         Decision {
             detailed: best > price * 320,
+            inter_cost: best,
             primary: (intra * 5 >= best * 4).then_some(p),
             contested: (intra * 2 > best && intra < best).then_some(p),
         }
@@ -332,6 +345,79 @@ pub(super) fn discard(residual: Block, recon: Block, levels: &Block, price: u32)
     gain <= (price * price * rate) as i32
 }
 
+impl Picture {
+    // Shortlist an older anchor using motion continuity, stationary content
+    // and the predictor for index one. Compare the winner in the same CABAC
+    // transaction as the recent prediction, including chroma and signalling.
+    pub(super) fn older_candidate<'a>(
+        &self,
+        older: &'a Picture,
+        idx: usize,
+        recent: Prediction<'_>,
+        src: &Luma16,
+        qp: u8,
+        bound: u32,
+    ) -> Option<Prediction<'a>> {
+        let price = lambda(qp).max(1);
+        if bound == 0 {
+            return None;
+        }
+        let r = &older.y;
+        let cols = r.stride / 16;
+        let x = idx % cols * 16;
+        let y = idx / cols * 16;
+        let predicted = self.partition_predictor(idx, Shape::Whole, 0, [Mv::default(); 4], true);
+        let a = recent.mv[0];
+        let b = recent.reference.motion[idx].map_or(a, |v| v[0]);
+        let candidates = [
+            predicted,
+            Mv::default(),
+            Mv(a.0 + b.0, a.1 + b.1),
+            Mv(2 * a.0, 2 * a.1),
+            a,
+        ];
+        let mut best = bound;
+        let mut winner = None;
+        let mut dst = [[0; 16]; 16];
+        for (i, &v) in candidates.iter().enumerate() {
+            if candidates[..i].contains(&v) {
+                continue;
+            }
+            let rx = x as i32 * 4 + v.0;
+            let ry = (y + r.origin) as i32 * 4 + v.1;
+            if !(0..=(r.stride as i32 - 16) * 4).contains(&rx)
+                || !(0..=(r.rows as i32 - 16) * 4).contains(&ry)
+                || !older.valid_phase(ry)
+            {
+                continue;
+            }
+            let delta = v.minus(predicted);
+            let rate = (bits(delta) + 4) * price;
+            if rate >= best {
+                continue;
+            }
+            r.dsp
+                .luma_16x16(r.coded(), [rx as usize, ry as usize], &mut dst)
+                .expect("bounded older reference");
+            let cost = rate + r.dsp.satd_16x16(src, &dst).into_iter().sum::<u32>();
+            if cost < best {
+                best = cost;
+                winner = Some(Prediction {
+                    index: super::motion::Reference::Older,
+                    reference: older,
+                    mv: [v; 4],
+                    mvd: [delta; 4],
+                    shape: Shape::Whole,
+                    skip: Mv::default(),
+                    exact_luma: false,
+                    simple: false,
+                });
+            }
+        }
+        winner
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +450,7 @@ mod tests {
             stride: 96,
         };
         let prediction = Prediction {
+            index: crate::picture::motion::Reference::Implicit,
             reference: &reference,
             mv: [zero; 4],
             mvd: [zero; 4],
@@ -413,6 +500,7 @@ mod tests {
                 }
             }
             let p = Prediction {
+                index: crate::picture::motion::Reference::Implicit,
                 reference: &reference,
                 mv: [zero; 4],
                 mvd: [zero; 4],

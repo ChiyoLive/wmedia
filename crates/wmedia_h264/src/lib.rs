@@ -253,7 +253,31 @@ pub fn reordered_header(
     } else {
         0
     };
-    write_header(w, slice, qp, deblock, true, first_mb, Some(poc))
+    write_header(w, slice, qp, deblock, true, first_mb, Some((poc, false)))
+}
+
+/// High-profile reordered P slice with two active short-term list 0 entries.
+/// Requires both anchors to be available and ref_idx_l0 for each inter partition.
+pub fn two_reference_p_header(
+    w: &mut BitWriter,
+    frame_num: u8,
+    qp: u8,
+    first_mb: u32,
+    split: bool,
+    poc: u8,
+) -> Result<(), Error> {
+    if first_mb >= 8704 || (!split && first_mb != 0) {
+        return Err(Error::Range);
+    }
+    write_header(
+        w,
+        Slice::Predicted(frame_num),
+        qp,
+        if split { 2 } else { 0 },
+        true,
+        first_mb,
+        Some((poc, true)),
+    )
 }
 
 fn write_header(
@@ -263,7 +287,7 @@ fn write_header(
     deblock_idc: u32,
     cabac: bool,
     first_mb: u32,
-    poc: Option<u8>,
+    poc: Option<(u8, bool)>,
 ) -> Result<(), Error> {
     let b = matches!(slice, Slice::Bidirectional(_));
     if b && poc.is_none()
@@ -293,15 +317,18 @@ fn write_header(
         }
         Slice::Predicted(num) | Slice::Disposable(num) | Slice::Bidirectional(num) => {
             w.bits(num.into(), 4)?;
-            if let Some(n) = poc {
+            if let Some((n, _)) = poc {
                 w.bits(n.into(), 8)?;
             }
             if b {
                 w.flag(true);
             } // direct_spatial_mv_pred_flag
-            // Default reference count and no list modification. Only
-            // reference pictures signal decoded reference marking.
-            w.bits(0, 2)?;
+            let two = poc.is_some_and(|(_, two)| two);
+            w.flag(two);
+            if two {
+                w.ue(1); // num_ref_idx_l0_active_minus1
+            }
+            w.flag(false); // default list 0 order
             if b {
                 w.flag(false);
             } // list 1
@@ -328,6 +355,32 @@ fn write_header(
 #[cfg(test)]
 mod reordered_tests {
     use super::*;
+    #[test]
+    fn two_active_references_override_the_pps_only_for_p_slices() {
+        let mut w = BitWriter::default();
+        assert_eq!(
+            two_reference_p_header(&mut w, 16, 26, 0, false, 8),
+            Err(Error::Range)
+        );
+        assert_eq!(
+            two_reference_p_header(&mut w, 1, 26, 1, false, 8),
+            Err(Error::Range)
+        );
+        assert_eq!(w.bit_len(), 0);
+        two_reference_p_header(&mut w, 0, 29, 7, true, 128).unwrap();
+        let bytes = w.finish_rbsp();
+        let mut r = bits::BitReader::new(&bytes);
+        assert_eq!([r.ue(), r.ue(), r.ue()], [Ok(7), Ok(0), Ok(0)]);
+        assert_eq!(r.bits(4), Ok(0));
+        assert_eq!(r.bits(8), Ok(128));
+        assert_eq!(r.bits(1), Ok(1));
+        assert_eq!(r.ue(), Ok(1));
+        assert_eq!(r.bits(2), Ok(0));
+        assert_eq!(r.ue(), Ok(0));
+        assert_eq!(r.se(), Ok(3));
+        assert_eq!(r.ue(), Ok(2));
+    }
+
     #[test]
     fn only_explicit_order_can_signal_a_b_slice() {
         let mut w = BitWriter::default();

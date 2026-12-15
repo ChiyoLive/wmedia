@@ -49,7 +49,9 @@ impl Picture {
                                 let left = p[prev_y / 8 * 2 + prev_x / 8];
                                 let right = q[dy / 8 * 2 + dx / 8];
                                 u8::from(
-                                    left.0.abs_diff(right.0) >= 4 || left.1.abs_diff(right.1) >= 4,
+                                    self.meta[prev].older != self.meta[idx].older
+                                        || left.0.abs_diff(right.0) >= 4
+                                        || left.1.abs_diff(right.1) >= 4,
                                 )
                             }
                             _ if edge == 0 => 4,

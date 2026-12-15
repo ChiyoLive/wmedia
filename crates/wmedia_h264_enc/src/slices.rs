@@ -17,6 +17,8 @@ pub(super) struct Band {
     current: Picture,
     reference: Picture,
     past: Option<Box<Picture>>,
+    // Both anchors remain live beyond the last disposable B picture.
+    pair: bool,
     scratch: crate::picture::Scratch,
     display: Display,
     intermediate: Option<Box<Picture>>,
@@ -77,6 +79,7 @@ impl Band {
                     current: picture(),
                     neighbours,
                     past: None,
+                    pair: false,
                     scratch: Default::default(),
                     display: Display::Anchor,
                     intermediate: None,
@@ -96,13 +99,13 @@ impl Band {
         self.intermediate = None;
         self.scratch = Default::default();
         self.past = None;
+        self.pair = false;
     }
 
-    // Until the first B picture, committing its future anchor leaves
-    // the preceding anchor in current. Preserve it before starting the
-    // trial. Later commits rotate all three buffers, including on a
-    // return to IP coding. Retries must not rotate the anchors again.
-    fn prepare_b(&mut self) {
+    // Before the first use of two anchors, the older one still occupies
+    // current. Move it out once, before any trial can overwrite it.
+    // Subsequent rotation happens exclusively in commit.
+    fn preserve_past(&mut self) {
         if self.past.is_none() {
             let mut work = Picture::band(
                 self.size,
@@ -135,8 +138,8 @@ impl Band {
         ];
         let frame = FrameRef::new(self.size, &planes).ok_or(Error::Range)?;
         let b = matches!(job.kind, Slice::Bidirectional(_));
-        if b {
-            self.prepare_b();
+        if b || self.pair {
+            self.preserve_past();
         }
         let reference = (!matches!(job.kind, Slice::Idr(_))).then_some(&self.reference);
         if job.prepare {
@@ -152,7 +155,20 @@ impl Band {
         }
         let mut writer = BitWriter::with_buffer(std::mem::take(&mut self.rbsp));
         let cabac = job.tools.entropy == Entropy::Cabac;
-        if let Some(poc) = job.poc {
+        let older = match job.kind {
+            Slice::Predicted(_) if self.pair => self.past.as_deref(),
+            _ => None,
+        };
+        if let (Some(_), Slice::Predicted(num), Some(poc)) = (older, job.kind, job.poc) {
+            wmedia_h264::two_reference_p_header(
+                &mut writer,
+                num,
+                job.qp,
+                self.first,
+                job.split,
+                poc,
+            )?;
+        } else if let Some(poc) = job.poc {
             wmedia_h264::reordered_header(
                 &mut writer,
                 job.kind,
@@ -176,7 +192,8 @@ impl Band {
                 &mut self.scratch,
             )?
         } else {
-            self.current.encode(&mut writer, &frame, reference, job)?
+            self.current
+                .encode(&mut writer, &frame, reference, older, job)?
         };
         self.rbsp = writer.finish_rbsp();
         if job.filter && matches!(trial, Trial::Complete { all_skip: false }) {
@@ -185,11 +202,10 @@ impl Band {
         Ok(trial)
     }
 
-    // Retire the old anchor only on the final B. Earlier Bs need a
-    // separate display slot so the next failed trial cannot overwrite
-    // the last reconstruction or either motion reference.
+    // Only the last B in single-reference mode can retire the old
+    // anchor. Otherwise keep a separate slot for the displayed result.
     pub fn present_b(&mut self, more: bool) {
-        let slot = if more {
+        let slot = if more || self.pair {
             self.display = Display::Intermediate;
             self.intermediate.get_or_insert_with(|| {
                 let mut work = Picture::band(
@@ -208,9 +224,10 @@ impl Band {
         std::mem::swap(&mut self.current, slot.as_mut());
     }
 
-    pub fn commit(bands: &mut [Self]) {
+    pub fn commit(bands: &mut [Self], pair: bool) {
         for band in &mut *bands {
             band.display = Display::Anchor;
+            band.pair = pair;
             std::mem::swap(&mut band.current, &mut band.reference);
             if let Some(past) = band.past.as_deref_mut() {
                 std::mem::swap(&mut band.current, past);
@@ -307,23 +324,23 @@ fn first_b_trial_retains_both_anchors_across_retries() {
     };
     let mut bands = Band::split(size, 2.try_into().unwrap(), true).unwrap();
     let pixels = |p: &Picture| p.planes()[0].data.as_ptr();
-    Band::commit(&mut bands);
+    Band::commit(&mut bands, false);
     let past = pixels(&bands[0].reference);
     let future = pixels(&bands[0].current);
-    Band::commit(&mut bands);
+    Band::commit(&mut bands, false);
     let band = &mut bands[0];
     assert!(band.past.is_none());
-    band.prepare_b();
+    band.preserve_past();
     let work = pixels(&band.current);
     assert_ne!(work, past);
     assert_ne!(work, future);
-    band.prepare_b();
+    band.preserve_past();
     assert_eq!(pixels(&band.current), work);
     assert_eq!(pixels(band.past.as_ref().unwrap()), past);
     assert_eq!(pixels(&band.reference), future);
     band.present_b(true);
     assert_eq!(band.planes(false)[0].data.as_ptr(), work);
-    band.prepare_b();
+    band.preserve_past();
     assert_eq!(pixels(band.past.as_ref().unwrap()), past);
     assert_eq!(pixels(&band.reference), future);
     let last = pixels(&band.current);
@@ -334,4 +351,32 @@ fn first_b_trial_retains_both_anchors_across_retries() {
     assert!(band.intermediate.is_none());
     assert!(band.past.is_none());
     assert_eq!(band.planes(false)[0].data.as_ptr(), future);
+}
+
+#[test]
+fn dual_references_survive_final_b_and_rotate_only_on_commit() {
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let mut bands = Band::split(size, 1.try_into().unwrap(), true).unwrap();
+    let pixels = |p: &Picture| p.planes()[0].data.as_ptr();
+    Band::commit(&mut bands, false);
+    let idr = pixels(&bands[0].reference);
+    Band::commit(&mut bands, true);
+    let recent = pixels(&bands[0].reference);
+    let b = &mut bands[0];
+    b.preserve_past();
+    let display = pixels(&b.current);
+    b.present_b(false);
+    for _ in 0..2 {
+        b.preserve_past();
+        assert_eq!(pixels(b.past.as_deref().unwrap()), idr);
+        assert_eq!(pixels(&b.reference), recent);
+        assert_eq!(b.planes(false)[0].data.as_ptr(), display);
+    }
+    Band::commit(&mut bands, true);
+    assert_eq!(pixels(bands[0].past.as_deref().unwrap()), recent);
+    Band::commit(&mut bands, false);
+    assert!(!bands[0].pair);
 }

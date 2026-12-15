@@ -52,6 +52,7 @@ struct Meta {
     luma_dc: bool,
     skip: bool,
     direct: bool,
+    older: bool,
     pattern: u8,
     mvd: [Mv; 4],
     dc: [bool; 2],
@@ -574,7 +575,11 @@ impl Picture {
         x: usize,
         y0: usize,
     ) -> bool {
-        if !p.exact_luma || p.mv != [p.skip; 4] || (p.mv[0].0 | p.mv[0].1) & 7 != 0 {
+        if p.index == motion::Reference::Older
+            || !p.exact_luma
+            || p.mv != [p.skip; 4]
+            || (p.mv[0].0 | p.mv[0].1) & 7 != 0
+        {
             return false;
         }
         let rx = (x as i32 + p.mv[0].0 / 4) as usize / 2;
@@ -599,6 +604,7 @@ impl Picture {
         w: &mut BitWriter,
         frame: &FrameRef<'_, Yuv420p>,
         reference: Option<&Self>,
+        older: Option<&Self>,
         job: crate::slices::Job<'_>,
     ) -> Result<Trial, Error> {
         let crate::slices::Job {
@@ -680,12 +686,19 @@ impl Picture {
                 quantizer = qp;
             }
             let delta = qp as i8 - previous_qp as i8;
-            let pred = reference.map(|r| self.search(r, y, [mx, my], idx, tools.subpixel, qp));
+            let pred = reference.map(|r| {
+                let mut p = self.search(r, y, [mx, my], idx, tools.subpixel, qp);
+                if older.is_some() {
+                    p.index = motion::Reference::Recent;
+                }
+                p
+            });
             trial.mv = None;
             let decision = match pred {
                 Some(p) if tools.mode_decision => self.decide(y, idx, p, qp, &mut trial),
                 _ => decision::Decision {
                     detailed: false,
+                    inter_cost: 0,
                     primary: pred,
                     contested: None,
                 },
@@ -696,7 +709,20 @@ impl Picture {
             } else {
                 u8::MAX
             };
+            let alternate = older.and_then(|old| {
+                let recent = decision.primary.or(decision.contested)?;
+                self.older_candidate(old, idx, recent, &trial.src, qp, decision.inter_cost)
+            });
             let (mut candidate, mut challenger) = decision.shortlist(rdo, edge, qp);
+            if let Some(p) = alternate {
+                // A cached predictor belongs to the most recent reference.
+                trial.mv = None;
+                candidate.basis = Basis::Auto;
+                challenger = Some(rdo::Candidate {
+                    inter: Some(p),
+                    basis: Basis::Auto,
+                });
+            }
             // Each trial writes only this MB and reads previously completed
             // neighbours. The next trial overwrites its pixels, modes and
             // counts in decoding order. Never reuse a mutated prediction.
@@ -910,9 +936,10 @@ impl Picture {
         let intra = inter.is_none();
         if let Some(p) = inter {
             self.meta[idx].mvd = p.mvd;
+            self.meta[idx].older = p.index == motion::Reference::Older;
             if let Some(c) = &mut state {
                 if b_prediction.is_none() {
-                    c.writer(w).inter(neighbours, p.shape, p.mvd);
+                    c.writer(w).inter(neighbours, p.shape, p.mvd, p.index);
                 }
             } else {
                 w.ue(p.shape as u32);
@@ -1105,7 +1132,10 @@ impl Picture {
         } else if has_dc {
             pattern |= 16;
         }
-        if pattern == 0 && b_prediction.is_none() && inter.is_some_and(|p| p.mv == [p.skip; 4]) {
+        if pattern == 0
+            && b_prediction.is_none()
+            && inter.is_some_and(|p| p.index != motion::Reference::Older && p.mv == [p.skip; 4])
+        {
             self.y.clear_counts(mx, my, 16);
             for c in &mut self.uv {
                 c.clear_counts(mx / 2, my / 2, 8);

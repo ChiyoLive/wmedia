@@ -2,7 +2,7 @@
 mod tables;
 use super::{
     ChromaMode, Meta,
-    motion::{Mv, Shape},
+    motion::{Mv, Reference, Shape},
 };
 use wmedia_h264::bits::BitWriter;
 
@@ -287,7 +287,13 @@ impl Writer<'_> {
         }
     }
 
-    pub fn inter(&mut self, neighbours: [Option<Meta>; 2], shape: Shape, mvd: [Mv; 4]) {
+    pub fn inter(
+        &mut self,
+        neighbours: [Option<Meta>; 2],
+        shape: Shape,
+        mvd: [Mv; 4],
+        reference: Reference,
+    ) {
         self.bin(14, false);
         let split = matches!(shape, Shape::Horizontal | Shape::Vertical);
         self.bin(15, split);
@@ -299,6 +305,20 @@ impl Writer<'_> {
         if shape == Shape::Quads {
             for _ in 0..4 {
                 self.bin(21, true);
+            }
+        }
+        // Unary ref_idx_l0 precedes all motion differences. Index one
+        // still needs its terminating zero with two active references.
+        if reference != Reference::Implicit {
+            let older = reference == Reference::Older;
+            let [a, b] = neighbours.map(|m| m.is_some_and(|m| m.older));
+            for &i in shape.starts() {
+                let left = if i & 1 == 0 { a } else { older };
+                let top = if i < 2 { b } else { older };
+                self.bin(54 + usize::from(left) + 2 * usize::from(top), older);
+                if older {
+                    self.bin(58, false);
+                }
             }
         }
         let [a, b] = neighbours.map(|n| n.unwrap_or_default().mvd);
