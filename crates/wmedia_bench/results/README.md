@@ -92,3 +92,7 @@ See [NEON versus scalar](p241_review.md) for paired real footage measurements, f
 The [Mac comparison](mac_review.md) covers speed, quality, deadline misses, shared workers and VBV controls under the [predefined protocol](mac_protocol.md). Matched-speed acceptance remains open.
 
 See the [macroblock and 8×8 update](batch_review.md) for the latest six-clip results and live-control regressions.
+
+## P2.6 per-mode comparisons
+
+See the [fixed references and reproduction commands](tracks_protocol.md) and the [Apple Silicon review](tracks_review.md) for ZeroLatency, Live and Recording.

@@ -12,7 +12,7 @@ P2.2 增加可选的 Main Profile CABAC、四分之一像素运动估计、宏�
 
 P2.3 根据[摄像头、游戏和录屏素材的性能分析](crates/wmedia_bench/results/p23_review.md)，将分数像素搜索与预测移入 [DSP 内核](crates/wmedia_dsp/README.md)。P2.4.1 在支持 NEON 的小端 AArch64 上加速[亮度插值和运动搜索](crates/wmedia_bench/results/p241_review.md)，保留标量回退。
 
-Apple Silicon 上的 High Profile 低延迟编码已支持独立行 slice 和可选共享线程池。[六组实测](crates/wmedia_bench/results/batch_review.md)尚未达到 x264 同速和 BD-rate 目标。
+P2.6 支持三种编码模式。现有构造函数默认当帧输出，可在首次提交前调用 `set_encoding_mode`，为直播或录制启用 10 帧或 40 帧前视。当前输出仍为 IDR/P，尚未实现 B 帧。[Apple Silicon 分场景实测](crates/wmedia_bench/results/tracks_review.md)显示三条主线都还没有通过全部验收。
 
 ```sh
 cargo build --workspace --locked

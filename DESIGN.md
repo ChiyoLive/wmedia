@@ -16,7 +16,7 @@ wmedia is independent. The [README](README.md) defines release scope. The native
 
 ### 1.1 Core deliverable of the first release
 
-**A pure Rust H.264 software encoder that matches x264 in speed and compression efficiency.**
+**A pure Rust H.264 software encoder targeting x264 and OpenH264 speed and compression efficiency by mode.**
 
 The software path covers missing hardware, driver initialization failure and use cases requiring repeatable encoding. Exercise backends with common inputs and acceptance criteria.
 
@@ -115,7 +115,7 @@ flowchart TD
 | `wmedia_audio` | Resampling; adapters for Opus and platform AAC | core |
 | `wmedia_hw` | Platform hardware backends: VideoToolbox, Media Foundation, WebCodecs | core |
 | `wmedia` | Feature-gated facade | core, other components optional |
-| `wmedia_bench` | Benchmark and quality harness against x264 / FFmpeg (not published) | core, h264, h264_enc |
+| `wmedia_bench` | Benchmark and quality harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc |
 
 The [downstream test crate](tests/external_codec) depends only on core. The [interoperability test](crates/wmedia_format/tests/interop.rs) writes synthetic samples to MP4 and fMP4 using an external mapping and checks retries, configuration changes and shared snapshots. The [recording test](crates/wmedia_format/tests/recording.rs) uses real H.264 and prepared AAC-LC for late joins, cancellation, audio offsets, configuration rejection and independent stopping (§11.2). It also checks playback of complete fragments after truncation.
 
@@ -163,8 +163,8 @@ The [P0 measurements](crates/wmedia_bench/results/README.md) compare two intra-o
 
 The following must be supported from the start of the API design; they cannot be bolted on later:
 
-- **Changing the bitrate at runtime** (congestion control, WebRTC bandwidth feedback) without rebuilding the encoder.
-- **Forcing an IDR** (WebRTC PLI/FIR, stream reconnects).
+- **Changing the bitrate at runtime** (available uplink bandwidth) without rebuilding the encoder.
+- **Forcing an IDR** (stream reconnects, recording boundaries).
 - **Periodic intra refresh**, to smooth bitrate spikes and reduce latency.
 - **Software zero-frame-delay output**: in `ZeroLatency` mode, `receive` can return the frame immediately after `send` succeeds.
 - An optional **maximum slice size in bytes**, for RTP packetization.
@@ -179,6 +179,8 @@ pub enum Preset { Fast, Balanced, Quality }
 ```
 
 Presets must respect mode latency guarantees. Buffered modes declare queue bounds, lookahead and reorder depth and distinguish PTS from DTS. Receive may need more input. Drain every tail frame after finish. Bind IDR and bitrate changes to the next accepted input even under backpressure. Queued inputs retain their controls.
+
+[P2.6 implementation and validation](crates/wmedia_bench/results/tracks_review.md) cover `EncodingMode`. Constructors default to `ZeroLatency`. Choose a mode with `set_encoding_mode`. Live and Recording currently use one reference, at most 11 and 41 input frames respectively and zero reorder depth. A non-reference P picture can preserve the pre-flash anchor. The preset enum, B-frames and frame threading remain planned.
 
 ## 5. Performance architecture
 

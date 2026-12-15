@@ -16,7 +16,7 @@ wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据，�
 
 ### 1.1 第一版的核心交付物
 
-**一个纯 Rust 的 H.264 软件编码器，速度与压缩效率对标 x264。**
+**一个纯 Rust 的 H.264 软件编码器，按场景对标 x264 与 OpenH264 的速度和压缩效率。**
 
 软件路径要覆盖硬件不可用、驱动初始化失败和需要可重复编码的场景。使用同一组输入和验收条件验证各后端。
 
@@ -115,7 +115,7 @@ flowchart TD
 | `wmedia_audio` | 重采样；Opus、平台 AAC 的适配层 | core |
 | `wmedia_hw` | 平台硬件后端：VideoToolbox、Media Foundation、WebCodecs | core |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
-| `wmedia_bench` | 对比 x264 / FFmpeg 的 benchmark 与质量测试台（不发布） | core, h264, h264_enc |
+| `wmedia_bench` | 对比 OpenH264、x264 和 FFmpeg 的 benchmark 与质量测试台（不发布） | core, h264, h264_enc |
 
 [第三方测试 crate](tests/external_codec) 只依赖 core。[互操作测试](crates/wmedia_format/tests/interop.rs) 在外部实现映射，把合成样本写入 MP4 与 fMP4，另测重试、配置切换与快照共享。[录制测试](crates/wmedia_format/tests/recording.rs) 用真实 H.264 与预制 AAC-LC 验证 §11.2 的中途起录、取消、音频偏移、配置拒绝与停止，覆盖 fMP4 尾部截断后仅保留完整分片的场景。
 
@@ -163,8 +163,8 @@ P0 的[初始测量](crates/wmedia_bench/results/README.md)单独比较两种全
 
 以下能力必须从 API 设计之初就支持，不能后补：
 
-- **运行时修改码率**（拥塞控制、WebRTC 带宽反馈），不重建编码器。
-- **强制 IDR**（WebRTC PLI/FIR、推流重连）。
+- **运行时修改码率**（推流带宽变化），不重建编码器。
+- **强制 IDR**（推流重连、录制切段）。
 - **周期性帧内刷新**（intra refresh），平滑码率峰值、降低延迟。
 - **软件零帧延迟输出**：`ZeroLatency` 模式下 `send` 成功后即可 `receive` 该帧码流。
 - 可选的 **最大 slice 字节数**，便于 RTP 分包。
@@ -179,6 +179,8 @@ pub enum Preset { Fast, Balanced, Quality }
 ```
 
 预设不能改变模式的延迟保证。缓存模式须声明队列上限、前视和重排深度，区分 PTS 与 DTS。接收端可返回 NeedInput，finish 后须排空尾帧。强制 IDR 和改码率绑定下一次成功提交，背压不能消耗请求或改写已排队帧。
+
+[P2.6 实现与验证](crates/wmedia_bench/results/tracks_review.md)已接入 `EncodingMode`。现有构造函数默认 `ZeroLatency`，通过 `set_encoding_mode` 选择模式。Live 和 Recording 暂为单参考 IDR/P，最多持有 11 帧和 41 帧输入，重排深度为零。非参考 P 帧可保留闪光前的参考图像。预设枚举、B 帧和帧级并行仍在规划中。
 
 ## 5. 性能架构
 

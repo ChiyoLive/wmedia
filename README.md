@@ -12,7 +12,7 @@ P2.2 adds optional Main profile CABAC, quarter-pel motion estimation, macroblock
 
 P2.3 moves fractional motion search costs and prediction into [DSP kernels](crates/wmedia_dsp/README.md) based on [camera, game and screen profiles](crates/wmedia_bench/results/p23_review.md). P2.4.1 accelerates [luma interpolation and motion search](crates/wmedia_bench/results/p241_review.md) on little-endian AArch64 with NEON and retains scalar fallback.
 
-High profile live encoding supports independent row slices and an optional shared thread pool. The [Apple Silicon measurements](crates/wmedia_bench/results/batch_review.md) remain short of the matched-speed and BD-rate goals.
+P2.6 adds three encoding modes. Existing constructors default to immediate output. Before submitting the first frame, use `set_encoding_mode` for 10 future frames in Live or 40 in Recording. The encoder emits IDR/P pictures. B-frames remain open. [Apple Silicon results](crates/wmedia_bench/results/tracks_review.md) show that all three modes still have unmet targets.
 
 ```sh
 cargo build --workspace --locked
