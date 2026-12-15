@@ -1,6 +1,6 @@
 # P2.6 software encoder comparisons
 
-Use the [six hashed inputs](mac_protocol.md) at 60 Hz for the Mac leg. Test native captures and Windows separately. Preserve P2.5 as historical regression data. One configuration per mode across the whole corpus. Four workers, progressive I420, GOP limit 60. Never permit drops. Reference engines run as external programs only.
+Use the [six hashed inputs](mac_protocol.md) at 60 Hz for the Mac leg. Test [native captures](native_inputs.md) and Windows separately. Preserve P2.5 as historical regression data. One configuration per mode across the whole corpus. Four workers, progressive I420, GOP limit 60. Never permit drops. Reference engines run as external programs only.
 
 | Mode | Fixed reference | Operating points |
 |---|---|---|
