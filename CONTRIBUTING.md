@@ -48,16 +48,22 @@ git push -u origin HEAD
 git rev-parse HEAD
 ```
 
-Every push to a branch other than `main` in your fork starts the **Rust** workflow there. Check the Windows, macOS, portable and H.264 jobs under **Actions**. If you enabled Actions after pushing, push the next commit or create a fresh branch at the same commit and use that branch for the PR.
+Push a topic branch in your fork to start the **Rust** workflow there. Reserve `main` and `release/v<major>` for integration. Check the Windows, macOS, portable and H.264 jobs under **Actions**. If you enabled Actions after pushing, push the next commit or create a fresh branch at the same commit and use that branch for the PR.
 
 Open a PR from your fork's branch to `ChiyoLive/wmedia:main`. Drafts are welcome while checks run. Before requesting review, include the full head commit SHA and a link to the successful run in your fork. Describe the change, verification and any limitations. A screenshot alone does not identify the tested revision.
 
-Push review fixes to the same branch and refresh the SHA and run link after every push. If integration with newer upstream changes needs testing, merge `upstream/main` into your branch and push again. The fork tests the branch tip. Upstream tests the integrated result on pushes to `main`.
+Push review fixes to the same branch and refresh the SHA and run link after every push. To test integration with newer changes, fetch upstream, merge the latest target branch into your topic branch and push again. The fork tests the branch tip. Upstream runs **Integrated Rust** on updates to `main` and release branches.
 
 ## Review and merge
 
-The proposed [main branch rules](.github/rulesets/main.json) require a PR, one approval from another maintainer with write access, and resolution of all review threads. Changes to the reviewed diff dismiss earlier approvals. Direct pushes, force pushes and deletion are blocked when the rules are active. The checked-in draft is disabled and does not configure GitHub by itself.
+The [branch rules](.github/rulesets/main.json) require a PR, one approval from another maintainer with write access, and resolution of all review threads. Changes to the reviewed diff dismiss earlier approvals. Direct pushes, force pushes and deletion are blocked for everyone, including administrators.
 
 Before approving, verify the run belongs to the source fork, matches the current PR head and ran all four jobs successfully. Compare the workflow and test changes with upstream. A contributor controls their fork's workflow, so a green run is supporting evidence. Independently reproduce sensitive changes, especially CI, unsafe code and dependency changes, in an isolated environment without credentials. Hold the merge if evidence is missing or incomplete.
 
-Maintainers merge through GitHub after review. Check the upstream `main` run and promptly fix or revert regressions. Contributors can then delete their topic branch.
+Use **Squash and merge** for every PR into `main` or a release branch. Choose a descriptive PR title for the resulting commit. Each PR adds one commit to the target's linear history. Check the upstream run and promptly fix or revert regressions through a PR. Contributors can then delete their topic branch.
+
+## Release maintenance
+
+Repository administrators create one maintenance branch per major version, such as `release/v1`, from a reviewed, tested `main` commit. For a backport, branch from `upstream/release/v1` in your fork, apply the relevant fix, and open a separate PR against `release/v1`. Link the original PR and follow the same CI and review process.
+
+After the release branch passes CI, an administrator tags the verified commit as `v<major>.<minor>.<patch>`, for example `v1.0.1` on `release/v1`. Verify the exact commit and version before publishing. Version tags cannot be moved or deleted, even by administrators. Publish a new version to correct a release. See the [release rules](.github/rulesets/README.md).

@@ -1,27 +1,30 @@
-# Proposed protection for main
+# Branch and tag protection
 
-[main.json](main.json) is a disabled draft. Committing it has no effect on repository settings. The rule targets only `refs/heads/main` and has no bypass actors, including administrators.
+These JSON files describe the active GitHub repository rulesets. Committing a file does not update GitHub. When changing the policy, review the diff, update the corresponding ruleset in GitHub, and compare the effective rules with these files.
 
-## What GitHub enforces after activation
+| Ruleset | Scope | Policy |
+| --- | --- | --- |
+| [Branch history and review](main.json) | `main` and `release/v[0-9]*` | Linear history, PRs with Squash and merge only, one approving review, stale approvals dismissed, all threads resolved, no force pushes or deletions |
+| [Release branch creation](create-release-branches.json) | `release/v[0-9]*` | Repository administrators can create maintenance branches |
+| [Version tag creation](create-version-tags.json) | `v[0-9]*` | Repository administrators can publish version tags |
+| [Version tag immutability](immutable-version-tags.json) | `v[0-9]*` | No updates or deletions |
 
-- Require a pull request and one approving review from another person with write access.
-- Dismiss stale approvals when the reviewed diff changes. Resolve all review threads before merging.
-- Block force pushes and branch deletion. Keep the repository's existing merge methods.
+Only the two creation rulesets have a bypass actor, the repository administrator role. The separate review and immutability rules apply to administrators too. Linear history alone permits rebasing, so the pull request rule explicitly allows only `squash`. Existing commits retain their history.
 
-## What reviewers enforce
+## Release procedure
 
-Follow the [contribution guide](../../CONTRIBUTING.md#review-and-merge). Cross-repository [pull request events go to the base repository](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull-request-events-for-forked-repositories). The [Rust workflow](../workflows/ci.yml) uses branch pushes instead.
+1. Start a major line such as `release/v1` at an exact, reviewed commit on `main` with passing CI. Use a topic branch and a separate squash PR for each backport.
+2. Confirm that **Integrated Rust** passed on the exact release commit. Verify that the commit belongs to the correct release line, and that the version is unused and matches the branch's major number.
+3. Publish a version tag such as `v1.0.1`. If a correction is necessary, publish a new version. Do not reuse a version or maintain a moving `v1` alias.
+
+GitHub uses [fnmatch patterns](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository#using-fnmatch-syntax). The rules reserve names starting with `v` and a digit, including multi-digit majors and prerelease tags. The wildcard does not cross a slash. Administrators must still check the full version syntax and target commit. These rules protect Git refs and do not lock release notes or downloadable assets.
+
+## CI and review
 
 | Event | In a fork | In ChiyoLive/wmedia |
 | --- | --- | --- |
-| Push to a topic branch | Run all four checks | Skip the runner jobs |
-| Push to `main` | Skip the runner jobs | Run all four checks |
-| Open or update a PR, push a tag | No trigger | No trigger |
+| Topic branch push | [Rust](../workflows/ci.yml) | No runner jobs |
+| Main or release branch push | No runner jobs | [Integrated Rust](../workflows/integrated.yml) |
+| PR event or tag push | No trigger | No trigger |
 
-The fork run tests the branch head and uses workflow files under the contributor's control. The ruleset intentionally has no required status checks. [Requiring a workflow that never runs upstream](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks#handling-skipped-but-required-checks) can block merging. If automatic enforcement becomes necessary, design a trusted check that verifies the source, SHA, workflow and results first.
-
-## Before activation
-
-1. Review and merge the policy and workflow changes. Confirm a normal topic push in a fork runs all four checks, a PR update starts no upstream CI, and a merge runs upstream CI on `main`.
-2. Review the repository's [fork workflow approval policy](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository). A PR can introduce or change triggers. Consider requiring approval for all external contributors and inspect workflow changes before approving any run. This setting is separate from branch protection.
-3. Review existing rules for conflicts. Import the draft in **Settings → Rules → Rulesets**, verify the target and bypass list, then activate it after maintainer agreement. Confirm the effective rules on `main` and verify that an unapproved PR cannot merge.
+Both workflows call the [same checks](../workflows/rust.yml) with read-only repository contents access. Reviewers follow the [contribution guide](../../CONTRIBUTING.md#review-and-merge) to verify the source fork, current SHA, workflow changes and all four job results. The branch rules intentionally omit required status checks because the fork controls its own run and [an absent required workflow can block merging](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks#handling-skipped-but-required-checks). Review any changes that introduce PR triggers before approving a workflow run.

@@ -1,16 +1,12 @@
 name: Rust
 on:
   push:
-    branches: ['**']
+    branches-ignore: [main, 'release/v[0-9]*']
 
 permissions:
   contents: read
 
 jobs:
   checks:
-    # Test topic branches in forks and the integrated main branch upstream.
-    # A push to any other branch upstream schedules no runners.
-    if: >-
-      (github.event.repository.fork && github.ref != 'refs/heads/main') ||
-      (!github.event.repository.fork && github.ref == 'refs/heads/main')
+    if: github.event.repository.fork
     uses: ./.github/workflows/rust.yml
