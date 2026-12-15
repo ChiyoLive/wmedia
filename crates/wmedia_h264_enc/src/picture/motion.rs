@@ -452,6 +452,7 @@ impl Component {
         .expect("allocated coded reference")
     }
 
+    #[inline]
     pub(super) fn predict(&self, x: usize, y: usize, mv: Mv, chroma: bool) -> Block {
         let scale = if chroma { 8 } else { 4 };
         let position = [

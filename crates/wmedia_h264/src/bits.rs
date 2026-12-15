@@ -35,6 +35,7 @@ impl BitWriter {
 
     // The accumulator has at most 7 live bits on entry. The largest
     // Exp-Golomb suffix including its stop bit is 33 bits.
+    #[inline]
     fn put(&mut self, value: u64, width: u8) {
         self.pending = (self.pending << width) | value;
         self.used += width;
@@ -84,6 +85,7 @@ impl BitWriter {
     }
 
     /// Write a flag.
+    #[inline]
     pub fn flag(&mut self, value: bool) {
         self.put(value as u64, 1);
     }

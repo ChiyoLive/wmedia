@@ -110,7 +110,19 @@ impl Component {
         }
     }
 
+    #[inline]
     fn load(&self, plane: Plane<'_>, x: usize, y: usize) -> Block {
+        if x + 4 <= self.width && y + 4 <= self.height {
+            let mut out = [0; 16];
+            for (j, row) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let start = (y + j) * plane.stride + x;
+                *row = plane.data[start..]
+                    .first_chunk::<4>()
+                    .unwrap()
+                    .map(i32::from);
+            }
+            return out;
+        }
         // Edge extension for cropped macroblocks, including sub-4×4 pictures.
         std::array::from_fn(|i| {
             let row = (y + i / 4).min(self.height - 1);
@@ -119,10 +131,12 @@ impl Component {
         })
     }
 
+    #[inline]
     fn store(&mut self, x: usize, y: usize, pred: Block, residual: Block) {
-        for i in 0..16 {
-            self.pixels[(y + i / 4) * self.stride + x + i % 4] =
-                (pred[i] + residual[i]).clamp(0, 255) as u8;
+        let bytes: [u8; 16] = std::array::from_fn(|i| (pred[i] + residual[i]).clamp(0, 255) as u8);
+        for (j, row) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let start = (y + j) * self.stride + x;
+            self.pixels[start..start + 4].copy_from_slice(row);
         }
     }
 

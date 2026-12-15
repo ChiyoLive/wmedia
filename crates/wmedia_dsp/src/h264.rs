@@ -6,6 +6,7 @@ pub use motion::{DspFns, Plane8, Sampling};
 /// Transform block in row-major order.
 pub type Block = [i32; 16];
 
+#[inline]
 fn separable(mut b: Block, f: fn([i32; 4]) -> [i32; 4]) -> Block {
     for y in 0..4 {
         let i = 4 * y;
@@ -19,6 +20,7 @@ fn separable(mut b: Block, f: fn([i32; 4]) -> [i32; 4]) -> Block {
 }
 
 /// Sum of absolute 4×4 Hadamard coefficients, normalized by two.
+#[inline]
 pub fn satd(residual: Block) -> u32 {
     let transformed = separable(residual, |[a, b, c, d]| {
         let (s, t, u, v) = (a + b, c + d, a - b, c - d);
@@ -36,6 +38,7 @@ fn satd_flat_and_impulse() {
 }
 
 /// Forward core transform for 8-bit pixel differences in -255..=255.
+#[inline]
 pub fn forward(b: Block) -> Block {
     separable(b, |[a, b, c, d]| {
         let (s, t, u, v) = (a + d, b + c, b - c, a - d);
@@ -45,6 +48,7 @@ pub fn forward(b: Block) -> Block {
 
 /// Reconstruct residuals from scaled coefficients per H.264 §8.5.
 /// Input is restricted to valid dequantized 8-bit residual blocks.
+#[inline]
 pub fn inverse(b: Block) -> Block {
     separable(b, |[a, b, c, d]| {
         let (s, t, u, v) = (a + c, a - c, (b >> 1) - d, b + (d >> 1));
@@ -54,6 +58,7 @@ pub fn inverse(b: Block) -> Block {
 }
 
 /// Unnormalized 2×2 chroma DC Hadamard, in raster order.
+#[inline]
 pub fn hadamard([a, b, c, d]: [i32; 4]) -> [i32; 4] {
     [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d]
 }
