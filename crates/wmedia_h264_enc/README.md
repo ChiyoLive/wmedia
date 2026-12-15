@@ -1,6 +1,6 @@
 # wmedia_h264_enc
 
-A pure Rust H.264 encoder for 8-bit progressive YUV420P. Fractional luma motion search and prediction use NEON on supported little-endian AArch64 processors, with portable scalar fallback. By default each accepted frame immediately produces one Annex B access unit. IDRs include SPS and PPS. The stream snapshot carries configuration for late consumers.
+A pure Rust H.264 encoder for 8-bit progressive YUV420P. Fractional luma motion search and prediction use AVX2 on supported x86-64 processors and NEON on supported little-endian AArch64 processors, with portable scalar fallback. By default each accepted frame immediately produces one Annex B access unit. IDRs include SPS and PPS. The stream snapshot carries configuration for late consumers.
 
 ## Buffering and lookahead
 
