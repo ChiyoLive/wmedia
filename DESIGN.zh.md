@@ -180,7 +180,9 @@ pub enum Preset { Fast, Balanced, Quality }
 
 预设不能改变模式的延迟保证。缓存模式须声明队列上限、前视和重排深度，区分 PTS 与 DTS。接收端可返回 NeedInput，finish 后须排空尾帧。强制 IDR 和改码率绑定下一次成功提交，背压不能消耗请求或改写已排队帧。
 
-[P2.6 实现与验证](crates/wmedia_bench/results/tracks_review.md)已接入 `EncodingMode`。现有构造函数默认 `ZeroLatency`，通过 `set_encoding_mode` 选择模式。Live 和 Recording 暂为单参考 IDR/P，最多持有 11 帧和 41 帧输入，重排深度为零。非参考 P 帧可保留闪光前的参考图像。预设枚举、B 帧和帧级并行仍在规划中。
+[P2.6 实现与验证](crates/wmedia_bench/results/tracks_review.md)已接入 `EncodingMode`。现有构造函数默认 `ZeroLatency`，通过 `set_encoding_mode` 选择模式。Live 和 Recording 分别最多持有 11 帧和 41 帧输入，默认按显示顺序输出 IDR/P。High 配置可在共享流描述前调用 `set_b_frames(true)` 启用[自适应 B 帧](crates/wmedia_h264_enc/README.md#adaptive-b-pictures)。该模式使用两个短期参考帧，显式传递显示顺序，重排深度最多一帧。遇到场景切换、闪光、控制边界或缓冲预算不足时不配对。非参考 P 帧可保留闪光前的参考图像。预设枚举和帧级并行仍在规划中。
+
+启用重排时，输入 PTS 在换算后必须严格递增。首个 DTS 比首个 PTS 提前一个标称帧间隔，其余解码时刻使用前一份输入的时间戳，保留采集间隔。编码器按解码顺序交付数据包。MP4、fMP4 和 FLV 支持非负的显示时间偏移，音频与视频使用同一解码时间原点。消费者从 IDR 开始，按显示时间丢弃更早的音频。
 
 ## 5. 性能架构
 

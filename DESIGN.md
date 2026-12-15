@@ -180,7 +180,9 @@ pub enum Preset { Fast, Balanced, Quality }
 
 Presets must respect mode latency guarantees. Buffered modes declare queue bounds, lookahead and reorder depth and distinguish PTS from DTS. Receive may need more input. Drain every tail frame after finish. Bind IDR and bitrate changes to the next accepted input even under backpressure. Queued inputs retain their controls.
 
-[P2.6 implementation and validation](crates/wmedia_bench/results/tracks_review.md) cover `EncodingMode`. Constructors default to `ZeroLatency`. Choose a mode with `set_encoding_mode`. Live and Recording currently use one reference, at most 11 and 41 input frames respectively and zero reorder depth. A non-reference P picture can preserve the pre-flash anchor. The preset enum, B-frames and frame threading remain planned.
+[P2.6 implementation and validation](crates/wmedia_bench/results/tracks_review.md) cover `EncodingMode`. Constructors default to `ZeroLatency`. Choose a mode with `set_encoding_mode`. Live and Recording hold at most 11 and 41 inputs respectively. Both default to display-order IDR/P. High sessions can enable [adaptive B pictures](crates/wmedia_h264_enc/README.md#adaptive-b-pictures) with `set_b_frames(true)` before sharing the stream description. This uses two short-term references, explicit display order and at most one reordered picture. Skip pairing across cuts, flashes, control boundaries and periods of tight buffer credit. A non-reference P picture preserves the pre-flash anchor. Frame threading and the preset enum remain planned.
+
+A reordered session requires strictly increasing input PTS after rescaling. The first DTS is one nominal frame before the first PTS. Subsequent decode slots use the preceding input timestamps, including capture gaps. Output packets arrive in decode order. MP4, fMP4 and FLV carry nonnegative presentation offsets, with audio measured from the same decode epoch. A consumer joins on an IDR and discards earlier audio by presentation time.
 
 ## 5. Performance architecture
 

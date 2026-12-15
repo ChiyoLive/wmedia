@@ -6,9 +6,33 @@ A pure Rust H.264 encoder for 8-bit progressive YUV420P. Fractional luma motion 
 
 All constructors default to `EncodingMode::ZeroLatency`, including the historical `live` constructor. Use `set_encoding_mode` before the first submission or after reset. `Live` inspects ten future pictures and `Recording` forty. Provide at least 11 or 41 input pool slots respectively. A successful submission retains one frame until its packet is returned. Query `in_flight()` for the current count. When full, drain before retrying. Call `finish` and receive up to `Output::End` even for a short clip.
 
-The first buffered implementation uses a 32×18 luma preview, histogram changes and a following frame to distinguish cuts from flashes. A confirmed one-frame flash can use a non-reference P slice. The encoder retains the preceding reference for the return to the scene and keeps a separate diagnostic reconstruction of the flash. It protects long-lived anchors and spends less on transient frames outside CQP. These are frame-level heuristics. The stream still uses display-order IDR/P pictures, PTS equals DTS, and no frame parallelism or B-frames are active. Extra queueing delay is independent of encoding time.
+The first buffered implementation uses a 32×18 luma preview, histogram changes and a following frame to distinguish cuts from flashes. A confirmed one-frame flash can use a non-reference P slice. The encoder retains the preceding reference for the return to the scene and keeps a separate diagnostic reconstruction of the flash. It protects long-lived anchors and spends less on transient frames outside CQP. These are frame-level heuristics. By default the stream uses display-order IDR/P pictures with PTS equal to DTS. Extra queueing delay is independent of encoding time.
 
 Queued controls take effect on their designated input. A buffered encode error is reported on receive and blocks further output until reset. Reset discards queued pictures and unapplied controls. The immediate mode returns a rejected input to the caller on encode failure.
+
+## Adaptive B pictures
+
+```rust
+use wmedia_core::{TimeBase, Video};
+use wmedia_h264_enc::{CodingTools, EncodingMode, Entropy, H264Encoder, RateControl};
+let size = Video { width: 1280.try_into().unwrap(), height: 720.try_into().unwrap() };
+let interval = TimeBase::new(1, 60).unwrap();
+let clock = TimeBase::new(1, 90_000).unwrap();
+let tools = CodingTools {
+    entropy: Entropy::Cabac, subpixel: true, mode_decision: true, variance_aq: true,
+};
+let mut encoder = H264Encoder::high(size, interval, clock, 60,
+    RateControl::Crf(27), tools, 4.try_into().unwrap()).unwrap();
+encoder.set_encoding_mode(EncodingMode::Recording).unwrap();
+encoder.set_b_frames(true).unwrap();
+let stream = encoder.stream().clone();
+```
+
+Enable this experiment on a fresh or reset High session after selecting Live or Recording. The call replaces the immutable stream description. Share the new snapshot with downstream consumers. Switching back to ZeroLatency disables reordering. Input timestamps must be present and strictly increasing in the packet clock. Select a clock fine enough for the nominal frame period.
+
+For display frames 0, 1, 2 the encoder can deliver I0, P2, B1. In frame ticks this gives PTS 0, 2, 1 and DTS −1, 0, 1. The first DTS may be negative even if no pair is ultimately selected. Consume packets in decode order and associate `reconstruction()` with the returned packet's PTS. Drain the queue on finish. Both modes keep their original input bounds.
+
+A B picture uses one reference in each direction. Each 16×16 block selects a forward, backward or averaged candidate. Spatial direct skip is used when its inferred motion matches and no coefficients remain. A disposable B picture skips deblocking and never becomes a reference. Outside fixed QP its initial quantizer is six steps coarser. Pairing requires motion on both sides and enough rate-control headroom. Cuts, flash detection, queued controls and the GOP boundary can shorten a group. No frame-level parallelism is implemented.
 
 ## Immediate IDR/P encoding
 
