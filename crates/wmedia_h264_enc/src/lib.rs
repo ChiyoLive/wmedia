@@ -111,7 +111,7 @@ impl H264Encoder {
             mode,
             tools,
             StreamDesc::for_codec::<H264>(&sets, time_base),
-            1,
+            None,
         )
     }
 
@@ -138,7 +138,7 @@ impl H264Encoder {
             mode,
             tools,
             StreamDesc::for_codec::<H264>(&sets, time_base),
-            slices.get(),
+            Some(slices),
         )
     }
 
@@ -149,7 +149,7 @@ impl H264Encoder {
         mode: RateControl,
         tools: CodingTools,
         stream: Arc<StreamDesc<Video>>,
-        count: u8,
+        high: Option<std::num::NonZeroU8>,
     ) -> Result<Self, Error> {
         if keyframe_interval == 0 {
             return Err(Error::Range);
@@ -158,7 +158,7 @@ impl H264Encoder {
             tools,
             rate: rate::Controller::new(mode, interval)?,
             stream,
-            bands: slices::Band::split(size, count)?,
+            bands: slices::Band::split(size, high)?,
             joined: OnceLock::new(),
             filter: true,
             interval: keyframe_interval,

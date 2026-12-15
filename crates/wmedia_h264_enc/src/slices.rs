@@ -26,10 +26,10 @@ pub(super) struct Job<'a> {
 }
 
 impl Band {
-    pub fn split(size: Video, count: u8) -> Result<Vec<Self>, Error> {
+    pub fn split(size: Video, high: Option<std::num::NonZeroU8>) -> Result<Vec<Self>, Error> {
         let rows = size.height.get().div_ceil(16);
-        let n = u32::from(count);
-        if n == 0 || n > rows || n > 16 || (cfg!(target_arch = "wasm32") && n > 1) {
+        let n = u32::from(high.map_or(1, |v| v.get()));
+        if n > rows || n > 16 || (cfg!(target_arch = "wasm32") && n > 1) {
             return Err(Error::Range);
         }
         let dsp = wmedia_dsp::h264::DspFns::detect();
@@ -46,6 +46,7 @@ impl Band {
                 let picture = || {
                     let mut p = Picture::new(band, dsp);
                     p.independent = n > 1;
+                    p.high = high.is_some();
                     p
                 };
                 Ok(Self {

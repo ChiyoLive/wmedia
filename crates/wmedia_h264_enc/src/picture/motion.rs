@@ -55,6 +55,13 @@ impl Mv {
 }
 
 const RANGE: i32 = 16;
+impl Picture {
+    // Allow large translations in the shared strip search without growing
+    // the quadratic local search window on every difficult tile.
+    fn range(&self) -> i32 {
+        if self.high { 48 } else { RANGE }
+    }
+}
 // A strip is wide enough to sample a text region independently of a sidebar.
 pub(super) const STRIP: usize = 256;
 pub(super) const TILE: usize = 64;
@@ -65,9 +72,10 @@ impl Picture {
     pub(crate) fn prepare_motion(&mut self, plane: Plane<'_>, reference: &Self) {
         let r = &reference.y;
         self.local_hints.fill(None);
+        let range = self.range();
         for (i, hint) in self.hints.iter_mut().enumerate() {
             let x = i * STRIP;
-            *hint = r.axis_shift(plane, x, (r.width - x).min(STRIP));
+            *hint = r.axis_shift(plane, x, (r.width - x).min(STRIP), range);
         }
     }
 }
@@ -114,9 +122,11 @@ impl Component {
         best
     }
 
-    fn axis_shift(&self, plane: Plane<'_>, left: usize, width: usize) -> Mv {
-        let margin = RANGE as usize;
-        if width < 2 * margin + 16 || self.height < 2 * margin + 16 {
+    fn axis_shift(&self, plane: Plane<'_>, left: usize, width: usize, range: i32) -> Mv {
+        let margin = (range as usize)
+            .min(width.saturating_sub(16) / 2)
+            .min(self.height.saturating_sub(16) / 2);
+        if margin < RANGE as usize {
             return Mv::default();
         }
         // Stagger points to avoid sampling the same part of each glyph or row.
@@ -146,7 +156,7 @@ impl Component {
         }
         let mut best = Mv::default();
         let mut limit = zero / 2;
-        for step in 1..=RANGE {
+        for step in 1..=margin as i32 {
             for mv in [Mv(0, step), Mv(0, -step), Mv(step, 0), Mv(-step, 0)] {
                 let sad = cost(mv, limit);
                 if sad < limit {
@@ -231,8 +241,8 @@ impl Picture {
             let ry = (y as i32 + mv.1 / 4) as usize;
             if rx > r.stride - 16
                 || ry > r.coded_height - 16
-                || mv.0.abs() > 4 * RANGE
-                || mv.1.abs() > 4 * RANGE
+                || mv.0.abs() > 4 * reference.range()
+                || mv.1.abs() > 4 * reference.range()
             {
                 return;
             }
@@ -260,6 +270,10 @@ impl Picture {
         if predictor != Mv::default() {
             evaluate(Mv::default(), &mut best, &mut lowest);
         }
+        let hint = self.hints[x / STRIP];
+        if self.high && hint != Mv::default() && hint != predictor {
+            evaluate(hint, &mut best, &mut lowest);
+        }
         for step in [16, 8, 4] {
             for _ in 0..4 {
                 if lowest == 0 {
@@ -279,8 +293,7 @@ impl Picture {
                 }
             }
         }
-        let hint = self.hints[x / STRIP];
-        if lowest != 0 && hint != Mv::default() && hint != predictor && hint != best {
+        if !self.high && lowest != 0 && hint != Mv::default() && hint != predictor && hint != best {
             evaluate(hint, &mut best, &mut lowest);
         }
         // A moving window can be smaller than a strip and change direction.
@@ -366,8 +379,8 @@ impl Picture {
                 || !self.valid_phase(ry)
                 || rx as usize > 4 * (self.y.stride - 16)
                 || ry as usize > 4 * (self.y.coded_height - 16)
-                || mv.0.abs() > 4 * RANGE
-                || mv.1.abs() > 4 * RANGE
+                || mv.0.abs() > 4 * self.range()
+                || mv.1.abs() > 4 * self.range()
             {
                 return u32::MAX;
             }
@@ -452,4 +465,34 @@ impl Component {
         }
         .expect("motion candidates stay inside the coded reference")
     }
+}
+
+#[test]
+fn shared_hint_recovers_long_pan_without_widening_local_probes() {
+    use wmedia_core::Video;
+    let size = Video {
+        width: 256.try_into().unwrap(),
+        height: 128.try_into().unwrap(),
+    };
+    let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+    let mut current = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+    let mut seed = 7u32;
+    for v in &mut reference.y.pixels {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *v = (seed >> 24) as u8;
+    }
+    let mut src = reference.y.pixels.clone();
+    for row in src.chunks_mut(256) {
+        row.rotate_right(25);
+    }
+    let plane = Plane {
+        data: &src,
+        stride: 256,
+    };
+    current.high = true;
+    reference.high = true;
+    current.prepare_motion(plane, &reference);
+    assert_eq!(current.hints[0], Mv(-100, 0));
+    let candidate = current.search(&reference, plane, 64, 48, 52, true);
+    assert_eq!(candidate.mv, [Mv(-100, 0); 4]);
 }

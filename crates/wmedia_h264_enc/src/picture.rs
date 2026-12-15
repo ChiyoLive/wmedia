@@ -57,6 +57,7 @@ struct Plan<'a> {
 
 pub(super) struct Picture {
     pub(super) independent: bool,
+    pub(super) high: bool,
     meta: Vec<Meta>,
     offsets: Vec<i8>,
     motion: Vec<Option<[Mv; 4]>>,
@@ -324,6 +325,7 @@ impl Picture {
         let (w, h) = (size.width.get() as usize, size.height.get() as usize);
         Self {
             independent: false,
+            high: false,
             hints: vec![Mv::default(); w.div_ceil(motion::STRIP)],
             local_hints: vec![None; w.div_ceil(motion::TILE) * h.div_ceil(motion::TILE)],
             motion: vec![None; w.div_ceil(16) * h.div_ceil(16)],
