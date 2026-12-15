@@ -1,5 +1,7 @@
 # P2.6 Apple Silicon review
 
+This review measures the default IDR/P paths. See the [adaptive B-picture experiments](b_review.md) for the later opt-in comparison.
+
 **All three modes remain open.** Live and ZeroLatency clear the four-point speed and quality checks for the two screen clips. Games and camera footage miss one or both checks. Recording clears the midpoint speed screen on all six clips and misses the quality limit on all six.
 
 ## Measurements
@@ -53,7 +55,7 @@ On the M1, the `motion/detected/quarter_edge` benchmark went from 2.306 µs to 4
 
 Three more coarse-QP trials varied the skip error cap and vector price. A gradual cap improved camera720 near 1 Mbps from 28.67 to 29.77 dB but reduced game1080 at 8 Mbps from 37.97 to 37.86 dB. A tighter vector price increased game720 bitrate at the lowest point from 1.22 to 1.30 Mbps. None entered the accepted settings.
 
-The current predictor has one past reference. The lookahead can select cuts and influence QP but cannot predict a moving region from a later anchor. Bidirectional prediction needs decode-order scheduling, separate PTS and DTS, reference management and independent validation at forced boundaries. The measured gaps do not establish the gain from B pictures alone. Keep the immediate path independent of this work.
+The default predictor has one past reference. The lookahead can select cuts and influence QP but cannot predict a moving region from a later anchor. Bidirectional prediction needs decode-order scheduling, separate PTS and DTS, reference management and independent validation at forced boundaries. The measured gaps do not establish the gain from B pictures alone. Keep the immediate path independent of this work.
 
 ## How much of the gap could B pictures explain?
 
@@ -68,7 +70,7 @@ The [720p x264 diagnostic](tracks_bframes.csv) changes only the CLI option `--bf
 | medium CRF | game720 | +19.4% | +25.8% | +15.3% |
 | medium CRF | screen720 | −1.4% | +1.4% | −1.5% |
 
-Motion content warrants testing a future reference. Recording screen720 has a +33.4% SSIM gap while x264 medium changes by just +1.4% here. Inspect intra refresh cost and the rate spent on changes between near-static pictures separately. For end-to-end reordered video, the recording path also needs to carry composition time. Its current timestamp check rejects distinct PTS and DTS.
+Motion content warrants testing a future reference. Recording screen720 has a +33.4% SSIM gap while x264 medium changes by just +1.4% here. Inspect intra refresh cost and the rate spent on changes between near-static pictures separately. At the time of this baseline, the muxers rejected distinct PTS and DTS. The later experiments include composition timing in MP4, fragmented MP4 and FLV.
 
 ## Which pictures account for the remaining bytes?
 
