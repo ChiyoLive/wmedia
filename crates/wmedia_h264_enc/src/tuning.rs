@@ -84,10 +84,36 @@ impl Default for GroupTuning {
     }
 }
 
+/// Sparse vertical search for screen captures with long scroll steps.
+/// Each strip can nominate one integer displacement for the normal search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ScrollSearch {
+    /// Maximum vertical displacement in whole luma pixels (49..=256).
+    /// A slice can read at most one adjacent slice in either direction.
+    pub distance: u16,
+    /// Require this much mean absolute luma change to scan a strip.
+    pub min_change: u8,
+    /// Maximum residual SAD as a percentage of colocated SAD (1..=100).
+    pub max_cost_percent: u8,
+}
+
+impl Default for ScrollSearch {
+    fn default() -> Self {
+        Self {
+            distance: 256,
+            min_change: 3,
+            max_cost_percent: 67,
+        }
+    }
+}
+
 /// Integer and fractional motion search for P and the B search fallback. Costs are expressed in estimated bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MotionTuning {
+    /// Extra vertical candidates for High P pictures. Off by default.
+    pub scroll: Option<ScrollSearch>,
     /// Extra cost of zero motion, or of nonzero motion for negative values.
     /// Applies to priced searches. Zero preserves predictor-relative costs.
     pub zero_penalty: i8,
@@ -121,6 +147,7 @@ pub struct MotionTuning {
 impl Default for MotionTuning {
     fn default() -> Self {
         Self {
+            scroll: None,
             zero_penalty: 0,
             p_vector_rate: 16,
             diamond_iterations: 4,
@@ -264,6 +291,11 @@ impl H264Encoder {
             || self.in_flight() != 0
             || !(1..=16).contains(&tuning.motion.diamond_iterations)
             || !(1..=16).contains(&tuning.motion.live_iteration_floor)
+            || tuning.motion.scroll.is_some_and(|s| {
+                !self.bands[0].high()
+                    || !(49..=256).contains(&s.distance)
+                    || !(1..=100).contains(&s.max_cost_percent)
+            })
             || tuning.motion.early_exit_divisor == 0
             || tuning
                 .vbv_skip

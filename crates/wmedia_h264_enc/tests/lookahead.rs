@@ -953,3 +953,37 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
         }
     }
 }
+
+#[test]
+fn scroll_search_checks_profile_and_policy_before_changing_state() {
+    use wmedia_h264_enc::{CodingTools, Entropy, tuning::ScrollSearch};
+    let rate = RateControl::Crf(27);
+    let mut baseline = open(EncodingMode::Live, rate);
+    let mut encoder = H264Encoder::high(
+        size(),
+        time(),
+        time(),
+        60,
+        rate,
+        CodingTools {
+            entropy: Entropy::Cabac,
+            ..Default::default()
+        },
+        1.try_into().unwrap(),
+    )
+    .unwrap();
+    let mut t = encoder.tuning();
+    let mut scroll = ScrollSearch::default();
+    t.motion.scroll = Some(scroll);
+    assert!(baseline.set_tuning(t).is_err());
+    for (distance, cost) in [(48, 67), (257, 67), (97, 0), (97, 101)] {
+        scroll.distance = distance;
+        scroll.max_cost_percent = cost;
+        t.motion.scroll = Some(scroll);
+        assert!(encoder.set_tuning(t).is_err());
+        assert_eq!(encoder.tuning(), Default::default());
+    }
+    t.motion.scroll = Some(Default::default());
+    encoder.set_tuning(t).unwrap();
+    assert_eq!(encoder.tuning(), t);
+}

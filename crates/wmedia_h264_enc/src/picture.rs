@@ -185,6 +185,24 @@ impl std::ops::DerefMut for Pixels {
 }
 
 impl Picture {
+    // Before reconstruction the work picture contains no live samples.
+    // Only anchors need extended margins. Reuse capacity across rotations.
+    pub(super) fn prepare_anchor(
+        &mut self,
+        neighbours: [usize; 2],
+        search: crate::tuning::MotionTuning,
+    ) {
+        let radius = search
+            .scroll
+            .map_or(motion::PAN, |s| usize::from(s.distance));
+        // Both chroma planes must cover the same footprint for odd shifts.
+        let extra = neighbours.map(|n| n.min(radius.next_multiple_of(2) + 4));
+        self.y.set_margins(extra);
+        for c in &mut self.uv {
+            c.set_margins(extra.map(|n| n / 2));
+        }
+    }
+
     pub(super) fn link_rows(above: &mut Self, below: &mut Self) {
         Component::link_rows(&mut above.y, &mut below.y);
         for (a, b) in above.uv.iter_mut().zip(&mut below.uv) {
@@ -240,6 +258,13 @@ impl Component {
                 Vec::new()
             },
         }
+    }
+
+    fn set_margins(&mut self, [top, bottom]: [usize; 2]) {
+        self.origin = top;
+        self.rows = top + self.coded_height + bottom;
+        self.pixels.start = top * self.stride;
+        self.pixels.data.resize(self.rows * self.stride, 0);
     }
 
     // Called only after the complete reference has passed rate control.

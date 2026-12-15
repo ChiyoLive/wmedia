@@ -10,6 +10,7 @@ The [coefficient review](results/coeff_review.md) reports 8×8 quantization and 
 
 | Variable | Value |
 |---|---|
+| `WMEDIA_BENCH_SCROLL` | High profile screen captures. Long vertical search distance in pixels, 49–256. Unset disables the search |
 | `WMEDIA_BENCH_VBV_SKIP` | Live only. Credit threshold in percent, initial QP and peak RMSE, e.g. `25,46,96`. Unset disables the relaxation |
 | `WMEDIA_BENCH_P_VECTOR_RATE` | Recent-reference P vector price in sixteenths of the SATD bit price, 0–16, default 16 |
 | `WMEDIA_BENCH_INTER8_RATE` | P-picture 8×8 luma trellis weight in sixteenths of the RDO price, zero disables, requires RDO |

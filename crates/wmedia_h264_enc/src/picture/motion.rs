@@ -107,6 +107,12 @@ pub(super) const PAN: usize = 48;
 impl Picture {
     // Allow large translations in the shared strip search without growing
     // the quadratic local search window on every difficult tile.
+    fn vertical_range(&self) -> i32 {
+        self.search_policy
+            .scroll
+            .map_or_else(|| self.range(), |s| i32::from(s.distance))
+    }
+
     fn range(&self) -> i32 {
         if self.priced_search() {
             PAN as i32
@@ -153,7 +159,14 @@ impl Picture {
         let range = self.range();
         for (i, hint) in self.hints.iter_mut().enumerate() {
             let x = i * STRIP;
-            *hint = r.axis_shift(plane, x, (r.width - x).min(STRIP), range);
+            let width = (r.width - x).min(STRIP);
+            *hint = r.axis_shift(plane, x, width, range);
+            if *hint == Mv::default()
+                && !self.quiet
+                && let Some(policy) = self.search_policy.scroll
+            {
+                *hint = r.scroll_shift(plane, x, width, policy);
+            }
         }
     }
 }
@@ -195,6 +208,73 @@ impl Component {
                 if sad == 0 {
                     return best;
                 }
+            }
+        }
+        best
+    }
+
+    // Stagger samples both across text lines and within glyphs. At an
+    // outer picture edge compare only rows available at both positions.
+    // Prefix costs let us reject a candidate before reading every sample.
+    fn scroll_shift(
+        &self,
+        plane: Plane<'_>,
+        left: usize,
+        width: usize,
+        policy: crate::tuning::ScrollSearch,
+    ) -> Mv {
+        let data = &self.pixels.data;
+        let mut samples = [(0usize, 0u8); 128];
+        let mut prefix = [0u32; 129];
+        for (i, slot) in samples.iter_mut().enumerate() {
+            let x = left + (i * 53 % 128) * width / 128;
+            let y = (2 * i + 1) * self.height / 256;
+            let pos = (self.origin + y) * self.stride + x;
+            let value = plane.data[y * plane.stride + x];
+            *slot = (pos, value);
+            prefix[i + 1] = prefix[i] + u32::from(value.abs_diff(data[pos]));
+        }
+        if prefix[128] < 128 * u32::from(policy.min_change) {
+            return Mv::default();
+        }
+        let mut best = Mv::default();
+        let mut ratio = u32::from(policy.max_cost_percent);
+        let mut scale = 100;
+        for sign in [1isize, -1] {
+            let (mut start, mut end) = (0, samples.len());
+            'step: for step in PAN + 1..=usize::from(policy.distance) {
+                let delta = step * self.stride;
+                if sign > 0 {
+                    while end > 0 && samples[end - 1].0 + delta >= data.len() {
+                        end -= 1;
+                    }
+                } else {
+                    while start < end && samples[start].0 < delta {
+                        start += 1;
+                    }
+                }
+                if end - start < samples.len() / 4 {
+                    break;
+                }
+                let zero = prefix[end] - prefix[start];
+                let limit = (zero * ratio).div_ceil(scale);
+                if limit == 0 {
+                    continue;
+                }
+                let offset = sign * delta as isize;
+                let mut sad = 0;
+                for &(pos, value) in &samples[start..end] {
+                    sad += u32::from(value.abs_diff(data[pos.wrapping_add_signed(offset)]));
+                    if sad >= limit {
+                        continue 'step;
+                    }
+                }
+                best = Mv(0, 4 * sign as i32 * step as i32);
+                if sad == 0 {
+                    return best;
+                }
+                ratio = sad;
+                scale = zero;
             }
         }
         best
@@ -333,7 +413,7 @@ impl Picture {
             if rx > r.stride - 16
                 || ry > r.rows - 16
                 || mv.0.abs() > 4 * reference.range()
-                || mv.1.abs() > 4 * reference.range()
+                || mv.1.abs() > 4 * reference.vertical_range()
             {
                 return;
             }
@@ -538,7 +618,7 @@ impl Picture {
                 || rx as usize > 4 * (self.y.stride - 16)
                 || ry as usize > 4 * (self.y.rows - 16)
                 || mv.0.abs() > 4 * self.range()
-                || mv.1.abs() > 4 * self.range()
+                || mv.1.abs() > 4 * self.vertical_range()
             {
                 return u32::MAX;
             }
@@ -778,4 +858,62 @@ fn zero_motion_penalty_is_signed_and_scaled_with_sampling() {
     assert_eq!(vector_cost(step, step, 8, -3, false), 24);
     assert_eq!(vector_cost(step, step, 8, 3, false), 0);
     assert_eq!(vector_cost(zero, zero, 8, i8::MIN, false), 0);
+}
+
+#[test]
+fn scroll_hint_crosses_both_slice_boundaries_with_odd_distance_and_stride() {
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let size = wmedia_core::Video {
+        width: 128.try_into().unwrap(),
+        height: 128.try_into().unwrap(),
+    };
+    let mut current = Picture::new(size, dsp);
+    current.high = true;
+    let policy = crate::tuning::ScrollSearch {
+        distance: 97,
+        ..Default::default()
+    };
+    current.search_policy.scroll = Some(policy);
+    let [mut top, mut middle, mut bottom] = [[0, 128], [128, 128], [128, 0]].map(|extra| {
+        let mut p = Picture::band(size, dsp, extra);
+        p.high = true;
+        p.independent = true;
+        p.search_policy = current.search_policy;
+        p.prepare_anchor(extra, p.search_policy);
+        p
+    });
+    let mut seed = 13u32;
+    for picture in [&mut top, &mut middle, &mut bottom] {
+        for sample in picture.y.pixels.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *sample = (seed >> 24) as u8;
+        }
+    }
+    Picture::link_rows(&mut top, &mut middle);
+    Picture::link_rows(&mut middle, &mut bottom);
+    assert_eq!(middle.y.origin, 102);
+    assert_eq!(middle.uv[0].origin, 51);
+    let rows = [&top, &middle, &bottom].map(|p| &p.y.pixels[..]).concat();
+    for dy in [-97i32, 97] {
+        let mut input = vec![255u8; 131 * 128];
+        for (j, row) in input.chunks_mut(131).enumerate() {
+            let pos = (128 + dy + j as i32) as usize * 128;
+            row[..128].copy_from_slice(&rows[pos..pos + 128]);
+        }
+        let plane = Plane {
+            data: &input,
+            stride: 131,
+        };
+        current.prepare_motion(plane, &middle, false);
+        let expected = Mv(0, dy * 4);
+        assert_eq!(current.hints[0], expected);
+        let y = if dy < 0 { 0 } else { 112 };
+        let p = current.search(&middle, plane, [16, y], y / 16 * 8 + 1, true, 26);
+        assert_eq!(p.mv, [expected; 4]);
+        current.prepare_motion(middle.y.view(), &middle, false);
+        assert_eq!(current.hints[0], Mv::default());
+    }
+    middle.prepare_anchor([128, 128], Default::default());
+    assert_eq!(middle.y.origin, PAN + 4);
+    assert_eq!(middle.y.view().data.len(), 128 * 128);
 }

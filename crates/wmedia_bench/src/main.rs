@@ -595,6 +595,11 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         EncodingMode::Recording => RateControl::Crf(arg(2)?.parse()?),
     };
     let mut tuning = wmedia_h264_enc::Tuning::default();
+    if let Some(v) = env::var_os("WMEDIA_BENCH_SCROLL") {
+        let mut policy = wmedia_h264_enc::tuning::ScrollSearch::default();
+        policy.distance = v.to_str().ok_or("invalid scroll distance")?.parse()?;
+        tuning.motion.scroll = Some(policy);
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_P_SUB") {
         if !rdo {
             return Err("P subpartitions require RDO".into());

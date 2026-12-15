@@ -36,6 +36,7 @@ struct Sibling {
 
 #[derive(Clone, Copy)]
 struct Inputs<'a> {
+    neighbours: [usize; 2],
     top: usize,
     first: u32,
     size: Video,
@@ -180,6 +181,9 @@ impl Inputs<'_> {
         let b = matches!(job.kind, Slice::Bidirectional(_));
         let reference = (!matches!(job.kind, Slice::Idr(_))).then_some(self.reference);
         if job.prepare {
+            if !b {
+                current.prepare_anchor(self.neighbours, job.search);
+            }
             current.inter8_rate = job.inter8_rate;
             current.search_policy = job.search;
             if !b && let Some(r) = reference {
@@ -265,6 +269,7 @@ impl Inputs<'_> {
 impl Band {
     fn encode(&mut self, job: Job<'_>, peer: Option<Job<'_>>) -> Result<Trial, Error> {
         let inputs = Inputs {
+            neighbours: self.neighbours,
             size: self.size,
             top: self.top,
             first: self.first,
