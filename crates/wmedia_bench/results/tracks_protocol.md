@@ -24,7 +24,10 @@ cargo build --release --locked -p wmedia_bench --features rayon --bins --example
 python3 "$B/tools/tracks.py" zero screen --tools modes "$D"/{game,camera,screen}{720,1080}.yuv --openh264 "$D/ohbench" > screen.csv
 python3 "$B/tools/tracks.py" zero quality --tools modes "$D"/{game,camera,screen}{720,1080}.yuv --openh264 "$D/ohbench" > quality.csv
 target/release/examples/track_bd quality.csv
+python3 "$B/tools/report.py" quality.csv screen.csv > summary.csv
 ```
+
+The report checks wmedia and OpenH264 packet-stream hashes against the independently decoded runs. It rejects duplicate or incomplete timing pairs. Threaded x264 rate control can vary between invocations. The point and curve flags are independent. A single timing point cannot certify the ladder.
 
 Use `confirm` for the repeated speed ladder. Compare bitstream hashes against verified encodes. Use `live` or `recording` in place of `zero`, with `--tools aq` and without `--openh264`. Use `--side reference` or `--side candidate` to isolate an encoder. The POSIX driver measures individual process costs via wait4. x264 CLI does not provide per-frame latency. Quality runs include separate reconstruction output and are excluded from process comparisons.
 

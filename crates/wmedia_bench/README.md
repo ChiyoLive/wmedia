@@ -2,7 +2,6 @@
 
 See the [P2.6 protocol](results/tracks_protocol.md) for ZeroLatency, Live and Recording comparisons.
 
-
 Private codec comparison harness. Requires external `x264` and `ffmpeg` executables on PATH. VMAF is optional and detected from FFmpeg's filter list. No reference codec is linked into the Rust libraries.
 
 ## Run
