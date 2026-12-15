@@ -122,9 +122,9 @@ impl Picture {
         self.local_hints.fill(None);
         // Detect near-static bands on a staggered grid. Use only to price
         // the skip probe. Every accepted skip still checks all three planes.
-        // In High Live a missed change can carry through the GOP. Require
-        // every sample to match within the reconstruction tolerance.
-        let tolerance = if self.high { 0 } else { 5 };
+        // Allow sparse changes such as a moving cursor. High requires
+        // a stationary frame as well as a quiet band.
+        const MAX_CHANGED: usize = 5;
         self.quiet =
             self.independent && (!self.high || stationary) && r.width >= 64 && r.height >= 32 && {
                 let mut changed = 0;
@@ -138,12 +138,12 @@ impl Picture {
                         > qp.saturating_sub(18).clamp(8, 16)
                     {
                         changed += 1;
-                        if changed > tolerance {
+                        if changed > MAX_CHANGED {
                             break;
                         }
                     }
                 }
-                changed <= tolerance
+                changed <= MAX_CHANGED
             };
         let range = self.range();
         for (i, hint) in self.hints.iter_mut().enumerate() {

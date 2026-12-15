@@ -363,7 +363,7 @@ fn coarse_quantization_does_not_hide_motion_in_high_profile() {
 }
 
 #[test]
-fn high_quiet_probe_requires_stationary_and_all_sampled_positions() {
+fn high_quiet_probe_requires_stationary_frame_and_sparse_changes() {
     let size = wmedia_core::Video {
         width: 64.try_into().unwrap(),
         height: 32.try_into().unwrap(),
@@ -383,6 +383,16 @@ fn high_quiet_probe_requires_stationary_and_all_sampled_positions() {
     current.prepare_motion(still, &reference, true);
     assert!(current.quiet);
     pixels[0] = 255;
+    current.prepare_motion(
+        Plane {
+            data: &pixels,
+            stride: 64,
+        },
+        &reference,
+        true,
+    );
+    assert!(current.quiet);
+    pixels[..64 * 8].fill(255);
     current.prepare_motion(
         Plane {
             data: &pixels,
