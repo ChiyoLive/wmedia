@@ -81,3 +81,26 @@ fn round_level(v: i32, mul: i32, shift: u32) -> i32 {
 pub(super) fn scan(block: &Block) -> Block {
     [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15].map(|i| block[i])
 }
+
+// H.264 §8.5.10. The 4x4 DC Hadamard is its own inverse up to a factor
+// of 16. Keep full precision until quantization on the forward path.
+fn hadamard4(mut block: Block) -> Block {
+    let pass =
+        |[a, b, c, d]: [i32; 4]| [a + b + c + d, a + b - c - d, a - b - c + d, a - b + c - d];
+    for row in block.as_chunks_mut::<4>().0 {
+        *row = pass(*row);
+    }
+    for i in 0..4 {
+        [block[i], block[i + 4], block[i + 8], block[i + 12]] =
+            pass([block[i], block[i + 4], block[i + 8], block[i + 12]]);
+    }
+    block
+}
+
+impl Quant {
+    pub fn luma_dc(&self, dc: Block) -> (Block, Block) {
+        let levels = hadamard4(dc).map(|v| round_level(v, self.mul[0], self.shift + 2));
+        let scaled = hadamard4(levels).map(|v| (v * self.scale[0] + 2) >> 2);
+        (levels, scaled)
+    }
+}

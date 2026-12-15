@@ -5,7 +5,9 @@ pub(crate) use bipred::Scratch;
 mod cabac;
 mod decision;
 mod filter;
+mod intra16;
 mod motion;
+use rdo::Basis;
 mod rdo;
 mod skip;
 mod transform8;
@@ -46,6 +48,8 @@ pub(super) enum Trial {
 struct Meta {
     qp: u8,
     pcm: bool,
+    intra16: bool,
+    luma_dc: bool,
     skip: bool,
     pattern: u8,
     mvd: [Mv; 4],
@@ -122,7 +126,7 @@ fn tile_block(tile: &Luma16, x: usize, y: usize) -> Block {
 
 struct Plan<'a> {
     trial: &'a mut LumaTrial,
-    basis: Option<bool>,
+    basis: Basis,
     refine: bool,
     qp: u8,
     p_slice: bool,
@@ -681,15 +685,22 @@ impl Picture {
                     contested: None,
                 },
             };
-            let (mut candidate, mut challenger) = decision.shortlist(rdo);
+            let edge = if rdo.is_some() && decision.primary.is_none() {
+                trial.load(&self.y, y, mx, my);
+                trial.edge_strength()
+            } else {
+                u8::MAX
+            };
+            let (mut candidate, mut challenger) = decision.shortlist(rdo, edge, qp);
             // Each trial writes only this MB and reads previously completed
             // neighbours. The next trial overwrites its pixels, modes and
             // counts in decoding order. Never reuse a mutated prediction.
             let saved = state.clone();
             let mut best = None;
             let (coded, skip) = loop {
-                let probing = challenger.is_some();
-                let choice = challenger.take().unwrap_or(candidate);
+                let probe = challenger.take();
+                let probing = probe.is_some();
+                let choice = probe.unwrap_or(candidate);
                 let pred = choice.inter;
                 if pred.is_some() && tools.mode_decision {
                     // Inter neighbours contribute DC to Intra4x4 mode prediction.
@@ -816,7 +827,7 @@ impl Picture {
             }
             // P_Skip, I_PCM and zero-CBP blocks cannot signal a delta.
             // I_PCM filters at QP zero but leaves the running QP unchanged.
-            let signalled = coded && self.meta[idx].pattern != 0;
+            let signalled = coded && (self.meta[idx].pattern != 0 || self.meta[idx].intra16);
             previous_delta = signalled && delta != 0;
             if signalled {
                 previous_qp = qp;
@@ -911,7 +922,9 @@ impl Picture {
                 }
             }
         } else if let Some(c) = &mut state {
-            c.writer(w).intra(neighbours, p_slice, false);
+            if basis != Basis::Intra16 {
+                c.writer(w).intra(neighbours, p_slice, false);
+            }
         } else {
             w.ue(if p_slice { 5 } else { 0 });
         }
@@ -919,8 +932,10 @@ impl Picture {
         let mut pattern = 0u8;
         let mut big = [[0; 64]; 4];
         let mut large = false;
+        let mut whole = None;
         let choose_intra = intra && self.high && price.is_some();
-        if choose_intra {
+        // RDO preloads the source for intra edge analysis or the inter SATD pass.
+        if choose_intra && !refine {
             trial.load(&self.y, y, mx, my);
         }
         if let Some(p) = inter {
@@ -930,9 +945,11 @@ impl Picture {
             let mut mask = 0;
             if self.high
                 && price.is_some()
-                && basis.unwrap_or_else(|| {
-                    !p.simple && p.shape == Shape::Whole && transform8::correlated(trial)
-                })
+                && (basis == Basis::Large
+                    || (basis == Basis::Auto
+                        && !p.simple
+                        && p.shape == Shape::Whole
+                        && transform8::correlated(trial)))
             {
                 pattern = transform8::encode(trial, qp, &mut big, refine);
                 large = pattern != 0;
@@ -965,7 +982,19 @@ impl Picture {
                 pattern |= 1 << (i / 4);
                 luma[i] = scan(&levels);
             }
-        } else if choose_intra && basis.unwrap_or_else(|| trial.smooth()) {
+        } else if basis == Basis::Intra16 {
+            let residual = self.y.intra16(trial, [mx, my], &self.luma, &mut luma);
+            // A concentrated DC term at low QP can exceed the level range
+            // used by our residual writer. Reject this trial just like chroma.
+            if residual.dc.iter().any(|v| v.abs() > 2063) {
+                return Ok(Coding::Pcm);
+            }
+            pattern = if residual.ac { 15 } else { 0 };
+            self.meta[idx].intra16 = true;
+            whole = Some(residual);
+        } else if choose_intra
+            && (basis == Basis::Large || (basis == Basis::Auto && trial.smooth()))
+        {
             let cost = price.unwrap_or_default();
             large = true;
             pattern = self
@@ -1008,8 +1037,8 @@ impl Picture {
         } else {
             ChromaMode::Dc
         };
-        if intra {
-            self.meta[idx].directional = chroma_mode != ChromaMode::Dc;
+        self.meta[idx].directional = chroma_mode != ChromaMode::Dc;
+        if intra && whole.is_none() {
             if let Some(c) = &mut state {
                 if self.high {
                     self.meta[idx].large = large;
@@ -1079,12 +1108,18 @@ impl Picture {
         }
         self.meta[idx].pattern = pattern;
         if let Some(c) = &mut state {
-            c.writer(w).pattern(neighbours, pattern);
+            if let Some(block) = &whole {
+                let mut b = c.writer(w);
+                b.intra16(neighbours, p_slice, block.mode, pattern);
+                b.modes(&[], chroma_mode, neighbours);
+            } else {
+                c.writer(w).pattern(neighbours, pattern);
+            }
             if self.high && !intra && pattern & 15 != 0 {
                 self.meta[idx].large = large;
                 c.writer(w).transform_size(neighbours, large);
             }
-            if pattern != 0 {
+            if pattern != 0 || whole.is_some() {
                 c.writer(w).qp_delta(delta, previous_delta);
             }
         } else {
@@ -1097,7 +1132,22 @@ impl Picture {
                 w.se(i32::from(delta));
             }
         }
-        if large {
+        if let Some(block) = whole {
+            let mut writer = state.as_mut().expect("High requires CABAC").writer(w);
+            let [a, b] = neighbours.map(|n| n.is_none_or(|m| m.pcm || m.luma_dc));
+            self.meta[idx].luma_dc = writer.intra16_residual(&block.dc, a, b) != 0;
+            let pitch = self.y.stride / 4;
+            for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
+                let pos = (my + dy) / 4 * pitch + (mx + dx) / 4;
+                self.y.counts[pos] = if block.ac {
+                    let left = mx + dx == 0 || self.y.counts[pos - 1] != 0;
+                    let top = my + dy == 0 || self.y.counts[pos - pitch] != 0;
+                    writer.intra16_residual(&luma[i][1..], left, top)
+                } else {
+                    0
+                };
+            }
+        } else if large {
             let stride = self.y.stride / 4;
             let mut writer = state.as_mut().expect("High requires CABAC").writer(w);
             for (i, block) in big.iter().enumerate() {

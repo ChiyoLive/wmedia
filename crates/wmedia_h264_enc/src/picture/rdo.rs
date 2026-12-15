@@ -3,40 +3,63 @@ use super::{Component, Picture, Prediction, decision::Decision, motion::Shape};
 use crate::EncodingMode;
 use wmedia_core::Plane;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Basis {
+    Auto,
+    Small,
+    Large,
+    Intra16,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Candidate<'a> {
     pub inter: Option<Prediction<'a>>,
-    pub basis: Option<bool>,
+    pub basis: Basis,
 }
 
 impl<'a> Decision<'a> {
     pub(super) fn shortlist(
         self,
         mode: Option<EncodingMode>,
+        edge: u8,
+        qp: u8,
     ) -> (Candidate<'a>, Option<Candidate<'a>>) {
         let mut first = Candidate {
             inter: self.primary,
-            basis: None,
+            basis: Basis::Auto,
         };
         let other = match (mode, self.contested, self.primary) {
             (None, _, _) => None,
+            // Below QP 12 the DC level can exceed the encoder limit.
+            // Constant input has no angular structure. One whole-block
+            // prediction avoids repeating all 4x4 and 8x8 trials on fills.
+            (_, _, None) if edge == 0 && qp >= 12 => {
+                first.basis = Basis::Intra16;
+                None
+            }
             (_, Some(inter), _) => Some(Candidate {
                 inter: self.primary.is_none().then_some(inter),
-                basis: None,
+                basis: Basis::Auto,
             }),
             (_, _, None) => {
-                first.basis = Some(true);
+                // Visit the more likely winner last to keep its CABAC state.
+                let (primary, alternative) = match edge {
+                    0..=12 if qp >= 12 => (Basis::Large, Basis::Intra16),
+                    0..=39 => (Basis::Large, Basis::Small),
+                    _ => (Basis::Small, Basis::Large),
+                };
+                first.basis = primary;
                 Some(Candidate {
-                    basis: Some(false),
+                    basis: alternative,
                     ..first
                 })
             }
             (Some(EncodingMode::Recording), _, Some(p))
                 if self.detailed && p.shape == Shape::Whole =>
             {
-                first.basis = Some(false);
+                first.basis = Basis::Small;
                 Some(Candidate {
-                    basis: Some(true),
+                    basis: Basis::Large,
                     ..first
                 })
             }

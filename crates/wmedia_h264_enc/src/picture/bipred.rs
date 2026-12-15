@@ -179,7 +179,7 @@ impl Picture {
                     idx,
                     Plan {
                         trial: &mut trial,
-                        basis: None,
+                        basis: super::rdo::Basis::Auto,
                         refine: false,
                         qp,
                         p_slice: false,

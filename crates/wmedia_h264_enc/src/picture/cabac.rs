@@ -208,21 +208,46 @@ impl Writer<'_> {
         }
     }
 
-    pub fn intra(&mut self, neighbours: [Option<Meta>; 2], p_slice: bool, pcm: bool) {
+    fn intra_prefix(&mut self, neighbours: [Option<Meta>; 2], p_slice: bool, suffix: bool) {
         if p_slice {
             self.bin(14, true);
-            self.bin(17, pcm);
+            self.bin(17, suffix);
         } else {
             self.bin(
-                3 + neighbours.into_iter().flatten().filter(|m| m.pcm).count(),
-                pcm,
+                3 + neighbours
+                    .into_iter()
+                    .flatten()
+                    .filter(|m| m.pcm || m.intra16)
+                    .count(),
+                suffix,
             );
         }
+    }
+    pub fn intra(&mut self, neighbours: [Option<Meta>; 2], p_slice: bool, pcm: bool) {
+        self.intra_prefix(neighbours, p_slice, pcm);
         if pcm {
             self.terminate(true);
             self.w.flag(true);
             self.w.align_zero();
         }
+    }
+
+    // The type suffix for I16 carries the entire coded block pattern.
+    pub fn intra16(&mut self, neighbours: [Option<Meta>; 2], p_slice: bool, mode: u8, pattern: u8) {
+        self.intra_prefix(neighbours, p_slice, true);
+        let (ac, chroma, second, msb, lsb) = if p_slice {
+            (18, 19, 19, 20, 20)
+        } else {
+            (6, 7, 8, 9, 10)
+        };
+        self.terminate(false);
+        self.bin(ac, pattern & 15 != 0);
+        self.bin(chroma, pattern >= 16);
+        if pattern >= 16 {
+            self.bin(second, pattern >= 32);
+        }
+        self.bin(msb, mode & 2 != 0);
+        self.bin(lsb, mode & 1 != 0);
     }
 
     pub fn modes(
@@ -385,6 +410,25 @@ impl Writer<'_> {
             15 => (101, 152, 213, 266, 4),
             _ => unreachable!(),
         };
+        self.coefficients(coeffs, left, top, (coded, sig, last, level, cap))
+    }
+
+    pub fn intra16_residual(&mut self, coeffs: &[i32], left: bool, top: bool) -> u8 {
+        let contexts = match coeffs.len() {
+            16 => (85, 105, 166, 227, 4),
+            15 => (89, 120, 181, 237, 4),
+            _ => unreachable!(),
+        };
+        self.coefficients(coeffs, left, top, contexts)
+    }
+
+    fn coefficients(
+        &mut self,
+        coeffs: &[i32],
+        left: bool,
+        top: bool,
+        (coded, sig, last, level, cap): (usize, usize, usize, usize, usize),
+    ) -> u8 {
         let end = coeffs.iter().rposition(|&v| v != 0);
         self.bin(
             coded + usize::from(left) + 2 * usize::from(top),

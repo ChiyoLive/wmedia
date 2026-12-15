@@ -170,6 +170,9 @@ impl LumaTrial {
     // Strong one-pixel edges (particularly glyphs) favour predicting each
     // 4×4 from its nearest neighbours. Keep the 8×8 basis on smooth ramps.
     pub(super) fn smooth(&self) -> bool {
+        self.edge_strength() < 40
+    }
+    pub(super) fn edge_strength(&self) -> u8 {
         let mut worst = [0; 16];
         for y in 0..16 {
             let row = &self.src[y];
@@ -180,7 +183,7 @@ impl LumaTrial {
                     .max(row[x].abs_diff(row[x.saturating_sub(1)]));
             }
         }
-        worst.into_iter().max().unwrap() < 40
+        worst.into_iter().max().unwrap()
     }
 }
 
