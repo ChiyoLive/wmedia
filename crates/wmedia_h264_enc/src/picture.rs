@@ -84,7 +84,10 @@ impl LumaTrial {
         if p.mv == [p.mv[0]; 4] {
             let v = p.mv[0];
             if self.mv != Some(v) {
-                let pos = [(x as i32 * 4 + v.0) as usize, (y as i32 * 4 + v.1) as usize];
+                let pos = [
+                    (x as i32 * 4 + v.0) as usize,
+                    ((y + r.origin) as i32 * 4 + v.1) as usize,
+                ];
                 r.dsp
                     .luma_16x16(r.coded(), pos, &mut self.pred)
                     .expect("bounded motion candidate");
@@ -140,29 +143,73 @@ pub(super) struct Picture {
     chroma: Quant,
 }
 
+// Local writes (reconstruction and deblocking) see precisely the slice.
+// Motion compensation can also address reconstructed rows from adjacent slices.
+#[derive(Debug, PartialEq)]
+struct Pixels {
+    data: Vec<u8>,
+    start: usize,
+    len: usize,
+}
+impl std::ops::Deref for Pixels {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.data[self.start..self.start + self.len]
+    }
+}
+impl std::ops::DerefMut for Pixels {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.data[self.start..self.start + self.len]
+    }
+}
+
+impl Picture {
+    pub(super) fn link_rows(above: &mut Self, below: &mut Self) {
+        Component::link_rows(&mut above.y, &mut below.y);
+        for (a, b) in above.uv.iter_mut().zip(&mut below.uv) {
+            Component::link_rows(a, b);
+        }
+    }
+}
+
 struct Component {
     dsp: &'static DspFns,
     coded_height: usize,
+    origin: usize,
+    rows: usize,
     width: usize,
     height: usize,
     stride: usize,
-    pixels: Vec<u8>,
+    pixels: Pixels,
     counts: Vec<u8>,
     modes: Vec<u8>,
 }
 
 impl Component {
-    fn new(w: usize, h: usize, mb: usize, dsp: &'static DspFns) -> Self {
+    fn new(
+        w: usize,
+        h: usize,
+        mb: usize,
+        dsp: &'static DspFns,
+        [origin, bottom]: [usize; 2],
+    ) -> Self {
         let stride = w.next_multiple_of(mb);
         let coded_height = h.next_multiple_of(mb);
         let len = stride * coded_height;
+        let rows = origin + coded_height + bottom;
         Self {
             dsp,
             coded_height,
+            origin,
+            rows,
             width: w,
             height: h,
             stride,
-            pixels: vec![0; len],
+            pixels: Pixels {
+                data: vec![0; rows * stride],
+                start: origin * stride,
+                len,
+            },
             counts: vec![0; len / 16],
             modes: if mb == 16 {
                 vec![2; len / 16]
@@ -170,6 +217,16 @@ impl Component {
                 Vec::new()
             },
         }
+    }
+
+    // Called only after the complete reference has passed rate control.
+    fn link_rows(a: &mut Self, b: &mut Self) {
+        let top = b.origin;
+        let bottom = a.rows - a.coded_height - a.origin;
+        let stride = a.stride;
+        debug_assert_eq!(stride, b.stride);
+        b.pixels.data[..top * stride].copy_from_slice(&a.pixels[(a.coded_height - top) * stride..]);
+        a.pixels.data[(a.rows - bottom) * stride..].copy_from_slice(&b.pixels[..bottom * stride]);
     }
 
     fn view(&self) -> Plane<'_> {
@@ -436,7 +493,15 @@ struct Chroma {
 }
 
 impl Picture {
-    pub fn new(size: Video, dsp: &'static DspFns) -> Self {
+    #[cfg(test)]
+    fn new(size: Video, dsp: &'static DspFns) -> Self {
+        Self::band(size, dsp, [0; 2])
+    }
+
+    pub(super) fn band(size: Video, dsp: &'static DspFns, neighbours: [usize; 2]) -> Self {
+        // One adjacent band on each side is enough for the common case.
+        // Cap storage at the search radius plus six-tap interpolation support.
+        let extra = neighbours.map(|n| n.min(motion::PAN + 4));
         let (w, h) = (size.width.get() as usize, size.height.get() as usize);
         Self {
             independent: false,
@@ -447,8 +512,8 @@ impl Picture {
             motion: vec![None; w.div_ceil(16) * h.div_ceil(16)],
             offsets: Vec::new(),
             meta: vec![Meta::default(); w.div_ceil(16) * h.div_ceil(16)],
-            y: Component::new(w, h, 16, dsp),
-            uv: std::array::from_fn(|_| Component::new(w / 2, h / 2, 8, dsp)),
+            y: Component::new(w, h, 16, dsp, extra),
+            uv: std::array::from_fn(|_| Component::new(w / 2, h / 2, 8, dsp, extra.map(|n| n / 2))),
             luma: Quant::new(0),
             chroma: Quant::new(0),
         }
@@ -476,12 +541,12 @@ impl Picture {
             return false;
         }
         let rx = (x as i32 + p.mv[0].0 / 4) as usize / 2;
-        let ry = (y0 as i32 + p.mv[0].1 / 4) as usize / 2;
+        let ry = ((y0 + p.reference.y.origin) as i32 + p.mv[0].1 / 4) as usize / 2;
         for (r, plane) in p.reference.uv.iter().zip([u, v]) {
             for row in 0..8 {
                 let a = (ry + row) * r.stride + rx;
                 let b = (y0 / 2 + row) * plane.stride + x / 2;
-                if r.pixels[a..a + 8] != plane.data[b..b + 8] {
+                if r.pixels.data[a..a + 8] != plane.data[b..b + 8] {
                     return false;
                 }
             }

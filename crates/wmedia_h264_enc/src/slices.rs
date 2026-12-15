@@ -33,6 +33,7 @@ impl Band {
             return Err(Error::Range);
         }
         let dsp = wmedia_dsp::h264::DspFns::detect();
+        let height = |i: u32| (16 * (rows * (i + 1) / n - rows * i / n)) as usize;
         (0..n)
             .map(|i| {
                 let first_row = rows * i / n;
@@ -44,7 +45,11 @@ impl Band {
                         .map_err(|_| Error::Range)?,
                 };
                 let picture = || {
-                    let mut p = Picture::new(band, dsp);
+                    let neighbours = [
+                        if i > 0 { height(i - 1) } else { 0 },
+                        if i + 1 < n { height(i + 1) } else { 0 },
+                    ];
+                    let mut p = Picture::band(band, dsp, neighbours);
                     p.independent = n > 1;
                     p.high = high;
                     p
@@ -106,8 +111,14 @@ impl Band {
         Ok(trial)
     }
 
-    pub fn commit(&mut self) {
-        std::mem::swap(&mut self.current, &mut self.reference);
+    pub fn commit(bands: &mut [Self]) {
+        for band in &mut *bands {
+            std::mem::swap(&mut band.current, &mut band.reference);
+        }
+        for i in 1..bands.len() {
+            let (above, below) = bands.split_at_mut(i);
+            Picture::link_rows(&mut above[i - 1].reference, &mut below[0].reference);
+        }
     }
 
     pub fn planes(&self, disposable: bool) -> [Plane<'_>; 3] {

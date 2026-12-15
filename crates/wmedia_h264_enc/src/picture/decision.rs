@@ -79,7 +79,10 @@ impl Picture {
         let reference = &p.reference.y;
         let coded = reference.coded();
         let score = |v: Mv, dst: &mut Luma16| {
-            let pos = [(x as i32 * 4 + v.0) as usize, (y as i32 * 4 + v.1) as usize];
+            let pos = [
+                (x as i32 * 4 + v.0) as usize,
+                ((y + reference.origin) as i32 * 4 + v.1) as usize,
+            ];
             reference
                 .dsp
                 .luma_16x16(coded, pos, dst)
@@ -95,9 +98,11 @@ impl Picture {
             return Some(p);
         }
         let valid = |v: Mv| {
-            p.reference.valid_phase(y as i32 * 4 + v.1)
+            p.reference
+                .valid_phase((y + reference.origin) as i32 * 4 + v.1)
                 && (0..=(reference.stride as i32 - 16) * 4).contains(&(x as i32 * 4 + v.0))
-                && (0..=(reference.coded_height as i32 - 16) * 4).contains(&(y as i32 * 4 + v.1))
+                && (0..=(reference.rows as i32 - 16) * 4)
+                    .contains(&((y + reference.origin) as i32 * 4 + v.1))
         };
         let mut add = |v| {
             if valid(v) && !candidates[..count].iter().any(|(m, _)| *m == v) {
@@ -193,25 +198,26 @@ impl Component {
                 Mv(a, b - step),
                 Mv(a, b + step),
             ] {
-                let (rx, ry) = (x as i32 + v.0 / 4, y as i32 + v.1 / 4);
+                let (rx, ry) = (x as i32 + v.0 / 4, (y + self.origin) as i32 + v.1 / 4);
                 if v.0.abs() > 64
                     || v.1.abs() > 64
                     || rx < 0
                     || ry < 0
                     || rx as usize > self.stride - 16
-                    || ry as usize > self.coded_height - 16
+                    || ry as usize > self.rows - 16
                 {
                     continue;
                 }
                 let mut sad = 0;
                 for dy in (0..8).step_by(2) {
                     let row = (by + dy).min(self.height - 1) * plane.stride;
-                    let r = (by as i32 + dy as i32 + v.1 / 4) as usize * self.stride
+                    let r = ((by + self.origin) as i32 + dy as i32 + v.1 / 4) as usize
+                        * self.stride
                         + (bx as i32 + v.0 / 4) as usize;
                     for dx in (0..8).step_by(2) {
                         sad += u32::from(
                             plane.data[row + (bx + dx).min(self.width - 1)]
-                                .abs_diff(self.pixels[r + dx]),
+                                .abs_diff(self.pixels.data[r + dx]),
                         );
                     }
                     if sad >= score {
@@ -300,7 +306,7 @@ mod tests {
         let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
         let current = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
         let mut noise = 7u32;
-        for v in &mut reference.y.pixels {
+        for v in reference.y.pixels.iter_mut() {
             noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
             *v = (noise >> 24) as u8;
         }
@@ -314,7 +320,7 @@ mod tests {
             (Shape::Vertical, [zero, right, zero, right]),
             (Shape::Quads, [zero, right, down, left]),
         ] {
-            let mut data = reference.y.pixels.clone();
+            let mut data = reference.y.pixels.to_vec();
             for y in 16..32 {
                 for x in 16..32 {
                     let v = vectors[(y - 16) / 8 * 2 + (x - 16) / 8];

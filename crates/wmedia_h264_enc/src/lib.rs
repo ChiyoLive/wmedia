@@ -354,9 +354,7 @@ impl H264Encoder {
             // the pre-flash reference used for the next prediction.
             self.joined.get_or_init(|| self.gather(true));
         } else {
-            for band in &mut self.bands {
-                band.commit();
-            }
+            slices::Band::commit(&mut self.bands);
             self.next_reference = if idr {
                 1
             } else {

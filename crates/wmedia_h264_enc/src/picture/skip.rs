@@ -28,9 +28,12 @@ impl Picture {
         if cropped && mv != zero {
             return None;
         }
-        let (rx, ry) = (4 * x as i32 + mv.0, 4 * y as i32 + mv.1);
+        let (rx, ry) = (
+            4 * x as i32 + mv.0,
+            4 * (y + reference.y.origin) as i32 + mv.1,
+        );
         if !(0..=4 * (self.y.stride as i32 - 16)).contains(&rx)
-            || !(0..=4 * (self.y.coded_height as i32 - 16)).contains(&ry)
+            || !(0..=4 * (reference.y.rows as i32 - 16)).contains(&ry)
             || !reference.valid_phase(ry)
         {
             return None;
@@ -90,7 +93,7 @@ impl Component {
         if (mv.0 | mv.1) & (scale - 1) == 0 {
             let (rx, ry) = (
                 (x as i32 + mv.0 / scale) as usize,
-                (y as i32 + mv.1 / scale) as usize,
+                ((y + reference.origin) as i32 + mv.1 / scale) as usize,
             );
             let w = N.min(self.width - x);
             let h = N.min(self.height - y);
@@ -98,7 +101,7 @@ impl Component {
                 // Only the visible samples contribute to error. Copy the
                 // full reference footprint, including decoder crop padding.
                 for j in 0..N {
-                    let b = &reference.pixels[(ry + j) * reference.stride + rx..][..N];
+                    let b = &reference.pixels.data[(ry + j) * reference.stride + rx..][..N];
                     if j < h {
                         let a = &src.data[(y + j) * src.stride + x..][..w];
                         error += a
@@ -117,7 +120,7 @@ impl Component {
             let mut sums = [0u32; N];
             for j in 0..N {
                 let a = &src.data[(y + j) * src.stride + x..][..N];
-                let b = &reference.pixels[(ry + j) * reference.stride + rx..][..N];
+                let b = &reference.pixels.data[(ry + j) * reference.stride + rx..][..N];
                 for i in 0..N {
                     sums[i] += u32::from(a[i].abs_diff(b[i])).pow(2);
                 }
@@ -131,7 +134,7 @@ impl Component {
             let mut pred = [[0; 16]; 16];
             let pos = [
                 (x as i32 * 4 + mv.0) as usize,
-                (y as i32 * 4 + mv.1) as usize,
+                ((y + reference.origin) as i32 * 4 + mv.1) as usize,
             ];
             reference
                 .dsp

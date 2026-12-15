@@ -69,11 +69,16 @@ fn vector_cost(mv: Mv, predictor: Mv, price: u32, sparse: bool) -> u32 {
 }
 
 const RANGE: i32 = 16;
+pub(super) const PAN: usize = 48;
 impl Picture {
     // Allow large translations in the shared strip search without growing
     // the quadratic local search window on every difficult tile.
     fn range(&self) -> i32 {
-        if self.priced_search() { 48 } else { RANGE }
+        if self.priced_search() {
+            PAN as i32
+        } else {
+            RANGE
+        }
     }
 }
 // A strip is wide enough to sample a text region independently of a sidebar.
@@ -211,7 +216,7 @@ impl Picture {
     // The decoder samples a full reference picture. An independent band
     // cannot replicate an internal boundary for a vertical six-tap filter.
     pub(super) fn valid_phase(&self, ry: i32) -> bool {
-        !self.independent || ry & 3 == 0 || (ry >= 8 && ry as usize / 4 + 19 <= self.y.coded_height)
+        !self.independent || ry & 3 == 0 || (ry >= 8 && ry as usize / 4 + 19 <= self.y.rows)
     }
 
     // H.264 §§8.4.1.1–3. Prediction for a whole 16×16 partition with one reference.
@@ -281,9 +286,9 @@ impl Picture {
         let evaluate = |mv: Mv, best: &mut Mv, lowest: &mut u32| {
             let mv = Mv((mv.0 + 2) & !3, (mv.1 + 2) & !3);
             let rx = (x as i32 + mv.0 / 4) as usize;
-            let ry = (y as i32 + mv.1 / 4) as usize;
+            let ry = ((y + r.origin) as i32 + mv.1 / 4) as usize;
             if rx > r.stride - 16
-                || ry > r.coded_height - 16
+                || ry > r.rows - 16
                 || mv.0.abs() > 4 * reference.range()
                 || mv.1.abs() > 4 * reference.range()
             {
@@ -434,12 +439,12 @@ impl Picture {
     ) -> Mv {
         let coded = self.y.coded();
         let cost = |mv: Mv, sparse: bool, stop: u32| {
-            let (rx, ry) = (4 * x as i32 + mv.0, 4 * y as i32 + mv.1);
+            let (rx, ry) = (4 * x as i32 + mv.0, 4 * (y + self.y.origin) as i32 + mv.1);
             if rx < 0
                 || ry < 0
                 || !self.valid_phase(ry)
                 || rx as usize > 4 * (self.y.stride - 16)
-                || ry as usize > 4 * (self.y.coded_height - 16)
+                || ry as usize > 4 * (self.y.rows - 16)
                 || mv.0.abs() > 4 * self.range()
                 || mv.1.abs() > 4 * self.range()
             {
@@ -509,11 +514,11 @@ impl Component {
     pub(super) fn coded(&self) -> Plane8<'_> {
         Plane8::new(
             Plane {
-                data: &self.pixels,
+                data: &self.pixels.data,
                 stride: self.stride,
             },
             self.stride,
-            self.coded_height,
+            self.rows,
         )
         .expect("allocated coded reference")
     }
@@ -523,7 +528,7 @@ impl Component {
         let scale = if chroma { 8 } else { 4 };
         let position = [
             (x as i32 * scale + mv.0) as usize,
-            (y as i32 * scale + mv.1) as usize,
+            ((y + self.origin) as i32 * scale + mv.1) as usize,
         ];
         if chroma {
             self.dsp.chroma_4x4(self.coded(), position)
@@ -544,11 +549,11 @@ fn shared_hint_recovers_long_pan_without_widening_local_probes() {
     let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
     let mut current = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
     let mut seed = 7u32;
-    for v in &mut reference.y.pixels {
+    for v in reference.y.pixels.iter_mut() {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         *v = (seed >> 24) as u8;
     }
-    let mut src = reference.y.pixels.clone();
+    let mut src = reference.y.pixels.to_vec();
     for row in src.chunks_mut(256) {
         row.rotate_right(25);
     }
@@ -562,4 +567,48 @@ fn shared_hint_recovers_long_pan_without_widening_local_probes() {
     assert_eq!(current.hints[0], Mv(-100, 0));
     let candidate = current.search(&reference, plane, [64, 48], 52, true, 30);
     assert_eq!(candidate.mv, [Mv(-100, 0); 4]);
+}
+
+#[test]
+fn motion_crosses_slice_edges_but_reconstruction_keeps_local_rows() {
+    let size = wmedia_core::Video {
+        width: 16.try_into().unwrap(),
+        height: 16.try_into().unwrap(),
+    };
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let mut top = Picture::band(size, dsp, [0, 16]);
+    let mut center = Picture::band(size, dsp, [16, 16]);
+    let mut bottom = Picture::band(size, dsp, [16, 0]);
+    center.independent = true;
+    for (above, below) in [(40, 180), (90, 130)] {
+        for (band, value) in [(&mut top, above), (&mut center, 100), (&mut bottom, below)] {
+            band.y.pixels.fill(value);
+            band.uv[0].pixels.fill(value);
+            band.uv[1].pixels.fill(255 - value);
+        }
+        Picture::link_rows(&mut top, &mut center);
+        Picture::link_rows(&mut center, &mut bottom);
+        assert_eq!(center.planes()[0].data, &[100; 256]);
+        for (offset, value) in [(-4, above), (4, below)] {
+            let mut input = [100; 256];
+            let row = if offset < 0 { 0 } else { 12 };
+            input[row * 16..row * 16 + 64].fill(value);
+            let mut current = Picture::new(size, dsp);
+            let p = current.search(
+                &center,
+                Plane {
+                    data: &input,
+                    stride: 16,
+                },
+                [0, 0],
+                0,
+                true,
+                20,
+            );
+            assert_eq!(p.mv, [Mv(0, offset * 4); 4]);
+            let uv = center.uv[1].predict(0, if offset < 0 { 0 } else { 4 }, p.mv[0], true);
+            let idx = if offset < 0 { 0 } else { 12 };
+            assert_eq!(uv[idx], i32::from(255 - value));
+        }
+    }
 }
