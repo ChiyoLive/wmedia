@@ -814,3 +814,98 @@ fn reference_midpoint_retains_irregular_decode_slots_and_reset_policy() {
     assert!(!e.b_pyramid());
     assert_eq!(e.stream().codec.init_data, flat.codec.init_data);
 }
+
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+#[test]
+fn overlapped_temporal_analysis_preserves_order_and_bytes() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let workers = std::sync::Arc::new(
+        rayon_core::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
+    for mode in [EncodingMode::Recording, EncodingMode::Live] {
+        let run = |parallel: bool| {
+            let mut enc = H264Encoder::high(
+                size(),
+                time(),
+                time(),
+                70,
+                if mode == EncodingMode::Recording {
+                    RateControl::Crf(24)
+                } else {
+                    RateControl::Abr {
+                        bitrate: 260000,
+                        vbv_buffer: 260000,
+                    }
+                },
+                CodingTools {
+                    entropy: Entropy::Cabac,
+                    variance_aq: true,
+                    mode_decision: true,
+                    subpixel: true,
+                },
+                2.try_into().unwrap(),
+            )
+            .unwrap();
+            enc.set_encoding_mode(mode).unwrap();
+            enc.set_rdo(true).unwrap();
+            enc.set_mb_tree(true).unwrap();
+            enc.set_max_b_frames(3).unwrap();
+            enc.set_b_pyramid(true).unwrap();
+            let mut policy = enc.tuning();
+            policy.groups.anchor_tenths = [10, 11, 12, 12];
+            policy.b_dependency_strength = 16;
+            policy.motion.subpartition_cost = Some(3);
+            policy.b_prediction.partition_cost = Some(8);
+            enc.set_tuning(policy).unwrap();
+            enc.set_slice_pool(Some(workers.clone()));
+            enc.set_parallel_lookahead(parallel).unwrap();
+            let depth = mode.lookahead();
+            let mut pool = FramePool::new(size(), depth + 1).unwrap();
+            let mut output = Vec::new();
+            for i in 0..108 + depth {
+                if i < 108 {
+                    if i == 61 {
+                        enc.request_idr();
+                    }
+                    if mode == EncodingMode::Live && i == 43 {
+                        enc.set_bitrate(160000).unwrap();
+                    }
+                    let mut f = pool.try_acquire().unwrap();
+                    let (y, stride) = f.plane_mut(0).unwrap();
+                    for (j, row) in y.chunks_mut(stride).enumerate() {
+                        for (k, px) in row.iter_mut().enumerate() {
+                            *px = ((k * 13 + j * 3 + i * 11) % 192 + 32) as u8;
+                        }
+                    }
+                    let mut f = f.freeze();
+                    f.pts = Some(Timestamp {
+                        ticks: i as i64,
+                        time_base: time(),
+                    });
+                    enc.send(f).unwrap();
+                } else {
+                    enc.finish().unwrap();
+                }
+                if i == 53 {
+                    enc.set_slice_pool(None);
+                }
+                if i == 59 {
+                    enc.set_slice_pool(Some(workers.clone()));
+                }
+                if let Output::Ready(p) = enc.receive().unwrap() {
+                    output.push((p.timing.pts, p.timing.dts, p.data.to_vec()));
+                }
+            }
+            assert!(matches!(enc.receive().unwrap(), Output::End));
+            assert_eq!(output.len(), 108);
+            output
+        };
+        let serial = run(false);
+        for (a, b) in serial.iter().zip(run(true)) {
+            assert_eq!(a, &b);
+        }
+    }
+}

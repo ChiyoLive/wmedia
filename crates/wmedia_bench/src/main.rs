@@ -28,6 +28,7 @@ struct Run {
     live_budget: Option<std::time::Duration>,
     b_frames: u8,
     pyramid: bool,
+    parallel_lookahead: bool,
     mb_tree: bool,
     rdo: bool,
     angular: bool,
@@ -155,6 +156,12 @@ impl Run {
             encoder.set_b_pyramid(self.pyramid)?;
         }
         encoder.set_tuning(self.tuning)?;
+        if self.parallel_lookahead {
+            #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+            encoder.set_parallel_lookahead(true)?;
+            #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
+            return Err("parallel input requires native rayon".into());
+        }
         if self.live_budget.is_some() {
             encoder.set_live_search_budget(self.live_budget)?;
         }
@@ -611,14 +618,21 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         tuning.groups.anchor_tenths = values.try_into().map_err(|_| "expected four group costs")?;
     }
+    let parallel_lookahead = match env::var_os("WMEDIA_BENCH_OVERLAP") {
+        None => false,
+        Some(v) if v == "1" && mb_tree => true,
+        _ => return Err("expected WMEDIA_BENCH_OVERLAP=1 with temporal AQ".into()),
+    };
     let live_budget = env::var_os("WMEDIA_BENCH_LIVE_BUDGET_US")
         .map(|v| -> Result<_> {
             let micros = v.to_str().ok_or("invalid search budget")?.parse()?;
             Ok(std::time::Duration::from_micros(micros))
         })
         .transpose()?;
-    if pyramid || tuning != Default::default() || live_budget.is_some() {
-        eprintln!("track tuning={tuning:?} pyramid={pyramid} live_budget={live_budget:?}");
+    if parallel_lookahead || pyramid || tuning != Default::default() || live_budget.is_some() {
+        eprintln!(
+            "track tuning={tuning:?} pyramid={pyramid} parallel_lookahead={parallel_lookahead} live_budget={live_budget:?}"
+        );
     }
     let run = Run {
         tuning,
@@ -637,6 +651,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         track,
         b_frames,
         pyramid,
+        parallel_lookahead,
         mb_tree,
         rdo,
         angular,
@@ -747,6 +762,7 @@ fn main() -> Result<()> {
         live_budget: None,
         b_frames: 0,
         pyramid: false,
+        parallel_lookahead: false,
         mb_tree: false,
         rdo: false,
         angular: false,

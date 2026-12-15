@@ -187,18 +187,23 @@ impl Field {
 }
 
 #[derive(Default)]
-pub(super) struct Tree {
+pub(super) struct Admission {
     previous: Image,
     history: [Image; 3],
     available: usize,
     current: Image,
     pub(super) spare: Field,
+}
+
+#[derive(Default)]
+pub(super) struct Tree {
+    pub(super) input: Admission,
     incoming: Vec<u32>,
     outgoing: Vec<u32>,
     pub(super) scheduled: Scheduled,
 }
 
-impl Tree {
+impl Admission {
     pub(super) fn analyze(
         &mut self,
         frame: &Frame<Yuv420p>,
@@ -256,7 +261,8 @@ impl Tree {
         std::mem::swap(&mut self.previous, &mut self.current);
         field
     }
-
+}
+impl Tree {
     pub(super) fn plan(
         &mut self,
         queue: &mut VecDeque<Entry>,
@@ -277,8 +283,8 @@ impl Tree {
         if count == 0 {
             return;
         }
-        let cols = self.previous.stride / 4;
-        let n = self.previous.data.len() / 16;
+        let cols = self.input.previous.stride / 4;
+        let n = self.input.previous.data.len() / 16;
         self.incoming.resize(n, 0);
         self.outgoing.resize(n, 0);
         self.incoming.fill(0);
@@ -545,7 +551,7 @@ mod tests {
         let mut push = |value: u8, boundary| {
             let mut f = pool.try_acquire().unwrap();
             f.plane_mut(0).unwrap().0.fill(value);
-            tree.analyze(&f.freeze(), boundary, 3).costs
+            tree.input.analyze(&f.freeze(), boundary, 3).costs
         };
         assert_eq!(push(0, true), [0; 4]);
         for value in 1..4 {

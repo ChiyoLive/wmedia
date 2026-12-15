@@ -97,6 +97,7 @@ pub(super) struct Lookahead {
     pending: Option<(crate::dpb::Group, usize)>,
     max_b: usize,
     tree: Option<tree::Tree>,
+    deferred: Option<(bool, usize)>,
 }
 
 impl Lookahead {
@@ -127,6 +128,7 @@ impl Lookahead {
         pts: Option<i64>,
         dts: Option<i64>,
         plan: bool,
+        overlap: bool,
     ) {
         self.earlier_pts = self.last_pts;
         self.last_pts = pts;
@@ -141,7 +143,23 @@ impl Lookahead {
                         .queue
                         .back()
                         .is_none_or(|last| last.preview.cut(&preview));
-                tree.analyze(&frame, boundary, if plan { self.max_b } else { 0 })
+                let max_b = if plan { self.max_b } else { 0 };
+                // The newest input is outside the 12-entry group DP in
+                // Recording. Live never uses group DP. Only defer work when
+                // every possible current anchor already has its AQ map.
+                let ready = self.queue.len() == self.mode.lookahead()
+                    && (self.pending.is_some()
+                        || self
+                            .queue
+                            .iter()
+                            .take(self.max_b + 1)
+                            .all(|e| e.analysis.offsets().is_some()));
+                if overlap && ready {
+                    self.deferred = Some((boundary, max_b));
+                    tree::Field::default()
+                } else {
+                    tree.input.analyze(&frame, boundary, max_b)
+                }
             });
         self.queue.push_back(Entry {
             preview,
@@ -155,6 +173,7 @@ impl Lookahead {
 
     pub fn clear(&mut self) {
         self.queue.clear();
+        self.deferred = None;
         self.previous = None;
         self.moving_gop = false;
         self.earlier_pts = None;
@@ -164,6 +183,35 @@ impl Lookahead {
     }
 
     pub fn receive(&mut self, encoder: &mut H264Encoder) -> Result<Output<Packet<Video>>, Error> {
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        if let Some((boundary, max_b)) = self.deferred.take() {
+            let frame = self.queue.back().expect("full queue").frame.clone();
+            let tree = self.tree.as_mut().expect("temporal AQ");
+            // The caller may replace the pool between send and receive.
+            let Some(pool) = encoder.executor.pool.clone() else {
+                self.queue.back_mut().unwrap().analysis =
+                    tree.input.analyze(&frame, boundary, max_b);
+                return self.emit(encoder);
+            };
+            let mut input = std::mem::take(&mut tree.input);
+            let (result, field) = pool.install(|| {
+                rayon_core::join(
+                    || self.emit(encoder),
+                    || input.analyze(&frame, boundary, max_b),
+                )
+            });
+            // Only an entry near the front could have been consumed, even
+            // on drain. Publish analysis once, including after a VBV error.
+            self.queue.back_mut().unwrap().analysis = field;
+            let tree = self.tree.as_mut().unwrap();
+            input.spare = std::mem::take(&mut tree.input.spare);
+            tree.input = input;
+            return result;
+        }
+        self.emit(encoder)
+    }
+
+    fn emit(&mut self, encoder: &mut H264Encoder) -> Result<Output<Packet<Video>>, Error> {
         if !encoder.finished && !self.full() {
             return Ok(Output::NeedInput);
         }
@@ -217,7 +265,7 @@ impl Lookahead {
             if let Some(entry) = self.queue.remove(index)
                 && let Some(tree) = &mut self.tree
             {
-                tree.spare = entry.analysis;
+                tree.input.spare = entry.analysis;
             }
             self.pending = (remaining > 1).then_some((group, remaining - 1));
             return Ok(Output::Ready(packet));
@@ -372,7 +420,7 @@ impl Lookahead {
             }
             let anchor = self.queue.remove(count).expect("future anchor");
             if let Some(tree) = &mut self.tree {
-                tree.spare = anchor.analysis;
+                tree.input.spare = anchor.analysis;
             }
             self.previous = Some(anchor.preview);
             self.pending = Some((group, count));
@@ -438,7 +486,7 @@ impl Lookahead {
         }
         let emitted = self.queue.pop_front().expect("queued input");
         if let Some(tree) = &mut self.tree {
-            tree.spare = emitted.analysis;
+            tree.input.spare = emitted.analysis;
         }
         if idr {
             self.moving_gop = moving;
@@ -479,6 +527,7 @@ impl H264Encoder {
                 pending: None,
                 max_b: 1,
                 tree: None,
+                deferred: None,
                 last_pts: None,
                 earlier_pts: None,
             })

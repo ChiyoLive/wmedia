@@ -67,6 +67,7 @@ pub struct H264Encoder {
     p_references: PReferences,
     reordered: bool,
     pyramid: bool,
+    parallel_lookahead: bool,
     interval: u32,
     position: u32,
     next_reference: u8,
@@ -228,6 +229,7 @@ impl H264Encoder {
             p_references: PReferences::Auto,
             reordered: false,
             pyramid: false,
+            parallel_lookahead: false,
             interval: keyframe_interval,
             position: 0,
             next_reference: 1,
@@ -246,6 +248,19 @@ impl H264Encoder {
     #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
     pub fn set_slice_pool(&mut self, pool: Option<Arc<rayon_core::ThreadPool>>) {
         self.executor.pool = pool;
+    }
+
+    /// Allow independent temporal AQ analysis of the newest input to
+    /// overlap coding of a picture whose dependencies were planned earlier.
+    /// Uses only the caller's slice pool. No work survives receive. Select
+    /// before input or after reset. Disabled by default.
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    pub fn set_parallel_lookahead(&mut self, enabled: bool) -> Result<(), Error> {
+        if self.finished || self.last_qp.is_some() || self.in_flight() != 0 {
+            return Err(Error::Range);
+        }
+        self.parallel_lookahead = enabled;
+        Ok(())
     }
 
     /// Start a fresh GOP on the next accepted input. Rejected sends preserve the request.
@@ -533,7 +548,22 @@ impl Encoder for H264Encoder {
             };
             let plan =
                 self.reordered && self.rate.is_crf() && self.rdo == Some(EncodingMode::Recording);
-            queue.push(frame, std::mem::take(&mut self.force), pts, dts, plan);
+            let overlap = self.parallel_lookahead && self.feedback.target.is_none();
+            #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+            let overlap = overlap
+                && self
+                    .executor
+                    .pool
+                    .as_ref()
+                    .is_some_and(|pool| pool.current_num_threads() > 1);
+            queue.push(
+                frame,
+                std::mem::take(&mut self.force),
+                pts,
+                dts,
+                plan,
+                overlap,
+            );
             return Ok(());
         }
         let kind = if self.force || self.position == 0 {
