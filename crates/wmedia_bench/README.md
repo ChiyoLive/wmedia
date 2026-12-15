@@ -67,7 +67,7 @@ ffmpeg -v error -xerror -err_detect explode -i target/soak/stream.264 -fps_mode 
 
 ## Frame comparisons
 
-For each wmedia run, `latency_<qp>.csv` records the frame index, encode time in nanoseconds, packet size in bytes, PTS, DTS and IDR flag. The harness checks timestamps and random access against the configured GOP. For implementation changes, compare all fields except elapsed time along with the elementary stream and the reconstructed frames. See [P2.3 profiling and DSP dispatch](results/p23_review.md) for commands and measurements.
+For each wmedia run, `latency_<qp>.csv` records the frame index, encode time in nanoseconds, packet size in bytes, PTS, DTS and IDR flag. The harness checks timestamps and random access against the configured GOP. For implementation changes, compare all fields except elapsed time along with the elementary stream and the reconstructed frames. See [P2.3 profiling and DSP dispatch](results/p23_review.md) for comparison commands and [P2.4.1 NEON](results/p241_review.md) for paired scalar and vector measurements.
 
 ## Coding tool probes
 

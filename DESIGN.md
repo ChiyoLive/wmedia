@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh.md)
 
-> Status: design draft v1, P2.3 complete, P2.4 SIMD next
+> Status: design draft v1, P2.4.1 NEON complete, P2.4.2 AVX2 next
 > License: Apache-2.0
 > Naming convention: crate, module and file names always use underscores `_`, never hyphens `-`.
 
@@ -71,7 +71,7 @@ Rules:
 
 The Rust 2024 Cargo workspace exposes `wmedia_core` by default through the `wmedia` facade. Enable other modules by feature, for example `format` or `h264_enc`. Default software implementations stay pure Rust. Platform APIs and native third-party libraries require separate opt-ins. No path links or bundles FFmpeg or x264.
 
-Core contracts, CPU pools, time conversion, scalar H.264 encoding, [muxing](crates/wmedia_format/README.md) and the [benchmark harness](crates/wmedia_bench/README.md) are implemented. The P0 intra-only constructor remains available. P1 live encoding uses Constrained Baseline, one CAVLC slice, one short-term reference, 16×16 full-pel search, P_Skip and in-loop deblocking. Rate control includes fixed QP, an initial spatial-activity CRF heuristic and CBR/VBV refilled at the nominal frame interval. Retry over-budget pictures at higher QP and return the input if they still cannot fit. No HRD signalling or wall-clock rate guarantee is provided.
+Core contracts, CPU pools, time conversion, H.264 encoding with scalar and NEON kernels, [muxing](crates/wmedia_format/README.md) and the [benchmark harness](crates/wmedia_bench/README.md) are implemented. The P0 intra-only constructor remains available. P1 live encoding uses Constrained Baseline, one CAVLC slice, one short-term reference, 16×16 full-pel search, P_Skip and in-loop deblocking. Rate control includes fixed QP, an initial spatial-activity CRF heuristic and CBR/VBV refilled at the nominal frame interval. Retry over-budget pictures at higher QP and return the input if they still cannot fit. No HRD signalling or wall-clock rate guarantee is provided.
 
 P2.2 exposes `CodingTools` through `H264Encoder::with_tools`. The original `live` constructor keeps the integer-motion CAVLC control. Selecting CABAC sets up a Main profile stream before publishing the descriptor. Subpixel search, mode decisions and variance AQ are independently selectable. The [single-threaded scalar measurements](crates/wmedia_bench/results/p22_review.md) track bitrate, quality and compute cost. High profile, 8×8 transforms and real-time acceptance remain open.
 
@@ -180,7 +180,9 @@ The first release uses `VeryFast` with `ZeroLatency` as its acceptance baseline.
 
 ### 5.1 DSP kernels and runtime dispatch (`wmedia_dsp`)
 
-In the [P2.3 profiles](crates/wmedia_bench/results/p23_review.md), interpolation and sample reads accounted for 62–80% of encoder samples with all coding tools enabled. Each encoder session calls `wmedia_dsp::h264::DspFns::detect()` once. It currently returns `DspFns::scalar()`. P2.4 will prioritize fractional SAD and luma interpolation and measure end-to-end gains before enabling each architecture's implementations.
+In the [P2.3 profiles](crates/wmedia_bench/results/p23_review.md), interpolation and sample reads accounted for 62–80% of encoder samples with all coding tools enabled. Each encoder session calls `wmedia_dsp::h264::DspFns::detect()` once. Little-endian AArch64 selects the accelerated table when NEON is available. Other platforms use `DspFns::scalar()`, which remains independently accessible for bit-exact verification.
+
+The [first NEON kernels](crates/wmedia_bench/results/p241_review.md) handle 4×4 luma prediction and full or staggered SAD at width 16. Blocks need two samples above and to the left and three below and to the right. If any margin is missing, scalar code handles the block without requiring external padding. Diagonal interpolation preserves signed 16-bit first-pass values, widens the second pass to 32 bits and rounds and clips only at the end.
 
 - `Plane8` borrows a `wmedia_core::Plane` and validates dimensions, stride and the final row. Search scores only visible source pixels. Prediction uses the entire coded reference. The integer footprint must fit and outlying filter taps replicate edge pixels.
 - `luma_4x4` and `chroma_4x4` take absolute positions in quarter and eighth samples respectively. Dispatch once per fractional prediction block. Integer copies can be inlined.
@@ -478,7 +480,10 @@ The P1 review covers correctness, architecture and known risks. Keep P1 as a bas
 | P2.2.3 | Mode decisions | Use rate-weighted SATD for 16×16, 16×8, 8×16 and 8×8 inter partitions versus Intra4×4. Estimate the cost of coding weak residuals |
 | P2.2.4 | Variance AQ | Adjust macroblock QP using visible luma variance. Verify delta signalling, deblocking and VBV retries. Track [real input rate, quality and cost](crates/wmedia_bench/results/p22_review.md) |
 | P2.3 | Profile, rank hotspots and design DSP dispatch | [Profiles, microbenchmarks and byte comparisons](crates/wmedia_bench/results/p23_review.md) for candidate SAD and block prediction |
-| P2.4 | NEON, AVX2 and simd128 | Require bit equality with scalar kernels. Verify dispatch, fallback and end-to-end benefit |
+| P2.4.1 | AArch64 NEON | Verify [fractional SAD and luma prediction](crates/wmedia_bench/results/p241_review.md), bit equality, scalar fallback and end-to-end performance |
+| P2.4.2 | x86_64 AVX2 | Verify feature detection, bit equality and encoding gains for the same kernels |
+| P2.4.3 | wasm32 simd128 | Retain a portable build and compare both artifacts for output equality and speed |
+| P2.4.4 | Cross-platform review | Recheck scalar fallback, instruction set selection, encoded bytes and real footage performance |
 | P2.5 | Slice and frame parallelism, tuning and formal comparison with x264 | Match speed under §4.1. Also measure low latency, shared pools, scene cuts and forced IDR spikes during bitrate drops |
 
 Verify the two classes of changes separately so that algorithm changes cannot mask implementation errors.

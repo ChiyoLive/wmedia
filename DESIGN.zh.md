@@ -2,7 +2,7 @@
 
 [English](DESIGN.md) | 简体中文
 
-> 状态：设计草案 v1，P2.3 已完成，下一步为 P2.4 SIMD
+> 状态：设计草案 v1，P2.4.1 NEON 已完成，下一步为 P2.4.2 AVX2
 > 许可证：Apache-2.0
 > 命名约定：crate、模块、文件名一律使用下划线 `_`，不使用连字符 `-`。
 
@@ -71,7 +71,7 @@ wmedia 以 **Apache-2.0** 发布，因此：
 
 Cargo workspace 采用 Rust 2024。门面 `wmedia` 默认仅导出 `wmedia_core`，通过同名模块 feature 启用其他组件，例如 `format`、`h264_enc`。默认软件实现保持纯 Rust，平台 API 和第三方原生库分别显式启用。任何路径都不链接或捆绑 FFmpeg、x264。
 
-当前已实现核心契约、CPU 帧池、时间换算、标量 H.264 编码、[封装](crates/wmedia_format/README.md)与[性能测试台](crates/wmedia_bench/README.md)。保留 P0 全帧内构造函数。P1 直播路径采用 Constrained Baseline、单 slice、CAVLC、一个短期参考帧、16×16 整像素运动搜索、P_Skip 与环路去块。支持固定 QP、按画面细节调整的初版 CRF 和按标称帧间隔补充预算的 CBR/VBV。预算不足时提高 QP 重试，仍无法容纳时退回输入。没有 HRD 信令或基于实际采集间隔的码率保证。
+当前已实现核心契约、CPU 帧池、时间换算、支持标量和 NEON 内核的 H.264 编码、[封装](crates/wmedia_format/README.md)与[性能测试台](crates/wmedia_bench/README.md)。保留 P0 全帧内构造函数。P1 直播路径采用 Constrained Baseline、单 slice、CAVLC、一个短期参考帧、16×16 整像素运动搜索、P_Skip 与环路去块。支持固定 QP、按画面细节调整的初版 CRF 和按标称帧间隔补充预算的 CBR/VBV。预算不足时提高 QP 重试，仍无法容纳时退回输入。没有 HRD 信令或基于实际采集间隔的码率保证。
 
 P2.2 通过 `H264Encoder::with_tools` 显式配置 `CodingTools`。原有 `live` 构造函数保留 CAVLC 和整像素基线。CABAC 对应 Main Profile，初始化参数在创建流描述时确定。亚像素搜索、模式决策和方差 AQ 可以独立启用。单线程标量路径的[实测结果](crates/wmedia_bench/results/p22_review.md)用于评估码率、画质与计算量。High Profile、8×8 变换和完整实时性能验收仍待完成。
 
@@ -180,7 +180,9 @@ pub enum Tune { None, ZeroLatency, Film, Animation, Screen }
 
 ### 5.1 DSP kernel 与运行时分发（`wmedia_dsp`）
 
-P2.3 在[三类素材的采样](crates/wmedia_bench/results/p23_review.md)中发现，插值和像素读取占开启全部工具时编码采样的 62–80%。编码会话初始化时调用一次 `wmedia_dsp::h264::DspFns::detect()`，当前返回 `DspFns::scalar()`。P2.4 将先验证分数像素 SAD 和亮度插值，再根据端到端收益决定是否启用各架构的实现。
+P2.3 在[三类素材的采样](crates/wmedia_bench/results/p23_review.md)中发现，插值和像素读取占开启全部工具时编码采样的 62–80%。编码会话初始化时调用一次 `wmedia_dsp::h264::DspFns::detect()`。小端 AArch64 在支持 NEON 时选用加速实现，其余平台使用 `DspFns::scalar()`。标量表可单独调用，供逐位验证。
+
+[首批 NEON 内核](crates/wmedia_bench/results/p241_review.md)处理 4×4 亮度预测和宽度为 16 的全采样、交错采样 SAD。亮度块左上各需 2 个像素、右下各需 3 个像素的滤波余量。余量不足时回退到标量实现，外部平面无须额外填充。对角插值保留第一遍的有符号 16 位结果，第二遍乘加扩展到 32 位，最后才舍入和裁剪。
 
 - `Plane8` 借用 `wmedia_core::Plane`，校验宽高、步长和末行长度。当前块只计可见区域，运动补偿使用完整编码参考图像。整数部分必须落在平面内，越界滤波抽头复制边缘像素。
 - `luma_4x4` 和 `chroma_4x4` 分别采用四分之一、八分之一采样间距的绝对坐标。每个分数像素预测块分发一次。整像素复制保留内联路径。
@@ -478,7 +480,10 @@ P1 轻量审查确认正确性、架构边界与已知风险。保留 P1 作为�
 | P2.2.3 | 模式决策 | 按 SATD 和估算码率选择 16×16、16×8、8×16、8×8 帧间分区或 Intra4×4，比较弱残差的编码代价 |
 | P2.2.4 | 方差 AQ | 按可见亮度方差调整宏块 QP，验证差值信令、去块和 VBV 重试。跟踪[真实素材上的码率、质量与耗时](crates/wmedia_bench/results/p22_review.md) |
 | P2.3 | 性能分析、热点排序、DSP 分发设计 | [三类素材采样、内核基准和逐字节复测](crates/wmedia_bench/results/p23_review.md)，确定分数像素 SAD 与预测块的分发边界 |
-| P2.4 | NEON、AVX2、simd128 | 内核与标量参考逐位一致，验证平台分发、回退和端到端收益 |
+| P2.4.1 | AArch64 NEON | [分数像素 SAD 和亮度预测](crates/wmedia_bench/results/p241_review.md)，验证逐位一致、标量回退与端到端收益 |
+| P2.4.2 | x86_64 AVX2 | 对相同内核验证特性检测、逐位一致和实际编码收益 |
+| P2.4.3 | wasm32 simd128 | 保留可移植构建，对比两种构建的输出与执行时间 |
+| P2.4.4 | 跨架构复审 | 复核标量回退、指令集选择、码流和真实素材性能 |
 | P2.5 | slice 与帧级并行、性能调优、正式对标 x264 | 按 §4.1 同速比较，另测低延迟、共享线程池、场景切换与降码率时的强制 IDR 峰值 |
 
 两类优化分开验证，避免算法变化掩盖实现错误。

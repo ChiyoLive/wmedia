@@ -82,3 +82,7 @@ See the [cumulative tool comparison](p22_review.md) for fixed-QP probes, full-to
 ## P2.3 profiling and DSP dispatch
 
 See [stack samples, byte comparisons and scalar kernel timings](p23_review.md) for the motion kernel boundaries and SIMD priorities.
+
+## P2.4.1 AArch64 NEON
+
+See [NEON versus scalar](p241_review.md) for paired real footage measurements, frame budgets, motion kernel timings and the continuous bitrate test.
