@@ -25,6 +25,7 @@ struct Run {
     tools: CodingTools,
     track: EncodingMode,
     tuning: wmedia_h264_enc::Tuning,
+    live_budget: Option<std::time::Duration>,
     b_frames: u8,
     mb_tree: bool,
     rdo: bool,
@@ -152,6 +153,9 @@ impl Run {
             encoder.set_max_b_frames(self.b_frames)?;
         }
         encoder.set_tuning(self.tuning)?;
+        if self.live_budget.is_some() {
+            encoder.set_live_search_budget(self.live_budget)?;
+        }
         let depth = self.track.lookahead();
         let mut submitted = std::collections::VecDeque::with_capacity(depth + 1);
         let mut pool = FramePool::new(self.size, depth + 1).ok_or("cannot allocate input")?;
@@ -179,6 +183,7 @@ impl Run {
         let mut elapsed = std::time::Duration::ZERO;
         let mut t = 0;
         let mut last_idr = 0;
+        let mut reduced_search = 0u32;
         for n in 0..u64::from(self.frames) + depth.min(self.frames as usize) as u64 {
             let sending = n < u64::from(self.frames);
             let start;
@@ -207,6 +212,9 @@ impl Run {
                 }
             }
             let pending = encoder.in_flight();
+            let reduced = self.live_budget.is_some()
+                && encoder.effective_motion_tuning().diamond_iterations
+                    < self.tuning.motion.diamond_iterations;
             let output = encoder.receive()?;
             let duration = start.elapsed();
             elapsed += duration;
@@ -216,6 +224,7 @@ impl Run {
                 }
                 return Err("unexpected output or drain state".into());
             };
+            reduced_search += u32::from(reduced);
             let pts = packet.timing.pts.ok_or("missing PTS")?;
             let index = submitted
                 .iter()
@@ -267,6 +276,12 @@ impl Run {
         encoder.finish()?;
         if t != self.frames || !submitted.is_empty() || !matches!(encoder.receive()?, Output::End) {
             return Err("encoder did not drain".into());
+        }
+        if let Some(target) = self.live_budget {
+            eprintln!(
+                "live_budget_us={} reduced_search_pictures={reduced_search}",
+                target.as_micros()
+            );
         }
         if let Some(mut recon) = recon {
             recon.flush()?;
@@ -559,8 +574,18 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         tuning.qp.b_after_even = *even;
         tuning.qp.outer_b_delta = *outer;
     }
+    let live_budget = env::var_os("WMEDIA_BENCH_LIVE_BUDGET_US")
+        .map(|v| -> Result<_> {
+            let micros = v.to_str().ok_or("invalid search budget")?.parse()?;
+            Ok(std::time::Duration::from_micros(micros))
+        })
+        .transpose()?;
+    if tuning != Default::default() || live_budget.is_some() {
+        eprintln!("track tuning={tuning:?} live_budget={live_budget:?}");
+    }
     let run = Run {
         tuning,
+        live_budget,
         dir: PathBuf::from("."),
         size: Video {
             width: (height * 16 / 9).try_into()?,
@@ -681,6 +706,7 @@ fn main() -> Result<()> {
         tools,
         track: EncodingMode::ZeroLatency,
         tuning: Default::default(),
+        live_budget: None,
         b_frames: 0,
         mb_tree: false,
         rdo: false,

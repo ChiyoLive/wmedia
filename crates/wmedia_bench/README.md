@@ -6,6 +6,18 @@ The [P2.7 review](results/tree_review.md) covers `--tools aq-tree` and the spati
 
 The [RDO and prediction review](results/rdo_review.md) compares the buffered tools. The [P-picture follow-up](results/anchor_rdo_review.md) covers QP stability, partition transforms and reference structure. The [two-reference review](results/dual_review.md) covers P reference selection, group planning, anchor allocation and Live skip checks. Append `-b`, `-b2` or `-b3` for an optional B group limit, then optionally `-rdo` and `-angles` in that order. For example, `--tools aq-tree-b-rdo-angles` combines both AQ stages, up to one B picture, RDO and directional intra search.
 
+The [policy review](results/policy_review.md) includes the Live game policy, B offsets, search limits and scheduled B dependencies. The following overrides apply only to the benchmark's `--track` command. Use command-local variables so that a later baseline run starts with defaults. The driver logs overrides to stderr.
+
+| Variable | Value |
+|---|---|
+| `WMEDIA_BENCH_B_QP` | Offsets after odd and even anchors, then the extra outer offset in a three-B group, e.g. `6,6,4` |
+| `WMEDIA_BENCH_B_DEPENDENCY` | Future anchor protection in sixteenths of a QP step, requires temporal AQ and B pictures |
+| `WMEDIA_BENCH_ZERO_PENALTY` | Signed zero displacement penalty in estimated bits, `3` selects the current game weighting |
+| `WMEDIA_BENCH_SEARCH` | Diamond iterations, early exit divisor and partition threshold, default `4,5,180` |
+| `WMEDIA_BENCH_LIVE_BUDGET_US` | Positive Live receive budget in microseconds, off by default |
+
+Timed feedback is diagnostic only. `reduced_search_pictures` counts outputs under a smaller search cap, including pictures that might never need a diamond search. Timing can change the bitstream. Keep these runs separate from fixed-policy hash checks.
+
 Private codec comparison harness. Requires external `x264` and `ffmpeg` executables on PATH. VMAF is optional and detected from FFmpeg's filter list. No reference codec is linked into the Rust libraries.
 
 ## Run
