@@ -101,18 +101,39 @@ impl H264Encoder {
         mode: RateControl,
         tools: CodingTools,
     ) -> Result<Self, Error> {
+        Self::with_slices(
+            size,
+            interval,
+            time_base,
+            keyframe_interval,
+            mode,
+            tools,
+            std::num::NonZeroU8::MIN,
+        )
+    }
+
+    /// Constrained Baseline (CAVLC) or Main (CABAC) with independent row
+    /// slices. The worker and geometry limits are the same as for [Self::high].
+    pub fn with_slices(
+        size: Video,
+        interval: TimeBase,
+        time_base: TimeBase,
+        keyframe_interval: u32,
+        mode: RateControl,
+        tools: CodingTools,
+        slices: std::num::NonZeroU8,
+    ) -> Result<Self, Error> {
         let sets = match tools.entropy {
             Entropy::Cavlc => ParameterSets::baseline(size, interval)?,
             Entropy::Cabac => ParameterSets::main(size, interval)?,
         };
         Self::open(
-            size,
             interval,
             keyframe_interval,
             mode,
             tools,
             StreamDesc::for_codec::<H264>(&sets, time_base),
-            None,
+            slices::Band::split(size, slices, false)?,
         )
     }
 
@@ -134,24 +155,22 @@ impl H264Encoder {
         }
         let sets = ParameterSets::high(size, interval)?;
         Self::open(
-            size,
             interval,
             keyframe_interval,
             mode,
             tools,
             StreamDesc::for_codec::<H264>(&sets, time_base),
-            Some(slices),
+            slices::Band::split(size, slices, true)?,
         )
     }
 
     fn open(
-        size: Video,
         interval: TimeBase,
         keyframe_interval: u32,
         mode: RateControl,
         tools: CodingTools,
         stream: Arc<StreamDesc<Video>>,
-        high: Option<std::num::NonZeroU8>,
+        bands: Vec<slices::Band>,
     ) -> Result<Self, Error> {
         if keyframe_interval == 0 {
             return Err(Error::Range);
@@ -160,7 +179,7 @@ impl H264Encoder {
             tools,
             rate: rate::Controller::new(mode, interval)?,
             stream,
-            bands: slices::Band::split(size, high)?,
+            bands,
             executor: slices::Executor::default(),
             joined: OnceLock::new(),
             filter: true,

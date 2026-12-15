@@ -140,7 +140,28 @@ fn sliced_high_roundtrip() {
             &[0, 24, 35, 51],
             true,
             tools,
-            std::num::NonZeroU8::new(slices),
+            std::num::NonZeroU8::new(slices).map(|count| (count, true)),
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn sliced_baseline_and_main_roundtrip() {
+    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+        let tools = CodingTools {
+            entropy,
+            subpixel: true,
+            mode_decision: true,
+            variance_aq: true,
+        };
+        verify_slices(
+            82,
+            130,
+            &[0, 24, 35, 51],
+            true,
+            tools,
+            Some((4.try_into().unwrap(), false)),
         );
     }
 }
@@ -151,7 +172,7 @@ fn verify_slices(
     qps: &[u8],
     live: bool,
     tools: CodingTools,
-    slices: Option<std::num::NonZeroU8>,
+    slices: Option<(std::num::NonZeroU8, bool)>,
 ) {
     let size = size(w as u32, h as u32);
     let base = TimeBase::new(1001, 30000).unwrap();
@@ -161,8 +182,13 @@ fn verify_slices(
     let mut rng = 123456789u32;
     let frames = if live { 38 } else { 6 };
     for &qp in qps {
-        let mut enc = if let Some(count) = slices {
-            IntraEncoder::high(
+        let mut enc = if let Some((count, high)) = slices {
+            let open = if high {
+                IntraEncoder::high
+            } else {
+                IntraEncoder::with_slices
+            };
+            open(
                 size,
                 base,
                 base,
