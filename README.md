@@ -127,7 +127,7 @@ To keep its licensing clean, wmedia follows a **clean-room** policy:
 
 ## Contributing
 
-Issues and pull requests are welcome. Since the project is at an early stage, please open an issue to discuss larger changes first.
+Issues and pull requests are welcome. Please discuss larger changes in an issue first. Follow the [contribution guide](CONTRIBUTING.md) to work on a branch in your fork, run CI and open a pull request against `main`.
 
 ### AI usage and human in the loop
 
