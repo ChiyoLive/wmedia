@@ -1,0 +1,145 @@
+//! Each band owns its entropy state, neighbours and two reference buffers.
+//! Only complete, budget-approved access units advance the reference pictures.
+use crate::{CodingTools, Entropy, Error, Picture, Trial};
+use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
+use wmedia_h264::{Slice, bits::BitWriter, independent_header, progressive_header};
+
+pub(super) struct Band {
+    top: usize,
+    size: Video,
+    first: u32,
+    current: Picture,
+    reference: Picture,
+    pub rbsp: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Job<'a> {
+    pub frame: &'a FrameRef<'a, Yuv420p>,
+    pub kind: Slice,
+    pub tools: CodingTools,
+    pub qp: u8,
+    pub limit: usize,
+    pub filter: bool,
+    pub prepare: bool,
+    pub split: bool,
+}
+
+impl Band {
+    pub fn split(size: Video, count: u8) -> Result<Vec<Self>, Error> {
+        let rows = size.height.get().div_ceil(16);
+        let n = u32::from(count);
+        if n == 0 || n > rows || n > 16 || (cfg!(target_arch = "wasm32") && n > 1) {
+            return Err(Error::Range);
+        }
+        let dsp = wmedia_dsp::h264::DspFns::detect();
+        (0..n)
+            .map(|i| {
+                let first_row = rows * i / n;
+                let bottom = (16 * (rows * (i + 1) / n)).min(size.height.get());
+                let band = Video {
+                    width: size.width,
+                    height: (bottom - 16 * first_row)
+                        .try_into()
+                        .map_err(|_| Error::Range)?,
+                };
+                let picture = || {
+                    let mut p = Picture::new(band, dsp);
+                    p.independent = n > 1;
+                    p
+                };
+                Ok(Self {
+                    top: first_row as usize * 16,
+                    size: band,
+                    first: first_row * size.width.get().div_ceil(16),
+                    current: picture(),
+                    reference: picture(),
+                    rbsp: Vec::with_capacity(size.width.get() as usize),
+                })
+            })
+            .collect()
+    }
+
+    fn encode(&mut self, job: Job<'_>) -> Result<Trial, Error> {
+        let [Some(y), Some(u), Some(v)] = [0, 1, 2].map(|i| job.frame.plane(i)) else {
+            return Err(Error::Range);
+        };
+        let planes = [
+            Plane {
+                data: &y.data[self.top * y.stride..],
+                stride: y.stride,
+            },
+            Plane {
+                data: &u.data[(self.top / 2) * u.stride..],
+                stride: u.stride,
+            },
+            Plane {
+                data: &v.data[(self.top / 2) * v.stride..],
+                stride: v.stride,
+            },
+        ];
+        let frame = FrameRef::new(self.size, &planes).ok_or(Error::Range)?;
+        let reference = matches!(job.kind, Slice::Predicted(_)).then_some(&self.reference);
+        if job.prepare {
+            if let Some(r) = reference {
+                self.current.prepare_motion(planes[0], r);
+            }
+            if job.tools.variance_aq {
+                self.current.prepare_aq(planes[0]);
+            }
+        }
+        let mut writer = BitWriter::with_buffer(std::mem::take(&mut self.rbsp));
+        let cabac = job.tools.entropy == Entropy::Cabac;
+        if job.split {
+            independent_header(&mut writer, job.kind, job.qp, cabac, self.first)?;
+        } else {
+            progressive_header(&mut writer, job.kind, job.qp, job.filter, cabac)?;
+        }
+        let trial =
+            self.current
+                .encode(&mut writer, &frame, reference, job.qp, job.limit, job.tools)?;
+        self.rbsp = writer.finish_rbsp();
+        if job.filter && matches!(trial, Trial::Complete { all_skip: false }) {
+            self.current.filter();
+        }
+        Ok(trial)
+    }
+
+    pub fn commit(&mut self) {
+        std::mem::swap(&mut self.current, &mut self.reference);
+    }
+
+    pub fn planes(&self) -> [Plane<'_>; 3] {
+        self.reference.planes()
+    }
+}
+
+pub(super) fn encode(bands: &mut [Band], job: Job<'_>) -> Result<Trial, Error> {
+    let (first, others) = bands.split_first_mut().ok_or(Error::Range)?;
+    if others.is_empty() {
+        return first.encode(job);
+    }
+    std::thread::scope(|scope| {
+        let mut workers = Vec::with_capacity(others.len());
+        for band in others {
+            workers.push(
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || band.encode(job))
+                    .map_err(|_| Error::Range)?,
+            );
+        }
+        let mut result = first.encode(job)?;
+        for worker in workers {
+            let next = worker.join().expect("slice worker panicked")?;
+            result = match (result, next) {
+                (Trial::Complete { all_skip: a }, Trial::Complete { all_skip: b }) => {
+                    Trial::Complete { all_skip: a && b }
+                }
+                (Trial::OverBudget { early }, _) | (_, Trial::OverBudget { early }) => {
+                    Trial::OverBudget { early }
+                }
+            };
+        }
+        Ok(result)
+    })
+}

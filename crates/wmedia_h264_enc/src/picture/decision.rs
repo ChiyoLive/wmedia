@@ -90,7 +90,8 @@ impl Picture {
             return Some(p);
         }
         let valid = |v: Mv| {
-            (0..=(reference.stride as i32 - 16) * 4).contains(&(x as i32 * 4 + v.0))
+            p.reference.valid_phase(y as i32 * 4 + v.1)
+                && (0..=(reference.stride as i32 - 16) * 4).contains(&(x as i32 * 4 + v.0))
                 && (0..=(reference.coded_height as i32 - 16) * 4).contains(&(y as i32 * 4 + v.1))
         };
         let mut add = |v| {

@@ -80,3 +80,11 @@ target/release/wmedia_bench --probe modes 30 target/modes30 352 288 30 300 forem
 target/release/wmedia_bench --inter --tools aq target/all-tools 352 288 30 300 foreman.yuv
 cargo run --release --locked -p wmedia_bench --example soak -- target/soak-aq foreman.yuv aq
 ```
+
+## High profile diagnostics
+
+Prefix `--inter --tools aq` or `--probe aq` with `--high N` for N row slices and an equal x264 thread budget. For sweeps, the optional `--preset superfast|veryfast|faster` immediately after the count selects the external reference. The default is veryfast. See the [Mac protocol](results/mac_protocol.md).
+
+```sh
+target/release/wmedia_bench --high 4 --inter --tools aq --qps 22,27,32,37 target/high 1920 1080 60 120 game1080.yuv
+```

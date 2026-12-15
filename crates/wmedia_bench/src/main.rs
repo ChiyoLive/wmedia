@@ -23,6 +23,8 @@ struct Run {
     vmaf: bool,
     inter: bool,
     tools: CodingTools,
+    high: Option<std::num::NonZeroU8>,
+    preset: String,
 }
 
 impl Run {
@@ -102,7 +104,17 @@ impl Run {
 
     fn encode(&self, qp: u8, path: &str) -> Result<f64> {
         let base = TimeBase::new(1, self.fps).ok_or("invalid rate")?;
-        let mut encoder = if self.inter {
+        let mut encoder = if let Some(count) = self.high {
+            H264Encoder::high(
+                self.size,
+                base,
+                base,
+                60,
+                RateControl::Cqp(qp),
+                self.tools,
+                count,
+            )?
+        } else if self.inter {
             H264Encoder::with_tools(self.size, base, base, 60, RateControl::Cqp(qp), self.tools)?
         } else {
             H264Encoder::new(self.size, base, base, qp)?
@@ -199,19 +211,25 @@ impl Run {
         let fps = if ours {
             self.encode(qp, &path)?
         } else {
+            let threads = self.high.map_or(1, |n| n.get()).to_string();
+            let preset = self.preset.clone();
             let log = self.command(
                 "x264",
                 &[
                     "--preset",
-                    "veryfast",
+                    &preset,
                     "--tune",
                     "zerolatency",
                     "--profile",
-                    "baseline",
+                    if self.high.is_some() {
+                        "high"
+                    } else {
+                        "baseline"
+                    },
                     "--keyint",
                     if self.inter { "60" } else { "1" },
                     "--threads",
-                    "1",
+                    &threads,
                     "--qp",
                     &qp.to_string(),
                     "--ipratio",
@@ -357,6 +375,30 @@ fn parse_qps(list: &str) -> Result<Vec<u8>> {
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1).peekable();
+    let high: Option<std::num::NonZeroU8> = if args.next_if(|s| s == "--high").is_some() {
+        Some(
+            args.next()
+                .ok_or("missing slice count")?
+                .to_str()
+                .ok_or("invalid slice count")?
+                .parse()?,
+        )
+    } else {
+        None
+    };
+    let preset = if high.is_some() && args.next_if(|s| s == "--preset").is_some() {
+        let p = args
+            .next()
+            .ok_or("missing preset")?
+            .into_string()
+            .map_err(|_| "invalid preset")?;
+        if !matches!(p.as_str(), "superfast" | "veryfast" | "faster") {
+            return Err("invalid preset".into());
+        }
+        p
+    } else {
+        "veryfast".into()
+    };
     let probe = args.next_if(|s| s == "--probe").is_some();
     let inter = probe || args.next_if(|s| s == "--inter").is_some();
     let tools = if probe || (inter && args.next_if(|s| s == "--tools").is_some()) {
@@ -366,6 +408,9 @@ fn main() -> Result<()> {
     } else {
         CodingTools::default()
     };
+    if high.is_some() && (!inter || tools.entropy != wmedia_h264_enc::Entropy::Cabac) {
+        return Err("High requires --inter --tools or --probe with a CABAC tool set".into());
+    }
     let qps = if probe {
         let qp = args.next().ok_or("missing probe QP")?;
         let qp = qp.to_str().ok_or("invalid QP")?.parse::<u8>()?;
@@ -382,7 +427,7 @@ fn main() -> Result<()> {
     let args = args.collect::<Vec<_>>();
     if !(5..=6).contains(&args.len()) {
         return Err(
-            "usage: wmedia_bench [--inter [--tools TOOLS] [--qps Q1,Q2,...] | --probe TOOLS QP] NEW_DIR WIDTH HEIGHT FPS FRAMES [INPUT.yuv]".into(),
+            "usage: wmedia_bench [--high N [--preset PRESET]] [--inter [--tools TOOLS] [--qps Q1,Q2,...] | --probe TOOLS QP] NEW_DIR WIDTH HEIGHT FPS FRAMES [INPUT.yuv]".into(),
         );
     }
     let num = |i: usize| -> Result<u32> { Ok(args[i].to_str().ok_or("invalid number")?.parse()?) };
@@ -409,8 +454,14 @@ fn main() -> Result<()> {
         vmaf: false,
         inter,
         tools,
+        high,
+        preset,
     };
-    writeln!(run.log, "{tools:?}")?;
+    writeln!(
+        run.log,
+        "{tools:?} high_slices={high:?} preset={}",
+        run.preset
+    )?;
     if !probe {
         run.command("x264", &["--version"])?;
     }

@@ -102,18 +102,20 @@ fn failed_reencode_keeps_last_reference_and_pending_request() {
 
 fn check_failure(tools: CodingTools) {
     let tb = TimeBase::new(1, 30).unwrap();
-    let mut enc = H264Encoder::with_tools(
-        size(),
-        tb,
-        tb,
-        4,
-        RateControl::Cbr {
-            bitrate: 48000,
-            vbv_buffer: 1600,
-        },
-        tools,
-    )
-    .unwrap();
+    let mode = RateControl::Cbr {
+        bitrate: 48000,
+        vbv_buffer: 1600,
+    };
+    let enc = H264Encoder::with_tools(size(), tb, tb, 4, mode, tools).unwrap();
+    reject_and_retry(enc);
+    if tools.entropy == Entropy::Cabac {
+        reject_and_retry(
+            H264Encoder::high(size(), tb, tb, 4, mode, tools, 2.try_into().unwrap()).unwrap(),
+        );
+    }
+}
+
+fn reject_and_retry(mut enc: H264Encoder) {
     let mut pool = FramePool::new(size(), 1).unwrap();
     let flat = pool.try_acquire().unwrap().freeze();
     enc.send(flat).unwrap();
@@ -296,5 +298,45 @@ fn main_profile_and_packet_conversion_survive_reset() {
                 assert_eq!(idr.get_or_insert_with(|| p.data.clone()), &p.data);
             }
         }
+    }
+}
+
+#[test]
+fn high_slice_addresses_and_limits() {
+    let tb = TimeBase::new(1, 60).unwrap();
+    let high = |n: u8, tools| {
+        H264Encoder::high(
+            size(),
+            tb,
+            tb,
+            60,
+            RateControl::Cqp(28),
+            tools,
+            n.try_into().unwrap(),
+        )
+    };
+    let tools = CodingTools {
+        entropy: Entropy::Cabac,
+        ..CodingTools::default()
+    };
+    assert!(high(4, tools).is_err());
+    assert!(high(1, CodingTools::default()).is_err());
+    let mut enc = high(3, tools).unwrap();
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    for idr in [true, false] {
+        enc.send(pool.try_acquire().unwrap().freeze()).unwrap();
+        let Output::Ready(p) = enc.receive().unwrap() else {
+            panic!()
+        };
+        let units = wmedia_h264::nal::split_annex_b(&p.data).unwrap();
+        let first = units
+            .iter()
+            .filter(|n| n[0] & 31 == if idr { 5 } else { 1 })
+            .map(|n| {
+                let raw = wmedia_h264::nal::unescape(&n[1..]).unwrap();
+                wmedia_h264::bits::BitReader::new(&raw).ue().unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(first, [0, 4, 8]);
     }
 }

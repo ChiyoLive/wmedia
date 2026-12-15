@@ -4,16 +4,17 @@
 mod picture;
 mod quant;
 mod rate;
+mod slices;
 pub use rate::RateControl;
 
 use picture::{Picture, Trial};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use wmedia_core::{
     Encoder, Frame, Output, Packet, PacketFlags, PacketTiming, Plane, Rounding, Session,
     StreamDesc, SubmitError, TimeBase, Video, Yuv420p,
 };
 pub use wmedia_h264::Error;
-use wmedia_h264::{H264, ParameterSets, Slice, bits::BitWriter, nal, progressive_header};
+use wmedia_h264::{H264, ParameterSets, Slice, nal};
 
 /// Backwards-compatible name for the P0 intra-only constructor.
 pub type IntraEncoder = H264Encoder;
@@ -45,9 +46,8 @@ pub struct CodingTools {
 pub struct H264Encoder {
     stream: Arc<StreamDesc<Video>>,
     tools: CodingTools,
-    picture: Picture,
-    slice_buffer: Vec<u8>,
-    reference: Picture,
+    bands: Vec<slices::Band>,
+    joined: OnceLock<[Vec<u8>; 3]>,
     rate: rate::Controller,
     filter: bool,
     interval: u32,
@@ -100,21 +100,66 @@ impl H264Encoder {
         mode: RateControl,
         tools: CodingTools,
     ) -> Result<Self, Error> {
-        if keyframe_interval == 0 {
-            return Err(Error::Range);
-        }
         let sets = match tools.entropy {
             Entropy::Cavlc => ParameterSets::baseline(size, interval)?,
             Entropy::Cabac => ParameterSets::main(size, interval)?,
         };
-        let dsp = wmedia_dsp::h264::DspFns::detect();
+        Self::open(
+            size,
+            interval,
+            keyframe_interval,
+            mode,
+            tools,
+            StreamDesc::for_codec::<H264>(&sets, time_base),
+            1,
+        )
+    }
+
+    /// High profile with CABAC, 4×4 transforms and one to sixteen row slices.
+    /// Each slice consumes one worker, including the caller. The slice count
+    /// cannot exceed the number of macroblock rows. Wasm supports one slice.
+    pub fn high(
+        size: Video,
+        interval: TimeBase,
+        time_base: TimeBase,
+        keyframe_interval: u32,
+        mode: RateControl,
+        tools: CodingTools,
+        slices: std::num::NonZeroU8,
+    ) -> Result<Self, Error> {
+        if tools.entropy != Entropy::Cabac {
+            return Err(Error::Range);
+        }
+        let sets = ParameterSets::high(size, interval)?;
+        Self::open(
+            size,
+            interval,
+            keyframe_interval,
+            mode,
+            tools,
+            StreamDesc::for_codec::<H264>(&sets, time_base),
+            slices.get(),
+        )
+    }
+
+    fn open(
+        size: Video,
+        interval: TimeBase,
+        keyframe_interval: u32,
+        mode: RateControl,
+        tools: CodingTools,
+        stream: Arc<StreamDesc<Video>>,
+        count: u8,
+    ) -> Result<Self, Error> {
+        if keyframe_interval == 0 {
+            return Err(Error::Range);
+        }
         Ok(Self {
             tools,
             rate: rate::Controller::new(mode, interval)?,
-            stream: StreamDesc::for_codec::<H264>(&sets, time_base),
-            picture: Picture::new(size, dsp),
-            slice_buffer: Vec::with_capacity(size.width.get() as usize),
-            reference: Picture::new(size, dsp),
+            stream,
+            bands: slices::Band::split(size, count)?,
+            joined: OnceLock::new(),
             filter: true,
             interval: keyframe_interval,
             position: 0,
@@ -144,7 +189,27 @@ impl H264Encoder {
     /// Visible rows of the last successfully encoded frame, with padded strides.
     /// Valid until the next accepted submission or reset.
     pub fn reconstruction(&self) -> Option<[Plane<'_>; 3]> {
-        self.last_qp.map(|_| self.reference.planes())
+        self.last_qp?;
+        let first = self.bands[0].planes();
+        if self.bands.len() == 1 {
+            return Some(first);
+        }
+        // Keep the production send path free of a full-frame gather. Only
+        // diagnostic callers requesting a contiguous reconstruction need it.
+        let data = self.joined.get_or_init(|| {
+            std::array::from_fn(|i| {
+                let height = self.stream.media.height.get() as usize >> usize::from(i != 0);
+                let mut out = Vec::with_capacity(first[i].stride * height);
+                for band in &self.bands {
+                    out.extend_from_slice(band.planes()[i].data);
+                }
+                out
+            })
+        });
+        Some(std::array::from_fn(|i| Plane {
+            data: &data[i],
+            stride: first[i].stride,
+        }))
     }
 
     /// Effective stream configuration including SPS and PPS.
@@ -168,15 +233,6 @@ impl H264Encoder {
             Slice::Predicted((self.position % 16) as u8)
         };
         let frame = input.view();
-        let reference = (!idr).then_some(&self.reference);
-        if let Some(r) = reference {
-            // These samples and the previous filtered picture are independent of QP.
-            self.picture
-                .prepare_motion(frame.plane(0).ok_or(Error::Range)?, r);
-        }
-        if self.tools.variance_aq {
-            self.picture.prepare_aq(frame.plane(0).ok_or(Error::Range)?);
-        }
         let mut qp = self.rate.start(&frame, idr);
         let mut data = Vec::new();
         let prefix: &[u8] = if idr {
@@ -184,34 +240,35 @@ impl H264Encoder {
         } else {
             &[]
         };
-        let overhead = prefix.len() + 5;
+        let overhead = prefix.len() + 5 * self.bands.len();
         let limit = self.rate.payload_limit(overhead);
+        let mut prepare = true;
         loop {
-            let mut slice = BitWriter::with_buffer(std::mem::take(&mut self.slice_buffer));
-            progressive_header(
-                &mut slice,
-                kind,
-                qp,
-                self.filter,
-                self.tools.entropy == Entropy::Cabac,
+            let split = self.bands.len() > 1;
+            let trial = slices::encode(
+                &mut self.bands,
+                slices::Job {
+                    frame: &frame,
+                    kind,
+                    tools: self.tools,
+                    qp,
+                    limit,
+                    filter: self.filter,
+                    prepare,
+                    split,
+                },
             )?;
-            let trial = self
-                .picture
-                .encode(&mut slice, &frame, reference, qp, limit, self.tools)?;
-            self.slice_buffer = slice.finish_rbsp();
+            prepare = false;
             if let Trial::Complete { all_skip } = trial {
-                // Reserve the known size once. Escapes and CBR filler can grow
-                // the packet further. Reuse its capacity if VBV forces a retry.
                 data.clear();
-                data.reserve_exact(overhead + self.slice_buffer.len());
+                data.reserve_exact(
+                    overhead + self.bands.iter().map(|band| band.rbsp.len()).sum::<usize>(),
+                );
                 data.extend_from_slice(prefix);
-                nal::append_annex_b(&mut data, if idr { 0x65 } else { 0x41 }, &self.slice_buffer)?;
+                for band in &self.bands {
+                    nal::append_annex_b(&mut data, if idr { 0x65 } else { 0x41 }, &band.rbsp)?;
+                }
                 if self.rate.accept(&mut data, qp, all_skip) {
-                    // A rejected trial never becomes a reference. In an all-skip
-                    // slice all inferred vectors and boundary strengths are zero.
-                    if self.filter && !all_skip {
-                        self.picture.filter();
-                    }
                     break;
                 }
             }
@@ -227,7 +284,10 @@ impl H264Encoder {
             };
             qp = (qp + step).min(51);
         }
-        std::mem::swap(&mut self.picture, &mut self.reference);
+        for band in &mut self.bands {
+            band.commit();
+        }
+        self.joined.take();
         self.last_qp = Some(qp);
         if idr {
             self.id = self.id.wrapping_add(1);

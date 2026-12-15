@@ -163,6 +163,12 @@ impl Component {
 }
 
 impl Picture {
+    // The decoder samples a full reference picture. An independent band
+    // cannot replicate an internal boundary for a vertical six-tap filter.
+    pub(super) fn valid_phase(&self, ry: i32) -> bool {
+        !self.independent || ry & 3 == 0 || (ry >= 8 && ry as usize / 4 + 19 <= self.y.coded_height)
+    }
+
     // H.264 §§8.4.1.1–3. Prediction for a whole 16×16 partition with one reference.
     fn predictors(&self, index: usize) -> (Mv, Mv) {
         let cols = self.y.stride / 16;
@@ -328,7 +334,7 @@ impl Picture {
             }
         }
         if subpixel && lowest > 0 {
-            best = r.refine(source, [x, y], best, predictor, lowest);
+            best = reference.refine(source, [x, y], best, predictor, lowest);
         }
         Prediction {
             reference,
@@ -341,7 +347,7 @@ impl Picture {
     }
 }
 
-impl Component {
+impl Picture {
     // Shortlist on a staggered sample grid, then verify the winner against
     // the full integer SAD. Restrict block origins to the coded picture.
     fn refine(
@@ -352,13 +358,14 @@ impl Component {
         predictor: Mv,
         limit: u32,
     ) -> Mv {
-        let coded = self.coded();
+        let coded = self.y.coded();
         let cost = |mv: Mv, sparse: bool, stop: u32| {
             let (rx, ry) = (4 * x as i32 + mv.0, 4 * y as i32 + mv.1);
             if rx < 0
                 || ry < 0
-                || rx as usize > 4 * (self.stride - 16)
-                || ry as usize > 4 * (self.coded_height - 16)
+                || !self.valid_phase(ry)
+                || rx as usize > 4 * (self.y.stride - 16)
+                || ry as usize > 4 * (self.y.coded_height - 16)
                 || mv.0.abs() > 4 * RANGE
                 || mv.1.abs() > 4 * RANGE
             {
@@ -374,6 +381,7 @@ impl Component {
                 return stop;
             }
             bias + self
+                .y
                 .dsp
                 .luma_sad(
                     source,
@@ -414,7 +422,8 @@ impl Component {
             integer
         }
     }
-
+}
+impl Component {
     // Motion compensation addresses the complete coded reference, including
     // reconstructed crop padding. Visible input and output views stay separate.
     #[inline]

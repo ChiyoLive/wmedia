@@ -121,6 +121,38 @@ fn aq_roundtrip() {
 }
 
 fn verify_tools(w: usize, h: usize, qps: &[u8], live: bool, tools: CodingTools) {
+    verify_slices(w, h, qps, live, tools, None)
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn sliced_high_roundtrip() {
+    let tools = CodingTools {
+        entropy: Entropy::Cabac,
+        subpixel: true,
+        mode_decision: true,
+        variance_aq: true,
+    };
+    for (w, h, slices) in [(18, 18, 2), (82, 130, 4), (98, 66, 1)] {
+        verify_slices(
+            w,
+            h,
+            &[0, 24, 35, 51],
+            true,
+            tools,
+            std::num::NonZeroU8::new(slices),
+        );
+    }
+}
+
+fn verify_slices(
+    w: usize,
+    h: usize,
+    qps: &[u8],
+    live: bool,
+    tools: CodingTools,
+    slices: Option<std::num::NonZeroU8>,
+) {
     let size = size(w as u32, h as u32);
     let base = TimeBase::new(1001, 30000).unwrap();
     let mut pool = FramePool::new(size, 1).unwrap();
@@ -129,7 +161,17 @@ fn verify_tools(w: usize, h: usize, qps: &[u8], live: bool, tools: CodingTools) 
     let mut rng = 123456789u32;
     let frames = if live { 38 } else { 6 };
     for &qp in qps {
-        let mut enc = if live {
+        let mut enc = if let Some(count) = slices {
+            IntraEncoder::high(
+                size,
+                base,
+                base,
+                35,
+                wmedia_h264_enc::RateControl::Cqp(qp),
+                tools,
+                count,
+            )
+        } else if live {
             IntraEncoder::with_tools(
                 size,
                 base,
