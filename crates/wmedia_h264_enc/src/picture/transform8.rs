@@ -306,8 +306,8 @@ fn residual_correlation_distinguishes_smooth_motion_from_fine_edges() {
         pred: [[128; 16]; 16],
         ..Default::default()
     };
-    for y in 0..16 {
-        trial.src[y] = std::array::from_fn(|x| (x * 5 + y * 3 + 40) as u8);
+    for (y, row) in trial.src.iter_mut().enumerate() {
+        *row = std::array::from_fn(|x| (x * 5 + y * 3 + 40) as u8);
     }
     assert!(correlated(&trial));
     let mut levels = [[0; 64]; 4];

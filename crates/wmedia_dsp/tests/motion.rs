@@ -153,6 +153,31 @@ fn extreme_filter_inputs() {
 
 proptest! {
     #[test]
+    fn macroblock_kernels_match_scalar(
+        data in prop::collection::vec(any::<u8>(), LEN),
+        pixels in prop::collection::vec(any::<u8>(), 256),
+        x in 0..32usize, y in 0..32usize,
+        mul in prop::array::uniform3(0..=i16::MAX), shift in 15..=23u32,
+    ) {
+        let plane = view(&data, STRIDE, SIDE, SIDE);
+        let src = std::array::from_fn(|j| std::array::from_fn(|i| pixels[j * 16 + i]));
+        let scalar = DspFns::scalar();
+        let detected = DspFns::detect();
+        let mut a = [[0; 16]; 16];
+        let mut b = [[255; 16]; 16];
+        scalar.luma_16x16(plane, [x, y], &mut a).unwrap();
+        detected.luma_16x16(plane, [x, y], &mut b).unwrap();
+        prop_assert_eq!(a, b);
+        prop_assert_eq!(scalar.satd_16x16(&src, &a), detected.satd_16x16(&src, &b));
+        let q = wmedia_dsp::h264::Quant4::new(mul, shift).unwrap();
+        let mut expected = [[i32::MIN; 16]; 16];
+        let mut actual = expected;
+        let mask = scalar.inter_levels(&src, &a, q, &mut expected);
+        prop_assert_eq!(detected.inter_levels(&src, &b, q, &mut actual), mask);
+        prop_assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn full_width_all_phases(
         data in prop::collection::vec(any::<u8>(), 441),
         src in prop::collection::vec(any::<u8>(), 256),

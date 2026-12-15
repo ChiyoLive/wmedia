@@ -225,7 +225,8 @@ fn with_border<T>(r: Window<'_>, height: usize, f: impl FnOnce(&[u8], usize) -> 
     let left = 2usize.saturating_sub(r.col);
     let first = r.col.saturating_sub(2);
     let end = (r.col + 19).min(p.width);
-    for (i, dst) in buf.chunks_exact_mut(21).take(height + 5).enumerate() {
+    let rows = &mut buf.as_chunks_mut::<21>().0[..height + 5];
+    for (i, dst) in rows.iter_mut().enumerate() {
         let y = (r.row + i).saturating_sub(2).min(p.height - 1);
         let row = &p.data[y * p.stride + first..y * p.stride + end];
         dst[..left].fill(row[0]);
