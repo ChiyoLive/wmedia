@@ -541,3 +541,58 @@ fn longer_b_groups_preserve_decode_slots_and_stop_before_controls() {
     assert_eq!(enc.in_flight(), 0);
     enc.set_max_b_frames(0).unwrap();
 }
+
+#[test]
+fn small_motion_only_triggers_extra_b_groups_in_recording_crf_with_rdo() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let next = |mode, rate, rdo, change| {
+        let mut enc = H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            30,
+            rate,
+            CodingTools {
+                entropy: Entropy::Cabac,
+                mode_decision: true,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        enc.set_encoding_mode(mode).unwrap();
+        enc.set_rdo(rdo).unwrap();
+        enc.set_b_frames(true).unwrap();
+        let mut pool = FramePool::new(size(), 3).unwrap();
+        for i in 0..3 {
+            enc.send(input(&mut pool, i, 40 + change * i as u8))
+                .unwrap();
+        }
+        enc.finish().unwrap();
+        let Output::Ready(first) = enc.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(first.timing.dts, Some(-1));
+        let Output::Ready(p) = enc.receive().unwrap() else {
+            panic!()
+        };
+        p.timing.pts.unwrap()
+    };
+    let crf = RateControl::Crf(27);
+    assert_eq!(next(EncodingMode::Recording, crf, true, 3), 2);
+    assert_eq!(next(EncodingMode::Recording, crf, true, 1), 1);
+    assert_eq!(next(EncodingMode::Recording, crf, false, 3), 1);
+    assert_eq!(next(EncodingMode::Live, crf, true, 3), 1);
+    assert_eq!(
+        next(
+            EncodingMode::Recording,
+            RateControl::Abr {
+                bitrate: 480000,
+                vbv_buffer: 480000
+            },
+            true,
+            3
+        ),
+        1
+    );
+}

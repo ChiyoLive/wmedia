@@ -207,6 +207,14 @@ impl Lookahead {
         } else {
             0
         };
+        // Low-amplitude motion still benefits from a future anchor in CRF
+        // recording. Keep the conservative pairing test for live VBV.
+        let motion_floor = if encoder.rdo == Some(EncodingMode::Recording) && encoder.rate.is_crf()
+        {
+            1
+        } else {
+            REUSE_DISTANCE
+        };
         // B prediction needs motion on both sides. A quiet or duplicated
         // neighbour is cheaper to represent by copying the adjacent anchor.
         // Never exchange pictures across an IDR, flash, cut or rate step.
@@ -219,10 +227,10 @@ impl Lookahead {
             && let Some(next) = future
             && !next.force
             && next.rate.is_none()
-            && head.preview.distance(&next.preview) > REUSE_DISTANCE
+            && head.preview.distance(&next.preview) > motion_floor
             && !head.preview.cut(&next.preview)
             && let Some(old) = &self.previous
-            && old.distance(&head.preview) > REUSE_DISTANCE
+            && old.distance(&head.preview) > motion_floor
             && !old.cut(&next.preview)
         {
             let mut count = 1;
@@ -237,7 +245,7 @@ impl Lookahead {
                     || later.rate.is_some()
                     || current.cut(&later.preview)
                     || old.cut(&later.preview)
-                    || current.distance(&later.preview) <= REUSE_DISTANCE
+                    || current.distance(&later.preview) <= motion_floor
                 {
                     break;
                 }

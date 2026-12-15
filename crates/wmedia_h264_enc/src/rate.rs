@@ -73,6 +73,10 @@ impl Controller {
         }
     }
 
+    pub fn is_crf(&self) -> bool {
+        matches!(self.mode, RateControl::Crf(_))
+    }
+
     pub fn fixed_qp(&self) -> bool {
         matches!(self.mode, RateControl::Cqp(_))
     }
