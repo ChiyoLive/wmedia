@@ -324,6 +324,9 @@ impl H264Encoder {
                     poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
                     tools: self.tools,
                     rdo: self.rdo,
+                    live_abr: self.reordered
+                        && self.rdo == Some(EncodingMode::Live)
+                        && self.rate.is_abr(),
                     angular: self.angular,
                     qp,
                     limit,

@@ -117,30 +117,34 @@ pub(super) const TILE: usize = 64;
 impl Picture {
     // Probe sparse luma samples once per strip. The hint is only a candidate:
     // the regular full-block cost still decides each motion vector.
-    pub(crate) fn prepare_motion(&mut self, plane: Plane<'_>, reference: &Self) {
+    pub(crate) fn prepare_motion(&mut self, plane: Plane<'_>, reference: &Self, live_abr: bool) {
         let r = &reference.y;
         self.local_hints.fill(None);
         // Detect near-static bands on a staggered grid. Use only to price
         // the skip probe. Every accepted skip still checks all three planes.
-        self.quiet = self.independent && !self.high && r.width >= 64 && r.height >= 32 && {
-            let mut changed = 0;
-            for i in 0..256 {
-                let x = ((i % 16) * 16 + (i * 11 / 16) % 16) * r.width / 256;
-                let y = ((i / 16) * 16 + (i * 7) % 16) * r.height / 256;
-                // Account for the reconstruction error already present
-                // in the local reference, without hiding large changes.
-                let qp = reference.meta[(y / 16) * (r.stride / 16) + x / 16].qp;
-                if plane.data[y * plane.stride + x].abs_diff(r.pixels[y * r.stride + x])
-                    > qp.saturating_sub(18).clamp(8, 16)
-                {
-                    changed += 1;
-                    if changed > 5 {
-                        break;
+        // In High Live a missed change can carry through the GOP. Require
+        // every sample to match within the reconstruction tolerance.
+        let tolerance = if self.high { 0 } else { 5 };
+        self.quiet =
+            self.independent && (!self.high || live_abr) && r.width >= 64 && r.height >= 32 && {
+                let mut changed = 0;
+                for i in 0..256 {
+                    let x = ((i % 16) * 16 + (i * 11 / 16) % 16) * r.width / 256;
+                    let y = ((i / 16) * 16 + (i * 7) % 16) * r.height / 256;
+                    // Account for the reconstruction error already present
+                    // in the local reference, without hiding large changes.
+                    let qp = reference.meta[(y / 16) * (r.stride / 16) + x / 16].qp;
+                    if plane.data[y * plane.stride + x].abs_diff(r.pixels[y * r.stride + x])
+                        > qp.saturating_sub(18).clamp(8, 16)
+                    {
+                        changed += 1;
+                        if changed > tolerance {
+                            break;
+                        }
                     }
                 }
-            }
-            changed <= 5
-        };
+                changed <= tolerance
+            };
         let range = self.range();
         for (i, hint) in self.hints.iter_mut().enumerate() {
             let x = i * STRIP;
@@ -631,7 +635,7 @@ fn shared_hint_recovers_long_pan_without_widening_local_probes() {
     };
     current.high = true;
     reference.high = true;
-    current.prepare_motion(plane, &reference);
+    current.prepare_motion(plane, &reference, false);
     assert_eq!(current.hints[0], Mv(-100, 0));
     let candidate = current.search(&reference, plane, [64, 48], 52, true, 30);
     assert_eq!(candidate.mv, [Mv(-100, 0); 4]);

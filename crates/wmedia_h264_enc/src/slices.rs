@@ -35,6 +35,7 @@ pub(super) struct Job<'a> {
     pub poc: Option<u8>,
     pub tools: CodingTools,
     pub rdo: Option<crate::EncodingMode>,
+    pub live_abr: bool,
     pub angular: bool,
     pub qp: u8,
     pub limit: usize,
@@ -144,7 +145,7 @@ impl Band {
         let reference = (!matches!(job.kind, Slice::Idr(_))).then_some(&self.reference);
         if job.prepare {
             if !b && let Some(r) = reference {
-                self.current.prepare_motion(planes[0], r);
+                self.current.prepare_motion(planes[0], r, job.live_abr);
             }
             if job.tools.variance_aq {
                 self.current.prepare_aq(planes[0]);

@@ -225,7 +225,7 @@ fn quiet_band_still_checks_local_motion_and_chroma() {
         data: &[0; 32 * 16],
         stride: 32,
     };
-    current.prepare_motion(luma, &reference);
+    current.prepare_motion(luma, &reference, false);
     assert!(current.quiet);
     let change = Plane {
         data: &[120; 32 * 16],
@@ -247,18 +247,19 @@ fn quiet_band_still_checks_local_motion_and_chroma() {
             stride: 64,
         },
         &reference,
+        false,
     );
     assert!(!current.quiet);
     let quantized = Plane {
         data: &[12; 64 * 32],
         stride: 64,
     };
-    current.prepare_motion(quantized, &reference);
+    current.prepare_motion(quantized, &reference, false);
     assert!(!current.quiet);
     for block in &mut reference.meta {
         block.qp = 34;
     }
-    current.prepare_motion(quantized, &reference);
+    current.prepare_motion(quantized, &reference, false);
     assert!(current.quiet);
     current.prepare_motion(
         Plane {
@@ -266,6 +267,7 @@ fn quiet_band_still_checks_local_motion_and_chroma() {
             stride: 64,
         },
         &reference,
+        false,
     );
     assert!(!current.quiet);
     assert!(
@@ -358,4 +360,36 @@ fn coarse_quantization_does_not_hide_motion_in_high_profile() {
         picture.early_skip(&reference, [y, uv, uv], 0, 48),
         Some(Mv::default())
     );
+}
+
+#[test]
+fn high_quiet_probe_requires_live_abr_and_all_sampled_positions() {
+    let size = wmedia_core::Video {
+        width: 64.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let mut current = Picture::new(size, dsp);
+    current.independent = true;
+    current.high = true;
+    let reference = Picture::new(size, dsp);
+    let mut pixels = [0; 64 * 32];
+    let still = Plane {
+        data: &pixels,
+        stride: 64,
+    };
+    current.prepare_motion(still, &reference, false);
+    assert!(!current.quiet);
+    current.prepare_motion(still, &reference, true);
+    assert!(current.quiet);
+    pixels[0] = 255;
+    current.prepare_motion(
+        Plane {
+            data: &pixels,
+            stride: 64,
+        },
+        &reference,
+        true,
+    );
+    assert!(!current.quiet);
 }
