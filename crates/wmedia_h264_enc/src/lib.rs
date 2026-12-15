@@ -68,6 +68,8 @@ pub struct H264Encoder {
     reordered: bool,
     pyramid: bool,
     parallel_lookahead: bool,
+    parallel_b: bool,
+    prepared_b: Option<(u32, u8)>,
     interval: u32,
     position: u32,
     next_reference: u8,
@@ -94,7 +96,15 @@ enum Analysis<'a> {
         temporal: Option<&'a [i8]>,
         stationary: bool,
     },
-    Bidirectional(Branch, Option<&'a [i8]>),
+    Bidirectional(Branch, Option<&'a [i8]>, Option<Sibling<'a>>),
+}
+
+#[derive(Clone, Copy)]
+struct Sibling<'a> {
+    frame: &'a Frame<Yuv420p>,
+    display: u32,
+    offset: i8,
+    branch: Branch,
 }
 
 impl H264Encoder {
@@ -230,6 +240,8 @@ impl H264Encoder {
             reordered: false,
             pyramid: false,
             parallel_lookahead: false,
+            parallel_b: false,
+            prepared_b: None,
             interval: keyframe_interval,
             position: 0,
             next_reference: 1,
@@ -260,6 +272,19 @@ impl H264Encoder {
             return Err(Error::Range);
         }
         self.parallel_lookahead = enabled;
+        Ok(())
+    }
+
+    /// Allow two independent disposable B pictures to share the slice pool.
+    /// Uses one additional working picture and bitstream. Packet order and
+    /// reference commits remain serial. A VBV or QP mismatch discards the
+    /// speculative work. Disabled when wall-clock feedback is active.
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    pub fn set_parallel_b_frames(&mut self, enabled: bool) -> Result<(), Error> {
+        if self.finished || self.in_flight() != 0 || self.last_qp.is_some() {
+            return Err(Error::Range);
+        }
+        self.parallel_b = enabled;
         Ok(())
     }
 
@@ -338,7 +363,7 @@ impl H264Encoder {
         let pts = Self::pts(self.stream.time_base, input)?;
         let idr = matches!(kind, Slice::Idr(_));
         let branch = match analysis {
-            Analysis::Bidirectional(b, _) => b,
+            Analysis::Bidirectional(b, ..) => b,
             _ => Branch::Flat,
         };
         let nal_header = match kind {
@@ -365,12 +390,12 @@ impl H264Encoder {
         } else {
             None
         };
-        let (temporal, stationary) = match analysis {
+        let (temporal, stationary, peer) = match analysis {
             Analysis::Anchor {
                 temporal,
                 stationary,
-            } => (temporal, stationary),
-            Analysis::Bidirectional(_, map) => (map, false),
+            } => (temporal, stationary, None),
+            Analysis::Bidirectional(_, map, peer) => (map, false, peer),
         };
         let search = self.effective_motion_tuning();
         let nominal = self.rate.start(&frame, idr);
@@ -388,32 +413,66 @@ impl H264Encoder {
         };
         let overhead = prefix.len() + 5 * self.bands.len();
         let limit = self.rate.payload_limit(overhead);
+        let cached = self.prepared_b.take() == Some((display, qp));
+        let peer_frame = peer.map(|p| p.frame.view());
+        let mut next = None;
         let mut prepare = true;
         loop {
             let split = self.bands.len() > 1;
-            let trial = self.executor.encode(
-                &mut self.bands,
-                slices::Job {
-                    frame: &frame,
-                    temporal,
+            let job = slices::Job {
+                frame: &frame,
+                temporal,
+                references,
+                branch,
+                role,
+                kind,
+                poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
+                tools: self.tools,
+                rdo: self.rdo,
+                stationary,
+                search,
+                b_prediction: self.tuning.b_prediction,
+                angular: self.angular,
+                qp,
+                limit,
+                filter: self.filter && !matches!(kind, Slice::Bidirectional(_)),
+                prepare,
+                split,
+            };
+            let paired = if prepare && let (Some(p), Some(frame)) = (peer, peer_frame.as_ref()) {
+                let nominal = self.rate.start(frame, false);
+                let qp = if self.rate.fixed_qp() {
+                    nominal
+                } else {
+                    nominal.saturating_add_signed(p.offset).min(51)
+                };
+                let references = if p.branch == Branch::Right {
+                    References::Bidirectional([1, 1])
+                } else {
+                    self.dpb.references(kind, PictureId(p.display), false)?
+                };
+                next = Some((p.display, qp));
+                Some(slices::Job {
+                    frame,
                     references,
-                    branch,
-                    role,
-                    kind,
-                    poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
-                    tools: self.tools,
-                    rdo: self.rdo,
-                    stationary,
-                    search,
-                    b_prediction: self.tuning.b_prediction,
-                    angular: self.angular,
+                    branch: p.branch,
                     qp,
-                    limit,
-                    filter: self.filter && !matches!(kind, Slice::Bidirectional(_)),
-                    prepare,
-                    split,
-                },
-            )?;
+                    poc: Some((p.display as u8).wrapping_mul(2)),
+                    limit: usize::MAX,
+                    ..job
+                })
+            } else {
+                None
+            };
+            let prior = if cached && prepare {
+                slices::Band::take_sibling(&mut self.bands, limit)
+            } else {
+                None
+            };
+            let trial = match prior {
+                Some(result) => result,
+                None => self.executor.encode(&mut self.bands, job, paired)?,
+            };
             prepare = false;
             // Escaping can only increase the payload. A complete set of
             // slices may exceed the frame budget even if no single slice
@@ -473,6 +532,7 @@ impl H264Encoder {
                 (self.next_reference + 1) % 16
             };
         }
+        self.prepared_b = next;
         self.last_qp = Some(qp);
         if idr {
             self.id = self.id.wrapping_add(1);
@@ -500,6 +560,7 @@ impl Session for H264Encoder {
     }
     fn reset(&mut self) -> Result<(), Error> {
         self.ready = None;
+        self.prepared_b = None;
         if let Some(queue) = &mut self.lookahead {
             queue.clear();
         }

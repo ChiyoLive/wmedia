@@ -242,6 +242,26 @@ impl Lookahead {
                 };
                 policy.qp.disposable(next, group.count + 1, distance)
             };
+            let sibling = if remaining == 2
+                && encoder.parallel_b
+                && encoder.feedback.target.is_none()
+                && encoder.executor.supports_pair()
+            {
+                let layered = branch == Branch::Left;
+                let next = if layered {
+                    encoder.next_reference.wrapping_sub(1)
+                } else {
+                    encoder.next_reference
+                };
+                Some(crate::Sibling {
+                    frame: &self.queue[1].frame,
+                    display: group.future.0 - 1,
+                    branch: if layered { Branch::Right } else { Branch::Flat },
+                    offset: policy.qp.disposable(next, group.count + 1, 1),
+                })
+            } else {
+                None
+            };
             let mut packet = encoder.encode(
                 &self.queue[index].frame,
                 Slice::Bidirectional(encoder.next_reference),
@@ -256,6 +276,7 @@ impl Lookahead {
                     } else {
                         None
                     },
+                    sibling,
                 ),
             )?;
             packet.timing.dts = head.dts;

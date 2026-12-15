@@ -29,6 +29,7 @@ struct Run {
     b_frames: u8,
     pyramid: bool,
     parallel_lookahead: bool,
+    parallel_b: bool,
     mb_tree: bool,
     rdo: bool,
     angular: bool,
@@ -156,9 +157,12 @@ impl Run {
             encoder.set_b_pyramid(self.pyramid)?;
         }
         encoder.set_tuning(self.tuning)?;
-        if self.parallel_lookahead {
+        if self.parallel_b || self.parallel_lookahead {
             #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-            encoder.set_parallel_lookahead(true)?;
+            {
+                encoder.set_parallel_lookahead(self.parallel_lookahead)?;
+                encoder.set_parallel_b_frames(self.parallel_b)?;
+            }
             #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
             return Err("parallel input requires native rayon".into());
         }
@@ -618,6 +622,11 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         tuning.groups.anchor_tenths = values.try_into().map_err(|_| "expected four group costs")?;
     }
+    let parallel_b = match env::var_os("WMEDIA_BENCH_PARALLEL_B") {
+        None => false,
+        Some(v) if v == "1" && b_frames >= 2 => true,
+        _ => return Err("expected WMEDIA_BENCH_PARALLEL_B=1 with -b2 or -b3".into()),
+    };
     let parallel_lookahead = match env::var_os("WMEDIA_BENCH_OVERLAP") {
         None => false,
         Some(v) if v == "1" && mb_tree => true,
@@ -629,9 +638,14 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(std::time::Duration::from_micros(micros))
         })
         .transpose()?;
-    if parallel_lookahead || pyramid || tuning != Default::default() || live_budget.is_some() {
+    if parallel_b
+        || parallel_lookahead
+        || pyramid
+        || tuning != Default::default()
+        || live_budget.is_some()
+    {
         eprintln!(
-            "track tuning={tuning:?} pyramid={pyramid} parallel_lookahead={parallel_lookahead} live_budget={live_budget:?}"
+            "track tuning={tuning:?} pyramid={pyramid} parallel_lookahead={parallel_lookahead} parallel_b={parallel_b} live_budget={live_budget:?}"
         );
     }
     let run = Run {
@@ -652,6 +666,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         b_frames,
         pyramid,
         parallel_lookahead,
+        parallel_b,
         mb_tree,
         rdo,
         angular,
@@ -763,6 +778,7 @@ fn main() -> Result<()> {
         b_frames: 0,
         pyramid: false,
         parallel_lookahead: false,
+        parallel_b: false,
         mb_tree: false,
         rdo: false,
         angular: false,

@@ -24,6 +24,24 @@ pub(super) struct Band {
     middle: Option<Box<Picture>>,
     neighbours: [usize; 2],
     pub rbsp: Vec<u8>,
+    sibling: Option<Box<Sibling>>,
+}
+
+struct Sibling {
+    current: Picture,
+    scratch: crate::picture::Scratch,
+    rbsp: Vec<u8>,
+    all_skip: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+struct Inputs<'a> {
+    top: usize,
+    first: u32,
+    size: Video,
+    reference: &'a Picture,
+    past: Option<&'a Picture>,
+    middle: Option<&'a Picture>,
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +103,7 @@ impl Band {
                     neighbours,
                     past: None,
                     scratch: Default::default(),
+                    sibling: None,
                     display: Display::Anchor,
                     intermediate: None,
                     middle: None,
@@ -107,6 +126,7 @@ impl Band {
     pub fn clear_reorder(&mut self) {
         self.display = Display::Anchor;
         self.middle = None;
+        self.sibling = None;
         self.intermediate = None;
         self.scratch = Default::default();
         self.past = None;
@@ -127,8 +147,16 @@ impl Band {
             self.past = Some(Box::new(std::mem::replace(&mut self.current, work)));
         }
     }
+}
 
-    fn encode(&mut self, job: Job<'_>) -> Result<Trial, Error> {
+impl Inputs<'_> {
+    fn render(
+        self,
+        current: &mut Picture,
+        scratch: &mut crate::picture::Scratch,
+        rbsp: &mut Vec<u8>,
+        job: Job<'_>,
+    ) -> Result<Trial, Error> {
         let [Some(y), Some(u), Some(v)] = [0, 1, 2].map(|i| job.frame.plane(i)) else {
             return Err(Error::Range);
         };
@@ -148,23 +176,23 @@ impl Band {
         ];
         let frame = FrameRef::new(self.size, &planes).ok_or(Error::Range)?;
         let b = matches!(job.kind, Slice::Bidirectional(_));
-        let reference = (!matches!(job.kind, Slice::Idr(_))).then_some(&self.reference);
+        let reference = (!matches!(job.kind, Slice::Idr(_))).then_some(self.reference);
         if job.prepare {
-            self.current.search_policy = job.search;
+            current.search_policy = job.search;
             if !b && let Some(r) = reference {
-                self.current.prepare_motion(planes[0], r, job.stationary);
+                current.prepare_motion(planes[0], r, job.stationary);
             }
             if job.tools.variance_aq {
-                self.current.prepare_aq(planes[0]);
+                current.prepare_aq(planes[0]);
                 if let Some(map) = job.temporal {
-                    self.current.apply_temporal(&map[self.first as usize..]);
+                    current.apply_temporal(&map[self.first as usize..]);
                 }
             }
         }
-        let mut writer = BitWriter::with_buffer(std::mem::take(&mut self.rbsp));
+        let mut writer = BitWriter::with_buffer(std::mem::take(rbsp));
         let cabac = job.tools.entropy == Entropy::Cabac;
         let older = if job.references == References::Both {
-            Some(self.past.as_deref().ok_or(Error::Range)?)
+            Some(self.past.ok_or(Error::Range)?)
         } else {
             None
         };
@@ -203,32 +231,103 @@ impl Band {
         }
         let trial = if b {
             let past = if job.branch == crate::Branch::Right {
-                self.middle.as_deref()
+                self.middle
             } else {
-                self.past.as_deref()
+                self.past
             };
             let future = if job.branch == crate::Branch::Left {
-                self.middle.as_deref().ok_or(Error::Range)?
+                self.middle.ok_or(Error::Range)?
             } else {
-                &self.reference
+                self.reference
             };
-            self.current.encode_b(
+            current.encode_b(
                 &mut writer,
                 planes,
                 past.ok_or(Error::Range)?,
                 future,
                 job,
-                &mut self.scratch,
+                scratch,
             )?
         } else {
-            self.current
-                .encode(&mut writer, &frame, reference, older, job)?
+            current.encode(&mut writer, &frame, reference, older, job)?
         };
-        self.rbsp = writer.finish_rbsp();
+        *rbsp = writer.finish_rbsp();
         if job.filter && matches!(trial, Trial::Complete { all_skip: false }) {
-            self.current.filter();
+            current.filter();
         }
         Ok(trial)
+    }
+}
+
+impl Band {
+    fn encode(&mut self, job: Job<'_>, peer: Option<Job<'_>>) -> Result<Trial, Error> {
+        let inputs = Inputs {
+            size: self.size,
+            top: self.top,
+            first: self.first,
+            reference: &self.reference,
+            past: self.past.as_deref(),
+            middle: self.middle.as_deref(),
+        };
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        if let Some(other) = peer {
+            let sibling = self.sibling.get_or_insert_with(|| {
+                let mut current = Picture::band(
+                    self.size,
+                    wmedia_dsp::h264::DspFns::detect(),
+                    self.neighbours,
+                );
+                current.high = self.current.high;
+                current.independent = self.current.independent;
+                Box::new(Sibling {
+                    current,
+                    scratch: Default::default(),
+                    rbsp: Vec::new(),
+                    all_skip: None,
+                })
+            });
+            let (result, speculative) = rayon_core::join(
+                || inputs.render(&mut self.current, &mut self.scratch, &mut self.rbsp, job),
+                || {
+                    inputs.render(
+                        &mut sibling.current,
+                        &mut sibling.scratch,
+                        &mut sibling.rbsp,
+                        other,
+                    )
+                },
+            );
+            sibling.all_skip = match speculative {
+                Ok(Trial::Complete { all_skip }) => Some(all_skip),
+                _ => None,
+            };
+            return result;
+        }
+        let _ = peer;
+        inputs.render(&mut self.current, &mut self.scratch, &mut self.rbsp, job)
+    }
+
+    // Check every slice before replacing any working buffer. A changed QP
+    // or a tighter VBV budget simply takes the ordinary encoding path.
+    pub fn take_sibling(bands: &mut [Self], limit: usize) -> Option<Trial> {
+        let mut all_skip = true;
+        let mut bytes = 0usize;
+        for band in bands.iter() {
+            let s = band.sibling.as_ref()?;
+            all_skip &= s.all_skip?;
+            bytes = bytes.checked_add(s.rbsp.len())?;
+        }
+        if bytes > limit {
+            return None;
+        }
+        for band in bands {
+            let s = band.sibling.as_mut().unwrap();
+            std::mem::swap(&mut band.current, &mut s.current);
+            std::mem::swap(&mut band.scratch, &mut s.scratch);
+            std::mem::swap(&mut band.rbsp, &mut s.rbsp);
+            s.all_skip = None;
+        }
+        Some(Trial::Complete { all_skip })
     }
 
     // Only the last B in single-reference mode can retire the old
@@ -321,37 +420,55 @@ pub(super) struct Executor {
 // Always entered through pool.install. The leftmost failure or over-budget
 // trial wins regardless of which worker finishes first.
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-fn split_work(bands: &mut [Band], job: Job<'_>) -> Result<Trial, Error> {
+fn split_work(bands: &mut [Band], job: Job<'_>, peer: Option<Job<'_>>) -> Result<Trial, Error> {
     if let [band] = bands {
-        return band.encode(job);
+        return band.encode(job, peer);
     }
     let (a, b) = bands.split_at_mut(bands.len() / 2);
-    let (left, right) = rayon_core::join(|| split_work(a, job), || split_work(b, job));
+    let (left, right) = rayon_core::join(|| split_work(a, job, peer), || split_work(b, job, peer));
     Ok(merge(left?, right?))
 }
 
 impl Executor {
-    pub fn encode(&self, bands: &mut [Band], job: Job<'_>) -> Result<Trial, Error> {
+    pub fn supports_pair(&self) -> bool {
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-        if bands.len() > 1
+        {
+            self.pool
+                .as_ref()
+                .is_some_and(|p| p.current_num_threads() > 1)
+        }
+        #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
+        {
+            false
+        }
+    }
+
+    pub fn encode(
+        &self,
+        bands: &mut [Band],
+        job: Job<'_>,
+        peer: Option<Job<'_>>,
+    ) -> Result<Trial, Error> {
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        if (bands.len() > 1 || peer.is_some())
             && let Some(pool) = &self.pool
         {
-            return pool.install(|| split_work(bands, job));
+            return pool.install(|| split_work(bands, job, peer));
         }
         let (first, others) = bands.split_first_mut().ok_or(Error::Range)?;
         if others.is_empty() {
-            return first.encode(job);
+            return first.encode(job, peer);
         }
         std::thread::scope(|scope| {
             let mut workers = Vec::with_capacity(others.len());
             for band in others {
                 workers.push(
                     std::thread::Builder::new()
-                        .spawn_scoped(scope, move || band.encode(job))
+                        .spawn_scoped(scope, move || band.encode(job, peer))
                         .map_err(|_| Error::Range)?,
                 );
             }
-            let mut result = first.encode(job)?;
+            let mut result = first.encode(job, peer)?;
             for worker in workers {
                 let next = worker.join().expect("slice worker panicked")?;
                 result = merge(result, next);

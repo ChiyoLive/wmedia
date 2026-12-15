@@ -825,7 +825,12 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             .build()
             .unwrap(),
     );
-    for mode in [EncodingMode::Recording, EncodingMode::Live] {
+    for (mode, pyramid) in [
+        (EncodingMode::Recording, false),
+        (EncodingMode::Recording, true),
+        (EncodingMode::Live, false),
+        (EncodingMode::Live, true),
+    ] {
         let run = |parallel: bool| {
             let mut enc = H264Encoder::high(
                 size(),
@@ -853,7 +858,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             enc.set_rdo(true).unwrap();
             enc.set_mb_tree(true).unwrap();
             enc.set_max_b_frames(3).unwrap();
-            enc.set_b_pyramid(true).unwrap();
+            enc.set_b_pyramid(pyramid).unwrap();
             let mut policy = enc.tuning();
             policy.groups.anchor_tenths = [10, 11, 12, 12];
             policy.b_dependency_strength = 16;
@@ -862,6 +867,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             enc.set_tuning(policy).unwrap();
             enc.set_slice_pool(Some(workers.clone()));
             enc.set_parallel_lookahead(parallel).unwrap();
+            enc.set_parallel_b_frames(parallel).unwrap();
             let depth = mode.lookahead();
             let mut pool = FramePool::new(size(), depth + 1).unwrap();
             let mut output = Vec::new();
@@ -896,7 +902,13 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
                     enc.set_slice_pool(Some(workers.clone()));
                 }
                 if let Output::Ready(p) = enc.receive().unwrap() {
-                    output.push((p.timing.pts, p.timing.dts, p.data.to_vec()));
+                    let pixels = enc
+                        .reconstruction()
+                        .unwrap()
+                        .iter()
+                        .flat_map(|plane| plane.data.iter().copied())
+                        .collect::<Vec<_>>();
+                    output.push((p.timing.pts, p.timing.dts, p.data.to_vec(), pixels));
                 }
             }
             assert!(matches!(enc.receive().unwrap(), Output::End));
