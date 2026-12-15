@@ -93,7 +93,7 @@ enum Analysis<'a> {
         temporal: Option<&'a [i8]>,
         stationary: bool,
     },
-    Bidirectional(Branch),
+    Bidirectional(Branch, Option<&'a [i8]>),
 }
 
 impl H264Encoder {
@@ -323,7 +323,7 @@ impl H264Encoder {
         let pts = Self::pts(self.stream.time_base, input)?;
         let idr = matches!(kind, Slice::Idr(_));
         let branch = match analysis {
-            Analysis::Bidirectional(b) => b,
+            Analysis::Bidirectional(b, _) => b,
             _ => Branch::Flat,
         };
         let nal_header = match kind {
@@ -355,7 +355,7 @@ impl H264Encoder {
                 temporal,
                 stationary,
             } => (temporal, stationary),
-            Analysis::Bidirectional(_) => (None, false),
+            Analysis::Bidirectional(_, map) => (map, false),
         };
         let search = self.effective_motion_tuning();
         let nominal = self.rate.start(&frame, idr);

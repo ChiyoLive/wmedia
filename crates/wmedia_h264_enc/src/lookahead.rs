@@ -199,7 +199,16 @@ impl Lookahead {
                 Slice::Bidirectional(encoder.next_reference),
                 offset,
                 group.future.0 - distance as u32,
-                Analysis::Bidirectional(branch),
+                Analysis::Bidirectional(
+                    branch,
+                    if branch == Branch::Middle && policy.b_dependency_strength > 0 {
+                        self.tree
+                            .as_ref()
+                            .map(|t| t.scheduled.middle_offsets.as_slice())
+                    } else {
+                        None
+                    },
+                ),
             )?;
             packet.timing.dts = head.dts;
             if index == 1 {
@@ -340,6 +349,7 @@ impl Lookahead {
                     group,
                     &encoder.bands,
                     policy.b_dependency_strength,
+                    encoder.pyramid,
                 ))
             } else {
                 next.analysis.offsets()

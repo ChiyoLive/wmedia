@@ -326,6 +326,9 @@ pub(super) struct Scheduled {
     past: Image,
     future: Image,
     source: Image,
+    middle: Image,
+    middle_benefit: Vec<u32>,
+    pub(super) middle_offsets: Vec<i8>,
     benefit: Vec<u32>,
     offsets: Vec<i8>,
 }
@@ -337,6 +340,7 @@ impl Scheduled {
         group: crate::dpb::Group,
         bands: &[crate::slices::Band],
         strength: u8,
+        pyramid: bool,
     ) -> &[i8] {
         let anchor = &queue[group.count];
         self.future.load(&anchor.frame);
@@ -347,40 +351,106 @@ impl Scheduled {
             let (y, height) = band.anchor_luma();
             self.past.append(y, width, height);
         }
-        let cols = self.future.stride / 4;
         let n = self.future.data.len() / 16;
         self.benefit.resize(n, 0);
         self.benefit.fill(0);
-        for (i, b) in queue.iter().take(group.count).enumerate() {
-            self.source.load(&b.frame);
-            let [left, right] = group.distances(i);
-            let mut earlier = Link::default();
-            let mut later = Link::default();
-            for j in 0..n {
-                let (x, y) = (j % cols * 4, j / cols * 4);
-                let src = self.source.block(x, y);
-                earlier = Link::estimate(src, &self.past, x, y, earlier, Link::default());
-                later = Link::estimate(src, &self.future, x, y, later, Link::default());
-                // Bias otherwise comparable predictions toward the nearer
-                // anchor. Distribute the credit to the actual motion footprint.
-                let a = u64::from(earlier.weight) * right as u64;
-                let b = u64::from(later.weight) * left as u64;
-                let share = (u64::from(later.weight) * b / (a + b).max(1)) as u8;
-                Link {
-                    weight: share,
-                    ..later
-                }
-                .propagate(j, cols, 0, &mut self.benefit);
+        if pyramid && group.count == 3 {
+            // Evaluate the two leaves first. Their contributions flow to
+            // B2, then through its own match to P4. Past pixels are fixed.
+            self.middle.load(&queue[1].frame);
+            self.middle_benefit.resize(n, 0);
+            self.middle_benefit.fill(0);
+            self.source.load(&queue[0].frame);
+            credit(
+                &self.source,
+                &self.past,
+                &self.middle,
+                [group.distances(0)[0], 1],
+                None,
+                None,
+                &mut self.middle_benefit,
+            );
+            self.source.load(&queue[2].frame);
+            credit(
+                &self.source,
+                &self.middle,
+                &self.future,
+                [1, 1],
+                None,
+                Some(&mut self.middle_benefit),
+                &mut self.benefit,
+            );
+            credit(
+                &self.middle,
+                &self.past,
+                &self.future,
+                group.distances(1),
+                Some(&self.middle_benefit),
+                None,
+                &mut self.benefit,
+            );
+            self.middle_offsets.resize(n, 0);
+            for (v, &weight) in self.middle_offsets.iter_mut().zip(&self.middle_benefit) {
+                *v = -protection(weight, strength);
+            }
+        } else {
+            for (i, b) in queue.iter().take(group.count).enumerate() {
+                self.source.load(&b.frame);
+                credit(
+                    &self.source,
+                    &self.past,
+                    &self.future,
+                    group.distances(i),
+                    None,
+                    None,
+                    &mut self.benefit,
+                );
             }
         }
         // Leave the cached display-order map intact for retries.
         self.offsets.resize(n, 0);
         for (j, offset) in self.offsets.iter_mut().enumerate() {
             let base = anchor.analysis.offsets.get(j).copied().unwrap_or(0);
-            let gain = (u64::from(self.benefit[j]) * u64::from(strength) + 2048) / 4096;
-            *offset = (base - gain.min(3) as i8).max(-5);
+            *offset = (base - protection(self.benefit[j], strength)).max(-5);
         }
         &self.offsets
+    }
+}
+
+fn protection(weight: u32, strength: u8) -> i8 {
+    ((u64::from(weight) * u64::from(strength) + 2048) / 4096).min(3) as i8
+}
+
+// Apportion dependency according to distance and prediction strength.
+// Only references still awaiting encoding can receive a QP change.
+fn credit(
+    source: &Image,
+    past: &Image,
+    future: &Image,
+    [left, right]: [usize; 2],
+    incoming: Option<&[u32]>,
+    mut to_past: Option<&mut [u32]>,
+    to_future: &mut [u32],
+) {
+    let cols = source.stride / 4;
+    let mut earlier = Link::default();
+    let mut later = Link::default();
+    for j in 0..to_future.len() {
+        let (x, y) = (j % cols * 4, j / cols * 4);
+        let src = source.block(x, y);
+        earlier = Link::estimate(src, past, x, y, earlier, Link::default());
+        later = Link::estimate(src, future, x, y, later, Link::default());
+        let a = u64::from(earlier.weight) * right as u64;
+        let b = u64::from(later.weight) * left as u64;
+        let share = |link: Link, w: u64| Link {
+            weight: (u64::from(link.weight) * w / (a + b).max(1)) as u8,
+            ..link
+        };
+        let descendants = incoming.map_or(0, |v| v[j]);
+        if let Some(dst) = to_past.as_deref_mut() {
+            share(earlier, a).propagate(j, cols, descendants, dst);
+        }
+        share(later, b).propagate(j, cols, descendants, to_future);
     }
 }
 
@@ -588,7 +658,51 @@ fn scheduled_credit_is_local_and_retries_do_not_accumulate() {
     let group = dpb.plan_group(1, 1).unwrap();
     let mut scheduled = Scheduled::default();
     for _ in 0..2 {
-        assert_eq!(scheduled.offsets(&queue, group, &bands, 16), &[-2, 0]);
+        assert_eq!(
+            scheduled.offsets(&queue, group, &bands, 16, false),
+            &[-2, 0]
+        );
         assert_eq!(queue[1].analysis.offsets, [-1, 0]);
     }
+}
+
+#[test]
+fn midpoint_descendants_propagate_through_both_lists() {
+    let texture = Image {
+        data: [0, 0, 200, 200].repeat(4),
+        stride: 4,
+        rows: 4,
+    };
+    let flat = Image {
+        data: vec![64; 16],
+        stride: 4,
+        rows: 4,
+    };
+    let mut mid = [0];
+    let mut future = [0];
+    credit(&texture, &flat, &texture, [1, 1], None, None, &mut mid);
+    assert_eq!(mid, [224]);
+    credit(
+        &texture,
+        &texture,
+        &texture,
+        [1, 1],
+        None,
+        Some(&mut mid),
+        &mut future,
+    );
+    assert_eq!(mid, [336]);
+    assert_eq!(future, [112]);
+    credit(
+        &texture,
+        &flat,
+        &texture,
+        [2, 2],
+        Some(&mid),
+        None,
+        &mut future,
+    );
+    assert_eq!(future, [630]);
+    assert_eq!(protection(mid[0], 16), 1);
+    assert_eq!(protection(future[0], 16), 2);
 }
