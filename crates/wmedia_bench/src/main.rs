@@ -609,6 +609,20 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         tuning.b_prediction.partition_cost =
             Some(v.to_str().ok_or("invalid partition cost")?.parse()?);
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_VBV_SKIP") {
+        if track != EncodingMode::Live {
+            return Err("VBV skip requires Live".into());
+        }
+        let mut policy = wmedia_h264_enc::tuning::VbvSkip::default();
+        let mut values = v.to_str().ok_or("invalid VBV skip policy")?.split(',');
+        policy.credit_percent = values.next().ok_or("missing credit threshold")?.parse()?;
+        policy.first_qp = values.next().ok_or("missing first QP")?.parse()?;
+        policy.max_rmse = values.next().ok_or("missing maximum RMSE")?.parse()?;
+        if values.next().is_some() {
+            return Err("expected credit_percent,first_qp,max_rmse".into());
+        }
+        tuning.vbv_skip = Some(policy);
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_P_VECTOR_RATE") {
         tuning.motion.p_vector_rate = v.to_str().ok_or("invalid P vector price")?.parse()?;
     }

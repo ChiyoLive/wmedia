@@ -690,6 +690,7 @@ impl Picture {
                     } else {
                         qp
                     },
+                    job.min_skip_mse,
                 )
             {
                 if let Some(c) = &mut state {

@@ -77,6 +77,24 @@ impl Controller {
         }
     }
 
+    // Recompute on every trial. A hard switch at QP 51 makes the next
+    // QP decrement spend the recovered credit immediately. Ramp both with
+    // the credit deficit and with the slice QP, including retries.
+    pub fn skip_mse(&self, qp: u8, policy: crate::tuning::VbvSkip) -> u32 {
+        let RateControl::Abr { vbv_buffer, .. } = self.mode else {
+            return 0;
+        };
+        if qp < policy.first_qp {
+            return 0;
+        }
+        let threshold = u64::from(vbv_buffer) * u64::from(policy.credit_percent);
+        let deficit = threshold.saturating_sub(self.credit * 100);
+        let peak = deficit * u64::from(policy.max_rmse) / threshold;
+        let rmse =
+            peak as u32 * u32::from(qp + 1 - policy.first_qp) / u32::from(52 - policy.first_qp);
+        rmse * rmse
+    }
+
     pub fn is_crf(&self) -> bool {
         matches!(self.mode, RateControl::Crf(_))
     }
@@ -290,4 +308,33 @@ fn live_pairing_still_requires_half_a_buffer() {
     assert!(!rc.pair_allowed(40));
     rc.credit += 1;
     assert!(rc.pair_allowed(40));
+}
+
+#[test]
+fn skip_budget_requires_both_low_credit_and_coarse_qp() {
+    let policy = crate::tuning::VbvSkip::default();
+    let mut rc = Controller::new(
+        RateControl::Abr {
+            bitrate: 600_000,
+            vbv_buffer: 600_000,
+        },
+        TimeBase::new(1, 60).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rc.skip_mse(51, policy), 0);
+    rc.credit = 150_000;
+    assert_eq!(rc.skip_mse(51, policy), 0);
+    rc.credit = 75_000;
+    assert_eq!(rc.skip_mse(45, policy), 0);
+    assert_eq!(rc.skip_mse(46, policy), 8 * 8);
+    assert_eq!(rc.skip_mse(51, policy), 48 * 48);
+    rc.credit = 0;
+    assert_eq!(rc.skip_mse(51, policy), 96 * 96);
+    rc.mode = RateControl::Cbr {
+        bitrate: 600_000,
+        vbv_buffer: 600_000,
+    };
+    assert_eq!(rc.skip_mse(51, policy), 0);
+    rc.mode = RateControl::Crf(51);
+    assert_eq!(rc.skip_mse(51, policy), 0);
 }

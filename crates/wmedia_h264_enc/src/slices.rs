@@ -56,6 +56,7 @@ pub(super) struct Job<'a> {
     pub tools: CodingTools,
     pub rdo: Option<crate::EncodingMode>,
     pub stationary: bool,
+    pub min_skip_mse: u32,
     pub inter8_rate: u8,
     pub search: crate::tuning::MotionTuning,
     pub b_prediction: crate::tuning::BPrediction,

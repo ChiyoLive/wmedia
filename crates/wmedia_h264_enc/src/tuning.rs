@@ -169,6 +169,30 @@ impl Default for BPrediction {
     }
 }
 
+/// Optional High ABR P_Skip relaxation under low VBV credit. Start from
+/// the defaults and change one field at a time. This can hide visible motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VbvSkip {
+    /// Start relaxing below this percentage of capacity (1..=100).
+    pub credit_percent: u8,
+    /// Lowest slice QP eligible for relaxation (0..=51).
+    pub first_qp: u8,
+    /// Additional skip tolerance at QP 51 with an empty buffer, in
+    /// root-mean-square sample units. Each plane is checked independently.
+    pub max_rmse: u8,
+}
+
+impl Default for VbvSkip {
+    fn default() -> Self {
+        Self {
+            credit_percent: 25,
+            first_qp: 46,
+            max_rmse: 96,
+        }
+    }
+}
+
 /// Codec-local tuning. Start from the measured defaults and override individual values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -181,6 +205,9 @@ pub struct Tuning {
     /// QP steps per full B dependency in sixteenths. Zero disables the
     /// extra analysis. Requires temporal AQ and an actual B group.
     pub b_dependency_strength: u8,
+    /// Optional protection for bursts at coarse QP. None preserves normal
+    /// skip thresholds, including on the final VBV retry.
+    pub vbv_skip: Option<VbvSkip>,
     /// P prediction and early exit.
     pub motion: MotionTuning,
     /// CABAC price for 8×8 inter coefficient decisions, in sixteenths of
@@ -199,6 +226,7 @@ impl Default for Tuning {
             dependency_thresholds: [352, 704, 1408],
             b_dependency_strength: 0,
             inter8_rate: 0,
+            vbv_skip: None,
             motion: Default::default(),
             qp: Default::default(),
             groups: Default::default(),
@@ -237,6 +265,9 @@ impl H264Encoder {
             || !(1..=16).contains(&tuning.motion.diamond_iterations)
             || !(1..=16).contains(&tuning.motion.live_iteration_floor)
             || tuning.motion.early_exit_divisor == 0
+            || tuning
+                .vbv_skip
+                .is_some_and(|v| v.first_qp > 51 || !(1..=100).contains(&v.credit_percent))
             || tuning.motion.p_vector_rate > 16
             || tuning.motion.skip_qp_discount > 51
             || tuning.dependency_thresholds[0] == 0

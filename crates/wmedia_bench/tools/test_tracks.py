@@ -23,6 +23,12 @@ class TrackTests(unittest.TestCase):
         for flag, value in [("--fps", 30), ("--frames", 600), ("--input-res", "2340x1080")]:
             self.assertEqual(ref[ref.index(flag)+1], value)
 
+    def test_credit_is_spent_before_refill(self):
+        rows = [{"packet_bytes": n} for n in (100, 3, 3, 4)]
+        tracks.check_live_budget(rows, 800, 30)
+        with self.assertRaisesRegex(ValueError, "decode index 1"):
+            tracks.check_live_budget([rows[0], rows[-1]], 800, 30)
+
     def test_measurement_uses_duration_and_nearest_ranks(self):
         def run(cmd, cwd, frames, fps):
             self.assertEqual((frames, fps), (60, 30))

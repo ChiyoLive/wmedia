@@ -661,6 +661,15 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     let original = e.stream().clone();
     let mut t = e.tuning();
     assert_eq!(t, wmedia_h264_enc::Tuning::default());
+    let mut skip = wmedia_h264_enc::tuning::VbvSkip::default();
+    skip.credit_percent = 0;
+    t.vbv_skip = Some(skip);
+    assert!(e.set_tuning(t).is_err());
+    skip.credit_percent = 25;
+    skip.first_qp = 52;
+    t.vbv_skip = Some(skip);
+    assert!(e.set_tuning(t).is_err());
+    t.vbv_skip = Some(Default::default());
     t.motion.p_vector_rate = 17;
     assert!(e.set_tuning(t).is_err());
     t.motion.p_vector_rate = 16;

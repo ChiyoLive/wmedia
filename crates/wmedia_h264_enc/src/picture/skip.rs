@@ -9,6 +9,7 @@ impl Picture {
         planes: [Plane<'_>; 3],
         idx: usize,
         qp: u8,
+        min_mse: u32,
     ) -> Option<Mv> {
         let cols = self.y.stride / 16;
         let (x, y) = (idx % cols * 16, idx / cols * 16);
@@ -54,6 +55,7 @@ impl Picture {
         } else {
             budget.min(24)
         };
+        let budget = budget.max(min_mse);
         // A failed probe may write inside the current macroblock. The normal
         // path reconstructs it in full and only reads completed neighbours.
         if !self
@@ -198,10 +200,10 @@ fn skip_requires_both_chroma_planes_and_copies_reference() {
         data: &[120; 64],
         stride: 8,
     };
-    assert_eq!(decoded.early_skip(&reference, [y, u, v], 0, 30), None);
-    assert_eq!(decoded.early_skip(&reference, [y, u, u], 0, 0), None);
+    assert_eq!(decoded.early_skip(&reference, [y, u, v], 0, 30, 0), None);
+    assert_eq!(decoded.early_skip(&reference, [y, u, u], 0, 0, 0), None);
     assert_eq!(
-        decoded.early_skip(&reference, [y, u, u], 0, 30),
+        decoded.early_skip(&reference, [y, u, u], 0, 30, 0),
         Some(Mv::default())
     );
     assert_eq!(decoded.y.pixels, reference.y.pixels);
@@ -233,12 +235,12 @@ fn quiet_band_still_checks_local_motion_and_chroma() {
     };
     assert!(
         current
-            .early_skip(&reference, [luma, chroma, change], 0, 30)
+            .early_skip(&reference, [luma, chroma, change], 0, 30, 0)
             .is_none()
     );
     assert!(
         current
-            .early_skip(&reference, [luma, chroma, chroma], 0, 30)
+            .early_skip(&reference, [luma, chroma, chroma], 0, 30, 0)
             .is_some()
     );
     current.prepare_motion(
@@ -272,7 +274,7 @@ fn quiet_band_still_checks_local_motion_and_chroma() {
     assert!(!current.quiet);
     assert!(
         current
-            .early_skip(&reference, [luma, chroma, chroma], 0, 30)
+            .early_skip(&reference, [luma, chroma, chroma], 0, 30, 0)
             .is_none()
     );
 }
@@ -311,7 +313,8 @@ fn cropped_skip_checks_last_visible_chroma_and_copies_padding() {
                     }
                 ],
                 3,
-                24
+                24,
+                0
             )
             .is_none()
     );
@@ -328,7 +331,8 @@ fn cropped_skip_checks_last_visible_chroma_and_copies_padding() {
                 }
             ],
             3,
-            24
+            24,
+            0
         ),
         Some(Mv::default())
     );
@@ -354,10 +358,14 @@ fn coarse_quantization_does_not_hide_motion_in_high_profile() {
         data: &[0; 64],
         stride: 8,
     };
-    assert_eq!(picture.early_skip(&reference, [y, uv, uv], 0, 48), None);
+    assert_eq!(picture.early_skip(&reference, [y, uv, uv], 0, 48, 0), None);
+    assert_eq!(
+        picture.early_skip(&reference, [y, uv, uv], 0, 48, 144),
+        Some(Mv::default())
+    );
     picture.high = false;
     assert_eq!(
-        picture.early_skip(&reference, [y, uv, uv], 0, 48),
+        picture.early_skip(&reference, [y, uv, uv], 0, 48, 0),
         Some(Mv::default())
     );
 }

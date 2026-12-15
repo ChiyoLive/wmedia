@@ -65,6 +65,17 @@ def verify(cwd, source, width, height, fps, ours):
             for key in ("average:", "All:", "VMAF score:")]
 
 
+def check_live_budget(rows, bitrate, fps):
+    # Match the driver's one-second ABR bucket. Scale bits by fps so
+    # fractional refills never round up before the next packet is spent.
+    capacity = credit = bitrate * fps
+    for index, row in enumerate(rows):
+        credit -= int(row["packet_bytes"]) * 8 * fps
+        if credit < 0:
+            raise ValueError(f"Live VBV exceeded at decode index {index}")
+        credit = min(capacity, credit + bitrate)
+
+
 def measure(args, source, height, point, ours, pair, *, width=None, fps=60, frames=120):
     width = width or height*16//9
     with tempfile.TemporaryDirectory() as tmp:
@@ -85,6 +96,8 @@ def measure(args, source, height, point, ours, pair, *, width=None, fps=60, fram
             print(f"max_in_flight={depth}", file=sys.stderr)
             if len(ns) != frames or sum(int(r["packet_bytes"]) for r in rows) != len(stream):
                 raise ValueError("packet count or length")
+            if ours and args.mode == "live":
+                check_live_budget(rows, point, fps)
             times = [frames*1e9/sum(ns), latency_ns[(frames*95-1)//100]/1e6,
                      latency_ns[(frames*99-1)//100]/1e6, sum(n*fps > 1e9 for n in latency_ns)]
         metrics = [""] * 3

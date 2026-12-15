@@ -449,6 +449,14 @@ impl H264Encoder {
                 rdo: self.rdo,
                 stationary,
                 search,
+                min_skip_mse: self
+                    .tuning
+                    .vbv_skip
+                    .filter(|_| {
+                        self.bands[0].high()
+                            && matches!(kind, Slice::Predicted(_) | Slice::Disposable(_))
+                    })
+                    .map_or(0, |policy| self.rate.skip_mse(qp, policy)),
                 inter8_rate: self.tuning.inter8_rate,
                 b_prediction: self.tuning.b_prediction,
                 angular: self.angular,
