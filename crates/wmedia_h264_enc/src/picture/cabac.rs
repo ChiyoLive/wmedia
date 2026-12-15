@@ -1,7 +1,7 @@
 //! Binary arithmetic encoding for progressive 4:2:0 I/P slices (H.264 §9.3).
 mod tables;
 use super::{
-    Meta,
+    ChromaMode, Meta,
     motion::{Mv, Shape},
 };
 use wmedia_h264::bits::BitWriter;
@@ -161,7 +161,12 @@ impl Writer<'_> {
         }
     }
 
-    pub fn modes(&mut self, modes: [Option<u8>; 16]) {
+    pub fn modes(
+        &mut self,
+        modes: [Option<u8>; 16],
+        chroma: ChromaMode,
+        neighbours: [Option<Meta>; 2],
+    ) {
         for mode in modes {
             self.bin(68, mode.is_none());
             if let Some(rem) = mode {
@@ -170,7 +175,18 @@ impl Writer<'_> {
                 }
             }
         }
-        self.bin(64, false); // chroma DC
+        let context = neighbours
+            .into_iter()
+            .flatten()
+            .filter(|m| m.directional)
+            .count();
+        self.bin(64 + context, chroma != ChromaMode::Dc);
+        if chroma != ChromaMode::Dc {
+            self.bin(67, chroma == ChromaMode::Vertical);
+            if chroma == ChromaMode::Vertical {
+                self.bin(67, false);
+            }
+        }
     }
 
     pub fn inter(&mut self, neighbours: [Option<Meta>; 2], shape: Shape, mvd: [Mv; 4]) {

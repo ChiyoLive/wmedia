@@ -45,6 +45,7 @@ struct Meta {
     pattern: u8,
     mvd: [Mv; 4],
     dc: [bool; 2],
+    directional: bool,
 }
 
 struct Plan<'a> {
@@ -185,7 +186,13 @@ impl Component {
         Ok(())
     }
 
-    fn luma_prediction(&mut self, x: usize, y: usize, src: &Block) -> (Block, Option<u8>) {
+    fn luma_prediction(
+        &mut self,
+        x: usize,
+        y: usize,
+        src: &Block,
+        penalty: i32,
+    ) -> (Block, Option<u8>) {
         let idx = (y / 4) * (self.stride / 4) + x / 4;
         let predicted = if x == 0 || y == 0 {
             2
@@ -209,10 +216,10 @@ impl Component {
         let mut best = [dc; 16];
         let mut mode = 2;
         let cost = |p: &Block| src.iter().zip(p).map(|(a, b)| (a - b).abs()).sum::<i32>();
-        let mut score = cost(&best);
+        let mut score = cost(&best) + i32::from(predicted != 2) * penalty;
         if y != 0 {
             let vertical = std::array::from_fn(|i| top[i % 4]);
-            let sad = cost(&vertical);
+            let sad = cost(&vertical) + i32::from(predicted != 0) * penalty;
             if sad < score {
                 mode = 0;
                 best = vertical;
@@ -221,7 +228,7 @@ impl Component {
         }
         if x != 0 {
             let horizontal = std::array::from_fn(|i| left[i / 4]);
-            if cost(&horizontal) < score {
+            if cost(&horizontal) + i32::from(predicted != 1) * penalty < score {
                 mode = 1;
                 best = horizontal;
             }
@@ -233,6 +240,37 @@ impl Component {
         )
     }
 
+    fn chroma_pred(&self, x: usize, y: usize, dx: usize, dy: usize, mode: ChromaMode) -> Block {
+        match mode {
+            ChromaMode::Horizontal => {
+                return std::array::from_fn(|i| {
+                    i32::from(self.pixels[(y + dy + i / 4) * self.stride + x - 1])
+                });
+            }
+            ChromaMode::Vertical => {
+                return std::array::from_fn(|i| {
+                    i32::from(self.pixels[(y - 1) * self.stride + x + dx + i % 4])
+                });
+            }
+            ChromaMode::Dc => {}
+        }
+        let left = (x > 0).then(|| {
+            (0..4)
+                .map(|j| i32::from(self.pixels[(y + dy + j) * self.stride + x - 1]))
+                .sum()
+        });
+        let top = (y > 0).then(|| {
+            (0..4)
+                .map(|j| i32::from(self.pixels[(y - 1) * self.stride + x + dx + j]))
+                .sum()
+        });
+        [match (dx, dy, left, top) {
+            (4, 0, _, Some(t)) => (t + 2) >> 2,
+            (0, 4, Some(l), _) => (l + 2) >> 2,
+            _ => average(left, top),
+        }; 16]
+    }
+
     fn chroma_blocks(
         &mut self,
         plane: Plane<'_>,
@@ -240,27 +278,14 @@ impl Component {
         y: usize,
         q: &Quant,
         reference: Option<(&Component, [Mv; 4])>,
+        mode: ChromaMode,
     ) -> Chroma {
         // Chroma DC reads only the outer edges of this 8×8 macroblock.
         let pred = CHROMA.map(|(dx, dy)| {
             if let Some((r, mv)) = reference {
                 return r.predict(x + dx, y + dy, mv[dy / 4 * 2 + dx / 4], true);
             }
-            let left = (x > 0).then(|| {
-                (0..4)
-                    .map(|j| i32::from(self.pixels[(y + dy + j) * self.stride + x - 1]))
-                    .sum()
-            });
-            let top = (y > 0).then(|| {
-                (0..4)
-                    .map(|j| i32::from(self.pixels[(y - 1) * self.stride + x + dx + j]))
-                    .sum()
-            });
-            [match (dx, dy, left, top) {
-                (4, 0, _, Some(t)) => (t + 2) >> 2,
-                (0, 4, Some(l), _) => (l + 2) >> 2,
-                _ => average(left, top),
-            }; 16]
+            self.chroma_pred(x, y, dx, dy, mode)
         });
         let mut blocks = std::array::from_fn::<_, 4, _>(|i| {
             let (dx, dy) = CHROMA[i];
@@ -328,6 +353,13 @@ fn average(left: Option<i32>, top: Option<i32>) -> i32 {
         (Some(v), _) | (_, Some(v)) => (v + 2) >> 2,
         _ => 128,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChromaMode {
+    Dc,
+    Horizontal,
+    Vertical,
 }
 
 struct Chroma {
@@ -566,6 +598,38 @@ impl Picture {
         })
     }
 
+    // One prediction mode covers both chroma components. Only reconstructed
+    // samples outside the current 8×8 region are available to the decoder.
+    fn chroma_mode(&self, planes: [Plane<'_>; 2], x: usize, y: usize, price: u32) -> ChromaMode {
+        let mut cost = [0, price * 2, price * 3];
+        for (component, plane) in self.uv.iter().zip(planes) {
+            for (dx, dy) in CHROMA {
+                let src = component.load(plane, x + dx, y + dy);
+                for mode in [ChromaMode::Dc, ChromaMode::Horizontal, ChromaMode::Vertical] {
+                    if (mode == ChromaMode::Horizontal && x == 0)
+                        || (mode == ChromaMode::Vertical && y == 0)
+                    {
+                        continue;
+                    }
+                    let pred = component.chroma_pred(x, y, dx, dy, mode);
+                    cost[mode as usize] += src
+                        .iter()
+                        .zip(pred)
+                        .map(|(a, b)| a.abs_diff(b))
+                        .sum::<u32>();
+                }
+            }
+        }
+        let mut best = ChromaMode::Dc;
+        if x > 0 && cost[1] < cost[0] {
+            best = ChromaMode::Horizontal;
+        }
+        if y > 0 && cost[2] < cost[best as usize] {
+            best = ChromaMode::Vertical;
+        }
+        best
+    }
+
     fn macroblock(
         &mut self,
         w: &mut BitWriter,
@@ -614,7 +678,16 @@ impl Picture {
             let pred = match inter {
                 Some(p) => p.reference.y.predict(x, y0, p.mv[i / 4], false),
                 None => {
-                    let (block, mode) = self.y.luma_prediction(x, y0, &src);
+                    let (block, mode) = self.y.luma_prediction(
+                        x,
+                        y0,
+                        &src,
+                        if self.high {
+                            price.unwrap_or(0) as i32 * 2
+                        } else {
+                            0
+                        },
+                    );
                     modes[i] = mode;
                     block
                 }
@@ -636,9 +709,18 @@ impl Picture {
                 luma[i] = scan(&levels);
             }
         }
+        let chroma_mode = if intra
+            && self.high
+            && let Some(price) = price
+        {
+            self.chroma_mode([u, v], mx / 2, my / 2, price)
+        } else {
+            ChromaMode::Dc
+        };
         if intra {
+            self.meta[idx].directional = chroma_mode != ChromaMode::Dc;
             if let Some(c) = &mut state {
-                c.writer(w).modes(modes);
+                c.writer(w).modes(modes, chroma_mode, neighbours);
             } else {
                 for mode in modes {
                     w.flag(mode.is_none());
@@ -656,6 +738,7 @@ impl Picture {
                 my / 2,
                 &self.chroma,
                 inter.map(|p| (&p.reference.uv[0], p.mv)),
+                chroma_mode,
             ),
             self.uv[1].chroma_blocks(
                 v,
@@ -663,6 +746,7 @@ impl Picture {
                 my / 2,
                 &self.chroma,
                 inter.map(|p| (&p.reference.uv[1], p.mv)),
+                chroma_mode,
             ),
         ];
         if chroma.iter().flat_map(|c| c.dc).any(|v| v.abs() > 2063) {
@@ -739,4 +823,31 @@ enum Coding {
     Residual,
     Skip,
     Pcm,
+}
+
+#[test]
+fn directional_chroma_uses_only_available_outer_edges() {
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let mut picture = Picture::new(size, DspFns::scalar());
+    let mut pixels = [0; 16 * 16];
+    let edges: [u8; 8] = [0, 255, 0, 255, 0, 255, 0, 255];
+    for (i, v) in edges.into_iter().enumerate() {
+        for c in &mut picture.uv {
+            c.pixels[(8 + i) * 16 + 7] = v;
+            c.pixels[7 * 16 + 8 + i] = v;
+        }
+        for j in 0..8 {
+            pixels[(8 + i) * 16 + 8 + j] = v;
+        }
+    }
+    let mode = |data: &[u8], x, y| picture.chroma_mode([Plane { data, stride: 16 }; 2], x, y, 1);
+    assert!(mode(&pixels, 0, 0) == ChromaMode::Dc);
+    assert!(mode(&pixels, 8, 8) == ChromaMode::Horizontal);
+    for j in 8..16 {
+        pixels[j * 16 + 8..j * 16 + 16].copy_from_slice(&edges);
+    }
+    assert!(mode(&pixels, 8, 8) == ChromaMode::Vertical);
 }
