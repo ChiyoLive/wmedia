@@ -419,3 +419,51 @@ fn temporal_aq_vbv_failure_keeps_the_batch_until_reset() {
     enc.reset().unwrap();
     assert_eq!(enc.in_flight(), 0);
 }
+
+#[test]
+fn rdo_requires_buffered_high_mode_decision_and_survives_reset() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let create = |mode_decision| {
+        H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            60,
+            RateControl::Cqp(29),
+            CodingTools {
+                entropy: Entropy::Cabac,
+                mode_decision,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap()
+    };
+    let mut disabled = create(false);
+    disabled.set_encoding_mode(EncodingMode::Recording).unwrap();
+    assert!(disabled.set_rdo(true).is_err());
+    let mut enc = create(true);
+    assert!(enc.set_rdo(true).is_err());
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let input = textured(&mut pool, 40);
+    let run = |e: &mut H264Encoder| {
+        e.send(input.clone()).unwrap();
+        assert!(e.set_rdo(false).is_err());
+        e.finish().unwrap();
+        let Output::Ready(first) = e.receive().unwrap() else {
+            panic!()
+        };
+        assert!(matches!(e.receive(), Ok(Output::End)));
+        e.reset().unwrap();
+        first.data
+    };
+    for mode in [EncodingMode::Live, EncodingMode::Recording] {
+        enc.set_encoding_mode(mode).unwrap();
+        let control = run(&mut enc);
+        enc.set_rdo(true).unwrap();
+        let enabled = run(&mut enc);
+        assert_eq!(enabled, run(&mut enc));
+        enc.set_encoding_mode(mode).unwrap();
+        assert_eq!(control, run(&mut enc));
+    }
+}

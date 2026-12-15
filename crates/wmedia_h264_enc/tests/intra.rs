@@ -530,7 +530,15 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         mode_decision: true,
         variance_aq: true,
     };
-    for (count, qp, tree) in [(1, 0, false), (4, 27, false), (2, 51, false), (4, 27, true)] {
+    for (count, qp, tree, rdo) in [
+        (1, 0, false, false),
+        (4, 27, false, false),
+        (2, 51, false, false),
+        (4, 27, true, false),
+        (4, 27, true, true),
+        (1, 0, false, true),
+        (2, 51, false, true),
+    ] {
         let mut enc = IntraEncoder::high(
             size(w, h),
             base,
@@ -547,6 +555,7 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         .unwrap();
         enc.set_encoding_mode(EncodingMode::Live).unwrap();
         enc.set_mb_tree(tree).unwrap();
+        enc.set_rdo(rdo).unwrap();
         enc.set_b_frames(true).unwrap();
         let mut pool = FramePool::new(size(w, h), 11).unwrap();
         let mut stream = Vec::new();

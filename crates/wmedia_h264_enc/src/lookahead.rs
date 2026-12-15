@@ -305,6 +305,7 @@ impl H264Encoder {
         if let Some(rate) = self.lookahead.as_ref().and_then(|l| l.next_rate) {
             self.rate.set_bitrate(rate)?;
         }
+        self.rdo = None;
         self.lookahead = (mode != EncodingMode::ZeroLatency).then(|| {
             Box::new(Lookahead {
                 mode,
@@ -316,6 +317,22 @@ impl H264Encoder {
                 last_pts: None,
             })
         });
+        Ok(())
+    }
+
+    /// Compare shortlisted High-profile I/P modes using reconstructed samples
+    /// and CABAC cost. Select Live or Recording first, with mode decision on.
+    /// Reset preserves the setting. Selecting an encoding mode clears it.
+    pub fn set_rdo(&mut self, enabled: bool) -> Result<(), Error> {
+        if self.finished
+            || self.last_qp.is_some()
+            || self.in_flight() != 0
+            || (enabled
+                && (self.lookahead.is_none() || !self.tools.mode_decision || !self.bands[0].high()))
+        {
+            return Err(Error::Range);
+        }
+        self.rdo = enabled.then(|| self.encoding_mode());
         Ok(())
     }
 

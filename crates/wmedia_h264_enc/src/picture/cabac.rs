@@ -39,10 +39,42 @@ impl State {
             first: true,
         }
     }
+    // Position in 1/256 bits. Include unresolved carry bits and the first
+    // suppressed output bit. A smaller interval encodes more information
+    // even when the two trials emitted the same number of whole bits.
+    pub(super) fn position(&self, w: &BitWriter) -> u64 {
+        let shifts = w.bit_len() + self.outstanding + usize::from(!self.first);
+        shifts as u64 * 256 + RANGE_COST[self.range as usize - 256] as u64
+    }
+
     pub fn writer<'a>(&'a mut self, w: &'a mut BitWriter) -> Writer<'a> {
         Writer { s: self, w }
     }
 }
+
+// Round log2(512 / range) in Q8. Repeated squaring extracts one
+// fractional bit at a time from range/256 in Q31, including a guard bit.
+const RANGE_COST: [u16; 256] = {
+    let mut costs = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut x = (i as u64 + 256) << 23;
+        let mut log = 0;
+        let mut n = 0;
+        while n < 9 {
+            x = (x * x) >> 31;
+            log *= 2;
+            if x >= 1 << 32 {
+                log += 1;
+                x >>= 1;
+            }
+            n += 1;
+        }
+        costs[i] = 256 - ((log + 1) >> 1);
+        i += 1;
+    }
+    costs
+};
 
 pub(super) struct Writer<'a> {
     s: &'a mut State,
@@ -395,4 +427,26 @@ impl Writer<'_> {
         }
         (ones + larger) as u8
     }
+}
+
+#[test]
+fn fractional_position_includes_pending_carries_and_suppressed_first_bit() {
+    for (i, &cost) in RANGE_COST.iter().enumerate() {
+        let exact = 256. * (512. / (256 + i) as f64).log2();
+        assert_eq!(cost, exact.round() as u16);
+    }
+    let mut state = State::new(28, true);
+    let mut bits = BitWriter::default();
+    bits.bits(13, 4).unwrap();
+    let mut pending = false;
+    for i in 0..512 {
+        let before = state.position(&bits);
+        state.writer(&mut bits).bypass(i % 3 != 0);
+        assert_eq!(state.position(&bits), before + 256);
+        pending |= state.outstanding != 0;
+        let before = state.position(&bits);
+        state.writer(&mut bits).bin(14, i % 7 != 0);
+        assert!(state.position(&bits) > before);
+    }
+    assert!(pending);
 }

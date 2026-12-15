@@ -5,10 +5,11 @@ mod cabac;
 mod decision;
 mod filter;
 mod motion;
+mod rdo;
 mod skip;
 mod transform8;
+use crate::Entropy;
 use crate::quant::{Quant, scan};
-use crate::{CodingTools, Entropy};
 use motion::{Mv, Prediction, Shape};
 use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
 use wmedia_dsp::h264::{Block, DspFns, Luma16, forward};
@@ -120,6 +121,7 @@ fn tile_block(tile: &Luma16, x: usize, y: usize) -> Block {
 
 struct Plan<'a> {
     trial: &'a mut LumaTrial,
+    basis: Option<bool>,
     qp: u8,
     p_slice: bool,
     inter: Option<Prediction<'a>>,
@@ -573,10 +575,15 @@ impl Picture {
         w: &mut BitWriter,
         frame: &FrameRef<'_, Yuv420p>,
         reference: Option<&Self>,
-        qp: u8,
-        limit: usize,
-        tools: CodingTools,
+        job: crate::slices::Job<'_>,
     ) -> Result<Trial, Error> {
+        let crate::slices::Job {
+            qp,
+            limit,
+            tools,
+            rdo,
+            ..
+        } = job;
         let [Some(y), Some(u), Some(v)] = [0, 1, 2].map(|i| frame.plane(i)) else {
             return Err(Error::Range);
         };
@@ -637,27 +644,46 @@ impl Picture {
             let delta = qp as i8 - previous_qp as i8;
             let pred = reference.map(|r| self.search(r, y, [mx, my], idx, tools.subpixel, qp));
             trial.mv = None;
-            let pred = if tools.mode_decision {
-                pred.and_then(|p| self.decide(y, idx, p, qp, &mut trial))
-            } else {
-                pred
+            let decision = match pred {
+                Some(p) if tools.mode_decision => self.decide(y, idx, p, qp, &mut trial),
+                _ => decision::Decision {
+                    primary: pred,
+                    contested: None,
+                },
             };
-            if reference.is_some() && pred.is_some() && tools.mode_decision {
-                // Inter neighbours contribute DC to Intra4x4 mode prediction.
-                let stride = self.y.stride / 4;
-                for row in 0..4 {
-                    let start = (my / 4 + row) * stride + mx / 4;
-                    self.y.modes[start..start + 4].fill(2);
-                }
-            }
-            self.motion[idx] = pred.map(|p| p.mv);
-            self.meta[idx] = Meta::default();
-            let exact = pred.is_some_and(|p| self.try_exact_skip(p, [y, u, v], mx, my));
-            let mut skip = exact;
-            // Discard both pending bits and adapted contexts on skip or I_PCM.
+            let (mut candidate, mut challenger) = decision.shortlist(rdo);
+            // Each trial writes only this MB and reads previously completed
+            // neighbours. The next trial overwrites its pixels, modes and
+            // counts in decoding order. Never reuse a mutated prediction.
             let saved = state.clone();
-            let coded = !exact
-                && w.try_bounded(384 * 8, |w| {
+            let mut best = None;
+            let (coded, skip) = loop {
+                let probing = challenger.is_some();
+                let choice = challenger.take().unwrap_or(candidate);
+                let pred = choice.inter;
+                if pred.is_some() && tools.mode_decision {
+                    // Inter neighbours contribute DC to Intra4x4 mode prediction.
+                    let stride = self.y.stride / 4;
+                    for row in 0..4 {
+                        let start = (my / 4 + row) * stride + mx / 4;
+                        self.y.modes[start..start + 4].fill(2);
+                    }
+                }
+                self.motion[idx] = pred.map(|p| p.mv);
+                self.meta[idx] = Meta::default();
+                if pred.is_some_and(|p| self.try_exact_skip(p, [y, u, v], mx, my)) {
+                    break (false, true);
+                }
+                let measuring = probing || best.is_some();
+                let mut score = u64::MAX;
+                let mut skip = false;
+                let start = w.bit_len();
+                let initial = if measuring {
+                    saved.as_ref().unwrap().position(w)
+                } else {
+                    0
+                };
+                let coded = w.try_bounded(384 * 8, |w| {
                     if let Some(c) = &mut state {
                         if reference.is_some() {
                             c.writer(w).skip(neighbours, false);
@@ -671,6 +697,7 @@ impl Picture {
                         idx,
                         Plan {
                             trial: &mut trial,
+                            basis: choice.basis,
                             qp,
                             delta,
                             previous_delta,
@@ -682,14 +709,39 @@ impl Picture {
                         },
                         state.as_mut(),
                     )? {
-                        Coding::Residual => Ok(true),
+                        Coding::Residual => (),
                         Coding::Skip => {
                             skip = true;
-                            Ok(false)
+                            return Ok(false);
                         }
-                        Coding::Pcm => Ok(false),
+                        Coding::Pcm => return Ok(false),
                     }
+                    if measuring && w.bit_len() - start <= 384 * 8 {
+                        let end = state.as_ref().unwrap().position(w);
+                        score = self.rd_cost([y, u, v], [mx, my], qp, end - initial);
+                    }
+                    Ok(!probing && best.is_none_or(|(cost, _)| score <= cost))
                 })?;
+                if skip && measuring {
+                    let mut c = saved.clone().unwrap();
+                    w.try_bounded(0, |w| {
+                        c.writer(w).skip(neighbours, true);
+                        score = self.rd_cost([y, u, v], [mx, my], qp, c.position(w) - initial);
+                        Ok(false)
+                    })?;
+                }
+                if probing {
+                    best = Some((score, choice));
+                } else if let Some((cost, winner)) = best.take()
+                    && cost < score
+                {
+                    candidate = winner;
+                } else {
+                    break (coded, skip);
+                }
+                state.clone_from(&saved);
+                trial.mv = None;
+            };
             if !coded {
                 state = saved;
             }
@@ -792,6 +844,7 @@ impl Picture {
         idx: usize,
         Plan {
             trial,
+            basis,
             qp,
             p_slice,
             inter,
@@ -845,9 +898,9 @@ impl Picture {
             let mut mask = 0;
             if self.high
                 && price.is_some()
-                && !p.simple
-                && p.shape == Shape::Whole
-                && transform8::correlated(trial)
+                && basis.unwrap_or_else(|| {
+                    !p.simple && p.shape == Shape::Whole && transform8::correlated(trial)
+                })
             {
                 pattern = transform8::encode(trial, qp, &mut big);
                 large = pattern != 0;
@@ -880,7 +933,7 @@ impl Picture {
                 pattern |= 1 << (i / 4);
                 luma[i] = scan(&levels);
             }
-        } else if choose_intra && trial.smooth() {
+        } else if choose_intra && basis.unwrap_or_else(|| trial.smooth()) {
             let cost = price.unwrap_or_default();
             large = true;
             pattern = self

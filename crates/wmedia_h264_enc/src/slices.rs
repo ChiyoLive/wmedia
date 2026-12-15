@@ -24,6 +24,7 @@ pub(super) struct Job<'a> {
     pub kind: Slice,
     pub poc: Option<u8>,
     pub tools: CodingTools,
+    pub rdo: Option<crate::EncodingMode>,
     pub qp: u8,
     pub limit: usize,
     pub filter: bool,
@@ -164,8 +165,7 @@ impl Band {
                 &mut self.scratch,
             )?
         } else {
-            self.current
-                .encode(&mut writer, &frame, reference, job.qp, job.limit, job.tools)?
+            self.current.encode(&mut writer, &frame, reference, job)?
         };
         self.rbsp = writer.finish_rbsp();
         if job.filter && matches!(trial, Trial::Complete { all_skip: false }) {

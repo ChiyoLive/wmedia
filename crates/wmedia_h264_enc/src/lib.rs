@@ -48,6 +48,7 @@ pub struct CodingTools {
 pub struct H264Encoder {
     stream: Arc<StreamDesc<Video>>,
     tools: CodingTools,
+    rdo: Option<EncodingMode>,
     bands: Vec<slices::Band>,
     executor: slices::Executor,
     joined: OnceLock<[Vec<u8>; 3]>,
@@ -183,6 +184,7 @@ impl H264Encoder {
         }
         Ok(Self {
             tools,
+            rdo: None,
             rate: rate::Controller::new(mode, interval)?,
             stream,
             bands,
@@ -317,6 +319,7 @@ impl H264Encoder {
                     kind,
                     poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
                     tools: self.tools,
+                    rdo: self.rdo,
                     qp,
                     limit,
                     filter: self.filter && !matches!(kind, Slice::Bidirectional(_)),

@@ -27,6 +27,11 @@ impl BitWriter {
         }
     }
 
+    /// Bits written so far, including the partial byte and excluding trailing bits.
+    pub fn bit_len(&self) -> usize {
+        self.bytes.len() * 8 + usize::from(self.used)
+    }
+
     /// Payload size if terminated here, including the stop bit and padding.
     /// Emulation prevention may increase this when forming a NAL.
     pub fn rbsp_len(&self) -> usize {

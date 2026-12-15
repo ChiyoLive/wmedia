@@ -18,6 +18,12 @@ pub(super) fn lambda(qp: u8) -> u32 {
     (([16, 18, 20, 23, 25, 29][usize::from(qp % 6)] << (qp / 6)) + 32) >> 6
 }
 
+pub(super) struct Decision<'a> {
+    pub primary: Option<Prediction<'a>>,
+    // The other prediction family when the SATD scores are close.
+    pub contested: Option<Prediction<'a>>,
+}
+
 impl Picture {
     // H.264 §8.4.1.3. A missing top-right partition falls back to top-left.
     // A present intra neighbour has no vector but still counts as available.
@@ -66,9 +72,13 @@ impl Picture {
         mut p: Prediction<'a>,
         qp: u8,
         trial: &mut super::LumaTrial,
-    ) -> Option<Prediction<'a>> {
+    ) -> Decision<'a> {
+        let clear = |p| Decision {
+            primary: Some(p),
+            contested: None,
+        };
         if p.exact_luma || p.simple {
-            return Some(p);
+            return clear(p);
         }
         let cols = self.y.stride / 16;
         let (x, y) = (idx % cols * 16, idx / cols * 16);
@@ -96,7 +106,7 @@ impl Picture {
         candidates[0] = (p.mv[0], score(p.mv[0], &mut trial.pred));
         let distortion = candidates[0].1.iter().sum::<u32>();
         if distortion == 0 && p.mv[0] == p.skip {
-            return Some(p);
+            return clear(p);
         }
         let valid = |v: Mv| {
             p.reference
@@ -195,10 +205,13 @@ impl Picture {
         }
         // Evaluate intra against the original inner edges before committing
         // pixels. Actual Intra4x4 prediction uses reconstructed neighbours.
-        if best > price * 160 && self.y.intra_cost(src, [x, y], price, best) * 5 < best * 4 {
-            None
-        } else {
-            Some(p)
+        if best <= price * 160 {
+            return clear(p);
+        }
+        let intra = self.y.intra_cost(src, [x, y], price, best);
+        Decision {
+            primary: (intra * 5 >= best * 4).then_some(p),
+            contested: (intra * 2 > best && intra < best).then_some(p),
         }
     }
 }
@@ -358,6 +371,7 @@ mod tests {
         };
         let result = current
             .decide(plane, idx, prediction, 24, &mut Default::default())
+            .primary
             .unwrap();
         assert_eq!(result.shape, Shape::Horizontal);
         assert_eq!(result.mv, [pan, pan, zero, zero]);
@@ -415,6 +429,7 @@ mod tests {
                     24,
                     &mut Default::default(),
                 )
+                .primary
                 .unwrap();
             assert_eq!(result.shape, shape);
             assert_eq!(result.mv, vectors);

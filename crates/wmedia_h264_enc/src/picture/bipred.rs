@@ -179,6 +179,7 @@ impl Picture {
                     idx,
                     Plan {
                         trial: &mut trial,
+                        basis: None,
                         qp,
                         p_slice: false,
                         neighbours,
