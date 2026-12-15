@@ -2,7 +2,7 @@
 use crate::{BaselineInfo, Error, nal::split_annex_b};
 use wmedia_core::Bytes;
 
-/// Validated framing for one progressive Baseline or Main SPS and one PPS.
+/// Validated framing for one progressive Baseline, Main or 8-bit 4:2:0 High SPS and one PPS.
 #[derive(Debug)]
 pub struct AvcConfig {
     sps: Bytes,
@@ -42,6 +42,10 @@ impl AvcConfig {
         out.push(1);
         out.extend_from_slice(&(self.pps.len() as u16).to_be_bytes());
         out.extend_from_slice(&self.pps);
+        if self.sps[1] == 100 {
+            // 4:2:0, both bit depths 8, no SPS extensions.
+            out.extend_from_slice(&[0xfd, 0xf8, 0xf8, 0]);
+        }
         out.into()
     }
 
@@ -74,6 +78,21 @@ mod tests {
     use super::*;
     use crate::ParameterSets;
     use wmedia_core::{TimeBase, Video};
+
+    #[test]
+    fn high_profile_record_includes_format_and_bit_depth() {
+        let size = Video {
+            width: 1920.try_into().unwrap(),
+            height: 1080.try_into().unwrap(),
+        };
+        let interval = TimeBase::new(1, 60).unwrap();
+        let sets = ParameterSets::high(size, interval).unwrap();
+        let config = AvcConfig::new(&sets.data).unwrap();
+        assert_eq!(config.info().size, size);
+        assert_eq!(config.info().interval, Some(interval));
+        assert_eq!(&config.record()[..4], &[1, 100, 0, 42]);
+        assert!(config.record().ends_with(&[0xfd, 0xf8, 0xf8, 0]));
+    }
 
     #[test]
     fn rejects_inconsistent_picture_and_parameter_sets() {

@@ -39,7 +39,7 @@ impl std::error::Error for Error {}
 /// H.264 video with one complete access unit per packet.
 pub struct H264;
 
-/// Validated Constrained Baseline or Main parameter sets in Annex B format.
+/// Validated Constrained Baseline, Main or High parameter sets in Annex B format.
 pub struct ParameterSets {
     size: Video,
     data: Bytes,
@@ -58,15 +58,21 @@ impl ParameterSets {
     /// A single-slice progressive sequence at level 4.2. The nominal frame
     /// interval is independent of the application's packet time base.
     pub fn baseline(size: Video, interval: TimeBase) -> Result<Self, Error> {
-        Self::progressive(size, interval, false)
+        Self::progressive(size, interval, 66)
     }
 
     /// Main profile with CABAC and one progressive reference.
     pub fn main(size: Video, interval: TimeBase) -> Result<Self, Error> {
-        Self::progressive(size, interval, true)
+        Self::progressive(size, interval, 77)
     }
 
-    fn progressive(size: Video, interval: TimeBase, cabac: bool) -> Result<Self, Error> {
+    /// High profile, 8-bit 4:2:0, CABAC, flat scaling and 4×4 transforms.
+    pub fn high(size: Video, interval: TimeBase) -> Result<Self, Error> {
+        Self::progressive(size, interval, 100)
+    }
+
+    fn progressive(size: Video, interval: TimeBase, profile: u32) -> Result<Self, Error> {
+        let cabac = profile != 66;
         let (width, height) = (size.width.get(), size.height.get());
         let (cols, rows) = (width.div_ceil(16), height.div_ceil(16));
         let (num, den) = interval.ratio();
@@ -81,10 +87,24 @@ impl ParameterSets {
         }
         let mut data = Vec::new();
         let mut s = BitWriter::default();
-        s.bits(if cabac { 77 } else { 66 }, 8)?; // profile_idc
-        s.bits(if cabac { 0x40 } else { 0xc0 }, 8)?;
+        s.bits(profile, 8)?; // profile_idc
+        s.bits(
+            match profile {
+                66 => 0xc0,
+                77 => 0x40,
+                _ => 0,
+            },
+            8,
+        )?;
         s.bits(42, 8)?;
         s.ue(0); // SPS
+        if profile == 100 {
+            s.ue(1); // chroma_format_idc
+            s.ue(0); // bit_depth_luma_minus8
+            s.ue(0); // bit_depth_chroma_minus8
+            s.flag(false); // transform bypass
+            s.flag(false); // no scaling list
+        }
         s.ue(0); // four frame_num bits
         s.ue(2); // POC derived from frame_num
         s.ue(1); // one reference
@@ -160,10 +180,36 @@ pub fn progressive_header(
     filter: bool,
     cabac: bool,
 ) -> Result<(), Error> {
+    write_header(w, slice, qp, u32::from(!filter), cabac, 0)
+}
+
+/// Start a row-aligned slice with filtering confined to the slice.
+/// The caller supplies the raster address of the first macroblock.
+pub fn independent_header(
+    w: &mut BitWriter,
+    slice: Slice,
+    qp: u8,
+    cabac: bool,
+    first_mb: u32,
+) -> Result<(), Error> {
+    if first_mb >= 8704 {
+        return Err(Error::Range);
+    }
+    write_header(w, slice, qp, 2, cabac, first_mb)
+}
+
+fn write_header(
+    w: &mut BitWriter,
+    slice: Slice,
+    qp: u8,
+    deblock_idc: u32,
+    cabac: bool,
+    first_mb: u32,
+) -> Result<(), Error> {
     if qp > 51 || matches!(slice, Slice::Predicted(16..)) {
         return Err(Error::Range);
     }
-    w.ue(0);
+    w.ue(first_mb);
     w.ue(if matches!(slice, Slice::Idr(_)) { 2 } else { 0 });
     w.ue(0);
     match slice {
@@ -182,8 +228,8 @@ pub fn progressive_header(
         }
     }
     w.se(i32::from(qp) - 26);
-    w.ue(u32::from(!filter));
-    if filter {
+    w.ue(deblock_idc);
+    if deblock_idc != 1 {
         w.se(0);
         w.se(0);
     }
