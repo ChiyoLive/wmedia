@@ -168,11 +168,11 @@ impl Writer<'_> {
 
     pub fn modes(
         &mut self,
-        modes: [Option<u8>; 16],
+        modes: &[Option<u8>],
         chroma: ChromaMode,
         neighbours: [Option<Meta>; 2],
     ) {
-        for mode in modes {
+        for &mode in modes {
             self.bin(68, mode.is_none());
             if let Some(rem) = mode {
                 for bit in 0..3 {

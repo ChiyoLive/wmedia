@@ -117,7 +117,7 @@ impl H264Encoder {
     }
 
     /// High profile with CABAC and one to sixteen row slices.
-    /// Mode decision enables adaptive 4×4 or 8×8 inter luma transforms.
+    /// Mode decision enables adaptive 4×4 or 8×8 luma transforms.
     /// By default, each slice uses one worker, including the caller. The slice count
     /// cannot exceed the number of macroblock rows. Wasm supports one slice.
     pub fn high(

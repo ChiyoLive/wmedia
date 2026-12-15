@@ -747,6 +747,10 @@ impl Picture {
         let mut pattern = 0u8;
         let mut big = [[0; 64]; 4];
         let mut large = false;
+        let choose_intra = intra && self.high && price.is_some();
+        if choose_intra {
+            trial.load(&self.y, y, mx, my);
+        }
         if let Some(p) = inter {
             trial.complete(&self.y, y, mx, my, p);
             let mut mask = 0;
@@ -787,6 +791,12 @@ impl Picture {
                 pattern |= 1 << (i / 4);
                 luma[i] = scan(&levels);
             }
+        } else if choose_intra && trial.smooth() {
+            let cost = price.unwrap_or_default();
+            large = true;
+            pattern = self
+                .y
+                .intra8(trial, [mx, my], qp, cost, &mut big, &mut modes);
         } else {
             // Each Intra4×4 prediction reads reconstructed neighbours.
             let penalty = if self.high {
@@ -796,7 +806,11 @@ impl Picture {
             };
             for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
                 let (x, y0) = (mx + dx, my + dy);
-                let src = self.y.load(y, x, y0);
+                let src = if choose_intra {
+                    tile_block(&trial.src, dx, dy)
+                } else {
+                    self.y.load(y, x, y0)
+                };
                 let (pred, mode) = self.y.luma_prediction(x, y0, &src, penalty);
                 modes[i] = mode;
                 let levels = self
@@ -824,9 +838,14 @@ impl Picture {
             self.meta[idx].directional = chroma_mode != ChromaMode::Dc;
             if let Some(c) = &mut state {
                 if self.high {
-                    c.writer(w).transform_size(neighbours, false);
+                    self.meta[idx].large = large;
+                    c.writer(w).transform_size(neighbours, large);
                 }
-                c.writer(w).modes(modes, chroma_mode, neighbours);
+                c.writer(w).modes(
+                    &modes[..if large { 4 } else { 16 }],
+                    chroma_mode,
+                    neighbours,
+                );
             } else {
                 for mode in modes {
                     w.flag(mode.is_none());

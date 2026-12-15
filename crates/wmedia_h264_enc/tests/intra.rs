@@ -207,6 +207,11 @@ fn verify_slices(
                                 }
                             }
                             6..=9 => 128,
+                            // Smooth and sharp macroblocks in the same slice exercise
+                            // mixed transform-size contexts and intra neighbours.
+                            10..=12 if slices.is_some() && (x / 16 + y / 16) % 2 == 0 => {
+                                ((x + y + frame * 3 + i) % 128 + 32) as u8
+                            }
                             10.. => {
                                 (((x + frame) * 11 + (y + frame / 2) * 3 + i * 25) % 192 + 32) as u8
                             }
