@@ -1,0 +1,111 @@
+# wmedia
+
+English | [简体中文](README.zh.md)
+
+wmedia is a Rust-native audio and video processing ecosystem, released under the [Apache-2.0](LICENSE) license.
+
+Parts of it are already in use, and proven, in our cross-platform cloud live production software [ChiyoCast](https://chiyocast.com). The repository as a whole, however, is still at an early stage, and its APIs may change incompatibly at any time.
+
+## Vision
+
+Make FFmpeg unnecessary for Rust developers.
+
+Today, almost every Rust media project ends up linking FFmpeg. Cross-compiling and shipping it is painful, its LGPL/GPL licensing restricts how it can be used, Rust cannot protect you from memory-safety bugs in its C code, and it is close to unusable in WebAssembly. wmedia aims to provide FFmpeg-class media capabilities — encoding and decoding, muxing and demuxing, pixel and audio processing, platform hardware acceleration — **entirely within the Rust ecosystem**, and to be:
+
+- **Pure Rust**: `cargo build` is all it takes. No system FFmpeg; cross-compilation and wasm work out of the box.
+- **Uncompromising on performance**: core components are continuously measured against the industry's best, not stopped at "good enough".
+- **Rust-friendly**: built on ownership, the type system and zero-copy, rather than a thin layer over a C-style API.
+- **License-friendly**: Apache-2.0, safe to use in commercial and closed-source products.
+
+## Goals
+
+### Long-term goals
+
+- Provide a pure Rust audio and video processing ecosystem that closes the loop on FFmpeg-class media processing within the Rust ecosystem.
+- Make every component an independent crate that can be used on its own, or combined as needed through the `wmedia` facade crate.
+- Support native platforms and WebAssembly from the same code.
+- Make software implementations perform on par with the industry's best, while offering a unified interface to each platform's hardware codecs.
+
+### Goals for the first release
+
+The heart of the first release is **a pure Rust H.264 software encoder that matches x264 in speed and compression efficiency**.
+
+Concretely: against `x264 --preset veryfast --tune zerolatency` (8-bit 4:2:0, High profile, 720p and 1080p60), at the same encoding speed, BD-rate (PSNR / SSIM / VMAF) no more than 10% worse than x264. This target is measured continuously by a public benchmark harness.
+
+The encoder treats the needs of live streaming as first-class features: changing the bitrate at runtime, forcing keyframes, periodic intra refresh, and zero-latency output.
+
+Around the encoder, the first release also provides what a complete application needs:
+
+| Capability | Scope |
+|---|---|
+| H.264 decoding | A pure Rust software decoder that shares its SIMD kernels with the encoder |
+| Muxing / demuxing | MP4, fMP4 and FLV muxing; MP4/MOV demuxing; sans-IO design |
+| Pixel processing | Conversion and scaling between yuv420p / nv12 / bgra / rgba |
+| Audio | Resampling; Opus encoding and decoding; AAC (through platform encoders) |
+| Hardware acceleration | VideoToolbox (macOS), Media Foundation (Windows), WebCodecs (browsers) |
+
+### Supported platforms
+
+| Platform | First release | SIMD |
+|---|---|---|
+| Windows x86_64 | ✅ | AVX2 |
+| macOS aarch64 (Apple Silicon) | ✅ | NEON |
+| WebAssembly (wasm32) | ✅ | simd128 |
+| Linux, macOS x86_64, Android, iOS | Planned | — |
+
+## Non-goals
+
+Writing down what we will not do matters as much as writing down what we will:
+
+- **We do not replicate FFmpeg's API.** Making migration from FFmpeg cheap is not a goal; designing APIs that fit Rust is. There are no `AVCodecContext`-style god structs and no string-typed options.
+- **No filter graph.** wmedia provides composable components; how to connect them is up to you.
+- **No command-line tool.** wmedia is a set of libraries, not a replacement for the `ffmpeg` command.
+- **No network protocols.** RTMP, SRT, WebRTC, HLS and the like are outside wmedia's scope; they are better suited to independent projects built on top of wmedia.
+- **No breadth of formats in the first release.** Video codecs other than H.264, interlaced video, 10-bit, 4:2:2 / 4:4:4, MKV/WebM and so on are out of scope for the first release. We would rather do a few formats really well than many formats that merely work.
+- **No FFmpeg wrapping.** wmedia will never link or bundle FFmpeg, x264 or other (L)GPL libraries in any form.
+
+## Design principles
+
+- **Zero-copy**: `Packet` is built on `bytes::Bytes`; video frames come from a frame pool and are recycled automatically, so steady-state operation allocates nothing per frame.
+- **Typed**: pixel formats live in the type system (`Frame<Yuv420p>`), configuration uses builders and enums, and invalid combinations are rejected when you build.
+- **sans-IO**: muxers and demuxers deal only in bytes and never touch files or sockets, so the same code works for files, network streams and the browser.
+- **Runtime-agnostic**: the core API is a synchronous send / receive model with no dependency on tokio or any async runtime, yet it fits easily into async code.
+- **Injectable thread pools**: codecs never create global threads of their own; several encoders can share one thread pool.
+- **Verifiable performance**: every SIMD kernel has a scalar reference implementation and is tested to be bit-exact against it; speed and quality are tracked continuously by the benchmark harness.
+
+See the [design document](DESIGN.md) for the architecture and trade-offs in detail.
+
+## Roadmap
+
+| Phase | Scope |
+|---|---|
+| P0 | Core types, H.264 bitstream writing, benchmark harness; an intra-only encoder |
+| P1 | P-frames, motion estimation, rate control; MP4 / fMP4 / FLV muxing |
+| P2 | SIMD (AVX2 / NEON / simd128), multithreading, CABAC, AQ; **reach the x264 target** |
+| P3 | In production in ChiyoCast; H.264 decoder, MP4 demuxing, pixel processing |
+| P4 | Platform hardware backends, audio components |
+| P5 | B-frames, lookahead, trellis and other high-quality features for recording |
+
+## License and intellectual property
+
+wmedia is released under the [Apache-2.0](LICENSE) license. Unless you explicitly state otherwise, any contribution you submit to this project is licensed under Apache-2.0.
+
+To keep its licensing clean, wmedia follows a **clean-room** policy:
+
+- We do not read or port source code from GPL / LGPL projects such as x264 and FFmpeg. Implementations are based on public specifications such as those of the ITU-T, published papers, and projects under compatible licenses.
+- x264 and FFmpeg appear only as external programs in tests and benchmarks, for comparison. They are never linked or distributed.
+- Every dependency must use a license compatible with Apache-2.0, enforced in CI by `cargo-deny`.
+
+**On patents**: video coding standards such as H.264 may be covered by patents. wmedia's license covers the copyright in its code only and grants no license to any third-party patent. Assess the patent risk in your jurisdiction before shipping a product that uses wmedia.
+
+## Contributing
+
+Issues and pull requests are welcome. Since the project is at an early stage, please open an issue to discuss larger changes first.
+
+### AI usage and human in the loop
+
+wmedia does not object to AI-assisted programming, but we do not accept pull requests generated purely by AI with no one accountable for them:
+
+- Every pull request must be fully reviewed by a real person who takes responsibility for its contents. Submitters must be able to explain and maintain every line they submit.
+- The clean-room policy applies to AI-generated code too: if you cannot be sure that AI-generated code does not derive from a GPL / LGPL project, do not submit it.
+- Performance changes must come with benchmark results, not an AI's "theoretical analysis".
