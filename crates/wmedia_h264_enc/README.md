@@ -196,7 +196,7 @@ assert!(matches!(encoder.receive(), Ok(Output::End)));
 
 ## P0 constraints
 
-- Even visible dimensions, with edge replication and SPS cropping to cover non-multiple-of-16 sizes. The constructor limits picture dimensions and nominal macroblock rate for level 4.2. Constant QP has no VBV or bitrate enforcement. A signalled level does not guarantee rate conformance.
+- Even visible dimensions, with edge replication and SPS cropping to cover non-multiple-of-16 sizes. High profile signals level 4.2 when picture size and nominal macroblock rate fit, then level 5.0 for larger inputs such as 2340×1080 at 30 fps. Baseline and Main retain the level 4.2 limits. Constant QP has no VBV or bitrate enforcement. A signalled level does not guarantee rate conformance.
 - QP 0–51, Constrained Baseline, one slice, CAVLC, Intra4×4 vertical/horizontal/DC luma selection, chroma DC prediction, integer transforms and in-loop reconstruction. An oversized or unrepresentable block uses I_PCM. QP 0 is still lossy. Deblocking is disabled in the slice header.
 - One output slot. Drain it before sending again or recover the frame from `SubmitError::Full`. PTS maps directly to the configured packet time base. Raw Annex B cannot preserve arbitrary application timestamps by itself.
 - Picture buffers are reused. Output bitstreams still allocate. Use the live constructor above for inter prediction and rate control.

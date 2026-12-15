@@ -54,6 +54,30 @@ impl Codec for H264 {
     }
 }
 
+// H.264 Annex A, Table A-1. The largest supported DPB holds four
+// pictures, within both levels' DPB limits even at MaxFS.
+const L42_FRAME_MBS: u32 = 8_704;
+const L5_FRAME_MBS: u32 = 22_080;
+
+fn progressive_level(cols: u32, rows: u32, interval: TimeBase, high: bool) -> Result<u32, Error> {
+    let (num, den) = interval.ratio();
+    let fits = |limit: u32, rate: u64| {
+        let (w, h) = (u64::from(cols), u64::from(rows));
+        let area = w * h;
+        w * w <= 8 * u64::from(limit)
+            && h * h <= 8 * u64::from(limit)
+            && area <= u64::from(limit)
+            && area * u64::from(den) <= rate * u64::from(num)
+    };
+    if fits(L42_FRAME_MBS, 522_240) {
+        Ok(42)
+    } else if high && fits(L5_FRAME_MBS, 589_824) {
+        Ok(50)
+    } else {
+        Err(Error::Range)
+    }
+}
+
 enum Layout {
     Single,
     Dual,
@@ -109,14 +133,10 @@ impl ParameterSets {
         let (cols, rows) = (width.div_ceil(16), height.div_ceil(16));
         let (num, den) = interval.ratio();
         let scale = den.checked_mul(2).ok_or(Error::Range)?;
-        if (width | height) & 1 != 0
-            || cols > 263
-            || rows > 263
-            || cols * rows > 8704
-            || u64::from(cols * rows) * u64::from(den) > 522240 * u64::from(num)
-        {
+        if (width | height) & 1 != 0 {
             return Err(Error::Range);
         }
+        let level = progressive_level(cols, rows, interval, profile == 100)?;
         let mut data = Vec::new();
         let mut s = BitWriter::default();
         s.bits(profile, 8)?; // profile_idc
@@ -128,7 +148,7 @@ impl ParameterSets {
             },
             8,
         )?;
-        s.bits(42, 8)?;
+        s.bits(level, 8)?;
         s.ue(0); // SPS
         if profile == 100 {
             s.ue(1); // chroma_format_idc
@@ -255,7 +275,8 @@ pub fn independent_header(
     cabac: bool,
     first_mb: u32,
 ) -> Result<(), Error> {
-    if first_mb >= 8704 {
+    let max_mbs = if cabac { L5_FRAME_MBS } else { L42_FRAME_MBS };
+    if first_mb >= max_mbs {
         return Err(Error::Range);
     }
     write_header(w, slice, qp, 2, cabac, first_mb, Order::Inferred)
@@ -272,7 +293,10 @@ pub fn reordered_header(
     split: bool,
     poc: u8,
 ) -> Result<(), Error> {
-    if first_mb >= 8704 || (!split && first_mb != 0) || matches!(slice, Slice::Idr(_)) && poc != 0 {
+    if first_mb >= L5_FRAME_MBS
+        || (!split && first_mb != 0)
+        || matches!(slice, Slice::Idr(_)) && poc != 0
+    {
         return Err(Error::Range);
     }
     let deblock = if matches!(slice, Slice::Bidirectional(_)) {
@@ -296,7 +320,7 @@ pub fn two_reference_p_header(
     split: bool,
     poc: impl Into<Option<u8>>,
 ) -> Result<(), Error> {
-    if first_mb >= 8704 || (!split && first_mb != 0) {
+    if first_mb >= L5_FRAME_MBS || (!split && first_mb != 0) {
         return Err(Error::Range);
     }
     write_header(
@@ -337,7 +361,7 @@ pub fn pyramid_header(
     poc: u8,
     role: PyramidRole,
 ) -> Result<(), Error> {
-    if first_mb >= 8704 || (!split && first_mb != 0) {
+    if first_mb >= L5_FRAME_MBS || (!split && first_mb != 0) {
         return Err(Error::Range);
     }
     let filter = match (slice, role) {
@@ -483,6 +507,39 @@ fn write_header(
 #[cfg(test)]
 mod reordered_tests {
     use super::*;
+    #[test]
+    fn high_level_covers_wide_crops_and_bounds_the_macroblock_rate() {
+        let fps = |f| TimeBase::new(1, f).unwrap();
+        let size = Video {
+            width: 2340.try_into().unwrap(),
+            height: 1080.try_into().unwrap(),
+        };
+        for build in [
+            ParameterSets::high,
+            ParameterSets::high_dual,
+            ParameterSets::high_reordered,
+            ParameterSets::high_pyramid,
+        ] {
+            let sets = build(size, fps(30)).unwrap();
+            let units = nal::split_annex_b(&sets.data).unwrap();
+            assert_eq!(units[0][3], 50);
+            assert!(build(size, fps(60)).is_err());
+        }
+        assert!(ParameterSets::main(size, fps(30)).is_err());
+        assert_eq!(progressive_level(120, 68, fps(60), true), Ok(42));
+        assert_eq!(progressive_level(128, 72, fps(64), true), Ok(50));
+        assert_eq!(progressive_level(128, 72, fps(65), true), Err(Error::Range));
+        assert_eq!(progressive_level(421, 2, fps(30), true), Err(Error::Range));
+        assert_eq!(progressive_level(184, 120, fps(25), true), Ok(50));
+        assert_eq!(
+            progressive_level(184, 121, fps(25), true),
+            Err(Error::Range)
+        );
+        let mut w = BitWriter::default();
+        assert!(reordered_header(&mut w, Slice::Predicted(1), 22, 8800, true, 2).is_ok());
+        assert!(reordered_header(&mut w, Slice::Predicted(1), 22, L5_FRAME_MBS, true, 2).is_err());
+    }
+
     #[test]
     fn two_active_references_override_the_pps_only_for_p_slices() {
         let mut w = BitWriter::default();
