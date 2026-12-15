@@ -330,6 +330,39 @@ impl Picture {
         if self.priced_search() && hint != Mv::default() && hint != predictor {
             evaluate(hint, &mut best, &mut lowest);
         }
+        // At a motion boundary the median can hide the vector of the
+        // moving object. Seed the diamond on both sides of that boundary.
+        // Right and below have not been coded yet, so take those vectors
+        // from the collocated neighbourhood of the last reference.
+        if self.high && lowest > price * 64 {
+            let cols = r.stride / 16;
+            let right = index % cols + 1 < cols;
+            let at = |field: &[Option<[Mv; 4]>], i: usize, part: usize| {
+                field.get(i).copied().flatten().map(|m| m[part])
+            };
+            for candidate in [
+                right.then(|| at(&reference.motion, index + 1, 0)).flatten(),
+                at(&reference.motion, index + cols, 0),
+                (x != 0).then(|| at(&self.motion, index - 1, 1)).flatten(),
+                (y != 0)
+                    .then(|| at(&self.motion, index - cols, 2))
+                    .flatten(),
+                (y != 0 && right)
+                    .then(|| at(&self.motion, index - cols + 1, 2))
+                    .flatten(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if candidate != predictor
+                    && candidate != hint
+                    && candidate != best
+                    && candidate != Mv::default()
+                {
+                    evaluate(candidate, &mut best, &mut lowest);
+                }
+            }
+        }
         // A good whole-block match leaves little error for a wider search
         // to recover. Use the same QP scale as the partition decisions.
         let simple_limit = price * (width * height) as u32 / 5;
@@ -611,4 +644,43 @@ fn motion_crosses_slice_edges_but_reconstruction_keeps_local_rows() {
             assert_eq!(uv[idx], i32::from(255 - value));
         }
     }
+}
+
+#[test]
+fn motion_boundary_can_recover_a_non_median_translation() {
+    let size = wmedia_core::Video {
+        width: 96.try_into().unwrap(),
+        height: 48.try_into().unwrap(),
+    };
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let mut reference = Picture::new(size, dsp);
+    let mut current = Picture::new(size, dsp);
+    reference.high = true;
+    current.high = true;
+    let mut noise = 17u32;
+    for v in reference.y.pixels.iter_mut() {
+        noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+        *v = (noise >> 24) as u8;
+    }
+    let mut shifted = reference.y.pixels.to_vec();
+    for row in shifted.as_chunks_mut::<96>().0 {
+        row.rotate_left(29);
+    }
+    let plane = Plane {
+        data: &shifted,
+        stride: 96,
+    };
+    let idx = 8;
+    let zero = Mv::default();
+    let shift = Mv(29 * 4, 0);
+    // Stationary left and top. Only the top-right block belongs to the object.
+    current.motion[idx - 1] = Some([zero; 4]);
+    current.motion[idx - 6] = Some([zero; 4]);
+    current.motion[idx - 5] = Some([shift; 4]);
+    assert_eq!(current.predictors(idx), (zero, zero));
+    let search = |p: &mut Picture, r: &Picture| p.search(r, plane, [32, 16], idx, true, 30).mv;
+    assert_eq!(search(&mut current, &reference), [shift; 4]);
+    current.motion[idx - 5] = None;
+    reference.motion[idx + 1] = Some([shift; 4]);
+    assert_eq!(search(&mut current, &reference), [shift; 4]);
 }
