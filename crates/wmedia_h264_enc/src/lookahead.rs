@@ -235,12 +235,9 @@ impl Lookahead {
             let offset = if branch == Branch::Middle {
                 policy.qp.reference_b
             } else {
-                let next = if branch == Branch::Left || branch == Branch::Right {
-                    encoder.next_reference.wrapping_sub(1)
-                } else {
-                    encoder.next_reference
-                };
-                policy.qp.disposable(next, group.count + 1, distance)
+                policy
+                    .qp
+                    .disposable(encoder.dpb.recent_even, group.count + 1, distance)
             };
             let sibling = if remaining == 2
                 && encoder.parallel_b
@@ -248,16 +245,13 @@ impl Lookahead {
                 && encoder.executor.supports_pair()
             {
                 let layered = branch == Branch::Left;
-                let next = if layered {
-                    encoder.next_reference.wrapping_sub(1)
-                } else {
-                    encoder.next_reference
-                };
                 Some(crate::Sibling {
                     frame: &self.queue[1].frame,
                     display: group.future.0 - 1,
                     branch: if layered { Branch::Right } else { Branch::Flat },
-                    offset: policy.qp.disposable(next, group.count + 1, 1),
+                    offset: policy
+                        .qp
+                        .disposable(encoder.dpb.recent_even, group.count + 1, 1),
                 })
             } else {
                 None
@@ -401,10 +395,10 @@ impl Lookahead {
                 );
             }
             // With two short-term references a paired P can predict
-            // past the coarser anchor. Reference numbers wrap at 16,
-            // so parity survives wrap and restarts at each IDR.
+            // past the coarser anchor. Reference B pictures consume a
+            // frame_num but do not advance this alternating P policy.
             let anchor_offset = if recording && self.moving_gop {
-                policy.qp.paired_p[usize::from(encoder.next_reference.is_multiple_of(2))]
+                policy.qp.paired_p[usize::from(!encoder.dpb.recent_even)]
             } else {
                 0
             };

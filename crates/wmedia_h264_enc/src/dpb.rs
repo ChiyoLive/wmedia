@@ -42,6 +42,8 @@ pub(super) struct Dpb {
     older: Option<PictureId>,
     // A reference midpoint advances frame_num without displacing either
     // P anchor. Remember gaps across wrap and consecutive pyramids.
+    // QP parity counts only anchors, independent of frame_num.
+    pub recent_even: bool,
     after_recent: bool,
     between: bool,
 }
@@ -114,6 +116,7 @@ impl Dpb {
     }
 
     pub fn commit(&mut self, id: PictureId, keep_previous: bool) {
+        self.recent_even = id.0 == 0 || !self.recent_even;
         self.between = keep_previous && self.after_recent;
         self.after_recent = false;
         self.older = if keep_previous { self.recent } else { None };
@@ -234,4 +237,26 @@ fn selected_group_uses_the_committed_anchor_across_a_flash() {
         assert_eq!(emitted, References::Bidirectional(expected));
         assert_eq!(expected, [i + 2, 3 - i]);
     }
+}
+
+#[test]
+fn consecutive_midpoints_advance_frame_num_but_not_anchor_parity() {
+    let mut dpb = Dpb::default();
+    dpb.commit(PictureId(0), false);
+    for i in 1..=35 {
+        dpb.commit(PictureId(i * 4), true);
+        dpb.commit_middle();
+        assert_eq!(dpb.recent_even, i % 2 == 0);
+        if i >= 2 {
+            assert!(matches!(
+                dpb.pyramid_role(Slice::Predicted(1), true),
+                Some(wmedia_h264::PyramidRole::Anchor {
+                    recent_gap: 2,
+                    older_gap: Some(2)
+                })
+            ));
+        }
+    }
+    dpb.commit(PictureId(0), false);
+    assert!(dpb.recent_even);
 }

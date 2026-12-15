@@ -42,9 +42,8 @@ impl Default for TemporalQp {
 }
 
 impl TemporalQp {
-    pub(crate) fn disposable(self, next_reference: u8, span: usize, remaining: usize) -> i8 {
-        // The future anchor has already advanced frame_num. Parity survives wrap.
-        let base = if next_reference.is_multiple_of(2) {
+    pub(crate) fn disposable(self, after_even: bool, span: usize, remaining: usize) -> i8 {
+        let base = if !after_even {
             self.b_after_odd
         } else {
             self.b_after_even
@@ -263,16 +262,16 @@ impl H264Encoder {
 }
 
 #[test]
-fn temporal_positions_keep_parity_at_frame_num_wrap() {
+fn temporal_offsets_follow_anchor_parity_and_group_position() {
     let qp = TemporalQp {
         b_after_odd: 5,
         b_after_even: 7,
         outer_b_delta: 3,
         ..Default::default()
     };
-    assert_eq!(qp.disposable(0, 2, 1), 5);
-    assert_eq!(qp.disposable(3, 3, 1), 7);
-    assert_eq!([3, 2, 1].map(|n| qp.disposable(3, 4, n)), [10, 7, 10]);
+    assert_eq!(qp.disposable(false, 2, 1), 5);
+    assert_eq!(qp.disposable(true, 3, 1), 7);
+    assert_eq!([3, 2, 1].map(|n| qp.disposable(true, 4, n)), [10, 7, 10]);
 }
 
 use std::time::Duration;
