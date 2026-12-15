@@ -171,10 +171,13 @@ impl Picture {
                 self.chroma = Quant::new(Quant::chroma_qp(qp));
                 quant = Some(qp);
             }
+            // Keep the same prediction when quantization leaves a residual.
+            // Direct mode infers both lists, so there are no MVD bins.
+            let direct = can_skip && job.rdo.is_some();
             let saved = can_skip.then(|| cabac.clone());
             let coded = w.try_bounded(usize::MAX, |writer| {
                 cabac.writer(writer).b_skip(neighbours, false);
-                cabac.writer(writer).b_inter(neighbours, delta);
+                cabac.writer(writer).b_inter(neighbours, delta, direct);
                 let result = self.macroblock(
                     writer,
                     planes,
@@ -217,6 +220,7 @@ impl Picture {
                 cabac.writer(w).b_skip(neighbours, true);
                 self.meta[idx].skip = true;
             } else {
+                self.meta[idx].direct = direct;
                 all_skip = false;
             }
             changed = self.meta[idx].pattern != 0 && qp != prior;

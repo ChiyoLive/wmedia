@@ -186,10 +186,19 @@ impl Writer<'_> {
         self.bin(24 + count, skip);
     }
 
-    // B_L0, B_L1 and B_Bi with one active reference per list.
-    pub fn b_inter(&mut self, neighbours: [Option<Meta>; 2], delta: [Option<Mv>; 2]) {
-        let count = neighbours.into_iter().flatten().filter(|m| !m.skip).count();
-        self.bin(27 + count, true);
+    // B_Direct_16x16, B_L0, B_L1 and B_Bi, one active reference per list.
+    // A coded direct neighbour counts for mb_skip_flag but not for mb_type.
+    pub fn b_inter(&mut self, neighbours: [Option<Meta>; 2], delta: [Option<Mv>; 2], direct: bool) {
+        let count = neighbours
+            .into_iter()
+            .flatten()
+            .filter(|m| !m.skip && !m.direct)
+            .count();
+        self.bin(27 + count, !direct);
+        if direct {
+            debug_assert!(delta.into_iter().flatten().all(|v| v == Mv::default()));
+            return;
+        }
         if delta.iter().all(Option::is_some) {
             self.bin(30, true);
             self.bin(31, false);
@@ -493,4 +502,31 @@ fn fractional_position_includes_pending_carries_and_suppressed_first_bit() {
         assert!(state.position(&bits) > before);
     }
     assert!(pending);
+}
+
+#[test]
+fn coded_direct_has_distinct_skip_and_type_neighbour_rules() {
+    let mut state = State::new(31, true);
+    let mut bits = BitWriter::default();
+    let neighbours = [
+        Some(Meta {
+            direct: true,
+            ..Meta::default()
+        }),
+        Some(Meta {
+            skip: true,
+            ..Meta::default()
+        }),
+    ];
+    let mut expected = state.clone();
+    let mut reference = BitWriter::default();
+    let mut w = state.writer(&mut bits);
+    w.b_skip(neighbours, false);
+    w.b_inter(neighbours, [Some(Mv::default()); 2], true);
+    let mut r = expected.writer(&mut reference);
+    r.bin(25, false);
+    r.bin(27, false);
+    assert_eq!(state.models, expected.models);
+    assert_eq!(state.position(&bits), expected.position(&reference));
+    assert_eq!(state.low, expected.low);
 }

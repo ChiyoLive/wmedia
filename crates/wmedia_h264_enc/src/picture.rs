@@ -51,6 +51,7 @@ struct Meta {
     intra16: bool,
     luma_dc: bool,
     skip: bool,
+    direct: bool,
     pattern: u8,
     mvd: [Mv; 4],
     dc: [bool; 2],
