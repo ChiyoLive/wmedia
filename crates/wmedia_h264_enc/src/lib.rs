@@ -355,7 +355,11 @@ impl H264Encoder {
             qp = (qp + step).min(51);
         }
         self.joined.take();
-        if matches!(kind, Slice::Disposable(_) | Slice::Bidirectional(_)) {
+        if matches!(kind, Slice::Bidirectional(_)) {
+            for band in &mut self.bands {
+                band.present_b();
+            }
+        } else if matches!(kind, Slice::Disposable(_)) {
             // Retain a diagnostic copy across retries, without replacing
             // the pre-flash reference used for the next prediction.
             self.joined.get_or_init(|| self.gather(true));

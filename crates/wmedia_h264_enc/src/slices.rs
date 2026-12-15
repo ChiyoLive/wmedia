@@ -11,6 +11,8 @@ pub(super) struct Band {
     current: Picture,
     reference: Picture,
     past: Option<Box<Picture>>,
+    scratch: crate::picture::Scratch,
+    display_past: bool,
     neighbours: [usize; 2],
     pub rbsp: Vec<u8>,
 }
@@ -64,6 +66,8 @@ impl Band {
                     current: picture(),
                     neighbours,
                     past: None,
+                    scratch: Default::default(),
+                    display_past: false,
                     reference: picture(),
                     rbsp: Vec::with_capacity(size.width.get() as usize),
                 })
@@ -76,6 +80,8 @@ impl Band {
     }
 
     pub fn reorder(&mut self, enabled: bool) {
+        self.display_past = false;
+        self.scratch = Default::default();
         self.past = enabled.then(|| {
             let mut p = Picture::band(
                 self.size,
@@ -140,6 +146,7 @@ impl Band {
                 self.past.as_deref().ok_or(Error::Range)?,
                 &self.reference,
                 job,
+                &mut self.scratch,
             )?
         } else {
             self.current
@@ -152,8 +159,19 @@ impl Band {
         Ok(trial)
     }
 
+    // A disposable B closes the pair. Reuse the retired anchor for the
+    // next trial and keep the B reconstruction intact even if it fails.
+    pub fn present_b(&mut self) {
+        std::mem::swap(
+            &mut self.current,
+            self.past.as_deref_mut().expect("B reference pair"),
+        );
+        self.display_past = true;
+    }
+
     pub fn commit(bands: &mut [Self]) {
         for band in &mut *bands {
+            band.display_past = false;
             std::mem::swap(&mut band.current, &mut band.reference);
             if let Some(past) = band.past.as_deref_mut() {
                 std::mem::swap(&mut band.current, past);
@@ -168,6 +186,8 @@ impl Band {
     pub fn planes(&self, disposable: bool) -> [Plane<'_>; 3] {
         if disposable {
             self.current.planes()
+        } else if self.display_past {
+            self.past.as_deref().expect("last B picture").planes()
         } else {
             self.reference.planes()
         }

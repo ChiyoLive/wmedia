@@ -21,6 +21,12 @@ impl<'a> Blend<'a> {
 
 type Motion = [Option<Mv>; 2];
 
+#[derive(Default)]
+pub(crate) struct Scratch {
+    row: Vec<Motion>,
+    hints: Vec<[Mv; 2]>,
+}
+
 impl Picture {
     pub(crate) fn encode_b(
         &mut self,
@@ -29,25 +35,26 @@ impl Picture {
         past: &Picture,
         future: &Picture,
         job: Job<'_>,
+        scratch: &mut Scratch,
     ) -> Result<Trial, Error> {
         let cols = self.y.stride / 16;
         let mut cabac = cabac::State::new(job.qp, true);
         // Only the previous row and the current left neighbour are needed.
-        let mut row = vec![[None; 2]; cols];
+        let Scratch { row, hints } = scratch;
+        row.resize(cols, [None; 2]);
+        row.fill([None; 2]);
         let mut corner = [None; 2];
-        let hints: Vec<_> = (0..self.y.width)
-            .step_by(super::motion::STRIP)
-            .map(|x| {
-                let width = (self.y.width - x).min(super::motion::STRIP);
-                [past, future].map(|r| {
-                    r.y.axis_shift(planes[0], x, width, super::motion::PAN as i32)
-                })
-            })
-            .collect();
         if job.prepare {
             self.local_hints.fill(None);
-            for (slot, hint) in self.hints.iter_mut().zip(&hints) {
-                *slot = hint[0];
+            hints.clear();
+            for (i, slot) in self.hints.iter_mut().enumerate() {
+                let x = i * super::motion::STRIP;
+                let width = (self.y.width - x).min(super::motion::STRIP);
+                let pair = [past, future].map(|r| {
+                    r.y.axis_shift(planes[0], x, width, super::motion::PAN as i32)
+                });
+                *slot = pair[0];
+                hints.push(pair);
             }
         }
         let mut prior = job.qp;

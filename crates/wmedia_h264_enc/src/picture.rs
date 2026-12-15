@@ -1,5 +1,6 @@
 mod aq;
 mod bipred;
+pub(crate) use bipred::Scratch;
 mod cabac;
 mod decision;
 mod filter;
