@@ -109,16 +109,30 @@ impl Controller {
     pub fn start(&self, frame: &FrameRef<'_, Yuv420p>, idr: bool) -> u8 {
         match self.mode {
             RateControl::Cqp(q) => q,
-            RateControl::Abr { bitrate, .. } if self.applied_bitrate.is_none() => {
+            RateControl::Abr { bitrate, .. } => {
                 // Cold start from pixels per available bit. The first IDR
                 // should leave room for motion before feedback is available.
                 let (n, d) = self.interval.ratio();
                 let size = frame.size();
                 let pixels = f64::from(size.width.get()) * f64::from(size.height.get());
                 let bpp = f64::from(bitrate) * f64::from(n) / (pixels * f64::from(d));
-                (11.0 - 4.0 * bpp.log2()).round().clamp(12., 46.) as u8
+                let base = (11.0 - 4.0 * bpp.log2()).round().clamp(12., 46.) as u8;
+                // Static material cannot benefit indefinitely from a surplus.
+                // Hold a floor relative to the new target to avoid spending
+                // that surplus coding noise and the next periodic IDR.
+                if let Some(previous) = self.applied_bitrate {
+                    let drop = (6. * (f64::from(previous) / f64::from(bitrate)).log2())
+                        .round()
+                        .clamp(0., 12.) as u8;
+                    self.qp
+                        .saturating_sub(if idr { 2 } else { 0 })
+                        .saturating_add(drop)
+                        .clamp(base - 2, 51)
+                } else {
+                    base
+                }
             }
-            RateControl::Cbr { bitrate, .. } | RateControl::Abr { bitrate, .. } => {
+            RateControl::Cbr { bitrate, .. } => {
                 // React on the affected input, including a simultaneous IDR.
                 // Approximate +6 QP per halving, capped at two halvings.
                 let previous = self.applied_bitrate.unwrap_or(bitrate);

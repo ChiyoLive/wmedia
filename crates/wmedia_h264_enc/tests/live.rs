@@ -432,3 +432,36 @@ fn abr_respects_credit_without_padding_and_restarts_deterministically() {
     ));
     assert!(limited.reconstruction().is_none());
 }
+
+#[test]
+fn abr_limits_surplus_on_nearly_static_input() {
+    let size = Video {
+        width: 320.try_into().unwrap(),
+        height: 240.try_into().unwrap(),
+    };
+    let base = TimeBase::new(1, 60).unwrap();
+    let mut enc = H264Encoder::live(
+        size,
+        base,
+        base,
+        30,
+        RateControl::Abr {
+            bitrate: 160_000,
+            vbv_buffer: 160_000,
+        },
+    )
+    .unwrap();
+    let mut pool = FramePool::new(size, 1).unwrap();
+    let mut initial = 0;
+    for i in 0..64 {
+        let mut frame = pool.try_acquire().unwrap();
+        frame.plane_mut(0).unwrap().0[0..16].fill(if i % 2 == 0 { 255 } else { 0 });
+        enc.send(frame.freeze()).unwrap();
+        drain(&mut enc);
+        let qp = enc.last_qp().unwrap();
+        if i == 0 {
+            initial = qp;
+        }
+        assert!(qp + 2 >= initial);
+    }
+}
