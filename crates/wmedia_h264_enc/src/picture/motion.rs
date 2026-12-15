@@ -14,6 +14,7 @@ pub(super) struct Prediction<'a> {
     pub shape: Shape,
     pub skip: Mv,
     pub exact_luma: bool,
+    pub simple: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +53,19 @@ impl Mv {
         }
         Mv(median(a.0, b.0, c.0), median(a.1, b.1, c.1))
     }
+}
+
+// The staggered grid visits one quarter of the pixels. Keep the vector
+// penalty on the same scale, including when verifying the full candidate.
+#[inline]
+fn vector_cost(mv: Mv, predictor: Mv, price: u32, sparse: bool) -> u32 {
+    let dx = mv.0.abs_diff(predictor.0);
+    let dy = mv.1.abs_diff(predictor.1);
+    if price == 0 {
+        return (dx + dy).div_ceil(if sparse { 8 } else { 2 });
+    }
+    let cost = 2 * price * ((dx * 2 + 1).ilog2() + (dy * 2 + 1).ilog2());
+    if sparse { cost.div_ceil(4) } else { cost }
 }
 
 const RANGE: i32 = 16;
@@ -213,12 +227,17 @@ impl Picture {
         &mut self,
         reference: &'a Picture,
         plane: Plane<'_>,
-        x: usize,
-        y: usize,
+        [x, y]: [usize; 2],
         index: usize,
         subpixel: bool,
+        qp: u8,
     ) -> Prediction<'a> {
         let (predictor, skip) = self.predictors(index);
+        let price = if self.high {
+            super::decision::lambda(qp).max(1)
+        } else {
+            0
+        };
         let r = &reference.y;
         let width = (r.width - x).min(16);
         let height = (r.height - y).min(16);
@@ -246,7 +265,7 @@ impl Picture {
             {
                 return;
             }
-            let bias = (mv.0.abs_diff(predictor.0) + mv.1.abs_diff(predictor.1)).div_ceil(2);
+            let bias = vector_cost(mv, predictor, price, false);
             if bias >= *lowest {
                 return;
             }
@@ -274,9 +293,12 @@ impl Picture {
         if self.high && hint != Mv::default() && hint != predictor {
             evaluate(hint, &mut best, &mut lowest);
         }
+        // A good whole-block match leaves little error for a wider search
+        // to recover. Use the same QP scale as the partition decisions.
+        let simple_limit = price * (width * height) as u32 / 5;
         for step in [16, 8, 4] {
             for _ in 0..4 {
-                if lowest == 0 {
+                if lowest <= simple_limit {
                     break;
                 }
                 let Mv(a, b) = best;
@@ -346,8 +368,8 @@ impl Picture {
                 evaluate(candidate, &mut best, &mut lowest);
             }
         }
-        if subpixel && lowest > 0 {
-            best = reference.refine(source, [x, y], best, predictor, lowest);
+        if subpixel && lowest > simple_limit {
+            best = reference.refine(source, [x, y], best, predictor, lowest, price);
         }
         Prediction {
             reference,
@@ -355,6 +377,7 @@ impl Picture {
             mvd: [best.minus(predictor); 4],
             shape: Shape::Whole,
             skip,
+            simple: self.high && lowest <= simple_limit,
             exact_luma: lowest == 0 && width == 16 && height == 16,
         }
     }
@@ -370,6 +393,7 @@ impl Picture {
         integer: Mv,
         predictor: Mv,
         limit: u32,
+        price: u32,
     ) -> Mv {
         let coded = self.y.coded();
         let cost = |mv: Mv, sparse: bool, stop: u32| {
@@ -384,12 +408,12 @@ impl Picture {
             {
                 return u32::MAX;
             }
-            let (sampling, divisor) = if sparse {
-                (Sampling::Staggered, 8)
+            let sampling = if sparse {
+                Sampling::Staggered
             } else {
-                (Sampling::Full, 2)
+                Sampling::Full
             };
-            let bias = (mv.0.abs_diff(predictor.0) + mv.1.abs_diff(predictor.1)).div_ceil(divisor);
+            let bias = vector_cost(mv, predictor, price, sparse);
             if bias >= stop {
                 return stop;
             }
@@ -494,6 +518,6 @@ fn shared_hint_recovers_long_pan_without_widening_local_probes() {
     reference.high = true;
     current.prepare_motion(plane, &reference);
     assert_eq!(current.hints[0], Mv(-100, 0));
-    let candidate = current.search(&reference, plane, 64, 48, 52, true);
+    let candidate = current.search(&reference, plane, [64, 48], 52, true, 30);
     assert_eq!(candidate.mv, [Mv(-100, 0); 4]);
 }

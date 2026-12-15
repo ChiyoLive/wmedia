@@ -66,7 +66,7 @@ impl Picture {
         mut p: Prediction<'a>,
         qp: u8,
     ) -> Option<Prediction<'a>> {
-        if p.exact_luma {
+        if p.exact_luma || p.simple {
             return Some(p);
         }
         let cols = self.y.stride / 16;
@@ -104,7 +104,7 @@ impl Picture {
         add(p.skip);
         // Expensive blocks can nominate independent integer offsets for each
         // quadrant. Reuse the same SATD matrix for all four partition shapes.
-        let detailed = distortion > price * 48;
+        let detailed = distortion > price * if self.high { 180 } else { 48 };
         if detailed {
             for i in 0..4 {
                 add(reference.local_vector(plane, [x, y], i, p.mv[0]));
@@ -325,6 +325,7 @@ mod tests {
                 shape: Shape::Whole,
                 skip: zero,
                 exact_luma: false,
+                simple: false,
             };
             let result = current
                 .decide(

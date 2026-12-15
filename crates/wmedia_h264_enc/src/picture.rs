@@ -452,7 +452,7 @@ impl Picture {
                 quantizer = qp;
             }
             let delta = qp as i8 - previous_qp as i8;
-            let pred = reference.map(|r| self.search(r, y, mx, my, idx, tools.subpixel));
+            let pred = reference.map(|r| self.search(r, y, [mx, my], idx, tools.subpixel, qp));
             let pred = if tools.mode_decision {
                 pred.and_then(|p| self.decide(y, idx, p, qp))
             } else {

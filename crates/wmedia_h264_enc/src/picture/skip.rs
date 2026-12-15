@@ -23,7 +23,7 @@ impl Picture {
         {
             return None;
         }
-        let budget = decision::lambda(qp).pow(2) / 6;
+        let budget = decision::lambda(qp).pow(2) / 8;
         // A failed probe may write inside the current macroblock. The normal
         // path reconstructs it in full and only reads completed neighbours.
         if !self
