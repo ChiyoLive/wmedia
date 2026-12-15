@@ -90,7 +90,8 @@ impl Picture {
             reference.dsp.satd_16x16(src, dst)
         };
         let mut scratch = [[0; 16]; 16];
-        let mut candidates = [(Mv::default(), [0; 4]); 7];
+        // Whole-block winner, zero, skip, four shared hints, four local searches.
+        let mut candidates = [(Mv::default(), [0; 4]); 3 + 4 + 4];
         let mut count = 1;
         candidates[0] = (p.mv[0], score(p.mv[0], &mut trial.pred));
         let distortion = candidates[0].1.iter().sum::<u32>();
@@ -116,6 +117,24 @@ impl Picture {
         // quadrant. Reuse the same SATD matrix for all four partition shapes.
         let detailed = distortion > price * if self.priced_search() { 180 } else { 48 };
         if detailed {
+            // A vector rejected for the whole block can still explain
+            // one partition, even beyond the local search radius.
+            if self.high {
+                if x > 0
+                    && let Some(m) = self.motion[idx - 1]
+                {
+                    add(m[1]);
+                }
+                if y > 0
+                    && let Some(m) = self.motion[idx - cols]
+                {
+                    add(m[2]);
+                }
+                if let Some(m) = p.reference.motion[idx] {
+                    add(m[0]);
+                }
+                add(self.hints[x / super::motion::STRIP]);
+            }
             for i in 0..4 {
                 add(reference.local_vector(plane, [x, y], i, p.mv[0]));
             }
@@ -297,6 +316,49 @@ pub(super) fn discard(residual: Block, recon: Block, levels: &Block, price: u32)
 mod tests {
     use super::*;
     use wmedia_core::Video;
+    #[test]
+    fn partition_recovers_a_long_translation_from_the_top_neighbour() {
+        let size = Video {
+            width: 96.try_into().unwrap(),
+            height: 48.try_into().unwrap(),
+        };
+        let dsp = wmedia_dsp::h264::DspFns::scalar();
+        let mut reference = Picture::new(size, dsp);
+        let mut current = Picture::new(size, dsp);
+        current.high = true;
+        let mut noise = 7u32;
+        for v in reference.y.pixels.iter_mut() {
+            noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (noise >> 24) as u8;
+        }
+        let mut data = reference.y.pixels.to_vec();
+        let idx = 8;
+        let pan = Mv(28 * 4, 0);
+        let zero = Mv::default();
+        current.motion[idx - 6] = Some([pan; 4]);
+        for row in &mut data.as_chunks_mut::<96>().0[16..24] {
+            row.rotate_left(28);
+        }
+        let plane = Plane {
+            data: &data,
+            stride: 96,
+        };
+        let prediction = Prediction {
+            reference: &reference,
+            mv: [zero; 4],
+            mvd: [zero; 4],
+            shape: Shape::Whole,
+            skip: zero,
+            exact_luma: false,
+            simple: false,
+        };
+        let result = current
+            .decide(plane, idx, prediction, 24, &mut Default::default())
+            .unwrap();
+        assert_eq!(result.shape, Shape::Horizontal);
+        assert_eq!(result.mv, [pan, pan, zero, zero]);
+    }
+
     #[test]
     fn moving_quadrants_select_each_partition_shape() {
         let size = Video {
