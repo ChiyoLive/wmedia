@@ -92,6 +92,7 @@ pub(super) struct Lookahead {
     mode: EncodingMode,
     queue: VecDeque<Entry>,
     previous: Option<Preview>,
+    moving_gop: bool,
     pub next_rate: Option<u32>,
     last_pts: Option<i64>,
     pending_b: usize,
@@ -150,6 +151,7 @@ impl Lookahead {
     pub fn clear(&mut self) {
         self.queue.clear();
         self.previous = None;
+        self.moving_gop = false;
         self.last_pts = None;
         self.pending_b = 0;
         self.span = 0;
@@ -205,17 +207,19 @@ impl Lookahead {
                 !n.force && n.rate.is_none() && head.preview.distance(&n.preview) <= REUSE_DISTANCE
             })
             .count();
-        let adaptive =
-            encoder.rdo == Some(EncodingMode::Live) && encoder.rate.is_abr() && encoder.reordered;
-        // Early motion can hide reuse of translated detail from the
-        // fixed preview grid. Preserve a finer random-access anchor.
-        let offset = if idr
-            && adaptive
+        let live = encoder.rdo == Some(EncodingMode::Live) && encoder.rate.is_abr();
+        let recording = encoder.rdo == Some(EncodingMode::Recording) && encoder.rate.is_crf();
+        // A translated picture can remain a valuable predictor even when
+        // the fixed grid misses the match. Protect the new anchor only if
+        // its first successor is in the same scene and control interval.
+        let moving = idr
+            && encoder.reordered
             && remaining > 0
             && reuse == 0
-            && future.is_some_and(|n| !n.force && n.rate.is_none() && !head.preview.cut(&n.preview))
-        {
-            -3
+            && future
+                .is_some_and(|n| !n.force && n.rate.is_none() && !head.preview.cut(&n.preview));
+        let offset = if moving && (live || recording) {
+            if live { -3 } else { -5 }
         } else if flash && !idr {
             3
         } else if !idr && future.is_some_and(|n| n.force || head.preview.cut(&n.preview)) {
@@ -225,10 +229,10 @@ impl Lookahead {
         } else {
             0
         };
-        // Retain the existing VBV headroom check for low-amplitude motion.
-        let motion_floor = if adaptive
-            || (encoder.rdo == Some(EncodingMode::Recording) && encoder.rate.is_crf())
-        {
+        // Keep Live's conservative VBV and motion thresholds for
+        // quiet GOPs. An isolated burst should not switch the policy.
+        let adaptive = live && self.moving_gop;
+        let motion_floor = if adaptive || recording {
             1
         } else {
             REUSE_DISTANCE
@@ -274,11 +278,23 @@ impl Lookahead {
             if let Some(tree) = &mut self.tree {
                 tree.plan(&mut self.queue, count, remaining - count as u32, false);
             }
+            // With two short-term references a paired P can predict
+            // past the coarser anchor. Reference numbers wrap at 16,
+            // so parity survives wrap and restarts at each IDR.
+            let anchor_offset = if recording && self.moving_gop {
+                if encoder.next_reference.is_multiple_of(2) {
+                    -1
+                } else {
+                    4
+                }
+            } else {
+                0
+            };
             let next = &self.queue[count];
             let mut packet = encoder.encode(
                 &next.frame,
                 Slice::Predicted(encoder.next_reference),
-                0,
+                anchor_offset,
                 encoder.position + count as u32,
                 next.analysis.offsets(),
                 None,
@@ -342,6 +358,9 @@ impl Lookahead {
         if let Some(tree) = &mut self.tree {
             tree.spare = emitted.analysis;
         }
+        if idr {
+            self.moving_gop = moving;
+        }
         if !flash || idr {
             self.previous = Some(emitted.preview);
         }
@@ -369,6 +388,7 @@ impl H264Encoder {
                 mode,
                 queue: VecDeque::with_capacity(mode.lookahead() + 1),
                 previous: None,
+                moving_gop: false,
                 next_rate: None,
                 pending_b: 0,
                 span: 0,

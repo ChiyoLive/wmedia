@@ -545,7 +545,7 @@ fn longer_b_groups_preserve_decode_slots_and_stop_before_controls() {
 #[test]
 fn small_motion_pairing_respects_mode_rate_control_and_rdo() {
     use wmedia_h264_enc::{CodingTools, Entropy};
-    let next = |mode, rate, rdo, change| {
+    let next = |mode, rate, rdo, [initial, change]: [u8; 2]| {
         let mut enc = H264Encoder::high(
             size(),
             time(),
@@ -564,9 +564,11 @@ fn small_motion_pairing_respects_mode_rate_control_and_rdo() {
         enc.set_rdo(rdo).unwrap();
         enc.set_b_frames(true).unwrap();
         let mut pool = FramePool::new(size(), 3).unwrap();
-        for i in 0..3 {
-            enc.send(input(&mut pool, i, 40 + change * i as u8))
-                .unwrap();
+        for (i, value) in [40, 40 + initial, 40 + initial + change]
+            .into_iter()
+            .enumerate()
+        {
+            enc.send(input(&mut pool, i as i64, value)).unwrap();
         }
         enc.finish().unwrap();
         let Output::Ready(first) = enc.receive().unwrap() else {
@@ -582,14 +584,17 @@ fn small_motion_pairing_respects_mode_rate_control_and_rdo() {
         bitrate: 480000,
         vbv_buffer: 480000,
     };
-    assert_eq!(next(EncodingMode::Live, abr, true, 3), 2);
-    assert_eq!(next(EncodingMode::Live, abr, false, 3), 1);
-    assert_eq!(next(EncodingMode::Live, abr, true, 1), 1);
+    assert_eq!(next(EncodingMode::Live, abr, true, [3, 3]), 1);
+    assert_eq!(next(EncodingMode::Live, abr, true, [12, 3]), 2);
+    assert_eq!(next(EncodingMode::Live, abr, false, [12, 3]), 1);
+    assert_eq!(next(EncodingMode::Live, abr, true, [12, 1]), 1);
+    assert_eq!(next(EncodingMode::Live, abr, false, [3, 3]), 1);
+    assert_eq!(next(EncodingMode::Live, abr, true, [1, 1]), 1);
     let crf = RateControl::Crf(27);
-    assert_eq!(next(EncodingMode::Recording, crf, true, 3), 2);
-    assert_eq!(next(EncodingMode::Recording, crf, true, 1), 1);
-    assert_eq!(next(EncodingMode::Recording, crf, false, 3), 1);
-    assert_eq!(next(EncodingMode::Live, crf, true, 3), 1);
+    assert_eq!(next(EncodingMode::Recording, crf, true, [3, 3]), 2);
+    assert_eq!(next(EncodingMode::Recording, crf, true, [1, 1]), 1);
+    assert_eq!(next(EncodingMode::Recording, crf, false, [3, 3]), 1);
+    assert_eq!(next(EncodingMode::Live, crf, true, [3, 3]), 1);
     assert_eq!(
         next(
             EncodingMode::Recording,
@@ -598,8 +603,54 @@ fn small_motion_pairing_respects_mode_rate_control_and_rdo() {
                 vbv_buffer: 480000
             },
             true,
-            3
+            [3, 3]
         ),
         1
     );
+}
+
+#[test]
+fn recording_prices_moving_anchors_and_restarts_on_forced_idr() {
+    let mut encoder = H264Encoder::high(
+        size(),
+        time(),
+        time(),
+        60,
+        RateControl::Crf(27),
+        wmedia_h264_enc::CodingTools {
+            entropy: wmedia_h264_enc::Entropy::Cabac,
+            mode_decision: true,
+            ..Default::default()
+        },
+        1.try_into().unwrap(),
+    )
+    .unwrap();
+    encoder.set_encoding_mode(EncodingMode::Recording).unwrap();
+    encoder.set_rdo(true).unwrap();
+    encoder.set_b_frames(true).unwrap();
+    let mut pool = FramePool::new(size(), 8).unwrap();
+    for (i, luma) in [40, 52, 64, 76, 88, 100, 103, 106].into_iter().enumerate() {
+        if i == 5 {
+            encoder.request_idr();
+        }
+        encoder.send(input(&mut pool, i as i64, luma)).unwrap();
+    }
+    encoder.finish().unwrap();
+    // On a uniform plane CRF 27 gives P QP 25, IDR QP 23.
+    for (pts, qp) in [
+        (0, 18),
+        (2, 29),
+        (1, 34),
+        (4, 24),
+        (3, 34),
+        (5, 23),
+        (7, 25),
+        (6, 34),
+    ] {
+        let Output::Ready(packet) = encoder.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(packet.timing.pts, Some(pts));
+        assert_eq!(encoder.last_qp(), Some(qp));
+    }
 }
