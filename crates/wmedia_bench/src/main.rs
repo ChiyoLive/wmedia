@@ -27,6 +27,7 @@ struct Run {
     tuning: wmedia_h264_enc::Tuning,
     live_budget: Option<std::time::Duration>,
     b_frames: u8,
+    pyramid: bool,
     mb_tree: bool,
     rdo: bool,
     angular: bool,
@@ -151,6 +152,7 @@ impl Run {
         }
         if self.b_frames > 0 {
             encoder.set_max_b_frames(self.b_frames)?;
+            encoder.set_b_pyramid(self.pyramid)?;
         }
         encoder.set_tuning(self.tuning)?;
         if self.live_budget.is_some() {
@@ -236,7 +238,7 @@ impl Run {
             let required = !self.inter || t == 0 || t - last_idr >= 60;
             if pts.abs_diff(i64::from(t)) > u64::from(self.b_frames)
                 || (idr && pts != i64::from(t))
-                || dts != i64::from(t) - i64::from(self.b_frames > 0)
+                || dts != i64::from(t) - i64::from(self.b_frames > 0) - i64::from(self.pyramid)
                 || (required && !idr)
                 || (depth == 0 && idr != required)
             {
@@ -588,14 +590,35 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         tuning.qp.b_after_even = *even;
         tuning.qp.outer_b_delta = *outer;
     }
+    let pyramid = if let Some(v) = env::var_os("WMEDIA_BENCH_B_PYRAMID") {
+        if b_frames != 3 {
+            return Err("reference B requires -b3".into());
+        }
+        tuning.qp.reference_b = v.to_str().ok_or("invalid reference B QP")?.parse()?;
+        true
+    } else {
+        false
+    };
+    if let Some(v) = env::var_os("WMEDIA_BENCH_B_ANCHORS") {
+        if !mb_tree || b_frames != 3 || track != EncodingMode::Recording || !rdo {
+            return Err("anchor prices require Recording with aq-tree-b3-rdo".into());
+        }
+        let values = v
+            .to_str()
+            .ok_or("invalid group costs")?
+            .split(',')
+            .map(str::parse::<u8>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        tuning.groups.anchor_tenths = values.try_into().map_err(|_| "expected four group costs")?;
+    }
     let live_budget = env::var_os("WMEDIA_BENCH_LIVE_BUDGET_US")
         .map(|v| -> Result<_> {
             let micros = v.to_str().ok_or("invalid search budget")?.parse()?;
             Ok(std::time::Duration::from_micros(micros))
         })
         .transpose()?;
-    if tuning != Default::default() || live_budget.is_some() {
-        eprintln!("track tuning={tuning:?} live_budget={live_budget:?}");
+    if pyramid || tuning != Default::default() || live_budget.is_some() {
+        eprintln!("track tuning={tuning:?} pyramid={pyramid} live_budget={live_budget:?}");
     }
     let run = Run {
         tuning,
@@ -613,6 +636,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         tools,
         track,
         b_frames,
+        pyramid,
         mb_tree,
         rdo,
         angular,
@@ -722,6 +746,7 @@ fn main() -> Result<()> {
         tuning: Default::default(),
         live_budget: None,
         b_frames: 0,
+        pyramid: false,
         mb_tree: false,
         rdo: false,
         angular: false,

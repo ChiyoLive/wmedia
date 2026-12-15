@@ -551,6 +551,8 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         (recording, 4, 27, true, true, 0, Two),
         (recording, 2, 27, true, true, 1, One),
         (live, 2, 27, true, true, 2, Two),
+        (recording, 1, 27, false, true, 3, Two),
+        (live, 3, 27, true, true, 3, One),
     ] {
         let mut enc = IntraEncoder::high(
             size(w, h),
@@ -573,6 +575,8 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         enc.set_directional_intra(rdo).unwrap();
         enc.set_max_b_frames(limit).unwrap();
         enc.set_p_references(references).unwrap();
+        let pyramid = limit == 3 && references != Auto;
+        enc.set_b_pyramid(pyramid).unwrap();
         if rdo && limit > 0 {
             let mut tuning = enc.tuning();
             tuning.b_prediction.partition_cost = Some(3);
@@ -627,7 +631,7 @@ fn bidirectional_wrap_crop_and_forced_cut() {
             };
             assert_eq!(
                 packet.timing.dts,
-                Some(outputs as i64 - i64::from(limit > 0))
+                Some(outputs as i64 - i64::from(limit > 0) - i64::from(pyramid))
             );
             let t = packet.timing.pts.unwrap() as usize;
             assert_eq!(packet.flags.random_access, matches!(t, 0 | 5 | 134));

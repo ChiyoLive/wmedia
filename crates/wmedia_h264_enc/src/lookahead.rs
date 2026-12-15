@@ -92,6 +92,7 @@ pub(super) struct Lookahead {
     moving_gop: bool,
     pub next_rate: Option<u32>,
     last_pts: Option<i64>,
+    earlier_pts: Option<i64>,
     // A published plan and the number of B pictures yet to emit.
     pending: Option<(crate::dpb::Group, usize)>,
     max_b: usize,
@@ -105,11 +106,17 @@ impl Lookahead {
 
     // Reserve decode slots in display order. A pair exchanges frame ownership
     // while its slots stay in order, including irregular capture intervals.
-    pub fn decode_time(&self, pts: Option<i64>, step: Option<i64>) -> Option<i64> {
+    pub fn decode_time(&self, pts: Option<i64>, step: Option<i64>, pyramid: bool) -> Option<i64> {
         let pts = pts?;
         match self.last_pts {
-            Some(last) => (pts > last).then_some(last),
-            None => pts.checked_sub(step.filter(|&n| n > 0)?),
+            Some(last) if pts <= last => None,
+            Some(last) if pyramid => self.earlier_pts.or_else(|| last.checked_sub(step?)),
+            Some(last) => Some(last),
+            None => pts.checked_sub(step.filter(|&n| n > 0)?.checked_mul(if pyramid {
+                2
+            } else {
+                1
+            })?),
         }
     }
 
@@ -121,6 +128,7 @@ impl Lookahead {
         dts: Option<i64>,
         plan: bool,
     ) {
+        self.earlier_pts = self.last_pts;
         self.last_pts = pts;
         let preview = Preview::new(&frame);
         let analysis = self
@@ -149,6 +157,7 @@ impl Lookahead {
         self.queue.clear();
         self.previous = None;
         self.moving_gop = false;
+        self.earlier_pts = None;
         self.last_pts = None;
         self.pending = None;
         self.next_rate = None;
@@ -163,18 +172,40 @@ impl Lookahead {
         };
         let policy = encoder.tuning;
         if let Some((group, remaining)) = self.pending {
-            let display = group.future.0 - remaining as u32;
+            use crate::Branch;
+            // Decode P4, reference B2, B1, B3. Ownership moves only after
+            // the packet fits VBV. Retain each original DTS slot in order.
+            let (branch, index, distance) = if encoder.pyramid && group.count == 3 {
+                match remaining {
+                    3 => (Branch::Middle, 1, 2),
+                    2 => (Branch::Left, 0, 3),
+                    _ => (Branch::Right, 0, 1),
+                }
+            } else {
+                (Branch::Flat, 0, remaining)
+            };
+            let offset = if branch == Branch::Middle {
+                policy.qp.reference_b
+            } else {
+                let next = if branch == Branch::Left || branch == Branch::Right {
+                    encoder.next_reference.wrapping_sub(1)
+                } else {
+                    encoder.next_reference
+                };
+                policy.qp.disposable(next, group.count + 1, distance)
+            };
             let mut packet = encoder.encode(
-                &head.frame,
+                &self.queue[index].frame,
                 Slice::Bidirectional(encoder.next_reference),
-                policy
-                    .qp
-                    .disposable(encoder.next_reference, group.count + 1, remaining),
-                display,
-                Analysis::Bidirectional,
+                offset,
+                group.future.0 - distance as u32,
+                Analysis::Bidirectional(branch),
             )?;
             packet.timing.dts = head.dts;
-            if let Some(entry) = self.queue.pop_front()
+            if index == 1 {
+                self.queue[0].dts = self.queue[1].dts;
+            }
+            if let Some(entry) = self.queue.remove(index)
                 && let Some(tree) = &mut self.tree
             {
                 tree.spare = entry.analysis;
@@ -416,6 +447,9 @@ impl H264Encoder {
         if self.finished || self.last_qp.is_some() || self.in_flight() != 0 {
             return Err(Error::Range);
         }
+        if self.pyramid {
+            self.set_b_pyramid(false)?;
+        }
         if self.reordered && mode == EncodingMode::ZeroLatency {
             self.set_b_frames(false)?;
         }
@@ -436,6 +470,7 @@ impl H264Encoder {
                 max_b: 1,
                 tree: None,
                 last_pts: None,
+                earlier_pts: None,
             })
         });
         Ok(())
@@ -495,6 +530,9 @@ impl H264Encoder {
         if count > 3 {
             return Err(Error::Range);
         }
+        if self.pyramid && count > 0 && count < 3 {
+            self.set_b_pyramid(false)?;
+        }
         self.configure_reorder(count > 0)?;
         if let Some(q) = &mut self.lookahead {
             q.max_b = usize::from(count.max(1));
@@ -528,7 +566,32 @@ impl H264Encoder {
         {
             return Err(Error::Range);
         }
-        self.publish_layout(enabled, self.p_references)
+        self.publish_layout(enabled, false, self.p_references)
+    }
+
+    /// Use a reference midpoint in full three-B groups. Call after
+    /// `set_max_b_frames(3)` on a fresh buffered High session. This publishes
+    /// a new stream with four decoder slots and two frames of DTS lead,
+    /// including short tails. Reset preserves the choice. Changing mode or
+    /// reducing the B limit clears it.
+    pub fn set_b_pyramid(&mut self, enabled: bool) -> Result<(), Error> {
+        if self.finished
+            || self.in_flight() != 0
+            || self.last_qp.is_some()
+            || (enabled
+                && (!self.reordered || self.lookahead.as_ref().is_none_or(|l| l.max_b != 3)))
+        {
+            return Err(Error::Range);
+        }
+        if self.pyramid != enabled {
+            self.publish_layout(true, enabled, self.p_references)?;
+        }
+        Ok(())
+    }
+
+    /// Whether full three-B groups use a reference midpoint.
+    pub fn b_pyramid(&self) -> bool {
+        self.pyramid
     }
 
     /// Current software buffering policy.

@@ -176,7 +176,8 @@ impl Picture {
             let colocated = future.motion[idx];
             // With spatial direct prediction, a near-zero colocated vector
             // can zero some 8x8 partitions. Use only unambiguous whole blocks.
-            let stable = future.fine(idx).is_none()
+            let stable = job.branch != crate::Branch::Left
+                && future.fine(idx).is_none()
                 && colocated.is_none_or(|m| m.iter().all(|v| v.0.abs() > 1 || v.1.abs() > 1));
             let direct = (stable || predictor == [Mv::default(); 2]).then(|| {
                 [0, 1].map(|i| (active[i] || !active.contains(&true)).then_some(predictor[i]))

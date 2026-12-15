@@ -40,6 +40,10 @@ impl Group {
 pub(super) struct Dpb {
     recent: Option<PictureId>,
     older: Option<PictureId>,
+    // A reference midpoint advances frame_num without displacing either
+    // P anchor. Remember gaps across wrap and consecutive pyramids.
+    after_recent: bool,
+    between: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,7 +100,22 @@ impl Dpb {
         )
     }
 
+    pub fn pyramid_role(&self, kind: Slice, dual: bool) -> Option<wmedia_h264::PyramidRole> {
+        matches!(kind, Slice::Predicted(_) | Slice::Disposable(_)).then_some(
+            wmedia_h264::PyramidRole::Anchor {
+                recent_gap: 1 + u8::from(self.after_recent),
+                older_gap: dual.then_some(1 + u8::from(self.between)),
+            },
+        )
+    }
+
+    pub fn commit_middle(&mut self) {
+        self.after_recent = true;
+    }
+
     pub fn commit(&mut self, id: PictureId, keep_previous: bool) {
+        self.between = keep_previous && self.after_recent;
+        self.after_recent = false;
         self.older = if keep_previous { self.recent } else { None };
         self.recent = Some(id);
     }
@@ -122,7 +141,7 @@ impl H264Encoder {
         if !self.reordered
             && (self.p_references == PReferences::Two) != (policy == PReferences::Two)
         {
-            self.publish_layout(false, policy)?;
+            self.publish_layout(false, false, policy)?;
         }
         self.p_references = policy;
         Ok(())
@@ -139,9 +158,12 @@ impl H264Encoder {
     pub(super) fn publish_layout(
         &mut self,
         reordered: bool,
+        pyramid: bool,
         policy: PReferences,
     ) -> Result<(), Error> {
-        let constructor = if reordered {
+        let constructor = if pyramid {
+            super::ParameterSets::high_pyramid
+        } else if reordered {
             super::ParameterSets::high_reordered
         } else if policy == PReferences::Two {
             super::ParameterSets::high_dual
@@ -151,6 +173,7 @@ impl H264Encoder {
         let sets = constructor(self.stream.media, self.period)?;
         self.stream = super::StreamDesc::for_codec::<super::H264>(&sets, self.stream.time_base);
         self.reordered = reordered;
+        self.pyramid = pyramid;
         self.dpb = Dpb::default();
         for band in &mut self.bands {
             band.clear_reorder()

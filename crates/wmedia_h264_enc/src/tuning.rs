@@ -11,6 +11,8 @@ pub struct TemporalQp {
     pub b_after_even: i8,
     /// Additional offset for pictures off the midpoint in a three-B group.
     pub outer_b_delta: i8,
+    /// Offset from nominal QP for a reference B midpoint.
+    pub reference_b: i8,
     /// Moving GOP, Live ABR.
     pub live_idr: i8,
     /// Moving GOP, Recording CRF.
@@ -29,6 +31,7 @@ impl Default for TemporalQp {
             b_after_odd: 9,
             b_after_even: 9,
             outer_b_delta: 0,
+            reference_b: 3,
             live_idr: -3,
             recording_idr: -5,
             paired_p: [4, -1],
@@ -244,6 +247,7 @@ impl H264Encoder {
                 q.b_after_even,
                 q.b_after_odd,
                 q.outer_b_delta,
+                q.reference_b,
             ]
             .iter()
             .any(|p| p.unsigned_abs() > 51)

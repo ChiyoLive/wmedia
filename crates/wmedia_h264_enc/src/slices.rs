@@ -7,6 +7,7 @@ use wmedia_h264::{Slice, bits::BitWriter, independent_header, progressive_header
 enum Display {
     Anchor,
     Intermediate,
+    Middle,
     Last,
 }
 
@@ -20,6 +21,7 @@ pub(super) struct Band {
     scratch: crate::picture::Scratch,
     display: Display,
     intermediate: Option<Box<Picture>>,
+    middle: Option<Box<Picture>>,
     neighbours: [usize; 2],
     pub rbsp: Vec<u8>,
 }
@@ -28,6 +30,8 @@ pub(super) struct Band {
 pub(super) struct Job<'a> {
     pub temporal: Option<&'a [i8]>,
     pub references: References,
+    pub branch: crate::Branch,
+    pub role: Option<wmedia_h264::PyramidRole>,
     pub frame: &'a FrameRef<'a, Yuv420p>,
     pub kind: Slice,
     pub poc: Option<u8>,
@@ -83,6 +87,7 @@ impl Band {
                     scratch: Default::default(),
                     display: Display::Anchor,
                     intermediate: None,
+                    middle: None,
                     reference: picture(),
                     rbsp: Vec::with_capacity(size.width.get() as usize),
                 })
@@ -101,6 +106,7 @@ impl Band {
 
     pub fn clear_reorder(&mut self) {
         self.display = Display::Anchor;
+        self.middle = None;
         self.intermediate = None;
         self.scratch = Default::default();
         self.past = None;
@@ -162,7 +168,17 @@ impl Band {
         } else {
             None
         };
-        if let (Some(_), Slice::Predicted(num)) = (older, job.kind) {
+        if let Some(role) = job.role {
+            wmedia_h264::pyramid_header(
+                &mut writer,
+                job.kind,
+                job.qp,
+                self.first,
+                job.split,
+                job.poc.ok_or(Error::Range)?,
+                role,
+            )?;
+        } else if let (Some(_), Slice::Predicted(num)) = (older, job.kind) {
             wmedia_h264::two_reference_p_header(
                 &mut writer,
                 num,
@@ -186,11 +202,21 @@ impl Band {
             progressive_header(&mut writer, job.kind, job.qp, job.filter, cabac)?;
         }
         let trial = if b {
+            let past = if job.branch == crate::Branch::Right {
+                self.middle.as_deref()
+            } else {
+                self.past.as_deref()
+            };
+            let future = if job.branch == crate::Branch::Left {
+                self.middle.as_deref().ok_or(Error::Range)?
+            } else {
+                &self.reference
+            };
             self.current.encode_b(
                 &mut writer,
                 planes,
-                self.past.as_deref().ok_or(Error::Range)?,
-                &self.reference,
+                past.ok_or(Error::Range)?,
+                future,
                 job,
                 &mut self.scratch,
             )?
@@ -227,6 +253,20 @@ impl Band {
         std::mem::swap(&mut self.current, slot.as_mut());
     }
 
+    pub fn commit_middle(bands: &mut [Self]) {
+        for band in &mut *bands {
+            band.present_b(true);
+            std::mem::swap(&mut band.middle, &mut band.intermediate);
+            band.display = Display::Middle;
+        }
+        for i in 1..bands.len() {
+            let (above, below) = bands.split_at_mut(i);
+            Picture::link_rows(
+                above[i - 1].middle.as_mut().unwrap(),
+                below[0].middle.as_mut().unwrap(),
+            );
+        }
+    }
     pub fn commit(bands: &mut [Self], keep_previous: bool) {
         for band in &mut *bands {
             band.display = Display::Anchor;
@@ -249,6 +289,7 @@ impl Band {
         } else {
             match self.display {
                 Display::Anchor => self.reference.planes(),
+                Display::Middle => self.middle.as_deref().expect("reference B").planes(),
                 Display::Last => self.past.as_deref().expect("last B picture").planes(),
                 Display::Intermediate => self
                     .intermediate

@@ -756,3 +756,61 @@ fn p_capacity_and_reordering_publish_independent_stream_snapshots() {
     assert_eq!(e.p_references(), PReferences::Two);
     assert_eq!(e.stream().codec.init_data, dual.codec.init_data);
 }
+
+#[test]
+fn reference_midpoint_retains_irregular_decode_slots_and_reset_policy() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let mut e = H264Encoder::high(
+        size(),
+        time(),
+        time(),
+        30,
+        RateControl::Cqp(25),
+        CodingTools {
+            entropy: Entropy::Cabac,
+            ..Default::default()
+        },
+        1.try_into().unwrap(),
+    )
+    .unwrap();
+    e.set_encoding_mode(EncodingMode::Recording).unwrap();
+    e.set_max_b_frames(2).unwrap();
+    assert!(e.set_b_pyramid(true).is_err());
+    e.set_max_b_frames(3).unwrap();
+    let flat = e.stream().clone();
+    e.set_b_pyramid(true).unwrap();
+    let pyramid = e.stream().clone();
+    assert_ne!(flat.codec.init_data, pyramid.codec.init_data);
+    let mut pool = FramePool::new(size(), 10).unwrap();
+    assert!(e.send(input(&mut pool, i64::MIN + 1, 20)).is_err());
+    let pts = [5, 9, 10, 23, 33, 44, 45, 50, 63, 74];
+    for (i, t) in pts.into_iter().enumerate() {
+        if i == 8 {
+            e.request_idr();
+        }
+        e.send(input(&mut pool, t, 20 + 10 * (i % 4) as u8))
+            .unwrap();
+    }
+    assert!(e.set_b_pyramid(false).is_err());
+    e.finish().unwrap();
+    for (i, k) in [0, 4, 2, 1, 3, 7, 5, 6, 8, 9].into_iter().enumerate() {
+        let Output::Ready(packet) = e.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(packet.timing.pts, Some(pts[k]));
+        assert_eq!(
+            packet.timing.dts,
+            Some(if i < 2 { 3 + i as i64 } else { pts[i - 2] })
+        );
+        assert!(std::sync::Arc::ptr_eq(&packet.stream, &pyramid));
+        if matches!(k, 1..=3) {
+            assert_eq!(packet.data[4] >> 5, u8::from(k == 2) * 2);
+        }
+    }
+    assert_eq!(e.in_flight(), 0);
+    e.reset().unwrap();
+    assert!(e.b_pyramid());
+    e.set_max_b_frames(2).unwrap();
+    assert!(!e.b_pyramid());
+    assert_eq!(e.stream().codec.init_data, flat.codec.init_data);
+}

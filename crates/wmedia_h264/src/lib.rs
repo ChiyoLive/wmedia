@@ -58,6 +58,7 @@ enum Layout {
     Single,
     Dual,
     Reordered,
+    Pyramid,
 }
 
 impl ParameterSets {
@@ -83,6 +84,12 @@ impl ParameterSets {
         Self::progressive(size, interval, 100, Layout::Reordered)
     }
 
+    /// High profile with a reference midpoint in three-B groups.
+    /// Two pictures of reordering and up to four short-term references.
+    pub fn high_pyramid(size: Video, interval: TimeBase) -> Result<Self, Error> {
+        Self::progressive(size, interval, 100, Layout::Pyramid)
+    }
+
     /// High profile with two short-term references, no B pictures and
     /// display order inferred from frame_num. No DTS shift is required.
     pub fn high_dual(size: Video, interval: TimeBase) -> Result<Self, Error> {
@@ -95,7 +102,8 @@ impl ParameterSets {
         profile: u32,
         layout: Layout,
     ) -> Result<Self, Error> {
-        let reorder = matches!(layout, Layout::Reordered);
+        let pyramid = matches!(layout, Layout::Pyramid);
+        let reorder = pyramid || matches!(layout, Layout::Reordered);
         let cabac = profile != 66;
         let (width, height) = (size.width.get(), size.height.get());
         let (cols, rows) = (width.div_ceil(16), height.div_ceil(16));
@@ -133,7 +141,7 @@ impl ParameterSets {
         if reorder {
             s.ue(0);
             s.ue(4); // log2_max_pic_order_cnt_lsb_minus4
-            s.ue(2);
+            s.ue(if pyramid { 4 } else { 2 });
         } else {
             s.ue(2); // POC derived from frame_num
             s.ue(if matches!(layout, Layout::Dual) { 2 } else { 1 });
@@ -161,7 +169,14 @@ impl ParameterSets {
         s.flag(restricted);
         if restricted {
             s.flag(true); // motion_vectors_over_pic_boundaries_flag
-            for n in [2, 1, 16, 16, u32::from(reorder), 2] {
+            for n in [
+                2,
+                1,
+                16,
+                16,
+                u32::from(reorder) + u32::from(pyramid),
+                if pyramid { 4 } else { 2 },
+            ] {
                 s.ue(n);
             }
         }
@@ -295,10 +310,69 @@ pub fn two_reference_p_header(
     )
 }
 
+/// Reference-list syntax for a stream created with [ParameterSets::high_pyramid].
+#[derive(Clone, Copy)]
+pub enum PyramidRole {
+    /// A reference B picture. Use a nonzero nal_ref_idc.
+    Middle,
+    /// P prediction skips intervening B references. Each backward gap
+    /// counts reference pictures since the preceding list entry, starting
+    /// from the current frame_num. Each gap must be one or two.
+    Anchor {
+        /// Distance to the newest P or IDR.
+        recent_gap: u8,
+        /// Distance from the newest anchor to the second one, if active.
+        older_gap: Option<u8>,
+    },
+}
+
+/// Encode the midpoint or explicitly select P anchors. Use [reordered_header]
+/// for IDRs and disposable B pictures. Midpoints disable in-loop filtering.
+pub fn pyramid_header(
+    w: &mut BitWriter,
+    slice: Slice,
+    qp: u8,
+    first_mb: u32,
+    split: bool,
+    poc: u8,
+    role: PyramidRole,
+) -> Result<(), Error> {
+    if first_mb >= 8704 || (!split && first_mb != 0) {
+        return Err(Error::Range);
+    }
+    let filter = match (slice, role) {
+        (Slice::Bidirectional(_), PyramidRole::Middle) => 1,
+        (
+            Slice::Predicted(_) | Slice::Disposable(_),
+            PyramidRole::Anchor {
+                recent_gap: 1..=2,
+                older_gap: None | Some(1..=2),
+            },
+        ) => {
+            if split {
+                2
+            } else {
+                0
+            }
+        }
+        _ => return Err(Error::Range),
+    };
+    write_header(
+        w,
+        slice,
+        qp,
+        filter,
+        true,
+        first_mb,
+        Order::Pyramid(poc, role),
+    )
+}
+
 enum Order {
     Inferred,
     Explicit(u8),
     Dual(Option<u8>),
+    Pyramid(u8, PyramidRole),
 }
 
 fn write_header(
@@ -314,6 +388,16 @@ fn write_header(
         Order::Inferred => (None, false),
         Order::Explicit(n) => (Some(n), false),
         Order::Dual(n) => (n, true),
+        Order::Pyramid(n, role) => (
+            Some(n),
+            matches!(
+                role,
+                PyramidRole::Anchor {
+                    older_gap: Some(_),
+                    ..
+                }
+            ),
+        ),
     };
     let b = matches!(slice, Slice::Bidirectional(_));
     if b && poc.is_none()
@@ -353,11 +437,30 @@ fn write_header(
             if two {
                 w.ue(1); // num_ref_idx_l0_active_minus1
             }
-            w.flag(false); // default list 0 order
+            if let Order::Pyramid(
+                _,
+                PyramidRole::Anchor {
+                    recent_gap,
+                    older_gap,
+                },
+            ) = order
+                && (recent_gap != 1 || older_gap == Some(2))
+            {
+                w.flag(true);
+                for gap in [Some(recent_gap), older_gap].into_iter().flatten() {
+                    w.ue(0);
+                    w.ue(u32::from(gap - 1));
+                }
+                w.ue(3);
+            } else {
+                w.flag(false);
+            }
             if b {
                 w.flag(false);
             } // list 1
-            if matches!(slice, Slice::Predicted(_)) {
+            if matches!(slice, Slice::Predicted(_))
+                || matches!(order, Order::Pyramid(_, PyramidRole::Middle))
+            {
                 w.flag(false);
             }
             if cabac {

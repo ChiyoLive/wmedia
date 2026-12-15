@@ -66,6 +66,7 @@ pub struct H264Encoder {
     dpb: dpb::Dpb,
     p_references: PReferences,
     reordered: bool,
+    pyramid: bool,
     interval: u32,
     position: u32,
     next_reference: u8,
@@ -77,14 +78,22 @@ pub struct H264Encoder {
     finished: bool,
 }
 
-// A disposable B has two prediction distances. Only anchors can
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Branch {
+    Flat,
+    Middle,
+    Left,
+    Right,
+}
+
+// A B picture has two prediction distances. Only anchors can
 // consume an AQ map or use a scene-level stationary hint.
 enum Analysis<'a> {
     Anchor {
         temporal: Option<&'a [i8]>,
         stationary: bool,
     },
-    Bidirectional,
+    Bidirectional(Branch),
 }
 
 impl H264Encoder {
@@ -218,6 +227,7 @@ impl H264Encoder {
             dpb: Default::default(),
             p_references: PReferences::Auto,
             reordered: false,
+            pyramid: false,
             interval: keyframe_interval,
             position: 0,
             next_reference: 1,
@@ -312,7 +322,12 @@ impl H264Encoder {
     ) -> Result<Packet<Video>, Error> {
         let pts = Self::pts(self.stream.time_base, input)?;
         let idr = matches!(kind, Slice::Idr(_));
+        let branch = match analysis {
+            Analysis::Bidirectional(b) => b,
+            _ => Branch::Flat,
+        };
         let nal_header = match kind {
+            Slice::Bidirectional(_) if branch == Branch::Middle => 0x41,
             Slice::Idr(_) => 0x65,
             Slice::Predicted(_) => 0x41,
             Slice::Disposable(_) | Slice::Bidirectional(_) => 0x01,
@@ -320,13 +335,27 @@ impl H264Encoder {
         let frame = input.view();
         let picture = PictureId(display);
         let dual = self.dual_search();
-        let references = self.dpb.references(kind, picture, dual)?;
+        let mut references = self.dpb.references(kind, picture, dual)?;
+        if let References::Bidirectional([left, right]) = references {
+            references = References::Bidirectional(match branch {
+                Branch::Left => [left, 1],
+                Branch::Right => [1, right],
+                _ => [left, right],
+            });
+        }
+        let role = if branch == Branch::Middle {
+            Some(wmedia_h264::PyramidRole::Middle)
+        } else if self.pyramid {
+            self.dpb.pyramid_role(kind, references == References::Both)
+        } else {
+            None
+        };
         let (temporal, stationary) = match analysis {
             Analysis::Anchor {
                 temporal,
                 stationary,
             } => (temporal, stationary),
-            Analysis::Bidirectional => (None, false),
+            Analysis::Bidirectional(_) => (None, false),
         };
         let search = self.effective_motion_tuning();
         let nominal = self.rate.start(&frame, idr);
@@ -353,6 +382,8 @@ impl H264Encoder {
                     frame: &frame,
                     temporal,
                     references,
+                    branch,
+                    role,
                     kind,
                     poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
                     tools: self.tools,
@@ -401,8 +432,12 @@ impl H264Encoder {
             qp = (qp + step).min(51);
         }
         self.joined.take();
-        if let References::Bidirectional([_, remaining]) = references {
-            let keep = remaining > 1 || dual;
+        if branch == Branch::Middle {
+            slices::Band::commit_middle(&mut self.bands);
+            self.dpb.commit_middle();
+            self.next_reference = (self.next_reference + 1) % 16;
+        } else if let References::Bidirectional([_, remaining]) = references {
+            let keep = branch == Branch::Left || remaining > 1 || dual;
             for band in &mut self.bands {
                 band.present_b(keep)
             }
@@ -489,7 +524,7 @@ impl Encoder for H264Encoder {
                 let step = self
                     .period
                     .rescale(1, self.stream.time_base, Rounding::Nearest);
-                let Some(decode) = queue.decode_time(pts, step) else {
+                let Some(decode) = queue.decode_time(pts, step, self.pyramid) else {
                     return Err(SubmitError::Failed(frame, Error::Range));
                 };
                 Some(decode)
