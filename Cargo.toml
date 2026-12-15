@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "tests/external_codec"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+bytes = "1"
+wmedia_core = { version = "0.1.0", path = "crates/wmedia_core" }
+wmedia_dsp = { version = "0.1.0", path = "crates/wmedia_dsp" }
+wmedia_h264 = { version = "0.1.0", path = "crates/wmedia_h264" }
+wmedia_h264_enc = { version = "0.1.0", path = "crates/wmedia_h264_enc" }
+wmedia_h264_dec = { version = "0.1.0", path = "crates/wmedia_h264_dec" }
+wmedia_format = { version = "0.1.0", path = "crates/wmedia_format" }
+wmedia_scale = { version = "0.1.0", path = "crates/wmedia_scale" }
+wmedia_audio = { version = "0.1.0", path = "crates/wmedia_audio" }
+wmedia_hw = { version = "0.1.0", path = "crates/wmedia_hw" }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"

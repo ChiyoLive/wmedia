@@ -1,0 +1,14 @@
+[package]
+name = "wmedia_h264_enc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Software H.264 encoding and live controls. No muxing or transport."
+
+[lints]
+workspace = true
+
+[dependencies]
+wmedia_core.workspace = true
+wmedia_dsp.workspace = true
+wmedia_h264.workspace = true

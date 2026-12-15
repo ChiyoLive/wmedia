@@ -1,0 +1,12 @@
+[package]
+name = "wmedia_audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Resampling and audio codec adaptation. No device management or mixing policy."
+
+[lints]
+workspace = true
+
+[dependencies]
+wmedia_core.workspace = true

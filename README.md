@@ -6,6 +6,13 @@ wmedia is a Rust-native audio and video processing ecosystem, released under the
 
 Parts of it are already in use, and proven, in our cross-platform cloud live production software [ChiyoCast](https://chiyocast.com). The repository as a whole, however, is still at an early stage, and its APIs may change incompatibly at any time.
 
+The P0 scaffold includes a runnable [core example](crates/wmedia_core/README.md) and [third-party codec interoperability tests](crates/wmedia_format/tests/interop.rs). Real codecs, container IO and the benchmark harness are still planned.
+
+```sh
+cargo build --workspace --locked
+cargo test --workspace --all-features --release --locked
+```
+
 ## Vision
 
 Make FFmpeg unnecessary for Rust developers.
@@ -25,6 +32,12 @@ Today, almost every Rust media project ends up linking FFmpeg. Cross-compiling a
 - Make every component an independent crate that can be used on its own, or combined as needed through the `wmedia` facade crate.
 - Support native platforms and WebAssembly from the same code.
 - Make software implementations perform on par with the industry's best, while offering a unified interface to each platform's hardware codecs.
+
+**How do we test whether the ecosystem is open enough?**
+
+Suppose a third party implements a new codec in an independent crate with `wmedia_core` as its only wmedia dependency. Can it work with existing muxers, demuxers, pixel and audio processors, hardware backends, and applications?
+
+Our goal is for third-party and built-in codecs to use the same public interfaces. Components that support the same media formats should work together directly. Independent crates should also be able to supply container mappings for new formats without changes to `wmedia_core`.
 
 ### Goals for the first release
 
@@ -82,9 +95,11 @@ See the [design document](DESIGN.md) for the architecture and trade-offs in deta
 | P0 | Core types, H.264 bitstream writing, benchmark harness; an intra-only encoder |
 | P1 | P-frames, motion estimation, rate control; MP4 / fMP4 / FLV muxing |
 | P2 | SIMD (AVX2 / NEON / simd128), multithreading, CABAC, AQ; **reach the x264 target** |
-| P3 | In production in ChiyoCast; H.264 decoder, MP4 demuxing, pixel processing |
+| P3 | Validate integration with ChiyoCast; H.264 decoder, MP4 demuxing, pixel processing |
 | P4 | Platform hardware backends, audio components |
 | P5 | B-frames, lookahead, trellis and other high-quality features for recording |
+
+ChiyoCast is the first real-world application we use to validate the design. Shipping the first release of wmedia and removing FFmpeg entirely from ChiyoCast are separate milestones.
 
 ## License and intellectual property
 

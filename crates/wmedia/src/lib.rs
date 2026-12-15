@@ -1,0 +1,19 @@
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
+#[cfg(feature = "audio")]
+pub use wmedia_audio as audio;
+pub use wmedia_core as core;
+#[cfg(feature = "dsp")]
+pub use wmedia_dsp as dsp;
+#[cfg(feature = "format")]
+pub use wmedia_format as format;
+#[cfg(feature = "h264")]
+pub use wmedia_h264 as h264;
+#[cfg(feature = "h264_dec")]
+pub use wmedia_h264_dec as h264_dec;
+#[cfg(feature = "h264_enc")]
+pub use wmedia_h264_enc as h264_enc;
+#[cfg(feature = "hw")]
+pub use wmedia_hw as hw;
+#[cfg(feature = "scale")]
+pub use wmedia_scale as scale;

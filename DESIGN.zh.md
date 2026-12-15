@@ -2,7 +2,7 @@
 
 [English](DESIGN.md) | 简体中文
 
-> 状态：草案（v0）
+> 状态：设计草案 v1，已建立 P0 骨架
 > 许可证：Apache-2.0
 > 命名约定：crate、模块、文件名一律使用下划线 `_`，不使用连字符 `-`。
 
@@ -10,22 +10,24 @@
 
 wmedia 是一套纯 Rust 的音视频处理生态，目标是在 Rust 生态内闭环地提供 FFmpeg 级别的能力：编解码、封装/解封装、像素与音频处理、平台硬件加速。
 
-它是一个**独立的开源项目**，但第一个用户是 `chiyocast_desktop`（直播/录制桌面软件）。第一版的范围由 chiyocast_desktop 脱离 FFmpeg 所需的能力决定。
+wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据，以 `chiyocast_universal` 的原生端和浏览器端为首个真实应用参考。`chiyocast_desktop` 提供历史用例和回归测试。wmedia 发布与 ChiyoCast 完全移除 FFmpeg 独立验收。
+
+**生态验收标准**是第三方能在独立 crate 中实现编解码器，在 wmedia 生态内仅依赖 `wmedia_core`，通过公开接口接入支持相应格式的组件。新格式的容器映射可以单独实现。库不依赖 ChiyoCast 的工程模型、时钟、网络或渲染器。
 
 ### 1.1 第一版的核心交付物
 
 **一个纯 Rust 的 H.264 软件编码器，速度与压缩效率对标 x264。**
 
-背景：chiyocast_desktop 目前的软件编码依赖 openh264，画质和效率都很差，用户实际上只能依赖硬件编码（NVENC/QSV/AMF）。没有可用独显或驱动有问题的用户等于没有软件编码可用。
+软件路径要覆盖硬件不可用、驱动初始化失败和需要可重复编码的场景。使用同一组输入和验收条件验证各后端。
 
 ### 1.2 第一版的配套能力
 
-为了让 chiyocast_desktop 能真正移除 `ac-ffmpeg`，第一版还需要：
+以一条完整的音视频处理路径检验组件之间的组合能力。
 
 - H.264 解码（WebRTC/SRT 订阅、导入视频）
 - MP4 / fMP4 / FLV 封装，MP4/MOV 解封装
 - 像素格式转换与缩放（yuv420p / nv12 / bgra / rgba）
-- 音频：Opus 编解码、AAC 编解码（见 §8.2 的取舍）
+- 音频重采样、Opus 编解码、平台 AAC 编码与 AAC 解码适配（§8.2）
 - 平台硬件编解码后端（VideoToolbox、Media Foundation、WebCodecs）
 
 ### 1.3 支持平台
@@ -67,41 +69,52 @@ wmedia 以 **Apache-2.0** 发布，因此：
 
 ## 3. 整体架构
 
-```
-                         ┌──────────────────────────┐
-                         │          wmedia          │  门面 crate，feature 组合
-                         └────────────┬─────────────┘
-   ┌──────────────┬───────────────┬───┴──────────┬──────────────┬─────────────┐
-   │ wmedia_format│ wmedia_h264   │ wmedia_scale │ wmedia_audio │ wmedia_hw   │
-   │ (sans-IO)    │ _enc / _dec   │              │              │             │
-   └──────┬───────┴──────┬────────┴──────┬───────┴──────┬───────┴──────┬──────┘
-          │       ┌──────┴──────┐        │              │              │
-          │       │ wmedia_h264 │ 码流读写、表、参数集                  │
-          │       └──────┬──────┘        │              │              │
-          │       ┌──────┴──────┐        │              │              │
-          │       │ wmedia_dsp  │◄───────┘  SIMD kernel + 运行时分发     │
-          │       └──────┬──────┘                                      │
-   ┌──────┴──────────────┴─────────────────────────────────────────────┴──┐
-   │                            wmedia_core                               │
-   │   Packet / Frame<P> / AnyFrame / Rational / Timestamp / 帧池 / 错误    │
-   └──────────────────────────────────────────────────────────────────────┘
+Cargo workspace 采用 Rust 2024。门面 `wmedia` 默认仅导出 `wmedia_core`，通过同名模块 feature 启用其他组件，例如 `format`、`h264_enc`。默认软件实现保持纯 Rust，平台 API 和第三方原生库分别显式启用。任何路径都不链接或捆绑 FFmpeg、x264。
+
+当前骨架提供核心类型、CPU 帧池、时间换算、会话 trait 和 MP4 映射接口。其余组件仅建立依赖边界。下文的算法、平台支持、builder 和性能目标是开发计划。
+
+箭头从使用方指向依赖项。图中展开了门面的可选组件，第三方适配器在应用侧组合。
+
+```mermaid
+flowchart TD
+    app["Application"] --> facade["wmedia"]
+    facade --> enc["wmedia_h264_enc / wmedia_h264_dec"]
+    facade --> scale["wmedia_scale"]
+    facade --> fmt["wmedia_format"]
+    facade --> back["wmedia_audio / wmedia_hw"]
+    enc --> syntax["wmedia_h264"]
+    enc --> dsp["wmedia_dsp"]
+    scale --> dsp
+    scale --> core["wmedia_core"]
+    enc --> core
+    facade --> core
+    syntax --> core
+    dsp --> core
+    fmt --> core
+    back --> core
+    app --> adapter["Third-party mapping"]
+    adapter --> fmt
+    adapter --> ext["Third-party codec"]
+    ext --> core
 ```
 
 ### 3.1 crate 划分
 
 | crate | 职责 | 依赖 |
 |---|---|---|
-| `wmedia_core` | 基础类型：`Packet`、`Frame<P>`、`AnyFrame`、`Rational`、`Timestamp`、像素/采样格式、帧池、`Encoder`/`Decoder` trait、错误 | `bytes` |
+| `wmedia_core` | 开放的 `Codec` 契约、流描述、包、帧与池、时间、编解码会话 | `bytes` |
 | `wmedia_dsp` | 所有 SIMD 热点 kernel 及运行时 CPU 特性分发 | core |
 | `wmedia_h264` | H.264 码流读写（bit reader/writer、Exp-Golomb）、NAL、SPS/PPS/slice header、Annex B ↔ AVCC、`avcC`、CAVLC/CABAC 表 | core |
 | `wmedia_h264_enc` | H.264 软件编码器 | core, dsp, h264 |
 | `wmedia_h264_dec` | H.264 软件解码器 | core, dsp, h264 |
-| `wmedia_format` | sans-IO 的封装/解封装：mp4、fmp4、flv（之后 mpegts、mkv） | core, h264（仅参数集） |
+| `wmedia_format` | sans-IO 容器和独立格式映射，MP4、fMP4、FLV，之后 MPEG-TS | core |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
 | `wmedia_audio` | 重采样；Opus、平台 AAC 的适配层 | core |
 | `wmedia_hw` | 平台硬件后端：VideoToolbox、Media Foundation、WebCodecs | core |
-| `wmedia` | 门面 crate，按 feature 重新导出 | 全部（可选） |
+| `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
 | `wmedia_bench` | 对比 x264 / FFmpeg 的 benchmark 与质量测试台（不发布） | — |
+
+[第三方测试 crate](tests/external_codec) 只依赖 core。[互操作测试](crates/wmedia_format/tests/interop.rs) 在外部实现映射，通过公开接口验证提交重试、配置切换、消费者晚加入和快照共享。测试使用合成负载，不代表已能编解码或写入 MP4。
 
 ## 4. H.264 软件编码器（`wmedia_h264_enc`）
 
@@ -119,6 +132,8 @@ wmedia 以 **Apache-2.0** 发布，因此：
 - 每个序列跑 4 个以上码率点，输出 fps 和 BD-rate 曲线。
 - 必须在 Windows x86_64（AVX2）和 Apple Silicon（NEON）两类机器上测试。
 - 测试台在第一周就要建好（见 §10 P0），之后每个 PR 都能看到性能和画质变化。
+
+固定参考程序版本、完整命令、输入摘要、GOP、VBV、线程预算、计时范围和重复次数。P0 在对比前公布同速容差、候选设置选择规则、三项指标的聚合与通过判据、质量区间和插值方法。无共同质量区间时标记不可比并补测。另报 p95/p99 提交至产出耗时、超时比例、在途帧数、强制 IDR 峰值、码率收敛及多路共享池负载。
 
 ### 4.2 功能范围
 
@@ -142,7 +157,7 @@ wmedia 以 **Apache-2.0** 发布，因此：
 - **运行时修改码率**（拥塞控制、WebRTC 带宽反馈），不重建编码器。
 - **强制 IDR**（WebRTC PLI/FIR、推流重连）。
 - **周期性帧内刷新**（intra refresh），平滑码率峰值、降低延迟。
-- **单帧零延迟输出**：zerolatency 模式下 `send_frame` 后立刻能拿到该帧的码流。
+- **软件零帧延迟输出**：`ZeroLatency` 模式下 `send` 成功后即可 `receive` 该帧码流。
 - 可选的 **最大 slice 字节数**，便于 RTP 分包。
 
 ### 4.4 预设
@@ -154,7 +169,7 @@ pub enum Preset { UltraFast, SuperFast, VeryFast, Faster, Fast, Medium }
 pub enum Tune { None, ZeroLatency, Film, Animation, Screen }
 ```
 
-第一版只保证 `UltraFast..=Faster` 搭配 `ZeroLatency` 的质量与速度目标。
+第一版的验收基线是 `VeryFast` 搭配 `ZeroLatency`。其他预设单独跟踪。
 
 ## 5. 性能架构
 
@@ -197,21 +212,21 @@ kernel 清单（第一版）：
 
 ### 5.2 内存布局
 
-- 帧平面四周保留 32 像素边框（运动补偿越界时不需要分支），每行 stride 按 64 字节对齐。
+- 内部运动补偿参考帧按需保留 32 像素边框，stride 按 64 字节对齐。通用 CPU 输入和外部平面不要求边框。
 - 宏块级别使用紧凑的缓存结构（当前宏块及邻居的像素、MV、非零系数、预测模式），避免在热路径中访问整帧数据。
 - CABAC 是不可向量化的标量瓶颈：使用精心设计的状态机和查表，靠 slice 和帧级并行弥补。
 
 ### 5.3 unsafe 策略
 
-- 热路径允许 `get_unchecked`，但必须配 `debug_assert!` 边界检查，使 debug 构建仍能捕获越界。
+- 安全入口必须检查范围、stride、运算溢出及向量读取边界，或接收已验证的视图。使用 `get_unchecked` 必须证明所有构建下的边界条件，`debug_assert!` 仅作辅助。
 - `unsafe` 集中在 `wmedia_dsp` 和少数编解码器内部模块，每个 `unsafe` 块必须附 `// SAFETY:` 注释。
 - CI 中用 Miri 跑标量路径，用 fuzz（cargo-fuzz）跑解码器和解封装器。
 
 ### 5.4 线程模型
 
 - 编码器、解码器不自行创建全局线程池。线程池可以**从外部注入**（例如共享一个 rayon 池），避免 chiyocast 中多个编码器各开一组线程、互相争抢 CPU。
-- 不注入时，使用内部的默认池。
-- wasm 上需要 SharedArrayBuffer（页面须设置 COOP/COEP），通过 wasm-bindgen-rayon 支持多线程；必须保留单线程降级路径。
+- 无外部池时允许单线程执行，或使用有上限且生命周期明确的会话池。固定尺寸与池容量下，预热后分别测量像素、共享句柄、压缩包和整条链路的分配与复制量。帧池复用不等于整条链路零分配。
+- stable 单线程 wasm 是基础构建。多线程作为可选独立产物，另测 `wasm-bindgen-rayon` 的工具链、共享内存与页面隔离要求。宿主负责选择产物，缺少共享内存时单线程仍可用。
 
 ### 5.5 正确性测试
 
@@ -221,98 +236,119 @@ kernel 清单（第一版）：
 
 ## 6. 核心 API 设计（`wmedia_core`）
 
-wmedia 不照搬 FFmpeg 的设计，而是利用 Rust 的类型系统与所有权，在 Rust 生态闭环中榨取性能。
+### 6.1 开放的格式与强类型的流描述
 
-### 6.1 Packet：基于 `Bytes` 的零拷贝
+第三方编解码器可以只依赖 [wmedia_core](crates/wmedia_core)，使用与内置实现相同的公开接口。核心库不枚举所有编解码格式，也不依赖注册中心、具体后端或应用。格式 crate 提供关联类型和稳定的格式标识。
 
 ```rust
-pub struct Packet {
-    pub data: bytes::Bytes,   // 可零拷贝切片、共享
-    pub pts: Timestamp,
-    pub dts: Timestamp,
-    pub duration: Option<i64>,
-    pub flags: PacketFlags,   // KEYFRAME / DISCARDABLE / ...
-    pub stream_index: u32,
+pub trait Codec {
+    type Media;
+    type Config;
+    const ID: CodecId;
+    fn describe(config: &Self::Config) -> (Self::Media, FramingId, Bytes);
+}
+
+pub struct StreamDesc<M> {
+    pub media: M,
+    pub codec: CodecParameters,
+    pub time_base: TimeBase,
 }
 ```
 
-### 6.2 Frame：静态与动态两层
+- `Media` 区分 `Video` 和 `Audio`。`Config` 是格式定义的强类型配置，例如 H.264 参数集。编码预设和后端调优参数留在编码器中。
+- `CodecParameters` 包含 `CodecId`、`FramingId`、`init_data: Bytes`。前者标识压缩格式，同一种 H.264 格式的软件和硬件实现使用同一标识。后者约定包边界、字节表示和初始化数据的解释方式。私有格式以自有域名限定名称，表示发生不兼容变化时分配新的表示标识。标识仅用于互操作，配置项使用类型化接口。
+- 例如 H.264 每包一个完整访问单元。Annex B 和长度前缀表示分开标识，后者还需说明长度字段宽度及解码初始化记录。编码器与 demux 共用流描述，decoder 与 mux 校验是否支持，必要时通过显式适配转换。未知表示应报告不支持。
+- `Video` 和 `Audio` 当前分别包含可见尺寸、采样率与声道数。第一版还需描述色彩、可选标称帧率及声道布局。解码后的像素或 PCM 存储布局由帧描述。动态边界使用 `AnyStream::{Video, Audio}` 和 `AnyPacket::{Video, Audio}`，热路径保留具体类型。
 
-热路径使用泛型 `Frame<P>`，像素格式由类型决定，由单态化消除运行时分支；在注册表、配置等边界使用 `AnyFrame`：
+### 6.2 每个包引用生效的配置快照
 
 ```rust
-pub trait PixelLayout { const PLANES: usize; /* ... */ }
-pub struct Yuv420p; pub struct Nv12; pub struct Bgra; pub struct Rgba;
-
-pub struct Frame<P: PixelLayout> {
-    storage: FrameStorage,
-    width: u32,
-    height: u32,
-    pts: Timestamp,
-    color: ColorInfo,          // 色彩空间、范围、primaries、transfer
-    _p: PhantomData<P>,
+pub struct Packet<M> {
+    pub stream: Arc<StreamDesc<M>>,
+    pub data: Bytes,
+    pub timing: PacketTiming,
+    pub flags: PacketFlags,
 }
 
-pub enum AnyFrame {
-    Yuv420p(Frame<Yuv420p>),
-    Nv12(Frame<Nv12>),
-    Bgra(Frame<Bgra>),
-    Rgba(Frame<Rgba>),
+pub struct PacketTiming {
+    pub pts: Option<i64>,
+    pub dts: Option<i64>,
+    pub duration: Option<u64>,
 }
 ```
 
-### 6.3 帧存储：CPU 与 GPU 句柄
+[流与包](crates/wmedia_core/src/stream.rs)由真实编码会话或 demux 产生。平台在首包回调才给出配置时，先组装完整描述再交付该包。允许额外发送流发现和配置变化事件。晚加入的消费者从包即可取得匹配配置，不依赖收到过往事件。
+
+- 相同配置共享同一份不可变描述。配置变化时，从首个受影响的包起引用新快照，排队中的旧包仍引用旧快照。接收方检查内容兼容性，指针相同只能作为快速路径。消费者可接受更新、另起一段或明确拒绝。
+- 克隆包共享描述和负载，各自拥有时间与标志。输入流编号由 demux 路由层携带。每个 mux 分配独立的 `TrackId`，自行换算输出时间，不改动其他消费者的包。
+- `random_access` 表示凭当前配置可从该包开始解码。第一版 H.264 以带有效配置的 IDR 作为起点。普通 I 帧、周期帧内刷新和配置变化本身都不能保证这一点。丢失依赖帧后，消费者仍需等待可恢复的起点。
+
+### 6.3 帧的写入、共享和借用
+
+[CPU 帧](crates/wmedia_core/src/frame.rs)的像素布局是类型参数。首批布局有 `Yuv420p`、`Nv12`、`Bgra` 和 `Rgba`，动态边界使用 `AnyFrame`。
+
+1. `FramePool<P>::try_acquire()` 非阻塞取出独占的 `FrameMut<'_, P>`，耗尽返回 `None`。当前单生产者实现一次借出一个写入者。按实际 stride 覆写可见像素，不假设旧内容已清零。
+2. `freeze()` 消耗写入者并解除对池的借用，得到可跨提交共享的 `Frame<P>`。克隆共享像素，PTS 独立。最后一个读者释放后，池可再次取得该槽。帧也可以比池存活更久。
+3. `FrameRef<'a, P>` 允许同步处理外部平面。构造时检查平面数、stride、可见范围和算术溢出。需要异步持有输入的后端接收拥有数据的帧或有明确生命周期保证的设备资源。
+
+像素布局和 CPU 访问权相互独立。平台适配器负责导入、同步和释放 CVPixelBuffer、D3D11 纹理或 WebVideoFrame。仅在格式、设备、生命周期和同步条件满足时透传。需要回读或转换时显式暴露代价。不要让平台句柄限制通用 CPU 帧的跨线程能力。
+
+### 6.4 时间与音频
+
+[时间类型](crates/wmedia_core/src/time.rs)对每个位置保留原始整数精度。`TimeBase` 是每 tick 的秒数，分子分母均为正并约分。`Timestamp` 允许负起点。包内 PTS、DTS 和非负时长共用描述中的时间基，`None` 表示未知，零是有效值。帧率仅供配置，保留实际采集间隔。
+
+- 时间基换算用 `i128` 中间值一次完成，显式选择向下、向上或最近舍入（正好一半时远离零），结果溢出返回 `None`。时间原点变换与单位换算分开。涉及不同原点时由应用先建立映射。
+- PCM 块计划表达平面或交错布局、采样格式、声道顺序、每声道样本数和起始位置。以累计样本位置和 `1/sample_rate` 为准，换算相邻端点后取差，避免逐块累计舍入误差。报告重采样或编解码延迟、尾部排空及首尾裁剪量。
+- 验收包含 30 fps 的 PTS 23110 直接换算到 90 kHz 得到 69330000，以及 48 kHz 的 168750 个 1024 样本块恰好覆盖一小时。应用时钟与媒体时间的分工见 §11。
+
+### 6.5 同步 send / receive 与所有权
+
+[会话接口](crates/wmedia_core/src/codec.rs)支持一次输入对应零个或多个输出。`Decoder` 对称地接收 `Packet<Self::Media>`，产出 `Self::Frame`。错误类型由 `Session::Error` 指定。
 
 ```rust
-pub enum FrameStorage {
-    Cpu(PooledPlanes),                 // 来自帧池，Arc 回收
-    #[cfg(target_os = "macos")]   CvPixelBuffer(/* ... */),
-    #[cfg(target_os = "windows")] D3d11Texture(/* ... */),
-    #[cfg(target_arch = "wasm32")] WebVideoFrame(/* ... */),
+pub enum SubmitError<I, E> {
+    Full(I),
+    Finished(I),
+    Unsupported(I),
+    Failed(I, E),
 }
-```
 
-第一版实现 CPU 平面，GPU 句柄只做透传（交给 `wmedia_hw` 的硬件后端，零拷贝）。chiyocast 的 GPU YUV 转换路径依赖这一点。
+pub enum Output<T> { Ready(T), NeedInput, Pending, End }
 
-### 6.4 帧池
-
-视频帧从 `FramePool` 分配，被 drop 时通过 `Arc` 回到池中。稳定运行时每帧零分配。
-
-### 6.5 时间
-
-```rust
-pub struct Rational { pub num: i32, pub den: i32 }
-pub struct Timestamp { pub value: i64, pub time_base: Rational } // 语义与 FFmpeg 一致，方便迁移
-```
-
-### 6.6 编解码 trait：同步的 send / receive 模型
-
-```rust
-pub trait Encoder {
+pub trait Encoder: Session {
     type Input;
-    fn send_frame(&mut self, frame: Option<Self::Input>) -> Result<(), Error>; // None 表示 flush
-    fn receive_packet(&mut self) -> Result<Packet, Error>;                    // Error::Again 表示暂无输出
-}
-
-pub trait Decoder {
-    type Output;
-    fn send_packet(&mut self, packet: Option<&Packet>) -> Result<(), Error>;
-    fn receive_frame(&mut self) -> Result<Self::Output, Error>;
+    type Media;
+    fn send(&mut self, input: Self::Input)
+        -> Result<(), SubmitError<Self::Input, Self::Error>>;
+    fn receive(&mut self) -> Result<Output<Packet<Self::Media>>, Self::Error>;
 }
 ```
 
-- 与 FFmpeg 语义相同（降低 chiyocast 迁移成本），但不依赖任何 async 运行时。
-- 回调式后端（WebCodecs）在内部把输出放入队列，对外仍是同一个 trait。
-- 热路径使用具体类型（静态分发）；`Box<dyn Encoder<Input = AnyFrame>>` 只在注册表与配置边界使用。
+| 调用结果 | 调用方的下一步 |
+|---|---|
+| `send → Ok(())` | 输入已接收，读取可用输出。之后发生的错误由会话报告 |
+| `Full(input)` | 保留原输入，先取输出或等待容量，再重试。同步后端不能同时要求先读和先写 |
+| `Finished` / `Unsupported` / `Failed` | 取回未接受的输入，分别处理已关闭、格式不匹配和提交错误 |
+| `Ready(item)` / `NeedInput` | 处理输出并继续读取，或提交更多输入 |
+| `Pending` | 等待外部回调。轮询前用 `set_waker` 注册或更新唤醒器，后端在可继续、出错或完成时唤醒。浏览器调用方让出事件循环 |
+| `End` | 所有已接收输入排空，重复读取仍为 `End` |
+
+`finish()` 幂等关闭输入，继续读取直至 `End`，期间不得要求新输入。`reset()` 丢弃积压并隔离旧回调，供 seek 或重启使用。停止单个录制端时只结束该 mux，其他消费者仍在使用的共享编码器保持运行。
+
+### 6.6 动态选择与直播控制
+
+注册边界用显式适配器把具体输入转换为 `AnyFrame` 接口，校验格式并在拒收时还原原值。分开处理候选枚举、具体配置探测和会话创建。探测可以异步，创建仍可能失败。报告输入布局、实际生效参数、运行时控制和零帧延迟能力。由应用选择回退。
+
+计划让动态后端也能查询直播控制接口。码率调整要报告生效边界。请求 IDR 针对下一次成功接收的输入，背压不能消耗该请求。IDR 优先于周期刷新，无法满足的组合在配置时拒绝。软件零帧延迟模式禁止引入帧间等待的并行和 lookahead。回调式硬件单独声明延迟保证。
 
 ### 6.7 类型化配置
 
-不使用字符串参数。配置由 builder + enum 构成，不合法的组合在 `build()` 时报错：
+计划使用 builder 和 enum，在 `build()` 时拒绝不兼容的组合。以下是目标接口示例。
 
 ```rust
-let enc = H264Encoder::builder()
+let mut enc = H264Encoder::builder()
     .size(1920, 1080)
-    .frame_rate(Rational::new(60, 1))
+    .frame_rate(FrameRate::new(60, 1)?)
     .profile(Profile::High)
     .preset(Preset::VeryFast)
     .tune(Tune::ZeroLatency)
@@ -322,19 +358,14 @@ let enc = H264Encoder::builder()
     .build()?;
 
 enc.set_bitrate(4_500_000)?;  // 运行时调整
-enc.request_keyframe();
+enc.request_idr()?;
 ```
 
 硬件后端各自特有的参数通过各后端的类型化扩展结构提供，而不是 `set_option("rc", "vbr")`。
 
 ### 6.8 能力查询
 
-```rust
-wmedia::available_encoders(Codec::H264, &Constraints { width: 1920, height: 1080, fps: 60, .. })
-    -> Vec<EncoderInfo>  // 软件 / VideoToolbox / MF(NVENC/QSV/AMF) / WebCodecs
-```
-
-取代 chiyocast 目前自己维护的硬件编码器探测逻辑。
+分开报告已编译的后端、设备可用性和给定配置的实际可用性。通过尺寸、帧率、布局、码率模式和延迟约束筛选候选。Universal 可在应用启动后异步试编码，保留已验证的后端设置。创建失败时由应用选择软件实现并向用户说明降级原因。
 
 ### 6.9 错误与日志
 
@@ -352,6 +383,8 @@ wmedia::available_encoders(Codec::H264, &Constraints { width: 1920, height: 1080
 
 这样同一套代码可以用于本地文件、SRT/RTMP 网络流、wasm 中的 `fetch`，并天然兼容同步和 async，不绑定运行时。提供 `std::io::Read/Write/Seek` 的便捷适配器。
 
+为每个容器提供公开映射接口。[`Mp4CodecMapping`](crates/wmedia_format/src/lib.rs) 在轨道的 sample entry 和 `StreamDesc<M>` 之间双向转换。第三方在自己的适配器类型上实现接口，应用显式提供映射。码流负载转换独立于 sample entry，适配器需明确支持的表示和拒绝条件。FLV 同时开放序列头和单个音视频负载构造，供 RTMP 应用复用。
+
 ### 7.2 第一版支持的格式
 
 | 格式 | mux | demux | 用途 |
@@ -364,7 +397,7 @@ wmedia::available_encoders(Codec::H264, &Constraints { width: 1920, height: 1080
 
 ### 7.3 录制默认使用 fMP4
 
-普通 MP4 要到结束时才写 `moov`，直播软件崩溃或断电会导致整个录制文件损坏；fMP4 最多丢失最后一个分片。录制结束后可选择重封装为普通 MP4（faststart）。
+默认录制采用 fMP4，尽早写入初始化段，持续提交完整分片。恢复范围取决于实际落盘情况。验收应覆盖末尾截断和首个可解码画面前取消录制。结束后可选重封装为 faststart MP4。
 
 ## 8. 其他组件
 
@@ -376,16 +409,15 @@ wmedia::available_encoders(Codec::H264, &Constraints { width: 1920, height: 1080
 ### 8.2 `wmedia_audio`
 
 - 重采样：参考或依赖 `rubato`。
-- Opus：通过 feature 绑定 libopus（BSD-3-Clause），绑定 crate 候选为 `opus`（MIT OR Apache-2.0）。
-- AAC：Rust 生态没有许可证干净且可用的 AAC 编码器（fdk-aac 的许可证不兼容）。第一版 AAC 编码走平台编码器（macOS AudioToolbox、Windows Media Foundation、WebCodecs AudioEncoder）；AAC 解码可以依赖 Symphonia（MPL-2.0，仅作为依赖）。
+- Opus 编解码是第一版目标。纯 Rust 路径需要独立验证实现。可选 `libopus` 绑定是第三方原生后端，须显式启用，不能作为纯 Rust 路径验收。
+- AAC 编码适配平台 API（AudioToolbox、Media Foundation、WebCodecs AudioEncoder），解码可评估 Symphonia。音频层定义数据与重采样契约，平台调用归 `wmedia_hw`。
 
 ### 8.3 `wmedia_hw`
 
 - macOS：VideoToolbox（H.264 编解码）、AudioToolbox（AAC）。
 - Windows：Media Foundation（H.264 编解码；NVENC/QSV/AMF 先通过 MF 接入，之后视需要直接接入各厂商 SDK）。
 - wasm：WebCodecs（`VideoEncoder`/`VideoDecoder`/`AudioEncoder`）。
-- 平台编解码器的 H.264 专利授权由平台方负责。
-- 在浏览器中，若 WebCodecs 可用则优先使用；wasm 软件编码器作为兜底。预期 wasm 软件编码性能约为原生的 1/2 ~ 1/3（simd128 只有 128 位）。
+- 浏览器按具体配置异步探测 H.264 和 AAC。缺少支持时优先回退到可用软件实现，无法满足则明确报告。wasm 性能以实测为准。平台发布前的许可评估见 §2。
 
 ## 9. 参考项目
 
@@ -409,7 +441,7 @@ wmedia::available_encoders(Codec::H264, &Constraints { width: 1920, height: 1080
 | rubato | MIT OR Apache-2.0 | 5.1.1 / 2026-12 | 音频重采样 |
 | libopus（xiph/opus） | BSD-3-Clause | — | Opus 编解码（通过绑定依赖） |
 | `opus` crate（libopus 绑定） | MIT OR Apache-2.0 | 0.4.0 / 2026-08 | 候选绑定（另一候选 `audiopus` 为 ISC，但 2021 年后未更新） |
-| `openh264` crate（openh264 绑定） | BSD-2-Clause | 0.9.10 / 2026-11 | chiyocast 现有软件编码的替代对象，可作为 benchmark 对照 |
+| `openh264` crate（openh264 绑定） | BSD-2-Clause | 0.9.10 / 2026-11 | 可选 benchmark 对照 |
 | bytes | MIT | 1.12.2 / 2026-11 | `Packet` 的数据载体 |
 
 **仅作对照、不可依赖也不可参考源码的项目：**
@@ -428,26 +460,40 @@ wmedia::available_encoders(Codec::H264, &Constraints { width: 1920, height: 1080
 
 | 阶段 | 内容 | 完成标准 |
 |---|---|---|
-| **P0** | `wmedia_core`、`wmedia_h264` 码流写入、`wmedia_bench` 测试台；只有 I 帧的 CAVLC 编码器 | FFmpeg 可正确解码；重建帧逐字节一致；测试台能输出 fps 与 BD-rate |
-| **P1** | P 帧、运动估计、去块、CBR/VBV/CRF；全部标量实现；`wmedia_format` 的 fMP4/MP4/FLV mux | 码流正确；可录制可推流（速度慢） |
+| **P0** | 核心类型与契约测试、H.264 码流写入、benchmark、纯 I 帧 CAVLC 编码器 | 独立 crate 互操作、帧池、时间与状态测试通过。外部 FFmpeg 能解码，重建逐字节一致，测试台输出 fps 与可比较的 BD-rate |
+| **P1** | 标量 P 帧、运动估计、去块、CBR/VBV/CRF、fMP4/MP4/FLV mux | 真实 H.264 配合预制 AAC 样本通过中途起录、停止与时间偏移测试（§11） |
 | **P2** | `wmedia_dsp` SIMD（AVX2 / NEON / simd128）、sliced + frame threads、CABAC、variance AQ | **达到 §4.1 的目标**（预期是耗时最长的阶段） |
-| **P3** | 接入 chiyocast_desktop 作为软件编码选项（与硬件编码并存）；启动 `wmedia_h264_dec`、MP4 demux、`wmedia_scale` | chiyocast 软件编码可用于 1080p60 直播 |
-| **P4** | `wmedia_hw`、`wmedia_audio`；解码器追平性能 | chiyocast_desktop 移除 `ac-ffmpeg` |
+| **P3** | 以 Universal 验证软件编码集成，H.264 解码、MP4/MOV demux、像素处理 | 验证 1080p60 直播与导入、seek、缩放、再编码。明确含重排帧的输入支持范围 |
+| **P4** | 硬件后端、音频组件、解码性能 | 在声明支持的平台验证直播、录制和 H.264/AAC 文件路径。分别公布纯 Rust、平台和可选原生能力 |
 | **P5** | B 帧、lookahead、MB-tree、trellis、psy-rd；MPEG-TS demux | 对标 x264 `medium`，用于录制 |
 
-## 11. chiyocast_desktop 的迁移策略
+## 11. 面向 chiyocast_universal 的集成验证
 
-chiyocast_desktop 目前在约 20 个文件中直接使用 `ac_ffmpeg` 的类型（`VideoFrame`、`Packet`、`VideoEncoder`、`Demuxer`、`Muxer` 等）。
+### 11.1 库与应用的边界
 
-1. **先在 chiyocast 内部加一层薄抽象**，把 `ac_ffmpeg` 类型收敛到少数模块中。
-2. 由于 chiyocast 可以自由修改，抽象直接采用 wmedia 的风格（`Bytes` packet、类型化帧、sans-IO 封装），而不是模仿 FFmpeg。
-3. 按模块逐步切换，顺序为：软件编码 → 录制封装（fMP4）→ FLV 推流 → WebRTC/SRT 解码 → 导入视频解码 → 音频。
-4. 每一步都可以独立发布；在 P4 完成之前，FFmpeg 作为尚未迁移部分的兜底。
+| Universal 组件 | wmedia 提供 | 应用负责 |
+|---|---|---|
+| `chiyocast_core`、`chiyocast_audio` | 整数时间基换算、样本计数、音频块、延迟信息 | 单调时钟、全局 Audio Sample Time（AST）、时钟偏移估算、漂移校正、混音与同步策略 |
+| `chiyocast_compositor` | CPU 平面视图、帧池、布局转换与平台导入能力 | wgpu 合成、资源与同步管理、回读选择 |
+| `chiyocast_media`、`apps/desktop` | 会话、能力查询、配置快照、封装和解封装 | 设备和会话生命周期、共享编码、广播队列、拥塞策略、网络、文件 IO |
+| `apps/web` | 单线程 wasm、可选 WebCodecs 适配、就绪通知 | 事件循环、浏览器权限、任务取消与资源释放 |
+
+AST 的 `sample_index` 经范围检查后作为媒体位置，时间基为 `1/sample_rate`。`origin_us` 保留为应用时钟锚点，避免把每块样本先舍入到微秒再换回。RTP 回绕、网络时钟映射和播放追帧留给应用。项目、设备和网络标识不进入流描述。
+
+### 11.2 验收用例
+
+1. **直播中途起录**。共享一个实际编码会话，A 持续推流，B 在 GOP 中途加入。B 从包获取当时的配置，等待或请求可解码 IDR，以该帧为录制零点并按同一原点平移音频。验证 A 的时间线不变。停止 B 后 A 继续运行。覆盖首个 IDR 前取消、队列满、丢失首个新配置包、分辨率变化和旧包积压。慢消费者的缓冲上限与丢弃策略由应用决定。
+2. **导入与转码**。MP4 解封装后解码、缩放、再编码，兼容音轨可直通。检查预览、暂停、seek 后无旧帧、结束排空、释放与重新打开。解码端的重排与 P5 引入 B 帧编码分开验证。
+3. **实时反馈与跨端**。强制 IDR 的请求遇到背压后仍生效，改码率不重建软件编码器。测试模拟延迟回调、硬件创建失败和浏览器缺少目标配置。验证应用可切换至支持的替代路径，异步回调不会污染新会话。
+
+### 11.3 应用迁移单独验收
+
+Universal 可按会话逐步接入。应用自行跟踪 SRT 输入所需的 MPEG-TS 解封装、额外素材与透明通道格式、音频文件、虚拟摄像头、容器时长、构建与分发依赖。可由其他 Rust 组件补齐。完全移除 FFmpeg 的验收包括无 FFmpeg 开发文件的干净构建和产物依赖检查。该清单不扩大 wmedia 首版范围。
 
 ## 12. 工程规范
 
 - Rust edition 2024，MSRV 在第一次发布时确定，stable 工具链。
 - 命名：crate、模块、文件一律用下划线（`wmedia_h264_enc`）。
-- CI：Windows x86_64、macOS aarch64、wasm32 三个目标；clippy、rustfmt、cargo-deny（许可证白名单）、Miri（标量路径）、cargo-fuzz（解码器/解封装器，定期运行）。
+- CI 骨架运行原生 release 测试、wasm 编译、clippy、rustfmt、rustdoc 和 cargo-deny 许可证检查。随实现加入 Miri 标量路径、定期 cargo-fuzz 和浏览器运行测试。
 - 性能回归：`wmedia_bench` 在固定机器上运行，PR 中报告 fps 与 BD-rate 变化。
 - 文档：每个公开 API 需要 rustdoc；每个 crate 的 README 写明范围与非目标。

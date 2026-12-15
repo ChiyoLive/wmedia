@@ -1,0 +1,15 @@
+[package]
+name = "wmedia_format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Byte-oriented container interfaces and independent codec mappings. No file or socket access."
+
+[lints]
+workspace = true
+
+[dependencies]
+wmedia_core.workspace = true
+
+[dev-dependencies]
+external_codec = { path = "../../tests/external_codec" }

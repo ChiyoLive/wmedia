@@ -1,0 +1,12 @@
+[package]
+name = "wmedia_dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Scalar and SIMD kernels for codecs and pixel processing. No stream or session management."
+
+[lints]
+workspace = true
+
+[dependencies]
+wmedia_core.workspace = true

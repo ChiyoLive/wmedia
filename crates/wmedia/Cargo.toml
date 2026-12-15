@@ -1,0 +1,31 @@
+[package]
+name = "wmedia"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Feature-gated facade for wmedia components. Enable only the components your application uses."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+dsp = ["dep:wmedia_dsp"]
+h264 = ["dep:wmedia_h264"]
+h264_enc = ["dep:wmedia_h264_enc"]
+h264_dec = ["dep:wmedia_h264_dec"]
+format = ["dep:wmedia_format"]
+scale = ["dep:wmedia_scale"]
+audio = ["dep:wmedia_audio"]
+hw = ["dep:wmedia_hw"]
+
+[dependencies]
+wmedia_core.workspace = true
+wmedia_dsp = { workspace = true, optional = true }
+wmedia_h264 = { workspace = true, optional = true }
+wmedia_h264_enc = { workspace = true, optional = true }
+wmedia_h264_dec = { workspace = true, optional = true }
+wmedia_format = { workspace = true, optional = true }
+wmedia_scale = { workspace = true, optional = true }
+wmedia_audio = { workspace = true, optional = true }
+wmedia_hw = { workspace = true, optional = true }

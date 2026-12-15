@@ -6,6 +6,13 @@ wmedia 是一套 Rust 原生的音视频处理生态，以 [Apache-2.0](LICENSE)
 
 部分功能已在我们的跨端云导播软件 [ChiyoCast](https://chiyocast.com) 中投入使用并得到验证，但本仓库整体仍处于早期阶段，API 随时可能发生不兼容的变化。
 
+当前处于 P0 骨架阶段。可运行 [核心库示例](crates/wmedia_core/README.md) 和 [第三方编解码器互操作测试](crates/wmedia_format/tests/interop.rs)。实际编解码、封装和性能测试台仍在规划中。
+
+```sh
+cargo build --workspace --locked
+cargo test --workspace --all-features --release --locked
+```
+
 ## 愿景
 
 让 Rust 开发者不再需要 FFmpeg。
@@ -25,6 +32,12 @@ wmedia 是一套 Rust 原生的音视频处理生态，以 [Apache-2.0](LICENSE)
 - 每个组件都是独立的 crate，可以单独使用，也可以通过 `wmedia` 门面 crate 按需组合。
 - 同一套代码同时支持原生平台与 WebAssembly。
 - 软件实现追求与业界标杆相当的性能；同时提供统一接口，接入各平台的硬件编解码器。
+
+**我们如何检验这套生态是否足够开放？**
+
+假设第三方开发者在独立的 crate 中实现了一个新的编解码器，在 wmedia 的各个 crate 中只依赖 `wmedia_core`。它能否与已有的封装器、解封装器、像素与音频处理组件、硬件后端和应用程序协作？
+
+我们的目标是让第三方和内置编解码器使用同一套公开接口。只要双方支持相应的媒体格式，就能直接组合。新格式需要的容器映射也应允许由独立 crate 提供，无需修改 `wmedia_core`。
 
 ### 第一版目标
 
@@ -82,9 +95,11 @@ wmedia 是一套 Rust 原生的音视频处理生态，以 [Apache-2.0](LICENSE)
 | P0 | 核心类型、H.264 码流写入、benchmark 测试台；只有 I 帧的编码器 |
 | P1 | P 帧、运动估计、码率控制；MP4 / fMP4 / FLV 封装 |
 | P2 | SIMD（AVX2 / NEON / simd128）、多线程、CABAC、AQ；**达到对标 x264 的目标** |
-| P3 | 在 ChiyoCast 中投入使用；H.264 解码器、MP4 解封装、像素处理 |
+| P3 | 在 ChiyoCast 中验证集成；H.264 解码器、MP4 解封装、像素处理 |
 | P4 | 平台硬件后端、音频组件 |
 | P5 | B 帧、lookahead、trellis 等面向录制场景的高画质特性 |
+
+ChiyoCast 是首个用于验证设计的实际应用。wmedia 第一版的发布与 ChiyoCast 完全移除 FFmpeg 是两个独立的里程碑。
 
 ## 许可证与知识产权
 

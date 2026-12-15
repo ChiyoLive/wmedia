@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh.md)
 
-> Status: draft (v0)
+> Status: design draft v1, P0 scaffold in place
 > License: Apache-2.0
 > Naming convention: crate, module and file names always use underscores `_`, never hyphens `-`.
 
@@ -10,22 +10,24 @@ English | [简体中文](DESIGN.zh.md)
 
 wmedia is a pure Rust audio and video processing ecosystem. Its goal is to provide FFmpeg-class capabilities entirely within the Rust ecosystem: encoding and decoding, muxing and demuxing, pixel and audio processing, and platform hardware acceleration.
 
-It is an **independent open-source project**, but its first user is `chiyocast_desktop` (a desktop application for live streaming and recording). The scope of the first release is set by what chiyocast_desktop needs in order to stop depending on FFmpeg.
+wmedia is independent. The [README](README.md) defines release scope. The native and browser apps in `chiyocast_universal` are the first integration reference. Use `chiyocast_desktop` for historical cases and regression tests. Shipping wmedia and removing FFmpeg from ChiyoCast have separate acceptance criteria.
+
+**Ecosystem acceptance criterion.** A third party can implement a codec in an independent crate with `wmedia_core` as its only wmedia dependency and connect it through public APIs to components that support the format. New container mappings can ship independently. The library has no dependency on ChiyoCast's project model, clocks, networking or renderer.
 
 ### 1.1 Core deliverable of the first release
 
 **A pure Rust H.264 software encoder that matches x264 in speed and compression efficiency.**
 
-Background: chiyocast_desktop's software encoding currently relies on openh264, whose quality and efficiency are both poor, so in practice users can only rely on hardware encoding (NVENC/QSV/AMF). Users without a usable discrete GPU, or with driver problems, effectively have no software encoding at all.
+The software path covers missing hardware, driver initialization failure and use cases requiring repeatable encoding. Exercise backends with common inputs and acceptance criteria.
 
 ### 1.2 Supporting capabilities in the first release
 
-For chiyocast_desktop to actually remove `ac-ffmpeg`, the first release also needs:
+Use an end-to-end media workflow to test how the components compose.
 
 - H.264 decoding (WebRTC/SRT subscriptions, imported videos)
 - MP4 / fMP4 / FLV muxing, MP4/MOV demuxing
 - Pixel format conversion and scaling (yuv420p / nv12 / bgra / rgba)
-- Audio: Opus encoding and decoding, AAC encoding and decoding (see the trade-offs in §8.2)
+- Audio resampling, Opus encoding and decoding, platform AAC encoding and AAC decoder integration (§8.2)
 - Platform hardware codec backends (VideoToolbox, Media Foundation, WebCodecs)
 
 ### 1.3 Supported platforms
@@ -67,41 +69,52 @@ Rules:
 
 ## 3. Overall architecture
 
-```
-                         ┌──────────────────────────┐
-                         │          wmedia          │  facade crate, feature composition
-                         └────────────┬─────────────┘
-   ┌──────────────┬───────────────┬───┴──────────┬──────────────┬─────────────┐
-   │ wmedia_format│ wmedia_h264   │ wmedia_scale │ wmedia_audio │ wmedia_hw   │
-   │ (sans-IO)    │ _enc / _dec   │              │              │             │
-   └──────┬───────┴──────┬────────┴──────┬───────┴──────┬───────┴──────┬──────┘
-          │       ┌──────┴──────┐        │              │              │
-          │       │ wmedia_h264 │ bitstream I/O, tables, parameter sets │
-          │       └──────┬──────┘        │              │              │
-          │       ┌──────┴──────┐        │              │              │
-          │       │ wmedia_dsp  │◄───────┘  SIMD kernels + runtime dispatch
-          │       └──────┬──────┘                                      │
-   ┌──────┴──────────────┴─────────────────────────────────────────────┴──┐
-   │                            wmedia_core                               │
-   │  Packet / Frame<P> / AnyFrame / Rational / Timestamp / pools / errors │
-   └──────────────────────────────────────────────────────────────────────┘
+The Rust 2024 Cargo workspace exposes `wmedia_core` by default through the `wmedia` facade. Enable other modules by feature, for example `format` or `h264_enc`. Default software implementations stay pure Rust. Platform APIs and native third-party libraries require separate opt-ins. No path links or bundles FFmpeg or x264.
+
+The scaffold provides core types, a CPU frame pool, time conversion, session traits and an MP4 mapping interface. Other components currently establish dependency boundaries only. Algorithms, platform support, builders and performance targets below are planned work.
+
+Arrows point from consumers to dependencies. The diagram expands optional facade components. The application supplies third-party adapters.
+
+```mermaid
+flowchart TD
+    app["Application"] --> facade["wmedia"]
+    facade --> enc["wmedia_h264_enc / wmedia_h264_dec"]
+    facade --> scale["wmedia_scale"]
+    facade --> fmt["wmedia_format"]
+    facade --> back["wmedia_audio / wmedia_hw"]
+    enc --> syntax["wmedia_h264"]
+    enc --> dsp["wmedia_dsp"]
+    scale --> dsp
+    scale --> core["wmedia_core"]
+    enc --> core
+    facade --> core
+    syntax --> core
+    dsp --> core
+    fmt --> core
+    back --> core
+    app --> adapter["Third-party mapping"]
+    adapter --> fmt
+    adapter --> ext["Third-party codec"]
+    ext --> core
 ```
 
 ### 3.1 Crates
 
 | crate | Responsibility | Depends on |
 |---|---|---|
-| `wmedia_core` | Base types: `Packet`, `Frame<P>`, `AnyFrame`, `Rational`, `Timestamp`, pixel/sample formats, frame pools, `Encoder`/`Decoder` traits, errors | `bytes` |
+| `wmedia_core` | Open `Codec` contract, stream descriptions, packets, frames and pools, time and codec sessions | `bytes` |
 | `wmedia_dsp` | All SIMD hot kernels and runtime CPU feature dispatch | core |
 | `wmedia_h264` | H.264 bitstream reading and writing (bit reader/writer, Exp-Golomb), NAL, SPS/PPS/slice header, Annex B ↔ AVCC, `avcC`, CAVLC/CABAC tables | core |
 | `wmedia_h264_enc` | H.264 software encoder | core, dsp, h264 |
 | `wmedia_h264_dec` | H.264 software decoder | core, dsp, h264 |
-| `wmedia_format` | sans-IO muxing/demuxing: mp4, fmp4, flv (later mpegts, mkv) | core, h264 (parameter sets only) |
+| `wmedia_format` | sans-IO containers and independent mappings for MP4, fMP4, FLV and later MPEG-TS | core |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
 | `wmedia_audio` | Resampling; adapters for Opus and platform AAC | core |
 | `wmedia_hw` | Platform hardware backends: VideoToolbox, Media Foundation, WebCodecs | core |
-| `wmedia` | Facade crate, re-exports by feature | all (optional) |
+| `wmedia` | Feature-gated facade | core, other components optional |
 | `wmedia_bench` | Benchmark and quality harness against x264 / FFmpeg (not published) | — |
+
+The [downstream test crate](tests/external_codec) depends only on core. The [interoperability test](crates/wmedia_format/tests/interop.rs) implements a mapping externally and exercises retries, configuration changes, late joins and snapshot sharing through public APIs. It uses synthetic payloads. Real encoding and MP4 writing remain future work.
 
 ## 4. H.264 software encoder (`wmedia_h264_enc`)
 
@@ -119,6 +132,8 @@ Measurement requirements:
 - At least 4 bitrate points per sequence, producing fps and BD-rate curves.
 - Must be tested on both Windows x86_64 (AVX2) and Apple Silicon (NEON) machines.
 - The harness is built in the first week (see §10 P0), so that every PR shows its effect on speed and quality.
+
+Pin the reference binary, command, input hashes, GOP, VBV, thread budget, timing window and repetitions. In P0, publish the speed tolerance, candidate selection, aggregation and pass rules for all three metrics, quality interval and interpolation method before comparisons. Mark disjoint quality ranges incomparable and add measurements. Report p95/p99 submission latency, deadline misses, in-flight frames, forced IDR spikes, bitrate convergence and concurrent load on a shared pool separately.
 
 ### 4.2 Feature scope
 
@@ -142,7 +157,7 @@ The following must be supported from the start of the API design; they cannot be
 - **Changing the bitrate at runtime** (congestion control, WebRTC bandwidth feedback) without rebuilding the encoder.
 - **Forcing an IDR** (WebRTC PLI/FIR, stream reconnects).
 - **Periodic intra refresh**, to smooth bitrate spikes and reduce latency.
-- **Zero-frame-delay output**: in zerolatency mode, a frame's bitstream is available right after `send_frame`.
+- **Software zero-frame-delay output**: in `ZeroLatency` mode, `receive` can return the frame immediately after `send` succeeds.
 - An optional **maximum slice size in bytes**, for RTP packetization.
 
 ### 4.4 Presets
@@ -154,7 +169,7 @@ pub enum Preset { UltraFast, SuperFast, VeryFast, Faster, Fast, Medium }
 pub enum Tune { None, ZeroLatency, Film, Animation, Screen }
 ```
 
-The first release only guarantees the quality and speed target for `UltraFast..=Faster` combined with `ZeroLatency`.
+The first release uses `VeryFast` with `ZeroLatency` as its acceptance baseline. Track other presets separately.
 
 ## 5. Performance architecture
 
@@ -197,21 +212,21 @@ Start with intrinsics everywhere. Use `asm!` for individual kernels only when pr
 
 ### 5.2 Memory layout
 
-- Frame planes carry a 32-pixel border on all sides (so motion compensation needs no branches when going out of bounds), and each row's stride is 64-byte aligned.
+- Internal motion compensation references reserve a 32-pixel border as needed and use 64-byte row strides. Ordinary CPU input and external planes require no such border.
 - Use a compact per-macroblock cache structure (pixels, MVs, non-zero coefficient counts and prediction modes of the current macroblock and its neighbours), so hot paths avoid touching whole-frame data.
 - CABAC is a scalar bottleneck that cannot be vectorized: use a carefully designed state machine and lookup tables, and compensate with slice- and frame-level parallelism.
 
 ### 5.3 unsafe policy
 
-- Hot paths may use `get_unchecked`, but it must be paired with a `debug_assert!` bounds check so that debug builds still catch out-of-bounds access.
+- Safe entry points validate extents, strides, overflow and vector reads or require validated views. Prove bounds for `get_unchecked` in every build. Use `debug_assert!` only as a diagnostic.
 - `unsafe` is concentrated in `wmedia_dsp` and a few internal codec modules; every `unsafe` block must carry a `// SAFETY:` comment.
 - CI runs the scalar paths under Miri, and fuzzes decoders and demuxers with cargo-fuzz.
 
 ### 5.4 Threading model
 
 - Encoders and decoders never create global thread pools of their own. A thread pool can be **injected from outside** (for example a shared rayon pool), so that multiple encoders in chiyocast do not each spawn their own threads and fight over the CPU.
-- Without an injected pool, an internal default pool is used.
-- On wasm, multithreading requires SharedArrayBuffer (the page must set COOP/COEP) and is supported through wasm-bindgen-rayon; a single-threaded fallback path must always exist.
+- Without an injected pool, support single-threaded operation or a bounded pool with explicit session lifetime. After warmup at fixed dimensions and capacity, measure allocations and copied bytes separately for pixels, shared handles, packets and the entire pipeline. Frame reuse alone cannot establish zero allocations across the pipeline.
+- Single-threaded wasm on stable is the baseline. Test an optional threaded artifact separately for `wasm-bindgen-rayon` toolchain, shared memory and page isolation requirements. The host selects the artifact and can always use the single-thread build without shared memory.
 
 ### 5.5 Correctness testing
 
@@ -221,98 +236,119 @@ Start with intrinsics everywhere. Use `asm!` for individual kernels only when pr
 
 ## 6. Core API design (`wmedia_core`)
 
-wmedia does not copy FFmpeg's design. Instead it uses Rust's type system and ownership to squeeze out performance in a closed Rust ecosystem.
+### 6.1 Open formats and typed stream descriptions
 
-### 6.1 Packet: zero-copy on `Bytes`
+An independent codec can use [wmedia_core](crates/wmedia_core) as its only wmedia dependency. Built-in and third-party codecs use the same public contracts. The core has no exhaustive list of codecs and no dependency on a registry, backend or application. Each format crate supplies associated types and a stable identifier.
 
 ```rust
-pub struct Packet {
-    pub data: bytes::Bytes,   // zero-copy slicing and sharing
-    pub pts: Timestamp,
-    pub dts: Timestamp,
-    pub duration: Option<i64>,
-    pub flags: PacketFlags,   // KEYFRAME / DISCARDABLE / ...
-    pub stream_index: u32,
+pub trait Codec {
+    type Media;
+    type Config;
+    const ID: CodecId;
+    fn describe(config: &Self::Config) -> (Self::Media, FramingId, Bytes);
+}
+
+pub struct StreamDesc<M> {
+    pub media: M,
+    pub codec: CodecParameters,
+    pub time_base: TimeBase,
 }
 ```
 
-### 6.2 Frame: a static layer and a dynamic layer
+- `Media` distinguishes `Video` from `Audio`. The format defines a typed `Config`, such as H.264 parameter sets. Encoder presets and backend tuning stay with the encoder.
+- `CodecParameters` contains a `CodecId`, a `FramingId` and `init_data: Bytes`. Software and hardware implementations of the same H.264 format share a codec ID. The framing ID specifies packet boundaries, byte representation and the interpretation of initialization data. Qualify private names with a domain you own and assign a new framing ID for incompatible changes. These identifiers serve interoperability. Configuration uses typed options.
+- Each H.264 packet contains one complete access unit. Annex B and length-prefixed samples have distinct representations. The latter also specify the length field width and decoder configuration record. Encoders and demuxers produce the same descriptors. Decoders and muxers validate support and use explicit adapters for conversion. Reject unknown representations.
+- `Video` currently carries visible dimensions, and `Audio` carries sample rate and channel count. The first release also needs color information, optional nominal frame rate and channel layout. Frames describe decoded pixel or PCM storage. Use `AnyStream::{Video, Audio}` and `AnyPacket::{Video, Audio}` at dynamic boundaries and concrete types on hot paths.
 
-Hot paths use the generic `Frame<P>`, whose pixel format is determined by its type so monomorphization removes runtime branches; boundaries such as registries and configuration use `AnyFrame`:
+### 6.2 Each packet references its effective configuration
 
 ```rust
-pub trait PixelLayout { const PLANES: usize; /* ... */ }
-pub struct Yuv420p; pub struct Nv12; pub struct Bgra; pub struct Rgba;
-
-pub struct Frame<P: PixelLayout> {
-    storage: FrameStorage,
-    width: u32,
-    height: u32,
-    pts: Timestamp,
-    color: ColorInfo,          // color space, range, primaries, transfer
-    _p: PhantomData<P>,
+pub struct Packet<M> {
+    pub stream: Arc<StreamDesc<M>>,
+    pub data: Bytes,
+    pub timing: PacketTiming,
+    pub flags: PacketFlags,
 }
 
-pub enum AnyFrame {
-    Yuv420p(Frame<Yuv420p>),
-    Nv12(Frame<Nv12>),
-    Bgra(Frame<Bgra>),
-    Rgba(Frame<Rgba>),
+pub struct PacketTiming {
+    pub pts: Option<i64>,
+    pub dts: Option<i64>,
+    pub duration: Option<u64>,
 }
 ```
 
-### 6.3 Frame storage: CPU and GPU handles
+The actual encoding session or demuxer produces [descriptors and packets](crates/wmedia_core/src/stream.rs). If the platform delivers configuration in its first output callback, assemble the description before exposing that packet. Stream discovery and change events are useful, but a late subscriber must be able to obtain the applicable configuration from a packet alone.
+
+- Share one immutable description while configuration is unchanged. The first affected packet references a new snapshot. Queued packets retain their old snapshots. Consumers check content compatibility and can use pointer equality as a fast path. Accept a change, start a new segment or reject it explicitly.
+- Packet clones share description and payload and own their timing and flags. Input stream indices belong to demux routing. Each mux allocates its own `TrackId` and rescales timestamps independently.
+- `random_access` means decoding can start here with the attached configuration. For v1 H.264, use an IDR with valid configuration. An ordinary I-picture, periodic intra refresh or a configuration change alone provides no such guarantee. After losing reference pictures, consumers still need a recovery point.
+
+### 6.3 Writing, sharing and borrowing frames
+
+[CPU frames](crates/wmedia_core/src/frame.rs) carry the pixel layout as a type parameter. Initial layouts are `Yuv420p`, `Nv12`, `Bgra` and `Rgba`, with `AnyFrame` at dynamic boundaries.
+
+1. `FramePool<P>::try_acquire()` returns an exclusive `FrameMut<'_, P>` without blocking, or `None` on exhaustion. The current single-producer pool lends one writer at a time. Overwrite the visible pixels using the actual stride. Reused storage may retain old contents.
+2. `freeze()` consumes the writer, releases its borrow of the pool and returns a shareable `Frame<P>`. Clones share pixels and have independent PTS. The pool can reuse the slot after the last reader releases it. Frames can outlive the pool.
+3. `FrameRef<'a, P>` borrows external planes for synchronous processing. Construction checks plane count, stride, visible extent and arithmetic overflow. Backends that retain input asynchronously take owned frames or device resources with explicit lifetime guarantees.
+
+Pixel layout and CPU access are independent. Platform adapters handle import, synchronization and release of CVPixelBuffer, D3D11 textures and WebVideoFrame. Pass through only with compatible formats, devices, lifetimes and synchronization. Expose readback or conversion costs. Platform handles must preserve the thread portability of ordinary CPU frames.
+
+### 6.4 Time and audio
+
+[Time types](crates/wmedia_core/src/time.rs) preserve integer positions in their original units. `TimeBase` is a reduced positive ratio in seconds per tick. A `Timestamp` may be negative. Packet PTS, DTS and nonnegative duration share the descriptor's time base. `None` means unknown and zero is valid. Nominal frame rate is a configuration hint. Preserve gaps in capture time.
+
+- Rescale directly with `i128` intermediates. Choose floor, ceil or nearest with ties away from zero. Overflow returns `None`. Changing the origin is separate from changing the unit. The application establishes mappings across origins.
+- Planned PCM blocks describe planar or interleaved storage, sample format, channel order, frames per channel and start position. Use accumulated sample positions with `1/sample_rate`. Subtract adjacent rescaled endpoints to avoid accumulating rounding error. Report resampler and codec delays, tail draining and trim counts.
+- Regression cases include converting PTS 23110 at 30 fps directly to 69330000 at 90 kHz and preserving exactly one hour across 168750 blocks of 1024 sample frames at 48 kHz. See §11 for application clocks.
+
+### 6.5 Synchronous send / receive and ownership
+
+The [session contract](crates/wmedia_core/src/codec.rs) allows zero or more outputs per input. The corresponding `Decoder` consumes `Packet<Self::Media>` and produces `Self::Frame`. The backend supplies `Session::Error`.
 
 ```rust
-pub enum FrameStorage {
-    Cpu(PooledPlanes),                 // from a frame pool, recycled via Arc
-    #[cfg(target_os = "macos")]   CvPixelBuffer(/* ... */),
-    #[cfg(target_os = "windows")] D3d11Texture(/* ... */),
-    #[cfg(target_arch = "wasm32")] WebVideoFrame(/* ... */),
+pub enum SubmitError<I, E> {
+    Full(I),
+    Finished(I),
+    Unsupported(I),
+    Failed(I, E),
 }
-```
 
-The first release implements CPU planes; GPU handles are only passed through (to `wmedia_hw`'s hardware backends, zero-copy). chiyocast's GPU YUV conversion path depends on this.
+pub enum Output<T> { Ready(T), NeedInput, Pending, End }
 
-### 6.4 Frame pools
-
-Video frames are allocated from a `FramePool` and return to it through an `Arc` when dropped. Steady-state operation allocates nothing per frame.
-
-### 6.5 Time
-
-```rust
-pub struct Rational { pub num: i32, pub den: i32 }
-pub struct Timestamp { pub value: i64, pub time_base: Rational } // same semantics as FFmpeg, easing migration
-```
-
-### 6.6 Codec traits: a synchronous send / receive model
-
-```rust
-pub trait Encoder {
+pub trait Encoder: Session {
     type Input;
-    fn send_frame(&mut self, frame: Option<Self::Input>) -> Result<(), Error>; // None means flush
-    fn receive_packet(&mut self) -> Result<Packet, Error>;                    // Error::Again means no output yet
-}
-
-pub trait Decoder {
-    type Output;
-    fn send_packet(&mut self, packet: Option<&Packet>) -> Result<(), Error>;
-    fn receive_frame(&mut self) -> Result<Self::Output, Error>;
+    type Media;
+    fn send(&mut self, input: Self::Input)
+        -> Result<(), SubmitError<Self::Input, Self::Error>>;
+    fn receive(&mut self) -> Result<Output<Packet<Self::Media>>, Self::Error>;
 }
 ```
 
-- Same semantics as FFmpeg (lowering chiyocast's migration cost), but no dependency on any async runtime.
-- Callback-based backends (WebCodecs) queue their output internally and still expose the same trait.
-- Hot paths use concrete types (static dispatch); `Box<dyn Encoder<Input = AnyFrame>>` is used only at registry and configuration boundaries.
+| Result | Caller action |
+|---|---|
+| `send → Ok(())` | Input was accepted. Drain available output. The session reports subsequent failures |
+| `Full(input)` | Keep the original input, drain or await capacity and retry. A synchronous backend must allow progress on at least one side |
+| `Finished` / `Unsupported` / `Failed` | Recover the rejected input and handle closure, incompatible input or submission failure |
+| `Ready(item)` / `NeedInput` | Consume output and keep receiving, or submit more input |
+| `Pending` | Wait for an external callback. Register or replace a waker via `set_waker` before polling. The backend wakes it on progress, error or completion. Browser callers yield to the event loop |
+| `End` | All accepted inputs have drained. Repeated receives return `End` |
+
+`finish()` idempotently closes input. Continue receiving until `End` without further input requests. `reset()` discards queued data and isolates stale callbacks for seeks or restarts. Stopping one recording finishes only its mux while other consumers still use the shared encoder.
+
+### 6.6 Dynamic selection and live controls
+
+Registry adapters expose typed encoders through `AnyFrame`, validate layouts and restore the original value on rejection. Separate candidate enumeration, configuration-specific probing and session creation. Probes may be asynchronous and creation can still fail. Report input layouts, effective settings, live controls and zero-frame-delay guarantees. Applications choose fallbacks.
+
+Dynamic backends should expose a queryable control interface. Report when bitrate changes take effect. An IDR request targets the next accepted input and survives backpressure. IDR takes precedence over periodic refresh. Reject unsupported combinations during configuration. Software zero-frame-delay mode excludes lookahead and parallelism that requires waiting for another frame. Callback backends declare their own latency guarantees.
 
 ### 6.7 Typed configuration
 
-No string-typed options. Configuration is built from builders and enums, and invalid combinations are rejected by `build()`:
+Planned builders and enums reject incompatible settings at `build()` time. The following illustrates the intended interface.
 
 ```rust
-let enc = H264Encoder::builder()
+let mut enc = H264Encoder::builder()
     .size(1920, 1080)
-    .frame_rate(Rational::new(60, 1))
+    .frame_rate(FrameRate::new(60, 1)?)
     .profile(Profile::High)
     .preset(Preset::VeryFast)
     .tune(Tune::ZeroLatency)
@@ -322,19 +358,14 @@ let enc = H264Encoder::builder()
     .build()?;
 
 enc.set_bitrate(4_500_000)?;  // runtime adjustment
-enc.request_keyframe();
+enc.request_idr()?;
 ```
 
 Options specific to a hardware backend are provided through that backend's typed extension struct, not through `set_option("rc", "vbr")`.
 
 ### 6.8 Capability queries
 
-```rust
-wmedia::available_encoders(Codec::H264, &Constraints { width: 1920, height: 1080, fps: 60, .. })
-    -> Vec<EncoderInfo>  // software / VideoToolbox / MF (NVENC/QSV/AMF) / WebCodecs
-```
-
-This replaces the hardware encoder probing that chiyocast currently maintains itself.
+Report compiled backends, device availability and support for the requested configuration separately. Filter by size, frame rate, layout, rate control and latency constraints. Universal can trial-encode asynchronously after startup and retain validated settings. On creation failure, the application can select software and explain the fallback.
 
 ### 6.9 Errors and logging
 
@@ -352,6 +383,8 @@ Muxers and demuxers never read or write files or sockets:
 
 The same code thus works for local files, SRT/RTMP network streams and `fetch` in wasm, and fits both synchronous and async code without binding to a runtime. Convenience adapters for `std::io::Read/Write/Seek` are provided.
 
+Expose a public mapping interface per container. [`Mp4CodecMapping`](crates/wmedia_format/src/lib.rs) converts between a track's sample entry and `StreamDesc<M>`. Third parties implement it on their own adapter type and applications supply mappings explicitly. Sample payload conversion is separate from sample entries. Adapters specify supported representations and rejection conditions. Expose sequence headers and individual FLV audio and video payloads for RTMP applications.
+
 ### 7.2 Formats in the first release
 
 | Format | mux | demux | Purpose |
@@ -364,7 +397,7 @@ The same code thus works for local files, SRT/RTMP network streams and `fetch` i
 
 ### 7.3 Recording defaults to fMP4
 
-Plain MP4 writes `moov` only at the end, so a crash or power loss in live streaming software corrupts the entire recording; with fMP4, at most the last fragment is lost. After recording ends, the file can optionally be remuxed into plain MP4 (faststart).
+Default to fMP4, emit the initialization segment early and commit complete fragments incrementally. Recovery depends on what reached storage. Test truncated tails and cancellation before the first decodable picture. Optionally remux to faststart MP4 after recording.
 
 ## 8. Other components
 
@@ -376,16 +409,15 @@ Plain MP4 writes `moov` only at the end, so a crash or power loss in live stream
 ### 8.2 `wmedia_audio`
 
 - Resampling: reference or depend on `rubato`.
-- Opus: bind libopus (BSD-3-Clause) behind a feature; the candidate binding crate is `opus` (MIT OR Apache-2.0).
-- AAC: the Rust ecosystem has no usable AAC encoder with a clean license (fdk-aac's license is incompatible). In the first release, AAC encoding goes through platform encoders (macOS AudioToolbox, Windows Media Foundation, WebCodecs AudioEncoder); AAC decoding may depend on Symphonia (MPL-2.0, as a dependency only).
+- Opus encoding and decoding are first-release goals. Validate a pure Rust implementation independently. An optional `libopus` binding is a native third-party backend requiring explicit opt-in and does not count toward pure Rust coverage.
+- Use platform AAC encoders (AudioToolbox, Media Foundation, WebCodecs AudioEncoder). Evaluate Symphonia for decoding. The audio layer owns data and resampling contracts. Platform calls belong to `wmedia_hw`.
 
 ### 8.3 `wmedia_hw`
 
 - macOS: VideoToolbox (H.264 encoding and decoding), AudioToolbox (AAC).
 - Windows: Media Foundation (H.264 encoding and decoding; NVENC/QSV/AMF go through MF first, with direct vendor SDK integration later if needed).
 - wasm: WebCodecs (`VideoEncoder`/`VideoDecoder`/`AudioEncoder`).
-- H.264 patent licensing for platform codecs is the platform vendor's responsibility.
-- In browsers, WebCodecs is preferred when available, with the wasm software encoder as a fallback. Expect wasm software encoding to run at roughly 1/2 to 1/3 of native speed (simd128 is only 128 bits wide).
+- Probe browser H.264 and AAC configurations asynchronously. Fall back to available software or report unsupported configurations. Measure wasm performance directly. See §2 for the pre-release licensing review.
 
 ## 9. Reference projects
 
@@ -409,7 +441,7 @@ Plain MP4 writes `moov` only at the end, so a crash or power loss in live stream
 | rubato | MIT OR Apache-2.0 | 5.1.1 / 2026-12 | Audio resampling |
 | libopus (xiph/opus) | BSD-3-Clause | — | Opus encoding and decoding (as a dependency through a binding) |
 | `opus` crate (libopus binding) | MIT OR Apache-2.0 | 0.4.0 / 2026-08 | Candidate binding (the other candidate, `audiopus`, is ISC but has not been updated since 2021) |
-| `openh264` crate (openh264 binding) | BSD-2-Clause | 0.9.10 / 2026-11 | What chiyocast's current software encoding uses; a benchmark baseline |
+| `openh264` crate (openh264 binding) | BSD-2-Clause | 0.9.10 / 2026-11 | Optional benchmark baseline |
 | bytes | MIT | 1.12.2 / 2026-11 | Data carrier for `Packet` |
 
 **Projects for comparison only — never depended on, and their source code is never referenced:**
@@ -428,26 +460,40 @@ Reference priorities: rav1e for the encoder core; scuffle + h264-reader for the 
 
 | Phase | Scope | Done when |
 |---|---|---|
-| **P0** | `wmedia_core`, `wmedia_h264` bitstream writing, `wmedia_bench` harness; an intra-only CAVLC encoder | FFmpeg decodes the output correctly; reconstruction is byte-identical; the harness reports fps and BD-rate |
-| **P1** | P-frames, motion estimation, deblocking, CBR/VBV/CRF, all scalar; fMP4/MP4/FLV muxing in `wmedia_format` | Bitstreams are correct; recording and streaming work (slowly) |
+| **P0** | Core contracts, H.264 bitstream writing, benchmarks and I-only CAVLC encoder | Independent crate interop, pool, time and lifecycle tests pass. External FFmpeg decodes the stream, reconstruction matches byte for byte and the harness reports fps and comparable BD-rate |
+| **P1** | Scalar P-frames, motion estimation, deblocking, CBR/VBV/CRF and fMP4/MP4/FLV mux | Real H.264 and prepared AAC samples pass late recording, stopping and timestamp offset tests (§11) |
 | **P2** | `wmedia_dsp` SIMD (AVX2 / NEON / simd128), sliced + frame threads, CABAC, variance AQ | **Reaches the target in §4.1** (expected to be the longest phase) |
-| **P3** | Integrated into chiyocast_desktop as a software encoding option (alongside hardware encoding); start `wmedia_h264_dec`, MP4 demuxing, `wmedia_scale` | chiyocast's software encoding is usable for 1080p60 live streaming |
-| **P4** | `wmedia_hw`, `wmedia_audio`; decoder performance catches up | chiyocast_desktop removes `ac-ffmpeg` |
+| **P3** | Validate software encoding with Universal, H.264 decoding, MP4/MOV demux and pixel processing | Verify 1080p60 live output, import, seek, scale and re-encode. Document supported input reordering |
+| **P4** | Hardware backends, audio and decoder performance | Validate live, recording and H.264/AAC file paths on supported platforms. Publish pure Rust, platform and optional native coverage separately |
 | **P5** | B-frames, lookahead, MB-tree, trellis, psy-rd; MPEG-TS demuxing | Matches x264 `medium`, for recording |
 
-## 11. Migration strategy for chiyocast_desktop
+## 11. Integration with chiyocast_universal
 
-chiyocast_desktop currently uses `ac_ffmpeg` types (`VideoFrame`, `Packet`, `VideoEncoder`, `Demuxer`, `Muxer`, etc.) directly in about 20 files.
+### 11.1 Library and application responsibilities
 
-1. **First add a thin abstraction layer inside chiyocast** that confines `ac_ffmpeg` types to a few modules.
-2. Since chiyocast can be changed freely, that abstraction adopts wmedia's style directly (`Bytes` packets, typed frames, sans-IO containers) instead of imitating FFmpeg.
-3. Switch module by module, in this order: software encoding → recording container (fMP4) → FLV streaming → WebRTC/SRT decoding → imported-video decoding → audio.
-4. Each step can ship on its own; until P4 is done, FFmpeg remains the fallback for whatever has not been migrated yet.
+| Universal component | wmedia provides | Application owns |
+|---|---|---|
+| `chiyocast_core`, `chiyocast_audio` | Integer rescaling, sample counting, PCM blocks and delay information | Monotonic clock, global Audio Sample Time (AST), clock offset estimation, drift correction, mixing and synchronization policy |
+| `chiyocast_compositor` | CPU plane views, pools, layout conversion and device import capabilities | wgpu composition, resource and synchronization management, readback choices |
+| `chiyocast_media`, `apps/desktop` | Sessions, capability queries, snapshots, mux and demux | Device and session lifetimes, encoder sharing, broadcast queues, congestion policy, networking and file IO |
+| `apps/web` | Single-threaded wasm, optional WebCodecs adapters and readiness notifications | Event loop, browser permissions, cancellation and resource cleanup |
+
+Use the AST `sample_index` as the media position after range checking, with time base `1/sample_rate`. Keep `origin_us` as an application clock anchor to avoid rounding each block through microseconds. The application handles RTP wraparound, network clock mapping and playback catch-up. Keep project, device and network identifiers out of stream descriptions.
+
+### 11.2 Acceptance scenarios
+
+1. **Start recording mid-stream.** Share a running encoder. A streams continuously and B joins mid-GOP. B obtains the applicable configuration from packets, waits for or requests a decodable IDR and rebases both tracks against that picture. A retains its timeline and continues after B stops. Cover cancellation before the first IDR, full queues, loss of the first packet after reconfiguration, resolution changes and queued older samples. Applications choose queue limits and drop policy for slow consumers.
+2. **Import and transcode.** Demux MP4, decode, scale and re-encode video with compatible audio passthrough. Check preview, pause, no stale frames after seek, draining, release and reopening. Test decoder reordering separately from P5 B-frame encoding.
+3. **Live controls and portability.** Force an IDR across backpressure and change bitrate without rebuilding the software encoder. Exercise delayed callbacks, hardware initialization failure and missing browser configurations. Verify fallback to a supported path and isolation of late callbacks from new sessions.
+
+### 11.3 Separate application migration criteria
+
+Universal can migrate session by session. Track MPEG-TS demux for SRT input, additional import formats and alpha, audio files, virtual cameras, container duration, build and distribution dependencies in the application. Other Rust components may fill gaps. Verify complete FFmpeg removal with a clean build without FFmpeg development files and an artifact dependency check. This list does not expand the first wmedia release.
 
 ## 12. Engineering conventions
 
 - Rust edition 2024; the MSRV is set at the first release; stable toolchain.
 - Naming: crates, modules and files always use underscores (`wmedia_h264_enc`).
-- CI: three targets — Windows x86_64, macOS aarch64, wasm32; clippy, rustfmt, cargo-deny (license allowlist), Miri (scalar paths), cargo-fuzz (decoders/demuxers, run periodically).
+- Initial CI runs native release tests, wasm compilation, clippy, rustfmt, rustdoc and cargo-deny license checks. Add Miri for scalar paths, periodic cargo-fuzz and browser execution as implementations land.
 - Performance regressions: `wmedia_bench` runs on fixed machines and reports fps and BD-rate changes on PRs.
 - Documentation: every public API needs rustdoc; each crate's README states its scope and non-goals.
