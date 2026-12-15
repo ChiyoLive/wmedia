@@ -92,8 +92,8 @@ pub(super) struct Lookahead {
     moving_gop: bool,
     pub next_rate: Option<u32>,
     last_pts: Option<i64>,
-    pending_b: usize,
-    span: usize,
+    // A published plan and the number of B pictures yet to emit.
+    pending: Option<(crate::dpb::Group, usize)>,
     max_b: usize,
     tree: Option<tree::Tree>,
 }
@@ -150,8 +150,7 @@ impl Lookahead {
         self.previous = None;
         self.moving_gop = false;
         self.last_pts = None;
-        self.pending_b = 0;
-        self.span = 0;
+        self.pending = None;
         self.next_rate = None;
     }
 
@@ -163,14 +162,15 @@ impl Lookahead {
             return Ok(Output::End);
         };
         let policy = encoder.tuning;
-        if self.pending_b > 0 {
+        if let Some((group, remaining)) = self.pending {
+            let display = group.future.0 - remaining as u32;
             let mut packet = encoder.encode(
                 &head.frame,
                 Slice::Bidirectional(encoder.next_reference),
                 policy
                     .qp
-                    .disposable(encoder.next_reference, self.span, self.pending_b),
-                encoder.position - 1,
+                    .disposable(encoder.next_reference, group.count + 1, remaining),
+                display,
                 Analysis::Bidirectional,
             )?;
             packet.timing.dts = head.dts;
@@ -179,7 +179,7 @@ impl Lookahead {
             {
                 tree.spare = entry.analysis;
             }
-            self.pending_b -= 1;
+            self.pending = (remaining > 1).then_some((group, remaining - 1));
             return Ok(Output::Ready(packet));
         }
         let future = self.queue.get(1);
@@ -283,7 +283,13 @@ impl Lookahead {
                 count += 1;
             }
             if let Some(tree) = &mut self.tree {
-                tree.plan(&mut self.queue, count, remaining - count as u32, false);
+                tree.plan(
+                    &mut self.queue,
+                    count,
+                    remaining - count as u32,
+                    false,
+                    policy.dependency_thresholds,
+                );
             }
             // With two short-term references a paired P can predict
             // past the coarser anchor. Reference numbers wrap at 16,
@@ -293,14 +299,27 @@ impl Lookahead {
             } else {
                 0
             };
+            let group = encoder.dpb.plan_group(encoder.position, count)?;
             let next = &self.queue[count];
+            let temporal = if policy.b_dependency_strength > 0
+                && let Some(tree) = &mut self.tree
+            {
+                Some(tree.scheduled.offsets(
+                    &self.queue,
+                    group,
+                    &encoder.bands,
+                    policy.b_dependency_strength,
+                ))
+            } else {
+                next.analysis.offsets()
+            };
             let mut packet = encoder.encode(
                 &next.frame,
                 Slice::Predicted(encoder.next_reference),
                 anchor_offset,
-                encoder.position + count as u32,
+                group.future.0,
                 Analysis::Anchor {
-                    temporal: next.analysis.offsets(),
+                    temporal,
                     stationary: false,
                 },
             )?;
@@ -315,14 +334,19 @@ impl Lookahead {
                 tree.spare = anchor.analysis;
             }
             self.previous = Some(anchor.preview);
-            self.pending_b = count;
-            self.span = count + 1;
+            self.pending = Some((group, count));
             return Ok(Output::Ready(packet));
         }
         if (idr || !flash)
             && let Some(tree) = &mut self.tree
         {
-            tree.plan(&mut self.queue, 0, remaining, idr);
+            tree.plan(
+                &mut self.queue,
+                0,
+                remaining,
+                idr,
+                policy.dependency_thresholds,
+            );
         }
         let head = &self.queue[0];
         let prior = encoder.rate;
@@ -408,8 +432,7 @@ impl H264Encoder {
                 previous: None,
                 moving_gop: false,
                 next_rate: None,
-                pending_b: 0,
-                span: 0,
+                pending: None,
                 max_b: 1,
                 tree: None,
                 last_pts: None,

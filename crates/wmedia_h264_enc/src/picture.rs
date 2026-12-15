@@ -663,7 +663,7 @@ impl Picture {
                     [y, u, v],
                     idx,
                     if rdo.is_some() {
-                        qp.saturating_sub(4)
+                        qp.saturating_sub(self.search_policy.skip_qp_discount)
                     } else {
                         qp
                     },

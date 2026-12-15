@@ -20,6 +20,22 @@ pub enum PReferences {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct PictureId(pub u32);
 
+/// One future anchor and the disposable pictures that precede it.
+/// A flash can make the previous anchor farther away than the group size.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Group {
+    past: PictureId,
+    pub future: PictureId,
+    pub count: usize,
+}
+
+impl Group {
+    pub fn distances(self, index: usize) -> [usize; 2] {
+        let right = self.count - index;
+        [(self.future.0 - self.past.0) as usize - right, right]
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Dpb {
     recent: Option<PictureId>,
@@ -35,6 +51,19 @@ pub(super) enum References {
 }
 
 impl Dpb {
+    pub fn plan_group(&self, first: u32, count: usize) -> Result<Group, Error> {
+        let past = self.recent.ok_or(Error::Range)?;
+        if first <= past.0 || !(1..=3).contains(&count) {
+            return Err(Error::Range);
+        }
+        let future = PictureId(first.checked_add(count as u32).ok_or(Error::Range)?);
+        Ok(Group {
+            past,
+            future,
+            count,
+        })
+    }
+
     pub fn references(
         &self,
         kind: Slice,
@@ -163,4 +192,23 @@ fn planned_references_survive_wrap_retries_and_disposable_pictures() {
         dpb.references(Slice::Predicted(1), PictureId(1), true),
         Ok(References::Recent)
     );
+}
+
+#[test]
+fn selected_group_uses_the_committed_anchor_across_a_flash() {
+    let mut dpb = Dpb::default();
+    dpb.commit(PictureId(5), false);
+    let group = dpb.plan_group(7, 3).unwrap();
+    assert_eq!(group.future, PictureId(10));
+    assert!(dpb.plan_group(7, 0).is_err());
+    assert!(dpb.plan_group(u32::MAX - 1, 2).is_err());
+    dpb.commit(group.future, true);
+    for i in 0..3 {
+        let expected = group.distances(i);
+        let emitted = dpb
+            .references(Slice::Bidirectional(2), PictureId(7 + i as u32), false)
+            .unwrap();
+        assert_eq!(emitted, References::Bidirectional(expected));
+        assert_eq!(expected, [i + 2, 3 - i]);
+    }
 }

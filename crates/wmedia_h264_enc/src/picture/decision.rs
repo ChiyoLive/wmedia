@@ -225,12 +225,12 @@ impl Picture {
         }
         // Evaluate intra against the original inner edges before committing
         // pixels. Actual Intra4x4 prediction uses reconstructed neighbours.
-        if best <= price * 160 {
+        if best <= price * u32::from(self.search_policy.intra_threshold) {
             return clear(p);
         }
         let intra = self.y.intra_cost(src, [x, y], price, best);
         Decision {
-            detailed: best > price * 320,
+            detailed: best > price * u32::from(self.search_policy.transform_threshold),
             inter_cost: best,
             primary: (intra * 5 >= best * 4).then_some(p),
             contested: (intra * 2 > best && intra < best).then_some(p),

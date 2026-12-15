@@ -35,6 +35,7 @@ pub(super) struct Job<'a> {
     pub rdo: Option<crate::EncodingMode>,
     pub stationary: bool,
     pub search: crate::tuning::MotionTuning,
+    pub b_prediction: crate::tuning::BPrediction,
     pub angular: bool,
     pub qp: u8,
     pub limit: usize,
@@ -87,6 +88,11 @@ impl Band {
                 })
             })
             .collect()
+    }
+
+    // Always take the committed anchor, even if the last output was a B.
+    pub fn anchor_luma(&self) -> (Plane<'_>, usize) {
+        (self.reference.planes()[0], self.size.height.get() as usize)
     }
 
     pub fn high(&self) -> bool {

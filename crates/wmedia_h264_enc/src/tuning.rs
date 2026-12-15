@@ -97,6 +97,12 @@ pub struct MotionTuning {
     pub stationary_misses: u8,
     /// SATD price multiplier for testing P partitions in priced searches.
     pub partition_threshold: u16,
+    /// SATD price multiplier above which intra can challenge inter.
+    pub intra_threshold: u16,
+    /// SATD price multiplier above which to compare inter transforms.
+    pub transform_threshold: u16,
+    /// Tighten early skip by subtracting this many QP steps under RDO.
+    pub skip_qp_discount: u8,
     /// Estimated overhead of a candidate from the older P reference.
     pub older_reference_bits: u8,
 }
@@ -110,20 +116,72 @@ impl Default for MotionTuning {
             stationary_misses: 5,
             partition_threshold: 180,
             older_reference_bits: 4,
+            intra_threshold: 160,
+            transform_threshold: 320,
+            skip_qp_discount: 4,
+        }
+    }
+}
+
+/// Whole-block B decision costs, expressed in units of the motion bit price.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BPrediction {
+    /// Signalling cost of a single list.
+    pub single: u8,
+    /// Signalling cost of two lists.
+    pub bidirectional: u8,
+    /// Shortlist surcharge when the vector differs from spatial Direct.
+    pub non_direct: u8,
+    /// Stop probing a list when its cost is at or below this multiple.
+    pub early_exit: u16,
+    /// Try a local search above this initial cost per luma sample.
+    pub local_search: u8,
+}
+
+impl Default for BPrediction {
+    fn default() -> Self {
+        Self {
+            single: 16,
+            bidirectional: 22,
+            non_direct: 6,
+            early_exit: 40,
+            local_search: 4,
         }
     }
 }
 
 /// Codec-local tuning. Start from the measured defaults and override individual values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Tuning {
+    /// B-picture motion and direction pricing.
+    pub b_prediction: BPrediction,
+    /// Thresholds for one, two and three QP steps of temporal protection.
+    /// Units are 1/256 of a fully dependent block. Strictly increasing.
+    pub dependency_thresholds: [u16; 3],
+    /// QP steps per full B dependency in sixteenths. Zero disables the
+    /// extra analysis. Requires temporal AQ and an actual B group.
+    pub b_dependency_strength: u8,
     /// P prediction and early exit.
     pub motion: MotionTuning,
     /// Picture-level quantizer offsets.
     pub qp: TemporalQp,
     /// B-group scheduling policy.
     pub groups: GroupTuning,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            b_prediction: Default::default(),
+            dependency_thresholds: [352, 704, 1408],
+            b_dependency_strength: 0,
+            motion: Default::default(),
+            qp: Default::default(),
+            groups: Default::default(),
+        }
+    }
 }
 
 impl H264Encoder {
@@ -142,6 +200,9 @@ impl H264Encoder {
             || self.in_flight() != 0
             || !(1..=16).contains(&tuning.motion.diamond_iterations)
             || tuning.motion.early_exit_divisor == 0
+            || tuning.motion.skip_qp_discount > 51
+            || tuning.dependency_thresholds[0] == 0
+            || !tuning.dependency_thresholds.windows(2).all(|w| w[0] < w[1])
             || g.motion_floor > g.reuse_distance
             || g.pair_qp.iter().any(|&p| p > 51)
             || g.b_cost_divisor == 0

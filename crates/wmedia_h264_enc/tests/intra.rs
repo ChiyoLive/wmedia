@@ -573,6 +573,15 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         enc.set_directional_intra(rdo).unwrap();
         enc.set_max_b_frames(limit).unwrap();
         enc.set_p_references(references).unwrap();
+        if references == Two && limit > 0 {
+            let mut t = enc.tuning();
+            t.b_dependency_strength = 32;
+            t.qp.b_after_even = 6;
+            t.qp.b_after_odd = 10;
+            t.motion.zero_penalty = 3;
+            t.b_prediction.non_direct = 4;
+            enc.set_tuning(t).unwrap();
+        }
         let mut pool = FramePool::new(size(w, h), depth + 1).unwrap();
         let mut stream = Vec::new();
         let mut decoded = vec![Vec::new(); frames];

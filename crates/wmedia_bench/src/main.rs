@@ -520,6 +520,25 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         EncodingMode::Recording => RateControl::Crf(arg(2)?.parse()?),
     };
     let mut tuning = wmedia_h264_enc::Tuning::default();
+    if let Some(v) = env::var_os("WMEDIA_BENCH_SEARCH") {
+        let text = v.to_str().ok_or("invalid search parameters")?;
+        let mut values = text.split(',');
+        tuning.motion.diamond_iterations = values.next().ok_or("missing iterations")?.parse()?;
+        tuning.motion.early_exit_divisor = values.next().ok_or("missing exit divisor")?.parse()?;
+        tuning.motion.partition_threshold = values
+            .next()
+            .ok_or("missing partition threshold")?
+            .parse()?;
+        if values.next().is_some() {
+            return Err("expected iterations,divisor,threshold".into());
+        }
+    }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_B_DEPENDENCY") {
+        if !mb_tree || b_frames == 0 {
+            return Err("scheduled B dependencies require temporal AQ and B pictures".into());
+        }
+        tuning.b_dependency_strength = v.to_str().ok_or("invalid strength")?.parse()?;
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_ZERO_PENALTY") {
         tuning.motion.zero_penalty = v.to_str().ok_or("invalid zero penalty")?.parse()?;
     }

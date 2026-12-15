@@ -23,6 +23,7 @@ type Motion = [Option<Mv>; 2];
 
 #[derive(Clone, Copy)]
 struct MotionCost {
+    tuning: crate::tuning::BPrediction,
     predictor: [Mv; 2],
     direct: Option<Motion>,
     price: u32,
@@ -37,9 +38,9 @@ impl MotionCost {
         if self.direct == Some(motion) {
             0
         } else if motion.iter().all(Option::is_some) {
-            self.price * 22
+            self.price * u32::from(self.tuning.bidirectional)
         } else {
-            self.price * 16
+            self.price * u32::from(self.tuning.single)
         }
     }
 }
@@ -130,6 +131,7 @@ impl Picture {
             let rates = MotionCost {
                 predictor,
                 direct,
+                tuning: job.b_prediction,
                 price: price.min(12),
                 distances,
             };
@@ -142,9 +144,9 @@ impl Picture {
                 rates,
             );
             // A strip cannot describe a turning object. When the score
-            // exceeds four units per luma sample, search list 0 and use the
+            // exceeds the per-sample threshold, search list 0 and use the
             // anchor displacement to infer a corresponding list 1 candidate.
-            if cost > 4 * 256 {
+            if cost > u32::from(job.b_prediction.local_search) * 256 {
                 let mv = self
                     .search(past, planes[0], [x, y], idx, job.tools.subpixel, qp)
                     .mv[0];
@@ -256,6 +258,7 @@ impl LumaTrial {
             distances,
             predictor,
             direct,
+            tuning,
         } = rates;
         let mut scores = [0; 2];
         let seed = refs[1].motion[idx].map(|m| m[0]).unwrap_or_default();
@@ -301,7 +304,7 @@ impl LumaTrial {
                     + if direct.is_some_and(|m| m[l] == Some(v)) {
                         0
                     } else {
-                        price * 6
+                        price * u32::from(tuning.non_direct)
                     };
                 if cost < best[l] {
                     pred[l] = pixels;
@@ -310,7 +313,7 @@ impl LumaTrial {
                     scores[l] = score;
                     rate[l] = bias;
                 }
-                if best[l] <= price * 40 {
+                if best[l] <= price * u32::from(tuning.early_exit) {
                     break;
                 }
             }
@@ -371,6 +374,7 @@ mod tests {
             let rates = MotionCost {
                 predictor,
                 direct,
+                tuning: Default::default(),
                 price: 8,
                 distances: [1, 1],
             };

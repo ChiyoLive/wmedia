@@ -359,6 +359,7 @@ impl H264Encoder {
                     rdo: self.rdo,
                     stationary,
                     search,
+                    b_prediction: self.tuning.b_prediction,
                     angular: self.angular,
                     qp,
                     limit,

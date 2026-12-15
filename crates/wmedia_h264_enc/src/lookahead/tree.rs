@@ -16,12 +16,19 @@ impl Image {
         let y = frame.plane(0).expect("I420 luma");
         let width = frame.size().width.get() as usize;
         let height = frame.size().height.get() as usize;
+        self.data.clear();
+        self.rows = 0;
+        self.append(y, width, height);
+    }
+
+    fn append(&mut self, y: wmedia_core::Plane<'_>, width: usize, height: usize) {
         self.stride = width.div_ceil(16) * 4;
-        self.rows = height.div_ceil(16) * 4;
+        let start = self.data.len();
+        self.rows += height.div_ceil(16) * 4;
         self.data.resize(self.stride * self.rows, 0);
         // Average the centre 2x2 of each 4x4 cell. Extend the visible
         // edge for a partial macroblock, never sample stride padding.
-        for (j, row) in self.data.chunks_exact_mut(self.stride).enumerate() {
+        for (j, row) in self.data[start..].chunks_exact_mut(self.stride).enumerate() {
             let top = (4 * j + 1).min(height - 1);
             let bottom = (4 * j + 2).min(height - 1);
             let a = &y.data[top * y.stride..][..width];
@@ -188,6 +195,7 @@ pub(super) struct Tree {
     pub(super) spare: Field,
     incoming: Vec<u32>,
     outgoing: Vec<u32>,
+    pub(super) scheduled: Scheduled,
 }
 
 impl Tree {
@@ -255,6 +263,7 @@ impl Tree {
         start: usize,
         remaining: u32,
         idr: bool,
+        thresholds: [u16; 3],
     ) {
         if queue[start].analysis.offsets().is_some() {
             return;
@@ -302,15 +311,76 @@ impl Tree {
                     // One fully dependent block counts as 256. Keep the
                     // absolute scale so a reference can earn a lower mean
                     // QP than a disposable picture.
-                    *qp = match benefit {
-                        0..=351 => 0,
-                        352..=703 => -1,
-                        704..=1407 => -2,
-                        _ => -3,
-                    };
+                    *qp = -(thresholds.partition_point(|&v| u32::from(v) <= benefit) as i8);
                 }
             }
         }
+    }
+}
+
+// Evaluate only the group selected by the scheduler. The earlier anchor
+// is immutable. Credit the future anchor for B prediction that the earlier
+// anchor cannot supply, using reconstructed samples for the latter.
+#[derive(Default)]
+pub(super) struct Scheduled {
+    past: Image,
+    future: Image,
+    source: Image,
+    benefit: Vec<u32>,
+    offsets: Vec<i8>,
+}
+
+impl Scheduled {
+    pub fn offsets(
+        &mut self,
+        queue: &VecDeque<Entry>,
+        group: crate::dpb::Group,
+        bands: &[crate::slices::Band],
+        strength: u8,
+    ) -> &[i8] {
+        let anchor = &queue[group.count];
+        self.future.load(&anchor.frame);
+        let width = anchor.frame.view().size().width.get() as usize;
+        self.past.data.clear();
+        self.past.rows = 0;
+        for band in bands {
+            let (y, height) = band.anchor_luma();
+            self.past.append(y, width, height);
+        }
+        let cols = self.future.stride / 4;
+        let n = self.future.data.len() / 16;
+        self.benefit.resize(n, 0);
+        self.benefit.fill(0);
+        for (i, b) in queue.iter().take(group.count).enumerate() {
+            self.source.load(&b.frame);
+            let [left, right] = group.distances(i);
+            let mut earlier = Link::default();
+            let mut later = Link::default();
+            for j in 0..n {
+                let (x, y) = (j % cols * 4, j / cols * 4);
+                let src = self.source.block(x, y);
+                earlier = Link::estimate(src, &self.past, x, y, earlier, Link::default());
+                later = Link::estimate(src, &self.future, x, y, later, Link::default());
+                // Bias otherwise comparable predictions toward the nearer
+                // anchor. Distribute the credit to the actual motion footprint.
+                let a = u64::from(earlier.weight) * right as u64;
+                let b = u64::from(later.weight) * left as u64;
+                let share = (u64::from(later.weight) * b / (a + b).max(1)) as u8;
+                Link {
+                    weight: share,
+                    ..later
+                }
+                .propagate(j, cols, 0, &mut self.benefit);
+            }
+        }
+        // Leave the cached display-order map intact for retries.
+        self.offsets.resize(n, 0);
+        for (j, offset) in self.offsets.iter_mut().enumerate() {
+            let base = anchor.analysis.offsets.get(j).copied().unwrap_or(0);
+            let gain = (u64::from(self.benefit[j]) * u64::from(strength) + 2048) / 4096;
+            *offset = (base - gain.min(3) as i8).max(-5);
+        }
+        &self.offsets
     }
 }
 
@@ -480,5 +550,45 @@ mod tests {
         let shifted = estimate(reference.block(3, 0));
         assert_eq!((shifted.dx, shifted.dy), (-1, 0));
         assert!(shifted.weight > 200);
+    }
+}
+
+#[test]
+fn scheduled_credit_is_local_and_retries_do_not_accumulate() {
+    use crate::dpb::{Dpb, PictureId};
+    let size = wmedia_core::Video {
+        width: 16.try_into().unwrap(),
+        height: 18.try_into().unwrap(),
+    };
+    let bands = crate::slices::Band::split(size, 2.try_into().unwrap(), true).unwrap();
+    let mut pool = wmedia_core::FramePool::new(size, 2).unwrap();
+    let queue: VecDeque<_> = (0..2)
+        .map(|_| {
+            let mut frame = pool.try_acquire().unwrap();
+            let (data, stride) = frame.plane_mut(0).unwrap();
+            for row in data.chunks_mut(stride).take(16) {
+                row[..8].fill(220);
+            }
+            let frame = frame.freeze();
+            Entry {
+                preview: super::Preview::new(&frame),
+                frame,
+                force: false,
+                rate: None,
+                dts: None,
+                analysis: Field {
+                    offsets: vec![-1, 0],
+                    ..Default::default()
+                },
+            }
+        })
+        .collect();
+    let mut dpb = Dpb::default();
+    dpb.commit(PictureId(0), false);
+    let group = dpb.plan_group(1, 1).unwrap();
+    let mut scheduled = Scheduled::default();
+    for _ in 0..2 {
+        assert_eq!(scheduled.offsets(&queue, group, &bands, 16), &[-2, 0]);
+        assert_eq!(queue[1].analysis.offsets, [-1, 0]);
     }
 }
