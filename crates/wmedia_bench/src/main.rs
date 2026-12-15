@@ -124,6 +124,14 @@ impl Run {
             };
             H264Encoder::new(self.size, base, base, qp)?
         };
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        if matches!(mode, RateControl::Abr { .. }) {
+            encoder.set_slice_pool(Some(std::sync::Arc::new(
+                rayon_core::ThreadPoolBuilder::new()
+                    .num_threads(4)
+                    .build()?,
+            )));
+        }
         let mut pool = FramePool::new(self.size, 1).ok_or("cannot allocate input")?;
         let source = self.dir.join("source.yuv");
         let mut input = BufReader::new(File::open(direct.unwrap_or(&source))?);

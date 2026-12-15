@@ -86,6 +86,22 @@ impl Picture {
     pub(crate) fn prepare_motion(&mut self, plane: Plane<'_>, reference: &Self) {
         let r = &reference.y;
         self.local_hints.fill(None);
+        // Detect near-static bands on a staggered grid. Use only to price
+        // the skip probe. Every accepted skip still checks all three planes.
+        self.quiet = self.independent && !self.high && r.width >= 64 && r.height >= 32 && {
+            let mut changed = 0;
+            for i in 0..256 {
+                let x = ((i % 16) * 16 + (i * 11 / 16) % 16) * r.width / 256;
+                let y = ((i / 16) * 16 + (i * 7) % 16) * r.height / 256;
+                if plane.data[y * plane.stride + x].abs_diff(r.pixels[y * r.stride + x]) > 8 {
+                    changed += 1;
+                    if changed > 5 {
+                        break;
+                    }
+                }
+            }
+            changed <= 5
+        };
         let range = self.range();
         for (i, hint) in self.hints.iter_mut().enumerate() {
             let x = i * STRIP;

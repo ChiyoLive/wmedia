@@ -23,7 +23,12 @@ impl Picture {
         {
             return None;
         }
-        let budget = decision::lambda(qp).pow(2) / 8;
+        let budget = decision::lambda(qp).pow(2)
+            / if self.quiet && mv == Mv::default() {
+                2
+            } else {
+                8
+            };
         // A failed probe may write inside the current macroblock. The normal
         // path reconstructs it in full and only reads completed neighbours.
         if !self
@@ -153,4 +158,53 @@ fn skip_requires_both_chroma_planes_and_copies_reference() {
         Some(Mv::default())
     );
     assert_eq!(decoded.y.pixels, reference.y.pixels);
+}
+
+#[test]
+fn quiet_band_still_checks_local_motion_and_chroma() {
+    let size = wmedia_core::Video {
+        width: 64.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let mut current = Picture::new(size, dsp);
+    current.independent = true;
+    let reference = Picture::new(size, dsp);
+    let luma = Plane {
+        data: &[4; 64 * 32],
+        stride: 64,
+    };
+    let chroma = Plane {
+        data: &[0; 32 * 16],
+        stride: 32,
+    };
+    current.prepare_motion(luma, &reference);
+    assert!(current.quiet);
+    let change = Plane {
+        data: &[120; 32 * 16],
+        stride: 32,
+    };
+    assert!(
+        current
+            .early_skip(&reference, [luma, chroma, change], 0, 30)
+            .is_none()
+    );
+    assert!(
+        current
+            .early_skip(&reference, [luma, chroma, chroma], 0, 30)
+            .is_some()
+    );
+    current.prepare_motion(
+        Plane {
+            data: &[32; 64 * 32],
+            stride: 64,
+        },
+        &reference,
+    );
+    assert!(!current.quiet);
+    assert!(
+        current
+            .early_skip(&reference, [luma, chroma, chroma], 0, 30)
+            .is_none()
+    );
 }

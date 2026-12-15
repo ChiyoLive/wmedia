@@ -130,6 +130,7 @@ pub(super) struct Picture {
     meta: Vec<Meta>,
     offsets: Vec<i8>,
     motion: Vec<Option<[Mv; 4]>>,
+    quiet: bool,
     hints: Vec<Mv>,
     local_hints: Vec<Option<Mv>>,
 
@@ -440,6 +441,7 @@ impl Picture {
         Self {
             independent: false,
             high: false,
+            quiet: false,
             hints: vec![Mv::default(); w.div_ceil(motion::STRIP)],
             local_hints: vec![None; w.div_ceil(motion::TILE) * h.div_ceil(motion::TILE)],
             motion: vec![None; w.div_ceil(16) * h.div_ceil(16)],

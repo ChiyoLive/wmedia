@@ -20,12 +20,14 @@ Build the [v2.7.0 source archive](https://codeload.github.com/cisco/openh264/tar
 make -C "$O" -j4 OS=darwin ARCH=arm64 libopenh264.a
 B=crates/wmedia_bench
 c++ -O3 -std=c++17 -I"$O/codec/api" "$B/tools/openh264.cpp" "$O/libopenh264.a" -o "$D/ohbench"
-cargo build --release --locked -p wmedia_bench --bins --example track_bd
-python3 "$B/tools/tracks.py" zero screen "$D"/{game,camera,screen}{720,1080}.yuv --openh264 "$D/ohbench" > screen.csv
-python3 "$B/tools/tracks.py" zero quality "$D"/{game,camera,screen}{720,1080}.yuv --openh264 "$D/ohbench" > quality.csv
+cargo build --release --locked -p wmedia_bench --features rayon --bins --example track_bd
+python3 "$B/tools/tracks.py" zero screen --tools modes "$D"/{game,camera,screen}{720,1080}.yuv --openh264 "$D/ohbench" > screen.csv
+python3 "$B/tools/tracks.py" zero quality --tools modes "$D"/{game,camera,screen}{720,1080}.yuv --openh264 "$D/ohbench" > quality.csv
 target/release/examples/track_bd quality.csv
 ```
 
 Use `confirm` for the repeated speed ladder. Compare bitstream hashes against verified encodes. Use `--side reference` for reference-only runs with `live` or `recording` until each candidate exists. The POSIX driver measures individual process costs via wait4. x264 CLI does not provide per-frame latency. Quality runs include separate reconstruction output and are excluded from process comparisons.
+
+The ZeroLatency candidate uses the modes tool set (CAVLC, subpixel, mode decision, no AQ) and a four-thread persistent Rayon pool.
 
 OpenH264 reports AQ disabled on parameter readback even when requested in this configuration. Pin it off and check readback. OpenH264 also warns about rate control without skips. Keep skips disabled and measure deviations. The driver checks output timestamps, lengths and IDR cadence.
