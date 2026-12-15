@@ -66,7 +66,7 @@ impl ParameterSets {
         Self::progressive(size, interval, 77)
     }
 
-    /// High profile, 8-bit 4:2:0, CABAC, flat scaling and 4×4 transforms.
+    /// High profile, 8-bit 4:2:0, CABAC, flat scaling and optional 8×8 transforms.
     pub fn high(size: Video, interval: TimeBase) -> Result<Self, Error> {
         Self::progressive(size, interval, 100)
     }
@@ -144,6 +144,11 @@ impl ParameterSets {
         p.flag(true); // deblocking control
         p.flag(false);
         p.flag(false);
+        if profile == 100 {
+            p.flag(true); // transform_8x8_mode_flag
+            p.flag(false); // pic_scaling_matrix_present_flag
+            p.se(0); // second_chroma_qp_index_offset
+        }
         nal::append_annex_b(&mut data, 0x68, &p.finish_rbsp())?;
         Ok(Self {
             size,

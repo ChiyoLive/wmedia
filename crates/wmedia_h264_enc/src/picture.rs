@@ -4,6 +4,7 @@ mod decision;
 mod filter;
 mod motion;
 mod skip;
+mod transform8;
 use crate::quant::{Quant, scan};
 use crate::{CodingTools, Entropy};
 use motion::{Mv, Prediction, Shape};
@@ -46,6 +47,7 @@ struct Meta {
     mvd: [Mv; 4],
     dc: [bool; 2],
     directional: bool,
+    large: bool,
 }
 
 // One per slice. Reuse only inside the macroblock that filled it.
@@ -113,6 +115,7 @@ fn tile_block(tile: &Luma16, x: usize, y: usize) -> Block {
 
 struct Plan<'a> {
     trial: &'a mut LumaTrial,
+    qp: u8,
     p_slice: bool,
     inter: Option<Prediction<'a>>,
     neighbours: [Option<Meta>; 2],
@@ -585,6 +588,7 @@ impl Picture {
                         idx,
                         Plan {
                             trial: &mut trial,
+                            qp,
                             delta,
                             previous_delta,
                             p_slice: reference.is_some(),
@@ -704,6 +708,7 @@ impl Picture {
         idx: usize,
         Plan {
             trial,
+            qp,
             p_slice,
             inter,
             neighbours,
@@ -740,12 +745,25 @@ impl Picture {
         }
         let mut luma = [[0; 16]; 16];
         let mut pattern = 0u8;
+        let mut big = [[0; 64]; 4];
+        let mut large = false;
         if let Some(p) = inter {
             trial.complete(&self.y, y, mx, my, p);
-            let mut mask =
-                self.y
-                    .dsp
-                    .inter_levels(&trial.src, &trial.pred, self.luma.batch(), &mut luma);
+            let mut mask = 0;
+            if self.high
+                && price.is_some()
+                && !p.simple
+                && p.shape == Shape::Whole
+                && transform8::correlated(trial)
+            {
+                pattern = transform8::encode(trial, qp, &mut big);
+                large = pattern != 0;
+            } else {
+                mask =
+                    self.y
+                        .dsp
+                        .inter_levels(&trial.src, &trial.pred, self.luma.batch(), &mut luma);
+            }
             for (j, row) in trial.pred.iter().enumerate() {
                 let start = (my + j) * self.y.stride + mx;
                 self.y.pixels[start..start + 16].copy_from_slice(row);
@@ -805,6 +823,9 @@ impl Picture {
         if intra {
             self.meta[idx].directional = chroma_mode != ChromaMode::Dc;
             if let Some(c) = &mut state {
+                if self.high {
+                    c.writer(w).transform_size(neighbours, false);
+                }
                 c.writer(w).modes(modes, chroma_mode, neighbours);
             } else {
                 for mode in modes {
@@ -854,6 +875,10 @@ impl Picture {
         self.meta[idx].pattern = pattern;
         if let Some(c) = &mut state {
             c.writer(w).pattern(neighbours, pattern);
+            if self.high && !intra && pattern & 15 != 0 {
+                self.meta[idx].large = large;
+                c.writer(w).transform_size(neighbours, large);
+            }
             if pattern != 0 {
                 c.writer(w).qp_delta(delta, previous_delta);
             }
@@ -867,16 +892,31 @@ impl Picture {
                 w.se(i32::from(delta));
             }
         }
-        for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
-            let coded = pattern & (1 << (i / 4)) != 0;
-            self.y.write_block(
-                w,
-                mx + dx,
-                my + dy,
-                coded.then_some(&luma[i][..]),
-                state.as_deref_mut(),
-                intra,
-            )?;
+        if large {
+            let stride = self.y.stride / 4;
+            let mut writer = state.as_mut().expect("High requires CABAC").writer(w);
+            for (i, block) in big.iter().enumerate() {
+                let coded = pattern & (1 << i) != 0;
+                if coded {
+                    writer.residual8(block);
+                }
+                for row in 0..2 {
+                    let start = (my / 4 + i / 2 * 2 + row) * stride + mx / 4 + i % 2 * 2;
+                    self.y.counts[start..start + 2].fill(u8::from(coded));
+                }
+            }
+        } else {
+            for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
+                let coded = pattern & (1 << (i / 4)) != 0;
+                self.y.write_block(
+                    w,
+                    mx + dx,
+                    my + dy,
+                    coded.then_some(&luma[i][..]),
+                    state.as_deref_mut(),
+                    intra,
+                )?;
+            }
         }
         if has_dc || has_ac {
             for (i, c) in chroma.iter().enumerate() {

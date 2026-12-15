@@ -17,6 +17,10 @@ impl Picture {
                     if edge != 0 && self.meta[idx].skip {
                         break;
                     }
+                    // 8×8 transform blocks have no internal 4×4 luma edges.
+                    if self.meta[idx].large && edge % 8 != 0 {
+                        continue;
+                    }
                     if edge == 0 && (if vertical { x } else { y }) == 0 {
                         continue;
                     }

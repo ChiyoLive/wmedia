@@ -9,7 +9,7 @@ use wmedia_h264::bits::BitWriter;
 #[derive(Clone)]
 pub(super) struct State {
     // High bits hold pStateIdx, low bit holds valMPS.
-    models: [u8; 276],
+    models: [u8; 313],
     low: u32,
     range: u32,
     outstanding: usize,
@@ -275,6 +275,43 @@ impl Writer<'_> {
         }
     }
 
+    // Frame-only contexts 399..435 are stored directly after 0..275.
+    pub fn transform_size(&mut self, neighbours: [Option<Meta>; 2], large: bool) {
+        let ctx = neighbours.into_iter().flatten().filter(|m| m.large).count();
+        self.bin(276 + ctx, large);
+    }
+
+    pub fn residual8(&mut self, coeffs: &[i32; 64]) {
+        // H.264 §9.3.3.1, frame scan ctxIdxInc values for ctxBlockCat 5.
+        const SIG: [usize; 63] = [
+            0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10,
+            9, 8, 7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14,
+            10, 9, 11, 12, 13, 11, 14, 10, 12,
+        ];
+        let end = coeffs
+            .iter()
+            .rposition(|&v| v != 0)
+            .expect("8x8 CBP implies nonzero");
+        for i in 0..=end.min(62) {
+            self.bin(279 + SIG[i], coeffs[i] != 0);
+            if coeffs[i] != 0 {
+                let last = match i {
+                    0 => 0,
+                    1..=15 => 1,
+                    16..=31 => 2,
+                    32..=39 => 3,
+                    40..=47 => 4,
+                    48..=51 => 5,
+                    52..=55 => 6,
+                    56..=59 => 7,
+                    _ => 8,
+                };
+                self.bin(294 + last, i == end);
+            }
+        }
+        self.levels(&coeffs[..=end], 303, 4);
+    }
+
     pub fn residual(&mut self, coeffs: &[i32], left: bool, top: bool) -> u8 {
         // coded_block_flag, significant_coeff_flag, last_significant_coeff_flag,
         // coeff_abs_level_minus1, saturation of numDecodAbsLevelGt1.
@@ -299,8 +336,12 @@ impl Writer<'_> {
                 self.bin(last + i, i == end);
             }
         }
+        self.levels(&coeffs[..=end], level, cap)
+    }
+
+    fn levels(&mut self, coeffs: &[i32], level: usize, cap: usize) -> u8 {
         let (mut ones, mut larger) = (0usize, 0usize);
-        for &v in coeffs[..=end].iter().rev().filter(|&&v| v != 0) {
+        for &v in coeffs.iter().rev().filter(|&&v| v != 0) {
             let n = v.unsigned_abs();
             self.bin(level + if larger == 0 { 1 + ones.min(3) } else { 0 }, n > 1);
             if n == 1 {
