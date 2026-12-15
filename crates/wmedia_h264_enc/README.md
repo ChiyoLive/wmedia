@@ -21,7 +21,7 @@ The GOP length includes the IDR. The next accepted frame consumes an IDR request
 - One filtered short-term reference, 16×16 full-pel diamond search within ±16 samples, chroma interpolation, motion-vector prediction, CAVLC residuals and P_Skip. The reconstructed planes include in-loop filtering.
 - `Cqp` sets the slice QP. `Crf` adjusts a base factor by sparse luma activity and picture type. Both accept 0–51. The factor is specific to this encoder.
 - `Cbr` starts with a full bit budget. Each accepted frame refills it at the nominal frame interval, carrying fractional bits. The controller adjusts QP, retries over-budget frames up to QP 51 and adds filler NALs for unused credit when space permits. An impossible frame returns `SubmitError::Failed(frame, Error::BufferExceeded)`. Re-encoding can increase latency. Targets are capped at 50 Mbit/s and buffers at 62.5 Mbit. The buffer must hold at least one nominal interval and the interval must allow at least 48 bits.
-- This is an initial frame-level controller. No wall-clock pacing, HRD signalling, lookahead or worker pools. Signalled level alone does not guarantee rate conformance.
+- This is an initial frame-level controller. No wall-clock pacing, HRD signalling or lookahead. Signalled level alone does not guarantee rate conformance.
 
 ## Optional coding tools
 
@@ -105,7 +105,7 @@ cargo test --locked --release -p wmedia_h264_enc --test intra -- --include-ignor
 
 ## High profile and slice workers
 
-`H264Encoder::high` takes the same arguments as `with_tools` followed by a nonzero slice count. Use CABAC. The current High subset uses 8-bit 4:2:0, flat scaling and 4×4 transforms. It can seed the search with a shared translation up to 48 pixels and uses a QP-dependent motion cost. Mode decisions include an early P_Skip test on all three planes, directional chroma prediction and a signalling cost for Intra4×4 luma modes. Each access unit contains one to sixteen row slices, at most one per macroblock row. Wasm supports a single slice.
+`H264Encoder::high` takes the same arguments as `with_tools` followed by a nonzero slice count. Use CABAC. The High subset uses 8-bit 4:2:0 and flat scaling. With mode decisions enabled, smooth intra regions can use Intra8×8 with filtered DC, horizontal or vertical prediction. Sharp edges retain Intra4×4. Correlated whole-block inter residuals can use the 8×8 luma transform. The PPS advertises transform-size signalling. It can seed the search with a shared translation up to 48 pixels and uses a QP-dependent motion cost. Mode decisions include an early P_Skip test on all three planes, directional chroma prediction and a signalling cost for Intra4×4 luma modes. Each access unit contains one to sixteen row slices, at most one per macroblock row. Wasm supports a single slice.
 
 Each slice owns its reference, entropy state and motion search. Multi-slice encoding uses scoped workers including the caller, with no global pool. AQ statistics are local to a slice. Prediction and filtering respect independent slice boundaries. A frame commits all references together after the complete packet fits the VBV budget. The optional contiguous reconstruction is assembled on first access. Slice count can change the encoded bytes and compression efficiency.
 

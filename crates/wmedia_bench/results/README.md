@@ -90,3 +90,5 @@ See [NEON versus scalar](p241_review.md) for paired real footage measurements, f
 ## P2.5 Apple Silicon diagnostics
 
 The [Mac comparison](mac_review.md) covers speed, quality, deadline misses, shared workers and VBV controls under the [predefined protocol](mac_protocol.md). Matched-speed acceptance remains open.
+
+See the [macroblock and 8×8 update](batch_review.md) for the latest six-clip results and live-control regressions.

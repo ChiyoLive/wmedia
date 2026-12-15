@@ -73,7 +73,7 @@ Cargo workspace 采用 Rust 2024。门面 `wmedia` 默认仅导出 `wmedia_core`
 
 当前已实现核心契约、CPU 帧池、时间换算、支持标量和 NEON 内核的 H.264 编码、[封装](crates/wmedia_format/README.md)与[性能测试台](crates/wmedia_bench/README.md)。保留 P0 全帧内构造函数。P1 直播路径采用 Constrained Baseline、单 slice、CAVLC、一个短期参考帧、16×16 整像素运动搜索、P_Skip 与环路去块。支持固定 QP、按画面细节调整的初版 CRF 和按标称帧间隔补充预算的 CBR/VBV。预算不足时提高 QP 重试，仍无法容纳时退回输入。没有 HRD 信令或基于实际采集间隔的码率保证。
 
-P2.2 通过 `H264Encoder::with_tools` 显式配置 `CodingTools`。原有 `live` 构造函数保留 CAVLC 和整像素基线。CABAC 对应 Main Profile，初始化参数在创建流描述时确定。亚像素搜索、模式决策和方差 AQ 可以独立启用。单线程标量路径的[实测结果](crates/wmedia_bench/results/p22_review.md)用于评估码率、画质与计算量。[Apple Silicon 对照](crates/wmedia_bench/results/mac_review.md)使用 `H264Encoder::high`，启用 CABAC、4×4 变换和独立行 slice。所有 slice 合计符合 VBV 预算后才提交整帧，无跨帧队列。8×8 变换、帧级并行和正式验收仍待完成。
+P2.2 通过 `H264Encoder::with_tools` 显式配置 `CodingTools`。原有 `live` 构造函数保留 CAVLC 和整像素基线。CABAC 对应 Main Profile，初始化参数在创建流描述时确定。亚像素搜索、模式决策和方差 AQ 可以独立启用。单线程标量路径的[实测结果](crates/wmedia_bench/results/p22_review.md)用于评估码率、画质与计算量。[Apple Silicon 对照](crates/wmedia_bench/results/batch_review.md)使用 `H264Encoder::high`，启用 CABAC、4×4 与 8×8 亮度变换自适应选择和独立行 slice。所有 slice 合计符合 VBV 预算后才提交整帧，无跨帧队列。帧级并行和正式验收仍待完成。
 
 箭头从使用方指向依赖项。图中展开了门面的可选组件，第三方适配器在应用侧组合。
 
