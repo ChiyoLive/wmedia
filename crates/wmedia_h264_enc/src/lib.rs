@@ -269,29 +269,32 @@ impl H264Encoder {
                 },
             )?;
             prepare = false;
+            // Escaping can only increase the payload. A complete set of
+            // slices may exceed the frame budget even if no single slice
+            // triggered the row-level check. Avoid assembling that packet.
+            let mut large_overshoot = matches!(trial, Trial::OverBudget { early: true });
             if let Trial::Complete { all_skip } = trial {
-                data.clear();
-                data.reserve_exact(
-                    overhead + self.bands.iter().map(|band| band.rbsp.len()).sum::<usize>(),
-                );
-                data.extend_from_slice(prefix);
-                for band in &self.bands {
-                    nal::append_annex_b(&mut data, if idr { 0x65 } else { 0x41 }, &band.rbsp)?;
-                }
-                if self.rate.accept(&mut data, qp, all_skip) {
-                    break;
+                let payload = self.bands.iter().map(|band| band.rbsp.len()).sum::<usize>();
+                if payload <= limit {
+                    data.clear();
+                    data.reserve_exact(overhead + payload);
+                    data.extend_from_slice(prefix);
+                    for band in &self.bands {
+                        nal::append_annex_b(&mut data, if idr { 0x65 } else { 0x41 }, &band.rbsp)?;
+                    }
+                    if self.rate.accept(&mut data, qp, all_skip) {
+                        break;
+                    }
+                } else if split && payload >= limit.saturating_mul(3) / 2 {
+                    large_overshoot = true;
                 }
             }
             if qp == 51 {
                 return Err(Error::BufferExceeded);
             }
-            // Spending the whole budget in half a picture warrants a larger
-            // step. Keep the last few steps small and always try QP 51.
-            let step = if qp < 36 && matches!(trial, Trial::OverBudget { early: true }) {
-                8
-            } else {
-                4
-            };
+            // Use larger retries only at low QPs with a substantial overshoot.
+            // Keep the last few steps small and always try QP 51.
+            let step = if qp < 36 && large_overshoot { 8 } else { 4 };
             qp = (qp + step).min(51);
         }
         for band in &mut self.bands {

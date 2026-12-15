@@ -1,4 +1,4 @@
-//! Deterministic scalar live-control and local-motion diagnostic.
+//! Deterministic live-control and local-motion diagnostic.
 //! Run with a fresh output directory. See the benchmark README for decoding.
 use std::{
     env,
@@ -31,6 +31,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .nth(1)
             .ok_or("expected a new output directory")?,
     );
+    let slices = env::args_os()
+        .nth(2)
+        .map(|v| v.to_str().unwrap_or("").parse::<std::num::NonZeroU8>())
+        .transpose()?;
     fs::create_dir(&dir)?;
     let size = Video {
         width: (W as u32).try_into()?,
@@ -63,7 +67,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let mut credit = capacity;
         let mut fraction = 0;
-        let mut encoder = H264Encoder::live(size, tb, tb, 60, mode)?;
+        let mut encoder = if let Some(count) = slices {
+            H264Encoder::high(
+                size,
+                tb,
+                tb,
+                60,
+                mode,
+                wmedia_bench::coding_tools("aq").unwrap(),
+                count,
+            )?
+        } else {
+            H264Encoder::live(size, tb, tb, 60, mode)?
+        };
         for t in 0..30 {
             let mut image = pool.try_acquire().unwrap();
             let (plane, stride) = image.plane_mut(0).unwrap();

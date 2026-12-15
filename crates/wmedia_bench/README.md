@@ -44,7 +44,7 @@ for case in local cut idr drop; do
 done
 ```
 
-All four synthetic inputs are 640×360, 30 fps, 30 frames, GOP 60. Frame indices start at zero. Timing covers synchronous send and receive. Input generation, reconstruction checks and file writes are outside this window.
+Append a slice count after the directory to exercise High with all coding tools, for example `--example live -- target/high-live 4`. All four synthetic inputs are 640×360, 30 fps, 30 frames, GOP 60. Frame indices start at zero. Timing covers synchronous send and receive. Input generation, reconstruction checks and file writes are outside this window.
 
 - `local` moves a textured rectangle diagonally by 11 and 7 pixels, then reverses it. CQP 26.
 - `cut` switches from flat grey to a high-contrast texture at frame 20. CBR 3 Mbit/s with a 480 kbit buffer.
