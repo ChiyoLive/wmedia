@@ -217,6 +217,10 @@ impl Component {
                 Mv(a, b - step),
                 Mv(a, b + step),
             ] {
+                // The centre already has a full score on later passes.
+                if v == Mv(a, b) && step != 16 {
+                    continue;
+                }
                 let (rx, ry) = (x as i32 + v.0 / 4, (y + self.origin) as i32 + v.1 / 4);
                 if v.0.abs() > 64
                     || v.1.abs() > 64

@@ -334,7 +334,8 @@ impl Picture {
         // moving object. Seed the diamond on both sides of that boundary.
         // Right and below have not been coded yet, so take those vectors
         // from the collocated neighbourhood of the last reference.
-        if self.high && lowest > price * 64 {
+        let seeded = self.high && lowest > price * 64;
+        if seeded {
             let cols = r.stride / 16;
             let right = index % cols + 1 < cols;
             let at = |field: &[Option<[Mv; 4]>], i: usize, part: usize| {
@@ -367,6 +368,7 @@ impl Picture {
         // to recover. Use the same QP scale as the partition decisions.
         let simple_limit = price * (width * height) as u32 / 5;
         for step in [16, 8, 4] {
+            let mut prior = best;
             for _ in 0..4 {
                 if lowest <= simple_limit {
                     break;
@@ -378,9 +380,14 @@ impl Picture {
                     Mv(a, b - step),
                     Mv(a, b + step),
                 ] {
-                    evaluate(mv, &mut best, &mut lowest);
+                    // After a move one neighbour is the old centre.
+                    // Its score cannot improve as the bound tightens.
+                    if mv != prior {
+                        evaluate(mv, &mut best, &mut lowest);
+                    }
                 }
-                if best == Mv(a, b) {
+                prior = Mv(a, b);
+                if best == prior {
                     break;
                 }
             }
@@ -398,7 +405,7 @@ impl Picture {
         // Only revisit matches with more than 26 SAD cost units per
         // visible pixel. This keeps the extra work off quiet regions.
         let poor = 26 * (width * height) as u32;
-        if lowest > poor {
+        if !seeded && lowest > poor {
             let cols = r.stride / 16;
             for candidate in [
                 reference.motion[index].map(|v| v[0]),
