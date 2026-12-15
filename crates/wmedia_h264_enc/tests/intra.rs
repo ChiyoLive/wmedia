@@ -573,6 +573,11 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         enc.set_directional_intra(rdo).unwrap();
         enc.set_max_b_frames(limit).unwrap();
         enc.set_p_references(references).unwrap();
+        if rdo && limit > 0 {
+            let mut tuning = enc.tuning();
+            tuning.b_prediction.partition_cost = Some(3);
+            enc.set_tuning(tuning).unwrap();
+        }
         if references == Two && limit > 0 {
             let mut t = enc.tuning();
             t.b_dependency_strength = 32;

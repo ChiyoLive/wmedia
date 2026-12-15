@@ -439,13 +439,16 @@ impl Component {
         // Chroma DC reads only the outer edges of this 8×8 macroblock.
         let pred = CHROMA.map(|(dx, dy)| {
             if let Some((r, mv, back)) = reference {
-                let v = mv[dy / 4 * 2 + dx / 4];
-                let a = r.predict(x + dx, y + dy, v, true);
-                if let Some((other, motion)) = back {
-                    let b = other.predict(x + dx, y + dy, motion, true);
+                let k = dy / 4 * 2 + dx / 4;
+                if let Some((other, motion)) = back
+                    && let Some(v) = motion[k][1]
+                {
+                    let b = other.predict(x + dx, y + dy, v, true);
+                    let Some(v) = motion[k][0] else { return b };
+                    let a = r.predict(x + dx, y + dy, v, true);
                     return std::array::from_fn(|i| (a[i] + b[i] + 1) >> 1);
                 }
-                return a;
+                return r.predict(x + dx, y + dy, mv[k], true);
             }
             self.chroma_pred(x, y, dx, dy, mode)
         });
@@ -524,7 +527,11 @@ enum ChromaMode {
     Vertical,
 }
 
-type ChromaRef<'a> = (&'a Component, [Mv; 4], Option<(&'a Component, Mv)>);
+type ChromaRef<'a> = (
+    &'a Component,
+    [Mv; 4],
+    Option<(&'a Component, [bipred::Motion; 4])>,
+);
 
 struct Chroma {
     dc: [i32; 4],
@@ -1100,13 +1107,7 @@ impl Picture {
                 mx / 2,
                 my / 2,
                 &self.chroma,
-                inter.map(|p| {
-                    (
-                        &p.reference.uv[0],
-                        p.mv,
-                        b_prediction.and_then(|b| b.chroma(0)),
-                    )
-                }),
+                inter.map(|p| (&p.reference.uv[0], p.mv, b_prediction.map(|b| b.chroma(0)))),
                 chroma_mode,
             ),
             self.uv[1].chroma_blocks(
@@ -1114,13 +1115,7 @@ impl Picture {
                 mx / 2,
                 my / 2,
                 &self.chroma,
-                inter.map(|p| {
-                    (
-                        &p.reference.uv[1],
-                        p.mv,
-                        b_prediction.and_then(|b| b.chroma(1)),
-                    )
-                }),
+                inter.map(|p| (&p.reference.uv[1], p.mv, b_prediction.map(|b| b.chroma(1)))),
                 chroma_mode,
             ),
         ];

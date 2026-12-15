@@ -535,6 +535,13 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         EncodingMode::Recording => RateControl::Crf(arg(2)?.parse()?),
     };
     let mut tuning = wmedia_h264_enc::Tuning::default();
+    if let Some(v) = env::var_os("WMEDIA_BENCH_B_PARTITION") {
+        if b_frames == 0 {
+            return Err("B partitions require B pictures".into());
+        }
+        tuning.b_prediction.partition_cost =
+            Some(v.to_str().ok_or("invalid partition cost")?.parse()?);
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_SEARCH") {
         let text = v.to_str().ok_or("invalid search parameters")?;
         let mut values = text.split(',');

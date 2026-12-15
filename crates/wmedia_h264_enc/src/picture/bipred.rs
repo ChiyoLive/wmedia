@@ -1,4 +1,4 @@
-//! Whole-block forward, backward, bidirectional and spatial direct prediction, one active reference per list.
+//! Partitioned forward, backward, bidirectional and spatial direct prediction, one active reference per list.
 use super::{
     BitWriter, Coding, Error, LumaTrial, Meta, Picture, Plan, Plane, Quant, Trial, cabac, decision,
     motion::{Mv, Prediction, Shape},
@@ -6,20 +6,65 @@ use super::{
 use crate::slices::Job;
 
 #[derive(Clone, Copy)]
-pub(super) enum Blend<'a> {
-    Single,
-    Average(&'a Picture, Mv),
-}
+pub(super) struct Blend<'a>(&'a Picture, [Motion; 4]);
 impl<'a> Blend<'a> {
-    pub(super) fn chroma(self, i: usize) -> Option<(&'a super::Component, Mv)> {
-        match self {
-            Self::Single => None,
-            Self::Average(r, v) => Some((&r.uv[i], v)),
-        }
+    pub(super) fn chroma(self, i: usize) -> (&'a super::Component, [Motion; 4]) {
+        (&self.0.uv[i], self.1)
     }
 }
 
-type Motion = [Option<Mv>; 2];
+pub(super) type Motion = [Option<Mv>; 2];
+
+#[derive(Clone, Copy, Default)]
+struct Block {
+    mv: [Motion; 4],
+    delta: [Motion; 4],
+}
+
+// Each entry denotes one 8x8 quadrant in raster order. Missing list
+// entries differ from unavailable neighbours for the top-right fallback.
+#[derive(Clone, Copy)]
+struct Edges {
+    left: Block,
+    top: Block,
+    right: Motion,
+    narrow_right: Motion,
+}
+impl Edges {
+    fn candidates(&self, shape: Shape, part: usize, done: &[Motion; 4]) -> [Motion; 3] {
+        let a = if part & 1 == 0 {
+            self.left.mv[part + 1]
+        } else {
+            done[part - 1]
+        };
+        let b = if part < 2 {
+            self.top.mv[part + 2]
+        } else {
+            done[part - 2]
+        };
+        let c = match part {
+            0 if matches!(shape, Shape::Vertical | Shape::Quads) => self.top.mv[3],
+            0 => self.right,
+            1 => self.narrow_right,
+            2 if shape == Shape::Quads => done[1],
+            2 => self.left.mv[1],
+            3 => done[0],
+            _ => unreachable!(),
+        };
+        [a, b, c]
+    }
+
+    fn predict(&self, shape: Shape, part: usize, done: &[Motion; 4]) -> [Mv; 2] {
+        let candidates = self.candidates(shape, part, done);
+        let preferred = match (shape, part) {
+            (Shape::Horizontal, 0) => candidates[1],
+            (Shape::Horizontal, 2) | (Shape::Vertical, 0) => candidates[0],
+            (Shape::Vertical, 1) => self.narrow_right,
+            _ => [None; 2],
+        };
+        [0, 1].map(|l| preferred[l].unwrap_or_else(|| Mv::median(candidates.map(|v| v[l]))))
+    }
+}
 
 #[derive(Clone, Copy)]
 struct MotionCost {
@@ -47,7 +92,7 @@ impl MotionCost {
 
 #[derive(Default)]
 pub(crate) struct Scratch {
-    row: Vec<Motion>,
+    row: Vec<Block>,
     hints: Vec<[Mv; 2]>,
 }
 
@@ -68,8 +113,8 @@ impl Picture {
         let mut cabac = cabac::State::new(job.qp, true);
         // Only the previous row and the current left neighbour are needed.
         let Scratch { row, hints } = scratch;
-        row.resize(cols, [None; 2]);
-        row.fill([None; 2]);
+        row.resize(cols, Block::default());
+        row.fill(Block::default());
         let mut corner = [None; 2];
         if job.prepare {
             self.local_hints.fill(None);
@@ -111,14 +156,21 @@ impl Picture {
             };
             let price = decision::lambda(qp).max(1);
             let col = idx % cols;
-            let left = if col > 0 { row[col - 1] } else { [None; 2] };
+            let left = if col > 0 {
+                row[col - 1]
+            } else {
+                Block::default()
+            };
             let top = row[col];
-            let right =
-                row.get(col + 1)
-                    .copied()
-                    .unwrap_or(if col > 0 { corner } else { [None; 2] });
-            corner = top;
-            let candidates = [left, top, right];
+            let right = row.get(col + 1).map(|n| n.mv[2]);
+            let edges = Edges {
+                left,
+                top,
+                right: right.unwrap_or(if col > 0 { corner } else { [None; 2] }),
+                narrow_right: right.unwrap_or(top.mv[2]),
+            };
+            corner = top.mv[3];
+            let candidates = edges.candidates(Shape::Whole, 0, &[[None; 2]; 4]);
             let predictor = [0, 1].map(|l| Mv::median(candidates.map(|v| v[l])));
             let active = [0, 1].map(|l| candidates.iter().any(|v| v[l].is_some()));
             let colocated = future.motion[idx];
@@ -136,7 +188,7 @@ impl Picture {
                 distances,
             };
             trial.load(&self.y, planes[0], x, y);
-            let (mut selected, cost) = trial.choose(
+            let (mut selected, mut cost, mut pair) = trial.choose(
                 [past, future],
                 [x, y],
                 idx,
@@ -152,24 +204,41 @@ impl Picture {
                     .mv[0];
                 let other = colocated.map_or(predictor[1], |v| mv.minus(v[0]));
                 let saved = trial.pred;
-                let (candidate, revised) =
+                let (candidate, revised, local_pair) =
                     trial.choose([past, future], [x, y], idx, [mv, other], rates);
                 if revised < cost {
                     selected = candidate;
+                    pair = local_pair;
+                    cost = revised;
                 } else {
                     trial.pred = saved;
                 }
             }
-            self.motion[idx] = selected[0].map(|v| [v; 4]);
-            let can_skip = direct == Some(selected);
-            row[col] = selected;
             let delta = [0, 1].map(|i| selected[i].map(|v| v.minus(predictor[i])));
-            let (reference, v, b_prediction) = match selected {
-                [Some(a), Some(b)] => (past, a, Blend::Average(future, b)),
-                [Some(a), None] => (past, a, Blend::Single),
-                [None, Some(b)] => (future, b, Blend::Single),
-                _ => unreachable!(),
+            let mut block = Block {
+                mv: [selected; 4],
+                delta: [delta; 4],
             };
+            let mut shape = Shape::Whole;
+            if let Some(extra) = rates.tuning.partition_cost
+                && cost > rates.price * (u32::from(extra) + u32::from(rates.tuning.single))
+            {
+                let search = SplitSearch {
+                    refs: [past, future],
+                    pos: [x, y],
+                    edges,
+                    rates,
+                    extra,
+                };
+                if let Some((split, winner)) = search.choose(&mut trial, pair, cost) {
+                    block = winner;
+                    shape = split;
+                }
+            }
+            self.motion[idx] = block.mv[0][0].map(|_| block.mv.map(|m| m[0].unwrap_or_default()));
+            let can_skip = shape == Shape::Whole && direct == Some(selected);
+            row[col] = block;
+            let b_prediction = Blend(future, block.mv);
             self.meta[idx] = Meta::default();
             if quant != Some(qp) {
                 self.luma = Quant::new(qp);
@@ -182,7 +251,13 @@ impl Picture {
             let saved = can_skip.then(|| cabac.clone());
             let coded = w.try_bounded(usize::MAX, |writer| {
                 cabac.writer(writer).b_skip(neighbours, false);
-                cabac.writer(writer).b_inter(neighbours, delta, direct);
+                cabac.writer(writer).b_inter(
+                    neighbours,
+                    shape,
+                    &block.delta,
+                    [&left.delta, &top.delta],
+                    direct,
+                );
                 let result = self.macroblock(
                     writer,
                     planes,
@@ -198,15 +273,11 @@ impl Picture {
                         price: Some(price),
                         inter: Some(Prediction {
                             index: super::motion::Reference::Implicit,
-                            reference,
-                            mv: [v; 4],
-                            mvd: [
-                                delta[0].unwrap_or_default(),
-                                delta[1].unwrap_or_default(),
-                                Mv::default(),
-                                Mv::default(),
-                            ],
-                            shape: Shape::Whole,
+                            reference: past,
+                            mv: block.mv.map(|v| v[0].unwrap_or_default()),
+                            // B list contexts live in the rolling row.
+                            mvd: [Mv::default(); 4],
+                            shape,
                             skip: Mv::default(),
                             simple: false,
                             exact_luma: false,
@@ -240,6 +311,138 @@ impl Picture {
     }
 }
 
+struct SplitSearch<'a> {
+    refs: [&'a Picture; 2],
+    pos: [usize; 2],
+    edges: Edges,
+    rates: MotionCost,
+    extra: u8,
+}
+
+impl SplitSearch<'_> {
+    // Reuse both list winners, even if the whole block chose one direction.
+    // Measure the three directions once per quadrant and reuse for all shapes.
+    fn choose(
+        &self,
+        trial: &mut LumaTrial,
+        pair: [Mv; 2],
+        mut best: u32,
+    ) -> Option<(Shape, Block)> {
+        let [x, y] = self.pos;
+        let mut pixels = [[[0; 16]; 16]; 3];
+        for (l, r) in self.refs.iter().enumerate() {
+            let mv = pair[l];
+            let pos = [
+                (x as i32 * 4 + mv.0) as usize,
+                ((y + r.y.origin) as i32 * 4 + mv.1) as usize,
+            ];
+            r.y.dsp
+                .luma_16x16(r.y.coded(), pos, &mut pixels[l])
+                .expect("validated list winner");
+        }
+        let [a, b, bi] = &mut pixels;
+        for j in 0..16 {
+            for i in 0..16 {
+                bi[j][i] = (u16::from(a[j][i]) + u16::from(b[j][i])).div_ceil(2) as u8;
+            }
+        }
+        let errors = pixels.each_ref().map(|p| {
+            std::array::from_fn::<_, 4, _>(|k| {
+                let x = k % 2 * 8;
+                let y = k / 2 * 8;
+                let mut sums = [0u32; 8];
+                for (src, row) in trial.src[y..y + 8].iter().zip(&p[y..y + 8]) {
+                    for (i, sum) in sums.iter_mut().enumerate() {
+                        *sum += u32::from(src[x + i].abs_diff(row[x + i]));
+                    }
+                }
+                sums.iter().sum::<u32>()
+            })
+        });
+        let price = self.rates.price;
+        let base = price * u32::from(self.rates.tuning.single);
+        let extra = price * u32::from(self.extra);
+        let bound = (0..4)
+            .map(|i| errors.iter().map(|e| e[i]).min().unwrap())
+            .sum::<u32>();
+        if bound + base + extra >= best {
+            return None;
+        }
+        let mut result = None;
+        let vectors = [[Some(pair[0]), None], [None, Some(pair[1])], pair.map(Some)];
+        for shape in [Shape::Horizontal, Shape::Vertical, Shape::Quads] {
+            let mut cost = base + extra * (shape.starts().len() as u32 - 1);
+            let mut block = Block::default();
+            let mut choices = [0; 4];
+            for &part in shape.starts() {
+                let covers = |k: usize| match shape {
+                    Shape::Horizontal => k / 2 == part / 2,
+                    Shape::Vertical => k % 2 == part % 2,
+                    _ => k == part,
+                };
+                let pred = self.edges.predict(shape, part, &block.mv);
+                let diffs = [0, 1].map(|l| pair[l].minus(pred[l]));
+                let rate = diffs.map(|d| {
+                    price
+                        * 2
+                        * ((2 * d.0.unsigned_abs() + 1).ilog2()
+                            + (2 * d.1.unsigned_abs() + 1).ilog2())
+                });
+                let prices = [
+                    rate[0],
+                    rate[1],
+                    rate[0]
+                        + rate[1]
+                        + price
+                            * u32::from(
+                                self.rates
+                                    .tuning
+                                    .bidirectional
+                                    .saturating_sub(self.rates.tuning.single),
+                            ),
+                ];
+                let (value, dir) = (0..3)
+                    .map(|l| {
+                        (
+                            prices[l]
+                                + (0..4)
+                                    .filter(|&k| covers(k))
+                                    .map(|k| errors[l][k])
+                                    .sum::<u32>(),
+                            l,
+                        )
+                    })
+                    .min()
+                    .unwrap();
+                cost += value;
+                if cost >= best {
+                    break;
+                }
+                for (k, choice) in choices.iter_mut().enumerate() {
+                    if covers(k) {
+                        *choice = dir;
+                        block.mv[k] = vectors[dir];
+                        block.delta[k] = [0, 1].map(|l| vectors[dir][l].map(|_| diffs[l]));
+                    }
+                }
+            }
+            if cost < best && choices.iter().any(|&d| d != choices[0]) {
+                best = cost;
+                result = Some((shape, block, choices));
+            }
+        }
+        let (shape, block, choices) = result?;
+        for (k, d) in choices.into_iter().enumerate() {
+            let i = k % 2 * 8;
+            let y = k / 2 * 8;
+            for (dst, src) in trial.pred[y..y + 8].iter_mut().zip(&pixels[d][y..y + 8]) {
+                dst[i..i + 8].copy_from_slice(&src[i..i + 8]);
+            }
+        }
+        Some((shape, block))
+    }
+}
+
 impl LumaTrial {
     fn choose(
         &mut self,
@@ -248,7 +451,7 @@ impl LumaTrial {
         idx: usize,
         hint: [Mv; 2],
         rates: MotionCost,
-    ) -> (Motion, u32) {
+    ) -> (Motion, u32, [Mv; 2]) {
         let mut pred = [[[0u8; 16]; 16]; 2];
         let mut vectors = [Mv::default(); 2];
         let mut best = [u32::MAX; 2];
@@ -329,10 +532,10 @@ impl LumaTrial {
         let both = vectors.map(Some);
         let bi = sad(&self.src, &self.pred) + rate[0] + rate[1] + rates.direction(both);
         if bi <= uni_cost[uni] {
-            (both, bi)
+            (both, bi, vectors)
         } else {
             self.pred = pred[uni];
-            (single[uni], uni_cost[uni])
+            (single[uni], uni_cost[uni], vectors)
         }
     }
 }
@@ -351,6 +554,63 @@ mod tests {
     use super::*;
     use wmedia_core::Video;
     use wmedia_dsp::h264::DspFns;
+
+    #[test]
+    fn split_prediction_preserves_each_quadrants_direction_and_pixels() {
+        let size = Video {
+            width: 16.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
+        };
+        let mut past = Picture::new(size, DspFns::scalar());
+        let mut future = Picture::new(size, DspFns::scalar());
+        past.y.pixels.fill(20);
+        future.y.pixels.fill(140);
+        let zero = Mv::default();
+        let edges = Edges {
+            left: Block::default(),
+            top: Block::default(),
+            right: [None; 2],
+            narrow_right: [None; 2],
+        };
+        let search = SplitSearch {
+            refs: [&past, &future],
+            pos: [0, 0],
+            edges,
+            extra: 8,
+            rates: MotionCost {
+                predictor: [zero; 2],
+                direct: None,
+                distances: [1, 1],
+                price: 3,
+                tuning: Default::default(),
+            },
+        };
+        for (want, values) in [
+            (Shape::Horizontal, [20, 20, 140, 140]),
+            (Shape::Vertical, [140, 20, 140, 20]),
+            (Shape::Quads, [80, 140, 20, 80]),
+        ] {
+            let mut trial = LumaTrial::default();
+            for (j, row) in trial.src.iter_mut().enumerate() {
+                for (i, v) in row.iter_mut().enumerate() {
+                    *v = values[j / 8 * 2 + i / 8];
+                }
+            }
+            let (shape, b) = search.choose(&mut trial, [zero; 2], 10000).unwrap();
+            assert_eq!(shape, want);
+            assert_eq!(trial.src, trial.pred);
+            for (mv, value) in b.mv.into_iter().zip(values) {
+                assert_eq!(
+                    mv,
+                    [
+                        (value != 140).then_some(zero),
+                        (value != 20).then_some(zero)
+                    ]
+                );
+            }
+            assert!(search.choose(&mut trial, [zero; 2], 0).is_none());
+        }
+    }
 
     #[test]
     fn prefer_direct_on_a_tie_but_keep_distinct_predictions() {
@@ -378,7 +638,7 @@ mod tests {
                 price: 8,
                 distances: [1, 1],
             };
-            let (selected, _) = trial.choose([&past, future], [0, 0], 0, predictor, rates);
+            let (selected, _, _) = trial.choose([&past, future], [0, 0], 0, predictor, rates);
             assert_eq!(selected, expected);
             assert_eq!(trial.pred, trial.src);
         };

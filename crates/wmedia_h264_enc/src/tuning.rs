@@ -127,7 +127,7 @@ impl Default for MotionTuning {
     }
 }
 
-/// Whole-block B decision costs, expressed in units of the motion bit price.
+/// B decision costs, expressed in units of the motion bit price.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BPrediction {
@@ -141,6 +141,9 @@ pub struct BPrediction {
     pub early_exit: u16,
     /// Try a local search above this initial cost per luma sample.
     pub local_search: u8,
+    /// Extra estimated bits for each additional B partition. None keeps
+    /// whole-block search. Requires buffered B pictures.
+    pub partition_cost: Option<u8>,
 }
 
 impl Default for BPrediction {
@@ -151,6 +154,7 @@ impl Default for BPrediction {
             non_direct: 6,
             early_exit: 40,
             local_search: 4,
+            partition_cost: None,
         }
     }
 }

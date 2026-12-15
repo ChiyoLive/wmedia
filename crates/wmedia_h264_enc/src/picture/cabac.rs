@@ -2,6 +2,7 @@
 mod tables;
 use super::{
     ChromaMode, Meta,
+    bipred::Motion,
     motion::{Mv, Reference, Shape},
 };
 use wmedia_h264::bits::BitWriter;
@@ -186,9 +187,16 @@ impl Writer<'_> {
         self.bin(24 + count, skip);
     }
 
-    // B_Direct_16x16, B_L0, B_L1 and B_Bi, one active reference per list.
+    // One active reference per list. A missing list emits no MVD.
     // A coded direct neighbour counts for mb_skip_flag but not for mb_type.
-    pub fn b_inter(&mut self, neighbours: [Option<Meta>; 2], delta: [Option<Mv>; 2], direct: bool) {
+    pub fn b_inter(
+        &mut self,
+        neighbours: [Option<Meta>; 2],
+        shape: Shape,
+        delta: &[Motion; 4],
+        edges: [&[Motion; 4]; 2],
+        direct: bool,
+    ) {
         let count = neighbours
             .into_iter()
             .flatten()
@@ -196,23 +204,72 @@ impl Writer<'_> {
             .count();
         self.bin(27 + count, !direct);
         if direct {
-            debug_assert!(delta.into_iter().flatten().all(|v| v == Mv::default()));
+            debug_assert!(
+                delta
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .all(|&v| v == Mv::default())
+            );
             return;
         }
-        if delta.iter().all(Option::is_some) {
-            self.bin(30, true);
-            self.bin(31, false);
-            for _ in 0..3 {
-                self.bin(32, false);
+        // B mb_type binarization. Rows and columns index L0, L1, Bi.
+        let direction = |v: Motion| match v {
+            [Some(_), None] => 0,
+            [None, Some(_)] => 1,
+            [Some(_), Some(_)] => 2,
+            _ => unreachable!(),
+        };
+        let first = direction(delta[0]);
+        let kind = match shape {
+            Shape::Whole => first + 1,
+            Shape::Quads => 22,
+            Shape::Horizontal | Shape::Vertical => {
+                let second = direction(delta[shape.starts()[1]]);
+                [[4, 8, 12], [10, 6, 14], [16, 18, 20]][first][second]
+                    + usize::from(shape == Shape::Vertical)
             }
+        };
+        self.bin(30, kind >= 3);
+        if kind < 3 {
+            self.bin(32, kind == 2);
         } else {
-            self.bin(30, false);
-            self.bin(32, delta[1].is_some());
+            // The four-bit suffix reserves 1101 for intra, 1110 for
+            // B_L1_L0_8x16 and 1111 for B_8x8. Other long codes add a bin.
+            let (value, bits) = match kind {
+                3..=10 => (kind - 3, 4),
+                11 => (14, 4),
+                12..=21 => (kind + 4, 5),
+                22 => (15, 4),
+                _ => unreachable!(),
+            };
+            for bit in (0..bits).rev() {
+                self.bin(
+                    if bit == bits - 1 { 31 } else { 32 },
+                    value & (1 << bit) != 0,
+                );
+            }
         }
-        for (list, d) in delta.into_iter().enumerate() {
-            if let Some(v) = d {
-                let [left, top] = neighbours.map(|n| n.unwrap_or_default().mvd[list]);
-                self.vector(v, left, top);
+        if shape == Shape::Quads {
+            for &part in delta {
+                let dir = direction(part);
+                self.bin(36, true);
+                self.bin(37, dir == 2);
+                if dir == 2 {
+                    self.bin(38, false);
+                    self.bin(39, false);
+                }
+                self.bin(39, dir == 1);
+            }
+        }
+        let [a, b] = edges;
+        for l in 0..2 {
+            for &i in shape.starts() {
+                if let Some(v) = delta[i][l] {
+                    let left = if i & 1 == 0 { a[i + 1] } else { delta[i - 1] };
+                    let top = if i < 2 { b[i + 2] } else { delta[i - 2] };
+                    self.vector(v, left[l].unwrap_or_default(), top[l].unwrap_or_default());
+                }
             }
         }
     }
@@ -542,7 +599,13 @@ fn coded_direct_has_distinct_skip_and_type_neighbour_rules() {
     let mut reference = BitWriter::default();
     let mut w = state.writer(&mut bits);
     w.b_skip(neighbours, false);
-    w.b_inter(neighbours, [Some(Mv::default()); 2], true);
+    w.b_inter(
+        neighbours,
+        Shape::Whole,
+        &[[Some(Mv::default()); 2]; 4],
+        [&[[None; 2]; 4]; 2],
+        true,
+    );
     let mut r = expected.writer(&mut reference);
     r.bin(25, false);
     r.bin(27, false);
