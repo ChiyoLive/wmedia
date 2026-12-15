@@ -24,6 +24,7 @@ struct Run {
     inter: bool,
     tools: CodingTools,
     track: EncodingMode,
+    tuning: wmedia_h264_enc::Tuning,
     b_frames: u8,
     mb_tree: bool,
     rdo: bool,
@@ -150,6 +151,7 @@ impl Run {
         if self.b_frames > 0 {
             encoder.set_max_b_frames(self.b_frames)?;
         }
+        encoder.set_tuning(self.tuning)?;
         let depth = self.track.lookahead();
         let mut submitted = std::collections::VecDeque::with_capacity(depth + 1);
         let mut pool = FramePool::new(self.size, depth + 1).ok_or("cannot allocate input")?;
@@ -517,7 +519,26 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         EncodingMode::Recording => RateControl::Crf(arg(2)?.parse()?),
     };
+    let mut tuning = wmedia_h264_enc::Tuning::default();
+    if let Some(v) = env::var_os("WMEDIA_BENCH_B_QP") {
+        if b_frames == 0 {
+            return Err("B QP override requires B pictures".into());
+        }
+        let values = v
+            .to_str()
+            .ok_or("invalid B offsets")?
+            .split(',')
+            .map(str::parse::<i8>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let [odd, even, outer] = values.as_slice() else {
+            return Err("expected odd,even,outer".into());
+        };
+        tuning.qp.b_after_odd = *odd;
+        tuning.qp.b_after_even = *even;
+        tuning.qp.outer_b_delta = *outer;
+    }
     let run = Run {
+        tuning,
         dir: PathBuf::from("."),
         size: Video {
             width: (height * 16 / 9).try_into()?,
@@ -637,6 +658,7 @@ fn main() -> Result<()> {
         inter,
         tools,
         track: EncodingMode::ZeroLatency,
+        tuning: Default::default(),
         b_frames: 0,
         mb_tree: false,
         rdo: false,

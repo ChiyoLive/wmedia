@@ -7,7 +7,9 @@ mod picture;
 mod quant;
 mod rate;
 mod slices;
+pub mod tuning;
 pub use rate::RateControl;
+pub use tuning::Tuning;
 
 use picture::{Picture, Trial};
 use std::sync::{Arc, OnceLock};
@@ -53,6 +55,7 @@ pub struct H264Encoder {
     bands: Vec<slices::Band>,
     executor: slices::Executor,
     joined: OnceLock<[Vec<u8>; 3]>,
+    tuning: Tuning,
     rate: rate::Controller,
     filter: bool,
     period: TimeBase,
@@ -197,6 +200,7 @@ impl H264Encoder {
             tools,
             rdo: None,
             angular: false,
+            tuning: Tuning::default(),
             rate: rate::Controller::new(mode, interval)?,
             stream,
             bands,

@@ -26,9 +26,6 @@ impl EncodingMode {
     }
 }
 
-// Mean absolute luma change on the preview grid. Below this threshold
-// neighbouring pictures often reuse the same prediction.
-const REUSE_DISTANCE: u32 = 8;
 const W: usize = 32;
 const H: usize = 18;
 
@@ -165,11 +162,14 @@ impl Lookahead {
         let Some(head) = self.queue.front() else {
             return Ok(Output::End);
         };
+        let policy = encoder.tuning;
         if self.pending_b > 0 {
             let mut packet = encoder.encode(
                 &head.frame,
                 Slice::Bidirectional(encoder.next_reference),
-                9,
+                policy
+                    .qp
+                    .disposable(encoder.next_reference, self.span, self.pending_b),
                 encoder.position - 1,
                 Analysis::Bidirectional([self.span - self.pending_b, self.pending_b]),
             )?;
@@ -203,7 +203,9 @@ impl Lookahead {
             .skip(1)
             .take(remaining as usize)
             .take_while(|n| {
-                !n.force && n.rate.is_none() && head.preview.distance(&n.preview) <= REUSE_DISTANCE
+                !n.force
+                    && n.rate.is_none()
+                    && head.preview.distance(&n.preview) <= u32::from(policy.groups.reuse_distance)
             })
             .count();
         let live = encoder.rdo == Some(EncodingMode::Live) && encoder.rate.is_abr();
@@ -218,11 +220,15 @@ impl Lookahead {
             && future
                 .is_some_and(|n| !n.force && n.rate.is_none() && !head.preview.cut(&n.preview));
         let offset = if moving && (live || recording) {
-            if live { -3 } else { -5 }
+            if live {
+                policy.qp.live_idr
+            } else {
+                policy.qp.recording_idr
+            }
         } else if flash && !idr {
-            3
+            policy.qp.flash
         } else if !idr && future.is_some_and(|n| n.force || head.preview.cut(&n.preview)) {
-            2
+            policy.qp.before_cut
         } else if idr && reuse >= 4 {
             if reuse >= 16 { -2 } else { -1 }
         } else {
@@ -232,15 +238,17 @@ impl Lookahead {
         // quiet GOPs. An isolated burst should not switch the policy.
         let adaptive = live && self.moving_gop;
         let motion_floor = if adaptive || recording {
-            1
+            u32::from(policy.groups.motion_floor)
         } else {
-            REUSE_DISTANCE
+            u32::from(policy.groups.reuse_distance)
         };
         // B prediction needs motion on both sides. A quiet or duplicated
         // neighbour is cheaper to represent by copying the adjacent anchor.
         // Never exchange pictures across an IDR, flash, cut or rate step.
         if encoder.reordered
-            && encoder.rate.pair_allowed(adaptive)
+            && encoder
+                .rate
+                .pair_allowed(policy.groups.pair_qp[usize::from(adaptive)])
             && !idr
             && !flash
             && remaining > 0
@@ -253,7 +261,7 @@ impl Lookahead {
             && let Some(old) = &self.previous
             && old.distance(&head.preview) > motion_floor
             && !old.cut(&next.preview)
-            && let limit = tree::group_limit(&self.queue, self.max_b, remaining)
+            && let limit = tree::group_limit(&self.queue, self.max_b, remaining, policy.groups)
             && limit > 0
         {
             let mut count = 1;
@@ -281,11 +289,7 @@ impl Lookahead {
             // past the coarser anchor. Reference numbers wrap at 16,
             // so parity survives wrap and restarts at each IDR.
             let anchor_offset = if recording && self.moving_gop {
-                if encoder.next_reference.is_multiple_of(2) {
-                    -1
-                } else {
-                    4
-                }
+                policy.qp.paired_p[usize::from(encoder.next_reference.is_multiple_of(2))]
             } else {
                 0
             };

@@ -319,7 +319,12 @@ const HORIZON: usize = 12;
 // Compare complete groups over a common horizon. A B picture can
 // predict from either end, at a coarser QP than its anchor. The endpoint
 // is fixed, so a long interval cannot win simply by deferring its cost.
-pub(super) fn group_limit(queue: &VecDeque<Entry>, max_b: usize, remaining: u32) -> usize {
+pub(super) fn group_limit(
+    queue: &VecDeque<Entry>,
+    max_b: usize,
+    remaining: u32,
+    tuning: crate::tuning::GroupTuning,
+) -> usize {
     if queue[0].analysis.costs[0] == 0 {
         return max_b;
     }
@@ -335,27 +340,28 @@ pub(super) fn group_limit(queue: &VecDeque<Entry>, max_b: usize, remaining: u32)
         costs[n] = entry.analysis.costs;
         n += 1;
     }
-    select(&costs[..n], max_b)
+    select(&costs[..n], max_b, tuning)
 }
 
-fn select(costs: &[[u32; 4]], max_b: usize) -> usize {
+fn select(costs: &[[u32; 4]], max_b: usize, tuning: crate::tuning::GroupTuning) -> usize {
     // The sparse search underprices occlusion and motion beyond its
     // radius. Increase the anchor cost for wider gaps. A disposable B
     // picture at +9 QP is provisionally priced at a third of its best
     // one-sided prediction. These are relative costs, not VBV budgets.
-    const ANCHOR_TENTHS: [u32; 4] = [10, 11, 16, 23];
+
     let mut best = [0; HORIZON + 1];
     let mut first = 0;
     for start in (0..costs.len()).rev() {
         best[start] = u32::MAX;
         for b in 0..=max_b.min(costs.len() - start - 1) {
             let end = start + b;
-            let mut cost = costs[end][b] * ANCHOR_TENTHS[b] / 10;
+            let mut cost = costs[end][b] * u32::from(tuning.anchor_tenths[b]) / 10;
             if cost == 0 {
                 continue;
             }
             for i in start..end {
-                cost += costs[i][i - start].min(costs[end][end - i - 1]) / 3;
+                cost += costs[i][i - start].min(costs[end][end - i - 1])
+                    / u32::from(tuning.b_cost_divisor);
             }
             cost += best[end + 1];
             if cost < best[start] {
@@ -375,6 +381,7 @@ mod tests {
 
     #[test]
     fn groups_charge_each_intermediate_and_optimize_the_remaining_suffix() {
+        let select = |costs: &[[u32; 4]], n| super::select(costs, n, Default::default());
         let flat = [90; 4];
         assert_eq!(select(&[flat], 3), 0);
         assert_eq!(select(&[flat; 2], 3), 1);

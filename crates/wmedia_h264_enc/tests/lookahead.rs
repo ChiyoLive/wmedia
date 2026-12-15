@@ -654,3 +654,28 @@ fn recording_prices_moving_anchors_and_restarts_on_forced_idr() {
         assert_eq!(encoder.last_qp(), Some(qp));
     }
 }
+
+#[test]
+fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
+    let mut e = open(EncodingMode::Live, RateControl::Crf(27));
+    let original = e.stream().clone();
+    let mut t = e.tuning();
+    assert_eq!(t, wmedia_h264_enc::Tuning::default());
+    t.groups.b_cost_divisor = 0;
+    assert!(e.set_tuning(t).is_err());
+    t.groups.b_cost_divisor = 2;
+    t.qp.b_after_odd = 51;
+    t.qp.outer_b_delta = 1;
+    assert!(e.set_tuning(t).is_err());
+    assert_eq!(e.tuning(), Default::default());
+    t.qp.b_after_odd = 6;
+    e.set_tuning(t).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&original, e.stream()));
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    e.send(input(&mut pool, 0, 64)).unwrap();
+    assert!(e.set_tuning(Default::default()).is_err());
+    e.reset().unwrap();
+    assert_eq!(e.tuning(), t);
+    e.finish().unwrap();
+    assert!(e.set_tuning(t).is_err());
+}

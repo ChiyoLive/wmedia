@@ -68,11 +68,10 @@ impl Controller {
 
     // A longer reference interval and signalling two motion lists both
     // need headroom. At coarse QPs the adjacent P predictor costs less.
-    pub fn pair_allowed(&self, adaptive: bool) -> bool {
+    pub fn pair_allowed(&self, ceiling: u8) -> bool {
         match self.mode {
             RateControl::Abr { vbv_buffer, .. } | RateControl::Cbr { vbv_buffer, .. } => {
-                self.qp <= (if adaptive { 40 } else { 32 })
-                    && self.credit * 2 >= u64::from(vbv_buffer)
+                self.qp <= ceiling && self.credit * 2 >= u64::from(vbv_buffer)
             }
             _ => true,
         }
@@ -282,13 +281,13 @@ fn live_pairing_still_requires_half_a_buffer() {
     )
     .unwrap();
     rc.qp = 40;
-    assert!(!rc.pair_allowed(false));
-    assert!(rc.pair_allowed(true));
+    assert!(!rc.pair_allowed(32));
+    assert!(rc.pair_allowed(40));
     rc.qp = 41;
-    assert!(!rc.pair_allowed(true));
+    assert!(!rc.pair_allowed(40));
     rc.qp = 40;
     rc.credit = 299_999;
-    assert!(!rc.pair_allowed(true));
+    assert!(!rc.pair_allowed(40));
     rc.credit += 1;
-    assert!(rc.pair_allowed(true));
+    assert!(rc.pair_allowed(40));
 }
