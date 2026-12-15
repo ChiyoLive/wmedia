@@ -50,18 +50,22 @@ pub(super) struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    #[inline]
     fn emit(&mut self, bit: bool) {
         if self.s.first {
             self.s.first = false;
         } else {
             self.w.flag(bit);
         }
-        for _ in 0..self.s.outstanding {
-            self.w.flag(!bit);
+        if self.s.outstanding != 0 {
+            for _ in 0..self.s.outstanding {
+                self.w.flag(!bit);
+            }
+            self.s.outstanding = 0;
         }
-        self.s.outstanding = 0;
     }
     // Resolve carry only when the entire interval is on one side.
+    #[inline]
     fn renorm(&mut self) {
         while self.s.range < 256 {
             match self.s.low {
@@ -79,6 +83,7 @@ impl Writer<'_> {
             self.s.range *= 2;
         }
     }
+    #[inline]
     fn bin(&mut self, ctx: usize, bit: bool) {
         let model = self.s.models[ctx];
         let state = usize::from(model >> 1);

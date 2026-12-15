@@ -127,18 +127,17 @@ pub(super) fn encode(trial: &mut LumaTrial, qp: u8, levels: &mut [[i32; 64]; 4])
             i32::from(trial.src[y][x]) - i32::from(trial.pred[y][x])
         });
         let coeff = transform(src, forward);
-        let mut scaled = [0; 64];
-        let mut any = false;
-        for (j, &i) in SCAN.iter().enumerate() {
+        // Keep frequency scaling contiguous. Only gather scan-order
+        // levels and run the inverse pass for nonempty quadrants.
+        let raster: [i32; 64] = std::array::from_fn(|i| {
             let v = coeff[i];
-            let level = v.signum() * ((v.abs() * f.mul[i] + bias) >> shift);
-            scanned[j] = level;
-            any |= level != 0;
-            scaled[i] = (((level * f.scale[i]) << exp) + 2) >> 2;
-        }
-        if !any {
+            v.signum() * ((v.abs() * f.mul[i] + bias) >> shift)
+        });
+        if raster == [0; 64] {
             continue;
         }
+        *scanned = SCAN.map(|i| raster[i]);
+        let scaled = std::array::from_fn(|i| (((raster[i] * f.scale[i]) << exp) + 2) >> 2);
         pattern |= 1 << q;
         let recon = transform(scaled, inverse);
         for (i, v) in recon.into_iter().enumerate() {

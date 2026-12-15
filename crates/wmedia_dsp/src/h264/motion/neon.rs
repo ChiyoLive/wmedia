@@ -72,7 +72,14 @@ fn sad(src: Plane8<'_>, r: Window<'_>, sampling: Sampling, limit: u32) -> u32 {
         return super::fractional_sad(src, r, sampling, limit);
     }
     // SAFETY: NEON is available, as checked above.
-    unsafe { score(src, r, sampling, limit) }
+    unsafe {
+        match (r.dx, r.dy) {
+            (0, 0) => axial::<false, false>(src, r, sampling, limit),
+            (_, 0) => axial::<true, false>(src, r, sampling, limit),
+            (0, _) => axial::<false, true>(src, r, sampling, limit),
+            _ => score(src, r, sampling, limit),
+        }
+    }
 }
 
 #[inline]
@@ -386,17 +393,73 @@ fn integer16(src: Plane8<'_>, r: Window<'_>, limit: u32) -> u32 {
 fn integer_rows(src: Plane8<'_>, r: Window<'_>, limit: u32) -> u32 {
     let mut sums = vdupq_n_u16(0);
     for y in 0..src.height {
-        // SAFETY: slice checks cover the full 16-byte load on each side.
-        let (a, b) = unsafe {
-            (
-                vld1q_u8(src.data[y * src.stride..][..16].as_ptr()),
-                vld1q_u8(r.plane.data[r.offset(0, y)..][..16].as_ptr()),
-            )
-        };
+        let a = read16(&src.data[y * src.stride..]);
+        let b = read16(&r.plane.data[r.offset(0, y)..]);
         sums = vpadalq_u8(sums, vabdq_u8(a, b));
         if y % 4 == 3 && vaddlvq_u16(sums) >= limit {
             return limit;
         }
     }
     vaddlvq_u16(sums).min(limit)
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn read16(data: &[u8]) -> uint8x16_t {
+    // SAFETY: the subslice requires all 16 bytes to be present.
+    unsafe { vld1q_u8(data[..16].as_ptr()) }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn half16(taps: [uint8x16_t; 6]) -> uint8x16_t {
+    let a = six(taps.map(|t| vget_low_u8(t)));
+    let b = six(taps.map(|t| vget_high_u8(t)));
+    vcombine_u8(vqrshrun_n_s16::<5>(a), vqrshrun_n_s16::<5>(b))
+}
+
+// Specialize axial candidates outside the loop. Horizontal reads touch
+// exactly 21 bytes, vertical reads touch exactly six 16-byte rows.
+#[target_feature(enable = "neon")]
+fn axial<const H: bool, const V: bool>(
+    src: Plane8<'_>,
+    r: Window<'_>,
+    sampling: Sampling,
+    limit: u32,
+) -> u32 {
+    let sparse = sampling == Sampling::Staggered;
+    let mut sum = 0;
+    for y in (0..src.height).step_by(if sparse { 2 } else { 1 }) {
+        let pos = r.offset(0, y);
+        let pred = if !H && !V {
+            read16(&r.plane.data[pos..])
+        } else {
+            let (phase, step) = if H { (r.dx, 1) } else { (r.dy, r.plane.stride) };
+            let start = pos - 2 * step;
+            let taps = std::array::from_fn(|i| read16(&r.plane.data[start + i * step..]));
+            let half = half16(taps);
+            if phase == 2 {
+                half
+            } else if phase == 1 {
+                vrhaddq_u8(half, taps[2])
+            } else {
+                vrhaddq_u8(half, taps[3])
+            }
+        };
+        let diff = vabdq_u8(read16(&src.data[y * src.stride..]), pred);
+        sum += if sparse {
+            let (a, b) = (vget_low_u8(diff), vget_high_u8(diff));
+            u32::from(vaddlv_u8(if y & 2 == 0 {
+                vuzp1_u8(a, b)
+            } else {
+                vuzp2_u8(a, b)
+            }))
+        } else {
+            u32::from(vaddlvq_u8(diff))
+        };
+        if sum >= limit {
+            return limit;
+        }
+    }
+    sum
 }
