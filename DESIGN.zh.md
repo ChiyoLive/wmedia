@@ -182,7 +182,7 @@ pub enum Preset { Fast, Balanced, Quality }
 
 [P2.6 实现与验证](crates/wmedia_bench/results/tracks_review.md)已接入 `EncodingMode`。现有构造函数默认 `ZeroLatency`，通过 `set_encoding_mode` 选择模式。Live 和 Recording 分别最多持有 11 帧和 41 帧输入，默认按显示顺序输出 IDR/P。High 配置可在共享流描述前调用 `set_b_frames(true)` 启用[自适应 B 帧](crates/wmedia_h264_enc/README.md#adaptive-b-pictures)。该模式使用两个短期参考帧，显式传递显示顺序，重排深度最多一帧。遇到场景切换、闪光、控制边界或缓冲预算不足时不配对。非参考 P 帧可保留闪光前的参考图像。预设枚举和帧级并行仍在规划中。
 
-[M1 的 B 帧对照实验](crates/wmedia_bench/results/b_review.md)沿用原有 x264 对照，单独报告可选路径的表现。每个 16×16 块比较前向预测、后向预测和两者的平均值。运动代价包括矢量差和预测方向的编码开销，误差接近时优先选择可用的空间直接预测。首次试编 B 帧时才为每个切片分配第三块图像缓冲区，后续复用。1080p 游戏录制的 SSIM 码率差缩小，但 VMAF 码率差扩大，因此默认仍使用 IDR/P。
+[M1 的 B 帧对照实验](crates/wmedia_bench/results/b_review.md)沿用原有 x264 对照，单独报告可选路径的表现。每个 16×16 块比较前向预测、后向预测和两者的平均值。运动代价包括矢量差和预测方向的编码开销，误差接近时优先选择可用的空间直接预测。首次需要保留较早参考帧时为每个切片分配第三块图像缓冲区，后续复用。1080p 游戏录制的 SSIM 码率差缩小，但 VMAF 码率差扩大，因此默认仍使用 IDR/P。
 
 [High 配置的 P 帧运动搜索](crates/wmedia_bench/results/anchor_review.md)从当前图像和上一参考图像的相邻块提取运动矢量作为搜索起点。整块未选中的矢量仍可参与分块决策。码流规定的运动矢量预测方式和队列上限保持不变。启用 B 帧的测量结果与默认配置分开报告。
 
@@ -190,9 +190,13 @@ pub enum Preset { Fast, Balanced, Quality }
 
 [P2.8 分层率失真优化](crates/wmedia_bench/results/rdo_review.md)在 Live 或 Recording 的 High 配置下使用 `set_rdo(true)` 启用，要求开启模式决策。先用 SAD、SATD 筛选预测和分块，再对接近的候选比较可见 YUV 重建平方误差与 CABAC 比特代价。候选共用已完成邻块，只在当前宏块内写入，淘汰时回滚比特流和熵状态。Recording 还会复选高代价整块帧间预测的变换尺寸。
 
-P2.9 通过 `set_directional_intra(true)` 为 Intra4×4 和 Intra8×8 各增加六个方向。RDO 在平滑区域考虑 Intra16×16。[P 帧优化](crates/wmedia_bench/results/anchor_rdo_review.md)在 RDO 下也对简单预测和分块预测检查残差相关性，以选择变换尺寸。启用 AQ 时，P 宏块的目标 QP 与上一次写入值只差一级就沿用原值。启用 RDO 和 B 帧时，若空间 Direct 可推导出相同的运动矢量，有残差的 B 宏块也能省略矢量差值。仅 Recording 的 CRF 模式在启用 RDO 时降低 B 帧配对的运动门槛。默认仍按 IDR/P 输出。可用 `set_max_b_frames` 将连续非参考 B 帧上限设为 0 到 3。多 B 帧组只提前编码一个未来参考帧，按显示顺序编码组内 B 帧。首次输出中间 B 帧时每切片增加一块复用缓冲区，保护两个参考帧和最近一次成功重建。B 帧分块、分层参考和按真实参考列表传播重要性仍待实现。
+P2.9 通过 `set_directional_intra(true)` 为 Intra4×4 和 Intra8×8 各增加六个方向。RDO 在平滑区域考虑 Intra16×16。[P 帧优化](crates/wmedia_bench/results/anchor_rdo_review.md)在 RDO 下也对简单预测和分块预测检查残差相关性，以选择变换尺寸。启用 AQ 时，P 宏块的目标 QP 与上一次写入值只差一级就沿用原值。启用 RDO 和 B 帧时，若空间 Direct 可推导出相同的运动矢量，有残差的 B 宏块也能省略矢量差值。默认仍按 IDR/P 输出。可用 `set_max_b_frames` 将连续非参考 B 帧上限设为 0 到 3。每组只提前编码一个未来参考帧，再按显示顺序编码 B 帧。
 
-[P 帧与参考结构对照](crates/wmedia_bench/results/anchor_rdo_review.md#recording-game-reference-controls)显示，当前实现拉长非参考 B 帧组会增加游戏录制的等画质码率。固定重建画质和 P 帧字节数时，即使扣除 B 帧与 IDR 的全部字节，游戏录制和相机直播仍有曲线超标。P2.9 下一步优先评估 P 帧多短期参考和跨帧代价。对比选择不同参考帧的信令、残差与后续预测成本，按整组代价决定参考帧间距。先维持现有重排深度，单独评估参考 B 帧和更深的重排。
+[双参考与跨帧决策](crates/wmedia_bench/results/dual_review.md)复用重排流已声明的两个短期参考位置。Recording 开启重排与 RDO 后，P 宏块可以用较早的整块预测挑战近期参考候选，比较重建失真及包含参考索引的 CABAC 代价。第二个参考帧也要保留到组末。首次需要保留两个参考帧和上一次成功输出时，每个切片按需分配第四个图像缓冲区。IDR 重置参考关系，失败重试不轮换参考帧。输入队列仍最多容纳 11 或 41 帧，DTS 仍提前一个标称帧周期起步。
+
+重排 RDO 下，若 IDR 到下一帧的预览差超过 8，且两帧之间没有切换场景、强制 IDR 或码率变更，编码器将该 GOP 视为运动场景。Live ABR 将这类 IDR 的 QP 下调 3，允许在缓冲额度至少剩一半、控制器 QP 不高于 40 时对小幅运动配对。Live 在低运动 GOP 的非闪光 P 帧上，只有整帧预览差不超过 1 时才启用多切片静态检测。跳过宏块前仍需检查全部 YUV 分量。Recording CRF 将运动场景的 IDR QP 下调 5，交替调整带 B 帧的 P 参考帧质量。启用时域 AQ 且 B 帧上限大于 1 时，Recording CRF 在最多 12 帧的窗口内通过动态规划比较整组代价。
+
+三条主线的验收标准不变。下一项架构评估是将参考帧容量、显示重排深度和预测策略解耦。先让前瞻、时域 AQ 与编码决策使用同一套参考帧标识，再独立评估更多 P 参考帧、参考 B 帧与帧级并行。新配置发布前须明确 SPS、时间戳和内存上限，不能让切换搜索强度隐式改变已发布的流描述。
 
 启用重排时，输入 PTS 在换算后必须严格递增。首个 DTS 比首个 PTS 提前一个标称帧间隔，其余解码时刻使用前一份输入的时间戳，保留采集间隔。编码器按解码顺序交付数据包。MP4、fMP4 和 FLV 支持非负的显示时间偏移，音频与视频使用同一解码时间原点。消费者从 IDR 开始，按显示时间丢弃更早的音频。
 
