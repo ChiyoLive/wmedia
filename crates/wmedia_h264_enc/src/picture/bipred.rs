@@ -219,6 +219,8 @@ impl Picture {
                 mv: [selected; 4],
                 delta: [delta; 4],
             };
+            let whole = block;
+            let mut whole_pixels = None;
             let mut shape = Shape::Whole;
             if let Some(extra) = rates.tuning.partition_cost
                 && cost > rates.price * (u32::from(extra) + u32::from(rates.tuning.single))
@@ -230,76 +232,121 @@ impl Picture {
                     rates,
                     extra,
                 };
+                let saved = trial.pred;
                 if let Some((split, winner)) = search.choose(&mut trial, pair, cost) {
+                    if job.rdo.is_some() {
+                        whole_pixels = Some(saved);
+                    }
                     block = winner;
                     shape = split;
                 }
             }
-            self.motion[idx] = block.mv[0][0].map(|_| block.mv.map(|m| m[0].unwrap_or_default()));
-            let can_skip = shape == Shape::Whole && direct == Some(selected);
-            row[col] = block;
-            let b_prediction = Blend(future, block.mv);
-            self.meta[idx] = Meta::default();
             if quant != Some(qp) {
                 self.luma = Quant::new(qp);
                 self.chroma = Quant::new(Quant::chroma_qp(qp));
                 quant = Some(qp);
             }
-            // Keep the same prediction when quantization leaves a residual.
-            // Direct mode infers both lists, so there are no MVD bins.
-            let direct = can_skip && job.rdo.is_some();
-            let saved = can_skip.then(|| cabac.clone());
-            let coded = w.try_bounded(usize::MAX, |writer| {
-                cabac.writer(writer).b_skip(neighbours, false);
-                cabac.writer(writer).b_inter(
-                    neighbours,
-                    shape,
-                    &block.delta,
-                    [&left.delta, &top.delta],
-                    direct,
-                );
-                let result = self.macroblock(
-                    writer,
-                    planes,
-                    idx,
-                    Plan {
-                        trial: &mut trial,
-                        basis: super::rdo::Basis::Auto,
-                        refine: false,
-                        qp,
-                        p_slice: false,
+            // A SAD win only nominates a split. Compare reconstructed YUV
+            // and the CABAC interval from the same committed neighbours.
+            let split = (shape, block);
+            let mut split_score = None;
+            let mut split_pixels = None;
+            let measure = whole_pixels.is_some();
+            let start = if measure { cabac.position(w) } else { 0 };
+            let saved = (measure || direct == Some(selected)).then(|| cabac.clone());
+            loop {
+                let probing = whole_pixels.is_some();
+                let can_skip = shape == Shape::Whole && direct == Some(selected);
+                let inferred = can_skip && job.rdo.is_some();
+                let b_prediction = Blend(future, block.mv);
+                self.meta[idx] = Meta::default();
+                let mut score = 0;
+                let mut skip = false;
+                let coded = w.try_bounded(usize::MAX, |writer| {
+                    cabac.writer(writer).b_skip(neighbours, false);
+                    cabac.writer(writer).b_inter(
                         neighbours,
-                        b_prediction: Some(b_prediction),
-                        price: Some(price),
-                        inter: Some(Prediction {
-                            index: super::motion::Reference::Implicit,
-                            reference: past,
-                            mv: block.mv.map(|v| v[0].unwrap_or_default()),
-                            // B list contexts live in the rolling row.
-                            mvd: [Mv::default(); 4],
-                            shape,
-                            skip: Mv::default(),
-                            simple: false,
-                            exact_luma: false,
-                        }),
-                        delta: qp as i8 - prior as i8,
-                        previous_delta: changed,
-                    },
-                    Some(&mut cabac),
-                )?;
-                if !matches!(result, Coding::Residual) {
-                    return Err(Error::Range);
+                        shape,
+                        &block.delta,
+                        [&left.delta, &top.delta],
+                        inferred,
+                    );
+                    let result = self.macroblock(
+                        writer,
+                        planes,
+                        idx,
+                        Plan {
+                            trial: &mut trial,
+                            basis: super::rdo::Basis::Auto,
+                            refine: false,
+                            qp,
+                            p_slice: false,
+                            neighbours,
+                            b_prediction: Some(b_prediction),
+                            price: Some(price),
+                            inter: Some(Prediction {
+                                index: super::motion::Reference::Implicit,
+                                reference: past,
+                                mv: block.mv.map(|v| v[0].unwrap_or_default()),
+                                // B list contexts live in the rolling row.
+                                mvd: [Mv::default(); 4],
+                                shape,
+                                skip: Mv::default(),
+                                simple: false,
+                                exact_luma: false,
+                            }),
+                            delta: qp as i8 - prior as i8,
+                            previous_delta: changed,
+                        },
+                        Some(&mut cabac),
+                    )?;
+                    if !matches!(result, Coding::Residual) {
+                        return Err(Error::Range);
+                    }
+                    skip = can_skip && self.meta[idx].pattern == 0;
+                    if skip {
+                        return Ok(false);
+                    }
+                    if probing || split_score.is_some() {
+                        score = self.rd_cost(planes, [x, y], qp, cabac.position(writer) - start);
+                    }
+                    Ok(!probing && split_score.is_none_or(|cost| score <= cost))
+                })?;
+                if !coded {
+                    cabac.clone_from(saved.as_ref().expect("trial checkpoint"));
                 }
-                Ok(!can_skip || self.meta[idx].pattern != 0)
-            })?;
-            if !coded {
-                cabac = saved.expect("direct predictor");
-                cabac.writer(w).b_skip(neighbours, true);
-                self.meta[idx].skip = true;
-            } else {
-                self.meta[idx].direct = direct;
-                all_skip = false;
+                if let Some(pixels) = whole_pixels.take() {
+                    split_score = Some(score);
+                    split_pixels = Some(trial.pred);
+                    trial.pred = pixels;
+                    shape = Shape::Whole;
+                    block = whole;
+                    continue;
+                }
+                if skip && split_score.is_some() {
+                    w.try_bounded(0, |writer| {
+                        cabac.writer(writer).b_skip(neighbours, true);
+                        score = self.rd_cost(planes, [x, y], qp, cabac.position(writer) - start);
+                        Ok(false)
+                    })?;
+                    cabac.clone_from(saved.as_ref().expect("skip checkpoint"));
+                }
+                if split_score.take().is_some_and(|cost| cost < score) {
+                    (shape, block) = split;
+                    trial.pred = split_pixels.take().expect("split pixels");
+                    continue;
+                }
+                if skip {
+                    cabac.writer(w).b_skip(neighbours, true);
+                    self.meta[idx].skip = true;
+                } else {
+                    self.meta[idx].direct = inferred;
+                    all_skip = false;
+                }
+                break;
             }
+            self.motion[idx] = block.mv[0][0].map(|_| block.mv.map(|m| m[0].unwrap_or_default()));
+            row[col] = block;
             changed = self.meta[idx].pattern != 0 && qp != prior;
             if changed {
                 prior = qp;
