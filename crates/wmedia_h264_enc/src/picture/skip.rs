@@ -212,7 +212,7 @@ fn quiet_band_still_checks_local_motion_and_chroma() {
     let dsp = wmedia_dsp::h264::DspFns::scalar();
     let mut current = Picture::new(size, dsp);
     current.independent = true;
-    let reference = Picture::new(size, dsp);
+    let mut reference = Picture::new(size, dsp);
     let luma = Plane {
         data: &[4; 64 * 32],
         stride: 64,
@@ -240,6 +240,25 @@ fn quiet_band_still_checks_local_motion_and_chroma() {
     current.prepare_motion(
         Plane {
             data: &[32; 64 * 32],
+            stride: 64,
+        },
+        &reference,
+    );
+    assert!(!current.quiet);
+    let quantized = Plane {
+        data: &[12; 64 * 32],
+        stride: 64,
+    };
+    current.prepare_motion(quantized, &reference);
+    assert!(!current.quiet);
+    for block in &mut reference.meta {
+        block.qp = 34;
+    }
+    current.prepare_motion(quantized, &reference);
+    assert!(current.quiet);
+    current.prepare_motion(
+        Plane {
+            data: &[17; 64 * 32],
             stride: 64,
         },
         &reference,

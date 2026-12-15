@@ -93,7 +93,12 @@ impl Picture {
             for i in 0..256 {
                 let x = ((i % 16) * 16 + (i * 11 / 16) % 16) * r.width / 256;
                 let y = ((i / 16) * 16 + (i * 7) % 16) * r.height / 256;
-                if plane.data[y * plane.stride + x].abs_diff(r.pixels[y * r.stride + x]) > 8 {
+                // Account for the reconstruction error already present
+                // in the local reference, without hiding large changes.
+                let qp = reference.meta[(y / 16) * (r.stride / 16) + x / 16].qp;
+                if plane.data[y * plane.stride + x].abs_diff(r.pixels[y * r.stride + x])
+                    > qp.saturating_sub(18).clamp(8, 16)
+                {
                     changed += 1;
                     if changed > 5 {
                         break;
