@@ -117,7 +117,7 @@ pub(super) const TILE: usize = 64;
 impl Picture {
     // Probe sparse luma samples once per strip. The hint is only a candidate:
     // the regular full-block cost still decides each motion vector.
-    pub(crate) fn prepare_motion(&mut self, plane: Plane<'_>, reference: &Self, live_abr: bool) {
+    pub(crate) fn prepare_motion(&mut self, plane: Plane<'_>, reference: &Self, stationary: bool) {
         let r = &reference.y;
         self.local_hints.fill(None);
         // Detect near-static bands on a staggered grid. Use only to price
@@ -126,7 +126,7 @@ impl Picture {
         // every sample to match within the reconstruction tolerance.
         let tolerance = if self.high { 0 } else { 5 };
         self.quiet =
-            self.independent && (!self.high || live_abr) && r.width >= 64 && r.height >= 32 && {
+            self.independent && (!self.high || stationary) && r.width >= 64 && r.height >= 32 && {
                 let mut changed = 0;
                 for i in 0..256 {
                     let x = ((i % 16) * 16 + (i * 11 / 16) % 16) * r.width / 256;

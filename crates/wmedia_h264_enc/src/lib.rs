@@ -68,6 +68,16 @@ pub struct H264Encoder {
     finished: bool,
 }
 
+// A disposable B has two prediction distances. Only anchors can
+// consume an AQ map or use a scene-level stationary hint.
+enum Analysis<'a> {
+    Anchor {
+        temporal: Option<&'a [i8]>,
+        stationary: bool,
+    },
+    Bidirectional([usize; 2]),
+}
+
 impl H264Encoder {
     /// P0 constant-QP, all-IDR path with deblocking disabled.
     pub fn new(
@@ -285,8 +295,7 @@ impl H264Encoder {
         kind: Slice,
         offset: i8,
         display: u32,
-        temporal: Option<&[i8]>,
-        distances: Option<[usize; 2]>,
+        analysis: Analysis<'_>,
     ) -> Result<Packet<Video>, Error> {
         let pts = Self::pts(self.stream.time_base, input)?;
         let idr = matches!(kind, Slice::Idr(_));
@@ -296,6 +305,13 @@ impl H264Encoder {
             Slice::Disposable(_) | Slice::Bidirectional(_) => 0x01,
         };
         let frame = input.view();
+        let (temporal, stationary, distances) = match analysis {
+            Analysis::Anchor {
+                temporal,
+                stationary,
+            } => (temporal, stationary, None),
+            Analysis::Bidirectional(distances) => (None, false, Some(distances)),
+        };
         let nominal = self.rate.start(&frame, idr);
         let start = if self.rate.fixed_qp() {
             nominal
@@ -324,9 +340,7 @@ impl H264Encoder {
                     poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
                     tools: self.tools,
                     rdo: self.rdo,
-                    live_abr: self.reordered
-                        && self.rdo == Some(EncodingMode::Live)
-                        && self.rate.is_abr(),
+                    stationary,
                     angular: self.angular,
                     qp,
                     limit,
@@ -468,7 +482,16 @@ impl Encoder for H264Encoder {
         } else {
             Slice::Predicted(self.next_reference)
         };
-        match self.encode(&frame, kind, 0, 0, None, None) {
+        match self.encode(
+            &frame,
+            kind,
+            0,
+            0,
+            Analysis::Anchor {
+                temporal: None,
+                stationary: false,
+            },
+        ) {
             Ok(packet) => {
                 self.force = false;
                 self.ready = Some(packet);

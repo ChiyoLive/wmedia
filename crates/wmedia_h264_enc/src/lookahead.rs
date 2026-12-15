@@ -1,5 +1,5 @@
 //! Bounded display-order analysis shared by streaming and recording.
-use super::{Error, Frame, H264Encoder, Output, Packet, Slice, Video, Yuv420p};
+use super::{Analysis, Error, Frame, H264Encoder, Output, Packet, Slice, Video, Yuv420p};
 use std::collections::VecDeque;
 mod tree;
 
@@ -171,8 +171,7 @@ impl Lookahead {
                 Slice::Bidirectional(encoder.next_reference),
                 9,
                 encoder.position - 1,
-                None,
-                Some([self.span - self.pending_b, self.pending_b]),
+                Analysis::Bidirectional([self.span - self.pending_b, self.pending_b]),
             )?;
             packet.timing.dts = head.dts;
             if let Some(entry) = self.queue.pop_front()
@@ -296,8 +295,10 @@ impl Lookahead {
                 Slice::Predicted(encoder.next_reference),
                 anchor_offset,
                 encoder.position + count as u32,
-                next.analysis.offsets(),
-                None,
+                Analysis::Anchor {
+                    temporal: next.analysis.offsets(),
+                    stationary: false,
+                },
             )?;
             packet.timing.dts = self.queue[0].dts;
             // Rotate only after success. Decode slots follow submission order
@@ -336,12 +337,24 @@ impl Lookahead {
             kind,
             offset,
             if idr { 0 } else { encoder.position },
-            if flash && !idr {
-                None
-            } else {
-                head.analysis.offsets()
+            Analysis::Anchor {
+                temporal: if flash && !idr {
+                    None
+                } else {
+                    head.analysis.offsets()
+                },
+                // A still band can also occur inside a moving scene. Only
+                // loosen the skip budget for a quiet frame as a whole.
+                stationary: live
+                    && encoder.reordered
+                    && !self.moving_gop
+                    && !idr
+                    && !flash
+                    && self
+                        .previous
+                        .as_ref()
+                        .is_some_and(|p| p.distance(&head.preview) <= 1),
             },
-            None,
         ) {
             Ok(packet) => packet,
             Err(error) => {

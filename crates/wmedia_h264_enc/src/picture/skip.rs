@@ -363,7 +363,7 @@ fn coarse_quantization_does_not_hide_motion_in_high_profile() {
 }
 
 #[test]
-fn high_quiet_probe_requires_live_abr_and_all_sampled_positions() {
+fn high_quiet_probe_requires_stationary_and_all_sampled_positions() {
     let size = wmedia_core::Video {
         width: 64.try_into().unwrap(),
         height: 32.try_into().unwrap(),
