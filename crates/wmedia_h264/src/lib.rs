@@ -169,6 +169,9 @@ pub enum Slice {
     Idr(u16),
     /// Short-term reference, with a four-bit frame_num.
     Predicted(u8),
+    /// Non-reference P picture. Use NAL ref_idc zero and repeat this
+    /// frame_num on the next reference P picture with POC type 2.
+    Disposable(u8),
 }
 
 /// Write the slice header for the baseline parameter sets, with zero filter offsets.
@@ -211,7 +214,7 @@ fn write_header(
     cabac: bool,
     first_mb: u32,
 ) -> Result<(), Error> {
-    if qp > 51 || matches!(slice, Slice::Predicted(16..)) {
+    if qp > 51 || matches!(slice, Slice::Predicted(16..) | Slice::Disposable(16..)) {
         return Err(Error::Range);
     }
     w.ue(first_mb);
@@ -223,10 +226,14 @@ fn write_header(
             w.ue(id.into());
             w.bits(0, 2)?;
         }
-        Slice::Predicted(num) => {
+        Slice::Predicted(num) | Slice::Disposable(num) => {
             w.bits(num.into(), 4)?;
-            // Default reference count, no reordering, sliding window marking.
-            w.bits(0, 3)?;
+            // Default reference count and no list modification. Only
+            // reference pictures signal decoded reference marking.
+            w.bits(0, 2)?;
+            if matches!(slice, Slice::Predicted(_)) {
+                w.flag(false);
+            }
             if cabac {
                 w.ue(0);
             }

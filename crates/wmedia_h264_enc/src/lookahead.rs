@@ -1,5 +1,5 @@
 //! Bounded display-order analysis shared by streaming and recording.
-use super::{Error, Frame, H264Encoder, Output, Packet, Video, Yuv420p};
+use super::{Error, Frame, H264Encoder, Output, Packet, Slice, Video, Yuv420p};
 use std::collections::VecDeque;
 
 /// Frame buffering policy, independent of profile and search effort.
@@ -151,7 +151,14 @@ impl Lookahead {
         if let Some(rate) = head.rate {
             encoder.rate.set_bitrate(rate)?;
         }
-        let packet = match encoder.encode(&head.frame, idr, offset) {
+        let kind = if idr {
+            Slice::Idr(encoder.id)
+        } else if flash {
+            Slice::Disposable(encoder.next_reference)
+        } else {
+            Slice::Predicted(encoder.next_reference)
+        };
+        let packet = match encoder.encode(&head.frame, kind, offset) {
             Ok(packet) => packet,
             Err(error) => {
                 // Accepted frames are owned by the session. Never advance

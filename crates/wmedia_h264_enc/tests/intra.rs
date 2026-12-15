@@ -451,3 +451,68 @@ fn equal_luma_does_not_hide_chroma_changes() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn transient_non_reference_pictures_cross_frame_num_wrap() {
+    use wmedia_h264_enc::{EncodingMode, RateControl};
+    let size = size(50, 34);
+    let base = TimeBase::new(1, 60).unwrap();
+    for (entropy, count) in [
+        (Entropy::Cavlc, 1),
+        (Entropy::Cavlc, 2),
+        (Entropy::Cabac, 2),
+    ] {
+        let tools = CodingTools {
+            entropy,
+            mode_decision: true,
+            subpixel: true,
+            variance_aq: true,
+        };
+        let mut enc = IntraEncoder::with_slices(
+            size,
+            base,
+            base,
+            60,
+            RateControl::Cqp(24),
+            tools,
+            count.try_into().unwrap(),
+        )
+        .unwrap();
+        enc.set_encoding_mode(EncodingMode::Recording).unwrap();
+        let mut pool = FramePool::new(size, 40).unwrap();
+        let flashes = [1, 17, 19, 36];
+        for i in 0..40 {
+            let mut f = pool.try_acquire().unwrap();
+            let data = f.plane_mut(0).unwrap().0;
+            for (k, b) in data.iter_mut().enumerate() {
+                *b = if flashes.contains(&i) {
+                    230
+                } else {
+                    25 + (k % 13) as u8
+                };
+            }
+            enc.send(f.freeze()).unwrap();
+        }
+        enc.finish().unwrap();
+        let (mut stream, mut expected) = (Vec::new(), Vec::new());
+        for i in 0..40 {
+            let Output::Ready(pkt) = enc.receive().unwrap() else {
+                panic!()
+            };
+            assert_eq!(pkt.flags.random_access, i == 0);
+            for nal in split_annex_b(&pkt.data).unwrap() {
+                if nal[0] & 31 == 1 {
+                    assert_eq!(nal[0] >> 5 == 0, flashes.contains(&i));
+                }
+            }
+            stream.extend_from_slice(&pkt.data);
+            for (plane, width) in enc.reconstruction().unwrap().iter().zip([50, 25, 25]) {
+                for row in plane.data.chunks_exact(plane.stride) {
+                    expected.extend_from_slice(&row[..width]);
+                }
+            }
+        }
+        compare_decode(stream, &expected, 50, 34, &[24], 40);
+    }
+}

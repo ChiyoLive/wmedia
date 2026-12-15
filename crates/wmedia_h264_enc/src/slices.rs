@@ -80,7 +80,7 @@ impl Band {
             },
         ];
         let frame = FrameRef::new(self.size, &planes).ok_or(Error::Range)?;
-        let reference = matches!(job.kind, Slice::Predicted(_)).then_some(&self.reference);
+        let reference = (!matches!(job.kind, Slice::Idr(_))).then_some(&self.reference);
         if job.prepare {
             if let Some(r) = reference {
                 self.current.prepare_motion(planes[0], r);
@@ -110,8 +110,12 @@ impl Band {
         std::mem::swap(&mut self.current, &mut self.reference);
     }
 
-    pub fn planes(&self) -> [Plane<'_>; 3] {
-        self.reference.planes()
+    pub fn planes(&self, disposable: bool) -> [Plane<'_>; 3] {
+        if disposable {
+            self.current.planes()
+        } else {
+            self.reference.planes()
+        }
     }
 }
 

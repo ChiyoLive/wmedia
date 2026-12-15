@@ -145,3 +145,28 @@ fn longer_reuse_protects_the_anchor() {
     }
     assert_eq!(qps, [24, 23, 22]);
 }
+
+#[test]
+fn flash_does_not_displace_reference_or_consume_forced_idr() {
+    for force in [false, true] {
+        let mut enc = open(EncodingMode::Live, RateControl::Cqp(24));
+        let mut pool = FramePool::new(size(), 3).unwrap();
+        enc.send(input(&mut pool, 0, 80)).unwrap();
+        if force {
+            enc.request_idr();
+        }
+        enc.send(input(&mut pool, 1, 235)).unwrap();
+        enc.send(input(&mut pool, 2, 80)).unwrap();
+        enc.finish().unwrap();
+        check(&mut enc, 0, true);
+        let Output::Ready(packet) = enc.receive().unwrap() else {
+            panic!()
+        };
+        let units = wmedia_h264::nal::split_annex_b(&packet.data).unwrap();
+        assert_eq!(packet.flags.random_access, force);
+        assert_eq!(units.last().unwrap()[0], if force { 0x65 } else { 0x01 });
+        assert!(enc.reconstruction().unwrap()[0].data[0] > 180);
+        check(&mut enc, 2, force);
+        assert!(enc.reconstruction().unwrap()[0].data[0] < 100);
+    }
+}

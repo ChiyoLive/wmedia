@@ -55,6 +55,7 @@ pub struct H264Encoder {
     filter: bool,
     interval: u32,
     position: u32,
+    next_reference: u8,
     force: bool,
     last_qp: Option<u8>,
     id: u16,
@@ -188,6 +189,7 @@ impl H264Encoder {
             filter: true,
             interval: keyframe_interval,
             position: 0,
+            next_reference: 1,
             force: false,
             last_qp: None,
             id: 0,
@@ -231,26 +233,26 @@ impl H264Encoder {
     /// Valid until the next successful encode or reset.
     pub fn reconstruction(&self) -> Option<[Plane<'_>; 3]> {
         self.last_qp?;
-        let first = self.bands[0].planes();
-        if self.bands.len() == 1 {
+        let first = self.bands[0].planes(false);
+        if self.bands.len() == 1 && self.joined.get().is_none() {
             return Some(first);
         }
-        // Keep the production send path free of a full-frame gather. Only
-        // diagnostic callers requesting a contiguous reconstruction need it.
-        let data = self.joined.get_or_init(|| {
-            std::array::from_fn(|i| {
-                let height = self.stream.media.height.get() as usize >> usize::from(i != 0);
-                let mut out = Vec::with_capacity(first[i].stride * height);
-                for band in &self.bands {
-                    out.extend_from_slice(band.planes()[i].data);
-                }
-                out
-            })
-        });
+        let data = self.joined.get_or_init(|| self.gather(false));
         Some(std::array::from_fn(|i| Plane {
             data: &data[i],
             stride: first[i].stride,
         }))
+    }
+
+    fn gather(&self, disposable: bool) -> [Vec<u8>; 3] {
+        std::array::from_fn(|i| {
+            let height = self.stream.media.height.get() as usize >> usize::from(i != 0);
+            let mut out = Vec::with_capacity(self.bands[0].planes(disposable)[i].stride * height);
+            for band in &self.bands {
+                out.extend_from_slice(band.planes(disposable)[i].data);
+            }
+            out
+        })
     }
 
     /// Effective stream configuration including SPS and PPS.
@@ -272,14 +274,15 @@ impl H264Encoder {
     fn encode(
         &mut self,
         input: &Frame<Yuv420p>,
-        idr: bool,
+        kind: Slice,
         offset: i8,
     ) -> Result<Packet<Video>, Error> {
         let pts = Self::pts(self.stream.time_base, input)?;
-        let kind = if idr {
-            Slice::Idr(self.id)
-        } else {
-            Slice::Predicted((self.position % 16) as u8)
+        let idr = matches!(kind, Slice::Idr(_));
+        let nal_header = match kind {
+            Slice::Idr(_) => 0x65,
+            Slice::Predicted(_) => 0x41,
+            Slice::Disposable(_) => 0x01,
         };
         let frame = input.view();
         let nominal = self.rate.start(&frame, idr);
@@ -325,7 +328,7 @@ impl H264Encoder {
                     data.reserve_exact(overhead + payload);
                     data.extend_from_slice(prefix);
                     for band in &self.bands {
-                        nal::append_annex_b(&mut data, if idr { 0x65 } else { 0x41 }, &band.rbsp)?;
+                        nal::append_annex_b(&mut data, nal_header, &band.rbsp)?;
                     }
                     // A transient lookahead adjustment must not carry into the
                     // controller's base QP. Preserve genuine VBV retries.
@@ -345,10 +348,21 @@ impl H264Encoder {
             let step = if qp < 36 && large_overshoot { 8 } else { 4 };
             qp = (qp + step).min(51);
         }
-        for band in &mut self.bands {
-            band.commit();
-        }
         self.joined.take();
+        if matches!(kind, Slice::Disposable(_)) {
+            // Retain a diagnostic copy across retries, without replacing
+            // the pre-flash reference used for the next prediction.
+            self.joined.get_or_init(|| self.gather(true));
+        } else {
+            for band in &mut self.bands {
+                band.commit();
+            }
+            self.next_reference = if idr {
+                1
+            } else {
+                (self.next_reference + 1) % 16
+            };
+        }
         self.last_qp = Some(qp);
         if idr {
             self.id = self.id.wrapping_add(1);
@@ -381,6 +395,8 @@ impl Session for H264Encoder {
         }
         self.finished = false;
         self.id = 0;
+        self.next_reference = 1;
+        self.joined.take();
         self.position = 0;
         self.force = false;
         self.rate.reset();
@@ -409,7 +425,12 @@ impl Encoder for H264Encoder {
             queue.push(frame, std::mem::take(&mut self.force));
             return Ok(());
         }
-        match self.encode(&frame, self.force || self.position == 0, 0) {
+        let kind = if self.force || self.position == 0 {
+            Slice::Idr(self.id)
+        } else {
+            Slice::Predicted(self.next_reference)
+        };
+        match self.encode(&frame, kind, 0) {
             Ok(packet) => {
                 self.force = false;
                 self.ready = Some(packet);
