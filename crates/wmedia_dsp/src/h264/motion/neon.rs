@@ -5,9 +5,51 @@ use std::arch::aarch64::*;
 
 pub(super) static TABLE: DspFns = DspFns {
     luma: predict,
-    chroma: super::chroma_block,
+    chroma,
     fractional_sad: sad,
 };
+
+fn chroma(r: Window<'_>) -> Block {
+    // A complete bilinear footprint is five by five. The last byte of the
+    // last plane row can be the bottom-right tap.
+    if r.col + 4 == r.plane.width
+        || r.row + 4 == r.plane.height
+        || !std::arch::is_aarch64_feature_detected!("neon")
+    {
+        return super::chroma_block(r);
+    }
+    // SAFETY: the feature check above permits NEON. All input loads use
+    // checked slices and the integer footprint was validated by the caller.
+    unsafe { bilinear(r) }
+}
+
+#[target_feature(enable = "neon")]
+fn bilinear(r: Window<'_>) -> Block {
+    let (x, y) = (r.dx, r.dy);
+    // The four weights add to 64. Unrounded sums fit in unsigned 16 bits.
+    let weights = [(8 - x) * (8 - y), x * (8 - y), (8 - x) * y, x * y].map(|w| vdup_n_u8(w));
+    let line = |j| &r.plane.data[r.offset(0, j)..][..5];
+    let pair = |a: &[u8], b: &[u8], i: usize| {
+        let top = u32::from_le_bytes(*a[i..].first_chunk().unwrap());
+        let bottom = u32::from_le_bytes(*b[i..].first_chunk().unwrap());
+        vcreate_u8(u64::from(top) | (u64::from(bottom) << 32))
+    };
+    let rows = |a, b, c| {
+        let s = vmull_u8(pair(a, b, 0), weights[0]);
+        let s = vmlal_u8(s, pair(a, b, 1), weights[1]);
+        let s = vmlal_u8(s, pair(b, c, 0), weights[2]);
+        let s = vmlal_u8(s, pair(b, c, 1), weights[3]);
+        let pixels = vrshrn_n_u16::<6>(s);
+        vget_lane_u64::<0>(vreinterpret_u64_u8(pixels))
+            .to_le_bytes()
+            .map(i32::from)
+    };
+    let middle = line(2);
+    let mut block = [0; 16];
+    block[..8].copy_from_slice(&rows(line(0), line(1), middle));
+    block[8..].copy_from_slice(&rows(middle, line(3), line(4)));
+    block
+}
 
 fn predict(r: Window<'_>) -> Block {
     if !r.interior(4, 4) || !std::arch::is_aarch64_feature_detected!("neon") {

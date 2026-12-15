@@ -4,9 +4,9 @@ Portable reference kernels for media processing. The H.264 module provides 4×4 
 
 ## Motion prediction and search
 
-Choose a table once per session with `DspFns::detect()`. On little-endian AArch64 with NEON, the selected table accelerates interior 4×4 luma prediction and 16-pixel-wide luma SAD (full or staggered). Other architectures use the portable `DspFns::scalar()` table. Fractional prediction dispatches once per 4×4 block, and fractional SAD once per candidate. Integer copies and full-sampling integer SAD can be inlined.
+Choose a table once per session with `DspFns::detect()`. On little-endian AArch64 with NEON, the selected table accelerates interior 4×4 luma and chroma prediction and 16-pixel-wide luma SAD (full or staggered). Other architectures use the portable `DspFns::scalar()` table. Fractional prediction dispatches once per 4×4 block, and fractional SAD once per candidate. Integer copies and full-sampling integer SAD can be inlined.
 
-`Plane8` borrows an 8-bit plane with a byte stride. Supply the coded extent of the reference and the visible extent of the source block. The integer footprint must fit. The NEON kernels require two pixels before and three after the block on both axes. Whenever that margin is missing the scalar path replicates the picture edges as needed. Narrow SAD inputs and chroma prediction also use scalar code. Positions are absolute, in quarter samples for luma and eighth samples for chroma.
+`Plane8` borrows an 8-bit plane with a byte stride. Supply the coded extent of the reference and the visible extent of the source block. The integer footprint must fit. NEON luma kernels require two pixels before and three after the block on both axes. Bilinear chroma prediction needs just one extra sample to the right and below. Whenever that margin is missing the scalar path replicates the picture edges as needed. Narrow SAD inputs also use scalar code. Positions are absolute, in quarter samples for luma and eighth samples for chroma.
 
 ```rust
 use wmedia_core::Plane;

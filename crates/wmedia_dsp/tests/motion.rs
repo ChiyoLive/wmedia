@@ -238,3 +238,16 @@ fn rejects_bad_geometry_before_dispatch() {
             .is_none()
     );
 }
+
+#[test]
+fn chroma_minimum_footprint_without_padding() {
+    let data: [u8; 25] = std::array::from_fn(|i| (i * 113) as u8);
+    let reference = view(&data, 5, 5, 5);
+    for phase in 0..64 {
+        let pos = [phase % 8, phase / 8];
+        assert_eq!(
+            DspFns::detect().chroma_4x4(reference, pos),
+            DspFns::scalar().chroma_4x4(reference, pos)
+        );
+    }
+}
