@@ -6,6 +6,7 @@ use wmedia_bench::{Point, bd_rate};
 type Curves = [[Vec<Point>; 3]; 2];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut candidate_label = None;
     let mut clips = BTreeMap::<String, Curves>::new();
     for path in env::args_os().skip(1) {
         for row in fs::read_to_string(path)?.lines().skip(1) {
@@ -16,7 +17,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let key = format!("{},{}", fields[0], fields[1]);
             let side = match fields[3] {
                 "reference" => 0,
-                "wmedia" => 1,
+                label @ ("wmedia" | "x264-ip") => {
+                    if candidate_label
+                        .replace(label.to_owned())
+                        .is_some_and(|prior| prior != label)
+                    {
+                        return Err("cannot mix wmedia and diagnostic x264 candidates".into());
+                    }
+                    1
+                }
                 _ => return Err("unknown side".into()),
             };
             let curves = &mut clips.entry(key).or_default()[side];

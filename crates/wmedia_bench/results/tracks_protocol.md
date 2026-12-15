@@ -34,3 +34,18 @@ Use `confirm` for the repeated speed ladder. Compare bitstream hashes against ve
 The ZeroLatency candidate uses the modes tool set (CAVLC, subpixel, mode decision, no AQ). The buffered candidates use High with AQ and 10 or 40 future frames. All use four independent slices and a persistent four-thread Rayon pool. Check peak outstanding inputs (1, 11, 41 respectively). Buffered p95/p99 include queue residence in an unpaced run. The late count measures residence above one frame period, which is expected for buffered modes. Quality passes include reconstruction writes and do not establish latency. The buffered encode clock excludes priming calls that produced no packet. Use the process clock including priming and drain to compare throughput.
 
 OpenH264 reports AQ disabled on parameter readback even when requested in this configuration. Pin it off and check readback. OpenH264 also warns about rate control without skips. Keep skips disabled and measure deviations. The driver checks output timestamps, lengths and IDR cadence.
+
+## B-picture diagnostic
+
+For Live and Recording, repeat only the x264 quality runs with `--bframes 0`. This changes dependent decisions such as lookahead and rate allocation too. The driver labels these observations `x264-ip` and rejects this flag for speed measurements or the wmedia candidate. The curve tool accepts the diagnostic in its own comparison and rejects mixing the two candidates. Keep the formal defaults in every acceptance run.
+
+```sh
+B=crates/wmedia_bench
+for mode in live recording; do
+  python3 "$B/tools/tracks.py" "$mode" quality "$D"/{game,camera,screen}720.yuv --side reference --no-bframes > "ip-$mode.csv"
+done
+awk -F, 'NR==1 || ($1!="zero" && $2~/720$/ && $4=="reference")' "$B/results/tracks_quality.csv" > defaults.csv
+target/release/examples/track_bd defaults.csv ip-live.csv ip-recording.csv
+```
+
+The [archived comparison](tracks_bframes.csv) includes the corresponding default x264 rows. Run `target/release/examples/track_bd crates/wmedia_bench/results/tracks_bframes.csv` directly on that file.
