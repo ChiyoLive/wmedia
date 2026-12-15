@@ -204,7 +204,9 @@ P2.9 通过 `set_directional_intra(true)` 为 Intra4×4 和 Intra8×8 各增加�
 
 [分块、分层预测与并行实验](crates/wmedia_bench/results/partition_review.md)沿用三条主线的原验收标准。B 帧默认选择 16×16，设置 `b_prediction.partition_cost` 后增加 16×8、8×16、8×8。各分区复用两张参考帧的整块运动搜索结果，分别选择前向、后向或双向预测。P 帧已有 16×16、16×8、8×16 和 8×8，设置 `motion.subpartition_cost` 后，High RDO 可在 8×8 内测试 8×4、4×8 和 4×4。RDO 比较整宏块的重建 YUV 失真和 CABAC 代价。两个开关默认关闭。
 
-High 可通过 `motion.scroll` 启用[长距离纵向运动搜索](crates/wmedia_bench/results/scroll_review.md)。缓存模式先在相邻输入间检测多个区域一致的纵向位移，再为参考帧预留额外的行。Live 也可识别持续静止的前视窗口。P 帧使用重建像素验证候选，只在静止切片或相邻条带位移一致时减少局部搜索。每侧最多读取一张相邻切片。前视深度、所有权与包时间语义保持不变。
+High 可通过 `motion.scroll` 启用[长距离纵向运动搜索](crates/wmedia_bench/results/scroll_review.md)。缓存模式先在相邻输入间检测多个区域一致的纵向位移，再为参考帧预留额外的行。Live 也可识别持续静止的前视窗口。P 帧使用重建像素验证候选，只在静止切片或相邻条带位移一致时减少局部搜索。每侧最多读取一个相邻切片。前视深度、所有权与包时间语义保持不变。
+
+High RDO 可通过 `motion.intra_probe` 启用[P 帧快速帧内判断](crates/wmedia_bench/results/intra_probe_review.md)。前视根据帧间变化与局部空间细节的比值决定是否启用。QP 至少为 12 时，将四个区域相对各自均值的 SATD 加上信令成本，与帧间候选比较。最终预测只使用重建邻域。比特代价、边缘阈值、启用和维持阈值均可调，默认关闭。
 
 High 缓存会话可在 `set_max_b_frames(3)` 后启用 `set_b_pyramid(true)`。完整组按 P4、参考 B2、B1、B3 编码，短组保留平坦结构。SPS 声明四个短期参考位置和两帧重排深度。编码侧按需增加一张中间参考图像。P 预测列表跳过中间 B 帧，P 的 QP 交替计数只随 P 参考帧推进。启用时域 AQ 和 B 依赖分析后，先把两侧 B 帧的依赖传给中间参考帧，再把累计依赖传给未来 P 帧。更远的组尚未确定，仍按显示顺序估算。
 

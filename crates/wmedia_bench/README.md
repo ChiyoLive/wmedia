@@ -8,6 +8,8 @@ The [RDO and prediction review](results/rdo_review.md) compares the buffered too
 
 The [coefficient review](results/coeff_review.md) reports 8×8 quantization and CABAC residual statistics. The [partition and concurrency review](results/partition_review.md) covers split motion, reference B groups, parallel analysis and disposable pictures. The [policy review](results/policy_review.md) includes the Live game policy, B offsets, search limits and scheduled B dependencies. The following overrides apply only to the benchmark's `--track` command. Use command-local variables so that a later baseline run starts with defaults. The driver logs overrides to stderr.
 
+The [scroll search review](results/scroll_review.md) covers long vertical motion and static bands. The [P-picture intra probe review](results/intra_probe_review.md) includes the combined Live configuration, activation trade-offs and paired timings. Keep the same environment for quality and timing runs. The report rejects any timed wmedia stream with a different hash.
+
 | Variable | Value |
 |---|---|
 | `WMEDIA_BENCH_INTRA_PROBE` | `bits[,change_percent]` for the P-picture intra probe. Requires RDO. Use `12` for adaptive activation or `12,0` for unconditional probing. Unset disables it |
