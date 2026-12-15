@@ -47,11 +47,15 @@ cargo test --workspace --all-features --release --locked
 
 ### 第一版目标
 
-第一版的核心是**一个纯 Rust 的 H.264 软件编码器，速度和压缩效率对标 x264**。
+第一版的核心是**纯 Rust H.264 软编**。**Live 是默认设计重心**。在有限的 CPU、内存和延迟预算下，尽量用更少的码率保留画质。实时通话不决定直播的缓存上限。三条主线共用编码引擎，每条固定一个对照。
 
-具体而言：对标 `x264 --preset veryfast --tune zerolatency`（8-bit 4:2:0，High profile，720p 与 1080p60），在相同编码速度下，BD-rate（PSNR / SSIM / VMAF）劣于 x264 不超过 10%。这个目标会通过公开的 benchmark 测试台持续测量。
+| 场景 | 唯一对照 | 帧策略 |
+|---|---|---|
+| ZeroLatency | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，四个 slice，当帧返回 |
+| Live | x264 veryfast，High，受 VBV 约束 | 有界前视，从 10 帧起评估，允许 B 帧与帧级并行 |
+| Recording | x264 medium，High，CRF | 从 40 帧前视起评估，优先压缩效率 |
 
-编码器会把直播场景需要的能力作为一等公民：运行时调整码率、强制关键帧、周期性帧内刷新、零延迟输出。
+[验收协议](crates/wmedia_bench/results/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。每个测试点至少达到对照速度的 95% 且不低于 60 fps。每段素材的 PSNR、SSIM、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
 
 围绕编码器，第一版还会提供一个完整应用所需的配套能力：
 
@@ -100,10 +104,10 @@ cargo test --workspace --all-features --release --locked
 |---|---|
 | P0 | 核心类型、H.264 码流写入、benchmark 测试台；只有 I 帧的编码器 |
 | P1 | P 帧、运动估计、码率控制；MP4 / fMP4 / FLV 封装 |
-| [P2](DESIGN.zh.md#101-p2-实施顺序与验证) | P2.1 标量优化 → P2.2 编码工具 → P2.3 性能分析与 DSP 分发 → P2.4 SIMD → P2.5 并行与 x264 同速验收 |
+| [P2](DESIGN.zh.md#101-p2-实施顺序与验证) | P2.1 标量优化 → P2.2 编码工具 → P2.3 性能分析与 DSP 分发 → P2.4 SIMD → P2.5 并行 → P2.6 分场景验收 |
 | P3 | 在 ChiyoCast 中验证集成；H.264 解码器、MP4 解封装、像素处理 |
 | P4 | 平台硬件后端、音频组件 |
-| P5 | B 帧、lookahead、trellis 等面向录制场景的高画质特性 |
+| P5 | trellis 等面向录制场景的高画质特性 |
 
 ChiyoCast 是首个用于验证设计的实际应用。wmedia 第一版的发布与 ChiyoCast 完全移除 FFmpeg 是两个独立的里程碑。
 

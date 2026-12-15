@@ -47,11 +47,15 @@ Our goal is for third-party and built-in codecs to use the same public interface
 
 ### Goals for the first release
 
-The heart of the first release is **a pure Rust H.264 software encoder that matches x264 in speed and compression efficiency**.
+The first release centers on a **pure Rust H.264 software encoder**. **Live is the design priority.** Preserve quality at lower bitrates within CPU, memory and latency budgets. Interactive calling does not dictate streaming latency. Three modes share one engine, each with one fixed reference.
 
-Concretely: against `x264 --preset veryfast --tune zerolatency` (8-bit 4:2:0, High profile, 720p and 1080p60), at the same encoding speed, BD-rate (PSNR / SSIM / VMAF) no more than 10% worse than x264. This target is measured continuously by a public benchmark harness.
+| Mode | Reference | Frame policy |
+|---|---|---|
+| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Four slices, immediate output, no lookahead or reordering |
+| Live | x264 veryfast, High, VBV constrained | Bounded lookahead starting at 10 frames, B-frames and frame threading allowed |
+| Recording | x264 medium, High, CRF | Start at 40 frames of lookahead, prioritize compression efficiency |
 
-The encoder treats the needs of live streaming as first-class features: changing the bitrate at runtime, forcing keyframes, periodic intra refresh, and zero-latency output.
+The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Require at least 95% of reference speed and 60 fps at every point. Require PSNR, SSIM and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
 
 Around the encoder, the first release also provides what a complete application needs:
 
@@ -100,10 +104,10 @@ See the [design document](DESIGN.md) for the architecture and trade-offs in deta
 |---|---|
 | P0 | Core types, H.264 bitstream writing, benchmark harness; an intra-only encoder |
 | P1 | P-frames, motion estimation, rate control; MP4 / fMP4 / FLV muxing |
-| [P2](DESIGN.md#101-p2-implementation-order-and-verification) | P2.1 scalar improvements → P2.2 coding tools → P2.3 profiling and DSP dispatch → P2.4 SIMD → P2.5 parallelism and matched-speed validation against x264 |
+| [P2](DESIGN.md#101-p2-implementation-order-and-verification) | P2.1 scalar improvements → P2.2 coding tools → P2.3 profiling and DSP dispatch → P2.4 SIMD → P2.5 parallelism → P2.6 per-mode validation |
 | P3 | Validate integration with ChiyoCast; H.264 decoder, MP4 demuxing, pixel processing |
 | P4 | Platform hardware backends, audio components |
-| P5 | B-frames, lookahead, trellis and other high-quality features for recording |
+| P5 | Trellis and other high-quality features for recording |
 
 ChiyoCast is the first real-world application we use to validate the design. Shipping the first release of wmedia and removing FFmpeg entirely from ChiyoCast are separate milestones.
 

@@ -2,7 +2,7 @@
 
 [English](DESIGN.md) | 简体中文
 
-> 状态：设计草案 v1，Apple Silicon 已进入 P2.5 对照，尚未通过同速验收。P2.4.2–P2.4.4 待完成
+> 状态：设计草案 v1，P2.6 分场景验证中。三条主线均待验收，P2.4.2–P2.4.4 待完成。
 > 许可证：Apache-2.0
 > 命名约定：crate、模块、文件名一律使用下划线 `_`，不使用连字符 `-`。
 
@@ -123,11 +123,15 @@ flowchart TD
 
 ### 4.1 可量化的目标
 
-“对标 x264”必须是可测的：
+**Live 是默认设计重心**。在有限的 CPU、内存和延迟预算下，尽量用更少的码率保留画质。实时通话不决定直播的缓存上限。三条主线共用编码引擎，每条固定一个对照。
 
-> **对标 `x264 --preset veryfast --tune zerolatency`**（同时覆盖 superfast / faster），8-bit 4:2:0，High profile，720p 与 1080p60。
->
-> **目标：在相同编码速度下，BD-rate（PSNR / SSIM / VMAF）劣于 x264 不超过 10%。**
+| 场景 | 唯一对照 | 帧策略 |
+|---|---|---|
+| ZeroLatency | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，四个 slice，当帧返回 |
+| Live | x264 veryfast，High，受 VBV 约束 | 有界前视，从 10 帧起评估，允许 B 帧与帧级并行 |
+| Recording | x264 medium，High，CRF | 从 40 帧前视起评估，优先压缩效率 |
+
+[验收协议](crates/wmedia_bench/results/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。每个测试点至少达到对照速度的 95% 且不低于 60 fps。每段素材的 PSNR、SSIM、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
 
 测量要求：
 
@@ -147,10 +151,10 @@ P0 的[初始测量](crates/wmedia_bench/results/README.md)单独比较两种全
 | Profile | Baseline / Main / High，8-bit 4:2:0，逐行 | — |
 | 熵编码 | CAVLC → CABAC | — |
 | 帧内预测 | I16x16、I4x4、I8x8（8x8 变换） | — |
-| 帧间预测 | P 帧；16x16 ~ 8x8 分割；P_Skip；1–2 个参考帧 | B 帧、weighted prediction、mixed refs、4x4 子分割 |
+| 帧间预测 | P 帧和 B 帧；16x16 ~ 8x8 分割；P_Skip；1–2 个参考帧 | weighted prediction、mixed refs、4x4 子分割 |
 | 运动估计 | dia / hex 整像素搜索 + 1/4 像素精化；MV 预测候选 | UMH、ESA |
 | 模式决策 | SATD 代价 + 轻量 RD | 完整 RDO、trellis 量化、psy-rd |
-| 码率控制 | CBR / ABR + VBV、CRF、CQP | lookahead、MB-tree、2-pass |
+| 码率控制 | CBR / ABR + VBV、CRF、CQP、前视、时域码率分配 | 2-pass |
 | 感知优化 | variance AQ | auto-variance AQ |
 | 去块滤波 | ✅（重建必需） | — |
 | 并行 | sliced threads（低延迟）、frame threads（吞吐） | lookahead 线程 |
@@ -167,14 +171,14 @@ P0 的[初始测量](crates/wmedia_bench/results/README.md)单独比较两种全
 
 ### 4.4 预设
 
-提供与 x264 语义接近、但类型化的预设：
+目标 API 将延迟约束与搜索成本分开。
 
 ```rust
-pub enum Preset { UltraFast, SuperFast, VeryFast, Faster, Fast, Medium }
-pub enum Tune { None, ZeroLatency, Film, Animation, Screen }
+pub enum EncodingMode { ZeroLatency, Live, Recording }
+pub enum Preset { Fast, Balanced, Quality }
 ```
 
-第一版的验收基线是 `VeryFast` 搭配 `ZeroLatency`。其他预设单独跟踪。
+预设不能改变模式的延迟保证。缓存模式须声明队列上限、前视和重排深度，区分 PTS 与 DTS。接收端可返回 NeedInput，finish 后须排空尾帧。强制 IDR 和改码率绑定下一次成功提交，背压不能消耗请求或改写已排队帧。
 
 ## 5. 性能架构
 
@@ -352,8 +356,8 @@ let mut enc = H264Encoder::builder()
     .size(1920, 1080)
     .frame_rate(FrameRate::new(60, 1)?)
     .profile(Profile::High)
-    .preset(Preset::VeryFast)
-    .tune(Tune::ZeroLatency)
+    .mode(EncodingMode::Live)
+    .preset(Preset::Balanced)
     .rate_control(RateControl::Cbr { bitrate: 6_000_000, vbv_buffer: 6_000_000 })
     .keyframe_interval(120)
     .thread_pool(pool.clone())
@@ -465,14 +469,14 @@ enc.request_idr()?;
 |---|---|---|
 | **P0** | 核心类型与契约测试、H.264 码流写入、benchmark、纯 I 帧 CAVLC 编码器 | 独立 crate 互操作、帧池、时间与状态测试通过。外部 FFmpeg 能解码，重建逐字节一致，测试台输出 fps 与可比较的 BD-rate |
 | **P1** | 标量 P 帧、运动估计、去块、CBR/VBV/CRF、fMP4/MP4/FLV mux | 真实 H.264 配合预制 AAC 样本通过中途起录、停止与时间偏移测试（§11） |
-| **P2** | 标量算法、编码工具、性能分析、SIMD、并行（§10.1） | 在 P2.5 按 §4.1 与 x264 同速验收 |
+| **P2** | 标量算法、编码工具、性能分析、SIMD、并行（§10.1） | 按 §4.1 分场景验收 |
 | **P3** | 以 Universal 验证软件编码集成，H.264 解码、MP4/MOV demux、像素处理 | 验证 1080p60 直播与导入、seek、缩放、再编码。明确含重排帧的输入支持范围 |
 | **P4** | 硬件后端、音频组件、解码性能 | 在声明支持的平台验证直播、录制和 H.264/AAC 文件路径。分别公布纯 Rust、平台和可选原生能力 |
-| **P5** | B 帧、lookahead、MB-tree、trellis、psy-rd；MPEG-TS demux | 对标 x264 `medium`，用于录制 |
+| **P5** | 录制调优、trellis、psy-rd；MPEG-TS demux | 对标 x264 `medium`，用于录制 |
 
 ### 10.1 P2 实施顺序与验证
 
-P1 轻量审查确认正确性、架构边界与已知风险。保留 P1 作为对照，用同一输入和设置跟踪每次变化。早期测量用于发现回归，正式性能验收安排在 P2.5。
+P1 轻量审查确认正确性、架构边界与已知风险。保留 P1 作为对照，用同一输入和设置跟踪每次变化。早期测量用于发现回归，正式性能验收安排在 P2.6。
 
 | 阶段 | 工作 | 验证重点 |
 |---|---|---|
@@ -486,16 +490,18 @@ P1 轻量审查确认正确性、架构边界与已知风险。保留 P1 作为�
 | P2.4.2 | x86_64 AVX2 | 对相同内核验证特性检测、逐位一致和实际编码收益 |
 | P2.4.3 | wasm32 simd128 | 保留可移植构建，对比两种构建的输出与执行时间 |
 | P2.4.4 | 跨架构复审 | 复核标量回退、指令集选择、码流和真实素材性能 |
-| P2.5 | slice 与帧级并行、性能调优、正式对标 x264 | 按 §4.1 同速比较，另测低延迟、共享线程池、场景切换与降码率时的强制 IDR 峰值 |
+| P2.5 | 零帧延迟的 High profile 探索 | 保留原 x264 veryfast + zerolatency 作为历史回归实验 |
+| P2.6 | 按 §4.1 逐场景验收 | 固定三组对照 → ZeroLatency → Live → Recording |
 
-Apple Silicon 的 P2.5 路线保持每路只有一帧在途，无前视，不增加帧延迟。全程沿用[固定的 Mac 对照协议](crates/wmedia_bench/results/mac_protocol.md)。
+Live 先建立有界队列、低分辨率前视和场景切换检测，再验证时域码率分配、B 帧和帧级并行，最后扩展到录制。分别测试共享线程池、强制 IDR 和降码率。以下为[原 Mac 协议](crates/wmedia_bench/results/mac_protocol.md)下的 P2.5 实验。
 
-| 步骤 | 工作 | 检查 |
-|---|---|---|
+| 阶段 | 工作 | 验证 |
+|---|---|
+
 | P2.5.1 | 按宏块和象限批量预测、计算 SATD | 所有运动相位和边缘与原 4×4 路径对照 |
 | P2.5.2 | 融合残差、变换、量化和重建 | 在改变编码决策前验证码流和重建逐字节一致 |
 | P2.5.3 | 增加 8×8 变换选择与 CABAC 语法 | 独立解码验证，单独测量码率和失真变化 |
-| P2.5.4 | 调整模式决策成本并测量整机 | 沿用 §4.1 同速与画质验收标准 |
+| P2.5.4 | 调整模式决策成本并测量整机 | 沿用原协议的速度与画质标准 |
 
 两类优化分开验证，避免算法变化掩盖实现错误。
 
@@ -518,7 +524,7 @@ AST 的 `sample_index` 经范围检查后作为媒体位置，时间基为 `1/sa
 ### 11.2 验收用例
 
 1. **直播中途起录**。共享一个实际编码会话，A 持续推流，B 在 GOP 中途加入。B 从包获取当时的配置，等待或请求可解码 IDR，以该帧为录制零点并按同一原点平移音频。验证 A 的时间线不变。停止 B 后 A 继续运行。覆盖首个 IDR 前取消、队列满、丢失首个新配置包、分辨率变化和旧包积压。慢消费者的缓冲上限与丢弃策略由应用决定。
-2. **导入与转码**。MP4 解封装后解码、缩放、再编码，兼容音轨可直通。检查预览、暂停、seek 后无旧帧、结束排空、释放与重新打开。解码端的重排与 P5 引入 B 帧编码分开验证。
+2. **导入与转码**。MP4 解封装后解码、缩放、再编码，兼容音轨可直通。检查预览、暂停、seek 后无旧帧、结束排空、释放与重新打开。解码端的重排与 B 帧编码分开验证。
 3. **实时反馈与跨端**。强制 IDR 的请求遇到背压后仍生效，改码率不重建软件编码器。测试模拟延迟回调、硬件创建失败和浏览器缺少目标配置。验证应用可切换至支持的替代路径，异步回调不会污染新会话。
 
 ### 11.3 应用迁移单独验收

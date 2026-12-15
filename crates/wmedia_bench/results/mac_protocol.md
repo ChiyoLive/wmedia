@@ -1,6 +1,6 @@
 # Apple Silicon live encoder protocol
 
-This is the Mac leg of DESIGN §4.1. A speed miss is a failure even if rate and quality look good. Windows and native 60 Hz capture validation remain separate.
+Historical P2.5 experiment. Use [P2.6](tracks_protocol.md) for current acceptance. A speed miss is a failure even if rate and quality look good. Windows and native 60 Hz capture validation remain separate.
 
 ## Fixed inputs and controls
 

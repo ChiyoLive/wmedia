@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh.md)
 
-> Status: design draft v1. Apple Silicon P2.5 measurements underway. Matched-speed acceptance and P2.4.2–P2.4.4 remain open.
+> Design draft v1. P2.6 validation in progress. All three targets and P2.4.2–P2.4.4 remain open.
 > License: Apache-2.0
 > Naming convention: crate, module and file names always use underscores `_`, never hyphens `-`.
 
@@ -123,11 +123,15 @@ The [downstream test crate](tests/external_codec) depends only on core. The [int
 
 ### 4.1 Measurable target
 
-"Matching x264" has to be measurable:
+**Live is the design priority.** Preserve quality at lower bitrates within CPU, memory and latency budgets. Interactive calling does not dictate streaming latency. Three modes share one engine, each with one fixed reference.
 
-> **Benchmark against `x264 --preset veryfast --tune zerolatency`** (also covering superfast / faster), 8-bit 4:2:0, High profile, 720p and 1080p60.
->
-> **Target: at the same encoding speed, BD-rate (PSNR / SSIM / VMAF) no more than 10% worse than x264.**
+| Mode | Reference | Frame policy |
+|---|---|---|
+| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Four slices, immediate output, no lookahead or reordering |
+| Live | x264 veryfast, High, VBV constrained | Bounded lookahead starting at 10 frames, B-frames and frame threading allowed |
+| Recording | x264 medium, High, CRF | Start at 40 frames of lookahead, prioritize compression efficiency |
+
+The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Require at least 95% of reference speed and 60 fps at every point. Require PSNR, SSIM and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
 
 Measurement requirements:
 
@@ -147,10 +151,10 @@ The [P0 measurements](crates/wmedia_bench/results/README.md) compare two intra-o
 | Profile | Baseline / Main / High, 8-bit 4:2:0, progressive | — |
 | Entropy coding | CAVLC → CABAC | — |
 | Intra prediction | I16x16, I4x4, I8x8 (8x8 transform) | — |
-| Inter prediction | P-frames; 16x16 to 8x8 partitions; P_Skip; 1–2 reference frames | B-frames, weighted prediction, mixed refs, 4x4 sub-partitions |
+| Inter prediction | P- and B-frames, 16x16 to 8x8 partitions; P_Skip; 1–2 reference frames | weighted prediction, mixed refs, 4x4 sub-partitions |
 | Motion estimation | dia / hex integer-pel search + quarter-pel refinement; MV predictor candidates | UMH, ESA |
 | Mode decision | SATD cost + lightweight RD | Full RDO, trellis quantization, psy-rd |
-| Rate control | CBR / ABR + VBV, CRF, CQP | Lookahead, MB-tree, 2-pass |
+| Rate control | CBR / ABR + VBV, CRF, CQP, lookahead, temporal allocation | 2-pass |
 | Perceptual optimization | Variance AQ | Auto-variance AQ |
 | Deblocking filter | ✅ (required for reconstruction) | — |
 | Parallelism | Sliced threads (low latency), frame threads (throughput) | Lookahead thread |
@@ -167,14 +171,14 @@ The following must be supported from the start of the API design; they cannot be
 
 ### 4.4 Presets
 
-Typed presets with semantics close to x264's:
+Proposed API separating latency from search effort.
 
 ```rust
-pub enum Preset { UltraFast, SuperFast, VeryFast, Faster, Fast, Medium }
-pub enum Tune { None, ZeroLatency, Film, Animation, Screen }
+pub enum EncodingMode { ZeroLatency, Live, Recording }
+pub enum Preset { Fast, Balanced, Quality }
 ```
 
-The first release uses `VeryFast` with `ZeroLatency` as its acceptance baseline. Track other presets separately.
+Presets must respect mode latency guarantees. Buffered modes declare queue bounds, lookahead and reorder depth and distinguish PTS from DTS. Receive may need more input. Drain every tail frame after finish. Bind IDR and bitrate changes to the next accepted input even under backpressure. Queued inputs retain their controls.
 
 ## 5. Performance architecture
 
@@ -352,8 +356,8 @@ let mut enc = H264Encoder::builder()
     .size(1920, 1080)
     .frame_rate(FrameRate::new(60, 1)?)
     .profile(Profile::High)
-    .preset(Preset::VeryFast)
-    .tune(Tune::ZeroLatency)
+    .mode(EncodingMode::Live)
+    .preset(Preset::Balanced)
     .rate_control(RateControl::Cbr { bitrate: 6_000_000, vbv_buffer: 6_000_000 })
     .keyframe_interval(120)
     .thread_pool(pool.clone())
@@ -465,14 +469,14 @@ Reference priorities: rav1e for the encoder core; scuffle + h264-reader for the 
 |---|---|---|
 | **P0** | Core contracts, H.264 bitstream writing, benchmarks and I-only CAVLC encoder | Independent crate interop, pool, time and lifecycle tests pass. External FFmpeg decodes the stream, reconstruction matches byte for byte and the harness reports fps and comparable BD-rate |
 | **P1** | Scalar P-frames, motion estimation, deblocking, CBR/VBV/CRF and fMP4/MP4/FLV mux | Real H.264 and prepared AAC samples pass late recording, stopping and timestamp offset tests (§11) |
-| **P2** | Scalar algorithms, coding tools, profiling, SIMD and parallelism (§10.1) | Validate against x264 at matched speed in P2.5 using §4.1 |
+| **P2** | Scalar algorithms, coding tools, profiling, SIMD and parallelism (§10.1) | Validate each mode under §4.1 |
 | **P3** | Validate software encoding with Universal, H.264 decoding, MP4/MOV demux and pixel processing | Verify 1080p60 live output, import, seek, scale and re-encode. Document supported input reordering |
 | **P4** | Hardware backends, audio and decoder performance | Validate live, recording and H.264/AAC file paths on supported platforms. Publish pure Rust, platform and optional native coverage separately |
-| **P5** | B-frames, lookahead, MB-tree, trellis, psy-rd; MPEG-TS demuxing | Matches x264 `medium`, for recording |
+| **P5** | Recording refinements, trellis, psy-rd; MPEG-TS demuxing | Matches x264 `medium`, for recording |
 
 ### 10.1 P2 implementation order and verification
 
-The P1 review covers correctness, architecture and known risks. Keep P1 as a baseline and compare changes on identical inputs and settings. Early measurements detect regressions. Formal performance acceptance takes place in P2.5.
+The P1 review covers correctness, architecture and known risks. Keep P1 as a baseline and compare changes on identical inputs and settings. Early measurements detect regressions. Formal performance acceptance takes place in P2.6.
 
 | Phase | Work | Verification |
 |---|---|---|
@@ -486,16 +490,18 @@ The P1 review covers correctness, architecture and known risks. Keep P1 as a bas
 | P2.4.2 | x86_64 AVX2 | Verify feature detection, bit equality and encoding gains for the same kernels |
 | P2.4.3 | wasm32 simd128 | Retain a portable build and compare both artifacts for output equality and speed |
 | P2.4.4 | Cross-platform review | Recheck scalar fallback, instruction set selection, encoded bytes and real footage performance |
-| P2.5 | Slice and frame parallelism, tuning and formal comparison with x264 | Match speed under §4.1. Also measure low latency, shared pools, scene cuts and forced IDR spikes during bitrate drops |
+| P2.5 | Zero-delay High profile experiments | Keep x264 veryfast + zerolatency as a historical regression control |
+| P2.6 | Validate each mode under §4.1 | Pin three references → ZeroLatency → Live → Recording |
 
-The Apple Silicon P2.5 track keeps one frame in flight. No lookahead or added frame delay. Use the [fixed Mac protocol](crates/wmedia_bench/results/mac_protocol.md) throughout.
+For Live, start with a bounded queue, low-resolution lookahead and scene detection. Evaluate temporal allocation, B-frames and frame threading before extending to recording. Test shared pools, forced IDR and bitrate drops separately. The P2.5 experiments below follow the [original Mac protocol](crates/wmedia_bench/results/mac_protocol.md).
 
-| Step | Work | Check |
-|---|---|---|
+| Stage | Work | Verification |
+|---|---|
+
 | P2.5.1 | Batch prediction and SATD across macroblocks and quadrants | Compare with the 4×4 path for all motion phases, including edges |
 | P2.5.2 | Fuse residual calculation, transform, quantization and reconstruction | Require identical packets and reconstructed samples before changing coding decisions |
 | P2.5.3 | Add 8×8 transform selection and CABAC syntax | Validate against an independent decoder and isolate the rate and distortion change |
-| P2.5.4 | Revisit mode costs and measure the combined encoder | Repeat §4.1 with the same speed and quality gates |
+| P2.5.4 | Revisit mode costs and measure the combined encoder | Repeat the original speed and quality checks |
 
 Verify the two classes of changes separately so that algorithm changes cannot mask implementation errors.
 
@@ -518,7 +524,7 @@ Use the AST `sample_index` as the media position after range checking, with time
 ### 11.2 Acceptance scenarios
 
 1. **Start recording mid-stream.** Share a running encoder. A streams continuously and B joins mid-GOP. B obtains the applicable configuration from packets, waits for or requests a decodable IDR and rebases both tracks against that picture. A retains its timeline and continues after B stops. Cover cancellation before the first IDR, full queues, loss of the first packet after reconfiguration, resolution changes and queued older samples. Applications choose queue limits and drop policy for slow consumers.
-2. **Import and transcode.** Demux MP4, decode, scale and re-encode video with compatible audio passthrough. Check preview, pause, no stale frames after seek, draining, release and reopening. Test decoder reordering separately from P5 B-frame encoding.
+2. **Import and transcode.** Demux MP4, decode, scale and re-encode video with compatible audio passthrough. Check preview, pause, no stale frames after seek, draining, release and reopening. Test decoder reordering separately from B-frame encoding.
 3. **Live controls and portability.** Force an IDR across backpressure and change bitrate without rebuilding the software encoder. Exercise delayed callbacks, hardware initialization failure and missing browser configurations. Verify fallback to a supported path and isolation of late callbacks from new sessions.
 
 ### 11.3 Separate application migration criteria
