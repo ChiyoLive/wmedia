@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh.md)
 
-> Design draft v1. P2.6 validation in progress. All three targets and P2.4.2–P2.4.4 remain open.
+> Design draft v1. P2.7 temporal allocation in progress. All three targets and P2.4.2–P2.4.4 remain open.
 > License: Apache-2.0
 > Naming convention: crate, module and file names always use underscores `_`, never hyphens `-`.
 
@@ -153,7 +153,7 @@ The [P0 measurements](crates/wmedia_bench/results/README.md) compare two intra-o
 | Intra prediction | I16x16, I4x4, I8x8 (8x8 transform) | — |
 | Inter prediction | P- and B-frames, 16x16 to 8x8 partitions; P_Skip; 1–2 reference frames | weighted prediction, mixed refs, 4x4 sub-partitions |
 | Motion estimation | dia / hex integer-pel search + quarter-pel refinement; MV predictor candidates | UMH, ESA |
-| Mode decision | SATD cost + lightweight RD | Full RDO, trellis quantization, psy-rd |
+| Mode decision | SATD screening, selective RDO and CABAC cost estimation | Deeper RDO, trellis quantization, psy-rd |
 | Rate control | CBR / ABR + VBV, CRF, CQP, lookahead, temporal allocation | 2-pass |
 | Perceptual optimization | Variance AQ | Auto-variance AQ |
 | Deblocking filter | ✅ (required for reconstruction) | — |
@@ -480,11 +480,11 @@ Reference priorities: rav1e for the encoder core; scuffle + h264-reader for the 
 | **P2** | Scalar algorithms, coding tools, profiling, SIMD and parallelism (§10.1) | Validate each mode under §4.1 |
 | **P3** | Validate software encoding with Universal, H.264 decoding, MP4/MOV demux and pixel processing | Verify 1080p60 live output, import, seek, scale and re-encode. Document supported input reordering |
 | **P4** | Hardware backends, audio and decoder performance | Validate live, recording and H.264/AAC file paths on supported platforms. Publish pure Rust, platform and optional native coverage separately |
-| **P5** | Recording refinements, trellis, psy-rd; MPEG-TS demuxing | Matches x264 `medium`, for recording |
+| **P5** | Recording refinements, psy-rd and MPEG-TS demuxing | Matches x264 `medium`, for recording |
 
 ### 10.1 P2 implementation order and verification
 
-The P1 review covers correctness, architecture and known risks. Keep P1 as a baseline and compare changes on identical inputs and settings. Early measurements detect regressions. Formal performance acceptance takes place in P2.6.
+The P1 review covers correctness, architecture and known risks. Keep P1 as a baseline and compare changes on identical inputs and settings. Early measurements detect regressions. P2.6 fixes the protocol and establishes a baseline. Repeat it for each stage and apply it to the combined encoder at P2.12.
 
 | Phase | Work | Verification |
 |---|---|---|
@@ -499,13 +499,27 @@ The P1 review covers correctness, architecture and known risks. Keep P1 as a bas
 | P2.4.3 | wasm32 simd128 | Retain a portable build and compare both artifacts for output equality and speed |
 | P2.4.4 | Cross-platform review | Recheck scalar fallback, instruction set selection, encoded bytes and real footage performance |
 | P2.5 | Zero-delay High profile experiments | Keep x264 veryfast + zerolatency as a historical regression control |
-| P2.6 | Validate each mode under §4.1 | Pin three references → ZeroLatency → Live → Recording |
+| P2.6 | Pin the three baselines under §4.1 | Keep OpenH264, x264 veryfast VBV and x264 medium CRF with their four operating points |
+| P2.7 | Low-resolution lookahead and MB-tree | Estimate intra and inter costs and motion per block. Propagate importance backwards along reference dependencies and combine it with spatial AQ without erasing differences between pictures. Test cuts, forced IDR, rate drops, VBV retries and drain |
+| P2.8 | Layered rate-distortion optimization (RDO) | Shortlist by SAD and SATD, then compare reconstructed distortion and estimated CABAC bits. Isolate coefficients, reconstruction and entropy state per trial. Commit only the winner |
+| P2.9 | Prediction tools and adaptive GOP | Complete intra directions and Intra16×16. Evaluate B partitions, Direct, weighted prediction, multiple references, adaptive B counts and hierarchical GOPs |
+| P2.10 | Parallel lookahead and frame threading | Overlap analysis with encoding, then extend frame threading from Recording CRF to Live VBV. Verify reference row filtering, budget reservations, rollback, boundaries, shared pools and backpressure |
+| P2.11 | Quantization and coefficient optimization | Evaluate trellis and RDOQ separately against actual residual bits, reconstruction quality and CPU cost |
+| P2.12 | Joint tuning and formal acceptance | Retain the §4.1 targets and P2.6 references. Publish speeds per mode, clip, resolution and operating point, all three BD-rates per curve and any remaining misses |
 
-For Live, start with a bounded queue, low-resolution lookahead and scene detection. Evaluate temporal allocation, B-frames and frame threading before extending to recording. Test shared pools, forced IDR and bitrate drops separately. The P2.5 experiments below follow the [original Mac protocol](crates/wmedia_bench/results/mac_protocol.md).
+The three modes share coding tools. These are implementation targets. Choose defaults from controlled comparisons.
+
+| Capability | ZeroLatency | Live | Recording |
+|---|---|---|---|
+| Spatial AQ and MB-tree | Optional spatial AQ, no lookahead | Spatial AQ, 10 future frames | Spatial AQ, 40 future frames |
+| Mode decisions and quantization | Fast screening | Selective RDO, evaluate trellis | Deep RDO, trellis and RDOQ |
+| References | No B pictures, evaluate multiple references | Adaptive B pictures, evaluate multiple references | Adaptive and hierarchical B pictures, multiple references |
+| Parallelism | Independent slices | Lookahead and frame threading, optional slices | Lookahead and frame threading, optional slices |
+
+From P2.7, keep analysis with its display-order input. Encoding jobs borrow the regions they need read-only. Reuse bounded storage for analysis and coding. Retries preserve reference state. Toggle tools individually and check reconstruction with an independent decoder. Report CPU, peak memory, queue depth and tail latency. The P2.5 experiments below follow the [original Mac protocol](crates/wmedia_bench/results/mac_protocol.md).
 
 | Stage | Work | Verification |
-|---|---|
-
+|---|---|---|
 | P2.5.1 | Batch prediction and SATD across macroblocks and quadrants | Compare with the 4×4 path for all motion phases, including edges |
 | P2.5.2 | Fuse residual calculation, transform, quantization and reconstruction | Require identical packets and reconstructed samples before changing coding decisions |
 | P2.5.3 | Add 8×8 transform selection and CABAC syntax | Validate against an independent decoder and isolate the rate and distortion change |
