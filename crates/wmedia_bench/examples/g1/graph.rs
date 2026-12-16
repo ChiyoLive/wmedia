@@ -134,14 +134,17 @@ const HEADER: &str = "edges,aliases,split,chosen,worse,base_miss,miss,copy,pair,
 pub fn development(frames: &[Vec<u8>], dump: bool) -> std::io::Result<()> {
     let exp = run(frames);
     if dump {
-        return exp.graph.dump(std::io::stdout().lock());
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        exp.graph.dump(&mut out)?;
+        return out.flush();
     }
     println!("{HEADER}");
     println!("{}", report(&exp, &frames[frames.len() / 2]));
     Ok(())
 }
 
-pub use score::synthetic;
+pub use score::{offset, synthetic};
 
 #[cfg(test)]
 mod tests {

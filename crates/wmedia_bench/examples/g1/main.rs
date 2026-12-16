@@ -19,6 +19,8 @@ fn main() -> io::Result<()> {
         Some("replicate") => layers::synthetic(false, 4),
         Some("mixture-sources") => layers::synthetic(true, 1),
         Some("replicate-sources") => layers::synthetic(true, 4),
+        Some("graph-offset") => graph::offset(false),
+        Some("graph-offset-sources") => graph::offset(true),
         Some("graph") => graph::synthetic(1, false),
         Some("graph-repeat") => graph::synthetic(4, false),
         Some("graph-sources") => graph::synthetic(1, true),
@@ -69,7 +71,7 @@ fn main() -> io::Result<()> {
         }
         _ => {
             return Err(io::Error::other(
-                "expected bits, synthetic, tracks, sources, mixtures, replicate, mixture-sources, replicate-sources, separate, graph[-repeat][-sources], graph-crop or graph-dump",
+                "expected bits, synthetic, tracks, sources, mixtures, replicate, mixture-sources, replicate-sources, separate, graph[-repeat|-offset][-sources], graph-crop or graph-dump",
             ));
         }
     }

@@ -3,14 +3,14 @@ use super::{Graph, HEADER, PIXELS, SIZE, report, run};
 use crate::scenes::{self, Labels, Site, texture};
 use std::collections::HashSet;
 
-fn panels(n: usize, seed: u32) -> (Vec<Vec<u8>>, Vec<Vec<Labels>>) {
+fn panels(n: usize, seed: u32, offset: usize) -> (Vec<Vec<u8>>, Vec<Vec<Labels>>) {
     (0..n as i32)
         .map(|t| {
             (0..PIXELS)
                 .map(|i| {
                     let (x, y) = ((i % SIZE) as i32, (i / SIZE) as i32);
-                    let right = i % SIZE >= SIZE / 2;
-                    let bottom = i / SIZE >= SIZE / 2;
+                    let right = i % SIZE >= SIZE / 2 - offset;
+                    let bottom = i / SIZE >= SIZE / 2 + offset;
                     let layer = u8::from(right) + 2 * u8::from(bottom);
                     let a = Site {
                         layer,
@@ -117,21 +117,37 @@ fn substitutes(g: &Graph, image: &[u8]) -> (usize, usize) {
 }
 
 pub fn synthetic(first: u32, dump: bool) {
+    let regular = scenes::SCENES
+        .into_iter()
+        .map(|s| (Some(s), 0))
+        .chain([(None, 0)]);
+    panel(regular, first, dump);
+}
+
+pub fn offset(dump: bool) {
+    panel([(None, 0), (None, 4)], 7, dump);
+}
+
+fn panel(scenes: impl IntoIterator<Item = (Option<scenes::Scene>, usize)>, first: u32, dump: bool) {
     use std::io::Write;
     if !dump {
         println!(
             "scene,frames,seed,tp,fp,fn,returns,recovered,single_tp,single_fp,single_fn,eligible,substitutes,{HEADER}"
         );
     }
-    for scene in scenes::SCENES.into_iter().map(Some).chain([None]) {
+    for (scene, offset) in scenes {
         for n in [8, 16] {
             for seed in first..first + 3 {
                 let (name, luma, truth) = if let Some(scene) = scene {
                     let sample = scenes::render(scene, seed, n);
                     (format!("{scene:?}"), sample.luma, sample.truth)
                 } else {
-                    let (frames, truth) = panels(n, seed);
-                    ("Panels".into(), frames, truth)
+                    let (frames, truth) = panels(n, seed, offset);
+                    (
+                        String::from(if offset == 0 { "Panels" } else { "Offset" }),
+                        frames,
+                        truth,
+                    )
                 };
                 if dump {
                     for f in luma {
