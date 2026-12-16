@@ -79,51 +79,54 @@ impl Band {
         if n > rows || n > 16 || (cfg!(target_arch = "wasm32") && n > 1) {
             return Err(Error::Range);
         }
-        Ok(Self::allocate(size, n, high, |i| rows * i / n))
+        Ok(Self::allocate(size, n, high, |i| rows * i / n).collect())
     }
 
     // Boundaries are increasing macroblock row numbers, from zero to
     // ceil(height / 16). Only the final band may contain a cropped row.
-    fn allocate(size: Video, n: u32, high: bool, row: impl Fn(u32) -> u32) -> Vec<Self> {
+    fn allocate(
+        size: Video,
+        n: u32,
+        high: bool,
+        row: impl Fn(u32) -> u32,
+    ) -> impl Iterator<Item = Self> {
         let dsp = wmedia_dsp::h264::DspFns::detect();
-        let height = |i: u32| (16 * (row(i + 1) - row(i))) as usize;
-        (0..n)
-            .map(|i| {
-                let first_row = row(i);
-                let bottom = (16 * row(i + 1)).min(size.height.get());
-                let band = Video {
-                    width: size.width,
-                    height: (bottom - 16 * first_row)
-                        .try_into()
-                        .expect("nonempty slice"),
-                };
-                let neighbours = [
-                    if i > 0 { height(i - 1) } else { 0 },
-                    if i + 1 < n { height(i + 1) } else { 0 },
-                ];
-                let picture = || {
-                    let mut p = Picture::band(band, dsp, neighbours);
-                    p.independent = n > 1;
-                    p.high = high;
-                    p
-                };
-                Self {
-                    top: first_row as usize * 16,
-                    size: band,
-                    first: first_row * size.width.get().div_ceil(16),
-                    current: picture(),
-                    neighbours,
-                    past: None,
-                    scratch: Default::default(),
-                    sibling: None,
-                    display: Display::Anchor,
-                    intermediate: None,
-                    middle: None,
-                    reference: picture(),
-                    rbsp: Vec::with_capacity(size.width.get() as usize),
-                }
-            })
-            .collect()
+        (0..n).map(move |i| {
+            let height = |i: u32| (16 * (row(i + 1) - row(i))) as usize;
+            let first_row = row(i);
+            let bottom = (16 * row(i + 1)).min(size.height.get());
+            let band = Video {
+                width: size.width,
+                height: (bottom - 16 * first_row)
+                    .try_into()
+                    .expect("nonempty slice"),
+            };
+            let neighbours = [
+                if i > 0 { height(i - 1) } else { 0 },
+                if i + 1 < n { height(i + 1) } else { 0 },
+            ];
+            let picture = || {
+                let mut p = Picture::band(band, dsp, neighbours);
+                p.independent = n > 1;
+                p.high = high;
+                p
+            };
+            Self {
+                top: first_row as usize * 16,
+                size: band,
+                first: first_row * size.width.get().div_ceil(16),
+                current: picture(),
+                neighbours,
+                past: None,
+                scratch: Default::default(),
+                sibling: None,
+                display: Display::Anchor,
+                intermediate: None,
+                middle: None,
+                reference: picture(),
+                rbsp: Vec::with_capacity(size.width.get() as usize),
+            }
+        })
     }
 
     // Only run on committed immediate CAVLC P pictures. Estimate work
@@ -162,23 +165,29 @@ impl Band {
         if new_peak * 100 >= peak * (100 - u64::from(policy.minimum_gain)) {
             return;
         }
-        let mut next = Self::allocate(size, n as u32, false, |i| cuts[i as usize] as u32);
-        for dst in &mut next {
-            for src in bands.iter() {
-                let top = src.top.max(dst.top);
-                let bottom = src.end_row().min(dst.end_row());
-                if top < bottom {
-                    dst.reference.copy_anchor_rows(
-                        &src.reference,
-                        top - dst.top,
-                        top - src.top,
-                        bottom - top,
-                    );
+        // Drop the scratch pictures before allocating replacements. The
+        // old and new slices both cover the same padded rows in order, so
+        // release each source as soon as its last row has been copied.
+        let mut sources: std::collections::VecDeque<_> = bands
+            .drain(..)
+            .map(|b| (b.top, b.end_row(), b.reference))
+            .collect();
+        for mut dst in Self::allocate(size, n as u32, false, |i| cuts[i as usize] as u32) {
+            let mut top = dst.top;
+            while top < dst.end_row() {
+                let (start, end, reference) = sources.front().expect("complete reference");
+                let bottom = (*end).min(dst.end_row());
+                dst.reference
+                    .copy_anchor_rows(reference, top - dst.top, top - start, bottom - top);
+                if bottom == *end {
+                    sources.pop_front();
                 }
+                top = bottom;
             }
+            bands.push(dst);
         }
-        Self::link_anchors(&mut next);
-        *bands = next;
+        debug_assert!(sources.is_empty());
+        Self::link_anchors(bands);
     }
 
     fn end_row(&self) -> usize {
