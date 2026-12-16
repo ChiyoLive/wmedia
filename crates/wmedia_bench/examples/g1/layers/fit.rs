@@ -15,6 +15,14 @@ fn shift((dx, dy): Velocity, stride: usize) -> i32 {
     dy * stride as i32 + dx
 }
 
+// Three translated samples cancel the two unwanted contributions without
+// estimating textures. Every lookup lies inside the fixed four-pixel margin.
+pub fn cancel(previous: &[u8], older: &[u8], v: [Velocity; 2], i: usize) -> f64 {
+    let [a, b] = v.map(|m| shift(m, SIZE));
+    let read = |plane: &[u8], d: i32| f64::from(plane[(i as i32 - d) as usize]);
+    (read(previous, a) + read(previous, b) - read(older, a + b)).clamp(0., 255.)
+}
+
 // For independent translated fields the adjacent-frame covariance at a
 // displacement contains the power of the corresponding component. Use a
 // common interior and center both observations. Never bridge a withheld gap.

@@ -65,11 +65,16 @@ fn metrics(fit: &Fit, frames: &[Vec<u8>]) -> String {
     let prev: f64 = interior()
         .map(|i| (f64::from(target[i]) - f64::from(frames[t - 1][i])).powi(2))
         .sum();
+    let cancel: f64 = interior()
+        .map(|i| {
+            (fit::cancel(&frames[t - 1], &frames[t - 2], fit.v, i) - f64::from(target[i])).powi(2)
+        })
+        .sum();
     let [one, two] = fit.inner;
     let [(ax, ay), (bx, by)] = fit.v;
     let err = |p: &Prediction| p.sse(target);
     format!(
-        "{ax},{ay},{bx},{by},{one:.6},{two:.6},{},{prev:.0},{:.6},{:.6},{:.6},{:.6}",
+        "{ax},{ay},{bx},{by},{one:.6},{two:.6},{},{prev:.0},{:.6},{:.6},{:.6},{:.6},{cancel:.0}",
         u8::from(fit.split),
         err(&fit.single),
         err(&fit.direct),
@@ -78,7 +83,8 @@ fn metrics(fit: &Fit, frames: &[Vec<u8>]) -> String {
     )
 }
 
-const HEADER: &str = "ax,ay,bx,by,inner_one,inner_two,split,previous,single,direct,joint,selected";
+const HEADER: &str =
+    "ax,ay,bx,by,inner_one,inner_two,split,previous,single,direct,joint,selected,cancel";
 
 pub fn development(frames: &[Vec<u8>]) {
     let fit = fit::estimate(&observations(frames), (frames.len() / 2) as i32);
@@ -146,6 +152,17 @@ pub fn synthetic(dump: bool, first_seed: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn three_samples_cancel_the_cross_terms_up_to_integer_rounding() {
+        for case in fixtures::cases().filter(|c| matches!(c.kind, Kind::Main)) {
+            let f = case.render(8, 1);
+            for i in interior() {
+                let prediction = fit::cancel(&f[3], &f[2], case.motion, i);
+                assert!((prediction - f64::from(f[4][i])).abs() <= 1.);
+            }
+        }
+    }
+
     #[test]
     fn missing_frame_cannot_affect_search_or_selection() {
         let mut frames = fixtures::cases().next().unwrap().render(8, 1);
