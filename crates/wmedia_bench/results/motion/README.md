@@ -75,3 +75,26 @@ export WMEDIA_BENCH_SEARCH=4,8,90
 | screen1080 | −34.412 | −34.042 | −33.222 |
 
 The combined candidate passes the three quality limits on five inputs. Camera1080 still misses two metrics. At its lowest target of 2 Mbps the candidate spends 2.43 Mbps and reaches 34.33 dB. This burst uses part of the initial one-second credit. Actual measured rates enter the curves. More blocks now reach motion search. Timing confirmation remains outstanding.
+
+## ZeroLatency search and speed
+
+On Apple M1, build the four-worker encoder at `9eec83e` and use the [track protocol](../tracks_protocol.md) with `zero`, `--tools modes` and the following overrides for all six inputs.
+
+```sh
+export WMEDIA_BENCH_CAVLC_I16=2 WMEDIA_BENCH_INTER_PRICES=12,8,19
+export WMEDIA_BENCH_ABR=43,60,6,60 WMEDIA_BENCH_COARSE=24,6
+export WMEDIA_BENCH_SEARCH=4,16,24 WMEDIA_BENCH_P_VECTOR_RATE=10
+```
+
+The [quality sweep](zero_search_quality.csv) reuses the pinned OpenH264 control. All [timed streams](zero_search_timing.csv) matched the verified hashes across AB, BA, AB repeats. Regenerate the [point report](zero_search_summary.csv) with `tools/report.py` using those two CSVs in that order.
+
+| Input | PSNR % | SSIM % | VMAF % | Slowest median fps | Lowest relative speed % |
+|---|---:|---:|---:|---:|---:|
+| camera720 | +4.271 | +2.560 | +2.066 | 123.713 | 38.317 |
+| camera1080 | +6.925 | +9.280 | +2.192 | 75.643 | 46.150 |
+| game720 | −35.030 | −39.311 | −31.487 | 89.692 | 18.606 |
+| game1080 | −7.972 | −11.800 | −6.661 | 66.627 | 23.342 |
+| screen720 | −30.322 | −30.903 | −28.121 | 552.414 | 52.329 |
+| screen1080 | −34.214 | −34.085 | −33.107 | 262.307 | 62.385 |
+
+Each column reports its own minimum for speed. All 18 quality comparisons and all 24 absolute throughput checks pass. All 24 relative throughput checks fail the 95% threshold. On game720 at 8 Mbps the candidate uses 0.911 CPU seconds per second of video versus 0.279 for OpenH264. Its median throughput is also unusually low for that CPU cost. Track CPU work and wall time independently in follow-up experiments.
