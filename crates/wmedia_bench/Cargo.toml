@@ -27,3 +27,7 @@ rayon-core = { version = "1.13", optional = true }
 [[example]]
 name = "shared"
 required-features = ["rayon"]
+
+[[example]]
+name = "g1"
+test = true
