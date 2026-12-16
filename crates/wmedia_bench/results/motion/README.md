@@ -170,3 +170,9 @@ Retired instructions in billions from `/usr/bin/time -l` at 1080p, 8 Mbps and 12
 | screen | 5.073 | 4.892 | 4.884 | 4.961 | 2.56% |
 
 The [three timing pairs per point](diamond_timing.csv) at `05a0f2c` reproduced the [projected quality hashes](projected.csv). The [point report](diamond_summary.csv) shows 24/24 medians above 60 fps, with a minimum of 76.464 fps. The same eight screen points meet the relative speed gate. All 16 camera and game points remain below 95%. Across the four 1080p points mean CPU time per second of video went from 2.007 to 1.884 seconds on camera and from 1.365 to 1.288 seconds on game. The two sessions used separate external reference runs.
+
+## Shared interpolation rows
+
+The NEON full-width SAD and motion compensation paths now share a rolling six-row filter for mixed subpixel phases. They preserve the unrounded horizontal values for the vertical pass. On the same three 1080p inputs and in the same order as the diamond experiment, mean retired instructions in billions changed from 46.78 to 43.91 on camera, 32.87 to 31.24 on game and 4.95 to 4.88 on screen. These comparisons use `1c4fca7` as the control.
+
+The updated kernel reproduced the candidate stream hashes on the [24 ZeroLatency points](projected.csv), [16 Recording points](../development/anchor_path.csv) and [28 Live points](../development/live_path.csv). All three comparisons use the settings documented with the corresponding quality runs.

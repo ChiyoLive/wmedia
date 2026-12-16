@@ -113,3 +113,13 @@ All 16 candidate streams in the [paired sweep](anchor_path.csv) matched independ
 | pac-man-256 | +28.561 → +22.684 | +71.751 → +60.086 | +25.919 → +20.404 |
 
 The four Pac-Man streams match a separate run with the pan limit disabled. Freedoom retains most of the gain over the original baseline but loses ground against the per-step limit. Neither policy passes these quality checks.
+
+## Live with temporal seeds and anchor paths
+
+Build `1c4fca7`. Use the same Live settings as the [combined VBV experiment](../motion/README.md#live-packet-budgets) and add the following overrides.
+
+```sh
+export WMEDIA_BENCH_TEMPORAL_SEED=1 WMEDIA_BENCH_B_PAN=6,24 WMEDIA_BENCH_MOTION_FLOOR=0
+```
+
+The [quality sweep](live_path.csv) completed 28 points with independent pixel verification, including the three VBV failures on the original baseline. EXVS is close to the quality limit with +3.657% PSNR, +11.245% SSIM and +1.083% VMAF BD-rate. Zero AD still has a +55.401% SSIM gap. Ananta regresses from +103.263% to +109.654% on SSIM. No input in this seven-source diagnostic passes all three quality checks.
