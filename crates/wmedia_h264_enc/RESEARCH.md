@@ -4,7 +4,7 @@ English | [简体中文](RESEARCH.zh.md) · [Design targets](../../DESIGN.md#41-
 
 **Research question.** If we spend extra bits on a reference block, how many dependent pictures can reach the same quality at a lower total cost? Can we estimate this marginal value within a bounded window and use it to choose references, partitions, motion candidates and quantization?
 
-**Progress.** GTE-1 / R1 is complete. The hull feature failed screening. Next is the R2 reconstruction baseline. R1–R7 remain within the existing P2 milestones. Update the index below after each experiment and keep raw data in the [benchmark results directory](../wmedia_bench/results/).
+**Progress.** R1 and R2 are complete. Neither the hull nor the fixed-motion reconstruction predictor passed screening. R3 will measure the incremental value of a second reference. R1–R7 remain within the existing P2 milestones. Update the index below after each experiment and keep raw data in the [benchmark results directory](../wmedia_bench/results/).
 
 ## GTE architecture hypothesis
 
@@ -111,4 +111,5 @@ Archive commands, commit, machine and build settings, input hashes, parameter ch
 |---|---|---|
 | GTE-0 | Picture QP pilot complete | [Synthetic windows](../wmedia_bench/results/gte/README.md) beat the best uniform QP in three of six conditions. Geometry remains untested. Keep the uniform control |
 | GTE-1 / R1 | Complete, hull feature failed | [Clip scores](../wmedia_bench/results/gte/live/scores.csv) and [misrankings](../wmedia_bench/results/gte/live/README.md). Stop before joint interventions |
-| R2 | Pending | Reuse these samples and controls to test whether reconstruction error separates gains, unchanged outcomes and losses |
+| GTE-2 / R2 | Complete, 1 of 4 works passed | [Scores and failures](../wmedia_bench/results/gte/tpl/README.md). T trailed local error alone on average. Keep the simple controls and stop before joint interventions |
+| R3 | Pending | Measure past, future and joint prediction costs on matched blocks. Track cases without a preview path separately. In R2, 46 of 163 such probes changed dependent cost |
