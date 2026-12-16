@@ -139,6 +139,8 @@ flowchart TD
 
 [运动预测和码率分配实验](crates/wmedia_bench/results/motion/README.md)中，ZeroLatency 有一组配置通过了六条固定素材的三项质量检查，也通过了两条屏幕素材的全部吞吐检查。相机和游戏的吞吐仍未达标。实验设置需显式启用。
 
+[固定素材的缓冲编码对照](crates/wmedia_bench/results/buffered/README.md)中，Live 通过了 24 个速度点中的 18 个，六条画质曲线中有三条通过。仅两条屏幕素材同时通过全部速度和画质检查。Recording 通过了 21 个速度点，六条曲线的 SSIM 码率差都超出上限。
+
 测量要求：
 
 - 固定测试序列集（包含游戏画面、摄像头人像、屏幕/文字内容，覆盖直播主要场景）。
