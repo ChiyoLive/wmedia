@@ -1,8 +1,10 @@
 //! Offline source-only GTE experiments. No encoder or corpus access.
+mod analysis;
 mod bits;
 mod scenes;
+mod score;
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 
 const SIZE: usize = 96;
 const PIXELS: usize = SIZE * SIZE;
@@ -10,6 +12,35 @@ const PIXELS: usize = SIZE * SIZE;
 fn main() -> io::Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("bits") => bits::report(),
+        Some("synthetic") => score::synthetic(),
+        Some("tracks") => {
+            let mut bytes = Vec::new();
+            io::stdin()
+                .take((16 * PIXELS + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() != 16 * PIXELS {
+                return Err(io::Error::other("expected 16 luma planes of 96x96"));
+            }
+            let frames: Vec<_> = bytes
+                .as_chunks::<PIXELS>()
+                .0
+                .iter()
+                .map(|plane| plane.to_vec())
+                .collect();
+            let mut out = io::stdout().lock();
+            for tracks in analysis::discover(&frames) {
+                for (method, track) in analysis::METHODS.iter().zip(tracks) {
+                    write!(out, "{method}")?;
+                    for pos in track {
+                        write!(out, ",")?;
+                        if let Some(i) = pos {
+                            write!(out, "{i}")?;
+                        }
+                    }
+                    writeln!(out)?;
+                }
+            }
+        }
         Some("sources") => {
             let mut out = io::stdout().lock();
             for sample in scenes::samples() {
@@ -19,7 +50,11 @@ fn main() -> io::Result<()> {
                 }
             }
         }
-        _ => return Err(io::Error::other("expected bits or sources")),
+        _ => {
+            return Err(io::Error::other(
+                "expected bits, synthetic, tracks or sources",
+            ));
+        }
     }
     Ok(())
 }
