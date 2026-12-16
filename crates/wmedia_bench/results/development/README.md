@@ -52,3 +52,26 @@ All eight candidate streams in the [paired sweep](repeat.csv) matched independen
 | Pac-Man 256 | +28.102 → +22.369 | +69.837 → +59.767 | +24.610 → +19.702 |
 
 Both curves still miss all three limits. These quality measurements do not establish throughput.
+
+## Recording schedule with a lower motion floor
+
+Use `dde0e75` with `aq-tree-b-rdo-angles` and one configuration across six 120-frame development clips. Allow a B picture when the mean preview change on each side reaches one luma unit. Limit reordering on long translations, seed motion from temporal analysis and enable B partitions. Keep the default B picture QP offsets. The repeat policy above remains active.
+
+```sh
+export WMEDIA_BENCH_DISPOSABLE_REPEAT=4,9 WMEDIA_BENCH_MOTION_FLOOR=0
+export WMEDIA_BENCH_TEMPORAL_SEED=1 WMEDIA_BENCH_B_PARTITION=8
+export WMEDIA_BENCH_OVERLAP=1 WMEDIA_BENCH_B_PAN=6
+```
+
+All 24 candidates in the [four-point sweep](reorder.csv) matched independent FFmpeg decoding. The x264 medium rows are identical to the frozen quality control. The table compares BD-rate percentages against x264 before and after the combined change. It cannot isolate the contribution of any single setting.
+
+| Input | PSNR % | SSIM % | VMAF % |
+|---|---:|---:|---:|
+| ananta | +70.244 → +37.934 | +113.412 → +65.685 | +58.716 → +30.266 |
+| cdef-dance | +35.628 → +31.172 | +59.319 → +47.934 | +44.996 → +38.895 |
+| exvs | +56.429 → +44.103 | +79.621 → +64.624 | +48.791 → +38.516 |
+| freedoom | +85.622 → +47.688 | +107.588 → +61.420 | +62.770 → +35.537 |
+| ikiru | +42.657 → +38.350 | +80.080 → +71.435 | +35.637 → +32.133 |
+| pac-man-256 | +28.102 → +28.561 | +69.837 → +71.751 | +24.610 → +25.919 |
+
+All three metrics improved on five inputs. Pac-Man 256 regressed on all three, even against the unmodified baseline. None of these six curves meets the quality gate. The combined settings remain experimental.
