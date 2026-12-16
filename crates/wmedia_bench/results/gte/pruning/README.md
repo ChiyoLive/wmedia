@@ -1,5 +1,7 @@
 # GTE-5 exact pruning of four-way integer motion search
 
+> **Archived experiment.** Run these commands against `da554b1` with its research tools. See the [archive notes](../README.md).
+
 **Keep the original NEON kernel.** All three trials preserved the stream
 and reconstruction on the four development works. None met the
 [predefined criteria](../../../../wmedia_h264_enc/RESEARCH.md#gte-5-exact-diamond-pruning)

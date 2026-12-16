@@ -27,7 +27,7 @@ G1 先从原始画面提出信息共享关系，再检查 H.264 能否经济地�
 
 淘汰未获益的在线路径及其专用开关，保留负面结果、复现方法、必要的正确性测试和可复用的回放工具。仅供单次实验使用的代码留在研究分支或归档补丁中。清理前确认旧实验可从指定提交或补丁复现。
 
-R5 的 [NEON 剪枝](../wmedia_bench/results/gte/pruning/trial.patch)、R6 的[方向复选](../wmedia_bench/results/gte/joint/trial.patch)和 R6.1 的[动态排帧](../wmedia_bench/results/gte/topology/trial.patch)已归档。现有 [GTE 回放入口](src/lib.rs)由 `#[cfg(test)]` 隔离。可选的 `VbvSkip::after_overflow` 有独立的恢复测试，默认关闭。
+R5 的 [NEON 剪枝](../wmedia_bench/results/gte/pruning/trial.patch)、R6 的[方向复选](../wmedia_bench/results/gte/joint/trial.patch)和 R6.1 的[动态排帧](../wmedia_bench/results/gte/topology/trial.patch)已归档。GTE 专用的 Rust 回放、编码器探针、Python 驱动及其测试由 `research/gte-h264` 维护。复现 R0–R6.1 时使用共同提交 `da554b1` 的代码和工具。可选的 `VbvSkip::after_overflow` 有独立的恢复测试，默认关闭。
 
 ## GTE 架构假设
 

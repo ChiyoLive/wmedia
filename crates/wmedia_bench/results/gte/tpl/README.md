@@ -1,5 +1,7 @@
 # GTE-2 reconstruction error in Live
 
+> **Archived experiment.** Run these commands against `da554b1` with its research tools. See the [archive notes](../README.md).
+
 **Stop this predictor at the ranking stage.** The [rule fixed in
 013a5b8](../../../../wmedia_h264_enc/RESEARCH.md#gte-2-reconstruction-error-in-live)
 required a positive score above all four controls on three works and on
@@ -61,7 +63,7 @@ inputs, schedules, probe manifests, streams and reconstructions. FFmpeg
 7.1.1 independently decoded the controls to the same display-order I420
 hashes. Reuse the prior 512 verified trials. Validation and test stay sealed.
 
-The [test implementation](../../../../wmedia_h264_enc/src/gte/tpl.rs) uses
+The test implementation (`crates/wmedia_h264_enc/src/gte/tpl.rs`) uses
 the paired-reference idea from [Han et al.](https://arxiv.org/abs/2108.11586).
 D adds the anchor's local luma SSE to B. T adds two signed differences.
 Trace each admitted future source block along the same positive-weight
@@ -80,7 +82,7 @@ paths enter the features, even where the measured outcome includes a
 reordered B picture. No trial results or future reconstructions enter
 the [feature table](features.csv).
 
-Fit B, D and T separately with the same [ridge estimator](../../../tools/gte_report.py)
+Fit B, D and T separately with the same ridge estimator (`crates/wmedia_bench/tools/gte_report.py`)
 on three works, then score the excluded fourth. Keep the original penalty,
 training-only normalization and raster tie break. See [models](models.csv).
 The best four labels in hindsight average 60909.16, a diagnostic ceiling

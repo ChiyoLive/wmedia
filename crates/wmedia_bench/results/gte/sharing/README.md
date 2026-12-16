@@ -1,5 +1,7 @@
 # GTE-3 reference availability on matched B blocks
 
+> **Archived experiment.** Run these commands against `da554b1` with its research tools. See the [archive notes](../README.md).
+
 **Keep the simple SAD improvement as the comparison for later experiments.**
 Access to the future helped on average in every work. Adding residual
 correlation to the fitted SAD model failed the [screen](decision.csv)
@@ -87,7 +89,7 @@ re-encoding and I/O. No product throughput or memory claim follows.
 The original [Live sample](../live/manifest.csv) contains B pictures in
 only one work. To make the same comparison on all four works, use the
 [protocol fixed at 0e3547](../../../../wmedia_h264_enc/RESEARCH.md#gte-3-reference-availability-in-live)
-and [test harness](../../../../wmedia_h264_enc/src/gte/sharing.rs) at
+and test harness (`crates/wmedia_h264_enc/src/gte/sharing.rs`) at
 `f5073d6`. Keep the 32 anchor times and 16 spatial coordinates per time.
 The new labels concern B blocks at the same coordinates one frame later.
 Motion can move content between these coordinates.
@@ -124,7 +126,7 @@ claim about running a single-reference encoder end to end.
 
 ## Ranking and reproduction
 
-The [scoring script](../../../tools/sharing.py) excludes each work in
+The scoring script (`crates/wmedia_bench/tools/sharing.py`) excludes each work in
 turn, training on the other 384 probes. Use training-only standardization,
 ridge penalty 0.01 and a free intercept. [Fitted models](models.csv)
 predict the gain from allowing future prediction. Larger scores rank first,

@@ -229,8 +229,6 @@ pub(super) struct Field {
     links: Vec<Link>,
     costs: [u32; 4],
     offsets: Vec<i8>,
-    #[cfg(test)]
-    benefit: Vec<u32>,
 }
 
 impl Field {
@@ -277,8 +275,6 @@ impl Admission {
         self.current.load(frame);
         let mut field = std::mem::take(&mut self.spare);
         field.offsets.clear();
-        #[cfg(test)]
-        field.benefit.clear();
         let links = &mut field.links;
         links.clear();
         if !boundary {
@@ -369,10 +365,7 @@ impl Tree {
             // Plan the front quarter together. As new inputs arrive the
             // next batch will use a fresh window. Never cross a boundary.
             if i - start <= count.div_ceil(4) {
-                let field = &mut queue[i - 1].analysis;
-                #[cfg(test)]
-                field.benefit.clear();
-                let Field { links, offsets, .. } = field;
+                let Field { links, offsets, .. } = &mut queue[i - 1].analysis;
                 let independent = (idr && i == start + 1) || links.is_empty();
                 offsets.resize(n, 0);
                 for (j, (qp, &importance)) in offsets.iter_mut().zip(&self.incoming).enumerate() {
@@ -383,8 +376,6 @@ impl Tree {
                         u32::from(links[j].weight)
                     };
                     let benefit = (importance * (256 - inherited)) >> 8;
-                    #[cfg(test)]
-                    field.benefit.push(benefit);
                     // One fully dependent block counts as 256. Keep the
                     // absolute scale so a reference can earn a lower mean
                     // QP than a disposable picture.
@@ -528,23 +519,6 @@ fn credit(
             share(earlier, a).propagate(j, cols, descendants, dst);
         }
         share(later, b).propagate(j, cols, descendants, to_future);
-    }
-}
-
-#[cfg(test)]
-impl super::Lookahead {
-    // Immediately after emit, the released field belongs to the returned
-    // picture, including a B or its future anchor.
-    pub(crate) fn take_preview(&mut self) -> crate::gte::Preview {
-        let field = &mut self.tree.as_mut().unwrap().input.spare;
-        crate::gte::Preview {
-            benefit: std::mem::take(&mut field.benefit),
-            motion: field
-                .links
-                .iter()
-                .map(|l| (l.weight != 0).then_some([l.dx, l.dy]))
-                .collect(),
-        }
     }
 }
 

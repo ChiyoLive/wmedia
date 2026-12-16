@@ -27,7 +27,7 @@ G1 proposes sharing relationships from source pictures before asking how efficie
 
 Remove unsuccessful runtime paths and their dedicated switches. Keep negative results, reproduction steps, correctness tests and reusable replay tools. Keep code specific to a single experiment on the research branch or in an archived patch. Before removing it, verify that the recorded revision or patch can reproduce the experiment.
 
-R5 [NEON pruning](../wmedia_bench/results/gte/pruning/trial.patch), R6 [direction trials](../wmedia_bench/results/gte/joint/trial.patch) and R6.1 [dynamic scheduling](../wmedia_bench/results/gte/topology/trial.patch) are already archived. The [GTE replay entry point](src/lib.rs) is gated by `#[cfg(test)]`. The optional `VbvSkip::after_overflow` has a separate recovery test and defaults to off.
+R5 [NEON pruning](../wmedia_bench/results/gte/pruning/trial.patch), R6 [direction trials](../wmedia_bench/results/gte/joint/trial.patch) and R6.1 [dynamic scheduling](../wmedia_bench/results/gte/topology/trial.patch) are already archived. The Rust replay harness, encoder probes, Python drivers and their tests are maintained on `research/gte-h264`. Use the code and tools at the shared revision `da554b1` to reproduce R0–R6.1. The optional `VbvSkip::after_overflow` has a separate recovery test and defaults to off.
 
 ## GTE architecture hypothesis
 

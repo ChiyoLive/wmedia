@@ -1,5 +1,7 @@
 # GTE-6.1 Live scheduling and VBV recovery
 
+> **Archived experiment.** Run these commands against `da554b1` with its research tools. See the [archive notes](../README.md).
+
 Keep the default grouping policy. Offer low-credit P_Skip recovery as an
 explicit option. These are separate experiments on the four locked GTE
 development works, using Apple M1, 1080p at source cadence and the

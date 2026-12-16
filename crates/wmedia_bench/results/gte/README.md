@@ -1,5 +1,7 @@
 # GTE-0 window QP experiment
 
+> **Engineering archive.** Replay code, Python drivers and their tests live on `research/gte-h264`. For the original commands and patches in this directory use the shared revision `da554b1` in a separate checkout. Paths to research sources are relative to that revision. The engineering branch retains the measurements, negative results and trial patches.
+
 The [GTE-1 Live experiment](live/README.md) tests whether geometric features improve reference block selection.
 The [GTE-2 reconstruction experiment](tpl/README.md) measures error propagation.
 [GTE-3](sharing/README.md) measures the incremental value of a second reference at matched B blocks.
@@ -9,7 +11,7 @@ The [GTE-2 reconstruction experiment](tpl/README.md) measures error propagation.
 [GTE-6.1](topology/README.md) tests PP versus BP scheduling and independent low-credit recovery.
 
 Does varying QP across pictures help once we have already selected the best
-uniform QP for the same window? This [test-only experiment](../../../wmedia_h264_enc/src/gte.rs)
+uniform QP for the same window? This test-only experiment (`crates/wmedia_h264_enc/src/gte.rs`)
 at `3f826eb` isolates that question before introducing geometric features.
 It uses the encoder from `e5f7d1b` on Apple M1 with Rust 1.98.1 and FFmpeg 7.1.1.
 

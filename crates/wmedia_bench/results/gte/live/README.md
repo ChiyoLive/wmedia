@@ -1,5 +1,7 @@
 # GTE-1 reference block ranking in Live
 
+> **Archived experiment.** Run these commands against `da554b1` with its research tools. See the [archive notes](../README.md).
+
 The [protocol](../../../../wmedia_h264_enc/RESEARCH.md#gte-1-first-experiment)
 asks whether adding one geometric feature helps choose four of 16 candidate
 blocks in a reference picture. Commit `0164e30` fixes the [sample list](manifest.csv),
@@ -85,7 +87,7 @@ to a full-picture online implementation.
 Run the normal Live configuration on Apple M1 at 1920×1080, 8 Mbps ABR,
 one second of VBV credit, 10 future pictures, GOP limit 60, four workers,
 four slices and `aq-tree-b-rdo-angles`. Preserve the [locked](../../../datasets/wmedia-bench.lock.csv)
-frame counts and rates. Use the [test-only replay](../../../../wmedia_h264_enc/src/gte/live.rs)
+frame counts and rates. Use the test-only replay (`crates/wmedia_h264_enc/src/gte/live.rs`)
 to record the accepted decisions after rate control. Compare the complete
 stream and display-order reconstruction hashes with an uninstrumented bench
 run. Recheck both hashes and the sample list during collection.
@@ -116,7 +118,7 @@ run. Recheck both hashes and the sample list during collection.
 
 ## From observations to scores
 
-The [preview code](../../../../wmedia_h264_enc/src/gte/geometry.rs) uses fields
+The preview code (`crates/wmedia_h264_enc/src/gte/geometry.rs`) uses fields
 admitted when choosing the anchor. Follow positive-weight links backwards,
 rounding only at grid lookups. Attribute a future block to one endpoint.
 Count the endpoints reaching each candidate and take the furthest temporal

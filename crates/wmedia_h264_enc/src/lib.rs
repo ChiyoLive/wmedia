@@ -4,8 +4,6 @@
 mod dpb;
 pub use dpb::PReferences;
 use dpb::{PictureId, References};
-#[cfg(test)]
-mod gte;
 mod lookahead;
 pub use lookahead::EncodingMode;
 mod picture;
@@ -76,8 +74,6 @@ pub struct H264Encoder {
     position: u32,
     next_reference: u8,
     force: bool,
-    #[cfg(test)]
-    replay: gte::Replay,
     last_qp: Option<u8>,
     id: u16,
     lookahead: Option<Box<lookahead::Lookahead>>,
@@ -254,8 +250,6 @@ impl H264Encoder {
             position: 0,
             next_reference: 1,
             force: false,
-            #[cfg(test)]
-            replay: Default::default(),
             last_qp: None,
             id: 0,
             lookahead: None,
@@ -465,12 +459,6 @@ impl H264Encoder {
         loop {
             let split = self.bands.len() > 1;
             let job = slices::Job {
-                #[cfg(test)]
-                targets: &self.replay.targets,
-                #[cfg(test)]
-                probe: self.replay.probe.as_ref().map(|p| (0, p)),
-                #[cfg(test)]
-                seeds: self.replay.seeds.as_ref(),
                 following_b,
                 frame: &frame,
                 temporal,
@@ -582,9 +570,6 @@ impl H264Encoder {
             self.next_reference = (self.next_reference + 1) % 16;
         } else if let References::Bidirectional([_, remaining]) = references {
             let keep = branch == Branch::Left || remaining > 1 || dual;
-            // Re-evaluate a disposable B picture against the same anchors.
-            #[cfg(test)]
-            let keep = keep || self.replay.probe.is_some();
             for band in &mut self.bands {
                 band.present_b(keep)
             }
@@ -614,10 +599,6 @@ impl H264Encoder {
             };
         }
         self.prepared_b = next;
-        #[cfg(test)]
-        {
-            self.replay.decision = Some((kind, display, stationary, start));
-        }
         self.last_qp = Some(qp);
         if idr {
             self.id = self.id.wrapping_add(1);

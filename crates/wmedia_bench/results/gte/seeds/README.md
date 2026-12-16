@@ -1,5 +1,7 @@
 # GTE-4 motion seed comparison
 
+> **Archived experiment.** Run these commands against `da554b1` with its research tools. See the [archive notes](../README.md).
+
 **Keep the existing temporal option for further study. Stop this local
 rank-one proposal.** L cleared all simpler policies on zero of four
 works. Advancing required at least three wins and a win on the equal-work
@@ -78,7 +80,7 @@ timing medians. Wall fps includes process overhead.
 
 The [protocol](../../../../wmedia_h264_enc/RESEARCH.md#gte-4-motion-seeds-in-live)
 was committed at `f56a0a2` before measuring the new candidates. The
-[panel builder](../../../../wmedia_h264_enc/src/gte/seeds.rs) reuses
+panel builder (`crates/wmedia_h264_enc/src/gte/seeds.rs`) reuses
 the 32 P anchors and 512 coordinates from [GTE-1](../live/manifest.csv).
 From each anchor's remaining complete 16×16 blocks take the midpoints of
 128 equal raster bins before inspecting search results. The 4608 positions
@@ -93,7 +95,7 @@ prefix from IDR to the P decision in decode order. Verify every packet
 and reconstructed byte. At Shaka Driving PTS 340 the previous anchor is
 338. Trace through both preview fields, including the one for 339.
 
-The test-only [integer search](../../../../wmedia_h264_enc/src/picture/motion/seeds.rs)
+The test-only integer search (`crates/wmedia_h264_enc/src/picture/motion/seeds.rs`)
 observes the state after early skip and before the normal P search.
 Keep the reconstructed reference with its coded padding and slice
 margins, causal motion predictors, strip hints and post-AQ QP. Minimize

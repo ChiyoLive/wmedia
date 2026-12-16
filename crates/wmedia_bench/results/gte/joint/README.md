@@ -1,5 +1,7 @@
 # GTE-6 joint Live decisions
 
+> **Archived experiment.** Run these commands against `da554b1` with its research tools. See the [archive notes](../README.md).
+
 See the [matched replays](replay.md) for the R3 cases, the two-picture
 bound and the separate preview experiment. The [research plan](../../../../wmedia_h264_enc/RESEARCH.md#gte-6-joint-decisions-across-pictures)
 was fixed at `a217e70`. The preview extension at `60cd3ac` followed
