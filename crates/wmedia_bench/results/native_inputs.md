@@ -14,21 +14,15 @@ Keep the [six regression inputs](mac_protocol.md) and [acceptance protocol](trac
 
 [Microsoft VCD2](https://github.com/microsoft/VCD) is a source of camera-native portrait recordings. Check the cadence of each candidate individually. The [Screen Content Video Dataset](https://huggingface.co/datasets/nickossaf/Screen-Content-Video) describes 30 fps captures. Keep lower-rate material in separate diagnostic runs. Never convert it to 60 fps by repetition or interpolation.
 
-## Optional private captures
+## Selecting public recordings
 
-Prioritize one 30-second program output from ChiyoCast or an equivalent compositor. Include a game, face camera, text overlay and a scene switch. Keep the original video without uploading it to a streaming service. Use mock notifications and text. Omit audio and sensitive information. Keep private sources outside Git.
+Use [publicly retrievable inputs](../datasets/README.md) for new measurements. Choose independent 10–30 second sections of native live program output, including a game, face camera, text overlay and scene switch. For desktop video include small text, scrolling and window movement. For camera footage look for both quiet and detailed moving scenes. Historical measurements on personal captures remain supplemental and are excluded from the public corpus.
 
-| Additional recording | Suggested 20–30 second sequence |
-|---|---|
-| Camera only | Hold still, speak, turn, raise a hand across the face, then settle. Keep hair and fabric visible. Repeat in low light if available. |
-| Desktop | Show small code and mixed-language text, then scroll slowly and quickly, drag a window and stop. |
-| Game only | Hold the view, pan through fine detail, turn rapidly, trigger effects and return to a static HUD. |
-
-Prefer native progressive 1920×1080 at 60 fps in SDR, with no scaling or frame generation. A genuine 1280×720 capture is useful but optional. Preserve the original timing of 60000/1001 or 30 fps sources and report them separately. Prefer raw or lossless capture when practical. Label lossy inputs and keep them in a separate end-to-end comparison. Do not re-encode before ingestion.
+Prefer progressive 1920×1080 at 60 fps in SDR. Preserve native rates such as 60000/1001 or 30 fps. Label compressed platform renditions and spatial transforms separately.
 
 ## Admission checks
 
-1. Record capture device or URL, source resolution and time base, color metadata, pixel format, recorder settings, and any dropped frames. Inspect presentation timestamps and frame differences in moving regions. Repeated static UI frames alone do not indicate a capture fault.
+1. Record the provider and source ID, resolution, time base, color metadata, pixel format and known frame drops. Inspect presentation timestamps and frame differences in moving regions. Repeated static UI frames alone do not indicate a capture fault.
 2. Record the source digest, exact frame boundaries, conversion command and SHA-256 of the resulting 8-bit I420 bytes. Label scaled variants separately. Preserve source files.
 3. The current driver expects 120 consecutive frames at 60 Hz. For screening, preselect windows containing steady and changing content and report each independently. A series of cold starts cannot measure continuous VBV behavior. Reserve the full take for a continuous run with startup and drain counted once.
 
