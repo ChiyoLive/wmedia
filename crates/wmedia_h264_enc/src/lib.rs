@@ -76,6 +76,8 @@ pub struct H264Encoder {
     position: u32,
     next_reference: u8,
     force: bool,
+    #[cfg(test)]
+    replay: gte::Replay,
     last_qp: Option<u8>,
     id: u16,
     lookahead: Option<Box<lookahead::Lookahead>>,
@@ -252,6 +254,8 @@ impl H264Encoder {
             position: 0,
             next_reference: 1,
             force: false,
+            #[cfg(test)]
+            replay: Default::default(),
             last_qp: None,
             id: 0,
             lookahead: None,
@@ -455,6 +459,8 @@ impl H264Encoder {
         loop {
             let split = self.bands.len() > 1;
             let job = slices::Job {
+                #[cfg(test)]
+                targets: &self.replay.targets,
                 following_b,
                 frame: &frame,
                 temporal,
@@ -588,6 +594,10 @@ impl H264Encoder {
             };
         }
         self.prepared_b = next;
+        #[cfg(test)]
+        {
+            self.replay.decision = Some((kind, display, stationary, start));
+        }
         self.last_qp = Some(qp);
         if idr {
             self.id = self.id.wrapping_add(1);

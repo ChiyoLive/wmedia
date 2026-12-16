@@ -1,5 +1,18 @@
-//! GTE-0. Enumerate a tiny, closed window with the real encoder.
+//! GTE diagnostics. Enumerate a tiny closed window or replay Live decisions.
 //! Test-only access lets us vary CQP without adding a production control.
+mod live;
+
+#[derive(Default)]
+pub(crate) struct Replay {
+    pub targets: Vec<u8>,
+    pub decision: Option<(wmedia_h264::Slice, u32, bool, u8)>,
+}
+
+pub(crate) struct Preview {
+    pub benefit: Vec<u32>,
+    pub motion: Vec<Option<[i8; 2]>>,
+}
+
 use super::{CodingTools, Entropy, H264Encoder, RateControl, rate};
 use std::io::Write;
 use std::process::{Command, Stdio};

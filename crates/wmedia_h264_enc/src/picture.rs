@@ -155,6 +155,8 @@ pub(super) struct Picture {
     meta: Vec<Meta>,
     subs: Vec<sub::Fine>,
     offsets: Vec<i8>,
+    #[cfg(test)]
+    pub(super) targets: Vec<u8>,
     motion: Vec<Option<[Mv; 4]>>,
     #[cfg(feature = "residual-stats")]
     pub(super) residual_q8: [u64; 4],
@@ -612,6 +614,8 @@ impl Picture {
             local_hints: vec![None; w.div_ceil(motion::TILE) * h.div_ceil(motion::TILE)],
             motion: vec![None; w.div_ceil(16) * h.div_ceil(16)],
             offsets: Vec::new(),
+            #[cfg(test)]
+            targets: Vec::new(),
             subs: Vec::new(),
             meta: vec![Meta::default(); w.div_ceil(16) * h.div_ceil(16)],
             y: Component::new(w, h, 16, dsp, extra),
@@ -619,6 +623,16 @@ impl Picture {
             luma: Quant::new(0),
             chroma: Quant::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn effective_qps(&self) -> impl Iterator<Item = u8> + '_ {
+        self.meta.iter().map(|m| m.qp)
+    }
+
+    #[cfg(test)]
+    pub(super) fn bit_price(qp: u8) -> u64 {
+        rdo::price_q8(qp)
     }
 
     pub(super) fn append_row_costs(
@@ -735,6 +749,8 @@ impl Picture {
         let [Some(y), Some(u), Some(v)] = [0, 1, 2].map(|i| frame.plane(i)) else {
             return Err(Error::Range);
         };
+        #[cfg(test)]
+        self.targets.clear();
         self.subs.clear();
         self.y.angular = job.angular;
         self.luma = Quant::new(qp);
@@ -773,6 +789,18 @@ impl Picture {
                 }
             } else {
                 qp
+            };
+            // Replay the accepted post-AQ targets, including the previous-QP
+            // hysteresis. A single intervention must not change later targets.
+            #[cfg(test)]
+            let qp = {
+                let target = if job.targets.is_empty() {
+                    qp
+                } else {
+                    job.targets[first + idx]
+                };
+                self.targets.push(target);
+                target
             };
             let neighbours = [
                 (mx > 0).then(|| self.meta[idx - 1]),

@@ -47,6 +47,8 @@ struct Inputs<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct Job<'a> {
+    #[cfg(test)]
+    pub targets: &'a [u8],
     pub following_b: Option<&'a wmedia_core::Frame<Yuv420p>>,
     pub temporal: Option<&'a [i8]>,
     pub path: Option<&'a crate::lookahead::MotionPath<'a>>,
