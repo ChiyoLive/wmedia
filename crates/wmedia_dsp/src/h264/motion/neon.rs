@@ -691,13 +691,31 @@ fn weak_luma(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, strength:
 
 #[target_feature(enable = "neon")]
 fn weak_lines(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, strength: u8) {
-    let (along, step) = if vertical { (stride, 1) } else { (1, stride) };
-    let load = |i: usize| {
-        let a: [u8; 4] = std::array::from_fn(|j| pixels[j * along + i * step]);
-        let v = vcreate_u8(u64::from(u32::from_le_bytes(a)));
-        vreinterpret_s16_u16(vget_low_u16(vmovl_u8(v)))
+    let [p2, p1, p, q, q1, q2] = if vertical {
+        // Four complete rows, including p3 and q3. Transpose pairs of
+        // rows and then pairs of halfwords to gather four lines per tap.
+        let [a, b, c, d] = [0, 1, 2, 3].map(|j| {
+            let bytes = *pixels[j * stride..].first_chunk::<8>().unwrap();
+            vcreate_u8(u64::from_le_bytes(bytes))
+        });
+        let columns = |lo, hi| {
+            let x = vreinterpret_u16_u8(lo);
+            let y = vreinterpret_u16_u8(hi);
+            [vtrn1_u16(x, y), vtrn2_u16(x, y)].map(|pair| {
+                let wide = vreinterpretq_s16_u16(vmovl_u8(vreinterpret_u8_u16(pair)));
+                [vget_low_s16(wide), vget_high_s16(wide)]
+            })
+        };
+        let [[_, q], [p1, q2]] = columns(vtrn1_u8(a, b), vtrn1_u8(c, d));
+        let [[p2, q1], [p, _]] = columns(vtrn2_u8(a, b), vtrn2_u8(c, d));
+        [p2, p1, p, q, q1, q2]
+    } else {
+        [1, 2, 3, 4, 5, 6].map(|i| {
+            let bytes = *pixels[i * stride..].first_chunk::<4>().unwrap();
+            let v = vcreate_u8(u64::from(u32::from_le_bytes(bytes)));
+            vreinterpret_s16_u16(vget_low_u16(vmovl_u8(v)))
+        })
     };
-    let [p2, p1, p, q, q1, q2] = [1, 2, 3, 4, 5, 6].map(load);
     let threshold = |i: usize| vdup_n_s16(super::super::LIMITS[i][usize::from(qp - 16)] as i16);
     let (alpha, beta, tc0) = (
         threshold(0),
@@ -735,11 +753,28 @@ fn weak_lines(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, strength
         vsub_s16(q, delta),
         outer(q2, q1, aq),
     ];
-    for (i, v) in inner.into_iter().enumerate() {
-        let bytes = vqmovun_s16(vcombine_s16(v, v));
-        let lanes = vget_lane_u32::<0>(vreinterpret_u32_u8(bytes)).to_le_bytes();
-        for (j, value) in lanes.into_iter().enumerate() {
-            pixels[j * along + (i + 2) * step] = value;
-        }
+    let [a, b, c, d] = inner;
+    let ab = vqmovun_s16(vcombine_s16(a, b));
+    let cd = vqmovun_s16(vcombine_s16(c, d));
+    let [lo, hi] = if vertical {
+        // Interleave p1/p and q/q1, then write the four central bytes
+        // of each row. Leave all outer taps and stride padding alone.
+        let left = vreinterpret_u16_u8(vzip1_u8(ab, vext_u8::<4>(ab, ab)));
+        let right = vreinterpret_u16_u8(vzip1_u8(cd, vext_u8::<4>(cd, cd)));
+        [vzip1_u16(left, right), vzip2_u16(left, right)].map(|v| vreinterpret_u8_u16(v))
+    } else {
+        [ab, cd]
+    };
+    let [lo, hi] = [lo, hi].map(|v| vreinterpret_u32_u8(v));
+    let words = [
+        vget_lane_u32::<0>(lo),
+        vget_lane_u32::<1>(lo),
+        vget_lane_u32::<0>(hi),
+        vget_lane_u32::<1>(hi),
+    ];
+    let start = if vertical { 2 } else { 2 * stride };
+    for (j, word) in words.into_iter().enumerate() {
+        let at = start + j * stride;
+        pixels[at..at + 4].copy_from_slice(&word.to_le_bytes());
     }
 }

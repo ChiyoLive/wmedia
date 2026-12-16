@@ -19,10 +19,15 @@ impl Picture {
         let q = |idx: usize| self.meta[idx].qp;
         let across = if vertical { 1 } else { cols };
         let block_step = if vertical { 1 } else { self.y.stride / 4 };
+        // With no coded luma and one motion vector, all internal
+        // strengths are zero even if chroma residuals were signalled.
+        let fine = self.meta[idx].fine != 0;
+        let external_only = self.meta[idx].skip
+            || (!fine
+                && self.meta[idx].pattern & 15 == 0
+                && self.motion[idx].is_some_and(|m| m == [m[0]; 4]));
         for edge in (0..16).step_by(4) {
-            // P_Skip has one vector and no residuals. Only external
-            // boundaries can have nonzero filter strength.
-            if edge != 0 && self.meta[idx].skip {
+            if edge != 0 && external_only {
                 break;
             }
             // 8×8 transform blocks have no internal 4×4 luma edges.
@@ -42,6 +47,11 @@ impl Picture {
             }
             let luma = (q(prev) + q(idx)).div_ceil(2);
             let chroma = (Quant::chroma_qp(q(prev)) + Quant::chroma_qp(q(idx))).div_ceil(2);
+            if luma < 16 {
+                continue;
+            }
+            let inter = self.motion[prev].zip(self.motion[idx]);
+            let internal = !fine && edge % 8 != 0;
             for offset in (0..16).step_by(4) {
                 let (dx, dy) = if vertical {
                     (edge, offset)
@@ -50,27 +60,23 @@ impl Picture {
                 };
                 let (a, b) = (x + dx, y + dy);
                 let i = b / 4 * (self.y.stride / 4) + a / 4;
-                let base = match (self.motion[prev], self.motion[idx]) {
-                    (Some(p), Some(q)) => {
+                // Intra and nonzero luma take precedence over motion.
+                // Only fetch the vectors if they could change the strength.
+                let bs = match inter {
+                    None if edge == 0 => 4,
+                    None => 3,
+                    Some(_) if self.y.counts[i] != 0 || self.y.counts[i - block_step] != 0 => 2,
+                    // Both blocks belong to the same 8x8 motion partition.
+                    Some(_) if internal => continue,
+                    Some(_) if self.meta[prev].older != self.meta[idx].older => 1,
+                    Some((p, q)) => {
                         let prev_x = (dx + 16 - usize::from(vertical)) % 16;
                         let prev_y = (dy + 16 - usize::from(!vertical)) % 16;
                         let left = self.cell(prev, prev_x / 4, prev_y / 4, p);
                         let right = self.cell(idx, dx / 4, dy / 4, q);
-                        u8::from(
-                            self.meta[prev].older != self.meta[idx].older
-                                || left.0.abs_diff(right.0) >= 4
-                                || left.1.abs_diff(right.1) >= 4,
-                        )
+                        u8::from(left.0.abs_diff(right.0) >= 4 || left.1.abs_diff(right.1) >= 4)
                     }
-                    _ if edge == 0 => 4,
-                    _ => 3,
                 };
-                let bs =
-                    if base < 2 && (self.y.counts[i] != 0 || self.y.counts[i - block_step] != 0) {
-                        2
-                    } else {
-                        base
-                    };
                 if bs == 0 {
                     continue;
                 }
