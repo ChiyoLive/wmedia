@@ -12,7 +12,52 @@ pub(super) static TABLE: DspFns = DspFns {
     weak_luma,
     integer16,
     fractional_sad: sad,
+    axial_costs: Some(axial_costs),
 };
+
+fn axial_costs(src: Plane8<'_>, r: Window<'_>) -> [u16; 13] {
+    // SAFETY: the table is selected only after checking for NEON.
+    unsafe { axial_rows(src, r) }
+}
+
+#[target_feature(enable = "neon")]
+fn axial_rows(src: Plane8<'_>, r: Window<'_>) -> [u16; 13] {
+    // Every second row contributes eight staggered samples. Each lane
+    // accumulates at most 8*255, each final sum at most 64*255.
+    let mut sums = [vdupq_n_u16(0); 13];
+    for y in (0..16).step_by(2) {
+        let pick = |v| {
+            let (lo, hi) = (vget_low_u8(v), vget_high_u8(v));
+            if y & 2 == 0 {
+                vuzp1_u8(lo, hi)
+            } else {
+                vuzp2_u8(lo, hi)
+            }
+        };
+        let target = pick(read16(&src.data[y * src.stride..]));
+        let pos = r.offset(0, y);
+        let load = |offset| pick(read16(&r.plane.data[offset..]));
+        let centre = load(pos);
+        sums[0] = vabal_u8(sums[0], target, centre);
+        for (axis, step) in [1, r.plane.stride].into_iter().enumerate() {
+            let a = load(pos - 3 * step);
+            let b = load(pos - 2 * step);
+            let c = load(pos - step);
+            let d = load(pos + step);
+            let e = load(pos + 2 * step);
+            let f = load(pos + 3 * step);
+            let before = vqrshrun_n_s16::<5>(six([a, b, c, centre, d, e]));
+            let after = vqrshrun_n_s16::<5>(six([b, c, centre, d, e, f]));
+            for (j, (half, side)) in [(before, c), (after, d)].into_iter().enumerate() {
+                let i = 1 + axis * 6 + j * 3;
+                sums[i] = vabal_u8(sums[i], target, vrhadd_u8(half, centre));
+                sums[i + 1] = vabal_u8(sums[i + 1], target, half);
+                sums[i + 2] = vabal_u8(sums[i + 2], target, vrhadd_u8(half, side));
+            }
+        }
+    }
+    sums.map(|v| vaddvq_u16(v))
+}
 
 fn chroma(r: Window<'_>) -> Block {
     // A complete bilinear footprint is five by five. The last byte of the

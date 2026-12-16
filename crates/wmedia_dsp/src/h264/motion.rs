@@ -67,9 +67,12 @@ pub enum Sampling {
     Staggered,
 }
 
+type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
+
 /// Function table selected once when opening an encoder. Kernels operate on
 /// validated blocks, without indirect calls inside the pixel loop.
 pub struct DspFns {
+    axial_costs: Option<AxialCosts>,
     luma: fn(Window<'_>) -> Block,
     chroma: fn(Window<'_>) -> Block,
     predict_mb: fn(Window<'_>, &mut Luma16),
@@ -81,6 +84,7 @@ pub struct DspFns {
 }
 
 static SCALAR: DspFns = DspFns {
+    axial_costs: None,
     luma: luma_block,
     chroma: chroma_block,
     predict_mb,
@@ -108,6 +112,28 @@ impl DspFns {
             return &neon::TABLE;
         }
         Self::scalar()
+    }
+
+    /// Optional batch of staggered 16×16 SADs around an integer position
+    /// in luma pixels. Index 0 is the centre. Subsequent triples cover
+    /// quarter, half and three-quarter steps left, right, up and down.
+    /// Returns None for unaccelerated targets, cropped blocks or borders.
+    #[inline]
+    pub fn axial_costs(
+        &self,
+        source: Plane8<'_>,
+        reference: Plane8<'_>,
+        [x, y]: [usize; 2],
+    ) -> Option<[u16; 13]> {
+        let batch = self.axial_costs?;
+        if source.width != 16 || source.height != 16 {
+            return None;
+        }
+        let window = reference.window([x, y], 0, 16, 16)?;
+        if x < 3 || y < 3 || reference.width - x < 19 || reference.height - y < 19 {
+            return None;
+        }
+        Some(batch(source, window))
     }
 
     /// Predict a 4×4 luma block. Coordinates are absolute quarter samples.
@@ -557,6 +583,62 @@ fn weak_filter_matches_individual_lines() {
                     dsp.weak_luma(&mut pixels[..len], 11, vertical, qp, strength)
                         .unwrap();
                     assert_eq!(pixels, reference);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn axial_batch_matches_staggered_search_at_both_margins() {
+    let mut state = 1u32;
+    let bytes: Vec<_> = (0..29 * 23 + 24)
+        .map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        })
+        .collect();
+    let plane = Plane {
+        data: &bytes,
+        stride: 29,
+    };
+    let r = Plane8::new(plane, 24, 24).unwrap();
+    let src = Plane8::new(plane, 16, 16).unwrap();
+    let dsp = DspFns::detect();
+    for pos in [[2, 3], [3, 2], [6, 5], [5, 6], [usize::MAX, 4]] {
+        assert!(dsp.axial_costs(src, r, pos).is_none());
+    }
+    assert!(
+        dsp.axial_costs(Plane8::new(plane, 15, 16).unwrap(), r, [3, 3])
+            .is_none()
+    );
+    if dsp.axial_costs.is_none() {
+        return;
+    }
+    for x in 3..=5 {
+        for y in 3..=5 {
+            let scores = dsp.axial_costs(src, r, [x, y]).unwrap();
+            let scalar = |dx: isize, dy: isize| {
+                DspFns::scalar()
+                    .luma_sad(
+                        src,
+                        r,
+                        [
+                            (4 * x).wrapping_add_signed(dx),
+                            (4 * y).wrapping_add_signed(dy),
+                        ],
+                        Sampling::Staggered,
+                        u32::MAX,
+                    )
+                    .unwrap()
+            };
+            assert_eq!(u32::from(scores[0]), scalar(0, 0));
+            for (i, (dx, dy)) in [(-1, 0), (1, 0), (0, -1), (0, 1)].into_iter().enumerate() {
+                for step in 1..=3 {
+                    assert_eq!(
+                        u32::from(scores[3 * i + step]),
+                        scalar(dx * step as isize, dy * step as isize)
+                    );
                 }
             }
         }

@@ -688,6 +688,14 @@ impl Picture {
         (price, zero_penalty): (u32, i8),
     ) -> Mv {
         let coded = self.y.coded();
+        let axial = self.y.dsp.axial_costs(
+            source,
+            coded,
+            [
+                (x as i32 + integer.0 / 4) as usize,
+                ((y + self.y.origin) as i32 + integer.1 / 4) as usize,
+            ],
+        );
         let cost = |mv: Mv, sparse: bool, stop: u32| {
             let (rx, ry) = (4 * x as i32 + mv.0, 4 * (y + self.y.origin) as i32 + mv.1);
             if rx < 0
@@ -708,6 +716,18 @@ impl Picture {
             let bias = vector_cost(mv, predictor, price, zero_penalty, sparse);
             if bias >= stop {
                 return stop;
+            }
+            if sparse && let Some(ref scores) = axial {
+                let i = match mv.minus(integer) {
+                    Mv(-3..=0, 0) => Some(integer.0 - mv.0),
+                    Mv(1..=3, 0) => Some(3 + mv.0 - integer.0),
+                    Mv(0, -3..=-1) => Some(6 + integer.1 - mv.1),
+                    Mv(0, 1..=3) => Some(9 + mv.1 - integer.1),
+                    _ => None,
+                };
+                if let Some(i) = i {
+                    return bias + u32::from(scores[i as usize]);
+                }
             }
             bias + self
                 .y
