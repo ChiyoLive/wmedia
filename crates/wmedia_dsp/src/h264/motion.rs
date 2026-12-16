@@ -67,11 +67,13 @@ pub enum Sampling {
     Staggered,
 }
 
+type DiamondCosts = fn(Plane8<'_>, Window<'_>, usize) -> [u16; 4];
 type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 
 /// Function table selected once when opening an encoder. Kernels operate on
 /// validated blocks, without indirect calls inside the pixel loop.
 pub struct DspFns {
+    diamond_costs: Option<DiamondCosts>,
     axial_costs: Option<AxialCosts>,
     luma: fn(Window<'_>) -> Block,
     chroma: fn(Window<'_>) -> Block,
@@ -84,6 +86,7 @@ pub struct DspFns {
 }
 
 static SCALAR: DspFns = DspFns {
+    diamond_costs: None,
     axial_costs: None,
     luma: luma_block,
     chroma: chroma_block,
@@ -112,6 +115,28 @@ impl DspFns {
             return &neon::TABLE;
         }
         Self::scalar()
+    }
+
+    /// Full 16×16 SADs at left, right, up and down from an integer centre.
+    /// Coordinates and step are in whole luma pixels. Returns None for
+    /// clipped footprints, partial blocks or targets without a batch kernel.
+    #[inline]
+    pub fn diamond_costs(
+        &self,
+        source: Plane8<'_>,
+        reference: Plane8<'_>,
+        [x, y]: [usize; 2],
+        step: usize,
+    ) -> Option<[u16; 4]> {
+        let batch = self.diamond_costs?;
+        if source.width != 16 || source.height != 16 || step == 0 || x < step || y < step {
+            return None;
+        }
+        let window = reference.window([x, y], 0, 16, 16)?;
+        if reference.width - x - 16 < step || reference.height - y - 16 < step {
+            return None;
+        }
+        Some(batch(source, window, step))
     }
 
     /// Optional batch of staggered 16×16 SADs around an integer position
@@ -587,6 +612,66 @@ fn weak_filter_matches_individual_lines() {
             }
         }
     }
+}
+
+#[test]
+fn integer_diamond_matches_full_sad_at_both_margins() {
+    let bytes: Vec<_> = (0..29 * 23 + 24)
+        .map(|i| ((i * i + i * 23) >> 3) as u8)
+        .collect();
+    let plane = Plane {
+        data: &bytes,
+        stride: 29,
+    };
+    let r = Plane8::new(plane, 24, 24).unwrap();
+    let src = Plane8::new(plane, 16, 16).unwrap();
+    let dsp = DspFns::detect();
+    for pos in [[3, 4], [4, 3], [5, 4], [4, 5], [4, usize::MAX]] {
+        assert!(dsp.diamond_costs(src, r, pos, 4).is_none());
+    }
+    for step in [0, 5, usize::MAX] {
+        assert!(dsp.diamond_costs(src, r, [4, 4], step).is_none());
+    }
+    assert!(
+        dsp.diamond_costs(Plane8::new(plane, 16, 15).unwrap(), r, [4, 4], 1)
+            .is_none()
+    );
+    if dsp.diamond_costs.is_none() {
+        return;
+    }
+    for d in [1, 2, 4] {
+        for x in d..=8 - d {
+            for y in d..=8 - d {
+                let scores = dsp.diamond_costs(src, r, [x, y], d).unwrap();
+                let points = [[x - d, y], [x + d, y], [x, y - d], [x, y + d]];
+                let expected = points.map(|[a, b]| {
+                    DspFns::scalar()
+                        .luma_sad(src, r, [a * 4, b * 4], Sampling::Full, u32::MAX)
+                        .unwrap()
+                });
+                assert_eq!(scores.map(u32::from), expected);
+            }
+        }
+    }
+    let white = Plane8::new(
+        Plane {
+            data: &[255; 256],
+            stride: 16,
+        },
+        16,
+        16,
+    )
+    .unwrap();
+    let black = Plane8::new(
+        Plane {
+            data: &[0; 576],
+            stride: 24,
+        },
+        24,
+        24,
+    )
+    .unwrap();
+    assert_eq!(dsp.diamond_costs(white, black, [4, 4], 4), Some([65280; 4]));
 }
 
 #[test]

@@ -12,8 +12,38 @@ pub(super) static TABLE: DspFns = DspFns {
     weak_luma,
     integer16,
     fractional_sad: sad,
+    diamond_costs: Some(diamond_costs),
     axial_costs: Some(axial_costs),
 };
+
+fn diamond_costs(src: Plane8<'_>, r: Window<'_>, step: usize) -> [u16; 4] {
+    assert!(src.width == 16 && src.height == 16);
+    assert!(step <= r.col && step <= r.row);
+    assert!(r.plane.width - r.col >= 16 + step && r.plane.height - r.row >= 16 + step);
+    // SAFETY: NEON was checked during dispatch. Every 16×16 window
+    // fits, including the bottom and right steps on an unpadded plane.
+    unsafe { diamond_rows(src, r, step) }
+}
+
+#[target_feature(enable = "neon")]
+unsafe fn diamond_rows(src: Plane8<'_>, r: Window<'_>, step: usize) -> [u16; 4] {
+    let mut sums = [vdupq_n_u16(0); 4];
+    let vertical = step * r.plane.stride;
+    for y in 0..16 {
+        let at = r.offset(0, y);
+        let offsets = [at - step, at + step, at - vertical, at + vertical];
+        // SAFETY: diamond_costs checked the source and four reference
+        // footprints. y stays in 0..16 and vld1q_u8 accepts unaligned data.
+        let row = unsafe { vld1q_u8(src.data.as_ptr().add(y * src.stride)) };
+        for (sum, pos) in sums.iter_mut().zip(offsets) {
+            // SAFETY: pos is the first byte of a validated 16-byte row.
+            let other = unsafe { vld1q_u8(r.plane.data.as_ptr().add(pos)) };
+            *sum = vpadalq_u8(*sum, vabdq_u8(row, other));
+        }
+    }
+    // Even 256 maximal differences sum to only 65280.
+    sums.map(|sum| vaddvq_u16(sum))
+}
 
 fn axial_costs(src: Plane8<'_>, r: Window<'_>) -> [u16; 13] {
     // SAFETY: the table is selected only after checking for NEON.

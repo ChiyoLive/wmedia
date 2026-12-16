@@ -156,3 +156,15 @@ All [24 quality points](projected.csv) were independently decoded. The integrate
 | screen1080 | −35.110 | −34.575 | −33.635 | 4/4 | 116.043–221.230 |
 
 The minimum process median was 74.764 fps. The 95% relative target still fails on all 16 game and camera points. Mean CPU seconds per second of video across the four camera1080 points decreased from 2.078 to 2.007. Game1080 rose from 1.336 to 1.365. These runs used separate sessions, so small differences in wall time deserve a direct paired comparison before changing defaults.
+
+## Four-way integer search on Apple Silicon
+
+Keep the projected search settings and compare `dde0e75` with the NEON diamond kernel. Full interior macroblocks share their source loads across the four neighbours. Borders and partial macroblocks use the original bounded search. Candidate order and ties are unchanged. All 24 ZeroLatency candidate hashes matched [the verified sweep](projected.csv).
+
+Retired instructions in billions from `/usr/bin/time -l` at 1080p, 8 Mbps and 120 frames, including process startup. The run order within each row was original, batch, batch, original. These are work measurements. They do not establish a throughput pass.
+
+| Input | Original | Batch | Batch | Original | Mean reduction |
+|---|---:|---:|---:|---:|---:|
+| camera | 49.280 | 46.743 | 46.743 | 49.127 | 5.00% |
+| game | 34.108 | 32.821 | 32.812 | 34.093 | 3.76% |
+| screen | 5.073 | 4.892 | 4.884 | 4.961 | 2.56% |

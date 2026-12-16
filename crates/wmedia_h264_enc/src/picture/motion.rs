@@ -592,16 +592,46 @@ impl Picture {
                     break;
                 }
                 let Mv(a, b) = best;
-                for mv in [
+                let neighbours = [
                     Mv(a - step, b),
                     Mv(a + step, b),
                     Mv(a, b - step),
                     Mv(a, b + step),
-                ] {
-                    // After a move one neighbour is the old centre.
-                    // Its score cannot improve as the bound tightens.
-                    if mv != prior {
-                        evaluate(mv, &mut best, &mut lowest);
+                ];
+                // Score a complete interior diamond in one pass. Keep
+                // candidate order and strict ties identical to the fallback.
+                if a.abs() + step <= 4 * reference.range()
+                    && b.abs() + step <= 4 * reference.vertical_range()
+                    && let Some(scores) = r.dsp.diamond_costs(
+                        source,
+                        coded,
+                        [
+                            (x as i32 + a / 4) as usize,
+                            ((y + r.origin) as i32 + b / 4) as usize,
+                        ],
+                        step as usize / 4,
+                    )
+                {
+                    for (mv, sad) in neighbours.into_iter().zip(scores) {
+                        let cost = u32::from(sad)
+                            + vector_cost(
+                                mv,
+                                predictor,
+                                price,
+                                self.search_policy.zero_penalty,
+                                false,
+                            );
+                        if cost < lowest {
+                            best = mv;
+                            lowest = cost;
+                        }
+                    }
+                } else {
+                    for mv in neighbours {
+                        // The previous centre cannot beat a tighter bound.
+                        if mv != prior {
+                            evaluate(mv, &mut best, &mut lowest);
+                        }
                     }
                 }
                 prior = Mv(a, b);
