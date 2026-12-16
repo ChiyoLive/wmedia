@@ -948,11 +948,13 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             .build()
             .unwrap(),
     );
-    for (mode, pyramid) in [
-        (EncodingMode::Recording, false),
-        (EncodingMode::Recording, true),
-        (EncodingMode::Live, false),
-        (EncodingMode::Live, true),
+    for (mode, distance, pyramid) in [
+        (EncodingMode::Recording, 1, false),
+        (EncodingMode::Recording, 3, false),
+        (EncodingMode::Recording, 3, true),
+        (EncodingMode::Live, 1, false),
+        (EncodingMode::Live, 3, false),
+        (EncodingMode::Live, 3, true),
     ] {
         let run = |parallel: bool| {
             let mut enc = H264Encoder::high(
@@ -980,7 +982,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             enc.set_encoding_mode(mode).unwrap();
             enc.set_rdo(true).unwrap();
             enc.set_mb_tree(true).unwrap();
-            enc.set_max_b_frames(3).unwrap();
+            enc.set_max_b_frames(distance).unwrap();
             enc.set_b_pyramid(pyramid).unwrap();
             let mut policy = enc.tuning();
             policy.groups.anchor_tenths = [10, 11, 12, 12];

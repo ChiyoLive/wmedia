@@ -602,6 +602,10 @@ impl Lookahead {
                 anchor_offset,
                 group.future.0,
                 Analysis::Anchor {
+                    following_b: (encoder.parallel_b
+                        && encoder.feedback.target.is_none()
+                        && encoder.executor.supports_pair())
+                    .then(|| &self.queue[usize::from(encoder.pyramid && count == 3)].frame),
                     search,
                     temporal,
                     path: path.as_ref(),
@@ -702,6 +706,7 @@ impl Lookahead {
             offset,
             if idr { 0 } else { encoder.position },
             Analysis::Anchor {
+                following_b: None,
                 search,
                 startup_delta,
                 path: path.as_ref(),

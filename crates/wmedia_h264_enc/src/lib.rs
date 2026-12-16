@@ -93,6 +93,7 @@ enum Branch {
 // consume an AQ map or use a scene-level stationary hint.
 enum Analysis<'a> {
     Anchor {
+        following_b: Option<&'a Frame<Yuv420p>>,
         search: tuning::MotionTuning,
         temporal: Option<&'a [i8]>,
         path: Option<&'a lookahead::MotionPath<'a>>,
@@ -278,8 +279,9 @@ impl H264Encoder {
         Ok(())
     }
 
-    /// Allow two independent disposable B pictures to share the slice pool.
-    /// Uses one additional working picture and bitstream. Packet order and
+    /// Overlap the first B picture's spatial AQ and forward strip search
+    /// with its anchor. For two independent disposable pictures, allow
+    /// concurrent coding with one extra picture and bitstream. Packet order and
     /// reference commits remain serial. A VBV or QP mismatch discards the
     /// speculative work. Disabled when wall-clock feedback is active.
     #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
@@ -383,9 +385,9 @@ impl H264Encoder {
     ) -> Result<Packet<Video>, Error> {
         let pts = Self::pts(self.stream.time_base, input)?;
         let idr = matches!(kind, Slice::Idr(_));
-        let branch = match analysis {
-            Analysis::Bidirectional(b, ..) => b,
-            _ => Branch::Flat,
+        let (branch, following_b) = match analysis {
+            Analysis::Bidirectional(b, ..) => (b, None),
+            Analysis::Anchor { following_b, .. } => (Branch::Flat, following_b),
         };
         let nal_header = match kind {
             Slice::Bidirectional(_) if branch == Branch::Middle => 0x41,
@@ -418,6 +420,7 @@ impl H264Encoder {
                 stationary,
                 search,
                 startup_delta,
+                ..
             } => (temporal, path, stationary, None, search, startup_delta),
             Analysis::Bidirectional(_, map, peer) => {
                 (map, None, false, peer, self.effective_motion_tuning(), 0)
@@ -450,6 +453,7 @@ impl H264Encoder {
         loop {
             let split = self.bands.len() > 1;
             let job = slices::Job {
+                following_b,
                 frame: &frame,
                 temporal,
                 path,
@@ -683,6 +687,7 @@ impl Encoder for H264Encoder {
                 self.position
             },
             Analysis::Anchor {
+                following_b: None,
                 search: self.effective_motion_tuning(),
                 temporal: None,
                 path: None,

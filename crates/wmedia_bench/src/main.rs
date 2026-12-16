@@ -915,8 +915,8 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
     let parallel_b = match env::var_os("WMEDIA_BENCH_PARALLEL_B") {
         None => false,
-        Some(v) if v == "1" && b_frames >= 2 => true,
-        _ => return Err("expected WMEDIA_BENCH_PARALLEL_B=1 with -b2 or -b3".into()),
+        Some(v) if v == "1" && b_frames >= 1 => true,
+        _ => return Err("expected WMEDIA_BENCH_PARALLEL_B=1 with B pictures".into()),
     };
     let parallel_lookahead = match env::var_os("WMEDIA_BENCH_OVERLAP") {
         None => false,

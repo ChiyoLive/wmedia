@@ -141,3 +141,23 @@ The [four-point curves](live_run.csv) reuse the same external reference streams.
 | zero-ad | +68.437 → +70.168 | +55.401 → +55.530 | +29.521 → +29.314 |
 
 All three metrics improve on Ananta, CDEF Dance, Ikiru and Pac-Man 256. Freedoom regresses on all three. EXVS is unchanged and Zero AD changes little. No curve clears all three limits. Keep the option disabled by default.
+
+## Preparing B pictures during anchor coding
+
+Compare `WMEDIA_BENCH_PARALLEL_B` unset and set to `1` on the same four-worker pool. Both sides keep temporal lookahead overlap enabled. Use the settings from [the local motion decision](live_run.csv) at 8 Mbps for Live and [the net displacement experiment](anchor_path.csv) at CRF 27 for Recording. Both use at most one B picture. The paired B-picture encoder for larger groups stays idle. The new work prepares spatial AQ and past-anchor motion hints while coding the future anchor.
+
+Each session runs off/on, on/off and off/on. Session 1 used the prototype. Session 2 followed a refactor of the job arguments and additional test coverage. The table gives median process fps with preparation off and on. All [108 timed encodes](parallel.csv) matched their respective verified candidate hashes, including control runs.
+
+| Mode | Input | Session 1 fps | Session 2 fps |
+|---|---|---:|---:|
+| live | ananta | 83.753 → 93.369 | 91.219 → 91.067 |
+| live | cdef-dance | 100.369 → 102.669 | 98.133 → 103.657 |
+| live | freedoom | 107.435 → 97.890 | 88.361 → 90.186 |
+| live | ikiru | 75.587 → 72.516 | 74.122 → 67.444 |
+| live | pac-man-256 | 121.530 → 121.666 | 115.004 → 122.872 |
+| recording | ananta | 59.624 → 63.545 | 61.750 → 63.891 |
+| recording | exvs | 53.153 → 54.774 | 56.695 → 55.777 |
+| recording | freedoom | 87.463 → 89.301 | 85.108 → 87.584 |
+| recording | pac-man-256 | 109.163 → 112.353 | 98.869 → 115.159 |
+
+Ananta, Freedoom and Pac-Man 256 in Recording improved in both sessions. Live Ikiru slowed down in both. Load balance depends on how much work the four anchor slices leave for the pool. This opt-in comparison only measures scheduling at one point on each clip. It cannot certify a speed pass against the external reference.

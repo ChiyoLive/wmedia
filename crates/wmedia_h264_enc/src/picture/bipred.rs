@@ -94,6 +94,34 @@ impl MotionCost {
 pub(crate) struct Scratch {
     row: Vec<Block>,
     hints: Vec<[Mv; 2]>,
+    spatial: Vec<i8>,
+    pub(crate) prepared: bool,
+}
+
+impl Scratch {
+    // The past anchor is still the committed reference while the future
+    // anchor is being encoded. Only use data independent of the new P QP,
+    // reconstruction, packet budget and reference rotation.
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    pub(crate) fn prepare(&mut self, past: &Picture, plane: Plane<'_>, aq: bool) {
+        if aq {
+            super::aq::spatial(&mut self.spatial, plane, past.y.width, past.y.height);
+        }
+        self.hints.clear();
+        for x in (0..past.y.width).step_by(super::motion::STRIP) {
+            let width = (past.y.width - x).min(super::motion::STRIP);
+            self.hints.push([
+                past.y
+                    .axis_shift(plane, x, width, super::motion::PAN as i32),
+                Mv::default(),
+            ]);
+        }
+        self.prepared = true;
+    }
+
+    pub(crate) fn spatial(&self) -> &[i8] {
+        &self.spatial
+    }
 }
 
 impl Picture {
@@ -112,21 +140,30 @@ impl Picture {
         let cols = self.y.stride / 16;
         let mut cabac = cabac::State::new(job.qp, true);
         // Only the previous row and the current left neighbour are needed.
-        let Scratch { row, hints } = scratch;
+        let Scratch {
+            row,
+            hints,
+            prepared,
+            ..
+        } = scratch;
         row.resize(cols, Block::default());
         row.fill(Block::default());
         let mut corner = [None; 2];
         if job.prepare {
             self.local_hints.fill(None);
-            hints.clear();
-            for (i, slot) in self.hints.iter_mut().enumerate() {
+            let ready = std::mem::take(prepared);
+            hints.resize(self.hints.len(), [Mv::default(); 2]);
+            for (i, (slot, pair)) in self.hints.iter_mut().zip(hints.iter_mut()).enumerate() {
                 let x = i * super::motion::STRIP;
                 let width = (self.y.width - x).min(super::motion::STRIP);
-                let pair = [past, future].map(|r| {
+                let shift = |r: &Picture| {
                     r.y.axis_shift(planes[0], x, width, super::motion::PAN as i32)
-                });
+                };
+                if !ready {
+                    pair[0] = shift(past);
+                }
+                pair[1] = shift(future);
                 *slot = pair[0];
-                hints.push(pair);
             }
         }
         let mut prior = job.qp;

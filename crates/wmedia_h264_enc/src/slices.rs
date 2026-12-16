@@ -47,6 +47,7 @@ struct Inputs<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct Job<'a> {
+    pub following_b: Option<&'a wmedia_core::Frame<Yuv420p>>,
     pub temporal: Option<&'a [i8]>,
     pub path: Option<&'a crate::lookahead::MotionPath<'a>>,
     pub references: References,
@@ -196,7 +197,11 @@ impl Inputs<'_> {
                 current.prepare_motion(planes[0], r, job.stationary);
             }
             if job.tools.variance_aq {
-                current.prepare_aq(planes[0]);
+                if b && scratch.prepared {
+                    current.use_spatial(scratch.spatial());
+                } else {
+                    current.prepare_aq(planes[0]);
+                }
                 if let Some(map) = job.temporal {
                     current.apply_temporal(&map[self.first as usize..]);
                 }
@@ -281,6 +286,11 @@ impl Inputs<'_> {
 
 impl Band {
     fn encode(&mut self, job: Job<'_>, peer: Option<Job<'_>>) -> Result<Trial, Error> {
+        if job.prepare && !matches!(job.kind, Slice::Bidirectional(_)) {
+            // Also invalidate analysis from an uncommitted anchor after
+            // a failed trial. Retries keep the original pending B input.
+            self.scratch.prepared = false;
+        }
         let inputs = Inputs {
             neighbours: self.neighbours,
             size: self.size,
@@ -290,6 +300,32 @@ impl Band {
             past: self.past.as_deref(),
             middle: self.middle.as_deref(),
         };
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        if job.prepare
+            && let Some(next) = job.following_b
+        {
+            let view = next.view();
+            let y = view.plane(0).ok_or(Error::Range)?;
+            let plane = Plane {
+                data: &y.data[self.top * y.stride..],
+                stride: y.stride,
+            };
+            let (result, ()) = rayon_core::join(
+                || {
+                    inputs.render(
+                        &mut self.current,
+                        &mut Default::default(),
+                        &mut self.rbsp,
+                        job,
+                    )
+                },
+                || {
+                    self.scratch
+                        .prepare(inputs.reference, plane, job.tools.variance_aq)
+                },
+            );
+            return result;
+        }
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         if let Some(other) = peer {
             let sibling = self.sibling.get_or_insert_with(|| {
@@ -471,11 +507,12 @@ impl Executor {
         peer: Option<Job<'_>>,
     ) -> Result<Trial, Error> {
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-        if (bands.len() > 1 || peer.is_some())
+        if (bands.len() > 1 || peer.is_some() || job.following_b.is_some())
             && let Some(pool) = &self.pool
         {
             return pool.install(|| split_work(bands, job, peer));
         }
+        debug_assert!(job.following_b.is_none());
         let (first, others) = bands.split_first_mut().ok_or(Error::Range)?;
         if others.is_empty() {
             return first.encode(job, peer);
