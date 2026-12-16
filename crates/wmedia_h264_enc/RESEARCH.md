@@ -4,7 +4,7 @@ English | [简体中文](RESEARCH.zh.md) · [Design targets](../../DESIGN.md#41-
 
 **Research question.** Which information can be reused across source pictures? Where would extra reference bits lower the total window cost? What can geometry add beyond pairwise matching and conventional coding methods?
 
-**Progress.** [G1.0 and G1.1](../wmedia_bench/results/gte/g1/README.md) passed synthetic recovery. Pairwise alignment matched or beat the primary tracker on all five primary scenes. Keep this control for G1.2. Geometric cost and compression remain untested.
+**Progress.** [G1.1b](../wmedia_bench/results/gte/g1/layers/README.md) passed all primary gates on synthetic constant-velocity mixtures. The selector beat copying on only two of eight natural crops. Keep copy, pairwise alignment, short tracks and three-sample cancellation for G1.2a. Geometry and coding gains remain untested.
 
 **History.** R1–R6.1 are complete. The default Live configuration remains unchanged. R6 found a benefit from B direction RDO on fixed windows, with limited opportunities on the natural schedule. R6.1 retained the original scheduler and added opt-in VBV recovery. The [experiment archive](../wmedia_bench/results/gte/README.md) records the evidence behind these decisions.
 
@@ -244,4 +244,5 @@ Archive commands, commit, machine and build settings, input hashes, parameter ch
 | R7 | Engineering, pending | Evaluate scheduling, shared analysis and SIMD against the same serial decisions |
 | G1.0 | Complete | [Four-level observations](../wmedia_bench/results/gte/g1/bits.csv) recovered one three-way source versus three pair-only sources. Joint entropy was 4 and 3 bits respectively under a known bit-plane representation |
 | G1.1 | 5/5 primary scenes passed | Across [54 samples](../wmedia_bench/results/gte/g1/summary.csv), primary scene F1 was 0.969–1.000. Repeated texture scored 0.292 and the blend 0.004. Exploratory short steps with reconnection scored 0.957 on repeats against 0.980 for adjacent tracking. [Eight dev works](../wmedia_bench/results/gte/g1/development.csv) measure coverage only |
+| G1.1b | 9/9 primary cells on both panels | [Original and new seeds](../wmedia_bench/results/gte/g1/layers/README.md) reached primary site F1 of 1 with 0/36 false splits. Only 6/12 weak layers selected. Unequal contrast makes opacity ambiguous. Retain copy and cancellation on natural crops |
 | G1.2 | Pending | Fix candidates and compute. Retain pairwise brightness alignment and adjacent tracking. Isolate multi-source representation from geometric cost |

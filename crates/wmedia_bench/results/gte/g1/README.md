@@ -7,6 +7,8 @@ The two-frame aligned control matched or exceeded its F1 on all five.
 Keep this pairwise baseline for G1.2. These tests exercised no
 encoder, geometric cost, arithmetic approximation bound or bitrate comparison.
 
+[G1.1b](layers/README.md) follows up the blend failure with independent motions and a held-out prediction test.
+
 ## Observations
 
 The [four-level experiment](bits.csv) enumerates all 16 equiprobable assignments
