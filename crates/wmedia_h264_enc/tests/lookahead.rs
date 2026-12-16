@@ -475,6 +475,61 @@ fn rdo_requires_buffered_high_mode_decision_and_survives_reset() {
 }
 
 #[test]
+fn midpoint_discount_only_changes_live_abr_b_pictures() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let run = |mode, rate, enabled| {
+        let mut enc = H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            30,
+            rate,
+            CodingTools {
+                entropy: Entropy::Cabac,
+                mode_decision: true,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        enc.set_encoding_mode(mode).unwrap();
+        enc.set_rdo(true).unwrap();
+        enc.set_b_frames(true).unwrap();
+        let mut policy = enc.tuning();
+        policy.b_prediction.live_midpoint = enabled;
+        enc.set_tuning(policy).unwrap();
+        let mut pool = FramePool::new(size(), 3).unwrap();
+        for i in 0..3 {
+            enc.send(input(&mut pool, i, 40 + 10 * i as u8)).unwrap();
+        }
+        enc.finish().unwrap();
+        [0, 2, 1].map(|pts| {
+            let Output::Ready(packet) = enc.receive().unwrap() else {
+                panic!()
+            };
+            assert_eq!(packet.timing.pts, Some(pts));
+            enc.last_qp().unwrap()
+        })
+    };
+    let abr = RateControl::Abr {
+        bitrate: 480000,
+        vbv_buffer: 480000,
+    };
+    for (mode, rate) in [
+        (EncodingMode::Live, abr),
+        (EncodingMode::Recording, abr),
+        (EncodingMode::Live, RateControl::Cqp(22)),
+        (EncodingMode::Live, RateControl::Crf(22)),
+    ] {
+        let mut expected = run(mode, rate, false);
+        if mode == EncodingMode::Live && matches!(rate, RateControl::Abr { .. }) {
+            expected[2] -= 4;
+        }
+        assert_eq!(run(mode, rate, true), expected);
+    }
+}
+
+#[test]
 fn longer_b_groups_preserve_decode_slots_and_stop_before_controls() {
     use wmedia_h264_enc::{CodingTools, Entropy};
     let mut enc = H264Encoder::high(
@@ -1040,6 +1095,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             assert_eq!(enc.residual_bits_q8(), None);
             policy.motion.subpartition_cost = Some(3);
             policy.b_prediction.partition_cost = Some(8);
+            policy.b_prediction.live_midpoint = true;
             policy.b_prediction.deblock = true;
             policy.b_prediction.temporal_direct_min_qp = Some(52);
             assert!(enc.set_tuning(policy).is_err());

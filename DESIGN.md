@@ -139,7 +139,7 @@ On Apple M1 the frozen development baseline at `7216b5f` meets both speed checks
 
 The [motion and allocation trials](crates/wmedia_bench/results/motion/README.md) include a ZeroLatency configuration that meets all three quality limits on the six fixed inputs and the throughput limits on both screen inputs. Camera and game throughput remain below target. These experimental settings remain opt-in.
 
-H.264 development follows two branches. `codex/h264-macos` owns product implementation and acceptance, with R7 parallelism and SIMD in progress. `research/gte-h264` can redesign the encoder to study shared information and tensor geometry directly from source video. Port individual improvements after independent measurements confirm their benefit. See the [branch plan and transfer process](crates/wmedia_h264_enc/RESEARCH.md#branch-plan). The product acceptance criteria in this section remain unchanged.
+H.264 development follows two branches. `codex/h264-macos` owns product implementation and acceptance on macOS. `research/gte-h264` can redesign the encoder to study shared information and tensor geometry directly from source video. Port individual improvements after independent measurements confirm their benefit. See the [branch plan and transfer process](crates/wmedia_h264_enc/RESEARCH.md#branch-plan). The product acceptance criteria in this section remain unchanged.
 
 On the [fixed buffered comparison](crates/wmedia_bench/results/buffered/README.md), Live passed 18 of 24 speed points and three of six quality curves. Only the two screen clips met both requirements across the ladder. Recording passed 21 speed points. All six Recording curves exceeded the SSIM limit.
 
@@ -172,6 +172,8 @@ The [R19 two-reference experiment](crates/wmedia_bench/results/r19/README.md) se
 The [R20 B direct prediction experiment](crates/wmedia_bench/results/r20/README.md) selects the slice prediction rule using local motion coverage and checks the spatial prediction separately. Both Recording camera clips now meet the VMAF limit, with camera720 moving from +12.045% to +9.481%. All six fixed SSIM curves remain above +10%. Apple M1 passed all 40 fixed and selected development speed points and 13 repeats. Ananta regressed on all three quality measures. Live retained R18.
 
 The [R21 Live search experiment](crates/wmedia_bench/results/r21/README.md) tightens early exits for P pictures serving as future B-group anchors at slice QP 34 and above. Camera SSIM BD-rate fell to +15.652% at 720p and +19.832% at 1080p. Four of six fixed clips pass. All 40 fixed and selected development speed points and 20 repeats passed on Apple M1. Applying the change to every P picture failed both speed runs on Zero AD at 2 Mbps.
+
+The [R22 Live experiment](crates/wmedia_bench/results/r22/README.md) allocates more bits to disposable midpoint B pictures. Camera SSIM BD-rate fell to +14.529% and +16.711%. Four of six fixed clips passed. On Apple M1, CDEF Dance at 16 Mbps reached 97.024% of x264 throughput on the first run and 94.961% on repeat. The option stays off and R21 remains the Live baseline.
 
 Measurement requirements:
 

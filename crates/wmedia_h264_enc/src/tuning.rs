@@ -587,6 +587,11 @@ impl Default for MotionTuning {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BPrediction {
+    /// In Live ABR with RDO, spend more bits on a disposable B picture
+    /// exactly one frame from each P or I anchor. Below nominal QP 34,
+    /// reduce a positive B offset by up to four. At slice QP 39 or less,
+    /// cap single-list and bidirectional costs at 8 and 10 respectively.
+    pub live_midpoint: bool,
     /// Use temporal direct prediction from this slice QP for disposable
     /// midpoints between consecutive P anchors with RDO enabled. At very
     /// coarse QPs, allow a higher cost for explicit motion signalling.
@@ -620,6 +625,7 @@ pub struct BPrediction {
 impl Default for BPrediction {
     fn default() -> Self {
         Self {
+            live_midpoint: false,
             temporal_direct_min_qp: None,
             temporal_min_coverage: None,
             spatial_probe_percent: None,
@@ -632,6 +638,52 @@ impl Default for BPrediction {
             partition_cost: None,
         }
     }
+}
+
+impl BPrediction {
+    pub(crate) fn midpoint_offset(self, nominal: u8, offset: i8) -> i8 {
+        if self.live_midpoint && offset > 0 {
+            // Change the discount one step at a time as ABR moves between
+            // rates. Preserve a smaller configured offset as the upper bound.
+            (offset - 34u8.saturating_sub(nominal).min(4) as i8).max(0)
+        } else {
+            offset
+        }
+    }
+
+    pub(crate) fn for_slice(mut self, qp: u8) -> Self {
+        if self.live_midpoint && qp <= 39 {
+            self.single = self.single.min(8);
+            self.bidirectional = self.bidirectional.min(10);
+        }
+        self
+    }
+}
+
+#[test]
+fn live_midpoint_tracks_nominal_qp_and_reprices_each_attempt() {
+    let base = BPrediction::default();
+    assert_eq!(base.midpoint_offset(20, 9), 9);
+    assert_eq!(base.for_slice(20), base);
+    let policy = BPrediction {
+        live_midpoint: true,
+        ..base
+    };
+    assert_eq!(
+        [0, 30, 31, 32, 33, 34, 51].map(|q| policy.midpoint_offset(q, 9)),
+        [5, 5, 6, 7, 8, 9, 9]
+    );
+    assert_eq!(policy.midpoint_offset(20, 2), 0);
+    assert_eq!(policy.midpoint_offset(20, -2), -2);
+    let fine = policy.for_slice(39);
+    assert_eq!((fine.single, fine.bidirectional), (8, 10));
+    assert_eq!(policy.for_slice(40), policy);
+    let cheap = BPrediction {
+        single: 5,
+        bidirectional: 7,
+        ..policy
+    };
+    assert_eq!(cheap.for_slice(30), cheap);
 }
 
 /// Optional High ABR P_Skip relaxation under low VBV credit. Start from

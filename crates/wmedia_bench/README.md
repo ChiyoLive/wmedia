@@ -47,6 +47,8 @@ The [R20 direct prediction experiment](results/r20/README.md) compares spatial a
 
 The [R21 Live experiment](results/r21/README.md) compares additional search on every coarse P picture with restricting it to future anchors of B groups. It includes both timing sweeps and the rejected configuration.
 
+The [R22 Live experiment](results/r22/README.md) checks B-picture allocation, including a failed CDEF Dance speed repeat and an independent comparison of prediction reuse.
+
 For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It records the accepted slice QP after any VBV retries, before macroblock AQ deltas. Use `pts` to join packets to display-order source statistics.
 
 `--track` rejects unknown `WMEDIA_BENCH_*` variables. Run archived commands with the revision named in the report.

@@ -427,6 +427,7 @@ impl Picture {
                     idx,
                     hints[x / super::motion::STRIP],
                     rates,
+                    inferred.as_ref().map(|p| &p.pair),
                 );
                 // A strip cannot describe a turning object. When the score
                 // exceeds the per-sample threshold, search list 0 and use the
@@ -438,7 +439,7 @@ impl Picture {
                     let other = colocated.map_or(predictor[1], |v| mv.minus(v[0]));
                     let saved = trial.pred;
                     let (candidate, revised, local_pair) =
-                        trial.choose([past, future], [x, y], idx, [mv, other], rates);
+                        trial.choose([past, future], [x, y], idx, [mv, other], rates, Some(&pair));
                     if revised < cost {
                         selected = candidate;
                         pair = local_pair;
@@ -753,6 +754,7 @@ impl LumaTrial {
         idx: usize,
         hint: [Mv; 2],
         rates: MotionCost,
+        cached: Option<&Pair>,
     ) -> (Motion, u32, Pair) {
         let mut pred = [[[0u8; 16]; 16]; 2];
         let mut vectors = [Mv::default(); 2];
@@ -793,10 +795,19 @@ impl LumaTrial {
                 {
                     continue;
                 }
-                let mut pixels = [[0; 16]; 16];
-                r.y.dsp
-                    .luma_16x16(r.y.coded(), [rx as usize, ry as usize], &mut pixels)
-                    .expect("bounded reference");
+                // Both passes use the same reference list and origin. A
+                // matching vector can reuse an interpolated luma block.
+                let mut buf = [[0; 16]; 16];
+                let pixels = if let Some(pair) = cached
+                    && v == pair.mv[l]
+                {
+                    &pair.pixels[l]
+                } else {
+                    r.y.dsp
+                        .luma_16x16(r.y.coded(), [rx as usize, ry as usize], &mut buf)
+                        .expect("bounded reference");
+                    &buf
+                };
                 let diff = v.minus(predictor[l]);
                 let bias = price
                     * 2
@@ -804,7 +815,7 @@ impl LumaTrial {
                         + (2 * diff.1.unsigned_abs() + 1).ilog2());
                 // Retain a near-tied direct vector in the shortlist. Charge
                 // the full direction cost only once when comparing modes.
-                let score = sad(&self.src, &pixels) + bias;
+                let score = sad(&self.src, pixels) + bias;
                 let cost = score
                     + if direct.is_some_and(|m| m[l] == Some(v)) {
                         0
@@ -812,7 +823,7 @@ impl LumaTrial {
                         price * u32::from(tuning.non_direct)
                     };
                 if cost < best[l] {
-                    pred[l] = pixels;
+                    pred[l] = *pixels;
                     vectors[l] = v;
                     best[l] = cost;
                     scores[l] = score;
@@ -1055,7 +1066,7 @@ mod tests {
                 price: 8,
                 distances: [1, 1],
             };
-            let (selected, _, _) = trial.choose([&past, future], [0, 0], 0, predictor, rates);
+            let (selected, _, _) = trial.choose([&past, future], [0, 0], 0, predictor, rates, None);
             assert_eq!(selected, expected);
             assert_eq!(trial.pred, trial.src);
         };

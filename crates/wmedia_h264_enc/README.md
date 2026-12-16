@@ -183,6 +183,8 @@ The [R20 Recording experiment](../wmedia_bench/results/r20/README.md) uses `temp
 
 The [R21 Live experiment](../wmedia_bench/results/r21/README.md) sets `motion.paired_search_min_qp = Some(34)`. At or above that slice QP, a P picture encoded ahead of its dependent B pictures raises the early exit divisor and RDO skip discount to at least 12. Each VBV retry evaluates the threshold again. Ordinary P pictures keep the existing limits. The option requires High profile with mode decision and subpixel search and defaults to `None`.
 
+The [R22 Live experiment](../wmedia_bench/results/r22/README.md) enables `b_prediction.live_midpoint` for disposable B pictures one frame from each anchor in Live ABR with RDO. It reduces a positive QP offset by up to four steps below nominal QP 34 and caps single-list and bidirectional costs at 8 and 10 through slice QP 39. The option defaults to false.
+
 For spatial prediction, `spatial_probe_percent = Some(90)` lets the inferred joint prediction compete after the individual list searches. It must cost at most 90% of the selected motion cost. This can reuse motion even when the explicit searches favour different vectors. The probe is limited to flat disposable B pictures with RDO. Both percentage settings default to `None`.
 
 In reordered Recording with RDO, eligible P macroblocks also test an older short-term reference. Both anchors stay available across disposable B pictures. In motion-heavy GOPs, CRF gives more weight to the IDR and alternates the QP offsets of paired anchors. With temporal AQ enabled and a limit of two or three B pictures, Recording CRF compares group costs over the next twelve inputs or fewer. See the [measurements and limitations](../wmedia_bench/results/dual_review.md).

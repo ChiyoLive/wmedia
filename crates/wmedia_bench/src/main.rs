@@ -702,6 +702,14 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.b_prediction.deblock = true;
     }
+    if let Some(v) = options.remove("WMEDIA_BENCH_LIVE_MIDPOINT") {
+        if track != EncodingMode::Live || !rdo || b_frames == 0 || v != "1" {
+            return Err(
+                "expected WMEDIA_BENCH_LIVE_MIDPOINT=1 with Live B pictures and RDO".into(),
+            );
+        }
+        tuning.b_prediction.live_midpoint = true;
+    }
     if let Some(v) = options.remove("WMEDIA_BENCH_B_TEMPORAL") {
         if !rdo || b_frames == 0 {
             return Err("temporal direct prediction requires B pictures and RDO".into());

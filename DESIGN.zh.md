@@ -139,7 +139,7 @@ flowchart TD
 
 [运动预测和码率分配实验](crates/wmedia_bench/results/motion/README.md)中，ZeroLatency 有一组配置通过了六条固定素材的三项质量检查，也通过了两条屏幕素材的全部吞吐检查。相机和游戏的吞吐仍未达标。实验设置需显式启用。
 
-H.264 开发分两条线。`codex/h264-macos` 负责产品实现与验收，正在推进 R7 并行与 SIMD。`research/gte-h264` 从原始视频研究时空信息共享和张量几何，允许重构编码器。只将独立复测有效的改动移植到工程分支。详见[分支计划与成果移植流程](crates/wmedia_h264_enc/RESEARCH.zh.md#分支计划)。本节的产品验收标准保持不变。
+H.264 开发分两条线。`codex/h264-macos` 负责 macOS 产品实现与验收。`research/gte-h264` 从原始视频研究时空信息共享和张量几何，允许重构编码器。只将独立复测有效的改动移植到工程分支。详见[分支计划与成果移植流程](crates/wmedia_h264_enc/RESEARCH.zh.md#分支计划)。本节的产品验收标准保持不变。
 
 [固定素材的缓冲编码对照](crates/wmedia_bench/results/buffered/README.md)中，Live 通过了 24 个速度点中的 18 个，六条画质曲线中有三条通过。仅两条屏幕素材同时通过全部速度和画质检查。Recording 通过了 21 个速度点，六条曲线的 SSIM 码率差都超出上限。
 
@@ -172,6 +172,8 @@ H.264 开发分两条线。`codex/h264-macos` 负责产品实现与验收，正�
 [R20 B 帧直接预测实验](crates/wmedia_bench/results/r20/README.md)按参考帧中可用的局部运动比例选择切片预测方式，并单独比较空间直接预测。Recording 固定集两条相机素材的 VMAF 均通过，720p 的码率差从 +12.045% 降到 +9.481%。六条素材的 SSIM 仍超出 +10%。Apple M1 上固定集和所选开发集的 40 个速度点、13 个复测点全部通过。开发素材 Ananta 的三项画质指标均回退。Live 保留 R18 配置。
 
 [R21 Live 运动搜索实验](crates/wmedia_bench/results/r21/README.md)对切片 QP 达到 34 且作为 B 帧后向参考的 P 帧收紧搜索提前退出条件。720p 和 1080p 相机的 SSIM 码率差降至 +15.652% 和 +19.832%，固定集仍有 4/6 条通过。Apple M1 上固定集和所选开发集的 40 个速度点、20 个复测点均通过。对所有 P 帧启用的版本在 Zero AD 2 Mbps 两次测速中均未达标。
+
+[R22 Live 实验](crates/wmedia_bench/results/r22/README.md)为两张参考帧正中间的非参考 B 帧分配更多比特。两条相机素材的 SSIM 码率差降至 +14.529% 和 +16.711%，固定集仍通过 4/6 条。Apple M1 上 CDEF Dance 在 16 Mbps 下首轮达到 x264 速度的 97.024%，复测仅为 94.961%。该选项默认关闭，Live 继续以 R21 为基线。
 
 测量要求：
 

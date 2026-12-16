@@ -432,10 +432,19 @@ impl H264Encoder {
             .start(&frame, idr)
             .saturating_add(feedback_delta)
             .min(51);
+        // Only a single disposable picture between adjacent anchors gets
+        // the discount. Keep feedback at the nominal QP on a first try.
+        let mut b_prediction = self.tuning.b_prediction;
+        b_prediction.live_midpoint &= self.rdo == Some(EncodingMode::Live)
+            && self.rate.is_abr()
+            && branch == Branch::Flat
+            && references == References::Bidirectional([1, 1]);
         let start = if self.rate.fixed_qp() {
             nominal
         } else {
-            nominal.saturating_add_signed(offset).min(51)
+            nominal
+                .saturating_add_signed(b_prediction.midpoint_offset(nominal, offset))
+                .min(51)
         };
         let mut qp = start;
         let mut data = Vec::new();
@@ -489,7 +498,7 @@ impl H264Encoder {
                     .map_or(0, |policy| self.rate.skip_mse(qp, policy)),
                 inter8_rate: self.tuning.inter8_rate,
                 structural_rdo: self.tuning.structural_rdo,
-                b_prediction: self.tuning.b_prediction,
+                b_prediction: b_prediction.for_slice(qp),
                 angular: self.angular,
                 intra_satd: self.angular && self.tuning.intra_satd,
                 qp,
