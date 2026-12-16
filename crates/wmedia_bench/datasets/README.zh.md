@@ -13,28 +13,42 @@ C=crates/wmedia_bench/tools/corpus.py
 uv run --no-sync python "$C" check
 uv run --no-sync python "$C" report --split validation
 # 只下载原来的三个公开源，制备六个 60 Hz 回归片段
-uv run --no-sync python "$C" sync --provider xiph --provider wikimedia
+uv run --no-sync python "$C" sync --split regression --provider xiph --provider wikimedia
 uv run --no-sync python "$C" verify --clip camera720
+# 下载前离线查看两个长片段
+uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 ```
 
 - 默认使用本目录的两个文件。也可在子命令后传自定义清单路径，消费命令可直接传 `path/name.lock.csv`，旁边须有 `name.csv`。脚本先核对整份清单和锁文件，拒绝缺行、旧参数、旧分析版本和跨集合泄漏。
-- 支持 `--split`、`--provider`、`--source-quality`、`--category`、`--content-id` 和 `--clip`。同一条件可重复，取并集，不同条件取交集。省略条件会选择全部 22 个片段，包括 YouTube。全量源文件和制备结果合计约 12.4 GB。
+- 支持 `--split`、`--provider`、`--source-quality`、`--category`、`--content-id` 和 `--clip`。同一条件可重复，取并集，不同条件取交集。省略条件会选择全部片段，包括 YouTube 长录像。即使只取几秒，首次也需下载完整视频流，建议先用 `report` 检查选片。
 - `sync` 下载缺少的版本，制备缺少的输入，检查源与像素哈希。相同下载版本跨片段共用。只有 `sync` 和 `process` 会联网。`verify` 离线复核本机的源文件及最终像素。哈希不符就停止，不会更新锁文件。
 - `process`、`sync` 和 `verify` 优先使用 `--root PATH`，其次读取环境变量 `WMEDIA_CORPUS_DIR`，未设置或为空时使用 `~/.cache/wmedia/corpus/`。默认缓存可在不同工作区间共享，`cargo clean` 不会清除它。原视频在 `sources/`，制备结果在 `clips/<pixel_sha256>/<clip_id>.yuv`。
 - 切换目录不会自动迁移文件。要复用旧缓存，可将 `target/corpus/public-v1/` 下的 `sources/` 和 `clips/` 一起复制到新目录，或用 `--root target/corpus/public-v1` 继续使用原目录。
+
+当前锁定 45 个片段，覆盖 40 个独立作品。完整同步约需 19.3 GB 源文件空间和 21.8 GB 制备空间。
 
 ## 选片与隔离
 
 | 分组 | 内容 | 用途 |
 |---|---|---|
 | regression | Foreman、SuperTux、维基编辑各两档，另有两个 YouTube 作品各两档 | 允许调参，保留[原六个输入的验收规则](../results/mac_protocol.md)，平台转码单独报告 |
-| dev | [待审核的独立作品](../results/source_shortlist.md) | 试算法和扫参数 |
-| validation | DOTA2、Euro Truck Simulator 2、Life、Debugging、MountainBike、TreesAndGrass | 比较少量候选方案 |
+| dev | 游戏、动画、真人节目、主播合成和虚拟主播 | 试算法和扫参数 |
+| validation | DOTA2、Euro Truck Simulator 2、Life、Debugging、MountainBike、TreesAndGrass、星之翼、Pukey Goddess Shot Trick | 比较少量候选方案 |
 | test | Minecraft、Witcher 3、Sniper、Spreadsheet、Slides1、WalkingInStreet | 固定发布候选方案后，每版只评估一次 |
 
 先分作品，再选录像和时间窗。三个编码模式共用分组。一个 `content_id` 只能进入一个 `split`，如不同作者的 Minecraft 录像都使用 `minecraft`。一次录制或原视频用一个 `group_id`，包括跨站转载、重编码、不同时间窗、裁剪和分辨率变体。每个具体测量使用不同的 `clip_id`。脚本检查 ID 和相同哈希，作品关联与剪辑版仍需人工核对。
 
-变体不增加独立来源数。原生、变换、平台转码逐片分开报告。看过测试成绩并据此调参的作品退出后续留出集。制备和内容分析不运行被测编码器。现有片段均为 120 帧，持续码率控制另选 [10–30 秒公开直播画面](../results/native_inputs.md)。
+变体不增加独立来源数。原生、变换、平台转码逐片分开报告。看过测试成绩并据此调参的作品退出后续留出集。制备和内容分析不运行被测编码器。[候选调查](../results/source_shortlist.md)记录最初提案，实际选段以已锁定的清单为准。
+
+### 片段长度
+
+按测量目的选长度。`split` 决定能否用于调参，和长度无关。
+
+- 固定回归和快速筛选保留 120 帧。60 fps 下为 2 秒，30 fps 下为 4 秒。AOM 短序列也保留原窗口，不用循环或补帧延长。
+- 持续码率控制使用 [10–30 秒连续直播画面](../results/native_inputs.md)。本批取 600 帧，60 fps 下为 10 秒，30 fps 下为 20 秒。用 `--frames 600` 一次送完，启动和排空各计一次。更长的场景切换或码率阶跃实验可以另取长窗，沿用同一作品的分组。
+- 25 和 30000/1001 fps 的片段保留原始节奏。当前 `tracks.py` 只接受 30 或 60 fps，其他帧率暂时只做制备和内容分析。不同帧率和时长分开报告。
+
+600 帧的开发片段覆盖驾驶和 Apex 直播剪辑（`shaka-driving`、`shaka-apex`）、虚拟主播游戏合成（`requiem`）和低运动杂谈（`ohka-art`）。前两段由同一位主播录制，均留在开发集。`pukey-goddess` 留作验证，使用不同的主播和画面布局。
 
 ## 维护原始清单
 
@@ -44,7 +58,7 @@ uv run --no-sync python "$C" verify --clip camera720
 | `category`、`tags` | 主类为 game、camera、screen、animation、cgi、avatar、composite 或 synthetic。可选标签用分号分隔，如 `hud;text`，仅用于分析 |
 | `provider`、`source_id`、`format_id` | 按下表指定来源，只有 YouTube 必填单一数字版本号 |
 | `license`、`source_quality` | 来源许可标识，未确认填 `unknown`。按压缩历史标注质量，详见下文 |
-| `start_time_ms`、`frame_count` | 起始毫秒和连续帧数。首帧序号为起始秒数乘采样帧率后向上取整，帧数不足则拒绝 |
+| `start_time_ms`、`frame_count` | 起始毫秒和连续帧数。原生取帧以视频第一帧为时间原点，忽略音轨提前量。首帧序号为起始秒数乘采样帧率后向上取整，帧数不足则拒绝 |
 | `sample_fps`、`fps` | 前者留空时严格匹配原生帧率。显式填写时先按指定帧率重采样再取片。后者为编码回放帧率。均支持有理数 |
 | `crop`、`rotate`、`scale` | 按源图左上角裁剪 `x:y:宽:高`（可空，四项均为偶数），再顺时针旋转 0、90、180 或 270 度，最后按目标尺寸缩放。算法为 none、lanczos、bilinear 或 bicubic |
 | `width`、`height`、`pixel_format` | 最终编码输入。逐行 yuv420p，宽高均为至少 4 的偶数。关闭自动旋转，`scale=none` 时尺寸须与变换后相同 |

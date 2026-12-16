@@ -94,6 +94,7 @@ class CorpusTests(unittest.TestCase):
         self.assertIn("camera1080", report)
         self.assertNotIn("game1080", report)
         self.assertIn("content_ids=1", report)
+        self.assertIn("fps,frame_count,", report)
 
     def test_cache_root_precedence(self):
         home = {"HOME": str(self.root), "USERPROFILE": str(self.root)}

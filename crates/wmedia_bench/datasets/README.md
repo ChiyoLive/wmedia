@@ -13,28 +13,42 @@ C=crates/wmedia_bench/tools/corpus.py
 uv run --no-sync python "$C" check
 uv run --no-sync python "$C" report --split validation
 # Only the three source downloads and six 60 Hz regression clips
-uv run --no-sync python "$C" sync --provider xiph --provider wikimedia
+uv run --no-sync python "$C" sync --split regression --provider xiph --provider wikimedia
 uv run --no-sync python "$C" verify --clip camera720
+# Inspect two long windows offline before downloading
+uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 ```
 
 - Commands use this directory by default. Supply a custom recipe after the command or pass `path/name.lock.csv` to a consumer with `name.csv` beside it. Consumers validate the whole pair before filtering. Missing rows, stale recipes, obsolete analysis versions and split leakage fail.
-- Filter with `--split`, `--provider`, `--source-quality`, `--category`, `--content-id` or `--clip`. Repeat an option to accept any of its values. Different options must all match. Without filters the command selects all 22 clips, including YouTube. Allow about 12.4 GB for all downloads and prepared pixels.
+- Filter with `--split`, `--provider`, `--source-quality`, `--category`, `--content-id` or `--clip`. Repeat an option to accept any of its values. Different options must all match. Without filters the command selects all clips, including long YouTube recordings. Even short windows need the entire source video stream on first use. Preview the selection with `report`.
 - `sync` downloads missing renditions, prepares missing clips and checks both hashes. Windows and variants share downloads. Only `sync` and `process` use the network. `verify` rechecks the cached source and final pixels offline. A mismatch stops the command and leaves the lock unchanged.
 - `process`, `sync` and `verify` use `--root PATH` first, then the `WMEDIA_CORPUS_DIR` environment variable. If unset or empty, the default is `~/.cache/wmedia/corpus/`. This shared cache survives `cargo clean`. Downloads live under `sources/` and prepared inputs under `clips/<pixel_sha256>/<clip_id>.yuv`.
 - Changing the cache directory does not migrate files. To reuse an existing cache, copy both `sources/` and `clips/` from `target/corpus/public-v1/` to the new directory or keep using `--root target/corpus/public-v1`.
+
+The 45 locked clips cover 40 distinct content IDs. A full sync takes about 19.3 GB for the sources and 21.8 GB for the prepared clips.
 
 ## Selection and isolation
 
 | Split | Sources | Use |
 |---|---|---|
 | regression | Foreman, SuperTux and wiki editing at two sizes, plus two YouTube works at two sizes | Tune and preserve the [original six input gates](../results/mac_protocol.md). Report platform renditions separately |
-| dev | [Shortlisted works pending review](../results/source_shortlist.md) | Explore algorithms and sweep parameters |
-| validation | DOTA2, Euro Truck Simulator 2, Life, Debugging, MountainBike, TreesAndGrass | Compare shortlisted policies |
+| dev | Games, animation, camera programs, live composites and virtual presenters | Explore algorithms and sweep parameters |
+| validation | DOTA2, Euro Truck Simulator 2, Life, Debugging, MountainBike, TreesAndGrass, Starward, Pukey Goddess Shot Trick | Compare shortlisted policies |
 | test | Minecraft, Witcher 3, Sniper, Spreadsheet, Slides1, WalkingInStreet | Evaluate a fixed release candidate once per holdout version |
 
 Assign each work to one split before selecting recordings or windows. All encoder modes share the assignment. A `content_id` belongs to one `split`. For example, use `minecraft` for Minecraft recordings by different creators. Use one `group_id` per recording, including reuploads, transcodes, windows, crops and other variants. Assign a unique `clip_id` per measurement. The tool checks IDs and identical hashes. Review related works and edited copies manually.
 
-Variants do not increase the independent source count. Report each clip separately, distinguishing native, transformed and platform inputs. Retire a holdout work once its scores inform a decision. Preparation and content analysis never run the encoder under test. Current clips span 120 frames. Choose [10–30 second public program excerpts](../results/native_inputs.md) separately for sustained rate control.
+Variants do not increase the independent source count. Report each clip separately, distinguishing native, transformed and platform inputs. Retire a holdout work once its scores inform a decision. Preparation and content analysis never run the encoder under test. The [shortlist](../results/source_shortlist.md) records initial proposals. Use the locked recipe for actual windows.
+
+### Clip length
+
+Choose duration by measurement. The split controls eligibility for tuning independently of duration.
+
+- Keep 120 frames for fixed regressions and quick comparisons (2 s at 60 fps, 4 s at 30 fps). Keep short AOM excerpts intact. Never loop or duplicate frames to reach a duration.
+- For sustained rate control, choose [10–30 continuous seconds](../results/native_inputs.md). The new long windows contain 600 frames (10 s at 60 fps, 20 s at 30 fps). Run once with `--frames 600`, counting startup and drain once. Longer scene transitions or rate steps can use additional windows in the same split.
+- Preserve 25 and 30000/1001 fps for preparation and content analysis. The current `tracks.py` supports only 30 and 60 fps. Report each duration and cadence separately.
+
+The 600-frame development windows cover driving and Apex highlights by the same presenter (`shaka-driving`, `shaka-apex`), game footage with a virtual presenter (`requiem`) and quiet conversation (`ohka-art`). Keep both SHAKA recordings in development. Reserve `pukey-goddess` for validation with a different presenter and layout.
 
 ## Maintain the recipe
 
@@ -44,7 +58,7 @@ Variants do not increase the independent source count. Report each clip separate
 | `category`, `tags` | One of game, camera, screen, animation, cgi, avatar, composite or synthetic. Optional semicolon-separated labels such as `hud;text` serve analysis only |
 | `provider`, `source_id`, `format_id` | Choose a provider and ID below. Only YouTube requires a single numeric format ID |
 | `license`, `source_quality` | Declared license identifier or `unknown`, plus compression history as defined below |
-| `start_time_ms`, `frame_count` | Round the start in seconds times the sampling rate up to a frame index. Require exactly this many consecutive frames |
+| `start_time_ms`, `frame_count` | Native sampling starts at the first video picture, regardless of audio preroll. Round the start in seconds times the sampling rate up to a frame index. Require exactly this many consecutive frames |
 | `sample_fps`, `fps` | Leave the first blank for strict native cadence. Set it to resample before selecting frames. The second is encoder playback rate. Both accept fractions |
 | `crop`, `rotate`, `scale` | Optional even `x:y:width:height` from the top left, then clockwise rotation by 0, 90, 180 or 270 degrees, then scaling with none, lanczos, bilinear or bicubic |
 | `width`, `height`, `pixel_format` | Final progressive yuv420p input. Even dimensions of at least 4. Autorotation is disabled. With `scale=none` dimensions must match after cropping and rotation |

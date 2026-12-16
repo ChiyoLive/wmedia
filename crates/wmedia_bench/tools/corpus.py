@@ -195,7 +195,7 @@ def report(rows):
         print(key, " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     # Keep complexity per clip. Different raster sizes and cadences are not pooled.
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    fields = ("clip_id", "content_id", "split", "width", "height", "fps",
+    fields = ("clip_id", "content_id", "split", "width", "height", "fps", "frame_count",
               "si_mean", "si_p95", "ti_mean", "ti_p95", "edge_density",
               "duplicate_frame_ratio", "scene_cut_count")
     writer.writerow(fields)

@@ -24,7 +24,7 @@ Prefer progressive 1920×1080 at 60 fps in SDR. Preserve native rates such as 60
 
 1. Record the provider and source ID, resolution, time base, color metadata, pixel format and known frame drops. Inspect presentation timestamps and frame differences in moving regions. Repeated static UI frames alone do not indicate a capture fault.
 2. Record the source digest, exact frame boundaries, conversion command and SHA-256 of the resulting 8-bit I420 bytes. Label scaled variants separately. Preserve source files.
-3. The current driver expects 120 consecutive frames at 60 Hz. For screening, preselect windows containing steady and changing content and report each independently. A series of cold starts cannot measure continuous VBV behavior. Reserve the full take for a continuous run with startup and drain counted once.
+3. Preserve the 120-picture regression protocol. For screening, preselect short windows containing steady and changing content and report each independently. For sustained VBV measurements run the full 10–30 second window with startup and drain counted once. At 60 Hz, five cold starts of 120 pictures each cannot substitute for one 600-picture run. The [measurement](../datasets/README.md#clip-length) determines the length independently of the split.
 
 ## Measuring supplemental inputs
 

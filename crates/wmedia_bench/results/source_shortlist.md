@@ -2,7 +2,11 @@
 
 [Research CSV](source_shortlist.csv) · [Active recipe](../datasets/wmedia-bench.csv) · [Preparation](../datasets/README.md) · [中文操作说明](../datasets/README.zh.md)
 
-63 recordings, 60 new content groups proposed for development. The active recipe, lock and holdout assignments are unchanged. Counts use the underlying game, film, presenter or program. Keep the four HandyGames broadcasts together even though they show different games.
+This survey proposed 63 recordings across 60 content groups for development. Counts use the underlying game, film, presenter or program. Keep the four HandyGames broadcasts together even though they show different games.
+
+The first intake used ten of the thirteen priority sources. The [locked recipe](../datasets/wmedia-bench.lock.csv) records the reviewed windows and measured features. The research CSV preserves the original proposals.
+
+首批 13 组中已收录 10 组。音霊魂子、Rust EC2 和 Throw Throw Burrito 在制备时遇到下载限流，仍为候选。下表的帧数和空间估算对应最初提案。后续收录的 YouTube 片段另见[正式清单](../datasets/wmedia-bench.csv)。
 
 | Category · 类别 | Files · 文件 | Distinct works · 独立内容 | First pass · 首批 |
 |---|---:|---:|---:|
@@ -15,7 +19,7 @@
 
 素材来自 [Wikimedia Commons](https://commons.wikimedia.org/wiki/Category:Videos_of_video_game_gameplay) 的 55 份 WebM、[Xiph Twitch](https://media.xiph.org/video/derf/twitch/y4m/) 的 5 份游戏录像和 [AOM CTC](https://media.xiph.org/video/aomctc/test_set/b1_syn/) 的 3 份短片。40 份标称 30 或 60 fps。首批在 CSV 中标为 `review=first`，后续分类表只列其余候选。
 
-首批 13 组可以把现有 17 组扩到 30 组。首批约需下载 4.87 GB，按建议帧数制备另需 22.93 GB。全部候选约需 75.45 GB 下载和 110.29 GB 裸流空间，其中 Xiph 的五份长游戏录像就占约 56 GB。优先选小文件，保留原生帧率。
+原提案首批约需下载 4.87 GB，按建议帧数制备另需 22.93 GB。全部候选约需 75.45 GB 下载和 110.29 GB 裸流空间，其中 Xiph 的五份长游戏录像就占约 56 GB。优先选小文件，保留原生帧率。
 
 ## Evidence and limits · 核验范围
 
