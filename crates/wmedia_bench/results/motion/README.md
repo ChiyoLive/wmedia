@@ -98,3 +98,17 @@ The [quality sweep](zero_search_quality.csv) reuses the pinned OpenH264 control.
 | screen1080 | −34.214 | −34.085 | −33.107 | 262.307 | 62.385 |
 
 Each column reports its own minimum for speed. All 18 quality comparisons and all 24 absolute throughput checks pass. All 24 relative throughput checks fail the 95% threshold. On game720 at 8 Mbps the candidate uses 0.911 CPU seconds per second of video versus 0.279 for OpenH264. Its median throughput is also unusually low for that CPU cost. Track CPU work and wall time independently in follow-up experiments.
+
+## ZeroLatency quiet bands
+
+Use the preceding search settings plus `WMEDIA_BENCH_QUIET=96`. This candidate includes the batched NEON axial search and the chroma DC shortcut. The 24 control stream hashes stayed identical after both kernel changes. Instruction counts below come from `/usr/bin/time -l` on a single 120-frame candidate process per input at 1080p and 8 Mbps, in billions. Concurrent work was permitted in this diagnostic.
+
+| Input | Search | Batched axial | Plus chroma DC |
+|---|---:|---:|---:|
+| camera | 59.68 | 56.20 | 54.24 |
+| game | 39.64 | 37.61 | 36.05 |
+| screen | 17.24 | 16.27 | 15.22 |
+
+The [quiet-band quality sweep](quiet_quality.csv) passes all 18 comparisons. The camera streams remain identical. SSIM gaps are −11.436% and −39.233% on game1080 and game720. Both screen curves improve slightly, to −34.545% and −30.918%. The policy uses one setting on all inputs. It requires a quiet band and 96 exact matches among 256 luma probes before it changes skip pricing and the search budget.
+
+The [paired repeats](quiet_timing.csv) cover the two screen inputs only. The [point report](quiet_summary.csv) shows seven of eight throughput passes. Screen720 at 1 Mbps reaches 572.061 fps, 61.119% of the reference. No overall speed pass.

@@ -763,6 +763,14 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.abr = Some(p);
     }
+    if let Ok(v) = env::var("WMEDIA_BENCH_QUIET") {
+        if track != EncodingMode::ZeroLatency {
+            return Err("quiet search requires ZeroLatency".into());
+        }
+        let mut p = wmedia_h264_enc::tuning::QuietSearch::default();
+        p.min_exact = v.parse()?;
+        tuning.motion.quiet = Some(p);
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_COARSE") {
         if track != EncodingMode::ZeroLatency {
             return Err("coarse search requires ZeroLatency".into());

@@ -203,12 +203,43 @@ impl Default for CoarseSearch {
     }
 }
 
+/// Bounds for independent Baseline and Main bands with little motion
+/// and many exact luma matches in the reconstructed reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QuietSearch {
+    /// Minimum exact matches among 256 staggered luma probes (1..=256).
+    pub min_exact: u16,
+    /// Cap on diamond iterations at each scale.
+    pub diamond_iterations: u8,
+    /// Cap on the divisor of the early exit threshold.
+    pub early_exit_divisor: u8,
+    /// Lower bound on the cost to trigger local partition search.
+    pub partition_threshold: u16,
+    /// Cap on the QP discount applied to the skip probe.
+    pub skip_discount: u8,
+}
+
+impl Default for QuietSearch {
+    fn default() -> Self {
+        Self {
+            min_exact: 96,
+            diamond_iterations: 1,
+            early_exit_divisor: 2,
+            partition_threshold: 240,
+            skip_discount: 0,
+        }
+    }
+}
+
 /// Integer and fractional motion search for P and the B search fallback. Costs are expressed in estimated bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MotionTuning {
     /// Extra vertical candidates for High P pictures. Off by default.
     pub scroll: Option<ScrollSearch>,
+    /// Reduce work in near-static, low-noise regions. Off by default.
+    pub quiet: Option<QuietSearch>,
     /// Reuse the temporal AQ motion fields to seed difficult High P blocks.
     /// Follows the source trajectory through queued B pictures.
     pub temporal_seed: bool,
@@ -263,6 +294,7 @@ impl Default for MotionTuning {
     fn default() -> Self {
         Self {
             scroll: None,
+            quiet: None,
             temporal_seed: false,
             cavlc_intra16: None,
             simple_skip_discount: 0,
@@ -481,6 +513,13 @@ impl H264Encoder {
                     || !(1..=16).contains(&s.diamond_iterations)
                     || s.early_exit_divisor == 0
                     || s.skip_qp_discount > 51
+            })
+            || tuning.motion.quiet.is_some_and(|s| {
+                self.bands[0].high()
+                    || !(1..=256).contains(&s.min_exact)
+                    || !(1..=16).contains(&s.diamond_iterations)
+                    || s.early_exit_divisor == 0
+                    || s.skip_discount > 51
             })
             || tuning.motion.early_exit_divisor == 0
             || tuning

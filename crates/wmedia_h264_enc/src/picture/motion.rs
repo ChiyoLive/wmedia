@@ -136,6 +136,7 @@ impl Picture {
         // Allow sparse changes such as a moving cursor. High requires
         // a stationary frame as well as a quiet band.
         let max_changed = self.search_policy.stationary_misses;
+        let mut exact = 0u16;
         self.quiet =
             self.independent && (!self.high || stationary) && r.width >= 64 && r.height >= 32 && {
                 let mut changed = 0u16;
@@ -145,9 +146,10 @@ impl Picture {
                     // Account for the reconstruction error already present
                     // in the local reference, without hiding large changes.
                     let qp = reference.meta[(y / 16) * (r.stride / 16) + x / 16].qp;
-                    if plane.data[y * plane.stride + x].abs_diff(r.pixels[y * r.stride + x])
-                        > qp.saturating_sub(18).clamp(8, 16)
-                    {
+                    let diff =
+                        plane.data[y * plane.stride + x].abs_diff(r.pixels[y * r.stride + x]);
+                    exact += u16::from(diff == 0);
+                    if diff > qp.saturating_sub(18).clamp(8, 16) {
                         changed += 1;
                         if changed > u16::from(max_changed) {
                             break;
@@ -156,6 +158,20 @@ impl Picture {
                 }
                 changed <= u16::from(max_changed)
             };
+        // A camera can be quiet under the QP-dependent change threshold
+        // while still carrying many small changes. Require direct matches
+        // before relaxing the skip probe and pruning search in this band.
+        if self.quiet
+            && !self.high
+            && let Some(policy) = self.search_policy.quiet
+            && exact >= policy.min_exact
+        {
+            let s = &mut self.search_policy;
+            s.simple_skip_discount = s.simple_skip_discount.min(policy.skip_discount);
+            s.diamond_iterations = s.diamond_iterations.min(policy.diamond_iterations);
+            s.early_exit_divisor = s.early_exit_divisor.min(policy.early_exit_divisor);
+            s.partition_threshold = s.partition_threshold.max(policy.partition_threshold);
+        }
         let range = self.range();
         for (i, hint) in self.hints.iter_mut().enumerate() {
             let x = i * STRIP;
@@ -1053,6 +1069,59 @@ fn source_scroll_requires_matching_strips_and_handles_cropped_rows() {
                 target[dst..dst + STRIP].copy_from_slice(&pixels[src..src + STRIP]);
             }
             assert_eq!(detects(&target), column != 0);
+        }
+    }
+}
+
+#[test]
+fn quiet_search_requires_exact_matches_and_remains_local() {
+    use crate::tuning::{MotionTuning, QuietSearch};
+    let size = wmedia_core::Video {
+        width: 64.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let reference = Picture::new(size, dsp);
+    let mut current = Picture::new(size, dsp);
+    current.independent = true;
+    let policy = MotionTuning {
+        simple_skip_discount: 12,
+        quiet: Some(QuietSearch::default()),
+        ..Default::default()
+    };
+    for (value, high, reduced) in [(0, false, true), (1, false, false), (0, true, false)] {
+        current.high = high;
+        current.search_policy = policy;
+        let pixels = [value; 64 * 32];
+        current.prepare_motion(
+            Plane {
+                data: &pixels,
+                stride: 64,
+            },
+            &reference,
+            true,
+        );
+        assert!(current.quiet);
+        if reduced {
+            let quiet = policy.quiet.unwrap();
+            assert_eq!(
+                current.search_policy.simple_skip_discount,
+                quiet.skip_discount
+            );
+            assert_eq!(
+                current.search_policy.diamond_iterations,
+                quiet.diamond_iterations
+            );
+            assert_eq!(
+                current.search_policy.partition_threshold,
+                quiet.partition_threshold
+            );
+            assert_eq!(
+                current.search_policy.early_exit_divisor,
+                quiet.early_exit_divisor
+            );
+        } else {
+            assert_eq!(current.search_policy, policy);
         }
     }
 }
