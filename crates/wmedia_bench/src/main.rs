@@ -806,6 +806,29 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         Some(v) if v == "1" => true,
         _ => return Err("expected WMEDIA_BENCH_PROJECTED=1".into()),
     };
+    if let Some(v) = env::var_os("WMEDIA_BENCH_SLICE_BALANCE") {
+        if track != EncodingMode::ZeroLatency {
+            return Err("slice balancing requires ZeroLatency".into());
+        }
+        let mut policy = wmedia_h264_enc::tuning::SliceBalance::default();
+        let mut fields = v.to_str().ok_or("invalid slice balance")?.split(',');
+        let mut next = || {
+            fields
+                .next()
+                .ok_or("expected interval,minimum_gain,skip,inter,intra,residual,split")
+        };
+        policy.interval = next()?.parse()?;
+        policy.minimum_gain = next()?.parse()?;
+        policy.skip = next()?.parse()?;
+        policy.inter = next()?.parse()?;
+        policy.intra = next()?.parse()?;
+        policy.residual = next()?.parse()?;
+        policy.split = next()?.parse()?;
+        if fields.next().is_some() {
+            return Err("unexpected slice balance parameters".into());
+        }
+        tuning.slice_balance = Some(policy);
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_PARTITION_FLOW") {
         let mut fields = v.to_str().ok_or("invalid partition flow")?.split(',');
         let mut next = || fields.next().ok_or("expected gain,limit,threshold");

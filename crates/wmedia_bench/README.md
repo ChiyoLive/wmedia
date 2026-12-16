@@ -53,6 +53,7 @@ For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records
 | `WMEDIA_BENCH_B_DEPENDENCY` | Future anchor protection in sixteenths of a QP step, requires temporal AQ and B pictures |
 | `WMEDIA_BENCH_ZERO_PENALTY` | Signed zero displacement penalty in estimated bits, `3` selects the current game weighting |
 | `WMEDIA_BENCH_SEARCH` | Diamond iterations, early exit divisor and partition threshold, default `4,5,180` |
+| `WMEDIA_BENCH_SLICE_BALANCE` | Optional ZeroLatency slice boundaries. `60,8,1,7,15,4,3` selects interval, minimum gain percentage, skip, inter, intra, residual and split costs |
 | `WMEDIA_BENCH_PARTITION_FLOW` | Optional P partition refinement. Use `10,4,0` for gain in eighths, correction limit in quarter pixels and minimum quadrant SATD in bit-price units |
 | `WMEDIA_BENCH_LIVE_BUDGET_US` | Positive Live receive budget in microseconds, off by default |
 

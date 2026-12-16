@@ -79,17 +79,23 @@ impl Band {
         if n > rows || n > 16 || (cfg!(target_arch = "wasm32") && n > 1) {
             return Err(Error::Range);
         }
+        Ok(Self::allocate(size, n, high, |i| rows * i / n))
+    }
+
+    // Boundaries are increasing macroblock row numbers, from zero to
+    // ceil(height / 16). Only the final band may contain a cropped row.
+    fn allocate(size: Video, n: u32, high: bool, row: impl Fn(u32) -> u32) -> Vec<Self> {
         let dsp = wmedia_dsp::h264::DspFns::detect();
-        let height = |i: u32| (16 * (rows * (i + 1) / n - rows * i / n)) as usize;
+        let height = |i: u32| (16 * (row(i + 1) - row(i))) as usize;
         (0..n)
             .map(|i| {
-                let first_row = rows * i / n;
-                let bottom = (16 * (rows * (i + 1) / n)).min(size.height.get());
+                let first_row = row(i);
+                let bottom = (16 * row(i + 1)).min(size.height.get());
                 let band = Video {
                     width: size.width,
                     height: (bottom - 16 * first_row)
                         .try_into()
-                        .map_err(|_| Error::Range)?,
+                        .expect("nonempty slice"),
                 };
                 let neighbours = [
                     if i > 0 { height(i - 1) } else { 0 },
@@ -101,7 +107,7 @@ impl Band {
                     p.high = high;
                     p
                 };
-                Ok(Self {
+                Self {
                     top: first_row as usize * 16,
                     size: band,
                     first: first_row * size.width.get().div_ceil(16),
@@ -115,9 +121,68 @@ impl Band {
                     middle: None,
                     reference: picture(),
                     rbsp: Vec::with_capacity(size.width.get() as usize),
-                })
+                }
             })
             .collect()
+    }
+
+    // Only run on committed immediate CAVLC P pictures. Estimate work
+    // from coded decisions, never from thread timing or future inputs.
+    pub fn balance(bands: &mut Vec<Self>, size: Video, policy: crate::tuning::SliceBalance) {
+        let n = bands.len();
+        let rows = size.height.get().div_ceil(16) as usize;
+        // Leave each adjacent band enough rows for the search margin.
+        const MIN_ROWS: usize = 4;
+        if rows <= n * MIN_ROWS {
+            return;
+        }
+        let mut cost = Vec::with_capacity(rows + 1);
+        cost.push(0u64);
+        let mut peak = 0;
+        for b in bands.iter() {
+            let start = cost[cost.len() - 1];
+            b.reference.append_row_costs(&mut cost, policy);
+            peak = peak.max(cost[cost.len() - 1] - start);
+        }
+        let mut cuts = vec![0];
+        let mut new_peak = 0;
+        for j in 1..=n {
+            let prev = cuts[j - 1];
+            let pos = if j == n {
+                rows
+            } else {
+                let target = cost[rows] * j as u64 / n as u64;
+                (prev + MIN_ROWS..=rows - (n - j) * MIN_ROWS)
+                    .min_by_key(|&r| cost[r].abs_diff(target))
+                    .expect("reserved rows for remaining slices")
+            };
+            new_peak = new_peak.max(cost[pos] - cost[prev]);
+            cuts.push(pos);
+        }
+        if new_peak * 100 >= peak * (100 - u64::from(policy.minimum_gain)) {
+            return;
+        }
+        let mut next = Self::allocate(size, n as u32, false, |i| cuts[i as usize] as u32);
+        for dst in &mut next {
+            for src in bands.iter() {
+                let top = src.top.max(dst.top);
+                let bottom = src.end_row().min(dst.end_row());
+                if top < bottom {
+                    dst.reference.copy_anchor_rows(
+                        &src.reference,
+                        top - dst.top,
+                        top - src.top,
+                        bottom - top,
+                    );
+                }
+            }
+        }
+        Self::link_anchors(&mut next);
+        *bands = next;
+    }
+
+    fn end_row(&self) -> usize {
+        self.top + (self.size.height.get() as usize).next_multiple_of(16)
     }
 
     // Always take the committed anchor, even if the last output was a B.
@@ -433,6 +498,10 @@ impl Band {
                 band.preserve_past();
             }
         }
+        Self::link_anchors(bands);
+    }
+
+    fn link_anchors(bands: &mut [Self]) {
         for i in 1..bands.len() {
             let (above, below) = bands.split_at_mut(i);
             Picture::link_rows(&mut above[i - 1].reference, &mut below[0].reference);

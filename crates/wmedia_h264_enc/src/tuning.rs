@@ -585,12 +585,49 @@ impl Default for DisposableRepeat {
     }
 }
 
+/// Split an immediate CAVLC picture by estimated work on a previous P picture.
+/// The slice count stays fixed. Costs are relative units per macroblock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SliceBalance {
+    /// Check after the first P picture of each GOP and every N pictures thereafter.
+    pub interval: u16,
+    /// Required reduction in peak estimated slice work, in percent (0..=99).
+    pub minimum_gain: u8,
+    /// Cost of a skipped block.
+    pub skip: u8,
+    /// Base cost of an inter block with no coded residual.
+    pub inter: u8,
+    /// Cost of an intra block.
+    pub intra: u8,
+    /// Extra cost for an inter block with coded residual.
+    pub residual: u8,
+    /// Extra cost when the block uses multiple motion vectors.
+    pub split: u8,
+}
+
+impl Default for SliceBalance {
+    fn default() -> Self {
+        Self {
+            interval: 60,
+            minimum_gain: 8,
+            skip: 1,
+            inter: 7,
+            intra: 15,
+            residual: 4,
+            split: 3,
+        }
+    }
+}
+
 /// Codec-local tuning. Start from the measured defaults and override individual values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Tuning {
     /// Optional ABR debt recovery and soft feedback ceiling.
     pub abr: Option<AbrTuning>,
+    /// Optional deterministic load balancing for multi-slice ZeroLatency CAVLC.
+    pub slice_balance: Option<SliceBalance>,
     /// B-picture motion and direction pricing.
     pub b_prediction: BPrediction,
     /// Thresholds for one, two and three QP steps of temporal protection.
@@ -627,6 +664,7 @@ impl Default for Tuning {
     fn default() -> Self {
         Self {
             abr: None,
+            slice_balance: None,
             b_prediction: Default::default(),
             dependency_thresholds: [352, 704, 1408],
             b_dependency_strength: 0,
@@ -696,6 +734,15 @@ impl H264Encoder {
                 .motion
                 .partition_flow
                 .is_some_and(|p| !(1..=16).contains(&p.gain) || !(1..=4).contains(&p.limit))
+            || tuning.slice_balance.is_some_and(|b| {
+                self.bands.len() < 2
+                    || self.bands[0].high()
+                    || self.lookahead.is_some()
+                    || self.tools.entropy != crate::Entropy::Cavlc
+                    || b.interval == 0
+                    || b.minimum_gain >= 100
+                    || [b.skip, b.inter, b.intra].contains(&0)
+            })
             || tuning.motion.early_exit_divisor == 0
             || tuning
                 .vbv_skip

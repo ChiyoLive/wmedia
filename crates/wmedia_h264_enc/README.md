@@ -279,6 +279,8 @@ cargo test --locked --release -p wmedia_h264_enc --test intra -- --include-ignor
 
 Each slice owns its reference, entropy state and motion search. Multi-slice encoding uses scoped workers including the caller, with no global pool. AQ statistics are local to a slice. Prediction and filtering respect independent slice boundaries. A frame commits all references together after the complete packet fits the VBV budget. The optional contiguous reconstruction is assembled on first access. Slice count can change the encoded bytes and compression efficiency.
 
+For multi-slice ZeroLatency CAVLC, `tuning.slice_balance = Some(Default::default())` lets the next frame use different slice boundaries. The encoder estimates row costs from the first committed P picture in each GOP and every 60 pictures thereafter. It assigns extra cost to residuals and split motion, and only changes the layout when the estimated peak falls by more than 8%. Every slice retains at least four macroblock rows when rebalanced. Smaller pictures keep their initial layout. Reset restores equal row division. The slice count, worker limit and output order stay fixed. A new layout can change prediction and encoded bytes. The feature is off by default.
+
 ### Shared scheduling
 
 On native targets, enable the optional `rayon` feature (`h264_rayon` on the facade) and pass an application-owned `Arc<rayon_core::ThreadPool>` to `encoder.set_slice_pool(Some(pool))`. Multiple sessions can share the same fixed worker budget. Pass `None` to restore scoped workers. The pool schedules the existing slice partition, so a different worker count does not change the bitstream. A single-slice encoder always uses the caller. The encoder never initializes a global pool.
