@@ -720,6 +720,12 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     if let Some(v) = env::var_os("WMEDIA_BENCH_P_VECTOR_RATE") {
         tuning.motion.p_vector_rate = v.to_str().ok_or("invalid P vector price")?.parse()?;
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_CAVLC_I16") {
+        if track != EncodingMode::ZeroLatency || !tools.mode_decision {
+            return Err("CAVLC intra16 requires ZeroLatency modes".into());
+        }
+        tuning.motion.cavlc_intra16 = Some(v.to_str().ok_or("invalid intra16 threshold")?.parse()?);
+    }
     tuning.motion.temporal_seed = match env::var_os("WMEDIA_BENCH_TEMPORAL_SEED") {
         None => false,
         Some(v) if v == "1" && mb_tree => true,

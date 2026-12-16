@@ -10,6 +10,10 @@ The first buffered implementation uses a 32×18 luma preview, histogram changes 
 
 Queued controls take effect on their designated input. A buffered encode error is reported on receive and blocks further output until reset. Reset discards queued pictures and unapplied controls. The immediate mode returns a rejected input to the caller on encode failure.
 
+## Intra prediction in independent CAVLC slices
+
+With multiple CAVLC slices and mode decision enabled, `tuning.motion.cavlc_intra16 = Some(2)` allows one Intra16x16 prediction in place of sixteen Intra4x4 modes. The threshold is the largest horizontal or vertical change between adjacent luma samples, in units of the current SATD bit price. This applies to intra macroblocks in IDR and P pictures at QP 12 and above. The default `None` keeps the existing Intra4x4 path. Neither choice adds buffering.
+
 ## Scrolling screen captures
 
 For High profile, set `tuning.motion.scroll = Some(Default::default())` before calling `set_tuning`. A P picture can propose a longer vertical displacement when the normal strip search finds no translation. The full block still competes on prediction cost. `ScrollSearch` exposes the distance in luma pixels, the minimum mean change and the maximum relative error of a hint. The default policy reaches 256 pixels. In buffered modes the encoder checks adjacent input pictures for a common vertical shift in multiple strips. Live also recognizes a still window when every following preview differs by less than one luma unit on average. Only a matching window enables the extended reference margins. Immediate mode reserves them unconditionally when the policy is enabled.

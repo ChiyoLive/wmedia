@@ -166,6 +166,9 @@ pub struct MotionTuning {
     /// Reuse the temporal AQ motion fields to seed difficult High P blocks.
     /// Follows the source trajectory through queued B pictures.
     pub temporal_seed: bool,
+    /// Permit Intra16x16 in independent CAVLC slices with mode decision.
+    /// Maximum adjacent luma change in units of the SATD bit price.
+    pub cavlc_intra16: Option<u8>,
     /// Extra cost of zero motion, or of nonzero motion for negative values.
     /// Applies to priced searches. Zero preserves predictor-relative costs.
     pub zero_penalty: i8,
@@ -204,6 +207,7 @@ impl Default for MotionTuning {
         Self {
             scroll: None,
             temporal_seed: false,
+            cavlc_intra16: None,
             zero_penalty: 0,
             p_vector_rate: 16,
             diamond_iterations: 4,

@@ -777,6 +777,19 @@ impl Picture {
                 self.older_candidate(old, idx, recent, &trial.src, qp, decision.inter_cost)
             });
             let (mut candidate, mut challenger) = decision.shortlist(rdo, edge, qp);
+            if self.independent
+                && state.is_none()
+                && tools.mode_decision
+                && qp >= 12
+                && candidate.inter.is_none()
+                && let Some(multiplier) = self.search_policy.cavlc_intra16
+            {
+                trial.load(&self.y, y, mx, my);
+                if u32::from(trial.edge_strength()) <= decision::lambda(qp) * u32::from(multiplier)
+                {
+                    candidate.basis = Basis::Intra16;
+                }
+            }
             if let Some(p) = alternate {
                 // A cached predictor belongs to the most recent reference.
                 trial.mv = None;
@@ -1089,7 +1102,7 @@ impl Picture {
             if basis != Basis::Intra16 {
                 c.writer(w).intra(neighbours, p_slice, false);
             }
-        } else {
+        } else if basis != Basis::Intra16 {
             w.ue(if p_slice { 5 } else { 0 });
         }
         let mut luma = [[0; 16]; 16];
@@ -1299,6 +1312,15 @@ impl Picture {
             if pattern != 0 || whole.is_some() {
                 c.writer(w).qp_delta(delta, previous_delta);
             }
+        } else if let Some(block) = &whole {
+            // Intra16x16 folds luma AC and chroma CBP into mb_type.
+            let code = 1
+                + u32::from(block.mode)
+                + 4 * u32::from(pattern >> 4)
+                + if pattern & 15 != 0 { 12 } else { 0 };
+            w.ue(code + if p_slice { 5 } else { 0 });
+            w.ue(chroma_mode as u32);
+            w.se(i32::from(delta));
         } else {
             if intra {
                 cavlc::intra_pattern(w, pattern)?;
@@ -1312,19 +1334,35 @@ impl Picture {
         #[cfg(feature = "residual-stats")]
         let start = state.as_deref().map_or(0, |c| c.position(w));
         if let Some(block) = whole {
-            let mut writer = state.as_mut().expect("High requires CABAC").writer(w);
-            let [a, b] = neighbours.map(|n| n.is_none_or(|m| m.pcm || m.luma_dc));
-            self.meta[idx].luma_dc = writer.intra16_residual(&block.dc, a, b) != 0;
-            let pitch = self.y.stride / 4;
-            for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
-                let pos = (my + dy) / 4 * pitch + (mx + dx) / 4;
-                self.y.counts[pos] = if block.ac {
-                    let left = mx + dx == 0 || self.y.counts[pos - 1] != 0;
-                    let top = my + dy == 0 || self.y.counts[pos - pitch] != 0;
-                    writer.intra16_residual(&luma[i][1..], left, top)
-                } else {
-                    0
-                };
+            if let Some(c) = state.as_mut() {
+                let mut writer = c.writer(w);
+                let [a, b] = neighbours.map(|n| n.is_none_or(|m| m.pcm || m.luma_dc));
+                self.meta[idx].luma_dc = writer.intra16_residual(&block.dc, a, b) != 0;
+                let pitch = self.y.stride / 4;
+                for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
+                    let pos = (my + dy) / 4 * pitch + (mx + dx) / 4;
+                    self.y.counts[pos] = if block.ac {
+                        let left = mx + dx == 0 || self.y.counts[pos - 1] != 0;
+                        let top = my + dy == 0 || self.y.counts[pos - pitch] != 0;
+                        writer.intra16_residual(&luma[i][1..], left, top)
+                    } else {
+                        0
+                    };
+                }
+            } else {
+                // The DC block uses the same nC as the upper-left AC block.
+                // Each AC write below replaces its own count, even if absent.
+                self.y.write_block(w, mx, my, Some(&block.dc), None, true)?;
+                for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
+                    self.y.write_block(
+                        w,
+                        mx + dx,
+                        my + dy,
+                        block.ac.then_some(&luma[i][1..]),
+                        None,
+                        true,
+                    )?;
+                }
             }
         } else if large {
             let stride = self.y.stride / 4;

@@ -121,7 +121,7 @@ fn aq_roundtrip() {
 }
 
 fn verify_tools(w: usize, h: usize, qps: &[u8], live: bool, tools: CodingTools) {
-    verify_slices(w, h, qps, live, tools, None)
+    verify_slices(w, h, qps, live, tools, None, None)
 }
 
 #[test]
@@ -141,6 +141,7 @@ fn sliced_high_roundtrip() {
             true,
             tools,
             std::num::NonZeroU8::new(slices).map(|count| (count, true)),
+            None,
         );
     }
 }
@@ -162,6 +163,29 @@ fn sliced_baseline_and_main_roundtrip() {
             true,
             tools,
             Some((4.try_into().unwrap(), false)),
+            None,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn cavlc_intra16_roundtrip() {
+    let tools = CodingTools {
+        entropy: Entropy::Cavlc,
+        subpixel: true,
+        mode_decision: true,
+        variance_aq: true,
+    };
+    for threshold in [0, 2, 255] {
+        verify_slices(
+            82,
+            130,
+            &[11, 12, 24, 35, 51],
+            true,
+            tools,
+            Some((4.try_into().unwrap(), false)),
+            Some(threshold),
         );
     }
 }
@@ -173,6 +197,7 @@ fn verify_slices(
     live: bool,
     tools: CodingTools,
     slices: Option<(std::num::NonZeroU8, bool)>,
+    cavlc_intra16: Option<u8>,
 ) {
     let size = size(w as u32, h as u32);
     let base = TimeBase::new(1001, 30000).unwrap();
@@ -210,6 +235,11 @@ fn verify_slices(
             IntraEncoder::new(size, base, base, qp)
         }
         .unwrap();
+        if let Some(threshold) = cavlc_intra16 {
+            let mut tuning = enc.tuning();
+            tuning.motion.cavlc_intra16 = Some(threshold);
+            enc.set_tuning(tuning).unwrap();
+        }
         for frame in 0..frames {
             let mut input = pool.try_acquire().unwrap();
             for (i, (pw, ph)) in [(w, h), (w / 2, h / 2), (w / 2, h / 2)]
