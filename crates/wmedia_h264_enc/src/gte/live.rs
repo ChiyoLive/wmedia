@@ -14,8 +14,11 @@ use wmedia_h264::Slice;
 
 #[path = "geometry.rs"]
 mod geometry;
+#[path = "sharing.rs"]
+mod sharing;
 #[path = "tpl.rs"]
 mod tpl;
+pub(crate) use sharing::Probe;
 
 const COLS: usize = 120;
 const BYTES: usize = 1920 * 1080 * 3 / 2;
@@ -437,6 +440,11 @@ fn live_pairs() {
     let (windows, csv) = manifest(&frames, out);
     let path = out.join("manifest.csv");
     let collect = match std::env::var("WMEDIA_GTE_STAGE").unwrap().as_str() {
+        "sharing" => {
+            std::fs::write(path, csv).unwrap();
+            sharing::run(&frames, &windows, &mut file, tb, out);
+            return;
+        }
         "tpl" => {
             std::fs::write(path, csv).unwrap();
             tpl::run(&frames, &windows, &mut file, out);

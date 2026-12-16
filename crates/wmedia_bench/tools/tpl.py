@@ -12,16 +12,14 @@ from gte_report import (ARCHIVE, B, CONTROLS, audit, check, decision, group, pre
 RESULTS = ARCHIVE.parent / "tpl"
 
 
-def collect(folder):
-    folder.mkdir(parents=True, exist_ok=False)
-    runs, features, timings = [], [], []
+def controls_for(stage, workspace):
     controls = {r["clip"]: r for r in read(ARCHIVE / "runs.csv")}
     for name, row, source in inputs():
-        out = ROOT / "target/gte2" / name
+        out = workspace / name
         out.mkdir(parents=True, exist_ok=True)
         old = controls[name]
         check(row["pixel_sha256"] == old["input_sha256"] and row["fps"] == old["fps"], name)
-        log, elapsed, cpu, rss = measure("tpl", out, source, row["fps"])
+        log, elapsed, cpu, rss = measure(stage, out, source, row["fps"])
         check("test result: ok. 1 passed" in log.read_text(), log)
         for file in ("control.csv", "manifest.csv"):
             expected = [r for r in read(ARCHIVE / file) if r["clip"] == name]
@@ -34,12 +32,20 @@ def collect(folder):
         with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
             decoded = hashlib.file_digest(proc.stdout, "sha256").hexdigest()
             check(proc.wait() == 0 and decoded == recon, (name, "decoder"))
-        runs.append(dict(clip=name, fps=row["fps"], input_sha256=row["pixel_sha256"],
-                         stream_sha256=stream, recon_sha256=recon, decoded_sha256=decoded,
-                         wall_s=f"{elapsed:.3f}", cpu_s=f"{cpu:.3f}", peak_mib=f"{rss:.3f}"))
+        receipt = dict(clip=name, fps=row["fps"], input_sha256=row["pixel_sha256"],
+                       stream_sha256=stream, recon_sha256=recon, decoded_sha256=decoded,
+                       wall_s=f"{elapsed:.3f}", cpu_s=f"{cpu:.3f}", peak_mib=f"{rss:.3f}")
+        print(f"{name}: matched control and FFmpeg, {elapsed:.2f}s", flush=True)
+        yield name, out, receipt
+
+
+def collect(folder):
+    folder.mkdir(parents=True, exist_ok=False)
+    runs, features, timings = [], [], []
+    for name, out, receipt in controls_for("tpl", ROOT / "target/gte2"):
+        runs.append(receipt)
         features.extend(dict(clip=name, **r) for r in read(out / "tpl.csv"))
         timings.extend(dict(clip=name, **r) for r in read(out / "timings.csv"))
-        print(f"{name}: matched control and FFmpeg, {elapsed:.2f}s", flush=True)
     save(folder / "runs.csv", runs)
     save(folder / "features.csv", features)
     save(folder / "timings.csv", timings)
@@ -68,7 +74,7 @@ def join(labels, observations):
     check(not features, "unexpected features")
 
 
-def verify_runs(folder, labels):
+def verify_controls(folder):
     runs = group(read(folder / "runs.csv"), "clip")
     for baseline in read(ARCHIVE / "runs.csv"):
         name = baseline["clip"]
@@ -77,12 +83,17 @@ def verify_runs(folder, labels):
                   ("fps", "input_sha256", "stream_sha256", "recon_sha256")), name)
         check(run["decoded_sha256"] == run["recon_sha256"], ("decoder", name))
         check(all(float(run[k]) > 0 for k in ("wall_s", "cpu_s", "peak_mib")), name)
+    check(not runs, "unexpected receipts")
+
+
+def verify_runs(folder, labels):
+    verify_controls(folder)
     times = group(read(folder / "timings.csv"), "clip", "pts")
     for key in group(labels, "clip", "pts"):
         row, = times.pop(key)
         check(int(row["plane_bytes"]) == 3 * 1920 * 1080 and
               all(int(row[k]) > 0 for k in ("local_ns", "project_ns", "scratch_bytes")), key)
-    check(not runs and not times, "unexpected receipts")
+    check(not times, "unexpected timings")
 
 
 def report(folder, *, write=False):

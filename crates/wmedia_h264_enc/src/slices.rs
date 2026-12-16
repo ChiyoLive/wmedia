@@ -49,6 +49,8 @@ struct Inputs<'a> {
 pub(super) struct Job<'a> {
     #[cfg(test)]
     pub targets: &'a [u8],
+    #[cfg(test)]
+    pub probe: Option<(usize, &'a crate::gte::Probe)>,
     pub following_b: Option<&'a wmedia_core::Frame<Yuv420p>>,
     pub temporal: Option<&'a [i8]>,
     pub path: Option<&'a crate::lookahead::MotionPath<'a>>,
@@ -333,6 +335,11 @@ impl Inputs<'_> {
                 self.middle.ok_or(Error::Range)?
             } else {
                 self.reference
+            };
+            #[cfg(test)]
+            let job = Job {
+                probe: job.probe.map(|(_, probe)| (self.first as usize, probe)),
+                ..job
             };
             current.encode_b(
                 &mut writer,

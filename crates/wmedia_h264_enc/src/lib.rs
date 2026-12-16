@@ -461,6 +461,8 @@ impl H264Encoder {
             let job = slices::Job {
                 #[cfg(test)]
                 targets: &self.replay.targets,
+                #[cfg(test)]
+                probe: self.replay.probe.as_ref().map(|p| (0, p)),
                 following_b,
                 frame: &frame,
                 temporal,
@@ -565,6 +567,9 @@ impl H264Encoder {
             self.next_reference = (self.next_reference + 1) % 16;
         } else if let References::Bidirectional([_, remaining]) = references {
             let keep = branch == Branch::Left || remaining > 1 || dual;
+            // Re-evaluate a disposable B picture against the same anchors.
+            #[cfg(test)]
+            let keep = keep || self.replay.probe.is_some();
             for band in &mut self.bands {
                 band.present_b(keep)
             }

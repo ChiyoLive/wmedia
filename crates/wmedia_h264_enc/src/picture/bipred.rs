@@ -253,6 +253,27 @@ impl Picture {
                     trial.pred = saved;
                 }
             }
+            #[cfg(test)]
+            if let Some((first, probe)) = job.probe
+                && let Some(list) = probe.list(first + idx)
+            {
+                let mut aligned = [[[0u8; 16]; 16]; 2];
+                for (l, r) in [past, future].into_iter().enumerate() {
+                    let pos = [
+                        (x as i32 * 4 + pair[l].0) as usize,
+                        ((y + r.y.origin) as i32 * 4 + pair[l].1) as usize,
+                    ];
+                    r.y.dsp
+                        .luma_16x16(r.y.coded(), pos, &mut aligned[l])
+                        .unwrap();
+                }
+                probe.observe(qp, pair.map(|v| [v.0, v.1]), &trial.src, &aligned);
+                selected = [None; 2];
+                selected[list] = Some(pair[list]);
+                trial.pred = aligned[list];
+                // No split search may reintroduce the disabled list.
+                cost = 0;
+            }
             let delta = [0, 1].map(|i| selected[i].map(|v| v.minus(predictor[i])));
             let mut block = Block {
                 mv: [selected; 4],

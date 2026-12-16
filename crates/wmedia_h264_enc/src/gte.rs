@@ -1,9 +1,11 @@
 //! GTE diagnostics. Enumerate a tiny closed window or replay Live decisions.
 //! Test-only access lets us vary CQP without adding a production control.
 mod live;
+pub(crate) use live::Probe;
 
 #[derive(Default)]
 pub(crate) struct Replay {
+    pub probe: Option<Probe>,
     pub targets: Vec<u8>,
     pub decision: Option<(wmedia_h264::Slice, u32, bool, u8)>,
 }
