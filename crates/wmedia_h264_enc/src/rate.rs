@@ -98,6 +98,10 @@ impl Controller {
 
     // A longer reference interval and signalling two motion lists both
     // need headroom. At coarse QPs the adjacent P predictor costs less.
+    pub(super) fn gate_state(&self) -> (u8, u64) {
+        (self.qp, self.credit)
+    }
+
     pub fn pair_allowed(&self, ceiling: u8) -> bool {
         match self.mode {
             RateControl::Abr { vbv_buffer, .. } | RateControl::Cbr { vbv_buffer, .. } => {
