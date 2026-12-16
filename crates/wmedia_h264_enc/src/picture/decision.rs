@@ -168,7 +168,7 @@ impl Picture {
                 add(self.hints[x / super::motion::STRIP]);
             }
             for i in 0..4 {
-                add(reference.local_vector(plane, [x, y], i, p.mv[0]));
+                add(reference.local_vector(src, [x, y], i, p.mv[0]));
             }
         }
         // Scale vector signalling alone. Keep partition/intra screening
@@ -208,12 +208,22 @@ impl Picture {
                         } else {
                             bits(v.minus(pred))
                         };
-                        let error = (0..4).filter(|&k| covers(k)).map(|k| d[k]).sum::<u32>();
+                        let error = match shape {
+                            Shape::Whole => d.into_iter().sum(),
+                            Shape::Horizontal => d[part] + d[part + 1],
+                            Shape::Vertical => d[part] + d[part + 2],
+                            Shape::Quads => d[part],
+                        };
                         (error + ((rate * price * motion_rate + 8) >> 4), v)
                     })
                     .min_by_key(|c| c.0)
                     .unwrap();
                 cost += value;
+                // Remaining partitions can only add cost. Ties keep the
+                // earlier shape, so no predictors are needed past this point.
+                if cost >= best {
+                    break;
+                }
                 for i in 0..4 {
                     if covers(i) {
                         motion[i] = v;
@@ -260,8 +270,11 @@ impl Picture {
 }
 
 impl Component {
-    fn local_vector(&self, plane: Plane<'_>, [x, y]: [usize; 2], i: usize, seed: Mv) -> Mv {
-        let (bx, by) = (x + i % 2 * 8, y + i / 2 * 8);
+    fn local_vector(&self, src: &Luma16, [x, y]: [usize; 2], i: usize, seed: Mv) -> Mv {
+        // LumaTrial already extended cropped rows and columns. Gather the
+        // same sixteen visible samples once for all three search scales.
+        let (bx, by) = (i % 2 * 8, i / 2 * 8);
+        let samples = [0, 2, 4, 6].map(|dy| [0, 2, 4, 6].map(|dx| src[by + dy][bx + dx]));
         let mut best = Mv((seed.0 + 2) & !3, (seed.1 + 2) & !3);
         let mut score = u32::MAX;
         for step in [16, 8, 4] {
@@ -288,16 +301,12 @@ impl Component {
                     continue;
                 }
                 let mut sad = 0;
-                for dy in (0..8).step_by(2) {
-                    let row = (by + dy).min(self.height - 1) * plane.stride;
-                    let r = ((by + self.origin) as i32 + dy as i32 + v.1 / 4) as usize
-                        * self.stride
-                        + (bx as i32 + v.0 / 4) as usize;
-                    for dx in (0..8).step_by(2) {
-                        sad += u32::from(
-                            plane.data[row + (bx + dx).min(self.width - 1)]
-                                .abs_diff(self.pixels.data[r + dx]),
-                        );
+                let start = (ry as usize + by) * self.stride + rx as usize + bx;
+                for (j, row) in samples.iter().enumerate() {
+                    let pos = start + 2 * j * self.stride;
+                    let reference = &self.pixels.data[pos..pos + 7];
+                    for k in 0..4 {
+                        sad += u32::from(row[k].abs_diff(reference[2 * k]));
                     }
                     if sad >= score {
                         break;
@@ -490,6 +499,47 @@ impl Picture {
 mod tests {
     use super::*;
     use wmedia_core::Video;
+
+    #[test]
+    fn local_search_reuses_extended_samples_at_a_cropped_corner() {
+        let size = Video {
+            width: 26.try_into().unwrap(),
+            height: 26.try_into().unwrap(),
+        };
+        let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        let mut data = [255; 26 * 30];
+        for y in 16..26 {
+            for x in 16..26 {
+                data[y * 30 + x] = (x * 5 + y * 3) as u8;
+            }
+        }
+        let mut trial = super::super::LumaTrial::default();
+        trial.load(
+            &reference.y,
+            Plane {
+                data: &data,
+                stride: 30,
+            },
+            16,
+            16,
+        );
+        // Only two rows and columns of the last quadrant are visible.
+        // Translate all four quadrants four pixels to the left.
+        for y in 16..32 {
+            for x in 16..32 {
+                reference.y.pixels[y * 32 + x - 4] = data[y.min(25) * 30 + x.min(25)];
+            }
+        }
+        for i in 0..4 {
+            assert_eq!(
+                reference
+                    .y
+                    .local_vector(&trial.src, [16, 16], i, Mv::default()),
+                Mv(-16, 0)
+            );
+        }
+    }
+
     #[test]
     fn intra_probe_prices_local_means_and_requires_strict_improvement() {
         use super::super::{Basis, LumaTrial};
