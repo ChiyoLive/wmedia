@@ -1,0 +1,3 @@
+fixture,h_a,h_b,h_c,mi_ab,mi_ac,mi_bc,h_abc,common,pair_only
+common,2,2,2,1,1,1,4,1,0
+pairs,2,2,2,1,1,1,3,0,3

@@ -8,6 +8,8 @@ The [GTE-2 reconstruction experiment](tpl/README.md) measures error propagation.
 [GTE-6](joint/README.md) compares temporal QP, structural distortion and B direction RDO in Live and [matched P+B replays](joint/replay.md).
 [GTE-6.1](topology/README.md) tests PP versus BP scheduling and independent low-credit recovery.
 
+The second phase begins with [G1.0 and G1.1 source recovery](g1/README.md).
+
 Does varying QP across pictures help once we have already selected the best
 uniform QP for the same window? This [test-only experiment](../../../wmedia_h264_enc/src/gte.rs)
 at `3f826eb` isolates that question before introducing geometric features.

@@ -2,9 +2,11 @@
 
 English | [简体中文](RESEARCH.zh.md) · [Design targets](../../DESIGN.md#41-measurable-target) · [Acceptance protocol](../wmedia_bench/results/tracks_protocol.md)
 
-**Research question.** If we spend extra bits on a reference block, how many dependent pictures can reach the same quality at a lower total cost? Can we estimate this marginal value within a bounded window and use it to choose references, partitions, motion candidates and quantization?
+**Research question.** Which information can be reused across source pictures? Where would extra reference bits lower the total window cost? What can geometry add beyond pairwise matching and conventional coding methods?
 
-**Progress.** R1–R6.1 are complete. The default Live configuration remains unchanged. R6 found a benefit from B direction RDO on fixed windows, with limited opportunities on the natural schedule. R6.1 retained the original scheduler and added opt-in VBV recovery. The [experiment archive](../wmedia_bench/results/gte/README.md) records the evidence behind these decisions.
+**Progress.** [G1.0 and G1.1](../wmedia_bench/results/gte/g1/README.md) passed synthetic recovery. Pairwise alignment matched or beat the primary tracker on all five primary scenes. Keep this control for G1.2. Geometric cost and compression remain untested.
+
+**History.** R1–R6.1 are complete. The default Live configuration remains unchanged. R6 found a benefit from B direction RDO on fixed windows, with limited opportunities on the natural schedule. R6.1 retained the original scheduler and added opt-in VBV recovery. The [experiment archive](../wmedia_bench/results/gte/README.md) records the evidence behind these decisions.
 
 ## Branch plan
 
@@ -13,7 +15,7 @@ The former `codex/gte-h264-macos` branch was fast-forwarded into `codex/h264-mac
 | Branch | Purpose | Next step |
 |---|---|---|
 | `codex/h264-macos` | Deliver a maintainable Rust software encoder. Prioritize Live and evaluate each mode against its own quality, throughput and resource targets | Continue the P2 milestones with R7. Hold coding decisions fixed and measure the end-to-end benefit of frame scheduling, analysis reuse and SIMD |
-| `research/gte-h264` | Explore the Geometric Tensor Encoder. Analysis, search and decisions may be redesigned freely within the constraints of a standard H.264 stream and verifiable reconstruction | Begin G1 by studying shared information in source video, its spatiotemporal geometry and its ability to predict actual rate-distortion cost |
+| `research/gte-h264` | Explore the Geometric Tensor Encoder. Analysis, search and decisions may be redesigned freely within the constraints of a standard H.264 stream and verifiable reconstruction | G1.2 compares pairwise alignment and multi-frame sharing to isolate the contribution of geometric cost |
 
 G1 proposes sharing relationships from source pictures before asking how efficiently H.264 can express them. Keep the existing encoder as a control and derive those relationships independently of its chosen macroblocks and references. Expensive offline searches can estimate the opportunity within a finite candidate set. Compare geometric features against simple predictors, report analysis costs and distinguish hypotheses inspired by the papers from refinements of established coding methods.
 
@@ -230,4 +232,6 @@ Archive commands, commit, machine and build settings, input hashes, parameter ch
 | GTE-6 / R6 | Complete, no qualifying Live arm | [P+B costs](../wmedia_bench/results/gte/joint/group_scores.csv) and [Live curves](../wmedia_bench/results/gte/joint/curves.csv). Keep the direction trial for comparison |
 | GTE-6.1 / R6.1 | Complete, original scheduler retained | [Topology and VBV recovery](../wmedia_bench/results/gte/topology/README.md) were evaluated separately. Recovery remains opt-in |
 | R7 | Engineering, pending | Evaluate scheduling, shared analysis and SIMD against the same serial decisions |
-| G1 | Research, pending | Define sharing from source pictures and test whether geometric cost predicts coding gains |
+| G1.0 | Complete | [Four-level observations](../wmedia_bench/results/gte/g1/bits.csv) recovered one three-way source versus three pair-only sources. Joint entropy was 4 and 3 bits respectively under a known bit-plane representation |
+| G1.1 | 5/5 primary scenes passed | Across [54 samples](../wmedia_bench/results/gte/g1/summary.csv), primary scene F1 was 0.969–1.000. Repeated texture scored 0.292 and the blend 0.004. Exploratory short steps with reconnection scored 0.957 on repeats against 0.980 for adjacent tracking. [Eight dev works](../wmedia_bench/results/gte/g1/development.csv) measure coverage only |
+| G1.2 | Pending | Fix candidates and compute. Retain pairwise brightness alignment and adjacent tracking. Isolate multi-source representation from geometric cost |
