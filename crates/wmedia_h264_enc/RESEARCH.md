@@ -4,7 +4,7 @@ English | [简体中文](RESEARCH.zh.md) · [Design targets](../../DESIGN.md#41-
 
 **Research question.** If we spend extra bits on a reference block, how many dependent pictures can reach the same quality at a lower total cost? Can we estimate this marginal value within a bounded window and use it to choose references, partitions, motion candidates and quantization?
 
-**Progress.** R1–R6 are complete. The default Live configuration remains unchanged. R6 found a benefit from B direction RDO on fixed windows, with limited opportunities on the natural schedule. R7 will evaluate parallelism and kernel costs with decisions fixed. R1–R7 remain within the existing P2 milestones. Keep raw data in the [benchmark results directory](../wmedia_bench/results/).
+**Progress.** R1–R6.1 are complete. The default Live configuration remains unchanged. R6 found a benefit from B direction RDO on fixed windows, with limited opportunities on the natural schedule. R6.1 retained the original scheduler and added opt-in VBV recovery. R7 will evaluate parallelism and kernel costs with decisions fixed. R1–R7 remain within the existing P2 milestones. Keep raw data in the [benchmark results directory](../wmedia_bench/results/).
 
 ## GTE architecture hypothesis
 
@@ -133,6 +133,8 @@ Freeze `1d7e69f`, the four GTE development works and the original 2/4/8/16 Mbps 
 Replay the 32 R3 prefixes at 8 Mbps. Compare display-order PP and BP over exactly two new pictures at the same anchor QP, then repeat BP at the capped +9 B offset. Charge actual bits at a common anchor price and visible YUV SSE. Match BP to R6 and decode every branch independently. Measure the regret of a cheap preview decision against always PP and always BP. No actual trial output may enter preview selection.
 
 Test a dynamic Live choice with ordinary rate and boundary checks. For a broader follow-up require valid matched curves on at least three works with lower SSIM and VMAF BD-rate on three, PSNR regression at most 1% on average, no new failures and at least 95% mean paired 8 Mbps throughput. Count missing points as failures. Treat EXVS recovery separately. Compare to existing low-credit skip relaxation, check retries and drain, verify every packet and decoded picture, and require unchanged hashes at previously successful control points before keeping any automatic fallback. No frame drops, filler shortcuts or extra credit. Validation and test stay sealed.
+
+**Result.** In the [topology replay](../wmedia_bench/results/gte/topology/README.md), BP won 7/32 matched windows at equal QP and 13/32 at a capped +9 B offset. The preview selected eight losses in each comparison. In Live, none of three complete curves improved on both SSIM and VMAF. Mean paired throughput was 1.041×. Keep the current scheduler. Separately, `VbvSkip::after_overflow` allowed EXVS at 2 Mbps to drain after one additional QP 51 retry, preserving all 15 successful control hashes. The two-second clip spent initial credit and averaged 2.82 Mbps. The option can obscure motion and stays off by default. The original missing point remains a failure in the scheduler comparison.
 
 ## Decision model and implementation boundaries
 
