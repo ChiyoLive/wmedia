@@ -657,6 +657,7 @@ impl Picture {
         reference: Option<&Self>,
         older: Option<&Self>,
         job: crate::slices::Job<'_>,
+        first: usize,
     ) -> Result<Trial, Error> {
         let crate::slices::Job {
             qp,
@@ -740,7 +741,14 @@ impl Picture {
             }
             let delta = qp as i8 - previous_qp as i8;
             let pred = reference.map(|r| {
-                let mut p = self.search(r, y, [mx, my], idx, tools.subpixel, qp);
+                let mut p = self.search(
+                    r,
+                    y,
+                    [mx, my],
+                    tools.subpixel,
+                    qp,
+                    job.path.map(|p| (p, first + idx)),
+                );
                 if older.is_some() {
                     p.index = motion::Reference::Recent;
                 }

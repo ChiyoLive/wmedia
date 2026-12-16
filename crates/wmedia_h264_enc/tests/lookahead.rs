@@ -897,6 +897,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             policy.b_dependency_strength = 16;
             policy.inter8_rate = 16;
             policy.structural_rdo = 16;
+            policy.motion.temporal_seed = true;
             #[cfg(feature = "residual-stats")]
             assert_eq!(enc.residual_bits_q8(), None);
             policy.motion.subpartition_cost = Some(3);

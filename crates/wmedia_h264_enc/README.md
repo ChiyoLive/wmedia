@@ -34,6 +34,8 @@ After choosing Live or Recording, call `encoder.set_mb_tree(true)?` before submi
 
 A low-resolution motion search estimates how much future pictures depend on each block. The encoder combines a bounded temporal QP reduction with spatial AQ on reference pictures. It stops propagation at detected cuts, forced and periodic IDRs and bitrate changes. Short tails use only the remaining inputs. The base estimate follows adjacent display frames. With temporal AQ and B pictures enabled, a positive `Tuning::b_dependency_strength` adds protection to the scheduled future P anchor. Each B preview compares its motion matches against the reconstructed past and the source of that future anchor. The strength is in sixteenths of a QP step per full dependency. Zero skips this extra analysis.
 
+With temporal AQ enabled, `tuning.motion.temporal_seed = true` lets High-profile P search trace a block through the queued source frames to its previous anchor. A scene boundary or an unreliable link cancels the trace. Difficult blocks test the resulting vector against the reconstructed reference before starting the diamond search. This option adds no lookahead or retained pixel buffers. It defaults to off.
+
 ## Motion-aware Live startup
 
 Set `tuning.live_startup = Some(Default::default())` for Live ABR with RDO. Before the first IDR, the encoder counts changes of at least 12 luma levels that reach 200% of local detail or immediately precede a near-repeat. It stops at cuts, forced or periodic IDRs and bitrate changes. The first qualifying transition alone earns no adjustment. Each additional one contributes one ninth of the maximum 16 QP steps, rounded down after summing. Short tails keep the same denominator.

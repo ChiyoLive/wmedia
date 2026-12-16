@@ -158,6 +158,9 @@ impl Default for IntraProbe {
 pub struct MotionTuning {
     /// Extra vertical candidates for High P pictures. Off by default.
     pub scroll: Option<ScrollSearch>,
+    /// Reuse the temporal AQ motion fields to seed difficult High P blocks.
+    /// Follows the source trajectory through queued B pictures.
+    pub temporal_seed: bool,
     /// Extra cost of zero motion, or of nonzero motion for negative values.
     /// Applies to priced searches. Zero preserves predictor-relative costs.
     pub zero_penalty: i8,
@@ -195,6 +198,7 @@ impl Default for MotionTuning {
     fn default() -> Self {
         Self {
             scroll: None,
+            temporal_seed: false,
             zero_penalty: 0,
             p_vector_rate: 16,
             diamond_iterations: 4,

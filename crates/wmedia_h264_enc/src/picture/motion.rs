@@ -440,10 +440,11 @@ impl Picture {
         reference: &'a Picture,
         plane: Plane<'_>,
         [x, y]: [usize; 2],
-        index: usize,
         subpixel: bool,
         qp: u8,
+        path: Option<(&crate::lookahead::MotionPath<'_>, usize)>,
     ) -> Prediction<'a> {
+        let index = y / 16 * (self.y.stride / 16) + x / 16;
         let (predictor, skip) = self.predictors(index);
         let price = if self.priced_search() {
             // Very coarse quantizers should not suppress the search for a
@@ -523,6 +524,14 @@ impl Picture {
         let seeded = self.high && lowest > price * 64;
         if seeded {
             let cols = r.stride / 16;
+            if let Some((path, global)) = path
+                && let Some([dx, dy]) = path.displacement(global, cols)
+                && (dx != 0 || dy != 0)
+                && Mv(dx, dy) != best
+                && Mv(dx, dy) != hint
+            {
+                evaluate(Mv(dx, dy), &mut best, &mut lowest);
+            }
             let right = index % cols + 1 < cols;
             let at = |field: &[Option<[Mv; 4]>], i: usize, part: usize| {
                 field.get(i).copied().flatten().map(|m| m[part])
@@ -800,7 +809,7 @@ fn shared_hint_recovers_long_pan_without_widening_local_probes() {
     reference.high = true;
     current.prepare_motion(plane, &reference, false);
     assert_eq!(current.hints[0], Mv(-100, 0));
-    let candidate = current.search(&reference, plane, [64, 48], 52, true, 30);
+    let candidate = current.search(&reference, plane, [64, 48], true, 30, None);
     assert_eq!(candidate.mv, [Mv(-100, 0); 4]);
 }
 
@@ -836,9 +845,9 @@ fn motion_crosses_slice_edges_but_reconstruction_keeps_local_rows() {
                     stride: 16,
                 },
                 [0, 0],
-                0,
                 true,
                 20,
+                None,
             );
             assert_eq!(p.mv, [Mv(0, offset * 4); 4]);
             let uv = center.uv[1].predict(0, if offset < 0 { 0 } else { 4 }, p.mv[0], true);
@@ -880,7 +889,7 @@ fn motion_boundary_can_recover_a_non_median_translation() {
     current.motion[idx - 6] = Some([zero; 4]);
     current.motion[idx - 5] = Some([shift; 4]);
     assert_eq!(current.predictors(idx), (zero, zero));
-    let search = |p: &mut Picture, r: &Picture| p.search(r, plane, [32, 16], idx, true, 30).mv;
+    let search = |p: &mut Picture, r: &Picture| p.search(r, plane, [32, 16], true, 30, None).mv;
     assert_eq!(search(&mut current, &reference), [shift; 4]);
     current.motion[idx - 5] = None;
     reference.motion[idx + 1] = Some([shift; 4]);
@@ -971,7 +980,7 @@ fn scroll_hint_crosses_both_slice_boundaries_with_odd_distance_and_stride() {
         let expected = Mv(0, dy * 4);
         assert_eq!(current.hints[0], expected);
         let y = if dy < 0 { 0 } else { 112 };
-        let p = current.search(&middle, plane, [16, y], y / 16 * 8 + 1, true, 26);
+        let p = current.search(&middle, plane, [16, y], true, 26, None);
         assert_eq!(p.mv, [expected; 4]);
         current.prepare_motion(middle.y.view(), &middle, false);
         assert_eq!(current.hints[0], Mv::default());

@@ -202,7 +202,7 @@ impl Picture {
             // anchor displacement to infer a corresponding list 1 candidate.
             if cost > u32::from(job.b_prediction.local_search) * 256 {
                 let mv = self
-                    .search(past, planes[0], [x, y], idx, job.tools.subpixel, qp)
+                    .search(past, planes[0], [x, y], job.tools.subpixel, qp, None)
                     .mv[0];
                 let other = colocated.map_or(predictor[1], |v| mv.minus(v[0]));
                 let saved = trial.pred;

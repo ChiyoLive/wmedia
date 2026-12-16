@@ -27,6 +27,7 @@ For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records
 | `WMEDIA_BENCH_P_VECTOR_RATE` | Recent-reference P vector price in sixteenths of the SATD bit price, 0–16, default 16 |
 | `WMEDIA_BENCH_INTER8_RATE` | P-picture 8×8 luma trellis weight in sixteenths of the RDO price, zero disables, requires RDO |
 | `WMEDIA_BENCH_STRUCTURAL_RDO` | Contrast normalization of reconstructed luma AC error, 0 (default) to 16 (full weight). Requires RDO |
+| `WMEDIA_BENCH_TEMPORAL_SEED` | Set to `1` to trace P search seeds through the queued motion fields. Requires temporal AQ |
 | `WMEDIA_BENCH_B_PARTITION` | Estimated price per additional B partition, requires B pictures |
 | `WMEDIA_BENCH_P_SUB` | Estimated price per P subdivision below 8×8, requires RDO |
 | `WMEDIA_BENCH_B_PYRAMID` | Reference midpoint QP offset, requires `-b3` and reserves two initial DTS slots |

@@ -173,6 +173,46 @@ impl Link {
     }
 }
 
+// Trace a P anchor back across up to three queued B pictures. A missing
+// field denotes a boundary, so never extrapolate through it.
+pub(crate) struct MotionPath<'a> {
+    fields: [&'a [Link]; 4],
+    len: usize,
+}
+
+impl<'a> MotionPath<'a> {
+    pub(super) fn new(queue: &'a VecDeque<Entry>, count: usize) -> Self {
+        let mut fields: [&[Link]; 4] = [&[]; 4];
+        for i in 0..=count {
+            fields[i] = &queue[count - i].analysis.links;
+        }
+        Self {
+            fields,
+            len: count + 1,
+        }
+    }
+
+    pub(crate) fn displacement(&self, index: usize, cols: usize) -> Option<[i32; 2]> {
+        let (mut dx, mut dy) = (0i32, 0i32);
+        for field in &self.fields[..self.len] {
+            // A quarter-resolution pixel spans a quarter of a macroblock.
+            // Round the cumulative displacement only at each field lookup.
+            let x = (index % cols).checked_add_signed(((dx + 2) >> 2) as isize)?;
+            let y = (index / cols).checked_add_signed(((dy + 2) >> 2) as isize)?;
+            if x >= cols {
+                return None;
+            }
+            let link = field.get(y * cols + x)?;
+            if link.weight == 0 {
+                return None;
+            }
+            dx += i32::from(link.dx);
+            dy += i32::from(link.dy);
+        }
+        Some([dx * 16, dy * 16])
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Field {
     links: Vec<Link>,
@@ -560,6 +600,31 @@ mod tests {
         assert_eq!(push(4, false), [32, 48, 64, 80]);
         assert_eq!(push(5, true), [0; 4]);
         assert_eq!(push(6, false), [32, 0, 0, 0]);
+    }
+
+    #[test]
+    fn temporal_seed_tracks_the_displaced_block_and_stops_at_boundaries() {
+        let mut newer = [Link::default(); 6];
+        let mut older = newer;
+        newer[4] = Link {
+            dx: 3,
+            dy: -4,
+            weight: 180,
+        };
+        older[2] = Link {
+            dx: -1,
+            dy: 0,
+            weight: 120,
+        };
+        let mut path = MotionPath {
+            fields: [&newer, &older, &[], &[]],
+            len: 2,
+        };
+        // (3 - 1, -4) preview samples in quarter-luma units.
+        assert_eq!(path.displacement(4, 3), Some([32, -64]));
+        assert_eq!(path.displacement(3, 3), None);
+        path.len = 3;
+        assert_eq!(path.displacement(4, 3), None);
     }
 
     #[test]

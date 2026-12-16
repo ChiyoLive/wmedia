@@ -2,6 +2,7 @@
 use super::{Analysis, Error, Frame, H264Encoder, Output, Packet, Slice, Video, Yuv420p};
 use std::collections::VecDeque;
 mod tree;
+pub(crate) use tree::MotionPath;
 
 /// Frame buffering policy, independent of profile and search effort.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -574,6 +575,9 @@ impl Lookahead {
             } else {
                 next.analysis.offsets()
             };
+            let path = search
+                .temporal_seed
+                .then(|| MotionPath::new(&self.queue, count));
             let mut packet = encoder.encode(
                 &next.frame,
                 Slice::Predicted(encoder.next_reference),
@@ -582,6 +586,7 @@ impl Lookahead {
                 Analysis::Anchor {
                     search,
                     temporal,
+                    path: path.as_ref(),
                     stationary: false,
                     startup_delta: 0,
                 },
@@ -652,6 +657,7 @@ impl Lookahead {
         } else {
             Slice::Predicted(encoder.next_reference)
         };
+        let path = (search.temporal_seed && !idr).then(|| MotionPath::new(&self.queue, 0));
         let mut packet = match encoder.encode(
             &head.frame,
             kind,
@@ -660,6 +666,7 @@ impl Lookahead {
             Analysis::Anchor {
                 search,
                 startup_delta,
+                path: path.as_ref(),
                 temporal: if flash && !idr {
                     None
                 } else {

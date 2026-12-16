@@ -48,6 +48,7 @@ struct Inputs<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct Job<'a> {
     pub temporal: Option<&'a [i8]>,
+    pub path: Option<&'a crate::lookahead::MotionPath<'a>>,
     pub references: References,
     pub branch: crate::Branch,
     pub role: Option<wmedia_h264::PyramidRole>,
@@ -261,7 +262,14 @@ impl Inputs<'_> {
                 scratch,
             )?
         } else {
-            current.encode(&mut writer, &frame, reference, older, job)?
+            current.encode(
+                &mut writer,
+                &frame,
+                reference,
+                older,
+                job,
+                self.first as usize,
+            )?
         };
         *rbsp = writer.finish_rbsp();
         if job.filter && matches!(trial, Trial::Complete { all_skip: false }) {

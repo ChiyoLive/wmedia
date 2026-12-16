@@ -95,6 +95,7 @@ enum Analysis<'a> {
     Anchor {
         search: tuning::MotionTuning,
         temporal: Option<&'a [i8]>,
+        path: Option<&'a lookahead::MotionPath<'a>>,
         stationary: bool,
         startup_delta: u8,
     },
@@ -410,15 +411,16 @@ impl H264Encoder {
         } else {
             None
         };
-        let (temporal, stationary, peer, search, startup_delta) = match analysis {
+        let (temporal, path, stationary, peer, search, startup_delta) = match analysis {
             Analysis::Anchor {
                 temporal,
+                path,
                 stationary,
                 search,
                 startup_delta,
-            } => (temporal, stationary, None, search, startup_delta),
+            } => (temporal, path, stationary, None, search, startup_delta),
             Analysis::Bidirectional(_, map, peer) => {
-                (map, false, peer, self.effective_motion_tuning(), 0)
+                (map, None, false, peer, self.effective_motion_tuning(), 0)
             }
         };
         // Seed the feedback QP before applying temporary picture offsets.
@@ -450,6 +452,7 @@ impl H264Encoder {
             let job = slices::Job {
                 frame: &frame,
                 temporal,
+                path,
                 references,
                 branch,
                 role,
@@ -682,6 +685,7 @@ impl Encoder for H264Encoder {
             Analysis::Anchor {
                 search: self.effective_motion_tuning(),
                 temporal: None,
+                path: None,
                 stationary: false,
                 startup_delta: 0,
             },

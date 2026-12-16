@@ -720,6 +720,11 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     if let Some(v) = env::var_os("WMEDIA_BENCH_P_VECTOR_RATE") {
         tuning.motion.p_vector_rate = v.to_str().ok_or("invalid P vector price")?.parse()?;
     }
+    tuning.motion.temporal_seed = match env::var_os("WMEDIA_BENCH_TEMPORAL_SEED") {
+        None => false,
+        Some(v) if v == "1" && mb_tree => true,
+        _ => return Err("expected WMEDIA_BENCH_TEMPORAL_SEED=1 with temporal AQ".into()),
+    };
     if let Some(v) = env::var_os("WMEDIA_BENCH_STRUCTURAL_RDO") {
         if !rdo {
             return Err("structural distortion requires RDO".into());
