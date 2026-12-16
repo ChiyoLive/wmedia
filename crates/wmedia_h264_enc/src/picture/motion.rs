@@ -1,6 +1,6 @@
 use super::{Component, Picture};
 use wmedia_core::Plane;
-use wmedia_dsp::h264::{Block, Diamond, Plane8, Sampling};
+use wmedia_dsp::h264::{Block, Plane8, Sampling};
 #[cfg(test)]
 pub(crate) mod seeds;
 
@@ -602,29 +602,18 @@ impl Picture {
                 ];
                 // Score a complete interior diamond in one pass. Keep
                 // candidate order and strict ties identical to the fallback.
-                let center = [
-                    (x as i32 + a / 4) as usize,
-                    ((y + r.origin) as i32 + b / 4) as usize,
-                ];
                 if a.abs() + step <= 4 * reference.range()
                     && b.abs() + step <= 4 * reference.vertical_range()
-                    && let Some(batch) =
-                        r.dsp
-                            .bounded_diamond(source, coded, center, step as usize / 4, lowest)
+                    && let Some(scores) = r.dsp.diamond_costs(
+                        source,
+                        coded,
+                        [
+                            (x as i32 + a / 4) as usize,
+                            ((y + r.origin) as i32 + b / 4) as usize,
+                        ],
+                        step as usize / 4,
+                    )
                 {
-                    #[cfg(test)]
-                    {
-                        let full = r
-                            .dsp
-                            .diamond_costs(source, coded, center, step as usize / 4)
-                            .unwrap();
-                        crate::gte::check_diamond(&batch, full, lowest, step);
-                    }
-                    let Diamond::Costs(scores) = batch else {
-                        // All four total costs strictly exceed the incumbent.
-                        // Same centre ends this scale, not the next one.
-                        break;
-                    };
                     for (mv, sad) in neighbours.into_iter().zip(scores) {
                         let cost = u32::from(sad)
                             + vector_cost(

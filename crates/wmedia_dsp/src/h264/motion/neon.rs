@@ -1,6 +1,6 @@
 //! AArch64 motion kernels. Validate each load or the complete footprint,
 //! including the last row without stride padding.
-use super::{Block, Diamond, DspFns, Plane8, Sampling, Window};
+use super::{Block, DspFns, Plane8, Sampling, Window};
 use std::arch::aarch64::*;
 
 pub(super) static TABLE: DspFns = DspFns {
@@ -13,7 +13,6 @@ pub(super) static TABLE: DspFns = DspFns {
     integer16,
     fractional_sad: sad,
     diamond_costs: Some(diamond_costs),
-    bounded_diamond: Some(bounded_diamond),
     sparse_search: Some(sparse_search),
     axial_costs: Some(axial_costs),
 };
@@ -81,77 +80,6 @@ unsafe fn diamond_rows(src: Plane8<'_>, r: Window<'_>, step: usize) -> [u16; 4] 
     }
     // Even 256 maximal differences sum to only 65280.
     sums.map(|sum| vaddvq_u16(sum))
-}
-
-fn bounded_diamond(src: Plane8<'_>, r: Window<'_>, step: usize, limit: u32) -> Diamond {
-    assert!(src.width == 16 && src.height == 16);
-    assert!(step <= r.col && step <= r.row);
-    assert!(r.plane.width - r.col >= 16 + step && r.plane.height - r.row >= 16 + step);
-    // SAFETY: dispatched NEON and the same four footprints as diamond_costs.
-    unsafe {
-        match option_env!("WMEDIA_GTE5").map(str::as_bytes) {
-            Some(b"P") => bounded_rows::<true>(src, r, step, limit),
-            Some(b"F") => {
-                let costs = diamond_rows(src, r, step);
-                if costs.iter().all(|&c| u32::from(c) > limit) {
-                    Diamond::Rejected
-                } else {
-                    Diamond::Costs(costs)
-                }
-            }
-            _ => bounded_rows::<false>(src, r, step, limit),
-        }
-    }
-}
-
-#[target_feature(enable = "neon")]
-unsafe fn bounded_rows<const PAIRS: bool>(
-    src: Plane8<'_>,
-    r: Window<'_>,
-    step: usize,
-    limit: u32,
-) -> Diamond {
-    let vertical = step * r.plane.stride;
-    let mut sums = [vdupq_n_u16(0); 4];
-    for y in (0..16).step_by(2) {
-        let at = r.offset(0, y);
-        let offsets = [at - step, at + step, at - vertical, at + vertical];
-        // SAFETY: bounded_diamond validated all 16-byte rows, y <= 14.
-        let row = unsafe { vld1q_u8(src.data.as_ptr().add(y * src.stride)) };
-        for (sum, pos) in sums.iter_mut().zip(offsets) {
-            // SAFETY: pos starts a row in a validated 16x16 candidate.
-            let other = unsafe { vld1q_u8(r.plane.data.as_ptr().add(pos)) };
-            *sum = if PAIRS {
-                vabaq_u16(*sum, vpaddlq_u8(row), vpaddlq_u8(other))
-            } else {
-                vpadalq_u8(*sum, vabdq_u8(row, other))
-            };
-        }
-    }
-    // Each horizontal pair satisfies |a+b| <= |a|+|b|. The unvisited
-    // odd rows can only increase the SAD. All eight rows fit in 32640.
-    let [a, b, c, d] = sums;
-    let halves = vpaddq_u16(vpaddq_u16(a, b), vpaddq_u16(c, d));
-    let bounds = vpadd_u16(vget_low_u16(halves), vget_high_u16(halves));
-    if u32::from(vminv_u16(bounds)) > limit {
-        return Diamond::Rejected;
-    }
-    if PAIRS {
-        // SAFETY: identical footprint to the validated original batch.
-        return Diamond::Costs(unsafe { diamond_rows(src, r, step) });
-    }
-    for y in (1..16).step_by(2) {
-        let at = r.offset(0, y);
-        let offsets = [at - step, at + step, at - vertical, at + vertical];
-        // SAFETY: same footprint, including the unpadded final row.
-        let row = unsafe { vld1q_u8(src.data.as_ptr().add(y * src.stride)) };
-        for (sum, pos) in sums.iter_mut().zip(offsets) {
-            // SAFETY: pos starts a row in a validated 16x16 candidate.
-            let other = unsafe { vld1q_u8(r.plane.data.as_ptr().add(pos)) };
-            *sum = vpadalq_u8(*sum, vabdq_u8(row, other));
-        }
-    }
-    Diamond::Costs(sums.map(|s| vaddvq_u16(s)))
 }
 
 fn axial_costs(src: Plane8<'_>, r: Window<'_>) -> [u16; 13] {

@@ -4,7 +4,7 @@ English | [简体中文](RESEARCH.zh.md) · [Design targets](../../DESIGN.md#41-
 
 **Research question.** If we spend extra bits on a reference block, how many dependent pictures can reach the same quality at a lower total cost? Can we estimate this marginal value within a bounded window and use it to choose references, partitions, motion candidates and quantization?
 
-**Progress.** R1–R4 are complete. Retain the SAD improvement for B comparisons and the optional temporal seed for P comparisons. R5 will test whether exact lower bounds save search time while preserving decisions. R1–R7 remain within the existing P2 milestones. Update the index below after each experiment and keep raw data in the [benchmark results directory](../wmedia_bench/results/).
+**Progress.** R1–R5 are complete. Retain the SAD improvement for B comparisons, the optional temporal seed for P comparisons and the original NEON diamond kernel. R6 will study joint decisions across pictures. R1–R7 remain within the existing P2 milestones. Update the index below after each experiment and keep raw data in the [benchmark results directory](../wmedia_bench/results/).
 
 ## GTE architecture hypothesis
 
@@ -112,6 +112,8 @@ Compare C (unchanged), P (sum absolute differences of horizontal pixel-pair sums
 
 Use release builds without counters for timing. Rotate four orders to balance positions within work. Compare median paired wall throughput ratios and CPU seconds per second of video. To follow up, require a speed win on at least three works, at least 1% improvement on the equal-work mean and no mean CPU increase. Repeat a qualifying result independently before keeping a hot-path change. These thresholds govern this experiment only.
 
+**Result.** Each trial checked 21,591,136 batches and matched the control stream and reconstruction on all four works. H skipped the remaining eight rows in 23.80% of batches. Equal-work wall throughput changed by −1.60% for P, −0.36% for H and −0.59% for F. Mean CPU cost increased in all three trials. [None qualified for a repeat](../wmedia_bench/results/gte/pruning/README.md). Keep the existing NEON kernel.
+
 ## Decision model and implementation boundaries
 
 Compare a candidate `a` with a control `b` from the same state. Each delta below is candidate minus control. A negative total favors the candidate. R1 reports `−ΔJ` as net window savings.
@@ -146,4 +148,5 @@ Archive commands, commit, machine and build settings, input hashes, parameter ch
 | GTE-2 / R2 | Complete, 1 of 4 works passed | [Scores and failures](../wmedia_bench/results/gte/tpl/README.md). T trailed local error alone on average. Keep the simple controls and stop before joint interventions |
 | GTE-3 / R3 | Complete, correlation failed | [Raw SAD improvement led all four works](../wmedia_bench/results/gte/sharing/scores.csv). Retain it as a control. Revisit direction choice at high QP in R6 |
 | GTE-4 / R4 | Complete, local rank-one fit failed | [Fixed-budget scores](../wmedia_bench/results/gte/seeds/scores.csv) and [temporal switch measurements](../wmedia_bench/results/gte/seeds/live_scores.csv). Keep T optional |
-| R5 | Pending | Compare exact SAD pruning against the same search, checking ties, stream identity and net throughput |
+| GTE-5 / R5 | Complete, exact but no net win | [Paired measurements](../wmedia_bench/results/gte/pruning/scores.csv) and [decision](../wmedia_bench/results/gte/pruning/decision.csv). Retain the original diamond search |
+| R6 | Pending | Separate temporal QP, structure-aware distortion and cross-picture candidate selection before combining them |

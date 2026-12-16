@@ -3,29 +3,6 @@
 mod live;
 pub(crate) use live::Probe;
 
-use std::sync::atomic::{AtomicU64, Ordering};
-static CHECKED: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
-
-pub(crate) fn check_diamond(
-    batch: &wmedia_dsp::h264::Diamond,
-    full: [u16; 4],
-    limit: u32,
-    step: i32,
-) {
-    use wmedia_dsp::h264::Diamond;
-    let rejected = match batch {
-        Diamond::Rejected => {
-            assert!(full.iter().all(|&s| u32::from(s) > limit));
-            true
-        }
-        Diamond::Costs(scores) => {
-            assert_eq!(scores, &full);
-            false
-        }
-    };
-    CHECKED[(step / 4).ilog2() as usize][usize::from(rejected)].fetch_add(1, Ordering::Relaxed);
-}
-
 #[derive(Default)]
 pub(crate) struct Replay {
     pub seeds: Option<crate::picture::seeds::Panel>,
