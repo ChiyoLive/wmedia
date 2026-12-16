@@ -62,3 +62,14 @@ python3 "$T" recording quality "$D/ikiru.yuv" --format 1920x1080@30000/1001 --to
 python3 "$T" live screen "$D/quizknock.yuv" --format 1920x1080@30000/1001 --tools aq-tree-b-rdo-angles > screen.csv
 target/release/examples/track_bd omuomu.csv quizknock.csv ikiru.csv
 ```
+
+## Picture costs at native rates
+
+Use a quality CSV containing the desired Live or Recording points. Filter it by clip and point first to limit re-encoding. Pass the same tool flags and tuning overrides that produced those streams. The [development baseline](development/README.md) uses the following combination.
+
+```sh
+B=crates/wmedia_bench
+uv run python "$B/tools/picture_cost.py" quality.csv --split dev --encoder "$E" --mb-tree --b-frames --rdo --angles --details > costs.csv
+```
+
+Set `E` to the matching encoder. With `--split`, the tool verifies each requested input against the lock and preserves its frame count and rational rate. Select a custom cache with `--root` or `WMEDIA_CORPUS_DIR`. It checks the Annex B hash against the candidate quality row before reporting bytes. Inter bytes include B pictures. `--details` adds frame counts and arithmetic mean slice QPs by type. P includes disposable P pictures. A missing type has an empty mean. Slice QPs can differ from the final macroblock QPs after AQ.

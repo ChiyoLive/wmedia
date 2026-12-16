@@ -14,12 +14,12 @@ import corpus
 from corpus_manifest import DEFAULT, SPLITS, load, rate
 
 
-def locked_inputs(split, root):
+def locked_inputs(split, root, clips=None):
     pinned = load(DEFAULT.with_suffix(".lock.csv"), locked=True)
     corpus.check_pair(load(DEFAULT), pinned)
     found = False
     for row in pinned.values():
-        if row["split"] != split:
+        if row["split"] != split or (clips is not None and row["clip_id"] not in clips):
             continue
         path = corpus.clip_path(row, root)
         corpus.pixels(row, path)
@@ -56,11 +56,16 @@ def parse_format(value):
     return width, height, fps
 
 
+def geometry_arg(width, height, fps):
+    if fps == 60 and (width, height) in ((1280, 720), (1920, 1080)):
+        return height
+    return f"{width}x{height}@{fps}"
+
+
 def command(args, source, height, point, ours, *, width, fps, frames):
-    geometry = height if fps == 60 and (width, height) in ((1280, 720), (1920, 1080)) else f"{width}x{height}@{fps}"
     if ours:
         return [args.encoder.resolve(), "--track", args.mode, args.tools, point,
-                geometry, frames, source] + (["--verify"] if args.test == "quality" else [])
+                geometry_arg(width, height, fps), frames, source] + (["--verify"] if args.test == "quality" else [])
     if args.mode == "zero":
         return [args.openh264.resolve(), source, height, point, frames]
     rc = (["--preset", "medium", "--crf", point] if args.mode == "recording" else

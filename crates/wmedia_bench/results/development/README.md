@@ -26,3 +26,16 @@ target/release/examples/track_bd live.csv recording.csv
 ```
 
 The Live command is expected to exit nonzero on the baseline. Inspect every `FAILED_POINT` entry in the logs. The driver continues after an individual encode or decode error only when `--keep-going` is set. A bad input hash always stops the run. The original measurements used a local wrapper to continue after errors and reran the interrupted EXVS curve in full. Threaded x264 ABR output can vary across runs. Use the archived reference rows for comparisons against this baseline.
+
+## Picture accounting
+
+[Re-encoded picture counts and costs](pictures.csv) cover nine diagnostic Recording points at CRF 27. Each stream hash matched the archived encode. These examples include a 600-frame window, a 25 Hz input and a 30000/1001 Hz input. Slice QP is measured before macroblock AQ. A blank mean indicates that no picture of that type was emitted.
+
+The scheduler chose one B picture on EXVS and three on Ananta, out of 120 each. In the pinned x264 logs the corresponding counts were 65 and 87. Freedoom reverses the pattern with 45 B pictures for wmedia and 20 for x264. These counts identify different scheduling decisions. They cannot predict the rate savings from reordering a particular group.
+
+Use the [native picture-cost driver](../native_inputs.md#picture-costs-at-native-rates) with the same baseline encoder.
+
+```sh
+awk -F, 'NR==1 || ($1=="recording" && $3==27 && $2~/^(exvs|ananta|freedoom|pac-man-256|zero-ad|cdef-dance|ikiru|omuomu|shaka-driving)$/)' "$B/results/development/quality.csv" > q27.csv
+uv run python "$B/tools/picture_cost.py" q27.csv --split dev --details --encoder "$E" --b-frames --rdo --angles --mb-tree > pictures.csv
+```
