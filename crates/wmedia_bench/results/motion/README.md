@@ -231,3 +231,9 @@ Each pair shows the mean from two processes per build in old/new/new/old order, 
 | screen1080 | 4.733 → 4.561 | 1.277 → 1.159 |
 
 The accelerated encoder reproduced all 24 [ZeroLatency](moving_skip.csv), 28 [Live](../development/live_run.csv) and 16 [Recording](../development/anchor_path.csv) stream hashes. The cross-target check compiles the scalar fallback on x86-64 macOS.
+
+## ZeroLatency after partition and deblocking changes
+
+Build `83a05b6` with the moving skip settings. The [24-point report](deblock_summary.csv) reuses [the decoded quality curves](moving_skip.csv). The [AB, BA, AB runs](deblock_timing.csv) reproduced every candidate hash. All 24 process medians exceeded 60 fps, with a minimum of 120.968 fps. Nine points reached 95% of OpenH264, up from eight. The added point was camera1080 at 2 Mbps. The changes also reproduced 92 Live and Recording hashes on the fixed clips and the development subsets in the buffered comparison.
+
+Game720 at 2 Mbps ran at 252.378, 281.750 and 461.877 fps. The first two trials had p95 latencies above 10 ms. A [separate repeat of the game720 ladder](deblock_game720_timing.csv) gave 414.552, 410.846 and 454.362 fps at that point with matching hashes. The cause of the latency variation is unresolved. Both runs missed the relative speed target. The report keeps the original measurements.
