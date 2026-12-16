@@ -4,7 +4,7 @@ English | [简体中文](RESEARCH.zh.md) · [Design targets](../../DESIGN.md#41-
 
 **Research question.** Which information can be reused across source pictures? Where would extra reference bits lower the total window cost? What can geometry add beyond pairwise matching and conventional coding methods?
 
-**Progress.** [G1.1b](../wmedia_bench/results/gte/g1/layers/README.md) passed all primary gates on synthetic constant-velocity mixtures. The selector beat copying on only two of eight natural crops. Keep copy, pairwise alignment, short tracks and three-sample cancellation for G1.2a. Geometry and coding gains remain untested.
+**Progress.** [G1.2a](../wmedia_bench/results/gte/g1/graph/README.md) passed both source recovery panels. Only three of eight natural crops improved with the graph candidate. Five were required. Retain the representation and controls, stop expansion of this predictor and isolate geometry with fixed candidates in G1.2b.
 
 **History.** R1–R6.1 are complete. The default Live configuration remains unchanged. R6 found a benefit from B direction RDO on fixed windows, with limited opportunities on the natural schedule. R6.1 retained the original scheduler and added opt-in VBV recovery. The [experiment archive](../wmedia_bench/results/gte/README.md) records the evidence behind these decisions.
 
@@ -15,7 +15,7 @@ The former `codex/gte-h264-macos` branch was fast-forwarded into `codex/h264-mac
 | Branch | Purpose | Next step |
 |---|---|---|
 | `codex/h264-macos` | Deliver a maintainable Rust software encoder. Prioritize Live and evaluate each mode against its own quality, throughput and resource targets | Continue the P2 milestones with R7. Hold coding decisions fixed and measure the end-to-end benefit of frame scheduling, analysis reuse and SIMD |
-| `research/gte-h264` | Explore the Geometric Tensor Encoder. Analysis, search and decisions may be redesigned freely within the constraints of a standard H.264 stream and verifiable reconstruction | G1.2 compares pairwise alignment and multi-frame sharing to isolate the contribution of geometric cost |
+| `research/gte-h264` | Explore the Geometric Tensor Encoder. Analysis, search and decisions may be redesigned freely within the constraints of a standard H.264 stream and verifiable reconstruction | G1.2b fixes candidates and budgets to isolate the effect of geometric cost |
 
 G1 proposes sharing relationships from source pictures before asking how efficiently H.264 can express them. Keep the existing encoder as a control and derive those relationships independently of its chosen macroblocks and references. Expensive offline searches can estimate the opportunity within a finite candidate set. Compare geometric features against simple predictors, report analysis costs and distinguish hypotheses inspired by the papers from refinements of established coding methods.
 
@@ -253,4 +253,6 @@ Archive commands, commit, machine and build settings, input hashes, parameter ch
 | G1.0 | Complete | [Four-level observations](../wmedia_bench/results/gte/g1/bits.csv) recovered one three-way source versus three pair-only sources. Joint entropy was 4 and 3 bits respectively under a known bit-plane representation |
 | G1.1 | 5/5 primary scenes passed | Across [54 samples](../wmedia_bench/results/gte/g1/summary.csv), primary scene F1 was 0.969–1.000. Repeated texture scored 0.292 and the blend 0.004. Exploratory short steps with reconnection scored 0.957 on repeats against 0.980 for adjacent tracking. [Eight dev works](../wmedia_bench/results/gte/g1/development.csv) measure coverage only |
 | G1.1b | 9/9 primary cells on both panels | [Original and new seeds](../wmedia_bench/results/gte/g1/layers/README.md) reached primary site F1 of 1 with 0/36 false splits. Only 6/12 weak layers selected. Unequal contrast makes opacity ambiguous. Retain copy and cancellation on natural crops |
-| G1.2 | Pending | Fix candidates and compute. Retain pairwise brightness alignment and adjacent tracking. Isolate multi-source representation from geometric cost |
+| G1.2a | Recovery passed, prediction failed | [Both panels](../wmedia_bench/results/gte/g1/graph/README.md) passed 9/9 checks. Panels F1 was about 0.996, falling to 0.939 with shifted boundaries. Rotation with scale scored about 0.15. [Mean dev MSE](../wmedia_bench/results/gte/g1/graph/decision.csv) fell from 129.15 to 126.69, still above copy at 107.46 |
+| G1.2b | Pending | Hold candidates and budgets fixed against the strongest non-geometric control. G1.2a held-out SSE cannot establish actual RD regret |
+| G1.2c | Pending | Vary approximation precision and measure changes in sharing and decision quality |

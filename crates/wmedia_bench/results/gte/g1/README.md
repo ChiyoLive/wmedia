@@ -9,6 +9,8 @@ encoder, geometric cost, arithmetic approximation bound or bitrate comparison.
 
 [G1.1b](layers/README.md) follows up the blend failure with independent motions and a held-out prediction test.
 
+[G1.2a](graph/README.md) tests local source hyperedges and distinct appearance substitutes.
+
 ## Observations
 
 The [four-level experiment](bits.csv) enumerates all 16 equiprobable assignments
