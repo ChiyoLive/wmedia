@@ -1,6 +1,7 @@
 //! Offline source-only GTE experiments. No encoder or corpus access.
 mod analysis;
 mod bits;
+mod layers;
 mod scenes;
 mod score;
 
@@ -13,7 +14,11 @@ fn main() -> io::Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("bits") => bits::report(),
         Some("synthetic") => score::synthetic(),
-        Some("tracks") => {
+        Some("mixtures") => layers::synthetic(false, 1),
+        Some("replicate") => layers::synthetic(false, 4),
+        Some("mixture-sources") => layers::synthetic(true, 1),
+        Some("replicate-sources") => layers::synthetic(true, 4),
+        Some(cmd @ ("tracks" | "separate")) => {
             let mut bytes = Vec::new();
             io::stdin()
                 .take((16 * PIXELS + 1) as u64)
@@ -27,6 +32,10 @@ fn main() -> io::Result<()> {
                 .iter()
                 .map(|plane| plane.to_vec())
                 .collect();
+            if cmd == "separate" {
+                layers::development(&frames);
+                return Ok(());
+            }
             let mut out = io::stdout().lock();
             for tracks in analysis::discover(&frames) {
                 for (method, track) in analysis::METHODS.iter().zip(tracks) {
@@ -52,7 +61,7 @@ fn main() -> io::Result<()> {
         }
         _ => {
             return Err(io::Error::other(
-                "expected bits, synthetic, tracks or sources",
+                "expected bits, synthetic, tracks, sources, mixtures, replicate, mixture-sources, replicate-sources or separate",
             ));
         }
     }

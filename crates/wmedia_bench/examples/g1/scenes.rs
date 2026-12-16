@@ -23,9 +23,9 @@ pub const SCENES: [Scene; 9] = [
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Site {
-    layer: u8,
-    x: i32,
-    y: i32,
+    pub(super) layer: u8,
+    pub(super) x: i32,
+    pub(super) y: i32,
 }
 
 pub type Labels = [Option<Site>; 2];
@@ -46,7 +46,7 @@ pub fn samples() -> impl Iterator<Item = Sample> {
 }
 
 // Deterministic integer texture with headroom for the brightness ramp.
-fn texture(seed: u32, p: Site) -> u8 {
+pub(super) fn texture(seed: u32, p: Site) -> u8 {
     let mut v = seed
         ^ (p.x as u32).wrapping_mul(0x9e3779b1)
         ^ (p.y as u32).wrapping_mul(0x85ebca77)
