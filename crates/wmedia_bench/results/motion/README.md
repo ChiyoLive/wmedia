@@ -1,0 +1,56 @@
+# Motion and allocation experiments on Apple M1
+
+These are quality diagnostics using the [comparison protocol](../tracks_protocol.md). Each point includes the entire Annex B stream. FFmpeg decoded every recorded candidate and its pixels matched the encoder reconstruction. Quality runs write reconstructions and can overlap other work. Ignore their timing fields for speed comparisons. No validation or test clips enter this study.
+
+[Control](control.csv) uses `7216b5f`, four workers and four slices. ZeroLatency uses `modes` on the six fixed inputs against OpenH264 2.7.0. Live and Recording use `aq-tree-b-rdo-angles` on native development inputs against the pinned x264 veryfast and medium settings respectively. All excerpts in this directory have 120 frames. Use the dimensions and rates in the [lock file](../../datasets/wmedia-bench.lock.csv). Every variant reuses the exact external reference rows. Run the following from the workspace root to recompute BD-rate percentages on common quality ranges.
+
+```sh
+cargo build --release --locked -p wmedia_bench --features rayon --bins --example track_bd
+for f in crates/wmedia_bench/results/motion/*.csv; do
+    echo "$f"
+    target/release/examples/track_bd "$f"
+done
+```
+
+## ZeroLatency
+
+[Intra16](intra16.csv) uses `a1d75bb` and `WMEDIA_BENCH_CAVLC_I16=2`. All points retain immediate output and CAVLC. The new choice prices the largest adjacent luma change against twice the SATD bit price. One intra mode and a separate DC transform can cover the full macroblock.
+
+| Input | Control SSIM % | Intra16 PSNR % | Intra16 SSIM % | Intra16 VMAF % |
+|---|---:|---:|---:|---:|
+| camera720 | +22.20 | +15.95 | +20.66 | +8.12 |
+| camera1080 | +34.13 | +21.01 | +31.72 | +6.78 |
+| game720 | −31.19 | −26.78 | −28.32 | −22.87 |
+| game1080 | +11.00 | +7.77 | +7.41 | +6.68 |
+| screen720 | −25.81 | −29.56 | −28.83 | −28.04 |
+| screen1080 | −26.55 | −33.92 | −32.59 | −34.09 |
+
+Four inputs clear all three quality limits. Both camera inputs miss PSNR and SSIM. Game720 loses some of its margin on each metric. At 2 Mbps on camera1080, PSNR goes from 29.30 to 30.33 dB. The reference reaches 35.84 dB at an actual 2.38 Mbps. The new candidate spends 1.96 Mbps.
+
+## Buffered prediction
+
+[Trace](trace.csv) uses `e8b7e4b` with `WMEDIA_BENCH_TEMPORAL_SEED=1`. [Pan](pan.csv) also sets `WMEDIA_BENCH_B_PAN=6` and `WMEDIA_BENCH_OVERLAP=1` on `ffa03dd`. A step with more than 6% of macroblocks translating over eight pixels on either axis limits the B group. [No B](no_b.csv) uses `e8b7e4b`, temporal seeding, parallel lookahead and `aq-tree-rdo-angles`. Disabling B pictures also changes reference management and anchor QP policy. The x264 reference retains its default B decisions.
+
+| Recording input | Control SSIM % | Trace SSIM % | Pan SSIM % | No B SSIM % |
+|---|---:|---:|---:|---:|
+| freedoom | +107.59 | +103.88 | +62.01 | +61.91 |
+| exvs | +79.62 | +75.61 | +75.59 | — |
+| zero-ad | +42.89 | +42.18 | +29.36 | — |
+| pac-man-256 | +69.84 | — | +82.78 | +86.73 |
+| cdef-dance | +59.32 | — | +60.30 | +67.05 |
+
+Dashes indicate unmeasured combinations. Long motion alone cannot identify every useful B picture. A blanket cutoff hurts the scrolling maze. Keep this control opt-in.
+
+[Contrast](contrast.csv) uses `5b8d12d` with `WMEDIA_BENCH_STRUCTURAL_RDO=16`. Weighting the AC error of reconstructed candidates by local contrast reduces the Live cdef-dance SSIM gap from +29.97% to +28.17%. Both Recording changes stay within 0.1 percentage point on SSIM.
+
+## Live packet budgets
+
+The original candidate exhausted VBV credit on exvs at 2 Mbps and zero-ad at 2 and 4 Mbps. Those three points have no candidate row. Both curves fail. The [previously explored Live settings](live.csv) on `ff0b255` produced complete curves with the same VBV and no frame drops. This combined comparison does not identify any one setting as the cause.
+
+```sh
+export WMEDIA_BENCH_B_PARTITION=8 WMEDIA_BENCH_OVERLAP=1 WMEDIA_BENCH_VBV_SKIP=25,46,96
+export WMEDIA_BENCH_SCROLL=256 WMEDIA_BENCH_INTRA_PROBE=12,250,6
+export WMEDIA_BENCH_LIVE_STARTUP=12,16,200 WMEDIA_BENCH_REPEAT_FEEDBACK=6,6,60
+```
+
+SSIM gaps remain +15.31% on exvs, +60.50% on zero-ad and +31.09% on freedoom. No buffered curve here clears all three quality limits. These measurements cannot certify throughput.
