@@ -64,6 +64,10 @@ pub struct GroupTuning {
     pub reuse_distance: u8,
     /// Minimum exclusive motion threshold for small-motion B groups.
     pub motion_floor: u8,
+    /// Limit the share of blocks that move more than half a macroblock
+    /// between adjacent inputs in a B group (percent, 0..=100). Requires
+    /// temporal AQ. None disables the displacement check.
+    pub max_pan_percent: Option<u8>,
     /// Maximum controller QP for conventional and moving Live ABR pairs.
     pub pair_qp: [u8; 2],
     /// P costs in tenths for intervals of one through four, each 1..=255.
@@ -77,6 +81,7 @@ impl Default for GroupTuning {
         Self {
             reuse_distance: 8,
             motion_floor: 1,
+            max_pan_percent: None,
             pair_qp: [32, 40],
             anchor_tenths: [10, 11, 16, 23],
             b_cost_divisor: 3,
@@ -424,6 +429,7 @@ impl H264Encoder {
             || tuning.motion.skip_qp_discount > 51
             || tuning.dependency_thresholds[0] == 0
             || !tuning.dependency_thresholds.windows(2).all(|w| w[0] < w[1])
+            || g.max_pan_percent.is_some_and(|p| p > 100)
             || g.motion_floor > g.reuse_distance
             || g.pair_qp.iter().any(|&p| p > 51)
             || g.b_cost_divisor == 0

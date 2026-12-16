@@ -694,6 +694,9 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     t.structural_rdo = 17;
     assert!(e.set_tuning(t).is_err());
     t.structural_rdo = 16;
+    t.groups.max_pan_percent = Some(101);
+    assert!(e.set_tuning(t).is_err());
+    t.groups.max_pan_percent = Some(100);
     t.groups.b_cost_divisor = 0;
     assert!(e.set_tuning(t).is_err());
     t.groups.b_cost_divisor = 2;

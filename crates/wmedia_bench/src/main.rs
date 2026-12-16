@@ -750,6 +750,12 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             return Err("expected iterations,divisor,threshold".into());
         }
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_B_PAN") {
+        if !mb_tree || b_frames == 0 {
+            return Err("B displacement limits require temporal AQ and B pictures".into());
+        }
+        tuning.groups.max_pan_percent = Some(v.to_str().ok_or("invalid pan limit")?.parse()?);
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_B_DEPENDENCY") {
         if !mb_tree || b_frames == 0 {
             return Err("scheduled B dependencies require temporal AQ and B pictures".into());

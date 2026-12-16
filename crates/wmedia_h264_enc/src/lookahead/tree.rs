@@ -221,6 +221,17 @@ pub(super) struct Field {
 }
 
 impl Field {
+    fn pan_exceeds(&self, percent: u8) -> bool {
+        // One preview sample spans four luma pixels. Ignore matches
+        // which could not improve on predicting the local mean.
+        let limit = self.links.len() as u64 * u64::from(percent) / 100;
+        self.links
+            .iter()
+            .filter(|l| l.weight != 0 && l.dx.unsigned_abs().max(l.dy.unsigned_abs()) > 2)
+            .count() as u64
+            > limit
+    }
+
     pub(super) fn offsets(&self) -> Option<&[i8]> {
         (!self.offsets.is_empty()).then_some(&self.offsets)
     }
@@ -511,7 +522,20 @@ pub(super) fn group_limit(
     remaining: u32,
     tuning: crate::tuning::GroupTuning,
 ) -> usize {
-    if queue[0].analysis.costs[0] == 0 {
+    // A long translation can be easy over one step yet leave too few
+    // reliable vectors when the anchor has to cross a group of B pictures.
+    // Check both edges even for a single B. No extra source pass is needed.
+    let max_b = if let Some(percent) = tuning.max_pan_percent {
+        let steps = queue
+            .iter()
+            .take(max_b + 1)
+            .take_while(|e| !e.analysis.pan_exceeds(percent))
+            .count();
+        steps.saturating_sub(1)
+    } else {
+        max_b
+    };
+    if max_b == 0 || queue[0].analysis.costs[0] == 0 {
         return max_b;
     }
     let mut costs = [[0; 4]; HORIZON];
@@ -600,6 +624,38 @@ mod tests {
         assert_eq!(push(4, false), [32, 48, 64, 80]);
         assert_eq!(push(5, true), [0; 4]);
         assert_eq!(push(6, false), [32, 0, 0, 0]);
+    }
+
+    #[test]
+    fn pan_limit_counts_only_supported_long_translations() {
+        let field = Field {
+            links: vec![
+                Link {
+                    dx: -3,
+                    dy: 0,
+                    weight: 180,
+                },
+                Link {
+                    dx: 0,
+                    dy: 5,
+                    weight: 50,
+                },
+                Link {
+                    dx: 2,
+                    dy: -2,
+                    weight: 224,
+                },
+                Link {
+                    dx: 5,
+                    dy: 0,
+                    weight: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(field.pan_exceeds(49));
+        assert!(!field.pan_exceeds(50));
+        assert!(!Field::default().pan_exceeds(0));
     }
 
     #[test]
