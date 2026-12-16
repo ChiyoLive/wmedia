@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 
-from corpus import cache_root, clip_path, digest, pixels
+from corpus import cache_root, check_pair, clip_path, digest, pixels
 from corpus_manifest import DEFAULT, load
 
 CLIPS = ("exvs", "ananta", "ohka-art", "shaka-driving")
@@ -19,6 +19,7 @@ TEST = "gte::live::live_pairs"
 
 def inputs():
     lock = load(DEFAULT.with_suffix(".lock.csv"), locked=True)
+    check_pair(load(DEFAULT), lock)
     if len({lock[name]["content_id"] for name in CLIPS}) != 4:
         raise ValueError("expected four different works")
     for name in CLIPS:

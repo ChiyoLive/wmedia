@@ -1,5 +1,7 @@
 # GTE-0 window QP experiment
 
+The [GTE-1 Live experiment](live/README.md) tests whether geometric features improve reference block selection.
+
 Does varying QP across pictures help once we have already selected the best
 uniform QP for the same window? This [test-only experiment](../../../wmedia_h264_enc/src/gte.rs)
 at `3f826eb` isolates that question before introducing geometric features.

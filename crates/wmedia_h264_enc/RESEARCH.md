@@ -4,7 +4,7 @@ English | [简体中文](RESEARCH.zh.md) · [Design targets](../../DESIGN.md#41-
 
 **Research question.** If we spend extra bits on a reference block, how many dependent pictures can reach the same quality at a lower total cost? Can we estimate this marginal value within a bounded window and use it to choose references, partitions, motion candidates and quantization?
 
-**Progress.** GTE-0 has a small-window picture QP comparison. R1 macroblock replay is pending. R1–R7 remain within the existing P2 milestones. Update the index below after each experiment and keep raw data in the [benchmark results directory](../wmedia_bench/results/).
+**Progress.** GTE-1 / R1 is complete. The hull feature failed screening. Next is the R2 reconstruction baseline. R1–R7 remain within the existing P2 milestones. Update the index below after each experiment and keep raw data in the [benchmark results directory](../wmedia_bench/results/).
 
 ## GTE architecture hypothesis
 
@@ -39,6 +39,8 @@ The current [MB-tree](src/lookahead/tree.rs) estimates prediction savings on lum
 R4 and R5 can run independently. If R3 cannot consistently beat a simpler model, carry the cheaper model into R6. Investigate tensor decomposition for small integer transforms only if profiling identifies a bottleneck there.
 
 ## GTE-1 first experiment
+
+**Result.** All [512 paired replays](../wmedia_bench/results/gte/live/README.md) completed. C scored positively and beat all controls on 0/4 clips. It changed B's four choices in only three of 32 windows, winning one, tying one and losing one. Equal-clip mean net savings per block were −6414.16 for A, −18733.62 for B and −14997.38 for C. Zero means leaving the block alone. These rate-distortion costs cannot establish bitrate savings at equal quality. Retain the existing MB-tree and simple statistical controls. Leave the hull feature offline.
 
 **Goal.** Given 16 candidate reference blocks in a picture and four slots for protection, does the spatial distribution of dependents improve net window savings for the selected blocks? In GTE-0 a width-two beam never beat the best uniform QP in six comparisons. Measure savings with R1 first, then test one geometric feature offline on the same samples. Leave the online solver and product defaults unchanged.
 
@@ -97,4 +99,5 @@ Archive commands, commit, machine and build settings, input hashes, parameter ch
 | Stage | Status | Evidence and next step |
 |---|---|---|
 | GTE-0 | Picture QP pilot complete | [Synthetic windows](../wmedia_bench/results/gte/README.md) beat the best uniform QP in three of six conditions. Geometry remains untested. Keep the uniform control |
-| GTE-1 / R1 | Planned | Verify unmodified replay before collecting pairs and comparing rankings |
+| GTE-1 / R1 | Complete, hull feature failed | [Clip scores](../wmedia_bench/results/gte/live/scores.csv) and [misrankings](../wmedia_bench/results/gte/live/README.md). Stop before joint interventions |
+| R2 | Pending | Reuse these samples and controls to test whether reconstruction error separates gains, unchanged outcomes and losses |
