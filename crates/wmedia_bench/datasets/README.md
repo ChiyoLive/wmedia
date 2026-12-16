@@ -20,7 +20,8 @@ uv run --no-sync python "$C" verify --clip camera720
 - Commands use this directory by default. Supply a custom recipe after the command or pass `path/name.lock.csv` to a consumer with `name.csv` beside it. Consumers validate the whole pair before filtering. Missing rows, stale recipes, obsolete analysis versions and split leakage fail.
 - Filter with `--split`, `--provider`, `--source-quality`, `--category`, `--content-id` or `--clip`. Repeat an option to accept any of its values. Different options must all match. Without filters the command selects all 22 clips, including YouTube. Allow about 12.4 GB for all downloads and prepared pixels.
 - `sync` downloads missing renditions, prepares missing clips and checks both hashes. Windows and variants share downloads. Only `sync` and `process` use the network. `verify` rechecks the cached source and final pixels offline. A mismatch stops the command and leaves the lock unchanged.
-- The default cache under `target/corpus/public-v1/` is ignored by Git. Prepared files live at `clips/<pixel_sha256>/<clip_id>.yuv`. Choose a separate `--root PATH` when investigating changes or fetching a new source revision.
+- `process`, `sync` and `verify` use `--root PATH` first, then the `WMEDIA_CORPUS_DIR` environment variable. If unset or empty, the default is `~/.cache/wmedia/corpus/`. This shared cache survives `cargo clean`. Downloads live under `sources/` and prepared inputs under `clips/<pixel_sha256>/<clip_id>.yuv`.
+- Changing the cache directory does not migrate files. To reuse an existing cache, copy both `sources/` and `clips/` from `target/corpus/public-v1/` to the new directory or keep using `--root target/corpus/public-v1`.
 
 ## Selection and isolation
 

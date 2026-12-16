@@ -1,6 +1,7 @@
 """Offline tests for the public dataset manager."""
 import csv
 import io
+import os
 import shutil
 import sys
 import tempfile
@@ -68,6 +69,24 @@ class CorpusTests(unittest.TestCase):
         self.assertIn("camera1080", report)
         self.assertNotIn("game1080", report)
         self.assertIn("content_ids=1", report)
+
+    def test_cache_root_precedence(self):
+        home = {"HOME": str(self.root), "USERPROFILE": str(self.root)}
+        default = self.root / ".cache" / "wmedia" / "corpus"
+        for env, flags, expected in [
+            (None, [], default),
+            ("", [], default),
+            ("~/media cache", [], self.root / "media cache"),
+            ("~/env", ["--root", "~/override"], self.root / "override"),
+        ]:
+            with self.subTest(env=env, flags=flags), patch.dict(os.environ, home, clear=True):
+                if env is not None:
+                    os.environ["WMEDIA_CORPUS_DIR"] = env
+                argv = ["corpus.py", "verify", "--clip", "camera720", *flags]
+                with patch.object(sys, "argv", argv), patch.object(corpus, "verify") as verify:
+                    corpus.main()
+                verify.assert_called_once()
+                self.assertEqual(verify.call_args.args[1], expected)
 
     def test_reject_bad_manifest(self):
         for fields in (dict(content_id=""), dict(source_quality="unverified"),

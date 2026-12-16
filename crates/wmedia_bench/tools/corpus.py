@@ -2,6 +2,7 @@
 import argparse
 import csv
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -208,7 +209,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("check", "process", "sync", "verify", "report"))
     parser.add_argument("csv", nargs="?", type=Path, help="recipe for process, lock for consumers")
-    parser.add_argument("--root", type=Path, default=Path("target/corpus/public-v1"))
+    parser.add_argument("--root", type=Path,
+                        default=os.getenv("WMEDIA_CORPUS_DIR") or "~/.cache/wmedia/corpus",
+                        help="cache directory (default: WMEDIA_CORPUS_DIR or ~/.cache/wmedia/corpus)")
     parser.add_argument("--clip", dest="clip_id", action="append")
     parser.add_argument("--content-id", action="append")
     parser.add_argument("--split", action="append", choices=SPLITS)
@@ -217,6 +220,8 @@ def main():
     parser.add_argument("--source-quality", action="append", choices=QUALITIES)
     args = parser.parse_args()
     try:
+        if args.action in ("process", "sync", "verify"):
+            args.root = args.root.expanduser()
         path = args.csv or DEFAULT
         if path.name.endswith(".lock.csv"):
             if args.action == "process":
@@ -239,7 +244,7 @@ def main():
             action = sync if args.action == "sync" else verify
             for row in selected.values():
                 action(row, args.root)
-    except (OSError, ValueError, ZeroDivisionError, csv.Error, subprocess.CalledProcessError) as error:
+    except (OSError, RuntimeError, ValueError, ZeroDivisionError, csv.Error, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 
 

@@ -20,7 +20,8 @@ uv run --no-sync python "$C" verify --clip camera720
 - 默认使用本目录的两个文件。也可在子命令后传自定义清单路径，消费命令可直接传 `path/name.lock.csv`，旁边须有 `name.csv`。脚本先核对整份清单和锁文件，拒绝缺行、旧参数、旧分析版本和跨集合泄漏。
 - 支持 `--split`、`--provider`、`--source-quality`、`--category`、`--content-id` 和 `--clip`。同一条件可重复，取并集，不同条件取交集。省略条件会选择全部 22 个片段，包括 YouTube。全量源文件和制备结果合计约 12.4 GB。
 - `sync` 下载缺少的版本，制备缺少的输入，检查源与像素哈希。相同下载版本跨片段共用。只有 `sync` 和 `process` 会联网。`verify` 离线复核本机的源文件及最终像素。哈希不符就停止，不会更新锁文件。
-- 默认缓存为 Git 忽略的 `target/corpus/public-v1/`，可用 `--root PATH` 隔离。制备结果在 `clips/<pixel_sha256>/<clip_id>.yuv`。更换源版本或排查缓存时使用新目录。
+- `process`、`sync` 和 `verify` 优先使用 `--root PATH`，其次读取环境变量 `WMEDIA_CORPUS_DIR`，未设置或为空时使用 `~/.cache/wmedia/corpus/`。默认缓存可在不同工作区间共享，`cargo clean` 不会清除它。原视频在 `sources/`，制备结果在 `clips/<pixel_sha256>/<clip_id>.yuv`。
+- 切换目录不会自动迁移文件。要复用旧缓存，可将 `target/corpus/public-v1/` 下的 `sources/` 和 `clips/` 一起复制到新目录，或用 `--root target/corpus/public-v1` 继续使用原目录。
 
 ## 选片与隔离
 
