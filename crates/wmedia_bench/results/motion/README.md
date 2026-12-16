@@ -237,3 +237,24 @@ The accelerated encoder reproduced all 24 [ZeroLatency](moving_skip.csv), 28 [Li
 Build `83a05b6` with the moving skip settings. The [24-point report](deblock_summary.csv) reuses [the decoded quality curves](moving_skip.csv). The [AB, BA, AB runs](deblock_timing.csv) reproduced every candidate hash. All 24 process medians exceeded 60 fps, with a minimum of 120.968 fps. Nine points reached 95% of OpenH264, up from eight. The added point was camera1080 at 2 Mbps. The changes also reproduced 92 Live and Recording hashes on the fixed clips and the development subsets in the buffered comparison.
 
 Game720 at 2 Mbps ran at 252.378, 281.750 and 461.877 fps. The first two trials had p95 latencies above 10 ms. A [separate repeat of the game720 ladder](deblock_game720_timing.csv) gave 414.552, 410.846 and 454.362 fps at that point with matching hashes. The cause of the latency variation is unresolved. Both runs missed the relative speed target. The report keeps the original measurements.
+
+## ZeroLatency slice balancing
+
+Keep the moving skip settings and add `WMEDIA_BENCH_SLICE_BALANCE=60,8,1,7,15,4,3`. All inputs still use four workers, four slices, immediate output and the same OpenH264 control. Each GOP's first committed P picture supplies the row costs. The estimated peak has to fall by more than 8% to move a boundary. No measured timing feeds back into the bitstream.
+
+The [six curves](balance.csv) were collected with the prototype and verified against FFmpeg. Build `1a71702` reproduced all 24 hashes. All 72 candidate streams in the [first timing run](balance_timing.csv) and all 72 in the [second run](staged_timing.csv) at `72034ce` matched those hashes. The second build releases old references as it copies their rows. RSS is the largest of the four point medians in MiB. Speed counts require both 60 fps and 95% of OpenH264.
+
+| Input | PSNR % | SSIM % | VMAF % | Speed, first | Speed, second | RSS, first | RSS, second |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| camera1080 | 4.471 | 7.732 | -0.892 | 1/4 | 0/4 | 28.25 | 17.719 |
+| camera720 | 2.476 | 1.539 | 0.337 | 0/4 | 0/4 | 16.156 | 10.734 |
+| game1080 | 0.099 | -4.544 | -2.805 | 1/4 | 0/4 | 28.797 | 20.188 |
+| game720 | -34.065 | -37.985 | -31.416 | 1/4 | 0/4 | 16.266 | 12.203 |
+| screen1080 | -35.309 | -34.662 | -33.925 | 4/4 | 4/4 | 26.312 | 19.141 |
+| screen720 | -31.318 | -31.106 | -28.695 | 4/4 | 4/4 | 16.281 | 11.359 |
+
+All six quality curves passed, although the game1080 SSIM margin narrowed. The [first run](balance_summary.csv) passed 11 speed points and the [second](staged_summary.csv) passed eight. The lowest process medians were 107.210 and 110.186 fps. The three additional relative passes in the first run did not repeat. Reference throughput also varied between runs. Only the two screen inputs cleared every gate in both runs.
+
+## Early residual screening diagnostic
+
+A local ZeroLatency prototype on `72034ce` used the moving skip settings without slice balancing. Before motion search it tested whether the inferred skip prediction would leave any coded luma after quantization and the normal 4×4 residual discard test. One variant also required zero coded chroma coefficients. At camera1080 and 4 Mbps, applying that variant to stationary and moving vectors reduced PSNR by 1.383 dB at 0.996 times the control bitrate. Restricting it to moving vectors reduced PSNR by 0.180 dB at 1.003 times the control bitrate. An empty residual at the inferred vector does not rule out a better motion match. These are single-point reconstruction diagnostics. The prototype was discarded.
