@@ -68,6 +68,7 @@ impl Edges {
 
 #[derive(Clone, Copy)]
 struct MotionCost {
+    metric: Metric,
     tuning: crate::tuning::BPrediction,
     predictor: [Mv; 2],
     direct: Option<Motion>,
@@ -233,6 +234,7 @@ impl LumaTrial {
         refs: [&Picture; 2],
         [x, y]: [usize; 2],
         idx: usize,
+        metric: Metric,
     ) -> Option<Midpoint> {
         let future = refs[1];
         // An older reference has no matching entry in this slice. Only
@@ -254,7 +256,7 @@ impl LumaTrial {
         }
         let pair = Pair::new(mv, pixels);
         Some(Midpoint {
-            cost: sad(&self.src, &pair.pixels[2]),
+            cost: metric.error(&self.src, &pair.pixels[2]),
             pair,
         })
     }
@@ -333,6 +335,11 @@ impl Picture {
             }
         }
         let temporal = job.temporal_direct();
+        let metric = if job.search.paired_rms {
+            Metric::Rms(self.y.dsp)
+        } else {
+            Metric::Sad
+        };
         let probe = job.b_prediction.spatial_probe_percent.filter(|_| {
             !temporal
                 && job.rdo.is_some()
@@ -397,6 +404,7 @@ impl Picture {
                 )
             };
             let rates = MotionCost {
+                metric,
                 predictor,
                 direct,
                 tuning: job.b_prediction,
@@ -408,7 +416,7 @@ impl Picture {
             };
             trial.load(&self.y, planes[0], x, y);
             let inferred = if temporal {
-                trial.midpoint_prediction([past, future], [x, y], idx)
+                trial.midpoint_prediction([past, future], [x, y], idx, metric)
             } else {
                 None
             };
@@ -465,7 +473,7 @@ impl Picture {
                 && cost > 0
                 && let Some(pixels) = pair.spatial_prediction([past, future], [x, y], motion)
             {
-                let error = sad(&trial.src, &pixels);
+                let error = metric.error(&trial.src, &pixels);
                 if error * 100 <= cost * u32::from(percent) {
                     selected = motion;
                     cost = error;
@@ -650,6 +658,9 @@ impl SplitSearch {
         let pair = choices.mv;
         let pixels = &choices.pixels;
         let errors = pixels.each_ref().map(|p| {
+            if let Metric::Rms(dsp) = self.rates.metric {
+                return dsp.scaled_rms_16x16(&trial.src, p);
+            }
             std::array::from_fn::<_, 4, _>(|k| {
                 let x = k % 2 * 8;
                 let y = k / 2 * 8;
@@ -761,6 +772,7 @@ impl LumaTrial {
         let mut best = [u32::MAX; 2];
         let mut rate = [0; 2];
         let MotionCost {
+            metric,
             price,
             distances,
             predictor,
@@ -815,7 +827,7 @@ impl LumaTrial {
                         + (2 * diff.1.unsigned_abs() + 1).ilog2());
                 // Retain a near-tied direct vector in the shortlist. Charge
                 // the full direction cost only once when comparing modes.
-                let score = sad(&self.src, pixels) + bias;
+                let score = metric.error(&self.src, pixels) + bias;
                 let cost = score
                     + if direct.is_some_and(|m| m[l] == Some(v)) {
                         0
@@ -840,7 +852,7 @@ impl LumaTrial {
         let uni_cost = [0, 1].map(|i| scores[i] + rates.direction(single[i]));
         let uni = usize::from(uni_cost[1] < uni_cost[0]);
         let both = vectors.map(Some);
-        let bi = sad(&self.src, &self.pred) + rate[0] + rate[1] + rates.direction(both);
+        let bi = metric.error(&self.src, &self.pred) + rate[0] + rate[1] + rates.direction(both);
         if bi <= uni_cost[uni] {
             (both, bi, pair)
         } else {
@@ -849,14 +861,27 @@ impl LumaTrial {
         }
     }
 }
-fn sad(a: &super::Luma16, b: &super::Luma16) -> u32 {
-    let mut lanes = [0u32; 16];
-    for y in 0..16 {
-        for (x, sum) in lanes.iter_mut().enumerate() {
-            *sum += u32::from(a[y][x].abs_diff(b[y][x]));
+
+// Keep the inferred, explicit and split candidates in the same units.
+#[derive(Clone, Copy)]
+enum Metric {
+    Sad,
+    Rms(&'static super::DspFns),
+}
+
+impl Metric {
+    fn error(self, a: &super::Luma16, b: &super::Luma16) -> u32 {
+        if let Self::Rms(dsp) = self {
+            return dsp.scaled_rms_16x16(a, b).into_iter().sum();
         }
+        let mut lanes = [0u32; 16];
+        for y in 0..16 {
+            for (x, sum) in lanes.iter_mut().enumerate() {
+                *sum += u32::from(a[y][x].abs_diff(b[y][x]));
+            }
+        }
+        lanes.iter().sum()
     }
-    lanes.iter().sum()
 }
 
 #[cfg(test)]
@@ -966,7 +991,7 @@ mod tests {
             src: [[61; 16]; 16],
             ..Default::default()
         };
-        let probe = |r: &Picture| trial.midpoint_prediction([&past, r], [16, 16], 4);
+        let probe = |r: &Picture| trial.midpoint_prediction([&past, r], [16, 16], 4, Metric::Sad);
         // Intra blocks imply zero displacement even with unequal anchors.
         let intra = probe(&future).unwrap();
         assert_eq!(intra.pair.mv, [Mv::default(); 2]);
@@ -987,9 +1012,21 @@ mod tests {
         future.motion[0] = Some([Mv(8, 0); 4]);
         assert!(
             trial
-                .midpoint_prediction([&past, &future], [0, 0], 0)
+                .midpoint_prediction([&past, &future], [0, 0], 0, Metric::Sad)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn rms_weights_localized_errors_more_than_uniform_residuals() {
+        let rms = Metric::Rms(DspFns::detect());
+        let blank = [[0; 16]; 16];
+        let uniform = [[1; 16]; 16];
+        let mut spot = blank;
+        spot[0][0] = 64;
+        assert_eq!(rms.error(&blank, &uniform), 256);
+        assert_eq!(Metric::Sad.error(&blank, &spot), 64);
+        assert_eq!(rms.error(&blank, &spot), 512);
     }
 
     #[test]
@@ -1006,6 +1043,7 @@ mod tests {
             edges,
             extra: 8,
             rates: MotionCost {
+                metric: Metric::Sad,
                 predictor: [zero; 2],
                 direct: None,
                 distances: [1, 1],
@@ -1060,6 +1098,7 @@ mod tests {
                 ..Default::default()
             };
             let rates = MotionCost {
+                metric: Metric::Sad,
                 predictor,
                 direct,
                 tuning: Default::default(),

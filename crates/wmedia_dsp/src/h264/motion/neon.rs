@@ -10,6 +10,7 @@ pub(super) static TABLE: DspFns = DspFns {
     chroma_levels,
     predict_mb,
     cost_mb,
+    rms_mb,
     satd8,
     levels,
     forward8,
@@ -468,6 +469,54 @@ fn predict_rows(r: Window<'_>, dst: &mut super::Luma16) {
         };
         for y in 0..16 {
             store(y, axial_row(r, y, phase, step));
+        }
+    }
+}
+
+fn rms_mb(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
+    // SAFETY: the table is selected only after NEON detection.
+    unsafe { quadrant_rms(a, b) }
+}
+
+#[target_feature(enable = "neon")]
+fn quadrant_rms(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
+    let half = |start: usize| {
+        let mut left = vdupq_n_u32(0);
+        let mut right = left;
+        for y in start..start + 8 {
+            // SAFETY: both arrays contain exactly 16 bytes per row.
+            let diff = unsafe { vabdq_u8(vld1q_u8(a[y].as_ptr()), vld1q_u8(b[y].as_ptr())) };
+            let lo = vget_low_u8(diff);
+            left = vpadalq_u16(left, vmull_u8(lo, lo));
+            right = vpadalq_u16(right, vmull_high_u8(diff, diff));
+        }
+        vpaddq_u32(left, right)
+    };
+    scaled_roots(vpaddq_u32(half(0), half(8)))
+}
+
+#[target_feature(enable = "neon")]
+fn scaled_roots(sums: uint32x4_t) -> [u32; 4] {
+    // Each sum is at most 64 * 255², exactly representable in f32
+    // even after scaling by a power of two. The square root can round
+    // up to the next integer. Subtract one on those lanes only.
+    let scaled = vshlq_n_u32::<6>(sums);
+    let root = vcvtq_u32_f32(vsqrtq_f32(vcvtq_f32_u32(scaled)));
+    let over = vcgtq_u32(vmulq_u32(root, root), scaled);
+    let mut output = [0; 4];
+    // SAFETY: output holds four u32 lanes. A true mask adds −1 modulo 2³².
+    unsafe { vst1q_u32(output.as_mut_ptr(), vaddq_u32(root, over)) };
+    output
+}
+
+#[test]
+fn every_quadrant_energy_matches_integer_sqrt() {
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        for start in (0..=64 * 255 * 255).step_by(4) {
+            let sums = [start, start + 1, start + 2, start + 3];
+            // SAFETY: NEON was checked above and sums holds four lanes.
+            let actual = unsafe { scaled_roots(vld1q_u32(sums.as_ptr())) };
+            assert_eq!(actual, sums.map(|s| (s * 64u32).isqrt()));
         }
     }
 }

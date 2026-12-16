@@ -263,6 +263,7 @@ proptest! {
         detected.luma_16x16(plane, [x, y], &mut b).unwrap();
         prop_assert_eq!(a, b);
         prop_assert_eq!(scalar.satd_16x16(&src, &a), detected.satd_16x16(&src, &b));
+        prop_assert_eq!(scalar.scaled_rms_16x16(&src, &a), detected.scaled_rms_16x16(&src, &b));
         let q = wmedia_dsp::h264::Quant4::new(mul, shift).unwrap();
         let mut expected = [[i32::MIN; 16]; 16];
         let mut actual = expected;

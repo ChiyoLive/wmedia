@@ -137,6 +137,8 @@ Use the [locked public corpus](crates/wmedia_bench/datasets/README.md) to check 
 
 The [Apple M1 track summary and R23 measurements](crates/wmedia_bench/results/r23/README.md) compare the latest complete fixed sweeps for each candidate. ZeroLatency, Live and Recording pass all speed and quality checks on six, four and zero of six clips respectively. R23 writes CABAC output in 32-bit words and preserves all 88 stream hashes. With R22 Live settings, CDEF Dance at 16 Mbps reached 100.243% and 100.415% of x264 throughput in two targeted runs.
 
+The [R24 Live experiment](crates/wmedia_bench/results/r24/README.md) measures RMS prediction error per 8×8 quadrant on B pictures and their future P anchors. Camera SSIM BD-rate fell to +9.852% and +9.835%. All six fixed quality curves and 24 initial speed points passed on Apple M1. The camera720 repeat at 8 Mbps reached only 91.909% of x264 throughput. Five of six fixed clips and one of four selected development clips passed every measured gate. The option remains off by default.
+
 On Apple M1 the frozen development baseline at `7216b5f` meets both speed checks at 46/84 Live points and 72/84 Recording points. Requiring all four points and all three quality metrics leaves 2/21 sources in Live and 1/21 in Recording.
 
 The [motion and allocation trials](crates/wmedia_bench/results/motion/README.md) include a ZeroLatency configuration that meets all three quality limits on the six fixed inputs and the throughput limits on both screen inputs. Camera and game throughput remain below target. These experimental settings remain opt-in.

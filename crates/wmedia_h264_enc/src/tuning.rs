@@ -369,6 +369,11 @@ pub struct MotionTuning {
     /// that serve as the future anchor of a B group.
     /// Requires subpixel search and mode decision. Disabled by default.
     pub paired_search_min_qp: Option<u8>,
+    /// Use quadrant RMS error for B motion and its future P anchor.
+    /// At macroblock QP 20 and above, the anchor also considers unrounded
+    /// neighbouring vectors. Requires High mode decision and subpixel search.
+    /// Off by default.
+    pub paired_rms: bool,
     /// Combine independent horizontal and vertical subpixel minima and
     /// verify the resulting vector, best axis and predictor with full SAD.
     pub projected_refinement: bool,
@@ -447,6 +452,7 @@ impl MotionTuning {
     // A six-QP increase roughly doubles the transform quantization step.
     // Spend more time finding a predictor as residuals get harder to code.
     pub(crate) fn for_slice(mut self, qp: u8, paired_anchor: bool) -> Self {
+        self.paired_rms &= paired_anchor;
         // At coarse quantization a poor predictor can survive unchanged.
         // Tighten both shortcuts together so the extra blocks that reach
         // integer search also get a chance at fractional refinement.
@@ -473,6 +479,19 @@ impl MotionTuning {
             p.threshold = p.threshold.max(probe);
         }
         self
+    }
+}
+
+#[test]
+fn rms_scoring_only_reaches_p_slices_with_dependent_pictures() {
+    let base = MotionTuning::default();
+    let enabled = MotionTuning {
+        paired_rms: true,
+        ..base
+    };
+    for qp in 0..=51 {
+        assert_eq!(enabled.for_slice(qp, false), base);
+        assert_eq!(enabled.for_slice(qp, true), enabled);
     }
 }
 
@@ -551,6 +570,7 @@ impl Default for MotionTuning {
             quiet: None,
             fast_search_max_qp: None,
             paired_search_min_qp: None,
+            paired_rms: false,
             projected_refinement: false,
             partition_probe: None,
             partition_flow: None,
@@ -904,12 +924,9 @@ impl H264Encoder {
             || tuning.motion.fast_search_max_qp.is_some_and(|qp| {
                 qp > 51 || self.tools.entropy != crate::Entropy::Cavlc || !self.tools.mode_decision
             })
-            || tuning.motion.paired_search_min_qp.is_some_and(|qp| {
-                qp > 51
-                    || !self.bands[0].high()
-                    || !self.tools.subpixel
-                    || !self.tools.mode_decision
-            })
+            || tuning.motion.paired_search_min_qp.is_some_and(|qp| qp > 51)
+            || ((tuning.motion.paired_rms || tuning.motion.paired_search_min_qp.is_some())
+                && (!self.bands[0].high() || !self.tools.subpixel || !self.tools.mode_decision))
             || tuning.motion.quiet.is_some_and(|s| {
                 self.bands[0].high()
                     || !(1..=256).contains(&s.min_exact)

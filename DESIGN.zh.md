@@ -137,6 +137,8 @@ flowchart TD
 
 [Apple M1 三条线的差距与 R23 复测](crates/wmedia_bench/results/r23/README.md)汇总各候选配置的完整固定集结果。ZeroLatency、Live、Recording 分别有 6/6、4/6、0/6 条同时通过画质和速度检查。R23 将 CABAC 改为每次输出 32 位，88 个码流哈希全部保持一致。使用 R22 Live 配置时，CDEF Dance 在 16 Mbps 下两轮达到 x264 速度的 100.243% 和 100.415%。本轮仅复测了部分速度点。
 
+[R24 Live 运动代价实验](crates/wmedia_bench/results/r24/README.md)在 B 帧及其后向参考 P 帧上按 8×8 区域计算均方根误差。两条相机素材的 SSIM 码率差分别降至 +9.852% 和 +9.835%，六条固定素材的三项画质指标全部通过。Apple M1 首轮通过 24/24 个固定速度点，720p 相机在 8 Mbps 下复测仅达到 x264 的 91.909%。固定集有 5/6 条同时通过画质和速度检查，所选开发集有 1/4 条通过。该选项默认关闭。
+
 在 Apple M1 上，冻结的开发集基线 `7216b5f` 中，Live 有 46/84 个测试点同时满足两项速度要求，Recording 有 72/84 个。要求同一素材的四个测试点全部达速且三项质量指标均达标时，Live 通过 2/21 条，Recording 通过 1/21 条。
 
 [运动预测和码率分配实验](crates/wmedia_bench/results/motion/README.md)中，ZeroLatency 有一组配置通过了六条固定素材的三项质量检查，也通过了两条屏幕素材的全部吞吐检查。相机和游戏的吞吐仍未达标。实验设置需显式启用。

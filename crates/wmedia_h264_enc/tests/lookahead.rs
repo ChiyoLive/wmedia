@@ -827,6 +827,9 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     t.motion.satd_refinement = Some(0);
     assert!(e.set_tuning(t).is_err());
     t.motion.satd_refinement = None;
+    t.motion.paired_rms = true;
+    assert!(e.set_tuning(t).is_err());
+    t.motion.paired_rms = false;
     t.structural_rdo = 17;
     assert!(e.set_tuning(t).is_err());
     t.structural_rdo = 16;
@@ -1081,6 +1084,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             policy.motion.paired_search_min_qp = Some(52);
             assert!(enc.set_tuning(policy).is_err());
             policy.motion.paired_search_min_qp = Some(20);
+            policy.motion.paired_rms = true;
             policy.motion.satd_refinement = Some(0);
             policy.motion.older_threshold = Some(64);
             policy.motion.older_reference_bits = 1;

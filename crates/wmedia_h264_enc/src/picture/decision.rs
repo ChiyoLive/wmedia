@@ -28,9 +28,9 @@ pub(super) struct Decision<'a> {
 }
 
 // Whole-block winner, zero, predictor, four adjacent quarter samples,
-// four shared hints and up to two vectors per quadrant. P_Skip is
+// five shared hints and up to two vectors per quadrant. P_Skip is
 // either zero or the whole-block predictor.
-pub(super) const MAX_CANDIDATES: usize = 3 + 4 + 4 + 2 * 4;
+pub(super) const MAX_CANDIDATES: usize = 3 + 4 + 5 + 2 * 4;
 
 impl Picture {
     // H.264 §8.4.1.3. A missing top-right partition falls back to top-left.
@@ -109,6 +109,7 @@ impl Picture {
         let src = &trial.src;
         let reference = &p.reference.y;
         let coded = reference.coded();
+        let rms = self.search_policy.paired_rms && qp >= 20;
         let score = |v: Mv, dst: &mut Luma16| {
             let pos = [
                 (x as i32 * 4 + v.0) as usize,
@@ -118,7 +119,17 @@ impl Picture {
                 .dsp
                 .luma_16x16(coded, pos, dst)
                 .expect("bounded motion candidate");
-            reference.dsp.satd_16x16(src, dst)
+            if rms {
+                // At coarse QPs a prediction error can survive in both
+                // pictures. Price it more heavily relative to motion bits.
+                let scale = if qp >= 32 { 30 } else { 26 };
+                reference
+                    .dsp
+                    .scaled_rms_16x16(src, dst)
+                    .map(|e| (e * scale + 8) >> 4)
+            } else {
+                reference.dsp.satd_16x16(src, dst)
+            }
         };
         let mut candidates = [(Mv::default(), [0; 4]); MAX_CANDIDATES];
         let mut count = 1;
@@ -175,23 +186,32 @@ impl Picture {
                 } else {
                     48
                 };
+        // Integer search rounded the neighbours. On paired anchors the
+        // original phases can improve even a low-error whole block.
+        if rms || (detailed && self.high) {
+            if x > 0
+                && let Some(m) = self.motion[idx - 1]
+            {
+                add(m[1]);
+            }
+            if y > 0
+                && let Some(m) = self.motion[idx - cols]
+            {
+                add(m[2]);
+            }
+            if rms
+                && y > 0
+                && idx % cols + 1 < cols
+                && let Some(m) = self.motion[idx - cols + 1]
+            {
+                add(m[2]);
+            }
+            if let Some(m) = p.reference.motion[idx] {
+                add(m[0]);
+            }
+        }
         if detailed {
-            // A vector rejected for the whole block can still explain
-            // one partition, even beyond the local search radius.
             if self.high {
-                if x > 0
-                    && let Some(m) = self.motion[idx - 1]
-                {
-                    add(m[1]);
-                }
-                if y > 0
-                    && let Some(m) = self.motion[idx - cols]
-                {
-                    add(m[2]);
-                }
-                if let Some(m) = p.reference.motion[idx] {
-                    add(m[0]);
-                }
                 add(self.hints[x / super::motion::STRIP]);
             }
             let least = *costs.iter().min().unwrap();

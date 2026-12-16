@@ -88,6 +88,7 @@ pub struct DspFns {
     forward8: fn(&Luma16, &Luma16, usize) -> [i32; 64],
     inverse8_add: fn(&mut Luma16, usize, &[i32; 64]),
     cost_mb: fn(&Luma16, &Luma16) -> [u32; 4],
+    rms_mb: fn(&Luma16, &Luma16) -> [u32; 4],
     satd8: fn(&Pixels8, &Pixels8) -> u32,
     luma_edge: fn(&mut [u8], usize, bool, u8, [u8; 4]),
     chroma_edge: fn(&mut [u8], usize, bool, u8, [u8; 4]),
@@ -108,6 +109,7 @@ static SCALAR: DspFns = DspFns {
     inverse8_add: super::transform8::inverse8_add,
     predict_mb,
     cost_mb,
+    rms_mb,
     satd8,
     levels,
     luma_edge,
@@ -449,6 +451,14 @@ impl DspFns {
         (self.cost_mb)(source, prediction)
     }
 
+    /// Root mean square error times 64, rounded down independently for
+    /// each 8×8 quadrant in raster order. The scale matches the sample
+    /// count so a constant difference has the same cost as its SAD.
+    #[inline]
+    pub fn scaled_rms_16x16(&self, source: &Luma16, prediction: &Luma16) -> [u32; 4] {
+        (self.rms_mb)(source, prediction)
+    }
+
     /// Full 8×8 Hadamard cost for luma prediction. Sum all magnitudes
     /// before dividing by four, rounding half up.
     #[inline]
@@ -521,6 +531,36 @@ fn predict_mb(r: Window<'_>, dst: &mut Luma16) {
         for (x, pixel) in line.iter_mut().enumerate() {
             *pixel = r.luma::<true>(x, y) as u8;
         }
+    }
+}
+
+fn rms_mb(a: &Luma16, b: &Luma16) -> [u32; 4] {
+    std::array::from_fn(|q| {
+        let mut sum = 0;
+        let x = q % 2 * 8;
+        for y in q / 2 * 8..q / 2 * 8 + 8 {
+            for i in x..x + 8 {
+                sum += u32::from(a[y][i].abs_diff(b[y][i])).pow(2);
+            }
+        }
+        (sum * 64).isqrt()
+    })
+}
+
+#[test]
+fn scaled_rms_has_independent_quadrants_and_floors_the_root() {
+    let mut p = [[0; 16]; 16];
+    p[0][8] = 255;
+    p[8][0] = 1;
+    p[8][1] = 1;
+    for row in &mut p[8..] {
+        row[8..].fill(255);
+    }
+    for dsp in [DspFns::scalar(), DspFns::detect()] {
+        assert_eq!(
+            dsp.scaled_rms_16x16(&p, &[[0; 16]; 16]),
+            [0, 2040, 11, 16320]
+        );
     }
 }
 

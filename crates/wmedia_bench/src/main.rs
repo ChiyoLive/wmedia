@@ -960,6 +960,12 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             return Err("expected luma,peak,energy,chroma".into());
         }
     }
+    if let Some(v) = options.remove("WMEDIA_BENCH_PAIRED_RMS") {
+        if v != "1" || !rdo || b_frames == 0 {
+            return Err("paired RMS requires 1 and buffered RDO with B pictures".into());
+        }
+        tuning.motion.paired_rms = true;
+    }
     if let Some(v) = options.remove("WMEDIA_BENCH_PAIRED_SEARCH_QP") {
         if !rdo || b_frames == 0 {
             return Err("paired P search requires buffered RDO with B pictures".into());
