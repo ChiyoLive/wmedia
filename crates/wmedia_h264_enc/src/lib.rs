@@ -4,6 +4,8 @@
 mod dpb;
 pub use dpb::PReferences;
 use dpb::{PictureId, References};
+#[cfg(test)]
+mod gte;
 mod lookahead;
 pub use lookahead::EncodingMode;
 mod picture;
