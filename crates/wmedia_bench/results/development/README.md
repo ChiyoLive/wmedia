@@ -1,0 +1,28 @@
+# Native development baseline on Apple M1
+
+The frozen encoder at `7216b5f` uses four workers, four slices and `aq-tree-b-rdo-angles` without tuning overrides. The 21 development sources in the [lock](../../datasets/wmedia-bench.lock.csv) contribute 4,440 frames per sweep. Seventeen have 120 frames and four have 600. Fifteen run at 60 Hz, three at 30 Hz, two at 30000/1001 Hz and one at 25 Hz. The input hashes were verified before encoding. Validation and test inputs were excluded. ZeroLatency uses the [fixed 60 Hz comparison](../motion/README.md) separately.
+
+## Quality
+
+The [raw rows](quality.csv) contain 168 x264 runs and 165 successful wmedia runs. Every successful candidate matched independent FFmpeg decoding. The three missing Live runs exhausted VBV credit. EXVS failed at 2 Mbps and Zero AD failed at 2 and 4 Mbps. Both curves count as failures. Clock fields collected during reconstruction are excluded from throughput comparisons.
+
+| Track | Reference | Complete curves | All three BD-rates ≤ +10% |
+|---|---|---:|---:|
+| Live | x264 veryfast | 19/21 | 7/21 |
+| Recording | x264 medium | 21/21 | 1/21 |
+
+The [per-input results](curves.csv) show the largest SSIM excess on Ananta in both modes (+103.263% Live, +113.412% Recording). Shaka Driving also exceeds +100% in Recording. Probably Stolen clears the three quality limits in both modes. This split measures progress during iteration. A pass requires the separate checks in the [protocol](../tracks_protocol.md).
+
+## Reproduction
+
+Build the encoder from the indicated revision and use the current driver. Set `E` to the absolute path of that binary and use the [corpus workflow](../../datasets/README.md) to populate the cache. Use the same `WMEDIA_CORPUS_DIR` for preparation and measurement. Run each command from the repository root.
+
+```sh
+B=crates/wmedia_bench
+cargo build --offline --locked --release -p wmedia_bench --features rayon --example track_bd
+uv run python "$B/tools/tracks.py" live quality --split dev --encoder "$E" --tools aq-tree-b-rdo-angles --keep-going > live.csv 2> live.log
+uv run python "$B/tools/tracks.py" recording quality --split dev --encoder "$E" --tools aq-tree-b-rdo-angles --keep-going > recording.csv 2> recording.log
+target/release/examples/track_bd live.csv recording.csv
+```
+
+The Live command is expected to exit nonzero on the baseline. Inspect every `FAILED_POINT` entry in the logs. The driver continues after an individual encode or decode error only when `--keep-going` is set. A bad input hash always stops the run. The original measurements used a local wrapper to continue after errors and reran the interrupted EXVS curve in full. Threaded x264 ABR output can vary across runs. Use the archived reference rows for comparisons against this baseline.

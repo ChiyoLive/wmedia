@@ -1,5 +1,8 @@
 """Timing and geometry checks for tracks.py, without requiring external encoders."""
+from contextlib import redirect_stderr, redirect_stdout
 import csv
+from io import StringIO
+from tempfile import TemporaryDirectory
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +16,53 @@ class TrackTests(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(mode="live", tools="aq", encoder=Path("bench"),
                                     test="screen", flat_b=False, no_bframes=False)
+
+    def test_locked_inputs_only_verify_the_requested_split(self):
+        rows = {
+            "excluded": dict(split="test"),
+            "chosen": dict(split="dev", width="1920", height="1080", fps="30000/1001",
+                           frame_count="600", clip_id="chosen", pixel_sha256="abcd"),
+        }
+        with (patch.object(tracks, "load", return_value=rows),
+              patch.object(tracks.corpus, "check_pair") as check,
+              patch.object(tracks.corpus, "pixels") as pixels):
+            path = Path("cache/clips/abcd/chosen.yuv")
+            self.assertEqual(list(tracks.locked_inputs("dev", Path("cache"))),
+                             [(path, 1920, 1080, Fraction(30000, 1001), 600)])
+            check.assert_called_once_with(rows, rows)
+            pixels.assert_called_once_with(rows["chosen"], path)
+            pixels.side_effect = ValueError("pixel hash")
+            with self.assertRaisesRegex(ValueError, "pixel hash"):
+                list(tracks.locked_inputs("dev", Path("cache")))
+
+    def test_locked_inputs_exclude_geometry_overrides_and_zero(self):
+        for args in [["zero"], ["live", "--frames", "120"], ["live", "game720.yuv"],
+                     ["live", "--format", "1280x720@60"]]:
+            with (self.subTest(args=args), redirect_stderr(StringIO()),
+                  patch("sys.argv", ["tracks", args[0], "quality", "--split", "dev", *args[1:]]),
+                  self.assertRaises(SystemExit) as exc):
+                tracks.main()
+            self.assertEqual(exc.exception.code, 2)
+
+    def test_keep_going_emits_no_placeholder_and_still_fails(self):
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "small.yuv"
+            source.write_bytes(bytes(64 * 64 * 3 // 2 * 41))
+            cmd = ["tracks", "live", "quality", str(source), "--format", "64x64@25",
+                   "--frames", "41", "--side", "candidate"]
+            out, err = StringIO(), StringIO()
+            with (patch("sys.argv", cmd + ["--keep-going"]),
+                  patch.object(tracks, "measure", side_effect=[ValueError("vbv"), [2], [4], [8]]),
+                  redirect_stdout(out), redirect_stderr(err),
+                  self.assertRaisesRegex(SystemExit, "1 measurements failed")):
+                tracks.main()
+            self.assertEqual(out.getvalue().splitlines()[1:], ["2", "4", "8"])
+            self.assertIn("FAILED_POINT live small 1000000 wmedia 0 vbv", err.getvalue())
+            with (patch("sys.argv", cmd), redirect_stdout(StringIO()),
+                  patch.object(tracks, "measure", side_effect=ValueError("vbv")) as measure,
+                  self.assertRaisesRegex(ValueError, "vbv")):
+                tracks.main()
+            measure.assert_called_once()
 
     def test_native_geometry_is_shared_by_both_encoders(self):
         def command(ours, width, fps):

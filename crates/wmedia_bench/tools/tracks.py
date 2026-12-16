@@ -10,7 +10,36 @@ import sys
 import tempfile
 import time
 
-from corpus_manifest import rate
+import corpus
+from corpus_manifest import DEFAULT, SPLITS, load, rate
+
+
+def locked_inputs(split, root):
+    pinned = load(DEFAULT.with_suffix(".lock.csv"), locked=True)
+    corpus.check_pair(load(DEFAULT), pinned)
+    found = False
+    for row in pinned.values():
+        if row["split"] != split:
+            continue
+        path = corpus.clip_path(row, root)
+        corpus.pixels(row, path)
+        geometry = parse_format("{width}x{height}@{fps}".format(**row))
+        found = True
+        yield path, *geometry, int(row["frame_count"])
+    if not found:
+        raise ValueError(f"no locked inputs for {split}")
+
+
+def file_inputs(paths, geometry, frames):
+    for path in paths:
+        if geometry:
+            yield path, *geometry, frames
+            continue
+        match = re.search(r"(720|1080)$", path.stem)
+        if not match:
+            raise ValueError("expected 720 or 1080 suffix, or --format")
+        height = int(match[0])
+        yield path, height*16//9, height, 60, frames
 
 
 def parse_format(value):
@@ -136,10 +165,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["zero", "live", "recording"])
     parser.add_argument("test", choices=["screen", "quality", "confirm"])
-    parser.add_argument("inputs", type=Path, nargs="+")
+    parser.add_argument("inputs", type=Path, nargs="*")
+    parser.add_argument("--split", choices=SPLITS, help="use the locked corpus at native rates")
+    parser.add_argument("--root", type=Path, help="prepared corpus cache for --split")
+    parser.add_argument("--keep-going", action="store_true",
+                        help="record point failures on stderr and exit nonzero after the sweep")
     parser.add_argument("--format", metavar="WIDTHxHEIGHT@FPS", type=parse_format,
                         help="Live/Recording I420 geometry and integer or rational FPS, e.g. 1920x1080@30000/1001")
-    parser.add_argument("--frames", type=int, default=120, help="consecutive frames per input")
+    parser.add_argument("--frames", type=int, help="consecutive frames per file (default 120)")
     parser.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
     parser.add_argument("--openh264", type=Path)
     parser.add_argument("--side", choices=["reference", "candidate", "both"], default="both")
@@ -150,12 +183,16 @@ def main():
     diagnostic.add_argument("--flat-b", action="store_true",
                             help="diagnostic x264 sweep with --ref 1 --bframes 1 --b-pyramid none")
     args = parser.parse_args()
-    if args.frames < 41:
-        parser.error("need at least 41 frames for queue depth checks")
-    if args.format:
-        if args.mode == "zero":
+    if args.split:
+        if args.mode == "zero" or args.inputs or args.format or args.frames is not None:
+            parser.error("--split requires Live or Recording without files, --format or --frames")
+        inputs = locked_inputs(args.split, (args.root or corpus.cache_root()).expanduser())
+    else:
+        if not args.inputs or args.root:
+            parser.error("provide input files or use --split with optional --root")
+        if args.format and args.mode == "zero":
             parser.error("explicit format requires Live or Recording")
-        width, height, fps = args.format
+        inputs = file_inputs(args.inputs, args.format, 120 if args.frames is None else args.frames)
     if args.no_bframes or args.flat_b:
         if args.mode == "zero" or args.side != "reference" or args.test != "quality":
             parser.error("x264 diagnostics require Live or Recording quality --side reference")
@@ -164,15 +201,12 @@ def main():
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow("mode,clip,point,side,pair,kbps,filler_kbps,wall_fps,cpu_s_per_s,rss_mib,"
                     "encode_fps,p95_ms,p99_ms,late,psnr,ssim,vmaf,sha256".split(","))
-    for path in args.inputs:
-        if not args.format:
-            match = re.search(r"(720|1080)$", path.stem)
-            if not match:
-                parser.error("expected 720 or 1080 suffix, or --format")
-            height = int(match[0])
-            width, fps = height*16//9, 60
-        if path.stat().st_size != width*height*3//2*args.frames:
-            raise ValueError(f"{path} must be {args.frames} I420 frames")
+    failures = 0
+    for path, width, height, fps, frames in inputs:
+        if frames < 41:
+            parser.error("need at least 41 frames for queue depth checks")
+        if path.stat().st_size != width*height*3//2*frames:
+            raise ValueError(f"{path} must be {frames} I420 frames")
         recording = args.mode == "recording"
         grid = [22, 27, 32, 37] if recording else [x*(1 if height <= 720 else 2)*1000000
                                                   for x in (1, 2, 4, 8)]
@@ -181,10 +215,20 @@ def main():
                 for ours in ([True, False] if pair == 1 else [False, True]):
                     if args.side == ("reference" if ours else "candidate"):
                         continue
-                    row = measure(args, path.resolve(), height, point, ours, pair,
-                                  width=width, fps=fps, frames=args.frames)
+                    try:
+                        row = measure(args, path.resolve(), height, point, ours, pair,
+                                      width=width, fps=fps, frames=frames)
+                    except (subprocess.CalledProcessError, ValueError) as exc:
+                        if not args.keep_going:
+                            raise
+                        failures += 1
+                        print("FAILED_POINT", args.mode, path.stem, point,
+                              "wmedia" if ours else "reference", pair, exc, file=sys.stderr)
+                        continue
                     writer.writerow(round(x, 6) if isinstance(x, float) else x for x in row)
                     sys.stdout.flush()
+    if failures:
+        raise SystemExit(f"{failures} measurements failed")
 
 
 if __name__ == "__main__":

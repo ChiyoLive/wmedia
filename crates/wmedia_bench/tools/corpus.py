@@ -16,6 +16,10 @@ from corpus_manifest import (CATEGORIES, DEFAULT, FIELDS, LOCK_FIELDS, QUALITIES
                              SPLITS, check_geometry, filters, interval, load, rate, source_url)
 
 
+def cache_root():
+    return Path(os.getenv("WMEDIA_CORPUS_DIR") or "~/.cache/wmedia/corpus").expanduser()
+
+
 def digest(path, expected=""):
     with path.open("rb") as stream:
         sha = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -220,7 +224,7 @@ def main():
     parser.add_argument("action", choices=("check", "process", "sync", "verify", "report"))
     parser.add_argument("csv", nargs="?", type=Path, help="recipe for process, lock for consumers")
     parser.add_argument("--root", type=Path,
-                        default=os.getenv("WMEDIA_CORPUS_DIR") or "~/.cache/wmedia/corpus",
+                        default=cache_root(),
                         help="cache directory (default: WMEDIA_CORPUS_DIR or ~/.cache/wmedia/corpus)")
     parser.add_argument("--clip", dest="clip_id", action="append")
     parser.add_argument("--content-id", action="append")
