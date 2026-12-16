@@ -53,6 +53,7 @@ For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records
 | `WMEDIA_BENCH_B_DEPENDENCY` | Future anchor protection in sixteenths of a QP step, requires temporal AQ and B pictures |
 | `WMEDIA_BENCH_ZERO_PENALTY` | Signed zero displacement penalty in estimated bits, `3` selects the current game weighting |
 | `WMEDIA_BENCH_SEARCH` | Diamond iterations, early exit divisor and partition threshold, default `4,5,180` |
+| `WMEDIA_BENCH_PARTITION_FLOW` | Optional P partition refinement. Use `10,4,0` for gain in eighths, correction limit in quarter pixels and minimum quadrant SATD in bit-price units |
 | `WMEDIA_BENCH_LIVE_BUDGET_US` | Positive Live receive budget in microseconds, off by default |
 
 Timed feedback is diagnostic only. `reduced_search_pictures` counts outputs under a smaller search cap, including pictures that might never need a diamond search. Timing can change the bitstream. Keep these runs separate from fixed-policy hash checks.

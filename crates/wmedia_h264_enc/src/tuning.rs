@@ -295,6 +295,29 @@ fn local_search_preserves_motion_boundaries() {
     assert!(policy.search(161, 161, 10));
 }
 
+/// One local optical flow step after each integer P partition search.
+/// The integer vector remains eligible. The new candidate competes on SATD
+/// and motion signalling cost, like the other partition candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionFlow {
+    /// Correction multiplier in eighths, 1..=16. Eight is the linear estimate.
+    pub gain: u8,
+    /// Maximum correction per axis in quarter pixels, 1..=4.
+    pub limit: u8,
+    /// Minimum quadrant SATD in units of the block bit price.
+    pub threshold: u16,
+}
+
+impl Default for PartitionFlow {
+    fn default() -> Self {
+        Self {
+            gain: 10,
+            limit: 4,
+            threshold: 0,
+        }
+    }
+}
+
 /// Early P_Skip test for moving, complete Baseline and Main blocks below QP 46.
 /// The scale is the undiscounted SATD bit price at the block QP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,6 +373,8 @@ pub struct MotionTuning {
     pub projected_refinement: bool,
     /// Select local 8×8 searches by residual cost and contrast. None probes all.
     pub partition_probe: Option<PartitionProbe>,
+    /// Optional fractional refinement of local P partition candidates.
+    pub partition_flow: Option<PartitionFlow>,
     /// Optional local brightness checks with separate moving skip budgets.
     pub moving_skip: Option<MovingSkip>,
     /// Optional final skip comparison in buffered High-profile RDO.
@@ -411,6 +436,7 @@ impl Default for MotionTuning {
             quiet: None,
             projected_refinement: false,
             partition_probe: None,
+            partition_flow: None,
             moving_skip: None,
             skip_rdo: None,
             temporal_seed: false,
@@ -666,6 +692,10 @@ impl H264Encoder {
                 .motion
                 .partition_probe
                 .is_some_and(|p| p.floor > p.threshold || p.contrast == 0)
+            || tuning
+                .motion
+                .partition_flow
+                .is_some_and(|p| !(1..=16).contains(&p.gain) || !(1..=4).contains(&p.limit))
             || tuning.motion.early_exit_divisor == 0
             || tuning
                 .vbv_skip

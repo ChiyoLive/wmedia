@@ -116,8 +116,8 @@ impl Picture {
             reference.dsp.satd_16x16(src, dst)
         };
         let mut scratch = [[0; 16]; 16];
-        // Whole-block winner, zero, skip, four shared hints, four local searches.
-        let mut candidates = [(Mv::default(), [0; 4]); 3 + 4 + 4];
+        // Whole-block winner, zero, skip, four shared hints and up to two vectors per quadrant.
+        let mut candidates = [(Mv::default(), [0; 4]); 3 + 4 + 2 * 4];
         let mut count = 1;
         candidates[0] = (p.mv[0], score(p.mv[0], &mut trial.pred));
         let distortion = candidates[0].1.iter().sum::<u32>();
@@ -175,7 +175,13 @@ impl Picture {
                     .partition_probe
                     .is_none_or(|p| p.search(error, least, price))
                 {
-                    add(reference.local_vector(src, [x, y], i, p.mv[0]));
+                    let local = reference.local_vector(src, [x, y], i, p.mv[0]);
+                    add(local);
+                    if let Some(flow) = self.search_policy.partition_flow
+                        && error >= price * u32::from(flow.threshold)
+                    {
+                        add(reference.refine_partition(src, [x, y], i, local, flow));
+                    }
                 }
             }
         }
@@ -383,6 +389,59 @@ impl Component {
         best
     }
 
+    // Fit source - reference = grad(reference) · displacement on the
+    // inner 6×6 samples. Central differences stay inside the 8×8 quadrant.
+    // The integer candidate already fits the full padded reference. Read
+    // its extended rows, including those owned by adjacent slices.
+    fn refine_partition(
+        &self,
+        src: &Luma16,
+        [x, y]: [usize; 2],
+        i: usize,
+        seed: Mv,
+        flow: crate::tuning::PartitionFlow,
+    ) -> Mv {
+        let (bx, by) = (i % 2 * 8, i / 2 * 8);
+        let rx = (x as i32 + seed.0 / 4) as usize + bx;
+        let ry = ((y + self.origin) as i32 + seed.1 / 4) as usize + by;
+        let row = |j| {
+            let at = (ry + j) * self.stride + rx;
+            &self.pixels.data[at..at + 8]
+        };
+        let (mut xx, mut xy, mut yy, mut xt, mut yt) = (0, 0, 0, 0, 0);
+        for j in 1..7 {
+            let (upper, middle, lower) = (row(j - 1), row(j), row(j + 1));
+            for k in 1..7 {
+                let dx = i32::from(middle[k + 1]) - i32::from(middle[k - 1]);
+                let dy = i32::from(lower[k]) - i32::from(upper[k]);
+                let err = i32::from(src[by + j][bx + k]) - i32::from(middle[k]);
+                xx += dx * dx;
+                xy += dx * dy;
+                yy += dy * dy;
+                xt += dx * err;
+                yt += dy * err;
+            }
+        }
+        // Regularize flat and one-dimensional patches. Each sum is at most
+        // 36 * 255² in magnitude. Widen before forming the determinant.
+        let [xx, xy, yy, xt, yt] = [xx, xy, yy, xt, yt].map(i64::from);
+        let prior = 64 + (xx + yy) / 64;
+        let (xx, yy) = (xx + prior, yy + prior);
+        let det = xx * yy - xy * xy;
+        // The factor of eight includes the two-pixel gradient baseline
+        // and the four quarter-pixel units per pixel.
+        let correct = |n: i64| {
+            let bound = i64::from(flow.limit);
+            (n * i64::from(flow.gain) + det / 2)
+                .div_euclid(det)
+                .clamp(-bound, bound) as i32
+        };
+        Mv(
+            seed.0 + correct(yy * xt - xy * yt),
+            seed.1 + correct(xx * yt - xy * xt),
+        )
+    }
+
     fn probe_intra(
         &self,
         trial: &super::LumaTrial,
@@ -558,6 +617,45 @@ impl Picture {
 mod tests {
     use super::*;
     use wmedia_core::Video;
+
+    #[test]
+    fn partition_flow_uses_extended_rows_and_clamps_the_signed_correction() {
+        let mut reference =
+            Component::new(16, 16, 16, wmedia_dsp::h264::DspFns::scalar(), [16, 16]);
+        let flow = crate::tuning::PartitionFlow {
+            gain: 8,
+            limit: 3,
+            threshold: 0,
+        };
+        for i in 0..4 {
+            let flat = [[255; 16]; 16];
+            assert_eq!(
+                reference.refine_partition(&flat, [0, 0], i, Mv::default(), flow),
+                Mv::default()
+            );
+        }
+        let mut src = [[0; 16]; 16];
+        for (y, row) in src.iter_mut().enumerate() {
+            for (x, sample) in row.iter_mut().enumerate() {
+                let value = 64 + 4 * (if y < 8 { x } else { y }) as u8;
+                // Only the two neighbouring slices contain this ramp.
+                reference.pixels.data[y * 16 + x] = value;
+                reference.pixels.data[(y + 32) * 16 + x] = value;
+                *sample = if x < 8 { value + 2 } else { value - 8 };
+            }
+        }
+        for dy in [-64, 64] {
+            for (i, change) in [Mv(2, 0), Mv(-3, 0), Mv(0, 2), Mv(0, -3)]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    reference.refine_partition(&src, [0, 0], i, Mv(0, dy), flow),
+                    Mv(change.0, dy + change.1)
+                );
+            }
+        }
+    }
 
     #[test]
     fn quadrant_search_matches_scalar_at_motion_and_picture_boundaries() {

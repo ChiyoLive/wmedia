@@ -806,6 +806,18 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         Some(v) if v == "1" => true,
         _ => return Err("expected WMEDIA_BENCH_PROJECTED=1".into()),
     };
+    if let Some(v) = env::var_os("WMEDIA_BENCH_PARTITION_FLOW") {
+        let mut fields = v.to_str().ok_or("invalid partition flow")?.split(',');
+        let mut next = || fields.next().ok_or("expected gain,limit,threshold");
+        tuning.motion.partition_flow = Some(wmedia_h264_enc::tuning::PartitionFlow {
+            gain: next()?.parse()?,
+            limit: next()?.parse()?,
+            threshold: next()?.parse()?,
+        });
+        if fields.next().is_some() {
+            return Err("expected gain,limit,threshold".into());
+        }
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_PARTITION_PROBE") {
         let mut fields = v.to_str().ok_or("invalid partition probe")?.split(',');
         let mut next = || fields.next().ok_or("expected threshold,floor,contrast");
