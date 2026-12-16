@@ -12,6 +12,25 @@ Screen at the third bitrate or CRF 27. Rank by worst throughput ratio then tail 
 
 Count every Annex B byte, including filler. Report target deviations separately. Use actual bitrate and [PCHIP integration](../README.md) over the common quality range with PSNR, SSIM in dB and VMAF. Each metric must be ≤+10% **for every input and resolution**. Retain all original points. Extend disjoint ranges by halving or doubling bitrate or moving CRF by five. Missing results, decode errors and non-monotone or disjoint curves cannot pass. No averaging across clips or modes.
 
+## Timing isolation
+
+Finish builds, tests, corpus preparation and decode checks before timing. Run one comparison at a time. Avoid other CPU or I/O intensive tasks. Keep the entire AB, BA, AB sequence together. Repeat borderline points independently and disclose changes of outcome.
+
+On macOS, use `--load-log PATH` with `tracks.py` speed runs or `compare_builds.py`. Supply a fresh path for each invocation. The [load check](../tools/cpu_load.py) samples per-core Mach counters outside the timed process. It subtracts driver and child CPU seconds from the busy CPU time and divides by elapsed seconds. The result estimates other work in logical cores. It cannot detect all sources of interference, including thermal throttling and I/O contention.
+
+The driver waits for a one-second interval with at most 0.8 cores busy. It repeats the entire point if estimated background work exceeds 1.0 core over the group or 1.5 cores over any individual run. The log retains the preflight sample, number of checks, group mean, highest run mean and decision for each attempt. After 120 busy preflight checks or five rejected groups the command fails. Encoder and stream validation failures propagate immediately. This optional check requires complete timing groups and cannot be combined with `quality` or `--keep-going`.
+
+Pass the same log to `report.py` for external comparisons. The report requires exactly one accepted attempt per measured point and six consecutive rows in reference, wmedia, wmedia, reference, reference, wmedia order. Rejected attempts can remain in the log. The extra columns show the minimum and maximum paired throughput ratios, how many pairs met both speed checks and whether to repeat the point. A split decision, a median ratio from 90% to 100% or a median throughput from 54 to 66 fps triggers a repeat recommendation. Keep the original measurements when repeating. Check previous changes of outcome separately. The speed flag still uses the two process medians.
+
+For example, after preparing a matching Live `quality.csv`, rerun one point with `--point` and a fresh log. Use bitrate in bits per second or CRF for Recording. This option requires one input file and retains all three pairs.
+
+```sh
+python3 "$B/tools/tracks.py" live confirm "$D"/{game,camera,screen}{720,1080}.yuv --tools aq-tree-b-rdo-angles --load-log load.csv > timed.csv
+python3 "$B/tools/report.py" quality.csv timed.csv --load-log load.csv > summary.csv
+python3 "$B/tools/tracks.py" live confirm "$D/camera720.yuv" --point 8000000 --tools aq-tree-b-rdo-angles --load-log repeat-load.csv > repeat.csv
+python3 "$B/tools/report.py" quality.csv repeat.csv --load-log repeat-load.csv > repeat-summary.csv
+```
+
 ## Reproduction on Apple Silicon
 
 Build the [v2.7.0 source archive](https://codeload.github.com/cisco/openh264/tar.gz/refs/tags/v2.7.0) separately. SHA-256 `5178775c8b440073e70920e97d195efff721c0e56d0a78cc82c919e95d54924d`. Set O to its absolute extracted path, D to the input directory. Run from repository root. Keep stderr with the raw results.
@@ -27,7 +46,7 @@ target/release/examples/track_bd quality.csv
 python3 "$B/tools/report.py" quality.csv screen.csv > summary.csv
 ```
 
-The report checks wmedia and OpenH264 packet-stream hashes against the independently decoded runs. It rejects duplicate or incomplete timing pairs. Threaded x264 rate control can vary between invocations. The point and curve flags are independent. A single timing point cannot certify the ladder.
+The report checks wmedia and OpenH264 packet-stream hashes against the independently decoded runs. It rejects duplicate or incomplete timing pairs. Threaded x264 rate control can vary between invocations. The report calls `track_bd --full-precision` and compares each BD-rate to +10% before rounding for display. Rebuild the helper before running the report. The point and curve flags are independent. A single timing point cannot certify the ladder.
 
 Use `confirm` for the repeated speed ladder. Compare bitstream hashes against verified encodes. Use `live` or `recording` in place of `zero`, with `--tools aq` and without `--openh264`. Use `--side reference` or `--side candidate` to isolate an encoder. The POSIX driver measures individual process costs via wait4. x264 CLI does not provide per-frame latency. Quality runs include separate reconstruction output and are excluded from process comparisons.
 

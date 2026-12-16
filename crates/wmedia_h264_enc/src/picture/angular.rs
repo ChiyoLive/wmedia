@@ -1,5 +1,24 @@
 //! Progressive Intra4x4 and Intra8x8 modes 3..8, H.264 §8.3.1–2.
 use super::Component;
+use wmedia_dsp::h264::DspFns;
+
+pub(super) trait IntraCost {
+    fn transformed_cost(&self, prediction: &Self, dsp: &DspFns) -> u32;
+}
+
+impl IntraCost for [[u8; 4]; 4] {
+    fn transformed_cost(&self, prediction: &Self, _: &DspFns) -> u32 {
+        wmedia_dsp::h264::satd(std::array::from_fn(|i| {
+            i32::from(self[i / 4][i % 4]) - i32::from(prediction[i / 4][i % 4])
+        }))
+    }
+}
+
+impl IntraCost for [[u8; 8]; 8] {
+    fn transformed_cost(&self, prediction: &Self, dsp: &DspFns) -> u32 {
+        dsp.satd_8x8(self, prediction)
+    }
+}
 
 #[inline]
 fn half(a: u8, b: u8) -> u8 {
@@ -76,7 +95,10 @@ impl Component {
         predicted: u8,
         penalty: u32,
         mut limit: u32,
-    ) -> Option<(u8, [[u8; N]; N])> {
+    ) -> Option<(u8, [[u8; N]; N])>
+    where
+        [[u8; N]; N]: IntraCost,
+    {
         if limit == 0 || (x == 0 && y == 0) {
             return None;
         }
@@ -84,14 +106,21 @@ impl Component {
         let mut winner = None;
         let mut test = |mode: u8, block: [[u8; N]; N]| {
             let mut cost = if mode == predicted { 0 } else { penalty };
-            for (a, b) in src.iter().zip(&block) {
-                cost += a
-                    .iter()
-                    .zip(b)
-                    .map(|(a, b)| u32::from(a.abs_diff(*b)))
-                    .sum::<u32>();
+            if self.intra_satd {
+                cost += src.transformed_cost(&block, self.dsp);
                 if cost >= limit {
                     return;
+                }
+            } else {
+                for (a, b) in src.iter().zip(&block) {
+                    cost += a
+                        .iter()
+                        .zip(b)
+                        .map(|(a, b)| u32::from(a.abs_diff(*b)))
+                        .sum::<u32>();
+                    if cost >= limit {
+                        return;
+                    }
                 }
             }
             limit = cost;
@@ -221,10 +250,15 @@ mod tests {
 
     #[test]
     fn prediction_rejects_missing_edges_and_equal_costs() {
-        let p = ramp();
+        let mut p = ramp();
         let block = slant::<4, false, false>(p.y.edges::<4>(0, 16).top, [0; 16], 0);
         assert_eq!(p.y.angular([0, 16], block, 7, 3, 1), Some((7, block)));
         assert_eq!(p.y.angular([0, 0], block, 7, 3, 1000), None);
         assert_eq!(p.y.angular([0, 16], block, 2, 3, 3), None);
+        p.y.intra_satd = true;
+        assert_eq!(p.y.angular([0, 16], block, 7, 3, 1), Some((7, block)));
+        assert_eq!(p.y.angular([0, 16], block, 2, 3, 3), None);
+        let large = slant::<8, false, false>(p.y.edges::<8>(0, 16).top, [0; 16], 0);
+        assert_eq!(p.y.angular([0, 16], large, 7, 3, 1), Some((7, large)));
     }
 }

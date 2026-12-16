@@ -98,6 +98,21 @@ impl Controller {
         matches!(self.mode, RateControl::Abr { .. })
     }
 
+    // Recover credit on still pictures only after at least 35% of the
+    // buffer has been spent. Keep the feedback QP and packet limit intact.
+    pub fn needs_still_credit(&self) -> bool {
+        matches!(self.mode, RateControl::Abr { vbv_buffer, .. }
+            if self.credit * 100 <= u64::from(vbv_buffer) * 65)
+    }
+
+    pub fn still_offset(&self, frame: &FrameRef<'_, Yuv420p>) -> i8 {
+        if self.needs_still_credit() {
+            34u8.saturating_sub(self.start(frame, false)).min(8) as i8
+        } else {
+            0
+        }
+    }
+
     // A longer reference interval and signalling two motion lists both
     // need headroom. At coarse QPs the adjacent P predictor costs less.
     pub fn pair_allowed(&self, ceiling: u8) -> bool {
@@ -557,4 +572,39 @@ fn overflow_skip_only_commits_one_affordable_p_picture() {
     assert!(!rc.skip_recovery);
     let (failed, rc) = run(true, 8);
     assert!(failed.is_none() && !rc.skip_recovery);
+}
+
+#[test]
+fn still_savings_respect_buffer_threshold_and_qp_headroom() {
+    use wmedia_core::{FramePool, Video};
+    let mut pool = FramePool::<Yuv420p>::new(
+        Video {
+            width: 32.try_into().unwrap(),
+            height: 18.try_into().unwrap(),
+        },
+        1,
+    )
+    .unwrap();
+    let input = pool.try_acquire().unwrap().freeze();
+    let mut rc = Controller::new(
+        RateControl::Abr {
+            bitrate: 60_000,
+            vbv_buffer: 60_000,
+        },
+        TimeBase::new(1, 60).unwrap(),
+    )
+    .unwrap();
+    rc.applied_bitrate = Some(60_000);
+    for (credit, qp, expected) in [
+        (39_001, 22, 0),
+        (39_000, 22, 8),
+        (32_000, 31, 3),
+        (20_000, 45, 0),
+    ] {
+        rc.credit = credit;
+        rc.qp = qp;
+        assert_eq!(rc.needs_still_credit(), credit <= 39_000);
+        assert_eq!(rc.still_offset(&input.view()), expected);
+        assert_eq!((rc.credit, rc.qp), (credit, qp));
+    }
 }

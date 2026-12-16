@@ -309,6 +309,57 @@ pub fn reordered_header(
     write_header(w, slice, qp, deblock, true, first_mb, Order::Explicit(poc))
 }
 
+/// A disposable spatial-direct B slice with deblocking at the signalled QP.
+/// As for independent P slices, split pictures never filter across slices.
+pub fn filtered_b_header(
+    w: &mut BitWriter,
+    frame_num: u8,
+    qp: u8,
+    first_mb: u32,
+    split: bool,
+    poc: u8,
+) -> Result<(), Error> {
+    if first_mb >= L5_FRAME_MBS || (!split && first_mb != 0) {
+        return Err(Error::Range);
+    }
+    write_header(
+        w,
+        Slice::Bidirectional(frame_num),
+        qp,
+        if split { 2 } else { 0 },
+        true,
+        first_mb,
+        Order::Explicit(poc),
+    )
+}
+
+/// Disposable B slice using temporal direct prediction. The encoder must
+/// derive direct vectors from the collocated picture in list 1. Filtering,
+/// when enabled, stops at independent slice boundaries.
+pub fn temporal_b_header(
+    w: &mut BitWriter,
+    frame_num: u8,
+    qp: u8,
+    first_mb: u32,
+    split: bool,
+    poc: u8,
+    filter: bool,
+) -> Result<(), Error> {
+    if first_mb >= L5_FRAME_MBS || (!split && first_mb != 0) {
+        return Err(Error::Range);
+    }
+    let idc = if filter { 2 * u32::from(split) } else { 1 };
+    write_header(
+        w,
+        Slice::Bidirectional(frame_num),
+        qp,
+        idc,
+        true,
+        first_mb,
+        Order::Temporal(poc),
+    )
+}
+
 /// High-profile P slice with two active short-term list 0 entries.
 /// Supply an explicit POC for reordered streams and None for [ParameterSets::high_dual].
 /// Requires both anchors to be available and ref_idx_l0 for each inter partition.
@@ -395,6 +446,7 @@ pub fn pyramid_header(
 enum Order {
     Inferred,
     Explicit(u8),
+    Temporal(u8),
     Dual(Option<u8>),
     Pyramid(u8, PyramidRole),
 }
@@ -410,7 +462,7 @@ fn write_header(
 ) -> Result<(), Error> {
     let (poc, two) = match order {
         Order::Inferred => (None, false),
-        Order::Explicit(n) => (Some(n), false),
+        Order::Explicit(n) | Order::Temporal(n) => (Some(n), false),
         Order::Dual(n) => (n, true),
         Order::Pyramid(n, role) => (
             Some(n),
@@ -455,7 +507,7 @@ fn write_header(
                 w.bits(n.into(), 8)?;
             }
             if b {
-                w.flag(true);
+                w.flag(!matches!(order, Order::Temporal(_)));
             } // direct_spatial_mv_pred_flag
             w.flag(two);
             if two {
@@ -564,6 +616,65 @@ mod reordered_tests {
         assert_eq!(r.ue(), Ok(0));
         assert_eq!(r.se(), Ok(3));
         assert_eq!(r.ue(), Ok(2));
+    }
+
+    #[test]
+    fn disposable_b_filter_stops_at_slice_boundaries() {
+        let mut w = BitWriter::default();
+        assert_eq!(
+            filtered_b_header(&mut w, 1, 26, 1, false, 2),
+            Err(Error::Range)
+        );
+        assert_eq!(
+            filtered_b_header(&mut w, 16, 26, 0, true, 2),
+            Err(Error::Range)
+        );
+        assert_eq!(w.bit_len(), 0);
+        for (first, split, idc) in [(0, false, 0), (7, true, 2)] {
+            let mut w = BitWriter::default();
+            filtered_b_header(&mut w, 1, 31, first, split, 254).unwrap();
+            let bytes = w.finish_rbsp();
+            let mut r = bits::BitReader::new(&bytes);
+            assert_eq!([r.ue(), r.ue(), r.ue()], [Ok(first), Ok(1), Ok(0)]);
+            assert_eq!([r.bits(4), r.bits(8), r.bits(4)], [Ok(1), Ok(254), Ok(8)]);
+            assert_eq!(r.ue(), Ok(0));
+            assert_eq!(r.se(), Ok(5));
+            assert_eq!(r.ue(), Ok(idc));
+            assert_eq!([r.se(), r.se()], [Ok(0), Ok(0)]);
+        }
+    }
+
+    #[test]
+    fn temporal_direct_changes_only_the_direct_prediction_flag() {
+        for (first, split, filter) in [
+            (0, false, false),
+            (0, false, true),
+            (9, true, true),
+            (9, true, false),
+        ] {
+            let mut spatial = BitWriter::default();
+            let mut temporal = BitWriter::default();
+            if filter {
+                filtered_b_header(&mut spatial, 2, 31, first, split, 254).unwrap();
+            } else {
+                reordered_header(&mut spatial, Slice::Bidirectional(2), 31, first, split, 254)
+                    .unwrap();
+            }
+            temporal_b_header(&mut temporal, 2, 31, first, split, 254, filter).unwrap();
+            let a = spatial.finish_rbsp();
+            let b = temporal.finish_rbsp();
+            let mut r = bits::BitReader::new(&b);
+            assert_eq!([r.ue(), r.ue(), r.ue()], [Ok(first), Ok(1), Ok(0)]);
+            assert_eq!([r.bits(4), r.bits(8), r.bits(1)], [Ok(2), Ok(254), Ok(0)]);
+            assert_eq!(a.len(), b.len());
+            assert_eq!(
+                a.iter()
+                    .zip(b)
+                    .map(|(x, y)| (x ^ y).count_ones())
+                    .sum::<u32>(),
+                1
+            );
+        }
     }
 
     #[test]

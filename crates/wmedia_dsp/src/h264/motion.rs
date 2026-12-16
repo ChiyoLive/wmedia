@@ -69,6 +69,8 @@ pub enum Sampling {
 
 type DiamondCosts = fn(Plane8<'_>, Window<'_>, usize) -> [u16; 4];
 type SparseSearch = fn([[u8; 4]; 4], Window<'_>) -> [i32; 2];
+type ChromaLevels = fn(&Chroma8, &Chroma8, Quant4, &mut [Block; 4]) -> ([i32; 4], u8);
+type Pixels8 = [[u8; 8]; 8];
 type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 
 /// Function table selected once when opening an encoder. Kernels operate on
@@ -79,9 +81,16 @@ pub struct DspFns {
     axial_costs: Option<AxialCosts>,
     luma: fn(Window<'_>) -> Block,
     chroma: fn(Window<'_>) -> Block,
+    chroma_mb: Option<fn(Window<'_>) -> Chroma8>,
+    chroma_levels: ChromaLevels,
     predict_mb: fn(Window<'_>, &mut Luma16),
     levels: fn(&Luma16, &Luma16, Quant4, &mut [Block; 16]) -> u16,
+    forward8: fn(&Luma16, &Luma16, usize) -> [i32; 64],
+    inverse8_add: fn(&mut Luma16, usize, &[i32; 64]),
     cost_mb: fn(&Luma16, &Luma16) -> [u32; 4],
+    satd8: fn(&Pixels8, &Pixels8) -> u32,
+    luma_edge: fn(&mut [u8], usize, bool, u8, [u8; 4]),
+    chroma_edge: fn(&mut [u8], usize, bool, u8, [u8; 4]),
     weak_luma: fn(&mut [u8], usize, bool, u8, u8),
     integer16: fn(Plane8<'_>, Window<'_>, u32) -> u32,
     fractional_sad: fn(Plane8<'_>, Window<'_>, Sampling, u32) -> u32,
@@ -93,9 +102,16 @@ static SCALAR: DspFns = DspFns {
     axial_costs: None,
     luma: luma_block,
     chroma: chroma_block,
+    chroma_mb: None,
+    chroma_levels,
+    forward8: super::transform8::forward8,
+    inverse8_add: super::transform8::inverse8_add,
     predict_mb,
     cost_mb,
+    satd8,
     levels,
+    luma_edge,
+    chroma_edge,
     weak_luma,
     integer16: |src, r, limit| integer_sad(src, r, 16, limit),
     fractional_sad,
@@ -204,6 +220,49 @@ impl DspFns {
         } else {
             (self.chroma)(r)
         })
+    }
+
+    /// Predict a single-vector 8×8 chroma region in four raster-ordered
+    /// 4×4 blocks. Position is in eighth samples. The last tap replicates
+    /// the coded edge when only the integer footprint fits.
+    #[inline]
+    pub fn chroma_8x8(&self, reference: Plane8<'_>, position: [usize; 2]) -> Option<[Block; 4]> {
+        let rows = self.chroma_pixels(reference, position)?;
+        Some(std::array::from_fn(|i| {
+            std::array::from_fn(|j| i32::from(rows[i / 2 * 4 + j / 4][i % 2 * 4 + j % 4]))
+        }))
+    }
+
+    /// Predict one 8×8 chroma region as raster-order bytes. Position uses
+    /// eighth samples and the same border rules as `chroma_8x8`.
+    #[inline]
+    pub fn chroma_pixels(&self, reference: Plane8<'_>, position: [usize; 2]) -> Option<Chroma8> {
+        let r = reference.window(position, 3, 8, 8)?;
+        if r.integer() {
+            return Some(std::array::from_fn(|j| {
+                *reference.data[r.offset(0, j)..].first_chunk().unwrap()
+            }));
+        }
+        if r.col + 8 < reference.width
+            && r.row + 8 < reference.height
+            && let Some(predict) = self.chroma_mb
+        {
+            return Some(predict(r));
+        }
+        let mut rows = [[0; 8]; 8];
+        for i in 0..4 {
+            let (x, y) = (i % 2 * 4, i / 2 * 4);
+            let tile = Window {
+                col: r.col + x,
+                row: r.row + y,
+                ..r
+            };
+            let block = (self.chroma)(tile);
+            for (j, row) in block.as_chunks::<4>().0.iter().enumerate() {
+                rows[y + j][x..x + 4].copy_from_slice(&row.map(|v| v as u8));
+            }
+        }
+        Some(rows)
     }
 
     /// Absolute difference against a quarter-sample luma candidate, capped
@@ -360,6 +419,9 @@ fn score<const EDGE: bool>(src: Plane8<'_>, r: Window<'_>, sampling: Sampling, l
 /// One raster-order macroblock of 8-bit luma.
 pub type Luma16 = [[u8; 16]; 16];
 
+/// One 4:2:0 chroma macroblock in raster order.
+pub type Chroma8 = [[u8; 8]; 8];
+
 impl DspFns {
     /// Predict a complete macroblock in raster order at an absolute quarter-pixel
     /// position. An invalid integer footprint leaves the destination unchanged.
@@ -385,6 +447,72 @@ impl DspFns {
     #[inline]
     pub fn satd_16x16(&self, source: &Luma16, prediction: &Luma16) -> [u32; 4] {
         (self.cost_mb)(source, prediction)
+    }
+
+    /// Full 8×8 Hadamard cost for luma prediction. Sum all magnitudes
+    /// before dividing by four, rounding half up.
+    #[inline]
+    pub fn satd_8x8(&self, source: &Pixels8, prediction: &Pixels8) -> u32 {
+        (self.satd8)(source, prediction)
+    }
+}
+
+fn satd8(a: &Pixels8, b: &Pixels8) -> u32 {
+    // Each coefficient is a signed sum of at most 64 pixel differences.
+    fn pass(mut v: [i16; 8]) -> [i16; 8] {
+        for step in [1, 2, 4] {
+            for pair in v.chunks_exact_mut(2 * step) {
+                let (lo, hi) = pair.split_at_mut(step);
+                for (x, y) in lo.iter_mut().zip(hi) {
+                    (*x, *y) = (*x + *y, *x - *y);
+                }
+            }
+        }
+        v
+    }
+    let rows: [[i16; 8]; 8] = std::array::from_fn(|y| {
+        pass(std::array::from_fn(|x| {
+            i16::from(a[y][x]) - i16::from(b[y][x])
+        }))
+    });
+    let mut total = 0;
+    for x in 0..8 {
+        let column = pass(rows.map(|row| row[x]));
+        total += column
+            .iter()
+            .map(|c| u32::from(c.unsigned_abs()))
+            .sum::<u32>();
+    }
+    (total + 2) / 4
+}
+
+#[test]
+fn full_hadamard_cost() {
+    let zero = [[0; 8]; 8];
+    let white = [[255; 8]; 8];
+    let mut impulse = zero;
+    impulse[1][7] = 255;
+    for dsp in [DspFns::scalar(), DspFns::detect()] {
+        assert_eq!(dsp.satd_8x8(&white, &white), 0);
+        assert_eq!(dsp.satd_8x8(&zero, &white), 4080);
+        assert_eq!(dsp.satd_8x8(&impulse, &zero), 4080);
+        // A 4×4 quadrant alone would have a tiled SATD of 2040.
+        let quarter =
+            std::array::from_fn(|y| std::array::from_fn(|x| if x < 4 && y < 4 { 255 } else { 0 }));
+        assert_eq!(dsp.satd_8x8(&quarter, &zero), 4080);
+    }
+    let mut state = 2026_u32;
+    let mut block = || {
+        std::array::from_fn(|_| {
+            std::array::from_fn(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+        })
+    };
+    for _ in 0..256 {
+        let (a, b) = (block(), block());
+        assert_eq!(DspFns::detect().satd_8x8(&b, &a), satd8(&a, &b));
     }
 }
 
@@ -469,6 +597,40 @@ impl Quant4 {
 }
 
 impl DspFns {
+    /// Transform the 8×8 residual in a raster-order quadrant of the supplied
+    /// 16×16 source and prediction. Returns None for quadrants outside 0..4.
+    #[inline]
+    pub fn forward_8x8(&self, src: &Luma16, pred: &Luma16, quadrant: usize) -> Option<[i32; 64]> {
+        (quadrant < 4).then(|| (self.forward8)(src, pred, quadrant))
+    }
+
+    /// Inverse-transform dequantized 8-bit High profile coefficients and add
+    /// the rounded residual to a raster-order prediction quadrant. Returns
+    /// None without modifying the prediction for quadrants outside 0..4.
+    #[inline]
+    pub fn add_inverse_8x8(
+        &self,
+        pred: &mut Luma16,
+        quadrant: usize,
+        scaled: &[i32; 64],
+    ) -> Option<()> {
+        (quadrant < 4).then(|| (self.inverse8_add)(pred, quadrant, scaled))
+    }
+
+    /// Transform four raster-ordered 4×4 blocks. Return the unquantized
+    /// DC terms and an AC bit mask. Only marked blocks are written, with
+    /// their DC positions set to zero for separate Hadamard processing.
+    #[inline]
+    pub fn chroma_levels(
+        &self,
+        src: &Chroma8,
+        pred: &Chroma8,
+        q: Quant4,
+        out: &mut [Block; 4],
+    ) -> ([i32; 4], u8) {
+        (self.chroma_levels)(src, pred, q, out)
+    }
+
     /// Subtract, transform and quantize sixteen 4×4 luma blocks in H.264
     /// syntax order. Only blocks marked nonzero in the return mask are written.
     #[inline]
@@ -483,6 +645,36 @@ impl DspFns {
     }
 }
 
+impl Quant4 {
+    #[inline]
+    fn apply(self, coeff: Block) -> Block {
+        std::array::from_fn(|j| {
+            let m = i32::from(self.mul[j % 2 + j / 4 % 2]);
+            let c = coeff[j];
+            c.signum() * ((c.abs() * m + (1 << self.shift) / 3) >> self.shift)
+        })
+    }
+}
+
+fn chroma_levels(src: &Chroma8, pred: &Chroma8, q: Quant4, out: &mut [Block; 4]) -> ([i32; 4], u8) {
+    let mut dc = [0; 4];
+    let mut mask = 0;
+    for (i, dst) in out.iter_mut().enumerate() {
+        let (x, y) = (i % 2 * 4, i / 2 * 4);
+        let mut coeff = super::forward(std::array::from_fn(|j| {
+            let (a, b) = (y + j / 4, x + j % 4);
+            i32::from(src[a][b]) - i32::from(pred[a][b])
+        }));
+        dc[i] = std::mem::take(&mut coeff[0]);
+        let values = q.apply(coeff);
+        if values != [0; 16] {
+            *dst = values;
+            mask |= 1 << i;
+        }
+    }
+    (dc, mask)
+}
+
 fn levels(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
     let mut mask = 0;
     for (i, dst) in out.iter_mut().enumerate() {
@@ -492,11 +684,7 @@ fn levels(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 
             let (a, b) = (y + j / 4, x + j % 4);
             i32::from(src[a][b]) - i32::from(pred[a][b])
         }));
-        let values = std::array::from_fn(|j| {
-            let m = i32::from(q.mul[j % 2 + j / 4 % 2]);
-            let c = coeff[j];
-            c.signum() * ((c.abs() * m + (1 << q.shift) / 3) >> q.shift)
-        });
+        let values = q.apply(coeff);
         if values != [0; 16] {
             *dst = values;
             mask |= 1 << i;
@@ -564,6 +752,56 @@ fn fused_levels_match_separate_operations() {
 }
 
 impl DspFns {
+    /// Filter sixteen luma lines starting at p3. A vertical boundary
+    /// needs eight columns and sixteen rows, a horizontal one the reverse.
+    /// Each strength covers four lines. Strength 4 applies to a complete
+    /// intra boundary. Invalid inputs leave the buffer untouched.
+    #[inline]
+    pub fn luma_edge(
+        &self,
+        pixels: &mut [u8],
+        stride: usize,
+        vertical: bool,
+        qp: u8,
+        bs: [u8; 4],
+    ) -> Option<()> {
+        let (width, height) = if vertical { (8, 16) } else { (16, 8) };
+        let len = stride.checked_mul(height - 1)?.checked_add(width)?;
+        if stride < width || qp > 51 || (bs != [4; 4] && bs.iter().any(|&s| s > 3)) {
+            return None;
+        }
+        let data = pixels.get_mut(..len)?;
+        if qp >= 16 && bs != [0; 4] {
+            (self.luma_edge)(data, stride, vertical, qp, bs);
+        }
+        Some(())
+    }
+
+    /// Filter one eight-sample 4:2:0 chroma edge, starting at p1.
+    /// Each strength covers two lines. Intra macroblock boundaries
+    /// have strength 4 throughout, other edges use strengths 0..=3.
+    /// Reject an invalid edge before modifying any samples.
+    #[inline]
+    pub fn chroma_edge(
+        &self,
+        pixels: &mut [u8],
+        stride: usize,
+        vertical: bool,
+        qp: u8,
+        bs: [u8; 4],
+    ) -> Option<()> {
+        let (width, height) = if vertical { (4, 8) } else { (8, 4) };
+        let len = stride.checked_mul(height - 1)?.checked_add(width)?;
+        if stride < width || qp > 51 || (bs != [4; 4] && bs.iter().any(|&s| s > 3)) {
+            return None;
+        }
+        let data = pixels.get_mut(..len)?;
+        if qp >= 16 && bs != [0; 4] {
+            (self.chroma_edge)(data, stride, vertical, qp, bs);
+        }
+        Some(())
+    }
+
     /// Apply a weak filter to four luma lines. The slice starts at p3 of
     /// the first line. A vertical boundary needs an 8×4 region, horizontal
     /// needs 4×8. Reject an incomplete region without modifying the pixels.
@@ -586,6 +824,42 @@ impl DspFns {
             (self.weak_luma)(data, stride, vertical, qp, strength);
         }
         Some(())
+    }
+}
+
+fn luma_edge(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 4]) {
+    let (along, step) = if vertical { (stride, 1) } else { (1, stride) };
+    for (segment, strength) in bs.into_iter().enumerate() {
+        if strength == 0 {
+            continue;
+        }
+        for j in 0..4 {
+            let start = (4 * segment + j) * along;
+            let mut line = std::array::from_fn(|i| pixels[start + i * step]);
+            super::deblock(&mut line, qp, strength, false);
+            for i in 1..7 {
+                pixels[start + i * step] = line[i];
+            }
+        }
+    }
+}
+
+fn chroma_edge(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 4]) {
+    let (along, step) = if vertical { (stride, 1) } else { (1, stride) };
+    for (pair, strength) in bs.into_iter().enumerate() {
+        if strength == 0 {
+            continue;
+        }
+        for j in [2 * pair, 2 * pair + 1] {
+            let start = j * along;
+            let mut line = [0; 8];
+            for (i, tap) in line[2..6].iter_mut().enumerate() {
+                *tap = pixels[start + i * step];
+            }
+            super::deblock(&mut line, qp, strength, true);
+            pixels[start + step] = line[3];
+            pixels[start + 2 * step] = line[4];
+        }
     }
 }
 
@@ -785,6 +1059,115 @@ fn axial_batch_matches_staggered_search_at_both_margins() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn chroma_edge_matches_scalar_for_every_strength_pattern() {
+    let mut seed = 71u32;
+    let dsp = DspFns::detect();
+    for vertical in [false, true] {
+        let len = if vertical { 7 * 11 + 4 } else { 3 * 11 + 8 };
+        for qp in 0..=51 {
+            for pattern in 0..=256u16 {
+                let bs = if pattern == 256 {
+                    [4; 4]
+                } else {
+                    std::array::from_fn(|i| ((pattern >> (2 * i)) & 3) as u8)
+                };
+                let base = [0, 128, 255][usize::from(pattern) % 3];
+                let mut pixels = [0; 81];
+                for v in &mut pixels {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *v = (base + (seed >> 28) as i32 - 8).clamp(0, 255) as u8;
+                }
+                let mut expected = pixels;
+                chroma_edge(&mut expected, 11, vertical, qp, bs);
+                dsp.chroma_edge(&mut pixels[..len], 11, vertical, qp, bs)
+                    .unwrap();
+                assert_eq!(pixels, expected, "vertical={vertical}, qp={qp}, bs={bs:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn chroma_edge_rejects_invalid_inputs_without_writes() {
+    let dsp = DspFns::detect();
+    for vertical in [false, true] {
+        let len = if vertical { 7 * 11 + 4 } else { 3 * 11 + 8 };
+        let original = std::array::from_fn::<_, 81, _>(|i| i as u8);
+        let mut data = original;
+        for (n, stride, qp, bs) in [
+            (len - 1, 11, 51, [3; 4]),
+            (len, 3, 51, [3; 4]),
+            (len, usize::MAX, 51, [3; 4]),
+            (len, 11, 52, [3; 4]),
+            (len, 11, 51, [4, 3, 4, 4]),
+            (len, 11, 51, [5; 4]),
+        ] {
+            assert_eq!(
+                dsp.chroma_edge(&mut data[..n], stride, vertical, qp, bs),
+                None
+            );
+            assert_eq!(data, original);
+        }
+    }
+}
+
+#[test]
+fn luma_edge_matches_individual_lines() {
+    let mut seed = 31u32;
+    let dsp = DspFns::detect();
+    for vertical in [false, true] {
+        let len = if vertical { 15 * 19 + 8 } else { 7 * 19 + 16 };
+        for qp in 0..=51 {
+            for pattern in 0..=256u16 {
+                let bs = if pattern == 256 {
+                    [4; 4]
+                } else {
+                    std::array::from_fn(|i| ((pattern >> (2 * i)) & 3) as u8)
+                };
+                // Exercise asymmetric strong filtering, clipping near both
+                // limits and mixed weak strengths including disabled segments.
+                for base in [0, 128, 255] {
+                    let mut pixels = [0; 293];
+                    for v in &mut pixels {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *v = (base + (seed >> 27) as i32 - 16).clamp(0, 255) as u8;
+                    }
+                    let mut expected = pixels;
+                    luma_edge(&mut expected, 19, vertical, qp, bs);
+                    dsp.luma_edge(&mut pixels[..len], 19, vertical, qp, bs)
+                        .unwrap();
+                    assert_eq!(pixels, expected, "vertical={vertical}, qp={qp}, bs={bs:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn luma_edge_rejects_invalid_inputs_without_writes() {
+    let dsp = DspFns::detect();
+    for vertical in [false, true] {
+        let len = if vertical { 15 * 19 + 8 } else { 7 * 19 + 16 };
+        let original = std::array::from_fn::<_, 293, _>(|i| i as u8);
+        let mut data = original;
+        for (n, stride, qp, bs) in [
+            (len - 1, 19, 51, [3; 4]),
+            (len, if vertical { 7 } else { 15 }, 51, [3; 4]),
+            (len, usize::MAX, 51, [3; 4]),
+            (len, 19, 52, [3; 4]),
+            (len, 19, 51, [4, 3, 4, 4]),
+            (len, 19, 51, [5; 4]),
+        ] {
+            assert_eq!(
+                dsp.luma_edge(&mut data[..n], stride, vertical, qp, bs),
+                None
+            );
+            assert_eq!(data, original);
         }
     }
 }

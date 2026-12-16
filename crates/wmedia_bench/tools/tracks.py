@@ -11,6 +11,7 @@ import tempfile
 import time
 
 import corpus
+from cpu_load import LoadGuard
 from corpus_manifest import DEFAULT, SPLITS, load, rate
 
 
@@ -166,6 +167,13 @@ def measure(args, source, height, point, ours, pair, *, width=None, fps=60, fram
                 hashlib.sha256(stream).hexdigest()]
 
 
+def ladder(mode, height):
+    if mode == "recording":
+        return [22, 27, 32, 37]
+    unit = 1_000_000 if height <= 720 else 2_000_000
+    return [rate * unit for rate in (1, 2, 4, 8)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["zero", "live", "recording"])
@@ -187,7 +195,14 @@ def main():
                             help="diagnostic x264 quality sweep with --bframes 0")
     diagnostic.add_argument("--flat-b", action="store_true",
                             help="diagnostic x264 sweep with --ref 1 --bframes 1 --b-pyramid none")
+    parser.add_argument("--load-log", type=Path, help="check macOS background CPU and log attempts")
+    parser.add_argument("--point", type=int, help="repeat one confirm group at this bitrate (bps) or CRF")
     args = parser.parse_args()
+    if args.point is not None and (args.test != "confirm" or len(args.inputs) != 1
+                                   or args.side != "both" or args.keep_going):
+        parser.error("--point requires confirm with one file, both sides and no --keep-going")
+    if args.load_log and (args.test == "quality" or args.keep_going):
+        parser.error("--load-log requires timing groups without --keep-going")
     if args.split:
         if args.mode == "zero" or args.inputs or args.format or args.frames is not None:
             parser.error("--split requires Live or Recording without files, --format or --frames")
@@ -203,6 +218,7 @@ def main():
             parser.error("x264 diagnostics require Live or Recording quality --side reference")
     if args.mode == "zero" and args.side != "candidate" and not args.openh264:
         parser.error("zero needs --openh264 PATH")
+    guard = LoadGuard(args.load_log) if args.load_log else None
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow("mode,clip,point,side,pair,kbps,filler_kbps,wall_fps,cpu_s_per_s,rss_mib,"
                     "encode_fps,p95_ms,p99_ms,late,psnr,ssim,vmaf,sha256".split(","))
@@ -212,26 +228,37 @@ def main():
             parser.error("need at least 41 frames for queue depth checks")
         if path.stat().st_size != width*height*3//2*frames:
             raise ValueError(f"{path} must be {frames} I420 frames")
-        recording = args.mode == "recording"
-        grid = [22, 27, 32, 37] if recording else [x*(1 if height <= 720 else 2)*1000000
-                                                  for x in (1, 2, 4, 8)]
-        for point in ([grid[1 if recording else 2]] if args.test == "screen" else grid):
-            for pair in range(1 if args.test == "quality" else 3):
-                for ours in ([True, False] if pair == 1 else [False, True]):
-                    if args.side == ("reference" if ours else "candidate"):
-                        continue
-                    try:
-                        row = measure(args, path.resolve(), height, point, ours, pair,
-                                      width=width, fps=fps, frames=frames)
-                    except (subprocess.CalledProcessError, ValueError) as exc:
-                        if not args.keep_going:
-                            raise
-                        failures += 1
-                        print("FAILED_POINT", args.mode, path.stem, point,
-                              "wmedia" if ours else "reference", pair, exc, file=sys.stderr)
-                        continue
-                    writer.writerow(round(x, 6) if isinstance(x, float) else x for x in row)
-                    sys.stdout.flush()
+        grid = ladder(args.mode, height)
+        if args.point is not None:
+            if args.point not in grid:
+                parser.error(f"--point must be one of {grid}")
+            grid = [args.point]
+        elif args.test == "screen":
+            grid = [grid[1 if args.mode == "recording" else 2]]
+        for point in grid:
+            def measurements():
+                nonlocal failures
+                for pair in range(1 if args.test == "quality" else 3):
+                    for ours in ([True, False] if pair == 1 else [False, True]):
+                        if args.side == ("reference" if ours else "candidate"):
+                            continue
+                        try:
+                            row = measure(args, path.resolve(), height, point, ours, pair,
+                                          width=width, fps=fps, frames=frames)
+                        except (subprocess.CalledProcessError, ValueError) as exc:
+                            if not args.keep_going:
+                                raise
+                            failures += 1
+                            print("FAILED_POINT", args.mode, path.stem, point,
+                                  "wmedia" if ours else "reference", pair, exc, file=sys.stderr)
+                            continue
+                        yield row
+
+            key = (args.mode, path.stem, point)
+            rows = guard.run(key, measurements) if guard else measurements()
+            for row in rows:
+                writer.writerow(round(x, 6) if isinstance(x, float) else x for x in row)
+                sys.stdout.flush()
     if failures:
         raise SystemExit(f"{failures} measurements failed")
 

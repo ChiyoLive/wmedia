@@ -102,21 +102,46 @@ fn vlc(w: &mut BitWriter, (code, len): (u8, u8)) -> Result<(), Error> {
 fn level(w: &mut BitWriter, code: u32, suffix: u8) -> Result<(), Error> {
     let prefix = code >> suffix;
     if prefix < 14 || (prefix == 14 && suffix != 0) {
-        w.bits(1, prefix as u8 + 1)?;
-        w.bits(code & ((1 << suffix) - 1), suffix)
+        let marker = 1 << suffix;
+        w.bits(marker | (code & (marker - 1)), prefix as u8 + 1 + suffix)
     } else if suffix == 0 && code < 30 {
-        w.bits(1, 15)?;
-        w.bits(code - 14, 4)
+        w.bits(16 | (code - 14), 19)
     } else {
-        w.bits(1, 16)?;
         let offset = if suffix == 0 { 30 } else { 15 << suffix };
-        w.bits(code - offset, 12)
+        let tail = code - offset;
+        if tail >= 4096 {
+            return Err(Error::Range);
+        }
+        w.bits(4096 + tail, 28)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn combined_level_matches_separate_prefix_and_suffix() {
+        for suffix in 0..=6 {
+            let mut actual = BitWriter::default();
+            let mut expected = BitWriter::default();
+            // Both signs through the largest accepted magnitude, 2063.
+            for code in 0..=4125 {
+                let prefix = code >> suffix;
+                let (zeros, bits, tail) = if prefix < 14 || (prefix == 14 && suffix != 0) {
+                    (prefix, suffix, code & ((1 << suffix) - 1))
+                } else if suffix == 0 && code < 30 {
+                    (14, 4, code - 14)
+                } else {
+                    (15, 12, code - if suffix == 0 { 30 } else { 15 << suffix })
+                };
+                expected.bits(1, zeros as u8 + 1).unwrap();
+                expected.bits(tail, bits).unwrap();
+                level(&mut actual, code, suffix).unwrap();
+            }
+            assert_eq!(actual.finish_rbsp(), expected.finish_rbsp());
+        }
+    }
+
     #[test]
     fn empty_and_trailing_one() {
         let mut w = BitWriter::default();

@@ -64,6 +64,65 @@ fn chroma(data: &[u8], x: usize, y: usize) -> i32 {
 }
 
 #[test]
+fn chroma_macroblock_matches_every_phase_including_short_last_row() {
+    let data: Vec<_> = (0..LEN).map(|i| ((i * 31) ^ (i * i / 7)) as u8).collect();
+    let reference = view(&data, STRIDE, SIDE, SIDE);
+    for table in [DspFns::scalar(), DspFns::detect()] {
+        for (x, y) in [(0, 0), (14, 14), (15, 15), (15, 7), (3, 15)] {
+            for phase in 0..64 {
+                let (a, b) = (x * 8 + phase % 8, y * 8 + phase / 8);
+                let expected = std::array::from_fn(|k| {
+                    std::array::from_fn(|i| {
+                        chroma(
+                            &data,
+                            a + 8 * (4 * (k % 2) + i % 4),
+                            b + 8 * (4 * (k / 2) + i / 4),
+                        )
+                    })
+                });
+                assert_eq!(table.chroma_8x8(reference, [a, b]), Some(expected));
+            }
+        }
+        assert_eq!(table.chroma_8x8(reference, [16 * 8, 0]), None);
+        assert_eq!(table.chroma_8x8(reference, [0, 16 * 8]), None);
+    }
+}
+
+#[test]
+fn chroma_dc_is_separate_and_only_ac_tiles_are_written() {
+    // Tile constants exercise signed DC. Add an asymmetric impulse to
+    // each requested tile to cover all combinations of AC mask bits.
+    let pred = [[128; 8]; 8];
+    for mask in 0..16u8 {
+        let mut src =
+            std::array::from_fn(|y| std::array::from_fn(|x| [0, 100, 133, 255][y / 4 * 2 + x / 4]));
+        for i in 0..4 {
+            if mask & (1 << i) != 0 {
+                src[i / 2 * 4 + 1][i % 2 * 4 + 2] ^= 255;
+            }
+        }
+        let q = wmedia_dsp::h264::Quant4::new([13107, 8066, 5243], 15).unwrap();
+        for table in [DspFns::scalar(), DspFns::detect()] {
+            let mut out = [[i32::MIN; 16]; 4];
+            let (dc, bits) = table.chroma_levels(&src, &pred, q, &mut out);
+            assert_eq!(bits, mask);
+            for i in 0..4 {
+                let block = std::array::from_fn::<_, 16, _>(|j| {
+                    i32::from(src[i / 2 * 4 + j / 4][i % 2 * 4 + j % 4]) - 128
+                });
+                assert_eq!(dc[i], block.iter().sum::<i32>());
+                if mask & (1 << i) == 0 {
+                    assert_eq!(out[i], [i32::MIN; 16]);
+                } else {
+                    assert_eq!(out[i][0], 0);
+                    assert!(out[i][1..].iter().any(|&v| v != 0));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn every_interpolation_phase_at_borders_and_interior() {
     let data: Vec<_> = (0..LEN).map(|i| ((i * 101) ^ (i * i / 11)) as u8).collect();
     let reference = view(&data, STRIDE, SIDE, SIDE);
@@ -138,7 +197,7 @@ fn extreme_filter_inputs() {
     for value in [0, 255] {
         check_interior(&[value; 441], &src, 16, 32768);
         // Align an extreme pattern with the positive and negative products
-        // of the diagonal filter to exercise widening and both clip limits.
+        // of the diagonal filter to exercise the full intermediate range.
         let positive = |i: usize| !matches!(i % 6, 1 | 4);
         let data: [u8; 441] = std::array::from_fn(|i| {
             if positive(i % 21) == positive(i / 21) {
@@ -151,7 +210,42 @@ fn extreme_filter_inputs() {
     }
 }
 
+#[test]
+fn diagonal_rounds_once_at_every_output_transition() {
+    // The first and third taps of the 6×6 kernel have weights +1 and +20.
+    // Their changes contribute ±(12 + 20×25) before the final shift.
+    for low in 0..255i32 {
+        let sign = if low < 128 { 1 } else { -1 };
+        let base = if sign == 1 { low } else { low + 1 };
+        for delta in [-1, 0, 1] {
+            let mut data = [base as u8; 441];
+            data[0] = (base + 12 * sign + delta) as u8;
+            data[2] = (base + 25 * sign) as u8;
+            let plane = view(&data, 21, 21, 21);
+            let mut out = [[0; 16]; 16];
+            DspFns::detect()
+                .luma_16x16(plane, [10, 10], &mut out)
+                .unwrap();
+            assert_eq!(out[0][0], (low + i32::from(delta >= 0)) as u8);
+        }
+    }
+}
+
 proptest! {
+    #[test]
+    fn chroma_batch_matches_scalar(
+        src in prop::array::uniform8(prop::array::uniform8(any::<u8>())),
+        pred in prop::array::uniform8(prop::array::uniform8(any::<u8>())),
+        mul in prop::array::uniform3(0..=i16::MAX), shift in 15..=23u32,
+    ) {
+        let q = wmedia_dsp::h264::Quant4::new(mul, shift).unwrap();
+        let mut expected = [[i32::MIN; 16]; 4];
+        let mut actual = expected;
+        prop_assert_eq!(DspFns::scalar().chroma_levels(&src, &pred, q, &mut expected),
+            DspFns::detect().chroma_levels(&src, &pred, q, &mut actual));
+        prop_assert_eq!(actual, expected);
+    }
+
     #[test]
     fn macroblock_kernels_match_scalar(
         data in prop::collection::vec(any::<u8>(), LEN),

@@ -27,8 +27,10 @@ pub(super) struct Decision<'a> {
     pub contested: Option<Prediction<'a>>,
 }
 
-// Whole-block winner, zero, skip, four shared hints and up to two vectors per quadrant.
-pub(super) const MAX_CANDIDATES: usize = 3 + 4 + 2 * 4;
+// Whole-block winner, zero, predictor, four adjacent quarter samples,
+// four shared hints and up to two vectors per quadrant. P_Skip is
+// either zero or the whole-block predictor.
+pub(super) const MAX_CANDIDATES: usize = 3 + 4 + 4 + 2 * 4;
 
 impl Picture {
     // H.264 §8.4.1.3. A missing top-right partition falls back to top-left.
@@ -141,6 +143,29 @@ impl Picture {
         };
         add(Mv::default());
         add(p.skip);
+        // A zero neighbour can force P_Skip to zero even when the median
+        // predicts motion. Integer search rounded that median, and its
+        // fractional refinement used SAD. Keep the original for SATD too.
+        if p.skip == Mv::default()
+            && self
+                .search_policy
+                .zero_mvd_min_qp
+                .is_some_and(|min| qp >= min)
+        {
+            add(p.mv[0].minus(p.mvd[0]));
+        }
+        // Sparse SAD can rank adjacent phases differently from SATD.
+        // Share the full-resolution predictions with the split shapes.
+        if self
+            .search_policy
+            .satd_refinement
+            .is_some_and(|threshold| distortion > price * u32::from(threshold))
+        {
+            let Mv(a, b) = p.mv[0];
+            for v in [Mv(a - 1, b), Mv(a + 1, b), Mv(a, b - 1), Mv(a, b + 1)] {
+                add(v);
+            }
+        }
         // Expensive blocks can nominate independent integer offsets for each
         // quadrant. Reuse the same SATD matrix for all four partition shapes.
         let detailed = distortion
@@ -309,7 +334,12 @@ impl Picture {
         // Evaluate intra against the original inner edges before committing
         // pixels. Actual Intra4x4 prediction uses reconstructed neighbours.
         if best <= price * u32::from(self.search_policy.intra_threshold) {
-            return clear(p);
+            // A good inter prediction can still lose to the previous anchor.
+            // Keep its bound without starting the directional intra search.
+            return Decision {
+                inter_cost: best,
+                ..clear(p)
+            };
         }
         let intra = self.y.intra_cost(src, [x, y], price, best);
         Decision {
@@ -537,9 +567,8 @@ pub(super) fn discard(residual: Block, recon: Block, levels: &Block, price: u32)
     let mut rate = 2;
     for i in 0..16 {
         let v = levels[i].unsigned_abs();
-        if v != 0 {
-            rate += 2 + 2 * v.ilog2();
-        }
+        // Twice the magnitude bit length, including zero for a zero level.
+        rate += 2 * (u32::BITS - v.leading_zeros());
         gain += residual[i].pow(2) - (residual[i] - recon[i]).pow(2);
     }
     gain <= (price * price * rate) as i32
@@ -559,7 +588,11 @@ impl Picture {
         bound: u32,
     ) -> Option<Prediction<'a>> {
         let price = lambda(qp).max(1);
-        if bound == 0 {
+        let threshold = self
+            .search_policy
+            .older_threshold
+            .unwrap_or(self.search_policy.intra_threshold);
+        if bound <= price * u32::from(threshold) {
             return None;
         }
         let r = &older.y;
@@ -769,6 +802,168 @@ mod tests {
             picture.y.probe_intra(&trial, policy, price, rate + 1),
             Some(Basis::Large)
         ));
+    }
+
+    #[test]
+    fn older_reference_can_compete_without_an_intra_trial() {
+        let size = Video {
+            width: 16.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
+        };
+        let dsp = wmedia_dsp::h264::DspFns::scalar();
+        let mut recent = Picture::new(size, dsp);
+        recent.y.pixels.fill(98);
+        let mut older = Picture::new(size, dsp);
+        older.y.pixels.fill(100);
+        let mut current = Picture::new(size, dsp);
+        current.high = true;
+        let plane = Plane {
+            data: &[100; 256],
+            stride: 16,
+        };
+        let prediction = Prediction {
+            index: super::super::motion::Reference::Recent,
+            reference: &recent,
+            mv: [Mv::default(); 4],
+            mvd: [Mv::default(); 4],
+            shape: Shape::Whole,
+            skip: Mv::default(),
+            exact_luma: false,
+            simple: false,
+        };
+        let mut trial = super::super::LumaTrial::default();
+        let qp = 24;
+        let decision = current.decide(plane, 0, prediction, qp, &mut trial);
+        let cost = decision.inter_cost;
+        // Sixteen flat 4×4 residuals of two, plus one unit for the shape.
+        assert_eq!(cost, 256 + lambda(qp));
+        assert!(decision.primary.is_some() && decision.contested.is_none());
+        assert!(!decision.detailed);
+        for (threshold, expected) in [(None, false), (Some(65), false), (Some(64), true)] {
+            current.search_policy.older_threshold = threshold;
+            let result = current.older_candidate(&older, 0, prediction, &trial.src, qp, cost);
+            assert_eq!(result.is_some(), expected);
+            if let Some(winner) = result {
+                trial.complete(&current.y, plane, 0, 0, winner);
+                assert_eq!(trial.pred, trial.src);
+                trial.complete(&current.y, plane, 0, 0, prediction);
+                assert_eq!(trial.pred, [[98; 16]; 16]);
+            }
+        }
+        current.search_policy.older_threshold = Some(0);
+        let simple = Prediction {
+            simple: true,
+            ..prediction
+        };
+        assert_eq!(
+            current.decide(plane, 0, simple, qp, &mut trial).inter_cost,
+            0
+        );
+        assert!(
+            current
+                .older_candidate(&older, 0, simple, &trial.src, qp, 0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn satd_refinement_selects_a_quarter_sample_and_respects_the_search_gate() {
+        let size = Video {
+            width: 48.try_into().unwrap(),
+            height: 48.try_into().unwrap(),
+        };
+        let dsp = wmedia_dsp::h264::DspFns::scalar();
+        let mut reference = Picture::new(size, dsp);
+        let mut current = Picture::new(size, dsp);
+        current.high = true;
+        for (i, v) in reference.y.pixels.iter_mut().enumerate() {
+            *v = (i % 48 * 4) as u8;
+        }
+        let data = reference.y.pixels.iter().map(|v| v + 1).collect::<Vec<_>>();
+        let plane = Plane {
+            data: &data,
+            stride: 48,
+        };
+        let p = Prediction {
+            index: crate::picture::motion::Reference::Implicit,
+            reference: &reference,
+            mv: [Mv::default(); 4],
+            mvd: [Mv::default(); 4],
+            shape: Shape::Whole,
+            skip: Mv::default(),
+            exact_luma: false,
+            simple: false,
+        };
+        for (gate, idx, expected) in [
+            (None, 4, 0),
+            (Some(u16::MAX), 4, 0),
+            (Some(0), 4, 1),
+            (Some(0), 5, 0),
+        ] {
+            current.search_policy.satd_refinement = gate;
+            let mut trial = super::super::LumaTrial::default();
+            let winner = current
+                .decide(plane, idx, p, 24, &mut trial)
+                .primary
+                .unwrap();
+            assert_eq!(winner.mv, [Mv(expected, 0); 4]);
+            trial.complete(&current.y, plane, idx % 3 * 16, 16, winner);
+            if expected == 1 {
+                assert_eq!(trial.pred, trial.src);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_skip_can_compete_with_a_fractional_zero_delta() {
+        let size = Video {
+            width: 48.try_into().unwrap(),
+            height: 48.try_into().unwrap(),
+        };
+        let dsp = wmedia_dsp::h264::DspFns::scalar();
+        let mut reference = Picture::new(size, dsp);
+        let mut current = Picture::new(size, dsp);
+        current.high = true;
+        current.search_policy.zero_mvd_min_qp = Some(36);
+        let zero = Mv::default();
+        let pan = Mv(3, 0);
+        // The zero left neighbour forces skip to zero. Both upper
+        // neighbours agree on a shift of three quarter samples.
+        current.motion[3] = Some([zero; 4]);
+        current.motion[4] = Some([zero; 4]);
+        current.motion[1] = Some([pan; 4]);
+        current.motion[2] = Some([pan; 4]);
+        for (i, value) in reference.y.pixels.iter_mut().enumerate() {
+            *value = (i % 48 * 4) as u8;
+        }
+        let data = reference.y.pixels.iter().map(|v| v + 3).collect::<Vec<_>>();
+        let plane = Plane {
+            data: &data,
+            stride: 48,
+        };
+        let choose = |idx, qp| {
+            assert_eq!(current.predictors(idx), (pan, zero));
+            let p = Prediction {
+                index: crate::picture::motion::Reference::Implicit,
+                reference: &reference,
+                mv: [zero; 4],
+                mvd: [zero.minus(pan); 4],
+                shape: Shape::Whole,
+                skip: zero,
+                exact_luma: false,
+                simple: false,
+            };
+            current
+                .decide(plane, idx, p, qp, &mut Default::default())
+                .primary
+                .unwrap()
+        };
+        assert_eq!(choose(4, 35).mv, [zero; 4]);
+        let winner = choose(4, 36);
+        assert_eq!(winner.mv, [pan; 4]);
+        assert_eq!(winner.mvd, [zero; 4]);
+        // The same predictor would cross the right edge.
+        assert_eq!(choose(5, 36).mv, [zero; 4]);
     }
 
     #[test]

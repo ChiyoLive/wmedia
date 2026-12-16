@@ -1,0 +1,58 @@
+"""Threshold precision, timing isolation and order sensitivity."""
+import unittest
+
+import report
+
+
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        key = dict(mode="live", clip="game720", point="8000000")
+        self.quality = [dict(key, side=side, sha256=side) for side in ("reference", "wmedia")]
+        self.curve = dict(key, psnr_percent="-1", ssim_percent="10", vmaf_percent="2")
+        self.log = dict(key, accepted="1", before_cores="0.8", background_cores="1",
+                        peak_run_cores="1.5")
+        self.timed = [dict(self.quality[side], pair=str(i // 2), wall_fps="100",
+                           cpu_s_per_s="1", rss_mib="20", p95_ms="15", p99_ms="18")
+                      for i, side in enumerate([0, 1, 1, 0, 0, 1])]
+
+    def test_gate_precedes_display_rounding(self):
+        for value, ok in [("9.9999", 1), ("10", 1), ("10.0004", 0), ("n/a", 0),
+                          ("nan", 0), ("-inf", 0)]:
+            self.curve["ssim_percent"] = value
+            row, = report.summarize(self.quality, self.timed, [self.curve])
+            self.assertEqual(row[-1], ok)
+            if value == "10.0004":
+                self.assertEqual(row[7], value)
+
+    def test_split_pairs_do_not_override_ratio_of_medians(self):
+        self.timed[1]["wall_fps"] = "92"
+        self.timed[2]["wall_fps"] = "111"
+        self.timed[5]["wall_fps"] = "110"
+        row, = report.summarize(self.quality, self.timed, [self.curve],
+                                [dict(self.log, accepted="0"), self.log])
+        self.assertEqual(row[5], 110)
+        self.assertEqual(row[-6:], [1, 1, 92, 111, 2, 1])
+
+    def test_borderline_median_requests_repeat_even_with_unanimous_pairs(self):
+        for fps, repeat in [(59, 1), (60, 1), (95, 1), (110, 0)]:
+            for row in self.timed:
+                if row["side"] == "wmedia":
+                    row["wall_fps"] = str(fps)
+            row, = report.summarize(self.quality, self.timed, [self.curve], [self.log])
+            self.assertEqual(row[-1], repeat)
+
+    def test_load_and_order_must_match(self):
+        for log in [[], [self.log, self.log], [dict(self.log, accepted="0")],
+                    [self.log, dict(self.log, point="1")], [dict(self.log, before_cores="0.81")],
+                    [dict(self.log, background_cores="1.01")], [dict(self.log, peak_run_cores="1.51")]]:
+            with self.assertRaises(ValueError):
+                report.check_load(self.timed, log)
+        self.timed[2], self.timed[3] = self.timed[3], self.timed[2]
+        with self.assertRaisesRegex(ValueError, "wrong timing order"):
+            report.check_load(self.timed, [self.log])
+
+    def test_invalid_wall_time_cannot_be_hidden_by_median(self):
+        for fps in ["nan", "inf", "0", "-1"]:
+            self.timed[1]["wall_fps"] = fps
+            with self.assertRaisesRegex(ValueError, "invalid timing"):
+                list(report.summarize(self.quality, self.timed, [self.curve]))

@@ -2,10 +2,14 @@
 import argparse
 import csv
 from collections import defaultdict
+from itertools import groupby
+from math import isfinite
 from pathlib import Path
 from statistics import median
 import subprocess
 import sys
+
+from cpu_load import GROUP_LIMIT, PREFLIGHT_LIMIT, RUN_LIMIT
 
 
 def rows(path):
@@ -23,7 +27,45 @@ def unique(records, keys):
     return out
 
 
-def summarize(quality, timed, bd):
+def check_load(timed, log):
+    """Require one accepted attempt per uninterrupted AB, BA, AB group."""
+    def key(row):
+        return row["mode"], row["clip"], row["point"]
+
+    accepted = set()
+    for row in log:
+        if row["accepted"] == "0":
+            continue
+        point = key(row)
+        if row["accepted"] != "1" or point in accepted:
+            raise ValueError(f"invalid or duplicate acceptance {point}")
+        if not (0 <= float(row["before_cores"]) <= PREFLIGHT_LIMIT
+                and 0 <= float(row["background_cores"]) <= GROUP_LIMIT
+                and 0 <= float(row["peak_run_cores"]) <= RUN_LIMIT):
+            raise ValueError(f"busy timing group {point}")
+        accepted.add(point)
+    order = [("reference", "0"), ("wmedia", "0"), ("wmedia", "1"),
+             ("reference", "1"), ("reference", "2"), ("wmedia", "2")]
+    for point, records in groupby(timed, key):
+        if [(r["side"], r["pair"]) for r in records] != order:
+            raise ValueError(f"wrong timing order {point}")
+        if point not in accepted:
+            raise ValueError(f"missing load acceptance {point}")
+        accepted.remove(point)
+    if accepted:
+        raise ValueError(f"missing timing data {sorted(accepted)}")
+
+
+def display_metric(value):
+    if value is None:
+        return "n/a"
+    # Keep enough digits to see which side of the limit a near miss is on.
+    return str(value) if round(value, 3) == 10 else f"{value:.3f}"
+
+
+def summarize(quality, timed, bd, load=None):
+    if load is not None:
+        check_load(timed, load)
     keys = ["mode", "clip", "point", "side"]
     verified = unique(quality, keys)
     unique(timed, keys + ["pair"])
@@ -35,6 +77,8 @@ def summarize(quality, timed, bd):
             raise ValueError(f"unexpected replicate {key}")
         if key not in verified:
             raise ValueError(f"missing quality run {key}")
+        if not isfinite(float(row["wall_fps"])) or float(row["wall_fps"]) <= 0:
+            raise ValueError(f"invalid timing {key}")
         # Threaded x264 ABR can vary across invocations. Always check wmedia
         # and the deterministic OpenH264 control against the decoded sweep.
         if side == "wmedia" or mode == "zero":
@@ -51,13 +95,25 @@ def summarize(quality, timed, bd):
         speed = [med(s, "wall_fps") for s in ("wmedia", "reference")]
         ratio = 100 * speed[0] / speed[1]
         curve = curves[mode, clip]
-        metrics = [curve[f"{m}_percent"] for m in ("psnr", "ssim", "vmaf")]
+        values = [curve[f"{m}_percent"] for m in ("psnr", "ssim", "vmaf")]
+        metrics = [float(v) if v != "n/a" else None for v in values]
+        curve_ok = all(v is not None and isfinite(v) and v <= 10 for v in metrics)
+        diagnostics = []
+        if load is not None:
+            # Keep the protocol's ratio of medians. Pairwise results flag
+            # sensitivity to run order or noise, including on a median pass.
+            runs = [(float(a["wall_fps"]), float(b["wall_fps"]))
+                    for a, b in zip(sides["wmedia"], sides["reference"])]
+            ratios = [100 * a / b for a, b in runs]
+            passes = sum(a >= 60 and r >= 95 for (a, _), r in zip(runs, ratios))
+            repeat = 0 < passes < 3 or 90 <= ratio <= 100 or 54 <= speed[0] <= 66
+            diagnostics = [min(ratios), max(ratios), passes, int(repeat)]
         # Never promote a single speed point to a whole-track pass.
-        yield [mode, clip, point, *speed, ratio, *metrics,
+        yield [mode, clip, point, *speed, ratio, *map(display_metric, metrics),
                *(med(s, k) for k in ("cpu_s_per_s", "rss_mib") for s in ("wmedia", "reference")),
                med("wmedia", "p95_ms"), med("wmedia", "p99_ms"),
                int(speed[0] >= 60 and ratio >= 95),
-               int(all(value != "n/a" and float(value) <= 10 for value in metrics))]
+               int(curve_ok), *diagnostics]
 
 
 def main():
@@ -65,16 +121,21 @@ def main():
     parser.add_argument("quality", type=Path)
     parser.add_argument("timed", type=Path)
     parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
+    parser.add_argument("--load-log", type=Path, help="check CPU limits and pair order, flag repeats")
     args = parser.parse_args()
-    bd = subprocess.check_output([args.bd, args.quality], text=True)
+    bd = subprocess.check_output([args.bd, "--full-precision", args.quality], text=True)
     output = list(summarize(list(rows(args.quality)), list(rows(args.timed)),
-                            csv.DictReader(bd.splitlines())))
+                            csv.DictReader(bd.splitlines()),
+                            rows(args.load_log) if args.load_log else None))
     if not output:
         parser.error("no timing data")
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow("mode,clip,point,fps,ref_fps,relative_percent,psnr_percent,ssim_percent,"
-                    "vmaf_percent,cpu_s_per_s,ref_cpu_s_per_s,rss_mib,ref_rss_mib,p95_ms,p99_ms,"
-                    "speed_point_ok,curve_ok".split(","))
+    header = ("mode,clip,point,fps,ref_fps,relative_percent,psnr_percent,ssim_percent,"
+              "vmaf_percent,cpu_s_per_s,ref_cpu_s_per_s,rss_mib,ref_rss_mib,p95_ms,p99_ms,"
+              "speed_point_ok,curve_ok")
+    if args.load_log:
+        header += ",min_pair_percent,max_pair_percent,pairs_ok,repeat_recommended"
+    writer.writerow(header.split(","))
     for row in output:
         writer.writerow(round(x, 3) if isinstance(x, float) else x for x in row)
 

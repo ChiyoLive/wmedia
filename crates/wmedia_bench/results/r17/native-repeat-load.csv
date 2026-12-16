@@ -1,0 +1,2 @@
+mode,clip,point,attempt,idle_checks,before_cores,background_cores,peak_run_cores,accepted
+live,ohka-art,2000000,1,1,0.7928,0.6522,0.6772,1

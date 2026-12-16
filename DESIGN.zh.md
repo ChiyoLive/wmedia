@@ -139,9 +139,39 @@ flowchart TD
 
 [运动预测和码率分配实验](crates/wmedia_bench/results/motion/README.md)中，ZeroLatency 有一组配置通过了六条固定素材的三项质量检查，也通过了两条屏幕素材的全部吞吐检查。相机和游戏的吞吐仍未达标。实验设置需显式启用。
 
-H.264 开发分两条线。`codex/h264-macos` 负责产品实现与验收，下一步是 R7 并行与 SIMD。`research/gte-h264` 从原始视频研究时空信息共享和张量几何，允许重构编码器。只将独立复测有效的改动移植到工程分支。详见[分支计划与成果移植流程](crates/wmedia_h264_enc/RESEARCH.zh.md#分支计划)。本节的产品验收标准保持不变。
+H.264 开发分两条线。`codex/h264-macos` 负责产品实现与验收，正在推进 R7 并行与 SIMD。`research/gte-h264` 从原始视频研究时空信息共享和张量几何，允许重构编码器。只将独立复测有效的改动移植到工程分支。详见[分支计划与成果移植流程](crates/wmedia_h264_enc/RESEARCH.zh.md#分支计划)。本节的产品验收标准保持不变。
 
 [固定素材的缓冲编码对照](crates/wmedia_bench/results/buffered/README.md)中，Live 通过了 24 个速度点中的 18 个，六条画质曲线中有三条通过。仅两条屏幕素材同时通过全部速度和画质检查。Recording 通过了 21 个速度点，六条曲线的 SSIM 码率差都超出上限。
+
+[R7 复测](crates/wmedia_bench/results/r7/README.md)在 Apple Silicon 上沿用上述固定配置，优化熵编码、色度预测和 8×8 变换。三个模式的码流保持不变。带后台负载检查时，ZeroLatency、Live、Recording 分别通过 24 个速度点中的 9、23、24 个。独立复测的 9 个点有 2 个判定发生变化，临界结果仍需确认。
+
+[Live 运动决策实验](crates/wmedia_bench/results/r8/README.md)在宏块 QP 达到 36 时保留未取整的预测运动矢量，并比较 P_Skip 与编码候选的率失真代价。固定回归集仍有 3/6 条通过三项画质检查。沿用此前的缓冲编码策略并启用这两项改动后，开发集 84 个原始码率点均完成编码，画质通过数由历史基线的 7/21 提升到 9/21。其余 12 条的 SSIM 码率差均超过 +10%。该配置需显式启用，吞吐待独立复测。
+
+[R9 固定集复测](crates/wmedia_bench/results/r9/README.md)在 Apple M1 上使用同一个发布构建。Live 和 Recording 启用四分之一像素细化和非参考 B 帧去块滤波，Live 还按对比度调整 AQ。ZeroLatency、Live、Recording 分别通过 6、4、0 条画质曲线，首轮分别通过 9、22、24 个速度点。Live 的 1080p 游戏在 16 Mbps 复测时降至对照速度的 94.585%。保留复测结果后，ZeroLatency 和 Live 均只有两条屏幕素材同时满足全部要求。Recording 的 NEON 8×8 逆变换让最慢点两次均超过 60 fps，六条素材的 SSIM 码率差仍超限。这些可选配置尚未通过产品验收。
+
+[R10 切片负载均衡](crates/wmedia_bench/results/r10/README.md)在 IDR 帧上按亮度纹理分配宏块行，仍用四个切片和四个工作线程。Apple M1 上 Live 固定集通过 23/24 个速度点，两个游戏和两个屏幕片段均通过全部速度和画质检查。相机的 SSIM 码率差为 +27.72% 和 +29.54%，720p 相机在 8 Mbps 下的速度仍未达标。ZeroLatency 通过 11/24 个速度点，保留六条画质通过记录，但游戏片段的 P99 延迟上升。新策略需显式启用，Recording 沿用 R9 配置。
+
+[R11 色度去块滤波](crates/wmedia_bench/results/r11/README.md)每次处理同一边界的八条采样线。88 个编码点的码流哈希全部与原版一致。Apple M1 上选取六个点做两轮对照，Live 的 720p 相机在 8 Mbps 下达到 x264 veryfast 的 93.63% 和 94.17%，仍低于目标。Recording 的 1080p 相机在 CRF 22 下达到 62.40 和 61.90 fps。
+
+[R12 时间直接预测](crates/wmedia_bench/results/r12/README.md)利用后一张参考帧的运动矢量预测中间 B 帧。Apple M1 上 Live 两条相机素材的 SSIM 码率差降到 +18.96% 和 +23.81%，固定集画质仍通过 4/6 条，速度通过 23/24 个点。720p 相机在 8 Mbps 下两轮达到 x264 veryfast 的 94.28% 和 94.12%。Recording 的相机画质改善，游戏画质退步。新策略需显式启用。
+
+[R13 吞吐复测](crates/wmedia_bench/results/r13/README.md)在 Apple M1 上优化 B 帧整块色度预测、NEON 亮度插值和残差处理。88 个码流哈希全部一致。固定集的 24 个速度点中，ZeroLatency、Live、Recording 分别通过 13、24、24 个。固定集和选取的开发素材共复测 30 个点，判定均与首轮一致。六条固定素材中，三种模式分别有 2、4、0 条同时通过速度和画质检查。
+
+[R14 ZeroLatency 实验](crates/wmedia_bench/results/r14/README.md)按切片 QP 分配 CAVLC 运动搜索次数，并合并亮度边界的去块滤波。Apple M1 固定集六条画质曲线全部达标，速度首轮通过 20/24 个点。复测全部 16 个相机和游戏点后，两个点的判定翻转，合计 19/24 个点在所有测量中通过。两条屏幕素材和 1080p 相机同时通过画质与速度检查。1080p 相机的 SSIM 码率差为 +9.778%，新搜索策略需显式启用。
+
+[R15 三线对照](crates/wmedia_bench/results/r15/README.md)按行保存色度预测值并复用运动搜索得分。88 条码流与已验证的候选版本完全一致。Apple M1 固定集上，三种配置各自通过 24/24 个速度点。ZeroLatency 两轮完整测试均通过六条素材，Live 通过四条，两条相机素材的 SSIM 仍超出上限。Recording 六条素材的 SSIM 均超出上限。结论限于显式设置的测试配置，Windows 实机性能待验证。
+
+[R16 Live 场景变化实验](crates/wmedia_bench/results/r16/README.md)缩短剧烈运动时的预测距离，调整码率分配。Apple M1 固定集速度通过 24/24 个点，画质通过 4/6 条。开发集画质仍通过 10/21 条。Zero AD 的 SSIM 码率差从 +51.99% 降到 +27.53%，但 2 Mbps 下两轮测速仅达到 x264 的 84.97% 和 86.14%。该选项默认关闭。
+
+[R17 Live 静止区域实验](crates/wmedia_bench/results/r17/README.md)只在连续静止且缓冲额度不超过 65% 时放宽静止区域判断。相对 R16，109 条码流中仅 3 条变化。Apple M1 上 Zero AD 在 2 Mbps 下两轮达到 x264 的 110.72% 和 112.10%。固定集 24 个速度点和选取的 16 个开发集速度点全部通过，画质仍分别通过 4/6 和 2/4 条。完整开发集画质通过 10/21 条。该选项默认关闭。
+
+[R18 帧内预测实验](crates/wmedia_bench/results/r18/README.md)用 4×4 和 8×8 Hadamard 变换估算方向代价。Live 两条相机素材的 SSIM 码率差降至 +17.589% 和 +22.091%，仍超过 +10% 上限。Apple M1 上 Live 的 40 个速度点和 18 个复测点全部通过，固定集画质仍通过 4/6 条。Recording 两条屏幕素材的 SSIM 和 VMAF 均回退，固定集仍为 0/6。该选项默认关闭。
+
+[R19 双参考帧实验](crates/wmedia_bench/results/r19/README.md)把较早 P 参考帧的搜索门槛与帧内决策分开。Recording 固定集 18 项画质指标均有改善，720p 游戏的 SSIM 码率差从 +42.958% 降至 +39.637%，仍无素材三项全部通过。Apple M1 上 Recording 的 24 个速度点和 9 个复测点全部通过。Live 的 CDEF Dance 在 16 Mbps 下两次低于 x264 的 95%，继续沿用 R18。
+
+[R20 B 帧直接预测实验](crates/wmedia_bench/results/r20/README.md)按参考帧中可用的局部运动比例选择切片预测方式，并单独比较空间直接预测。Recording 固定集两条相机素材的 VMAF 均通过，720p 的码率差从 +12.045% 降到 +9.481%。六条素材的 SSIM 仍超出 +10%。Apple M1 上固定集和所选开发集的 40 个速度点、13 个复测点全部通过。开发素材 Ananta 的三项画质指标均回退。Live 保留 R18 配置。
+
+[R21 Live 运动搜索实验](crates/wmedia_bench/results/r21/README.md)对切片 QP 达到 34 且作为 B 帧后向参考的 P 帧收紧搜索提前退出条件。720p 和 1080p 相机的 SSIM 码率差降至 +15.652% 和 +19.832%，固定集仍有 4/6 条通过。Apple M1 上固定集和所选开发集的 40 个速度点、20 个复测点均通过。对所有 P 帧启用的版本在 Zero AD 2 Mbps 两次测速中均未达标。
 
 测量要求：
 

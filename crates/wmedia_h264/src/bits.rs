@@ -38,8 +38,8 @@ impl BitWriter {
         self.bytes.len() + 1
     }
 
-    // The accumulator has at most 7 live bits on entry. The largest
-    // Exp-Golomb suffix including its stop bit is 33 bits.
+    // The accumulator has at most 7 live bits on entry. A combined
+    // Exp-Golomb code therefore has up to 57 bits.
     #[inline]
     fn put(&mut self, value: u64, width: u8) {
         self.pending = (self.pending << width) | value;
@@ -96,6 +96,7 @@ impl BitWriter {
     }
 
     /// Write an unsigned fixed field. Rejects out-of-range values and widths over 32.
+    #[inline]
     pub fn bits(&mut self, value: u32, width: u8) -> Result<(), Error> {
         if width > 32 || u64::from(value) >= 1u64 << width {
             return Err(Error::Range);
@@ -104,19 +105,28 @@ impl BitWriter {
         Ok(())
     }
 
+    #[inline]
     fn golomb(&mut self, code: u64) {
         let suffix = code + 1;
         let zeros = suffix.ilog2() as u8;
-        self.put(0, zeros);
-        self.put(suffix, zeros + 1);
+        // The leading zeroes are already implicit in the suffix. Only
+        // unusually large values need two writes to fit the accumulator.
+        if zeros <= 28 {
+            self.put(suffix, zeros * 2 + 1);
+        } else {
+            self.put(0, zeros);
+            self.put(suffix, zeros + 1);
+        }
     }
 
     /// Write an unsigned Exp-Golomb value.
+    #[inline]
     pub fn ue(&mut self, value: u32) {
         self.golomb(value.into());
     }
 
     /// Write a signed Exp-Golomb value.
+    #[inline]
     pub fn se(&mut self, value: i32) {
         self.golomb(u64::from(value.unsigned_abs()) * 2 - u64::from(value > 0));
     }
@@ -218,6 +228,24 @@ mod tests {
             assert_eq!(r.se(), Ok(v));
         }
         assert_eq!(r.flag(), Ok(true));
+    }
+
+    #[test]
+    fn golomb_codes_cross_the_accumulator_boundary_at_any_offset() {
+        for used in 0..8 {
+            for zeros in 0..=32 {
+                let v = ((1u64 << zeros) - 1) as u32;
+                let mut w = BitWriter::default();
+                w.bits((1 << used) - 1, used).unwrap();
+                w.ue(v);
+                assert_eq!(w.bit_len(), usize::from(used) + 2 * zeros + 1);
+                let bytes = w.finish_rbsp();
+                let mut r = BitReader::new(&bytes);
+                assert_eq!(r.bits(used), Ok((1 << used) - 1));
+                assert_eq!(r.ue(), Ok(v));
+                assert_eq!(r.flag(), Ok(true));
+            }
+        }
     }
 
     #[test]

@@ -492,8 +492,9 @@ impl Picture {
         let mut best = Mv::default();
         let mut lowest = u32::MAX;
         // Bounded diamond search. Every candidate covers a complete padded MB.
+        let round = |mv: Mv| Mv((mv.0 + 2) & !3, (mv.1 + 2) & !3);
         let evaluate = |mv: Mv, best: &mut Mv, lowest: &mut u32| {
-            let mv = Mv((mv.0 + 2) & !3, (mv.1 + 2) & !3);
+            let mv = round(mv);
             let rx = (x as i32 + mv.0 / 4) as usize;
             let ry = ((y + r.origin) as i32 + mv.1 / 4) as usize;
             if rx > r.stride - 16
@@ -524,15 +525,15 @@ impl Picture {
             *lowest = cost;
         };
         evaluate(predictor, &mut best, &mut lowest);
-        if predictor != Mv::default() {
+        if round(predictor) != Mv::default() {
             evaluate(Mv::default(), &mut best, &mut lowest);
         }
         let hint = self.hints[x / STRIP];
         if self.priced_search()
             && lowest > price * 48
             && let Some(mvs) = reference.motion[index]
-            && mvs[0] != predictor
-            && mvs[0] != Mv::default()
+            && round(mvs[0]) != round(predictor)
+            && round(mvs[0]) != Mv::default()
         {
             evaluate(mvs[0], &mut best, &mut lowest);
         }
@@ -788,6 +789,19 @@ impl Picture {
                 .expect("bounded fractional candidate")
         };
         if policy.projected_refinement {
+            // A complete axial batch proves that all thirteen positions
+            // fit the reference, including the fractional filter halo.
+            // Only the displacement bounds remain to be checked.
+            if let Some(scores) = axial
+                && integer.0.abs() + 3 <= 4 * self.range()
+                && integer.1.abs() + 3 <= 4 * self.vertical_range()
+            {
+                let axes = projected_axes(integer, |mv, i, _| {
+                    u32::from(scores[i])
+                        + vector_cost(mv, predictor, price, policy.zero_penalty, true)
+                });
+                return verify_projection(integer, predictor, limit, axes, cost);
+            }
             return projected_motion(integer, predictor, limit, cost);
         }
         let mut best = integer;
@@ -836,19 +850,28 @@ fn projected_motion(
     limit: u32,
     mut cost: impl FnMut(Mv, bool, u32) -> u32,
 ) -> Mv {
-    let centre = cost(integer, true, u32::MAX);
+    let axes = projected_axes(integer, |mv, _, bound| cost(mv, true, bound));
+    verify_projection(integer, predictor, limit, axes, cost)
+}
+
+#[inline]
+fn projected_axes(integer: Mv, mut cost: impl FnMut(Mv, usize, u32) -> u32) -> [Mv; 2] {
+    let centre = cost(integer, 0, u32::MAX);
     let mut score = centre;
     let mut best = integer;
     let mut projected = integer;
     for horizontal in [true, false] {
         let mut axis = centre;
-        for d in [-2, 2, -1, 1, -3, 3] {
+        let offset = if horizontal { 0 } else { 6 };
+        // The DSP returns negative offsets first, in order of magnitude.
+        // Keep half samples ahead of quarter samples on a cost tie.
+        for (d, index) in [(-2, 2), (2, 5), (-1, 1), (1, 4), (-3, 3), (3, 6)] {
             let mv = if horizontal {
                 Mv(integer.0 + d, integer.1)
             } else {
                 Mv(integer.0, integer.1 + d)
             };
-            let value = cost(mv, true, axis);
+            let value = cost(mv, offset + index, axis);
             if value < axis {
                 axis = value;
                 if horizontal {
@@ -863,6 +886,17 @@ fn projected_motion(
             }
         }
     }
+    [best, projected]
+}
+
+#[inline]
+fn verify_projection(
+    integer: Mv,
+    predictor: Mv,
+    limit: u32,
+    [best, projected]: [Mv; 2],
+    mut cost: impl FnMut(Mv, bool, u32) -> u32,
+) -> Mv {
     let mut winner = integer;
     let mut bound = limit;
     let choices = [best, projected, predictor];
@@ -877,6 +911,28 @@ fn projected_motion(
         }
     }
     winner
+}
+
+#[test]
+fn axial_batch_indices_preserve_position_and_tie_order() {
+    let origin = Mv(-8, 12);
+    let mut seen = Vec::new();
+    let [best, projection] = projected_axes(origin, |mv, index, _| {
+        seen.push(index);
+        let expected = match index {
+            0 => Mv(0, 0),
+            1..=3 => Mv(-(index as i32), 0),
+            4..=6 => Mv(index as i32 - 3, 0),
+            7..=9 => Mv(0, 6 - index as i32),
+            10..=12 => Mv(0, index as i32 - 9),
+            _ => unreachable!(),
+        };
+        assert_eq!(mv.minus(origin), expected);
+        if index == 0 { 100 } else { 10 }
+    });
+    assert_eq!(seen, [0, 2, 5, 1, 4, 3, 6, 8, 11, 7, 10, 9, 12]);
+    assert_eq!(best, Mv(-10, 12));
+    assert_eq!(projection, Mv(-10, 10));
 }
 
 #[test]
@@ -919,6 +975,17 @@ impl Component {
             self.rows,
         )
         .expect("allocated coded reference")
+    }
+
+    #[inline]
+    pub(super) fn predict_chroma_mb(&self, x: usize, y: usize, mv: Mv) -> super::Chroma8 {
+        let position = [
+            (x as i32 * 8 + mv.0) as usize,
+            ((y + self.origin) as i32 * 8 + mv.1) as usize,
+        ];
+        self.dsp
+            .chroma_pixels(self.coded(), position)
+            .expect("validated chroma motion")
     }
 
     #[inline]

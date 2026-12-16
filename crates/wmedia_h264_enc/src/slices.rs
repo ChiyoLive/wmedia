@@ -47,6 +47,7 @@ struct Inputs<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct Job<'a> {
+    pub paired_anchor: bool,
     pub following_b: Option<&'a wmedia_core::Frame<Yuv420p>>,
     pub temporal: Option<&'a [i8]>,
     pub path: Option<&'a crate::lookahead::MotionPath<'a>>,
@@ -57,6 +58,7 @@ pub(super) struct Job<'a> {
     pub kind: Slice,
     pub poc: Option<u8>,
     pub tools: CodingTools,
+    pub contrast_aq: bool,
     pub rdo: Option<crate::EncodingMode>,
     pub stationary: bool,
     pub min_skip_mse: u32,
@@ -65,11 +67,26 @@ pub(super) struct Job<'a> {
     pub search: crate::tuning::MotionTuning,
     pub b_prediction: crate::tuning::BPrediction,
     pub angular: bool,
+    pub intra_satd: bool,
     pub qp: u8,
     pub limit: usize,
     pub filter: bool,
     pub prepare: bool,
     pub split: bool,
+}
+
+impl Job<'_> {
+    // Both the slice header and the macroblock search must make this
+    // choice on every retry. A flash can extend even a single-B interval.
+    pub(super) fn temporal_direct(&self) -> bool {
+        self.b_prediction
+            .temporal_direct_min_qp
+            .is_some_and(|min| self.qp >= min)
+            && self.rdo.is_some()
+            && self.branch == crate::Branch::Flat
+            && self.role.is_none()
+            && self.references == References::Bidirectional([1, 1])
+    }
 }
 
 impl Band {
@@ -79,12 +96,79 @@ impl Band {
         if n > rows || n > 16 || (cfg!(target_arch = "wasm32") && n > 1) {
             return Err(Error::Range);
         }
+        let cuts: Vec<_> = (0..=n).map(|i| rows * i / n).collect();
+        Self::from_rows(size, high, &cuts)
+    }
+
+    // Estimate per-row coding work at an independent refresh. Sample 16
+    // horizontal differences per macroblock, with a floor for prediction
+    // and a cap so a few strong edges cannot dominate the partition.
+    pub fn balanced(
+        bands: &[Self],
+        frame: &FrameRef<'_, Yuv420p>,
+        first: bool,
+    ) -> Result<Option<Vec<Self>>, Error> {
+        let size = frame.size();
+        let n = bands.len();
+        let rows = size.height.get().div_ceil(16) as usize;
+        let width = size.width.get() as usize;
+        let height = size.height.get() as usize;
+        if n < 2 || rows < n * 4 || width < 16 {
+            return Ok(None);
+        }
+        let y = frame.plane(0).ok_or(Error::Range)?;
+        let mut cost = Vec::with_capacity(rows + 1);
+        cost.push(0u64);
+        for row in 0..rows {
+            let mut total = cost[row];
+            for x in (0..=width - 16).step_by(16) {
+                let mut activity = 0u32;
+                for j in (0..16).step_by(4) {
+                    let start = (16 * row + j).min(height - 1) * y.stride + x;
+                    let block = &y.data[start..start + 16];
+                    for i in (0..16).step_by(4) {
+                        activity += u32::from(block[i].abs_diff(block[i + 2]));
+                    }
+                }
+                total += u64::from(32 + activity.min(48));
+            }
+            cost.push(total);
+        }
+        let mut cuts = Vec::with_capacity(n + 1);
+        cuts.push(0);
+        for i in 1..n {
+            let target = cost[rows] * i as u64 / n as u64;
+            let hi = cost.partition_point(|&c| c < target);
+            let closest = if target - cost[hi - 1] < cost[hi] - target {
+                hi - 1
+            } else {
+                hi
+            };
+            cuts.push(closest.clamp(cuts[i - 1] as usize + 1, rows - (n - i)) as u32);
+        }
+        cuts.push(rows as u32);
+        // A one-row shift rarely pays for replacing every reference
+        // buffer. Ignore that jitter within a session. The first IDR
+        // after reset must be independent of any retained layout.
+        let tolerance = if first { 0 } else { 16 };
+        if bands
+            .iter()
+            .zip(&cuts)
+            .all(|(band, &row)| band.top.abs_diff(row as usize * 16) <= tolerance)
+        {
+            return Ok(None);
+        }
+        Self::from_rows(size, bands[0].high(), &cuts).map(Some)
+    }
+
+    fn from_rows(size: Video, high: bool, cuts: &[u32]) -> Result<Vec<Self>, Error> {
+        let n = cuts.len() - 1;
         let dsp = wmedia_dsp::h264::DspFns::detect();
-        let height = |i: u32| (16 * (rows * (i + 1) / n - rows * i / n)) as usize;
+        let height = |i: usize| (16 * (cuts[i + 1] - cuts[i])) as usize;
         (0..n)
             .map(|i| {
-                let first_row = rows * i / n;
-                let bottom = (16 * (rows * (i + 1) / n)).min(size.height.get());
+                let first_row = cuts[i];
+                let bottom = (16 * cuts[i + 1]).min(size.height.get());
                 let band = Video {
                     width: size.width,
                     height: (bottom - 16 * first_row)
@@ -200,12 +284,21 @@ impl Inputs<'_> {
                 if b && scratch.prepared {
                     current.use_spatial(scratch.spatial());
                 } else {
-                    current.prepare_aq(planes[0]);
+                    current.prepare_aq(planes[0], job.contrast_aq);
                 }
                 if let Some(map) = job.temporal {
                     current.apply_temporal(&map[self.first as usize..]);
                 }
             }
+        }
+        // Decide once per band and retry, before writing the slice header.
+        // Both the header and the block search consume this copy of the job.
+        let mut job = job;
+        if b && job.temporal_direct()
+            && let Some(minimum) = job.b_prediction.temporal_min_coverage
+            && !self.reference.local_midpoints(minimum)
+        {
+            job.b_prediction.temporal_direct_min_qp = None;
         }
         let mut writer = BitWriter::with_buffer(std::mem::take(rbsp));
         let cabac = job.tools.entropy == Entropy::Cabac;
@@ -232,6 +325,29 @@ impl Inputs<'_> {
                 self.first,
                 job.split,
                 job.poc,
+            )?;
+        } else if let Slice::Bidirectional(num) = job.kind
+            && job.temporal_direct()
+        {
+            wmedia_h264::temporal_b_header(
+                &mut writer,
+                num,
+                job.qp,
+                self.first,
+                job.split,
+                job.poc.ok_or(Error::Range)?,
+                job.b_prediction.deblock,
+            )?;
+        } else if let Slice::Bidirectional(num) = job.kind
+            && job.b_prediction.deblock
+        {
+            wmedia_h264::filtered_b_header(
+                &mut writer,
+                num,
+                job.qp,
+                self.first,
+                job.split,
+                job.poc.ok_or(Error::Range)?,
             )?;
         } else if let Some(poc) = job.poc {
             wmedia_h264::reordered_header(
@@ -267,14 +383,20 @@ impl Inputs<'_> {
                 scratch,
             )?
         } else {
-            current.encode(
+            // Preparation is shared across VBV retries. Start every
+            // attempt from the same band policy, even after an early exit.
+            let prepared = current.search_policy;
+            current.search_policy = prepared.for_slice(job.qp, job.paired_anchor);
+            let result = current.encode(
                 &mut writer,
                 &frame,
                 reference,
                 older,
                 job,
                 self.first as usize,
-            )?
+            );
+            current.search_policy = prepared;
+            result?
         };
         *rbsp = writer.finish_rbsp();
         if job.filter && matches!(trial, Trial::Complete { all_skip: false }) {
@@ -319,10 +441,7 @@ impl Band {
                         job,
                     )
                 },
-                || {
-                    self.scratch
-                        .prepare(inputs.reference, plane, job.tools.variance_aq)
-                },
+                || self.scratch.prepare(inputs.reference, plane, &job),
             );
             return result;
         }
@@ -598,4 +717,103 @@ fn dual_references_survive_final_b_and_rotate_only_on_commit() {
     assert_eq!(pixels(bands[0].past.as_deref().unwrap()), recent);
     Band::commit(&mut bands, false);
     assert_ne!(pixels(&bands[0].reference), recent);
+}
+
+#[test]
+fn balancing_is_transactional_and_reset_can_restore_uniform_slices() {
+    use crate::{H264Encoder, RateControl};
+    use wmedia_core::{Encoder, FramePool, Output, Session, SubmitError, TimeBase};
+
+    let size = Video {
+        width: 66.try_into().unwrap(),
+        height: 254.try_into().unwrap(),
+    };
+    let tb = TimeBase::new(1, 30).unwrap();
+    let make = |rate| {
+        H264Encoder::with_slices(
+            size,
+            tb,
+            tb,
+            60,
+            rate,
+            Default::default(),
+            2.try_into().unwrap(),
+        )
+        .unwrap()
+    };
+    let mut pool = FramePool::<Yuv420p>::new(size, 2).unwrap();
+    let mut image = pool.try_acquire().unwrap();
+    let (data, stride) = image.plane_mut(0).unwrap();
+    let mut rng = 42u32;
+    for row in data.chunks_mut(stride).skip(128) {
+        for pixel in row {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            *pixel = (rng >> 24) as u8;
+        }
+    }
+    let textured = image.freeze();
+    let mut enc = make(RateControl::Cqp(28));
+    let mut tuning = enc.tuning();
+    tuning.balance_slices = true;
+    enc.set_tuning(tuning).unwrap();
+    enc.send(textured.clone()).unwrap();
+    assert!(matches!(enc.receive(), Ok(Output::Ready(_))));
+    assert_eq!(enc.bands.len(), 2);
+    assert!(enc.bands[1].top > 128);
+    assert_eq!(
+        enc.bands[1].top + enc.bands[1].size.height.get() as usize,
+        254
+    );
+    enc.reset().unwrap();
+    enc.set_tuning(Default::default()).unwrap();
+    assert_eq!(enc.bands[1].top, 128);
+    let mut uniform = make(RateControl::Cqp(28));
+    let packet = |e: &mut H264Encoder| {
+        e.send(textured.clone()).unwrap();
+        let Output::Ready(p) = e.receive().unwrap() else {
+            panic!()
+        };
+        p.data
+    };
+    assert_eq!(packet(&mut enc), packet(&mut uniform));
+
+    let mut limited = make(RateControl::Cbr {
+        bitrate: 192_000,
+        vbv_buffer: 6400,
+    });
+    limited.set_tuning(tuning).unwrap();
+    limited.send(pool.try_acquire().unwrap().freeze()).unwrap();
+    assert!(matches!(limited.receive(), Ok(Output::Ready(_))));
+    let before = limited.reconstruction().unwrap()[0].data.to_vec();
+    limited.request_idr();
+    assert!(matches!(
+        limited.send(textured),
+        Err(SubmitError::Failed(_, Error::BufferExceeded))
+    ));
+    assert_eq!(limited.bands[1].top, 128);
+    assert_eq!(limited.reconstruction().unwrap()[0].data, before);
+}
+
+#[test]
+fn small_boundary_changes_reuse_buffers_only_within_a_session() {
+    use wmedia_core::FramePool;
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 128.try_into().unwrap(),
+    };
+    let mut pool = FramePool::<Yuv420p>::new(size, 1).unwrap();
+    let flat = pool.try_acquire().unwrap().freeze();
+    let bands = Band::from_rows(size, true, &[0, 5, 8]).unwrap();
+    assert!(
+        Band::balanced(&bands, &flat.view(), false)
+            .unwrap()
+            .is_none()
+    );
+    let fresh = Band::balanced(&bands, &flat.view(), true).unwrap().unwrap();
+    assert_eq!(fresh[1].top, 64);
+    assert!(
+        Band::balanced(&fresh, &flat.view(), true)
+            .unwrap()
+            .is_none()
+    );
 }

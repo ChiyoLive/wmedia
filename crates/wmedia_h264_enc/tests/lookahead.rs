@@ -760,6 +760,18 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
         assert!(e.set_tuning(t).is_err());
     }
     t.motion.skip_rdo = Some(Default::default());
+    t.motion.skip_rdo_min_qp = 52;
+    assert!(e.set_tuning(t).is_err());
+    t.motion.skip_rdo_min_qp = 51;
+    t.motion.zero_mvd_min_qp = Some(36);
+    assert!(e.set_tuning(t).is_err()); // Not a High session.
+    t.motion.zero_mvd_min_qp = None;
+    t.contrast_aq = true;
+    assert!(e.set_tuning(t).is_err());
+    t.contrast_aq = false;
+    t.motion.satd_refinement = Some(0);
+    assert!(e.set_tuning(t).is_err());
+    t.motion.satd_refinement = None;
     t.structural_rdo = 17;
     assert!(e.set_tuning(t).is_err());
     t.structural_rdo = 16;
@@ -1007,12 +1019,37 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             policy.inter8_rate = 16;
             policy.structural_rdo = 16;
             policy.motion.skip_rdo = Some(Default::default());
+            policy.motion.skip_rdo_min_qp = 20;
+            policy.motion.zero_mvd_min_qp = Some(52);
+            assert!(enc.set_tuning(policy).is_err());
+            policy.motion.zero_mvd_min_qp = Some(20);
+            policy.motion.paired_search_min_qp = Some(52);
+            assert!(enc.set_tuning(policy).is_err());
+            policy.motion.paired_search_min_qp = Some(20);
+            policy.motion.satd_refinement = Some(0);
+            policy.motion.older_threshold = Some(64);
+            policy.motion.older_reference_bits = 1;
+            policy.contrast_aq = true;
+            policy.live_transitions = true;
+            policy.live_still_misses = Some(40);
+            enc.set_directional_intra(true).unwrap();
+            policy.intra_satd = true;
             policy.motion.partition_flow = Some(Default::default());
             policy.motion.temporal_seed = true;
             #[cfg(feature = "residual-stats")]
             assert_eq!(enc.residual_bits_q8(), None);
             policy.motion.subpartition_cost = Some(3);
             policy.b_prediction.partition_cost = Some(8);
+            policy.b_prediction.deblock = true;
+            policy.b_prediction.temporal_direct_min_qp = Some(52);
+            assert!(enc.set_tuning(policy).is_err());
+            policy.b_prediction.temporal_direct_min_qp = Some(30);
+            policy.b_prediction.temporal_min_coverage = Some(101);
+            assert!(enc.set_tuning(policy).is_err());
+            policy.b_prediction.temporal_min_coverage = Some(35);
+            policy.b_prediction.spatial_probe_percent = Some(0);
+            assert!(enc.set_tuning(policy).is_err());
+            policy.b_prediction.spatial_probe_percent = Some(90);
             enc.set_tuning(policy).unwrap();
             enc.set_slice_pool(Some(workers.clone()));
             enc.set_parallel_lookahead(parallel).unwrap();
@@ -1185,4 +1222,80 @@ fn live_startup_seeds_feedback_once_and_respects_queued_boundaries() {
     encoder.set_encoding_mode(EncodingMode::Recording).unwrap();
     encoder.set_rdo(true).unwrap();
     assert_eq!(run(&mut encoder, 11), baseline);
+}
+
+#[test]
+fn live_layout_change_stops_reordering_and_requires_a_stable_successor() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let run = |enabled, returns: bool, rate_step| {
+        let mut enc = H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            60,
+            RateControl::Abr {
+                bitrate: 480_000,
+                vbv_buffer: 480_000,
+            },
+            CodingTools {
+                entropy: Entropy::Cabac,
+                mode_decision: true,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        enc.set_encoding_mode(EncodingMode::Live).unwrap();
+        enc.set_rdo(true).unwrap();
+        enc.set_b_frames(true).unwrap();
+        let mut policy = enc.tuning();
+        policy.live_transitions = enabled;
+        policy.groups.motion_floor = 0;
+        policy.groups.live_motion_run = std::num::NonZeroU8::new(1);
+        policy.groups.pair_qp = [51, 51];
+        enc.set_tuning(policy).unwrap();
+        let mut pool = FramePool::new(size(), 4).unwrap();
+        for n in 0..4 {
+            if rate_step && n == 3 {
+                enc.set_bitrate(240_000).unwrap();
+            }
+            let mut frame = pool.try_acquire().unwrap();
+            let (y, stride) = frame.plane_mut(0).unwrap();
+            let swapped = n == 2 || (n == 3 && !returns);
+            for row in y.chunks_mut(stride).take(18) {
+                for (x, v) in row.iter_mut().take(32).enumerate() {
+                    *v = if (x < 16) ^ swapped { 32 } else { 192 };
+                    if n > 0 {
+                        *v += 6;
+                    }
+                }
+            }
+            let mut frame = frame.freeze();
+            frame.pts = Some(Timestamp {
+                ticks: n,
+                time_base: time(),
+            });
+            enc.send(frame).unwrap();
+        }
+        enc.finish().unwrap();
+        let mut out = Vec::new();
+        while let Output::Ready(packet) = enc.receive().unwrap() {
+            out.push((packet.timing.pts.unwrap(), packet.flags.random_access));
+        }
+        out
+    };
+    assert_eq!(
+        run(false, false, false),
+        [(0, true), (2, false), (1, false), (3, false)]
+    );
+    assert_eq!(
+        run(true, false, false),
+        [(0, true), (1, false), (2, true), (3, false)]
+    );
+    for (returns, step) in [(true, false), (false, true)] {
+        assert_eq!(
+            run(true, returns, step),
+            [(0, true), (1, false), (2, false), (3, false)]
+        );
+    }
 }

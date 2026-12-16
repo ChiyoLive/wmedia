@@ -1,5 +1,6 @@
 //! Luma 8×8 transform with flat scaling, H.264 §8.5.
 use super::LumaTrial;
+use wmedia_dsp::h264::DspFns;
 
 const SCAN: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
@@ -51,59 +52,6 @@ const fn factors() -> [Factors; 6] {
 }
 static FACTORS: [Factors; 6] = factors();
 
-#[inline]
-fn forward([a, b, c, d, e, f, g, h]: [i32; 8]) -> [i32; 8] {
-    let (s, t, u, v) = (a + h, b + g, c + f, d + e);
-    let (p, q, r, l) = (s + v, t + u, s - v, t - u);
-    let (a, b, c, d) = (a - h, b - g, c - f, d - e);
-    let m = b + c + a + (a >> 1);
-    let n = a - d - c - (c >> 1);
-    let o = a + d - b - (b >> 1);
-    let k = b - c + d + (d >> 1);
-    [
-        p + q,
-        m + (k >> 2),
-        r + (l >> 1),
-        n + (o >> 2),
-        p - q,
-        o - (n >> 2),
-        (r >> 1) - l,
-        (m >> 2) - k,
-    ]
-}
-
-#[inline]
-fn inverse([a, b, c, d, e, f, g, h]: [i32; 8]) -> [i32; 8] {
-    let (s, t, u, v) = (a + e, a - e, (c >> 1) - g, c + (g >> 1));
-    let (p, q, r, l) = (s + v, t + u, t - u, s - v);
-    let m = -d + f - h - (h >> 1);
-    let n = b + h - d - (d >> 1);
-    let o = -b + h + f + (f >> 1);
-    let k = d + f + b + (b >> 1);
-    let (i, j, x, y) = (m + (k >> 2), n + (o >> 2), (n >> 2) - o, k - (m >> 2));
-    [p + y, q + x, r + j, l + i, l - i, r - j, q - x, p - y]
-}
-
-#[inline]
-fn transform(mut block: [i32; 64], pass: fn([i32; 8]) -> [i32; 8]) -> [i32; 64] {
-    // Transpose on output so both passes read contiguous rows. Keep
-    // horizontal first because the signed shifts round between passes.
-    let mut columns = [0; 64];
-    for y in 0..8 {
-        let row = pass(std::array::from_fn(|x| block[8 * y + x]));
-        for x in 0..8 {
-            columns[8 * x + y] = row[x];
-        }
-    }
-    for x in 0..8 {
-        let col = pass(std::array::from_fn(|y| columns[8 * x + y]));
-        for y in 0..8 {
-            block[8 * y + x] = col[y];
-        }
-    }
-    block
-}
-
 /// Prefer a larger basis when adjacent residuals are correlated. Four
 /// evenly spaced rows sample all quadrants without a second transform.
 pub(super) fn correlated(trial: &LumaTrial) -> bool {
@@ -122,6 +70,7 @@ pub(super) fn correlated(trial: &LumaTrial) -> bool {
 }
 
 pub(super) fn encode(
+    dsp: &DspFns,
     trial: &mut LumaTrial,
     qp: u8,
     levels: &mut [[i32; 64]; 4],
@@ -130,7 +79,7 @@ pub(super) fn encode(
 ) -> u8 {
     let mut pattern = 0;
     for (q, scanned) in levels.iter_mut().enumerate() {
-        if encode_block(trial, qp, scanned, q, reduce_bias, pricing) {
+        if encode_block(dsp, trial, qp, scanned, q, reduce_bias, pricing) {
             pattern |= 1 << q;
         }
     }
@@ -205,6 +154,7 @@ fn trellis(coeff: &[i32; 64], qp: u8, state: &super::cabac::State, weight: u8) -
 }
 
 fn encode_block(
+    dsp: &DspFns,
     trial: &mut LumaTrial,
     qp: u8,
     scanned: &mut [i32; 64],
@@ -216,12 +166,9 @@ fn encode_block(
     let exp = qp / 6;
     let shift = 16 + exp;
     let bias = (1 << shift) / if reduce_bias { 4 } else { 3 };
-    let (x, y) = (q % 2 * 8, q / 2 * 8);
-    let src = std::array::from_fn(|i| {
-        let (x, y) = (x + i % 8, y + i / 8);
-        i32::from(trial.src[y][x]) - i32::from(trial.pred[y][x])
-    });
-    let coeff = transform(src, forward);
+    let coeff = dsp
+        .forward_8x8(&trial.src, &trial.pred, q)
+        .expect("luma quadrant");
     // Keep frequency scaling contiguous. Only gather scan-order
     // levels and run the inverse pass for nonempty quadrants.
     let raster: [i32; 64] = if let Some((state, weight)) = pricing {
@@ -238,11 +185,8 @@ fn encode_block(
     *scanned = SCAN.map(|i| raster[i]);
     let scaled = std::array::from_fn(|i| (((raster[i] * f.scale[i]) << exp) + 2) >> 2);
 
-    let recon = transform(scaled, inverse);
-    for (i, v) in recon.into_iter().enumerate() {
-        let pixel = &mut trial.pred[y + i / 8][x + i % 8];
-        *pixel = (i32::from(*pixel) + ((v + 32) >> 6)).clamp(0, 255) as u8;
-    }
+    dsp.add_inverse_8x8(&mut trial.pred, q, &scaled)
+        .expect("luma quadrant");
     true
 }
 
@@ -328,15 +272,27 @@ impl super::Component {
                     ((edge.map(u16::from).iter().sum::<u16>() + 4) >> 3) as u8
                 }
             };
-            let mut costs = [0u32; 3];
-            for (j, &l) in left.iter().enumerate() {
-                for (k, &t) in top.iter().enumerate() {
-                    let v = trial.src[dy + j][dx + k];
-                    costs[0] += u32::from(v.abs_diff(t));
-                    costs[1] += u32::from(v.abs_diff(l));
-                    costs[2] += u32::from(v.abs_diff(dc));
+            let source =
+                || std::array::from_fn(|j| trial.src[dy + j][dx..dx + 8].try_into().unwrap());
+            let mut costs = if self.intra_satd {
+                let src = source();
+                [
+                    self.dsp.satd_8x8(&src, &[top; 8]),
+                    self.dsp.satd_8x8(&src, &left.map(|p| [p; 8])),
+                    self.dsp.satd_8x8(&src, &[[dc; 8]; 8]),
+                ]
+            } else {
+                let mut costs = [0u32; 3];
+                for (j, &l) in left.iter().enumerate() {
+                    for (k, &t) in top.iter().enumerate() {
+                        let v = trial.src[dy + j][dx + k];
+                        costs[0] += u32::from(v.abs_diff(t));
+                        costs[1] += u32::from(v.abs_diff(l));
+                        costs[2] += u32::from(v.abs_diff(dc));
+                    }
                 }
-            }
+                costs
+            };
             for (m, cost) in costs.iter_mut().enumerate() {
                 if m != usize::from(predicted) {
                     *cost += price * 3;
@@ -351,13 +307,8 @@ impl super::Component {
             }
             if self.angular
                 && costs[mode] > price * 12
-                && let Some((m, block)) = self.angular::<8>(
-                    [x, y],
-                    std::array::from_fn(|j| trial.src[dy + j][dx..dx + 8].try_into().unwrap()),
-                    predicted,
-                    price * 3,
-                    costs[mode],
-                )
+                && let Some((m, block)) =
+                    self.angular::<8>([x, y], source(), predicted, price * 3, costs[mode])
             {
                 mode = usize::from(m);
                 for (j, row) in block.iter().enumerate() {
@@ -378,7 +329,7 @@ impl super::Component {
             for start in [idx, idx + pitch] {
                 self.modes[start..start + 2].fill(m);
             }
-            if encode_block(trial, qp, block, q, false, None) {
+            if encode_block(self.dsp, trial, qp, block, q, false, None) {
                 pattern |= 1 << q;
             }
             for j in 0..8 {
@@ -387,26 +338,6 @@ impl super::Component {
             }
         }
         pattern
-    }
-}
-
-#[test]
-fn transposed_passes_preserve_axis_order_and_signed_rounding() {
-    for pass in [forward, inverse] {
-        for k in 0..64 {
-            let mut src = std::array::from_fn(|i| (i * 97 % 511) as i32 - 255);
-            src[k] = if k % 2 == 0 { -255 } else { 255 };
-            let actual = transform(src, pass);
-            for row in src.as_chunks_mut::<8>().0 {
-                *row = pass(*row);
-            }
-            for x in 0..8 {
-                let col = pass(std::array::from_fn(|i| src[i * 8 + x]));
-                for y in 0..8 {
-                    assert_eq!(actual[y * 8 + x], col[y]);
-                }
-            }
-        }
     }
 }
 
@@ -420,7 +351,7 @@ fn flat_residual_has_only_dc_and_reconstructs_at_qp_zero() {
         };
         let mut levels = [[0; 64]; 4];
         assert_eq!(
-            encode(&mut trial, 0, &mut levels, false, None),
+            encode(DspFns::scalar(), &mut trial, 0, &mut levels, false, None),
             if value == 128 { 0 } else { 15 }
         );
         assert_eq!(trial.pred, trial.src);
@@ -441,7 +372,10 @@ fn residual_correlation_distinguishes_smooth_motion_from_fine_edges() {
     }
     assert!(correlated(&trial));
     let mut levels = [[0; 64]; 4];
-    assert_eq!(encode(&mut trial, 6, &mut levels, false, None), 15);
+    assert_eq!(
+        encode(DspFns::scalar(), &mut trial, 6, &mut levels, false, None),
+        15
+    );
     assert!(levels.iter().all(|b| b[1..].iter().any(|&v| v != 0)));
     for (src, pred) in trial.src.iter().flatten().zip(trial.pred.iter().flatten()) {
         assert!(src.abs_diff(*pred) <= 3);
@@ -528,7 +462,8 @@ fn priced_scan_handles_implicit_final_flag_and_full_range() {
         assert!(levels[63] < 0);
         assert_eq!(levels[..63], [0; 63]);
         for value in [255, -255] {
-            let coeff = transform([value; 64], forward);
+            let mut coeff = [0; 64];
+            coeff[0] = value * 64;
             let levels = trellis(&coeff, qp, &state, 16);
             assert_eq!(levels[0].signum(), value.signum());
             // An extreme price may discard even a full-scale DC term.

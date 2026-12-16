@@ -76,8 +76,30 @@ mod native {
                         .unwrap()
                 })
             });
+            group.bench_function("chroma_8x8", |b| {
+                b.iter(|| {
+                    black_box(table)
+                        .chroma_8x8(black_box(reference), black_box([67, 69]))
+                        .unwrap()
+                })
+            });
             let src = std::array::from_fn(|y| std::array::from_fn(|x| bytes[y * 32 + x]));
             let mut dst = [[0; 16]; 16];
+            group.bench_function("forward_8x8", |b| {
+                b.iter(|| {
+                    black_box(table)
+                        .forward_8x8(black_box(&src), black_box(&dst), black_box(2))
+                        .unwrap()
+                })
+            });
+            let scaled = table.forward_8x8(&src, &dst, 2).unwrap();
+            group.bench_function("inverse_8x8_add", |b| {
+                b.iter(|| {
+                    black_box(table)
+                        .add_inverse_8x8(black_box(&mut dst), black_box(2), black_box(&scaled))
+                        .unwrap()
+                })
+            });
             group.bench_function("mb_diagonal", |b| {
                 b.iter(|| {
                     black_box(table)

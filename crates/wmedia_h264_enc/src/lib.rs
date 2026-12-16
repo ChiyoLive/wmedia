@@ -98,7 +98,7 @@ enum Analysis<'a> {
         temporal: Option<&'a [i8]>,
         path: Option<&'a lookahead::MotionPath<'a>>,
         stationary: bool,
-        startup_delta: u8,
+        feedback_delta: u8,
     },
     Bidirectional(Branch, Option<&'a [i8]>, Option<Sibling<'a>>),
 }
@@ -413,15 +413,15 @@ impl H264Encoder {
         } else {
             None
         };
-        let (temporal, path, stationary, peer, search, startup_delta) = match analysis {
+        let (temporal, path, stationary, peer, search, feedback_delta) = match analysis {
             Analysis::Anchor {
                 temporal,
                 path,
                 stationary,
                 search,
-                startup_delta,
+                feedback_delta,
                 ..
-            } => (temporal, path, stationary, None, search, startup_delta),
+            } => (temporal, path, stationary, None, search, feedback_delta),
             Analysis::Bidirectional(_, map, peer) => {
                 (map, None, false, peer, self.effective_motion_tuning(), 0)
             }
@@ -430,7 +430,7 @@ impl H264Encoder {
         let nominal = self
             .rate
             .start(&frame, idr)
-            .saturating_add(startup_delta)
+            .saturating_add(feedback_delta)
             .min(51);
         let start = if self.rate.fixed_qp() {
             nominal
@@ -444,11 +444,19 @@ impl H264Encoder {
         } else {
             &[]
         };
-        let overhead = prefix.len() + 5 * self.bands.len();
+        // Keep the last committed pictures intact until the new IDR
+        // fits the rate budget, including any retries at a higher QP.
+        let mut replacement = if idr && self.tuning.balance_slices {
+            slices::Band::balanced(&self.bands, &frame, self.last_qp.is_none())?
+        } else {
+            None
+        };
+        let bands = replacement.as_mut().unwrap_or(&mut self.bands);
+        let overhead = prefix.len() + 5 * bands.len();
         let limit = self.rate.payload_limit(overhead);
         let skip = self.tuning.vbv_skip.filter(|_| {
             self.tools.mode_decision
-                && self.bands[0].high()
+                && bands[0].high()
                 && matches!(kind, Slice::Predicted(_) | Slice::Disposable(_))
         });
         let mut recovering = self.rate.skip_recovery;
@@ -457,8 +465,11 @@ impl H264Encoder {
         let mut next = None;
         let mut prepare = true;
         loop {
-            let split = self.bands.len() > 1;
+            let split = bands.len() > 1;
             let job = slices::Job {
+                // A future anchor is submitted ahead of its B pictures.
+                // following_b is only populated for parallel preparation.
+                paired_anchor: matches!(kind, Slice::Predicted(_)) && display > self.position,
                 following_b,
                 frame: &frame,
                 temporal,
@@ -469,6 +480,7 @@ impl H264Encoder {
                 kind,
                 poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
                 tools: self.tools,
+                contrast_aq: self.tuning.contrast_aq,
                 rdo: self.rdo,
                 stationary,
                 search,
@@ -479,6 +491,7 @@ impl H264Encoder {
                 structural_rdo: self.tuning.structural_rdo,
                 b_prediction: self.tuning.b_prediction,
                 angular: self.angular,
+                intra_satd: self.angular && self.tuning.intra_satd,
                 qp,
                 limit,
                 filter: self.filter && !matches!(kind, Slice::Bidirectional(_)),
@@ -511,13 +524,13 @@ impl H264Encoder {
                 None
             };
             let prior = if cached && prepare {
-                slices::Band::take_sibling(&mut self.bands, limit)
+                slices::Band::take_sibling(bands, limit)
             } else {
                 None
             };
             let trial = match prior {
                 Some(result) => result,
-                None => self.executor.encode(&mut self.bands, job, paired)?,
+                None => self.executor.encode(bands, job, paired)?,
             };
             prepare = false;
             // Escaping can only increase the payload. A complete set of
@@ -525,12 +538,12 @@ impl H264Encoder {
             // triggered the row-level check. Avoid assembling that packet.
             let mut large_overshoot = matches!(trial, Trial::OverBudget { early: true });
             if let Trial::Complete { all_skip } = trial {
-                let payload = self.bands.iter().map(|band| band.rbsp.len()).sum::<usize>();
+                let payload = bands.iter().map(|band| band.rbsp.len()).sum::<usize>();
                 if payload <= limit {
                     data.clear();
                     data.reserve_exact(overhead + payload);
                     data.extend_from_slice(prefix);
-                    for band in &self.bands {
+                    for band in bands.iter() {
                         nal::append_annex_b(&mut data, nal_header, &band.rbsp)?;
                     }
                     // A transient lookahead adjustment must not carry into the
@@ -562,6 +575,9 @@ impl H264Encoder {
             // Keep the last few steps small and always try QP 51.
             let step = if qp < 36 && large_overshoot { 8 } else { 4 };
             qp = (qp + step).min(51);
+        }
+        if let Some(new) = replacement {
+            self.bands = new;
         }
         self.joined.take();
         if branch == Branch::Middle {
@@ -705,7 +721,7 @@ impl Encoder for H264Encoder {
                 temporal: None,
                 path: None,
                 stationary: false,
-                startup_delta: 0,
+                feedback_delta: 0,
             },
         ) {
             Ok(packet) => {

@@ -2,6 +2,8 @@
 
 The [development baseline](results/development/README.md) measures Live and Recording at the locked rates and lengths. The [motion experiments](results/motion/README.md) include verified ZeroLatency quality and paired timing sweeps.
 
+Use `python3 tools/compare_builds.py CONTROL CANDIDATE` to compare two release binaries that should produce identical streams. Build each with the `rayon` feature. The driver checks the six locked regression inputs, applies one fixed configuration per mode and rejects any candidate or control hash that differs from the decoded quality archive. By default it runs three alternating pairs at each screening point. Add `--all-points` for all four rates or `--mode live` for one track. See the [R7 results](results/r7/README.md) and use [the external comparisons](results/tracks_protocol.md) for acceptance.
+
 [Select, prepare and verify benchmark inputs](datasets/README.md) · [中文](datasets/README.zh.md).
 Edit [wmedia-bench.csv](datasets/wmedia-bench.csv) and generate [wmedia-bench.lock.csv](datasets/wmedia-bench.lock.csv) with `tools/corpus.py process`. The validation and test splits remain unscored.
 
@@ -17,7 +19,35 @@ The [scroll search review](results/scroll_review.md) covers long vertical motion
 
 The [Live cadence and startup review](results/cadence_review.md) measures the cost of near-repeats and the effect of reserving credit for motion in the first GOP.
 
-For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records the accepted slice QP after any VBV retries, before macroblock AQ deltas. Use `pts` to join packets to display-order source statistics.
+The [Live motion comparison](results/r8/README.md) tests the unrounded predictor and P_Skip comparison at coarse macroblock QPs on the six regressions and three native development inputs. The same candidate passed all three quality checks on 9 of 21 native development clips, up from 7 in the historical baseline. Throughput for this candidate remains open.
+
+The [R9 buffered comparison](results/r9/README.md) measures quarter-sample refinement, disposable B-picture deblocking and Live contrast AQ together. It also isolates the NEON 8×8 inverse transform on identical streams. The report includes independent repeats of marginal speed results.
+
+The [R10 slice balancing comparison](results/r10/README.md) estimates work from IDR texture and adjusts slice heights. It records the quality changes, paired throughput and tail latency against uniform slices, and independent comparisons with x264 veryfast and OpenH264.
+
+The [R11 chroma filter comparison](results/r11/README.md) checks 88 bitstreams, repeats paired measurements at eight points and compares six points with external encoders. It also breaks down the camera quality gap by plane and picture type.
+
+The [R12 temporal direct comparison](results/r12/README.md) measures Live and Recording quality, the Live speed ladder and independent repeats. The paired tests isolate the cost of reusing B predictions across partition shapes.
+
+The [R13 throughput comparison](results/r13/README.md) verifies 88 streams and repeats 30 speed decisions. It includes paired encoder builds and independent comparisons with OpenH264, x264 veryfast and x264 medium.
+
+The [R14 ZeroLatency comparison](results/r14/README.md) measures QP-dependent motion search and full-edge luma deblocking. It includes paired implementation trials, a decoded quality sweep and independent speed repeats.
+
+The [R15 comparison](results/r15/README.md) verifies 88 unchanged streams after packing chroma and reusing motion scores. It covers all three fixed speed ladders on Apple M1, a second full ZeroLatency sweep, selected development inputs and additional measurements near the speed threshold.
+
+The [R16 Live comparison](results/r16/README.md) measures scene cuts, shorter prediction intervals and buffer recovery on the fixed ladder and the locked development set. It includes individual rate and quality changes on Zero AD.
+
+The [R17 Live comparison](results/r17/README.md) checks the stationary-band threshold on 109 streams. It repeats 17 speed points, compares the two builds on Zero AD and measures the affected Ohka Art point at its native frame rate.
+
+The [R18 directional prediction comparison](results/r18/README.md) measures full 8×8 Hadamard scoring in Live and Recording. It includes a breakdown of Recording quality by picture type and color plane.
+
+The [R19 reference search comparison](results/r19/README.md) evaluates the older P reference on Recording and selected Live clips.
+
+The [R20 direct prediction experiment](results/r20/README.md) compares spatial and temporal prediction on matching B slices and tests their selection in Recording.
+
+The [R21 Live experiment](results/r21/README.md) compares additional search on every coarse P picture with restricting it to future anchors of B groups. It includes both timing sweeps and the rejected configuration.
+
+For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It records the accepted slice QP after any VBV retries, before macroblock AQ deltas. Use `pts` to join packets to display-order source statistics.
 
 `--track` rejects unknown `WMEDIA_BENCH_*` variables. Run archived commands with the revision named in the report.
 
@@ -28,10 +58,14 @@ For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records
 | `WMEDIA_BENCH_MOTION_FLOOR` | Exclusive lower bound on mean preview change on both sides of a B picture in Recording and moving Live GOPs, default 1 |
 | `WMEDIA_BENCH_REPEAT_FEEDBACK` | `min_change,repeat_qp,recovery_frames` for Live ABR with RDO. Try `6,6,60`. Unset disables it |
 | `WMEDIA_BENCH_LIVE_STARTUP` | `min_change,max_qp_delta[,detail_percent]` for initial Live ABR allocation with RDO. Try `12,16,200`. Unset disables it |
+| `WMEDIA_BENCH_LIVE_TRANSITIONS` | `1` enables settled scene cuts, shorter prediction intervals and motion-dependent QP changes with Live RDO. Unset disables it |
+| `WMEDIA_BENCH_LIVE_STILL_MISSES` | Allowed changed samples per 256-sample band after four near-static steps at low buffer credit. Requires reordered Live RDO. Try `40`. Unset preserves the usual threshold |
+| `WMEDIA_BENCH_INTRA_SATD` | Set to `1` with `-angles` to score Intra4×4 and Intra8×8 directions with Hadamard costs. |
 | `WMEDIA_BENCH_INTRA_PROBE` | `bits[,change_percent[,cadence_min_change]]` for the P-picture intra probe. Requires RDO. Use `12` for adaptive activation or `12,0` for unconditional probing. Live can use `12,250,6` to also detect recurring motion followed by near-repeats. Unset disables it |
 | `WMEDIA_BENCH_SCROLL` | High profile screen captures. Long vertical search distance in pixels, 49–256. Unset disables the search |
 | `WMEDIA_BENCH_VBV_SKIP` | Live only. Credit threshold in percent, initial QP and peak RMSE, e.g. `25,46,96`. Append `,retry` to wait for a P picture to exceed the budget at QP 51. Unset disables the relaxation |
 | `WMEDIA_BENCH_P_VECTOR_RATE` | Recent-reference P vector price in sixteenths of the SATD bit price, 0–16, default 16 |
+| `WMEDIA_BENCH_OLDER_SEARCH` | `threshold,bits` selects two P references for buffered RDO. Try `64,1` for the SATD price multiplier and the older reference overhead. |
 | `WMEDIA_BENCH_INTER8_RATE` | P-picture 8×8 luma trellis weight in sixteenths of the RDO price, zero disables, requires RDO |
 | `WMEDIA_BENCH_CAVLC_I16` | ZeroLatency with mode decision. Try `2` to select Intra16x16 on smooth blocks. Unset keeps Intra4x4 |
 | `WMEDIA_BENCH_INTER_PRICES` | Baseline/Main early skip QP discount, vector bit price cap and 4×4 residual price in sixteenths. Defaults to `0,12,16` |
@@ -41,9 +75,18 @@ For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records
 | `WMEDIA_BENCH_PARTITION_PROBE` | Local 8×8 motion search thresholds, e.g. `16,6,2`. Probe above 16 estimated bits or above 6 bits and twice the cheapest quadrant SATD. Unset probes all detailed quadrants |
 | `WMEDIA_BENCH_MOVING_SKIP` | ZeroLatency nonzero P_Skip checks. Use `80,6,145,64` for the default luma MSE scale, 4×4 peak, energy and chroma MSE scale. See `MovingSkip` for units. Off when unset |
 | `WMEDIA_BENCH_QUIET` | ZeroLatency quiet-band search. Require this many exact matches out of 256 luma probes in addition to the motion check. Try `96`, range 1–256, off when unset |
-| `WMEDIA_BENCH_SKIP_RDO` | Additional P_Skip comparison after motion search. Try `8,256` for half the standard bit price and a per-plane MSE screen of one squared SATD bit price. Requires RDO. Off when unset |
+| `WMEDIA_BENCH_SKIP_RDO` | Additional P_Skip comparison after motion search. Try `8,256` for half the standard bit price and a per-plane MSE screen of one squared SATD bit price. An optional third field sets the minimum macroblock QP (0–51, default 0). Requires RDO. Off when unset |
+| `WMEDIA_BENCH_ZERO_MVD_QP` | Minimum macroblock QP (0–51) to include the original whole-block predictor in High P mode decision when the inferred P_Skip vector is zero. Off when unset |
 | `WMEDIA_BENCH_STRUCTURAL_RDO` | Contrast normalization of reconstructed luma AC error, 0 (default) to 16 (full weight). Requires RDO |
 | `WMEDIA_BENCH_TEMPORAL_SEED` | Set to `1` to trace P search seeds through the queued motion fields. Requires temporal AQ |
+| `WMEDIA_BENCH_BALANCE_SLICES` | Set to `1` to choose row boundaries by sampled IDR texture. Keeps the configured number of slices. Off when unset |
+| `WMEDIA_BENCH_CONTRAST_AQ` | Set to `1` for larger spatial QP offsets on slices with sustained contrast. Requires variance AQ |
+| `WMEDIA_BENCH_SATD_REFINEMENT` | Test axial quarter samples when whole-block SATD exceeds this multiple of the bit price. Zero tests every nonzero cost after early exits. Requires High profile, subpixel search and mode decision |
+| `WMEDIA_BENCH_B_DEBLOCK` | Set to `1` to filter disposable B pictures inside each slice. Requires B pictures |
+| `WMEDIA_BENCH_B_TEMPORAL` | Minimum slice QP for temporal direct prediction at a disposable midpoint, 0–51. Requires B pictures and RDO. Unset keeps spatial direct prediction |
+| `WMEDIA_BENCH_B_TEMPORAL_COVERAGE` | Minimum percentage of local non-skipped projections in the future band, 1–100. Requires `WMEDIA_BENCH_B_TEMPORAL`. |
+| `WMEDIA_BENCH_B_SPATIAL_PROBE` | Maximum spatial direct SAD as a percentage of selected motion cost, 1–100. Requires B pictures and RDO. |
+| `WMEDIA_BENCH_B_PAIR_QP` | Maximum controller QP for conventional and moving Live pairs, e.g. `32,44`. Defaults to `32,40`. Requires Live with B pictures |
 | `WMEDIA_BENCH_B_PARTITION` | Estimated price per additional B partition, requires B pictures |
 | `WMEDIA_BENCH_B_PAN` | Maximum percentage of blocks moving over eight pixels on either axis per step. Add a distance in pixels to check composed anchor paths instead, e.g. `6,24`. Requires temporal AQ and B pictures. Unset disables this limit |
 | `WMEDIA_BENCH_P_SUB` | Estimated price per P subdivision below 8×8, requires RDO |

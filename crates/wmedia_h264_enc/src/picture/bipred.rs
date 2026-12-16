@@ -1,4 +1,4 @@
-//! Partitioned forward, backward, bidirectional and spatial direct prediction, one active reference per list.
+//! Partitioned forward, backward, bidirectional and direct prediction, one active reference per list.
 use super::{
     BitWriter, Coding, Error, LumaTrial, Meta, Picture, Plan, Plane, Quant, Trial, cabac, decision,
     motion::{Mv, Prediction, Shape},
@@ -103,9 +103,15 @@ impl Scratch {
     // anchor is being encoded. Only use data independent of the new P QP,
     // reconstruction, packet budget and reference rotation.
     #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-    pub(crate) fn prepare(&mut self, past: &Picture, plane: Plane<'_>, aq: bool) {
-        if aq {
-            super::aq::spatial(&mut self.spatial, plane, past.y.width, past.y.height);
+    pub(crate) fn prepare(&mut self, past: &Picture, plane: Plane<'_>, job: &Job<'_>) {
+        if job.tools.variance_aq {
+            super::aq::spatial(
+                &mut self.spatial,
+                plane,
+                past.y.width,
+                past.y.height,
+                job.contrast_aq,
+            );
         }
         self.hints.clear();
         for x in (0..past.y.width).step_by(super::motion::STRIP) {
@@ -121,6 +127,166 @@ impl Scratch {
 
     pub(crate) fn spatial(&self) -> &[i8] {
         &self.spatial
+    }
+}
+
+// Flat, single-B groups have equal distances to both anchors. H.264
+// temporal direct scales the collocated vector by 128/256, rounding
+// half steps toward positive infinity. Both lists have one active entry.
+fn midpoint(seed: Mv) -> [Mv; 2] {
+    let past = Mv((seed.0 + 1) >> 1, (seed.1 + 1) >> 1);
+    [past, past.minus(seed)]
+}
+
+// A split can use either list even if the whole block chose the other.
+// Keep the predictions from motion search to avoid interpolating again.
+struct Pair {
+    mv: [Mv; 2],
+    pixels: [super::Luma16; 3],
+}
+
+impl Pair {
+    fn new(mv: [Mv; 2], [a, b]: [super::Luma16; 2]) -> Self {
+        let mut avg = a;
+        blend(&mut avg, &b);
+        Self {
+            mv,
+            pixels: [a, b, avg],
+        }
+    }
+}
+
+// Reuse list pixels from explicit search where possible. A projected
+// predictor can leave the available reference at picture or band edges.
+impl Pair {
+    fn spatial_prediction(
+        &self,
+        refs: [&Picture; 2],
+        [x, y]: [usize; 2],
+        direct: Motion,
+    ) -> Option<super::Luma16> {
+        let mut prediction = None;
+        for (l, r) in refs.into_iter().enumerate() {
+            let Some(v) = direct[l] else { continue };
+            let mut buf = [[0; 16]; 16];
+            let pixels = if v == self.mv[l] {
+                &self.pixels[l]
+            } else {
+                let rx = x as i32 * 4 + v.0;
+                let ry = (y + r.y.origin) as i32 * 4 + v.1;
+                if rx < 0 || ry < 0 || !r.valid_phase(ry) {
+                    return None;
+                }
+                r.y.dsp
+                    .luma_16x16(r.y.coded(), [rx as usize, ry as usize], &mut buf)?;
+                &buf
+            };
+            if let Some(first) = &mut prediction {
+                blend(first, pixels);
+            } else {
+                prediction = Some(*pixels);
+            }
+        }
+        prediction
+    }
+}
+
+// A short-term colocated vector for reference zero can force spatial
+// direct to zero. Only use a whole prediction if every quadrant agrees.
+fn spatial_motion(
+    predictor: [Mv; 2],
+    active: [bool; 2],
+    field: Option<[Mv; 4]>,
+    older: bool,
+    coarse: bool,
+    probe: bool,
+) -> Option<Motion> {
+    let zero = Mv::default();
+    let mut vectors = predictor;
+    if predictor != [zero; 2] {
+        if !coarse {
+            return None;
+        }
+        // Reference index one never triggers the zero-vector rule.
+        if let Some(mv) = field
+            && !(probe && older)
+        {
+            let near_zero = mv.map(|v| v.0.abs() <= 1 && v.1.abs() <= 1);
+            if probe && near_zero == [true; 4] {
+                vectors = [zero; 2];
+            } else if near_zero.contains(&true) {
+                return None;
+            }
+        }
+    }
+    Some([0, 1].map(|l| (active[l] || active == [false; 2]).then_some(vectors[l])))
+}
+
+struct Midpoint {
+    pair: Pair,
+    cost: u32,
+}
+
+impl LumaTrial {
+    fn midpoint_prediction(
+        &self,
+        refs: [&Picture; 2],
+        [x, y]: [usize; 2],
+        idx: usize,
+    ) -> Option<Midpoint> {
+        let future = refs[1];
+        // An older reference has no matching entry in this slice. Only
+        // use a single pair when every 8×8 derives the same motion.
+        // An intra collocated block infers two zero vectors.
+        let field = future.motion[idx].unwrap_or_default();
+        if future.meta[idx].older || future.meta[idx].fine != 0 || field != [field[0]; 4] {
+            return None;
+        }
+        let mv = midpoint(field[0]);
+        let mut pixels = [[[0; 16]; 16]; 2];
+        for (l, r) in refs.into_iter().enumerate() {
+            let ry = (y + r.y.origin) as i32 * 4 + mv[l].1;
+            if !r.valid_phase(ry) {
+                return None;
+            }
+            let pos = [(x as i32 * 4 + mv[l].0) as usize, ry as usize];
+            r.y.dsp.luma_16x16(r.y.coded(), pos, &mut pixels[l])?;
+        }
+        let pair = Pair::new(mv, pixels);
+        Some(Midpoint {
+            cost: sad(&self.src, &pair.pixels[2]),
+            pair,
+        })
+    }
+}
+
+fn blend(a: &mut super::Luma16, b: &super::Luma16) {
+    for (v, &other) in a.as_flattened_mut().iter_mut().zip(b.as_flattened()) {
+        *v = (u16::from(*v) + u16::from(other)).div_ceil(2) as u8;
+    }
+}
+
+// Restrict temporal prediction to bands with enough unambiguous, local
+// projections. One macroblock of combined travel is 64 quarter samples.
+// Skips already have a cheap spatial predictor. Intra implies zero motion.
+impl Picture {
+    pub(crate) fn local_midpoints(&self, minimum: u8) -> bool {
+        let mut needed = (self.motion.len() * usize::from(minimum)).div_ceil(100);
+        for (i, (&field, meta)) in self.motion.iter().zip(&self.meta).enumerate() {
+            if needed == 0 || needed > self.motion.len() - i {
+                break;
+            }
+            let mv = field.unwrap_or_default();
+            if !meta.skip
+                && !meta.older
+                && meta.fine == 0
+                && mv == [mv[0]; 4]
+                && mv[0].0.unsigned_abs() + mv[0].1.unsigned_abs() <= 64
+            {
+                needed -= 1;
+            }
+        }
+        needed == 0
     }
 }
 
@@ -166,6 +332,13 @@ impl Picture {
                 *slot = pair[0];
             }
         }
+        let temporal = job.temporal_direct();
+        let probe = job.b_prediction.spatial_probe_percent.filter(|_| {
+            !temporal
+                && job.rdo.is_some()
+                && job.branch == crate::Branch::Flat
+                && job.role.is_none()
+        });
         let mut prior = job.qp;
         let mut changed = false;
         let mut quant = None;
@@ -211,49 +384,104 @@ impl Picture {
             let predictor = [0, 1].map(|l| Mv::median(candidates.map(|v| v[l])));
             let active = [0, 1].map(|l| candidates.iter().any(|v| v[l].is_some()));
             let colocated = future.motion[idx];
-            // With spatial direct prediction, a near-zero colocated vector
-            // can zero some 8x8 partitions. Use only unambiguous whole blocks.
-            let stable = job.branch != crate::Branch::Left
-                && future.fine(idx).is_none()
-                && colocated.is_none_or(|m| m.iter().all(|v| v.0.abs() > 1 || v.1.abs() > 1));
-            let direct = (stable || predictor == [Mv::default(); 2]).then(|| {
-                [0, 1].map(|i| (active[i] || !active.contains(&true)).then_some(predictor[i]))
-            });
+            let mut direct = if temporal {
+                None
+            } else {
+                spatial_motion(
+                    predictor,
+                    active,
+                    colocated,
+                    future.meta[idx].older,
+                    job.branch != crate::Branch::Left && future.fine(idx).is_none(),
+                    probe.is_some(),
+                )
+            };
             let rates = MotionCost {
                 predictor,
                 direct,
                 tuning: job.b_prediction,
-                price: price.min(12),
+                // Near the QP ceiling a B picture can spend its entire
+                // budget on explicit motion alone. Give inferred motion
+                // its full advantage where little residual can survive.
+                price: price.min(if temporal && qp >= 48 { 40 } else { 12 }),
                 distances,
             };
             trial.load(&self.y, planes[0], x, y);
-            let (mut selected, mut cost, mut pair) = trial.choose(
-                [past, future],
-                [x, y],
-                idx,
-                hints[x / super::motion::STRIP],
-                rates,
-            );
-            // A strip cannot describe a turning object. When the score
-            // exceeds the per-sample threshold, search list 0 and use the
-            // anchor displacement to infer a corresponding list 1 candidate.
-            if cost > u32::from(job.b_prediction.local_search) * 256 {
-                let mv = self
-                    .search(past, planes[0], [x, y], job.tools.subpixel, qp, None)
-                    .mv[0];
-                let other = colocated.map_or(predictor[1], |v| mv.minus(v[0]));
-                let saved = trial.pred;
-                let (candidate, revised, local_pair) =
-                    trial.choose([past, future], [x, y], idx, [mv, other], rates);
-                if revised < cost {
-                    selected = candidate;
-                    pair = local_pair;
-                    cost = revised;
-                } else {
-                    trial.pred = saved;
+            let inferred = if temporal {
+                trial.midpoint_prediction([past, future], [x, y], idx)
+            } else {
+                None
+            };
+            let (mut selected, mut cost, pair) = if inferred
+                .as_ref()
+                .is_some_and(|probe| probe.cost <= rates.price * u32::from(rates.tuning.early_exit))
+            {
+                let probe = inferred.unwrap();
+                trial.pred = probe.pair.pixels[2];
+                direct = Some(probe.pair.mv.map(Some));
+                (probe.pair.mv.map(Some), probe.cost, probe.pair)
+            } else {
+                let (mut selected, mut cost, mut pair) = trial.choose(
+                    [past, future],
+                    [x, y],
+                    idx,
+                    hints[x / super::motion::STRIP],
+                    rates,
+                );
+                // A strip cannot describe a turning object. When the score
+                // exceeds the per-sample threshold, search list 0 and use the
+                // anchor displacement to infer a corresponding list 1 candidate.
+                if cost > u32::from(job.b_prediction.local_search) * 256 {
+                    let mv = self
+                        .search(past, planes[0], [x, y], job.tools.subpixel, qp, None)
+                        .mv[0];
+                    let other = colocated.map_or(predictor[1], |v| mv.minus(v[0]));
+                    let saved = trial.pred;
+                    let (candidate, revised, local_pair) =
+                        trial.choose([past, future], [x, y], idx, [mv, other], rates);
+                    if revised < cost {
+                        selected = candidate;
+                        pair = local_pair;
+                        cost = revised;
+                    } else {
+                        trial.pred = saved;
+                    }
+                }
+                if let Some(probe) = inferred
+                    && probe.cost <= cost
+                {
+                    trial.pred = probe.pair.pixels[2];
+                    selected = probe.pair.mv.map(Some);
+                    cost = probe.cost;
+                    direct = Some(selected);
+                }
+                (selected, cost, pair)
+            };
+            // A jointly good average may lose both single-list searches.
+            // Keep their pixels available for the later split trial.
+            if let (Some(percent), Some(motion)) = (probe, direct)
+                && motion != selected
+                && cost > 0
+                && let Some(pixels) = pair.spatial_prediction([past, future], [x, y], motion)
+            {
+                let error = sad(&trial.src, &pixels);
+                if error * 100 <= cost * u32::from(percent) {
+                    selected = motion;
+                    cost = error;
+                    trial.pred = pixels;
                 }
             }
-            let delta = [0, 1].map(|i| selected[i].map(|v| v.minus(predictor[i])));
+            // Direct and skipped blocks contribute zero MVD to CABAC
+            // contexts, while motion prediction still needs both vectors.
+            let delta = [0, 1].map(|i| {
+                selected[i].map(|v| {
+                    if direct == Some(selected) {
+                        Mv::default()
+                    } else {
+                        v.minus(predictor[i])
+                    }
+                })
+            });
             let mut block = Block {
                 mv: [selected; 4],
                 delta: [delta; 4],
@@ -265,14 +493,12 @@ impl Picture {
                 && cost > rates.price * (u32::from(extra) + u32::from(rates.tuning.single))
             {
                 let search = SplitSearch {
-                    refs: [past, future],
-                    pos: [x, y],
                     edges,
                     rates,
                     extra,
                 };
                 let saved = trial.pred;
-                if let Some((split, winner)) = search.choose(&mut trial, pair, cost) {
+                if let Some((split, winner)) = search.choose(&mut trial, &pair, cost) {
                     if job.rdo.is_some() {
                         whole_pixels = Some(saved);
                     }
@@ -392,6 +618,9 @@ impl Picture {
                 prior = qp;
             }
             self.meta[idx].qp = prior;
+            if job.b_prediction.deblock && job.role.is_none() {
+                self.filter_b(idx, &left.mv, &top.mv, &block.mv);
+            }
         }
         #[cfg(feature = "residual-stats")]
         {
@@ -402,41 +631,23 @@ impl Picture {
     }
 }
 
-struct SplitSearch<'a> {
-    refs: [&'a Picture; 2],
-    pos: [usize; 2],
+struct SplitSearch {
     edges: Edges,
     rates: MotionCost,
     extra: u8,
 }
 
-impl SplitSearch<'_> {
+impl SplitSearch {
     // Reuse both list winners, even if the whole block chose one direction.
     // Measure the three directions once per quadrant and reuse for all shapes.
     fn choose(
         &self,
         trial: &mut LumaTrial,
-        pair: [Mv; 2],
+        choices: &Pair,
         mut best: u32,
     ) -> Option<(Shape, Block)> {
-        let [x, y] = self.pos;
-        let mut pixels = [[[0; 16]; 16]; 3];
-        for (l, r) in self.refs.iter().enumerate() {
-            let mv = pair[l];
-            let pos = [
-                (x as i32 * 4 + mv.0) as usize,
-                ((y + r.y.origin) as i32 * 4 + mv.1) as usize,
-            ];
-            r.y.dsp
-                .luma_16x16(r.y.coded(), pos, &mut pixels[l])
-                .expect("validated list winner");
-        }
-        let [a, b, bi] = &mut pixels;
-        for j in 0..16 {
-            for i in 0..16 {
-                bi[j][i] = (u16::from(a[j][i]) + u16::from(b[j][i])).div_ceil(2) as u8;
-            }
-        }
+        let pair = choices.mv;
+        let pixels = &choices.pixels;
         let errors = pixels.each_ref().map(|p| {
             std::array::from_fn::<_, 4, _>(|k| {
                 let x = k % 2 * 8;
@@ -542,7 +753,7 @@ impl LumaTrial {
         idx: usize,
         hint: [Mv; 2],
         rates: MotionCost,
-    ) -> (Motion, u32, [Mv; 2]) {
+    ) -> (Motion, u32, Pair) {
         let mut pred = [[[0u8; 16]; 16]; 2];
         let mut vectors = [Mv::default(); 2];
         let mut best = [u32::MAX; 2];
@@ -612,21 +823,18 @@ impl LumaTrial {
                 }
             }
         }
-        for (j, row) in self.pred.iter_mut().enumerate() {
-            for (k, v) in row.iter_mut().enumerate() {
-                *v = (u16::from(pred[0][j][k]) + u16::from(pred[1][j][k])).div_ceil(2) as u8;
-            }
-        }
+        let pair = Pair::new(vectors, pred);
+        self.pred = pair.pixels[2];
         let single = [[Some(vectors[0]), None], [None, Some(vectors[1])]];
         let uni_cost = [0, 1].map(|i| scores[i] + rates.direction(single[i]));
         let uni = usize::from(uni_cost[1] < uni_cost[0]);
         let both = vectors.map(Some);
         let bi = sad(&self.src, &self.pred) + rate[0] + rate[1] + rates.direction(both);
         if bi <= uni_cost[uni] {
-            (both, bi, vectors)
+            (both, bi, pair)
         } else {
-            self.pred = pred[uni];
-            (single[uni], uni_cost[uni], vectors)
+            self.pred = pair.pixels[uni];
+            (single[uni], uni_cost[uni], pair)
         }
     }
 }
@@ -647,15 +855,135 @@ mod tests {
     use wmedia_dsp::h264::DspFns;
 
     #[test]
-    fn split_prediction_preserves_each_quadrants_direction_and_pixels() {
+    fn temporal_coverage_counts_only_supported_whole_projections() {
         let size = Video {
-            width: 16.try_into().unwrap(),
+            width: 48.try_into().unwrap(),
+            height: 48.try_into().unwrap(),
+        };
+        let mut anchor = Picture::new(size, DspFns::scalar());
+        anchor.motion.fill(Some([Mv(4, 0); 4]));
+        assert!(anchor.local_midpoints(100));
+        anchor.meta[0].older = true;
+        anchor.meta[1].fine = 1;
+        anchor.motion[2].as_mut().unwrap()[1] = Mv(2, -1);
+        anchor.motion[3] = Some([Mv(48, -17); 4]);
+        anchor.motion[4] = Some([Mv(-48, 16); 4]);
+        // Five of nine qualify. Round the required count upwards.
+        assert!(anchor.local_midpoints(55));
+        assert!(!anchor.local_midpoints(56));
+        anchor.meta[5].skip = true;
+        assert!(!anchor.local_midpoints(55));
+        anchor.motion[6] = None;
+        assert!(anchor.local_midpoints(44));
+    }
+
+    #[test]
+    fn spatial_motion_preserves_list_availability_and_checks_all_quadrants() {
+        let predicted = [Mv(8, 0), Mv(-4, 2)];
+        let small = [Mv(-1, 1); 4];
+        let infer = |field, older, probe| {
+            spatial_motion(predicted, [true, false], Some(field), older, true, probe)
+        };
+        assert_eq!(infer(small, false, false), None);
+        assert_eq!(infer(small, false, true), Some([Some(Mv::default()), None]));
+        assert_eq!(infer(small, true, true), Some([Some(predicted[0]), None]));
+        let mut mixed = small;
+        mixed[2] = Mv(0, -2);
+        assert_eq!(infer(mixed, false, true), None);
+        assert_eq!(
+            spatial_motion(predicted, [true; 2], None, false, false, true),
+            None
+        );
+        assert_eq!(
+            spatial_motion(
+                [Mv::default(); 2],
+                [false; 2],
+                Some(mixed),
+                false,
+                true,
+                true
+            ),
+            Some([Some(Mv::default()); 2])
+        );
+    }
+
+    #[test]
+    fn spatial_probe_can_reuse_one_list_and_reject_an_invalid_reverse_vector() {
+        let size = Video {
+            width: 32.try_into().unwrap(),
             height: 16.try_into().unwrap(),
         };
         let mut past = Picture::new(size, DspFns::scalar());
         let mut future = Picture::new(size, DspFns::scalar());
-        past.y.pixels.fill(20);
-        future.y.pixels.fill(140);
+        past.y.pixels.fill(10);
+        future.y.pixels.fill(111);
+        let pair = Pair::new([Mv(0, 0); 2], [[[10; 16]; 16], [[111; 16]; 16]]);
+        let predict = |a, b| pair.spatial_prediction([&past, &future], [0, 0], [a, b]);
+        assert_eq!(
+            predict(Some(Mv(0, 0)), Some(Mv(4, 0))),
+            Some([[61; 16]; 16])
+        );
+        assert_eq!(predict(None, Some(Mv(0, 0))), Some([[111; 16]; 16]));
+        assert_eq!(predict(Some(Mv(0, 0)), Some(Mv(-1, 0))), None);
+        assert_eq!(predict(Some(Mv(68, 0)), None), None);
+    }
+
+    #[test]
+    fn midpoint_rounds_signed_odd_displacements_toward_positive_infinity() {
+        assert_eq!(midpoint(Mv(3, -3)), [Mv(2, -1), Mv(-1, 2)]);
+        assert_eq!(midpoint(Mv(-1, 1)), [Mv(0, 1), Mv(1, 0)]);
+        assert_eq!(midpoint(Mv(0, 0)), [Mv::default(); 2]);
+        for x in -256..=256 {
+            let seed = Mv(x, 15 - x);
+            let [past, future] = midpoint(seed);
+            assert_eq!(past.minus(future), seed);
+            assert_eq!(past, Mv((128 * x + 128) >> 8, (128 * (15 - x) + 128) >> 8));
+        }
+    }
+
+    #[test]
+    fn midpoint_uses_only_uniform_motion_between_available_anchors() {
+        let size = Video {
+            width: 48.try_into().unwrap(),
+            height: 48.try_into().unwrap(),
+        };
+        let mut past = Picture::new(size, DspFns::scalar());
+        let mut future = Picture::new(size, DspFns::scalar());
+        past.y.pixels.fill(10);
+        future.y.pixels.fill(111);
+        let trial = LumaTrial {
+            src: [[61; 16]; 16],
+            ..Default::default()
+        };
+        let probe = |r: &Picture| trial.midpoint_prediction([&past, r], [16, 16], 4);
+        // Intra blocks imply zero displacement even with unequal anchors.
+        let intra = probe(&future).unwrap();
+        assert_eq!(intra.pair.mv, [Mv::default(); 2]);
+        assert_eq!(intra.cost, 0);
+        future.motion[4] = Some([Mv(5, -3); 4]);
+        let inter = probe(&future).unwrap();
+        assert_eq!(inter.pair.mv, [Mv(3, -1), Mv(-2, 2)]);
+        assert_eq!(inter.pair.pixels[2], trial.src);
+        future.meta[4].older = true;
+        assert!(probe(&future).is_none());
+        future.meta[4].older = false;
+        future.meta[4].fine = 1;
+        assert!(probe(&future).is_none());
+        future.meta[4].fine = 0;
+        future.motion[4].as_mut().unwrap()[2] = Mv(6, -3);
+        assert!(probe(&future).is_none());
+        // At the left edge the reverse projection is outside the picture.
+        future.motion[0] = Some([Mv(8, 0); 4]);
+        assert!(
+            trial
+                .midpoint_prediction([&past, &future], [0, 0], 0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn split_prediction_preserves_each_quadrants_direction_and_pixels() {
+        let pair = Pair::new([Mv::default(); 2], [[[20; 16]; 16], [[140; 16]; 16]]);
         let zero = Mv::default();
         let edges = Edges {
             left: Block::default(),
@@ -664,8 +992,6 @@ mod tests {
             narrow_right: [None; 2],
         };
         let search = SplitSearch {
-            refs: [&past, &future],
-            pos: [0, 0],
             edges,
             extra: 8,
             rates: MotionCost {
@@ -687,7 +1013,7 @@ mod tests {
                     *v = values[j / 8 * 2 + i / 8];
                 }
             }
-            let (shape, b) = search.choose(&mut trial, [zero; 2], 10000).unwrap();
+            let (shape, b) = search.choose(&mut trial, &pair, 10000).unwrap();
             assert_eq!(shape, want);
             assert_eq!(trial.src, trial.pred);
             for (mv, value) in b.mv.into_iter().zip(values) {
@@ -699,7 +1025,7 @@ mod tests {
                     ]
                 );
             }
-            assert!(search.choose(&mut trial, [zero; 2], 0).is_none());
+            assert!(search.choose(&mut trial, &pair, 0).is_none());
         }
     }
 

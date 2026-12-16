@@ -12,6 +12,19 @@ impl Picture {
         qp: u8,
         min_mse: u32,
     ) -> Option<Mv> {
+        self.probe_skip(reference, planes, idx, qp, min_mse)
+            .map(|(mv, _)| mv)
+    }
+
+    // Return the same visible-sample SSE used by the skip RDO comparison.
+    pub(super) fn probe_skip(
+        &mut self,
+        reference: &Self,
+        planes: [Plane<'_>; 3],
+        idx: usize,
+        qp: u8,
+        min_mse: u32,
+    ) -> Option<(Mv, u32)> {
         let cols = self.y.stride / 16;
         let (x, y) = (idx % cols * 16, idx / cols * 16);
         // A zero left or upper neighbour forces a zero skip vector. Avoid
@@ -75,12 +88,9 @@ impl Picture {
         let luma = moving.map_or(budget, |p| allowance(p.luma));
         // A failed probe may write inside the current macroblock. The normal
         // path reconstructs it in full and only reads completed neighbours.
-        if !self
+        let mut sse = self
             .y
-            .probe::<16>(&reference.y, planes[0], [x, y], mv, luma)
-        {
-            return None;
-        }
+            .probe::<16>(&reference.y, planes[0], [x, y], mv, luma)?;
         if let Some(p) = moving
             && !self.y.check_tile_bias(planes[0], x, y, price, p)
         {
@@ -88,9 +98,13 @@ impl Picture {
         }
         let chroma = moving.map_or(budget, |p| allowance(p.chroma));
         for i in 0..2 {
-            if !self.uv[i].probe::<8>(&reference.uv[i], planes[i + 1], [x / 2, y / 2], mv, chroma) {
-                return None;
-            }
+            sse += self.uv[i].probe::<8>(
+                &reference.uv[i],
+                planes[i + 1],
+                [x / 2, y / 2],
+                mv,
+                chroma,
+            )?;
         }
         self.y.clear_counts(x, y, 16);
         for row in 0..4 {
@@ -100,7 +114,7 @@ impl Picture {
         for plane in &mut self.uv {
             plane.clear_counts(x / 2, y / 2, 8);
         }
-        Some(mv)
+        Some((mv, sse))
     }
 }
 
@@ -144,7 +158,7 @@ impl Component {
         [x, y]: [usize; 2],
         mv: Mv,
         budget: u32,
-    ) -> bool {
+    ) -> Option<u32> {
         let scale = if N == 16 { 4 } else { 8 };
         let mut error = 0;
         let limit = (N * N) as u32 * budget;
@@ -168,12 +182,12 @@ impl Component {
                             .map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2))
                             .sum::<u32>();
                         if error > budget * (w * h) as u32 {
-                            return false;
+                            return None;
                         }
                     }
                     self.pixels[(y + j) * self.stride + x..][..N].copy_from_slice(b);
                 }
-                return true;
+                return Some(error);
             }
             let mut sums = [0u32; N];
             for j in 0..N {
@@ -183,11 +197,12 @@ impl Component {
                     sums[i] += u32::from(a[i].abs_diff(b[i])).pow(2);
                 }
                 if j == 1 && sums.iter().sum::<u32>() > limit {
-                    return false;
+                    return None;
                 }
                 self.pixels[(y + j) * self.stride + x..][..N].copy_from_slice(b);
             }
-            return sums.iter().sum::<u32>() <= limit;
+            error = sums.iter().sum();
+            return (error <= limit).then_some(error);
         } else if N == 16 {
             let mut pred = [[0; 16]; 16];
             let pos = [
@@ -207,29 +222,30 @@ impl Component {
                     .map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2))
                     .sum::<u32>();
                 if error > limit {
-                    return false;
+                    return None;
                 }
                 let start = (y + j) * self.stride + x;
                 self.pixels[start..start + 16].copy_from_slice(line);
             }
         } else {
-            for j in (y..y + N).step_by(4) {
-                for i in (x..x + N).step_by(4) {
-                    let pred = reference.predict(i, j, mv, N == 8);
-                    let block = self.load(src, i, j);
-                    error += pred
-                        .iter()
-                        .zip(block)
-                        .map(|(&a, b)| a.abs_diff(b).pow(2))
-                        .sum::<u32>();
-                    if error > limit {
-                        return false;
-                    }
-                    self.store(i, j, pred, [0; 16]);
+            // A fractional skip vector requires an uncropped block.
+            let pred = reference.predict_chroma_mb(x, y, mv);
+            for (j, line) in pred.iter().enumerate() {
+                let start = (y + j) * src.stride + x;
+                let row = &src.data[start..start + 8];
+                error += row
+                    .iter()
+                    .zip(line)
+                    .map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2))
+                    .sum::<u32>();
+                if error > limit {
+                    return None;
                 }
+                let start = (y + j) * self.stride + x;
+                self.pixels[start..start + 8].copy_from_slice(line);
             }
         }
-        true
+        Some(error)
     }
 }
 

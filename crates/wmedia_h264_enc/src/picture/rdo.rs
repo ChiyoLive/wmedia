@@ -163,11 +163,16 @@ impl Picture {
     ) -> Option<SkipTrial> {
         let price = super::decision::lambda(qp);
         let mse = (price * price * u32::from(policy.mse) / 256).min(255 * 255);
-        self.early_skip(reference, planes, idx, qp, mse)?;
-        let cols = self.y.stride / 16;
-        let origin = [idx % cols * 16, idx / cols * 16];
+        let (_, sse) = self.probe_skip(reference, planes, idx, qp, mse)?;
+        let distortion = if self.structural_rdo == 0 {
+            // The skip probe already measured all three planes.
+            u64::from(sse) << 16
+        } else {
+            let cols = self.y.stride / 16;
+            self.rd_cost(planes, [idx % cols * 16, idx / cols * 16], qp, 0)
+        };
         Some(SkipTrial {
-            distortion: self.rd_cost(planes, origin, qp, 0),
+            distortion,
             bits,
             rate: u64::from(policy.rate),
         })
@@ -192,6 +197,53 @@ impl Picture {
         // precision at low QP and enough headroom for PCM-sized trials at 51.
         let lambda_q8 = price_q8(qp);
         (u64::from(sse) << 16) + lambda_q8 * bits_q8
+    }
+}
+
+#[test]
+fn skip_probe_matches_reconstructed_distortion_for_all_pixel_phases_and_crops() {
+    use super::motion::Mv;
+    let size = wmedia_core::Video {
+        width: 50.try_into().unwrap(),
+        height: 50.try_into().unwrap(),
+    };
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let mut picture = Picture::new(size, dsp);
+    let mut reference = Picture::new(size, dsp);
+    for component in std::iter::once(&mut reference.y).chain(&mut reference.uv) {
+        for (i, value) in component.pixels.iter_mut().enumerate() {
+            *value = (i * 71 + i / 11) as u8;
+        }
+    }
+    let planes = [
+        Plane {
+            data: &[120; 52 * 50],
+            stride: 52,
+        },
+        Plane {
+            data: &[100; 26 * 25],
+            stride: 26,
+        },
+        Plane {
+            data: &[140; 26 * 25],
+            stride: 26,
+        },
+    ];
+    let policy = crate::tuning::SkipRdo { rate: 8, mse: 4096 };
+    for idx in [5, 7, 13, 15] {
+        let origin = [idx % 4 * 16, idx / 4 * 16];
+        // Only zero motion can skip on the cropped right and bottom.
+        for phase in 0..if idx == 5 { 64 } else { 1 } {
+            let mv = Mv(phase % 8, phase / 8);
+            picture.motion.fill(Some([mv; 4]));
+            for strength in [0, 8] {
+                picture.structural_rdo = strength;
+                let trial = picture
+                    .skip_trial(&reference, planes, idx, 51, 128, policy)
+                    .unwrap();
+                assert_eq!(trial.distortion, picture.rd_cost(planes, origin, 51, 0));
+            }
+        }
     }
 }
 

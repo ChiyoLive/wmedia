@@ -78,6 +78,25 @@ class TrackTests(unittest.TestCase):
         ref = command(False, 1920, fps)
         self.assertEqual(str(ref[ref.index("--fps")+1]), "30000/1001")
 
+    def test_single_point_repeat_keeps_all_three_pairs(self):
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "small.yuv"
+            source.write_bytes(bytes(64 * 64 * 3 // 2 * 41))
+            cmd = ["tracks", "live", "confirm", str(source), "--format", "64x64@25",
+                   "--frames", "41", "--point"]
+            with (patch("sys.argv", cmd + ["8000000"]), redirect_stdout(StringIO()),
+                  patch.object(tracks, "measure", return_value=[1]) as measure):
+                tracks.main()
+            self.assertEqual([call.args[3:6] for call in measure.call_args_list],
+                             [(8000000, ours, i // 2) for i, ours in
+                              enumerate([False, True, True, False, False, True])])
+            for args in [cmd + ["42"], cmd + ["8000000", "--side", "candidate"],
+                         cmd + ["8000000", "--keep-going"], [*cmd[:2], "quality", *cmd[3:], "8000000"]]:
+                with (patch("sys.argv", args), redirect_stderr(StringIO()), redirect_stdout(StringIO()),
+                      patch.object(tracks, "measure") as measure, self.assertRaises(SystemExit)):
+                    tracks.main()
+                measure.assert_not_called()
+
     def test_format_parses_exact_native_rates(self):
         for rate in ("24", "25", "50", "24000/1001", "30000/1001", "60000/1001"):
             self.assertEqual(tracks.parse_format(f"1920x1080@{rate}"), (1920, 1080, Fraction(rate)))

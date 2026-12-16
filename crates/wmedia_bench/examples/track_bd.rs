@@ -8,7 +8,9 @@ type Curves = [[Vec<Point>; 3]; 2];
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut candidate_label = None;
     let mut clips = BTreeMap::<String, Curves>::new();
-    for path in env::args_os().skip(1) {
+    let mut args = env::args_os().skip(1).peekable();
+    let full_precision = args.next_if(|arg| arg == "--full-precision").is_some();
+    for path in args {
         for row in fs::read_to_string(path)?.lines().skip(1) {
             let fields: Vec<_> = row.split(',').collect();
             if fields.len() != 18 || fields[4] != "0" {
@@ -46,6 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         print!("{key}");
         for (a, b) in reference.iter().zip(candidate) {
             match bd_rate(a, &b) {
+                Some(value) if full_precision => print!(",{value}"),
                 Some(value) => print!(",{value:.3}"),
                 None => print!(",n/a"),
             }

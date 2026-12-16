@@ -1,14 +1,21 @@
 //! AArch64 motion kernels. Validate each load or the complete footprint,
 //! including the last row without stride padding.
-use super::{Block, DspFns, Plane8, Sampling, Window};
+use super::{Block, Chroma8, DspFns, Plane8, Sampling, Window};
 use std::arch::aarch64::*;
 
 pub(super) static TABLE: DspFns = DspFns {
     luma: predict,
     chroma,
+    chroma_mb: Some(chroma_mb),
+    chroma_levels,
     predict_mb,
     cost_mb,
+    satd8,
     levels,
+    forward8,
+    inverse8_add,
+    luma_edge,
+    chroma_edge,
     weak_luma,
     integer16,
     fractional_sad: sad,
@@ -83,12 +90,16 @@ unsafe fn diamond_rows(src: Plane8<'_>, r: Window<'_>, step: usize) -> [u16; 4] 
 }
 
 fn axial_costs(src: Plane8<'_>, r: Window<'_>) -> [u16; 13] {
-    // SAFETY: the table is selected only after checking for NEON.
+    assert!(src.width == 16 && src.height == 16);
+    assert!(r.col >= 3 && r.row >= 3);
+    assert!(r.plane.width - r.col >= 19 && r.plane.height - r.row >= 19);
+    // SAFETY: dispatch requires NEON and the checks above cover the
+    // entire source and the reference with its three-pixel halo.
     unsafe { axial_rows(src, r) }
 }
 
 #[target_feature(enable = "neon")]
-fn axial_rows(src: Plane8<'_>, r: Window<'_>) -> [u16; 13] {
+unsafe fn axial_rows(src: Plane8<'_>, r: Window<'_>) -> [u16; 13] {
     // Every second row contributes eight staggered samples. Each lane
     // accumulates at most 8*255, each final sum at most 64*255.
     let mut sums = [vdupq_n_u16(0); 13];
@@ -101,9 +112,12 @@ fn axial_rows(src: Plane8<'_>, r: Window<'_>) -> [u16; 13] {
                 vuzp2_u8(lo, hi)
             }
         };
-        let target = pick(read16(&src.data[y * src.stride..]));
+        // SAFETY: the axial batch requires a 16×16 source and a three
+        // pixel halo on every side of the reference. The sampled rows
+        // are 0..=14 and every shifted 16-byte load stays in the halo.
+        let target = pick(unsafe { vld1q_u8(src.data.as_ptr().add(y * src.stride)) });
         let pos = r.offset(0, y);
-        let load = |offset| pick(read16(&r.plane.data[offset..]));
+        let load = |offset| pick(unsafe { vld1q_u8(r.plane.data.as_ptr().add(offset)) });
         let centre = load(pos);
         sums[0] = vabal_u8(sums[0], target, centre);
         for (axis, step) in [1, r.plane.stride].into_iter().enumerate() {
@@ -124,6 +138,36 @@ fn axial_rows(src: Plane8<'_>, r: Window<'_>) -> [u16; 13] {
         }
     }
     sums.map(|v| vaddvq_u16(v))
+}
+
+fn chroma_mb(r: Window<'_>) -> Chroma8 {
+    // SAFETY: only selected after NEON detection. The caller validated
+    // the complete 9×9 footprint, including the last interpolation tap.
+    unsafe { bilinear_mb(r) }
+}
+
+#[target_feature(enable = "neon")]
+fn bilinear_mb(r: Window<'_>) -> Chroma8 {
+    let (x, y) = (r.dx, r.dy);
+    let left = vdup_n_u8(8 - x);
+    let right = vdup_n_u8(x);
+    let horizontal = |j| {
+        let line = &r.plane.data[r.offset(0, j)..][..9];
+        vmlal_u8(
+            vmull_u8(load::<8>(line), left),
+            load::<8>(&line[1..]),
+            right,
+        )
+    };
+    // Keep the unrounded horizontal result for the following row.
+    // The largest vertical sum is 64 * 255, which fits in u16.
+    let mut top = horizontal(0);
+    std::array::from_fn(|j| {
+        let bottom = horizontal(j + 1);
+        let sum = vmlaq_n_u16(vmulq_n_u16(top, u16::from(8 - y)), bottom, u16::from(y));
+        top = bottom;
+        vget_lane_u64::<0>(vreinterpret_u64_u8(vrshrn_n_u16::<6>(sum))).to_le_bytes()
+    })
 }
 
 fn chroma(r: Window<'_>) -> Block {
@@ -262,17 +306,18 @@ fn six(p: [uint8x8_t; 6]) -> int16x8_t {
 #[inline]
 #[target_feature(enable = "neon")]
 fn diagonal(p: [int16x8_t; 6]) -> uint8x8_t {
-    // Pairs still fit in i16. Widen before multiplying by 20.
+    // Each pair is in -5100..=21420.
     let a = vaddq_s16(p[0], p[5]);
     let b = vaddq_s16(p[1], p[4]);
     let c = vaddq_s16(p[2], p[3]);
-    let filter = |x, y, z| {
-        let partial = vmlsl_n_s16(vmovl_s16(x), y, 5);
-        vqrshrun_n_s32::<10>(vmlal_n_s16(partial, z, 20))
-    };
-    let lo = filter(vget_low_s16(a), vget_low_s16(b), vget_low_s16(c));
-    let hi = filter(vget_high_s16(a), vget_high_s16(b), vget_high_s16(c));
-    vqmovn_u16(vcombine_u16(lo, hi))
+    // Factor a - 5b + 20c as (a - b) + 4(c - b) + 16c.
+    // Arithmetic shifts floor the partial sums, so these four low bits
+    // would also be discarded by the final rounded shift by ten.
+    let d = vsubq_s16(vshrq_n_s16::<2>(vsubq_s16(a, b)), b);
+    // d is in -28050..=11730. Halving add avoids overflow of d + c.
+    // Adding c to floor((d + c)/4) gives -13388..=29707.
+    let partial = vshrq_n_s16::<1>(vhaddq_s16(d, c));
+    vqrshrun_n_s16::<6>(vaddq_s16(partial, c))
 }
 
 #[inline]
@@ -352,7 +397,7 @@ fn mixed_rows(
     let stride = r.plane.stride;
     let column = usize::from(r.dx == 3);
     let line = usize::from(r.dy == 3);
-    let taps = |start, step| std::array::from_fn(|i| read16(&r.plane.data[start + i * step..]));
+    let taps = |start, step| taps16(&r.plane.data[start..], step);
     let vertical = |y| half16(taps(r.offset(column, y) - 2 * stride, stride));
     if r.dx != 2 && r.dy != 2 {
         // Odd/odd positions average two axial half samples.
@@ -435,20 +480,52 @@ fn cost_mb(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
     unsafe { satd_mb(a, b) }
 }
 
+#[inline]
+#[target_feature(enable = "neon")]
+fn butterfly([a, b, c, d]: [int16x8_t; 4]) -> [int16x8_t; 4] {
+    let s = vaddq_s16(a, b);
+    let t = vaddq_s16(c, d);
+    let u = vsubq_s16(a, b);
+    let v = vsubq_s16(c, d);
+    [
+        vaddq_s16(s, t),
+        vaddq_s16(u, v),
+        vsubq_s16(s, t),
+        vsubq_s16(u, v),
+    ]
+}
+
+fn satd8(a: &super::Pixels8, b: &super::Pixels8) -> u32 {
+    // SAFETY: the NEON table is selected only after feature detection.
+    unsafe { hadamard8(a, b) }
+}
+
+#[target_feature(enable = "neon")]
+fn hadamard8(a: &super::Pixels8, b: &super::Pixels8) -> u32 {
+    let pass = |[a, b, c, d, e, f, g, h]: [int16x8_t; 8]| {
+        let lo = butterfly([a, b, c, d]);
+        let hi = butterfly([e, f, g, h]);
+        std::array::from_fn(|i| {
+            if i < 4 {
+                vaddq_s16(lo[i], hi[i])
+            } else {
+                vsubq_s16(lo[i - 4], hi[i - 4])
+            }
+        })
+    };
+    let rows = std::array::from_fn(|i| {
+        vreinterpretq_s16_u16(vsubl_u8(load::<8>(&a[i]), load::<8>(&b[i])))
+    });
+    // Each coefficient fits i16 (64 * 255). Widen before accumulating.
+    let mut total = vdupq_n_u32(0);
+    for row in pass(transpose8(pass(rows))) {
+        total = vpadalq_u16(total, vreinterpretq_u16_s16(vabsq_s16(row)));
+    }
+    (vaddvq_u32(total) + 2) / 4
+}
+
 #[target_feature(enable = "neon")]
 fn satd_mb(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
-    let butterfly = |[a, b, c, d]: [int16x8_t; 4]| {
-        let s = vaddq_s16(a, b);
-        let t = vaddq_s16(c, d);
-        let u = vsubq_s16(a, b);
-        let v = vsubq_s16(c, d);
-        [
-            vaddq_s16(s, t),
-            vaddq_s16(u, v),
-            vsubq_s16(s, t),
-            vsubq_s16(u, v),
-        ]
-    };
     std::array::from_fn(|q| {
         let x = q % 2 * 8;
         let mut total = vdupq_n_u16(0);
@@ -486,16 +563,180 @@ fn transpose([a, b, c, d]: [int16x8_t; 4]) -> [int16x8_t; 4] {
     ]
 }
 
+fn forward8(a: &super::Luma16, b: &super::Luma16, q: usize) -> [i32; 64] {
+    // SAFETY: dispatch requires NEON. The public entry point checks q.
+    unsafe { forward_quadrant(a, b, q) }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn transpose8([a, b, c, d, e, f, g, h]: [int16x8_t; 8]) -> [int16x8_t; 8] {
+    let top = transpose([a, b, c, d]);
+    let bottom = transpose([e, f, g, h]);
+    std::array::from_fn(|i| {
+        let a = vreinterpretq_s64_s16(top[i % 4]);
+        let b = vreinterpretq_s64_s16(bottom[i % 4]);
+        vreinterpretq_s16_s64(if i < 4 {
+            vzip1q_s64(a, b)
+        } else {
+            vzip2q_s64(a, b)
+        })
+    })
+}
+
+#[target_feature(enable = "neon")]
+fn forward_quadrant(a: &super::Luma16, b: &super::Luma16, q: usize) -> [i32; 64] {
+    let (x, y) = (q % 2 * 8, q / 2 * 8);
+    let rows = std::array::from_fn(|i| {
+        vreinterpretq_s16_u16(vsubl_u8(
+            load::<8>(&a[y + i][x..]),
+            load::<8>(&b[y + i][x..]),
+        ))
+    });
+    // One pass on inputs bounded by B has magnitude at most 9B.
+    // Both passes fit i16 because 81 * 255 < 32768.
+    let pass = |[a, b, c, d, e, f, g, h]: [int16x8_t; 8]| {
+        let add = vaddq_s16;
+        let sub = vsubq_s16;
+        let half = vshrq_n_s16::<1>;
+        let quarter = vshrq_n_s16::<2>;
+        let (s, t, u, v) = (add(a, h), add(b, g), add(c, f), add(d, e));
+        let (p, q, r, l) = (add(s, v), add(t, u), sub(s, v), sub(t, u));
+        let (a, b, c, d) = (sub(a, h), sub(b, g), sub(c, f), sub(d, e));
+        let m = add(add(b, c), add(a, half(a)));
+        let n = sub(sub(a, d), add(c, half(c)));
+        let o = sub(add(a, d), add(b, half(b)));
+        let k = add(sub(b, c), add(d, half(d)));
+        [
+            add(p, q),
+            add(m, quarter(k)),
+            add(r, half(l)),
+            add(n, quarter(o)),
+            sub(p, q),
+            sub(o, quarter(n)),
+            sub(half(r), l),
+            sub(quarter(m), k),
+        ]
+    };
+    let coeff = pass(transpose8(pass(transpose8(rows))));
+    let mut out = [0; 64];
+    for (row, v) in out.as_chunks_mut::<8>().0.iter_mut().zip(coeff) {
+        // SAFETY: each half of this eight-element row has four i32 lanes.
+        unsafe {
+            vst1q_s32(row.as_mut_ptr(), vmovl_s16(vget_low_s16(v)));
+            vst1q_s32(row[4..].as_mut_ptr(), vmovl_s16(vget_high_s16(v)));
+        }
+    }
+    out
+}
+
+fn inverse8_add(pred: &mut super::Luma16, q: usize, scaled: &[i32; 64]) {
+    // SAFETY: the dispatch table requires NEON and the caller checks q.
+    unsafe { inverse_quadrant(pred, q, scaled) }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn transpose4([a, b, c, d]: [int32x4_t; 4]) -> [int32x4_t; 4] {
+    let lo = vreinterpretq_s64_s32(vtrn1q_s32(a, b));
+    let hi = vreinterpretq_s64_s32(vtrn2q_s32(a, b));
+    let lo2 = vreinterpretq_s64_s32(vtrn1q_s32(c, d));
+    let hi2 = vreinterpretq_s64_s32(vtrn2q_s32(c, d));
+    [
+        vreinterpretq_s32_s64(vzip1q_s64(lo, lo2)),
+        vreinterpretq_s32_s64(vzip1q_s64(hi, hi2)),
+        vreinterpretq_s32_s64(vzip2q_s64(lo, lo2)),
+        vreinterpretq_s32_s64(vzip2q_s64(hi, hi2)),
+    ]
+}
+
+#[target_feature(enable = "neon")]
+fn inverse_quadrant(pred: &mut super::Luma16, q: usize, scaled: &[i32; 64]) {
+    // Keep dequantized values in signed 32-bit lanes through both passes.
+    // The horizontal shifts must round before the vertical pass.
+    let pass = |[a, b, c, d, e, f, g, h]: [int32x4_t; 8]| {
+        let add = vaddq_s32;
+        let sub = vsubq_s32;
+        let half = vshrq_n_s32::<1>;
+        let quarter = vshrq_n_s32::<2>;
+        let (s, t, u, v) = (add(a, e), sub(a, e), sub(half(c), g), add(c, half(g)));
+        let (p, q, r, l) = (add(s, v), add(t, u), sub(t, u), sub(s, v));
+        let m = sub(sub(f, d), add(h, half(h)));
+        let n = sub(add(b, h), add(d, half(d)));
+        let o = add(sub(h, b), add(f, half(f)));
+        let k = add(add(d, f), add(b, half(b)));
+        let (i, j, x, y) = (
+            add(m, quarter(k)),
+            add(n, quarter(o)),
+            sub(quarter(n), o),
+            sub(k, quarter(m)),
+        );
+        [
+            add(p, y),
+            add(q, x),
+            add(r, j),
+            add(l, i),
+            sub(l, i),
+            sub(r, j),
+            sub(q, x),
+            sub(p, y),
+        ]
+    };
+    let mut halves = [[vdupq_n_s32(0); 8]; 2];
+    for top in [0, 4] {
+        let columns = |x: usize| {
+            transpose4(std::array::from_fn(|i| {
+                // SAFETY: four lanes at column 0 or 4 of a complete 8-wide row.
+                unsafe { vld1q_s32(scaled[(top + i) * 8 + x..].as_ptr()) }
+            }))
+        };
+        let [a, b, c, d] = columns(0);
+        let [e, f, g, h] = columns(4);
+        let [a, b, c, d, e, f, g, h] = pass([a, b, c, d, e, f, g, h]);
+        halves[0][top..top + 4].copy_from_slice(&transpose4([a, b, c, d]));
+        halves[1][top..top + 4].copy_from_slice(&transpose4([e, f, g, h]));
+    }
+    let [left, right] = halves.map(pass);
+    let (x, y) = (q % 2 * 8, q / 2 * 8);
+    for i in 0..8 {
+        let row = &mut pred[y + i][x..x + 8];
+        let pixels = vreinterpretq_s16_u16(vmovl_u8(load::<8>(row)));
+        let residual = vcombine_s16(vqrshrn_n_s32::<6>(left[i]), vqrshrn_n_s32::<6>(right[i]));
+        let recon = vqmovun_s16(vqaddq_s16(pixels, residual));
+        // SAFETY: row is exactly eight bytes wide.
+        unsafe { vst1_u8(row.as_mut_ptr(), recon) }
+    }
+}
+
 fn levels(a: &super::Luma16, b: &super::Luma16, q: super::Quant4, out: &mut [Block; 16]) -> u16 {
     if !std::arch::is_aarch64_feature_detected!("neon") {
         return super::levels(a, b, q, out);
     }
     // SAFETY: checked NEON. Source, predictor and output are fixed-size arrays.
-    unsafe { quant_mb(a, b, q, out) }
+    unsafe { quant_mb(a, b, q, out, None) }
+}
+
+fn chroma_levels(
+    a: &Chroma8,
+    b: &Chroma8,
+    q: super::Quant4,
+    out: &mut [Block; 4],
+) -> ([i32; 4], u8) {
+    let mut dc = [0; 4];
+    // SAFETY: the table is selected only after NEON detection. Two
+    // pairs cover the four 4×4 tiles of the supplied 8×8 arrays.
+    let mask = unsafe { quant_mb(a, b, q, out, Some(&mut dc)) };
+    (dc, mask as u8)
 }
 
 #[target_feature(enable = "neon")]
-fn quant_mb(a: &super::Luma16, b: &super::Luma16, q: super::Quant4, out: &mut [Block; 16]) -> u16 {
+fn quant_mb<const N: usize, const BLOCKS: usize>(
+    a: &[[u8; N]; N],
+    b: &[[u8; N]; N],
+    q: super::Quant4,
+    out: &mut [Block; BLOCKS],
+    mut dc: Option<&mut [i32; 4]>,
+) -> u16 {
     let [u, v, w] = q.mul;
     let factors = [(u, v), (v, w)]
         .map(|(a, b)| vreinterpret_s16_s32(vdup_n_s32(i32::from(a) | (i32::from(b) << 16))));
@@ -514,7 +755,7 @@ fn quant_mb(a: &super::Luma16, b: &super::Luma16, q: super::Quant4, out: &mut [B
         ]
     };
     let mut mask = 0;
-    for i in (0..16).step_by(2) {
+    for i in (0..BLOCKS).step_by(2) {
         let x = i / 4 % 2 * 8;
         let y = i / 8 * 8 + i / 2 % 2 * 4;
         // Separable integer forward transform. Two adjacent 4×4 blocks
@@ -525,7 +766,12 @@ fn quant_mb(a: &super::Luma16, b: &super::Luma16, q: super::Quant4, out: &mut [B
                 load::<8>(&b[y + k][x..]),
             ))
         }));
-        let coeff = transpose(transform(transpose(rows)));
+        let mut coeff = transpose(transform(transpose(rows)));
+        if let Some(dc) = dc.as_deref_mut() {
+            dc[i] = i32::from(vgetq_lane_s16::<0>(coeff[0]));
+            dc[i + 1] = i32::from(vgetq_lane_s16::<4>(coeff[0]));
+            coeff[0] = vsetq_lane_s16::<4>(0, vsetq_lane_s16::<0>(0, coeff[0]));
+        }
         let mut any = vdupq_n_s16(0);
         let levels = std::array::from_fn::<_, 4, _>(|j| {
             let c = coeff[j];
@@ -616,6 +862,17 @@ fn read16(data: &[u8]) -> uint8x16_t {
 
 #[inline]
 #[target_feature(enable = "neon")]
+fn taps16(data: &[u8], step: usize) -> [uint8x16_t; 6] {
+    // Check the complete footprint once for either axis. The final
+    // 16-byte vector may end on the very last visible sample.
+    let end = step.checked_mul(5).and_then(|n| n.checked_add(16)).unwrap();
+    let ptr = data[..end].as_ptr();
+    // SAFETY: i <= 5 and the slice above covers 5 * step + 16 bytes.
+    std::array::from_fn(|i| unsafe { vld1q_u8(ptr.add(i * step)) })
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
 fn half16(taps: [uint8x16_t; 6]) -> uint8x16_t {
     let a = six(taps.map(|t| vget_low_u8(t)));
     let b = six(taps.map(|t| vget_high_u8(t)));
@@ -645,7 +902,7 @@ fn axial_row(r: Window<'_>, y: usize, phase: u8, step: usize) -> uint8x16_t {
         return read16(&r.plane.data[pos..]);
     }
     let start = pos - 2 * step;
-    let taps = std::array::from_fn(|i| read16(&r.plane.data[start + i * step..]));
+    let taps = taps16(&r.plane.data[start..], step);
     let half = half16(taps);
     if phase == 2 {
         half
@@ -679,6 +936,111 @@ fn axial<const H: bool, const V: bool>(
         }
     }
     sum
+}
+
+fn luma_edge(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 4]) {
+    // SAFETY: dispatch requires NEON. The caller validated all sixteen lines.
+    unsafe { luma_lines(pixels, stride, vertical, qp, bs) }
+}
+
+#[target_feature(enable = "neon")]
+fn luma_lines(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 4]) {
+    let index = usize::from(qp - 16);
+    let threshold = |i: usize| super::super::LIMITS[i][index] as i16;
+    let alpha = vdupq_n_s16(threshold(0));
+    let beta = vdupq_n_s16(threshold(1));
+    let strong = bs == [4; 4];
+    for (half, [lo, hi]) in [[bs[0], bs[1]], [bs[2], bs[3]]].into_iter().enumerate() {
+        if lo | hi == 0 {
+            continue;
+        }
+        let start = half * 8 * if vertical { stride } else { 1 };
+        let rows = std::array::from_fn(|j| {
+            let pos = start + j * stride;
+            // SAFETY: the two halves cover exactly 8×16 or 16×8 bytes.
+            let row = unsafe { vld1_u8(pixels.as_ptr().add(pos)) };
+            vreinterpretq_s16_u16(vmovl_u8(row))
+        });
+        let [p3, p2, p1, p, q, q1, q2, q3] = if vertical { transpose8(rows) } else { rows };
+        let gap = vabdq_s16(p, q);
+        let enable = vandq_u16(
+            vcltq_s16(gap, alpha),
+            vcltq_s16(vmaxq_s16(vabdq_s16(p1, p), vabdq_s16(q1, q)), beta),
+        );
+        let ap = vcltq_s16(vabdq_s16(p2, p), beta);
+        let aq = vcltq_s16(vabdq_s16(q2, q), beta);
+        let add = vaddq_s16;
+        let sub = vsubq_s16;
+        let twice = |a| vshlq_n_s16::<1>(a);
+        let [a, b, c, d, e, f] = if strong {
+            let close = vcltq_s16(gap, vdupq_n_s16((threshold(0) >> 2) + 2));
+            // Each weighted sum is at most 8×255. Both sides use the
+            // original taps, including when just one side is smoothed.
+            let side = |a3, a2, a1, a, b, b1, outer| {
+                let wide = vandq_u16(close, outer);
+                let pair = add(a, b);
+                let sum = add(a1, pair);
+                let centre = vrshrq_n_s16::<3>(add(add(a2, b1), twice(sum)));
+                let narrow = vrshrq_n_s16::<2>(add(twice(a1), add(a, b1)));
+                let next = vrshrq_n_s16::<2>(add(a2, sum));
+                let far = vrshrq_n_s16::<3>(add(twice(add(a3, a2)), add(a2, sum)));
+                let extend = vandq_u16(enable, wide);
+                [
+                    vbslq_s16(extend, far, a2),
+                    vbslq_s16(extend, next, a1),
+                    vbslq_s16(enable, vbslq_s16(wide, centre, narrow), a),
+                ]
+            };
+            let [a, b, c] = side(p3, p2, p1, p, q, q1, ap);
+            let [f, e, d] = side(q3, q2, q1, q, p, p1, aq);
+            [a, b, c, d, e, f]
+        } else {
+            // A zero strength disables the corresponding four lanes.
+            // A nonzero strength with a zero clipping limit still allows
+            // the central pair to change when an outer test passes.
+            let limit = |s: u8| {
+                vdup_n_s16(if s == 0 {
+                    -1
+                } else {
+                    threshold(usize::from(s) + 1)
+                })
+            };
+            let tc0 = vcombine_s16(limit(lo), limit(hi));
+            let enable = vandq_u16(enable, vcgezq_s16(tc0));
+            let clip = |v, t| vmaxq_s16(vnegq_s16(t), vminq_s16(t, v));
+            let avg = vrhaddq_s16(p, q);
+            let outer = |a, b, active| {
+                let change = clip(sub(vhaddq_s16(a, avg), b), tc0);
+                vbslq_s16(vandq_u16(enable, active), add(b, change), b)
+            };
+            let tc = sub(
+                sub(tc0, vreinterpretq_s16_u16(ap)),
+                vreinterpretq_s16_u16(aq),
+            );
+            let raw = vrshrq_n_s16::<3>(add(vshlq_n_s16::<2>(sub(q, p)), sub(p1, q1)));
+            let delta = vbslq_s16(enable, clip(raw, tc), vdupq_n_s16(0));
+            [
+                p2,
+                outer(p2, p1, ap),
+                add(p, delta),
+                sub(q, delta),
+                outer(q2, q1, aq),
+                q2,
+            ]
+        };
+        let taps = [p3, a, b, c, d, e, f, q3];
+        let output = if vertical { transpose8(taps) } else { taps };
+        for (j, line) in output.into_iter().enumerate() {
+            // SAFETY: same complete row as the input load, including
+            // unchanged outer samples. No writes to stride padding.
+            unsafe {
+                vst1_u8(
+                    pixels.as_mut_ptr().add(start + j * stride),
+                    vqmovun_s16(line),
+                )
+            }
+        }
+    }
 }
 
 fn weak_luma(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, strength: u8) {
@@ -776,5 +1138,82 @@ fn weak_lines(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, strength
     for (j, word) in words.into_iter().enumerate() {
         let at = start + j * stride;
         pixels[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+fn chroma_edge(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 4]) {
+    // SAFETY: dispatch checks NEON and chroma_edge checks the full rectangle.
+    unsafe { chroma_lines(pixels, stride, vertical, qp, bs) }
+}
+
+#[target_feature(enable = "neon")]
+fn chroma_lines(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 4]) {
+    let [p1, p, q, q1] = if vertical {
+        // Gather the four columns of eight rows without reading any padding.
+        let [a, b, c, d] = [0, 2, 4, 6].map(|j| {
+            let word = |i: usize| u32::from_le_bytes(*pixels[i * stride..].first_chunk().unwrap());
+            vcreate_u8(u64::from(word(j)) | (u64::from(word(j + 1)) << 32))
+        });
+        let even = [vuzp1_u8(a, b), vuzp1_u8(c, d)];
+        let odd = [vuzp2_u8(a, b), vuzp2_u8(c, d)];
+        [
+            vuzp1_u8(even[0], even[1]),
+            vuzp1_u8(odd[0], odd[1]),
+            vuzp2_u8(even[0], even[1]),
+            vuzp2_u8(odd[0], odd[1]),
+        ]
+    } else {
+        [0, 1, 2, 3].map(|j| load::<8>(&pixels[j * stride..]))
+    };
+    let i = usize::from(qp - 16);
+    let limits = &super::super::LIMITS;
+    let enable = vand_u8(
+        vclt_u8(vabd_u8(p, q), vdup_n_u8(limits[0][i] as u8)),
+        vclt_u8(
+            vmax_u8(vabd_u8(p1, p), vabd_u8(q1, q)),
+            vdup_n_u8(limits[1][i] as u8),
+        ),
+    );
+    let (left, right) = if bs[0] == 4 {
+        let strong = |outer, inner, other| {
+            let sum = vaddq_u16(vaddl_u8(inner, other), vaddl_u8(outer, outer));
+            vrshrn_n_u16::<2>(sum)
+        };
+        (strong(p1, p, q1), strong(q1, q, p1))
+    } else {
+        // Zero strength must clip to zero even where the edge passes both tests.
+        let tc = bs.map(|s| {
+            if s == 0 {
+                0
+            } else {
+                1 + limits[usize::from(s) + 1][i] as u8
+            }
+        });
+        let pairs = vcreate_u8(u64::from(u32::from_le_bytes(tc)));
+        let bound = vreinterpretq_s16_u16(vmovl_u8(vzip1_u8(pairs, pairs)));
+        let sub = |a, b| vreinterpretq_s16_u16(vsubl_u8(a, b));
+        let raw = vrshrq_n_s16::<3>(vaddq_s16(vshlq_n_s16::<2>(sub(q, p)), sub(p1, q1)));
+        let delta = vmaxq_s16(vnegq_s16(bound), vminq_s16(bound, raw));
+        let widen = |a| vreinterpretq_s16_u16(vmovl_u8(a));
+        (
+            vqmovun_s16(vaddq_s16(widen(p), delta)),
+            vqmovun_s16(vsubq_s16(widen(q), delta)),
+        )
+    };
+    let a = vbsl_u8(enable, left, p);
+    let b = vbsl_u8(enable, right, q);
+    if vertical {
+        for (half, rows) in [vzip1_u8(a, b), vzip2_u8(a, b)].into_iter().enumerate() {
+            let bytes = vget_lane_u64::<0>(vreinterpret_u64_u8(rows)).to_le_bytes();
+            for (j, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
+                let start = (half * 4 + j) * stride + 1;
+                pixels[start..start + 2].copy_from_slice(pair);
+            }
+        }
+    } else {
+        for (j, row) in [(1, a), (2, b)] {
+            pixels[j * stride..][..8]
+                .copy_from_slice(&vget_lane_u64::<0>(vreinterpret_u64_u8(row)).to_le_bytes());
+        }
     }
 }

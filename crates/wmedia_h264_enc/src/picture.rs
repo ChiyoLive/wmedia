@@ -16,7 +16,7 @@ use crate::Entropy;
 use crate::quant::{Quant, scan};
 use motion::{Mv, Prediction, Shape};
 use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
-use wmedia_dsp::h264::{Block, DspFns, Luma16, forward};
+use wmedia_dsp::h264::{Block, Chroma8, DspFns, Luma16, forward};
 use wmedia_h264::{Error, bits::BitWriter, cavlc};
 
 // H.264 visits the four 8×8 groups in raster order, then four blocks in each.
@@ -75,9 +75,16 @@ struct LumaTrial {
 
 impl LumaTrial {
     fn load(&mut self, luma: &Component, plane: Plane<'_>, x: usize, y: usize) {
+        if x + 16 <= luma.width && y + 16 <= luma.height {
+            for (j, line) in self.src.iter_mut().enumerate() {
+                let offset = (y + j) * plane.stride + x;
+                line.copy_from_slice(&plane.data[offset..offset + 16]);
+            }
+            return;
+        }
+        let w = (luma.width - x).min(16);
         for (j, line) in self.src.iter_mut().enumerate() {
             let offset = (y + j).min(luma.height - 1) * plane.stride + x;
-            let w = (luma.width - x).min(16);
             let row = &plane.data[offset..][..w];
             line[..w].copy_from_slice(row);
             line[w..].fill(row[w - 1]);
@@ -230,6 +237,7 @@ struct Component {
     counts: Vec<u8>,
     modes: Vec<u8>,
     angular: bool,
+    intra_satd: bool,
 }
 
 impl Component {
@@ -259,6 +267,7 @@ impl Component {
             },
             counts: vec![0; len / 16],
             angular: false,
+            intra_satd: false,
             modes: if mb == 16 {
                 vec![2; len / 16]
             } else {
@@ -395,24 +404,30 @@ impl Component {
         );
         let mut best = [dc; 16];
         let mut mode = 2;
-        let cost = |p: &Block| src.iter().zip(p).map(|(a, b)| (a - b).abs()).sum::<i32>();
+        let cost = |p: &Block| {
+            if self.intra_satd {
+                wmedia_dsp::h264::satd(std::array::from_fn(|i| src[i] - p[i])) as i32
+            } else {
+                src.iter().zip(p).map(|(a, b)| (a - b).abs()).sum::<i32>()
+            }
+        };
         let mut score = cost(&best) + i32::from(predicted != 2) * penalty;
         if y != 0 {
             let vertical = std::array::from_fn(|i| top[i % 4]);
-            let sad = cost(&vertical) + i32::from(predicted != 0) * penalty;
-            if sad < score {
+            let candidate = cost(&vertical) + i32::from(predicted != 0) * penalty;
+            if candidate < score {
                 mode = 0;
                 best = vertical;
-                score = sad;
+                score = candidate;
             }
         }
         if x != 0 {
             let horizontal = std::array::from_fn(|i| left[i / 4]);
-            let sad = cost(&horizontal) + i32::from(predicted != 1) * penalty;
-            if sad < score {
+            let candidate = cost(&horizontal) + i32::from(predicted != 1) * penalty;
+            if candidate < score {
                 mode = 1;
                 best = horizontal;
-                score = sad;
+                score = candidate;
             }
         }
         if self.angular
@@ -466,6 +481,20 @@ impl Component {
         }; 16]
     }
 
+    fn chroma_source(&self, plane: Plane<'_>, x: usize, y: usize) -> Chroma8 {
+        if x + 8 <= self.width && y + 8 <= self.height {
+            return std::array::from_fn(|j| {
+                *plane.data[(y + j) * plane.stride + x..]
+                    .first_chunk()
+                    .unwrap()
+            });
+        }
+        std::array::from_fn(|j| {
+            let row = (y + j).min(self.height - 1) * plane.stride;
+            std::array::from_fn(|i| plane.data[row + (x + i).min(self.width - 1)])
+        })
+    }
+
     fn chroma_blocks(
         &mut self,
         plane: Plane<'_>,
@@ -476,49 +505,78 @@ impl Component {
         mode: ChromaMode,
     ) -> Chroma {
         // Chroma DC reads only the outer edges of this 8×8 macroblock.
-        let pred = CHROMA.map(|(dx, dy)| {
-            if let Some((r, mv, back, sub)) = reference {
-                let k = dy / 4 * 2 + dx / 4;
-                if let Some(s) = sub {
-                    return s.chroma(r, x + dx, y + dy, k);
+        let pred = if let Some((r, mv, None, None)) = reference
+            && mv == [mv[0]; 4]
+        {
+            r.predict_chroma_mb(x, y, mv[0])
+        } else if let Some((r, _, Some((other, motion)), None)) = reference
+            && motion == [motion[0]; 4]
+        {
+            // Whole B blocks share the same vector and active lists across
+            // all four tiles. Interpolate each reference once, then round.
+            match motion[0] {
+                [Some(a), Some(b)] => {
+                    let mut pred = r.predict_chroma_mb(x, y, a);
+                    let back = other.predict_chroma_mb(x, y, b);
+                    for (v, &w) in pred.as_flattened_mut().iter_mut().zip(back.as_flattened()) {
+                        *v = (u16::from(*v) + u16::from(w)).div_ceil(2) as u8;
+                    }
+                    pred
                 }
-                if let Some((other, motion)) = back
-                    && let Some(v) = motion[k][1]
-                {
-                    let b = other.predict(x + dx, y + dy, v, true);
-                    let Some(v) = motion[k][0] else { return b };
-                    let a = r.predict(x + dx, y + dy, v, true);
-                    return std::array::from_fn(|i| (a[i] + b[i] + 1) >> 1);
-                }
-                return r.predict(x + dx, y + dy, mv[k], true);
+                [Some(a), None] => r.predict_chroma_mb(x, y, a),
+                [None, Some(b)] => other.predict_chroma_mb(x, y, b),
+                [None, None] => unreachable!("B prediction requires an active list"),
             }
-            self.chroma_pred(x, y, dx, dy, mode)
-        });
-        let mut blocks = std::array::from_fn::<_, 4, _>(|i| {
-            let (dx, dy) = CHROMA[i];
-            let src = self.load(plane, x + dx, y + dy);
-            forward(std::array::from_fn(|j| src[j] - pred[i][j]))
-        });
-        let (dc, scaled) = q.chroma_dc(blocks.map(|b| b[0]));
-        for (i, (dx, dy)) in CHROMA.into_iter().enumerate() {
-            blocks[i][0] = 0;
-            let levels = q.quantize(blocks[i]);
-            if levels == [0; 16] {
-                // With no AC the two inverse passes broadcast the DC term.
-                // Round only once, including negative chroma residuals.
-                self.store(x + dx, y + dy, pred[i], [(scaled[i] + 32) >> 6; 16]);
-                blocks[i] = [0; 16];
-            } else {
-                self.store(
-                    x + dx,
-                    y + dy,
-                    pred[i],
-                    q.reconstruct(&levels, Some(scaled[i])),
-                );
-                blocks[i] = scan(&levels);
+        } else {
+            let tiles = CHROMA.map(|(dx, dy)| {
+                if let Some((r, mv, back, sub)) = reference {
+                    let k = dy / 4 * 2 + dx / 4;
+                    if let Some(s) = sub {
+                        return s.chroma(r, x + dx, y + dy, k);
+                    }
+                    if let Some((other, motion)) = back
+                        && let Some(v) = motion[k][1]
+                    {
+                        let b = other.predict(x + dx, y + dy, v, true);
+                        let Some(v) = motion[k][0] else { return b };
+                        let a = r.predict(x + dx, y + dy, v, true);
+                        return std::array::from_fn(|i| (a[i] + b[i] + 1) >> 1);
+                    }
+                    return r.predict(x + dx, y + dy, mv[k], true);
+                }
+                self.chroma_pred(x, y, dx, dy, mode)
+            });
+            std::array::from_fn(|j| {
+                std::array::from_fn(|i| tiles[j / 4 * 2 + i / 4][j % 4 * 4 + i % 4] as u8)
+            })
+        };
+        let src = self.chroma_source(plane, x, y);
+        let mut blocks = [[0; 16]; 4];
+        let (raw, mask) = self.dsp.chroma_levels(&src, &pred, q.batch(), &mut blocks);
+        let (dc, scaled) = q.chroma_dc(raw);
+        if mask == 0 && dc == [0; 4] {
+            for (j, row) in pred.iter().enumerate() {
+                let start = (y + j) * self.stride + x;
+                self.pixels[start..start + 8].copy_from_slice(row);
+            }
+        } else {
+            for (i, (dx, dy)) in CHROMA.into_iter().enumerate() {
+                let prediction = std::array::from_fn(|j| i32::from(pred[dy + j / 4][dx + j % 4]));
+                let residual = if mask & (1 << i) == 0 {
+                    [(scaled[i] + 32) >> 6; 16]
+                } else {
+                    let recon = q.reconstruct(&blocks[i], Some(scaled[i]));
+                    blocks[i] = scan(&blocks[i]);
+                    recon
+                };
+                self.store(x + dx, y + dy, prediction, residual);
             }
         }
-        Chroma { dc, ac: blocks }
+        Chroma {
+            dc,
+            ac: blocks,
+            has_ac: mask != 0,
+        }
     }
 
     fn write_block(
@@ -584,6 +642,7 @@ type ChromaRef<'a> = (
 );
 
 struct Chroma {
+    has_ac: bool,
     dc: [i32; 4],
     ac: [Block; 4],
 }
@@ -684,6 +743,7 @@ impl Picture {
         };
         self.subs.clear();
         self.y.angular = job.angular;
+        self.y.intra_satd = job.intra_satd;
         self.luma = Quant::new(qp);
         self.chroma = Quant::new(Quant::chroma_qp(qp));
         let mut state =
@@ -841,6 +901,7 @@ impl Picture {
             let saved = state.clone();
             let skip_trial = if let Some(policy) = self.search_policy.skip_rdo
                 && rdo.is_some()
+                && qp >= self.search_policy.skip_rdo_min_qp
                 && candidate.inter.is_some()
                 && let (Some(r), Some(c)) = (reference, &saved)
             {
@@ -1178,7 +1239,7 @@ impl Picture {
                     .as_deref()
                     .filter(|_| refine && self.inter8_rate != 0)
                     .map(|s| (s, self.inter8_rate));
-                pattern = transform8::encode(trial, qp, &mut big, refine, pricing);
+                pattern = transform8::encode(self.y.dsp, trial, qp, &mut big, refine, pricing);
                 large = pattern != 0;
             } else {
                 mask =
@@ -1232,7 +1293,7 @@ impl Picture {
         } else {
             // Each Intra4×4 prediction reads reconstructed neighbours.
             let penalty = if self.priced_search() {
-                price.unwrap_or(0) as i32 * 2
+                price.unwrap_or(0) as i32 * if self.y.intra_satd { 3 } else { 2 }
             } else {
                 0
             };
@@ -1323,7 +1384,7 @@ impl Picture {
         if chroma.iter().flat_map(|c| c.dc).any(|v| v.abs() > 2063) {
             return Ok(Coding::Pcm);
         }
-        let has_ac = chroma.iter().any(|c| c.ac != [[0; 16]; 4]);
+        let has_ac = chroma.iter().any(|c| c.has_ac);
         let has_dc = chroma.iter().any(|c| c.dc != [0; 4]);
         if has_ac {
             pattern |= 32;
@@ -1409,6 +1470,10 @@ impl Picture {
                     )?;
                 }
             }
+        } else if pattern & 15 == 0 {
+            // Uncoded tiles emit no residual syntax. Clear the entire
+            // neighbour context even when reusing a rejected trial.
+            self.y.clear_counts(mx, my, 16);
         } else if large {
             let stride = self.y.stride / 4;
             let mut writer = state.as_mut().expect("High requires CABAC").writer(w);
@@ -1447,13 +1512,17 @@ impl Picture {
                 }
             }
         }
-        for (component, c) in self.uv.iter_mut().zip(chroma) {
+        for (component, c) in self.uv.iter_mut().zip(&chroma) {
+            if !has_ac {
+                component.clear_counts(mx / 2, my / 2, 8);
+                continue;
+            }
             for (i, (dx, dy)) in CHROMA.into_iter().enumerate() {
                 component.write_block(
                     w,
                     mx / 2 + dx,
                     my / 2 + dy,
-                    has_ac.then_some(&c.ac[i][1..]),
+                    Some(&c.ac[i][1..]),
                     state.as_deref_mut(),
                     intra,
                 )?;
@@ -1479,6 +1548,60 @@ enum Coding {
     Residual,
     Skip,
     Pcm,
+}
+
+#[test]
+fn whole_b_chroma_matches_four_independent_tiles() {
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let mut refs = Picture::new(size, DspFns::detect());
+    let mut current = Picture::new(size, DspFns::detect());
+    let [a, b] = &mut refs.uv;
+    for i in 0..256 {
+        a.pixels[i] = (i * 37) as u8;
+        b.pixels[i] = (i * 13 + 9) as u8;
+    }
+    let first = Mv(-7, -3);
+    let second = Mv(-2, -5);
+    for lists in [
+        [Some(first), None],
+        [None, Some(second)],
+        [Some(first), Some(second)],
+    ] {
+        let mut data = [0u8; 256];
+        for (dx, dy) in CHROMA {
+            let x = 8 + dx;
+            let y = 8 + dy;
+            let p = a.predict(x, y, first, true);
+            let q = b.predict(x, y, second, true);
+            for i in 0..16 {
+                data[(y + i / 4) * 16 + x + i % 4] = match lists {
+                    [Some(_), None] => p[i],
+                    [None, Some(_)] => q[i],
+                    _ => (p[i] + q[i] + 1) >> 1,
+                } as u8;
+            }
+        }
+        let residual = current.uv[0].chroma_blocks(
+            Plane {
+                data: &data,
+                stride: 16,
+            },
+            8,
+            8,
+            &Quant::new(0),
+            Some((a, [first; 4], Some((b, [lists; 4])), None)),
+            ChromaMode::Dc,
+        );
+        assert_eq!(residual.dc, [0; 4]);
+        assert!(!residual.has_ac);
+        for y in 8..16 {
+            let row = y * 16 + 8..y * 16 + 16;
+            assert_eq!(&current.uv[0].pixels[row.clone()], &data[row]);
+        }
+    }
 }
 
 #[test]

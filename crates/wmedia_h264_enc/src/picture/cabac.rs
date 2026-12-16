@@ -190,6 +190,21 @@ pub(super) struct Writer<'a> {
     w: &'a mut BitWriter,
 }
 
+// Include valMPS in both the input and output model. Index by the
+// observed bin so updating a context does not depend on the interval.
+const TRANSITION: [[u8; 2]; 128] = {
+    let mut next = [[0; 2]; 128];
+    let mut i = 0;
+    while i < 128 {
+        let state = i >> 1;
+        let mps = i & 1;
+        next[i][mps] = 2 * tables::NEXT[state][1] + mps as u8;
+        next[i][1 - mps] = 2 * tables::NEXT[state][0] + (mps ^ (state == 0) as usize) as u8;
+        i += 1;
+    }
+    next
+};
+
 impl Writer<'_> {
     fn flush(&mut self, carry: u8) {
         if let Some(byte) = self.s.cached.take() {
@@ -203,22 +218,27 @@ impl Writer<'_> {
         self.s.outstanding = 0;
     }
 
+    #[inline(never)]
+    fn emit_byte(&mut self) {
+        self.s.pending -= 8;
+        // Leave the nine interval bits and any partial byte in low.
+        let shift = self.s.pending + 9;
+        let byte = self.s.low >> shift;
+        self.s.low &= (1 << shift) - 1;
+        debug_assert!(byte < 511);
+        if byte == 255 {
+            self.s.outstanding += 1;
+        } else {
+            self.flush((byte >> 8) as u8);
+            self.s.cached = Some(byte as u8);
+        }
+    }
+
     #[inline]
     fn advance(&mut self, count: u8) {
         self.s.pending += count;
         if self.s.pending >= 8 {
-            self.s.pending -= 8;
-            // Leave the nine interval bits and any partial byte in low.
-            let shift = self.s.pending + 9;
-            let byte = self.s.low >> shift;
-            self.s.low &= (1 << shift) - 1;
-            debug_assert!(byte < 511);
-            if byte == 255 {
-                self.s.outstanding += 1;
-            } else {
-                self.flush((byte >> 8) as u8);
-                self.s.cached = Some(byte as u8);
-            }
+            self.emit_byte();
         }
     }
 
@@ -232,18 +252,13 @@ impl Writer<'_> {
     }
     #[inline]
     fn bin(&mut self, ctx: usize, bit: bool) {
-        let model = self.s.models[ctx];
-        let state = usize::from(model >> 1);
-        let mps = model & 1;
-        let lps = u32::from(tables::LPS[state][(self.s.range as usize >> 6) & 3]);
-        self.s.range -= lps;
-        let hit = u8::from(bit) == mps;
-        if !hit {
-            self.s.low += self.s.range;
-            self.s.range = lps;
-        }
-        self.s.models[ctx] =
-            2 * tables::NEXT[state][hit as usize] + (mps ^ u8::from(!hit && state == 0));
+        let model = usize::from(self.s.models[ctx]);
+        self.s.models[ctx] = TRANSITION[model][usize::from(bit)];
+        let lps = u32::from(tables::LPS[model >> 1][(self.s.range as usize >> 6) & 3]);
+        let mps = self.s.range - lps;
+        let hit = model & 1 == usize::from(bit);
+        self.s.low += if hit { 0 } else { mps };
+        self.s.range = if hit { mps } else { lps };
         self.renorm();
     }
     fn bypass(&mut self, bit: bool) {
@@ -656,6 +671,21 @@ impl Writer<'_> {
             self.bypass(v < 0);
         }
         (ones + larger) as u8
+    }
+}
+
+#[test]
+fn transition_preserves_mps_except_for_a_state_zero_miss() {
+    for model in 0..128u8 {
+        for bit in [false, true] {
+            let state = usize::from(model >> 1);
+            let hit = u8::from(bit) == model & 1;
+            let mut s = State::new(24, true);
+            s.models[17] = model;
+            s.writer(&mut BitWriter::default()).bin(17, bit);
+            assert_eq!(s.models[17] >> 1, tables::NEXT[state][usize::from(hit)]);
+            assert_eq!(s.models[17] & 1, (model & 1) ^ u8::from(!hit && state == 0));
+        }
     }
 }
 
