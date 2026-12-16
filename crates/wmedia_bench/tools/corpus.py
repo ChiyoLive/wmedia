@@ -2,16 +2,17 @@
 import argparse
 import csv
 import hashlib
-import json
 import re
 import subprocess
+import sys
 import tempfile
 from collections import Counter
 from fractions import Fraction
 from pathlib import Path
 
-from corpus_manifest import (DEFAULT, FIELDS, SPLITS, check_geometry, filters, interval,
-                             load, rate, source_url)
+from corpus_analysis import analyze, probe
+from corpus_manifest import (CATEGORIES, DEFAULT, FIELDS, LOCK_FIELDS, QUALITIES, SOURCES,
+                             SPLITS, check_geometry, filters, interval, load, rate, source_url)
 
 
 def digest(path, expected=""):
@@ -31,8 +32,7 @@ def source_path(row, root):
 def fetch(row, root):
     out = source_path(row, root)
     if out.exists():
-        digest(out, row["source_sha256"])
-        return
+        return digest(out, row.get("source_sha256"))
     out.parent.mkdir(parents=True, exist_ok=True)
     url = source_url(row)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
@@ -40,15 +40,15 @@ def fetch(row, root):
             cmd = ["yt-dlp", "--ignore-config", "--no-playlist", "-f", row["format_id"],
                    "-o", "source", url]
         else:
-            cmd = ["curl", "--disable", "--silent", "--show-error", "--fail", "--location", "--proto", "=https",
-                   "--output", "source", url]
+            cmd = ["curl", "--disable", "--silent", "--show-error", "--fail", "--location",
+                   "--proto", "=https", "--output", "source", url]
         subprocess.run(cmd, cwd=tmp, check=True)
         path = Path(tmp) / "source"
         if not path.stat().st_size:
             raise ValueError("empty download")
-        digest(path, row["source_sha256"])
+        sha = digest(path, row.get("source_sha256"))
         path.rename(out)
-    print(out)
+    return sha
 
 
 def inspect_frames(row, log):
@@ -65,7 +65,6 @@ def inspect_frames(row, log):
         raise ValueError("invalid time base or truncated clip")
     # A remux can carry millisecond timestamps on a much finer time base.
     tolerance = min(Fraction(1, 1000), 1 / (4 * fps))
-    max_error = Fraction(0)
     geometry = None
     for index, line in enumerate(frames, first):
         stamp = re.search(r"\bpts:\s*(-?\d+)\b", line)
@@ -78,12 +77,8 @@ def inspect_frames(row, log):
             check_geometry(row, geometry)
         elif current != geometry:
             raise ValueError("changing source dimensions")
-        max_error = max(max_error, abs(int(stamp[1]) * tick - index / fps))
-        if max_error > tolerance:
+        if abs(int(stamp[1]) * tick - index / fps) > tolerance:
             raise ValueError(f"non-CFR timestamp at display index {index}")
-    return dict(first_frame=first, source_size=geometry, time_base=str(tick),
-                max_pts_error_seconds=str(max_error),
-                color=sorted({s.split("] ", 1)[-1] for s in info if "color_range:" in s}))
 
 
 def decode(row, source, output):
@@ -95,124 +90,155 @@ def decode(row, source, output):
     run = subprocess.run(args, stderr=subprocess.PIPE, text=True, errors="replace")
     if run.returncode:
         raise ValueError(run.stderr[-700:])
-    details = inspect_frames(row, run.stderr)
-    details.update(filters=graph, ffmpeg=subprocess.check_output(
-        ["ffmpeg", "-version"], text=True).splitlines()[0])
-    return details
+    inspect_frames(row, run.stderr)
 
 
 def pixels(row, path):
     size = int(row["width"]) * int(row["height"]) * 3 // 2
     if path.stat().st_size != int(row["frame_count"]) * size:
         raise ValueError("unexpected yuv420p byte count")
-    return digest(path, row["pixel_sha256"])
+    return digest(path, row.get("pixel_sha256"))
+
+
+def clip_path(row, root):
+    return root / "clips" / row["pixel_sha256"] / (row["clip_id"] + ".yuv")
 
 
 def prepare(row, root):
-    name = row["clip_id"]
-    source = source_path(row, root)
-    dest = root / "clips" / name
+    """Stage and validate bytes before publishing a content-addressed clip."""
+    folder = root / "clips"
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        out = Path(tmp) / "clip.yuv"
+        decode(row, source_path(row, root), out)
+        sha = pixels(row, out)
+        dest = clip_path(dict(row, pixel_sha256=sha), root)
+        dest.parent.mkdir(exist_ok=True)
+        out.replace(dest)
+    return sha
+
+
+def process(row, root):
+    sha = fetch(row, root)
+    info = probe(source_path(row, root))
+    pinned = dict(row, source_sha256=sha, pixel_sha256=prepare(row, root), **info)
+    return dict(pinned, **analyze(row, clip_path(pinned, root)))
+
+
+def sync(row, root):
+    fetch(row, root)
+    dest = clip_path(row, root)
     if dest.exists():
-        raise ValueError(f"already prepared at {dest}, verify or choose a new --root")
-    sha = digest(source, row["source_sha256"])
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-        folder = Path(tmp)
-        out = folder / f"{name}.yuv"
-        details = decode(row, source, out)
-        pinned = dict(row, source_sha256=sha, pixel_sha256=pixels(row, out))
-        for path in dest.parent.glob("*/lock.json"):
-            prior = json.loads(path.read_text())["clip"]
-            if prior["group_id"] != row["group_id"] and any(
-                    pinned[k] == prior[k] for k in ("source_sha256", "pixel_sha256")):
-                raise ValueError(f"duplicate across groups with {path}")
-        details["clip"] = pinned
-        (folder / "lock.json").write_text(json.dumps(details, indent=2, sort_keys=True) + "\n")
-        folder.rename(dest)
-    print(name, pinned["pixel_sha256"], dest / out.name)
-
-
-def locked_row(row, root):
-    name = row["clip_id"]
-    folder = root / "clips" / name
-    pinned = json.loads((folder / "lock.json").read_text())["clip"]
-    for key in FIELDS:
-        if key in ("source_sha256", "pixel_sha256") and not row[key]:
-            continue
-        if row[key] != pinned[key]:
-            raise ValueError(f"{name}: changed {key}")
-    if not frozen(pinned):
-        raise ValueError(f"{name}: missing lock digest")
-    pixels(pinned, folder / f"{name}.yuv")
-    return pinned
-
-
-def frozen(row):
-    return bool(row["source_sha256"] and row["pixel_sha256"])
-
-
-def freeze(rows, root, output):
-    with tempfile.TemporaryDirectory() as tmp:
-        candidate = Path(tmp) / "manifest.csv"
-        with candidate.open("w", encoding="utf-8", newline="") as stream:
-            writer = csv.DictWriter(stream, FIELDS, lineterminator="\n")
-            writer.writeheader()
-            writer.writerows(locked_row(row, root) for row in rows.values())
-        load(candidate)
-        with output.open("xb") as stream:
-            stream.write(candidate.read_bytes())
+        pixels(row, dest)
+    else:
+        prepare(row, root)
+    print("verified", dest)
 
 
 def verify(row, root):
-    name = row["clip_id"]
-    if row != locked_row(row, root):
-        raise ValueError(f"{name}: freeze the manifest before measuring")
-    fps = rate(row["fps"])
-    if fps in (30, 60) and int(row["frame_count"]) >= 41:
-        print(name, "verified", "Live/Recording", f"--format {row['width']}x{row['height']}@{fps}",
-              "--frames", row["frame_count"])
-    else:
-        print(name, "verified", "unsupported by tracks.py")
+    digest(source_path(row, root), row["source_sha256"])
+    path = clip_path(row, root)
+    pixels(row, path)
+    print("verified", path)
+
+
+def check_pair(rows, locked):
+    if rows.keys() != locked.keys():
+        raise ValueError("manifest and lock contain different clips, run process")
+    for name, row in rows.items():
+        for key in FIELDS:
+            if locked[name][key] != row[key]:
+                raise ValueError(f"{name}: changed {key}, run process")
+
+
+def write_lock(path, rows, pinned):
+    # Build beside the destination so replacement is atomic across volumes.
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        candidate = Path(tmp) / path.name
+        with candidate.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, LOCK_FIELDS, lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(pinned[name] for name in rows)
+        check_pair(rows, load(candidate, locked=True))
+        candidate.replace(path)
+
+
+def update(path, rows, selected, root):
+    pinned = {}
+    if len(selected) != len(rows):
+        previous = load(path, locked=True)
+        rest = {k: v for k, v in rows.items() if k not in selected}
+        pinned = {k: v for k, v in previous.items() if k in rest}
+        check_pair(rest, pinned)
+    for name, row in selected.items():
+        print("processing", name, flush=True)
+        pinned[name] = process(row, root)
+    write_lock(path, rows, pinned)
+
+
+def report(rows):
+    print(f"clips={len(rows)} groups={len({r['group_id'] for r in rows})} "
+          f"content_ids={len({r['content_id'] for r in rows})}")
+    for key in ("split", "category", "provider", "source_quality"):
+        counts = Counter(r[key] for r in rows)
+        print(key, " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+    # Keep complexity per clip. Different raster sizes and cadences are not pooled.
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    fields = ("clip_id", "content_id", "split", "width", "height", "fps",
+              "si_mean", "si_p95", "ti_mean", "ti_p95", "edge_density",
+              "duplicate_frame_ratio", "scene_cut_count")
+    writer.writerow(fields)
+    for row in rows:
+        writer.writerow(row[k] for k in fields)
+
+
+def select(rows, args):
+    filters = {key: getattr(args, key) for key in
+               ("clip_id", "content_id", "split", "category", "provider", "source_quality")}
+    selected = {k: row for k, row in rows.items()
+                if all(not values or row[key] in values for key, values in filters.items())}
+    if not selected:
+        raise ValueError("no matching clips")
+    if args.clip_id and (missing := set(args.clip_id).difference(selected)):
+        raise ValueError(f"unmatched clips: {', '.join(sorted(missing))}")
+    return selected
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--manifest", type=Path, default=DEFAULT)
+    parser.add_argument("action", choices=("check", "process", "sync", "verify", "report"))
+    parser.add_argument("csv", nargs="?", type=Path, help="recipe for process, lock for consumers")
     parser.add_argument("--root", type=Path, default=Path("target/corpus/public-v1"))
-    commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("check").add_argument("--frozen", action="store_true")
-    commands.add_parser("freeze").add_argument("output", type=Path)
-    commands.add_parser("sync", help="fetch and prepare a split").add_argument("split", choices=SPLITS)
-    for name in ("fetch", "prepare", "verify"):
-        commands.add_parser(name).add_argument("clip_id")
+    parser.add_argument("--clip", dest="clip_id", action="append")
+    parser.add_argument("--content-id", action="append")
+    parser.add_argument("--split", action="append", choices=SPLITS)
+    parser.add_argument("--category", action="append", choices=CATEGORIES)
+    parser.add_argument("--provider", action="append", choices=SOURCES)
+    parser.add_argument("--source-quality", action="append", choices=QUALITIES)
     args = parser.parse_args()
     try:
-        rows = load(args.manifest)
+        path = args.csv or DEFAULT
+        if path.name.endswith(".lock.csv"):
+            if args.action == "process":
+                raise ValueError("process requires a recipe, not a lock")
+            path = path.with_name(path.name.removesuffix(".lock.csv") + ".csv")
+        lock = path.with_suffix(".lock.csv")
+        rows = load(path)
+        if args.action == "process":
+            update(lock, rows, select(rows, args), args.root)
+            print("wrote", lock)
+            return
+        pinned = load(lock, locked=True)
+        check_pair(rows, pinned)
+        selected = select(pinned, args)
         if args.action == "check":
-            pending = sum(not frozen(row) for row in rows.values())
-            print(dict(Counter(row["split"] for row in rows.values())), "unpinned", pending)
-            if args.frozen and pending:
-                raise ValueError("unfrozen manifest")
-        elif args.action == "freeze":
-            freeze(rows, args.root, args.output)
-        elif args.action == "sync":
-            selected = [row for row in rows.values() if row["split"] == args.split]
-            if not selected:
-                raise ValueError("empty split")
-            for row in selected:
-                if not (args.root / "clips" / row["clip_id"]).exists():
-                    fetch(row, args.root)
-                    prepare(row, args.root)
-                if frozen(row):
-                    verify(row, args.root)
-                else:
-                    locked_row(row, args.root)
-                    print(row["clip_id"], "prepared, pending freeze")
-        elif args.clip_id not in rows:
-            raise ValueError("unknown clip")
+            print(f"{len(rows)} locked clips, {len(selected)} selected")
+        elif args.action == "report":
+            report(list(selected.values()))
         else:
-            action = {"fetch": fetch, "prepare": prepare, "verify": verify}[args.action]
-            action(rows[args.clip_id], args.root)
+            action = sync if args.action == "sync" else verify
+            for row in selected.values():
+                action(row, args.root)
     except (OSError, ValueError, ZeroDivisionError, csv.Error, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

@@ -1,13 +1,16 @@
 """Offline tests for the public dataset manager."""
 import csv
-from pathlib import Path
+import io
 import shutil
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 import corpus
-from corpus_manifest import DEFAULT, FIELDS, interval, load, source_url
+from corpus_manifest import DEFAULT, FIELDS, LOCK_FIELDS, interval, load, source_url
 
 
 class CorpusTests(unittest.TestCase):
@@ -17,21 +20,23 @@ class CorpusTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.row = dict(load(DEFAULT)["aom-life"], width="4", height="4",
                         start_time_ms="100", frame_count="45")
-        self.youtube = load(DEFAULT.with_name("youtube.csv"))["circus-720"]
+        self.youtube = load(DEFAULT)["circus-720"]
 
-    def manifest(self, *rows):
-        path = self.root / "draft.csv"
+    def manifest(self, *rows, locked=False):
+        path = self.root / ("draft.lock.csv" if locked else "draft.csv")
         with path.open("w", newline="") as stream:
-            writer = csv.DictWriter(stream, FIELDS)
+            writer = csv.DictWriter(stream, LOCK_FIELDS if locked else FIELDS)
             writer.writeheader()
             writer.writerows(rows)
-        return load(path)
+        return load(path, locked=locked)
 
     def test_public_manifests(self):
         main = load(DEFAULT)
-        extras = load(DEFAULT.with_name("youtube.csv"))
-        self.manifest(*main.values(), *extras.values())
-        self.assertEqual({r["provider"] for r in main.values()}, {"xiph", "wikimedia", "aom"})
+        locked = load(DEFAULT.with_suffix(".lock.csv"), locked=True)
+        corpus.check_pair(main, locked)
+        self.assertEqual(len(FIELDS), 21)
+        self.assertEqual(len(LOCK_FIELDS), 39)
+        self.assertEqual({r["provider"] for r in main.values()}, {"xiph", "wikimedia", "aom", "youtube"})
         self.assertEqual(source_url(main["camera720"]),
                          "https://media.xiph.org/video/derf/y4m/foreman_cif.y4m")
         self.assertEqual(source_url(main["game1080"]),
@@ -39,25 +44,34 @@ class CorpusTests(unittest.TestCase):
         self.assertEqual(source_url(self.row),
                          "https://media.xiph.org/video/aomctc/test_set/b1_syn/Life_1080p30_v2.y4m")
 
-    def test_group_and_source_cannot_leak(self):
-        other = dict(self.row, clip_id="alt", split="test", rotate="180")
+    def test_content_group_and_source_cannot_leak(self):
+        other = dict(self.row, clip_id="alt", group_id="other-take", split="test",
+                     source_id="b1_syn/Life2.y4m")
         with self.assertRaisesRegex(ValueError, "crosses splits"):
             self.manifest(self.row, other)
-        with self.assertRaisesRegex(ValueError, "cross groups"):
-            self.manifest(self.row, dict(other, group_id="renamed"))
-        for field in ("source_sha256", "pixel_sha256"):
-            self.assertRaises(ValueError, self.manifest, dict(self.row, **{field: "a"*64}),
-                              dict(self.youtube, **{field: "a"*64}))
-        self.assertRaises(ValueError, self.manifest, dict(self.row, source_sha256="a"*64),
-                          dict(other, split=self.row["split"], source_sha256="b"*64))
+        self.manifest(self.row, dict(other, split=self.row["split"]))
+        with self.assertRaisesRegex(ValueError, "crosses content"):
+            self.manifest(self.row, dict(other, group_id=self.row["group_id"], content_id="alt"))
+        with self.assertRaisesRegex(ValueError, "source crosses groups"):
+            self.manifest(self.row, dict(other, source_id=self.row["source_id"], content_id="alt"))
 
     def test_exact_time_math(self):
         self.assertEqual(interval(self.youtube), (10830, 10950))
         self.assertEqual(interval(dict(self.row, fps="60000/1001", start_time_ms="1")), (1, 46))
         self.assertEqual(interval(load(DEFAULT)["screen1080"]), (120, 240))
 
+    def test_report_does_not_need_media(self):
+        with patch("corpus.subprocess.run", side_effect=AssertionError("unexpected process")):
+            report = self.cli("report", "--provider", "xiph", "--provider", "wikimedia",
+                              "--split", "regression", "--content-id", "foreman")
+        self.assertIn("camera720", report)
+        self.assertIn("camera1080", report)
+        self.assertNotIn("game1080", report)
+        self.assertIn("content_ids=1", report)
+
     def test_reject_bad_manifest(self):
-        for fields in (dict(width="591"), dict(source_id=".."), dict(clip_id="../x"),
+        for fields in (dict(content_id=""), dict(source_quality="unverified"),
+                       dict(width="591"), dict(source_id=".."), dict(clip_id="../x"),
                        dict(provider="local"), dict(provider="i420"), dict(provider="generated"),
                        dict(provider="youtube", format_id="123"), dict(provider="xiph"),
                        dict(provider="wikimedia"), dict(source_id="https://example.org/a.y4m"),
@@ -96,29 +110,93 @@ class CorpusTests(unittest.TestCase):
                            b"".join(b"FRAME\n" + frame for frame in frames))
         return source
 
+    def cli(self, *args, fails=False):
+        out = io.StringIO()
+        with (patch.object(sys, "argv", ["corpus.py", *args, "--root", str(self.root)]),
+              redirect_stdout(out), redirect_stderr(out)):
+            if fails:
+                with self.assertRaises(SystemExit) as error:
+                    corpus.main()
+                self.assertEqual(error.exception.code, 2)
+            else:
+                corpus.main()
+        return out.getvalue()
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    def test_lock_update_sync_and_verify(self):
+        source = self.sample(4, 4, (bytes([i])*24 for i in range(50)))
+        alt = dict(self.row, clip_id="alt", start_time_ms="0", frame_count="1")
+        self.manifest(self.row, alt)
+        recipe, lock = (str(self.root / name) for name in ("draft.csv", "draft.lock.csv"))
+        self.cli("process", recipe)
+        before = Path(lock).read_bytes()
+        rows = load(Path(lock), locked=True)
+        pinned = rows[self.row["clip_id"]]
+        self.assertEqual(pinned["luma_mean"], "25.000000")
+        self.assertEqual(pinned["source_fps"], "30/1")
+        self.assertEqual(rows["alt"]["ti_mean"], "0.000000")
+        self.assertIn("2 locked clips", self.cli("check", lock))
+        self.assertIn("clips=1", self.cli("report", lock, "--provider", "aom",
+                                         "--source-quality", "unknown", "--clip", "alt"))
+        self.cli("sync", lock, "--clip", "alt", "--clip", "typo", fails=True)
+        self.cli("sync", lock, "--provider", "youtube", fails=True)
+        self.cli("verify", lock)
+        pixels = corpus.clip_path(pinned, self.root)
+        expected = b"".join(bytes([i])*24 for i in range(3, 48))
+        self.assertEqual(pixels.read_bytes(), expected)
+        pixels.unlink()
+        self.cli("sync", lock)
+        self.assertEqual(pixels.read_bytes(), expected)
+        pixels.write_bytes(bytes(45*24))
+        self.cli("verify", lock, fails=True)
+        self.cli("sync", lock, fails=True)
+        self.assertEqual(before, Path(lock).read_bytes())
+        self.cli("process", recipe, "--clip", self.row["clip_id"])
+        self.assertEqual(before, Path(lock).read_bytes())
+        self.manifest(dict(self.row, frame_count="48"), alt)
+        self.cli("process", recipe, fails=True)
+        self.cli("process", recipe, "--clip", "alt", fails=True)
+        self.cli("verify", lock, "--clip", "alt", fails=True)
+        self.assertEqual(before, Path(lock).read_bytes())
+        self.manifest(self.row, alt)
+        source.write_bytes(b"modified")
+        self.cli("sync", lock, fails=True)
+        self.cli("verify", lock, fails=True)
+        for change in (dict(si_mean="NaN"), dict(edge_density="2"), dict(source_sha256=""),
+                       dict(analysis_version="obsolete"), dict(pixel_sha256="123")):
+            self.assertRaises(ValueError, self.manifest, dict(pinned, **change), locked=True)
+        self.assertRaises(ValueError, self.manifest, pinned, dict(rows["alt"], source_sha256="f"*64),
+                          locked=True)
+        for key in ("source_sha256", "pixel_sha256"):
+            other = dict(rows["alt"], source_id="b1_syn/other.y4m", group_id="other",
+                         source_sha256="a"*64, pixel_sha256="b"*64)
+            self.assertRaises(ValueError, self.manifest, pinned, dict(other, **{key: pinned[key]}),
+                              locked=True)
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
-    def test_y4m_freeze_and_verify(self):
-        row = self.row
+    def test_metrics_on_known_pixels(self):
+        row = dict(self.row, frame_count="4")
+        path = self.root / "sample.yuv"
+        path.write_bytes(bytes(48) + bytes(16) + bytes([100])*8 + bytes([200])*24)
+        metrics = corpus.analyze(row, path)
+        self.assertEqual(metrics["duplicate_frame_ratio"], "0.333333")
+        self.assertEqual(metrics["luma_mean"], "50.000000")
+        self.assertAlmostEqual(float(metrics["luma_stddev"]), 7500**.5, places=5)
+        self.assertEqual(metrics["scene_cut_count"], "1")
+        for field in ("ti_mean", "ti_p95", "si_mean", "si_p95", "edge_density"):
+            self.assertEqual(float(metrics[field]), 0)
+        path.write_bytes(bytes(24) + bytes([0, 0, 255, 255])*4 + bytes(8))
+        metrics = corpus.analyze(dict(row, frame_count="2"), path)
+        self.assertGreater(float(metrics["edge_density"]), 0)
+        self.assertGreater(float(metrics["ti_mean"]), 0)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
+    def test_native_geometry_and_cadence(self):
         self.sample(4, 4, (bytes([i])*24 for i in range(50)))
         for change in (dict(fps="60"), dict(height="6"), dict(frame_count="48"),
-                       dict(crop="2:0:4:4"), dict(source_sha256="a"*64)):
+                       dict(crop="2:0:4:4"), dict(pixel_sha256="a"*64)):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                corpus.prepare(dict(row, **change), self.root)
-        corpus.prepare(row, self.root)
-        self.assertRaises(ValueError, corpus.verify, row, self.root)
-        name = row["clip_id"]
-        frozen = self.root / "v1.csv"
-        corpus.freeze(self.manifest(row), self.root, frozen)
-        pinned = load(frozen)[name]
-        self.assertTrue(corpus.frozen(pinned))
-        corpus.verify(pinned, self.root)
-        self.assertRaises(FileExistsError, corpus.freeze, self.manifest(row), self.root, frozen)
-        for change in (dict(split="test"), dict(rotate="90"), dict(start_time_ms="101")):
-            self.assertRaises(ValueError, corpus.verify, dict(pinned, **change), self.root)
-        pixels = self.root / "clips" / name / f"{name}.yuv"
-        self.assertEqual(pixels.read_bytes(), b"".join(bytes([i])*24 for i in range(3, 48)))
-        pixels.write_bytes(bytes(45*24))
-        self.assertRaises(ValueError, corpus.verify, pinned, self.root)
+                corpus.prepare(dict(self.row, **change), self.root)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
     def test_crop_then_clockwise_rotation_then_scale(self):
@@ -132,12 +210,11 @@ class CorpusTests(unittest.TestCase):
         ]:
             w, h = ("2", "4") if angle in ("90", "270") else ("4", "2")
             variant = dict(row, rotate=angle, width=w, height=h, clip_id=angle)
-            corpus.prepare(variant, self.root)
-            path = self.root / "clips" / angle / f"{angle}.yuv"
+            sha = corpus.prepare(variant, self.root)
+            path = corpus.clip_path(dict(variant, pixel_sha256=sha), self.root)
             self.assertEqual(path.read_bytes(), bytes(expected))
         scaled = dict(row, rotate="90", scale="lanczos", width="8", height="16")
-        corpus.prepare(scaled, self.root)
-        self.assertTrue(corpus.frozen(corpus.locked_row(scaled, self.root)))
+        self.assertEqual(len(corpus.prepare(scaled, self.root)), 64)
 
 
 if __name__ == "__main__":

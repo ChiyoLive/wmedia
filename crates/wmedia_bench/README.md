@@ -1,6 +1,7 @@
 # wmedia_bench
 
-[Select, prepare and verify benchmark inputs](datasets/README.md) · [中文](datasets/README.zh.md). The proposed validation and test splits remain unscored.
+[Select, prepare and verify benchmark inputs](datasets/README.md) · [中文](datasets/README.zh.md).
+Edit [wmedia-bench.csv](datasets/wmedia-bench.csv) and generate [wmedia-bench.lock.csv](datasets/wmedia-bench.lock.csv) with `tools/corpus.py process`. The validation and test splits remain unscored.
 
 See the [P2.6 protocol](results/tracks_protocol.md) for ZeroLatency, Live and Recording comparisons. The [adaptive B-picture review](results/b_review.md) includes commands for the optional `aq-b` configuration. The [P-picture search review](results/anchor_review.md) compares the new High motion candidates with both earlier paths.
 

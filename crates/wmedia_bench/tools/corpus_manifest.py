@@ -6,10 +6,17 @@ import re
 from fractions import Fraction
 from pathlib import Path
 
-DEFAULT = Path(__file__).resolve().parents[1] / "datasets/v1.csv"
-FIELDS = ("clip_id group_id split category tags provider source_id format_id license "
+DEFAULT = Path(__file__).resolve().parents[1] / "datasets/wmedia-bench.csv"
+FIELDS = ("clip_id group_id content_id split category tags provider source_id format_id license source_quality "
           "start_time_ms frame_count sample_fps crop rotate scale width height fps "
-          "pixel_format source_sha256 pixel_sha256").split()
+          "pixel_format").split()
+ANALYSIS_VERSION = "1"
+LOCK_FIELDS = FIELDS + (
+    "source_sha256 pixel_sha256 source_width source_height source_fps source_codec "
+    "source_pixel_format source_bitrate si_mean si_p95 ti_mean ti_p95 edge_density "
+    "duplicate_frame_ratio scene_cut_count luma_mean luma_stddev analysis_version"
+).split()
+QUALITIES = ("original", "lossless", "lossy", "platform", "unknown")
 SPLITS = ("regression", "dev", "validation", "test")
 CATEGORIES = ("game", "camera", "screen", "animation", "cgi", "avatar", "composite", "synthetic")
 NAME = r"[a-z0-9][a-z0-9_-]*"
@@ -103,17 +110,20 @@ def validate(row):
         raise ValueError("wrong column count")
     if row["split"] not in SPLITS or row["category"] not in CATEGORIES:
         raise ValueError("invalid split or category")
+    if row["source_quality"] not in QUALITIES:
+        raise ValueError("invalid source_quality")
     tags = row["tags"].split(";") if row["tags"] else []
-    names = [row["clip_id"], row["group_id"], *tags]
+    names = [row["clip_id"], row["group_id"], row["content_id"], *tags]
     if len(tags) != len(set(tags)) or not all(re.fullmatch(NAME, s) for s in names):
-        raise ValueError("invalid clip_id, group_id or tags")
+        raise ValueError("invalid clip_id, group_id, content_id or tags")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", row["license"]):
         raise ValueError("expected license identifier or unknown")
     for field in ("start_time_ms", "frame_count", "width", "height"):
         if not re.fullmatch(r"[0-9]+", row[field]) or (field != "start_time_ms" and not int(row[field])):
             raise ValueError(f"invalid {field}")
-    if row["pixel_format"] != "yuv420p" or any(int(row[k]) % 2 for k in ("width", "height")):
-        raise ValueError("expected even dimensions and yuv420p")
+    dimensions = int(row["width"]), int(row["height"])
+    if row["pixel_format"] != "yuv420p" or min(dimensions) < 4 or any(n % 2 for n in dimensions):
+        raise ValueError("analysis requires yuv420p and even dimensions of at least four")
     rate(row["fps"])
     if row["sample_fps"]:
         rate(row["sample_fps"])
@@ -122,32 +132,64 @@ def validate(row):
     if row["scale"] not in ("none", "lanczos", "bilinear", "bicubic"):
         raise ValueError("invalid scale")
     check_geometry(row)
-    for field in ("source_sha256", "pixel_sha256"):
-        if row[field] and not re.fullmatch(r"[0-9a-f]{64}", row[field]):
-            raise ValueError(f"invalid {field}")
     return source_url(row)
 
 
-def load(path):
-    clips, groups, owners, pins = {}, {}, {}, {}
+def validate_lock(row):
+    for field in ("source_sha256", "pixel_sha256"):
+        if not re.fullmatch(r"[0-9a-f]{64}", row[field]):
+            raise ValueError(f"invalid {field}")
+    if row["analysis_version"] != ANALYSIS_VERSION:
+        raise ValueError("analysis version changed, run process")
+    rate(row["source_fps"])
+    for key in ("source_width", "source_height", "source_bitrate"):
+        if key == "source_bitrate" and not row[key]:
+            continue
+        if not re.fullmatch(r"[1-9][0-9]*", row[key]):
+            raise ValueError(f"invalid {key}")
+    if not row["source_codec"] or not row["source_pixel_format"]:
+        raise ValueError("missing source details")
+    check_geometry(row, (int(row["source_width"]), int(row["source_height"])))
+    for key in ("si_mean", "si_p95", "ti_mean", "ti_p95", "edge_density",
+                "duplicate_frame_ratio", "luma_mean", "luma_stddev"):
+        value = float(row[key])
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"invalid {key}")
+    if any(float(row[k]) > 1 for k in ("edge_density", "duplicate_frame_ratio")):
+        raise ValueError("ratio exceeds one")
+    if float(row["luma_mean"]) > 255 or float(row["luma_stddev"]) > 127.5:
+        raise ValueError("invalid 8-bit luma statistics")
+    if not 0 <= int(row["scene_cut_count"]) < int(row["frame_count"]):
+        raise ValueError("invalid scene cut count")
+
+
+def load(path, *, locked=False):
+    clips, groups, contents, owners, pins = {}, {}, {}, {}, {}
     with path.open(encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream, strict=True)
-        if reader.fieldnames != FIELDS:
-            raise ValueError("unexpected CSV header")
+        if reader.fieldnames != (LOCK_FIELDS if locked else FIELDS):
+            raise ValueError(f"{path}: unexpected CSV header")
         for row in reader:
             try:
                 url = validate(row)
-                name, group, split = row["clip_id"], row["group_id"], row["split"]
+                name, group = row["clip_id"], row["group_id"]
+                content, split = row["content_id"], row["split"]
                 if name in clips:
                     raise ValueError("duplicate clip_id")
-                if groups.setdefault(group, split) != split:
-                    raise ValueError(f"group {group} crosses splits")
-                for key in (url, row["source_sha256"], row["pixel_sha256"]):
-                    if key and owners.setdefault(key, group) != group:
-                        raise ValueError("source or identical bytes cross groups")
-                sha = row["source_sha256"]
-                if sha and pins.setdefault((url, row["format_id"]), sha) != sha:
-                    raise ValueError("conflicting source hashes for one rendition")
+                if groups.setdefault(group, content) != content:
+                    raise ValueError(f"group {group} crosses content IDs")
+                if contents.setdefault(content, split) != split:
+                    raise ValueError(f"content {content} crosses splits")
+                if owners.setdefault(url, group) != group:
+                    raise ValueError("source crosses groups")
+                if locked:
+                    validate_lock(row)
+                    sha = row["source_sha256"]
+                    for key in (sha, row["pixel_sha256"]):
+                        if owners.setdefault(key, group) != group:
+                            raise ValueError("identical bytes cross groups")
+                    if pins.setdefault((url, row["format_id"]), sha) != sha:
+                        raise ValueError("conflicting source hashes for one rendition")
                 clips[name] = row
             except ValueError as error:
                 raise ValueError(f"{path}:{reader.line_num}: {error}") from error
