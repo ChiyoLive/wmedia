@@ -86,13 +86,19 @@ fn inverse([a, b, c, d, e, f, g, h]: [i32; 8]) -> [i32; 8] {
 
 #[inline]
 fn transform(mut block: [i32; 64], pass: fn([i32; 8]) -> [i32; 8]) -> [i32; 64] {
-    for row in block.as_chunks_mut::<8>().0 {
-        *row = pass(*row);
+    // Transpose on output so both passes read contiguous rows. Keep
+    // horizontal first because the signed shifts round between passes.
+    let mut columns = [0; 64];
+    for y in 0..8 {
+        let row = pass(std::array::from_fn(|x| block[8 * y + x]));
+        for x in 0..8 {
+            columns[8 * x + y] = row[x];
+        }
     }
     for x in 0..8 {
-        let col = pass(std::array::from_fn(|i| block[i * 8 + x]));
-        for i in 0..8 {
-            block[i * 8 + x] = col[i];
+        let col = pass(std::array::from_fn(|y| columns[8 * x + y]));
+        for y in 0..8 {
+            block[8 * y + x] = col[y];
         }
     }
     block
@@ -381,6 +387,26 @@ impl super::Component {
             }
         }
         pattern
+    }
+}
+
+#[test]
+fn transposed_passes_preserve_axis_order_and_signed_rounding() {
+    for pass in [forward, inverse] {
+        for k in 0..64 {
+            let mut src = std::array::from_fn(|i| (i * 97 % 511) as i32 - 255);
+            src[k] = if k % 2 == 0 { -255 } else { 255 };
+            let actual = transform(src, pass);
+            for row in src.as_chunks_mut::<8>().0 {
+                *row = pass(*row);
+            }
+            for x in 0..8 {
+                let col = pass(std::array::from_fn(|i| src[i * 8 + x]));
+                for y in 0..8 {
+                    assert_eq!(actual[y * 8 + x], col[y]);
+                }
+            }
+        }
     }
 }
 
