@@ -182,22 +182,38 @@ impl Picture {
         // Scale vector signalling alone. Keep partition/intra screening
         // and the SATD distortion scale independent of the multiplier.
         let motion_rate = u32::from(self.search_policy.p_vector_rate);
-        let mut best = u32::MAX;
-        for shape in [
-            Shape::Whole,
-            Shape::Horizontal,
-            Shape::Vertical,
-            Shape::Quads,
-        ] {
-            if shape != Shape::Whole && (!detailed || count == 1) {
-                continue;
+        // Each split partition pays at least two bits for its vector.
+        // Independent quadrant minima ignore the predictor, so their sum
+        // is a lower bound even when later vectors change the predictor.
+        let floor = if detailed && count > 1 {
+            let mut minimum = costs;
+            for (_, d) in &candidates[1..count] {
+                for i in 0..4 {
+                    minimum[i] = minimum[i].min(d[i]);
+                }
             }
-            let mut cost = price
-                * match shape {
-                    Shape::Whole => 1,
-                    Shape::Quads => 9,
-                    _ => 3,
-                };
+            minimum.into_iter().sum::<u32>()
+        } else {
+            0
+        };
+        let min_vector = (bits(Mv::default()) * price * motion_rate + 8) >> 4;
+        let mut best = u32::MAX;
+        // Both overhead and partition count are nondecreasing. A tie
+        // keeps the earlier shape, so this bound covers all later shapes.
+        for (shape, overhead) in [
+            (Shape::Whole, 1),
+            (Shape::Horizontal, 3),
+            (Shape::Vertical, 3),
+            (Shape::Quads, 9),
+        ] {
+            let mut cost = price * overhead;
+            if shape != Shape::Whole
+                && (!detailed
+                    || count == 1
+                    || cost + floor + shape.starts().len() as u32 * min_vector >= best)
+            {
+                break;
+            }
             let mut motion = [Mv::default(); 4];
             let mut delta = motion;
             for &part in shape.starts() {
