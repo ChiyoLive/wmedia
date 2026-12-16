@@ -16,7 +16,7 @@ use crate::Entropy;
 use crate::quant::{Quant, scan};
 use motion::{Mv, Prediction, Shape};
 use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
-use wmedia_dsp::h264::{Block, DspFns, Luma16, forward};
+use wmedia_dsp::h264::{Block, Chroma8, DspFns, Luma16, forward};
 use wmedia_h264::{Error, bits::BitWriter, cavlc};
 
 // H.264 visits the four 8×8 groups in raster order, then four blocks in each.
@@ -72,6 +72,13 @@ struct LumaTrial {
 
 impl LumaTrial {
     fn load(&mut self, luma: &Component, plane: Plane<'_>, x: usize, y: usize) {
+        if x + 16 <= luma.width && y + 16 <= luma.height {
+            for (j, line) in self.src.iter_mut().enumerate() {
+                let start = (y + j) * plane.stride + x;
+                line.copy_from_slice(&plane.data[start..start + 16]);
+            }
+            return;
+        }
         for (j, line) in self.src.iter_mut().enumerate() {
             let offset = (y + j).min(luma.height - 1) * plane.stride + x;
             let w = (luma.width - x).min(16);
@@ -105,14 +112,35 @@ impl LumaTrial {
                     .expect("bounded motion candidate");
             }
         } else {
-            for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
-                let v = p.mv[i / 4];
-                if self.mv == Some(v) {
+            // Every candidate in the P shortlist was scored over the full
+            // macroblock. Reuse that footprint for SIMD interpolation and
+            // copy all quadrants sharing a vector in one pass.
+            let mut tmp = [[0; 16]; 16];
+            for (i, &v) in p.mv.iter().enumerate() {
+                if self.mv == Some(v) || p.mv[..i].contains(&v) {
                     continue;
                 }
-                let block = r.predict(x + dx, y + dy, v, false);
-                for (k, row) in block.as_chunks::<4>().0.iter().enumerate() {
-                    self.pred[dy + k][dx..dx + 4].copy_from_slice(&row.map(|v| v as u8));
+                let rx = (x as i32 * 4 + v.0) as usize;
+                let ry = ((y + r.origin) as i32 * 4 + v.1) as usize;
+                if (rx | ry) & 3 != 0 {
+                    r.dsp
+                        .luma_16x16(r.coded(), [rx, ry], &mut tmp)
+                        .expect("bounded partition candidate");
+                }
+                for (k, &mv) in p.mv.iter().enumerate().skip(i) {
+                    if mv != v {
+                        continue;
+                    }
+                    let (dx, dy) = (k % 2 * 8, k / 2 * 8);
+                    for (j, row) in tmp.iter().enumerate().skip(dy).take(8) {
+                        let line = if (rx | ry) & 3 == 0 {
+                            let off = (ry / 4 + j) * r.stride + rx / 4 + dx;
+                            &r.pixels.data[off..off + 8]
+                        } else {
+                            &row[dx..dx + 8]
+                        };
+                        self.pred[j][dx..dx + 8].copy_from_slice(line);
+                    }
                 }
             }
         }
@@ -469,40 +497,72 @@ impl Component {
         mode: ChromaMode,
     ) -> Chroma {
         // Chroma DC reads only the outer edges of this 8×8 macroblock.
-        let pred = CHROMA.map(|(dx, dy)| {
-            if let Some((r, mv, back, sub)) = reference {
-                let k = dy / 4 * 2 + dx / 4;
-                if let Some(s) = sub {
-                    return s.chroma(r, x + dx, y + dy, k);
+        let mut pred = if let Some((r, mv, None, None)) = reference
+            && mv == [mv[0]; 4]
+        {
+            let pos = [
+                (x as i32 * 8 + mv[0].0) as usize,
+                ((y + r.origin) as i32 * 8 + mv[0].1) as usize,
+            ];
+            r.dsp
+                .chroma_8x8(r.coded(), pos)
+                .expect("bounded chroma candidate")
+        } else {
+            let parts = CHROMA.map(|(dx, dy)| {
+                if let Some((r, mv, back, sub)) = reference {
+                    let k = dy / 4 * 2 + dx / 4;
+                    if let Some(s) = sub {
+                        return s.chroma(r, x + dx, y + dy, k);
+                    }
+                    if let Some((other, motion)) = back
+                        && let Some(v) = motion[k][1]
+                    {
+                        let b = other.predict(x + dx, y + dy, v, true);
+                        let Some(v) = motion[k][0] else { return b };
+                        let a = r.predict(x + dx, y + dy, v, true);
+                        return std::array::from_fn(|i| (a[i] + b[i] + 1) >> 1);
+                    }
+                    return r.predict(x + dx, y + dy, mv[k], true);
                 }
-                if let Some((other, motion)) = back
-                    && let Some(v) = motion[k][1]
-                {
-                    let b = other.predict(x + dx, y + dy, v, true);
-                    let Some(v) = motion[k][0] else { return b };
-                    let a = r.predict(x + dx, y + dy, v, true);
-                    return std::array::from_fn(|i| (a[i] + b[i] + 1) >> 1);
-                }
-                return r.predict(x + dx, y + dy, mv[k], true);
+                self.chroma_pred(x, y, dx, dy, mode)
+            });
+
+            std::array::from_fn(|j| {
+                std::array::from_fn(|i| parts[j / 4 * 2 + i / 4][j % 4 * 4 + i % 4] as u8)
+            })
+        };
+        let src: Chroma8 = std::array::from_fn(|j| {
+            let row = (y + j).min(self.height - 1) * plane.stride;
+            if x + 8 <= self.width {
+                *plane.data[row + x..].first_chunk().unwrap()
+            } else {
+                std::array::from_fn(|i| plane.data[row + (x + i).min(self.width - 1)])
             }
-            self.chroma_pred(x, y, dx, dy, mode)
         });
-        let mut blocks = std::array::from_fn::<_, 4, _>(|i| {
-            let (dx, dy) = CHROMA[i];
-            let src = self.load(plane, x + dx, y + dy);
-            forward(std::array::from_fn(|j| src[j] - pred[i][j]))
-        });
-        let (dc, scaled) = q.chroma_dc(blocks.map(|b| b[0]));
+        let mut blocks = [[0; 16]; 4];
+        let (raw, mask) = self.dsp.chroma_levels(&src, &pred, q.batch(), &mut blocks);
+        let (dc, scaled) = q.chroma_dc(raw);
         for (i, (dx, dy)) in CHROMA.into_iter().enumerate() {
-            blocks[i][0] = 0;
-            let levels = q.quantize(blocks[i]);
-            self.store(
-                x + dx,
-                y + dy,
-                pred[i],
-                q.reconstruct(&levels, Some(scaled[i])),
-            );
-            blocks[i] = scan(&levels);
+            let residual = if mask & (1 << i) != 0 {
+                let recon = q.reconstruct(&blocks[i], Some(scaled[i]));
+                blocks[i] = scan(&blocks[i]);
+                recon
+            } else {
+                // With no AC the inverse adds the same rounded DC to every sample.
+                let delta = (scaled[i] + 32) >> 6;
+                if delta == 0 {
+                    continue;
+                }
+                [delta; 16]
+            };
+            for (j, v) in residual.into_iter().enumerate() {
+                let sample = &mut pred[dy + j / 4][dx + j % 4];
+                *sample = (i32::from(*sample) + v).clamp(0, 255) as u8;
+            }
+        }
+        for (j, row) in pred.iter().enumerate() {
+            let start = (y + j) * self.stride + x;
+            self.pixels[start..start + 8].copy_from_slice(row);
         }
         Chroma { dc, ac: blocks }
     }
@@ -512,27 +572,25 @@ impl Component {
         w: &mut BitWriter,
         x: usize,
         y: usize,
-        coeffs: Option<&[i32]>,
+        coeffs: &[i32],
         cabac: Option<&mut cabac::State>,
         intra: bool,
     ) -> Result<(), Error> {
         let stride = self.stride / 4;
         let i = y / 4 * stride + x / 4;
-        self.counts[i] = if let Some(coeffs) = coeffs {
-            if let Some(state) = cabac {
-                let left = if x > 0 {
-                    self.counts[i - 1] != 0
-                } else {
-                    intra
-                };
-                let top = if y > 0 {
-                    self.counts[i - stride] != 0
-                } else {
-                    intra
-                };
-                self.counts[i] = state.writer(w).residual(coeffs, left, top);
-                return Ok(());
-            }
+        self.counts[i] = if let Some(state) = cabac {
+            let left = if x > 0 {
+                self.counts[i - 1] != 0
+            } else {
+                intra
+            };
+            let top = if y > 0 {
+                self.counts[i - stride] != 0
+            } else {
+                intra
+            };
+            state.writer(w).residual(coeffs, left, top)
+        } else {
             let nc = match (x > 0, y > 0) {
                 (true, true) => (self.counts[i - 1] + self.counts[i - stride]).div_ceil(2),
                 (true, false) => self.counts[i - 1],
@@ -540,8 +598,6 @@ impl Component {
                 _ => 0,
             };
             cavlc::residual(w, coeffs, nc)?
-        } else {
-            0
         };
         Ok(())
     }
@@ -1112,7 +1168,7 @@ impl Picture {
                     .as_deref()
                     .filter(|_| refine && self.inter8_rate != 0)
                     .map(|s| (s, self.inter8_rate));
-                pattern = transform8::encode(trial, qp, &mut big, refine, pricing);
+                pattern = transform8::encode(self.y.dsp, trial, qp, &mut big, refine, pricing);
                 large = pattern != 0;
             } else {
                 mask =
@@ -1329,17 +1385,28 @@ impl Picture {
                     self.y.counts[start..start + 2].fill(u8::from(coded));
                 }
             }
+        } else if pattern & 15 == 0 {
+            self.y.clear_counts(mx, my, 16);
         } else {
-            for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
-                let coded = pattern & (1 << (i / 4)) != 0;
-                self.y.write_block(
-                    w,
-                    mx + dx,
-                    my + dy,
-                    coded.then_some(&luma[i][..]),
-                    state.as_deref_mut(),
-                    intra,
-                )?;
+            // Clear uncoded quadrants before the next block reads its
+            // neighbours. Preserve the H.264 group and block order.
+            for group in 0..4 {
+                if pattern & (1 << group) == 0 {
+                    self.y
+                        .clear_counts(mx + group % 2 * 8, my + group / 2 * 8, 8);
+                    continue;
+                }
+                for i in group * 4..group * 4 + 4 {
+                    let (dx, dy) = LUMA[i];
+                    self.y.write_block(
+                        w,
+                        mx + dx,
+                        my + dy,
+                        &luma[i],
+                        state.as_deref_mut(),
+                        intra,
+                    )?;
+                }
             }
         }
         #[cfg(feature = "residual-stats")]
@@ -1354,13 +1421,17 @@ impl Picture {
                 }
             }
         }
-        for (component, c) in self.uv.iter_mut().zip(chroma) {
+        for (component, c) in self.uv.iter_mut().zip(&chroma) {
+            if !has_ac {
+                component.clear_counts(mx / 2, my / 2, 8);
+                continue;
+            }
             for (i, (dx, dy)) in CHROMA.into_iter().enumerate() {
                 component.write_block(
                     w,
                     mx / 2 + dx,
                     my / 2 + dy,
-                    has_ac.then_some(&c.ac[i][1..]),
+                    &c.ac[i][1..],
                     state.as_deref_mut(),
                     intra,
                 )?;

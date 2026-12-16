@@ -133,46 +133,49 @@ impl Component {
                 self.pixels[(y + j) * self.stride + x..][..N].copy_from_slice(b);
             }
             return sums.iter().sum::<u32>() <= limit;
-        } else if N == 16 {
+        }
+        // A fractional probe always covers a full visible macroblock.
+        let pos = [
+            (x as i32 * scale + mv.0) as usize,
+            ((y + reference.origin) as i32 * scale + mv.1) as usize,
+        ];
+        if N == 16 {
             let mut pred = [[0; 16]; 16];
-            let pos = [
-                (x as i32 * 4 + mv.0) as usize,
-                ((y + reference.origin) as i32 * 4 + mv.1) as usize,
-            ];
             reference
                 .dsp
                 .luma_16x16(reference.coded(), pos, &mut pred)
                 .expect("validated skip");
-            for (j, line) in pred.iter().enumerate() {
-                let start = (y + j) * src.stride + x;
-                let row = &src.data[start..][..16];
-                error += row
-                    .iter()
-                    .zip(line)
-                    .map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2))
-                    .sum::<u32>();
-                if error > limit {
-                    return false;
-                }
-                let start = (y + j) * self.stride + x;
-                self.pixels[start..start + 16].copy_from_slice(line);
-            }
+            self.probe_rows(src, x, y, &pred, limit)
         } else {
-            for j in (y..y + N).step_by(4) {
-                for i in (x..x + N).step_by(4) {
-                    let pred = reference.predict(i, j, mv, N == 8);
-                    let block = self.load(src, i, j);
-                    error += pred
-                        .iter()
-                        .zip(block)
-                        .map(|(&a, b)| a.abs_diff(b).pow(2))
-                        .sum::<u32>();
-                    if error > limit {
-                        return false;
-                    }
-                    self.store(i, j, pred, [0; 16]);
-                }
+            let pred = reference
+                .dsp
+                .chroma_8x8(reference.coded(), pos)
+                .expect("validated skip");
+            self.probe_rows(src, x, y, &pred, limit)
+        }
+    }
+
+    fn probe_rows<const N: usize>(
+        &mut self,
+        src: Plane<'_>,
+        x: usize,
+        y: usize,
+        pred: &[[u8; N]; N],
+        limit: u32,
+    ) -> bool {
+        let mut error = 0;
+        for (j, line) in pred.iter().enumerate() {
+            let row = &src.data[(y + j) * src.stride + x..][..N];
+            error += row
+                .iter()
+                .zip(line)
+                .map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2))
+                .sum::<u32>();
+            if error > limit {
+                return false;
             }
+            let start = (y + j) * self.stride + x;
+            self.pixels[start..start + N].copy_from_slice(line);
         }
         true
     }

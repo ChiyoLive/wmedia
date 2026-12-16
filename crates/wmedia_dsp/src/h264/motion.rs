@@ -67,26 +67,48 @@ pub enum Sampling {
     Staggered,
 }
 
+type Diamond = fn(Plane8<'_>, Window<'_>, usize) -> [u32; 4];
+type Quadrants = fn(&Luma16, Window<'_>) -> [[i32; 2]; 4];
+type ChromaLevels = fn(&Chroma8, &Chroma8, Quant4, &mut [Block; 4]) -> ([i32; 4], u8);
+
 /// Function table selected once when opening an encoder. Kernels operate on
 /// validated blocks, without indirect calls inside the pixel loop.
 pub struct DspFns {
+    forward8: fn([i32; 64]) -> [i32; 64],
+    inverse8: fn([i32; 64]) -> [i32; 64],
     luma: fn(Window<'_>) -> Block,
+    chroma_mb: fn(Window<'_>) -> Chroma8,
     chroma: fn(Window<'_>) -> Block,
     predict_mb: fn(Window<'_>, &mut Luma16),
+    chroma_levels: ChromaLevels,
     levels: fn(&Luma16, &Luma16, Quant4, &mut [Block; 16]) -> u16,
     cost_mb: fn(&Luma16, &Luma16) -> [u32; 4],
+    intra_cost: fn(&Luma16, &[u8; 16], &[u8; 16], u32) -> u32,
+    weak_edge: fn(&mut [u8], usize, bool, u8, [u8; 4], bool),
     weak_luma: fn(&mut [u8], usize, bool, u8, u8),
+    diamond: Option<Diamond>,
+    quadrants: Option<Quadrants>,
+    cross: Option<fn(Plane8<'_>, Window<'_>) -> [u32; 9]>,
     integer16: fn(Plane8<'_>, Window<'_>, u32) -> u32,
     fractional_sad: fn(Plane8<'_>, Window<'_>, Sampling, u32) -> u32,
 }
 
 static SCALAR: DspFns = DspFns {
+    forward8: |b| transform8(b, forward8),
+    inverse8: |b| transform8(b, inverse8),
     luma: luma_block,
+    chroma_mb,
     chroma: chroma_block,
     predict_mb,
     cost_mb,
+    intra_cost,
+    chroma_levels,
     levels,
     weak_luma,
+    weak_edge,
+    diamond: None,
+    quadrants: None,
+    cross: None,
     integer16: |src, r, limit| integer_sad(src, r, 16, limit),
     fractional_sad,
 };
@@ -108,6 +130,20 @@ impl DspFns {
             return &neon::TABLE;
         }
         Self::scalar()
+    }
+
+    /// H.264 High 8×8 forward integer transform of raster-order
+    /// pixel differences in -255..=255.
+    #[inline]
+    pub fn forward_8x8(&self, block: [i32; 64]) -> [i32; 64] {
+        (self.forward8)(block)
+    }
+
+    /// Inverse 8×8 transform of valid dequantized 8-bit coefficients.
+    /// The caller rounds and shifts by six before adding to the predictor.
+    #[inline]
+    pub fn inverse_8x8(&self, block: [i32; 64]) -> [i32; 64] {
+        (self.inverse8)(block)
     }
 
     /// Predict a 4×4 luma block. Coordinates are absolute quarter samples.
@@ -134,6 +170,78 @@ impl DspFns {
         } else {
             (self.chroma)(r)
         })
+    }
+
+    /// Predict one 4:2:0 chroma plane at an absolute eighth-sample position.
+    #[inline]
+    pub fn chroma_8x8(&self, reference: Plane8<'_>, position: [usize; 2]) -> Option<Chroma8> {
+        let r = reference.window(position, 3, 8, 8)?;
+        Some(if r.integer() {
+            std::array::from_fn(|j| *r.plane.data[r.offset(0, j)..].first_chunk::<8>().unwrap())
+        } else {
+            (self.chroma_mb)(r)
+        })
+    }
+
+    /// Optional batch of four full-resolution 16×16 SADs at the given
+    /// distance in pixels, ordered left, right, up and down from the centre.
+    #[inline]
+    pub fn integer_diamond(
+        &self,
+        src: Plane8<'_>,
+        reference: Plane8<'_>,
+        [x, y]: [usize; 2],
+        step: usize,
+    ) -> Option<[u32; 4]> {
+        let kernel = self.diamond?;
+        if src.width != 16 || src.height != 16 || !matches!(step, 1 | 2 | 4) {
+            return None;
+        }
+        let side = 16 + 2 * step;
+        let area = reference.window([x.checked_sub(step)?, y.checked_sub(step)?], 0, side, side)?;
+        Some(kernel(src, area, step))
+    }
+
+    /// Optional sparse integer search for the four 8×8 quadrants.
+    /// The seed is an absolute pixel position. Return offsets from that
+    /// seed in pixels, in raster order. Each pass probes left, right, up
+    /// and down with step 4, 2, then 1. Ties keep the earlier candidate.
+    /// The caller must allow all displacements within seven pixels.
+    #[inline]
+    pub fn quadrant_search(
+        &self,
+        source: &Luma16,
+        reference: Plane8<'_>,
+        [x, y]: [usize; 2],
+    ) -> Option<[[i32; 2]; 4]> {
+        let search = self.quadrants?;
+        // The worst-case displacement is 4 + 2 + 1 in either direction.
+        let area = reference.window([x.checked_sub(7)?, y.checked_sub(7)?], 0, 30, 30)?;
+        Some(search(source, area))
+    }
+
+    /// Optional batch of staggered SADs around an integer position in pixels.
+    /// Order is centre, then left/right/up/down at half and quarter distance.
+    /// Returns None without a batch kernel or a full 16×16 block and halo.
+    #[inline]
+    pub fn staggered_cross(
+        &self,
+        source: Plane8<'_>,
+        reference: Plane8<'_>,
+        position: [usize; 2],
+    ) -> Option<[u32; 9]> {
+        let cross = self.cross?;
+        let r = reference.window(position, 0, 16, 16)?;
+        if source.width != 16
+            || source.height != 16
+            || r.col < 3
+            || r.row < 3
+            || reference.width - r.col < 19
+            || reference.height - r.row < 19
+        {
+            return None;
+        }
+        Some(cross(source, r))
     }
 
     /// Absolute difference against a quarter-sample luma candidate, capped
@@ -219,12 +327,75 @@ impl Window<'_> {
     }
 }
 
+#[inline]
+fn forward8([a, b, c, d, e, f, g, h]: [i32; 8]) -> [i32; 8] {
+    let (s, t, u, v) = (a + h, b + g, c + f, d + e);
+    let (p, q, r, l) = (s + v, t + u, s - v, t - u);
+    let (a, b, c, d) = (a - h, b - g, c - f, d - e);
+    let m = b + c + a + (a >> 1);
+    let n = a - d - c - (c >> 1);
+    let o = a + d - b - (b >> 1);
+    let k = b - c + d + (d >> 1);
+    [
+        p + q,
+        m + (k >> 2),
+        r + (l >> 1),
+        n + (o >> 2),
+        p - q,
+        o - (n >> 2),
+        (r >> 1) - l,
+        (m >> 2) - k,
+    ]
+}
+
+#[inline]
+fn inverse8([a, b, c, d, e, f, g, h]: [i32; 8]) -> [i32; 8] {
+    let (s, t, u, v) = (a + e, a - e, (c >> 1) - g, c + (g >> 1));
+    let (p, q, r, l) = (s + v, t + u, t - u, s - v);
+    let m = -d + f - h - (h >> 1);
+    let n = b + h - d - (d >> 1);
+    let o = -b + h + f + (f >> 1);
+    let k = d + f + b + (b >> 1);
+    let (i, j, x, y) = (m + (k >> 2), n + (o >> 2), (n >> 2) - o, k - (m >> 2));
+    [p + y, q + x, r + j, l + i, l - i, r - j, q - x, p - y]
+}
+
+#[inline]
+fn transform8(mut block: [i32; 64], pass: fn([i32; 8]) -> [i32; 8]) -> [i32; 64] {
+    for row in block.as_chunks_mut::<8>().0 {
+        *row = pass(*row);
+    }
+    for x in 0..8 {
+        let col = pass(std::array::from_fn(|i| block[i * 8 + x]));
+        for i in 0..8 {
+            block[i * 8 + x] = col[i];
+        }
+    }
+    block
+}
+
 fn luma_block(r: Window<'_>) -> Block {
     if r.interior(4, 4) {
         std::array::from_fn(|i| r.luma::<false>(i % 4, i / 4))
     } else {
         std::array::from_fn(|i| r.luma::<true>(i % 4, i / 4))
     }
+}
+
+fn chroma_mb(r: Window<'_>) -> Chroma8 {
+    let mut dst = [[0; 8]; 8];
+    for i in 0..4 {
+        let (x, y) = (i % 2 * 4, i / 2 * 4);
+        let block = chroma_block(Window {
+            col: r.col + x,
+            row: r.row + y,
+            ..r
+        });
+        for j in 0..16 {
+            dst[y + j / 4][x + j % 4] = block[j] as u8;
+        }
+    }
+    dst
 }
 
 fn chroma_block(r: Window<'_>) -> Block {
@@ -287,6 +458,9 @@ fn score<const EDGE: bool>(src: Plane8<'_>, r: Window<'_>, sampling: Sampling, l
     sad
 }
 
+/// One 8×8 plane of a 4:2:0 macroblock in raster order.
+pub type Chroma8 = [[u8; 8]; 8];
+
 /// One raster-order macroblock of 8-bit luma.
 pub type Luma16 = [[u8; 16]; 16];
 
@@ -316,6 +490,46 @@ impl DspFns {
     pub fn satd_16x16(&self, source: &Luma16, prediction: &Luma16) -> [u32; 4] {
         (self.cost_mb)(source, prediction)
     }
+
+    /// Sum minimum DC, horizontal and vertical SATD per 4×4 block, capped at limit.
+    /// For mode screening only. Both outer edges must be available and
+    /// the inner edges come from the source, before reconstruction.
+    #[inline]
+    pub fn intra_satd_16x16(
+        &self,
+        src: &Luma16,
+        left: &[u8; 16],
+        top: &[u8; 16],
+        limit: u32,
+    ) -> u32 {
+        (self.intra_cost)(src, left, top, limit)
+    }
+}
+
+fn intra_cost(src: &Luma16, left: &[u8; 16], top: &[u8; 16], limit: u32) -> u32 {
+    let mut sum = 0;
+    for y in (0..16).step_by(4) {
+        let above = if y == 0 { top } else { &src[y - 1] };
+        for x in (0..16).step_by(4) {
+            let l = |j: usize| {
+                i32::from(if x == 0 {
+                    left[y + j]
+                } else {
+                    src[y + j][x - 1]
+                })
+            };
+            let t = |i: usize| i32::from(above[x + i]);
+            let dc = ((0..4).map(|k| l(k) + t(k)).sum::<i32>() + 4) >> 3;
+            let block: Block = std::array::from_fn(|k| src[y + k / 4][x + k % 4].into());
+            sum += super::satd(block.map(|v| v - dc))
+                .min(super::satd(std::array::from_fn(|k| block[k] - l(k / 4))))
+                .min(super::satd(std::array::from_fn(|k| block[k] - t(k % 4))));
+            if sum >= limit {
+                return limit;
+            }
+        }
+    }
+    sum
 }
 
 fn predict_mb(r: Window<'_>, dst: &mut Luma16) {
@@ -399,6 +613,20 @@ impl Quant4 {
 }
 
 impl DspFns {
+    /// Transform four 4×4 blocks in raster order. Return raw DC values for
+    /// the separate 2×2 transform and a mask of blocks with quantized AC.
+    /// Only marked blocks are written, with their DC slot set to zero.
+    #[inline]
+    pub fn chroma_levels(
+        &self,
+        src: &Chroma8,
+        pred: &Chroma8,
+        q: Quant4,
+        out: &mut [Block; 4],
+    ) -> ([i32; 4], u8) {
+        (self.chroma_levels)(src, pred, q, out)
+    }
+
     /// Subtract, transform and quantize sixteen 4×4 luma blocks in H.264
     /// syntax order. Only blocks marked nonzero in the return mask are written.
     #[inline]
@@ -413,6 +641,34 @@ impl DspFns {
     }
 }
 
+impl Quant4 {
+    fn quantize(self, coeff: Block) -> Block {
+        std::array::from_fn(|j| {
+            let m = i32::from(self.mul[j % 2 + j / 4 % 2]);
+            let c = coeff[j];
+            c.signum() * ((c.abs() * m + (1 << self.shift) / 3) >> self.shift)
+        })
+    }
+}
+
+fn chroma_levels(src: &Chroma8, pred: &Chroma8, q: Quant4, out: &mut [Block; 4]) -> ([i32; 4], u8) {
+    let mut mask = 0;
+    let dc = std::array::from_fn(|i| {
+        let mut coeff = super::forward(std::array::from_fn(|j| {
+            let (x, y) = (i % 2 * 4 + j % 4, i / 2 * 4 + j / 4);
+            i32::from(src[y][x]) - i32::from(pred[y][x])
+        }));
+        let dc = std::mem::take(&mut coeff[0]);
+        let values = q.quantize(coeff);
+        if values != [0; 16] {
+            out[i] = values;
+            mask |= 1 << i;
+        }
+        dc
+    });
+    (dc, mask)
+}
+
 fn levels(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
     let mut mask = 0;
     for (i, dst) in out.iter_mut().enumerate() {
@@ -422,11 +678,7 @@ fn levels(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 
             let (a, b) = (y + j / 4, x + j % 4);
             i32::from(src[a][b]) - i32::from(pred[a][b])
         }));
-        let values = std::array::from_fn(|j| {
-            let m = i32::from(q.mul[j % 2 + j / 4 % 2]);
-            let c = coeff[j];
-            c.signum() * ((c.abs() * m + (1 << q.shift) / 3) >> q.shift)
-        });
+        let values = q.quantize(coeff);
         if values != [0; 16] {
             *dst = values;
             mask |= 1 << i;
@@ -516,6 +768,58 @@ impl DspFns {
             (self.weak_luma)(data, stride, vertical, qp, strength);
         }
         Some(())
+    }
+}
+
+impl DspFns {
+    /// Filter an entire weak macroblock boundary. The slice starts at p3.
+    /// Each strength (0..=3) covers four luma lines or two 4:2:0 chroma
+    /// lines. Zero leaves the corresponding lines untouched.
+    #[inline]
+    pub fn weak_edge(
+        &self,
+        pixels: &mut [u8],
+        stride: usize,
+        vertical: bool,
+        qp: u8,
+        strengths: [u8; 4],
+        chroma: bool,
+    ) -> Option<()> {
+        let lines = if chroma { 8 } else { 16 };
+        let (width, height) = if vertical { (8, lines) } else { (lines, 8) };
+        let len = stride.checked_mul(height - 1)?.checked_add(width)?;
+        if stride < width || qp > 51 || strengths.iter().any(|&s| s > 3) {
+            return None;
+        }
+        let data = pixels.get_mut(..len)?;
+        if qp >= 16 {
+            (self.weak_edge)(data, stride, vertical, qp, strengths, chroma);
+        }
+        Some(())
+    }
+}
+
+fn weak_edge(
+    pixels: &mut [u8],
+    stride: usize,
+    vertical: bool,
+    qp: u8,
+    strengths: [u8; 4],
+    chroma: bool,
+) {
+    let (along, step) = if vertical { (stride, 1) } else { (1, stride) };
+    let n = if chroma { 2 } else { 4 };
+    for (k, bs) in strengths.into_iter().enumerate() {
+        if bs == 0 {
+            continue;
+        }
+        for j in k * n..k * n + n {
+            let mut line = std::array::from_fn(|i| pixels[j * along + i * step]);
+            super::deblock(&mut line, qp, bs, chroma);
+            for i in 2..6 {
+                pixels[j * along + i * step] = line[i];
+            }
+        }
     }
 }
 

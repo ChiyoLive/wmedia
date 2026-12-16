@@ -33,8 +33,14 @@ impl Picture {
                         continue;
                     }
                     let luma = (q(prev) + q(idx)).div_ceil(2);
+                    // Chroma QP never exceeds luma QP. Below 16 both
+                    // filters are inactive for the entire edge.
+                    if luma < 16 {
+                        continue;
+                    }
                     let chroma = (Quant::chroma_qp(q(prev)) + Quant::chroma_qp(q(idx))).div_ceil(2);
-                    for offset in (0..16).step_by(4) {
+                    let strengths = std::array::from_fn(|k| {
+                        let offset = k * 4;
                         let (dx, dy) = if vertical {
                             (edge, offset)
                         } else {
@@ -42,7 +48,13 @@ impl Picture {
                         };
                         let (a, b) = (x + dx, y + dy);
                         let i = b / 4 * (self.y.stride / 4) + a / 4;
-                        let base = match (self.motion[prev], self.motion[idx]) {
+                        match (self.motion[prev], self.motion[idx]) {
+                            // Residuals take precedence over motion differences.
+                            (Some(_), Some(_))
+                                if self.y.counts[i] != 0 || self.y.counts[i - block_step] != 0 =>
+                            {
+                                2
+                            }
                             (Some(p), Some(q)) => {
                                 let prev_x = (dx + 16 - usize::from(vertical)) % 16;
                                 let prev_y = (dy + 16 - usize::from(!vertical)) % 16;
@@ -56,22 +68,20 @@ impl Picture {
                             }
                             _ if edge == 0 => 4,
                             _ => 3,
-                        };
-                        let bs = if base < 2
-                            && (self.y.counts[i] != 0 || self.y.counts[i - block_step] != 0)
-                        {
-                            2
-                        } else {
-                            base
-                        };
-                        if bs == 0 {
-                            continue;
                         }
-                        self.y.edge(a, b, vertical, bs, luma, false);
-                        if edge % 8 == 0 {
-                            for c in &mut self.uv {
-                                c.edge(a / 2, b / 2, vertical, bs, chroma, true);
-                            }
+                    });
+                    if strengths == [0; 4] {
+                        continue;
+                    }
+                    let (a, b) = if vertical {
+                        (x + edge, y)
+                    } else {
+                        (x, y + edge)
+                    };
+                    self.y.edge(a, b, vertical, strengths, luma, false);
+                    if edge % 8 == 0 {
+                        for c in &mut self.uv {
+                            c.edge(a / 2, b / 2, vertical, strengths, chroma, true);
                         }
                     }
                 }
@@ -81,41 +91,52 @@ impl Picture {
 }
 
 impl Component {
-    fn edge(&mut self, x: usize, y: usize, vertical: bool, bs: u8, qp: u8, chroma: bool) {
+    fn edge(
+        &mut self,
+        x: usize,
+        y: usize,
+        vertical: bool,
+        strengths: [u8; 4],
+        qp: u8,
+        chroma: bool,
+    ) {
         if qp < 16 {
             return;
         }
-        if !chroma && bs < 4 {
+        // Strength four is uniform across an external intra boundary.
+        if strengths[0] < 4 {
             let start = if vertical {
                 y * self.stride + x - 4
             } else {
                 (y - 4) * self.stride + x
             };
             self.dsp
-                .weak_luma(&mut self.pixels[start..], self.stride, vertical, qp, bs)
+                .weak_edge(
+                    &mut self.pixels[start..],
+                    self.stride,
+                    vertical,
+                    qp,
+                    strengths,
+                    chroma,
+                )
                 .expect("coded edge extent");
             return;
         }
+        debug_assert_eq!(strengths, [4; 4]);
         let (step, along) = if vertical {
             (1, self.stride)
         } else {
             (self.stride, 1)
         };
-        for j in 0..if chroma { 2 } else { 4 } {
+        for j in 0..if chroma { 8 } else { 16 } {
             let start = y * self.stride + x + j * along - 4 * step;
             if vertical {
                 let line = self.pixels[start..].first_chunk_mut::<8>().unwrap();
-                deblock(line, qp, bs, chroma);
+                deblock(line, qp, 4, chroma);
             } else {
                 let mut line = std::array::from_fn(|i| self.pixels[start + i * step]);
-                deblock(&mut line, qp, bs, chroma);
-                let margin = if chroma {
-                    3
-                } else if bs == 4 {
-                    1
-                } else {
-                    2
-                };
+                deblock(&mut line, qp, 4, chroma);
+                let margin = if chroma { 3 } else { 1 };
                 for (i, v) in line.into_iter().enumerate().take(8 - margin).skip(margin) {
                     self.pixels[start + i * step] = v;
                 }

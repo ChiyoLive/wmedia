@@ -167,8 +167,28 @@ impl Picture {
                 }
                 add(self.hints[x / super::motion::STRIP]);
             }
-            for i in 0..4 {
-                add(reference.local_vector(plane, [x, y], i, p.mv[0]));
+            let seed = p.mv[0];
+            let (sx, sy) = ((seed.0 + 2) >> 2, (seed.1 + 2) >> 2);
+            // The unrestricted path needs all three diamond moves to fit
+            // the same ±16-pixel range as local_vector, including the seed.
+            if sx.abs() + 7 <= 16
+                && sy.abs() + 7 <= 16
+                && let Some(offsets) = reference.dsp.quadrant_search(
+                    src,
+                    coded,
+                    [
+                        (x as i32 + sx) as usize,
+                        ((y + reference.origin) as i32 + sy) as usize,
+                    ],
+                )
+            {
+                for [dx, dy] in offsets {
+                    add(Mv((sx + dx) * 4, (sy + dy) * 4));
+                }
+            } else {
+                for i in 0..4 {
+                    add(reference.local_vector(src, [x, y], i, seed));
+                }
             }
         }
         // Scale vector signalling alone. Keep partition/intra screening
@@ -208,12 +228,22 @@ impl Picture {
                         } else {
                             bits(v.minus(pred))
                         };
-                        let error = (0..4).filter(|&k| covers(k)).map(|k| d[k]).sum::<u32>();
+                        let error = match shape {
+                            Shape::Whole => d.into_iter().sum(),
+                            Shape::Horizontal => d[part] + d[part + 1],
+                            Shape::Vertical => d[part] + d[part + 2],
+                            Shape::Quads => d[part],
+                        };
                         (error + ((rate * price * motion_rate + 8) >> 4), v)
                     })
                     .min_by_key(|c| c.0)
                     .unwrap();
                 cost += value;
+                // Remaining partitions only add cost. Preserve the first
+                // shape on ties, including when the last part ties.
+                if cost >= best {
+                    break;
+                }
                 for i in 0..4 {
                     if covers(i) {
                         motion[i] = v;
@@ -260,8 +290,12 @@ impl Picture {
 }
 
 impl Component {
-    fn local_vector(&self, plane: Plane<'_>, [x, y]: [usize; 2], i: usize, seed: Mv) -> Mv {
-        let (bx, by) = (x + i % 2 * 8, y + i / 2 * 8);
+    fn local_vector(&self, src: &Luma16, [x, y]: [usize; 2], i: usize, seed: Mv) -> Mv {
+        // The loaded trial already replicates cropped edges. Gather the
+        // 4x4 samples once and reuse them for every integer candidate.
+        let (dx, dy) = (i % 2 * 8, i / 2 * 8);
+        let samples: [[u8; 4]; 4] =
+            std::array::from_fn(|j| std::array::from_fn(|k| src[dy + 2 * j][dx + 2 * k]));
         let mut best = Mv((seed.0 + 2) & !3, (seed.1 + 2) & !3);
         let mut score = u32::MAX;
         for step in [16, 8, 4] {
@@ -287,17 +321,13 @@ impl Component {
                 {
                     continue;
                 }
+                let start = (ry as usize + dy) * self.stride + rx as usize + dx;
+                let candidate = &self.pixels.data[start..];
                 let mut sad = 0;
-                for dy in (0..8).step_by(2) {
-                    let row = (by + dy).min(self.height - 1) * plane.stride;
-                    let r = ((by + self.origin) as i32 + dy as i32 + v.1 / 4) as usize
-                        * self.stride
-                        + (bx as i32 + v.0 / 4) as usize;
-                    for dx in (0..8).step_by(2) {
-                        sad += u32::from(
-                            plane.data[row + (bx + dx).min(self.width - 1)]
-                                .abs_diff(self.pixels.data[r + dx]),
-                        );
+                for (j, row) in samples.iter().enumerate() {
+                    let other = &candidate[j * 2 * self.stride..][..8];
+                    for k in 0..4 {
+                        sad += u32::from(row[k].abs_diff(other[2 * k]));
                     }
                     if sad >= score {
                         break;
@@ -358,6 +388,16 @@ impl Component {
 
     fn intra_cost(&self, src: &Luma16, [x, y]: [usize; 2], price: u32, limit: u32) -> u32 {
         let mut total = price * 32;
+        if total >= limit {
+            return limit;
+        }
+        if x > 0 && y > 0 {
+            let left = std::array::from_fn(|j| self.pixels[(y + j) * self.stride + x - 1]);
+            let top = self.pixels[(y - 1) * self.stride + x..]
+                .first_chunk()
+                .unwrap();
+            return total + self.dsp.intra_satd_16x16(src, &left, top, limit - total);
+        }
         for (dx, dy) in LUMA {
             let block = super::tile_block(src, dx, dy);
             let left: [i32; 4] = std::array::from_fn(|k| {

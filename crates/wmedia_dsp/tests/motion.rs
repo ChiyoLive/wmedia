@@ -74,12 +74,96 @@ fn every_interpolation_phase_at_borders_and_interior() {
                 let expected =
                     std::array::from_fn(|i| chroma(&data, a + 8 * (i % 4), b + 8 * (i / 4)));
                 assert_eq!(table.chroma_4x4(reference, [a, b]), Some(expected));
+                let (a8, b8) = (x.min(15) * 8 + phase % 8, y.min(15) * 8 + phase / 8);
+                let plane = std::array::from_fn(|j| {
+                    std::array::from_fn(|i| chroma(&data, a8 + 8 * i, b8 + 8 * j) as u8)
+                });
+                assert_eq!(table.chroma_8x8(reference, [a8, b8]), Some(plane));
                 if phase < 16 {
                     let (a, b) = (x * 4 + phase % 4, y * 4 + phase / 4);
                     let expected =
                         std::array::from_fn(|i| luma(&data, a + 4 * (i % 4), b + 4 * (i / 4)));
                     assert_eq!(table.luma_4x4(reference, [a, b]), Some(expected));
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn chroma_dc_is_unrounded_and_only_ac_sets_the_mask() {
+    let pred = [[128; 8]; 8];
+    let q = wmedia_dsp::h264::Quant4::new([13107, 8066, 5243], 15).unwrap();
+    for dsp in [DspFns::scalar(), DspFns::detect()] {
+        let mut src =
+            std::array::from_fn(|y| std::array::from_fn(|x| [0, 127, 129, 255][y / 4 * 2 + x / 4]));
+        let mut blocks = [[-1; 16]; 4];
+        let (dc, mask) = dsp.chroma_levels(&src, &pred, q, &mut blocks);
+        assert_eq!(dc, [-2048, -16, 16, 2032]);
+        assert_eq!(mask, 0);
+        assert_eq!(blocks, [[-1; 16]; 4]);
+        src[5][1] = 0;
+        let (dc, mask) = dsp.chroma_levels(&src, &pred, q, &mut blocks);
+        assert_eq!(dc, [-2048, -16, -113, 2032]);
+        assert_eq!(mask, 4);
+        assert_eq!(blocks[2][0], 0);
+        assert!(blocks[2][1..].iter().any(|&v| v != 0));
+    }
+}
+
+#[test]
+fn staggered_cross_requires_complete_blocks_and_halo() {
+    let pixels = [255; 22 * 22];
+    let source = view(&pixels, 16, 16, 16);
+    let reference = view(&pixels, 22, 22, 22);
+    let dsp = DspFns::detect();
+    for position in [[2, 3], [3, 2], [3, 4], [4, 3], [usize::MAX, 3]] {
+        assert_eq!(dsp.staggered_cross(source, reference, position), None);
+    }
+    assert_eq!(
+        dsp.staggered_cross(view(&pixels, 16, 16, 15), reference, [3, 3]),
+        None
+    );
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        let black = [0; 256];
+        assert_eq!(
+            dsp.staggered_cross(view(&black, 16, 16, 16), reference, [3, 3]),
+            Some([64 * 255; 9])
+        );
+    }
+}
+
+#[test]
+fn weak_filter_mixed_lanes_on_tightly_packed_edges() {
+    // Include opposite gradients, a disabled line and an asymmetric
+    // neighbour test. Each line must be independent after transposition.
+    let lines = [
+        [0, 0, 1, 2, 20, 21, 22, 23],
+        [255, 255, 254, 253, 235, 234, 233, 232],
+        [0, 0, 0, 0, 255, 255, 255, 255],
+        [1, 10, 96, 97, 103, 108, 105, 99],
+    ];
+    for vertical in [false, true] {
+        let stride = if vertical { 8 } else { 4 };
+        let original: [u8; 32] = std::array::from_fn(|i| {
+            if vertical {
+                lines[i / 8][i % 8]
+            } else {
+                lines[i % 4][i / 4]
+            }
+        });
+        for qp in 16..=51 {
+            for strength in 1..=3 {
+                let mut expected = original;
+                let mut actual = original;
+                DspFns::scalar()
+                    .weak_luma(&mut expected, stride, vertical, qp, strength)
+                    .unwrap();
+                DspFns::detect()
+                    .weak_luma(&mut actual, stride, vertical, qp, strength)
+                    .unwrap();
+                assert_eq!(actual, expected, "{vertical} {qp} {strength}");
             }
         }
     }
@@ -120,6 +204,13 @@ fn check_interior(data: &[u8], src: &[u8], height: usize, limit: u32) {
                     "phase {phase}, height {height}, {sampling:?}, limit {cap}"
                 );
             }
+        }
+        if height == 16 {
+            let mut predicted = [[0; 16]; 16];
+            let mut expected = [[0; 16]; 16];
+            detected.luma_16x16(reference, pos, &mut predicted).unwrap();
+            scalar.luma_16x16(reference, pos, &mut expected).unwrap();
+            assert_eq!(predicted, expected, "phase {phase}");
         }
         // Move the 4×4 prediction to the last possible interior origin.
         if height >= 4 {
@@ -168,12 +259,31 @@ proptest! {
         scalar.luma_16x16(plane, [x, y], &mut a).unwrap();
         detected.luma_16x16(plane, [x, y], &mut b).unwrap();
         prop_assert_eq!(a, b);
+        let source = view(&pixels,16,16,16);
+        if let Some(costs) = detected.staggered_cross(source,plane,[3,3]) {
+            let positions = [[12,12],[10,12],[14,12],[12,10],[12,14],[11,12],[13,12],[12,11],[12,13]];
+            for (pos,sad) in positions.into_iter().zip(costs) {
+                prop_assert_eq!(scalar.luma_sad(source,plane,pos,Sampling::Staggered,u32::MAX),Some(sad));
+            }
+        }
+        let left = data[..16].first_chunk().unwrap();
+        let top = data[16..].first_chunk().unwrap();
+        let full = scalar.intra_satd_16x16(&src, left, top, u32::MAX);
+        for cap in [0, full / 2, full, u32::MAX] {
+            prop_assert_eq!(detected.intra_satd_16x16(&src, left, top, cap), full.min(cap));
+        }
         prop_assert_eq!(scalar.satd_16x16(&src, &a), detected.satd_16x16(&src, &b));
         let q = wmedia_dsp::h264::Quant4::new(mul, shift).unwrap();
         let mut expected = [[i32::MIN; 16]; 16];
         let mut actual = expected;
         let mask = scalar.inter_levels(&src, &a, q, &mut expected);
         prop_assert_eq!(detected.inter_levels(&src, &b, q, &mut actual), mask);
+        prop_assert_eq!(actual, expected);
+        let chroma = |p: &[[u8;16];16]| std::array::from_fn(|j| std::array::from_fn(|i| p[j][i]));
+        let mut expected = [[i32::MIN;16];4];
+        let mut actual = expected;
+        let dc_mask = scalar.chroma_levels(&chroma(&src),&chroma(&a),q,&mut expected);
+        prop_assert_eq!(detected.chroma_levels(&chroma(&src),&chroma(&b),q,&mut actual),dc_mask);
         prop_assert_eq!(actual, expected);
     }
 
@@ -346,5 +456,158 @@ fn integer_sad_rejects_at_group_boundaries_without_reading_stride_padding() {
                 Some(total.min(limit))
             );
         }
+    }
+}
+
+#[test]
+fn whole_edges_match_line_filter_with_mixed_strengths() {
+    let mut seed = 123u32;
+    for vertical in [false, true] {
+        for chroma in [false, true] {
+            let lines = if chroma { 8 } else { 16 };
+            let (w, h) = if vertical { (8, lines) } else { (lines, 8) };
+            for stride in [w, w + 7] {
+                let len = (h - 1) * stride + w;
+                let mut src = vec![0; len];
+                let dsp = DspFns::detect();
+                assert_eq!(
+                    dsp.weak_edge(&mut src[..len - 1], stride, vertical, 32, [1; 4], chroma),
+                    None
+                );
+                assert_eq!(
+                    dsp.weak_edge(&mut src, stride, vertical, 32, [1, 2, 4, 3], chroma),
+                    None
+                );
+                for qp in 0..=51 {
+                    for base in [0, 128, 255] {
+                        for bs in [[0, 1, 2, 3], [3, 2, 1, 0], [2; 4], [0; 4]] {
+                            for byte in &mut src {
+                                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                                *byte = (base + (seed >> 27) as i32 - 16).clamp(0, 255) as u8;
+                            }
+                            let mut expected = src.clone();
+                            DspFns::scalar()
+                                .weak_edge(&mut expected, stride, vertical, qp, bs, chroma)
+                                .unwrap();
+                            dsp.weak_edge(&mut src, stride, vertical, qp, bs, chroma)
+                                .unwrap();
+                            assert_eq!(
+                                src, expected,
+                                "vertical={vertical} chroma={chroma} qp={qp} bs={bs:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn quadrant_search_matches_sparse_diamonds() {
+    let dsp = DspFns::detect();
+    let mut seed = 12345u32;
+    let mut rand = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    for stride in [30, 43] {
+        let mut data = vec![0; 29 * stride + 30];
+        for mask in [0, 1, 3, 255] {
+            for _ in 0..32 {
+                data.fill_with(|| rand() & mask);
+                let src = std::array::from_fn(|_| std::array::from_fn(|_| rand() & mask));
+                let r = view(&data, stride, 30, 30);
+                for pos in [[6, 7], [7, 8], [8, 7], [usize::MAX, 7]] {
+                    assert_eq!(dsp.quadrant_search(&src, r, pos), None);
+                }
+                let Some(result) = dsp.quadrant_search(&src, r, [7, 7]) else {
+                    continue;
+                };
+                for (i, offset) in result.into_iter().enumerate() {
+                    let cost = |[dx, dy]: [i32; 2]| {
+                        let mut sad = 0u32;
+                        for y in (i / 2 * 8..i / 2 * 8 + 8).step_by(2) {
+                            for x in (i % 2 * 8..i % 2 * 8 + 8).step_by(2) {
+                                let p = (y + (7 + dy) as usize) * stride + x + (7 + dx) as usize;
+                                sad += u32::from(src[y][x].abs_diff(data[p]));
+                            }
+                        }
+                        sad
+                    };
+                    let mut best = [0, 0];
+                    for step in [4, 2, 1] {
+                        let [a, b] = best;
+                        best = [
+                            best,
+                            [a - step, b],
+                            [a + step, b],
+                            [a, b - step],
+                            [a, b + step],
+                        ]
+                        .into_iter()
+                        .min_by_key(|&p| cost(p))
+                        .unwrap();
+                    }
+                    assert_eq!(offset, best);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_diamond_matches_four_full_sads() {
+    let dsp = DspFns::detect();
+    let src = [255; 16 * 16];
+    let src = view(&src, 16, 16, 16);
+    for step in [1, 2, 4] {
+        let side = 16 + 2 * step;
+        let mut pixels = vec![0; side * side];
+        for pattern in [0, 1] {
+            for (i, b) in pixels.iter_mut().enumerate() {
+                *b = (i * i / 17 * pattern) as u8;
+            }
+            let r = view(&pixels, side, side, side);
+            assert_eq!(dsp.integer_diamond(src, r, [step, step + 1], step), None);
+            assert_eq!(dsp.integer_diamond(src, r, [step - 1, step], step), None);
+            if let Some(sads) = dsp.integer_diamond(src, r, [step, step], step) {
+                for (v, pos) in
+                    sads.into_iter()
+                        .zip([[0, step], [2 * step, step], [step, 0], [step, step * 2]])
+                {
+                    assert_eq!(
+                        DspFns::scalar().luma_sad(
+                            src,
+                            r,
+                            pos.map(|x| x * 4),
+                            Sampling::Full,
+                            u32::MAX
+                        ),
+                        Some(v)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn high_transform_preserves_pass_order_and_signed_rounding() {
+    let scalar = DspFns::scalar();
+    let dsp = DspFns::detect();
+    let mut seed = 199u32;
+    for n in 0..1024 {
+        let residual = std::array::from_fn(|i| {
+            if n < 64 {
+                return if n == i { -255 } else { 0 };
+            }
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed % 511) as i32 - 255
+        });
+        let coeff = scalar.forward_8x8(residual);
+        assert_eq!(dsp.forward_8x8(residual), coeff);
+        let scaled = coeff.map(|v| v * 7);
+        assert_eq!(dsp.inverse_8x8(scaled), scalar.inverse_8x8(scaled));
     }
 }

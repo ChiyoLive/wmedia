@@ -561,16 +561,45 @@ impl Picture {
                     break;
                 }
                 let Mv(a, b) = best;
-                for mv in [
+                let candidates = [
                     Mv(a - step, b),
                     Mv(a + step, b),
                     Mv(a, b - step),
                     Mv(a, b + step),
-                ] {
-                    // After a move one neighbour is the old centre.
-                    // Its score cannot improve as the bound tightens.
-                    if mv != prior {
-                        evaluate(mv, &mut best, &mut lowest);
+                ];
+                // A full diamond shares all sixteen source loads. A clipped
+                // search still uses the original bounded individual costs.
+                if a.abs() + step <= 4 * reference.range()
+                    && b.abs() + step <= 4 * reference.vertical_range()
+                    && let Some(sads) = r.dsp.integer_diamond(
+                        source,
+                        coded,
+                        [
+                            (x as i32 + a / 4) as usize,
+                            ((y + r.origin) as i32 + b / 4) as usize,
+                        ],
+                        (step / 4) as usize,
+                    )
+                {
+                    for (mv, sad) in candidates.into_iter().zip(sads) {
+                        let cost = sad
+                            + vector_cost(
+                                mv,
+                                predictor,
+                                price,
+                                self.search_policy.zero_penalty,
+                                false,
+                            );
+                        if cost < lowest {
+                            best = mv;
+                            lowest = cost;
+                        }
+                    }
+                } else {
+                    for mv in candidates {
+                        if mv != prior {
+                            evaluate(mv, &mut best, &mut lowest);
+                        }
                     }
                 }
                 prior = Mv(a, b);
@@ -673,7 +702,15 @@ impl Picture {
         (price, zero_penalty): (u32, i8),
     ) -> Mv {
         let coded = self.y.coded();
-        let cost = |mv: Mv, sparse: bool, stop: u32| {
+        let cross = self.y.dsp.staggered_cross(
+            source,
+            coded,
+            [
+                (x as i32 + integer.0 / 4) as usize,
+                ((y + self.y.origin) as i32 + integer.1 / 4) as usize,
+            ],
+        );
+        let cost = |mv: Mv, sparse: bool, stop: u32, cached: Option<u32>| {
             let (rx, ry) = (4 * x as i32 + mv.0, 4 * (y + self.y.origin) as i32 + mv.1);
             if rx < 0
                 || ry < 0
@@ -694,6 +731,9 @@ impl Picture {
             if bias >= stop {
                 return stop;
             }
+            if let Some(sad) = cached {
+                return bias + sad.min(stop - bias);
+            }
             bias + self
                 .y
                 .dsp
@@ -707,18 +747,24 @@ impl Picture {
                 .expect("bounded fractional candidate")
         };
         let mut best = integer;
-        let mut score = cost(best, true, u32::MAX);
+        let mut score = cost(best, true, u32::MAX, cross.map(|v| v[0]));
         // The predictor is already tested in the half-pel pass. Neither it
         // nor the integer seed can beat a later, lower shortlist score.
         for step in [2, 1] {
             let Mv(a, b) = best;
-            for candidate in [
+            // The second pass moves with its winner. Only the original
+            // integer centre can reuse the four precomputed quarter SADs.
+            let cached = cross.as_ref().filter(|_| best == integer);
+            for (i, candidate) in [
                 Mv(a - step, b),
                 Mv(a + step, b),
                 Mv(a, b - step),
                 Mv(a, b + step),
                 predictor,
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 if score == 0 {
                     break;
                 }
@@ -728,14 +774,19 @@ impl Picture {
                 {
                     continue;
                 }
-                let sad = cost(candidate, true, score);
+                let prior = if i < 4 {
+                    cached.map(|v| v[if step == 2 { 1 + i } else { 5 + i }])
+                } else {
+                    None
+                };
+                let sad = cost(candidate, true, score, prior);
                 if sad < score {
                     score = sad;
                     best = candidate;
                 }
             }
         }
-        if best != integer && cost(best, false, limit) < limit {
+        if best != integer && cost(best, false, limit, None) < limit {
             best
         } else {
             integer

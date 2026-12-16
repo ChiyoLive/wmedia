@@ -1,7 +1,7 @@
 //! MSB-first syntax elements. Readers operate on unescaped RBSP bytes.
 use crate::Error;
 
-/// A bitstream writer with a partial-byte accumulator.
+/// A bitstream writer with a 32-bit output buffer.
 #[derive(Default)]
 pub struct BitWriter {
     bytes: Vec<u8>,
@@ -35,33 +35,32 @@ impl BitWriter {
     /// Payload size if terminated here, including the stop bit and padding.
     /// Emulation prevention may increase this when forming a NAL.
     pub fn rbsp_len(&self) -> usize {
-        self.bytes.len() + 1
+        self.bytes.len() + usize::from(self.used / 8) + 1
     }
 
-    // The accumulator has at most 7 live bits on entry. The largest
+    // The accumulator has at most 31 live bits on entry. The largest
     // Exp-Golomb suffix including its stop bit is 33 bits.
     #[inline]
     fn put(&mut self, value: u64, width: u8) {
         self.pending = (self.pending << width) | value;
         self.used += width;
-        while self.used >= 8 {
-            self.used -= 8;
-            self.bytes.push((self.pending >> self.used) as u8);
+        // A 33-bit suffix following 31 buffered bits fills two words.
+        while self.used >= 32 {
+            self.used -= 32;
+            let word = (self.pending >> self.used) as u32;
+            self.bytes.extend_from_slice(&word.to_be_bytes());
         }
     }
 
     /// Pad with one bits for cabac_alignment_one_bit.
     pub fn align_one(&mut self) {
-        while self.used != 0 {
-            self.flag(true);
-        }
+        let n = (8 - self.used % 8) % 8;
+        self.put((1 << n) - 1, n);
     }
 
     /// Pad with zeroes up to the next byte boundary (for I_PCM).
     pub fn align_zero(&mut self) {
-        if self.used != 0 {
-            self.put(0, 8 - self.used);
-        }
+        self.put(0, (8 - self.used % 8) % 8);
     }
 
     /// Keep an append-only trial encoding only when accepted and within its bit budget.
@@ -96,6 +95,7 @@ impl BitWriter {
     }
 
     /// Write an unsigned fixed field. Rejects out-of-range values and widths over 32.
+    #[inline]
     pub fn bits(&mut self, value: u32, width: u8) -> Result<(), Error> {
         if width > 32 || u64::from(value) >= 1u64 << width {
             return Err(Error::Range);
@@ -124,9 +124,10 @@ impl BitWriter {
     /// Append rbsp_trailing_bits and return byte-aligned data.
     pub fn finish_rbsp(mut self) -> Vec<u8> {
         self.flag(true);
-        if self.used != 0 {
-            self.put(0, 8 - self.used);
-        }
+        self.align_zero();
+        let tail = (self.pending as u32).to_be_bytes();
+        self.bytes
+            .extend_from_slice(&tail[4 - usize::from(self.used / 8)..]);
         self.bytes
     }
 }
@@ -266,6 +267,59 @@ mod tests {
             assert_eq!(len, buf.len());
             assert_eq!(buf.len(), 1 + usize::from(bits) / 8);
             assert_eq!(buf.last(), Some(&(128 >> (bits % 8))));
+        }
+    }
+
+    #[test]
+    fn consecutive_maximum_codes_at_word_boundary() {
+        let mut w = BitWriter::default();
+        w.bits(0x7fff_ffff, 31).unwrap();
+        w.ue(u32::MAX);
+        w.se(i32::MIN);
+        w.ue(u32::MAX);
+        let data = w.finish_rbsp();
+        let mut reader = BitReader::new(&data);
+        assert_eq!(reader.bits(31), Ok(0x7fff_ffff));
+        assert_eq!(reader.ue(), Ok(u32::MAX));
+        assert_eq!(reader.se(), Ok(i32::MIN));
+        assert_eq!(reader.ue(), Ok(u32::MAX));
+        assert_eq!(reader.flag(), Ok(true));
+    }
+
+    #[test]
+    fn word_flush_alignment_and_rollback() {
+        for offset in 0..64 {
+            let mut w = BitWriter::default();
+            for _ in 0..offset {
+                w.flag(false);
+            }
+            assert!(
+                !w.try_bounded(12, |w| {
+                    w.bits(u32::MAX, 32)?;
+                    w.se(i32::MIN);
+                    Ok(true)
+                })
+                .unwrap()
+            );
+            assert_eq!(w.bit_len(), offset);
+            w.ue(u32::MAX);
+            let pos = w.bit_len();
+            w.align_one();
+            w.bits(0xb3, 8).unwrap();
+            w.bits(5, 3).unwrap();
+            w.align_zero();
+            let size = w.rbsp_len();
+            let bytes = w.finish_rbsp();
+            assert_eq!(bytes.len(), size);
+            let mut r = BitReader::new(&bytes);
+            for _ in 0..offset {
+                assert!(!r.flag().unwrap());
+            }
+            assert_eq!(r.ue(), Ok(u32::MAX));
+            for _ in pos..pos.next_multiple_of(8) {
+                assert!(r.flag().unwrap());
+            }
+            assert_eq!(r.bits(24), Ok(0xb3a080));
         }
     }
 

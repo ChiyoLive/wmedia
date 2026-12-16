@@ -161,72 +161,133 @@ pub(super) struct Writer<'a> {
     w: &'a mut BitWriter,
 }
 
+// The first k+1 bits of low completely determine k renormalization
+// decisions. Build each entry from the one-bit rules in H.264 §9.3.
+// A leading resolved one carries across pending bits from the previous
+// bin. A leading zero resolves those same bits to ones.
+#[derive(Clone, Copy)]
+struct Output {
+    bits: u8,
+    len: u8,
+    pending: u8,
+    high: u8,
+}
+
+const OUTPUT: [Output; 512] = {
+    let mut table = [Output {
+        bits: 0,
+        len: 0,
+        pending: 0,
+        high: 0,
+    }; 512];
+    let mut n = 1;
+    while n <= 7 {
+        let mut index = 0;
+        while index < (2 << n) {
+            let mut low = index << (9 - n);
+            let mut out = table[0];
+            let mut i = 0;
+            while i < n {
+                if low >= 256 && low < 512 {
+                    out.pending += 1;
+                    low -= 256;
+                } else {
+                    let carry = low >= 512;
+                    let top = 1 << out.pending;
+                    out.bits = (out.bits << (out.pending + 1)) | if carry { top } else { top - 1 };
+                    out.len += out.pending + 1;
+                    out.pending = 0;
+                    if carry {
+                        low -= 512;
+                    }
+                }
+                low *= 2;
+                i += 1;
+            }
+            out.high = (low >> 9) as u8;
+            table[(2 << n) + index] = out;
+            index += 1;
+        }
+        n += 1;
+    }
+    table
+};
+
 impl Writer<'_> {
     #[inline]
-    fn emit(&mut self, bit: bool) {
-        if self.s.first {
-            self.s.first = false;
-        } else {
-            self.w.flag(bit);
+    fn output(&mut self, bits: u8, len: u8, pending: u8) {
+        if len == 0 {
+            self.s.outstanding += usize::from(pending);
+            return;
         }
-        if self.s.outstanding != 0 {
-            for _ in 0..self.s.outstanding {
-                self.w.flag(!bit);
+        let mut n = self.s.outstanding;
+        self.s.outstanding = usize::from(pending);
+        let skip = u8::from(self.s.first);
+        self.s.first = false;
+        let top = 1u32 << (len - 1);
+        let carry = u32::from(bits) & top;
+        let suffix = u32::from(bits) & (top - 1);
+        // Long runs are possible even though a single bin shifts at most
+        // seven times. Split only the repeated part of the prefix.
+        if n > 25 {
+            if skip == 0 {
+                self.w.flag(carry != 0);
             }
-            self.s.outstanding = 0;
+            while n >= 32 {
+                self.w
+                    .bits(if carry == 0 { u32::MAX } else { 0 }, 32)
+                    .unwrap();
+                n -= 32;
+            }
+            self.w
+                .bits(if carry == 0 { (1 << n) - 1 } else { 0 }, n as u8)
+                .unwrap();
+            self.w.bits(suffix, len - 1).unwrap();
+            return;
         }
+        let prefix = if carry == 0 {
+            (top << n) - top
+        } else if skip == 0 {
+            carry << n
+        } else {
+            0
+        };
+        self.w.bits(prefix | suffix, len + n as u8 - skip).unwrap();
     }
-    // Resolve carry only when the entire interval is on one side.
+
     #[inline]
     fn renorm(&mut self) {
-        while self.s.range < 256 {
-            match self.s.low {
-                0..=255 => self.emit(false),
-                256..=511 => {
-                    self.s.outstanding += 1;
-                    self.s.low -= 256;
-                }
-                _ => {
-                    self.emit(true);
-                    self.s.low -= 512;
-                }
-            }
-            self.s.low *= 2;
-            self.s.range *= 2;
+        if self.s.range >= 256 {
+            return;
         }
+        let n = self.s.range.leading_zeros() - 23;
+        self.s.range <<= n;
+        let raw = self.s.low << n;
+        let out = OUTPUT[((2 << n) + (raw >> 9)) as usize];
+        self.s.low = (raw & 511) | (u32::from(out.high) << 9);
+        self.output(out.bits, out.len, out.pending);
     }
+
     #[inline]
     fn bin(&mut self, ctx: usize, bit: bool) {
         let model = self.s.models[ctx];
         let state = usize::from(model >> 1);
         let mps = model & 1;
         let lps = u32::from(tables::LPS[state][(self.s.range as usize >> 6) & 3]);
-        self.s.range -= lps;
         let hit = u8::from(bit) == mps;
-        if !hit {
-            self.s.low += self.s.range;
-            self.s.range = lps;
-        }
+        let split = self.s.range - lps;
+        self.s.low += if hit { 0 } else { split };
+        self.s.range = if hit { split } else { lps };
         self.s.models[ctx] =
             2 * tables::NEXT[state][hit as usize] + (mps ^ u8::from(!hit && state == 0));
         self.renorm();
     }
+    #[inline]
     fn bypass(&mut self, bit: bool) {
-        self.s.low *= 2;
-        if bit {
-            self.s.low += self.s.range;
-        }
-        match self.s.low {
-            0..=511 => self.emit(false),
-            512..=1023 => {
-                self.s.outstanding += 1;
-                self.s.low -= 512;
-            }
-            _ => {
-                self.emit(true);
-                self.s.low -= 1024;
-            }
-        }
+        let raw = self.s.low * 2 + if bit { self.s.range } else { 0 };
+        let out = OUTPUT[4 + (raw >> 9) as usize];
+        self.s.low = (raw & 511) | (u32::from(out.high) << 9);
+        self.output(out.bits, out.len, out.pending);
     }
     fn exp(&mut self, mut n: u32, mut k: u32) {
         while n >= 1 << k {
@@ -247,7 +308,7 @@ impl Writer<'_> {
         }
         self.renorm();
         if end {
-            self.emit(self.s.low & 512 != 0);
+            self.output(u8::from(self.s.low & 512 != 0), 1, 0);
             self.w.flag(self.s.low & 256 != 0);
             // The caller supplies the final stop bit and alignment.
             self.s.first = true;
@@ -685,4 +746,130 @@ fn coded_direct_has_distinct_skip_and_type_neighbour_rules() {
     assert_eq!(state.models, expected.models);
     assert_eq!(state.position(&bits), expected.position(&reference));
     assert_eq!(state.low, expected.low);
+}
+
+// Independent one-bit arithmetic reference for the batched encoder.
+#[cfg(test)]
+impl Writer<'_> {
+    #[inline]
+    fn reference_emit(&mut self, bit: bool) {
+        if self.s.first {
+            self.s.first = false;
+        } else {
+            self.w.flag(bit);
+        }
+        if self.s.outstanding != 0 {
+            for _ in 0..self.s.outstanding {
+                self.w.flag(!bit);
+            }
+            self.s.outstanding = 0;
+        }
+    }
+    // Resolve carry only when the entire interval is on one side.
+    #[inline]
+    fn reference_renorm(&mut self) {
+        while self.s.range < 256 {
+            match self.s.low {
+                0..=255 => self.reference_emit(false),
+                256..=511 => {
+                    self.s.outstanding += 1;
+                    self.s.low -= 256;
+                }
+                _ => {
+                    self.reference_emit(true);
+                    self.s.low -= 512;
+                }
+            }
+            self.s.low *= 2;
+            self.s.range *= 2;
+        }
+    }
+    #[inline]
+    fn reference_bin(&mut self, ctx: usize, bit: bool) {
+        let model = self.s.models[ctx];
+        let state = usize::from(model >> 1);
+        let mps = model & 1;
+        let lps = u32::from(tables::LPS[state][(self.s.range as usize >> 6) & 3]);
+        self.s.range -= lps;
+        let hit = u8::from(bit) == mps;
+        if !hit {
+            self.s.low += self.s.range;
+            self.s.range = lps;
+        }
+        self.s.models[ctx] =
+            2 * tables::NEXT[state][hit as usize] + (mps ^ u8::from(!hit && state == 0));
+        self.reference_renorm();
+    }
+    fn reference_bypass(&mut self, bit: bool) {
+        self.s.low *= 2;
+        if bit {
+            self.s.low += self.s.range;
+        }
+        match self.s.low {
+            0..=511 => self.reference_emit(false),
+            512..=1023 => {
+                self.s.outstanding += 1;
+                self.s.low -= 512;
+            }
+            _ => {
+                self.reference_emit(true);
+                self.s.low -= 1024;
+            }
+        }
+    }
+}
+
+#[test]
+fn arithmetic_matches_bitwise_reference() {
+    let mut seed = 7u32;
+    for qp in 0..=51 {
+        let mut a = State::new(qp, qp % 2 == 0);
+        let mut b = a.clone();
+        let mut x = BitWriter::default();
+        let mut y = BitWriter::default();
+        for i in 0..4096 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let bit = seed >> 31 != 0;
+            let ctx = (seed as usize >> 10) % 313;
+            if i % 5 == 0 {
+                a.writer(&mut x).bypass(bit);
+                b.writer(&mut y).reference_bypass(bit);
+            } else {
+                a.writer(&mut x).bin(ctx, bit);
+                b.writer(&mut y).reference_bin(ctx, bit);
+            }
+            assert_eq!(a.models[ctx], b.models[ctx]);
+            assert_eq!(
+                (a.range, a.low, a.first, a.outstanding, x.bit_len()),
+                (b.range, b.low, b.first, b.outstanding, y.bit_len())
+            );
+        }
+        a.writer(&mut x).terminate(true);
+        b.range -= 2;
+        b.low += b.range;
+        b.range = 2;
+        b.writer(&mut y).reference_renorm();
+        let last = b.low;
+        b.writer(&mut y).reference_emit(last & 512 != 0);
+        y.flag(last & 256 != 0);
+        assert_eq!(x.finish_rbsp(), y.finish_rbsp());
+    }
+}
+
+#[test]
+fn long_carry_runs_match_the_bitwise_writer() {
+    for first in [true, false] {
+        for outstanding in [0, 1, 25, 26, 31, 32, 33, 65, 511] {
+            for bit in [true, false] {
+                let mut a = State::new(30, false);
+                a.first = first;
+                a.outstanding = outstanding;
+                let mut b = a.clone();
+                let (mut x, mut y) = (BitWriter::default(), BitWriter::default());
+                a.writer(&mut x).output(u8::from(bit), 1, 0);
+                b.writer(&mut y).reference_emit(bit);
+                assert_eq!(x.finish_rbsp(), y.finish_rbsp());
+            }
+        }
+    }
 }

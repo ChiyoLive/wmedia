@@ -4,12 +4,21 @@ use super::{Block, DspFns, Plane8, Sampling, Window};
 use std::arch::aarch64::*;
 
 pub(super) static TABLE: DspFns = DspFns {
+    forward8: super::SCALAR.forward8,
+    inverse8: super::SCALAR.inverse8,
     luma: predict,
+    chroma_mb: super::chroma_mb,
     chroma,
     predict_mb,
     cost_mb,
+    intra_cost: super::intra_cost,
+    chroma_levels: super::chroma_levels,
     levels,
+    weak_edge: super::weak_edge,
     weak_luma,
+    diamond: None,
+    quadrants: None,
+    cross: None,
     integer16,
     fractional_sad: sad,
 };

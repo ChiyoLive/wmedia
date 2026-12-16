@@ -14,6 +14,10 @@ The [scroll search review](results/scroll_review.md) covers long vertical motion
 
 The [Live cadence and startup review](results/cadence_review.md) measures the cost of near-repeats and the effect of reserving credit for motion in the first GOP.
 
+The [Windows veryfast comparison](results/windows_veryfast.md) gives build and benchmark commands. The [chroma and subpixel follow-up](results/windows_chroma.md) compares the previous native build with the updated portable and native executables on the same inputs. The [AVX2 edge filtering and integer search report](results/windows_simd.md) separates individual kernel speedups from encoding throughput. The [CABAC and transform measurements](results/windows_cabac.md) cover batched arithmetic output, partition reconstruction and AVX2 8×8 transforms.
+
+The [Windows AVX2 review](results/windows_motion.md) compares fractional motion kernels and checks sensitivity to the search cutoff. For supplemental I420 clips, the Rust driver accepts a positive rational frame rate directly, for example `wmedia_bench --track live aq 8000000 1280x720@24000/1001 120 input.yuv`. Each input frame advances the clock by 1001/24000 seconds. The driver reads the given frame count without resampling. Bare `720` and `1080` still mean 60 Hz. Run in a scratch directory because each invocation replaces the stream and timing files. The separate Python comparison protocol retains its existing rate restrictions.
+
 For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records the accepted slice QP after any VBV retries, before macroblock AQ deltas. Use `pts` to join packets to display-order source statistics.
 
 | Variable | Value |

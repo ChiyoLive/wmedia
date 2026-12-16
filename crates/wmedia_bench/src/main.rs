@@ -17,7 +17,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Run {
     dir: PathBuf,
     size: Video,
-    fps: u32,
+    base: TimeBase,
     frames: u32,
     log: File,
     vmaf: bool,
@@ -38,6 +38,15 @@ struct Run {
 }
 
 impl Run {
+    fn frame_rate(&self) -> String {
+        let (duration, scale) = self.base.ratio();
+        if duration == 1 {
+            scale.to_string()
+        } else {
+            format!("{scale}/{duration}")
+        }
+    }
+
     fn planes(&self) -> [(usize, usize); 3] {
         let (w, h) = (
             self.size.width.get() as usize,
@@ -88,7 +97,9 @@ impl Run {
         writeln!(
             self.log,
             "source={source:?} fnv1a64={hash:016x} size={:?} frames={} fps={}",
-            self.size, self.frames, self.fps
+            self.size,
+            self.frames,
+            self.frame_rate()
         )?;
         Ok(())
     }
@@ -119,7 +130,7 @@ impl Run {
         direct: Option<&Path>,
         verify: bool,
     ) -> Result<f64> {
-        let base = TimeBase::new(1, self.fps).ok_or("invalid rate")?;
+        let base = self.base;
         let mut encoder = if let Some(count) = self.slices {
             let open = match self.tools.entropy {
                 wmedia_h264_enc::Entropy::Cabac => H264Encoder::high,
@@ -204,8 +215,12 @@ impl Run {
                 let mut frame = pool.try_acquire().ok_or("pool exhausted")?;
                 for (i, (width, height)) in self.planes().into_iter().enumerate() {
                     let (data, stride) = frame.plane_mut(i).ok_or("missing plane")?;
-                    for row in data.chunks_exact_mut(stride).take(height) {
-                        input.read_exact(&mut row[..width])?;
+                    if stride == width {
+                        input.read_exact(&mut data[..height * width])?;
+                    } else {
+                        for row in data.chunks_exact_mut(stride).take(height) {
+                            input.read_exact(&mut row[..width])?;
+                        }
                     }
                 }
                 let mut frame = frame.freeze();
@@ -367,7 +382,7 @@ impl Run {
                         "--no-deblock"
                     },
                     "--fps",
-                    &self.fps.to_string(),
+                    &self.frame_rate(),
                     "--input-res",
                     &size,
                     "--input-csp",
@@ -383,7 +398,9 @@ impl Run {
                 .ok_or("missing x264 speed")?
                 .parse()?
         };
-        let kbps = fs::metadata(self.dir.join(&path))?.len() as f64 * 8. * f64::from(self.fps)
+        let (duration, scale) = self.base.ratio();
+        let kbps = fs::metadata(self.dir.join(&path))?.len() as f64 * 8. * f64::from(scale)
+            / f64::from(duration)
             / 1000.
             / f64::from(self.frames);
         self.command(
@@ -505,33 +522,35 @@ fn parse_qps(list: &str) -> Result<Vec<u8>> {
 // Encode a single operating point for the external matched-process driver.
 // Bare heights retain the fixed 60 Hz comparison protocol. Explicit
 // formats are for supplemental footage whose native geometry differs.
-fn track_format(value: &str) -> Result<(u32, u32, u32)> {
-    let (w, h, fps) = match value {
-        "720" => (1280, 720, 60),
-        "1080" => (1920, 1080, 60),
+fn track_format(value: &str) -> Result<(u32, u32, TimeBase)> {
+    let (w, h, rate) = match value {
+        "720" => (1280, 720, "60"),
+        "1080" => (1920, 1080, "60"),
         _ => {
             let (size, rate) = value.split_once('@').ok_or("expected WIDTHxHEIGHT@FPS")?;
             let (width, height) = size.split_once('x').ok_or("expected WIDTHxHEIGHT@FPS")?;
-            (width.parse()?, height.parse()?, rate.parse()?)
+            (width.parse()?, height.parse()?, rate)
         }
     };
-    if !(2..=4096).contains(&w)
-        || !(64..=2160).contains(&h)
-        || w % 2 != 0
-        || h % 2 != 0
-        || !matches!(fps, 30 | 60)
-    {
-        return Err("expected even I420 dimensions and 30 or 60 fps".into());
+    if !(2..=4096).contains(&w) || !(64..=2160).contains(&h) || w % 2 != 0 || h % 2 != 0 {
+        return Err("expected even I420 dimensions".into());
     }
-    Ok((w, h, fps))
+    let (scale, duration) = rate.split_once('/').unwrap_or((rate, "1"));
+    let base = TimeBase::new(duration.parse()?, scale.parse()?).ok_or("invalid frame rate")?;
+    Ok((w, h, base))
 }
 
 #[test]
 fn track_formats_preserve_legacy_inputs_and_native_crops() {
-    assert_eq!(track_format("1080").unwrap(), (1920, 1080, 60));
-    assert_eq!(track_format("720").unwrap(), (1280, 720, 60));
-    assert_eq!(track_format("2340x1080@30").unwrap(), (2340, 1080, 30));
-    assert_eq!(track_format("1280x590@30").unwrap(), (1280, 590, 30));
+    let hz = |rate| TimeBase::new(1, rate).unwrap();
+    assert_eq!(track_format("1080").unwrap(), (1920, 1080, hz(60)));
+    assert_eq!(track_format("720").unwrap(), (1280, 720, hz(60)));
+    assert_eq!(track_format("2340x1080@30").unwrap(), (2340, 1080, hz(30)));
+    assert_eq!(track_format("1280x590@30").unwrap(), (1280, 590, hz(30)));
+    assert_eq!(
+        track_format("1920x804@24000/1001").unwrap().2.ratio(),
+        (1001, 24000)
+    );
     for bad in [
         "590",
         "1280x590",
@@ -539,6 +558,9 @@ fn track_formats_preserve_legacy_inputs_and_native_crops() {
         "1920x1079@30",
         "0x0@60",
         "1920x1080@0",
+        "960x540@24/0",
+        "960x540@0/1",
+        "960x540@24/1/2",
     ] {
         assert!(track_format(bad).is_err());
     }
@@ -568,7 +590,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     let mb_tree = name == "aq-tree";
     let mut tools =
         wmedia_bench::coding_tools(if mb_tree { "aq" } else { name }).ok_or("unknown tool set")?;
-    let (width, height, fps) = track_format(arg(3)?)?;
+    let (width, height, base) = track_format(arg(3)?)?;
     let frames = arg(4)?.parse::<u32>()?;
     if frames == 0 {
         return Err("invalid geometry or frame count".into());
@@ -785,7 +807,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             width: width.try_into()?,
             height: height.try_into()?,
         },
-        fps,
+        base,
         frames,
         log: File::create("run.log")?,
         vmaf: false,
@@ -895,7 +917,7 @@ fn main() -> Result<()> {
     let mut run = Run {
         dir,
         size,
-        fps,
+        base,
         frames,
         log,
         vmaf: false,

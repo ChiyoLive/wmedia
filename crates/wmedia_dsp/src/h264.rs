@@ -1,7 +1,7 @@
 //! H.264 motion, transform and filtering kernels.
 
 mod motion;
-pub use motion::{DspFns, Luma16, Plane8, Quant4, Sampling};
+pub use motion::{Chroma8, DspFns, Luma16, Plane8, Quant4, Sampling};
 
 /// Transform block in row-major order.
 pub type Block = [i32; 16];
