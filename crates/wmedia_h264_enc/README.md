@@ -34,6 +34,12 @@ After choosing Live or Recording, call `encoder.set_mb_tree(true)?` before submi
 
 A low-resolution motion search estimates how much future pictures depend on each block. The encoder combines a bounded temporal QP reduction with spatial AQ on reference pictures. It stops propagation at detected cuts, forced and periodic IDRs and bitrate changes. Short tails use only the remaining inputs. The base estimate follows adjacent display frames. With temporal AQ and B pictures enabled, a positive `Tuning::b_dependency_strength` adds protection to the scheduled future P anchor. Each B preview compares its motion matches against the reconstructed past and the source of that future anchor. The strength is in sixteenths of a QP step per full dependency. Zero skips this extra analysis.
 
+## Motion-aware Live startup
+
+Set `tuning.live_startup = Some(Default::default())` for Live ABR with RDO. Before the first IDR, the encoder counts changes of at least 12 luma levels that reach 200% of local detail or immediately precede a near-repeat. It stops at cuts, forced or periodic IDRs and bitrate changes. The first qualifying transition alone earns no adjustment. Each additional one contributes one ninth of the maximum 16 QP steps, rounded down after summing. Short tails keep the same denominator.
+
+This seeds the nominal QP used for feedback. The ordinary IDR offset still applies to the picture. It can trade first-picture detail for more credit on subsequent motion. Reset starts a new measurement. Later IDRs use ordinary feedback. All three parameters are configurable in `tuning::LiveStartup`. The option defaults to off.
+
 ## Optional ABR protection under low credit
 
 With High profile, ABR and mode decision enabled, set `tuning.vbv_skip = Some(Default::default())` before calling `set_tuning`. This opt-in policy increases the P_Skip error tolerance only below 25% credit and at slice QP 46 or above. The tolerance rises linearly with each of credit deficit and QP, reaching a maximum floor of 96 RMS sample units per plane at QP 51 and zero credit. See `tuning::VbvSkip` for all three controls. A retry recomputes the floor using its own QP. Each plane still has to pass its prediction check.

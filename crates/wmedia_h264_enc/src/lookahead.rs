@@ -285,17 +285,52 @@ impl Lookahead {
         self.emit(encoder)
     }
 
+    // Stop at the same boundaries that invalidate a prediction. The
+    // initial input may itself carry a rate change or forced IDR.
+    fn changes(&self, remaining: u32) -> impl Iterator<Item = u32> + '_ {
+        self.queue
+            .iter()
+            .zip(self.queue.iter().skip(1))
+            .take(remaining as usize)
+            .take_while(|(a, b)| !b.force && b.rate.is_none() && !a.preview.cut(&b.preview))
+            .map(|(a, b)| a.preview.distance(&b.preview))
+    }
+
+    fn startup_delta(&self, policy: crate::tuning::LiveStartup, remaining: u32) -> u8 {
+        // A lone jump gives no evidence of sustained motion. Normalize
+        // against a full Live window so short drains remain conservative.
+        // Large differences alone also describe motion over fine,
+        // predictable texture. Count a new picture if motion dominates
+        // its detail or the next input reuses that picture.
+        let mut changes = self.changes(remaining).enumerate().peekable();
+        let mut count = 0usize;
+        while let Some((i, change)) = changes.next() {
+            if change < u32::from(policy.min_change) {
+                continue;
+            }
+            let current = &self.queue[i + 1];
+            if policy.detail_percent == 0
+                || matches!(changes.peek(), Some((_, 0)))
+                || current.preview.changes_faster_than_detail(
+                    &self.queue[i].preview,
+                    &current.frame,
+                    policy.detail_percent,
+                )
+            {
+                count += 1;
+            }
+        }
+        (usize::from(policy.max_qp_delta) * count.saturating_sub(1)
+            / (EncodingMode::Live.lookahead() - 1)) as u8
+    }
+
     // Detect two motion-to-still transitions in display order. Do not
     // assume a fixed source rate or phase, or discard local changes in
     // a near-repeat. This is evidence for a mode decision only.
     fn repeat_cadence(&self, min_change: std::num::NonZeroU8) -> bool {
         let mut moved = false;
         let mut seen = false;
-        for (a, b) in self.queue.iter().zip(self.queue.iter().skip(1)) {
-            if b.force || b.rate.is_some() || a.preview.cut(&b.preview) {
-                break;
-            }
-            let change = a.preview.distance(&b.preview);
+        for change in self.changes(u32::MAX) {
             if moved && change == 0 {
                 if seen {
                     return true;
@@ -548,6 +583,7 @@ impl Lookahead {
                     search,
                     temporal,
                     stationary: false,
+                    startup_delta: 0,
                 },
             )?;
             packet.timing.dts = self.queue[0].dts;
@@ -564,6 +600,13 @@ impl Lookahead {
             self.pending = Some((group, count));
             return Ok(Output::Ready(packet));
         }
+        let startup_delta = if live && idr && encoder.last_qp.is_none() {
+            policy
+                .live_startup
+                .map_or(0, |s| self.startup_delta(s, remaining))
+        } else {
+            0
+        };
         if (idr || !flash)
             && let Some(tree) = &mut self.tree
         {
@@ -594,6 +637,7 @@ impl Lookahead {
             if idr { 0 } else { encoder.position },
             Analysis::Anchor {
                 search,
+                startup_delta,
                 temporal: if flash && !idr {
                     None
                 } else {
@@ -888,4 +932,42 @@ fn cadence_requires_two_motion_repeat_pairs_inside_one_interval() {
         entry.preview.luma.fill(192);
     }
     assert!(!look.repeat_cadence(min));
+}
+
+#[test]
+fn startup_preserves_texture_unless_motion_is_followed_by_reuse() {
+    use wmedia_core::{FramePool, TimeBase};
+    let size = Video {
+        width: 256.try_into().unwrap(),
+        height: 144.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 60).unwrap();
+    let mut enc = H264Encoder::live(size, time, time, 60, crate::RateControl::Crf(27)).unwrap();
+    enc.set_encoding_mode(EncodingMode::Live).unwrap();
+    let look = enc.lookahead.as_mut().unwrap();
+    let mut pool = FramePool::<Yuv420p>::new(size, 6).unwrap();
+    for base in [40, 55, 70, 70, 85, 85] {
+        let mut frame = pool.try_acquire().unwrap();
+        let (bytes, stride) = frame.plane_mut(0).unwrap();
+        for row in bytes.chunks_mut(stride).take(144) {
+            for (x, p) in row[..256].iter_mut().enumerate() {
+                *p = base + ((x / 4) % 2) as u8 * 20;
+            }
+        }
+        look.push(
+            frame.freeze(),
+            false,
+            [None; 2],
+            Default::default(),
+            false,
+            false,
+        );
+    }
+    let mut policy = crate::tuning::LiveStartup::default();
+    // Only the latter two changes precede repeats. The second repeat
+    // cannot protect a frame across the periodic IDR boundary.
+    assert_eq!(look.startup_delta(policy, 4), 0);
+    assert_eq!(look.startup_delta(policy, 5), 1);
+    policy.detail_percent = 0;
+    assert_eq!(look.startup_delta(policy, 5), 3);
 }

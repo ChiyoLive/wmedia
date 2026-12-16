@@ -268,6 +268,30 @@ impl Default for VbvSkip {
     }
 }
 
+/// Reserve ABR credit for sustained motion at the beginning of a Live session.
+/// The adjustment seeds rate feedback and is independent of the IDR offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LiveStartup {
+    /// Minimum mean absolute change between adjacent luma previews (1..=255).
+    pub min_change: u8,
+    /// Unless the picture is immediately repeated, require this much
+    /// change relative to local spatial detail. Zero disables this test.
+    pub detail_percent: u16,
+    /// Increase in nominal QP at full motion density (0..=51).
+    pub max_qp_delta: u8,
+}
+
+impl Default for LiveStartup {
+    fn default() -> Self {
+        Self {
+            min_change: 12,
+            detail_percent: 200,
+            max_qp_delta: 16,
+        }
+    }
+}
+
 /// Codec-local tuning. Start from the measured defaults and override individual values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -280,6 +304,8 @@ pub struct Tuning {
     /// QP steps per full B dependency in sixteenths. Zero disables the
     /// extra analysis. Requires temporal AQ and an actual B group.
     pub b_dependency_strength: u8,
+    /// Optional motion-aware initial QP for Live RDO with ABR.
+    pub live_startup: Option<LiveStartup>,
     /// Optional protection for bursts at coarse QP. None preserves normal
     /// skip thresholds, including on the final VBV retry.
     pub vbv_skip: Option<VbvSkip>,
@@ -301,6 +327,7 @@ impl Default for Tuning {
             dependency_thresholds: [352, 704, 1408],
             b_dependency_strength: 0,
             inter8_rate: 0,
+            live_startup: None,
             vbv_skip: None,
             motion: Default::default(),
             qp: Default::default(),
@@ -351,6 +378,9 @@ impl H264Encoder {
             || tuning
                 .vbv_skip
                 .is_some_and(|v| v.first_qp > 51 || !(1..=100).contains(&v.credit_percent))
+            || tuning
+                .live_startup
+                .is_some_and(|s| s.min_change == 0 || s.max_qp_delta > 51)
             || tuning.motion.p_vector_rate > 16
             || tuning.motion.skip_qp_discount > 51
             || tuning.dependency_thresholds[0] == 0

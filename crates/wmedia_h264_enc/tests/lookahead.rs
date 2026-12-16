@@ -661,6 +661,15 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     let original = e.stream().clone();
     let mut t = e.tuning();
     assert_eq!(t, wmedia_h264_enc::Tuning::default());
+    let mut startup = wmedia_h264_enc::tuning::LiveStartup::default();
+    startup.max_qp_delta = 52;
+    t.live_startup = Some(startup);
+    assert!(e.set_tuning(t).is_err());
+    startup.max_qp_delta = 16;
+    startup.min_change = 0;
+    t.live_startup = Some(startup);
+    assert!(e.set_tuning(t).is_err());
+    t.live_startup = Some(Default::default());
     let mut skip = wmedia_h264_enc::tuning::VbvSkip::default();
     skip.credit_percent = 0;
     t.vbv_skip = Some(skip);
@@ -995,4 +1004,60 @@ fn scroll_search_checks_profile_and_policy_before_changing_state() {
     t.motion.scroll = Some(Default::default());
     encoder.set_tuning(t).unwrap();
     assert_eq!(encoder.tuning(), t);
+}
+
+#[test]
+fn live_startup_seeds_feedback_once_and_respects_queued_boundaries() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let rate = RateControl::Abr {
+        bitrate: 60_000,
+        vbv_buffer: 60_000,
+    };
+    let mut encoder = H264Encoder::high(
+        size(),
+        time(),
+        time(),
+        60,
+        rate,
+        CodingTools {
+            entropy: Entropy::Cabac,
+            mode_decision: true,
+            ..Default::default()
+        },
+        1.try_into().unwrap(),
+    )
+    .unwrap();
+    encoder.set_encoding_mode(EncodingMode::Live).unwrap();
+    encoder.set_rdo(true).unwrap();
+    let mut pool = FramePool::new(size(), 11).unwrap();
+    let mut run = |e: &mut H264Encoder, boundary: usize| {
+        for i in 0..11 {
+            if i == boundary {
+                e.set_bitrate(50_000).unwrap();
+            }
+            e.send(input(&mut pool, i as i64, if i % 2 == 0 { 40 } else { 56 }))
+                .unwrap();
+        }
+        e.finish().unwrap();
+        check(e, 0, true);
+        let first = e.last_qp().unwrap();
+        check(e, 1, false);
+        let second = e.last_qp().unwrap();
+        e.reset().unwrap();
+        e.set_bitrate(60_000).unwrap();
+        (first, second)
+    };
+    let baseline = run(&mut encoder, 11);
+    let mut tuning = encoder.tuning();
+    tuning.live_startup = Some(Default::default());
+    encoder.set_tuning(tuning).unwrap();
+    let full = run(&mut encoder, 11);
+    assert_eq!(full.0, baseline.0 + 16);
+    assert!(full.1 > baseline.1);
+    assert_eq!(run(&mut encoder, 2), baseline);
+    assert_eq!(run(&mut encoder, 5).0, baseline.0 + 5);
+    assert_eq!(run(&mut encoder, 11), full);
+    encoder.set_encoding_mode(EncodingMode::Recording).unwrap();
+    encoder.set_rdo(true).unwrap();
+    assert_eq!(run(&mut encoder, 11), baseline);
 }

@@ -636,6 +636,24 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         tuning.b_prediction.partition_cost =
             Some(v.to_str().ok_or("invalid partition cost")?.parse()?);
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_LIVE_STARTUP") {
+        if track != EncodingMode::Live || !rdo {
+            return Err("motion-aware startup requires Live RDO".into());
+        }
+        let mut policy = wmedia_h264_enc::tuning::LiveStartup::default();
+        let (change, delta) = v
+            .to_str()
+            .and_then(|s| s.split_once(','))
+            .ok_or("expected min_change,max_qp_delta[,detail_percent]")?;
+        policy.min_change = change.parse()?;
+        if let Some((delta, detail)) = delta.split_once(',') {
+            policy.max_qp_delta = delta.parse()?;
+            policy.detail_percent = detail.parse()?;
+        } else {
+            policy.max_qp_delta = delta.parse()?;
+        }
+        tuning.live_startup = Some(policy);
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_VBV_SKIP") {
         if track != EncodingMode::Live {
             return Err("VBV skip requires Live".into());

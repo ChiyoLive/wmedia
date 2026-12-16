@@ -96,6 +96,7 @@ enum Analysis<'a> {
         search: tuning::MotionTuning,
         temporal: Option<&'a [i8]>,
         stationary: bool,
+        startup_delta: u8,
     },
     Bidirectional(Branch, Option<&'a [i8]>, Option<Sibling<'a>>),
 }
@@ -409,17 +410,23 @@ impl H264Encoder {
         } else {
             None
         };
-        let (temporal, stationary, peer, search) = match analysis {
+        let (temporal, stationary, peer, search, startup_delta) = match analysis {
             Analysis::Anchor {
                 temporal,
                 stationary,
                 search,
-            } => (temporal, stationary, None, search),
+                startup_delta,
+            } => (temporal, stationary, None, search, startup_delta),
             Analysis::Bidirectional(_, map, peer) => {
-                (map, false, peer, self.effective_motion_tuning())
+                (map, false, peer, self.effective_motion_tuning(), 0)
             }
         };
-        let nominal = self.rate.start(&frame, idr);
+        // Seed the feedback QP before applying temporary picture offsets.
+        let nominal = self
+            .rate
+            .start(&frame, idr)
+            .saturating_add(startup_delta)
+            .min(51);
         let start = if self.rate.fixed_qp() {
             nominal
         } else {
@@ -675,6 +682,7 @@ impl Encoder for H264Encoder {
                 search: self.effective_motion_tuning(),
                 temporal: None,
                 stationary: false,
+                startup_delta: 0,
             },
         ) {
             Ok(packet) => {
