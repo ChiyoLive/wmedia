@@ -94,7 +94,13 @@ def filters(row):
     ops = []
     if row["sample_fps"]:
         ops.append(f"fps={rate(row['sample_fps'])}")
-    ops.extend([f"trim=start_frame={first}:end_frame={stop}", "showinfo=checksum=0"])
+    if first and not row["sample_fps"]:
+        # Keep the first video PTS as a reference for inspect_frames.
+        # Remove that extra picture before any transforms or output.
+        ops.extend([f"trim=end_frame={stop}", f"select='eq(n,0)+gte(n,{first})'",
+                    "showinfo=checksum=0", "trim=start_frame=1"])
+    else:
+        ops.extend([f"trim=start_frame={first}:end_frame={stop}", "showinfo=checksum=0"])
     if box := crop_box(row):
         x, y, w, h = box
         ops.append(f"crop={w}:{h}:{x}:{y}:exact=1")

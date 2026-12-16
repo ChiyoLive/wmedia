@@ -72,6 +72,20 @@ class CorpusTests(unittest.TestCase):
         self.assertEqual(interval(dict(self.row, fps="60000/1001", start_time_ms="1")), (1, 46))
         self.assertEqual(interval(load(DEFAULT)["screen1080"]), (120, 240))
 
+    def test_native_pts_origin_is_first_picture_not_first_selected_picture(self):
+        def log(*stamps):
+            return "\n".join(["[Parsed_showinfo_1] config in time_base: 1/1000, frame_rate: 30/1",
+                              *(f"[Parsed_showinfo_1] pts: {pts} fmt:yuv420p s:4x4 i:P "
+                                for pts in stamps)])
+
+        row = dict(self.row, frame_count="2")
+        corpus.inspect_frames(row, log(14, 114, 147))
+        corpus.inspect_frames(dict(row, start_time_ms="0"), log(14, 47))
+        # An earlier missing frame or a gap inside the window must still fail.
+        for stamps in ((14, 147, 181), (14, 114, 181)):
+            with self.assertRaisesRegex(ValueError, "non-CFR"):
+                corpus.inspect_frames(row, log(*stamps))
+
     def test_report_does_not_need_media(self):
         with patch("corpus.subprocess.run", side_effect=AssertionError("unexpected process")):
             report = self.cli("report", "--provider", "xiph", "--provider", "wikimedia",

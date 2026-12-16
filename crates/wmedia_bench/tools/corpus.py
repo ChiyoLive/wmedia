@@ -58,11 +58,21 @@ def inspect_frames(row, log):
     info = [line for line in log.splitlines() if "Parsed_showinfo_" in line]
     configs = [m.groups() for line in info if (m := re.search(
         r"config in time_base:\s*([0-9/]+), frame_rate:\s*([0-9/]+)", line))]
-    if len(configs) != 1 or Fraction(configs[0][1]) != fps:
+    if len(configs) != 1 or rate(configs[0][1]) != fps:
         raise ValueError("unexpected or changing frame rate")
-    tick = Fraction(configs[0][0])
+    tick = rate(configs[0][0])
     frames = [line for line in info if " pts:" in line]
-    if tick <= 0 or tick * fps > 1 or len(frames) != stop - first:
+    # Container time zero may precede the first picture (e.g. Opus preroll).
+    # Anchor native timestamps to frame zero, never to the selected window.
+    origin = 0
+    if frames and not row["sample_fps"]:
+        stamp = re.search(r"\bpts:\s*(-?\d+)\b", frames[0])
+        if not stamp:
+            raise ValueError("missing first video timestamp")
+        origin = int(stamp[1])
+        if first:
+            frames = frames[1:]
+    if tick * fps > 1 or len(frames) != stop - first:
         raise ValueError("invalid time base or truncated clip")
     # A remux can carry millisecond timestamps on a much finer time base.
     tolerance = min(Fraction(1, 1000), 1 / (4 * fps))
@@ -78,7 +88,7 @@ def inspect_frames(row, log):
             check_geometry(row, geometry)
         elif current != geometry:
             raise ValueError("changing source dimensions")
-        if abs(int(stamp[1]) * tick - index / fps) > tolerance:
+        if abs((int(stamp[1]) - origin) * tick - index / fps) > tolerance:
             raise ValueError(f"non-CFR timestamp at display index {index}")
 
 
