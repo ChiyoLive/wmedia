@@ -610,6 +610,56 @@ fn small_motion_pairing_respects_mode_rate_control_and_rdo() {
 }
 
 #[test]
+fn repeated_pictures_keep_the_anchor_only_inside_a_confirmed_cadence() {
+    for (enabled, cut) in [(true, false), (false, false), (true, true)] {
+        let mut enc = H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            60,
+            RateControl::Crf(27),
+            wmedia_h264_enc::CodingTools {
+                entropy: wmedia_h264_enc::Entropy::Cabac,
+                mode_decision: true,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        enc.set_encoding_mode(EncodingMode::Recording).unwrap();
+        enc.set_rdo(true).unwrap();
+        enc.set_b_frames(true).unwrap();
+        let mut tuning = enc.tuning();
+        if enabled {
+            tuning.disposable_repeat = Some(Default::default());
+        }
+        enc.set_tuning(tuning).unwrap();
+        let mut pool = FramePool::new(size(), 6).unwrap();
+        for (i, y) in [40, 40, 52, 52, 64, 64].into_iter().enumerate() {
+            if i == 4 && cut {
+                enc.request_idr();
+            }
+            enc.send(input(&mut pool, i as i64, y)).unwrap();
+        }
+        enc.finish().unwrap();
+        for i in 0..6 {
+            let Output::Ready(packet) = enc.receive().unwrap() else {
+                panic!()
+            };
+            assert_eq!(packet.timing.pts, Some(i));
+            assert_eq!(packet.flags.random_access, i == 0 || (cut && i == 4));
+            let nals = wmedia_h264::nal::split_annex_b(&packet.data).unwrap();
+            let disposable = i == 1 && enabled && !cut;
+            assert_eq!(nals.last().unwrap()[0] & 0x60 == 0, disposable);
+            if i == 1 {
+                assert_eq!(enc.last_qp(), Some(if disposable { 34 } else { 25 }));
+            }
+        }
+        assert!(matches!(enc.receive(), Ok(Output::End)));
+    }
+}
+
+#[test]
 fn recording_prices_moving_anchors_and_restarts_on_forced_idr() {
     let mut encoder = H264Encoder::high(
         size(),
@@ -679,6 +729,11 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     t.repeat_feedback = Some(repeat);
     assert!(e.set_tuning(t).is_err());
     t.repeat_feedback = Some(Default::default());
+    let mut disposable = wmedia_h264_enc::tuning::DisposableRepeat::default();
+    disposable.qp_delta = 52;
+    t.disposable_repeat = Some(disposable);
+    assert!(e.set_tuning(t).is_err());
+    t.disposable_repeat = Some(Default::default());
     let mut skip = wmedia_h264_enc::tuning::VbvSkip::default();
     skip.credit_percent = 0;
     t.vbv_skip = Some(skip);
@@ -691,6 +746,44 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     t.motion.p_vector_rate = 17;
     assert!(e.set_tuning(t).is_err());
     t.motion.p_vector_rate = 16;
+    t.structural_rdo = 17;
+    assert!(e.set_tuning(t).is_err());
+    t.structural_rdo = 16;
+    use wmedia_h264_enc::tuning::PanLimit;
+    t.groups.live_motion_run = std::num::NonZeroU8::new(11);
+    assert!(e.set_tuning(t).is_err());
+    t.groups.live_motion_run = std::num::NonZeroU8::new(10);
+    t.groups.pan_limit = Some(PanLimit::PerStep { percent: 101 });
+    assert!(e.set_tuning(t).is_err());
+    t.groups.pan_limit = Some(PanLimit::AnchorPath {
+        percent: 101,
+        pixels: 24.try_into().unwrap(),
+    });
+    assert!(e.set_tuning(t).is_err());
+    t.groups.pan_limit = Some(PanLimit::PerStep { percent: 100 });
+    t.motion.vector_price_cap = 0;
+    assert!(e.set_tuning(t).is_err());
+    t.motion.vector_price_cap = 8;
+    t.motion.inter4_price = 65;
+    assert!(e.set_tuning(t).is_err());
+    t.motion.inter4_price = 64;
+    t.motion.simple_skip_discount = 52;
+    assert!(e.set_tuning(t).is_err());
+    t.motion.simple_skip_discount = 8;
+    let mut abr = wmedia_h264_enc::tuning::AbrTuning::default();
+    abr.step_percent = 0;
+    t.abr = Some(abr);
+    assert!(e.set_tuning(t).is_err());
+    abr.step_percent = 6;
+    abr.recovery_frames = 0;
+    t.abr = Some(abr);
+    assert!(e.set_tuning(t).is_err());
+    t.abr = Some(Default::default());
+    let mut coarse = wmedia_h264_enc::tuning::CoarseSearch::default();
+    coarse.vector_price_cap = 0;
+    t.motion.coarse = Some(coarse);
+    assert!(e.set_tuning(t).is_err());
+    t.motion.coarse = Some(Default::default());
     t.groups.b_cost_divisor = 0;
     assert!(e.set_tuning(t).is_err());
     t.groups.b_cost_divisor = 2;
@@ -855,11 +948,13 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             .build()
             .unwrap(),
     );
-    for (mode, pyramid) in [
-        (EncodingMode::Recording, false),
-        (EncodingMode::Recording, true),
-        (EncodingMode::Live, false),
-        (EncodingMode::Live, true),
+    for (mode, distance, pyramid) in [
+        (EncodingMode::Recording, 1, false),
+        (EncodingMode::Recording, 3, false),
+        (EncodingMode::Recording, 3, true),
+        (EncodingMode::Live, 1, false),
+        (EncodingMode::Live, 3, false),
+        (EncodingMode::Live, 3, true),
     ] {
         let run = |parallel: bool| {
             let mut enc = H264Encoder::high(
@@ -887,12 +982,14 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             enc.set_encoding_mode(mode).unwrap();
             enc.set_rdo(true).unwrap();
             enc.set_mb_tree(true).unwrap();
-            enc.set_max_b_frames(3).unwrap();
+            enc.set_max_b_frames(distance).unwrap();
             enc.set_b_pyramid(pyramid).unwrap();
             let mut policy = enc.tuning();
             policy.groups.anchor_tenths = [10, 11, 12, 12];
             policy.b_dependency_strength = 16;
             policy.inter8_rate = 16;
+            policy.structural_rdo = 16;
+            policy.motion.temporal_seed = true;
             #[cfg(feature = "residual-stats")]
             assert_eq!(enc.residual_bits_q8(), None);
             policy.motion.subpartition_cost = Some(3);

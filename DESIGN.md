@@ -133,6 +133,14 @@ The [downstream test crate](tests/external_codec) depends only on core. The [int
 
 The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Require at least 95% of reference speed and 60 fps at every point. Require PSNR, SSIM and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
 
+Use the [locked public corpus](crates/wmedia_bench/datasets/README.md) to check whether improvements generalize. Keep related content in one split. Tune on development inputs and track regressions on the fixed clips. Reserve validation and test inputs for evaluating frozen candidates. The [development baseline](crates/wmedia_bench/results/development/README.md) preserves the locked rates and frame counts for Live and Recording. ZeroLatency keeps the fixed 60 Hz reference configuration. A missing point fails its curve, including when the encoder exhausts its VBV budget. A faster result on one input cannot offset a miss on another.
+
+On Apple M1 the frozen development baseline at `7216b5f` meets both speed checks at 46/84 Live points and 72/84 Recording points. Requiring all four points and all three quality metrics leaves 2/21 sources in Live and 1/21 in Recording.
+
+The [motion and allocation trials](crates/wmedia_bench/results/motion/README.md) include a ZeroLatency configuration that meets all three quality limits on the six fixed inputs and the throughput limits on both screen inputs. Camera and game throughput remain below target. These experimental settings remain opt-in.
+
+On the [fixed buffered comparison](crates/wmedia_bench/results/buffered/README.md), Live passed 18 of 24 speed points and three of six quality curves. Only the two screen clips met both requirements across the ladder. Recording passed 21 speed points. All six Recording curves exceeded the SSIM limit.
+
 Measurement requirements:
 
 - A fixed set of test sequences (game footage, webcam portraits, screen/text content — covering the main live streaming scenarios).

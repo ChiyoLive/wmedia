@@ -49,6 +49,7 @@ pub(super) struct Controller {
     qp: u8,
     applied_bitrate: Option<u32>,
     feedback: AbrFeedback,
+    pub(super) abr: Option<crate::tuning::AbrTuning>,
 }
 
 impl Controller {
@@ -61,6 +62,7 @@ impl Controller {
             qp: 26,
             applied_bitrate: None,
             feedback: AbrFeedback::Single,
+            abr: None,
         };
         match mode {
             RateControl::Cqp(q) | RateControl::Crf(q) if q > 51 => return Err(Error::Range),
@@ -177,10 +179,22 @@ impl Controller {
         }
     }
 
+    fn abr_qp(&self, capacity: u32) -> u8 {
+        let Some(policy) = self.abr else {
+            return self.qp;
+        };
+        let percent = (self.credit * 100 / u64::from(capacity)) as u8;
+        let extra = policy.release_percent.saturating_sub(percent) / policy.step_percent;
+        self.qp.min(policy.soft_qp.saturating_add(extra))
+    }
+
     pub fn start(&self, frame: &FrameRef<'_, Yuv420p>, idr: bool) -> u8 {
         match self.mode {
             RateControl::Cqp(q) => q,
-            RateControl::Abr { bitrate, .. } => {
+            RateControl::Abr {
+                bitrate,
+                vbv_buffer,
+            } => {
                 // Cold start from pixels per available bit. The first IDR
                 // should leave room for motion before feedback is available.
                 let (n, d) = self.interval.ratio();
@@ -195,7 +209,7 @@ impl Controller {
                     let drop = (6. * (f64::from(previous) / f64::from(bitrate)).log2())
                         .round()
                         .clamp(0., 12.) as u8;
-                    self.qp
+                    self.abr_qp(vbv_buffer)
                         .saturating_sub(if idr { 2 } else { 0 })
                         .saturating_add(drop)
                         .clamp(base - 2, 51)
@@ -294,7 +308,11 @@ impl Controller {
                     goal: budget,
                     all_skip: skipped,
                 } if !idr => (prior + bits, budget + goal(recovery), skipped && all_skip),
-                _ => (bits, goal(24), all_skip),
+                _ => (
+                    bits,
+                    goal(self.abr.map_or(24, |policy| policy.recovery_frames)),
+                    all_skip,
+                ),
             };
             let step = if idr {
                 if bits > target * 16 { 4 } else { 2 }
@@ -337,6 +355,32 @@ impl Controller {
         self.qp = (i32::from(qp) + step).clamp(0, 51) as u8;
         true
     }
+}
+
+#[test]
+fn abr_ceiling_releases_with_credit_without_changing_the_packet_limit() {
+    let mut rc = Controller::new(
+        RateControl::Abr {
+            bitrate: 600_000,
+            vbv_buffer: 600_000,
+        },
+        TimeBase::new(1, 60).unwrap(),
+    )
+    .unwrap();
+    rc.qp = 51;
+    assert_eq!(rc.abr_qp(600_000), 51);
+    rc.abr = Some(Default::default());
+    for (percent, qp) in [(100, 43), (60, 43), (55, 43), (54, 44), (36, 47), (12, 51)] {
+        rc.credit = 6000 * percent;
+        assert_eq!(rc.abr_qp(600_000), qp);
+        let limit = rc.payload_limit(0);
+        assert!(!rc.accept(&mut vec![0; limit + 1], 51, false, false));
+        assert_eq!(rc.payload_limit(0), limit);
+        assert_eq!(rc.qp, 51);
+    }
+    rc.reset();
+    rc.qp = 50;
+    assert_eq!(rc.abr_qp(600_000), 43);
 }
 
 #[test]

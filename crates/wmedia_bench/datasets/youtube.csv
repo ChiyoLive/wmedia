@@ -1,5 +1,0 @@
-clip_id,group_id,split,category,tags,provider,source_id,format_id,license,start_time_ms,frame_count,sample_fps,crop,rotate,scale,width,height,fps,pixel_format,source_sha256,pixel_sha256
-circus-1080,yt-circus,regression,cgi,platform-transcode,youtube,HiV4mL3h-eg,137,unknown,361000,120,,,0,none,1920,1080,30,yuv420p,,2ae022f8bb2012be60a0795099d5ebed7e8f05f6ee0cf3864f299b92984cb9de
-circus-720,yt-circus,regression,cgi,platform-transcode,youtube,HiV4mL3h-eg,136,unknown,361000,120,,,0,none,1280,720,30,yuv420p,,17543c4499f57ff071b194690c5470e0f9968961926cdcacd01b631c5f92e5f1
-dream-1080,yt-dream,regression,animation,platform-transcode,youtube,CU9fCh2Mb5I,271,unknown,20000,120,,,0,none,2340,1080,30,yuv420p,,e548251b46c10c5f593ccc5a14d1c596e6c08ebb0ff99d9fab423b4b3b532d92
-dream-590,yt-dream,regression,animation,platform-transcode,youtube,CU9fCh2Mb5I,136,unknown,20000,120,,,0,none,1280,590,30,yuv420p,,53e6058311087a657726219645ef997a5b88d1b027ea98e5c8a821ebc138ec84

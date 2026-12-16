@@ -131,6 +131,7 @@ impl Picture {
                 && (0..=(reference.rows as i32 - 16) * 4)
                     .contains(&((y + reference.origin) as i32 * 4 + v.1))
         };
+        let costs = candidates[0].1;
         let mut add = |v| {
             if valid(v) && !candidates[..count].iter().any(|(m, _)| *m == v) {
                 candidates[count] = (v, score(v, &mut scratch));
@@ -167,11 +168,18 @@ impl Picture {
                 }
                 add(self.hints[x / super::motion::STRIP]);
             }
+            let least = *costs.iter().min().unwrap();
+            let probe = costs.map(|error| {
+                self.search_policy
+                    .partition_probe
+                    .is_none_or(|p| p.search(error, least, price))
+            });
             let seed = p.mv[0];
             let (sx, sy) = ((seed.0 + 2) >> 2, (seed.1 + 2) >> 2);
             // The unrestricted path needs all three diamond moves to fit
             // the same ±16-pixel range as local_vector, including the seed.
-            if sx.abs() + 7 <= 16
+            if probe == [true; 4]
+                && sx.abs() + 7 <= 16
                 && sy.abs() + 7 <= 16
                 && let Some(offsets) = reference.dsp.quadrant_search(
                     src,
@@ -186,30 +194,48 @@ impl Picture {
                     add(Mv((sx + dx) * 4, (sy + dy) * 4));
                 }
             } else {
-                for i in 0..4 {
-                    add(reference.local_vector(src, [x, y], i, seed));
+                for (i, search) in probe.into_iter().enumerate() {
+                    if search {
+                        add(reference.local_vector(src, [x, y], i, seed));
+                    }
                 }
             }
         }
         // Scale vector signalling alone. Keep partition/intra screening
         // and the SATD distortion scale independent of the multiplier.
         let motion_rate = u32::from(self.search_policy.p_vector_rate);
-        let mut best = u32::MAX;
-        for shape in [
-            Shape::Whole,
-            Shape::Horizontal,
-            Shape::Vertical,
-            Shape::Quads,
-        ] {
-            if shape != Shape::Whole && (!detailed || count == 1) {
-                continue;
+        // Each split partition pays at least two bits for its vector.
+        // Independent quadrant minima ignore the predictor, so their sum
+        // is a lower bound even when later vectors change the predictor.
+        let floor = if detailed && count > 1 {
+            let mut minimum = costs;
+            for (_, d) in &candidates[1..count] {
+                for i in 0..4 {
+                    minimum[i] = minimum[i].min(d[i]);
+                }
             }
-            let mut cost = price
-                * match shape {
-                    Shape::Whole => 1,
-                    Shape::Quads => 9,
-                    _ => 3,
-                };
+            minimum.into_iter().sum::<u32>()
+        } else {
+            0
+        };
+        let min_vector = (bits(Mv::default()) * price * motion_rate + 8) >> 4;
+        let mut best = u32::MAX;
+        // Both overhead and partition count are nondecreasing. A tie
+        // keeps the earlier shape, so this bound covers all later shapes.
+        for (shape, overhead) in [
+            (Shape::Whole, 1),
+            (Shape::Horizontal, 3),
+            (Shape::Vertical, 3),
+            (Shape::Quads, 9),
+        ] {
+            let mut cost = price * overhead;
+            if shape != Shape::Whole
+                && (!detailed
+                    || count == 1
+                    || cost + floor + shape.starts().len() as u32 * min_vector >= best)
+            {
+                break;
+            }
             let mut motion = [Mv::default(); 4];
             let mut delta = motion;
             for &part in shape.starts() {
@@ -530,6 +556,47 @@ impl Picture {
 mod tests {
     use super::*;
     use wmedia_core::Video;
+
+    #[test]
+    fn local_search_reuses_extended_samples_at_a_cropped_corner() {
+        let size = Video {
+            width: 26.try_into().unwrap(),
+            height: 26.try_into().unwrap(),
+        };
+        let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        let mut data = [255; 26 * 30];
+        for y in 16..26 {
+            for x in 16..26 {
+                data[y * 30 + x] = (x * 5 + y * 3) as u8;
+            }
+        }
+        let mut trial = super::super::LumaTrial::default();
+        trial.load(
+            &reference.y,
+            Plane {
+                data: &data,
+                stride: 30,
+            },
+            16,
+            16,
+        );
+        // Only two rows and columns of the last quadrant are visible.
+        // Translate all four quadrants four pixels to the left.
+        for y in 16..32 {
+            for x in 16..32 {
+                reference.y.pixels[y * 32 + x - 4] = data[y.min(25) * 30 + x.min(25)];
+            }
+        }
+        for i in 0..4 {
+            assert_eq!(
+                reference
+                    .y
+                    .local_vector(&trial.src, [16, 16], i, Mv::default()),
+                Mv(-16, 0)
+            );
+        }
+    }
+
     #[test]
     fn intra_probe_prices_local_means_and_requires_strict_improvement() {
         use super::super::{Basis, LumaTrial};

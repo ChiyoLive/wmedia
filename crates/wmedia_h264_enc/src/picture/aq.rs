@@ -4,40 +4,52 @@ use wmedia_core::Plane;
 
 impl Picture {
     pub(crate) fn prepare_aq(&mut self, plane: Plane<'_>) {
-        let cols = self.y.stride / 16;
-        self.offsets.resize(self.motion.len(), 0);
-        let (mut total, mut weight) = (0, 0);
-        for (idx, activity) in self.offsets.iter_mut().enumerate() {
-            let (x, y) = (idx % cols * 16, idx / cols * 16);
-            let w = (self.y.width - x).min(16);
-            let h = (self.y.height - y).min(16);
-            let (mut sum, mut squares) = (0u32, 0u32);
-            for j in y..y + h {
-                let start = j * plane.stride + x;
-                for &sample in &plane.data[start..start + w] {
-                    let v = u32::from(sample);
-                    sum += v;
-                    squares += v * v;
-                }
-            }
-            // At most 256 samples. Both products fit in u32.
-            let n = (w * h) as u32;
-            let variance = (squares * n - sum * sum) / (n * n);
-            *activity = (1 + variance).ilog2() as i8;
-            // Weight the log variance by activity. Uniform areas have no
-            // texture bits to give back, even when they dominate a screen.
-            let a = i32::from(*activity);
-            total += a * a;
-            weight += a;
-        }
-        let mean = ((total + weight / 2) / weight.max(1)) as i8;
-        for activity in &mut self.offsets {
-            // Protect low-variance areas. Limit changes to avoid large
-            // boundary discontinuities and expensive delta signalling.
-            *activity = ((*activity - mean) / 2).clamp(-3, 3);
-        }
+        spatial(&mut self.offsets, plane, self.y.width, self.y.height);
     }
 
+    pub(crate) fn use_spatial(&mut self, offsets: &[i8]) {
+        debug_assert_eq!(offsets.len(), self.motion.len());
+        self.offsets.clear();
+        self.offsets.extend_from_slice(offsets);
+    }
+}
+
+pub(super) fn spatial(offsets: &mut Vec<i8>, plane: Plane<'_>, width: usize, height: usize) {
+    let cols = width.div_ceil(16);
+    offsets.resize(cols * height.div_ceil(16), 0);
+    let (mut total, mut weight) = (0, 0);
+    for (idx, activity) in offsets.iter_mut().enumerate() {
+        let (x, y) = (idx % cols * 16, idx / cols * 16);
+        let w = (width - x).min(16);
+        let h = (height - y).min(16);
+        let (mut sum, mut squares) = (0u32, 0u32);
+        for j in y..y + h {
+            let start = j * plane.stride + x;
+            for &sample in &plane.data[start..start + w] {
+                let v = u32::from(sample);
+                sum += v;
+                squares += v * v;
+            }
+        }
+        // At most 256 samples. Both products fit in u32.
+        let n = (w * h) as u32;
+        let variance = (squares * n - sum * sum) / (n * n);
+        *activity = (1 + variance).ilog2() as i8;
+        // Weight the log variance by activity. Uniform areas have no
+        // texture bits to give back, even when they dominate a screen.
+        let a = i32::from(*activity);
+        total += a * a;
+        weight += a;
+    }
+    let mean = ((total + weight / 2) / weight.max(1)) as i8;
+    for activity in offsets {
+        // Protect low-variance areas. Limit changes to avoid large
+        // boundary discontinuities and expensive delta signalling.
+        *activity = ((*activity - mean) / 2).clamp(-3, 3);
+    }
+}
+
+impl Picture {
     pub(crate) fn apply_temporal(&mut self, offsets: &[i8]) {
         debug_assert!(offsets.len() >= self.offsets.len());
         for (spatial, &temporal) in self.offsets.iter_mut().zip(offsets) {

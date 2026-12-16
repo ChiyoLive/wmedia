@@ -173,6 +173,57 @@ impl Link {
     }
 }
 
+// Trace a P anchor back across up to three queued B pictures. A missing
+// field denotes a boundary, so never extrapolate through it.
+pub(crate) struct MotionPath<'a> {
+    fields: [&'a [Link]; 4],
+    len: usize,
+}
+
+impl<'a> MotionPath<'a> {
+    pub(super) fn new(queue: &'a VecDeque<Entry>, count: usize) -> Self {
+        let mut fields: [&[Link]; 4] = [&[]; 4];
+        for i in 0..=count {
+            fields[i] = &queue[count - i].analysis.links;
+        }
+        Self {
+            fields,
+            len: count + 1,
+        }
+    }
+
+    fn exceeds(&self, cols: usize, percent: u8, pixels: u8) -> bool {
+        let n = self.fields[0].len();
+        let allowed = (n as u64 * u64::from(percent) / 100) as usize;
+        let threshold = 4 * u32::from(pixels);
+        (0..n)
+            .filter_map(|i| self.displacement(i, cols))
+            .filter(|[x, y]| x.unsigned_abs().max(y.unsigned_abs()) > threshold)
+            .nth(allowed)
+            .is_some()
+    }
+
+    pub(crate) fn displacement(&self, index: usize, cols: usize) -> Option<[i32; 2]> {
+        let (mut dx, mut dy) = (0i32, 0i32);
+        for field in &self.fields[..self.len] {
+            // A quarter-resolution pixel spans a quarter of a macroblock.
+            // Round the cumulative displacement only at each field lookup.
+            let x = (index % cols).checked_add_signed(((dx + 2) >> 2) as isize)?;
+            let y = (index / cols).checked_add_signed(((dy + 2) >> 2) as isize)?;
+            if x >= cols {
+                return None;
+            }
+            let link = field.get(y * cols + x)?;
+            if link.weight == 0 {
+                return None;
+            }
+            dx += i32::from(link.dx);
+            dy += i32::from(link.dy);
+        }
+        Some([dx * 16, dy * 16])
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Field {
     links: Vec<Link>,
@@ -181,6 +232,17 @@ pub(super) struct Field {
 }
 
 impl Field {
+    fn pan_exceeds(&self, percent: u8) -> bool {
+        // One preview sample spans four luma pixels. Ignore matches
+        // which could not improve on predicting the local mean.
+        let limit = self.links.len() as u64 * u64::from(percent) / 100;
+        self.links
+            .iter()
+            .filter(|l| l.weight != 0 && l.dx.unsigned_abs().max(l.dy.unsigned_abs()) > 2)
+            .count() as u64
+            > limit
+    }
+
     pub(super) fn offsets(&self) -> Option<&[i8]> {
         (!self.offsets.is_empty()).then_some(&self.offsets)
     }
@@ -471,7 +533,30 @@ pub(super) fn group_limit(
     remaining: u32,
     tuning: crate::tuning::GroupTuning,
 ) -> usize {
-    if queue[0].analysis.costs[0] == 0 {
+    // A long translation can be easy over one step yet leave too few
+    // reliable vectors when the anchor has to cross a group of B pictures.
+    // Step limits treat any large jump as evidence. Path limits allow
+    // cancellation and count only trajectories supported at every step.
+    use crate::tuning::PanLimit;
+    let max_b = match tuning.pan_limit {
+        Some(PanLimit::PerStep { percent }) => queue
+            .iter()
+            .take(max_b + 1)
+            .take_while(|e| !e.analysis.pan_exceeds(percent))
+            .count()
+            .saturating_sub(1),
+        Some(PanLimit::AnchorPath { percent, pixels }) => {
+            let cols = (queue[0].frame.view().size().width.get() as usize).div_ceil(16);
+            let last = max_b.min(queue.len() - 1).min(remaining as usize);
+            (1..=last)
+                .take_while(|&count| {
+                    !MotionPath::new(queue, count).exceeds(cols, percent, pixels.get())
+                })
+                .count()
+        }
+        None => max_b,
+    };
+    if max_b == 0 || queue[0].analysis.costs[0] == 0 {
         return max_b;
     }
     let mut costs = [[0; 4]; HORIZON];
@@ -560,6 +645,91 @@ mod tests {
         assert_eq!(push(4, false), [32, 48, 64, 80]);
         assert_eq!(push(5, true), [0; 4]);
         assert_eq!(push(6, false), [32, 0, 0, 0]);
+    }
+
+    #[test]
+    fn pan_limit_counts_only_supported_long_translations() {
+        let field = Field {
+            links: vec![
+                Link {
+                    dx: -3,
+                    dy: 0,
+                    weight: 180,
+                },
+                Link {
+                    dx: 0,
+                    dy: 5,
+                    weight: 50,
+                },
+                Link {
+                    dx: 2,
+                    dy: -2,
+                    weight: 224,
+                },
+                Link {
+                    dx: 5,
+                    dy: 0,
+                    weight: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(field.pan_exceeds(49));
+        assert!(!field.pan_exceeds(50));
+        assert!(!Field::default().pan_exceeds(0));
+    }
+
+    #[test]
+    fn anchor_pan_limit_counts_supported_paths_and_allows_reversals() {
+        let mut newer = [Link::default(); 4];
+        let mut older = newer;
+        newer[0] = Link {
+            dx: 4,
+            dy: 0,
+            weight: 180,
+        };
+        newer[1] = newer[0];
+        older[1] = newer[0];
+        let path = MotionPath {
+            fields: [&newer, &older, &[], &[]],
+            len: 2,
+        };
+        // One of four blocks travels 32 luma pixels. The other has no
+        // match on its second step. Both comparisons are strict.
+        assert!(path.exceeds(4, 24, 24));
+        assert!(!path.exceeds(4, 25, 24));
+        assert!(!path.exceeds(4, 0, 32));
+        older[1].dx = -4;
+        let reverse = MotionPath {
+            fields: [&newer, &older, &[], &[]],
+            len: 2,
+        };
+        assert!(!reverse.exceeds(4, 0, 1));
+    }
+
+    #[test]
+    fn temporal_seed_tracks_the_displaced_block_and_stops_at_boundaries() {
+        let mut newer = [Link::default(); 6];
+        let mut older = newer;
+        newer[4] = Link {
+            dx: 3,
+            dy: -4,
+            weight: 180,
+        };
+        older[2] = Link {
+            dx: -1,
+            dy: 0,
+            weight: 120,
+        };
+        let mut path = MotionPath {
+            fields: [&newer, &older, &[], &[]],
+            len: 2,
+        };
+        // (3 - 1, -4) preview samples in quarter-luma units.
+        assert_eq!(path.displacement(4, 3), Some([32, -64]));
+        assert_eq!(path.displacement(3, 3), None);
+        path.len = 3;
+        assert_eq!(path.displacement(4, 3), None);
     }
 
     #[test]

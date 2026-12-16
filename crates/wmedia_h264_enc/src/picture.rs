@@ -181,6 +181,7 @@ pub(super) struct Picture {
     #[cfg(feature = "residual-stats")]
     pub(super) residual_q8: [u64; 4],
     pub(crate) inter8_rate: u8,
+    pub(crate) structural_rdo: u8,
     pub(crate) search_policy: crate::tuning::MotionTuning,
     quiet: bool,
     hints: Vec<Mv>,
@@ -647,6 +648,7 @@ impl Picture {
             #[cfg(feature = "residual-stats")]
             residual_q8: [0; 4],
             inter8_rate: 0,
+            structural_rdo: 0,
             search_policy: Default::default(),
             quiet: false,
             hints: vec![Mv::default(); w.div_ceil(motion::STRIP)],
@@ -711,6 +713,7 @@ impl Picture {
         reference: Option<&Self>,
         older: Option<&Self>,
         job: crate::slices::Job<'_>,
+        first: usize,
     ) -> Result<Trial, Error> {
         let crate::slices::Job {
             qp,
@@ -794,7 +797,14 @@ impl Picture {
             }
             let delta = qp as i8 - previous_qp as i8;
             let pred = reference.map(|r| {
-                let mut p = self.search(r, y, [mx, my], idx, tools.subpixel, qp);
+                let mut p = self.search(
+                    r,
+                    y,
+                    [mx, my],
+                    tools.subpixel,
+                    qp,
+                    job.path.map(|p| (p, first + idx)),
+                );
                 if older.is_some() {
                     p.index = motion::Reference::Recent;
                 }
@@ -823,6 +833,19 @@ impl Picture {
                 self.older_candidate(old, idx, recent, &trial.src, qp, decision.inter_cost)
             });
             let (mut candidate, mut challenger) = decision.shortlist(rdo, edge, qp);
+            if self.independent
+                && state.is_none()
+                && tools.mode_decision
+                && qp >= 12
+                && candidate.inter.is_none()
+                && let Some(multiplier) = self.search_policy.cavlc_intra16
+            {
+                trial.load(&self.y, y, mx, my);
+                if u32::from(trial.edge_strength()) <= decision::lambda(qp) * u32::from(multiplier)
+                {
+                    candidate.basis = Basis::Intra16;
+                }
+            }
             if let Some(p) = alternate {
                 // A cached predictor belongs to the most recent reference.
                 trial.mv = None;
@@ -1135,7 +1158,7 @@ impl Picture {
             if basis != Basis::Intra16 {
                 c.writer(w).intra(neighbours, p_slice, false);
             }
-        } else {
+        } else if basis != Basis::Intra16 {
             w.ue(if p_slice { 5 } else { 0 });
         }
         let mut luma = [[0; 16]; 16];
@@ -1180,6 +1203,8 @@ impl Picture {
                 let start = (my + j) * self.y.stride + mx;
                 self.y.pixels[start..start + 16].copy_from_slice(row);
             }
+            let residual_price =
+                price.map(|v| (v * u32::from(self.search_policy.inter4_price) + 8) / 16);
             while mask != 0 {
                 let i = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
@@ -1187,7 +1212,7 @@ impl Picture {
                 let pred = tile_block(&trial.pred, dx, dy);
                 let levels = luma[i];
                 let recon = self.luma.reconstruct(&levels, None);
-                if let Some(cost) = price {
+                if let Some(cost) = residual_price {
                     let src = tile_block(&trial.src, dx, dy);
                     let residual = std::array::from_fn(|j| src[j] - pred[j]);
                     if decision::discard(residual, recon, &levels, cost) {
@@ -1345,6 +1370,15 @@ impl Picture {
             if pattern != 0 || whole.is_some() {
                 c.writer(w).qp_delta(delta, previous_delta);
             }
+        } else if let Some(block) = &whole {
+            // Intra16x16 folds luma AC and chroma CBP into mb_type.
+            let code = 1
+                + u32::from(block.mode)
+                + 4 * u32::from(pattern >> 4)
+                + if pattern & 15 != 0 { 12 } else { 0 };
+            w.ue(code + if p_slice { 5 } else { 0 });
+            w.ue(chroma_mode as u32);
+            w.se(i32::from(delta));
         } else {
             if intra {
                 cavlc::intra_pattern(w, pattern)?;
@@ -1358,19 +1392,33 @@ impl Picture {
         #[cfg(feature = "residual-stats")]
         let start = state.as_deref().map_or(0, |c| c.position(w));
         if let Some(block) = whole {
-            let mut writer = state.as_mut().expect("High requires CABAC").writer(w);
-            let [a, b] = neighbours.map(|n| n.is_none_or(|m| m.pcm || m.luma_dc));
-            self.meta[idx].luma_dc = writer.intra16_residual(&block.dc, a, b) != 0;
-            let pitch = self.y.stride / 4;
-            for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
-                let pos = (my + dy) / 4 * pitch + (mx + dx) / 4;
-                self.y.counts[pos] = if block.ac {
-                    let left = mx + dx == 0 || self.y.counts[pos - 1] != 0;
-                    let top = my + dy == 0 || self.y.counts[pos - pitch] != 0;
-                    writer.intra16_residual(&luma[i][1..], left, top)
+            if let Some(c) = state.as_mut() {
+                let mut writer = c.writer(w);
+                let [a, b] = neighbours.map(|n| n.is_none_or(|m| m.pcm || m.luma_dc));
+                self.meta[idx].luma_dc = writer.intra16_residual(&block.dc, a, b) != 0;
+                let pitch = self.y.stride / 4;
+                for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
+                    let pos = (my + dy) / 4 * pitch + (mx + dx) / 4;
+                    self.y.counts[pos] = if block.ac {
+                        let left = mx + dx == 0 || self.y.counts[pos - 1] != 0;
+                        let top = my + dy == 0 || self.y.counts[pos - pitch] != 0;
+                        writer.intra16_residual(&luma[i][1..], left, top)
+                    } else {
+                        0
+                    };
+                }
+            } else {
+                // The DC block uses the same nC as the upper-left AC block.
+                // The AC counts replace the DC count even for an empty group.
+                self.y.write_block(w, mx, my, &block.dc, None, true)?;
+                if block.ac {
+                    for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
+                        self.y
+                            .write_block(w, mx + dx, my + dy, &luma[i][1..], None, true)?;
+                    }
                 } else {
-                    0
-                };
+                    self.y.clear_counts(mx, my, 16);
+                }
             }
         } else if large {
             let stride = self.y.stride / 4;

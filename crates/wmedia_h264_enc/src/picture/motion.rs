@@ -136,6 +136,7 @@ impl Picture {
         // Allow sparse changes such as a moving cursor. High requires
         // a stationary frame as well as a quiet band.
         let max_changed = self.search_policy.stationary_misses;
+        let mut exact = 0u16;
         self.quiet =
             self.independent && (!self.high || stationary) && r.width >= 64 && r.height >= 32 && {
                 let mut changed = 0u16;
@@ -145,9 +146,10 @@ impl Picture {
                     // Account for the reconstruction error already present
                     // in the local reference, without hiding large changes.
                     let qp = reference.meta[(y / 16) * (r.stride / 16) + x / 16].qp;
-                    if plane.data[y * plane.stride + x].abs_diff(r.pixels[y * r.stride + x])
-                        > qp.saturating_sub(18).clamp(8, 16)
-                    {
+                    let diff =
+                        plane.data[y * plane.stride + x].abs_diff(r.pixels[y * r.stride + x]);
+                    exact += u16::from(diff == 0);
+                    if diff > qp.saturating_sub(18).clamp(8, 16) {
                         changed += 1;
                         if changed > u16::from(max_changed) {
                             break;
@@ -156,6 +158,20 @@ impl Picture {
                 }
                 changed <= u16::from(max_changed)
             };
+        // A camera can be quiet under the QP-dependent change threshold
+        // while still carrying many small changes. Require direct matches
+        // before relaxing the skip probe and pruning search in this band.
+        if self.quiet
+            && !self.high
+            && let Some(policy) = self.search_policy.quiet
+            && exact >= policy.min_exact
+        {
+            let s = &mut self.search_policy;
+            s.simple_skip_discount = s.simple_skip_discount.min(policy.skip_discount);
+            s.diamond_iterations = s.diamond_iterations.min(policy.diamond_iterations);
+            s.early_exit_divisor = s.early_exit_divisor.min(policy.early_exit_divisor);
+            s.partition_threshold = s.partition_threshold.max(policy.partition_threshold);
+        }
         let range = self.range();
         for (i, hint) in self.hints.iter_mut().enumerate() {
             let x = i * STRIP;
@@ -440,15 +456,22 @@ impl Picture {
         reference: &'a Picture,
         plane: Plane<'_>,
         [x, y]: [usize; 2],
-        index: usize,
         subpixel: bool,
         qp: u8,
+        path: Option<(&crate::lookahead::MotionPath<'_>, usize)>,
     ) -> Prediction<'a> {
+        let index = y / 16 * (self.y.stride / 16) + x / 16;
         let (predictor, skip) = self.predictors(index);
         let price = if self.priced_search() {
             // Very coarse quantizers should not suppress the search for a
             // good predictor. Leave headroom for a last-resort VBV retry.
-            let cap = if !self.high && qp >= 46 { u32::MAX } else { 12 };
+            let cap = if !self.high && qp >= 46 {
+                self.search_policy
+                    .coarse
+                    .map_or(u32::MAX, |p| u32::from(p.vector_price_cap))
+            } else {
+                u32::from(self.search_policy.vector_price_cap)
+            };
             super::decision::lambda(qp).clamp(1, cap)
         } else {
             0
@@ -523,6 +546,14 @@ impl Picture {
         let seeded = self.high && lowest > price * 64;
         if seeded {
             let cols = r.stride / 16;
+            if let Some((path, global)) = path
+                && let Some([dx, dy]) = path.displacement(global, cols)
+                && (dx != 0 || dy != 0)
+                && Mv(dx, dy) != best
+                && Mv(dx, dy) != hint
+            {
+                evaluate(Mv(dx, dy), &mut best, &mut lowest);
+            }
             let right = index % cols + 1 < cols;
             let at = |field: &[Option<[Mv; 4]>], i: usize, part: usize| {
                 field.get(i).copied().flatten().map(|m| m[part])
@@ -561,28 +592,28 @@ impl Picture {
                     break;
                 }
                 let Mv(a, b) = best;
-                let candidates = [
+                let neighbours = [
                     Mv(a - step, b),
                     Mv(a + step, b),
                     Mv(a, b - step),
                     Mv(a, b + step),
                 ];
-                // A full diamond shares all sixteen source loads. A clipped
-                // search still uses the original bounded individual costs.
+                // Score a complete interior diamond in one pass. Keep
+                // candidate order and strict ties identical to the fallback.
                 if a.abs() + step <= 4 * reference.range()
                     && b.abs() + step <= 4 * reference.vertical_range()
-                    && let Some(sads) = r.dsp.integer_diamond(
+                    && let Some(scores) = r.dsp.diamond_costs(
                         source,
                         coded,
                         [
                             (x as i32 + a / 4) as usize,
                             ((y + r.origin) as i32 + b / 4) as usize,
                         ],
-                        (step / 4) as usize,
+                        step as usize / 4,
                     )
                 {
-                    for (mv, sad) in candidates.into_iter().zip(sads) {
-                        let cost = sad
+                    for (mv, sad) in neighbours.into_iter().zip(scores) {
+                        let cost = u32::from(sad)
                             + vector_cost(
                                 mv,
                                 predictor,
@@ -596,7 +627,8 @@ impl Picture {
                         }
                     }
                 } else {
-                    for mv in candidates {
+                    for mv in neighbours {
+                        // The previous centre cannot beat a tighter bound.
                         if mv != prior {
                             evaluate(mv, &mut best, &mut lowest);
                         }
@@ -673,7 +705,7 @@ impl Picture {
                 best,
                 predictor,
                 lowest,
-                (price, self.search_policy.zero_penalty),
+                (price, &self.search_policy),
             );
         }
         Prediction {
@@ -699,18 +731,16 @@ impl Picture {
         integer: Mv,
         predictor: Mv,
         limit: u32,
-        (price, zero_penalty): (u32, i8),
+        (price, policy): (u32, &crate::tuning::MotionTuning),
     ) -> Mv {
         let coded = self.y.coded();
-        let cross = self.y.dsp.staggered_cross(
-            source,
-            coded,
-            [
-                (x as i32 + integer.0 / 4) as usize,
-                ((y + self.y.origin) as i32 + integer.1 / 4) as usize,
-            ],
-        );
-        let cost = |mv: Mv, sparse: bool, stop: u32, cached: Option<u32>| {
+        let centre = [
+            (x as i32 + integer.0 / 4) as usize,
+            ((y + self.y.origin) as i32 + integer.1 / 4) as usize,
+        ];
+        let axial = self.y.dsp.axial_costs(source, coded, centre);
+        let cross = self.y.dsp.staggered_cross(source, coded, centre);
+        let cost = |mv: Mv, sparse: bool, stop: u32| {
             let (rx, ry) = (4 * x as i32 + mv.0, 4 * (y + self.y.origin) as i32 + mv.1);
             if rx < 0
                 || ry < 0
@@ -727,12 +757,40 @@ impl Picture {
             } else {
                 Sampling::Full
             };
-            let bias = vector_cost(mv, predictor, price, zero_penalty, sparse);
+            let bias = vector_cost(mv, predictor, price, policy.zero_penalty, sparse);
             if bias >= stop {
                 return stop;
             }
-            if let Some(sad) = cached {
-                return bias + sad.min(stop - bias);
+            // AVX2 batches half and quarter steps, NEON also batches
+            // three-quarter steps. Reuse either batch for shifted probes.
+            if sparse && let Some(ref scores) = cross {
+                let slot = match mv.minus(integer) {
+                    Mv(0, 0) => Some(0),
+                    Mv(-2, 0) => Some(1),
+                    Mv(2, 0) => Some(2),
+                    Mv(0, -2) => Some(3),
+                    Mv(0, 2) => Some(4),
+                    Mv(-1, 0) => Some(5),
+                    Mv(1, 0) => Some(6),
+                    Mv(0, -1) => Some(7),
+                    Mv(0, 1) => Some(8),
+                    _ => None,
+                };
+                if let Some(i) = slot {
+                    return bias + scores[i];
+                }
+            }
+            if sparse && let Some(ref scores) = axial {
+                let i = match mv.minus(integer) {
+                    Mv(-3..=0, 0) => Some(integer.0 - mv.0),
+                    Mv(1..=3, 0) => Some(3 + mv.0 - integer.0),
+                    Mv(0, -3..=-1) => Some(6 + integer.1 - mv.1),
+                    Mv(0, 1..=3) => Some(9 + mv.1 - integer.1),
+                    _ => None,
+                };
+                if let Some(i) = i {
+                    return bias + u32::from(scores[i as usize]);
+                }
             }
             bias + self
                 .y
@@ -746,25 +804,22 @@ impl Picture {
                 )
                 .expect("bounded fractional candidate")
         };
+        if policy.projected_refinement {
+            return projected_motion(integer, predictor, limit, cost);
+        }
         let mut best = integer;
-        let mut score = cost(best, true, u32::MAX, cross.map(|v| v[0]));
+        let mut score = cost(best, true, u32::MAX);
         // The predictor is already tested in the half-pel pass. Neither it
         // nor the integer seed can beat a later, lower shortlist score.
         for step in [2, 1] {
             let Mv(a, b) = best;
-            // The second pass moves with its winner. Only the original
-            // integer centre can reuse the four precomputed quarter SADs.
-            let cached = cross.as_ref().filter(|_| best == integer);
-            for (i, candidate) in [
+            for candidate in [
                 Mv(a - step, b),
                 Mv(a + step, b),
                 Mv(a, b - step),
                 Mv(a, b + step),
                 predictor,
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            ] {
                 if score == 0 {
                     break;
                 }
@@ -774,25 +829,99 @@ impl Picture {
                 {
                     continue;
                 }
-                let prior = if i < 4 {
-                    cached.map(|v| v[if step == 2 { 1 + i } else { 5 + i }])
-                } else {
-                    None
-                };
-                let sad = cost(candidate, true, score, prior);
+                let sad = cost(candidate, true, score);
                 if sad < score {
                     score = sad;
                     best = candidate;
                 }
             }
         }
-        if best != integer && cost(best, false, limit, None) < limit {
+        if best != integer && cost(best, false, limit) < limit {
             best
         } else {
             integer
         }
     }
 }
+
+// Keep the shortlist on the axes already scored by the DSP batch. A
+// diagonal can have two moderate components even when a greedy half-pel
+// step would select the other axis. Verify it on the full grid before use.
+fn projected_motion(
+    integer: Mv,
+    predictor: Mv,
+    limit: u32,
+    mut cost: impl FnMut(Mv, bool, u32) -> u32,
+) -> Mv {
+    let centre = cost(integer, true, u32::MAX);
+    let mut score = centre;
+    let mut best = integer;
+    let mut projected = integer;
+    for horizontal in [true, false] {
+        let mut axis = centre;
+        for d in [-2, 2, -1, 1, -3, 3] {
+            let mv = if horizontal {
+                Mv(integer.0 + d, integer.1)
+            } else {
+                Mv(integer.0, integer.1 + d)
+            };
+            let value = cost(mv, true, axis);
+            if value < axis {
+                axis = value;
+                if horizontal {
+                    projected.0 = mv.0;
+                } else {
+                    projected.1 = mv.1;
+                }
+                if value < score {
+                    best = mv;
+                    score = value;
+                }
+            }
+        }
+    }
+    let mut winner = integer;
+    let mut bound = limit;
+    let choices = [best, projected, predictor];
+    for (i, &mv) in choices.iter().enumerate() {
+        if mv == integer || choices[..i].contains(&mv) {
+            continue;
+        }
+        let c = cost(mv, false, bound);
+        if c < bound {
+            winner = mv;
+            bound = c;
+        }
+    }
+    winner
+}
+
+#[test]
+fn projected_motion_checks_diagonal_and_predictor_once_and_keeps_ties() {
+    let origin = Mv(4, 8);
+    let diagonal = Mv(5, 6);
+    let mut verified = Vec::new();
+    let winner = projected_motion(origin, diagonal, 50, |mv, sparse, _| {
+        if sparse {
+            return match mv {
+                Mv(5, 8) => 10,
+                Mv(4, 6) => 11,
+                _ => 20,
+            };
+        }
+        verified.push(mv);
+        if mv == diagonal { 49 } else { 50 }
+    });
+    assert_eq!(verified, [Mv(5, 8), diagonal]);
+    assert_eq!(winner, diagonal);
+    for cost in [50, u32::MAX] {
+        assert_eq!(
+            projected_motion(origin, diagonal, 50, |_, _, _| cost),
+            origin
+        );
+    }
+}
+
 impl Component {
     // Motion compensation addresses the complete coded reference, including
     // reconstructed crop padding. Visible input and output views stay separate.
@@ -851,7 +980,7 @@ fn shared_hint_recovers_long_pan_without_widening_local_probes() {
     reference.high = true;
     current.prepare_motion(plane, &reference, false);
     assert_eq!(current.hints[0], Mv(-100, 0));
-    let candidate = current.search(&reference, plane, [64, 48], 52, true, 30);
+    let candidate = current.search(&reference, plane, [64, 48], true, 30, None);
     assert_eq!(candidate.mv, [Mv(-100, 0); 4]);
 }
 
@@ -887,9 +1016,9 @@ fn motion_crosses_slice_edges_but_reconstruction_keeps_local_rows() {
                     stride: 16,
                 },
                 [0, 0],
-                0,
                 true,
                 20,
+                None,
             );
             assert_eq!(p.mv, [Mv(0, offset * 4); 4]);
             let uv = center.uv[1].predict(0, if offset < 0 { 0 } else { 4 }, p.mv[0], true);
@@ -931,7 +1060,7 @@ fn motion_boundary_can_recover_a_non_median_translation() {
     current.motion[idx - 6] = Some([zero; 4]);
     current.motion[idx - 5] = Some([shift; 4]);
     assert_eq!(current.predictors(idx), (zero, zero));
-    let search = |p: &mut Picture, r: &Picture| p.search(r, plane, [32, 16], idx, true, 30).mv;
+    let search = |p: &mut Picture, r: &Picture| p.search(r, plane, [32, 16], true, 30, None).mv;
     assert_eq!(search(&mut current, &reference), [shift; 4]);
     current.motion[idx - 5] = None;
     reference.motion[idx + 1] = Some([shift; 4]);
@@ -1022,7 +1151,7 @@ fn scroll_hint_crosses_both_slice_boundaries_with_odd_distance_and_stride() {
         let expected = Mv(0, dy * 4);
         assert_eq!(current.hints[0], expected);
         let y = if dy < 0 { 0 } else { 112 };
-        let p = current.search(&middle, plane, [16, y], y / 16 * 8 + 1, true, 26);
+        let p = current.search(&middle, plane, [16, y], true, 26, None);
         assert_eq!(p.mv, [expected; 4]);
         current.prepare_motion(middle.y.view(), &middle, false);
         assert_eq!(current.hints[0], Mv::default());
@@ -1069,6 +1198,59 @@ fn source_scroll_requires_matching_strips_and_handles_cropped_rows() {
                 target[dst..dst + STRIP].copy_from_slice(&pixels[src..src + STRIP]);
             }
             assert_eq!(detects(&target), column != 0);
+        }
+    }
+}
+
+#[test]
+fn quiet_search_requires_exact_matches_and_remains_local() {
+    use crate::tuning::{MotionTuning, QuietSearch};
+    let size = wmedia_core::Video {
+        width: 64.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let reference = Picture::new(size, dsp);
+    let mut current = Picture::new(size, dsp);
+    current.independent = true;
+    let policy = MotionTuning {
+        simple_skip_discount: 12,
+        quiet: Some(QuietSearch::default()),
+        ..Default::default()
+    };
+    for (value, high, reduced) in [(0, false, true), (1, false, false), (0, true, false)] {
+        current.high = high;
+        current.search_policy = policy;
+        let pixels = [value; 64 * 32];
+        current.prepare_motion(
+            Plane {
+                data: &pixels,
+                stride: 64,
+            },
+            &reference,
+            true,
+        );
+        assert!(current.quiet);
+        if reduced {
+            let quiet = policy.quiet.unwrap();
+            assert_eq!(
+                current.search_policy.simple_skip_discount,
+                quiet.skip_discount
+            );
+            assert_eq!(
+                current.search_policy.diamond_iterations,
+                quiet.diamond_iterations
+            );
+            assert_eq!(
+                current.search_policy.partition_threshold,
+                quiet.partition_threshold
+            );
+            assert_eq!(
+                current.search_policy.early_exit_divisor,
+                quiet.early_exit_divisor
+            );
+        } else {
+            assert_eq!(current.search_policy, policy);
         }
     }
 }

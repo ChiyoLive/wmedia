@@ -16,12 +16,86 @@ pub(super) static TABLE: DspFns = DspFns {
     levels,
     weak_edge: super::weak_edge,
     weak_luma,
-    diamond: None,
     quadrants: None,
     cross: None,
     integer16,
     fractional_sad: sad,
+    diamond_costs: Some(diamond_costs),
+    axial_costs: Some(axial_costs),
 };
+
+fn diamond_costs(src: Plane8<'_>, r: Window<'_>, step: usize) -> [u16; 4] {
+    assert!(src.width == 16 && src.height == 16);
+    assert!(step <= r.col && step <= r.row);
+    assert!(r.plane.width - r.col >= 16 + step && r.plane.height - r.row >= 16 + step);
+    // SAFETY: NEON was checked during dispatch. Every 16×16 window
+    // fits, including the bottom and right steps on an unpadded plane.
+    unsafe { diamond_rows(src, r, step) }
+}
+
+#[target_feature(enable = "neon")]
+unsafe fn diamond_rows(src: Plane8<'_>, r: Window<'_>, step: usize) -> [u16; 4] {
+    let mut sums = [vdupq_n_u16(0); 4];
+    let vertical = step * r.plane.stride;
+    for y in 0..16 {
+        let at = r.offset(0, y);
+        let offsets = [at - step, at + step, at - vertical, at + vertical];
+        // SAFETY: diamond_costs checked the source and four reference
+        // footprints. y stays in 0..16 and vld1q_u8 accepts unaligned data.
+        let row = unsafe { vld1q_u8(src.data.as_ptr().add(y * src.stride)) };
+        for (sum, pos) in sums.iter_mut().zip(offsets) {
+            // SAFETY: pos is the first byte of a validated 16-byte row.
+            let other = unsafe { vld1q_u8(r.plane.data.as_ptr().add(pos)) };
+            *sum = vpadalq_u8(*sum, vabdq_u8(row, other));
+        }
+    }
+    // Even 256 maximal differences sum to only 65280.
+    sums.map(|sum| vaddvq_u16(sum))
+}
+
+fn axial_costs(src: Plane8<'_>, r: Window<'_>) -> [u16; 13] {
+    // SAFETY: the table is selected only after checking for NEON.
+    unsafe { axial_rows(src, r) }
+}
+
+#[target_feature(enable = "neon")]
+fn axial_rows(src: Plane8<'_>, r: Window<'_>) -> [u16; 13] {
+    // Every second row contributes eight staggered samples. Each lane
+    // accumulates at most 8*255, each final sum at most 64*255.
+    let mut sums = [vdupq_n_u16(0); 13];
+    for y in (0..16).step_by(2) {
+        let pick = |v| {
+            let (lo, hi) = (vget_low_u8(v), vget_high_u8(v));
+            if y & 2 == 0 {
+                vuzp1_u8(lo, hi)
+            } else {
+                vuzp2_u8(lo, hi)
+            }
+        };
+        let target = pick(read16(&src.data[y * src.stride..]));
+        let pos = r.offset(0, y);
+        let load = |offset| pick(read16(&r.plane.data[offset..]));
+        let centre = load(pos);
+        sums[0] = vabal_u8(sums[0], target, centre);
+        for (axis, step) in [1, r.plane.stride].into_iter().enumerate() {
+            let a = load(pos - 3 * step);
+            let b = load(pos - 2 * step);
+            let c = load(pos - step);
+            let d = load(pos + step);
+            let e = load(pos + 2 * step);
+            let f = load(pos + 3 * step);
+            let before = vqrshrun_n_s16::<5>(six([a, b, c, centre, d, e]));
+            let after = vqrshrun_n_s16::<5>(six([b, c, centre, d, e, f]));
+            for (j, (half, side)) in [(before, c), (after, d)].into_iter().enumerate() {
+                let i = 1 + axis * 6 + j * 3;
+                sums[i] = vabal_u8(sums[i], target, vrhadd_u8(half, centre));
+                sums[i + 1] = vabal_u8(sums[i + 1], target, half);
+                sums[i + 2] = vabal_u8(sums[i + 2], target, vrhadd_u8(half, side));
+            }
+        }
+    }
+    sums.map(|v| vaddvq_u16(v))
+}
 
 fn chroma(r: Window<'_>) -> Block {
     // A complete bilinear footprint is five by five. The last byte of the
@@ -227,26 +301,67 @@ fn block(r: Window<'_>) -> Block {
 fn score(src: Plane8<'_>, r: Window<'_>, sampling: Sampling, limit: u32) -> u32 {
     let sparse = sampling == Sampling::Staggered;
     let mut sum = 0;
-    for y in (0..src.height).step_by(if sparse { 2 } else { 1 }) {
-        let input = &src.data[y * src.stride..];
-        let left = vabd_u8(load::<8>(input), row::<8>(r, 0, y));
-        let right = vabd_u8(load::<8>(&input[8..]), row::<8>(r, 8, y));
-        sum += if sparse {
-            // Selected columns alternate between even and odd every other row.
-            let diff = if y & 2 == 0 {
-                vuzp1_u8(left, right)
-            } else {
-                vuzp2_u8(left, right)
-            };
-            u32::from(vaddlv_u8(diff))
-        } else {
-            u32::from(vaddlvq_u8(vcombine_u8(left, right)))
-        };
-        if sum >= limit {
-            return limit;
+    mixed_rows(r, src.height, sparse, |y, pred| {
+        let diff = vabdq_u8(read16(&src.data[y * src.stride..]), pred);
+        sum += row_sad(diff, y, sparse);
+        sum < limit
+    });
+    sum.min(limit)
+}
+
+// Process both eight-lane halves together. Keep horizontal intermediates
+// unrounded until the vertical filter has used them. Even a staggered
+// search needs every input row, but only every second output row.
+#[inline]
+#[target_feature(enable = "neon")]
+fn mixed_rows(
+    r: Window<'_>,
+    height: usize,
+    sparse: bool,
+    mut visit: impl FnMut(usize, uint8x16_t) -> bool,
+) {
+    let stride = r.plane.stride;
+    let column = usize::from(r.dx == 3);
+    let line = usize::from(r.dy == 3);
+    let taps = |start, step| std::array::from_fn(|i| read16(&r.plane.data[start + i * step..]));
+    let vertical = |y| half16(taps(r.offset(column, y) - 2 * stride, stride));
+    if r.dx != 2 && r.dy != 2 {
+        // Odd/odd positions average two axial half samples.
+        for y in (0..height).step_by(if sparse { 2 } else { 1 }) {
+            let h = half16(taps(r.offset(0, y + line) - 2, 1));
+            if !visit(y, vrhaddq_u8(h, vertical(y))) {
+                break;
+            }
         }
+        return;
     }
-    sum
+    let mut left = [vdupq_n_s16(0); 6];
+    let mut right = left;
+    for i in 0..height + 5 {
+        let row = taps((r.row - 2 + i) * stride + r.col - 2, 1);
+        left[5] = six(row.map(|x| vget_low_u8(x)));
+        right[5] = six(row.map(|x| vget_high_u8(x)));
+        if i >= 5 && (!sparse || i % 2 == 1) {
+            let y = i - 5;
+            let d = vcombine_u8(diagonal(left), diagonal(right));
+            let pred = if r.dy != 2 {
+                let h = vcombine_u8(
+                    vqrshrun_n_s16::<5>(left[2 + line]),
+                    vqrshrun_n_s16::<5>(right[2 + line]),
+                );
+                vrhaddq_u8(d, h)
+            } else if r.dx != 2 {
+                vrhaddq_u8(d, vertical(y))
+            } else {
+                d
+            };
+            if !visit(y, pred) {
+                break;
+            }
+        }
+        left.copy_within(1.., 0);
+        right.copy_within(1.., 0);
+    }
 }
 
 fn predict_mb(r: Window<'_>, dst: &mut super::Luma16) {
@@ -263,40 +378,22 @@ fn predict_mb(r: Window<'_>, dst: &mut super::Luma16) {
 
 #[target_feature(enable = "neon")]
 fn predict_rows(r: Window<'_>, dst: &mut super::Luma16) {
-    for x in [0, 8] {
-        // A diagonal predictor needs six intermediate rows per output.
-        // Filter each row just once for all 16 outputs in this strip.
-        let mut horizontal = [vdupq_n_s16(0); 21];
-        let mid = r.dx != 0 && r.dy != 0 && (r.dx == 2 || r.dy == 2);
-        if mid {
-            for (y, h) in horizontal.iter_mut().enumerate() {
-                let start = (r.row + y - 2) * r.plane.stride + (r.col + x - 2);
-                let line = &r.plane.data[start..][..13];
-                *h = six(std::array::from_fn(|i| load::<8>(&line[i..])));
-            }
-        }
-        for (y, line) in dst.iter_mut().enumerate() {
-            let v = if mid {
-                let d = diagonal(*horizontal[y..].first_chunk().unwrap());
-                if r.dy != 2 {
-                    vrhadd_u8(
-                        d,
-                        vqrshrun_n_s16::<5>(horizontal[y + 2 + usize::from(r.dy == 3)]),
-                    )
-                } else if r.dx != 2 {
-                    let col = r.col + x + usize::from(r.dx == 3);
-                    let values = std::array::from_fn(|i| {
-                        load::<8>(&r.plane.data[(r.row + y + i - 2) * r.plane.stride + col..])
-                    });
-                    vrhadd_u8(d, vqrshrun_n_s16::<5>(six(values)))
-                } else {
-                    d
-                }
-            } else {
-                row::<8>(r, x, y)
-            };
-            line[x..x + 8]
-                .copy_from_slice(&vget_lane_u64::<0>(vreinterpret_u64_u8(v)).to_le_bytes());
+    let mut store = |y: usize, pixels| {
+        let pair = vreinterpretq_u64_u8(pixels);
+        dst[y][..8].copy_from_slice(&vgetq_lane_u64::<0>(pair).to_le_bytes());
+        dst[y][8..].copy_from_slice(&vgetq_lane_u64::<1>(pair).to_le_bytes());
+        true
+    };
+    if r.dx != 0 && r.dy != 0 {
+        mixed_rows(r, 16, false, store);
+    } else {
+        let (phase, step) = if r.dx != 0 {
+            (r.dx, 1)
+        } else {
+            (r.dy, r.plane.stride)
+        };
+        for y in 0..16 {
+            store(y, axial_row(r, y, phase, step));
         }
     }
 }
@@ -496,6 +593,38 @@ fn half16(taps: [uint8x16_t; 6]) -> uint8x16_t {
     vcombine_u8(vqrshrun_n_s16::<5>(a), vqrshrun_n_s16::<5>(b))
 }
 
+#[inline]
+#[target_feature(enable = "neon")]
+fn row_sad(diff: uint8x16_t, y: usize, sparse: bool) -> u32 {
+    if sparse {
+        let (a, b) = (vget_low_u8(diff), vget_high_u8(diff));
+        u32::from(vaddlv_u8(if y & 2 == 0 {
+            vuzp1_u8(a, b)
+        } else {
+            vuzp2_u8(a, b)
+        }))
+    } else {
+        u32::from(vaddlvq_u8(diff))
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn axial_row(r: Window<'_>, y: usize, phase: u8, step: usize) -> uint8x16_t {
+    let pos = r.offset(0, y);
+    if phase == 0 {
+        return read16(&r.plane.data[pos..]);
+    }
+    let start = pos - 2 * step;
+    let taps = std::array::from_fn(|i| read16(&r.plane.data[start + i * step..]));
+    let half = half16(taps);
+    if phase == 2 {
+        half
+    } else {
+        vrhaddq_u8(half, taps[2 + usize::from(phase == 3)])
+    }
+}
+
 // Specialize axial candidates outside the loop. Horizontal reads touch
 // exactly 21 bytes, vertical reads touch exactly six 16-byte rows.
 #[target_feature(enable = "neon")]
@@ -508,33 +637,14 @@ fn axial<const H: bool, const V: bool>(
     let sparse = sampling == Sampling::Staggered;
     let mut sum = 0;
     for y in (0..src.height).step_by(if sparse { 2 } else { 1 }) {
-        let pos = r.offset(0, y);
         let pred = if !H && !V {
-            read16(&r.plane.data[pos..])
+            read16(&r.plane.data[r.offset(0, y)..])
         } else {
             let (phase, step) = if H { (r.dx, 1) } else { (r.dy, r.plane.stride) };
-            let start = pos - 2 * step;
-            let taps = std::array::from_fn(|i| read16(&r.plane.data[start + i * step..]));
-            let half = half16(taps);
-            if phase == 2 {
-                half
-            } else if phase == 1 {
-                vrhaddq_u8(half, taps[2])
-            } else {
-                vrhaddq_u8(half, taps[3])
-            }
+            axial_row(r, y, phase, step)
         };
         let diff = vabdq_u8(read16(&src.data[y * src.stride..]), pred);
-        sum += if sparse {
-            let (a, b) = (vget_low_u8(diff), vget_high_u8(diff));
-            u32::from(vaddlv_u8(if y & 2 == 0 {
-                vuzp1_u8(a, b)
-            } else {
-                vuzp2_u8(a, b)
-            }))
-        } else {
-            u32::from(vaddlvq_u8(diff))
-        };
+        sum += row_sad(diff, y, sparse);
         if sum >= limit {
             return limit;
         }

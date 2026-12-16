@@ -67,15 +67,18 @@ pub enum Sampling {
     Staggered,
 }
 
-type Diamond = fn(Plane8<'_>, Window<'_>, usize) -> [u32; 4];
 type Quadrants = fn(&Luma16, Window<'_>) -> [[i32; 2]; 4];
 type ChromaLevels = fn(&Chroma8, &Chroma8, Quant4, &mut [Block; 4]) -> ([i32; 4], u8);
+type DiamondCosts = fn(Plane8<'_>, Window<'_>, usize) -> [u16; 4];
+type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 
 /// Function table selected once when opening an encoder. Kernels operate on
 /// validated blocks, without indirect calls inside the pixel loop.
 pub struct DspFns {
     forward8: fn([i32; 64]) -> [i32; 64],
     inverse8: fn([i32; 64]) -> [i32; 64],
+    diamond_costs: Option<DiamondCosts>,
+    axial_costs: Option<AxialCosts>,
     luma: fn(Window<'_>) -> Block,
     chroma_mb: fn(Window<'_>) -> Chroma8,
     chroma: fn(Window<'_>) -> Block,
@@ -86,7 +89,6 @@ pub struct DspFns {
     intra_cost: fn(&Luma16, &[u8; 16], &[u8; 16], u32) -> u32,
     weak_edge: fn(&mut [u8], usize, bool, u8, [u8; 4], bool),
     weak_luma: fn(&mut [u8], usize, bool, u8, u8),
-    diamond: Option<Diamond>,
     quadrants: Option<Quadrants>,
     cross: Option<fn(Plane8<'_>, Window<'_>) -> [u32; 9]>,
     integer16: fn(Plane8<'_>, Window<'_>, u32) -> u32,
@@ -96,6 +98,8 @@ pub struct DspFns {
 static SCALAR: DspFns = DspFns {
     forward8: |b| transform8(b, forward8),
     inverse8: |b| transform8(b, inverse8),
+    diamond_costs: None,
+    axial_costs: None,
     luma: luma_block,
     chroma_mb,
     chroma: chroma_block,
@@ -106,7 +110,6 @@ static SCALAR: DspFns = DspFns {
     levels,
     weak_luma,
     weak_edge,
-    diamond: None,
     quadrants: None,
     cross: None,
     integer16: |src, r, limit| integer_sad(src, r, 16, limit),
@@ -144,6 +147,50 @@ impl DspFns {
     #[inline]
     pub fn inverse_8x8(&self, block: [i32; 64]) -> [i32; 64] {
         (self.inverse8)(block)
+    }
+
+    /// Full 16×16 SADs at left, right, up and down from an integer centre.
+    /// Coordinates and step are in whole luma pixels. Returns None for
+    /// clipped footprints, partial blocks or targets without a batch kernel.
+    #[inline]
+    pub fn diamond_costs(
+        &self,
+        source: Plane8<'_>,
+        reference: Plane8<'_>,
+        [x, y]: [usize; 2],
+        step: usize,
+    ) -> Option<[u16; 4]> {
+        let batch = self.diamond_costs?;
+        if source.width != 16 || source.height != 16 || step == 0 || x < step || y < step {
+            return None;
+        }
+        let window = reference.window([x, y], 0, 16, 16)?;
+        if reference.width - x - 16 < step || reference.height - y - 16 < step {
+            return None;
+        }
+        Some(batch(source, window, step))
+    }
+
+    /// Optional batch of staggered 16×16 SADs around an integer position
+    /// in luma pixels. Index 0 is the centre. Subsequent triples cover
+    /// quarter, half and three-quarter steps left, right, up and down.
+    /// Returns None for unaccelerated targets, cropped blocks or borders.
+    #[inline]
+    pub fn axial_costs(
+        &self,
+        source: Plane8<'_>,
+        reference: Plane8<'_>,
+        [x, y]: [usize; 2],
+    ) -> Option<[u16; 13]> {
+        let batch = self.axial_costs?;
+        if source.width != 16 || source.height != 16 {
+            return None;
+        }
+        let window = reference.window([x, y], 0, 16, 16)?;
+        if x < 3 || y < 3 || reference.width - x < 19 || reference.height - y < 19 {
+            return None;
+        }
+        Some(batch(source, window))
     }
 
     /// Predict a 4×4 luma block. Coordinates are absolute quarter samples.
@@ -193,13 +240,11 @@ impl DspFns {
         [x, y]: [usize; 2],
         step: usize,
     ) -> Option<[u32; 4]> {
-        let kernel = self.diamond?;
-        if src.width != 16 || src.height != 16 || !matches!(step, 1 | 2 | 4) {
+        if !matches!(step, 1 | 2 | 4) {
             return None;
         }
-        let side = 16 + 2 * step;
-        let area = reference.window([x.checked_sub(step)?, y.checked_sub(step)?], 0, side, side)?;
-        Some(kernel(src, area, step))
+        self.diamond_costs(src, reference, [x, y], step)
+            .map(|s| s.map(u32::from))
     }
 
     /// Optional sparse integer search for the four 8×8 quadrants.
@@ -861,6 +906,122 @@ fn weak_filter_matches_individual_lines() {
                     dsp.weak_luma(&mut pixels[..len], 11, vertical, qp, strength)
                         .unwrap();
                     assert_eq!(pixels, reference);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_diamond_matches_full_sad_at_both_margins() {
+    let bytes: Vec<_> = (0..29 * 23 + 24)
+        .map(|i| ((i * i + i * 23) >> 3) as u8)
+        .collect();
+    let plane = Plane {
+        data: &bytes,
+        stride: 29,
+    };
+    let r = Plane8::new(plane, 24, 24).unwrap();
+    let src = Plane8::new(plane, 16, 16).unwrap();
+    let dsp = DspFns::detect();
+    for pos in [[3, 4], [4, 3], [5, 4], [4, 5], [4, usize::MAX]] {
+        assert!(dsp.diamond_costs(src, r, pos, 4).is_none());
+    }
+    for step in [0, 5, usize::MAX] {
+        assert!(dsp.diamond_costs(src, r, [4, 4], step).is_none());
+    }
+    assert!(
+        dsp.diamond_costs(Plane8::new(plane, 16, 15).unwrap(), r, [4, 4], 1)
+            .is_none()
+    );
+    if dsp.diamond_costs.is_none() {
+        return;
+    }
+    for d in [1, 2, 4] {
+        for x in d..=8 - d {
+            for y in d..=8 - d {
+                let scores = dsp.diamond_costs(src, r, [x, y], d).unwrap();
+                let points = [[x - d, y], [x + d, y], [x, y - d], [x, y + d]];
+                let expected = points.map(|[a, b]| {
+                    DspFns::scalar()
+                        .luma_sad(src, r, [a * 4, b * 4], Sampling::Full, u32::MAX)
+                        .unwrap()
+                });
+                assert_eq!(scores.map(u32::from), expected);
+            }
+        }
+    }
+    let white = Plane8::new(
+        Plane {
+            data: &[255; 256],
+            stride: 16,
+        },
+        16,
+        16,
+    )
+    .unwrap();
+    let black = Plane8::new(
+        Plane {
+            data: &[0; 576],
+            stride: 24,
+        },
+        24,
+        24,
+    )
+    .unwrap();
+    assert_eq!(dsp.diamond_costs(white, black, [4, 4], 4), Some([65280; 4]));
+}
+
+#[test]
+fn axial_batch_matches_staggered_search_at_both_margins() {
+    let mut state = 1u32;
+    let bytes: Vec<_> = (0..29 * 23 + 24)
+        .map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        })
+        .collect();
+    let plane = Plane {
+        data: &bytes,
+        stride: 29,
+    };
+    let r = Plane8::new(plane, 24, 24).unwrap();
+    let src = Plane8::new(plane, 16, 16).unwrap();
+    let dsp = DspFns::detect();
+    for pos in [[2, 3], [3, 2], [6, 5], [5, 6], [usize::MAX, 4]] {
+        assert!(dsp.axial_costs(src, r, pos).is_none());
+    }
+    assert!(
+        dsp.axial_costs(Plane8::new(plane, 15, 16).unwrap(), r, [3, 3])
+            .is_none()
+    );
+    if dsp.axial_costs.is_none() {
+        return;
+    }
+    for x in 3..=5 {
+        for y in 3..=5 {
+            let scores = dsp.axial_costs(src, r, [x, y]).unwrap();
+            let scalar = |dx: isize, dy: isize| {
+                DspFns::scalar()
+                    .luma_sad(
+                        src,
+                        r,
+                        [
+                            (4 * x).wrapping_add_signed(dx),
+                            (4 * y).wrapping_add_signed(dy),
+                        ],
+                        Sampling::Staggered,
+                        u32::MAX,
+                    )
+                    .unwrap()
+            };
+            assert_eq!(u32::from(scores[0]), scalar(0, 0));
+            for (i, (dx, dy)) in [(-1, 0), (1, 0), (0, -1), (0, 1)].into_iter().enumerate() {
+                for step in 1..=3 {
+                    assert_eq!(
+                        u32::from(scores[3 * i + step]),
+                        scalar(dx * step as isize, dy * step as isize)
+                    );
                 }
             }
         }

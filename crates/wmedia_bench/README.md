@@ -1,6 +1,9 @@
 # wmedia_bench
 
-[Select, prepare and verify benchmark inputs](datasets/README.md) · [中文](datasets/README.zh.md). The proposed validation and test splits remain unscored.
+The [development baseline](results/development/README.md) measures Live and Recording at the locked rates and lengths. The [motion experiments](results/motion/README.md) include verified ZeroLatency quality and paired timing sweeps.
+
+[Select, prepare and verify benchmark inputs](datasets/README.md) · [中文](datasets/README.zh.md).
+Edit [wmedia-bench.csv](datasets/wmedia-bench.csv) and generate [wmedia-bench.lock.csv](datasets/wmedia-bench.lock.csv) with `tools/corpus.py process`. The validation and test splits remain unscored.
 
 See the [P2.6 protocol](results/tracks_protocol.md) for ZeroLatency, Live and Recording comparisons. The [adaptive B-picture review](results/b_review.md) includes commands for the optional `aq-b` configuration. The [P-picture search review](results/anchor_review.md) compares the new High motion candidates with both earlier paths.
 
@@ -16,12 +19,15 @@ The [Live cadence and startup review](results/cadence_review.md) measures the co
 
 The [Windows veryfast comparison](results/windows_veryfast.md) gives build and benchmark commands. The [chroma and subpixel follow-up](results/windows_chroma.md) compares the previous native build with the updated portable and native executables on the same inputs. The [AVX2 edge filtering and integer search report](results/windows_simd.md) separates individual kernel speedups from encoding throughput. The [CABAC and transform measurements](results/windows_cabac.md) cover batched arithmetic output, partition reconstruction and AVX2 8×8 transforms.
 
-The [Windows AVX2 review](results/windows_motion.md) compares fractional motion kernels and checks sensitivity to the search cutoff. For supplemental I420 clips, the Rust driver accepts a positive rational frame rate directly, for example `wmedia_bench --track live aq 8000000 1280x720@24000/1001 120 input.yuv`. Each input frame advances the clock by 1001/24000 seconds. The driver reads the given frame count without resampling. Bare `720` and `1080` still mean 60 Hz. Run in a scratch directory because each invocation replaces the stream and timing files. The separate Python comparison protocol retains its existing rate restrictions.
+The [Windows AVX2 review](results/windows_motion.md) compares fractional motion kernels and checks sensitivity to the search cutoff. For supplemental I420 clips, the Rust driver accepts a positive rational frame rate directly, for example `wmedia_bench --track live aq 8000000 1280x720@24000/1001 120 input.yuv`. Each input frame advances the clock by 1001/24000 seconds. The driver reads the given frame count without resampling. Bare `720` and `1080` still mean 60 Hz. Run in a scratch directory because each invocation replaces the stream and timing files. The Python comparison tool `tools/tracks.py` also accepts rational frame rates through `--format WIDTHxHEIGHT@NUM/DEN`.
 
 For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records the accepted slice QP after any VBV retries, before macroblock AQ deltas. Use `pts` to join packets to display-order source statistics.
 
 | Variable | Value |
 |---|---|
+| `WMEDIA_BENCH_DISPOSABLE_REPEAT` | Recording CRF with reordered RDO. Use non-reference P pictures for [intermittent repeats](results/development/README.md#non-reference-p-pictures-for-intermittent-motion). Try `4,9` for minimum motion and QP increase. Off when unset |
+| `WMEDIA_BENCH_LIVE_MOTION_RUN` | Reconsider the moving-scene thresholds inside a quiet Live GOP after 1–10 consecutive preview changes above the motion floor. Requires reordered RDO. Off when unset |
+| `WMEDIA_BENCH_MOTION_FLOOR` | Exclusive lower bound on mean preview change on both sides of a B picture in Recording and moving Live GOPs, default 1 |
 | `WMEDIA_BENCH_REPEAT_FEEDBACK` | `min_change,repeat_qp,recovery_frames` for Live ABR with RDO. Try `6,6,60`. Unset disables it |
 | `WMEDIA_BENCH_LIVE_STARTUP` | `min_change,max_qp_delta[,detail_percent]` for initial Live ABR allocation with RDO. Try `12,16,200`. Unset disables it |
 | `WMEDIA_BENCH_INTRA_PROBE` | `bits[,change_percent[,cadence_min_change]]` for the P-picture intra probe. Requires RDO. Use `12` for adaptive activation or `12,0` for unconditional probing. Live can use `12,250,6` to also detect recurring motion followed by near-repeats. Unset disables it |
@@ -29,12 +35,23 @@ For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records
 | `WMEDIA_BENCH_VBV_SKIP` | Live only. Credit threshold in percent, initial QP and peak RMSE, e.g. `25,46,96`. Unset disables the relaxation |
 | `WMEDIA_BENCH_P_VECTOR_RATE` | Recent-reference P vector price in sixteenths of the SATD bit price, 0–16, default 16 |
 | `WMEDIA_BENCH_INTER8_RATE` | P-picture 8×8 luma trellis weight in sixteenths of the RDO price, zero disables, requires RDO |
+| `WMEDIA_BENCH_CAVLC_I16` | ZeroLatency with mode decision. Try `2` to select Intra16x16 on smooth blocks. Unset keeps Intra4x4 |
+| `WMEDIA_BENCH_INTER_PRICES` | Baseline/Main early skip QP discount, vector bit price cap and 4×4 residual price in sixteenths. Defaults to `0,12,16` |
+| `WMEDIA_BENCH_ABR` | Soft feedback QP ceiling, release credit percentage, percentage points per QP step and recovery frames. Try `43,60,6,60` with ABR |
+| `WMEDIA_BENCH_COARSE` | ZeroLatency coarse-QP vector price cap and quadratic skip growth. Try `24,6` |
+| `WMEDIA_BENCH_PROJECTED` | Set to `1` to verify the combined axial subpixel minima, best axis and predictor with full SAD |
+| `WMEDIA_BENCH_PARTITION_PROBE` | Local 8×8 motion search thresholds, e.g. `16,6,2`. Probe above 16 estimated bits or above 6 bits and twice the cheapest quadrant SATD. Unset probes all detailed quadrants |
+| `WMEDIA_BENCH_MOVING_SKIP` | ZeroLatency nonzero P_Skip checks. Use `80,6,145,64` for the default luma MSE scale, 4×4 peak, energy and chroma MSE scale. See `MovingSkip` for units. Off when unset |
+| `WMEDIA_BENCH_QUIET` | ZeroLatency quiet-band search. Require this many exact matches out of 256 luma probes in addition to the motion check. Try `96`, range 1–256, off when unset |
+| `WMEDIA_BENCH_STRUCTURAL_RDO` | Contrast normalization of reconstructed luma AC error, 0 (default) to 16 (full weight). Requires RDO |
+| `WMEDIA_BENCH_TEMPORAL_SEED` | Set to `1` to trace P search seeds through the queued motion fields. Requires temporal AQ |
 | `WMEDIA_BENCH_B_PARTITION` | Estimated price per additional B partition, requires B pictures |
+| `WMEDIA_BENCH_B_PAN` | Maximum percentage of blocks moving over eight pixels on either axis per step. Add a distance in pixels to check composed anchor paths instead, e.g. `6,24`. Requires temporal AQ and B pictures. Unset disables this limit |
 | `WMEDIA_BENCH_P_SUB` | Estimated price per P subdivision below 8×8, requires RDO |
 | `WMEDIA_BENCH_B_PYRAMID` | Reference midpoint QP offset, requires `-b3` and reserves two initial DTS slots |
 | `WMEDIA_BENCH_B_ANCHORS` | Four relative anchor costs in tenths for Recording with `aq-tree-b3-rdo`, default `10,11,16,23` |
 | `WMEDIA_BENCH_OVERLAP` | `1` overlaps independent lookahead analysis on the injected Rayon pool, requires temporal AQ |
-| `WMEDIA_BENCH_PARALLEL_B` | `1` allows disposable B pairs to run on that pool, requires `-b2` or `-b3` |
+| `WMEDIA_BENCH_PARALLEL_B` | `1` prepares the first B picture's spatial AQ and forward hints during anchor coding. Requires `-b`, `-b2` or `-b3`. Also allows independent disposable B pairs to run together |
 | `WMEDIA_BENCH_B_QP` | Offsets after odd and even anchors, then the extra outer offset in a three-B group, e.g. `6,6,4` |
 | `WMEDIA_BENCH_B_DEPENDENCY` | Future anchor protection in sixteenths of a QP step, requires temporal AQ and B pictures |
 | `WMEDIA_BENCH_ZERO_PENALTY` | Signed zero displacement penalty in estimated bits, `3` selects the current game weighting |
@@ -47,7 +64,7 @@ Private codec comparison harness. Requires external `x264` and `ffmpeg` executab
 
 ## Run
 
-From the repository root, pass a new directory, even width and height, integer frame rate and frame count. An optional final argument supplies a packed, planar 8-bit I420 file. The harness reads exactly the requested number of frames from the beginning. Otherwise it generates deterministic moving edges, gradients and texture.
+From the repository root, pass a new directory, even width and height, a positive frame rate (integer or ratio such as `30000/1001`) and a frame count. An optional final argument supplies a packed, planar 8-bit I420 file. The harness reads exactly the requested number of frames from the beginning. Otherwise it generates deterministic moving edges, gradients and texture.
 
 ```sh
 cargo run --release --locked -p wmedia_bench -- target/p0_720 1280 720 60 60

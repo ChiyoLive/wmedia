@@ -2,6 +2,7 @@
 use super::{Analysis, Error, Frame, H264Encoder, Output, Packet, Slice, Video, Yuv420p};
 use std::collections::VecDeque;
 mod tree;
+pub(crate) use tree::MotionPath;
 
 /// Frame buffering policy, independent of profile and search effort.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -296,6 +297,18 @@ impl Lookahead {
             .map(|(a, b)| a.preview.distance(&b.preview))
     }
 
+    fn sustained_motion(&self, remaining: u32, groups: crate::tuning::GroupTuning) -> bool {
+        let Some(run) = groups.live_motion_run else {
+            return false;
+        };
+        let mut changes = self.changes(remaining);
+        (0..run.get()).all(|_| {
+            changes
+                .next()
+                .is_some_and(|v| v > u32::from(groups.motion_floor))
+        })
+    }
+
     fn startup_delta(&self, policy: crate::tuning::LiveStartup, remaining: u32) -> u8 {
         // A lone jump gives no evidence of sustained motion. Normalize
         // against a full Live window so short drains remain conservative.
@@ -328,9 +341,13 @@ impl Lookahead {
     // assume a fixed source rate or phase, or discard local changes in
     // a near-repeat. This is evidence for a mode decision only.
     fn repeat_cadence(&self, min_change: std::num::NonZeroU8) -> bool {
+        self.repeat_cadence_within(min_change, u32::MAX)
+    }
+
+    fn repeat_cadence_within(&self, min_change: std::num::NonZeroU8, remaining: u32) -> bool {
         let mut moved = false;
         let mut seen = false;
-        for change in self.changes(u32::MAX) {
+        for change in self.changes(remaining) {
             if moved && change == 0 {
                 if seen {
                     return true;
@@ -494,9 +511,11 @@ impl Lookahead {
         } else {
             0
         };
-        // Keep Live's conservative VBV and motion thresholds for
-        // quiet GOPs. An isolated burst should not switch the policy.
-        let adaptive = live && self.moving_gop;
+        // Reconsider an initially quiet GOP locally. This never latches
+        // across the next decision or relaxes the packet credit check.
+        let adaptive = live
+            && (self.moving_gop
+                || (encoder.reordered && self.sustained_motion(remaining, policy.groups)));
         let motion_floor = if adaptive || recording {
             u32::from(policy.groups.motion_floor)
         } else {
@@ -574,14 +593,22 @@ impl Lookahead {
             } else {
                 next.analysis.offsets()
             };
+            let path = search
+                .temporal_seed
+                .then(|| MotionPath::new(&self.queue, count));
             let mut packet = encoder.encode(
                 &next.frame,
                 Slice::Predicted(encoder.next_reference),
                 anchor_offset,
                 group.future.0,
                 Analysis::Anchor {
+                    following_b: (encoder.parallel_b
+                        && encoder.feedback.target.is_none()
+                        && encoder.executor.supports_pair())
+                    .then(|| &self.queue[usize::from(encoder.pyramid && count == 3)].frame),
                     search,
                     temporal,
+                    path: path.as_ref(),
                     stationary: false,
                     startup_delta: 0,
                 },
@@ -645,37 +672,61 @@ impl Lookahead {
                 encoder.rate.start_repeat_pair(feedback.recovery_frames);
             }
         }
+        // A low preview difference alone also occurs on slow pans. Require
+        // two more motion-to-still transitions before the next boundary.
+        // Code all three planes normally, but keep the sharper anchor.
+        let mut disposable = flash && !idr;
+        if recording
+            && encoder.reordered
+            && !idr
+            && !flash
+            && head.rate.is_none()
+            && let Some(policy) = policy.disposable_repeat
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|p| p.distance(&head.preview) == 0)
+            && self.repeat_cadence_within(policy.min_change, remaining)
+        {
+            disposable = true;
+            repeat = true;
+            offset = policy.qp_delta as i8;
+        }
         let kind = if idr {
             Slice::Idr(encoder.id)
-        } else if flash {
+        } else if disposable {
             Slice::Disposable(encoder.next_reference)
         } else {
             Slice::Predicted(encoder.next_reference)
         };
+        let path = (search.temporal_seed && !idr).then(|| MotionPath::new(&self.queue, 0));
         let mut packet = match encoder.encode(
             &head.frame,
             kind,
             offset,
             if idr { 0 } else { encoder.position },
             Analysis::Anchor {
+                following_b: None,
                 search,
                 startup_delta,
-                temporal: if flash && !idr {
+                path: path.as_ref(),
+                temporal: if disposable {
                     None
                 } else {
                     head.analysis.offsets()
                 },
                 // A still band can also occur inside a moving scene. Only
                 // loosen the skip budget for a quiet frame as a whole.
-                stationary: live
-                    && encoder.reordered
-                    && (!self.moving_gop || repeat)
-                    && !idr
-                    && !flash
-                    && self
-                        .previous
-                        .as_ref()
-                        .is_some_and(|p| p.distance(&head.preview) <= 1),
+                stationary: (recording && repeat)
+                    || live
+                        && encoder.reordered
+                        && (!adaptive || repeat)
+                        && !idr
+                        && !flash
+                        && self
+                            .previous
+                            .as_ref()
+                            .is_some_and(|p| p.distance(&head.preview) <= 1),
             },
         ) {
             Ok(packet) => packet,
@@ -696,7 +747,7 @@ impl Lookahead {
         if idr {
             self.moving_gop = moving;
         }
-        if !flash || idr {
+        if !disposable {
             self.previous = Some(emitted.preview);
         }
         Ok(Output::Ready(packet))
@@ -910,6 +961,52 @@ fn spatial_detail_limits_the_intra_probe_and_forced_idr_clears_its_history() {
     assert!(!push(175, false));
     queue.clear();
     assert!(queue.queue.is_empty());
+}
+
+#[test]
+fn live_motion_run_obeys_the_floor_and_control_boundaries() {
+    use wmedia_core::{FramePool, TimeBase};
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 60).unwrap();
+    let mut enc = H264Encoder::live(size, time, time, 60, crate::RateControl::Crf(27)).unwrap();
+    enc.set_encoding_mode(EncodingMode::Live).unwrap();
+    let look = enc.lookahead.as_mut().unwrap();
+    let mut pool = FramePool::<Yuv420p>::new(size, 4).unwrap();
+    for luma in [40, 43, 46, 46] {
+        let mut frame = pool.try_acquire().unwrap();
+        frame.plane_mut(0).unwrap().0.fill(luma);
+        look.push(
+            frame.freeze(),
+            false,
+            [None; 2],
+            Default::default(),
+            false,
+            false,
+        );
+    }
+    let mut groups = crate::tuning::GroupTuning::default();
+    assert!(!look.sustained_motion(3, groups));
+    groups.live_motion_run = std::num::NonZeroU8::new(3);
+    assert!(!look.sustained_motion(3, groups));
+    groups.live_motion_run = std::num::NonZeroU8::new(2);
+    assert!(look.sustained_motion(2, groups));
+    assert!(!look.sustained_motion(1, groups));
+    groups.motion_floor = 3;
+    assert!(!look.sustained_motion(2, groups));
+    groups.motion_floor = 1;
+    look.queue[2].force = true;
+    assert!(!look.sustained_motion(3, groups));
+    look.queue[2].force = false;
+    look.queue[2].rate = Some(1_000_000);
+    assert!(!look.sustained_motion(3, groups));
+    look.queue[2].rate = None;
+    look.queue[2].preview.luma.fill(192);
+    look.queue[2].preview.hist = [0; 16];
+    look.queue[2].preview.hist[12] = (W * H) as u16;
+    assert!(!look.sustained_motion(3, groups));
 }
 
 #[test]

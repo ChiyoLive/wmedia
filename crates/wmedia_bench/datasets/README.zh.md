@@ -1,69 +1,107 @@
 # 编码器公开测试集
 
-[English](README.md) · [主清单](v1.csv) · [YouTube 补充清单](youtube.csv) · [验收协议](../results/tracks_protocol.md)
+[English](README.md) · [原始清单](wmedia-bench.csv) · [生成的锁文件](wmedia-bench.lock.csv) · [验收协议](../results/tracks_protocol.md)
 
-仓库只发布清单、制备工具和测量结果。每个片段都要能从公开来源定位。工具不接受私人录像、本地路径、预制裸流或任意 URL。媒体与锁文件留在 Git 忽略的 `target/corpus/public-v1/`。
+只编辑 `wmedia-bench.csv`。维护者用 `process` 生成同目录的 `wmedia-bench.lock.csv`，两个文件一起评审和提交。前者描述选片与制备规则，后者保留全部 21 列并追加 18 列实测数据。版本由 Git 管理。仓库不收录视频、私有录像、本地路径或任意下载 URL。
 
-## 快速复现
+## 使用已有锁文件
 
-在仓库根目录使用 uv 管理的 Python 3.14、curl 和 FFmpeg（回归基线为 7.1.1）。下列命令检查清单，再下载三份原视频，生成并校验六个回归片段。预计需要约 1.7 GB 空间。
+在仓库根目录使用 uv 管理的 Python 3.14，脚本只用标准库。`check` 和 `report` 都能离线运行，不需要缓存。制备需要系统的 FFmpeg 和 curl，YouTube 另需 yt-dlp。首次下载前请确认来源许可和[平台条款](https://www.youtube.com/static?template=terms)。
 
 ```sh
 C=crates/wmedia_bench/tools/corpus.py
 uv run --no-sync python "$C" check
-uv run --no-sync python "$C" sync regression
-uv run --no-sync python "$C" verify camera720
+uv run --no-sync python "$C" report --split validation
+# 只下载原来的三个公开源，制备六个 60 Hz 回归片段
+uv run --no-sync python "$C" sync --split regression --provider xiph --provider wikimedia
+uv run --no-sync python "$C" verify --clip camera720
+# 下载前离线查看两个长片段
+uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 ```
 
-`sync` 按分组制备，重复运行会复核已有片段。同一来源的同一下载版本只取一次。只有 `sync` 和 `fetch` 联网。更换清单版本时，在子命令前传 `--root PATH` 指向独立目录。
+- 默认使用本目录的两个文件。也可在子命令后传自定义清单路径，消费命令可直接传 `path/name.lock.csv`，旁边须有 `name.csv`。脚本先核对整份清单和锁文件，拒绝缺行、旧参数、旧分析版本和跨集合泄漏。
+- 支持 `--split`、`--provider`、`--source-quality`、`--category`、`--content-id` 和 `--clip`。同一条件可重复，取并集，不同条件取交集。省略条件会选择全部片段，包括 YouTube 长录像。即使只取几秒，首次也需下载完整视频流，建议先用 `report` 检查选片。
+- `sync` 下载缺少的版本，制备缺少的输入，检查源与像素哈希。相同下载版本跨片段共用。只有 `sync` 和 `process` 会联网。`verify` 离线复核本机的源文件及最终像素。哈希不符就停止，不会更新锁文件。
+- `process`、`sync` 和 `verify` 优先使用 `--root PATH`，其次读取环境变量 `WMEDIA_CORPUS_DIR`，未设置或为空时使用 `~/.cache/wmedia/corpus/`。默认缓存可在不同工作区间共享，`cargo clean` 不会清除它。原视频在 `sources/`，制备结果在 `clips/<pixel_sha256>/<clip_id>.yuv`。
+- 切换目录不会自动迁移文件。要复用旧缓存，可将 `target/corpus/public-v1/` 下的 `sources/` 和 `clips/` 一起复制到新目录，或用 `--root target/corpus/public-v1` 继续使用原目录。
 
-| 分组 | 主清单内容 | 用途 |
+当前锁定 45 个片段，覆盖 40 个独立作品。完整同步约需 19.3 GB 源文件空间和 21.8 GB 制备空间。
+
+## 选片与隔离
+
+| 分组 | 内容 | 用途 |
 |---|---|---|
-| regression | Foreman、SuperTux、维基编辑各两档 | 保留[原六个输入](../results/mac_protocol.md)及其验收规则，允许调参 |
-| dev | 待加入的独立公开来源 | 日常试算法、扫参数 |
-| validation | DOTA2、Euro Truck Simulator 2、Life、Debugging、MountainBike、TreesAndGrass | 比较少量候选方案 |
+| regression | Foreman、SuperTux、维基编辑各两档，另有两个 YouTube 作品各两档 | 允许调参，保留[原六个输入的验收规则](../results/mac_protocol.md)，平台转码单独报告 |
+| dev | 游戏、动画、真人节目、主播合成和虚拟主播 | 试算法和扫参数 |
+| validation | DOTA2、Euro Truck Simulator 2、Life、Debugging、MountainBike、TreesAndGrass、星之翼、Pukey Goddess Shot Trick | 比较少量候选方案 |
 | test | Minecraft、Witcher 3、Sniper、Spreadsheet、Slides1、WalkingInStreet | 固定发布候选方案后，每版只评估一次 |
 
-回归集已核对源和像素哈希。另 12 个候选来自 [Xiph AOM 归档](https://media.xiph.org/video/aomctc/test_set/)，已核对 Y4M 文件头，尚待完整制备和冻结。它们共约 4.85 GB，另需约 4.48 GB 解码空间。每段 120 帧，用于短片对比。持续码率控制另选 [10–30 秒公开直播画面](../results/native_inputs.md)。
+先分作品，再选录像和时间窗。三个编码模式共用分组。一个 `content_id` 只能进入一个 `split`，如不同作者的 Minecraft 录像都使用 `minecraft`。一次录制或原视频用一个 `group_id`，包括跨站转载、重编码、不同时间窗、裁剪和分辨率变体。每个具体测量使用不同的 `clip_id`。脚本检查 ID 和相同哈希，作品关联与剪辑版仍需人工核对。
 
-先按原作品分组，再选片。跨站转载、重复编码、不同时间窗和几何变换都沿用原 `group_id` 和 `split`，三个编码模式共用分组。工具检查来源 ID 和重复哈希，剪辑版仍需人工核对。调参用过的验证来源下一版转入开发集。测试成绩一旦影响决策，该作品退出后续留出集。变体不增加独立样本数，逐片报告，原生、变换、平台转码分开统计。跑分前固定清单、编码器提交、配置与对照版本。
+变体不增加独立来源数。原生、变换、平台转码逐片分开报告。看过测试成绩并据此调参的作品退出后续留出集。制备和内容分析不运行被测编码器。[候选调查](../results/source_shortlist.md)记录最初提案，实际选段以已锁定的清单为准。
 
-## CSV 字段
+### 片段长度
+
+按测量目的选长度。`split` 决定能否用于调参，和长度无关。
+
+- 固定回归和快速筛选保留 120 帧。60 fps 下为 2 秒，30 fps 下为 4 秒。AOM 短序列也保留原窗口，不用循环或补帧延长。
+- 持续码率控制使用 [10–30 秒连续直播画面](../results/native_inputs.md)。本批取 600 帧，60 fps 下为 10 秒，30 fps 下为 20 秒。用 `--frames 600` 一次送完，启动和排空各计一次。更长的场景切换或码率阶跃实验可以另取长窗，沿用同一作品的分组。
+- 编码和测量沿用锁定的回放帧率。`omuomu` 使用 `--format 1280x720@25`，`ikiru` 和 `quizknock` 使用 `--format 1920x1080@30000/1001`。不同帧率和时长分开报告。
+
+600 帧的开发片段覆盖驾驶和 Apex 直播剪辑（`shaka-driving`、`shaka-apex`）、虚拟主播游戏合成（`requiem`）和低运动杂谈（`ohka-art`）。前两段由同一位主播录制，均留在开发集。`pukey-goddess` 留作验证，使用不同的主播和画面布局。
+
+## 维护原始清单
 
 | 字段 | 约定 |
 |---|---|
-| `clip_id`、`group_id`、`split` | 唯一片段名、原作品名、用途分组 |
-| `category`、`tags` | 主类为 game、camera、screen、animation、cgi、avatar、composite 或 synthetic。标签可留空，用分号分隔，如 `hud;text`。仅用于分析 |
-| `provider`、`source_id` | 按下表配对，脚本校验并构造固定站点地址 |
-| `format_id`、`license` | 仅 YouTube 必填单一数字版本号。许可填来源声明的标识，未确认填 `unknown` |
-| `start_time_ms`、`frame_count` | 起始毫秒、连续帧数。首帧序号为起始秒数乘采样帧率后向上取整，帧数不足则拒绝 |
-| `sample_fps`、`fps` | 前者留空时严格匹配原生帧率。显式填写时先按指定帧率重采样，再取片。后者为编码器回放帧率。均支持 `60000/1001` |
-| `crop`、`rotate`、`scale` | 先按源图左上角裁剪 `x:y:宽:高`（可空，四项均为偶数），再顺时针旋转 0、90、180 或 270 度，最后按目标尺寸缩放。算法为 none、lanczos、bilinear 或 bicubic |
-| `width`、`height`、`pixel_format` | 最终编码输入宽、高和像素格式。当前要求逐行 yuv420p、宽高为正偶数。关闭自动旋转，`scale=none` 时必须与变换后尺寸一致 |
-| `source_sha256`、`pixel_sha256` | 完整下载文件和最终所有紧密排列的 Y、U、V 帧字节的 SHA-256。草稿可空，冻结时都要有 |
+| `clip_id`、`group_id`、`content_id`、`split` | 片段、录制、作品、分组。ID 使用小写字母、数字、短横线或下划线 |
+| `category`、`tags` | 主类为 game、camera、screen、animation、cgi、avatar、composite 或 synthetic。可选标签用分号分隔，如 `hud;text`，仅用于分析 |
+| `provider`、`source_id`、`format_id` | 按下表指定来源，只有 YouTube 必填单一数字版本号 |
+| `license`、`source_quality` | 来源许可标识，未确认填 `unknown`。按压缩历史标注质量，详见下文 |
+| `start_time_ms`、`frame_count` | 起始毫秒和连续帧数。原生取帧以视频第一帧为时间原点，忽略音轨提前量。首帧序号为起始秒数乘采样帧率后向上取整，帧数不足则拒绝 |
+| `sample_fps`、`fps` | 前者留空时严格匹配原生帧率。显式填写时先按指定帧率重采样再取片。后者为编码回放帧率。均支持有理数 |
+| `crop`、`rotate`、`scale` | 按源图左上角裁剪 `x:y:宽:高`（可空，四项均为偶数），再顺时针旋转 0、90、180 或 270 度，最后按目标尺寸缩放。算法为 none、lanczos、bilinear 或 bicubic |
+| `width`、`height`、`pixel_format` | 最终编码输入。逐行 yuv420p，宽高均为至少 4 的偶数。关闭自动旋转，`scale=none` 时尺寸须与变换后相同 |
 
-例如从 1920×1080 画面取中间 1280×720，再生成竖屏小图，填 `crop=320:180:1280:720`、`rotate=90`、`scale=lanczos`、`width=360`、`height=640`。保留原作品分组，使用新片段名，清空新片段的像素哈希后重新制备。样例用途包括检查字幕边缘、竖屏运动和非整宏块尺寸。
+`source_quality` 可选 `original`（确认未有损压缩）、`lossless`（确认无损保留原像素）、`lossy`（已知有损编码）、`platform`（平台转码）、`unknown`（无法确认）。不能只凭 Y4M 扩展名推断压缩历史。
 
 | provider | source_id 示例 |
 |---|---|
 | xiph | `foreman_cif.y4m` 或 `twitch/CSGO.y4m` |
 | wikimedia | Commons 原始文件名，如 [SuperTux_level_1_all_coins_run.webm](https://commons.wikimedia.org/wiki/File:SuperTux_level_1_all_coins_run.webm) 或 [Editing_a_table_using_the_visual_editor.webm](https://commons.wikimedia.org/wiki/File:Editing_a_table_using_the_visual_editor.webm) |
-| aom | `b1_syn/DOTA2_1920x1080_60_8bit_420.y4m` 等归档相对路径 |
+| aom | [归档](https://media.xiph.org/video/aomctc/test_set/)相对路径，如 `b1_syn/DOTA2_1920x1080_60_8bit_420.y4m` |
 | youtube | 11 位视频 ID，如 `HiV4mL3h-eg` |
 
-遵守来源许可和[平台条款](https://www.youtube.com/static?template=terms)。YouTube 补充清单需另装 yt-dlp，仅在获授权时使用。用 `--manifest crates/wmedia_bench/datasets/youtube.csv` 选择。四个片段保留历史像素哈希，候选版本号待下载核验。平台版本变化导致哈希不符时应另建版本。
+## 更新锁文件
 
-## 制备与冻结
+维护者还需 ffprobe。当前分析基线为 FFmpeg 7.1.1。时间戳误差上限为 1 毫秒与四分之一帧中较小的值。
 
 ```sh
-uv run --no-sync python "$C" fetch aom-dota2
-uv run --no-sync python "$C" prepare aom-dota2
-# 完成主清单所有分组的制备后再冻结
-uv run --no-sync python "$C" freeze target/corpus/frozen.csv
-uv run --no-sync python "$C" --manifest target/corpus/frozen.csv check --frozen
-uv run --no-sync python "$C" --manifest target/corpus/frozen.csv verify aom-dota2
+# 修改或新增片段，保留其余完全匹配的锁定行
+uv run --no-sync python "$C" process --clip camera720
+# 首次建库或升级分析版本时完整生成
+uv run --no-sync python "$C" process
+uv run --no-sync python "$C" check
 ```
 
-`prepare` 从下载缓存读取，生成 `clips/CLIP/CLIP.yuv` 和 `lock.json`。锁文件记录制备参数、哈希、时间基、颜色信息和 FFmpeg 版本。时间戳允许 1 毫秒与四分之一帧中较小的误差。`freeze` 复核全部片段并创建新 CSV，评审后再提交。`check --frozen` 检查清单完整性，跑分前用 `verify` 校验实际像素。
+只有 `process` 写锁文件。它复用源缓存，重新解码并分析选中片段。全部行校验通过后才原子替换文件。评审时核对来源、哈希变化和分组，禁止手动填写分析值。
 
-[tracks.py](../results/native_inputs.md#measuring-supplemental-inputs) 当前接受至少 41 帧、30 或 60 Hz 的输入。`--format` 适用于 Live 和 Recording。ZeroLatency 沿用原六个回归输入，省略 `--format`。
+| 生成字段 | 计算方式 |
+|---|---|
+| `source_sha256`、`pixel_sha256` | 完整下载文件和最终所有帧紧密排列的 Y、U、V 字节的 SHA-256 |
+| `source_width`、`source_height`、`source_fps`、`source_codec`、`source_pixel_format`、`source_bitrate` | ffprobe 第一条视频流的原始尺寸、平均帧率、编码、像素格式和比特率（bit/s，未知留空） |
+| `si_mean`、`si_p95`、`ti_mean`、`ti_p95` | FFmpeg siti 逐帧值的均值和最近秩 P95。TI 排除首帧。单帧时 TI 与重复率为零 |
+| `edge_density` | 亮度平面 Sobel 响应至少为 64 的像素占比 |
+| `duplicate_frame_ratio`、`scene_cut_count` | 三平面逐字节相同的相邻帧对占比，及 FFmpeg scdet 阈值 10 检出的切镜数 |
+| `luma_mean`、`luma_stddev` | 全部帧亮度样本的均值及总体标准差 |
+| `analysis_version` | 当前为 1，分析定义变化时递增并全量重建 |
+
+内容特征均针对最终编码输入，按原始亮度码值分析，不扩展范围。SI/TI 参考 [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications)，采用 [FFmpeg 滤镜](https://ffmpeg.org/ffmpeg-filters.html#siti)的实现，仅用于选片，跨尺寸或帧率应分开解读。
+
+[tracks.py](../results/native_inputs.md#measuring-supplemental-inputs) 要求至少 41 帧。Live 和 Recording 使用 `--format 宽x高@帧率`，帧率传整数或精确分数，`--frames` 传锁定的帧数。ZeroLatency 沿用原六个回归输入并省略 `--format`。
+
+[整组开发集复测](../results/development/README.md)可直接传 `--split dev`，省去逐条指定文件、尺寸、帧率和帧数。驱动会核对清单和锁文件，逐条校验已制备像素的哈希，再使用锁定的帧率和帧数。这个命令不会下载素材。自定义缓存目录沿用 `--root` 或 `WMEDIA_CORPUS_DIR`。加上 `--keep-going` 可在单个测量点失败后继续，错误记录在标准错误流中，整组结束时返回非零退出码。
+
+```sh
+uv run python crates/wmedia_bench/tools/tracks.py live quality --split dev --tools aq-tree-b-rdo-angles --keep-going > live.csv 2> live.log
+```

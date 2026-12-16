@@ -17,7 +17,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Run {
     dir: PathBuf,
     size: Video,
-    base: TimeBase,
+    interval: TimeBase,
     frames: u32,
     log: File,
     vmaf: bool,
@@ -38,15 +38,6 @@ struct Run {
 }
 
 impl Run {
-    fn frame_rate(&self) -> String {
-        let (duration, scale) = self.base.ratio();
-        if duration == 1 {
-            scale.to_string()
-        } else {
-            format!("{scale}/{duration}")
-        }
-    }
-
     fn planes(&self) -> [(usize, usize); 3] {
         let (w, h) = (
             self.size.width.get() as usize,
@@ -99,7 +90,7 @@ impl Run {
             "source={source:?} fnv1a64={hash:016x} size={:?} frames={} fps={}",
             self.size,
             self.frames,
-            self.frame_rate()
+            fps_text(self.interval)
         )?;
         Ok(())
     }
@@ -130,7 +121,7 @@ impl Run {
         direct: Option<&Path>,
         verify: bool,
     ) -> Result<f64> {
-        let base = self.base;
+        let base = self.interval;
         let mut encoder = if let Some(count) = self.slices {
             let open = match self.tools.entropy {
                 wmedia_h264_enc::Entropy::Cabac => H264Encoder::high,
@@ -348,6 +339,7 @@ impl Run {
 
     fn measure(&mut self, qp: u8, ours: bool) -> Result<Sample> {
         let size = format!("{}x{}", self.size.width, self.size.height);
+        let rate = fps_text(self.interval);
         let name = if ours { "wmedia" } else { "x264" };
         let path = format!("{name}_{qp}.264");
         let fps = if ours {
@@ -382,7 +374,7 @@ impl Run {
                         "--no-deblock"
                     },
                     "--fps",
-                    &self.frame_rate(),
+                    &rate,
                     "--input-res",
                     &size,
                     "--input-csp",
@@ -398,9 +390,9 @@ impl Run {
                 .ok_or("missing x264 speed")?
                 .parse()?
         };
-        let (duration, scale) = self.base.ratio();
+        let (ticks, scale) = self.interval.ratio();
         let kbps = fs::metadata(self.dir.join(&path))?.len() as f64 * 8. * f64::from(scale)
-            / f64::from(duration)
+            / f64::from(ticks)
             / 1000.
             / f64::from(self.frames);
         self.command(
@@ -444,6 +436,8 @@ impl Run {
                 "yuv420p",
                 "-s",
                 &size,
+                "-framerate",
+                &rate,
                 "-i",
                 "decoded.yuv",
                 "-f",
@@ -452,6 +446,8 @@ impl Run {
                 "yuv420p",
                 "-s",
                 &size,
+                "-framerate",
+                &rate,
                 "-i",
                 "source.yuv",
                 "-filter_complex",
@@ -519,38 +515,59 @@ fn parse_qps(list: &str) -> Result<Vec<u8>> {
     Ok(qps)
 }
 
-// Encode a single operating point for the external matched-process driver.
-// Bare heights retain the fixed 60 Hz comparison protocol. Explicit
-// formats are for supplemental footage whose native geometry differs.
-fn track_format(value: &str) -> Result<(u32, u32, TimeBase)> {
-    let (w, h, rate) = match value {
-        "720" => (1280, 720, "60"),
-        "1080" => (1920, 1080, "60"),
-        _ => {
-            let (size, rate) = value.split_once('@').ok_or("expected WIDTHxHEIGHT@FPS")?;
-            let (width, height) = size.split_once('x').ok_or("expected WIDTHxHEIGHT@FPS")?;
-            (width.parse()?, height.parse()?, rate)
+// One tick per frame. Invert FPS only at the CLI boundary.
+fn frame_interval(value: &str) -> Result<TimeBase> {
+    let (num, den) = value.split_once('/').unwrap_or((value, "1"));
+    let component = |s: &str| -> Result<u32> {
+        if s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("expected positive FPS or NUM/DEN".into());
         }
+        Ok(s.parse()?)
     };
+    let interval = TimeBase::new(component(den)?, component(num)?).ok_or("invalid rate")?;
+    if interval.ratio().1 > u32::MAX / 2 {
+        return Err("frame rate exceeds H.264 timing range".into());
+    }
+    Ok(interval)
+}
+
+fn fps_text(interval: TimeBase) -> String {
+    match interval.ratio() {
+        (1, fps) => fps.to_string(),
+        (den, num) => format!("{num}/{den}"),
+    }
+}
+
+// Bare heights retain the fixed 60 Hz comparison protocol.
+fn track_format(value: &str) -> Result<(u32, u32, TimeBase)> {
+    let (size, fps) = match value {
+        "720" => ("1280x720", "60"),
+        "1080" => ("1920x1080", "60"),
+        _ => value.split_once('@').ok_or("expected WIDTHxHEIGHT@FPS")?,
+    };
+    let (width, height) = size.split_once('x').ok_or("expected WIDTHxHEIGHT@FPS")?;
+    let (w, h) = (width.parse::<u32>()?, height.parse::<u32>()?);
     if !(2..=4096).contains(&w) || !(64..=2160).contains(&h) || w % 2 != 0 || h % 2 != 0 {
         return Err("expected even I420 dimensions".into());
     }
-    let (scale, duration) = rate.split_once('/').unwrap_or((rate, "1"));
-    let base = TimeBase::new(duration.parse()?, scale.parse()?).ok_or("invalid frame rate")?;
-    Ok((w, h, base))
+    Ok((w, h, frame_interval(fps)?))
 }
 
 #[test]
 fn track_formats_preserve_legacy_inputs_and_native_crops() {
-    let hz = |rate| TimeBase::new(1, rate).unwrap();
-    assert_eq!(track_format("1080").unwrap(), (1920, 1080, hz(60)));
-    assert_eq!(track_format("720").unwrap(), (1280, 720, hz(60)));
-    assert_eq!(track_format("2340x1080@30").unwrap(), (2340, 1080, hz(30)));
-    assert_eq!(track_format("1280x590@30").unwrap(), (1280, 590, hz(30)));
-    assert_eq!(
-        track_format("1920x804@24000/1001").unwrap().2.ratio(),
-        (1001, 24000)
-    );
+    for (input, w, h, rate) in [
+        ("1080", 1920, 1080, "60"),
+        ("720", 1280, 720, "60"),
+        ("2340x1080@30", 2340, 1080, "30"),
+        ("1280x590@30", 1280, 590, "30"),
+        ("1920x804@24000/1001", 1920, 804, "24000/1001"),
+        ("1280x720@25", 1280, 720, "25"),
+        ("1920x1080@60000/2002", 1920, 1080, "30000/1001"),
+    ] {
+        let (width, height, base) = track_format(input).unwrap();
+        assert_eq!((width, height, fps_text(base).as_str()), (w, h, rate));
+    }
+    assert_eq!(frame_interval("30000/1001").unwrap().ratio(), (1001, 30000));
     for bad in [
         "590",
         "1280x590",
@@ -558,9 +575,10 @@ fn track_formats_preserve_legacy_inputs_and_native_crops() {
         "1920x1079@30",
         "0x0@60",
         "1920x1080@0",
-        "960x540@24/0",
-        "960x540@0/1",
-        "960x540@24/1/2",
+        "1920x1080@30000/0",
+        "1920x1080@29.97",
+        "1920x1080@2147483648",
+        "1920x1080@30/1/2",
     ] {
         assert!(track_format(bad).is_err());
     }
@@ -590,7 +608,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     let mb_tree = name == "aq-tree";
     let mut tools =
         wmedia_bench::coding_tools(if mb_tree { "aq" } else { name }).ok_or("unknown tool set")?;
-    let (width, height, base) = track_format(arg(3)?)?;
+    let (width, height, interval) = track_format(arg(3)?)?;
     let frames = arg(4)?.parse::<u32>()?;
     if frames == 0 {
         return Err("invalid geometry or frame count".into());
@@ -658,6 +676,31 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         tuning.b_prediction.partition_cost =
             Some(v.to_str().ok_or("invalid partition cost")?.parse()?);
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_DISPOSABLE_REPEAT") {
+        if track != EncodingMode::Recording || !rdo || b_frames == 0 {
+            return Err("disposable repeats require reordered Recording RDO".into());
+        }
+        let (change, delta) = v
+            .to_str()
+            .and_then(|s| s.split_once(','))
+            .ok_or("expected min_change,qp_delta")?;
+        let mut policy = wmedia_h264_enc::tuning::DisposableRepeat::default();
+        policy.min_change = change.parse()?;
+        policy.qp_delta = delta.parse()?;
+        tuning.disposable_repeat = Some(policy);
+    }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_LIVE_MOTION_RUN") {
+        if track != EncodingMode::Live || !rdo || b_frames == 0 {
+            return Err("motion runs require Live with reordered RDO".into());
+        }
+        tuning.groups.live_motion_run = Some(v.to_str().ok_or("invalid motion run")?.parse()?);
+    }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_MOTION_FLOOR") {
+        if !rdo || b_frames == 0 {
+            return Err("B motion floor requires reordered RDO".into());
+        }
+        tuning.groups.motion_floor = v.to_str().ok_or("invalid motion floor")?.parse()?;
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_REPEAT_FEEDBACK") {
         if track != EncodingMode::Live || !rdo {
             return Err("repeat feedback requires Live RDO".into());
@@ -707,11 +750,113 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     if let Some(v) = env::var_os("WMEDIA_BENCH_P_VECTOR_RATE") {
         tuning.motion.p_vector_rate = v.to_str().ok_or("invalid P vector price")?.parse()?;
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_CAVLC_I16") {
+        if track != EncodingMode::ZeroLatency || !tools.mode_decision {
+            return Err("CAVLC intra16 requires ZeroLatency modes".into());
+        }
+        tuning.motion.cavlc_intra16 = Some(v.to_str().ok_or("invalid intra16 threshold")?.parse()?);
+    }
+    tuning.motion.temporal_seed = match env::var_os("WMEDIA_BENCH_TEMPORAL_SEED") {
+        None => false,
+        Some(v) if v == "1" && mb_tree => true,
+        _ => return Err("expected WMEDIA_BENCH_TEMPORAL_SEED=1 with temporal AQ".into()),
+    };
+    if let Some(v) = env::var_os("WMEDIA_BENCH_STRUCTURAL_RDO") {
+        if !rdo {
+            return Err("structural distortion requires RDO".into());
+        }
+        tuning.structural_rdo = v.to_str().ok_or("invalid structural RDO weight")?.parse()?;
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_INTER8_RATE") {
         if !rdo {
             return Err("8x8 coefficient pricing requires RDO".into());
         }
         tuning.inter8_rate = v.to_str().ok_or("invalid coefficient price")?.parse()?;
+    }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_ABR") {
+        if !matches!(mode, RateControl::Abr { .. }) {
+            return Err("expected ABR control".into());
+        }
+        let mut p = wmedia_h264_enc::tuning::AbrTuning::default();
+        let mut fields = v.to_str().ok_or("invalid ABR policy")?.split(',');
+        let mut next = || {
+            fields
+                .next()
+                .ok_or("expected soft_qp,release,step,recovery")
+        };
+        p.soft_qp = next()?.parse()?;
+        p.release_percent = next()?.parse()?;
+        p.step_percent = next()?.parse()?;
+        p.recovery_frames = next()?.parse()?;
+        if fields.next().is_some() {
+            return Err("expected soft_qp,release,step,recovery".into());
+        }
+        tuning.abr = Some(p);
+    }
+    tuning.motion.projected_refinement = match env::var_os("WMEDIA_BENCH_PROJECTED") {
+        None => false,
+        Some(v) if v == "1" => true,
+        _ => return Err("expected WMEDIA_BENCH_PROJECTED=1".into()),
+    };
+    if let Some(v) = env::var_os("WMEDIA_BENCH_PARTITION_PROBE") {
+        let mut fields = v.to_str().ok_or("invalid partition probe")?.split(',');
+        let mut next = || fields.next().ok_or("expected threshold,floor,contrast");
+        tuning.motion.partition_probe = Some(wmedia_h264_enc::tuning::PartitionProbe {
+            threshold: next()?.parse()?,
+            floor: next()?.parse()?,
+            contrast: next()?.parse()?,
+        });
+        if fields.next().is_some() {
+            return Err("expected threshold,floor,contrast".into());
+        }
+    }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_MOVING_SKIP") {
+        if track != EncodingMode::ZeroLatency {
+            return Err("moving skip requires ZeroLatency".into());
+        }
+        let mut fields = v.to_str().ok_or("invalid moving skip")?.split(',');
+        let mut next = || fields.next().ok_or("expected luma,peak,energy,chroma");
+        tuning.motion.moving_skip = Some(wmedia_h264_enc::tuning::MovingSkip {
+            luma: next()?.parse()?,
+            peak: next()?.parse()?,
+            energy: next()?.parse()?,
+            chroma: next()?.parse()?,
+        });
+        if fields.next().is_some() {
+            return Err("expected luma,peak,energy,chroma".into());
+        }
+    }
+    if let Ok(v) = env::var("WMEDIA_BENCH_QUIET") {
+        if track != EncodingMode::ZeroLatency {
+            return Err("quiet search requires ZeroLatency".into());
+        }
+        let mut p = wmedia_h264_enc::tuning::QuietSearch::default();
+        p.min_exact = v.parse()?;
+        tuning.motion.quiet = Some(p);
+    }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_COARSE") {
+        if track != EncodingMode::ZeroLatency {
+            return Err("coarse search requires ZeroLatency".into());
+        }
+        let (cap, growth) = v
+            .to_str()
+            .and_then(|s| s.split_once(','))
+            .ok_or("expected cap,growth")?;
+        let mut p = wmedia_h264_enc::tuning::CoarseSearch::default();
+        p.vector_price_cap = cap.parse()?;
+        p.skip_growth = growth.parse()?;
+        tuning.motion.coarse = Some(p);
+    }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_INTER_PRICES") {
+        let text = v.to_str().ok_or("invalid inter prices")?;
+        let mut fields = text.split(',');
+        let mut next = || fields.next().ok_or("expected discount,cap,price");
+        tuning.motion.simple_skip_discount = next()?.parse()?;
+        tuning.motion.vector_price_cap = next()?.parse()?;
+        tuning.motion.inter4_price = next()?.parse()?;
+        if fields.next().is_some() {
+            return Err("expected discount,cap,price".into());
+        }
     }
     if let Some(v) = env::var_os("WMEDIA_BENCH_SEARCH") {
         let text = v.to_str().ok_or("invalid search parameters")?;
@@ -725,6 +870,22 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         if values.next().is_some() {
             return Err("expected iterations,divisor,threshold".into());
         }
+    }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_B_PAN") {
+        if !mb_tree || b_frames == 0 {
+            return Err("B displacement limits require temporal AQ and B pictures".into());
+        }
+        use wmedia_h264_enc::tuning::PanLimit;
+        let text = v.to_str().ok_or("invalid pan limit")?;
+        tuning.groups.pan_limit = Some(match text.split_once(',') {
+            Some((percent, pixels)) => PanLimit::AnchorPath {
+                percent: percent.parse()?,
+                pixels: pixels.parse()?,
+            },
+            None => PanLimit::PerStep {
+                percent: text.parse()?,
+            },
+        });
     }
     if let Some(v) = env::var_os("WMEDIA_BENCH_B_DEPENDENCY") {
         if !mb_tree || b_frames == 0 {
@@ -775,8 +936,8 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
     let parallel_b = match env::var_os("WMEDIA_BENCH_PARALLEL_B") {
         None => false,
-        Some(v) if v == "1" && b_frames >= 2 => true,
-        _ => return Err("expected WMEDIA_BENCH_PARALLEL_B=1 with -b2 or -b3".into()),
+        Some(v) if v == "1" && b_frames >= 1 => true,
+        _ => return Err("expected WMEDIA_BENCH_PARALLEL_B=1 with B pictures".into()),
     };
     let parallel_lookahead = match env::var_os("WMEDIA_BENCH_OVERLAP") {
         None => false,
@@ -807,7 +968,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             width: width.try_into()?,
             height: height.try_into()?,
         },
-        base,
+        interval,
         frames,
         log: File::create("run.log")?,
         vmaf: false,
@@ -900,13 +1061,13 @@ fn main() -> Result<()> {
         width: num(1)?.try_into()?,
         height: num(2)?.try_into()?,
     };
-    let fps = num(3)?;
+    let fps = args[3].to_str().ok_or("invalid rate")?;
+    let interval = frame_interval(fps)?;
     let frames = num(4)?;
-    if frames == 0 || fps == 0 {
-        return Err("fps and frame count must be positive".into());
+    if frames == 0 {
+        return Err("frame count must be positive".into());
     }
-    let base = TimeBase::new(1, fps).ok_or("invalid rate")?;
-    wmedia_h264::ParameterSets::baseline(size, base)?;
+    wmedia_h264::ParameterSets::baseline(size, interval)?;
     let input = args.get(5).map(Path::new);
     if direct && input.is_none() {
         return Err("--encode-only requires an I420 input file".into());
@@ -917,7 +1078,7 @@ fn main() -> Result<()> {
     let mut run = Run {
         dir,
         size,
-        base,
+        interval,
         frames,
         log,
         vmaf: false,

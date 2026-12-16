@@ -37,9 +37,9 @@ pub(super) static TABLE: DspFns = DspFns {
         }
     },
     weak_luma,
-    diamond: Some(|src, area, step| {
+    diamond_costs: Some(|src, area, step| {
         // SAFETY: runtime AVX2 dispatch and verified source and search area.
-        unsafe { diamond(src, area, step) }
+        unsafe { diamond(src, area, step) }.map(|v| v as u16)
     }),
     quadrants: Some(|src, area| {
         // SAFETY: runtime dispatch checks AVX2 and quadrant_search checks
@@ -890,7 +890,8 @@ fn predict_mb(r: Window<'_>, dst: &mut Luma16) {
 #[target_feature(enable = "avx2")]
 fn diamond(src: Plane8<'_>, area: Window<'_>, step: usize) -> [u32; 4] {
     let stride = area.plane.stride;
-    let offset = area.offset(0, 0);
+    // The dispatch API provides the centre and verifies all four margins.
+    let offset = area.offset(0, 0) - step * stride - step;
     let mut sums = [_mm_setzero_si128(); 4];
     let offsets = [
         step * stride,

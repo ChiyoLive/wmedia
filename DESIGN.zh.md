@@ -133,6 +133,14 @@ flowchart TD
 
 [验收协议](crates/wmedia_bench/results/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。每个测试点至少达到对照速度的 95% 且不低于 60 fps。每段素材的 PSNR、SSIM、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
 
+使用[锁定的公开测试集](crates/wmedia_bench/datasets/README.zh.md)检查改进能否推广到不同内容。同源和相关内容留在同一划分内。使用开发集调优，用固定素材检查回归。冻结候选配置后再评估验证集和测试集。Live 和 Recording 的[开发集基线](crates/wmedia_bench/results/development/README.md)沿用锁定的帧率和帧数，ZeroLatency 保留固定的 60 Hz 对照。任何测量点缺失都判该曲线失败，包括编码器耗尽 VBV 预算的情况。各条素材独立判定。
+
+在 Apple M1 上，冻结的开发集基线 `7216b5f` 中，Live 有 46/84 个测试点同时满足两项速度要求，Recording 有 72/84 个。要求同一素材的四个测试点全部达速且三项质量指标均达标时，Live 通过 2/21 条，Recording 通过 1/21 条。
+
+[运动预测和码率分配实验](crates/wmedia_bench/results/motion/README.md)中，ZeroLatency 有一组配置通过了六条固定素材的三项质量检查，也通过了两条屏幕素材的全部吞吐检查。相机和游戏的吞吐仍未达标。实验设置需显式启用。
+
+[固定素材的缓冲编码对照](crates/wmedia_bench/results/buffered/README.md)中，Live 通过了 24 个速度点中的 18 个，六条画质曲线中有三条通过。仅两条屏幕素材同时通过全部速度和画质检查。Recording 通过了 21 个速度点，六条曲线的 SSIM 码率差都超出上限。
+
 测量要求：
 
 - 固定测试序列集（包含游戏画面、摄像头人像、屏幕/文字内容，覆盖直播主要场景）。
