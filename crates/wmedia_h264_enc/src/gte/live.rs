@@ -14,6 +14,8 @@ use wmedia_h264::Slice;
 
 #[path = "geometry.rs"]
 mod geometry;
+#[path = "tpl.rs"]
+mod tpl;
 
 const COLS: usize = 120;
 const BYTES: usize = 1920 * 1080 * 3 / 2;
@@ -170,6 +172,7 @@ struct Window {
     start: usize,
     anchor: usize,
     end: usize,
+    horizon: usize,
     blocks: Vec<usize>,
 }
 
@@ -238,6 +241,7 @@ fn manifest(frames: &[Recipe], out: &Path) -> (Vec<Window>, String) {
             start,
             anchor,
             end,
+            horizon,
             blocks,
         });
     }
@@ -309,6 +313,7 @@ fn replay(
         anchor,
         end,
         ref blocks,
+        ..
     } = *window;
     let root = frames[start].pts;
     let pts = frames[anchor].pts;
@@ -432,6 +437,11 @@ fn live_pairs() {
     let (windows, csv) = manifest(&frames, out);
     let path = out.join("manifest.csv");
     let collect = match std::env::var("WMEDIA_GTE_STAGE").unwrap().as_str() {
+        "tpl" => {
+            std::fs::write(path, csv).unwrap();
+            tpl::run(&frames, &windows, &mut file, out);
+            return;
+        }
         "plan" => {
             std::fs::write(path, csv).unwrap();
             false

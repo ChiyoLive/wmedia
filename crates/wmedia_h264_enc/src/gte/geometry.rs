@@ -88,7 +88,7 @@ pub(super) struct Features {
 
 // Attribute each valid future preview block to one anchor block. Keep
 // fractional displacement through the path and round only for link lookup.
-fn origin(fields: &[&Preview], index: usize) -> Option<usize> {
+pub(super) fn origin(fields: &[&Preview], index: usize) -> Option<(usize, Point)> {
     let (mut x, mut y) = ((index % COLS) as i32 * 4, (index / COLS) as i32 * 4);
     let pos = |x: i32, y: i32| {
         let col = usize::try_from((x + 2) >> 2).ok()?;
@@ -100,7 +100,7 @@ fn origin(fields: &[&Preview], index: usize) -> Option<usize> {
         x += i32::from(*dx);
         y += i32::from(*dy);
     }
-    pos(x, y)
+    Some((pos(x, y)?, [x, y]))
 }
 
 pub(super) struct Stats {
@@ -126,7 +126,7 @@ pub(super) fn features(fields: &[&Preview], selected: &[usize]) -> (Vec<Features
             shift[k] += i32::from(median(&mut axis));
         }
         for i in 0..field.motion.len() {
-            let Some(j) = origin(&fields[..=t], i) else {
+            let Some((j, _)) = origin(&fields[..=t], i) else {
                 continue;
             };
             let Ok(slot) = selected.binary_search(&j) else {

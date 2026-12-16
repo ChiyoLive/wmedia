@@ -15,7 +15,7 @@ DETAIL = ("anchor block decode pts kind past future initial qp price_q8 actual "
           "base_bits trial_bits base_sse trial_sse changed").split()
 B = ("mbtree", "refs", "duration", "max_distance")
 C = (*B, "hull")
-POLICIES = ("A", "count", "B", "C", "oracle")
+CONTROLS = ("A", "count", "B")
 
 
 def read(path):
@@ -32,7 +32,7 @@ def save(path, rows):
 
 def check(ok, detail):
     if not ok:
-        raise ValueError(f"GTE-1 audit failed: {detail}")
+        raise ValueError(f"GTE audit failed: {detail}")
 
 
 def group(rows, *fields):
@@ -215,7 +215,7 @@ def ridge(train, fields):
     return predict, [(k, m, s, w) for k, m, s, w in zip(fields, means, scales, weights)]
 
 
-def predict(labels):
+def predict(labels, models_to_fit=(("B", B), ("C", C))):
     models = []
     for name in CLIPS:
         train = [r for r in labels if r["clip"] != name]
@@ -223,7 +223,7 @@ def predict(labels):
         check(len(train) == 384 and len(test) == 128, name)
         for r in test:
             r.update(A=int(r["mbtree"]), count=int(r["refs"]), oracle=r["net"])
-        for policy, fields in (("B", B), ("C", C)):
+        for policy, fields in models_to_fit:
             model, terms = ridge(train, fields)
             for k, mean, scale, weight in terms:
                 models.append(dict(excluded=name, policy=policy, feature=k, mean=mean,
@@ -245,16 +245,17 @@ def spearman(samples, policy):
     return correlation(x, y, method="ranked")
 
 
-def scores(labels):
+def scores(labels, candidate="C", controls=CONTROLS):
+    policies = (*controls, candidate, "oracle")
     windows, summary = [], []
     for (name, pts), samples in group(labels, "clip", "pts").items():
-        winners = {p: top(samples, p) for p in POLICIES}
+        winners = {p: top(samples, p) for p in policies}
         result = dict(clip=name, pts=pts)
         for p, selected in winners.items():
             result[p] = fmean(r["net"] for r in selected)
             result[f"{p}_blocks"] = " ".join(r["block"] for r in selected)
-        result["C_minus_B"] = result["C"] - result["B"]
-        result["C_regret"] = result["oracle"] - result["C"]
+        result[f"{candidate}_minus_{controls[-1]}"] = result[candidate] - result[controls[-1]]
+        result[f"{candidate}_regret"] = result["oracle"] - result[candidate]
         windows.append(result)
     for name in CLIPS:
         rows = [r for r in windows if r["clip"] == name]
@@ -264,27 +265,42 @@ def scores(labels):
                    positive=sum(r["net"] > 0 for r in probes),
                    zero=sum(r["net"] == 0 for r in probes),
                    negative=sum(r["net"] < 0 for r in probes))
-        for p in POLICIES:
+        for p in policies:
             row[p] = fmean(r[p] for r in rows)
             if p != "oracle":
                 row[f"{p}_rho"] = spearman(probes, p)
-        for p in ("A", "count", "B"):
-            row[f"C_minus_{p}"] = row["C"] - row[p]
-        row["C_regret"] = row["oracle"] - row["C"]
-        row["win"] = clears(row)
+        for p in controls:
+            row[f"{candidate}_minus_{p}"] = row[candidate] - row[p]
+        row[f"{candidate}_regret"] = row["oracle"] - row[candidate]
+        row["win"] = clears(row, candidate, controls)
         summary.append(row)
     return windows, summary
 
 
-def clears(row):
-    return row["C"] > max(0, row["A"], row["count"], row["B"])
+def clears(row, candidate, controls):
+    return row[candidate] > max(0, *(row[k] for k in controls))
 
 
-def decision(summary):
+def decision(summary, candidate="C", controls=CONTROLS):
     check(len(summary) == 4 and {r["clip"] for r in summary} == set(CLIPS), "four clips")
-    means = {k: fmean(r[k] for r in summary) for k in POLICIES}
-    wins = sum(clears(r) for r in summary)
-    return dict(**means, wins=wins, advance=wins >= 3 and clears(means))
+    means = {k: fmean(r[k] for r in summary) for k in (*controls, candidate, "oracle")}
+    wins = sum(clears(r, candidate, controls) for r in summary)
+    return dict(**means, wins=wins, advance=wins >= 3 and clears(means, candidate, controls))
+
+
+def verify_table(path, rows, write):
+    if write:
+        save(path, rows)
+    else:
+        saved = read(path)
+        check(len(saved) == len(rows), path)
+        for old, new in zip(saved, rows):
+            check(old.keys() == new.keys(), path)
+            for k, v in new.items():
+                if isinstance(v, float):
+                    check(abs(float(old[k]) - v) <= 1e-8, (path, k, v, old[k]))
+                else:
+                    check(old[k] == ("" if v is None else str(v)), (path, k, v, old[k]))
 
 
 def report(folder, *, write=False):
@@ -295,18 +311,7 @@ def report(folder, *, write=False):
     for filename, rows in [("models", models), ("probes", labels), ("windows", windows),
                            ("scores", summary), ("decision", [decision(summary)])]:
         path = folder / f"{filename}.csv"
-        if write:
-            save(path, rows)
-        else:
-            saved = read(path)
-            check(len(saved) == len(rows), path)
-            for old, new in zip(saved, rows):
-                check(old.keys() == new.keys(), path)
-                for k, v in new.items():
-                    if isinstance(v, float):
-                        check(abs(float(old[k]) - v) <= 1e-8, (path, k, v, old[k]))
-                    else:
-                        check(old[k] == ("" if v is None else str(v)), (path, k, v, old[k]))
+        verify_table(path, rows, write)
     print(decision(summary))
 
 
