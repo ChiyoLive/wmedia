@@ -328,3 +328,55 @@ pub(super) fn joint(
         eprintln!("verified joint {pts} pictures={verified}");
     }
 }
+
+pub(super) fn estimates(
+    frames: &[Recipe],
+    windows: &[Window],
+    input: &mut File,
+    tb: TimeBase,
+    out: &Path,
+) {
+    let mut control = File::open(out.join("control.yuv")).unwrap();
+    let mut table = File::create(out.join("estimate.csv")).unwrap();
+    writeln!(
+        table,
+        "pts,structural,p_qp,p_bits,p_sse,z_q8,t_q8,p_ns,z_ns,t_ns"
+    )
+    .unwrap();
+    let mut pool = FramePool::new(size(), 3).unwrap();
+    for w in windows {
+        let r = &frames[w.anchor];
+        let pts = r.pts;
+        let pos = (pts - frames[w.start].pts) * BYTES;
+        assert!(w.horizon >= 2 && pts + 2 < r.admitted);
+        for structural in [0, 16] {
+            for qp in [r.qp, r.qp - 1] {
+                let (mut enc, _, mut pixels) =
+                    prefix(frames, w, input, tb, &mut control, &mut pool);
+                input
+                    .seek(SeekFrom::Start(((pts + 1) * BYTES) as u64))
+                    .unwrap();
+                let b = read_frame(input, &mut pool, tb, pts + 1);
+                let future = read_frame(input, &mut pool, tb, pts + 2);
+                enc.tuning.structural_rdo = structural;
+                let start = Instant::now();
+                let packet = picture(&mut enc, &future, r, qp, false);
+                let p_ns = start.elapsed().as_nanos();
+                let (past, recon) = pixels[pos..].split_at_mut(BYTES);
+                let recon = &mut recon[..BYTES];
+                copy_pixels(&enc, recon);
+                let plane = b.view().plane(0).unwrap();
+                assert_eq!(plane.stride, 1920);
+                let [z, t, z_ns, t_ns] =
+                    super::tpl::dependent(plane.data, past, recon, r.qp, Picture::bit_price(r.qp));
+                writeln!(
+                    table,
+                    "{pts},{structural},{qp},{},{},{z},{t},{p_ns},{z_ns},{t_ns}",
+                    packet.len() * 8,
+                    sse(&future, recon)
+                )
+                .unwrap();
+            }
+        }
+    }
+}

@@ -447,6 +447,11 @@ fn live_pairs() {
             seeds::run(&frames, &windows, &mut file, tb, out);
             return;
         }
+        "estimate" => {
+            std::fs::write(path, csv).unwrap();
+            sharing::estimates(&frames, &windows, &mut file, tb, out);
+            return;
+        }
         "joint" => {
             std::fs::write(path, csv).unwrap();
             sharing::joint(&frames, &windows, &mut file, tb, out);

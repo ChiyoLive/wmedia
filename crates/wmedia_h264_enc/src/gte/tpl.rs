@@ -235,3 +235,54 @@ fn projection_uses_only_visible_tiles_of_last_row() {
     a.project(&[&field], &src, &[last - COLS], &mut e);
     assert_eq!((e[0].links, e[0].tiles), (1, 8));
 }
+
+// One 4x4 tile per 8x8 cell. Neither proxy sees an encoded B picture.
+// Return costs in Q8 units for the same anchor price as the replay.
+pub(super) fn dependent(src: &[u8], past: &[u8], future: &[u8], qp: u8, price: u64) -> [u64; 4] {
+    let mut anchor = Anchor {
+        original: past,
+        recon: future,
+        quant: Quant::new(qp),
+        buffer: Vec::new(),
+    };
+    let mut result = [0; 4];
+    for residual in [false, true] {
+        let start = Instant::now();
+        let mut sum = 0;
+        for y in (0..HEIGHT / 4).step_by(2) {
+            for x in (0..WIDTH / 4).step_by(2) {
+                let b = tile(src, x, y);
+                let a = tile(past, x, y);
+                let p = tile(future, x, y);
+                let blend = std::array::from_fn(|i| (a[i] + p[i] + 1) / 2);
+                sum += [a, p, blend]
+                    .into_iter()
+                    .map(|pred| {
+                        if residual {
+                            let (sse, bits) = anchor.cost(b, pred);
+                            sse as u64 * 256 + bits as u64 * price
+                        } else {
+                            error(b, pred) as u64 * 256
+                        }
+                    })
+                    .min()
+                    .unwrap();
+            }
+        }
+        let i = usize::from(residual);
+        result[i] = 4 * sum;
+        result[i + 2] = start.elapsed().as_nanos() as u64;
+    }
+    result
+}
+
+#[test]
+fn dependent_uses_rounded_blend_and_ignores_unsampled_pixels() {
+    let past = vec![0; WIDTH * HEIGHT];
+    let future = vec![101; WIDTH * HEIGHT];
+    let mut src = vec![51; WIDTH * HEIGHT];
+    src[4] = 0;
+    assert_eq!(dependent(&src, &past, &future, 30, 1)[0], 0);
+    src[0] = 50;
+    assert_eq!(dependent(&src, &past, &future, 30, 1)[0], 4 * 256);
+}
