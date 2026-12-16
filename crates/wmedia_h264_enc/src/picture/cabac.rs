@@ -137,6 +137,21 @@ impl State {
         self.bit_len(w) as u64 * 256 + RANGE_COST[self.range as usize - 256] as u64
     }
 
+    // A skipped P macroblock has a single bin. Compute the same fractional
+    // interval change as the writer without copying contexts or emitting bits.
+    pub(super) fn skip_bits(&self, neighbours: [Option<Meta>; 2]) -> u64 {
+        let model = self.models[skip_context(neighbours)];
+        let lps = u32::from(tables::LPS[usize::from(model >> 1)][(self.range as usize >> 6) & 3]);
+        let next = if model & 1 == 0 {
+            lps
+        } else {
+            self.range - lps
+        };
+        let shifts = next.leading_zeros() - 23;
+        u64::from(shifts) * 256 + u64::from(RANGE_COST[((next << shifts) - 256) as usize])
+            - u64::from(RANGE_COST[self.range as usize - 256])
+    }
+
     pub fn writer<'a>(&'a mut self, w: &'a mut BitWriter) -> Writer<'a> {
         Writer { s: self, w }
     }
@@ -165,6 +180,10 @@ const RANGE_COST: [u16; 256] = {
     }
     costs
 };
+
+fn skip_context(neighbours: [Option<Meta>; 2]) -> usize {
+    11 + neighbours.into_iter().flatten().filter(|m| !m.skip).count()
+}
 
 pub(super) struct Writer<'a> {
     s: &'a mut State,
@@ -266,8 +285,7 @@ impl Writer<'_> {
     }
 
     pub fn skip(&mut self, neighbours: [Option<Meta>; 2], skip: bool) {
-        let n = neighbours.into_iter().flatten().filter(|m| !m.skip).count();
-        self.bin(11 + n, skip);
+        self.bin(skip_context(neighbours), skip);
     }
 
     pub fn b_skip(&mut self, neighbours: [Option<Meta>; 2], skip: bool) {
@@ -638,6 +656,27 @@ impl Writer<'_> {
             self.bypass(v < 0);
         }
         (ones + larger) as u8
+    }
+}
+
+#[test]
+fn skip_price_matches_writer_for_every_interval_and_model() {
+    let mut base = State::new(26, true);
+    // The next shift can flush bytes that belong to earlier bins.
+    base.pending = 7;
+    base.cached = Some(0x23);
+    base.outstanding = 3;
+    let neighbours = [Some(Meta::default()), None];
+    for range in 256..=510 {
+        for model in 0..128 {
+            base.range = range;
+            base.models[12] = model;
+            let mut state = base.clone();
+            let mut w = BitWriter::default();
+            let before = state.position(&w);
+            state.writer(&mut w).skip(neighbours, true);
+            assert_eq!(base.skip_bits(neighbours), state.position(&w) - before);
+        }
     }
 }
 

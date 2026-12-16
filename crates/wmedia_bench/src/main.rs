@@ -762,6 +762,19 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.structural_rdo = v.to_str().ok_or("invalid structural RDO weight")?.parse()?;
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_SKIP_RDO") {
+        if !rdo {
+            return Err("skip comparison requires RDO".into());
+        }
+        let (rate, mse) = v
+            .to_str()
+            .and_then(|s| s.split_once(','))
+            .ok_or("expected rate,mse")?;
+        tuning.motion.skip_rdo = Some(wmedia_h264_enc::tuning::SkipRdo {
+            rate: rate.parse()?,
+            mse: mse.parse()?,
+        });
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_INTER8_RATE") {
         if !rdo {
             return Err("8x8 coefficient pricing requires RDO".into());

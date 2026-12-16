@@ -320,6 +320,23 @@ impl Default for MovingSkip {
     }
 }
 
+/// Compare the inferred P_Skip prediction against the winning coded P
+/// candidate using reconstructed pixels and the current CABAC interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkipRdo {
+    /// Price of bits in this comparison, in sixteenths of the RDO price (1..=64).
+    pub rate: u8,
+    /// Screen each plane at this multiple of the squared SATD bit price,
+    /// in 1/256 units. The ordinary skip allowance is a lower bound.
+    pub mse: u16,
+}
+
+impl Default for SkipRdo {
+    fn default() -> Self {
+        Self { rate: 8, mse: 256 }
+    }
+}
+
 /// Integer and fractional motion search for P and the B search fallback. Costs are expressed in estimated bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -335,6 +352,8 @@ pub struct MotionTuning {
     pub partition_probe: Option<PartitionProbe>,
     /// Optional local brightness checks with separate moving skip budgets.
     pub moving_skip: Option<MovingSkip>,
+    /// Optional final skip comparison in buffered High-profile RDO.
+    pub skip_rdo: Option<SkipRdo>,
     /// Reuse the temporal AQ motion fields to seed difficult High P blocks.
     /// Follows the source trajectory through queued B pictures.
     pub temporal_seed: bool,
@@ -393,6 +412,7 @@ impl Default for MotionTuning {
             projected_refinement: false,
             partition_probe: None,
             moving_skip: None,
+            skip_rdo: None,
             temporal_seed: false,
             cavlc_intra16: None,
             simple_skip_discount: 0,
@@ -673,6 +693,10 @@ impl H264Encoder {
             || tuning.motion.inter4_price > 64
             || tuning.motion.p_vector_rate > 16
             || tuning.motion.skip_qp_discount > 51
+            || tuning
+                .motion
+                .skip_rdo
+                .is_some_and(|p| !(1..=64).contains(&p.rate) || p.mse == 0)
             || tuning.dependency_thresholds[0] == 0
             || !tuning.dependency_thresholds.windows(2).all(|w| w[0] < w[1])
             || g.pan_limit.is_some_and(|p| p.percent() > 100)

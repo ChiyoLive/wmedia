@@ -835,6 +835,15 @@ impl Picture {
             // neighbours. The next trial overwrites its pixels, modes and
             // counts in decoding order. Never reuse a mutated prediction.
             let saved = state.clone();
+            let skip_trial = if let Some(policy) = self.search_policy.skip_rdo
+                && rdo.is_some()
+                && candidate.inter.is_some()
+                && let (Some(r), Some(c)) = (reference, &saved)
+            {
+                self.skip_trial(r, [y, u, v], idx, qp, c.skip_bits(neighbours), policy)
+            } else {
+                None
+            };
             let mut best = None;
             let (coded, skip) = loop {
                 let probe = challenger.take();
@@ -854,7 +863,7 @@ impl Picture {
                 if pred.is_some_and(|p| self.try_exact_skip(p, [y, u, v], mx, my)) {
                     break (false, true);
                 }
-                let measuring = probing || best.is_some();
+                let measuring = probing || best.is_some() || skip_trial.is_some();
                 let mut score = u64::MAX;
                 let mut skip = false;
                 let start = saved.as_ref().map_or(0, |s| s.bit_len(w));
@@ -912,16 +921,18 @@ impl Picture {
                     if measuring {
                         let end = state.as_ref().unwrap().position(w);
                         score = self.rd_cost([y, u, v], [mx, my], qp, end - initial);
+                        if skip_trial
+                            .as_ref()
+                            .is_some_and(|s| s.wins(qp, score, end - initial))
+                        {
+                            return Ok(false);
+                        }
                     }
                     Ok(!probing && best.is_none_or(|(cost, _)| score <= cost))
                 })?;
                 if skip && measuring {
-                    let mut c = saved.clone().unwrap();
-                    w.try_bounded(0, |w| {
-                        c.writer(w).skip(neighbours, true);
-                        score = self.rd_cost([y, u, v], [mx, my], qp, c.position(w) - initial);
-                        Ok(false)
-                    })?;
+                    let bits = saved.as_ref().unwrap().skip_bits(neighbours);
+                    score = self.rd_cost([y, u, v], [mx, my], qp, bits);
                 }
                 if probing {
                     best = Some((score, choice));
@@ -929,6 +940,15 @@ impl Picture {
                     && cost < score
                 {
                     candidate = winner;
+                } else if !coded && !skip && skip_trial.is_some() {
+                    // Rebuild the already validated skip after the losing
+                    // trial overwrote this block's pixels and counts.
+                    let r = reference.expect("P skip reference");
+                    let mv = self
+                        .early_skip(r, [y, u, v], idx, qp, 255 * 255)
+                        .expect("validated skip prediction");
+                    self.motion[idx] = Some([mv; 4]);
+                    break (false, true);
                 } else {
                     break (coded, skip);
                 }

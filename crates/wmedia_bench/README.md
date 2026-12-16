@@ -39,6 +39,7 @@ For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records
 | `WMEDIA_BENCH_PARTITION_PROBE` | Local 8×8 motion search thresholds, e.g. `16,6,2`. Probe above 16 estimated bits or above 6 bits and twice the cheapest quadrant SATD. Unset probes all detailed quadrants |
 | `WMEDIA_BENCH_MOVING_SKIP` | ZeroLatency nonzero P_Skip checks. Use `80,6,145,64` for the default luma MSE scale, 4×4 peak, energy and chroma MSE scale. See `MovingSkip` for units. Off when unset |
 | `WMEDIA_BENCH_QUIET` | ZeroLatency quiet-band search. Require this many exact matches out of 256 luma probes in addition to the motion check. Try `96`, range 1–256, off when unset |
+| `WMEDIA_BENCH_SKIP_RDO` | Additional P_Skip comparison after motion search. Try `8,256` for half the standard bit price and a per-plane MSE screen of one squared SATD bit price. Requires RDO. Off when unset |
 | `WMEDIA_BENCH_STRUCTURAL_RDO` | Contrast normalization of reconstructed luma AC error, 0 (default) to 16 (full weight). Requires RDO |
 | `WMEDIA_BENCH_TEMPORAL_SEED` | Set to `1` to trace P search seeds through the queued motion fields. Requires temporal AQ |
 | `WMEDIA_BENCH_B_PARTITION` | Estimated price per additional B partition, requires B pictures |

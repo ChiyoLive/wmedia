@@ -746,6 +746,11 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     t.motion.p_vector_rate = 17;
     assert!(e.set_tuning(t).is_err());
     t.motion.p_vector_rate = 16;
+    for (rate, mse) in [(65, 256), (0, 256), (8, 0)] {
+        t.motion.skip_rdo = Some(wmedia_h264_enc::tuning::SkipRdo { rate, mse });
+        assert!(e.set_tuning(t).is_err());
+    }
+    t.motion.skip_rdo = Some(Default::default());
     t.structural_rdo = 17;
     assert!(e.set_tuning(t).is_err());
     t.structural_rdo = 16;
@@ -989,6 +994,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             policy.b_dependency_strength = 16;
             policy.inter8_rate = 16;
             policy.structural_rdo = 16;
+            policy.motion.skip_rdo = Some(Default::default());
             policy.motion.temporal_seed = true;
             #[cfg(feature = "residual-stats")]
             assert_eq!(enc.residual_bits_q8(), None);

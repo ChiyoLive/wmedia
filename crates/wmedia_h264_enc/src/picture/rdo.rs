@@ -134,7 +134,45 @@ pub(super) fn price_q8(qp: u8) -> u64 {
     [14u64, 17, 22][usize::from(qp % 3)] << (qp / 3)
 }
 
+pub(super) struct SkipTrial {
+    distortion: u64,
+    bits: u64,
+    rate: u64,
+}
+
+impl SkipTrial {
+    // Keep the standard price for ranking coded modes. Only the final
+    // comparison with an uncoded prediction uses the skip rate scale.
+    pub fn wins(&self, qp: u8, coded_cost: u64, coded_bits: u64) -> bool {
+        let price = price_q8(qp);
+        let distortion = coded_cost - price * coded_bits;
+        16 * self.distortion + price * self.rate * self.bits
+            <= 16 * distortion + price * self.rate * coded_bits
+    }
+}
+
 impl Picture {
+    pub(super) fn skip_trial(
+        &mut self,
+        reference: &Picture,
+        planes: [Plane<'_>; 3],
+        idx: usize,
+        qp: u8,
+        bits: u64,
+        policy: crate::tuning::SkipRdo,
+    ) -> Option<SkipTrial> {
+        let price = super::decision::lambda(qp);
+        let mse = (price * price * u32::from(policy.mse) / 256).min(255 * 255);
+        self.early_skip(reference, planes, idx, qp, mse)?;
+        let cols = self.y.stride / 16;
+        let origin = [idx % cols * 16, idx / cols * 16];
+        Some(SkipTrial {
+            distortion: self.rd_cost(planes, origin, qp, 0),
+            bits,
+            rate: u64::from(policy.rate),
+        })
+    }
+
     pub(super) fn rd_cost(
         &self,
         [y, u, v]: [Plane<'_>; 3],

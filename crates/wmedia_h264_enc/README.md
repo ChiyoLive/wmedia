@@ -83,6 +83,8 @@ Use a High session with `CodingTools::mode_decision` and select Live or Recordin
 
 Under High RDO, `tuning.structural_rdo` blends plain squared error with a local contrast penalty when comparing reconstructed macroblocks. Each visible 8×8 luma region contributes its mean error at the original price. Loss of contrast increases the price of the remaining error. Chroma and bit costs are unchanged. Zero keeps plain SSE and skips the extra work. Set 16 for full weighting. This experimental score is distinct from the benchmark's decoded SSIM.
 
+Set `tuning.motion.skip_rdo = Some(Default::default())` to compare an inferred P_Skip prediction with the winning coded candidate in High RDO when the primary candidate is inter. Screen all three planes at the squared SATD bit price and measure the skip flag in the current CABAC interval. The default trial gives bits half their usual price for this last comparison. Coded candidates retain their original ranking. Set `structural_rdo` independently to include contrast in both reconstructions. The trial is disabled by default.
+
 Under High RDO, `tuning.inter8_rate = 16` enables a two-state coefficient trellis for P-picture 8×8 luma with the full RDO price. The unit is 1/16 of that price. Zero keeps the existing rounding path. CABAC contexts stay frozen during coefficient search. See [quality and CPU results](../wmedia_bench/results/coeff_review.md).
 
 With the optional `residual-stats` feature, `encoder.residual_bits_q8()` reports the last output's CABAC residual costs in 1/256 bits, ordered as intra Y, inter 4×4 Y, inter 8×8 Y and combined chroma. It returns `None` for CAVLC, before the first output and after reset. This diagnostic excludes block patterns, QP deltas, PCM and NAL overhead.
