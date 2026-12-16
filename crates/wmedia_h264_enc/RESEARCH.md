@@ -80,6 +80,16 @@ This [TPL-inspired](https://arxiv.org/abs/2108.11586) proxy needs a preliminary 
 
 **Advance T only if** it scores positively and strictly beats A, count, B and D on at least three works and on the equal-work mean. Report selected gains, ties and losses, rank correlations and missed opportunities. A pass warrants a joint encode with normal rate control. A failure keeps the simple comparisons for R3. Product targets stay unchanged.
 
+## GTE-3 reference availability in Live
+
+Only Shaka Driving has B pictures in the sampled GTE-1 windows. To cover all four development works, replay each original prefix through anchor t, including reordered pictures, then encode t+2 as P and t+1 as disposable B at the accepted anchor slice QP with spatial AQ. Keep the 512 raster positions, including those without preview links. These are new B decisions at the same coordinates. Original P intervention labels do not transfer.
+
+At each sampled B block freeze the two motion candidates found by the ordinary search. Measure past alone, future alone and normal access to both lists. A single list uses its whole-block candidate. Normal access retains direct, blend and partition decisions. Re-encode the rest of the picture freely. Verify all streams from IDR with FFmpeg and require an unchanged unrestricted replay after the trials.
+
+Use visible whole-B YUV SSE plus actual Annex B bits priced at the B slice QP as J. Rank by the incremental gain of allowing the future, `J_past − J_both`. Separately report `J_future − J_both` and `min(J_past, J_future) − J_both`. Keep negative gains. Compare raw MB-tree, the R2 feature set refit on this task, raw SAD improvement over past, and S (the two aligned luma SADs, rounded blend SAD and target QP). G adds only the correlation of the two centered prediction residuals to S, zero for constant residuals.
+
+Keep the GTE-1 ridge, folds, raster tie break and four picks per window. G must be positive and strictly beat every control and the mean of all candidates on at least three works and on the equal-work mean. Only a pass warrants an online curve experiment. Report the unlinked subset and analysis costs separately. This screen measures the value of list access given a search pair, without a claim about optimal motion, true occlusion or default Live performance.
+
 ## Decision model and implementation boundaries
 
 Compare a candidate `a` with a control `b` from the same state. Each delta below is candidate minus control. A negative total favors the candidate. R1 reports `−ΔJ` as net window savings.
