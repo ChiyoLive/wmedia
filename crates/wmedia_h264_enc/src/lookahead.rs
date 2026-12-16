@@ -66,24 +66,6 @@ impl Preview {
             / (W * H) as u32
     }
 
-    // Price the same two presentation slots. Preserve the existing
-    // gap penalty and disposable-picture discount used by tree::select.
-    fn paths(&self, mid: &Self, end: &Self, policy: crate::tuning::GroupTuning) -> [u32; 2] {
-        let (mut left, mut right, mut bridge, mut blend) = (0u32, 0u32, 0u32, 0u32);
-        for ((&a, &b), &c) in self.luma.iter().zip(&mid.luma).zip(&end.luma) {
-            left += u32::from(a.abs_diff(b));
-            right += u32::from(b.abs_diff(c));
-            bridge += u32::from(a.abs_diff(c));
-            let avg = (u16::from(a) + u16::from(c)).div_ceil(2) as u8;
-            blend += u32::from(b.abs_diff(avg));
-        }
-        [
-            left + right,
-            bridge * u32::from(policy.anchor_tenths[1]) / 10
-                + left.min(right).min(blend) / u32::from(policy.b_cost_divisor),
-        ]
-    }
-
     // Measure local gradients at the preview positions in the current
     // source. A translation over smooth regions can be much more expensive
     // than predicting them spatially. Accumulate before dividing so a
@@ -539,58 +521,25 @@ impl Lookahead {
         } else {
             u32::from(policy.groups.reuse_distance)
         };
-        let ceiling = policy.groups.pair_qp[usize::from(adaptive)];
-        let dynamic = option_env!("WMEDIA_GTE61_PATH").is_some() && live && self.max_b == 1;
-        let pair = self.previous.as_ref().zip(future);
-        let eligible = encoder.reordered
-            && encoder.rate.pair_allowed(ceiling)
+        // B prediction needs motion on both sides. A quiet or duplicated
+        // neighbour is cheaper to represent by copying the adjacent anchor.
+        // Never exchange pictures across an IDR, flash, cut or rate step.
+        if encoder.reordered
+            && encoder
+                .rate
+                .pair_allowed(policy.groups.pair_qp[usize::from(adaptive)])
             && !idr
             && !flash
             && remaining > 0
-            && head.rate.is_none();
-        let motion = |old: &Preview, next: &Preview| {
-            let floor = if dynamic { 0 } else { motion_floor };
-            old.distance(&head.preview) > floor
-                && head.preview.distance(next) > floor
-                && (!dynamic || {
-                    let [pp, bp] = old.paths(&head.preview, next, policy.groups);
-                    bp < pp
-                })
-        };
-        if option_env!("WMEDIA_GTE61_TRACE").is_some() && live {
-            let (q, credit) = encoder.rate.gate_state();
-            let (left, right, cut, pp, bp) = pair.map_or((0, 0, false, 0, 0), |(old, next)| {
-                let [pp, bp] = old.paths(&head.preview, &next.preview, policy.groups);
-                (
-                    old.distance(&head.preview),
-                    head.preview.distance(&next.preview),
-                    head.preview.cut(&next.preview) || old.cut(&next.preview),
-                    pp,
-                    bp,
-                )
-            });
-            let boundary = idr
-                || flash
-                || remaining == 0
-                || head.rate.is_some()
-                || pair.is_none_or(|(_, n)| n.rate.is_some() || n.force)
-                || cut;
-            let pts = head.frame.pts.unwrap().ticks;
-            eprintln!(
-                "gate,{pts},{q},{ceiling},{credit},{motion_floor},{left},{right},{pp},{bp},{},{},{},{}",
-                u8::from(idr),
-                u8::from(flash),
-                u8::from(cut),
-                u8::from(boundary)
-            );
-        }
-        if eligible
-            && let Some((old, next)) = pair
+            && head.rate.is_none()
+            && let Some(next) = future
             && !next.force
             && next.rate.is_none()
+            && head.preview.distance(&next.preview) > motion_floor
             && !head.preview.cut(&next.preview)
+            && let Some(old) = &self.previous
+            && old.distance(&head.preview) > motion_floor
             && !old.cut(&next.preview)
-            && motion(old, &next.preview)
             && let limit = tree::group_limit(&self.queue, self.max_b, remaining, policy.groups)
             && limit > 0
         {
@@ -1220,11 +1169,4 @@ fn a_repeat_pair_cannot_cross_an_idr_or_rate_change() {
         assert!(matches!(enc.receive(), Ok(Output::End)));
         assert!(!enc.rate.expects_repeat());
     }
-}
-
-#[cfg(test)]
-pub(super) fn path_scores(a: &Frame<Yuv420p>, b: &Frame<Yuv420p>, c: &Frame<Yuv420p>) -> [u32; 4] {
-    let [old, mid, end] = [a, b, c].map(Preview::new);
-    let [pp, bp] = old.paths(&mid, &end, Default::default());
-    [old.distance(&mid), mid.distance(&end), pp, bp]
 }

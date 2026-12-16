@@ -534,19 +534,6 @@ impl H264Encoder {
             // Escaping can only increase the payload. A complete set of
             // slices may exceed the frame budget even if no single slice
             // triggered the row-level check. Avoid assembling that packet.
-            if option_env!("WMEDIA_GTE61_TRACE").is_some() && self.rate.is_abr() {
-                let stage = match trial {
-                    Trial::Complete { .. } => "complete",
-                    Trial::OverBudget { early: true } => "early",
-                    Trial::OverBudget { early: false } => "late",
-                };
-                let payload = self.bands.iter().map(|b| b.rbsp.len()).sum::<usize>();
-                eprintln!(
-                    "attempt,{},{},{nominal},{qp},{limit},{overhead},{stage},{payload}",
-                    pts.unwrap(),
-                    self.rate.gate_state().1
-                );
-            }
             let mut large_overshoot = matches!(trial, Trial::OverBudget { early: true });
             if let Trial::Complete { all_skip } = trial {
                 let payload = self.bands.iter().map(|band| band.rbsp.len()).sum::<usize>();

@@ -71,24 +71,19 @@ impl Probe {
     }
 }
 
-fn picture(
-    enc: &mut H264Encoder,
-    frame: &Frame<Yuv420p>,
-    anchor: &Recipe,
-    offset: u32,
-    qp: u8,
-    b: bool,
-) -> Vec<u8> {
-    enc.rate = rate::Controller::new(RateControl::Cqp(qp), enc.period).unwrap();
+fn picture(enc: &mut H264Encoder, frame: &Frame<Yuv420p>, anchor: &Recipe, b: bool) -> Vec<u8> {
+    enc.rate = rate::Controller::new(RateControl::Cqp(anchor.qp), enc.period).unwrap();
     enc.replay.targets.clear();
-    let (kind, analysis) = if b {
+    let (kind, offset, analysis) = if b {
         (
             Slice::Bidirectional(enc.next_reference),
+            1,
             Analysis::Bidirectional(Branch::Flat, None, None),
         )
     } else {
         (
             Slice::Predicted(enc.next_reference),
+            2,
             Analysis::Anchor {
                 following_b: None,
                 search: enc.effective_motion_tuning(),
@@ -102,44 +97,8 @@ fn picture(
     let packet = enc
         .encode(frame, kind, 0, anchor.display + offset, analysis)
         .unwrap();
-    assert_eq!(enc.last_qp(), Some(qp));
+    assert_eq!(enc.last_qp(), Some(anchor.qp));
     packet.data.to_vec()
-}
-
-fn prefix(
-    frames: &[Recipe],
-    w: &Window,
-    input: &mut File,
-    tb: TimeBase,
-    control: &mut File,
-    pool: &mut FramePool<Yuv420p>,
-) -> (H264Encoder, Vec<u8>, Vec<u8>) {
-    let pts = frames[w.anchor].pts;
-    let root = frames[w.start].pts;
-    let mut check = vec![0; BYTES];
-    let mut enc = encoder(tb);
-    let mut stream = Vec::new();
-    let mut pixels = vec![0; (pts + 3 - root) * BYTES];
-    let mut seen = vec![false; pts + 1 - root];
-    // A B displayed before the anchor may follow it in decode order.
-    for f in frames[w.start..].iter().take_while(|f| f.pts <= pts) {
-        let offset = (f.pts * BYTES) as u64;
-        input.seek(SeekFrom::Start(offset)).unwrap();
-        let frame = read_frame(input, pool, tb, f.pts);
-        let packet = encode(&mut enc, &frame, f, None);
-        assert!(packet == f.packet);
-        stream.extend_from_slice(&packet);
-        let pos = f.pts - root;
-        assert!(!std::mem::replace(&mut seen[pos], true));
-        let dst = &mut pixels[pos * BYTES..][..BYTES];
-        copy_pixels(&enc, dst);
-        control.seek(SeekFrom::Start(offset)).unwrap();
-        control.read_exact(&mut check).unwrap();
-        assert!(dst == check);
-    }
-    assert!(seen.into_iter().all(|x| x));
-
-    (enc, stream, pixels)
 }
 
 pub(super) fn run(
@@ -158,19 +117,39 @@ pub(super) fn run(
     )
     .unwrap();
     let mut pool = FramePool::new(size(), 3).unwrap();
+    let mut check = vec![0; BYTES];
     for w in windows {
         let r = &frames[w.anchor];
         let pts = r.pts;
         let root = frames[w.start].pts;
         assert!(w.horizon >= 2 && pts + 2 < r.admitted);
-        let (mut enc, mut stream, mut pixels) =
-            prefix(frames, w, input, tb, &mut control, &mut pool);
+        let mut enc = encoder(tb);
+        let mut stream = Vec::new();
+        let mut pixels = vec![0; (pts + 3 - root) * BYTES];
+        let mut seen = vec![false; pts + 1 - root];
+        // A B displayed before the anchor may follow it in decode order.
+        for f in frames[w.start..].iter().take_while(|f| f.pts <= pts) {
+            let offset = (f.pts * BYTES) as u64;
+            input.seek(SeekFrom::Start(offset)).unwrap();
+            let frame = read_frame(input, &mut pool, tb, f.pts);
+            let packet = encode(&mut enc, &frame, f, None);
+            assert!(packet == f.packet);
+            stream.extend_from_slice(&packet);
+            let pos = f.pts - root;
+            assert!(!std::mem::replace(&mut seen[pos], true));
+            let dst = &mut pixels[pos * BYTES..][..BYTES];
+            copy_pixels(&enc, dst);
+            control.seek(SeekFrom::Start(offset)).unwrap();
+            control.read_exact(&mut check).unwrap();
+            assert!(dst == check);
+        }
+        assert!(seen.into_iter().all(|x| x));
         input
             .seek(SeekFrom::Start(((pts + 1) * BYTES) as u64))
             .unwrap();
         let b = read_frame(input, &mut pool, tb, pts + 1);
         let future = read_frame(input, &mut pool, tb, pts + 2);
-        stream.extend(picture(&mut enc, &future, r, 2, r.qp, false));
+        stream.extend(picture(&mut enc, &future, r, false));
         let pos = (pts + 1 - root) * BYTES;
         copy_pixels(&enc, &mut pixels[pos + BYTES..]);
         let mut original = None;
@@ -179,7 +158,7 @@ pub(super) fn run(
                 restriction,
                 ..Default::default()
             });
-            let packet = picture(&mut enc, &b, r, 1, r.qp, true);
+            let packet = picture(&mut enc, &b, r, true);
             let dst = &mut pixels[pos..pos + BYTES];
             copy_pixels(&enc, dst);
             if restriction.is_none() {
@@ -239,69 +218,5 @@ fn centered_residuals_and_rounded_blend() {
         if expected == -1.0 {
             assert_eq!(f.0.sad[2], 0);
         }
-    }
-}
-
-pub(super) fn topology(
-    frames: &[Recipe],
-    windows: &[Window],
-    input: &mut File,
-    tb: TimeBase,
-    out: &Path,
-) {
-    let mut control = File::open(out.join("control.yuv")).unwrap();
-    let mut log = File::create(out.join("pairs.csv")).unwrap();
-    writeln!(
-        log,
-        "pts,qp,price_q8,left,right,pp,bp,path,mid_qp,mid_bits,mid_sse,end_bits,end_sse"
-    )
-    .unwrap();
-    let mut pool = FramePool::new(size(), 3).unwrap();
-    for w in windows {
-        let r = &frames[w.anchor];
-        let pts = r.pts;
-        let root = frames[w.start].pts;
-        let pos = (pts + 1 - root) * BYTES;
-        assert!(w.horizon >= 2 && pts + 2 < r.admitted);
-        for path in ["PP", "BP", "BP9"] {
-            let (mut enc, mut stream, mut pixels) =
-                prefix(frames, w, input, tb, &mut control, &mut pool);
-            input.seek(SeekFrom::Start((pts * BYTES) as u64)).unwrap();
-            let first = read_frame(input, &mut pool, tb, pts);
-            let mid = read_frame(input, &mut pool, tb, pts + 1);
-            let end = read_frame(input, &mut pool, tb, pts + 2);
-            let [left, right, pp, bp] = crate::lookahead::path_scores(&first, &mid, &end);
-            let mid_qp = if path == "BP9" {
-                (r.qp + 9).min(51)
-            } else {
-                r.qp
-            };
-            let mut write = |offset| {
-                let middle = offset == 1;
-                let frame = if middle { &mid } else { &end };
-                let qp = if middle { mid_qp } else { r.qp };
-                let packet = picture(&mut enc, frame, r, offset, qp, middle && path != "PP");
-                stream.extend_from_slice(&packet);
-                let at = pos + usize::from(!middle) * BYTES;
-                let dst = &mut pixels[at..at + BYTES];
-                copy_pixels(&enc, dst);
-                (packet.len() * 8, sse(frame, dst))
-            };
-            let ((mb, ms), (eb, es)) = if path == "PP" {
-                (write(1), write(2))
-            } else {
-                let last = write(2);
-                (write(1), last)
-            };
-            verify(stream, pixels);
-            writeln!(
-                log,
-                "{pts},{},{},{left},{right},{pp},{bp},{path},{mid_qp},{mb},{ms},{eb},{es}",
-                r.qp,
-                Picture::bit_price(r.qp)
-            )
-            .unwrap();
-        }
-        eprintln!("verified topology {pts} pictures={}", (pts + 3 - root) * 3);
     }
 }
