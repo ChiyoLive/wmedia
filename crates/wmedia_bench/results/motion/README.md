@@ -112,3 +112,18 @@ Use the preceding search settings plus `WMEDIA_BENCH_QUIET=96`. This candidate i
 The [quiet-band quality sweep](quiet_quality.csv) passes all 18 comparisons. The camera streams remain identical. SSIM gaps are −11.436% and −39.233% on game1080 and game720. Both screen curves improve slightly, to −34.545% and −30.918%. The policy uses one setting on all inputs. It requires a quiet band and 96 exact matches among 256 luma probes before it changes skip pricing and the search budget.
 
 The [paired repeats](quiet_timing.csv) cover the two screen inputs only. The [point report](quiet_summary.csv) shows seven of eight throughput passes. Screen720 at 1 Mbps reaches 572.061 fps, 61.119% of the reference. No overall speed pass.
+
+## Quiet-band threshold sweep
+
+Keep the search settings fixed and change only `WMEDIA_BENCH_QUIET` to `64` on `6aaac51`. Of the [24 quality points](quiet64_quality.csv), 15 reproduce the previous verified hashes. The other nine were decoded and measured again. [Paired timings](quiet64_timing.csv) cover all 24 points, with the screen inputs measured in a separate session. All timed stream hashes matched the quality runs. The [report](quiet64_summary.csv) gives the individual costs.
+
+| Input | PSNR % | SSIM % | VMAF % | Throughput checks passed | Relative speed range % |
+|---|---:|---:|---:|---:|---:|
+| camera720 | +4.290 | +2.579 | +2.073 | 0/4 | 39.732–46.669 |
+| camera1080 | +6.631 | +8.899 | +1.872 | 0/4 | 45.531–57.019 |
+| game720 | −34.867 | −39.125 | −31.269 | 0/4 | 41.794–50.083 |
+| game1080 | −7.510 | −11.433 | −6.313 | 0/4 | 46.817–57.750 |
+| screen720 | −30.940 | −30.969 | −28.045 | 4/4 | 112.145–135.231 |
+| screen1080 | −35.095 | −34.546 | −33.610 | 4/4 | 123.871–186.305 |
+
+Screen720 at 1 Mbps now uses 0.105 CPU seconds per second of video, down from 0.167 at 96 matches. The slowest median across all inputs is 76.188 fps. The remaining 16 relative throughput misses keep ZeroLatency open.
