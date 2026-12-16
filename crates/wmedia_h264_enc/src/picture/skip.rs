@@ -1,5 +1,6 @@
 //! Test the decoder's inferred P_Skip vector before the full motion search.
 use super::{Component, Picture, decision, motion::Mv};
+use crate::tuning::MovingSkip;
 use wmedia_core::Plane;
 
 impl Picture {
@@ -65,16 +66,29 @@ impl Picture {
             budget.min(24)
         };
         let budget = budget.max(min_mse);
+        let moving = self
+            .search_policy
+            .moving_skip
+            .filter(|_| !self.high && qp < 46 && !cropped && !self.quiet && mv != zero);
+        let price = decision::lambda(qp);
+        let allowance = |scale| budget.max((price * price * u32::from(scale) + 128) >> 8);
+        let luma = moving.map_or(budget, |p| allowance(p.luma));
         // A failed probe may write inside the current macroblock. The normal
         // path reconstructs it in full and only reads completed neighbours.
         if !self
             .y
-            .probe::<16>(&reference.y, planes[0], [x, y], mv, budget)
+            .probe::<16>(&reference.y, planes[0], [x, y], mv, luma)
         {
             return None;
         }
+        if let Some(p) = moving
+            && !self.y.check_tile_bias(planes[0], x, y, price, p)
+        {
+            return None;
+        }
+        let chroma = moving.map_or(budget, |p| allowance(p.chroma));
         for i in 0..2 {
-            if !self.uv[i].probe::<8>(&reference.uv[i], planes[i + 1], [x / 2, y / 2], mv, budget) {
+            if !self.uv[i].probe::<8>(&reference.uv[i], planes[i + 1], [x / 2, y / 2], mv, chroma) {
                 return None;
             }
         }
@@ -91,6 +105,38 @@ impl Picture {
 }
 
 impl Component {
+    // The probe has already written the decoder's exact prediction. A small
+    // block MSE can hide a localized change or a drift across many tiles.
+    fn check_tile_bias(
+        &self,
+        src: Plane<'_>,
+        x: usize,
+        y: usize,
+        price: u32,
+        policy: MovingSkip,
+    ) -> bool {
+        let mut energy = 0;
+        for top in (y..y + 16).step_by(4) {
+            let mut columns = [0i16; 16];
+            for row in top..top + 4 {
+                let a = &src.data[row * src.stride + x..][..16];
+                let b = &self.pixels[row * self.stride + x..][..16];
+                for i in 0..16 {
+                    columns[i] += i16::from(a[i]) - i16::from(b[i]);
+                }
+            }
+            for tile in columns.as_chunks::<4>().0 {
+                // The largest tile sum is 16 × 255.
+                let dc = u32::from(tile.iter().sum::<i16>().unsigned_abs());
+                if dc > price * u32::from(policy.peak) {
+                    return false;
+                }
+                energy += dc * dc;
+            }
+        }
+        energy <= price * price * u32::from(policy.energy)
+    }
+
     fn probe<const N: usize>(
         &mut self,
         reference: &Self,
@@ -185,6 +231,65 @@ impl Component {
         }
         true
     }
+}
+
+#[test]
+fn moving_skip_checks_local_bias_drift_and_both_chroma_planes() {
+    let size = wmedia_core::Video {
+        width: 48.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let mut current = Picture::new(size, dsp);
+    let mut reference = Picture::new(size, dsp);
+    reference.y.pixels.fill(128);
+    let mv = Mv(4, 0);
+    current.motion.fill(Some([mv; 4]));
+    current.search_policy.simple_skip_discount = 12;
+    let mut pixels = [128u8; 52 * 32];
+    for row in pixels.as_chunks_mut::<52>().0 {
+        for pair in row[..48].as_chunks_mut::<2>().0 {
+            pair.copy_from_slice(&[124, 132]);
+        }
+    }
+    let probe = |p: &mut Picture, data: &[u8], idx, u, v| {
+        let luma = Plane { data, stride: 52 };
+        let u = [u; 24 * 16];
+        let v = [v; 24 * 16];
+        p.early_skip(
+            &reference,
+            [
+                luma,
+                Plane {
+                    data: &u,
+                    stride: 24,
+                },
+                Plane {
+                    data: &v,
+                    stride: 24,
+                },
+            ],
+            idx,
+            30,
+            0,
+        )
+    };
+    assert_eq!(probe(&mut current, &pixels, 4, 0, 0), None);
+    current.search_policy.moving_skip = Some(MovingSkip::default());
+    // QP 30 gives price 8. Alternating errors cancel in each tile.
+    assert_eq!(probe(&mut current, &pixels, 4, 4, 4), Some(mv));
+    assert_eq!(probe(&mut current, &pixels, 4, 5, 0), None);
+    assert_eq!(probe(&mut current, &pixels, 4, 0, 5), None);
+    // Top left infers zero motion, so it retains the original budget.
+    assert_eq!(probe(&mut current, &pixels, 0, 0, 0), None);
+    for row in &mut pixels.as_chunks_mut::<52>().0[16..20] {
+        row[16..20].fill(132);
+    }
+    // One tile exceeds the peak limit while total energy stays low.
+    assert_eq!(probe(&mut current, &pixels, 4, 0, 0), None);
+    // Uniform drift stays below the peak limit but exceeds total energy.
+    pixels.fill(130);
+    assert_eq!(probe(&mut current, &pixels, 4, 0, 0), None);
 }
 
 #[test]

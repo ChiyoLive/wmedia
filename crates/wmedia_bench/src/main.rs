@@ -805,6 +805,22 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             return Err("expected threshold,floor,contrast".into());
         }
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_MOVING_SKIP") {
+        if track != EncodingMode::ZeroLatency {
+            return Err("moving skip requires ZeroLatency".into());
+        }
+        let mut fields = v.to_str().ok_or("invalid moving skip")?.split(',');
+        let mut next = || fields.next().ok_or("expected luma,peak,energy,chroma");
+        tuning.motion.moving_skip = Some(wmedia_h264_enc::tuning::MovingSkip {
+            luma: next()?.parse()?,
+            peak: next()?.parse()?,
+            energy: next()?.parse()?,
+            chroma: next()?.parse()?,
+        });
+        if fields.next().is_some() {
+            return Err("expected luma,peak,energy,chroma".into());
+        }
+    }
     if let Ok(v) = env::var("WMEDIA_BENCH_QUIET") {
         if track != EncodingMode::ZeroLatency {
             return Err("quiet search requires ZeroLatency".into());

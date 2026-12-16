@@ -295,6 +295,31 @@ fn local_search_preserves_motion_boundaries() {
     assert!(policy.search(161, 161, 10));
 }
 
+/// Early P_Skip test for moving, complete Baseline and Main blocks below QP 46.
+/// The scale is the undiscounted SATD bit price at the block QP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovingSkip {
+    /// Luma MSE allowance in 1/256 of the squared price.
+    pub luma: u8,
+    /// Maximum absolute sum of errors in any 4×4 luma tile, in price units.
+    pub peak: u8,
+    /// Maximum sum of squared tile sums over the block, in squared price units.
+    pub energy: u16,
+    /// Per-plane chroma MSE allowance in 1/256 of the squared price.
+    pub chroma: u8,
+}
+
+impl Default for MovingSkip {
+    fn default() -> Self {
+        Self {
+            luma: 80,
+            peak: 6,
+            energy: 145,
+            chroma: 64,
+        }
+    }
+}
+
 /// Integer and fractional motion search for P and the B search fallback. Costs are expressed in estimated bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -308,6 +333,8 @@ pub struct MotionTuning {
     pub projected_refinement: bool,
     /// Select local 8×8 searches by residual cost and contrast. None probes all.
     pub partition_probe: Option<PartitionProbe>,
+    /// Optional local brightness checks with separate moving skip budgets.
+    pub moving_skip: Option<MovingSkip>,
     /// Reuse the temporal AQ motion fields to seed difficult High P blocks.
     /// Follows the source trajectory through queued B pictures.
     pub temporal_seed: bool,
@@ -365,6 +392,7 @@ impl Default for MotionTuning {
             quiet: None,
             projected_refinement: false,
             partition_probe: None,
+            moving_skip: None,
             temporal_seed: false,
             cavlc_intra16: None,
             simple_skip_discount: 0,
