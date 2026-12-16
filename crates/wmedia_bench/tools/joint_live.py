@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from corpus import digest
 from gte import CLIPS, ROOT, inputs
-from gte_report import ARCHIVE, check, group, read, save, verify_table
+from gte_report import ARCHIVE, check, group, read, verify_table
 from seed_live import FIELDS
 import tracks
 

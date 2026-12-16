@@ -11,6 +11,8 @@ from gte_report import check, group, read, save, verify_table
 
 
 def collect(folder):
+    joint.require_trial()
+    joint.observations(folder)
     runs, data = [], []
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
         for name, out, receipt in tpl.controls_for("estimate", Path(tmp)):

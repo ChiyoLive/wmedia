@@ -4,7 +4,7 @@ English | [简体中文](RESEARCH.zh.md) · [Design targets](../../DESIGN.md#41-
 
 **Research question.** If we spend extra bits on a reference block, how many dependent pictures can reach the same quality at a lower total cost? Can we estimate this marginal value within a bounded window and use it to choose references, partitions, motion candidates and quantization?
 
-**Progress.** R1–R5 are complete. Retain the SAD improvement for B comparisons, the optional temporal seed for P comparisons and the original NEON diamond kernel. R6 will study joint decisions across pictures. R1–R7 remain within the existing P2 milestones. Update the index below after each experiment and keep raw data in the [benchmark results directory](../wmedia_bench/results/).
+**Progress.** R1–R6 are complete. The default Live configuration remains unchanged. R6 found a benefit from B direction RDO on fixed windows, with limited opportunities on the natural schedule. R7 will evaluate parallelism and kernel costs with decisions fixed. R1–R7 remain within the existing P2 milestones. Keep raw data in the [benchmark results directory](../wmedia_bench/results/).
 
 ## GTE architecture hypothesis
 
@@ -124,6 +124,8 @@ Separately replay the 32 R3 windows. Check D at the original 512 B positions aga
 
 **Exploratory follow-up.** After inspecting the first two replay works, test whether a P selector can estimate the B contribution without encoding B. Use the admitted B source, the committed past and each reconstructed P. On the upper-left 4×4 luma tile of each 8×8 cell compare colocated past, future and rounded mean. Z uses the minimum prediction SSE. T uses the minimum reconstructed SSE plus residual price at the anchor QP with the R2 transform and CAVLC proxy. Scale by four. Compare against P alone and half the measured P distortion reduction credited once to B. Score every choice on actual P+B cost, with ties keeping the original P. Report the cost of the extra P separately. This analysis cannot promote a policy. Reconsider on fresh windows only if it beats both controls on three works and the equal-work mean with the default distortion and directions.
 
+**Result.** [Whole-picture direction RDO](../wmedia_bench/results/gte/joint/replay.md) reduced the fixed-price B cost in 32 of 32 constructed windows. Charging the B cost reversed the P-only QP choice in 5 of 32 control windows. Prediction SSE and the quantized residual estimate recovered the same three EXVS wins. Separate edge and texture weights from the local gradient structure tensor did not change those choices. The adaptive schedule emitted B pictures at only three of the fifteen completed control points. Q+D lowered SSIM BD-rate by 0.333% on Shaka Driving. [No Live arm cleared the screen](../wmedia_bench/results/gte/joint/README.md). EXVS exceeded VBV at 2 Mbps in every arm. Retain C. Investigate scheduling and VBV separately before extending B search.
+
 ## Decision model and implementation boundaries
 
 Compare a candidate `a` with a control `b` from the same state. Each delta below is candidate minus control. A negative total favors the candidate. R1 reports `−ΔJ` as net window savings.
@@ -159,4 +161,5 @@ Archive commands, commit, machine and build settings, input hashes, parameter ch
 | GTE-3 / R3 | Complete, correlation failed | [Raw SAD improvement led all four works](../wmedia_bench/results/gte/sharing/scores.csv). Retain it as a control. Revisit direction choice at high QP in R6 |
 | GTE-4 / R4 | Complete, local rank-one fit failed | [Fixed-budget scores](../wmedia_bench/results/gte/seeds/scores.csv) and [temporal switch measurements](../wmedia_bench/results/gte/seeds/live_scores.csv). Keep T optional |
 | GTE-5 / R5 | Complete, exact but no net win | [Paired measurements](../wmedia_bench/results/gte/pruning/scores.csv) and [decision](../wmedia_bench/results/gte/pruning/decision.csv). Retain the original diamond search |
-| R6 | Pending | Separate temporal QP, structure-aware distortion and cross-picture candidate selection before combining them |
+| GTE-6 / R6 | Complete, no qualifying Live arm | [P+B costs](../wmedia_bench/results/gte/joint/group_scores.csv) and [Live curves](../wmedia_bench/results/gte/joint/curves.csv). Keep the direction trial for comparison |
+| R7 | Pending | Evaluate scheduling, shared analysis and SIMD against the same serial decisions |

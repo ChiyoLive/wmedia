@@ -19,7 +19,13 @@ def pictures(manifest):
         yield pts, count * (12 + len(rows))
 
 
+def require_trial():
+    check("fn estimates(" in (ROOT / "crates/wmedia_h264_enc/src/gte/sharing.rs").read_text(),
+          "apply the GTE-6 trial patch to a clean results checkout before collection")
+
+
 def collect(folder):
+    require_trial()
     folder.mkdir(parents=True, exist_ok=False)
     runs, probes, groups = [], [], []
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:

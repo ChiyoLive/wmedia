@@ -5,6 +5,7 @@ The [GTE-2 reconstruction experiment](tpl/README.md) measures error propagation.
 [GTE-3](sharing/README.md) measures the incremental value of a second reference at matched B blocks.
 [GTE-4](seeds/README.md) compares motion seeds at a fixed integer search budget and checks the existing temporal switch in Live.
 [GTE-5](pruning/README.md) checks exact four-way SAD pruning and measures net Live throughput on Apple M1.
+[GTE-6](joint/README.md) compares temporal QP, structural distortion and B direction RDO in Live and [matched P+B replays](joint/replay.md).
 
 Does varying QP across pictures help once we have already selected the best
 uniform QP for the same window? This [test-only experiment](../../../wmedia_h264_enc/src/gte.rs)

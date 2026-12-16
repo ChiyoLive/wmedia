@@ -49,6 +49,19 @@ class ReplayTests(unittest.TestCase):
 
 
 class LiveTests(unittest.TestCase):
+    def test_live_stream_identity_and_scheduling(self):
+        quality = live.read(live.RESULTS / "quality.csv")
+        timed = live.read(live.RESULTS / "timing.csv")
+        index = live.verified(quality)
+        self.assertEqual(len(list(live.speed_scores(timed, index))), 32)
+        with self.assertRaises(ValueError):
+            list(live.speed_scores(timed[::-1], index))
+        timed[0]["sha256"] = "0"*64
+        with self.assertRaises(ValueError):
+            list(live.speed_scores(timed, index))
+        with self.assertRaises(ValueError):
+            live.verified(quality[1:])
+
     def test_reverse_orders_and_independent_switches(self):
         for n in range(4):
             a, b = live.orders(n)

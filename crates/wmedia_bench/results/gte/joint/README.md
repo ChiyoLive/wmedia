@@ -6,6 +6,56 @@ was fixed at `a217e70`. The preview extension at `60cd3ac` followed
 inspection of two works. This development screen cannot establish product
 acceptance against x264. Validation and test remain sealed.
 
+## Decision
+
+**Keep the existing defaults.** No trial qualified for a repeat. The
+unmodified encoder and all seven alternatives exhausted their one-second
+VBV credit at EXVS 2 Mbps. The primary ladder therefore has three valid
+works per arm. Even among those three, no arm improved both SSIM and
+VMAF BD-rate on more than two works. The extra EXVS 6 Mbps observation
+forms a separate 4/6/8/16 Mbps diagnostic curve. All aggregate quality
+means remain blank when the primary grid is incomplete.
+
+Of 128 primary attempts, 120 completed. All eight additional diagnostic
+attempts completed. The 128 successful runs yielded 50 distinct stream
+hashes. All 64 timed processes reproduced their verified quality hashes.
+
+| Arm | Ananta SSIM | Ohka Art SSIM | Shaka Driving SSIM | Shaka Driving VMAF | Mean wall FPS change | Mean CPU change |
+|---|---:|---:|---:|---:|---:|---:|
+| Q | 0 | 0 | −0.209% | −0.104% | −0.84% | +0.04% |
+| S | −0.292% | +0.039% | −0.042% | −0.267% | −0.06% | +0.56% |
+| QS | −0.292% | +0.039% | −0.156% | −0.338% | −0.77% | +0.86% |
+| D | 0 | 0 | −0.054% | −0.014% | −1.23% | +1.63% |
+| QD | 0 | 0 | −0.333% | −0.169% | −2.08% | +2.11% |
+| SD | −0.292% | +0.039% | −0.054% | −0.274% | −4.15% | +3.53% |
+| QSD | −0.292% | +0.039% | −0.271% | −0.400% | −5.07% | +3.42% |
+
+Quality columns are BD-rate changes against C. Time and CPU changes use
+the four works at 8 Mbps. The lowest median throughput was 115.0 fps.
+QSD reached a mean speed ratio of 94.93%. Its p99 ratio on Ohka Art
+was 2.01 even though no B picture was emitted there. The two timing
+rounds cannot reliably attribute small differences or tail spikes to
+a particular decision. The 95% speed criterion here compares to C.
+
+### Why the B-only gains shrink
+
+The control emitted a B at just three of fifteen completed primary
+points. EXVS had one at 16 Mbps. Shaka Driving had 29 at 8 Mbps and 48
+at 16 Mbps out of 600 pictures. Ananta and Ohka Art never emitted a B.
+Q and D each reproduced the unmodified stream at all eight points on
+those two works. Investigate the [scheduler](../../../../wmedia_h264_enc/src/lookahead.rs)
+and VBV independently before spending more on B search. The counts
+alone cannot identify which scheduling condition dominated.
+
+At 8 Mbps on Shaka Driving, D reduced the B payload from 1588848 to
+1401416 bits (−11.80%), while the entire stream went from 7872.61 to
+7862.90 kbps (−0.12%). PSNR fell 0.008 dB. Q brought the mean B slice
+QP from 43.66 to 41.14. QD reduced the PSNR, SSIM and VMAF BD-rates by
+0.424%, 0.333% and 0.169% respectively on this work. Its SSIM change
+was 0.070 percentage points better than the sum of the two isolated
+changes. On the supplemental EXVS ladder QD increased SSIM BD-rate by
+0.020%. The [fixed-window gains](replay.md) do not transfer uniformly.
+
 ## Live experiment
 
 C is the unchanged Live encoder at `d207efe`. Use the four locked GTE
