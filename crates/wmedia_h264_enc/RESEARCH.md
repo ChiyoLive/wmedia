@@ -92,6 +92,16 @@ Use visible whole-B YUV SSE plus actual Annex B bits priced at the B slice QP as
 
 Keep the GTE-1 ridge, folds, raster tie break and four picks per window. G must be positive and strictly beat every control and the mean of all candidates on at least three works and on the equal-work mean. Only a pass warrants an online curve experiment. Report the unlinked subset and analysis costs separately. This screen measures the value of list access given a search pair, without a claim about optimal motion, true occlusion or default Live performance.
 
+## GTE-4 motion seeds in Live
+
+Replay the same 32 P anchors against their actual reconstructed references. Keep the 512 prior coordinates and add 128 evenly spaced full blocks per anchor from the remaining raster positions before observing motion costs. Record early skips separately. Use all sampled blocks that reach motion search. Keep the development split, locked control hashes and independent decoder checks.
+
+Compare five seed policies in one diagnostic integer search. C uses the Live predictor, zero, colocated, strip and neighbor seeds. At the existing difficult-block gate, offer one extra seed before the neighbors. T follows the optional preview path to the actual reference. G uses the component median of the frame's valid paths. M uses the median of a 5×5 neighborhood excluding the center. L fits a local affine displacement with rank-one spatial variation to the same neighbors. Require at least eight valid neighbors for M and L. Reject singular fits and L fits with RMS vector error above four pixels. Missing or rejected seeds leave the common search intact.
+
+Spend exactly 24 distinct valid full-block SAD evaluations per policy, including seeds. Refine with a common diamond and fill unused slots deterministically. Compare with exhaustive integer search in the same legal ±48 pixel range, using the encoder's predictor-relative vector price. Count cost ties as hits. Report mean excess cost, hits, fallback coverage, analysis overhead and losses. Average blocks within each anchor, then anchors within each work, then works equally.
+
+Advance L to an online test only if it strictly improves hit rate and does not increase mean excess cost against **each** simpler policy on at least three works and on the equal-work mean. Retain the simpler controls otherwise. A fixed evaluation budget isolates proposals. It cannot establish end-to-end speed, fractional-pixel quality or bitrate savings.
+
 ## Decision model and implementation boundaries
 
 Compare a candidate `a` with a control `b` from the same state. Each delta below is candidate minus control. A negative total favors the candidate. R1 reports `−ΔJ` as net window savings.
