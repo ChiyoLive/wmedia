@@ -212,6 +212,8 @@ P2.9 通过 `set_directional_intra(true)` 为 Intra4×4 和 Intra8×8 各增加�
 
 经验权重通过 H.264 专属的 `Tuning` 分组开放，保留经过实测的默认值。码流语法、内存边界和时间戳约束由编码器保证。首次输入前或重置后可原子更新策略。Live 优先评估游戏运动，单独检查相机和桌面。可选的 `Tuning::live_game()` 对零运动增加少量代价。原生平台上的 `set_live_search_budget` 按已输出帧的耗时调整后续搜索深度，保留匹配和分块门槛。预算只覆盖接收阶段，默认关闭，启用后码流可能随负载变化。
 
+[B 帧偏移实验](crates/wmedia_bench/results/policy_review.md)中，按 P 锚帧奇偶交替调整 B 帧 QP 没有稳定收益。非参考 B 帧统一使用 `qp.disposable_b`，三 B 帧组的两个外侧位置另加 `qp.outer_b_delta`，中间参考 B 帧保留独立偏移。ZeroLatency 使用固定切片边界，[动态划分实验](crates/wmedia_bench/results/motion/README.md#zerolatency-slice-balancing)的吞吐收益未能在复测中重现。
+
 [分块、分层预测与并行实验](crates/wmedia_bench/results/partition_review.md)沿用三条主线的原验收标准。B 帧默认选择 16×16，设置 `b_prediction.partition_cost` 后增加 16×8、8×16、8×8。各分区复用两张参考帧的整块运动搜索结果，分别选择前向、后向或双向预测。P 帧已有 16×16、16×8、8×16 和 8×8，设置 `motion.subpartition_cost` 后，High RDO 可在 8×8 内测试 8×4、4×8 和 4×4。RDO 比较整宏块的重建 YUV 失真和 CABAC 代价。两个开关默认关闭。
 
 High 可通过 `motion.scroll` 启用[长距离纵向运动搜索](crates/wmedia_bench/results/scroll_review.md)。缓存模式先在相邻输入间检测多个区域一致的纵向位移，再为参考帧预留额外的行。Live 也可识别持续静止的前视窗口。P 帧使用重建像素验证候选，只在静止切片或相邻条带位移一致时减少局部搜索。每侧最多读取一个相邻切片。前视深度、所有权与包时间语义保持不变。

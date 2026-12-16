@@ -801,11 +801,14 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     t.groups.b_cost_divisor = 0;
     assert!(e.set_tuning(t).is_err());
     t.groups.b_cost_divisor = 2;
-    t.qp.b_after_odd = 51;
-    t.qp.outer_b_delta = 1;
-    assert!(e.set_tuning(t).is_err());
-    assert_eq!(e.tuning(), Default::default());
-    t.qp.b_after_odd = 6;
+    for (base, outer) in [(51, 1), (-51, -1), (52, -1), (1, -52)] {
+        t.qp.disposable_b = base;
+        t.qp.outer_b_delta = outer;
+        assert!(e.set_tuning(t).is_err());
+        assert_eq!(e.tuning(), Default::default());
+    }
+    t.qp.disposable_b = 6;
+    t.qp.outer_b_delta = 4;
     t.motion.live_iteration_floor = 0;
     assert!(e.set_tuning(t).is_err());
     t.motion = wmedia_h264_enc::Tuning::live_game().motion;

@@ -621,59 +621,6 @@ impl Picture {
         }
     }
 
-    pub(super) fn append_row_costs(
-        &self,
-        prefix: &mut Vec<u64>,
-        policy: crate::tuning::SliceBalance,
-    ) {
-        let cols = self.y.stride / 16;
-        for (meta, motion) in self
-            .meta
-            .chunks_exact(cols)
-            .zip(self.motion.chunks_exact(cols))
-        {
-            let row = meta
-                .iter()
-                .zip(motion)
-                .map(|(m, v)| {
-                    if m.skip {
-                        return u64::from(policy.skip);
-                    }
-                    let Some(mv) = v else {
-                        return u64::from(policy.intra);
-                    };
-                    u64::from(policy.inter)
-                        + u64::from(m.pattern != 0) * u64::from(policy.residual)
-                        + u64::from(*mv != [mv[0]; 4]) * u64::from(policy.split)
-                })
-                .sum::<u64>();
-            prefix.push(prefix[prefix.len() - 1] + row);
-        }
-    }
-
-    // Copy complete, padded macroblock rows of the sole short-term
-    // reference. CAVLC ZeroLatency has no fine motion or older anchor.
-    pub(super) fn copy_anchor_rows(&mut self, src: &Self, dst_y: usize, src_y: usize, len: usize) {
-        debug_assert!(!src.high && src.subs.is_empty());
-        self.search_policy = src.search_policy;
-        let cols = self.y.stride / 16;
-        let dst = dst_y / 16 * cols;
-        let start = src_y / 16 * cols;
-        let n = len / 16 * cols;
-        self.meta[dst..dst + n].copy_from_slice(&src.meta[start..start + n]);
-        self.motion[dst..dst + n].copy_from_slice(&src.motion[start..start + n]);
-        let copy = |dst: &mut Component, source: &Component, scale: usize| {
-            let stride = dst.stride;
-            dst.pixels[dst_y / scale * stride..(dst_y + len) / scale * stride].copy_from_slice(
-                &source.pixels[src_y / scale * stride..(src_y + len) / scale * stride],
-            );
-        };
-        copy(&mut self.y, &src.y, 1);
-        for (dst, source) in self.uv.iter_mut().zip(&src.uv) {
-            copy(dst, source, 2);
-        }
-    }
-
     // Rate-weighted search is independent of 8x8 transform syntax.
     fn priced_search(&self) -> bool {
         self.high || self.independent

@@ -240,6 +240,8 @@ Game720 at 2 Mbps ran at 252.378, 281.750 and 461.877 fps. The first two trials 
 
 ## ZeroLatency slice balancing
 
+> **Archived experiment.** The engineering branch retired dynamic slice boundaries. Use `72034ce` for the second run below.
+
 Keep the moving skip settings and add `WMEDIA_BENCH_SLICE_BALANCE=60,8,1,7,15,4,3`. All inputs still use four workers, four slices, immediate output and the same OpenH264 control. Each GOP's first committed P picture supplies the row costs. The estimated peak has to fall by more than 8% to move a boundary. No measured timing feeds back into the bitstream.
 
 The [six curves](balance.csv) were collected with the prototype and verified against FFmpeg. Build `1a71702` reproduced all 24 hashes. All 72 candidate streams in the [first timing run](balance_timing.csv) and all 72 in the [second run](staged_timing.csv) at `72034ce` matched those hashes. The second build releases old references as it copies their rows. RSS is the largest of the four point medians in MiB. Speed counts require both 60 fps and 95% of OpenH264.

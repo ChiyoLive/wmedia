@@ -409,9 +409,7 @@ impl Lookahead {
             let offset = if branch == Branch::Middle {
                 policy.qp.reference_b
             } else {
-                policy
-                    .qp
-                    .disposable(encoder.dpb.recent_even, group.count + 1, distance)
+                policy.qp.disposable_offset(group.count, distance)
             };
             let sibling = if remaining == 2
                 && encoder.parallel_b
@@ -423,9 +421,7 @@ impl Lookahead {
                     frame: &self.queue[1].frame,
                     display: group.future.0 - 1,
                     branch: if layered { Branch::Right } else { Branch::Flat },
-                    offset: policy
-                        .qp
-                        .disposable(encoder.dpb.recent_even, group.count + 1, 1),
+                    offset: policy.qp.disposable_offset(group.count, 1),
                 })
             } else {
                 None

@@ -19,6 +19,8 @@ The [Live cadence and startup review](results/cadence_review.md) measures the co
 
 For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records the accepted slice QP after any VBV retries, before macroblock AQ deltas. Use `pts` to join packets to display-order source statistics.
 
+`--track` rejects unknown `WMEDIA_BENCH_*` variables. Run archived commands with the revision named in the report.
+
 | Variable | Value |
 |---|---|
 | `WMEDIA_BENCH_DISPOSABLE_REPEAT` | Recording CRF with reordered RDO. Use non-reference P pictures for [intermittent repeats](results/development/README.md#non-reference-p-pictures-for-intermittent-motion). Try `4,9` for minimum motion and QP increase. Off when unset |
@@ -49,11 +51,10 @@ For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records
 | `WMEDIA_BENCH_B_ANCHORS` | Four relative anchor costs in tenths for Recording with `aq-tree-b3-rdo`, default `10,11,16,23` |
 | `WMEDIA_BENCH_OVERLAP` | `1` overlaps independent lookahead analysis on the injected Rayon pool, requires temporal AQ |
 | `WMEDIA_BENCH_PARALLEL_B` | `1` prepares the first B picture's spatial AQ and forward hints during anchor coding. Requires `-b`, `-b2` or `-b3`. Also allows independent disposable B pairs to run together |
-| `WMEDIA_BENCH_B_QP` | Offsets after odd and even anchors, then the extra outer offset in a three-B group, e.g. `6,6,4` |
+| `WMEDIA_BENCH_B_QP` | Disposable B offset and extra outer offset in a three-B group, e.g. `6,4`. Defaults to `9,0` |
 | `WMEDIA_BENCH_B_DEPENDENCY` | Future anchor protection in sixteenths of a QP step, requires temporal AQ and B pictures |
 | `WMEDIA_BENCH_ZERO_PENALTY` | Signed zero displacement penalty in estimated bits, `3` selects the current game weighting |
 | `WMEDIA_BENCH_SEARCH` | Diamond iterations, early exit divisor and partition threshold, default `4,5,180` |
-| `WMEDIA_BENCH_SLICE_BALANCE` | Optional ZeroLatency slice boundaries. `60,8,1,7,15,4,3` selects interval, minimum gain percentage, skip, inter, intra, residual and split costs |
 | `WMEDIA_BENCH_PARTITION_FLOW` | Optional P partition refinement. Use `10,4,0` for gain in eighths, correction limit in quarter pixels and minimum quadrant SATD in bit-price units |
 | `WMEDIA_BENCH_LIVE_BUDGET_US` | Positive Live receive budget in microseconds, off by default |
 

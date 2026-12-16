@@ -5,10 +5,8 @@ use super::{Error, H264Encoder};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TemporalQp {
-    /// Disposable B pictures following an odd-numbered paired P in decode order.
-    pub b_after_odd: i8,
-    /// Disposable B pictures following an even-numbered paired P.
-    pub b_after_even: i8,
+    /// Base offset for all non-reference B pictures.
+    pub disposable_b: i8,
     /// Additional offset for pictures off the midpoint in a three-B group.
     pub outer_b_delta: i8,
     /// Offset from nominal QP for a reference B midpoint.
@@ -28,8 +26,7 @@ pub struct TemporalQp {
 impl Default for TemporalQp {
     fn default() -> Self {
         Self {
-            b_after_odd: 9,
-            b_after_even: 9,
+            disposable_b: 9,
             outer_b_delta: 0,
             reference_b: 3,
             live_idr: -3,
@@ -42,16 +39,11 @@ impl Default for TemporalQp {
 }
 
 impl TemporalQp {
-    pub(crate) fn disposable(self, after_even: bool, span: usize, remaining: usize) -> i8 {
-        let base = if !after_even {
-            self.b_after_odd
+    pub(crate) fn disposable_offset(self, count: usize, distance: usize) -> i8 {
+        if count == 3 && distance != 2 {
+            self.disposable_b + self.outer_b_delta
         } else {
-            self.b_after_even
-        };
-        if span == 4 && remaining != 2 {
-            base + self.outer_b_delta
-        } else {
-            base
+            self.disposable_b
         }
     }
 }
@@ -590,49 +582,12 @@ impl Default for DisposableRepeat {
     }
 }
 
-/// Split an immediate CAVLC picture by estimated work on a previous P picture.
-/// The slice count stays fixed. Costs are relative units per macroblock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct SliceBalance {
-    /// Check after the first P picture of each GOP and every N pictures thereafter.
-    pub interval: u16,
-    /// Required reduction in peak estimated slice work, in percent (0..=99).
-    pub minimum_gain: u8,
-    /// Cost of a skipped block.
-    pub skip: u8,
-    /// Base cost of an inter block with no coded residual.
-    pub inter: u8,
-    /// Cost of an intra block.
-    pub intra: u8,
-    /// Extra cost for an inter block with coded residual.
-    pub residual: u8,
-    /// Extra cost when the block uses multiple motion vectors.
-    pub split: u8,
-}
-
-impl Default for SliceBalance {
-    fn default() -> Self {
-        Self {
-            interval: 60,
-            minimum_gain: 8,
-            skip: 1,
-            inter: 7,
-            intra: 15,
-            residual: 4,
-            split: 3,
-        }
-    }
-}
-
 /// Codec-local tuning. Start from the measured defaults and override individual values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Tuning {
     /// Optional ABR debt recovery and soft feedback ceiling.
     pub abr: Option<AbrTuning>,
-    /// Optional deterministic load balancing for multi-slice ZeroLatency CAVLC.
-    pub slice_balance: Option<SliceBalance>,
     /// B-picture motion and direction pricing.
     pub b_prediction: BPrediction,
     /// Thresholds for one, two and three QP steps of temporal protection.
@@ -669,7 +624,6 @@ impl Default for Tuning {
     fn default() -> Self {
         Self {
             abr: None,
-            slice_balance: None,
             b_prediction: Default::default(),
             dependency_thresholds: [352, 704, 1408],
             b_dependency_strength: 0,
@@ -739,15 +693,6 @@ impl H264Encoder {
                 .motion
                 .partition_flow
                 .is_some_and(|p| !(1..=16).contains(&p.gain) || !(1..=4).contains(&p.limit))
-            || tuning.slice_balance.is_some_and(|b| {
-                self.bands.len() < 2
-                    || self.bands[0].high()
-                    || self.lookahead.is_some()
-                    || self.tools.entropy != crate::Entropy::Cavlc
-                    || b.interval == 0
-                    || b.minimum_gain >= 100
-                    || [b.skip, b.inter, b.intra].contains(&0)
-            })
             || tuning.motion.early_exit_divisor == 0
             || tuning
                 .vbv_skip
@@ -795,16 +740,13 @@ impl H264Encoder {
                 q.before_cut,
                 q.paired_p[0],
                 q.paired_p[1],
-                q.b_after_even,
-                q.b_after_odd,
+                q.disposable_b,
                 q.outer_b_delta,
                 q.reference_b,
             ]
             .iter()
             .any(|p| p.unsigned_abs() > 51)
-            || [q.b_after_odd, q.b_after_even]
-                .iter()
-                .any(|&p| (i16::from(p) + i16::from(q.outer_b_delta)).unsigned_abs() > 51)
+            || (i16::from(q.disposable_b) + i16::from(q.outer_b_delta)).unsigned_abs() > 51
         {
             return Err(Error::Range);
         }
@@ -815,16 +757,15 @@ impl H264Encoder {
 }
 
 #[test]
-fn temporal_offsets_follow_anchor_parity_and_group_position() {
+fn disposable_offsets_follow_group_position() {
     let qp = TemporalQp {
-        b_after_odd: 5,
-        b_after_even: 7,
+        disposable_b: 7,
         outer_b_delta: 3,
         ..Default::default()
     };
-    assert_eq!(qp.disposable(false, 2, 1), 5);
-    assert_eq!(qp.disposable(true, 3, 1), 7);
-    assert_eq!([3, 2, 1].map(|n| qp.disposable(true, 4, n)), [10, 7, 10]);
+    assert_eq!(qp.disposable_offset(1, 1), 7);
+    assert_eq!([2, 1].map(|n| qp.disposable_offset(2, n)), [7, 7]);
+    assert_eq!([3, 2, 1].map(|n| qp.disposable_offset(3, n)), [10, 7, 10]);
 }
 
 use std::time::Duration;

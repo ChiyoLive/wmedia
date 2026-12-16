@@ -623,8 +623,8 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         if references == Two && limit > 0 {
             let mut t = enc.tuning();
             t.b_dependency_strength = 32;
-            t.qp.b_after_even = 6;
-            t.qp.b_after_odd = 10;
+            t.qp.disposable_b = 6;
+            t.qp.outer_b_delta = 4;
             t.motion.zero_penalty = 3;
             t.b_prediction.non_direct = 4;
             enc.set_tuning(t).unwrap();
@@ -703,109 +703,4 @@ fn bidirectional_wrap_crop_and_forced_cut() {
             frames,
         );
     }
-}
-
-fn balanced_stream() -> (Vec<u8>, Vec<u8>) {
-    use wmedia_h264_enc::{RateControl, tuning::SliceBalance};
-    let base = TimeBase::new(1, 60).unwrap();
-    let size = size(66, 386);
-    let mut enc = IntraEncoder::with_slices(
-        size,
-        base,
-        base,
-        30,
-        RateControl::Cqp(27),
-        CodingTools {
-            mode_decision: true,
-            subpixel: true,
-            ..Default::default()
-        },
-        4.try_into().unwrap(),
-    )
-    .unwrap();
-    let mut policy = SliceBalance::default();
-    let mut tuning = enc.tuning();
-    policy.interval = 0;
-    tuning.slice_balance = Some(policy);
-    assert!(enc.set_tuning(tuning).is_err());
-    policy.interval = 1;
-    policy.minimum_gain = 100;
-    tuning.slice_balance = Some(policy);
-    assert!(enc.set_tuning(tuning).is_err());
-    policy.minimum_gain = 8;
-    tuning.slice_balance = Some(policy);
-    enc.set_tuning(tuning).unwrap();
-    let mut pool = FramePool::new(size, 1).unwrap();
-    let mut run = |enc: &mut IntraEncoder| {
-        let (mut stream, mut pixels) = (Vec::new(), Vec::new());
-        let mut noise = 7u32;
-        for t in 0..8 {
-            let mut input = pool.try_acquire().unwrap();
-            for i in 0..3 {
-                let (data, stride) = input.plane_mut(i).unwrap();
-                for (j, row) in data.chunks_exact_mut(stride).enumerate() {
-                    // Reverse the busy and still regions at the forced cut.
-                    if (j < if i == 0 { 192 } else { 96 }) == (t < 4) {
-                        row.fill(128);
-                    } else {
-                        row.fill_with(|| {
-                            noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
-                            (noise >> 24) as u8
-                        });
-                    }
-                }
-            }
-            if t == 4 {
-                enc.request_idr();
-            }
-            enc.send(input.freeze()).unwrap();
-            let Output::Ready(packet) = enc.receive().unwrap() else {
-                panic!()
-            };
-            assert_eq!(packet.flags.random_access, t == 0 || t == 4);
-            let starts: Vec<_> = split_annex_b(&packet.data)
-                .unwrap()
-                .into_iter()
-                .filter(|n| matches!(n[0] & 31, 1 | 5))
-                .map(|n| BitReader::new(&unescape(&n[1..]).unwrap()).ue().unwrap())
-                .collect();
-            assert_eq!(starts.len(), 4);
-            assert_eq!(starts[0], 0);
-            assert!(starts.windows(2).all(|p| p[0] < p[1] && p[1] % 5 == 0));
-            if t < 2 {
-                assert_eq!(starts, [0, 30, 60, 90]);
-            }
-            if t == 2 {
-                assert!(starts[1] > 30);
-            }
-            if t == 6 {
-                assert!(starts[1] < 30);
-            }
-            stream.extend_from_slice(&packet.data);
-            for (plane, width) in enc.reconstruction().unwrap().iter().zip([66, 33, 33]) {
-                for row in plane.data.chunks_exact(plane.stride) {
-                    pixels.extend_from_slice(&row[..width]);
-                }
-            }
-        }
-        enc.finish().unwrap();
-        assert!(matches!(enc.receive(), Ok(Output::End)));
-        (stream, pixels)
-    };
-    let first = run(&mut enc);
-    enc.reset().unwrap();
-    assert!(first == run(&mut enc));
-    first
-}
-
-#[test]
-fn slice_balance_follows_motion_and_resets_to_uniform_rows() {
-    balanced_stream();
-}
-
-#[test]
-#[ignore = "requires FFmpeg"]
-fn slice_balance_roundtrip_with_crop_and_cut() {
-    let (stream, pixels) = balanced_stream();
-    compare_decode(stream, &pixels, 66, 386, &[27], 8);
 }

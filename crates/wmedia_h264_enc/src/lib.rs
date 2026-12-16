@@ -584,14 +584,6 @@ impl H264Encoder {
             let keep = !idr && (dual || display > self.position);
             slices::Band::commit(&mut self.bands, keep);
             self.dpb.commit(picture, keep);
-            if !idr
-                && !keep
-                && self.lookahead.is_none()
-                && let Some(policy) = self.tuning.slice_balance
-                && (display - 1).is_multiple_of(u32::from(policy.interval))
-            {
-                slices::Band::balance(&mut self.bands, frame.size(), policy);
-            }
             self.next_reference = if idr {
                 1
             } else {
@@ -625,11 +617,6 @@ impl Session for H264Encoder {
         Ok(())
     }
     fn reset(&mut self) -> Result<(), Error> {
-        if self.tuning.slice_balance.is_some() {
-            // A reset starts from the same uniform layout as a new session.
-            let count = std::num::NonZeroU8::new(self.bands.len() as u8).ok_or(Error::Range)?;
-            self.bands = slices::Band::split(self.stream.media, count, false)?;
-        }
         self.ready = None;
         self.prepared_b = None;
         if let Some(queue) = &mut self.lookahead {

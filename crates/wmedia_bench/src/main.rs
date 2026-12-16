@@ -630,8 +630,19 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         EncodingMode::Recording => RateControl::Crf(arg(2)?.parse()?),
     };
+    // Consume every override so a misspelling or retired experiment cannot
+    // silently produce a benchmark of the defaults.
+    let mut options = env::vars_os()
+        .filter_map(|(key, value)| {
+            let key = key.to_str()?;
+            #[cfg(windows)]
+            let key = key.to_ascii_uppercase();
+            key.starts_with("WMEDIA_BENCH_")
+                .then(|| (key.to_owned(), value))
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
     let mut tuning = wmedia_h264_enc::Tuning::default();
-    if let Some(v) = env::var_os("WMEDIA_BENCH_INTRA_PROBE") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_INTRA_PROBE") {
         if !rdo {
             return Err("intra probe requires RDO".into());
         }
@@ -652,26 +663,26 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.motion.intra_probe = Some(policy);
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_SCROLL") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_SCROLL") {
         let mut policy = wmedia_h264_enc::tuning::ScrollSearch::default();
         policy.distance = v.to_str().ok_or("invalid scroll distance")?.parse()?;
         tuning.motion.scroll = Some(policy);
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_P_SUB") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_P_SUB") {
         if !rdo {
             return Err("P subpartitions require RDO".into());
         }
         tuning.motion.subpartition_cost =
             Some(v.to_str().ok_or("invalid subpartition cost")?.parse()?);
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_B_PARTITION") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_B_PARTITION") {
         if b_frames == 0 {
             return Err("B partitions require B pictures".into());
         }
         tuning.b_prediction.partition_cost =
             Some(v.to_str().ok_or("invalid partition cost")?.parse()?);
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_DISPOSABLE_REPEAT") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_DISPOSABLE_REPEAT") {
         if track != EncodingMode::Recording || !rdo || b_frames == 0 {
             return Err("disposable repeats require reordered Recording RDO".into());
         }
@@ -684,19 +695,19 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         policy.qp_delta = delta.parse()?;
         tuning.disposable_repeat = Some(policy);
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_LIVE_MOTION_RUN") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_LIVE_MOTION_RUN") {
         if track != EncodingMode::Live || !rdo || b_frames == 0 {
             return Err("motion runs require Live with reordered RDO".into());
         }
         tuning.groups.live_motion_run = Some(v.to_str().ok_or("invalid motion run")?.parse()?);
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_MOTION_FLOOR") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_MOTION_FLOOR") {
         if !rdo || b_frames == 0 {
             return Err("B motion floor requires reordered RDO".into());
         }
         tuning.groups.motion_floor = v.to_str().ok_or("invalid motion floor")?.parse()?;
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_REPEAT_FEEDBACK") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_REPEAT_FEEDBACK") {
         if track != EncodingMode::Live || !rdo {
             return Err("repeat feedback requires Live RDO".into());
         }
@@ -710,7 +721,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.repeat_feedback = Some(policy);
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_LIVE_STARTUP") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_LIVE_STARTUP") {
         if track != EncodingMode::Live || !rdo {
             return Err("motion-aware startup requires Live RDO".into());
         }
@@ -728,7 +739,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.live_startup = Some(policy);
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_VBV_SKIP") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_VBV_SKIP") {
         if track != EncodingMode::Live {
             return Err("VBV skip requires Live".into());
         }
@@ -744,27 +755,27 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         };
         tuning.vbv_skip = Some(policy);
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_P_VECTOR_RATE") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_P_VECTOR_RATE") {
         tuning.motion.p_vector_rate = v.to_str().ok_or("invalid P vector price")?.parse()?;
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_CAVLC_I16") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_CAVLC_I16") {
         if track != EncodingMode::ZeroLatency || !tools.mode_decision {
             return Err("CAVLC intra16 requires ZeroLatency modes".into());
         }
         tuning.motion.cavlc_intra16 = Some(v.to_str().ok_or("invalid intra16 threshold")?.parse()?);
     }
-    tuning.motion.temporal_seed = match env::var_os("WMEDIA_BENCH_TEMPORAL_SEED") {
+    tuning.motion.temporal_seed = match options.remove("WMEDIA_BENCH_TEMPORAL_SEED") {
         None => false,
         Some(v) if v == "1" && mb_tree => true,
         _ => return Err("expected WMEDIA_BENCH_TEMPORAL_SEED=1 with temporal AQ".into()),
     };
-    if let Some(v) = env::var_os("WMEDIA_BENCH_STRUCTURAL_RDO") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_STRUCTURAL_RDO") {
         if !rdo {
             return Err("structural distortion requires RDO".into());
         }
         tuning.structural_rdo = v.to_str().ok_or("invalid structural RDO weight")?.parse()?;
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_SKIP_RDO") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_SKIP_RDO") {
         if !rdo {
             return Err("skip comparison requires RDO".into());
         }
@@ -777,13 +788,13 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             mse: mse.parse()?,
         });
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_INTER8_RATE") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_INTER8_RATE") {
         if !rdo {
             return Err("8x8 coefficient pricing requires RDO".into());
         }
         tuning.inter8_rate = v.to_str().ok_or("invalid coefficient price")?.parse()?;
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_ABR") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_ABR") {
         if !matches!(mode, RateControl::Abr { .. }) {
             return Err("expected ABR control".into());
         }
@@ -803,35 +814,12 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.abr = Some(p);
     }
-    tuning.motion.projected_refinement = match env::var_os("WMEDIA_BENCH_PROJECTED") {
+    tuning.motion.projected_refinement = match options.remove("WMEDIA_BENCH_PROJECTED") {
         None => false,
         Some(v) if v == "1" => true,
         _ => return Err("expected WMEDIA_BENCH_PROJECTED=1".into()),
     };
-    if let Some(v) = env::var_os("WMEDIA_BENCH_SLICE_BALANCE") {
-        if track != EncodingMode::ZeroLatency {
-            return Err("slice balancing requires ZeroLatency".into());
-        }
-        let mut policy = wmedia_h264_enc::tuning::SliceBalance::default();
-        let mut fields = v.to_str().ok_or("invalid slice balance")?.split(',');
-        let mut next = || {
-            fields
-                .next()
-                .ok_or("expected interval,minimum_gain,skip,inter,intra,residual,split")
-        };
-        policy.interval = next()?.parse()?;
-        policy.minimum_gain = next()?.parse()?;
-        policy.skip = next()?.parse()?;
-        policy.inter = next()?.parse()?;
-        policy.intra = next()?.parse()?;
-        policy.residual = next()?.parse()?;
-        policy.split = next()?.parse()?;
-        if fields.next().is_some() {
-            return Err("unexpected slice balance parameters".into());
-        }
-        tuning.slice_balance = Some(policy);
-    }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_PARTITION_FLOW") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_PARTITION_FLOW") {
         let mut fields = v.to_str().ok_or("invalid partition flow")?.split(',');
         let mut next = || fields.next().ok_or("expected gain,limit,threshold");
         tuning.motion.partition_flow = Some(wmedia_h264_enc::tuning::PartitionFlow {
@@ -843,7 +831,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             return Err("expected gain,limit,threshold".into());
         }
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_PARTITION_PROBE") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_PARTITION_PROBE") {
         let mut fields = v.to_str().ok_or("invalid partition probe")?.split(',');
         let mut next = || fields.next().ok_or("expected threshold,floor,contrast");
         tuning.motion.partition_probe = Some(wmedia_h264_enc::tuning::PartitionProbe {
@@ -855,7 +843,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             return Err("expected threshold,floor,contrast".into());
         }
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_MOVING_SKIP") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_MOVING_SKIP") {
         if track != EncodingMode::ZeroLatency {
             return Err("moving skip requires ZeroLatency".into());
         }
@@ -871,15 +859,15 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             return Err("expected luma,peak,energy,chroma".into());
         }
     }
-    if let Ok(v) = env::var("WMEDIA_BENCH_QUIET") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_QUIET") {
         if track != EncodingMode::ZeroLatency {
             return Err("quiet search requires ZeroLatency".into());
         }
         let mut p = wmedia_h264_enc::tuning::QuietSearch::default();
-        p.min_exact = v.parse()?;
+        p.min_exact = v.to_str().ok_or("invalid quiet threshold")?.parse()?;
         tuning.motion.quiet = Some(p);
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_COARSE") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_COARSE") {
         if track != EncodingMode::ZeroLatency {
             return Err("coarse search requires ZeroLatency".into());
         }
@@ -892,7 +880,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         p.skip_growth = growth.parse()?;
         tuning.motion.coarse = Some(p);
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_INTER_PRICES") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_INTER_PRICES") {
         let text = v.to_str().ok_or("invalid inter prices")?;
         let mut fields = text.split(',');
         let mut next = || fields.next().ok_or("expected discount,cap,price");
@@ -903,7 +891,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             return Err("expected discount,cap,price".into());
         }
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_SEARCH") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_SEARCH") {
         let text = v.to_str().ok_or("invalid search parameters")?;
         let mut values = text.split(',');
         tuning.motion.diamond_iterations = values.next().ok_or("missing iterations")?.parse()?;
@@ -916,7 +904,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             return Err("expected iterations,divisor,threshold".into());
         }
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_B_PAN") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_B_PAN") {
         if !mb_tree || b_frames == 0 {
             return Err("B displacement limits require temporal AQ and B pictures".into());
         }
@@ -932,33 +920,28 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             },
         });
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_B_DEPENDENCY") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_B_DEPENDENCY") {
         if !mb_tree || b_frames == 0 {
             return Err("scheduled B dependencies require temporal AQ and B pictures".into());
         }
         tuning.b_dependency_strength = v.to_str().ok_or("invalid strength")?.parse()?;
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_ZERO_PENALTY") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_ZERO_PENALTY") {
         tuning.motion.zero_penalty = v.to_str().ok_or("invalid zero penalty")?.parse()?;
     }
-    if let Some(v) = env::var_os("WMEDIA_BENCH_B_QP") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_B_QP") {
         if b_frames == 0 {
             return Err("B QP override requires B pictures".into());
         }
-        let values = v
+        let (base, outer) = v
             .to_str()
-            .ok_or("invalid B offsets")?
-            .split(',')
-            .map(str::parse::<i8>)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let [odd, even, outer] = values.as_slice() else {
-            return Err("expected odd,even,outer".into());
-        };
-        tuning.qp.b_after_odd = *odd;
-        tuning.qp.b_after_even = *even;
-        tuning.qp.outer_b_delta = *outer;
+            .and_then(|s| s.split_once(','))
+            .filter(|(_, outer)| !outer.contains(','))
+            .ok_or("expected WMEDIA_BENCH_B_QP=base,outer")?;
+        tuning.qp.disposable_b = base.parse()?;
+        tuning.qp.outer_b_delta = outer.parse()?;
     }
-    let pyramid = if let Some(v) = env::var_os("WMEDIA_BENCH_B_PYRAMID") {
+    let pyramid = if let Some(v) = options.remove("WMEDIA_BENCH_B_PYRAMID") {
         if b_frames != 3 {
             return Err("reference B requires -b3".into());
         }
@@ -967,7 +950,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     } else {
         false
     };
-    if let Some(v) = env::var_os("WMEDIA_BENCH_B_ANCHORS") {
+    if let Some(v) = options.remove("WMEDIA_BENCH_B_ANCHORS") {
         if !mb_tree || b_frames != 3 || track != EncodingMode::Recording || !rdo {
             return Err("anchor prices require Recording with aq-tree-b3-rdo".into());
         }
@@ -979,22 +962,26 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         tuning.groups.anchor_tenths = values.try_into().map_err(|_| "expected four group costs")?;
     }
-    let parallel_b = match env::var_os("WMEDIA_BENCH_PARALLEL_B") {
+    let parallel_b = match options.remove("WMEDIA_BENCH_PARALLEL_B") {
         None => false,
         Some(v) if v == "1" && b_frames >= 1 => true,
         _ => return Err("expected WMEDIA_BENCH_PARALLEL_B=1 with B pictures".into()),
     };
-    let parallel_lookahead = match env::var_os("WMEDIA_BENCH_OVERLAP") {
+    let parallel_lookahead = match options.remove("WMEDIA_BENCH_OVERLAP") {
         None => false,
         Some(v) if v == "1" && mb_tree => true,
         _ => return Err("expected WMEDIA_BENCH_OVERLAP=1 with temporal AQ".into()),
     };
-    let live_budget = env::var_os("WMEDIA_BENCH_LIVE_BUDGET_US")
+    let live_budget = options
+        .remove("WMEDIA_BENCH_LIVE_BUDGET_US")
         .map(|v| -> Result<_> {
             let micros = v.to_str().ok_or("invalid search budget")?.parse()?;
             Ok(std::time::Duration::from_micros(micros))
         })
         .transpose()?;
+    if let Some(key) = options.keys().next() {
+        return Err(format!("unknown benchmark option {key}").into());
+    }
     if parallel_b
         || parallel_lookahead
         || pyramid
