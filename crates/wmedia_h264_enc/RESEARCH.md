@@ -69,6 +69,17 @@ Use the same ridge regression for B and C. Standardize on training data and mini
 
 Only after a pass, encode the selected four blocks together under normal rate control and check interactions and full curves. Otherwise keep the simpler model for R2 and record the lack of additional evidence for this feature. All three product targets remain unchanged.
 
+## GTE-2 reconstruction error in Live
+
+Reuse all 512 GTE-1 probes and their individual savings, including unchanged outcomes. Freeze the four folds, ridge penalty, tie rule and four picks per window. Require identical inputs, control streams, reconstructions, schedules and samples. Keep validation and test sealed.
+
+- D adds the control anchor block's visible luma SSE to B. This control isolates the value of knowing local error alone.
+- T adds two signed sums to D. Follow the same admitted preview paths as R1. Where a future block projects onto its assigned anchor, predict each overlapping 4×4 luma tile twice with fixed motion, first from original and then from reconstructed anchor pixels. Use the anchor slice QP for both residuals. Sum differences (reconstructed reference minus original reference) in post-quantization SSE and CAVLC residual bits at fixed `nC = 0`.
+
+This [TPL-inspired](https://arxiv.org/abs/2108.11586) proxy needs a preliminary anchor encode. Exclude future reconstructions, subsequent coding decisions and trial outcomes from its inputs. Report analysis time and memory separately from the offline harness.
+
+**Advance T only if** it scores positively and strictly beats A, count, B and D on at least three works and on the equal-work mean. Report selected gains, ties and losses, rank correlations and missed opportunities. A pass warrants a joint encode with normal rate control. A failure keeps the simple comparisons for R3. Product targets stay unchanged.
+
 ## Decision model and implementation boundaries
 
 Compare a candidate `a` with a control `b` from the same state. Each delta below is candidate minus control. A negative total favors the candidate. R1 reports `−ΔJ` as net window savings.
