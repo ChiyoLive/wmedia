@@ -39,6 +39,39 @@ The Geometric Tensor Encoder (GTE) starts with shared information in a video and
 
 Start with GTE-0 to measure the opportunity within a finite candidate set. R1–R2 check propagation estimates, R3–R4 test candidate generation using shared information and R5–R6 evaluate pruning and joint optimization. **Toggle geometric features with the solver and budget held fixed.** Compare with simple features and include analysis time. The minimum over a restricted set cannot establish a bitrate lower bound for H.264 as a whole. If R7 explores GPU execution, report data movement and synchronization separately and keep a CPU control.
 
+## Second phase of GTE research
+
+**New question.** Which information can we describe once and reuse across regions? At a given distortion tolerance, how cheaply can H.264 reconstruct them? The R series below remains a historical control. G1 is distinct from the earlier GTE-1.
+
+| Stage | Objective and deliverable |
+|---|---|
+| G1 | Discover sharing across source pictures and isolate any additional contribution of geometry |
+| G2 | Jointly choose reference topology, motion, partitions and quantization under H.264 constraints. Compare enumeration, beam search and approximations |
+| G3 | Design reference reconstructions and measure current loss against downstream savings |
+| G4 | Choose quantized coefficients across pictures and compare with local residual RDO |
+| G5 | Approximate, prune, reuse and accelerate. Measure the gap to small-window optima and resource curves |
+| G6 | Return to Live and Recording and compare with x264 under the original product protocol |
+
+Separate spatiotemporal analysis, shared representation, geometric cost, joint optimization and the H.264 backend. Try the decomposition `X_t ≈ Σ_k M_kt ⊙ W_kt(S_k) + E_t`. S is shared content, W a geometric transform, M visibility or mixing weight and E the remaining information. A hyperedge links several observations of one source. Allow gaps and alternative sources. Test original, motion-aligned, feature and coding-cost coordinates separately. Approximate sharing is a hypothesis. Ordinary low-rank fits and quantization error cannot establish that arithmetic tensor geometry applies to video.
+
+Minimize total window distortion plus λ times actual bits, with optional prices for compute and latency. Set those two prices to zero offline within stated window and candidate limits. Keep legality, reference dependencies and applicable VBV constraints hard. Return actual bits and exact reconstruction from trial encodes. Measure idealized models outside the target syntax separately. Keep the product path native Rust and standard decoders independent of the representation.
+
+### G1 experiments and independent criteria
+
+| Experiment | Controls and targets |
+|---|---|
+| G1.0 | Deterministic Rust scenes with per-pixel provenance, motion, visibility and mixing. Construct (XA, XB, XC) and (XY, XZ, YZ) from independent uniform bits. Each frame has entropy 2 bits and each pair shares 1 bit of mutual information. Distinguish joint entropies 4 and 3 bits from observations alone and recover common versus pairwise sharing |
+| G1.1 | Use only luma for multiscale bidirectional matching, tracking, occlusion and reappearance. Compare pairwise SAD and a local rank-one model. Hide generator labels, encoder MVs, QPs, partitions and references. Require F1 ≥ 0.90 on each identifiable scene |
+| G1.2 | Compare A pairwise SAD/SATD, B trajectories, C adding visibility, D sharing hypergraph, E adding geometric cost and F adding multiple approximation scales. Fix candidates, solver and budget. Reduce mean regret at least 10% against the strongest non-geometric control. Regret is chosen RD cost minus the candidate minimum. Claim no improvement over zero regret |
+| G1.3 | Trial encode to separate absent, missed and uneconomical sharing. Vary reference positions, quality, hierarchy, partitions, motion and residuals. Independently decode every stream and match reconstructions exactly |
+| G1.4 | Compare the original encoder, conventional search and small enumerable subsets at square sizes 64/128/256, lengths 4/8/16 and QP 22/28/34/40. Find better plans and quantify the remaining gap. At measured rates require equal-work development mean SSIM BD-rate ≤ −3% without material PSNR or VMAF regression. Freeze regression tolerances and candidate budgets before encoding |
+
+### First G1.0 and G1.1 protocol
+
+- Fix 96×96, 8 and 16 frames and seeds 1/2/3. Primary scenes are static, translation, a fixed HUD over a pan, occlusion then return, and a brightness ramp. Report rotation with scale, repeated texture, particle noise and a two-layer mixture separately to stress resampling, ambiguity, negatives and multiple sources. Enumerate the bit experiment in four luma levels and measure the joint distribution directly.
+- Probe centers every four pixels in frame zero against all later frames. Truth is a visible site with the same source and texture coordinates. Cropping and occlusion remove sites. Count per source, allowing each prediction to match at most one. A wrong location incurs both a false positive and a miss. Pool counts per scene and report `2TP/(2TP+FP+FN)` or undefined for zero denominator. Also report recall after a gap, whole-track recovery and false positives. Judge the visibility-aware tracks with reconnection across gaps, without per-scene selection.
+- Use the original development works ohka-art, shaka-driving, exvs and ananta. Freeze the method before checking ileheart-milk-crown, ikiru, shaka-apex and mini-metro. Use only the central 96×96 luma crop of the middle 16 frames of each locked dev input. Without labels report only coverage and cost. Record input hashes, commands, elapsed time, CPU, peak memory and failures. Seal validation and test. G1 has no real-time gate. Evaluate synthetic recovery, geometry and compression independently.
+
 ## Start with an observable effect
 
 Consider display order `P0 B1 B2 B3 P4`. When encoding P4, the encoder has already reconstructed P0. The three B pictures can use either anchor. P0 alone may preserve a static HUD, while only P4 shows texture revealed by a pan. Even if all three B pictures reference both regions, extra bits may have very different returns. Hold P0 fixed, change the reconstruction quality of P4 and measure changes in rate and distortion for the three B pictures and later dependents.
