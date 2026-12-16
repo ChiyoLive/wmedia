@@ -114,6 +114,14 @@ Use release builds without counters for timing. Rotate four orders to balance po
 
 **Result.** Each trial checked 21,591,136 batches and matched the control stream and reconstruction on all four works. H skipped the remaining eight rows in 23.80% of batches. Equal-work wall throughput changed by −1.60% for P, −0.36% for H and −0.59% for F. Mean CPU cost increased in all three trials. [None qualified for a repeat](../wmedia_bench/results/gte/pruning/README.md). Keep the existing NEON kernel.
 
+## GTE-6 joint decisions across pictures
+
+Freeze Live at `d207efe` on the four GTE development works. Compare all eight subsets of three changes to `aq-tree-b-rdo-angles`. Q narrows the disposable B offset from +9 to +6. S uses the existing full structural weight 16/16. D rechecks the past, future and blend of the same two motion winners using reconstructed YUV and CABAC cost from the same committed state. Keep the original winner on ties. Keep MB-tree, GOP rules, motion search, four workers and slices fixed. Do not force B pictures in Live.
+
+Use 1080p at 2/4/8/16 Mbps, one-second VBV, native cadence, FFmpeg reconstruction checks and per-work BD-rate against the unmodified encoder. Report missing curves, unchanged streams and interactions. At 8 Mbps separately measure paired throughput, CPU, RSS and p95/p99 latency. Consider a follow-up only with valid curves on all works, lower SSIM and VMAF BD-rate on at least three, lower equal-work means for both, mean PSNR BD-rate regression ≤1%, mean paired speed ≥95% and valid VBV. No default changes on development evidence alone.
+
+Separately replay the 32 R3 windows. Check D at the original 512 B positions against unrestricted and single-list results, with no hindsight in D. For a two-picture bound, compare a P at the anchor QP or one step finer followed by a disposable B at the anchor QP. Choose P by its own cost or by P plus B, holding the price at the anchor QP and counting each picture once. Repeat with D and S independently and together. Report changes of winner, gains and losses, including high-QP cases. This offline bound uses decoded outcomes and cannot select the online policy. Keep validation and test sealed.
+
 ## Decision model and implementation boundaries
 
 Compare a candidate `a` with a control `b` from the same state. Each delta below is candidate minus control. A negative total favors the candidate. R1 reports `−ΔJ` as net window savings.
