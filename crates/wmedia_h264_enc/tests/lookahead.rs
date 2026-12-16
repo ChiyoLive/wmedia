@@ -749,9 +749,15 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     t.structural_rdo = 17;
     assert!(e.set_tuning(t).is_err());
     t.structural_rdo = 16;
-    t.groups.max_pan_percent = Some(101);
+    use wmedia_h264_enc::tuning::PanLimit;
+    t.groups.pan_limit = Some(PanLimit::PerStep { percent: 101 });
     assert!(e.set_tuning(t).is_err());
-    t.groups.max_pan_percent = Some(100);
+    t.groups.pan_limit = Some(PanLimit::AnchorPath {
+        percent: 101,
+        pixels: 24.try_into().unwrap(),
+    });
+    assert!(e.set_tuning(t).is_err());
+    t.groups.pan_limit = Some(PanLimit::PerStep { percent: 100 });
     t.motion.vector_price_cap = 0;
     assert!(e.set_tuning(t).is_err());
     t.motion.vector_price_cap = 8;

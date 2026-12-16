@@ -848,7 +848,17 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         if !mb_tree || b_frames == 0 {
             return Err("B displacement limits require temporal AQ and B pictures".into());
         }
-        tuning.groups.max_pan_percent = Some(v.to_str().ok_or("invalid pan limit")?.parse()?);
+        use wmedia_h264_enc::tuning::PanLimit;
+        let text = v.to_str().ok_or("invalid pan limit")?;
+        tuning.groups.pan_limit = Some(match text.split_once(',') {
+            Some((percent, pixels)) => PanLimit::AnchorPath {
+                percent: percent.parse()?,
+                pixels: pixels.parse()?,
+            },
+            None => PanLimit::PerStep {
+                percent: text.parse()?,
+            },
+        });
     }
     if let Some(v) = env::var_os("WMEDIA_BENCH_B_DEPENDENCY") {
         if !mb_tree || b_frames == 0 {

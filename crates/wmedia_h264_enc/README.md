@@ -48,7 +48,7 @@ A low-resolution motion search estimates how much future pictures depend on each
 
 With temporal AQ enabled, `tuning.motion.temporal_seed = true` lets High-profile P search trace a block through the queued source frames to its previous anchor. A scene boundary or an unreliable link cancels the trace. Difficult blocks test the resulting vector against the reconstructed reference before starting the diamond search. This option adds no lookahead or retained pixel buffers. It defaults to off.
 
-Set `tuning.groups.max_pan_percent` to limit the share of blocks with reliable motion greater than eight luma pixels along either axis. With temporal AQ and B pictures enabled, each step from the past anchor to a proposed future anchor must satisfy the limit. The planner shortens the group or uses an adjacent P picture. This optional test reuses the motion fields. The default is `None`.
+Set `tuning.groups.pan_limit` when temporal AQ and B pictures are enabled. `PanLimit::PerStep` limits the share of blocks moving more than eight luma pixels along either axis between adjacent inputs. `PanLimit::AnchorPath` traces motion back to the previous anchor and tests net displacement against a configurable pixel distance. Only paths with a reliable match at every step count toward the limit. The denominator includes all blocks. The planner shortens the group or uses an adjacent P picture. This optional test reuses the motion fields. The default is `None`.
 
 ## Motion-aware Live startup
 

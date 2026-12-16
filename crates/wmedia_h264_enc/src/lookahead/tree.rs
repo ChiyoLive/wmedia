@@ -192,6 +192,17 @@ impl<'a> MotionPath<'a> {
         }
     }
 
+    fn exceeds(&self, cols: usize, percent: u8, pixels: u8) -> bool {
+        let n = self.fields[0].len();
+        let allowed = (n as u64 * u64::from(percent) / 100) as usize;
+        let threshold = 4 * u32::from(pixels);
+        (0..n)
+            .filter_map(|i| self.displacement(i, cols))
+            .filter(|[x, y]| x.unsigned_abs().max(y.unsigned_abs()) > threshold)
+            .nth(allowed)
+            .is_some()
+    }
+
     pub(crate) fn displacement(&self, index: usize, cols: usize) -> Option<[i32; 2]> {
         let (mut dx, mut dy) = (0i32, 0i32);
         for field in &self.fields[..self.len] {
@@ -524,16 +535,26 @@ pub(super) fn group_limit(
 ) -> usize {
     // A long translation can be easy over one step yet leave too few
     // reliable vectors when the anchor has to cross a group of B pictures.
-    // Check both edges even for a single B. No extra source pass is needed.
-    let max_b = if let Some(percent) = tuning.max_pan_percent {
-        let steps = queue
+    // Step limits treat any large jump as evidence. Path limits allow
+    // cancellation and count only trajectories supported at every step.
+    use crate::tuning::PanLimit;
+    let max_b = match tuning.pan_limit {
+        Some(PanLimit::PerStep { percent }) => queue
             .iter()
             .take(max_b + 1)
             .take_while(|e| !e.analysis.pan_exceeds(percent))
-            .count();
-        steps.saturating_sub(1)
-    } else {
-        max_b
+            .count()
+            .saturating_sub(1),
+        Some(PanLimit::AnchorPath { percent, pixels }) => {
+            let cols = (queue[0].frame.view().size().width.get() as usize).div_ceil(16);
+            let last = max_b.min(queue.len() - 1).min(remaining as usize);
+            (1..=last)
+                .take_while(|&count| {
+                    !MotionPath::new(queue, count).exceeds(cols, percent, pixels.get())
+                })
+                .count()
+        }
+        None => max_b,
     };
     if max_b == 0 || queue[0].analysis.costs[0] == 0 {
         return max_b;
@@ -656,6 +677,34 @@ mod tests {
         assert!(field.pan_exceeds(49));
         assert!(!field.pan_exceeds(50));
         assert!(!Field::default().pan_exceeds(0));
+    }
+
+    #[test]
+    fn anchor_pan_limit_counts_supported_paths_and_allows_reversals() {
+        let mut newer = [Link::default(); 4];
+        let mut older = newer;
+        newer[0] = Link {
+            dx: 4,
+            dy: 0,
+            weight: 180,
+        };
+        newer[1] = newer[0];
+        older[1] = newer[0];
+        let path = MotionPath {
+            fields: [&newer, &older, &[], &[]],
+            len: 2,
+        };
+        // One of four blocks travels 32 luma pixels. The other has no
+        // match on its second step. Both comparisons are strict.
+        assert!(path.exceeds(4, 24, 24));
+        assert!(!path.exceeds(4, 25, 24));
+        assert!(!path.exceeds(4, 0, 32));
+        older[1].dx = -4;
+        let reverse = MotionPath {
+            fields: [&newer, &older, &[], &[]],
+            len: 2,
+        };
+        assert!(!reverse.exceeds(4, 0, 1));
     }
 
     #[test]

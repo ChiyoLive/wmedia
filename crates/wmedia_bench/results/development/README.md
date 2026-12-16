@@ -75,3 +75,18 @@ All 24 candidates in the [four-point sweep](reorder.csv) matched independent FFm
 | pac-man-256 | +28.102 → +28.561 | +69.837 → +71.751 | +24.610 → +25.919 |
 
 All three metrics improved on five inputs. Pac-Man 256 regressed on all three, even against the unmodified baseline. None of these six curves meets the quality gate. The combined settings remain experimental.
+
+## Net displacement between anchors
+
+Change only `WMEDIA_BENCH_B_PAN` from `6` to `6,24` in the preceding Recording experiment. Follow each block from a proposed future anchor back to the previous anchor, rounding the accumulated motion for the next lookup. Shorten the group when more than 6% of all blocks travel over 24 luma pixels on either axis. A trajectory with a missing or unreliable link contributes no evidence. Opposing displacements can cancel.
+
+All 16 candidate streams in the [paired sweep](anchor_path.csv) matched independent decoding. Each row below compares BD-rate percentages against the same x264 medium runs for the per-step and net displacement policies.
+
+| Input | PSNR % | SSIM % | VMAF % |
+|---|---:|---:|---:|
+| ananta | +37.934 → +37.704 | +65.685 → +65.291 | +30.266 → +30.293 |
+| exvs | +44.103 → +43.360 | +64.624 → +64.028 | +38.516 → +37.936 |
+| freedoom | +47.688 → +49.868 | +61.420 → +63.349 | +35.537 → +37.400 |
+| pac-man-256 | +28.561 → +22.684 | +71.751 → +60.086 | +25.919 → +20.404 |
+
+The four Pac-Man streams match a separate run with the pan limit disabled. Freedoom retains most of the gain over the original baseline but loses ground against the per-step limit. Neither policy passes these quality checks.
