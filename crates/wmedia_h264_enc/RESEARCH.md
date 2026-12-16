@@ -1,0 +1,67 @@
+# H.264 encoder research on shared information and rate-distortion decisions
+
+English | [简体中文](RESEARCH.zh.md) · [Design targets](../../DESIGN.md#41-measurable-target) · [Acceptance protocol](../wmedia_bench/results/tracks_protocol.md)
+
+**Research question.** If we spend extra bits on a reference block, how many dependent pictures can reach the same quality at a lower total cost? Can we estimate this marginal value within a bounded window and use it to choose references, partitions, motion candidates and quantization?
+
+**Progress.** R1 is pending. R1–R7 describe the research sequence within the existing P2 milestones. This document records hypotheses and methods. Update the index below after each experiment and keep raw data in the [benchmark results directory](../wmedia_bench/results/).
+
+## Start with an observable effect
+
+Consider display order `P0 B1 B2 B3 P4`. When encoding P4, the encoder has already reconstructed P0. The three B pictures can use either anchor. P0 alone may preserve a static HUD, while only P4 shows texture revealed by a pan. Even if all three B pictures reference both regions, extra bits may have very different returns. Hold P0 fixed, change the reconstruction quality of P4 and measure changes in rate and distortion for the three B pictures and later dependents.
+
+[Euclidean geometry in the asymptotic spectrum of tensors](https://github.com/openai/math/blob/main/preprints/Euclidean-geometry-in-the-asymptotic-spectrum-of-tensors-November-24-2026/paper.pdf) assigns a geometric cost to a shared index. In the plane this is half the perimeter of the sites' convex hull times the base-two logarithm of the number of possible index values. [Arithmetic tensor geometry](https://github.com/openai/math/blob/main/preprints/Arithmetic-tensor-geometry-December-11-2026/paper.pdf) studies lower bounds under specific approximation errors. These [research manuscripts](https://github.com/openai/math) motivate asking when references can substitute for one another. They supply neither a mapping from video blocks to sites nor an equivalence between geometric cost and H.264 bit count. Compare any geometric feature against simpler predictors.
+
+The current [MB-tree](src/lookahead/tree.rs) estimates prediction savings on luma downsampled by four along each axis and propagates them backwards in display order. Optional two-reference analysis assigns weights by match strength and temporal distance. In [earlier trials](../wmedia_bench/results/policy_review.md) this reduced the Recording VMAF bitrate gap on camera720 while slightly widening the SSIM gap. A separate [early skip experiment](../wmedia_bench/results/motion/README.md#early-residual-screening-diagnostic) lost 1.383 dB PSNR at 4 Mbps on camera1080. These results motivate R1 and R5 respectively.
+
+## Research sequence
+
+| Stage | Experiment and control | Evidence to proceed |
+|---|---|---|
+| R1 Measure dependency | Compare marginal benefit from paired encodes with reference counts and current MB-tree scores | Unchanged replays reproduce the control. Identify ranking errors and their cost |
+| R2 Reconstruction baseline | Following the [TPL paper](https://arxiv.org/abs/2108.11586), predict from original and reconstructed reference blocks to estimate extra rate and distortion due to quantization | Improve ranking over the simple R1 controls on matched samples. Report CPU and memory overhead |
+| R3 Shared information across references | Compare past only, future only and both available. Measure the incremental gain of another reference, then test local covariance or low-rank features after motion alignment | Distinguish redundant texture, newly visible detail and occlusion better than R2 and simple bidirectional costs. Improve actual encoding curves |
+| R4 Structured motion prediction | Model global motion, local motion and residuals. Compare existing temporal seeds, global translation and local low-rank candidates. Keep the original search in uncertain regions | Find more high-quality candidates under equal search budgets or reduce end-to-end time at equal quality |
+| R5 Search bounds | Build SAD lower bounds from partition sums and compare with exhaustive evaluation of the same candidates | Preserve winners, tie handling and identical bitstreams while saving time overall. Evaluate approximate pruning separately as a lossy change |
+| R6 Joint temporal decisions | Test temporal QP, structure-aware distortion and candidate rescoring across pictures separately and together against [layered RDO](../wmedia_bench/results/rdo_review.md) | Isolate each gain, check for double counting of reference value and inspect VBV, tail latency and per-clip curves |
+| R7 Parallelism and SIMD | Freeze winning decisions. Evaluate frame scheduling, reuse of analysis and vectorization of hot kernels in turn | Compare against serial and scalar paths for determinism, reconstruction, throughput and resource costs before formal acceptance |
+
+R4 and R5 can run independently. If R3 cannot consistently beat a simpler model, carry the cheaper model into R6. Investigate tensor decomposition for small integer transforms only if profiling identifies a bottleneck there.
+
+## First R1 experiment
+
+1. **Pin inputs and control.** Start with Live on `ohka-art`, `shaka-driving`, `exvs` and `ananta` from the [lock file](../wmedia_bench/datasets/wmedia-bench.lock.csv). These cover static avatars, pans with overlays, particles and cuts. Preserve frame rates and counts. Start at 8 Mbps for 1080p with four workers, four slices and `aq-tree-b-rdo-angles`. Record the current commit and all settings. Use the [development baseline](../wmedia_bench/results/development/README.md) at `7216b5f` for historical context only.
+2. **Verify replay.** Declare a sampling rule for reference macroblocks spanning dependency scores and motion strengths. Replay identical inputs from identical state with no intervention first. Require matching bitstream and reconstruction hashes. Fix the GOP, reference relationships and target QPs of other blocks. Allow subsequent prediction modes to change. Stop at cuts, IDRs, rate changes or the window boundary.
+3. **Change one block.** Lower the target QP of one eligible reference block by one step in the trial relative to the control. Log effective QP, whether reconstruction changed, reference links and retries. Follow coding dependencies, including B pictures displayed before the future anchor. Measure visible YUV squared error and actual Annex B bits separately for the entire current picture and its dependents. Keep and label unchanged, failed and budget-exhausted samples.
+4. **Compare rankings.** Fix the distortion units and per-picture bit prices in advance. Subtract trial cost from control cost on dependent pictures. Positive savings indicate useful protection. Subtract the extra cost of the current picture to obtain net window savings. For each clip report rank correlation with observed dependent savings, net savings for the highest ranked group and examples of misranking. Single-point replays diagnose decisions. Restore normal rate control and measure full curves for candidates.
+
+## Decision model and implementation boundaries
+
+Compare a candidate `a` with a control `b` from the same state. Each delta below is candidate minus control. A negative total favors the candidate. R1 reports `−ΔJ` as net window savings.
+
+```text
+ΔJ = ΔD_current + λ_current · ΔR_current
+     + Σ i∈dependents w_i · (ΔD_i + λ_i · ΔR_i)
+```
+
+Set all `w_i = 1` in R1 and count each affected picture once. Test decay, edge and texture weights separately in R6. Use actual replays for offline checks and estimate costs only for competitive candidates online. In R5, disjoint partitions give the SAD bound `Σ |Σ residual| ≤ Σ |residual|`. Prune only when the bound strictly exceeds the incumbent cost. This SAD bound does not directly bound SATD or reconstruction error.
+
+Keep analysis with the display-order input. Let GOP planning, rate control and motion search share read-only previews, motion fields, reference dependencies and structural features. Only committed reconstructions update reference state. Rejected candidates and VBV retries must never accumulate credit twice. Start inside `wmedia_h264_enc` without exposing these features to `wmedia_core`, decoders or applications. Preserve H.264 compatibility and follow the [clean-room policy](../../DESIGN.md#2-license-and-intellectual-property-constraints) for public literature and external controls.
+
+| Mode | Reference | Analysis budget |
+|---|---|---|
+| ZeroLatency | OpenH264 2.7.0 | Current and historical information only, immediate output, no reordering |
+| Live (priority) | x264 veryfast with VBV | 10 future pictures, test bounded approximations first |
+| Recording | x264 medium with CRF | 40 future pictures, compare more complete joint decisions |
+
+## Validation and experiment log
+
+Follow the [corpus rules](../wmedia_bench/datasets/README.md). Tune on dev and check fixed inputs for regressions. Compare a small frozen shortlist on validation. Evaluate test once per release after freezing the release candidate. Use one configuration per mode across clips without clip-specific parameters.
+
+Follow the [acceptance protocol](../wmedia_bench/results/tracks_protocol.md). Verify reconstruction with an independent decoder and check timestamps, forced IDR, rate steps and drain. Run quality and timing separately. At each resolution and for each clip, use measured rates and require BD-rate ≤ +10% separately for PSNR, SSIM and VMAF. Median throughput must reach both 60 fps and 95% of the reference at each of four points. Missing points, decode failures and invalid curves cannot pass. Report CPU, peak RSS, energy when available, peak queue depth and p95/p99 latency.
+
+Archive commands, commit, machine and build settings, input hashes, parameter changes, raw results and failures in the benchmark results directory. Link findings below, including discarded ideas and what evidence would warrant revisiting them.
+
+| Stage | Status | Evidence and next step |
+|---|---|---|
+| R1 | Pending | Verify unmodified replay before collecting paired samples |
