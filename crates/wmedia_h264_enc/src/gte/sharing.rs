@@ -340,7 +340,7 @@ pub(super) fn estimates(
     let mut table = File::create(out.join("estimate.csv")).unwrap();
     writeln!(
         table,
-        "pts,structural,p_qp,p_bits,p_sse,z_q8,t_q8,p_ns,z_ns,t_ns"
+        "pts,structural,p_qp,p_bits,p_sse,z_q8,t_q8,p_ns,z_ns,t_ns,edge_q8,texture_q8,weights_ns"
     )
     .unwrap();
     let mut pool = FramePool::new(size(), 3).unwrap();
@@ -369,9 +369,12 @@ pub(super) fn estimates(
                 assert_eq!(plane.stride, 1920);
                 let [z, t, z_ns, t_ns] =
                     super::tpl::dependent(plane.data, past, recon, r.qp, Picture::bit_price(r.qp));
+                let start = Instant::now();
+                let [edge, texture] = super::tpl::weighted(plane.data, past, recon);
+                let weights_ns = start.elapsed().as_nanos();
                 writeln!(
                     table,
-                    "{pts},{structural},{qp},{},{},{z},{t},{p_ns},{z_ns},{t_ns}",
+                    "{pts},{structural},{qp},{},{},{z},{t},{p_ns},{z_ns},{t_ns},{edge},{texture},{weights_ns}",
                     packet.len() * 8,
                     sse(&future, recon)
                 )

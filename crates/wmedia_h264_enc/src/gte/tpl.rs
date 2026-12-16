@@ -286,3 +286,73 @@ fn dependent_uses_rounded_blend_and_ignores_unsampled_pixels() {
     src[0] = 50;
     assert_eq!(dependent(&src, &past, &future, 30, 1)[0], 4 * 256);
 }
+
+// Relative eigenvalue gap of a 2x2 gradient structure tensor in Q8.
+// Uniform tiles have neither edge nor texture evidence.
+fn structure(src: Block) -> [u64; 2] {
+    let (mut xx, mut yy, mut xy) = (0i64, 0i64, 0i64);
+    for y in 0..3 {
+        for x in 0..3 {
+            let n = 4 * y + x;
+            let dx = i64::from(src[n + 1] - src[n]);
+            let dy = i64::from(src[n + 4] - src[n]);
+            xx += dx * dx;
+            yy += dy * dy;
+            xy += dx * dy;
+        }
+    }
+    if xx + yy == 0 {
+        return [256, 256];
+    }
+    let disc = (xx - yy).pow(2) + 4 * xy * xy;
+    let coherence = ((disc as u64) << 16).isqrt() / (xx + yy) as u64;
+    [256 + coherence, 512 - coherence]
+}
+
+pub(super) fn weighted(src: &[u8], past: &[u8], future: &[u8]) -> [u64; 2] {
+    let mut sums = [0u64; 2];
+    let mut weights = [0u64; 2];
+    for y in (0..HEIGHT / 4).step_by(2) {
+        for x in (0..WIDTH / 4).step_by(2) {
+            let b = tile(src, x, y);
+            let a = tile(past, x, y);
+            let p = tile(future, x, y);
+            let blend = std::array::from_fn(|i| (a[i] + p[i] + 1) / 2);
+            let best = [a, p, blend]
+                .map(|pred| error(b, pred))
+                .into_iter()
+                .min()
+                .unwrap();
+            for (i, w) in structure(b).into_iter().enumerate() {
+                sums[i] += w * best as u64;
+                weights[i] += w;
+            }
+        }
+    }
+    std::array::from_fn(|i| {
+        let scale = (WIDTH / 8 * (HEIGHT / 8) * 4 * 256) as u128;
+        let den = u128::from(weights[i]);
+        ((u128::from(sums[i]) * scale + den / 2) / den) as u64
+    })
+}
+
+#[test]
+fn edge_texture_and_flat_tile_weights() {
+    assert_eq!(structure([20; 16]), [256, 256]);
+    for v in [
+        std::array::from_fn(|i| (i % 4) as i32 * 85),
+        std::array::from_fn(|i| (i / 4) as i32 * 85),
+    ] {
+        assert_eq!(structure(v), [512, 256]);
+    }
+    let mut texture = [0; 16];
+    texture[3] = 255;
+    texture[12] = 255;
+    assert_eq!(structure(texture), [256, 512]);
+    let a = vec![0; WIDTH * HEIGHT];
+    let b = vec![1; WIDTH * HEIGHT];
+    assert_eq!(
+        weighted(&b, &a, &a),
+        [WIDTH as u64 * HEIGHT as u64 * 256; 2]
+    );
+}
