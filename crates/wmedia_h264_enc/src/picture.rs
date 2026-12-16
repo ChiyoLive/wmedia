@@ -1147,6 +1147,8 @@ impl Picture {
                 let start = (my + j) * self.y.stride + mx;
                 self.y.pixels[start..start + 16].copy_from_slice(row);
             }
+            let residual_price =
+                price.map(|v| (v * u32::from(self.search_policy.inter4_price) + 8) / 16);
             while mask != 0 {
                 let i = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
@@ -1154,7 +1156,7 @@ impl Picture {
                 let pred = tile_block(&trial.pred, dx, dy);
                 let levels = luma[i];
                 let recon = self.luma.reconstruct(&levels, None);
-                if let Some(cost) = price {
+                if let Some(cost) = residual_price {
                     let src = tile_block(&trial.src, dx, dy);
                     let residual = std::array::from_fn(|j| src[j] - pred[j]);
                     if decision::discard(residual, recon, &levels, cost) {

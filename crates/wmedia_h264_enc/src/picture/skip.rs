@@ -40,7 +40,12 @@ impl Picture {
         {
             return None;
         }
-        let budget = decision::lambda(qp).pow(2)
+        let probe_qp = if !self.high && qp < 46 {
+            qp.saturating_sub(self.search_policy.simple_skip_discount)
+        } else {
+            qp
+        };
+        let budget = decision::lambda(probe_qp).pow(2)
             / if self.quiet && mv == Mv::default() {
                 2
             } else {
@@ -176,6 +181,26 @@ impl Component {
         }
         true
     }
+}
+
+#[test]
+fn discount_tightens_skip_except_for_coarse_retries() {
+    let size = wmedia_core::Video {
+        width: 16.try_into().unwrap(),
+        height: 16.try_into().unwrap(),
+    };
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let mut current = Picture::new(size, dsp);
+    let reference = Picture::new(size, dsp);
+    let planes = [Plane {
+        data: &[3; 256],
+        stride: 16,
+    }; 3];
+    assert!(current.early_skip(&reference, planes, 0, 32, 0).is_some());
+    current.search_policy.simple_skip_discount = 12;
+    assert!(current.early_skip(&reference, planes, 0, 32, 0).is_none());
+    current.search_policy.simple_skip_discount = 51;
+    assert!(current.early_skip(&reference, planes, 0, 46, 0).is_some());
 }
 
 #[test]

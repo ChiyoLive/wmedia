@@ -169,6 +169,15 @@ pub struct MotionTuning {
     /// Permit Intra16x16 in independent CAVLC slices with mode decision.
     /// Maximum adjacent luma change in units of the SATD bit price.
     pub cavlc_intra16: Option<u8>,
+    /// Tighten the early P_Skip test in independent Baseline and Main
+    /// slices. The last-resort coarse-QP path keeps its full skip budget.
+    pub simple_skip_discount: u8,
+    /// Upper bound for the SAD cost per vector bit in priced searches.
+    /// The coarse Baseline and Main fallback still uses the full price.
+    pub vector_price_cap: u8,
+    /// Scale the SATD bit price before squaring it for the 4x4 inter
+    /// residual test, in sixteenths (0..=64).
+    pub inter4_price: u8,
     /// Extra cost of zero motion, or of nonzero motion for negative values.
     /// Applies to priced searches. Zero preserves predictor-relative costs.
     pub zero_penalty: i8,
@@ -208,6 +217,9 @@ impl Default for MotionTuning {
             scroll: None,
             temporal_seed: false,
             cavlc_intra16: None,
+            simple_skip_discount: 0,
+            vector_price_cap: 12,
+            inter4_price: 16,
             zero_penalty: 0,
             p_vector_rate: 16,
             diamond_iterations: 4,
@@ -429,6 +441,9 @@ impl H264Encoder {
                 .repeat_feedback
                 .is_some_and(|r| r.repeat_qp > 51 || r.recovery_frames == 0)
             || tuning.structural_rdo > 16
+            || tuning.motion.simple_skip_discount > 51
+            || tuning.motion.vector_price_cap == 0
+            || tuning.motion.inter4_price > 64
             || tuning.motion.p_vector_rate > 16
             || tuning.motion.skip_qp_discount > 51
             || tuning.dependency_thresholds[0] == 0

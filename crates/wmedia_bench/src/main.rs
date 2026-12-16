@@ -743,6 +743,17 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.inter8_rate = v.to_str().ok_or("invalid coefficient price")?.parse()?;
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_INTER_PRICES") {
+        let text = v.to_str().ok_or("invalid inter prices")?;
+        let mut fields = text.split(',');
+        let mut next = || fields.next().ok_or("expected discount,cap,price");
+        tuning.motion.simple_skip_discount = next()?.parse()?;
+        tuning.motion.vector_price_cap = next()?.parse()?;
+        tuning.motion.inter4_price = next()?.parse()?;
+        if fields.next().is_some() {
+            return Err("expected discount,cap,price".into());
+        }
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_SEARCH") {
         let text = v.to_str().ok_or("invalid search parameters")?;
         let mut values = text.split(',');

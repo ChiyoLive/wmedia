@@ -697,6 +697,15 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     t.groups.max_pan_percent = Some(101);
     assert!(e.set_tuning(t).is_err());
     t.groups.max_pan_percent = Some(100);
+    t.motion.vector_price_cap = 0;
+    assert!(e.set_tuning(t).is_err());
+    t.motion.vector_price_cap = 8;
+    t.motion.inter4_price = 65;
+    assert!(e.set_tuning(t).is_err());
+    t.motion.inter4_price = 64;
+    t.motion.simple_skip_discount = 52;
+    assert!(e.set_tuning(t).is_err());
+    t.motion.simple_skip_discount = 8;
     t.groups.b_cost_divisor = 0;
     assert!(e.set_tuning(t).is_err());
     t.groups.b_cost_divisor = 2;

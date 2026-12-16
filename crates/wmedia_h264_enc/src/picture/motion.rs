@@ -449,7 +449,11 @@ impl Picture {
         let price = if self.priced_search() {
             // Very coarse quantizers should not suppress the search for a
             // good predictor. Leave headroom for a last-resort VBV retry.
-            let cap = if !self.high && qp >= 46 { u32::MAX } else { 12 };
+            let cap = if !self.high && qp >= 46 {
+                u32::MAX
+            } else {
+                u32::from(self.search_policy.vector_price_cap)
+            };
             super::decision::lambda(qp).clamp(1, cap)
         } else {
             0
