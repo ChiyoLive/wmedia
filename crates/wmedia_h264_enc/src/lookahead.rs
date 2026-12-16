@@ -329,9 +329,13 @@ impl Lookahead {
     // assume a fixed source rate or phase, or discard local changes in
     // a near-repeat. This is evidence for a mode decision only.
     fn repeat_cadence(&self, min_change: std::num::NonZeroU8) -> bool {
+        self.repeat_cadence_within(min_change, u32::MAX)
+    }
+
+    fn repeat_cadence_within(&self, min_change: std::num::NonZeroU8, remaining: u32) -> bool {
         let mut moved = false;
         let mut seen = false;
-        for change in self.changes(u32::MAX) {
+        for change in self.changes(remaining) {
             if moved && change == 0 {
                 if seen {
                     return true;
@@ -650,9 +654,29 @@ impl Lookahead {
                 encoder.rate.start_repeat_pair(feedback.recovery_frames);
             }
         }
+        // A low preview difference alone also occurs on slow pans. Require
+        // two more motion-to-still transitions before the next boundary.
+        // Code all three planes normally, but keep the sharper anchor.
+        let mut disposable = flash && !idr;
+        if recording
+            && encoder.reordered
+            && !idr
+            && !flash
+            && head.rate.is_none()
+            && let Some(policy) = policy.disposable_repeat
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|p| p.distance(&head.preview) == 0)
+            && self.repeat_cadence_within(policy.min_change, remaining)
+        {
+            disposable = true;
+            repeat = true;
+            offset = policy.qp_delta as i8;
+        }
         let kind = if idr {
             Slice::Idr(encoder.id)
-        } else if flash {
+        } else if disposable {
             Slice::Disposable(encoder.next_reference)
         } else {
             Slice::Predicted(encoder.next_reference)
@@ -667,22 +691,23 @@ impl Lookahead {
                 search,
                 startup_delta,
                 path: path.as_ref(),
-                temporal: if flash && !idr {
+                temporal: if disposable {
                     None
                 } else {
                     head.analysis.offsets()
                 },
                 // A still band can also occur inside a moving scene. Only
                 // loosen the skip budget for a quiet frame as a whole.
-                stationary: live
-                    && encoder.reordered
-                    && (!self.moving_gop || repeat)
-                    && !idr
-                    && !flash
-                    && self
-                        .previous
-                        .as_ref()
-                        .is_some_and(|p| p.distance(&head.preview) <= 1),
+                stationary: (recording && repeat)
+                    || live
+                        && encoder.reordered
+                        && (!self.moving_gop || repeat)
+                        && !idr
+                        && !flash
+                        && self
+                            .previous
+                            .as_ref()
+                            .is_some_and(|p| p.distance(&head.preview) <= 1),
             },
         ) {
             Ok(packet) => packet,
@@ -703,7 +728,7 @@ impl Lookahead {
         if idr {
             self.moving_gop = moving;
         }
-        if !flash || idr {
+        if !disposable {
             self.previous = Some(emitted.preview);
         }
         Ok(Output::Ready(packet))

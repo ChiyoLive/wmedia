@@ -610,6 +610,56 @@ fn small_motion_pairing_respects_mode_rate_control_and_rdo() {
 }
 
 #[test]
+fn repeated_pictures_keep_the_anchor_only_inside_a_confirmed_cadence() {
+    for (enabled, cut) in [(true, false), (false, false), (true, true)] {
+        let mut enc = H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            60,
+            RateControl::Crf(27),
+            wmedia_h264_enc::CodingTools {
+                entropy: wmedia_h264_enc::Entropy::Cabac,
+                mode_decision: true,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        enc.set_encoding_mode(EncodingMode::Recording).unwrap();
+        enc.set_rdo(true).unwrap();
+        enc.set_b_frames(true).unwrap();
+        let mut tuning = enc.tuning();
+        if enabled {
+            tuning.disposable_repeat = Some(Default::default());
+        }
+        enc.set_tuning(tuning).unwrap();
+        let mut pool = FramePool::new(size(), 6).unwrap();
+        for (i, y) in [40, 40, 52, 52, 64, 64].into_iter().enumerate() {
+            if i == 4 && cut {
+                enc.request_idr();
+            }
+            enc.send(input(&mut pool, i as i64, y)).unwrap();
+        }
+        enc.finish().unwrap();
+        for i in 0..6 {
+            let Output::Ready(packet) = enc.receive().unwrap() else {
+                panic!()
+            };
+            assert_eq!(packet.timing.pts, Some(i));
+            assert_eq!(packet.flags.random_access, i == 0 || (cut && i == 4));
+            let nals = wmedia_h264::nal::split_annex_b(&packet.data).unwrap();
+            let disposable = i == 1 && enabled && !cut;
+            assert_eq!(nals.last().unwrap()[0] & 0x60 == 0, disposable);
+            if i == 1 {
+                assert_eq!(enc.last_qp(), Some(if disposable { 34 } else { 25 }));
+            }
+        }
+        assert!(matches!(enc.receive(), Ok(Output::End)));
+    }
+}
+
+#[test]
 fn recording_prices_moving_anchors_and_restarts_on_forced_idr() {
     let mut encoder = H264Encoder::high(
         size(),
@@ -679,6 +729,11 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     t.repeat_feedback = Some(repeat);
     assert!(e.set_tuning(t).is_err());
     t.repeat_feedback = Some(Default::default());
+    let mut disposable = wmedia_h264_enc::tuning::DisposableRepeat::default();
+    disposable.qp_delta = 52;
+    t.disposable_repeat = Some(disposable);
+    assert!(e.set_tuning(t).is_err());
+    t.disposable_repeat = Some(Default::default());
     let mut skip = wmedia_h264_enc::tuning::VbvSkip::default();
     skip.credit_percent = 0;
     t.vbv_skip = Some(skip);

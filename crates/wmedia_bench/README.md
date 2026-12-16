@@ -21,6 +21,8 @@ For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records
 
 | Variable | Value |
 |---|---|
+| `WMEDIA_BENCH_DISPOSABLE_REPEAT` | Recording CRF with reordered RDO. Use non-reference P pictures for [intermittent repeats](results/development/README.md#non-reference-p-pictures-for-intermittent-motion). Try `4,9` for minimum motion and QP increase. Off when unset |
+| `WMEDIA_BENCH_MOTION_FLOOR` | Exclusive lower bound on mean preview change on both sides of a B picture in Recording and moving Live GOPs, default 1 |
 | `WMEDIA_BENCH_REPEAT_FEEDBACK` | `min_change,repeat_qp,recovery_frames` for Live ABR with RDO. Try `6,6,60`. Unset disables it |
 | `WMEDIA_BENCH_LIVE_STARTUP` | `min_change,max_qp_delta[,detail_percent]` for initial Live ABR allocation with RDO. Try `12,16,200`. Unset disables it |
 | `WMEDIA_BENCH_INTRA_PROBE` | `bits[,change_percent[,cadence_min_change]]` for the P-picture intra probe. Requires RDO. Use `12` for adaptive activation or `12,0` for unconditional probing. Live can use `12,250,6` to also detect recurring motion followed by near-repeats. Unset disables it |

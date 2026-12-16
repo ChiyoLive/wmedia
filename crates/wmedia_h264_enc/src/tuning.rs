@@ -421,6 +421,26 @@ impl Default for RepeatFeedback {
     }
 }
 
+/// Protect the last anchor when Recording encounters a nearly repeated
+/// picture in a sequence of motion-to-still transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DisposableRepeat {
+    /// Minimum mean preview change before a still step.
+    pub min_change: std::num::NonZeroU8,
+    /// Temporary QP increase on a non-reference P picture (0..=51).
+    pub qp_delta: u8,
+}
+
+impl Default for DisposableRepeat {
+    fn default() -> Self {
+        Self {
+            min_change: std::num::NonZeroU8::new(4).unwrap(),
+            qp_delta: 9,
+        }
+    }
+}
+
 /// Codec-local tuning. Start from the measured defaults and override individual values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -437,6 +457,8 @@ pub struct Tuning {
     pub b_dependency_strength: u8,
     /// Optional feedback over P pictures and their near-repeats in Live RDO.
     pub repeat_feedback: Option<RepeatFeedback>,
+    /// Use non-reference P pictures for near-repeats in reordered Recording CRF with RDO.
+    pub disposable_repeat: Option<DisposableRepeat>,
     /// Optional motion-aware initial QP for Live RDO with ABR.
     pub live_startup: Option<LiveStartup>,
     /// Optional protection for bursts at coarse QP. None preserves normal
@@ -468,6 +490,7 @@ impl Default for Tuning {
             structural_rdo: 0,
             live_startup: None,
             repeat_feedback: None,
+            disposable_repeat: None,
             vbv_skip: None,
             motion: Default::default(),
             qp: Default::default(),
@@ -531,6 +554,7 @@ impl H264Encoder {
             || tuning
                 .repeat_feedback
                 .is_some_and(|r| r.repeat_qp > 51 || r.recovery_frames == 0)
+            || tuning.disposable_repeat.is_some_and(|r| r.qp_delta > 51)
             || tuning.abr.is_some_and(|v| {
                 v.soft_qp > 51
                     || v.recovery_frames == 0

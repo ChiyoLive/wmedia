@@ -671,6 +671,25 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         tuning.b_prediction.partition_cost =
             Some(v.to_str().ok_or("invalid partition cost")?.parse()?);
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_DISPOSABLE_REPEAT") {
+        if track != EncodingMode::Recording || !rdo || b_frames == 0 {
+            return Err("disposable repeats require reordered Recording RDO".into());
+        }
+        let (change, delta) = v
+            .to_str()
+            .and_then(|s| s.split_once(','))
+            .ok_or("expected min_change,qp_delta")?;
+        let mut policy = wmedia_h264_enc::tuning::DisposableRepeat::default();
+        policy.min_change = change.parse()?;
+        policy.qp_delta = delta.parse()?;
+        tuning.disposable_repeat = Some(policy);
+    }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_MOTION_FLOOR") {
+        if !rdo || b_frames == 0 {
+            return Err("B motion floor requires reordered RDO".into());
+        }
+        tuning.groups.motion_floor = v.to_str().ok_or("invalid motion floor")?.parse()?;
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_REPEAT_FEEDBACK") {
         if track != EncodingMode::Live || !rdo {
             return Err("repeat feedback requires Live RDO".into());

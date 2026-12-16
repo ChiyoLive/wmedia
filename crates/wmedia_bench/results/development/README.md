@@ -39,3 +39,16 @@ Use the [native picture-cost driver](../native_inputs.md#picture-costs-at-native
 awk -F, 'NR==1 || ($1=="recording" && $3==27 && $2~/^(exvs|ananta|freedoom|pac-man-256|zero-ad|cdef-dance|ikiru|omuomu|shaka-driving)$/)' "$B/results/development/quality.csv" > q27.csv
 uv run python "$B/tools/picture_cost.py" q27.csv --split dev --details --encoder "$E" --b-frames --rdo --angles --mb-tree > pictures.csv
 ```
+
+## Non-reference P pictures for intermittent motion
+
+Set `WMEDIA_BENCH_DISPOSABLE_REPEAT=4,9` on the Recording baseline. A mean preview change below one luma unit can occur during a slow pan. Before changing the reference schedule, require two more transitions from motion to near-stillness within the current control interval. The encoder still codes the picture, raises its slice QP by nine and leaves the previous anchor available for later prediction. The normal local residual and chroma checks still apply. This experiment uses the existing queue and is disabled by default.
+
+All eight candidate streams in the [paired sweep](repeat.csv) matched independent decoding. The original x264 rows were reused.
+
+| Input | PSNR BD-rate % | SSIM BD-rate % | VMAF BD-rate % |
+|---|---:|---:|---:|
+| EXVS | +56.429 → +44.412 | +79.621 → +65.426 | +48.791 → +38.905 |
+| Pac-Man 256 | +28.102 → +22.369 | +69.837 → +59.767 | +24.610 → +19.702 |
+
+Both curves still miss all three limits. These quality measurements do not establish throughput.
