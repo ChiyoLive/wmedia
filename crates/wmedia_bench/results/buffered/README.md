@@ -49,3 +49,21 @@ For Recording, add only
 ```sh
 export WMEDIA_BENCH_DISPOSABLE_REPEAT=4,9
 ```
+
+## CPU work after the fixed comparison
+
+These [process measurements](work.csv) isolate three changes on Apple M1. Use `/usr/bin/time -l` on the four-worker benchmark without reconstruction or a reference encoder. For each input run old, new, new, old. The table shows the mean in billions for each pair. These comparisons do not replace the repeated speed ladder.
+
+| Change | Mode | 1080p input | Instructions before → after | Cycles before → after |
+|---|---|---|---:|---:|
+| Deblocking | zero | screen1080 | 4.951 → 4.697 | 1.277 → 1.258 |
+| Deblocking | zero | game1080 | 27.303 → 26.241 | 6.179 → 6.022 |
+| Deblocking | zero | camera1080 | 39.380 → 36.803 | 9.182 → 8.559 |
+| CABAC | recording | game1080 | 39.641 → 39.197 | 11.626 → 10.152 |
+| CABAC | live | camera1080 | 47.875 → 47.541 | 12.631 → 11.635 |
+| 8×8 transform | recording | game1080 | 39.130 → 37.351 | 9.145 → 8.628 |
+| 8×8 transform | live | camera1080 | 47.506 → 43.924 | 10.355 → 9.847 |
+
+ZeroLatency used the [moving skip policy](../motion/README.md#zerolatency-moving-skip) at 8 Mbps. The deblocking comparison used a prototype before a loop cleanup. The integrated filter at `63a9a84` reproduced all 24 ZeroLatency, 28 Live and 16 Recording hashes from the moving skip, [local motion](../development/live_run.csv) and [anchor path](../development/anchor_path.csv) runs.
+
+Live used 8 Mbps and Recording used CRF 27 with the settings above. The CABAC change at `25328b9` and transform at `6a346ab` each reproduced those 44 buffered development hashes and all 48 fixed candidate hashes. The CABAC writer counts unresolved shifts in the macroblock and slice budgets. An input near a size threshold can therefore choose a different PCM fallback or VBV retry. The final packet checks remain in force.
