@@ -1,6 +1,8 @@
 use super::{Component, Picture};
 use wmedia_core::Plane;
 use wmedia_dsp::h264::{Block, Plane8, Sampling};
+#[cfg(test)]
+pub(crate) mod seeds;
 
 /// Quarter-luma units throughout prediction, filtering and bitstream syntax.
 #[derive(Default, Copy, Clone, Debug, Eq, PartialEq)]

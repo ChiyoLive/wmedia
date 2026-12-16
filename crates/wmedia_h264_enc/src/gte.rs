@@ -5,6 +5,7 @@ pub(crate) use live::Probe;
 
 #[derive(Default)]
 pub(crate) struct Replay {
+    pub seeds: Option<crate::picture::seeds::Panel>,
     pub probe: Option<Probe>,
     pub targets: Vec<u8>,
     pub decision: Option<(wmedia_h264::Slice, u32, bool, u8)>,

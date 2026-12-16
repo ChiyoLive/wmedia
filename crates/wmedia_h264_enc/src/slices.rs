@@ -51,6 +51,8 @@ pub(super) struct Job<'a> {
     pub targets: &'a [u8],
     #[cfg(test)]
     pub probe: Option<(usize, &'a crate::gte::Probe)>,
+    #[cfg(test)]
+    pub seeds: Option<&'a crate::picture::seeds::Panel>,
     pub following_b: Option<&'a wmedia_core::Frame<Yuv420p>>,
     pub temporal: Option<&'a [i8]>,
     pub path: Option<&'a crate::lookahead::MotionPath<'a>>,

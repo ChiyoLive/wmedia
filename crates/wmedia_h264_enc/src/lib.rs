@@ -463,6 +463,8 @@ impl H264Encoder {
                 targets: &self.replay.targets,
                 #[cfg(test)]
                 probe: self.replay.probe.as_ref().map(|p| (0, p)),
+                #[cfg(test)]
+                seeds: self.replay.seeds.as_ref(),
                 following_b,
                 frame: &frame,
                 temporal,

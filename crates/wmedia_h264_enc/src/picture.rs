@@ -7,6 +7,8 @@ mod decision;
 mod filter;
 mod intra16;
 mod motion;
+#[cfg(test)]
+pub(crate) use motion::seeds;
 use rdo::Basis;
 mod rdo;
 mod skip;
@@ -626,6 +628,11 @@ impl Picture {
     }
 
     #[cfg(test)]
+    pub(super) fn skips(&self) -> impl Iterator<Item = bool> + '_ {
+        self.meta.iter().map(|m| m.skip)
+    }
+
+    #[cfg(test)]
     pub(super) fn effective_qps(&self) -> impl Iterator<Item = u8> + '_ {
         self.meta.iter().map(|m| m.qp)
     }
@@ -841,6 +848,10 @@ impl Picture {
             }
             let delta = qp as i8 - previous_qp as i8;
             let pred = reference.map(|r| {
+                #[cfg(test)]
+                if let Some(panel) = job.seeds {
+                    panel.observe(self, r, y, first, idx, qp);
+                }
                 let mut p = self.search(
                     r,
                     y,
