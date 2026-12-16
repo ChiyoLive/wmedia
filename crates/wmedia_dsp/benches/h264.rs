@@ -121,6 +121,18 @@ mod native {
                     })
                 });
             }
+            group.bench_function("variance16", |b| {
+                b.iter(|| black_box(table).luma_variance(black_box(source)).unwrap())
+            });
+            group.bench_function("gradient_offset", |b| {
+                b.iter(|| {
+                    black_box(table).gradient_offset(
+                        black_box(source),
+                        black_box(reference),
+                        black_box([8, 8]),
+                    )
+                })
+            });
             for (name, position, sampling, limit) in [
                 ("integer_sad", [32, 32], Sampling::Full, u32::MAX),
                 ("integer_reject", [32, 32], Sampling::Full, 500),
@@ -172,7 +184,35 @@ mod native {
                         .unwrap()
                 })
             });
+            let axial = table.axial_costs(source, reference, [8, 8]).is_some();
+            if axial {
+                group.bench_function("axial_batch", |b| {
+                    b.iter(|| {
+                        black_box(table)
+                            .axial_costs(black_box(source), black_box(reference), black_box([8, 8]))
+                            .unwrap()
+                    })
+                });
+            }
             if table.staggered_cross(source, reference, [8, 8]).is_some() {
+                if axial {
+                    // Previous projected search on x86: a nine-point batch
+                    // and four separate three-quarter-pixel interpolations.
+                    group.bench_function("axial_cross_plus_four", |b| {
+                        b.iter(|| {
+                            let dsp = black_box(table);
+                            let src = black_box(source);
+                            let plane = black_box(reference);
+                            let cross = dsp.staggered_cross(src, plane, black_box([8, 8])).unwrap();
+                            let outer =
+                                black_box([[29, 32], [35, 32], [32, 29], [32, 35]]).map(|pos| {
+                                    dsp.luma_sad(src, plane, pos, Sampling::Staggered, u32::MAX)
+                                        .unwrap()
+                                });
+                            (cross, outer)
+                        })
+                    });
+                }
                 group.bench_function("cross_batch", |b| {
                     b.iter(|| {
                         black_box(table)
@@ -222,6 +262,9 @@ mod native {
                 b.iter(|| {
                     black_box(table).intra_satd_16x16(black_box(&src), &src[0], &src[1], u32::MAX)
                 })
+            });
+            group.bench_function("mb_satd_dc", |b| {
+                b.iter(|| black_box(table).satd_dc_16x16(black_box(&src), black_box(&dst)))
             });
             group.bench_function("mb_satd", |b| {
                 b.iter(|| black_box(table).satd_16x16(black_box(&src), black_box(&dst)))

@@ -224,6 +224,88 @@ fn check_interior(data: &[u8], src: &[u8], height: usize, limit: u32) {
 }
 
 #[test]
+fn variance_uses_only_visible_pixels_and_rounds_once() {
+    for dsp in [DspFns::scalar(), DspFns::detect()] {
+        let mut samples = [255; 15 * 19 + 16];
+        assert_eq!(dsp.luma_variance(view(&samples, 19, 16, 16)), Some(0));
+        for row in samples.chunks_mut(19) {
+            row[..8].fill(0);
+        }
+        assert_eq!(dsp.luma_variance(view(&samples, 19, 16, 16)), Some(16256));
+        assert_eq!(dsp.luma_variance(view(&samples, 19, 8, 7)), Some(0));
+        assert_eq!(dsp.luma_variance(view(&samples, 19, 17, 1)), None);
+        assert_eq!(dsp.luma_variance(view(&samples, 1, 1, 17)), None);
+    }
+}
+
+#[test]
+fn gradient_offset_recovers_quarter_steps_and_rejects_missing_information() {
+    // Use linearly independent gradients divisible by eight to synthesize
+    // exact samples of the model, with only the required one-pixel margin.
+    let data: [u8; 18 * 18] = std::array::from_fn(|i| (80 + 8 * (i % 18 % 5 + i / 18 % 6)) as u8);
+    let reference = view(&data, 18, 18, 18);
+    for dsp in [DspFns::scalar(), DspFns::detect()] {
+        for dx in -4i32..=4 {
+            for dy in -4i32..=4 {
+                let src: [u8; 256] = std::array::from_fn(|i| {
+                    let k = 19 + i % 16 + 18 * (i / 16);
+                    let get = |index: usize| i32::from(data[index]);
+                    let gx = get(k + 1) - get(k - 1);
+                    let gy = get(k + 18) - get(k - 18);
+                    (get(k) + (dx * gx + dy * gy) / 8) as u8
+                });
+                let tile = view(&src, 16, 16, 16);
+                assert_eq!(
+                    dsp.gradient_offset(tile, reference, [1, 1]),
+                    Some([dx.clamp(-3, 3), dy.clamp(-3, 3)])
+                );
+            }
+        }
+        let src = view(&data, 18, 16, 16);
+        for pos in [[0, 1], [1, 0], [2, 1], [1, 2], [usize::MAX, 1]] {
+            assert_eq!(dsp.gradient_offset(src, reference, pos), None);
+        }
+        let ramp: [u8; 18 * 18] = std::array::from_fn(|i| (i % 18 + i / 18) as u8);
+        assert_eq!(
+            dsp.gradient_offset(src, view(&ramp, 18, 18, 18), [1, 1]),
+            None
+        );
+        assert_eq!(
+            dsp.gradient_offset(view(&data, 18, 16, 15), reference, [1, 1]),
+            None
+        );
+    }
+}
+
+#[test]
+fn satd_dc_combines_signed_quadrant_residuals_before_penalizing() {
+    let a = [[128; 16]; 16];
+    let mut b = a;
+    for (y, row) in b.iter_mut().enumerate() {
+        for (x, v) in row.iter_mut().enumerate() {
+            *v = match (y / 8, x / 8) {
+                (0, 0) => 0,
+                (0, 1) => 255,
+                (1, 0) if x < 4 => 64,
+                (1, 0) => 192,
+                _ => 128,
+            };
+        }
+    }
+    b[15][15] += 7;
+    for dsp in [DspFns::scalar(), DspFns::detect()] {
+        let satd = dsp.satd_16x16(&a, &b);
+        let cost = dsp.satd_dc_16x16(&a, &b);
+        assert_eq!(cost, [satd[0] + 2048, satd[1] + 2032, satd[2], satd[3] + 1]);
+        assert_eq!(cost, dsp.satd_dc_16x16(&b, &a));
+        assert_eq!(
+            dsp.satd_dc_16x16(&[[0; 16]; 16], &[[255; 16]; 16]),
+            [12240; 4]
+        );
+    }
+}
+
+#[test]
 fn extreme_filter_inputs() {
     let src: [u8; 256] = std::array::from_fn(|i| (i * 107) as u8);
     for value in [0, 255] {
@@ -254,16 +336,27 @@ proptest! {
         let src = std::array::from_fn(|j| std::array::from_fn(|i| pixels[j * 16 + i]));
         let scalar = DspFns::scalar();
         let detected = DspFns::detect();
+        let tile = view(&data[x..], STRIDE, 16, 16);
+        prop_assert_eq!(scalar.luma_variance(tile), detected.luma_variance(tile));
         let mut a = [[0; 16]; 16];
         let mut b = [[255; 16]; 16];
         scalar.luma_16x16(plane, [x, y], &mut a).unwrap();
         detected.luma_16x16(plane, [x, y], &mut b).unwrap();
         prop_assert_eq!(a, b);
         let source = view(&pixels,16,16,16);
+        let pos = [1 + x%6, 1 + y%6];
+        prop_assert_eq!(scalar.gradient_offset(source,plane,pos),detected.gradient_offset(source,plane,pos));
         if let Some(costs) = detected.staggered_cross(source,plane,[3,3]) {
             let positions = [[12,12],[10,12],[14,12],[12,10],[12,14],[11,12],[13,12],[12,11],[12,13]];
             for (pos,sad) in positions.into_iter().zip(costs) {
                 prop_assert_eq!(scalar.luma_sad(source,plane,pos,Sampling::Staggered,u32::MAX),Some(sad));
+            }
+        }
+        if let Some(costs) = detected.axial_costs(source,plane,[3,3]) {
+            let positions = [[12,12],[11,12],[10,12],[9,12],[13,12],[14,12],[15,12],
+                             [12,11],[12,10],[12,9],[12,13],[12,14],[12,15]];
+            for (pos,sad) in positions.into_iter().zip(costs) {
+                prop_assert_eq!(scalar.luma_sad(source,plane,pos,Sampling::Staggered,u32::MAX),Some(u32::from(sad)));
             }
         }
         let left = data[..16].first_chunk().unwrap();
@@ -273,6 +366,7 @@ proptest! {
             prop_assert_eq!(detected.intra_satd_16x16(&src, left, top, cap), full.min(cap));
         }
         prop_assert_eq!(scalar.satd_16x16(&src, &a), detected.satd_16x16(&src, &b));
+        prop_assert_eq!(scalar.satd_dc_16x16(&src, &a), detected.satd_dc_16x16(&src, &b));
         let q = wmedia_dsp::h264::Quant4::new(mul, shift).unwrap();
         let mut expected = [[i32::MIN; 16]; 16];
         let mut actual = expected;
@@ -609,5 +703,58 @@ fn high_transform_preserves_pass_order_and_signed_rounding() {
         assert_eq!(dsp.forward_8x8(residual), coeff);
         let scaled = coeff.map(|v| v * 7);
         assert_eq!(dsp.inverse_8x8(scaled), scalar.inverse_8x8(scaled));
+    }
+}
+
+#[test]
+fn axial_batch_replicates_borders_without_reading_stride_padding() {
+    let dsp = DspFns::detect();
+    let scalar = DspFns::scalar();
+    let pixels: Vec<u8> = (0..LEN).map(|i| (i * 173 + i * i / 7) as u8).collect();
+    let source = view(&pixels, 16, 16, 16);
+    let plane = view(&pixels, STRIDE, SIDE, SIDE);
+    assert!(dsp.padded_axial_costs(source, plane, [8, 0]).is_none());
+    assert!(
+        dsp.padded_axial_costs(view(&pixels, 16, 15, 16), plane, [0, 0])
+            .is_none()
+    );
+    // The scalar sampler sees the same taps in an explicitly
+    // extended frame, even for probes beyond the picture edge.
+    let mut padded = [[0; SIDE + 6]; SIDE + 6];
+    for (j, row) in padded.iter_mut().enumerate() {
+        for (i, value) in row.iter_mut().enumerate() {
+            *value = pixel(&pixels, i as i32 - 3, j as i32 - 3) as u8;
+        }
+    }
+    let extended = view(padded.as_flattened(), SIDE + 6, SIDE + 6, SIDE + 6);
+    for y in 0..=SIDE - 16 {
+        for x in 0..=SIDE - 16 {
+            let Some(scores) = dsp.padded_axial_costs(source, plane, [x, y]) else {
+                assert!(dsp.axial_costs(source, plane, [3, 3]).is_none());
+                return;
+            };
+            let (a, b) = (4 * (x + 3), 4 * (y + 3));
+            let positions = [
+                [a, b],
+                [a - 1, b],
+                [a - 2, b],
+                [a - 3, b],
+                [a + 1, b],
+                [a + 2, b],
+                [a + 3, b],
+                [a, b - 1],
+                [a, b - 2],
+                [a, b - 3],
+                [a, b + 1],
+                [a, b + 2],
+                [a, b + 3],
+            ];
+            for (pos, sad) in positions.into_iter().zip(scores) {
+                assert_eq!(
+                    scalar.luma_sad(source, extended, pos, Sampling::Staggered, u32::MAX),
+                    Some(u32::from(sad))
+                );
+            }
+        }
     }
 }

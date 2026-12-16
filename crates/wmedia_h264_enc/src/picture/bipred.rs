@@ -105,7 +105,13 @@ impl Scratch {
     #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
     pub(crate) fn prepare(&mut self, past: &Picture, plane: Plane<'_>, aq: bool) {
         if aq {
-            super::aq::spatial(&mut self.spatial, plane, past.y.width, past.y.height);
+            super::aq::spatial(
+                past.y.dsp,
+                &mut self.spatial,
+                plane,
+                past.y.width,
+                past.y.height,
+            );
         }
         self.hints.clear();
         for x in (0..past.y.width).step_by(super::motion::STRIP) {
@@ -125,6 +131,73 @@ impl Scratch {
 }
 
 impl Picture {
+    // Average the inferred lists before judging the prediction. Their
+    // individual errors can cancel. A failed test is overwritten by the
+    // regular macroblock path and does not commit CABAC or motion state.
+    fn probe_direct(
+        &mut self,
+        planes: [Plane<'_>; 3],
+        refs: [&Picture; 2],
+        [x, y]: [usize; 2],
+        motion: Motion,
+        limit: u32,
+    ) -> bool {
+        if x + 16 > self.y.width || y + 16 > self.y.height {
+            return false;
+        }
+        let mut pred = [[0; 16]; 16];
+        for l in 0..2 {
+            let Some(mv) = motion[l] else { continue };
+            let r = refs[l];
+            let rx = x as i32 * 4 + mv.0;
+            let ry = (y + r.y.origin) as i32 * 4 + mv.1;
+            if rx < 0 || ry < 0 || !r.valid_phase(ry) {
+                return false;
+            }
+            let mut tmp = [[0; 16]; 16];
+            let blend = l == 1 && motion[0].is_some();
+            if r.y
+                .dsp
+                .luma_16x16(
+                    r.y.coded(),
+                    [rx as usize, ry as usize],
+                    if blend { &mut tmp } else { &mut pred },
+                )
+                .is_none()
+            {
+                return false;
+            }
+            if blend {
+                for j in 0..16 {
+                    for i in 0..16 {
+                        pred[j][i] =
+                            (u16::from(pred[j][i]) + u16::from(tmp[j][i])).div_ceil(2) as u8;
+                    }
+                }
+            }
+        }
+        if !self.y.probe_rows(planes[0], x, y, &pred, limit) {
+            return false;
+        }
+        for i in 0..2 {
+            let pred = super::Component::predict_b_chroma(
+                &refs[0].uv[i],
+                &refs[1].uv[i],
+                x / 2,
+                y / 2,
+                motion,
+            );
+            if !self.uv[i].probe_rows(planes[i + 1], x / 2, y / 2, &pred, limit / 4) {
+                return false;
+            }
+        }
+        self.y.clear_counts(x, y, 16);
+        for plane in &mut self.uv {
+            plane.clear_counts(x / 2, y / 2, 8);
+        }
+        true
+    }
+
     pub(crate) fn encode_b(
         &mut self,
         w: &mut BitWriter,
@@ -219,6 +292,32 @@ impl Picture {
             let direct = (stable || predictor == [Mv::default(); 2]).then(|| {
                 [0, 1].map(|i| (active[i] || !active.contains(&true)).then_some(predictor[i]))
             });
+            let scale = u32::from(job.b_prediction.direct_skip);
+            if scale != 0
+                && job.branch != crate::Branch::Middle
+                && let Some(mv) = direct
+                && self.probe_direct(
+                    planes,
+                    [past, future],
+                    [x, y],
+                    mv,
+                    (price * price * scale).min(256 * 36),
+                )
+            {
+                cabac.writer(w).b_skip(neighbours, true);
+                self.meta[idx] = Meta {
+                    skip: true,
+                    qp: prior,
+                    ..Meta::default()
+                };
+                self.motion[idx] = mv[0].map(|v| [v; 4]);
+                row[col] = Block {
+                    mv: [mv; 4],
+                    ..Block::default()
+                };
+                changed = false;
+                continue;
+            }
             let rates = MotionCost {
                 predictor,
                 direct,
@@ -239,7 +338,7 @@ impl Picture {
             // anchor displacement to infer a corresponding list 1 candidate.
             if cost > u32::from(job.b_prediction.local_search) * 256 {
                 let mv = self
-                    .search(past, planes[0], [x, y], job.tools.subpixel, qp, None)
+                    .search(past, planes[0], [x, y], job.tools.subpixel.into(), qp, None)
                     .mv[0];
                 let other = colocated.map_or(predictor[1], |v| mv.minus(v[0]));
                 let saved = trial.pred;
@@ -318,6 +417,7 @@ impl Picture {
                             trial: &mut trial,
                             basis: super::rdo::Basis::Auto,
                             refine: false,
+                            inter4_rdo: crate::tuning::Inter4Rdo::Off,
                             qp,
                             p_slice: false,
                             neighbours,
@@ -645,6 +745,84 @@ mod tests {
     use super::*;
     use wmedia_core::Video;
     use wmedia_dsp::h264::DspFns;
+
+    #[test]
+    fn direct_skip_checks_both_chroma_planes_and_reference_bounds() {
+        let size = Video {
+            width: 16.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
+        };
+        let make = |value| {
+            let mut p = Picture::new(size, DspFns::scalar());
+            p.y.pixels.fill(value);
+            for plane in &mut p.uv {
+                plane.pixels.fill(value);
+            }
+            p
+        };
+        let (past, future) = (make(20), make(141));
+        let mut src = make(81);
+        let mut dst = make(0);
+        let refs = [&past, &future];
+        let both = [Some(Mv::default()); 2];
+        assert!(dst.probe_direct(src.planes(), refs, [0, 0], both, 0));
+        for plane in dst.planes() {
+            assert!(plane.data.iter().all(|&v| v == 81));
+        }
+        for i in 0..2 {
+            src.uv[i].pixels[0] = 83;
+            assert!(!dst.probe_direct(src.planes(), refs, [0, 0], both, 15));
+            assert!(dst.probe_direct(src.planes(), refs, [0, 0], both, 16));
+            src.uv[i].pixels[0] = 81;
+            let mut single = [None; 2];
+            single[i] = Some(Mv::default());
+            assert!(dst.probe_direct(refs[i].planes(), refs, [0, 0], single, 0));
+            for mv in [Mv(-1, 0), Mv(0, 4)] {
+                single[i] = Some(mv);
+                assert!(!dst.probe_direct(refs[i].planes(), refs, [0, 0], single, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn whole_chroma_matches_four_interpolated_blocks() {
+        let size = Video {
+            width: 48.try_into().unwrap(),
+            height: 48.try_into().unwrap(),
+        };
+        let make = |factor| {
+            let mut p = Picture::new(size, DspFns::detect());
+            for (i, v) in p.uv[0].pixels.iter_mut().enumerate() {
+                *v = (i * factor + i / 13) as u8;
+            }
+            p
+        };
+        let (past, future) = (make(73usize), make(37usize));
+        let (p, f) = (&past.uv[0], &future.uv[0]);
+        for a in 0..8 {
+            for b in 0..8 {
+                let first = Mv(a, b);
+                let second = Mv(-b, -a);
+                let whole = super::super::Component::predict_b_chroma(
+                    p,
+                    f,
+                    8,
+                    8,
+                    [Some(first), Some(second)],
+                );
+                for (x, y) in super::super::CHROMA {
+                    let left = p.predict(8 + x, 8 + y, first, true);
+                    let right = f.predict(8 + x, 8 + y, second, true);
+                    for i in 0..16 {
+                        assert_eq!(
+                            whole[y + i / 4][x + i % 4],
+                            ((left[i] + right[i] + 1) >> 1) as u8
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn split_prediction_preserves_each_quadrants_direction_and_pixels() {

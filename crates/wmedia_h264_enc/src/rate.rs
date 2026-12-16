@@ -209,10 +209,11 @@ impl Controller {
                     let drop = (6. * (f64::from(previous) / f64::from(bitrate)).log2())
                         .round()
                         .clamp(0., 12.) as u8;
+                    let floor = base.saturating_sub(self.abr.map_or(2, |p| p.floor_drop));
                     self.abr_qp(vbv_buffer)
                         .saturating_sub(if idr { 2 } else { 0 })
                         .saturating_add(drop)
-                        .clamp(base - 2, 51)
+                        .clamp(floor, 51)
                 } else {
                     base
                 }
@@ -355,6 +356,40 @@ impl Controller {
         self.qp = (i32::from(qp) + step).clamp(0, 51) as u8;
         true
     }
+}
+
+#[test]
+fn abr_floor_only_spends_surplus_after_startup() {
+    use wmedia_core::{FramePool, Video};
+    let size = Video {
+        width: 320.try_into().unwrap(),
+        height: 240.try_into().unwrap(),
+    };
+    let mut pool = FramePool::<Yuv420p>::new(size, 1).unwrap();
+    let frame = pool.try_acquire().unwrap().freeze();
+    let mut rc = Controller::new(
+        RateControl::Abr {
+            bitrate: 288_000,
+            vbv_buffer: 288_000,
+        },
+        TimeBase::new(1, 60).unwrap(),
+    )
+    .unwrap();
+    // Exactly 1/16 bit per pixel gives a base QP of 27.
+    let start = |rc: &Controller| rc.start(&frame.view(), false);
+    assert_eq!(start(&rc), 27);
+    rc.abr = crate::Tuning::live_balanced().abr;
+    assert_eq!(start(&rc), 27);
+    assert!(rc.accept(&mut vec![0; 100], 15, false, false));
+    assert_eq!(start(&rc), 17);
+    rc.abr = None;
+    assert_eq!(start(&rc), 25);
+    rc.abr = Some(Default::default());
+    assert_eq!(start(&rc), 25);
+    rc.abr.as_mut().unwrap().floor_drop = 51;
+    assert_eq!(start(&rc), 14);
+    rc.reset();
+    assert_eq!(start(&rc), 27);
 }
 
 #[test]

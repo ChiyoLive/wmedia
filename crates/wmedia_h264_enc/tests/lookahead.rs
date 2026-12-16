@@ -475,6 +475,75 @@ fn rdo_requires_buffered_high_mode_decision_and_survives_reset() {
 }
 
 #[test]
+fn inter4_search_is_bit_exact_and_limited_to_recording_rdo() {
+    use wmedia_h264_enc::{CodingTools, Entropy, tuning::Inter4Rdo};
+    let mut pool = FramePool::new(size(), 8).unwrap();
+    let mut seed = 17_u32;
+    let frames: Vec<_> = (0..8)
+        .map(|_| {
+            let mut frame = pool.try_acquire().unwrap();
+            let (pixels, stride) = frame.plane_mut(0).unwrap();
+            for (y, row) in pixels.chunks_mut(stride).enumerate() {
+                for (x, v) in row.iter_mut().enumerate() {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *v = 20 + ((x * 11 + y * 7 + x * y) % 160) as u8 + (seed >> 27) as u8;
+                }
+            }
+            frame.freeze()
+        })
+        .collect();
+    let encode = |mode, rdo, qp, search| {
+        let mut enc = H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            60,
+            RateControl::Cqp(qp),
+            CodingTools {
+                entropy: Entropy::Cabac,
+                mode_decision: true,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        enc.set_encoding_mode(mode).unwrap();
+        enc.set_rdo(rdo).unwrap();
+        let mut tuning = enc.tuning();
+        assert_eq!(tuning.inter4_rdo, Inter4Rdo::Off);
+        tuning.inter4_rdo = search;
+        enc.set_tuning(tuning).unwrap();
+        for frame in &frames {
+            enc.send(frame.clone()).unwrap();
+        }
+        enc.finish().unwrap();
+        frames
+            .iter()
+            .map(|_| {
+                let Output::Ready(packet) = enc.receive().unwrap() else {
+                    panic!()
+                };
+                packet.data
+            })
+            .collect::<Vec<_>>()
+    };
+    for (mode, rdo, qp) in [
+        (EncodingMode::Live, true, 27),
+        (EncodingMode::Recording, false, 27),
+        (EncodingMode::Recording, true, 11),
+        (EncodingMode::Recording, true, 27),
+    ] {
+        let off = encode(mode, rdo, qp, Inter4Rdo::Off);
+        let full = encode(mode, rdo, qp, Inter4Rdo::Full);
+        assert_eq!(full, encode(mode, rdo, qp, Inter4Rdo::Incremental));
+        assert_eq!(
+            off != full,
+            mode == EncodingMode::Recording && rdo && qp >= 12
+        );
+    }
+}
+
+#[test]
 fn longer_b_groups_preserve_decode_slots_and_stop_before_controls() {
     use wmedia_h264_enc::{CodingTools, Entropy};
     let mut enc = H264Encoder::high(
@@ -706,11 +775,33 @@ fn recording_prices_moving_anchors_and_restarts_on_forced_idr() {
 }
 
 #[test]
+fn refined_live_policy_only_changes_motion_scoring() {
+    use wmedia_h264_enc::Tuning;
+    let mut expected = Tuning::live_balanced();
+    for policy in [Tuning::default(), expected] {
+        assert!(!policy.motion.projected_refinement);
+        assert!(!policy.motion.gradient_refinement);
+        assert!(!policy.motion.dc_penalty);
+    }
+    expected.motion.projected_refinement = true;
+    expected.motion.gradient_refinement = true;
+    expected.motion.dc_penalty = true;
+    assert_eq!(Tuning::live_refined(), expected);
+    let mut e = open(EncodingMode::Live, RateControl::Crf(27));
+    e.set_tuning(Tuning::live_refined()).unwrap();
+    assert_eq!(e.effective_motion_tuning(), expected.motion);
+}
+
+#[test]
 fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     let mut e = open(EncodingMode::Live, RateControl::Crf(27));
     let original = e.stream().clone();
     let mut t = e.tuning();
     assert_eq!(t, wmedia_h264_enc::Tuning::default());
+    let mut balanced = wmedia_h264_enc::Tuning::live_balanced();
+    balanced.abr.as_mut().unwrap().floor_drop = 52;
+    assert!(e.set_tuning(balanced).is_err());
+    assert_eq!(e.tuning(), t);
     let mut startup = wmedia_h264_enc::tuning::LiveStartup::default();
     startup.max_qp_delta = 52;
     t.live_startup = Some(startup);

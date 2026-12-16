@@ -1,5 +1,7 @@
 # wmedia_bench
 
+Use `--tools zero-realtime` on the zero track to enable the [ZeroLatency motion policy](results/zero_realtime/README.md). For the [faster search and slice scheduling](results/zero_rows/README.md) use `--tools zero-fast` on that same track. The original `modes` control is unchanged. Add `--point-deltas` to `tools/report.py` to append both measured bitrates, relative bitrate change and absolute score differences at each paired setting. This leaves the BD-rate and speed checks unchanged.
+
 The [development baseline](results/development/README.md) measures Live and Recording at the locked rates and lengths. The [motion experiments](results/motion/README.md) include verified ZeroLatency quality and paired timing sweeps.
 
 [Select, prepare and verify benchmark inputs](datasets/README.md) · [中文](datasets/README.zh.md).
@@ -39,7 +41,8 @@ For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records
 | `WMEDIA_BENCH_INTER_PRICES` | Baseline/Main early skip QP discount, vector bit price cap and 4×4 residual price in sixteenths. Defaults to `0,12,16` |
 | `WMEDIA_BENCH_ABR` | Soft feedback QP ceiling, release credit percentage, percentage points per QP step and recovery frames. Try `43,60,6,60` with ABR |
 | `WMEDIA_BENCH_COARSE` | ZeroLatency coarse-QP vector price cap and quadratic skip growth. Try `24,6` |
-| `WMEDIA_BENCH_PROJECTED` | Set to `1` to verify the combined axial subpixel minima, best axis and predictor with full SAD |
+| `WMEDIA_BENCH_PROJECTED` | Set to `1` to verify the combined axial subpixel minima, best axis and predictor with full SAD. Use `gradient` to add a [joint gradient estimate](results/live_balanced/gradient/README.md) when the best axis wins. |
+| `WMEDIA_BENCH_DC_PENALTY` | Set to `1` to penalize 8×8 luma bias in the P motion shortlist or `0` to disable it. The [live-refined preset](results/live_balanced/dc/README.md) combines this with gradient refinement on top of `live-balanced`. |
 | `WMEDIA_BENCH_PARTITION_PROBE` | Local 8×8 motion search thresholds, e.g. `16,6,2`. Probe above 16 estimated bits or above 6 bits and twice the cheapest quadrant SATD. Unset probes all detailed quadrants |
 | `WMEDIA_BENCH_MOVING_SKIP` | ZeroLatency nonzero P_Skip checks. Use `80,6,145,64` for the default luma MSE scale, 4×4 peak, energy and chroma MSE scale. See `MovingSkip` for units. Off when unset |
 | `WMEDIA_BENCH_QUIET` | ZeroLatency quiet-band search. Require this many exact matches out of 256 luma probes in addition to the motion check. Try `96`, range 1–256, off when unset |

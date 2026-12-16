@@ -174,7 +174,7 @@ fn encode_block(
     let coeff = dsp.forward_8x8(src);
     // Keep frequency scaling contiguous. Only gather scan-order
     // levels and run the inverse pass for nonempty quadrants.
-    let raster: [i32; 64] = if let Some((state, weight)) = pricing {
+    let mut raster: [i32; 64] = if let Some((state, weight)) = pricing {
         trellis(&coeff, qp, state, weight)
     } else {
         std::array::from_fn(|i| {
@@ -182,9 +182,25 @@ fn encode_block(
             v.signum() * ((v.abs() * f.mul[i] + bias) >> shift)
         })
     };
+    // With no AC, both inverse passes broadcast DC without a right shift.
+    // Fold the DC test into the existing zero scan and round only once.
+    let dc = std::mem::take(&mut raster[0]);
     if raster == [0; 64] {
-        return false;
+        if dc == 0 {
+            return false;
+        }
+        *scanned = [0; 64];
+        scanned[0] = dc;
+        let scaled = (((dc * f.scale[0]) << exp) + 2) >> 2;
+        let delta = (scaled + 32) >> 6;
+        for row in &mut trial.pred[y..y + 8] {
+            for pixel in &mut row[x..x + 8] {
+                *pixel = (i32::from(*pixel) + delta).clamp(0, 255) as u8;
+            }
+        }
+        return true;
     }
+    raster[0] = dc;
     *scanned = SCAN.map(|i| raster[i]);
     let scaled = std::array::from_fn(|i| (((raster[i] * f.scale[i]) << exp) + 2) >> 2);
 
@@ -346,7 +362,7 @@ fn flat_residual_has_only_dc_and_reconstructs_at_qp_zero() {
         let mut trial = LumaTrial {
             src: [[value; 16]; 16],
             pred: [[128; 16]; 16],
-            mv: None,
+            ..Default::default()
         };
         let mut levels = [[0; 64]; 4];
         assert_eq!(
@@ -356,6 +372,42 @@ fn flat_residual_has_only_dc_and_reconstructs_at_qp_zero() {
         assert_eq!(trial.pred, trial.src);
         for block in levels {
             assert_eq!(&block[1..], &[0; 63]);
+        }
+    }
+}
+
+#[test]
+fn dc_shortcut_matches_full_inverse_at_every_qp() {
+    let dsp = DspFns::scalar();
+    for qp in 0..=51 {
+        let f = &FACTORS[usize::from(qp % 6)];
+        let exp = qp / 6;
+        for (src, pred) in [(0, 255), (255, 0), (127, 128), (128, 128), (129, 128)] {
+            let mut trial = LumaTrial {
+                src: [[src; 16]; 16],
+                pred: [[pred; 16]; 16],
+                ..Default::default()
+            };
+            let mut scan = [42; 64];
+            let v = dsp.forward_8x8([i32::from(src) - i32::from(pred); 64])[0];
+            let shift = 16 + exp;
+            let dc = v.signum() * ((v.abs() * f.mul[0] + (1 << shift) / 3) >> shift);
+            assert_eq!(
+                encode_block(dsp, &mut trial, qp, &mut scan, 3, false, None),
+                dc != 0
+            );
+            if dc != 0 {
+                assert_eq!(scan[0], dc);
+                assert_eq!(scan[1..], [0; 63]);
+            }
+            let mut scaled = [0; 64];
+            scaled[0] = (((dc * f.scale[0]) << exp) + 2) >> 2;
+            let mut expected = [[pred; 16]; 16];
+            for (i, residual) in dsp.inverse_8x8(scaled).into_iter().enumerate() {
+                expected[8 + i / 8][8 + i % 8] =
+                    (i32::from(pred) + ((residual + 32) >> 6)).clamp(0, 255) as u8;
+            }
+            assert_eq!(trial.pred, expected);
         }
     }
 }

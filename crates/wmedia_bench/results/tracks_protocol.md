@@ -35,6 +35,10 @@ The ZeroLatency candidate uses the modes tool set (CAVLC, subpixel, mode decisio
 
 OpenH264 reports AQ disabled on parameter readback even when requested in this configuration. Pin it off and check readback. OpenH264 also warns about rate control without skips. Keep skips disabled and measure deviations. The driver checks output timestamps, lengths and IDR cadence.
 
+## Windows Live diagnostic
+
+Use `--ffmpeg-x264` for a separate Windows comparison with FFmpeg's libx264 veryfast. The driver reads CPU time and peak working set from the child process on Windows. This front end and x264 version differ from the pinned CLI run. Keep these results separate. See the [live-balanced measurements and commands](live_balanced/README.md).
+
 ## B-picture diagnostic
 
 For Live and Recording, repeat only the x264 quality runs with `--bframes 0`. This changes dependent decisions such as lookahead and rate allocation too. The driver labels these observations `x264-ip` and rejects this flag for speed measurements or the wmedia candidate. The curve tool accepts the diagnostic in its own comparison and rejects mixing the two candidates. Keep the formal defaults in every acceptance run.

@@ -75,6 +75,8 @@ type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 /// Function table selected once when opening an encoder. Kernels operate on
 /// validated blocks, without indirect calls inside the pixel loop.
 pub struct DspFns {
+    gradient: fn(Plane8<'_>, Window<'_>) -> [i32; 5],
+    variance16: fn(Plane8<'_>) -> u32,
     forward8: fn([i32; 64]) -> [i32; 64],
     inverse8: fn([i32; 64]) -> [i32; 64],
     diamond_costs: Option<DiamondCosts>,
@@ -86,6 +88,7 @@ pub struct DspFns {
     chroma_levels: ChromaLevels,
     levels: fn(&Luma16, &Luma16, Quant4, &mut [Block; 16]) -> u16,
     cost_mb: fn(&Luma16, &Luma16) -> [u32; 4],
+    cost_dc: fn(&Luma16, &Luma16) -> [u32; 4],
     intra_cost: fn(&Luma16, &[u8; 16], &[u8; 16], u32) -> u32,
     weak_edge: fn(&mut [u8], usize, bool, u8, [u8; 4], bool),
     weak_luma: fn(&mut [u8], usize, bool, u8, u8),
@@ -96,6 +99,8 @@ pub struct DspFns {
 }
 
 static SCALAR: DspFns = DspFns {
+    gradient,
+    variance16: variance,
     forward8: |b| transform8(b, forward8),
     inverse8: |b| transform8(b, inverse8),
     diamond_costs: None,
@@ -105,6 +110,7 @@ static SCALAR: DspFns = DspFns {
     chroma: chroma_block,
     predict_mb,
     cost_mb,
+    cost_dc: |a, b| add_dc(a, b, cost_mb(a, b)),
     intra_cost,
     chroma_levels,
     levels,
@@ -116,7 +122,81 @@ static SCALAR: DspFns = DspFns {
     fractional_sad,
 };
 
+// Normal equations for the local linear model. Keep the unscaled central
+// differences so the dot products are exact even on a one-level edge.
+fn gradient(src: Plane8<'_>, r: Window<'_>) -> [i32; 5] {
+    let mut sums = [0; 5];
+    let stride = r.plane.stride;
+    let data = r.plane.data;
+    for j in 0..16 {
+        let row = r.offset(0, j);
+        for i in 0..16 {
+            let k = row + i;
+            let x = i32::from(data[k + 1]) - i32::from(data[k - 1]);
+            let y = i32::from(data[k + stride]) - i32::from(data[k - stride]);
+            let d = i32::from(src.data[j * src.stride + i]) - i32::from(data[k]);
+            for (s, v) in sums.iter_mut().zip([x * x, x * y, y * y, x * d, y * d]) {
+                *s += v;
+            }
+        }
+    }
+    sums
+}
+
+// The two products are bounded by (256 * 255)^2 < 2^32.
+fn variance(src: Plane8<'_>) -> u32 {
+    let (mut sum, mut squares) = (0u32, 0u32);
+    for j in 0..src.height {
+        for &sample in &src.data[j * src.stride..][..src.width] {
+            let v = u32::from(sample);
+            sum += v;
+            squares += v * v;
+        }
+    }
+    let n = (src.width * src.height) as u32;
+    (squares * n - sum * sum) / (n * n)
+}
+
 impl DspFns {
+    /// Estimate a local displacement from a 16×16 luma block and an integer
+    /// reference origin. Return signed quarter-pixel offsets in −3..=3.
+    /// A cropped source, missing one-pixel halo or singular system gives None.
+    /// Verify the proposal with the codec's interpolation before using it.
+    pub fn gradient_offset(
+        &self,
+        source: Plane8<'_>,
+        reference: Plane8<'_>,
+        [x, y]: [usize; 2],
+    ) -> Option<[i32; 2]> {
+        if source.width != 16 || source.height != 16 || x == 0 || y == 0 {
+            return None;
+        }
+        let r = reference.window([x, y], 0, 17, 17)?;
+        // |dot| <= 256 * 255². Widen before forming determinants.
+        let [xx, xy, yy, xd, yd] = (self.gradient)(source, r).map(i64::from);
+        let det = xx * yy - xy * xy;
+        if det == 0 {
+            return None;
+        }
+        // Gradients span two pixels and vectors use quarter pixels.
+        // Round ties away from zero, then constrain the search to one cell.
+        Some([xd * yy - yd * xy, yd * xx - xd * xy].map(|v| {
+            let q = (8 * v.abs() + det / 2) / det;
+            (q.min(3) * v.signum()) as i32
+        }))
+    }
+
+    /// Population variance rounded down over the visible luma samples.
+    /// Accept a full or cropped macroblock, at most 16×16 pixels.
+    #[inline]
+    pub fn luma_variance(&self, src: Plane8<'_>) -> Option<u32> {
+        match (src.width, src.height) {
+            (16, 16) => Some((self.variance16)(src)),
+            (1..=16, 1..=16) => Some(variance(src)),
+            _ => None,
+        }
+    }
+
     /// Portable reference implementation for differential testing.
     pub fn scalar() -> &'static Self {
         &SCALAR
@@ -191,6 +271,31 @@ impl DspFns {
             return None;
         }
         Some(batch(source, window))
+    }
+
+    /// Like [Self::axial_costs], with replicated samples at frame borders.
+    /// Only the integer centre must fit. Callers still have to reject
+    /// offsets outside the permitted motion range.
+    #[inline]
+    pub fn padded_axial_costs(
+        &self,
+        source: Plane8<'_>,
+        reference: Plane8<'_>,
+        pos: [usize; 2],
+    ) -> Option<[u16; 13]> {
+        let batch = self.axial_costs?;
+        if source.width != 16 || source.height != 16 {
+            return None;
+        }
+        let window = reference.window(pos, 0, 16, 16)?;
+        let [x, y] = pos;
+        Some(
+            if x >= 3 && y >= 3 && reference.width - x >= 19 && reference.height - y >= 19 {
+                batch(source, window)
+            } else {
+                extended_axial(batch, source, window)
+            },
+        )
     }
 
     /// Predict a 4×4 luma block. Coordinates are absolute quarter samples.
@@ -315,6 +420,29 @@ impl DspFns {
         }
         Some((self.fractional_sad)(source, window, sampling, limit))
     }
+}
+
+// Extend the six-tap footprint once for all twelve fractional probes.
+#[inline(never)]
+fn extended_axial(batch: AxialCosts, src: Plane8<'_>, r: Window<'_>) -> [u16; 13] {
+    let mut pixels = [[0u8; 22]; 22];
+    let left = 3usize.saturating_sub(r.col);
+    let start = r.col.saturating_sub(3);
+    let end = r.col.saturating_add(19).min(r.plane.width);
+    for (i, dst) in pixels.iter_mut().enumerate() {
+        let y = (r.row + i).saturating_sub(3).min(r.plane.height - 1);
+        let row = &r.plane.data[y * r.plane.stride + start..y * r.plane.stride + end];
+        dst[..left].fill(row[0]);
+        dst[left..left + row.len()].copy_from_slice(row);
+        dst[left + row.len()..].fill(row[row.len() - 1]);
+    }
+    let plane = Plane8 {
+        data: pixels.as_flattened(),
+        stride: 22,
+        width: 22,
+        height: 22,
+    };
+    batch(src, plane.window([3, 3], 0, 16, 16).unwrap())
 }
 
 #[derive(Clone, Copy)]
@@ -536,6 +664,13 @@ impl DspFns {
         (self.cost_mb)(source, prediction)
     }
 
+    /// Per 8×8 quadrant, add a quarter of the absolute residual sum
+    /// to the normalized SATD. Opposite 4×4 DC terms cancel in the extra cost.
+    #[inline]
+    pub fn satd_dc_16x16(&self, source: &Luma16, prediction: &Luma16) -> [u32; 4] {
+        (self.cost_dc)(source, prediction)
+    }
+
     /// Sum minimum DC, horizontal and vertical SATD per 4×4 block, capped at limit.
     /// For mode screening only. Both outer edges must be available and
     /// the inner edges come from the source, before reconstruction.
@@ -583,6 +718,20 @@ fn predict_mb(r: Window<'_>, dst: &mut Luma16) {
             *pixel = r.luma::<true>(x, y) as u8;
         }
     }
+}
+
+fn add_dc(a: &Luma16, b: &Luma16, mut cost: [u32; 4]) -> [u32; 4] {
+    for (i, value) in cost.iter_mut().enumerate() {
+        let (x, y) = (i % 2 * 8, i / 2 * 8);
+        let mut dc = 0;
+        for j in y..y + 8 {
+            for k in x..x + 8 {
+                dc += i32::from(a[j][k]) - i32::from(b[j][k]);
+            }
+        }
+        *value += dc.unsigned_abs() / 4;
+    }
+    cost
 }
 
 fn cost_mb(a: &Luma16, b: &Luma16) -> [u32; 4] {

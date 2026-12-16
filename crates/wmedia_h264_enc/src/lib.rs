@@ -474,6 +474,11 @@ impl H264Encoder {
                             && matches!(kind, Slice::Predicted(_) | Slice::Disposable(_))
                     })
                     .map_or(0, |policy| self.rate.skip_mse(qp, policy)),
+                inter4_rdo: if self.rdo == Some(EncodingMode::Recording) {
+                    self.tuning.inter4_rdo
+                } else {
+                    tuning::Inter4Rdo::Off
+                },
                 inter8_rate: self.tuning.inter8_rate,
                 structural_rdo: self.tuning.structural_rdo,
                 b_prediction: self.tuning.b_prediction,

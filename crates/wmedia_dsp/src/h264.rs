@@ -50,11 +50,17 @@ pub fn forward(b: Block) -> Block {
 /// Input is restricted to valid dequantized 8-bit residual blocks.
 #[inline]
 pub fn inverse(b: Block) -> Block {
+    inverse_unrounded(b).map(|v| (v + 32) >> 6)
+}
+
+/// 4×4 inverse before the final rounding shift, in 1/64 residual units.
+/// The input restrictions are the same as for [`inverse`].
+#[inline]
+pub fn inverse_unrounded(b: Block) -> Block {
     separable(b, |[a, b, c, d]| {
         let (s, t, u, v) = (a + c, a - c, (b >> 1) - d, b + (d >> 1));
         [s + v, t + u, t - u, s - v]
     })
-    .map(|v| (v + 32) >> 6)
 }
 
 /// Unnormalized 2×2 chroma DC Hadamard, in raster order.

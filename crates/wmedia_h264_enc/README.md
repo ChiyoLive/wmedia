@@ -10,6 +10,20 @@ The first buffered implementation uses a 32×18 luma preview, histogram changes 
 
 Queued controls take effect on their designated input. A buffered encode error is reported on receive and blocks further output until reset. Reset discards queued pictures and unapplied controls. The immediate mode returns a rejected input to the caller on encode failure.
 
+## ZeroLatency motion search
+
+For [the Windows ZeroLatency measurements](../wmedia_bench/results/zero_realtime/README.md), use `encoder.set_tuning(Tuning::zero_realtime())?` before submitting input. Select ABR, independent CAVLC slices, subpixel motion and mode decision separately. The benchmark accepts `--tools zero-realtime` on the zero track. The preset is opt-in and adds no buffering.
+
+On difficult blocks, `motion.neighbour_seeds` tries the touching partitions on the left and above before starting the integer diamond. With `motion.uniform_partitions` the encoder compares four motion-compensated SATDs per pixel. Low dispersion avoids additional split searches. Whole-block prediction, intra competition and residual coding remain available. Both switches apply to independent Baseline and Main slices.
+
+To trade some search depth for speed, call `encoder.set_tuning(Tuning::zero_fast())?` with the same coding tools. This enables `motion.coherent_motion` on top of `zero_realtime`. It requires a full 16×16 block, a nonzero inferred skip vector and agreement among the touching left, upper and upper-right partitions. The encoder accepts that vector only if the mean absolute luma error does not exceed the capped bit price at the current QP. The selected vector still goes through ordinary residual and chroma coding. The [speed comparison](../wmedia_bench/results/zero_rows/README.md) uses `--tools zero-fast`.
+
+This preset also enables `leading_rows` for independent Baseline slices. It rounds internal slice boundaries up to whole macroblock rows to shorten the last worker's share when the row count is uneven. For example, 45 rows over four slices become 12, 11, 11 and 11. The new boundaries change prediction availability and can affect quality at individual operating points. To keep the earlier slice boundaries, set `leading_rows = false` on the policy before applying it. Setting the policy can reallocate reference buffers before submission or after reset.
+
+Both policies can reuse the full fractional prediction from a rejected skip probe. It is valid for one macroblock and its most recent reference. The projected search reads the batch costs directly inside the valid motion range, preserving the existing half-pixel tie order. Full blocks near borders share one padded batch with per-candidate motion checks. Cropped blocks keep the checked fallback.
+
+These Rust adaptations use [OpenH264 v2.7.0 motion candidates and partition screening](https://github.com/cisco/openh264/blob/v2.7.0/codec/encoder/core/src/svc_base_layer_md.cpp) and [the dispersion test](https://github.com/cisco/openh264/blob/v2.7.0/codec/encoder/core/src/md.cpp). Distribute [the Cisco copyright notices, conditions and disclaimers](LICENSE-OpenH264) with the crate and its binaries alongside [Apache-2.0](./LICENSE).
+
 ## Intra prediction in independent CAVLC slices
 
 With multiple CAVLC slices and mode decision enabled, `tuning.motion.cavlc_intra16 = Some(2)` allows one Intra16x16 prediction in place of sixteen Intra4x4 modes. The threshold is the largest horizontal or vertical change between adjacent luma samples, in units of the current SATD bit price. This applies to intra macroblocks in IDR and P pictures at QP 12 and above. The default `None` keeps the existing Intra4x4 path. Neither choice adds buffering.
@@ -41,6 +55,30 @@ Live can also activate this probe on intermittent motion by setting `probe.caden
 After inter partition selection, the optional probe estimates how much texture remains after subtracting the mean of each 8×8 luma quadrant. It adds a configurable price of 12 estimated bits. When the result beats the best inter cost at QP 12 or higher, the encoder uses Intra16×16 for smooth blocks and Intra8×8 otherwise. The largest difference between adjacent luma samples must be below `edge_threshold` for Intra16×16. The default threshold is 8. The source means are used only to select a mode. Actual predictions use reconstructed neighbours.
 
 The probe can spend fewer bits on newly exposed smooth regions in fast motion. It can also displace a good reference match. It bypasses the regular intra and older-reference comparison on a win. It is disabled by default and inactive without RDO.
+
+## Experimental Live ABR policy
+
+Use `Tuning::live_balanced()` for the [Windows Live comparison](../wmedia_bench/results/live_balanced/README.md). The benchmark name is `live-balanced`. Start with a fresh High encoder with CABAC, subpixel search, mode decision, variance AQ and ABR. The preset only sets tuning parameters. Enable the coding tools separately before sharing the stream description.
+
+```rust
+# use wmedia_h264_enc::{H264Encoder, EncodingMode, Tuning};
+# fn configure(encoder: &mut H264Encoder) -> Result<(), wmedia_h264_enc::Error> {
+encoder.set_encoding_mode(EncodingMode::Live)?;
+encoder.set_directional_intra(true)?;
+encoder.set_rdo(true)?;
+encoder.set_b_frames(true)?;
+encoder.set_tuning(Tuning::live_balanced())?;
+# Ok(())
+# }
+```
+
+The policy allows ten QP steps below the initial bits-per-pixel estimate after startup, compared with two by default. This lets low-motion pictures use more of the available bitrate. Every packet still has to fit the VBV credit. The P search includes the unrounded spatial predictor and tightens the skip error ceiling. At low QP it uses a minimum bit price for deciding when to try partitions and intra modes. Disposable B pictures can skip the list searches if the inferred prediction passes separate luma and chroma error checks. The [Recording coefficient search](../wmedia_bench/results/inter4/README.md) stays off.
+
+For the [projected motion experiment](../wmedia_bench/results/live_balanced/projected/README.md), set `tuning.motion.projected_refinement = true` on a mutable copy of `Tuning::live_balanced()` before calling `set_tuning`. The search combines the best horizontal and vertical offsets and verifies that diagonal, the best axis and the spatial predictor against the integer match. The benchmark accepts `WMEDIA_BENCH_PROJECTED=1`. This option stays off by default. Both search modes reuse the interpolated P prediction when the SATD trial starts with the same vector.
+
+Enable the [gradient experiment](../wmedia_bench/results/live_balanced/gradient/README.md) with `tuning.motion.gradient_refinement = true` or `WMEDIA_BENCH_PROJECTED=gradient` in the benchmark. It implies projected refinement. When the verified axial candidate wins, the encoder uses the local image gradients to estimate both components together. A distinct proposal must strictly improve the full-grid motion cost. This option defaults to off.
+
+For [Live with motion refinement](../wmedia_bench/results/live_balanced/dc/README.md), use `Tuning::live_refined()` in the example above. It combines the balanced policy, projected search, gradient estimation and `motion.dc_penalty`. The last option penalizes coherent brightness differences per 8×8 quadrant when scoring P motion candidates. It leaves the final reconstructed distortion and CABAC price unchanged. The benchmark accepts `--tools live-refined` on the Live track. Both presets are opt-in.
 
 ## Temporal allocation
 
@@ -86,6 +124,8 @@ Under High RDO, `tuning.structural_rdo` blends plain squared error with a local 
 Under High RDO, `tuning.inter8_rate = 16` enables a two-state coefficient trellis for P-picture 8×8 luma with the full RDO price. The unit is 1/16 of that price. Zero keeps the existing rounding path. CABAC contexts stay frozen during coefficient search. See [quality and CPU results](../wmedia_bench/results/coeff_review.md).
 
 With the optional `residual-stats` feature, `encoder.residual_bits_q8()` reports the last output's CABAC residual costs in 1/256 bits, ordered as intra Y, inter 4×4 Y, inter 8×8 Y and combined chroma. It returns `None` for CAVLC, before the first output and after reset. This diagnostic excludes block patterns, QP deltas, PCM and NAL overhead.
+
+With Recording and RDO enabled, set `tuning.inter4_rdo` to `tuning::Inter4Rdo::Incremental` before `set_tuning` to try experimental 4×4 P-picture luma refinement. At QP 12 and above it compares the original block with up to four independent one-level reductions using clipped pixel error and frozen CABAC estimates. `Full` recomputes each inverse for comparison. Both preserve whole-block discard and skip intra, B pictures, chroma and 8×8 transforms. The default is `Off`. See the [Windows search and quality results](../wmedia_bench/results/inter4/README.md).
 
 ## Tuning and reference capacity
 

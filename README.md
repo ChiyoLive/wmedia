@@ -121,6 +121,7 @@ To keep its licensing clean, wmedia follows a **clean-room** policy:
 
 - We do not read or port source code from GPL / LGPL projects such as x264 and FFmpeg. Implementations are based on public specifications such as those of the ITU-T, published papers, and projects under compatible licenses.
 - x264 and FFmpeg appear only as external programs in tests and benchmarks, for comparison. They are never linked or distributed.
+- The H.264 encoder includes numeric tables and Rust adaptations of motion search from OpenH264. Include [Cisco’s BSD-2-Clause notices, terms and disclaimers](crates/wmedia_h264_enc/LICENSE-OpenH264) in source and binary distributions.
 - Every dependency must use a license compatible with Apache-2.0, enforced in CI by `cargo-deny`.
 
 **On patents**: video coding standards such as H.264 may be covered by patents. wmedia's license covers the copyright in its code only and grants no license to any third-party patent. Assess the patent risk in your jurisdiction before shipping a product that uses wmedia.

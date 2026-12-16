@@ -554,6 +554,20 @@ fn track_format(value: &str) -> Result<(u32, u32, TimeBase)> {
 }
 
 #[test]
+fn zero_presets_require_immediate_output() {
+    for preset in ["zero-realtime", "zero-fast"] {
+        for mode in ["live", "recording"] {
+            let args = [mode, preset, "24", "720", "120", "unused.yuv"];
+            let err = track(args.into_iter().map(Into::into).collect()).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("{preset} requires the ZeroLatency track")
+            );
+        }
+    }
+}
+
+#[test]
 fn track_formats_preserve_legacy_inputs_and_native_crops() {
     for (input, w, h, rate) in [
         ("1080", 1920, 1080, "60"),
@@ -591,7 +605,20 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         );
     }
     let arg = |i: usize| args[i].to_str().ok_or("invalid argument");
-    let name = arg(1)?;
+    let preset = arg(1)?;
+    let live_policy = match preset {
+        "live-balanced" => Some(wmedia_h264_enc::Tuning::live_balanced()),
+        "live-refined" => Some(wmedia_h264_enc::Tuning::live_refined()),
+        _ => None,
+    };
+    let zero = matches!(preset, "zero-realtime" | "zero-fast");
+    let name = if zero {
+        "modes"
+    } else if live_policy.is_some() {
+        "aq-b-rdo-angles"
+    } else {
+        preset
+    };
     let angular = name.ends_with("-angles");
     let name = name.strip_suffix("-angles").unwrap_or(name);
     let rdo = name.ends_with("-rdo");
@@ -635,7 +662,27 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         EncodingMode::Recording => RateControl::Crf(arg(2)?.parse()?),
     };
-    let mut tuning = wmedia_h264_enc::Tuning::default();
+    if live_policy.is_some() && track != EncodingMode::Live {
+        return Err(format!("{preset} requires the Live track").into());
+    }
+    let mut tuning = if zero {
+        if track != EncodingMode::ZeroLatency {
+            return Err(format!("{preset} requires the ZeroLatency track").into());
+        }
+        if preset == "zero-fast" {
+            wmedia_h264_enc::Tuning::zero_fast()
+        } else {
+            wmedia_h264_enc::Tuning::zero_realtime()
+        }
+    } else {
+        live_policy.unwrap_or_default()
+    };
+    if let Some(v) = env::var_os("WMEDIA_BENCH_DIRECT_SKIP") {
+        if b_frames == 0 {
+            return Err("direct skip requires B pictures".into());
+        }
+        tuning.b_prediction.direct_skip = v.to_str().ok_or("invalid direct skip scale")?.parse()?;
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_INTRA_PROBE") {
         if !rdo {
             return Err("intra probe requires RDO".into());
@@ -767,6 +814,17 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.structural_rdo = v.to_str().ok_or("invalid structural RDO weight")?.parse()?;
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_INTER4_RDO") {
+        use wmedia_h264_enc::tuning::Inter4Rdo;
+        if !rdo || track != EncodingMode::Recording {
+            return Err("4x4 coefficient search requires Recording with RDO".into());
+        }
+        tuning.inter4_rdo = match v.to_str() {
+            Some("full") => Inter4Rdo::Full,
+            Some("incremental") => Inter4Rdo::Incremental,
+            _ => return Err("expected WMEDIA_BENCH_INTER4_RDO=full or incremental".into()),
+        };
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_INTER8_RATE") {
         if !rdo {
             return Err("8x8 coefficient pricing requires RDO".into());
@@ -777,7 +835,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         if !matches!(mode, RateControl::Abr { .. }) {
             return Err("expected ABR control".into());
         }
-        let mut p = wmedia_h264_enc::tuning::AbrTuning::default();
+        let mut p = tuning.abr.unwrap_or_default();
         let mut fields = v.to_str().ok_or("invalid ABR policy")?.split(',');
         let mut next = || {
             fields
@@ -788,16 +846,29 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         p.release_percent = next()?.parse()?;
         p.step_percent = next()?.parse()?;
         p.recovery_frames = next()?.parse()?;
+        if let Some(v) = fields.next() {
+            p.floor_drop = v.parse()?;
+        }
         if fields.next().is_some() {
-            return Err("expected soft_qp,release,step,recovery".into());
+            return Err("expected soft_qp,release,step,recovery[,floor_drop]".into());
         }
         tuning.abr = Some(p);
     }
-    tuning.motion.projected_refinement = match env::var_os("WMEDIA_BENCH_PROJECTED") {
-        None => false,
-        Some(v) if v == "1" => true,
-        _ => return Err("expected WMEDIA_BENCH_PROJECTED=1".into()),
-    };
+    if let Some(v) = env::var_os("WMEDIA_BENCH_DC_PENALTY") {
+        tuning.motion.dc_penalty = match v.to_str() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => return Err("expected WMEDIA_BENCH_DC_PENALTY=0 or 1".into()),
+        };
+    }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_PROJECTED") {
+        tuning.motion.gradient_refinement = match v.to_str() {
+            Some("1") => false,
+            Some("gradient") => true,
+            _ => return Err("expected WMEDIA_BENCH_PROJECTED=1 or gradient".into()),
+        };
+        tuning.motion.projected_refinement = true;
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_PARTITION_PROBE") {
         let mut fields = v.to_str().ok_or("invalid partition probe")?.split(',');
         let mut next = || fields.next().ok_or("expected threshold,floor,contrast");

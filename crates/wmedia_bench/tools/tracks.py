@@ -1,6 +1,7 @@
 """Run independent speed screens or verified RD sweeps. See results/tracks_protocol.md."""
 import argparse
 import csv
+import filecmp
 import hashlib
 import os
 from pathlib import Path
@@ -68,6 +69,13 @@ def command(args, source, height, point, ours, *, width, fps, frames):
                 geometry_arg(width, height, fps), frames, source] + (["--verify"] if args.test == "quality" else [])
     if args.mode == "zero":
         return [args.openh264.resolve(), source, height, point, frames]
+    if getattr(args, "ffmpeg_x264", False):
+        return ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-xerror",
+                "-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", f"{width}x{height}",
+                "-framerate", fps, "-i", source, "-frames:v", frames, "-an", "-c:v", "libx264",
+                "-threads:v", 4, "-preset", "veryfast", "-profile:v", "high", "-g", 60,
+                "-b:v", point, "-maxrate", point, "-bufsize", point,
+                "-fps_mode", "passthrough", "-f", "h264", "stream.264"]
     rc = (["--preset", "medium", "--crf", point] if args.mode == "recording" else
           ["--preset", "veryfast", "--bitrate", point//1000, "--vbv-maxrate",
            point//1000, "--vbv-bufsize", point//1000])
@@ -79,21 +87,48 @@ def command(args, source, height, point, ours, *, width, fps, frames):
             "--frames", frames, "--no-progress", "-o", "stream.264", source]
 
 
+def windows_usage(proc):
+    """Read CPU seconds and peak working set in MiB before Popen closes the handle."""
+    import ctypes as ct
+    from ctypes import wintypes as win
+
+    class Counters(ct.Structure):
+        _fields_ = [("cb", win.DWORD), ("faults", win.DWORD),
+                    ("peak", ct.c_size_t), ("remaining", ct.c_size_t * 7)]
+
+    handle = win.HANDLE(int(proc._handle))
+    created, exited, kernel, user = (ct.c_uint64() for _ in range(4))
+    if not ct.windll.kernel32.GetProcessTimes(handle, ct.byref(created), ct.byref(exited),
+                                             ct.byref(kernel), ct.byref(user)):
+        raise ct.WinError()
+    mem = Counters()
+    mem.cb = ct.sizeof(mem)
+    if not ct.windll.psapi.GetProcessMemoryInfo(handle, ct.byref(mem), mem.cb):
+        raise ct.WinError()
+    return (kernel.value + user.value) / 1e7, mem.peak / 1048576
+
+
 def timed(cmd, cwd, frames, fps):
     with (cwd / "tool.log").open("w+") as log:
         print(*cmd, file=sys.stderr)
         start = time.monotonic()
         with subprocess.Popen(list(map(str, cmd)), cwd=cwd, stdout=log, stderr=log) as proc:
-            _, status, usage = os.wait4(proc.pid, 0)
-            elapsed = time.monotonic() - start
-            proc.returncode = os.waitstatus_to_exitcode(status)
+            if os.name == "nt":
+                proc.wait()
+                elapsed = time.monotonic() - start
+                cpu, mem = windows_usage(proc)
+            else:
+                _, status, usage = os.wait4(proc.pid, 0)
+                elapsed = time.monotonic() - start
+                proc.returncode = os.waitstatus_to_exitcode(status)
+                mem = usage.ru_maxrss / (1048576 if sys.platform == "darwin" else 1024)
+                cpu = usage.ru_utime + usage.ru_stime
             log.seek(0)
             details = log.read()
             print(details, file=sys.stderr)
             if proc.returncode:
                 raise subprocess.CalledProcessError(proc.returncode, cmd)
-    mem = usage.ru_maxrss / (1048576 if sys.platform == "darwin" else 1024)
-    return [frames/elapsed, (usage.ru_utime+usage.ru_stime)*fps/frames, mem]
+    return [frames/elapsed, cpu*fps/frames, mem]
 
 
 def verify(cwd, source, width, height, fps, ours):
@@ -105,8 +140,8 @@ def verify(cwd, source, width, height, fps, ours):
     decoded = cwd / "decoded.yuv"
     if decoded.stat().st_size != source.stat().st_size:
         raise ValueError("decoded frame count")
-    if ours:
-        subprocess.run(["cmp", "decoded.yuv", "recon.yuv"], cwd=cwd, check=True)
+    if ours and not filecmp.cmp(decoded, cwd / "recon.yuv", shallow=False):
+        raise ValueError("decoded pixels disagree with encoder reconstruction")
     raw = ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{width}x{height}", "-framerate", str(fps), "-i"]
     log = ffmpeg(*raw, decoded, *raw, source, "-filter_complex",
                  "[0:v]split=3[a][b][c];[1:v]split=3[x][y][z];"
@@ -180,6 +215,8 @@ def main():
     parser.add_argument("--frames", type=int, help="consecutive frames per file (default 120)")
     parser.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
     parser.add_argument("--openh264", type=Path)
+    parser.add_argument("--ffmpeg-x264", action="store_true",
+                        help="use FFmpeg libx264 veryfast for the Live reference")
     parser.add_argument("--side", choices=["reference", "candidate", "both"], default="both")
     parser.add_argument("--tools", default="aq")
     diagnostic = parser.add_mutually_exclusive_group()
@@ -188,6 +225,8 @@ def main():
     diagnostic.add_argument("--flat-b", action="store_true",
                             help="diagnostic x264 sweep with --ref 1 --bframes 1 --b-pyramid none")
     args = parser.parse_args()
+    if args.ffmpeg_x264 and (args.mode != "live" or args.no_bframes or args.flat_b):
+        parser.error("--ffmpeg-x264 requires Live without B-frame diagnostics")
     if args.split:
         if args.mode == "zero" or args.inputs or args.format or args.frames is not None:
             parser.error("--split requires Live or Recording without files, --format or --frames")

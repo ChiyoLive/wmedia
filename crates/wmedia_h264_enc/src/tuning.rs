@@ -193,6 +193,8 @@ impl Default for IntraProbe {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AbrTuning {
+    /// Maximum QP drop from the bits-per-pixel estimate after startup (0..=51).
+    pub floor_drop: u8,
     /// Maximum feedback QP while the buffer has ample credit (0..=51).
     pub soft_qp: u8,
     /// Release the ceiling below this percentage of capacity (1..=100).
@@ -206,6 +208,7 @@ pub struct AbrTuning {
 impl Default for AbrTuning {
     fn default() -> Self {
         Self {
+            floor_drop: 2,
             soft_qp: 43,
             release_percent: 60,
             step_percent: 6,
@@ -324,6 +327,22 @@ impl Default for MovingSkip {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MotionTuning {
+    /// Reuse a low-error motion vector shared by the left,
+    /// upper and upper-right partitions in independent Baseline and Main slices.
+    pub coherent_motion: bool,
+    /// Try the left and upper blocks' vectors as additional integer seeds
+    /// on difficult independent Baseline and Main blocks.
+    pub neighbour_seeds: bool,
+    /// Suppress fine partitions when the four motion-compensated 8x8
+    /// quadrants have similar SATD per pixel in Baseline and Main.
+    pub uniform_partitions: bool,
+    /// Include the exact spatial predictor in the partition SATD shortlist.
+    pub spatial_predictor: bool,
+    /// MSE ceiling for the High P skip probe outside quiet bands.
+    pub high_skip_cap: u8,
+    /// Minimum SATD bit price for screening P partitions and intra modes.
+    /// Only affects screening. Vector and residual costs keep the actual QP.
+    pub screening_floor: u8,
     /// Extra vertical candidates for High P pictures. Off by default.
     pub scroll: Option<ScrollSearch>,
     /// Reduce work in near-static, low-noise regions. Off by default.
@@ -331,6 +350,12 @@ pub struct MotionTuning {
     /// Combine independent horizontal and vertical subpixel minima and
     /// verify the resulting vector, best axis and predictor with full SAD.
     pub projected_refinement: bool,
+    /// Use projected refinement and verify a joint gradient estimate when
+    /// a fractional offset on one axis wins. Requires subpixel search.
+    pub gradient_refinement: bool,
+    /// Charge coherent luma prediction errors in each 8×8 quadrant of
+    /// the P motion shortlist. Does not change the final RDO metric.
+    pub dc_penalty: bool,
     /// Select local 8×8 searches by residual cost and contrast. None probes all.
     pub partition_probe: Option<PartitionProbe>,
     /// Optional local brightness checks with separate moving skip budgets.
@@ -388,9 +413,17 @@ pub struct MotionTuning {
 impl Default for MotionTuning {
     fn default() -> Self {
         Self {
+            coherent_motion: false,
+            neighbour_seeds: false,
+            uniform_partitions: false,
+            spatial_predictor: false,
+            high_skip_cap: 16,
+            screening_floor: 0,
             scroll: None,
             quiet: None,
             projected_refinement: false,
+            gradient_refinement: false,
+            dc_penalty: false,
             partition_probe: None,
             moving_skip: None,
             temporal_seed: false,
@@ -420,6 +453,9 @@ impl Default for MotionTuning {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BPrediction {
+    /// Probe the inferred predictor before list searches, in units of
+    /// squared SATD bit price / 256 per sample. Zero disables the probe.
+    pub direct_skip: u8,
     /// Signalling cost of a single list.
     pub single: u8,
     /// Signalling cost of two lists.
@@ -439,6 +475,7 @@ impl Default for BPrediction {
     fn default() -> Self {
         Self {
             single: 16,
+            direct_skip: 0,
             bidirectional: 22,
             non_direct: 6,
             early_exit: 40,
@@ -539,10 +576,26 @@ impl Default for DisposableRepeat {
     }
 }
 
+/// Experimental P-picture 4×4 luma search for Recording with RDO at QP ≥ 12.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Inter4Rdo {
+    /// Keep scalar quantization and the existing whole-block discard.
+    #[default]
+    Off,
+    /// Reconstruct each candidate independently for comparison.
+    Full,
+    /// Reuse the unrounded inverse for bit-identical candidate evaluation.
+    Incremental,
+}
+
 /// Codec-local tuning. Start from the measured defaults and override individual values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Tuning {
+    /// Round independent Baseline slice boundaries up to whole macroblock
+    /// rows. Leaves an equal split unchanged and shortens the last slice
+    /// when the row count is not divisible by the slice count.
+    pub leading_rows: bool,
     /// Optional ABR debt recovery and soft feedback ceiling.
     pub abr: Option<AbrTuning>,
     /// B-picture motion and direction pricing.
@@ -564,6 +617,9 @@ pub struct Tuning {
     pub vbv_skip: Option<VbvSkip>,
     /// P prediction and early exit.
     pub motion: MotionTuning,
+    /// Try lowering each of the last four nonzero magnitudes independently.
+    /// Only active in Recording with RDO. Disabled by default.
+    pub inter4_rdo: Inter4Rdo,
     /// CABAC price for 8×8 inter coefficient decisions, in sixteenths of
     /// the RDO bit price. Zero keeps scalar rounding. Requires High RDO.
     pub inter8_rate: u8,
@@ -580,10 +636,12 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
+            leading_rows: false,
             abr: None,
             b_prediction: Default::default(),
             dependency_thresholds: [352, 704, 1408],
             b_dependency_strength: 0,
+            inter4_rdo: Inter4Rdo::Off,
             inter8_rate: 0,
             structural_rdo: 0,
             live_startup: None,
@@ -598,6 +656,87 @@ impl Default for Tuning {
 }
 
 impl Tuning {
+    /// ZeroLatency policy for independent CAVLC slices with ABR, mode
+    /// decision and subpixel motion. Does not change the coding tools.
+    pub fn zero_realtime() -> Self {
+        Self {
+            abr: Some(AbrTuning::default()),
+            motion: MotionTuning {
+                neighbour_seeds: true,
+                uniform_partitions: true,
+                projected_refinement: true,
+                quiet: Some(QuietSearch {
+                    min_exact: 64,
+                    ..Default::default()
+                }),
+                coarse: Some(CoarseSearch::default()),
+                cavlc_intra16: Some(2),
+                simple_skip_discount: 12,
+                vector_price_cap: 8,
+                p_vector_rate: 10,
+                early_exit_divisor: 16,
+                partition_threshold: 24,
+                partition_probe: Some(PartitionProbe {
+                    threshold: 16,
+                    floor: 6,
+                    contrast: 2,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Start from [Self::zero_realtime] and allow early selection of
+    /// coherent motion. Round Baseline slice boundaries up to keep the
+    /// bottom slice short. Residual coding stays enabled.
+    pub fn zero_fast() -> Self {
+        let mut policy = Self::zero_realtime();
+        policy.leading_rows = true;
+        policy.motion.coherent_motion = true;
+        policy
+    }
+
+    /// Experimental Live ABR policy measured with variance AQ, directional
+    /// intra, RDO and up to one B picture. Does not enable these tools.
+    pub fn live_balanced() -> Self {
+        Self {
+            abr: Some(AbrTuning {
+                floor_drop: 10,
+                soft_qp: 43,
+                release_percent: 88,
+                step_percent: 3,
+                recovery_frames: 48,
+            }),
+            motion: MotionTuning {
+                spatial_predictor: true,
+                high_skip_cap: 8,
+                screening_floor: 7,
+                zero_penalty: 3,
+                p_vector_rate: 11,
+                early_exit_divisor: 8,
+                partition_threshold: 144,
+                ..Default::default()
+            },
+            b_prediction: BPrediction {
+                direct_skip: 6,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Start from [Self::live_balanced] and add projected subpixel search,
+    /// gradient refinement and a penalty for coherent luma prediction errors.
+    /// Uses the same coding tools as the balanced policy.
+    pub fn live_refined() -> Self {
+        let mut tuning = Self::live_balanced();
+        tuning.motion.projected_refinement = true;
+        tuning.motion.gradient_refinement = true;
+        tuning.motion.dc_penalty = true;
+        tuning
+    }
+
     /// Experimental Live game policy. Charge three additional motion bit
     /// units for zero displacement. Does not enable coding tools or timing.
     pub fn live_game() -> Self {
@@ -659,6 +798,7 @@ impl H264Encoder {
             || tuning.disposable_repeat.is_some_and(|r| r.qp_delta > 51)
             || tuning.abr.is_some_and(|v| {
                 v.soft_qp > 51
+                    || v.floor_drop > 51
                     || v.recovery_frames == 0
                     || !(1..=100).contains(&v.release_percent)
                     || !(1..=100).contains(&v.step_percent)
@@ -701,6 +841,21 @@ impl H264Encoder {
                 .any(|&p| (i16::from(p) + i16::from(q.outer_b_delta)).unsigned_abs() > 51)
         {
             return Err(Error::Range);
+        }
+        let size = self.stream.media;
+        let count = self.bands.len() as u32;
+        if self.tools.entropy == crate::Entropy::Cavlc
+            && self.tuning.leading_rows != tuning.leading_rows
+            && !size.height.get().div_ceil(16).is_multiple_of(count)
+        {
+            // No submitted pictures survive a reset. Allocate both sets of
+            // neighbour margins from the new boundaries before installing them.
+            self.bands = crate::slices::Band::split_rows(
+                size,
+                (count as u8).try_into().map_err(|_| Error::Range)?,
+                false,
+                tuning.leading_rows,
+            )?;
         }
         self.rate.abr = tuning.abr;
         self.tuning = tuning;

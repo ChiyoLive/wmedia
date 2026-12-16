@@ -83,16 +83,43 @@ impl State {
 
     // Use the initial magnitude contexts for each nonzero, plus sign.
     pub(super) fn magnitude8(&self, n: u32) -> i64 {
-        let first = 256 + self.cost(304, n > 1);
+        self.magnitude(n, 303)
+    }
+
+    fn magnitude(&self, n: u32, level: usize) -> i64 {
+        let first = 256 + self.cost(level + 1, n > 1);
         if n == 1 {
             return first;
         }
-        let prefix = first + self.cost(308, true) * i64::from(n.min(15) - 2);
+        let prefix = first + self.cost(level + 5, true) * i64::from(n.min(15) - 2);
         if n < 15 {
-            prefix + self.cost(308, false)
+            prefix + self.cost(level + 5, false)
         } else {
             prefix + 256 * i64::from(1 + 2 * (n - 14).ilog2())
         }
+    }
+
+    // Frozen luma contexts, as for 8×8. All trials keep the block coded.
+    // Lowering a unit level removes its sign and magnitude. At the tail it
+    // also moves last_significant_coeff_flag past any intervening zeros.
+    pub(super) fn saving4(&self, pos: usize, n: u32, last: usize, previous: usize) -> i64 {
+        let bits = self.magnitude(n, 247);
+        if n > 1 {
+            return bits - self.magnitude(n - 1, 247);
+        }
+        if pos != last {
+            return bits + self.cost(134 + pos, true) + self.cost(195 + pos, false)
+                - self.cost(134 + pos, false);
+        }
+        let mut saving = bits + self.cost(195 + previous, false) - self.cost(195 + previous, true);
+        for i in previous + 1..last {
+            saving += self.cost(134 + i, false);
+        }
+        // Scan position 15 is inferred.
+        if last < 15 {
+            saving += self.cost(134 + last, true) + self.cost(195 + last, true);
+        }
+        saving
     }
 
     pub fn new(qp: u8, inter: bool) -> Self {
@@ -690,6 +717,44 @@ impl Writer<'_> {
             self.bypass(v < 0);
         }
         (ones + larger) as u8
+    }
+}
+
+#[test]
+fn saving4_matches_frozen_block_cost() {
+    for qp in [12, 27, 51] {
+        let state = State::new(qp, true);
+        let cost = |block: [u32; 16]| {
+            let end = block.iter().rposition(|&v| v != 0).unwrap();
+            let mut bits = 0;
+            for (i, &n) in block[..=end].iter().enumerate() {
+                if i < 15 {
+                    bits += state.cost(134 + i, n != 0);
+                    if n != 0 {
+                        bits += state.cost(195 + i, i == end);
+                    }
+                }
+                if n != 0 {
+                    bits += state.magnitude(n, 247);
+                }
+            }
+            bits
+        };
+        for last in 1..16 {
+            for previous in 0..last {
+                for pos in [last, previous] {
+                    for n in [1, 2, 3, 14, 15, 16, 30] {
+                        let mut block = [0; 16];
+                        block[previous] = 1;
+                        block[last] = 1;
+                        block[pos] = n;
+                        let before = cost(block);
+                        block[pos] -= 1;
+                        assert_eq!(state.saving4(pos, n, last, previous), before - cost(block));
+                    }
+                }
+            }
+        }
     }
 }
 

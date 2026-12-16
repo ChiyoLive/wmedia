@@ -4,6 +4,8 @@ use super::{Block, DspFns, Plane8, Sampling, Window};
 use std::arch::aarch64::*;
 
 pub(super) static TABLE: DspFns = DspFns {
+    gradient: super::gradient,
+    variance16: super::variance,
     forward8: super::SCALAR.forward8,
     inverse8: super::SCALAR.inverse8,
     luma: predict,
@@ -11,6 +13,7 @@ pub(super) static TABLE: DspFns = DspFns {
     chroma,
     predict_mb,
     cost_mb,
+    cost_dc: |a, b| super::add_dc(a, b, cost_mb(a, b)),
     intra_cost: super::intra_cost,
     chroma_levels: super::chroma_levels,
     levels,

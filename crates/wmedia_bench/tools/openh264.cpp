@@ -1,6 +1,8 @@
 // Standalone P2.6 comparison program. Never linked into the Rust workspace.
 #include <wels/codec_api.h>
 #include <chrono>
+#include <cstdio>
+#include <string>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -55,7 +57,9 @@ int main(int argc, char **argv) {
         e.iTargetBitrate != rate || e.fMaxFrameRate != 60 || e.bEnableAdaptiveQuant ||
         e.bUseLoadBalancing || e.bEnableSceneChangeDetect || e.iUsageType != CAMERA_VIDEO_REAL_TIME)
         return 8;
-    std::ifstream src(argv[1], std::ios::binary);
+    // Use one bulk read per frame on MSVC as well as on POSIX.
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> src(std::fopen(argv[1], "rb"), std::fclose);
+    if (!src) return 9;
     std::ofstream dst("stream.264", std::ios::binary), csv("latency.csv");
     csv << "frame,encode_ns,packet_bytes,pts,dts,idr\n";
     std::vector<unsigned char> buf(w*h*3/2);
@@ -69,7 +73,7 @@ int main(int argc, char **argv) {
     pic.pData[2] = pic.pData[1] + w*h/4;
     using namespace std::chrono;
     for (int i = 0; i < frames; ++i) {
-        if (!src.read(reinterpret_cast<char *>(buf.data()), buf.size())) return 9;
+        if (std::fread(buf.data(), 1, buf.size(), src.get()) != buf.size()) return 9;
         pic.uiTimeStamp = i*1000LL/60;
         SFrameBSInfo out{};
         auto start = steady_clock::now();

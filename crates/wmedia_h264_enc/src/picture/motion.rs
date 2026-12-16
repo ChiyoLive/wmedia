@@ -2,6 +2,18 @@ use super::{Component, Picture};
 use wmedia_core::Plane;
 use wmedia_dsp::h264::{Block, Plane8, Sampling};
 
+pub(super) enum Subpixel<'a> {
+    Off,
+    Search,
+    Cache(&'a mut super::LumaTrial),
+}
+
+impl From<bool> for Subpixel<'_> {
+    fn from(enabled: bool) -> Self {
+        if enabled { Self::Search } else { Self::Off }
+    }
+}
+
 /// Quarter-luma units throughout prediction, filtering and bitstream syntax.
 #[derive(Default, Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) struct Mv(pub i32, pub i32);
@@ -98,7 +110,7 @@ fn vector_cost(mv: Mv, predictor: Mv, price: u32, zero_penalty: i8, sparse: bool
     } else {
         u32::from(zero_penalty.min(0).unsigned_abs())
     };
-    let cost = price * (2 * ((dx * 2 + 1).ilog2() + (dy * 2 + 1).ilog2()) + surcharge);
+    let cost = price * (2 * super::decision::vector_width(dx, dy) + surcharge);
     if sparse { cost.div_ceil(4) } else { cost }
 }
 
@@ -456,7 +468,7 @@ impl Picture {
         reference: &'a Picture,
         plane: Plane<'_>,
         [x, y]: [usize; 2],
-        subpixel: bool,
+        mut subpixel: Subpixel<'_>,
         qp: u8,
         path: Option<(&crate::lookahead::MotionPath<'_>, usize)>,
     ) -> Prediction<'a> {
@@ -491,9 +503,75 @@ impl Picture {
         let coded = r.coded();
         let mut best = Mv::default();
         let mut lowest = u32::MAX;
+        // A nonzero skip vector shared by the touching neighbours can
+        // describe coherent translation. Require a low mean absolute
+        // error on all pixels before accepting it. This chooses motion
+        // only. Chroma and residuals are still coded.
+        if self.search_policy.coherent_motion
+            && self.independent
+            && !self.high
+            && let Subpixel::Cache(ref mut trial) = subpixel
+            && skip != Mv::default()
+            && skip == predictor
+            && x > 0
+            && y > 0
+            && width == 16
+            && height == 16
+            && self.motion[index - 1].is_some_and(|v| v[1] == skip)
+            && self.motion[index - r.stride / 16].is_some_and(|v| v[2] == skip)
+            && x + 16 < r.stride
+            && self.motion[index - r.stride / 16 + 1].is_some_and(|v| v[2] == skip)
+        {
+            // SAD is a sum over all 256 samples. Allow a mean error
+            // of one capped search price, including equality.
+            let bound = price * 256;
+            let cached = trial.skip_mv == Some(skip);
+            let sad = if cached {
+                let pred = Plane8::new(
+                    Plane {
+                        data: trial.skip_pred.as_flattened(),
+                        stride: 16,
+                    },
+                    16,
+                    16,
+                )
+                .unwrap();
+                r.dsp
+                    .luma_sad(source, pred, [0; 2], Sampling::Full, bound + 1)
+            } else if (skip.0 | skip.1) & 3 == 0 {
+                let pos = [
+                    (4 * x as i32 + skip.0) as usize,
+                    (4 * (y + r.origin) as i32 + skip.1) as usize,
+                ];
+                r.dsp
+                    .luma_sad(source, coded, pos, Sampling::Full, bound + 1)
+            } else {
+                None
+            };
+            if let Some(sad) = sad
+                && sad <= bound
+            {
+                if cached {
+                    trial.load(&self.y, plane, x, y);
+                    trial.mv = Some(skip);
+                    trial.pred = trial.skip_pred;
+                }
+                return Prediction {
+                    index: Reference::Implicit,
+                    reference,
+                    mv: [skip; 4],
+                    mvd: [Mv::default(); 4],
+                    shape: Shape::Whole,
+                    skip,
+                    simple: true,
+                    exact_luma: sad == 0,
+                };
+            }
+        }
         // Bounded diamond search. Every candidate covers a complete padded MB.
+        let integer = |mv: Mv| Mv((mv.0 + 2) & !3, (mv.1 + 2) & !3);
         let evaluate = |mv: Mv, best: &mut Mv, lowest: &mut u32| {
-            let mv = Mv((mv.0 + 2) & !3, (mv.1 + 2) & !3);
+            let mv = integer(mv);
             let rx = (x as i32 + mv.0 / 4) as usize;
             let ry = ((y + r.origin) as i32 + mv.1 / 4) as usize;
             if rx > r.stride - 16
@@ -523,21 +601,50 @@ impl Picture {
             *best = mv;
             *lowest = cost;
         };
-        evaluate(predictor, &mut best, &mut lowest);
-        if predictor != Mv::default() {
+        // Distinct quarter-pixel hints can alias the same integer position.
+        // Its SAD and vector penalty are identical, and the bound only falls.
+        let seed = integer(predictor);
+        evaluate(seed, &mut best, &mut lowest);
+        if seed != Mv::default() {
             evaluate(Mv::default(), &mut best, &mut lowest);
         }
         let hint = self.hints[x / STRIP];
         if self.priced_search()
             && lowest > price * 48
             && let Some(mvs) = reference.motion[index]
-            && mvs[0] != predictor
-            && mvs[0] != Mv::default()
+            && integer(mvs[0]) != seed
+            && integer(mvs[0]) != Mv::default()
         {
             evaluate(mvs[0], &mut best, &mut lowest);
         }
-        if self.priced_search() && hint != Mv::default() && hint != predictor {
+        if self.priced_search() && integer(hint) != Mv::default() && integer(hint) != seed {
             evaluate(hint, &mut best, &mut lowest);
+        }
+        // Adapted from WelsMdP16x16 in Cisco OpenH264 v2.7.0
+        // (Copyright (c) 2009-2013, Cisco Systems, see LICENSE-OpenH264).
+        // Use the touching partitions of the committed neighbours. Do not
+        // cross a slice boundary or replace High's larger candidate set.
+        if self.search_policy.neighbour_seeds
+            && self.independent
+            && !self.high
+            && lowest > price * 48
+        {
+            let cols = r.stride / 16;
+            let left = (x != 0)
+                .then(|| self.motion[index - 1])
+                .flatten()
+                .map(|v| v[1]);
+            let above = (y != 0)
+                .then(|| self.motion[index - cols])
+                .flatten()
+                .map(|v| v[2]);
+            let mut last = Mv::default();
+            for mv in [left, above].into_iter().flatten().map(integer) {
+                if mv != seed && mv != integer(hint) && mv != Mv::default() && mv != last {
+                    evaluate(mv, &mut best, &mut lowest);
+                    last = mv;
+                }
+            }
         }
         // At a motion boundary the median can hide the vector of the
         // moving object. Seed the diamond on both sides of that boundary.
@@ -571,9 +678,10 @@ impl Picture {
             ]
             .into_iter()
             .flatten()
+            .map(integer)
             {
-                if candidate != predictor
-                    && candidate != hint
+                if candidate != seed
+                    && candidate != integer(hint)
                     && candidate != best
                     && candidate != Mv::default()
                 {
@@ -698,14 +806,18 @@ impl Picture {
                 evaluate(candidate, &mut best, &mut lowest);
             }
         }
-        if subpixel && lowest > simple_limit {
+        if !matches!(subpixel, Subpixel::Off) && lowest > simple_limit {
+            let cache = match subpixel {
+                Subpixel::Cache(t) if width == 16 && height == 16 => Some(t),
+                _ => None,
+            };
             best = reference.refine(
                 source,
                 [x, y],
                 best,
                 predictor,
                 lowest,
-                (price, &self.search_policy),
+                (price, &self.search_policy, cache),
             );
         }
         Prediction {
@@ -731,16 +843,41 @@ impl Picture {
         integer: Mv,
         predictor: Mv,
         limit: u32,
-        (price, policy): (u32, &crate::tuning::MotionTuning),
+        (price, policy, mut cache): (
+            u32,
+            &crate::tuning::MotionTuning,
+            Option<&mut super::LumaTrial>,
+        ),
     ) -> Mv {
         let coded = self.y.coded();
         let centre = [
             (x as i32 + integer.0 / 4) as usize,
             ((y + self.y.origin) as i32 + integer.1 / 4) as usize,
         ];
-        let axial = self.y.dsp.axial_costs(source, coded, centre);
-        let cross = self.y.dsp.staggered_cross(source, coded, centre);
-        let cost = |mv: Mv, sparse: bool, stop: u32| {
+        // The projected search always needs three-quarter phases. The
+        // greedy search usually needs only the smaller cross. Request
+        // at most one batch even on targets providing both kernels.
+        let projected = policy.projected_refinement || policy.gradient_refinement;
+        let cross = if projected {
+            None
+        } else {
+            self.y.dsp.staggered_cross(source, coded, centre)
+        };
+        let axial = if cross.is_none() {
+            self.y.dsp.axial_costs(source, coded, centre)
+        } else {
+            None
+        };
+        // Only the interior kernel guarantees every axial offset fits.
+        // The padded batch shares one replicated border but still goes
+        // through the per-candidate position and slice checks below.
+        let interior = axial.is_some();
+        let axial = if projected && !interior {
+            self.y.dsp.padded_axial_costs(source, coded, centre)
+        } else {
+            axial
+        };
+        let mut cost = |mv: Mv, sparse: bool, stop: u32| {
             let (rx, ry) = (4 * x as i32 + mv.0, 4 * (y + self.y.origin) as i32 + mv.1);
             if rx < 0
                 || ry < 0
@@ -761,8 +898,7 @@ impl Picture {
             if bias >= stop {
                 return stop;
             }
-            // AVX2 batches half and quarter steps, NEON also batches
-            // three-quarter steps. Reuse either batch for shifted probes.
+            // Reuse either batch for shifted probes.
             if sparse && let Some(ref scores) = cross {
                 let slot = match mv.minus(integer) {
                     Mv(0, 0) => Some(0),
@@ -792,6 +928,39 @@ impl Picture {
                     return bias + u32::from(scores[i as usize]);
                 }
             }
+            // The full-grid winner is the first predictor in the SATD
+            // shortlist. Retain its interpolated samples, including across
+            // later projected candidates that fail the strict SAD bound.
+            if !sparse
+                && (rx | ry) & 3 != 0
+                && let Some(t) = cache.as_deref_mut()
+            {
+                let mut pixels = [[0; 16]; 16];
+                if t.skip_mv == Some(mv) {
+                    pixels = t.skip_pred;
+                } else {
+                    self.y
+                        .dsp
+                        .luma_16x16(coded, [rx as usize, ry as usize], &mut pixels)
+                        .expect("validated full block");
+                }
+                let plane = Plane {
+                    data: pixels.as_flattened(),
+                    stride: 16,
+                };
+                let tile = Plane8::new(plane, 16, 16).unwrap();
+                let score = bias
+                    + self
+                        .y
+                        .dsp
+                        .luma_sad(source, tile, [0; 2], Sampling::Full, stop - bias)
+                        .unwrap();
+                if score < stop {
+                    t.pred = pixels;
+                    t.mv = Some(mv);
+                }
+                return score;
+            }
             bias + self
                 .y
                 .dsp
@@ -804,8 +973,29 @@ impl Picture {
                 )
                 .expect("bounded fractional candidate")
         };
-        if policy.projected_refinement {
-            return projected_motion(integer, predictor, limit, cost);
+        if projected {
+            let gradient = || {
+                if !policy.gradient_refinement {
+                    return None;
+                }
+                let [dx, dy] = self.y.dsp.gradient_offset(source, coded, centre)?;
+                Some(Mv(integer.0 + dx, integer.1 + dy))
+            };
+            // The batch guarantees a three-pixel filter halo. With the
+            // full cross inside the motion range too, every sparse probe
+            // is valid and its slot is known without decoding the offset.
+            if let Some(scores) = axial
+                && interior
+                && integer.0.abs() + 3 <= 4 * self.range()
+                && integer.1.abs() + 3 <= 4 * self.vertical_range()
+            {
+                let shortlist = projected_axes(integer, |mv, _, i| {
+                    u32::from(scores[i])
+                        + vector_cost(mv, predictor, price, policy.zero_penalty, true)
+                });
+                return verify_axes(integer, predictor, limit, shortlist, cost, gradient);
+            }
+            return projected_motion(integer, predictor, limit, cost, gradient);
         }
         let mut best = integer;
         let mut score = cost(best, true, u32::MAX);
@@ -852,20 +1042,29 @@ fn projected_motion(
     predictor: Mv,
     limit: u32,
     mut cost: impl FnMut(Mv, bool, u32) -> u32,
+    gradient: impl FnOnce() -> Option<Mv>,
 ) -> Mv {
-    let centre = cost(integer, true, u32::MAX);
+    let shortlist = projected_axes(integer, |mv, bound, _| cost(mv, true, bound));
+    verify_axes(integer, predictor, limit, shortlist, cost, gradient)
+}
+
+#[inline]
+fn projected_axes(integer: Mv, mut cost: impl FnMut(Mv, u32, usize) -> u32) -> [Mv; 2] {
+    let centre = cost(integer, u32::MAX, 0);
     let mut score = centre;
     let mut best = integer;
     let mut projected = integer;
     for horizontal in [true, false] {
         let mut axis = centre;
-        for d in [-2, 2, -1, 1, -3, 3] {
+        // The batch stores triples of increasing distance in left,
+        // right, up, down order. Preserve half-pel priority on ties.
+        for (d, i) in [(-2, 2), (2, 5), (-1, 1), (1, 4), (-3, 3), (3, 6)] {
             let mv = if horizontal {
                 Mv(integer.0 + d, integer.1)
             } else {
                 Mv(integer.0, integer.1 + d)
             };
-            let value = cost(mv, true, axis);
+            let value = cost(mv, axis, if horizontal { i } else { i + 6 });
             if value < axis {
                 axis = value;
                 if horizontal {
@@ -880,6 +1079,18 @@ fn projected_motion(
             }
         }
     }
+    [best, projected]
+}
+
+#[inline]
+fn verify_axes(
+    integer: Mv,
+    predictor: Mv,
+    limit: u32,
+    [best, projected]: [Mv; 2],
+    mut cost: impl FnMut(Mv, bool, u32) -> u32,
+    gradient: impl FnOnce() -> Option<Mv>,
+) -> Mv {
     let mut winner = integer;
     let mut bound = limit;
     let choices = [best, projected, predictor];
@@ -893,6 +1104,18 @@ fn projected_motion(
             bound = c;
         }
     }
+    // An axial winner can miss a second component along a slanted edge.
+    // Solve the coupled system only then. Keep the original verification
+    // metric and tie order, including when the proposal aliases a prior trial.
+    if winner != integer
+        && winner == best
+        && let Some(mv) = gradient()
+        && mv != integer
+        && !choices.contains(&mv)
+        && cost(mv, false, bound) < bound
+    {
+        return mv;
+    }
     winner
 }
 
@@ -901,24 +1124,72 @@ fn projected_motion_checks_diagonal_and_predictor_once_and_keeps_ties() {
     let origin = Mv(4, 8);
     let diagonal = Mv(5, 6);
     let mut verified = Vec::new();
-    let winner = projected_motion(origin, diagonal, 50, |mv, sparse, _| {
-        if sparse {
-            return match mv {
-                Mv(5, 8) => 10,
-                Mv(4, 6) => 11,
-                _ => 20,
-            };
-        }
-        verified.push(mv);
-        if mv == diagonal { 49 } else { 50 }
-    });
+    let winner = projected_motion(
+        origin,
+        diagonal,
+        50,
+        |mv, sparse, _| {
+            if sparse {
+                return match mv {
+                    Mv(5, 8) => 10,
+                    Mv(4, 6) => 11,
+                    _ => 20,
+                };
+            }
+            verified.push(mv);
+            if mv == diagonal { 49 } else { 50 }
+        },
+        || panic!("a diagonal already won"),
+    );
     assert_eq!(verified, [Mv(5, 8), diagonal]);
     assert_eq!(winner, diagonal);
     for cost in [50, u32::MAX] {
         assert_eq!(
-            projected_motion(origin, diagonal, 50, |_, _, _| cost),
+            projected_motion(
+                origin,
+                diagonal,
+                50,
+                |_, _, _| cost,
+                || panic!("integer retained")
+            ),
             origin
         );
+    }
+}
+
+#[test]
+fn gradient_trial_requires_a_new_vector_and_strict_improvement() {
+    let origin = Mv(4, 8);
+    let axis = Mv(5, 8);
+    let proposal = Mv(6, 9);
+    for (extra, score, expected, checks) in [
+        (None, 0, axis, 1),
+        (Some(origin), 0, axis, 1),
+        (Some(axis), 0, axis, 1),
+        (Some(proposal), 30, axis, 2),
+        (Some(proposal), 29, proposal, 2),
+    ] {
+        let mut verified = 0;
+        let winner = projected_motion(
+            origin,
+            origin,
+            50,
+            |mv, sparse, limit| {
+                if sparse {
+                    return if mv == axis { 1 } else { 10 };
+                }
+                verified += 1;
+                if mv == axis {
+                    assert_eq!(limit, 50);
+                    30
+                } else {
+                    assert_eq!((mv, limit), (proposal, 30));
+                    score
+                }
+            },
+            || extra,
+        );
+        assert_eq!((winner, verified), (expected, checks));
     }
 }
 
@@ -955,6 +1226,140 @@ impl Component {
 }
 
 #[test]
+fn coherent_motion_requires_neighbours_and_a_full_match_within_budget() {
+    use super::LumaTrial;
+    let size = wmedia_core::Video {
+        width: 64.try_into().unwrap(),
+        height: 48.try_into().unwrap(),
+    };
+    for dsp in [
+        wmedia_dsp::h264::DspFns::scalar(),
+        wmedia_dsp::h264::DspFns::detect(),
+    ] {
+        let mut reference = Picture::new(size, dsp);
+        let mut current = Picture::new(size, dsp);
+        reference.independent = true;
+        current.independent = true;
+        reference.y.pixels.fill(100);
+        current.search_policy = crate::Tuning::zero_fast().motion;
+        let mut test = |mv: Mv, diff: u8, outlier: Option<usize>, enabled: bool| {
+            current.search_policy.coherent_motion = enabled;
+            current.motion.fill(Some([mv; 4]));
+            if let Some(index) = outlier {
+                current.motion[index] = Some([Mv(mv.0 + 4, mv.1); 4]);
+            }
+            let values = [100 + diff; 64 * 48];
+            let plane = Plane {
+                data: &values,
+                stride: 64,
+            };
+            let uv = Plane {
+                data: &[0; 32 * 24],
+                stride: 32,
+            };
+            let mut trial = LumaTrial::default();
+            assert_eq!(
+                current.probe_skip(&reference, [plane, uv, uv], 5, 24, 0, &mut trial),
+                None
+            );
+            assert_eq!(trial.skip_mv, ((mv.0 | mv.1) & 3 != 0).then_some(mv));
+            let found = current.search(
+                &reference,
+                plane,
+                [16, 16],
+                Subpixel::Cache(&mut trial),
+                24,
+                None,
+            );
+            assert_eq!(found.skip, mv);
+            if found.simple {
+                assert_eq!(found.mv, [mv; 4]);
+                assert!(!found.exact_luma);
+                trial.complete(&current.y, plane, 16, 16, found);
+                assert_eq!(trial.pred, [[100; 16]; 16]);
+                assert_eq!(trial.src, [[100 + diff; 16]; 16]);
+            }
+            found.simple
+        };
+        for mv in [Mv(4, 0), Mv(-1, 2)] {
+            // At QP 24 the search price is four. Check equality and
+            // the first integer error over the budget on both backends.
+            assert!(test(mv, 4, None, true));
+            assert!(!test(mv, 5, None, true));
+            for neighbour in [4, 1, 2] {
+                assert!(!test(mv, 2, Some(neighbour), true));
+            }
+            assert!(!test(mv, 2, None, false));
+        }
+        assert!(!test(Mv::default(), 2, None, true));
+    }
+}
+
+#[test]
+fn fractional_trial_matches_uncached_search_and_prediction() {
+    use super::LumaTrial;
+    use wmedia_dsp::h264::DspFns;
+    let size = wmedia_core::Video {
+        width: 62.try_into().unwrap(),
+        height: 58.try_into().unwrap(),
+    };
+    for dsp in [DspFns::scalar(), DspFns::detect()] {
+        let mut reference = Picture::new(size, dsp);
+        let mut current = Picture::new(size, dsp);
+        let mut seed = 37u32;
+        for v in reference.y.pixels.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (seed >> 24) as u8;
+        }
+        for (projected, gradient) in [(false, false), (true, false), (false, true)] {
+            current.search_policy.projected_refinement = projected;
+            current.search_policy.gradient_refinement = gradient;
+            let mut hits = 0;
+            for (x, y) in [(16, 16), (0, 0), (48, 48)] {
+                for (a, b) in [(1, 0), (0, 2), (3, 1), (2, 2), (0, 0)] {
+                    let pos = [4 * x + a, 4 * y + b];
+                    let mut block = [[0; 16]; 16];
+                    dsp.luma_16x16(reference.y.coded(), pos, &mut block)
+                        .unwrap();
+                    let mut data = [0; 67 * 64];
+                    for (j, row) in block.iter().enumerate() {
+                        let off = (y + j) * 67 + x;
+                        data[off..off + 16].copy_from_slice(row);
+                    }
+                    let plane = Plane {
+                        data: &data,
+                        stride: 67,
+                    };
+                    let expected =
+                        current.search(&reference, plane, [x, y], Subpixel::Search, 20, None);
+                    let mut trial = LumaTrial::default();
+                    let found = current.search(
+                        &reference,
+                        plane,
+                        [x, y],
+                        Subpixel::Cache(&mut trial),
+                        20,
+                        None,
+                    );
+                    assert_eq!(found.mv, expected.mv);
+                    let mv = found.mv[0];
+                    if x == 48 || (mv.0 | mv.1) & 3 == 0 {
+                        assert_eq!(trial.mv, None);
+                    } else {
+                        hits += 1;
+                        assert_eq!(trial.mv, Some(mv));
+                        let mut fresh = LumaTrial::default();
+                        fresh.complete(&current.y, plane, x, y, expected);
+                        assert_eq!(trial.pred, fresh.pred);
+                    }
+                }
+            }
+            assert!(hits > 0);
+        }
+    }
+}
+
+#[test]
 fn shared_hint_recovers_long_pan_without_widening_local_probes() {
     use wmedia_core::Video;
     let size = Video {
@@ -980,7 +1385,7 @@ fn shared_hint_recovers_long_pan_without_widening_local_probes() {
     reference.high = true;
     current.prepare_motion(plane, &reference, false);
     assert_eq!(current.hints[0], Mv(-100, 0));
-    let candidate = current.search(&reference, plane, [64, 48], true, 30, None);
+    let candidate = current.search(&reference, plane, [64, 48], Subpixel::Search, 30, None);
     assert_eq!(candidate.mv, [Mv(-100, 0); 4]);
 }
 
@@ -1016,7 +1421,7 @@ fn motion_crosses_slice_edges_but_reconstruction_keeps_local_rows() {
                     stride: 16,
                 },
                 [0, 0],
-                true,
+                Subpixel::Search,
                 20,
                 None,
             );
@@ -1025,6 +1430,49 @@ fn motion_crosses_slice_edges_but_reconstruction_keeps_local_rows() {
             let idx = if offset < 0 { 0 } else { 12 };
             assert_eq!(uv[idx], i32::from(255 - value));
         }
+    }
+}
+
+#[test]
+fn independent_search_tries_both_touching_vectors_when_the_median_is_zero() {
+    let size = wmedia_core::Video {
+        width: 96.try_into().unwrap(),
+        height: 48.try_into().unwrap(),
+    };
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let mut reference = Picture::new(size, dsp);
+    let mut current = Picture::new(size, dsp);
+    current.independent = true;
+    reference.independent = true;
+    let mut noise = 17u32;
+    // Stay below the poor-match fallback. A 29-pixel shift is beyond
+    // four diamond moves at every scale (4 * (4 + 2 + 1) pixels).
+    for pixel in reference.y.pixels.iter_mut() {
+        noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+        *pixel = (noise >> 27) as u8;
+    }
+    let mut shifted = reference.y.pixels.to_vec();
+    for row in shifted.as_chunks_mut::<96>().0 {
+        row.rotate_left(29);
+    }
+    let plane = Plane {
+        data: &shifted,
+        stride: 96,
+    };
+    let zero = Mv::default();
+    let shift = Mv(29 * 4, 0);
+    let search = |p: &mut Picture| {
+        p.search(&reference, plane, [32, 16], Subpixel::Off, 18, None)
+            .mv
+    };
+    for (index, part) in [(7, 1), (2, 2)] {
+        current.motion.fill(Some([zero; 4]));
+        current.motion[index].as_mut().unwrap()[part] = shift;
+        assert_eq!(current.predictors(8), (zero, zero));
+        current.search_policy.neighbour_seeds = false;
+        assert_ne!(search(&mut current), [shift; 4]);
+        current.search_policy.neighbour_seeds = true;
+        assert_eq!(search(&mut current), [shift; 4]);
     }
 }
 
@@ -1060,7 +1508,8 @@ fn motion_boundary_can_recover_a_non_median_translation() {
     current.motion[idx - 6] = Some([zero; 4]);
     current.motion[idx - 5] = Some([shift; 4]);
     assert_eq!(current.predictors(idx), (zero, zero));
-    let search = |p: &mut Picture, r: &Picture| p.search(r, plane, [32, 16], true, 30, None).mv;
+    let search =
+        |p: &mut Picture, r: &Picture| p.search(r, plane, [32, 16], Subpixel::Search, 30, None).mv;
     assert_eq!(search(&mut current, &reference), [shift; 4]);
     current.motion[idx - 5] = None;
     reference.motion[idx + 1] = Some([shift; 4]);
@@ -1151,7 +1600,7 @@ fn scroll_hint_crosses_both_slice_boundaries_with_odd_distance_and_stride() {
         let expected = Mv(0, dy * 4);
         assert_eq!(current.hints[0], expected);
         let y = if dy < 0 { 0 } else { 112 };
-        let p = current.search(&middle, plane, [16, y], true, 26, None);
+        let p = current.search(&middle, plane, [16, y], Subpixel::Search, 26, None);
         assert_eq!(p.mv, [expected; 4]);
         current.prepare_motion(middle.y.view(), &middle, false);
         assert_eq!(current.hints[0], Mv::default());

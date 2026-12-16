@@ -6,16 +6,34 @@ use super::{
 use wmedia_core::Plane;
 use wmedia_dsp::h264::{Block, Luma16, satd};
 
+#[inline]
+pub(super) fn vector_width(dx: u32, dy: u32) -> u32 {
+    // floor(log2(2|v|+1)) is the bit width of |v|, including zero.
+    64 - dx.leading_zeros() - dy.leading_zeros()
+}
+
 pub(super) fn bits(mv: Mv) -> u32 {
-    [mv.0, mv.1]
-        .into_iter()
-        .map(|v| 1 + 2 * (2 * v.unsigned_abs() + 1).ilog2())
-        .sum()
+    2 + 2 * vector_width(mv.0.unsigned_abs(), mv.1.unsigned_abs())
 }
 
 pub(super) fn lambda(qp: u8) -> u32 {
     // Approximately double the bit price every six QP steps.
     (([16, 18, 20, 23, 25, 29][usize::from(qp % 6)] << (qp / 6)) + 32) >> 6
+}
+
+// Adapted from MdInterAnalysisVaaInfo_c and WelsMdInterFinePartitionVaa
+// in OpenH264 v2.7.0. Copyright (c) 2009-2013, Cisco Systems.
+// See LICENSE-OpenH264 for the BSD-2-Clause terms. Use the existing SATD
+// of the winning motion prediction instead of a separate co-located SAD
+// pass. Keep the original per-pixel truncation and sum of squared deviations.
+#[inline]
+fn uniform_residual(costs: [u32; 4], total: u32) -> bool {
+    let mean = total >> 8;
+    costs
+        .into_iter()
+        .map(|cost| (cost >> 6).abs_diff(mean).pow(2))
+        .sum::<u32>()
+        < 20
 }
 
 pub(super) struct Decision<'a> {
@@ -78,6 +96,16 @@ impl Picture {
             .unwrap_or_else(|| Mv::matching([a, b, c], older, y == 0))
     }
 
+    // Compare vectors from both P references with the same distortion measure.
+    #[inline]
+    fn motion_distortion(&self, src: &Luma16, dst: &Luma16) -> [u32; 4] {
+        if self.search_policy.dc_penalty {
+            self.y.dsp.satd_dc_16x16(src, dst)
+        } else {
+            self.y.dsp.satd_16x16(src, dst)
+        }
+    }
+
     pub(super) fn decide<'a>(
         &self,
         plane: Plane<'_>,
@@ -99,12 +127,15 @@ impl Picture {
         let cols = self.y.stride / 16;
         let (x, y) = (idx % cols * 16, idx / cols * 16);
         let price = lambda(qp).max(1);
-        trial.mv = Some(p.mv[0]);
         trial.load(&self.y, plane, x, y);
         let src = &trial.src;
         let reference = &p.reference.y;
         let coded = reference.coded();
         let score = |v: Mv, dst: &mut Luma16| {
+            if trial.skip_mv == Some(v) {
+                *dst = trial.skip_pred;
+                return self.motion_distortion(src, dst);
+            }
             let pos = [
                 (x as i32 * 4 + v.0) as usize,
                 ((y + reference.origin) as i32 * 4 + v.1) as usize,
@@ -113,13 +144,19 @@ impl Picture {
                 .dsp
                 .luma_16x16(coded, pos, dst)
                 .expect("bounded motion candidate");
-            reference.dsp.satd_16x16(src, dst)
+            self.motion_distortion(src, dst)
         };
         let mut scratch = [[0; 16]; 16];
-        // Whole-block winner, zero, skip, four shared hints, four local searches.
-        let mut candidates = [(Mv::default(), [0; 4]); 3 + 4 + 4];
+        // Whole-block winner, zero, skip, predictor, four hints, four local searches.
+        let mut candidates = [(Mv::default(), [0; 4]); 4 + 4 + 4];
         let mut count = 1;
-        candidates[0] = (p.mv[0], score(p.mv[0], &mut trial.pred));
+        let initial = if trial.mv == Some(p.mv[0]) {
+            self.motion_distortion(src, &trial.pred)
+        } else {
+            score(p.mv[0], &mut trial.pred)
+        };
+        trial.mv = Some(p.mv[0]);
+        candidates[0] = (p.mv[0], initial);
         let distortion = candidates[0].1.iter().sum::<u32>();
         if distortion == 0 && p.mv[0] == p.skip {
             return clear(p);
@@ -140,15 +177,26 @@ impl Picture {
         };
         add(Mv::default());
         add(p.skip);
+        // search() already encoded the whole-block predictor in the MVD.
+        // Save it before subsequent shapes replace the winner.
+        let whole_predictor = p.mv[0].minus(p.mvd[0]);
+        if self.search_policy.spatial_predictor {
+            add(whole_predictor);
+        }
         // Expensive blocks can nominate independent integer offsets for each
         // quadrant. Reuse the same SATD matrix for all four partition shapes.
+        let screen_price = price.max(u32::from(self.search_policy.screening_floor));
         let detailed = distortion
-            > price
+            > screen_price
                 * if self.priced_search() {
                     u32::from(self.search_policy.partition_threshold)
                 } else {
                     48
-                };
+                }
+            && !(self.search_policy.uniform_partitions
+                && self.independent
+                && !self.high
+                && uniform_residual(costs, distortion));
         if detailed {
             // A vector rejected for the whole block can still explain
             // one partition, even beyond the local search radius.
@@ -239,7 +287,11 @@ impl Picture {
             let mut motion = [Mv::default(); 4];
             let mut delta = motion;
             for &part in shape.starts() {
-                let pred = self.partition_predictor(idx, shape, part, motion, false);
+                let pred = if shape == Shape::Whole {
+                    whole_predictor
+                } else {
+                    self.partition_predictor(idx, shape, part, motion, false)
+                };
                 let covers = |i: usize| match shape {
                     Shape::Whole => true,
                     Shape::Horizontal => i / 2 == part / 2,
@@ -301,7 +353,7 @@ impl Picture {
         }
         // Evaluate intra against the original inner edges before committing
         // pixels. Actual Intra4x4 prediction uses reconstructed neighbours.
-        if best <= price * u32::from(self.search_policy.intra_threshold) {
+        if best <= screen_price * u32::from(self.search_policy.intra_threshold) {
             return clear(p);
         }
         let intra = self.y.intra_cost(src, [x, y], price, best);
@@ -467,16 +519,27 @@ impl Component {
 // Compare leaving the predictor untouched with coding its quantized residual.
 // Approximate signalling cost by significance, sign and level magnitude.
 pub(super) fn discard(residual: Block, recon: Block, levels: &Block, price: u32) -> bool {
+    // ||r||² - ||r-d||² = d·(2r-d). Each magnitude v contributes
+    // twice its bit width. Since width(v) <= v, an L1 reduction can
+    // prove that coding wins without counting the bits of every level.
     let mut gain = 0;
-    let mut rate = 2;
+    let mut magnitude = 0;
     for i in 0..16 {
-        let v = levels[i].unsigned_abs();
-        if v != 0 {
-            rate += 2 + 2 * v.ilog2();
-        }
-        gain += residual[i].pow(2) - (residual[i] - recon[i]).pow(2);
+        gain += recon[i] * (2 * residual[i] - recon[i]);
+        magnitude += levels[i].unsigned_abs();
     }
-    gain <= (price * price * rate) as i32
+    let cost = 2 * price * price;
+    if gain <= 0 {
+        return true;
+    }
+    if gain as u32 > cost.saturating_mul(1 + magnitude) {
+        return false;
+    }
+    let width = levels
+        .iter()
+        .map(|v| 32 - v.unsigned_abs().leading_zeros())
+        .sum::<u32>();
+    gain as u32 <= cost * (1 + width)
 }
 
 impl Picture {
@@ -533,7 +596,7 @@ impl Picture {
             r.dsp
                 .luma_16x16(r.coded(), [rx as usize, ry as usize], &mut dst)
                 .expect("bounded older reference");
-            let cost = rate + r.dsp.satd_16x16(src, &dst).into_iter().sum::<u32>();
+            let cost = rate + self.motion_distortion(src, &dst).into_iter().sum::<u32>();
             if cost < best {
                 best = cost;
                 winner = Some(Prediction {
@@ -556,6 +619,92 @@ impl Picture {
 mod tests {
     use super::*;
     use wmedia_core::Video;
+
+    #[test]
+    fn partition_screen_uses_per_pixel_errors_and_keeps_the_boundary() {
+        let uniform = |costs: [u32; 4]| uniform_residual(costs, costs.into_iter().sum());
+        assert!(uniform([0; 4]));
+        assert!(uniform([4096; 4]));
+        assert!(uniform([7, 1, 4, 4].map(|v| 64 * v + 63)));
+        // The squared deviations sum to 20. Keep searching at equality.
+        assert!(!uniform([7, 1, 5, 3].map(|v| 64 * v)));
+        assert!(!uniform([0, 0, 0, 4096]));
+    }
+
+    #[test]
+    fn bit_width_matches_signed_vector_code_length() {
+        for n in -4096..=4096 {
+            let mv = Mv(n, n / 3);
+            let length = |x: i32| 1 + 2 * (2 * x.unsigned_abs() + 1).ilog2();
+            assert_eq!(bits(mv), length(mv.0) + length(mv.1));
+        }
+    }
+
+    #[test]
+    fn whole_predictor_reuse_handles_edges_and_mixed_references() {
+        let size = Video {
+            width: 48.try_into().unwrap(),
+            height: 32.try_into().unwrap(),
+        };
+        let mut picture = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        // Every neighbour can be intra, a recent reference or an older one.
+        for mut code in 0..3usize.pow(6) {
+            for i in 0..6 {
+                let kind = code % 3;
+                code /= 3;
+                picture.meta[i].older = kind == 2;
+                picture.motion[i] = (kind != 0).then(|| {
+                    std::array::from_fn(|part| {
+                        let v = (i * 4 + part) as i32;
+                        Mv(v - 7, 12 - v)
+                    })
+                });
+            }
+            for i in 0..6 {
+                let pred =
+                    picture.partition_predictor(i, Shape::Whole, 0, [Mv::default(); 4], false);
+                assert_eq!(picture.predictors(i).0, pred);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_gain_matches_direct_squared_errors() {
+        use crate::quant::Quant;
+        let mut seed = 23u32;
+        for qp in 0..=51 {
+            let q = Quant::new(qp);
+            for shift in 0..=8 {
+                for _ in 0..16 {
+                    let residual = std::array::from_fn(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        ((seed % 511) as i32 - 255) >> shift
+                    });
+                    let levels = q.quantize(wmedia_dsp::h264::forward(residual));
+                    let recon = q.reconstruct(&levels, None);
+                    let mut gain = 0;
+                    let mut rate = 2;
+                    for i in 0..16 {
+                        if levels[i] != 0 {
+                            rate += 2 + 2 * levels[i].unsigned_abs().ilog2();
+                        }
+                        gain += residual[i].pow(2) - (residual[i] - recon[i]).pow(2);
+                    }
+                    for price in [0, 1, lambda(qp), 4 * lambda(qp)] {
+                        assert_eq!(
+                            discard(residual, recon, &levels, price),
+                            gain <= (price * price * rate) as i32
+                        );
+                    }
+                }
+            }
+        }
+        // A single DC level costs four units and a tie discards it.
+        let mut dc = [0; 16];
+        dc[0] = 1;
+        assert!(discard([1; 16], [1; 16], &dc, 2));
+        assert!(!discard([1; 16], [1; 16], &dc, 1));
+    }
 
     #[test]
     fn local_search_reuses_extended_samples_at_a_cropped_corner() {

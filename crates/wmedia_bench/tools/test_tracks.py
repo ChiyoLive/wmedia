@@ -1,6 +1,7 @@
 """Timing and geometry checks for tracks.py, without requiring external encoders."""
 from contextlib import redirect_stderr, redirect_stdout
 import csv
+import sys
 from io import StringIO
 from tempfile import TemporaryDirectory
 from fractions import Fraction
@@ -77,6 +78,33 @@ class TrackTests(unittest.TestCase):
         self.assertEqual(command(True, 1920, fps)[5], "1920x1080@30000/1001")
         ref = command(False, 1920, fps)
         self.assertEqual(str(ref[ref.index("--fps")+1]), "30000/1001")
+
+    def test_ffmpeg_live_reference(self):
+        self.args.ffmpeg_x264 = True
+        fps = Fraction(30000, 1001)
+        ref = tracks.command(self.args, "source", 720, 4000000, False,
+                             width=1280, fps=fps, frames=120)
+        self.assertEqual(ref[0], "ffmpeg")
+        for flag, value in [("-framerate", fps), ("-video_size", "1280x720"),
+                            ("-frames:v", 120), ("-threads:v", 4), ("-g", 60),
+                            ("-preset", "veryfast"), ("-profile:v", "high"),
+                            ("-c:v", "libx264"), ("-b:v", 4000000),
+                            ("-maxrate", 4000000), ("-bufsize", 4000000)]:
+            self.assertEqual(ref[ref.index(flag)+1], value)
+        for mode, extra in [("zero", []), ("recording", []), ("live", ["--flat-b"]),
+                            ("live", ["--no-bframes"])]:
+            with (patch("sys.argv", ["tracks", mode, "quality", "--ffmpeg-x264", *extra]),
+                  redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit)):
+                tracks.main()
+            self.assertIn("--ffmpeg-x264 requires Live", err.getvalue())
+
+    def test_child_process_accounting(self):
+        with TemporaryDirectory() as tmp, redirect_stderr(StringIO()):
+            fps, cpu, memory = tracks.timed([sys.executable, "-c", "print(42)"], Path(tmp), 1, 1)
+            self.assertGreater(fps, 0)
+            self.assertGreaterEqual(cpu, 0)
+            self.assertGreater(memory, 0)
+            self.assertEqual((Path(tmp) / "tool.log").read_text().strip(), "42")
 
     def test_format_parses_exact_native_rates(self):
         for rate in ("24", "25", "50", "24000/1001", "30000/1001", "60000/1001"):

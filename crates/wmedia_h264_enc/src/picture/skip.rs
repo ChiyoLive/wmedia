@@ -4,13 +4,33 @@ use crate::tuning::MovingSkip;
 use wmedia_core::Plane;
 
 impl Picture {
-    pub(super) fn early_skip(
+    #[cfg(test)]
+    fn early_skip(
         &mut self,
         reference: &Self,
         planes: [Plane<'_>; 3],
         idx: usize,
         qp: u8,
         min_mse: u32,
+    ) -> Option<Mv> {
+        self.probe_skip(
+            reference,
+            planes,
+            idx,
+            qp,
+            min_mse,
+            &mut super::LumaTrial::default(),
+        )
+    }
+
+    pub(super) fn probe_skip(
+        &mut self,
+        reference: &Self,
+        planes: [Plane<'_>; 3],
+        idx: usize,
+        qp: u8,
+        min_mse: u32,
+        trial: &mut super::LumaTrial,
     ) -> Option<Mv> {
         let cols = self.y.stride / 16;
         let (x, y) = (idx % cols * 16, idx / cols * 16);
@@ -61,7 +81,7 @@ impl Picture {
                 budget.min(24 + u32::from(p.skip_growth) * u32::from(qp - 44).pow(2))
             })
         } else if self.high {
-            budget.min(16)
+            budget.min(u32::from(self.search_policy.high_skip_cap))
         } else {
             budget.min(24)
         };
@@ -75,7 +95,24 @@ impl Picture {
         let luma = moving.map_or(budget, |p| allowance(p.luma));
         // A failed probe may write inside the current macroblock. The normal
         // path reconstructs it in full and only reads completed neighbours.
-        if !self
+        if (mv.0 | mv.1) & 3 != 0 {
+            reference
+                .y
+                .dsp
+                .luma_16x16(
+                    reference.y.coded(),
+                    [rx as usize, ry as usize],
+                    &mut trial.skip_pred,
+                )
+                .expect("validated skip");
+            trial.skip_mv = Some(mv);
+            if !self
+                .y
+                .probe_rows(planes[0], x, y, &trial.skip_pred, 256 * luma)
+            {
+                return None;
+            }
+        } else if !self
             .y
             .probe::<16>(&reference.y, planes[0], [x, y], mv, luma)
         {
@@ -189,28 +226,20 @@ impl Component {
             }
             return sums.iter().sum::<u32>() <= limit;
         }
-        // A fractional probe always covers a full visible macroblock.
+        // Fractional luma went through the trial cache in probe_skip.
+        debug_assert_eq!(N, 8);
         let pos = [
             (x as i32 * scale + mv.0) as usize,
             ((y + reference.origin) as i32 * scale + mv.1) as usize,
         ];
-        if N == 16 {
-            let mut pred = [[0; 16]; 16];
-            reference
-                .dsp
-                .luma_16x16(reference.coded(), pos, &mut pred)
-                .expect("validated skip");
-            self.probe_rows(src, x, y, &pred, limit)
-        } else {
-            let pred = reference
-                .dsp
-                .chroma_8x8(reference.coded(), pos)
-                .expect("validated skip");
-            self.probe_rows(src, x, y, &pred, limit)
-        }
+        let pred = reference
+            .dsp
+            .chroma_8x8(reference.coded(), pos)
+            .expect("validated skip");
+        self.probe_rows(src, x, y, &pred, limit)
     }
 
-    fn probe_rows<const N: usize>(
+    pub(super) fn probe_rows<const N: usize>(
         &mut self,
         src: Plane<'_>,
         x: usize,

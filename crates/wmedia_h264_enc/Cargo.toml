@@ -2,7 +2,8 @@
 name = "wmedia_h264_enc"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# Original code plus Cisco material documented in LICENSE-OpenH264.
+license = "Apache-2.0 AND BSD-2-Clause"
 description = "Software H.264 encoding and live controls. No muxing or transport."
 
 [lints]

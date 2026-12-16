@@ -1,6 +1,7 @@
 """Join verified curves and timed repeats. Output one row per measured speed point."""
 import argparse
 import csv
+import math
 from collections import defaultdict
 from pathlib import Path
 from statistics import median
@@ -23,7 +24,20 @@ def unique(records, keys):
     return out
 
 
-def summarize(quality, timed, bd):
+def point_deltas(candidate, reference):
+    """Compare actual payloads and decoded scores at one nominal operating point."""
+    values = []
+    for row in (candidate, reference):
+        rate, psnr, ssim, vmaf = (float(row[k]) for k in ("kbps", "psnr", "ssim", "vmaf"))
+        if rate <= 0 or not all(map(math.isfinite, (rate, psnr, ssim, vmaf))):
+            raise ValueError("point comparison requires positive rates and finite metrics")
+        values.append((rate, psnr, ssim, vmaf))
+    (rate, *ours), (ref_rate, *theirs) = values
+    return [rate, ref_rate, 100 * (rate / ref_rate - 1),
+            *(a - b for a, b in zip(ours, theirs))]
+
+
+def summarize(quality, timed, bd, *, deltas=False):
     keys = ["mode", "clip", "point", "side"]
     verified = unique(quality, keys)
     unique(timed, keys + ["pair"])
@@ -53,11 +67,15 @@ def summarize(quality, timed, bd):
         curve = curves[mode, clip]
         metrics = [curve[f"{m}_percent"] for m in ("psnr", "ssim", "vmaf")]
         # Never promote a single speed point to a whole-track pass.
+        extra = []
+        if deltas:
+            extra = point_deltas(verified[mode, clip, point, "wmedia"],
+                                 verified[mode, clip, point, "reference"])
         yield [mode, clip, point, *speed, ratio, *metrics,
                *(med(s, k) for k in ("cpu_s_per_s", "rss_mib") for s in ("wmedia", "reference")),
                med("wmedia", "p95_ms"), med("wmedia", "p99_ms"),
                int(speed[0] >= 60 and ratio >= 95),
-               int(all(value != "n/a" and float(value) <= 10 for value in metrics))]
+               int(all(value != "n/a" and float(value) <= 10 for value in metrics)), *extra]
 
 
 def main():
@@ -65,18 +83,26 @@ def main():
     parser.add_argument("quality", type=Path)
     parser.add_argument("timed", type=Path)
     parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
+    parser.add_argument("--point-deltas", action="store_true",
+                        help="append measured rates and score differences at each paired setting")
     args = parser.parse_args()
     bd = subprocess.check_output([args.bd, args.quality], text=True)
     output = list(summarize(list(rows(args.quality)), list(rows(args.timed)),
-                            csv.DictReader(bd.splitlines())))
+                            csv.DictReader(bd.splitlines()), deltas=args.point_deltas))
     if not output:
         parser.error("no timing data")
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow("mode,clip,point,fps,ref_fps,relative_percent,psnr_percent,ssim_percent,"
-                    "vmaf_percent,cpu_s_per_s,ref_cpu_s_per_s,rss_mib,ref_rss_mib,p95_ms,p99_ms,"
-                    "speed_point_ok,curve_ok".split(","))
+    fields = ("mode,clip,point,fps,ref_fps,relative_percent,psnr_percent,ssim_percent,"
+              "vmaf_percent,cpu_s_per_s,ref_cpu_s_per_s,rss_mib,ref_rss_mib,p95_ms,p99_ms,"
+              "speed_point_ok,curve_ok").split(",")
+    if args.point_deltas:
+        fields.extend(["kbps", "ref_kbps", "bitrate_delta_percent", "psnr_delta_db",
+                       "ssim_delta", "vmaf_delta"])
+    writer.writerow(fields)
     for row in output:
-        writer.writerow(round(x, 3) if isinstance(x, float) else x for x in row)
+        # Preserve small SSIM differences without changing the legacy columns.
+        writer.writerow(round(x, 6 if field.endswith("_delta") else 3) if isinstance(x, float) else x
+                        for field, x in zip(fields, row, strict=True))
 
 
 if __name__ == "__main__":

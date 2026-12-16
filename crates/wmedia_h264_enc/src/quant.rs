@@ -66,6 +66,31 @@ impl Quant {
         inverse(scaled)
     }
 
+    pub fn unrounded(&self, levels: &Block) -> Block {
+        wmedia_dsp::h264::inverse_unrounded(std::array::from_fn(|i| levels[i] * self.scale[i]))
+    }
+
+    // QP >= 12 makes the dequantized coefficients multiples of four.
+    // Both half-shifts in the separable inverse are then exact. A unit
+    // step contributes the outer product of two columns of twice the
+    // inverse basis, scaled by scale/4. Round only after adding the step.
+    pub fn step(&self, base: &Block, pos: usize, change: i32) -> Block {
+        debug_assert!(self.shift >= 17 && change.abs() == 1);
+        const BASIS: [[i32; 4]; 4] = [[2, 2, 2, 1], [2, 1, -2, -2], [2, -1, -2, 2], [2, -2, 2, -1]];
+        const PRODUCTS: [Block; 16] = {
+            let mut table = [[0; 16]; 16];
+            let mut k = 0;
+            while k < 256 {
+                let (p, i) = (k / 16, k % 16);
+                table[p][i] = BASIS[i / 4][p / 4] * BASIS[i % 4][p % 4];
+                k += 1;
+            }
+            table
+        };
+        let factor = change * (self.scale[pos] >> 2);
+        std::array::from_fn(|i| (base[i] + factor * PRODUCTS[pos][i] + 32) >> 6)
+    }
+
     pub fn chroma_dc(&self, dc: [i32; 4]) -> ([i32; 4], [i32; 4]) {
         let levels = hadamard(dc).map(|v| round_level(v, self.mul[0], self.shift + 1));
         let scaled = hadamard(levels).map(|v| (v * self.scale[0]) >> 1);
@@ -78,8 +103,42 @@ fn round_level(v: i32, mul: i32, shift: u32) -> i32 {
     v.signum() * ((v.abs() * mul + bias) >> shift)
 }
 
+pub(super) const SCAN: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+
 pub(super) fn scan(block: &Block) -> Block {
-    [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15].map(|i| block[i])
+    SCAN.map(|i| block[i])
+}
+
+#[test]
+fn single_level_updates_match_full_inverse() {
+    let mut seed = 37_u32;
+    for qp in 12..=51 {
+        let q = Quant::new(qp);
+        for round in 0..64 {
+            let residual = std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                match round {
+                    0 => -255,
+                    1 => 255,
+                    2 => 0,
+                    _ => (seed % 511) as i32 - 255,
+                }
+            });
+            let levels = q.quantize(wmedia_dsp::h264::forward(residual));
+            let base = q.unrounded(&levels);
+            for k in 0..16 {
+                for change in [-1, 1] {
+                    let mut trial = levels;
+                    trial[k] += change;
+                    assert_eq!(
+                        q.step(&base, k, change),
+                        q.reconstruct(&trial, None),
+                        "qp={qp} k={k} change={change}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 // H.264 §8.5.10. The 4x4 DC Hadamard is its own inverse up to a factor

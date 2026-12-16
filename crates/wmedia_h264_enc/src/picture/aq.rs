@@ -1,10 +1,17 @@
 //! Frame-relative luma variance AQ. Use visible pixels only, once per input.
 use super::Picture;
 use wmedia_core::Plane;
+use wmedia_dsp::h264::{DspFns, Plane8};
 
 impl Picture {
     pub(crate) fn prepare_aq(&mut self, plane: Plane<'_>) {
-        spatial(&mut self.offsets, plane, self.y.width, self.y.height);
+        spatial(
+            self.y.dsp,
+            &mut self.offsets,
+            plane,
+            self.y.width,
+            self.y.height,
+        );
     }
 
     pub(crate) fn use_spatial(&mut self, offsets: &[i8]) {
@@ -14,7 +21,13 @@ impl Picture {
     }
 }
 
-pub(super) fn spatial(offsets: &mut Vec<i8>, plane: Plane<'_>, width: usize, height: usize) {
+pub(super) fn spatial(
+    dsp: &DspFns,
+    offsets: &mut Vec<i8>,
+    plane: Plane<'_>,
+    width: usize,
+    height: usize,
+) {
     let cols = width.div_ceil(16);
     offsets.resize(cols * height.div_ceil(16), 0);
     let (mut total, mut weight) = (0, 0);
@@ -22,18 +35,16 @@ pub(super) fn spatial(offsets: &mut Vec<i8>, plane: Plane<'_>, width: usize, hei
         let (x, y) = (idx % cols * 16, idx / cols * 16);
         let w = (width - x).min(16);
         let h = (height - y).min(16);
-        let (mut sum, mut squares) = (0u32, 0u32);
-        for j in y..y + h {
-            let start = j * plane.stride + x;
-            for &sample in &plane.data[start..start + w] {
-                let v = u32::from(sample);
-                sum += v;
-                squares += v * v;
-            }
-        }
-        // At most 256 samples. Both products fit in u32.
-        let n = (w * h) as u32;
-        let variance = (squares * n - sum * sum) / (n * n);
+        let block = Plane8::new(
+            Plane {
+                data: &plane.data[y * plane.stride + x..],
+                stride: plane.stride,
+            },
+            w,
+            h,
+        )
+        .expect("visible AQ block");
+        let variance = dsp.luma_variance(block).expect("macroblock extent");
         *activity = (1 + variance).ilog2() as i8;
         // Weight the log variance by activity. Uniform areas have no
         // texture bits to give back, even when they dominate a screen.

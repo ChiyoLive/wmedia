@@ -60,6 +60,7 @@ pub(super) struct Job<'a> {
     pub rdo: Option<crate::EncodingMode>,
     pub stationary: bool,
     pub min_skip_mse: u32,
+    pub inter4_rdo: crate::tuning::Inter4Rdo,
     pub inter8_rate: u8,
     pub structural_rdo: u8,
     pub search: crate::tuning::MotionTuning,
@@ -74,17 +75,35 @@ pub(super) struct Job<'a> {
 
 impl Band {
     pub fn split(size: Video, count: std::num::NonZeroU8, high: bool) -> Result<Vec<Self>, Error> {
+        Self::split_rows(size, count, high, false)
+    }
+
+    pub fn split_rows(
+        size: Video,
+        count: std::num::NonZeroU8,
+        high: bool,
+        leading: bool,
+    ) -> Result<Vec<Self>, Error> {
         let rows = size.height.get().div_ceil(16);
         let n = u32::from(count.get());
         if n > rows || n > 16 || (cfg!(target_arch = "wasm32") && n > 1) {
             return Err(Error::Range);
         }
         let dsp = wmedia_dsp::h264::DspFns::detect();
-        let height = |i: u32| (16 * (rows * (i + 1) / n - rows * i / n)) as usize;
+        // Rounding up keeps the last worker, which handles the bottom
+        // border, from always receiving an extra macroblock row.
+        let edge = |i: u32| {
+            if leading {
+                (rows * i).div_ceil(n)
+            } else {
+                rows * i / n
+            }
+        };
+        let height = |i: u32| (16 * (edge(i + 1) - edge(i))) as usize;
         (0..n)
             .map(|i| {
-                let first_row = rows * i / n;
-                let bottom = (16 * (rows * (i + 1) / n)).min(size.height.get());
+                let first_row = edge(i);
+                let bottom = (16 * edge(i + 1)).min(size.height.get());
                 let band = Video {
                     width: size.width,
                     height: (bottom - 16 * first_row)
@@ -598,4 +617,48 @@ fn dual_references_survive_final_b_and_rotate_only_on_commit() {
     assert_eq!(pixels(bands[0].past.as_deref().unwrap()), recent);
     Band::commit(&mut bands, false);
     assert_ne!(pixels(&bands[0].reference), recent);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn leading_rows_follow_tuning_and_keep_the_cropped_last_row() {
+    use crate::{H264Encoder, RateControl, Tuning};
+    use wmedia_core::{Session, TimeBase};
+    let size = Video {
+        width: 34.try_into().unwrap(),
+        height: 130.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 60).unwrap();
+    let mut encoder = H264Encoder::with_slices(
+        size,
+        time,
+        time,
+        60,
+        RateControl::Cqp(24),
+        CodingTools::default(),
+        4.try_into().unwrap(),
+    )
+    .unwrap();
+    let layout = |e: &H264Encoder| {
+        e.bands
+            .iter()
+            .map(|b| (b.first, b.top, b.size.height.get(), b.neighbours))
+            .collect::<Vec<_>>()
+    };
+    let original = layout(&encoder);
+    assert_eq!(original[3], (18, 96, 34, [32, 0]));
+    encoder.set_tuning(Tuning::zero_fast()).unwrap();
+    assert_eq!(
+        layout(&encoder),
+        [
+            (0, 0, 48, [0, 32]),
+            (9, 48, 32, [48, 32]),
+            (15, 80, 32, [32, 32]),
+            (21, 112, 18, [32, 0])
+        ]
+    );
+    encoder.reset().unwrap();
+    assert_eq!(layout(&encoder)[0].2, 48);
+    encoder.set_tuning(Tuning::zero_realtime()).unwrap();
+    assert_eq!(layout(&encoder), original);
 }

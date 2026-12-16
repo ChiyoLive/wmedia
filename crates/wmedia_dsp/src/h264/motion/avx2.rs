@@ -4,6 +4,14 @@ use super::{Block, Chroma8, DspFns, Luma16, Plane8, Quant4, Sampling, Window};
 use std::arch::x86_64::*;
 
 pub(super) static TABLE: DspFns = DspFns {
+    gradient: |src, r| {
+        // SAFETY: runtime AVX2 dispatch and a validated one-pixel halo.
+        unsafe { gradient(src, r) }
+    },
+    variance16: |src| {
+        // SAFETY: runtime detection checks AVX2 and luma_variance checks the extent.
+        unsafe { variance16(src) }
+    },
     // SAFETY: DspFns::detect checks AVX2 before exposing TABLE.
     forward8: |b| unsafe { transform8::<false>(b) },
     inverse8: |b| unsafe { transform8::<true>(b) },
@@ -21,6 +29,10 @@ pub(super) static TABLE: DspFns = DspFns {
     },
     levels,
     cost_mb,
+    cost_dc: |a, b| {
+        // SAFETY: TABLE is only reachable after runtime AVX2 detection.
+        unsafe { satd::<true>(a, b) }
+    },
     intra_cost: |src, left, top, limit| {
         // SAFETY: DspFns::detect checks AVX2 before exposing TABLE.
         unsafe { intra_cost(src, left, top) }.min(limit)
@@ -48,7 +60,13 @@ pub(super) static TABLE: DspFns = DspFns {
     }),
     cross: Some(|src, r| {
         // SAFETY: DspFns::detect checks AVX2 before exposing TABLE.
-        unsafe { cross(src, r) }
+        unsafe { cross::<9>(src, r) }
+    }),
+    axial_costs: Some(|src, r| {
+        // SAFETY: same runtime detection and three-pixel halo as cross.
+        let sums = unsafe { cross::<13>(src, r) };
+        // Each SAD covers 64 pixels and is at most 16320.
+        [0, 5, 1, 9, 6, 2, 10, 7, 3, 11, 8, 4, 12].map(|i| sums[i] as u16)
     }),
     integer16,
     fractional_sad: sad,
@@ -490,7 +508,7 @@ fn hadamard([a, b, c, d]: Stripe) -> Stripe {
 
 fn cost_mb(a: &Luma16, b: &Luma16) -> [u32; 4] {
     // SAFETY: TABLE is only reachable after runtime AVX2 detection.
-    unsafe { satd(a, b) }
+    unsafe { satd::<false>(a, b) }
 }
 
 #[target_feature(enable = "avx2")]
@@ -547,14 +565,18 @@ fn intra_cost(src: &Luma16, left: &[u8; 16], top: &[u8; 16]) -> u32 {
 }
 
 #[target_feature(enable = "avx2")]
-fn satd(a: &Luma16, b: &Luma16) -> [u32; 4] {
+fn satd<const DC: bool>(a: &Luma16, b: &Luma16) -> [u32; 4] {
     let mut result = [0; 4];
     for y in [0, 8] {
         // Each 128-bit lane covers one quadrant. Eight absolute coefficients
         // per column sum to at most 8 * (16 * 255) = 32640.
         let mut sums = _mm256_setzero_si256();
+        let mut dc = _mm256_setzero_si256();
         for j in [y, y + 4] {
             let h = hadamard(transpose(hadamard(residual(a, b, j))));
+            if DC {
+                dc = _mm256_add_epi16(dc, h[0]);
+            }
             for v in h {
                 sums = _mm256_add_epi16(sums, _mm256_abs_epi16(v));
             }
@@ -564,8 +586,17 @@ fn satd(a: &Luma16, b: &Luma16) -> [u32; 4] {
         let total = _mm256_add_epi32(halves, _mm256_srli_si256::<4>(halves));
         // All coefficients of each Hadamard block share parity, so its
         // absolute sum is even. Normalize once per quadrant.
-        result[y / 4] = _mm256_extract_epi32::<0>(total) as u32 / 2;
-        result[y / 4 + 1] = _mm256_extract_epi32::<4>(total) as u32 / 2;
+        let mut cost = _mm256_srli_epi32::<1>(total);
+        if DC {
+            // Each 128-bit half starts with two 4×4 column groups. Add
+            // their signed DC terms before taking the absolute value.
+            // The 8×8 sum fits in i16 even for opposite extremes.
+            let dc = _mm256_add_epi16(dc, _mm256_srli_si256::<8>(dc));
+            let dc = _mm256_and_si256(_mm256_abs_epi16(dc), _mm256_set1_epi32(0xffff));
+            cost = _mm256_add_epi32(cost, _mm256_srli_epi32::<2>(dc));
+        }
+        result[y / 4] = _mm256_extract_epi32::<0>(cost) as u32;
+        result[y / 4 + 1] = _mm256_extract_epi32::<4>(cost) as u32;
     }
     result
 }
@@ -702,6 +733,56 @@ fn distance(a: __m128i, b: __m128i) -> u32 {
         let d = _mm_sad_epu8(a, b);
         _mm_cvtsi128_si32(_mm_add_epi64(d, _mm_srli_si128::<8>(d))) as u32
     }
+}
+
+#[target_feature(enable = "avx2")]
+fn gradient(src: Plane8<'_>, r: Window<'_>) -> [i32; 5] {
+    let stride = r.plane.stride;
+    let start = r.offset(0, 0);
+    let wide = |k| _mm256_cvtepu8_epi16(load(&r.plane.data[k..]));
+    let mut above = wide(start - stride);
+    let mut centre = wide(start);
+    let mut sums = [_mm256_setzero_si256(); 5];
+    for j in 0..16 {
+        let k = start + j * stride;
+        let below = wide(k + stride);
+        let x = _mm256_sub_epi16(wide(k + 1), wide(k - 1));
+        let y = _mm256_sub_epi16(below, above);
+        let row = _mm256_cvtepu8_epi16(load(&src.data[j * src.stride..]));
+        let d = _mm256_sub_epi16(row, centre);
+        for (s, (a, b)) in sums
+            .iter_mut()
+            .zip([(x, x), (x, y), (y, y), (x, d), (y, d)])
+        {
+            *s = _mm256_add_epi32(*s, _mm256_madd_epi16(a, b));
+        }
+        above = centre;
+        centre = below;
+    }
+    sums.map(|v| sum_i32(v))
+}
+
+#[target_feature(enable = "avx2")]
+fn sum_i32(v: __m256i) -> i32 {
+    let halves = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    let pairs = _mm_add_epi32(halves, _mm_srli_si128::<8>(halves));
+    _mm_cvtsi128_si32(_mm_add_epi32(pairs, _mm_srli_si128::<4>(pairs)))
+}
+
+#[target_feature(enable = "avx2")]
+fn variance16(src: Plane8<'_>) -> u32 {
+    let mut sums = _mm_setzero_si128();
+    let mut squares = _mm256_setzero_si256();
+    for i in 0..16 {
+        let row = load(&src.data[i * src.stride..]);
+        sums = _mm_add_epi64(sums, _mm_sad_epu8(row, _mm_setzero_si128()));
+        let wide = _mm256_cvtepu8_epi16(row);
+        squares = _mm256_add_epi32(squares, _mm256_madd_epi16(wide, wide));
+    }
+    let sum = _mm_cvtsi128_si32(_mm_add_epi64(sums, _mm_srli_si128::<8>(sums))) as u32;
+    let total = sum_i32(squares) as u32;
+    // Divide once after subtracting the unrounded mean term.
+    ((total << 8) - sum * sum) >> 16
 }
 
 // Integer candidates use SSE2, available on every x86-64 CPU.
@@ -969,53 +1050,76 @@ fn quadrants(src: &Luma16, area: Window<'_>) -> [[i32; 2]; 4] {
 // separate 64-bit halves so PSADBW sums both at once. The quarter samples
 // on these axes are averages of the centre and the same filtered halves.
 #[target_feature(enable = "avx2")]
-fn cross(src: Plane8<'_>, r: Window<'_>) -> [u32; 9] {
+fn cross<const N: usize>(src: Plane8<'_>, r: Window<'_>) -> [u32; N] {
     let stride = r.plane.stride;
     let data = &r.plane.data[r.offset(0, 0) - 3 * stride - 3..];
-    let mut sums = [_mm_setzero_si128(); 5];
-    for y in (0..16).step_by(2) {
-        let odd = y & 2 != 0;
-        let parity = usize::from(odd);
-        let select = |v| {
-            if odd {
-                _mm_srli_epi16::<8>(v)
-            } else {
-                _mm_and_si128(v, _mm_set1_epi16(255))
-            }
-        };
-        let a = select(load(&src.data[y * src.stride..]));
-        let a = _mm_packus_epi16(a, a);
-        let row = &data[(y + 3) * stride + parity..];
-        // Pair the six horizontal taps directly on adjacent bytes.
+    let mut sums = [_mm256_setzero_si256(); 7];
+    // Each iteration covers two sampled lines. Even columns are selected
+    // on the first, odd columns on the second.
+    let select = |v| {
+        _mm256_shuffle_epi8(
+            v,
+            _mm256_setr_epi8(
+                0, -1, 2, -1, 4, -1, 6, -1, 8, -1, 10, -1, 12, -1, 14, -1, 1, -1, 3, -1, 5, -1, 7,
+                -1, 9, -1, 11, -1, 13, -1, 15, -1,
+            ),
+        )
+    };
+    for y in (0..16).step_by(4) {
+        let a = select(_mm256_set_m128i(
+            load(&src.data[(y + 2) * src.stride..]),
+            load(&src.data[y * src.stride..]),
+        ));
+        let a = _mm256_packus_epi16(a, a);
+        let row = &data[(y + 3) * stride..];
+        // Three halo pixels cover the shifted row, including the last
+        // 16-byte load starting five bytes past its leftmost tap.
+        let pair_load =
+            |i: usize| _mm256_set_m128i(load(&row[2 * stride + 1 + i..]), load(&row[i..]));
         let h = |x: usize| {
             let pair = |i: usize, a: i8, b: i8| {
                 let w = i16::from_le_bytes([a as u8, b as u8]);
-                _mm_maddubs_epi16(load(&row[x + i..]), _mm_set1_epi16(w))
+                _mm256_maddubs_epi16(pair_load(x + i), _mm256_set1_epi16(w))
             };
-            _mm_add_epi16(
-                _mm_add_epi16(pair(0, 1, -5), pair(2, 20, 20)),
+            _mm256_add_epi16(
+                _mm256_add_epi16(pair(0, 1, -5), pair(2, 20, 20)),
                 pair(4, -5, 1),
             )
         };
-        let round = |v| _mm_srai_epi16::<5>(_mm_add_epi16(v, _mm_set1_epi16(16)));
-        let horizontal = _mm_packus_epi16(round(h(0)), round(h(1)));
-        let rows: [__m128i; 7] =
-            std::array::from_fn(|i| select(load(&data[(y + i) * stride + 3..])));
-        let centre = _mm_packus_epi16(rows[3], rows[3]);
-        let vertical = half(six(std::array::from_fn(|i| {
-            _mm256_set_m128i(rows[i + 1], rows[i])
-        })));
+        let round = |v| _mm256_srai_epi16::<5>(_mm256_add_epi16(v, _mm256_set1_epi16(16)));
+        let horizontal = _mm256_packus_epi16(round(h(0)), round(h(1)));
+        let rows: [__m256i; 7] = std::array::from_fn(|i| {
+            select(_mm256_set_m128i(
+                load(&data[(y + i + 2) * stride + 3..]),
+                load(&data[(y + i) * stride + 3..]),
+            ))
+        });
+        let centre = _mm256_packus_epi16(rows[3], rows[3]);
+        let vertical = _mm256_packus_epi16(
+            round(six([rows[0], rows[1], rows[2], rows[3], rows[4], rows[5]])),
+            round(six([rows[1], rows[2], rows[3], rows[4], rows[5], rows[6]])),
+        );
         for (sum, v) in sums.iter_mut().zip([
             centre,
             horizontal,
             vertical,
-            _mm_avg_epu8(centre, horizontal),
-            _mm_avg_epu8(centre, vertical),
+            _mm256_avg_epu8(centre, horizontal),
+            _mm256_avg_epu8(centre, vertical),
         ]) {
-            *sum = _mm_add_epi64(*sum, _mm_sad_epu8(a, v));
+            *sum = _mm256_add_epi64(*sum, _mm256_sad_epu8(a, v));
+        }
+        if N == 13 {
+            let side = |x| _mm256_and_si256(pair_load(x), _mm256_set1_epi16(255));
+            let h = _mm256_avg_epu8(horizontal, _mm256_packus_epi16(side(2), side(4)));
+            let v = _mm256_avg_epu8(vertical, _mm256_packus_epi16(rows[2], rows[4]));
+            sums[5] = _mm256_add_epi64(sums[5], _mm256_sad_epu8(a, h));
+            sums[6] = _mm256_add_epi64(sums[6], _mm256_sad_epu8(a, v));
         }
     }
-    let mut out = [0; 9];
+    // Combine the two staggered rows only once, after all eight rows.
+    let sums =
+        sums.map(|v| _mm_add_epi64(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v)));
+    let mut out = [0; N];
     out[0] = _mm_cvtsi128_si32(sums[0]) as u32;
     for (pair, v) in out[1..].chunks_exact_mut(2).zip(&sums[1..]) {
         pair[0] = _mm_cvtsi128_si32(*v) as u32;
