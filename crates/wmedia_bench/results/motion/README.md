@@ -203,3 +203,17 @@ At 1080p and 8 Mbps, separate instruction counts from `/usr/bin/time -l` for the
 | screen1080 | 4.923 | 4.829 | 4.873 |
 
 The partition bound at `82d7ade` preserved 24 ZeroLatency, 28 Live and 16 Recording hashes. It sums the minimum distortion of each quadrant independently and adds the minimum vector and partition signalling cost. A split tied with the incumbent cannot win.
+
+## Integer search radius diagnostic
+
+A prototype on `6a346ab` used the same ZeroLatency settings as moving skip. On complete 16×16 blocks below QP 46 outside quiet bands, skip the four-, two- and one-pixel diamond scales if the current SAD including vector cost is at most the search bit price times 160, 96 and 56 respectively. Recheck after each scale. Preserve the normal subpixel and mode tests. The integrated experiment on `3a39bf0` reproduced all 24 [verified candidate streams](radius.csv) in each of the [three pairs](radius_timing.csv).
+
+The [summary](radius_summary.csv) shows six quality passes and a minimum of 104.210 fps. Only the eight screen points passed the relative speed check. Camera1080 SSIM BD-rate rose from +7.946% to +8.949%. Game1080 fell from −11.880% to −12.636%.
+
+Separate 1080p runs at 8 Mbps used the same binary with only the thresholds toggled. The table shows retired instructions in billions from `/usr/bin/time -l`. The small reductions do not justify a new setting. The public search policy remains unchanged.
+
+| Clip | Off | On | On | Off |
+|---|---:|---:|---:|---:|
+| camera1080 | 37.750 | 37.149 | 37.229 | 37.697 |
+| game1080 | 26.824 | 26.697 | 26.697 | 26.682 |
+| screen1080 | 4.807 | 4.657 | 4.709 | 4.686 |
