@@ -4,7 +4,7 @@ English | [简体中文](RESEARCH.zh.md) · [Design targets](../../DESIGN.md#41-
 
 **Research question.** If we spend extra bits on a reference block, how many dependent pictures can reach the same quality at a lower total cost? Can we estimate this marginal value within a bounded window and use it to choose references, partitions, motion candidates and quantization?
 
-**Progress.** R1–R3 are complete. The hull, fixed-motion propagation and residual correlation all failed their screens. Keep the SAD improvement as a reference for B decisions. R4 will compare motion candidates under a fixed search budget. R1–R7 remain within the existing P2 milestones. Update the index below after each experiment and keep raw data in the [benchmark results directory](../wmedia_bench/results/).
+**Progress.** R1–R4 are complete. Retain the SAD improvement for B comparisons and the optional temporal seed for P comparisons. R5 will test whether exact lower bounds save search time while preserving decisions. R1–R7 remain within the existing P2 milestones. Update the index below after each experiment and keep raw data in the [benchmark results directory](../wmedia_bench/results/).
 
 ## GTE architecture hypothesis
 
@@ -94,6 +94,8 @@ Keep the GTE-1 ridge, folds, raster tie break and four picks per window. G must 
 
 ## GTE-4 motion seeds in Live
 
+**Result.** On [3222 searches](../wmedia_bench/results/gte/seeds/README.md), the temporal path reached 80.22% hits, the local median 79.71%, the rank-one fit 79.40% and the common search 79.30%. Every global median was zero. L passed on zero works. In a separate production comparison at the 8 Mbps target, enabling the existing temporal option improved PSNR, SSIM and VMAF together only on EXVS. Keep defaults unchanged.
+
 Replay the same 32 P anchors against their actual reconstructed references. Keep the 512 prior coordinates and add 128 evenly spaced full blocks per anchor from the remaining raster positions before observing motion costs. Record early skips separately. Use all sampled blocks that reach motion search. Keep the development split, locked control hashes and independent decoder checks.
 
 Compare five seed policies in one diagnostic integer search. C uses the Live predictor, zero, colocated, strip and neighbor seeds. At the existing difficult-block gate, offer one extra seed before the neighbors. T follows the optional preview path to the actual reference. G uses the component median of the frame's valid paths. M uses the median of a 5×5 neighborhood excluding the center. L fits a local affine displacement with rank-one spatial variation to the same neighbors. Require at least eight valid neighbors for M and L. Reject singular fits and L fits with RMS vector error above four pixels. Missing or rejected seeds leave the common search intact.
@@ -135,4 +137,5 @@ Archive commands, commit, machine and build settings, input hashes, parameter ch
 | GTE-1 / R1 | Complete, hull feature failed | [Clip scores](../wmedia_bench/results/gte/live/scores.csv) and [misrankings](../wmedia_bench/results/gte/live/README.md). Stop before joint interventions |
 | GTE-2 / R2 | Complete, 1 of 4 works passed | [Scores and failures](../wmedia_bench/results/gte/tpl/README.md). T trailed local error alone on average. Keep the simple controls and stop before joint interventions |
 | GTE-3 / R3 | Complete, correlation failed | [Raw SAD improvement led all four works](../wmedia_bench/results/gte/sharing/scores.csv). Retain it as a control. Revisit direction choice at high QP in R6 |
-| R4 | Pending | Compare temporal seeds, global translation and local motion candidates at equal search cost |
+| GTE-4 / R4 | Complete, local rank-one fit failed | [Fixed-budget scores](../wmedia_bench/results/gte/seeds/scores.csv) and [temporal switch measurements](../wmedia_bench/results/gte/seeds/live_scores.csv). Keep T optional |
+| R5 | Pending | Compare exact SAD pruning against the same search, checking ties, stream identity and net throughput |
