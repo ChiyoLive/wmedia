@@ -8,6 +8,7 @@ fn velocities() -> impl Iterator<Item = Motion> {
 
 pub struct Local {
     pub motions: Vec<[Motion; 2]>,
+    pub supported: [bool; TILES],
     pair: Vec<Motion>,
     older: Vec<Motion>,
 }
@@ -18,45 +19,56 @@ impl Local {
         let mut pair = [[(u64::MAX, 0, (0, 0)); TILES]; 2];
         for v in velocities() {
             let mut cov = [0i64; TILES];
+            let mut power = [0i64; TILES];
             for (t, p) in input.windows(2).enumerate() {
                 let [Some(a), Some(b)] = p else {
                     continue;
                 };
-                let mut terms = [[0i64; 5]; TILES];
+                let mut terms = [[0i64; 6]; TILES];
                 for (i, &x) in a.iter().enumerate() {
                     let Some(j) = shift(i, v, 1) else {
                         continue;
                     };
                     let (x, y) = (i64::from(x), i64::from(b[j]));
-                    let [n, l, r, c, d] = &mut terms[tile(i)];
+                    let [n, l, r, c, d, energy] = &mut terms[tile(i)];
                     *n += 1;
                     *l += x;
                     *r += y;
                     *c += x * y;
+                    *energy += x * x + y * y;
                     *d += (x - y).abs();
                 }
-                for (k, [n, l, r, c, d]) in terms.into_iter().enumerate() {
+                for (k, [n, l, r, c, d, energy]) in terms.into_iter().enumerate() {
                     cov[k] += (n * c - l * r) * 4096 / (n * n);
+                    power[k] += (n * energy - l * l - r * r) * 4096 / (n * n);
                     if t == query - 2 || t == query - 3 {
                         let entry = &mut pair[query - 2 - t][k];
                         *entry = (*entry).min(((d * 4096 / n) as u64, v.0.abs() + v.1.abs(), v));
                     }
                 }
             }
-            for (list, score) in votes.iter_mut().zip(cov) {
-                list.push((score, -(v.0.abs() + v.1.abs()), v));
+            for (k, list) in votes.iter_mut().enumerate() {
+                list.push((cov[k], -(v.0.abs() + v.1.abs()), v, power[k]));
             }
         }
+        let mut supported = [false; TILES];
         let motions = votes
             .into_iter()
-            .map(|mut list| {
+            .enumerate()
+            .map(|(k, mut list)| {
                 list.sort_unstable_by(|a, b| b.cmp(a));
+                // Approximate each motion's share by covariance divided by
+                // mean marginal variance. Reject a weak second peak or two
+                // peaks that together fail to account for half the signal.
+                let share = |idx: usize| 2. * list[idx].0 as f64 / list[idx].3.max(1) as f64;
+                supported[k] = share(0).min(share(1)) >= 0.125 && share(0) + share(1) >= 0.5;
                 [list[0].2, list[1].2]
             })
             .collect();
         let [pair, older] = pair.map(|p| p.into_iter().map(|x| x.2).collect());
         Self {
             motions,
+            supported,
             pair,
             older,
         }

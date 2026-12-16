@@ -66,7 +66,7 @@ fn choose(input: &Frames, t: usize) -> ([bool; TILES], Costs) {
     });
     let split = std::array::from_fn(|j| {
         let single = errors[0][j][CONTROLS];
-        single > f64::EPSILON && errors[1][j][CONTROLS] <= 0.9 * single
+        local.supported[j] && single > f64::EPSILON && errors[1][j][CONTROLS] <= 0.9 * single
     });
     let mut g = Graph::build(&train, v, &split);
     let inner = costs(target, &simple, &g.predict(&train, t, v, &split));
@@ -142,3 +142,81 @@ pub fn development(frames: &[Vec<u8>], dump: bool) -> std::io::Result<()> {
 }
 
 pub use score::synthetic;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenes::{Scene, render};
+
+    #[test]
+    fn no_wrap_or_hidden_data_in_graph_or_decisions() {
+        assert_eq!(shift(SIZE - 1, (1, 0), 1), None);
+        assert_eq!(shift(SIZE, (-1, 0), 1), None);
+        let mut scene = render(Scene::Hud, 7, 8);
+        let a = run(&scene.luma);
+        scene.luma[4].fill(255);
+        let b = run(&scene.luma);
+        assert_eq!(a.prediction, b.prediction);
+        assert_eq!(a.controls, b.controls);
+        assert_eq!(a.inside, b.inside);
+        assert_eq!(a.split, b.split);
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        a.graph.dump(&mut x).unwrap();
+        b.graph.dump(&mut y).unwrap();
+        assert_eq!(x, y);
+        for e in &a.graph.edges {
+            assert!(e.members.len() >= 2);
+            assert!(e.members.iter().all(|&k| k / PIXELS != 4));
+            assert!(e.members.windows(2).all(|w| w[0] / PIXELS < w[1] / PIXELS));
+        }
+    }
+
+    #[test]
+    fn aliases_do_not_merge_sources_and_flat_fields_have_no_aliases() {
+        let flat = vec![10; PIXELS];
+        assert!(model::aliases(&[Some(&flat), None]).is_empty());
+        let scene = render(Scene::Repeat, 7, 8);
+        let exp = run(&scene.luma);
+        let i = 42 * SIZE + 42;
+        assert!(
+            exp.graph
+                .alternatives
+                .iter()
+                .any(|g| g.contains(&i) && g.contains(&(i + 8)))
+        );
+        let e = exp
+            .graph
+            .edges
+            .iter()
+            .find(|e| e.members.contains(&i))
+            .unwrap();
+        assert!(!e.members.contains(&(i + 8)));
+        assert!(e.members.contains(&(i - 1 + PIXELS)));
+    }
+
+    #[test]
+    fn overlapping_incidence_and_noise_rejection() {
+        let blend = run(&render(Scene::Blend, 7, 8).luma);
+        let mut degree = vec![0; PIXELS * 8];
+        for e in blend.graph.edges {
+            for i in e.members {
+                degree[i] += 1;
+            }
+        }
+        assert_eq!(degree.iter().max(), Some(&2));
+        assert!(degree.iter().filter(|&&d| d == 2).count() > 6 * PIXELS);
+        let noise = run(&render(Scene::Noise, 7, 8).luma);
+        assert!(noise.split.iter().all(|x| !*x));
+    }
+
+    #[test]
+    fn gaps_in_support_survive_without_connecting_the_occluder() {
+        let sample = render(Scene::Reveal, 8, 8);
+        let graph = run(&sample.luma).graph;
+        let origin = 42 * SIZE + 30;
+        let edge = graph.edges.iter().find(|e| e.members[0] == origin).unwrap();
+        assert!(edge.members.contains(&(origin + 7 * PIXELS)));
+        assert!(!edge.members.contains(&(origin + 3 * PIXELS)));
+    }
+}
