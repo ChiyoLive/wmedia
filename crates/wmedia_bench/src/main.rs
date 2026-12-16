@@ -737,9 +737,11 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         policy.credit_percent = values.next().ok_or("missing credit threshold")?.parse()?;
         policy.first_qp = values.next().ok_or("missing first QP")?.parse()?;
         policy.max_rmse = values.next().ok_or("missing maximum RMSE")?.parse()?;
-        if values.next().is_some() {
-            return Err("expected credit_percent,first_qp,max_rmse".into());
-        }
+        policy.after_overflow = match values.next() {
+            None => false,
+            Some("retry") if values.next().is_none() => true,
+            _ => return Err("expected credit_percent,first_qp,max_rmse[,retry]".into()),
+        };
         tuning.vbv_skip = Some(policy);
     }
     if let Some(v) = env::var_os("WMEDIA_BENCH_P_VECTOR_RATE") {

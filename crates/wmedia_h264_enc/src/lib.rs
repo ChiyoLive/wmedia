@@ -452,6 +452,12 @@ impl H264Encoder {
         };
         let overhead = prefix.len() + 5 * self.bands.len();
         let limit = self.rate.payload_limit(overhead);
+        let skip = self.tuning.vbv_skip.filter(|_| {
+            self.tools.mode_decision
+                && self.bands[0].high()
+                && matches!(kind, Slice::Predicted(_) | Slice::Disposable(_))
+        });
+        let mut recovering = self.rate.skip_recovery;
         let cached = self.prepared_b.take() == Some((display, qp));
         let peer_frame = peer.map(|p| p.frame.view());
         let mut next = None;
@@ -478,13 +484,8 @@ impl H264Encoder {
                 rdo: self.rdo,
                 stationary,
                 search,
-                min_skip_mse: self
-                    .tuning
-                    .vbv_skip
-                    .filter(|_| {
-                        self.bands[0].high()
-                            && matches!(kind, Slice::Predicted(_) | Slice::Disposable(_))
-                    })
+                min_skip_mse: skip
+                    .filter(|policy| !policy.after_overflow || recovering)
                     .map_or(0, |policy| self.rate.skip_mse(qp, policy)),
                 inter8_rate: self.tuning.inter8_rate,
                 structural_rdo: self.tuning.structural_rdo,
@@ -548,6 +549,12 @@ impl H264Encoder {
                     // controller's base QP. Preserve genuine VBV retries.
                     let feedback = if qp == start { nominal } else { qp };
                     if self.rate.accept(&mut data, feedback, all_skip, idr) {
+                        // Only accepted packets can start or end a recovery episode.
+                        self.rate.skip_recovery = recovering
+                            && self
+                                .tuning
+                                .vbv_skip
+                                .is_some_and(|p| p.after_overflow && self.rate.skip_mse(51, p) > 0);
                         break;
                     }
                 } else if split && payload >= limit.saturating_mul(3) / 2 {
@@ -555,6 +562,12 @@ impl H264Encoder {
                 }
             }
             if qp == 51 {
+                if !recovering
+                    && skip.is_some_and(|p| p.after_overflow && self.rate.skip_mse(qp, p) > 0)
+                {
+                    recovering = true;
+                    continue;
+                }
                 return Err(Error::BufferExceeded);
             }
             // Use larger retries only at low QPs with a substantial overshoot.

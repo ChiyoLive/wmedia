@@ -49,6 +49,7 @@ pub(super) struct Controller {
     qp: u8,
     applied_bitrate: Option<u32>,
     feedback: AbrFeedback,
+    pub(super) skip_recovery: bool,
     pub(super) abr: Option<crate::tuning::AbrTuning>,
 }
 
@@ -62,6 +63,7 @@ impl Controller {
             qp: 26,
             applied_bitrate: None,
             feedback: AbrFeedback::Single,
+            skip_recovery: false,
             abr: None,
         };
         match mode {
@@ -138,6 +140,7 @@ impl Controller {
         self.qp = 26;
         self.applied_bitrate = None;
         self.feedback = AbrFeedback::Single;
+        self.skip_recovery = false;
         if let RateControl::Cbr { vbv_buffer, .. } | RateControl::Abr { vbv_buffer, .. } = self.mode
         {
             self.credit = vbv_buffer.into();
@@ -166,6 +169,7 @@ impl Controller {
             return Err(Error::Range);
         }
         *bitrate = rate;
+        self.skip_recovery = false;
         self.feedback = AbrFeedback::Single;
         Ok(())
     }
@@ -478,4 +482,79 @@ fn repeat_feedback_pools_cost_but_never_borrows_packet_credit() {
     assert!(rc.accept(&mut vec![0; 50], 30, false, true));
     assert!(!rc.expects_repeat());
     assert_eq!(rc.qp, 32);
+}
+
+#[test]
+fn overflow_skip_only_commits_one_affordable_p_picture() {
+    use crate::{CodingTools, Entropy, H264Encoder, tuning::VbvSkip};
+    use wmedia_core::{Encoder, FramePool, Output, SubmitError, Video};
+
+    let size = Video {
+        width: 64.try_into().unwrap(),
+        height: 64.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 60).unwrap();
+    let run = |retry: bool, credit: u64| {
+        let mut enc = H264Encoder::high(
+            size,
+            time,
+            time,
+            60,
+            RateControl::Abr {
+                bitrate: 600_000,
+                vbv_buffer: 600_000,
+            },
+            CodingTools {
+                entropy: Entropy::Cabac,
+                mode_decision: true,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        let mut tuning = enc.tuning();
+        tuning.vbv_skip = retry.then_some(VbvSkip {
+            after_overflow: true,
+            ..Default::default()
+        });
+        enc.set_tuning(tuning).unwrap();
+        let mut pool = FramePool::new(size, 2).unwrap();
+        let mut first = pool.try_acquire().unwrap();
+        first.plane_mut(0).unwrap().0.fill(100);
+        enc.send(first.freeze()).unwrap();
+        assert!(matches!(enc.receive(), Ok(Output::Ready(_))));
+        enc.rate.credit = credit;
+        enc.rate.qp = 51;
+        let mut next = pool.try_acquire().unwrap();
+        for (i, y) in next.plane_mut(0).unwrap().0.iter_mut().enumerate() {
+            *y = if i % 2 == 0 { 48 } else { 152 };
+        }
+        let result = match enc.send(next.freeze()) {
+            Err(SubmitError::Failed(_, Error::BufferExceeded)) => {
+                assert_eq!(enc.rate.credit, credit);
+                None
+            }
+            Ok(()) => {
+                let Output::Ready(p) = enc.receive().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(enc.rate.credit, credit - 8 * p.data.len() as u64 + 10_000);
+                Some(p.data)
+            }
+            _ => panic!(),
+        };
+        (result, enc.rate)
+    };
+    let (normal, _) = run(false, 40_000);
+    assert!(normal.is_some());
+    let (unchanged, rc) = run(true, 40_000);
+    assert_eq!(normal, unchanged);
+    assert!(!rc.skip_recovery);
+    assert!(run(false, 512).0.is_none());
+    let (packet, mut rc) = run(true, 512);
+    assert!(packet.is_some() && rc.skip_recovery);
+    rc.set_bitrate(300_000).unwrap();
+    assert!(!rc.skip_recovery);
+    let (failed, rc) = run(true, 8);
+    assert!(failed.is_none() && !rc.skip_recovery);
 }

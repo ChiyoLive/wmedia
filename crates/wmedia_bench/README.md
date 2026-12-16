@@ -28,7 +28,7 @@ For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records
 | `WMEDIA_BENCH_LIVE_STARTUP` | `min_change,max_qp_delta[,detail_percent]` for initial Live ABR allocation with RDO. Try `12,16,200`. Unset disables it |
 | `WMEDIA_BENCH_INTRA_PROBE` | `bits[,change_percent[,cadence_min_change]]` for the P-picture intra probe. Requires RDO. Use `12` for adaptive activation or `12,0` for unconditional probing. Live can use `12,250,6` to also detect recurring motion followed by near-repeats. Unset disables it |
 | `WMEDIA_BENCH_SCROLL` | High profile screen captures. Long vertical search distance in pixels, 49–256. Unset disables the search |
-| `WMEDIA_BENCH_VBV_SKIP` | Live only. Credit threshold in percent, initial QP and peak RMSE, e.g. `25,46,96`. Unset disables the relaxation |
+| `WMEDIA_BENCH_VBV_SKIP` | Live only. Credit threshold in percent, initial QP and peak RMSE, e.g. `25,46,96`. Append `,retry` to wait for a P picture to exceed the budget at QP 51. Unset disables the relaxation |
 | `WMEDIA_BENCH_P_VECTOR_RATE` | Recent-reference P vector price in sixteenths of the SATD bit price, 0–16, default 16 |
 | `WMEDIA_BENCH_INTER8_RATE` | P-picture 8×8 luma trellis weight in sixteenths of the RDO price, zero disables, requires RDO |
 | `WMEDIA_BENCH_CAVLC_I16` | ZeroLatency with mode decision. Try `2` to select Intra16x16 on smooth blocks. Unset keeps Intra4x4 |

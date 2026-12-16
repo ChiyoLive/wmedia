@@ -499,6 +499,10 @@ impl Default for BPrediction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VbvSkip {
+    /// Wait until a P picture still exceeds the budget at QP 51. Retry
+    /// once with relaxation, then keep it active while credit remains low.
+    /// False applies the low-credit policy immediately.
+    pub after_overflow: bool,
     /// Start relaxing below this percentage of capacity (1..=100).
     pub credit_percent: u8,
     /// Lowest slice QP eligible for relaxation (0..=51).
@@ -511,6 +515,7 @@ pub struct VbvSkip {
 impl Default for VbvSkip {
     fn default() -> Self {
         Self {
+            after_overflow: false,
             credit_percent: 25,
             first_qp: 46,
             max_rmse: 96,

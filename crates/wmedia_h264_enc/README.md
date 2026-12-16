@@ -70,7 +70,9 @@ Near-repeats in this cadence get a temporary six-step QP increase and can qualif
 
 ## Optional ABR protection under low credit
 
-With High profile, ABR and mode decision enabled, set `tuning.vbv_skip = Some(Default::default())` before calling `set_tuning`. This opt-in policy increases the P_Skip error tolerance only below 25% credit and at slice QP 46 or above. The tolerance rises linearly with each of credit deficit and QP, reaching a maximum floor of 96 RMS sample units per plane at QP 51 and zero credit. See `tuning::VbvSkip` for all three controls. A retry recomputes the floor using its own QP. Each plane still has to pass its prediction check.
+With High profile, ABR and mode decision enabled, set `tuning.vbv_skip = Some(Default::default())` before calling `set_tuning`. This opt-in policy increases the P_Skip error tolerance only below 25% credit and at slice QP 46 or above. The tolerance rises linearly with each of credit deficit and QP, reaching a maximum floor of 96 RMS sample units per plane at QP 51 and zero credit. See `tuning::VbvSkip` for the controls. A retry recomputes the floor using its own QP. Each plane still has to pass its prediction check.
+
+Set `VbvSkip::after_overflow` to `true` to keep normal decisions until an eligible P picture exceeds its budget at QP 51. When the low-credit policy gives a nonzero tolerance, the encoder retries once at the same QP with that tolerance. Only a successful retry activates the policy on subsequent P pictures. Recovery ends when the QP 51 tolerance returns to zero, on a bitrate change or on reset. The default `false` starts relaxation as soon as credit and QP qualify.
 
 This can save credit for upcoming IDRs during sustained motion at low bitrate. It can also hide movement and fine detail. The option defaults to `None`. It leaves the bucket size, frame cadence and IDR policy unchanged. A packet that cannot fit still returns `BufferExceeded`.
 
