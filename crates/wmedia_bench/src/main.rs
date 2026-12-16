@@ -606,8 +606,14 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         if let Some(percent) = fields.next() {
             policy.change_percent = percent.parse()?;
         }
+        if let Some(change) = fields.next() {
+            if track != EncodingMode::Live {
+                return Err("cadence detection requires Live".into());
+            }
+            policy.cadence_min_change = Some(change.parse()?);
+        }
         if fields.next().is_some() {
-            return Err("expected bits[,change_percent]".into());
+            return Err("expected bits[,change_percent[,cadence_min_change]]".into());
         }
         tuning.motion.intra_probe = Some(policy);
     }

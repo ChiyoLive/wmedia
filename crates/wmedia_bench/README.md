@@ -14,7 +14,7 @@ For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records
 
 | Variable | Value |
 |---|---|
-| `WMEDIA_BENCH_INTRA_PROBE` | `bits[,change_percent]` for the P-picture intra probe. Requires RDO. Use `12` for adaptive activation or `12,0` for unconditional probing. Unset disables it |
+| `WMEDIA_BENCH_INTRA_PROBE` | `bits[,change_percent[,cadence_min_change]]` for the P-picture intra probe. Requires RDO. Use `12` for adaptive activation or `12,0` for unconditional probing. Live can use `12,250,6` to also detect recurring motion followed by near-repeats. Unset disables it |
 | `WMEDIA_BENCH_SCROLL` | High profile screen captures. Long vertical search distance in pixels, 49–256. Unset disables the search |
 | `WMEDIA_BENCH_VBV_SKIP` | Live only. Credit threshold in percent, initial QP and peak RMSE, e.g. `25,46,96`. Unset disables the relaxation |
 | `WMEDIA_BENCH_P_VECTOR_RATE` | Recent-reference P vector price in sixteenths of the SATD bit price, 0–16, default 16 |

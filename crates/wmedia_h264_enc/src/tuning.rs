@@ -129,6 +129,10 @@ pub struct IntraProbe {
     /// Lower threshold while an active transition remains in the queue.
     /// Capped by change_percent. A stationary pair never renews the probe.
     pub sustain_percent: u16,
+    /// Also probe in Live when two source changes at least this large
+    /// each precede a near-repeat in the same lookahead window. Units
+    /// are mean absolute luma difference on the preview grid.
+    pub cadence_min_change: Option<std::num::NonZeroU8>,
     /// Charge this many estimated bits in addition to the luma error.
     pub bits: u8,
     /// Prefer Intra16x16 below this maximum adjacent sample difference.
@@ -141,6 +145,7 @@ impl Default for IntraProbe {
         Self {
             change_percent: 250,
             sustain_percent: 100,
+            cadence_min_change: None,
             bits: 12,
             edge_threshold: 8,
         }

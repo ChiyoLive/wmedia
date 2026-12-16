@@ -285,6 +285,28 @@ impl Lookahead {
         self.emit(encoder)
     }
 
+    // Detect two motion-to-still transitions in display order. Do not
+    // assume a fixed source rate or phase, or discard local changes in
+    // a near-repeat. This is evidence for a mode decision only.
+    fn repeat_cadence(&self, min_change: std::num::NonZeroU8) -> bool {
+        let mut moved = false;
+        let mut seen = false;
+        for (a, b) in self.queue.iter().zip(self.queue.iter().skip(1)) {
+            if b.force || b.rate.is_some() || a.preview.cut(&b.preview) {
+                break;
+            }
+            let change = a.preview.distance(&b.preview);
+            if moved && change == 0 {
+                if seen {
+                    return true;
+                }
+                seen = true;
+            }
+            moved = change >= u32::from(min_change.get());
+        }
+        false
+    }
+
     fn emit(&mut self, encoder: &mut H264Encoder) -> Result<Output<Packet<Video>>, Error> {
         if !encoder.finished && !self.full() {
             return Ok(Output::NeedInput);
@@ -306,14 +328,16 @@ impl Lookahead {
         if !scroll {
             search.scroll = None;
         }
-        if search
-            .intra_probe
-            .is_some_and(|probe| probe.change_percent > 0)
+        if let Some(probe) = search.intra_probe
+            && probe.change_percent > 0
             && !self
                 .queue
                 .iter()
                 .take_while(|e| !e.force)
                 .any(|e| e.prefer_intra)
+            && !probe
+                .cadence_min_change
+                .is_some_and(|min| self.mode == EncodingMode::Live && self.repeat_cadence(min))
         {
             search.intra_probe = None;
         }
@@ -820,4 +844,48 @@ fn spatial_detail_limits_the_intra_probe_and_forced_idr_clears_its_history() {
     assert!(!push(175, false));
     queue.clear();
     assert!(queue.queue.is_empty());
+}
+
+#[test]
+fn cadence_requires_two_motion_repeat_pairs_inside_one_interval() {
+    use wmedia_core::{FramePool, TimeBase};
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 60).unwrap();
+    let mut enc = H264Encoder::live(size, time, time, 60, crate::RateControl::Crf(27)).unwrap();
+    enc.set_encoding_mode(EncodingMode::Live).unwrap();
+    let look = enc.lookahead.as_mut().unwrap();
+    let mut pool = FramePool::<Yuv420p>::new(size, 6).unwrap();
+    let min = std::num::NonZeroU8::new(6).unwrap();
+    for luma in [40, 46, 46, 46, 52, 52] {
+        assert!(!look.repeat_cadence(min));
+        let mut frame = pool.try_acquire().unwrap();
+        frame.plane_mut(0).unwrap().0.fill(luma);
+        look.push(
+            frame.freeze(),
+            false,
+            [None; 2],
+            Default::default(),
+            false,
+            false,
+        );
+    }
+    assert!(look.repeat_cadence(min));
+    assert!(!look.repeat_cadence(std::num::NonZeroU8::new(7).unwrap()));
+    look.queue[3].force = true;
+    assert!(!look.repeat_cadence(min));
+    look.queue[3].force = false;
+    look.queue[4].rate = Some(1_000_000);
+    assert!(!look.repeat_cadence(min));
+    look.queue[4].rate = None;
+    // The last motion is a cut. A duplicate of the new scene must not
+    // complete a pattern begun in the old scene.
+    for entry in look.queue.iter_mut().skip(4) {
+        entry.preview.hist = [0; 16];
+        entry.preview.hist[12] = (W * H) as u16;
+        entry.preview.luma.fill(192);
+    }
+    assert!(!look.repeat_cadence(min));
 }
