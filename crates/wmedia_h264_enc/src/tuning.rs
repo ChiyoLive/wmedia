@@ -91,6 +91,10 @@ pub struct GroupTuning {
     pub reuse_distance: u8,
     /// Minimum exclusive motion threshold for small-motion B groups.
     pub motion_floor: u8,
+    /// Let a quiet Live GOP use moving-scene thresholds when this many
+    /// consecutive future transitions exceed the motion floor. Limited to
+    /// the Live lookahead depth. None keeps the decision fixed at the IDR.
+    pub live_motion_run: Option<std::num::NonZeroU8>,
     /// Limit long motion to a percentage in 0..=100. Requires temporal AQ.
     /// None disables the displacement check.
     pub pan_limit: Option<PanLimit>,
@@ -107,6 +111,7 @@ impl Default for GroupTuning {
         Self {
             reuse_distance: 8,
             motion_floor: 1,
+            live_motion_run: None,
             pan_limit: None,
             pair_qp: [32, 40],
             anchor_tenths: [10, 11, 16, 23],
@@ -644,6 +649,8 @@ impl H264Encoder {
             || !tuning.dependency_thresholds.windows(2).all(|w| w[0] < w[1])
             || g.pan_limit.is_some_and(|p| p.percent() > 100)
             || g.motion_floor > g.reuse_distance
+            || g.live_motion_run
+                .is_some_and(|n| usize::from(n.get()) > crate::EncodingMode::Live.lookahead())
             || g.pair_qp.iter().any(|&p| p > 51)
             || g.b_cost_divisor == 0
             || g.anchor_tenths.contains(&0)

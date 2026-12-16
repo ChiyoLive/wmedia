@@ -50,6 +50,10 @@ With temporal AQ enabled, `tuning.motion.temporal_seed = true` lets High-profile
 
 Set `tuning.groups.pan_limit` when temporal AQ and B pictures are enabled. `PanLimit::PerStep` limits the share of blocks moving more than eight luma pixels along either axis between adjacent inputs. `PanLimit::AnchorPath` traces motion back to the previous anchor and tests net displacement against a configurable pixel distance. Only paths with a reliable match at every step count toward the limit. The denominator includes all blocks. The planner shortens the group or uses an adjacent P picture. This optional test reuses the motion fields. The default is `None`.
 
+## Motion changes inside a Live GOP
+
+For Live ABR with reordered RDO, set `tuning.groups.live_motion_run` to a nonzero number of future transitions, up to the ten-frame lookahead depth. In a GOP that began quietly, a consecutive run above `motion_floor` makes the moving-scene thresholds available at the current decision. A scene cut, forced IDR, scheduled bitrate change or GOP limit ends the run. The decision does not persist into subsequent groups. The B-picture checks still apply on both sides of the input. The default is `None`.
+
 ## Motion-aware Live startup
 
 Set `tuning.live_startup = Some(Default::default())` for Live ABR with RDO. Before the first IDR, the encoder counts changes of at least 12 luma levels that reach 200% of local detail or immediately precede a near-repeat. It stops at cuts, forced or periodic IDRs and bitrate changes. The first qualifying transition alone earns no adjustment. Each additional one contributes one ninth of the maximum 16 QP steps, rounded down after summing. Short tails keep the same denominator.

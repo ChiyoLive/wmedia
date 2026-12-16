@@ -123,3 +123,21 @@ export WMEDIA_BENCH_TEMPORAL_SEED=1 WMEDIA_BENCH_B_PAN=6,24 WMEDIA_BENCH_MOTION_
 ```
 
 The [quality sweep](live_path.csv) completed 28 points with independent pixel verification, including the three VBV failures on the original baseline. EXVS is close to the quality limit with +3.657% PSNR, +11.245% SSIM and +1.083% VMAF BD-rate. Zero AD still has a +55.401% SSIM gap. Ananta regresses from +103.263% to +109.654% on SSIM. No input in this seven-source diagnostic passes all three quality checks.
+
+## Motion starting inside a Live GOP
+
+Keep the preceding settings and enable `WMEDIA_BENCH_LIVE_MOTION_RUN=1`. If the next preview change exceeds the floor inside the same scene and control interval, reconsider the B-picture motion and QP thresholds even when the GOP began with a quiet pair. A B picture still needs motion on both sides, a valid anchor path and enough VBV credit. The decision is local to this group.
+
+The [four-point curves](live_run.csv) reuse the same external reference streams. All 28 wmedia candidates matched independent FFmpeg decoding and the integrated encoder reproduced each stream hash. Percentages compare BD-rate against x264 veryfast before and after enabling the local decision.
+
+| Input | PSNR % | SSIM % | VMAF % |
+|---|---:|---:|---:|
+| ananta | +74.212 → +55.292 | +109.654 → +81.785 | +41.446 → +27.645 |
+| cdef-dance | +6.133 → +0.799 | +30.084 → +18.485 | +8.470 → +0.821 |
+| exvs | +3.657 → +3.657 | +11.245 → +11.245 | +1.083 → +1.083 |
+| freedoom | +18.453 → +19.987 | +28.963 → +30.374 | +8.201 → +9.092 |
+| ikiru | +39.201 → +29.077 | +100.394 → +64.809 | +18.079 → +11.205 |
+| pac-man-256 | +6.219 → +4.964 | +39.908 → +31.413 | +11.602 → +8.781 |
+| zero-ad | +68.437 → +70.168 | +55.401 → +55.530 | +29.521 → +29.314 |
+
+All three metrics improve on Ananta, CDEF Dance, Ikiru and Pac-Man 256. Freedoom regresses on all three. EXVS is unchanged and Zero AD changes little. No curve clears all three limits. Keep the option disabled by default.

@@ -684,6 +684,12 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         policy.qp_delta = delta.parse()?;
         tuning.disposable_repeat = Some(policy);
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_LIVE_MOTION_RUN") {
+        if track != EncodingMode::Live || !rdo || b_frames == 0 {
+            return Err("motion runs require Live with reordered RDO".into());
+        }
+        tuning.groups.live_motion_run = Some(v.to_str().ok_or("invalid motion run")?.parse()?);
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_MOTION_FLOOR") {
         if !rdo || b_frames == 0 {
             return Err("B motion floor requires reordered RDO".into());

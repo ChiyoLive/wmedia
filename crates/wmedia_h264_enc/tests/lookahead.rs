@@ -750,6 +750,9 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     assert!(e.set_tuning(t).is_err());
     t.structural_rdo = 16;
     use wmedia_h264_enc::tuning::PanLimit;
+    t.groups.live_motion_run = std::num::NonZeroU8::new(11);
+    assert!(e.set_tuning(t).is_err());
+    t.groups.live_motion_run = std::num::NonZeroU8::new(10);
     t.groups.pan_limit = Some(PanLimit::PerStep { percent: 101 });
     assert!(e.set_tuning(t).is_err());
     t.groups.pan_limit = Some(PanLimit::AnchorPath {

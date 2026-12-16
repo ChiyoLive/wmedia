@@ -297,6 +297,18 @@ impl Lookahead {
             .map(|(a, b)| a.preview.distance(&b.preview))
     }
 
+    fn sustained_motion(&self, remaining: u32, groups: crate::tuning::GroupTuning) -> bool {
+        let Some(run) = groups.live_motion_run else {
+            return false;
+        };
+        let mut changes = self.changes(remaining);
+        (0..run.get()).all(|_| {
+            changes
+                .next()
+                .is_some_and(|v| v > u32::from(groups.motion_floor))
+        })
+    }
+
     fn startup_delta(&self, policy: crate::tuning::LiveStartup, remaining: u32) -> u8 {
         // A lone jump gives no evidence of sustained motion. Normalize
         // against a full Live window so short drains remain conservative.
@@ -499,9 +511,11 @@ impl Lookahead {
         } else {
             0
         };
-        // Keep Live's conservative VBV and motion thresholds for
-        // quiet GOPs. An isolated burst should not switch the policy.
-        let adaptive = live && self.moving_gop;
+        // Reconsider an initially quiet GOP locally. This never latches
+        // across the next decision or relaxes the packet credit check.
+        let adaptive = live
+            && (self.moving_gop
+                || (encoder.reordered && self.sustained_motion(remaining, policy.groups)));
         let motion_floor = if adaptive || recording {
             u32::from(policy.groups.motion_floor)
         } else {
@@ -701,7 +715,7 @@ impl Lookahead {
                 stationary: (recording && repeat)
                     || live
                         && encoder.reordered
-                        && (!self.moving_gop || repeat)
+                        && (!adaptive || repeat)
                         && !idr
                         && !flash
                         && self
@@ -942,6 +956,52 @@ fn spatial_detail_limits_the_intra_probe_and_forced_idr_clears_its_history() {
     assert!(!push(175, false));
     queue.clear();
     assert!(queue.queue.is_empty());
+}
+
+#[test]
+fn live_motion_run_obeys_the_floor_and_control_boundaries() {
+    use wmedia_core::{FramePool, TimeBase};
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 60).unwrap();
+    let mut enc = H264Encoder::live(size, time, time, 60, crate::RateControl::Crf(27)).unwrap();
+    enc.set_encoding_mode(EncodingMode::Live).unwrap();
+    let look = enc.lookahead.as_mut().unwrap();
+    let mut pool = FramePool::<Yuv420p>::new(size, 4).unwrap();
+    for luma in [40, 43, 46, 46] {
+        let mut frame = pool.try_acquire().unwrap();
+        frame.plane_mut(0).unwrap().0.fill(luma);
+        look.push(
+            frame.freeze(),
+            false,
+            [None; 2],
+            Default::default(),
+            false,
+            false,
+        );
+    }
+    let mut groups = crate::tuning::GroupTuning::default();
+    assert!(!look.sustained_motion(3, groups));
+    groups.live_motion_run = std::num::NonZeroU8::new(3);
+    assert!(!look.sustained_motion(3, groups));
+    groups.live_motion_run = std::num::NonZeroU8::new(2);
+    assert!(look.sustained_motion(2, groups));
+    assert!(!look.sustained_motion(1, groups));
+    groups.motion_floor = 3;
+    assert!(!look.sustained_motion(2, groups));
+    groups.motion_floor = 1;
+    look.queue[2].force = true;
+    assert!(!look.sustained_motion(3, groups));
+    look.queue[2].force = false;
+    look.queue[2].rate = Some(1_000_000);
+    assert!(!look.sustained_motion(3, groups));
+    look.queue[2].rate = None;
+    look.queue[2].preview.luma.fill(192);
+    look.queue[2].preview.hist = [0; 16];
+    look.queue[2].preview.hist[12] = (W * H) as u16;
+    assert!(!look.sustained_motion(3, groups));
 }
 
 #[test]
