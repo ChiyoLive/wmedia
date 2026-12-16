@@ -168,3 +168,5 @@ Retired instructions in billions from `/usr/bin/time -l` at 1080p, 8 Mbps and 12
 | camera | 49.280 | 46.743 | 46.743 | 49.127 | 5.00% |
 | game | 34.108 | 32.821 | 32.812 | 34.093 | 3.76% |
 | screen | 5.073 | 4.892 | 4.884 | 4.961 | 2.56% |
+
+The [three timing pairs per point](diamond_timing.csv) at `05a0f2c` reproduced the [projected quality hashes](projected.csv). The [point report](diamond_summary.csv) shows 24/24 medians above 60 fps, with a minimum of 76.464 fps. The same eight screen points meet the relative speed gate. All 16 camera and game points remain below 95%. Across the four 1080p points mean CPU time per second of video went from 2.007 to 1.884 seconds on camera and from 1.365 to 1.288 seconds on game. The two sessions used separate external reference runs.

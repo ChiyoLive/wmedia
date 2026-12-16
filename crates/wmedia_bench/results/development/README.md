@@ -13,6 +13,27 @@ The [raw rows](quality.csv) contain 168 x264 runs and 165 successful wmedia runs
 
 The [per-input results](curves.csv) show the largest SSIM excess on Ananta in both modes (+103.263% Live, +113.412% Recording). Shaka Driving also exceeds +100% in Recording. Probably Stolen clears the three quality limits in both modes. This split measures progress during iteration. A pass requires the separate checks in the [protocol](../tracks_protocol.md).
 
+## Throughput
+
+The [paired measurements](paired.csv) contain three alternating pairs per operating point (reference first, candidate first, reference first). All 495 successful wmedia timing runs reproduced their verified quality hashes. The same three Live VBV failures recurred in every pair. Their [nine unpaired controls](unpaired.csv) remain separate and all three points count as failures. Measurements were paused between operating points for experiments in separate processes. Each set of three pairs ran uninterrupted by those experiments.
+
+The [point report](summary.csv) uses process medians including startup and drain. The 60 fps floor applies even to lower-rate input. The relative gate compares against x264 veryfast for Live and medium for Recording. Each point must satisfy both gates. A source must pass at all four points and satisfy all three BD-rate limits.
+
+| Track | ≥60 fps | ≥95% of reference | Both speed checks | Four speed passes | All speed and quality checks |
+|---|---:|---:|---:|---:|---:|
+| Live | 76/84 | 46/84 | 46/84 | 3/21 | 2/21 |
+| Recording | 73/84 | 82/84 | 72/84 | 14/21 | 1/21 |
+
+Kindred Zia and Ohka Art meet both sets of checks in Live. Probably Stolen does so in Recording. The slowest Live median is 46.917 fps on Ikiru at 16 Mbps. The lowest Live ratio is 50.272% on CDEF Dance at 16 Mbps. Ananta at CRF 22 has both Recording minima, 32.705 fps and 89.332% of the reference. These measurements cover the development split only. They leave the fixed comparison and held-out evaluation open.
+
+To regenerate the point report after building the BD-rate helper, run the following command from the repository root.
+
+```sh
+B=crates/wmedia_bench
+D=$B/results/development
+uv run python "$B/tools/report.py" "$D/quality.csv" "$D/paired.csv"
+```
+
 ## Reproduction
 
 Build the encoder from the indicated revision and use the current driver. Set `E` to the absolute path of that binary and use the [corpus workflow](../../datasets/README.md) to populate the cache. Use the same `WMEDIA_CORPUS_DIR` for preparation and measurement. Run each command from the repository root.
@@ -24,6 +45,8 @@ uv run python "$B/tools/tracks.py" live quality --split dev --encoder "$E" --too
 uv run python "$B/tools/tracks.py" recording quality --split dev --encoder "$E" --tools aq-tree-b-rdo-angles --keep-going > recording.csv 2> recording.log
 target/release/examples/track_bd live.csv recording.csv
 ```
+
+For timing, substitute `confirm` for `quality` in the two track commands and use different output files. Keep all three pairs together for each point. Check missing candidates against the failure log before separating unpaired controls. The report rejects incomplete pairs.
 
 The Live command is expected to exit nonzero on the baseline. Inspect every `FAILED_POINT` entry in the logs. The driver continues after an individual encode or decode error only when `--keep-going` is set. A bad input hash always stops the run. The original measurements used a local wrapper to continue after errors and reran the interrupted EXVS curve in full. Threaded x264 ABR output can vary across runs. Use the archived reference rows for comparisons against this baseline.
 
