@@ -104,6 +104,14 @@ Spend exactly 24 distinct valid full-block SAD evaluations per policy, including
 
 Advance L to an online test only if it strictly improves hit rate and does not increase mean excess cost against **each** simpler policy on at least three works and on the equal-work mean. Retain the simpler controls otherwise. A fixed evaluation budget isolates proposals. It cannot establish end-to-end speed, fractional-pixel quality or bitrate savings.
 
+## GTE-5 exact diamond pruning
+
+Freeze the Live control at `0219ee5` on the four GTE development works, 1080p, 8 Mbps, four workers and slices. Keep the ordinary motion policy. Single-candidate SAD already stops early. Target the four-way NEON integer diamond on complete interior blocks. Leave partial blocks, boundaries, fractional search, SATD and reconstruction alone.
+
+Compare C (unchanged), P (sum absolute differences of horizontal pixel-pair sums on eight alternating rows), H (exact SAD of those rows, reusing the partial sums) and F (full SAD before vector pricing). Reject a batch only if the minimum of all four lower bounds strictly exceeds the incumbent including vector cost. Nonnegative vector costs make rejection safe. Retain original order and tie handling for survivors. Cross-check every batch against the unbounded kernel in a separate run. Require identical decisions, stream bytes and decoded pixels.
+
+Use release builds without counters for timing. Rotate four orders to balance positions within work. Compare median paired wall throughput ratios and CPU seconds per second of video. To follow up, require a speed win on at least three works, at least 1% improvement on the equal-work mean and no mean CPU increase. Repeat a qualifying result independently before keeping a hot-path change. These thresholds govern this experiment only.
+
 ## Decision model and implementation boundaries
 
 Compare a candidate `a` with a control `b` from the same state. Each delta below is candidate minus control. A negative total favors the candidate. R1 reports `−ΔJ` as net window savings.
