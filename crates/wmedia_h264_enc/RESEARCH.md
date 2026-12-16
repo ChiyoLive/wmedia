@@ -4,7 +4,17 @@ English | [简体中文](RESEARCH.zh.md) · [Design targets](../../DESIGN.md#41-
 
 **Research question.** If we spend extra bits on a reference block, how many dependent pictures can reach the same quality at a lower total cost? Can we estimate this marginal value within a bounded window and use it to choose references, partitions, motion candidates and quantization?
 
-**Progress.** R1 is pending. R1–R7 describe the research sequence within the existing P2 milestones. This document records hypotheses and methods. Update the index below after each experiment and keep raw data in the [benchmark results directory](../wmedia_bench/results/).
+**Progress.** GTE-0 has a small-window picture QP comparison. R1 macroblock replay is pending. R1–R7 remain within the existing P2 milestones. Update the index below after each experiment and keep raw data in the [benchmark results directory](../wmedia_bench/results/).
+
+## GTE architecture hypothesis
+
+The Geometric Tensor Encoder (GTE) starts with shared information in a video and searches for decisions that a standard decoder can reconstruct within compute, memory, latency and rate budgets. H.264 is the first output target. Analysis can use any representation. Search must account for what the target can express.
+
+1. **Represent information.** Describe shared regions in a bounded window using motion paths, visibility, texture and confidence. Several regions may share a source. Keep those hypotheses separate from the actual coding reference graph. Start with translation and matching error as controls.
+2. **Choose jointly.** Compare reference links, motion, partitions and quantization in the same window. Prioritize decisions that affect later reconstructions. A factor graph could represent local distortion, reference dependencies, syntax costs and legality. Minimizing the sum of costs uses min-plus operations. Applying algebraic tensor theorems directly would require further justification.
+3. **Consult the backend during search.** Reject infeasible plans using decoded picture buffer limits, decode order and buffer credit. Trial encodes return actual bit counts and reconstruction error. Isolate reference pictures, entropy contexts and rate control between candidates. Commit only decisions due now and revise the remaining plan as inputs arrive. The decoder never needs the internal representation.
+
+Start with GTE-0 to measure the opportunity within a finite candidate set. R1–R2 check propagation estimates, R3–R4 test candidate generation using shared information and R5–R6 evaluate pruning and joint optimization. **Toggle geometric features with the solver and budget held fixed.** Compare with simple features and include analysis time. The minimum over a restricted set cannot establish a bitrate lower bound for H.264 as a whole. If R7 explores GPU execution, report data movement and synchronization separately and keep a CPU control.
 
 ## Start with an observable effect
 
@@ -64,4 +74,5 @@ Archive commands, commit, machine and build settings, input hashes, parameter ch
 
 | Stage | Status | Evidence and next step |
 |---|---|---|
+| GTE-0 | Picture QP pilot complete | [Synthetic windows](../wmedia_bench/results/gte/README.md) beat the best uniform QP in three of six conditions. Geometry remains untested. Keep the uniform control |
 | R1 | Pending | Verify unmodified replay before collecting paired samples |
