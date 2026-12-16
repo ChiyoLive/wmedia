@@ -300,6 +300,23 @@ impl Component {
         let (bx, by) = (i % 2 * 8, i / 2 * 8);
         let samples = [0, 2, 4, 6].map(|dy| [0, 2, 4, 6].map(|dx| src[by + dy][bx + dx]));
         let mut best = Mv((seed.0 + 2) & !3, (seed.1 + 2) & !3);
+        let rx = (x as i32 + best.0 / 4) as usize;
+        let ry = ((y + self.origin) as i32 + best.1 / 4) as usize;
+        // All three scales must stay inside both the vector range and
+        // the complete 16×16 reference footprint used by mode decision.
+        const REACH: usize = 4 + 2 + 1;
+        const MAX_SEED: i32 = 64 - 4 * REACH as i32;
+        let inside = |pos, size: usize| (REACH..=size.saturating_sub(16 + REACH)).contains(&pos);
+        if best.0.abs() <= MAX_SEED
+            && best.1.abs() <= MAX_SEED
+            && inside(rx, self.stride)
+            && inside(ry, self.rows)
+            && let Some([dx, dy]) =
+                self.dsp
+                    .sparse_search(samples, self.coded(), [rx + bx, ry + by])
+        {
+            return Mv(best.0 + 4 * dx, best.1 + 4 * dy);
+        }
         let mut score = u32::MAX;
         for step in [16, 8, 4] {
             let Mv(a, b) = best;
@@ -523,6 +540,33 @@ impl Picture {
 mod tests {
     use super::*;
     use wmedia_core::Video;
+
+    #[test]
+    fn quadrant_search_matches_scalar_at_motion_and_picture_boundaries() {
+        let size = Video {
+            width: 64.try_into().unwrap(),
+            height: 64.try_into().unwrap(),
+        };
+        let mut pic = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        let mut seed = 7u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        pic.y.pixels.fill_with(&mut sample);
+        for i in 0..4 {
+            for pos in [[0, 0], [16, 16], [32, 32], [48, 48]] {
+                for dx in -41..=41 {
+                    let mv = Mv(dx, (dx * 17) % 41);
+                    let src = std::array::from_fn(|_| std::array::from_fn(|_| sample()));
+                    pic.y.dsp = wmedia_dsp::h264::DspFns::scalar();
+                    let expected = pic.y.local_vector(&src, pos, i, mv);
+                    pic.y.dsp = wmedia_dsp::h264::DspFns::detect();
+                    assert_eq!(pic.y.local_vector(&src, pos, i, mv), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn local_search_reuses_extended_samples_at_a_cropped_corner() {

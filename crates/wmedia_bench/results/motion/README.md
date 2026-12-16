@@ -217,3 +217,17 @@ Separate 1080p runs at 8 Mbps used the same binary with only the thresholds togg
 | camera1080 | 37.750 | 37.149 | 37.229 | 37.697 |
 | game1080 | 26.824 | 26.697 | 26.697 | 26.682 |
 | screen1080 | 4.807 | 4.657 | 4.709 | 4.686 |
+
+## Sparse 8×8 search on NEON
+
+Compare `cee94fb` against the accelerated local search with the moving skip settings, using 1080p at 8 Mbps. Both search the same even rows and columns at steps of four, two and one whole pixel. The accelerated path requires all three scales to fit the motion limit and the entire reference macroblock to stay in bounds. Edges use the scalar search.
+
+Each pair shows the mean from two processes per build in old/new/new/old order, in billions from `/usr/bin/time -l`. These are CPU work diagnostics.
+
+| Input | Instructions | Cycles |
+|---|---:|---:|
+| camera1080 | 37.624 → 35.891 | 8.669 → 7.857 |
+| game1080 | 26.703 → 26.461 | 6.194 → 5.915 |
+| screen1080 | 4.733 → 4.561 | 1.277 → 1.159 |
+
+The accelerated encoder reproduced all 24 [ZeroLatency](moving_skip.csv), 28 [Live](../development/live_run.csv) and 16 [Recording](../development/anchor_path.csv) stream hashes. The cross-target check compiles the scalar fallback on x86-64 macOS.

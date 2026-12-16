@@ -68,12 +68,14 @@ pub enum Sampling {
 }
 
 type DiamondCosts = fn(Plane8<'_>, Window<'_>, usize) -> [u16; 4];
+type SparseSearch = fn([[u8; 4]; 4], Window<'_>) -> [i32; 2];
 type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 
 /// Function table selected once when opening an encoder. Kernels operate on
 /// validated blocks, without indirect calls inside the pixel loop.
 pub struct DspFns {
     diamond_costs: Option<DiamondCosts>,
+    sparse_search: Option<SparseSearch>,
     axial_costs: Option<AxialCosts>,
     luma: fn(Window<'_>) -> Block,
     chroma: fn(Window<'_>) -> Block,
@@ -87,6 +89,7 @@ pub struct DspFns {
 
 static SCALAR: DspFns = DspFns {
     diamond_costs: None,
+    sparse_search: None,
     axial_costs: None,
     luma: luma_block,
     chroma: chroma_block,
@@ -115,6 +118,22 @@ impl DspFns {
             return &neon::TABLE;
         }
         Self::scalar()
+    }
+
+    /// Search one 8×8 quadrant with a four-, two- and one-pixel diamond.
+    /// Samples are the even rows and columns in raster order. Return a
+    /// whole-pixel displacement from the quadrant origin, or None without
+    /// an accelerated kernel or a seven-pixel margin on every side.
+    #[inline]
+    pub fn sparse_search(
+        &self,
+        samples: [[u8; 4]; 4],
+        reference: Plane8<'_>,
+        [x, y]: [usize; 2],
+    ) -> Option<[i32; 2]> {
+        let search = self.sparse_search?;
+        let origin = [x.checked_sub(7)?, y.checked_sub(7)?];
+        Some(search(samples, reference.window(origin, 0, 22, 22)?))
     }
 
     /// Full 16×16 SADs at left, right, up and down from an integer centre.
@@ -610,6 +629,46 @@ fn weak_filter_matches_individual_lines() {
                     assert_eq!(pixels, reference);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn sparse_search_validates_the_full_diamond_and_preserves_ties() {
+    let data = [17; 21 * 27 + 22];
+    let r = Plane8::new(
+        Plane {
+            data: &data,
+            stride: 27,
+        },
+        22,
+        22,
+    )
+    .unwrap();
+    let samples = [[255; 4]; 4];
+    let dsp = DspFns::detect();
+    for pos in [[6, 7], [7, 6], [8, 7], [7, 8], [usize::MAX, 7]] {
+        assert_eq!(dsp.sparse_search(samples, r, pos), None);
+    }
+    if dsp.sparse_search.is_some() {
+        assert_eq!(dsp.sparse_search(samples, r, [7, 7]), Some([0, 0]));
+        for (axis, expected) in [(0, [7, 0]), (1, [0, 7])] {
+            let gradient: [u8; 21 * 27 + 22] =
+                std::array::from_fn(|i| [i % 27, i / 27][axis] as u8);
+            let r = Plane8::new(
+                Plane {
+                    data: &gradient,
+                    stride: 27,
+                },
+                22,
+                22,
+            )
+            .unwrap();
+            assert_eq!(dsp.sparse_search(samples, r, [7, 7]), Some(expected));
+            assert_eq!(
+                dsp.sparse_search([[0; 4]; 4], r, [7, 7]),
+                Some(expected.map(|x| -x))
+            );
         }
     }
 }

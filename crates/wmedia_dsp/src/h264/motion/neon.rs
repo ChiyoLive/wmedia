@@ -13,8 +13,45 @@ pub(super) static TABLE: DspFns = DspFns {
     integer16,
     fractional_sad: sad,
     diamond_costs: Some(diamond_costs),
+    sparse_search: Some(sparse_search),
     axial_costs: Some(axial_costs),
 };
+
+fn sparse_search(samples: [[u8; 4]; 4], r: Window<'_>) -> [i32; 2] {
+    assert!(r.plane.width - r.col >= 22 && r.plane.height - r.row >= 22);
+    // SAFETY: NEON detected by dispatch and the full search fits.
+    unsafe { sparse_rows(samples, r) }
+}
+
+#[target_feature(enable = "neon")]
+unsafe fn sparse_rows(samples: [[u8; 4]; 4], r: Window<'_>) -> [i32; 2] {
+    // SAFETY: the array contains 16 bytes.
+    let target = unsafe { vld1q_u8(samples.as_flattened().as_ptr()) };
+    let score = |x: usize, y: usize| {
+        // SAFETY: x and y stay in 0..=14. The last load starts at
+        // column 14 and row 20 of the verified 22×22 window.
+        let row = |j| unsafe { vld1_u8(r.plane.data.as_ptr().add(r.offset(x, y + j))) };
+        let pixels = vuzp1q_u8(vcombine_u8(row(0), row(2)), vcombine_u8(row(4), row(6)));
+        vaddlvq_u8(vabdq_u8(target, pixels))
+    };
+    // The centre moves at most 4 + 2 + 1 pixels in either direction.
+    let mut best = [7, 7];
+    let mut cost = score(7, 7);
+    for step in [4, 2, 1] {
+        if cost == 0 {
+            break;
+        }
+        let [x, y] = best;
+        for [a, b] in [[x - step, y], [x + step, y], [x, y - step], [x, y + step]] {
+            let candidate = score(a, b);
+            if candidate < cost {
+                cost = candidate;
+                best = [a, b];
+            }
+        }
+    }
+    best.map(|v| v as i32 - 7)
+}
 
 fn diamond_costs(src: Plane8<'_>, r: Window<'_>, step: usize) -> [u16; 4] {
     assert!(src.width == 16 && src.height == 16);
