@@ -623,6 +623,28 @@ impl Lookahead {
         if let Some(rate) = head.rate {
             encoder.rate.set_bitrate(rate)?;
         }
+        // A near-repeat cannot begin a B group (both sides must move).
+        // Bound the reservation to the next P in this same control interval.
+        let mut repeat = false;
+        let mut offset = offset;
+        if live
+            && !idr
+            && !flash
+            && head.rate.is_none()
+            && let Some(feedback) = policy.repeat_feedback
+            && (encoder.rate.expects_repeat() || self.repeat_cadence(feedback.min_change))
+        {
+            if self
+                .previous
+                .as_ref()
+                .is_some_and(|p| p.distance(&head.preview) == 0)
+            {
+                repeat = true;
+                offset = feedback.repeat_qp as i8;
+            } else if self.changes(remaining).next() == Some(0) {
+                encoder.rate.start_repeat_pair(feedback.recovery_frames);
+            }
+        }
         let kind = if idr {
             Slice::Idr(encoder.id)
         } else if flash {
@@ -647,7 +669,7 @@ impl Lookahead {
                 // loosen the skip budget for a quiet frame as a whole.
                 stationary: live
                     && encoder.reordered
-                    && !self.moving_gop
+                    && (!self.moving_gop || repeat)
                     && !idr
                     && !flash
                     && self
@@ -970,4 +992,84 @@ fn startup_preserves_texture_unless_motion_is_followed_by_reuse() {
     assert_eq!(look.startup_delta(policy, 5), 1);
     policy.detail_percent = 0;
     assert_eq!(look.startup_delta(policy, 5), 3);
+}
+
+#[test]
+fn a_repeat_pair_cannot_cross_an_idr_or_rate_change() {
+    use crate::{CodingTools, Entropy, RateControl};
+    use wmedia_core::{Encoder, FramePool, Session, TimeBase, Timestamp};
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 60).unwrap();
+    for (gop, force, rate, paired) in [
+        (60, false, false, true),
+        (2, false, false, false),
+        (60, true, false, false),
+        (60, false, true, false),
+    ] {
+        let mut enc = H264Encoder::high(
+            size,
+            time,
+            time,
+            gop,
+            RateControl::Abr {
+                bitrate: 60_000,
+                vbv_buffer: 60_000,
+            },
+            CodingTools {
+                entropy: Entropy::Cabac,
+                mode_decision: true,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        enc.set_encoding_mode(EncodingMode::Live).unwrap();
+        enc.set_rdo(true).unwrap();
+        enc.set_b_frames(true).unwrap();
+        let mut tuning = enc.tuning();
+        tuning.repeat_feedback = Some(Default::default());
+        enc.set_tuning(tuning).unwrap();
+        let mut pool = FramePool::<Yuv420p>::new(size, 7).unwrap();
+        for (i, luma) in [40, 56, 56, 72, 72, 88, 88].into_iter().enumerate() {
+            if i == 2 {
+                if force {
+                    enc.request_idr();
+                }
+                if rate {
+                    enc.set_bitrate(50_000).unwrap();
+                }
+            }
+            let mut frame = pool.try_acquire().unwrap();
+            frame.plane_mut(0).unwrap().0.fill(luma);
+            let mut frame = frame.freeze();
+            frame.pts = Some(Timestamp {
+                ticks: i as i64,
+                time_base: time,
+            });
+            enc.send(frame).unwrap();
+        }
+        enc.finish().unwrap();
+        let mut anchor = 0;
+        for i in 0..7 {
+            let Output::Ready(packet) = enc.receive().unwrap() else {
+                panic!()
+            };
+            assert_eq!(packet.timing.pts, Some(i));
+            if i == 1 {
+                assert_eq!(enc.rate.expects_repeat(), paired);
+                anchor = enc.last_qp().unwrap();
+            }
+            if i == 2 {
+                assert!(!enc.rate.expects_repeat());
+                if paired {
+                    assert_eq!(enc.last_qp(), Some(anchor + 6));
+                }
+            }
+        }
+        assert!(matches!(enc.receive(), Ok(Output::End)));
+        assert!(!enc.rate.expects_repeat());
+    }
 }

@@ -636,6 +636,20 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         tuning.b_prediction.partition_cost =
             Some(v.to_str().ok_or("invalid partition cost")?.parse()?);
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_REPEAT_FEEDBACK") {
+        if track != EncodingMode::Live || !rdo {
+            return Err("repeat feedback requires Live RDO".into());
+        }
+        let mut policy = wmedia_h264_enc::tuning::RepeatFeedback::default();
+        let mut fields = v.to_str().ok_or("invalid repeat policy")?.split(',');
+        policy.min_change = fields.next().ok_or("missing minimum change")?.parse()?;
+        policy.repeat_qp = fields.next().ok_or("missing repeat QP")?.parse()?;
+        policy.recovery_frames = fields.next().ok_or("missing recovery interval")?.parse()?;
+        if fields.next().is_some() {
+            return Err("expected min_change,repeat_qp,recovery_frames".into());
+        }
+        tuning.repeat_feedback = Some(policy);
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_LIVE_STARTUP") {
         if track != EncodingMode::Live || !rdo {
             return Err("motion-aware startup requires Live RDO".into());

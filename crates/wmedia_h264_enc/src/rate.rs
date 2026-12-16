@@ -24,6 +24,22 @@ pub enum RateControl {
     },
 }
 
+// Only QP feedback can span pictures. Packet credit, including fractional
+// refills, always commits independently in decode order.
+#[derive(Clone, Copy)]
+enum AbrFeedback {
+    Single,
+    First {
+        recovery: u16,
+    },
+    Second {
+        recovery: u16,
+        bits: u64,
+        goal: u64,
+        all_skip: bool,
+    },
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Controller {
     mode: RateControl,
@@ -32,6 +48,7 @@ pub(super) struct Controller {
     fraction: u64,
     qp: u8,
     applied_bitrate: Option<u32>,
+    feedback: AbrFeedback,
 }
 
 impl Controller {
@@ -43,6 +60,7 @@ impl Controller {
             fraction: 0,
             qp: 26,
             applied_bitrate: None,
+            feedback: AbrFeedback::Single,
         };
         match mode {
             RateControl::Cqp(q) | RateControl::Crf(q) if q > 51 => return Err(Error::Range),
@@ -60,6 +78,16 @@ impl Controller {
             _ => {}
         }
         Ok(rc)
+    }
+
+    pub fn start_repeat_pair(&mut self, recovery: u16) {
+        debug_assert!(self.is_abr() && recovery != 0);
+        debug_assert!(matches!(self.feedback, AbrFeedback::Single));
+        self.feedback = AbrFeedback::First { recovery };
+    }
+
+    pub fn expects_repeat(&self) -> bool {
+        matches!(self.feedback, AbrFeedback::Second { .. })
     }
 
     pub fn is_abr(&self) -> bool {
@@ -107,6 +135,7 @@ impl Controller {
         self.fraction = 0;
         self.qp = 26;
         self.applied_bitrate = None;
+        self.feedback = AbrFeedback::Single;
         if let RateControl::Cbr { vbv_buffer, .. } | RateControl::Abr { vbv_buffer, .. } = self.mode
         {
             self.credit = vbv_buffer.into();
@@ -135,6 +164,7 @@ impl Controller {
             return Err(Error::Range);
         }
         *bitrate = rate;
+        self.feedback = AbrFeedback::Single;
         Ok(())
     }
 
@@ -244,7 +274,28 @@ impl Controller {
             // Repay a burst gradually instead of comparing an IDR with a
             // single P-frame budget. Never let a static run drive QP to zero.
             let debt = capacity - self.credit;
-            let goal = target - (debt / 24).min(target / 2);
+            let feedback = std::mem::replace(&mut self.feedback, AbrFeedback::Single);
+            let goal = |frames: u16| target - (debt / u64::from(frames)).min(target / 2);
+            let (bits, goal, all_skip) = match feedback {
+                AbrFeedback::First { recovery } if !idr => {
+                    self.feedback = AbrFeedback::Second {
+                        recovery,
+                        bits,
+                        goal: goal(recovery),
+                        all_skip,
+                    };
+                    // Preserve an actual retry even while deferring the step.
+                    self.qp = qp;
+                    return true;
+                }
+                AbrFeedback::Second {
+                    recovery,
+                    bits: prior,
+                    goal: budget,
+                    all_skip: skipped,
+                } if !idr => (prior + bits, budget + goal(recovery), skipped && all_skip),
+                _ => (bits, goal(24), all_skip),
+            };
             let step = if idr {
                 if bits > target * 16 { 4 } else { 2 }
             } else if bits > goal * 2 {
@@ -337,4 +388,50 @@ fn skip_budget_requires_both_low_credit_and_coarse_qp() {
     assert_eq!(rc.skip_mse(51, policy), 0);
     rc.mode = RateControl::Crf(51);
     assert_eq!(rc.skip_mse(51, policy), 0);
+}
+
+#[test]
+fn repeat_feedback_pools_cost_but_never_borrows_packet_credit() {
+    let mut rc = Controller::new(
+        RateControl::Abr {
+            bitrate: 60_001,
+            vbv_buffer: 2_000,
+        },
+        TimeBase::new(1, 60).unwrap(),
+    )
+    .unwrap();
+    rc.start_repeat_pair(60);
+    assert!(!rc.accept(&mut vec![0; 251], 28, false, false));
+    assert_eq!((rc.credit, rc.fraction), (2_000, 0));
+    // The accepted retry spends 1,600 bits. Defer the upward step.
+    assert!(rc.accept(&mut vec![0; 200], 32, false, false));
+    assert_eq!((rc.credit, rc.fraction, rc.qp), (1_400, 1, 32));
+    assert!(rc.expects_repeat());
+    assert!(!rc.accept(&mut vec![0; 176], 32, false, false));
+    assert_eq!((rc.credit, rc.fraction), (1_400, 1));
+    assert!(rc.expects_repeat());
+    // A successful 400-bit repeat now balances the two-frame cost.
+    assert!(rc.accept(&mut vec![0; 50], 32, false, false));
+    assert_eq!((rc.credit, rc.fraction, rc.qp), (2_000, 2, 32));
+    assert!(!rc.expects_repeat());
+    for skipped in [false, true] {
+        rc.start_repeat_pair(60);
+        assert!(rc.accept(&mut vec![0; 20], 32, skipped, false));
+        assert!(rc.accept(&mut vec![0; 20], 32, true, false));
+        assert_eq!(rc.qp, if skipped { 32 } else { 31 });
+    }
+    rc.start_repeat_pair(60);
+    assert!(rc.accept(&mut vec![0; 20], 32, true, false));
+    assert!(rc.set_bitrate(0).is_err());
+    assert!(rc.expects_repeat());
+    let pending = rc;
+    rc.set_bitrate(30_000).unwrap();
+    assert!(!rc.expects_repeat());
+    rc = pending;
+    rc.reset();
+    assert!(!rc.expects_repeat());
+    rc = pending;
+    assert!(rc.accept(&mut vec![0; 50], 30, false, true));
+    assert!(!rc.expects_repeat());
+    assert_eq!(rc.qp, 32);
 }

@@ -670,6 +670,15 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     t.live_startup = Some(startup);
     assert!(e.set_tuning(t).is_err());
     t.live_startup = Some(Default::default());
+    let mut repeat = wmedia_h264_enc::tuning::RepeatFeedback::default();
+    repeat.repeat_qp = 52;
+    t.repeat_feedback = Some(repeat);
+    assert!(e.set_tuning(t).is_err());
+    repeat.repeat_qp = 6;
+    repeat.recovery_frames = 0;
+    t.repeat_feedback = Some(repeat);
+    assert!(e.set_tuning(t).is_err());
+    t.repeat_feedback = Some(Default::default());
     let mut skip = wmedia_h264_enc::tuning::VbvSkip::default();
     skip.credit_percent = 0;
     t.vbv_skip = Some(skip);

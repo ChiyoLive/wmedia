@@ -40,6 +40,12 @@ Set `tuning.live_startup = Some(Default::default())` for Live ABR with RDO. Befo
 
 This seeds the nominal QP used for feedback. The ordinary IDR offset still applies to the picture. It can trade first-picture detail for more credit on subsequent motion. Reset starts a new measurement. Later IDRs use ordinary feedback. All three parameters are configurable in `tuning::LiveStartup`. The option defaults to off.
 
+## Live feedback over near-repeats
+
+With Live ABR and RDO, `tuning.repeat_feedback = Some(Default::default())` enables an independent cadence detector. Two changes of at least six luma levels, each immediately followed by a mean change below one, activate it. A changing P picture followed by a near-repeat P in the same GOP and rate interval can share a single QP feedback step. After each packet fits, the encoder spends its actual bytes and applies that packet's fractional refill. The combined cost is compared with the sum of both goals. The default debt recovery horizon for pairs is 60 frames.
+
+Near-repeats in this cadence get a temporary six-step QP increase and can qualify for the existing stationary-band test during motion. Skips still check all three planes. Small local updates may receive fewer bits. The offset does not feed back into nominal QP unless VBV forces a retry. See `tuning::RepeatFeedback` for the three controls. This option defaults to off and does not require the intra probe or a change to the B limit.
+
 ## Optional ABR protection under low credit
 
 With High profile, ABR and mode decision enabled, set `tuning.vbv_skip = Some(Default::default())` before calling `set_tuning`. This opt-in policy increases the P_Skip error tolerance only below 25% credit and at slice QP 46 or above. The tolerance rises linearly with each of credit deficit and QP, reaching a maximum floor of 96 RMS sample units per plane at QP 51 and zero credit. See `tuning::VbvSkip` for all three controls. A retry recomputes the floor using its own QP. Each plane still has to pass its prediction check.

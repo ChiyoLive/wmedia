@@ -292,6 +292,29 @@ impl Default for LiveStartup {
     }
 }
 
+/// Live ABR feedback for intermittent motion. Only adjacent P pictures
+/// can share a feedback step. Each packet must still fit the current VBV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RepeatFeedback {
+    /// Minimum mean luma change in a motion-to-still transition.
+    pub min_change: std::num::NonZeroU8,
+    /// Temporary increase in QP on near-repeats (0..=51).
+    pub repeat_qp: u8,
+    /// Repay accumulated debt over this many nominal frames (at least one).
+    pub recovery_frames: u16,
+}
+
+impl Default for RepeatFeedback {
+    fn default() -> Self {
+        Self {
+            min_change: std::num::NonZeroU8::new(6).unwrap(),
+            repeat_qp: 6,
+            recovery_frames: 60,
+        }
+    }
+}
+
 /// Codec-local tuning. Start from the measured defaults and override individual values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -304,6 +327,8 @@ pub struct Tuning {
     /// QP steps per full B dependency in sixteenths. Zero disables the
     /// extra analysis. Requires temporal AQ and an actual B group.
     pub b_dependency_strength: u8,
+    /// Optional feedback over P pictures and their near-repeats in Live RDO.
+    pub repeat_feedback: Option<RepeatFeedback>,
     /// Optional motion-aware initial QP for Live RDO with ABR.
     pub live_startup: Option<LiveStartup>,
     /// Optional protection for bursts at coarse QP. None preserves normal
@@ -328,6 +353,7 @@ impl Default for Tuning {
             b_dependency_strength: 0,
             inter8_rate: 0,
             live_startup: None,
+            repeat_feedback: None,
             vbv_skip: None,
             motion: Default::default(),
             qp: Default::default(),
@@ -381,6 +407,9 @@ impl H264Encoder {
             || tuning
                 .live_startup
                 .is_some_and(|s| s.min_change == 0 || s.max_qp_delta > 51)
+            || tuning
+                .repeat_feedback
+                .is_some_and(|r| r.repeat_qp > 51 || r.recovery_frames == 0)
             || tuning.motion.p_vector_rate > 16
             || tuning.motion.skip_qp_discount > 51
             || tuning.dependency_thresholds[0] == 0
