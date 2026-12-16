@@ -1,5 +1,7 @@
 # wmedia_bench
 
+The [development baseline](results/development/README.md) measures Live and Recording at the locked rates and lengths. The [motion experiments](results/motion/README.md) include verified ZeroLatency quality and paired timing sweeps.
+
 [Select, prepare and verify benchmark inputs](datasets/README.md) · [中文](datasets/README.zh.md).
 Edit [wmedia-bench.csv](datasets/wmedia-bench.csv) and generate [wmedia-bench.lock.csv](datasets/wmedia-bench.lock.csv) with `tools/corpus.py process`. The validation and test splits remain unscored.
 
