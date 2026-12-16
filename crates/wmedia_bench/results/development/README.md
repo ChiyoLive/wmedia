@@ -176,3 +176,16 @@ The [four-point curves](skip_rdo.csv) reuse the reference rows. Independent deco
 | pac-man-256 | 22.684 → 14.618 | 60.086 → 49.206 | 20.404 → 11.486 | 132.304 → 134.730 | 1.345 → 1.386 |
 
 All twelve metric gaps shrink, with the largest SSIM change on Pac-Man 256. None of these four curves clears the quality limits. Extra prediction and distortion checks increase CPU cost on some sources. These results measure the combined options on development clips. They do not establish a throughput pass against x264.
+
+## Fractional refinement of P partitions
+
+Build `79a4dc0`. Use the Recording P_Skip comparison settings above, including structural RDO. Set `WMEDIA_BENCH_SEARCH=4,5,72` and `WMEDIA_BENCH_INTER_PRICES=0,12,21` for **both** sides. The [control](flow_control.csv) uses integer quadrant searches. The [candidate](flow.csv) adds `WMEDIA_BENCH_PARTITION_FLOW=10,4,0`. Both keep the whole-block fractional search. BD-rate compares each curve to the same x264 medium anchor. Each cell shows control → candidate.
+
+| Input | PSNR % | SSIM % | VMAF % | Median fps | CPU |
+|---|---:|---:|---:|---:|---:|
+| ananta | 33.388 → 28.491 | 55.968 → 49.850 | 27.299 → 24.467 | 85.213 → 76.440 | 2.178 → 2.414 |
+| exvs | 43.630 → 40.669 | 63.219 → 60.460 | 37.903 → 36.969 | 74.370 → 68.459 | 2.648 → 2.895 |
+| freedoom | 43.572 → 43.152 | 54.365 → 53.864 | 31.797 → 31.584 | 97.329 → 85.393 | 1.973 → 2.196 |
+| pac-man-256 | 14.927 → 12.335 | 45.990 → 42.828 | 12.313 → 10.787 | 135.580 → 113.303 | 1.404 → 1.570 |
+
+All 32 streams matched independent decoding. The 16 flow streams also reproduced their hashes on replay. The [paired measurements](flow_timing.csv) at CRF 27 use the same build in AB, BA, AB order. All 24 timed outputs matched the corresponding hashes. CPU is median CPU seconds per second of video. Fractional refinement improved all twelve quality comparisons but increased CPU by 9–12%. It remains optional. None of the four curves meets all three quality limits.
