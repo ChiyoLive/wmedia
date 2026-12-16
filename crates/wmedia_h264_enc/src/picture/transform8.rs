@@ -416,7 +416,7 @@ fn flat_residual_has_only_dc_and_reconstructs_at_qp_zero() {
         let mut trial = LumaTrial {
             src: [[value; 16]; 16],
             pred: [[128; 16]; 16],
-            mv: None,
+            ..Default::default()
         };
         let mut levels = [[0; 64]; 4];
         assert_eq!(

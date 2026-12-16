@@ -67,7 +67,10 @@ struct Meta {
 struct LumaTrial {
     src: Luma16,
     pred: Luma16,
-    mv: Option<Mv>,
+    // Partition decisions can survive multiple RDO trials. Keep their
+    // pixels separate from pred, which the 8x8 inverse transform mutates.
+    candidates: [Luma16; decision::MAX_CANDIDATES],
+    selected: Option<[usize; 4]>,
 }
 
 impl LumaTrial {
@@ -89,33 +92,36 @@ impl LumaTrial {
         y: usize,
         p: Prediction<'_>,
     ) {
-        if self.mv.is_none() {
+        if let Some(selected) = self.selected {
+            if p.index != motion::Reference::Older {
+                if selected == [selected[0]; 4] {
+                    self.pred = self.candidates[selected[0]];
+                } else {
+                    for (i, index) in selected.into_iter().enumerate() {
+                        let (x, y) = (i % 2 * 8, i / 2 * 8);
+                        for j in y..y + 8 {
+                            self.pred[j][x..x + 8]
+                                .copy_from_slice(&self.candidates[index][j][x..x + 8]);
+                        }
+                    }
+                }
+                return;
+            }
+        } else {
             self.load(luma, plane, x, y);
         }
         let r = &p.reference.y;
-        if p.mv == [p.mv[0]; 4] {
-            let v = p.mv[0];
-            if self.mv != Some(v) {
-                let pos = [
-                    (x as i32 * 4 + v.0) as usize,
-                    ((y + r.origin) as i32 * 4 + v.1) as usize,
-                ];
-                r.dsp
-                    .luma_16x16(r.coded(), pos, &mut self.pred)
-                    .expect("bounded motion candidate");
-            }
-        } else {
-            for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
-                let v = p.mv[i / 4];
-                if self.mv == Some(v) {
-                    continue;
-                }
-                let block = r.predict(x + dx, y + dy, v, false);
-                for (k, row) in block.as_chunks::<4>().0.iter().enumerate() {
-                    self.pred[dy + k][dx..dx + 4].copy_from_slice(&row.map(|v| v as u8));
-                }
-            }
-        }
+        // Without partition analysis, and for the older anchor, only
+        // whole-block motion is available. Subpartitions predict separately.
+        debug_assert_eq!(p.shape, Shape::Whole);
+        let v = p.mv[0];
+        let pos = [
+            (x as i32 * 4 + v.0) as usize,
+            ((y + r.origin) as i32 * 4 + v.1) as usize,
+        ];
+        r.dsp
+            .luma_16x16(r.coded(), pos, &mut self.pred)
+            .expect("bounded motion candidate");
     }
 }
 
@@ -767,7 +773,7 @@ impl Picture {
                 }
                 p
             });
-            trial.mv = None;
+            trial.selected = None;
             let decision = match pred {
                 Some(p) if tools.mode_decision => self.decide(y, idx, p, qp, &mut trial),
                 _ => decision::Decision {
@@ -804,8 +810,6 @@ impl Picture {
                 }
             }
             if let Some(p) = alternate {
-                // A cached predictor belongs to the most recent reference.
-                trial.mv = None;
                 candidate.basis = Basis::Auto;
                 challenger = Some(rdo::Candidate {
                     inter: Some(p),
@@ -953,7 +957,6 @@ impl Picture {
                     break (coded, skip);
                 }
                 state.clone_from(&saved);
-                trial.mv = None;
             };
             if !coded {
                 state = saved;

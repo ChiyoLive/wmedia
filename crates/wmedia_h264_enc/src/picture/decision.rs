@@ -27,6 +27,9 @@ pub(super) struct Decision<'a> {
     pub contested: Option<Prediction<'a>>,
 }
 
+// Whole-block winner, zero, skip, four shared hints and up to two vectors per quadrant.
+pub(super) const MAX_CANDIDATES: usize = 3 + 4 + 2 * 4;
+
 impl Picture {
     // H.264 §8.4.1.3. A missing top-right partition falls back to top-left.
     // A present intra neighbour has no vector but still counts as available.
@@ -99,7 +102,7 @@ impl Picture {
         let cols = self.y.stride / 16;
         let (x, y) = (idx % cols * 16, idx / cols * 16);
         let price = lambda(qp).max(1);
-        trial.mv = Some(p.mv[0]);
+        trial.selected = Some([0; 4]);
         trial.load(&self.y, plane, x, y);
         let src = &trial.src;
         let reference = &p.reference.y;
@@ -115,11 +118,9 @@ impl Picture {
                 .expect("bounded motion candidate");
             reference.dsp.satd_16x16(src, dst)
         };
-        let mut scratch = [[0; 16]; 16];
-        // Whole-block winner, zero, skip, four shared hints and up to two vectors per quadrant.
-        let mut candidates = [(Mv::default(), [0; 4]); 3 + 4 + 2 * 4];
+        let mut candidates = [(Mv::default(), [0; 4]); MAX_CANDIDATES];
         let mut count = 1;
-        candidates[0] = (p.mv[0], score(p.mv[0], &mut trial.pred));
+        candidates[0] = (p.mv[0], score(p.mv[0], &mut trial.candidates[0]));
         let distortion = candidates[0].1.iter().sum::<u32>();
         if distortion == 0 && p.mv[0] == p.skip {
             return clear(p);
@@ -134,7 +135,7 @@ impl Picture {
         let costs = candidates[0].1;
         let mut add = |v| {
             if valid(v) && !candidates[..count].iter().any(|(m, _)| *m == v) {
-                candidates[count] = (v, score(v, &mut scratch));
+                candidates[count] = (v, score(v, &mut trial.candidates[count]));
                 count += 1;
             }
         };
@@ -222,6 +223,7 @@ impl Picture {
             }
             let mut motion = [Mv::default(); 4];
             let mut delta = motion;
+            let mut selected = [0; 4];
             for &part in shape.starts() {
                 let error = |d: [u32; 4]| match shape {
                     Shape::Whole => d.into_iter().sum(),
@@ -251,8 +253,8 @@ impl Picture {
                 };
                 // A candidate tying this budget cannot improve the shape.
                 let mut value = best - cost;
-                let mut v = Mv::default();
-                for &(candidate, d) in &candidates[..count] {
+                let mut winner = 0;
+                for (index, &(candidate, d)) in candidates[..count].iter().enumerate() {
                     let distortion = error(d);
                     if distortion >= value {
                         continue;
@@ -265,7 +267,7 @@ impl Picture {
                     let total = distortion + ((rate * price * motion_rate + 8) >> 4);
                     if total < value {
                         value = total;
-                        v = candidate;
+                        winner = index;
                     }
                 }
                 cost += value;
@@ -274,6 +276,8 @@ impl Picture {
                 }
                 for i in 0..4 {
                     if covers(i) {
+                        let v = candidates[winner].0;
+                        selected[i] = winner;
                         motion[i] = v;
                         delta[i] = v.minus(pred);
                     }
@@ -281,6 +285,7 @@ impl Picture {
             }
             if cost < best {
                 best = cost;
+                trial.selected = Some(selected);
                 p.shape = shape;
                 p.mv = motion;
                 p.mvd = delta;
@@ -853,21 +858,30 @@ mod tests {
                 exact_luma: false,
                 simple: false,
             };
-            let result = current
-                .decide(
-                    Plane {
-                        data: &data,
-                        stride: 48,
-                    },
-                    4,
-                    p,
-                    24,
-                    &mut Default::default(),
-                )
-                .primary
-                .unwrap();
+            let mut trial = super::super::LumaTrial::default();
+            let plane = Plane {
+                data: &data,
+                stride: 48,
+            };
+            let result = current.decide(plane, 4, p, 24, &mut trial).primary.unwrap();
             assert_eq!(result.shape, shape);
             assert_eq!(result.mv, vectors);
+            // A competing transform may have changed the previous prediction.
+            trial.pred.fill([255; 16]);
+            trial.complete(&current.y, plane, 16, 16, result);
+            assert_eq!(trial.pred, trial.src);
+            // Trying the older anchor must bypass cached recent pixels.
+            let mut old = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+            old.y.pixels.fill(31);
+            let alternate = Prediction {
+                index: super::super::motion::Reference::Older,
+                reference: &old,
+                ..p
+            };
+            trial.complete(&current.y, plane, 16, 16, alternate);
+            assert_eq!(trial.pred, [[31; 16]; 16]);
+            trial.complete(&current.y, plane, 16, 16, result);
+            assert_eq!(trial.pred, trial.src);
         }
     }
 }
