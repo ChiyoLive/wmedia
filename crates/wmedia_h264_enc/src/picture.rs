@@ -497,13 +497,20 @@ impl Component {
         for (i, (dx, dy)) in CHROMA.into_iter().enumerate() {
             blocks[i][0] = 0;
             let levels = q.quantize(blocks[i]);
-            self.store(
-                x + dx,
-                y + dy,
-                pred[i],
-                q.reconstruct(&levels, Some(scaled[i])),
-            );
-            blocks[i] = scan(&levels);
+            if levels == [0; 16] {
+                // With no AC the two inverse passes broadcast the DC term.
+                // Round only once, including negative chroma residuals.
+                self.store(x + dx, y + dy, pred[i], [(scaled[i] + 32) >> 6; 16]);
+                blocks[i] = [0; 16];
+            } else {
+                self.store(
+                    x + dx,
+                    y + dy,
+                    pred[i],
+                    q.reconstruct(&levels, Some(scaled[i])),
+                );
+                blocks[i] = scan(&levels);
+            }
         }
         Chroma { dc, ac: blocks }
     }
