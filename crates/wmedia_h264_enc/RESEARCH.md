@@ -38,12 +38,34 @@ The current [MB-tree](src/lookahead/tree.rs) estimates prediction savings on lum
 
 R4 and R5 can run independently. If R3 cannot consistently beat a simpler model, carry the cheaper model into R6. Investigate tensor decomposition for small integer transforms only if profiling identifies a bottleneck there.
 
-## First R1 experiment
+## GTE-1 first experiment
+
+**Goal.** Given 16 candidate reference blocks in a picture and four slots for protection, does the spatial distribution of dependents improve net window savings for the selected blocks? In GTE-0 a width-two beam never beat the best uniform QP in six comparisons. Measure savings with R1 first, then test one geometric feature offline on the same samples. Leave the online solver and product defaults unchanged.
+
+### R1 paired replay
 
 1. **Pin inputs and control.** Start with Live on `ohka-art`, `shaka-driving`, `exvs` and `ananta` from the [lock file](../wmedia_bench/datasets/wmedia-bench.lock.csv). These cover static avatars, pans with overlays, particles and cuts. Preserve frame rates and counts. Start at 8 Mbps for 1080p with four workers, four slices and `aq-tree-b-rdo-angles`. Record the current commit and all settings. Use the [development baseline](../wmedia_bench/results/development/README.md) at `7216b5f` for historical context only.
 2. **Verify replay.** Declare a sampling rule for reference macroblocks spanning dependency scores and motion strengths. Replay identical inputs from identical state with no intervention first. Require matching bitstream and reconstruction hashes. Fix the GOP, reference relationships and target QPs of other blocks. Allow subsequent prediction modes to change. Stop at cuts, IDRs, rate changes or the window boundary.
 3. **Change one block.** Lower the target QP of one eligible reference block by one step in the trial relative to the control. Log effective QP, whether reconstruction changed, reference links and retries. Follow coding dependencies, including B pictures displayed before the future anchor. Measure visible YUV squared error and actual Annex B bits separately for the entire current picture and its dependents. Keep and label unchanged, failed and budget-exhausted samples.
-4. **Compare rankings.** Fix the distortion units and per-picture bit prices in advance. Subtract trial cost from control cost on dependent pictures. Positive savings indicate useful protection. Subtract the extra cost of the current picture to obtain net window savings. For each clip report rank correlation with observed dependent savings, net savings for the highest ranked group and examples of misranking. Single-point replays diagnose decisions. Restore normal rate control and measure full curves for candidates.
+4. **Compute labels.** Use each control picture's slice QP to price bits in both runs at `λ = price_q8(QP) / 256` squared-error units per bit. Subtract trial cost from control cost on dependent pictures. Subtract the extra cost of the current picture to obtain net window savings `−ΔJ` for one block. Leaving QP unchanged saves zero.
+
+Sample eight P anchors with dependents at evenly spaced positions per clip. Split full macroblocks into four groups at the picture medians of MB-tree score and motion magnitude. Take four evenly spaced blocks per group and fill shortages in raster order. Save the sample manifest before collecting the planned 512 pairs. Replay from identical state with Live's ten-picture lookahead. Require byte-identical unmodified replay and verify both reconstructions with independent FFmpeg decoding. Keep unchanged observations. Investigate missing pairs, failures and mismatches before drawing conclusions from a partial sample.
+
+### Geometric feature comparison
+
+Before deciding anchor QP, trace regions back to the anchor block along existing low-resolution preview paths. Compensate global translation using component-wise medians of reliable vectors at each step. Place the resulting centers and the anchor block center in one plane in macroblock units. Use zero translation for a step without reliable vectors. Exclude trial outcomes and actual reference links discovered after the decision from all predictors.
+
+| Policy | Ranking |
+|---|---|
+| A | Current continuous MB-tree importance score. Also report preview reference count alone |
+| B | Predict net savings from MB-tree score, preview reference count, dependency duration in frames and maximum compensated displacement |
+| C | Add only half the convex hull perimeter of the points to B. Use zero for one point and the maximum pairwise distance for collinear points |
+
+Use the same ridge regression for B and C. Standardize on training data and minimize mean squared error plus `0.01 × sum of squared weights`, excluding the intercept from the penalty. Fit on three development works and score the fourth, rotating through all four. Break ties in raster order. Keep validation and test sealed.
+
+**Decision rule.** Average the four highest ranked individual savings per picture, then weight pictures equally within each clip. Require C to score positively and strictly beat A, count alone and B on at least three clips. Its equal-clip mean must also be positive and beat each control. Report paired differences, Spearman correlation, gap to the best four observed labels, misrankings and feature overhead per clip. This is an exploratory screen. Separate block savings cannot establish the effect of changing four blocks together.
+
+Only after a pass, encode the selected four blocks together under normal rate control and check interactions and full curves. Otherwise keep the simpler model for R2 and record the lack of additional evidence for this feature. All three product targets remain unchanged.
 
 ## Decision model and implementation boundaries
 
@@ -75,4 +97,4 @@ Archive commands, commit, machine and build settings, input hashes, parameter ch
 | Stage | Status | Evidence and next step |
 |---|---|---|
 | GTE-0 | Picture QP pilot complete | [Synthetic windows](../wmedia_bench/results/gte/README.md) beat the best uniform QP in three of six conditions. Geometry remains untested. Keep the uniform control |
-| R1 | Pending | Verify unmodified replay before collecting paired samples |
+| GTE-1 / R1 | Planned | Verify unmodified replay before collecting pairs and comparing rankings |
