@@ -720,6 +720,12 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     if let Some(v) = env::var_os("WMEDIA_BENCH_P_VECTOR_RATE") {
         tuning.motion.p_vector_rate = v.to_str().ok_or("invalid P vector price")?.parse()?;
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_STRUCTURAL_RDO") {
+        if !rdo {
+            return Err("structural distortion requires RDO".into());
+        }
+        tuning.structural_rdo = v.to_str().ok_or("invalid structural RDO weight")?.parse()?;
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_INTER8_RATE") {
         if !rdo {
             return Err("8x8 coefficient pricing requires RDO".into());

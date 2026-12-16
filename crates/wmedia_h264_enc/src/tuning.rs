@@ -339,6 +339,10 @@ pub struct Tuning {
     /// CABAC price for 8×8 inter coefficient decisions, in sixteenths of
     /// the RDO bit price. Zero keeps scalar rounding. Requires High RDO.
     pub inter8_rate: u8,
+    /// Weight of local contrast normalization in reconstructed luma RDO.
+    /// In sixteenths, from 0 (plain SSE) through 16 (full weighting).
+    /// Requires a reconstructed candidate comparison to affect the stream.
+    pub structural_rdo: u8,
     /// Picture-level quantizer offsets.
     pub qp: TemporalQp,
     /// B-group scheduling policy.
@@ -352,6 +356,7 @@ impl Default for Tuning {
             dependency_thresholds: [352, 704, 1408],
             b_dependency_strength: 0,
             inter8_rate: 0,
+            structural_rdo: 0,
             live_startup: None,
             repeat_feedback: None,
             vbv_skip: None,
@@ -410,6 +415,7 @@ impl H264Encoder {
             || tuning
                 .repeat_feedback
                 .is_some_and(|r| r.repeat_qp > 51 || r.recovery_frames == 0)
+            || tuning.structural_rdo > 16
             || tuning.motion.p_vector_rate > 16
             || tuning.motion.skip_qp_discount > 51
             || tuning.dependency_thresholds[0] == 0

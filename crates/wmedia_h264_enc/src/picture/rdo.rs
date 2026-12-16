@@ -75,6 +75,45 @@ impl<'a> Decision<'a> {
 }
 
 impl Component {
+    fn structural_distortion(&self, src: Plane<'_>, x: usize, y: usize, strength: u8) -> u32 {
+        let mut cost = 0;
+        for top in (y..(y + 16).min(self.height)).step_by(8) {
+            for left in (x..(x + 16).min(self.width)).step_by(8) {
+                let w = 8.min(self.width - left);
+                let h = 8.min(self.height - top);
+                let n = (w * h) as u32;
+                let (mut a, mut b, mut aa, mut bb, mut sse) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                for j in top..top + h {
+                    let input = &src.data[j * src.stride + left..][..w];
+                    let recon = &self.pixels[j * self.stride + left..][..w];
+                    for (&s, &r) in input.iter().zip(recon) {
+                        let (s, r) = (u32::from(s), u32::from(r));
+                        a += s;
+                        b += r;
+                        aa += s * s;
+                        bb += r * r;
+                        sse += s.abs_diff(r).pow(2);
+                    }
+                }
+                // The contrast/structure part of SSIM penalizes AC error
+                // relative to the sum of both variances. Normalize to SSE
+                // at equal contrast. Keep the mean error at its SSE price.
+                // Scale the moments and (0.03 * 255)^2 by n^2 throughout.
+                let va = n * aa - a * a;
+                let vb = n * bb - b * b;
+                let dc = (a.abs_diff(b).pow(2) + n / 2) / n;
+                let ac = sse - dc;
+                let floor = 59 * n * n;
+                let den = u64::from(va + vb + floor);
+                let normalized =
+                    ((u64::from(ac) * u64::from(2 * va + floor) + den / 2) / den) as u32;
+                let weight = u32::from(strength);
+                cost += dc + ((16 - weight) * ac + weight * normalized + 8) / 16;
+            }
+        }
+        cost
+    }
+
     fn distortion<const SIDE: usize>(&self, src: Plane<'_>, x: usize, y: usize) -> u32 {
         let width = SIDE.min(self.width - x);
         let mut sum = 0;
@@ -103,7 +142,12 @@ impl Picture {
         qp: u8,
         bits_q8: u64,
     ) -> u64 {
-        let sse = self.y.distortion::<16>(y, x, row)
+        let luma = if self.structural_rdo == 0 {
+            self.y.distortion::<16>(y, x, row)
+        } else {
+            self.y.structural_distortion(y, x, row, self.structural_rdo)
+        };
+        let sse = luma
             + self.uv[0].distortion::<8>(u, x / 2, row / 2)
             + self.uv[1].distortion::<8>(v, x / 2, row / 2);
         // Squared-error price doubles every three QP steps. Keep fractional
@@ -111,4 +155,37 @@ impl Picture {
         let lambda_q8 = price_q8(qp);
         (u64::from(sse) << 16) + lambda_q8 * bits_q8
     }
+}
+
+#[test]
+fn structural_cost_penalizes_blur_but_keeps_dc_and_ignores_padding() {
+    let size = wmedia_core::Video {
+        width: 10.try_into().unwrap(),
+        height: 14.try_into().unwrap(),
+    };
+    let mut picture = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+    let y = &mut picture.y;
+    let mut data = [255; 14 * 12];
+    for row in data.as_chunks_mut::<12>().0 {
+        for pair in row[..10].as_chunks_mut::<2>().0 {
+            pair.copy_from_slice(&[88, 168]);
+        }
+    }
+    let src = Plane {
+        data: &data,
+        stride: 12,
+    };
+    y.pixels.fill(128);
+    let sse = 10 * 14 * 40 * 40;
+    let blurred = y.structural_distortion(src, 0, 0, 16);
+    assert!(blurred > sse && blurred < 2 * sse);
+    assert_eq!(y.structural_distortion(src, 0, 0, 0), sse);
+    let half = y.structural_distortion(src, 0, 0, 8);
+    assert!(sse < half && half < blurred);
+    for row in y.pixels.as_chunks_mut::<16>().0 {
+        for pair in row[..10].as_chunks_mut::<2>().0 {
+            pair.copy_from_slice(&[89, 169]);
+        }
+    }
+    assert_eq!(y.structural_distortion(src, 0, 0, 16), 140);
 }

@@ -691,6 +691,9 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     t.motion.p_vector_rate = 17;
     assert!(e.set_tuning(t).is_err());
     t.motion.p_vector_rate = 16;
+    t.structural_rdo = 17;
+    assert!(e.set_tuning(t).is_err());
+    t.structural_rdo = 16;
     t.groups.b_cost_divisor = 0;
     assert!(e.set_tuning(t).is_err());
     t.groups.b_cost_divisor = 2;
@@ -893,6 +896,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             policy.groups.anchor_tenths = [10, 11, 12, 12];
             policy.b_dependency_strength = 16;
             policy.inter8_rate = 16;
+            policy.structural_rdo = 16;
             #[cfg(feature = "residual-stats")]
             assert_eq!(enc.residual_bits_q8(), None);
             policy.motion.subpartition_cost = Some(3);

@@ -153,6 +153,7 @@ pub(super) struct Picture {
     #[cfg(feature = "residual-stats")]
     pub(super) residual_q8: [u64; 4],
     pub(crate) inter8_rate: u8,
+    pub(crate) structural_rdo: u8,
     pub(crate) search_policy: crate::tuning::MotionTuning,
     quiet: bool,
     hints: Vec<Mv>,
@@ -591,6 +592,7 @@ impl Picture {
             #[cfg(feature = "residual-stats")]
             residual_q8: [0; 4],
             inter8_rate: 0,
+            structural_rdo: 0,
             search_policy: Default::default(),
             quiet: false,
             hints: vec![Mv::default(); w.div_ceil(motion::STRIP)],

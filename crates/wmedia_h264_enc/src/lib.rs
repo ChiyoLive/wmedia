@@ -468,6 +468,7 @@ impl H264Encoder {
                     })
                     .map_or(0, |policy| self.rate.skip_mse(qp, policy)),
                 inter8_rate: self.tuning.inter8_rate,
+                structural_rdo: self.tuning.structural_rdo,
                 b_prediction: self.tuning.b_prediction,
                 angular: self.angular,
                 qp,
