@@ -161,3 +161,18 @@ Each session runs off/on, on/off and off/on. Session 1 used the prototype. Sessi
 | recording | pac-man-256 | 109.163 → 112.353 | 98.869 → 115.159 |
 
 Ananta, Freedoom and Pac-Man 256 in Recording improved in both sessions. Live Ikiru slowed down in both. Load balance depends on how much work the four anchor slices leave for the pool. This opt-in comparison only measures scheduling at one point on each clip. It cannot certify a speed pass against the external reference.
+
+## Comparing P_Skip against a coded candidate
+
+Build `cee94fb`. Use the [Recording anchor path](anchor_path.csv) settings with both `WMEDIA_BENCH_SKIP_RDO=8,256` and `WMEDIA_BENCH_STRUCTURAL_RDO=16`. The encoder screens the decoder's inferred P_Skip vector on all three planes when motion search has produced an inter candidate. Compare the reconstruction against the coded winner at half the usual price per bit. The one-bin skip cost uses the current CABAC range before any bytes can be flushed.
+
+The [four-point curves](skip_rdo.csv) reuse the reference rows. Independent decoding matched all 16 candidate reconstructions and a second run reproduced all 16 hashes. The last two columns show [three paired runs](skip_rdo_timing.csv) at CRF 27 in the same build, with both options off and on. All 24 timed streams matched the respective quality hashes. CPU is median CPU seconds per second of video.
+
+| Input | PSNR % | SSIM % | VMAF % | Median fps | CPU |
+|---|---:|---:|---:|---:|---:|
+| ananta | 37.704 → 35.229 | 65.291 → 63.150 | 30.293 → 27.570 | 81.098 → 79.008 | 2.138 → 2.258 |
+| exvs | 43.360 → 42.780 | 64.028 → 63.245 | 37.936 → 37.089 | 76.200 → 75.469 | 2.534 → 2.641 |
+| freedoom | 49.868 → 45.020 | 63.349 → 56.955 | 37.400 → 31.885 | 114.580 → 102.355 | 1.562 → 1.879 |
+| pac-man-256 | 22.684 → 14.618 | 60.086 → 49.206 | 20.404 → 11.486 | 132.304 → 134.730 | 1.345 → 1.386 |
+
+All twelve metric gaps shrink, with the largest SSIM change on Pac-Man 256. None of these four curves clears the quality limits. Extra prediction and distortion checks increase CPU cost on some sources. These results measure the combined options on development clips. They do not establish a throughput pass against x264.
