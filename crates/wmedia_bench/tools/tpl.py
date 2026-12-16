@@ -74,8 +74,8 @@ def join(labels, observations):
     check(not features, "unexpected features")
 
 
-def verify_controls(folder):
-    runs = group(read(folder / "runs.csv"), "clip")
+def verify_controls(folder, receipts="runs.csv"):
+    runs = group(read(folder / receipts), "clip")
     for baseline in read(ARCHIVE / "runs.csv"):
         name = baseline["clip"]
         run, = runs.pop((name,))

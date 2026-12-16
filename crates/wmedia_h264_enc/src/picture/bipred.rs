@@ -253,14 +253,9 @@ impl Picture {
                     trial.pred = saved;
                 }
             }
-            let rerank = job.b_prediction.direction_rdo && job.rdo.is_some();
             #[cfg(test)]
-            let restriction = job.probe.and_then(|(first, p)| p.list(first + idx));
-            #[cfg(test)]
-            let rerank = rerank || restriction == Some(2);
-            #[cfg(test)]
-            if let Some((_, probe)) = job.probe
-                && let Some(list @ 0..=1) = restriction
+            if let Some((first, probe)) = job.probe
+                && let Some(list) = probe.list(first + idx)
             {
                 let mut aligned = [[[0u8; 16]; 16]; 2];
                 for (l, r) in [past, future].into_iter().enumerate() {
@@ -279,45 +274,13 @@ impl Picture {
                 // No split search may reintroduce the disabled list.
                 cost = 0;
             }
-            let whole = |mv: Motion| Block {
-                mv: [mv; 4],
-                delta: [[0, 1].map(|i| mv[i].map(|v| v.minus(predictor[i]))); 4],
+            let delta = [0, 1].map(|i| selected[i].map(|v| v.minus(predictor[i])));
+            let mut block = Block {
+                mv: [selected; 4],
+                delta: [delta; 4],
             };
-            let mut block = whole(selected);
-            // Save predictors before coding. The transform may overwrite trial.pred.
-            // Probe alternatives first so a tie commits the original whole block.
-            let mut modes = [(Shape::Whole, block); 4];
-            let mut count = 0;
-            if rerank {
-                let [past_pixels, future_pixels, blend, ..] = &mut trial.candidates;
-                for (i, (r, pixels)) in [(past, &mut *past_pixels), (future, &mut *future_pixels)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let pos = [
-                        (x as i32 * 4 + pair[i].0) as usize,
-                        ((y + r.y.origin) as i32 * 4 + pair[i].1) as usize,
-                    ];
-                    r.y.dsp.luma_16x16(r.y.coded(), pos, pixels).unwrap();
-                }
-                for j in 0..16 {
-                    for k in 0..16 {
-                        blend[j][k] = (u16::from(past_pixels[j][k])
-                            + u16::from(future_pixels[j][k]))
-                        .div_ceil(2) as u8;
-                    }
-                }
-                for (i, motion) in [[Some(pair[0]), None], [None, Some(pair[1])], pair.map(Some)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    if motion != selected {
-                        modes[count].1 = whole(motion);
-                        trial.candidates[count] = trial.candidates[i];
-                        count += 1;
-                    }
-                }
-            }
+            let whole = block;
+            let mut whole_pixels = None;
             let mut shape = Shape::Whole;
             if let Some(extra) = rates.tuning.partition_cost
                 && cost > rates.price * (u32::from(extra) + u32::from(rates.tuning.single))
@@ -332,14 +295,10 @@ impl Picture {
                 let saved = trial.pred;
                 if let Some((split, winner)) = search.choose(&mut trial, pair, cost) {
                     if job.rdo.is_some() {
-                        modes[count] = (split, winner);
-                        trial.candidates[count] = trial.pred;
-                        count += 1;
-                        trial.pred = saved;
-                    } else {
-                        block = winner;
-                        shape = split;
+                        whole_pixels = Some(saved);
                     }
+                    block = winner;
+                    shape = split;
                 }
             }
             if quant != Some(qp) {
@@ -347,23 +306,17 @@ impl Picture {
                 self.chroma = Quant::new(Quant::chroma_qp(qp));
                 quant = Some(qp);
             }
-            #[cfg(test)]
-            let mut costs = [u64::MAX; 4];
-            let mut best = None;
-            let mut index = 0;
-            if count > 0 {
-                trial.candidates[count] = trial.pred;
-            }
-            let start = if count > 0 { cabac.position(w) } else { 0 };
-            let saved = (count > 0 || direct == Some(selected)).then(|| cabac.clone());
+            // A SAD win only nominates a split. Compare reconstructed YUV
+            // and the CABAC interval from the same committed neighbours.
+            let split = (shape, block);
+            let mut split_score = None;
+            let mut split_pixels = None;
+            let measure = whole_pixels.is_some();
+            let start = if measure { cabac.position(w) } else { 0 };
+            let saved = (measure || direct == Some(selected)).then(|| cabac.clone());
             loop {
-                if count > 0 {
-                    (shape, block) = modes[index];
-                    trial.pred = trial.candidates[index];
-                }
-                let replay = best.is_some_and(|(_, winner)| winner == index);
-                let probing = index < count && !replay;
-                let can_skip = shape == Shape::Whole && direct == Some(block.mv[0]);
+                let probing = whole_pixels.is_some();
+                let can_skip = shape == Shape::Whole && direct == Some(selected);
                 let inferred = can_skip && job.rdo.is_some();
                 let b_prediction = Blend(future, block.mv);
                 self.meta[idx] = Meta::default();
@@ -415,15 +368,23 @@ impl Picture {
                     if skip {
                         return Ok(false);
                     }
-                    if count > 0 {
+                    if probing || split_score.is_some() {
                         score = self.rd_cost(planes, [x, y], qp, cabac.position(writer) - start);
                     }
-                    Ok(!probing && best.is_none_or(|(cost, _)| score <= cost))
+                    Ok(!probing && split_score.is_none_or(|cost| score <= cost))
                 })?;
                 if !coded {
                     cabac.clone_from(saved.as_ref().expect("trial checkpoint"));
                 }
-                if skip && count > 0 {
+                if let Some(pixels) = whole_pixels.take() {
+                    split_score = Some(score);
+                    split_pixels = Some(trial.pred);
+                    trial.pred = pixels;
+                    shape = Shape::Whole;
+                    block = whole;
+                    continue;
+                }
+                if skip && split_score.is_some() {
                     w.try_bounded(0, |writer| {
                         cabac.writer(writer).b_skip(neighbours, true);
                         score = self.rd_cost(planes, [x, y], qp, cabac.position(writer) - start);
@@ -431,33 +392,9 @@ impl Picture {
                     })?;
                     cabac.clone_from(saved.as_ref().expect("skip checkpoint"));
                 }
-                #[cfg(test)]
-                if restriction == Some(2) && !replay {
-                    let dir = match block.mv[0] {
-                        [Some(_), None] => 1,
-                        [None, Some(_)] => 2,
-                        [Some(_), Some(_)] => 3,
-                        _ => unreachable!(),
-                    };
-                    costs[dir] = score;
-                    if !probing {
-                        costs[0] = score;
-                        assert!(!costs.contains(&u64::MAX));
-                        job.probe.unwrap().1.costs.set(costs).unwrap();
-                    }
-                }
-                if probing {
-                    if best.is_none_or(|(cost, _)| score < cost) {
-                        best = Some((score, index));
-                    }
-                    index += 1;
-                    continue;
-                }
-                if let Some((cost, winner)) = best
-                    && cost < score
-                {
-                    assert!(!replay, "B winner changed on replay");
-                    index = winner;
+                if split_score.take().is_some_and(|cost| cost < score) {
+                    (shape, block) = split;
+                    trial.pred = split_pixels.take().expect("split pixels");
                     continue;
                 }
                 if skip {

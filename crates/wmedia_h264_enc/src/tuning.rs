@@ -466,8 +466,6 @@ impl Default for MotionTuning {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BPrediction {
-    /// Compare whole-block B directions after reconstruction and CABAC coding.
-    pub direction_rdo: bool,
     /// Signalling cost of a single list.
     pub single: u8,
     /// Signalling cost of two lists.
@@ -486,7 +484,6 @@ pub struct BPrediction {
 impl Default for BPrediction {
     fn default() -> Self {
         Self {
-            direction_rdo: false,
             single: 16,
             bidirectional: 22,
             non_direct: 6,
