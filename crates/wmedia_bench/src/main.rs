@@ -664,6 +664,12 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         tuning.motion.subpartition_cost =
             Some(v.to_str().ok_or("invalid subpartition cost")?.parse()?);
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_B_DIRECTION_RDO") {
+        if v != "1" || !rdo || b_frames == 0 {
+            return Err("expected WMEDIA_BENCH_B_DIRECTION_RDO=1 with B pictures and RDO".into());
+        }
+        tuning.b_prediction.direction_rdo = true;
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_B_PARTITION") {
         if b_frames == 0 {
             return Err("B partitions require B pictures".into());

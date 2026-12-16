@@ -13,6 +13,7 @@ use wmedia_h264::Slice;
 #[derive(Default)]
 pub(crate) struct Probe {
     restriction: Option<(usize, usize)>,
+    pub(crate) costs: OnceLock<[u64; 4]>,
     sample: OnceLock<(Features, u128)>,
 }
 
@@ -71,8 +72,14 @@ impl Probe {
     }
 }
 
-fn picture(enc: &mut H264Encoder, frame: &Frame<Yuv420p>, anchor: &Recipe, b: bool) -> Vec<u8> {
-    enc.rate = rate::Controller::new(RateControl::Cqp(anchor.qp), enc.period).unwrap();
+fn picture(
+    enc: &mut H264Encoder,
+    frame: &Frame<Yuv420p>,
+    anchor: &Recipe,
+    qp: u8,
+    b: bool,
+) -> Vec<u8> {
+    enc.rate = rate::Controller::new(RateControl::Cqp(qp), enc.period).unwrap();
     enc.replay.targets.clear();
     let (kind, offset, analysis) = if b {
         (
@@ -97,8 +104,44 @@ fn picture(enc: &mut H264Encoder, frame: &Frame<Yuv420p>, anchor: &Recipe, b: bo
     let packet = enc
         .encode(frame, kind, 0, anchor.display + offset, analysis)
         .unwrap();
-    assert_eq!(enc.last_qp(), Some(anchor.qp));
+    assert_eq!(enc.last_qp(), Some(qp));
     packet.data.to_vec()
+}
+
+fn prefix(
+    frames: &[Recipe],
+    w: &Window,
+    input: &mut File,
+    tb: TimeBase,
+    control: &mut File,
+    pool: &mut FramePool<Yuv420p>,
+) -> (H264Encoder, Vec<u8>, Vec<u8>) {
+    let pts = frames[w.anchor].pts;
+    let root = frames[w.start].pts;
+    let mut check = vec![0; BYTES];
+    let mut enc = encoder(tb);
+    let mut stream = Vec::new();
+    let mut pixels = vec![0; (pts + 3 - root) * BYTES];
+    let mut seen = vec![false; pts + 1 - root];
+    // A B displayed before the anchor may follow it in decode order.
+    for f in frames[w.start..].iter().take_while(|f| f.pts <= pts) {
+        let offset = (f.pts * BYTES) as u64;
+        input.seek(SeekFrom::Start(offset)).unwrap();
+        let frame = read_frame(input, pool, tb, f.pts);
+        let packet = encode(&mut enc, &frame, f, None);
+        assert!(packet == f.packet);
+        stream.extend_from_slice(&packet);
+        let pos = f.pts - root;
+        assert!(!std::mem::replace(&mut seen[pos], true));
+        let dst = &mut pixels[pos * BYTES..][..BYTES];
+        copy_pixels(&enc, dst);
+        control.seek(SeekFrom::Start(offset)).unwrap();
+        control.read_exact(&mut check).unwrap();
+        assert!(dst == check);
+    }
+    assert!(seen.into_iter().all(|x| x));
+
+    (enc, stream, pixels)
 }
 
 pub(super) fn run(
@@ -117,39 +160,19 @@ pub(super) fn run(
     )
     .unwrap();
     let mut pool = FramePool::new(size(), 3).unwrap();
-    let mut check = vec![0; BYTES];
     for w in windows {
         let r = &frames[w.anchor];
         let pts = r.pts;
         let root = frames[w.start].pts;
         assert!(w.horizon >= 2 && pts + 2 < r.admitted);
-        let mut enc = encoder(tb);
-        let mut stream = Vec::new();
-        let mut pixels = vec![0; (pts + 3 - root) * BYTES];
-        let mut seen = vec![false; pts + 1 - root];
-        // A B displayed before the anchor may follow it in decode order.
-        for f in frames[w.start..].iter().take_while(|f| f.pts <= pts) {
-            let offset = (f.pts * BYTES) as u64;
-            input.seek(SeekFrom::Start(offset)).unwrap();
-            let frame = read_frame(input, &mut pool, tb, f.pts);
-            let packet = encode(&mut enc, &frame, f, None);
-            assert!(packet == f.packet);
-            stream.extend_from_slice(&packet);
-            let pos = f.pts - root;
-            assert!(!std::mem::replace(&mut seen[pos], true));
-            let dst = &mut pixels[pos * BYTES..][..BYTES];
-            copy_pixels(&enc, dst);
-            control.seek(SeekFrom::Start(offset)).unwrap();
-            control.read_exact(&mut check).unwrap();
-            assert!(dst == check);
-        }
-        assert!(seen.into_iter().all(|x| x));
+        let (mut enc, mut stream, mut pixels) =
+            prefix(frames, w, input, tb, &mut control, &mut pool);
         input
             .seek(SeekFrom::Start(((pts + 1) * BYTES) as u64))
             .unwrap();
         let b = read_frame(input, &mut pool, tb, pts + 1);
         let future = read_frame(input, &mut pool, tb, pts + 2);
-        stream.extend(picture(&mut enc, &future, r, false));
+        stream.extend(picture(&mut enc, &future, r, r.qp, false));
         let pos = (pts + 1 - root) * BYTES;
         copy_pixels(&enc, &mut pixels[pos + BYTES..]);
         let mut original = None;
@@ -158,7 +181,7 @@ pub(super) fn run(
                 restriction,
                 ..Default::default()
             });
-            let packet = picture(&mut enc, &b, r, true);
+            let packet = picture(&mut enc, &b, r, r.qp, true);
             let dst = &mut pixels[pos..pos + BYTES];
             copy_pixels(&enc, dst);
             if restriction.is_none() {
@@ -218,5 +241,90 @@ fn centered_residuals_and_rounded_blend() {
         if expected == -1.0 {
             assert_eq!(f.0.sad[2], 0);
         }
+    }
+}
+
+// Compare one P and its dependent B at a fixed bit price. Never feed outcome
+// labels back into search. Recreate the verified prefix for each reference.
+pub(super) fn joint(
+    frames: &[Recipe],
+    windows: &[Window],
+    input: &mut File,
+    tb: TimeBase,
+    out: &Path,
+) {
+    let mut control = File::open(out.join("control.yuv")).unwrap();
+    let mut groups = File::create(out.join("groups.csv")).unwrap();
+    let mut probes = File::create(out.join("directions.csv")).unwrap();
+    writeln!(
+        groups,
+        "pts,qp,price_q8,structural,direction,p_qp,p_bits,p_sse,b_bits,b_sse"
+    )
+    .unwrap();
+    writeln!(
+        probes,
+        "pts,block,base_bits,base_sse,d_bits,d_sse,base_q16,past_q16,future_q16,blend_q16"
+    )
+    .unwrap();
+    let mut pool = FramePool::new(size(), 3).unwrap();
+    for w in windows {
+        let r = &frames[w.anchor];
+        let pts = r.pts;
+        let root = frames[w.start].pts;
+        assert!(r.qp > 0 && w.horizon >= 2 && pts + 2 < r.admitted);
+        let pos = (pts + 1 - root) * BYTES;
+        let price = Picture::bit_price(r.qp);
+        let mut verified = 0;
+        for structural in [0, 16] {
+            for p_qp in [r.qp, r.qp - 1] {
+                let (mut enc, mut stream, mut pixels) =
+                    prefix(frames, w, input, tb, &mut control, &mut pool);
+                input
+                    .seek(SeekFrom::Start(((pts + 1) * BYTES) as u64))
+                    .unwrap();
+                let b = read_frame(input, &mut pool, tb, pts + 1);
+                let future = read_frame(input, &mut pool, tb, pts + 2);
+                enc.tuning.structural_rdo = structural;
+                let p = picture(&mut enc, &future, r, p_qp, false);
+                let p_bits = p.len() * 8;
+                stream.extend(p);
+                copy_pixels(&enc, &mut pixels[pos + BYTES..]);
+                let p_sse = sse(&future, &pixels[pos + BYTES..]);
+                let mut trial = |direction, block: Option<usize>| {
+                    enc.tuning.b_prediction.direction_rdo = direction;
+                    enc.replay.probe = Some(Probe {
+                        restriction: block.map(|i| (i, 2)),
+                        ..Default::default()
+                    });
+                    let packet = picture(&mut enc, &b, r, r.qp, true);
+                    let dst = &mut pixels[pos..pos + BYTES];
+                    copy_pixels(&enc, dst);
+                    let err = sse(&b, dst);
+                    let mut bitstream = stream.clone();
+                    bitstream.extend_from_slice(&packet);
+                    verify(bitstream, pixels.clone());
+                    verified += pts + 3 - root;
+                    let costs = enc.replay.probe.take().unwrap().costs.into_inner();
+                    assert_eq!(costs.is_some(), block.is_some());
+                    (packet, err, costs)
+                };
+                let (base, base_sse, _) = trial(false, None);
+                let (d, d_sse, _) = trial(true, None);
+                let base_bits = base.len() * 8;
+                for (direction, bits, err) in [(0, base_bits, base_sse), (1, d.len() * 8, d_sse)] {
+                    writeln!(groups,"{pts},{},{price},{structural},{direction},{p_qp},{p_bits},{p_sse},{bits},{err}",r.qp).unwrap();
+                }
+                if structural == 0 && p_qp == r.qp {
+                    for &block in &w.blocks {
+                        let (packet, err, costs) = trial(false, Some(block));
+                        let [old, past, future, blend] = costs.unwrap();
+                        writeln!(probes,"{pts},{block},{base_bits},{base_sse},{},{err},{old},{past},{future},{blend}",packet.len()*8).unwrap();
+                    }
+                }
+                let (repeat, err, _) = trial(false, None);
+                assert!(repeat == base && err == base_sse);
+            }
+        }
+        eprintln!("verified joint {pts} pictures={verified}");
     }
 }
