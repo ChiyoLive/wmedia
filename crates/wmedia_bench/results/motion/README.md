@@ -176,3 +176,30 @@ The [three timing pairs per point](diamond_timing.csv) at `05a0f2c` reproduced t
 The NEON full-width SAD and motion compensation paths now share a rolling six-row filter for mixed subpixel phases. They preserve the unrounded horizontal values for the vertical pass. On the same three 1080p inputs and in the same order as the diamond experiment, mean retired instructions in billions changed from 46.78 to 43.91 on camera, 32.87 to 31.24 on game and 4.95 to 4.88 on screen. These comparisons use `1c4fca7` as the control.
 
 The updated kernel reproduced the candidate stream hashes on the [24 ZeroLatency points](projected.csv), [16 Recording points](../development/anchor_path.csv) and [28 Live points](../development/live_path.csv). All three comparisons use the settings documented with the corresponding quality runs.
+
+## ZeroLatency moving skip
+
+Use `a626016` with the projected refinement and partition probe settings from the preceding diamond experiment, plus `WMEDIA_BENCH_MOVING_SKIP=80,6,145,64`. Bound the energy of the 16 signed 4×4 luma error sums and their peak magnitude before accepting a larger skip MSE at nonzero displacement. Keep the original stationary policy. Test chroma separately.
+
+The [six decoded curves](moving_skip.csv) use the same OpenH264 quality controls. All 72 wmedia hashes from the [three timing pairs](moving_skip_timing.csv) matched their verified points. The [point report](moving_skip_summary.csv) uses a fresh reference timing in each pair.
+
+| Input | PSNR % | SSIM % | VMAF % | Min fps | Min relative % |
+|---|---:|---:|---:|---:|---:|
+| camera1080 | 4.619 | 7.946 | -0.687 | 99.580 | 62.353 |
+| camera720 | 3.000 | 1.982 | 1.425 | 212.233 | 51.411 |
+| game1080 | -8.006 | -11.880 | -8.418 | 131.963 | 61.108 |
+| game720 | -31.231 | -35.335 | -27.777 | 284.429 | 59.497 |
+| screen1080 | -35.243 | -34.676 | -33.783 | 540.570 | 127.010 |
+| screen720 | -31.107 | -31.118 | -28.193 | 1053.316 | 112.719 |
+
+Camera1080 SSIM BD-rate improved from +9.198% to +7.946%. Game720 lost some quality margin. All 18 quality checks and 24 absolute speed checks passed. Only the eight screen points met the relative speed requirement. The moving skip policy remains opt-in.
+
+At 1080p and 8 Mbps, separate instruction counts from `/usr/bin/time -l` for the same four-worker candidate are shown below. Each entry averages two processes in forward then reverse build order. The moving skip column uses the prototype with the same 24 stream hashes as the integrated policy. These counts exclude the reference and do not certify speed.
+
+| Input | Before pruning (billion instructions) | Partition bound (billion instructions) | Bound and moving skip (billion instructions) |
+|---|---:|---:|---:|
+| camera1080 | 43.921 | 42.183 | 39.343 |
+| game1080 | 31.182 | 29.592 | 27.282 |
+| screen1080 | 4.923 | 4.829 | 4.873 |
+
+The partition bound at `82d7ade` preserved 24 ZeroLatency, 28 Live and 16 Recording hashes. It sums the minimum distortion of each quadrant independently and adds the minimum vector and partition signalling cost. A split tied with the incumbent cannot win.
