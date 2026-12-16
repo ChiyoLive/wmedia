@@ -126,6 +126,14 @@ Separately replay the 32 R3 windows. Check D at the original 512 B positions aga
 
 **Result.** [Whole-picture direction RDO](../wmedia_bench/results/gte/joint/replay.md) reduced the fixed-price B cost in 32 of 32 constructed windows. Charging the B cost reversed the P-only QP choice in 5 of 32 control windows. Prediction SSE and the quantized residual estimate recovered the same three EXVS wins. Separate edge and texture weights from the local gradient structure tensor did not change those choices. The adaptive schedule emitted B pictures at only three of the fifteen completed control points. Q+D lowered SSIM BD-rate by 0.333% on Shaka Driving. [No Live arm cleared the screen](../wmedia_bench/results/gte/joint/README.md). EXVS exceeded VBV at 2 Mbps in every arm. Retain C. Investigate scheduling and VBV separately before extending B search.
 
+## GTE-6.1 Live reference topology and VBV
+
+Freeze `1d7e69f`, the four GTE development works and the original 2/4/8/16 Mbps Live grid. Trace each new grouping decision and every VBV attempt. Match all successful control hashes and the EXVS failure. Count overlapping gates as well as exclusive causes. Exclude pending B pictures from decision counts. Keep IDR, cuts, forced access, rate changes and the one-second packet budget as hard boundaries.
+
+Replay the 32 R3 prefixes at 8 Mbps. Compare display-order PP and BP over exactly two new pictures at the same anchor QP, then repeat BP at the capped +9 B offset. Charge actual bits at a common anchor price and visible YUV SSE. Match BP to R6 and decode every branch independently. Measure the regret of a cheap preview decision against always PP and always BP. No actual trial output may enter preview selection.
+
+Test a dynamic Live choice with ordinary rate and boundary checks. For a broader follow-up require valid matched curves on at least three works with lower SSIM and VMAF BD-rate on three, PSNR regression at most 1% on average, no new failures and at least 95% mean paired 8 Mbps throughput. Count missing points as failures. Treat EXVS recovery separately. Compare to existing low-credit skip relaxation, check retries and drain, verify every packet and decoded picture, and require unchanged hashes at previously successful control points before keeping any automatic fallback. No frame drops, filler shortcuts or extra credit. Validation and test stay sealed.
+
 ## Decision model and implementation boundaries
 
 Compare a candidate `a` with a control `b` from the same state. Each delta below is candidate minus control. A negative total favors the candidate. R1 reports `−ΔJ` as net window savings.
