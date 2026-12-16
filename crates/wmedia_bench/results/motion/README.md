@@ -127,3 +127,14 @@ Keep the search settings fixed and change only `WMEDIA_BENCH_QUIET` to `64` on `
 | screen1080 | −35.095 | −34.546 | −33.610 | 4/4 | 123.871–186.305 |
 
 Screen720 at 1 Mbps now uses 0.105 CPU seconds per second of video, down from 0.167 at 96 matches. The slowest median across all inputs is 76.188 fps. The remaining 16 relative throughput misses keep ZeroLatency open.
+
+## Live skip-budget isolation
+
+The [one-factor sweep](skip_only.csv) uses the same controls as [the combined policy](live.csv). Enable only `WMEDIA_BENCH_VBV_SKIP=25,46,96` on the default buffered settings at `6aaac51`. All eight encodes complete, including EXVS at 2 Mbps and Zero AD at 2 and 4 Mbps. The corresponding baseline retries also failed in each of the three timing pairs.
+
+| Input | PSNR % | SSIM % | VMAF % | Combined policy SSIM % |
+|---|---:|---:|---:|---:|
+| exvs | +53.782 | +86.281 | +33.893 | +15.31 |
+| zero-ad | +87.039 | +76.811 | +35.347 | +60.50 |
+
+At 2 Mbps on EXVS the isolated policy spends 2.820 Mbps and reaches 23.70 dB. The combined policy spends 2.797 Mbps and reaches 28.31 dB. Both use the same one-second buffer. Relaxing the skip test alone can recover VBV compliance on these inputs, with poor measured quality.
