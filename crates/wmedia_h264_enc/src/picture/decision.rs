@@ -185,17 +185,18 @@ impl Picture {
         // Each split partition pays at least two bits for its vector.
         // Independent quadrant minima ignore the predictor, so their sum
         // is a lower bound even when later vectors change the predictor.
-        let floor = if detailed && count > 1 {
+        let minimum = if detailed && count > 1 {
             let mut minimum = costs;
             for (_, d) in &candidates[1..count] {
                 for i in 0..4 {
                     minimum[i] = minimum[i].min(d[i]);
                 }
             }
-            minimum.into_iter().sum::<u32>()
+            minimum
         } else {
-            0
+            [0; 4]
         };
+        let floor = minimum.into_iter().sum::<u32>();
         let min_vector = (bits(Mv::default()) * price * motion_rate + 8) >> 4;
         let mut best = u32::MAX;
         // Both overhead and partition count are nondecreasing. A tie
@@ -207,44 +208,61 @@ impl Picture {
             (Shape::Quads, 9),
         ] {
             let mut cost = price * overhead;
-            if shape != Shape::Whole
-                && (!detailed
-                    || count == 1
-                    || cost + floor + shape.starts().len() as u32 * min_vector >= best)
-            {
-                break;
+            if shape != Shape::Whole {
+                cost += floor + shape.starts().len() as u32 * min_vector;
+                if !detailed || count == 1 || cost >= best {
+                    break;
+                }
             }
             let mut motion = [Mv::default(); 4];
             let mut delta = motion;
             for &part in shape.starts() {
-                let pred = self.partition_predictor(idx, shape, part, motion, false);
+                let error = |d: [u32; 4]| match shape {
+                    Shape::Whole => d.into_iter().sum(),
+                    Shape::Horizontal => d[part] + d[part + 1],
+                    Shape::Vertical => d[part] + d[part + 2],
+                    Shape::Quads => d[part],
+                };
+                let pred = if shape == Shape::Whole {
+                    // Search already formed the whole-block predictor.
+                    let predictor = p.mv[0].minus(p.mvd[0]);
+                    debug_assert_eq!(
+                        predictor,
+                        self.partition_predictor(idx, shape, part, motion, false)
+                    );
+                    predictor
+                } else {
+                    // Replace only this partition's lower bound with its
+                    // actual cost. Keep the bound for the remaining parts.
+                    cost -= error(minimum) + min_vector;
+                    self.partition_predictor(idx, shape, part, motion, false)
+                };
                 let covers = |i: usize| match shape {
                     Shape::Whole => true,
                     Shape::Horizontal => i / 2 == part / 2,
                     Shape::Vertical => i % 2 == part % 2,
                     Shape::Quads => i == part,
                 };
-                let (value, v) = candidates[..count]
-                    .iter()
-                    .map(|&(v, d)| {
-                        let rate = if shape == Shape::Whole && v == p.skip {
-                            0
-                        } else {
-                            bits(v.minus(pred))
-                        };
-                        let error = match shape {
-                            Shape::Whole => d.into_iter().sum(),
-                            Shape::Horizontal => d[part] + d[part + 1],
-                            Shape::Vertical => d[part] + d[part + 2],
-                            Shape::Quads => d[part],
-                        };
-                        (error + ((rate * price * motion_rate + 8) >> 4), v)
-                    })
-                    .min_by_key(|c| c.0)
-                    .unwrap();
+                // A candidate tying this budget cannot improve the shape.
+                let mut value = best - cost;
+                let mut v = Mv::default();
+                for &(candidate, d) in &candidates[..count] {
+                    let distortion = error(d);
+                    if distortion >= value {
+                        continue;
+                    }
+                    let rate = if shape == Shape::Whole && candidate == p.skip {
+                        0
+                    } else {
+                        bits(candidate.minus(pred))
+                    };
+                    let total = distortion + ((rate * price * motion_rate + 8) >> 4);
+                    if total < value {
+                        value = total;
+                        v = candidate;
+                    }
+                }
                 cost += value;
-                // Remaining partitions can only add cost. Ties keep the
-                // earlier shape, so no predictors are needed past this point.
                 if cost >= best {
                     break;
                 }
@@ -681,7 +699,7 @@ mod tests {
             index: crate::picture::motion::Reference::Implicit,
             reference: &reference,
             mv: [zero; 4],
-            mvd: [zero; 4],
+            mvd: [zero.minus(pan); 4],
             shape: Shape::Whole,
             skip: zero,
             exact_luma: false,
