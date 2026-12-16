@@ -743,6 +743,39 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.inter8_rate = v.to_str().ok_or("invalid coefficient price")?.parse()?;
     }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_ABR") {
+        if !matches!(mode, RateControl::Abr { .. }) {
+            return Err("expected ABR control".into());
+        }
+        let mut p = wmedia_h264_enc::tuning::AbrTuning::default();
+        let mut fields = v.to_str().ok_or("invalid ABR policy")?.split(',');
+        let mut next = || {
+            fields
+                .next()
+                .ok_or("expected soft_qp,release,step,recovery")
+        };
+        p.soft_qp = next()?.parse()?;
+        p.release_percent = next()?.parse()?;
+        p.step_percent = next()?.parse()?;
+        p.recovery_frames = next()?.parse()?;
+        if fields.next().is_some() {
+            return Err("expected soft_qp,release,step,recovery".into());
+        }
+        tuning.abr = Some(p);
+    }
+    if let Some(v) = env::var_os("WMEDIA_BENCH_COARSE") {
+        if track != EncodingMode::ZeroLatency {
+            return Err("coarse search requires ZeroLatency".into());
+        }
+        let (cap, growth) = v
+            .to_str()
+            .and_then(|s| s.split_once(','))
+            .ok_or("expected cap,growth")?;
+        let mut p = wmedia_h264_enc::tuning::CoarseSearch::default();
+        p.vector_price_cap = cap.parse()?;
+        p.skip_growth = growth.parse()?;
+        tuning.motion.coarse = Some(p);
+    }
     if let Some(v) = env::var_os("WMEDIA_BENCH_INTER_PRICES") {
         let text = v.to_str().ok_or("invalid inter prices")?;
         let mut fields = text.split(',');

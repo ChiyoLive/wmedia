@@ -28,6 +28,8 @@ For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records
 | `WMEDIA_BENCH_INTER8_RATE` | P-picture 8×8 luma trellis weight in sixteenths of the RDO price, zero disables, requires RDO |
 | `WMEDIA_BENCH_CAVLC_I16` | ZeroLatency with mode decision. Try `2` to select Intra16x16 on smooth blocks. Unset keeps Intra4x4 |
 | `WMEDIA_BENCH_INTER_PRICES` | Baseline/Main early skip QP discount, vector bit price cap and 4×4 residual price in sixteenths. Defaults to `0,12,16` |
+| `WMEDIA_BENCH_ABR` | Soft feedback QP ceiling, release credit percentage, percentage points per QP step and recovery frames. Try `43,60,6,60` with ABR |
+| `WMEDIA_BENCH_COARSE` | ZeroLatency coarse-QP vector price cap and quadratic skip growth. Try `24,6` |
 | `WMEDIA_BENCH_STRUCTURAL_RDO` | Contrast normalization of reconstructed luma AC error, 0 (default) to 16 (full weight). Requires RDO |
 | `WMEDIA_BENCH_TEMPORAL_SEED` | Set to `1` to trace P search seeds through the queued motion fields. Requires temporal AQ |
 | `WMEDIA_BENCH_B_PARTITION` | Estimated price per additional B partition, requires B pictures |

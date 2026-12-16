@@ -157,6 +157,52 @@ impl Default for IntraProbe {
     }
 }
 
+/// Optional ABR feedback limits. Only the initial trial uses the soft
+/// ceiling. Rate changes, picture offsets and VBV retries can exceed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AbrTuning {
+    /// Maximum feedback QP while the buffer has ample credit (0..=51).
+    pub soft_qp: u8,
+    /// Release the ceiling below this percentage of capacity (1..=100).
+    pub release_percent: u8,
+    /// Percentage points of lost credit per additional QP step (1..=100).
+    pub step_percent: u8,
+    /// Number of frames over which to repay the current debt, at least one.
+    pub recovery_frames: u16,
+}
+
+impl Default for AbrTuning {
+    fn default() -> Self {
+        Self {
+            soft_qp: 43,
+            release_percent: 60,
+            step_percent: 6,
+            recovery_frames: 60,
+        }
+    }
+}
+
+/// Gradually relax early skip at coarse QPs in Baseline and Main slices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CoarseSearch {
+    /// Maximum SAD cost per vector bit from QP 46 onward. Must be positive.
+    pub vector_price_cap: u8,
+    /// Grow the skip MSE limit by this factor times (QP - 44) squared
+    /// for QP 46 through 50. QP 51 retains the full emergency skip budget.
+    pub skip_growth: u8,
+}
+
+impl Default for CoarseSearch {
+    fn default() -> Self {
+        Self {
+            vector_price_cap: 24,
+            skip_growth: 6,
+        }
+    }
+}
+
 /// Integer and fractional motion search for P and the B search fallback. Costs are expressed in estimated bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -172,6 +218,8 @@ pub struct MotionTuning {
     /// Tighten the early P_Skip test in independent Baseline and Main
     /// slices. The last-resort coarse-QP path keeps its full skip budget.
     pub simple_skip_discount: u8,
+    /// Optional coarse-QP policy for independent Baseline and Main slices.
+    pub coarse: Option<CoarseSearch>,
     /// Upper bound for the SAD cost per vector bit in priced searches.
     /// The coarse Baseline and Main fallback still uses the full price.
     pub vector_price_cap: u8,
@@ -218,6 +266,7 @@ impl Default for MotionTuning {
             temporal_seed: false,
             cavlc_intra16: None,
             simple_skip_discount: 0,
+            coarse: None,
             vector_price_cap: 12,
             inter4_price: 16,
             zero_penalty: 0,
@@ -344,6 +393,8 @@ impl Default for RepeatFeedback {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Tuning {
+    /// Optional ABR debt recovery and soft feedback ceiling.
+    pub abr: Option<AbrTuning>,
     /// B-picture motion and direction pricing.
     pub b_prediction: BPrediction,
     /// Thresholds for one, two and three QP steps of temporal protection.
@@ -377,6 +428,7 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
+            abr: None,
             b_prediction: Default::default(),
             dependency_thresholds: [352, 704, 1408],
             b_dependency_strength: 0,
@@ -440,6 +492,16 @@ impl H264Encoder {
             || tuning
                 .repeat_feedback
                 .is_some_and(|r| r.repeat_qp > 51 || r.recovery_frames == 0)
+            || tuning.abr.is_some_and(|v| {
+                v.soft_qp > 51
+                    || v.recovery_frames == 0
+                    || !(1..=100).contains(&v.release_percent)
+                    || !(1..=100).contains(&v.step_percent)
+            })
+            || tuning
+                .motion
+                .coarse
+                .is_some_and(|v| v.vector_price_cap == 0)
             || tuning.structural_rdo > 16
             || tuning.motion.simple_skip_discount > 51
             || tuning.motion.vector_price_cap == 0
@@ -473,6 +535,7 @@ impl H264Encoder {
         {
             return Err(Error::Range);
         }
+        self.rate.abr = tuning.abr;
         self.tuning = tuning;
         Ok(())
     }

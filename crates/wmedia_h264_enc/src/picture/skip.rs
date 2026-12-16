@@ -53,8 +53,12 @@ impl Picture {
             };
         // Avoid accepting visible motion as quantization noise. At very
         // low Baseline rates, retain a way to shed CAVLC signalling cost.
-        let budget = if self.quiet || (!self.high && qp >= 46) {
+        let budget = if self.quiet || (!self.high && qp == 51) {
             budget
+        } else if !self.high && qp >= 46 {
+            self.search_policy.coarse.map_or(budget, |p| {
+                budget.min(24 + u32::from(p.skip_growth) * u32::from(qp - 44).pow(2))
+            })
         } else if self.high {
             budget.min(16)
         } else {

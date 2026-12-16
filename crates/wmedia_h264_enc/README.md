@@ -14,6 +14,14 @@ Queued controls take effect on their designated input. A buffered encode error i
 
 With multiple CAVLC slices and mode decision enabled, `tuning.motion.cavlc_intra16 = Some(2)` allows one Intra16x16 prediction in place of sixteen Intra4x4 modes. The threshold is the largest horizontal or vertical change between adjacent luma samples, in units of the current SATD bit price. This applies to intra macroblocks in IDR and P pictures at QP 12 and above. The default `None` keeps the existing Intra4x4 path. Neither choice adds buffering.
 
+## ABR feedback and inter decisions
+
+Setting `tuning.abr = Some(Default::default())` caps the feedback QP at 43 while the ABR buffer holds at least 60% of its capacity. Every six percentage points below that level allow one more QP step. This soft ceiling applies before IDR and rate-change offsets. It never prevents a VBV retry, changes packet credit or adds filler. The recovery horizon becomes 60 frames. Leaving this option unset keeps uncapped feedback and the original 24-frame recovery. The dedicated near-repeat policy retains its own horizon.
+
+The motion policy separates three decisions. `simple_skip_discount` subtracts QP steps for the early skip probe in independent Baseline and Main slices below QP 46. `vector_price_cap` bounds the motion search bit price. `inter4_price` scales the bit price before squaring it for the 4×4 residual test. The defaults are 0, 12 and 16 sixteenths respectively.
+
+For independent Baseline and Main slices, `tuning.motion.coarse = Some(Default::default())` caps the vector bit price at 24 starting at QP 46. In moving bands the skip MSE limit rises quadratically from QP 46 to 50. QP 51 retains its full skip allowance. These choices affect encoder decisions only.
+
 ## Scrolling screen captures
 
 For High profile, set `tuning.motion.scroll = Some(Default::default())` before calling `set_tuning`. A P picture can propose a longer vertical displacement when the normal strip search finds no translation. The full block still competes on prediction cost. `ScrollSearch` exposes the distance in luma pixels, the minimum mean change and the maximum relative error of a hint. The default policy reaches 256 pixels. In buffered modes the encoder checks adjacent input pictures for a common vertical shift in multiple strips. Live also recognizes a still window when every following preview differs by less than one luma unit on average. Only a matching window enables the extended reference margins. Immediate mode reserves them unconditionally when the policy is enabled.

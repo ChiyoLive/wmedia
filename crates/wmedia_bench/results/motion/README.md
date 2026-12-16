@@ -54,3 +54,24 @@ export WMEDIA_BENCH_LIVE_STARTUP=12,16,200 WMEDIA_BENCH_REPEAT_FEEDBACK=6,6,60
 ```
 
 SSIM gaps remain +15.31% on exvs, +60.50% on zero-ad and +31.09% on freedoom. No buffered curve here clears all three quality limits. These measurements cannot certify throughput.
+
+## ZeroLatency feedback and skip pricing
+
+[Feedback trial](zero_feedback.csv) repeats the entire Intra16 ladder. Each of the 24 verified stream hashes matched a second run of the integrated encoder with these settings.
+
+```sh
+export WMEDIA_BENCH_CAVLC_I16=2 WMEDIA_BENCH_INTER_PRICES=12,8,19
+export WMEDIA_BENCH_ABR=43,60,6,60 WMEDIA_BENCH_COARSE=24,6
+export WMEDIA_BENCH_SEARCH=4,8,90
+```
+
+| Input | PSNR % | SSIM % | VMAF % |
+|---|---:|---:|---:|
+| camera720 | +6.301 | +6.162 | +2.856 |
+| camera1080 | +10.097 | +14.498 | +2.265 |
+| game720 | −34.060 | −38.097 | −30.155 |
+| game1080 | −7.713 | −11.119 | −7.709 |
+| screen720 | −30.550 | −30.911 | −28.404 |
+| screen1080 | −34.412 | −34.042 | −33.222 |
+
+The combined candidate passes the three quality limits on five inputs. Camera1080 still misses two metrics. At its lowest target of 2 Mbps the candidate spends 2.43 Mbps and reaches 34.33 dB. This burst uses part of the initial one-second credit. Actual measured rates enter the curves. More blocks now reach motion search. Timing confirmation remains outstanding.

@@ -450,7 +450,9 @@ impl Picture {
             // Very coarse quantizers should not suppress the search for a
             // good predictor. Leave headroom for a last-resort VBV retry.
             let cap = if !self.high && qp >= 46 {
-                u32::MAX
+                self.search_policy
+                    .coarse
+                    .map_or(u32::MAX, |p| u32::from(p.vector_price_cap))
             } else {
                 u32::from(self.search_policy.vector_price_cap)
             };
