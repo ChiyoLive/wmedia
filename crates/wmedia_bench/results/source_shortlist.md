@@ -28,7 +28,7 @@ The first intake used ten of the thirteen priority sources. The [locked recipe](
 - The [Xiph Twitch notice](https://media.xiph.org/video/derf/twitch/copyright.txt) distinguishes the recordings from underlying game rights. The [StarCraft note](https://media.xiph.org/video/aomctc/test_set/b1_syn/STARCRAFT_1080p60_Copyright.txt) mentions EuroTruck but links to STARCRAFT. The first 3,110,400 pixel bytes match frame 1781 (zero-based) of the long STARCRAFT source. The Cosmos filename says 25 fps but its Y4M header says 24. Use 24.
 - 授权字段来自文件页或归档说明。下载、使用和再分发前核对原始许可及署名要求。WebM 转码不能作为无损基准。点击来源可查看文件页或归档说明，CSV 的 file_url 指向完整原文件。
 - For admission, copy selected recipe fields from clip_id through pixel_format into the active manifest after reviewing the cut. Start times are proposals near the midpoint, using up to 600 frames. Short AOM excerpts start at frame zero and use 120 frames. Recheck the actual segment before running process. Do not pass the research CSV directly to the benchmark.
-- 当前驱动接受 30 和 60 Hz。其他帧率留到驱动支持后再测，不补帧。优先检查已有平台转码的片段是否有重复帧。同一个频道的相近模板、同一作品的不同选段不要跨集合。
+- Live 和 Recording 以整数或分数传入原生帧率，不补帧。优先检查已有平台转码的片段是否有重复帧。同一个频道的相近模板、同一作品的不同选段不要跨集合。
 
 ## First 13 · 首批 13 组
 

@@ -44,7 +44,7 @@ Private codec comparison harness. Requires external `x264` and `ffmpeg` executab
 
 ## Run
 
-From the repository root, pass a new directory, even width and height, integer frame rate and frame count. An optional final argument supplies a packed, planar 8-bit I420 file. The harness reads exactly the requested number of frames from the beginning. Otherwise it generates deterministic moving edges, gradients and texture.
+From the repository root, pass a new directory, even width and height, a positive frame rate (integer or ratio such as `30000/1001`) and a frame count. An optional final argument supplies a packed, planar 8-bit I420 file. The harness reads exactly the requested number of frames from the beginning. Otherwise it generates deterministic moving edges, gradients and texture.
 
 ```sh
 cargo run --release --locked -p wmedia_bench -- target/p0_720 1280 720 60 60

@@ -10,6 +10,22 @@ import sys
 import tempfile
 import time
 
+from corpus_manifest import rate
+
+
+def parse_format(value):
+    match = re.fullmatch(r"([0-9]+)x([0-9]+)@(.+)", value)
+    if not match:
+        raise ValueError("expected WIDTHxHEIGHT@FPS or WIDTHxHEIGHT@NUM/DEN")
+    width, height = int(match[1]), int(match[2])
+    if not (2 <= width <= 4096 and 64 <= height <= 2160 and width % 2 == height % 2 == 0):
+        raise ValueError("invalid I420 dimensions")
+    fps = rate(match[3])
+    # Match Rust's u32 components and H.264 time_scale = 2 * numerator.
+    if any(int(part) >= 1 << 32 for part in match[3].split("/")) or fps.numerator >= 1 << 31:
+        raise ValueError("frame rate exceeds H.264 timing range")
+    return width, height, fps
+
 
 def command(args, source, height, point, ours, *, width, fps, frames):
     geometry = height if fps == 60 and (width, height) in ((1280, 720), (1920, 1080)) else f"{width}x{height}@{fps}"
@@ -66,14 +82,15 @@ def verify(cwd, source, width, height, fps, ours):
 
 
 def check_live_budget(rows, bitrate, fps):
-    # Match the driver's one-second ABR bucket. Scale bits by fps so
-    # fractional refills never round up before the next packet is spent.
-    capacity = credit = bitrate * fps
+    # Carry fractional refills across packets, even when the bucket fills.
+    capacity = credit = bitrate
+    remainder = 0
     for index, row in enumerate(rows):
-        credit -= int(row["packet_bytes"]) * 8 * fps
+        credit -= int(row["packet_bytes"]) * 8
         if credit < 0:
             raise ValueError(f"Live VBV exceeded at decode index {index}")
-        credit = min(capacity, credit + bitrate)
+        refill, remainder = divmod(bitrate * fps.denominator + remainder, fps.numerator)
+        credit = min(capacity, credit + refill)
 
 
 def measure(args, source, height, point, ours, pair, *, width=None, fps=60, frames=120):
@@ -99,7 +116,8 @@ def measure(args, source, height, point, ours, pair, *, width=None, fps=60, fram
             if ours and args.mode == "live":
                 check_live_budget(rows, point, fps)
             times = [frames*1e9/sum(ns), latency_ns[(frames*95-1)//100]/1e6,
-                     latency_ns[(frames*99-1)//100]/1e6, sum(n*fps > 1e9 for n in latency_ns)]
+                     latency_ns[(frames*99-1)//100]/1e6,
+                     sum(n * fps.numerator > 1_000_000_000 * fps.denominator for n in latency_ns)]
         metrics = [""] * 3
         if args.test == "quality":
             metrics = verify(cwd, source, width, height, fps, ours)
@@ -109,7 +127,8 @@ def measure(args, source, height, point, ours, pair, *, width=None, fps=60, fram
         if args.flat_b:
             label = "x264-flat"
         return [args.mode, source.stem, point, label, pair,
-                len(stream)*8*fps/(frames*1000), filler*8*fps/(frames*1000), *resource, *times, *metrics,
+                float(len(stream)*8*fps/(frames*1000)), float(filler*8*fps/(frames*1000)),
+                *resource, *times, *metrics,
                 hashlib.sha256(stream).hexdigest()]
 
 
@@ -118,7 +137,8 @@ def main():
     parser.add_argument("mode", choices=["zero", "live", "recording"])
     parser.add_argument("test", choices=["screen", "quality", "confirm"])
     parser.add_argument("inputs", type=Path, nargs="+")
-    parser.add_argument("--format", metavar="WIDTHxHEIGHT@FPS", help="explicit supplemental I420 format")
+    parser.add_argument("--format", metavar="WIDTHxHEIGHT@FPS", type=parse_format,
+                        help="Live/Recording I420 geometry and integer or rational FPS, e.g. 1920x1080@30000/1001")
     parser.add_argument("--frames", type=int, default=120, help="consecutive frames per input")
     parser.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
     parser.add_argument("--openh264", type=Path)
@@ -133,12 +153,9 @@ def main():
     if args.frames < 41:
         parser.error("need at least 41 frames for queue depth checks")
     if args.format:
-        match = re.fullmatch(r"([0-9]+)x([0-9]+)@(30|60)", args.format)
-        if not match or args.mode == "zero":
-            parser.error("explicit format requires Live or Recording and WIDTHxHEIGHT@30 or @60")
-        width, height, fps = map(int, match.groups())
-        if not (2 <= width <= 4096 and 64 <= height <= 2160 and width % 2 == height % 2 == 0):
-            parser.error("invalid I420 dimensions")
+        if args.mode == "zero":
+            parser.error("explicit format requires Live or Recording")
+        width, height, fps = args.format
     if args.no_bframes or args.flat_b:
         if args.mode == "zero" or args.side != "reference" or args.test != "quality":
             parser.error("x264 diagnostics require Live or Recording quality --side reference")

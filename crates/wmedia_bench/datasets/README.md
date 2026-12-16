@@ -46,7 +46,7 @@ Choose duration by measurement. The split controls eligibility for tuning indepe
 
 - Keep 120 frames for fixed regressions and quick comparisons (2 s at 60 fps, 4 s at 30 fps). Keep short AOM excerpts intact. Never loop or duplicate frames to reach a duration.
 - For sustained rate control, choose [10–30 continuous seconds](../results/native_inputs.md). The new long windows contain 600 frames (10 s at 60 fps, 20 s at 30 fps). Run once with `--frames 600`, counting startup and drain once. Longer scene transitions or rate steps can use additional windows in the same split.
-- Preserve 25 and 30000/1001 fps for preparation and content analysis. The current `tracks.py` supports only 30 and 60 fps. Report each duration and cadence separately.
+- Keep the locked playback rate through encoding and measurement. Use `--format 1280x720@25` for `omuomu` and `--format 1920x1080@30000/1001` for `ikiru` and `quizknock`. Report each duration and cadence separately.
 
 The 600-frame development windows cover driving and Apex highlights by the same presenter (`shaka-driving`, `shaka-apex`), game footage with a virtual presenter (`requiem`) and quiet conversation (`ohka-art`). Keep both SHAKA recordings in development. Reserve `pukey-goddess` for validation with a different presenter and layout.
 
@@ -98,4 +98,4 @@ Only `process` writes the lock. It reuses source downloads and decodes and analy
 
 Analyze the final encoder input using unexpanded luma code values. SI/TI follow the [FFmpeg filter](https://ffmpeg.org/ffmpeg-filters.html#siti) implementation, informed by [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications). Use these descriptors for selection and interpret different resolutions and frame rates separately.
 
-[tracks.py](../results/native_inputs.md#measuring-supplemental-inputs) currently accepts at least 41 frames at 30 or 60 Hz. Use `--format` for Live and Recording. For ZeroLatency omit it and use the original six regression inputs.
+[tracks.py](../results/native_inputs.md#measuring-supplemental-inputs) requires at least 41 frames. For Live and Recording use `--format WIDTHxHEIGHT@FPS` with an integer or exact fraction and pass the locked `--frames` count. For ZeroLatency omit it and use the original six regression inputs.

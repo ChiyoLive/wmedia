@@ -46,7 +46,7 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 
 - 固定回归和快速筛选保留 120 帧。60 fps 下为 2 秒，30 fps 下为 4 秒。AOM 短序列也保留原窗口，不用循环或补帧延长。
 - 持续码率控制使用 [10–30 秒连续直播画面](../results/native_inputs.md)。本批取 600 帧，60 fps 下为 10 秒，30 fps 下为 20 秒。用 `--frames 600` 一次送完，启动和排空各计一次。更长的场景切换或码率阶跃实验可以另取长窗，沿用同一作品的分组。
-- 25 和 30000/1001 fps 的片段保留原始节奏。当前 `tracks.py` 只接受 30 或 60 fps，其他帧率暂时只做制备和内容分析。不同帧率和时长分开报告。
+- 编码和测量沿用锁定的回放帧率。`omuomu` 使用 `--format 1280x720@25`，`ikiru` 和 `quizknock` 使用 `--format 1920x1080@30000/1001`。不同帧率和时长分开报告。
 
 600 帧的开发片段覆盖驾驶和 Apex 直播剪辑（`shaka-driving`、`shaka-apex`）、虚拟主播游戏合成（`requiem`）和低运动杂谈（`ohka-art`）。前两段由同一位主播录制，均留在开发集。`pukey-goddess` 留作验证，使用不同的主播和画面布局。
 
@@ -98,4 +98,4 @@ uv run --no-sync python "$C" check
 
 内容特征均针对最终编码输入，按原始亮度码值分析，不扩展范围。SI/TI 参考 [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications)，采用 [FFmpeg 滤镜](https://ffmpeg.org/ffmpeg-filters.html#siti)的实现，仅用于选片，跨尺寸或帧率应分开解读。
 
-[tracks.py](../results/native_inputs.md#measuring-supplemental-inputs) 目前接受至少 41 帧、30 或 60 Hz 的输入。Live 和 Recording 可用 `--format`，ZeroLatency 沿用原六个回归输入并省略该参数。
+[tracks.py](../results/native_inputs.md#measuring-supplemental-inputs) 要求至少 41 帧。Live 和 Recording 使用 `--format 宽x高@帧率`，帧率传整数或精确分数，`--frames` 传锁定的帧数。ZeroLatency 沿用原六个回归输入并省略 `--format`。

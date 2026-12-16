@@ -17,7 +17,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Run {
     dir: PathBuf,
     size: Video,
-    fps: u32,
+    interval: TimeBase,
     frames: u32,
     log: File,
     vmaf: bool,
@@ -88,7 +88,9 @@ impl Run {
         writeln!(
             self.log,
             "source={source:?} fnv1a64={hash:016x} size={:?} frames={} fps={}",
-            self.size, self.frames, self.fps
+            self.size,
+            self.frames,
+            fps_text(self.interval)
         )?;
         Ok(())
     }
@@ -119,7 +121,7 @@ impl Run {
         direct: Option<&Path>,
         verify: bool,
     ) -> Result<f64> {
-        let base = TimeBase::new(1, self.fps).ok_or("invalid rate")?;
+        let base = self.interval;
         let mut encoder = if let Some(count) = self.slices {
             let open = match self.tools.entropy {
                 wmedia_h264_enc::Entropy::Cabac => H264Encoder::high,
@@ -333,6 +335,7 @@ impl Run {
 
     fn measure(&mut self, qp: u8, ours: bool) -> Result<Sample> {
         let size = format!("{}x{}", self.size.width, self.size.height);
+        let rate = fps_text(self.interval);
         let name = if ours { "wmedia" } else { "x264" };
         let path = format!("{name}_{qp}.264");
         let fps = if ours {
@@ -367,7 +370,7 @@ impl Run {
                         "--no-deblock"
                     },
                     "--fps",
-                    &self.fps.to_string(),
+                    &rate,
                     "--input-res",
                     &size,
                     "--input-csp",
@@ -383,7 +386,9 @@ impl Run {
                 .ok_or("missing x264 speed")?
                 .parse()?
         };
-        let kbps = fs::metadata(self.dir.join(&path))?.len() as f64 * 8. * f64::from(self.fps)
+        let (ticks, scale) = self.interval.ratio();
+        let kbps = fs::metadata(self.dir.join(&path))?.len() as f64 * 8. * f64::from(scale)
+            / f64::from(ticks)
             / 1000.
             / f64::from(self.frames);
         self.command(
@@ -427,6 +432,8 @@ impl Run {
                 "yuv420p",
                 "-s",
                 &size,
+                "-framerate",
+                &rate,
                 "-i",
                 "decoded.yuv",
                 "-f",
@@ -435,6 +442,8 @@ impl Run {
                 "yuv420p",
                 "-s",
                 &size,
+                "-framerate",
+                &rate,
                 "-i",
                 "source.yuv",
                 "-filter_complex",
@@ -502,36 +511,58 @@ fn parse_qps(list: &str) -> Result<Vec<u8>> {
     Ok(qps)
 }
 
-// Encode a single operating point for the external matched-process driver.
-// Bare heights retain the fixed 60 Hz comparison protocol. Explicit
-// formats are for supplemental footage whose native geometry differs.
-fn track_format(value: &str) -> Result<(u32, u32, u32)> {
-    let (w, h, fps) = match value {
-        "720" => (1280, 720, 60),
-        "1080" => (1920, 1080, 60),
-        _ => {
-            let (size, rate) = value.split_once('@').ok_or("expected WIDTHxHEIGHT@FPS")?;
-            let (width, height) = size.split_once('x').ok_or("expected WIDTHxHEIGHT@FPS")?;
-            (width.parse()?, height.parse()?, rate.parse()?)
+// One tick per frame. Invert FPS only at the CLI boundary.
+fn frame_interval(value: &str) -> Result<TimeBase> {
+    let (num, den) = value.split_once('/').unwrap_or((value, "1"));
+    let component = |s: &str| -> Result<u32> {
+        if s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("expected positive FPS or NUM/DEN".into());
         }
+        Ok(s.parse()?)
     };
-    if !(2..=4096).contains(&w)
-        || !(64..=2160).contains(&h)
-        || w % 2 != 0
-        || h % 2 != 0
-        || !matches!(fps, 30 | 60)
-    {
-        return Err("expected even I420 dimensions and 30 or 60 fps".into());
+    let interval = TimeBase::new(component(den)?, component(num)?).ok_or("invalid rate")?;
+    if interval.ratio().1 > u32::MAX / 2 {
+        return Err("frame rate exceeds H.264 timing range".into());
     }
-    Ok((w, h, fps))
+    Ok(interval)
+}
+
+fn fps_text(interval: TimeBase) -> String {
+    match interval.ratio() {
+        (1, fps) => fps.to_string(),
+        (den, num) => format!("{num}/{den}"),
+    }
+}
+
+// Bare heights retain the fixed 60 Hz comparison protocol.
+fn track_format(value: &str) -> Result<(u32, u32, TimeBase)> {
+    let (size, fps) = match value {
+        "720" => ("1280x720", "60"),
+        "1080" => ("1920x1080", "60"),
+        _ => value.split_once('@').ok_or("expected WIDTHxHEIGHT@FPS")?,
+    };
+    let (width, height) = size.split_once('x').ok_or("expected WIDTHxHEIGHT@FPS")?;
+    let (w, h) = (width.parse::<u32>()?, height.parse::<u32>()?);
+    if !(2..=4096).contains(&w) || !(64..=2160).contains(&h) || w % 2 != 0 || h % 2 != 0 {
+        return Err("expected even I420 dimensions".into());
+    }
+    Ok((w, h, frame_interval(fps)?))
 }
 
 #[test]
 fn track_formats_preserve_legacy_inputs_and_native_crops() {
-    assert_eq!(track_format("1080").unwrap(), (1920, 1080, 60));
-    assert_eq!(track_format("720").unwrap(), (1280, 720, 60));
-    assert_eq!(track_format("2340x1080@30").unwrap(), (2340, 1080, 30));
-    assert_eq!(track_format("1280x590@30").unwrap(), (1280, 590, 30));
+    for (input, w, h, rate) in [
+        ("1080", 1920, 1080, "60"),
+        ("720", 1280, 720, "60"),
+        ("2340x1080@30", 2340, 1080, "30"),
+        ("1280x590@30", 1280, 590, "30"),
+        ("1280x720@25", 1280, 720, "25"),
+        ("1920x1080@60000/2002", 1920, 1080, "30000/1001"),
+    ] {
+        let (width, height, base) = track_format(input).unwrap();
+        assert_eq!((width, height, fps_text(base).as_str()), (w, h, rate));
+    }
+    assert_eq!(frame_interval("30000/1001").unwrap().ratio(), (1001, 30000));
     for bad in [
         "590",
         "1280x590",
@@ -539,6 +570,10 @@ fn track_formats_preserve_legacy_inputs_and_native_crops() {
         "1920x1079@30",
         "0x0@60",
         "1920x1080@0",
+        "1920x1080@30000/0",
+        "1920x1080@29.97",
+        "1920x1080@2147483648",
+        "1920x1080@30/1/2",
     ] {
         assert!(track_format(bad).is_err());
     }
@@ -568,7 +603,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     let mb_tree = name == "aq-tree";
     let mut tools =
         wmedia_bench::coding_tools(if mb_tree { "aq" } else { name }).ok_or("unknown tool set")?;
-    let (width, height, fps) = track_format(arg(3)?)?;
+    let (width, height, interval) = track_format(arg(3)?)?;
     let frames = arg(4)?.parse::<u32>()?;
     if frames == 0 {
         return Err("invalid geometry or frame count".into());
@@ -785,7 +820,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             width: width.try_into()?,
             height: height.try_into()?,
         },
-        fps,
+        interval,
         frames,
         log: File::create("run.log")?,
         vmaf: false,
@@ -878,13 +913,13 @@ fn main() -> Result<()> {
         width: num(1)?.try_into()?,
         height: num(2)?.try_into()?,
     };
-    let fps = num(3)?;
+    let fps = args[3].to_str().ok_or("invalid rate")?;
+    let interval = frame_interval(fps)?;
     let frames = num(4)?;
-    if frames == 0 || fps == 0 {
-        return Err("fps and frame count must be positive".into());
+    if frames == 0 {
+        return Err("frame count must be positive".into());
     }
-    let base = TimeBase::new(1, fps).ok_or("invalid rate")?;
-    wmedia_h264::ParameterSets::baseline(size, base)?;
+    wmedia_h264::ParameterSets::baseline(size, interval)?;
     let input = args.get(5).map(Path::new);
     if direct && input.is_none() {
         return Err("--encode-only requires an I420 input file".into());
@@ -895,7 +930,7 @@ fn main() -> Result<()> {
     let mut run = Run {
         dir,
         size,
-        fps,
+        interval,
         frames,
         log,
         vmaf: false,

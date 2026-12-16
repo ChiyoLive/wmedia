@@ -28,7 +28,7 @@ Prefer progressive 1920×1080 at 60 fps in SDR. Preserve native rates such as 60
 
 ## Measuring supplemental inputs
 
-`tools/tracks.py` accepts `--format WIDTHxHEIGHT@FPS` for Live and Recording. Both encoders receive the same visible I420 geometry, 30 or 60 Hz playback rate and GOP limit of 60 pictures. The rate ladder follows the height (through 720 lines or above). Use `--frames N` for continuous runs of at least 41 pictures. File length must match exactly. Without these options the existing 120-picture 720p60 and 1080p60 protocol is unchanged. Keep different formats, frame counts and experiments in separate reports with distinct input names. The original 60 fps acceptance gates apply to the regression suite.
+`tools/tracks.py` accepts `--format WIDTHxHEIGHT@FPS` for Live and Recording. Use an integer or an exact fraction for FPS. For example, `30000/1001` sets one picture tick to 1001/30000 seconds. Both encoders receive the same visible I420 geometry, playback rate and GOP limit of 60 pictures. The frame period also controls the Live buffer refill and late-frame count. The GOP duration in seconds varies with the rate. The rate ladder follows the height (through 720 lines or above). Use `--frames N` for continuous runs of at least 41 pictures. File length must match exactly. Without these options the existing 120-picture 720p60 and 1080p60 protocol is unchanged. Keep different formats, frame counts and experiments in separate reports with distinct input names. The original 60 fps acceptance gates apply to the regression suite.
 
 For example, from the workspace root, set D to a local directory of prepared I420 files.
 
@@ -38,4 +38,27 @@ cargo build --release --locked -p wmedia_bench --features rayon --bins --example
 python3 "$B/tools/tracks.py" recording quality "$D/wide.yuv" --format 2340x1080@30 --tools aq-tree-b-rdo-angles > wide.csv
 python3 "$B/tools/tracks.py" live quality "$D/continuous1080.yuv" --frames 600 --tools aq-tree-b-rdo-angles > continuous.csv
 target/release/examples/track_bd wide.csv
+```
+
+## Native rate checks on macOS arm64
+
+Three 120-picture development clips exercise the additional rates. The [quality sweep](native_rate_quality.csv) uses the [four operating points](tracks_protocol.md), four workers, x264 0.164.3108 31e19f9 and FFmpeg 7.1.1. All 24 streams decoded to 120 pictures. The 12 wmedia reconstructions matched the decoded pixels byte for byte. Live packets passed the one-second buffer check.
+
+| Clip | Mode | FPS | PSNR BD-rate | SSIM dB BD-rate | VMAF BD-rate |
+|---|---|---:|---:|---:|---:|
+| omuomu | Recording | 25 | +13.318% | +21.548% | +29.543% |
+| quizknock | Live | 30000/1001 | −14.688% | +17.359% | −22.637% |
+| ikiru | Recording | 30000/1001 | +42.657% | +80.080% | +35.637% |
+
+Positive values mean more bits than x264 at matched quality over the shared range. These short platform transcodes are diagnostics. Keep them separate from the fixed 60 Hz gates. The [Live midpoint screen](native_rate_screen.csv) at 8 Mbps produced median process throughput of 126.63 fps for wmedia and 178.91 fps for x264. All three wmedia stream hashes matched the verified midpoint. The multithreaded x264 ABR hashes varied.
+
+Use the prepared clips from the [locked corpus](../datasets/README.md) and the release build above. Set D to a directory containing the three verified I420 files. If your cache contains older versions, use the paths printed by `corpus.py verify` for this lock.
+
+```sh
+T=crates/wmedia_bench/tools/tracks.py
+python3 "$T" recording quality "$D/omuomu.yuv" --format 1280x720@25 --tools aq-tree-b-rdo-angles > omuomu.csv
+python3 "$T" live quality "$D/quizknock.yuv" --format 1920x1080@30000/1001 --tools aq-tree-b-rdo-angles > quizknock.csv
+python3 "$T" recording quality "$D/ikiru.yuv" --format 1920x1080@30000/1001 --tools aq-tree-b-rdo-angles > ikiru.csv
+python3 "$T" live screen "$D/quizknock.yuv" --format 1920x1080@30000/1001 --tools aq-tree-b-rdo-angles > screen.csv
+target/release/examples/track_bd omuomu.csv quizknock.csv ikiru.csv
 ```
