@@ -16,8 +16,11 @@ pub(super) struct State {
     pub(super) residual_q8: [u64; 4],
     low: u32,
     range: u32,
+    // Arithmetic shifts not yet transferred to the writer. Hold the last
+    // non-ff byte and defer runs of ff until the next carry is known.
+    pending: u8,
+    cached: Option<u8>,
     outstanding: usize,
-    first: bool,
 }
 
 // H.264 §9.3.3.1, frame scan ctxIdxInc values for ctxBlockCat 5.
@@ -116,15 +119,22 @@ impl State {
             low: 0,
             range: 510,
             outstanding: 0,
-            first: true,
+            pending: 0,
+            cached: None,
         }
     }
-    // Position in 1/256 bits. Include unresolved carry bits and the first
-    // suppressed output bit. A smaller interval encodes more information
-    // even when the two trials emitted the same number of whole bits.
+    // Charge each shift immediately. Flushing a previous block's carry
+    // must not consume this block's PCM budget or change an RDO score.
+    pub(super) fn bit_len(&self, w: &BitWriter) -> usize {
+        w.bit_len()
+            + usize::from(self.pending)
+            + 8 * (self.outstanding + usize::from(self.cached.is_some()))
+    }
+
+    // A smaller interval encodes more information even when two trials
+    // took the same number of shifts. Position is expressed in 1/256 bits.
     pub(super) fn position(&self, w: &BitWriter) -> u64 {
-        let shifts = w.bit_len() + self.outstanding + usize::from(!self.first);
-        shifts as u64 * 256 + RANGE_COST[self.range as usize - 256] as u64
+        self.bit_len(w) as u64 * 256 + RANGE_COST[self.range as usize - 256] as u64
     }
 
     pub fn writer<'a>(&'a mut self, w: &'a mut BitWriter) -> Writer<'a> {
@@ -162,38 +172,44 @@ pub(super) struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    #[inline]
-    fn emit(&mut self, bit: bool) {
-        if self.s.first {
-            self.s.first = false;
+    fn flush(&mut self, carry: u8) {
+        if let Some(byte) = self.s.cached.take() {
+            self.w.bits(u32::from(byte + carry), 8).unwrap();
         } else {
-            self.w.flag(bit);
+            debug_assert_eq!(carry, 0);
         }
-        if self.s.outstanding != 0 {
-            for _ in 0..self.s.outstanding {
-                self.w.flag(!bit);
+        for _ in 0..self.s.outstanding {
+            self.w.bits(if carry == 0 { 255 } else { 0 }, 8).unwrap();
+        }
+        self.s.outstanding = 0;
+    }
+
+    #[inline]
+    fn advance(&mut self, count: u8) {
+        self.s.pending += count;
+        if self.s.pending >= 8 {
+            self.s.pending -= 8;
+            // Leave the nine interval bits and any partial byte in low.
+            let shift = self.s.pending + 9;
+            let byte = self.s.low >> shift;
+            self.s.low &= (1 << shift) - 1;
+            debug_assert!(byte < 511);
+            if byte == 255 {
+                self.s.outstanding += 1;
+            } else {
+                self.flush((byte >> 8) as u8);
+                self.s.cached = Some(byte as u8);
             }
-            self.s.outstanding = 0;
         }
     }
-    // Resolve carry only when the entire interval is on one side.
+
     #[inline]
     fn renorm(&mut self) {
-        while self.s.range < 256 {
-            match self.s.low {
-                0..=255 => self.emit(false),
-                256..=511 => {
-                    self.s.outstanding += 1;
-                    self.s.low -= 256;
-                }
-                _ => {
-                    self.emit(true);
-                    self.s.low -= 512;
-                }
-            }
-            self.s.low *= 2;
-            self.s.range *= 2;
-        }
+        // The range is in 2..=510, so at most seven shifts restore bit 8.
+        let count = self.s.range.leading_zeros() - 23;
+        self.s.low <<= count;
+        self.s.range <<= count;
+        self.advance(count as u8);
     }
     #[inline]
     fn bin(&mut self, ctx: usize, bit: bool) {
@@ -216,17 +232,7 @@ impl Writer<'_> {
         if bit {
             self.s.low += self.s.range;
         }
-        match self.s.low {
-            0..=511 => self.emit(false),
-            512..=1023 => {
-                self.s.outstanding += 1;
-                self.s.low -= 512;
-            }
-            _ => {
-                self.emit(true);
-                self.s.low -= 1024;
-            }
-        }
+        self.advance(1);
     }
     fn exp(&mut self, mut n: u32, mut k: u32) {
         while n >= 1 << k {
@@ -247,10 +253,13 @@ impl Writer<'_> {
         }
         self.renorm();
         if end {
-            self.emit(self.s.low & 512 != 0);
-            self.w.flag(self.s.low & 256 != 0);
-            // The caller supplies the final stop bit and alignment.
-            self.s.first = true;
+            let width = self.s.pending + 1;
+            self.flush((self.s.low >> (width + 8)) as u8);
+            // Drop the implicit leading zero. The caller supplies the stop bit.
+            self.w
+                .bits((self.s.low >> 8) & ((1 << width) - 1), width)
+                .unwrap();
+            self.s.pending = 0;
             self.s.low = 0;
             self.s.range = 510;
         }
@@ -633,6 +642,69 @@ impl Writer<'_> {
 }
 
 #[test]
+fn byte_carries_match_an_unbounded_interval_until_termination() {
+    // A short stream fits in u128, so this oracle never needs to resolve
+    // a carry, suppress a bit, or shift a byte out during coding.
+    let mut seed = 31u32;
+    let mut tails = [false; 8];
+    let mut deferred = 0;
+    for n in 0..2048 {
+        let mut s = State::new((n % 52) as u8, n % 2 == 0);
+        let mut actual = BitWriter::default();
+        let mut expected = BitWriter::default();
+        for _ in 0..2 {
+            let start = actual.bit_len();
+            let mut low = 0u128;
+            let mut range = 510u32;
+            let mut shifts = 0;
+            for i in 0..n % 96 {
+                if shifts >= 101 {
+                    break;
+                }
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let run = n % 5 == 0 && i < 64;
+                let bit = run || seed >> 31 != 0;
+                if run || seed & 3 == 0 {
+                    low = 2 * low + u128::from(bit) * u128::from(range);
+                    shifts += 1;
+                    s.writer(&mut actual).bypass(bit);
+                } else {
+                    let ctx = (seed >> 8) as usize % s.models.len();
+                    let model = s.models[ctx];
+                    let lps =
+                        u32::from(tables::LPS[usize::from(model >> 1)][(range as usize >> 6) & 3]);
+                    range -= lps;
+                    if model & 1 != u8::from(bit) {
+                        low += u128::from(range);
+                        range = lps;
+                    }
+                    while range < 256 {
+                        range *= 2;
+                        low *= 2;
+                        shifts += 1;
+                    }
+                    s.writer(&mut actual).bin(ctx, bit);
+                }
+                assert_eq!(s.bit_len(&actual), start + shifts);
+                assert_eq!(s.range, range);
+                deferred = deferred.max(s.outstanding);
+            }
+            low = (low + u128::from(range - 2)) << 7;
+            shifts += 7;
+            tails[shifts % 8] = true;
+            s.writer(&mut actual).terminate(true);
+            for i in (8..=8 + shifts).rev() {
+                expected.flag(low & (1 << i) != 0);
+            }
+            assert_eq!(s.bit_len(&actual), expected.bit_len());
+        }
+        assert_eq!(actual.finish_rbsp(), expected.finish_rbsp());
+    }
+    assert!(tails.into_iter().all(|seen| seen));
+    assert!(deferred >= 5);
+}
+
+#[test]
 fn fractional_position_includes_pending_carries_and_suppressed_first_bit() {
     for (i, &cost) in RANGE_COST.iter().enumerate() {
         let exact = 256. * (512. / (256 + i) as f64).log2();
@@ -646,7 +718,7 @@ fn fractional_position_includes_pending_carries_and_suppressed_first_bit() {
         let before = state.position(&bits);
         state.writer(&mut bits).bypass(i % 3 != 0);
         assert_eq!(state.position(&bits), before + 256);
-        pending |= state.outstanding != 0;
+        pending |= state.cached.is_some();
         let before = state.position(&bits);
         state.writer(&mut bits).bin(14, i % 7 != 0);
         assert!(state.position(&bits) > before);

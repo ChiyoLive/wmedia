@@ -173,7 +173,7 @@ impl Picture {
         let mut all_skip = true;
         for idx in 0..self.motion.len() {
             let (x, y) = (idx % cols * 16, idx / cols * 16);
-            if x == 0 && w.rbsp_len() > job.limit {
+            if x == 0 && cabac.bit_len(w) / 8 + 1 > job.limit {
                 return Ok(Trial::OverBudget {
                     early: idx * 2 <= self.motion.len(),
                 });

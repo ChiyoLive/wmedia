@@ -689,7 +689,13 @@ impl Picture {
         let mut trial = LumaTrial::default();
         let cols = self.y.stride / 16;
         for idx in 0..self.motion.len() {
-            if limit != usize::MAX && idx.is_multiple_of(cols) && w.rbsp_len() > limit {
+            if limit != usize::MAX
+                && idx.is_multiple_of(cols)
+                && state
+                    .as_ref()
+                    .map_or_else(|| w.rbsp_len(), |s| s.bit_len(w) / 8 + 1)
+                    > limit
+            {
                 return Ok(Trial::OverBudget {
                     early: idx * 2 <= self.motion.len(),
                 });
@@ -851,13 +857,14 @@ impl Picture {
                 let measuring = probing || best.is_some();
                 let mut score = u64::MAX;
                 let mut skip = false;
-                let start = w.bit_len();
+                let start = saved.as_ref().map_or(0, |s| s.bit_len(w));
+                let budget = if saved.is_some() { usize::MAX } else { 384 * 8 };
                 let initial = if measuring {
                     saved.as_ref().unwrap().position(w)
                 } else {
                     0
                 };
-                let coded = w.try_bounded(384 * 8, |w| {
+                let coded = w.try_bounded(budget, |w| {
                     if let Some(c) = &mut state {
                         if reference.is_some() {
                             c.writer(w).skip(neighbours, false);
@@ -896,7 +903,13 @@ impl Picture {
                         }
                         Coding::Pcm => return Ok(false),
                     }
-                    if measuring && w.bit_len() - start <= 384 * 8 {
+                    if state
+                        .as_ref()
+                        .is_some_and(|s| s.bit_len(w) - start > 384 * 8)
+                    {
+                        return Ok(false);
+                    }
+                    if measuring {
                         let end = state.as_ref().unwrap().position(w);
                         score = self.rd_cost([y, u, v], [mx, my], qp, end - initial);
                     }
