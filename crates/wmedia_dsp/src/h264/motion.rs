@@ -68,6 +68,16 @@ pub enum Sampling {
 }
 
 type DiamondCosts = fn(Plane8<'_>, Window<'_>, usize) -> [u16; 4];
+type BoundedDiamond = fn(Plane8<'_>, Window<'_>, usize, u32) -> Diamond;
+
+/// Result of a bounded four-way integer search.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Diamond {
+    /// Every SAD strictly exceeds the supplied limit.
+    Rejected,
+    /// Full SADs in left, right, up, down order.
+    Costs([u16; 4]),
+}
 type SparseSearch = fn([[u8; 4]; 4], Window<'_>) -> [i32; 2];
 type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 
@@ -75,6 +85,7 @@ type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 /// validated blocks, without indirect calls inside the pixel loop.
 pub struct DspFns {
     diamond_costs: Option<DiamondCosts>,
+    bounded_diamond: Option<BoundedDiamond>,
     sparse_search: Option<SparseSearch>,
     axial_costs: Option<AxialCosts>,
     luma: fn(Window<'_>) -> Block,
@@ -89,6 +100,7 @@ pub struct DspFns {
 
 static SCALAR: DspFns = DspFns {
     diamond_costs: None,
+    bounded_diamond: None,
     sparse_search: None,
     axial_costs: None,
     luma: luma_block,
@@ -148,6 +160,33 @@ impl DspFns {
         step: usize,
     ) -> Option<[u16; 4]> {
         let batch = self.diamond_costs?;
+        let window = Self::diamond_window(source, reference, [x, y], step)?;
+        Some(batch(source, window, step))
+    }
+
+    /// Like `diamond_costs`, with optional early rejection of the entire batch.
+    /// None still requests the caller's boundary or portable fallback.
+    #[inline]
+    pub fn bounded_diamond(
+        &self,
+        source: Plane8<'_>,
+        reference: Plane8<'_>,
+        center: [usize; 2],
+        step: usize,
+        limit: u32,
+    ) -> Option<Diamond> {
+        let batch = self.bounded_diamond?;
+        let window = Self::diamond_window(source, reference, center, step)?;
+        Some(batch(source, window, step, limit))
+    }
+
+    #[inline]
+    fn diamond_window<'a>(
+        source: Plane8<'_>,
+        reference: Plane8<'a>,
+        [x, y]: [usize; 2],
+        step: usize,
+    ) -> Option<Window<'a>> {
         if source.width != 16 || source.height != 16 || step == 0 || x < step || y < step {
             return None;
         }
@@ -155,7 +194,7 @@ impl DspFns {
         if reference.width - x - 16 < step || reference.height - y - 16 < step {
             return None;
         }
-        Some(batch(source, window, step))
+        Some(window)
     }
 
     /// Optional batch of staggered 16×16 SADs around an integer position
@@ -687,15 +726,18 @@ fn integer_diamond_matches_full_sad_at_both_margins() {
     let dsp = DspFns::detect();
     for pos in [[3, 4], [4, 3], [5, 4], [4, 5], [4, usize::MAX]] {
         assert!(dsp.diamond_costs(src, r, pos, 4).is_none());
+        assert!(dsp.bounded_diamond(src, r, pos, 4, 0).is_none());
     }
     for step in [0, 5, usize::MAX] {
         assert!(dsp.diamond_costs(src, r, [4, 4], step).is_none());
+        assert!(dsp.bounded_diamond(src, r, [4, 4], step, 0).is_none());
     }
     assert!(
         dsp.diamond_costs(Plane8::new(plane, 16, 15).unwrap(), r, [4, 4], 1)
             .is_none()
     );
     if dsp.diamond_costs.is_none() {
+        assert!(dsp.bounded_diamond(src, r, [4, 4], 4, 0).is_none());
         return;
     }
     for d in [1, 2, 4] {
@@ -709,6 +751,13 @@ fn integer_diamond_matches_full_sad_at_both_margins() {
                         .unwrap()
                 });
                 assert_eq!(scores.map(u32::from), expected);
+                let min = expected.into_iter().min().unwrap();
+                for limit in [0, min / 2, min.saturating_sub(1), min, min + 1, u32::MAX] {
+                    match dsp.bounded_diamond(src, r, [x, y], d, limit).unwrap() {
+                        Diamond::Rejected => assert!(min > limit),
+                        Diamond::Costs(batch) => assert_eq!(batch, scores),
+                    }
+                }
             }
         }
     }
@@ -731,6 +780,28 @@ fn integer_diamond_matches_full_sad_at_both_margins() {
     )
     .unwrap();
     assert_eq!(dsp.diamond_costs(white, black, [4, 4], 4), Some([65280; 4]));
+    assert_eq!(
+        dsp.bounded_diamond(white, black, [4, 4], 4, 32639),
+        Some(Diamond::Rejected)
+    );
+    assert_eq!(
+        dsp.bounded_diamond(white, black, [4, 4], 4, 65280),
+        Some(Diamond::Costs([65280; 4]))
+    );
+    assert_eq!(dsp.bounded_diamond(black, black, [4, 4], 4, 0), None);
+    let zero = Plane8::new(
+        Plane {
+            data: &[0; 256],
+            stride: 16,
+        },
+        16,
+        16,
+    )
+    .unwrap();
+    assert_eq!(
+        dsp.bounded_diamond(zero, black, [4, 4], 4, 0),
+        Some(Diamond::Costs([0; 4]))
+    );
 }
 
 #[test]

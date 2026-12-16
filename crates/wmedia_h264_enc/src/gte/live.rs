@@ -442,6 +442,17 @@ fn live_pairs() {
     let (windows, csv) = manifest(&frames, out);
     let path = out.join("manifest.csv");
     let collect = match std::env::var("WMEDIA_GTE_STAGE").unwrap().as_str() {
+        "bound" => {
+            std::fs::write(path, csv).unwrap();
+            let mut log = File::create(out.join("bound.csv")).unwrap();
+            writeln!(log, "step,full,rejected").unwrap();
+            for (i, counts) in super::CHECKED.iter().enumerate() {
+                let [full, rejected] = counts.each_ref().map(|n| n.load(super::Ordering::Relaxed));
+                assert!(full + rejected > 0);
+                writeln!(log, "{},{full},{rejected}", 1 << i).unwrap();
+            }
+            return;
+        }
         "seeds" => {
             std::fs::write(path, csv).unwrap();
             seeds::run(&frames, &windows, &mut file, tb, out);
