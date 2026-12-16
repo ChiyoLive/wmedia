@@ -5,6 +5,7 @@ import math
 import re
 from fractions import Fraction
 from pathlib import Path
+from urllib.parse import quote
 
 DEFAULT = Path(__file__).resolve().parents[1] / "datasets/wmedia-bench.csv"
 FIELDS = ("clip_id group_id content_id split category tags provider source_id format_id license source_quality "
@@ -24,7 +25,7 @@ SOURCES = {
     "youtube": r"[A-Za-z0-9_-]{11}",
     "aom": r"(?:a2_2k|b1_syn|b2_scc)/[A-Za-z0-9_-]+\.y4m",
     "xiph": r"(?:twitch/)?[A-Za-z0-9_-]+\.y4m",
-    "wikimedia": r"[A-Z0-9][A-Za-z0-9_-]*\.webm",
+    "wikimedia": r"[\w(【『][\w.,!&'();’–【】『』、！-]*\.webm",
 }
 
 
@@ -43,9 +44,9 @@ def source_url(row):
     if provider == "xiph":
         folder, sep, name = source.rpartition("/")
         return f"https://media.xiph.org/video/derf/{folder}{sep}y4m/{name}"
-    # Commons shards original files by MD5 of the canonical underscore title.
+    # Commons hashes the original UTF-8 title before URL escaping.
     key = hashlib.md5(source.encode(), usedforsecurity=False).hexdigest()
-    return f"https://upload.wikimedia.org/wikipedia/commons/{key[0]}/{key[:2]}/{source}"
+    return f"https://upload.wikimedia.org/wikipedia/commons/{key[0]}/{key[:2]}/{quote(source)}"
 
 
 def rate(value):

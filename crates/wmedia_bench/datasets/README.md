@@ -28,7 +28,7 @@ uv run --no-sync python "$C" verify --clip camera720
 | Split | Sources | Use |
 |---|---|---|
 | regression | Foreman, SuperTux and wiki editing at two sizes, plus two YouTube works at two sizes | Tune and preserve the [original six input gates](../results/mac_protocol.md). Report platform renditions separately |
-| dev | Future independent works | Explore algorithms and sweep parameters |
+| dev | [Shortlisted works pending review](../results/source_shortlist.md) | Explore algorithms and sweep parameters |
 | validation | DOTA2, Euro Truck Simulator 2, Life, Debugging, MountainBike, TreesAndGrass | Compare shortlisted policies |
 | test | Minecraft, Witcher 3, Sniper, Spreadsheet, Slides1, WalkingInStreet | Evaluate a fixed release candidate once per holdout version |
 

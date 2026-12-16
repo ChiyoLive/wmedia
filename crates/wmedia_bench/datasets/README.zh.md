@@ -28,7 +28,7 @@ uv run --no-sync python "$C" verify --clip camera720
 | 分组 | 内容 | 用途 |
 |---|---|---|
 | regression | Foreman、SuperTux、维基编辑各两档，另有两个 YouTube 作品各两档 | 允许调参，保留[原六个输入的验收规则](../results/mac_protocol.md)，平台转码单独报告 |
-| dev | 待加入的独立作品 | 试算法和扫参数 |
+| dev | [待审核的独立作品](../results/source_shortlist.md) | 试算法和扫参数 |
 | validation | DOTA2、Euro Truck Simulator 2、Life、Debugging、MountainBike、TreesAndGrass | 比较少量候选方案 |
 | test | Minecraft、Witcher 3、Sniper、Spreadsheet、Slides1、WalkingInStreet | 固定发布候选方案后，每版只评估一次 |
 

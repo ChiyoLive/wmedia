@@ -45,6 +45,17 @@ class CorpusTests(unittest.TestCase):
         self.assertEqual(source_url(self.row),
                          "https://media.xiph.org/video/aomctc/test_set/b1_syn/Life_1080p30_v2.y4m")
 
+    def test_commons_titles_use_one_utf8_path_segment(self):
+        row = dict(self.row, provider="wikimedia")
+        for title, suffix in [
+            ("大切なお知らせ.webm", "f/fc/%E5%A4%A7%E5%88%87%E3%81%AA%E3%81%8A%E7%9F%A5%E3%82%89%E3%81%9B.webm"),
+            ("Hi,_I'm_Ruby!_-_RWBY_VT.webm", "9/97/Hi%2C_I%27m_Ruby%21_-_RWBY_VT.webm"),
+        ]:
+            self.assertEqual(source_url(dict(row, source_id=title)),
+                             "https://upload.wikimedia.org/wikipedia/commons/" + suffix)
+        for title in ("../clip.webm", "A%2FB.webm", "A?query.webm", "A#frag.webm", "A B.webm"):
+            self.assertRaises(ValueError, source_url, dict(row, source_id=title))
+
     def test_content_group_and_source_cannot_leak(self):
         other = dict(self.row, clip_id="alt", group_id="other-take", split="test",
                      source_id="b1_syn/Life2.y4m")
