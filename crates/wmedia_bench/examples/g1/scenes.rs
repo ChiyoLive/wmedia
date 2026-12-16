@@ -103,7 +103,7 @@ fn sources(scene: Scene, x: i32, y: i32, t: i32, length: i32) -> Labels {
     [Some(primary), None]
 }
 
-fn render(scene: Scene, seed: u32, length: usize) -> Sample {
+pub(super) fn render(scene: Scene, seed: u32, length: usize) -> Sample {
     let mut sample = Sample {
         scene,
         seed,

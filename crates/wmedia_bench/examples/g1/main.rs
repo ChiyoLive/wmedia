@@ -1,6 +1,7 @@
 //! Offline source-only GTE experiments. No encoder or corpus access.
 mod analysis;
 mod bits;
+mod graph;
 mod layers;
 mod scenes;
 mod score;
@@ -18,7 +19,11 @@ fn main() -> io::Result<()> {
         Some("replicate") => layers::synthetic(false, 4),
         Some("mixture-sources") => layers::synthetic(true, 1),
         Some("replicate-sources") => layers::synthetic(true, 4),
-        Some(cmd @ ("tracks" | "separate")) => {
+        Some("graph") => graph::synthetic(1, false),
+        Some("graph-repeat") => graph::synthetic(4, false),
+        Some("graph-sources") => graph::synthetic(1, true),
+        Some("graph-repeat-sources") => graph::synthetic(4, true),
+        Some(cmd @ ("tracks" | "separate" | "graph-crop" | "graph-dump")) => {
             let mut bytes = Vec::new();
             io::stdin()
                 .take((16 * PIXELS + 1) as u64)
@@ -32,6 +37,9 @@ fn main() -> io::Result<()> {
                 .iter()
                 .map(|plane| plane.to_vec())
                 .collect();
+            if matches!(cmd, "graph-crop" | "graph-dump") {
+                return graph::development(&frames, cmd == "graph-dump");
+            }
             if cmd == "separate" {
                 layers::development(&frames);
                 return Ok(());
@@ -61,7 +69,7 @@ fn main() -> io::Result<()> {
         }
         _ => {
             return Err(io::Error::other(
-                "expected bits, synthetic, tracks, sources, mixtures, replicate, mixture-sources, replicate-sources or separate",
+                "expected bits, synthetic, tracks, sources, mixtures, replicate, mixture-sources, replicate-sources, separate, graph[-repeat][-sources], graph-crop or graph-dump",
             ));
         }
     }

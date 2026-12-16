@@ -1,5 +1,5 @@
 //! G1.1b separates the blind estimator from rendering and evaluation.
-mod fit;
+pub(super) mod fit;
 mod fixtures;
 
 use super::{PIXELS, SIZE};
