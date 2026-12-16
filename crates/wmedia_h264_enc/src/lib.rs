@@ -413,7 +413,7 @@ impl H264Encoder {
         } else {
             None
         };
-        let (temporal, path, stationary, peer, search, feedback_delta) = match analysis {
+        let (temporal, path, stationary, peer, mut search, feedback_delta) = match analysis {
             Analysis::Anchor {
                 temporal,
                 path,
@@ -432,18 +432,25 @@ impl H264Encoder {
             .start(&frame, idr)
             .saturating_add(feedback_delta)
             .min(51);
-        // Only a single disposable picture between adjacent anchors gets
-        // the discount. Keep feedback at the nominal QP on a first try.
+        // A future P anchor is submitted ahead of its dependent B picture.
+        // Use each picture's own nominal QP, before offsets or VBV retries.
         let mut b_prediction = self.tuning.b_prediction;
-        b_prediction.live_midpoint &= self.rdo == Some(EncodingMode::Live)
-            && self.rate.is_abr()
-            && branch == Branch::Flat
-            && references == References::Bidirectional([1, 1]);
+        b_prediction.live_midpoint &=
+            self.rdo == Some(EncodingMode::Live) && self.rate.is_abr() && branch == Branch::Flat;
+        let midpoint = references == References::Bidirectional([1, 1]);
+        let anchor =
+            matches!(kind, Slice::Predicted(_)) && display.checked_sub(self.position) == Some(1);
+        let discount = if b_prediction.live_midpoint && (anchor || midpoint) {
+            search.prepare_live_pair(nominal)
+        } else {
+            0
+        };
+        b_prediction.live_midpoint &= midpoint;
         let start = if self.rate.fixed_qp() {
             nominal
         } else {
             nominal
-                .saturating_add_signed(b_prediction.midpoint_offset(nominal, offset))
+                .saturating_add_signed(b_prediction.midpoint_offset(nominal, offset, discount))
                 .min(51)
         };
         let mut qp = start;

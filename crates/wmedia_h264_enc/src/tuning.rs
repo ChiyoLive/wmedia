@@ -372,6 +372,8 @@ pub struct MotionTuning {
     /// Use quadrant RMS error for B motion and its future P anchor.
     /// At macroblock QP 20 and above, the anchor also considers unrounded
     /// neighbouring vectors. Requires High mode decision and subpixel search.
+    /// With Live midpoint allocation, single-B pairs revert to SATD on
+    /// the anchor and SAD on the B picture below nominal QP 26.
     /// Off by default.
     pub paired_rms: bool,
     /// Combine independent horizontal and vertical subpixel minima and
@@ -449,6 +451,18 @@ pub struct MotionTuning {
 }
 
 impl MotionTuning {
+    // At fine quantization the residual can cheaply correct motion errors.
+    // Use the ordinary search and spend up to two more QP steps on the
+    // disposable midpoint. The caller only applies the discount to B.
+    pub(crate) fn prepare_live_pair(&mut self, nominal: u8) -> i8 {
+        if self.paired_rms && nominal < 26 {
+            self.paired_rms = false;
+            (26 - nominal).min(2) as i8
+        } else {
+            0
+        }
+    }
+
     // A six-QP increase roughly doubles the transform quantization step.
     // Spend more time finding a predictor as residuals get harder to code.
     pub(crate) fn for_slice(mut self, qp: u8, paired_anchor: bool) -> Self {
@@ -609,7 +623,8 @@ impl Default for MotionTuning {
 pub struct BPrediction {
     /// In Live ABR with RDO, spend more bits on a disposable B picture
     /// exactly one frame from each P or I anchor. Below nominal QP 34,
-    /// reduce a positive B offset by up to four. At slice QP 39 or less,
+    /// reduce a positive B offset by up to four, plus up to two more
+    /// below nominal QP 26 with paired RMS. At slice QP 39 or less,
     /// cap single-list and bidirectional costs at 8 and 10 respectively.
     pub live_midpoint: bool,
     /// Use temporal direct prediction from this slice QP for disposable
@@ -661,11 +676,11 @@ impl Default for BPrediction {
 }
 
 impl BPrediction {
-    pub(crate) fn midpoint_offset(self, nominal: u8, offset: i8) -> i8 {
+    pub(crate) fn midpoint_offset(self, nominal: u8, offset: i8, discount: i8) -> i8 {
         if self.live_midpoint && offset > 0 {
             // Change the discount one step at a time as ABR moves between
             // rates. Preserve a smaller configured offset as the upper bound.
-            (offset - 34u8.saturating_sub(nominal).min(4) as i8).max(0)
+            (offset - discount - 34u8.saturating_sub(nominal).min(4) as i8).max(0)
         } else {
             offset
         }
@@ -681,20 +696,50 @@ impl BPrediction {
 }
 
 #[test]
+fn fine_live_pairs_trade_rms_search_for_midpoint_detail() {
+    let policy = BPrediction {
+        live_midpoint: true,
+        ..Default::default()
+    };
+    for (qp, expected) in [
+        (0, 3),
+        (24, 3),
+        (25, 4),
+        (26, 5),
+        (30, 5),
+        (33, 8),
+        (34, 9),
+        (51, 9),
+    ] {
+        let mut motion = MotionTuning {
+            paired_rms: true,
+            ..Default::default()
+        };
+        let discount = motion.prepare_live_pair(qp);
+        assert_eq!(motion.paired_rms, qp >= 26);
+        assert_eq!(policy.midpoint_offset(qp, 9, discount), expected);
+        assert_eq!(policy.midpoint_offset(qp, -1, discount), -1);
+        assert_eq!(policy.midpoint_offset(qp, 1, discount), i8::from(qp >= 34));
+        assert_eq!(BPrediction::default().midpoint_offset(qp, 9, discount), 9);
+        assert_eq!(MotionTuning::default().prepare_live_pair(qp), 0);
+    }
+}
+
+#[test]
 fn live_midpoint_tracks_nominal_qp_and_reprices_each_attempt() {
     let base = BPrediction::default();
-    assert_eq!(base.midpoint_offset(20, 9), 9);
+    assert_eq!(base.midpoint_offset(20, 9, 0), 9);
     assert_eq!(base.for_slice(20), base);
     let policy = BPrediction {
         live_midpoint: true,
         ..base
     };
     assert_eq!(
-        [0, 30, 31, 32, 33, 34, 51].map(|q| policy.midpoint_offset(q, 9)),
+        [0, 30, 31, 32, 33, 34, 51].map(|q| policy.midpoint_offset(q, 9, 0)),
         [5, 5, 6, 7, 8, 9, 9]
     );
-    assert_eq!(policy.midpoint_offset(20, 2), 0);
-    assert_eq!(policy.midpoint_offset(20, -2), -2);
+    assert_eq!(policy.midpoint_offset(20, 2, 0), 0);
+    assert_eq!(policy.midpoint_offset(20, -2, 0), -2);
     let fine = policy.for_slice(39);
     assert_eq!((fine.single, fine.bidirectional), (8, 10));
     assert_eq!(policy.for_slice(40), policy);
