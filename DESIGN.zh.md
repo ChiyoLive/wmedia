@@ -139,7 +139,7 @@ flowchart TD
 
 [运动预测和码率分配实验](crates/wmedia_bench/results/motion/README.md)中，ZeroLatency 有一组配置通过了六条固定素材的三项质量检查，也通过了两条屏幕素材的全部吞吐检查。相机和游戏的吞吐仍未达标。实验设置需显式启用。
 
-[H.264 时空分析研究计划](crates/wmedia_h264_enc/RESEARCH.zh.md)记录 R1–R7 的假设、对照和取舍依据。先测量参考块对后续帧的价值，再评估跨帧分配、运动搜索和联合决策。沿用本节的验收标准。
+H.264 开发分两条线。`codex/h264-macos` 负责产品实现与验收，下一步是 R7 并行与 SIMD。`research/gte-h264` 从原始视频研究时空信息共享和张量几何，允许重构编码器。只将独立复测有效的改动移植到工程分支。详见[分支计划与成果移植流程](crates/wmedia_h264_enc/RESEARCH.zh.md#分支计划)。本节的产品验收标准保持不变。
 
 [固定素材的缓冲编码对照](crates/wmedia_bench/results/buffered/README.md)中，Live 通过了 24 个速度点中的 18 个，六条画质曲线中有三条通过。仅两条屏幕素材同时通过全部速度和画质检查。Recording 通过了 21 个速度点，六条曲线的 SSIM 码率差都超出上限。
 

@@ -4,7 +4,30 @@ English | [简体中文](RESEARCH.zh.md) · [Design targets](../../DESIGN.md#41-
 
 **Research question.** If we spend extra bits on a reference block, how many dependent pictures can reach the same quality at a lower total cost? Can we estimate this marginal value within a bounded window and use it to choose references, partitions, motion candidates and quantization?
 
-**Progress.** R1–R6.1 are complete. The default Live configuration remains unchanged. R6 found a benefit from B direction RDO on fixed windows, with limited opportunities on the natural schedule. R6.1 retained the original scheduler and added opt-in VBV recovery. R7 will evaluate parallelism and kernel costs with decisions fixed. R1–R7 remain within the existing P2 milestones. Keep raw data in the [benchmark results directory](../wmedia_bench/results/).
+**Progress.** R1–R6.1 are complete. The default Live configuration remains unchanged. R6 found a benefit from B direction RDO on fixed windows, with limited opportunities on the natural schedule. R6.1 retained the original scheduler and added opt-in VBV recovery. The [experiment archive](../wmedia_bench/results/gte/README.md) records the evidence behind these decisions.
+
+## Branch plan
+
+The former `codex/gte-h264-macos` branch was fast-forwarded into `codex/h264-macos` and deleted. Both lines of work start from the same code and R6.1 evidence at `d1396ff`. This split applies to internal H.264 development. Changes to `main` still follow the [contribution guide](../../CONTRIBUTING.md).
+
+| Branch | Purpose | Next step |
+|---|---|---|
+| `codex/h264-macos` | Deliver a maintainable Rust software encoder. Prioritize Live and evaluate each mode against its own quality, throughput and resource targets | Continue the P2 milestones with R7. Hold coding decisions fixed and measure the end-to-end benefit of frame scheduling, analysis reuse and SIMD |
+| `research/gte-h264` | Explore the Geometric Tensor Encoder. Analysis, search and decisions may be redesigned freely within the constraints of a standard H.264 stream and verifiable reconstruction | Begin G1 by studying shared information in source video, its spatiotemporal geometry and its ability to predict actual rate-distortion cost |
+
+G1 proposes sharing relationships from source pictures before asking how efficiently H.264 can express them. Keep the existing encoder as a control and derive those relationships independently of its chosen macroblocks and references. Expensive offline searches can estimate the opportunity within a finite candidate set. Compare geometric features against simple predictors, report analysis costs and distinguish hypotheses inspired by the papers from refinements of established coding methods.
+
+### Bringing research into engineering
+
+1. Record the hypothesis, control revision, input hashes, commands, costs and failures on the research branch. Identify the implementation to replace and the intended benefit. Screen on development data and keep validation and test separate under the [corpus rules](../wmedia_bench/datasets/README.md).
+2. Start from the current engineering branch. Port only the candidate, necessary dependencies, regression tests and evidence. Use `git cherry-pick -x` for self-contained commits. For prototypes coupled to research code, reimplement the idea against engineering interfaces and cite the source revision. Avoid merging the entire research branch.
+3. Compare against the current engineering implementation with matched inputs and budgets. Verify reconstruction with an independent decoder and check timing, VBV, forced IDR and drain. Require identical bitstreams for optimizations that preserve decisions. For changed decisions, compare full quality curves at measured rates. Measure throughput, CPU, peak memory and tail latency separately. Retain changes with reproducible net gains. Product acceptance still follows the [existing protocol](../wmedia_bench/results/tracks_protocol.md).
+
+### Keeping the engineering branch clean
+
+Remove unsuccessful runtime paths and their dedicated switches. Keep negative results, reproduction steps, correctness tests and reusable replay tools. Keep code specific to a single experiment on the research branch or in an archived patch. Before removing it, verify that the recorded revision or patch can reproduce the experiment.
+
+R5 [NEON pruning](../wmedia_bench/results/gte/pruning/trial.patch), R6 [direction trials](../wmedia_bench/results/gte/joint/trial.patch) and R6.1 [dynamic scheduling](../wmedia_bench/results/gte/topology/trial.patch) are already archived. The [GTE replay entry point](src/lib.rs) is gated by `#[cfg(test)]`. The optional `VbvSkip::after_overflow` has a separate recovery test and defaults to off.
 
 ## GTE architecture hypothesis
 
@@ -172,4 +195,6 @@ Archive commands, commit, machine and build settings, input hashes, parameter ch
 | GTE-4 / R4 | Complete, local rank-one fit failed | [Fixed-budget scores](../wmedia_bench/results/gte/seeds/scores.csv) and [temporal switch measurements](../wmedia_bench/results/gte/seeds/live_scores.csv). Keep T optional |
 | GTE-5 / R5 | Complete, exact but no net win | [Paired measurements](../wmedia_bench/results/gte/pruning/scores.csv) and [decision](../wmedia_bench/results/gte/pruning/decision.csv). Retain the original diamond search |
 | GTE-6 / R6 | Complete, no qualifying Live arm | [P+B costs](../wmedia_bench/results/gte/joint/group_scores.csv) and [Live curves](../wmedia_bench/results/gte/joint/curves.csv). Keep the direction trial for comparison |
-| R7 | Pending | Evaluate scheduling, shared analysis and SIMD against the same serial decisions |
+| GTE-6.1 / R6.1 | Complete, original scheduler retained | [Topology and VBV recovery](../wmedia_bench/results/gte/topology/README.md) were evaluated separately. Recovery remains opt-in |
+| R7 | Engineering, pending | Evaluate scheduling, shared analysis and SIMD against the same serial decisions |
+| G1 | Research, pending | Define sharing from source pictures and test whether geometric cost predicts coding gains |

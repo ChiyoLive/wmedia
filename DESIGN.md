@@ -139,7 +139,7 @@ On Apple M1 the frozen development baseline at `7216b5f` meets both speed checks
 
 The [motion and allocation trials](crates/wmedia_bench/results/motion/README.md) include a ZeroLatency configuration that meets all three quality limits on the six fixed inputs and the throughput limits on both screen inputs. Camera and game throughput remain below target. These experimental settings remain opt-in.
 
-The [H.264 spatiotemporal research plan](crates/wmedia_h264_enc/RESEARCH.md) records hypotheses, controls and decision criteria for R1–R7. Measure the value of reference blocks to later pictures before evaluating temporal allocation, motion search and joint decisions. The acceptance criteria in this section still apply.
+H.264 development follows two branches. `codex/h264-macos` owns product implementation and acceptance, with R7 parallelism and SIMD next. `research/gte-h264` can redesign the encoder to study shared information and tensor geometry directly from source video. Port individual improvements after independent measurements confirm their benefit. See the [branch plan and transfer process](crates/wmedia_h264_enc/RESEARCH.md#branch-plan). The product acceptance criteria in this section remain unchanged.
 
 On the [fixed buffered comparison](crates/wmedia_bench/results/buffered/README.md), Live passed 18 of 24 speed points and three of six quality curves. Only the two screen clips met both requirements across the ladder. Recording passed 21 speed points. All six Recording curves exceeded the SSIM limit.
 
