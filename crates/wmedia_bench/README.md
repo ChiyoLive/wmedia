@@ -34,6 +34,8 @@ For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records
 | `WMEDIA_BENCH_INTER_PRICES` | Baseline/Main early skip QP discount, vector bit price cap and 4×4 residual price in sixteenths. Defaults to `0,12,16` |
 | `WMEDIA_BENCH_ABR` | Soft feedback QP ceiling, release credit percentage, percentage points per QP step and recovery frames. Try `43,60,6,60` with ABR |
 | `WMEDIA_BENCH_COARSE` | ZeroLatency coarse-QP vector price cap and quadratic skip growth. Try `24,6` |
+| `WMEDIA_BENCH_PROJECTED` | Set to `1` to verify the combined axial subpixel minima, best axis and predictor with full SAD |
+| `WMEDIA_BENCH_PARTITION_PROBE` | Local 8×8 motion search thresholds, e.g. `16,6,2`. Probe above 16 estimated bits or above 6 bits and twice the cheapest quadrant SATD. Unset probes all detailed quadrants |
 | `WMEDIA_BENCH_QUIET` | ZeroLatency quiet-band search. Require this many exact matches out of 256 luma probes in addition to the motion check. Try `96`, range 1–256, off when unset |
 | `WMEDIA_BENCH_STRUCTURAL_RDO` | Contrast normalization of reconstructed luma AC error, 0 (default) to 16 (full weight). Requires RDO |
 | `WMEDIA_BENCH_TEMPORAL_SEED` | Set to `1` to trace P search seeds through the queued motion fields. Requires temporal AQ |

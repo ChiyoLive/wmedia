@@ -7,6 +7,7 @@ These are quality diagnostics using the [comparison protocol](../tracks_protocol
 ```sh
 cargo build --release --locked -p wmedia_bench --features rayon --bins --example track_bd
 for f in crates/wmedia_bench/results/motion/*.csv; do
+    case "$f" in *_timing.csv|*_summary.csv) continue ;; esac
     echo "$f"
     target/release/examples/track_bd "$f"
 done
@@ -138,3 +139,20 @@ The [one-factor sweep](skip_only.csv) uses the same controls as [the combined po
 | zero-ad | +87.039 | +76.811 | +35.347 | +60.50 |
 
 At 2 Mbps on EXVS the isolated policy spends 2.820 Mbps and reaches 23.70 dB. The combined policy spends 2.797 Mbps and reaches 28.31 dB. Both use the same one-second buffer. Relaxing the skip test alone can recover VBV compliance on these inputs, with poor measured quality.
+
+## Projected fractional motion and selective 8×8 probes
+
+Use the quiet-band 64 configuration above with `WMEDIA_BENCH_PROJECTED=1` and `WMEDIA_BENCH_PARTITION_PROBE=16,6,2`. Combine the best horizontal and vertical offsets from the staggered SAD grid and verify the diagonal, best axis and predictor on all pixels. Search a quadrant independently if its SATD exceeds 16 times the bit price or exceeds both six times the bit price and twice the least quadrant SATD.
+
+All [24 quality points](projected.csv) were independently decoded. The integrated switches reproduced the prototype quality hashes in all three [timing pairs](projected_timing.csv) per point. The [report](projected_summary.csv) uses median process throughput.
+
+| Input | PSNR % | SSIM % | VMAF % | Throughput checks passed | Relative speed range % |
+|---|---:|---:|---:|---:|---:|
+| camera720 | +3.801 | +2.205 | +2.409 | 0/4 | 46.308–59.501 |
+| camera1080 | +6.666 | +9.198 | +1.737 | 0/4 | 50.615–62.602 |
+| game720 | −34.909 | −38.981 | −31.451 | 0/4 | 46.121–50.424 |
+| game1080 | −8.199 | −12.160 | −6.230 | 0/4 | 45.651–65.824 |
+| screen720 | −31.038 | −31.056 | −28.140 | 4/4 | 96.580–131.448 |
+| screen1080 | −35.110 | −34.575 | −33.635 | 4/4 | 116.043–221.230 |
+
+The minimum process median was 74.764 fps. The 95% relative target still fails on all 16 game and camera points. Mean CPU seconds per second of video across the four camera1080 points decreased from 2.078 to 2.007. Game1080 rose from 1.336 to 1.365. These runs used separate sessions, so small differences in wall time deserve a direct paired comparison before changing defaults.

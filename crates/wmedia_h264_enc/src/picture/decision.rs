@@ -131,6 +131,7 @@ impl Picture {
                 && (0..=(reference.rows as i32 - 16) * 4)
                     .contains(&((y + reference.origin) as i32 * 4 + v.1))
         };
+        let costs = candidates[0].1;
         let mut add = |v| {
             if valid(v) && !candidates[..count].iter().any(|(m, _)| *m == v) {
                 candidates[count] = (v, score(v, &mut scratch));
@@ -167,8 +168,15 @@ impl Picture {
                 }
                 add(self.hints[x / super::motion::STRIP]);
             }
-            for i in 0..4 {
-                add(reference.local_vector(src, [x, y], i, p.mv[0]));
+            let least = *costs.iter().min().unwrap();
+            for (i, &error) in costs.iter().enumerate() {
+                if self
+                    .search_policy
+                    .partition_probe
+                    .is_none_or(|p| p.search(error, least, price))
+                {
+                    add(reference.local_vector(src, [x, y], i, p.mv[0]));
+                }
             }
         }
         // Scale vector signalling alone. Keep partition/intra screening

@@ -782,6 +782,23 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.abr = Some(p);
     }
+    tuning.motion.projected_refinement = match env::var_os("WMEDIA_BENCH_PROJECTED") {
+        None => false,
+        Some(v) if v == "1" => true,
+        _ => return Err("expected WMEDIA_BENCH_PROJECTED=1".into()),
+    };
+    if let Some(v) = env::var_os("WMEDIA_BENCH_PARTITION_PROBE") {
+        let mut fields = v.to_str().ok_or("invalid partition probe")?.split(',');
+        let mut next = || fields.next().ok_or("expected threshold,floor,contrast");
+        tuning.motion.partition_probe = Some(wmedia_h264_enc::tuning::PartitionProbe {
+            threshold: next()?.parse()?,
+            floor: next()?.parse()?,
+            contrast: next()?.parse()?,
+        });
+        if fields.next().is_some() {
+            return Err("expected threshold,floor,contrast".into());
+        }
+    }
     if let Ok(v) = env::var("WMEDIA_BENCH_QUIET") {
         if track != EncodingMode::ZeroLatency {
             return Err("quiet search requires ZeroLatency".into());

@@ -675,7 +675,7 @@ impl Picture {
                 best,
                 predictor,
                 lowest,
-                (price, self.search_policy.zero_penalty),
+                (price, &self.search_policy),
             );
         }
         Prediction {
@@ -701,7 +701,7 @@ impl Picture {
         integer: Mv,
         predictor: Mv,
         limit: u32,
-        (price, zero_penalty): (u32, i8),
+        (price, policy): (u32, &crate::tuning::MotionTuning),
     ) -> Mv {
         let coded = self.y.coded();
         let axial = self.y.dsp.axial_costs(
@@ -729,7 +729,7 @@ impl Picture {
             } else {
                 Sampling::Full
             };
-            let bias = vector_cost(mv, predictor, price, zero_penalty, sparse);
+            let bias = vector_cost(mv, predictor, price, policy.zero_penalty, sparse);
             if bias >= stop {
                 return stop;
             }
@@ -757,6 +757,9 @@ impl Picture {
                 )
                 .expect("bounded fractional candidate")
         };
+        if policy.projected_refinement {
+            return projected_motion(integer, predictor, limit, cost);
+        }
         let mut best = integer;
         let mut score = cost(best, true, u32::MAX);
         // The predictor is already tested in the half-pel pass. Neither it
@@ -793,6 +796,85 @@ impl Picture {
         }
     }
 }
+
+// Keep the shortlist on the axes already scored by the DSP batch. A
+// diagonal can have two moderate components even when a greedy half-pel
+// step would select the other axis. Verify it on the full grid before use.
+fn projected_motion(
+    integer: Mv,
+    predictor: Mv,
+    limit: u32,
+    mut cost: impl FnMut(Mv, bool, u32) -> u32,
+) -> Mv {
+    let centre = cost(integer, true, u32::MAX);
+    let mut score = centre;
+    let mut best = integer;
+    let mut projected = integer;
+    for horizontal in [true, false] {
+        let mut axis = centre;
+        for d in [-2, 2, -1, 1, -3, 3] {
+            let mv = if horizontal {
+                Mv(integer.0 + d, integer.1)
+            } else {
+                Mv(integer.0, integer.1 + d)
+            };
+            let value = cost(mv, true, axis);
+            if value < axis {
+                axis = value;
+                if horizontal {
+                    projected.0 = mv.0;
+                } else {
+                    projected.1 = mv.1;
+                }
+                if value < score {
+                    best = mv;
+                    score = value;
+                }
+            }
+        }
+    }
+    let mut winner = integer;
+    let mut bound = limit;
+    let choices = [best, projected, predictor];
+    for (i, &mv) in choices.iter().enumerate() {
+        if mv == integer || choices[..i].contains(&mv) {
+            continue;
+        }
+        let c = cost(mv, false, bound);
+        if c < bound {
+            winner = mv;
+            bound = c;
+        }
+    }
+    winner
+}
+
+#[test]
+fn projected_motion_checks_diagonal_and_predictor_once_and_keeps_ties() {
+    let origin = Mv(4, 8);
+    let diagonal = Mv(5, 6);
+    let mut verified = Vec::new();
+    let winner = projected_motion(origin, diagonal, 50, |mv, sparse, _| {
+        if sparse {
+            return match mv {
+                Mv(5, 8) => 10,
+                Mv(4, 6) => 11,
+                _ => 20,
+            };
+        }
+        verified.push(mv);
+        if mv == diagonal { 49 } else { 50 }
+    });
+    assert_eq!(verified, [Mv(5, 8), diagonal]);
+    assert_eq!(winner, diagonal);
+    for cost in [50, u32::MAX] {
+        assert_eq!(
+            projected_motion(origin, diagonal, 50, |_, _, _| cost),
+            origin
+        );
+    }
+}
+
 impl Component {
     // Motion compensation addresses the complete coded reference, including
     // reconstructed crop padding. Visible input and output views stay separate.

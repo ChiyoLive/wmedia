@@ -232,6 +232,38 @@ impl Default for QuietSearch {
     }
 }
 
+/// Select quadrants for independent motion searches using the 16×16
+/// winner's four SATD costs. Shared candidates remain available everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionProbe {
+    /// Always search above this many estimated bits.
+    pub threshold: u16,
+    /// Consider uneven residuals above this floor (at most the threshold).
+    pub floor: u16,
+    /// Require more than this multiple of the best quadrant's SATD, at least 1.
+    pub contrast: u8,
+}
+
+impl PartitionProbe {
+    pub(crate) fn search(self, error: u32, least: u32, price: u32) -> bool {
+        error > price * u32::from(self.threshold)
+            || (error > price * u32::from(self.floor) && error > least * u32::from(self.contrast))
+    }
+}
+
+#[test]
+fn local_search_preserves_motion_boundaries() {
+    let policy = PartitionProbe {
+        threshold: 16,
+        floor: 6,
+        contrast: 2,
+    };
+    assert!(!policy.search(60, 0, 10));
+    assert!(!policy.search(160, 80, 10));
+    assert!(policy.search(160, 79, 10));
+    assert!(policy.search(161, 161, 10));
+}
+
 /// Integer and fractional motion search for P and the B search fallback. Costs are expressed in estimated bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -240,6 +272,11 @@ pub struct MotionTuning {
     pub scroll: Option<ScrollSearch>,
     /// Reduce work in near-static, low-noise regions. Off by default.
     pub quiet: Option<QuietSearch>,
+    /// Combine independent horizontal and vertical subpixel minima and
+    /// verify the resulting vector, best axis and predictor with full SAD.
+    pub projected_refinement: bool,
+    /// Select local 8×8 searches by residual cost and contrast. None probes all.
+    pub partition_probe: Option<PartitionProbe>,
     /// Reuse the temporal AQ motion fields to seed difficult High P blocks.
     /// Follows the source trajectory through queued B pictures.
     pub temporal_seed: bool,
@@ -295,6 +332,8 @@ impl Default for MotionTuning {
         Self {
             scroll: None,
             quiet: None,
+            projected_refinement: false,
+            partition_probe: None,
             temporal_seed: false,
             cavlc_intra16: None,
             simple_skip_discount: 0,
@@ -544,6 +583,10 @@ impl H264Encoder {
                     || s.early_exit_divisor == 0
                     || s.skip_discount > 51
             })
+            || tuning
+                .motion
+                .partition_probe
+                .is_some_and(|p| p.floor > p.threshold || p.contrast == 0)
             || tuning.motion.early_exit_divisor == 0
             || tuning
                 .vbv_skip
