@@ -10,10 +10,13 @@ The [coefficient review](results/coeff_review.md) reports 8×8 quantization and 
 
 The [scroll search review](results/scroll_review.md) covers long vertical motion and static bands. The [P-picture intra probe review](results/intra_probe_review.md) includes the combined Live configuration, activation trade-offs and paired timings. Keep the same environment for quality and timing runs. The report rejects any timed wmedia stream with a different hash.
 
+The [Live cadence and startup review](results/cadence_review.md) measures the cost of near-repeats and the effect of reserving credit for motion in the first GOP.
+
 For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records the accepted slice QP after any VBV retries, before macroblock AQ deltas. Use `pts` to join packets to display-order source statistics.
 
 | Variable | Value |
 |---|---|
+| `WMEDIA_BENCH_REPEAT_FEEDBACK` | `min_change,repeat_qp,recovery_frames` for Live ABR with RDO. Try `6,6,60`. Unset disables it |
 | `WMEDIA_BENCH_LIVE_STARTUP` | `min_change,max_qp_delta[,detail_percent]` for initial Live ABR allocation with RDO. Try `12,16,200`. Unset disables it |
 | `WMEDIA_BENCH_INTRA_PROBE` | `bits[,change_percent[,cadence_min_change]]` for the P-picture intra probe. Requires RDO. Use `12` for adaptive activation or `12,0` for unconditional probing. Live can use `12,250,6` to also detect recurring motion followed by near-repeats. Unset disables it |
 | `WMEDIA_BENCH_SCROLL` | High profile screen captures. Long vertical search distance in pixels, 49–256. Unset disables the search |
