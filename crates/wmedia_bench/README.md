@@ -1,5 +1,7 @@
 # wmedia_bench
 
+See the [Apple M1 track summary](results/r23/README.md) for the fixed-set gaps by metric, the R23 CABAC comparison and the two CDEF Dance repeats.
+
 The [development baseline](results/development/README.md) measures Live and Recording at the locked rates and lengths. The [motion experiments](results/motion/README.md) include verified ZeroLatency quality and paired timing sweeps.
 
 Use `python3 tools/compare_builds.py CONTROL CANDIDATE` to compare two release binaries that should produce identical streams. Build each with the `rayon` feature. The driver checks the six locked regression inputs, applies one fixed configuration per mode and rejects any candidate or control hash that differs from the decoded quality archive. By default it runs three alternating pairs at each screening point. Add `--all-points` for all four rates or `--mode live` for one track. See the [R7 results](results/r7/README.md) and use [the external comparisons](results/tracks_protocol.md) for acceptance.
