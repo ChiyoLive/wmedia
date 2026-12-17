@@ -29,6 +29,8 @@ The 45 locked clips cover 40 distinct content IDs. A full sync takes about 19.3 
 
 ## Selection and isolation
 
+The [frozen comparison](../results/freeze1/validation/README.md) used the eight validation inputs once for ZeroLatency and Live. Use archived measurements for review. Keep the six final test inputs sealed until Recording iteration is complete. For new experiments, restrict media operations to `--split dev` or `--split regression`.
+
 | Split | Sources | Use |
 |---|---|---|
 | regression | Foreman, SuperTux and wiki editing at two sizes, plus two YouTube works at two sizes | Tune and preserve the [original six input gates](../results/mac_protocol.md). Report platform renditions separately |

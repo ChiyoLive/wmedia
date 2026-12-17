@@ -1,6 +1,8 @@
 # wmedia_bench
 
-Use [mac-v1](results/freeze1/README.md) to reproduce the frozen ZeroLatency R15, Live R25 and Recording R20 candidates with `tracks.py --preset mac-v1`. Unset other benchmark overrides first.
+The [frozen Apple M1 evaluation](results/freeze1/README.md) ([中文报告](results/freeze1/README.zh.md)) covers all 10 regression and 21 development clips. On the [eight validation inputs](results/freeze1/validation/README.md) ZeroLatency passed 2/8. Both Live candidates passed 1/8. Recording remains a replay control. Keep the six final test inputs sealed until Recording iteration is complete.
+
+Use `tracks.py --preset mac-v1` to reproduce ZeroLatency R15, Live R25 and Recording R20. The [mac-lean comparison](results/freeze1/lean/README.md) supplies a second Live preset. Its ZeroLatency variant missed a fixed speed gate and was excluded from validation. Unset other benchmark overrides first.
 
 The [R25 Live comparison](results/r25/README.md) passed all six fixed clips on Apple M1, including the camera720 repeat at 8 Mbps. Only one of four selected development clips passed all checks.
 
@@ -13,7 +15,7 @@ The [development baseline](results/development/README.md) measures Live and Reco
 Use `python3 tools/compare_builds.py CONTROL CANDIDATE` to compare two release binaries that should produce identical streams. Build each with the `rayon` feature. The driver checks the six locked regression inputs, applies one fixed configuration per mode and rejects any candidate or control hash that differs from the decoded quality archive. By default it runs three alternating pairs at each screening point. Add `--all-points` for all four rates or `--mode live` for one track. See the [R7 results](results/r7/README.md) and use [the external comparisons](results/tracks_protocol.md) for acceptance.
 
 [Select, prepare and verify benchmark inputs](datasets/README.md) · [中文](datasets/README.zh.md).
-Edit [wmedia-bench.csv](datasets/wmedia-bench.csv) and generate [wmedia-bench.lock.csv](datasets/wmedia-bench.lock.csv) with `tools/corpus.py process`. The validation and test splits remain unscored.
+Edit [wmedia-bench.csv](datasets/wmedia-bench.csv) and generate [wmedia-bench.lock.csv](datasets/wmedia-bench.lock.csv) with `tools/corpus.py process`. Limit media operations to the intended clips or splits. For development use `--split dev` or `--split regression`. Audit validation using the archived tables.
 
 See the [P2.6 protocol](results/tracks_protocol.md) for ZeroLatency, Live and Recording comparisons. The [adaptive B-picture review](results/b_review.md) includes commands for the optional `aq-b` configuration. The [P-picture search review](results/anchor_review.md) compares the new High motion candidates with both earlier paths.
 

@@ -29,6 +29,8 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 
 ## 选片与隔离
 
+[冻结评测](../results/freeze1/README.zh.md)已使用 8 条验证素材对比 ZeroLatency 和 Live。复核时请使用存档数据，后续实验的媒体操作限定在 `--split dev` 或 `--split regression`。6 条最终测试素材继续封存，等 Recording 迭代完成后再开启。
+
 | 分组 | 内容 | 用途 |
 |---|---|---|
 | regression | Foreman、SuperTux、维基编辑各两档，另有两个 YouTube 作品各两档 | 允许调参，保留[原六个输入的验收规则](../results/mac_protocol.md)，平台转码单独报告 |

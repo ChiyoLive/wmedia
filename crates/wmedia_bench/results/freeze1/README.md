@@ -1,5 +1,7 @@
 # mac-v1 H.264 evaluation on Apple M1
 
+[中文报告](README.zh.md) · [Validation results](validation/README.md) · [Original scorecard](validation/scorecard.csv) · [Lean Live scorecard](validation-lean/scorecard.csv)
+
 On the [eight validation inputs](validation/README.md), ZeroLatency mac-v1 passed all checks on 2/8. Live mac-v1 and mac-lean each passed 1/8. The [comparison plan](validation-plan.md) was frozen at `e40db50` before accessing validation. This split has now been scored. Leave the six final test inputs sealed until Recording is ready.
 
 The [frozen baseline](baseline/README.md) passed 6/6 fixed regressions in both modes. On the four additional platform clips ZeroLatency passed one and Live two. Each passed 11/21 development clips, with seven in common. See the [per-clip scorecard](baseline/scorecard.csv) for quality, speed, latency and incomplete inputs.
