@@ -367,30 +367,48 @@ impl Component {
             return Mv::default();
         }
         // Stagger points to avoid sampling the same part of each glyph or row.
+        const QUIET: u8 = 6;
         let mut samples = [(0usize, 0u8); 256];
-        for (i, slot) in samples.iter_mut().enumerate() {
+        let (mut front, mut back) = (0, samples.len());
+        let mut zero = 0;
+        for i in 0..samples.len() {
             let x =
                 left + margin + ((i % 16) * 16 + (i / 16 * 7) % 16) * (width - 2 * margin) / 256;
             let y = margin + ((i / 16) * 16 + (i * 11) % 16) * (self.height - 2 * margin) / 256;
-            *slot = (y * self.stride + x, plane.data[y * plane.stride + x]);
+            let pos = y * self.stride + x;
+            let sample = plane.data[y * plane.stride + x];
+            let error = sample.abs_diff(self.pixels[pos]);
+            zero += u32::from(error);
+            // Put changed points first so a poor shift can be rejected
+            // early even when most of the strip is stationary.
+            if error >= QUIET {
+                samples[front] = (pos, sample);
+                front += 1;
+            } else {
+                back -= 1;
+                samples[back] = (pos, sample);
+            }
+        }
+        // Quiet strips need no search. Require a substantial improvement over
+        // zero motion before spending another full SAD per macroblock.
+        if zero < u32::from(QUIET) * samples.len() as u32 {
+            return Mv::default();
         }
         let cost = |mv: Mv, limit: u32| {
             let delta = mv.1 as isize * self.stride as isize + mv.0 as isize;
             let mut sad = 0;
-            for &(pos, value) in &samples {
-                sad += u32::from(value.abs_diff(self.pixels[(pos as isize + delta) as usize]));
+            // Each partial SAD is a lower bound. Complete all 256 samples
+            // for a new winner and keep the original candidate tie order.
+            for group in samples.as_chunks::<4>().0 {
+                for &(pos, value) in group {
+                    sad += u32::from(value.abs_diff(self.pixels[(pos as isize + delta) as usize]));
+                }
                 if sad >= limit {
                     break;
                 }
             }
             sad
         };
-        let zero = cost(Mv::default(), u32::MAX);
-        // Quiet strips need no search. Require a substantial improvement over
-        // zero motion before spending another full SAD per macroblock.
-        if zero < 6 * samples.len() as u32 {
-            return Mv::default();
-        }
         let mut best = Mv::default();
         let mut limit = zero / 2;
         for step in 1..=margin as i32 {
@@ -1047,6 +1065,34 @@ fn shared_hint_recovers_long_pan_without_widening_local_probes() {
     assert_eq!(current.hints[0], Mv(-100, 0));
     let candidate = current.search(&reference, plane, [64, 48], true, 30, None);
     assert_eq!(candidate.mv, [Mv(-100, 0); 4]);
+}
+
+#[test]
+fn axis_search_keeps_quiet_cutoff_and_first_exact_tie() {
+    let size = wmedia_core::Video {
+        width: 96.try_into().unwrap(),
+        height: 96.try_into().unwrap(),
+    };
+    let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+    let mut pixels = [0; 100 * 96];
+    // Every axial neighbour is an exact match. Also cover a stationary
+    // left half where moving the samples ahead changes the scan order.
+    for (start, contrast, expected) in [(0, 5, Mv::default()), (0, 6, Mv(0, 4)), (48, 32, Mv(0, 4))]
+    {
+        for y in 0..96 {
+            for x in 0..96 {
+                let d = if x >= start { contrast } else { 0 };
+                let a = if (x + y) % 2 == 0 { d } else { 0 };
+                reference.y.pixels[y * 96 + x] = a;
+                pixels[y * 100 + x] = d - a;
+            }
+        }
+        let plane = Plane {
+            data: &pixels,
+            stride: 100,
+        };
+        assert_eq!(reference.y.axis_shift(plane, 0, 96, 48), expected);
+    }
 }
 
 #[test]

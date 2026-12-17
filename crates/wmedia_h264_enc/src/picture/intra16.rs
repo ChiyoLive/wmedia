@@ -9,50 +9,64 @@ fn predict(src: &Luma16, top: Option<Block>, left: Option<Block>, corner: i32) -
         (Some(a), Some(b)) => (sum(a) + sum(b) + 16) >> 5,
         (Some(a), None) | (None, Some(a)) => (sum(a) + 8) >> 4,
         _ => 128,
+    } as u8;
+    if top.is_none() && left.is_none() {
+        return (2, [[dc; 16]; 16]);
+    }
+    // Missing edges duplicate DC and lose the tie. For a full block,
+    // accumulate the three simple predictions in one pass before trying
+    // the plane. The largest possible SAD is 16*16*255 = 65,280.
+    let col = top.map(|t| t.map(|v| v as u8)).unwrap_or([dc; 16]);
+    let row = left.map(|l| l.map(|v| v as u8)).unwrap_or([dc; 16]);
+    let sad = |s: &[u8; 16], r: &[u8; 16]| -> u16 {
+        s.iter()
+            .zip(r)
+            .map(|(&a, &b)| u16::from(a.abs_diff(b)))
+            .sum()
     };
+    let mut costs = [0u16; 3];
+    for (s, h) in src.iter().zip(row) {
+        costs[2] += sad(s, &[dc; 16]);
+        costs[0] += sad(s, &col);
+        costs[1] += sad(s, &[h; 16]);
+    }
     let mut mode = 2;
-    let mut best = [[dc as u8; 16]; 16];
-    let sad = |a: &Luma16| {
-        src.iter()
-            .flatten()
-            .zip(a.iter().flatten())
-            .map(|(a, b)| u32::from(a.abs_diff(*b)))
-            .sum::<u32>()
-    };
-    let mut cost = sad(&best);
-    let mut test = |m, block: Luma16| {
-        let error = sad(&block);
-        if error < cost {
-            mode = m;
-            best = block;
-            cost = error;
+    for i in [0, 1] {
+        if costs[i] < costs[mode] {
+            mode = i;
         }
-    };
-    if let Some(t) = top {
-        test(0, [t.map(|v| v as u8); 16]);
     }
-    if let Some(l) = left {
-        test(1, l.map(|v| [v as u8; 16]));
-    }
-    if let (Some(t), Some(l)) = (top, left) {
+    if let (Some(t), Some(l)) = (top, left)
+        && costs[mode] != 0
+    {
         let slope = |e: Block| {
             let mut v = 8 * (e[15] - corner);
             for i in 1..8 {
                 v += i as i32 * (e[7 + i] - e[7 - i]);
             }
-            (5 * v + 32) >> 6
+            ((5 * v + 32) >> 6) as i16
         };
-        let (a, b, c) = (16 * (t[15] + l[15]), slope(t), slope(l));
-        test(
-            3,
-            std::array::from_fn(|j| {
-                std::array::from_fn(|i| {
-                    ((a + b * (i as i32 - 7) + c * (j as i32 - 7) + 16) >> 5).clamp(0, 255) as u8
-                })
-            }),
-        );
+        let (a, b, c) = (16 * (t[15] + l[15]) as i16, slope(t), slope(l));
+        // |b| and |c| <= 717. The unshifted result fits in i16.
+        let mut plane = [[0u8; 16]; 16];
+        let mut cost = 0u16;
+        for (j, (s, dst)) in src.iter().zip(&mut plane).enumerate() {
+            let base = a + c * (j as i16 - 7) + 16;
+            for (i, p) in dst.iter_mut().enumerate() {
+                *p = ((base + b * (i as i16 - 7)) >> 5).clamp(0, 255) as u8;
+            }
+            cost += sad(s, dst);
+        }
+        if cost < costs[mode] {
+            return (3, plane);
+        }
     }
-    (mode, best)
+    let best = match mode {
+        0 => [col; 16],
+        1 => row.map(|v| [v; 16]),
+        _ => [[dc; 16]; 16],
+    };
+    (mode as u8, best)
 }
 
 pub(super) struct Residual {
@@ -120,6 +134,27 @@ mod tests {
         let cols = [top.map(|v| v as u8); 16];
         assert_eq!(predict(&cols, Some(top), None, 128), (0, cols));
         assert_eq!(predict(&ramp, None, None, 128), (2, [[128; 16]; 16]));
+    }
+
+    #[test]
+    fn prediction_preserves_ties_and_extreme_slopes() {
+        let flat = [[128; 16]; 16];
+        assert_eq!(
+            predict(&flat, Some([128; 16]), Some([128; 16]), 128),
+            (2, flat)
+        );
+        for (lo, hi) in [(0, 255), (255, 0)] {
+            let edge = std::array::from_fn(|i| if i < 8 { lo } else { hi });
+            let slope = (5 * 36 * (hi - lo) + 32) >> 6;
+            let plane = std::array::from_fn(|j| {
+                std::array::from_fn(|i| {
+                    ((32 * hi + slope * ((i + j) as i32 - 14) + 16) >> 5).clamp(0, 255) as u8
+                })
+            });
+            assert_eq!(predict(&plane, Some(edge), Some(edge), lo), (3, plane));
+            let solid = [[hi as u8; 16]; 16];
+            assert_eq!(predict(&solid, Some([lo; 16]), Some([lo; 16]), lo).0, 2);
+        }
     }
 
     #[test]
