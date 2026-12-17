@@ -431,11 +431,19 @@ impl H264Encoder {
                 (map, None, false, peer, self.effective_motion_tuning(), 0)
             }
         };
+        // A rejected frame must not become the baseline for a motion
+        // change or affect the next rate decision.
+        let mut rate = self.rate;
+        let motion_delta = if idr {
+            0
+        } else {
+            rate.motion_delta(&frame, &self.bands)?
+        };
         // Seed the feedback QP before applying temporary picture offsets.
-        let nominal = self
-            .rate
+        let nominal = rate
             .start(&frame, idr)
             .saturating_add(feedback_delta)
+            .saturating_add(motion_delta)
             .min(51);
         // A future P anchor is submitted ahead of its dependent B picture.
         // Use each picture's own nominal QP, before offsets or VBV retries.
@@ -476,11 +484,10 @@ impl H264Encoder {
         let overhead = prefix.len() + 5 * bands.len();
         let limit = self.rate.payload_limit(overhead);
         let skip = self.tuning.vbv_skip.filter(|_| {
-            self.tools.mode_decision
-                && bands[0].high()
-                && matches!(kind, Slice::Predicted(_) | Slice::Disposable(_))
+            self.tools.mode_decision && matches!(kind, Slice::Predicted(_) | Slice::Disposable(_))
         });
         let mut recovering = self.rate.skip_recovery;
+        let mut peak_retry = false;
         let cached = self.prepared_b.take() == Some((display, qp));
         let peer_frame = peer.map(|p| p.frame.view());
         let mut next = None;
@@ -489,6 +496,15 @@ impl H264Encoder {
         let mut retries = 0;
         loop {
             let split = bands.len() > 1;
+            let min_skip_mse = skip
+                .filter(|p| !p.after_overflow || recovering)
+                .map_or(0, |p| {
+                    if peak_retry {
+                        u32::from(p.max_rmse).pow(2)
+                    } else {
+                        self.rate.skip_mse(qp, p, self.position, self.interval)
+                    }
+                });
             let job = slices::Job {
                 // A future anchor is submitted ahead of its B pictures.
                 // following_b is only populated for parallel preparation.
@@ -507,9 +523,7 @@ impl H264Encoder {
                 rdo: self.rdo,
                 stationary,
                 search,
-                min_skip_mse: skip
-                    .filter(|policy| !policy.after_overflow || recovering)
-                    .map_or(0, |policy| self.rate.skip_mse(qp, policy)),
+                min_skip_mse,
                 inter8_rate: self.tuning.inter8_rate,
                 structural_rdo: self.tuning.structural_rdo,
                 b_prediction: b_prediction.for_slice(qp),
@@ -572,7 +586,8 @@ impl H264Encoder {
                     // A transient lookahead adjustment must not carry into the
                     // controller's base QP. Preserve genuine VBV retries.
                     let feedback = if qp == start { nominal } else { qp };
-                    if self.rate.accept(&mut data, feedback, all_skip, idr) {
+                    if rate.accept(&mut data, feedback, all_skip, idr) {
+                        self.rate = rate;
                         #[cfg(feature = "residual-stats")]
                         {
                             // Snapshot before the DPB moves the accepted pictures.
@@ -590,10 +605,10 @@ impl H264Encoder {
                         }
                         // Only accepted packets can start or end a recovery episode.
                         self.rate.skip_recovery = recovering
-                            && self
-                                .tuning
-                                .vbv_skip
-                                .is_some_and(|p| p.after_overflow && self.rate.skip_mse(51, p) > 0);
+                            && self.tuning.vbv_skip.is_some_and(|p| {
+                                p.after_overflow
+                                    && self.rate.skip_mse(51, p, self.position, self.interval) > 0
+                            });
                         break;
                     }
                 } else if split && payload >= limit.saturating_mul(3) / 2 {
@@ -605,8 +620,21 @@ impl H264Encoder {
                 retries += 1;
             }
             if qp == 51 {
+                // Keep the last attempt within the configured distortion
+                // ceiling. It still has to fit the entire Annex B packet.
+                if !peak_retry
+                    && skip.is_some_and(|p| {
+                        p.reserve_idr && min_skip_mse < u32::from(p.max_rmse).pow(2)
+                    })
+                {
+                    peak_retry = true;
+                    continue;
+                }
                 if !recovering
-                    && skip.is_some_and(|p| p.after_overflow && self.rate.skip_mse(qp, p) > 0)
+                    && skip.is_some_and(|p| {
+                        p.after_overflow
+                            && self.rate.skip_mse(qp, p, self.position, self.interval) > 0
+                    })
                 {
                     recovering = true;
                     continue;

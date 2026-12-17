@@ -98,6 +98,7 @@ def main():
     parser.add_argument("--manifest", type=Path, default=corpus.DEFAULT)
     parser.add_argument("--root", type=Path, default=corpus.cache_root())
     parser.add_argument("--mode", choices=["zero", "live"], action="append")
+    parser.add_argument("--half-rate", action="store_true", help="replay the separate ABR stress run")
     args = parser.parse_args()
     table = report.unique(report.rows(args.quality), KEY)
     sources = list(ipbench.inputs(args.manifest, args.root, args.clips))
@@ -109,7 +110,7 @@ def main():
         for src in sources:
             clip = src[0].stem
             for mode in args.mode or ["zero", "live"]:
-                for point in tracks.ladder(mode, src[2]):
+                for point in tracks.ladder(mode, src[2], half_rate=args.half_rate):
                     sides = ["wmedia", "reference"] if args.openh264 and mode == "zero" else ["wmedia"]
                     for side in sides:
                         key = dict(mode=mode, clip=clip, point=point, side=side)

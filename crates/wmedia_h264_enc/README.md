@@ -102,11 +102,13 @@ Near-repeats in this cadence get a temporary six-step QP increase and can qualif
 
 ## Optional ABR protection under low credit
 
-With High profile, ABR and mode decision enabled, set `tuning.vbv_skip = Some(Default::default())` before calling `set_tuning`. This opt-in policy increases the P_Skip error tolerance only below 25% credit and at slice QP 46 or above. The tolerance rises linearly with each of credit deficit and QP, reaching a maximum floor of 96 RMS sample units per plane at QP 51 and zero credit. See `tuning::VbvSkip` for the controls. A retry recomputes the floor using its own QP. Each plane still has to pass its prediction check.
+With ABR and mode decision enabled, set `tuning.vbv_skip = Some(Default::default())` before calling `set_tuning`. This opt-in policy increases the P_Skip error tolerance only below 25% credit and at slice QP 46 or above. The tolerance rises linearly with each of credit deficit and QP, reaching a maximum floor of 96 RMS sample units per plane at QP 51 and zero credit. See `tuning::VbvSkip` for the controls. A retry recomputes the floor using its own QP. Each plane still has to pass its prediction check.
 
 Set `VbvSkip::after_overflow` to `true` to keep normal decisions until an eligible P picture exceeds its budget at QP 51. When the low-credit policy gives a nonzero tolerance, the encoder retries once at the same QP with that tolerance. Only a successful retry activates the policy on subsequent P pictures. Recovery ends when the QP 51 tolerance returns to zero, on a bitrate change or on reset. The default `false` starts relaxation as soon as credit and QP qualify.
 
-This can save credit for upcoming IDRs during sustained motion at low bitrate. It can also hide movement and fine detail. The option defaults to `None`. It leaves the bucket size, frame cadence and IDR policy unchanged. A packet that cannot fit still returns `BufferExceeded`.
+For CAVLC ABR with mode decision, `VbvSkip::reserve_idr` is an alternative to `after_overflow`. It uses the previous accepted IDR size, capped at half the buffer, as a soft reserve. The skip probe discounts progressively more credit as the next periodic IDR approaches. After consecutive all-skip pictures the extra MSE tolerance shrinks. Feedback holds off lowering QP when credit falls below the reserve. With less than twice the reserve available, a sudden rise in sampled luma difference from the last reference can raise the starting QP by up to 12. This uses the current input without lookahead. An over-budget P picture at QP 51 can retry once with the configured maximum relaxation. A rejected input leaves the motion estimate and reference intact.
+
+Either policy can save credit for upcoming IDRs during sustained motion at low bitrate. It can also hide movement and fine detail. `max_rmse` bounds the extra skip allowance, and does not guarantee a decoded quality level. The option defaults to `None`. It leaves the bucket size, frame cadence and IDR policy unchanged. A packet that cannot fit still returns `BufferExceeded`.
 
 ## Buffered mode decisions
 

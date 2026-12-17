@@ -117,6 +117,38 @@ class TrackTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not include recording"):
                 tracks.preset("mac-lean", "recording")
 
+    def test_refresh_adds_only_zero_abr_protection(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(tracks.preset("mac-refresh", "zero", omit=["VBV_SKIP"]),
+                             tracks.preset("mac-v1", "zero"))
+            self.assertEqual(tracks.preset("mac-refresh", "zero")[1]["WMEDIA_BENCH_VBV_SKIP"],
+                             "25,46,128,reserve")
+            with self.assertRaisesRegex(ValueError, "does not include live"):
+                tracks.preset("mac-refresh", "live")
+
+    def test_half_rate_stays_separate_from_acceptance(self):
+        with self.assertRaisesRegex(ValueError, "ABR"):
+            tracks.ladder("recording", 720, half_rate=True)
+        self.assertEqual(tracks.ladder("live", 1080, half_rate=True), [1_000_000])
+        self.assertEqual(tracks.ladder("live", 1080), [2_000_000, 4_000_000, 8_000_000, 16_000_000])
+        with TemporaryDirectory() as tmp:
+            for height, bitrate in ((720, 500_000), (1080, 1_000_000)):
+                path = Path(tmp) / "small.yuv"
+                path.write_bytes(bytes(64 * height * 3 // 2 * 41))
+                cmd = ["tracks", "zero", "quality", str(path), "--format", f"64x{height}@25",
+                       "--frames", "41", "--side", "candidate", "--half-rate"]
+                with (patch("sys.argv", cmd), redirect_stdout(StringIO()),
+                      patch.object(tracks, "measure", return_value=[1]) as measure):
+                    tracks.main()
+                measure.assert_called_once()
+                self.assertEqual(measure.call_args.args[3], bitrate)
+        for args in (["recording", "quality"], ["zero", "confirm"],
+                     ["live", "quality", "--split", "validation"], ["live", "quality", "--split", "test"]):
+            with (patch("sys.argv", ["tracks", *args, "--half-rate"]), redirect_stderr(StringIO()),
+                  patch.object(tracks, "locked_inputs") as inputs, self.assertRaises(SystemExit)):
+                tracks.main()
+            inputs.assert_not_called()
+
     def test_keep_going_emits_no_placeholder_and_still_fails(self):
         with TemporaryDirectory() as tmp:
             source = Path(tmp) / "small.yuv"

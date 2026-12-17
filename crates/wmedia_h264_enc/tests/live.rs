@@ -519,6 +519,135 @@ fn abr_respects_credit_without_padding_and_restarts_deterministically() {
 }
 
 #[test]
+fn idr_reserve_requires_immediate_cavlc_abr_mode_decisions() {
+    let time = TimeBase::new(1, 30).unwrap();
+    let abr = RateControl::Abr {
+        bitrate: 120_000,
+        vbv_buffer: 120_000,
+    };
+    for (mode, entropy, mode_decision, valid) in [
+        (abr, Entropy::Cavlc, true, true),
+        (abr, Entropy::Cavlc, false, false),
+        (abr, Entropy::Cabac, true, false),
+        (RateControl::Cqp(30), Entropy::Cavlc, true, false),
+        (
+            RateControl::Cbr {
+                bitrate: 120_000,
+                vbv_buffer: 120_000,
+            },
+            Entropy::Cavlc,
+            true,
+            false,
+        ),
+    ] {
+        let tools = CodingTools {
+            entropy,
+            mode_decision,
+            ..Default::default()
+        };
+        let mut enc = H264Encoder::with_tools(size(), time, time, 10, mode, tools).unwrap();
+        let mut policy = wmedia_h264_enc::tuning::VbvSkip::default();
+        policy.reserve_idr = true;
+        let mut tuning = enc.tuning();
+        tuning.vbv_skip = Some(policy);
+        assert_eq!(enc.set_tuning(tuning).is_ok(), valid);
+        let accepted = enc.tuning();
+        policy.after_overflow = true;
+        tuning.vbv_skip = Some(policy);
+        assert_eq!(enc.set_tuning(tuning), Err(Error::Range));
+        assert_eq!(enc.tuning(), accepted);
+    }
+}
+
+#[test]
+fn rejected_motion_does_not_change_abr_or_the_next_refresh() {
+    let size = Video {
+        width: 66.try_into().unwrap(),
+        height: 50.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 30).unwrap();
+    let rate = RateControl::Abr {
+        bitrate: 18_000,
+        vbv_buffer: 2400,
+    };
+    let mut enc = H264Encoder::with_slices(
+        size,
+        time,
+        time,
+        5,
+        rate,
+        CodingTools {
+            mode_decision: true,
+            ..Default::default()
+        },
+        2.try_into().unwrap(),
+    )
+    .unwrap();
+    let mut policy = wmedia_h264_enc::tuning::VbvSkip::default();
+    policy.reserve_idr = true;
+    policy.max_rmse = 16;
+    let mut tuning = enc.tuning();
+    tuning.vbv_skip = Some(policy);
+    enc.set_tuning(tuning).unwrap();
+    let mut pool = FramePool::new(size, 1).unwrap();
+    let mut run = |reject| {
+        enc.reset().unwrap();
+        let mut packets = Vec::new();
+        let mut credit = 2400;
+        for (n, luma) in [80, 80, 80, 112, 112, 112, 112, 160]
+            .into_iter()
+            .enumerate()
+        {
+            if reject && n == 3 {
+                let mut noise = pool.try_acquire().unwrap();
+                let mut rng = 42u32;
+                for i in 0..3 {
+                    for sample in noise.plane_mut(i).unwrap().0 {
+                        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *sample = (rng >> 24) as u8;
+                    }
+                }
+                assert!(matches!(
+                    enc.send(noise.freeze()),
+                    Err(SubmitError::Failed(_, Error::BufferExceeded))
+                ));
+                assert_eq!(enc.in_flight(), 0);
+            }
+            let mut frame = pool.try_acquire().unwrap();
+            let (plane, stride) = frame.plane_mut(0).unwrap();
+            for row in plane.chunks_mut(stride) {
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    *pixel = luma + (x % 16) as u8 * 3;
+                }
+            }
+            for i in 1..3 {
+                frame.plane_mut(i).unwrap().0.fill(128);
+            }
+            let mut frame = frame.freeze();
+            frame.pts = Some(wmedia_core::Timestamp {
+                ticks: n as i64,
+                time_base: time,
+            });
+            enc.send(frame).unwrap();
+            let Output::Ready(p) = enc.receive().unwrap() else {
+                panic!()
+            };
+            assert_eq!(p.timing.pts, Some(n as i64));
+            assert_eq!(p.timing.dts, p.timing.pts);
+            assert_eq!(p.flags.random_access, n % 5 == 0);
+            let bits = p.data.len() * 8;
+            assert!(bits <= credit);
+            credit = (credit - bits + 600).min(2400);
+            packets.push((enc.last_qp().unwrap(), p.data));
+        }
+        packets
+    };
+    let baseline = run(false);
+    assert!(baseline[3].0 > baseline[2].0);
+    assert_eq!(run(true), baseline);
+}
+
+#[test]
 fn abr_limits_surplus_on_nearly_static_input() {
     let size = Video {
         width: 320.try_into().unwrap(),

@@ -751,7 +751,7 @@ fn live_midpoint_tracks_nominal_qp_and_reprices_each_attempt() {
     assert_eq!(cheap.for_slice(30), cheap);
 }
 
-/// Optional High ABR P_Skip relaxation under low VBV credit. Start from
+/// Optional ABR P_Skip relaxation under low VBV credit. Start from
 /// the defaults and change one field at a time. This can hide visible motion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -760,6 +760,10 @@ pub struct VbvSkip {
     /// once with relaxation, then keep it active while credit remains low.
     /// False applies the low-credit policy immediately.
     pub after_overflow: bool,
+    /// Protect periodic IDRs using the last accepted IDR size, anticipate
+    /// motion surges and allow a bounded P retry after QP 51 fails.
+    /// Requires CAVLC ABR, mode decision and immediate relaxation.
+    pub reserve_idr: bool,
     /// Start relaxing below this percentage of capacity (1..=100).
     pub credit_percent: u8,
     /// Lowest slice QP eligible for relaxation (0..=51).
@@ -773,6 +777,7 @@ impl Default for VbvSkip {
     fn default() -> Self {
         Self {
             after_overflow: false,
+            reserve_idr: false,
             credit_percent: 25,
             first_qp: 46,
             max_rmse: 96,
@@ -988,9 +993,15 @@ impl H264Encoder {
                 .partition_flow
                 .is_some_and(|p| !(1..=16).contains(&p.gain) || !(1..=4).contains(&p.limit))
             || tuning.motion.early_exit_divisor == 0
-            || tuning
-                .vbv_skip
-                .is_some_and(|v| v.first_qp > 51 || !(1..=100).contains(&v.credit_percent))
+            || tuning.vbv_skip.is_some_and(|v| {
+                v.first_qp > 51
+                    || !(1..=100).contains(&v.credit_percent)
+                    || (v.reserve_idr
+                        && (v.after_overflow
+                            || self.tools.entropy != crate::Entropy::Cavlc
+                            || !self.tools.mode_decision
+                            || !self.rate.is_abr()))
+            })
             || tuning
                 .live_startup
                 .is_some_and(|s| s.min_change == 0 || s.max_qp_delta > 51)
@@ -1072,6 +1083,8 @@ impl H264Encoder {
             )?;
         }
         self.rate.abr = tuning.abr;
+        self.rate
+            .reserve_idr(tuning.vbv_skip.is_some_and(|v| v.reserve_idr));
         self.tuning = tuning;
         Ok(())
     }

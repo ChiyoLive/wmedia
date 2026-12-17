@@ -40,6 +40,48 @@ enum AbrFeedback {
     },
 }
 
+// Only accepted access units change this estimate. The actual credit
+// remains available to an unexpectedly expensive picture or a forced IDR.
+#[derive(Clone, Copy, Default)]
+struct Refresh {
+    bits: u64,
+    skipped: u8,
+    motion: Option<Motion>,
+}
+
+#[derive(Clone, Copy)]
+struct Motion {
+    last: u32,
+    mean: u32,
+}
+
+impl Refresh {
+    // Luma mean absolute difference in sixteenths. Use the larger of
+    // recent motion and its moving average, so an isolated duplicate
+    // cannot make the next ordinary picture look like a sudden cut.
+    fn observe(&mut self, mad: u32, credit: u64) -> u8 {
+        let previous = self.motion.unwrap_or(Motion {
+            last: mad,
+            mean: mad,
+        });
+        self.motion = Some(Motion {
+            last: mad,
+            mean: (previous.mean * 7 + mad + 4) / 8,
+        });
+        // Leave a cut alone when there is room for a picture as costly
+        // as the last refresh in addition to the reserve itself. Keep
+        // observing those pictures so the baseline stays current.
+        let baseline = previous.last.max(previous.mean) + 16;
+        if credit >= 2 * self.bits || mad + 16 <= 2 * baseline {
+            return 0;
+        }
+        // Leave ordinary changes to the feedback loop. Above a doubling,
+        // share the growth between packet size and quantization step.
+        let growth = (f64::from(mad + 16) / f64::from(baseline)).log2();
+        (3. * (growth - 1.)).round().min(12.) as u8
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Controller {
     mode: RateControl,
@@ -49,6 +91,7 @@ pub(super) struct Controller {
     qp: u8,
     applied_bitrate: Option<u32>,
     feedback: AbrFeedback,
+    refresh: Option<Refresh>,
     pub(super) skip_recovery: bool,
     pub(super) abr: Option<crate::tuning::AbrTuning>,
 }
@@ -63,6 +106,7 @@ impl Controller {
             qp: 26,
             applied_bitrate: None,
             feedback: AbrFeedback::Single,
+            refresh: None,
             skip_recovery: false,
             abr: None,
         };
@@ -124,22 +168,68 @@ impl Controller {
         }
     }
 
+    pub fn reserve_idr(&mut self, enabled: bool) {
+        self.refresh = enabled.then(Refresh::default);
+    }
+
+    // One visible sample per macroblock against the committed anchor.
+    // This uses no future frames or retained copy of the input. The
+    // caller only commits this controller if the picture fits.
+    pub fn motion_delta(
+        &mut self,
+        frame: &FrameRef<'_, Yuv420p>,
+        bands: &[crate::slices::Band],
+    ) -> Result<u8, Error> {
+        let Some(refresh) = &mut self.refresh else {
+            return Ok(0);
+        };
+        let y = frame.plane(0).ok_or(Error::Range)?;
+        let width = frame.size().width.get() as usize;
+        let (mut top, mut total, mut samples) = (0, 0u32, 0);
+        for band in bands {
+            let (reference, height) = band.anchor_luma();
+            for row in (0..height).step_by(16) {
+                let src = &y.data[(top + row) * y.stride..];
+                let pred = &reference.data[row * reference.stride..];
+                for x in (0..width).step_by(16) {
+                    total += u32::from(src[x].abs_diff(pred[x]));
+                    samples += 1;
+                }
+            }
+            top += height;
+        }
+        // At most 22,080 samples even at level 5.
+        Ok(refresh.observe(total * 16 / samples, self.credit))
+    }
+
     // Recompute on every trial. A hard switch at QP 51 makes the next
     // QP decrement spend the recovered credit immediately. Ramp both with
     // the credit deficit and with the slice QP, including retries.
-    pub fn skip_mse(&self, qp: u8, policy: crate::tuning::VbvSkip) -> u32 {
+    pub fn skip_mse(
+        &self,
+        qp: u8,
+        policy: crate::tuning::VbvSkip,
+        position: u32,
+        interval: u32,
+    ) -> u32 {
         let RateControl::Abr { vbv_buffer, .. } = self.mode else {
             return 0;
         };
         if qp < policy.first_qp {
             return 0;
         }
+        // Accrue the reserve linearly over the GOP. It only affects
+        // mode decision, never the limit on the actual packet.
+        let refresh = self.refresh.unwrap_or_default();
+        let reserve = refresh.bits * u64::from(position) / u64::from(interval);
         let threshold = u64::from(vbv_buffer) * u64::from(policy.credit_percent);
-        let deficit = threshold.saturating_sub(self.credit * 100);
+        let deficit = threshold.saturating_sub(self.credit.saturating_sub(reserve) * 100);
         let peak = deficit * u64::from(policy.max_rmse) / threshold;
         let rmse =
             peak as u32 * u32::from(qp + 1 - policy.first_qp) / u32::from(52 - policy.first_qp);
-        rmse * rmse
+        // One repeated picture is common in upsampled input. On longer
+        // runs halve the extra MSE per picture to resume visible motion.
+        (rmse * rmse) >> refresh.skipped.saturating_sub(1).min(16)
     }
 
     pub fn is_crf(&self) -> bool {
@@ -151,6 +241,7 @@ impl Controller {
     }
 
     pub fn reset(&mut self) {
+        self.reserve_idr(self.refresh.is_some());
         self.fraction = 0;
         self.qp = 26;
         self.applied_bitrate = None;
@@ -304,6 +395,18 @@ impl Controller {
         let excess = self.credit.saturating_sub(capacity);
         if matches!(self.mode, RateControl::Abr { .. }) {
             self.credit = self.credit.min(capacity);
+            if let Some(refresh) = &mut self.refresh {
+                if idr {
+                    // Leave at least half the bucket available for motion.
+                    refresh.bits = bits.min(capacity / 2);
+                    refresh.motion = None;
+                }
+                refresh.skipped = if all_skip {
+                    refresh.skipped.saturating_add(1)
+                } else {
+                    0
+                };
+            }
             // Repay a burst gradually instead of comparing an IDR with a
             // single P-frame budget. Never let a static run drive QP to zero.
             let debt = capacity - self.credit;
@@ -339,7 +442,10 @@ impl Controller {
                 3
             } else if bits > goal * 5 / 4 {
                 1
-            } else if !all_skip && bits < goal * 3 / 4 {
+            } else if !all_skip
+                && bits < goal * 3 / 4
+                && self.refresh.is_none_or(|r| self.credit >= r.bits)
+            {
                 -1
             } else {
                 0
@@ -435,22 +541,99 @@ fn skip_budget_requires_both_low_credit_and_coarse_qp() {
         TimeBase::new(1, 60).unwrap(),
     )
     .unwrap();
-    assert_eq!(rc.skip_mse(51, policy), 0);
+    assert_eq!(rc.skip_mse(51, policy, 0, 1), 0);
     rc.credit = 150_000;
-    assert_eq!(rc.skip_mse(51, policy), 0);
+    assert_eq!(rc.skip_mse(51, policy, 0, 1), 0);
     rc.credit = 75_000;
-    assert_eq!(rc.skip_mse(45, policy), 0);
-    assert_eq!(rc.skip_mse(46, policy), 8 * 8);
-    assert_eq!(rc.skip_mse(51, policy), 48 * 48);
+    assert_eq!(rc.skip_mse(45, policy, 0, 1), 0);
+    assert_eq!(rc.skip_mse(46, policy, 0, 1), 8 * 8);
+    assert_eq!(rc.skip_mse(51, policy, 0, 1), 48 * 48);
     rc.credit = 0;
-    assert_eq!(rc.skip_mse(51, policy), 96 * 96);
+    assert_eq!(rc.skip_mse(51, policy, 0, 1), 96 * 96);
     rc.mode = RateControl::Cbr {
         bitrate: 600_000,
         vbv_buffer: 600_000,
     };
-    assert_eq!(rc.skip_mse(51, policy), 0);
+    assert_eq!(rc.skip_mse(51, policy, 0, 1), 0);
     rc.mode = RateControl::Crf(51);
-    assert_eq!(rc.skip_mse(51, policy), 0);
+    assert_eq!(rc.skip_mse(51, policy, 0, 1), 0);
+}
+
+#[test]
+fn motion_rise_uses_only_preceding_samples_and_limits_the_qp_step() {
+    let mut r = Refresh {
+        bits: 100,
+        ..Default::default()
+    };
+    assert_eq!(r.observe(16, 100), 0);
+    assert_eq!(r.observe(48, 100), 0);
+    let mut ample = r;
+    assert_eq!(ample.observe(240, 200), 0);
+    assert_eq!(ample.observe(240, 100), 0);
+    assert_eq!(r.observe(240, 199), 3);
+    assert_eq!(r.observe(240, 100), 0);
+    // A duplicate between two comparable high-motion frames must not
+    // create another large correction.
+    for _ in 0..16 {
+        assert_eq!(r.observe(240, 100), 0);
+    }
+    assert_eq!(r.observe(0, 100), 0);
+    assert_eq!(r.observe(240, 100), 0);
+    let mut cut = Refresh {
+        bits: 100,
+        ..Default::default()
+    };
+    assert_eq!(cut.observe(0, 100), 0);
+    assert_eq!(cut.observe(255 * 16, 100), 12);
+}
+
+#[test]
+fn refresh_reserve_is_soft_transactional_and_resettable() {
+    let mut rc = Controller::new(
+        RateControl::Abr {
+            bitrate: 600_000,
+            vbv_buffer: 600_000,
+        },
+        TimeBase::new(1, 60).unwrap(),
+    )
+    .unwrap();
+    let policy = crate::tuning::VbvSkip {
+        reserve_idr: true,
+        ..Default::default()
+    };
+    rc.reserve_idr(true);
+    // The first IDR costs more than half the capacity. Reserve at most
+    // half. At the midpoint of the GOP, only half of that is accrued.
+    assert!(rc.accept(&mut vec![0; 50_000], 40, false, true));
+    assert_eq!(rc.credit, 210_000);
+    assert_eq!(rc.refresh.unwrap().bits, 300_000);
+    assert_eq!(rc.skip_mse(51, policy, 0, 60), 0);
+    assert_eq!(rc.skip_mse(51, policy, 30, 60), 57 * 57);
+    assert_eq!(rc.skip_mse(51, policy, 59, 60), 96 * 96);
+    assert_eq!(rc.payload_limit(5), 26_245);
+    assert!(!rc.accept(&mut vec![0; 26_251], 51, false, true));
+    assert_eq!(rc.credit, 210_000);
+    assert_eq!(rc.refresh.unwrap().bits, 300_000);
+    assert!(rc.accept(&mut vec![0; 25_000], 51, false, false));
+    assert_eq!(rc.credit, 20_000);
+    // A cheap coded picture cannot immediately spend the reserve by
+    // lowering QP. Real all-skip streaks independently tighten the probe.
+    assert!(rc.accept(&mut vec![0; 100], 48, false, false));
+    assert_eq!(rc.qp, 48);
+    for divisor in [1, 2, 4] {
+        assert!(rc.accept(&mut vec![0; 100], 51, true, false));
+        assert_eq!(rc.skip_mse(51, policy, 59, 60), 96 * 96 / divisor);
+    }
+    assert!(rc.accept(&mut vec![0; 100], 51, false, false));
+    assert_eq!(rc.skip_mse(51, policy, 59, 60), 96 * 96);
+    assert!(rc.accept(&mut vec![0; 1000], 40, false, true));
+    assert_eq!(rc.refresh.unwrap().bits, 8000);
+    rc.reset();
+    assert_eq!(rc.credit, 600_000);
+    assert_eq!(rc.refresh.unwrap().bits, 0);
+    assert_eq!(rc.refresh.unwrap().skipped, 0);
+    rc.reserve_idr(false);
+    assert!(rc.refresh.is_none());
 }
 
 #[test]

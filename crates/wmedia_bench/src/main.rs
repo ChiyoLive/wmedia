@@ -856,19 +856,20 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         tuning.live_startup = Some(policy);
     }
     if let Some(v) = options.remove("WMEDIA_BENCH_VBV_SKIP") {
-        if track != EncodingMode::Live {
-            return Err("VBV skip requires Live".into());
+        if !matches!(mode, RateControl::Abr { .. }) {
+            return Err("VBV skip requires ABR".into());
         }
         let mut policy = wmedia_h264_enc::tuning::VbvSkip::default();
         let mut values = v.to_str().ok_or("invalid VBV skip policy")?.split(',');
         policy.credit_percent = values.next().ok_or("missing credit threshold")?.parse()?;
         policy.first_qp = values.next().ok_or("missing first QP")?.parse()?;
         policy.max_rmse = values.next().ok_or("missing maximum RMSE")?.parse()?;
-        policy.after_overflow = match values.next() {
-            None => false,
-            Some("retry") if values.next().is_none() => true,
-            _ => return Err("expected credit_percent,first_qp,max_rmse[,retry]".into()),
-        };
+        match (values.next(), values.next()) {
+            (None, None) => (),
+            (Some("retry"), None) => policy.after_overflow = true,
+            (Some("reserve"), None) => policy.reserve_idr = true,
+            _ => return Err("expected credit_percent,first_qp,max_rmse[,retry|reserve]".into()),
+        }
         tuning.vbv_skip = Some(policy);
     }
     if let Some(v) = options.remove("WMEDIA_BENCH_P_VECTOR_RATE") {
