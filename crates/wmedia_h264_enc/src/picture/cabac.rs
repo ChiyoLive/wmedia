@@ -43,6 +43,29 @@ fn last8(i: usize) -> usize {
     };
     294 + last
 }
+
+pub(super) struct MagnitudePrices {
+    unit: i64,
+    larger: i64,
+    unary: i64,
+    stop: i64,
+}
+
+impl MagnitudePrices {
+    #[inline]
+    pub(super) fn cost(&self, n: u32) -> i64 {
+        debug_assert!(n != 0);
+        if n == 1 {
+            return self.unit;
+        }
+        if n < 15 {
+            self.larger + self.unary * i64::from(n - 2) + self.stop
+        } else {
+            self.larger + self.unary * 13 + 256 * i64::from(1 + 2 * (n - 14).ilog2())
+        }
+    }
+}
+
 impl State {
     // Freeze the current contexts while estimating alternative coefficient
     // paths. Use the centre of one range bucket for both outcomes.
@@ -71,30 +94,40 @@ impl State {
         i64::from(PRICE[model >> 1][(model & 1) ^ usize::from(bit)])
     }
 
-    pub(super) fn flags8(&self, i: usize) -> [i64; 3] {
-        if i == 63 {
+    // H.264 luma categories 2 (4×4) and 5 (8×8).
+    #[inline]
+    pub(super) fn insignificant<const N: usize>(&self, pos: usize) -> i64 {
+        debug_assert!(pos < N - 1);
+        self.cost(if N == 64 { 279 + SIG[pos] } else { 134 + pos }, false)
+    }
+
+    #[inline]
+    pub(super) fn flags<const N: usize>(&self, i: usize) -> [i64; 3] {
+        if i + 1 == N {
             return [0; 3];
         }
-        let sig = 279 + SIG[i];
+        let (sig, last) = if N == 64 {
+            (279 + SIG[i], last8(i))
+        } else {
+            (134 + i, 195 + i)
+        };
         let one = self.cost(sig, true);
         [
             self.cost(sig, false),
-            one + self.cost(last8(i), false),
-            one + self.cost(last8(i), true),
+            one + self.cost(last, false),
+            one + self.cost(last, true),
         ]
     }
 
     // Use the initial magnitude contexts for each nonzero, plus sign.
-    pub(super) fn magnitude8(&self, n: u32) -> i64 {
-        let first = 256 + self.cost(304, n > 1);
-        if n == 1 {
-            return first;
-        }
-        let prefix = first + self.cost(308, true) * i64::from(n.min(15) - 2);
-        if n < 15 {
-            prefix + self.cost(308, false)
-        } else {
-            prefix + 256 * i64::from(1 + 2 * (n - 14).ilog2())
+    #[inline]
+    pub(super) fn magnitude_prices<const N: usize>(&self) -> MagnitudePrices {
+        let level = if N == 64 { 303 } else { 247 };
+        MagnitudePrices {
+            unit: 256 + self.cost(level + 1, false),
+            larger: 256 + self.cost(level + 1, true),
+            unary: self.cost(level + 5, true),
+            stop: self.cost(level + 5, false),
         }
     }
 

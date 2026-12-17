@@ -137,6 +137,8 @@ Use `motion.skip_rdo_min_qp` to restrict that comparison to coarse macroblocks. 
 
 Under High RDO, `tuning.inter8_rate = 16` enables a two-state coefficient trellis for P-picture 8×8 luma with the full RDO price. The unit is 1/16 of that price. Zero keeps the existing rounding path. CABAC contexts stay frozen during coefficient search. See [quality and CPU results](../wmedia_bench/results/coeff_review.md).
 
+With that price enabled, `tuning.inter4_trellis = true` extends the search to 4×4 P inter luma. The ordinary quantizer screens out empty blocks. For the rest, the search compares zero, the nearest level and the next smaller magnitude and chooses where to end the scan. The original intra, B and chroma quantizers stay in use.
+
 With the optional `residual-stats` feature, `encoder.residual_bits_q8()` reports the last output's CABAC residual costs in 1/256 bits, ordered as intra Y, inter 4×4 Y, inter 8×8 Y and combined chroma. It returns `None` for CAVLC, before the first output and after reset. This diagnostic excludes block patterns, QP deltas, PCM and NAL overhead.
 
 ## Tuning and reference capacity

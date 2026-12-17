@@ -16,6 +16,7 @@ mod stats;
 pub use stats::PictureStats;
 mod sub;
 mod transform8;
+mod trellis;
 use crate::Entropy;
 use crate::quant::{Quant, scan};
 use motion::{Mv, Prediction, Shape};
@@ -178,6 +179,7 @@ pub(super) struct Picture {
     #[cfg(feature = "residual-stats")]
     search_stats: stats::SearchStats,
     pub(crate) inter8_rate: u8,
+    pub(crate) inter4_trellis: bool,
     pub(crate) structural_rdo: u8,
     pub(crate) search_policy: crate::tuning::MotionTuning,
     quiet: bool,
@@ -710,6 +712,7 @@ impl Picture {
             #[cfg(feature = "residual-stats")]
             search_stats: stats::SearchStats::default(),
             inter8_rate: 0,
+            inter4_trellis: false,
             structural_rdo: 0,
             search_policy: Default::default(),
             quiet: false,
@@ -1301,6 +1304,13 @@ impl Picture {
                 trial.complete(&self.y, y, mx, my, p);
             }
             let mut mask = 0;
+            let large_price = state
+                .as_deref()
+                .filter(|_| refine && self.inter8_rate != 0)
+                .map(|s| (s, self.inter8_rate));
+            let small_price = large_price
+                .filter(|_| self.inter4_trellis)
+                .map(|(s, weight)| trellis::Price::new(s, qp, weight));
             if self.high
                 && price.is_some()
                 && (basis == Basis::Large
@@ -1310,29 +1320,46 @@ impl Picture {
                         && (refine || (!p.simple && p.shape == Shape::Whole))
                         && transform8::correlated(trial)))
             {
-                let pricing = state
-                    .as_deref()
-                    .filter(|_| refine && self.inter8_rate != 0)
-                    .map(|s| (s, self.inter8_rate));
-                pattern = transform8::encode(self.y.dsp, trial, qp, &mut big, refine, pricing);
+                pattern = transform8::encode(self.y.dsp, trial, qp, &mut big, refine, large_price);
                 large = pattern != 0;
             } else {
-                mask =
+                mask = if small_price.is_some() {
+                    self.y.dsp.inter_candidates(
+                        &trial.src,
+                        &trial.pred,
+                        self.luma.batch(),
+                        &mut luma,
+                    )
+                } else {
                     self.y
                         .dsp
-                        .inter_levels(&trial.src, &trial.pred, self.luma.batch(), &mut luma);
+                        .inter_levels(&trial.src, &trial.pred, self.luma.batch(), &mut luma)
+                };
             }
             for (j, row) in trial.pred.iter().enumerate() {
                 let start = (my + j) * self.y.stride + mx;
                 self.y.pixels[start..start + 16].copy_from_slice(row);
             }
-            let residual_price = price.map(|v| self.inter4_cost(v));
+            // The trellis already compared with the all-zero reconstruction.
+            // Charging the quick discard estimate as well would count rate twice.
+            let residual_price = price
+                .filter(|_| small_price.is_none())
+                .map(|v| self.inter4_cost(v));
             while mask != 0 {
                 let i = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let (dx, dy) = LUMA[i];
                 let pred = tile_block(&trial.pred, dx, dy);
-                let levels = luma[i];
+                let levels = if let Some(price) = small_price {
+                    let selected = price.luma4(&self.luma, luma[i]);
+                    if selected == [0; 16] {
+                        luma[i] = selected;
+                        continue;
+                    }
+                    selected
+                } else {
+                    luma[i]
+                };
                 let recon = self.luma.reconstruct(&levels, None);
                 if let Some(cost) = residual_price {
                     let src = tile_block(&trial.src, dx, dy);

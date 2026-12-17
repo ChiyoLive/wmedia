@@ -954,6 +954,12 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.inter8_rate = v.to_str().ok_or("invalid coefficient price")?.parse()?;
     }
+    if let Some(v) = options.remove("WMEDIA_BENCH_INTER4_TRELLIS") {
+        if v != "1" || !rdo || tuning.inter8_rate == 0 {
+            return Err("expected WMEDIA_BENCH_INTER4_TRELLIS=1 with INTER8_RATE and RDO".into());
+        }
+        tuning.inter4_trellis = true;
+    }
     if let Some(v) = options.remove("WMEDIA_BENCH_ABR") {
         if !matches!(mode, RateControl::Abr { .. }) {
             return Err("expected ABR control".into());

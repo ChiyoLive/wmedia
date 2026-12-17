@@ -525,6 +525,7 @@ impl H264Encoder {
                 search,
                 min_skip_mse,
                 inter8_rate: self.tuning.inter8_rate,
+                inter4_trellis: self.tuning.inter4_trellis,
                 structural_rdo: self.tuning.structural_rdo,
                 b_prediction: b_prediction.for_slice(qp),
                 angular: self.angular,

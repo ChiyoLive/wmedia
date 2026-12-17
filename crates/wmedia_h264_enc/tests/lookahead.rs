@@ -1118,6 +1118,12 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             let mut policy = enc.tuning();
             policy.groups.anchor_tenths = [10, 11, 12, 12];
             policy.b_dependency_strength = 16;
+            if pyramid {
+                policy.inter4_trellis = true;
+                let original = enc.tuning();
+                assert!(enc.set_tuning(policy).is_err());
+                assert_eq!(enc.tuning(), original);
+            }
             policy.inter8_rate = 16;
             policy.structural_rdo = 16;
             policy.motion.skip_rdo = Some(Default::default());

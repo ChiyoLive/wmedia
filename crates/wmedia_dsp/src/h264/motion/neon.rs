@@ -19,6 +19,7 @@ pub(super) static TABLE: DspFns = DspFns {
     satd8,
     intra8_satd,
     levels,
+    candidates,
     forward8,
     inverse8_add,
     luma_edge,
@@ -1057,7 +1058,20 @@ fn levels(a: &super::Luma16, b: &super::Luma16, q: super::Quant4, out: &mut [Blo
         return super::levels(a, b, q, out);
     }
     // SAFETY: checked NEON. Source, predictor and output are fixed-size arrays.
-    unsafe { quant_mb(a, b, q, out, None) }
+    unsafe { quant_mb::<false, _, _>(a, b, q, out, None) }
+}
+
+fn candidates(
+    a: &super::Luma16,
+    b: &super::Luma16,
+    q: super::Quant4,
+    out: &mut [Block; 16],
+) -> u16 {
+    if !std::arch::is_aarch64_feature_detected!("neon") {
+        return super::candidates(a, b, q, out);
+    }
+    // SAFETY: checked NEON. Source, predictor and output are fixed-size arrays.
+    unsafe { quant_mb::<true, _, _>(a, b, q, out, None) }
 }
 
 fn intra16_levels(
@@ -1069,7 +1083,7 @@ fn intra16_levels(
     let mut dc = [0; 16];
     // SAFETY: TABLE requires NEON. Eight adjacent block pairs cover
     // the fixed 16×16 input and output arrays.
-    let mask = unsafe { quant_mb(a, b, q, out, Some(&mut dc)) };
+    let mask = unsafe { quant_mb::<false, _, _>(a, b, q, out, Some(&mut dc)) };
     (dc, mask)
 }
 
@@ -1082,7 +1096,7 @@ fn chroma_levels(
     let mut dc = [0; 4];
     // SAFETY: the table is selected only after NEON detection. Two
     // pairs cover the four 4×4 tiles of the supplied 8×8 arrays.
-    let mask = unsafe { quant_mb(a, b, q, out, Some(&mut dc)) };
+    let mask = unsafe { quant_mb::<false, _, _>(a, b, q, out, Some(&mut dc)) };
     (dc, mask as u8)
 }
 
@@ -1126,7 +1140,7 @@ fn third_bias_matches_full_precision_for_all_transform_magnitudes() {
 }
 
 #[target_feature(enable = "neon")]
-fn quant_mb<const N: usize, const BLOCKS: usize>(
+fn quant_mb<const RAW: bool, const N: usize, const BLOCKS: usize>(
     a: &[[u8; N]; N],
     b: &[[u8; N]; N],
     q: super::Quant4,
@@ -1183,10 +1197,14 @@ fn quant_mb<const N: usize, const BLOCKS: usize>(
         if halves == [0, 0] {
             continue;
         }
-        let levels = transpose(std::array::from_fn(|j| {
-            let abs = magnitudes[j];
-            vbslq_s16(vcltzq_s16(coeff[j]), vnegq_s16(abs), abs)
-        }));
+        let levels = transpose(if RAW {
+            coeff
+        } else {
+            std::array::from_fn(|j| {
+                let abs = magnitudes[j];
+                vbslq_s16(vcltzq_s16(coeff[j]), vnegq_s16(abs), abs)
+            })
+        });
         for (k, nonzero) in halves.into_iter().enumerate() {
             if nonzero == 0 {
                 continue;

@@ -895,6 +895,7 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         (live, 4, 35, true, true, 1, Auto),
         (recording, 2, 35, true, true, 1, Two),
         (live, 1, 36, true, true, 1, Auto),
+        (recording, 3, 30, true, true, 1, Auto),
     ] {
         let mut enc = IntraEncoder::high(
             size(w, h),
@@ -928,7 +929,10 @@ fn bidirectional_wrap_crop_and_forced_cut() {
             tuning.contrast_aq = qp == 34;
             tuning.motion.satd_refinement = (qp == 34).then_some(0);
             tuning.motion.subpartition_cost = Some(1);
-            if qp == 32 {
+            if qp == 30 {
+                tuning.inter8_rate = 16;
+                tuning.inter4_trellis = true;
+            } else if qp == 32 {
                 let mut probe = wmedia_h264_enc::tuning::IntraProbe::default();
                 probe.change_percent = 0;
                 tuning.motion.intra_probe = Some(probe);

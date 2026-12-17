@@ -6,6 +6,7 @@ use std::arch::x86_64::*;
 pub(super) static TABLE: DspFns = DspFns {
     chroma,
     levels,
+    candidates,
     cost_mb,
     fractional_sad: sad,
     predict_mb,
@@ -140,11 +141,16 @@ fn forward([a, b, c, d]: Stripe) -> Stripe {
 
 fn levels(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
     // SAFETY: TABLE is only reachable after runtime AVX2 detection.
-    unsafe { quantize(src, pred, q, out) }
+    unsafe { quantize::<false>(src, pred, q, out) }
+}
+
+fn candidates(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
+    // SAFETY: TABLE is only reachable after runtime AVX2 detection.
+    unsafe { quantize::<true>(src, pred, q, out) }
 }
 
 #[target_feature(enable = "avx2")]
-fn quantize(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
+fn quantize<const RAW: bool>(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
     let scale = |i: usize| _mm256_set1_epi32(i32::from(q.mul[i]) | (i32::from(q.mul[i + 1]) << 16));
     let weights = [scale(0), scale(1)];
     let shift = _mm_cvtsi32_si128(q.shift as i32);
@@ -169,6 +175,7 @@ fn quantize(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u1
         });
         let any = _mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d));
         let zero = _mm256_movemask_epi8(_mm256_cmpeq_epi16(any, _mm256_setzero_si256())) as u32;
+        let [a, b, c, d] = if RAW { coeff } else { [a, b, c, d] };
         for x in 0..4 {
             if (zero >> (8 * x)) & 255 == 255 {
                 continue;
@@ -188,7 +195,7 @@ fn quantize(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u1
                 };
                 _mm256_cvtepi16_epi32(half)
             };
-            // SAFETY: two registers contain the block's 16 signed i32 levels.
+            // SAFETY: two registers contain the block's 16 signed i32 values.
             out[idx] = unsafe {
                 std::mem::transmute::<[__m256i; 2], Block>([combine(a, b), combine(c, d)])
             };

@@ -933,6 +933,9 @@ pub struct Tuning {
     /// CABAC price for 8×8 inter coefficient decisions, in sixteenths of
     /// the RDO bit price. Zero keeps scalar rounding. Requires High RDO.
     pub inter8_rate: u8,
+    /// Extend the P-picture 8×8 luma trellis to nonempty 4×4 inter blocks.
+    /// Uses the same bit price. Requires RDO and a nonzero `inter8_rate`.
+    pub inter4_trellis: bool,
     /// Weight of local contrast normalization in reconstructed luma RDO.
     /// In sixteenths, from 0 (plain SSE) through 16 (full weighting).
     /// Requires a reconstructed candidate comparison to affect the stream.
@@ -954,6 +957,7 @@ impl Default for Tuning {
             dependency_thresholds: [352, 704, 1408],
             b_dependency_strength: 0,
             inter8_rate: 0,
+            inter4_trellis: false,
             structural_rdo: 0,
             live_startup: None,
             live_transitions: false,
@@ -997,6 +1001,7 @@ impl H264Encoder {
         if self.finished
             || self.last_qp.is_some()
             || self.in_flight() != 0
+            || (tuning.inter4_trellis && (self.rdo.is_none() || tuning.inter8_rate == 0))
             || (tuning.contrast_aq && !self.tools.variance_aq)
             || !(1..=16).contains(&tuning.motion.diamond_iterations)
             || !(1..=16).contains(&tuning.motion.live_iteration_floor)

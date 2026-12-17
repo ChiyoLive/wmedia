@@ -63,6 +63,7 @@ pub(super) struct Job<'a> {
     pub stationary: bool,
     pub min_skip_mse: u32,
     pub inter8_rate: u8,
+    pub inter4_trellis: bool,
     pub structural_rdo: u8,
     pub search: crate::tuning::MotionTuning,
     pub b_prediction: crate::tuning::BPrediction,
@@ -277,6 +278,7 @@ impl Inputs<'_> {
                 current.prepare_anchor(self.neighbours, job.search);
             }
             current.inter8_rate = job.inter8_rate;
+            current.inter4_trellis = job.inter4_trellis;
             current.structural_rdo = job.structural_rdo;
             current.mode_decision = job.tools.mode_decision;
             current.search_policy = job.search;

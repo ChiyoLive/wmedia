@@ -90,6 +90,7 @@ pub struct DspFns {
     intra16_levels: Intra16Levels,
     predict_mb: fn(Window<'_>, &mut Luma16),
     levels: fn(&Luma16, &Luma16, Quant4, &mut [Block; 16]) -> u16,
+    candidates: fn(&Luma16, &Luma16, Quant4, &mut [Block; 16]) -> u16,
     forward8: fn(&Luma16, &Luma16, usize) -> [i32; 64],
     inverse8_add: fn(&mut Luma16, usize, &[i32; 64]),
     cost_mb: fn(&Luma16, &Luma16) -> [u32; 4],
@@ -128,6 +129,7 @@ static SCALAR: DspFns = DspFns {
     satd8,
     intra8_satd,
     levels,
+    candidates,
     luma_edge,
     chroma_edge,
     weak_luma,
@@ -853,6 +855,20 @@ impl DspFns {
         (self.intra16_levels)(src, pred, q, out)
     }
 
+    /// Return the mask from [`Self::inter_levels`] but store unquantized,
+    /// raster-order coefficients for those blocks. A second quantizer can
+    /// then refine the levels without repeating the forward transform.
+    #[inline]
+    pub fn inter_candidates(
+        &self,
+        src: &Luma16,
+        pred: &Luma16,
+        q: Quant4,
+        out: &mut [Block; 16],
+    ) -> u16 {
+        (self.candidates)(src, pred, q, out)
+    }
+
     /// Subtract, transform and quantize sixteen 4×4 luma blocks in H.264
     /// syntax order. Only blocks marked nonzero in the return mask are written.
     #[inline]
@@ -898,17 +914,21 @@ fn chroma_levels(src: &Chroma8, pred: &Chroma8, q: Quant4, out: &mut [Block; 4])
 }
 
 fn levels(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
-    luma_levels(src, pred, q, out, None)
+    luma_levels::<false>(src, pred, q, out, None)
+}
+
+fn candidates(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
+    luma_levels::<true>(src, pred, q, out, None)
 }
 
 fn intra16_levels(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> (Block, u16) {
     let mut dc = [0; 16];
-    let mask = luma_levels(src, pred, q, out, Some(&mut dc));
+    let mask = luma_levels::<false>(src, pred, q, out, Some(&mut dc));
     (dc, mask)
 }
 
 #[inline]
-fn luma_levels(
+fn luma_levels<const RAW: bool>(
     src: &Luma16,
     pred: &Luma16,
     q: Quant4,
@@ -928,7 +948,7 @@ fn luma_levels(
         }
         let values = q.apply(coeff);
         if values != [0; 16] {
-            *dst = values;
+            *dst = if RAW { coeff } else { values };
             mask |= 1 << i;
         }
     }
@@ -983,11 +1003,26 @@ fn fused_levels_match_separate_operations() {
             ] {
                 let mut x = [[9; 16]; 16];
                 let mut y = x;
-                assert_eq!(
-                    levels(a, b, q, &mut x),
-                    DspFns::detect().inter_levels(a, b, q, &mut y)
-                );
+                let mask = levels(a, b, q, &mut x);
+                assert_eq!(mask, DspFns::detect().inter_levels(a, b, q, &mut y));
                 assert_eq!(x, y);
+                // A second quantizer needs the original transform only where
+                // the ordinary scalar pass would have written a block.
+                let mut raw = [[9; 16]; 16];
+                let mut actual = raw;
+                assert_eq!(mask, DspFns::scalar().inter_candidates(a, b, q, &mut raw));
+                assert_eq!(
+                    mask,
+                    DspFns::detect().inter_candidates(a, b, q, &mut actual)
+                );
+                assert_eq!(raw, actual);
+                for (i, coeff) in raw.into_iter().enumerate() {
+                    if mask & (1 << i) == 0 {
+                        assert_eq!(coeff, [9; 16]);
+                    } else {
+                        assert_eq!(q.apply(coeff), x[i]);
+                    }
+                }
                 let mut x = [[9; 16]; 16];
                 let mut y = x;
                 assert_eq!(

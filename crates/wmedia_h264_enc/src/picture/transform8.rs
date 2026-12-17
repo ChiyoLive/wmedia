@@ -93,64 +93,12 @@ pub(super) fn encode(
 fn trellis(coeff: &[i32; 64], qp: u8, state: &super::cabac::State, weight: u8) -> [i32; 64] {
     let f = &FACTORS[usize::from(qp % 6)];
     let exp = qp / 6;
-    let lambda = super::rdo::price_q8(qp) as i64 * i64::from(weight);
-    let rate = |bits: i64| (lambda * bits + 2048) >> 12;
-    let mut raster = [0; 64];
-    // Quantize in raster order first. The inexpensive all-zero check
-    // avoids scanning smooth predictions, and sparse tails cost no bins.
-    let levels: [i32; 64] =
+    let levels =
         std::array::from_fn(|i| (coeff[i].abs() * f.mul[i] + (1 << (15 + exp))) >> (16 + exp));
-    if levels == [0; 64] {
-        return raster;
-    }
-    let tail = SCAN.iter().rposition(|&i| levels[i] != 0).unwrap();
-    let mut prefix = 0;
-    let mut best = 0;
-    let mut end = None;
-    for (pos, &i) in SCAN[..=tail].iter().enumerate() {
-        let v = coeff[i].abs();
-        let nearest = levels[i];
-        let [zero, more, last] = state.flags8(pos);
-        if nearest == 0 {
-            prefix += rate(zero);
-            continue;
-        }
+    super::trellis::Price::new(state, qp, weight).search(coeff, levels, &SCAN, |i, v| {
         let step = i64::from(f.scale[i]) << exp;
-        let square = NORM[i % 4] * NORM[(i / 8) % 4] * step * step;
-        let score = |n: i32| {
-            let x = i64::from(n);
-            ((x * x * square + (1 << 17)) >> 18) - 2 * x * i64::from(v) * step
-                + rate(state.magnitude8(n as u32))
-        };
-        let mut level = nearest;
-        let mut value = score(level);
-        if level > 1 {
-            let lower = score(level - 1);
-            if lower < value {
-                level -= 1;
-                value = lower;
-            }
-        }
-        let signed = level * coeff[i].signum();
-        if prefix + value + rate(last) < best {
-            best = prefix + value + rate(last);
-            end = Some((pos, signed));
-        }
-        if value + rate(more) < rate(zero) {
-            raster[i] = signed;
-            prefix += value + rate(more);
-        } else {
-            prefix += rate(zero);
-        }
-    }
-    let Some((pos, level)) = end else {
-        return [0; 64];
-    };
-    raster[SCAN[pos]] = level;
-    for &i in &SCAN[pos + 1..tail + 1] {
-        raster[i] = 0;
-    }
-    raster
+        (NORM[i % 4] * NORM[i / 8 % 4] * step * step, v * step)
+    })
 }
 
 fn encode_block(
@@ -391,7 +339,7 @@ fn priced_scan_matches_exhaustive_short_prefixes() {
                 };
                 let mut total = 0;
                 for (pos, &i) in SCAN[..=end].iter().enumerate() {
-                    let [zero, more, last] = state.flags8(pos);
+                    let [zero, more, last] = state.flags::<64>(pos);
                     if levels[i] == 0 {
                         total += price(zero);
                     } else {
@@ -400,7 +348,11 @@ fn priced_scan_matches_exhaustive_short_prefixes() {
                             >> 18)
                             - 2 * i64::from(coeff[i]) * scale;
                         total += price(if pos == end { last } else { more })
-                            + price(state.magnitude8(levels[i].unsigned_abs()));
+                            + price(
+                                state
+                                    .magnitude_prices::<64>()
+                                    .cost(levels[i].unsigned_abs()),
+                            );
                     }
                 }
                 total
