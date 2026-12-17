@@ -27,10 +27,116 @@ pub(super) static TABLE: DspFns = DspFns {
     weak_luma,
     integer16,
     fractional_sad: sad,
+    block_error: None,
     diamond_costs: Some(diamond_costs),
     sparse_search: Some(sparse_search),
     axial_costs: Some(axial_costs),
 };
+
+pub(super) static DOT: DspFns = DspFns {
+    block_error: Some(block_error),
+    rms_mb: dot_rms,
+    ..TABLE
+};
+
+fn dot_rms(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
+    // SAFETY: selected only for a CPU with NEON and dot product support.
+    unsafe { quadrant_dot(a, b) }
+}
+
+#[target_feature(enable = "dotprod")]
+fn quadrant_dot(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
+    // Two lanes per 8x8 quadrant. Alternate accumulators to avoid a
+    // dependency between consecutive rows.
+    let half = |start: usize| {
+        let mut even = vdupq_n_u32(0);
+        let mut odd = even;
+        let error = |y: usize| {
+            // SAFETY: each row contains 16 bytes.
+            unsafe { vabdq_u8(vld1q_u8(a[y].as_ptr()), vld1q_u8(b[y].as_ptr())) }
+        };
+        for j in (start..start + 8).step_by(2) {
+            let p = error(j);
+            let q = error(j + 1);
+            even = vdotq_u32(even, p, p);
+            odd = vdotq_u32(odd, q, q);
+        }
+        vaddq_u32(even, odd)
+    };
+    scaled_roots(vpaddq_u32(half(0), half(8)))
+}
+
+fn block_error(a: Plane8<'_>, b: Plane8<'_>, dst: Option<(&mut [u8], usize)>, limit: u32) -> u32 {
+    let n = a.width;
+    debug_assert_eq!([a.height, b.width, b.height], [n; 3]);
+    debug_assert!(
+        dst.as_ref()
+            .is_none_or(|(data, pitch)| { *pitch >= n && data.len() >= (n - 1) * pitch + n })
+    );
+    // SAFETY: Only the dot-product dispatch table uses this kernel.
+    // Both inputs and the optional output cover the same checked square.
+    unsafe {
+        match (a.width, dst) {
+            (16, Some((pixels, stride))) => dot_rows::<16, true>(a, b, pixels, stride, limit),
+            (8, Some((pixels, stride))) => dot_rows::<8, true>(a, b, pixels, stride, limit),
+            (16, None) => dot_rows::<16, false>(a, b, &mut [], 0, limit),
+            (8, None) => dot_rows::<8, false>(a, b, &mut [], 0, limit),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_rows<const N: usize, const COPY: bool>(
+    a: Plane8<'_>,
+    b: Plane8<'_>,
+    dst: &mut [u8],
+    stride: usize,
+    limit: u32,
+) -> u32 {
+    // Even a full 16×16 block contributes at most 256 × 255².
+    let mut acc = vdupq_n_u32(0);
+    let mut other = acc;
+    for y in (0..N).step_by(2) {
+        // SAFETY: every access is one complete row of the verified square.
+        // Chroma packs two independent rows without reading any padding.
+        unsafe {
+            if N == 16 {
+                for j in y..y + 2 {
+                    let src = vld1q_u8(a.data.as_ptr().add(j * a.stride));
+                    let pred = vld1q_u8(b.data.as_ptr().add(j * b.stride));
+                    let d = vabdq_u8(src, pred);
+                    if j == y {
+                        acc = vdotq_u32(acc, d, d);
+                    } else {
+                        other = vdotq_u32(other, d, d);
+                    }
+                    if COPY {
+                        vst1q_u8(dst.as_mut_ptr().add(j * stride), pred);
+                    }
+                }
+            } else {
+                let load = |p: Plane8<'_>| {
+                    vcombine_u8(
+                        vld1_u8(p.data.as_ptr().add(y * p.stride)),
+                        vld1_u8(p.data.as_ptr().add((y + 1) * p.stride)),
+                    )
+                };
+                let pred = load(b);
+                let d = vabdq_u8(load(a), pred);
+                acc = vdotq_u32(acc, d, d);
+                if COPY {
+                    vst1_u8(dst.as_mut_ptr().add(y * stride), vget_low_u8(pred));
+                    vst1_u8(dst.as_mut_ptr().add((y + 1) * stride), vget_high_u8(pred));
+                }
+            }
+        }
+        if COPY && y == 0 && vaddvq_u32(vaddq_u32(acc, other)) > limit {
+            break;
+        }
+    }
+    vaddvq_u32(vaddq_u32(acc, other))
+}
 
 fn sparse_search(samples: [[u8; 4]; 4], r: Window<'_>) -> [i32; 2] {
     assert!(r.plane.width - r.col >= 22 && r.plane.height - r.row >= 22);

@@ -180,6 +180,29 @@ mod native {
             group.bench_function("mb_scaled_rms", |b| {
                 b.iter(|| black_box(table).scaled_rms_16x16(black_box(&src), black_box(&dst)))
             });
+            let a = Plane {
+                data: &bytes[1..],
+                stride: 32,
+            };
+            let p = Plane {
+                data: &bytes,
+                stride: 32,
+            };
+            let mut pixels = [0; 256];
+            for (name, limit) in [("copy_ssd", u32::MAX), ("copy_ssd_reject", 500)] {
+                group.bench_function(name, |b| {
+                    b.iter(|| {
+                        black_box(table)
+                            .block_error::<16>(
+                                black_box(a),
+                                black_box(p),
+                                Some((black_box(&mut pixels), 16)),
+                                black_box(limit),
+                            )
+                            .unwrap()
+                    })
+                });
+            }
             let q = h264::Quant4::new([13107, 8066, 5243], 20).unwrap();
             let mut levels = [[0; 16]; 16];
             group.bench_function("inter_levels", |b| {

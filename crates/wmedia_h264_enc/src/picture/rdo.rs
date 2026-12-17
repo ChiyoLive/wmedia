@@ -115,6 +115,20 @@ impl Component {
     }
 
     fn distortion<const SIDE: usize>(&self, src: Plane<'_>, x: usize, y: usize) -> u32 {
+        if x + SIDE <= self.width && y + SIDE <= self.height {
+            let origin = Plane {
+                data: &src.data[y * src.stride + x..],
+                stride: src.stride,
+            };
+            let pred = Plane {
+                data: &self.pixels[y * self.stride + x..],
+                stride: self.stride,
+            };
+            return self
+                .dsp
+                .block_error::<SIDE>(origin, pred, None, u32::MAX)
+                .expect("valid RDO square");
+        }
         let width = SIDE.min(self.width - x);
         let mut sum = 0;
         for j in y..(y + SIDE).min(self.height) {

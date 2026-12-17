@@ -443,3 +443,87 @@ fn integer_sad_rejects_at_group_boundaries_without_reading_stride_padding() {
         }
     }
 }
+
+// Complete squares with independent, unpadded last rows. Only a full
+// measurement at or below the limit promises a usable prediction.
+fn check_error<const N: usize>(a: &[u8], b: &[u8], limit: u32) {
+    let len = |stride| (N - 1) * stride + N;
+    let src = Plane {
+        data: &a[..len(25)],
+        stride: 25,
+    };
+    let pred = Plane {
+        data: &b[..len(19)],
+        stride: 19,
+    };
+    let mut sum = 0;
+    let mut expected = vec![0x5a; len(21)];
+    for y in 0..N {
+        for x in 0..N {
+            let pixel = pred.data[y * 19 + x];
+            expected[y * 21 + x] = pixel;
+            sum += u32::from(src.data[y * 25 + x].abs_diff(pixel)).pow(2);
+        }
+    }
+    for dsp in [DspFns::scalar(), DspFns::detect()] {
+        assert_eq!(dsp.block_error::<N>(src, pred, None, u32::MAX), Some(sum));
+        for bound in [sum, sum.saturating_sub(1), limit] {
+            let measured = dsp.block_error::<N>(src, pred, None, bound).unwrap();
+            let mut dst = vec![0x5a; expected.len()];
+            let error = dsp
+                .block_error::<N>(src, pred, Some((&mut dst, 21)), bound)
+                .unwrap();
+            if sum <= bound {
+                assert_eq!(measured, sum);
+                assert_eq!(error, sum);
+                assert_eq!(dst, expected);
+            } else {
+                assert!(measured > bound && measured <= sum);
+                assert!(error > bound && error <= sum);
+            }
+        }
+    }
+}
+
+#[test]
+fn block_error_validates_all_three_footprints() {
+    check_error::<16>(&[0; LEN], &[255; LEN], 0);
+    check_error::<8>(&[255; LEN], &[0; LEN], u32::MAX);
+    check_error::<8>(&[128; LEN], &[128; LEN], 0);
+    let good = Plane {
+        data: &[0; 256],
+        stride: 16,
+    };
+    let short = Plane {
+        data: &[0; 255],
+        stride: 16,
+    };
+    let dsp = DspFns::detect();
+    let mut dst = [9; 256];
+    assert_eq!(dsp.block_error::<16>(short, good, None, 0), None);
+    assert_eq!(dsp.block_error::<16>(good, short, None, 0), None);
+    assert_eq!(dsp.block_error::<4>(good, good, None, 0), None);
+    for stride in [15, 17, usize::MAX] {
+        assert_eq!(
+            dsp.block_error::<16>(good, good, Some((&mut dst, stride)), 0),
+            None
+        );
+    }
+    assert_eq!(
+        dsp.block_error::<16>(good, good, Some((&mut dst[..255], 16)), 0),
+        None
+    );
+    assert_eq!(dst, [9; 256]);
+}
+
+proptest! {
+    #[test]
+    fn squared_error_matches_pixels(
+        a in prop::collection::vec(any::<u8>(), LEN),
+        b in prop::collection::vec(any::<u8>(), LEN),
+        limit in 0..2_000_000u32,
+    ){
+        check_error::<16>(&a,&b,limit);
+        check_error::<8>(&a,&b,limit);
+    }
+}

@@ -67,6 +67,7 @@ pub enum Sampling {
     Staggered,
 }
 
+type BlockError = fn(Plane8<'_>, Plane8<'_>, Option<(&mut [u8], usize)>, u32) -> u32;
 type DiamondCosts = fn(Plane8<'_>, Window<'_>, usize) -> [u16; 4];
 type SparseSearch = fn([[u8; 4]; 4], Window<'_>) -> [i32; 2];
 type ChromaLevels = fn(&Chroma8, &Chroma8, Quant4, &mut [Block; 4]) -> ([i32; 4], u8);
@@ -80,6 +81,7 @@ type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 /// Function table selected once when opening an encoder. Kernels operate on
 /// validated blocks, without indirect calls inside the pixel loop.
 pub struct DspFns {
+    block_error: Option<BlockError>,
     diamond_costs: Option<DiamondCosts>,
     sparse_search: Option<SparseSearch>,
     axial_costs: Option<AxialCosts>,
@@ -109,6 +111,7 @@ pub struct DspFns {
 }
 
 static SCALAR: DspFns = DspFns {
+    block_error: None,
     diamond_costs: None,
     sparse_search: None,
     axial_costs: None,
@@ -138,6 +141,54 @@ static SCALAR: DspFns = DspFns {
 };
 
 impl DspFns {
+    /// Sum squared differences over 8×8 or 16×16 samples. Each plane
+    /// starts at the top left of the square. When given a destination and
+    /// its stride in bytes, copy the prediction there while measuring.
+    ///
+    /// A result above `limit` may be partial. Discard the destination in
+    /// that case. Return `None` for an unsupported side or invalid extent.
+    #[inline]
+    pub fn block_error<const N: usize>(
+        &self,
+        src: Plane<'_>,
+        pred: Plane<'_>,
+        dst: Option<(&mut [u8], usize)>,
+        limit: u32,
+    ) -> Option<u32> {
+        if N != 8 && N != 16 {
+            return None;
+        }
+        let a = Plane8::new(src, N, N)?;
+        let b = Plane8::new(pred, N, N)?;
+        if let Some((data, stride)) = &dst
+            && (*stride < N || (N - 1).checked_mul(*stride)?.checked_add(N)? > data.len())
+        {
+            return None;
+        }
+        if let Some(cost) = self.block_error {
+            return Some(cost(a, b, dst, limit));
+        }
+        let mut dst = dst;
+        let mut sum = [0u32; N];
+        for j in 0..N {
+            let x = &a.data[j * a.stride..][..N];
+            let y = &b.data[j * b.stride..][..N];
+            for i in 0..N {
+                sum[i] += u32::from(x[i].abs_diff(y[i])).pow(2);
+            }
+            if j == 1 {
+                let partial = sum.iter().sum();
+                if partial > limit {
+                    return Some(partial);
+                }
+            }
+            if let Some((data, stride)) = &mut dst {
+                data[j * *stride..][..N].copy_from_slice(y);
+            }
+        }
+        Some(sum.iter().sum())
+    }
+
     /// Portable reference implementation for differential testing.
     pub fn scalar() -> &'static Self {
         &SCALAR
@@ -151,6 +202,9 @@ impl DspFns {
         }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if std::arch::is_aarch64_feature_detected!("neon") {
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                return &neon::DOT;
+            }
             return &neon::TABLE;
         }
         Self::scalar()

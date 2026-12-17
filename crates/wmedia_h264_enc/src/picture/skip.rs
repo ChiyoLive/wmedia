@@ -266,20 +266,15 @@ impl Component {
                 }
                 return Some(error);
             }
-            let mut sums = [0u32; N];
-            for j in 0..N {
-                let a = &src.data[(y + j) * src.stride + x..][..N];
-                let b = &reference.pixels.data[(ry + j) * reference.stride + rx..][..N];
-                for i in 0..N {
-                    sums[i] += u32::from(a[i].abs_diff(b[i])).pow(2);
-                }
-                if j == 1 && sums.iter().sum::<u32>() > limit {
-                    return None;
-                }
-                self.pixels[(y + j) * self.stride + x..][..N].copy_from_slice(b);
-            }
-            error = sums.iter().sum();
-            return (error <= limit).then_some(error);
+            self.test_block::<N>(
+                src,
+                [x, y],
+                Plane {
+                    data: &reference.pixels.data[ry * reference.stride + rx..],
+                    stride: reference.stride,
+                },
+                limit,
+            )
         } else if N == 16 {
             let mut pred = [[0; 16]; 16];
             let pos = [
@@ -290,39 +285,47 @@ impl Component {
                 .dsp
                 .luma_16x16(reference.coded(), pos, &mut pred)
                 .expect("validated skip");
-            for (j, line) in pred.iter().enumerate() {
-                let start = (y + j) * src.stride + x;
-                let row = &src.data[start..][..16];
-                error += row
-                    .iter()
-                    .zip(line)
-                    .map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2))
-                    .sum::<u32>();
-                if error > limit {
-                    return None;
-                }
-                let start = (y + j) * self.stride + x;
-                self.pixels[start..start + 16].copy_from_slice(line);
-            }
+            self.test_block::<16>(
+                src,
+                [x, y],
+                Plane {
+                    data: pred.as_flattened(),
+                    stride: 16,
+                },
+                limit,
+            )
         } else {
             // A fractional skip vector requires an uncropped block.
             let pred = reference.predict_chroma_mb(x, y, mv);
-            for (j, line) in pred.iter().enumerate() {
-                let start = (y + j) * src.stride + x;
-                let row = &src.data[start..start + 8];
-                error += row
-                    .iter()
-                    .zip(line)
-                    .map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2))
-                    .sum::<u32>();
-                if error > limit {
-                    return None;
-                }
-                let start = (y + j) * self.stride + x;
-                self.pixels[start..start + 8].copy_from_slice(line);
-            }
+            self.test_block::<8>(
+                src,
+                [x, y],
+                Plane {
+                    data: pred.as_flattened(),
+                    stride: 8,
+                },
+                limit,
+            )
         }
-        Some(error)
+    }
+
+    #[inline]
+    fn test_block<const N: usize>(
+        &mut self,
+        src: Plane<'_>,
+        [x, y]: [usize; 2],
+        pred: Plane<'_>,
+        limit: u32,
+    ) -> Option<u32> {
+        let origin = Plane {
+            data: &src.data[y * src.stride + x..],
+            stride: src.stride,
+        };
+        let dst = &mut self.pixels[y * self.stride + x..];
+        let value = self
+            .dsp
+            .block_error::<N>(origin, pred, Some((dst, self.stride)), limit)?;
+        (value <= limit).then_some(value)
     }
 }
 
