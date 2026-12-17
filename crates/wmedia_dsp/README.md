@@ -16,6 +16,8 @@ The `scaled_rms_16x16` kernel returns four integer costs in quadrant order. Each
 
 On NEON, `sparse_search` searches an 8×8 luma quadrant using its 16 even-row, even-column samples. The three successive diamond steps can move the centre by at most seven whole pixels. The caller checks motion range and macroblock boundaries. The DSP validates the full 22×22 footprint and returns `None` if this search needs a border fallback or the kernel is unavailable.
 
+`luma_cross` shares six-tap filters across a 16×16 prediction and its left, right, up and down neighbours one quarter sample away. The NEON kernel needs three extra samples on every side. If the position or CPU is unsupported, it returns `false` and the caller evaluates individual predictions with `luma_16x16`.
+
 `chroma_pixels` predicts an 8×8 region as eight rows of bytes (`Chroma8`). NEON shares horizontal interpolation between rows when the full 9×9 footprint fits. The edge path reuses the 4×4 predictor. Use `chroma_8x8` for the same prediction as four raster-ordered blocks of integers.
 
 `chroma_levels` accepts a `Chroma8` source, a `Chroma8` prediction and the encoder's `Quant4` factors. It returns four unquantized DC terms for the separate 2×2 Hadamard transform and a mask of tiles with nonzero quantized AC. Bit zero refers to the top left, followed by the top right, bottom left and bottom right. Marked tiles have zero in their DC slot. Unmarked output tiles keep their previous contents.

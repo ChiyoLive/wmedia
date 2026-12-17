@@ -111,6 +111,24 @@ mod native {
                         .unwrap()
                 })
             });
+            let mut cross = [[[0u8; 16]; 16]; 5];
+            for (name, pos) in [
+                ("cross_integer", [32, 32]),
+                ("cross_quarter", [33, 34]),
+                ("cross_diagonal", [34, 34]),
+            ] {
+                if table.luma_cross(reference, pos, &mut cross) {
+                    group.bench_function(name, |b| {
+                        b.iter(|| {
+                            black_box(table).luma_cross(
+                                black_box(reference),
+                                black_box(pos),
+                                black_box(&mut cross),
+                            )
+                        })
+                    });
+                }
+            }
             group.bench_function("mb_satd", |b| {
                 b.iter(|| black_box(table).satd_16x16(black_box(&src), black_box(&dst)))
             });

@@ -527,3 +527,36 @@ proptest! {
         check_error::<8>(&a,&b,limit);
     }
 }
+
+proptest! {
+    #[test]
+    fn shared_quarter_predictions_match_scalar(
+        data in prop::collection::vec(any::<u8>(), LEN),
+    ){
+        let plane=view(&data,STRIDE,SIDE,SIDE);
+        let scalar=DspFns::scalar();
+        let table=DspFns::detect();
+        let mut blocks=[[[0;16];16];5];
+        for pos in [[0,0],[11,12],[12,11],[20,14],[12,20],[usize::MAX,0]]{
+            prop_assert!(!table.luma_cross(plane,pos,&mut blocks));
+        }
+        for dy in 0..4{
+            for dx in 0..4{
+                let (x,y)=(16+dx,16+dy);
+                prop_assert!(!scalar.luma_cross(plane,[x,y],&mut blocks));
+                let shared=table.luma_cross(plane,[x,y],&mut blocks);
+                #[cfg(all(target_arch="aarch64",target_endian="little"))]
+                if std::arch::is_aarch64_feature_detected!("neon"){
+                    prop_assert_eq!(shared,!matches!((dx,dy),(0,2)|(2,0)));
+                }
+                if shared{
+                    for (block,pos) in blocks.iter().zip([[x,y],[x-1,y],[x+1,y],[x,y-1],[x,y+1]]){
+                        let mut expected=[[0;16];16];
+                        scalar.luma_16x16(plane,pos,&mut expected).unwrap();
+                        prop_assert_eq!(block,&expected);
+                    }
+                }
+            }
+        }
+    }
+}

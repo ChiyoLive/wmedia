@@ -114,15 +114,25 @@ impl Picture {
         let reference = &p.reference.y;
         let coded = reference.coded();
         let rms = self.search_policy.paired_rms && qp >= 20;
-        let score = |v: Mv, dst: &mut Luma16| {
-            let pos = [
+        let pos = |v: Mv| {
+            [
                 (x as i32 * 4 + v.0) as usize,
                 ((y + reference.origin) as i32 * 4 + v.1) as usize,
-            ];
-            reference
-                .dsp
-                .luma_16x16(coded, pos, dst)
-                .expect("bounded motion candidate");
+            ]
+        };
+        let cross = self.search_policy.satd_refinement == Some(0)
+            && reference.dsp.luma_cross(
+                coded,
+                pos(p.mv[0]),
+                trial.candidates.first_chunk_mut().unwrap(),
+            );
+        let score = |v: Mv, dst: &mut Luma16, ready: bool| {
+            if !ready {
+                reference
+                    .dsp
+                    .luma_16x16(coded, pos(v), dst)
+                    .expect("bounded motion candidate");
+            }
             if rms {
                 // At coarse QPs a prediction error can survive in both
                 // pictures. Price it more heavily relative to motion bits.
@@ -137,7 +147,7 @@ impl Picture {
         };
         let mut candidates = [(Mv::default(), [0; 4]); MAX_CANDIDATES];
         let mut count = 1;
-        candidates[0] = (p.mv[0], score(p.mv[0], &mut trial.candidates[0]));
+        candidates[0] = (p.mv[0], score(p.mv[0], &mut trial.candidates[0], cross));
         let distortion = candidates[0].1.iter().sum::<u32>();
         if distortion == 0 && p.mv[0] == p.skip {
             return clear(p);
@@ -150,9 +160,27 @@ impl Picture {
                     .contains(&((y + reference.origin) as i32 * 4 + v.1))
         };
         let costs = candidates[0].1;
-        let mut add = |v| {
+        // Preserve candidate order for ties. Slots 1..=4 in the batched
+        // predictor belong to the four neighbours, even when a skip or
+        // zero vector nominates one of them before the refinement loop.
+        let mut next = if cross { 5 } else { 1 };
+        let mut slots = [0usize; MAX_CANDIDATES];
+        let mut add = |v: Mv| {
             if valid(v) && !candidates[..count].iter().any(|(m, _)| *m == v) {
-                candidates[count] = (v, score(v, &mut trial.candidates[count]));
+                let slot = if cross {
+                    match v.minus(p.mv[0]) {
+                        Mv(-1, 0) => 1,
+                        Mv(1, 0) => 2,
+                        Mv(0, -1) => 3,
+                        Mv(0, 1) => 4,
+                        _ => next,
+                    }
+                } else {
+                    next
+                };
+                candidates[count] = (v, score(v, &mut trial.candidates[slot], slot != next));
+                slots[count] = slot;
+                next += usize::from(slot == next);
                 count += 1;
             }
         };
@@ -320,7 +348,7 @@ impl Picture {
                 for i in 0..4 {
                     if covers(i) {
                         let v = candidates[winner].0;
-                        selected[i] = winner;
+                        selected[i] = slots[winner];
                         motion[i] = v;
                         delta[i] = v.minus(pred);
                     }

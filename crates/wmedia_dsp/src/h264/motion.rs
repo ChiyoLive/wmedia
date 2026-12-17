@@ -81,6 +81,7 @@ type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 /// Function table selected once when opening an encoder. Kernels operate on
 /// validated blocks, without indirect calls inside the pixel loop.
 pub struct DspFns {
+    luma_cross: Option<fn(Window<'_>, &mut [Luma16; 5]) -> bool>,
     block_error: Option<BlockError>,
     diamond_costs: Option<DiamondCosts>,
     sparse_search: Option<SparseSearch>,
@@ -111,6 +112,7 @@ pub struct DspFns {
 }
 
 static SCALAR: DspFns = DspFns {
+    luma_cross: None,
     block_error: None,
     diamond_costs: None,
     sparse_search: None,
@@ -141,6 +143,26 @@ static SCALAR: DspFns = DspFns {
 };
 
 impl DspFns {
+    /// Produce a 16x16 luma prediction and the four one-quarter-pixel
+    /// neighbours in left, right, up, down order if a shared kernel exists.
+    /// Returns false for unsupported positions or CPUs. In that case,
+    /// use the ordinary single-block path.
+    #[inline]
+    pub fn luma_cross(
+        &self,
+        reference: Plane8<'_>,
+        position: [usize; 2],
+        dst: &mut [Luma16; 5],
+    ) -> bool {
+        let Some(kernel) = self.luma_cross else {
+            return false;
+        };
+        let Some(r) = reference.window(position, 2, 16, 16) else {
+            return false;
+        };
+        kernel(r, dst)
+    }
+
     /// Sum squared differences over 8×8 or 16×16 samples. Each plane
     /// starts at the top left of the square. When given a destination and
     /// its stride in bytes, copy the prediction there while measuring.

@@ -28,6 +28,7 @@ pub(super) static TABLE: DspFns = DspFns {
     integer16,
     fractional_sad: sad,
     block_error: None,
+    luma_cross: Some(luma_cross),
     diamond_costs: Some(diamond_costs),
     sparse_search: Some(sparse_search),
     axial_costs: Some(axial_costs),
@@ -136,6 +137,128 @@ unsafe fn dot_rows<const N: usize, const COPY: bool>(
         }
     }
     vaddvq_u32(vaddq_u32(acc, other))
+}
+
+fn luma_cross(r: Window<'_>, dst: &mut [super::Luma16; 5]) -> bool {
+    // Axial half-pixels straddle a different set of six-tap windows.
+    if matches!((r.dx, r.dy), (2, 0) | (0, 2)) || r.col < 3 || r.row < 3 || !r.interior(16, 16) {
+        return false;
+    }
+    // SAFETY: selected for NEON and source includes taps from -3 to +18.
+    unsafe {
+        cross_rows(r, dst);
+    }
+    true
+}
+
+// SAFETY: r must allow a 22x22 read starting three pixels above and
+// to the left of the integer location. The CPU must support NEON.
+#[target_feature(enable = "neon")]
+unsafe fn cross_rows(r: Window<'_>, dst: &mut [super::Luma16; 5]) {
+    let stride = r.plane.stride;
+    let ptr = r.plane.data.as_ptr();
+    let load = |start: usize| {
+        // SAFETY: all calls stay on the checked 22x22 footprint.
+        unsafe { vld1q_u8(ptr.add(start)) }
+    };
+    let half = |start: usize, step: usize| half16(std::array::from_fn(|i| load(start + i * step)));
+    let mut put = |y: usize, blocks: [uint8x16_t; 5]| {
+        for (out, pred) in dst.iter_mut().zip(blocks) {
+            // SAFETY: each output row has 16 bytes.
+            unsafe {
+                vst1q_u8(out[y].as_mut_ptr(), pred);
+            }
+        }
+    };
+    let sx = usize::from(r.dx == 3);
+    let sy = usize::from(r.dy == 3);
+    let avg = |a, b| vrhaddq_u8(a, b);
+    if r.dy == 0 {
+        let mut prev = half(r.offset(sx, 0) - 3 * stride, stride);
+        for y in 0..16 {
+            let p = r.offset(0, y);
+            let h = half(p - 2, 1);
+            let v = half(p + sx - 2 * stride, stride);
+            let f = load(p + sx);
+            let blocks = if r.dx == 0 {
+                [
+                    f,
+                    avg(f, half(p - 3, 1)),
+                    avg(f, h),
+                    avg(f, prev),
+                    avg(f, v),
+                ]
+            } else {
+                let mut out = [avg(f, h), f, h, avg(prev, h), avg(v, h)];
+                if sx != 0 {
+                    out.swap(1, 2);
+                }
+                out
+            };
+            put(y, blocks);
+            prev = v;
+        }
+    } else if r.dx == 0 {
+        for y in 0..16 {
+            let p = r.offset(0, y + sy);
+            let v = half(r.offset(0, y) - 2 * stride, stride);
+            let f = load(p);
+            let mut out = [
+                avg(f, v),
+                avg(half(p - 3, 1), v),
+                avg(half(p - 2, 1), v),
+                f,
+                v,
+            ];
+            if sy != 0 {
+                out.swap(3, 4);
+            }
+            put(y, out);
+        }
+    } else {
+        // A single horizontal pass supplies the unrounded taps for
+        // the diagonal as well as either adjacent horizontal half.
+        let mut lo = [vdupq_n_s16(0); 6];
+        let mut hi = lo;
+        for k in 0..21 {
+            let start = (r.row + k - 2) * stride + r.col - 2;
+            let taps: [uint8x16_t; 6] = std::array::from_fn(|i| load(start + i));
+            lo[5] = six(taps.map(|x| vget_low_u8(x)));
+            hi[5] = six(taps.map(|x| vget_high_u8(x)));
+            if k >= 5 {
+                let y = k - 5;
+                let p = r.offset(0, y);
+                let d = vcombine_u8(diagonal(lo), diagonal(hi));
+                let horiz = |j: usize| {
+                    vcombine_u8(
+                        vqrshrun_n_s16::<5>(lo[j + 2]),
+                        vqrshrun_n_s16::<5>(hi[j + 2]),
+                    )
+                };
+                let vert = |i| half(p + i - 2 * stride, stride);
+                let h = horiz(sy);
+                let v = vert(sx);
+                let mut out = match (r.dx == 2, r.dy == 2) {
+                    (true, true) => [d, avg(v, d), avg(vert(1), d), avg(h, d), avg(horiz(1), d)],
+                    (true, false) => [avg(h, d), avg(h, v), avg(h, vert(1)), h, d],
+                    (false, true) => [avg(v, d), v, d, avg(v, h), avg(v, horiz(1))],
+                    (false, false) => {
+                        let f = load(p + sx + sy * stride);
+                        [avg(h, v), avg(f, v), avg(h, d), avg(f, h), avg(v, d)]
+                    }
+                };
+                if sx != 0 {
+                    out.swap(1, 2);
+                }
+                if sy != 0 {
+                    out.swap(3, 4);
+                }
+                put(y, out);
+            }
+            lo.copy_within(1.., 0);
+            hi.copy_within(1.., 0);
+        }
+    }
 }
 
 fn sparse_search(samples: [[u8; 4]; 4], r: Window<'_>) -> [i32; 2] {
