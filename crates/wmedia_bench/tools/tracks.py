@@ -16,7 +16,7 @@ from cpu_load import LoadGuard
 from corpus_manifest import DEFAULT, SPLITS, load, rate
 
 PRESETS = {name: Path(__file__).resolve().parents[1] / "presets" / f"{name}.json"
-           for name in ("mac-v1", "mac-lean", "mac-refresh", "mac-spatial")}
+           for name in ("mac-v1", "mac-lean", "mac-refresh", "mac-spatial", "mac-angles")}
 MODES = ("zero", "live", "recording")
 HEADER = ("mode,clip,point,side,pair,kbps,filler_kbps,wall_fps,cpu_s_per_s,rss_mib,"
           "encode_fps,p95_ms,p99_ms,late,psnr,ssim,vmaf,sha256").split(",")

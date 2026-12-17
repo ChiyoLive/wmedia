@@ -1,0 +1,21 @@
+{
+  "zero": {
+    "tools": "modes-angles",
+    "options": {
+      "ABR": "43,60,6,60",
+      "BALANCE_SLICES": "1",
+      "CAVLC_I16": "2",
+      "COARSE": "24,6",
+      "FAST_SEARCH_QP": "27",
+      "INTRA_PROBE": "12,0",
+      "INTER_PRICES": "12,8,19",
+      "MOVING_SKIP": "80,6,145,64",
+      "PARTITION_PROBE": "16,6,2",
+      "PROJECTED": "1",
+      "P_VECTOR_RATE": "10",
+      "QUIET": "64",
+      "SEARCH": "4,16,24",
+      "VBV_SKIP": "25,46,128,reserve"
+    }
+  }
+}

@@ -126,6 +126,13 @@ class TrackTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not include live"):
                 tracks.preset("mac-refresh", "live")
 
+    def test_angles_changes_only_directional_intra(self):
+        with patch.dict(os.environ, {}, clear=True):
+            tools, options = tracks.preset("mac-spatial", "zero")
+            self.assertEqual(tracks.preset("mac-angles", "zero"), (tools + "-angles", options))
+            with self.assertRaisesRegex(ValueError, "does not include live"):
+                tracks.preset("mac-angles", "live")
+
     def test_spatial_adds_only_the_unconditional_cavlc_probe(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(tracks.preset("mac-spatial", "zero", omit=["INTRA_PROBE"]),
