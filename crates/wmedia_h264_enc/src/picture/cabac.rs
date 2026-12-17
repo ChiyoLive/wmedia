@@ -141,7 +141,7 @@ impl State {
     // interval change as the writer without copying contexts or emitting bits.
     pub(super) fn skip_bits(&self, neighbours: [Option<Meta>; 2]) -> u64 {
         let model = self.models[skip_context(neighbours)];
-        let lps = u32::from(tables::LPS[usize::from(model >> 1)][(self.range as usize >> 6) & 3]);
+        let lps = lps_range(usize::from(model), self.range);
         let next = if model & 1 == 0 {
             lps
         } else {
@@ -185,6 +185,14 @@ fn skip_context(neighbours: [Option<Meta>; 2]) -> usize {
     11 + neighbours.into_iter().flatten().filter(|m| !m.skip).count()
 }
 
+#[inline]
+fn lps_range(model: usize, range: u32) -> u32 {
+    // Load all four buckets independently of the previous bin's range.
+    // Bits 6 and 7 of the range select one byte of this row.
+    let row = u32::from_le_bytes(tables::LPS[model >> 1]);
+    (row >> ((range >> 3) & 24)) & 255
+}
+
 pub(super) struct Writer<'a> {
     s: &'a mut State,
     w: &'a mut BitWriter,
@@ -222,8 +230,8 @@ impl Writer<'_> {
 
     #[inline(never)]
     fn emit_word(&mut self) {
-        // At most 31 pending shifts plus seven from renormalization,
-        // nine interval bits and one carry fit in 48 bits.
+        // At most 31 pending shifts, seven from renormalization, one
+        // bypass sign, nine interval bits and one carry fit in 49 bits.
         self.s.pending -= 32;
         let shift = self.s.pending + 9;
         let word = self.s.low >> shift;
@@ -246,23 +254,38 @@ impl Writer<'_> {
     }
 
     #[inline]
-    fn renorm(&mut self) {
+    fn renorm(&mut self, sign: Option<bool>) {
         // The range is in 2..=510, so at most seven shifts restore bit 8.
         let count = self.s.range.leading_zeros() - 23;
-        self.s.low <<= count;
         self.s.range <<= count;
-        self.advance(count as u8);
+        // The sign is a bypass bin, so it uses the normalized range
+        // without updating any model. Transfer both shifts together.
+        let shifts = count + u32::from(sign.is_some());
+        self.s.low <<= shifts;
+        if sign == Some(true) {
+            self.s.low += u64::from(self.s.range);
+        }
+        self.advance(shifts as u8);
     }
     #[inline]
-    fn bin(&mut self, ctx: usize, bit: bool) {
+    fn interval(&mut self, ctx: usize, bit: bool) {
         let model = usize::from(self.s.models[ctx]);
         self.s.models[ctx] = TRANSITION[model][usize::from(bit)];
-        let lps = u32::from(tables::LPS[model >> 1][(self.s.range as usize >> 6) & 3]);
+        let lps = lps_range(model, self.s.range);
         let mps = self.s.range - lps;
         let hit = model & 1 == usize::from(bit);
         self.s.low += if hit { 0 } else { u64::from(mps) };
         self.s.range = if hit { mps } else { lps };
-        self.renorm();
+    }
+    #[inline]
+    fn bin(&mut self, ctx: usize, bit: bool) {
+        self.interval(ctx, bit);
+        self.renorm(None);
+    }
+    #[inline]
+    fn zero_then_sign(&mut self, ctx: usize, negative: bool) {
+        self.interval(ctx, false);
+        self.renorm(Some(negative));
     }
     fn bypass(&mut self, bit: bool) {
         self.s.low *= 2;
@@ -288,7 +311,7 @@ impl Writer<'_> {
             self.s.low += u64::from(self.s.range);
             self.s.range = 2;
         }
-        self.renorm();
+        self.renorm(None);
         if end {
             let width = self.s.pending + 1;
             self.flush((self.s.low >> (width + 8)) as u32);
@@ -611,13 +634,7 @@ impl Writer<'_> {
             .iter()
             .rposition(|&v| v != 0)
             .expect("8x8 CBP implies nonzero");
-        for i in 0..=end.min(62) {
-            self.bin(279 + SIG[i], coeffs[i] != 0);
-            if coeffs[i] != 0 {
-                self.bin(last8(i), i == end);
-            }
-        }
-        self.levels(&coeffs[..=end], 303, 4);
+        self.significance::<64>(coeffs, end, |i| (279 + SIG[i], last8(i)), 303, 4);
     }
 
     pub fn residual(&mut self, coeffs: &[i32], left: bool, top: bool) -> u8 {
@@ -654,42 +671,149 @@ impl Writer<'_> {
             end.is_some(),
         );
         let Some(end) = end else { return 0 };
-        for (i, &v) in coeffs[..=end].iter().enumerate() {
-            if i == coeffs.len() - 1 {
-                break;
-            }
-            self.bin(sig + i, v != 0);
-            if v != 0 {
-                self.bin(last + i, i == end);
-            }
-        }
-        self.levels(&coeffs[..=end], level, cap)
+        self.significance::<16>(coeffs, end, |i| (sig + i, last + i), level, cap)
     }
 
-    fn levels(&mut self, coeffs: &[i32], level: usize, cap: usize) -> u8 {
-        let (mut ones, mut larger) = (0usize, 0usize);
-        for &v in coeffs.iter().rev().filter(|&&v| v != 0) {
+    // Compact the nonzero levels while coding the forward significance
+    // map. Magnitudes and signs then visit only those levels, in reverse.
+    #[inline]
+    fn significance<const N: usize>(
+        &mut self,
+        coeffs: &[i32],
+        end: usize,
+        contexts: impl Fn(usize) -> (usize, usize),
+        level: usize,
+        cap: usize,
+    ) -> u8 {
+        let mut values = [0; N];
+        let mut count = 0;
+        for (i, &v) in coeffs[..end].iter().enumerate() {
+            values[count] = v;
+            count += usize::from(v != 0);
+            let (sig, last) = contexts(i);
+            self.bin(sig, v != 0);
+            if v != 0 {
+                self.bin(last, false);
+            }
+        }
+        // The final scan position is implicitly significant.
+        if end + 1 < coeffs.len() {
+            let (sig, last) = contexts(end);
+            self.bin(sig, true);
+            self.bin(last, true);
+        }
+        values[count] = coeffs[end];
+        self.levels(&values[..=count], level, cap);
+        (count + 1) as u8
+    }
+
+    fn levels(&mut self, nonzero: &[i32], level: usize, cap: usize) {
+        let mut larger = 0;
+        for (seen, &v) in nonzero.iter().rev().enumerate() {
             let n = v.unsigned_abs();
-            self.bin(level + if larger == 0 { 1 + ones.min(3) } else { 0 }, n > 1);
+            debug_assert!(n != 0);
+            let first = level + if larger == 0 { 1 + seen.min(3) } else { 0 };
             if n == 1 {
-                ones += 1;
+                self.zero_then_sign(first, v < 0);
+                continue;
+            }
+            self.bin(first, true);
+            let ctx = level + 5 + larger.min(cap);
+            larger += 1;
+            for _ in 2..n.min(15) {
+                self.bin(ctx, true);
+            }
+            if n < 15 {
+                self.zero_then_sign(ctx, v < 0);
             } else {
-                let ctx = level + 5 + larger.min(cap);
-                for i in 2..=14 {
-                    self.bin(ctx, n > i);
-                    if n == i {
-                        break;
+                self.exp(n - 15, 0);
+                self.bypass(v < 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_scans_match_individual_significance_level_and_sign_bins() {
+    let mut actual = State::new(26, true);
+    let mut reference = actual.clone();
+    let (mut out, mut expected) = (BitWriter::default(), BitWriter::default());
+    let mut seed = 41u32;
+    for size in [4, 15, 16, 64] {
+        for end in 0..size {
+            for density in [0, 1, 7, 16] {
+                let mut block = [0; 64];
+                for (i, v) in block[..=end].iter_mut().enumerate() {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    if i == end || seed >> 28 < density {
+                        let magnitude = [1, 1, 2, 3, 14, 15, 16, 127][(seed >> 4) as usize % 8];
+                        *v = if seed & 1 == 0 { magnitude } else { -magnitude };
                     }
                 }
-                if n >= 15 {
-                    self.exp(n - 15, 0);
+                let ctx = |i| match size {
+                    4 => (149 + i, 210 + i),
+                    15 => (152 + i, 213 + i),
+                    16 => (134 + i, 195 + i),
+                    _ => (279 + SIG[i], last8(i)),
+                };
+                let (level, cap) = match size {
+                    4 => (257, 3),
+                    15 => (266, 4),
+                    16 => (247, 4),
+                    _ => (303, 4),
+                };
+                let mut writer = reference.writer(&mut expected);
+                if size == 64 {
+                    actual.writer(&mut out).residual8(&block);
+                } else {
+                    let count = actual
+                        .writer(&mut out)
+                        .residual(&block[..size], false, false);
+                    assert_eq!(
+                        usize::from(count),
+                        block.iter().filter(|&&v| v != 0).count()
+                    );
+                    writer.bin(
+                        match size {
+                            4 => 97,
+                            15 => 101,
+                            _ => 93,
+                        },
+                        true,
+                    );
                 }
-                larger += 1;
+                for (i, &v) in block[..size - 1].iter().take(end + 1).enumerate() {
+                    let (sig, last) = ctx(i);
+                    writer.bin(sig, v != 0);
+                    if v != 0 {
+                        writer.bin(last, i == end);
+                    }
+                }
+                let (mut ones, mut larger) = (0usize, 0usize);
+                for &v in block.iter().rev().filter(|&&v| v != 0) {
+                    let n = v.unsigned_abs();
+                    writer.bin(level + if larger == 0 { 1 + ones.min(3) } else { 0 }, n > 1);
+                    if n == 1 {
+                        ones += 1;
+                    } else {
+                        for i in 2..=n.min(14) {
+                            writer.bin(level + 5 + larger.min(cap), n > i);
+                        }
+                        if n >= 15 {
+                            writer.exp(n - 15, 0);
+                        }
+                        larger += 1;
+                    }
+                    writer.bypass(v < 0);
+                }
+                assert_eq!(actual.models, reference.models);
+                assert_eq!(actual.position(&out), reference.position(&expected));
             }
-            self.bypass(v < 0);
         }
-        (ones + larger) as u8
     }
+    actual.writer(&mut out).terminate(true);
+    reference.writer(&mut expected).terminate(true);
+    assert_eq!(out.finish_rbsp(), expected.finish_rbsp());
 }
 
 #[test]
@@ -770,7 +894,14 @@ fn word_carries_match_an_unbounded_interval_until_termination() {
                         low *= 2;
                         shifts += 1;
                     }
-                    s.writer(&mut actual).bin(ctx, bit);
+                    if !bit && seed & 4 != 0 {
+                        let sign = seed & 8 != 0;
+                        low = 2 * low + u128::from(sign) * u128::from(range);
+                        shifts += 1;
+                        s.writer(&mut actual).zero_then_sign(ctx, sign);
+                    } else {
+                        s.writer(&mut actual).bin(ctx, bit);
+                    }
                 }
                 assert_eq!(s.bit_len(&actual), start + shifts);
                 assert_eq!(s.range, range);
