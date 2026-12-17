@@ -1,5 +1,7 @@
 # wmedia_bench
 
+The [single-slice diagnostic](results/diagnostics/protocol.md) compares wmedia, rusty_h264, OpenH264 and the x264 CLI under matched I/P constraints. The same guide covers non-timed replay of four-slice streams with picture, motion and budget counters.
+
 The [frozen Apple M1 evaluation](results/freeze1/README.md) ([中文报告](results/freeze1/README.zh.md)) covers all 10 regression and 21 development clips. On the [eight validation inputs](results/freeze1/validation/README.md) ZeroLatency passed 2/8. Both Live candidates passed 1/8. Recording remains a replay control. Keep the six final test inputs sealed until Recording iteration is complete.
 
 Use `tracks.py --preset mac-v1` to reproduce ZeroLatency R15, Live R25 and Recording R20. The [mac-lean comparison](results/freeze1/lean/README.md) supplies a second Live preset. Its ZeroLatency variant missed a fixed speed gate and was excluded from validation. Unset other benchmark overrides first.

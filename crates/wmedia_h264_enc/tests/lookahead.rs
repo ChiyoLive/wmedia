@@ -1163,7 +1163,19 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
                         {
                             let costs = enc.residual_bits_q8().unwrap();
                             assert!(costs.iter().sum::<u64>() <= (p.data.len() as u64) * 2048);
-                            costs
+                            let stats = enc.picture_stats().unwrap();
+                            assert_eq!(costs, stats.residual_q8);
+                            assert_eq!(
+                                stats.blocks,
+                                size().width.get().div_ceil(16) * size().height.get().div_ceil(16)
+                            );
+                            assert!(stats.skips + stats.intra <= stats.blocks);
+                            assert!(stats.improvements <= stats.searches);
+                            assert!(stats.searches <= stats.blocks);
+                            if stats.bidirectional {
+                                assert_eq!(stats.intra, 0);
+                            }
+                            (costs, stats)
                         },
                     ));
                 }
@@ -1172,7 +1184,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             assert_eq!(output.len(), 108);
             #[cfg(feature = "residual-stats")]
             {
-                assert!(output.iter().any(|p| p.4[0] > 0));
+                assert!(output.iter().any(|p| p.4.0[0] > 0));
                 enc.reset().unwrap();
                 assert_eq!(enc.residual_bits_q8(), None);
             }

@@ -90,6 +90,11 @@ impl Job<'_> {
 }
 
 impl Band {
+    #[cfg(feature = "residual-stats")]
+    pub(super) fn collect_stats(&self, stats: &mut crate::PictureStats) {
+        self.current.collect_stats(stats);
+    }
+
     pub fn split(size: Video, count: std::num::NonZeroU8, high: bool) -> Result<Vec<Self>, Error> {
         let rows = size.height.get().div_ceil(16);
         let n = u32::from(count.get());
@@ -363,6 +368,8 @@ impl Inputs<'_> {
         } else {
             progressive_header(&mut writer, job.kind, job.qp, job.filter, cabac)?;
         }
+        #[cfg(feature = "residual-stats")]
+        current.reset_search_stats();
         let trial = if b {
             let past = if job.branch == crate::Branch::Right {
                 self.middle

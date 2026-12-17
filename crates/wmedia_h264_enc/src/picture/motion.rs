@@ -586,11 +586,17 @@ impl Picture {
         // to recover. Use the same QP scale as the partition decisions.
         let simple_limit =
             price * (width * height) as u32 / u32::from(self.search_policy.early_exit_divisor);
+        #[cfg(feature = "residual-stats")]
+        let seed_cost = lowest;
         for step in [16, 8, 4] {
             let mut prior = best;
             for _ in 0..self.search_policy.diamond_iterations {
                 if lowest <= simple_limit {
                     break;
+                }
+                #[cfg(feature = "residual-stats")]
+                {
+                    self.search_stats.rounds += 1;
                 }
                 let Mv(a, b) = best;
                 let neighbours = [
@@ -640,6 +646,11 @@ impl Picture {
                     break;
                 }
             }
+        }
+        #[cfg(feature = "residual-stats")]
+        {
+            self.search_stats.searches += 1;
+            self.search_stats.improvements += u32::from(lowest < seed_cost);
         }
         if !self.priced_search()
             && lowest != 0
@@ -700,6 +711,10 @@ impl Picture {
             }
         }
         if subpixel && lowest > simple_limit {
+            #[cfg(feature = "residual-stats")]
+            {
+                self.search_stats.refinements += 1;
+            }
             best = reference.refine(
                 source,
                 [x, y],

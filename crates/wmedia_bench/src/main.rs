@@ -277,6 +277,33 @@ impl Run {
                 write!(timings, ",{},{pending}", latency.as_nanos())?;
             }
             let qp = encoder.last_qp().ok_or("missing slice QP")?;
+            #[cfg(feature = "residual-stats")]
+            {
+                let s = encoder.picture_stats().ok_or("missing diagnostics")?;
+                let kind = match (idr, s.bidirectional, s.reference) {
+                    (true, _, _) => "I",
+                    (_, true, true) => "Bref",
+                    (_, true, false) => "B",
+                    (_, false, true) => "P",
+                    _ => "D",
+                };
+                let [intra, small, large, chroma] = s.residual_q8;
+                eprintln!(
+                    "picture,{t},{pts},{kind},{},{qp},{},{},{},{},{},{},{},{},{},{},{},{intra},{small},{large},{chroma}",
+                    s.initial_qp,
+                    s.retries,
+                    packet.data.len(),
+                    s.blocks,
+                    s.skips,
+                    s.intra,
+                    s.coded,
+                    s.large,
+                    s.searches,
+                    s.rounds,
+                    s.improvements,
+                    s.refinements,
+                );
+            }
             writeln!(timings, ",{qp}")?;
             t += 1;
             file.write_all(&packet.data)?;

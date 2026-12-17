@@ -50,3 +50,17 @@ python3 "$B/tools/ipreport.py" "$D/quality.csv" --timing "$D/speed.csv" --bd "$D
 Use one output per clip for long runs. Supply all quality paths to the report and repeat `--timing` for separate timing tables. Quality runs check FFmpeg header traces for profile, entropy, I/P structure, reference count, packet sizes and slice QPs. FFmpeg decodes every picture. wmedia additionally writes its internal reconstruction for a byte comparison. A `BufferExceeded` row preserves an incomplete curve. Require a four-point grid per side. Integrate log bitrate on each pair's overlapping quality interval using the original Rust PCHIP tool. A missing or invalid metric cannot support a relative bitrate claim. Two percentages against a common reference may cover different quality intervals.
 
 Time separately on an idle Mac. The default timing run covers QP 34. Use `--rc abr` for the third ABR point if every encoder returned a verified stream. Each group runs all engines in the listed order for that profile, then reverse order, then forward, under the same macOS load guard. Each process must reproduce its decoded stream hash. The report gives process medians including input, startup and output. Quality checks and header parsing are outside the timed run. Keep the load records alongside local timing data. A screen does not establish four-point speed or end-to-end latency.
+
+## Trace the original four-slice tracks
+
+Build a separate instrumented executable. Use a quality table from the **same encoder, preset and corpus**. The example reproduces the original tracks at this revision.
+
+```sh
+cargo build --release --locked --features rayon,residual-stats -p wmedia_bench --bin wmedia_bench
+cp target/release/wmedia_bench "$D/bin/stats"
+python3 "$B/tools/track_stats.py" "$B/results/freeze1/baseline/quality.csv" "$D/stats.csv" camera720 exvs --encoder "$D/bin/stats" --openh264 "$D/bin/ohbench"
+```
+
+The replay checks complete stream hashes and packet sizes. A budget failure records the prefix of committed pictures. The companion `.pictures.csv` reports credit after each packet in decode order, starting with a full one-second bucket. Credit uses exact fractional frame rates. Reference debt is descriptive and does not change the original gates. The encoder must never spend more credit than it has.
+
+Search counters cover accepted attempts and full-block forward searches only. B pictures may search the past anchor. An improvement counts a strictly better cost after the integer diamond. Residual counts use units of 1/256 bit, exclude headers, PCM payload, coded block patterns, QP deltas and escaping, and are estimates for CABAC. Skip, intra and coded flags do not form a partition. Keep these traces out of Git and never use this build for speed.

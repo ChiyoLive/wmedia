@@ -7,6 +7,8 @@ use dpb::{PictureId, References};
 mod lookahead;
 pub use lookahead::EncodingMode;
 mod picture;
+#[cfg(feature = "residual-stats")]
+pub use picture::PictureStats;
 mod quant;
 mod rate;
 mod slices;
@@ -75,6 +77,8 @@ pub struct H264Encoder {
     next_reference: u8,
     force: bool,
     last_qp: Option<u8>,
+    #[cfg(feature = "residual-stats")]
+    stats: PictureStats,
     id: u16,
     lookahead: Option<Box<lookahead::Lookahead>>,
     ready: Option<Packet<Video>>,
@@ -251,6 +255,8 @@ impl H264Encoder {
             next_reference: 1,
             force: false,
             last_qp: None,
+            #[cfg(feature = "residual-stats")]
+            stats: PictureStats::default(),
             id: 0,
             lookahead: None,
             ready: None,
@@ -315,22 +321,20 @@ impl H264Encoder {
         self.last_qp
     }
 
+    /// Diagnostics for the last committed output, or none before encoding or after reset.
+    #[cfg(feature = "residual-stats")]
+    pub fn picture_stats(&self) -> Option<PictureStats> {
+        self.last_qp.map(|_| self.stats)
+    }
+
     /// Committed CABAC residual costs in 1/256 bits on the last output.
     /// The entries are intra luma, inter 4×4 luma, inter 8×8 luma and chroma.
     /// Excludes block patterns, QP deltas, PCM, termination and NAL escaping.
     /// Returns None before output, after reset and for CAVLC.
     #[cfg(feature = "residual-stats")]
     pub fn residual_bits_q8(&self) -> Option<[u64; 4]> {
-        self.last_qp?;
-        (self.tools.entropy == Entropy::Cabac).then(|| {
-            let mut total = [0; 4];
-            for band in &self.bands {
-                for (sum, bits) in total.iter_mut().zip(band.displayed().residual_q8) {
-                    *sum += bits;
-                }
-            }
-            total
-        })
+        let stats = self.picture_stats()?;
+        (self.tools.entropy == Entropy::Cabac).then_some(stats.residual_q8)
     }
 
     /// Visible rows of the last successfully encoded frame, with padded strides.
@@ -480,6 +484,8 @@ impl H264Encoder {
         let peer_frame = peer.map(|p| p.frame.view());
         let mut next = None;
         let mut prepare = true;
+        #[cfg(feature = "residual-stats")]
+        let mut retries = 0;
         loop {
             let split = bands.len() > 1;
             let job = slices::Job {
@@ -566,6 +572,21 @@ impl H264Encoder {
                     // controller's base QP. Preserve genuine VBV retries.
                     let feedback = if qp == start { nominal } else { qp };
                     if self.rate.accept(&mut data, feedback, all_skip, idr) {
+                        #[cfg(feature = "residual-stats")]
+                        {
+                            // Snapshot before the DPB moves the accepted pictures.
+                            // A disposable P never replaces the displayed anchor.
+                            self.stats = PictureStats {
+                                bidirectional: matches!(kind, Slice::Bidirectional(_)),
+                                reference: nal_header & 0x60 != 0,
+                                initial_qp: start,
+                                retries,
+                                ..PictureStats::default()
+                            };
+                            for band in bands.iter() {
+                                band.collect_stats(&mut self.stats);
+                            }
+                        }
                         // Only accepted packets can start or end a recovery episode.
                         self.rate.skip_recovery = recovering
                             && self
@@ -577,6 +598,10 @@ impl H264Encoder {
                 } else if split && payload >= limit.saturating_mul(3) / 2 {
                     large_overshoot = true;
                 }
+            }
+            #[cfg(feature = "residual-stats")]
+            {
+                retries += 1;
             }
             if qp == 51 {
                 if !recovering

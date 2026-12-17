@@ -10,6 +10,10 @@ mod motion;
 use rdo::Basis;
 mod rdo;
 mod skip;
+#[cfg(feature = "residual-stats")]
+mod stats;
+#[cfg(feature = "residual-stats")]
+pub use stats::PictureStats;
 mod sub;
 mod transform8;
 use crate::Entropy;
@@ -47,6 +51,8 @@ pub(super) enum Trial {
 
 #[derive(Default, Clone, Copy)]
 struct Meta {
+    #[cfg(feature = "residual-stats")]
+    cavlc_bits: [u32; 2],
     qp: u8,
     pcm: bool,
     intra16: bool,
@@ -165,6 +171,8 @@ pub(super) struct Picture {
     motion: Vec<Option<[Mv; 4]>>,
     #[cfg(feature = "residual-stats")]
     pub(super) residual_q8: [u64; 4],
+    #[cfg(feature = "residual-stats")]
+    search_stats: stats::SearchStats,
     pub(crate) inter8_rate: u8,
     pub(crate) structural_rdo: u8,
     pub(crate) search_policy: crate::tuning::MotionTuning,
@@ -663,6 +671,8 @@ impl Picture {
             high: false,
             #[cfg(feature = "residual-stats")]
             residual_q8: [0; 4],
+            #[cfg(feature = "residual-stats")]
+            search_stats: stats::SearchStats::default(),
             inter8_rate: 0,
             structural_rdo: 0,
             search_policy: Default::default(),
@@ -1438,7 +1448,9 @@ impl Picture {
             }
         }
         #[cfg(feature = "residual-stats")]
-        let start = state.as_deref().map_or(0, |c| c.position(w));
+        let start = state
+            .as_deref()
+            .map_or_else(|| w.bit_len() as u64, |c| c.position(w));
         if let Some(block) = whole {
             if let Some(c) = state.as_mut() {
                 let mut writer = c.writer(w);
@@ -1501,7 +1513,9 @@ impl Picture {
             }
         }
         #[cfg(feature = "residual-stats")]
-        let chroma_start = state.as_deref().map_or(0, |c| c.position(w));
+        let chroma_start = state
+            .as_deref()
+            .map_or_else(|| w.bit_len() as u64, |c| c.position(w));
         if has_dc || has_ac {
             for (i, c) in chroma.iter().enumerate() {
                 if let Some(b) = &mut state {
@@ -1539,6 +1553,12 @@ impl Picture {
             };
             c.residual_q8[category] += chroma_start - start;
             c.residual_q8[3] += c.position(w) - chroma_start;
+        } else {
+            // A rejected trial replaces the entire macroblock metadata.
+            self.meta[idx].cavlc_bits = [
+                (chroma_start - start) as u32,
+                (w.bit_len() as u64 - chroma_start) as u32,
+            ];
         }
         Ok(Coding::Residual)
     }

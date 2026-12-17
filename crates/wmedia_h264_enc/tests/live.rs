@@ -19,6 +19,55 @@ fn drain(enc: &mut H264Encoder) -> (bool, usize) {
     (p.flags.random_access, p.data.len())
 }
 
+#[cfg(feature = "residual-stats")]
+#[test]
+fn diagnostics_follow_the_committed_cavlc_picture() {
+    let time = TimeBase::new(1, 30).unwrap();
+    let mut enc = H264Encoder::with_slices(
+        size(),
+        time,
+        time,
+        60,
+        RateControl::Cqp(26),
+        CodingTools {
+            mode_decision: true,
+            subpixel: true,
+            ..Default::default()
+        },
+        2.try_into().unwrap(),
+    )
+    .unwrap();
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let mut frame = pool.try_acquire().unwrap();
+    for i in 0..3 {
+        let (data, stride) = frame.plane_mut(i).unwrap();
+        for (y, row) in data.chunks_mut(stride).enumerate() {
+            for (x, value) in row.iter_mut().enumerate() {
+                *value = ((x * 5 + y * 11) % 128 + 64) as u8;
+            }
+        }
+    }
+    let frame = frame.freeze();
+    assert!(enc.picture_stats().is_none());
+    enc.send(frame.clone()).unwrap();
+    let (_, bytes) = drain(&mut enc);
+    let s = enc.picture_stats().unwrap();
+    assert_eq!((s.blocks, s.intra, s.skips, s.searches), (12, 12, 0, 0));
+    assert_eq!((s.initial_qp, s.retries), (26, 0));
+    assert!(s.residual_q8[0] > 0 && s.residual_q8[3] > 0);
+    assert_eq!(s.residual_q8[1..3], [0, 0]);
+    assert!(s.residual_q8.iter().sum::<u64>() <= bytes as u64 * 2048);
+    assert!(enc.residual_bits_q8().is_none());
+    enc.send(frame).unwrap();
+    drain(&mut enc);
+    let p = enc.picture_stats().unwrap();
+    assert_eq!(p.blocks, 12);
+    assert!(p.skips > 0 && p.skips + p.intra <= p.blocks);
+    assert!(p.improvements <= p.searches && p.refinements <= p.searches);
+    enc.reset().unwrap();
+    assert!(enc.picture_stats().is_none());
+}
+
 #[test]
 fn idr_survives_backpressure_and_restarts_gop() {
     let mut enc = live(RateControl::Cqp(27));
