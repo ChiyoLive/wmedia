@@ -1,5 +1,7 @@
 # wmedia_bench
 
+The [three Apple M1 candidates](results/diagnostics/m1.md) pass both gates on 23/31 ZeroLatency, 18/31 Live and 2/31 Recording clips. The separate four-clip motion set exposes additional speed and quality failures. The [single-slice results](results/diagnostics/ip-results.md) compare wmedia directly to rusty_h264 and OpenH264.
+
 The [ZeroLatency buffer experiment](results/diagnostics/refresh.md) adds the `mac-refresh` preset and a separate half-rate stress run. The comparison keeps the original 31 regression and development clips.
 
 The [mac-spatial results](results/diagnostics/spatial.md) cover an extra [P-picture intra probe](results/diagnostics/modes.md) on top of `mac-refresh`. It uses four quadrant means to estimate local detail. Coding still predicts pixels from reconstructed neighbours. This setting keeps the original CAVLC choice of 4×4 or 16×16 prediction.
