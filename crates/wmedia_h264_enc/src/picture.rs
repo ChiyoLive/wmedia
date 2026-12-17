@@ -10,6 +10,7 @@ mod motion;
 use rdo::Basis;
 mod rdo;
 mod skip;
+mod snapshot;
 #[cfg(feature = "residual-stats")]
 mod stats;
 #[cfg(feature = "residual-stats")]
@@ -803,6 +804,7 @@ impl Picture {
         let mut quantizer = qp;
         let mut run = 0u32;
         let mut trial = LumaTrial::default();
+        let mut snapshot = snapshot::Saved::new();
         let cols = self.y.stride / 16;
         for idx in 0..self.motion.len() {
             if limit != usize::MAX
@@ -1019,6 +1021,8 @@ impl Picture {
                 } else {
                     0
                 };
+                let mut captured = false;
+                let writer_start = w.bit_len();
                 let coded = w.try_bounded(budget, |w| {
                     if let Some(c) = &mut state {
                         if reference.is_some() {
@@ -1074,7 +1078,19 @@ impl Picture {
                             return Ok(false);
                         }
                     }
-                    Ok(!probing && best.is_none_or(|(cost, _)| keep_last(score, cost)))
+                    // A rejected append rolls back the writer. Save the bytes
+                    // and reconstruction first, only for a new leading trial.
+                    if probing && best.is_none_or(|(cost, _, _)| score < cost) {
+                        captured = snapshot.save(
+                            self,
+                            idx,
+                            [mx, my],
+                            state.as_ref().expect("CABAC trial"),
+                            w,
+                            writer_start,
+                        );
+                    }
+                    Ok(!probing && best.is_none_or(|(cost, _, _)| keep_last(score, cost)))
                 })?;
                 if skip && measuring {
                     let bits = saved.as_ref().unwrap().skip_bits(neighbours);
@@ -1083,13 +1099,26 @@ impl Picture {
                 if probing {
                     // In a three-way comparison, keep the original
                     // challenger on a tie between the first two trials.
-                    if best.is_none_or(|(cost, _)| score < cost) {
-                        best = Some((score, choice));
+                    if best.is_none_or(|(cost, _, _)| score < cost) {
+                        best = Some((score, choice, captured));
                     }
-                } else if let Some((cost, winner)) = best.take()
+                } else if let Some((cost, winner, retained)) = best.take()
                     && !keep_last(score, cost)
                 {
                     candidate = winner;
+                    // Skip, PCM and unbuffered trials take the normal replay
+                    // path even if a previous candidate fit in the buffer.
+                    if retained {
+                        snapshot.restore(
+                            self,
+                            idx,
+                            [mx, my],
+                            state.as_mut().expect("CABAC trial"),
+                            w,
+                        )?;
+                        self.motion[idx] = winner.inter.map(|p| p.mv);
+                        break (true, false);
+                    }
                 } else if !coded && !skip && skip_trial.is_some() {
                     // Rebuild the already validated skip after the losing
                     // trial overwrote this block's pixels and counts.

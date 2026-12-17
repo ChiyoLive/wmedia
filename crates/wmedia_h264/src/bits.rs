@@ -64,6 +64,24 @@ impl BitWriter {
         }
     }
 
+    /// Borrow the bytes written since a bit position, provided both ends are byte aligned.
+    /// Returns `None` if the start is past the end or either position is unaligned.
+    pub fn aligned_suffix(&self, start: usize) -> Option<&[u8]> {
+        if self.used != 0 || !start.is_multiple_of(8) {
+            return None;
+        }
+        self.bytes.get(start / 8..)
+    }
+
+    /// Append bytes without padding. Returns an error if the writer is unaligned.
+    pub fn append_aligned(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if self.used != 0 {
+            return Err(Error::Range);
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
     /// Keep an append-only trial encoding only when accepted and within its bit budget.
     /// On rejection or error, restore the previous bit position and partial byte.
     pub fn try_bounded(
@@ -246,6 +264,31 @@ mod tests {
                 assert_eq!(r.flag(), Ok(true));
             }
         }
+    }
+
+    #[test]
+    fn aligned_suffix_survives_trial_rollback() {
+        let mut out = BitWriter::default();
+        out.bits(0x5a, 8).unwrap();
+        let mut saved = vec![];
+        assert!(
+            !out.try_bounded(32, |w| {
+                w.bits(0x23ad, 16)?;
+                saved.extend_from_slice(w.aligned_suffix(8).unwrap());
+                Ok(false)
+            })
+            .unwrap()
+        );
+        assert_eq!(out.aligned_suffix(0), Some(&[0x5a][..]));
+        assert_eq!(out.aligned_suffix(1), None);
+        assert_eq!(out.aligned_suffix(16), None);
+        assert_eq!(out.aligned_suffix(8), Some(&[][..]));
+        out.append_aligned(&saved).unwrap();
+        out.flag(false);
+        assert_eq!(out.aligned_suffix(0), None);
+        assert_eq!(out.append_aligned(&[7]), Err(crate::Error::Range));
+        out.bits(3, 7).unwrap();
+        assert_eq!(out.finish_rbsp(), [0x5a, 0x23, 0xad, 3, 0x80]);
     }
 
     #[test]
