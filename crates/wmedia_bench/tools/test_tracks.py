@@ -126,6 +126,15 @@ class TrackTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not include live"):
                 tracks.preset("mac-refresh", "live")
 
+    def test_live_adds_only_b_intra_and_transition_credit(self):
+        with patch.dict(os.environ, {}, clear=True):
+            tools, options = tracks.preset("mac-v1", "live")
+            self.assertEqual(options["WMEDIA_BENCH_LIVE_TRANSITIONS"], "1")
+            options.update(WMEDIA_BENCH_B_INTRA="1", WMEDIA_BENCH_LIVE_TRANSITIONS="credit")
+            self.assertEqual(tracks.preset("mac-live", "live"), (tools, options))
+            with self.assertRaisesRegex(ValueError, "does not include recording"):
+                tracks.preset("mac-live", "recording")
+
     def test_recording_preserves_the_original_queue_and_motion_structure(self):
         with patch.dict(os.environ, {}, clear=True):
             tools, options = tracks.preset("mac-v1", "recording")

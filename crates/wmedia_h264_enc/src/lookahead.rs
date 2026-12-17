@@ -673,6 +673,8 @@ impl Lookahead {
                 0 => still = self.sustained_still(remaining),
                 LARGE_CHANGE..
                     if transitions
+                        && (!policy.live_transition_credit
+                            || encoder.rate.needs_transition_credit())
                         && self
                             .changes(remaining)
                             .next()

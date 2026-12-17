@@ -6,6 +6,8 @@ The [mac-spatial results](results/diagnostics/spatial.md) cover an extra [P-pict
 
 The [mac-angles preset](presets/mac-angles.json) changes only the tool string in `mac-spatial` to `modes-angles`. This adds six Intra4×4 directions, keeps frame delivery immediate and preserves the CAVLC profile.
 
+The [mac-live candidate](presets/mac-live.json) enables B-picture Intra8×8 and uses the last IDR size to decide when a burst of motion needs a higher QP. It keeps the `mac-v1` Live lookahead, motion search and buffer limits.
+
 The [Recording baseline](results/diagnostics/recording.md) covers the same 31 clips. It supplies the x264 medium controls for comparing future candidates on measured bitrate.
 
 The [mac-recording candidate](presets/mac-recording.json) keeps the 40-frame lookahead and one-B limit from `mac-v1`. It enables B-picture Intra8×8, Hadamard scoring for intra directions and RMS costs for paired motion. For P_Skip trials it uses the full RDO bit price from QP 20. Use `--preset mac-recording` with the original Recording controls.
@@ -82,7 +84,7 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_MOTION_FLOOR` | Exclusive lower bound on mean preview change on both sides of a B picture in Recording and moving Live GOPs, default 1 |
 | `WMEDIA_BENCH_REPEAT_FEEDBACK` | `min_change,repeat_qp,recovery_frames` for Live ABR with RDO. Try `6,6,60`. Unset disables it |
 | `WMEDIA_BENCH_LIVE_STARTUP` | `min_change,max_qp_delta[,detail_percent]` for initial Live ABR allocation with RDO. Try `12,16,200`. Unset disables it |
-| `WMEDIA_BENCH_LIVE_TRANSITIONS` | `1` enables settled scene cuts, shorter prediction intervals and motion-dependent QP changes with Live RDO. Unset disables it |
+| `WMEDIA_BENCH_LIVE_TRANSITIONS` | `1` enables settled scene cuts, shorter prediction intervals and motion-dependent QP changes with Live RDO. `credit` also suppresses the motion increase if more than 65% credit would remain after an IDR-sized packet. Unset disables it |
 | `WMEDIA_BENCH_LIVE_STILL_MISSES` | Allowed changed samples per 256-sample band after four near-static steps at low buffer credit. Requires reordered Live RDO. Try `40`. Unset preserves the usual threshold |
 | `WMEDIA_BENCH_INTRA_SATD` | Set to `1` with `-angles` to score Intra4×4 and Intra8×8 directions with Hadamard costs. |
 | `WMEDIA_BENCH_INTRA_PROBE` | `bits[,change_percent[,cadence_min_change]]` for the P-picture intra probe. Use `12,0` for unconditional probing with CAVLC mode decision or High RDO. Adaptive activation (`12`) requires High RDO. Live can use `12,250,6` to also detect recurring motion followed by near-repeats. Unset disables it |

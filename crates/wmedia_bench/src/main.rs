@@ -844,10 +844,11 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         tuning.live_still_misses = Some(v.to_str().ok_or("invalid still band threshold")?.parse()?);
     }
     if let Some(v) = options.remove("WMEDIA_BENCH_LIVE_TRANSITIONS") {
-        if track != EncodingMode::Live || !rdo || v != "1" {
-            return Err("expected WMEDIA_BENCH_LIVE_TRANSITIONS=1 with Live RDO".into());
+        if track != EncodingMode::Live || !rdo || (v != "1" && v != "credit") {
+            return Err("expected WMEDIA_BENCH_LIVE_TRANSITIONS=1 or credit with Live RDO".into());
         }
         tuning.live_transitions = true;
+        tuning.live_transition_credit = v == "credit";
     }
     if let Some(v) = options.remove("WMEDIA_BENCH_LIVE_STARTUP") {
         if track != EncodingMode::Live || !rdo {

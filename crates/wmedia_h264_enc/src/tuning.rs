@@ -896,6 +896,9 @@ pub struct Tuning {
     /// detect settled cuts and recover credit during sustained stills.
     /// Applies only to Live with RDO.
     pub live_transitions: bool,
+    /// Gate the abrupt-motion QP increase on the credit that would remain
+    /// after a packet the size of the last IDR. Requires live_transitions.
+    pub live_transition_credit: bool,
     /// Override the number of changed samples allowed per 256-sample band
     /// after four consecutive near-static steps in reordered Live ABR with
     /// RDO and at most 65% buffer credit. None keeps the normal band test.
@@ -932,6 +935,7 @@ impl Default for Tuning {
             structural_rdo: 0,
             live_startup: None,
             live_transitions: false,
+            live_transition_credit: false,
             live_still_misses: None,
             repeat_feedback: None,
             disposable_repeat: None,
@@ -1013,6 +1017,7 @@ impl H264Encoder {
                             || !self.tools.mode_decision
                             || !self.rate.is_abr()))
             })
+            || (tuning.live_transition_credit && !tuning.live_transitions)
             || tuning
                 .live_startup
                 .is_some_and(|s| s.min_change == 0 || s.max_qp_delta > 51)

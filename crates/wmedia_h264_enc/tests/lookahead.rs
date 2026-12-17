@@ -1297,6 +1297,55 @@ fn live_startup_seeds_feedback_once_and_respects_queued_boundaries() {
 }
 
 #[test]
+fn live_transition_credit_keeps_an_affordable_motion_burst_at_its_normal_qp() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let mut encoder = H264Encoder::high(
+        size(),
+        time(),
+        time(),
+        60,
+        RateControl::Abr {
+            bitrate: 60_000,
+            vbv_buffer: 60_000,
+        },
+        CodingTools {
+            entropy: Entropy::Cabac,
+            mode_decision: true,
+            ..Default::default()
+        },
+        1.try_into().unwrap(),
+    )
+    .unwrap();
+    encoder.set_encoding_mode(EncodingMode::Live).unwrap();
+    encoder.set_rdo(true).unwrap();
+    let mut tuning = encoder.tuning();
+    tuning.live_transition_credit = true;
+    assert!(encoder.set_tuning(tuning).is_err());
+    let mut pool = FramePool::new(size(), 3).unwrap();
+    let mut run = |transitions, credit| {
+        tuning.live_transitions = transitions;
+        tuning.live_transition_credit = credit;
+        encoder.set_tuning(tuning).unwrap();
+        // Exactly 32 on both steps enters the motion gate without a cut.
+        for i in 0..3 {
+            encoder
+                .send(input(&mut pool, i, 32 + 32 * i as u8))
+                .unwrap();
+        }
+        encoder.finish().unwrap();
+        check(&mut encoder, 0, true);
+        check(&mut encoder, 1, false);
+        let qp = encoder.last_qp().unwrap();
+        check(&mut encoder, 2, false);
+        encoder.reset().unwrap();
+        qp
+    };
+    let baseline = run(false, false);
+    assert!(run(true, false) > baseline);
+    assert_eq!(run(true, true), baseline);
+}
+
+#[test]
 fn live_layout_change_stops_reordering_and_requires_a_stable_successor() {
     use wmedia_h264_enc::{CodingTools, Entropy};
     let run = |enabled, returns: bool, rate_step| {

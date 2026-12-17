@@ -124,6 +124,7 @@ pub(super) struct Controller {
     applied_bitrate: Option<u32>,
     feedback: AbrFeedback,
     inter_rate: InterRate,
+    last_idr_bits: u64,
     refresh: Option<Refresh>,
     pub(super) skip_recovery: bool,
     pub(super) abr: Option<crate::tuning::AbrTuning>,
@@ -140,6 +141,7 @@ impl Controller {
             applied_bitrate: None,
             feedback: AbrFeedback::Single,
             inter_rate: InterRate::default(),
+            last_idr_bits: 0,
             refresh: None,
             skip_recovery: false,
             abr: None,
@@ -179,8 +181,18 @@ impl Controller {
     // Recover credit on still pictures only after at least 35% of the
     // buffer has been spent. Keep the feedback QP and packet limit intact.
     pub fn needs_still_credit(&self) -> bool {
+        self.low_credit_after(0)
+    }
+
+    fn low_credit_after(&self, bits: u64) -> bool {
         matches!(self.mode, RateControl::Abr { vbv_buffer, .. }
-            if self.credit * 100 <= u64::from(vbv_buffer) * 65)
+            if self.credit.saturating_sub(bits) * 100 <= u64::from(vbv_buffer) * 65)
+    }
+
+    // A sharp transition can be as expensive as replacing the reference.
+    // Use the actual cost, including headers, without debiting the estimate.
+    pub fn needs_transition_credit(&self) -> bool {
+        self.last_idr_bits == 0 || self.low_credit_after(self.last_idr_bits)
     }
 
     pub fn still_offset(&self, frame: &FrameRef<'_, Yuv420p>) -> i8 {
@@ -276,6 +288,7 @@ impl Controller {
 
     pub fn reset(&mut self) {
         self.reserve_idr(self.refresh.is_some());
+        self.last_idr_bits = 0;
         self.fraction = 0;
         self.qp = 26;
         self.applied_bitrate = None;
@@ -310,6 +323,7 @@ impl Controller {
             return Err(Error::Range);
         }
         *bitrate = rate;
+        self.last_idr_bits = 0;
         self.skip_recovery = false;
         self.feedback = AbrFeedback::Single;
         self.inter_rate = InterRate::default();
@@ -431,6 +445,9 @@ impl Controller {
         let excess = self.credit.saturating_sub(capacity);
         if matches!(self.mode, RateControl::Abr { .. }) {
             self.credit = self.credit.min(capacity);
+            if idr {
+                self.last_idr_bits = bits;
+            }
             if let Some(refresh) = &mut self.refresh {
                 if idr {
                     // Leave at least half the bucket available for motion.
@@ -581,6 +598,38 @@ fn only_accepted_inter_packets_train_the_rate_model() {
     assert_ne!(rc.inter_rate.0, 0);
     rc.reset();
     assert_eq!(rc.inter_rate.0, 0);
+}
+
+#[test]
+fn transition_credit_estimates_only_committed_refreshes() {
+    let mut rc = Controller::new(
+        RateControl::Abr {
+            bitrate: 60_000,
+            vbv_buffer: 60_000,
+        },
+        TimeBase::new(1, 60).unwrap(),
+    )
+    .unwrap();
+    assert!(rc.needs_transition_credit());
+    assert!(rc.accept(&mut vec![0; 1_000], 30, false, true));
+    assert!(!rc.needs_transition_credit());
+    assert_eq!(rc.credit, 53_000);
+    assert!(!rc.accept(&mut vec![0; 7_000], 30, false, true));
+    assert!(rc.set_bitrate(0).is_err());
+    assert!(!rc.needs_transition_credit());
+    assert!(rc.accept(&mut vec![0; 875], 30, false, false));
+    assert_eq!(rc.credit, 47_000);
+    assert!(rc.needs_transition_credit());
+    assert!(!rc.needs_still_credit());
+    assert_eq!(rc.payload_limit(2), 47_000 / 8 - 2);
+    rc.credit += 1;
+    assert!(!rc.needs_transition_credit());
+    rc.set_bitrate(30_000).unwrap();
+    assert!(rc.needs_transition_credit());
+    assert!(rc.accept(&mut vec![0; 100], 30, false, true));
+    assert!(!rc.needs_transition_credit());
+    rc.reset();
+    assert!(rc.needs_transition_credit());
 }
 
 #[test]
