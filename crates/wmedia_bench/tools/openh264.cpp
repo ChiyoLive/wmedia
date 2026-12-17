@@ -17,8 +17,8 @@ static int positive(std::string_view text) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 5 && argc != 8) {
-        std::cerr << "usage: ohbench INPUT.yuv HEIGHT BPS FRAMES [WIDTH FPS_NUM FPS_DEN]\n";
+    if (argc != 5 && argc != 8 && argc != 9) {
+        std::cerr << "usage: ohbench INPUT.yuv HEIGHT BPS_OR_QP FRAMES [WIDTH FPS_NUM FPS_DEN [ip-abr|ip-qp]]\n";
         return 1;
     }
     const auto version = WelsGetCodecVersion();
@@ -26,9 +26,16 @@ int main(int argc, char **argv) {
     int h = positive(argv[2]), rate = positive(argv[3]), frames = positive(argv[4]);
     if (h < 64 || h > 2160 || h % 2 || !frames || !rate) return 3;
     if (argc == 5 && h != 720 && h != 1080) return 3;
-    int w = argc == 8 ? positive(argv[5]) : h * 16 / 9;
-    int num = argc == 8 ? positive(argv[6]) : 60;
-    int den = argc == 8 ? positive(argv[7]) : 1;
+    int w = argc >= 8 ? positive(argv[5]) : h * 16 / 9;
+    int num = argc >= 8 ? positive(argv[6]) : 60;
+    int den = argc >= 8 ? positive(argv[7]) : 1;
+    const bool single = argc == 9;
+    const bool cqp = single && std::string_view(argv[8]) == "ip-qp";
+    if (single && !cqp && std::string_view(argv[8]) != "ip-abr") return 3;
+    if (cqp && rate > 51) return 3;
+    const int workers = single ? 1 : 4;
+    const auto rc = cqp ? RC_OFF_MODE : RC_BITRATE_MODE;
+    const auto slices = single ? SM_SINGLE_SLICE : SM_FIXEDSLCNUM_SLICE;
     if (!w || w > 4096 || w % 2 || !den || num < den || num > 60LL * den) return 3;
     float fps = static_cast<float>(static_cast<double>(num) / den);
     ISVCEncoder *raw = nullptr;
@@ -42,18 +49,19 @@ int main(int argc, char **argv) {
     p.iPicWidth = l.iVideoWidth = w;
     p.iPicHeight = l.iVideoHeight = h;
     p.fMaxFrameRate = l.fFrameRate = fps;
-    p.iTargetBitrate = l.iSpatialBitrate = rate;
-    p.iRCMode = RC_BITRATE_MODE;
+    if (cqp) l.iDLayerQp = rate;
+    else p.iTargetBitrate = l.iSpatialBitrate = rate;
+    p.iRCMode = rc;
     p.uiIntraPeriod = 60;
     p.iTemporalLayerNum = p.iSpatialLayerNum = p.iNumRefFrame = 1;
-    p.iMultipleThreadIdc = 4;
+    p.iMultipleThreadIdc = workers;
     p.iEntropyCodingModeFlag = 0;
     p.bEnableFrameSkip = p.bUseLoadBalancing = p.bEnableSceneChangeDetect = false;
     p.bEnableDenoise = p.bEnableLongTermReference = false;
     p.bEnableAdaptiveQuant = false;
     l.uiProfileIdc = PRO_BASELINE;
-    l.sSliceArgument.uiSliceMode = SM_FIXEDSLCNUM_SLICE;
-    l.sSliceArgument.uiSliceNum = 4;
+    l.sSliceArgument.uiSliceMode = slices;
+    l.sSliceArgument.uiSliceNum = workers;
     if (enc->InitializeExt(&p)) return 6;
     SEncParamExt e{};
     if (enc->GetOption(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, &e)) return 7;
@@ -62,12 +70,13 @@ int main(int argc, char **argv) {
               << " fps=" << e.fMaxFrameRate << " rate=" << e.iTargetBitrate
               << " refs=" << e.iNumRefFrame << " profile=" << layer.uiProfileIdc
               << " AQ=" << e.bEnableAdaptiveQuant << " skip=" << e.bEnableFrameSkip << '\n';
-    if (e.iMultipleThreadIdc != 4 || layer.sSliceArgument.uiSliceNum != 4 ||
-        layer.sSliceArgument.uiSliceMode != SM_FIXEDSLCNUM_SLICE || e.iNumRefFrame != 1 ||
+    if (e.iMultipleThreadIdc != workers || layer.sSliceArgument.uiSliceNum != static_cast<unsigned>(workers) ||
+        layer.sSliceArgument.uiSliceMode != slices || e.iNumRefFrame != 1 ||
         e.iTemporalLayerNum != 1 || e.iSpatialLayerNum != 1 || e.bEnableFrameSkip ||
-        e.iRCMode != RC_BITRATE_MODE || e.iComplexityMode != MEDIUM_COMPLEXITY ||
+        e.iRCMode != rc || e.iComplexityMode != MEDIUM_COMPLEXITY ||
         e.iEntropyCodingModeFlag || layer.uiProfileIdc != PRO_BASELINE || e.uiIntraPeriod != 60 ||
-        e.iTargetBitrate != rate || e.fMaxFrameRate != fps || layer.fFrameRate != fps ||
+        (cqp ? layer.iDLayerQp != rate : e.iTargetBitrate != rate) ||
+        e.fMaxFrameRate != fps || layer.fFrameRate != fps ||
         e.iPicWidth != w || e.iPicHeight != h || e.bEnableAdaptiveQuant ||
         e.bUseLoadBalancing || e.bEnableSceneChangeDetect || e.iUsageType != CAMERA_VIDEO_REAL_TIME)
         return 8;

@@ -137,7 +137,7 @@ impl Run {
             H264Encoder::new(self.size, base, base, qp)?
         };
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-        if !matches!(mode, RateControl::Cqp(_)) {
+        if !matches!(mode, RateControl::Cqp(_)) && self.slices.is_some_and(|n| n.get() > 1) {
             encoder.set_slice_pool(Some(std::sync::Arc::new(
                 rayon_core::ThreadPoolBuilder::new()
                     .num_threads(4)
@@ -611,11 +611,16 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     if frames == 0 {
         return Err("invalid geometry or frame count".into());
     }
+    let ip = matches!(arg(0)?, "ip-base" | "ip-high");
+    if ip && arg(1)? != "modes" {
+        return Err("single-slice I/P diagnostics require the modes tool set".into());
+    }
     let track = match arg(0)? {
-        "zero" => {
+        "zero" | "ip-base" => {
             tools.entropy = wmedia_h264_enc::Entropy::Cavlc;
             EncodingMode::ZeroLatency
         }
+        "ip-high" => EncodingMode::ZeroLatency,
         "live" => EncodingMode::Live,
         "recording" => EncodingMode::Recording,
         _ => return Err("unsupported encoding mode".into()),
@@ -624,6 +629,9 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         return Err("buffered tracks require CABAC".into());
     }
     let mode = match track {
+        EncodingMode::ZeroLatency if ip && arg(2)?.starts_with("qp=") => {
+            RateControl::Cqp(arg(2)?[3..].parse()?)
+        }
         EncodingMode::ZeroLatency | EncodingMode::Live => {
             let bitrate = arg(2)?.parse()?;
             RateControl::Abr {
@@ -1134,7 +1142,11 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         mb_tree,
         rdo,
         angular,
-        slices: Some(4.try_into()?),
+        slices: Some(if ip {
+            std::num::NonZeroU8::MIN
+        } else {
+            4.try_into()?
+        }),
         preset: String::new(),
     };
     let fps = run.encode(

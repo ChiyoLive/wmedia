@@ -1,0 +1,52 @@
+# Single-slice I/P diagnostics
+
+Use these controls to separate prediction, residual coding and rate control from buffering and worker count. Keep all product decisions on the [original tracks](../tracks_protocol.md). Select only locked regression and development inputs. Do not prepare new windows of existing held-out works.
+
+## Controls
+
+Each process reads the complete I420 input in display order with its native rational rate and writes Annex B. One coding worker, one slice per picture, no frame skips, one reference, no B pictures, no AQ or weighted prediction. IDR on input zero and every 60 pictures. Compare four fixed slice QPs (22, 28, 34, 40) and the four nominal ABR targets from the original tracks. Use the same targets for every encoder. The ABR mechanisms differ. Retain every output and measure the actual rate, first packet exceeding one second of credit and peak accumulated deficit in bits. A missing encode is a failure, not zero debt.
+
+| Label | Configuration |
+|---|---|
+| x264 | External veryfast, explicit Baseline or High. Disable psycho-visual tuning, scenecut, rate lookahead and MB-tree. Set I/P ratio to one. Use a one-second VBV for ABR. This is the RD reference within each profile. |
+| openh264 | [Cisco 2.7.0](https://github.com/cisco/openh264/releases/tag/v2.7.0), Baseline only. Same camera preset as the original control, single slice, RC off with explicit layer QP or bitrate mode. |
+| rusty-fast | [rusty_h264 0.17.4](https://github.com/Remade-With-Rust/rusty_h264/tree/bc2f54e0f22ec516864c21c0177a8d426b225a89), Fast, Baseline or High. Streaming API, no delayed packets, explicit zero I offset and MB-tree off. |
+| rusty-balanced | Same external Rust encoder, High, Balanced. |
+| wmedia | Untuned modes tool set, one slice, immediate output. No buffered RDO or temporal analysis. |
+| wmedia-v1 | Baseline only. Apply ZeroLatency mac-v1 options except slice balancing and, for fixed QP, ABR feedback. This is a single-slice diagnostic. The original encoder ties early skip and rate-weighted search to slice layout in Baseline. |
+
+The external Rust encoder's [B-picture path](https://github.com/Remade-With-Rust/rusty_h264/blob/bc2f54e0f22ec516864c21c0177a8d426b225a89/crates/rusty_h264-encoder/src/lib.rs) uses a batch API. Do not use it to claim a matching Live delay. Likewise, its [ABR feedback](https://github.com/Remade-With-Rust/rusty_h264/blob/bc2f54e0f22ec516864c21c0177a8d426b225a89/crates/rusty_h264-encoder/src/rc.rs) does not guarantee our hard packet limit. These comparisons cannot isolate an effect of programming language.
+
+## Build
+
+Run from the repository root with the [original software versions](../freeze1/README.md). Set O to a locally built OpenH264 2.7.0 tree. The [BSD-2-Clause](https://github.com/Remade-With-Rust/rusty_h264/blob/bc2f54e0f22ec516864c21c0177a8d426b225a89/LICENSE) Rust control is built separately in a disposable source archive using its own lockfile and default SIMD. It adds no runtime or build dependency to wmedia. Do not redistribute its binaries with the project.
+
+```sh
+B=crates/wmedia_bench
+D=$(mktemp -d)
+R=$D/rusty
+mkdir -p "$R" "$D/bin"
+rev=bc2f54e0f22ec516864c21c0177a8d426b225a89
+curl -fLSs "https://codeload.github.com/Remade-With-Rust/rusty_h264/tar.gz/$rev" -o "$D/rusty.tar.gz"
+echo "2566f2023bd89c7e322db02c265ff9e55f8df952f52d8a4a9cff52d2cd74083a  $D/rusty.tar.gz" | shasum -a 256 -c -
+tar -xzf "$D/rusty.tar.gz" -C "$R" --strip-components=1
+mkdir -p "$R/crates/rusty_h264-cli/src/bin"
+cp "$B/tools/rusty_control.rs" "$R/crates/rusty_h264-cli/src/bin/"
+(cd "$R" && cargo +stable build --release --locked -p rusty_h264-cli --bin rusty_control)
+cp "$R/target/release/rusty_control" "$D/bin/"
+c++ -std=c++17 -O3 -I"$O/codec/api" "$B/tools/openh264.cpp" "$O/libopenh264.a" -o "$D/bin/ohbench"
+cargo build --release --locked --features rayon -p wmedia_bench --bin wmedia_bench --example track_bd
+cp target/release/wmedia_bench target/release/examples/track_bd "$D/bin/"
+```
+
+## Measure and audit
+
+```sh
+python3 "$B/tools/ipbench.py" "$D/quality.csv" camera720 game1080 --bin "$D/bin"
+python3 "$B/tools/ipbench.py" "$D/speed.csv" camera720 game1080 --bin "$D/bin" --quality "$D/quality.csv"
+python3 "$B/tools/ipreport.py" "$D/quality.csv" --timing "$D/speed.csv" --bd "$D/bin/track_bd"
+```
+
+Use one output per clip for long runs. Supply all quality paths to the report and repeat `--timing` for separate timing tables. Quality runs check FFmpeg header traces for profile, entropy, I/P structure, reference count, packet sizes and slice QPs. FFmpeg decodes every picture. wmedia additionally writes its internal reconstruction for a byte comparison. A `BufferExceeded` row preserves an incomplete curve. Require a four-point grid per side. Integrate log bitrate on each pair's overlapping quality interval using the original Rust PCHIP tool. A missing or invalid metric cannot support a relative bitrate claim. Two percentages against a common reference may cover different quality intervals.
+
+Time separately on an idle Mac. The default timing run covers QP 34. Use `--rc abr` for the third ABR point if every encoder returned a verified stream. Each group runs all engines in the listed order for that profile, then reverse order, then forward, under the same macOS load guard. Each process must reproduce its decoded stream hash. The report gives process medians including input, startup and output. Quality checks and header parsing are outside the timed run. Keep the load records alongside local timing data. A screen does not establish four-point speed or end-to-end latency.

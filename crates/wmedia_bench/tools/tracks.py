@@ -141,16 +141,30 @@ def verify(cwd, source, width, height, fps, ours):
             for key in ("average:", "All:", "VMAF score:")]
 
 
-def check_live_budget(rows, bitrate, fps):
-    # Carry fractional refills across packets, even when the bucket fills.
+def budget_debt(packet_bytes, bitrate, fps):
+    """First unaffordable packet and peak debt in bits, in decode order."""
+    if bitrate <= 0 or fps <= 0:
+        raise ValueError("invalid budget")
     capacity = credit = bitrate
-    remainder = 0
-    for index, row in enumerate(rows):
-        credit -= int(row["packet_bytes"]) * 8
-        if credit < 0:
-            raise ValueError(f"ABR VBV exceeded at decode index {index}")
+    remainder = debt = 0
+    first = None
+    for index, size in enumerate(packet_bytes):
+        if size <= 0:
+            raise ValueError("empty packet")
+        credit -= size * 8
+        if credit < 0 and first is None:
+            first = index
+        debt = max(debt, -credit)
+        # Preserve debt and carry fractional refills even when the bucket fills.
         refill, remainder = divmod(bitrate * fps.denominator + remainder, fps.numerator)
         credit = min(capacity, credit + refill)
+    return first, debt
+
+
+def check_live_budget(rows, bitrate, fps):
+    first, _ = budget_debt((int(row["packet_bytes"]) for row in rows), bitrate, fps)
+    if first is not None:
+        raise ValueError(f"ABR VBV exceeded at decode index {first}")
 
 
 def measure(args, source, height, point, ours, pair, *, width=None, fps=60, frames=120):
