@@ -372,25 +372,7 @@ impl Picture {
         }
         // These means estimate spatial activity only. No source samples
         // enter the bitstream as predictors.
-        let mut flat = [[0u8; 16]; 16];
-        for (rows, prediction) in trial
-            .src
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .zip(flat.as_chunks_mut::<8>().0)
-        {
-            for x in [0, 8] {
-                let sum = rows
-                    .iter()
-                    .map(|row| row[x..x + 8].iter().map(|&v| u32::from(v)).sum::<u32>())
-                    .sum::<u32>();
-                for row in prediction.iter_mut() {
-                    row[x..x + 8].fill(((sum + 32) / 64) as u8);
-                }
-            }
-        }
-        let cost = rate + self.y.dsp.satd_16x16(&trial.src, &flat).iter().sum::<u32>();
+        let cost = rate + self.y.dsp.spatial_satd_16x16(&trial.src);
         (cost < inter).then(|| Decision {
             // CAVLC keeps its normal QP-dependent choice of basis.
             fast_intra: self.high.then(|| {

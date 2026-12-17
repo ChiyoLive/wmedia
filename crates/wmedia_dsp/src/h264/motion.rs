@@ -90,6 +90,7 @@ pub struct DspFns {
     forward8: fn(&Luma16, &Luma16, usize) -> [i32; 64],
     inverse8_add: fn(&mut Luma16, usize, &[i32; 64]),
     cost_mb: fn(&Luma16, &Luma16) -> [u32; 4],
+    spatial_cost: Option<fn(&Luma16) -> u32>,
     rms_mb: fn(&Luma16, &Luma16) -> [u32; 4],
     satd8: fn(&Pixels8, &Pixels8) -> u32,
     luma_edge: fn(&mut [u8], usize, bool, u8, [u8; 4]),
@@ -112,6 +113,7 @@ static SCALAR: DspFns = DspFns {
     inverse8_add: super::transform8::inverse8_add,
     predict_mb,
     cost_mb,
+    spatial_cost: None,
     rms_mb,
     satd8,
     levels,
@@ -454,6 +456,33 @@ impl DspFns {
         (self.cost_mb)(source, prediction)
     }
 
+    /// Sum 4×4 SATDs around the rounded mean of each 8×8 quadrant.
+    /// This measures spatial activity without reading reference samples.
+    #[inline]
+    pub fn spatial_satd_16x16(&self, source: &Luma16) -> u32 {
+        if let Some(cost) = self.spatial_cost {
+            return cost(source);
+        }
+        let mut flat = [[0; 16]; 16];
+        for (rows, prediction) in source
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(flat.as_chunks_mut::<8>().0)
+        {
+            for x in [0, 8] {
+                let sum = rows
+                    .iter()
+                    .map(|row| row[x..x + 8].iter().map(|&v| u32::from(v)).sum::<u32>())
+                    .sum::<u32>();
+                for row in prediction.iter_mut() {
+                    row[x..x + 8].fill(((sum + 32) / 64) as u8);
+                }
+            }
+        }
+        self.satd_16x16(source, &flat).iter().sum()
+    }
+
     /// Root mean square error times 64, rounded down independently for
     /// each 8×8 quadrant in raster order. The scale matches the sample
     /// count so a constant difference has the same cost as its SAD.
@@ -578,6 +607,33 @@ fn cost_mb(a: &Luma16, b: &Luma16) -> [u32; 4] {
         }
     }
     costs
+}
+
+#[test]
+fn spatial_satd_matches_independent_rounded_means() {
+    let mut random = 13u32;
+    for n in 0..513 {
+        let mut src = [[0; 16]; 16];
+        let mut sums = [0; 4];
+        for (y, row) in src.iter_mut().enumerate() {
+            for (x, v) in row.iter_mut().enumerate() {
+                random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                *v = match n {
+                    0 => 255,
+                    1 => [0, 255, 31, 180][y / 8 * 2 + x / 8],
+                    2..=65 => u8::from((y % 8 * 8 + x % 8) < n - 2),
+                    _ => (random >> 24) as u8,
+                };
+                sums[y / 8 * 2 + x / 8] += u32::from(*v);
+            }
+        }
+        let means = sums.map(|v| ((v + 32) / 64) as u8);
+        let pred = std::array::from_fn(|y| std::array::from_fn(|x| means[y / 8 * 2 + x / 8]));
+        let expected = cost_mb(&src, &pred).iter().sum::<u32>();
+        for dsp in [DspFns::scalar(), DspFns::detect()] {
+            assert_eq!(dsp.spatial_satd_16x16(&src), expected);
+        }
+    }
 }
 
 #[test]

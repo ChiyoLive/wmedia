@@ -8,6 +8,8 @@ Choose a table once per session with `DspFns::detect()`. On little-endian AArch6
 
 The `scaled_rms_16x16` kernel returns four integer costs in quadrant order. Each cost is the floor of 64 times the root mean square luma difference within an 8×8 block. The NEON implementation matches the scalar integer square root for every possible quadrant sum of squares.
 
+`spatial_satd_16x16` measures local detail using the rounded mean of each 8×8 quadrant. It sums the same sixteen 4×4 costs as `satd_16x16`. NEON computes and broadcasts each mean without building a 256-byte predictor.
+
 `luma_edge` processes sixteen luma lines starting at p3. A vertical edge needs eight columns and sixteen rows, a horizontal edge sixteen columns and eight rows. Pass four strengths in edge order. Each covers four lines. Use 0–3 on ordinary edges and four strengths of 4 for a strong intra boundary. NEON processes two groups of eight lines, using the original samples on both sides of each boundary. Invalid strengths or an incomplete footprint leave the output unchanged.
 
 On NEON, `sparse_search` searches an 8×8 luma quadrant using its 16 even-row, even-column samples. The three successive diamond steps can move the centre by at most seven whole pixels. The caller checks motion range and macroblock boundaries. The DSP validates the full 22×22 footprint and returns `None` if this search needs a border fallback or the kernel is unavailable.

@@ -11,6 +11,7 @@ pub(super) static TABLE: DspFns = DspFns {
     intra16_levels,
     predict_mb,
     cost_mb,
+    spatial_cost: Some(spatial_cost),
     rms_mb,
     satd8,
     levels,
@@ -527,7 +528,12 @@ fn cost_mb(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
         return super::cost_mb(a, b);
     }
     // SAFETY: NEON checked here. All loads use checked array slices.
-    unsafe { satd_mb(a, b) }
+    unsafe { satd_mb(a, Some(b)) }
+}
+
+fn spatial_cost(a: &super::Luma16) -> u32 {
+    // SAFETY: TABLE requires NEON. Each quadrant has eight full rows.
+    unsafe { satd_mb(a, None) }.into_iter().sum()
 }
 
 #[inline]
@@ -574,16 +580,29 @@ fn hadamard8(a: &super::Pixels8, b: &super::Pixels8) -> u32 {
     (vaddvq_u32(total) + 2) / 4
 }
 
+#[inline]
 #[target_feature(enable = "neon")]
-fn satd_mb(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
+fn satd_mb(a: &super::Luma16, b: Option<&super::Luma16>) -> [u32; 4] {
     std::array::from_fn(|q| {
         let x = q % 2 * 8;
+        let top = q / 2 * 8;
+        // Both callers fix the predictor at compile time. Keep the eight
+        // column sums in lanes and broadcast the rounded mean once.
+        let mean = if b.is_none() {
+            let mut columns = vdupq_n_u16(0);
+            for row in &a[top..top + 8] {
+                columns = vaddw_u8(columns, load::<8>(&row[x..]));
+            }
+            vdup_n_u8(((vaddlvq_u16(columns) + 32) / 64) as u8)
+        } else {
+            vdup_n_u8(0)
+        };
         let mut total = vdupq_n_u16(0);
-        for y in [q / 2 * 8, q / 2 * 8 + 4] {
+        for y in [top, top + 4] {
             let [a, b, c, d] = butterfly(std::array::from_fn(|i| {
                 vreinterpretq_s16_u16(vsubl_u8(
                     load::<8>(&a[y + i][x..]),
-                    load::<8>(&b[y + i][x..]),
+                    b.map_or(mean, |p| load::<8>(&p[y + i][x..])),
                 ))
             }));
             // Transpose two 4×4 blocks in parallel before the second pass.
