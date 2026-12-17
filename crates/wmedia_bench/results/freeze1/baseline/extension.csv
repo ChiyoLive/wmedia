@@ -1,0 +1,3 @@
+mode,clip,point,side,pair,kbps,filler_kbps,wall_fps,cpu_s_per_s,rss_mib,encode_fps,p95_ms,p99_ms,late,psnr,ssim,vmaf,sha256
+live,mini-metro,500000,reference,0,396.632,0.0,,,,,,,,47.88533,0.997192,93.561869,079926734d4c472eba13ef91d3b2b88e4d56e8eef14906565e6c0d8f6e4e7d80
+live,mini-metro,500000,wmedia,0,168.564,0.0,,,,1804.547288,24.323792,24.791417,111,41.710698,0.990395,85.480216,03caa79f52a8e2b56bc6bd954814769b29f76b90378c6f659e4b6b6a32952340
