@@ -1,0 +1,50 @@
+# mac-v1 H.264 evaluation on Apple M1
+
+## A. Frozen candidate
+
+The [versioned preset](../../presets/mac-v1.json) fixes the tools and every non-default override per mode on source commit `34657bf3ee6692b43618ff57524640093919a125`. The same unmodified R25 executable runs all variants. Keys in each options map omit the `WMEDIA_BENCH_` prefix. The [driver](../../tools/tracks.py) rejects ambient overrides and passes these settings only to the candidate. It leaves the library defaults unchanged. This is a benchmark candidate, pending product acceptance.
+
+| Mode | Frozen settings | Control | Maximum outstanding inputs |
+|---|---|---|---:|
+| ZeroLatency | [R15](../r15/README.md) | OpenH264 2.7.0 | 1 |
+| Live | [R25](../r25/README.md) | x264 veryfast | 11 |
+| Recording | [R20](../r20/README.md) | x264 medium | 41 |
+
+The [replay](replay.csv) matched 24 ZeroLatency, 40 Live and 24 Recording streams against [ZeroLatency](../r14/tier.csv), [Live](../r25/live.csv) and [Recording](../r20/recording.csv). The standalone OpenH264 wrapper reproduced all 24 original reference hashes. Recording remains a replay control only in this study. No Recording validation or final test evaluation is authorized here.
+
+Run on macOS 27.2.1 arm64 with Rust 1.98.1, FFmpeg 7.1.1 and x264 0.164.3108 31e19f9. The [reference wrapper](../../tools/openh264.cpp) takes exact native dimensions and computes each input timestamp from the rational rate. Four fixed slices and the 60-picture IDR period remain unchanged. Readback checks the effective frame rate. OpenH264 warns about rate accuracy without frame skipping. Skipping remains off. Count the actual bytes.
+
+| File | SHA-256 |
+|---|---|
+| wmedia_bench | `22a01c763f073cf01937b23933fb034497e427264657388c5539f5282a77ea60` |
+| track_bd | `10c7bece5fcfc7f3471408eadc8d2381929e59a99e9fd21976d775f075c86ffc` |
+| ohbench | `4219b2bc21b15e0ee05a834d588d35eb16a603890f2393674e504d6b7a608719` |
+| libopenh264.a | `11fa625e47f51063559dcfe7a80d053d69f6df8a060f50f207c3a4651914be26` |
+| x264 | `b34f4864b1f29f44a89317a88b44f0f62c094b217f1190194176149ce3539930` |
+| ffmpeg | `7697b094387e2918821fe7480c73f5d44543817096e9d5b5fafe58ecd6912569` |
+| [Input lock](../../datasets/wmedia-bench.lock.csv) | `b071e460dd5acf551050c8694a0ac5079f1ea2fef82d9a0ce0e5c97ab7dc039b` |
+| mac-v1.json | `d4d0b92fe7e45bf68962c8b5ebb3fcfe8b0a47ef7c4523e5b254a3934813cd43` |
+
+## Evaluation plan before measurement
+
+1. Run both modes at all four rates on the six original 60 Hz regressions, four additional platform regressions, and 21 development clips. Preserve locked dimensions, rational rates and frame counts, including single continuous 600-frame sessions. Separate the three groups. Resolutions from one work are related. The original six remain the fixed gate.
+2. Re-encode both sides with independent FFmpeg decoding. Keep the previously locked x264 quality rows from R25 and the [development baseline](../development/quality.csv) as the primary comparator where available. Archive a fresh threaded x264 sweep for sensitivity. Use fresh control rows for the four additional regressions and all new inputs. Share identical reference rows across variants. Reject missing or non-monotone curves. For disjoint quality ranges, extend both sides by a factor of two at the relevant end, retaining original points. Keep any failed operating point visible.
+3. Apply the [track protocol](../tracks_protocol.md) to every clip, including the 60 fps throughput floor even at lower playback rates. Require all three full-precision BD-rates at most +10%, every speed point at least 95% of reference, correct drain, no dropped frames, verified hashes and one-second ABR credit. Run fresh AB, BA, AB process pairs, serially after builds, quality and tests. Keep all accepted results, including misses. Repeat points flagged by report.py and prior borderline cases. A miss on either sweep remains a miss.
+4. Study removal of parameter groups and interactions only on regression and development data. Compare pass counts, per-clip changes, worst cases, CPU cost and latency. No per-clip settings. Only advance a simplification after confirming the original fixed gates and checking development regressions. Freeze at most two configurations per mode in Git before any validation encode.
+5. Run one planned comparison on the eight validation clips. Report the entire group including any failures. No further tuning against these results. Leave the final test split sealed until Recording is ready.
+
+## Reproduction
+
+Build the external reference separately using the [protocol](../tracks_protocol.md#reproduction-on-apple-silicon). Point O at its extracted root. Run from the repository root in a clean environment.
+
+```sh
+B=crates/wmedia_bench
+cargo build --locked --release -p wmedia_bench --features rayon --bin wmedia_bench --example track_bd
+c++ -std=c++17 -O3 -I"$O/codec/api" "$B/tools/openh264.cpp" "$O/libopenh264.a" -o target/ohbench
+for split in regression dev; do
+  for mode in zero live; do
+    python3 "$B/tools/tracks.py" "$mode" quality --split "$split" --preset mac-v1 \
+      --openh264 target/ohbench --keep-going > "$mode-$split.csv" 2> "$mode-$split.log"
+  done
+done
+```

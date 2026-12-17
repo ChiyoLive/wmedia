@@ -2,6 +2,7 @@
 import argparse
 import csv
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,23 @@ import time
 import corpus
 from cpu_load import LoadGuard
 from corpus_manifest import DEFAULT, SPLITS, load, rate
+
+PRESETS = {"mac-v1": Path(__file__).resolve().parents[1] / "presets/mac-v1.json"}
+HEADER = ("mode,clip,point,side,pair,kbps,filler_kbps,wall_fps,cpu_s_per_s,rss_mib,"
+          "encode_fps,p95_ms,p99_ms,late,psnr,ssim,vmaf,sha256").split(",")
+
+
+def preset(name, mode, *, omit=()):
+    """Return the tool string and a fresh environment for the candidate only."""
+    if any(k.startswith("WMEDIA_BENCH_") for k in os.environ):
+        raise ValueError("unset WMEDIA_BENCH_* before using a frozen preset")
+    config = json.loads(PRESETS[name].read_text())[mode]
+    options = config["options"]
+    for key in omit:
+        if key not in options:
+            raise ValueError(f"no such option in {mode} preset: {key}")
+        del options[key]
+    return config["tools"], {**os.environ, **{"WMEDIA_BENCH_" + k: v for k, v in options.items()}}
 
 
 def locked_inputs(split, root, clips=None):
@@ -68,7 +86,10 @@ def command(args, source, height, point, ours, *, width, fps, frames):
         return [args.encoder.resolve(), "--track", args.mode, args.tools, point,
                 geometry_arg(width, height, fps), frames, source] + (["--verify"] if args.test == "quality" else [])
     if args.mode == "zero":
-        return [args.openh264.resolve(), source, height, point, frames]
+        cmd = [args.openh264.resolve(), source, height, point, frames]
+        if geometry_arg(width, height, fps) != height:
+            cmd.extend([width, fps.numerator, fps.denominator])
+        return cmd
     rc = (["--preset", "medium", "--crf", point] if args.mode == "recording" else
           ["--preset", "veryfast", "--bitrate", point//1000, "--vbv-maxrate",
            point//1000, "--vbv-bufsize", point//1000])
@@ -80,11 +101,11 @@ def command(args, source, height, point, ours, *, width, fps, frames):
             "--frames", frames, "--no-progress", "-o", "stream.264", source]
 
 
-def timed(cmd, cwd, frames, fps):
+def timed(cmd, cwd, frames, fps, *, env=None):
     with (cwd / "tool.log").open("w+") as log:
         print(*cmd, file=sys.stderr)
         start = time.monotonic()
-        with subprocess.Popen(list(map(str, cmd)), cwd=cwd, stdout=log, stderr=log) as proc:
+        with subprocess.Popen(list(map(str, cmd)), cwd=cwd, stdout=log, stderr=log, env=env) as proc:
             _, status, usage = os.wait4(proc.pid, 0)
             elapsed = time.monotonic() - start
             proc.returncode = os.waitstatus_to_exitcode(status)
@@ -123,7 +144,7 @@ def check_live_budget(rows, bitrate, fps):
     for index, row in enumerate(rows):
         credit -= int(row["packet_bytes"]) * 8
         if credit < 0:
-            raise ValueError(f"Live VBV exceeded at decode index {index}")
+            raise ValueError(f"ABR VBV exceeded at decode index {index}")
         refill, remainder = divmod(bitrate * fps.denominator + remainder, fps.numerator)
         credit = min(capacity, credit + refill)
 
@@ -133,11 +154,12 @@ def measure(args, source, height, point, ours, pair, *, width=None, fps=60, fram
     with tempfile.TemporaryDirectory() as tmp:
         cwd = Path(tmp)
         cmd = command(args, source, height, point, ours, width=width, fps=fps, frames=frames)
-        resource = timed(cmd, cwd, frames, fps)
+        env = getattr(args, "encoder_env", None) if ours else None
+        resource = timed(cmd, cwd, frames, fps, env=env)
         stream = (cwd / "stream.264").read_bytes()
         latency = cwd / "latency.csv"
         times = [""] * 4
-        if latency.exists():
+        if ours or args.mode == "zero":
             with latency.open() as file:
                 rows = list(csv.DictReader(file))
             ns = sorted(int(r["encode_ns"]) for r in rows)
@@ -148,7 +170,7 @@ def measure(args, source, height, point, ours, pair, *, width=None, fps=60, fram
             print(f"max_in_flight={depth}", file=sys.stderr)
             if len(ns) != frames or sum(int(r["packet_bytes"]) for r in rows) != len(stream):
                 raise ValueError("packet count or length")
-            if ours and args.mode == "live":
+            if ours and args.mode in ("live", "zero"):
                 check_live_budget(rows, point, fps)
             times = [frames*1e9/sum(ns), latency_ns[(frames*95-1)//100]/1e6,
                      latency_ns[(frames*99-1)//100]/1e6,
@@ -184,12 +206,14 @@ def main():
     parser.add_argument("--keep-going", action="store_true",
                         help="record point failures on stderr and exit nonzero after the sweep")
     parser.add_argument("--format", metavar="WIDTHxHEIGHT@FPS", type=parse_format,
-                        help="Live/Recording I420 geometry and integer or rational FPS, e.g. 1920x1080@30000/1001")
+                        help="I420 geometry and integer or rational FPS, e.g. 1920x1080@30000/1001")
     parser.add_argument("--frames", type=int, help="consecutive frames per file (default 120)")
     parser.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
     parser.add_argument("--openh264", type=Path)
     parser.add_argument("--side", choices=["reference", "candidate", "both"], default="both")
-    parser.add_argument("--tools", default="aq")
+    settings = parser.add_mutually_exclusive_group()
+    settings.add_argument("--tools", default="aq")
+    settings.add_argument("--preset", choices=PRESETS, help="frozen per-mode tools and tuning")
     diagnostic = parser.add_mutually_exclusive_group()
     diagnostic.add_argument("--no-bframes", action="store_true",
                             help="diagnostic x264 quality sweep with --bframes 0")
@@ -198,20 +222,23 @@ def main():
     parser.add_argument("--load-log", type=Path, help="check macOS background CPU and log attempts")
     parser.add_argument("--point", type=int, help="repeat one confirm group at this bitrate (bps) or CRF")
     args = parser.parse_args()
+    if args.preset:
+        try:
+            args.tools, args.encoder_env = preset(args.preset, args.mode)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.point is not None and (args.test != "confirm" or len(args.inputs) != 1
                                    or args.side != "both" or args.keep_going):
         parser.error("--point requires confirm with one file, both sides and no --keep-going")
     if args.load_log and (args.test == "quality" or args.keep_going):
         parser.error("--load-log requires timing groups without --keep-going")
     if args.split:
-        if args.mode == "zero" or args.inputs or args.format or args.frames is not None:
-            parser.error("--split requires Live or Recording without files, --format or --frames")
+        if args.inputs or args.format or args.frames is not None:
+            parser.error("--split excludes files, --format and --frames")
         inputs = locked_inputs(args.split, (args.root or corpus.cache_root()).expanduser())
     else:
         if not args.inputs or args.root:
             parser.error("provide input files or use --split with optional --root")
-        if args.format and args.mode == "zero":
-            parser.error("explicit format requires Live or Recording")
         inputs = file_inputs(args.inputs, args.format, 120 if args.frames is None else args.frames)
     if args.no_bframes or args.flat_b:
         if args.mode == "zero" or args.side != "reference" or args.test != "quality":
@@ -220,8 +247,7 @@ def main():
         parser.error("zero needs --openh264 PATH")
     guard = LoadGuard(args.load_log) if args.load_log else None
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow("mode,clip,point,side,pair,kbps,filler_kbps,wall_fps,cpu_s_per_s,rss_mib,"
-                    "encode_fps,p95_ms,p99_ms,late,psnr,ssim,vmaf,sha256".split(","))
+    writer.writerow(HEADER)
     failures = 0
     for path, width, height, fps, frames in inputs:
         if frames < 41:

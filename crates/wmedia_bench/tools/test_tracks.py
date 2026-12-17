@@ -4,6 +4,7 @@ import csv
 from io import StringIO
 from tempfile import TemporaryDirectory
 from fractions import Fraction
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -35,14 +36,55 @@ class TrackTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "pixel hash"):
                 list(tracks.locked_inputs("dev", Path("cache")))
 
-    def test_locked_inputs_exclude_geometry_overrides_and_zero(self):
-        for args in [["zero"], ["live", "--frames", "120"], ["live", "game720.yuv"],
+    def test_locked_inputs_exclude_geometry_overrides(self):
+        for args in [["zero", "--frames", "120"], ["live", "--frames", "120"], ["live", "game720.yuv"],
                      ["live", "--format", "1280x720@60"]]:
             with (self.subTest(args=args), redirect_stderr(StringIO()),
                   patch("sys.argv", ["tracks", args[0], "quality", "--split", "dev", *args[1:]]),
                   self.assertRaises(SystemExit) as exc):
                 tracks.main()
             self.assertEqual(exc.exception.code, 2)
+
+    def test_zero_uses_locked_width_and_exact_frame_rate(self):
+        args = ["tracks", "zero", "quality", "--split", "dev", "--openh264", "ohbench",
+                "--preset", "mac-v1"]
+        output = StringIO()
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            src = Path(tmp) / "crop.yuv"
+            src.write_bytes(bytes(80 * 64 * 3 // 2 * 41))
+            inputs = [(src, 80, 64, Fraction(30000, 1001), 41)]
+            with (patch("sys.argv", args), redirect_stdout(output),
+                  patch.object(tracks, "locked_inputs", return_value=inputs),
+                  patch.object(tracks, "measure", return_value=[]) as run):
+                tracks.main()
+            self.assertEqual(run.call_count, 8)
+            config = run.call_args.args[0]
+            self.assertEqual(config.tools, "modes")
+            self.assertEqual(config.encoder_env["WMEDIA_BENCH_FAST_SEARCH_QP"], "27")
+            params = dict(width=80, fps=Fraction(30000, 1001), frames=41)
+            ref = tracks.command(config, src, 64, 1000000, False, **params)
+            self.assertEqual(ref[2:], [64, 1000000, 41, 80, 30000, 1001])
+            enc = tracks.command(config, src, 64, 1000000, True, **params)
+            self.assertEqual(enc[5], "80x64@30000/1001")
+            fixed = tracks.command(config, src, 720, 1000000, False, width=1280, fps=60, frames=120)
+            self.assertEqual(fixed[2:], [720, 1000000, 120])
+
+    def test_presets_are_isolated(self):
+        with patch.dict(os.environ, {"PATH": "test"}, clear=True):
+            for mode, count in [("zero", 12), ("live", 24), ("recording", 14)]:
+                _, env = tracks.preset("mac-v1", mode)
+                self.assertEqual(len(env), count + 1)
+                self.assertEqual(env["PATH"], "test")
+            key = "WMEDIA_BENCH_PAIRED_RMS"
+            _, reduced = tracks.preset("mac-v1", "live", omit=["PAIRED_RMS"])
+            self.assertNotIn(key, reduced)
+            self.assertNotIn(key, os.environ)
+            self.assertIn(key, tracks.preset("mac-v1", "live")[1])
+            with self.assertRaisesRegex(ValueError, "no such option"):
+                tracks.preset("mac-v1", "zero", omit=["PAIRED_RMS"])
+            os.environ[key] = "1"
+            with self.assertRaisesRegex(ValueError, "unset"):
+                tracks.preset("mac-v1", "live")
 
     def test_keep_going_emits_no_placeholder_and_still_fails(self):
         with TemporaryDirectory() as tmp:
@@ -119,7 +161,8 @@ class TrackTests(unittest.TestCase):
             tracks.check_live_budget(rows[1:], 1192, fps)
 
     def test_fractional_rate_keeps_decimal_csv_and_exact_deadline(self):
-        def run(cmd, cwd, frames, fps):
+        def run(cmd, cwd, frames, fps, *, env):
+            self.assertIsNone(env)
             (cwd / "stream.264").write_bytes(bytes(410))
             with (cwd / "latency.csv").open("w") as f:
                 writer = csv.writer(f)
@@ -136,7 +179,8 @@ class TrackTests(unittest.TestCase):
         self.assertEqual(row[13], 1)
 
     def test_measurement_uses_duration_and_nearest_ranks(self):
-        def run(cmd, cwd, frames, fps):
+        def run(cmd, cwd, frames, fps, *, env):
+            self.assertIsNone(env)
             self.assertEqual((frames, fps), (60, 30))
             (cwd / "stream.264").write_bytes(bytes(600))
             with (cwd / "latency.csv").open("w") as f:

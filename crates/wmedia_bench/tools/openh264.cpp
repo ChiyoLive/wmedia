@@ -1,21 +1,36 @@
 // Standalone P2.6 comparison program. Never linked into the Rust workspace.
 #include <wels/codec_api.h>
+#include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <string_view>
 #include <vector>
 
+static int positive(std::string_view text) {
+    int value = 0;
+    auto end = text.data() + text.size();
+    auto parsed = std::from_chars(text.data(), end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end && value > 0 ? value : 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 5) {
-        std::cerr << "usage: ohbench INPUT.yuv HEIGHT BPS FRAMES\n";
+    if (argc != 5 && argc != 8) {
+        std::cerr << "usage: ohbench INPUT.yuv HEIGHT BPS FRAMES [WIDTH FPS_NUM FPS_DEN]\n";
         return 1;
     }
     const auto version = WelsGetCodecVersion();
     if (version.uMajor != 2 || version.uMinor != 7 || version.uRevision != 0) return 2;
-    int h = std::stoi(argv[2]), rate = std::stoi(argv[3]), frames = std::stoi(argv[4]);
-    if ((h != 720 && h != 1080) || frames <= 0 || rate <= 0) return 3;
-    int w = h * 16 / 9;
+    int h = positive(argv[2]), rate = positive(argv[3]), frames = positive(argv[4]);
+    if (h < 64 || h > 2160 || h % 2 || !frames || !rate) return 3;
+    if (argc == 5 && h != 720 && h != 1080) return 3;
+    int w = argc == 8 ? positive(argv[5]) : h * 16 / 9;
+    int num = argc == 8 ? positive(argv[6]) : 60;
+    int den = argc == 8 ? positive(argv[7]) : 1;
+    if (!w || w > 4096 || w % 2 || !den || num < den || num > 60LL * den) return 3;
+    float fps = static_cast<float>(static_cast<double>(num) / den);
     ISVCEncoder *raw = nullptr;
     if (WelsCreateSVCEncoder(&raw)) return 4;
     std::unique_ptr<ISVCEncoder, decltype(&WelsDestroySVCEncoder)> enc(raw, WelsDestroySVCEncoder);
@@ -26,7 +41,7 @@ int main(int argc, char **argv) {
     p.iComplexityMode = MEDIUM_COMPLEXITY;
     p.iPicWidth = l.iVideoWidth = w;
     p.iPicHeight = l.iVideoHeight = h;
-    p.fMaxFrameRate = l.fFrameRate = 60;
+    p.fMaxFrameRate = l.fFrameRate = fps;
     p.iTargetBitrate = l.iSpatialBitrate = rate;
     p.iRCMode = RC_BITRATE_MODE;
     p.uiIntraPeriod = 60;
@@ -52,7 +67,8 @@ int main(int argc, char **argv) {
         e.iTemporalLayerNum != 1 || e.iSpatialLayerNum != 1 || e.bEnableFrameSkip ||
         e.iRCMode != RC_BITRATE_MODE || e.iComplexityMode != MEDIUM_COMPLEXITY ||
         e.iEntropyCodingModeFlag || layer.uiProfileIdc != PRO_BASELINE || e.uiIntraPeriod != 60 ||
-        e.iTargetBitrate != rate || e.fMaxFrameRate != 60 || e.bEnableAdaptiveQuant ||
+        e.iTargetBitrate != rate || e.fMaxFrameRate != fps || layer.fFrameRate != fps ||
+        e.iPicWidth != w || e.iPicHeight != h || e.bEnableAdaptiveQuant ||
         e.bUseLoadBalancing || e.bEnableSceneChangeDetect || e.iUsageType != CAMERA_VIDEO_REAL_TIME)
         return 8;
     std::ifstream src(argv[1], std::ios::binary);
@@ -70,7 +86,10 @@ int main(int argc, char **argv) {
     using namespace std::chrono;
     for (int i = 0; i < frames; ++i) {
         if (!src.read(reinterpret_cast<char *>(buf.data()), buf.size())) return 9;
-        pic.uiTimeStamp = i*1000LL/60;
+        // Compute milliseconds from the original frame index. Rounding an
+        // interval first would accumulate drift at fractional frame rates.
+        auto ticks = static_cast<std::int64_t>(i) * den;
+        pic.uiTimeStamp = (ticks / num) * 1000 + (ticks % num) * 1000 / num;
         SFrameBSInfo out{};
         auto start = steady_clock::now();
         if (enc->EncodeFrame(&pic, &out)) return 10;

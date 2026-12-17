@@ -1,5 +1,7 @@
 # wmedia_bench
 
+Use [mac-v1](results/freeze1/README.md) to reproduce the frozen ZeroLatency R15, Live R25 and Recording R20 candidates with `tracks.py --preset mac-v1`. Unset other benchmark overrides first.
+
 The [R25 Live comparison](results/r25/README.md) passed all six fixed clips on Apple M1, including the camera720 repeat at 8 Mbps. Only one of four selected development clips passed all checks.
 
 See the [Apple M1 track summary](results/r23/README.md) for the fixed-set gaps by metric, the R23 CABAC comparison and the two CDEF Dance repeats.
