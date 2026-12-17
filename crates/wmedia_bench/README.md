@@ -4,7 +4,7 @@ The [ZeroLatency buffer experiment](results/diagnostics/refresh.md) adds the `ma
 
 The [mac-spatial results](results/diagnostics/spatial.md) cover an extra [P-picture intra probe](results/diagnostics/modes.md) on top of `mac-refresh`. It uses four quadrant means to estimate local detail. Coding still predicts pixels from reconstructed neighbours. This setting keeps the original CAVLC choice of 4×4 or 16×16 prediction.
 
-The [mac-angles preset](presets/mac-angles.json) changes only the tool string in `mac-spatial` to `modes-angles`. This adds six Intra4×4 directions, keeps frame delivery immediate and preserves the CAVLC profile.
+The [mac-angles preset](presets/mac-angles.json) changes only the tool string in `mac-spatial` to `modes-angles`. This adds six Intra4×4 directions, keeps frame delivery immediate and preserves the CAVLC profile. The [directional comparison](results/diagnostics/angles.md) covers both standard and half-rate runs.
 
 The [mac-live candidate](presets/mac-live.json) enables B-picture Intra8×8 and uses the last IDR size to decide when a burst of motion needs a higher QP. It keeps the `mac-v1` Live lookahead, motion search and buffer limits.
 
