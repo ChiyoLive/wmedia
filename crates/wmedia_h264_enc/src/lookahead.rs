@@ -848,10 +848,12 @@ impl H264Encoder {
         Ok(())
     }
 
-    /// Search six additional directional modes in High-profile Intra4x4 and
-    /// Intra8x8 blocks. Same session requirements as [Self::set_rdo].
+    /// Search six additional directions in Intra4x4 blocks with CAVLC or
+    /// buffered High. High also searches Intra8x8. Requires mode decision.
+    /// Set before submitting frames. Selecting an encoding mode clears it.
     pub fn set_directional_intra(&mut self, enabled: bool) -> Result<(), Error> {
-        self.check_search(enabled)?;
+        let supported = self.tools.entropy == crate::Entropy::Cavlc || self.buffered_high();
+        self.check_search(enabled, supported)?;
         self.angular = enabled;
         Ok(())
     }
@@ -860,17 +862,20 @@ impl H264Encoder {
     /// and CABAC cost. Select Live or Recording first, with mode decision on.
     /// Reset preserves the setting. Selecting an encoding mode clears it.
     pub fn set_rdo(&mut self, enabled: bool) -> Result<(), Error> {
-        self.check_search(enabled)?;
+        self.check_search(enabled, self.buffered_high())?;
         self.rdo = enabled.then(|| self.encoding_mode());
         Ok(())
     }
 
-    fn check_search(&self, enabled: bool) -> Result<(), Error> {
+    fn buffered_high(&self) -> bool {
+        self.lookahead.is_some() && self.bands[0].high()
+    }
+
+    fn check_search(&self, enabled: bool, supported: bool) -> Result<(), Error> {
         if self.finished
             || self.last_qp.is_some()
             || self.in_flight() != 0
-            || (enabled
-                && (self.lookahead.is_none() || !self.tools.mode_decision || !self.bands[0].high()))
+            || (enabled && (!self.tools.mode_decision || !supported))
         {
             return Err(Error::Range);
         }

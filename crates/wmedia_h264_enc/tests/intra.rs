@@ -285,6 +285,11 @@ fn search_tiers_require_cavlc_mode_decision_and_valid_qp() {
         )
         .unwrap();
         let original = enc.tuning();
+        assert_eq!(
+            enc.set_directional_intra(true).is_ok(),
+            entropy == Entropy::Cavlc && mode_decision
+        );
+        assert!(enc.set_rdo(true).is_err());
         let mut tuning = original;
         tuning.motion.paired_search_min_qp = Some(34);
         assert!(enc.set_tuning(tuning).is_err());
@@ -294,6 +299,57 @@ fn search_tiers_require_cavlc_mode_decision_and_valid_qp() {
         assert_eq!(enc.set_tuning(tuning).is_ok(), allowed);
         assert_eq!(enc.tuning(), if allowed { tuning } else { original });
     }
+}
+
+#[test]
+fn immediate_directional_decision_survives_reset_and_uses_no_extra_input() {
+    let time = TimeBase::new(1, 60).unwrap();
+    let size = size(48, 34);
+    let mut enc = IntraEncoder::with_tools(
+        size,
+        time,
+        time,
+        60,
+        wmedia_h264_enc::RateControl::Cqp(22),
+        CodingTools {
+            entropy: Entropy::Cavlc,
+            mode_decision: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut pool = FramePool::new(size, 1).unwrap();
+    let mut frame = pool.try_acquire().unwrap();
+    for i in 0..3 {
+        let (pixels, stride) = frame.plane_mut(i).unwrap();
+        for (y, row) in pixels.chunks_mut(stride).enumerate() {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                *pixel = if i == 0 {
+                    ((x + y) % 16 * 14) as u8
+                } else {
+                    128
+                };
+            }
+        }
+    }
+    let input = frame.freeze();
+    let run = |e: &mut IntraEncoder| {
+        e.send(input.clone()).unwrap();
+        let Output::Ready(packet) = e.receive().unwrap() else {
+            panic!("expected immediate output")
+        };
+        assert_eq!(e.in_flight(), 0);
+        assert!(e.set_directional_intra(false).is_err());
+        e.reset().unwrap();
+        packet.data
+    };
+    let old = run(&mut enc);
+    enc.set_directional_intra(true).unwrap();
+    let angles = run(&mut enc);
+    assert_ne!(old, angles);
+    assert_eq!(angles, run(&mut enc));
+    enc.set_directional_intra(false).unwrap();
+    assert_eq!(old, run(&mut enc));
 }
 
 #[test]
@@ -366,6 +422,14 @@ fn verify_slices(
         if let Some(threshold) = cavlc_intra16 {
             let mut tuning = enc.tuning();
             tuning.motion.cavlc_intra16 = Some(threshold);
+            // Exercise mixed 4x4 directions, spatial P probes and Intra16
+            // on cropped slices alongside the original threshold extremes.
+            if threshold == 2 {
+                enc.set_directional_intra(true).unwrap();
+                let mut probe = wmedia_h264_enc::tuning::IntraProbe::default();
+                probe.change_percent = 0;
+                tuning.motion.intra_probe = Some(probe);
+            }
             enc.set_tuning(tuning).unwrap();
         }
         for frame in 0..frames {

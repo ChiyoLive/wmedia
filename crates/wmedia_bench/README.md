@@ -4,6 +4,8 @@ The [ZeroLatency buffer experiment](results/diagnostics/refresh.md) adds the `ma
 
 The [mac-spatial results](results/diagnostics/spatial.md) cover an extra [P-picture intra probe](results/diagnostics/modes.md) on top of `mac-refresh`. It uses four quadrant means to estimate local detail. Coding still predicts pixels from reconstructed neighbours. This setting keeps the original CAVLC choice of 4×4 or 16×16 prediction.
 
+Use `--tools modes-angles` on the ZeroLatency track to try the additional six Intra4×4 directions. This keeps frame delivery immediate and preserves the CAVLC profile.
+
 The [Recording baseline](results/diagnostics/recording.md) covers the same 31 clips. It supplies the x264 medium controls for comparing future candidates on measured bitrate.
 
 The [single-slice diagnostic](results/diagnostics/protocol.md) compares wmedia, rusty_h264, OpenH264 and the x264 CLI under matched I/P constraints. The same guide covers non-timed replay of four-slice streams with picture, motion and budget counters.
