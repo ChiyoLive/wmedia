@@ -26,7 +26,7 @@ HEADER = ("mode,variant,clip,point,base_fps,omit_fps,fps_change_percent,"
           "min_pair_change_percent,max_pair_change_percent").split(",")
 
 
-def design(quality, screens):
+def design(quality, screens, supplement=False):
     meta = scorecard.inputs(("regression", "dev"))
     base = {(r["mode"], r["clip"], int(r["point"])): r["sha256"]
             for r in quality if r["side"] == "wmedia"}
@@ -41,6 +41,21 @@ def design(quality, screens):
                     row = probes[mode, variant, clip, str(p)]
                     if row["sha256"] and key in base:
                         hashes[key] = {"reference": base[key], "wmedia": row["sha256"]}
+            if supplement:
+                # This diagnostic covers infrequent changes missed by the
+                # common third and highest rates. Keep its results separate.
+                changed = {}
+                for key, original in base.items():
+                    m, c, p = key
+                    if m == mode:
+                        new = probes[m, variant, c, str(p)]["sha256"]
+                        if new and new != original:
+                            changed[key] = {"reference": original, "wmedia": new}
+                if len(changed) > 12:
+                    continue
+                hashes = {k: v for k, v in changed.items() if k not in hashes}
+                if not hashes:
+                    continue
             yield (mode, variant), omit, hashes
 
 
@@ -104,13 +119,16 @@ def run(args, plan):
     files = (args.quality, args.screens, args.encoder, tracks.PRESETS["mac-v1"],
              tracks.DEFAULT.with_suffix(".lock.csv"), Path(__file__),
              *(Path(m.__file__) for m in (ablate, confirm, tracks, cpu_load, report)))
-    digest = [tracks.corpus.digest(p) for p in files]
+    digest = [args.supplement, *[tracks.corpus.digest(p) for p in files]]
     stamp = work / "inputs.json"
     if stamp.exists() and json.loads(stamp.read_text()) != digest:
         raise ValueError("different sweep inputs")
     stamp.write_text(json.dumps(digest))
-    sources = {s[0].stem: s for split in ("regression", "dev")
-               for s in tracks.locked_inputs(split, tracks.corpus.cache_root(), SAMPLES)}
+    selected = {clip for _, _, hashes in plan for _, clip, _ in hashes}
+    meta = scorecard.inputs(("regression", "dev"))
+    splits = sorted({meta[c]["split"] for c in selected})
+    sources = {s[0].stem: s for split in splits
+               for s in tracks.locked_inputs(split, tracks.corpus.cache_root(), selected)}
     timed, attempts = [], []
     for (mode, variant), omit, hashes in plan:
         cfg = {s: ablate.config(mode, args.encoder, keys)
@@ -134,10 +152,14 @@ def main():
     parser.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
     parser.add_argument("--busy-retries", type=int, default=0)
     parser.add_argument("--audit", action="store_true", help="recompute archived summary only")
+    parser.add_argument("--supplement", action="store_true",
+                        help="separate off-grid timing for removals affecting 1-12 comparable streams")
     args = parser.parse_args()
     if args.busy_retries < 0:
         parser.error("expected a nonnegative busy retry count")
-    plan = list(design(report.rows(args.quality), report.rows(args.screens)))
+    plan = list(design(report.rows(args.quality), report.rows(args.screens), args.supplement))
+    if not plan:
+        parser.error("no eligible points")
     if not args.audit:
         with redirect_stdout(sys.stderr):
             run(args, plan)

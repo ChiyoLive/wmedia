@@ -96,3 +96,47 @@ class EffectsTests(unittest.TestCase):
         rows[0]["sha256"] = "changed"
         with self.assertRaisesRegex(ValueError, "changed"):
             list(timing.summarize("omit", hashes, rows, logs))
+
+    def test_supplement_excludes_the_main_grid_missing_and_identical_streams(self):
+        import ablation_timing as timing
+        meta = {f"clip{i}": {"height": "720"} for i in range(4)}
+        quality, screens = [], []
+        for c in meta:
+            for p in (1, 2, 4, 8):
+                q = dict(mode="zero", clip=c, point=str(p*1000000), side="wmedia", sha256="base")
+                quality.append(q)
+                for v in ("rare", "common"):
+                    digest = "new" if v == "common" or p in (2, 4) else ("base" if p == 1 else "")
+                    screens.append(dict(q, variant=v, sha256=digest))
+        with (patch.object(ablate, "JOINT", {"zero": {}}),
+              patch.object(ablate, "variants", return_value={"rare": [], "common": []}),
+              patch.object(timing, "SAMPLES", set(meta)), patch.object(timing, "TOP", set()),
+              patch.object(timing.scorecard, "inputs", return_value=meta)):
+            primary = list(timing.design(quality, screens))
+            self.assertEqual(len(primary), 2)
+            self.assertEqual(len(primary[0][-1]), 4)
+            (name, _, hashes), = timing.design(quality, screens, supplement=True)
+            self.assertEqual(name, ("zero", "rare"))
+            self.assertEqual(set(hashes), {("zero", c, 2_000_000) for c in meta})
+
+    def test_credit_stress_reports_only_expected_buffer_errors(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from pathlib import Path
+        import subprocess
+        import sys
+        import ablation_stress as stress
+        src = Path("demo.yuv"), 1920, 1080, 60, 120
+        msg = "Error: ticks: 17, BufferExceeded"
+
+        def failed(*args, **kwargs):
+            print(msg, file=sys.stderr)
+            raise subprocess.CalledProcessError(1, "encoder")
+
+        with patch.object(stress.tracks, "measure", failed):
+            row = stress.observe(None, src, 1_000_000, "VBV_SKIP")
+            self.assertEqual(len(row), len(stress.FIELDS))
+            self.assertEqual(row[4:6], ["BufferExceeded", "17"])
+            msg = "decode failed"
+            with redirect_stderr(StringIO()), self.assertRaises(subprocess.CalledProcessError):
+                stress.observe(None, src, 1_000_000, "VBV_SKIP")
