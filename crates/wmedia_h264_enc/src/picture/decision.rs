@@ -33,6 +33,10 @@ pub(super) struct Decision<'a> {
 pub(super) const MAX_CANDIDATES: usize = 3 + 4 + 5 + 2 * 4;
 
 impl Picture {
+    pub(super) fn inter4_cost(&self, price: u32) -> u32 {
+        (price * u32::from(self.search_policy.inter4_price) + 8) / 16
+    }
+
     // H.264 §8.4.1.3. A missing top-right partition falls back to top-left.
     // A present intra neighbour has no vector but still counts as available.
     fn partition_predictor(

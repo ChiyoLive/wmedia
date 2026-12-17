@@ -1013,6 +1013,12 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             return Err("expected luma,peak,energy,chroma".into());
         }
     }
+    if let Some(v) = options.remove("WMEDIA_BENCH_RESIDUAL_SKIP") {
+        if v != "1" || track != EncodingMode::ZeroLatency {
+            return Err("expected WMEDIA_BENCH_RESIDUAL_SKIP=1 with ZeroLatency".into());
+        }
+        tuning.motion.residual_skip = true;
+    }
     if let Some(v) = options.remove("WMEDIA_BENCH_PAIRED_RMS") {
         if v != "1" || !rdo || b_frames == 0 {
             return Err("paired RMS requires 1 and buffered RDO with B pictures".into());

@@ -122,6 +122,8 @@ This control defaults to off. Rejected trials cannot update the estimate. It res
 
 ## Mode decision experiments
 
+For Baseline or Main, `MotionTuning::residual_skip` extends the early P_Skip probe in a stationary run. The collocated reference block must have skipped with zero motion and the available left and upper neighbours must have skipped. For complete blocks at QP below 46 with an inferred zero vector, a larger error can reach a transform check. The check reuses the inter 4×4 discard price for luma and tests quantized chroma DC and AC on both planes when chroma exceeds the usual limit. A surviving level sends the block back to motion search. Passing this test can forgo a better moving prediction. The option defaults to off.
+
 Enable `CodingTools::mode_decision` and select the encoding mode before enabling these independent experiments. Both are off by default. Call the setters before submitting frames. Reset preserves the flags and selecting an encoding mode clears them.
 
 - `set_rdo(true)` requires High in Live or Recording. It compares two finalists on ambiguous I/P macroblocks. It uses visible reconstructed YUV squared error and the fractional CABAC cost of the complete macroblock. It considers Intra16×16 on smooth regions, tightens the early skip test and reduces the rounding bias for 8×8 inter residuals. Simple and partitioned P predictions can also use 8×8 transforms when residuals are correlated. With AQ, one-step P block QP changes reuse the previous signalled value. Recording also compares transform sizes on costly whole-block inter predictions.

@@ -404,6 +404,9 @@ pub struct MotionTuning {
     pub partition_flow: Option<PartitionFlow>,
     /// Optional local brightness checks with separate moving skip budgets.
     pub moving_skip: Option<MovingSkip>,
+    /// Before motion search in Baseline or Main, check whether the inferred
+    /// stationary P_Skip prediction would leave any coded residual.
+    pub residual_skip: bool,
     /// Optional final skip comparison in buffered High-profile RDO.
     pub skip_rdo: Option<SkipRdo>,
     /// First macroblock QP for the final skip comparison. Zero allows all QPs.
@@ -609,6 +612,7 @@ impl Default for MotionTuning {
             partition_probe: None,
             partition_flow: None,
             moving_skip: None,
+            residual_skip: false,
             skip_rdo: None,
             skip_rdo_min_qp: 0,
             zero_mvd_min_qp: None,

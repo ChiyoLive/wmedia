@@ -102,6 +102,7 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_PROJECTED` | Set to `1` to verify the combined axial subpixel minima, best axis and predictor with full SAD |
 | `WMEDIA_BENCH_PARTITION_PROBE` | Local 8×8 motion search thresholds, e.g. `16,6,2`. Probe above 16 estimated bits or above 6 bits and twice the cheapest quadrant SATD. Unset probes all detailed quadrants |
 | `WMEDIA_BENCH_MOVING_SKIP` | ZeroLatency nonzero P_Skip checks. Use `80,6,145,64` for the default luma MSE scale, 4×4 peak, energy and chroma MSE scale. See `MovingSkip` for units. Off when unset |
+| `WMEDIA_BENCH_RESIDUAL_SKIP` | Set to `1` to check quantized residuals before motion search in a stationary run of ZeroLatency skips. Applies only to uncropped blocks with inferred zero motion at QP below 46 |
 | `WMEDIA_BENCH_QUIET` | ZeroLatency quiet-band search. Require this many exact matches out of 256 luma probes in addition to the motion check. Try `96`, range 1–256, off when unset |
 | `WMEDIA_BENCH_SKIP_RDO` | Additional P_Skip comparison after motion search. Try `8,256` for half the standard bit price and a per-plane MSE screen of one squared SATD bit price. An optional third field sets the minimum macroblock QP (0–51, default 0). Requires RDO. Off when unset |
 | `WMEDIA_BENCH_ZERO_MVD_QP` | Minimum macroblock QP (0–51) to include the original whole-block predictor in High P mode decision when the inferred P_Skip vector is zero. Off when unset |

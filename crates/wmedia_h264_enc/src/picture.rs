@@ -1271,8 +1271,7 @@ impl Picture {
                 let start = (my + j) * self.y.stride + mx;
                 self.y.pixels[start..start + 16].copy_from_slice(row);
             }
-            let residual_price =
-                price.map(|v| (v * u32::from(self.search_policy.inter4_price) + 8) / 16);
+            let residual_price = price.map(|v| self.inter4_cost(v));
             while mask != 0 {
                 let i = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
