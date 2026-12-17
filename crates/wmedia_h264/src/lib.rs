@@ -59,7 +59,9 @@ impl Codec for H264 {
 const L42_FRAME_MBS: u32 = 8_704;
 const L5_FRAME_MBS: u32 = 22_080;
 
-fn progressive_level(cols: u32, rows: u32, interval: TimeBase, high: bool) -> Result<u32, Error> {
+// Annex A, Table A-1. These progressive geometry and rate limits are
+// common to Constrained Baseline, Main and High, including level 5.
+fn progressive_level(cols: u32, rows: u32, interval: TimeBase) -> Result<u32, Error> {
     let (num, den) = interval.ratio();
     let fits = |limit: u32, rate: u64| {
         let (w, h) = (u64::from(cols), u64::from(rows));
@@ -71,7 +73,7 @@ fn progressive_level(cols: u32, rows: u32, interval: TimeBase, high: bool) -> Re
     };
     if fits(L42_FRAME_MBS, 522_240) {
         Ok(42)
-    } else if high && fits(L5_FRAME_MBS, 589_824) {
+    } else if fits(L5_FRAME_MBS, 589_824) {
         Ok(50)
     } else {
         Err(Error::Range)
@@ -86,7 +88,7 @@ enum Layout {
 }
 
 impl ParameterSets {
-    /// A single-slice progressive sequence at level 4.2. The nominal frame
+    /// A progressive Baseline sequence at level 4.2 or 5. The nominal frame
     /// interval is independent of the application's packet time base.
     pub fn baseline(size: Video, interval: TimeBase) -> Result<Self, Error> {
         Self::progressive(size, interval, 66, Layout::Single)
@@ -136,7 +138,7 @@ impl ParameterSets {
         if (width | height) & 1 != 0 {
             return Err(Error::Range);
         }
-        let level = progressive_level(cols, rows, interval, profile == 100)?;
+        let level = progressive_level(cols, rows, interval)?;
         let mut data = Vec::new();
         let mut s = BitWriter::default();
         s.bits(profile, 8)?; // profile_idc
@@ -275,8 +277,7 @@ pub fn independent_header(
     cabac: bool,
     first_mb: u32,
 ) -> Result<(), Error> {
-    let max_mbs = if cabac { L5_FRAME_MBS } else { L42_FRAME_MBS };
-    if first_mb >= max_mbs {
+    if first_mb >= L5_FRAME_MBS {
         return Err(Error::Range);
     }
     write_header(w, slice, qp, 2, cabac, first_mb, Order::Inferred)
@@ -560,13 +561,15 @@ fn write_header(
 mod reordered_tests {
     use super::*;
     #[test]
-    fn high_level_covers_wide_crops_and_bounds_the_macroblock_rate() {
+    fn progressive_levels_cover_wide_crops_and_bound_the_macroblock_rate() {
         let fps = |f| TimeBase::new(1, f).unwrap();
         let size = Video {
             width: 2340.try_into().unwrap(),
             height: 1080.try_into().unwrap(),
         };
         for build in [
+            ParameterSets::baseline,
+            ParameterSets::main,
             ParameterSets::high,
             ParameterSets::high_dual,
             ParameterSets::high_reordered,
@@ -576,18 +579,26 @@ mod reordered_tests {
             let units = nal::split_annex_b(&sets.data).unwrap();
             assert_eq!(units[0][3], 50);
             assert!(build(size, fps(60)).is_err());
+            let hd = Video {
+                width: 1920.try_into().unwrap(),
+                ..size
+            };
+            let hd_sets = build(hd, fps(60)).unwrap();
+            assert_eq!(nal::split_annex_b(&hd_sets.data).unwrap()[0][3], 42);
         }
-        assert!(ParameterSets::main(size, fps(30)).is_err());
-        assert_eq!(progressive_level(120, 68, fps(60), true), Ok(42));
-        assert_eq!(progressive_level(128, 72, fps(64), true), Ok(50));
-        assert_eq!(progressive_level(128, 72, fps(65), true), Err(Error::Range));
-        assert_eq!(progressive_level(421, 2, fps(30), true), Err(Error::Range));
-        assert_eq!(progressive_level(184, 120, fps(25), true), Ok(50));
-        assert_eq!(
-            progressive_level(184, 121, fps(25), true),
-            Err(Error::Range)
-        );
+        assert_eq!(progressive_level(120, 68, fps(60)), Ok(42));
+        assert_eq!(progressive_level(128, 72, fps(64)), Ok(50));
+        assert_eq!(progressive_level(128, 72, fps(65)), Err(Error::Range));
+        assert_eq!(progressive_level(421, 2, fps(30)), Err(Error::Range));
+        assert_eq!(progressive_level(184, 120, fps(25)), Ok(50));
+        assert_eq!(progressive_level(184, 121, fps(25)), Err(Error::Range));
         let mut w = BitWriter::default();
+        for cabac in [false, true] {
+            for addr in [L42_FRAME_MBS, L5_FRAME_MBS - 1, L5_FRAME_MBS] {
+                let result = independent_header(&mut w, Slice::Predicted(1), 22, cabac, addr);
+                assert_eq!(result.is_ok(), addr < L5_FRAME_MBS);
+            }
+        }
         assert!(reordered_header(&mut w, Slice::Predicted(1), 22, 8800, true, 2).is_ok());
         assert!(reordered_header(&mut w, Slice::Predicted(1), 22, L5_FRAME_MBS, true, 2).is_err());
     }

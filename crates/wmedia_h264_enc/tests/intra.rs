@@ -240,6 +240,26 @@ fn sliced_baseline_and_main_roundtrip() {
 }
 
 #[test]
+#[ignore = "requires FFmpeg"]
+fn level_five_cropped_baseline_and_main_roundtrip() {
+    // The last slice starts beyond the level 4.2 frame limit (8,704 MBs).
+    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+        verify_slices(
+            2562,
+            1122,
+            &[35],
+            false,
+            CodingTools {
+                entropy,
+                ..Default::default()
+            },
+            Some((8.try_into().unwrap(), false)),
+            None,
+        );
+    }
+}
+
+#[test]
 fn search_tiers_require_cavlc_mode_decision_and_valid_qp() {
     let tb = TimeBase::new(1, 60).unwrap();
     for (entropy, mode_decision, qp, allowed) in [
