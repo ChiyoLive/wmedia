@@ -94,6 +94,7 @@ impl MotionCost {
 #[derive(Default)]
 pub(crate) struct Scratch {
     row: Vec<Block>,
+    filter_row: Vec<[Motion; 4]>,
     hints: Vec<[Mv; 2]>,
     spatial: Vec<i8>,
     pub(crate) prepared: bool,
@@ -310,12 +311,25 @@ impl Picture {
         // Only the previous row and the current left neighbour are needed.
         let Scratch {
             row,
+            filter_row,
             hints,
             prepared,
             ..
         } = scratch;
         row.resize(cols, Block::default());
         row.fill(Block::default());
+        let check_intra = job.b_prediction.intra8x8 && job.rdo.is_some() && job.role.is_none();
+        let filter = job.b_prediction.deblock && job.role.is_none();
+        if check_intra {
+            self.y.angular = job.angular;
+            self.y.intra_satd = job.intra_satd;
+            // Inter neighbours supply DC for most-probable mode prediction.
+            self.y.modes.fill(2);
+            if filter {
+                filter_row.resize(cols, [Default::default(); 4]);
+            }
+        }
+        let mut pending = [Default::default(); 4];
         let mut corner = [None; 2];
         if job.prepare {
             self.local_hints.fill(None);
@@ -520,46 +534,73 @@ impl Picture {
                 self.chroma = Quant::new(Quant::chroma_qp(qp));
                 quant = Some(qp);
             }
-            // A SAD win only nominates a split. Compare reconstructed YUV
-            // and the CABAC interval from the same committed neighbours.
-            let split = (shape, block);
-            let mut split_score = None;
-            let mut split_pixels = None;
+            // Keep at most one challenger. If there is no split, compare
+            // spatial and inter activity in the same SATD units. The four
+            // means only screen the trial. Intra uses reconstructed edges.
+            let intra_rate = u32::from(crate::tuning::IntraProbe::default().bits) * price;
+            let mut intra = check_intra
+                && qp >= 12
+                && whole_pixels.is_none()
+                && cost > intra_rate
+                && self.y.dsp.spatial_satd_16x16(&trial.src) + intra_rate
+                    < self
+                        .y
+                        .dsp
+                        .satd_16x16(&trial.src, &trial.pred)
+                        .into_iter()
+                        .sum();
+            if intra {
+                whole_pixels = Some(trial.pred);
+                block = Block::default();
+            }
+            // Compare reconstructed YUV and the CABAC interval from the
+            // same committed neighbours. Replay the challenger only on a win.
+            let challenger = (shape, block, intra);
+            let mut other_score = None;
+            let mut other_pixels = None;
             let measure = whole_pixels.is_some();
             let start = if measure { cabac.position(w) } else { 0 };
             let saved = (measure || direct == Some(selected)).then(|| cabac.clone());
             loop {
                 let probing = whole_pixels.is_some();
-                let can_skip = shape == Shape::Whole && direct == Some(selected);
+                let can_skip = !intra && shape == Shape::Whole && direct == Some(selected);
                 let inferred = can_skip && job.rdo.is_some();
-                let b_prediction = Blend(future, block.mv);
-                self.meta[idx] = Meta::default();
+                self.meta[idx] = Meta {
+                    b_intra: intra,
+                    ..Default::default()
+                };
                 let mut score = 0;
                 let mut skip = false;
                 let coded = w.try_bounded(usize::MAX, |writer| {
                     cabac.writer(writer).b_skip(neighbours, false);
-                    cabac.writer(writer).b_inter(
-                        neighbours,
-                        shape,
-                        &block.delta,
-                        [&left.delta, &top.delta],
-                        inferred,
-                    );
+                    if !intra {
+                        cabac.writer(writer).b_inter(
+                            neighbours,
+                            shape,
+                            &block.delta,
+                            [&left.delta, &top.delta],
+                            inferred,
+                        );
+                    }
                     let result = self.macroblock(
                         writer,
                         planes,
                         idx,
                         Plan {
                             trial: &mut trial,
-                            basis: super::rdo::Basis::Auto,
+                            basis: if intra {
+                                super::Basis::Large
+                            } else {
+                                super::Basis::Auto
+                            },
                             refine: false,
                             qp,
                             p_slice: false,
                             neighbours,
-                            b_prediction: Some(b_prediction),
+                            b_prediction: (!intra).then_some(Blend(future, block.mv)),
                             sub: None,
                             price: Some(price),
-                            inter: Some(Prediction {
+                            inter: (!intra).then_some(Prediction {
                                 index: super::motion::Reference::Implicit,
                                 reference: past,
                                 mv: block.mv.map(|v| v[0].unwrap_or_default()),
@@ -582,23 +623,34 @@ impl Picture {
                     if skip {
                         return Ok(false);
                     }
-                    if probing || split_score.is_some() {
+                    if probing || other_score.is_some() {
                         score = self.rd_cost(planes, [x, y], qp, cabac.position(writer) - start);
                     }
-                    Ok(!probing && split_score.is_none_or(|cost| score <= cost))
+                    Ok(!probing && other_score.is_none_or(|cost| score <= cost))
                 })?;
                 if !coded {
                     cabac.clone_from(saved.as_ref().expect("trial checkpoint"));
                 }
                 if let Some(pixels) = whole_pixels.take() {
-                    split_score = Some(score);
-                    split_pixels = Some(trial.pred);
+                    other_score = Some(score);
+                    if intra {
+                        // The first trial populated prediction modes. Restore
+                        // the DC values an inter winner contributes.
+                        let pitch = self.y.stride / 4;
+                        for r in 0..4 {
+                            let i = (y / 4 + r) * pitch + x / 4;
+                            self.y.modes[i..i + 4].fill(2);
+                        }
+                        intra = false;
+                    } else {
+                        other_pixels = Some(trial.pred);
+                    }
                     trial.pred = pixels;
                     shape = Shape::Whole;
                     block = whole;
                     continue;
                 }
-                if skip && split_score.is_some() {
+                if skip && other_score.is_some() {
                     w.try_bounded(0, |writer| {
                         cabac.writer(writer).b_skip(neighbours, true);
                         score = self.rd_cost(planes, [x, y], qp, cabac.position(writer) - start);
@@ -606,9 +658,11 @@ impl Picture {
                     })?;
                     cabac.clone_from(saved.as_ref().expect("skip checkpoint"));
                 }
-                if split_score.take().is_some_and(|cost| cost < score) {
-                    (shape, block) = split;
-                    trial.pred = split_pixels.take().expect("split pixels");
+                if other_score.take().is_some_and(|cost| cost < score) {
+                    (shape, block, intra) = challenger;
+                    if !intra {
+                        trial.pred = other_pixels.take().expect("split pixels");
+                    }
                     continue;
                 }
                 if skip {
@@ -627,8 +681,26 @@ impl Picture {
                 prior = qp;
             }
             self.meta[idx].qp = prior;
-            if job.b_prediction.deblock && job.role.is_none() {
-                self.filter_b(idx, &left.mv, &top.mv, &block.mv);
+            if filter {
+                if check_intra {
+                    // The top-left macroblock can be filtered only after
+                    // this block has read its last unfiltered corner. Drain
+                    // the last column here and the last row after the loop.
+                    if idx >= cols && col > 0 {
+                        self.filter_b_delayed(idx - cols - 1, col - 1, filter_row, &pending);
+                    }
+                    if idx >= cols && col + 1 == cols {
+                        self.filter_b_delayed(idx - cols, col, filter_row, &top.mv);
+                    }
+                    pending = top.mv;
+                } else {
+                    self.filter_b(idx, &left.mv, &top.mv, &block.mv);
+                }
+            }
+        }
+        if filter && check_intra {
+            for (col, block) in row.iter().enumerate() {
+                self.filter_b_delayed(self.motion.len() - cols + col, col, filter_row, &block.mv);
             }
         }
         #[cfg(feature = "residual-stats")]

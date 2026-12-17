@@ -646,6 +646,9 @@ pub struct BPrediction {
     /// selected another motion. Accept at most this percentage of its
     /// estimated cost. Only used for flat disposable B pictures with RDO.
     pub spatial_probe_percent: Option<u8>,
+    /// Let Intra8x8 compete with a whole-block prediction on disposable
+    /// B pictures with RDO. Split motion keeps its existing comparison.
+    pub intra8x8: bool,
     /// Deblock disposable B pictures within each independent slice.
     /// Reference B midpoints retain their original reconstruction.
     pub deblock: bool,
@@ -671,6 +674,7 @@ impl Default for BPrediction {
             temporal_direct_min_qp: None,
             temporal_min_coverage: None,
             spatial_probe_percent: None,
+            intra8x8: false,
             deblock: false,
             single: 16,
             bidirectional: 22,

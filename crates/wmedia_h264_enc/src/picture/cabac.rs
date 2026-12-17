@@ -311,8 +311,28 @@ impl Writer<'_> {
         self.bin(24 + count, skip);
     }
 
-    // One active reference per list. A missing list emits no MVD.
     // A coded direct neighbour counts for mb_skip_flag but not for mb_type.
+    fn b_prefix(&mut self, neighbours: [Option<Meta>; 2], direct: bool) {
+        let count = neighbours
+            .into_iter()
+            .flatten()
+            .filter(|m| !m.skip && !m.direct)
+            .count();
+        self.bin(27 + count, !direct);
+    }
+
+    // H.264 tables 9-36, 9-37 and 9-39. The 1101 escape after the
+    // initial two ones introduces an intra type. I_NxN has suffix 0.
+    pub fn b_intra_nxn(&mut self, neighbours: [Option<Meta>; 2]) {
+        self.b_prefix(neighbours, false);
+        self.bin(30, true);
+        self.bin(31, true);
+        for bit in [true, false, true, false] {
+            self.bin(32, bit);
+        }
+    }
+
+    // One active reference per list. A missing list emits no MVD.
     pub fn b_inter(
         &mut self,
         neighbours: [Option<Meta>; 2],
@@ -321,12 +341,7 @@ impl Writer<'_> {
         edges: [&[Motion; 4]; 2],
         direct: bool,
     ) {
-        let count = neighbours
-            .into_iter()
-            .flatten()
-            .filter(|m| !m.skip && !m.direct)
-            .count();
-        self.bin(27 + count, !direct);
+        self.b_prefix(neighbours, direct);
         if direct {
             debug_assert!(
                 delta

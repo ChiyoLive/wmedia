@@ -675,6 +675,120 @@ fn transient_non_reference_pictures_cross_frame_num_wrap() {
     }
 }
 
+fn intra_midpoint(
+    width: u32,
+    height: u32,
+    deblock: bool,
+    temporal: bool,
+    enabled: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    use wmedia_h264_enc::{EncodingMode, RateControl};
+    let clock = TimeBase::new(1, 60).unwrap();
+    let size = size(width, height);
+    let mut encoder = IntraEncoder::high(
+        size,
+        clock,
+        clock,
+        60,
+        RateControl::Cqp(28),
+        CodingTools {
+            entropy: Entropy::Cabac,
+            subpixel: true,
+            mode_decision: true,
+            variance_aq: false,
+        },
+        1.try_into().unwrap(),
+    )
+    .unwrap();
+    encoder.set_encoding_mode(EncodingMode::Live).unwrap();
+    encoder.set_rdo(true).unwrap();
+    encoder.set_directional_intra(true).unwrap();
+    encoder.set_max_b_frames(1).unwrap();
+    let mut tuning = encoder.tuning();
+    tuning.b_prediction.intra8x8 = enabled;
+    tuning.b_prediction.deblock = deblock;
+    tuning.b_prediction.temporal_direct_min_qp = temporal.then_some(0);
+    tuning.groups.motion_floor = 0;
+    encoder.set_tuning(tuning).unwrap();
+    // A smooth foreground patch in the middle picture has no match in
+    // either textured anchor. Mix it with blocks that can use motion.
+    let mut pool = FramePool::new(size, 3).unwrap();
+    for n in 0..3 {
+        let mut input = pool.try_acquire().unwrap();
+        for i in 0..3 {
+            let (pixels, stride) = input.plane_mut(i).unwrap();
+            for (y, row) in pixels.chunks_exact_mut(stride).enumerate() {
+                for (x, v) in row.iter_mut().enumerate() {
+                    let value = if n == 1 && (x / 16 + y / 16) % 3 != 2 {
+                        x + 2 * y
+                    } else {
+                        11 * x + 7 * y + 11 * n
+                    };
+                    *v = ((value + 23 * i) % 168 + 44) as u8;
+                }
+            }
+        }
+        let mut frame = input.freeze();
+        frame.pts = Some(Timestamp {
+            ticks: n as i64,
+            time_base: clock,
+        });
+        encoder.send(frame).unwrap();
+    }
+    encoder.finish().unwrap();
+    let mut stream = Vec::new();
+    let mut frames = [Vec::new(), Vec::new(), Vec::new()];
+    for pts in [0, 2, 1] {
+        let Output::Ready(packet) = encoder.receive().unwrap() else {
+            panic!("missing picture")
+        };
+        assert_eq!(packet.timing.pts, Some(pts as i64));
+        #[cfg(feature = "residual-stats")]
+        if pts == 1 {
+            let stats = encoder.picture_stats().unwrap();
+            assert!(stats.bidirectional && !stats.reference);
+            assert_eq!(stats.intra > 0, enabled);
+        }
+        stream.extend_from_slice(&packet.data);
+        for (plane, w) in
+            encoder
+                .reconstruction()
+                .unwrap()
+                .iter()
+                .zip([width, width / 2, width / 2])
+        {
+            for row in plane.data.chunks_exact(plane.stride) {
+                frames[pts].extend_from_slice(&row[..w as usize]);
+            }
+        }
+    }
+    assert!(matches!(encoder.receive(), Ok(Output::End)));
+    (stream, frames.concat())
+}
+
+#[test]
+fn disposable_intra_changes_the_midpoint_only() {
+    let (w, h) = (82, 66);
+    let a = intra_midpoint(w, h, true, false, false);
+    let b = intra_midpoint(w, h, true, false, true);
+    let bytes = (w * h * 3 / 2) as usize;
+    assert_ne!(a.0, b.0);
+    assert_eq!(a.1[..bytes], b.1[..bytes]);
+    assert_ne!(a.1[bytes..2 * bytes], b.1[bytes..2 * bytes]);
+    assert_eq!(a.1[2 * bytes..], b.1[2 * bytes..]);
+}
+
+#[test]
+#[ignore = "requires external ffmpeg"]
+fn disposable_intra_with_unfiltered_edges() {
+    for (w, h) in [(14, 66), (82, 14), (82, 66)] {
+        for (filter, temporal) in [(true, false), (true, true), (false, false)] {
+            let (stream, frames) = intra_midpoint(w, h, filter, temporal, true);
+            compare_decode(stream, &frames, w as usize, h as usize, &[28], 3);
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires external ffmpeg"]
 fn bidirectional_wrap_crop_and_forced_cut() {
@@ -745,6 +859,7 @@ fn bidirectional_wrap_crop_and_forced_cut() {
             let mut tuning = enc.tuning();
             tuning.b_prediction.partition_cost = Some(3);
             tuning.b_prediction.deblock = matches!(qp, 34 | 35);
+            tuning.b_prediction.intra8x8 = matches!(qp, 34..=36);
             tuning.b_prediction.temporal_direct_min_qp = matches!(qp, 35 | 36).then_some(0);
             tuning.contrast_aq = qp == 34;
             tuning.motion.satd_refinement = (qp == 34).then_some(0);

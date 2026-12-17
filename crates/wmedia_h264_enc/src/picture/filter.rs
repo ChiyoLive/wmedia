@@ -36,8 +36,7 @@ impl Picture {
         }
     }
 
-    // B macroblocks only predict from the two anchors. Filter in raster
-    // order while both lists are still available in the rolling row.
+    // B motion may use either list. Keep both through the filter.
     pub(super) fn filter_b(
         &mut self,
         idx: usize,
@@ -49,6 +48,20 @@ impl Picture {
         let (x, y) = (idx % cols * 16, idx / cols * 16);
         self.filter_edges::<true>(idx, x, y, cols, Some((left, current)));
         self.filter_edges::<false>(idx, x, y, cols, Some((top, current)));
+    }
+
+    // The previous entry in history already belongs to this row. The
+    // current entry is still from the row above. At the top and left
+    // slice edges the unavailable neighbour is never read.
+    pub(super) fn filter_b_delayed(
+        &mut self,
+        idx: usize,
+        col: usize,
+        history: &mut [BMotion],
+        current: &BMotion,
+    ) {
+        self.filter_b(idx, &history[col.saturating_sub(1)], &history[col], current);
+        history[col] = *current;
     }
 
     // The two passes have different strides and neighbourhoods. Keep the
@@ -71,6 +84,7 @@ impl Picture {
         let fine = self.meta[idx].fine != 0;
         let external_only = self.meta[idx].skip
             || (!fine
+                && !self.meta[idx].b_intra
                 && self.meta[idx].pattern & 15 == 0
                 && match b_motion {
                     Some((_, m)) => *m == [m[0]; 4],
@@ -101,7 +115,10 @@ impl Picture {
                 continue;
             }
             let inter = self.motion[prev].zip(self.motion[idx]);
-            let strengths = if b_motion.is_none() && inter.is_none() {
+            let strengths = if b_motion.is_none() && inter.is_none()
+                || self.meta[idx].b_intra
+                || self.meta[prev].b_intra
+            {
                 [if edge == 0 { 4 } else { 3 }; 4]
             } else {
                 let pitch = self.y.stride / 4;

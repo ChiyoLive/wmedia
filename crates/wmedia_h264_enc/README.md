@@ -161,7 +161,9 @@ When two P references are active, `tuning.motion.older_threshold = Some(64)` let
 
 ## Adaptive B pictures
 
-Set `tuning.b_prediction.deblock = true` to filter disposable B pictures at the signalled QP. Both reference lists contribute to the edge strength. A change of active references or a motion difference of at least one luma pixel on either axis can introduce a weak edge filter. Filtering uses the current block and the existing motion row before the next block is processed. It never crosses a slice boundary or changes a reference B midpoint.
+Set `tuning.b_prediction.deblock = true` to filter disposable B pictures at the signalled QP. Both reference lists contribute to the edge strength. A change of active references or a motion difference of at least one luma pixel on either axis can introduce a weak edge filter. Filtering never crosses a slice boundary or changes a reference B midpoint.
+
+With RDO, `tuning.b_prediction.intra8x8 = true` allows spatial prediction on disposable B pictures. If no motion split competes, a local activity test can nominate Intra8×8. The encoder compares reconstructed YUV error and CABAC cost with the whole-block inter candidate, including the skip alternative for inferred motion. When deblocking is also enabled, filtering waits until the last neighbouring block has read its unfiltered prediction samples. This requires one more row of motion vectors per slice and adds no queued pictures. Both options default to off.
 
 ```rust
 use wmedia_core::{TimeBase, Video};

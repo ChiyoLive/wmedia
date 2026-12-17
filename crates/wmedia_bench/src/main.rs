@@ -743,6 +743,12 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.b_prediction.deblock = true;
     }
+    if let Some(v) = options.remove("WMEDIA_BENCH_B_INTRA") {
+        if !rdo || b_frames == 0 || v != "1" {
+            return Err("expected WMEDIA_BENCH_B_INTRA=1 with B pictures and RDO".into());
+        }
+        tuning.b_prediction.intra8x8 = true;
+    }
     if let Some(v) = options.remove("WMEDIA_BENCH_LIVE_MIDPOINT") {
         if track != EncodingMode::Live || !rdo || b_frames == 0 || v != "1" {
             return Err(

@@ -57,7 +57,7 @@ impl Picture {
         }
         for (m, motion) in self.meta.iter().zip(&self.motion) {
             // A backward-only B block has no forward motion field.
-            let intra = !totals.bidirectional && motion.is_none();
+            let intra = m.b_intra || (!totals.bidirectional && motion.is_none());
             totals.blocks += 1;
             totals.skips += u32::from(m.skip);
             totals.intra += u32::from(intra);

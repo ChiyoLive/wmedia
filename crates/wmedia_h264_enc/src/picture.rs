@@ -56,6 +56,9 @@ struct Meta {
     qp: u8,
     pcm: bool,
     intra16: bool,
+    // A backward-only B block also lacks a forward vector. Keep the
+    // distinction for deblocking and diagnostics.
+    b_intra: bool,
     luma_dc: bool,
     skip: bool,
     direct: bool,
@@ -1215,7 +1218,10 @@ impl Picture {
                 }
             }
         } else if let Some(c) = &mut state {
-            if basis != Basis::Intra16 {
+            if self.meta[idx].b_intra {
+                debug_assert!(basis == Basis::Large);
+                c.writer(w).b_intra_nxn(neighbours);
+            } else if basis != Basis::Intra16 {
                 c.writer(w).intra(neighbours, p_slice, false);
             }
         } else if basis != Basis::Intra16 {
