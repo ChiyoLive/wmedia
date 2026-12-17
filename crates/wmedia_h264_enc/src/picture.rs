@@ -464,35 +464,34 @@ impl Component {
         (best, finish(mode))
     }
 
-    fn chroma_pred(&self, x: usize, y: usize, dx: usize, dy: usize, mode: ChromaMode) -> Block {
-        match mode {
-            ChromaMode::Horizontal => {
-                return std::array::from_fn(|i| {
-                    i32::from(self.pixels[(y + dy + i / 4) * self.stride + x - 1])
-                });
-            }
-            ChromaMode::Vertical => {
-                return std::array::from_fn(|i| {
-                    i32::from(self.pixels[(y - 1) * self.stride + x + dx + i % 4])
-                });
-            }
-            ChromaMode::Dc => {}
-        }
-        let left = (x > 0).then(|| {
-            (0..4)
-                .map(|j| i32::from(self.pixels[(y + dy + j) * self.stride + x - 1]))
-                .sum()
-        });
-        let top = (y > 0).then(|| {
-            (0..4)
-                .map(|j| i32::from(self.pixels[(y - 1) * self.stride + x + dx + j]))
-                .sum()
-        });
-        [match (dx, dy, left, top) {
-            (4, 0, _, Some(t)) => (t + 2) >> 2,
-            (0, 4, Some(l), _) => (l + 2) >> 2,
-            _ => average(left, top),
-        }; 16]
+    // The four 4×4 DC predictors use the same two outer edges. Build
+    // them before reconstructing any samples inside this 8×8 block.
+    fn chroma_edges(&self, x: usize, y: usize) -> ChromaEdges {
+        let top = if y > 0 {
+            *self.pixels[(y - 1) * self.stride + x..]
+                .first_chunk::<8>()
+                .unwrap()
+        } else {
+            [0; 8]
+        };
+        let left = if x > 0 {
+            std::array::from_fn(|j| self.pixels[(y + j) * self.stride + x - 1])
+        } else {
+            [0; 8]
+        };
+        let sum_four = |v: &[u8]| v.iter().map(|&v| i32::from(v)).sum::<i32>();
+        let upper = [0, 4].map(|j| (y > 0).then(|| sum_four(&top[j..j + 4])));
+        let side = [0, 4].map(|j| (x > 0).then(|| sum_four(&left[j..j + 4])));
+        // Top-right prefers the upper edge alone. Bottom-left prefers
+        // the left edge alone. Use the other side when only one exists.
+        let dc = [
+            average(side[0], upper[0]),
+            average(None, upper[1].or(side[0])),
+            average(side[1].or(upper[0]), None),
+            average(side[1], upper[1]),
+        ]
+        .map(|v| v as u8);
+        ChromaEdges { top, left, dc }
     }
 
     fn chroma_source(&self, plane: Plane<'_>, x: usize, y: usize) -> Chroma8 {
@@ -541,28 +540,27 @@ impl Component {
                 [None, Some(b)] => other.predict_chroma_mb(x, y, b),
                 [None, None] => unreachable!("B prediction requires an active list"),
             }
-        } else {
+        } else if let Some((r, mv, back, sub)) = reference {
             let tiles = CHROMA.map(|(dx, dy)| {
-                if let Some((r, mv, back, sub)) = reference {
-                    let k = dy / 4 * 2 + dx / 4;
-                    if let Some(s) = sub {
-                        return s.chroma(r, x + dx, y + dy, k);
-                    }
-                    if let Some((other, motion)) = back
-                        && let Some(v) = motion[k][1]
-                    {
-                        let b = other.predict(x + dx, y + dy, v, true);
-                        let Some(v) = motion[k][0] else { return b };
-                        let a = r.predict(x + dx, y + dy, v, true);
-                        return std::array::from_fn(|i| (a[i] + b[i] + 1) >> 1);
-                    }
-                    return r.predict(x + dx, y + dy, mv[k], true);
+                let k = dy / 4 * 2 + dx / 4;
+                if let Some(s) = sub {
+                    return s.chroma(r, x + dx, y + dy, k);
                 }
-                self.chroma_pred(x, y, dx, dy, mode)
+                if let Some((other, motion)) = back
+                    && let Some(v) = motion[k][1]
+                {
+                    let b = other.predict(x + dx, y + dy, v, true);
+                    let Some(v) = motion[k][0] else { return b };
+                    let a = r.predict(x + dx, y + dy, v, true);
+                    return std::array::from_fn(|i| (a[i] + b[i] + 1) >> 1);
+                }
+                r.predict(x + dx, y + dy, mv[k], true)
             });
             std::array::from_fn(|j| {
                 std::array::from_fn(|i| tiles[j / 4 * 2 + i / 4][j % 4 * 4 + i % 4] as u8)
             })
+        } else {
+            self.chroma_edges(x, y).predict(mode)
         };
         let src = self.chroma_source(plane, x, y);
         let mut blocks = [[0; 16]; 4];
@@ -646,6 +644,37 @@ enum ChromaMode {
     Dc,
     Horizontal,
     Vertical,
+}
+
+struct ChromaEdges {
+    top: [u8; 8],
+    left: [u8; 8],
+    dc: [u8; 4],
+}
+impl ChromaEdges {
+    fn predict(&self, mode: ChromaMode) -> Chroma8 {
+        match mode {
+            ChromaMode::Horizontal => self.left.map(|v| [v; 8]),
+            ChromaMode::Vertical => [self.top; 8],
+            ChromaMode::Dc => {
+                std::array::from_fn(|y| std::array::from_fn(|x| self.dc[2 * (y / 4) + x / 4]))
+            }
+        }
+    }
+    fn costs(&self, src: &Chroma8) -> [u32; 3] {
+        let dc = self.predict(ChromaMode::Dc);
+        // Even the full SAD of 64 samples fits in u16. Independent
+        // columns let the compiler accumulate all three modes in parallel.
+        let mut costs = [[0u16; 8]; 3];
+        for (j, row) in src.iter().enumerate() {
+            for (i, &v) in row.iter().enumerate() {
+                costs[0][i] += u16::from(v.abs_diff(dc[j][i]));
+                costs[1][i] += u16::from(v.abs_diff(self.left[j]));
+                costs[2][i] += u16::from(v.abs_diff(self.top[i]));
+            }
+        }
+        costs.map(|lanes| u32::from(lanes.into_iter().sum::<u16>()))
+    }
 }
 
 type ChromaRef<'a> = (
@@ -945,6 +974,19 @@ impl Picture {
             } else {
                 None
             };
+            // When spatial prediction is the only challenger it often
+            // wins this preselected comparison. Visit it last so a win
+            // can keep the reconstructed block and the live CABAC state.
+            // The original inter prediction still owns exact ties.
+            let inter_first = if challenger.is_none()
+                && let Some(intra) = &mut spatial
+            {
+                std::mem::swap(&mut candidate, intra);
+                true
+            } else {
+                false
+            };
+            let keep_last = |last: u64, first: u64| last < first || (!inter_first && last == first);
             let mut best = None;
             let (coded, skip) = loop {
                 let probe = challenger.take().or_else(|| spatial.take());
@@ -1029,20 +1071,20 @@ impl Picture {
                             return Ok(false);
                         }
                     }
-                    Ok(!probing && best.is_none_or(|(cost, _)| score <= cost))
+                    Ok(!probing && best.is_none_or(|(cost, _)| keep_last(score, cost)))
                 })?;
                 if skip && measuring {
                     let bits = saved.as_ref().unwrap().skip_bits(neighbours);
                     score = self.rd_cost([y, u, v], [mx, my], qp, bits);
                 }
                 if probing {
-                    // Preserve the original challenger on a tie. A tie
-                    // with the primary still keeps its live CABAC state.
+                    // In a three-way comparison, keep the original
+                    // challenger on a tie between the first two trials.
                     if best.is_none_or(|(cost, _)| score < cost) {
                         best = Some((score, choice));
                     }
                 } else if let Some((cost, winner)) = best.take()
-                    && cost < score
+                    && !keep_last(score, cost)
                 {
                     candidate = winner;
                 } else if !coded && !skip && skip_trial.is_some() {
@@ -1135,21 +1177,11 @@ impl Picture {
     fn chroma_mode(&self, planes: [Plane<'_>; 2], x: usize, y: usize, price: u32) -> ChromaMode {
         let mut cost = [0, price * 2, price * 3];
         for (component, plane) in self.uv.iter().zip(planes) {
-            for (dx, dy) in CHROMA {
-                let src = component.load(plane, x + dx, y + dy);
-                for mode in [ChromaMode::Dc, ChromaMode::Horizontal, ChromaMode::Vertical] {
-                    if (mode == ChromaMode::Horizontal && x == 0)
-                        || (mode == ChromaMode::Vertical && y == 0)
-                    {
-                        continue;
-                    }
-                    let pred = component.chroma_pred(x, y, dx, dy, mode);
-                    cost[mode as usize] += src
-                        .iter()
-                        .zip(pred)
-                        .map(|(a, b)| a.abs_diff(b))
-                        .sum::<u32>();
-                }
+            let residuals = component
+                .chroma_edges(x, y)
+                .costs(&component.chroma_source(plane, x, y));
+            for (c, e) in cost.iter_mut().zip(residuals) {
+                *c += e;
             }
         }
         let mut best = ChromaMode::Dc;
@@ -1674,4 +1706,63 @@ fn directional_chroma_uses_only_available_outer_edges() {
         pixels[j * 16 + 8..j * 16 + 16].copy_from_slice(&edges);
     }
     assert!(mode(&pixels, 8, 8) == ChromaMode::Vertical);
+}
+
+#[test]
+fn chroma_costs_cover_all_neighbour_combinations_and_cropped_edges() {
+    let size = Video {
+        width: 30.try_into().unwrap(),
+        height: 26.try_into().unwrap(),
+    };
+    let mut picture = Picture::new(size, DspFns::scalar());
+    let c = &mut picture.uv[0];
+    let left = [0, 8, 16, 8, 64, 96, 128, 96];
+    let top = [4, 16, 24, 36, 16, 24, 32, 72];
+    let samples: [u8; 17 * 13] = std::array::from_fn(|i| (i * 137) as u8);
+    for (x, y, dc) in [
+        (0, 0, [128; 4]),
+        (8, 0, [8, 8, 96, 96]),
+        (0, 8, [20, 36, 20, 36]),
+        (8, 8, [14, 36, 96, 66]),
+    ] {
+        if x > 0 {
+            for (j, &v) in left.iter().enumerate() {
+                c.pixels[(y + j) * c.stride + x - 1] = v;
+            }
+        }
+        if y > 0 {
+            let i = (y - 1) * c.stride + x;
+            c.pixels[i..i + 8].copy_from_slice(&top);
+        }
+        let edges = c.chroma_edges(x, y);
+        assert_eq!(edges.dc, dc);
+        let source = Plane {
+            data: &samples,
+            stride: 17,
+        };
+        let cost = edges.costs(&c.chroma_source(source, x, y));
+        for mode in [ChromaMode::Dc, ChromaMode::Horizontal, ChromaMode::Vertical] {
+            if (mode == ChromaMode::Horizontal && x == 0)
+                || (mode == ChromaMode::Vertical && y == 0)
+            {
+                continue;
+            }
+            let pred = edges.predict(mode);
+            let mut sad = 0;
+            for (dx, dy) in CHROMA {
+                let tile = c.load(source, x + dx, y + dy);
+                for (k, &sample) in tile.iter().enumerate() {
+                    let (i, j) = (dx + k % 4, dy + k / 4);
+                    let value = match mode {
+                        ChromaMode::Dc => dc[dy / 4 * 2 + dx / 4],
+                        ChromaMode::Horizontal => left[j],
+                        ChromaMode::Vertical => top[i],
+                    };
+                    assert_eq!(pred[j][i], value);
+                    sad += sample.abs_diff(i32::from(value));
+                }
+            }
+            assert_eq!(cost[mode as usize], sad);
+        }
+    }
 }
