@@ -700,7 +700,17 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
     if let Some(v) = options.remove("WMEDIA_BENCH_INTRA_PROBE") {
         let mut policy = wmedia_h264_enc::tuning::IntraProbe::default();
-        let mut fields = v.to_str().ok_or("invalid intra probe")?.split(',');
+        let value = v.to_str().ok_or("invalid intra probe")?;
+        let value = if let Some(value) = value.strip_suffix(",rdo") {
+            if !rdo {
+                return Err("intra probe comparison requires High RDO".into());
+            }
+            policy.rdo = true;
+            value
+        } else {
+            value
+        };
+        let mut fields = value.split(',');
         policy.bits = fields.next().ok_or("missing intra probe cost")?.parse()?;
         if let Some(percent) = fields.next() {
             policy.change_percent = percent.parse()?;
@@ -712,7 +722,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             policy.cadence_min_change = Some(change.parse()?);
         }
         if fields.next().is_some() {
-            return Err("expected bits[,change_percent[,cadence_min_change]]".into());
+            return Err("expected bits[,change_percent[,cadence_min_change]][,rdo]".into());
         }
         if !rdo
             && !(tools.entropy == wmedia_h264_enc::Entropy::Cavlc

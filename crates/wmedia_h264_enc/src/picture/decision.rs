@@ -339,6 +339,7 @@ impl Picture {
         // units as inter and keep the existing low-QP Intra16 guard.
         if qp >= 12
             && let Some(probe) = self.search_policy.intra_probe
+            && !probe.rdo
             && let Some(winner) = self.probe_intra(trial, probe, price, best)
         {
             return winner;
@@ -363,6 +364,20 @@ impl Picture {
         }
     }
 
+    pub(super) fn spatial_competes(
+        &self,
+        trial: &super::LumaTrial,
+        bits: u8,
+        price: u32,
+        inter: u32,
+    ) -> bool {
+        // Local means estimate spatial activity. Prediction itself uses
+        // reconstructed neighbours. A zero inter cost also rules out any
+        // simple or exact match for which the trial was never loaded.
+        let rate = price * u32::from(bits);
+        rate < inter && rate + self.y.dsp.spatial_satd_16x16(&trial.src) < inter
+    }
+
     fn probe_intra<'a>(
         &self,
         trial: &super::LumaTrial,
@@ -370,27 +385,21 @@ impl Picture {
         price: u32,
         inter: u32,
     ) -> Option<Decision<'a>> {
-        let rate = price * u32::from(probe.bits);
-        if rate >= inter {
-            return None;
-        }
-        // These means estimate spatial activity only. No source samples
-        // enter the bitstream as predictors.
-        let cost = rate + self.y.dsp.spatial_satd_16x16(&trial.src);
-        (cost < inter).then(|| Decision {
-            // CAVLC keeps its normal QP-dependent choice of basis.
-            fast_intra: self.high.then(|| {
-                if trial.edge_strength() < probe.edge_threshold {
-                    super::Basis::Intra16
-                } else {
-                    super::Basis::Large
-                }
-            }),
-            detailed: false,
-            inter_cost: inter,
-            primary: None,
-            contested: None,
-        })
+        self.spatial_competes(trial, probe.bits, price, inter)
+            .then(|| Decision {
+                // CAVLC keeps its normal QP-dependent choice of basis.
+                fast_intra: self.high.then(|| {
+                    if trial.edge_strength() < probe.edge_threshold {
+                        super::Basis::Intra16
+                    } else {
+                        super::Basis::Large
+                    }
+                }),
+                detailed: false,
+                inter_cost: inter,
+                primary: None,
+                contested: None,
+            })
     }
 }
 

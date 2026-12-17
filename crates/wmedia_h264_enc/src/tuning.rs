@@ -145,7 +145,7 @@ impl Default for ScrollSearch {
     }
 }
 
-/// Fast intra candidate for costly P predictions. High RDO can gate
+/// Intra candidate for costly P predictions. High RDO can gate
 /// the probe by lookahead. With CAVLC, enable mode decision and set
 /// change_percent to zero without a cadence trigger.
 /// Compare the SATD around four local luma means with the inter cost.
@@ -165,7 +165,11 @@ pub struct IntraProbe {
     pub cadence_min_change: Option<std::num::NonZeroU8>,
     /// Charge this many estimated bits in addition to the luma error.
     pub bits: u8,
-    /// High RDO prefers Intra16x16 below this maximum adjacent sample
+    /// Add Intra8x8 to the High RDO comparison when the spatial estimate
+    /// wins. Keeps any existing inter candidates. Requires High RDO.
+    /// The default fast probe commits to intra on the estimate alone.
+    pub rdo: bool,
+    /// Fast High probe prefers Intra16x16 below this maximum adjacent sample
     /// difference. Zero always chooses Intra8x8. CAVLC uses cavlc_intra16.
     pub edge_threshold: u8,
 }
@@ -177,6 +181,7 @@ impl Default for IntraProbe {
             sustain_percent: 100,
             cadence_min_change: None,
             bits: 12,
+            rdo: false,
             edge_threshold: 8,
         }
     }
@@ -455,7 +460,7 @@ pub struct MotionTuning {
     /// Extra bit price per P subdivision below 8x8. Requires buffered
     /// High RDO. None omits the fine search and its motion storage.
     pub subpartition_cost: Option<u8>,
-    /// Optional inexpensive intra test before the regular SATD threshold.
+    /// Optional spatial intra test independent of the regular SATD threshold.
     /// Requires QP >= 12 and either High RDO or unconditional CAVLC
     /// mode decision. Disabled by default.
     pub intra_probe: Option<IntraProbe>,

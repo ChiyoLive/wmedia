@@ -287,6 +287,7 @@ impl Inputs<'_> {
                 current.search_policy.intra_probe = job.search.intra_probe.filter(|p| {
                     job.tools.entropy == Entropy::Cavlc
                         && job.tools.mode_decision
+                        && !p.rdo
                         && p.change_percent == 0
                         && p.cadence_min_change.is_none()
                 });

@@ -872,6 +872,7 @@ impl Picture {
                 let recent = decision.primary.or(decision.contested)?;
                 self.older_candidate(old, idx, recent, &trial.src, qp, decision.inter_cost)
             });
+            let inter_cost = decision.inter_cost;
             let (mut candidate, mut challenger) = decision.shortlist(rdo, edge, qp);
             if self.independent
                 && state.is_none()
@@ -912,6 +913,24 @@ impl Picture {
                     basis: Basis::Sub,
                 });
             }
+            // A spatial estimate can justify another trial even when the
+            // regular intra search was pruned. Never displace a transform,
+            // partition or older-reference contender, or repeat an intra test.
+            let mut spatial = if let Some(probe) = self.search_policy.intra_probe
+                && probe.rdo
+                && rdo.is_some()
+                && qp >= 12
+                && candidate.inter.is_some()
+                && challenger.is_none_or(|c| c.inter.is_some())
+                && self.spatial_competes(&trial, probe.bits, decision::lambda(qp), inter_cost)
+            {
+                Some(rdo::Candidate {
+                    inter: None,
+                    basis: Basis::Large,
+                })
+            } else {
+                None
+            };
             // Each trial writes only this MB and reads previously completed
             // neighbours. The next trial overwrites its pixels, modes and
             // counts in decoding order. Never reuse a mutated prediction.
@@ -928,7 +947,7 @@ impl Picture {
             };
             let mut best = None;
             let (coded, skip) = loop {
-                let probe = challenger.take();
+                let probe = challenger.take().or_else(|| spatial.take());
                 let probing = probe.is_some();
                 let choice = probe.unwrap_or(candidate);
                 let pred = choice.inter;
@@ -1017,7 +1036,11 @@ impl Picture {
                     score = self.rd_cost([y, u, v], [mx, my], qp, bits);
                 }
                 if probing {
-                    best = Some((score, choice));
+                    // Preserve the original challenger on a tie. A tie
+                    // with the primary still keeps its live CABAC state.
+                    if best.is_none_or(|(cost, _)| score < cost) {
+                        best = Some((score, choice));
+                    }
                 } else if let Some((cost, winner)) = best.take()
                     && cost < score
                 {

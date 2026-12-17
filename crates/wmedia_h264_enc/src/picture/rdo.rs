@@ -1,4 +1,4 @@
-//! A two-entry shortlist for High-profile anchor macroblocks.
+//! Initial shortlist and rate-distortion costs for High-profile anchor macroblocks.
 use super::{Component, Picture, Prediction, decision::Decision, motion::Shape};
 use crate::EncodingMode;
 use wmedia_core::Plane;

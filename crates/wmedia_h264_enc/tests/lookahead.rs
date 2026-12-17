@@ -421,6 +421,50 @@ fn temporal_aq_vbv_failure_keeps_the_batch_until_reset() {
 }
 
 #[test]
+fn spatial_probe_can_win_a_p_trial_with_the_regular_intra_search_pruned() {
+    use wmedia_h264_enc::{CodingTools, Entropy, tuning::IntraProbe};
+    let run = |enabled: bool| {
+        let mut enc = H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            60,
+            RateControl::Cqp(28),
+            CodingTools {
+                entropy: Entropy::Cabac,
+                mode_decision: true,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        enc.set_encoding_mode(EncodingMode::Live).unwrap();
+        enc.set_rdo(true).unwrap();
+        let mut policy = enc.tuning();
+        policy.motion.intra_threshold = u16::MAX;
+        let mut probe = IntraProbe::default();
+        probe.change_percent = 0;
+        probe.rdo = true;
+        policy.motion.intra_probe = enabled.then_some(probe);
+        enc.set_tuning(policy).unwrap();
+        let mut pool = FramePool::new(size(), 2).unwrap();
+        // In the second picture the DC prediction equals the source,
+        // even at the cropped bottom edge. Motion leaves a DC residual.
+        enc.send(input(&mut pool, 0, 112)).unwrap();
+        enc.send(input(&mut pool, 1, 128)).unwrap();
+        enc.finish().unwrap();
+        let lengths = [check(&mut enc, 0, true), check(&mut enc, 1, false)];
+        #[cfg(feature = "residual-stats")]
+        assert_eq!(enc.picture_stats().unwrap().intra > 0, enabled);
+        lengths
+    };
+    let baseline = run(false);
+    let compared = run(true);
+    assert_eq!(baseline[0], compared[0]);
+    assert!(compared[1] < baseline[1]);
+}
+
+#[test]
 fn rdo_requires_buffered_high_mode_decision_and_survives_reset() {
     use wmedia_h264_enc::{CodingTools, Entropy};
     let create = |mode_decision| {

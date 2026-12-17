@@ -933,6 +933,11 @@ fn bidirectional_wrap_crop_and_forced_cut() {
                 probe.change_percent = 0;
                 tuning.motion.intra_probe = Some(probe);
                 tuning.motion.scroll = Some(Default::default());
+            } else if matches!(qp, 34..=36) {
+                let mut probe = wmedia_h264_enc::tuning::IntraProbe::default();
+                probe.change_percent = 0;
+                probe.rdo = true;
+                tuning.motion.intra_probe = Some(probe);
             }
             enc.set_tuning(tuning).unwrap();
         }
