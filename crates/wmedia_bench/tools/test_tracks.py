@@ -126,6 +126,15 @@ class TrackTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not include live"):
                 tracks.preset("mac-refresh", "live")
 
+    def test_recording_preserves_the_original_queue_and_motion_structure(self):
+        with patch.dict(os.environ, {}, clear=True):
+            tools, options = tracks.preset("mac-v1", "recording")
+            options.update(WMEDIA_BENCH_B_INTRA="1", WMEDIA_BENCH_INTRA_SATD="1",
+                           WMEDIA_BENCH_PAIRED_RMS="1", WMEDIA_BENCH_SKIP_RDO="16,256,20")
+            self.assertEqual(tracks.preset("mac-recording", "recording"), (tools, options))
+            with self.assertRaisesRegex(ValueError, "does not include live"):
+                tracks.preset("mac-recording", "live")
+
     def test_angles_changes_only_directional_intra(self):
         with patch.dict(os.environ, {}, clear=True):
             tools, options = tracks.preset("mac-spatial", "zero")
