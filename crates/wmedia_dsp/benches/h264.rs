@@ -139,6 +139,23 @@ mod native {
                     });
                 }
             }
+            if table
+                .intra8_angles(&tile, src[0], left, 127, 2, 12)
+                .is_some()
+            {
+                group.bench_function("intra8_angles", |b| {
+                    b.iter(|| {
+                        black_box(table).intra8_angles(
+                            black_box(&tile),
+                            black_box(src[0]),
+                            black_box(left),
+                            black_box(127),
+                            black_box(2),
+                            black_box(12),
+                        )
+                    });
+                });
+            }
             group.bench_function("intra8_separate", |b| {
                 b.iter(|| {
                     let dsp = black_box(table);

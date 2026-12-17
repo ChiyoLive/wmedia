@@ -73,6 +73,7 @@ type ChromaLevels = fn(&Chroma8, &Chroma8, Quant4, &mut [Block; 4]) -> ([i32; 4]
 type Intra16Levels = fn(&Luma16, &Luma16, Quant4, &mut [Block; 16]) -> (Block, u16);
 type Intra4Search = fn(&[u8; 16], [u8; 8], [u8; 4], u8, u8, u32) -> (u8, [u8; 16]);
 type Pixels8 = [[u8; 8]; 8];
+type Intra8Angles = fn(&Pixels8, [u8; 16], [u8; 8], u8, u8, u32) -> (u32, u8, Pixels8);
 type Intra8Satd = fn(&Pixels8, [u8; 8], [u8; 8], u8) -> [u32; 3];
 type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 
@@ -95,6 +96,7 @@ pub struct DspFns {
     spatial_cost: Option<fn(&Luma16) -> u32>,
     intra4_sad: Option<Intra4Search>,
     intra4_satd: Option<Intra4Search>,
+    intra8_angles: Option<Intra8Angles>,
     rms_mb: fn(&Luma16, &Luma16) -> [u32; 4],
     satd8: fn(&Pixels8, &Pixels8) -> u32,
     intra8_satd: Intra8Satd,
@@ -121,6 +123,7 @@ static SCALAR: DspFns = DspFns {
     spatial_cost: None,
     intra4_sad: None,
     intra4_satd: None,
+    intra8_angles: None,
     rms_mb,
     satd8,
     intra8_satd,
@@ -184,6 +187,23 @@ impl DspFns {
         penalty: u32,
     ) -> Option<(u8, [u8; 16])> {
         let search = self.intra4_satd?;
+        Some(search(src, top, left, corner, predicted, penalty))
+    }
+
+    /// Score modes 3, 7, 8, 4, 5 and 6 on filtered 8×8 edges in that order.
+    /// Both edges, the extended top and corner must be available. Return
+    /// SATD plus mode penalty, mode and prediction, or None for scalar search.
+    #[inline]
+    pub fn intra8_angles(
+        &self,
+        src: &Pixels8,
+        top: [u8; 16],
+        left: [u8; 8],
+        corner: u8,
+        predicted: u8,
+        penalty: u32,
+    ) -> Option<(u32, u8, Pixels8)> {
+        let search = self.intra8_angles?;
         Some(search(src, top, left, corner, predicted, penalty))
     }
 

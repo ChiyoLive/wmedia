@@ -235,33 +235,9 @@ impl super::Component {
             } else {
                 self.modes[idx - 1].min(self.modes[idx - pitch])
             };
-            let filtered = |top: bool| -> [u8; 8] {
-                if (top && y == 0) || (!top && x == 0) {
-                    return [128; 8];
-                }
-                let (base, step) = if top {
-                    ((y - 1) * self.stride + x, 1)
-                } else {
-                    (y * self.stride + x - 1, self.stride)
-                };
-                let sample = |i| u16::from(self.pixels[base + i * step]);
-                let corner = if x != 0 && y != 0 {
-                    u16::from(self.pixels[(y - 1) * self.stride + x - 1])
-                } else {
-                    sample(0)
-                };
-                let end = if top && q != 3 && x + 8 < self.stride {
-                    8
-                } else {
-                    7
-                };
-                std::array::from_fn(|i| {
-                    let prev = if i == 0 { corner } else { sample(i - 1) };
-                    ((prev + 2 * sample(i) + sample((i + 1).min(end)) + 2) >> 2) as u8
-                })
-            };
-            let top = filtered(true);
-            let left = filtered(false);
+            let edges = self.edges::<8>(x, y);
+            let top: [u8; 8] = edges.top[..8].try_into().unwrap();
+            let left: [u8; 8] = edges.left[..8].try_into().unwrap();
             let dc = match (x > 0, y > 0) {
                 (false, false) => 128,
                 (true, true) => {
@@ -303,7 +279,7 @@ impl super::Component {
             if self.angular
                 && costs[mode] > price * 12
                 && let Some((m, block)) =
-                    self.angular::<8>([x, y], source(), predicted, price * 3, costs[mode])
+                    self.angular8([x, y], source(), &edges, predicted, price * 3, costs[mode])
             {
                 mode = usize::from(m);
                 for (j, row) in block.iter().enumerate() {

@@ -14,6 +14,7 @@ pub(super) static TABLE: DspFns = DspFns {
     spatial_cost: Some(spatial_cost),
     intra4_sad: Some(intra4::<false>),
     intra4_satd: Some(intra4::<true>),
+    intra8_angles: Some(intra8_angles),
     rms_mb,
     satd8,
     intra8_satd,
@@ -724,6 +725,104 @@ fn hadamard8(a: &super::Pixels8, b: &super::Pixels8) -> u32 {
         vreinterpretq_s16_u16(vsubl_u8(load::<8>(&a[i]), load::<8>(&b[i])))
     });
     (magnitudes(hadamard_pass(transpose8(hadamard_pass(rows)))) + 2) / 4
+}
+
+// H.264 §8.3.2. Slots 7..=14 hold the reversed left edge, 15 the
+// corner, and 16..=31 the extended top. Lower numbered slots replicate
+// left[7]. Slots 0..31 select a three-tap centre, 32..63 a half sample.
+const ANGLES8: [(u8, [[u8; 16]; 4]); 6] = {
+    // Step along the main edge in half samples. Negative projections
+    // cross the corner and move along the opposite edge in whole samples.
+    const fn slant(origin: i32, step: i32, z: i32) -> i32 {
+        if z < 0 {
+            origin + step * (1 + z)
+        } else if z & 1 == 0 {
+            // A half-sample lookup starts at the smaller index.
+            32 + origin + step * (z / 2) - (step < 0) as i32
+        } else {
+            origin + step * (1 + z / 2)
+        }
+    }
+
+    let mut indices = [(0, [[0; 16]; 4]); 6];
+    let mut i = 0;
+    while i < 64 {
+        let (x, y) = ((i % 8) as i32, (i / 8) as i32);
+        let mut m = 0;
+        while m < 6 {
+            let mode = [3, 7, 8, 4, 5, 6][m];
+            let idx = match mode {
+                3 => 17 + x + y,
+                4 => 15 + x - y,
+                5 => slant(15, 1, 2 * x - y),
+                6 => slant(15, -1, 2 * y - x),
+                7 => slant(16, 1, 2 * x + y),
+                8 => slant(14, -1, 2 * y + x),
+                _ => unreachable!(),
+            };
+            assert!(idx >= 0 && idx < 64);
+            indices[m].0 = mode;
+            indices[m].1[i / 16][i % 16] = idx as u8;
+            m += 1;
+        }
+        i += 1;
+    }
+    indices
+};
+
+fn intra8_angles(
+    src: &super::Pixels8,
+    top: [u8; 16],
+    left: [u8; 8],
+    corner: u8,
+    predicted: u8,
+    penalty: u32,
+) -> (u32, u8, super::Pixels8) {
+    let [a, b, c, d, e, f, g, h] = left;
+    let border = [h, h, h, h, h, h, h, h, g, f, e, d, c, b, a, corner];
+    // SAFETY: TABLE requires NEON. Each lookup, edge and pair of
+    // contiguous rows has exactly 16 bytes, including the last pair.
+    unsafe {
+        let a = vld1q_u8(border.as_ptr());
+        let b = vld1q_u8(top.as_ptr());
+        let mid = vextq_u8::<1>(a, b);
+        let end = vextq_u8::<1>(b, vdupq_n_u8(top[15]));
+        let smooth = |prev, center, next| vrhaddq_u8(center, vhaddq_u8(prev, next));
+        let table = uint8x16x4_t(
+            smooth(vextq_u8::<15>(a, a), a, mid),
+            smooth(vextq_u8::<15>(a, b), b, end),
+            vrhaddq_u8(a, mid),
+            vrhaddq_u8(b, end),
+        );
+        let pixels: [uint8x16_t; 4] =
+            std::array::from_fn(|j| vld1q_u8(src.as_ptr().add(2 * j).cast()));
+        let mut best = [vdupq_n_u8(0); 4];
+        let mut cost = u32::MAX;
+        let mut mode = 0;
+        for (id, indices) in &ANGLES8 {
+            let block = std::array::from_fn(|i| vqtbl4q_u8(table, vld1q_u8(indices[i].as_ptr())));
+            let mut rows = [vdupq_n_s16(0); 8];
+            for j in 0..4 {
+                rows[j * 2] =
+                    vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(pixels[j]), vget_low_u8(block[j])));
+                rows[j * 2 + 1] = vreinterpretq_s16_u16(vsubl_high_u8(pixels[j], block[j]));
+            }
+            let err = (magnitudes(hadamard_pass(transpose8(hadamard_pass(rows)))) + 2) / 4;
+            let score = if *id == predicted {
+                err
+            } else {
+                err.saturating_add(penalty)
+            };
+            if mode == 0 || score < cost {
+                (cost, mode, best) = (score, *id, block);
+            }
+        }
+        let mut out = [[0u8; 8]; 8];
+        for (j, row) in best.into_iter().enumerate() {
+            vst1q_u8(out.as_mut_ptr().add(j * 2).cast(), row);
+        }
+        (cost, mode, out)
+    }
 }
 
 fn intra8_satd(src: &super::Pixels8, top: [u8; 8], left: [u8; 8], dc: u8) -> [u32; 3] {

@@ -29,9 +29,9 @@ fn smooth(a: u8, b: u8, c: u8) -> u8 {
     ((u16::from(a) + 2 * u16::from(b) + u16::from(c) + 2) >> 2) as u8
 }
 
-struct Edges {
-    top: [u8; 16],
-    left: [u8; 16],
+pub(super) struct Edges {
+    pub(super) top: [u8; 16],
+    pub(super) left: [u8; 16],
     corner: u8,
 }
 
@@ -66,7 +66,7 @@ impl Component {
         Some((mode, block.map(i32::from)))
     }
 
-    fn edges<const N: usize>(&self, x: usize, y: usize) -> Edges {
+    pub(super) fn edges<const N: usize>(&self, x: usize, y: usize) -> Edges {
         let mut top = [128; 16];
         let mut left = [128; 16];
         if y != 0 {
@@ -118,10 +118,52 @@ impl Component {
         }
     }
 
+    pub(super) fn angular8(
+        &self,
+        [x, y]: [usize; 2],
+        src: [[u8; 8]; 8],
+        e: &Edges,
+        predicted: u8,
+        penalty: u32,
+        limit: u32,
+    ) -> Option<(u8, [[u8; 8]; 8])> {
+        if self.intra_satd
+            && x > 0
+            && y > 0
+            && let Some((cost, mode, block)) = self.dsp.intra8_angles(
+                &src,
+                e.top,
+                e.left[..8].try_into().unwrap(),
+                e.corner,
+                predicted,
+                penalty,
+            )
+        {
+            return (cost < limit).then_some((mode, block));
+        }
+        self.search_edges([x, y], src, e, predicted, penalty, limit)
+    }
+
     pub(super) fn angular<const N: usize>(
         &self,
         [x, y]: [usize; 2],
         src: [[u8; N]; N],
+        predicted: u8,
+        penalty: u32,
+        limit: u32,
+    ) -> Option<(u8, [[u8; N]; N])>
+    where
+        [[u8; N]; N]: IntraCost,
+    {
+        let edges = self.edges::<N>(x, y);
+        self.search_edges([x, y], src, &edges, predicted, penalty, limit)
+    }
+
+    fn search_edges<const N: usize>(
+        &self,
+        [x, y]: [usize; 2],
+        src: [[u8; N]; N],
+        e: &Edges,
         predicted: u8,
         penalty: u32,
         mut limit: u32,
@@ -132,7 +174,6 @@ impl Component {
         if limit == 0 || (x == 0 && y == 0) {
             return None;
         }
-        let e = self.edges::<N>(x, y);
         let mut winner = None;
         let mut test = |mode: u8, block: [[u8; N]; N]| {
             let mut cost = if mode == predicted { 0 } else { penalty };
@@ -295,6 +336,47 @@ mod tests {
             }
         }
         assert!(seen.into_iter().all(|v| v));
+    }
+
+    #[test]
+    fn dispatched_intra8_matches_all_scalar_directions_and_strict_ties() {
+        let mut p = ramp();
+        p.y.intra_satd = true;
+        p.y.dsp = DspFns::detect();
+        let mut seed = 9876321u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let mut seen = [false; 9];
+        for i in 0..1024 {
+            let x = 8 * (1 + i % 3);
+            let y = 8 * (1 + i / 3 % 3);
+            for v in p.y.pixels.iter_mut() {
+                *v = if i == 0 { 128 } else { sample() };
+            }
+            let src = std::array::from_fn(|_| {
+                std::array::from_fn(|_| if i == 0 { 128 } else { sample() })
+            });
+            let e = p.y.edges::<8>(x, y);
+            let predicted = (i % 9) as u8;
+            let penalty = (i % 49) as u32;
+            let (mode, block) =
+                p.y.angular([x, y], src, predicted, penalty, u32::MAX)
+                    .unwrap();
+            seen[mode as usize] = true;
+            let cost = src.transformed_cost(&block, DspFns::scalar())
+                + if mode == predicted { 0 } else { penalty };
+            assert_eq!(
+                p.y.angular8([x, y], src, &e, predicted, penalty, cost),
+                None
+            );
+            assert_eq!(
+                p.y.angular8([x, y], src, &e, predicted, penalty, cost + 1),
+                Some((mode, block))
+            );
+        }
+        assert!(seen[3..].iter().all(|&v| v));
     }
 
     #[test]
