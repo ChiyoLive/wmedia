@@ -15,6 +15,7 @@ pub(super) static TABLE: DspFns = DspFns {
     intra4_sad: Some(intra4_sad),
     rms_mb,
     satd8,
+    intra8_satd,
     levels,
     forward8,
     inverse8_add,
@@ -636,28 +637,71 @@ fn satd8(a: &super::Pixels8, b: &super::Pixels8) -> u32 {
     unsafe { hadamard8(a, b) }
 }
 
+#[inline]
+#[target_feature(enable = "neon")]
+fn hadamard_pass([a, b, c, d, e, f, g, h]: [int16x8_t; 8]) -> [int16x8_t; 8] {
+    let lo = butterfly([a, b, c, d]);
+    let hi = butterfly([e, f, g, h]);
+    std::array::from_fn(|i| {
+        if i < 4 {
+            vaddq_s16(lo[i], hi[i])
+        } else {
+            vsubq_s16(lo[i - 4], hi[i - 4])
+        }
+    })
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn magnitudes(coeff: [int16x8_t; 8]) -> u32 {
+    // Each coefficient fits i16 (64 * 255). Widen before accumulating.
+    let mut total = vdupq_n_u32(0);
+    for row in coeff {
+        total = vpadalq_u16(total, vreinterpretq_u16_s16(vabsq_s16(row)));
+    }
+    vaddvq_u32(total)
+}
+
 #[target_feature(enable = "neon")]
 fn hadamard8(a: &super::Pixels8, b: &super::Pixels8) -> u32 {
-    let pass = |[a, b, c, d, e, f, g, h]: [int16x8_t; 8]| {
-        let lo = butterfly([a, b, c, d]);
-        let hi = butterfly([e, f, g, h]);
-        std::array::from_fn(|i| {
-            if i < 4 {
-                vaddq_s16(lo[i], hi[i])
-            } else {
-                vsubq_s16(lo[i - 4], hi[i - 4])
-            }
-        })
-    };
     let rows = std::array::from_fn(|i| {
         vreinterpretq_s16_u16(vsubl_u8(load::<8>(&a[i]), load::<8>(&b[i])))
     });
-    // Each coefficient fits i16 (64 * 255). Widen before accumulating.
-    let mut total = vdupq_n_u32(0);
-    for row in pass(transpose8(pass(rows))) {
-        total = vpadalq_u16(total, vreinterpretq_u16_s16(vabsq_s16(row)));
+    (magnitudes(hadamard_pass(transpose8(hadamard_pass(rows)))) + 2) / 4
+}
+
+fn intra8_satd(src: &super::Pixels8, top: [u8; 8], left: [u8; 8], dc: u8) -> [u32; 3] {
+    // SAFETY: TABLE requires NEON and each load has a full 8-byte array.
+    unsafe { intra8_costs(src, top, left, dc) }
+}
+
+#[target_feature(enable = "neon")]
+fn intra8_costs(src: &super::Pixels8, top: [u8; 8], left: [u8; 8], dc: u8) -> [u32; 3] {
+    let widen = |p: &[u8; 8]| vreinterpretq_s16_u16(vmovl_u8(load::<8>(p)));
+    let rows = std::array::from_fn(|i| widen(&src[i]));
+    let coeff = hadamard_pass(transpose8(hadamard_pass(rows)));
+    let total = magnitudes(coeff);
+
+    // Transform the two edges together. Each unzip groups the next
+    // butterfly's even and odd inputs. The final unzip separates edges.
+    let (mut a, mut b) = (widen(&top), widen(&left));
+    for _ in 0..3 {
+        let (even, odd) = (vuzp1q_s16(a, b), vuzp2q_s16(a, b));
+        (a, b) = (vaddq_s16(even, odd), vsubq_s16(even, odd));
     }
-    (vaddvq_u32(total) + 2) / 4
+    // A repeated edge changes only the zero frequency of its repeat
+    // direction. Replace that axis in the unrounded source cost.
+    let replace = |axis: int16x8_t, edge| {
+        let delta = vsubq_s16(axis, vshlq_n_s16::<3>(edge));
+        let sum = |v| vaddlvq_u16(vreinterpretq_u16_s16(vabsq_s16(v)));
+        (total - sum(axis) + sum(delta) + 2) / 4
+    };
+    let mean = u32::from(vgetq_lane_s16::<0>(coeff[0]) as u16);
+    [
+        replace(transpose8(coeff)[0], vuzp1q_s16(a, b)),
+        replace(coeff[0], vuzp2q_s16(a, b)),
+        (total - mean + mean.abs_diff(64 * u32::from(dc)) + 2) / 4,
+    ]
 }
 
 #[inline]

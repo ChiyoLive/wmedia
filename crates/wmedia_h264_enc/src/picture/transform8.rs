@@ -275,12 +275,7 @@ impl super::Component {
             let source =
                 || std::array::from_fn(|j| trial.src[dy + j][dx..dx + 8].try_into().unwrap());
             let mut costs = if self.intra_satd {
-                let src = source();
-                [
-                    self.dsp.satd_8x8(&src, &[top; 8]),
-                    self.dsp.satd_8x8(&src, &left.map(|p| [p; 8])),
-                    self.dsp.satd_8x8(&src, &[[dc; 8]; 8]),
-                ]
+                self.dsp.intra8_satd(&source(), top, left, dc)
             } else {
                 let mut costs = [0u32; 3];
                 for (j, &l) in left.iter().enumerate() {

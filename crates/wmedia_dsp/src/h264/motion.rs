@@ -73,6 +73,7 @@ type ChromaLevels = fn(&Chroma8, &Chroma8, Quant4, &mut [Block; 4]) -> ([i32; 4]
 type Intra16Levels = fn(&Luma16, &Luma16, Quant4, &mut [Block; 16]) -> (Block, u16);
 type Intra4Sad = fn(&[u8; 16], [u8; 8], [u8; 4], u8, u8, u32) -> (u8, [u8; 16]);
 type Pixels8 = [[u8; 8]; 8];
+type Intra8Satd = fn(&Pixels8, [u8; 8], [u8; 8], u8) -> [u32; 3];
 type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 
 /// Function table selected once when opening an encoder. Kernels operate on
@@ -95,6 +96,7 @@ pub struct DspFns {
     intra4_sad: Option<Intra4Sad>,
     rms_mb: fn(&Luma16, &Luma16) -> [u32; 4],
     satd8: fn(&Pixels8, &Pixels8) -> u32,
+    intra8_satd: Intra8Satd,
     luma_edge: fn(&mut [u8], usize, bool, u8, [u8; 4]),
     chroma_edge: fn(&mut [u8], usize, bool, u8, [u8; 4]),
     weak_luma: fn(&mut [u8], usize, bool, u8, u8),
@@ -119,6 +121,7 @@ static SCALAR: DspFns = DspFns {
     intra4_sad: None,
     rms_mb,
     satd8,
+    intra8_satd,
     levels,
     luma_edge,
     chroma_edge,
@@ -520,6 +523,21 @@ impl DspFns {
     pub fn satd_8x8(&self, source: &Pixels8, prediction: &Pixels8) -> u32 {
         (self.satd8)(source, prediction)
     }
+
+    /// Full 8×8 Hadamard costs for vertical, horizontal and DC prediction.
+    /// Supply filtered edges and the DC value for the available neighbours.
+    #[inline]
+    pub fn intra8_satd(&self, src: &Pixels8, top: [u8; 8], left: [u8; 8], dc: u8) -> [u32; 3] {
+        (self.intra8_satd)(src, top, left, dc)
+    }
+}
+
+fn intra8_satd(src: &Pixels8, top: [u8; 8], left: [u8; 8], dc: u8) -> [u32; 3] {
+    [
+        satd8(src, &[top; 8]),
+        satd8(src, &left.map(|p| [p; 8])),
+        satd8(src, &[[dc; 8]; 8]),
+    ]
 }
 
 fn satd8(a: &Pixels8, b: &Pixels8) -> u32 {
@@ -578,6 +596,35 @@ fn full_hadamard_cost() {
     for _ in 0..256 {
         let (a, b) = (block(), block());
         assert_eq!(DspFns::detect().satd_8x8(&b, &a), satd8(&a, &b));
+    }
+}
+
+#[test]
+fn intra8_costs_match_independent_predictions() {
+    let compare = |src: &Pixels8, top: [u8; 8], left: [u8; 8], dc| {
+        let expected = intra8_satd(src, top, left, dc);
+        assert_eq!(DspFns::detect().intra8_satd(src, top, left, dc), expected);
+    };
+    for fill in [0, 255] {
+        for dc in [0, 1, 127, 128, 254, 255] {
+            compare(&[[fill; 8]; 8], [255 - fill; 8], [fill; 8], dc);
+        }
+    }
+    for i in 0..64 {
+        let mut src = [[0; 8]; 8];
+        src[i / 8][i % 8] = 255;
+        compare(&src, src[i / 8], src.map(|row| row[i % 8]), 128);
+    }
+    let mut state = 314159u32;
+    let mut byte = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 24) as u8
+    };
+    for _ in 0..1024 {
+        let src = std::array::from_fn(|_| std::array::from_fn(|_| byte()));
+        let top = std::array::from_fn(|_| byte());
+        let left = std::array::from_fn(|_| byte());
+        compare(&src, top, left, byte());
     }
 }
 

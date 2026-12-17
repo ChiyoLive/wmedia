@@ -114,6 +114,30 @@ mod native {
             group.bench_function("mb_satd", |b| {
                 b.iter(|| black_box(table).satd_16x16(black_box(&src), black_box(&dst)))
             });
+            let tile: [[u8; 8]; 8] = std::array::from_fn(|i| src[i][..8].try_into().unwrap());
+            let top = tile[0];
+            let left = tile.map(|line| line[0]);
+            group.bench_function("intra8_separate", |b| {
+                b.iter(|| {
+                    let dsp = black_box(table);
+                    let src = black_box(&tile);
+                    [
+                        dsp.satd_8x8(src, &[black_box(top); 8]),
+                        dsp.satd_8x8(src, &black_box(left).map(|p| [p; 8])),
+                        dsp.satd_8x8(src, &[[black_box(127); 8]; 8]),
+                    ]
+                })
+            });
+            group.bench_function("intra8_satd", |b| {
+                b.iter(|| {
+                    black_box(table).intra8_satd(
+                        black_box(&tile),
+                        black_box(top),
+                        black_box(left),
+                        black_box(127),
+                    )
+                })
+            });
             group.bench_function("mb_scaled_rms", |b| {
                 b.iter(|| black_box(table).scaled_rms_16x16(black_box(&src), black_box(&dst)))
             });
