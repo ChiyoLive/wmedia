@@ -28,6 +28,16 @@ class ScorecardTests(unittest.TestCase):
                                self.first, self.repeat, processes)
         return dict(zip(scorecard.FIELDS, row, strict=True))
 
+    def test_recording_uses_crf_points_without_abr_error(self):
+        points = tracks.ladder("recording", 720)
+        rows = [dict(row, mode="recording", point=str(points[i//2]))
+                for i, row in enumerate(self.quality)]
+        curve = dict(self.curve, mode="recording")
+        result, = scorecard.score(["recording"], {"demo": self.meta}, rows, [curve], {}, {}, [[], []])
+        r = dict(zip(scorecard.FIELDS, result, strict=True))
+        self.assertEqual((r["points"], r["verified"], r["quality_ok"], r["passed"]), (4, 4, 1, 0))
+        self.assertEqual((r["min_rate_delta_percent"], r["max_rate_delta_percent"]), ("", ""))
+
     def test_worst_ratio_requires_an_independent_repeat(self):
         self.assertEqual(self.result()["passed"], 1)
         self.assertEqual(self.result()["max_late_percent"], 50)

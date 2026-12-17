@@ -106,7 +106,7 @@ def main():
     verified = {}
     for row in quality:
         mode, clip, point, side = row["mode"], row["clip"], int(row["point"]), row["side"]
-        if mode not in ("zero", "live") or side not in ("wmedia", "reference") or len(row["sha256"]) != 64:
+        if mode not in tracks.MODES or side not in ("wmedia", "reference") or len(row["sha256"]) != 64:
             raise ValueError(f"unexpected quality record {mode} {clip} {point} {side}")
         entry = verified.setdefault((mode, clip, point), {})
         if side in entry:

@@ -68,13 +68,19 @@ class JoinTests(unittest.TestCase):
             self.collect()
 
     def test_history_pins_x264_and_rejects_wmedia_changes(self):
-        for name in ("r25/live.csv", "development/quality.csv", "r14/tier.csv"):
+        rec = ("recording", "demo", "27", "reference")
+        self.data[rec] = dict(zip(join.KEY, rec), pair="0", sha256="a"*64)
+        for name in ("r25/live.csv", "development/quality.csv", "r14/tier.csv", "r20/recording.csv"):
             path = self.folder / name
             path.parent.mkdir()
-            join.write(path, tracks.HEADER, self.data if name.startswith("r25") else {})
+            rows = {k: v for k, v in self.data.items() if k != rec} if name.startswith("r25") else {}
+            join.write(path, tracks.HEADER, {rec: self.data[rec]} if name.startswith("r20") else rows)
         control = (*self.missing[:3], "reference")
         self.data[control]["sha256"] = "e"*64
+        self.data[rec]["sha256"] = "b"*64
         fresh = join.pin_history(self.data, self.folder)
+        self.assertEqual(fresh[rec]["sha256"], "b"*64)
+        self.assertEqual(self.data[rec]["sha256"], "a"*64)
         self.assertEqual(fresh[control]["sha256"], "e"*64)
         self.assertEqual(self.data[control]["sha256"], "1"*64)
         self.data[self.missing]["sha256"] = "d"*64

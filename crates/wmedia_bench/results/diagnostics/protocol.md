@@ -77,3 +77,21 @@ python3 "$B/tools/track_stats.py" "$D/quality.csv" "$D/blocks.csv" exvs dream-10
 ```
 
 Use a combined quality table with both sides and the [refresh preset](refresh.md). The [mode comparison](modes.md) describes what this exposed in development.
+
+### Recording on the same development inputs
+
+Keep a separate directory for each preset. The Recording ladder uses CRF 22, 27, 32 and 37. Both sides of the BD-rate comparison use actual output bitrates. The scorecard leaves the ABR target error columns empty. The usual speed floor, relative threshold, clip-level quality checks and independent repeats apply.
+
+Use the [release build](../freeze1/README.md) and the executable x264 control. For the mac-v1 baseline, `--pin-history` checks the fixed candidate hashes against R20 and uses the fixed and development x264 controls where available. It keeps a copy of the fresh x264 rows. Later candidate-only runs can use `--side candidate` in tracks and `--controls BASELINE/quality.csv` in the join.
+
+```sh
+B=crates/wmedia_bench
+R=$(mktemp -d)
+for split in regression dev; do
+  python3 "$B/tools/tracks.py" recording quality --split "$split" --preset mac-v1 \
+    > "$R/recording-$split.csv" 2> "$R/recording-$split.log" || exit 1
+done
+python3 "$B/tools/join_quality.py" "$R" --mode recording --pin-history
+python3 "$B/tools/confirm.py" "$R" --preset mac-v1 --split regression --split dev
+python3 "$B/tools/scorecard.py" "$R" --mode recording --split regression --split dev
+```

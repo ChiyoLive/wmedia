@@ -90,7 +90,7 @@ def score(modes, manifest, quality, curves, first, repeat, processes):
             raise ValueError(f"unexpected quality row {m} {c} {p} {side}")
         expected[m, c].add(p)  # include any range extensions, never replace the original ladder
         verified[m, c, side].append(r)
-        if side == "wmedia":
+        if side == "wmedia" and m != "recording":  # CRF points are not bitrate targets.
             delta[m, c].append(100 * (float(r["kbps"]) * 1000 / p - 1))
     if not repeat.keys() <= first.keys():
         raise ValueError("repeat without a first measurement")
@@ -139,7 +139,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="quality.csv plus timing and repeat CSVs and load logs")
     parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
-    parser.add_argument("--mode", action="append", choices=("zero", "live"))
+    parser.add_argument("--mode", action="append", choices=tracks.MODES)
     parser.add_argument("--manifest", type=Path, default=tracks.DEFAULT)
     parser.add_argument("--split", action="append", required=True, choices=("regression", "dev", "validation"))
     args = parser.parse_args()

@@ -73,14 +73,14 @@ def collect(folder, manifest, modes, controls=None):
 
 
 def pin_history(table, results):
-    """Use existing R25 and development controls. Keep fresh x264 for sensitivity."""
+    """Use fixed and development controls. Keep fresh x264 for sensitivity."""
     fresh, locked = {}, {}
-    for name in ("r14/tier.csv", "r25/live.csv", "development/quality.csv"):
+    for name in ("r14/tier.csv", "r25/live.csv", "r20/recording.csv", "development/quality.csv"):
         for row in report.rows(results / name):
             k = tuple(row[field] for field in KEY)
             if k not in table or (name.startswith("development") and row["side"] == "wmedia"):
                 continue
-            if row["mode"] == "live" and row["side"] == "reference":
+            if row["mode"] in ("live", "recording") and row["side"] == "reference":
                 if locked.setdefault(k, row)["sha256"] != row["sha256"]:
                     raise ValueError(f"inconsistent historical control {k}")
                 fresh[k] = table[k]
@@ -93,7 +93,7 @@ def pin_history(table, results):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="contains MODE-SPLIT.csv and .log from tracks.py quality")
-    parser.add_argument("--mode", action="append", choices=("zero", "live"))
+    parser.add_argument("--mode", action="append", choices=tracks.MODES)
     parser.add_argument("--validation", action="store_true", help="validation only, default regression plus dev")
     parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
     control = parser.add_mutually_exclusive_group()

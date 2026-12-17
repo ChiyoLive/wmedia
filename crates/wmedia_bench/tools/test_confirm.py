@@ -35,9 +35,13 @@ class ConfirmTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "hash mismatch"):
                 list(confirm.measurements(SimpleNamespace(mode="zero"), src, 2000000, verified))
             rows = list(confirm.measurements(SimpleNamespace(mode="live"), src, 2000000, verified))
+            recording = list(confirm.measurements(SimpleNamespace(mode="recording"), src, 27, verified))
+            self.assertEqual([r[2] for r in recording], [27] * 6)
             self.assertEqual([r[3] for r in rows], ["reference", "wmedia", "wmedia",
                                                     "reference", "reference", "wmedia"])
             verified["wmedia"] = "wrong"
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                list(confirm.measurements(SimpleNamespace(mode="recording"), src, 27, verified))
             with self.assertRaisesRegex(ValueError, "hash mismatch"):
                 list(confirm.measurements(SimpleNamespace(mode="live"), src, 2000000, verified))
 

@@ -17,6 +17,7 @@ from corpus_manifest import DEFAULT, SPLITS, load, rate
 
 PRESETS = {name: Path(__file__).resolve().parents[1] / "presets" / f"{name}.json"
            for name in ("mac-v1", "mac-lean", "mac-refresh")}
+MODES = ("zero", "live", "recording")
 HEADER = ("mode,clip,point,side,pair,kbps,filler_kbps,wall_fps,cpu_s_per_s,rss_mib,"
           "encode_fps,p95_ms,p99_ms,late,psnr,ssim,vmaf,sha256").split(",")
 
@@ -225,7 +226,7 @@ def ladder(mode, height, *, half_rate=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["zero", "live", "recording"])
+    parser.add_argument("mode", choices=MODES)
     parser.add_argument("test", choices=["screen", "quality", "confirm"])
     parser.add_argument("inputs", type=Path, nargs="*")
     parser.add_argument("--split", choices=SPLITS, help="use the locked corpus at native rates")
