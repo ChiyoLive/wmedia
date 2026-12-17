@@ -952,9 +952,11 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         p.release_percent = next()?.parse()?;
         p.step_percent = next()?.parse()?;
         p.recovery_frames = next()?.parse()?;
-        if fields.next().is_some() {
-            return Err("expected soft_qp,release,step,recovery".into());
-        }
+        p.qstep_feedback = match (fields.next(), fields.next()) {
+            (None, None) => false,
+            (Some("qstep"), None) => true,
+            _ => return Err("expected soft_qp,release,step,recovery[,qstep]".into()),
+        };
         tuning.abr = Some(p);
     }
     tuning.motion.projected_refinement = match options.remove("WMEDIA_BENCH_PROJECTED") {

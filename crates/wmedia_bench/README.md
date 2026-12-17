@@ -2,7 +2,9 @@
 
 The [ZeroLatency buffer experiment](results/diagnostics/refresh.md) adds the `mac-refresh` preset and a separate half-rate stress run. The comparison keeps the original 31 regression and development clips.
 
-The `mac-spatial` preset adds a single [P-picture intra probe](results/diagnostics/modes.md) to `mac-refresh`. It uses four quadrant means to estimate local detail. Coding still predicts pixels from reconstructed neighbours. This setting keeps the original CAVLC choice of 4×4 or 16×16 prediction.
+The [mac-spatial results](results/diagnostics/spatial.md) cover an extra [P-picture intra probe](results/diagnostics/modes.md) on top of `mac-refresh`. It uses four quadrant means to estimate local detail. Coding still predicts pixels from reconstructed neighbours. This setting keeps the original CAVLC choice of 4×4 or 16×16 prediction.
+
+The [Recording baseline](results/diagnostics/recording.md) covers the same 31 clips. It supplies the x264 medium controls for comparing future candidates on measured bitrate.
 
 The [single-slice diagnostic](results/diagnostics/protocol.md) compares wmedia, rusty_h264, OpenH264 and the x264 CLI under matched I/P constraints. The same guide covers non-timed replay of four-slice streams with picture, motion and budget counters.
 
@@ -87,7 +89,7 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_INTER8_RATE` | P-picture 8×8 luma trellis weight in sixteenths of the RDO price, zero disables, requires RDO |
 | `WMEDIA_BENCH_CAVLC_I16` | ZeroLatency with mode decision. Try `2` to select Intra16x16 on smooth blocks. Unset keeps Intra4x4 |
 | `WMEDIA_BENCH_INTER_PRICES` | Baseline/Main early skip QP discount, vector bit price cap and 4×4 residual price in sixteenths. Defaults to `0,12,16` |
-| `WMEDIA_BENCH_ABR` | Soft feedback QP ceiling, release credit percentage, percentage points per QP step and recovery frames. Try `43,60,6,60` with ABR |
+| `WMEDIA_BENCH_ABR` | Soft feedback QP ceiling, release credit percentage, percentage points per QP step and recovery frames. Append `,qstep` to `43,60,6,60` to predict QP from the recent inter packet lengths normalized by quantization step |
 | `WMEDIA_BENCH_COARSE` | ZeroLatency coarse-QP vector price cap and quadratic skip growth. Try `24,6` |
 | `WMEDIA_BENCH_PROJECTED` | Set to `1` to verify the combined axial subpixel minima, best axis and predictor with full SAD |
 | `WMEDIA_BENCH_PARTITION_PROBE` | Local 8×8 motion search thresholds, e.g. `16,6,2`. Probe above 16 estimated bits or above 6 bits and twice the cheapest quadrant SATD. Unset probes all detailed quadrants |

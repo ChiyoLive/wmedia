@@ -110,6 +110,12 @@ For CAVLC ABR with mode decision, `VbvSkip::reserve_idr` is an alternative to `a
 
 Either policy can save credit for upcoming IDRs during sustained motion at low bitrate. It can also hide movement and fine detail. `max_rmse` bounds the extra skip allowance, and does not guarantee a decoded quality level. The option defaults to `None`. It leaves the bucket size, frame cadence and IDR policy unchanged. A packet that cannot fit still returns `BufferExceeded`.
 
+## Inter-picture rate feedback
+
+With ABR, `AbrTuning::qstep_feedback` estimates the coding cost from accepted inter packets. The estimate gives the newest sample one quarter weight. It multiplies packet bits by `2^(QP/6)` at the controller's feedback QP, then divides the smoothed cost by the next bit goal to predict a quantization step. The first sample starts from the budget at its QP. Integer half-step boundaries round the resulting QP. The change is limited to two steps down and four up within the usual feedback range. An all-skip sample or a reserve deficit prevents a decrease.
+
+This control defaults to off. Rejected trials cannot update the estimate. It resets on an IDR, an accepted rate change or a session reset. Paired feedback uses one combined sample at the pair's final feedback QP. Picture offsets and byte-exact buffer accounting still apply separately to each picture.
+
 ## Buffered mode decisions
 
 Use a High session with `CodingTools::mode_decision` and select Live or Recording before enabling these independent experiments. Both are off by default. Call the setters before submitting frames. Reset preserves the flags and selecting an encoding mode clears them.

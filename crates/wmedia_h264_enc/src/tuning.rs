@@ -182,7 +182,7 @@ impl Default for IntraProbe {
     }
 }
 
-/// Optional ABR feedback limits. Only the initial trial uses the soft
+/// Optional ABR feedback policy. Only the initial trial uses the soft
 /// ceiling. Rate changes, picture offsets and VBV retries can exceed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -195,6 +195,9 @@ pub struct AbrTuning {
     pub step_percent: u8,
     /// Number of frames over which to repay the current debt, at least one.
     pub recovery_frames: u16,
+    /// Predict the next QP from a moving average of inter packet lengths
+    /// normalized by the quantization step. Off by default.
+    pub qstep_feedback: bool,
 }
 
 impl Default for AbrTuning {
@@ -204,6 +207,7 @@ impl Default for AbrTuning {
             release_percent: 60,
             step_percent: 6,
             recovery_frames: 60,
+            qstep_feedback: false,
         }
     }
 }

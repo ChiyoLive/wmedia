@@ -82,6 +82,38 @@ impl Refresh {
     }
 }
 
+/// Approximate inter bits as complexity divided by quantization step.
+/// Only committed packets train this estimate. Credit remains exact.
+#[derive(Default, Clone, Copy)]
+struct InterRate(u64);
+
+impl InterRate {
+    fn next(&mut self, qp: u8, bits: u64, goal: u64, hold: bool) -> u8 {
+        // Q24 values of 2^(q/6) at integer and half-integer QPs. Compare
+        // to the half steps to round a log-domain estimate without floats.
+        const STEP: [u64; 6] = [
+            16_777_216, 18_831_788, 21_137_968, 23_726_566, 26_632_170, 29_893_600,
+        ];
+        const MID: [u64; 6] = [
+            17_774_841, 19_951_585, 22_394_897, 25_137_421, 28_215_802, 31_671_166,
+        ];
+        // At most two accepted packets or goals of 62.5 Mbit each.
+        // Even four such products at QP 51 fit in u64.
+        let scale = STEP[usize::from(qp % 6)] << (qp / 6);
+        if self.0 == 0 {
+            self.0 = goal * scale;
+        }
+        self.0 = (3 * self.0 + bits * scale + 2) / 4;
+        // React faster to a burst than to recovered credit. A skip-only
+        // picture gives no evidence that the next one can sustain finer QP.
+        let lo = if hold { qp } else { qp.saturating_sub(2) }.max(14);
+        let hi = (qp + 4).clamp(14, 51);
+        (lo..hi)
+            .find(|&q| self.0 < goal * (MID[usize::from(q % 6)] << (q / 6)))
+            .unwrap_or(hi)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Controller {
     mode: RateControl,
@@ -91,6 +123,7 @@ pub(super) struct Controller {
     qp: u8,
     applied_bitrate: Option<u32>,
     feedback: AbrFeedback,
+    inter_rate: InterRate,
     refresh: Option<Refresh>,
     pub(super) skip_recovery: bool,
     pub(super) abr: Option<crate::tuning::AbrTuning>,
@@ -106,6 +139,7 @@ impl Controller {
             qp: 26,
             applied_bitrate: None,
             feedback: AbrFeedback::Single,
+            inter_rate: InterRate::default(),
             refresh: None,
             skip_recovery: false,
             abr: None,
@@ -246,6 +280,7 @@ impl Controller {
         self.qp = 26;
         self.applied_bitrate = None;
         self.feedback = AbrFeedback::Single;
+        self.inter_rate = InterRate::default();
         self.skip_recovery = false;
         if let RateControl::Cbr { vbv_buffer, .. } | RateControl::Abr { vbv_buffer, .. } = self.mode
         {
@@ -277,6 +312,7 @@ impl Controller {
         *bitrate = rate;
         self.skip_recovery = false;
         self.feedback = AbrFeedback::Single;
+        self.inter_rate = InterRate::default();
         Ok(())
     }
 
@@ -436,16 +472,20 @@ impl Controller {
                     all_skip,
                 ),
             };
+            let hold = all_skip || self.refresh.is_some_and(|r| self.credit < r.bits);
+            if idr {
+                self.inter_rate = InterRate::default();
+            } else if self.abr.is_some_and(|p| p.qstep_feedback) {
+                self.qp = self.inter_rate.next(qp, bits, goal, hold);
+                return true;
+            }
             let step = if idr {
                 if bits > target * 16 { 4 } else { 2 }
             } else if bits > goal * 2 {
                 3
             } else if bits > goal * 5 / 4 {
                 1
-            } else if !all_skip
-                && bits < goal * 3 / 4
-                && self.refresh.is_none_or(|r| self.credit >= r.bits)
-            {
+            } else if !hold && bits < goal * 3 / 4 {
                 -1
             } else {
                 0
@@ -480,6 +520,67 @@ impl Controller {
         self.qp = (i32::from(qp) + step).clamp(0, 51) as u8;
         true
     }
+}
+
+#[test]
+fn inter_rate_tracks_packet_work_in_quantization_units() {
+    for qp in 14..=51 {
+        let mut model = InterRate::default();
+        assert_eq!(model.next(qp, 10_000, 10_000, false), qp);
+        let prior = model.0;
+        // Doubling the step and halving the packet preserves complexity.
+        if qp <= 45 {
+            assert_eq!(model.next(qp + 6, 5_000, 5_000, false), qp + 6);
+            assert_eq!(model.0, prior);
+        }
+        assert_eq!(model.next(qp, 125_000_000, 48, false), (qp + 4).min(51));
+    }
+    for hold in [false, true] {
+        let mut model = InterRate::default();
+        for _ in 0..16 {
+            assert_eq!(model.next(51, 125_000_000, 125_000_000, hold), 51);
+        }
+        assert_eq!(
+            model.next(51, 48, 125_000_000, hold),
+            if hold { 51 } else { 49 }
+        );
+    }
+    assert_eq!(InterRate::default().next(0, 48, 48, false), 14);
+}
+
+#[test]
+fn only_accepted_inter_packets_train_the_rate_model() {
+    let mut rc = Controller::new(
+        RateControl::Abr {
+            bitrate: 600_000,
+            vbv_buffer: 600_000,
+        },
+        TimeBase::new(1, 60).unwrap(),
+    )
+    .unwrap();
+    rc.abr = Some(crate::tuning::AbrTuning {
+        qstep_feedback: true,
+        ..Default::default()
+    });
+    rc.start_repeat_pair(60);
+    assert!(rc.accept(&mut vec![0; 1500], 28, false, false));
+    assert_eq!(rc.inter_rate.0, 0);
+    assert!(rc.accept(&mut vec![0; 1000], 28, false, false));
+    let prior = rc.inter_rate.0;
+    assert_ne!(prior, 0);
+    let credit = rc.credit;
+    assert!(!rc.accept(&mut vec![0; 75_001], 51, false, false));
+    assert_eq!((rc.credit, rc.inter_rate.0), (credit, prior));
+    assert!(rc.accept(&mut vec![0; 1500], 30, false, true));
+    assert_eq!(rc.inter_rate.0, 0);
+    assert!(rc.accept(&mut vec![0; 1000], 30, false, false));
+    assert_ne!(rc.inter_rate.0, 0);
+    rc.set_bitrate(300_000).unwrap();
+    assert_eq!(rc.inter_rate.0, 0);
+    assert!(rc.accept(&mut vec![0; 500], 32, false, false));
+    assert_ne!(rc.inter_rate.0, 0);
+    rc.reset();
+    assert_eq!(rc.inter_rate.0, 0);
 }
 
 #[test]
