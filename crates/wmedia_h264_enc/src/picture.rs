@@ -165,6 +165,7 @@ struct Plan<'a> {
 pub(super) struct Picture {
     pub(super) independent: bool,
     pub(super) high: bool,
+    pub(super) mode_decision: bool,
     meta: Vec<Meta>,
     subs: Vec<sub::Fine>,
     offsets: Vec<i8>,
@@ -669,6 +670,7 @@ impl Picture {
         Self {
             independent: false,
             high: false,
+            mode_decision: false,
             #[cfg(feature = "residual-stats")]
             residual_q8: [0; 4],
             #[cfg(feature = "residual-stats")]
@@ -690,9 +692,10 @@ impl Picture {
         }
     }
 
-    // Rate-weighted search is independent of 8x8 transform syntax.
+    // Price motion consistently with the partition decision, even with one
+    // slice. Keep the legacy search for simple single-slice I/P coding.
     fn priced_search(&self) -> bool {
-        self.high || self.independent
+        self.mode_decision || self.high || self.independent
     }
 
     pub fn planes(&self) -> [Plane<'_>; 3] {
@@ -795,8 +798,7 @@ impl Picture {
                 (mx > 0).then(|| self.meta[idx - 1]),
                 (my > 0).then(|| self.meta[idx - cols]),
             ];
-            if self.priced_search()
-                && tools.mode_decision
+            if tools.mode_decision
                 && let Some(r) = reference
                 && let Some(mv) = self.early_skip(
                     r,
@@ -1302,11 +1304,7 @@ impl Picture {
                 .intra8(trial, [mx, my], qp, cost, &mut big, &mut modes);
         } else {
             // Each Intra4×4 prediction reads reconstructed neighbours.
-            let penalty = if self.priced_search() {
-                price.unwrap_or(0) as i32 * if self.y.intra_satd { 3 } else { 2 }
-            } else {
-                0
-            };
+            let penalty = price.unwrap_or(0) as i32 * if self.y.intra_satd { 3 } else { 2 };
             for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
                 let (x, y0) = (mx + dx, my + dy);
                 let src = if choose_intra {
@@ -1329,10 +1327,7 @@ impl Picture {
                 self.y.store(x, y0, pred, recon);
             }
         }
-        let chroma_mode = if intra
-            && self.priced_search()
-            && let Some(price) = price
-        {
+        let chroma_mode = if intra && let Some(price) = price {
             self.chroma_mode([u, v], mx / 2, my / 2, price)
         } else {
             ChromaMode::Dc

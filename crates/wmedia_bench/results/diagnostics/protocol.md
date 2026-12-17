@@ -1,5 +1,7 @@
 # Single-slice I/P diagnostics
 
+Use revision `30edb48` for the original I/P comparison and `fc9e022` for instrumented replay. Later revisions include the [single-slice search fix](single-slice.md).
+
 Use these controls to separate prediction, residual coding and rate control from buffering and worker count. Keep all product decisions on the [original tracks](../tracks_protocol.md). Select only locked regression and development inputs. Do not prepare new windows of existing held-out works.
 
 ## Controls

@@ -21,6 +21,42 @@ fn drain(enc: &mut H264Encoder) -> (bool, usize) {
 
 #[cfg(feature = "residual-stats")]
 #[test]
+fn single_slice_mode_decision_skips_before_full_motion_search() {
+    let time = TimeBase::new(1, 30).unwrap();
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let mut frame = pool.try_acquire().unwrap();
+    for plane in 0..3 {
+        frame.plane_mut(plane).unwrap().0.fill(128);
+    }
+    let frame = frame.freeze();
+    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+        for mode_decision in [false, true] {
+            let mut enc = H264Encoder::with_tools(
+                size(),
+                time,
+                time,
+                60,
+                RateControl::Cqp(26),
+                CodingTools {
+                    entropy,
+                    mode_decision,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for _ in 0..2 {
+                enc.send(frame.clone()).unwrap();
+                drain(&mut enc);
+            }
+            let p = enc.picture_stats().unwrap();
+            assert_eq!(p.skips, p.blocks);
+            assert_eq!(p.searches, if mode_decision { 0 } else { p.blocks });
+        }
+    }
+}
+
+#[cfg(feature = "residual-stats")]
+#[test]
 fn diagnostics_follow_the_committed_cavlc_picture() {
     let time = TimeBase::new(1, 30).unwrap();
     let mut enc = H264Encoder::with_slices(

@@ -179,13 +179,7 @@ impl Picture {
         }
         // Expensive blocks can nominate independent integer offsets for each
         // quadrant. Reuse the same SATD matrix for all four partition shapes.
-        let detailed = distortion
-            > price
-                * if self.priced_search() {
-                    u32::from(self.search_policy.partition_threshold)
-                } else {
-                    48
-                };
+        let detailed = distortion > price * u32::from(self.search_policy.partition_threshold);
         // Integer search rounded the neighbours. On paired anchors the
         // original phases can improve even a low-error whole block.
         if rms || (detailed && self.high) {

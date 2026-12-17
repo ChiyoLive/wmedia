@@ -278,6 +278,7 @@ impl Inputs<'_> {
             }
             current.inter8_rate = job.inter8_rate;
             current.structural_rdo = job.structural_rdo;
+            current.mode_decision = job.tools.mode_decision;
             current.search_policy = job.search;
             if job.rdo.is_none() {
                 current.search_policy.intra_probe = None;

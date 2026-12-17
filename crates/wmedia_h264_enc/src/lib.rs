@@ -45,7 +45,8 @@ pub struct CodingTools {
     pub entropy: Entropy,
     /// Refine the integer search at half- and quarter-luma resolution.
     pub subpixel: bool,
-    /// Compare inter partitions and Intra4x4 with a rate-weighted SATD cost.
+    /// Use rate-weighted motion search, early skip and SATD mode decisions
+    /// for both single-slice pictures and independent slices.
     pub mode_decision: bool,
     /// Redistribute slice QP by local luma variance (up to three QP steps).
     pub variance_aq: bool,
