@@ -144,6 +144,19 @@ class TrackTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not include live"):
                 tracks.preset("mac-recording", "live")
 
+    def test_dev2_keeps_all_other_mode_settings(self):
+        with patch.dict(os.environ, {}, clear=True):
+            for mode, base in (("zero", "mac-angles"), ("live", "mac-live"),
+                               ("recording", "mac-recording")):
+                with self.subTest(mode=mode):
+                    tools, options = tracks.preset(base, mode)
+                    if mode == "zero":
+                        options.update(WMEDIA_BENCH_ABR="43,60,6,60,overshoot",
+                                       WMEDIA_BENCH_RESIDUAL_SKIP="1")
+                    else:
+                        options["WMEDIA_BENCH_INTRA_PROBE"] = "12,0,rdo"
+                    self.assertEqual(tracks.preset("mac-dev2", mode), (tools, options))
+
     def test_angles_changes_only_directional_intra(self):
         with patch.dict(os.environ, {}, clear=True):
             tools, options = tracks.preset("mac-spatial", "zero")
