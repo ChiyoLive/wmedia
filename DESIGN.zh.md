@@ -139,6 +139,8 @@ flowchart TD
 
 [R24 Live 运动代价实验](crates/wmedia_bench/results/r24/README.md)在 B 帧及其后向参考 P 帧上按 8×8 区域计算均方根误差。两条相机素材的 SSIM 码率差分别降至 +9.852% 和 +9.835%，六条固定素材的三项画质指标全部通过。Apple M1 首轮通过 24/24 个固定速度点，720p 相机在 8 Mbps 下复测仅达到 x264 的 91.909%。固定集有 5/6 条同时通过画质和速度检查，所选开发集有 1/4 条通过。该选项默认关闭。
 
+[R25 Live 复测](crates/wmedia_bench/results/r25/README.md)在低 QP 时减少运动搜索并降低单个 B 帧的量化偏移。Apple M1 固定集同时通过画质和速度检查的素材数为 ZeroLatency 6/6（R15）、Live 6/6（R25）、Recording 0/6（R20）。各模式使用单独测量的候选配置。Live 通过 24 个速度点和 12 个复测点，所选开发素材仅 EXVS 全部通过。CDEF Dance 在 4 Mbps 下两次分别达到对照速度的 94.433% 和 96.162%，保留首轮失败判定。
+
 在 Apple M1 上，冻结的开发集基线 `7216b5f` 中，Live 有 46/84 个测试点同时满足两项速度要求，Recording 有 72/84 个。要求同一素材的四个测试点全部达速且三项质量指标均达标时，Live 通过 2/21 条，Recording 通过 1/21 条。
 
 [运动预测和码率分配实验](crates/wmedia_bench/results/motion/README.md)中，ZeroLatency 有一组配置通过了六条固定素材的三项质量检查，也通过了两条屏幕素材的全部吞吐检查。相机和游戏的吞吐仍未达标。实验设置需显式启用。

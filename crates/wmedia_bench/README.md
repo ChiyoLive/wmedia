@@ -1,5 +1,7 @@
 # wmedia_bench
 
+The [R25 Live comparison](results/r25/README.md) passed all six fixed clips on Apple M1, including the camera720 repeat at 8 Mbps. Only one of four selected development clips passed all checks.
+
 See the [Apple M1 track summary](results/r23/README.md) for the fixed-set gaps by metric, the R23 CABAC comparison and the two CDEF Dance repeats.
 
 The [R24 Live comparison](results/r24/README.md) covers quadrant RMS motion costs. All six fixed quality curves pass, with a camera720 speed miss on repeat and two speed misses on CDEF Dance.
