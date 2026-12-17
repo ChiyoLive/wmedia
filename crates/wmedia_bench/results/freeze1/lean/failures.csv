@@ -1,0 +1,8 @@
+mode,clip,point,side,reason,rejected_input_pts
+zero,dream-1080,2000000,wmedia,Range,
+zero,dream-1080,4000000,wmedia,Range,
+zero,dream-1080,8000000,wmedia,Range,
+zero,dream-1080,16000000,wmedia,Range,
+zero,exvs,2000000,wmedia,BufferExceeded,27
+zero,zero-ad,2000000,wmedia,BufferExceeded,81
+zero,zero-ad,4000000,wmedia,BufferExceeded,82

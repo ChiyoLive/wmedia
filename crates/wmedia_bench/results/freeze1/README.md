@@ -2,6 +2,8 @@
 
 The [frozen baseline](baseline/README.md) passed 6/6 fixed regressions in both modes. On the four additional platform clips ZeroLatency passed one and Live two. Each passed 11/21 development clips, with seven in common. See the [per-clip scorecard](baseline/scorecard.csv) for quality, speed, latency and incomplete inputs.
 
+The [54 removal experiments](ablation/README.md) and [full comparison of mac-lean](lean/README.md) retained a simpler Live candidate with 21 overrides. The ZeroLatency simplification missed one fixed speed point. Its results remain in the development archive.
+
 ## A. Frozen candidate
 
 The [versioned preset](../../presets/mac-v1.json) fixes the tools and every non-default override per mode on source commit `34657bf3ee6692b43618ff57524640093919a125`. The same unmodified R25 executable runs all variants. Keys in each options map omit the `WMEDIA_BENCH_` prefix. The [driver](../../tools/tracks.py) rejects ambient overrides and passes these settings only to the candidate. It leaves the library defaults unchanged. This is a benchmark candidate, pending product acceptance.
