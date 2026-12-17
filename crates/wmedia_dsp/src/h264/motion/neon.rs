@@ -8,6 +8,7 @@ pub(super) static TABLE: DspFns = DspFns {
     chroma,
     chroma_mb: Some(chroma_mb),
     chroma_levels,
+    intra16_levels,
     predict_mb,
     cost_mb,
     rms_mb,
@@ -765,6 +766,19 @@ fn levels(a: &super::Luma16, b: &super::Luma16, q: super::Quant4, out: &mut [Blo
     unsafe { quant_mb(a, b, q, out, None) }
 }
 
+fn intra16_levels(
+    a: &super::Luma16,
+    b: &super::Luma16,
+    q: super::Quant4,
+    out: &mut [Block; 16],
+) -> (Block, u16) {
+    let mut dc = [0; 16];
+    // SAFETY: TABLE requires NEON. Eight adjacent block pairs cover
+    // the fixed 16×16 input and output arrays.
+    let mask = unsafe { quant_mb(a, b, q, out, Some(&mut dc)) };
+    (dc, mask)
+}
+
 fn chroma_levels(
     a: &Chroma8,
     b: &Chroma8,
@@ -784,7 +798,7 @@ fn quant_mb<const N: usize, const BLOCKS: usize>(
     b: &[[u8; N]; N],
     q: super::Quant4,
     out: &mut [Block; BLOCKS],
-    mut dc: Option<&mut [i32; 4]>,
+    mut dc: Option<&mut [i32; BLOCKS]>,
 ) -> u16 {
     let [u, v, w] = q.mul;
     let factors = [(u, v), (v, w)]
@@ -817,8 +831,11 @@ fn quant_mb<const N: usize, const BLOCKS: usize>(
         }));
         let mut coeff = transpose(transform(transpose(rows)));
         if let Some(dc) = dc.as_deref_mut() {
-            dc[i] = i32::from(vgetq_lane_s16::<0>(coeff[0]));
-            dc[i + 1] = i32::from(vgetq_lane_s16::<4>(coeff[0]));
+            // DC follows the spatial grid, even when the next pair of
+            // coded luma blocks is in another row of the same quadrant.
+            let pos = y / 4 * (N / 4) + x / 4;
+            dc[pos] = i32::from(vgetq_lane_s16::<0>(coeff[0]));
+            dc[pos + 1] = i32::from(vgetq_lane_s16::<4>(coeff[0]));
             coeff[0] = vsetq_lane_s16::<4>(0, vsetq_lane_s16::<0>(0, coeff[0]));
         }
         let mut any = vdupq_n_s16(0);

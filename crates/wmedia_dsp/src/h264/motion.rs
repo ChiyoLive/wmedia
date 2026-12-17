@@ -70,6 +70,7 @@ pub enum Sampling {
 type DiamondCosts = fn(Plane8<'_>, Window<'_>, usize) -> [u16; 4];
 type SparseSearch = fn([[u8; 4]; 4], Window<'_>) -> [i32; 2];
 type ChromaLevels = fn(&Chroma8, &Chroma8, Quant4, &mut [Block; 4]) -> ([i32; 4], u8);
+type Intra16Levels = fn(&Luma16, &Luma16, Quant4, &mut [Block; 16]) -> (Block, u16);
 type Pixels8 = [[u8; 8]; 8];
 type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 
@@ -83,6 +84,7 @@ pub struct DspFns {
     chroma: fn(Window<'_>) -> Block,
     chroma_mb: Option<fn(Window<'_>) -> Chroma8>,
     chroma_levels: ChromaLevels,
+    intra16_levels: Intra16Levels,
     predict_mb: fn(Window<'_>, &mut Luma16),
     levels: fn(&Luma16, &Luma16, Quant4, &mut [Block; 16]) -> u16,
     forward8: fn(&Luma16, &Luma16, usize) -> [i32; 64],
@@ -105,6 +107,7 @@ static SCALAR: DspFns = DspFns {
     chroma: chroma_block,
     chroma_mb: None,
     chroma_levels,
+    intra16_levels,
     forward8: super::transform8::forward8,
     inverse8_add: super::transform8::inverse8_add,
     predict_mb,
@@ -671,6 +674,21 @@ impl DspFns {
         (self.chroma_levels)(src, pred, q, out)
     }
 
+    /// Transform Intra16×16 luma and separate the sixteen unquantized DC
+    /// terms in raster order for the DC Hadamard. The AC mask and output
+    /// use H.264 block order. Only marked blocks are written and their
+    /// DC positions are zero.
+    #[inline]
+    pub fn intra16_levels(
+        &self,
+        src: &Luma16,
+        pred: &Luma16,
+        q: Quant4,
+        out: &mut [Block; 16],
+    ) -> (Block, u16) {
+        (self.intra16_levels)(src, pred, q, out)
+    }
+
     /// Subtract, transform and quantize sixteen 4×4 luma blocks in H.264
     /// syntax order. Only blocks marked nonzero in the return mask are written.
     #[inline]
@@ -716,14 +734,34 @@ fn chroma_levels(src: &Chroma8, pred: &Chroma8, q: Quant4, out: &mut [Block; 4])
 }
 
 fn levels(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
+    luma_levels(src, pred, q, out, None)
+}
+
+fn intra16_levels(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> (Block, u16) {
+    let mut dc = [0; 16];
+    let mask = luma_levels(src, pred, q, out, Some(&mut dc));
+    (dc, mask)
+}
+
+#[inline]
+fn luma_levels(
+    src: &Luma16,
+    pred: &Luma16,
+    q: Quant4,
+    out: &mut [Block; 16],
+    mut dc: Option<&mut Block>,
+) -> u16 {
     let mut mask = 0;
     for (i, dst) in out.iter_mut().enumerate() {
         let x = i / 4 % 2 * 8 + i % 2 * 4;
         let y = i / 8 * 8 + i / 2 % 2 * 4;
-        let coeff = super::forward(std::array::from_fn(|j| {
+        let mut coeff = super::forward(std::array::from_fn(|j| {
             let (a, b) = (y + j / 4, x + j % 4);
             i32::from(src[a][b]) - i32::from(pred[a][b])
         }));
+        if let Some(dc) = dc.as_deref_mut() {
+            dc[y + x / 4] = std::mem::take(&mut coeff[0]);
+        }
         let values = q.apply(coeff);
         if values != [0; 16] {
             *dst = values;
@@ -786,7 +824,40 @@ fn fused_levels_match_separate_operations() {
                     DspFns::detect().inter_levels(a, b, q, &mut y)
                 );
                 assert_eq!(x, y);
+                let mut x = [[9; 16]; 16];
+                let mut y = x;
+                assert_eq!(
+                    intra16_levels(a, b, q, &mut x),
+                    DspFns::detect().intra16_levels(a, b, q, &mut y)
+                );
+                assert_eq!(x, y);
             }
+        }
+    }
+}
+
+#[test]
+fn intra16_raster_dc_and_coded_ac_are_separate() {
+    let q = Quant4::new([13107, 8066, 5243], 15).unwrap();
+    let pred = [[128; 16]; 16];
+    let flat = std::array::from_fn(|y| std::array::from_fn(|x| 120 + (y / 4 * 4 + x / 4) as u8));
+    let dc: Block = std::array::from_fn(|i| (i as i32 - 8) * 16);
+    for dsp in [DspFns::scalar(), DspFns::detect()] {
+        let mut out = [[9; 16]; 16];
+        assert_eq!(dsp.intra16_levels(&flat, &pred, q, &mut out), (dc, 0));
+        assert_eq!(out, [[9; 16]; 16]);
+        for i in 0..16 {
+            let (x, y) = (i % 4 * 4, i / 4 * 4);
+            let mut src = flat;
+            src[y][x] += 64;
+            src[y][x + 1] -= 64;
+            let index = i / 8 * 8 + i % 4 / 2 * 4 + i / 4 % 2 * 2 + i % 2;
+            let mut levels = [[0; 16]; 16];
+            let (means, mask) = dsp.intra16_levels(&src, &pred, q, &mut levels);
+            assert_eq!(means, dc);
+            assert_eq!(mask, 1 << index);
+            assert_eq!(levels[index][0], 0);
+            assert_ne!(levels[index], [0; 16]);
         }
     }
 }

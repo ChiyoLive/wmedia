@@ -1,7 +1,7 @@
 //! Progressive Intra16x16 luma. One prediction per macroblock, followed by
 //! sixteen 4x4 transforms with a separate transform of their DC terms.
 use super::{Component, LUMA, LumaTrial, Quant, scan, tile_block};
-use wmedia_dsp::h264::{Block, Luma16, forward};
+use wmedia_dsp::h264::{Block, Luma16};
 
 fn predict(src: &Luma16, top: Option<Block>, left: Option<Block>, corner: i32) -> (u8, Luma16) {
     let sum = |edge: Block| edge.into_iter().sum::<i32>();
@@ -81,28 +81,26 @@ impl Component {
             128
         };
         let (mode, pred) = predict(&trial.src, top, left, corner);
-        let mut means = [0; 16];
-        let mut ac = false;
-        for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
-            let src = tile_block(&trial.src, dx, dy);
-            let p = tile_block(&pred, dx, dy);
-            let mut coeff = forward(std::array::from_fn(|k| src[k] - p[k]));
-            means[dy + dx / 4] = coeff[0];
-            coeff[0] = 0;
-            levels[i] = q.quantize(coeff);
-            ac |= levels[i] != [0; 16];
-        }
+        let (means, mask) = self
+            .dsp
+            .intra16_levels(&trial.src, &pred, q.batch(), levels);
         let (dc, scaled) = q.luma_dc(means);
         for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
-            let recon = q.reconstruct(&levels[i], Some(scaled[dy + dx / 4]));
+            let base = scaled[dy + dx / 4];
+            let recon = if mask & (1 << i) == 0 {
+                [(base + 32) >> 6; 16]
+            } else {
+                let recon = q.reconstruct(&levels[i], Some(base));
+                levels[i] = scan(&levels[i]);
+                recon
+            };
             self.store(x + dx, y + dy, tile_block(&pred, dx, dy), recon);
-            levels[i] = scan(&levels[i]);
             self.modes[(y + dy) / 4 * (self.stride / 4) + (x + dx) / 4] = 2;
         }
         Residual {
             mode,
             dc: scan(&dc),
-            ac,
+            ac: mask != 0,
         }
     }
 }

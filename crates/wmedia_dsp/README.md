@@ -16,6 +16,8 @@ On NEON, `sparse_search` searches an 8×8 luma quadrant using its 16 even-row, e
 
 `chroma_levels` accepts a `Chroma8` source, a `Chroma8` prediction and the encoder's `Quant4` factors. It returns four unquantized DC terms for the separate 2×2 Hadamard transform and a mask of tiles with nonzero quantized AC. Bit zero refers to the top left, followed by the top right, bottom left and bottom right. Marked tiles have zero in their DC slot. Unmarked output tiles keep their previous contents.
 
+`intra16_levels` uses the same operation on 16×16 luma. The sixteen DC values follow the spatial 4×4 grid in raster order. The mask and AC blocks follow H.264 coding order, completing each 8×8 quadrant before the next. This distinction is tested with a single active tile at every position. AArch64 uses the same paired NEON transform as inter luma and chroma.
+
 The High profile `forward_8x8` kernel transforms one quadrant of a source and predictor pair. Both backends apply the horizontal pass first and keep signed rounding between passes.
 
 `add_inverse_8x8` takes raster-ordered dequantized coefficients and reconstructs one quadrant of the predictor in place. The scalar and NEON paths keep signed 32-bit intermediates through both inverse passes, round by adding 32 before the six-bit shift and clip reconstructed pixels to 0–255. Other quadrants stay untouched.
