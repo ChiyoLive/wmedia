@@ -36,6 +36,30 @@ struct Edges {
 }
 
 impl Component {
+    #[inline]
+    pub(super) fn fast_intra4(
+        &self,
+        x: usize,
+        y: usize,
+        src: &[i32; 16],
+        predicted: u8,
+        penalty: u32,
+    ) -> Option<(u8, [i32; 16])> {
+        if !self.angular || self.intra_satd || x == 0 || y == 0 {
+            return None;
+        }
+        let e = self.edges::<4>(x, y);
+        let (mode, block) = self.dsp.intra4_sad(
+            &src.map(|v| v as u8),
+            e.top[..8].try_into().unwrap(),
+            e.left[..4].try_into().unwrap(),
+            e.corner,
+            predicted,
+            penalty,
+        )?;
+        Some((mode, block.map(i32::from)))
+    }
+
     fn edges<const N: usize>(&self, x: usize, y: usize) -> Edges {
         let mut top = [128; 16];
         let mut left = [128; 16];
@@ -208,6 +232,57 @@ mod tests {
             *v = (i % 32 * 3 + i / 32 * 5) as u8;
         }
         p
+    }
+
+    #[test]
+    fn dispatched_prediction_matches_scalar_modes_bits_and_pixels() {
+        let mut p = ramp();
+        p.y.angular = true;
+        let mut seed = 67891u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let mut seen = [false; 9];
+        for round in 0..24 {
+            // Include exact ties, small residuals and maximum contrast.
+            let pixel = |v| match round {
+                0 => 128,
+                1 => {
+                    if v < 128 {
+                        255
+                    } else {
+                        0
+                    }
+                }
+                2 => 126 + (v & 3),
+                _ => v,
+            };
+            for v in p.y.pixels.iter_mut() {
+                *v = pixel(sample());
+            }
+            for i in 0..64 {
+                let (x, y) = ((i % 8) * 4, (i / 8) * 4);
+                let src = std::array::from_fn(|_| i32::from(pixel(sample())));
+                for predicted in 0..9 {
+                    let penalty = [0, 1, 8, 38, 123, 400, 2048][(round + i + predicted) % 7];
+                    p.y.modes.fill(predicted as u8);
+                    p.y.dsp = DspFns::scalar();
+                    let expected = p.y.luma_prediction(x, y, &src, penalty);
+                    let mode = p.y.modes[i];
+                    seen[mode as usize] = true;
+                    p.y.modes[i] = 2;
+                    p.y.dsp = DspFns::detect();
+                    let actual = p.y.luma_prediction(x, y, &src, penalty);
+                    assert_eq!(
+                        (p.y.modes[i], actual),
+                        (mode, expected),
+                        "{x} {y} {predicted} {penalty}"
+                    );
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
     }
 
     #[test]

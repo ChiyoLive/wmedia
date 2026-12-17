@@ -12,6 +12,7 @@ pub(super) static TABLE: DspFns = DspFns {
     predict_mb,
     cost_mb,
     spatial_cost: Some(spatial_cost),
+    intra4_sad: Some(intra4_sad),
     rms_mb,
     satd8,
     levels,
@@ -534,6 +535,85 @@ fn cost_mb(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
 fn spatial_cost(a: &super::Luma16) -> u32 {
     // SAFETY: TABLE requires NEON. Each quadrant has eight full rows.
     unsafe { satd_mb(a, None) }.into_iter().sum()
+}
+
+fn intra4_sad(
+    src: &[u8; 16],
+    top: [u8; 8],
+    left: [u8; 4],
+    corner: u8,
+    predicted: u8,
+    penalty: u32,
+) -> (u8, [u8; 16]) {
+    // One continuous edge. Positions 2..=5 are the reversed left column,
+    // 6 is the corner, 7..=14 are the top. Replicate endpoints for taps.
+    let [a, b, c, d, e, f, g, h] = top;
+    let [i, j, k, l] = left;
+    let edge = [l, l, l, k, j, i, corner, a, b, c, d, e, f, g, h, h];
+    // SAFETY: TABLE requires NEON. All loads and the store cover a
+    // complete 16-byte array, including the constant index tables.
+    unsafe {
+        let px = vld1q_u8(src.as_ptr());
+        let edge = vld1q_u8(edge.as_ptr());
+        let cost = |mode, block| {
+            let sad = u32::from(vaddlvq_u8(vabdq_u8(px, block)));
+            if mode == predicted {
+                sad
+            } else {
+                sad.saturating_add(penalty)
+            }
+        };
+        let sum = [a, b, c, d, i, j, k, l]
+            .into_iter()
+            .map(u16::from)
+            .sum::<u16>();
+        let mut best = vdupq_n_u8(((sum + 4) >> 3) as u8);
+        let mut score = cost(2, best);
+        let mut mode = 2;
+        // Preserve scalar tie order, including cross-direction ties.
+        for (m, indices) in [
+            (0, [7, 8, 9, 10, 7, 8, 9, 10, 7, 8, 9, 10, 7, 8, 9, 10]),
+            (1, [5, 5, 5, 5, 4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2]),
+        ] {
+            let block = vqtbl1q_u8(edge, vld1q_u8(indices.as_ptr()));
+            let s = cost(m, block);
+            if s < score {
+                (mode, best, score) = (m, block, s);
+            }
+        }
+        if score > penalty.saturating_mul(2) {
+            let prev = vextq_u8::<15>(edge, edge);
+            let next = vextq_u8::<1>(edge, edge);
+            // Rounding only the outer average gives (a+2b+c+2)>>2.
+            // Index n selects the three taps centred at n. Index 16+n
+            // selects the rounded average of n and n+1 (§8.3.1.2).
+            let smooth = vrhaddq_u8(edge, vhaddq_u8(prev, next));
+            let table = uint8x16x2_t(smooth, vrhaddq_u8(edge, next));
+            for (m, indices) in [
+                (
+                    3,
+                    [8, 9, 10, 11, 9, 10, 11, 12, 10, 11, 12, 13, 11, 12, 13, 14],
+                ),
+                (
+                    7,
+                    [23, 24, 25, 26, 8, 9, 10, 11, 24, 25, 26, 27, 9, 10, 11, 12],
+                ),
+                (8, [20, 4, 19, 3, 19, 3, 18, 2, 18, 2, 17, 1, 17, 1, 16, 1]),
+                (4, [6, 7, 8, 9, 5, 6, 7, 8, 4, 5, 6, 7, 3, 4, 5, 6]),
+                (5, [22, 23, 24, 25, 6, 7, 8, 9, 5, 22, 23, 24, 4, 6, 7, 8]),
+                (6, [21, 6, 7, 8, 20, 5, 21, 6, 19, 4, 20, 5, 18, 3, 19, 4]),
+            ] {
+                let block = vqtbl2q_u8(table, vld1q_u8(indices.as_ptr()));
+                let s = cost(m, block);
+                if s < score {
+                    (mode, best, score) = (m, block, s);
+                }
+            }
+        }
+        let mut out = [0; 16];
+        vst1q_u8(out.as_mut_ptr(), best);
+        (mode, out)
+    }
 }
 
 #[inline]

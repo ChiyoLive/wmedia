@@ -71,6 +71,7 @@ type DiamondCosts = fn(Plane8<'_>, Window<'_>, usize) -> [u16; 4];
 type SparseSearch = fn([[u8; 4]; 4], Window<'_>) -> [i32; 2];
 type ChromaLevels = fn(&Chroma8, &Chroma8, Quant4, &mut [Block; 4]) -> ([i32; 4], u8);
 type Intra16Levels = fn(&Luma16, &Luma16, Quant4, &mut [Block; 16]) -> (Block, u16);
+type Intra4Sad = fn(&[u8; 16], [u8; 8], [u8; 4], u8, u8, u32) -> (u8, [u8; 16]);
 type Pixels8 = [[u8; 8]; 8];
 type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 
@@ -91,6 +92,7 @@ pub struct DspFns {
     inverse8_add: fn(&mut Luma16, usize, &[i32; 64]),
     cost_mb: fn(&Luma16, &Luma16) -> [u32; 4],
     spatial_cost: Option<fn(&Luma16) -> u32>,
+    intra4_sad: Option<Intra4Sad>,
     rms_mb: fn(&Luma16, &Luma16) -> [u32; 4],
     satd8: fn(&Pixels8, &Pixels8) -> u32,
     luma_edge: fn(&mut [u8], usize, bool, u8, [u8; 4]),
@@ -114,6 +116,7 @@ static SCALAR: DspFns = DspFns {
     predict_mb,
     cost_mb,
     spatial_cost: None,
+    intra4_sad: None,
     rms_mb,
     satd8,
     levels,
@@ -141,6 +144,26 @@ impl DspFns {
             return &neon::TABLE;
         }
         Self::scalar()
+    }
+
+    /// Accelerated directional Intra4×4 search when the top, left and
+    /// corner samples are available. Extend the top to eight samples by
+    /// repeating its last pixel if the upper right block is unavailable.
+    /// Inputs and returned prediction are in raster order. Charge the
+    /// penalty for a mode other than the predicted one. Search modes 3–8
+    /// only if the minimum DC or axial cost exceeds twice that penalty.
+    #[inline]
+    pub fn intra4_sad(
+        &self,
+        src: &[u8; 16],
+        top: [u8; 8],
+        left: [u8; 4],
+        corner: u8,
+        predicted: u8,
+        penalty: u32,
+    ) -> Option<(u8, [u8; 16])> {
+        let search = self.intra4_sad?;
+        Some(search(src, top, left, corner, predicted, penalty))
     }
 
     /// Search one 8×8 quadrant with a four-, two- and one-pixel diamond.

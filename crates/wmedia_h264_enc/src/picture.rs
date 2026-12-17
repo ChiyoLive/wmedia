@@ -400,6 +400,11 @@ impl Component {
         } else {
             self.modes[idx - 1].min(self.modes[idx - self.stride / 4])
         };
+        let finish = |mode| (mode != predicted).then(|| mode - u8::from(mode > predicted));
+        if let Some((mode, best)) = self.fast_intra4(x, y, src, predicted, penalty as u32) {
+            self.modes[idx] = mode;
+            return (best, finish(mode));
+        }
         let top: [i32; 4] = if y == 0 {
             [128; 4]
         } else {
@@ -456,10 +461,7 @@ impl Component {
             best = std::array::from_fn(|i| i32::from(block[i / 4][i % 4]));
         }
         self.modes[idx] = mode;
-        (
-            best,
-            (mode != predicted).then(|| mode - u8::from(mode > predicted)),
-        )
+        (best, finish(mode))
     }
 
     fn chroma_pred(&self, x: usize, y: usize, dx: usize, dy: usize, mode: ChromaMode) -> Block {
