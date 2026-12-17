@@ -66,3 +66,14 @@ python3 "$B/tools/track_stats.py" "$B/results/freeze1/baseline/quality.csv" "$D/
 The replay checks complete stream hashes and packet sizes. A budget failure records the prefix of committed pictures. The companion `.pictures.csv` reports credit after each packet in decode order, starting with a full one-second bucket. Credit uses exact fractional frame rates. Reference debt is descriptive and does not change the original gates. The encoder must never spend more credit than it has.
 
 Search counters cover accepted attempts and full-block forward searches only. B pictures may search the past anchor. An improvement counts a strictly better cost after the integer diamond. Residual counts use units of 1/256 bit, exclude headers, PCM payload, coded block patterns, QP deltas and escaping, and are estimates for CABAC. Skip, intra and coded flags do not form a partition. Keep these traces out of Git and never use this build for speed.
+
+### P-picture modes on the four-slice track
+
+With `--mode zero --block-modes`, the replay asks the FFmpeg executable to print decoded macroblock maps. It checks every candidate map against encoder counts. Passing `--openh264` also produces reference per-picture rows for verified streams. Unknown glyphs, dimensions, row ordering or missing grids invalidate the diagnostic. This depends on the FFmpeg CLI diagnostic format. For intra and skip shares, sum the corresponding counts over P pictures only and divide by their total number of macroblocks.
+
+```sh
+python3 "$B/tools/track_stats.py" "$D/quality.csv" "$D/blocks.csv" exvs dream-1080 \
+  --preset mac-refresh --mode zero --block-modes --encoder "$D/bin/stats" --openh264 "$D/bin/ohbench"
+```
+
+Use a combined quality table with both sides and the [refresh preset](refresh.md). The [mode comparison](modes.md) describes what this exposed in development.

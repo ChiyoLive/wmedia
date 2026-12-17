@@ -6,6 +6,23 @@ import track_stats
 
 
 class Replay(unittest.TestCase):
+    def test_block_maps_count_cropped_edges_and_ignore_demux_probe(self):
+        prefix = "[h264 @ 0x123] "
+        args = 18, 30, 2
+        log = "\n".join(prefix + r for r in [
+            "New frame, type: I", "New frame, type: I", "     0       16",
+            "   0 I  i  ", "  16 i  i  ", "New frame, type: P",
+            "   0 S  >+ ", "  16 I  S  ",
+        ])
+        self.assertEqual(track_stats.block_modes(log, *args), [
+            dict(kind="I", blocks=4, skips=0, intra=4),
+            dict(kind="P", blocks=4, skips=2, intra=1),
+        ])
+        for bad in [log[:-1], log.replace("type: I", "type: P"), log.replace(">+", "X+"), log.replace("16 I", "32 I"),
+                    log.replace("type: P", "type: B"), ""]:
+            with self.assertRaises(ValueError):
+                track_stats.block_modes(bad, *args)
+
     def test_diagnostic_packet_accounting(self):
         fps = Fraction(30000, 1001)
         self.assertEqual(list(track_stats.credits([1, 149, 5], 1192, fps)), [1184, 0, 0])

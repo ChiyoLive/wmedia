@@ -2,6 +2,7 @@
 import argparse
 import csv
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -44,6 +45,31 @@ def credits(packets, rate, fps):
         bits = min(rate, bits + int(rate * (i + 1) / fps) - int(rate * i / fps))
 
 
+def block_modes(log, w, h, n):
+    """Decode FFmpeg's fixed-width progressive Baseline I/P diagnostic grid."""
+    cols, rows = (w + 15) // 16, (h + 15) // 16
+    # Probing the input can decode a prefix. Use only the final decoder's
+    # grids and check every row before emitting a count.
+    prefix = r"^\[h264 @ [^\]]+\] "
+    headers = list(re.finditer(prefix + r"New frame, type: (\w+)$", log, re.M))[-n:]
+    if n <= 0 or len(headers) != n or headers[0][1] != "I":
+        raise ValueError("missing macroblock maps")
+    result = []
+    for i, match in enumerate(headers):
+        end = headers[i + 1].start() if i + 1 < n else len(log)
+        kind = match[1]
+        grid = re.findall(prefix + r" *(\d+) ([IiS>].*)$", log[match.end():end], re.M)
+        if (kind not in ("I", "P") or [int(y) for y, _ in grid] != list(range(0, 16 * rows, 16))
+                or any(len(row) != 3 * cols for _, row in grid)):
+            raise ValueError(f"invalid macroblock map at frame {i}")
+        modes = "".join(row[::3] for _, row in grid)
+        if set(modes) - set("IiS>" if kind == "P" else "Ii"):
+            raise ValueError(f"unsupported macroblock type at frame {i}")
+        result.append(dict(kind=kind, blocks=len(modes), skips=modes.count("S"),
+                           intra=modes.count("I") + modes.count("i")))
+    return result
+
+
 def replay(args, src, key, digest, details):
     source, w, h, fps, n = src
     ours = key["side"] == "wmedia"
@@ -76,6 +102,19 @@ def replay(args, src, key, digest, details):
         record = dict(key, status="BufferExceeded" if failed else "ok", pictures=len(packets),
                       first_over=first, peak_debt_bits=debt, min_credit_bits=min(balances, default=None),
                       max_packet=max(packets, default=None), sha256=digest)
+        if args.block_modes and not failed:
+            log = subprocess.run(["ffmpeg", "-nostdin", "-nostats", "-hide_banner", "-xerror",
+                                  "-loglevel", "repeat+debug", "-debug", "mb_type", "-threads", "1",
+                                  "-i", "stream.264", "-fps_mode", "passthrough", "-f", "null", "-"],
+                                 cwd=work, text=True, stderr=subprocess.PIPE, check=True).stderr
+            maps = block_modes(log, w, h, n)
+            if ours:
+                if any(row[k] != value for row, mb in zip(rows, maps, strict=True) for k, value in mb.items()):
+                    raise ValueError(f"decoder block counts disagree for {key}")
+            else:
+                for i, mb in enumerate(maps):
+                    details.writerow(dict(key, index=i, packet_bytes=packets[i], credit_bits=balances[i], **mb))
+                record.update({k: sum(mb[k] for mb in maps) for k in ("blocks", "skips", "intra")})
         if rows:
             for row, balance in zip(rows, balances, strict=True):
                 details.writerow(dict(key, credit_bits=balance, **row))
@@ -99,7 +138,11 @@ def main():
     parser.add_argument("--root", type=Path, default=corpus.cache_root())
     parser.add_argument("--mode", choices=["zero", "live"], action="append")
     parser.add_argument("--half-rate", action="store_true", help="replay the separate ABR stress run")
+    parser.add_argument("--block-modes", action="store_true",
+                        help="count I/P macroblock types with FFmpeg and cross-check encoded counts")
     args = parser.parse_args()
+    if args.block_modes and args.mode != ["zero"]:
+        parser.error("--block-modes requires --mode zero")
     table = report.unique(report.rows(args.quality), KEY)
     sources = list(ipbench.inputs(args.manifest, args.root, args.clips))
     with args.output.open("x") as out, args.output.with_suffix(".pictures.csv").open("x") as raw:
