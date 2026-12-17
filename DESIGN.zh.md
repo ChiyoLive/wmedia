@@ -135,7 +135,7 @@ flowchart TD
 
 使用[锁定的公开测试集](crates/wmedia_bench/datasets/README.zh.md)检查改进能否推广到不同内容。同源和相关内容留在同一划分内。使用开发集调优，用固定素材检查回归。任何测量点缺失都判该曲线失败，包括编码器耗尽 VBV 预算的情况。各条素材独立判定。
 
-在 [Apple M1 开发评测](crates/wmedia_bench/results/diagnostics/m1.md)的 31 条素材上，mac-angles、mac-live 和 mac-recording 分别有 23、18 和 2 条同时通过速度和画质检查。ZeroLatency 的 720p 相机复测只有对照速度的 94.88%。Live 有 12 条未达到 SSIM 要求。Recording 的 SSIM 等质码率差中位数从 +47.56% 降到 +30.51%。另选 4 条高运动开发素材，三个模式分别通过 0、1 和 0 条。保留[单线程 I/P 对照](crates/wmedia_bench/results/diagnostics/ip-results.md)，分别观察预测、编码效率和码控。以上结果均未使用验证集和最终测试集。
+[Apple M1 的 mac-dev2 评测](crates/wmedia_bench/results/diagnostics/dev2.md)使用 31 条回归和开发素材。ZeroLatency、Live 和 Recording 同时通过速度和画质的条数从[上一轮的 23、18、2](crates/wmedia_bench/results/diagnostics/m1.md)增加到 27、20、2。ZeroLatency 有两条速度不足，另有两条的 OpenH264 对照出现重复码流。Live 的 11 条画质失败素材都没有达到 SSIM 要求。Recording 的 SSIM 等质码率差中位数从 +30.51% 降到 +26.80%。另选 4 条高运动开发素材，三种模式分别通过 0、1、0 条。[单线程 I/P 对照](crates/wmedia_bench/results/diagnostics/ip-results.md)分别检查预测、编码效率和码控。这些评测均未使用验证集和最终测试集。
 
 [mac-v1 冻结评测](crates/wmedia_bench/results/freeze1/README.zh.md)按清单锁定的帧率和帧数测试 ZeroLatency 和 Live。两种模式在原固定集均通过 6/6，在开发集均通过 11/21。[验证集](crates/wmedia_bench/results/freeze1/validation/README.md)上，ZeroLatency 通过 2/8，有 5 个点耗尽缓冲预算。Live 两版均完成所有编码，但都只有 1/8 同时通过三项画质检查。验证集已使用，6 条最终测试素材继续封存，等 Recording 迭代完成后再开启。[Recording 开发集基线](crates/wmedia_bench/results/development/README.md)单独保留。
 

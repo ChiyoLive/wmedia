@@ -1,8 +1,8 @@
 # wmedia_bench
 
-The [mac-dev2 development preset](presets/mac-dev2.json) pins one configuration per mode for the next full comparison. ZeroLatency adds faster feedback after a large rate overshoot and checks stationary skip residuals before motion search. Live and Recording can compare an additional Intra8×8 candidate against inter prediction using reconstructed samples and CABAC cost. Use `--preset mac-dev2` with any of the three tracks. Keep these runs separate from the frozen evaluation.
+The [mac-dev2 development preset](presets/mac-dev2.json) and its [Apple M1 results](results/diagnostics/dev2.md) cover all three modes. On 31 regression and development clips, ZeroLatency passed both gates on 27, Live on 20 and Recording on 2. On the four motion clips the counts were 0, 1 and 0. ZeroLatency responds faster to rate overshoot and checks stationary skip residuals. The buffered modes can compare an additional Intra8×8 candidate with inter prediction in P pictures. Use `--preset mac-dev2` with any track. Keep these results separate from the frozen evaluation.
 
-The [three Apple M1 candidates](results/diagnostics/m1.md) pass both gates on 23/31 ZeroLatency, 18/31 Live and 2/31 Recording clips. The separate four-clip motion set exposes additional speed and quality failures. The [single-slice results](results/diagnostics/ip-results.md) compare wmedia directly to rusty_h264 and OpenH264.
+The [preceding Apple M1 comparison](results/diagnostics/m1.md) recorded 23/31, 18/31 and 2/31 joint passes. The [single-slice results](results/diagnostics/ip-results.md) compare wmedia directly with rusty_h264 and OpenH264.
 
 The [ZeroLatency buffer experiment](results/diagnostics/refresh.md) adds the `mac-refresh` preset and a separate half-rate stress run. The comparison keeps the original 31 regression and development clips.
 
