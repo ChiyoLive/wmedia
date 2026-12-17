@@ -14,6 +14,24 @@ import tracks
 
 
 class TrackTests(unittest.TestCase):
+    def test_reconstruction_checks_every_chunk_and_both_ends_of_file(self):
+        with TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "decoded.yuv", Path(tmp) / "recon.yuv"
+            size = 1 << 20
+            data = bytes(range(256)) * (size // 256) + b"xyz"
+            a.write_bytes(data)
+            b.write_bytes(data)
+            tracks.check_reconstruction(a, b)
+            for offset in (0, size - 1, size, size + 2):
+                with self.subTest(offset=offset):
+                    b.write_bytes(data[:offset] + bytes([data[offset] ^ 1]) + data[offset + 1:])
+                    with self.assertRaisesRegex(ValueError, f"at byte {offset}$"):
+                        tracks.check_reconstruction(a, b)
+            b.write_bytes(data[:size])
+            for left, right in ((a, b), (b, a)):
+                with self.assertRaisesRegex(ValueError, f"at byte {size}$"):
+                    tracks.check_reconstruction(left, right)
+
     def setUp(self):
         self.args = SimpleNamespace(mode="live", tools="aq", encoder=Path("bench"),
                                     test="screen", flat_b=False, no_bframes=False)

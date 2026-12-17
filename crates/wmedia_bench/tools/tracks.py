@@ -129,6 +129,22 @@ def timed(cmd, cwd, frames, fps, *, env=None):
     return [frames/elapsed, (usage.ru_utime+usage.ru_stime)*fps/frames, mem]
 
 
+def check_reconstruction(decoded, reconstructed):
+    """Compare every byte, including trailing data, with bounded memory."""
+    size = 1 << 20
+    with decoded.open("rb") as a, reconstructed.open("rb") as b:
+        offset = 0
+        while True:
+            left, right = a.read(size), b.read(size)
+            if left != right:
+                first = next((i for i, (x, y) in enumerate(zip(left, right)) if x != y),
+                             min(len(left), len(right)))
+                raise ValueError(f"reconstruction mismatch at byte {offset + first}")
+            if not left:
+                return
+            offset += len(left)
+
+
 def verify(cwd, source, width, height, fps, ours):
     def ffmpeg(*args):
         return subprocess.run(["ffmpeg", "-nostats", "-hide_banner", "-xerror", *args],
@@ -139,7 +155,7 @@ def verify(cwd, source, width, height, fps, ours):
     if decoded.stat().st_size != source.stat().st_size:
         raise ValueError("decoded frame count")
     if ours:
-        subprocess.run(["cmp", "decoded.yuv", "recon.yuv"], cwd=cwd, check=True)
+        check_reconstruction(decoded, cwd / "recon.yuv")
     raw = ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{width}x{height}", "-framerate", str(fps), "-i"]
     log = ffmpeg(*raw, decoded, *raw, source, "-filter_complex",
                  "[0:v]split=3[a][b][c];[1:v]split=3[x][y][z];"
