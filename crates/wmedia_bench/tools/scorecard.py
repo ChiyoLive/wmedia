@@ -20,10 +20,9 @@ FIELDS = ("mode,group,clip,content_id,category,width,height,fps,frames,points,ve
           "max_rss_mib,max_p99_ms,max_late_percent,min_rate_delta_percent,max_rate_delta_percent").split(",")
 
 
-def inputs(splits):
+def inputs(splits, manifest=tracks.DEFAULT):
     """Use the manifest as the denominator even when a clip has no output."""
-    pinned = tracks.load(tracks.DEFAULT.with_suffix(".lock.csv"), locked=True)
-    tracks.corpus.check_pair(tracks.load(tracks.DEFAULT), pinned)
+    pinned = tracks.locked_rows(manifest)
     return {k: r for k, r in pinned.items() if r["split"] in splits}
 
 
@@ -141,6 +140,7 @@ def main():
     parser.add_argument("directory", type=Path, help="quality.csv plus timing and repeat CSVs and load logs")
     parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
     parser.add_argument("--mode", action="append", choices=("zero", "live"))
+    parser.add_argument("--manifest", type=Path, default=tracks.DEFAULT)
     parser.add_argument("--split", action="append", required=True, choices=("regression", "dev", "validation"))
     args = parser.parse_args()
     folder = args.directory
@@ -154,7 +154,8 @@ def main():
         summaries.append(speed_rows(quality, curves, records, report.rows(folder / f"{name}-load.csv")))
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(FIELDS)
-    for row in score(args.mode or ("zero", "live"), inputs(args.split), quality, curves, *summaries, processes):
+    manifest = inputs(args.split, args.manifest)
+    for row in score(args.mode or ("zero", "live"), manifest, quality, curves, *summaries, processes):
         out.writerow(round(v, 3) if isinstance(v, float) else v for v in row)
 
 

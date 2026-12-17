@@ -37,9 +37,14 @@ def preset(name, mode, *, omit=()):
     return config["tools"], {**os.environ, **{"WMEDIA_BENCH_" + k: v for k, v in options.items()}}
 
 
-def locked_inputs(split, root, clips=None):
-    pinned = load(DEFAULT.with_suffix(".lock.csv"), locked=True)
-    corpus.check_pair(load(DEFAULT), pinned)
+def locked_rows(manifest):
+    pinned = load(manifest.with_suffix(".lock.csv"), locked=True)
+    corpus.check_pair(load(manifest), pinned)
+    return pinned
+
+
+def locked_inputs(split, root, clips=None, *, manifest=DEFAULT):
+    pinned = locked_rows(manifest)
     found = False
     for row in pinned.values():
         if row["split"] != split or (clips is not None and row["clip_id"] not in clips):
@@ -220,6 +225,7 @@ def main():
     parser.add_argument("test", choices=["screen", "quality", "confirm"])
     parser.add_argument("inputs", type=Path, nargs="*")
     parser.add_argument("--split", choices=SPLITS, help="use the locked corpus at native rates")
+    parser.add_argument("--manifest", type=Path, help="recipe with a matching .lock.csv for --split")
     parser.add_argument("--root", type=Path, help="prepared corpus cache for --split")
     parser.add_argument("--keep-going", action="store_true",
                         help="record point failures on stderr and exit nonzero after the sweep")
@@ -253,10 +259,11 @@ def main():
     if args.split:
         if args.inputs or args.format or args.frames is not None:
             parser.error("--split excludes files, --format and --frames")
-        inputs = locked_inputs(args.split, (args.root or corpus.cache_root()).expanduser())
+        inputs = locked_inputs(args.split, (args.root or corpus.cache_root()).expanduser(),
+                               manifest=args.manifest or DEFAULT)
     else:
-        if not args.inputs or args.root:
-            parser.error("provide input files or use --split with optional --root")
+        if not args.inputs or args.root or args.manifest:
+            parser.error("provide input files or use --split with optional --root and --manifest")
         inputs = file_inputs(args.inputs, args.format, 120 if args.frames is None else args.frames)
     if args.no_bframes or args.flat_b:
         if args.mode == "zero" or args.side != "reference" or args.test != "quality":

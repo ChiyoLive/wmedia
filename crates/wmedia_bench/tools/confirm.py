@@ -89,6 +89,8 @@ def main():
     parser.add_argument("directory", type=Path, help="separate directory per preset containing quality.csv")
     parser.add_argument("--split", action="append", required=True, choices=("regression", "dev", "validation"))
     parser.add_argument("--preset", choices=tracks.PRESETS, required=True)
+    parser.add_argument("--manifest", type=Path, default=tracks.DEFAULT)
+    parser.add_argument("--root", type=Path, default=tracks.corpus.cache_root())
     parser.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
     parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
     parser.add_argument("--openh264", type=Path)
@@ -111,7 +113,8 @@ def main():
             raise ValueError(f"duplicate quality record {mode} {clip} {point} {side}")
         entry[side] = row["sha256"]
     configs = {}
-    files = [args.encoder, args.bd, table, tracks.PRESETS[args.preset], tracks.DEFAULT.with_suffix(".lock.csv")]
+    files = [args.encoder, args.bd, table, tracks.PRESETS[args.preset], args.manifest,
+             args.manifest.with_suffix(".lock.csv")]
     for mode in sorted({m for m, _, _ in verified}):
         if mode == "zero" and not args.openh264:
             parser.error("zero requires --openh264")
@@ -120,7 +123,7 @@ def main():
         configs[mode] = SimpleNamespace(mode=mode, tools=tools, encoder_env=env, test="confirm",
                                         encoder=args.encoder, openh264=args.openh264,
                                         no_bframes=False, flat_b=False)
-    valid = scorecard.inputs(args.split)
+    valid = scorecard.inputs(args.split, args.manifest)
     if not verified or any(clip not in valid for _, clip, _ in verified):
         parser.error("empty quality table or unexpected split")
     # A changed driver or repeat policy also starts a different experiment.
@@ -133,7 +136,8 @@ def main():
     if stamp.exists() and json.loads(stamp.read_text()) != digest:
         raise ValueError("cannot resume with different inputs or binaries")
     stamp.write_text(json.dumps(digest))
-    sources = {s[0].stem: s for split in args.split for s in tracks.locked_inputs(split, tracks.corpus.cache_root())}
+    sources = {s[0].stem: s for split in args.split
+               for s in tracks.locked_inputs(split, args.root.expanduser(), manifest=args.manifest)}
     bd = subprocess.check_output([args.bd, "--full-precision", table], text=True)
     curves = list(csv.DictReader(bd.splitlines()))
     # The scorecard retains all missing points as failures. Time only verified pairs.

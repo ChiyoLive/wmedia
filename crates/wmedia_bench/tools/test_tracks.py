@@ -36,6 +36,27 @@ class TrackTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "pixel hash"):
                 list(tracks.locked_inputs("dev", Path("cache")))
 
+    def test_alternate_recipe_uses_its_own_lock_and_denominator(self):
+        import scorecard
+        manifest = Path("audit/extra.csv")
+        rows = {
+            "outside": dict(split="test"),
+            "chosen": dict(split="dev", width="1280", height="720", fps="50",
+                           frame_count="120", clip_id="chosen", pixel_sha256="abcd"),
+        }
+        with (patch.object(tracks, "load", return_value=rows) as load,
+              patch.object(tracks.corpus, "check_pair"),
+              patch.object(tracks.corpus, "pixels") as pixels):
+            files = list(tracks.locked_inputs("dev", Path("audit"), manifest=manifest))
+            self.assertEqual(files, [(Path("audit/clips/abcd/chosen.yuv"), 1280, 720, 50, 120)])
+            self.assertEqual(scorecard.inputs(["dev"], manifest), {"chosen": rows["chosen"]})
+            self.assertEqual([c.args[0] for c in load.call_args_list],
+                             [Path("audit/extra.lock.csv"), manifest] * 2)
+            pixels.assert_called_once_with(rows["chosen"], files[0][0])
+        with (patch("sys.argv", ["tracks", "live", "quality", "input.yuv", "--manifest", str(manifest)]),
+              redirect_stderr(StringIO()), self.assertRaises(SystemExit)):
+            tracks.main()
+
     def test_locked_inputs_exclude_geometry_overrides(self):
         for args in [["zero", "--frames", "120"], ["live", "--frames", "120"], ["live", "game720.yuv"],
                      ["live", "--format", "1280x720@60"]]:

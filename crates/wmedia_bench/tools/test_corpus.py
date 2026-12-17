@@ -31,6 +31,17 @@ class CorpusTests(unittest.TestCase):
             writer.writerows(rows)
         return load(path, locked=locked)
 
+    def test_motion_extension_is_separate_development_material(self):
+        main = load(DEFAULT.with_suffix(".lock.csv"), locked=True)
+        manifest = DEFAULT.with_name("motion-dev.csv")
+        extra = load(manifest.with_suffix(".lock.csv"), locked=True)
+        corpus.check_pair(load(manifest), extra)
+        self.assertEqual({r["split"] for r in extra.values()}, {"dev"})
+        self.assertEqual(len(extra), 4)
+        self.assertEqual(len({r["content_id"] for r in extra.values()}), 3)
+        for key in ("clip_id", "content_id", "group_id", "source_id", "source_sha256", "pixel_sha256"):
+            self.assertTrue({r[key] for r in extra.values()}.isdisjoint(r[key] for r in main.values()), key)
+
     def test_public_manifests(self):
         main = load(DEFAULT)
         locked = load(DEFAULT.with_suffix(".lock.csv"), locked=True)

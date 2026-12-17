@@ -2,7 +2,7 @@
 
 [中文](README.zh.md) · [Recipe](wmedia-bench.csv) · [Generated lock](wmedia-bench.lock.csv) · [Acceptance protocol](../results/tracks_protocol.md)
 
-Edit only `wmedia-bench.csv`. Maintainers generate `wmedia-bench.lock.csv` alongside it with `process`. Review and commit both files together. The recipe has 21 fields. The lock repeats them and appends 18 measured fields. Git versions the pair. Keep media out of the repository. Private recordings, local paths and arbitrary URLs are excluded.
+Edit only the recipe. For the main corpus, maintainers generate `wmedia-bench.lock.csv` alongside `wmedia-bench.csv` with `process`. Review and commit both files together. The recipe has 21 fields. The lock repeats them and appends 18 measured fields. Git versions the pair. Keep media out of the repository. Private recordings, local paths and arbitrary URLs are excluded.
 
 ## Use the checked-in lock
 
@@ -26,6 +26,22 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 - Changing the cache directory does not migrate files. To reuse an existing cache, copy both `sources/` and `clips/` from `target/corpus/public-v1/` to the new directory or keep using `--root target/corpus/public-v1`.
 
 The 45 locked clips cover 40 distinct content IDs. A full sync takes about 19.3 GB for the sources and 21.8 GB for the prepared clips.
+
+### Motion development extension
+
+The separate [recipe](motion-dev.csv) and [lock](motion-dev.lock.csv) contain four native 120-frame windows at 25 or 50 Hz. They cover foliage during a pan, moving fine detail, crowds and splashing water. The main development inputs already include platform transcodes. These [Xiph sequences](https://media.xiph.org/video/derf/) add camera motion without another platform download. Count three works. Crowd Run and Ducks share one SVT content ID. Check [SVT conditions, section 2](https://media.xiph.org/video/derf/vqeg.its.bldrdoc.gov/HDTV/SVT_MultiFormat/SVT_MultiFormat_v10.pdf) and source permissions. Unspecified licenses remain unknown.
+
+Choose a candidate before scoring these clips. Report them separately as development evidence and keep the frozen denominator unchanged. Check content overlap across recipes manually. The tools validate one recipe at a time.
+
+```sh
+B=crates/wmedia_bench
+M="$B/datasets/motion-dev.csv"
+uv run --no-sync python "$B/tools/corpus.py" check "$M"
+uv run --no-sync python "$B/tools/corpus.py" sync "$M" --split dev
+uv run --no-sync python "$B/tools/corpus.py" verify "$M" --split dev
+```
+
+Pass `--manifest "$M" --split dev` to `tracks.py`, `confirm.py` and `scorecard.py`. With a custom cache, pass the same `--root` to preparation and both runners.
 
 ## Selection and isolation
 

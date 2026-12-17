@@ -2,7 +2,7 @@
 
 [English](README.md) · [原始清单](wmedia-bench.csv) · [生成的锁文件](wmedia-bench.lock.csv) · [验收协议](../results/tracks_protocol.md)
 
-只编辑 `wmedia-bench.csv`。维护者用 `process` 生成同目录的 `wmedia-bench.lock.csv`，两个文件一起评审和提交。前者描述选片与制备规则，后者保留全部 21 列并追加 18 列实测数据。版本由 Git 管理。仓库不收录视频、私有录像、本地路径或任意下载 URL。
+只编辑原始清单。以主集为例，维护者用 `process` 从 `wmedia-bench.csv` 生成同目录的 `wmedia-bench.lock.csv`，两个文件一起评审和提交。前者描述选片与制备规则，后者保留全部 21 列并追加 18 列实测数据。版本由 Git 管理。仓库不收录视频、私有录像、本地路径或任意下载 URL。
 
 ## 使用已有锁文件
 
@@ -26,6 +26,22 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 - 切换目录不会自动迁移文件。要复用旧缓存，可将 `target/corpus/public-v1/` 下的 `sources/` 和 `clips/` 一起复制到新目录，或用 `--root target/corpus/public-v1` 继续使用原目录。
 
 当前锁定 45 个片段，覆盖 40 个独立作品。完整同步约需 19.3 GB 源文件空间和 21.8 GB 制备空间。
+
+### 运动场景补充开发集
+
+主集已有多段平台转码素材。另用独立的[清单](motion-dev.csv)与[锁文件](motion-dev.lock.csv)记录 4 段 [Xiph 公开序列](https://media.xiph.org/video/derf/)，各取原尺寸、原帧率的 120 帧，覆盖 25 和 50 Hz 下的摇镜树叶、运动细节、人群和水花。Crowd Run 与 Ducks 属于同一 SVT 作品，合计按 3 个独立作品统计。使用前请核对 [SVT 条款第 2 节](https://media.xiph.org/video/derf/vqeg.its.bldrdoc.gov/HDTV/SVT_MultiFormat/SVT_MultiFormat_v10.pdf)和各来源的许可，未明确的许可保留为未知。
+
+先选定候选方案再测这批素材，结果单列为开发证据，冻结评测分母不变。工具每次只校验一对清单和锁文件，跨清单的作品重叠需另外核对。
+
+```sh
+B=crates/wmedia_bench
+M="$B/datasets/motion-dev.csv"
+uv run --no-sync python "$B/tools/corpus.py" check "$M"
+uv run --no-sync python "$B/tools/corpus.py" sync "$M" --split dev
+uv run --no-sync python "$B/tools/corpus.py" verify "$M" --split dev
+```
+
+给 `tracks.py`、`confirm.py` 和 `scorecard.py` 传入 `--manifest "$M" --split dev`。如使用自定义缓存，制备和两种跑分命令都需传入相同的 `--root`。
 
 ## 选片与隔离
 
