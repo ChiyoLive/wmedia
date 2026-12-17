@@ -1,4 +1,4 @@
-use crate::Error;
+use crate::{Error, tuning::AbrResponse};
 use wmedia_core::{FrameRef, TimeBase, Yuv420p};
 
 /// Frame-level rate control. Bit budgets include Annex B framing and filler.
@@ -82,6 +82,24 @@ impl Refresh {
     }
 }
 
+// Q24 values of 2^((q + 0.5)/6). Use half steps to round a log-domain
+// change without depending on floating-point library rounding.
+fn midpoint(q: u8) -> u64 {
+    const MID: [u64; 6] = [
+        17_774_841, 19_951_585, 22_394_897, 25_137_421, 28_215_802, 31_671_166,
+    ];
+    MID[usize::from(q % 6)] << (q / 6)
+}
+
+// Approximately six QP steps per doubling above the allowance. The
+// lower bound keeps the usual reaction to a modest inter overshoot.
+fn overshoot(bits: u64, allowance: u64, lo: u8, hi: u8) -> i32 {
+    let change = (lo..hi)
+        .find(|&q| (bits << 24) < allowance * midpoint(q))
+        .unwrap_or(hi);
+    i32::from(change)
+}
+
 /// Approximate inter bits as complexity divided by quantization step.
 /// Only committed packets train this estimate. Credit remains exact.
 #[derive(Default, Clone, Copy)]
@@ -89,13 +107,9 @@ struct InterRate(u64);
 
 impl InterRate {
     fn next(&mut self, qp: u8, bits: u64, goal: u64, hold: bool) -> u8 {
-        // Q24 values of 2^(q/6) at integer and half-integer QPs. Compare
-        // to the half steps to round a log-domain estimate without floats.
+        // Q24 values of 2^(q/6) at integer QPs.
         const STEP: [u64; 6] = [
             16_777_216, 18_831_788, 21_137_968, 23_726_566, 26_632_170, 29_893_600,
-        ];
-        const MID: [u64; 6] = [
-            17_774_841, 19_951_585, 22_394_897, 25_137_421, 28_215_802, 31_671_166,
         ];
         // At most two accepted packets or goals of 62.5 Mbit each.
         // Even four such products at QP 51 fit in u64.
@@ -109,7 +123,7 @@ impl InterRate {
         let lo = if hold { qp } else { qp.saturating_sub(2) }.max(14);
         let hi = (qp + 4).clamp(14, 51);
         (lo..hi)
-            .find(|&q| self.0 < goal * (MID[usize::from(q % 6)] << (q / 6)))
+            .find(|&q| self.0 < goal * midpoint(q))
             .unwrap_or(hi)
     }
 }
@@ -490,14 +504,21 @@ impl Controller {
                 ),
             };
             let hold = all_skip || self.refresh.is_some_and(|r| self.credit < r.bits);
+            let response = self.abr.map(|p| p.response).unwrap_or_default();
             if idr {
                 self.inter_rate = InterRate::default();
-            } else if self.abr.is_some_and(|p| p.qstep_feedback) {
+            } else if response == AbrResponse::Qstep {
                 self.qp = self.inter_rate.next(qp, bits, goal, hold);
                 return true;
             }
-            let step = if idr {
+            let step = if idr && response == AbrResponse::Overshoot {
+                // Restore the two-step IDR discount. Allow eight nominal
+                // frame budgets before charging for the excess.
+                2 + overshoot(bits, target * 8, 0, 8)
+            } else if idr {
                 if bits > target * 16 { 4 } else { 2 }
+            } else if bits > goal * 2 && response == AbrResponse::Overshoot {
+                overshoot(bits, goal * 2, 3, 9)
             } else if bits > goal * 2 {
                 3
             } else if bits > goal * 5 / 4 {
@@ -540,6 +561,62 @@ impl Controller {
 }
 
 #[test]
+fn overshoot_feedback_scales_only_large_accepted_packets() {
+    let mut rc = Controller::new(
+        RateControl::Abr {
+            bitrate: 480_000,
+            vbv_buffer: 480_000,
+        },
+        TimeBase::new(1, 60).unwrap(),
+    )
+    .unwrap();
+    rc.abr = Some(crate::tuning::AbrTuning {
+        response: AbrResponse::Overshoot,
+        // Isolate the packet response from debt recovery.
+        recovery_frames: u16::MAX,
+        ..Default::default()
+    });
+    for (idr, bytes, delta) in [
+        (true, 8_000, 2),
+        (true, 16_000, 8),
+        (true, 32_000, 10),
+        (false, 500, -1),
+        (false, 1_000, 0),
+        (false, 2_000, 1),
+        (false, 2_001, 3),
+        (false, 4_000, 6),
+        (false, 8_000, 9),
+    ] {
+        rc.reset();
+        assert!(rc.accept(&mut vec![0; bytes], 28, false, idr));
+        assert_eq!(i32::from(rc.qp), 28 + delta);
+    }
+    rc.reset();
+    rc.start_repeat_pair(u16::MAX);
+    assert!(rc.accept(&mut vec![0; 7_500], 28, false, false));
+    assert_eq!(rc.qp, 28);
+    let credit = rc.credit;
+    assert!(!rc.accept(&mut vec![0; 60_001], 49, false, false));
+    assert!(rc.expects_repeat());
+    assert_eq!((rc.qp, rc.credit), (28, credit));
+    assert!(rc.accept(&mut vec![0; 500], 28, false, false));
+    assert_eq!(rc.qp, 34);
+    assert!(!rc.expects_repeat());
+    assert_eq!(rc.inter_rate.0, 0);
+}
+
+#[test]
+fn overshoot_uses_half_step_boundaries_and_saturates() {
+    for q in 0..9 {
+        let threshold = midpoint(q);
+        assert_eq!(overshoot(threshold - 1, 1 << 24, 0, 9), i32::from(q));
+        assert_eq!(overshoot(threshold, 1 << 24, 0, 9), i32::from(q) + 1);
+    }
+    assert_eq!(overshoot(125_000_000, 48, 3, 9), 9);
+    assert_eq!(overshoot(62_500_000, 8 * 62_500_000, 0, 8), 0);
+}
+
+#[test]
 fn inter_rate_tracks_packet_work_in_quantization_units() {
     for qp in 14..=51 {
         let mut model = InterRate::default();
@@ -576,7 +653,7 @@ fn only_accepted_inter_packets_train_the_rate_model() {
     )
     .unwrap();
     rc.abr = Some(crate::tuning::AbrTuning {
-        qstep_feedback: true,
+        response: AbrResponse::Qstep,
         ..Default::default()
     });
     rc.start_repeat_pair(60);

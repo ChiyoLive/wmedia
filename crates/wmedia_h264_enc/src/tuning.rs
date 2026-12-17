@@ -182,6 +182,20 @@ impl Default for IntraProbe {
     }
 }
 
+/// Response to the number of bits in each accepted access unit or pair.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AbrResponse {
+    /// Use the fixed increase for each packet size range.
+    #[default]
+    Steps,
+    /// Scale the QP increase by the size of a large overshoot.
+    Overshoot,
+    /// Estimate inter complexity from a moving average of packet lengths
+    /// normalized by quantization step.
+    Qstep,
+}
+
 /// Optional ABR feedback policy. Only the initial trial uses the soft
 /// ceiling. Rate changes, picture offsets and VBV retries can exceed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,9 +209,8 @@ pub struct AbrTuning {
     pub step_percent: u8,
     /// Number of frames over which to repay the current debt, at least one.
     pub recovery_frames: u16,
-    /// Predict the next QP from a moving average of inter packet lengths
-    /// normalized by the quantization step. Off by default.
-    pub qstep_feedback: bool,
+    /// Select how packet size changes the next trial QP.
+    pub response: AbrResponse,
 }
 
 impl Default for AbrTuning {
@@ -207,7 +220,7 @@ impl Default for AbrTuning {
             release_percent: 60,
             step_percent: 6,
             recovery_frames: 60,
-            qstep_feedback: false,
+            response: AbrResponse::Steps,
         }
     }
 }

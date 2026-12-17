@@ -959,10 +959,12 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         p.release_percent = next()?.parse()?;
         p.step_percent = next()?.parse()?;
         p.recovery_frames = next()?.parse()?;
-        p.qstep_feedback = match (fields.next(), fields.next()) {
-            (None, None) => false,
-            (Some("qstep"), None) => true,
-            _ => return Err("expected soft_qp,release,step,recovery[,qstep]".into()),
+        use wmedia_h264_enc::tuning::AbrResponse;
+        p.response = match (fields.next(), fields.next()) {
+            (None, None) => AbrResponse::Steps,
+            (Some("qstep"), None) => AbrResponse::Qstep,
+            (Some("overshoot"), None) => AbrResponse::Overshoot,
+            _ => return Err("expected soft_qp,release,step,recovery[,qstep|overshoot]".into()),
         };
         tuning.abr = Some(p);
     }
