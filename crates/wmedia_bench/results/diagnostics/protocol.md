@@ -95,3 +95,5 @@ python3 "$B/tools/join_quality.py" "$R" --mode recording --pin-history
 python3 "$B/tools/confirm.py" "$R" --preset mac-v1 --split regression --split dev
 python3 "$B/tools/scorecard.py" "$R" --mode recording --split regression --split dev
 ```
+
+The [Recording baseline](recording.md) supplies all 124 x264 controls for subsequent candidate-only comparisons.
