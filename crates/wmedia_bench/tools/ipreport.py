@@ -83,7 +83,7 @@ def speed(groups, rows):
     return medians
 
 
-def curves(bd, groups):
+def curves(bd, groups, reference="x264"):
     # Use the same Rust PCHIP integrator as the release comparison. The labels
     # are local to this temporary two-sided projection, never a track input.
     keys = []
@@ -93,17 +93,22 @@ def curves(bd, groups):
             out = csv.DictWriter(file, tracks.HEADER)
             out.writeheader()
             for key, data in groups.items():
+                if reference not in data:
+                    continue
+                control = data[reference]
+                if any(r["status"] != "ok" for r in control.values()):
+                    raise ValueError(f"missing {reference} reference")
                 for name, points in data.items():
-                    if name == "x264" or any(r["status"] != "ok" for r in points.values()):
+                    if name == reference or any(r["status"] != "ok" for r in points.values()):
                         continue
-                    if any(r["status"] != "ok" for r in data["x264"].values()):
-                        raise ValueError("missing x264 reference")
                     label = len(keys)
                     keys.append((key, name))
-                    for side, entries in (("reference", data["x264"]), ("wmedia", points)):
+                    for side, entries in (("reference", control), ("wmedia", points)):
                         for p, row in entries.items():
                             out.writerow(dict(mode="ip", clip=label, side=side, pair=0, point=p,
                                               **{k: row[k] for k in ("kbps", "psnr", "ssim", "vmaf")}))
+        if not keys:
+            raise ValueError(f"no complete comparison against {reference}")
         raw = subprocess.check_output([bd, "--full-precision", table], text=True)
     result = {}
     for row in csv.DictReader(io.StringIO(raw)):
@@ -123,13 +128,19 @@ def main():
     parser.add_argument("quality", type=Path, nargs="+")
     parser.add_argument("--timing", type=Path, action="append", default=[])
     parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
+    parser.add_argument("--reference", choices=("x264", "openh264", "rusty-fast", "rusty-balanced"),
+                        help="compare directly in supported profiles and label the reference column")
     args = parser.parse_args()
     groups = quality(collect(args.quality))
     time = speed(groups, collect(args.timing))
-    rates = curves(args.bd, groups)
+    reference = args.reference or "x264"
+    rates = curves(args.bd, groups, reference)
     out = csv.writer(sys.stdout, lineterminator="\n")
-    out.writerow("clip profile rc engine encoded over_budget psnr_pct ssim_pct vmaf_pct fps cpu_s_per_s rss_mib".split())
+    fields = "clip profile rc engine encoded over_budget psnr_pct ssim_pct vmaf_pct fps cpu_s_per_s rss_mib".split()
+    out.writerow(fields + (["reference"] if args.reference else []))
     for key, data in sorted(groups.items()):
+        if reference not in data:
+            continue
         for name in ipbench.ENGINES[key[1]]:
             points = list(data[name].values())
             failures = sum(r["status"] != "ok" for r in points)
@@ -137,7 +148,8 @@ def main():
             values = rates.get((key, name), [""] * 3)
             out.writerow([*key, name, len(points) - failures, over,
                           *(round(float(v), 4) if v not in ("", "n/a") else v for v in values),
-                          *time.get((key, name), [""] * 3)])
+                          *time.get((key, name), [""] * 3),
+                          *([reference] if args.reference else [])])
 
 
 if __name__ == "__main__":

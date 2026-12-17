@@ -1,4 +1,5 @@
 """Exercise I/P controls and independent syntax checks without native binaries."""
+import csv
 import unittest
 from fractions import Fraction
 from pathlib import Path
@@ -32,6 +33,33 @@ class Diagnostics(unittest.TestCase):
         for bad in (timing[:-1], [dict(timing[0], sha256="b" * 64), *timing[1:]]):
             with self.assertRaises(ValueError):
                 ipreport.speed(groups, bad)
+
+    def test_direct_reference_projects_only_matching_profiles(self):
+        rows = self.ladder()
+        for row in rows:
+            if row["engine"] == "openh264":
+                row["kbps"] = "2"
+        groups = ipreport.quality(rows)
+        with self.assertRaisesRegex(ValueError, "no complete comparison"):
+            ipreport.curves(None, groups, "rusty-balanced")
+
+        def compare(cmd, text):
+            self.assertTrue(text)
+            with cmd[-1].open() as table:
+                projected = list(csv.DictReader(table))
+            self.assertEqual(len(projected), 4 * 2 * (len(ipbench.ENGINES["base"]) - 1))
+            for row in projected:
+                self.assertEqual(row["kbps"], "2" if row["side"] == "reference" else "1")
+            labels = sorted({row["clip"] for row in projected})
+            return "clip,psnr_percent,ssim_percent,vmaf_percent\n" + "".join(
+                f"{label},-50,-50,-50\n" for label in labels)
+
+        with patch("ipreport.subprocess.check_output", side_effect=compare):
+            rates = ipreport.curves(None, groups, "openh264")
+        key = ("motion", "base", "qp")
+        self.assertNotIn((key, "openh264"), rates)
+        self.assertEqual(rates[key, "wmedia"], ["-50"] * 3)
+        self.assertEqual(rates[key, "x264"], ["-50"] * 3)
 
     def test_point_and_native_rate(self):
         def cmd(profile, mode, point, engine):
