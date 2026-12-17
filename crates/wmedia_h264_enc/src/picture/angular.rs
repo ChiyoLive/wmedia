@@ -45,11 +45,17 @@ impl Component {
         predicted: u8,
         penalty: u32,
     ) -> Option<(u8, [i32; 16])> {
-        if !self.angular || self.intra_satd || x == 0 || y == 0 {
+        if !self.angular || x == 0 || y == 0 {
             return None;
         }
         let e = self.edges::<4>(x, y);
-        let (mode, block) = self.dsp.intra4_sad(
+        let search = if self.intra_satd {
+            DspFns::intra4_satd
+        } else {
+            DspFns::intra4_sad
+        };
+        let (mode, block) = search(
+            self.dsp,
             &src.map(|v| v as u8),
             e.top[..8].try_into().unwrap(),
             e.left[..4].try_into().unwrap(),
@@ -236,8 +242,14 @@ mod tests {
 
     #[test]
     fn dispatched_prediction_matches_scalar_modes_bits_and_pixels() {
+        check_prediction(false);
+        check_prediction(true);
+    }
+
+    fn check_prediction(satd: bool) {
         let mut p = ramp();
         p.y.angular = true;
+        p.y.intra_satd = satd;
         let mut seed = 67891u32;
         let mut sample = || {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);

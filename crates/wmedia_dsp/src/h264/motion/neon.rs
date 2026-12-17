@@ -12,7 +12,8 @@ pub(super) static TABLE: DspFns = DspFns {
     predict_mb,
     cost_mb,
     spatial_cost: Some(spatial_cost),
-    intra4_sad: Some(intra4_sad),
+    intra4_sad: Some(intra4::<false>),
+    intra4_satd: Some(intra4::<true>),
     rms_mb,
     satd8,
     intra8_satd,
@@ -538,7 +539,58 @@ fn spatial_cost(a: &super::Luma16) -> u32 {
     unsafe { satd_mb(a, None) }.into_iter().sum()
 }
 
-fn intra4_sad(
+#[inline]
+#[target_feature(enable = "neon")]
+fn butterflies<const DEPTH: usize>(mut a: int16x8_t, mut b: int16x8_t) -> (int16x8_t, int16x8_t) {
+    for _ in 0..DEPTH {
+        let (even, odd) = (vuzp1q_s16(a, b), vuzp2q_s16(a, b));
+        (a, b) = (vaddq_s16(even, odd), vsubq_s16(even, odd));
+    }
+    (a, b)
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn satd4(src: uint8x16_t, pred: uint8x16_t) -> u32 {
+    let lo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(src), vget_low_u8(pred)));
+    let hi = vreinterpretq_s16_u16(vsubl_high_u8(src, pred));
+    // The first two butterflies operate within rows, the next two
+    // between rows. Magnitudes are independent of coefficient order.
+    let (a, b) = butterflies::<4>(lo, hi);
+    // Each coefficient is bounded by 16 * 255.
+    vaddlvq_u16(vreinterpretq_u16_s16(vaddq_s16(vabsq_s16(a), vabsq_s16(b)))) / 2
+}
+
+#[test]
+fn packed_satd4_matches_scalar_cost() {
+    if !std::arch::is_aarch64_feature_detected!("neon") {
+        return;
+    }
+    let check = |a: [u8; 16], b: [u8; 16]| {
+        let diff = std::array::from_fn(|i| i32::from(a[i]) - i32::from(b[i]));
+        // SAFETY: feature checked above. The two arrays have 16 bytes each.
+        let cost = unsafe { satd4(vld1q_u8(a.as_ptr()), vld1q_u8(b.as_ptr())) };
+        assert_eq!(cost, super::super::satd(diff));
+    };
+    check([255; 16], [0; 16]);
+    for i in 0..16 {
+        let mut impulse = [0; 16];
+        impulse[i] = 255;
+        check(impulse, [255; 16]);
+    }
+    let mut state = 90531u32;
+    let mut samples = || {
+        std::array::from_fn(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        })
+    };
+    for _ in 0..2048 {
+        check(samples(), samples());
+    }
+}
+
+fn intra4<const SATD: bool>(
     src: &[u8; 16],
     top: [u8; 8],
     left: [u8; 4],
@@ -557,11 +609,15 @@ fn intra4_sad(
         let px = vld1q_u8(src.as_ptr());
         let edge = vld1q_u8(edge.as_ptr());
         let cost = |mode, block| {
-            let sad = u32::from(vaddlvq_u8(vabdq_u8(px, block)));
-            if mode == predicted {
-                sad
+            let distortion = if SATD {
+                satd4(px, block)
             } else {
-                sad.saturating_add(penalty)
+                u32::from(vaddlvq_u8(vabdq_u8(px, block)))
+            };
+            if mode == predicted {
+                distortion
+            } else {
+                distortion.saturating_add(penalty)
             }
         };
         let sum = [a, b, c, d, i, j, k, l]
@@ -684,11 +740,7 @@ fn intra8_costs(src: &super::Pixels8, top: [u8; 8], left: [u8; 8], dc: u8) -> [u
 
     // Transform the two edges together. Each unzip groups the next
     // butterfly's even and odd inputs. The final unzip separates edges.
-    let (mut a, mut b) = (widen(&top), widen(&left));
-    for _ in 0..3 {
-        let (even, odd) = (vuzp1q_s16(a, b), vuzp2q_s16(a, b));
-        (a, b) = (vaddq_s16(even, odd), vsubq_s16(even, odd));
-    }
+    let (a, b) = butterflies::<3>(widen(&top), widen(&left));
     // A repeated edge changes only the zero frequency of its repeat
     // direction. Replace that axis in the unrounded source cost.
     let replace = |axis: int16x8_t, edge| {
@@ -696,11 +748,11 @@ fn intra8_costs(src: &super::Pixels8, top: [u8; 8], left: [u8; 8], dc: u8) -> [u
         let sum = |v| vaddlvq_u16(vreinterpretq_u16_s16(vabsq_s16(v)));
         (total - sum(axis) + sum(delta) + 2) / 4
     };
-    let mean = u32::from(vgetq_lane_s16::<0>(coeff[0]) as u16);
+    let sum = u32::from(vgetq_lane_s16::<0>(coeff[0]) as u16);
     [
         replace(transpose8(coeff)[0], vuzp1q_s16(a, b)),
         replace(coeff[0], vuzp2q_s16(a, b)),
-        (total - mean + mean.abs_diff(64 * u32::from(dc)) + 2) / 4,
+        (total - sum + sum.abs_diff(64 * u32::from(dc)) + 2) / 4,
     ]
 }
 

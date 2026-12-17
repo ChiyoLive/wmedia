@@ -117,6 +117,28 @@ mod native {
             let tile: [[u8; 8]; 8] = std::array::from_fn(|i| src[i][..8].try_into().unwrap());
             let top = tile[0];
             let left = tile.map(|line| line[0]);
+            let block = std::array::from_fn(|i| tile[i / 4][i % 4]);
+            let edge = left[..4].try_into().unwrap();
+            for (name, search) in ["intra4_sad", "intra4_satd"]
+                .into_iter()
+                .zip([DspFns::intra4_sad, DspFns::intra4_satd])
+            {
+                if search(table, &block, top, edge, 127, 2, 12).is_some() {
+                    group.bench_function(name, |b| {
+                        b.iter(|| {
+                            search(
+                                black_box(table),
+                                black_box(&block),
+                                black_box(top),
+                                black_box(edge),
+                                black_box(127),
+                                black_box(2),
+                                black_box(12),
+                            )
+                        })
+                    });
+                }
+            }
             group.bench_function("intra8_separate", |b| {
                 b.iter(|| {
                     let dsp = black_box(table);
