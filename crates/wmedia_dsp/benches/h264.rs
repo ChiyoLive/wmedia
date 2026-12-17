@@ -129,6 +129,26 @@ mod native {
                     )
                 })
             });
+            group.bench_function("inter_levels_empty", |b| {
+                b.iter(|| {
+                    black_box(table).inter_levels(
+                        black_box(&src),
+                        black_box(&src),
+                        black_box(q),
+                        black_box(&mut levels),
+                    )
+                })
+            });
+            group.bench_function("intra16_levels", |b| {
+                b.iter(|| {
+                    black_box(table).intra16_levels(
+                        black_box(&src),
+                        black_box(&dst),
+                        black_box(q),
+                        black_box(&mut levels),
+                    )
+                })
+            });
             group.finish();
         }
     }

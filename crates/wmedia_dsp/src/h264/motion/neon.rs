@@ -891,6 +891,45 @@ fn chroma_levels(
     (dc, mask as u8)
 }
 
+// Let t = |coefficient| * factor / 2^shift. The integer one-third
+// bias gives floor(t + 1/3) = floor((floor(3t) + 1) / 3). Do the
+// first 15 shift bits in the doubling high multiply. The transform
+// bounds 3*|coefficient| by 3*36*255 = 27540, so no lane saturates.
+#[inline]
+#[target_feature(enable = "neon")]
+fn quant_magnitudes(c: int16x8_t, factor: int16x8_t, shift: int16x8_t) -> int16x8_t {
+    let triple = vmulq_n_s16(vabsq_s16(c), 3);
+    let scaled = vshlq_s16(vqdmulhq_s16(triple, factor), shift);
+    // 10923 = (2^15 + 1)/3. For a numerator below 2^15 the
+    // reciprocal error is less than 1/3 and cannot change the floor.
+    vqdmulhq_n_s16(vaddq_s16(scaled, vdupq_n_s16(1)), 10923)
+}
+
+#[test]
+fn third_bias_matches_full_precision_for_all_transform_magnitudes() {
+    if !std::arch::is_aarch64_feature_detected!("neon") {
+        return;
+    }
+    let factors: [i16; 8] = [0, 1, 2893, 5243, 8066, 13107, 16384, i16::MAX];
+    for shift in 15..=23 {
+        for c in 0..=36 * 255 {
+            let mut actual = [0i16; 8];
+            // SAFETY: NEON is available. Each array has exactly eight lanes.
+            unsafe {
+                let levels = quant_magnitudes(
+                    vdupq_n_s16(if c % 2 == 0 { c } else { -c }),
+                    vld1q_s16(factors.as_ptr()),
+                    vdupq_n_s16(15 - shift),
+                );
+                vst1q_s16(actual.as_mut_ptr(), levels);
+            }
+            let expected =
+                factors.map(|m| ((i32::from(c) * i32::from(m) + (1 << shift) / 3) >> shift) as i16);
+            assert_eq!(actual, expected, "magnitude {c} shift {shift}");
+        }
+    }
+}
+
 #[target_feature(enable = "neon")]
 fn quant_mb<const N: usize, const BLOCKS: usize>(
     a: &[[u8; N]; N],
@@ -901,9 +940,8 @@ fn quant_mb<const N: usize, const BLOCKS: usize>(
 ) -> u16 {
     let [u, v, w] = q.mul;
     let factors = [(u, v), (v, w)]
-        .map(|(a, b)| vreinterpret_s16_s32(vdup_n_s32(i32::from(a) | (i32::from(b) << 16))));
-    let shift = vdupq_n_s32(-(q.shift as i32));
-    let bias = vdupq_n_s32((1 << q.shift) / 3);
+        .map(|(a, b)| vreinterpretq_s16_s32(vdupq_n_s32(i32::from(a) | (i32::from(b) << 16))));
+    let shift = vdupq_n_s16(15 - q.shift as i16);
     let transform = |[a, b, c, d]: [int16x8_t; 4]| {
         let s = vaddq_s16(a, d);
         let t = vaddq_s16(b, c);
@@ -928,7 +966,9 @@ fn quant_mb<const N: usize, const BLOCKS: usize>(
                 load::<8>(&b[y + k][x..]),
             ))
         }));
-        let mut coeff = transpose(transform(transpose(rows)));
+        // Frequency classes are symmetric in x and y. Leave both
+        // transforms transposed until we know a block has levels.
+        let mut coeff = transform(transpose(rows));
         if let Some(dc) = dc.as_deref_mut() {
             // DC follows the spatial grid, even when the next pair of
             // coded luma blocks is in another row of the same quadrant.
@@ -938,23 +978,21 @@ fn quant_mb<const N: usize, const BLOCKS: usize>(
             coeff[0] = vsetq_lane_s16::<4>(0, vsetq_lane_s16::<0>(0, coeff[0]));
         }
         let mut any = vdupq_n_s16(0);
-        let levels = std::array::from_fn::<_, 4, _>(|j| {
-            let c = coeff[j];
-            let f = factors[j % 2];
-            let mag = vabsq_s16(c);
-            let quant = |m| vshlq_s32(vmlal_s16(bias, m, f), shift);
-            let abs = vcombine_s16(
-                vmovn_s32(quant(vget_low_s16(mag))),
-                vmovn_s32(quant(vget_high_s16(mag))),
-            );
+        let magnitudes = std::array::from_fn::<_, 4, _>(|j| {
+            let abs = quant_magnitudes(coeff[j], factors[j % 2], shift);
             any = vorrq_s16(any, abs);
-            vbslq_s16(vcltzq_s16(c), vnegq_s16(abs), abs)
+            abs
         });
         let flags = vreinterpretq_u64_s16(any);
-        for (k, nonzero) in [vgetq_lane_u64::<0>(flags), vgetq_lane_u64::<1>(flags)]
-            .into_iter()
-            .enumerate()
-        {
+        let halves = [vgetq_lane_u64::<0>(flags), vgetq_lane_u64::<1>(flags)];
+        if halves == [0, 0] {
+            continue;
+        }
+        let levels = transpose(std::array::from_fn(|j| {
+            let abs = magnitudes[j];
+            vbslq_s16(vcltzq_s16(coeff[j]), vnegq_s16(abs), abs)
+        }));
+        for (k, nonzero) in halves.into_iter().enumerate() {
             if nonzero == 0 {
                 continue;
             }
