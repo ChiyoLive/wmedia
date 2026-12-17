@@ -41,7 +41,7 @@ uv run --no-sync python "$B/tools/corpus.py" sync "$M" --split dev
 uv run --no-sync python "$B/tools/corpus.py" verify "$M" --split dev
 ```
 
-给 `tracks.py`、`confirm.py` 和 `scorecard.py` 传入 `--manifest "$M" --split dev`。如使用自定义缓存，制备和两种跑分命令都需传入相同的 `--root`。
+给 `tracks.py`、`confirm.py` 和 `scorecard.py` 传入 `--manifest "$M" --split dev`。如使用自定义缓存，制备和两种跑分命令都需传入相同的 `--root`。把双方的质量输出存为 `MODE-dev.csv`，标准错误存为 `MODE-dev.log`。在独立目录下用 `join_quality.py "$R" --manifest "$M" --mode "$MODE"` 汇总这 4 条素材。运动集只包含开发素材，使用单独测得的对照结果。
 
 ## 选片与隔离
 

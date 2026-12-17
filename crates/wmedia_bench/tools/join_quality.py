@@ -47,7 +47,8 @@ def collect(folder, manifest, modes, controls=None):
             base = folder / f"{mode}-{split}"
             rows = list(report.rows(base.with_suffix(".csv")))
             missed = list(failures(base.with_suffix(".log").read_text()))
-            if any(r["mode"] != mode or manifest[r["clip"]]["split"] != split or
+            if any(r["mode"] != mode or r["clip"] not in manifest or
+                   manifest[r["clip"]]["split"] != split or
                    (controls and r["side"] != "wmedia") for r in rows + missed):
                 raise ValueError(f"wrong quality record in {base}")
             data.extend(rows)
@@ -90,19 +91,26 @@ def pin_history(table, results):
     return fresh
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="contains MODE-SPLIT.csv and .log from tracks.py quality")
     parser.add_argument("--mode", action="append", choices=tracks.MODES)
+    parser.add_argument("--manifest", type=Path, default=tracks.DEFAULT,
+                        help="locked input manifest used for these quality runs")
     parser.add_argument("--validation", action="store_true", help="validation only, default regression plus dev")
     parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
     control = parser.add_mutually_exclusive_group()
     control.add_argument("--pin-history", action="store_true", help="mac-v1 development and regression baseline")
     control.add_argument("--controls", type=Path, help="quality.csv for --side candidate runs")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.validation and args.pin_history:
         parser.error("validation requires new controls")
-    manifest = scorecard.inputs(("validation",) if args.validation else ("regression", "dev"))
+    if args.pin_history and args.manifest.resolve() != tracks.DEFAULT.resolve():
+        parser.error("historical controls apply only to the original manifest")
+    splits = ("validation",) if args.validation else ("regression", "dev")
+    manifest = scorecard.inputs(splits, args.manifest)
+    if not manifest:
+        parser.error("no clips in the selected splits")
     folder = args.directory
     table, failed = collect(folder, manifest, args.mode or ("zero", "live"), args.controls)
 

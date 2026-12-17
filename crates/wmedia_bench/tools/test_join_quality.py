@@ -1,7 +1,10 @@
 """Assemble nominal checks, failures and shared controls using synthetic inputs."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import join_quality as join
 import tracks
@@ -66,6 +69,32 @@ class JoinTests(unittest.TestCase):
         self.data[self.missing]["wall_fps"] = 125
         with self.assertRaisesRegex(ValueError, "decoded"):
             self.collect()
+
+    def test_motion_manifest_sets_its_own_denominator(self):
+        manifest = tracks.DEFAULT.with_name("motion-dev.csv")
+        clips = join.scorecard.inputs(("dev",), manifest)
+        args = [str(self.folder), "--manifest", str(manifest), "--mode", "live"]
+        with redirect_stdout(StringIO()), patch.object(join.subprocess, "run") as bd:
+            join.write(self.csv, tracks.HEADER, self.data)
+            with self.assertRaisesRegex(ValueError, "wrong quality"):
+                join.main(args)
+            data = {}
+            for clip, meta in clips.items():
+                for p in tracks.ladder("live", int(meta["height"])):
+                    for side in ("reference", "wmedia"):
+                        k = ("live", clip, str(p), side)
+                        data[k] = dict(zip(join.KEY, k), pair="0", sha256="a" * 64)
+            join.write(self.csv, tracks.HEADER, data)
+            join.main(args)
+            bd.assert_called_once()
+            rows = list(join.report.rows(self.folder / "quality.csv"))
+            self.assertEqual({tuple(r[k] for k in join.KEY) for r in rows}, set(data))
+        for option, message in (("--pin-history", "original manifest"),
+                                ("--validation", "no clips")):
+            with self.subTest(option=option), redirect_stderr(StringIO()) as err:
+                with self.assertRaises(SystemExit):
+                    join.main([*args, option])
+                self.assertIn(message, err.getvalue())
 
     def test_history_pins_x264_and_rejects_wmedia_changes(self):
         rec = ("recording", "demo", "27", "reference")

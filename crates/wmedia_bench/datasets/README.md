@@ -41,7 +41,7 @@ uv run --no-sync python "$B/tools/corpus.py" sync "$M" --split dev
 uv run --no-sync python "$B/tools/corpus.py" verify "$M" --split dev
 ```
 
-Pass `--manifest "$M" --split dev` to `tracks.py`, `confirm.py` and `scorecard.py`. With a custom cache, pass the same `--root` to preparation and both runners.
+Pass `--manifest "$M" --split dev` to `tracks.py`, `confirm.py` and `scorecard.py`. With a custom cache, pass the same `--root` to preparation and both runners. Save both sides of a quality run as `MODE-dev.csv` with stderr in `MODE-dev.log`. Assemble the four-clip comparison with `join_quality.py "$R" --manifest "$M" --mode "$MODE"` in its own output directory. The motion manifest contains only development clips and uses its own controls.
 
 ## Selection and isolation
 
