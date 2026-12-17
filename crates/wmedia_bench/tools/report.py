@@ -11,6 +11,11 @@ import sys
 
 from cpu_load import GROUP_LIMIT, PREFLIGHT_LIMIT, RUN_LIMIT
 
+HEADER = ("mode,clip,point,fps,ref_fps,relative_percent,psnr_percent,ssim_percent,"
+          "vmaf_percent,cpu_s_per_s,ref_cpu_s_per_s,rss_mib,ref_rss_mib,p95_ms,p99_ms,"
+          "speed_point_ok,curve_ok").split(",")
+GUARDED_HEADER = HEADER + ["min_pair_percent", "max_pair_percent", "pairs_ok", "repeat_recommended"]
+
 
 def rows(path):
     with path.open(newline="") as file:
@@ -130,12 +135,7 @@ def main():
     if not output:
         parser.error("no timing data")
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    header = ("mode,clip,point,fps,ref_fps,relative_percent,psnr_percent,ssim_percent,"
-              "vmaf_percent,cpu_s_per_s,ref_cpu_s_per_s,rss_mib,ref_rss_mib,p95_ms,p99_ms,"
-              "speed_point_ok,curve_ok")
-    if args.load_log:
-        header += ",min_pair_percent,max_pair_percent,pairs_ok,repeat_recommended"
-    writer.writerow(header.split(","))
+    writer.writerow(GUARDED_HEADER if args.load_log else HEADER)
     for row in output:
         writer.writerow(round(x, 3) if isinstance(x, float) else x for x in row)
 

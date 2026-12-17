@@ -10,6 +10,10 @@ GROUP_LIMIT = 1.0
 RUN_LIMIT = 1.5
 
 
+class BusyHost(RuntimeError):
+    """A complete timing group may be retried without looking at its speeds."""
+
+
 class MacCpu:
     def __init__(self):
         if sys.platform != "darwin":
@@ -75,7 +79,7 @@ class LoadGuard:
                 if before <= PREFLIGHT_LIMIT:
                     break
             else:
-                raise RuntimeError(f"host busy for 120 s before {key}")
+                raise BusyHost(f"host busy for 120 s before {key}")
             start = prev = self.cpu.read()
             rows = []
             peak = 0
@@ -93,4 +97,4 @@ class LoadGuard:
             if accepted:
                 return rows
             print(f"Discarding busy timing group {key} attempt {attempt}", file=sys.stderr)
-        raise RuntimeError(f"five busy timing groups for {key}")
+        raise BusyHost(f"five busy timing groups for {key}")

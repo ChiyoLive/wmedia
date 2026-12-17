@@ -39,12 +39,33 @@ Build the external reference separately using the [protocol](../tracks_protocol.
 
 ```sh
 B=crates/wmedia_bench
+R=$(mktemp -d)
 cargo build --locked --release -p wmedia_bench --features rayon --bin wmedia_bench --example track_bd
 c++ -std=c++17 -O3 -I"$O/codec/api" "$B/tools/openh264.cpp" "$O/libopenh264.a" -o target/ohbench
 for split in regression dev; do
   for mode in zero live; do
+    out="$R/$mode-$split"
     python3 "$B/tools/tracks.py" "$mode" quality --split "$split" --preset mac-v1 \
-      --openh264 target/ohbench --keep-going > "$mode-$split.csv" 2> "$mode-$split.log"
+      --openh264 target/ohbench --keep-going > "$out.csv" 2> "$out.log" || \
+      grep -E '^[0-9]+ measurements failed$' "$out.log" || exit 1
   done
 done
+python3 "$B/tools/join_quality.py" "$R" --pin-history
+```
+
+With `--keep-going`, a nonzero exit can mean a completed sweep with failures. Verify the final error count and retain stderr. The [join](../../tools/join_quality.py) checks each side against all nominal points. Inspect any `other` in `failures.csv` before proceeding. Put range extensions in `extension.csv` with the quality header and both sides of every additional rate. A candidate-only sweep can reuse the exact reference rows via `--controls PATH/quality.csv`. Use `--validation` only for the separate predeclared validation comparison.
+
+## Timing and audit procedure
+
+The [confirmation driver](../../tools/confirm.py) reads a verified `quality.csv` containing both sides. It measures only points with both streams available, checks deterministic stream hashes and writes one checkpoint per complete, accepted six-process group. It keeps rejected attempts in load logs and records preflight timeouts separately. The optional retry count applies only to CPU load rejections. The first attempt and any retry use the same limits. The driver refuses to resume against changed binaries, drivers, settings, lock or quality data.
+
+The [scorecard](../../tools/scorecard.py) obtains its denominator from the input manifest. It retains a row for a clip even when none of its points could be timed. Each clip must pass all original and extended points. A required repeat that fails or is missing fails that point. We repeat all six original fixed ladders for both modes, every point flagged by [report.py](../../tools/report.py), all Live CDEF Dance rates, Live Zero AD at 2 Mbps and the lowest relative speed per clip. The last rule also applies to validation. Gate checks use full precision. The output shows the minimum and maximum deviations of actual wmedia bitrate from target and the worst median fraction of pictures above one frame period. Buffered latencies include queue residence in an unpaced run.
+
+Start the timing run in the same scratch directory R as the verified primary quality table. Use the selected external reference and frozen encoder executable. Rerun with the same directory after load timeouts. To audit archived measurements without encoding, set R to the archive directory and run only the last command.
+
+```sh
+B=crates/wmedia_bench
+python3 "$B/tools/confirm.py" "$R" --preset mac-v1 --split regression --split dev \
+  --openh264 target/ohbench --busy-retries 35
+python3 "$B/tools/scorecard.py" "$R" --split regression --split dev
 ```
