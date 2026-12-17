@@ -281,7 +281,15 @@ impl Inputs<'_> {
             current.mode_decision = job.tools.mode_decision;
             current.search_policy = job.search;
             if job.rdo.is_none() {
-                current.search_policy.intra_probe = None;
+                // The immediate path has no lookahead to evaluate a
+                // transition or cadence. Its normal CAVLC mode decision
+                // still chooses between Intra4x4 and Intra16x16.
+                current.search_policy.intra_probe = job.search.intra_probe.filter(|p| {
+                    job.tools.entropy == Entropy::Cavlc
+                        && job.tools.mode_decision
+                        && p.change_percent == 0
+                        && p.cadence_min_change.is_none()
+                });
             }
             if !b && let Some(r) = reference {
                 current.prepare_motion(planes[0], r, job.stationary);

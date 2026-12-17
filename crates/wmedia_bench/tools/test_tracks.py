@@ -126,6 +126,13 @@ class TrackTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not include live"):
                 tracks.preset("mac-refresh", "live")
 
+    def test_spatial_adds_only_the_unconditional_cavlc_probe(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(tracks.preset("mac-spatial", "zero", omit=["INTRA_PROBE"]),
+                             tracks.preset("mac-refresh", "zero"))
+            self.assertEqual(tracks.preset("mac-spatial", "zero")[1]["WMEDIA_BENCH_INTRA_PROBE"],
+                             "12,0")
+
     def test_half_rate_stays_separate_from_acceptance(self):
         with self.assertRaisesRegex(ValueError, "ABR"):
             tracks.ladder("recording", 720, half_rate=True)
