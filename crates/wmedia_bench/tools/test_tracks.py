@@ -86,6 +86,16 @@ class TrackTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unset"):
                 tracks.preset("mac-v1", "live")
 
+    def test_lean_only_removes_the_declared_options(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(tracks.preset("mac-lean", "zero"),
+                             tracks.preset("mac-v1", "zero", omit=["COARSE"]))
+            omitted = ["B_PARTITION", "REPEAT_FEEDBACK", "ZERO_MVD_QP"]
+            self.assertEqual(tracks.preset("mac-lean", "live"),
+                             tracks.preset("mac-v1", "live", omit=omitted))
+            with self.assertRaisesRegex(ValueError, "does not include recording"):
+                tracks.preset("mac-lean", "recording")
+
     def test_keep_going_emits_no_placeholder_and_still_fails(self):
         with TemporaryDirectory() as tmp:
             source = Path(tmp) / "small.yuv"

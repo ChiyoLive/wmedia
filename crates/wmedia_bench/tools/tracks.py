@@ -15,7 +15,8 @@ import corpus
 from cpu_load import LoadGuard
 from corpus_manifest import DEFAULT, SPLITS, load, rate
 
-PRESETS = {"mac-v1": Path(__file__).resolve().parents[1] / "presets/mac-v1.json"}
+PRESETS = {name: Path(__file__).resolve().parents[1] / "presets" / f"{name}.json"
+           for name in ("mac-v1", "mac-lean")}
 HEADER = ("mode,clip,point,side,pair,kbps,filler_kbps,wall_fps,cpu_s_per_s,rss_mib,"
           "encode_fps,p95_ms,p99_ms,late,psnr,ssim,vmaf,sha256").split(",")
 
@@ -24,7 +25,10 @@ def preset(name, mode, *, omit=()):
     """Return the tool string and a fresh environment for the candidate only."""
     if any(k.startswith("WMEDIA_BENCH_") for k in os.environ):
         raise ValueError("unset WMEDIA_BENCH_* before using a frozen preset")
-    config = json.loads(PRESETS[name].read_text())[mode]
+    modes = json.loads(PRESETS[name].read_text())
+    if mode not in modes:
+        raise ValueError(f"preset {name} does not include {mode}")
+    config = modes[mode]
     options = config["options"]
     for key in omit:
         if key not in options:
