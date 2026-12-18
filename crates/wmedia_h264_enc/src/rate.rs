@@ -292,8 +292,15 @@ impl Controller {
         (rmse * rmse) >> refresh.skipped.saturating_sub(1).min(16)
     }
 
+    pub(super) fn crf(&self) -> Option<u8> {
+        match self.mode {
+            RateControl::Crf(qp) => Some(qp),
+            _ => None,
+        }
+    }
+
     pub fn is_crf(&self) -> bool {
-        matches!(self.mode, RateControl::Crf(_))
+        self.crf().is_some()
     }
 
     pub fn fixed_qp(&self) -> bool {

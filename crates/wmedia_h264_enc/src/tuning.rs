@@ -895,8 +895,10 @@ pub enum TemporalModel {
     /// Track weaker texture and longer runs of reuse. Allocate two QP
     /// steps per doubling of effective dependency, including the block
     /// itself. Recording also keeps colocated flat matches and smooths
-    /// the offsets across neighbouring blocks. Adds two to picture offsets
-    /// (three in Recording CRF) before rate control clamps the result.
+    /// the offsets across neighbouring blocks. Recording CRF weighs the
+    /// prediction error against the nominal quantization step. Adds two to
+    /// picture offsets (three in Recording CRF) before rate control clamps
+    /// the result.
     Logarithmic,
 }
 

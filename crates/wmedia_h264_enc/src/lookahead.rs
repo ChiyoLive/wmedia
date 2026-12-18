@@ -922,7 +922,7 @@ impl H264Encoder {
         let Some(queue) = &mut self.lookahead else {
             return if enabled { Err(Error::Range) } else { Ok(()) };
         };
-        queue.tree = enabled.then(tree::Tree::default);
+        queue.tree = enabled.then(|| tree::Tree::new(self.rate.crf()));
         Ok(())
     }
 

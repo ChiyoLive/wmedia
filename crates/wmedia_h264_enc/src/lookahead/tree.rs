@@ -83,6 +83,9 @@ struct Link {
     weight: u8,
 }
 
+const LOG_CEILING: u32 = 240;
+const MOTION_PENALTY: u32 = 4;
+
 fn sad(a: [u8; 16], b: [u8; 16]) -> u32 {
     a.into_iter()
         .zip(b)
@@ -120,7 +123,7 @@ impl Link {
         // deviation in the longer memory model.
         let (noise, ceiling) = match allocation.model {
             TemporalModel::Thresholds => (32, 224),
-            TemporalModel::Logarithmic => (16, 240),
+            TemporalModel::Logarithmic => (16, LOG_CEILING),
         };
         if intra < noise {
             // Flat blocks cannot identify a displacement. In a long
@@ -147,7 +150,7 @@ impl Link {
                 {
                     return;
                 }
-                let cost = sad(src, reference.block(rx, ry)) + 4;
+                let cost = sad(src, reference.block(rx, ry)) + MOTION_PENALTY;
                 if cost < best.0 {
                     *best = (cost, dx, dy);
                 }
@@ -159,7 +162,7 @@ impl Link {
                 probe(&mut best, top.dx, top.dy);
             }
             for step in [4, 2, 1] {
-                if best.0 <= 4 {
+                if best.0 <= MOTION_PENALTY {
                     break;
                 }
                 let (_, a, b) = best;
@@ -168,11 +171,18 @@ impl Link {
                 }
             }
         }
-        let weight = (intra.saturating_sub(best.0) * ceiling / intra) as u8;
+        let weight = intra.saturating_sub(best.0) * ceiling / intra;
+        // Charge motion in the coding estimate, but compare only pixel
+        // differences with the expected quantization error.
+        let residual = if best.1 == 0 && best.2 == 0 {
+            best.0
+        } else {
+            best.0 - MOTION_PENALTY
+        };
         Self {
             dx: best.1,
             dy: best.2,
-            weight,
+            weight: allocation.link_weight(weight, residual),
         }
     }
 
@@ -287,6 +297,7 @@ pub(super) struct Allocation {
     model: TemporalModel,
     thresholds: [u16; 3],
     long_window: bool,
+    noise: u32,
 }
 
 impl Default for Allocation {
@@ -302,7 +313,21 @@ impl Allocation {
             thresholds: policy.dependency_thresholds,
             long_window: policy.temporal_model == TemporalModel::Logarithmic
                 && mode == super::EncodingMode::Recording,
+            noise: 0,
         }
+    }
+
+    // A given prediction error is easier to correct at fine quantization.
+    // Blend the saved intra cost and a bounded estimate of how much
+    // reference error the residual leaves uncorrected. Never add a link
+    // when motion was no cheaper than intra prediction.
+    fn link_weight(self, weight: u32, residual: u32) -> u8 {
+        if self.noise == 0 || weight == 0 {
+            return weight as u8;
+        }
+        let total = self.noise + residual * residual;
+        let fraction = (LOG_CEILING * self.noise + total / 2) / total;
+        (weight + fraction).div_ceil(2) as u8
     }
 
     pub(super) fn origin(self, crf: bool) -> i8 {
@@ -324,6 +349,7 @@ pub(super) struct AnalysisOptions {
 
 #[derive(Default)]
 pub(super) struct Admission {
+    noise: u32,
     previous: Image,
     history: [Image; 3],
     available: usize,
@@ -345,8 +371,11 @@ impl Admission {
         let AnalysisOptions {
             boundary,
             max_b,
-            allocation,
+            mut allocation,
         } = options;
+        if allocation.long_window {
+            allocation.noise = self.noise;
+        }
         self.current.load(frame);
         let mut field = std::mem::take(&mut self.spare);
         field.offsets.clear();
@@ -426,6 +455,18 @@ impl TemporalModel {
 }
 
 impl Tree {
+    pub(super) fn new(crf: Option<u8>) -> Self {
+        let mut tree = Self::default();
+        if let Some(qp) = crf {
+            // CRF stays fixed for the stream. For a sixteen-sample SAD,
+            // use a mean error of Qstep / 4 as the half-weight point.
+            // The inverse DC scale is 16 * Qstep, at most 3584 for 8-bit.
+            let scale = crate::quant::Quant::new(qp).scale(0) as u32;
+            tree.input.noise = (scale * scale + 8) / 16;
+        }
+        tree
+    }
+
     pub(super) fn plan(
         &mut self,
         queue: &mut VecDeque<Entry>,
@@ -1176,6 +1217,86 @@ fn a_settled_layout_change_cannot_cache_a_p_map_for_the_new_idr() {
     queue.pop_front();
     tree.plan(&mut queue, 0, 5, true, policy, true);
     assert_eq!(queue[0].analysis.offsets(), Some(&[-2; 4][..]));
+}
+
+#[test]
+fn reference_credit_depends_on_residual_size_in_recording_crf() {
+    use super::EncodingMode::{Live, Recording};
+    let mut policy = crate::Tuning::default();
+    let prior = Allocation::new(&policy, Recording);
+    policy.temporal_model = TemporalModel::Logarithmic;
+    let live = Allocation::new(&policy, Live);
+    let long = Allocation::new(&policy, Recording);
+    let size = wmedia_core::Video {
+        width: 16.try_into().unwrap(),
+        height: 16.try_into().unwrap(),
+    };
+    let mut pool = wmedia_core::FramePool::new(size, 2).unwrap();
+    let mut sample = |delta| {
+        let mut frame = pool.try_acquire().unwrap();
+        let (data, stride) = frame.plane_mut(0).unwrap();
+        for row in data.chunks_mut(stride) {
+            row[..8].fill(64 + delta);
+            row[8..16].fill(192 + delta);
+        }
+        frame.freeze()
+    };
+    let (past, current) = (sample(0u8), sample(4));
+    let weight = |allocation, crf| {
+        let mut input = Tree::new(crf).input;
+        let start = || AnalysisOptions {
+            boundary: true,
+            allocation,
+            ..Default::default()
+        };
+        assert!(input.analyze(&past, start()).links.is_empty());
+        let field = input.analyze(
+            &current,
+            AnalysisOptions {
+                boundary: false,
+                ..start()
+            },
+        );
+        assert!(input.analyze(&current, start()).links.is_empty());
+        field.links[0].weight
+    };
+    // Intra SAD 1024, residual SAD 64. At CRF 28 this is exactly
+    // the half-weight point, so average 225 and 120.
+    assert_eq!(weight(prior, Some(28)), 210);
+    assert_eq!(weight(live, Some(28)), 225);
+    assert_eq!(weight(long, None), 225);
+    assert_eq!(weight(long, Some(28)), 173);
+    let weights: Vec<_> = (0..=51).map(|qp| weight(long, Some(qp))).collect();
+    assert!(weights.windows(2).all(|w| w[0] <= w[1]));
+    assert!(weights[0] < weights[28] && weights[28] < weights[51]);
+}
+
+#[test]
+fn quantization_preserves_unsupported_and_perfect_motion_links() {
+    let policy = crate::Tuning {
+        temporal_model: TemporalModel::Logarithmic,
+        ..Default::default()
+    };
+    let mut allocation = Allocation::new(&policy, super::EncodingMode::Recording);
+    allocation.noise = Tree::new(Some(0)).input.noise;
+    assert_eq!(allocation.link_weight(0, 1), 0);
+    assert_eq!(allocation.link_weight(1, 16 * 255), 1);
+    let reference = Image {
+        data: [32, 32, 160, 160, 64, 64, 64, 64].repeat(4),
+        stride: 8,
+        rows: 4,
+    };
+    let link = Link::estimate(
+        reference.block(0, 0),
+        &reference,
+        4,
+        0,
+        Link::default(),
+        Link::default(),
+        allocation,
+    );
+    // The motion penalty belongs only to the rate estimate.
+    assert_eq!((link.dx, link.dy, link.weight), (-4, 0, 240));
 }
 
 #[test]
