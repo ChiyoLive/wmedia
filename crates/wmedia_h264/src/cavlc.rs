@@ -35,6 +35,33 @@ pub fn residual(w: &mut BitWriter, scan: &[i32], nc: u8) -> Result<u8, Error> {
         },
         _ => return Err(Error::Range),
     };
+    // A zero block or a single ±1 at scan position zero needs no
+    // position list, level code or run_before. Keep the lengths constant
+    // so the compiler can compare each tail in a few loads.
+    let first = scan[0];
+    if first.unsigned_abs() <= 1
+        && match scan.len() {
+            4 => scan[1..] == [0; 3],
+            15 => scan[1..] == [0; 14],
+            _ => scan[1..] == [0; 15],
+        }
+    {
+        if first == 0 {
+            vlc(w, tables::TOKEN[context][0])?;
+            return Ok(0);
+        }
+        // TotalCoeff = TrailingOnes = 1. Append the sign and the
+        // total_zeros = 0 code to coeff_token in the same write.
+        let (token, width) = tables::TOKEN[context][5];
+        let (zeros, n) = if context == 4 {
+            tables::CHROMA_ZEROS[0][0]
+        } else {
+            tables::ZEROS[0][0]
+        };
+        let signed = (u32::from(token) << 1) | u32::from(first < 0);
+        w.bits((signed << n) | u32::from(zeros), width + 1 + n)?;
+        return Ok(1);
+    }
     let mut positions = [0u8; 16];
     let mut total = 0;
     for (i, &v) in scan.iter().enumerate() {
@@ -139,6 +166,39 @@ mod tests {
                 level(&mut actual, code, suffix).unwrap();
             }
             assert_eq!(actual.finish_rbsp(), expected.finish_rbsp());
+        }
+    }
+
+    #[test]
+    fn first_position_shortcut_matches_individual_syntax_elements() {
+        for len in [4, 15, 16] {
+            for (nc, group) in [(0, 0), (2, 1), (4, 2), (8, 3), (255, 3)] {
+                let context = if len == 4 { 4 } else { group };
+                let mut actual = BitWriter::default();
+                let mut expected = BitWriter::default();
+                for first in [0, 1, -1, 1, 0, -1] {
+                    let mut block = [0; 16];
+                    block[0] = first;
+                    let total = u8::from(first != 0);
+                    assert_eq!(residual(&mut actual, &block[..len], nc), Ok(total));
+                    vlc(
+                        &mut expected,
+                        tables::TOKEN[context][5 * usize::from(total)],
+                    )
+                    .unwrap();
+                    if first != 0 {
+                        expected.flag(first < 0);
+                        let code = if len == 4 {
+                            tables::CHROMA_ZEROS[0][0]
+                        } else {
+                            tables::ZEROS[0][0]
+                        };
+                        vlc(&mut expected, code).unwrap();
+                    }
+                    assert_eq!(actual.bit_len(), expected.bit_len());
+                }
+                assert_eq!(actual.finish_rbsp(), expected.finish_rbsp());
+            }
         }
     }
 
