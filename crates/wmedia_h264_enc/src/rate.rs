@@ -362,6 +362,47 @@ impl Controller {
         self.qp.min(policy.soft_qp.saturating_add(extra))
     }
 
+    // Estimate IDR cost at QP 30 from luma gradients. Offset the sample
+    // within each 8x8 cell in both axes so a periodic edge cannot always
+    // fall between samples. Only use complete gradients in the visible area.
+    pub fn live_idr_qp(&self, frame: &FrameRef<'_, Yuv420p>, qp: u8, reused: bool) -> u8 {
+        if !self.is_abr() {
+            return qp;
+        }
+        let Some(y) = frame.plane(0) else { return qp };
+        let size = frame.size();
+        let w = size.width.get() as usize;
+        let h = size.height.get() as usize;
+        let mut detail = 0u64;
+        let mut samples = 0u64;
+        for row in 0..h.div_ceil(8) {
+            for col in 0..w.div_ceil(8) {
+                let x = 8 * col + (row + 4) % 8;
+                let y0 = 8 * row + (col + 4) % 8;
+                if x >= w - 1 || y0 >= h - 1 {
+                    continue;
+                }
+                let k = y0 * y.stride + x;
+                let value = y.data[k];
+                detail += u64::from(value.abs_diff(y.data[k + 1]))
+                    + u64::from(value.abs_diff(y.data[k + y.stride]));
+                samples += 1;
+            }
+        }
+        if detail == 0 {
+            return qp;
+        }
+        // Model one bit per pixel at a mean two-axis gradient sum of
+        // 20. Target a third of current credit, or half for a regularly
+        // scheduled refresh with sustained reuse. Each doubling costs
+        // six QP steps. The actual packet still has to fit in full.
+        let estimate = detail as f64 / (samples as f64 * 20.) * w as f64 * h as f64;
+        let (scale, floor) = if reused { (2., -6) } else { (3., -3) };
+        let ratio = scale * estimate / self.credit.max(1) as f64;
+        let delta = (30. + 6. * ratio.log2() - f64::from(qp)).round() as i8;
+        qp.saturating_add_signed(delta.clamp(floor, 3)).min(51)
+    }
+
     pub fn start(&self, frame: &FrameRef<'_, Yuv420p>, idr: bool) -> u8 {
         match self.mode {
             RateControl::Cqp(q) => q,
@@ -558,6 +599,65 @@ impl Controller {
         self.qp = (i32::from(qp) + step).clamp(0, 51) as u8;
         true
     }
+}
+
+#[test]
+fn idr_budget_uses_visible_samples_and_committed_credit() {
+    use wmedia_core::{Plane, Video};
+    let mut rate = Controller::new(
+        RateControl::Abr {
+            bitrate: 60_000,
+            vbv_buffer: 60_000,
+        },
+        TimeBase::new(1, 60).unwrap(),
+    )
+    .unwrap();
+    let adjust = |r: &Controller, w: u32, h: u32, qp, pixels: fn(usize, usize) -> u8| {
+        let stride = w as usize + 11;
+        let mut y = vec![255; stride * (h as usize - 1) + w as usize];
+        for (j, row) in y.chunks_mut(stride).enumerate() {
+            for (i, v) in row[..w as usize].iter_mut().enumerate() {
+                *v = pixels(i, j);
+            }
+        }
+        let uv = Plane {
+            data: &[128; 32 * 32],
+            stride: 32,
+        };
+        let planes = [Plane { data: &y, stride }, uv, uv];
+        let frame = FrameRef::new(
+            Video {
+                width: w.try_into().unwrap(),
+                height: h.try_into().unwrap(),
+            },
+            &planes,
+        )
+        .unwrap();
+        r.live_idr_qp(&frame, qp, false)
+    };
+    let edge = |x: usize, y: usize| {
+        if ((x / 8) ^ (y / 8)) & 1 == 0 {
+            16
+        } else {
+            235
+        }
+    };
+    assert_eq!(adjust(&rate, 2, 2, 24, edge), 24);
+    assert_eq!(adjust(&rate, 46, 54, 24, |_, _| 0), 24);
+    assert_eq!(adjust(&rate, 46, 54, 1, |x, _| x as u8), 0);
+    // A fixed sample at the centre of every cell would miss every edge.
+    assert_eq!(adjust(&rate, 64, 64, 16, edge), 19);
+    assert_eq!(adjust(&rate, 64, 64, 30, |x, _| x as u8), 27);
+    assert_eq!(adjust(&rate, 64, 64, 30, |x, _| (x * 6) as u8), 27);
+    assert_eq!(rate.credit, 60_000);
+    assert!(!rate.accept(&mut vec![0; 7_501], 30, false, true));
+    assert_eq!(adjust(&rate, 64, 64, 30, |x, _| x as u8), 27);
+    assert!(rate.accept(&mut vec![0; 7_500], 30, false, true));
+    assert_eq!(rate.credit, 1_000);
+    assert_eq!(adjust(&rate, 64, 64, 30, |x, _| (x * 6) as u8), 33);
+    assert_eq!(adjust(&rate, 64, 64, 50, edge), 51);
+    rate.reset();
+    assert_eq!(adjust(&rate, 64, 64, 30, |x, _| x as u8), 27);
 }
 
 #[test]

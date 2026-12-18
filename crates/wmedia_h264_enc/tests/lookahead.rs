@@ -1291,6 +1291,100 @@ fn scroll_search_checks_profile_and_policy_before_changing_state() {
 }
 
 #[test]
+fn live_idr_budget_is_opt_in_and_scoped_to_abr_with_live_rdo() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let create = |rate| {
+        H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            60,
+            rate,
+            CodingTools {
+                entropy: Entropy::Cabac,
+                mode_decision: true,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap()
+    };
+    let mut enc = create(RateControl::Abr {
+        bitrate: 60_000,
+        vbv_buffer: 60_000,
+    });
+    let mut tune = enc.tuning();
+    assert!(!tune.live_idr_budget);
+    tune.live_idr_budget = true;
+    assert!(enc.set_tuning(tune).is_err());
+    enc.set_encoding_mode(EncodingMode::Live).unwrap();
+    assert!(enc.set_tuning(tune).is_err());
+    assert!(!enc.tuning().live_idr_budget);
+    enc.set_rdo(true).unwrap();
+    let mut fixed = create(RateControl::Crf(27));
+    fixed.set_encoding_mode(EncodingMode::Live).unwrap();
+    fixed.set_rdo(true).unwrap();
+    assert!(fixed.set_tuning(tune).is_err());
+    let mut pool = FramePool::new(size(), 2).unwrap();
+    let mut ramp = pool.try_acquire().unwrap();
+    let (data, stride) = ramp.plane_mut(0).unwrap();
+    for row in data.chunks_mut(stride) {
+        for (i, v) in row.iter_mut().enumerate() {
+            *v = i as u8;
+        }
+    }
+    let mut frame = ramp.freeze();
+    frame.pts = Some(Timestamp {
+        ticks: 0,
+        time_base: time(),
+    });
+    let run = |e: &mut H264Encoder| {
+        e.send(frame.clone()).unwrap();
+        assert!(e.set_tuning(tune).is_err());
+        e.finish().unwrap();
+        let bytes = check(e, 0, true);
+        let qp = e.last_qp().unwrap();
+        e.reset().unwrap();
+        (qp, bytes)
+    };
+    let base = run(&mut enc);
+    enc.set_tuning(tune).unwrap();
+    let live = run(&mut enc);
+    assert_eq!(live.0 + 3, base.0);
+    assert_eq!(run(&mut enc), live);
+    // Four similar successors can share a more expensive refresh.
+    // A queued bitrate step or forced IDR ends that run. Use the same
+    // incoming frame five times, with separate presentation timestamps.
+    let repeated = |e: &mut H264Encoder, boundary: u8| {
+        for i in 0..5 {
+            if i == 4 {
+                match boundary {
+                    1 => e.set_bitrate(50_000).unwrap(),
+                    2 => e.request_idr(),
+                    _ => {}
+                }
+            }
+            let mut next = frame.clone();
+            next.pts.as_mut().unwrap().ticks = i;
+            e.send(next).unwrap();
+        }
+        e.finish().unwrap();
+        check(e, 0, true);
+        let qp = e.last_qp().unwrap();
+        e.reset().unwrap();
+        e.set_bitrate(60_000).unwrap();
+        qp
+    };
+    assert_eq!(repeated(&mut enc, 0) + 7, base.0);
+    assert_eq!(repeated(&mut enc, 1), live.0);
+    assert_eq!(repeated(&mut enc, 2), live.0);
+    enc.set_encoding_mode(EncodingMode::Recording).unwrap();
+    enc.set_rdo(true).unwrap();
+    assert!(enc.set_tuning(tune).is_err());
+    assert_eq!(run(&mut enc), base);
+}
+
+#[test]
 fn live_startup_seeds_feedback_once_and_respects_queued_boundaries() {
     use wmedia_h264_enc::{CodingTools, Entropy};
     let rate = RateControl::Abr {

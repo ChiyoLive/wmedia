@@ -914,6 +914,9 @@ pub struct Tuning {
     pub disposable_repeat: Option<DisposableRepeat>,
     /// Optional motion-aware initial QP for Live RDO with ABR.
     pub live_startup: Option<LiveStartup>,
+    /// Budget Live IDRs from spatial detail, expected reuse and available
+    /// VBV credit. Requires Live RDO and ABR.
+    pub live_idr_budget: bool,
     /// Use adjacent previews to protect Live ABR from motion bursts,
     /// detect settled cuts and recover credit during sustained stills.
     /// Applies only to Live with RDO.
@@ -960,6 +963,7 @@ impl Default for Tuning {
             inter4_trellis: false,
             structural_rdo: 0,
             live_startup: None,
+            live_idr_budget: false,
             live_transitions: false,
             live_transition_credit: false,
             live_still_misses: None,
@@ -1044,6 +1048,8 @@ impl H264Encoder {
                             || !self.tools.mode_decision
                             || !self.rate.is_abr()))
             })
+            || (tuning.live_idr_budget
+                && (self.rdo != Some(crate::EncodingMode::Live) || !self.rate.is_abr()))
             || (tuning.live_transition_credit && !tuning.live_transitions)
             || tuning
                 .live_startup

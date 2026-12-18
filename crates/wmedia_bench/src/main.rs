@@ -860,6 +860,12 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         tuning.live_transitions = true;
         tuning.live_transition_credit = v == "credit";
     }
+    if let Some(v) = options.remove("WMEDIA_BENCH_LIVE_IDR_BUDGET") {
+        if track != EncodingMode::Live || !rdo || v != "1" {
+            return Err("expected WMEDIA_BENCH_LIVE_IDR_BUDGET=1 with Live RDO".into());
+        }
+        tuning.live_idr_budget = true;
+    }
     if let Some(v) = options.remove("WMEDIA_BENCH_LIVE_STARTUP") {
         if track != EncodingMode::Live || !rdo {
             return Err("motion-aware startup requires Live RDO".into());

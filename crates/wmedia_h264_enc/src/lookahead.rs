@@ -706,6 +706,20 @@ impl Lookahead {
         // Bound the reservation to the next P in this same control interval.
         let mut repeat = false;
         let mut offset = offset;
+        if idr && live && policy.live_idr_budget {
+            // Apply after the queued bitrate change and startup correction.
+            // Keep the nominal QP for feedback. Off-cycle requests, cuts
+            // and depleted buffers retain the smaller IDR allowance.
+            let reused = reuse >= 4 && encoder.position == 0 && !encoder.rate.needs_still_credit();
+            let frame = head.frame.view();
+            let nominal = encoder
+                .rate
+                .start(&frame, true)
+                .saturating_add(feedback_delta)
+                .min(51);
+            let initial = nominal.saturating_add_signed(offset).min(51);
+            offset = encoder.rate.live_idr_qp(&frame, initial, reused) as i8 - nominal as i8;
+        }
         if live
             && !idr
             && !flash

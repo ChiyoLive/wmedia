@@ -43,6 +43,25 @@ One experimental Live policy applied a further −3 QP to every IDR and raised t
 
 On the main set it gained both Dream windows and Manifold Garden, reaching 23/31. Median SSIM increased 0.268 dB over shared log-bitrate intervals. At the **requested** rates, mean delivered rate fell from 63.59% to 59.09% of target. Mean changes were −0.304 dB PSNR, −0.134 dB SSIM and −0.416 VMAF points. Only 57/125 points improved on SSIM. All three BD-rates regressed on all four motion clips. Median SSIM BD-rate rose from +24.25% to +35.73% and the pass count stayed at 1/4. Keep this fixed floor out of the preset. Track utilization and quality at each requested rate alongside BD-rate when changing feedback.
 
+## Budget Live refresh pictures
+
+Keep the tighter Live search and its existing feedback rule. Estimate the cost of a refresh at QP 30 from the mean sum of horizontal and vertical absolute luma differences. [Jing, Chau and Siu (2008)](https://citeseerx.ist.psu.edu/document?doi=246ef756cb611c09afe0aa24a01bfa15e90f5e7b&repid=rep1&type=pdf) motivated the gradient measurement. The sampling grid, rate approximation and credit limits below are experimental choices for this encoder.
+
+* Sample each 8×8 cell at offsets `((row + 4) % 8, (column + 4) % 8)`. Require both neighbours to be visible. The staggered positions reduce errors on regular edges. Sampling every 60th picture starting at frame zero in each of the 35 clips gave 102 nonzero full-frame gradient means. Median absolute relative error fell from 3.19% at the fixed offset (4, 4) to 0.62%. Worst error fell from 18.41% to 3.52%. A flat sample leaves QP unchanged.
+* Estimate one bit per pixel at a gradient sum of 20. Budget a third of the available bits and adjust by six QP steps per doubling of estimated cost. Limit the change to ±3 relative to the existing IDR trial. At the start of a regular interval with at least four likely reuses and over 65% buffer credit, budget half the credit and permit a decrease of up to six steps. A queued rate change, requested cut or interval end bounds the reuse count.
+* Apply the temporary change after any startup correction. Keep the nominal feedback seed, packet credit test and retries intact. No new frames enter the queue.
+
+Compare `SEARCH=4,16,180` with and without `LIVE_IDR_BUDGET=1` on the same mac-dev2 Live base. The first three columns are median BD-rates against the pinned veryfast controls. The last three are median per-clip gains over tighter search alone, integrated over shared log-bitrate intervals.
+
+| Inputs | PSNR | SSIM dB | VMAF | Passed | Δ PSNR dB | Δ SSIM dB | Δ VMAF |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Main | −7.32% | −3.55% | −12.45% | 21/31 | +0.109 | +0.187 | +0.097 |
+| Motion | +19.88% | +15.16% | +12.34% | 1/4 | +0.141 | +0.094 | +0.922 |
+
+Manifold Garden crossed the quality gate. At the requested rates the main set delivered 66.30% of target on average, up from 63.59%. SSIM rose at 116/125 points, with a mean change of +0.720 dB. On motion the same figures were 97.86% of target, 11/16 and +0.081 dB. All 141 streams stayed within the packet budget. These runs measure quality only.
+
+The improvements are uneven. Relative to tighter search alone, Ananta regressed 4.57 percentage points on PSNR and 1.43 on SSIM. The main-set median VMAF BD-rate worsened despite improvements on 20/31 individual clips. Allowing the larger refresh budget on reusable frames improved mean requested-rate SSIM a further 0.389 dB over the ±3 limit on the main set, with the same pass counts. Both limits produced identical streams on the motion supplement.
+
 ## Reproduction
 
 Use the [mac-dev2 procedure](dev2.md#reproduction) with the locked regression and development clips and the separate motion manifest. Keep the 500 kbps Mini Metro extension. Add `WMEDIA_BENCH_SEARCH=4,16,180` to the candidate environment. For Recording also set `WMEDIA_BENCH_INTER8_RATE=16` and `WMEDIA_BENCH_INTER4_TRELLIS=1`. The search comparison covers 141 Live and 140 Recording candidate streams, 49,080 pictures in total. Each metric triple came from a verified decode or the identical bitstream hash on the same input. The extra Live floor experiment used a scratch build. No validation or final test input entered these runs.
