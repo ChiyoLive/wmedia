@@ -189,10 +189,15 @@ Append a slice count after the directory to exercise High with all coding tools,
 
 ## Quality at common bitrates
 
-A change to rate control can shift the measured bitrate range and therefore the quality interval used for BD-rate. Compare two builds directly as a second check. Give the earlier build the `reference` label and the later build the `wmedia` label in a [track quality CSV](results/tracks_protocol.md). Use the same clips, windows, point ladder and metric versions. Keep the official control CSV separate.
+A change to rate control can shift the measured bitrate range and therefore the quality interval used for BD-rate. Compare two builds directly as a second check. Start with two complete [track quality CSVs](results/tracks_protocol.md) that use the same clips, windows, ladder, metric versions and pinned control rows.
+
+For ZeroLatency and Live, check quality at the same requested bitrate first. Each row reports the percentage of target used by the control and both builds, followed by new minus old PSNR, SSIM in dB and VMAF. A saturated SSIM has no finite dB difference. Use `--curves` to pair the two builds for interpolation at common measured bitrates. This labels the older stream as `reference` in a separate diagnostic file. Recording supports only this second comparison because CRF has no target bitrate.
 
 ```sh
-cargo run --release --locked -p wmedia_bench --example track_bd -- --quality-delta --full-precision quality.csv
+B=crates/wmedia_bench
+python3 "$B/tools/quality_delta.py" live old/quality.csv new/quality.csv > target/delivery.csv
+python3 "$B/tools/quality_delta.py" live old/quality.csv new/quality.csv --curves > target/paired.csv
+cargo run --release --locked -p wmedia_bench --example track_bd -- --quality-delta --full-precision target/paired.csv
 ```
 
 This reports the candidate's mean quality change over the shared log-bitrate interval in PSNR dB, SSIM dB and VMAF points. Positive values favour the candidate. The tool interpolates quality as a function of log bitrate with shape-preserving cubics. It requires four or more strictly monotone points on each curve and reports `n/a` for invalid curves or no interval in common. Always inspect the measured rate ranges too. The [track gates](results/tracks_protocol.md) continue to use the default BD-rate calculation.
