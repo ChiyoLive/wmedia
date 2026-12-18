@@ -43,6 +43,13 @@ uv run --no-sync python "$B/tools/corpus.py" verify "$M" --split dev
 
 Pass `--manifest "$M" --split dev` to `tracks.py`, `confirm.py` and `scorecard.py`. With a custom cache, pass the same `--root` to preparation and both runners. Save both sides of a quality run as `MODE-dev.csv` with stderr in `MODE-dev.log`. Assemble the four-clip comparison with `join_quality.py "$R" --manifest "$M" --mode "$MODE"` in its own output directory. The motion manifest contains only development clips and uses its own controls.
 
+### Animation and screen development check
+
+The [recipe](animation-screen-dev.csv) and [lock](animation-screen-dev.lock.csv) reserve two fresh AOM inputs for a comparison after the candidate settings are fixed. Use the motion procedure above with `M="$B/datasets/animation-screen-dev.csv"` and a separate output directory. Each window takes the first 120 frames at 1920×1080 with the source frame rate and no crop. Report both results separately. Once inspected, treat both clips as development data. The repository distributes metadata only.
+
+- [Glass Half](https://media.xiph.org/video/aomctc/test_set/b1_syn/GlassHalf_1920x1080p_24p_8bit_420_Copyright.txt) by Ton Roosendaal, © Blender Cloud, 24 fps, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- [Scene Composition 1](https://media.xiph.org/video/aomctc/test_set/b2_scc/SceneComposition_1.txt), © Yu-Chen Sun, 15 fps, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+
 ## Selection and isolation
 
 The [frozen comparison](../results/freeze1/validation/README.md) used the eight validation inputs once for ZeroLatency and Live. Use archived measurements for review. Keep the six final test inputs sealed until Recording iteration is complete. For new experiments, restrict media operations to `--split dev` or `--split regression`.

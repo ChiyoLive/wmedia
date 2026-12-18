@@ -43,6 +43,13 @@ uv run --no-sync python "$B/tools/corpus.py" verify "$M" --split dev
 
 给 `tracks.py`、`confirm.py` 和 `scorecard.py` 传入 `--manifest "$M" --split dev`。如使用自定义缓存，制备和两种跑分命令都需传入相同的 `--root`。把双方的质量输出存为 `MODE-dev.csv`，标准错误存为 `MODE-dev.log`。在独立目录下用 `join_quality.py "$R" --manifest "$M" --mode "$MODE"` 汇总这 4 条素材。运动集只包含开发素材，使用单独测得的对照结果。
 
+### 动画与桌面开发复核
+
+独立的[清单](animation-screen-dev.csv)和[锁文件](animation-screen-dev.lock.csv)记录两段新的 AOM 素材。先锁定候选参数，再用这两段做一次对照。沿用上述流程，设置 `M="$B/datasets/animation-screen-dev.csv"` 并使用独立的输出目录。两段均截取开头 120 帧，保留原始 1920×1080 分辨率和帧率，不做裁剪。单列各段结果，看过结果后按开发数据处理。仓库仅分发元数据。
+
+- [Glass Half](https://media.xiph.org/video/aomctc/test_set/b1_syn/GlassHalf_1920x1080p_24p_8bit_420_Copyright.txt)，作者 Ton Roosendaal，© Blender Cloud，24 fps，[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。
+- [Scene Composition 1](https://media.xiph.org/video/aomctc/test_set/b2_scc/SceneComposition_1.txt)，© Yu-Chen Sun，15 fps，[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。
+
 ## 选片与隔离
 
 [冻结评测](../results/freeze1/README.zh.md)已使用 8 条验证素材对比 ZeroLatency 和 Live。复核时请使用存档数据，后续实验的媒体操作限定在 `--split dev` 或 `--split regression`。6 条最终测试素材继续封存，等 Recording 迭代完成后再开启。
