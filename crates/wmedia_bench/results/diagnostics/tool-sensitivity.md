@@ -1,6 +1,6 @@
 # Recording tool sensitivity
 
-[Recording controls](dev2.md) · [P-picture quantization](trellis.md) · [Measurement protocol](../tracks_protocol.md)
+[Recording controls](dev2.md) · [Temporal allocation and motion hints](dependencies.md) · [P-picture quantization](trellis.md) · [Measurement protocol](../tracks_protocol.md)
 
 Which tools deserve a separate experiment in wmedia? On this ten-clip development screen, disabling macroblock-tree allocation raised the rate required to match SSIM on every clip. Simplifying motion estimation hurt all three medians. Disabling weighted prediction had a small median effect. The first two findings justify investigating reference quality and motion search together. The available gains in wmedia still have to be measured independently.
 
