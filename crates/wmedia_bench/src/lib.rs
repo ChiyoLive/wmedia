@@ -48,6 +48,42 @@ pub fn bd_rate(reference: &[Point], candidate: &[Point]) -> Option<f64> {
     result.is_finite().then_some(result)
 }
 
+/// Three BD-rates measured over exactly the same quality interval.
+#[derive(Debug, Clone, Copy)]
+pub struct SharedRates {
+    /// Lower and upper endpoints in the supplied quality units.
+    pub interval: [f64; 2],
+    /// Percentage of the reference's quality span inside the interval.
+    pub coverage_percent: f64,
+    /// Rate changes in percent, in the order old/control, new/control, new/old.
+    pub changes: [f64; 3],
+}
+
+/// Compare two builds with one control without moving the integration bounds.
+/// Fit PCHIP to all original samples on each curve, then restrict the integral.
+/// The same monotonicity and minimum sample requirements as [bd_rate] apply.
+pub fn shared_bd_rates(control: &[Point], old: &[Point], new: &[Point]) -> Option<SharedRates> {
+    let axes = |p: &Point| (p.quality, p.rate.ln());
+    let a = Curve::new(control, axes)?;
+    let b = Curve::new(old, axes)?;
+    let c = Curve::new(new, axes)?;
+    let low = a.x[0].max(b.x[0]).max(c.x[0]);
+    let high = a.x.last()?.min(*b.x.last()?).min(*c.x.last()?);
+    if high <= low {
+        return None;
+    }
+    let width = high - low;
+    let coverage_percent = 100. * (width / (a.x.last()? - a.x[0]));
+    let [base, before, after] = [a, b, c].map(|curve| curve.integrate(low, high));
+    let changes =
+        [before - base, after - base, after - before].map(|d| (d / width).exp_m1() * 100.);
+    (coverage_percent.is_finite() && changes.iter().all(|v| v.is_finite())).then_some(SharedRates {
+        interval: [low, high],
+        coverage_percent,
+        changes,
+    })
+}
+
 /// Mean difference in quality over the shared log-rate interval.
 ///
 /// Positive values favour the candidate. Both curves must have at least
@@ -162,6 +198,40 @@ mod tests {
             let delta = bd_rate(&r, &curve(scale, shift)).unwrap();
             assert!((delta - want).abs() < 1e-8);
         }
+    }
+
+    #[test]
+    fn shared_quality_uses_one_interval_and_multiplicative_rates() {
+        let reference = curve(1., 0.);
+        let old = curve(3., 1.);
+        let new = curve(0.6, -1.);
+        let result = shared_bd_rates(&reference, &old, &new).unwrap();
+        assert_eq!(result.interval, [1., 3.]);
+        assert_eq!(result.coverage_percent, 50.);
+        for (actual, expected) in result.changes.into_iter().zip([50., 20., -20.]) {
+            assert!((actual - expected).abs() < 1e-8);
+        }
+        let mut nonlinear = reference;
+        nonlinear[1].rate *= 1.3;
+        let same = shared_bd_rates(&reference, &reference, &nonlinear).unwrap();
+        assert_eq!(same.coverage_percent, 100.);
+        assert_eq!(same.changes[0], 0.);
+        assert_eq!(same.changes[1], bd_rate(&reference, &nonlinear).unwrap());
+        assert_eq!(same.changes[1], same.changes[2]);
+    }
+
+    #[test]
+    fn shared_quality_rejects_disjoint_candidates_and_bad_controls() {
+        let r = curve(1., 0.);
+        let a = curve(1., -2.);
+        let b = curve(1., 2.);
+        assert!(bd_rate(&r, &a).is_some() && bd_rate(&r, &b).is_some());
+        assert!(shared_bd_rates(&r, &a, &b).is_none());
+        assert!(shared_bd_rates(&r, &a[..3], &r).is_none());
+        let mut duplicate = r;
+        duplicate[1] = duplicate[2];
+        assert!(shared_bd_rates(&duplicate, &a, &r).is_none());
+        assert!(shared_bd_rates(&r, &a, &duplicate).is_none());
     }
 
     #[test]

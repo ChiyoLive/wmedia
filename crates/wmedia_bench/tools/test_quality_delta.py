@@ -37,6 +37,15 @@ class QualityDeltaTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 quality_delta.rate_changes([ref, new], changed, "recording")
 
+    def test_shared_quality_keeps_a_single_control_and_both_candidates(self):
+        pair = [self.ref, self.old]
+        points = quality_delta.shared_points(pair, [self.new, self.ref], "live")
+        rows = [dict(zip(tracks.HEADER, row, strict=True)) for row in points]
+        self.assertEqual(rows, [self.ref, dict(self.old, side="previous"), self.new])
+        changed = [dict(self.ref, sha256="d" * 64), self.new]
+        with self.assertRaisesRegex(ValueError, "changed control"):
+            list(quality_delta.shared_points(pair, changed, "live"))
+
     def test_saturated_ssim_has_no_finite_delta(self):
         row, = quality_delta.compare([self.ref, self.old], [self.ref, dict(self.new, ssim="1")], "live")
         self.assertEqual(row[7], "n/a")

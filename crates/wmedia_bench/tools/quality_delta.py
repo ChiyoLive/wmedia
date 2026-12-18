@@ -113,17 +113,27 @@ def by_content(rows, mode, clips, manifest):
     return output
 
 
-def content_summary(paired, mode, manifest, bd):
+def shared_points(old, new, mode):
+    for _, _, control, before, after in paired_points(old, new, mode):
+        for row, side in ((control, "reference"), (before, "previous"), (after, "wmedia")):
+            yield [side if k == "side" else row[k] for k in tracks.HEADER]
+
+
+def integrate(paired, bd, option):
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / "paired.csv"
         with path.open("w", newline="") as f:
             writer = csv.writer(f, lineterminator="\n")
             writer.writerow(tracks.HEADER)
             writer.writerows(paired)
-        result = subprocess.run([bd, "--quality-delta", "--full-precision", path],
-                                check=True, stdout=subprocess.PIPE, text=True)
+        return subprocess.run([bd, option, "--full-precision", path], check=True,
+                              stdout=subprocess.PIPE, text=True).stdout
+
+
+def content_summary(paired, mode, manifest, bd):
+    text = integrate(paired, bd, "--quality-delta")
     clips = {r[tracks.HEADER.index("clip")] for r in paired}
-    return by_content(csv.DictReader(result.stdout.splitlines()), mode, clips, tracks.locked_rows(manifest))
+    return by_content(csv.DictReader(text.splitlines()), mode, clips, tracks.locked_rows(manifest))
 
 
 def main():
@@ -135,6 +145,8 @@ def main():
     group.add_argument("--rates", action="store_true",
                        help="compare stream rates at the same CRF or requested bitrate")
     group.add_argument("--curves", action="store_true", help="emit a paired quality CSV for track_bd")
+    group.add_argument("--shared-quality", type=Path, metavar="TRACK_BD",
+                       help="compare both builds and their control over one shared quality interval")
     group.add_argument("--by-content", type=Path, metavar="TRACK_BD",
                        help="summarize measured-rate deltas by content using the track_bd executable")
     parser.add_argument("--manifest", type=Path, help="locked dataset recipe for --by-content")
@@ -142,6 +154,10 @@ def main():
     if args.manifest and not args.by_content:
         parser.error("--manifest requires --by-content")
     old, new = report.rows(args.old), report.rows(args.new)
+    if args.shared_quality:
+        points = shared_points(old, new, args.mode)
+        sys.stdout.write(integrate(points, args.shared_quality, "--shared-quality"))
+        return
     if args.rates:
         rows = rate_changes(old, new, args.mode)
         header = RATE_HEADER

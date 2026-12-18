@@ -1,9 +1,9 @@
-//! Integrate one reference and one candidate quality sweep from tools/tracks.py.
+//! Integrate track sweeps or the three-way input from tools/quality_delta.py.
 #![forbid(unsafe_code)]
 use std::{collections::BTreeMap, env, fs};
-use wmedia_bench::{Point, bd_quality, bd_rate};
+use wmedia_bench::{Point, bd_quality, bd_rate, shared_bd_rates};
 
-type Curves = [[Vec<Point>; 3]; 2];
+type Curves = [[Vec<Point>; 3]; 3];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut candidate_label = None;
@@ -11,13 +11,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1).peekable();
     let mut full_precision = false;
     let mut quality_delta = false;
-    while let Some(arg) = args.next_if(|arg| arg == "--full-precision" || arg == "--quality-delta")
-    {
+    let mut shared_quality = false;
+    while let Some(arg) = args.next_if(|arg| {
+        arg == "--full-precision" || arg == "--quality-delta" || arg == "--shared-quality"
+    }) {
         if arg == "--full-precision" {
             full_precision = true;
+        } else if arg == "--shared-quality" {
+            shared_quality = true;
         } else {
             quality_delta = true;
         }
+    }
+    if shared_quality && quality_delta {
+        return Err("choose either shared quality or a quality delta".into());
     }
     for path in args {
         for row in fs::read_to_string(path)?.lines().skip(1) {
@@ -28,6 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let key = format!("{},{}", fields[0], fields[1]);
             let side = match fields[3] {
                 "reference" => 0,
+                "previous" if shared_quality => 2,
                 label @ ("wmedia" | "x264-ip" | "x264-flat") => {
                     if candidate_label
                         .replace(label.to_owned())
@@ -52,12 +60,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    if quality_delta {
+    let emit = |value: Option<f64>| match value {
+        Some(v) if full_precision => print!(",{v}"),
+        Some(v) => print!(",{v:.3}"),
+        None => print!(",n/a"),
+    };
+    if shared_quality {
+        println!(
+            "mode,clip,metric,quality_low,quality_high,reference_coverage_percent,old_vs_reference_percent,new_vs_reference_percent,new_vs_old_percent"
+        );
+    } else if quality_delta {
         println!("mode,clip,psnr_delta_db,ssim_delta_db,vmaf_delta");
     } else {
         println!("mode,clip,psnr_percent,ssim_percent,vmaf_percent");
     }
-    for (key, [reference, candidate]) in clips {
+    for (key, [reference, candidate, previous]) in clips {
+        if shared_quality {
+            for (i, metric) in ["psnr_db", "ssim_db", "vmaf"].iter().enumerate() {
+                print!("{key},{metric}");
+                if let Some(r) = shared_bd_rates(&reference[i], &previous[i], &candidate[i]) {
+                    for v in r
+                        .interval
+                        .into_iter()
+                        .chain([r.coverage_percent])
+                        .chain(r.changes)
+                    {
+                        emit(Some(v));
+                    }
+                } else {
+                    print!(",n/a,n/a,n/a,n/a,n/a,n/a");
+                }
+                println!();
+            }
+            continue;
+        }
         print!("{key}");
         for (a, b) in reference.iter().zip(candidate) {
             let delta = if quality_delta {
@@ -65,11 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 bd_rate(a, &b)
             };
-            match delta {
-                Some(value) if full_precision => print!(",{value}"),
-                Some(value) => print!(",{value:.3}"),
-                None => print!(",n/a"),
-            }
+            emit(delta);
         }
         println!();
     }

@@ -203,7 +203,10 @@ python3 "$B/tools/quality_delta.py" recording old-rec/quality.csv new-rec/qualit
 python3 "$B/tools/quality_delta.py" live old/quality.csv new/quality.csv --curves > target/paired.csv
 cargo run --release --locked -p wmedia_bench --example track_bd -- --quality-delta --full-precision target/paired.csv
 python3 "$B/tools/quality_delta.py" live old/quality.csv new/quality.csv --by-content target/release/examples/track_bd
+python3 "$B/tools/quality_delta.py" recording old-rec/quality.csv new-rec/quality.csv --shared-quality target/release/examples/track_bd
 ```
+
+Use `--shared-quality` when the builds cover different parts of the control curve. It fits each curve on its original samples and integrates all three over the same quality interval for each clip and metric. The output includes the interval, the percentage of the control's quality span it covers, and the BD-rates for old versus control, new versus control and new versus old. For example, moving from 50% to 20% excess rate saves 20% of the old stream's bits on that interval. Missing overlap or an invalid curve yields `n/a`. Keep the original two-curve scores for the acceptance gate.
 
 This reports the candidate's mean quality change over the shared log-bitrate interval in PSNR dB, SSIM dB and VMAF points. Positive values favour the candidate. The tool interpolates quality as a function of log bitrate with shape-preserving cubics. It requires four or more strictly monotone points on each curve and reports `n/a` for invalid curves or no interval in common. Always inspect the measured rate ranges too. The [track gates](results/tracks_protocol.md) continue to use the default BD-rate calculation.
 
