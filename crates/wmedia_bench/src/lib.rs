@@ -43,16 +43,34 @@ pub struct Point {
 /// percentage excess bitrate of candidate relative to reference. Requires
 /// at least four monotone samples per curve, without extrapolation.
 pub fn bd_rate(reference: &[Point], candidate: &[Point]) -> Option<f64> {
-    let a = Curve::new(reference)?;
-    let b = Curve::new(candidate)?;
+    let delta = average_difference(reference, candidate, |p| (p.quality, p.rate.ln()))?;
+    let result = delta.exp_m1() * 100.;
+    result.is_finite().then_some(result)
+}
+
+/// Mean difference in quality over the shared log-rate interval.
+///
+/// Positive values favour the candidate. Both curves must have at least
+/// four strictly increasing points. No extrapolation is performed. Supply
+/// the same quality scale on both sides, such as PSNR or SSIM in dB.
+pub fn bd_quality(reference: &[Point], candidate: &[Point]) -> Option<f64> {
+    average_difference(reference, candidate, |p| (p.rate.ln(), p.quality))
+}
+
+fn average_difference(
+    reference: &[Point],
+    candidate: &[Point],
+    axes: fn(&Point) -> (f64, f64),
+) -> Option<f64> {
+    let a = Curve::new(reference, axes)?;
+    let b = Curve::new(candidate, axes)?;
     let lo = a.x[0].max(b.x[0]);
     let hi = a.x.last()?.min(*b.x.last()?);
     if hi <= lo {
         return None;
     }
     let delta = (b.integrate(lo, hi) - a.integrate(lo, hi)) / (hi - lo);
-    let result = delta.exp_m1() * 100.;
-    result.is_finite().then_some(result)
+    delta.is_finite().then_some(delta)
 }
 
 // Piecewise cubic Hermite interpolation with shape-preserving slopes.
@@ -63,7 +81,7 @@ struct Curve {
 }
 
 impl Curve {
-    fn new(points: &[Point]) -> Option<Self> {
+    fn new(points: &[Point], axes: fn(&Point) -> (f64, f64)) -> Option<Self> {
         let n = points.len();
         if n < 4
             || points
@@ -80,7 +98,7 @@ impl Curve {
         {
             return None;
         }
-        let (x, y): (Vec<_>, Vec<_>) = points.iter().map(|p| (p.quality, p.rate.ln())).unzip();
+        let (x, y): (Vec<_>, Vec<_>) = points.iter().map(axes).unzip();
         let h: Vec<_> = x.windows(2).map(|w| w[1] - w[0]).collect();
         let slope: Vec<_> = y
             .windows(2)
@@ -145,6 +163,35 @@ mod tests {
             assert!((delta - want).abs() < 1e-8);
         }
     }
+
+    #[test]
+    fn quality_delta_uses_only_common_measured_rates() {
+        // Both curves are affine in log rate. They need not share
+        // sample points, endpoints, or even the same quality interval.
+        let r = curve(1., 0.);
+        for (scale, shift, expected) in [
+            (1., 0., 0.),
+            (1., 5., 5.),
+            (2., 0., -1.),
+            (0.5, -0.25, 0.75),
+        ] {
+            let c = curve(scale, shift);
+            assert!((bd_quality(&r, &c).unwrap() - expected).abs() < 1e-8);
+            assert!((bd_quality(&c, &r).unwrap() + expected).abs() < 1e-8);
+        }
+        assert!(bd_quality(&r, &curve(16., 0.)).is_none());
+        assert!(bd_quality(&r, &curve(17., 0.)).is_none());
+        assert!(bd_quality(&r, &r[..3]).is_none());
+        let mut invalid = r;
+        invalid[1].rate = invalid[2].rate;
+        assert!(bd_quality(&r, &invalid).is_none());
+        invalid[1].rate = 0.;
+        assert!(bd_quality(&r, &invalid).is_none());
+        invalid = r;
+        invalid[1].quality = f64::INFINITY;
+        assert!(bd_quality(&r, &invalid).is_none());
+    }
+
     #[test]
     fn incomparable_curves() {
         let r = curve(1., 0.);

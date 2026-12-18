@@ -1,7 +1,7 @@
 //! Integrate one reference and one candidate quality sweep from tools/tracks.py.
 #![forbid(unsafe_code)]
 use std::{collections::BTreeMap, env, fs};
-use wmedia_bench::{Point, bd_rate};
+use wmedia_bench::{Point, bd_quality, bd_rate};
 
 type Curves = [[Vec<Point>; 3]; 2];
 
@@ -9,7 +9,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut candidate_label = None;
     let mut clips = BTreeMap::<String, Curves>::new();
     let mut args = env::args_os().skip(1).peekable();
-    let full_precision = args.next_if(|arg| arg == "--full-precision").is_some();
+    let mut full_precision = false;
+    let mut quality_delta = false;
+    while let Some(arg) = args.next_if(|arg| arg == "--full-precision" || arg == "--quality-delta")
+    {
+        if arg == "--full-precision" {
+            full_precision = true;
+        } else {
+            quality_delta = true;
+        }
+    }
     for path in args {
         for row in fs::read_to_string(path)?.lines().skip(1) {
             let fields: Vec<_> = row.split(',').collect();
@@ -43,11 +52,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    println!("mode,clip,psnr_percent,ssim_percent,vmaf_percent");
+    if quality_delta {
+        println!("mode,clip,psnr_delta_db,ssim_delta_db,vmaf_delta");
+    } else {
+        println!("mode,clip,psnr_percent,ssim_percent,vmaf_percent");
+    }
     for (key, [reference, candidate]) in clips {
         print!("{key}");
         for (a, b) in reference.iter().zip(candidate) {
-            match bd_rate(a, &b) {
+            let delta = if quality_delta {
+                bd_quality(a, &b)
+            } else {
+                bd_rate(a, &b)
+            };
+            match delta {
                 Some(value) if full_precision => print!(",{value}"),
                 Some(value) => print!(",{value:.3}"),
                 None => print!(",n/a"),

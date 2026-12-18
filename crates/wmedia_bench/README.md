@@ -187,6 +187,16 @@ Append a slice count after the directory to exercise High with all coding tools,
 - `idr` scrolls by three rows per frame and forces an IDR at frame 12. CBR 2 Mbit/s with a 2 Mbit buffer.
 - `drop` repeats `idr` and lowers the target to 1 Mbit/s immediately before submitting frame 12. Buffer capacity stays unchanged.
 
+## Quality at common bitrates
+
+A change to rate control can shift the measured bitrate range and therefore the quality interval used for BD-rate. Compare two builds directly as a second check. Give the earlier build the `reference` label and the later build the `wmedia` label in a [track quality CSV](results/tracks_protocol.md). Use the same clips, windows, point ladder and metric versions. Keep the official control CSV separate.
+
+```sh
+cargo run --release --locked -p wmedia_bench --example track_bd -- --quality-delta --full-precision quality.csv
+```
+
+This reports the candidate's mean quality change over the shared log-bitrate interval in PSNR dB, SSIM dB and VMAF points. Positive values favour the candidate. The tool interpolates quality as a function of log bitrate with shape-preserving cubics. It requires four or more strictly monotone points on each curve and reports `n/a` for invalid curves or no interval in common. Always inspect the measured rate ranges too. The [track gates](results/tracks_protocol.md) continue to use the default BD-rate calculation.
+
 ## Rate convergence and allocation checks
 
 Both examples take 300 packed 352×288 I420 frames at 30 fps. See the [P2.1 review](results/p21_review.md) for public inputs, measured results and limitations.
