@@ -1,6 +1,6 @@
 # mac-dev3 development quality checkpoint
 
-[Preset](../../presets/mac-dev3.json) · [Per-clip results](dev3-quality.csv) · [mac-dev2](dev2.md) · [Protocol](../tracks_protocol.md)
+[Preset](../../presets/mac-dev3.json) · [Per-clip results](dev3-quality.csv) · [mac-dev2](dev2.md) · [Protocol](../tracks_protocol.md) · [Later comparison with automatic threading and timing](machine.md)
 
 At `c9e75f2`, Live passes the quality gate on 22 of 31 main windows and Recording on 10 of 31. ZeroLatency retains the mac-dev2 options. This checkpoint covers development quality only. There is no mac-dev3 speed or joint pass claim. The validation, final and separate animation/screen audit sets stayed closed.
 
