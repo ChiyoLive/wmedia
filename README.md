@@ -16,6 +16,8 @@ P2.6 adds three encoding modes. Existing constructors default to immediate outpu
 
 P2.7 adds experimental [block-level temporal allocation](crates/wmedia_bench/results/tree_review.md) to Live and Recording. Use `set_mb_tree(true)` with variance AQ and ABR, CBR or CRF. It adds no extra queue slots.
 
+The default tree uses three thresholds. For the [logarithmic model](crates/wmedia_bench/results/diagnostics/allocation.md), set `temporal_model` on a copy of `encoder.tuning()` to `wmedia_h264_enc::tuning::TemporalModel::Logarithmic` and call `encoder.set_tuning(tuning)?` before submitting frames. [Recording](crates/wmedia_bench/results/diagnostics/recording-tree.md) also tracks repeated flat regions and smooths neighbouring offsets. Check actual bitrate when switching models at the same CRF.
+
 ```sh
 cargo build --workspace --locked
 cargo test --workspace --all-features --release --locked

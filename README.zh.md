@@ -16,6 +16,8 @@ P2.6 支持三种编码模式。现有构造函数默认当帧输出，可在首
 
 P2.7 为 Live 和 Recording 加入实验性的[块级时域码率分配](crates/wmedia_bench/results/tree_review.md)。开启方差 AQ 并使用 ABR、CBR 或 CRF 后，可调用 `set_mb_tree(true)` 启用，队列上限不变。
 
+MB-tree 默认按三档阈值调整 QP。要试用[对数分配](crates/wmedia_bench/results/diagnostics/allocation.md)，可在提交首帧前用 `encoder.tuning()` 取得当前配置，把 `temporal_model` 设为 `wmedia_h264_enc::tuning::TemporalModel::Logarithmic`，再调用 `encoder.set_tuning(tuning)?`。[Recording](crates/wmedia_bench/results/diagnostics/recording-tree.md) 还会跟踪连续重复的平坦区域，平滑相邻宏块的 QP 偏移。两种模型在相同 CRF 下的实际码率可能不同。
+
 ```sh
 cargo build --workspace --locked
 cargo test --workspace --all-features --release --locked

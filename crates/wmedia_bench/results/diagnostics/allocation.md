@@ -2,6 +2,8 @@
 
 [Earlier tree measurements](dependencies.md) · [Inter search and quantization](search.md) · [Measurement protocol](../tracks_protocol.md)
 
+This report describes the original logarithmic model. For subsequent changes in Recording, see [flat areas and temporal QP](recording-tree.md).
+
 Live and Recording can already trace future motion to an earlier macroblock. The original allocation protected very few P blocks. For example, a block can match the previous picture closely and still predict many future pictures. Discounting almost all future use in this case leaves the current residual little opportunity to improve later pictures.
 
 ## What changes
