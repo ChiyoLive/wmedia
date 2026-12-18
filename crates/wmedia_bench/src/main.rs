@@ -37,6 +37,24 @@ struct Run {
     preset: String,
 }
 
+// FramePool stores exactly height rows per plane. A large contiguous
+// read can go straight into the frame without staging each row in the
+// BufReader. For cropped inputs the source has no stride padding.
+fn read_plane(
+    input: &mut impl Read,
+    data: &mut [u8],
+    stride: usize,
+    width: usize,
+) -> std::io::Result<()> {
+    if stride == width {
+        return input.read_exact(data);
+    }
+    for row in data.chunks_exact_mut(stride) {
+        input.read_exact(&mut row[..width])?;
+    }
+    Ok(())
+}
+
 impl Run {
     fn planes(&self) -> [(usize, usize); 3] {
         let (w, h) = (
@@ -207,11 +225,9 @@ impl Run {
             let start;
             if sending {
                 let mut frame = pool.try_acquire().ok_or("pool exhausted")?;
-                for (i, (width, height)) in self.planes().into_iter().enumerate() {
+                for (i, (width, _)) in self.planes().into_iter().enumerate() {
                     let (data, stride) = frame.plane_mut(i).ok_or("missing plane")?;
-                    for row in data.chunks_exact_mut(stride).take(height) {
-                        input.read_exact(&mut row[..width])?;
-                    }
+                    read_plane(&mut input, data, stride, width)?;
                 }
                 let mut frame = frame.freeze();
                 frame.pts = Some(Timestamp {
@@ -561,6 +577,23 @@ fn fps_text(interval: TimeBase) -> String {
     match interval.ratio() {
         (1, fps) => fps.to_string(),
         (den, num) => format!("{num}/{den}"),
+    }
+}
+
+#[test]
+fn plane_reads_preserve_plane_boundaries_and_stride_padding() {
+    // Switch from a padded plane to a packed plane with bytes buffered.
+    let packed = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let mut input = BufReader::with_capacity(4, &packed[..]);
+    let mut padded = [99; 8];
+    read_plane(&mut input, &mut padded, 4, 3).unwrap();
+    assert_eq!(padded, [1, 2, 3, 99, 4, 5, 6, 99]);
+    let mut next = [0; 6];
+    read_plane(&mut input, &mut next, 3, 3).unwrap();
+    assert_eq!(next, [7, 8, 9, 10, 11, 12]);
+    for stride in [3, 4] {
+        let err = read_plane(&mut &packed[..5], &mut padded[..2 * stride], stride, 3).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }
 
