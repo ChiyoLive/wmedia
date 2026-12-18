@@ -23,6 +23,20 @@ class QualityDeltaTests(unittest.TestCase):
         self.assertAlmostEqual(row[7], 10 * math.log10(2))
         self.assertEqual(row[8], 1)
 
+    def test_stream_rate_changes_use_the_old_stream_as_denominator(self):
+        row, = quality_delta.rate_changes([self.ref, self.old], [self.new, self.ref], "live")
+        self.assertEqual(row[:5], ["live", "camera720", 2000000, 1500, 1900])
+        self.assertAlmostEqual(row[5], 100 * 400 / 1500)
+
+    def test_rate_changes_accept_crf_zero_and_require_matching_controls(self):
+        ref, old, new = [dict(r, mode="recording", point="0") for r in (self.ref, self.old, self.new)]
+        row, = quality_delta.rate_changes([ref, new], [ref, old], "recording")
+        self.assertEqual(row[:5], ["recording", "camera720", 0, 1900, 1500])
+        self.assertAlmostEqual(row[5], -100 * 400 / 1900)
+        for changed in ([dict(ref, ssim="0.97"), old], [old], [ref, dict(old, kbps="0")]):
+            with self.assertRaises(ValueError):
+                quality_delta.rate_changes([ref, new], changed, "recording")
+
     def test_saturated_ssim_has_no_finite_delta(self):
         row, = quality_delta.compare([self.ref, self.old], [self.ref, dict(self.new, ssim="1")], "live")
         self.assertEqual(row[7], "n/a")

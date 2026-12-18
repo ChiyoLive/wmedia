@@ -16,6 +16,7 @@ import tracks
 
 TARGET_HEADER = ("mode,clip,point,reference_target_percent,old_target_percent,new_target_percent,"
                  "psnr_delta_db,ssim_delta_db,vmaf_delta").split(",")
+RATE_HEADER = "mode,clip,point,old_kbps,new_kbps,rate_change_percent".split(",")
 CONTENT_HEADER = ("mode,metric,clips,contents,valid_contents,improved,unchanged,regressed,"
                   "median,omit_one_min,omit_one_max,worst_content,worst_delta").split(",")
 
@@ -40,24 +41,36 @@ def sweep(rows, mode):
     return entries
 
 
-def compare(old, new, mode, curves=False):
-    if mode == "recording" and not curves:
-        raise ValueError("CRF points have no bitrate target")
+def paired_points(old, new, mode):
     a, b = sweep(old, mode), sweep(new, mode)
     if not a or a.keys() != b.keys():
         raise ValueError("expected the same non-empty operating points on both runs")
-    output = []
     for clip, point in sorted({(c, p) for c, p, _ in a}):
         ref, key = (clip, point, "reference"), (clip, point, "wmedia")
         if (key not in a or ref not in a or a[ref]["sha256"] != b[ref]["sha256"] or
                 any(float(a[ref][k]) != float(b[ref][k]) for k in ("kbps", "ssim", "psnr", "vmaf"))):
             raise ValueError(f"missing pair or changed control at {clip} {point}")
-        before, after = a[key], b[key]
+        yield clip, point, a[ref], a[key], b[key]
+
+
+def rate_changes(old, new, mode):
+    output = []
+    for clip, point, _, before, after in paired_points(old, new, mode):
+        previous, current = float(before["kbps"]), float(after["kbps"])
+        output.append([mode, clip, point, previous, current, round(100 * (current / previous - 1), 9)])
+    return output
+
+
+def compare(old, new, mode, curves=False):
+    if mode == "recording" and not curves:
+        raise ValueError("CRF points have no bitrate target")
+    output = []
+    for clip, point, control, before, after in paired_points(old, new, mode):
         if curves:
             for row, label in ((before, "reference"), (after, "wmedia")):
                 output.append([label if k == "side" else row[k] for k in tracks.HEADER])
             continue
-        shares = [float(r["kbps"]) * 100_000 / point for r in (a[ref], before, after)]
+        shares = [float(r["kbps"]) * 100_000 / point for r in (control, before, after)]
         psnr, vmaf = (float(after[k]) - float(before[k]) for k in ("psnr", "vmaf"))
         x, y = (1 - float(r["ssim"]) for r in (before, after))
         ssim = round(10 * math.log10(x / y), 9) if x and y else "n/a"
@@ -119,6 +132,8 @@ def main():
     parser.add_argument("old", type=Path)
     parser.add_argument("new", type=Path)
     group = parser.add_mutually_exclusive_group()
+    group.add_argument("--rates", action="store_true",
+                       help="compare stream rates at the same CRF or requested bitrate")
     group.add_argument("--curves", action="store_true", help="emit a paired quality CSV for track_bd")
     group.add_argument("--by-content", type=Path, metavar="TRACK_BD",
                        help="summarize measured-rate deltas by content using the track_bd executable")
@@ -126,8 +141,13 @@ def main():
     args = parser.parse_args()
     if args.manifest and not args.by_content:
         parser.error("--manifest requires --by-content")
-    rows = compare(report.rows(args.old), report.rows(args.new), args.mode, args.curves or bool(args.by_content))
-    header = tracks.HEADER if args.curves else TARGET_HEADER
+    old, new = report.rows(args.old), report.rows(args.new)
+    if args.rates:
+        rows = rate_changes(old, new, args.mode)
+        header = RATE_HEADER
+    else:
+        rows = compare(old, new, args.mode, args.curves or bool(args.by_content))
+        header = tracks.HEADER if args.curves else TARGET_HEADER
     if args.by_content:
         rows = content_summary(rows, args.mode, args.manifest or tracks.DEFAULT, args.by_content)
         header = CONTENT_HEADER

@@ -192,11 +192,14 @@ Append a slice count after the directory to exercise High with all coding tools,
 
 A change to rate control can shift the measured bitrate range and therefore the quality interval used for BD-rate. Compare two builds directly as a second check. Start with two complete [track quality CSVs](results/tracks_protocol.md) that use the same clips, windows, ladder, metric versions and pinned control rows.
 
-For ZeroLatency and Live, check quality at the same requested bitrate first. Each row reports the percentage of target used by the control and both builds, followed by new minus old PSNR, SSIM in dB and VMAF. A saturated SSIM has no finite dB difference. Use `--curves` to pair the two builds for interpolation at common measured bitrates. This labels the older stream as `reference` in a separate diagnostic file. Recording supports only this second comparison because CRF has no target bitrate.
+For ZeroLatency and Live, check quality at the same requested bitrate first. Each row reports the percentage of target used by the control and both builds, followed by new minus old PSNR, SSIM in dB and VMAF. A saturated SSIM has no finite dB difference. Use `--curves` to pair the two builds for interpolation at common measured bitrates. This labels the older stream as `reference` in a separate diagnostic file.
+
+For Recording, the same CRF can produce very different file sizes. Use `--rates` to check the change in stream bitrate at each CRF, expressed as a percentage of the old bitrate. Positive values mean larger files for the same duration. Measure compression efficiency separately with `--curves`. The rate check also works at fixed bitrate targets in the other two modes.
 
 ```sh
 B=crates/wmedia_bench
 python3 "$B/tools/quality_delta.py" live old/quality.csv new/quality.csv > target/delivery.csv
+python3 "$B/tools/quality_delta.py" recording old-rec/quality.csv new-rec/quality.csv --rates > target/rates.csv
 python3 "$B/tools/quality_delta.py" live old/quality.csv new/quality.csv --curves > target/paired.csv
 cargo run --release --locked -p wmedia_bench --example track_bd -- --quality-delta --full-precision target/paired.csv
 python3 "$B/tools/quality_delta.py" live old/quality.csv new/quality.csv --by-content target/release/examples/track_bd
