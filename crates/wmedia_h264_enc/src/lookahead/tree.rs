@@ -101,7 +101,7 @@ impl Link {
             y,
             seed,
             Self::default(),
-            TemporalModel::Thresholds,
+            Allocation::default(),
         )
     }
 
@@ -112,17 +112,27 @@ impl Link {
         y: usize,
         left: Self,
         top: Self,
-        model: TemporalModel,
+        allocation: Allocation,
     ) -> Self {
         let mean = (src.iter().map(|&p| u32::from(p)).sum::<u32>() + 8) >> 4;
         let intra = sad(src, [mean as u8; 16]);
         // Costs sum sixteen preview samples. Keep a one-level
-        // deviation in the longer memory model, but reject flat blocks.
-        let (noise, ceiling) = match model {
+        // deviation in the longer memory model.
+        let (noise, ceiling) = match allocation.model {
             TemporalModel::Thresholds => (32, 224),
             TemporalModel::Logarithmic => (16, 240),
         };
         if intra < noise {
+            // Flat blocks cannot identify a displacement. In a long
+            // window give the colocated block up to 3/4 credit instead.
+            // A mean difference of one luma level exhausts that credit.
+            if allocation.long_window {
+                let difference = sad(src, reference.block(x, y));
+                return Self {
+                    weight: (192 * noise.saturating_sub(difference) / noise) as u8,
+                    ..Self::default()
+                };
+            }
             return Self::default();
         }
         let mut best = (sad(src, reference.block(x, y)), 0i8, 0i8);
@@ -270,11 +280,46 @@ impl Field {
     }
 }
 
+// Capture the policy once so deferred matching, backward propagation
+// and the picture offset all use the same horizon.
+#[derive(Clone, Copy)]
+pub(super) struct Allocation {
+    model: TemporalModel,
+    thresholds: [u16; 3],
+    long_window: bool,
+}
+
+impl Default for Allocation {
+    fn default() -> Self {
+        Self::new(&crate::Tuning::default(), super::EncodingMode::Live)
+    }
+}
+
+impl Allocation {
+    pub(super) fn new(policy: &crate::Tuning, mode: super::EncodingMode) -> Self {
+        Self {
+            model: policy.temporal_model,
+            thresholds: policy.dependency_thresholds,
+            long_window: policy.temporal_model == TemporalModel::Logarithmic
+                && mode == super::EncodingMode::Recording,
+        }
+    }
+
+    pub(super) fn origin(self, crf: bool) -> i8 {
+        match self.model {
+            TemporalModel::Thresholds => 0,
+            // One full future use is neutral at +2. A long CRF window
+            // also carries credit through sustained flat areas.
+            TemporalModel::Logarithmic => 2 + i8::from(self.long_window && crf),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct AnalysisOptions {
     pub(super) boundary: bool,
     pub(super) max_b: usize,
-    pub(super) model: TemporalModel,
+    pub(super) allocation: Allocation,
 }
 
 #[derive(Default)]
@@ -291,6 +336,7 @@ pub(super) struct Tree {
     pub(super) input: Admission,
     incoming: Vec<u32>,
     outgoing: Vec<u32>,
+    above: Vec<i8>,
     pub(super) scheduled: Scheduled,
 }
 
@@ -299,7 +345,7 @@ impl Admission {
         let AnalysisOptions {
             boundary,
             max_b,
-            model,
+            allocation,
         } = options;
         self.current.load(frame);
         let mut field = std::mem::take(&mut self.spare);
@@ -324,7 +370,7 @@ impl Admission {
                     y,
                     left,
                     top,
-                    model,
+                    allocation,
                 ));
             }
         }
@@ -386,7 +432,7 @@ impl Tree {
         start: usize,
         remaining: u32,
         idr: bool,
-        policy: &crate::Tuning,
+        allocation: Allocation,
         settled_cuts: bool,
     ) {
         if queue[start].analysis.offsets().is_some() {
@@ -444,14 +490,41 @@ impl Tree {
                     } else {
                         u32::from(links[j].weight)
                     };
-                    *qp = policy.temporal_model.offset(
-                        importance,
-                        inherited,
-                        policy.dependency_thresholds,
-                    );
+                    *qp = allocation
+                        .model
+                        .offset(importance, inherited, allocation.thresholds);
+                }
+                if allocation.long_window {
+                    smooth_offsets(offsets, cols, &mut self.above);
                 }
             }
         }
+    }
+}
+
+/// One pass over the raw temporal offsets. Use the four original
+/// neighbours of each block, replicating the edges. Retain
+/// just one row of input as the output overwrites it.
+fn smooth_offsets(values: &mut [i8], cols: usize, above: &mut Vec<i8>) {
+    debug_assert!(cols > 0 && values.len().is_multiple_of(cols));
+    above.clear();
+    above.extend_from_slice(&values[..cols]);
+    let mut rest = values;
+    while !rest.is_empty() {
+        let (row, next) = rest.split_at_mut(cols);
+        let mut left = row[0];
+        for x in 0..cols {
+            let centre = row[x];
+            let right = row.get(x + 1).copied().unwrap_or(centre);
+            let below = next.get(x).copied().unwrap_or(centre);
+            // Each raw offset is in −12..=0. Round halves away from
+            // zero and preserve a constant map, including at corners.
+            let sum = 4 * centre + left + right + above[x] + below;
+            row[x] = (sum - 4) / 8;
+            above[x] = centre;
+            left = centre;
+        }
+        rest = next;
     }
 }
 
@@ -876,7 +949,7 @@ mod tests {
                 0,
                 Link::default(),
                 Link::default(),
-                TemporalModel::Thresholds,
+                Allocation::default(),
             )
         };
         assert_eq!(estimate([128; 16]).weight, 0);
@@ -1009,7 +1082,10 @@ fn logarithmic_allocation_keeps_reused_detail_on_predicted_blocks() {
             0,
             Link::default(),
             Link::default(),
-            model,
+            Allocation {
+                model,
+                ..Default::default()
+            },
         )
     };
     assert_eq!(estimate(Thresholds).weight, 0);
@@ -1087,17 +1163,81 @@ fn a_settled_layout_change_cannot_cache_a_p_map_for_the_new_idr() {
     assert!(!before.cut(after));
     assert!(before.settled_cut(after, queue.get(2)));
     assert!(queue[1].analysis.links.iter().all(|link| link.weight > 0));
-    let policy = crate::Tuning::default();
+    let policy = Allocation::new(&crate::Tuning::default(), super::EncodingMode::Live);
     // Six successors normally prepare two maps. The second has an
     // incoming link to the old scene and would be priced as a P picture.
-    tree.plan(&mut queue, 0, 6, true, &policy, false);
+    tree.plan(&mut queue, 0, 6, true, policy, false);
     assert_eq!(queue[1].analysis.offsets(), Some(&[0; 4][..]));
     for entry in &mut queue {
         entry.analysis.offsets.clear();
     }
-    tree.plan(&mut queue, 0, 6, true, &policy, true);
+    tree.plan(&mut queue, 0, 6, true, policy, true);
     assert!(queue.iter().all(|e| e.analysis.offsets().is_none()));
     queue.pop_front();
-    tree.plan(&mut queue, 0, 5, true, &policy, true);
+    tree.plan(&mut queue, 0, 5, true, policy, true);
     assert_eq!(queue[0].analysis.offsets(), Some(&[-2; 4][..]));
+}
+
+#[test]
+fn only_the_long_logarithmic_window_carries_flat_reuse() {
+    use super::EncodingMode::{Live, Recording};
+    let mut tuning = crate::Tuning::default();
+    let base = Allocation::new(&tuning, Recording);
+    tuning.temporal_model = TemporalModel::Logarithmic;
+    let live = Allocation::new(&tuning, Live);
+    let long = Allocation::new(&tuning, Recording);
+    assert_eq!(
+        (base.origin(true), live.origin(true), long.origin(true)),
+        (0, 2, 3)
+    );
+    assert_eq!(long.origin(false), 2);
+    let reference = Image {
+        data: vec![100; 16],
+        stride: 4,
+        rows: 4,
+    };
+    let estimate = |profile, changes: usize| {
+        let mut src = [100; 16];
+        src[..changes].fill(101);
+        let seed = Link {
+            dx: 4,
+            dy: 0,
+            weight: 224,
+        };
+        let link = Link::estimate(src, &reference, 0, 0, seed, seed, profile);
+        assert_eq!((link.dx, link.dy), (0, 0));
+        link.weight
+    };
+    assert_eq!(estimate(base, 0), 0);
+    assert_eq!(estimate(live, 0), 0);
+    for changes in 0..=16 {
+        assert_eq!(estimate(long, changes), (12 * (16 - changes)) as u8);
+    }
+}
+
+#[test]
+fn smoothing_uses_unmodified_neighbours_and_replicates_edges() {
+    let mut above = Vec::new();
+    for cols in [1, 7, 2, 8, 3] {
+        for rows in [1, 2, 5] {
+            let n = cols * rows;
+            let raw: Vec<i8> = (0..n).map(|i| -((i * 5 % 13) as i8)).collect();
+            let mut result = raw.clone();
+            smooth_offsets(&mut result, cols, &mut above);
+            for (i, &v) in result.iter().enumerate() {
+                let (x, y) = (i % cols, i / cols);
+                let sample = |x, y| f64::from(raw[y * cols + x]);
+                let avg = sample(x, y) * 0.5
+                    + (sample(x.saturating_sub(1), y)
+                        + sample((x + 1).min(cols - 1), y)
+                        + sample(x, y.saturating_sub(1))
+                        + sample(x, (y + 1).min(rows - 1)))
+                        * 0.125;
+                assert_eq!(v, avg.round() as i8);
+            }
+            result.fill(-12);
+            smooth_offsets(&mut result, cols, &mut above);
+            assert_eq!(result, vec![-12; n]);
+        }
+    }
 }

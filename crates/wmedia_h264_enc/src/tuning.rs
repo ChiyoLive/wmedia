@@ -894,8 +894,9 @@ pub enum TemporalModel {
     Thresholds,
     /// Track weaker texture and longer runs of reuse. Allocate two QP
     /// steps per doubling of effective dependency, including the block
-    /// itself. Adds two to picture offsets before rate control
-    /// clamps the result. This makes one full future use neutral.
+    /// itself. Recording also keeps colocated flat matches and smooths
+    /// the offsets across neighbouring blocks. Adds two to picture offsets
+    /// (three in Recording CRF) before rate control clamps the result.
     Logarithmic,
 }
 

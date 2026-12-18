@@ -192,7 +192,7 @@ impl Lookahead {
                 let options = tree::AnalysisOptions {
                     boundary,
                     max_b,
-                    model: tuning.temporal_model,
+                    allocation: tree::Allocation::new(tuning, self.mode),
                 };
                 // The newest input is outside the 12-entry group DP in
                 // Recording. Live never uses group DP. Only defer work when
@@ -387,13 +387,9 @@ impl Lookahead {
             return Ok(Output::End);
         };
         let policy = encoder.tuning;
-        // Express the base QP relative to one full future use. Cancel the two
-        // steps granted at that point in the logarithmic map. Use the
-        // same origin for anchors, disposable pictures and paired jobs.
-        let origin = if self.tree.is_some()
-            && policy.temporal_model == crate::tuning::TemporalModel::Logarithmic
-        {
-            2
+        let allocation = tree::Allocation::new(&policy, self.mode);
+        let origin = if self.tree.is_some() {
+            allocation.origin(encoder.rate.is_crf())
         } else {
             0
         };
@@ -600,7 +596,7 @@ impl Lookahead {
                     count,
                     remaining - count as u32,
                     false,
-                    &policy,
+                    allocation,
                     transitions && policy.live_idr_budget,
                 );
             }
@@ -707,7 +703,7 @@ impl Lookahead {
                 0,
                 remaining,
                 idr,
-                &policy,
+                allocation,
                 transitions && policy.live_idr_budget,
             );
         }
