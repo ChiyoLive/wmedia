@@ -17,7 +17,10 @@ import tracks
 
 HEADER = ("mode,clip,point,frames,x264_threads,wmedia_sha256,reference_sha256,probe_sha256,"
           "wmedia_delay,reference_delay,wmedia_pending,reference_pending").split(",")
-EVENT = re.compile(rb"^x264 \[debug\]: frame=\s*(\d+)\s+QP=", re.MULTILINE)
+# Frame and scene-cut messages can interleave their prefixes on stderr.
+# Recognize the frame record even when the prefix went to a different line.
+EVENT = re.compile(rb"^(?:x264 \[(?:debug|info|warning)\]: )*"
+                   rb"frame= *(\d+) +QP=\S+ +NAL=\d+ +Slice:[IPB]\b", re.MULTILINE)
 
 
 def peak(pts, submitted):
@@ -70,7 +73,7 @@ def reference_delay(source, point, threads, expected=None):
                     partial = lines.pop()
                     for index in EVENT.findall(b"\n".join(lines)):
                         if int(index) != len(submitted):
-                            raise ValueError("unexpected x264 output order")
+                            raise ValueError(f"expected x264 frame {len(submitted)}, got {int(index)}")
                         submitted.append(count)
 
                 for i in range(frames):
