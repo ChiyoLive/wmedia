@@ -14,6 +14,7 @@ name = "wmedia"
 path = "src/main.rs"
 
 [dependencies]
+clap = { version = "4.6", default-features = false, features = ["std", "help", "usage", "error-context"] }
 wmedia = { path = "../wmedia", features = ["h264_rayon", "format"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

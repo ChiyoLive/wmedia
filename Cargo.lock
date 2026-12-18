@@ -584,6 +584,7 @@ dependencies = [
 name = "wmedia_cli"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "rayon-core",
  "wmedia",
 ]

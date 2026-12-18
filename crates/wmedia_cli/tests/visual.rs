@@ -56,7 +56,7 @@ fn padded_i420_matches_y4m_and_drains_short_clips() {
                 "-o",
                 &a,
             ]),
-            dir.run(&["in.y4m", "--mode", mode, "-o", &b]),
+            dir.run(&["in.y4m", "--mode", mode, &b]),
         ] {
             let log = String::from_utf8_lossy(&result.stderr);
             assert!(
@@ -73,6 +73,26 @@ fn padded_i420_matches_y4m_and_drains_short_clips() {
     let mp4 = fs::read(dir.0.join("test.mp4")).unwrap();
     for tag in [b"ftyp", b"avcC", b"mdat", b"moov"] {
         assert!(mp4.windows(4).any(|w| w == tag));
+    }
+}
+
+#[test]
+fn invalid_options_fail_before_opening_input() {
+    let dir = Scratch::new("options");
+    for options in [
+        &["--mode", "unknown"][..],
+        &["--mode", "live", "--crf", "27"],
+        &["--bitrate", "4M"],
+        &["--mode", "zero", "--bitrate", "0"],
+        &["--crf", "52"],
+        &["--crf", "22", "--crf", "27"],
+        &["--duration", "NaN"],
+        &["-o", "second.mp4"],
+    ] {
+        let mut args = vec!["missing.mov", "out.mp4"];
+        args.extend_from_slice(options);
+        let result = dir.run(&args);
+        assert_eq!(result.status.code(), Some(2), "{args:?} {result:?}");
     }
 }
 
