@@ -86,7 +86,7 @@ cargo test --workspace --all-features --release --locked
 
 - **不复刻 FFmpeg 的 API。** 我们不追求让用户以低成本从 FFmpeg 迁移过来，而是设计更适合 Rust 的 API。没有 `AVCodecContext` 式的大结构体，也没有字符串形式的参数。
 - **不提供 filter graph。** wmedia 提供可组合的组件，如何串联由使用者决定。
-- **不提供命令行工具。** wmedia 是一组库，不是 `ffmpeg` 命令的替代品。
+- **不维护面向用户的命令行产品。** 仓库内的 [wmedia CLI](crates/wmedia_cli/README.md) 仅用于在本地调用公开 API 做目视测试，不发布，也不承诺命令行兼容性。
 - **不实现网络协议。** RTMP、SRT、WebRTC、HLS 等不在 wmedia 的范围内，它们适合作为基于 wmedia 的独立项目。
 - **第一版不追求格式覆盖面。** H.264 之外的视频编码、隔行扫描、10-bit、4:2:2 / 4:4:4、MKV/WebM 等都不在第一版范围内。我们宁可把少数格式做到最好，也不做一堆“能用但不好用”的格式。
 - **不封装 FFmpeg。** wmedia 不会以任何形式链接或捆绑 FFmpeg、x264 等 (L)GPL 库。

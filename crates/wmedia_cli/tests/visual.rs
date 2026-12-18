@@ -1,0 +1,100 @@
+//! Smoke tests for the local binary. No external codecs or test corpus required.
+use std::{
+    fs,
+    path::PathBuf,
+    process::{self, Command, Output},
+};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("wmedia-cli-{}-{name}", process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_wmedia"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn padded_i420_matches_y4m_and_drains_short_clips() {
+    let dir = Scratch::new("short");
+    let mut y4m = b"YUV4MPEG2 W66 H64 F30000:1001 Ip C420jpeg\n".to_vec();
+    let mut raw = Vec::new();
+    for luma in [64, 75, 85] {
+        let mut frame = vec![128; 66 * 64 * 3 / 2];
+        frame[..66 * 64].fill(luma);
+        raw.extend(&frame);
+        y4m.extend(b"FRAME\n");
+        y4m.extend(frame);
+    }
+    fs::write(dir.0.join("in.yuv"), raw).unwrap();
+    fs::write(dir.0.join("in.y4m"), y4m).unwrap();
+    for mode in ["recording", "live", "zero"] {
+        let a = format!("{mode}.h264");
+        let b = format!("{mode}.264");
+        for result in [
+            dir.run(&[
+                "in.yuv",
+                "--raw",
+                "66x64@30000/1001",
+                "--mode",
+                mode,
+                "-o",
+                &a,
+            ]),
+            dir.run(&["in.y4m", "--mode", mode, "-o", &b]),
+        ] {
+            let log = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                result.status.success() && log.contains("3 frames written"),
+                "{log}"
+            );
+        }
+        let bytes = fs::read(dir.0.join(a)).unwrap();
+        assert!(bytes.starts_with(&[0, 0, 0, 1]));
+        assert_eq!(bytes, fs::read(dir.0.join(b)).unwrap());
+    }
+    let result = dir.run(&["in.y4m", "-o", "test.mp4", "--crf", "25"]);
+    assert!(result.status.success(), "{result:?}");
+    let mp4 = fs::read(dir.0.join("test.mp4")).unwrap();
+    for tag in [b"ftyp", b"avcC", b"mdat", b"moov"] {
+        assert!(mp4.windows(4).any(|w| w == tag));
+    }
+}
+
+#[test]
+fn errors_leave_no_partial_file_and_keep_existing_output() {
+    let dir = Scratch::new("errors");
+    fs::write(dir.0.join("in.yuv"), vec![128; 64 * 64 * 3 / 2 + 1]).unwrap();
+    let out = dir.0.join("out.mp4");
+    let args = [
+        "in.yuv",
+        "--raw",
+        "64x64@30",
+        "--mode",
+        "zero",
+        "--bitrate",
+        "500k",
+        "-o",
+        "out.mp4",
+    ];
+    let result = dir.run(&args);
+    assert!(!result.status.success() && !out.exists());
+    fs::write(&out, b"keep").unwrap();
+    assert!(!dir.run(&args).status.success());
+    assert_eq!(fs::read(out).unwrap(), b"keep");
+}

@@ -1,0 +1,163 @@
+//! The mac-dev3 settings via the public API. Keep the benchmark out of the binary.
+use wmedia::core::{TimeBase, Video};
+use wmedia::h264_enc::{
+    CodingTools, EncodingMode, Entropy, H264Encoder, PReferences, RateControl, Tuning,
+    tuning::{
+        AbrResponse, AbrTuning, IntraProbe, MovingSkip, PanLimit, PartitionProbe, QuietSearch,
+        SkipRdo, TemporalModel, VbvSkip,
+    },
+};
+
+fn tuning(mode: EncodingMode) -> Tuning {
+    let buffered = mode != EncodingMode::ZeroLatency;
+    let mut t = Tuning::default();
+    t.balance_slices = mode != EncodingMode::Recording;
+    let mut probe = IntraProbe::default();
+    probe.change_percent = 0;
+    probe.rdo = buffered;
+    let m = &mut t.motion;
+    m.intra_probe = Some(probe);
+    m.early_exit_divisor = 16;
+    if !buffered {
+        let mut abr = AbrTuning::default();
+        abr.response = AbrResponse::Overshoot;
+        t.abr = Some(abr);
+        let mut skip = VbvSkip::default();
+        skip.reserve_idr = true;
+        skip.max_rmse = 128;
+        t.vbv_skip = Some(skip);
+        let mut quiet = QuietSearch::default();
+        quiet.min_exact = 64;
+        m.quiet = Some(quiet);
+        m.cavlc_intra16 = Some(2);
+        m.coarse = Some(Default::default());
+        m.fast_search_max_qp = Some(27);
+        m.simple_skip_discount = 12;
+        m.vector_price_cap = 8;
+        m.inter4_price = 19;
+        m.moving_skip = Some(MovingSkip {
+            luma: 80,
+            peak: 6,
+            energy: 145,
+            chroma: 64,
+        });
+        m.partition_probe = Some(PartitionProbe {
+            threshold: 16,
+            floor: 6,
+            contrast: 2,
+        });
+        m.partition_threshold = 24;
+        m.projected_refinement = true;
+        m.p_vector_rate = 10;
+        m.residual_skip = true;
+        return t;
+    }
+    t.intra_satd = true;
+    t.temporal_model = TemporalModel::Logarithmic;
+    t.groups.motion_floor = 0;
+    t.b_prediction.intra8x8 = true;
+    t.b_prediction.deblock = true;
+    t.b_prediction.partition_cost = Some(8);
+    m.paired_rms = true;
+    m.satd_refinement = Some(0);
+    m.temporal_seed = true;
+    m.temporal_neighbors = true;
+    m.zero_mvd_min_qp = Some(36);
+    if mode == EncodingMode::Live {
+        t.contrast_aq = true;
+        t.live_idr_budget = true;
+        t.live_transitions = true;
+        t.live_transition_credit = true;
+        t.live_still_misses = Some(40);
+        t.live_startup = Some(Default::default());
+        t.repeat_feedback = Some(Default::default());
+        t.vbv_skip = Some(Default::default());
+        t.groups.pair_qp = [32, 44];
+        t.groups.live_motion_run = std::num::NonZeroU8::new(1);
+        t.b_prediction.live_midpoint = true;
+        t.b_prediction.temporal_direct_min_qp = Some(0);
+        m.scroll = Some(Default::default());
+        m.paired_search_min_qp = Some(32);
+        m.skip_rdo = Some(SkipRdo { rate: 8, mse: 256 });
+        m.skip_rdo_min_qp = 36;
+    } else {
+        t.disposable_repeat = Some(Default::default());
+        t.groups.pan_limit = Some(PanLimit::AnchorPath {
+            percent: 6,
+            pixels: 24.try_into().unwrap(),
+        });
+        t.b_prediction.spatial_probe_percent = Some(90);
+        t.b_prediction.temporal_direct_min_qp = Some(36);
+        t.b_prediction.temporal_min_coverage = Some(35);
+        t.qp.disposable_b = 6;
+        m.older_threshold = Some(64);
+        m.older_reference_bits = 1;
+        m.skip_rdo = Some(SkipRdo { rate: 16, mse: 256 });
+        m.skip_rdo_min_qp = 20;
+        t.inter8_rate = 16;
+        t.inter4_trellis = true;
+        t.local_trellis = true;
+    }
+    t
+}
+
+pub(crate) fn open(
+    size: Video,
+    interval: TimeBase,
+    mode: EncodingMode,
+    rate: RateControl,
+) -> super::Result<H264Encoder> {
+    let buffered = mode != EncodingMode::ZeroLatency;
+    let tools = CodingTools {
+        entropy: if buffered {
+            Entropy::Cabac
+        } else {
+            Entropy::Cavlc
+        },
+        subpixel: true,
+        mode_decision: true,
+        variance_aq: buffered,
+    };
+    let slices = size
+        .height
+        .get()
+        .div_ceil(16)
+        .min(if cfg!(target_arch = "wasm32") { 1 } else { 4 }) as u8;
+    let create = if buffered {
+        H264Encoder::high
+    } else {
+        H264Encoder::with_slices
+    };
+    let mut enc = create(
+        size,
+        interval,
+        interval,
+        60,
+        rate,
+        tools,
+        slices.try_into()?,
+    )?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if slices > 1 {
+        let pool = rayon_core::ThreadPoolBuilder::new()
+            .num_threads(usize::from(slices))
+            .build()?;
+        enc.set_slice_pool(Some(std::sync::Arc::new(pool)));
+    }
+    enc.set_encoding_mode(mode)?;
+    enc.set_directional_intra(true)?;
+    if buffered {
+        enc.set_rdo(true)?;
+        enc.set_mb_tree(true)?;
+        enc.set_max_b_frames(1)?;
+    }
+    enc.set_tuning(tuning(mode))?;
+    if mode == EncodingMode::Recording {
+        enc.set_p_references(PReferences::Two)?;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if buffered && slices > 1 {
+        enc.set_parallel_lookahead(true)?;
+    }
+    Ok(enc)
+}

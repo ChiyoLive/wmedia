@@ -45,7 +45,7 @@ The following are explicitly out of scope for the first release; they are writte
 
 - Do not replicate FFmpeg's API and design (no `AVCodecContext`-style god structs, no string-typed options).
 - No filter graph. Users compose components themselves.
-- No command-line tool.
+- No supported command-line product. The unpublished [test CLI](crates/wmedia_cli/README.md) is a local consumer of the public API.
 - No network protocols (RTMP, SRT, WebRTC, HLS, etc.); they can become independent crates in the future.
 - No video encoders other than H.264; no interlaced video, 10-bit, or 4:2:2/4:4:4.
 - No MKV/WebM, VP8/VP9/AV1 or similar formats (chiyocast tells the user, or keeps a fallback, when it meets them).

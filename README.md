@@ -86,7 +86,7 @@ Writing down what we will not do matters as much as writing down what we will:
 
 - **We do not replicate FFmpeg's API.** Making migration from FFmpeg cheap is not a goal; designing APIs that fit Rust is. There are no `AVCodecContext`-style god structs and no string-typed options.
 - **No filter graph.** wmedia provides composable components; how to connect them is up to you.
-- **No command-line tool.** wmedia is a set of libraries, not a replacement for the `ffmpeg` command.
+- **No supported command-line product.** The unpublished [wmedia CLI](crates/wmedia_cli/README.md) exercises the public library API for local visual tests. Its interface may change at any time.
 - **No network protocols.** RTMP, SRT, WebRTC, HLS and the like are outside wmedia's scope; they are better suited to independent projects built on top of wmedia.
 - **No breadth of formats in the first release.** Video codecs other than H.264, interlaced video, 10-bit, 4:2:2 / 4:4:4, MKV/WebM and so on are out of scope for the first release. We would rather do a few formats really well than many formats that merely work.
 - **No FFmpeg wrapping.** wmedia will never link or bundle FFmpeg, x264 or other (L)GPL libraries in any form.

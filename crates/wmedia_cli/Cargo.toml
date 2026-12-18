@@ -1,0 +1,20 @@
+[package]
+name = "wmedia_cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unpublished visual test driver for wmedia"
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "wmedia"
+path = "src/main.rs"
+
+[dependencies]
+wmedia = { path = "../wmedia", features = ["h264_rayon", "format"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon-core = "1.13"

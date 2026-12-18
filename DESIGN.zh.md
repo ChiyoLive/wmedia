@@ -45,7 +45,7 @@ wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据，�
 
 - 不复刻 FFmpeg 的 API 和设计（不做 `AVCodecContext` 式的大结构体、不做字符串参数）。
 - 不做 filter graph。组件由用户自行组合。
-- 不做命令行工具。
+- 不维护命令行产品。仓库内的[测试 CLI](crates/wmedia_cli/README.md) 仅作为公开 API 的本地测试用例。
 - 不做网络协议（RTMP、SRT、WebRTC、HLS 等），它们可以作为未来独立的 crate。
 - 不做 H.264 之外的视频编码器；不支持隔行扫描、10-bit、4:2:2/4:4:4。
 - 不支持 MKV/WebM、VP8/VP9/AV1 等格式（chiyocast 遇到时提示用户或保留兜底方案）。
