@@ -332,15 +332,29 @@ impl Tree {
         remaining: u32,
         idr: bool,
         thresholds: [u16; 3],
+        settled_cuts: bool,
     ) {
         if queue[start].analysis.offsets().is_some() {
             return;
         }
+        // A large layout change may keep the same histogram. Once a
+        // successor confirms the cut, stop before caching a P map for
+        // the new IDR. The last input itself never gets a cached map.
         let count = queue
             .iter()
+            .enumerate()
             .skip(start + 1)
             .take(remaining as usize)
-            .take_while(|e| !e.analysis.links.is_empty())
+            .take_while(|&(i, e)| {
+                if e.analysis.links.is_empty() {
+                    return false;
+                }
+                !settled_cuts
+                    || i - start == remaining as usize
+                    || !queue[i - 1]
+                        .preview
+                        .settled_cut(&e.preview, queue.get(i + 1))
+            })
             .count();
         if count == 0 {
             return;
@@ -883,4 +897,60 @@ fn midpoint_descendants_propagate_through_both_lists() {
     assert_eq!(future, [630]);
     assert_eq!(protection(mid[0], 16), 1);
     assert_eq!(protection(future[0], 16), 2);
+}
+
+#[test]
+fn a_settled_layout_change_cannot_cache_a_p_map_for_the_new_idr() {
+    let size = wmedia_core::Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let mut pool = wmedia_core::FramePool::new(size, 2).unwrap();
+    let mut layout = |swap| {
+        let mut input = pool.try_acquire().unwrap();
+        let (data, stride) = input.plane_mut(0).unwrap();
+        for row in data.chunks_mut(stride).take(32) {
+            for (x, sample) in row[..32].iter_mut().enumerate() {
+                let level = if (x < 16) ^ swap { 32 } else { 192 };
+                *sample = level + (x / 4 % 2) as u8 * 32;
+            }
+        }
+        input.freeze()
+    };
+    let old = layout(false);
+    let new = layout(true);
+    let mut tree = Tree::default();
+    let mut queue: VecDeque<_> = (0..7)
+        .map(|i| {
+            let frame = if i == 0 { old.clone() } else { new.clone() };
+            Entry {
+                scroll: false,
+                prefer_intra: false,
+                preview: super::Preview::new(&frame),
+                analysis: tree.input.analyze(&frame, i == 0, 1),
+                frame,
+                force: false,
+                rate: None,
+                dts: None,
+            }
+        })
+        .collect();
+    let before = &queue[0].preview;
+    let after = &queue[1].preview;
+    assert!(!before.cut(after));
+    assert!(before.settled_cut(after, queue.get(2)));
+    assert!(queue[1].analysis.links.iter().all(|link| link.weight > 0));
+    let thresholds = crate::Tuning::default().dependency_thresholds;
+    // Six successors normally prepare two maps. The second has an
+    // incoming link to the old scene and would be priced as a P picture.
+    tree.plan(&mut queue, 0, 6, true, thresholds, false);
+    assert_eq!(queue[1].analysis.offsets(), Some(&[0; 4][..]));
+    for entry in &mut queue {
+        entry.analysis.offsets.clear();
+    }
+    tree.plan(&mut queue, 0, 6, true, thresholds, true);
+    assert!(queue.iter().all(|e| e.analysis.offsets().is_none()));
+    queue.pop_front();
+    tree.plan(&mut queue, 0, 5, true, thresholds, true);
+    assert_eq!(queue[0].analysis.offsets(), Some(&[-2; 4][..]));
 }

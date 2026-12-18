@@ -51,7 +51,7 @@ Keep the tighter Live search and its existing feedback rule. Estimate the cost o
 * Estimate one bit per pixel at a gradient sum of 20. Budget a third of the available bits and adjust by six QP steps per doubling of estimated cost. Limit the change to ±3 relative to the existing IDR trial. At the start of a regular interval with at least four likely reuses and over 65% buffer credit, budget half the credit and permit a decrease of up to six steps. A queued rate change, requested cut or interval end bounds the reuse count.
 * Apply the temporary change after any startup correction. Keep the nominal feedback seed, packet credit test and retries intact. No new frames enter the queue.
 
-Compare `SEARCH=4,16,180` with and without `LIVE_IDR_BUDGET=1` on the same mac-dev2 Live base. The first three columns are median BD-rates against the pinned veryfast controls. The last three are median per-clip gains over tighter search alone, integrated over shared log-bitrate intervals.
+Compare `SEARCH=4,16,180` with and without `LIVE_IDR_BUDGET=1` on the same mac-dev2 Live base at `06f3ae7`. The first three columns are median BD-rates against the pinned veryfast controls. The last three are median per-clip gains over tighter search alone, integrated over shared log-bitrate intervals.
 
 | Inputs | PSNR | SSIM dB | VMAF | Passed | Δ PSNR dB | Δ SSIM dB | Δ VMAF |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -61,6 +61,12 @@ Compare `SEARCH=4,16,180` with and without `LIVE_IDR_BUDGET=1` on the same mac-d
 Manifold Garden crossed the quality gate. At the requested rates the main set delivered 66.30% of target on average, up from 63.59%. SSIM rose at 116/125 points, with a mean change of +0.720 dB. On motion the same figures were 97.86% of target, 11/16 and +0.081 dB. All 141 streams stayed within the packet budget. These runs measure quality only.
 
 The improvements are uneven. Relative to tighter search alone, Ananta regressed 4.57 percentage points on PSNR and 1.43 on SSIM. The main-set median VMAF BD-rate worsened despite improvements on 20/31 individual clips. Allowing the larger refresh budget on reusable frames improved mean requested-rate SSIM a further 0.389 dB over the ±3 limit on the main set, with the same pass counts. Both limits produced identical streams on the motion supplement.
+
+### Keep the tree inside the scene
+
+The live transition detector can recognize a new layout with the same histogram once a successor confirms it. In the initial budget experiment, [temporal analysis](dependencies.md) could cache a P-picture QP map for that new IDR. The updated budget option also checks confirmed layout changes before propagating dependencies. It uses the same transition rule as picture selection and stops at the existing GOP and control boundaries.
+
+Against the initial budget experiment, 129/141 streams were identical. Only Ananta, Quizknock and RWBY Ruby changed. Ananta improved by 0.29, 0.41 and 0.85 percentage points in PSNR, SSIM and VMAF BD-rate respectively. Neither group's pass count changed. Average main-set utilization moved from 66.30% to 66.26% and the mean SSIM gain over tighter search alone remained +0.720 dB at the requested rates. The earlier presets keep the original behaviour.
 
 ## Reproduction
 

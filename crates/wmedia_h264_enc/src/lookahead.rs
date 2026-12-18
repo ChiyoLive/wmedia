@@ -589,6 +589,7 @@ impl Lookahead {
                     remaining - count as u32,
                     false,
                     policy.dependency_thresholds,
+                    transitions && policy.live_idr_budget,
                 );
             }
             // With two short-term references a paired P can predict
@@ -695,6 +696,7 @@ impl Lookahead {
                 remaining,
                 idr,
                 policy.dependency_thresholds,
+                transitions && policy.live_idr_budget,
             );
         }
         let head = &self.queue[0];

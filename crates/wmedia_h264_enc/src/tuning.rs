@@ -915,7 +915,8 @@ pub struct Tuning {
     /// Optional motion-aware initial QP for Live RDO with ABR.
     pub live_startup: Option<LiveStartup>,
     /// Budget Live IDRs from spatial detail, expected reuse and available
-    /// VBV credit. Requires Live RDO and ABR.
+    /// VBV credit. With live transitions, stop temporal AQ at confirmed
+    /// layout changes even if their histograms match. Requires Live RDO and ABR.
     pub live_idr_budget: bool,
     /// Use adjacent previews to protect Live ABR from motion bursts,
     /// detect settled cuts and recover credit during sustained stills.
