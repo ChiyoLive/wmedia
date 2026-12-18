@@ -1,5 +1,5 @@
 //! Luma 8×8 transform with flat scaling, H.264 §8.5.
-use super::LumaTrial;
+use super::{LumaTrial, trellis::Price};
 use wmedia_dsp::h264::DspFns;
 
 const SCAN: [usize; 64] = [
@@ -75,7 +75,7 @@ pub(super) fn encode(
     qp: u8,
     levels: &mut [[i32; 64]; 4],
     reduce_bias: bool,
-    pricing: Option<(&super::cabac::State, u8)>,
+    pricing: Option<(Price<'_>, bool)>,
 ) -> u8 {
     let mut pattern = 0;
     for (q, scanned) in levels.iter_mut().enumerate() {
@@ -90,12 +90,12 @@ pub(super) fn encode(
 // Distortion is relative to all-zero, in Q8. The inverse basis norms
 // include both transform shifts. The full mode trial still encodes CABAC
 // and scores the clipped reconstruction after this shortlist.
-fn trellis(coeff: &[i32; 64], qp: u8, state: &super::cabac::State, weight: u8) -> [i32; 64] {
+fn trellis(coeff: &[i32; 64], qp: u8, price: Price<'_>) -> [i32; 64] {
     let f = &FACTORS[usize::from(qp % 6)];
     let exp = qp / 6;
     let levels =
         std::array::from_fn(|i| (coeff[i].abs() * f.mul[i] + (1 << (15 + exp))) >> (16 + exp));
-    super::trellis::Price::new(state, qp, weight).search(coeff, levels, &SCAN, |i, v| {
+    price.search(coeff, levels, &SCAN, |i, v| {
         let step = i64::from(f.scale[i]) << exp;
         (NORM[i % 4] * NORM[i / 8 % 4] * step * step, v * step)
     })
@@ -108,7 +108,7 @@ fn encode_block(
     scanned: &mut [i32; 64],
     q: usize,
     reduce_bias: bool,
-    pricing: Option<(&super::cabac::State, u8)>,
+    pricing: Option<(Price<'_>, bool)>,
 ) -> bool {
     let f = &FACTORS[usize::from(qp % 6)];
     let exp = qp / 6;
@@ -119,8 +119,13 @@ fn encode_block(
         .expect("luma quadrant");
     // Keep frequency scaling contiguous. Only gather scan-order
     // levels and run the inverse pass for nonempty quadrants.
-    let raster: [i32; 64] = if let Some((state, weight)) = pricing {
-        trellis(&coeff, qp, state, weight)
+    let raster: [i32; 64] = if let Some((price, local)) = pricing {
+        let price = if local {
+            price.quadrant(&trial.src, q)
+        } else {
+            price
+        };
+        trellis(&coeff, qp, price)
     } else {
         std::array::from_fn(|i| {
             let v = coeff[i];
@@ -369,7 +374,10 @@ fn priced_scan_matches_exhaustive_short_prefixes() {
                 })
                 .min()
                 .unwrap();
-            assert_eq!(score(trellis(&coeff, qp, &state, weight)), best);
+            assert_eq!(
+                score(trellis(&coeff, qp, Price::new(&state, qp, weight))),
+                best
+            );
         }
     }
 }
@@ -378,19 +386,20 @@ fn priced_scan_matches_exhaustive_short_prefixes() {
 fn priced_scan_handles_implicit_final_flag_and_full_range() {
     for qp in 0..=51 {
         let state = super::cabac::State::new(qp, true);
-        assert_eq!(trellis(&[0; 64], qp, &state, 255), [0; 64]);
+        let price = |weight| Price::new(&state, qp, weight);
+        assert_eq!(trellis(&[0; 64], qp, price(255)), [0; 64]);
         let mut tail = [0; 64];
         tail[63] = -16320;
-        let levels = trellis(&tail, qp, &state, 1);
+        let levels = trellis(&tail, qp, price(1));
         assert!(levels[63] < 0);
         assert_eq!(levels[..63], [0; 63]);
         for value in [255, -255] {
             let mut coeff = [0; 64];
             coeff[0] = value * 64;
-            let levels = trellis(&coeff, qp, &state, 16);
+            let levels = trellis(&coeff, qp, price(16));
             assert_eq!(levels[0].signum(), value.signum());
             // An extreme price may discard even a full-scale DC term.
-            let costly = trellis(&coeff, qp, &state, 255);
+            let costly = trellis(&coeff, qp, price(255));
             assert!(costly[0].abs() <= levels[0].abs());
             assert_eq!(costly[1..], [0; 63]);
             assert_eq!(levels[1..], [0; 63]);

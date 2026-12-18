@@ -245,6 +245,19 @@ impl<'a> MotionPath<'a> {
             .is_some()
     }
 
+    // Work in picture coordinates, including at a slice boundary. An
+    // unavailable lower row fails the first field lookup. The right edge
+    // needs an explicit check so it does not wrap to the next row.
+    pub(crate) fn neighbors(&self, index: usize, cols: usize) -> impl Iterator<Item = [i32; 2]> {
+        [
+            (index % cols + 1 < cols).then_some(index + 1),
+            Some(index + cols),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(move |i| self.displacement(i, cols))
+    }
+
     pub(crate) fn displacement(&self, index: usize, cols: usize) -> Option<[i32; 2]> {
         let (mut dx, mut dy) = (0i32, 0i32);
         for field in &self.fields[..self.len] {
@@ -899,6 +912,25 @@ mod tests {
             len: 2,
         };
         assert!(!reverse.exceeds(4, 0, 1));
+    }
+
+    #[test]
+    fn neighbor_paths_do_not_wrap_or_cross_missing_fields() {
+        let links = [1, 2, 3, 4].map(|dx| Link {
+            dx,
+            dy: 0,
+            weight: 96,
+        });
+        let mut path = MotionPath {
+            fields: [&links, &[], &[], &[]],
+            len: 1,
+        };
+        assert!(path.neighbors(0, 2).eq([[32, 0], [48, 0]]));
+        assert!(path.neighbors(1, 2).eq([[64, 0]]));
+        assert!(path.neighbors(2, 2).eq([[64, 0]]));
+        assert!(path.neighbors(3, 2).next().is_none());
+        path.len = 2;
+        assert!(path.neighbors(0, 2).next().is_none());
     }
 
     #[test]

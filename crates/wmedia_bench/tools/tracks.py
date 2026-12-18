@@ -17,7 +17,7 @@ from corpus_manifest import DEFAULT, SPLITS, load, rate
 
 PRESETS = {name: Path(__file__).resolve().parents[1] / "presets" / f"{name}.json"
            for name in ("mac-v1", "mac-lean", "mac-refresh", "mac-spatial", "mac-angles",
-                        "mac-live", "mac-recording", "mac-dev2")}
+                        "mac-live", "mac-recording", "mac-dev2", "mac-dev3")}
 MODES = ("zero", "live", "recording")
 RECORDING_CRF = (22, 27, 32, 37)
 CRF_TAIL = (RECORDING_CRF[-1], 42, 47)

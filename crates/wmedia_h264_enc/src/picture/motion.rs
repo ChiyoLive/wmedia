@@ -573,6 +573,26 @@ impl Picture {
             {
                 evaluate(Mv(dx, dy), &mut best, &mut lowest);
             }
+            // These neighbours have not been encoded yet. Their source
+            // trajectories can reveal motion absent from the last anchor.
+            if self.search_policy.temporal_neighbors
+                && lowest > price * 64
+                && let Some((path, global)) = path
+            {
+                let mut last = Mv::default();
+                for [dx, dy] in path.neighbors(global, cols) {
+                    let mv = Mv(dx, dy);
+                    if mv != Mv::default()
+                        && mv != last
+                        && mv != best
+                        && mv != hint
+                        && mv != round(predictor)
+                    {
+                        evaluate(mv, &mut best, &mut lowest);
+                        last = mv;
+                    }
+                }
+            }
             let right = index % cols + 1 < cols;
             let at = |field: &[Option<[Mv; 4]>], i: usize, part: usize| {
                 field.get(i).copied().flatten().map(|m| m[part])

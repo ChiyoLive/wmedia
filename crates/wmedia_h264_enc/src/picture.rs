@@ -181,6 +181,7 @@ pub(super) struct Picture {
     search_stats: stats::SearchStats,
     pub(crate) inter8_rate: u8,
     pub(crate) inter4_trellis: bool,
+    pub(crate) local_trellis: bool,
     pub(crate) structural_rdo: u8,
     pub(crate) search_policy: crate::tuning::MotionTuning,
     quiet: bool,
@@ -714,6 +715,7 @@ impl Picture {
             search_stats: stats::SearchStats::default(),
             inter8_rate: 0,
             inter4_trellis: false,
+            local_trellis: false,
             structural_rdo: 0,
             search_policy: Default::default(),
             quiet: false,
@@ -1345,10 +1347,8 @@ impl Picture {
             let large_price = state
                 .as_deref()
                 .filter(|_| refine && self.inter8_rate != 0)
-                .map(|s| (s, self.inter8_rate));
-            let small_price = large_price
-                .filter(|_| self.inter4_trellis)
-                .map(|(s, weight)| trellis::Price::new(s, qp, weight));
+                .map(|s| trellis::Price::new(s, qp, self.inter8_rate));
+            let small_price = large_price.filter(|_| self.inter4_trellis);
             if self.high
                 && price.is_some()
                 && (basis == Basis::Large
@@ -1364,7 +1364,7 @@ impl Picture {
                     qp,
                     quadrants(&mut luma),
                     refine,
-                    large_price,
+                    large_price.map(|p| (p, self.local_trellis)),
                 );
                 large = pattern != 0;
             } else {
@@ -1390,12 +1390,27 @@ impl Picture {
             let residual_price = price
                 .filter(|_| small_price.is_none())
                 .map(|v| self.inter4_cost(v));
+            // Mask bits follow luma 4×4 scan order. Each consecutive
+            // group of four blocks shares one 8×8 source quadrant.
+            let mut previous_quadrant = None;
             while mask != 0 {
                 let i = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let (dx, dy) = LUMA[i];
                 let pred = tile_block(&trial.pred, dx, dy);
                 let levels = if let Some(price) = small_price {
+                    let price = if self.local_trellis {
+                        match previous_quadrant {
+                            Some((q, local)) if q == i / 4 => local,
+                            _ => {
+                                let local = price.quadrant(&trial.src, i / 4);
+                                previous_quadrant = Some((i / 4, local));
+                                local
+                            }
+                        }
+                    } else {
+                        price
+                    };
                     let selected = price.luma4(&self.luma, luma[i]);
                     if selected == [0; 16] {
                         luma[i] = selected;

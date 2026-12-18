@@ -97,7 +97,7 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_VBV_SKIP` | Live only. Credit threshold in percent, initial QP and peak RMSE, e.g. `25,46,96`. Append `,retry` to wait for a P picture to exceed the budget at QP 51. Unset disables the relaxation |
 | `WMEDIA_BENCH_P_VECTOR_RATE` | Recent-reference P vector price in sixteenths of the SATD bit price, 0–16, default 16 |
 | `WMEDIA_BENCH_OLDER_SEARCH` | `threshold,bits` selects two P references for buffered RDO. Try `64,1` for the SATD price multiplier and the older reference overhead. |
-| `WMEDIA_BENCH_INTER8_RATE` | P-picture 8×8 luma trellis weight in sixteenths of the RDO price, zero disables, requires RDO |
+| `WMEDIA_BENCH_INTER8_RATE` | P-picture 8×8 luma trellis weight in sixteenths of the RDO price. Zero disables the trellis. Append `,local` to a nonzero weight to reduce it in low-variance 8×8 regions for both transform sizes. Requires RDO. |
 | `WMEDIA_BENCH_INTER4_TRELLIS` | `1` also prices nonempty 4×4 P inter blocks with the same nonzero `INTER8_RATE`. See [Recording results](results/diagnostics/trellis.md). |
 | `WMEDIA_BENCH_CAVLC_I16` | ZeroLatency with mode decision. Try `2` to select Intra16x16 on smooth blocks. Unset keeps Intra4x4 |
 | `WMEDIA_BENCH_INTER_PRICES` | Baseline/Main early skip QP discount, vector bit price cap and 4×4 residual price in sixteenths. Defaults to `0,12,16` |
@@ -111,7 +111,7 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_SKIP_RDO` | Additional P_Skip comparison after motion search. Try `8,256` for half the standard bit price and a per-plane MSE screen of one squared SATD bit price. An optional third field sets the minimum macroblock QP (0–51, default 0). Requires RDO. Off when unset |
 | `WMEDIA_BENCH_ZERO_MVD_QP` | Minimum macroblock QP (0–51) to include the original whole-block predictor in High P mode decision when the inferred P_Skip vector is zero. Off when unset |
 | `WMEDIA_BENCH_STRUCTURAL_RDO` | Contrast normalization of reconstructed luma AC error, 0 (default) to 16 (full weight). Requires RDO |
-| `WMEDIA_BENCH_TEMPORAL_SEED` | Set to `1` to trace P search seeds through the queued motion fields. Requires temporal AQ |
+| `WMEDIA_BENCH_TEMPORAL_SEED` | Trace P search seeds through the queued motion fields. `1` follows the current block. `3` also tries the right and lower neighbours on unresolved blocks. Requires temporal AQ. |
 | `WMEDIA_BENCH_TREE_ALLOCATION` | Set to `log` for [logarithmic allocation](results/diagnostics/allocation.md) with two QP steps per doubling of effective dependency. [Recording](results/diagnostics/recording-tree.md) also tracks colocated flat blocks and smooths the offsets across neighbours. Recording CRF weighs prediction errors against the nominal quantization step. Adds three to picture offsets in Recording CRF and two elsewhere. Requires temporal AQ. Unset keeps the original three thresholds. |
 | `WMEDIA_BENCH_BALANCE_SLICES` | Set to `1` to choose row boundaries by sampled IDR texture. Keeps the configured number of slices. Off when unset |
 | `WMEDIA_BENCH_CONTRAST_AQ` | Set to `1` for larger spatial QP offsets on slices with sustained contrast. Requires variance AQ |

@@ -1177,6 +1177,8 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
                 assert!(enc.set_tuning(policy).is_err());
                 assert_eq!(enc.tuning(), original);
             }
+            policy.local_trellis = true;
+            assert!(enc.set_tuning(policy).is_err());
             policy.inter8_rate = 16;
             policy.structural_rdo = 16;
             policy.motion.skip_rdo = Some(Default::default());
@@ -1197,6 +1199,8 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             enc.set_directional_intra(true).unwrap();
             policy.intra_satd = true;
             policy.motion.partition_flow = Some(Default::default());
+            policy.motion.temporal_neighbors = true;
+            assert!(enc.set_tuning(policy).is_err());
             policy.motion.temporal_seed = true;
             #[cfg(feature = "residual-stats")]
             assert_eq!(enc.residual_bits_q8(), None);

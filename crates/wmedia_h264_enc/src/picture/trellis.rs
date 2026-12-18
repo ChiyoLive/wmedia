@@ -19,6 +19,26 @@ impl<'a> Price<'a> {
         }
     }
 
+    // A fixed error in a smooth region accounts for a larger share
+    // of the local contrast. Preserve more of its residual. The
+    // maximum sum of squares times 64 is 266,342,400 for 8-bit input.
+    pub(super) fn quadrant(mut self, src: &super::Luma16, q: usize) -> Self {
+        let (x, y) = (q % 2 * 8, q / 2 * 8);
+        let (mut sum, mut squared) = (0u32, 0u32);
+        for row in &src[y..y + 8] {
+            for &sample in &row[x..x + 8] {
+                let value = u32::from(sample);
+                sum += value;
+                squared += value * value;
+            }
+        }
+        let variance = (64 * squared - sum * sum) / 4096;
+        // Scale from 5/8 at zero variance to full price from 224 on.
+        let eighths = (variance + 32).ilog2().min(8);
+        self.lambda = self.lambda * i64::from(eighths) / 8;
+        self
+    }
+
     fn rate(self, bits: i64) -> i64 {
         (self.lambda * bits + 2048) >> 12
     }
@@ -127,6 +147,35 @@ mod tests {
     use super::*;
     use crate::quant::SCAN;
     use wmedia_dsp::h264::forward;
+
+    #[test]
+    fn local_bit_price_is_shared_in_scan_order_and_bounded() {
+        // Four quadrants with variances 0, 36, 100 and 16256.
+        let src = std::array::from_fn(|y| {
+            std::array::from_fn(|x| {
+                let q = y / 8 * 2 + x / 8;
+                if x % 2 == 0 {
+                    255
+                } else {
+                    [255, 243, 235, 0][q]
+                }
+            })
+        });
+        for (i, (x, y)) in super::super::LUMA.into_iter().enumerate() {
+            assert_eq!(i / 4, y / 8 * 2 + x / 8);
+        }
+        for qp in 0..=51 {
+            let state = cabac::State::new(qp, true);
+            for weight in [1, 16, 255] {
+                let base = Price::new(&state, qp, weight);
+                for (q, factor) in [5, 6, 7, 8].into_iter().enumerate() {
+                    let local = base.quadrant(&src, q);
+                    assert_eq!(local.lambda, base.lambda * factor / 8);
+                    assert!((1..=base.lambda).contains(&local.lambda));
+                }
+            }
+        }
+    }
 
     // Evaluate completed paths independently of the prefix recurrence.
     // The three basis classes have squared norms 16, 10 and 25/4.

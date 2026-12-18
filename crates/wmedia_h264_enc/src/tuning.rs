@@ -426,6 +426,9 @@ pub struct MotionTuning {
     /// Reuse the temporal AQ motion fields to seed difficult High P blocks.
     /// Follows the source trajectory through queued B pictures.
     pub temporal_seed: bool,
+    /// For unresolved P blocks, also trace the right and bottom neighbours.
+    /// Requires [Self::temporal_seed]. Uses the same read-only motion fields.
+    pub temporal_neighbors: bool,
     /// Permit Intra16x16 in independent CAVLC slices with mode decision.
     /// Maximum adjacent luma change in units of the SATD bit price.
     pub cavlc_intra16: Option<u8>,
@@ -623,6 +626,7 @@ impl Default for MotionTuning {
             zero_mvd_min_qp: None,
             satd_refinement: None,
             temporal_seed: false,
+            temporal_neighbors: false,
             cavlc_intra16: None,
             simple_skip_discount: 0,
             coarse: None,
@@ -961,6 +965,10 @@ pub struct Tuning {
     /// Extend the P-picture 8×8 luma trellis to nonempty 4×4 inter blocks.
     /// Uses the same bit price. Requires RDO and a nonzero `inter8_rate`.
     pub inter4_trellis: bool,
+    /// Lower the P inter trellis bit price in smooth 8×8 source regions.
+    /// The chosen transform size does not affect the activity estimate.
+    /// Requires RDO and a nonzero [Self::inter8_rate].
+    pub local_trellis: bool,
     /// Weight of local contrast normalization in reconstructed luma RDO.
     /// In sixteenths, from 0 (plain SSE) through 16 (full weighting).
     /// Requires a reconstructed candidate comparison to affect the stream.
@@ -984,6 +992,7 @@ impl Default for Tuning {
             b_dependency_strength: 0,
             inter8_rate: 0,
             inter4_trellis: false,
+            local_trellis: false,
             structural_rdo: 0,
             live_startup: None,
             live_idr_budget: false,
@@ -1028,7 +1037,8 @@ impl H264Encoder {
         if self.finished
             || self.last_qp.is_some()
             || self.in_flight() != 0
-            || (tuning.inter4_trellis && (self.rdo.is_none() || tuning.inter8_rate == 0))
+            || ((tuning.inter4_trellis || tuning.local_trellis)
+                && (self.rdo.is_none() || tuning.inter8_rate == 0))
             || (tuning.contrast_aq && !self.tools.variance_aq)
             || !(1..=16).contains(&tuning.motion.diamond_iterations)
             || !(1..=16).contains(&tuning.motion.live_iteration_floor)
@@ -1104,6 +1114,7 @@ impl H264Encoder {
                 .spatial_probe_percent
                 .is_some_and(|p| !(1..=100).contains(&p))
             || tuning.motion.simple_skip_discount > 51
+            || (tuning.motion.temporal_neighbors && !tuning.motion.temporal_seed)
             || tuning.motion.vector_price_cap == 0
             || tuning.motion.inter4_price > 64
             || tuning.motion.p_vector_rate > 16

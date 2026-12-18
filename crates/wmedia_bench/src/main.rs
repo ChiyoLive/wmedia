@@ -954,11 +954,13 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.motion.cavlc_intra16 = Some(v.to_str().ok_or("invalid intra16 threshold")?.parse()?);
     }
-    tuning.motion.temporal_seed = match options.remove("WMEDIA_BENCH_TEMPORAL_SEED") {
-        None => false,
-        Some(v) if v == "1" && mb_tree => true,
-        _ => return Err("expected WMEDIA_BENCH_TEMPORAL_SEED=1 with temporal AQ".into()),
-    };
+    if let Some(v) = options.remove("WMEDIA_BENCH_TEMPORAL_SEED") {
+        if !mb_tree || (v != "1" && v != "3") {
+            return Err("expected WMEDIA_BENCH_TEMPORAL_SEED=1 or 3 with temporal AQ".into());
+        }
+        tuning.motion.temporal_seed = true;
+        tuning.motion.temporal_neighbors = v == "3";
+    }
     if let Some(v) = options.remove("WMEDIA_BENCH_STRUCTURAL_RDO") {
         if !rdo {
             return Err("structural distortion requires RDO".into());
@@ -991,7 +993,17 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         if !rdo {
             return Err("8x8 coefficient pricing requires RDO".into());
         }
-        tuning.inter8_rate = v.to_str().ok_or("invalid coefficient price")?.parse()?;
+        let text = v.to_str().ok_or("invalid coefficient price")?;
+        let weight = if let Some(weight) = text.strip_suffix(",local") {
+            tuning.local_trellis = true;
+            weight
+        } else {
+            text
+        };
+        tuning.inter8_rate = weight.parse()?;
+        if tuning.local_trellis && tuning.inter8_rate == 0 {
+            return Err("local coefficient pricing needs a nonzero INTER8_RATE".into());
+        }
     }
     if let Some(v) = options.remove("WMEDIA_BENCH_INTER4_TRELLIS") {
         if v != "1" || !rdo || tuning.inter8_rate == 0 {
