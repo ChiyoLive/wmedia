@@ -31,6 +31,17 @@ python3 "$B/tools/tracks.py" live confirm "$D/camera720.yuv" --point 8000000 --t
 python3 "$B/tools/report.py" quality.csv repeat.csv --load-log repeat-load.csv > repeat-summary.csv
 ```
 
+### Time left at each operating point
+
+For each directory completed by [confirm.py](../tools/confirm.py), save the full-precision curves alongside the quality, timing, repeat and load tables. Run [headroom.py](../tools/headroom.py) once per set or pass disjoint directories together.
+
+```sh
+target/release/examples/track_bd --full-precision "$RUN/quality.csv" > "$RUN/curves.csv"
+python3 crates/wmedia_bench/tools/headroom.py "$RUN" > "$RUN/headroom.csv"
+```
+
+With the measured control throughput held fixed, the maximum time per frame is `1000 / max(60, 0.95 × reference_fps)` milliseconds. Divide that limit by the current time per frame and subtract one. A margin of +20% allows 20% more wall time. A margin of −5% requires cutting current wall time by 5%. Compute each comparison within its own timing group and keep the lower margin when the point was repeated. A median across points gives a sense of typical cost. The minimum determines how much slower the whole track could run without a miss.
+
 ## Reproduction on Apple Silicon
 
 Build the [v2.7.0 source archive](https://codeload.github.com/cisco/openh264/tar.gz/refs/tags/v2.7.0) separately. SHA-256 `5178775c8b440073e70920e97d195efff721c0e56d0a78cc82c919e95d54924d`. Set O to its absolute extracted path, D to the input directory. Run from repository root. Keep stderr with the raw results.
