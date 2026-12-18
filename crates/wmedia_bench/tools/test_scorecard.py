@@ -20,13 +20,62 @@ class ScorecardTests(unittest.TestCase):
                                                 relative_percent=101+i, cpu_s_per_s=1, rss_mib=21, p99_ms=102)
         self.key = ("live", "demo", 1_000_000)
         self.repeat = {self.key: self.first[self.key].copy()}
+        self.delay = {k: (11, 18) for k in self.first}
 
     def result(self):
         processes = [[dict(mode=m, clip=c, point=str(p), side="wmedia", late=60) for m, c, p in rows]
                      for rows in (self.first, self.repeat)]
         row, = scorecard.score(["live"], {"demo": self.meta}, self.quality, [self.curve],
-                               self.first, self.repeat, processes)
+                               self.first, self.repeat, processes, self.delay)
         return dict(zip(scorecard.FIELDS, row, strict=True))
+
+    def test_delay_is_a_separate_pointwise_requirement(self):
+        self.delay[self.key] = (12, 12)
+        self.assertEqual(self.result()["passed"], 1)
+        self.delay[self.key] = (12, 11)
+        r = self.result()
+        self.assertEqual((r["quality_ok"], r["speed_ok"], r["delay_ok"], r["passed"]), (1, 1, 0, 0))
+        self.assertEqual(r["worst_delay_delta_frames"], 1)
+        del self.delay[self.key]
+        self.assertEqual(self.result()["delay_points"], 3)
+        self.assertEqual(self.result()["passed"], 0)
+
+    def test_export_identifies_the_control_and_candidate_worker_counts(self):
+        self.assertEqual(self.result()["control_thread_request"], "archive-4")
+        for row in self.quality:
+            row["execution"] = ("wmedia/8/8/10" if row["side"] == "wmedia" else
+                                "x264/auto/12/4/10/" + "a" * 64)
+        result = self.result()
+        self.assertEqual([result[k] for k in scorecard.FIELDS[-6:]], ["auto", "12", "4", "8", "8", 10])
+        candidate = next(r for r in self.quality if r["side"] == "wmedia")
+        candidate["execution"] = "wmedia/8/4/10"
+        with self.assertRaisesRegex(ValueError, "mixed execution"):
+            self.result()
+        candidate["execution"] = "wmedia/8/8/40"
+        with self.assertRaisesRegex(ValueError, "lookahead"):
+            self.result()
+
+    def test_delay_thread_policy_when_exported(self):
+        self.assertEqual(scorecard.delay_policy(self.quality, "old-digest"), "4")
+        for r in self.quality:
+            if r["side"] == "reference":
+                r["execution"] = "x264/auto/12/4/10/" + "a" * 64
+        self.assertEqual(scorecard.delay_policy(self.quality, {}), "auto")
+        with self.assertRaisesRegex(ValueError, "thread policies differ"):
+            scorecard.delay_policy(self.quality, {"x264_threads": "4"})
+
+    def test_delay_must_match_inputs_binaries_and_threads(self):
+        row = dict(mode="live", clip="demo", point="1000000", frames="120", x264_threads="4",
+                   wmedia_sha256="wmedia1000000", reference_sha256="reference1000000",
+                   probe_sha256="e" * 64, wmedia_delay=11, wmedia_pending=11,
+                   reference_delay=18, reference_pending=18)
+        validate = lambda rows: scorecard.delay_points(rows, self.quality, {"demo": self.meta}, "4")
+        self.assertEqual(validate([row]), {self.key: (11, 18)})
+        for data in [[row, row], [dict(row, frames="60")], [dict(row, wmedia_sha256="changed")],
+                     [dict(row, x264_threads="auto")], [dict(row, reference_pending=25)],
+                     [dict(row, wmedia_pending=10)]]:
+            with self.assertRaises(ValueError):
+                validate(data)
 
     def test_recording_uses_crf_points_without_abr_error(self):
         points = tracks.ladder("recording", 720)

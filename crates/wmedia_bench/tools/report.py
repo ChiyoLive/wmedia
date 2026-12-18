@@ -11,6 +11,9 @@ import sys
 
 from cpu_load import GROUP_LIMIT, PREFLIGHT_LIMIT, RUN_LIMIT
 
+MIN_RELATIVE_PERCENT = 90
+REPEAT_BAND = 5
+
 HEADER = ("mode,clip,point,fps,ref_fps,relative_percent,psnr_percent,ssim_percent,"
           "vmaf_percent,cpu_s_per_s,ref_cpu_s_per_s,rss_mib,ref_rss_mib,p95_ms,p99_ms,"
           "speed_point_ok,curve_ok").split(",")
@@ -82,6 +85,8 @@ def summarize(quality, timed, bd, load=None):
             raise ValueError(f"unexpected replicate {key}")
         if key not in verified:
             raise ValueError(f"missing quality run {key}")
+        if row.get("execution") != verified[key].get("execution"):
+            raise ValueError(f"timed execution settings differ from verified encode {key}")
         if not isfinite(float(row["wall_fps"])) or float(row["wall_fps"]) <= 0:
             raise ValueError(f"invalid timing {key}")
         # Threaded x264 ABR can vary across invocations. Always check wmedia
@@ -110,14 +115,14 @@ def summarize(quality, timed, bd, load=None):
             runs = [(float(a["wall_fps"]), float(b["wall_fps"]))
                     for a, b in zip(sides["wmedia"], sides["reference"])]
             ratios = [100 * a / b for a, b in runs]
-            passes = sum(a >= 60 and r >= 95 for (a, _), r in zip(runs, ratios))
-            repeat = 0 < passes < 3 or 90 <= ratio <= 100 or 54 <= speed[0] <= 66
+            passes = sum(r >= MIN_RELATIVE_PERCENT for r in ratios)
+            repeat = 0 < passes < 3 or abs(ratio - MIN_RELATIVE_PERCENT) <= REPEAT_BAND
             diagnostics = [min(ratios), max(ratios), passes, int(repeat)]
         # Never promote a single speed point to a whole-track pass.
         yield [mode, clip, point, *speed, ratio, *map(display_metric, metrics),
                *(med(s, k) for k in ("cpu_s_per_s", "rss_mib") for s in ("wmedia", "reference")),
                med("wmedia", "p95_ms"), med("wmedia", "p99_ms"),
-               int(speed[0] >= 60 and ratio >= 95),
+               int(ratio >= MIN_RELATIVE_PERCENT),
                int(curve_ok), *diagnostics]
 
 

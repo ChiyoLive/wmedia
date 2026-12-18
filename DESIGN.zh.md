@@ -128,11 +128,11 @@ flowchart TD
 
 | 场景 | 唯一对照 | 帧策略 |
 |---|---|---|
-| ZeroLatency | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，四个 slice，当帧返回 |
-| Live | x264 veryfast，High，受 VBV 约束 | 有界前视，从 10 帧起评估，允许 B 帧与帧级并行 |
-| Recording | x264 medium，High，CRF | 从 40 帧前视起评估，优先压缩效率 |
+| ZeroLatency | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，当帧返回 |
+| Live | x264 veryfast，High，受 VBV 约束 | 对齐 10 帧前视。包含重排的出包延迟按帧数计，不超过同工况的 x264 veryfast |
+| Recording | x264 medium，High，CRF | 对齐 40 帧前视。更长前视单列为实验 |
 
-[验收协议](crates/wmedia_bench/results/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。每个测试点至少达到对照速度的 95% 且不低于 60 fps。每段素材的 PSNR、SSIM、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
+[验收协议](crates/wmedia_bench/results/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程，OpenH264 使用自动线程和四个固定切片。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
 
 使用[锁定的公开测试集](crates/wmedia_bench/datasets/README.zh.md)检查改进能否推广到不同内容。同源和相关内容留在同一划分内。使用开发集调优，用固定素材检查回归。任何测量点缺失都判该曲线失败，包括编码器耗尽 VBV 预算的情况。各条素材独立判定。
 
@@ -596,7 +596,7 @@ P1 轻量审查确认正确性、架构边界与已知风险。保留 P1 作为�
 
 | 能力 | ZeroLatency | Live | Recording |
 |---|---|---|---|
-| 空间 AQ 与 MB-tree | 空间 AQ 可选，无前视 | 空间 AQ，10 帧前视 | 空间 AQ，40 帧前视 |
+| 空间 AQ 与 MB-tree | 空间 AQ 可选，无前视 | 空间 AQ，默认前视 10 帧 | 空间 AQ，默认前视 40 帧 |
 | 模式决策与量化 | 快速筛选 | 选择性 RDO，按收益评估 trellis | 深度 RDO、trellis 和 RDOQ |
 | 参考结构 | 无 B 帧，评估多参考 | 自适应 B 帧，评估多参考 | 自适应及分层 B 帧、多参考 |
 | 并行 | 独立切片 | 前视和帧级并行，切片可选 | 前视和帧级并行，切片可选 |

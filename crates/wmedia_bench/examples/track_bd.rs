@@ -49,9 +49,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("choose a single comparison".into());
     }
     for path in args {
-        for row in fs::read_to_string(path)?.lines().skip(1) {
+        let data = fs::read_to_string(path)?;
+        let mut rows = data.lines();
+        let audited = rows
+            .next()
+            .is_some_and(|header| header.ends_with(",execution,sha256"));
+        for row in rows {
             let fields: Vec<_> = row.split(',').collect();
-            if fields.len() != 18 || fields[4] != "0" {
+            if fields.len() != 18 + usize::from(audited) || fields[4] != "0" {
                 return Err("expected a quality CSV".into());
             }
             let key = format!("{},{}", fields[0], fields[1]);

@@ -23,7 +23,7 @@ wmedia input.mov --start 12 --duration 5 --mode zero --bitrate 4M -o target/zero
 
 默认使用 Recording 和 CRF 27。CRF 范围为 0 到 51，数值越小通常越清晰。Live 和 ZeroLatency 使用 ABR，默认 4 Mbps，可用整数 bps、`2500k` 或 `4M`。控制台显示的平均码率按 H.264 裸码流计算，不含 MP4 封装。短片实际码率可能偏离目标。
 
-编码参数取自 [mac-dev3](../wmedia_bench/presets/mac-dev3.json)，在 [preset.rs](src/preset.rs) 中手动配置。换预设时需重新与 bench 核对。这里的模式只控制编码决策，文件转码不测实时延迟。
+编码参数取自 [mac-dev3](../wmedia_bench/presets/mac-dev3.json)，在 [preset.rs](src/preset.rs) 中手动配置。原生命令行程序最多使用 4 个切片，线程池大小等于切片数。它复现的是四线程配置。评测工具的[整机对照](../wmedia_bench/results/tracks_protocol.md#whole-machine-comparison)单独设置线程和切片。换预设时需重新与 bench 核对。这里的模式只控制编码决策，文件转码不测实时延迟。
 
 ## 输入和输出
 

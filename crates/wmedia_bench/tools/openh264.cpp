@@ -18,7 +18,7 @@ static int positive(std::string_view text) {
 
 int main(int argc, char **argv) {
     if (argc != 5 && argc != 8 && argc != 9) {
-        std::cerr << "usage: ohbench INPUT.yuv HEIGHT BPS_OR_QP FRAMES [WIDTH FPS_NUM FPS_DEN [ip-abr|ip-qp]]\n";
+        std::cerr << "usage: ohbench INPUT.yuv HEIGHT BPS_OR_QP FRAMES [WIDTH FPS_NUM FPS_DEN [auto|WORKERS|ip-abr|ip-qp]]\n";
         return 1;
     }
     const auto version = WelsGetCodecVersion();
@@ -29,13 +29,15 @@ int main(int argc, char **argv) {
     int w = argc >= 8 ? positive(argv[5]) : h * 16 / 9;
     int num = argc >= 8 ? positive(argv[6]) : 60;
     int den = argc >= 8 ? positive(argv[7]) : 1;
-    const bool single = argc == 9;
-    const bool cqp = single && std::string_view(argv[8]) == "ip-qp";
-    if (single && !cqp && std::string_view(argv[8]) != "ip-abr") return 3;
+    const auto option = argc == 9 ? std::string_view(argv[8]) : std::string_view();
+    const bool cqp = option == "ip-qp";
+    const bool ip = cqp || option == "ip-abr";
+    const bool automatic = option == "auto";
     if (cqp && rate > 51) return 3;
-    const int workers = single ? 1 : 4;
+    const int count = ip ? 1 : (automatic || argc != 9 ? 4 : positive(option));
+    if (count < 1 || count > 16 || count > (h + 15) / 16) return 3;
     const auto rc = cqp ? RC_OFF_MODE : RC_BITRATE_MODE;
-    const auto slices = single ? SM_SINGLE_SLICE : SM_FIXEDSLCNUM_SLICE;
+    const auto slices = count == 1 ? SM_SINGLE_SLICE : SM_FIXEDSLCNUM_SLICE;
     if (!w || w > 4096 || w % 2 || !den || num < den || num > 60LL * den) return 3;
     float fps = static_cast<float>(static_cast<double>(num) / den);
     ISVCEncoder *raw = nullptr;
@@ -54,14 +56,14 @@ int main(int argc, char **argv) {
     p.iRCMode = rc;
     p.uiIntraPeriod = 60;
     p.iTemporalLayerNum = p.iSpatialLayerNum = p.iNumRefFrame = 1;
-    p.iMultipleThreadIdc = workers;
+    p.iMultipleThreadIdc = automatic ? 0 : count;
     p.iEntropyCodingModeFlag = 0;
     p.bEnableFrameSkip = p.bUseLoadBalancing = p.bEnableSceneChangeDetect = false;
     p.bEnableDenoise = p.bEnableLongTermReference = false;
     p.bEnableAdaptiveQuant = false;
     l.uiProfileIdc = PRO_BASELINE;
     l.sSliceArgument.uiSliceMode = slices;
-    l.sSliceArgument.uiSliceNum = workers;
+    l.sSliceArgument.uiSliceNum = count;
     if (enc->InitializeExt(&p)) return 6;
     SEncParamExt e{};
     if (enc->GetOption(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, &e)) return 7;
@@ -70,7 +72,8 @@ int main(int argc, char **argv) {
               << " fps=" << e.fMaxFrameRate << " rate=" << e.iTargetBitrate
               << " refs=" << e.iNumRefFrame << " profile=" << layer.uiProfileIdc
               << " AQ=" << e.bEnableAdaptiveQuant << " skip=" << e.bEnableFrameSkip << '\n';
-    if (e.iMultipleThreadIdc != workers || layer.sSliceArgument.uiSliceNum != static_cast<unsigned>(workers) ||
+    if ((automatic ? e.iMultipleThreadIdc < 1 || e.iMultipleThreadIdc > count : e.iMultipleThreadIdc != count) ||
+        layer.sSliceArgument.uiSliceNum != static_cast<unsigned>(count) ||
         layer.sSliceArgument.uiSliceMode != slices || e.iNumRefFrame != 1 ||
         e.iTemporalLayerNum != 1 || e.iSpatialLayerNum != 1 || e.bEnableFrameSkip ||
         e.iRCMode != rc || e.iComplexityMode != MEDIUM_COMPLEXITY ||

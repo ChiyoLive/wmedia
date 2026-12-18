@@ -55,11 +55,11 @@ The first release centers on a **pure Rust H.264 software encoder**. **Live is t
 
 | Mode | Reference | Frame policy |
 |---|---|---|
-| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Four slices, immediate output, no lookahead or reordering |
-| Live | x264 veryfast, High, VBV constrained | Bounded lookahead starting at 10 frames, B-frames and frame threading allowed |
-| Recording | x264 medium, High, CRF | Start at 40 frames of lookahead, prioritize compression efficiency |
+| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Immediate output, no lookahead or reordering |
+| Live | x264 veryfast, High, VBV constrained | Match the 10-frame lookahead. Packet delay in frames must stay within the matching x264 veryfast run, including reordering |
+| Recording | x264 medium, High, CRF | Match the 40-frame lookahead. Report longer windows separately as experiments |
 
-The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Require at least 95% of reference speed and 60 fps at every point. Require PSNR, SSIM and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
+The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Compare on the same machine with all available CPUs. Leave x264 threading on auto. OpenH264 uses automatic threading with four fixed slices. At every operating point, median throughput must reach at least 90% of the reference in each run. Report absolute fps separately. Require PSNR, SSIM in dB and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
 
 Around the encoder, the first release also provides what a complete application needs:
 

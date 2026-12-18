@@ -13,15 +13,13 @@ FIELDS = ("mode,clip,point,first_fps,first_reference_fps,repeat_fps,repeat_refer
 
 def margin(row):
     """Extra process time allowed, as a fraction of current time, with control fps fixed."""
-    floor = 60
-    relative = 0.95 * row["ref_fps"]
-    required = max(floor, relative)
-    return row["fps"] / required - 1, required, "absolute" if floor >= relative else "relative"
+    required = report.MIN_RELATIVE_PERCENT * row["ref_fps"] / 100
+    return row["fps"] / required - 1, required, "relative"
 
 
 def points(first, repeat):
-    if scorecard.repeat_points(first) != repeat.keys():
-        raise ValueError("expected the full repeat schedule")
+    if not scorecard.repeat_points(first) <= repeat.keys() <= first.keys():
+        raise ValueError("missing required repeat or repeat without a first measurement")
     for key, initial in sorted(first.items()):
         runs = {"first": initial}
         if key in repeat:

@@ -45,13 +45,15 @@ def inspect(log, mode, frames):
     return sizes, len(idrs), pictures.count(1)
 
 
-def control(binary, src, mode, preset, point, *, expected=None, pair=0):
+def control(binary, src, mode, preset, point, *, expected=None, pair=0, workers=None):
     source, w, h, fps, n = src
     rc = "qp" if mode == "recording" else "abr"
     cmd = [binary.resolve(), source.resolve(), w, h, fps.numerator, fps.denominator,
            n, mode, preset, rc, point]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("RUSTY_", "RFF_", "RS_H264_"))}
-    env["RUSTY_THREADS"] = "4"
+    env["RUSTY_THREADS"] = str(workers or 4)
+    schedule = f"batch-{workers}" if mode == "recording" else "stream-1"
+    tag = [f"rusty_h264/{preset}/{schedule}"] if workers is not None else []
     with tempfile.TemporaryDirectory() as tmp:
         cwd = Path(tmp)
         costs = tracks.timed(cmd, cwd, n, fps, env=env)
@@ -62,7 +64,7 @@ def control(binary, src, mode, preset, point, *, expected=None, pair=0):
         if expected is not None:
             if digest != expected:
                 raise ValueError("timed rusty_h264 stream differs from verified hash")
-            return row + costs + [""] * 7 + [digest]
+            return row + costs + [""] * 7 + tag + [digest]
         trace = subprocess.run(["ffmpeg", "-nostdin", "-nostats", "-hide_banner", "-xerror",
                                 "-i", "stream.264", "-c:v", "copy", "-bsf:v", "trace_headers",
                                 "-f", "null", "-"], cwd=cwd, text=True, stderr=subprocess.PIPE, check=True)
@@ -77,7 +79,23 @@ def control(binary, src, mode, preset, point, *, expected=None, pair=0):
         quality = tracks.verify(cwd, source.resolve(), w, h, fps, False)
         if not all(map(math.isfinite, quality)):
             raise ValueError("nonfinite decoded metrics")
-        return row + [""] * 7 + quality + [digest, idrs, bs, first, debt]
+        return row + [""] * 7 + quality + tag + [digest, idrs, bs, first, debt]
+
+
+def execution(candidates):
+    """Replay the verified worker and slice settings, including four-worker archives."""
+    labels = {row.get("execution") for row in candidates.values()}
+    if labels == {None}:
+        return SimpleNamespace(execution="fixed4", workers=None, slices=4, header=tracks.HEADER)
+    if len(labels) != 1:
+        raise ValueError("mixed candidate execution settings")
+    match = re.fullmatch(r"wmedia/(\d+)/(\d+)/(\d+)", labels.pop() or "")
+    if not match or not 1 <= int(match[1]) <= 255 or not 1 <= int(match[2]) <= 16:
+        raise ValueError("bad candidate execution settings")
+    cfg = SimpleNamespace(execution="machine", workers=int(match[1]), slices=int(match[2]),
+                          header=tracks.AUDITED_HEADER)
+    tracks.check_execution(cfg, candidates.values())
+    return cfg
 
 
 def baseline(path, mode, manifest):
@@ -110,25 +128,27 @@ def pin(folder, fields, files):
 
 def verify(args, sources, candidates, keys):
     out = args.directory
+    cfg = execution(candidates)
+    fields = cfg.header + list(EXTRA)
     verified = {}
     for i, key in enumerate(keys, 1):
         mode, clip, pt = key
         path = out / "points" / f"{clip}-{pt}.csv"
         if not path.exists():
-            row = control(args.control, sources[clip], mode, args.preset, pt)
-            confirm.write(path, QUALITY, [row])
+            row = control(args.control, sources[clip], mode, args.preset, pt, workers=cfg.workers)
+            confirm.write(path, fields, [row])
             print("quality", i, len(keys), args.preset, *key, flush=True)
         record, = report.rows(path)
-        if (tuple(record) != tuple(QUALITY) or (record["mode"], record["clip"], int(record["point"])) != key
+        if (tuple(record) != tuple(fields) or (record["mode"], record["clip"], int(record["point"])) != key
                 or record["side"] != "reference" or record["pair"] != "0"
                 or not re.fullmatch("[0-9a-f]{64}", record["sha256"])
                 or not all(math.isfinite(float(record[k])) for k in ("kbps", "psnr", "ssim", "vmaf"))
                 or float(record["kbps"]) <= 0):
             raise ValueError(f"invalid checkpoint for {key}")
         verified[key] = record
-    confirm.write(out / "control.csv", QUALITY, (r.values() for r in verified.values()))
-    confirm.write(out / "quality.csv", tracks.HEADER,
-                  ([r[k] for k in tracks.HEADER] for key in keys for r in (verified[key], candidates[key])))
+    confirm.write(out / "control.csv", fields, (r.values() for r in verified.values()))
+    confirm.write(out / "quality.csv", cfg.header,
+                  ([r[k] for k in cfg.header] for key in keys for r in (verified[key], candidates[key])))
     bd = subprocess.check_output([args.bd, "--full-precision", out / "quality.csv"], text=True)
     (out / "curves.csv").write_text(bd)
     return verified
@@ -137,8 +157,10 @@ def verify(args, sources, candidates, keys):
 def time_pairs(args, sources, candidates, keys, verified):
     out = args.directory
     tools, env = tracks.preset(args.candidate, args.mode)
-    config = SimpleNamespace(mode=args.mode, tools=tools, encoder=args.encoder, encoder_env=env,
-                             test="confirm", no_bframes=False, flat_b=False)
+    settings = execution(candidates)
+    config = SimpleNamespace(mode=args.mode, tools=tools, encoder=args.encoder,
+                             encoder_env=tracks.execution_env(settings, env), test="confirm",
+                             no_bframes=False, flat_b=False, **vars(settings))
 
     def run(key):
         mode, clip, pt = key
@@ -151,13 +173,14 @@ def time_pairs(args, sources, candidates, keys, verified):
                     raise ValueError(f"candidate hash changed at {key}")
             else:
                 row = control(args.control, src, mode, args.preset, pt,
-                              expected=verified[key]["sha256"], pair=idx // 2)
+                              expected=verified[key]["sha256"], pair=idx // 2, workers=settings.workers)
             yield row
 
     pin(out / "timed", [args.candidate],
         [args.encoder, tracks.PRESETS[args.candidate], out / "quality.csv", Path(confirm.__file__),
          Path(__file__).with_name("cpu_load.py")])
-    timed, logs = confirm.checkpoints(out / "timed", keys, run, args.busy_retries, out / "busy.log", "timing")
+    timed, logs = confirm.checkpoints(out / "timed", keys, run, args.busy_retries, out / "busy.log",
+                                     "timing", settings.header)
     quality = list(report.rows(out / "quality.csv"))
     for row in timed:
         key = row["mode"], row["clip"], int(row["point"])

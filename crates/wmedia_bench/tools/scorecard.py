@@ -2,8 +2,10 @@
 import argparse
 from collections import defaultdict
 import csv
+import json
 from math import isfinite
 from pathlib import Path
+import re
 from statistics import median
 import subprocess
 import sys
@@ -17,7 +19,10 @@ METRICS = ("psnr_percent", "ssim_percent", "vmaf_percent")
 FIELDS = ("mode,group,clip,content_id,category,width,height,fps,frames,points,verified,"
           "psnr_percent,ssim_percent,vmaf_percent,quality_ok,quality_issue,timed,repeated,missing_repeats,"
           "speed_passes,speed_ok,passed,min_fps,min_relative_percent,max_cpu_s_per_s,"
-          "max_rss_mib,max_p99_ms,max_late_percent,min_rate_delta_percent,max_rate_delta_percent").split(",")
+          "max_rss_mib,max_p99_ms,max_late_percent,min_rate_delta_percent,max_rate_delta_percent,"
+          "delay_points,max_delay_frames,max_reference_delay_frames,worst_delay_delta_frames,delay_ok,"
+          "control_thread_request,control_workers,control_lookahead_workers,wmedia_workers,wmedia_slices,"
+          "future_frames").split(",")
 
 
 def inputs(splits, manifest=tracks.DEFAULT):
@@ -79,7 +84,69 @@ def quality_issue(values, points, sides):
     return " / ".join(dict.fromkeys(bad))
 
 
-def score(modes, manifest, quality, curves, first, repeat, processes):
+def delay_points(records, quality, manifest, threads):
+    """Reject stale delay data even when a clip name and bitrate are reused."""
+    hashes = {(r["mode"], r["clip"], r["point"], r["side"]): r["sha256"] for r in quality}
+    checked = {}
+    for r in records:
+        m, c, point = r["mode"], r["clip"], r["point"]
+        key = (m, c, int(point))
+        n = int(r["frames"])
+        if (m != "live" or key in checked or c not in manifest or n != int(manifest[c]["frame_count"])
+                or r["x264_threads"] != threads or not re.fullmatch("[0-9a-f]{64}", r["probe_sha256"])
+                or any(r[f"{s}_sha256"] != hashes.get((m, c, point, s)) for s in ("wmedia", "reference"))):
+            raise ValueError(f"unexpected delay measurement {key}")
+        a, b = int(r["wmedia_delay"]), int(r["reference_delay"])
+        if (int(r["wmedia_pending"]) != min(n, tracks.LOOKAHEAD["live"] + 1)
+                or any(not 1 <= int(r[f"{s}_pending"]) <= age + 1 <= n
+                       for s, age in (("wmedia", a), ("reference", b)))):
+            raise ValueError(f"invalid delay or queue depth at {key}")
+        checked[key] = a, b
+    return checked
+
+
+def delay_policy(quality, policy):
+    """A copied quality table retains the control request even without the resume directory."""
+    requests = {r["execution"].split("/")[1] if r.get("execution", "").startswith("x264/") else "4"
+                for r in quality if r["mode"] == "live" and r["side"] == "reference"}
+    if len(requests) != 1:
+        raise ValueError("missing or mixed Live control policies")
+    request, = requests
+    if isinstance(policy, dict) and policy.get("x264_threads", request) != request:
+        raise ValueError("Live confirmation and quality thread policies differ")
+    return request
+
+
+def thread_settings(mode, sides):
+    """Show the actual policy alongside a pass, even after exporting the scorecard."""
+    rows = sides["reference"] + sides["wmedia"]
+    if not rows:
+        return [""] * 6
+    if not any("execution" in r for r in rows):
+        return ["archive-4", 4, "", 4, 4, tracks.LOOKAHEAD[mode]]
+    candidates, controls = set(), set()
+    for row in rows:
+        parts = (row.get("execution") or "").split("/")
+        if row["side"] == "wmedia" and len(parts) == 4 and parts[0] == "wmedia":
+            candidates.add(tuple(parts[1:3]))
+            depth = parts[3]
+        elif row["side"] == "reference" and mode == "zero" and len(parts) == 5 and parts[0] == "openh264":
+            controls.add((parts[1], parts[2], ""))
+            depth = parts[4]
+        elif row["side"] == "reference" and mode != "zero" and len(parts) == 6 and parts[0] == "x264":
+            controls.add(tuple(parts[1:4]))
+            depth = parts[4]
+        else:
+            raise ValueError("invalid execution settings")
+        if int(depth) != tracks.LOOKAHEAD[mode]:
+            raise ValueError("unmatched lookahead")
+    if len(controls) > 1 or len(candidates) > 1:
+        raise ValueError("mixed execution settings in the same curve")
+    return [*next(iter(controls), ("", "", "")), *next(iter(candidates), ("", "")), tracks.LOOKAHEAD[mode]]
+
+
+def score(modes, manifest, quality, curves, first, repeat, processes, delays=None):
+    delays = delays or {}
     expected = {(m, c): set(tracks.ladder(m, int(r["height"])))
                 for m in modes for c, r in manifest.items()}
     verified = defaultdict(list)
@@ -121,6 +188,8 @@ def score(modes, manifest, quality, curves, first, repeat, processes):
                      (k not in repeat or repeat[k]["speed_point_ok"]) for k in keys)
         speed_ok = passed == len(points)
         rows = [s[k] for s in (first, repeat) for k in keys if k in s]
+        delay = [delays[k] for k in keys if k in delays]
+        delay_ok = m != "live" or (len(delay) == len(keys) and all(a <= b for a, b in delay))
 
         def extreme(f, name):
             return f((r[name] for r in rows), default="")
@@ -129,10 +198,13 @@ def score(modes, manifest, quality, curves, first, repeat, processes):
                source["height"], source["fps"], source["frame_count"], len(points), len(complete),
                *(report.display_metric(None if v == "n/a" else float(v)) for v in values),
                int(quality_ok), issue, len(keys & first.keys()), len(keys & repeat.keys()), len(missed),
-               passed, int(speed_ok), int(quality_ok and speed_ok), extreme(min, "fps"),
+               passed, int(speed_ok), int(quality_ok and speed_ok and delay_ok), extreme(min, "fps"),
                extreme(min, "relative_percent"), extreme(max, "cpu_s_per_s"), extreme(max, "rss_mib"),
                extreme(max, "p99_ms"), max(late[m, c], default=""),
-               min(delta[m, c], default=""), max(delta[m, c], default="")]
+               min(delta[m, c], default=""), max(delta[m, c], default=""),
+               len(delay) if m == "live" else "", max((a for a, _ in delay), default=""),
+               max((b for _, b in delay), default=""), max((a - b for a, b in delay), default=""),
+               int(delay_ok) if m == "live" else "", *thread_settings(m, sides)]
 
 
 def main():
@@ -155,7 +227,13 @@ def main():
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(FIELDS)
     manifest = inputs(args.split, args.manifest)
-    for row in score(args.mode or ("zero", "live"), manifest, quality, curves, *summaries, processes):
+    path = folder / "delay.csv"
+    delays = {}
+    if path.exists():
+        stamp = folder / ".runs" / "inputs.json"
+        policy = json.loads(stamp.read_text())[1] if stamp.exists() else {}
+        delays = delay_points(report.rows(path), quality, manifest, delay_policy(quality, policy))
+    for row in score(args.mode or ("zero", "live"), manifest, quality, curves, *summaries, processes, delays):
         out.writerow(round(v, 3) if isinstance(v, float) else v for v in row)
 
 

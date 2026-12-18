@@ -14,6 +14,12 @@ use wmedia_h264_enc::{CodingTools, EncodingMode, H264Encoder, RateControl};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+const DEFAULT_WORKERS: u8 = if cfg!(all(feature = "rayon", not(target_arch = "wasm32"))) {
+    4
+} else {
+    1
+};
+
 struct Run {
     dir: PathBuf,
     size: Video,
@@ -34,6 +40,7 @@ struct Run {
     rdo: bool,
     angular: bool,
     slices: Option<std::num::NonZeroU8>,
+    workers: std::num::NonZeroU8,
     preset: String,
 }
 
@@ -154,13 +161,24 @@ impl Run {
             };
             H264Encoder::new(self.size, base, base, qp)?
         };
+        #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
+        if needs_bounded_pool(self) {
+            return Err("a bounded pool requires a native build with the rayon feature".into());
+        }
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-        if !matches!(mode, RateControl::Cqp(_)) && self.slices.is_some_and(|n| n.get() > 1) {
-            encoder.set_slice_pool(Some(std::sync::Arc::new(
-                rayon_core::ThreadPoolBuilder::new()
-                    .num_threads(4)
-                    .build()?,
-            )));
+        if !matches!(mode, RateControl::Cqp(_))
+            && self.slices.is_some_and(|n| {
+                n.get() > 1 || self.workers.get() > 1 || self.parallel_b || self.parallel_lookahead
+            })
+        {
+            let workers = usize::from(self.workers.get());
+            let pool = rayon_core::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()?;
+            if pool.current_num_threads() != workers {
+                return Err("unexpected slice pool size".into());
+            }
+            encoder.set_slice_pool(Some(std::sync::Arc::new(pool)));
         }
         encoder.set_encoding_mode(self.track)?;
         if self.angular {
@@ -193,6 +211,13 @@ impl Run {
             encoder.set_live_search_budget(self.live_budget)?;
         }
         let depth = self.track.lookahead();
+        if direct.is_some() {
+            eprintln!(
+                "track workers={} slices={} lookahead={depth}",
+                self.workers,
+                self.slices.map_or(1, |n| n.get())
+            );
+        }
         let mut submitted = std::collections::VecDeque::with_capacity(depth + 1);
         let mut pool = FramePool::new(self.size, depth + 1).ok_or("cannot allocate input")?;
         let source = self.dir.join("source.yuv");
@@ -1231,6 +1256,17 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(std::time::Duration::from_micros(micros))
         })
         .transpose()?;
+    let mut count = |key: &str, default: u8| -> Result<std::num::NonZeroU8> {
+        let Some(v) = options.remove(key) else {
+            return Ok(default.try_into()?);
+        };
+        if ip {
+            return Err("the I/P diagnostic uses one slice and one worker".into());
+        }
+        Ok(v.to_str().ok_or("invalid count")?.parse()?)
+    };
+    let slices = count("WMEDIA_BENCH_SLICES", if ip { 1 } else { 4 })?;
+    let workers = count("WMEDIA_BENCH_WORKERS", if ip { 1 } else { DEFAULT_WORKERS })?;
     if let Some(key) = options.keys().next() {
         return Err(format!("unknown benchmark option {key}").into());
     }
@@ -1266,11 +1302,8 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         mb_tree,
         rdo,
         angular,
-        slices: Some(if ip {
-            std::num::NonZeroU8::MIN
-        } else {
-            4.try_into()?
-        }),
+        slices: Some(slices),
+        workers,
         preset: String::new(),
     };
     let fps = run.encode(
@@ -1383,6 +1416,7 @@ fn main() -> Result<()> {
         rdo: false,
         angular: false,
         slices: high,
+        workers: DEFAULT_WORKERS.try_into()?,
         preset,
     };
     writeln!(
@@ -1450,6 +1484,15 @@ fn main() -> Result<()> {
         format!("psnr_percent,ssim_percent,vmaf_percent\n{psnr},{ssim},{vmaf}\n"),
     )?;
     Ok(())
+}
+
+// Without Rayon the native fallback spawns one scoped worker per additional
+// slice. An explicit one-worker budget cannot be honored by that fallback.
+#[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
+fn needs_bounded_pool(run: &Run) -> bool {
+    run.workers.get() > 1
+        || (run.slices.is_some_and(|n| n.get() > 1)
+            && env::var_os("WMEDIA_BENCH_WORKERS").is_some())
 }
 
 #[test]

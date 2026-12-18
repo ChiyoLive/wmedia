@@ -63,9 +63,9 @@ Use [rusty_tracks.py](../../tools/rusty_tracks.py) for a separate comparison of 
 | Live | High, 10 frames of lookahead, ABR | High, streaming ABR |
 | Recording | High, 40 frames of lookahead, CRF | High, whole-clip batch, QP with adaptive B selection up to three |
 
-Use I420, the original frame rate, a maximum IDR interval of 60 and level 5.2 on the external control. Keep the upstream configuration defaults for each profile except for the overrides in the [adapter](../../tools/rusty_control.rs). Both streaming modes require one nonempty access unit per input, no B pictures or lookahead and an empty final flush. Batch mode reads every input frame up front and enables the upstream temporal tools. Set `RUSTY_THREADS=4` for the batch worker limit. The streaming API encodes sequentially. wmedia uses its regular four slices. Memory use, parallel work and delay differ.
+Use I420, the original frame rate, a maximum IDR interval of 60 and level 5.2 on the external control. Keep the upstream configuration defaults for each profile except for the overrides in the [adapter](../../tools/rusty_control.rs). Both streaming modes require one nonempty access unit per input, no B pictures or lookahead and an empty final flush. Batch mode reads every input frame up front and enables the upstream temporal tools. The driver reads wmedia's verified worker and slice counts from the quality table. It sets `RUSTY_THREADS` to the same worker limit. The batch encoder can parallelize only across available GOPs. The streaming API encodes sequentially. A table from `--execution fixed4` uses the original four-worker setting for both. Memory use, parallel work and delay differ.
 
-Follow the [mac-dev3 quality procedure](dev3-quality.md#verification-and-reproduction) for the three wmedia tables. Put them in `$Q/$mode/quality.csv`. Include the 500 kbps Mini Metro point in Live. From the repository root run the following for the main inputs, then repeat with separate input and output directories and the motion manifest and cache. Only locked regression and development inputs are eligible.
+Prepare all three wmedia tables with the [whole-machine protocol](../tracks_protocol.md#complete-a-development-comparison). Put them in `$Q/$mode/quality.csv`. Include the 500 kbps Mini Metro point in Live. From the repository root run the following for the main inputs, then repeat with separate input and output directories and the motion manifest and cache. Only locked regression and development inputs are eligible.
 
 ```sh
 for mode in zero live recording; do
@@ -107,7 +107,7 @@ Use a combined quality table with both sides and the [refresh preset](refresh.md
 
 ### Recording on the same development inputs
 
-Keep a separate directory for each preset. The Recording ladder uses CRF 22, 27, 32 and 37. Both sides of the BD-rate comparison use actual output bitrates. The scorecard leaves the ABR target error columns empty. The usual speed floor, relative threshold, clip-level quality checks and independent repeats apply.
+Keep a separate directory for each preset. The Recording ladder uses CRF 22, 27, 32 and 37. Both sides of the BD-rate comparison use actual output bitrates. The scorecard leaves the ABR target error columns empty. Use the current relative speed threshold, clip-level quality checks and independent repeats. Reproduce historical data with `--execution fixed4` on both the quality and timing commands.
 
 Use the [release build](../freeze1/README.md) and the executable x264 control. For the mac-v1 baseline, `--pin-history` checks the fixed candidate hashes against R20 and uses the fixed and development x264 controls where available. It keeps a copy of the fresh x264 rows. Later candidate-only runs can use `--side candidate` in tracks and `--controls BASELINE/quality.csv` in the join.
 
@@ -115,11 +115,11 @@ Use the [release build](../freeze1/README.md) and the executable x264 control. F
 B=crates/wmedia_bench
 R=$(mktemp -d)
 for split in regression dev; do
-  python3 "$B/tools/tracks.py" recording quality --split "$split" --preset mac-v1 \
+  python3 "$B/tools/tracks.py" recording quality --execution fixed4 --split "$split" --preset mac-v1 \
     > "$R/recording-$split.csv" 2> "$R/recording-$split.log" || exit 1
 done
 python3 "$B/tools/join_quality.py" "$R" --mode recording --pin-history
-python3 "$B/tools/confirm.py" "$R" --preset mac-v1 --split regression --split dev
+python3 "$B/tools/confirm.py" "$R" --execution fixed4 --preset mac-v1 --split regression --split dev
 python3 "$B/tools/scorecard.py" "$R" --mode recording --split regression --split dev
 ```
 

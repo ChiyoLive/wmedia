@@ -36,6 +36,95 @@ class TrackTests(unittest.TestCase):
         self.args = SimpleNamespace(mode="live", tools="aq", encoder=Path("bench"),
                                     test="screen", flat_b=False, no_bframes=False)
 
+    def test_auto_preserves_the_rest_of_the_control(self):
+        def command():
+            return tracks.command(self.args, Path("sample.yuv"), 1080, 8_000_000, False,
+                                  width=1920, fps=60, frames=120)
+        fixed = command()
+        pos = fixed.index("--threads")
+        self.assertEqual(fixed[pos + 1], 4)
+        self.args.x264_threads = "auto"
+        self.assertEqual(command(), fixed[:pos] + fixed[pos + 2:])
+        self.args.x264_threads = "8"
+        self.assertEqual(command()[pos + 1], 8)
+
+    def test_default_uses_machine_and_archive_is_reproducible(self):
+        def config(execution="machine", **args):
+            parser = tracks.argparse.ArgumentParser()
+            tracks.add_execution_options(parser)
+            cfg = parser.parse_args(["--execution", execution])
+            vars(cfg).update(args)
+            tracks.resolve_execution(cfg, ["recording"])
+            return cfg
+
+        original = {"PATH": "sample"}
+        with patch.object(tracks, "available_cpus", return_value=8):
+            args = config()
+            self.assertEqual((args.x264_threads, args.workers, args.slices), ("auto", 8, 8))
+            self.assertEqual(tracks.execution_env(args, original),
+                             dict(original, WMEDIA_BENCH_WORKERS="8", WMEDIA_BENCH_SLICES="8"))
+            self.assertEqual(original, {"PATH": "sample"})
+            self.assertEqual(config(workers=32).slices, 16)
+            self.assertEqual(config(workers=8, slices=6).slices, 6)
+            archive = config("fixed4")
+            self.assertEqual((archive.x264_threads, archive.workers, archive.slices), ("4", 4, 4))
+            self.assertIs(tracks.execution_env(archive, original), original)
+            with self.assertRaises(ValueError):
+                config("fixed4", workers=8)
+            for flag, value in [("workers", 0), ("workers", 256), ("slices", 17), ("slices", -1)]:
+                with self.assertRaises(ValueError):
+                    config(**{flag: value})
+
+    def test_openh264_keeps_the_fixed_slice_count_with_auto_workers(self):
+        self.args.mode = "zero"
+        self.args.openh264 = Path("ohbench")
+        self.args.execution = "machine"
+        cmd = tracks.command(self.args, "src", 720, 2_000_000, False, width=1280, fps=60, frames=120)
+        self.assertEqual(cmd[5:], [1280, 60, 1, "auto"])
+        log = "v2.7.0 threads=4 slices=4 fps=60"
+        self.assertEqual(tracks.execution_tag(self.args, False, b"", log), "openh264/auto/4/4/0")
+        with self.assertRaises(ValueError):
+            tracks.execution_tag(self.args, False, b"", log.replace("slices=4", "slices=8"))
+        self.args.x264_threads = "auto"
+        with self.assertRaisesRegex(ValueError, "OpenH264"):
+            tracks.resolve_execution(self.args, ["zero"])
+
+    def test_apple_silicon_control_requires_native_simd_and_high_profile(self):
+        log = "using cpu capabilities: ARMv8 NEON DotProd\nprofile High, level 4.2, 4:2:0, 8-bit"
+        with (patch.object(tracks.sys, "platform", "darwin"),
+              patch.object(tracks.os, "uname", return_value=SimpleNamespace(machine="arm64"), create=True)):
+            tracks.check_x264_log(log)
+            for bad in (log.replace("NEON", "SSE2"), log.replace("High", "Main"),
+                        log.replace("ARMv8 NEON DotProd", "none!"), ""):
+                with self.assertRaises(ValueError):
+                    tracks.check_x264_log(bad)
+
+    def test_execution_readback_includes_lookahead_and_distinguishes_controls(self):
+        self.args.workers, self.args.slices, self.args.x264_threads = 8, 8, "auto"
+        line = "track workers=8 slices=8 lookahead=10"
+        self.assertEqual(tracks.execution_tag(self.args, True, b"", line), "wmedia/8/8/10")
+        for bad in (line.replace("workers=8", "workers=4"), line.replace("lookahead=10", "lookahead=11")):
+            with self.assertRaises(ValueError):
+                tracks.execution_tag(self.args, True, b"", bad)
+        sei = (b"\0x264 - core 164 - options: threads=12 lookahead_threads=4 rc_lookahead=10 "
+               b"mbtree=1 sliced_threads=0 bframes=3\0")
+        tag = tracks.x264_tag(sei, "live", "auto")
+        self.assertTrue(tag.startswith("x264/auto/12/4/10/"))
+        for mode, count, stream in [("live", "4", sei), ("recording", "auto", sei),
+                                    ("live", "auto", b""), ("live", "auto", sei.replace(b"mbtree=1", b"mbtree=0"))]:
+            with self.assertRaises(ValueError):
+                tracks.x264_tag(stream, mode, count)
+        self.args.execution = "machine"
+        control = dict(mode="live", side="reference", execution=tag)
+        tracks.check_execution(self.args, [control])
+        for stale in (dict(control, execution=""), dict(control, execution=tag.replace("auto", "4")),
+                      dict(control, side="wmedia", execution="wmedia/4/4/10")):
+            with self.assertRaises(ValueError):
+                tracks.check_execution(self.args, [stale])
+        self.args.execution = "fixed4"
+        with self.assertRaises(ValueError):
+            tracks.check_execution(self.args, [control])
+
     def test_locked_inputs_only_verify_the_requested_split(self):
         rows = {
             "excluded": dict(split="test"),
@@ -84,8 +173,18 @@ class TrackTests(unittest.TestCase):
                 tracks.main()
             self.assertEqual(exc.exception.code, 2)
 
+    def test_locked_extension_selection_is_development_only(self):
+        args = ["tracks", "live", "quality", "--clip", "mini-metro", "--split"]
+        with (patch("sys.argv", [*args, "dev", "--half-rate"]), redirect_stdout(StringIO()),
+              patch.object(tracks, "locked_inputs", return_value=[]) as inputs):
+            tracks.main()
+        self.assertEqual(inputs.call_args.args[2], {"mini-metro"})
+        for split in ["test", "validation"]:
+            with (patch("sys.argv", [*args, split]), redirect_stderr(StringIO()), self.assertRaises(SystemExit)):
+                tracks.main()
+
     def test_zero_uses_locked_width_and_exact_frame_rate(self):
-        args = ["tracks", "zero", "quality", "--split", "dev", "--openh264", "ohbench",
+        args = ["tracks", "zero", "quality", "--execution", "fixed4", "--split", "dev", "--openh264", "ohbench",
                 "--preset", "mac-v1"]
         output = StringIO()
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):

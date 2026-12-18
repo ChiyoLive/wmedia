@@ -25,6 +25,120 @@ HEADER = ("mode,clip,point,side,pair,kbps,filler_kbps,wall_fps,cpu_s_per_s,rss_m
           "encode_fps,p95_ms,p99_ms,late,psnr,ssim,vmaf,sha256").split(",")
 
 
+AUDITED_HEADER = HEADER[:-1] + ["execution", "sha256"]
+LOOKAHEAD = {"zero": 0, "live": 10, "recording": 40}
+
+
+def add_execution_options(parser):
+    parser.add_argument("--execution", choices=("machine", "fixed4"), default="machine",
+                        help="use available CPUs and automatic controls, or replay the four-worker archive")
+    parser.add_argument("--x264-threads", type=thread_count,
+                        help="override the buffered control with auto or a positive count")
+    parser.add_argument("--workers", type=int, help="override the candidate Rayon pool size")
+    parser.add_argument("--slices", type=int, help="override independent slices per candidate picture")
+
+
+def thread_count(value):
+    if value == "auto":
+        return value
+    if value.isascii() and value.isdecimal() and 1 <= int(value) <= 255:
+        return str(int(value))
+    raise argparse.ArgumentTypeError("expected auto or a thread count in 1..255")
+
+
+def available_cpus():
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return getattr(os, "process_cpu_count", os.cpu_count)() or 1
+
+
+def resolve_execution(args, modes):
+    """Resolve once per invocation. Persist actual counts on resume, including auto defaults."""
+    if args.x264_threads is not None and set(modes) == {"zero"}:
+        raise ValueError("ZeroLatency uses OpenH264")
+    if args.execution == "fixed4" and any(v is not None for v in (args.x264_threads, args.workers, args.slices)):
+        raise ValueError("fixed4 replays the original settings without overrides")
+    fixed = args.execution == "fixed4"
+    args.x264_threads = args.x264_threads or ("4" if fixed else "auto")
+    if args.workers is None:
+        args.workers = 4 if fixed else min(255, available_cpus())
+    if args.slices is None:
+        args.slices = min(args.workers, 16)
+    if not 1 <= args.workers <= 255 or not 1 <= args.slices <= 16:
+        raise ValueError("expected 1..255 workers and 1..16 slices")
+
+
+def execution_env(args, env):
+    """Only the candidate sees these settings. Keep old binaries usable in fixed4."""
+    if args.execution == "fixed4":
+        return env
+    return {**(os.environ if env is None else env), "WMEDIA_BENCH_WORKERS": str(args.workers),
+            "WMEDIA_BENCH_SLICES": str(args.slices)}
+
+
+def execution_tag(args, ours, stream, log):
+    """Read back the actual execution settings for each new quality and speed row."""
+    if ours:
+        match = re.search(r"^track workers=(\d+) slices=(\d+) lookahead=(\d+)$", log, re.M)
+        expected = (args.workers, args.slices, LOOKAHEAD[args.mode])
+        if not match or tuple(map(int, match.groups())) != expected:
+            raise ValueError("candidate worker, slice or lookahead mismatch")
+        return f"wmedia/{args.workers}/{args.slices}/{LOOKAHEAD[args.mode]}"
+    if args.mode == "zero":
+        match = re.search(r"^v2\.7\.0 threads=(\d+) slices=4 ", log, re.M)
+        if not match or not 1 <= int(match[1]) <= 4:
+            raise ValueError("unexpected OpenH264 configuration")
+        return f"openh264/auto/{match[1]}/4/0"
+    check_x264_log(log)
+    return x264_tag(stream, args.mode, args.x264_threads, diagnostic=(
+        args.no_bframes or args.flat_b or getattr(args, "no_mbtree", False)))
+
+
+def check_x264_log(log):
+    """Check the runtime path as well as the configured CLI options."""
+    caps = re.search(r"using cpu capabilities: (.+)", log)
+    if not caps or "none!" in caps[1]:
+        raise ValueError("missing x264 CPU optimizations")
+    if sys.platform == "darwin" and os.uname().machine == "arm64" and "NEON" not in caps[1].split():
+        raise ValueError("missing native NEON path for x264 on Apple Silicon")
+    if not re.search(r"profile High, level .*4:2:0, 8-bit", log):
+        raise ValueError("expected x264 High 8-bit 4:2:0")
+
+
+def x264_tag(stream, mode, requested, *, diagnostic=False):
+    # The CLI includes a printable settings record in a user-data SEI. Its
+    # options are stable even when threaded ABR produces different pictures.
+    match = re.search(rb"x264 - core [^\x00]+", stream[:8192])
+    if not match:
+        raise ValueError("missing x264 settings")
+    fields = dict(re.findall(r"\b([a-z0-9_]+)=(\S+)", match[0].decode("ascii")))
+    actual, workers = int(fields.get("threads", 0)), int(fields.get("lookahead_threads", -1))
+    depth = int(fields.get("rc_lookahead", 0))
+    if actual < 1 or workers < 0 or (requested != "auto" and int(requested) != actual):
+        raise ValueError("unexpected x264 thread count")
+    if not diagnostic and (depth != LOOKAHEAD[mode] or fields.get("mbtree") != "1"
+                           or fields.get("bframes") != "3" or fields.get("sliced_threads") != "0"):
+        raise ValueError("unexpected x264 lookahead, MB-tree, B-frame or threading policy")
+    return f"x264/{requested}/{actual}/{workers}/{depth}/{hashlib.sha256(match[0]).hexdigest()}"
+
+
+def check_execution(args, rows):
+    """Reject mismatched inputs before starting a costly confirmation or delay run."""
+    for row in rows:
+        tag = row.get("execution", "")
+        mode = row["mode"]
+        if args.execution == "fixed4":
+            ok = "execution" not in row
+        elif row["side"] == "wmedia":
+            ok = tag == f"wmedia/{args.workers}/{args.slices}/{LOOKAHEAD[mode]}"
+        elif mode == "zero":
+            ok = re.fullmatch("openh264/auto/[1-4]/4/0", tag or "")
+        else:
+            ok = re.fullmatch(rf"x264/{args.x264_threads}/[1-9]\d*/\d+/{LOOKAHEAD[mode]}/[a-f0-9]{{64}}", tag or "")
+        if not ok:
+            raise ValueError(f"execution settings differ for {mode} {row['side']} (use --execution fixed4 for archives)")
+
+
 def preset(name, mode, *, omit=()):
     """Return the tool string and a fresh environment for the candidate only."""
     if any(k.startswith("WMEDIA_BENCH_") for k in os.environ):
@@ -100,8 +214,11 @@ def command(args, source, height, point, ours, *, width, fps, frames):
                 geometry_arg(width, height, fps), frames, source] + (["--verify"] if args.test == "quality" else [])
     if args.mode == "zero":
         cmd = [args.openh264.resolve(), source, height, point, frames]
-        if geometry_arg(width, height, fps) != height:
+        auto = getattr(args, "execution", None) == "machine"
+        if auto or geometry_arg(width, height, fps) != height:
             cmd.extend([width, fps.numerator, fps.denominator])
+        if auto:
+            cmd.append("auto")
         return cmd
     rc = (["--preset", "medium", "--crf", point] if args.mode == "recording" else
           ["--preset", "veryfast", "--bitrate", point//1000, "--vbv-maxrate",
@@ -111,7 +228,9 @@ def command(args, source, height, point, ours, *, width, fps, frames):
         extra = ["--ref", 1, "--bframes", 1, "--b-pyramid", "none"]
     if getattr(args, "no_mbtree", False):
         extra.append("--no-mbtree")
-    return ["x264", *rc, *extra, "--profile", "high", "--threads", 4, "--keyint", 60,
+    count = getattr(args, "x264_threads", "4")
+    threading = [] if count == "auto" else ["--threads", int(count)]
+    return ["x264", *rc, *extra, "--profile", "high", *threading, "--keyint", 60,
             "--input-csp", "i420", "--fps", fps, "--input-res", f"{width}x{height}",
             "--frames", frames, "--no-progress", "-o", "stream.264", source]
 
@@ -202,6 +321,9 @@ def measure(args, source, height, point, ours, pair, *, width=None, fps=60, fram
         env = getattr(args, "encoder_env", None) if ours else None
         resource = timed(cmd, cwd, frames, fps, env=env)
         stream = (cwd / "stream.264").read_bytes()
+        tag = []
+        if getattr(args, "execution", None) == "machine":
+            tag.append(execution_tag(args, ours, stream, (cwd / "tool.log").read_text()))
         latency = cwd / "latency.csv"
         times = [""] * 4
         if ours or args.mode == "zero":
@@ -210,11 +332,13 @@ def measure(args, source, height, point, ours, pair, *, width=None, fps=60, fram
             ns = sorted(int(r["encode_ns"]) for r in rows)
             latency_ns = sorted(int(r.get("latency_ns", r["encode_ns"])) for r in rows)
             depth = max(int(r.get("in_flight",1)) for r in rows)
-            if depth != {"zero":1, "live":11, "recording":41}[args.mode]:
+            if depth != min(frames, LOOKAHEAD[args.mode] + 1):
                 raise ValueError("wrong queue depth")
             print(f"max_in_flight={depth}", file=sys.stderr)
             if len(ns) != frames or sum(int(r["packet_bytes"]) for r in rows) != len(stream):
                 raise ValueError("packet count or length")
+            if ours and getattr(args, "packet_observer", None) is not None:
+                args.packet_observer(rows)
             if ours and args.mode in ("live", "zero"):
                 check_live_budget(rows, point, fps)
             times = [frames*1e9/sum(ns), latency_ns[(frames*95-1)//100]/1e6,
@@ -230,7 +354,7 @@ def measure(args, source, height, point, ours, pair, *, width=None, fps=60, fram
             label = "x264-flat"
         return [args.mode, source.stem, point, label, pair,
                 float(len(stream)*8*fps/(frames*1000)), float(filler*8*fps/(frames*1000)),
-                *resource, *times, *metrics,
+                *resource, *times, *metrics, *tag,
                 hashlib.sha256(stream).hexdigest()]
 
 
@@ -251,6 +375,7 @@ def main():
     parser.add_argument("test", choices=["screen", "quality", "confirm"])
     parser.add_argument("inputs", type=Path, nargs="*")
     parser.add_argument("--split", choices=SPLITS, help="use the locked corpus at native rates")
+    parser.add_argument("--clip", help="one locked development or regression clip for an extra point")
     parser.add_argument("--manifest", type=Path, help="recipe with a matching .lock.csv for --split")
     parser.add_argument("--root", type=Path, help="prepared corpus cache for --split")
     parser.add_argument("--keep-going", action="store_true",
@@ -260,6 +385,7 @@ def main():
     parser.add_argument("--frames", type=int, help="consecutive frames per file (default 120)")
     parser.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
     parser.add_argument("--openh264", type=Path)
+    add_execution_options(parser)
     parser.add_argument("--side", choices=["reference", "candidate", "both"], default="both")
     settings = parser.add_mutually_exclusive_group()
     settings.add_argument("--tools", default="aq")
@@ -293,15 +419,23 @@ def main():
             args.tools, args.encoder_env = preset(args.preset, args.mode)
         except ValueError as exc:
             parser.error(str(exc))
+    try:
+        resolve_execution(args, [args.mode])
+        args.encoder_env = execution_env(args, getattr(args, "encoder_env", None))
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.point is not None and (args.test != "confirm" or len(args.inputs) != 1
                                    or args.side != "both" or args.keep_going):
         parser.error("--point requires confirm with one file, both sides and no --keep-going")
     if args.load_log and (args.test == "quality" or args.keep_going):
         parser.error("--load-log requires timing groups without --keep-going")
+    if args.clip and args.split not in ("regression", "dev"):
+        parser.error("--clip requires --split regression or --split dev")
     if args.split:
         if args.inputs or args.format or args.frames is not None:
             parser.error("--split excludes files, --format and --frames")
         inputs = locked_inputs(args.split, (args.root or corpus.cache_root()).expanduser(),
+                               {args.clip} if args.clip else None,
                                manifest=args.manifest or DEFAULT)
     else:
         if not args.inputs or args.root or args.manifest:
@@ -314,11 +448,11 @@ def main():
         parser.error("zero needs --openh264 PATH")
     guard = LoadGuard(args.load_log) if args.load_log else None
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(HEADER)
+    writer.writerow(AUDITED_HEADER if args.execution == "machine" else HEADER)
     failures = 0
     for path, width, height, fps, frames in inputs:
         if frames < 41:
-            parser.error("need at least 41 frames for queue depth checks")
+            parser.error("the track protocol uses clips of at least 41 frames")
         if path.stat().st_size != width*height*3//2*frames:
             raise ValueError(f"{path} must be {frames} I420 frames")
         grid = CRF_TAIL if args.crf_tail else ladder(args.mode, height, half_rate=args.half_rate)

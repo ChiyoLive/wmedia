@@ -22,7 +22,7 @@ def measurements(args, source, point, hashes):
                              width=width, fps=fps, frames=frames)
         if (ours or args.mode == "zero") and row[-1] != hashes[row[3]]:
             raise ValueError(f"stream hash mismatch: {row[:4]}")
-        # Retain full process throughput for the 60 fps and 95% checks.
+        # Compare the two process medians before rounding.
         yield row
 
 
@@ -47,7 +47,7 @@ def write(path, header, rows):
     tmp.replace(path)
 
 
-def checkpoints(work, ordered, run, retries, busy, label):
+def checkpoints(work, ordered, run, retries, busy, label, header=tracks.HEADER):
     """Checkpoint an accepted group atomically. Audit all attempts on every resume."""
     work.mkdir(parents=True, exist_ok=True)
     timed = []
@@ -61,7 +61,7 @@ def checkpoints(work, ordered, run, retries, busy, label):
                 index += 1
             guard = LoadGuard(log)
             rows = guarded(guard, key, lambda: run(key), retries, busy)
-            write(path, tracks.HEADER, rows)
+            write(path, header, rows)
             print(label, i + 1, len(ordered), *key, flush=True)
         timed.extend(report.rows(path))
     logs = [r for path in sorted(work.glob("*.load")) for r in report.rows(path)]
@@ -74,12 +74,13 @@ def sweep(folder, stage, keys, sources, configs, verified, quality, curves, retr
         return measurements(configs[mode], sources[clip], point, verified[key])
 
     ordered = sorted(keys, key=lambda k: (k[1], -k[2], k[0]))
+    header = tracks.AUDITED_HEADER if "execution" in quality[0] else tracks.HEADER
     timed, logs = checkpoints(folder / ".runs" / stage, ordered, run, retries,
-                              folder / f"{stage}-busy.log", stage)
+                              folder / f"{stage}-busy.log", stage, header)
     summary = scorecard.speed_rows(quality, curves, timed, logs)
     if summary.keys() != set(ordered):
         raise ValueError(f"wrong {stage} coverage")
-    write(folder / f"{stage}.csv", tracks.HEADER, (r.values() for r in timed))
+    write(folder / f"{stage}.csv", header, (r.values() for r in timed))
     write(folder / f"{stage}-load.csv", logs[0], (r.values() for r in logs))
     return summary
 
@@ -94,6 +95,7 @@ def main():
     parser.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
     parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
     parser.add_argument("--openh264", type=Path)
+    tracks.add_execution_options(parser)
     parser.add_argument("--busy-retries", type=int, default=0, help="retry only after load-guard timeouts")
     args = parser.parse_args()
     if args.busy_retries < 0 or len(args.split) != len(set(args.split)):
@@ -115,13 +117,22 @@ def main():
     configs = {}
     files = [args.encoder, args.bd, table, tracks.PRESETS[args.preset], args.manifest,
              args.manifest.with_suffix(".lock.csv")]
-    for mode in sorted({m for m, _, _ in verified}):
+    modes = sorted({m for m, _, _ in verified})
+    try:
+        tracks.resolve_execution(args, modes)
+        tracks.check_execution(args, quality)
+    except ValueError as exc:
+        parser.error(str(exc))
+    for mode in modes:
         if mode == "zero" and not args.openh264:
             parser.error("zero requires --openh264")
         files.append(args.openh264 if mode == "zero" else Path(shutil.which("x264") or "x264"))
         tools, env = tracks.preset(args.preset, mode)
+        env = tracks.execution_env(args, env)
         configs[mode] = SimpleNamespace(mode=mode, tools=tools, encoder_env=env, test="confirm",
                                         encoder=args.encoder, openh264=args.openh264,
+                                        x264_threads=args.x264_threads, execution=args.execution,
+                                        workers=args.workers, slices=args.slices,
                                         no_bframes=False, flat_b=False)
     valid = scorecard.inputs(args.split, args.manifest)
     if not verified or any(clip not in valid for _, clip, _ in verified):
@@ -129,7 +140,8 @@ def main():
     # A changed driver or repeat policy also starts a different experiment.
     files.extend(Path(module.__file__) for module in (tracks, tracks.corpus, report, scorecard))
     files.extend((Path(__file__), Path(__file__).with_name("cpu_load.py")))
-    digest = [sorted(args.split), *[tracks.corpus.digest(p) for p in files]]
+    policy = {k: getattr(args, k) for k in ("execution", "x264_threads", "workers", "slices")}
+    digest = [sorted(args.split), policy, *[tracks.corpus.digest(p) for p in files]]
     work = folder / ".runs"
     work.mkdir(exist_ok=True)
     stamp = work / "inputs.json"

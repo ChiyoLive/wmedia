@@ -113,6 +113,9 @@ def main(argv=None):
         parser.error("no clips in the selected splits")
     folder = args.directory
     table, failed = collect(folder, manifest, args.mode or ("zero", "live"), args.controls)
+    formats = {"execution" in r for r in table.values()}
+    if len(formats) > 1 or (True in formats and args.pin_history):
+        parser.error("cannot mix automatic and historical rows, replay archives with --execution fixed4")
 
     def curves(path, output):
         with (folder / output).open("w") as out:
@@ -125,7 +128,7 @@ def main(argv=None):
             path = Path(tmp) / "fresh.csv"
             write(path, tracks.HEADER, {**table, **fresh})
             curves(path, "fresh-curves.csv")
-    write(folder / "quality.csv", tracks.HEADER, table)
+    write(folder / "quality.csv", tracks.AUDITED_HEADER if True in formats else tracks.HEADER, table)
     write(folder / "failures.csv", FAILURE, failed)
     curves(folder / "quality.csv", "curves.csv")
     print(len(table), "verified rows,", len(failed), "recorded failures")

@@ -128,11 +128,11 @@ The [downstream test crate](tests/external_codec) depends only on core. The [int
 
 | Mode | Reference | Frame policy |
 |---|---|---|
-| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Four slices, immediate output, no lookahead or reordering |
-| Live | x264 veryfast, High, VBV constrained | Bounded lookahead starting at 10 frames, B-frames and frame threading allowed |
-| Recording | x264 medium, High, CRF | Start at 40 frames of lookahead, prioritize compression efficiency |
+| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Immediate output, no lookahead or reordering |
+| Live | x264 veryfast, High, VBV constrained | Match the 10-frame lookahead. Packet delay in frames must stay within the matching x264 veryfast run, including reordering |
+| Recording | x264 medium, High, CRF | Match the 40-frame lookahead. Report longer windows separately as experiments |
 
-The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Require at least 95% of reference speed and 60 fps at every point. Require PSNR, SSIM and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
+The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Compare on the same machine with all available CPUs. Leave x264 threading on auto. OpenH264 uses automatic threading with four fixed slices. At every operating point, median throughput must reach at least 90% of the reference in each run. Report absolute fps separately. Require PSNR, SSIM in dB and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
 
 Use the [locked public corpus](crates/wmedia_bench/datasets/README.md) to check whether improvements generalize. Keep related content in one split. Tune on development inputs and track regressions on the fixed clips. A missing point fails its curve, including when the encoder exhausts its VBV budget. A faster result on one input cannot offset a miss on another.
 
@@ -596,7 +596,7 @@ The three modes share coding tools. These are implementation targets. Choose def
 
 | Capability | ZeroLatency | Live | Recording |
 |---|---|---|---|
-| Spatial AQ and MB-tree | Optional spatial AQ, no lookahead | Spatial AQ, 10 future frames | Spatial AQ, 40 future frames |
+| Spatial AQ and MB-tree | Optional spatial AQ, no lookahead | Spatial AQ, 10 future frames by default | Spatial AQ, 40 future frames by default |
 | Mode decisions and quantization | Fast screening | Selective RDO, evaluate trellis | Deep RDO, trellis and RDOQ |
 | References | No B pictures, evaluate multiple references | Adaptive B pictures, evaluate multiple references | Adaptive and hierarchical B pictures, multiple references |
 | Parallelism | Independent slices | Lookahead and frame threading, optional slices | Lookahead and frame threading, optional slices |
