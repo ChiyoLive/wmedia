@@ -212,6 +212,29 @@ class TrackTests(unittest.TestCase):
                 tracks.main()
             inputs.assert_not_called()
 
+    def test_crf_tail_repeats_the_endpoint_only_in_development_quality(self):
+        self.assertEqual(tracks.ladder("recording", 1080), [22, 27, 32, 37])
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "small.yuv"
+            path.write_bytes(bytes(64 * 64 * 3 // 2 * 41))
+            cmd = ["tracks", "recording", "quality", str(path), "--format", "64x64@25",
+                   "--frames", "41", "--side", "candidate", "--crf-tail"]
+            with (patch("sys.argv", cmd), redirect_stdout(StringIO()),
+                  patch.object(tracks, "measure", return_value=[1]) as measure):
+                tracks.main()
+            self.assertEqual([call.args[3:5] for call in measure.call_args_list],
+                             [(37, True), (42, True), (47, True)])
+        for mode, test, side, split in (("live", "quality", "candidate", "dev"),
+                                       ("recording", "confirm", "candidate", "dev"),
+                                       ("recording", "quality", "both", "dev"),
+                                       ("recording", "quality", "candidate", "validation"),
+                                       ("recording", "quality", "candidate", "test")):
+            args = ["tracks", mode, test, "--side", side, "--split", split, "--crf-tail"]
+            with (patch("sys.argv", args), redirect_stderr(StringIO()),
+                  patch.object(tracks, "locked_inputs") as inputs, self.assertRaises(SystemExit)):
+                tracks.main()
+            inputs.assert_not_called()
+
     def test_keep_going_emits_no_placeholder_and_still_fails(self):
         with TemporaryDirectory() as tmp:
             source = Path(tmp) / "small.yuv"

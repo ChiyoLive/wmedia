@@ -112,7 +112,7 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_ZERO_MVD_QP` | Minimum macroblock QP (0–51) to include the original whole-block predictor in High P mode decision when the inferred P_Skip vector is zero. Off when unset |
 | `WMEDIA_BENCH_STRUCTURAL_RDO` | Contrast normalization of reconstructed luma AC error, 0 (default) to 16 (full weight). Requires RDO |
 | `WMEDIA_BENCH_TEMPORAL_SEED` | Set to `1` to trace P search seeds through the queued motion fields. Requires temporal AQ |
-| `WMEDIA_BENCH_TREE_ALLOCATION` | Set to `log` for longer propagation and two QP steps per doubling of effective dependency. Adds two to picture offsets so one full future use is neutral. Requires temporal AQ. Unset keeps the original three thresholds |
+| `WMEDIA_BENCH_TREE_ALLOCATION` | Set to `log` for [logarithmic allocation](results/diagnostics/allocation.md) with longer propagation and two QP steps per doubling of effective dependency. Adds two to picture offsets so one full future use is neutral. Requires temporal AQ. Unset keeps the original three thresholds |
 | `WMEDIA_BENCH_BALANCE_SLICES` | Set to `1` to choose row boundaries by sampled IDR texture. Keeps the configured number of slices. Off when unset |
 | `WMEDIA_BENCH_CONTRAST_AQ` | Set to `1` for larger spatial QP offsets on slices with sustained contrast. Requires variance AQ |
 | `WMEDIA_BENCH_SATD_REFINEMENT` | Test axial quarter samples when whole-block SATD exceeds this multiple of the bit price. Zero tests every nonzero cost after early exits. Requires High profile, subpixel search and mode decision |
@@ -209,9 +209,26 @@ python3 "$B/tools/quality_delta.py" recording old-rec/quality.csv new-rec/qualit
 
 Use `--shared-quality` when the builds cover different parts of the control curve. It fits each curve on its original samples and integrates all three over the same quality interval for each clip and metric. The output includes the interval, the percentage of the control's quality span it covers, and the BD-rates for old versus control, new versus control and new versus old. For example, moving from 50% to 20% excess rate saves 20% of the old stream's bits on that interval. Missing overlap or an invalid curve yields `n/a`. Keep the original two-curve scores for the acceptance gate.
 
-This reports the candidate's mean quality change over the shared log-bitrate interval in PSNR dB, SSIM dB and VMAF points. Positive values favour the candidate. The tool interpolates quality as a function of log bitrate with shape-preserving cubics. It requires four or more strictly monotone points on each curve and reports `n/a` for invalid curves or no interval in common. Always inspect the measured rate ranges too. The [track gates](results/tracks_protocol.md) continue to use the default BD-rate calculation.
+`track_bd --quality-delta` reports the candidate's mean quality change over the shared log-bitrate interval in PSNR dB, SSIM dB and VMAF points. Positive values favour the candidate. The tool interpolates quality as a function of log bitrate with shape-preserving cubics. It requires four or more strictly monotone points on each curve and reports `n/a` for invalid curves or no interval in common. Always inspect the measured rate ranges too. The [track gates](results/tracks_protocol.md) continue to use the default BD-rate calculation.
 
-The last command gives each work one vote. It averages the measured-rate differences across the supplied windows and resolutions of each locked `content_id`, then reports the median across works. Supply `--manifest "$B/datasets/motion-dev.csv"` for the motion supplement. A missing metric in any window leaves that work out of that metric only. Check `valid_contents` against `contents`. The two omission columns show the range of medians after leaving out any one valid work. This measures sensitivity to individual works within the sample. It cannot estimate performance on unseen material. The clip-level gates still apply separately.
+`--by-content` gives each work one vote. It averages the measured-rate differences across the supplied windows and resolutions of each locked `content_id`, then reports the median across works. Supply `--manifest "$B/datasets/motion-dev.csv"` for the motion supplement. A missing metric in any window leaves that work out of that metric only. Check `valid_contents` against `contents`. The two omission columns show the range of medians after leaving out any one valid work. This measures sensitivity to individual works within the sample. It cannot estimate performance on unseen material. The clip-level gates still apply separately.
+
+### Recording at lower bitrates
+
+For a separate development check, run each candidate at CRF 37, 42 and 47. Use the encoder, preset and inputs from its original four-point sweep. For example, with two preset names and binaries already selected, run the following from the workspace root.
+
+```sh
+B=crates/wmedia_bench
+python3 "$B/tools/tracks.py" recording quality --split dev --side candidate --crf-tail \
+  --encoder "$OLD_BIN" --preset "$OLD_PRESET" > target/old-tail.csv
+python3 "$B/tools/tracks.py" recording quality --split dev --side candidate --crf-tail \
+  --encoder "$NEW_BIN" --preset "$NEW_PRESET" > target/new-tail.csv
+python3 "$B/tools/quality_delta.py" recording old-rec/quality.csv new-rec/quality.csv \
+  --shared-quality target/release/examples/track_bd \
+  --crf-tail target/old-tail.csv target/new-tail.csv > target/ranges.csv
+```
+
+The two supplemental files must cover the same clips. They may cover a subset of the original sweeps. Each CRF 37 stream must match its original SHA-256 digest, bitrate and quality measurements. The output compares the selected clips with four, five and six candidate points, identified by `last_crf`. The control keeps its original four points. Inspect both the shared coverage and the change in BD-rate. Additional samples also affect interpolation near CRF 37. Keep the supplements outside the acceptance reports.
 
 ## Rate convergence and allocation checks
 

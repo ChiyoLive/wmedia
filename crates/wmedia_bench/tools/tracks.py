@@ -19,6 +19,8 @@ PRESETS = {name: Path(__file__).resolve().parents[1] / "presets" / f"{name}.json
            for name in ("mac-v1", "mac-lean", "mac-refresh", "mac-spatial", "mac-angles",
                         "mac-live", "mac-recording", "mac-dev2")}
 MODES = ("zero", "live", "recording")
+RECORDING_CRF = (22, 27, 32, 37)
+CRF_TAIL = (RECORDING_CRF[-1], 42, 47)
 HEADER = ("mode,clip,point,side,pair,kbps,filler_kbps,wall_fps,cpu_s_per_s,rss_mib,"
           "encode_fps,p95_ms,p99_ms,late,psnr,ssim,vmaf,sha256").split(",")
 
@@ -234,7 +236,7 @@ def ladder(mode, height, *, half_rate=False):
     if mode == "recording":
         if half_rate:
             raise ValueError("half-rate stress requires an ABR ladder")
-        return [22, 27, 32, 37]
+        return list(RECORDING_CRF)
     unit = 1_000_000 if height <= 720 else 2_000_000
     if half_rate:
         return [unit // 2]
@@ -263,6 +265,8 @@ def main():
     diagnostic = parser.add_mutually_exclusive_group()
     diagnostic.add_argument("--half-rate", action="store_true",
                             help="stress ABR at half the lowest target, separate from the ladder")
+    diagnostic.add_argument("--crf-tail", action="store_true",
+                            help="check Recording quality at CRF 37, 42 and 47 separately")
     diagnostic.add_argument("--no-bframes", action="store_true",
                             help="diagnostic x264 quality sweep with --bframes 0")
     diagnostic.add_argument("--flat-b", action="store_true",
@@ -273,6 +277,9 @@ def main():
     if args.half_rate and (args.test != "quality" or args.mode == "recording"
                            or args.split in ("validation", "test")):
         parser.error("--half-rate requires a Zero or Live development quality run")
+    if args.crf_tail and (args.test != "quality" or args.mode != "recording"
+                          or args.side != "candidate" or args.split in ("validation", "test")):
+        parser.error("--crf-tail requires Recording development quality with --side candidate")
     if args.preset:
         try:
             args.tools, args.encoder_env = preset(args.preset, args.mode)
@@ -306,7 +313,7 @@ def main():
             parser.error("need at least 41 frames for queue depth checks")
         if path.stat().st_size != width*height*3//2*frames:
             raise ValueError(f"{path} must be {frames} I420 frames")
-        grid = ladder(args.mode, height, half_rate=args.half_rate)
+        grid = CRF_TAIL if args.crf_tail else ladder(args.mode, height, half_rate=args.half_rate)
         if args.point is not None:
             if args.point not in grid:
                 parser.error(f"--point must be one of {grid}")

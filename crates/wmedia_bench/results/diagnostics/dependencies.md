@@ -1,6 +1,6 @@
 # Which parts of temporal analysis save bits?
 
-[Recording controls](tool-sensitivity.md) · [Search baseline](search.md) · [Earlier I/P results](../tree_review.md) · [Measurement protocol](../tracks_protocol.md)
+[Recording controls](tool-sensitivity.md) · [Search baseline](search.md) · [Earlier I/P results](../tree_review.md) · [Logarithmic allocation](allocation.md) · [Measurement protocol](../tracks_protocol.md)
 
 The largest single switch in the x264 CLI screen was MB-tree. Removing temporal QP adjustments from our Recording build also hurt SSIM on all ten clips, by a much smaller amount. The tree supplies motion information as well. For example, Dream lost only 0.15% from removing the QP map and 8.37% from removing the whole path.
 

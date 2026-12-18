@@ -46,6 +46,39 @@ class QualityDeltaTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed control"):
             list(quality_delta.shared_points(pair, changed, "live"))
 
+    def test_crf_tail_extends_only_both_wmedia_curves_and_checks_replay(self):
+        def main(row):
+            return [dict(r, mode="recording", point=str(p), clip=clip)
+                    for clip in ("camera720", "other") for p in (22, 27, 32, 37)
+                    for r in (self.ref, row)]
+
+        def extra(row):
+            return [dict(row, mode="recording", point=str(p)) for p in (47, 37, 42)]
+
+        old, new = main(self.old), main(self.new)
+        a, b = extra(self.old), extra(self.new)
+        runs = list(quality_delta.crf_sweeps(old, new, a, b))
+        self.assertEqual([(p, len(rows)) for p, rows in runs], [(37, 12), (42, 14), (47, 16)])
+        for last, rows in runs:
+            self.assertEqual({r[1] for r in rows}, {"camera720"})
+            for side, digest in (("reference", "a"), ("previous", "b"), ("wmedia", "c")):
+                end = 37 if side == "reference" else last
+                self.assertEqual([(int(r[2]), r[-1]) for r in rows if r[3] == side],
+                                 [(p, digest * 64) for p in range(22, end + 1, 5)])
+        for left, right in ((a, b[:-1]), ([], []), (a[1:], b[1:]), (b, a), (a, a),
+                            (a + a[:1], b), (a, [dict(r, side="reference") for r in b]),
+                            (a, [dict(r, clip="other") for r in b])):
+            with self.subTest(left=len(left), right=len(right)), self.assertRaises(ValueError):
+                list(quality_delta.crf_sweeps(old, new, left, right))
+        with self.assertRaisesRegex(ValueError, "standard Recording"):
+            list(quality_delta.crf_sweeps(old[2:], new[2:], a, b))
+        for field in quality_delta.MEASUREMENTS:
+            changed = [dict(r, **{field: "1"}) if r["point"] == "37" else r for r in b]
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "CRF 37"):
+                list(quality_delta.crf_sweeps(old, new, a, changed))
+        with self.assertRaisesRegex(ValueError, "changed control"):
+            list(quality_delta.crf_sweeps(old, [dict(new[0], psnr="32"), *new[1:]], a, b))
+
     def test_saturated_ssim_has_no_finite_delta(self):
         row, = quality_delta.compare([self.ref, self.old], [self.ref, dict(self.new, ssim="1")], "live")
         self.assertEqual(row[7], "n/a")

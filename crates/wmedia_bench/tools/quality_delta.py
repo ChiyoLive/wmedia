@@ -17,6 +17,7 @@ import tracks
 TARGET_HEADER = ("mode,clip,point,reference_target_percent,old_target_percent,new_target_percent,"
                  "psnr_delta_db,ssim_delta_db,vmaf_delta").split(",")
 RATE_HEADER = "mode,clip,point,old_kbps,new_kbps,rate_change_percent".split(",")
+MEASUREMENTS = ("kbps", "ssim", "psnr", "vmaf")
 CONTENT_HEADER = ("mode,metric,clips,contents,valid_contents,improved,unchanged,regressed,"
                   "median,omit_one_min,omit_one_max,worst_content,worst_delta").split(",")
 
@@ -34,11 +35,15 @@ def sweep(rows, mode):
             raise ValueError(f"expected a decoded quality row at {key}")
         if key in entries:
             raise ValueError(f"duplicate row {key}")
-        if (not all(math.isfinite(float(row[k])) for k in ("kbps", "ssim", "psnr", "vmaf"))
+        if (not all(math.isfinite(float(row[k])) for k in MEASUREMENTS)
                 or float(row["kbps"]) <= 0 or not -1 <= float(row["ssim"]) <= 1):
             raise ValueError(f"invalid quality at {key}")
         entries[key] = row
     return entries
+
+
+def same_observation(a, b):
+    return a["sha256"] == b["sha256"] and all(float(a[k]) == float(b[k]) for k in MEASUREMENTS)
 
 
 def paired_points(old, new, mode):
@@ -47,8 +52,7 @@ def paired_points(old, new, mode):
         raise ValueError("expected the same non-empty operating points on both runs")
     for clip, point in sorted({(c, p) for c, p, _ in a}):
         ref, key = (clip, point, "reference"), (clip, point, "wmedia")
-        if (key not in a or ref not in a or a[ref]["sha256"] != b[ref]["sha256"] or
-                any(float(a[ref][k]) != float(b[ref][k]) for k in ("kbps", "ssim", "psnr", "vmaf"))):
+        if key not in a or ref not in a or not same_observation(a[ref], b[ref]):
             raise ValueError(f"missing pair or changed control at {clip} {point}")
         yield clip, point, a[ref], a[key], b[key]
 
@@ -113,10 +117,41 @@ def by_content(rows, mode, clips, manifest):
     return output
 
 
+def labelled_points(control, before, after):
+    if control is not None:
+        yield [control[k] for k in tracks.HEADER]
+    for row, side in ((before, "previous"), (after, "wmedia")):
+        yield [side if k == "side" else row[k] for k in tracks.HEADER]
+
+
 def shared_points(old, new, mode):
     for _, _, control, before, after in paired_points(old, new, mode):
-        for row, side in ((control, "reference"), (before, "previous"), (after, "wmedia")):
-            yield [side if k == "side" else row[k] for k in tracks.HEADER]
+        yield from labelled_points(control, before, after)
+
+
+def crf_sweeps(old, new, old_tail, new_tail):
+    """Hold the control fixed. Only the two candidate curves gain extra samples."""
+    a, b = (sweep(rows, "recording") for rows in (old_tail, new_tail))
+    clips = {c for c, _, _ in a}
+    expected = {(c, p, "wmedia") for c in clips for p in tracks.CRF_TAIL}
+    if not clips or a.keys() != expected or b.keys() != expected:
+        raise ValueError("expected matching wmedia CRF tails with one row per clip and point")
+    pairs = {(c, p): rows for c, p, *rows in paired_points(old, new, "recording") if c in clips}
+    if pairs.keys() != {(c, p) for c in clips for p in tracks.RECORDING_CRF}:
+        raise ValueError("expected the standard Recording ladder for each extended clip")
+    endpoint = tracks.CRF_TAIL[0]
+    for c in clips:
+        key = c, endpoint, "wmedia"
+        for row, replay in zip(pairs[c, endpoint][1:], (a[key], b[key]), strict=True):
+            if not same_observation(row, replay):
+                raise ValueError(f"changed wmedia stream or measurements at {c} CRF {endpoint}")
+    points = [entry for rows in pairs.values() for entry in labelled_points(*rows)]
+    yield endpoint, points.copy()
+    for p in tracks.CRF_TAIL[1:]:
+        for c in sorted(clips):
+            key = c, p, "wmedia"
+            points.extend(labelled_points(None, a[key], b[key]))
+        yield p, points.copy()
 
 
 def integrate(paired, bd, option):
@@ -150,10 +185,23 @@ def main():
     group.add_argument("--by-content", type=Path, metavar="TRACK_BD",
                        help="summarize measured-rate deltas by content using the track_bd executable")
     parser.add_argument("--manifest", type=Path, help="locked dataset recipe for --by-content")
+    parser.add_argument("--crf-tail", type=Path, nargs=2, metavar=("OLD", "NEW"),
+                        help="repeat --shared-quality for the clips in both Recording tail CSVs")
     args = parser.parse_args()
     if args.manifest and not args.by_content:
         parser.error("--manifest requires --by-content")
+    if args.crf_tail and (args.mode != "recording" or not args.shared_quality):
+        parser.error("--crf-tail requires recording --shared-quality")
     old, new = report.rows(args.old), report.rows(args.new)
+    if args.crf_tail:
+        writer = csv.writer(sys.stdout, lineterminator="\n")
+        for last, points in crf_sweeps(old, new, *map(report.rows, args.crf_tail)):
+            text = integrate(points, args.shared_quality, "--shared-quality")
+            header, *rows = csv.reader(text.splitlines())
+            if last == tracks.CRF_TAIL[0]:
+                writer.writerow(["last_crf", *header])
+            writer.writerows([last, *row] for row in rows)
+        return
     if args.shared_quality:
         points = shared_points(old, new, args.mode)
         sys.stdout.write(integrate(points, args.shared_quality, "--shared-quality"))
