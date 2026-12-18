@@ -52,6 +52,27 @@ class QualityDeltaTests(unittest.TestCase):
         both = refs + [dict(self.old, point=r["point"]) for r in refs]
         return both, [dict(refs[0], sha256="d" * 64, kbps="1880"), *refs[1:]]
 
+    def test_control_effect_uses_only_the_two_reference_curves(self):
+        first, variant = self.replay_rows()
+        result = "mode,clip,psnr_percent,ssim_percent,vmaf_percent\nlive,camera720,1,2,3\n"
+        for original in (first, first[:4]):
+            with patch.object(quality_delta, "integrate", return_value=result) as integrate:
+                self.assertEqual(quality_delta.control_effect(original, reversed(variant), "live", "bd"),
+                                 result)
+            rows, binary = integrate.call_args.args
+            self.assertEqual(binary, "bd")
+            paired = [dict(zip(tracks.HEADER, r, strict=True)) for r in rows]
+            self.assertEqual(paired[::2], first[:4])
+            self.assertEqual(paired[1::2], [dict(r, side="wmedia") for r in variant])
+        self.assertTrue(all(r["side"] == "reference" for r in variant))
+
+    def test_control_effect_rejects_incomplete_or_mixed_grids(self):
+        first, variant = self.replay_rows()
+        for a, b in ((first[4:], variant), (first[:-1], variant), (first[:4], first),
+                     (first[:3], variant[:3]), (first, variant[:3]), (first, variant * 2)):
+            with self.assertRaises(ValueError):
+                quality_delta.control_effect(a, b, "live", "unused")
+
     def test_replay_only_swaps_references_and_preserves_missing_metrics(self):
         first, replay = self.replay_rows()
         header = "mode,clip,psnr_percent,ssim_percent,vmaf_percent\n"

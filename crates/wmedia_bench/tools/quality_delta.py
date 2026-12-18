@@ -169,14 +169,16 @@ def integrate(paired, bd, option=None):
                               stdout=subprocess.PIPE, text=True).stdout
 
 
-def control_replay(original, replay, mode, bd):
-    """Keep every candidate observation fixed and replace one entire control sweep."""
+def matched_controls(original, replay, mode, *, require_candidate):
+    """Validate an entire control sweep before comparing matched operating points."""
     first, second = sweep(original, mode), sweep(replay, mode)
     keys = {(c, p, "reference") for c, p, _ in first}
-    if not keys or len(first) != 2 * len(keys) or second.keys() != keys:
-        raise ValueError("need a paired sweep and a reference-only replay of every point")
-    changes = defaultdict(list)
-    pairs = ([], [])
+    if not keys or second.keys() != keys:
+        raise ValueError("need a reference-only replay of every point")
+    if len(first) != 2 * len(keys) and (require_candidate or first.keys() != keys):
+        raise ValueError("missing candidate rows in the original sweep")
+    counts = defaultdict(int)
+    matched = []
     for key in sorted(keys):
         clip, point, _ = key
         a, b = first[key], second[key]
@@ -187,12 +189,34 @@ def control_replay(original, replay, mode, bd):
                     any(float(a[k]) != float(b[k]) for k in ("psnr", "ssim", "vmaf"))):
                 raise ValueError(f"changed measurements on an identical control at {clip} {point}")
             b = a
-        changes[clip].append((changed, abs(float(b["kbps"]) / float(a["kbps"]) - 1)))
-        for rows, ref in zip(pairs, (a, b), strict=True):
-            for row in (ref, first[clip, point, "wmedia"]):
-                rows.append([row[k] for k in tracks.HEADER])
-    if any(len(points) < 4 for points in changes.values()):
+        counts[clip] += 1
+        matched.append((a, b, first.get((clip, point, "wmedia"))))
+    if min(counts.values()) < 4:
         raise ValueError("expected at least four paired points per clip")
+    return matched
+
+
+def control_effect(original, variant, mode, bd):
+    """Measure the rate cost of changing the control against its own original curve."""
+    rows = []
+    for a, b, _ in matched_controls(original, variant, mode, require_candidate=False):
+        # track_bd calls its second input side wmedia. This label stays
+        # inside the temporary file. Neither observation is a wmedia run.
+        rows.extend(([a[k] for k in tracks.HEADER],
+                     ["wmedia" if k == "side" else b[k] for k in tracks.HEADER]))
+    return integrate(rows, bd)
+
+
+def control_replay(original, replay, mode, bd):
+    """Keep every candidate observation fixed and replace one entire control sweep."""
+    changes = defaultdict(list)
+    pairs = ([], [])
+    for a, b, candidate in matched_controls(original, replay, mode, require_candidate=True):
+        changed = a["sha256"] != b["sha256"]
+        changes[a["clip"]].append((changed, abs(float(b["kbps"]) / float(a["kbps"]) - 1)))
+        for rows, ref in zip(pairs, (a, b), strict=True):
+            for row in (ref, candidate):
+                rows.append([row[k] for k in tracks.HEADER])
     curves = []
     for rows in pairs:
         text = integrate(rows, bd)
@@ -226,6 +250,8 @@ def main():
                        help="compare stream rates at the same CRF or requested bitrate")
     group.add_argument("--control-replay", type=Path, metavar="TRACK_BD",
                        help="compare old with a reference-only replay in new, holding wmedia fixed")
+    group.add_argument("--control-effect", type=Path, metavar="TRACK_BD",
+                       help="measure BD-rate of the new reference sweep against the old reference")
     group.add_argument("--curves", action="store_true", help="emit a paired quality CSV for track_bd")
     group.add_argument("--shared-quality", type=Path, metavar="TRACK_BD",
                        help="compare both builds and their control over one shared quality interval")
@@ -252,6 +278,9 @@ def main():
     if args.shared_quality:
         points = shared_points(old, new, args.mode)
         sys.stdout.write(integrate(points, args.shared_quality, "--shared-quality"))
+        return
+    if args.control_effect:
+        sys.stdout.write(control_effect(old, new, args.mode, args.control_effect))
         return
     if args.control_replay:
         rows = control_replay(old, new, args.mode, args.control_replay)

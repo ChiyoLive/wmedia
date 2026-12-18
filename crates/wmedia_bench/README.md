@@ -226,6 +226,20 @@ python3 "$B/tools/quality_delta.py" live dev/quality.csv target/reference-replay
 
 The first CSV must contain both sides. The second must contain exactly one new reference row for each original point, including any extensions. The output counts changed control hashes per clip, gives the largest absolute percentage change in control bitrate relative to the original and reports the two sets of full-precision BD-rates. Each comparison uses its own quality overlap. Missing metrics stay `n/a`. Keep the original scorecard and report any change of pass status separately. Normal build comparisons still require identical controls.
 
+### Cost of disabling MB-tree in x264
+
+Measure the reference against itself. For example, run the same locked development split at the four Recording CRFs with one extra switch in the second sweep.
+
+```sh
+B=crates/wmedia_bench
+python3 "$B/tools/tracks.py" recording quality --split dev --side reference > target/medium.csv
+python3 "$B/tools/tracks.py" recording quality --split dev --side reference --no-mbtree > target/medium-off.csv
+python3 "$B/tools/quality_delta.py" recording target/medium.csv target/medium-off.csv \
+  --control-effect target/release/examples/track_bd
+```
+
+Positive BD-rate means disabling the tool cost bits at equal quality. The original CSV can also be a complete paired quality sweep. Only its reference observations enter the curves. The second CSV must contain exactly the corresponding reference points, with four or more per window. For Live, repeat any extra low point with `--half-rate` on the same development input and include it on both sides. Keep the ordinary reference fixed in the track scorecard. `--no-mbtree` is restricted to Live and Recording reference quality runs, excludes the validation and test splits, and keeps the preset's B settings. See [Recording tool sensitivity](results/diagnostics/tool-sensitivity.md).
+
 ### Recording at lower bitrates
 
 For a separate development check, run each candidate at CRF 37, 42 and 47. Use the encoder, preset and inputs from its original four-point sweep. For example, with two preset names and binaries already selected, run the following from the workspace root.

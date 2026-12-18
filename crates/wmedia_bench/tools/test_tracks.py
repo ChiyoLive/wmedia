@@ -189,6 +189,49 @@ class TrackTests(unittest.TestCase):
             self.assertEqual(tracks.preset("mac-spatial", "zero")[1]["WMEDIA_BENCH_INTRA_PROBE"],
                              "12,0")
 
+    def test_mbtree_diagnostic_changes_only_the_reference_switch(self):
+        for mode, point in (("live", 500000), ("recording", 27)):
+            self.args.mode = mode
+            self.args.test = "quality"
+            for ours in (False, True):
+                self.args.no_mbtree = False
+                normal = tracks.command(self.args, "source", 720, point, ours,
+                                        width=1280, fps=30, frames=120)
+                self.args.no_mbtree = True
+                variant = tracks.command(self.args, "source", 720, point, ours,
+                                         width=1280, fps=30, frames=120)
+                if not ours:
+                    normal.insert(normal.index("--profile"), "--no-mbtree")
+                self.assertEqual(variant, normal)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "small.yuv"
+            path.write_bytes(bytes(64 * 720 * 3 // 2 * 41))
+            cmd = ["tracks", "live", "quality", str(path), "--format", "64x720@25",
+                   "--frames", "41", "--side", "reference", "--half-rate", "--no-mbtree"]
+            with (patch("sys.argv", cmd), redirect_stdout(StringIO()),
+                  patch.object(tracks, "measure", return_value=[1]) as measure):
+                tracks.main()
+            measure.assert_called_once()
+            args = measure.call_args.args
+            self.assertTrue(args[0].no_mbtree)
+            self.assertEqual(args[3:5], (500000, False))
+
+    def test_mbtree_diagnostic_is_isolated_from_acceptance_and_other_controls(self):
+        for mode, test, side, split, extra in (
+                ("zero", "quality", "reference", "dev", []),
+                ("live", "confirm", "reference", "dev", []),
+                ("live", "quality", "both", "dev", []),
+                ("recording", "quality", "candidate", "dev", []),
+                ("live", "quality", "reference", "validation", []),
+                ("recording", "quality", "reference", "test", []),
+                ("recording", "quality", "reference", "dev", ["--flat-b"]),
+                ("live", "quality", "reference", "dev", ["--no-bframes"])):
+            cmd = ["tracks", mode, test, "--side", side, "--split", split, "--no-mbtree", *extra]
+            with (self.subTest(cmd=cmd), patch("sys.argv", cmd), redirect_stderr(StringIO()),
+                  patch.object(tracks, "locked_inputs") as inputs, self.assertRaises(SystemExit)):
+                tracks.main()
+            inputs.assert_not_called()
+
     def test_half_rate_stays_separate_from_acceptance(self):
         with self.assertRaisesRegex(ValueError, "ABR"):
             tracks.ladder("recording", 720, half_rate=True)

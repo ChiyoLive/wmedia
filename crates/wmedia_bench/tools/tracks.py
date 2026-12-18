@@ -109,6 +109,8 @@ def command(args, source, height, point, ours, *, width, fps, frames):
     extra = ["--bframes", 0] if args.no_bframes else []
     if args.flat_b:
         extra = ["--ref", 1, "--bframes", 1, "--b-pyramid", "none"]
+    if getattr(args, "no_mbtree", False):
+        extra.append("--no-mbtree")
     return ["x264", *rc, *extra, "--profile", "high", "--threads", 4, "--keyint", 60,
             "--input-csp", "i420", "--fps", fps, "--input-res", f"{width}x{height}",
             "--frames", frames, "--no-progress", "-o", "stream.264", source]
@@ -271,9 +273,15 @@ def main():
                             help="diagnostic x264 quality sweep with --bframes 0")
     diagnostic.add_argument("--flat-b", action="store_true",
                             help="diagnostic x264 sweep with --ref 1 --bframes 1 --b-pyramid none")
+    parser.add_argument("--no-mbtree", action="store_true",
+                        help="measure x264 without MB-tree on development quality runs")
     parser.add_argument("--load-log", type=Path, help="check macOS background CPU and log attempts")
     parser.add_argument("--point", type=int, help="repeat one confirm group at this bitrate (bps) or CRF")
     args = parser.parse_args()
+    if args.no_mbtree and (args.mode == "zero" or args.side != "reference" or args.test != "quality"
+                           or args.split in ("validation", "test") or args.no_bframes or args.flat_b):
+        parser.error("--no-mbtree requires Live or Recording development quality with "
+                     "--side reference and unchanged B settings")
     if args.half_rate and (args.test != "quality" or args.mode == "recording"
                            or args.split in ("validation", "test")):
         parser.error("--half-rate requires a Zero or Live development quality run")
