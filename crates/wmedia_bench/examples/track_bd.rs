@@ -1,9 +1,20 @@
-//! Integrate track sweeps or the three-way input from tools/quality_delta.py.
+//! Integrate track sweeps or comparisons assembled by tools/quality_delta.py.
 #![forbid(unsafe_code)]
 use std::{collections::BTreeMap, env, fs};
-use wmedia_bench::{Point, bd_quality, bd_rate, shared_bd_rates};
+use wmedia_bench::{Point, SharedRates, bd_quality, bd_rate, shared_bd_rates, tool_effect};
 
-type Curves = [[Vec<Point>; 3]; 3];
+type Curves = [[Vec<Point>; 3]; 4];
+
+fn emit_comparison<const N: usize>(result: Option<SharedRates<N>>, emit: impl Fn(Option<f64>)) {
+    for index in 0..2 {
+        emit(result.map(|r| r.interval[index]));
+    }
+    emit(result.map(|r| r.coverage_percent));
+    for index in 0..N {
+        emit(result.map(|r| r.changes[index]));
+    }
+    println!();
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut candidate_label = None;
@@ -12,19 +23,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut full_precision = false;
     let mut quality_delta = false;
     let mut shared_quality = false;
+    let mut effect = false;
     while let Some(arg) = args.next_if(|arg| {
-        arg == "--full-precision" || arg == "--quality-delta" || arg == "--shared-quality"
+        arg == "--full-precision"
+            || arg == "--quality-delta"
+            || arg == "--shared-quality"
+            || arg == "--tool-effect"
     }) {
         if arg == "--full-precision" {
             full_precision = true;
         } else if arg == "--shared-quality" {
             shared_quality = true;
+        } else if arg == "--tool-effect" {
+            effect = true;
         } else {
             quality_delta = true;
         }
     }
-    if shared_quality && quality_delta {
-        return Err("choose either shared quality or a quality delta".into());
+    if [shared_quality, quality_delta, effect]
+        .into_iter()
+        .filter(|v| *v)
+        .count()
+        > 1
+    {
+        return Err("choose a single comparison".into());
     }
     for path in args {
         for row in fs::read_to_string(path)?.lines().skip(1) {
@@ -35,8 +57,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let key = format!("{},{}", fields[0], fields[1]);
             let side = match fields[3] {
                 "reference" => 0,
+                "reference_variant" if effect => 2,
+                "wmedia_variant" if effect => 3,
                 "previous" if shared_quality => 2,
-                label @ ("wmedia" | "x264-ip" | "x264-flat") => {
+                label @ ("wmedia" | "x264-ip" | "x264-flat") if !effect || label == "wmedia" => {
                     if candidate_label
                         .replace(label.to_owned())
                         .is_some_and(|prior| prior != label)
@@ -65,7 +89,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(v) => print!(",{v:.3}"),
         None => print!(",n/a"),
     };
-    if shared_quality {
+    if effect {
+        println!(
+            "mode,clip,metric,quality_low,quality_high,reference_coverage_percent,reference_change_percent,wmedia_change_percent,original_gap_percent,variant_gap_percent"
+        );
+    } else if shared_quality {
         println!(
             "mode,clip,metric,quality_low,quality_high,reference_coverage_percent,old_vs_reference_percent,new_vs_reference_percent,new_vs_old_percent"
         );
@@ -74,23 +102,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         println!("mode,clip,psnr_percent,ssim_percent,vmaf_percent");
     }
-    for (key, [reference, candidate, previous]) in clips {
-        if shared_quality {
+    for (key, [reference, candidate, third, fourth]) in clips {
+        if shared_quality || effect {
             for (i, metric) in ["psnr_db", "ssim_db", "vmaf"].iter().enumerate() {
                 print!("{key},{metric}");
-                if let Some(r) = shared_bd_rates(&reference[i], &previous[i], &candidate[i]) {
-                    for v in r
-                        .interval
-                        .into_iter()
-                        .chain([r.coverage_percent])
-                        .chain(r.changes)
-                    {
-                        emit(Some(v));
-                    }
+                if effect {
+                    emit_comparison(
+                        tool_effect(&reference[i], &candidate[i], &third[i], &fourth[i]),
+                        emit,
+                    );
                 } else {
-                    print!(",n/a,n/a,n/a,n/a,n/a,n/a");
+                    emit_comparison(
+                        shared_bd_rates(&reference[i], &third[i], &candidate[i]),
+                        emit,
+                    );
                 }
-                println!();
             }
             continue;
         }

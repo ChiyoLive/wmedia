@@ -240,6 +240,15 @@ python3 "$B/tools/quality_delta.py" recording target/medium.csv target/medium-of
 
 Positive BD-rate means disabling the tool cost bits at equal quality. The original CSV can also be a complete paired quality sweep. Only its reference observations enter the curves. The second CSV must contain exactly the corresponding reference points, with four or more per window. For Live, repeat any extra low point with `--half-rate` on the same development input and include it on both sides. Keep the ordinary reference fixed in the track scorecard. `--no-mbtree` is restricted to Live and Recording reference quality runs, excludes the validation and test splits, and keeps the preset's B settings. See [Recording tool sensitivity](results/diagnostics/tool-sensitivity.md).
 
+To compare the tool's effect in **both** encoders, integrate all four rate curves over one quality interval per metric. Use two paired tables with the same original control. The second supplies the changed wmedia observations. A third, reference-only sweep supplies the changed control.
+
+```sh
+python3 "$B/tools/quality_delta.py" recording original/quality.csv variant/quality.csv \
+  --tool-effect target/medium-off.csv target/release/examples/track_bd
+```
+
+The change columns compare each encoder with itself. The gap columns compare wmedia with the reference in each tool state. All four percentages use the intersection of the measured quality ranges, with the same interpolation as the track. Coverage is relative to the original reference span. A narrow interval may represent only the high-rate end. A nonmonotone curve or empty intersection gives `n/a` for that metric. Inspect per-clip rates before summarizing. Differences of medians do not measure the contribution of an individual tool.
+
 ### Recording at lower bitrates
 
 For a separate development check, run each candidate at CRF 37, 42 and 47. Use the encoder, preset and inputs from its original four-point sweep. For example, with two preset names and binaries already selected, run the following from the workspace root.

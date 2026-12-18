@@ -73,6 +73,20 @@ class QualityDeltaTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 quality_delta.control_effect(a, b, "live", "unused")
 
+    def test_tool_points_keep_all_four_roles_and_the_original_control(self):
+        first, reference = self.replay_rows()
+        variant = first[:4] + [dict(self.new, point=r["point"]) for r in reference]
+        result = quality_delta.tool_points(iter(first), reversed(variant), reversed(reference), "live")
+        rows = [dict(zip(tracks.HEADER, r, strict=True)) for r in result]
+        self.assertEqual(rows[::4], first[:4])
+        self.assertEqual(rows[1::4], first[4:])
+        self.assertEqual(rows[2::4], [dict(r, side="reference_variant") for r in reference])
+        self.assertEqual(rows[3::4], [dict(r, side="wmedia_variant") for r in variant[4:]])
+        for candidate, control in ((variant, reference[:-1]), (variant, first),
+                                   (variant[:-1], reference), (reference + variant[4:], reference)):
+            with self.assertRaises(ValueError):
+                quality_delta.tool_points(first, candidate, control, "live")
+
     def test_replay_only_swaps_references_and_preserves_missing_metrics(self):
         first, replay = self.replay_rows()
         header = "mode,clip,psnr_percent,ssim_percent,vmaf_percent\n"

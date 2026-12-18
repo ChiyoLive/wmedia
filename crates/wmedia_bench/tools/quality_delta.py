@@ -207,6 +207,19 @@ def control_effect(original, variant, mode, bd):
     return integrate(rows, bd)
 
 
+def tool_points(original, candidate_variant, control_variant, mode):
+    """Pair the two tool states of both encoders on exactly the same input grid."""
+    original = list(original)
+    controls = matched_controls(original, control_variant, mode, require_candidate=True)
+    changed = {(r["clip"], int(r["point"])): r for _, r, _ in controls}
+    rows = []
+    for clip, point, ref, base, variant in paired_points(original, candidate_variant, mode):
+        for role, row in (("reference", ref), ("wmedia", base),
+                          ("reference_variant", changed[clip, point]), ("wmedia_variant", variant)):
+            rows.append([role if k == "side" else row[k] for k in tracks.HEADER])
+    return rows
+
+
 def control_replay(original, replay, mode, bd):
     """Keep every candidate observation fixed and replace one entire control sweep."""
     changes = defaultdict(list)
@@ -252,6 +265,8 @@ def main():
                        help="compare old with a reference-only replay in new, holding wmedia fixed")
     group.add_argument("--control-effect", type=Path, metavar="TRACK_BD",
                        help="measure BD-rate of the new reference sweep against the old reference")
+    group.add_argument("--tool-effect", type=Path, nargs=2, metavar=("REFERENCE_VARIANT", "TRACK_BD"),
+                       help="measure both encoders' changes on a shared four-curve quality interval")
     group.add_argument("--curves", action="store_true", help="emit a paired quality CSV for track_bd")
     group.add_argument("--shared-quality", type=Path, metavar="TRACK_BD",
                        help="compare both builds and their control over one shared quality interval")
@@ -281,6 +296,11 @@ def main():
         return
     if args.control_effect:
         sys.stdout.write(control_effect(old, new, args.mode, args.control_effect))
+        return
+    if args.tool_effect:
+        variant, bd = args.tool_effect
+        points = tool_points(old, new, report.rows(variant), args.mode)
+        sys.stdout.write(integrate(points, bd, "--tool-effect"))
         return
     if args.control_replay:
         rows = control_replay(old, new, args.mode, args.control_replay)

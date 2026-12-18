@@ -48,35 +48,62 @@ pub fn bd_rate(reference: &[Point], candidate: &[Point]) -> Option<f64> {
     result.is_finite().then_some(result)
 }
 
-/// Three BD-rates measured over exactly the same quality interval.
+/// BD-rates measured over exactly the same quality interval.
 #[derive(Debug, Clone, Copy)]
-pub struct SharedRates {
+pub struct SharedRates<const N: usize = 3> {
     /// Lower and upper endpoints in the supplied quality units.
     pub interval: [f64; 2],
     /// Percentage of the reference's quality span inside the interval.
     pub coverage_percent: f64,
-    /// Rate changes in percent, in the order old/control, new/control, new/old.
-    pub changes: [f64; 3],
+    /// Rate changes in percent. The comparison function defines their order.
+    pub changes: [f64; N],
 }
 
 /// Compare two builds with one control without moving the integration bounds.
 /// Fit PCHIP to all original samples on each curve, then restrict the integral.
 /// The same monotonicity and minimum sample requirements as [bd_rate] apply.
+/// Changes are old/control, new/control and new/old.
 pub fn shared_bd_rates(control: &[Point], old: &[Point], new: &[Point]) -> Option<SharedRates> {
-    let axes = |p: &Point| (p.quality, p.rate.ln());
-    let a = Curve::new(control, axes)?;
-    let b = Curve::new(old, axes)?;
-    let c = Curve::new(new, axes)?;
-    let low = a.x[0].max(b.x[0]).max(c.x[0]);
-    let high = a.x.last()?.min(*b.x.last()?).min(*c.x.last()?);
+    common_rates([control, old, new], [(0, 1), (0, 2), (1, 2)])
+}
+
+/// Measure the effect of a tool change in two encoders on one quality interval.
+/// The first two changes are variant/original within each encoder, reference
+/// first. The last two are candidate/reference, first before and then after
+/// the change. Coverage is relative to the original reference.
+pub fn tool_effect(
+    reference: &[Point],
+    candidate: &[Point],
+    reference_variant: &[Point],
+    candidate_variant: &[Point],
+) -> Option<SharedRates<4>> {
+    common_rates(
+        [reference, candidate, reference_variant, candidate_variant],
+        [(0, 2), (1, 3), (0, 1), (2, 3)],
+    )
+}
+
+fn common_rates<const N: usize>(
+    points: [&[Point]; N],
+    pairs: [(usize, usize); N],
+) -> Option<SharedRates<N>> {
+    let curves = points
+        .into_iter()
+        .map(|rows| Curve::new(rows, |p| (p.quality, p.rate.ln())))
+        .collect::<Option<Vec<_>>>()?;
+    let reference = &curves.first()?.x;
+    let (mut low, mut high) = (reference[0], *reference.last()?);
+    for curve in &curves[1..] {
+        low = low.max(curve.x[0]);
+        high = high.min(*curve.x.last()?);
+    }
     if high <= low {
         return None;
     }
     let width = high - low;
-    let coverage_percent = 100. * (width / (a.x.last()? - a.x[0]));
-    let [base, before, after] = [a, b, c].map(|curve| curve.integrate(low, high));
-    let changes =
-        [before - base, after - base, after - before].map(|d| (d / width).exp_m1() * 100.);
+    let coverage_percent = 100. * (width / (reference.last()? - reference[0]));
+    let areas: [f64; N] = std::array::from_fn(|i| curves[i].integrate(low, high));
+    let changes = pairs.map(|(a, b)| ((areas[b] - areas[a]) / width).exp_m1() * 100.);
     (coverage_percent.is_finite() && changes.iter().all(|v| v.is_finite())).then_some(SharedRates {
         interval: [low, high],
         coverage_percent,
@@ -218,6 +245,28 @@ mod tests {
         assert_eq!(same.changes[0], 0.);
         assert_eq!(same.changes[1], bd_rate(&reference, &nonlinear).unwrap());
         assert_eq!(same.changes[1], same.changes[2]);
+    }
+
+    #[test]
+    fn tool_effect_compares_both_encoders_on_the_four_way_intersection() {
+        let reference = curve(1., 0.);
+        let candidate = curve(3., 1.);
+        let control_variant = curve(0.625, -1.);
+        let candidate_variant = curve(6.6, 2.);
+        let result =
+            tool_effect(&reference, &candidate, &control_variant, &candidate_variant).unwrap();
+        assert_eq!(result.interval, [2., 3.]);
+        assert_eq!(result.coverage_percent, 25.);
+        for (actual, expected) in result.changes.into_iter().zip([25., 10., 50., 32.]) {
+            assert!((actual - expected).abs() < 1e-8);
+        }
+        // Both within-encoder comparisons have support but all four
+        // curves share only the endpoint at quality three.
+        let last = curve(6., 3.);
+        assert!(bd_rate(&reference, &control_variant).is_some());
+        assert!(bd_rate(&candidate, &last).is_some());
+        assert!(tool_effect(&reference, &candidate, &control_variant, &last).is_none());
+        assert!(tool_effect(&reference, &candidate, &control_variant, &last[..3]).is_none());
     }
 
     #[test]
