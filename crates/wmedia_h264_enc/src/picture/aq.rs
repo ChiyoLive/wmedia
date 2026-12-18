@@ -9,6 +9,7 @@ impl Picture {
             plane,
             self.y.width,
             self.y.height,
+            self.y.dsp,
             contrast,
         );
     }
@@ -25,6 +26,7 @@ pub(super) fn spatial(
     plane: Plane<'_>,
     width: usize,
     height: usize,
+    dsp: &wmedia_dsp::h264::DspFns,
     contrast: bool,
 ) {
     let cols = width.div_ceil(16);
@@ -35,18 +37,16 @@ pub(super) fn spatial(
         let (x, y) = (idx % cols * 16, idx / cols * 16);
         let w = (width - x).min(16);
         let h = (height - y).min(16);
-        let (mut sum, mut squares) = (0u32, 0u32);
-        for j in y..y + h {
-            let start = j * plane.stride + x;
-            for &sample in &plane.data[start..start + w] {
-                let v = u32::from(sample);
-                sum += v;
-                squares += v * v;
-            }
-        }
-        // At most 256 samples. Both products fit in u32.
-        let n = (w * h) as u32;
-        let variance = (squares * n - sum * sum) / (n * n);
+        let view = wmedia_dsp::h264::Plane8::new(
+            Plane {
+                data: &plane.data[y * plane.stride + x..],
+                stride: plane.stride,
+            },
+            w,
+            h,
+        )
+        .expect("visible macroblock");
+        let variance = dsp.variance_16x16(view).expect("16x16 footprint");
         textured += usize::from(variance >= 256);
         *activity = (1 + variance).ilog2() as i8;
         // Weight the log variance by activity. Uniform areas have no
@@ -124,6 +124,7 @@ mod tests {
                 },
                 114,
                 16,
+                wmedia_dsp::h264::DspFns::scalar(),
                 contrast,
             );
             offsets

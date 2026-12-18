@@ -27,6 +27,7 @@ pub(super) static TABLE: DspFns = DspFns {
     weak_luma,
     integer16,
     fractional_sad: sad,
+    variance: super::variance,
     block_error: None,
     luma_cross: Some(luma_cross),
     diamond_costs: Some(diamond_costs),
@@ -35,10 +36,40 @@ pub(super) static TABLE: DspFns = DspFns {
 };
 
 pub(super) static DOT: DspFns = DspFns {
+    variance: dot_variance,
     block_error: Some(block_error),
     rms_mb: dot_rms,
     ..TABLE
 };
+
+fn dot_variance(p: Plane8<'_>) -> u32 {
+    if p.width != 16 || p.height != 16 {
+        return super::variance(p);
+    }
+    // SAFETY: the dot-product table is selected after feature detection,
+    // and Plane8 covers all 16 rows including a possibly unpadded last row.
+    unsafe { variance_rows(p) }
+}
+
+#[target_feature(enable = "dotprod")]
+unsafe fn variance_rows(p: Plane8<'_>) -> u32 {
+    let mut sums = vdupq_n_u16(0);
+    let mut squares = vdupq_n_u32(0);
+    let mut other = squares;
+    // SAFETY: each row from 0 to 15 has 16 bytes. Each pairwise
+    // sum lane accumulates at most 32 * 255.
+    let read = |y: usize| unsafe { vld1q_u8(p.data.as_ptr().add(y * p.stride)) };
+    for y in (0..16).step_by(2) {
+        let a = read(y);
+        let b = read(y + 1);
+        sums = vpadalq_u8(vpadalq_u8(sums, a), b);
+        squares = vdotq_u32(squares, a, a);
+        other = vdotq_u32(other, b, b);
+    }
+    let sum = vaddlvq_u16(sums);
+    let sq = vaddvq_u32(vaddq_u32(squares, other));
+    (sq * 256 - sum * sum) >> 16
+}
 
 fn dot_rms(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
     // SAFETY: selected only for a CPU with NEON and dot product support.

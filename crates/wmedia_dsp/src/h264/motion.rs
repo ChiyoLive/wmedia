@@ -81,6 +81,7 @@ type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 /// Function table selected once when opening an encoder. Kernels operate on
 /// validated blocks, without indirect calls inside the pixel loop.
 pub struct DspFns {
+    variance: fn(Plane8<'_>) -> u32,
     luma_cross: Option<fn(Window<'_>, &mut [Luma16; 5]) -> bool>,
     block_error: Option<BlockError>,
     diamond_costs: Option<DiamondCosts>,
@@ -112,6 +113,7 @@ pub struct DspFns {
 }
 
 static SCALAR: DspFns = DspFns {
+    variance,
     luma_cross: None,
     block_error: None,
     diamond_costs: None,
@@ -142,7 +144,32 @@ static SCALAR: DspFns = DspFns {
     fractional_sad,
 };
 
+// Each factor is bounded by a 16x16 block. Even 256^2 * 255^2
+// fits in u32. Keep the products exact until the final division.
+fn variance(plane: Plane8<'_>) -> u32 {
+    let (mut sum, mut squares) = (0u32, 0u32);
+    for row in plane.data.chunks(plane.stride) {
+        for &pixel in &row[..plane.width] {
+            let v = u32::from(pixel);
+            sum += v;
+            squares += v * v;
+        }
+    }
+    let n = (plane.width * plane.height) as u32;
+    (squares * n - sum * sum) / (n * n)
+}
+
 impl DspFns {
+    /// Population variance of visible samples, rounded down.
+    /// Returns `None` if either side exceeds 16 pixels.
+    #[inline]
+    pub fn variance_16x16(&self, plane: Plane8<'_>) -> Option<u32> {
+        if plane.width > 16 || plane.height > 16 {
+            return None;
+        }
+        Some((self.variance)(plane))
+    }
+
     /// Produce a 16x16 luma prediction and the four one-quarter-pixel
     /// neighbours in left, right, up, down order if a shared kernel exists.
     /// Returns false for unsupported positions or CPUs. In that case,

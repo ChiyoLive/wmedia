@@ -560,3 +560,35 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #[test]
+    fn luma_variance_matches_centered_error(
+        data in prop::collection::vec(any::<u8>(), LEN),
+        width in 1usize..=16, height in 1usize..=16,
+    ){
+        for (w,h) in [(16,16),(width,height),(1,1),(16,1),(1,16)]{
+            let n=(w*h) as i64;
+            // The last row has no accessible stride padding.
+            let tail = &data[LEN - (h-1)*STRIDE - w ..];
+            let samples=tail.chunks(STRIDE).flat_map(|r|r[..w].iter().map(|&v|i64::from(v)));
+            let sum=samples.clone().sum::<i64>();
+            let centered=samples.map(|v|(v*n-sum).pow(2)).sum::<i64>();
+            let expected=(centered/n.pow(3)) as u32;
+            for dsp in [DspFns::scalar(),DspFns::detect()] {
+                prop_assert_eq!(dsp.variance_16x16(view(tail,STRIDE,w,h)),Some(expected));
+            }
+        }
+    }
+}
+
+#[test]
+fn variance_handles_maximum_sum_and_rejects_an_oversized_side() {
+    let data = [255u8; LEN];
+    for dsp in [DspFns::scalar(), DspFns::detect()] {
+        assert_eq!(dsp.variance_16x16(view(&data, 16, 16, 16)), Some(0));
+        for (w, h) in [(17, 1), (1, 17)] {
+            assert_eq!(dsp.variance_16x16(view(&data, STRIDE, w, h)), None);
+        }
+    }
+}

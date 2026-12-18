@@ -112,6 +112,7 @@ impl Scratch {
                 plane,
                 past.y.width,
                 past.y.height,
+                past.y.dsp,
                 job.contrast_aq,
             );
         }
