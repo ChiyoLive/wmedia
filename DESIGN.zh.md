@@ -57,6 +57,7 @@ wmedia 以 **Apache-2.0** 发布，因此：
 | 来源许可证 | 作为依赖 | 参考/移植代码 |
 |---|---|---|
 | MIT / Apache-2.0 / BSD | ✅ | ✅（保留版权声明） |
+| Unicode-3.0 | ✅ | ✅（在副本或随附文档中保留版权及许可声明） |
 | MPL-2.0（如 Symphonia、mp4parse） | ✅ | ⚠️ 文件级 copyleft，原则上只借鉴设计 |
 | LGPL / GPL / AGPL（FFmpeg、x264、GStreamer 核心、scuffle 的可执行程序） | ❌ | ❌ 仅可作为测试中的黑盒对照 |
 
@@ -64,7 +65,7 @@ wmedia 以 **Apache-2.0** 发布，因此：
 
 1. **不阅读、不移植 x264 / FFmpeg 的源码**来实现编解码器。实现依据为 ITU-T H.264 规范、公开论文、BSD 许可的 openh264。
 2. x264 与 FFmpeg 只出现在 **benchmark 与测试**中，作为外部可执行程序调用，不链接、不分发。
-3. 引入任何依赖前核对其 LICENSE 文件，并在 `deny.toml`（cargo-deny）中强制许可证白名单。 另用 `deny-dev.toml` 检查含测试和基准工具的依赖图。仅在这道检查中允许 `unicode-ident =1.0.27` 使用 Unicode-3.0 许可证。
+3. 引入任何依赖前核对其 LICENSE 文件，并在 `deny.toml`（cargo-deny）中强制许可证白名单。`deny-dev.toml` 使用相同的白名单检查含测试和基准工具的依赖图。
 4. **H.264 专利**：自研软件编码器的专利责任需要在首次公开发布前专门评估（部分专利已过期，仍有部分有效）。本文档不构成法律意见。
 
 ## 3. 整体架构

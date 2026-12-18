@@ -57,6 +57,7 @@ wmedia is released under **Apache-2.0**, therefore:
 | Source license | As a dependency | Referencing / porting code |
 |---|---|---|
 | MIT / Apache-2.0 / BSD | ✅ | ✅ (keep copyright notices) |
+| Unicode-3.0 | ✅ | ✅ (retain the copyright and permission notice with copies or in accompanying documentation) |
 | MPL-2.0 (e.g. Symphonia, mp4parse) | ✅ | ⚠️ File-level copyleft; as a rule, borrow the design only |
 | LGPL / GPL / AGPL (FFmpeg, x264, GStreamer core, scuffle's executables) | ❌ | ❌ Only as black-box references in tests |
 
@@ -64,7 +65,7 @@ Rules:
 
 1. **Do not read or port x264 / FFmpeg source code** to implement codecs. Implementations are based on the ITU-T H.264 specification, published papers, and the BSD-licensed openh264.
 2. x264 and FFmpeg appear only in **benchmarks and tests**, invoked as external executables; never linked or distributed.
-3. Check the LICENSE file of every dependency before adding it, and enforce a license allowlist in `deny.toml` (cargo-deny). Also audit the graph including tests and benchmarks with `deny-dev.toml`. Only this second check allows Unicode-3.0 for `unicode-ident =1.0.27`.
+3. Check the LICENSE file of every dependency before adding it, and enforce a license allowlist in `deny.toml` (cargo-deny). Use the same allowlist in `deny-dev.toml` to audit the graph including tests and benchmarks.
 4. **H.264 patents**: patent liability for a self-developed software encoder must be assessed specifically before the first public release (some patents have expired, some are still in force). This document is not legal advice.
 
 ## 3. Overall architecture

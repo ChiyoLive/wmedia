@@ -16,6 +16,7 @@ use std::{
 use wmedia::{
     core::{Encoder, FramePool, Output, Session, Timestamp},
     format::{Container, Recording},
+    h264_enc::{EncodingMode, RateControl},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -34,7 +35,8 @@ struct Stats {
 }
 
 fn encode(
-    args: &Args,
+    mode: EncodingMode,
+    rate: RateControl,
     mut src: input::Source<'_>,
     mut mux: Option<Recording>,
     out: &mut impl Write,
@@ -43,10 +45,10 @@ fn encode(
     let (den, num) = interval.ratio();
     eprintln!(
         "{}x{} @ {num}/{den} fps, mac-dev3 {:?} {:?}",
-        size.width, size.height, args.mode, args.rate
+        size.width, size.height, mode, rate
     );
-    let mut enc = preset::open(size, interval, args.mode, args.rate)?;
-    let mut pool = FramePool::new(size, args.mode.lookahead() + 1).ok_or("invalid frame pool")?;
+    let mut enc = preset::open(size, interval, mode, rate)?;
+    let mut pool = FramePool::new(size, mode.lookahead() + 1).ok_or("invalid frame pool")?;
     let (mut sent, mut written) = (0, 0);
     let mut bytes = 0;
     let mut last_update = Instant::now();
@@ -107,26 +109,28 @@ fn run() -> Result<()> {
     let Some(args) = cli::parse()? else {
         return Ok(());
     };
-    let mux = match extension(&args.output).as_str() {
+    let (mode, rate) = args.encoding();
+    let output = args.output();
+    let mux = match extension(output).as_str() {
         "mp4" => Some(Recording::new(Container::Mp4, None)?),
         "264" | "h264" => None,
         _ => return Err("output must end in .mp4, .264 or .h264".into()),
     };
-    let file = File::create_new(&args.output)
-        .map_err(|e| format!("cannot create {} ({e})", args.output.display()))?;
+    let file = File::create_new(output)
+        .map_err(|e| format!("cannot create {} ({e})", output.display()))?;
     let result = input::read(&args, |src| {
-        encode(&args, src, mux, &mut BufWriter::new(file))
+        encode(mode, rate, src, mux, &mut BufWriter::new(file))
     });
     match result {
         Ok(stats) => eprintln!(
             "{} frames written to {} ({:.2} s, H.264 {:.0} kb/s)",
             stats.frames,
-            args.output.display(),
+            output.display(),
             stats.seconds,
             stats.bytes as f64 * 0.008 / stats.seconds
         ),
         Err(e) => {
-            fs::remove_file(&args.output)?;
+            fs::remove_file(output)?;
             return Err(e);
         }
     }
