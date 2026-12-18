@@ -24,6 +24,19 @@ The [protocol](../tracks_protocol.md) compares Live to veryfast and Recording to
 * Recording improved all three BD-rates on every main and motion clip compared with mac-dev2. Mini Metro and Quizknock crossed the gate. Against trellis alone the median paired SSIM change was −3.35 percentage points on the main set and −0.16 on motion. Most of the motion gain came from quantization.
 * Live improved SSIM BD-rate on 30 of 31 main clips and one of four motion clips. At equal requested rates the main sweep gained 0.050 dB PSNR, 0.076 dB SSIM and 0.068 VMAF points on average. SSIM rose at 119 of 125 points, fell at five and held at one. At equal measured rates the median per-clip SSIM change was +0.066 dB on the main set and −0.001 dB on motion.
 
+## Weight each work equally
+
+Compare the tighter search builds directly with mac-dev2 using [`quality_delta.py --by-content`](../../README.md#quality-at-common-bitrates). The Recording build also includes both trellises. Average each work's windows and resolutions before taking medians. Positive deltas favour the candidate at the same measured stream rate. Counts in parentheses give the number of works with a strictly positive difference.
+
+| Mode | Set | Works | PSNR dB | SSIM dB | VMAF |
+|---|---|---:|---:|---:|---:|
+| Live | Main | 26 | +0.039 (24) | +0.066 (25) | +0.042 (24) |
+| Live | Motion | 3 | −0.001 (1) | −0.001 (1) | −0.013 (0) |
+| Recording | Main | 26 | +0.164 (26) | +0.181 (26) | +0.355 (26) |
+| Recording | Motion | 3 | +0.083 (3) | +0.104 (3) | +0.264 (3) |
+
+Omitting any one work from the main set puts Recording's median SSIM gain between 0.168 and 0.194 dB. Live's gains on the main set did not carry over to the motion supplement. These development comparisons reuse the same sources for selection and measurement.
+
 ## A rate-control trade-off
 
 One experimental Live policy applied a further −3 QP to every IDR and raised the minimum nominal feedback QP from the cold start value minus two to that value plus one. Keep the first nominal QP, packet limits and search settings unchanged. This trial used the same inputs and controls as the tighter Live search above.

@@ -52,3 +52,30 @@ class QualityDeltaTests(unittest.TestCase):
                      ("ssim", "1.1"), ("kbps", "0"), ("pair", "1")):
             with self.subTest(k=k), self.assertRaises(ValueError):
                 quality_delta.sweep([dict(self.new, **{k: v})], "live")
+
+    def test_one_vote_per_work_and_leave_one_out_range(self):
+        manifest = {k: {"content_id": k[0]} for k in ("a1", "a2", "b1", "c1", "d1")}
+        rows = [dict(mode="recording", clip=clip, psnr_delta_db=value, ssim_delta_db="n/a",
+                     vmaf_delta=value if clip != "a2" else "n/a")
+                for clip, value in zip(manifest, ["-2", "-4", "0", "1", "3"])]
+        psnr, ssim, vmaf = quality_delta.by_content(rows, "recording", set(manifest), manifest)
+        self.assertEqual(psnr, ["recording", "psnr_delta_db", 5, 4, 4, 2, 1, 1, 0.5, 0, 1, "a", -3])
+        self.assertEqual(ssim[4:], [0, 0, 0, 0, "n/a", "n/a", "n/a", "", "n/a"])
+        self.assertEqual(vmaf[4:], [3, 2, 1, 0, 1, 0.5, 2, "b", 0])
+
+    def test_single_work_has_no_leave_one_out_range(self):
+        row = dict(mode="live", clip="a", psnr_delta_db="1", ssim_delta_db="0", vmaf_delta="0")
+        out = quality_delta.by_content([row], "live", {"a"}, {"a": {"content_id": "x"}})
+        self.assertEqual(out[0][-5:], [1, "n/a", "n/a", "x", 1])
+
+    def test_refuses_missing_or_unexpected_content_deltas(self):
+        row = dict(mode="live", clip="a", psnr_delta_db="1", ssim_delta_db="0", vmaf_delta="0")
+        manifest = {"a": {"content_id": "x"}}
+        for rows in ([], [row, row], [dict(row, mode="zero")], [dict(row, clip="b")],
+                     [dict(row, vmaf_delta="nan")]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                quality_delta.by_content(rows, "live", {"a"}, manifest)
+        with self.assertRaises(ValueError):
+            quality_delta.by_content([row], "live", {"a"}, {})
+        with self.assertRaises(ValueError):
+            quality_delta.by_content([row], "live", {"a", "b"}, manifest)

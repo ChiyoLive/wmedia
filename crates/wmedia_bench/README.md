@@ -198,9 +198,12 @@ B=crates/wmedia_bench
 python3 "$B/tools/quality_delta.py" live old/quality.csv new/quality.csv > target/delivery.csv
 python3 "$B/tools/quality_delta.py" live old/quality.csv new/quality.csv --curves > target/paired.csv
 cargo run --release --locked -p wmedia_bench --example track_bd -- --quality-delta --full-precision target/paired.csv
+python3 "$B/tools/quality_delta.py" live old/quality.csv new/quality.csv --by-content target/release/examples/track_bd
 ```
 
 This reports the candidate's mean quality change over the shared log-bitrate interval in PSNR dB, SSIM dB and VMAF points. Positive values favour the candidate. The tool interpolates quality as a function of log bitrate with shape-preserving cubics. It requires four or more strictly monotone points on each curve and reports `n/a` for invalid curves or no interval in common. Always inspect the measured rate ranges too. The [track gates](results/tracks_protocol.md) continue to use the default BD-rate calculation.
+
+The last command gives each work one vote. It averages the measured-rate differences across the supplied windows and resolutions of each locked `content_id`, then reports the median across works. Supply `--manifest "$B/datasets/motion-dev.csv"` for the motion supplement. A missing metric in any window leaves that work out of that metric only. Check `valid_contents` against `contents`. The two omission columns show the range of medians after leaving out any one valid work. This measures sensitivity to individual works within the sample. It cannot estimate performance on unseen material. The clip-level gates still apply separately.
 
 ## Rate convergence and allocation checks
 

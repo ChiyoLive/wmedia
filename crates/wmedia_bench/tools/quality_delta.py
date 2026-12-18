@@ -1,10 +1,14 @@
 """Pair two complete wmedia quality sweeps against the same verified controls."""
 import argparse
+from collections import defaultdict
 import csv
 import math
 from pathlib import Path
 import re
+from statistics import mean, median
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 import report
 import tracks
@@ -12,6 +16,8 @@ import tracks
 
 TARGET_HEADER = ("mode,clip,point,reference_target_percent,old_target_percent,new_target_percent,"
                  "psnr_delta_db,ssim_delta_db,vmaf_delta").split(",")
+CONTENT_HEADER = ("mode,metric,clips,contents,valid_contents,improved,unchanged,regressed,"
+                  "median,omit_one_min,omit_one_max,worst_content,worst_delta").split(",")
 
 
 def sweep(rows, mode):
@@ -59,17 +65,74 @@ def compare(old, new, mode, curves=False):
     return output
 
 
+def by_content(rows, mode, clips, manifest):
+    """Give each work one vote, including works with several resolutions or windows."""
+    groups = defaultdict(list)
+    seen = set()
+    for row in rows:
+        clip = row["clip"]
+        if row["mode"] != mode or clip not in clips or clip in seen or clip not in manifest:
+            raise ValueError(f"unexpected or repeated clip in {mode} deltas: {clip}")
+        seen.add(clip)
+        groups[manifest[clip]["content_id"]].append(row)
+    if not seen or seen != clips:
+        raise ValueError("missing clip in quality deltas")
+    output = []
+    for metric in TARGET_HEADER[-3:]:
+        values = {}
+        for content, windows in groups.items():
+            # A missing window must not silently increase another window's weight.
+            samples = [float(r[metric]) for r in windows if r[metric] != "n/a"]
+            if not all(map(math.isfinite, samples)):
+                raise ValueError(f"non-finite {metric} for {content}")
+            if len(samples) == len(windows):
+                values[content] = mean(samples)
+        scores = sorted(values.values())
+        improved = sum(v > 0 for v in scores)
+        unchanged = scores.count(0)
+        worst = min(values, key=values.get) if scores else ""
+        # Removing the best and worst works gives the extremes over all omissions.
+        low = median(scores[:-1]) if len(scores) > 1 else "n/a"
+        high = median(scores[1:]) if len(scores) > 1 else "n/a"
+        output.append([mode, metric, len(clips), len(groups), len(scores), improved, unchanged,
+                       len(scores) - improved - unchanged, median(scores) if scores else "n/a",
+                       low, high, worst, values.get(worst, "n/a")])
+    return output
+
+
+def content_summary(paired, mode, manifest, bd):
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "paired.csv"
+        with path.open("w", newline="") as f:
+            writer = csv.writer(f, lineterminator="\n")
+            writer.writerow(tracks.HEADER)
+            writer.writerows(paired)
+        result = subprocess.run([bd, "--quality-delta", "--full-precision", path],
+                                check=True, stdout=subprocess.PIPE, text=True)
+    clips = {r[tracks.HEADER.index("clip")] for r in paired}
+    return by_content(csv.DictReader(result.stdout.splitlines()), mode, clips, tracks.locked_rows(manifest))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("zero", "live", "recording"))
     parser.add_argument("old", type=Path)
     parser.add_argument("new", type=Path)
-    parser.add_argument("--curves", action="store_true",
-                        help="emit a paired quality CSV for track_bd instead of target differences")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--curves", action="store_true", help="emit a paired quality CSV for track_bd")
+    group.add_argument("--by-content", type=Path, metavar="TRACK_BD",
+                       help="summarize measured-rate deltas by content using the track_bd executable")
+    parser.add_argument("--manifest", type=Path, help="locked dataset recipe for --by-content")
     args = parser.parse_args()
-    rows = compare(report.rows(args.old), report.rows(args.new), args.mode, args.curves)
+    if args.manifest and not args.by_content:
+        parser.error("--manifest requires --by-content")
+    rows = compare(report.rows(args.old), report.rows(args.new), args.mode, args.curves or bool(args.by_content))
+    header = tracks.HEADER if args.curves else TARGET_HEADER
+    if args.by_content:
+        rows = content_summary(rows, args.mode, args.manifest or tracks.DEFAULT, args.by_content)
+        header = CONTENT_HEADER
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(tracks.HEADER if args.curves else TARGET_HEADER)
+    writer.writerow(header)
     writer.writerows(rows)
 
 
