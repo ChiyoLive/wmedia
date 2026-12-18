@@ -1,6 +1,7 @@
 """Same-target comparisons keep both sweeps tied to a common control."""
 import math
 import unittest
+from unittest.mock import patch
 
 import quality_delta
 import tracks
@@ -45,6 +46,57 @@ class QualityDeltaTests(unittest.TestCase):
         changed = [dict(self.ref, sha256="d" * 64), self.new]
         with self.assertRaisesRegex(ValueError, "changed control"):
             list(quality_delta.shared_points(pair, changed, "live"))
+
+    def replay_rows(self):
+        refs = [dict(self.ref, point=str(p)) for p in (1000000, 2000000, 4000000, 8000000)]
+        both = refs + [dict(self.old, point=r["point"]) for r in refs]
+        return both, [dict(refs[0], sha256="d" * 64, kbps="1880"), *refs[1:]]
+
+    def test_replay_only_swaps_references_and_preserves_missing_metrics(self):
+        first, replay = self.replay_rows()
+        header = "mode,clip,psnr_percent,ssim_percent,vmaf_percent\n"
+        tables = [header + "live,camera720,7,9.999999,n/a", header + "live,camera720,6,10.000001,8"]
+        with patch.object(quality_delta, "integrate", side_effect=tables) as calc:
+            row, = quality_delta.control_replay(first, reversed(replay), "live", "bd")
+        self.assertEqual(row, ["live", "camera720", 4, 1, 6.0, "7", "9.999999", "n/a", "6", "10.000001", "8"])
+        self.assertEqual(len(row), len(quality_delta.REPLAY_HEADER))
+        for call, refs in zip(calc.call_args_list, (first[:4], replay), strict=True):
+            rows, binary = call.args
+            self.assertEqual(binary, "bd")
+            paired = [dict(zip(tracks.HEADER, r, strict=True)) for r in rows]
+            self.assertEqual(paired[::2], refs)
+            self.assertEqual(paired[1::2], first[4:])
+
+    def test_replay_requires_equal_grids_and_consistent_hashes(self):
+        first, replay = self.replay_rows()
+        for old, new in ((first, replay[:-1]), (first[1:], replay), (first[:-1], replay),
+                         (first, first), (first, replay * 2), (first[1:4] + first[5:], replay[1:]),
+                         (first, [dict(replay[0], point="100000"), *replay[1:]]),
+                         (first, [dict(replay[0], sha256="a" * 64), *replay[1:]])):
+            with self.subTest(before=len(old), after=len(new)), self.assertRaises(ValueError):
+                quality_delta.control_replay(old, new, "live", "bd")
+
+    def test_replay_accepts_archived_six_decimal_bitrate_only(self):
+        first, _ = self.replay_rows()
+        first[0]["kbps"] = "1657.401667"
+        replay = [dict(first[0], kbps="1657.4016666666666"), *first[1:4]]
+        result = "mode,clip,psnr_percent,ssim_percent,vmaf_percent\nlive,camera720,7,8,9"
+        with patch.object(quality_delta, "integrate", return_value=result) as calc:
+            row, = quality_delta.control_replay(first, replay, "live", "bd")
+        self.assertEqual(row[3:5], [0, 0])
+        self.assertEqual(calc.call_args_list[0], calc.call_args_list[1])
+        for field in ("psnr", "ssim", "vmaf"):
+            changed = [dict(replay[0], **{field: "0.5"}), *replay[1:]]
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "identical control"):
+                quality_delta.control_replay(first, changed, "live", "bd")
+
+    def test_replay_requires_exactly_one_curve_per_clip(self):
+        first, replay = self.replay_rows()
+        for rows in ("", "live,other,2,1,1", "live,camera720,2,nan,1", "live,camera720,2,1,1\n" * 2):
+            text = "mode,clip,psnr_percent,ssim_percent,vmaf_percent\n" + rows
+            with (self.subTest(rows=rows), patch.object(quality_delta, "integrate", return_value=text),
+                  self.assertRaises(ValueError)):
+                quality_delta.control_replay(first, replay, "live", "bd")
 
     def test_crf_tail_extends_only_both_wmedia_curves_and_checks_replay(self):
         def main(row):

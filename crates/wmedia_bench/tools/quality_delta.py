@@ -1,4 +1,4 @@
-"""Pair two complete wmedia quality sweeps against the same verified controls."""
+"""Compare paired wmedia quality sweeps or check sensitivity to a new control run."""
 import argparse
 from collections import defaultdict
 import csv
@@ -17,6 +17,9 @@ import tracks
 TARGET_HEADER = ("mode,clip,point,reference_target_percent,old_target_percent,new_target_percent,"
                  "psnr_delta_db,ssim_delta_db,vmaf_delta").split(",")
 RATE_HEADER = "mode,clip,point,old_kbps,new_kbps,rate_change_percent".split(",")
+BD_FIELDS = ("psnr_percent", "ssim_percent", "vmaf_percent")
+REPLAY_HEADER = ["mode", "clip", "points", "changed_controls", "max_abs_rate_change_percent",
+                 *(f"{run}_{field}" for run in ("original", "replay") for field in BD_FIELDS)]
 MEASUREMENTS = ("kbps", "ssim", "psnr", "vmaf")
 CONTENT_HEADER = ("mode,metric,clips,contents,valid_contents,improved,unchanged,regressed,"
                   "median,omit_one_min,omit_one_max,worst_content,worst_delta").split(",")
@@ -154,15 +157,57 @@ def crf_sweeps(old, new, old_tail, new_tail):
         yield p, points.copy()
 
 
-def integrate(paired, bd, option):
+def integrate(paired, bd, option=None):
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / "paired.csv"
         with path.open("w", newline="") as f:
             writer = csv.writer(f, lineterminator="\n")
             writer.writerow(tracks.HEADER)
             writer.writerows(paired)
-        return subprocess.run([bd, option, "--full-precision", path], check=True,
+        flags = [option] if option else []
+        return subprocess.run([bd, *flags, "--full-precision", path], check=True,
                               stdout=subprocess.PIPE, text=True).stdout
+
+
+def control_replay(original, replay, mode, bd):
+    """Keep every candidate observation fixed and replace one entire control sweep."""
+    first, second = sweep(original, mode), sweep(replay, mode)
+    keys = {(c, p, "reference") for c, p, _ in first}
+    if not keys or len(first) != 2 * len(keys) or second.keys() != keys:
+        raise ValueError("need a paired sweep and a reference-only replay of every point")
+    changes = defaultdict(list)
+    pairs = ([], [])
+    for key in sorted(keys):
+        clip, point, _ = key
+        a, b = first[key], second[key]
+        changed = a["sha256"] != b["sha256"]
+        if not changed:
+            # Older quality tables stored kbps to six decimal places.
+            if (round(float(a["kbps"]), 6) != round(float(b["kbps"]), 6) or
+                    any(float(a[k]) != float(b[k]) for k in ("psnr", "ssim", "vmaf"))):
+                raise ValueError(f"changed measurements on an identical control at {clip} {point}")
+            b = a
+        changes[clip].append((changed, abs(float(b["kbps"]) / float(a["kbps"]) - 1)))
+        for rows, ref in zip(pairs, (a, b), strict=True):
+            for row in (ref, first[clip, point, "wmedia"]):
+                rows.append([row[k] for k in tracks.HEADER])
+    if any(len(points) < 4 for points in changes.values()):
+        raise ValueError("expected at least four paired points per clip")
+    curves = []
+    for rows in pairs:
+        text = integrate(rows, bd)
+        table = report.unique(csv.DictReader(text.splitlines()), ["mode", "clip"])
+        if table.keys() != {(mode, c) for c in changes}:
+            raise ValueError("missing or unexpected control replay curves")
+        curves.append(table)
+    output = []
+    for clip, points in changes.items():
+        metrics = [curve[mode, clip][k] for curve in curves for k in BD_FIELDS]
+        if not all(v == "n/a" or math.isfinite(float(v)) for v in metrics):
+            raise ValueError(f"non-finite control replay for {clip}")
+        changed, rates = zip(*points)
+        output.append([mode, clip, len(points), sum(changed), round(100 * max(rates), 9), *metrics])
+    return output
 
 
 def content_summary(paired, mode, manifest, bd):
@@ -179,6 +224,8 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--rates", action="store_true",
                        help="compare stream rates at the same CRF or requested bitrate")
+    group.add_argument("--control-replay", type=Path, metavar="TRACK_BD",
+                       help="compare old with a reference-only replay in new, holding wmedia fixed")
     group.add_argument("--curves", action="store_true", help="emit a paired quality CSV for track_bd")
     group.add_argument("--shared-quality", type=Path, metavar="TRACK_BD",
                        help="compare both builds and their control over one shared quality interval")
@@ -206,7 +253,10 @@ def main():
         points = shared_points(old, new, args.mode)
         sys.stdout.write(integrate(points, args.shared_quality, "--shared-quality"))
         return
-    if args.rates:
+    if args.control_replay:
+        rows = control_replay(old, new, args.mode, args.control_replay)
+        header = REPLAY_HEADER
+    elif args.rates:
         rows = rate_changes(old, new, args.mode)
         header = RATE_HEADER
     else:

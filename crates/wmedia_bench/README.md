@@ -213,6 +213,19 @@ Use `--shared-quality` when the builds cover different parts of the control curv
 
 `--by-content` gives each work one vote. It averages the measured-rate differences across the supplied windows and resolutions of each locked `content_id`, then reports the median across works. Supply `--manifest "$B/datasets/motion-dev.csv"` for the motion supplement. A missing metric in any window leaves that work out of that metric only. Check `valid_contents` against `contents`. The two omission columns show the range of medians after leaving out any one valid work. This measures sensitivity to individual works within the sample. It cannot estimate performance on unseen material. The clip-level gates still apply separately.
 
+### Repeating the control
+
+Threaded x264 can produce different Live streams at the same target. To check the effect on a borderline result, keep every decoded wmedia observation and rerun just the reference with the original inputs and options. For a development-only sweep with the four standard points, use
+
+```sh
+B=crates/wmedia_bench
+python3 "$B/tools/tracks.py" live quality --split dev --side reference > target/reference-replay.csv
+python3 "$B/tools/quality_delta.py" live dev/quality.csv target/reference-replay.csv \
+  --control-replay target/release/examples/track_bd
+```
+
+The first CSV must contain both sides. The second must contain exactly one new reference row for each original point, including any extensions. The output counts changed control hashes per clip, gives the largest absolute percentage change in control bitrate relative to the original and reports the two sets of full-precision BD-rates. Each comparison uses its own quality overlap. Missing metrics stay `n/a`. Keep the original scorecard and report any change of pass status separately. Normal build comparisons still require identical controls.
+
 ### Recording at lower bitrates
 
 For a separate development check, run each candidate at CRF 37, 42 and 47. Use the encoder, preset and inputs from its original four-point sweep. For example, with two preset names and binaries already selected, run the following from the workspace root.
