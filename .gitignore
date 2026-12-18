@@ -13,3 +13,5 @@ __pycache__/
 *.profraw
 *.profdata
 *.trace/
+
+/tmp/
