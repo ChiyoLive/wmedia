@@ -1,6 +1,6 @@
 # Inter luma quantization on P pictures
 
-[Recording controls and baseline](dev2.md) · [Tool sensitivity](tool-sensitivity.md) · [Measurement protocol](../tracks_protocol.md)
+[Recording controls and baseline](dev2.md) · [Motion search](search.md) · [Tool sensitivity](tool-sensitivity.md) · [Measurement protocol](../tracks_protocol.md)
 
 At CRF 22, 27, 32 and 37, the candidate starts from [mac-dev2](../../presets/mac-dev2.json), sets `INTER8_RATE=16` and enables `INTER4_TRELLIS=1`. The two transform sizes share the macroblock RDO price. The search compares coefficient levels and the last nonzero position with CABAC probabilities held fixed. The mode decision uses the resulting reconstruction and arithmetic coding interval. Intra, B and chroma blocks keep their existing quantization.
 
