@@ -14,6 +14,38 @@ import tracks
 
 
 class TrackTests(unittest.TestCase):
+    def test_buffered_control_release_is_pinned_before_encoding(self):
+        args = SimpleNamespace(execution="machine", x264_version=None)
+        version = SimpleNamespace(returncode=0, stdout="x264 0.164.3108 31e19f9\nbuilt yesterday\n")
+        with (patch.object(tracks.shutil, "which", return_value="/tmp/x264") as lookup,
+              patch.object(tracks.subprocess, "run", return_value=version) as run,
+              patch.object(tracks.corpus, "digest", return_value="a" * 64), redirect_stderr(StringIO()) as log):
+            with self.assertRaisesRegex(ValueError, "expected x264 0.165.3222"):
+                tracks.check_control_version(args, ["zero", "live"])
+            run.assert_called_once_with(["/tmp/x264", "--version"], text=True, capture_output=True)
+            args.x264_version = "0.164.3108 31e19f9"
+            tracks.check_control_version(args, ["recording"])
+            self.assertIn("sha256=" + "a" * 64, log.getvalue())
+            args.x264_version = None
+            version.stdout = f"x264 {tracks.X264_VERSION}\n"
+            tracks.check_control_version(args, ["live"])
+            version.returncode = 1
+            with self.assertRaises(ValueError):
+                tracks.check_control_version(args, ["live"])
+            lookup.return_value = None
+            with self.assertRaisesRegex(ValueError, "PATH"):
+                tracks.check_control_version(args, ["recording"])
+
+    def test_unrelated_modes_and_archives_do_not_require_a_new_x264(self):
+        args = SimpleNamespace(execution="machine", x264_version=None)
+        with patch.object(tracks.shutil, "which") as lookup:
+            tracks.check_control_version(args, ["zero"])
+            args.side = "candidate"
+            tracks.check_control_version(args, ["live"])
+            args.side, args.execution = "both", "fixed4"
+            tracks.check_control_version(args, ["recording"])
+            lookup.assert_not_called()
+
     def test_reconstruction_checks_every_chunk_and_both_ends_of_file(self):
         with TemporaryDirectory() as tmp:
             a, b = Path(tmp) / "decoded.yuv", Path(tmp) / "recon.yuv"
@@ -176,6 +208,7 @@ class TrackTests(unittest.TestCase):
     def test_locked_extension_selection_is_development_only(self):
         args = ["tracks", "live", "quality", "--clip", "mini-metro", "--split"]
         with (patch("sys.argv", [*args, "dev", "--half-rate"]), redirect_stdout(StringIO()),
+              patch.object(tracks, "check_control_version"),
               patch.object(tracks, "locked_inputs", return_value=[]) as inputs):
             tracks.main()
         self.assertEqual(inputs.call_args.args[2], {"mini-metro"})
@@ -325,6 +358,7 @@ class TrackTests(unittest.TestCase):
             cmd = ["tracks", "live", "quality", str(path), "--format", "64x720@25",
                    "--frames", "41", "--side", "reference", "--half-rate", "--no-mbtree"]
             with (patch("sys.argv", cmd), redirect_stdout(StringIO()),
+                  patch.object(tracks, "check_control_version"),
                   patch.object(tracks, "measure", return_value=[1]) as measure):
                 tracks.main()
             measure.assert_called_once()
@@ -435,6 +469,7 @@ class TrackTests(unittest.TestCase):
             cmd = ["tracks", "live", "confirm", str(source), "--format", "64x64@25",
                    "--frames", "41", "--point"]
             with (patch("sys.argv", cmd + ["8000000"]), redirect_stdout(StringIO()),
+                  patch.object(tracks, "check_control_version"),
                   patch.object(tracks, "measure", return_value=[1]) as measure):
                 tracks.main()
             self.assertEqual([call.args[3:6] for call in measure.call_args_list],

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,7 @@ HEADER = ("mode,clip,point,side,pair,kbps,filler_kbps,wall_fps,cpu_s_per_s,rss_m
 
 AUDITED_HEADER = HEADER[:-1] + ["execution", "sha256"]
 LOOKAHEAD = {"zero": 0, "live": 10, "recording": 40}
+X264_VERSION = "0.165.3222 b35605a"
 
 
 def add_execution_options(parser):
@@ -34,8 +36,30 @@ def add_execution_options(parser):
                         help="use available CPUs and automatic controls, or replay the four-worker archive")
     parser.add_argument("--x264-threads", type=thread_count,
                         help="override the buffered control with auto or a positive count")
+    parser.add_argument("--x264-version", metavar='"VERSION REVISION"',
+                        help=f"require an alternate x264 build for diagnostics (machine defaults to {X264_VERSION})")
     parser.add_argument("--workers", type=int, help="override the candidate Rayon pool size")
     parser.add_argument("--slices", type=int, help="override independent slices per candidate picture")
+
+
+def check_control_version(args, modes):
+    """Fail before encoding if PATH would select a different buffered control."""
+    if getattr(args, "side", None) == "candidate" or not set(modes).difference({"zero"}):
+        return
+    expected = args.x264_version
+    if expected is None:
+        if args.execution == "fixed4":
+            return
+        expected = X264_VERSION
+    binary = shutil.which("x264")
+    if not binary:
+        raise ValueError("the buffered control requires x264 on PATH")
+    result = subprocess.run([binary, "--version"], text=True, capture_output=True)
+    first = result.stdout.partition("\n")[0].strip()
+    if result.returncode or not expected or first != f"x264 {expected}":
+        raise ValueError(f"expected x264 {expected}, got {first!r} at {binary}. "
+                         "Check PATH or pin the diagnostic build with --x264-version.")
+    print(f"{first} at {binary} sha256={corpus.digest(Path(binary))}", file=sys.stderr)
 
 
 def thread_count(value):
@@ -446,6 +470,10 @@ def main():
             parser.error("x264 diagnostics require Live or Recording quality --side reference")
     if args.mode == "zero" and args.side != "candidate" and not args.openh264:
         parser.error("zero needs --openh264 PATH")
+    try:
+        check_control_version(args, [args.mode])
+    except ValueError as exc:
+        parser.error(str(exc))
     guard = LoadGuard(args.load_log) if args.load_log else None
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(AUDITED_HEADER if args.execution == "machine" else HEADER)

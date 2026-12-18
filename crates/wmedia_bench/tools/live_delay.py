@@ -129,7 +129,11 @@ def main():
         p.error("provide distinct splits and keep validation separate")
     args.mode, args.test, args.no_bframes, args.flat_b = "live", "screen", False, False
     args.tools, env = tracks.preset(args.preset, args.mode)
-    tracks.resolve_execution(args, [args.mode])
+    try:
+        tracks.resolve_execution(args, [args.mode])
+        tracks.check_control_version(args, [args.mode])
+    except ValueError as exc:
+        p.error(str(exc))
     args.encoder_env = tracks.execution_env(args, env)
     clips = {s[0].stem: s for split in args.split for s in tracks.locked_inputs(
         split, args.root.expanduser(), manifest=args.manifest)}

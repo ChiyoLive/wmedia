@@ -121,6 +121,7 @@ def main():
     try:
         tracks.resolve_execution(args, modes)
         tracks.check_execution(args, quality)
+        tracks.check_control_version(args, modes)
     except ValueError as exc:
         parser.error(str(exc))
     for mode in modes:
