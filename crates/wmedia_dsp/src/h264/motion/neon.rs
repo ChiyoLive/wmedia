@@ -1502,7 +1502,7 @@ fn integer16(src: Plane8<'_>, r: Window<'_>, limit: u32) -> u32 {
 unsafe fn integer_rows(src: Plane8<'_>, r: Window<'_>, limit: u32) -> u32 {
     let diff = |y| {
         // SAFETY: Plane8::new checks the last visible byte. integer16
-        // validates the 16-wide footprints. Both loops keep y below
+        // validates the 16-wide footprints. All loops keep y below
         // src.height. The loads are unaligned and need no row padding.
         unsafe {
             let a = vld1q_u8(src.data.as_ptr().add(y * src.stride));
@@ -1510,10 +1510,20 @@ unsafe fn integer_rows(src: Plane8<'_>, r: Window<'_>, limit: u32) -> u32 {
             vabdq_u8(a, b)
         }
     };
+    if src.height == 16 {
+        // With a full block the two fixed-length accumulators need only
+        // one horizontal reduction. Each combined lane is at most 32*255.
+        let mut even = vdupq_n_u16(0);
+        let mut odd = even;
+        for y in (0..16).step_by(2) {
+            even = vpadalq_u8(even, diff(y));
+            odd = vpadalq_u8(odd, diff(y + 1));
+        }
+        return vaddlvq_u16(vaddq_u16(even, odd)).min(limit);
+    }
     let mut sums = vdupq_n_u16(0);
     let mut y = 0;
-    // Keep the four-row rejection cadence. Independent pairwise sums
-    // allow loads and differences for the next two rows to overlap.
+    // Cropped blocks can still reject a candidate every four rows.
     while y + 4 <= src.height {
         let a = vpadalq_u8(sums, diff(y));
         let b = vpaddlq_u8(diff(y + 1));

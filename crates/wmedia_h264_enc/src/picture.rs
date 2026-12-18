@@ -1316,9 +1316,18 @@ impl Picture {
         } else if basis != Basis::Intra16 {
             w.ue(if p_slice { 5 } else { 0 });
         }
+        // A macroblock signals just one luma transform size. Both scans
+        // occupy the same 256 coefficients in the trial's scratch space.
+        fn quadrants(levels: &mut [Block; 16]) -> &mut [[i32; 64]; 4] {
+            levels
+                .as_flattened_mut()
+                .as_chunks_mut::<64>()
+                .0
+                .try_into()
+                .expect("four quadrants")
+        }
         let mut luma = [[0; 16]; 16];
         let mut pattern = 0u8;
-        let mut big = [[0; 64]; 4];
         let mut large = false;
         let mut whole = None;
         let choose_intra = intra && self.high && price.is_some();
@@ -1349,7 +1358,14 @@ impl Picture {
                         && (refine || (!p.simple && p.shape == Shape::Whole))
                         && transform8::correlated(trial)))
             {
-                pattern = transform8::encode(self.y.dsp, trial, qp, &mut big, refine, large_price);
+                pattern = transform8::encode(
+                    self.y.dsp,
+                    trial,
+                    qp,
+                    quadrants(&mut luma),
+                    refine,
+                    large_price,
+                );
                 large = pattern != 0;
             } else {
                 mask = if small_price.is_some() {
@@ -1419,7 +1435,7 @@ impl Picture {
             large = true;
             pattern = self
                 .y
-                .intra8(trial, [mx, my], qp, cost, &mut big, &mut modes);
+                .intra8(trial, [mx, my], qp, cost, quadrants(&mut luma), &mut modes);
         } else {
             // Each Intra4×4 prediction reads reconstructed neighbours.
             let penalty = price.unwrap_or(0) as i32 * if self.y.intra_satd { 3 } else { 2 };
@@ -1602,7 +1618,7 @@ impl Picture {
         } else if large {
             let stride = self.y.stride / 4;
             let mut writer = state.as_mut().expect("High requires CABAC").writer(w);
-            for (i, block) in big.iter().enumerate() {
+            for (i, block) in quadrants(&mut luma).iter().enumerate() {
                 let coded = pattern & (1 << i) != 0;
                 if coded {
                     writer.residual8(block);

@@ -420,7 +420,7 @@ fn exact_edge_sad_on_short_rows_and_cropped_sources() {
 }
 
 #[test]
-fn integer_sad_rejects_at_group_boundaries_without_reading_stride_padding() {
+fn integer_sad_clips_at_limit_without_reading_stride_padding() {
     let a = [0; 16 * 16];
     let b = [255; 17 * 16 + 17];
     for height in 1..=16 {
