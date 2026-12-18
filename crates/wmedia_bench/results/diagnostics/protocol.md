@@ -53,6 +53,33 @@ Use one output per clip for long runs. Supply all quality paths to the report an
 
 Time separately on an idle Mac. The default timing run covers QP 34. Use `--rc abr` for the third ABR point if every encoder returned a verified stream. Each group runs all engines in the listed order for that profile, then reverse order, then forward, under the same macOS load guard. Each process must reproduce its decoded stream hash. The report gives process medians including input, startup and output. Quality checks and header parsing are outside the timed run. Keep the load records alongside local timing data. A screen does not establish four-point speed or end-to-end latency.
 
+## Compare all three tracks to rusty_h264
+
+Use [rusty_tracks.py](../../tools/rusty_tracks.py) for a separate comparison of complete encoders. Keep the original OpenH264 and x264 controls for acceptance. Build the external adapter [as above](#build) in the pinned [0.17.4 checkout](https://github.com/Remade-With-Rust/rusty_h264/tree/bc2f54e0f22ec516864c21c0177a8d426b225a89). The `base` and `high` argument values retain the single-slice I/P settings. The new track arguments exercise the [encoder API](https://docs.rs/rusty_h264-encoder/0.17.4/rusty_h264_encoder/) at each of Fast, Balanced and Quality.
+
+| Track | wmedia | rusty_h264 |
+|---|---|---|
+| ZeroLatency | Immediate Baseline, ABR | Baseline, streaming ABR |
+| Live | High, 10 frames of lookahead, ABR | High, streaming ABR |
+| Recording | High, 40 frames of lookahead, CRF | High, whole-clip batch, QP with adaptive B selection up to three |
+
+Use I420, the original frame rate, a maximum IDR interval of 60 and level 5.2 on the external control. Keep the upstream configuration defaults for each profile except for the overrides in the [adapter](../../tools/rusty_control.rs). Both streaming modes require one nonempty access unit per input, no B pictures or lookahead and an empty final flush. Batch mode reads every input frame up front and enables the upstream temporal tools. Set `RUSTY_THREADS=4` for the batch worker limit. The streaming API encodes sequentially. wmedia uses its regular four slices. Memory use, parallel work and delay differ.
+
+Follow the [mac-dev3 quality procedure](dev3-quality.md#verification-and-reproduction) for the three wmedia tables. Put them in `$Q/$mode/quality.csv`. Include the 500 kbps Mini Metro point in Live. From the repository root run the following for the main inputs, then repeat with separate input and output directories and the motion manifest and cache. Only locked regression and development inputs are eligible.
+
+```sh
+for mode in zero live recording; do
+  for preset in fast balanced quality; do
+    python3 "$B/tools/rusty_tracks.py" "$OUT/$mode/$preset" "$Q/$mode/quality.csv" \
+      "$mode" "$preset" --control "$D/bin/rusty_control" --candidate mac-dev3
+  done
+done
+```
+
+* For motion append `--manifest "$B/datasets/motion-dev.csv" --root "$MOTION_CACHE"`. Quality runs may run concurrently in separate directories. The driver checks the parameter sets, packet sizes and picture counts and decodes each output with FFmpeg. See `control.csv` for B and IDR counts, the first unaffordable packet (zero-based) and the maximum debt against a one-second buffer. This diagnostic budget is imposed by wmedia. Include every encoded rate even when the budget is exceeded.
+* Inspect `curves.csv` for wmedia's BD-rate relative to each preset at equal PSNR, SSIM dB and VMAF. Use actual Annex B rates. A shared value of CRF and QP does not identify equal quality. Keep undefined curves, including repeated streams, non-increasing metrics and disjoint ranges, out of metric medians and report the denominators.
+* For timing run the same commands serially on an idle Mac with `--time screen` or `--time all`. The screen selects the third ABR rate and CRF/QP 27 on every clip. The full run can extend a screen in place. Every timed point uses the [load guard and three alternating pairs](../tracks_protocol.md) with both hashes checked against the quality runs. Compare process medians in `pairs.csv`. Timings at different rate or quality are workload comparisons. Interpret the generic gate columns only as diagnostics.
+
 ## Trace the original four-slice tracks
 
 Build a separate instrumented executable. Use a quality table from the **same encoder, preset and corpus**. The example reproduces the original tracks at this revision.

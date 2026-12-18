@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [input, w, h, num, den, n, profile, preset, mode, point] = args.as_slice() else {
         return Err(
-            "INPUT WIDTH HEIGHT FPS_NUM FPS_DEN FRAMES base|high fast|balanced abr|qp POINT".into(),
+            "INPUT WIDTH HEIGHT FPS_NUM FPS_DEN FRAMES base|high|zero|live|recording fast|balanced|quality abr|qp POINT".into(),
         );
     };
     let (w, h, n) = (
@@ -31,28 +31,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("invalid format or duration".into());
     }
     let mut cfg = match profile.as_str() {
-        "base" => EncoderConfig::baseline(w, h),
-        "high" => EncoderConfig::new(w, h),
+        "base" | "zero" => EncoderConfig::baseline(w, h),
+        "high" | "live" | "recording" => EncoderConfig::new(w, h),
         _ => return Err("invalid profile".into()),
     };
     cfg.preset = match preset.as_str() {
         "fast" => Preset::Fast,
         "balanced" => Preset::Balanced,
+        "quality" => Preset::Quality,
         _ => return Err("invalid preset".into()),
     };
-    // The B-frame API buffers the sequence. Only compare immediate I/P output.
     cfg.level_idc = 52;
     cfg.framerate = (f64::from(num) / f64::from(den)) as f32;
     cfg.gop_size = 60;
-    cfg.scenecut = 0;
-    cfg.lookahead = 0;
-    cfg.mbtree = false;
-    cfg.bframes = 0;
-    cfg.bframes_adaptive = false;
-    cfg.num_ref_frames = 1;
-    cfg.weightp = false;
-    cfg.aq_strength = 0.0;
-    cfg.i_qp_offset = 0;
+    match profile.as_str() {
+        "base" | "high" => {
+            // Preserve the original matched I/P diagnostic.
+            cfg.scenecut = 0;
+            cfg.lookahead = 0;
+            cfg.mbtree = false;
+            cfg.bframes = 0;
+            cfg.bframes_adaptive = false;
+            cfg.num_ref_frames = 1;
+            cfg.weightp = false;
+            cfg.aq_strength = 0.0;
+            cfg.i_qp_offset = 0;
+        }
+        "zero" | "live" if mode == "abr" => {
+            // Streaming ABR is causal. B pictures require the batch API.
+            cfg.mbtree = false;
+            cfg.lookahead = 0;
+            cfg.bframes = 0;
+        }
+        "recording" if mode == "qp" => {
+            // Match upstream CLI auto B selection and use its whole-clip API.
+            cfg.bframes = 3;
+            cfg.bframes_adaptive = true;
+        }
+        _ => return Err("expected streaming abr or batch qp".into()),
+    }
     match mode.as_str() {
         "abr" if point.parse::<u32>()? > 0 => cfg.bitrate = point.parse()?,
         "qp" if point.parse::<u8>()? <= 51 => cfg.qp = point.parse()?,
@@ -61,19 +78,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut enc = Encoder::new(cfg)?;
     let mut src = BufReader::new(File::open(input)?);
     let mut dst = BufWriter::new(File::create("stream.264")?);
-    let mut times = BufWriter::new(File::create("latency.csv")?);
-    writeln!(times, "frame,encode_ns,packet_bytes")?;
-    let mut frame = YuvFrame {
+    let mut read_frame = |frame: &mut YuvFrame| -> std::io::Result<()> {
+        src.read_exact(&mut frame.y)?;
+        src.read_exact(&mut frame.u)?;
+        src.read_exact(&mut frame.v)
+    };
+    let new_frame = || YuvFrame {
         width: w,
         height: h,
         y: vec![0; w * h],
         u: vec![0; w * h / 4],
         v: vec![0; w * h / 4],
     };
+    if profile == "recording" {
+        let mut frames = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut frame = new_frame();
+            read_frame(&mut frame)?;
+            frames.push(frame);
+        }
+        let units = enc.encode_all(&frames)?;
+        if units.len() != n || src.read(&mut [0])? != 0 {
+            return Err("incorrect batch length".into());
+        }
+        for bytes in units {
+            if bytes.is_empty() {
+                return Err("empty access unit".into());
+            }
+            dst.write_all(&bytes)?;
+        }
+        dst.flush()?;
+        return Ok(());
+    }
+    let mut times = BufWriter::new(File::create("latency.csv")?);
+    writeln!(times, "frame,encode_ns,packet_bytes")?;
+    let mut frame = new_frame();
     for i in 0..n {
-        src.read_exact(&mut frame.y)?;
-        src.read_exact(&mut frame.u)?;
-        src.read_exact(&mut frame.v)?;
+        read_frame(&mut frame)?;
         let start = Instant::now();
         let bytes = enc.try_encode(&frame)?;
         let ns = start.elapsed().as_nanos();
