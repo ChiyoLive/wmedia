@@ -73,10 +73,15 @@ pub(super) fn spatial(
 }
 
 impl Picture {
-    pub(crate) fn apply_temporal(&mut self, offsets: &[i8]) {
+    pub(crate) fn apply_temporal(&mut self, offsets: &[i8], model: crate::tuning::TemporalModel) {
+        use crate::tuning::TemporalModel;
+        let floor = match model {
+            TemporalModel::Thresholds => -5,
+            TemporalModel::Logarithmic => -8,
+        };
         debug_assert!(offsets.len() >= self.offsets.len());
         for (spatial, &temporal) in self.offsets.iter_mut().zip(offsets) {
-            *spatial = (*spatial + temporal).clamp(-5, 4);
+            *spatial = (*spatial + temporal).clamp(floor, 4);
         }
     }
 
@@ -203,10 +208,18 @@ mod tests {
             assert!(picture.target_qp(0, base) <= base);
             assert!((base..=51).contains(&picture.target_qp(1, base)));
         }
-        picture.apply_temporal(&[-3, -1]);
+        picture.apply_temporal(&[-3, -1], Default::default());
         assert_eq!(picture.offsets[0], -5);
         assert_eq!(picture.target_qp(0, 2), 0);
         assert_eq!(picture.target_qp(0, 50), 49);
         assert_eq!(picture.target_qp(0, 51), 51);
+        picture.use_spatial(&[-5, 4]);
+        picture.apply_temporal(&[-12, -12], crate::tuning::TemporalModel::Logarithmic);
+        assert_eq!(picture.offsets, [-8, -8]);
+        for i in 0..2 {
+            assert_eq!(picture.target_qp(i, 2), 0);
+            assert_eq!(picture.target_qp(i, 50), 49);
+            assert_eq!(picture.target_qp(i, 51), 51);
+        }
     }
 }

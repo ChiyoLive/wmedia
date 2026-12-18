@@ -355,69 +355,121 @@ fn temporal_aq_is_opt_in_and_scoped_to_buffered_adaptive_sessions() {
 }
 
 #[test]
-fn temporal_aq_stops_at_control_boundaries_and_cuts() {
-    let mut pool = FramePool::new(size(), 2).unwrap();
-    let frame = textured(&mut pool, 16);
-    let bright = textured(&mut pool, 144);
-    let first = |interval, force, drop_rate, future: Option<&Frame<Yuv420p>>| {
-        let mut enc = adaptive(
-            RateControl::Abr {
-                bitrate: 48000,
-                vbv_buffer: 48000,
-            },
-            interval,
-        );
-        enc.set_encoding_mode(EncodingMode::Live).unwrap();
-        enc.set_mb_tree(true).unwrap();
-        enc.send(frame.clone()).unwrap();
-        if force {
-            enc.request_idr();
-        }
-        if drop_rate {
-            enc.set_bitrate(24000).unwrap();
-        }
-        if let Some(next) = future {
-            for _ in 0..8 {
-                enc.send(next.clone()).unwrap();
+fn logarithmic_tree_is_opt_in_and_scoped_to_buffered_aq() {
+    use wmedia_h264_enc::tuning::TemporalModel;
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let frame = textured(&mut pool, 40);
+    let run = |tree, model, rate| {
+        let mut enc = adaptive(rate, 60);
+        enc.set_encoding_mode(EncodingMode::Recording).unwrap();
+        enc.set_mb_tree(tree).unwrap();
+        let mut tuning = enc.tuning();
+        assert_eq!(tuning.temporal_model, TemporalModel::Thresholds);
+        tuning.temporal_model = model;
+        enc.set_tuning(tuning).unwrap();
+        let once = |e: &mut H264Encoder| {
+            let mut packets = Vec::new();
+            for _ in 0..=e.encoding_mode().lookahead() {
+                e.send(frame.clone()).unwrap();
             }
-        }
-        enc.finish().unwrap();
-        let Output::Ready(packet) = enc.receive().unwrap() else {
-            panic!()
+            e.finish().unwrap();
+            while let Output::Ready(p) = e.receive().unwrap() {
+                packets.push(p.data);
+            }
+            assert_eq!(packets.len(), 41);
+            e.reset().unwrap();
+            packets
         };
-        packet.data
+        let data = once(&mut enc);
+        assert_eq!(data, once(&mut enc));
+        data
     };
-    let lone = first(60, false, false, None);
-    assert_ne!(lone, first(60, false, false, Some(&frame)));
-    assert_eq!(lone, first(60, true, false, Some(&frame)));
-    assert_eq!(lone, first(60, false, true, Some(&frame)));
-    assert_eq!(lone, first(60, false, false, Some(&bright)));
-    assert_eq!(lone, first(1, false, false, Some(&frame)));
+    let normal = TemporalModel::Thresholds;
+    let log = TemporalModel::Logarithmic;
+    let crf = RateControl::Crf(32);
+    assert_eq!(run(false, normal, crf), run(false, log, crf));
+    assert_ne!(run(true, normal, crf), run(true, log, crf));
+    for q in [0, 51] {
+        run(true, log, RateControl::Crf(q));
+    }
+}
+
+#[test]
+fn temporal_aq_stops_at_control_boundaries_and_cuts() {
+    use wmedia_h264_enc::tuning::TemporalModel;
+    for model in [TemporalModel::Thresholds, TemporalModel::Logarithmic] {
+        let mut pool = FramePool::new(size(), 2).unwrap();
+        let frame = textured(&mut pool, 16);
+        let bright = textured(&mut pool, 144);
+        let first = |interval, force, drop_rate, future: Option<&Frame<Yuv420p>>| {
+            let mut enc = adaptive(
+                RateControl::Abr {
+                    bitrate: 48000,
+                    vbv_buffer: 48000,
+                },
+                interval,
+            );
+            enc.set_encoding_mode(EncodingMode::Live).unwrap();
+            enc.set_mb_tree(true).unwrap();
+            let mut policy = enc.tuning();
+            policy.temporal_model = model;
+            enc.set_tuning(policy).unwrap();
+            enc.send(frame.clone()).unwrap();
+            if force {
+                enc.request_idr();
+            }
+            if drop_rate {
+                enc.set_bitrate(24000).unwrap();
+            }
+            if let Some(next) = future {
+                for _ in 0..8 {
+                    enc.send(next.clone()).unwrap();
+                }
+            }
+            enc.finish().unwrap();
+            let Output::Ready(packet) = enc.receive().unwrap() else {
+                panic!()
+            };
+            packet.data
+        };
+        let lone = first(60, false, false, None);
+        assert_ne!(lone, first(60, false, false, Some(&frame)));
+        assert_eq!(lone, first(60, true, false, Some(&frame)));
+        assert_eq!(lone, first(60, false, true, Some(&frame)));
+        assert_eq!(lone, first(60, false, false, Some(&bright)));
+        assert_eq!(lone, first(1, false, false, Some(&frame)));
+    }
 }
 
 #[test]
 fn temporal_aq_vbv_failure_keeps_the_batch_until_reset() {
-    let mut enc = adaptive(
-        RateControl::Abr {
-            bitrate: 2880,
-            vbv_buffer: 48,
-        },
-        60,
-    );
-    enc.set_encoding_mode(EncodingMode::Live).unwrap();
-    enc.set_mb_tree(true).unwrap();
-    let mut pool = FramePool::new(size(), 1).unwrap();
-    let frame = textured(&mut pool, 40);
-    for _ in 0..11 {
-        enc.send(frame.clone()).unwrap();
+    use wmedia_h264_enc::tuning::TemporalModel;
+    for model in [TemporalModel::Thresholds, TemporalModel::Logarithmic] {
+        let mut enc = adaptive(
+            RateControl::Abr {
+                bitrate: 2880,
+                vbv_buffer: 48,
+            },
+            60,
+        );
+        enc.set_encoding_mode(EncodingMode::Live).unwrap();
+        enc.set_mb_tree(true).unwrap();
+        let mut policy = enc.tuning();
+        policy.temporal_model = model;
+        enc.set_tuning(policy).unwrap();
+        let mut pool = FramePool::new(size(), 1).unwrap();
+        let frame = textured(&mut pool, 40);
+        for _ in 0..11 {
+            enc.send(frame.clone()).unwrap();
+        }
+        for _ in 0..2 {
+            assert!(matches!(enc.receive(), Err(Error::BufferExceeded)));
+            assert_eq!(enc.in_flight(), 11);
+            assert_eq!(enc.last_qp(), None);
+        }
+        enc.reset().unwrap();
+        assert_eq!(enc.in_flight(), 0);
     }
-    for _ in 0..2 {
-        assert!(matches!(enc.receive(), Err(Error::BufferExceeded)));
-        assert_eq!(enc.in_flight(), 11);
-        assert_eq!(enc.last_qp(), None);
-    }
-    enc.reset().unwrap();
-    assert_eq!(enc.in_flight(), 0);
 }
 
 #[test]
@@ -1087,7 +1139,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
         (EncodingMode::Live, 3, false),
         (EncodingMode::Live, 3, true),
     ] {
-        let run = |parallel: bool| {
+        let run = |parallel: bool, model| {
             let mut enc = H264Encoder::high(
                 size(),
                 time(),
@@ -1116,6 +1168,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             enc.set_max_b_frames(distance).unwrap();
             enc.set_b_pyramid(pyramid).unwrap();
             let mut policy = enc.tuning();
+            policy.temporal_model = model;
             policy.groups.anchor_tenths = [10, 11, 12, 12];
             policy.b_dependency_strength = 16;
             if pyramid {
@@ -1240,9 +1293,10 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             }
             output
         };
-        let serial = run(false);
-        for (a, b) in serial.iter().zip(run(true)) {
-            assert_eq!(a, &b);
+        use wmedia_h264_enc::tuning::TemporalModel;
+        for model in [TemporalModel::Thresholds, TemporalModel::Logarithmic] {
+            let serial = run(false, model);
+            assert_eq!(serial, run(true, model));
         }
     }
 }

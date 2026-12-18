@@ -885,6 +885,20 @@ impl Default for DisposableRepeat {
     }
 }
 
+/// How [H264Encoder::set_mb_tree] converts future use into macroblock QP offsets.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TemporalModel {
+    /// Up to three steps of protection using [Tuning::dependency_thresholds].
+    #[default]
+    Thresholds,
+    /// Track weaker texture and longer runs of reuse. Allocate two QP
+    /// steps per doubling of effective dependency, including the block
+    /// itself. Adds two to picture offsets before rate control
+    /// clamps the result. This makes one full future use neutral.
+    Logarithmic,
+}
+
 /// Codec-local tuning. Start from the measured defaults and override individual values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -902,7 +916,11 @@ pub struct Tuning {
     pub abr: Option<AbrTuning>,
     /// B-picture motion and direction pricing.
     pub b_prediction: BPrediction,
+    /// Dependency analysis and QP mapping for buffered macroblock trees.
+    /// Has no effect until [H264Encoder::set_mb_tree] is enabled.
+    pub temporal_model: TemporalModel,
     /// Thresholds for one, two and three QP steps of temporal protection.
+    /// Used only by [TemporalModel::Thresholds].
     /// Units are 1/256 of a fully dependent block. Strictly increasing.
     pub dependency_thresholds: [u16; 3],
     /// QP steps per full B dependency in sixteenths. Zero disables the
@@ -958,6 +976,7 @@ impl Default for Tuning {
             contrast_aq: false,
             abr: None,
             b_prediction: Default::default(),
+            temporal_model: TemporalModel::default(),
             dependency_thresholds: [352, 704, 1408],
             b_dependency_strength: 0,
             inter8_rate: 0,

@@ -1121,6 +1121,12 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
             },
         });
     }
+    if let Some(v) = options.remove("WMEDIA_BENCH_TREE_ALLOCATION") {
+        if !mb_tree || v != "log" {
+            return Err("expected WMEDIA_BENCH_TREE_ALLOCATION=log with temporal AQ".into());
+        }
+        tuning.temporal_model = wmedia_h264_enc::tuning::TemporalModel::Logarithmic;
+    }
     if let Some(v) = options.remove("WMEDIA_BENCH_B_DEPENDENCY") {
         if !mb_tree || b_frames == 0 {
             return Err("scheduled B dependencies require temporal AQ and B pictures".into());

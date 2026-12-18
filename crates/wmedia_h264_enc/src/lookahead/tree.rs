@@ -1,6 +1,7 @@
 //! Display-order block dependencies. Rolling quarter-resolution luma grids
 //! and one compact motion field per queued successor.
 use super::{Entry, Frame, Yuv420p};
+use crate::tuning::TemporalModel;
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -52,7 +53,7 @@ impl Image {
         for i in (0..n).step_by(n.div_ceil(160)) {
             let (x, y) = (i % cols * 4, i / cols * 4);
             let src = self.block(x, y);
-            seed = Link::estimate(src, reference, x, y, seed, Link::default());
+            seed = Link::group_match(src, reference, x, y, seed);
             let pred = reference.block(
                 x.wrapping_add_signed(seed.dx as isize),
                 y.wrapping_add_signed(seed.dy as isize),
@@ -90,6 +91,20 @@ fn sad(a: [u8; 16], b: [u8; 16]) -> u32 {
 }
 
 impl Link {
+    // Group planning and the optional B credit use one running seed
+    // and a fixed matching scale, independent of the display-order map.
+    fn group_match(src: [u8; 16], reference: &Image, x: usize, y: usize, seed: Self) -> Self {
+        Self::estimate(
+            src,
+            reference,
+            x,
+            y,
+            seed,
+            Self::default(),
+            TemporalModel::Thresholds,
+        )
+    }
+
     fn estimate(
         src: [u8; 16],
         reference: &Image,
@@ -97,10 +112,17 @@ impl Link {
         y: usize,
         left: Self,
         top: Self,
+        model: TemporalModel,
     ) -> Self {
         let mean = (src.iter().map(|&p| u32::from(p)).sum::<u32>() + 8) >> 4;
         let intra = sad(src, [mean as u8; 16]);
-        if intra < 32 {
+        // Costs sum sixteen preview samples. Keep a one-level
+        // deviation in the longer memory model, but reject flat blocks.
+        let (noise, ceiling) = match model {
+            TemporalModel::Thresholds => (32, 224),
+            TemporalModel::Logarithmic => (16, 240),
+        };
+        if intra < noise {
             return Self::default();
         }
         let mut best = (sad(src, reference.block(x, y)), 0i8, 0i8);
@@ -136,7 +158,7 @@ impl Link {
                 }
             }
         }
-        let weight = (intra.saturating_sub(best.0) * 224 / intra) as u8;
+        let weight = (intra.saturating_sub(best.0) * ceiling / intra) as u8;
         Self {
             dx: best.1,
             dy: best.2,
@@ -249,6 +271,13 @@ impl Field {
 }
 
 #[derive(Default)]
+pub(super) struct AnalysisOptions {
+    pub(super) boundary: bool,
+    pub(super) max_b: usize,
+    pub(super) model: TemporalModel,
+}
+
+#[derive(Default)]
 pub(super) struct Admission {
     previous: Image,
     history: [Image; 3],
@@ -266,12 +295,12 @@ pub(super) struct Tree {
 }
 
 impl Admission {
-    pub(super) fn analyze(
-        &mut self,
-        frame: &Frame<Yuv420p>,
-        boundary: bool,
-        max_b: usize,
-    ) -> Field {
+    pub(super) fn analyze(&mut self, frame: &Frame<Yuv420p>, options: AnalysisOptions) -> Field {
+        let AnalysisOptions {
+            boundary,
+            max_b,
+            model,
+        } = options;
         self.current.load(frame);
         let mut field = std::mem::take(&mut self.spare);
         field.offsets.clear();
@@ -295,6 +324,7 @@ impl Admission {
                     y,
                     left,
                     top,
+                    model,
                 ));
             }
         }
@@ -324,6 +354,31 @@ impl Admission {
         field
     }
 }
+
+impl TemporalModel {
+    // The incoming score and the link to the preceding picture use
+    // 256 units per fully dependent block. An IDR inherits nothing.
+    fn offset(self, importance: u32, inherited: u32, thresholds: [u16; 3]) -> i8 {
+        match self {
+            Self::Thresholds => {
+                let benefit = (importance * (256 - inherited)) >> 8;
+                -(thresholds.partition_point(|&v| u32::from(v) <= benefit) as i8)
+            }
+            Self::Logarithmic => {
+                // A good predictor still benefits from a better residual.
+                // Discount at most half the incoming credit. The cutoffs
+                // round 2 * log2(1 + benefit / 256) to the nearest step.
+                // Even with +4 spatial AQ the twelfth step hits the floor.
+                const LEVELS: [u32; 12] = [
+                    49, 175, 353, 606, 962, 1467, 2180, 3189, 4615, 6633, 9486, 13522,
+                ];
+                let benefit = importance.saturating_mul(256 - inherited / 2) >> 8;
+                -(LEVELS.partition_point(|&v| v <= benefit) as i8)
+            }
+        }
+    }
+}
+
 impl Tree {
     pub(super) fn plan(
         &mut self,
@@ -331,7 +386,7 @@ impl Tree {
         start: usize,
         remaining: u32,
         idr: bool,
-        thresholds: [u16; 3],
+        policy: &crate::Tuning,
         settled_cuts: bool,
     ) {
         if queue[start].analysis.offsets().is_some() {
@@ -389,11 +444,11 @@ impl Tree {
                     } else {
                         u32::from(links[j].weight)
                     };
-                    let benefit = (importance * (256 - inherited)) >> 8;
-                    // One fully dependent block counts as 256. Keep the
-                    // absolute scale so a reference can earn a lower mean
-                    // QP than a disposable picture.
-                    *qp = -(thresholds.partition_point(|&v| u32::from(v) <= benefit) as i8);
+                    *qp = policy.temporal_model.offset(
+                        importance,
+                        inherited,
+                        policy.dependency_thresholds,
+                    );
                 }
             }
         }
@@ -493,7 +548,9 @@ impl Scheduled {
         self.offsets.resize(n, 0);
         for (j, offset) in self.offsets.iter_mut().enumerate() {
             let base = anchor.analysis.offsets.get(j).copied().unwrap_or(0);
-            *offset = (base - protection(self.benefit[j], strength)).max(-5);
+            // Cap the extra scheduled credit without weakening a
+            // stronger offset from display-order propagation.
+            *offset = (base - protection(self.benefit[j], strength)).max(base.min(-5));
         }
         &self.offsets
     }
@@ -520,8 +577,8 @@ fn credit(
     for j in 0..to_future.len() {
         let (x, y) = (j % cols * 4, j / cols * 4);
         let src = source.block(x, y);
-        earlier = Link::estimate(src, past, x, y, earlier, Link::default());
-        later = Link::estimate(src, future, x, y, later, Link::default());
+        earlier = Link::group_match(src, past, x, y, earlier);
+        later = Link::group_match(src, future, x, y, later);
         let a = u64::from(earlier.weight) * right as u64;
         let b = u64::from(later.weight) * left as u64;
         let share = |link: Link, w: u64| Link {
@@ -650,7 +707,16 @@ mod tests {
         let mut push = |value: u8, boundary| {
             let mut f = pool.try_acquire().unwrap();
             f.plane_mut(0).unwrap().0.fill(value);
-            tree.input.analyze(&f.freeze(), boundary, 3).costs
+            tree.input
+                .analyze(
+                    &f.freeze(),
+                    AnalysisOptions {
+                        boundary,
+                        max_b: 3,
+                        ..Default::default()
+                    },
+                )
+                .costs
         };
         assert_eq!(push(0, true), [0; 4]);
         for value in 1..4 {
@@ -802,8 +868,17 @@ mod tests {
             stride: 8,
             rows: 4,
         };
-        let estimate =
-            |src| Link::estimate(src, &reference, 4, 0, Link::default(), Link::default());
+        let estimate = |src| {
+            Link::estimate(
+                src,
+                &reference,
+                4,
+                0,
+                Link::default(),
+                Link::default(),
+                TemporalModel::Thresholds,
+            )
+        };
         assert_eq!(estimate([128; 16]).weight, 0);
         let still = estimate(reference.block(4, 0));
         assert_eq!((still.dx, still.dy, still.weight), (0, 0, 224));
@@ -822,7 +897,7 @@ fn scheduled_credit_is_local_and_retries_do_not_accumulate() {
     };
     let bands = crate::slices::Band::split(size, 2.try_into().unwrap(), true).unwrap();
     let mut pool = wmedia_core::FramePool::new(size, 2).unwrap();
-    let queue: VecDeque<_> = (0..2)
+    let mut queue: VecDeque<_> = (0..2)
         .map(|_| {
             let mut frame = pool.try_acquire().unwrap();
             let (data, stride) = frame.plane_mut(0).unwrap();
@@ -856,6 +931,11 @@ fn scheduled_credit_is_local_and_retries_do_not_accumulate() {
         );
         assert_eq!(queue[1].analysis.offsets, [-1, 0]);
     }
+    queue[1].analysis.offsets[0] = -7;
+    assert_eq!(
+        scheduled.offsets(&queue, group, &bands, 16, false),
+        &[-7, 0]
+    );
 }
 
 #[test]
@@ -900,6 +980,66 @@ fn midpoint_descendants_propagate_through_both_lists() {
 }
 
 #[test]
+fn logarithmic_steps_round_the_full_dependency_ratio() {
+    let model = TemporalModel::Logarithmic;
+    let thresholds = crate::Tuning::default().dependency_thresholds;
+    for score in 0u32..=16_384 {
+        let rounded = (2. * (1. + f64::from(score) / 256.).log2()).round() as i8;
+        assert_eq!(model.offset(score, 0, thresholds), -rounded.min(12));
+    }
+    assert_eq!(model.offset(u32::MAX, 240, thresholds), -12);
+    assert_eq!(model.offset(256, 0, thresholds), -2);
+    assert_eq!(model.offset(256, 240, thresholds), -1);
+    assert_eq!(model.offset(0, 0, thresholds), 0);
+}
+
+#[test]
+fn logarithmic_allocation_keeps_reused_detail_on_predicted_blocks() {
+    use TemporalModel::{Logarithmic, Thresholds};
+    let texture = Image {
+        data: [99, 101, 99, 101].repeat(4),
+        stride: 4,
+        rows: 4,
+    };
+    let estimate = |model| {
+        Link::estimate(
+            texture.block(0, 0),
+            &texture,
+            0,
+            0,
+            Link::default(),
+            Link::default(),
+            model,
+        )
+    };
+    assert_eq!(estimate(Thresholds).weight, 0);
+    let link = estimate(Logarithmic);
+    assert_eq!(link.weight, 240);
+    let thresholds = crate::Tuning::default().dependency_thresholds;
+    let repeated = |link: Link, model: TemporalModel| {
+        let mut total = 0;
+        for _ in 0..super::EncodingMode::Recording.lookahead() {
+            let mut credit = [0];
+            link.propagate(0, 1, total, &mut credit);
+            total = credit[0];
+        }
+        model.offset(total, u32::from(link.weight), thresholds)
+    };
+    assert_eq!(
+        repeated(
+            Link {
+                weight: 224,
+                ..link
+            },
+            Thresholds
+        ),
+        0
+    );
+    assert_eq!(repeated(link, Logarithmic), -6);
+    assert_eq!(repeated(Link::default(), Logarithmic), 0);
+}
+
+#[test]
 fn a_settled_layout_change_cannot_cache_a_p_map_for_the_new_idr() {
     let size = wmedia_core::Video {
         width: 32.try_into().unwrap(),
@@ -927,7 +1067,14 @@ fn a_settled_layout_change_cannot_cache_a_p_map_for_the_new_idr() {
                 scroll: false,
                 prefer_intra: false,
                 preview: super::Preview::new(&frame),
-                analysis: tree.input.analyze(&frame, i == 0, 1),
+                analysis: tree.input.analyze(
+                    &frame,
+                    AnalysisOptions {
+                        boundary: i == 0,
+                        max_b: 1,
+                        ..Default::default()
+                    },
+                ),
                 frame,
                 force: false,
                 rate: None,
@@ -940,17 +1087,17 @@ fn a_settled_layout_change_cannot_cache_a_p_map_for_the_new_idr() {
     assert!(!before.cut(after));
     assert!(before.settled_cut(after, queue.get(2)));
     assert!(queue[1].analysis.links.iter().all(|link| link.weight > 0));
-    let thresholds = crate::Tuning::default().dependency_thresholds;
+    let policy = crate::Tuning::default();
     // Six successors normally prepare two maps. The second has an
     // incoming link to the old scene and would be priced as a P picture.
-    tree.plan(&mut queue, 0, 6, true, thresholds, false);
+    tree.plan(&mut queue, 0, 6, true, &policy, false);
     assert_eq!(queue[1].analysis.offsets(), Some(&[0; 4][..]));
     for entry in &mut queue {
         entry.analysis.offsets.clear();
     }
-    tree.plan(&mut queue, 0, 6, true, thresholds, true);
+    tree.plan(&mut queue, 0, 6, true, &policy, true);
     assert!(queue.iter().all(|e| e.analysis.offsets().is_none()));
     queue.pop_front();
-    tree.plan(&mut queue, 0, 5, true, thresholds, true);
+    tree.plan(&mut queue, 0, 5, true, &policy, true);
     assert_eq!(queue[0].analysis.offsets(), Some(&[-2; 4][..]));
 }

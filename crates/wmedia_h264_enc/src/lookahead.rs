@@ -142,7 +142,7 @@ pub(super) struct Lookahead {
     pending: Option<(crate::dpb::Group, usize)>,
     max_b: usize,
     tree: Option<tree::Tree>,
-    deferred: Option<(bool, usize)>,
+    deferred: Option<tree::AnalysisOptions>,
 }
 
 impl Lookahead {
@@ -171,7 +171,7 @@ impl Lookahead {
         frame: Frame<Yuv420p>,
         force: bool,
         [pts, dts]: [Option<i64>; 2],
-        motion: crate::tuning::MotionTuning,
+        tuning: &crate::Tuning,
         plan: bool,
         overlap: bool,
     ) {
@@ -189,6 +189,11 @@ impl Lookahead {
                         .back()
                         .is_none_or(|last| last.preview.cut(&preview));
                 let max_b = if plan { self.max_b } else { 0 };
+                let options = tree::AnalysisOptions {
+                    boundary,
+                    max_b,
+                    model: tuning.temporal_model,
+                };
                 // The newest input is outside the 12-entry group DP in
                 // Recording. Live never uses group DP. Only defer work when
                 // every possible current anchor already has its AQ map.
@@ -200,14 +205,15 @@ impl Lookahead {
                             .take(self.max_b + 1)
                             .all(|e| e.analysis.offsets().is_some()));
                 if overlap && ready {
-                    self.deferred = Some((boundary, max_b));
+                    self.deferred = Some(options);
                     tree::Field::default()
                 } else {
-                    tree.input.analyze(&frame, boundary, max_b)
+                    tree.input.analyze(&frame, options)
                 }
             });
         // Check each source pair once. A positive match anywhere in the
         // bounded window reserves the wider reference margins in advance.
+        let motion = &tuning.motion;
         let scroll = motion
             .scroll
             .zip(self.queue.back())
@@ -270,21 +276,17 @@ impl Lookahead {
 
     pub fn receive(&mut self, encoder: &mut H264Encoder) -> Result<Output<Packet<Video>>, Error> {
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-        if let Some((boundary, max_b)) = self.deferred.take() {
+        if let Some(options) = self.deferred.take() {
             let frame = self.queue.back().expect("full queue").frame.clone();
             let tree = self.tree.as_mut().expect("temporal AQ");
             // The caller may replace the pool between send and receive.
             let Some(pool) = encoder.executor.pool.clone() else {
-                self.queue.back_mut().unwrap().analysis =
-                    tree.input.analyze(&frame, boundary, max_b);
+                self.queue.back_mut().unwrap().analysis = tree.input.analyze(&frame, options);
                 return self.emit(encoder);
             };
             let mut input = std::mem::take(&mut tree.input);
             let (result, field) = pool.install(|| {
-                rayon_core::join(
-                    || self.emit(encoder),
-                    || input.analyze(&frame, boundary, max_b),
-                )
+                rayon_core::join(|| self.emit(encoder), || input.analyze(&frame, options))
             });
             // Only an entry near the front could have been consumed, even
             // on drain. Publish analysis once, including after a VBV error.
@@ -385,6 +387,16 @@ impl Lookahead {
             return Ok(Output::End);
         };
         let policy = encoder.tuning;
+        // Express the base QP relative to one full future use. Cancel the two
+        // steps granted at that point in the logarithmic map. Use the
+        // same origin for anchors, disposable pictures and paired jobs.
+        let origin = if self.tree.is_some()
+            && policy.temporal_model == crate::tuning::TemporalModel::Logarithmic
+        {
+            2
+        } else {
+            0
+        };
         let scroll = policy.motion.scroll.is_some()
             && (self.queue.iter().any(|e| e.scroll)
                 || (self.mode == EncodingMode::Live
@@ -439,7 +451,7 @@ impl Lookahead {
                     frame: &self.queue[1].frame,
                     display: group.future.0 - 1,
                     branch: if layered { Branch::Right } else { Branch::Flat },
-                    offset: policy.qp.disposable_offset(group.count, 1),
+                    offset: origin + policy.qp.disposable_offset(group.count, 1),
                 })
             } else {
                 None
@@ -447,7 +459,7 @@ impl Lookahead {
             let mut packet = encoder.encode(
                 &self.queue[index].frame,
                 Slice::Bidirectional(encoder.next_reference),
-                offset,
+                origin + offset,
                 group.future.0 - distance as u32,
                 Analysis::Bidirectional(
                     branch,
@@ -588,7 +600,7 @@ impl Lookahead {
                     count,
                     remaining - count as u32,
                     false,
-                    policy.dependency_thresholds,
+                    &policy,
                     transitions && policy.live_idr_budget,
                 );
             }
@@ -621,7 +633,7 @@ impl Lookahead {
             let mut packet = encoder.encode(
                 &next.frame,
                 Slice::Predicted(encoder.next_reference),
-                anchor_offset,
+                origin + anchor_offset,
                 group.future.0,
                 Analysis::Anchor {
                     following_b: (encoder.parallel_b
@@ -695,7 +707,7 @@ impl Lookahead {
                 0,
                 remaining,
                 idr,
-                policy.dependency_thresholds,
+                &policy,
                 transitions && policy.live_idr_budget,
             );
         }
@@ -778,7 +790,7 @@ impl Lookahead {
         let mut packet = match encoder.encode(
             &head.frame,
             kind,
-            offset,
+            origin + offset,
             if idr { 0 } else { encoder.position },
             Analysis::Anchor {
                 following_b: None,
@@ -1016,8 +1028,11 @@ fn spatial_detail_limits_the_intra_probe_and_forced_idr_clears_its_history() {
     enc.set_encoding_mode(EncodingMode::Live).unwrap();
     let queue = enc.lookahead.as_mut().unwrap();
     let mut pool = FramePool::<Yuv420p>::new(size, 7).unwrap();
-    let motion = crate::tuning::MotionTuning {
-        intra_probe: Some(Default::default()),
+    let tuning = crate::Tuning {
+        motion: crate::tuning::MotionTuning {
+            intra_probe: Some(Default::default()),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut push = |base: u8, force: bool| {
@@ -1028,7 +1043,7 @@ fn spatial_detail_limits_the_intra_probe_and_forced_idr_clears_its_history() {
                 *p = base + ((x / 4) % 2) as u8 * 20;
             }
         }
-        queue.push(input.freeze(), force, [None; 2], motion, false, false);
+        queue.push(input.freeze(), force, [None; 2], &tuning, false, false);
         queue.queue.back().unwrap().prefer_intra
     };
     // Local detail is 10, averaged over horizontal and vertical gradients.
@@ -1062,7 +1077,7 @@ fn live_motion_run_obeys_the_floor_and_control_boundaries() {
             frame.freeze(),
             false,
             [None; 2],
-            Default::default(),
+            &crate::Tuning::default(),
             false,
             false,
         );
@@ -1111,7 +1126,7 @@ fn cadence_requires_two_motion_repeat_pairs_inside_one_interval() {
             frame.freeze(),
             false,
             [None; 2],
-            Default::default(),
+            &crate::Tuning::default(),
             false,
             false,
         );
@@ -1158,7 +1173,7 @@ fn startup_preserves_texture_unless_motion_is_followed_by_reuse() {
             frame.freeze(),
             false,
             [None; 2],
-            Default::default(),
+            &crate::Tuning::default(),
             false,
             false,
         );
@@ -1281,7 +1296,7 @@ fn still_run_requires_three_future_steps_before_any_boundary() {
             frame.freeze(),
             false,
             [None; 2],
-            Default::default(),
+            &crate::Tuning::default(),
             false,
             false,
         );

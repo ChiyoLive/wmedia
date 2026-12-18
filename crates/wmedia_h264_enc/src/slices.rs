@@ -59,6 +59,7 @@ pub(super) struct Job<'a> {
     pub poc: Option<u8>,
     pub tools: CodingTools,
     pub contrast_aq: bool,
+    pub temporal_model: crate::tuning::TemporalModel,
     pub rdo: Option<crate::EncodingMode>,
     pub stationary: bool,
     pub min_skip_mse: u32,
@@ -304,7 +305,7 @@ impl Inputs<'_> {
                     current.prepare_aq(planes[0], job.contrast_aq);
                 }
                 if let Some(map) = job.temporal {
-                    current.apply_temporal(&map[self.first as usize..]);
+                    current.apply_temporal(&map[self.first as usize..], job.temporal_model);
                 }
             }
         }

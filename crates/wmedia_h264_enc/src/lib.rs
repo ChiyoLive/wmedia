@@ -520,6 +520,7 @@ impl H264Encoder {
                 poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
                 tools: self.tools,
                 contrast_aq: self.tuning.contrast_aq,
+                temporal_model: self.tuning.temporal_model,
                 rdo: self.rdo,
                 stationary,
                 search,
@@ -766,7 +767,7 @@ impl Encoder for H264Encoder {
                 frame,
                 std::mem::take(&mut self.force),
                 [pts, dts],
-                self.tuning.motion,
+                &self.tuning,
                 plan,
                 overlap,
             );
