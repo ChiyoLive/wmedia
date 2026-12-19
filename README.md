@@ -53,11 +53,13 @@ Our goal is for third-party and built-in codecs to use the same public interface
 
 The first release centers on a **pure Rust H.264 software encoder**. **Live is the design priority.** Preserve quality at lower bitrates within CPU, memory and latency budgets. Interactive calling does not dictate streaming latency. Three modes share one engine, each with one fixed reference.
 
-| Mode | Reference | Frame policy |
-|---|---|---|
-| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Immediate output, no lookahead or reordering |
-| Live | x264 veryfast, High, VBV constrained | Match the 10-frame lookahead. Packet delay in frames must stay within the matching x264 veryfast run, including reordering |
-| Recording | x264 medium, High, CRF | Match the 40-frame lookahead. Report longer windows separately as experiments |
+| Mode | Reference | Frame policy | Max GOP |
+|---|---|---|---|
+| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Immediate output, no lookahead or reordering | 2 s |
+| Live | x264 veryfast, High, VBV constrained | Match the 10-frame lookahead. Packet delay in frames must stay within the matching x264 veryfast run, including reordering | 2 s |
+| Recording | x264 medium, High, CRF | Match the 40-frame lookahead. Report longer windows separately as experiments | 4 s |
+
+Compute the maximum IDR spacing from the exact input rate and round down to a whole frame. At 60 fps the streaming modes allow 120 frames and Recording allows 240. Scene changes can trigger earlier IDRs.
 
 The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Compare on the same machine with all available CPUs. Leave x264 threading on auto. OpenH264 uses automatic threading with four fixed slices. At every operating point, median throughput must reach at least 90% of the reference in each run. Report absolute fps separately. Require PSNR, SSIM in dB and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
 

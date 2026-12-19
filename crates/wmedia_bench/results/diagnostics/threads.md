@@ -1,5 +1,7 @@
 # Threading and reference audit on Apple M1
 
+This report uses a fixed 60-frame GOP. Keep these results separate from the [time-based protocol](../tracks_protocol.md#keyframe-intervals).
+
 [Current protocol](../tracks_protocol.md) · [Machine comparisons](machine.md)
 
 The original 22 fps measurement on Crowd Run reflects a four-thread limit. Both x264 binaries ran natively with SIMD. On the current release, medium reached 41.67 fps with automatic threading on the same input. The CLI configuration of wmedia still has four workers and four slices. Merely expanding its worker pool had little effect in the [four-input study](#cross-checks-on-other-workloads).

@@ -126,17 +126,19 @@ The [downstream test crate](tests/external_codec) depends only on core. The [int
 
 **Live is the design priority.** Preserve quality at lower bitrates within CPU, memory and latency budgets. Interactive calling does not dictate streaming latency. Three modes share one engine, each with one fixed reference.
 
-| Mode | Reference | Frame policy |
-|---|---|---|
-| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Immediate output, no lookahead or reordering |
-| Live | x264 veryfast, High, VBV constrained | Match the 10-frame lookahead. Packet delay in frames must stay within the matching x264 veryfast run, including reordering |
-| Recording | x264 medium, High, CRF | Match the 40-frame lookahead. Report longer windows separately as experiments |
+| Mode | Reference | Frame policy | Max GOP |
+|---|---|---|---|
+| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Immediate output, no lookahead or reordering | 2 s |
+| Live | x264 veryfast, High, VBV constrained | Match the 10-frame lookahead. Packet delay in frames must stay within the matching x264 veryfast run, including reordering | 2 s |
+| Recording | x264 medium, High, CRF | Match the 40-frame lookahead. Report longer windows separately as experiments | 4 s |
+
+Compute the maximum IDR spacing from the exact input rate and round down to a whole frame. At 60 fps the streaming modes allow 120 frames and Recording allows 240. Scene changes can trigger earlier IDRs.
 
 The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Compare on the same machine with all available CPUs. Leave x264 threading on auto. OpenH264 uses automatic threading with four fixed slices. At every operating point, median throughput must reach at least 90% of the reference in each run. Report absolute fps separately. Require PSNR, SSIM in dB and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
 
 Use the [locked public corpus](crates/wmedia_bench/datasets/README.md) to check whether improvements generalize. Keep related content in one split. Tune on development inputs and track regressions on the fixed clips. A missing point fails its curve, including when the encoder exhausts its VBV budget. A faster result on one input cannot offset a miss on another.
 
-The [mac-dev3 comparison on Apple M1](crates/wmedia_bench/results/diagnostics/machine.md) covers 31 regression and development clips plus four motion clips. With [automatic threading on the controls](crates/wmedia_bench/results/diagnostics/threads.md), the CLI configuration of four workers and four slices passed all checks on 30/35 ZeroLatency, 15/35 Live and 9/35 Recording clips. Eight workers and eight slices passed on 30, 20 and 6. Both schedules passed all Live delay checks and every Recording speed check. Earlier results below use their original thread settings and acceptance rules.
+The [fixed 60-frame comparison on Apple M1](crates/wmedia_bench/results/diagnostics/machine.md) covers 31 regression and development clips plus four motion clips. With [automatic threading on the controls](crates/wmedia_bench/results/diagnostics/threads.md), the CLI configuration of four workers and four slices passed all checks on 30/35 ZeroLatency, 15/35 Live and 9/35 Recording clips. Eight workers and eight slices passed on 30, 20 and 6. Both schedules passed all Live delay checks and every Recording speed check. Earlier results below use their original thread settings and acceptance rules.
 
 The [mac-dev2 runs on Apple M1](crates/wmedia_bench/results/diagnostics/dev2.md) passed both gates on 27/31 ZeroLatency, 20/31 Live and 2/31 Recording clips, up from [23, 18 and 2](crates/wmedia_bench/results/diagnostics/m1.md). Two ZeroLatency clips missed speed and two OpenH264 curves had duplicate streams. All 11 Live quality failures missed SSIM. Median Recording SSIM BD-rate fell from +30.51% to +26.80%. On four additional motion clips the counts were 0, 1 and 0. A [single-thread I/P comparison](crates/wmedia_bench/results/diagnostics/ip-results.md) isolates coding and rate control. These comparisons used only regression and development inputs.
 

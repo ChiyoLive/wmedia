@@ -118,9 +118,12 @@ def main():
     files = [args.encoder, args.bd, table, tracks.PRESETS[args.preset], args.manifest,
              args.manifest.with_suffix(".lock.csv")]
     modes = sorted({m for m, _, _ in verified})
+    valid = scorecard.inputs(args.split, args.manifest)
+    if not verified or any(clip not in valid for _, clip, _ in verified):
+        parser.error("empty quality table or unexpected split")
     try:
         tracks.resolve_execution(args, modes)
-        tracks.check_execution(args, quality)
+        tracks.check_execution(args, quality, {c: tracks.rate(r["fps"]) for c, r in valid.items()})
         tracks.check_control_version(args, modes)
     except ValueError as exc:
         parser.error(str(exc))
@@ -135,9 +138,6 @@ def main():
                                         x264_threads=args.x264_threads, execution=args.execution,
                                         workers=args.workers, slices=args.slices,
                                         no_bframes=False, flat_b=False)
-    valid = scorecard.inputs(args.split, args.manifest)
-    if not verified or any(clip not in valid for _, clip, _ in verified):
-        parser.error("empty quality table or unexpected split")
     # A changed driver or repeat policy also starts a different experiment.
     files.extend(Path(module.__file__) for module in (tracks, tracks.corpus, report, scorecard))
     files.extend((Path(__file__), Path(__file__).with_name("cpu_load.py")))

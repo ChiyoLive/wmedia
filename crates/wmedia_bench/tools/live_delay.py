@@ -55,7 +55,8 @@ def presentation_order(path, frames):
 
 def reference_delay(source, point, threads, expected=None):
     path, width, height, fps, frames = source
-    cfg = SimpleNamespace(mode="live", x264_threads=threads, no_bframes=False, flat_b=False)
+    cfg = SimpleNamespace(mode="live", x264_threads=threads, no_bframes=False, flat_b=False,
+                          execution="machine" if expected else "fixed4")
     cmd = tracks.command(cfg, "-", height, point, False, width=width, fps=fps, frames=frames)
     cmd[-1:] = ["--verbose", "--demuxer", "raw", "-"]
     size = width * height * 3 // 2
@@ -91,7 +92,7 @@ def reference_delay(source, point, threads, expected=None):
                     raise ValueError("x264 failed or extra input")
                 collect(frames)
         stream = cwd / "stream.264"
-        if expected and tracks.x264_tag(stream.read_bytes(), "live", threads) != expected:
+        if expected and tracks.x264_tag(stream.read_bytes(), "live", threads, fps) != expected:
             raise ValueError("x264 delay probe differs from the quality settings")
         delay, pending = peak(presentation_order(stream, frames), submitted)
         return delay, pending, corpus.digest(stream)
@@ -142,7 +143,7 @@ def main():
         split, args.root.expanduser(), manifest=args.manifest)}
     quality = report.unique((r for r in report.rows(args.directory / "quality.csv") if r["mode"] == "live"),
                             ("clip", "point", "side"))
-    tracks.check_execution(args, quality.values())
+    tracks.check_execution(args, quality.values(), {c: s[3] for c, s in clips.items()})
     keys = sorted({(c, int(pt)) for c, pt, _ in quality})
     if not keys or not {c for c, _ in keys} <= clips.keys():
         p.error("missing Live data or unexpected split")

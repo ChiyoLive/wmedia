@@ -53,11 +53,13 @@ cargo test --workspace --all-features --release --locked
 
 第一版的核心是**纯 Rust H.264 软编**。**Live 是默认设计重心**。在有限的 CPU、内存和延迟预算下，尽量用更少的码率保留画质。实时通话不决定直播的缓存上限。三条主线共用编码引擎，每条固定一个对照。
 
-| 场景 | 唯一对照 | 帧策略 |
-|---|---|---|
-| ZeroLatency | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，当帧返回 |
-| Live | x264 veryfast，High，受 VBV 约束 | 对齐 10 帧前视。包含重排的出包延迟按帧数计，不超过同工况的 x264 veryfast |
-| Recording | x264 medium，High，CRF | 对齐 40 帧前视。更长前视单列为实验 |
+| 场景 | 唯一对照 | 帧策略 | GOP 上限 |
+|---|---|---|---|
+| ZeroLatency | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，当帧返回 | 2 秒 |
+| Live | x264 veryfast，High，受 VBV 约束 | 对齐 10 帧前视。包含重排的出包延迟按帧数计，不超过同工况的 x264 veryfast | 2 秒 |
+| Recording | x264 medium，High，CRF | 对齐 40 帧前视。更长前视单列为实验 | 4 秒 |
+
+按输入的精确帧率计算 IDR 间隔上限，向下取整到整帧。60 fps 时，直播和录制上限分别为 120 帧和 240 帧。遇到场景切换可以提前插入 IDR。
 
 [验收协议](crates/wmedia_bench/results/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程，OpenH264 使用自动线程和四个固定切片。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
 

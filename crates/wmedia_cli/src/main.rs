@@ -43,11 +43,14 @@ fn encode(
 ) -> Result<Stats> {
     let input::Format { size, interval } = src.format;
     let (den, num) = interval.ratio();
+    let keyint = mode
+        .recommended_keyframe_interval(interval)
+        .ok_or("frame rate cannot represent the keyframe interval")?;
     eprintln!(
-        "{}x{} @ {num}/{den} fps, mac-dev3 {:?} {:?}",
+        "{}x{} @ {num}/{den} fps, mac-dev3 {:?} {:?}, max GOP {keyint} frames",
         size.width, size.height, mode, rate
     );
-    let mut enc = preset::open(size, interval, mode, rate)?;
+    let mut enc = preset::open(size, interval, mode, rate, keyint)?;
     let mut pool = FramePool::new(size, mode.lookahead() + 1).ok_or("invalid frame pool")?;
     let (mut sent, mut written) = (0, 0);
     let mut bytes = 0;

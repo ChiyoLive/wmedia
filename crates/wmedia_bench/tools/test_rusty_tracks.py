@@ -22,15 +22,16 @@ def headers(slices, high=True):
 
 class RustyTracks(unittest.TestCase):
     def test_streaming_and_batch(self):
-        self.assertEqual(rusty.inspect(headers("IPBI"), "recording", 4), ([3] * 4, 2, 1))
-        self.assertEqual(rusty.inspect(headers("IP", False), "zero", 2), ([3] * 2, 1, 0))
+        self.assertEqual(rusty.inspect(headers("IPBI"), "recording", 4, 3), ([3] * 4, 2, 1))
+        self.assertEqual(rusty.inspect(headers("IP", False), "zero", 2, 2), ([3] * 2, 1, 0))
+        self.assertEqual(rusty.inspect(headers("I" + "P" * 60), "recording", 61, 120)[1], 1)
         for text, mode, count in [
             (headers("IPB"), "live", 3), (headers("IP"), "zero", 2),
             (headers("IP"), "live", 1), (headers("PI"), "recording", 2),
             (headers("I" + "P" * 60), "recording", 61),
         ]:
             with self.assertRaises(ValueError):
-                rusty.inspect(text, mode, count)
+                rusty.inspect(text, mode, count, 60)
 
     def test_rates_budget_and_hash(self):
         def run(cmd, cwd, n, fps, *, env):
@@ -77,19 +78,22 @@ class RustyTracks(unittest.TestCase):
                     rusty.pin(Path(tmp), ["live"], [path])
 
     def test_machine_configuration_is_taken_from_the_verified_candidate(self):
-        row = dict(mode="live", side="wmedia", execution="wmedia/8/12/10")
-        cfg = rusty.execution({0: row})
+        sources = {"a": (None, 640, 480, 60, 120), "b": (None, 640, 480, 25, 120)}
+        row = dict(mode="live", clip="a", side="wmedia", execution="wmedia/8/12/10/gop120")
+        second = dict(row, clip="b", execution="wmedia/8/12/10/gop50")
+        cfg = rusty.execution({0: row, 1: second}, sources)
         self.assertEqual((cfg.workers, cfg.slices, cfg.header), (8, 12, tracks.AUDITED_HEADER))
-        self.assertEqual(rusty.execution({0: {}}).execution, "fixed4")
-        for other in ("wmedia/4/4/10", "wmedia/8/12/40", "unknown"):
+        self.assertEqual(rusty.execution({0: {}}, sources).execution, "fixed4")
+        for other in ("wmedia/4/4/10/gop120", "wmedia/8/12/40/gop120", "wmedia/8/12/10/gop60", "unknown"):
             with self.assertRaises(ValueError):
-                rusty.execution({0: row, 1: dict(row, execution=other)})
+                rusty.execution({0: row, 1: dict(row, execution=other)}, sources)
         with self.assertRaises(ValueError):
-            rusty.execution({0: dict(row, execution="wmedia/8/12/40")})
+            rusty.execution({0: dict(row, execution="wmedia/8/12/40/gop120")}, sources)
 
     def test_machine_batch_thread_budget_and_label(self):
         def run(cmd, cwd, n, fps, *, env):
             self.assertEqual(env["RUSTY_THREADS"], "8")
+            self.assertEqual(cmd[-1], 240)
             (cwd / "stream.264").write_bytes(b"unit")
             return [100, 1, 10]
 
@@ -97,7 +101,7 @@ class RustyTracks(unittest.TestCase):
         with patch.object(tracks, "timed", run), patch.object(rusty.corpus, "digest", return_value="hash"):
             data = rusty.control(Path("control"), src, "recording", "fast", 27, workers=8, expected="hash")
         row = dict(zip(tracks.AUDITED_HEADER, data, strict=True))
-        self.assertEqual((row["execution"], row["sha256"]), ("rusty_h264/fast/batch-8", "hash"))
+        self.assertEqual((row["execution"], row["sha256"]), ("rusty_h264/fast/batch-8/gop240", "hash"))
 
     def test_timing_order_resume_and_control_hash(self):
         key = ("recording", "sample", 27)

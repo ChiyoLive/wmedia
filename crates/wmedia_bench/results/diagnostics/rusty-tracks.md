@@ -1,5 +1,7 @@
 # mac-dev3 and rusty_h264 0.17.4 on Apple M1
 
+This report uses a fixed 60-frame GOP. Keep these results separate from the [time-based protocol](../tracks_protocol.md#keyframe-intervals).
+
 [Comparison protocol](protocol.md#compare-all-three-tracks-to-rusty_h264) · [Per-clip results](rusty-comparison.csv) · [Product controls](machine.md)
 
 The comparison covers the same 31 regression and development inputs and four motion inputs as the product controls. Each of Fast, Balanced and Quality ran all 421 points across three modes. All 1,263 controls decoded. Each stream passed independent checks for slice count, profile, entropy coding, picture count, IDR cadence and packet lengths. No validation or final test inputs were used.

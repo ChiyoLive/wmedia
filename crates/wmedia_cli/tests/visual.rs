@@ -77,6 +77,41 @@ fn padded_i420_matches_y4m_and_drains_short_clips() {
 }
 
 #[test]
+fn raw_video_uses_time_based_idr_spacing() {
+    let dir = Scratch::new("keyframes");
+    for (fps, short, long) in [("60", 120, 240), ("30000/1001", 59, 119)] {
+        let frames = long + 2;
+        fs::write(dir.0.join("in.yuv"), vec![128; 64 * 64 * 3 / 2 * frames]).unwrap();
+        for (mode, limit) in [("zero", short), ("live", short), ("recording", long)] {
+            let output = format!("{mode}-{long}.264");
+            let result = dir.run(&[
+                "in.yuv",
+                "--raw",
+                &format!("64x64@{fps}"),
+                "--mode",
+                mode,
+                &output,
+            ]);
+            let log = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success(), "{log}");
+            assert!(log.contains(&format!("max GOP {limit} frames")), "{log}");
+            let stream = fs::read(dir.0.join(output)).unwrap();
+            // Only the slice starting at macroblock zero has a leading one bit.
+            let pictures: Vec<_> = stream
+                .windows(5)
+                .filter(|n| n[..3] == [0, 0, 1] && n[4] & 128 != 0)
+                .map(|n| n[3] & 31)
+                .filter(|&kind| matches!(kind, 1 | 5))
+                .collect();
+            assert_eq!(pictures.len(), frames);
+            for (index, kind) in pictures.into_iter().enumerate() {
+                assert_eq!(kind == 5, index % limit == 0, "{mode} {fps} frame {index}");
+            }
+        }
+    }
+}
+
+#[test]
 fn invalid_options_fail_before_opening_input() {
     let dir = Scratch::new("options");
     for options in [

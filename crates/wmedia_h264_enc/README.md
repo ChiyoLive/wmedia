@@ -250,6 +250,8 @@ encoder.set_bitrate(4_500_000).unwrap();
 encoder.request_idr();
 ```
 
+For the CLI and benchmark presets, pass `mode.recommended_keyframe_interval(frame_interval)` to the constructor after checking for `None`. Use seconds per picture, e.g. `TimeBase::new(1001, 30000)` for 30000/1001 fps. The streaming modes allow up to two seconds (59 frames here) and Recording allows four seconds (119 frames). Explicit constructor intervals remain in frames. Changing the buffering mode leaves that interval alone.
+
 The GOP length includes the IDR. The next accepted frame consumes an IDR request and restarts the GOP. Backpressure, unsupported input and failed encoding leave the previous reference and request intact. A reset clears both and starts at an IDR. Bitrate updates affect the next accepted frame. The queued packet stays unchanged.
 
 - One filtered short-term reference, 16×16 full-pel diamond search within ±16 samples, chroma interpolation, motion-vector prediction, CAVLC residuals and P_Skip. The reconstructed planes include in-loop filtering.

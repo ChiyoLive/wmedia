@@ -34,6 +34,7 @@ pub struct Args {
         conflicts_with = "output"
     )]
     output_file: Option<PathBuf>,
+    /// Maximum keyframe interval is 4 seconds for recording and 2 for live/zero
     #[arg(long, value_enum, default_value_t = Mode::Recording)]
     mode: Mode,
     /// Recording quality, 0..51 (default 27, lower for higher quality)

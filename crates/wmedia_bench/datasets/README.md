@@ -43,6 +43,19 @@ uv run --no-sync python "$B/tools/corpus.py" verify "$M" --split dev
 
 Pass `--manifest "$M" --split dev` to `tracks.py`, `confirm.py` and `scorecard.py`. With a custom cache, pass the same `--root` to preparation and both runners. Save both sides of a quality run as `MODE-dev.csv` with stderr in `MODE-dev.log`. Assemble the four-clip comparison with `join_quality.py "$R" --manifest "$M" --mode "$MODE"` in its own output directory. The motion manifest contains only development clips and uses its own controls.
 
+### Continuous GOP development windows
+
+The [recipe](gop-dev.csv) and [lock](gop-dev.lock.csv) select seven new, non-overlapping windows from sources already in development. Each covers about 16 continuous seconds, enough for eight streaming or four recording intervals. Start and drain the encoder once per clip. The seven windows contribute 5,200 frames and no new independent works. Keep their results separate from the 31 main and four motion clips.
+
+| Native fps | Frames per window | Clips |
+|---|---:|---|
+| 60 | 960 | cdef-dance-long, freedoom-long, mini-metro-long, shaka-apex-long |
+| 30 | 480 | ileheart-milk-crown-long |
+| 30000/1001 | 480 | quizknock-long |
+| 25 | 400 | omuomu-long |
+
+Use the motion commands above with `M="$B/datasets/gop-dev.csv"` and a new output directory. Use the original cache to reuse verified source downloads. The lock supplies frame counts, crop and rate. Pass `--manifest "$M" --split dev` to the Live delay probe too. See the [IDR limits](../results/tracks_protocol.md#keyframe-intervals).
+
 ### Animation and screen development check
 
 The [recipe](animation-screen-dev.csv) and [lock](animation-screen-dev.lock.csv) reserve two fresh AOM inputs for a comparison after the candidate settings are fixed. Use the motion procedure above with `M="$B/datasets/animation-screen-dev.csv"` and a separate output directory. Each window takes the first 120 frames at 1920×1080 with the source frame rate and no crop. Report both results separately. Once inspected, treat both clips as development data. The repository distributes metadata only.
@@ -70,7 +83,7 @@ Variants do not increase the independent source count. Report each clip separate
 Choose duration by measurement. The split controls eligibility for tuning independently of duration.
 
 - Keep 120 frames for fixed regressions and quick comparisons (2 s at 60 fps, 4 s at 30 fps). Keep short AOM excerpts intact. Never loop or duplicate frames to reach a duration.
-- For sustained rate control, choose [10–30 continuous seconds](../results/native_inputs.md). The new long windows contain 600 frames (10 s at 60 fps, 20 s at 30 fps). Run once with `--frames 600`, counting startup and drain once. Longer scene transitions or rate steps can use additional windows in the same split.
+- For sustained rate control, choose [10–30 continuous seconds](../results/native_inputs.md). The main manifest’s long windows contain 600 frames (10 s at 60 fps, 20 s at 30 fps). Run once with `--frames 600`, counting startup and drain once. Longer scene transitions or rate steps can use additional windows in the same split.
 - Keep the locked playback rate through encoding and measurement. Use `--format 1280x720@25` for `omuomu` and `--format 1920x1080@30000/1001` for `ikiru` and `quizknock`. Report each duration and cadence separately.
 
 The 600-frame development windows cover driving and Apex highlights by the same presenter (`shaka-driving`, `shaka-apex`), game footage with a virtual presenter (`requiem`) and quiet conversation (`ohka-art`). Keep both SHAKA recordings in development. Reserve `pukey-goddess` for validation with a different presenter and layout.

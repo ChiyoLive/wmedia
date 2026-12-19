@@ -1,0 +1,8 @@
+clip_id,group_id,content_id,split,category,tags,provider,source_id,format_id,license,source_quality,start_time_ms,frame_count,sample_fps,crop,rotate,scale,width,height,fps,pixel_format
+cdef-dance-long,yt-cdef-dance,cdef-dance,dev,camera,stage;dance,youtube,ALyrVmIDVlE,299,unknown,platform,75000,960,,,0,none,1920,1080,60,yuv420p
+freedoom-long,commons-127473910,freedoom,dev,game,fps;hud,wikimedia,Freedoom_-_Short_gameplay.webm,,CC-BY-SA-4.0,lossy,68000,960,,,0,none,1920,1080,60,yuv420p
+mini-metro-long,commons-53665266,mini-metro,dev,game,map;lines,wikimedia,Mini_Metro-_Three_minutes_on_Hong_Kong.webm,,CC-BY-3.0,platform,105000,960,,,0,none,1280,716,60,yuv420p
+shaka-apex-long,yt-shaka-apex,apex-legends,dev,composite,facecam;chat;fps;stream-highlights,youtube,V7u_4MfJ8RU,299,unknown,platform,480000,960,,,0,none,1920,1080,60,yuv420p
+ileheart-milk-crown-long,commons-146742410,ileheart-milk-crown,dev,animation,music-video;pastel,wikimedia,いるはーと『milk_crown』MV.webm,,CC-BY-3.0,platform,125000,480,,,0,none,1920,1080,30,yuv420p
+omuomu-long,yt-omuomu,omuomu,dev,animation,minimal;sketch,youtube,LLUocbDWbaM,136,unknown,platform,260000,400,,,0,none,1280,720,25,yuv420p
+quizknock-long,yt-quizknock,quizknock,dev,camera,studio;text;subtitles,youtube,sZ6Re6UCwTI,137,unknown,platform,220000,480,,,0,none,1920,1080,30000/1001,yuv420p

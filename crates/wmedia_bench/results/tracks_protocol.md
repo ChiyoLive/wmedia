@@ -1,16 +1,33 @@
 # P2.6 software encoder comparisons
 
-Use the [six hashed inputs](mac_protocol.md) at 60 Hz for the Mac leg. Test [native captures](native_inputs.md) and Windows separately. Preserve P2.5 as historical regression data. One configuration per mode across the whole corpus. Use progressive I420 with a GOP limit of 60. Never permit drops. Reference engines run as external programs only.
+Use the [six hashed inputs](mac_protocol.md) at 60 Hz for the Mac leg. Test [native captures](native_inputs.md) and Windows separately. Preserve P2.5 as historical regression data. One configuration per mode across the whole corpus. Use progressive I420 and the [same maximum IDR interval](#keyframe-intervals) on both sides. Never permit drops. Reference engines run as external programs only.
 
 | Mode | Fixed reference | Operating points |
 |---|---|---|
-| ZeroLatency | [Cisco OpenH264 v2.7.0](https://github.com/cisco/openh264/releases/tag/v2.7.0), CAMERA_VIDEO_REAL_TIME, MEDIUM_COMPLEXITY, RC_BITRATE_MODE, Constrained Baseline, CAVLC, one short reference and one spatial and temporal layer, four fixed slices, AQ off (effective setting with this RC mode), no load balancing, no scene detection, no frame skip | 1, 2, 4, 8 Mbps at 720p and twice those at 1080p. wmedia uses ABR with one second of buffer credit and no filler. Strict CBR with filler remains a separate control. Verify immediate output and IDR every 60 frames. |
+| ZeroLatency | [Cisco OpenH264 v2.7.0](https://github.com/cisco/openh264/releases/tag/v2.7.0), CAMERA_VIDEO_REAL_TIME, MEDIUM_COMPLEXITY, RC_BITRATE_MODE, Constrained Baseline, CAVLC, one short reference and one spatial and temporal layer, four fixed slices, AQ off (effective setting with this RC mode), no load balancing, no scene detection, no frame skip | 1, 2, 4, 8 Mbps at 720p and twice those at 1080p. wmedia uses ABR with one second of buffer credit and no filler. Strict CBR with filler remains a separate control. Verify immediate output and periodic IDRs with a two-second limit. |
 | Live | x264 0.165.3222 b35605a veryfast, High, bitrate = VBV maxrate, one second VBV, default tune | Same ladder. Keep scene detection, B-frames, rate lookahead and frame threading. |
 | Recording | Same x264 binary, medium, High, default tune | CRF 22, 27, 32, 37. No VBV. |
 
 Screen at the third bitrate or CRF 27. Rank by worst throughput ratio then tail latency. Run exploratory curves even on a miss to diagnose quality. A confirmation requires AB, BA, AB pairs per point on an idle machine with matched input and output handling. At each operating point divide the median wmedia throughput by the median control throughput on the same machine. Require at least 90% in the first group and in every repeat. Report absolute fps separately. Native frame rates describe the inputs. Include startup and drain in process time. Report encode-only timing separately, CPU seconds per second of video, peak RSS, energy when available, p95/p99 latency, fraction above a frame period, maximum queue depth, forced IDR and rate-step response. Validate packet timing, random access, full drain and reconstruction against independent decoding outside speed trials.
 
 Count every Annex B byte, including filler. Report target deviations separately. Use actual bitrate and [PCHIP integration](../README.md) over the common quality range with PSNR, SSIM in dB and VMAF. Each metric must be ≤+10% **for every input and resolution**. Retain all original points. Extend disjoint ranges by halving or doubling bitrate or moving CRF by five. Missing results, decode errors and non-monotone or disjoint curves cannot pass. No averaging across clips or modes.
+
+## Keyframe intervals
+
+Use the encoded constant frame rate `num/den` and the largest whole number of pictures within the limit, `floor(seconds × num / den)`. Include the IDR itself. Do the multiplication before the division using integers. This is independent of measured encoding speed, lookahead, threading and the one-second VBV capacity.
+
+| Input fps | ZeroLatency and Live, 2 s | Recording, 4 s |
+|---|---:|---:|
+| 25 | 50 | 100 |
+| 30000/1001 | 59 | 119 |
+| 30 | 60 | 120 |
+| 50 | 100 | 200 |
+| 60000/1001 | 119 | 239 |
+| 60 | 120 | 240 |
+
+The test CLI and Rust track harness use `EncodingMode::recommended_keyframe_interval`. The harness checks its settings against the Python calculation. OpenH264 returns the configured intra period. x264 receives `--keyint` and reports the value in its SEI. Quality runs read the Annex B stream independently. Count one first slice per progressive picture, require an initial IDR, bound every IDR gap and check the final partial GOP. ZeroLatency uses the exact period. Live and Recording allow earlier IDRs at cuts and count from the last IDR. Keep closed GOPs and the existing scene-change policy.
+
+Keep the 31 main and four motion windows for short comparisons, including the original longer captures. Add the [seven continuous development windows](../datasets/README.md#continuous-gop-development-windows) as a separate report. At 60 fps a 120-frame clip contains only one scheduled IDR in all three modes. The 16-second windows cover eight streaming or four recording intervals without repeating input or resetting state. These are further windows from seven of the same works. Keep validation and final test media closed.
 
 ## Whole-machine comparison
 
@@ -20,11 +37,11 @@ The machine drivers check the first line of `x264 --version` before starting the
 
 Use all CPUs available to the process. The CLI drivers select `--execution machine` by default. Leave the x264 CLI's thread count unspecified. The default is automatic. Keep the preset's frame threads, lookahead workers, MB-tree, B-picture policy and default tune. For ZeroLatency request automatic threading from the OpenH264 library with four fixed slices and check the returned settings. The candidate uses one Rayon worker per available CPU (up to 255) and one slice per worker (up to 16). On this eight-core M1 that gives eight workers and eight slices. The encoder library accepts an application-owned pool. Worker counts describe capacity. The operating system schedules the work. There is no affinity setting.
 
-Keep `--execution fixed4` for historical reproduction, including `--pin-history`, four-slice replays and old control tables. Use `--workers N` and `--slices N` independently or `--x264-threads auto|N` for a separate sensitivity run under `machine`. Keep the same settings for quality, confirmation and delay. A change of slices affects prediction and the coded stream. Regenerate the entire candidate quality ladder when changing slices. Re-measure the control quality ladder when changing x264 threads, even if the preset name stays the same.
+Keep `--execution fixed4` for the four-thread, 60-frame archive, including `--pin-history`. The current driver passes `--legacy-gop` to the Rust track command for this replay. For older binaries and the automatic-thread 60-frame archive, use the matching checkout and drivers (through `e87d854`). Matched I/P and CQP diagnostics retain their original intervals. Use `--workers N` and `--slices N` independently or `--x264-threads auto|N` for a separate sensitivity run under `machine`. Keep the same settings for quality, confirmation and delay. A change of slices affects prediction and the coded stream. Regenerate the entire candidate quality ladder when changing slices. Re-measure the control quality ladder when changing x264 threads, even if the preset name stays the same.
 
 To evaluate the [local CLI's configuration](../../wmedia_cli/README.md) against the automatic controls, add `--workers 4 --slices 4` to every invocation of `tracks.py`, `live_delay.py` and `confirm.py` in a separate directory. Leave the execution policy at `machine`. The `fixed4` policy also changes the control. Verify CLI parity by passing the same I420 file, `--raw WIDTHxHEIGHT@FPS`, mode and operating point to `wmedia` and comparing the SHA-256 of its raw `.264` output with the candidate quality row. Measure both configurations through the same benchmark executable to avoid charging just one of them for container I/O or format detection.
 
-Machine rows carry an `execution` field before the stream SHA-256. For wmedia it records workers, slices and lookahead. For OpenH264 it records the request, effective workers, slices and lookahead. For x264 it records the request, effective frame threads, lookahead threads, rate-control lookahead and the SHA-256 of the encoder's settings string in the SEI. Check each timed row against the corresponding quality row. A different control build or policy requires fresh measurements. Historical rows lack this field and need the explicit archive mode. Keep build identities, load logs, detailed process records and unrounded results in the local experiment directory.
+Machine rows carry an `execution` field before the stream SHA-256. For wmedia it records workers, slices and lookahead. For OpenH264 it records the request, effective workers, slices and lookahead. For x264 it records the request, effective frame threads, lookahead threads, rate-control lookahead and the SHA-256 of the encoder's settings string in the SEI. Each field ends in `/gopN`, where N is the verified frame limit. Check the suffix against the manifest rate on join, confirmation, Live delay and scorecard export. Check each timed row against the corresponding quality row. A different control build or policy requires fresh measurements. Four-thread archive rows lack the execution field. Earlier automatic-thread rows lack the GOP suffix and cannot be reused with the new protocol. Keep build identities, load logs, detailed process records and unrounded results in the local experiment directory.
 
 ## Delay and acceptance
 
@@ -87,7 +104,9 @@ python3 "$B/tools/scorecard.py" "$R" --mode live --split regression --split dev 
 python3 "$B/tools/headroom.py" "$R" > "$R/headroom.csv"
 ```
 
-For the auxiliary motion manifest run the development split alone and omit Mini Metro. For Recording and ZeroLatency omit the Live extension and delay probe. Supply `--openh264 "$D/ohbench"` to both ZeroLatency encodes and confirmation. The manual `screen` command below takes three pairs at one point per clip. A guarded confirmation takes three pairs at each point. Repeat the weakest point per clip, all six regression ladders, previously sensitive points and all split or borderline decisions. Keep every original result.
+For the motion or continuous GOP extension, use one directory per manifest, mode and execution policy. Select `M="$B/datasets/motion-dev.csv"` or `M="$B/datasets/gop-dev.csv"`. Run only `--split dev`. Pass `--manifest "$M"` to the quality driver, join, delay, confirmation and scorecard. If the cache differs, also pass `--root "$CACHE"` to the quality driver, delay and confirmation. The main Mini Metro extension applies only to its original window. Check overlap separately on each new window.
+
+For Recording and ZeroLatency omit the Live extension and delay probe. Supply `--openh264 "$D/ohbench"` to both ZeroLatency encodes and confirmation. The manual `screen` command below takes three pairs at one point per clip. A guarded confirmation takes three pairs at each point. Repeat the weakest point per clip, all six regression ladders, previously sensitive points and all split or borderline decisions. Keep every original result.
 
 ## Reproduction on Apple Silicon
 

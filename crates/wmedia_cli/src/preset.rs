@@ -106,6 +106,7 @@ pub(crate) fn open(
     interval: TimeBase,
     mode: EncodingMode,
     rate: RateControl,
+    keyint: u32,
 ) -> super::Result<H264Encoder> {
     let buffered = mode != EncodingMode::ZeroLatency;
     let tools = CodingTools {
@@ -132,7 +133,7 @@ pub(crate) fn open(
         size,
         interval,
         interval,
-        60,
+        keyint,
         rate,
         tools,
         slices.try_into()?,

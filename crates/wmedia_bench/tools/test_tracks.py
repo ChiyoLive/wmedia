@@ -80,6 +80,39 @@ class TrackTests(unittest.TestCase):
         self.args.x264_threads = "8"
         self.assertEqual(command()[pos + 1], 8)
 
+    def test_keyint_and_archive_commands(self):
+        for fps, short, long in [(25, 50, 100), (30, 60, 120), (60, 120, 240),
+                                 (Fraction(30000, 1001), 59, 119), (Fraction(60000, 1001), 119, 239)]:
+            for mode in tracks.MODES:
+                limit = long if mode == "recording" else short
+                self.assertEqual(tracks.keyint(mode, fps), limit)
+                self.args.mode = mode
+                for execution in ("fixed4", "machine"):
+                    self.args.execution = execution
+                    args = self.args, "input", 720, 2_000_000
+                    opts = dict(width=1280, fps=fps, frames=900)
+                    candidate = tracks.command(*args, True, **opts)
+                    self.assertEqual("--legacy-gop" in candidate, execution == "fixed4")
+                    if mode != "zero":
+                        cmd = tracks.command(*args, False, **opts)
+                        self.assertEqual(cmd[cmd.index("--keyint") + 1], limit if execution == "machine" else 60)
+        for fps in (Fraction(1, 3), 1 << 31):
+            with self.assertRaises(ValueError):
+                tracks.keyint("live", fps)
+
+    def test_idrs_count_pictures_and_check_the_tail(self):
+        # Two slices per picture, mixed three and four byte start codes.
+        i = b"\0\0\0\1\x65\x80\0\0\1\x65\x40"
+        p = b"\0\0\1\x41\xc0\0\0\1\x41\x20"
+        stream = i + p * 2 + i + p
+        self.assertEqual(tracks.check_idrs(stream, 5, 3, periodic=True), [0, 3])
+        self.assertEqual(tracks.check_idrs(i + stream, 6, 3, periodic=False), [0, 1, 4])
+        for bad, n in [(stream, 6), (p + stream, 6), (i + p * 3, 4), (i + p * 3 + i, 5)]:
+            with self.assertRaisesRegex(ValueError, "IDR"):
+                tracks.check_idrs(bad, n, 3, periodic=False)
+        with self.assertRaisesRegex(ValueError, "IDR"):
+            tracks.check_idrs(i + stream, 6, 3, periodic=True)
+
     def test_default_uses_machine_and_archive_is_reproducible(self):
         def config(execution="machine", **args):
             parser = tracks.argparse.ArgumentParser()
@@ -113,10 +146,11 @@ class TrackTests(unittest.TestCase):
         self.args.execution = "machine"
         cmd = tracks.command(self.args, "src", 720, 2_000_000, False, width=1280, fps=60, frames=120)
         self.assertEqual(cmd[5:], [1280, 60, 1, "auto"])
-        log = "v2.7.0 threads=4 slices=4 fps=60"
-        self.assertEqual(tracks.execution_tag(self.args, False, b"", log), "openh264/auto/4/4/0")
-        with self.assertRaises(ValueError):
-            tracks.execution_tag(self.args, False, b"", log.replace("slices=4", "slices=8"))
+        log = "v2.7.0 threads=4 slices=4 keyint=120 fps=60"
+        self.assertEqual(tracks.execution_tag(self.args, False, b"", log, 60), "openh264/auto/4/4/0/gop120")
+        for bad in (log.replace("slices=4", "slices=8"), log.replace("120", "60")):
+            with self.assertRaises(ValueError):
+                tracks.execution_tag(self.args, False, b"", bad, 60)
         self.args.x264_threads = "auto"
         with self.assertRaisesRegex(ValueError, "OpenH264"):
             tracks.resolve_execution(self.args, ["zero"])
@@ -133,29 +167,35 @@ class TrackTests(unittest.TestCase):
 
     def test_execution_readback_includes_lookahead_and_distinguishes_controls(self):
         self.args.workers, self.args.slices, self.args.x264_threads = 8, 8, "auto"
-        line = "track workers=8 slices=8 lookahead=10"
-        self.assertEqual(tracks.execution_tag(self.args, True, b"", line), "wmedia/8/8/10")
-        for bad in (line.replace("workers=8", "workers=4"), line.replace("lookahead=10", "lookahead=11")):
+        line = "track workers=8 slices=8 lookahead=10 keyint=120"
+        self.assertEqual(tracks.execution_tag(self.args, True, b"", line, 60), "wmedia/8/8/10/gop120")
+        for bad in (line.replace("workers=8", "workers=4"), line.replace("lookahead=10", "lookahead=11"),
+                    line.replace("120", "60")):
             with self.assertRaises(ValueError):
-                tracks.execution_tag(self.args, True, b"", bad)
+                tracks.execution_tag(self.args, True, b"", bad, 60)
         sei = (b"\0x264 - core 164 - options: threads=12 lookahead_threads=4 rc_lookahead=10 "
-               b"mbtree=1 sliced_threads=0 bframes=3\0")
-        tag = tracks.x264_tag(sei, "live", "auto")
+               b"mbtree=1 sliced_threads=0 bframes=3 keyint=120\0")
+        tag = tracks.x264_tag(sei, "live", "auto", 60)
         self.assertTrue(tag.startswith("x264/auto/12/4/10/"))
         for mode, count, stream in [("live", "4", sei), ("recording", "auto", sei),
+                                    ("live", "auto", sei.replace(b"keyint=120", b"keyint=60")),
                                     ("live", "auto", b""), ("live", "auto", sei.replace(b"mbtree=1", b"mbtree=0"))]:
             with self.assertRaises(ValueError):
-                tracks.x264_tag(stream, mode, count)
+                tracks.x264_tag(stream, mode, count, 60)
         self.args.execution = "machine"
-        control = dict(mode="live", side="reference", execution=tag)
-        tracks.check_execution(self.args, [control])
+        control = dict(mode="live", clip="demo", side="reference", execution=tag)
+        rates = {"demo": 60}
+        tracks.check_execution(self.args, [control], rates)
+        with self.assertRaisesRegex(ValueError, "GOP"):
+            tracks.check_execution(self.args, [control], {"demo": 30})
         for stale in (dict(control, execution=""), dict(control, execution=tag.replace("auto", "4")),
-                      dict(control, side="wmedia", execution="wmedia/4/4/10")):
+                      dict(control, execution=tag.removesuffix("/gop120")),
+                      dict(control, side="wmedia", execution="wmedia/4/4/10/gop120")):
             with self.assertRaises(ValueError):
-                tracks.check_execution(self.args, [stale])
+                tracks.check_execution(self.args, [stale], rates)
         self.args.execution = "fixed4"
         with self.assertRaises(ValueError):
-            tracks.check_execution(self.args, [control])
+            tracks.check_execution(self.args, [control], rates)
 
     def test_locked_inputs_only_verify_the_requested_split(self):
         rows = {

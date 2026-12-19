@@ -22,7 +22,7 @@ FIELDS = ("mode,group,clip,content_id,category,width,height,fps,frames,points,ve
           "max_rss_mib,max_p99_ms,max_late_percent,min_rate_delta_percent,max_rate_delta_percent,"
           "delay_points,max_delay_frames,max_reference_delay_frames,worst_delay_delta_frames,delay_ok,"
           "control_thread_request,control_workers,control_lookahead_workers,wmedia_workers,wmedia_slices,"
-          "future_frames").split(",")
+          "future_frames,gop_frames").split(",")
 
 
 def inputs(splits, manifest=tracks.DEFAULT):
@@ -117,16 +117,16 @@ def delay_policy(quality, policy):
     return request
 
 
-def thread_settings(mode, sides):
+def thread_settings(mode, sides, fps):
     """Show the actual policy alongside a pass, even after exporting the scorecard."""
     rows = sides["reference"] + sides["wmedia"]
     if not rows:
-        return [""] * 6
+        return [""] * 7
     if not any("execution" in r for r in rows):
-        return ["archive-4", 4, "", 4, 4, tracks.LOOKAHEAD[mode]]
+        return ["archive-4", 4, "", 4, 4, tracks.LOOKAHEAD[mode], 60]
     candidates, controls = set(), set()
     for row in rows:
-        parts = (row.get("execution") or "").split("/")
+        parts = tracks.execution_policy(row, fps).split("/")
         if row["side"] == "wmedia" and len(parts) == 4 and parts[0] == "wmedia":
             candidates.add(tuple(parts[1:3]))
             depth = parts[3]
@@ -142,7 +142,8 @@ def thread_settings(mode, sides):
             raise ValueError("unmatched lookahead")
     if len(controls) > 1 or len(candidates) > 1:
         raise ValueError("mixed execution settings in the same curve")
-    return [*next(iter(controls), ("", "", "")), *next(iter(candidates), ("", "")), tracks.LOOKAHEAD[mode]]
+    return [*next(iter(controls), ("", "", "")), *next(iter(candidates), ("", "")),
+            tracks.LOOKAHEAD[mode], tracks.keyint(mode, fps)]
 
 
 def score(modes, manifest, quality, curves, first, repeat, processes, delays=None):
@@ -204,7 +205,7 @@ def score(modes, manifest, quality, curves, first, repeat, processes, delays=Non
                min(delta[m, c], default=""), max(delta[m, c], default=""),
                len(delay) if m == "live" else "", max((a for a, _ in delay), default=""),
                max((b for _, b in delay), default=""), max((a - b for a, b in delay), default=""),
-               int(delay_ok) if m == "live" else "", *thread_settings(m, sides)]
+               int(delay_ok) if m == "live" else "", *thread_settings(m, sides, tracks.rate(source["fps"]))]
 
 
 def main():

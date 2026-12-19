@@ -44,14 +44,17 @@ class ScorecardTests(unittest.TestCase):
         self.assertEqual(self.result()["control_thread_request"], "archive-4")
         for row in self.quality:
             row["execution"] = ("wmedia/8/8/10" if row["side"] == "wmedia" else
-                                "x264/auto/12/4/10/" + "a" * 64)
+                                "x264/auto/12/4/10/" + "a" * 64) + "/gop60"
         result = self.result()
-        self.assertEqual([result[k] for k in scorecard.FIELDS[-6:]], ["auto", "12", "4", "8", "8", 10])
+        self.assertEqual([result[k] for k in scorecard.FIELDS[-7:]], ["auto", "12", "4", "8", "8", 10, 60])
         candidate = next(r for r in self.quality if r["side"] == "wmedia")
-        candidate["execution"] = "wmedia/8/4/10"
+        candidate["execution"] = "wmedia/8/8/10/gop120"
+        with self.assertRaisesRegex(ValueError, "GOP"):
+            self.result()
+        candidate["execution"] = "wmedia/8/4/10/gop60"
         with self.assertRaisesRegex(ValueError, "mixed execution"):
             self.result()
-        candidate["execution"] = "wmedia/8/8/40"
+        candidate["execution"] = "wmedia/8/8/40/gop60"
         with self.assertRaisesRegex(ValueError, "lookahead"):
             self.result()
 

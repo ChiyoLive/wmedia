@@ -70,6 +70,26 @@ class JoinTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "decoded"):
             self.collect()
 
+    def test_gop_must_match_the_manifest_even_on_short_windows(self):
+        self.manifest["demo"]["fps"] = "30000/1001"
+        for row in self.data.values():
+            row["execution"] = ("wmedia/8/8/10" if row["side"] == "wmedia" else
+                                "x264/auto/12/4/10/" + "a" * 64) + "/gop59"
+        args = [str(self.folder), "--mode", "live"]
+        with (redirect_stdout(StringIO()),
+              patch.object(join.scorecard, "inputs", return_value=self.manifest),
+              patch.object(join.subprocess, "run") as bd):
+            for tag in ("wmedia/8/8/10", "wmedia/8/8/10/gop60"):
+                self.data[self.missing]["execution"] = tag
+                join.write(self.csv, tracks.AUDITED_HEADER, self.data)
+                with self.assertRaisesRegex(ValueError, "GOP"):
+                    join.main(args)
+            bd.assert_not_called()
+            self.data[self.missing]["execution"] = "wmedia/8/8/10/gop59"
+            join.write(self.csv, tracks.AUDITED_HEADER, self.data)
+            join.main(args)
+            bd.assert_called_once()
+
     def test_motion_manifest_sets_its_own_denominator(self):
         manifest = tracks.DEFAULT.with_name("motion-dev.csv")
         clips = join.scorecard.inputs(("dev",), manifest)

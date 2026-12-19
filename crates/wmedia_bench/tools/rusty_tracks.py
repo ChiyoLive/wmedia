@@ -24,7 +24,7 @@ EXTRA = ("idr", "b_pictures", "first_over", "peak_debt_bits")
 QUALITY = tracks.HEADER + list(EXTRA)
 
 
-def inspect(log, mode, frames):
+def inspect(log, mode, frames, limit):
     """Account for the actual access units and coding order independently of the API."""
     def field(name):
         return [int(v) for v in re.findall(rf"\b{name}\s+[01]+ = (-?\d+)", log)]
@@ -38,7 +38,7 @@ def inspect(log, mode, frames):
             or field("first_mb_in_slice") != [0] * frames):
         raise ValueError("unexpected profile, slice count or access unit count")
     idrs = [i for i, v in enumerate(nals) if v == 5]
-    if (not idrs or idrs[0] or max(b - a for a, b in zip(idrs, idrs[1:] + [frames])) > 60
+    if (not idrs or idrs[0] or max(b - a for a, b in zip(idrs, idrs[1:] + [frames])) > limit
             or any(v not in (0, 1, 2) for v in pictures)
             or (mode != "recording" and 1 in pictures)):
         raise ValueError("unexpected picture type or IDR interval")
@@ -50,10 +50,13 @@ def control(binary, src, mode, preset, point, *, expected=None, pair=0, workers=
     rc = "qp" if mode == "recording" else "abr"
     cmd = [binary.resolve(), source.resolve(), w, h, fps.numerator, fps.denominator,
            n, mode, preset, rc, point]
+    limit = 60 if workers is None else tracks.keyint(mode, fps)
+    if workers is not None:
+        cmd.append(limit)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("RUSTY_", "RFF_", "RS_H264_"))}
     env["RUSTY_THREADS"] = str(workers or 4)
     schedule = f"batch-{workers}" if mode == "recording" else "stream-1"
-    tag = [f"rusty_h264/{preset}/{schedule}"] if workers is not None else []
+    tag = [f"rusty_h264/{preset}/{schedule}/gop{limit}"] if workers is not None else []
     with tempfile.TemporaryDirectory() as tmp:
         cwd = Path(tmp)
         costs = tracks.timed(cmd, cwd, n, fps, env=env)
@@ -68,7 +71,7 @@ def control(binary, src, mode, preset, point, *, expected=None, pair=0, workers=
         trace = subprocess.run(["ffmpeg", "-nostdin", "-nostats", "-hide_banner", "-xerror",
                                 "-i", "stream.264", "-c:v", "copy", "-bsf:v", "trace_headers",
                                 "-f", "null", "-"], cwd=cwd, text=True, stderr=subprocess.PIPE, check=True)
-        sizes, idrs, bs = inspect(trace.stderr, mode, n)
+        sizes, idrs, bs = inspect(trace.stderr, mode, n, limit)
         if sum(sizes) != length:
             raise ValueError("incomplete Annex B byte count")
         first = debt = ""
@@ -82,11 +85,12 @@ def control(binary, src, mode, preset, point, *, expected=None, pair=0, workers=
         return row + [""] * 7 + quality + tag + [digest, idrs, bs, first, debt]
 
 
-def execution(candidates):
+def execution(candidates, sources):
     """Replay the verified worker and slice settings, including four-worker archives."""
-    labels = {row.get("execution") for row in candidates.values()}
-    if labels == {None}:
+    if all("execution" not in row for row in candidates.values()):
         return SimpleNamespace(execution="fixed4", workers=None, slices=4, header=tracks.HEADER)
+    rates = {c: s[3] for c, s in sources.items()}
+    labels = {tracks.execution_policy(row, rates[row["clip"]]) for row in candidates.values()}
     if len(labels) != 1:
         raise ValueError("mixed candidate execution settings")
     match = re.fullmatch(r"wmedia/(\d+)/(\d+)/(\d+)", labels.pop() or "")
@@ -94,7 +98,7 @@ def execution(candidates):
         raise ValueError("bad candidate execution settings")
     cfg = SimpleNamespace(execution="machine", workers=int(match[1]), slices=int(match[2]),
                           header=tracks.AUDITED_HEADER)
-    tracks.check_execution(cfg, candidates.values())
+    tracks.check_execution(cfg, candidates.values(), rates)
     return cfg
 
 
@@ -128,7 +132,7 @@ def pin(folder, fields, files):
 
 def verify(args, sources, candidates, keys):
     out = args.directory
-    cfg = execution(candidates)
+    cfg = execution(candidates, sources)
     fields = cfg.header + list(EXTRA)
     verified = {}
     for i, key in enumerate(keys, 1):
@@ -157,7 +161,7 @@ def verify(args, sources, candidates, keys):
 def time_pairs(args, sources, candidates, keys, verified):
     out = args.directory
     tools, env = tracks.preset(args.candidate, args.mode)
-    settings = execution(candidates)
+    settings = execution(candidates, sources)
     config = SimpleNamespace(mode=args.mode, tools=tools, encoder=args.encoder,
                              encoder_env=tracks.execution_env(settings, env), test="confirm",
                              no_bframes=False, flat_b=False, **vars(settings))

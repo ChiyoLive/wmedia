@@ -25,6 +25,21 @@ wmedia input.mov --start 12 --duration 5 --mode zero --bitrate 4M -o target/zero
 
 编码参数取自 [mac-dev3](../wmedia_bench/presets/mac-dev3.json)，在 [preset.rs](src/preset.rs) 中手动配置。原生命令行程序最多使用 4 个切片，线程池大小等于切片数。它复现的是四线程配置。评测工具的[整机对照](../wmedia_bench/results/tracks_protocol.md#whole-machine-comparison)单独设置线程和切片。换预设时需重新与 bench 核对。这里的模式只控制编码决策，文件转码不测实时延迟。
 
+## 关键帧间隔
+
+程序按编码时的恒定帧率计算 GOP 上限，启动时会输出 `max GOP` 和对应的帧数。场景切换可能让 Live 和 Recording 提前插入 IDR。前视仍为 0、10、40 帧，直播的 VBV 仍为 1 秒。
+
+| 输入帧率 | ZeroLatency 和 Live，最多 2 秒 | Recording，最多 4 秒 |
+|---|---:|---:|
+| 25 | 50 帧 | 100 帧 |
+| 30000/1001 | 59 帧 | 119 帧 |
+| 30 | 60 帧 | 120 帧 |
+| 50 | 100 帧 | 200 帧 |
+| 60000/1001 | 119 帧 | 239 帧 |
+| 60 | 120 帧 | 240 帧 |
+
+用精确帧率乘以秒数后向下取整。例如 30000/1001 fps 下 60 帧需要 2.002 秒，所以直播最多间隔 59 帧。检查连续多个 GOP 时，建议用至少 16 秒的画面。
+
 ## 输入和输出
 
 - 本地 MOV、MP4 等视频由 PATH 中的 `ffmpeg` 子进程读取第一条视频轨，转换为恒定帧率的 8-bit 4:2:0。H.264 编码和 MP4 封装均由 wmedia 完成。只输出视频。

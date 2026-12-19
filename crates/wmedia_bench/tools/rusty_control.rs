@@ -9,9 +9,22 @@ use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [input, w, h, num, den, n, profile, preset, mode, point] = args.as_slice() else {
+    let [
+        input,
+        w,
+        h,
+        num,
+        den,
+        n,
+        profile,
+        preset,
+        mode,
+        point,
+        extra @ ..,
+    ] = args.as_slice()
+    else {
         return Err(
-            "INPUT WIDTH HEIGHT FPS_NUM FPS_DEN FRAMES base|high|zero|live|recording fast|balanced|quality abr|qp POINT".into(),
+            "INPUT WIDTH HEIGHT FPS_NUM FPS_DEN FRAMES base|high|zero|live|recording fast|balanced|quality abr|qp POINT [KEYINT]".into(),
         );
     };
     let (w, h, n) = (
@@ -43,7 +56,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     cfg.level_idc = 52;
     cfg.framerate = (f64::from(num) / f64::from(den)) as f32;
-    cfg.gop_size = 60;
+    cfg.gop_size = match extra {
+        [] => 60, // Fixed-thread archive and matched I/P diagnostics.
+        [value] if !matches!(profile.as_str(), "base" | "high") => {
+            value.parse::<std::num::NonZeroU32>()?.get()
+        }
+        _ => return Err("unexpected keyframe interval".into()),
+    };
     match profile.as_str() {
         "base" | "high" => {
             // Preserve the original matched I/P diagnostic.

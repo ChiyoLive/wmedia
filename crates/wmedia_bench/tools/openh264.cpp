@@ -39,6 +39,8 @@ int main(int argc, char **argv) {
     const auto rc = cqp ? RC_OFF_MODE : RC_BITRATE_MODE;
     const auto slices = count == 1 ? SM_SINGLE_SLICE : SM_FIXEDSLCNUM_SLICE;
     if (!w || w > 4096 || w % 2 || !den || num < den || num > 60LL * den) return 3;
+    // Keep the fixed-thread archive and matched I/P diagnostics reproducible.
+    const unsigned keyint = automatic ? static_cast<unsigned>(2LL * num / den) : 60;
     float fps = static_cast<float>(static_cast<double>(num) / den);
     ISVCEncoder *raw = nullptr;
     if (WelsCreateSVCEncoder(&raw)) return 4;
@@ -54,7 +56,7 @@ int main(int argc, char **argv) {
     if (cqp) l.iDLayerQp = rate;
     else p.iTargetBitrate = l.iSpatialBitrate = rate;
     p.iRCMode = rc;
-    p.uiIntraPeriod = 60;
+    p.uiIntraPeriod = keyint;
     p.iTemporalLayerNum = p.iSpatialLayerNum = p.iNumRefFrame = 1;
     p.iMultipleThreadIdc = automatic ? 0 : count;
     p.iEntropyCodingModeFlag = 0;
@@ -69,7 +71,7 @@ int main(int argc, char **argv) {
     if (enc->GetOption(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, &e)) return 7;
     auto &layer = e.sSpatialLayers[0];
     std::cerr << "v2.7.0 threads=" << e.iMultipleThreadIdc << " slices=" << layer.sSliceArgument.uiSliceNum
-              << " fps=" << e.fMaxFrameRate << " rate=" << e.iTargetBitrate
+              << " keyint=" << e.uiIntraPeriod << " fps=" << e.fMaxFrameRate << " rate=" << e.iTargetBitrate
               << " refs=" << e.iNumRefFrame << " profile=" << layer.uiProfileIdc
               << " AQ=" << e.bEnableAdaptiveQuant << " skip=" << e.bEnableFrameSkip << '\n';
     if ((automatic ? e.iMultipleThreadIdc < 1 || e.iMultipleThreadIdc > count : e.iMultipleThreadIdc != count) ||
@@ -77,7 +79,7 @@ int main(int argc, char **argv) {
         layer.sSliceArgument.uiSliceMode != slices || e.iNumRefFrame != 1 ||
         e.iTemporalLayerNum != 1 || e.iSpatialLayerNum != 1 || e.bEnableFrameSkip ||
         e.iRCMode != rc || e.iComplexityMode != MEDIUM_COMPLEXITY ||
-        e.iEntropyCodingModeFlag || layer.uiProfileIdc != PRO_BASELINE || e.uiIntraPeriod != 60 ||
+        e.iEntropyCodingModeFlag || layer.uiProfileIdc != PRO_BASELINE || e.uiIntraPeriod != keyint ||
         (cqp ? layer.iDLayerQp != rate : e.iTargetBitrate != rate) ||
         e.fMaxFrameRate != fps || layer.fFrameRate != fps ||
         e.iPicWidth != w || e.iPicHeight != h || e.bEnableAdaptiveQuant ||
@@ -107,7 +109,7 @@ int main(int argc, char **argv) {
         if (enc->EncodeFrame(&pic, &out)) return 10;
         auto ns = duration_cast<nanoseconds>(steady_clock::now()-start).count();
         bool idr = out.eFrameType == videoFrameTypeIDR;
-        if (out.eFrameType == videoFrameTypeSkip || idr != (i%60 == 0) ||
+        if (out.eFrameType == videoFrameTypeSkip || idr != (i % keyint == 0) ||
             out.uiTimeStamp != pic.uiTimeStamp || out.iFrameSizeInBytes <= 0) return 11;
         int total = 0;
         for (int j = 0; j < out.iLayerNum; ++j) {

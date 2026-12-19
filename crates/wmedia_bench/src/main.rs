@@ -27,7 +27,7 @@ struct Run {
     frames: u32,
     log: File,
     vmaf: bool,
-    inter: bool,
+    keyint: u32,
     tools: CodingTools,
     track: EncodingMode,
     tuning: wmedia_h264_enc::Tuning,
@@ -152,9 +152,9 @@ impl Run {
                 wmedia_h264_enc::Entropy::Cabac => H264Encoder::high,
                 wmedia_h264_enc::Entropy::Cavlc => H264Encoder::with_slices,
             };
-            open(self.size, base, base, 60, mode, self.tools, count)?
-        } else if self.inter {
-            H264Encoder::with_tools(self.size, base, base, 60, mode, self.tools)?
+            open(self.size, base, base, self.keyint, mode, self.tools, count)?
+        } else if self.keyint > 1 {
+            H264Encoder::with_tools(self.size, base, base, self.keyint, mode, self.tools)?
         } else {
             let RateControl::Cqp(qp) = mode else {
                 return Err("intra requires CQP".into());
@@ -213,9 +213,10 @@ impl Run {
         let depth = self.track.lookahead();
         if direct.is_some() {
             eprintln!(
-                "track workers={} slices={} lookahead={depth}",
+                "track workers={} slices={} lookahead={depth} keyint={}",
                 self.workers,
-                self.slices.map_or(1, |n| n.get())
+                self.slices.map_or(1, |n| n.get()),
+                self.keyint
             );
         }
         let mut submitted = std::collections::VecDeque::with_capacity(depth + 1);
@@ -296,7 +297,7 @@ impl Run {
                 eprintln!("residual_q8,{t},{pts},{intra},{small},{large},{chroma}");
             }
             let idr = packet.flags.random_access;
-            let required = !self.inter || t == 0 || t - last_idr >= 60;
+            let required = t == 0 || t - last_idr >= self.keyint;
             if pts.abs_diff(i64::from(t)) > u64::from(self.b_frames)
                 || (idr && pts != i64::from(t))
                 || dts != i64::from(t) - i64::from(self.b_frames > 0) - i64::from(self.pyramid)
@@ -428,14 +429,14 @@ impl Run {
                         "baseline"
                     },
                     "--keyint",
-                    if self.inter { "60" } else { "1" },
+                    &self.keyint.to_string(),
                     "--threads",
                     &threads,
                     "--qp",
                     &qp.to_string(),
                     "--ipratio",
                     "1",
-                    if self.inter {
+                    if self.keyint > 1 {
                         "--no-scenecut"
                     } else {
                         "--no-deblock"
@@ -667,10 +668,15 @@ fn track_formats_preserve_legacy_inputs_and_native_crops() {
     }
 }
 
-fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
-    if !(6..=7).contains(&args.len()) || (args.len() == 7 && args[6] != "--verify") {
+fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
+    let verify = args.len() > 6 && args.last().is_some_and(|v| v == "--verify");
+    if verify {
+        args.pop();
+    }
+    let legacy = args.len() == 7 && args[6] == "--legacy-gop";
+    if args.len() != 6 && !legacy {
         return Err(
-            "--track MODE TOOLS POINT HEIGHT|WIDTHxHEIGHT@FPS FRAMES INPUT [--verify]".into(),
+            "--track MODE TOOLS POINT HEIGHT|WIDTHxHEIGHT@FPS FRAMES INPUT [--legacy-gop] [--verify]".into(),
         );
     }
     let arg = |i: usize| args[i].to_str().ok_or("invalid argument");
@@ -1292,7 +1298,13 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         frames,
         log: File::create("run.log")?,
         vmaf: false,
-        inter: true,
+        keyint: if ip || legacy {
+            60
+        } else {
+            track
+                .recommended_keyframe_interval(interval)
+                .ok_or("frame rate cannot represent the keyframe interval")?
+        },
         tools,
         track,
         b_frames,
@@ -1306,12 +1318,7 @@ fn track(args: Vec<std::ffi::OsString>) -> Result<()> {
         workers,
         preset: String::new(),
     };
-    let fps = run.encode(
-        mode,
-        "stream.264",
-        Some(Path::new(&args[5])),
-        args.len() == 7,
-    )?;
+    let fps = run.encode(mode, "stream.264", Some(Path::new(&args[5])), verify)?;
     println!("encode_fps={fps:.3}");
     Ok(())
 }
@@ -1403,7 +1410,7 @@ fn main() -> Result<()> {
         frames,
         log,
         vmaf: false,
-        inter,
+        keyint: if inter { 60 } else { 1 },
         tools,
         track: EncodingMode::ZeroLatency,
         tuning: Default::default(),

@@ -28,12 +28,29 @@ HEADER = ("mode,clip,point,side,pair,kbps,filler_kbps,wall_fps,cpu_s_per_s,rss_m
 
 AUDITED_HEADER = HEADER[:-1] + ["execution", "sha256"]
 LOOKAHEAD = {"zero": 0, "live": 10, "recording": 40}
+GOP_SECONDS = {"zero": 2, "live": 2, "recording": 4}
 X264_VERSION = "0.165.3222 b35605a"
+
+
+def keyint(mode, fps):
+    """Largest whole-frame spacing that fits the product's time limit."""
+    frames = GOP_SECONDS[mode] * fps.numerator // fps.denominator
+    if not 1 <= frames < 1 << 32:
+        raise ValueError("frame rate cannot represent the keyframe interval")
+    return frames
+
+
+def execution_policy(row, fps):
+    """Strip the verified interval so scheduling can be compared across rates."""
+    policy, _, spacing = (row.get("execution") or "").rpartition("/")
+    if spacing != f"gop{keyint(row['mode'], fps)}":
+        raise ValueError(f"missing or mismatched GOP for {row['mode']} {row['side']}")
+    return policy
 
 
 def add_execution_options(parser):
     parser.add_argument("--execution", choices=("machine", "fixed4"), default="machine",
-                        help="use available CPUs and automatic controls, or replay the four-worker archive")
+                        help="use time-based GOPs and automatic controls, or replay the fixed 60-frame archive")
     parser.add_argument("--x264-threads", type=thread_count,
                         help="override the buffered control with auto or a positive count")
     parser.add_argument("--x264-version", metavar='"VERSION REVISION"',
@@ -100,21 +117,22 @@ def execution_env(args, env):
             "WMEDIA_BENCH_SLICES": str(args.slices)}
 
 
-def execution_tag(args, ours, stream, log):
+def execution_tag(args, ours, stream, log, fps):
     """Read back the actual execution settings for each new quality and speed row."""
+    limit = keyint(args.mode, fps)
     if ours:
-        match = re.search(r"^track workers=(\d+) slices=(\d+) lookahead=(\d+)$", log, re.M)
-        expected = (args.workers, args.slices, LOOKAHEAD[args.mode])
+        match = re.search(r"^track workers=(\d+) slices=(\d+) lookahead=(\d+) keyint=(\d+)$", log, re.M)
+        expected = (args.workers, args.slices, LOOKAHEAD[args.mode], limit)
         if not match or tuple(map(int, match.groups())) != expected:
-            raise ValueError("candidate worker, slice or lookahead mismatch")
-        return f"wmedia/{args.workers}/{args.slices}/{LOOKAHEAD[args.mode]}"
+            raise ValueError("candidate worker, slice, lookahead or GOP mismatch")
+        return f"wmedia/{args.workers}/{args.slices}/{LOOKAHEAD[args.mode]}/gop{limit}"
     if args.mode == "zero":
-        match = re.search(r"^v2\.7\.0 threads=(\d+) slices=4 ", log, re.M)
-        if not match or not 1 <= int(match[1]) <= 4:
+        match = re.search(r"^v2\.7\.0 threads=(\d+) slices=4 keyint=(\d+) ", log, re.M)
+        if not match or not 1 <= int(match[1]) <= 4 or int(match[2]) != limit:
             raise ValueError("unexpected OpenH264 configuration")
-        return f"openh264/auto/{match[1]}/4/0"
+        return f"openh264/auto/{match[1]}/4/0/gop{limit}"
     check_x264_log(log)
-    return x264_tag(stream, args.mode, args.x264_threads, diagnostic=(
+    return x264_tag(stream, args.mode, args.x264_threads, fps, diagnostic=(
         args.no_bframes or args.flat_b or getattr(args, "no_mbtree", False)))
 
 
@@ -129,7 +147,7 @@ def check_x264_log(log):
         raise ValueError("expected x264 High 8-bit 4:2:0")
 
 
-def x264_tag(stream, mode, requested, *, diagnostic=False):
+def x264_tag(stream, mode, requested, fps, *, diagnostic=False):
     # The CLI includes a printable settings record in a user-data SEI. Its
     # options are stable even when threaded ABR produces different pictures.
     match = re.search(rb"x264 - core [^\x00]+", stream[:8192])
@@ -138,19 +156,24 @@ def x264_tag(stream, mode, requested, *, diagnostic=False):
     fields = dict(re.findall(r"\b([a-z0-9_]+)=(\S+)", match[0].decode("ascii")))
     actual, workers = int(fields.get("threads", 0)), int(fields.get("lookahead_threads", -1))
     depth = int(fields.get("rc_lookahead", 0))
+    limit = keyint(mode, fps)
+    if fields.get("keyint") != str(limit):
+        raise ValueError("unexpected x264 GOP")
     if actual < 1 or workers < 0 or (requested != "auto" and int(requested) != actual):
         raise ValueError("unexpected x264 thread count")
     if not diagnostic and (depth != LOOKAHEAD[mode] or fields.get("mbtree") != "1"
                            or fields.get("bframes") != "3" or fields.get("sliced_threads") != "0"):
         raise ValueError("unexpected x264 lookahead, MB-tree, B-frame or threading policy")
-    return f"x264/{requested}/{actual}/{workers}/{depth}/{hashlib.sha256(match[0]).hexdigest()}"
+    return f"x264/{requested}/{actual}/{workers}/{depth}/{hashlib.sha256(match[0]).hexdigest()}/gop{limit}"
 
 
-def check_execution(args, rows):
+def check_execution(args, rows, rates):
     """Reject mismatched inputs before starting a costly confirmation or delay run."""
     for row in rows:
-        tag = row.get("execution", "")
         mode = row["mode"]
+        if row["clip"] not in rates:
+            raise ValueError(f"unknown clip {row['clip']}")
+        tag = "" if args.execution == "fixed4" else execution_policy(row, rates[row["clip"]])
         if args.execution == "fixed4":
             ok = "execution" not in row
         elif row["side"] == "wmedia":
@@ -233,15 +256,16 @@ def geometry_arg(width, height, fps):
 
 
 def command(args, source, height, point, ours, *, width, fps, frames):
+    machine = getattr(args, "execution", None) == "machine"
     if ours:
         return [args.encoder.resolve(), "--track", args.mode, args.tools, point,
-                geometry_arg(width, height, fps), frames, source] + (["--verify"] if args.test == "quality" else [])
+                geometry_arg(width, height, fps), frames, source,
+                *([] if machine else ["--legacy-gop"]), *(["--verify"] if args.test == "quality" else [])]
     if args.mode == "zero":
         cmd = [args.openh264.resolve(), source, height, point, frames]
-        auto = getattr(args, "execution", None) == "machine"
-        if auto or geometry_arg(width, height, fps) != height:
+        if machine or geometry_arg(width, height, fps) != height:
             cmd.extend([width, fps.numerator, fps.denominator])
-        if auto:
+        if machine:
             cmd.append("auto")
         return cmd
     rc = (["--preset", "medium", "--crf", point] if args.mode == "recording" else
@@ -254,7 +278,7 @@ def command(args, source, height, point, ours, *, width, fps, frames):
         extra.append("--no-mbtree")
     count = getattr(args, "x264_threads", "4")
     threading = [] if count == "auto" else ["--threads", int(count)]
-    return ["x264", *rc, *extra, "--profile", "high", *threading, "--keyint", 60,
+    return ["x264", *rc, *extra, "--profile", "high", *threading, "--keyint", keyint(args.mode, fps) if machine else 60,
             "--input-csp", "i420", "--fps", fps, "--input-res", f"{width}x{height}",
             "--frames", frames, "--no-progress", "-o", "stream.264", source]
 
@@ -337,6 +361,20 @@ def check_live_budget(rows, bitrate, fps):
         raise ValueError(f"ABR VBV exceeded at decode index {first}")
 
 
+def check_idrs(stream, frames, limit, *, periodic):
+    """Closed, progressive Annex B streams have one first_mb_in_slice=0 per picture."""
+    # The unsigned Exp-Golomb representation of zero starts with a one bit.
+    # Ignore continuation slices. IDRs have the same coded and display index.
+    pictures = [m[1][0] & 31 for m in re.finditer(rb"\x00\x00\x01(.)[\x80-\xff]", stream, re.S)
+                if m[1][0] & 31 in (1, 5)]
+    idrs = [i for i, kind in enumerate(pictures) if kind == 5]
+    if (len(pictures) != frames or not idrs or idrs[0] != 0
+            or any(b - a > limit for a, b in zip(idrs, idrs[1:] + [frames]))
+            or (periodic and idrs != list(range(0, frames, limit)))):
+        raise ValueError(f"unexpected picture count or IDR spacing for GOP {limit}")
+    return idrs
+
+
 def measure(args, source, height, point, ours, pair, *, width=None, fps=60, frames=120):
     width = width or height*16//9
     with tempfile.TemporaryDirectory() as tmp:
@@ -347,7 +385,10 @@ def measure(args, source, height, point, ours, pair, *, width=None, fps=60, fram
         stream = (cwd / "stream.264").read_bytes()
         tag = []
         if getattr(args, "execution", None) == "machine":
-            tag.append(execution_tag(args, ours, stream, (cwd / "tool.log").read_text()))
+            tag.append(execution_tag(args, ours, stream, (cwd / "tool.log").read_text(), fps))
+            if args.test == "quality":
+                idrs = check_idrs(stream, frames, keyint(args.mode, fps), periodic=args.mode == "zero")
+                print("idr_indices=" + ",".join(map(str, idrs)), file=sys.stderr)
         latency = cwd / "latency.csv"
         times = [""] * 4
         if ours or args.mode == "zero":

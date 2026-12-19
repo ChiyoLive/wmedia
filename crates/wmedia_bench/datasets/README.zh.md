@@ -43,6 +43,19 @@ uv run --no-sync python "$B/tools/corpus.py" verify "$M" --split dev
 
 给 `tracks.py`、`confirm.py` 和 `scorecard.py` 传入 `--manifest "$M" --split dev`。如使用自定义缓存，制备和两种跑分命令都需传入相同的 `--root`。把双方的质量输出存为 `MODE-dev.csv`，标准错误存为 `MODE-dev.log`。在独立目录下用 `join_quality.py "$R" --manifest "$M" --mode "$MODE"` 汇总这 4 条素材。运动集只包含开发素材，使用单独测得的对照结果。
 
+### 连续多 GOP 开发集
+
+[清单](gop-dev.csv)和[锁文件](gop-dev.lock.csv)从已有开发集的 7 个源视频各取约 16 秒连续画面，与原片段不重叠。每段至少覆盖 8 个直播周期或 4 个录制周期，只在开始时启动编码器、末尾排空一次。共增加 5,200 帧，没有新增独立作品。与主清单 31 段、运动集 4 段分别报告。
+
+| 原始帧率 | 每段帧数 | 片段 |
+|---|---:|---|
+| 60 | 960 | cdef-dance-long、freedoom-long、mini-metro-long、shaka-apex-long |
+| 30 | 480 | ileheart-milk-crown-long |
+| 30000/1001 | 480 | quizknock-long |
+| 25 | 400 | omuomu-long |
+
+沿用上方运动集的命令，将 `M` 设为 `"$B/datasets/gop-dev.csv"`，结果写到新目录。使用原缓存即可复用已校验的源视频。帧数、裁剪和帧率由锁文件提供。Live 延迟探测也要传入 `--manifest "$M" --split dev`。详见[关键帧间隔规则](../results/tracks_protocol.md#keyframe-intervals)。
+
 ### 动画与桌面开发复核
 
 独立的[清单](animation-screen-dev.csv)和[锁文件](animation-screen-dev.lock.csv)记录两段新的 AOM 素材。先锁定候选参数，再用这两段做一次对照。沿用上述流程，设置 `M="$B/datasets/animation-screen-dev.csv"` 并使用独立的输出目录。两段均截取开头 120 帧，保留原始 1920×1080 分辨率和帧率，不做裁剪。单列各段结果，看过结果后按开发数据处理。仓库仅分发元数据。
@@ -70,7 +83,7 @@ uv run --no-sync python "$B/tools/corpus.py" verify "$M" --split dev
 按测量目的选长度。`split` 决定能否用于调参，和长度无关。
 
 - 固定回归和快速筛选保留 120 帧。60 fps 下为 2 秒，30 fps 下为 4 秒。AOM 短序列也保留原窗口，不用循环或补帧延长。
-- 持续码率控制使用 [10–30 秒连续直播画面](../results/native_inputs.md)。本批取 600 帧，60 fps 下为 10 秒，30 fps 下为 20 秒。用 `--frames 600` 一次送完，启动和排空各计一次。更长的场景切换或码率阶跃实验可以另取长窗，沿用同一作品的分组。
+- 持续码率控制使用 [10–30 秒连续直播画面](../results/native_inputs.md)。主清单的长片段取 600 帧，60 fps 下为 10 秒，30 fps 下为 20 秒。用 `--frames 600` 一次送完，启动和排空各计一次。更长的场景切换或码率阶跃实验可以另取长窗，沿用同一作品的分组。
 - 编码和测量沿用锁定的回放帧率。`omuomu` 使用 `--format 1280x720@25`，`ikiru` 和 `quizknock` 使用 `--format 1920x1080@30000/1001`。不同帧率和时长分开报告。
 
 600 帧的开发片段覆盖驾驶和 Apex 直播剪辑（`shaka-driving`、`shaka-apex`）、虚拟主播游戏合成（`requiem`）和低运动杂谈（`ohka-art`）。前两段由同一位主播录制，均留在开发集。`pukey-goddess` 留作验证，使用不同的主播和画面布局。

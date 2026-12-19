@@ -116,6 +116,9 @@ def main(argv=None):
     formats = {"execution" in r for r in table.values()}
     if len(formats) > 1 or (True in formats and args.pin_history):
         parser.error("cannot mix automatic and historical rows, replay archives with --execution fixed4")
+    if True in formats:
+        for row in table.values():
+            tracks.execution_policy(row, tracks.rate(manifest[row["clip"]]["fps"]))
 
     def curves(path, output):
         with (folder / output).open("w") as out:

@@ -17,6 +17,24 @@ pub enum EncodingMode {
 }
 
 impl EncodingMode {
+    /// Maximum IDR spacing in frames for the constant-rate product presets.
+    ///
+    /// Round down to stay within two seconds for streaming or four seconds
+    /// for recording. Returns `None` if no whole frame fits or the result
+    /// exceeds `u32`. Pass this explicitly to the encoder constructor.
+    pub fn recommended_keyframe_interval(
+        self,
+        frame_interval: wmedia_core::TimeBase,
+    ) -> Option<u32> {
+        let seconds = match self {
+            Self::ZeroLatency | Self::Live => 2,
+            Self::Recording => 4,
+        };
+        let (ticks, scale) = frame_interval.ratio();
+        let frames = seconds * u64::from(scale) / u64::from(ticks);
+        u32::try_from(frames).ok().filter(|&n| n != 0)
+    }
+
     /// Future frames needed before steady-state output.
     pub const fn lookahead(self) -> usize {
         match self {
@@ -24,6 +42,36 @@ impl EncodingMode {
             Self::Live => 10,
             Self::Recording => 40,
         }
+    }
+}
+
+#[test]
+fn keyframe_limits_use_the_exact_frame_interval() {
+    use wmedia_core::TimeBase;
+    for (num, den, streaming, recording) in [
+        (25, 1, 50, 100),
+        (30, 1, 60, 120),
+        (60, 1, 120, 240),
+        (30000, 1001, 59, 119),
+        (60000, 1001, 119, 239),
+    ] {
+        let interval = TimeBase::new(den, num).unwrap();
+        for mode in [EncodingMode::ZeroLatency, EncodingMode::Live] {
+            assert_eq!(
+                mode.recommended_keyframe_interval(interval),
+                Some(streaming)
+            );
+        }
+        assert_eq!(
+            EncodingMode::Recording.recommended_keyframe_interval(interval),
+            Some(recording)
+        );
+    }
+    for interval in [TimeBase::new(5, 1), TimeBase::new(1, u32::MAX)] {
+        assert_eq!(
+            EncodingMode::Recording.recommended_keyframe_interval(interval.unwrap()),
+            None
+        );
     }
 }
 

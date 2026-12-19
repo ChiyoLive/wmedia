@@ -126,17 +126,19 @@ flowchart TD
 
 **Live 是默认设计重心**。在有限的 CPU、内存和延迟预算下，尽量用更少的码率保留画质。实时通话不决定直播的缓存上限。三条主线共用编码引擎，每条固定一个对照。
 
-| 场景 | 唯一对照 | 帧策略 |
-|---|---|---|
-| ZeroLatency | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，当帧返回 |
-| Live | x264 veryfast，High，受 VBV 约束 | 对齐 10 帧前视。包含重排的出包延迟按帧数计，不超过同工况的 x264 veryfast |
-| Recording | x264 medium，High，CRF | 对齐 40 帧前视。更长前视单列为实验 |
+| 场景 | 唯一对照 | 帧策略 | GOP 上限 |
+|---|---|---|---|
+| ZeroLatency | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，当帧返回 | 2 秒 |
+| Live | x264 veryfast，High，受 VBV 约束 | 对齐 10 帧前视。包含重排的出包延迟按帧数计，不超过同工况的 x264 veryfast | 2 秒 |
+| Recording | x264 medium，High，CRF | 对齐 40 帧前视。更长前视单列为实验 | 4 秒 |
+
+按输入的精确帧率计算 IDR 间隔上限，向下取整到整帧。60 fps 时，直播和录制上限分别为 120 帧和 240 帧。遇到场景切换可以提前插入 IDR。
 
 [验收协议](crates/wmedia_bench/results/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程，OpenH264 使用自动线程和四个固定切片。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
 
 使用[锁定的公开测试集](crates/wmedia_bench/datasets/README.zh.md)检查改进能否推广到不同内容。同源和相关内容留在同一划分内。使用开发集调优，用固定素材检查回归。任何测量点缺失都判该曲线失败，包括编码器耗尽 VBV 预算的情况。各条素材独立判定。
 
-[Apple M1 的 mac-dev3 评测](crates/wmedia_bench/results/diagnostics/machine.md)覆盖 31 段回归和开发素材，以及 4 段运动素材。[对照启用自动线程](crates/wmedia_bench/results/diagnostics/threads.md)后，CLI 的 4 个工作线程、4 个切片配置在 ZeroLatency、Live、Recording 上分别有 30/35、15/35、9/35 段通过全部检查。8 个工作线程、8 个切片配置分别通过 30、20、6 段。两套配置的 Live 延迟和 Recording 速度均逐点通过。下列历史评测保留当时的线程设置和验收规则。
+[Apple M1 的固定 60 帧 GOP 评测](crates/wmedia_bench/results/diagnostics/machine.md)覆盖 31 段回归和开发素材，以及 4 段运动素材。[对照启用自动线程](crates/wmedia_bench/results/diagnostics/threads.md)后，CLI 的 4 个工作线程、4 个切片配置在 ZeroLatency、Live、Recording 上分别有 30/35、15/35、9/35 段通过全部检查。8 个工作线程、8 个切片配置分别通过 30、20、6 段。两套配置的 Live 延迟和 Recording 速度均逐点通过。下列历史评测保留当时的线程设置和验收规则。
 
 [Apple M1 的 mac-dev2 评测](crates/wmedia_bench/results/diagnostics/dev2.md)使用 31 条回归和开发素材。ZeroLatency、Live 和 Recording 同时通过速度和画质的条数从[上一轮的 23、18、2](crates/wmedia_bench/results/diagnostics/m1.md)增加到 27、20、2。ZeroLatency 有两条速度不足，另有两条的 OpenH264 对照出现重复码流。Live 的 11 条画质失败素材都没有达到 SSIM 要求。Recording 的 SSIM 等质码率差中位数从 +30.51% 降到 +26.80%。另选 4 条高运动开发素材，三种模式分别通过 0、1、0 条。[单线程 I/P 对照](crates/wmedia_bench/results/diagnostics/ip-results.md)分别检查预测、编码效率和码控。这些评测均未使用验证集和最终测试集。
 
