@@ -1,6 +1,6 @@
 # mac-dev3 on Apple M1 with automatic controls
 
-[Threading and latency](threads.md) · [Protocol](../tracks_protocol.md) · [Preset](../../presets/mac-dev3.json)
+[Threading and latency](threads.md) · [Protocol](../tracks_protocol.md) · [Preset](../../presets/mac-dev3.json) · [rusty_h264 comparison](rusty-tracks.md)
 
 The release CLI reproduced the benchmark's 4×4 output and the archived candidate stream at all 421 operating points. Both wmedia schedules passed all 141 Live packet-delay checks and all 140 immediate-output checks in ZeroLatency. All candidate reconstructions matched independent decoding. These are regression and development results. They cannot establish performance on unseen inputs.
 
