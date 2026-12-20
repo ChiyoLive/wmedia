@@ -1,5 +1,7 @@
 # wmedia_bench
 
+The [Recording scene-cut investigation](results/recording_scene_cuts.md) reproduces a missed hard cut with synthetic I420 frames and outlines a fix for B groups spanning the boundary.
+
 The [Windows follow-up measurements](results/windows_followup/README.md) compare both optimization passes on Ryzen 7 6800H and Core i5-13400F, including the optional P subpartition search.
 
 See the [Windows shared prediction measurements](results/windows_shared/README.md) for AVX2 Intra8×8 and B-picture scoring results against the macOS merge.
