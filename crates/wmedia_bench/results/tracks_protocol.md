@@ -104,7 +104,14 @@ python3 "$B/tools/scorecard.py" "$R" --mode live --split regression --split dev 
 python3 "$B/tools/headroom.py" "$R" > "$R/headroom.csv"
 ```
 
-For the motion or continuous GOP extension, use one directory per manifest, mode and execution policy. Select `M="$B/datasets/motion-dev.csv"` or `M="$B/datasets/gop-dev.csv"`. Run only `--split dev`. Pass `--manifest "$M"` to the quality driver, join, delay, confirmation and scorecard. If the cache differs, also pass `--root "$CACHE"` to the quality driver, delay and confirmation. The main Mini Metro extension applies only to its original window. Check overlap separately on each new window.
+For the motion or continuous GOP extension, use one directory per manifest, mode and execution policy. Select `M="$B/datasets/motion-dev.csv"` or `M="$B/datasets/gop-dev.csv"`. Run only `--split dev`. Pass `--manifest "$M"` to the quality driver, join, delay, confirmation and scorecard. If the cache differs, also pass `--root "$CACHE"` to the quality driver, delay and confirmation.
+
+The motion set needs no extension. In the continuous set, the nominal Live curves for `mini-metro-long` had disjoint SSIM ranges under both candidate schedules. Before the Live join for this set, include the following point in its own `extension.csv`. Keep all four original points. This brings the continuous Live comparison to 29 points per side.
+
+```sh
+python3 "$B/tools/tracks.py" live quality --preset mac-dev3 --manifest "$B/datasets/gop-dev.csv" \
+  --split dev --clip mini-metro-long --half-rate > "$R/extension.csv" 2> "$R/extension.log"
+```
 
 For Recording and ZeroLatency omit the Live extension and delay probe. Supply `--openh264 "$D/ohbench"` to both ZeroLatency encodes and confirmation. The manual `screen` command below takes three pairs at one point per clip. A guarded confirmation takes three pairs at each point. Repeat the weakest point per clip, all six regression ladders, previously sensitive points and all split or borderline decisions. Keep every original result.
 
@@ -148,4 +155,13 @@ The [archived comparison](tracks_bframes.csv) includes the corresponding default
 
 ## IDR and inter bytes
 
-Run `python3 crates/wmedia_bench/tools/picture_cost.py crates/wmedia_bench/results/tracks_quality.csv "$D" > costs.csv`. The driver re-encodes each wmedia point and verifies its SHA-256 before summing packet lengths by IDR flag. Reject incomplete runs. All Annex B overhead stays with its access unit. Compare with [the recorded split](tracks_cost.csv). Use the original full-stream rates for acceptance.
+Use the verified quality table for one schedule and the same preset, manifest, inputs and worker settings. For the continuous development windows and the four-worker CLI configuration run
+
+```sh
+python3 "$B/tools/picture_cost.py" "$R/quality.csv" --preset mac-dev3 --workers 4 --slices 4 \
+  --split dev --manifest "$B/datasets/gop-dev.csv" --root "$GOP_CACHE" --details > "$R/costs.csv"
+```
+
+For the machine defaults omit both overrides. For the main set use `--split regression --split dev` and the main manifest and cache. The driver re-encodes each wmedia point and verifies its execution settings and SHA-256 before summing packet lengths by IDR flag. Inter bytes include the B pictures. All Annex B overhead stays with its access unit. Reject incomplete runs and use the original full-stream rates for acceptance.
+
+To reproduce the [original 60-frame breakdown](tracks_cost.csv) run `python3 crates/wmedia_bench/tools/picture_cost.py crates/wmedia_bench/results/tracks_quality.csv "$D" > costs.csv` without a preset.
