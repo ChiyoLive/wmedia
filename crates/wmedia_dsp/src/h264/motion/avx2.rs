@@ -1486,7 +1486,7 @@ fn cross<const N: usize>(src: Plane8<'_>, r: Window<'_>) -> [u32; N] {
         sums.map(|v| _mm_add_epi64(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v)));
     let mut out = [0; N];
     out[0] = _mm_cvtsi128_si32(sums[0]) as u32;
-    for (pair, v) in out[1..].chunks_exact_mut(2).zip(&sums[1..]) {
+    for (pair, v) in out[1..].as_chunks_mut::<2>().0.iter_mut().zip(&sums[1..]) {
         pair[0] = _mm_cvtsi128_si32(*v) as u32;
         pair[1] = _mm_extract_epi32::<2>(*v) as u32;
     }
