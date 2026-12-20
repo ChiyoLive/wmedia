@@ -1639,6 +1639,77 @@ fn live_transition_credit_keeps_an_affordable_motion_burst_at_its_normal_qp() {
 }
 
 #[test]
+fn recording_cuts_before_reordering_even_when_the_histogram_is_unchanged() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let encode = |cut: i64, max_b, force: bool, flash: bool| {
+        let mut enc = H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            96,
+            RateControl::Crf(27),
+            CodingTools {
+                entropy: Entropy::Cabac,
+                mode_decision: true,
+                variance_aq: true,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        enc.set_encoding_mode(EncodingMode::Recording).unwrap();
+        enc.set_rdo(true).unwrap();
+        enc.set_mb_tree(true).unwrap();
+        enc.set_max_b_frames(max_b).unwrap();
+        let mut pool = FramePool::new(size(), 14).unwrap();
+        for t in 0..14 {
+            if force && t == cut {
+                enc.request_idr();
+            }
+            let mut frame = pool.try_acquire().unwrap();
+            let (data, stride) = frame.plane_mut(0).unwrap();
+            let new = t == cut || (!flash && t > cut);
+            for (y, row) in data.chunks_mut(stride).take(18).enumerate() {
+                for (x, pixel) in row[..32].iter_mut().enumerate() {
+                    let dark = if new { y < 9 } else { x < 16 };
+                    *pixel = if dark { 48 } else { 192 } + (t % 2) as u8 * 12;
+                }
+            }
+            let mut frame = frame.freeze();
+            frame.pts = Some(Timestamp {
+                ticks: t,
+                time_base: time(),
+            });
+            enc.send(frame).unwrap();
+        }
+        enc.finish().unwrap();
+        let mut packets = Vec::new();
+        while let Output::Ready(p) = enc.receive().unwrap() {
+            assert_eq!(p.timing.dts, Some(packets.len() as i64 - 1));
+            if p.flags.random_access {
+                assert_eq!(p.timing.pts, Some(packets.len() as i64));
+            }
+            packets.push((p.timing.pts.unwrap(), p.flags.random_access, p.data));
+        }
+        assert_eq!(packets.len(), 14);
+        packets
+    };
+    for max_b in [1, 3] {
+        for cut in 4..=7 {
+            let packets = encode(cut, max_b, false, false);
+            assert!(packets[cut as usize].1, "cut={cut}, max_b={max_b}");
+            // Reordering, temporal AQ and motion search must all see the
+            // same boundary as an explicit random access request.
+            assert_eq!(packets, encode(cut, max_b, true, false));
+        }
+        for (cut, flash) in [(5, true), (13, false)] {
+            let packets = encode(cut, max_b, false, flash);
+            assert!(packets[1..].iter().all(|p| !p.1));
+        }
+    }
+}
+
+#[test]
 fn live_layout_change_stops_reordering_and_requires_a_stable_successor() {
     use wmedia_h264_enc::{CodingTools, Entropy};
     let run = |enabled, returns: bool, rate_step| {

@@ -380,6 +380,15 @@ pub(super) struct Tree {
 }
 
 impl Admission {
+    // A successor confirmed the newest picture is an IDR. Keep its image
+    // as the sole possible predecessor and discard links to the old scene.
+    pub(super) fn start_scene(&mut self, newest: &mut Field) {
+        debug_assert!(newest.offsets.is_empty());
+        newest.links.clear();
+        newest.costs = [0; 4];
+        self.available = self.available.min(1);
+    }
+
     pub(super) fn analyze(&mut self, frame: &Frame<Yuv420p>, options: AnalysisOptions) -> Field {
         let AnalysisOptions {
             boundary,

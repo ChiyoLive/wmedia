@@ -165,6 +165,48 @@ impl Preview {
             && next
                 .is_some_and(|n| !n.force && n.rate.is_none() && current.distance(&n.preview) <= 4)
     }
+
+    // A cut with similar histograms changes the layout in both directions.
+    // Require an isolated jump, allowing some motion in the new scene.
+    fn layout_cut(&self, prior: Option<&Self>, current: &Self, next: &Self) -> bool {
+        let jump = self.distance(current);
+        if jump < LARGE_CHANGE
+            || current.distance(next) * 3 > jump
+            || prior.is_some_and(|p| p.distance(self) * 2 > jump)
+            || self.cut(current)
+        {
+            return false;
+        }
+        // Discount global exposure steps. A flash returning to the old
+        // scene fails the successor test, its return fails the prior test.
+        let bias: i32 = self
+            .luma
+            .iter()
+            .zip(&current.luma)
+            .map(|(&a, &b)| i32::from(a) - i32::from(b))
+            .sum();
+        if bias.unsigned_abs() * 2 > jump * (W * H) as u32 {
+            return false;
+        }
+        // Reject abrupt pans when a small translation explains most of
+        // the change. Only search the preview on the rare candidate jump.
+        for dy in 0..=4 {
+            for dx in 0..=4 {
+                let mut error = 0;
+                for y in 0..H - 4 {
+                    let a = (y + 2) * W + 2;
+                    let b = (y + dy) * W + dx;
+                    for x in 0..W - 4 {
+                        error += u32::from(self.luma[a + x].abs_diff(current.luma[b + x]));
+                    }
+                }
+                if 2 * error < jump * ((W - 4) * (H - 4)) as u32 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 struct Entry {
@@ -226,6 +268,25 @@ impl Lookahead {
         self.earlier_pts = self.last_pts;
         self.last_pts = pts;
         let preview = Preview::new(&frame);
+        // The last queued picture now has a successor. Confirm a layout
+        // change before it can be selected as a B picture or future anchor.
+        if self.mode == EncodingMode::Recording && !force && self.next_rate.is_none() {
+            let mut tail = self.queue.iter_mut().rev();
+            if let (Some(current), Some(old)) = (tail.next(), tail.next())
+                && !current.force
+                && current.rate.is_none()
+                && old.preview.layout_cut(
+                    tail.next().map(|e| &e.preview),
+                    &current.preview,
+                    &preview,
+                )
+            {
+                current.force = true;
+                if let Some(tree) = &mut self.tree {
+                    tree.input.start_scene(&mut current.analysis);
+                }
+            }
+        }
         let analysis = self
             .tree
             .as_mut()
@@ -1058,6 +1119,31 @@ impl H264Encoder {
             .as_ref()
             .map_or(usize::from(self.ready.is_some()), |l| l.queue.len())
     }
+}
+
+#[test]
+fn recording_layout_cut_rejects_translation_exposure_and_continuous_motion() {
+    let preview = |sample: fn(usize, usize) -> u8| {
+        let mut hist = [0; 16];
+        let luma = std::array::from_fn(|i| {
+            let value = sample(i % W, i / W);
+            hist[usize::from(value / 16)] += 1;
+            value
+        });
+        Preview { luma, hist }
+    };
+    let old = preview(|x, _| (x % 8) as u8 * 24);
+    let pan = preview(|x, _| ((x + 2) % 8) as u8 * 24);
+    let exposure = preview(|x, _| (x % 8) as u8 * 24 + 48);
+    let new = preview(|_, y| (y % 8) as u8 * 24);
+    for candidate in [&pan, &exposure] {
+        assert!(old.distance(candidate) >= LARGE_CHANGE);
+        assert!(!old.cut(candidate));
+        assert!(!old.layout_cut(None, candidate, candidate));
+    }
+    assert!(old.layout_cut(None, &new, &new));
+    assert!(!old.layout_cut(Some(&pan), &new, &new));
+    assert!(!old.layout_cut(None, &new, &pan));
 }
 
 #[test]
