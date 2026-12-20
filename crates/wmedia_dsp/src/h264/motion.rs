@@ -1640,6 +1640,51 @@ fn luma_edge_matches_individual_lines() {
 }
 
 #[test]
+fn strong_edge_uses_independent_sides_and_strict_thresholds() {
+    // At QP 32, alpha = 32, beta = 9 and the wide filter needs a
+    // boundary difference below 10. Mix all paths in the same vector.
+    let lines = [
+        [92, 92, 99, 100, 109, 110, 117, 117],
+        [92, 91, 99, 100, 109, 110, 117, 117],
+        [92, 92, 99, 100, 109, 110, 118, 117],
+        [92, 92, 99, 100, 110, 111, 117, 117],
+        [92, 92, 99, 100, 132, 133, 138, 138],
+        [92, 92, 91, 100, 109, 110, 117, 117],
+        [92, 92, 99, 100, 109, 118, 117, 117],
+        [255, 250, 247, 247, 248, 255, 255, 255],
+    ];
+    for vertical in [true, false] {
+        let stride = if vertical { 8 } else { 16 };
+        let mut input = [0; 128];
+        let mut expected = input;
+        for j in 0..16 {
+            let mut line = lines[j % 8];
+            if j >= 8 {
+                line.reverse();
+            }
+            let index = |i| {
+                if vertical {
+                    j * stride + i
+                } else {
+                    i * stride + j
+                }
+            };
+            for i in 0..8 {
+                input[index(i)] = line[i];
+            }
+            super::deblock(&mut line, 32, 4, false);
+            for i in 0..8 {
+                expected[index(i)] = line[i];
+            }
+        }
+        DspFns::detect()
+            .luma_edge(&mut input, stride, vertical, 32, [4; 4])
+            .unwrap();
+        assert_eq!(input, expected);
+    }
+}
+
+#[test]
 fn luma_edge_rejects_invalid_inputs_without_writes() {
     let dsp = DspFns::detect();
     for vertical in [false, true] {
