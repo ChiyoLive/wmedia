@@ -111,6 +111,7 @@ pub struct DspFns {
     intra4_sad: Option<Intra4Search>,
     intra4_satd: Option<Intra4Search>,
     intra8_angles: Option<Intra8Angles>,
+    sad_mb: fn(&Luma16, &Luma16) -> [u32; 4],
     rms_mb: fn(&Luma16, &Luma16) -> [u32; 4],
     satd8: fn(&Pixels8, &Pixels8) -> u32,
     intra8_satd: Intra8Satd,
@@ -149,6 +150,7 @@ static SCALAR: DspFns = DspFns {
     intra4_sad: None,
     intra4_satd: None,
     intra8_angles: None,
+    sad_mb,
     rms_mb,
     satd8,
     intra8_satd,
@@ -674,6 +676,12 @@ impl DspFns {
         self.satd_16x16(source, &flat).iter().sum()
     }
 
+    /// Sum absolute differences independently for each 8×8 quadrant in raster order.
+    #[inline]
+    pub fn sad_16x16(&self, source: &Luma16, prediction: &Luma16) -> [u32; 4] {
+        (self.sad_mb)(source, prediction)
+    }
+
     /// Root mean square error times 64, rounded down independently for
     /// each 8×8 quadrant in raster order. The scale matches the sample
     /// count so a constant difference has the same cost as its SAD.
@@ -798,6 +806,49 @@ fn predict_mb(r: Window<'_>, dst: &mut Luma16) {
         for (x, pixel) in line.iter_mut().enumerate() {
             *pixel = r.luma::<true>(x, y) as u8;
         }
+    }
+}
+
+fn sad_mb(a: &Luma16, b: &Luma16) -> [u32; 4] {
+    std::array::from_fn(|q| {
+        let x = q % 2 * 8;
+        let y = q / 2 * 8;
+        let mut lanes = [0u32; 8];
+        for row in y..y + 8 {
+            for (i, v) in lanes.iter_mut().enumerate() {
+                *v += u32::from(a[row][x + i].abs_diff(b[row][x + i]));
+            }
+        }
+        lanes.iter().sum()
+    })
+}
+
+#[test]
+fn quadrant_errors_match_integer_reference() {
+    let dsp = DspFns::detect();
+    let check = |a: &Luma16, b: &Luma16| {
+        assert_eq!(dsp.sad_16x16(a, b), sad_mb(a, b));
+        assert_eq!(dsp.scaled_rms_16x16(a, b), rms_mb(a, b));
+    };
+    for v in 0..=255u8 {
+        let mut src = [[v; 16]; 16];
+        check(&src, &[[0; 16]; 16]);
+        src[0][8] = v.saturating_sub(1);
+        src[8][0] = v.saturating_add(1);
+        src[15][15] = 255 - v;
+        check(&src, &[[0; 16]; 16]);
+    }
+    let mut state = 317u32;
+    let mut block = || {
+        std::array::from_fn(|_| {
+            std::array::from_fn(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+        })
+    };
+    for _ in 0..1024 {
+        check(&block(), &block());
     }
 }
 

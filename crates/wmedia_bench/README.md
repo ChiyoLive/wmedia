@@ -1,5 +1,7 @@
 # wmedia_bench
 
+See the [Windows shared prediction measurements](results/windows_shared/README.md) for AVX2 Intra8×8 and B-picture scoring results against the macOS merge.
+
 Use `--tools zero-realtime` on the zero track to enable the [ZeroLatency motion policy](results/zero_realtime/README.md). For the [faster search and slice scheduling](results/zero_rows/README.md) use `--tools zero-fast` on that same track. The original `modes` control is unchanged. Add `--point-deltas` to `tools/report.py` to append both measured bitrates, relative bitrate change and absolute score differences at each paired setting. This leaves the BD-rate and speed checks unchanged.
 
 The [current protocol](results/tracks_protocol.md) requires at least 90% of the same-machine control throughput at every point and at most +10% BD-rate on each metric per clip. ZeroLatency uses OpenH264 and must return each picture immediately. Live also checks packet delay in frames against x264 veryfast. Match reference lookahead at 0, 10 and 40 future pictures. The track drivers default to whole-machine comparisons. Both sides use [time-based GOP limits](results/tracks_protocol.md#keyframe-intervals) of two seconds for ZeroLatency and Live and four seconds for Recording. Run the [seven continuous windows](datasets/gop-dev.csv) separately. Use `--execution fixed4` for the original four-worker, 60-frame protocol. The [rusty_h264 runs](results/diagnostics/protocol.md#compare-all-three-tracks-to-rusty_h264) are separate diagnostics. Archived scores retain their original gates.

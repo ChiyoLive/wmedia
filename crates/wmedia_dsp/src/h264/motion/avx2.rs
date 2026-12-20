@@ -1,6 +1,6 @@
 //! AVX2 prediction, motion costs and quantization. Interpolation follows
 //! H.264 §8.4.2.2.1–2. Transform and rounding match the scalar DSP functions.
-use super::{Block, Chroma8, DspFns, Luma16, Plane8, Quant4, Sampling, Window};
+use super::{Block, Chroma8, DspFns, Luma16, Pixels8, Plane8, Quant4, Sampling, Window};
 use std::arch::x86_64::*;
 
 pub(super) static TABLE: DspFns = DspFns {
@@ -64,6 +64,11 @@ pub(super) static TABLE: DspFns = DspFns {
     levels,
     candidates,
     cost_mb,
+    // SAFETY: TABLE requires AVX2. Each input has a fixed, complete extent.
+    sad_mb: |a, b| unsafe { sad_mb(a, b) },
+    rms_mb: |a, b| unsafe { rms_mb(a, b) },
+    satd8: |a, b| unsafe { satd8(a, b) },
+    intra8_satd: |src, top, left, dc| unsafe { intra8_satd(src, top, left, dc) },
     cost_dc: |a, b| {
         // SAFETY: TABLE is only reachable after runtime AVX2 detection.
         unsafe { satd::<true>(a, b) }
@@ -547,6 +552,125 @@ fn hadamard([a, b, c, d]: Stripe) -> Stripe {
         _mm256_sub_epi16(s, t),
         _mm256_sub_epi16(u, v),
     ]
+}
+
+// H8 down columns, then across rows. Each register pairs rows i and
+// i+4. The final coefficient magnitude is bounded by 64 * 255.
+#[target_feature(enable = "avx2")]
+fn hadamard_rows(mut v: __m256i) -> __m256i {
+    // Each butterfly adds the swapped pair to [a, -b].
+    let sign = _mm256_setr_epi16(1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1);
+    let swap = _mm256_shufflehi_epi16::<0xb1>(_mm256_shufflelo_epi16::<0xb1>(v));
+    v = _mm256_add_epi16(swap, _mm256_sign_epi16(v, sign));
+    let sign = _mm256_setr_epi16(1, 1, -1, -1, 1, 1, -1, -1, 1, 1, -1, -1, 1, 1, -1, -1);
+    v = _mm256_add_epi16(_mm256_shuffle_epi32::<0xb1>(v), _mm256_sign_epi16(v, sign));
+    let sign = _mm256_setr_epi16(1, 1, 1, 1, -1, -1, -1, -1, 1, 1, 1, 1, -1, -1, -1, -1);
+    _mm256_add_epi16(_mm256_shuffle_epi32::<0x4e>(v), _mm256_sign_epi16(v, sign))
+}
+
+#[target_feature(enable = "avx2")]
+fn paired_rows(a: &[u8; 8], b: &[u8; 8]) -> __m256i {
+    let row = |r: &[u8; 8]| _mm_cvtsi64_si128(i64::from_le_bytes(*r));
+    _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(row(a), row(b)))
+}
+
+#[target_feature(enable = "avx2")]
+fn spectrum(rows: Stripe) -> Stripe {
+    hadamard(rows).map(|v| {
+        let low = _mm256_permute2x128_si256::<0x00>(v, v);
+        let high = _mm256_permute2x128_si256::<0x11>(v, v);
+        let sign = _mm256_set_m128i(_mm_set1_epi16(-1), _mm_set1_epi16(1));
+        hadamard_rows(_mm256_add_epi16(low, _mm256_sign_epi16(high, sign)))
+    })
+}
+
+#[target_feature(enable = "avx2")]
+fn magnitude8(coeff: Stripe) -> i32 {
+    let [a, b, c, d] = coeff.map(|v| _mm256_madd_epi16(_mm256_abs_epi16(v), _mm256_set1_epi16(1)));
+    sum_i32(_mm256_add_epi32(
+        _mm256_add_epi32(a, b),
+        _mm256_add_epi32(c, d),
+    ))
+}
+
+#[target_feature(enable = "avx2")]
+fn satd8(a: &Pixels8, b: &Pixels8) -> u32 {
+    let diff = std::array::from_fn(|i| {
+        _mm256_sub_epi16(paired_rows(&a[i], &a[i + 4]), paired_rows(&b[i], &b[i + 4]))
+    });
+    (magnitude8(spectrum(diff)) as u32 + 2) / 4
+}
+
+#[target_feature(enable = "avx2")]
+fn intra8_satd(src: &Pixels8, top: [u8; 8], left: [u8; 8], dc: u8) -> [u32; 3] {
+    let coeff = spectrum(std::array::from_fn(|i| paired_rows(&src[i], &src[i + 4])));
+    let total = magnitude8(coeff);
+    // Repeating a row or column changes only the corresponding DC axis.
+    // Pack the first row and first column in the low and high lanes.
+    let [a, b, c, d] = coeff;
+    let col = _mm256_unpacklo_epi32(_mm256_unpacklo_epi16(a, b), _mm256_unpacklo_epi16(c, d));
+    let col = _mm_unpacklo_epi64(
+        _mm256_castsi256_si128(col),
+        _mm256_extracti128_si256::<1>(col),
+    );
+    let axes = _mm256_inserti128_si256::<1>(a, col);
+    let edge = _mm256_slli_epi16::<3>(hadamard_rows(paired_rows(&top, &left)));
+    let delta = _mm256_sub_epi16(
+        _mm256_abs_epi16(_mm256_sub_epi16(axes, edge)),
+        _mm256_abs_epi16(axes),
+    );
+    let pairs = _mm256_madd_epi16(delta, _mm256_set1_epi16(1));
+    let halves = _mm256_add_epi32(pairs, _mm256_srli_si256::<8>(pairs));
+    let sums = _mm256_add_epi32(halves, _mm256_srli_si256::<4>(halves));
+    let mean = _mm256_extract_epi16::<0>(axes);
+    let dc_delta = (mean - 64 * i32::from(dc)).abs() - mean;
+    [
+        _mm256_extract_epi32::<0>(sums),
+        _mm256_extract_epi32::<4>(sums),
+        dc_delta,
+    ]
+    .map(|diff| (total + diff + 2) as u32 / 4)
+}
+
+#[target_feature(enable = "avx2")]
+fn sad_mb(a: &Luma16, b: &Luma16) -> [u32; 4] {
+    let mut sum = _mm256_setzero_si256();
+    for i in 0..8 {
+        let rows = |src: &Luma16| _mm256_set_m128i(load(&src[i + 8]), load(&src[i]));
+        sum = _mm256_add_epi32(sum, _mm256_sad_epu8(rows(a), rows(b)));
+    }
+    let packed = _mm256_permutevar8x32_epi32(sum, _mm256_setr_epi32(0, 2, 4, 6, 0, 0, 0, 0));
+    // SAFETY: four raster-order u32 SADs fill the low 128 bits.
+    unsafe { std::mem::transmute::<__m128i, [u32; 4]>(_mm256_castsi256_si128(packed)) }
+}
+
+// Sum squared residuals in each half row before reducing the four quadrants.
+#[target_feature(enable = "avx2")]
+fn rms_mb(a: &Luma16, b: &Luma16) -> [u32; 4] {
+    let half = |start: usize| {
+        let mut sum = _mm256_setzero_si256();
+        for y in start..start + 8 {
+            let d = _mm256_sub_epi16(
+                _mm256_cvtepu8_epi16(load(&a[y])),
+                _mm256_cvtepu8_epi16(load(&b[y])),
+            );
+            sum = _mm256_add_epi32(sum, _mm256_madd_epi16(d, d));
+        }
+        sum
+    };
+    let pairs = _mm256_hadd_epi32(half(0), half(8));
+    let sums = _mm256_hadd_epi32(pairs, pairs);
+    let q = _mm_unpacklo_epi32(
+        _mm256_castsi256_si128(sums),
+        _mm256_extracti128_si256::<1>(sums),
+    );
+    // The radicand is an exact integer <= 16320². A non-square root
+    // is more than 1/32641 from an integer, far beyond f64 rounding
+    // error. Truncation thus matches isqrt, including perfect squares.
+    let scaled = _mm256_cvtepi32_pd(_mm_slli_epi32::<6>(q));
+    let roots = _mm256_cvttpd_epi32(_mm256_sqrt_pd(scaled));
+    // SAFETY: four nonnegative i32 lanes have the same layout as [u32; 4].
+    unsafe { std::mem::transmute::<__m128i, [u32; 4]>(roots) }
 }
 
 fn cost_mb(a: &Luma16, b: &Luma16) -> [u32; 4] {

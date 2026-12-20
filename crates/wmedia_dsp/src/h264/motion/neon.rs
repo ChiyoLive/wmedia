@@ -23,6 +23,7 @@ pub(super) static TABLE: DspFns = DspFns {
     intra4_sad: Some(intra4::<false>),
     intra4_satd: Some(intra4::<true>),
     intra8_angles: Some(intra8_angles),
+    sad_mb: super::sad_mb,
     rms_mb,
     satd8,
     intra8_satd,

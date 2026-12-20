@@ -146,6 +146,9 @@ fn midpoint(seed: Mv) -> [Mv; 2] {
 struct Pair {
     mv: [Mv; 2],
     pixels: [super::Luma16; 3],
+    // Scoped to one macroblock and metric. Temporal direct initially
+    // prices only the blend. The explicit search prices all directions.
+    errors: [Option<[u32; 4]>; 3],
 }
 
 impl Pair {
@@ -155,13 +158,18 @@ impl Pair {
         Self {
             mv,
             pixels: [a, b, avg],
+            errors: [None; 3],
         }
     }
 }
 
-// Reuse list pixels from explicit search where possible. A projected
-// predictor can leave the available reference at picture or band edges.
+// Reuse pixels and distortion only within this search and its local
+// retry. Projected vectors may leave the reference at band edges.
 impl Pair {
+    fn quadrants(&self, dir: usize, src: &super::Luma16, metric: Metric) -> [u32; 4] {
+        self.errors[dir].unwrap_or_else(|| metric.quadrants(src, &self.pixels[dir]))
+    }
+
     fn spatial_prediction(
         &self,
         refs: [&Picture; 2],
@@ -256,9 +264,11 @@ impl LumaTrial {
             let pos = [(x as i32 * 4 + mv[l].0) as usize, ry as usize];
             r.y.dsp.luma_16x16(r.y.coded(), pos, &mut pixels[l])?;
         }
-        let pair = Pair::new(mv, pixels);
+        let mut pair = Pair::new(mv, pixels);
+        let blend = metric.quadrants(&self.src, &pair.pixels[2]);
+        pair.errors[2] = Some(blend);
         Some(Midpoint {
-            cost: metric.error(&self.src, &pair.pixels[2]),
+            cost: blend.iter().sum(),
             pair,
         })
     }
@@ -417,7 +427,7 @@ impl Picture {
         let metric = if job.search.paired_rms {
             Metric::Rms(self.y.dsp)
         } else {
-            Metric::Sad
+            Metric::Sad(self.y.dsp)
         };
         let probe = job.b_prediction.spatial_probe_percent.filter(|_| {
             !temporal
@@ -825,22 +835,7 @@ impl SplitSearch {
     ) -> Option<(Shape, Block)> {
         let pair = choices.mv;
         let pixels = &choices.pixels;
-        let errors = pixels.each_ref().map(|p| {
-            if let Metric::Rms(dsp) = self.rates.metric {
-                return dsp.scaled_rms_16x16(&trial.src, p);
-            }
-            std::array::from_fn::<_, 4, _>(|k| {
-                let x = k % 2 * 8;
-                let y = k / 2 * 8;
-                let mut sums = [0u32; 8];
-                for (src, row) in trial.src[y..y + 8].iter().zip(&p[y..y + 8]) {
-                    for (i, sum) in sums.iter_mut().enumerate() {
-                        *sum += u32::from(src[x + i].abs_diff(row[x + i]));
-                    }
-                }
-                sums.iter().sum::<u32>()
-            })
-        });
+        let errors = [0, 1, 2].map(|dir| choices.quadrants(dir, &trial.src, self.rates.metric));
         let price = self.rates.price;
         let base = price * u32::from(self.rates.tuning.single);
         let extra = price * u32::from(self.extra);
@@ -947,6 +942,7 @@ impl LumaTrial {
             direct,
             tuning,
         } = rates;
+        let mut errors = [None; 2];
         let mut scores = [0; 2];
         let seed = refs[1].motion[idx].map(|m| m[0]).unwrap_or_default();
         for l in 0..2 {
@@ -975,37 +971,39 @@ impl LumaTrial {
                 {
                     continue;
                 }
-                // Both passes use the same reference list and origin. A
-                // matching vector can reuse an interpolated luma block.
-                let mut buf = [[0; 16]; 16];
-                let pixels = if let Some(pair) = cached
-                    && v == pair.mv[l]
-                {
-                    &pair.pixels[l]
-                } else {
-                    r.y.dsp
-                        .luma_16x16(r.y.coded(), [rx as usize, ry as usize], &mut buf)
-                        .expect("bounded reference");
-                    &buf
-                };
                 let diff = v.minus(predictor[l]);
                 let bias = price
                     * 2
                     * ((2 * diff.0.unsigned_abs() + 1).ilog2()
                         + (2 * diff.1.unsigned_abs() + 1).ilog2());
-                // Retain a near-tied direct vector in the shortlist. Charge
-                // the full direction cost only once when comparing modes.
-                let score = metric.error(&self.src, pixels) + bias;
-                let cost = score
-                    + if direct.is_some_and(|m| m[l] == Some(v)) {
-                        0
-                    } else {
-                        price * u32::from(tuning.non_direct)
-                    };
+                let penalty = if direct.is_some_and(|m| m[l] == Some(v)) {
+                    0
+                } else {
+                    price * u32::from(tuning.non_direct)
+                };
+                // Distortion is nonnegative and ties retain the earlier
+                // vector. Avoid interpolation when rate alone loses.
+                if bias + penalty >= best[l] {
+                    continue;
+                }
+                let mut buf = [[0; 16]; 16];
+                let (pixels, quadrants) = if let Some(pair) = cached
+                    && v == pair.mv[l]
+                {
+                    (&pair.pixels[l], pair.quadrants(l, &self.src, metric))
+                } else {
+                    r.y.dsp
+                        .luma_16x16(r.y.coded(), [rx as usize, ry as usize], &mut buf)
+                        .expect("bounded reference");
+                    (&buf, metric.quadrants(&self.src, &buf))
+                };
+                let score = quadrants.iter().sum::<u32>() + bias;
+                let cost = score + penalty;
                 if cost < best[l] {
                     pred[l] = *pixels;
                     vectors[l] = v;
                     best[l] = cost;
+                    errors[l] = Some(quadrants);
                     scores[l] = score;
                     rate[l] = bias;
                 }
@@ -1014,14 +1012,19 @@ impl LumaTrial {
                 }
             }
         }
-        let pair = Pair::new(vectors, pred);
-        self.pred = pair.pixels[2];
+        let mut pair = Pair::new(vectors, pred);
+        let blend = match cached {
+            Some(prev) if prev.mv == vectors => prev.quadrants(2, &self.src, metric),
+            _ => metric.quadrants(&self.src, &pair.pixels[2]),
+        };
+        pair.errors = [errors[0], errors[1], Some(blend)];
         let single = [[Some(vectors[0]), None], [None, Some(vectors[1])]];
         let uni_cost = [0, 1].map(|i| scores[i] + rates.direction(single[i]));
         let uni = usize::from(uni_cost[1] < uni_cost[0]);
         let both = vectors.map(Some);
-        let bi = metric.error(&self.src, &self.pred) + rate[0] + rate[1] + rates.direction(both);
+        let bi = blend.iter().sum::<u32>() + rate[0] + rate[1] + rates.direction(both);
         if bi <= uni_cost[uni] {
+            self.pred = pair.pixels[2];
             (both, bi, pair)
         } else {
             self.pred = pair.pixels[uni];
@@ -1033,22 +1036,20 @@ impl LumaTrial {
 // Keep the inferred, explicit and split candidates in the same units.
 #[derive(Clone, Copy)]
 enum Metric {
-    Sad,
+    Sad(&'static super::DspFns),
     Rms(&'static super::DspFns),
 }
 
 impl Metric {
+    fn quadrants(self, a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
+        match self {
+            Self::Sad(dsp) => dsp.sad_16x16(a, b),
+            Self::Rms(dsp) => dsp.scaled_rms_16x16(a, b),
+        }
+    }
+
     fn error(self, a: &super::Luma16, b: &super::Luma16) -> u32 {
-        if let Self::Rms(dsp) = self {
-            return dsp.scaled_rms_16x16(a, b).into_iter().sum();
-        }
-        let mut lanes = [0u32; 16];
-        for y in 0..16 {
-            for (x, sum) in lanes.iter_mut().enumerate() {
-                *sum += u32::from(a[y][x].abs_diff(b[y][x]));
-            }
-        }
-        lanes.iter().sum()
+        self.quadrants(a, b).iter().sum()
     }
 }
 
@@ -1237,7 +1238,9 @@ mod tests {
             src: [[61; 16]; 16],
             ..Default::default()
         };
-        let probe = |r: &Picture| trial.midpoint_prediction([&past, r], [16, 16], 4, Metric::Sad);
+        let probe = |r: &Picture| {
+            trial.midpoint_prediction([&past, r], [16, 16], 4, Metric::Sad(DspFns::detect()))
+        };
         // Intra blocks imply zero displacement even with unequal anchors.
         let intra = probe(&future).unwrap();
         assert_eq!(intra.pair.mv, [Mv::default(); 2]);
@@ -1258,7 +1261,7 @@ mod tests {
         future.motion[0] = Some([Mv(8, 0); 4]);
         assert!(
             trial
-                .midpoint_prediction([&past, &future], [0, 0], 0, Metric::Sad)
+                .midpoint_prediction([&past, &future], [0, 0], 0, Metric::Sad(DspFns::detect()))
                 .is_none()
         );
     }
@@ -1271,7 +1274,7 @@ mod tests {
         let mut spot = blank;
         spot[0][0] = 64;
         assert_eq!(rms.error(&blank, &uniform), 256);
-        assert_eq!(Metric::Sad.error(&blank, &spot), 64);
+        assert_eq!(Metric::Sad(DspFns::detect()).error(&blank, &spot), 64);
         assert_eq!(rms.error(&blank, &spot), 512);
     }
 
@@ -1289,7 +1292,7 @@ mod tests {
             edges,
             extra: 8,
             rates: MotionCost {
-                metric: Metric::Sad,
+                metric: Metric::Sad(DspFns::detect()),
                 predictor: [zero; 2],
                 direct: None,
                 distances: [1, 1],
@@ -1325,6 +1328,54 @@ mod tests {
     }
 
     #[test]
+    fn rate_bound_keeps_first_tie_and_prices_direct_before_pruning() {
+        let size = Video {
+            width: 32.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
+        };
+        let mut anchor = Picture::new(size, DspFns::scalar());
+        anchor.y.pixels.fill(0);
+        // Moving one pixel right saves six SAD units and costs six
+        // vector bits. A direct discount on list 0 breaks just that tie.
+        for y in 0..6 {
+            anchor.y.pixels[y * anchor.y.stride] = 1;
+        }
+        let refs = [&anchor, &anchor];
+        let zero = Mv::default();
+        let right = Mv(4, 0);
+        let mut trial = LumaTrial::default();
+        let mut rates = MotionCost {
+            metric: Metric::Sad(DspFns::detect()),
+            predictor: [zero; 2],
+            direct: None,
+            tuning: Default::default(),
+            price: 1,
+            distances: [1, 1],
+        };
+        rates.tuning.early_exit = 0;
+        rates.tuning.non_direct = 1;
+        let (_, _, tied) = trial.choose(refs, [0, 0], 0, [right; 2], rates, None);
+        assert_eq!(tied.mv, [zero; 2]);
+        rates.direct = Some([Some(right), None]);
+        let (_, _, direct) = trial.choose(refs, [0, 0], 0, [right; 2], rates, Some(&tied));
+        assert_eq!(direct.mv, [right, zero]);
+
+        for metric in [Metric::Sad(DspFns::detect()), Metric::Rms(DspFns::detect())] {
+            rates.metric = metric;
+            let (selected, cost, pair) = trial.choose(refs, [0, 0], 0, [right; 2], rates, None);
+            let saved = trial.pred;
+            for (dir, pixels) in pair.pixels.iter().enumerate() {
+                assert_eq!(pair.errors[dir], Some(metric.quadrants(&trial.src, pixels)));
+            }
+            let (again, price, reused) =
+                trial.choose(refs, [0, 0], 0, [right; 2], rates, Some(&pair));
+            assert_eq!((again, price, reused.mv), (selected, cost, pair.mv));
+            assert_eq!(trial.pred, saved);
+            assert_eq!(reused.errors, pair.errors);
+        }
+    }
+
+    #[test]
     fn prefer_direct_on_a_tie_but_keep_distinct_predictions() {
         let size = Video {
             width: 16.try_into().unwrap(),
@@ -1344,7 +1395,7 @@ mod tests {
                 ..Default::default()
             };
             let rates = MotionCost {
-                metric: Metric::Sad,
+                metric: Metric::Sad(DspFns::detect()),
                 predictor,
                 direct,
                 tuning: Default::default(),
