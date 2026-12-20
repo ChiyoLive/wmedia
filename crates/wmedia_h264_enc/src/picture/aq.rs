@@ -1,16 +1,16 @@
-//! Frame-relative luma variance AQ. Use visible pixels only, once per input.
+//! Slice-relative luma variance AQ. Use visible pixels only, once per input.
 use super::Picture;
 use wmedia_core::Plane;
-use wmedia_dsp::h264::{DspFns, Plane8};
 
 impl Picture {
-    pub(crate) fn prepare_aq(&mut self, plane: Plane<'_>) {
+    pub(crate) fn prepare_aq(&mut self, plane: Plane<'_>, contrast: bool) {
         spatial(
-            self.y.dsp,
             &mut self.offsets,
             plane,
             self.y.width,
             self.y.height,
+            self.y.dsp,
+            contrast,
         );
     }
 
@@ -22,20 +22,22 @@ impl Picture {
 }
 
 pub(super) fn spatial(
-    dsp: &DspFns,
     offsets: &mut Vec<i8>,
     plane: Plane<'_>,
     width: usize,
     height: usize,
+    dsp: &wmedia_dsp::h264::DspFns,
+    contrast: bool,
 ) {
     let cols = width.div_ceil(16);
     offsets.resize(cols * height.div_ceil(16), 0);
     let (mut total, mut weight) = (0, 0);
+    let mut textured = 0usize;
     for (idx, activity) in offsets.iter_mut().enumerate() {
         let (x, y) = (idx % cols * 16, idx / cols * 16);
         let w = (width - x).min(16);
         let h = (height - y).min(16);
-        let block = Plane8::new(
+        let view = wmedia_dsp::h264::Plane8::new(
             Plane {
                 data: &plane.data[y * plane.stride + x..],
                 stride: plane.stride,
@@ -43,8 +45,9 @@ pub(super) fn spatial(
             w,
             h,
         )
-        .expect("visible AQ block");
-        let variance = dsp.luma_variance(block).expect("macroblock extent");
+        .expect("visible macroblock");
+        let variance = dsp.variance_16x16(view).expect("16x16 footprint");
+        textured += usize::from(variance >= 256);
         *activity = (1 + variance).ilog2() as i8;
         // Weight the log variance by activity. Uniform areas have no
         // texture bits to give back, even when they dominate a screen.
@@ -53,18 +56,32 @@ pub(super) fn spatial(
         weight += a;
     }
     let mean = ((total + weight / 2) / weight.max(1)) as i8;
+    // A few isolated edges can dominate the weighted mean on flat
+    // backgrounds. Require a luma standard deviation of at least 16
+    // on a quarter of the slice before applying the stronger mapping.
+    let strong = contrast && mean >= 8 && textured * 4 >= offsets.len();
     for activity in offsets {
         // Protect low-variance areas. Limit changes to avoid large
         // boundary discontinuities and expensive delta signalling.
-        *activity = ((*activity - mean) / 2).clamp(-3, 3);
+        let delta = *activity - mean;
+        *activity = if strong {
+            delta.clamp(-5, 4)
+        } else {
+            (delta / 2).clamp(-3, 3)
+        };
     }
 }
 
 impl Picture {
-    pub(crate) fn apply_temporal(&mut self, offsets: &[i8]) {
+    pub(crate) fn apply_temporal(&mut self, offsets: &[i8], model: crate::tuning::TemporalModel) {
+        use crate::tuning::TemporalModel;
+        let floor = match model {
+            TemporalModel::Thresholds => -5,
+            TemporalModel::Logarithmic => -8,
+        };
         debug_assert!(offsets.len() >= self.offsets.len());
         for (spatial, &temporal) in self.offsets.iter_mut().zip(offsets) {
-            *spatial = (*spatial + temporal).clamp(-5, 4);
+            *spatial = (*spatial + temporal).clamp(floor, 4);
         }
     }
 
@@ -90,6 +107,38 @@ impl Picture {
 mod tests {
     use super::*;
     use wmedia_core::Video;
+
+    #[test]
+    fn contrast_mapping_requires_both_density_and_weighted_activity() {
+        // Eight blocks, the last only two pixels wide. Padding must not
+        // count toward either the variance or the number of textured blocks.
+        let map = |contrast, strong: usize, low: u8| {
+            let mut pixels = [255; 128 * 16];
+            for row in pixels.as_chunks_mut::<128>().0 {
+                for (i, pair) in row[..114].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let amplitude = if i / 8 >= 8 - strong { 16 } else { low };
+                    *pair = [128 - amplitude, 128 + amplitude];
+                }
+            }
+            let mut offsets = Vec::new();
+            spatial(
+                &mut offsets,
+                Plane {
+                    data: &pixels,
+                    stride: 128,
+                },
+                114,
+                16,
+                wmedia_dsp::h264::DspFns::scalar(),
+                contrast,
+            );
+            offsets
+        };
+        assert_eq!(map(true, 1, 0), map(false, 1, 0));
+        assert_eq!(map(true, 2, 8), map(false, 2, 8));
+        assert_eq!(map(false, 2, 0), [-3, -3, -3, -3, -3, -3, 0, 0]);
+        assert_eq!(map(true, 2, 0), [-5, -5, -5, -5, -5, -5, 0, 0]);
+    }
 
     #[test]
     fn anchor_qp_ignores_single_steps_but_follows_sustained_changes() {
@@ -122,38 +171,55 @@ mod tests {
         for row in pixels.as_chunks_mut::<32>().0 {
             row[..18].fill(90);
         }
-        picture.prepare_aq(Plane {
-            data: &pixels,
-            stride: 32,
-        });
+        picture.prepare_aq(
+            Plane {
+                data: &pixels,
+                stride: 32,
+            },
+            false,
+        );
         assert_eq!(picture.offsets, [0, 0]);
         for row in pixels.as_chunks_mut::<32>().0 {
             row[16] = 255;
             row[17] = 0;
         }
-        picture.prepare_aq(Plane {
-            data: &pixels,
-            stride: 32,
-        });
+        picture.prepare_aq(
+            Plane {
+                data: &pixels,
+                stride: 32,
+            },
+            false,
+        );
         assert_eq!(picture.offsets, [-3, 0]);
         for row in pixels.as_chunks_mut::<32>().0 {
             for pair in row[..16].as_chunks_mut::<2>().0 {
                 pair[1] = 114;
             }
         }
-        picture.prepare_aq(Plane {
-            data: &pixels,
-            stride: 32,
-        });
+        picture.prepare_aq(
+            Plane {
+                data: &pixels,
+                stride: 32,
+            },
+            false,
+        );
         assert!(picture.offsets[0] < 0 && picture.offsets[1] > 0);
         for base in 0..=51 {
             assert!(picture.target_qp(0, base) <= base);
             assert!((base..=51).contains(&picture.target_qp(1, base)));
         }
-        picture.apply_temporal(&[-3, -1]);
+        picture.apply_temporal(&[-3, -1], Default::default());
         assert_eq!(picture.offsets[0], -5);
         assert_eq!(picture.target_qp(0, 2), 0);
         assert_eq!(picture.target_qp(0, 50), 49);
         assert_eq!(picture.target_qp(0, 51), 51);
+        picture.use_spatial(&[-5, 4]);
+        picture.apply_temporal(&[-12, -12], crate::tuning::TemporalModel::Logarithmic);
+        assert_eq!(picture.offsets, [-8, -8]);
+        for i in 0..2 {
+            assert_eq!(picture.target_qp(i, 2), 0);
+            assert_eq!(picture.target_qp(i, 50), 49);
+            assert_eq!(picture.target_qp(i, 51), 51);
+        }
     }
 }

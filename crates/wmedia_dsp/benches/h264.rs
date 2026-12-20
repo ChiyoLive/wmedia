@@ -133,6 +133,9 @@ mod native {
                     )
                 })
             });
+            group.bench_function("variance_16x16", |b| {
+                b.iter(|| black_box(table).variance_16x16(black_box(source)).unwrap())
+            });
             for (name, position, sampling, limit) in [
                 ("integer_sad", [32, 32], Sampling::Full, u32::MAX),
                 ("integer_reject", [32, 32], Sampling::Full, 500),
@@ -247,6 +250,21 @@ mod native {
             }
             let src = std::array::from_fn(|y| std::array::from_fn(|x| bytes[y * 32 + x]));
             let mut dst = [[0; 16]; 16];
+            group.bench_function("forward_quadrant_8x8", |b| {
+                b.iter(|| {
+                    black_box(table)
+                        .forward_quadrant_8x8(black_box(&src), black_box(&dst), black_box(2))
+                        .unwrap()
+                })
+            });
+            let scaled = table.forward_quadrant_8x8(&src, &dst, 2).unwrap();
+            group.bench_function("inverse_8x8_add", |b| {
+                b.iter(|| {
+                    black_box(table)
+                        .add_inverse_8x8(black_box(&mut dst), black_box(2), black_box(&scaled))
+                        .unwrap()
+                })
+            });
             group.bench_function("mb_diagonal", |b| {
                 b.iter(|| {
                     black_box(table)
@@ -266,9 +284,116 @@ mod native {
             group.bench_function("mb_satd_dc", |b| {
                 b.iter(|| black_box(table).satd_dc_16x16(black_box(&src), black_box(&dst)))
             });
+            let mut cross = [[[0u8; 16]; 16]; 5];
+            for (name, pos) in [
+                ("cross_integer", [32, 32]),
+                ("cross_quarter", [33, 34]),
+                ("cross_diagonal", [34, 34]),
+            ] {
+                if table.luma_cross(reference, pos, &mut cross) {
+                    group.bench_function(name, |b| {
+                        b.iter(|| {
+                            black_box(table).luma_cross(
+                                black_box(reference),
+                                black_box(pos),
+                                black_box(&mut cross),
+                            )
+                        })
+                    });
+                }
+            }
             group.bench_function("mb_satd", |b| {
                 b.iter(|| black_box(table).satd_16x16(black_box(&src), black_box(&dst)))
             });
+            let tile: [[u8; 8]; 8] = std::array::from_fn(|i| src[i][..8].try_into().unwrap());
+            let top = tile[0];
+            let left = tile.map(|line| line[0]);
+            let block = std::array::from_fn(|i| tile[i / 4][i % 4]);
+            let edge = left[..4].try_into().unwrap();
+            for (name, search) in ["intra4_sad", "intra4_satd"]
+                .into_iter()
+                .zip([DspFns::intra4_sad, DspFns::intra4_satd])
+            {
+                if search(table, &block, top, edge, 127, 2, 12).is_some() {
+                    group.bench_function(name, |b| {
+                        b.iter(|| {
+                            search(
+                                black_box(table),
+                                black_box(&block),
+                                black_box(top),
+                                black_box(edge),
+                                black_box(127),
+                                black_box(2),
+                                black_box(12),
+                            )
+                        })
+                    });
+                }
+            }
+            if table
+                .intra8_angles(&tile, src[0], left, 127, 2, 12)
+                .is_some()
+            {
+                group.bench_function("intra8_angles", |b| {
+                    b.iter(|| {
+                        black_box(table).intra8_angles(
+                            black_box(&tile),
+                            black_box(src[0]),
+                            black_box(left),
+                            black_box(127),
+                            black_box(2),
+                            black_box(12),
+                        )
+                    });
+                });
+            }
+            group.bench_function("intra8_separate", |b| {
+                b.iter(|| {
+                    let dsp = black_box(table);
+                    let src = black_box(&tile);
+                    [
+                        dsp.satd_8x8(src, &[black_box(top); 8]),
+                        dsp.satd_8x8(src, &black_box(left).map(|p| [p; 8])),
+                        dsp.satd_8x8(src, &[[black_box(127); 8]; 8]),
+                    ]
+                })
+            });
+            group.bench_function("intra8_satd", |b| {
+                b.iter(|| {
+                    black_box(table).intra8_satd(
+                        black_box(&tile),
+                        black_box(top),
+                        black_box(left),
+                        black_box(127),
+                    )
+                })
+            });
+            group.bench_function("mb_scaled_rms", |b| {
+                b.iter(|| black_box(table).scaled_rms_16x16(black_box(&src), black_box(&dst)))
+            });
+            let a = Plane {
+                data: &bytes[1..],
+                stride: 32,
+            };
+            let p = Plane {
+                data: &bytes,
+                stride: 32,
+            };
+            let mut pixels = [0; 256];
+            for (name, limit) in [("copy_ssd", u32::MAX), ("copy_ssd_reject", 500)] {
+                group.bench_function(name, |b| {
+                    b.iter(|| {
+                        black_box(table)
+                            .block_error::<16>(
+                                black_box(a),
+                                black_box(p),
+                                Some((black_box(&mut pixels), 16)),
+                                black_box(limit),
+                            )
+                            .unwrap()
+                    })
+                });
+            }
             let q = h264::Quant4::new([13107, 8066, 5243], 20).unwrap();
             let uv = std::array::from_fn(|y| std::array::from_fn(|x| bytes[y * 32 + x]));
             let prediction = table.chroma_8x8(reference, [67, 69]).unwrap();
@@ -287,6 +412,26 @@ mod native {
             group.bench_function("inter_levels", |b| {
                 b.iter(|| {
                     black_box(table).inter_levels(
+                        black_box(&src),
+                        black_box(&dst),
+                        black_box(q),
+                        black_box(&mut levels),
+                    )
+                })
+            });
+            group.bench_function("inter_levels_empty", |b| {
+                b.iter(|| {
+                    black_box(table).inter_levels(
+                        black_box(&src),
+                        black_box(&src),
+                        black_box(q),
+                        black_box(&mut levels),
+                    )
+                })
+            });
+            group.bench_function("intra16_levels", |b| {
+                b.iter(|| {
+                    black_box(table).intra16_levels(
                         black_box(&src),
                         black_box(&dst),
                         black_box(q),

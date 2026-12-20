@@ -2,7 +2,7 @@
 
 [English](README.md) · [原始清单](wmedia-bench.csv) · [生成的锁文件](wmedia-bench.lock.csv) · [验收协议](../results/tracks_protocol.md)
 
-只编辑 `wmedia-bench.csv`。维护者用 `process` 生成同目录的 `wmedia-bench.lock.csv`，两个文件一起评审和提交。前者描述选片与制备规则，后者保留全部 21 列并追加 18 列实测数据。版本由 Git 管理。仓库不收录视频、私有录像、本地路径或任意下载 URL。
+只编辑原始清单。以主集为例，维护者用 `process` 从 `wmedia-bench.csv` 生成同目录的 `wmedia-bench.lock.csv`，两个文件一起评审和提交。前者描述选片与制备规则，后者保留全部 21 列并追加 18 列实测数据。版本由 Git 管理。仓库不收录视频、私有录像、本地路径或任意下载 URL。
 
 ## 使用已有锁文件
 
@@ -27,7 +27,45 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 
 当前锁定 45 个片段，覆盖 40 个独立作品。完整同步约需 19.3 GB 源文件空间和 21.8 GB 制备空间。
 
+### 运动场景补充开发集
+
+主集已有多段平台转码素材。另用独立的[清单](motion-dev.csv)与[锁文件](motion-dev.lock.csv)记录 4 段 [Xiph 公开序列](https://media.xiph.org/video/derf/)，各取原尺寸、原帧率的 120 帧，覆盖 25 和 50 Hz 下的摇镜树叶、运动细节、人群和水花。Crowd Run 与 Ducks 属于同一 SVT 作品，合计按 3 个独立作品统计。使用前请核对 [SVT 条款第 2 节](https://media.xiph.org/video/derf/vqeg.its.bldrdoc.gov/HDTV/SVT_MultiFormat/SVT_MultiFormat_v10.pdf)和各来源的许可，未明确的许可保留为未知。
+
+先选定候选方案再测这批素材，结果单列为开发证据，冻结评测分母不变。工具每次只校验一对清单和锁文件，跨清单的作品重叠需另外核对。
+
+```sh
+B=crates/wmedia_bench
+M="$B/datasets/motion-dev.csv"
+uv run --no-sync python "$B/tools/corpus.py" check "$M"
+uv run --no-sync python "$B/tools/corpus.py" sync "$M" --split dev
+uv run --no-sync python "$B/tools/corpus.py" verify "$M" --split dev
+```
+
+给 `tracks.py`、`confirm.py` 和 `scorecard.py` 传入 `--manifest "$M" --split dev`。如使用自定义缓存，制备和两种跑分命令都需传入相同的 `--root`。把双方的质量输出存为 `MODE-dev.csv`，标准错误存为 `MODE-dev.log`。在独立目录下用 `join_quality.py "$R" --manifest "$M" --mode "$MODE"` 汇总这 4 条素材。运动集只包含开发素材，使用单独测得的对照结果。
+
+### 连续多 GOP 开发集
+
+[清单](gop-dev.csv)和[锁文件](gop-dev.lock.csv)从已有开发集的 7 个源视频各取约 16 秒连续画面，与原片段不重叠。每段至少覆盖 8 个直播周期或 4 个录制周期，只在开始时启动编码器、末尾排空一次。共增加 5,200 帧，没有新增独立作品。与主清单 31 段、运动集 4 段分别报告。
+
+| 原始帧率 | 每段帧数 | 片段 |
+|---|---:|---|
+| 60 | 960 | cdef-dance-long、freedoom-long、mini-metro-long、shaka-apex-long |
+| 30 | 480 | ileheart-milk-crown-long |
+| 30000/1001 | 480 | quizknock-long |
+| 25 | 400 | omuomu-long |
+
+沿用上方运动集的命令，将 `M` 设为 `"$B/datasets/gop-dev.csv"`，结果写到新目录。使用原缓存即可复用已校验的源视频。帧数、裁剪和帧率由锁文件提供。Live 延迟探测也要传入 `--manifest "$M" --split dev`。详见[关键帧间隔规则](../results/tracks_protocol.md#keyframe-intervals)。
+
+### 动画与桌面开发复核
+
+独立的[清单](animation-screen-dev.csv)和[锁文件](animation-screen-dev.lock.csv)记录两段新的 AOM 素材。先锁定候选参数，再用这两段做一次对照。沿用上述流程，设置 `M="$B/datasets/animation-screen-dev.csv"` 并使用独立的输出目录。两段均截取开头 120 帧，保留原始 1920×1080 分辨率和帧率，不做裁剪。单列各段结果，看过结果后按开发数据处理。仓库仅分发元数据。
+
+- [Glass Half](https://media.xiph.org/video/aomctc/test_set/b1_syn/GlassHalf_1920x1080p_24p_8bit_420_Copyright.txt)，作者 Ton Roosendaal，© Blender Cloud，24 fps，[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。
+- [Scene Composition 1](https://media.xiph.org/video/aomctc/test_set/b2_scc/SceneComposition_1.txt)，© Yu-Chen Sun，15 fps，[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。
+
 ## 选片与隔离
+
+[冻结评测](../results/freeze1/README.zh.md)已使用 8 条验证素材对比 ZeroLatency 和 Live。复核时请使用存档数据，后续实验的媒体操作限定在 `--split dev` 或 `--split regression`。6 条最终测试素材继续封存，等 Recording 迭代完成后再开启。
 
 | 分组 | 内容 | 用途 |
 |---|---|---|
@@ -45,7 +83,7 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 按测量目的选长度。`split` 决定能否用于调参，和长度无关。
 
 - 固定回归和快速筛选保留 120 帧。60 fps 下为 2 秒，30 fps 下为 4 秒。AOM 短序列也保留原窗口，不用循环或补帧延长。
-- 持续码率控制使用 [10–30 秒连续直播画面](../results/native_inputs.md)。本批取 600 帧，60 fps 下为 10 秒，30 fps 下为 20 秒。用 `--frames 600` 一次送完，启动和排空各计一次。更长的场景切换或码率阶跃实验可以另取长窗，沿用同一作品的分组。
+- 持续码率控制使用 [10–30 秒连续直播画面](../results/native_inputs.md)。主清单的长片段取 600 帧，60 fps 下为 10 秒，30 fps 下为 20 秒。用 `--frames 600` 一次送完，启动和排空各计一次。更长的场景切换或码率阶跃实验可以另取长窗，沿用同一作品的分组。
 - 编码和测量沿用锁定的回放帧率。`omuomu` 使用 `--format 1280x720@25`，`ikiru` 和 `quizknock` 使用 `--format 1920x1080@30000/1001`。不同帧率和时长分开报告。
 
 600 帧的开发片段覆盖驾驶和 Apex 直播剪辑（`shaka-driving`、`shaka-apex`）、虚拟主播游戏合成（`requiem`）和低运动杂谈（`ohka-art`）。前两段由同一位主播录制，均留在开发集。`pukey-goddess` 留作验证，使用不同的主播和画面布局。
@@ -98,7 +136,7 @@ uv run --no-sync python "$C" check
 
 内容特征均针对最终编码输入，按原始亮度码值分析，不扩展范围。SI/TI 参考 [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications)，采用 [FFmpeg 滤镜](https://ffmpeg.org/ffmpeg-filters.html#siti)的实现，仅用于选片，跨尺寸或帧率应分开解读。
 
-[tracks.py](../results/native_inputs.md#measuring-supplemental-inputs) 要求至少 41 帧。Live 和 Recording 使用 `--format 宽x高@帧率`，帧率传整数或精确分数，`--frames` 传锁定的帧数。ZeroLatency 沿用原六个回归输入并省略 `--format`。
+[tracks.py](../results/native_inputs.md#measuring-supplemental-inputs) 要求至少 41 帧。三个模式均支持 `--format 宽x高@帧率`，帧率传整数或精确分数，`--frames` 传锁定的帧数。ZeroLatency 的原六个回归输入仍可省略 `--format`。其他尺寸或帧率需要重新编译支持原生规格的 OpenH264 对照程序。
 
 [整组开发集复测](../results/development/README.md)可直接传 `--split dev`，省去逐条指定文件、尺寸、帧率和帧数。驱动会核对清单和锁文件，逐条校验已制备像素的哈希，再使用锁定的帧率和帧数。这个命令不会下载素材。自定义缓存目录沿用 `--root` 或 `WMEDIA_CORPUS_DIR`。加上 `--keep-going` 可在单个测量点失败后继续，错误记录在标准错误流中，整组结束时返回非零退出码。
 

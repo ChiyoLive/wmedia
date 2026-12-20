@@ -11,8 +11,14 @@ mod motion;
 use rdo::Basis;
 mod rdo;
 mod skip;
+mod snapshot;
+#[cfg(feature = "residual-stats")]
+mod stats;
+#[cfg(feature = "residual-stats")]
+pub use stats::PictureStats;
 mod sub;
 mod transform8;
+mod trellis;
 use crate::Entropy;
 use crate::quant::{Quant, scan};
 use crate::tuning::Inter4Rdo;
@@ -49,9 +55,14 @@ pub(super) enum Trial {
 
 #[derive(Default, Clone, Copy)]
 struct Meta {
+    #[cfg(feature = "residual-stats")]
+    cavlc_bits: [u32; 2],
     qp: u8,
     pcm: bool,
     intra16: bool,
+    // A backward-only B block also lacks a forward vector. Keep the
+    // distinction for deblocking and diagnostics.
+    b_intra: bool,
     luma_dc: bool,
     skip: bool,
     direct: bool,
@@ -74,20 +85,24 @@ struct LumaTrial {
     // prediction still belongs to the same reference for this macroblock.
     skip_pred: Luma16,
     skip_mv: Option<Mv>,
+    // Partition decisions can survive multiple RDO trials. Keep their
+    // pixels separate from pred, which the 8x8 inverse transform mutates.
+    candidates: [Luma16; decision::MAX_CANDIDATES],
+    selected: Option<[usize; 4]>,
 }
 
 impl LumaTrial {
     fn load(&mut self, luma: &Component, plane: Plane<'_>, x: usize, y: usize) {
         if x + 16 <= luma.width && y + 16 <= luma.height {
             for (j, line) in self.src.iter_mut().enumerate() {
-                let start = (y + j) * plane.stride + x;
-                line.copy_from_slice(&plane.data[start..start + 16]);
+                let offset = (y + j) * plane.stride + x;
+                line.copy_from_slice(&plane.data[offset..offset + 16]);
             }
             return;
         }
+        let w = (luma.width - x).min(16);
         for (j, line) in self.src.iter_mut().enumerate() {
             let offset = (y + j).min(luma.height - 1) * plane.stride + x;
-            let w = (luma.width - x).min(16);
             let row = &plane.data[offset..][..w];
             line[..w].copy_from_slice(row);
             line[w..].fill(row[w - 1]);
@@ -102,54 +117,36 @@ impl LumaTrial {
         y: usize,
         p: Prediction<'_>,
     ) {
-        if self.mv.is_none() {
+        if let Some(selected) = self.selected {
+            if p.index != motion::Reference::Older {
+                if selected == [selected[0]; 4] {
+                    self.pred = self.candidates[selected[0]];
+                } else {
+                    for (i, index) in selected.into_iter().enumerate() {
+                        let (x, y) = (i % 2 * 8, i / 2 * 8);
+                        for j in y..y + 8 {
+                            self.pred[j][x..x + 8]
+                                .copy_from_slice(&self.candidates[index][j][x..x + 8]);
+                        }
+                    }
+                }
+                return;
+            }
+        } else {
             self.load(luma, plane, x, y);
         }
         let r = &p.reference.y;
-        if p.mv == [p.mv[0]; 4] {
-            let v = p.mv[0];
-            if self.mv != Some(v) {
-                let pos = [
-                    (x as i32 * 4 + v.0) as usize,
-                    ((y + r.origin) as i32 * 4 + v.1) as usize,
-                ];
-                r.dsp
-                    .luma_16x16(r.coded(), pos, &mut self.pred)
-                    .expect("bounded motion candidate");
-            }
-        } else {
-            // Every candidate in the P shortlist was scored over the full
-            // macroblock. Reuse that footprint for SIMD interpolation and
-            // copy all quadrants sharing a vector in one pass.
-            let mut tmp = [[0; 16]; 16];
-            for (i, &v) in p.mv.iter().enumerate() {
-                if self.mv == Some(v) || p.mv[..i].contains(&v) {
-                    continue;
-                }
-                let rx = (x as i32 * 4 + v.0) as usize;
-                let ry = ((y + r.origin) as i32 * 4 + v.1) as usize;
-                if (rx | ry) & 3 != 0 {
-                    r.dsp
-                        .luma_16x16(r.coded(), [rx, ry], &mut tmp)
-                        .expect("bounded partition candidate");
-                }
-                for (k, &mv) in p.mv.iter().enumerate().skip(i) {
-                    if mv != v {
-                        continue;
-                    }
-                    let (dx, dy) = (k % 2 * 8, k / 2 * 8);
-                    for (j, row) in tmp.iter().enumerate().skip(dy).take(8) {
-                        let line = if (rx | ry) & 3 == 0 {
-                            let off = (ry / 4 + j) * r.stride + rx / 4 + dx;
-                            &r.pixels.data[off..off + 8]
-                        } else {
-                            &row[dx..dx + 8]
-                        };
-                        self.pred[j][dx..dx + 8].copy_from_slice(line);
-                    }
-                }
-            }
-        }
+        // Without partition analysis, and for the older anchor, only
+        // whole-block motion is available. Subpartitions predict separately.
+        debug_assert_eq!(p.shape, Shape::Whole);
+        let v = p.mv[0];
+        let pos = [
+            (x as i32 * 4 + v.0) as usize,
+            ((y + r.origin) as i32 * 4 + v.1) as usize,
+        ];
+        r.dsp
+            .luma_16x16(r.coded(), pos, &mut self.pred)
+            .expect("bounded motion candidate");
     }
 }
 
@@ -181,13 +178,18 @@ struct Plan<'a> {
 pub(super) struct Picture {
     pub(super) independent: bool,
     pub(super) high: bool,
+    pub(super) mode_decision: bool,
     meta: Vec<Meta>,
     subs: Vec<sub::Fine>,
     offsets: Vec<i8>,
     motion: Vec<Option<[Mv; 4]>>,
     #[cfg(feature = "residual-stats")]
     pub(super) residual_q8: [u64; 4],
+    #[cfg(feature = "residual-stats")]
+    search_stats: stats::SearchStats,
     pub(crate) inter8_rate: u8,
+    pub(crate) inter4_trellis: bool,
+    pub(crate) local_trellis: bool,
     pub(crate) structural_rdo: u8,
     pub(crate) search_policy: crate::tuning::MotionTuning,
     quiet: bool,
@@ -259,6 +261,7 @@ struct Component {
     counts: Vec<u8>,
     modes: Vec<u8>,
     angular: bool,
+    intra_satd: bool,
 }
 
 impl Component {
@@ -288,6 +291,7 @@ impl Component {
             },
             counts: vec![0; len / 16],
             angular: false,
+            intra_satd: false,
             modes: if mb == 16 {
                 vec![2; len / 16]
             } else {
@@ -408,6 +412,11 @@ impl Component {
         } else {
             self.modes[idx - 1].min(self.modes[idx - self.stride / 4])
         };
+        let finish = |mode| (mode != predicted).then(|| mode - u8::from(mode > predicted));
+        if let Some((mode, best)) = self.fast_intra4(x, y, src, predicted, penalty as u32) {
+            self.modes[idx] = mode;
+            return (best, finish(mode));
+        }
         let top: [i32; 4] = if y == 0 {
             [128; 4]
         } else {
@@ -424,24 +433,30 @@ impl Component {
         );
         let mut best = [dc; 16];
         let mut mode = 2;
-        let cost = |p: &Block| src.iter().zip(p).map(|(a, b)| (a - b).abs()).sum::<i32>();
+        let cost = |p: &Block| {
+            if self.intra_satd {
+                wmedia_dsp::h264::satd(std::array::from_fn(|i| src[i] - p[i])) as i32
+            } else {
+                src.iter().zip(p).map(|(a, b)| (a - b).abs()).sum::<i32>()
+            }
+        };
         let mut score = cost(&best) + i32::from(predicted != 2) * penalty;
         if y != 0 {
             let vertical = std::array::from_fn(|i| top[i % 4]);
-            let sad = cost(&vertical) + i32::from(predicted != 0) * penalty;
-            if sad < score {
+            let candidate = cost(&vertical) + i32::from(predicted != 0) * penalty;
+            if candidate < score {
                 mode = 0;
                 best = vertical;
-                score = sad;
+                score = candidate;
             }
         }
         if x != 0 {
             let horizontal = std::array::from_fn(|i| left[i / 4]);
-            let sad = cost(&horizontal) + i32::from(predicted != 1) * penalty;
-            if sad < score {
+            let candidate = cost(&horizontal) + i32::from(predicted != 1) * penalty;
+            if candidate < score {
                 mode = 1;
                 best = horizontal;
-                score = sad;
+                score = candidate;
             }
         }
         if self.angular
@@ -458,51 +473,51 @@ impl Component {
             best = std::array::from_fn(|i| i32::from(block[i / 4][i % 4]));
         }
         self.modes[idx] = mode;
-        (
-            best,
-            (mode != predicted).then(|| mode - u8::from(mode > predicted)),
-        )
+        (best, finish(mode))
     }
 
-    fn chroma_pred(&self, x: usize, y: usize, dx: usize, dy: usize, mode: ChromaMode) -> Block {
-        match mode {
-            ChromaMode::Horizontal => {
-                return std::array::from_fn(|i| {
-                    i32::from(self.pixels[(y + dy + i / 4) * self.stride + x - 1])
-                });
-            }
-            ChromaMode::Vertical => {
-                return std::array::from_fn(|i| {
-                    i32::from(self.pixels[(y - 1) * self.stride + x + dx + i % 4])
-                });
-            }
-            ChromaMode::Dc => {}
+    // The four 4×4 DC predictors use the same two outer edges. Build
+    // them before reconstructing any samples inside this 8×8 block.
+    fn chroma_edges(&self, x: usize, y: usize) -> ChromaEdges {
+        let top = if y > 0 {
+            *self.pixels[(y - 1) * self.stride + x..]
+                .first_chunk::<8>()
+                .unwrap()
+        } else {
+            [0; 8]
+        };
+        let left = if x > 0 {
+            std::array::from_fn(|j| self.pixels[(y + j) * self.stride + x - 1])
+        } else {
+            [0; 8]
+        };
+        let sum_four = |v: &[u8]| v.iter().map(|&v| i32::from(v)).sum::<i32>();
+        let upper = [0, 4].map(|j| (y > 0).then(|| sum_four(&top[j..j + 4])));
+        let side = [0, 4].map(|j| (x > 0).then(|| sum_four(&left[j..j + 4])));
+        // Top-right prefers the upper edge alone. Bottom-left prefers
+        // the left edge alone. Use the other side when only one exists.
+        let dc = [
+            average(side[0], upper[0]),
+            average(None, upper[1].or(side[0])),
+            average(side[1].or(upper[0]), None),
+            average(side[1], upper[1]),
+        ]
+        .map(|v| v as u8);
+        ChromaEdges { top, left, dc }
+    }
+
+    fn chroma_source(&self, plane: Plane<'_>, x: usize, y: usize) -> Chroma8 {
+        if x + 8 <= self.width && y + 8 <= self.height {
+            return std::array::from_fn(|j| {
+                *plane.data[(y + j) * plane.stride + x..]
+                    .first_chunk()
+                    .unwrap()
+            });
         }
-        let left = (x > 0).then(|| {
-            (0..4)
-                .map(|j| i32::from(self.pixels[(y + dy + j) * self.stride + x - 1]))
-                .sum()
-        });
-        let top = (y > 0).then(|| {
-            (0..4)
-                .map(|j| i32::from(self.pixels[(y - 1) * self.stride + x + dx + j]))
-                .sum()
-        });
-        [match (dx, dy, left, top) {
-            (4, 0, _, Some(t)) => (t + 2) >> 2,
-            (0, 4, Some(l), _) => (l + 2) >> 2,
-            _ => average(left, top),
-        }; 16]
-    }
-
-    fn predict_chroma8(&self, x: usize, y: usize, mv: Mv) -> Chroma8 {
-        let pos = [
-            (x as i32 * 8 + mv.0) as usize,
-            ((y + self.origin) as i32 * 8 + mv.1) as usize,
-        ];
-        self.dsp
-            .chroma_8x8(self.coded(), pos)
-            .expect("bounded chroma candidate")
+        std::array::from_fn(|j| {
+            let row = (y + j).min(self.height - 1) * plane.stride;
+            std::array::from_fn(|i| plane.data[row + (x + i).min(self.width - 1)])
+        })
     }
 
     fn predict_b_chroma(
@@ -516,16 +531,16 @@ impl Component {
         // Interpolate once per plane and average after interpolation.
         match motion {
             [Some(a), Some(b)] => {
-                let left = past.predict_chroma8(x, y, a);
-                let right = future.predict_chroma8(x, y, b);
+                let left = past.predict_chroma_mb(x, y, a);
+                let right = future.predict_chroma_mb(x, y, b);
                 std::array::from_fn(|j| {
                     std::array::from_fn(|i| {
                         (u16::from(left[j][i]) + u16::from(right[j][i])).div_ceil(2) as u8
                     })
                 })
             }
-            [Some(a), None] => past.predict_chroma8(x, y, a),
-            [None, Some(b)] => future.predict_chroma8(x, y, b),
+            [Some(a), None] => past.predict_chroma_mb(x, y, a),
+            [None, Some(b)] => future.predict_chroma_mb(x, y, b),
             [None, None] => unreachable!("B prediction requires an active list"),
         }
     }
@@ -540,70 +555,71 @@ impl Component {
         mode: ChromaMode,
     ) -> Chroma {
         // Chroma DC reads only the outer edges of this 8×8 macroblock.
-        let mut pred = if let Some((r, mv, None, None)) = reference
+        let pred = if let Some((r, mv, None, None)) = reference
             && mv == [mv[0]; 4]
         {
-            r.predict_chroma8(x, y, mv[0])
-        } else if let Some((past, _, Some((future, motion)), None)) = reference
+            r.predict_chroma_mb(x, y, mv[0])
+        } else if let Some((r, _, Some((other, motion)), None)) = reference
             && motion == [motion[0]; 4]
         {
-            Self::predict_b_chroma(past, future, x, y, motion[0])
-        } else {
-            let parts = CHROMA.map(|(dx, dy)| {
-                if let Some((r, mv, back, sub)) = reference {
-                    let k = dy / 4 * 2 + dx / 4;
-                    if let Some(s) = sub {
-                        return s.chroma(r, x + dx, y + dy, k);
+            // Whole B blocks share the same vector and active lists across
+            // all four tiles. Interpolate each reference once, then round.
+            match motion[0] {
+                [Some(a), Some(b)] => {
+                    let mut pred = r.predict_chroma_mb(x, y, a);
+                    let back = other.predict_chroma_mb(x, y, b);
+                    for (v, &w) in pred.as_flattened_mut().iter_mut().zip(back.as_flattened()) {
+                        *v = (u16::from(*v) + u16::from(w)).div_ceil(2) as u8;
                     }
-                    if let Some((other, motion)) = back
-                        && let Some(v) = motion[k][1]
-                    {
-                        let b = other.predict(x + dx, y + dy, v, true);
-                        let Some(v) = motion[k][0] else { return b };
-                        let a = r.predict(x + dx, y + dy, v, true);
-                        return std::array::from_fn(|i| (a[i] + b[i] + 1) >> 1);
-                    }
-                    return r.predict(x + dx, y + dy, mv[k], true);
+                    pred
                 }
-                self.chroma_pred(x, y, dx, dy, mode)
-            });
-
-            std::array::from_fn(|j| {
-                std::array::from_fn(|i| parts[j / 4 * 2 + i / 4][j % 4 * 4 + i % 4] as u8)
-            })
-        };
-        let src: Chroma8 = std::array::from_fn(|j| {
-            let row = (y + j).min(self.height - 1) * plane.stride;
-            if x + 8 <= self.width {
-                *plane.data[row + x..].first_chunk().unwrap()
-            } else {
-                std::array::from_fn(|i| plane.data[row + (x + i).min(self.width - 1)])
+                [Some(a), None] => r.predict_chroma_mb(x, y, a),
+                [None, Some(b)] => other.predict_chroma_mb(x, y, b),
+                [None, None] => unreachable!("B prediction requires an active list"),
             }
-        });
+        } else if let Some((r, mv, back, sub)) = reference {
+            let tiles = CHROMA.map(|(dx, dy)| {
+                let k = dy / 4 * 2 + dx / 4;
+                if let Some(s) = sub {
+                    return s.chroma(r, x + dx, y + dy, k);
+                }
+                if let Some((other, motion)) = back
+                    && let Some(v) = motion[k][1]
+                {
+                    let b = other.predict(x + dx, y + dy, v, true);
+                    let Some(v) = motion[k][0] else { return b };
+                    let a = r.predict(x + dx, y + dy, v, true);
+                    return std::array::from_fn(|i| (a[i] + b[i] + 1) >> 1);
+                }
+                r.predict(x + dx, y + dy, mv[k], true)
+            });
+            std::array::from_fn(|j| {
+                std::array::from_fn(|i| tiles[j / 4 * 2 + i / 4][j % 4 * 4 + i % 4] as u8)
+            })
+        } else {
+            self.chroma_edges(x, y).predict(mode)
+        };
+        let src = self.chroma_source(plane, x, y);
         let mut blocks = [[0; 16]; 4];
         let (raw, mask) = self.dsp.chroma_levels(&src, &pred, q.batch(), &mut blocks);
         let (dc, scaled) = q.chroma_dc(raw);
-        for (i, (dx, dy)) in CHROMA.into_iter().enumerate() {
-            let residual = if mask & (1 << i) != 0 {
-                let recon = q.reconstruct(&blocks[i], Some(scaled[i]));
-                blocks[i] = scan(&blocks[i]);
-                recon
-            } else {
-                // With no AC the inverse adds the same rounded DC to every sample.
-                let delta = (scaled[i] + 32) >> 6;
-                if delta == 0 {
-                    continue;
-                }
-                [delta; 16]
-            };
-            for (j, v) in residual.into_iter().enumerate() {
-                let sample = &mut pred[dy + j / 4][dx + j % 4];
-                *sample = (i32::from(*sample) + v).clamp(0, 255) as u8;
+        if mask == 0 && dc == [0; 4] {
+            for (j, row) in pred.iter().enumerate() {
+                let start = (y + j) * self.stride + x;
+                self.pixels[start..start + 8].copy_from_slice(row);
             }
-        }
-        for (j, row) in pred.iter().enumerate() {
-            let start = (y + j) * self.stride + x;
-            self.pixels[start..start + 8].copy_from_slice(row);
+        } else {
+            for (i, (dx, dy)) in CHROMA.into_iter().enumerate() {
+                let prediction = std::array::from_fn(|j| i32::from(pred[dy + j / 4][dx + j % 4]));
+                let residual = if mask & (1 << i) == 0 {
+                    [(scaled[i] + 32) >> 6; 16]
+                } else {
+                    let recon = q.reconstruct(&blocks[i], Some(scaled[i]));
+                    blocks[i] = scan(&blocks[i]);
+                    recon
+                };
+                self.store(x + dx, y + dy, prediction, residual);
+            }
         }
         Chroma {
             dc,
@@ -663,6 +679,37 @@ enum ChromaMode {
     Vertical,
 }
 
+struct ChromaEdges {
+    top: [u8; 8],
+    left: [u8; 8],
+    dc: [u8; 4],
+}
+impl ChromaEdges {
+    fn predict(&self, mode: ChromaMode) -> Chroma8 {
+        match mode {
+            ChromaMode::Horizontal => self.left.map(|v| [v; 8]),
+            ChromaMode::Vertical => [self.top; 8],
+            ChromaMode::Dc => {
+                std::array::from_fn(|y| std::array::from_fn(|x| self.dc[2 * (y / 4) + x / 4]))
+            }
+        }
+    }
+    fn costs(&self, src: &Chroma8) -> [u32; 3] {
+        let dc = self.predict(ChromaMode::Dc);
+        // Even the full SAD of 64 samples fits in u16. Independent
+        // columns let the compiler accumulate all three modes in parallel.
+        let mut costs = [[0u16; 8]; 3];
+        for (j, row) in src.iter().enumerate() {
+            for (i, &v) in row.iter().enumerate() {
+                costs[0][i] += u16::from(v.abs_diff(dc[j][i]));
+                costs[1][i] += u16::from(v.abs_diff(self.left[j]));
+                costs[2][i] += u16::from(v.abs_diff(self.top[i]));
+            }
+        }
+        costs.map(|lanes| u32::from(lanes.into_iter().sum::<u16>()))
+    }
+}
+
 type ChromaRef<'a> = (
     &'a Component,
     [Mv; 4],
@@ -690,9 +737,14 @@ impl Picture {
         Self {
             independent: false,
             high: false,
+            mode_decision: false,
             #[cfg(feature = "residual-stats")]
             residual_q8: [0; 4],
+            #[cfg(feature = "residual-stats")]
+            search_stats: stats::SearchStats::default(),
             inter8_rate: 0,
+            inter4_trellis: false,
+            local_trellis: false,
             structural_rdo: 0,
             search_policy: Default::default(),
             quiet: false,
@@ -709,9 +761,10 @@ impl Picture {
         }
     }
 
-    // Rate-weighted search is independent of 8x8 transform syntax.
+    // Price motion consistently with the partition decision, even with one
+    // slice. Keep the legacy search for simple single-slice I/P coding.
     fn priced_search(&self) -> bool {
-        self.high || self.independent
+        self.mode_decision || self.high || self.independent
     }
 
     pub fn planes(&self) -> [Plane<'_>; 3] {
@@ -772,6 +825,7 @@ impl Picture {
         };
         self.subs.clear();
         self.y.angular = job.angular;
+        self.y.intra_satd = job.intra_satd;
         self.luma = Quant::new(qp);
         self.chroma = Quant::new(Quant::chroma_qp(qp));
         let mut state =
@@ -781,9 +835,16 @@ impl Picture {
         let mut quantizer = qp;
         let mut run = 0u32;
         let mut trial = LumaTrial::default();
+        let mut snapshot = snapshot::Saved::new();
         let cols = self.y.stride / 16;
         for idx in 0..self.motion.len() {
-            if limit != usize::MAX && idx.is_multiple_of(cols) && w.rbsp_len() > limit {
+            if limit != usize::MAX
+                && idx.is_multiple_of(cols)
+                && state
+                    .as_ref()
+                    .map_or_else(|| w.rbsp_len(), |s| s.bit_len(w) / 8 + 1)
+                    > limit
+            {
                 return Ok(Trial::OverBudget {
                     early: idx * 2 <= self.motion.len(),
                 });
@@ -808,10 +869,9 @@ impl Picture {
                 (my > 0).then(|| self.meta[idx - cols]),
             ];
             trial.skip_mv = None;
-            if self.priced_search()
-                && tools.mode_decision
+            if tools.mode_decision
                 && let Some(r) = reference
-                && let Some(mv) = self.probe_skip(
+                && let Some((mv, _)) = self.probe_skip_cached(
                     r,
                     [y, u, v],
                     idx,
@@ -821,7 +881,7 @@ impl Picture {
                         qp
                     },
                     job.min_skip_mse,
-                    &mut trial,
+                    Some(&mut trial),
                 )
             {
                 if let Some(c) = &mut state {
@@ -862,6 +922,7 @@ impl Picture {
                 }
                 p
             });
+            trial.selected = None;
             let decision = match pred {
                 Some(p) if tools.mode_decision => self.decide(y, idx, p, qp, &mut trial),
                 _ => decision::Decision {
@@ -883,6 +944,7 @@ impl Picture {
                 let recent = decision.primary.or(decision.contested)?;
                 self.older_candidate(old, idx, recent, &trial.src, qp, decision.inter_cost)
             });
+            let inter_cost = decision.inter_cost;
             let (mut candidate, mut challenger) = decision.shortlist(rdo, edge, qp);
             if self.independent
                 && state.is_none()
@@ -898,8 +960,6 @@ impl Picture {
                 }
             }
             if let Some(p) = alternate {
-                // A cached predictor belongs to the most recent reference.
-                trial.mv = None;
                 candidate.basis = Basis::Auto;
                 challenger = Some(rdo::Candidate {
                     inter: Some(p),
@@ -925,13 +985,54 @@ impl Picture {
                     basis: Basis::Sub,
                 });
             }
+            // A spatial estimate can justify another trial even when the
+            // regular intra search was pruned. Never displace a transform,
+            // partition or older-reference contender, or repeat an intra test.
+            let mut spatial = if let Some(probe) = self.search_policy.intra_probe
+                && probe.rdo
+                && rdo.is_some()
+                && qp >= 12
+                && candidate.inter.is_some()
+                && challenger.is_none_or(|c| c.inter.is_some())
+                && self.spatial_competes(&trial, probe.bits, decision::lambda(qp), inter_cost)
+            {
+                Some(rdo::Candidate {
+                    inter: None,
+                    basis: Basis::Large,
+                })
+            } else {
+                None
+            };
             // Each trial writes only this MB and reads previously completed
             // neighbours. The next trial overwrites its pixels, modes and
             // counts in decoding order. Never reuse a mutated prediction.
             let saved = state.clone();
+            let skip_trial = if let Some(policy) = self.search_policy.skip_rdo
+                && rdo.is_some()
+                && qp >= self.search_policy.skip_rdo_min_qp
+                && candidate.inter.is_some()
+                && let (Some(r), Some(c)) = (reference, &saved)
+            {
+                self.skip_trial(r, [y, u, v], idx, qp, c.skip_bits(neighbours), policy)
+            } else {
+                None
+            };
+            // When spatial prediction is the only challenger it often
+            // wins this preselected comparison. Visit it last so a win
+            // can keep the reconstructed block and the live CABAC state.
+            // The original inter prediction still owns exact ties.
+            let inter_first = if challenger.is_none()
+                && let Some(intra) = &mut spatial
+            {
+                std::mem::swap(&mut candidate, intra);
+                true
+            } else {
+                false
+            };
+            let keep_last = |last: u64, first: u64| last < first || (!inter_first && last == first);
             let mut best = None;
             let (coded, skip) = loop {
-                let probe = challenger.take();
+                let probe = challenger.take().or_else(|| spatial.take());
                 let probing = probe.is_some();
                 let choice = probe.unwrap_or(candidate);
                 let pred = choice.inter;
@@ -948,16 +1049,19 @@ impl Picture {
                 if pred.is_some_and(|p| self.try_exact_skip(p, [y, u, v], mx, my)) {
                     break (false, true);
                 }
-                let measuring = probing || best.is_some();
+                let measuring = probing || best.is_some() || skip_trial.is_some();
                 let mut score = u64::MAX;
                 let mut skip = false;
-                let start = w.bit_len();
+                let start = saved.as_ref().map_or(0, |s| s.bit_len(w));
+                let budget = if saved.is_some() { usize::MAX } else { 384 * 8 };
                 let initial = if measuring {
                     saved.as_ref().unwrap().position(w)
                 } else {
                     0
                 };
-                let coded = w.try_bounded(384 * 8, |w| {
+                let mut captured = false;
+                let writer_start = w.bit_len();
+                let coded = w.try_bounded(budget, |w| {
                     if let Some(c) = &mut state {
                         if reference.is_some() {
                             c.writer(w).skip(neighbours, false);
@@ -997,31 +1101,76 @@ impl Picture {
                         }
                         Coding::Pcm => return Ok(false),
                     }
-                    if measuring && w.bit_len() - start <= 384 * 8 {
+                    if state
+                        .as_ref()
+                        .is_some_and(|s| s.bit_len(w) - start > 384 * 8)
+                    {
+                        return Ok(false);
+                    }
+                    if measuring {
                         let end = state.as_ref().unwrap().position(w);
                         score = self.rd_cost([y, u, v], [mx, my], qp, end - initial);
+                        if skip_trial
+                            .as_ref()
+                            .is_some_and(|s| s.wins(qp, score, end - initial))
+                        {
+                            return Ok(false);
+                        }
                     }
-                    Ok(!probing && best.is_none_or(|(cost, _)| score <= cost))
+                    // A rejected append rolls back the writer. Save the bytes
+                    // and reconstruction first, only for a new leading trial.
+                    if probing && best.is_none_or(|(cost, _, _)| score < cost) {
+                        captured = snapshot.save(
+                            self,
+                            idx,
+                            [mx, my],
+                            state.as_ref().expect("CABAC trial"),
+                            w,
+                            writer_start,
+                        );
+                    }
+                    Ok(!probing && best.is_none_or(|(cost, _, _)| keep_last(score, cost)))
                 })?;
                 if skip && measuring {
-                    let mut c = saved.clone().unwrap();
-                    w.try_bounded(0, |w| {
-                        c.writer(w).skip(neighbours, true);
-                        score = self.rd_cost([y, u, v], [mx, my], qp, c.position(w) - initial);
-                        Ok(false)
-                    })?;
+                    let bits = saved.as_ref().unwrap().skip_bits(neighbours);
+                    score = self.rd_cost([y, u, v], [mx, my], qp, bits);
                 }
                 if probing {
-                    best = Some((score, choice));
-                } else if let Some((cost, winner)) = best.take()
-                    && cost < score
+                    // In a three-way comparison, keep the original
+                    // challenger on a tie between the first two trials.
+                    if best.is_none_or(|(cost, _, _)| score < cost) {
+                        best = Some((score, choice, captured));
+                    }
+                } else if let Some((cost, winner, retained)) = best.take()
+                    && !keep_last(score, cost)
                 {
                     candidate = winner;
+                    // Skip, PCM and unbuffered trials take the normal replay
+                    // path even if a previous candidate fit in the buffer.
+                    if retained {
+                        snapshot.restore(
+                            self,
+                            idx,
+                            [mx, my],
+                            state.as_mut().expect("CABAC trial"),
+                            w,
+                        )?;
+                        self.motion[idx] = winner.inter.map(|p| p.mv);
+                        break (true, false);
+                    }
+                } else if !coded && !skip && skip_trial.is_some() {
+                    // Rebuild the already validated skip after the losing
+                    // trial overwrote this block's pixels and counts.
+                    let r = reference.expect("P skip reference");
+                    let mv = self
+                        .early_skip(r, [y, u, v], idx, qp, 255 * 255)
+                        .expect("validated skip prediction");
+                    self.motion[idx] = Some([mv; 4]);
+                    break (false, true);
                 } else {
                     break (coded, skip);
                 }
                 state.clone_from(&saved);
-                trial.mv = None;
             };
             if !coded {
                 state = saved;
@@ -1099,21 +1248,11 @@ impl Picture {
     fn chroma_mode(&self, planes: [Plane<'_>; 2], x: usize, y: usize, price: u32) -> ChromaMode {
         let mut cost = [0, price * 2, price * 3];
         for (component, plane) in self.uv.iter().zip(planes) {
-            for (dx, dy) in CHROMA {
-                let src = component.load(plane, x + dx, y + dy);
-                for mode in [ChromaMode::Dc, ChromaMode::Horizontal, ChromaMode::Vertical] {
-                    if (mode == ChromaMode::Horizontal && x == 0)
-                        || (mode == ChromaMode::Vertical && y == 0)
-                    {
-                        continue;
-                    }
-                    let pred = component.chroma_pred(x, y, dx, dy, mode);
-                    cost[mode as usize] += src
-                        .iter()
-                        .zip(pred)
-                        .map(|(a, b)| a.abs_diff(b))
-                        .sum::<u32>();
-                }
+            let residuals = component
+                .chroma_edges(x, y)
+                .costs(&component.chroma_source(plane, x, y));
+            for (c, e) in cost.iter_mut().zip(residuals) {
+                *c += e;
             }
         }
         let mut best = ChromaMode::Dc;
@@ -1208,15 +1347,27 @@ impl Picture {
                 }
             }
         } else if let Some(c) = &mut state {
-            if basis != Basis::Intra16 {
+            if self.meta[idx].b_intra {
+                debug_assert!(basis == Basis::Large);
+                c.writer(w).b_intra_nxn(neighbours);
+            } else if basis != Basis::Intra16 {
                 c.writer(w).intra(neighbours, p_slice, false);
             }
         } else if basis != Basis::Intra16 {
             w.ue(if p_slice { 5 } else { 0 });
         }
+        // A macroblock signals just one luma transform size. Both scans
+        // occupy the same 256 coefficients in the trial's scratch space.
+        fn quadrants(levels: &mut [Block; 16]) -> &mut [[i32; 64]; 4] {
+            levels
+                .as_flattened_mut()
+                .as_chunks_mut::<64>()
+                .0
+                .try_into()
+                .expect("four quadrants")
+        }
         let mut luma = [[0; 16]; 16];
         let mut pattern = 0u8;
-        let mut big = [[0; 64]; 4];
         let mut large = false;
         let mut whole = None;
         let choose_intra = intra && self.high && price.is_some();
@@ -1231,6 +1382,11 @@ impl Picture {
                 trial.complete(&self.y, y, mx, my, p);
             }
             let mut mask = 0;
+            let large_price = state
+                .as_deref()
+                .filter(|_| refine && self.inter8_rate != 0)
+                .map(|s| trellis::Price::new(s, qp, self.inter8_rate));
+            let small_price = large_price.filter(|_| self.inter4_trellis);
             if self.high
                 && price.is_some()
                 && (basis == Basis::Large
@@ -1240,24 +1396,41 @@ impl Picture {
                         && (refine || (!p.simple && p.shape == Shape::Whole))
                         && transform8::correlated(trial)))
             {
-                let pricing = state
-                    .as_deref()
-                    .filter(|_| refine && self.inter8_rate != 0)
-                    .map(|s| (s, self.inter8_rate));
-                pattern = transform8::encode(self.y.dsp, trial, qp, &mut big, refine, pricing);
+                pattern = transform8::encode(
+                    self.y.dsp,
+                    trial,
+                    qp,
+                    quadrants(&mut luma),
+                    refine,
+                    large_price.map(|p| (p, self.local_trellis)),
+                );
                 large = pattern != 0;
             } else {
-                mask =
+                mask = if small_price.is_some() {
+                    self.y.dsp.inter_candidates(
+                        &trial.src,
+                        &trial.pred,
+                        self.luma.batch(),
+                        &mut luma,
+                    )
+                } else {
                     self.y
                         .dsp
-                        .inter_levels(&trial.src, &trial.pred, self.luma.batch(), &mut luma);
+                        .inter_levels(&trial.src, &trial.pred, self.luma.batch(), &mut luma)
+                };
             }
             for (j, row) in trial.pred.iter().enumerate() {
                 let start = (my + j) * self.y.stride + mx;
                 self.y.pixels[start..start + 16].copy_from_slice(row);
             }
-            let residual_price =
-                price.map(|v| (v * u32::from(self.search_policy.inter4_price) + 8) / 16);
+            // The trellis already compared with the all-zero reconstruction.
+            // Charging the quick discard estimate as well would count rate twice.
+            let residual_price = price
+                .filter(|_| small_price.is_none())
+                .map(|v| self.inter4_cost(v));
+            // Mask bits follow luma 4×4 scan order. Each consecutive
+            // group of four blocks shares one 8×8 source quadrant.
+            let mut previous_quadrant = None;
             let search = state
                 .as_deref()
                 .filter(|_| qp >= 12 && inter4_rdo != Inter4Rdo::Off);
@@ -1266,7 +1439,28 @@ impl Picture {
                 mask &= mask - 1;
                 let (dx, dy) = LUMA[i];
                 let pred = tile_block(&trial.pred, dx, dy);
-                let mut levels = luma[i];
+                let mut levels = if let Some(price) = small_price {
+                    let price = if self.local_trellis {
+                        match previous_quadrant {
+                            Some((q, local)) if q == i / 4 => local,
+                            _ => {
+                                let local = price.quadrant(&trial.src, i / 4);
+                                previous_quadrant = Some((i / 4, local));
+                                local
+                            }
+                        }
+                    } else {
+                        price
+                    };
+                    let selected = price.luma4(&self.luma, luma[i]);
+                    if selected == [0; 16] {
+                        luma[i] = selected;
+                        continue;
+                    }
+                    selected
+                } else {
+                    luma[i]
+                };
                 let base = self.luma.unrounded(&levels);
                 let mut recon = base.map(|v| (v + 32) >> 6);
                 if let Some(cost) = residual_price {
@@ -1309,14 +1503,10 @@ impl Picture {
             large = true;
             pattern = self
                 .y
-                .intra8(trial, [mx, my], qp, cost, &mut big, &mut modes);
+                .intra8(trial, [mx, my], qp, cost, quadrants(&mut luma), &mut modes);
         } else {
             // Each Intra4×4 prediction reads reconstructed neighbours.
-            let penalty = if self.priced_search() {
-                price.unwrap_or(0) as i32 * 2
-            } else {
-                0
-            };
+            let penalty = price.unwrap_or(0) as i32 * if self.y.intra_satd { 3 } else { 2 };
             for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
                 let (x, y0) = (mx + dx, my + dy);
                 let src = if choose_intra {
@@ -1339,10 +1529,7 @@ impl Picture {
                 self.y.store(x, y0, pred, recon);
             }
         }
-        let chroma_mode = if intra
-            && self.priced_search()
-            && let Some(price) = price
-        {
+        let chroma_mode = if intra && let Some(price) = price {
             self.chroma_mode([u, v], mx / 2, my / 2, price)
         } else {
             ChromaMode::Dc
@@ -1458,7 +1645,9 @@ impl Picture {
             }
         }
         #[cfg(feature = "residual-stats")]
-        let start = state.as_deref().map_or(0, |c| c.position(w));
+        let start = state
+            .as_deref()
+            .map_or_else(|| w.bit_len() as u64, |c| c.position(w));
         if let Some(block) = whole {
             if let Some(c) = state.as_mut() {
                 let mut writer = c.writer(w);
@@ -1488,10 +1677,14 @@ impl Picture {
                     self.y.clear_counts(mx, my, 16);
                 }
             }
+        } else if pattern & 15 == 0 {
+            // Uncoded tiles emit no residual syntax. Clear the entire
+            // neighbour context even when reusing a rejected trial.
+            self.y.clear_counts(mx, my, 16);
         } else if large {
             let stride = self.y.stride / 4;
             let mut writer = state.as_mut().expect("High requires CABAC").writer(w);
-            for (i, block) in big.iter().enumerate() {
+            for (i, block) in quadrants(&mut luma).iter().enumerate() {
                 let coded = pattern & (1 << i) != 0;
                 if coded {
                     writer.residual8(block);
@@ -1501,8 +1694,6 @@ impl Picture {
                     self.y.counts[start..start + 2].fill(u8::from(coded));
                 }
             }
-        } else if pattern & 15 == 0 {
-            self.y.clear_counts(mx, my, 16);
         } else {
             // Clear uncoded quadrants before the next block reads its
             // neighbours. Preserve the H.264 group and block order.
@@ -1526,7 +1717,9 @@ impl Picture {
             }
         }
         #[cfg(feature = "residual-stats")]
-        let chroma_start = state.as_deref().map_or(0, |c| c.position(w));
+        let chroma_start = state
+            .as_deref()
+            .map_or_else(|| w.bit_len() as u64, |c| c.position(w));
         if has_dc || has_ac {
             for (i, c) in chroma.iter().enumerate() {
                 if let Some(b) = &mut state {
@@ -1564,6 +1757,12 @@ impl Picture {
             };
             c.residual_q8[category] += chroma_start - start;
             c.residual_q8[3] += c.position(w) - chroma_start;
+        } else {
+            // A rejected trial replaces the entire macroblock metadata.
+            self.meta[idx].cavlc_bits = [
+                (chroma_start - start) as u32,
+                (w.bit_len() as u64 - chroma_start) as u32,
+            ];
         }
         Ok(Coding::Residual)
     }
@@ -1573,6 +1772,60 @@ enum Coding {
     Residual,
     Skip,
     Pcm,
+}
+
+#[test]
+fn whole_b_chroma_matches_four_independent_tiles() {
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let mut refs = Picture::new(size, DspFns::detect());
+    let mut current = Picture::new(size, DspFns::detect());
+    let [a, b] = &mut refs.uv;
+    for i in 0..256 {
+        a.pixels[i] = (i * 37) as u8;
+        b.pixels[i] = (i * 13 + 9) as u8;
+    }
+    let first = Mv(-7, -3);
+    let second = Mv(-2, -5);
+    for lists in [
+        [Some(first), None],
+        [None, Some(second)],
+        [Some(first), Some(second)],
+    ] {
+        let mut data = [0u8; 256];
+        for (dx, dy) in CHROMA {
+            let x = 8 + dx;
+            let y = 8 + dy;
+            let p = a.predict(x, y, first, true);
+            let q = b.predict(x, y, second, true);
+            for i in 0..16 {
+                data[(y + i / 4) * 16 + x + i % 4] = match lists {
+                    [Some(_), None] => p[i],
+                    [None, Some(_)] => q[i],
+                    _ => (p[i] + q[i] + 1) >> 1,
+                } as u8;
+            }
+        }
+        let residual = current.uv[0].chroma_blocks(
+            Plane {
+                data: &data,
+                stride: 16,
+            },
+            8,
+            8,
+            &Quant::new(0),
+            Some((a, [first; 4], Some((b, [lists; 4])), None)),
+            ChromaMode::Dc,
+        );
+        assert_eq!(residual.dc, [0; 4]);
+        assert!(!residual.has_ac);
+        for y in 8..16 {
+            let row = y * 16 + 8..y * 16 + 16;
+            assert_eq!(&current.uv[0].pixels[row.clone()], &data[row]);
+        }
+    }
 }
 
 #[test]
@@ -1600,4 +1853,63 @@ fn directional_chroma_uses_only_available_outer_edges() {
         pixels[j * 16 + 8..j * 16 + 16].copy_from_slice(&edges);
     }
     assert!(mode(&pixels, 8, 8) == ChromaMode::Vertical);
+}
+
+#[test]
+fn chroma_costs_cover_all_neighbour_combinations_and_cropped_edges() {
+    let size = Video {
+        width: 30.try_into().unwrap(),
+        height: 26.try_into().unwrap(),
+    };
+    let mut picture = Picture::new(size, DspFns::scalar());
+    let c = &mut picture.uv[0];
+    let left = [0, 8, 16, 8, 64, 96, 128, 96];
+    let top = [4, 16, 24, 36, 16, 24, 32, 72];
+    let samples: [u8; 17 * 13] = std::array::from_fn(|i| (i * 137) as u8);
+    for (x, y, dc) in [
+        (0, 0, [128; 4]),
+        (8, 0, [8, 8, 96, 96]),
+        (0, 8, [20, 36, 20, 36]),
+        (8, 8, [14, 36, 96, 66]),
+    ] {
+        if x > 0 {
+            for (j, &v) in left.iter().enumerate() {
+                c.pixels[(y + j) * c.stride + x - 1] = v;
+            }
+        }
+        if y > 0 {
+            let i = (y - 1) * c.stride + x;
+            c.pixels[i..i + 8].copy_from_slice(&top);
+        }
+        let edges = c.chroma_edges(x, y);
+        assert_eq!(edges.dc, dc);
+        let source = Plane {
+            data: &samples,
+            stride: 17,
+        };
+        let cost = edges.costs(&c.chroma_source(source, x, y));
+        for mode in [ChromaMode::Dc, ChromaMode::Horizontal, ChromaMode::Vertical] {
+            if (mode == ChromaMode::Horizontal && x == 0)
+                || (mode == ChromaMode::Vertical && y == 0)
+            {
+                continue;
+            }
+            let pred = edges.predict(mode);
+            let mut sad = 0;
+            for (dx, dy) in CHROMA {
+                let tile = c.load(source, x + dx, y + dy);
+                for (k, &sample) in tile.iter().enumerate() {
+                    let (i, j) = (dx + k % 4, dy + k / 4);
+                    let value = match mode {
+                        ChromaMode::Dc => dc[dy / 4 * 2 + dx / 4],
+                        ChromaMode::Horizontal => left[j],
+                        ChromaMode::Vertical => top[i],
+                    };
+                    assert_eq!(pred[j][i], value);
+                    sad += sample.abs_diff(i32::from(value));
+                }
+            }
+            assert_eq!(cost[mode as usize], sad);
+        }
+    }
 }

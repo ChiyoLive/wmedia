@@ -17,6 +17,24 @@ pub enum EncodingMode {
 }
 
 impl EncodingMode {
+    /// Maximum IDR spacing in frames for the constant-rate product presets.
+    ///
+    /// Round down to stay within two seconds for streaming or four seconds
+    /// for recording. Returns `None` if no whole frame fits or the result
+    /// exceeds `u32`. Pass this explicitly to the encoder constructor.
+    pub fn recommended_keyframe_interval(
+        self,
+        frame_interval: wmedia_core::TimeBase,
+    ) -> Option<u32> {
+        let seconds = match self {
+            Self::ZeroLatency | Self::Live => 2,
+            Self::Recording => 4,
+        };
+        let (ticks, scale) = frame_interval.ratio();
+        let frames = seconds * u64::from(scale) / u64::from(ticks);
+        u32::try_from(frames).ok().filter(|&n| n != 0)
+    }
+
     /// Future frames needed before steady-state output.
     pub const fn lookahead(self) -> usize {
         match self {
@@ -27,8 +45,41 @@ impl EncodingMode {
     }
 }
 
+#[test]
+fn keyframe_limits_use_the_exact_frame_interval() {
+    use wmedia_core::TimeBase;
+    for (num, den, streaming, recording) in [
+        (25, 1, 50, 100),
+        (30, 1, 60, 120),
+        (60, 1, 120, 240),
+        (30000, 1001, 59, 119),
+        (60000, 1001, 119, 239),
+    ] {
+        let interval = TimeBase::new(den, num).unwrap();
+        for mode in [EncodingMode::ZeroLatency, EncodingMode::Live] {
+            assert_eq!(
+                mode.recommended_keyframe_interval(interval),
+                Some(streaming)
+            );
+        }
+        assert_eq!(
+            EncodingMode::Recording.recommended_keyframe_interval(interval),
+            Some(recording)
+        );
+    }
+    for interval in [TimeBase::new(5, 1), TimeBase::new(1, u32::MAX)] {
+        assert_eq!(
+            EncodingMode::Recording.recommended_keyframe_interval(interval.unwrap()),
+            None
+        );
+    }
+}
+
 const W: usize = 32;
 const H: usize = 18;
+// Mean absolute change on the preview grid. B groups must not cross
+// such a step, even at the far end of a multi-picture group.
+const LARGE_CHANGE: u32 = 32;
 
 // Bounded work even at high resolutions. Sample a centered 2x2 patch per
 // cell. Compare both position and the overall distribution for hard cuts.
@@ -106,6 +157,14 @@ impl Preview {
             .sum();
         change > W * H && self.distance(other) > 32
     }
+
+    // A new layout can have the same histogram. Require a stable successor
+    // in the same control interval to distinguish it from a flash or pan.
+    fn settled_cut(&self, current: &Self, next: Option<&Entry>) -> bool {
+        self.distance(current) >= 40
+            && next
+                .is_some_and(|n| !n.force && n.rate.is_none() && current.distance(&n.preview) <= 4)
+    }
 }
 
 struct Entry {
@@ -131,7 +190,7 @@ pub(super) struct Lookahead {
     pending: Option<(crate::dpb::Group, usize)>,
     max_b: usize,
     tree: Option<tree::Tree>,
-    deferred: Option<(bool, usize)>,
+    deferred: Option<tree::AnalysisOptions>,
 }
 
 impl Lookahead {
@@ -160,7 +219,7 @@ impl Lookahead {
         frame: Frame<Yuv420p>,
         force: bool,
         [pts, dts]: [Option<i64>; 2],
-        motion: crate::tuning::MotionTuning,
+        tuning: &crate::Tuning,
         plan: bool,
         overlap: bool,
     ) {
@@ -178,6 +237,11 @@ impl Lookahead {
                         .back()
                         .is_none_or(|last| last.preview.cut(&preview));
                 let max_b = if plan { self.max_b } else { 0 };
+                let options = tree::AnalysisOptions {
+                    boundary,
+                    max_b,
+                    allocation: tree::Allocation::new(tuning, self.mode),
+                };
                 // The newest input is outside the 12-entry group DP in
                 // Recording. Live never uses group DP. Only defer work when
                 // every possible current anchor already has its AQ map.
@@ -189,14 +253,15 @@ impl Lookahead {
                             .take(self.max_b + 1)
                             .all(|e| e.analysis.offsets().is_some()));
                 if overlap && ready {
-                    self.deferred = Some((boundary, max_b));
+                    self.deferred = Some(options);
                     tree::Field::default()
                 } else {
-                    tree.input.analyze(&frame, boundary, max_b)
+                    tree.input.analyze(&frame, options)
                 }
             });
         // Check each source pair once. A positive match anywhere in the
         // bounded window reserves the wider reference margins in advance.
+        let motion = &tuning.motion;
         let scroll = motion
             .scroll
             .zip(self.queue.back())
@@ -259,21 +324,17 @@ impl Lookahead {
 
     pub fn receive(&mut self, encoder: &mut H264Encoder) -> Result<Output<Packet<Video>>, Error> {
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-        if let Some((boundary, max_b)) = self.deferred.take() {
+        if let Some(options) = self.deferred.take() {
             let frame = self.queue.back().expect("full queue").frame.clone();
             let tree = self.tree.as_mut().expect("temporal AQ");
             // The caller may replace the pool between send and receive.
             let Some(pool) = encoder.executor.pool.clone() else {
-                self.queue.back_mut().unwrap().analysis =
-                    tree.input.analyze(&frame, boundary, max_b);
+                self.queue.back_mut().unwrap().analysis = tree.input.analyze(&frame, options);
                 return self.emit(encoder);
             };
             let mut input = std::mem::take(&mut tree.input);
             let (result, field) = pool.install(|| {
-                rayon_core::join(
-                    || self.emit(encoder),
-                    || input.analyze(&frame, boundary, max_b),
-                )
+                rayon_core::join(|| self.emit(encoder), || input.analyze(&frame, options))
             });
             // Only an entry near the front could have been consumed, even
             // on drain. Publish analysis once, including after a VBV error.
@@ -295,6 +356,13 @@ impl Lookahead {
             .take(remaining as usize)
             .take_while(|(a, b)| !b.force && b.rate.is_none() && !a.preview.cut(&b.preview))
             .map(|(a, b)| a.preview.distance(&b.preview))
+    }
+
+    // The arriving picture and three successors must agree with their
+    // respective predecessors. A short tail gives insufficient evidence.
+    fn sustained_still(&self, remaining: u32) -> bool {
+        let mut changes = self.changes(remaining);
+        (0..3).all(|_| changes.next() == Some(0))
     }
 
     fn sustained_motion(&self, remaining: u32, groups: crate::tuning::GroupTuning) -> bool {
@@ -367,6 +435,12 @@ impl Lookahead {
             return Ok(Output::End);
         };
         let policy = encoder.tuning;
+        let allocation = tree::Allocation::new(&policy, self.mode);
+        let origin = if self.tree.is_some() {
+            allocation.origin(encoder.rate.is_crf())
+        } else {
+            0
+        };
         let scroll = policy.motion.scroll.is_some()
             && (self.queue.iter().any(|e| e.scroll)
                 || (self.mode == EncodingMode::Live
@@ -409,9 +483,7 @@ impl Lookahead {
             let offset = if branch == Branch::Middle {
                 policy.qp.reference_b
             } else {
-                policy
-                    .qp
-                    .disposable(encoder.dpb.recent_even, group.count + 1, distance)
+                policy.qp.disposable_offset(group.count, distance)
             };
             let sibling = if remaining == 2
                 && encoder.parallel_b
@@ -423,9 +495,7 @@ impl Lookahead {
                     frame: &self.queue[1].frame,
                     display: group.future.0 - 1,
                     branch: if layered { Branch::Right } else { Branch::Flat },
-                    offset: policy
-                        .qp
-                        .disposable(encoder.dpb.recent_even, group.count + 1, 1),
+                    offset: origin + policy.qp.disposable_offset(group.count, 1),
                 })
             } else {
                 None
@@ -433,7 +503,7 @@ impl Lookahead {
             let mut packet = encoder.encode(
                 &self.queue[index].frame,
                 Slice::Bidirectional(encoder.next_reference),
-                offset,
+                origin + offset,
                 group.future.0 - distance as u32,
                 Analysis::Bidirectional(
                     branch,
@@ -460,7 +530,11 @@ impl Lookahead {
             return Ok(Output::Ready(packet));
         }
         let future = self.queue.get(1);
-        let changed = self.previous.as_ref().is_some_and(|p| p.cut(&head.preview));
+        let live = encoder.rdo == Some(EncodingMode::Live) && encoder.rate.is_abr();
+        let transitions = live && policy.live_transitions;
+        let changed = self.previous.as_ref().is_some_and(|p| {
+            p.cut(&head.preview) || (transitions && p.settled_cut(&head.preview, future))
+        });
         // A one-frame flash returns to the old scene. Keep the old anchor
         // through the flash so its falling edge cannot trigger another IDR.
         let flash = changed
@@ -485,7 +559,6 @@ impl Lookahead {
                     && head.preview.distance(&n.preview) <= u32::from(policy.groups.reuse_distance)
             })
             .count();
-        let live = encoder.rdo == Some(EncodingMode::Live) && encoder.rate.is_abr();
         let recording = encoder.rdo == Some(EncodingMode::Recording) && encoder.rate.is_crf();
         // A translated picture can remain a valuable predictor even when
         // the fixed grid misses the match. Protect the new anchor only if
@@ -540,6 +613,9 @@ impl Lookahead {
             && let Some(old) = &self.previous
             && old.distance(&head.preview) > motion_floor
             && !old.cut(&next.preview)
+            && (!transitions
+                || (old.distance(&head.preview) < LARGE_CHANGE
+                    && head.preview.distance(&next.preview) < LARGE_CHANGE))
             && let limit = tree::group_limit(&self.queue, self.max_b, remaining, policy.groups)
             && limit > 0
         {
@@ -554,6 +630,7 @@ impl Lookahead {
                 if later.force
                     || later.rate.is_some()
                     || current.cut(&later.preview)
+                    || (transitions && current.distance(&later.preview) >= LARGE_CHANGE)
                     || old.cut(&later.preview)
                     || current.distance(&later.preview) <= motion_floor
                 {
@@ -567,7 +644,8 @@ impl Lookahead {
                     count,
                     remaining - count as u32,
                     false,
-                    policy.dependency_thresholds,
+                    allocation,
+                    transitions && policy.live_idr_budget,
                 );
             }
             // With two short-term references a paired P can predict
@@ -599,7 +677,7 @@ impl Lookahead {
             let mut packet = encoder.encode(
                 &next.frame,
                 Slice::Predicted(encoder.next_reference),
-                anchor_offset,
+                origin + anchor_offset,
                 group.future.0,
                 Analysis::Anchor {
                     following_b: (encoder.parallel_b
@@ -610,7 +688,7 @@ impl Lookahead {
                     temporal,
                     path: path.as_ref(),
                     stationary: false,
-                    startup_delta: 0,
+                    feedback_delta: 0,
                 },
             )?;
             packet.timing.dts = self.queue[0].dts;
@@ -627,13 +705,44 @@ impl Lookahead {
             self.pending = Some((group, count));
             return Ok(Output::Ready(packet));
         }
-        let startup_delta = if live && idr && encoder.last_qp.is_none() {
+        let mut feedback_delta = if live && idr && encoder.last_qp.is_none() {
             policy
                 .live_startup
                 .map_or(0, |s| self.startup_delta(s, remaining))
         } else {
             0
         };
+        // A lone discontinuity may be followed by long reuse. Only raise
+        // the feedback QP for consecutive large changes. Still-picture
+        // savings instead use a temporary offset and require three more
+        // near-identical previews before the next control or GOP boundary.
+        let mut still = false;
+        let band_override = policy
+            .live_still_misses
+            .filter(|_| live && encoder.reordered && encoder.rate.needs_still_credit());
+        if (transitions || band_override.is_some())
+            && !idr
+            && !flash
+            && head.rate.is_none()
+            && let Some(old) = &self.previous
+        {
+            match old.distance(&head.preview) {
+                0 => still = self.sustained_still(remaining),
+                LARGE_CHANGE..
+                    if transitions
+                        && (!policy.live_transition_credit
+                            || encoder.rate.needs_transition_credit())
+                        && self
+                            .changes(remaining)
+                            .next()
+                            .is_some_and(|d| d >= LARGE_CHANGE) =>
+                {
+                    let base = encoder.rate.start(&head.frame.view(), false);
+                    feedback_delta = 44u8.saturating_sub(base).min(12);
+                }
+                _ => {}
+            }
+        }
         if (idr || !flash)
             && let Some(tree) = &mut self.tree
         {
@@ -642,7 +751,8 @@ impl Lookahead {
                 0,
                 remaining,
                 idr,
-                policy.dependency_thresholds,
+                allocation,
+                transitions && policy.live_idr_budget,
             );
         }
         let head = &self.queue[0];
@@ -654,6 +764,20 @@ impl Lookahead {
         // Bound the reservation to the next P in this same control interval.
         let mut repeat = false;
         let mut offset = offset;
+        if idr && live && policy.live_idr_budget {
+            // Apply after the queued bitrate change and startup correction.
+            // Keep the nominal QP for feedback. Off-cycle requests, cuts
+            // and depleted buffers retain the smaller IDR allowance.
+            let reused = reuse >= 4 && encoder.position == 0 && !encoder.rate.needs_still_credit();
+            let frame = head.frame.view();
+            let nominal = encoder
+                .rate
+                .start(&frame, true)
+                .saturating_add(feedback_delta)
+                .min(51);
+            let initial = nominal.saturating_add_signed(offset).min(51);
+            offset = encoder.rate.live_idr_qp(&frame, initial, reused) as i8 - nominal as i8;
+        }
         if live
             && !idr
             && !flash
@@ -699,16 +823,23 @@ impl Lookahead {
         } else {
             Slice::Predicted(encoder.next_reference)
         };
+        let stable_band = band_override.filter(|_| still && !repeat);
+        if let Some(misses) = stable_band {
+            search.stationary_misses = misses;
+        }
+        if transitions && still && !repeat {
+            offset = encoder.rate.still_offset(&head.frame.view());
+        }
         let path = (search.temporal_seed && !idr).then(|| MotionPath::new(&self.queue, 0));
         let mut packet = match encoder.encode(
             &head.frame,
             kind,
-            offset,
+            origin + offset,
             if idr { 0 } else { encoder.position },
             Analysis::Anchor {
                 following_b: None,
                 search,
-                startup_delta,
+                feedback_delta,
                 path: path.as_ref(),
                 temporal: if disposable {
                     None
@@ -720,7 +851,7 @@ impl Lookahead {
                 stationary: (recording && repeat)
                     || live
                         && encoder.reordered
-                        && (!adaptive || repeat)
+                        && (!adaptive || repeat || stable_band.is_some())
                         && !idr
                         && !flash
                         && self
@@ -791,10 +922,12 @@ impl H264Encoder {
         Ok(())
     }
 
-    /// Search six additional directional modes in High-profile Intra4x4 and
-    /// Intra8x8 blocks. Same session requirements as [Self::set_rdo].
+    /// Search six additional directions in Intra4x4 blocks with CAVLC or
+    /// buffered High. High also searches Intra8x8. Requires mode decision.
+    /// Set before submitting frames. Selecting an encoding mode clears it.
     pub fn set_directional_intra(&mut self, enabled: bool) -> Result<(), Error> {
-        self.check_search(enabled)?;
+        let supported = self.tools.entropy == crate::Entropy::Cavlc || self.buffered_high();
+        self.check_search(enabled, supported)?;
         self.angular = enabled;
         Ok(())
     }
@@ -803,17 +936,20 @@ impl H264Encoder {
     /// and CABAC cost. Select Live or Recording first, with mode decision on.
     /// Reset preserves the setting. Selecting an encoding mode clears it.
     pub fn set_rdo(&mut self, enabled: bool) -> Result<(), Error> {
-        self.check_search(enabled)?;
+        self.check_search(enabled, self.buffered_high())?;
         self.rdo = enabled.then(|| self.encoding_mode());
         Ok(())
     }
 
-    fn check_search(&self, enabled: bool) -> Result<(), Error> {
+    fn buffered_high(&self) -> bool {
+        self.lookahead.is_some() && self.bands[0].high()
+    }
+
+    fn check_search(&self, enabled: bool, supported: bool) -> Result<(), Error> {
         if self.finished
             || self.last_qp.is_some()
             || self.in_flight() != 0
-            || (enabled
-                && (self.lookahead.is_none() || !self.tools.mode_decision || !self.bands[0].high()))
+            || (enabled && (!self.tools.mode_decision || !supported))
         {
             return Err(Error::Range);
         }
@@ -834,7 +970,7 @@ impl H264Encoder {
         let Some(queue) = &mut self.lookahead else {
             return if enabled { Err(Error::Range) } else { Ok(()) };
         };
-        queue.tree = enabled.then(tree::Tree::default);
+        queue.tree = enabled.then(|| tree::Tree::new(self.rate.crf()));
         Ok(())
     }
 
@@ -936,8 +1072,11 @@ fn spatial_detail_limits_the_intra_probe_and_forced_idr_clears_its_history() {
     enc.set_encoding_mode(EncodingMode::Live).unwrap();
     let queue = enc.lookahead.as_mut().unwrap();
     let mut pool = FramePool::<Yuv420p>::new(size, 7).unwrap();
-    let motion = crate::tuning::MotionTuning {
-        intra_probe: Some(Default::default()),
+    let tuning = crate::Tuning {
+        motion: crate::tuning::MotionTuning {
+            intra_probe: Some(Default::default()),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut push = |base: u8, force: bool| {
@@ -948,7 +1087,7 @@ fn spatial_detail_limits_the_intra_probe_and_forced_idr_clears_its_history() {
                 *p = base + ((x / 4) % 2) as u8 * 20;
             }
         }
-        queue.push(input.freeze(), force, [None; 2], motion, false, false);
+        queue.push(input.freeze(), force, [None; 2], &tuning, false, false);
         queue.queue.back().unwrap().prefer_intra
     };
     // Local detail is 10, averaged over horizontal and vertical gradients.
@@ -982,11 +1121,12 @@ fn live_motion_run_obeys_the_floor_and_control_boundaries() {
             frame.freeze(),
             false,
             [None; 2],
-            Default::default(),
+            &crate::Tuning::default(),
             false,
             false,
         );
     }
+    assert!(!look.sustained_still(3));
     let mut groups = crate::tuning::GroupTuning::default();
     assert!(!look.sustained_motion(3, groups));
     groups.live_motion_run = std::num::NonZeroU8::new(3);
@@ -1030,7 +1170,7 @@ fn cadence_requires_two_motion_repeat_pairs_inside_one_interval() {
             frame.freeze(),
             false,
             [None; 2],
-            Default::default(),
+            &crate::Tuning::default(),
             false,
             false,
         );
@@ -1077,7 +1217,7 @@ fn startup_preserves_texture_unless_motion_is_followed_by_reuse() {
             frame.freeze(),
             false,
             [None; 2],
-            Default::default(),
+            &crate::Tuning::default(),
             false,
             false,
         );
@@ -1169,4 +1309,52 @@ fn a_repeat_pair_cannot_cross_an_idr_or_rate_change() {
         assert!(matches!(enc.receive(), Ok(Output::End)));
         assert!(!enc.rate.expects_repeat());
     }
+}
+
+#[test]
+fn still_run_requires_three_future_steps_before_any_boundary() {
+    use wmedia_core::{FramePool, TimeBase};
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 60).unwrap();
+    let mut enc = H264Encoder::live(
+        size,
+        time,
+        time,
+        60,
+        crate::RateControl::Abr {
+            bitrate: 480_000,
+            vbv_buffer: 480_000,
+        },
+    )
+    .unwrap();
+    enc.set_encoding_mode(EncodingMode::Live).unwrap();
+    let look = enc.lookahead.as_mut().unwrap();
+    let mut pool = FramePool::<Yuv420p>::new(size, 4).unwrap();
+    for _ in 0..4 {
+        let mut frame = pool.try_acquire().unwrap();
+        frame.plane_mut(0).unwrap().0.fill(96);
+        look.push(
+            frame.freeze(),
+            false,
+            [None; 2],
+            &crate::Tuning::default(),
+            false,
+            false,
+        );
+    }
+    assert!(look.sustained_still(3));
+    assert!(!look.sustained_still(2));
+    look.queue[3].rate = Some(240_000);
+    assert!(!look.sustained_still(3));
+    look.queue[3].rate = None;
+    look.queue[1].force = true;
+    assert!(!look.sustained_still(3));
+    look.queue[1].force = false;
+    look.queue[3].preview.luma.fill(97);
+    assert!(!look.sustained_still(3));
+    look.queue.pop_back();
+    assert!(!look.sustained_still(3));
 }

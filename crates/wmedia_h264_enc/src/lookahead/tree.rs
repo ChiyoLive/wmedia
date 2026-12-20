@@ -1,6 +1,7 @@
 //! Display-order block dependencies. Rolling quarter-resolution luma grids
 //! and one compact motion field per queued successor.
 use super::{Entry, Frame, Yuv420p};
+use crate::tuning::TemporalModel;
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -52,7 +53,7 @@ impl Image {
         for i in (0..n).step_by(n.div_ceil(160)) {
             let (x, y) = (i % cols * 4, i / cols * 4);
             let src = self.block(x, y);
-            seed = Link::estimate(src, reference, x, y, seed, Link::default());
+            seed = Link::group_match(src, reference, x, y, seed);
             let pred = reference.block(
                 x.wrapping_add_signed(seed.dx as isize),
                 y.wrapping_add_signed(seed.dy as isize),
@@ -82,6 +83,9 @@ struct Link {
     weight: u8,
 }
 
+const LOG_CEILING: u32 = 240;
+const MOTION_PENALTY: u32 = 4;
+
 fn sad(a: [u8; 16], b: [u8; 16]) -> u32 {
     a.into_iter()
         .zip(b)
@@ -90,6 +94,20 @@ fn sad(a: [u8; 16], b: [u8; 16]) -> u32 {
 }
 
 impl Link {
+    // Group planning and the optional B credit use one running seed
+    // and a fixed matching scale, independent of the display-order map.
+    fn group_match(src: [u8; 16], reference: &Image, x: usize, y: usize, seed: Self) -> Self {
+        Self::estimate(
+            src,
+            reference,
+            x,
+            y,
+            seed,
+            Self::default(),
+            Allocation::default(),
+        )
+    }
+
     fn estimate(
         src: [u8; 16],
         reference: &Image,
@@ -97,10 +115,27 @@ impl Link {
         y: usize,
         left: Self,
         top: Self,
+        allocation: Allocation,
     ) -> Self {
         let mean = (src.iter().map(|&p| u32::from(p)).sum::<u32>() + 8) >> 4;
         let intra = sad(src, [mean as u8; 16]);
-        if intra < 32 {
+        // Costs sum sixteen preview samples. Keep a one-level
+        // deviation in the longer memory model.
+        let (noise, ceiling) = match allocation.model {
+            TemporalModel::Thresholds => (32, 224),
+            TemporalModel::Logarithmic => (16, LOG_CEILING),
+        };
+        if intra < noise {
+            // Flat blocks cannot identify a displacement. In a long
+            // window give the colocated block up to 3/4 credit instead.
+            // A mean difference of one luma level exhausts that credit.
+            if allocation.long_window {
+                let difference = sad(src, reference.block(x, y));
+                return Self {
+                    weight: (192 * noise.saturating_sub(difference) / noise) as u8,
+                    ..Self::default()
+                };
+            }
             return Self::default();
         }
         let mut best = (sad(src, reference.block(x, y)), 0i8, 0i8);
@@ -115,7 +150,7 @@ impl Link {
                 {
                     return;
                 }
-                let cost = sad(src, reference.block(rx, ry)) + 4;
+                let cost = sad(src, reference.block(rx, ry)) + MOTION_PENALTY;
                 if cost < best.0 {
                     *best = (cost, dx, dy);
                 }
@@ -127,7 +162,7 @@ impl Link {
                 probe(&mut best, top.dx, top.dy);
             }
             for step in [4, 2, 1] {
-                if best.0 <= 4 {
+                if best.0 <= MOTION_PENALTY {
                     break;
                 }
                 let (_, a, b) = best;
@@ -136,11 +171,18 @@ impl Link {
                 }
             }
         }
-        let weight = (intra.saturating_sub(best.0) * 224 / intra) as u8;
+        let weight = intra.saturating_sub(best.0) * ceiling / intra;
+        // Charge motion in the coding estimate, but compare only pixel
+        // differences with the expected quantization error.
+        let residual = if best.1 == 0 && best.2 == 0 {
+            best.0
+        } else {
+            best.0 - MOTION_PENALTY
+        };
         Self {
             dx: best.1,
             dy: best.2,
-            weight,
+            weight: allocation.link_weight(weight, residual),
         }
     }
 
@@ -203,6 +245,19 @@ impl<'a> MotionPath<'a> {
             .is_some()
     }
 
+    // Work in picture coordinates, including at a slice boundary. An
+    // unavailable lower row fails the first field lookup. The right edge
+    // needs an explicit check so it does not wrap to the next row.
+    pub(crate) fn neighbors(&self, index: usize, cols: usize) -> impl Iterator<Item = [i32; 2]> {
+        [
+            (index % cols + 1 < cols).then_some(index + 1),
+            Some(index + cols),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(move |i| self.displacement(i, cols))
+    }
+
     pub(crate) fn displacement(&self, index: usize, cols: usize) -> Option<[i32; 2]> {
         let (mut dx, mut dy) = (0i32, 0i32);
         for field in &self.fields[..self.len] {
@@ -248,8 +303,66 @@ impl Field {
     }
 }
 
+// Capture the policy once so deferred matching, backward propagation
+// and the picture offset all use the same horizon.
+#[derive(Clone, Copy)]
+pub(super) struct Allocation {
+    model: TemporalModel,
+    thresholds: [u16; 3],
+    long_window: bool,
+    noise: u32,
+}
+
+impl Default for Allocation {
+    fn default() -> Self {
+        Self::new(&crate::Tuning::default(), super::EncodingMode::Live)
+    }
+}
+
+impl Allocation {
+    pub(super) fn new(policy: &crate::Tuning, mode: super::EncodingMode) -> Self {
+        Self {
+            model: policy.temporal_model,
+            thresholds: policy.dependency_thresholds,
+            long_window: policy.temporal_model == TemporalModel::Logarithmic
+                && mode == super::EncodingMode::Recording,
+            noise: 0,
+        }
+    }
+
+    // A given prediction error is easier to correct at fine quantization.
+    // Blend the saved intra cost and a bounded estimate of how much
+    // reference error the residual leaves uncorrected. Never add a link
+    // when motion was no cheaper than intra prediction.
+    fn link_weight(self, weight: u32, residual: u32) -> u8 {
+        if self.noise == 0 || weight == 0 {
+            return weight as u8;
+        }
+        let total = self.noise + residual * residual;
+        let fraction = (LOG_CEILING * self.noise + total / 2) / total;
+        (weight + fraction).div_ceil(2) as u8
+    }
+
+    pub(super) fn origin(self, crf: bool) -> i8 {
+        match self.model {
+            TemporalModel::Thresholds => 0,
+            // One full future use is neutral at +2. A long CRF window
+            // also carries credit through sustained flat areas.
+            TemporalModel::Logarithmic => 2 + i8::from(self.long_window && crf),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct AnalysisOptions {
+    pub(super) boundary: bool,
+    pub(super) max_b: usize,
+    pub(super) allocation: Allocation,
+}
+
 #[derive(Default)]
 pub(super) struct Admission {
+    noise: u32,
     previous: Image,
     history: [Image; 3],
     available: usize,
@@ -262,16 +375,20 @@ pub(super) struct Tree {
     pub(super) input: Admission,
     incoming: Vec<u32>,
     outgoing: Vec<u32>,
+    above: Vec<i8>,
     pub(super) scheduled: Scheduled,
 }
 
 impl Admission {
-    pub(super) fn analyze(
-        &mut self,
-        frame: &Frame<Yuv420p>,
-        boundary: bool,
-        max_b: usize,
-    ) -> Field {
+    pub(super) fn analyze(&mut self, frame: &Frame<Yuv420p>, options: AnalysisOptions) -> Field {
+        let AnalysisOptions {
+            boundary,
+            max_b,
+            mut allocation,
+        } = options;
+        if allocation.long_window {
+            allocation.noise = self.noise;
+        }
         self.current.load(frame);
         let mut field = std::mem::take(&mut self.spare);
         field.offsets.clear();
@@ -295,6 +412,7 @@ impl Admission {
                     y,
                     left,
                     top,
+                    allocation,
                 ));
             }
         }
@@ -324,23 +442,74 @@ impl Admission {
         field
     }
 }
+
+impl TemporalModel {
+    // The incoming score and the link to the preceding picture use
+    // 256 units per fully dependent block. An IDR inherits nothing.
+    fn offset(self, importance: u32, inherited: u32, thresholds: [u16; 3]) -> i8 {
+        match self {
+            Self::Thresholds => {
+                let benefit = (importance * (256 - inherited)) >> 8;
+                -(thresholds.partition_point(|&v| u32::from(v) <= benefit) as i8)
+            }
+            Self::Logarithmic => {
+                // A good predictor still benefits from a better residual.
+                // Discount at most half the incoming credit. The cutoffs
+                // round 2 * log2(1 + benefit / 256) to the nearest step.
+                // Even with +4 spatial AQ the twelfth step hits the floor.
+                const LEVELS: [u32; 12] = [
+                    49, 175, 353, 606, 962, 1467, 2180, 3189, 4615, 6633, 9486, 13522,
+                ];
+                let benefit = importance.saturating_mul(256 - inherited / 2) >> 8;
+                -(LEVELS.partition_point(|&v| v <= benefit) as i8)
+            }
+        }
+    }
+}
+
 impl Tree {
+    pub(super) fn new(crf: Option<u8>) -> Self {
+        let mut tree = Self::default();
+        if let Some(qp) = crf {
+            // CRF stays fixed for the stream. For a sixteen-sample SAD,
+            // use a mean error of Qstep / 4 as the half-weight point.
+            // The inverse DC scale is 16 * Qstep, at most 3584 for 8-bit.
+            let scale = crate::quant::Quant::new(qp).scale(0) as u32;
+            tree.input.noise = (scale * scale + 8) / 16;
+        }
+        tree
+    }
+
     pub(super) fn plan(
         &mut self,
         queue: &mut VecDeque<Entry>,
         start: usize,
         remaining: u32,
         idr: bool,
-        thresholds: [u16; 3],
+        allocation: Allocation,
+        settled_cuts: bool,
     ) {
         if queue[start].analysis.offsets().is_some() {
             return;
         }
+        // A large layout change may keep the same histogram. Once a
+        // successor confirms the cut, stop before caching a P map for
+        // the new IDR. The last input itself never gets a cached map.
         let count = queue
             .iter()
+            .enumerate()
             .skip(start + 1)
             .take(remaining as usize)
-            .take_while(|e| !e.analysis.links.is_empty())
+            .take_while(|&(i, e)| {
+                if e.analysis.links.is_empty() {
+                    return false;
+                }
+                !settled_cuts
+                    || i - start == remaining as usize
+                    || !queue[i - 1]
+                        .preview
+                        .settled_cut(&e.preview, queue.get(i + 1))
+            })
             .count();
         if count == 0 {
             return;
@@ -375,14 +544,41 @@ impl Tree {
                     } else {
                         u32::from(links[j].weight)
                     };
-                    let benefit = (importance * (256 - inherited)) >> 8;
-                    // One fully dependent block counts as 256. Keep the
-                    // absolute scale so a reference can earn a lower mean
-                    // QP than a disposable picture.
-                    *qp = -(thresholds.partition_point(|&v| u32::from(v) <= benefit) as i8);
+                    *qp = allocation
+                        .model
+                        .offset(importance, inherited, allocation.thresholds);
+                }
+                if allocation.long_window {
+                    smooth_offsets(offsets, cols, &mut self.above);
                 }
             }
         }
+    }
+}
+
+/// One pass over the raw temporal offsets. Use the four original
+/// neighbours of each block, replicating the edges. Retain
+/// just one row of input as the output overwrites it.
+fn smooth_offsets(values: &mut [i8], cols: usize, above: &mut Vec<i8>) {
+    debug_assert!(cols > 0 && values.len().is_multiple_of(cols));
+    above.clear();
+    above.extend_from_slice(&values[..cols]);
+    let mut rest = values;
+    while !rest.is_empty() {
+        let (row, next) = rest.split_at_mut(cols);
+        let mut left = row[0];
+        for x in 0..cols {
+            let centre = row[x];
+            let right = row.get(x + 1).copied().unwrap_or(centre);
+            let below = next.get(x).copied().unwrap_or(centre);
+            // Each raw offset is in −12..=0. Round halves away from
+            // zero and preserve a constant map, including at corners.
+            let sum = 4 * centre + left + right + above[x] + below;
+            row[x] = (sum - 4) / 8;
+            above[x] = centre;
+            left = centre;
+        }
+        rest = next;
     }
 }
 
@@ -479,7 +675,9 @@ impl Scheduled {
         self.offsets.resize(n, 0);
         for (j, offset) in self.offsets.iter_mut().enumerate() {
             let base = anchor.analysis.offsets.get(j).copied().unwrap_or(0);
-            *offset = (base - protection(self.benefit[j], strength)).max(-5);
+            // Cap the extra scheduled credit without weakening a
+            // stronger offset from display-order propagation.
+            *offset = (base - protection(self.benefit[j], strength)).max(base.min(-5));
         }
         &self.offsets
     }
@@ -506,8 +704,8 @@ fn credit(
     for j in 0..to_future.len() {
         let (x, y) = (j % cols * 4, j / cols * 4);
         let src = source.block(x, y);
-        earlier = Link::estimate(src, past, x, y, earlier, Link::default());
-        later = Link::estimate(src, future, x, y, later, Link::default());
+        earlier = Link::group_match(src, past, x, y, earlier);
+        later = Link::group_match(src, future, x, y, later);
         let a = u64::from(earlier.weight) * right as u64;
         let b = u64::from(later.weight) * left as u64;
         let share = |link: Link, w: u64| Link {
@@ -636,7 +834,16 @@ mod tests {
         let mut push = |value: u8, boundary| {
             let mut f = pool.try_acquire().unwrap();
             f.plane_mut(0).unwrap().0.fill(value);
-            tree.input.analyze(&f.freeze(), boundary, 3).costs
+            tree.input
+                .analyze(
+                    &f.freeze(),
+                    AnalysisOptions {
+                        boundary,
+                        max_b: 3,
+                        ..Default::default()
+                    },
+                )
+                .costs
         };
         assert_eq!(push(0, true), [0; 4]);
         for value in 1..4 {
@@ -705,6 +912,25 @@ mod tests {
             len: 2,
         };
         assert!(!reverse.exceeds(4, 0, 1));
+    }
+
+    #[test]
+    fn neighbor_paths_do_not_wrap_or_cross_missing_fields() {
+        let links = [1, 2, 3, 4].map(|dx| Link {
+            dx,
+            dy: 0,
+            weight: 96,
+        });
+        let mut path = MotionPath {
+            fields: [&links, &[], &[], &[]],
+            len: 1,
+        };
+        assert!(path.neighbors(0, 2).eq([[32, 0], [48, 0]]));
+        assert!(path.neighbors(1, 2).eq([[64, 0]]));
+        assert!(path.neighbors(2, 2).eq([[64, 0]]));
+        assert!(path.neighbors(3, 2).next().is_none());
+        path.len = 2;
+        assert!(path.neighbors(0, 2).next().is_none());
     }
 
     #[test]
@@ -788,8 +1014,17 @@ mod tests {
             stride: 8,
             rows: 4,
         };
-        let estimate =
-            |src| Link::estimate(src, &reference, 4, 0, Link::default(), Link::default());
+        let estimate = |src| {
+            Link::estimate(
+                src,
+                &reference,
+                4,
+                0,
+                Link::default(),
+                Link::default(),
+                Allocation::default(),
+            )
+        };
         assert_eq!(estimate([128; 16]).weight, 0);
         let still = estimate(reference.block(4, 0));
         assert_eq!((still.dx, still.dy, still.weight), (0, 0, 224));
@@ -808,7 +1043,7 @@ fn scheduled_credit_is_local_and_retries_do_not_accumulate() {
     };
     let bands = crate::slices::Band::split(size, 2.try_into().unwrap(), true).unwrap();
     let mut pool = wmedia_core::FramePool::new(size, 2).unwrap();
-    let queue: VecDeque<_> = (0..2)
+    let mut queue: VecDeque<_> = (0..2)
         .map(|_| {
             let mut frame = pool.try_acquire().unwrap();
             let (data, stride) = frame.plane_mut(0).unwrap();
@@ -842,6 +1077,11 @@ fn scheduled_credit_is_local_and_retries_do_not_accumulate() {
         );
         assert_eq!(queue[1].analysis.offsets, [-1, 0]);
     }
+    queue[1].analysis.offsets[0] = -7;
+    assert_eq!(
+        scheduled.offsets(&queue, group, &bands, 16, false),
+        &[-7, 0]
+    );
 }
 
 #[test]
@@ -883,4 +1123,274 @@ fn midpoint_descendants_propagate_through_both_lists() {
     assert_eq!(future, [630]);
     assert_eq!(protection(mid[0], 16), 1);
     assert_eq!(protection(future[0], 16), 2);
+}
+
+#[test]
+fn logarithmic_steps_round_the_full_dependency_ratio() {
+    let model = TemporalModel::Logarithmic;
+    let thresholds = crate::Tuning::default().dependency_thresholds;
+    for score in 0u32..=16_384 {
+        let rounded = (2. * (1. + f64::from(score) / 256.).log2()).round() as i8;
+        assert_eq!(model.offset(score, 0, thresholds), -rounded.min(12));
+    }
+    assert_eq!(model.offset(u32::MAX, 240, thresholds), -12);
+    assert_eq!(model.offset(256, 0, thresholds), -2);
+    assert_eq!(model.offset(256, 240, thresholds), -1);
+    assert_eq!(model.offset(0, 0, thresholds), 0);
+}
+
+#[test]
+fn logarithmic_allocation_keeps_reused_detail_on_predicted_blocks() {
+    use TemporalModel::{Logarithmic, Thresholds};
+    let texture = Image {
+        data: [99, 101, 99, 101].repeat(4),
+        stride: 4,
+        rows: 4,
+    };
+    let estimate = |model| {
+        Link::estimate(
+            texture.block(0, 0),
+            &texture,
+            0,
+            0,
+            Link::default(),
+            Link::default(),
+            Allocation {
+                model,
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(estimate(Thresholds).weight, 0);
+    let link = estimate(Logarithmic);
+    assert_eq!(link.weight, 240);
+    let thresholds = crate::Tuning::default().dependency_thresholds;
+    let repeated = |link: Link, model: TemporalModel| {
+        let mut total = 0;
+        for _ in 0..super::EncodingMode::Recording.lookahead() {
+            let mut credit = [0];
+            link.propagate(0, 1, total, &mut credit);
+            total = credit[0];
+        }
+        model.offset(total, u32::from(link.weight), thresholds)
+    };
+    assert_eq!(
+        repeated(
+            Link {
+                weight: 224,
+                ..link
+            },
+            Thresholds
+        ),
+        0
+    );
+    assert_eq!(repeated(link, Logarithmic), -6);
+    assert_eq!(repeated(Link::default(), Logarithmic), 0);
+}
+
+#[test]
+fn a_settled_layout_change_cannot_cache_a_p_map_for_the_new_idr() {
+    let size = wmedia_core::Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let mut pool = wmedia_core::FramePool::new(size, 2).unwrap();
+    let mut layout = |swap| {
+        let mut input = pool.try_acquire().unwrap();
+        let (data, stride) = input.plane_mut(0).unwrap();
+        for row in data.chunks_mut(stride).take(32) {
+            for (x, sample) in row[..32].iter_mut().enumerate() {
+                let level = if (x < 16) ^ swap { 32 } else { 192 };
+                *sample = level + (x / 4 % 2) as u8 * 32;
+            }
+        }
+        input.freeze()
+    };
+    let old = layout(false);
+    let new = layout(true);
+    let mut tree = Tree::default();
+    let mut queue: VecDeque<_> = (0..7)
+        .map(|i| {
+            let frame = if i == 0 { old.clone() } else { new.clone() };
+            Entry {
+                scroll: false,
+                prefer_intra: false,
+                preview: super::Preview::new(&frame),
+                analysis: tree.input.analyze(
+                    &frame,
+                    AnalysisOptions {
+                        boundary: i == 0,
+                        max_b: 1,
+                        ..Default::default()
+                    },
+                ),
+                frame,
+                force: false,
+                rate: None,
+                dts: None,
+            }
+        })
+        .collect();
+    let before = &queue[0].preview;
+    let after = &queue[1].preview;
+    assert!(!before.cut(after));
+    assert!(before.settled_cut(after, queue.get(2)));
+    assert!(queue[1].analysis.links.iter().all(|link| link.weight > 0));
+    let policy = Allocation::new(&crate::Tuning::default(), super::EncodingMode::Live);
+    // Six successors normally prepare two maps. The second has an
+    // incoming link to the old scene and would be priced as a P picture.
+    tree.plan(&mut queue, 0, 6, true, policy, false);
+    assert_eq!(queue[1].analysis.offsets(), Some(&[0; 4][..]));
+    for entry in &mut queue {
+        entry.analysis.offsets.clear();
+    }
+    tree.plan(&mut queue, 0, 6, true, policy, true);
+    assert!(queue.iter().all(|e| e.analysis.offsets().is_none()));
+    queue.pop_front();
+    tree.plan(&mut queue, 0, 5, true, policy, true);
+    assert_eq!(queue[0].analysis.offsets(), Some(&[-2; 4][..]));
+}
+
+#[test]
+fn reference_credit_depends_on_residual_size_in_recording_crf() {
+    use super::EncodingMode::{Live, Recording};
+    let mut policy = crate::Tuning::default();
+    let prior = Allocation::new(&policy, Recording);
+    policy.temporal_model = TemporalModel::Logarithmic;
+    let live = Allocation::new(&policy, Live);
+    let long = Allocation::new(&policy, Recording);
+    let size = wmedia_core::Video {
+        width: 16.try_into().unwrap(),
+        height: 16.try_into().unwrap(),
+    };
+    let mut pool = wmedia_core::FramePool::new(size, 2).unwrap();
+    let mut sample = |delta| {
+        let mut frame = pool.try_acquire().unwrap();
+        let (data, stride) = frame.plane_mut(0).unwrap();
+        for row in data.chunks_mut(stride) {
+            row[..8].fill(64 + delta);
+            row[8..16].fill(192 + delta);
+        }
+        frame.freeze()
+    };
+    let (past, current) = (sample(0u8), sample(4));
+    let weight = |allocation, crf| {
+        let mut input = Tree::new(crf).input;
+        let start = || AnalysisOptions {
+            boundary: true,
+            allocation,
+            ..Default::default()
+        };
+        assert!(input.analyze(&past, start()).links.is_empty());
+        let field = input.analyze(
+            &current,
+            AnalysisOptions {
+                boundary: false,
+                ..start()
+            },
+        );
+        assert!(input.analyze(&current, start()).links.is_empty());
+        field.links[0].weight
+    };
+    // Intra SAD 1024, residual SAD 64. At CRF 28 this is exactly
+    // the half-weight point, so average 225 and 120.
+    assert_eq!(weight(prior, Some(28)), 210);
+    assert_eq!(weight(live, Some(28)), 225);
+    assert_eq!(weight(long, None), 225);
+    assert_eq!(weight(long, Some(28)), 173);
+    let weights: Vec<_> = (0..=51).map(|qp| weight(long, Some(qp))).collect();
+    assert!(weights.windows(2).all(|w| w[0] <= w[1]));
+    assert!(weights[0] < weights[28] && weights[28] < weights[51]);
+}
+
+#[test]
+fn quantization_preserves_unsupported_and_perfect_motion_links() {
+    let policy = crate::Tuning {
+        temporal_model: TemporalModel::Logarithmic,
+        ..Default::default()
+    };
+    let mut allocation = Allocation::new(&policy, super::EncodingMode::Recording);
+    allocation.noise = Tree::new(Some(0)).input.noise;
+    assert_eq!(allocation.link_weight(0, 1), 0);
+    assert_eq!(allocation.link_weight(1, 16 * 255), 1);
+    let reference = Image {
+        data: [32, 32, 160, 160, 64, 64, 64, 64].repeat(4),
+        stride: 8,
+        rows: 4,
+    };
+    let link = Link::estimate(
+        reference.block(0, 0),
+        &reference,
+        4,
+        0,
+        Link::default(),
+        Link::default(),
+        allocation,
+    );
+    // The motion penalty belongs only to the rate estimate.
+    assert_eq!((link.dx, link.dy, link.weight), (-4, 0, 240));
+}
+
+#[test]
+fn only_the_long_logarithmic_window_carries_flat_reuse() {
+    use super::EncodingMode::{Live, Recording};
+    let mut tuning = crate::Tuning::default();
+    let base = Allocation::new(&tuning, Recording);
+    tuning.temporal_model = TemporalModel::Logarithmic;
+    let live = Allocation::new(&tuning, Live);
+    let long = Allocation::new(&tuning, Recording);
+    assert_eq!(
+        (base.origin(true), live.origin(true), long.origin(true)),
+        (0, 2, 3)
+    );
+    assert_eq!(long.origin(false), 2);
+    let reference = Image {
+        data: vec![100; 16],
+        stride: 4,
+        rows: 4,
+    };
+    let estimate = |profile, changes: usize| {
+        let mut src = [100; 16];
+        src[..changes].fill(101);
+        let seed = Link {
+            dx: 4,
+            dy: 0,
+            weight: 224,
+        };
+        let link = Link::estimate(src, &reference, 0, 0, seed, seed, profile);
+        assert_eq!((link.dx, link.dy), (0, 0));
+        link.weight
+    };
+    assert_eq!(estimate(base, 0), 0);
+    assert_eq!(estimate(live, 0), 0);
+    for changes in 0..=16 {
+        assert_eq!(estimate(long, changes), (12 * (16 - changes)) as u8);
+    }
+}
+
+#[test]
+fn smoothing_uses_unmodified_neighbours_and_replicates_edges() {
+    let mut above = Vec::new();
+    for cols in [1, 7, 2, 8, 3] {
+        for rows in [1, 2, 5] {
+            let n = cols * rows;
+            let raw: Vec<i8> = (0..n).map(|i| -((i * 5 % 13) as i8)).collect();
+            let mut result = raw.clone();
+            smooth_offsets(&mut result, cols, &mut above);
+            for (i, &v) in result.iter().enumerate() {
+                let (x, y) = (i % cols, i / cols);
+                let sample = |x, y| f64::from(raw[y * cols + x]);
+                let avg = sample(x, y) * 0.5
+                    + (sample(x.saturating_sub(1), y)
+                        + sample((x + 1).min(cols - 1), y)
+                        + sample(x, y.saturating_sub(1))
+                        + sample(x, (y + 1).min(rows - 1)))
+                        * 0.125;
+                assert_eq!(v, avg.round() as i8);
+            }
+            result.fill(-12);
+            smooth_offsets(&mut result, cols, &mut above);
+            assert_eq!(result, vec![-12; n]);
+        }
+    }
 }

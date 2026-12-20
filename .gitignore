@@ -1,3 +1,17 @@
 /target/
 /.venv/
 __pycache__/
+*.py[cod]
+.DS_Store
+*.log
+
+# Local benchmark inputs, elementary streams and profiler output
+*.yuv
+*.y4m
+*.264
+*.h264
+*.profraw
+*.profdata
+*.trace/
+
+/tmp/

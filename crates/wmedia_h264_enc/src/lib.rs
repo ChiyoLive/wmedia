@@ -7,6 +7,8 @@ use dpb::{PictureId, References};
 mod lookahead;
 pub use lookahead::EncodingMode;
 mod picture;
+#[cfg(feature = "residual-stats")]
+pub use picture::PictureStats;
 mod quant;
 mod rate;
 mod slices;
@@ -43,7 +45,8 @@ pub struct CodingTools {
     pub entropy: Entropy,
     /// Refine the integer search at half- and quarter-luma resolution.
     pub subpixel: bool,
-    /// Compare inter partitions and Intra4x4 with a rate-weighted SATD cost.
+    /// Use rate-weighted motion search, early skip and SATD mode decisions
+    /// for both single-slice pictures and independent slices.
     pub mode_decision: bool,
     /// Redistribute slice QP by local luma variance (up to three QP steps).
     pub variance_aq: bool,
@@ -75,6 +78,8 @@ pub struct H264Encoder {
     next_reference: u8,
     force: bool,
     last_qp: Option<u8>,
+    #[cfg(feature = "residual-stats")]
+    stats: PictureStats,
     id: u16,
     lookahead: Option<Box<lookahead::Lookahead>>,
     ready: Option<Packet<Video>>,
@@ -98,7 +103,7 @@ enum Analysis<'a> {
         temporal: Option<&'a [i8]>,
         path: Option<&'a lookahead::MotionPath<'a>>,
         stationary: bool,
-        startup_delta: u8,
+        feedback_delta: u8,
     },
     Bidirectional(Branch, Option<&'a [i8]>, Option<Sibling<'a>>),
 }
@@ -251,6 +256,8 @@ impl H264Encoder {
             next_reference: 1,
             force: false,
             last_qp: None,
+            #[cfg(feature = "residual-stats")]
+            stats: PictureStats::default(),
             id: 0,
             lookahead: None,
             ready: None,
@@ -315,22 +322,20 @@ impl H264Encoder {
         self.last_qp
     }
 
+    /// Diagnostics for the last committed output, or none before encoding or after reset.
+    #[cfg(feature = "residual-stats")]
+    pub fn picture_stats(&self) -> Option<PictureStats> {
+        self.last_qp.map(|_| self.stats)
+    }
+
     /// Committed CABAC residual costs in 1/256 bits on the last output.
     /// The entries are intra luma, inter 4×4 luma, inter 8×8 luma and chroma.
     /// Excludes block patterns, QP deltas, PCM, termination and NAL escaping.
     /// Returns None before output, after reset and for CAVLC.
     #[cfg(feature = "residual-stats")]
     pub fn residual_bits_q8(&self) -> Option<[u64; 4]> {
-        self.last_qp?;
-        (self.tools.entropy == Entropy::Cabac).then(|| {
-            let mut total = [0; 4];
-            for band in &self.bands {
-                for (sum, bits) in total.iter_mut().zip(band.displayed().residual_q8) {
-                    *sum += bits;
-                }
-            }
-            total
-        })
+        let stats = self.picture_stats()?;
+        (self.tools.entropy == Entropy::Cabac).then_some(stats.residual_q8)
     }
 
     /// Visible rows of the last successfully encoded frame, with padded strides.
@@ -413,29 +418,53 @@ impl H264Encoder {
         } else {
             None
         };
-        let (temporal, path, stationary, peer, search, startup_delta) = match analysis {
+        let (temporal, path, stationary, peer, mut search, feedback_delta) = match analysis {
             Analysis::Anchor {
                 temporal,
                 path,
                 stationary,
                 search,
-                startup_delta,
+                feedback_delta,
                 ..
-            } => (temporal, path, stationary, None, search, startup_delta),
+            } => (temporal, path, stationary, None, search, feedback_delta),
             Analysis::Bidirectional(_, map, peer) => {
                 (map, None, false, peer, self.effective_motion_tuning(), 0)
             }
         };
+        // A rejected frame must not become the baseline for a motion
+        // change or affect the next rate decision.
+        let mut rate = self.rate;
+        let motion_delta = if idr {
+            0
+        } else {
+            rate.motion_delta(&frame, &self.bands)?
+        };
         // Seed the feedback QP before applying temporary picture offsets.
-        let nominal = self
-            .rate
+        let nominal = rate
             .start(&frame, idr)
-            .saturating_add(startup_delta)
+            .saturating_add(feedback_delta)
+            .saturating_add(motion_delta)
             .min(51);
+        // A future P anchor is submitted ahead of its dependent B picture.
+        // Use each picture's own nominal QP, before offsets or VBV retries.
+        let mut b_prediction = self.tuning.b_prediction;
+        b_prediction.live_midpoint &=
+            self.rdo == Some(EncodingMode::Live) && self.rate.is_abr() && branch == Branch::Flat;
+        let midpoint = references == References::Bidirectional([1, 1]);
+        let anchor =
+            matches!(kind, Slice::Predicted(_)) && display.checked_sub(self.position) == Some(1);
+        let discount = if b_prediction.live_midpoint && (anchor || midpoint) {
+            search.prepare_live_pair(nominal)
+        } else {
+            0
+        };
+        b_prediction.live_midpoint &= midpoint;
         let start = if self.rate.fixed_qp() {
             nominal
         } else {
-            nominal.saturating_add_signed(offset).min(51)
+            nominal
+                .saturating_add_signed(b_prediction.midpoint_offset(nominal, offset, discount))
+                .min(51)
         };
         let mut qp = start;
         let mut data = Vec::new();
@@ -444,15 +473,42 @@ impl H264Encoder {
         } else {
             &[]
         };
-        let overhead = prefix.len() + 5 * self.bands.len();
+        // Keep the last committed pictures intact until the new IDR
+        // fits the rate budget, including any retries at a higher QP.
+        let mut replacement = if idr && self.tuning.balance_slices {
+            slices::Band::balanced(&self.bands, &frame, self.last_qp.is_none())?
+        } else {
+            None
+        };
+        let bands = replacement.as_mut().unwrap_or(&mut self.bands);
+        let overhead = prefix.len() + 5 * bands.len();
         let limit = self.rate.payload_limit(overhead);
+        let skip = self.tuning.vbv_skip.filter(|_| {
+            self.tools.mode_decision && matches!(kind, Slice::Predicted(_) | Slice::Disposable(_))
+        });
+        let mut recovering = self.rate.skip_recovery;
+        let mut peak_retry = false;
         let cached = self.prepared_b.take() == Some((display, qp));
         let peer_frame = peer.map(|p| p.frame.view());
         let mut next = None;
         let mut prepare = true;
+        #[cfg(feature = "residual-stats")]
+        let mut retries = 0;
         loop {
-            let split = self.bands.len() > 1;
+            let split = bands.len() > 1;
+            let min_skip_mse = skip
+                .filter(|p| !p.after_overflow || recovering)
+                .map_or(0, |p| {
+                    if peak_retry {
+                        u32::from(p.max_rmse).pow(2)
+                    } else {
+                        self.rate.skip_mse(qp, p, self.position, self.interval)
+                    }
+                });
             let job = slices::Job {
+                // A future anchor is submitted ahead of its B pictures.
+                // following_b is only populated for parallel preparation.
+                paired_anchor: matches!(kind, Slice::Predicted(_)) && display > self.position,
                 following_b,
                 frame: &frame,
                 temporal,
@@ -463,26 +519,24 @@ impl H264Encoder {
                 kind,
                 poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
                 tools: self.tools,
+                contrast_aq: self.tuning.contrast_aq,
+                temporal_model: self.tuning.temporal_model,
                 rdo: self.rdo,
                 stationary,
                 search,
-                min_skip_mse: self
-                    .tuning
-                    .vbv_skip
-                    .filter(|_| {
-                        self.bands[0].high()
-                            && matches!(kind, Slice::Predicted(_) | Slice::Disposable(_))
-                    })
-                    .map_or(0, |policy| self.rate.skip_mse(qp, policy)),
+                min_skip_mse,
                 inter4_rdo: if self.rdo == Some(EncodingMode::Recording) {
                     self.tuning.inter4_rdo
                 } else {
                     tuning::Inter4Rdo::Off
                 },
                 inter8_rate: self.tuning.inter8_rate,
+                inter4_trellis: self.tuning.inter4_trellis,
+                local_trellis: self.tuning.local_trellis,
                 structural_rdo: self.tuning.structural_rdo,
-                b_prediction: self.tuning.b_prediction,
+                b_prediction: b_prediction.for_slice(qp),
                 angular: self.angular,
+                intra_satd: self.angular && self.tuning.intra_satd,
                 qp,
                 limit,
                 filter: self.filter && !matches!(kind, Slice::Bidirectional(_)),
@@ -515,13 +569,13 @@ impl H264Encoder {
                 None
             };
             let prior = if cached && prepare {
-                slices::Band::take_sibling(&mut self.bands, limit)
+                slices::Band::take_sibling(bands, limit)
             } else {
                 None
             };
             let trial = match prior {
                 Some(result) => result,
-                None => self.executor.encode(&mut self.bands, job, paired)?,
+                None => self.executor.encode(bands, job, paired)?,
             };
             prepare = false;
             // Escaping can only increase the payload. A complete set of
@@ -529,31 +583,79 @@ impl H264Encoder {
             // triggered the row-level check. Avoid assembling that packet.
             let mut large_overshoot = matches!(trial, Trial::OverBudget { early: true });
             if let Trial::Complete { all_skip } = trial {
-                let payload = self.bands.iter().map(|band| band.rbsp.len()).sum::<usize>();
+                let payload = bands.iter().map(|band| band.rbsp.len()).sum::<usize>();
                 if payload <= limit {
                     data.clear();
                     data.reserve_exact(overhead + payload);
                     data.extend_from_slice(prefix);
-                    for band in &self.bands {
+                    for band in bands.iter() {
                         nal::append_annex_b(&mut data, nal_header, &band.rbsp)?;
                     }
                     // A transient lookahead adjustment must not carry into the
                     // controller's base QP. Preserve genuine VBV retries.
                     let feedback = if qp == start { nominal } else { qp };
-                    if self.rate.accept(&mut data, feedback, all_skip, idr) {
+                    if rate.accept(&mut data, feedback, all_skip, idr) {
+                        self.rate = rate;
+                        #[cfg(feature = "residual-stats")]
+                        {
+                            // Snapshot before the DPB moves the accepted pictures.
+                            // A disposable P never replaces the displayed anchor.
+                            self.stats = PictureStats {
+                                bidirectional: matches!(kind, Slice::Bidirectional(_)),
+                                reference: nal_header & 0x60 != 0,
+                                initial_qp: start,
+                                retries,
+                                ..PictureStats::default()
+                            };
+                            for band in bands.iter() {
+                                band.collect_stats(&mut self.stats);
+                            }
+                        }
+                        // Only accepted packets can start or end a recovery episode.
+                        self.rate.skip_recovery = recovering
+                            && self.tuning.vbv_skip.is_some_and(|p| {
+                                p.after_overflow
+                                    && self.rate.skip_mse(51, p, self.position, self.interval) > 0
+                            });
                         break;
                     }
                 } else if split && payload >= limit.saturating_mul(3) / 2 {
                     large_overshoot = true;
                 }
             }
+            #[cfg(feature = "residual-stats")]
+            {
+                retries += 1;
+            }
             if qp == 51 {
+                // Keep the last attempt within the configured distortion
+                // ceiling. It still has to fit the entire Annex B packet.
+                if !peak_retry
+                    && skip.is_some_and(|p| {
+                        p.reserve_idr && min_skip_mse < u32::from(p.max_rmse).pow(2)
+                    })
+                {
+                    peak_retry = true;
+                    continue;
+                }
+                if !recovering
+                    && skip.is_some_and(|p| {
+                        p.after_overflow
+                            && self.rate.skip_mse(qp, p, self.position, self.interval) > 0
+                    })
+                {
+                    recovering = true;
+                    continue;
+                }
                 return Err(Error::BufferExceeded);
             }
             // Use larger retries only at low QPs with a substantial overshoot.
             // Keep the last few steps small and always try QP 51.
             let step = if qp < 36 && large_overshoot { 8 } else { 4 };
             qp = (qp + step).min(51);
+        }
+        if let Some(new) = replacement {
+            self.bands = new;
         }
         self.joined.take();
         if branch == Branch::Middle {
@@ -671,7 +773,7 @@ impl Encoder for H264Encoder {
                 frame,
                 std::mem::take(&mut self.force),
                 [pts, dts],
-                self.tuning.motion,
+                &self.tuning,
                 plan,
                 overlap,
             );
@@ -697,7 +799,7 @@ impl Encoder for H264Encoder {
                 temporal: None,
                 path: None,
                 stationary: false,
-                startup_delta: 0,
+                feedback_delta: 0,
             },
         ) {
             Ok(packet) => {

@@ -1,11 +1,10 @@
 //! Test the decoder's inferred P_Skip vector before the full motion search.
-use super::{Component, Picture, decision, motion::Mv};
+use super::{Component, LUMA, Picture, Quant, decision, motion::Mv, tile_block};
 use crate::tuning::MovingSkip;
 use wmedia_core::Plane;
 
 impl Picture {
-    #[cfg(test)]
-    fn early_skip(
+    pub(super) fn early_skip(
         &mut self,
         reference: &Self,
         planes: [Plane<'_>; 3],
@@ -13,16 +12,11 @@ impl Picture {
         qp: u8,
         min_mse: u32,
     ) -> Option<Mv> {
-        self.probe_skip(
-            reference,
-            planes,
-            idx,
-            qp,
-            min_mse,
-            &mut super::LumaTrial::default(),
-        )
+        self.probe_skip(reference, planes, idx, qp, min_mse)
+            .map(|(mv, _)| mv)
     }
 
+    // Return the same visible-sample SSE used by the skip RDO comparison.
     pub(super) fn probe_skip(
         &mut self,
         reference: &Self,
@@ -30,8 +24,20 @@ impl Picture {
         idx: usize,
         qp: u8,
         min_mse: u32,
-        trial: &mut super::LumaTrial,
-    ) -> Option<Mv> {
+    ) -> Option<(Mv, u32)> {
+        self.probe_skip_cached(reference, planes, idx, qp, min_mse, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn probe_skip_cached(
+        &mut self,
+        reference: &Self,
+        planes: [Plane<'_>; 3],
+        idx: usize,
+        qp: u8,
+        min_mse: u32,
+        trial: Option<&mut super::LumaTrial>,
+    ) -> Option<(Mv, u32)> {
         let cols = self.y.stride / 16;
         let (x, y) = (idx % cols * 16, idx / cols * 16);
         // A zero left or upper neighbour forces a zero skip vector. Avoid
@@ -81,7 +87,7 @@ impl Picture {
                 budget.min(24 + u32::from(p.skip_growth) * u32::from(qp - 44).pow(2))
             })
         } else if self.high {
-            budget.min(u32::from(self.search_policy.high_skip_cap))
+            budget.min(16)
         } else {
             budget.min(24)
         };
@@ -92,10 +98,30 @@ impl Picture {
             .filter(|_| !self.high && qp < 46 && !cropped && !self.quiet && mv != zero);
         let price = decision::lambda(qp);
         let allowance = |scale| budget.max((price * price * u32::from(scale) + 128) >> 8);
-        let luma = moving.map_or(budget, |p| allowance(p.luma));
+        // Only expand the probe in a run of skips. A missing neighbour
+        // at a slice edge is neutral. Require a stationary reference MB
+        // and the decoder's actual zero skip vector, even at a boundary.
+        let residual = self.search_policy.residual_skip
+            && !self.high
+            && qp < 46
+            && !cropped
+            && mv == zero
+            && reference.meta[idx].skip
+            && (x == 0 || self.meta[idx - 1].skip)
+            && (y == 0 || self.meta[idx - cols].skip)
+            && reference.motion[idx] == Some([zero; 4]);
+        // These looser MSE bounds only limit work. Above the original
+        // allowance, check the surviving levels before accepting a skip.
+        let luma = if residual {
+            budget.max(2 * price * price)
+        } else {
+            moving.map_or(budget, |p| allowance(p.luma))
+        };
         // A failed probe may write inside the current macroblock. The normal
         // path reconstructs it in full and only reads completed neighbours.
-        if (mv.0 | mv.1) & 3 != 0 {
+        let mut sse = if (mv.0 | mv.1) & 3 != 0
+            && let Some(trial) = trial
+        {
             reference
                 .y
                 .dsp
@@ -106,27 +132,54 @@ impl Picture {
                 )
                 .expect("validated skip");
             trial.skip_mv = Some(mv);
-            if !self
-                .y
-                .probe_rows(planes[0], x, y, &trial.skip_pred, 256 * luma)
-            {
-                return None;
-            }
-        } else if !self
-            .y
-            .probe::<16>(&reference.y, planes[0], [x, y], mv, luma)
-        {
-            return None;
-        }
+            self.y.test_block::<16>(
+                planes[0],
+                [x, y],
+                Plane {
+                    data: trial.skip_pred.as_flattened(),
+                    stride: 16,
+                },
+                256 * luma,
+            )?
+        } else {
+            self.y
+                .probe::<16>(&reference.y, planes[0], [x, y], mv, luma)?
+        };
         if let Some(p) = moving
             && !self.y.check_tile_bias(planes[0], x, y, price, p)
         {
             return None;
         }
-        let chroma = moving.map_or(budget, |p| allowance(p.chroma));
+        if residual && sse > 256 * budget && !self.empty_luma(planes[0], x, y, qp, price) {
+            return None;
+        }
+        let chroma = if residual {
+            budget.max(price * price / 2)
+        } else {
+            moving.map_or(budget, |p| allowance(p.chroma))
+        };
+        let mut check_chroma = false;
         for i in 0..2 {
-            if !self.uv[i].probe::<8>(&reference.uv[i], planes[i + 1], [x / 2, y / 2], mv, chroma) {
-                return None;
+            let error = self.uv[i].probe::<8>(
+                &reference.uv[i],
+                planes[i + 1],
+                [x / 2, y / 2],
+                mv,
+                chroma,
+            )?;
+            sse += error;
+            check_chroma |= error > 64 * budget;
+        }
+        if residual && check_chroma {
+            let q = Quant::new(Quant::chroma_qp(qp));
+            for (c, plane) in self.uv.iter().zip(&planes[1..]) {
+                let (src, pred) = c.probe_tiles(*plane, x / 2, y / 2);
+                let (dc, mask) = c
+                    .dsp
+                    .chroma_levels(&src, &pred, q.batch(), &mut [[0; 16]; 4]);
+                if mask != 0 || q.chroma_dc(dc).0 != [0; 4] {
+                    return None;
+                }
             }
         }
         self.y.clear_counts(x, y, 16);
@@ -137,11 +190,48 @@ impl Picture {
         for plane in &mut self.uv {
             plane.clear_counts(x / 2, y / 2, 8);
         }
-        Some(mv)
+        Some((mv, sse))
+    }
+
+    // A block with nonzero quantized coefficients can still be discarded
+    // by the regular 4×4 inter decision. Use the same price and inverse
+    // transform. The trial QP may differ from the last coded block's QP.
+    fn empty_luma(&self, plane: Plane<'_>, x: usize, y: usize, qp: u8, price: u32) -> bool {
+        let (src, pred) = self.y.probe_tiles(plane, x, y);
+        let q = Quant::new(qp);
+        let mut levels = [[0; 16]; 16];
+        let mut mask = self.y.dsp.inter_levels(&src, &pred, q.batch(), &mut levels);
+        let cost = self.inter4_cost(price);
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (dx, dy) = LUMA[i];
+            let a = tile_block(&src, dx, dy);
+            let b = tile_block(&pred, dx, dy);
+            let residual = std::array::from_fn(|j| a[j] - b[j]);
+            if !decision::discard(residual, q.reconstruct(&levels[i], None), &levels[i], cost) {
+                return false;
+            }
+        }
+        true
     }
 }
 
 impl Component {
+    // The probe has already written the inferred prediction. This path
+    // is restricted to complete 16×16 luma and 8×8 chroma tiles.
+    fn probe_tiles<const N: usize>(
+        &self,
+        src: Plane<'_>,
+        x: usize,
+        y: usize,
+    ) -> ([[u8; N]; N], [[u8; N]; N]) {
+        let tile = |data: &[u8], stride| {
+            std::array::from_fn(|i| *data[(y + i) * stride + x..].first_chunk().unwrap())
+        };
+        (tile(src.data, src.stride), tile(&self.pixels, self.stride))
+    }
+
     // The probe has already written the decoder's exact prediction. A small
     // block MSE can hide a localized change or a drift across many tiles.
     fn check_tile_bias(
@@ -181,7 +271,7 @@ impl Component {
         [x, y]: [usize; 2],
         mv: Mv,
         budget: u32,
-    ) -> bool {
+    ) -> Option<u32> {
         let scale = if N == 16 { 4 } else { 8 };
         let mut error = 0;
         let limit = (N * N) as u32 * budget;
@@ -205,40 +295,57 @@ impl Component {
                             .map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2))
                             .sum::<u32>();
                         if error > budget * (w * h) as u32 {
-                            return false;
+                            return None;
                         }
                     }
                     self.pixels[(y + j) * self.stride + x..][..N].copy_from_slice(b);
                 }
-                return true;
+                return Some(error);
             }
-            let mut sums = [0u32; N];
-            for j in 0..N {
-                let a = &src.data[(y + j) * src.stride + x..][..N];
-                let b = &reference.pixels.data[(ry + j) * reference.stride + rx..][..N];
-                for i in 0..N {
-                    sums[i] += u32::from(a[i].abs_diff(b[i])).pow(2);
-                }
-                if j == 1 && sums.iter().sum::<u32>() > limit {
-                    return false;
-                }
-                self.pixels[(y + j) * self.stride + x..][..N].copy_from_slice(b);
-            }
-            return sums.iter().sum::<u32>() <= limit;
+            self.test_block::<N>(
+                src,
+                [x, y],
+                Plane {
+                    data: &reference.pixels.data[ry * reference.stride + rx..],
+                    stride: reference.stride,
+                },
+                limit,
+            )
+        } else if N == 16 {
+            let mut pred = [[0; 16]; 16];
+            let pos = [
+                (x as i32 * 4 + mv.0) as usize,
+                ((y + reference.origin) as i32 * 4 + mv.1) as usize,
+            ];
+            reference
+                .dsp
+                .luma_16x16(reference.coded(), pos, &mut pred)
+                .expect("validated skip");
+            self.test_block::<16>(
+                src,
+                [x, y],
+                Plane {
+                    data: pred.as_flattened(),
+                    stride: 16,
+                },
+                limit,
+            )
+        } else {
+            // A fractional skip vector requires an uncropped block.
+            let pred = reference.predict_chroma_mb(x, y, mv);
+            self.test_block::<8>(
+                src,
+                [x, y],
+                Plane {
+                    data: pred.as_flattened(),
+                    stride: 8,
+                },
+                limit,
+            )
         }
-        // Fractional luma went through the trial cache in probe_skip.
-        debug_assert_eq!(N, 8);
-        let pos = [
-            (x as i32 * scale + mv.0) as usize,
-            ((y + reference.origin) as i32 * scale + mv.1) as usize,
-        ];
-        let pred = reference
-            .dsp
-            .chroma_8x8(reference.coded(), pos)
-            .expect("validated skip");
-        self.probe_rows(src, x, y, &pred, limit)
     }
 
+    #[inline]
     pub(super) fn probe_rows<const N: usize>(
         &mut self,
         src: Plane<'_>,
@@ -247,21 +354,108 @@ impl Component {
         pred: &[[u8; N]; N],
         limit: u32,
     ) -> bool {
-        let mut error = 0;
-        for (j, line) in pred.iter().enumerate() {
-            let row = &src.data[(y + j) * src.stride + x..][..N];
-            error += row
-                .iter()
-                .zip(line)
-                .map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2))
-                .sum::<u32>();
-            if error > limit {
-                return false;
-            }
-            let start = (y + j) * self.stride + x;
-            self.pixels[start..start + N].copy_from_slice(line);
+        self.test_block::<N>(
+            src,
+            [x, y],
+            Plane {
+                data: pred.as_flattened(),
+                stride: N,
+            },
+            limit,
+        )
+        .is_some()
+    }
+
+    fn test_block<const N: usize>(
+        &mut self,
+        src: Plane<'_>,
+        [x, y]: [usize; 2],
+        pred: Plane<'_>,
+        limit: u32,
+    ) -> Option<u32> {
+        let origin = Plane {
+            data: &src.data[y * src.stride + x..],
+            stride: src.stride,
+        };
+        let dst = &mut self.pixels[y * self.stride + x..];
+        let value = self
+            .dsp
+            .block_error::<N>(origin, pred, Some((dst, self.stride)), limit)?;
+        (value <= limit).then_some(value)
+    }
+}
+
+#[test]
+fn stationary_probe_checks_discard_price_and_both_chroma_planes() {
+    use wmedia_dsp::h264::DspFns;
+    let size = wmedia_core::Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    for dsp in [DspFns::scalar(), DspFns::detect()] {
+        let mut current = Picture::new(size, dsp);
+        let mut reference = Picture::new(size, dsp);
+        reference.y.pixels.fill(100);
+        for c in &mut reference.uv {
+            c.pixels.fill(100);
         }
-        true
+        let zero = Some([Mv::default(); 4]);
+        reference.motion.fill(zero);
+        current.motion.fill(zero);
+        current.search_policy.simple_skip_discount = 12;
+        let probe = |p: &mut Picture, r: &Picture, i, y, u, v| {
+            let src = [y; 36 * 32];
+            let a = [u; 20 * 16];
+            let b = [v; 20 * 16];
+            p.early_skip(
+                r,
+                [
+                    Plane {
+                        data: &src,
+                        stride: 36,
+                    },
+                    Plane {
+                        data: &a,
+                        stride: 20,
+                    },
+                    Plane {
+                        data: &b,
+                        stride: 20,
+                    },
+                ],
+                i,
+                30,
+                0,
+            )
+        };
+        let skip = Some(Mv::default());
+        reference.meta[0].skip = true;
+        assert_eq!(probe(&mut current, &reference, 0, 101, 100, 100), None);
+        current.search_policy.residual_skip = true;
+        assert_eq!(probe(&mut current, &reference, 0, 101, 100, 100), skip);
+        // The lower-right block needs the collocated, upper and left skips.
+        reference.meta[3].skip = true;
+        current.meta[1].skip = true;
+        assert_eq!(probe(&mut current, &reference, 3, 101, 100, 100), None);
+        current.meta[2].skip = true;
+        reference.motion[3] = Some([Mv(4, 0); 4]);
+        assert_eq!(probe(&mut current, &reference, 3, 101, 100, 100), None);
+        reference.motion[3] = zero;
+        // Each change fits the expanded MSE bound. DC survives in Y, U
+        // or V and must still cause a normal search.
+        for [y, u, v] in [[110, 100, 100], [101, 105, 100], [101, 100, 95]] {
+            assert_eq!(probe(&mut current, &reference, 3, y, u, v), None);
+        }
+        // A smaller luma DC level is discarded at the normal price.
+        assert_eq!(probe(&mut current, &reference, 3, 104, 101, 99), skip);
+        assert_eq!(current.y.pixels[31 * 32 + 31], 100);
+        for c in &current.uv {
+            assert_eq!(c.pixels[15 * 16 + 15], 100);
+        }
+        current.search_policy.inter4_price = 0;
+        assert_eq!(probe(&mut current, &reference, 3, 104, 101, 99), None);
+        current.high = true;
+        assert_eq!(probe(&mut current, &reference, 3, 104, 100, 100), None);
     }
 }
 

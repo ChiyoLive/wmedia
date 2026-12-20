@@ -1,5 +1,24 @@
 //! Progressive Intra4x4 and Intra8x8 modes 3..8, H.264 §8.3.1–2.
 use super::Component;
+use wmedia_dsp::h264::DspFns;
+
+pub(super) trait IntraCost {
+    fn transformed_cost(&self, prediction: &Self, dsp: &DspFns) -> u32;
+}
+
+impl IntraCost for [[u8; 4]; 4] {
+    fn transformed_cost(&self, prediction: &Self, _: &DspFns) -> u32 {
+        wmedia_dsp::h264::satd(std::array::from_fn(|i| {
+            i32::from(self[i / 4][i % 4]) - i32::from(prediction[i / 4][i % 4])
+        }))
+    }
+}
+
+impl IntraCost for [[u8; 8]; 8] {
+    fn transformed_cost(&self, prediction: &Self, dsp: &DspFns) -> u32 {
+        dsp.satd_8x8(self, prediction)
+    }
+}
 
 #[inline]
 fn half(a: u8, b: u8) -> u8 {
@@ -10,14 +29,44 @@ fn smooth(a: u8, b: u8, c: u8) -> u8 {
     ((u16::from(a) + 2 * u16::from(b) + u16::from(c) + 2) >> 2) as u8
 }
 
-struct Edges {
-    top: [u8; 16],
-    left: [u8; 16],
+pub(super) struct Edges {
+    pub(super) top: [u8; 16],
+    pub(super) left: [u8; 16],
     corner: u8,
 }
 
 impl Component {
-    fn edges<const N: usize>(&self, x: usize, y: usize) -> Edges {
+    #[inline]
+    pub(super) fn fast_intra4(
+        &self,
+        x: usize,
+        y: usize,
+        src: &[i32; 16],
+        predicted: u8,
+        penalty: u32,
+    ) -> Option<(u8, [i32; 16])> {
+        if !self.angular || x == 0 || y == 0 {
+            return None;
+        }
+        let e = self.edges::<4>(x, y);
+        let search = if self.intra_satd {
+            DspFns::intra4_satd
+        } else {
+            DspFns::intra4_sad
+        };
+        let (mode, block) = search(
+            self.dsp,
+            &src.map(|v| v as u8),
+            e.top[..8].try_into().unwrap(),
+            e.left[..4].try_into().unwrap(),
+            e.corner,
+            predicted,
+            penalty,
+        )?;
+        Some((mode, block.map(i32::from)))
+    }
+
+    pub(super) fn edges<const N: usize>(&self, x: usize, y: usize) -> Edges {
         let mut top = [128; 16];
         let mut left = [128; 16];
         if y != 0 {
@@ -69,29 +118,80 @@ impl Component {
         }
     }
 
+    pub(super) fn angular8(
+        &self,
+        [x, y]: [usize; 2],
+        src: [[u8; 8]; 8],
+        e: &Edges,
+        predicted: u8,
+        penalty: u32,
+        limit: u32,
+    ) -> Option<(u8, [[u8; 8]; 8])> {
+        if self.intra_satd
+            && x > 0
+            && y > 0
+            && let Some((cost, mode, block)) = self.dsp.intra8_angles(
+                &src,
+                e.top,
+                e.left[..8].try_into().unwrap(),
+                e.corner,
+                predicted,
+                penalty,
+            )
+        {
+            return (cost < limit).then_some((mode, block));
+        }
+        self.search_edges([x, y], src, e, predicted, penalty, limit)
+    }
+
     pub(super) fn angular<const N: usize>(
         &self,
         [x, y]: [usize; 2],
         src: [[u8; N]; N],
         predicted: u8,
         penalty: u32,
+        limit: u32,
+    ) -> Option<(u8, [[u8; N]; N])>
+    where
+        [[u8; N]; N]: IntraCost,
+    {
+        let edges = self.edges::<N>(x, y);
+        self.search_edges([x, y], src, &edges, predicted, penalty, limit)
+    }
+
+    fn search_edges<const N: usize>(
+        &self,
+        [x, y]: [usize; 2],
+        src: [[u8; N]; N],
+        e: &Edges,
+        predicted: u8,
+        penalty: u32,
         mut limit: u32,
-    ) -> Option<(u8, [[u8; N]; N])> {
+    ) -> Option<(u8, [[u8; N]; N])>
+    where
+        [[u8; N]; N]: IntraCost,
+    {
         if limit == 0 || (x == 0 && y == 0) {
             return None;
         }
-        let e = self.edges::<N>(x, y);
         let mut winner = None;
         let mut test = |mode: u8, block: [[u8; N]; N]| {
             let mut cost = if mode == predicted { 0 } else { penalty };
-            for (a, b) in src.iter().zip(&block) {
-                cost += a
-                    .iter()
-                    .zip(b)
-                    .map(|(a, b)| u32::from(a.abs_diff(*b)))
-                    .sum::<u32>();
+            if self.intra_satd {
+                cost += src.transformed_cost(&block, self.dsp);
                 if cost >= limit {
                     return;
+                }
+            } else {
+                for (a, b) in src.iter().zip(&block) {
+                    cost += a
+                        .iter()
+                        .zip(b)
+                        .map(|(a, b)| u32::from(a.abs_diff(*b)))
+                        .sum::<u32>();
+                    if cost >= limit {
+                        return;
+                    }
                 }
             }
             limit = cost;
@@ -182,6 +282,104 @@ mod tests {
     }
 
     #[test]
+    fn dispatched_prediction_matches_scalar_modes_bits_and_pixels() {
+        check_prediction(false);
+        check_prediction(true);
+    }
+
+    fn check_prediction(satd: bool) {
+        let mut p = ramp();
+        p.y.angular = true;
+        p.y.intra_satd = satd;
+        let mut seed = 67891u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let mut seen = [false; 9];
+        for round in 0..24 {
+            // Include exact ties, small residuals and maximum contrast.
+            let pixel = |v| match round {
+                0 => 128,
+                1 => {
+                    if v < 128 {
+                        255
+                    } else {
+                        0
+                    }
+                }
+                2 => 126 + (v & 3),
+                _ => v,
+            };
+            for v in p.y.pixels.iter_mut() {
+                *v = pixel(sample());
+            }
+            for i in 0..64 {
+                let (x, y) = ((i % 8) * 4, (i / 8) * 4);
+                let src = std::array::from_fn(|_| i32::from(pixel(sample())));
+                for predicted in 0..9 {
+                    let penalty = [0, 1, 8, 38, 123, 400, 2048][(round + i + predicted) % 7];
+                    p.y.modes.fill(predicted as u8);
+                    p.y.dsp = DspFns::scalar();
+                    let expected = p.y.luma_prediction(x, y, &src, penalty);
+                    let mode = p.y.modes[i];
+                    seen[mode as usize] = true;
+                    p.y.modes[i] = 2;
+                    p.y.dsp = DspFns::detect();
+                    let actual = p.y.luma_prediction(x, y, &src, penalty);
+                    assert_eq!(
+                        (p.y.modes[i], actual),
+                        (mode, expected),
+                        "{x} {y} {predicted} {penalty}"
+                    );
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
+    }
+
+    #[test]
+    fn dispatched_intra8_matches_all_scalar_directions_and_strict_ties() {
+        let mut p = ramp();
+        p.y.intra_satd = true;
+        p.y.dsp = DspFns::detect();
+        let mut seed = 9876321u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let mut seen = [false; 9];
+        for i in 0..1024 {
+            let x = 8 * (1 + i % 3);
+            let y = 8 * (1 + i / 3 % 3);
+            for v in p.y.pixels.iter_mut() {
+                *v = if i == 0 { 128 } else { sample() };
+            }
+            let src = std::array::from_fn(|_| {
+                std::array::from_fn(|_| if i == 0 { 128 } else { sample() })
+            });
+            let e = p.y.edges::<8>(x, y);
+            let predicted = (i % 9) as u8;
+            let penalty = (i % 49) as u32;
+            let (mode, block) =
+                p.y.angular([x, y], src, predicted, penalty, u32::MAX)
+                    .unwrap();
+            seen[mode as usize] = true;
+            let cost = src.transformed_cost(&block, DspFns::scalar())
+                + if mode == predicted { 0 } else { penalty };
+            assert_eq!(
+                p.y.angular8([x, y], src, &e, predicted, penalty, cost),
+                None
+            );
+            assert_eq!(
+                p.y.angular8([x, y], src, &e, predicted, penalty, cost + 1),
+                Some((mode, block))
+            );
+        }
+        assert!(seen[3..].iter().all(|&v| v));
+    }
+
+    #[test]
     fn extension_obeys_group_scan_and_slice_boundaries() {
         let p = ramp();
         for (index, (x, y)) in crate::picture::LUMA.into_iter().enumerate() {
@@ -221,10 +419,15 @@ mod tests {
 
     #[test]
     fn prediction_rejects_missing_edges_and_equal_costs() {
-        let p = ramp();
+        let mut p = ramp();
         let block = slant::<4, false, false>(p.y.edges::<4>(0, 16).top, [0; 16], 0);
         assert_eq!(p.y.angular([0, 16], block, 7, 3, 1), Some((7, block)));
         assert_eq!(p.y.angular([0, 0], block, 7, 3, 1000), None);
         assert_eq!(p.y.angular([0, 16], block, 2, 3, 3), None);
+        p.y.intra_satd = true;
+        assert_eq!(p.y.angular([0, 16], block, 7, 3, 1), Some((7, block)));
+        assert_eq!(p.y.angular([0, 16], block, 2, 3, 3), None);
+        let large = slant::<8, false, false>(p.y.edges::<8>(0, 16).top, [0; 16], 0);
+        assert_eq!(p.y.angular([0, 16], large, 7, 3, 1), Some((7, large)));
     }
 }

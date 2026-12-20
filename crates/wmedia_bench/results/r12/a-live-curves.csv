@@ -1,0 +1,5 @@
+mode,clip,psnr_percent,ssim_percent,vmaf_percent
+live,camera1080,3.287,23.885,-12.534
+live,camera720,5.406,18.975,-5.764
+live,game1080,3.641,5.268,1.517
+live,game720,5.330,2.352,9.849

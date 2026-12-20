@@ -24,6 +24,24 @@ Both policies can reuse the full fractional prediction from a rejected skip prob
 
 These Rust adaptations use [OpenH264 v2.7.0 motion candidates and partition screening](https://github.com/cisco/openh264/blob/v2.7.0/codec/encoder/core/src/svc_base_layer_md.cpp) and [the dispersion test](https://github.com/cisco/openh264/blob/v2.7.0/codec/encoder/core/src/md.cpp). Distribute [the Cisco copyright notices, conditions and disclaimers](LICENSE-OpenH264) with the crate and its binaries alongside [Apache-2.0](./LICENSE).
 
+## Content-dependent slice heights
+
+Set `tuning.balance_slices = true` to adjust row boundaries at IDR pictures. The slice count, pool size and output order stay fixed. At least four macroblock rows per slice on average and one full column are needed. Each complete column contributes a base cost of 32 per macroblock plus the sum of 16 sampled horizontal luma differences, capped at 48. Each boundary goes to the nearest row at its share of cumulative cost. If all boundaries move by at most one row after the initial layout, the encoder keeps its buffers.
+
+The first IDR after reset ignores the previous layout. A replacement layout becomes visible only on successful packet acceptance. During a change both layouts can be resident. Texture serves as a deterministic estimate of coding work, independent of thread timing. Different boundaries can change the prediction, AQ, deblocking and encoded bytes. Leave this option off for uniform row partitions.
+
+## Motion search at low slice QP
+
+Set `tuning.motion.fast_search_max_qp = Some(27)` to spend less time searching when residuals are inexpensive to code. This optional policy requires CAVLC with mode decision. The maximum can be any QP from 0 through 51. It applies to the slice QP before macroblock AQ. The default is `None`.
+
+| Slice QP with maximum 27 | Diamond iteration cap | Early exit divisor cap | Split threshold floor | Local probe threshold floor | Skip discount cap |
+|---|---:|---:|---:|---:|---:|
+| 0–27 | 2 | 3 | 240 | 96 | 6 |
+| 28–33 | 3 | 8 | 64 | 32 | unchanged |
+| 34–51 | unchanged | unchanged | unchanged | unchanged | unchanged |
+
+The middle range spans the next six QPs, approximately one doubling of the quantizer step. The local probe floor applies only to an enabled `partition_probe` and keeps its contrast test intact. The policy preserves tighter limits set by the caller or a quiet band. `effective_motion_tuning()` returns the picture policy before these slice adjustments. Each VBV attempt re-evaluates the tiers from the prepared band policy. See the [ZeroLatency experiment](../wmedia_bench/results/r14/README.md) for the complete settings and measured quality cost.
+
 ## Intra prediction in independent CAVLC slices
 
 With multiple CAVLC slices and mode decision enabled, `tuning.motion.cavlc_intra16 = Some(2)` allows one Intra16x16 prediction in place of sixteen Intra4x4 modes. The threshold is the largest horizontal or vertical change between adjacent luma samples, in units of the current SATD bit price. This applies to intra macroblocks in IDR and P pictures at QP 12 and above. The default `None` keeps the existing Intra4x4 path. Neither choice adds buffering.
@@ -80,6 +98,12 @@ Enable the [gradient experiment](../wmedia_bench/results/live_balanced/gradient/
 
 For [Live with motion refinement](../wmedia_bench/results/live_balanced/dc/README.md), use `Tuning::live_refined()` in the example above. It combines the balanced policy, projected search, gradient estimation and `motion.dc_penalty`. The last option penalizes coherent brightness differences per 8×8 quadrant when scoring P motion candidates. It leaves the final reconstructed distortion and CABAC price unchanged. The benchmark accepts `--tools live-refined` on the Live track. Both presets are opt-in.
 
+## Spatial allocation in high-contrast slices
+
+With `CodingTools::variance_aq` enabled, set `tuning.contrast_aq = true` to increase the QP difference between smooth and textured macroblocks. For each slice, use the existing integer log₂ of one plus the visible luma variance. The weighted mean is the sum of squared log values divided by their sum, rounded to the nearest integer. An entirely uniform slice has mean zero.
+
+When the mean reaches eight and at least one quarter of macroblocks have luma variance of 256 or more, take the full difference from the mean and clamp it to −5 through +4 QP. Other slices retain the half difference clamped to ±3. Temporal allocation and the QP 51 retry rule still apply. The option is off by default. It can preserve more detail in smooth areas at the expense of texture.
+
 ## Temporal allocation
 
 After choosing Live or Recording, call `encoder.set_mb_tree(true)?` before submitting frames. Enable `CodingTools::variance_aq` and use ABR, CBR or CRF. This experimental option is off by default. Reset preserves the setting. Calling `set_encoding_mode` clears it. The stream description, timestamp rules and queue bounds stay the same.
@@ -93,6 +117,16 @@ Set `tuning.groups.pan_limit` when temporal AQ and B pictures are enabled. `PanL
 ## Motion changes inside a Live GOP
 
 For Live ABR with reordered RDO, set `tuning.groups.live_motion_run` to a nonzero number of future transitions, up to the ten-frame lookahead depth. In a GOP that began quietly, a consecutive run above `motion_floor` makes the moving-scene thresholds available at the current decision. A scene cut, forced IDR, scheduled bitrate change or GOP limit ends the run. The decision does not persist into subsequent groups. The B-picture checks still apply on both sides of the input. The default is `None`.
+
+Set `tuning.live_transitions = true` to detect abrupt changes in Live ABR with RDO. The encoder compares consecutive 32×18 luma previews. A mean absolute difference of at least 40 followed by a difference below five can trigger an IDR even when the brightness histograms agree. A forced IDR or rate change on the following frame prevents confirmation. B groups stop before any step of at least 32.
+
+Two consecutive steps of at least 32 can raise the middle picture's feedback QP by up to 12, stopping at 44. Four consecutive steps below one allow a temporary increase of up to eight on the first P picture, stopping at 34, when no more than 65% of buffer credit remains. Near-repeat feedback takes priority. This option can reduce quality during fast motion. It defaults to off and adds no queue depth.
+
+With `live_transitions` enabled, set `tuning.live_transition_credit = true` to keep the usual motion QP when the current credit would still exceed 65% of capacity after another packet as large as the last accepted IDR. The estimate includes headers and spends no credit. A reset or bitrate change drops the estimate. Until the next IDR the encoder applies the original motion rule. The packet limit, still-picture and scene cut rules stay in effect. This option defaults to off.
+
+For reordered Live ABR with RDO, `tuning.live_still_misses = Some(40)` lets a band qualify as stationary with up to 40 of 256 samples outside the local tolerance. It requires four consecutive preview changes below one, including three future steps, and at most 65% remaining credit. This can reduce motion search when reconstructed samples differ from a still source at coarse QP. A small moving region can lose detail. The P_Skip checks still cover all three planes. The default is `None`. This option works independently of `live_transitions`.
+
+With `set_directional_intra(true)`, set `tuning.intra_satd = true` to score luma directions with a 4×4 or 8×8 Hadamard transform. This adds work for each direction. The [R18 measurements](../wmedia_bench/results/r18/README.md) show gains on Live camera clips and some losses on Recording screen content. The default uses absolute pixel differences. Selecting an encoding mode clears directional search, so enable it after selecting Live or Recording.
 
 ## Motion-aware Live startup
 
@@ -108,20 +142,40 @@ Near-repeats in this cadence get a temporary six-step QP increase and can qualif
 
 ## Optional ABR protection under low credit
 
-With High profile, ABR and mode decision enabled, set `tuning.vbv_skip = Some(Default::default())` before calling `set_tuning`. This opt-in policy increases the P_Skip error tolerance only below 25% credit and at slice QP 46 or above. The tolerance rises linearly with each of credit deficit and QP, reaching a maximum floor of 96 RMS sample units per plane at QP 51 and zero credit. See `tuning::VbvSkip` for all three controls. A retry recomputes the floor using its own QP. Each plane still has to pass its prediction check.
+With ABR and mode decision enabled, set `tuning.vbv_skip = Some(Default::default())` before calling `set_tuning`. This opt-in policy increases the P_Skip error tolerance only below 25% credit and at slice QP 46 or above. The tolerance rises linearly with each of credit deficit and QP, reaching a maximum floor of 96 RMS sample units per plane at QP 51 and zero credit. See `tuning::VbvSkip` for the controls. A retry recomputes the floor using its own QP. Each plane still has to pass its prediction check.
 
-This can save credit for upcoming IDRs during sustained motion at low bitrate. It can also hide movement and fine detail. The option defaults to `None`. It leaves the bucket size, frame cadence and IDR policy unchanged. A packet that cannot fit still returns `BufferExceeded`.
+Set `VbvSkip::after_overflow` to `true` to keep normal decisions until an eligible P picture exceeds its budget at QP 51. When the low-credit policy gives a nonzero tolerance, the encoder retries once at the same QP with that tolerance. Only a successful retry activates the policy on subsequent P pictures. Recovery ends when the QP 51 tolerance returns to zero, on a bitrate change or on reset. The default `false` starts relaxation as soon as credit and QP qualify.
 
-## Buffered mode decisions
+For CAVLC ABR with mode decision, `VbvSkip::reserve_idr` is an alternative to `after_overflow`. It uses the previous accepted IDR size, capped at half the buffer, as a soft reserve. The skip probe discounts progressively more credit as the next periodic IDR approaches. After consecutive all-skip pictures the extra MSE tolerance shrinks. Feedback holds off lowering QP when credit falls below the reserve. With less than twice the reserve available, a sudden rise in sampled luma difference from the last reference can raise the starting QP by up to 12. This uses the current input without lookahead. An over-budget P picture at QP 51 can retry once with the configured maximum relaxation. A rejected input leaves the motion estimate and reference intact.
 
-Use a High session with `CodingTools::mode_decision` and select Live or Recording before enabling these independent experiments. Both are off by default. Call the setters before submitting frames. Reset preserves the flags and selecting an encoding mode clears them.
+Either policy can save credit for upcoming IDRs during sustained motion at low bitrate. It can also hide movement and fine detail. `max_rmse` bounds the extra skip allowance, and does not guarantee a decoded quality level. The option defaults to `None`. It leaves the bucket size, frame cadence and IDR policy unchanged. A packet that cannot fit still returns `BufferExceeded`.
 
-- `set_rdo(true)` compares two finalists on ambiguous I/P macroblocks. It uses visible reconstructed YUV squared error and the fractional CABAC cost of the complete macroblock. It considers Intra16×16 on smooth regions, tightens the early skip test and reduces the rounding bias for 8×8 inter residuals. Simple and partitioned P predictions can also use 8×8 transforms when residuals are correlated. With AQ, one-step P block QP changes reuse the previous signalled value. Recording also compares transform sizes on costly whole-block inter predictions.
-- `set_directional_intra(true)` adds six directions for Intra4×4 and Intra8×8. The search checks reconstructed edge availability and skips additional directions when an orthogonal or DC prediction already has low cost.
+## Inter-picture rate feedback
+
+With ABR, `AbrTuning::response` defaults to `AbrResponse::Steps`. The optional `Overshoot` policy increases the next trial QP by roughly six steps per doubling above twice the inter bit goal, bounded to 3–9 steps for that case. Smaller inter packets retain the normal step rule. An IDR gets eight nominal frame budgets before the extra charge of up to eight steps on top of its usual two-step increase. These responses apply only after acceptance. They leave the hard packet limit intact.
+
+`AbrResponse::Qstep` estimates the coding cost from accepted inter packets. The estimate gives the newest sample one quarter weight. It multiplies packet bits by `2^(QP/6)` at the controller's feedback QP, then divides the smoothed cost by the next bit goal to predict a quantization step. The first sample starts from the budget at its QP. Integer half-step boundaries round the resulting QP. The change is limited to two steps down and four up within the usual feedback range. An all-skip sample or a reserve deficit prevents a decrease.
+
+This control defaults to off. Rejected trials cannot update the estimate. It resets on an IDR, an accepted rate change or a session reset. Paired feedback uses one combined sample at the pair's final feedback QP. Picture offsets and byte-exact buffer accounting still apply separately to each picture.
+
+## Mode decision experiments
+
+For Baseline or Main, `MotionTuning::residual_skip` extends the early P_Skip probe in a stationary run. The collocated reference block must have skipped with zero motion and the available left and upper neighbours must have skipped. For complete blocks at QP below 46 with an inferred zero vector, a larger error can reach a transform check. The check reuses the inter 4×4 discard price for luma and tests quantized chroma DC and AC on both planes when chroma exceeds the usual limit. A surviving level sends the block back to motion search. Passing this test can forgo a better moving prediction. The option defaults to off.
+
+Enable `CodingTools::mode_decision` and select the encoding mode before enabling these independent experiments. Both are off by default. Call the setters before submitting frames. Reset preserves the flags and selecting an encoding mode clears them.
+
+- `set_rdo(true)` requires High in Live or Recording. It compares two finalists on ambiguous I/P macroblocks. It uses visible reconstructed YUV squared error and the fractional CABAC cost of the complete macroblock. It considers Intra16×16 on smooth regions, tightens the early skip test and reduces the rounding bias for 8×8 inter residuals. Simple and partitioned P predictions can also use 8×8 transforms when residuals are correlated. With AQ, one-step P block QP changes reuse the previous signalled value. Recording also compares transform sizes on costly whole-block inter predictions.
+- `set_directional_intra(true)` adds six directions for Intra4×4 with CAVLC, including ZeroLatency. High in Live or Recording supports this search for both Intra4×4 and Intra8×8. The search checks reconstructed edge availability and skips additional directions when an orthogonal or DC prediction already has low cost.
 
 Under High RDO, `tuning.structural_rdo` blends plain squared error with a local contrast penalty when comparing reconstructed macroblocks. Each visible 8×8 luma region contributes its mean error at the original price. Loss of contrast increases the price of the remaining error. Chroma and bit costs are unchanged. Zero keeps plain SSE and skips the extra work. Set 16 for full weighting. This experimental score is distinct from the benchmark's decoded SSIM.
 
+Set `tuning.motion.skip_rdo = Some(Default::default())` to compare an inferred P_Skip prediction with the winning coded candidate in High RDO when the primary candidate is inter. Screen all three planes at the squared SATD bit price and measure the skip flag in the current CABAC interval. The default trial gives bits half their usual price for this last comparison. Coded candidates retain their original ranking. Set `structural_rdo` independently to include contrast in both reconstructions. The trial is disabled by default.
+
+Use `motion.skip_rdo_min_qp` to restrict that comparison to coarse macroblocks. The default of zero preserves the full range. For High profile mode decision, `motion.zero_mvd_min_qp = Some(36)` also lets the original motion predictor compete from QP 36. The predictor can differ from both the search winner and P_Skip when a zero neighbour forces P_Skip to zero. The predictor needs a zero motion vector difference (MVD) even if it specifies fractional displacement. This option defaults to `None`. Both thresholds use the local luma QP after adaptive quantization and are evaluated again on VBV retries. Neither changes the early P_Skip test.
+
 Under High RDO, `tuning.inter8_rate = 16` enables a two-state coefficient trellis for P-picture 8×8 luma with the full RDO price. The unit is 1/16 of that price. Zero keeps the existing rounding path. CABAC contexts stay frozen during coefficient search. See [quality and CPU results](../wmedia_bench/results/coeff_review.md).
+
+With that price enabled, `tuning.inter4_trellis = true` extends the search to 4×4 P inter luma. The ordinary quantizer screens out empty blocks. For the rest, the search compares zero, the nearest level and the next smaller magnitude and chooses where to end the scan. The original intra, B and chroma quantizers stay in use.
 
 With the optional `residual-stats` feature, `encoder.residual_bits_q8()` reports the last output's CABAC residual costs in 1/256 bits, ordered as intra Y, inter 4×4 Y, inter 8×8 Y and combined chroma. It returns `None` for CAVLC, before the first output and after reset. This diagnostic excludes block patterns, QP deltas, PCM and NAL overhead.
 
@@ -151,7 +205,13 @@ The optional Live budget measures work inside receive for each emitted picture, 
 
 For High sessions, `set_p_references(PReferences::Two)` reserves two short-term slots even without B pictures. RDO can then try the older anchor on P pictures. `One` restricts P search while retaining both prediction directions for B. The default `Auto` searches both only in reordered Recording RDO. Configure reference capacity and reordering before taking the stream snapshot, since either can replace the parameter sets. P search depth alone leaves timestamps and input limits unchanged.
 
+When two P references are active, `tuning.motion.older_threshold = Some(64)` lets the older reference compete at a lower recent prediction cost. The threshold multiplies the bit price at the current QP. The default `None` follows the intra threshold. The [R19 comparison](../wmedia_bench/results/r19/README.md) also sets `tuning.motion.older_reference_bits = 1` to lower the estimated cost of signalling this reference. These settings can increase motion search and reconstruction work.
+
 ## Adaptive B pictures
+
+Set `tuning.b_prediction.deblock = true` to filter disposable B pictures at the signalled QP. Both reference lists contribute to the edge strength. A change of active references or a motion difference of at least one luma pixel on either axis can introduce a weak edge filter. Filtering never crosses a slice boundary or changes a reference B midpoint.
+
+With RDO, `tuning.b_prediction.intra8x8 = true` allows spatial prediction on disposable B pictures. If no motion split competes, a local activity test can nominate Intra8×8. The encoder compares reconstructed YUV error and CABAC cost with the whole-block inter candidate, including the skip alternative for inferred motion. When deblocking is also enabled, filtering waits until the last neighbouring block has read its unfiltered prediction samples. This requires one more row of motion vectors per slice and adds no queued pictures. Both options default to off.
 
 ```rust
 use wmedia_core::{TimeBase, Video};
@@ -173,13 +233,27 @@ Enable this experiment on a fresh or reset High session after selecting Live or 
 
 For display frames 0, 1, 2 the encoder can deliver I0, P2, B1. In frame ticks this gives PTS 0, 2, 1 and DTS −1, 0, 1. The first DTS may be negative even if no pair is ultimately selected. Consume packets in decode order and associate `reconstruction()` with the returned packet's PTS. Drain the queue on finish. Both modes keep their original input bounds.
 
-With RDO enabled, coded B blocks use spatial Direct when both lists match the inferred motion, even if coefficients remain. Recording CRF with RDO permits small-motion pairing. Live ABR with RDO also permits it in GOPs that start with motion, subject to the VBV headroom and QP checks. Multi-slice Live ABR with reordered RDO screens for quiet GOPs, frames and bands before relaxing the per-block YUV skip threshold.
+With RDO enabled, the default policy uses spatial Direct for coded B blocks when both lists match the inferred motion, even if coefficients remain. Recording CRF with RDO permits small-motion pairing. Live ABR with RDO also permits it in GOPs that start with motion, subject to the VBV headroom and QP checks. Multi-slice Live ABR with reordered RDO screens for quiet GOPs, frames and bands before relaxing the per-block YUV skip threshold.
+
+Set `tuning.b_prediction.temporal_direct_min_qp = Some(0)` to evaluate temporal Direct on disposable B slices with RDO. A higher threshold restricts it to slices at or above that QP. The picture must be one frame away from each anchor, outside a pyramid. The slice header and motion search use the same decision on each retry. For a uniform forward displacement in the future anchor, halve it with signed rounding to predict from the past, then subtract the original displacement to predict from the future. The search falls back to explicitly coded motion when the collocated block uses an older reference, has subpartitions, has different quadrant vectors or needs unavailable samples. At macroblock QP 48 and above, the motion price cap rises from 12 to 40 to discourage expensive explicit vectors. The stream descriptor and queue bounds are unchanged.
+
+The [R20 Recording experiment](../wmedia_bench/results/r20/README.md) uses `temporal_direct_min_qp = Some(36)` with `temporal_min_coverage = Some(35)` on the same B prediction policy. Each slice checks the future anchor band. At least 35% of its blocks must be non-skipped, have a uniform recent-reference projection with no fine subpartitions, and travel at most 16 pixels horizontally and vertically combined. Intra blocks count with zero motion. Other slices keep spatial direct prediction.
+
+The [R21 Live experiment](../wmedia_bench/results/r21/README.md) sets `motion.paired_search_min_qp = Some(34)`. At or above that slice QP, a P picture encoded ahead of its dependent B pictures raises the early exit divisor and RDO skip discount to at least 12. Each VBV retry evaluates the threshold again. Ordinary P pictures keep the existing limits. The option requires High profile with mode decision and subpixel search and defaults to `None`.
+
+The [R22 Live experiment](../wmedia_bench/results/r22/README.md) enables `b_prediction.live_midpoint` for disposable B pictures one frame from each anchor in Live ABR with RDO. It reduces a positive QP offset by up to four steps below nominal QP 34 and caps single-list and bidirectional costs at 8 and 10 through slice QP 39. The option defaults to false.
+
+The [R24 Live experiment](../wmedia_bench/results/r24/README.md) sets `motion.paired_rms = true`. It uses quadrant RMS error for B motion decisions and for the future P anchor at macroblock QP 20 or higher. Each qualifying P block also considers unrounded vectors from the left, upper, upper-right and collocated positions. It requires High profile with mode decision and subpixel motion search. The option defaults to false.
+
+When both `motion.paired_rms` and `b_prediction.live_midpoint` are enabled in Live ABR with RDO, a flat single-B group uses each picture's nominal QP before offsets and retries. Below 26, the future P anchor uses SATD and the midpoint uses SAD. The midpoint also subtracts one more step from a positive offset at QP 25, or two at QP 24 and below, stopping at zero. The P offset stays unchanged. The paired search threshold still uses the actual slice QP.
+
+For spatial prediction, `spatial_probe_percent = Some(90)` lets the inferred joint prediction compete after the individual list searches. It must cost at most 90% of the selected motion cost. This can reuse motion even when the explicit searches favour different vectors. The probe is limited to flat disposable B pictures with RDO. Both percentage settings default to `None`.
 
 In reordered Recording with RDO, eligible P macroblocks also test an older short-term reference. Both anchors stay available across disposable B pictures. In motion-heavy GOPs, CRF gives more weight to the IDR and alternates the QP offsets of paired anchors. With temporal AQ enabled and a limit of two or three B pictures, Recording CRF compares group costs over the next twelve inputs or fewer. See the [measurements and limitations](../wmedia_bench/results/dual_review.md).
 
 The shorthand `set_b_frames(true)` limits each group to one B picture. Call `set_max_b_frames` with a value from 0 to 3 to disable B pictures or allow longer groups. For example, with a limit of three, I0, P4, B1, B2, B3 have PTS 0, 4, 1, 2, 3 and DTS −1, 0, 1, 2, 3. Only one future anchor waits for presentation. Reset preserves the limit. Selecting a new buffered mode while reordering is active restores the limit to one.
 
-Each slice allocates a third picture buffer when an older anchor must survive the next trial. A fourth buffer is allocated lazily for B output when another B picture follows or both anchors are needed for P prediction. A B picture uses one reference in each direction. Each 16×16 block selects a forward, backward or averaged candidate using luma error and estimated costs for vector differences and prediction direction. Spatial direct skip is used when its inferred motion matches and no coefficients remain. A disposable B picture skips deblocking and never becomes a reference. Outside fixed QP the default B offset is +9 from that picture’s own nominal QP. The final gap to a neighbouring P can differ under rate control. Set `qp.b_after_odd` and `qp.b_after_even` by the ordinal of the paired P anchor, and `qp.outer_b_delta` for the two outer positions of a three-B group. These offsets apply to disposable B pictures. Pairing requires motion on both sides and enough rate-control headroom. Cuts, flash detection, queued controls and the GOP boundary can shorten a group.
+Each slice allocates a third picture buffer when an older anchor must survive the next trial. A fourth buffer is allocated lazily for B output when another B picture follows or both anchors are needed for P prediction. A B picture uses one reference in each direction. Each 16×16 block selects a forward, backward or averaged candidate using luma error and estimated costs for vector differences and prediction direction. Direct skip is used when the inferred motion matches and no coefficients remain. A disposable B picture never becomes a reference. By default it skips deblocking. Outside fixed QP the default B offset is +9 from that picture’s own nominal QP. The final gap to a neighbouring P can differ under rate control. Set `qp.disposable_b` for the base offset and `qp.outer_b_delta` for the additional offset at the two outer positions of a three-B group. These offsets apply to disposable B pictures. Pairing requires motion on both sides and enough rate-control headroom. Cuts, flash detection, queued controls and the GOP boundary can shorten a group.
 
 ### Optional partitions and hierarchical B groups
 
@@ -216,6 +290,8 @@ encoder.set_bitrate(4_500_000).unwrap();
 encoder.request_idr();
 ```
 
+For the CLI and benchmark presets, pass `mode.recommended_keyframe_interval(frame_interval)` to the constructor after checking for `None`. Use seconds per picture, e.g. `TimeBase::new(1001, 30000)` for 30000/1001 fps. The streaming modes allow up to two seconds (59 frames here) and Recording allows four seconds (119 frames). Explicit constructor intervals remain in frames. Changing the buffering mode leaves that interval alone.
+
 The GOP length includes the IDR. The next accepted frame consumes an IDR request and restarts the GOP. Backpressure, unsupported input and failed encoding leave the previous reference and request intact. A reset clears both and starts at an IDR. Bitrate updates affect the next accepted frame. The queued packet stays unchanged.
 
 - One filtered short-term reference, 16×16 full-pel diamond search within ±16 samples, chroma interpolation, motion-vector prediction, CAVLC residuals and P_Skip. The reconstructed planes include in-loop filtering.
@@ -229,7 +305,11 @@ Use `H264Encoder::with_tools` with the same arguments as `live` and a final `Cod
 
 Enable `subpixel` to refine the integer winner at half- and quarter-sample offsets. A sparse diamond search nominates a candidate for a full visible-block cost check. The reference path uses six-tap luma filtering with an unrounded diagonal intermediate and bilinear chroma interpolation at eighth-sample resolution. Motion prediction and deblocking use quarter-sample units. Both entropy modes support refinement.
 
-Enable `mode_decision` for rate-weighted SATD comparisons between 16×16, 16×8, 8×16 and 8×8 P partitions. The encoder tries Intra4×4 on expensive P macroblocks and estimates the cost of dropping weak inter luma residuals. P_Skip still requires its inferred vector and zero coded residual. This is a single-reference approximation with a shared candidate set. It can trade quality for bitrate at the same QP.
+Enable `mode_decision` for rate-weighted motion search and SATD comparisons between 16×16, 16×8, 8×16 and 8×8 P partitions. Single-slice Baseline and Main also use the early skip probe, intra mode prices and chroma prediction choices. The encoder tries Intra4×4 on expensive P macroblocks and estimates the cost of dropping weak inter luma residuals. P_Skip still requires its inferred vector and zero coded residual. This is a single-reference approximation with a shared candidate set. It can trade quality for bitrate at the same QP.
+
+With High profile, subpixel search and mode decision, set `tuning.motion.satd_refinement = Some(0)` to test the four axial quarter-sample neighbours of the initial P search result. Skip exact and simple blocks. A positive threshold restricts this work to whole-block SATD above that multiple of the local bit price. Each distinct, in-bounds prediction also competes for the split partitions. The default `None` omits this step.
+
+With mode decision enabled, set `tuning.motion.partition_flow = Some(Default::default())` to refine each local 8×8 integer vector. A least-squares fit to luma gradients proposes one extra quarter-pixel vector. The default gain is 10/8 and the correction is capped at one pixel on each axis. Raise `threshold` to limit this work to quadrants with a large prediction error. The integer candidate still competes on the original SATD and signalling costs. This option is off by default.
 
 On High, the motion search probes spatial and temporal neighbours when the initial match is poor. A partition can reuse a neighbour or a strip translation even when the whole block preferred another vector. This changes encoder decisions only. The decoder still infers the same motion predictor from the coded neighbours. See the [P-picture comparison](../wmedia_bench/results/anchor_review.md).
 
@@ -296,7 +376,7 @@ assert!(matches!(encoder.receive(), Ok(Output::End)));
 
 ## P0 constraints
 
-- Even visible dimensions, with edge replication and SPS cropping to cover non-multiple-of-16 sizes. High profile signals level 4.2 when picture size and nominal macroblock rate fit, then level 5.0 for larger inputs such as 2340×1080 at 30 fps. Baseline and Main retain the level 4.2 limits. Constant QP has no VBV or bitrate enforcement. A signalled level does not guarantee rate conformance.
+- Even visible dimensions, with edge replication and SPS cropping to cover non-multiple-of-16 sizes. Baseline, Main and High signal level 4.2 when picture size and nominal macroblock rate fit, then level 5.0 for larger inputs such as 2340×1080 at 30 fps. The same size at 60 fps exceeds the level 5.0 macroblock rate and is rejected. Constant QP has no VBV or bitrate enforcement. A signalled level does not guarantee rate conformance.
 - QP 0–51, Constrained Baseline, one slice, CAVLC, Intra4×4 vertical/horizontal/DC luma selection, chroma DC prediction, integer transforms and in-loop reconstruction. An oversized or unrepresentable block uses I_PCM. QP 0 is still lossy. Deblocking is disabled in the slice header.
 - One output slot. Drain it before sending again or recover the frame from `SubmitError::Full`. PTS maps directly to the configured packet time base. Raw Annex B cannot preserve arbitrary application timestamps by itself.
 - Picture buffers are reused. Output bitstreams still allocate. Use the live constructor above for inter prediction and rate control.

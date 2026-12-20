@@ -176,3 +176,87 @@ The [three timing pairs per point](diamond_timing.csv) at `05a0f2c` reproduced t
 The NEON full-width SAD and motion compensation paths now share a rolling six-row filter for mixed subpixel phases. They preserve the unrounded horizontal values for the vertical pass. On the same three 1080p inputs and in the same order as the diamond experiment, mean retired instructions in billions changed from 46.78 to 43.91 on camera, 32.87 to 31.24 on game and 4.95 to 4.88 on screen. These comparisons use `1c4fca7` as the control.
 
 The updated kernel reproduced the candidate stream hashes on the [24 ZeroLatency points](projected.csv), [16 Recording points](../development/anchor_path.csv) and [28 Live points](../development/live_path.csv). All three comparisons use the settings documented with the corresponding quality runs.
+
+## ZeroLatency moving skip
+
+Use `a626016` with the projected refinement and partition probe settings from the preceding diamond experiment, plus `WMEDIA_BENCH_MOVING_SKIP=80,6,145,64`. Bound the energy of the 16 signed 4×4 luma error sums and their peak magnitude before accepting a larger skip MSE at nonzero displacement. Keep the original stationary policy. Test chroma separately.
+
+The [six decoded curves](moving_skip.csv) use the same OpenH264 quality controls. All 72 wmedia hashes from the [three timing pairs](moving_skip_timing.csv) matched their verified points. The [point report](moving_skip_summary.csv) uses a fresh reference timing in each pair.
+
+| Input | PSNR % | SSIM % | VMAF % | Min fps | Min relative % |
+|---|---:|---:|---:|---:|---:|
+| camera1080 | 4.619 | 7.946 | -0.687 | 99.580 | 62.353 |
+| camera720 | 3.000 | 1.982 | 1.425 | 212.233 | 51.411 |
+| game1080 | -8.006 | -11.880 | -8.418 | 131.963 | 61.108 |
+| game720 | -31.231 | -35.335 | -27.777 | 284.429 | 59.497 |
+| screen1080 | -35.243 | -34.676 | -33.783 | 540.570 | 127.010 |
+| screen720 | -31.107 | -31.118 | -28.193 | 1053.316 | 112.719 |
+
+Camera1080 SSIM BD-rate improved from +9.198% to +7.946%. Game720 lost some quality margin. All 18 quality checks and 24 absolute speed checks passed. Only the eight screen points met the relative speed requirement. The moving skip policy remains opt-in.
+
+At 1080p and 8 Mbps, separate instruction counts from `/usr/bin/time -l` for the same four-worker candidate are shown below. Each entry averages two processes in forward then reverse build order. The moving skip column uses the prototype with the same 24 stream hashes as the integrated policy. These counts exclude the reference and do not certify speed.
+
+| Input | Before pruning (billion instructions) | Partition bound (billion instructions) | Bound and moving skip (billion instructions) |
+|---|---:|---:|---:|
+| camera1080 | 43.921 | 42.183 | 39.343 |
+| game1080 | 31.182 | 29.592 | 27.282 |
+| screen1080 | 4.923 | 4.829 | 4.873 |
+
+The partition bound at `82d7ade` preserved 24 ZeroLatency, 28 Live and 16 Recording hashes. It sums the minimum distortion of each quadrant independently and adds the minimum vector and partition signalling cost. A split tied with the incumbent cannot win.
+
+## Integer search radius diagnostic
+
+A prototype on `6a346ab` used the same ZeroLatency settings as moving skip. On complete 16×16 blocks below QP 46 outside quiet bands, skip the four-, two- and one-pixel diamond scales if the current SAD including vector cost is at most the search bit price times 160, 96 and 56 respectively. Recheck after each scale. Preserve the normal subpixel and mode tests. The integrated experiment on `3a39bf0` reproduced all 24 [verified candidate streams](radius.csv) in each of the [three pairs](radius_timing.csv).
+
+The [summary](radius_summary.csv) shows six quality passes and a minimum of 104.210 fps. Only the eight screen points passed the relative speed check. Camera1080 SSIM BD-rate rose from +7.946% to +8.949%. Game1080 fell from −11.880% to −12.636%.
+
+Separate 1080p runs at 8 Mbps used the same binary with only the thresholds toggled. The table shows retired instructions in billions from `/usr/bin/time -l`. The small reductions do not justify a new setting. The public search policy remains unchanged.
+
+| Clip | Off | On | On | Off |
+|---|---:|---:|---:|---:|
+| camera1080 | 37.750 | 37.149 | 37.229 | 37.697 |
+| game1080 | 26.824 | 26.697 | 26.697 | 26.682 |
+| screen1080 | 4.807 | 4.657 | 4.709 | 4.686 |
+
+## Sparse 8×8 search on NEON
+
+Compare `cee94fb` against the accelerated local search with the moving skip settings, using 1080p at 8 Mbps. Both search the same even rows and columns at steps of four, two and one whole pixel. The accelerated path requires all three scales to fit the motion limit and the entire reference macroblock to stay in bounds. Edges use the scalar search.
+
+Each pair shows the mean from two processes per build in old/new/new/old order, in billions from `/usr/bin/time -l`. These are CPU work diagnostics.
+
+| Input | Instructions | Cycles |
+|---|---:|---:|
+| camera1080 | 37.624 → 35.891 | 8.669 → 7.857 |
+| game1080 | 26.703 → 26.461 | 6.194 → 5.915 |
+| screen1080 | 4.733 → 4.561 | 1.277 → 1.159 |
+
+The accelerated encoder reproduced all 24 [ZeroLatency](moving_skip.csv), 28 [Live](../development/live_run.csv) and 16 [Recording](../development/anchor_path.csv) stream hashes. The cross-target check compiles the scalar fallback on x86-64 macOS.
+
+## ZeroLatency after partition and deblocking changes
+
+Build `83a05b6` with the moving skip settings. The [24-point report](deblock_summary.csv) reuses [the decoded quality curves](moving_skip.csv). The [AB, BA, AB runs](deblock_timing.csv) reproduced every candidate hash. All 24 process medians exceeded 60 fps, with a minimum of 120.968 fps. Nine points reached 95% of OpenH264, up from eight. The added point was camera1080 at 2 Mbps. The changes also reproduced 92 Live and Recording hashes on the fixed clips and the development subsets in the buffered comparison.
+
+Game720 at 2 Mbps ran at 252.378, 281.750 and 461.877 fps. The first two trials had p95 latencies above 10 ms. A [separate repeat of the game720 ladder](deblock_game720_timing.csv) gave 414.552, 410.846 and 454.362 fps at that point with matching hashes. The cause of the latency variation is unresolved. Both runs missed the relative speed target. The report keeps the original measurements.
+
+## ZeroLatency slice balancing
+
+> **Archived experiment.** The engineering branch retired dynamic slice boundaries. Use `72034ce` for the second run below.
+
+Keep the moving skip settings and add `WMEDIA_BENCH_SLICE_BALANCE=60,8,1,7,15,4,3`. All inputs still use four workers, four slices, immediate output and the same OpenH264 control. Each GOP's first committed P picture supplies the row costs. The estimated peak has to fall by more than 8% to move a boundary. No measured timing feeds back into the bitstream.
+
+The [six curves](balance.csv) were collected with the prototype and verified against FFmpeg. Build `1a71702` reproduced all 24 hashes. All 72 candidate streams in the [first timing run](balance_timing.csv) and all 72 in the [second run](staged_timing.csv) at `72034ce` matched those hashes. The second build releases old references as it copies their rows. RSS is the largest of the four point medians in MiB. Speed counts require both 60 fps and 95% of OpenH264.
+
+| Input | PSNR % | SSIM % | VMAF % | Speed, first | Speed, second | RSS, first | RSS, second |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| camera1080 | 4.471 | 7.732 | -0.892 | 1/4 | 0/4 | 28.25 | 17.719 |
+| camera720 | 2.476 | 1.539 | 0.337 | 0/4 | 0/4 | 16.156 | 10.734 |
+| game1080 | 0.099 | -4.544 | -2.805 | 1/4 | 0/4 | 28.797 | 20.188 |
+| game720 | -34.065 | -37.985 | -31.416 | 1/4 | 0/4 | 16.266 | 12.203 |
+| screen1080 | -35.309 | -34.662 | -33.925 | 4/4 | 4/4 | 26.312 | 19.141 |
+| screen720 | -31.318 | -31.106 | -28.695 | 4/4 | 4/4 | 16.281 | 11.359 |
+
+All six quality curves passed, although the game1080 SSIM margin narrowed. The [first run](balance_summary.csv) passed 11 speed points and the [second](staged_summary.csv) passed eight. The lowest process medians were 107.210 and 110.186 fps. The three additional relative passes in the first run did not repeat. Reference throughput also varied between runs. Only the two screen inputs cleared every gate in both runs.
+
+## Early residual screening diagnostic
+
+A local ZeroLatency prototype on `72034ce` used the moving skip settings without slice balancing. Before motion search it tested whether the inferred skip prediction would leave any coded luma after quantization and the normal 4×4 residual discard test. One variant also required zero coded chroma coefficients. At camera1080 and 4 Mbps, applying that variant to stationary and moving vectors reduced PSNR by 1.383 dB at 0.996 times the control bitrate. Restricting it to moving vectors reduced PSNR by 0.180 dB at 1.003 times the control bitrate. An empty residual at the inferred vector does not rule out a better motion match. These are single-point reconstruction diagnostics. The prototype was discarded.

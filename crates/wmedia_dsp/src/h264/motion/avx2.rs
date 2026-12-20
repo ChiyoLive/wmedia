@@ -8,19 +8,53 @@ pub(super) static TABLE: DspFns = DspFns {
         // SAFETY: runtime AVX2 dispatch and a validated one-pixel halo.
         unsafe { gradient(src, r) }
     },
-    variance16: |src| {
+    variance: |src| {
+        if src.width != 16 || src.height != 16 {
+            return super::variance(src);
+        }
         // SAFETY: runtime detection checks AVX2 and luma_variance checks the extent.
         unsafe { variance16(src) }
     },
     // SAFETY: DspFns::detect checks AVX2 before exposing TABLE.
-    forward8: |b| unsafe { transform8::<false>(b) },
+    forward_block: |b| unsafe { transform8::<false>(b) },
     inverse8: |b| unsafe { transform8::<true>(b) },
-    chroma_mb: |r| {
-        if r.col + 8 == r.plane.width || r.row + 8 == r.plane.height {
-            return super::chroma_mb(r);
-        }
-        // SAFETY: runtime detection and a complete 9×9 footprint.
+    chroma_mb: Some(|r| {
+        // SAFETY: dispatch requires AVX2 and chroma_pixels validates the 9×9 footprint.
         unsafe { bilinear8(r) }
+    }),
+    forward8: |src, pred, q| {
+        let (x, y) = (q % 2 * 8, q / 2 * 8);
+        let block = std::array::from_fn(|i| {
+            let (x, y) = (x + i % 8, y + i / 8);
+            i32::from(src[y][x]) - i32::from(pred[y][x])
+        });
+        // SAFETY: TABLE is only returned after AVX2 detection.
+        unsafe { transform8::<false>(block) }
+    },
+    inverse8_add: |pred, q, scaled| {
+        let (x, y) = (q % 2 * 8, q / 2 * 8);
+        // SAFETY: TABLE is only returned after AVX2 detection.
+        let block = unsafe { transform8::<true>(*scaled) };
+        for (i, v) in block.into_iter().enumerate() {
+            let dst = &mut pred[y + i / 8][x + i % 8];
+            *dst = (i32::from(*dst) + ((v + 32) >> 6)).clamp(0, 255) as u8;
+        }
+    },
+    luma_edge: |pixels, stride, vertical, qp, bs| {
+        if bs == [4; 4] {
+            super::luma_edge(pixels, stride, vertical, qp, bs);
+        } else {
+            // SAFETY: TABLE requires AVX2 and luma_edge validates the whole p3..q3 footprint.
+            unsafe { edge::<false>(pixels, stride, vertical, qp, bs) }
+        }
+    },
+    chroma_edge: |pixels, stride, vertical, qp, bs| {
+        if bs == [4; 4] {
+            super::chroma_edge(pixels, stride, vertical, qp, bs);
+        } else {
+            // SAFETY: AVX2 dispatch, with a validated p1..q1 footprint.
+            unsafe { edge::<true>(pixels, stride, vertical, qp, bs) }
+        }
     },
     chroma,
     chroma_levels: |src, pred, q, out| {
@@ -28,6 +62,7 @@ pub(super) static TABLE: DspFns = DspFns {
         unsafe { chroma_levels(src, pred, q, out) }
     },
     levels,
+    candidates,
     cost_mb,
     cost_dc: |a, b| {
         // SAFETY: TABLE is only reachable after runtime AVX2 detection.
@@ -42,7 +77,9 @@ pub(super) static TABLE: DspFns = DspFns {
         // This table is selected only after runtime AVX2 detection.
         unsafe {
             if chroma {
-                edge::<true>(pixels, stride, vertical, qp, bs);
+                // The legacy weak_edge API starts at p3 for both planes.
+                let start = if vertical { 2 } else { 2 * stride };
+                edge::<true>(&mut pixels[start..], stride, vertical, qp, bs);
             } else {
                 edge::<false>(pixels, stride, vertical, qp, bs);
             }
@@ -164,13 +201,16 @@ fn transform8<const INVERSE: bool>(block: [i32; 64]) -> [i32; 64] {
     unsafe { std::mem::transmute::<Rows8, [i32; 64]>(vertical) }
 }
 
-// Transpose eight 8-byte rows. Each result holds two adjacent columns.
+// Transpose eight rows of four chroma or eight luma samples. Each result holds two adjacent columns.
 #[target_feature(enable = "avx2")]
-fn columns(pixels: &[u8], stride: usize) -> [__m128i; 4] {
+fn columns<const CHROMA: bool>(pixels: &[u8], stride: usize) -> [__m128i; 4] {
     let row = |j: usize| {
-        _mm_cvtsi64_si128(i64::from_le_bytes(
-            *pixels[j * stride..].first_chunk().unwrap(),
-        ))
+        let row = &pixels[j * stride..];
+        if CHROMA {
+            _mm_cvtsi32_si128(i32::from_le_bytes(*row.first_chunk().unwrap()))
+        } else {
+            _mm_cvtsi64_si128(i64::from_le_bytes(*row.first_chunk().unwrap()))
+        }
     };
     let pair = |j| _mm_unpacklo_epi8(row(j), row(j + 1));
     let [a, b, c, d] = [0, 2, 4, 6].map(pair);
@@ -189,16 +229,19 @@ fn columns(pixels: &[u8], stride: usize) -> [__m128i; 4] {
 #[target_feature(enable = "avx2")]
 fn edge<const CHROMA: bool>(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 4]) {
     // One i16 lane per line. Chroma uses the low eight lanes.
+    // The luma input starts at p3. Chroma starts at p1 and never
+    // uses p2 or q2, so duplicate the outer samples in those slots.
+    let tap = |i: usize| if CHROMA { i.clamp(1, 4) - 1 } else { i + 1 };
     let [p2, p1, p, q, q1, q2] = if vertical {
-        let top = columns(pixels, stride);
+        let top = columns::<CHROMA>(pixels, stride);
         let bottom = if CHROMA {
             [_mm_setzero_si128(); 4]
         } else {
-            columns(&pixels[8 * stride..], stride)
+            columns::<false>(&pixels[8 * stride..], stride)
         };
         std::array::from_fn(|i| {
-            let j = i.div_ceil(2);
-            let join = if i % 2 == 0 {
+            let j = tap(i) / 2;
+            let join = if tap(i) % 2 == 1 {
                 _mm_unpackhi_epi64(top[j], bottom[j])
             } else {
                 _mm_unpacklo_epi64(top[j], bottom[j])
@@ -207,7 +250,7 @@ fn edge<const CHROMA: bool>(pixels: &mut [u8], stride: usize, vertical: bool, qp
         })
     } else {
         std::array::from_fn(|i| {
-            let row = &pixels[(i + 1) * stride..];
+            let row = &pixels[tap(i) * stride..];
             let v = if CHROMA {
                 _mm_cvtsi64_si128(i64::from_le_bytes(*row.first_chunk().unwrap()))
             } else {
@@ -279,7 +322,7 @@ fn edge<const CHROMA: bool>(pixels: &mut [u8], stride: usize, vertical: bool, qp
         // for chroma. Never read or write across the validated footprint.
         let mut store = |j: usize, v: __m128i| {
             let mut put = |k: usize, bits: i32| {
-                let off = (j + k) * stride + 2;
+                let off = (j + k) * stride + tap(1);
                 pixels[off..off + 4].copy_from_slice(&bits.to_le_bytes());
             };
             put(0, _mm_cvtsi128_si32(v));
@@ -298,7 +341,7 @@ fn edge<const CHROMA: bool>(pixels: &mut [u8], stride: usize, vertical: bool, qp
             store(12, _mm_unpackhi_epi16(ab, cd));
         }
     } else if CHROMA {
-        for (j, v) in [(3, b), (4, c)] {
+        for (j, v) in [(1, b), (2, c)] {
             pixels[j * stride..j * stride + 8].copy_from_slice(&_mm_cvtsi128_si64(v).to_le_bytes());
         }
     } else {
@@ -695,11 +738,16 @@ fn chroma_levels(src: &Chroma8, pred: &Chroma8, q: Quant4, out: &mut [Block; 4])
 
 fn levels(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
     // SAFETY: TABLE is only reachable after runtime AVX2 detection.
-    unsafe { quantize(src, pred, q, out) }
+    unsafe { quantize::<false>(src, pred, q, out) }
+}
+
+fn candidates(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
+    // SAFETY: TABLE is only reachable after runtime AVX2 detection.
+    unsafe { quantize::<true>(src, pred, q, out) }
 }
 
 #[target_feature(enable = "avx2")]
-fn quantize(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
+fn quantize<const RAW: bool>(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
     let mut mask = 0;
     for y in (0..16).step_by(4) {
         // Forward coefficients fit in i16 (6*6*255). Keep all 32 product
@@ -707,6 +755,7 @@ fn quantize(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u1
         let coeff = transpose(forward(transpose(forward(residual(src, pred, y)))));
         let [a, b, c, d] = quantize_rows(coeff, q);
         let zero = zero_mask([a, b, c, d]);
+        let [a, b, c, d] = if RAW { coeff } else { [a, b, c, d] };
         for x in 0..4 {
             if (zero >> (8 * x)) & 255 == 255 {
                 continue;

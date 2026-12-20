@@ -1,23 +1,49 @@
 // Standalone P2.6 comparison program. Never linked into the Rust workspace.
 #include <wels/codec_api.h>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <string>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <string_view>
 #include <vector>
 
+static int positive(std::string_view text) {
+    int value = 0;
+    auto end = text.data() + text.size();
+    auto parsed = std::from_chars(text.data(), end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end && value > 0 ? value : 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 5) {
-        std::cerr << "usage: ohbench INPUT.yuv HEIGHT BPS FRAMES\n";
+    if (argc != 5 && argc != 8 && argc != 9) {
+        std::cerr << "usage: ohbench INPUT.yuv HEIGHT BPS_OR_QP FRAMES [WIDTH FPS_NUM FPS_DEN [auto|WORKERS|ip-abr|ip-qp]]\n";
         return 1;
     }
     const auto version = WelsGetCodecVersion();
     if (version.uMajor != 2 || version.uMinor != 7 || version.uRevision != 0) return 2;
-    int h = std::stoi(argv[2]), rate = std::stoi(argv[3]), frames = std::stoi(argv[4]);
-    if ((h != 720 && h != 1080) || frames <= 0 || rate <= 0) return 3;
-    int w = h * 16 / 9;
+    int h = positive(argv[2]), rate = positive(argv[3]), frames = positive(argv[4]);
+    if (h < 64 || h > 2160 || h % 2 || !frames || !rate) return 3;
+    if (argc == 5 && h != 720 && h != 1080) return 3;
+    int w = argc >= 8 ? positive(argv[5]) : h * 16 / 9;
+    int num = argc >= 8 ? positive(argv[6]) : 60;
+    int den = argc >= 8 ? positive(argv[7]) : 1;
+    const auto option = argc == 9 ? std::string_view(argv[8]) : std::string_view();
+    const bool cqp = option == "ip-qp";
+    const bool ip = cqp || option == "ip-abr";
+    const bool automatic = option == "auto";
+    if (cqp && rate > 51) return 3;
+    const int count = ip ? 1 : (automatic || argc != 9 ? 4 : positive(option));
+    if (count < 1 || count > 16 || count > (h + 15) / 16) return 3;
+    const auto rc = cqp ? RC_OFF_MODE : RC_BITRATE_MODE;
+    const auto slices = count == 1 ? SM_SINGLE_SLICE : SM_FIXEDSLCNUM_SLICE;
+    if (!w || w > 4096 || w % 2 || !den || num < den || num > 60LL * den) return 3;
+    // Keep the fixed-thread archive and matched I/P diagnostics reproducible.
+    const unsigned keyint = automatic ? static_cast<unsigned>(2LL * num / den) : 60;
+    float fps = static_cast<float>(static_cast<double>(num) / den);
     ISVCEncoder *raw = nullptr;
     if (WelsCreateSVCEncoder(&raw)) return 4;
     std::unique_ptr<ISVCEncoder, decltype(&WelsDestroySVCEncoder)> enc(raw, WelsDestroySVCEncoder);
@@ -28,33 +54,37 @@ int main(int argc, char **argv) {
     p.iComplexityMode = MEDIUM_COMPLEXITY;
     p.iPicWidth = l.iVideoWidth = w;
     p.iPicHeight = l.iVideoHeight = h;
-    p.fMaxFrameRate = l.fFrameRate = 60;
-    p.iTargetBitrate = l.iSpatialBitrate = rate;
-    p.iRCMode = RC_BITRATE_MODE;
-    p.uiIntraPeriod = 60;
+    p.fMaxFrameRate = l.fFrameRate = fps;
+    if (cqp) l.iDLayerQp = rate;
+    else p.iTargetBitrate = l.iSpatialBitrate = rate;
+    p.iRCMode = rc;
+    p.uiIntraPeriod = keyint;
     p.iTemporalLayerNum = p.iSpatialLayerNum = p.iNumRefFrame = 1;
-    p.iMultipleThreadIdc = 4;
+    p.iMultipleThreadIdc = automatic ? 0 : count;
     p.iEntropyCodingModeFlag = 0;
     p.bEnableFrameSkip = p.bUseLoadBalancing = p.bEnableSceneChangeDetect = false;
     p.bEnableDenoise = p.bEnableLongTermReference = false;
     p.bEnableAdaptiveQuant = false;
     l.uiProfileIdc = PRO_BASELINE;
-    l.sSliceArgument.uiSliceMode = SM_FIXEDSLCNUM_SLICE;
-    l.sSliceArgument.uiSliceNum = 4;
+    l.sSliceArgument.uiSliceMode = slices;
+    l.sSliceArgument.uiSliceNum = count;
     if (enc->InitializeExt(&p)) return 6;
     SEncParamExt e{};
     if (enc->GetOption(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, &e)) return 7;
     auto &layer = e.sSpatialLayers[0];
     std::cerr << "v2.7.0 threads=" << e.iMultipleThreadIdc << " slices=" << layer.sSliceArgument.uiSliceNum
-              << " fps=" << e.fMaxFrameRate << " rate=" << e.iTargetBitrate
+              << " keyint=" << e.uiIntraPeriod << " fps=" << e.fMaxFrameRate << " rate=" << e.iTargetBitrate
               << " refs=" << e.iNumRefFrame << " profile=" << layer.uiProfileIdc
               << " AQ=" << e.bEnableAdaptiveQuant << " skip=" << e.bEnableFrameSkip << '\n';
-    if (e.iMultipleThreadIdc != 4 || layer.sSliceArgument.uiSliceNum != 4 ||
-        layer.sSliceArgument.uiSliceMode != SM_FIXEDSLCNUM_SLICE || e.iNumRefFrame != 1 ||
+    if ((automatic ? e.iMultipleThreadIdc < 1 || e.iMultipleThreadIdc > count : e.iMultipleThreadIdc != count) ||
+        layer.sSliceArgument.uiSliceNum != static_cast<unsigned>(count) ||
+        layer.sSliceArgument.uiSliceMode != slices || e.iNumRefFrame != 1 ||
         e.iTemporalLayerNum != 1 || e.iSpatialLayerNum != 1 || e.bEnableFrameSkip ||
-        e.iRCMode != RC_BITRATE_MODE || e.iComplexityMode != MEDIUM_COMPLEXITY ||
-        e.iEntropyCodingModeFlag || layer.uiProfileIdc != PRO_BASELINE || e.uiIntraPeriod != 60 ||
-        e.iTargetBitrate != rate || e.fMaxFrameRate != 60 || e.bEnableAdaptiveQuant ||
+        e.iRCMode != rc || e.iComplexityMode != MEDIUM_COMPLEXITY ||
+        e.iEntropyCodingModeFlag || layer.uiProfileIdc != PRO_BASELINE || e.uiIntraPeriod != keyint ||
+        (cqp ? layer.iDLayerQp != rate : e.iTargetBitrate != rate) ||
+        e.fMaxFrameRate != fps || layer.fFrameRate != fps ||
+        e.iPicWidth != w || e.iPicHeight != h || e.bEnableAdaptiveQuant ||
         e.bUseLoadBalancing || e.bEnableSceneChangeDetect || e.iUsageType != CAMERA_VIDEO_REAL_TIME)
         return 8;
     // Use one bulk read per frame on MSVC as well as on POSIX.
@@ -74,13 +104,16 @@ int main(int argc, char **argv) {
     using namespace std::chrono;
     for (int i = 0; i < frames; ++i) {
         if (std::fread(buf.data(), 1, buf.size(), src.get()) != buf.size()) return 9;
-        pic.uiTimeStamp = i*1000LL/60;
+        // Compute milliseconds from the original frame index. Rounding an
+        // interval first would accumulate drift at fractional frame rates.
+        auto ticks = static_cast<std::int64_t>(i) * den;
+        pic.uiTimeStamp = (ticks / num) * 1000 + (ticks % num) * 1000 / num;
         SFrameBSInfo out{};
         auto start = steady_clock::now();
         if (enc->EncodeFrame(&pic, &out)) return 10;
         auto ns = duration_cast<nanoseconds>(steady_clock::now()-start).count();
         bool idr = out.eFrameType == videoFrameTypeIDR;
-        if (out.eFrameType == videoFrameTypeSkip || idr != (i%60 == 0) ||
+        if (out.eFrameType == videoFrameTypeSkip || idr != (i % keyint == 0) ||
             out.uiTimeStamp != pic.uiTimeStamp || out.iFrameSizeInBytes <= 0) return 11;
         int total = 0;
         for (int j = 0; j < out.iLayerNum; ++j) {

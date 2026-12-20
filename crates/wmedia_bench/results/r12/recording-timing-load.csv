@@ -1,0 +1,3 @@
+mode,clip,point,attempt,idle_checks,before_cores,background_cores,peak_run_cores,accepted
+recording,camera1080,22,1,8,0.7531,0.6262,0.6821,1
+recording,game1080,22,1,6,0.7636,0.6148,0.696,1

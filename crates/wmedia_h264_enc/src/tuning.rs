@@ -5,10 +5,8 @@ use super::{Error, H264Encoder};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TemporalQp {
-    /// Disposable B pictures following an odd-numbered paired P in decode order.
-    pub b_after_odd: i8,
-    /// Disposable B pictures following an even-numbered paired P.
-    pub b_after_even: i8,
+    /// Base offset for all non-reference B pictures.
+    pub disposable_b: i8,
     /// Additional offset for pictures off the midpoint in a three-B group.
     pub outer_b_delta: i8,
     /// Offset from nominal QP for a reference B midpoint.
@@ -28,8 +26,7 @@ pub struct TemporalQp {
 impl Default for TemporalQp {
     fn default() -> Self {
         Self {
-            b_after_odd: 9,
-            b_after_even: 9,
+            disposable_b: 9,
             outer_b_delta: 0,
             reference_b: 3,
             live_idr: -3,
@@ -42,16 +39,11 @@ impl Default for TemporalQp {
 }
 
 impl TemporalQp {
-    pub(crate) fn disposable(self, after_even: bool, span: usize, remaining: usize) -> i8 {
-        let base = if !after_even {
-            self.b_after_odd
+    pub(crate) fn disposable_offset(self, count: usize, distance: usize) -> i8 {
+        if count == 3 && distance != 2 {
+            self.disposable_b + self.outer_b_delta
         } else {
-            self.b_after_even
-        };
-        if span == 4 && remaining != 2 {
-            base + self.outer_b_delta
-        } else {
-            base
+            self.disposable_b
         }
     }
 }
@@ -153,7 +145,9 @@ impl Default for ScrollSearch {
     }
 }
 
-/// Fast intra candidate for costly P predictions in High RDO.
+/// Intra candidate for costly P predictions. High RDO can gate
+/// the probe by lookahead. With CAVLC, enable mode decision and set
+/// change_percent to zero without a cadence trigger.
 /// Compare the SATD around four local luma means with the inter cost.
 /// The actual intra mode always uses reconstructed neighbours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,8 +165,12 @@ pub struct IntraProbe {
     pub cadence_min_change: Option<std::num::NonZeroU8>,
     /// Charge this many estimated bits in addition to the luma error.
     pub bits: u8,
-    /// Prefer Intra16x16 below this maximum adjacent sample difference.
-    /// Zero always chooses Intra8x8.
+    /// Add Intra8x8 to the High RDO comparison when the spatial estimate
+    /// wins. Keeps any existing inter candidates. Requires High RDO.
+    /// The default fast probe commits to intra on the estimate alone.
+    pub rdo: bool,
+    /// Fast High probe prefers Intra16x16 below this maximum adjacent sample
+    /// difference. Zero always chooses Intra8x8. CAVLC uses cavlc_intra16.
     pub edge_threshold: u8,
 }
 
@@ -183,12 +181,27 @@ impl Default for IntraProbe {
             sustain_percent: 100,
             cadence_min_change: None,
             bits: 12,
+            rdo: false,
             edge_threshold: 8,
         }
     }
 }
 
-/// Optional ABR feedback limits. Only the initial trial uses the soft
+/// Response to the number of bits in each accepted access unit or pair.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AbrResponse {
+    /// Use the fixed increase for each packet size range.
+    #[default]
+    Steps,
+    /// Scale the QP increase by the size of a large overshoot.
+    Overshoot,
+    /// Estimate inter complexity from a moving average of packet lengths
+    /// normalized by quantization step.
+    Qstep,
+}
+
+/// Optional ABR feedback policy. Only the initial trial uses the soft
 /// ceiling. Rate changes, picture offsets and VBV retries can exceed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -203,6 +216,8 @@ pub struct AbrTuning {
     pub step_percent: u8,
     /// Number of frames over which to repay the current debt, at least one.
     pub recovery_frames: u16,
+    /// Select how packet size changes the next trial QP.
+    pub response: AbrResponse,
 }
 
 impl Default for AbrTuning {
@@ -213,6 +228,7 @@ impl Default for AbrTuning {
             release_percent: 60,
             step_percent: 6,
             recovery_frames: 60,
+            response: AbrResponse::Steps,
         }
     }
 }
@@ -298,6 +314,29 @@ fn local_search_preserves_motion_boundaries() {
     assert!(policy.search(161, 161, 10));
 }
 
+/// One local optical flow step after each integer P partition search.
+/// The integer vector remains eligible. The new candidate competes on SATD
+/// and motion signalling cost, like the other partition candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionFlow {
+    /// Correction multiplier in eighths, 1..=16. Eight is the linear estimate.
+    pub gain: u8,
+    /// Maximum correction per axis in quarter pixels, 1..=4.
+    pub limit: u8,
+    /// Minimum quadrant SATD in units of the block bit price.
+    pub threshold: u16,
+}
+
+impl Default for PartitionFlow {
+    fn default() -> Self {
+        Self {
+            gain: 10,
+            limit: 4,
+            threshold: 0,
+        }
+    }
+}
+
 /// Early P_Skip test for moving, complete Baseline and Main blocks below QP 46.
 /// The scale is the undiscounted SATD bit price at the block QP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +359,23 @@ impl Default for MovingSkip {
             energy: 145,
             chroma: 64,
         }
+    }
+}
+
+/// Compare the inferred P_Skip prediction against the winning coded P
+/// candidate using reconstructed pixels and the current CABAC interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkipRdo {
+    /// Price of bits in this comparison, in sixteenths of the RDO price (1..=64).
+    pub rate: u8,
+    /// Screen each plane at this multiple of the squared SATD bit price,
+    /// in 1/256 units. The ordinary skip allowance is a lower bound.
+    pub mse: u16,
+}
+
+impl Default for SkipRdo {
+    fn default() -> Self {
+        Self { rate: 8, mse: 256 }
     }
 }
 
@@ -347,6 +403,22 @@ pub struct MotionTuning {
     pub scroll: Option<ScrollSearch>,
     /// Reduce work in near-static, low-noise regions. Off by default.
     pub quiet: Option<QuietSearch>,
+    /// Upper slice QP for the shortest CAVLC motion search. The next six
+    /// QPs use an intermediate search. Higher QPs retain the configured
+    /// search. None disables both tiers.
+    pub fast_search_max_qp: Option<u8>,
+    /// From this High-profile slice QP (0..=51), raise the motion search
+    /// exit divisor and the RDO skip discount to at least 12 for P pictures
+    /// that serve as the future anchor of a B group.
+    /// Requires subpixel search and mode decision. Disabled by default.
+    pub paired_search_min_qp: Option<u8>,
+    /// Use quadrant RMS error for B motion and its future P anchor.
+    /// At macroblock QP 20 and above, the anchor also considers unrounded
+    /// neighbouring vectors. Requires High mode decision and subpixel search.
+    /// With Live midpoint allocation, single-B pairs revert to SATD on
+    /// the anchor and SAD on the B picture below nominal QP 26.
+    /// Off by default.
+    pub paired_rms: bool,
     /// Combine independent horizontal and vertical subpixel minima and
     /// verify the resulting vector, best axis and predictor with full SAD.
     pub projected_refinement: bool,
@@ -358,11 +430,30 @@ pub struct MotionTuning {
     pub dc_penalty: bool,
     /// Select local 8×8 searches by residual cost and contrast. None probes all.
     pub partition_probe: Option<PartitionProbe>,
+    /// Optional fractional refinement of local P partition candidates.
+    pub partition_flow: Option<PartitionFlow>,
     /// Optional local brightness checks with separate moving skip budgets.
     pub moving_skip: Option<MovingSkip>,
+    /// Before motion search in Baseline or Main, check whether the inferred
+    /// stationary P_Skip prediction would leave any coded residual.
+    pub residual_skip: bool,
+    /// Optional final skip comparison in buffered High-profile RDO.
+    pub skip_rdo: Option<SkipRdo>,
+    /// First macroblock QP for the final skip comparison. Zero allows all QPs.
+    pub skip_rdo_min_qp: u8,
+    /// In High mode decision, retain the unrounded whole-block predictor
+    /// as a zero-MVD candidate at or above this macroblock QP.
+    pub zero_mvd_min_qp: Option<u8>,
+    /// In High mode decision, test the four adjacent quarter samples
+    /// when whole-block SATD exceeds this multiple of the bit price.
+    /// Requires subpixel search. None keeps the SAD shortlist unchanged.
+    pub satd_refinement: Option<u16>,
     /// Reuse the temporal AQ motion fields to seed difficult High P blocks.
     /// Follows the source trajectory through queued B pictures.
     pub temporal_seed: bool,
+    /// For unresolved P blocks, also trace the right and bottom neighbours.
+    /// Requires [Self::temporal_seed]. Uses the same read-only motion fields.
+    pub temporal_neighbors: bool,
     /// Permit Intra16x16 in independent CAVLC slices with mode decision.
     /// Maximum adjacent luma change in units of the SATD bit price.
     pub cavlc_intra16: Option<u8>,
@@ -397,8 +488,9 @@ pub struct MotionTuning {
     /// Extra bit price per P subdivision below 8x8. Requires buffered
     /// High RDO. None omits the fine search and its motion storage.
     pub subpartition_cost: Option<u8>,
-    /// Optional inexpensive intra test before the regular SATD threshold.
-    /// Requires High RDO and QP >= 12. Disabled by default.
+    /// Optional spatial intra test independent of the regular SATD threshold.
+    /// Requires QP >= 12 and either High RDO or unconditional CAVLC
+    /// mode decision. Disabled by default.
     pub intra_probe: Option<IntraProbe>,
     /// SATD price multiplier above which intra can challenge inter.
     pub intra_threshold: u16,
@@ -406,8 +498,139 @@ pub struct MotionTuning {
     pub transform_threshold: u16,
     /// Tighten early skip by subtracting this many QP steps under RDO.
     pub skip_qp_discount: u8,
+    /// Minimum recent-reference cost, in SATD price units, for trying the
+    /// older P reference. None follows `intra_threshold`. Exact and simple
+    /// predictions still bypass the search. Requires two active references.
+    pub older_threshold: Option<u16>,
     /// Estimated overhead of a candidate from the older P reference.
     pub older_reference_bits: u8,
+}
+
+impl MotionTuning {
+    // At fine quantization the residual can cheaply correct motion errors.
+    // Use the ordinary search and spend up to two more QP steps on the
+    // disposable midpoint. The caller only applies the discount to B.
+    pub(crate) fn prepare_live_pair(&mut self, nominal: u8) -> i8 {
+        if self.paired_rms && nominal < 26 {
+            self.paired_rms = false;
+            (26 - nominal).min(2) as i8
+        } else {
+            0
+        }
+    }
+
+    // A six-QP increase roughly doubles the transform quantization step.
+    // Spend more time finding a predictor as residuals get harder to code.
+    pub(crate) fn for_slice(mut self, qp: u8, paired_anchor: bool) -> Self {
+        self.paired_rms &= paired_anchor;
+        // At coarse quantization a poor predictor can survive unchanged.
+        // Tighten both shortcuts together so the extra blocks that reach
+        // integer search also get a chance at fractional refinement.
+        if paired_anchor && self.paired_search_min_qp.is_some_and(|min| qp >= min) {
+            self.early_exit_divisor = self.early_exit_divisor.max(12);
+            self.skip_qp_discount = self.skip_qp_discount.max(12);
+        }
+        let Some(max) = self.fast_search_max_qp else {
+            return self;
+        };
+        let (iterations, divisor, split, probe) = if qp <= max {
+            self.simple_skip_discount = self.simple_skip_discount.min(6);
+            (2, 3, 240, 96)
+        } else if qp <= max + 6 {
+            (3, 8, 64, 32)
+        } else {
+            return self;
+        };
+        // Preserve tighter limits from the caller or a quiet band.
+        self.diamond_iterations = self.diamond_iterations.min(iterations);
+        self.early_exit_divisor = self.early_exit_divisor.min(divisor);
+        self.partition_threshold = self.partition_threshold.max(split);
+        if let Some(p) = &mut self.partition_probe {
+            p.threshold = p.threshold.max(probe);
+        }
+        self
+    }
+}
+
+#[test]
+fn rms_scoring_only_reaches_p_slices_with_dependent_pictures() {
+    let base = MotionTuning::default();
+    let enabled = MotionTuning {
+        paired_rms: true,
+        ..base
+    };
+    for qp in 0..=51 {
+        assert_eq!(enabled.for_slice(qp, false), base);
+        assert_eq!(enabled.for_slice(qp, true), enabled);
+    }
+}
+
+#[test]
+fn refined_search_tightens_both_exits_on_the_current_attempt() {
+    let base = MotionTuning {
+        paired_search_min_qp: Some(34),
+        ..Default::default()
+    };
+    let refined = MotionTuning {
+        early_exit_divisor: 12,
+        skip_qp_discount: 12,
+        ..base
+    };
+    assert_eq!(base.for_slice(51, false), base);
+    assert_eq!(base.for_slice(33, true), base);
+    assert_eq!(base.for_slice(34, true), refined);
+    assert_eq!(base.for_slice(51, true), refined);
+    let stricter = MotionTuning {
+        early_exit_divisor: 16,
+        skip_qp_discount: 18,
+        ..base
+    };
+    assert_eq!(stricter.for_slice(34, true), stricter);
+    let disabled = MotionTuning::default();
+    assert_eq!(disabled.for_slice(51, true), disabled);
+}
+
+#[test]
+fn search_tiers_follow_each_slice_attempt_without_relaxing_caps() {
+    let configured = MotionTuning {
+        fast_search_max_qp: Some(27),
+        diamond_iterations: 4,
+        early_exit_divisor: 16,
+        partition_threshold: 24,
+        simple_skip_discount: 12,
+        partition_probe: Some(PartitionProbe {
+            threshold: 16,
+            floor: 6,
+            contrast: 2,
+        }),
+        ..Default::default()
+    };
+    for (qp, iters, divisor, split, threshold, discount) in [
+        (27, 2, 3, 240, 96, 6),
+        (28, 3, 8, 64, 32, 12),
+        (33, 3, 8, 64, 32, 12),
+        (34, 4, 16, 24, 16, 12),
+    ] {
+        let mut expected = configured;
+        expected.diamond_iterations = iters;
+        expected.early_exit_divisor = divisor;
+        expected.partition_threshold = split;
+        expected.partition_probe.as_mut().unwrap().threshold = threshold;
+        expected.simple_skip_discount = discount;
+        assert_eq!(configured.for_slice(qp, false), expected);
+    }
+    let capped = MotionTuning {
+        diamond_iterations: 1,
+        early_exit_divisor: 2,
+        partition_threshold: 256,
+        simple_skip_discount: 0,
+        partition_probe: None,
+        ..configured
+    };
+    assert_eq!(capped.for_slice(0, false), capped);
+    assert_eq!(capped.for_slice(31, false), capped);
+    let disabled = MotionTuning::default();
+    assert_eq!(disabled.for_slice(0, false), disabled);
 }
 
 impl Default for MotionTuning {
@@ -421,12 +644,22 @@ impl Default for MotionTuning {
             screening_floor: 0,
             scroll: None,
             quiet: None,
+            fast_search_max_qp: None,
+            paired_search_min_qp: None,
+            paired_rms: false,
             projected_refinement: false,
             gradient_refinement: false,
             dc_penalty: false,
             partition_probe: None,
+            partition_flow: None,
             moving_skip: None,
+            residual_skip: false,
+            skip_rdo: None,
+            skip_rdo_min_qp: 0,
+            zero_mvd_min_qp: None,
+            satd_refinement: None,
             temporal_seed: false,
+            temporal_neighbors: false,
             cavlc_intra16: None,
             simple_skip_discount: 0,
             coarse: None,
@@ -440,6 +673,7 @@ impl Default for MotionTuning {
             stationary_misses: 5,
             partition_threshold: 180,
             subpartition_cost: None,
+            older_threshold: None,
             older_reference_bits: 4,
             intra_probe: None,
             intra_threshold: 160,
@@ -456,6 +690,30 @@ pub struct BPrediction {
     /// Probe the inferred predictor before list searches, in units of
     /// squared SATD bit price / 256 per sample. Zero disables the probe.
     pub direct_skip: u8,
+    /// In Live ABR with RDO, spend more bits on a disposable B picture
+    /// exactly one frame from each P or I anchor. Below nominal QP 34,
+    /// reduce a positive B offset by up to four, plus up to two more
+    /// below nominal QP 26 with paired RMS. At slice QP 39 or less,
+    /// cap single-list and bidirectional costs at 8 and 10 respectively.
+    pub live_midpoint: bool,
+    /// Use temporal direct prediction from this slice QP for disposable
+    /// midpoints between consecutive P anchors with RDO enabled. At very
+    /// coarse QPs, allow a higher cost for explicit motion signalling.
+    pub temporal_direct_min_qp: Option<u8>,
+    /// Minimum percentage of whole, non-skipped blocks in the future
+    /// anchor band with a midpoint projection spanning at most 16 pixels
+    /// of combined horizontal and vertical travel. Requires temporal direct.
+    pub temporal_min_coverage: Option<u8>,
+    /// Try the complete spatial direct predictor if the list searches
+    /// selected another motion. Accept at most this percentage of its
+    /// estimated cost. Only used for flat disposable B pictures with RDO.
+    pub spatial_probe_percent: Option<u8>,
+    /// Let Intra8x8 compete with a whole-block prediction on disposable
+    /// B pictures with RDO. Split motion keeps its existing comparison.
+    pub intra8x8: bool,
+    /// Deblock disposable B pictures within each independent slice.
+    /// Reference B midpoints retain their original reconstruction.
+    pub deblock: bool,
     /// Signalling cost of a single list.
     pub single: u8,
     /// Signalling cost of two lists.
@@ -474,6 +732,12 @@ pub struct BPrediction {
 impl Default for BPrediction {
     fn default() -> Self {
         Self {
+            live_midpoint: false,
+            temporal_direct_min_qp: None,
+            temporal_min_coverage: None,
+            spatial_probe_percent: None,
+            intra8x8: false,
+            deblock: false,
             single: 16,
             direct_skip: 0,
             bidirectional: 22,
@@ -485,11 +749,95 @@ impl Default for BPrediction {
     }
 }
 
-/// Optional High ABR P_Skip relaxation under low VBV credit. Start from
+impl BPrediction {
+    pub(crate) fn midpoint_offset(self, nominal: u8, offset: i8, discount: i8) -> i8 {
+        if self.live_midpoint && offset > 0 {
+            // Change the discount one step at a time as ABR moves between
+            // rates. Preserve a smaller configured offset as the upper bound.
+            (offset - discount - 34u8.saturating_sub(nominal).min(4) as i8).max(0)
+        } else {
+            offset
+        }
+    }
+
+    pub(crate) fn for_slice(mut self, qp: u8) -> Self {
+        if self.live_midpoint && qp <= 39 {
+            self.single = self.single.min(8);
+            self.bidirectional = self.bidirectional.min(10);
+        }
+        self
+    }
+}
+
+#[test]
+fn fine_live_pairs_trade_rms_search_for_midpoint_detail() {
+    let policy = BPrediction {
+        live_midpoint: true,
+        ..Default::default()
+    };
+    for (qp, expected) in [
+        (0, 3),
+        (24, 3),
+        (25, 4),
+        (26, 5),
+        (30, 5),
+        (33, 8),
+        (34, 9),
+        (51, 9),
+    ] {
+        let mut motion = MotionTuning {
+            paired_rms: true,
+            ..Default::default()
+        };
+        let discount = motion.prepare_live_pair(qp);
+        assert_eq!(motion.paired_rms, qp >= 26);
+        assert_eq!(policy.midpoint_offset(qp, 9, discount), expected);
+        assert_eq!(policy.midpoint_offset(qp, -1, discount), -1);
+        assert_eq!(policy.midpoint_offset(qp, 1, discount), i8::from(qp >= 34));
+        assert_eq!(BPrediction::default().midpoint_offset(qp, 9, discount), 9);
+        assert_eq!(MotionTuning::default().prepare_live_pair(qp), 0);
+    }
+}
+
+#[test]
+fn live_midpoint_tracks_nominal_qp_and_reprices_each_attempt() {
+    let base = BPrediction::default();
+    assert_eq!(base.midpoint_offset(20, 9, 0), 9);
+    assert_eq!(base.for_slice(20), base);
+    let policy = BPrediction {
+        live_midpoint: true,
+        ..base
+    };
+    assert_eq!(
+        [0, 30, 31, 32, 33, 34, 51].map(|q| policy.midpoint_offset(q, 9, 0)),
+        [5, 5, 6, 7, 8, 9, 9]
+    );
+    assert_eq!(policy.midpoint_offset(20, 2, 0), 0);
+    assert_eq!(policy.midpoint_offset(20, -2, 0), -2);
+    let fine = policy.for_slice(39);
+    assert_eq!((fine.single, fine.bidirectional), (8, 10));
+    assert_eq!(policy.for_slice(40), policy);
+    let cheap = BPrediction {
+        single: 5,
+        bidirectional: 7,
+        ..policy
+    };
+    assert_eq!(cheap.for_slice(30), cheap);
+}
+
+/// Optional ABR P_Skip relaxation under low VBV credit. Start from
 /// the defaults and change one field at a time. This can hide visible motion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VbvSkip {
+    /// Wait until a P picture still exceeds the budget at QP 51. Retry
+    /// once with relaxation, then keep it active while credit remains low.
+    /// False applies the low-credit policy immediately.
+    pub after_overflow: bool,
+    /// Protect periodic IDRs using the last accepted IDR size, anticipate
+    /// motion surges and allow a bounded P retry after QP 51 fails.
+    /// Requires CAVLC ABR, mode decision and immediate relaxation.
+    pub reserve_idr: bool,
     /// Start relaxing below this percentage of capacity (1..=100).
     pub credit_percent: u8,
     /// Lowest slice QP eligible for relaxation (0..=51).
@@ -502,6 +850,8 @@ pub struct VbvSkip {
 impl Default for VbvSkip {
     fn default() -> Self {
         Self {
+            after_overflow: false,
+            reserve_idr: false,
             credit_percent: 25,
             first_qp: 46,
             max_rmse: 96,
@@ -588,6 +938,23 @@ pub enum Inter4Rdo {
     Incremental,
 }
 
+/// How [H264Encoder::set_mb_tree] converts future use into macroblock QP offsets.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TemporalModel {
+    /// Up to three steps of protection using [Tuning::dependency_thresholds].
+    #[default]
+    Thresholds,
+    /// Track weaker texture and longer runs of reuse. Allocate two QP
+    /// steps per doubling of effective dependency, including the block
+    /// itself. Recording also keeps colocated flat matches and smooths
+    /// the offsets across neighbouring blocks. Recording CRF weighs the
+    /// prediction error against the nominal quantization step. Adds two to
+    /// picture offsets (three in Recording CRF) before rate control clamps
+    /// the result.
+    Logarithmic,
+}
+
 /// Codec-local tuning. Start from the measured defaults and override individual values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -596,11 +963,24 @@ pub struct Tuning {
     /// rows. Leaves an equal split unchanged and shortens the last slice
     /// when the row count is not divisible by the slice count.
     pub leading_rows: bool,
+    /// Choose slice heights at each IDR from sampled luma texture.
+    /// The slice count stays fixed across the stream.
+    pub balance_slices: bool,
+    /// Rank directional luma predictions by transformed residual cost.
+    /// Effective only with [H264Encoder::set_directional_intra] enabled.
+    pub intra_satd: bool,
+    /// Increase spatial QP separation in high-contrast slices.
+    /// Requires variance AQ. Off by default.
+    pub contrast_aq: bool,
     /// Optional ABR debt recovery and soft feedback ceiling.
     pub abr: Option<AbrTuning>,
     /// B-picture motion and direction pricing.
     pub b_prediction: BPrediction,
+    /// Dependency analysis and QP mapping for buffered macroblock trees.
+    /// Has no effect until [H264Encoder::set_mb_tree] is enabled.
+    pub temporal_model: TemporalModel,
     /// Thresholds for one, two and three QP steps of temporal protection.
+    /// Used only by [TemporalModel::Thresholds].
     /// Units are 1/256 of a fully dependent block. Strictly increasing.
     pub dependency_thresholds: [u16; 3],
     /// QP steps per full B dependency in sixteenths. Zero disables the
@@ -612,6 +992,21 @@ pub struct Tuning {
     pub disposable_repeat: Option<DisposableRepeat>,
     /// Optional motion-aware initial QP for Live RDO with ABR.
     pub live_startup: Option<LiveStartup>,
+    /// Budget Live IDRs from spatial detail, expected reuse and available
+    /// VBV credit. With live transitions, stop temporal AQ at confirmed
+    /// layout changes even if their histograms match. Requires Live RDO and ABR.
+    pub live_idr_budget: bool,
+    /// Use adjacent previews to protect Live ABR from motion bursts,
+    /// detect settled cuts and recover credit during sustained stills.
+    /// Applies only to Live with RDO.
+    pub live_transitions: bool,
+    /// Gate the abrupt-motion QP increase on the credit that would remain
+    /// after a packet the size of the last IDR. Requires live_transitions.
+    pub live_transition_credit: bool,
+    /// Override the number of changed samples allowed per 256-sample band
+    /// after four consecutive near-static steps in reordered Live ABR with
+    /// RDO and at most 65% buffer credit. None keeps the normal band test.
+    pub live_still_misses: Option<u8>,
     /// Optional protection for bursts at coarse QP. None preserves normal
     /// skip thresholds, including on the final VBV retry.
     pub vbv_skip: Option<VbvSkip>,
@@ -619,10 +1014,18 @@ pub struct Tuning {
     pub motion: MotionTuning,
     /// Try lowering each of the last four nonzero magnitudes independently.
     /// Only active in Recording with RDO. Disabled by default.
+    /// When both searches are enabled, `inter4_trellis` takes precedence.
     pub inter4_rdo: Inter4Rdo,
     /// CABAC price for 8×8 inter coefficient decisions, in sixteenths of
     /// the RDO bit price. Zero keeps scalar rounding. Requires High RDO.
     pub inter8_rate: u8,
+    /// Extend the P-picture 8×8 luma trellis to nonempty 4×4 inter blocks.
+    /// Uses the same bit price. Requires RDO and a nonzero `inter8_rate`.
+    pub inter4_trellis: bool,
+    /// Lower the P inter trellis bit price in smooth 8×8 source regions.
+    /// The chosen transform size does not affect the activity estimate.
+    /// Requires RDO and a nonzero [Self::inter8_rate].
+    pub local_trellis: bool,
     /// Weight of local contrast normalization in reconstructed luma RDO.
     /// In sixteenths, from 0 (plain SSE) through 16 (full weighting).
     /// Requires a reconstructed candidate comparison to affect the stream.
@@ -637,14 +1040,24 @@ impl Default for Tuning {
     fn default() -> Self {
         Self {
             leading_rows: false,
+            balance_slices: false,
+            intra_satd: false,
+            contrast_aq: false,
             abr: None,
             b_prediction: Default::default(),
+            temporal_model: TemporalModel::default(),
             dependency_thresholds: [352, 704, 1408],
             b_dependency_strength: 0,
             inter4_rdo: Inter4Rdo::Off,
             inter8_rate: 0,
+            inter4_trellis: false,
+            local_trellis: false,
             structural_rdo: 0,
             live_startup: None,
+            live_idr_budget: false,
+            live_transitions: false,
+            live_transition_credit: false,
+            live_still_misses: None,
             repeat_feedback: None,
             disposable_repeat: None,
             vbv_skip: None,
@@ -703,6 +1116,7 @@ impl Tuning {
         Self {
             abr: Some(AbrTuning {
                 floor_drop: 10,
+                response: AbrResponse::Steps,
                 soft_qp: 43,
                 release_percent: 88,
                 step_percent: 3,
@@ -764,6 +1178,9 @@ impl H264Encoder {
         if self.finished
             || self.last_qp.is_some()
             || self.in_flight() != 0
+            || ((tuning.inter4_trellis || tuning.local_trellis)
+                && (self.rdo.is_none() || tuning.inter8_rate == 0))
+            || (tuning.contrast_aq && !self.tools.variance_aq)
             || !(1..=16).contains(&tuning.motion.diamond_iterations)
             || !(1..=16).contains(&tuning.motion.live_iteration_floor)
             || tuning.motion.scroll.is_some_and(|s| {
@@ -774,6 +1191,12 @@ impl H264Encoder {
                     || s.early_exit_divisor == 0
                     || s.skip_qp_discount > 51
             })
+            || tuning.motion.fast_search_max_qp.is_some_and(|qp| {
+                qp > 51 || self.tools.entropy != crate::Entropy::Cavlc || !self.tools.mode_decision
+            })
+            || tuning.motion.paired_search_min_qp.is_some_and(|qp| qp > 51)
+            || ((tuning.motion.paired_rms || tuning.motion.paired_search_min_qp.is_some())
+                && (!self.bands[0].high() || !self.tools.subpixel || !self.tools.mode_decision))
             || tuning.motion.quiet.is_some_and(|s| {
                 self.bands[0].high()
                     || !(1..=256).contains(&s.min_exact)
@@ -785,10 +1208,23 @@ impl H264Encoder {
                 .motion
                 .partition_probe
                 .is_some_and(|p| p.floor > p.threshold || p.contrast == 0)
-            || tuning.motion.early_exit_divisor == 0
             || tuning
-                .vbv_skip
-                .is_some_and(|v| v.first_qp > 51 || !(1..=100).contains(&v.credit_percent))
+                .motion
+                .partition_flow
+                .is_some_and(|p| !(1..=16).contains(&p.gain) || !(1..=4).contains(&p.limit))
+            || tuning.motion.early_exit_divisor == 0
+            || tuning.vbv_skip.is_some_and(|v| {
+                v.first_qp > 51
+                    || !(1..=100).contains(&v.credit_percent)
+                    || (v.reserve_idr
+                        && (v.after_overflow
+                            || self.tools.entropy != crate::Entropy::Cavlc
+                            || !self.tools.mode_decision
+                            || !self.rate.is_abr()))
+            })
+            || (tuning.live_idr_budget
+                && (self.rdo != Some(crate::EncodingMode::Live) || !self.rate.is_abr()))
+            || (tuning.live_transition_credit && !tuning.live_transitions)
             || tuning
                 .live_startup
                 .is_some_and(|s| s.min_change == 0 || s.max_qp_delta > 51)
@@ -808,11 +1244,34 @@ impl H264Encoder {
                 .coarse
                 .is_some_and(|v| v.vector_price_cap == 0)
             || tuning.structural_rdo > 16
+            || tuning
+                .b_prediction
+                .temporal_direct_min_qp
+                .is_some_and(|q| q > 51)
+            || tuning.b_prediction.temporal_min_coverage.is_some_and(|p| {
+                !(1..=100).contains(&p) || tuning.b_prediction.temporal_direct_min_qp.is_none()
+            })
+            || tuning
+                .b_prediction
+                .spatial_probe_percent
+                .is_some_and(|p| !(1..=100).contains(&p))
             || tuning.motion.simple_skip_discount > 51
+            || (tuning.motion.temporal_neighbors && !tuning.motion.temporal_seed)
             || tuning.motion.vector_price_cap == 0
             || tuning.motion.inter4_price > 64
             || tuning.motion.p_vector_rate > 16
             || tuning.motion.skip_qp_discount > 51
+            || tuning.motion.skip_rdo_min_qp > 51
+            || (tuning.motion.satd_refinement.is_some()
+                && !(self.bands[0].high() && self.tools.subpixel && self.tools.mode_decision))
+            || tuning
+                .motion
+                .zero_mvd_min_qp
+                .is_some_and(|q| q > 51 || !self.bands[0].high())
+            || tuning
+                .motion
+                .skip_rdo
+                .is_some_and(|p| !(1..=64).contains(&p.rate) || p.mse == 0)
             || tuning.dependency_thresholds[0] == 0
             || !tuning.dependency_thresholds.windows(2).all(|w| w[0] < w[1])
             || g.pan_limit.is_some_and(|p| p.percent() > 100)
@@ -829,51 +1288,49 @@ impl H264Encoder {
                 q.before_cut,
                 q.paired_p[0],
                 q.paired_p[1],
-                q.b_after_even,
-                q.b_after_odd,
+                q.disposable_b,
                 q.outer_b_delta,
                 q.reference_b,
             ]
             .iter()
             .any(|p| p.unsigned_abs() > 51)
-            || [q.b_after_odd, q.b_after_even]
-                .iter()
-                .any(|&p| (i16::from(p) + i16::from(q.outer_b_delta)).unsigned_abs() > 51)
+            || (i16::from(q.disposable_b) + i16::from(q.outer_b_delta)).unsigned_abs() > 51
         {
             return Err(Error::Range);
         }
-        let size = self.stream.media;
-        let count = self.bands.len() as u32;
-        if self.tools.entropy == crate::Entropy::Cavlc
-            && self.tuning.leading_rows != tuning.leading_rows
-            && !size.height.get().div_ceil(16).is_multiple_of(count)
+        // Rebuild both margins on reset if a retained adaptive layout or
+        // a change in CAVLC rounding requires different boundaries.
+        let leading = self.tools.entropy == crate::Entropy::Cavlc && tuning.leading_rows;
+        if !tuning.balance_slices
+            && (self.tuning.balance_slices
+                || (self.tools.entropy == crate::Entropy::Cavlc
+                    && self.tuning.leading_rows != leading))
         {
-            // No submitted pictures survive a reset. Allocate both sets of
-            // neighbour margins from the new boundaries before installing them.
             self.bands = crate::slices::Band::split_rows(
-                size,
-                (count as u8).try_into().map_err(|_| Error::Range)?,
-                false,
-                tuning.leading_rows,
+                self.stream.media,
+                (self.bands.len() as u8).try_into().unwrap(),
+                self.bands[0].high(),
+                leading,
             )?;
         }
         self.rate.abr = tuning.abr;
+        self.rate
+            .reserve_idr(tuning.vbv_skip.is_some_and(|v| v.reserve_idr));
         self.tuning = tuning;
         Ok(())
     }
 }
 
 #[test]
-fn temporal_offsets_follow_anchor_parity_and_group_position() {
+fn disposable_offsets_follow_group_position() {
     let qp = TemporalQp {
-        b_after_odd: 5,
-        b_after_even: 7,
+        disposable_b: 7,
         outer_b_delta: 3,
         ..Default::default()
     };
-    assert_eq!(qp.disposable(false, 2, 1), 5);
-    assert_eq!(qp.disposable(true, 3, 1), 7);
-    assert_eq!([3, 2, 1].map(|n| qp.disposable(true, 4, n)), [10, 7, 10]);
+    assert_eq!(qp.disposable_offset(1, 1), 7);
+    assert_eq!([2, 1].map(|n| qp.disposable_offset(2, n)), [7, 7]);
+    assert_eq!([3, 2, 1].map(|n| qp.disposable_offset(3, n)), [10, 7, 10]);
 }
 
 use std::time::Duration;

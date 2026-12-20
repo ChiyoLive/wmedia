@@ -1,0 +1,11 @@
+mode,clip,point,attempt,idle_checks,before_cores,background_cores,peak_run_cores,accepted
+live,aom-bike,16000000,1,8,0.7868,0.454,0.4798,1
+live,aom-debugging,2000000,1,49,0.7498,0.5299,0.7096,1
+live,aom-dota2,16000000,1,55,0.7756,0.4796,0.6412,1
+live,aom-eurotruck,16000000,1,6,0.7927,0.6291,0.8975,1
+live,aom-eurotruck,8000000,1,25,0.7668,0.4165,0.4401,1
+live,aom-life,16000000,1,1,0.7849,0.4237,0.5407,1
+live,aom-trees,16000000,1,1,0.6872,0.4434,0.6011,1
+live,aom-trees,4000000,1,2,0.767,0.4771,0.533,1
+live,pukey-goddess,8000000,1,6,0.7759,0.6377,1.0415,1
+live,starward,16000000,1,4,0.7554,0.6013,0.6999,1

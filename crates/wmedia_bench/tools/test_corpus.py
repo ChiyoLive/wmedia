@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import corpus
-from corpus_manifest import DEFAULT, FIELDS, LOCK_FIELDS, interval, load, source_url
+from corpus_manifest import DEFAULT, FIELDS, LOCK_FIELDS, interval, load, rate, source_url
 
 
 class CorpusTests(unittest.TestCase):
@@ -30,6 +30,37 @@ class CorpusTests(unittest.TestCase):
             writer.writeheader()
             writer.writerows(rows)
         return load(path, locked=locked)
+
+    def test_motion_extension_is_separate_development_material(self):
+        main = load(DEFAULT.with_suffix(".lock.csv"), locked=True)
+        manifest = DEFAULT.with_name("motion-dev.csv")
+        extra = load(manifest.with_suffix(".lock.csv"), locked=True)
+        corpus.check_pair(load(manifest), extra)
+        self.assertEqual({r["split"] for r in extra.values()}, {"dev"})
+        self.assertEqual(len(extra), 4)
+        self.assertEqual(len({r["content_id"] for r in extra.values()}), 3)
+        for key in ("clip_id", "content_id", "group_id", "source_id", "source_sha256", "pixel_sha256"):
+            self.assertTrue({r[key] for r in extra.values()}.isdisjoint(r[key] for r in main.values()), key)
+
+    def test_long_gop_windows_are_disjoint_and_stay_in_development(self):
+        main = load(DEFAULT.with_suffix(".lock.csv"), locked=True)
+        manifest = DEFAULT.with_name("gop-dev.csv")
+        extra = load(manifest.with_suffix(".lock.csv"), locked=True)
+        corpus.check_pair(load(manifest), extra)
+        self.assertEqual(len(extra), 7)
+        self.assertEqual(len({r["content_id"] for r in extra.values()}), 7)
+        self.assertTrue(extra.keys().isdisjoint(main))
+        for row in extra.values():
+            self.assertEqual(row["split"], "dev")
+            self.assertFalse(row["sample_fps"])
+            self.assertEqual(rate(row["source_fps"]), rate(row["fps"]))
+            self.assertGreaterEqual(int(row["frame_count"]), 16 * rate(row["fps"]))
+            originals = [r for r in main.values() if r["source_sha256"] == row["source_sha256"]]
+            self.assertTrue(originals)
+            for original in originals:
+                for key in ("split", "content_id", "group_id", "source_id", "width", "height", "fps"):
+                    self.assertEqual(row[key], original[key])
+                self.assertGreaterEqual(interval(row)[0], interval(original)[1])
 
     def test_public_manifests(self):
         main = load(DEFAULT)

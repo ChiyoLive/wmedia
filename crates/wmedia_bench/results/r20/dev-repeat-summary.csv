@@ -1,0 +1,5 @@
+mode,clip,point,fps,ref_fps,relative_percent,psnr_percent,ssim_percent,vmaf_percent,cpu_s_per_s,ref_cpu_s_per_s,rss_mib,ref_rss_mib,p95_ms,p99_ms,speed_point_ok,curve_ok,min_pair_percent,max_pair_percent,pairs_ok,repeat_recommended
+recording,ananta,22,96.826,42.033,230.359,31.678,56.396,25.851,1.881,3.728,149.109,401.0,453.279,458.495,1,0,229.97,234.43,3,0
+recording,cdef-dance,22,118.931,66.751,178.169,21.354,38.208,29.413,1.351,2.822,148.844,399.562,352.139,366.957,1,0,175.012,184.821,3,0
+recording,exvs,22,78.062,34.661,225.217,40.125,60.563,36.481,2.554,4.576,152.141,413.047,580.93,600.276,1,0,224.694,225.237,3,0
+recording,zero-ad,22,98.734,60.816,162.349,19.988,31.268,31.320,1.821,3.046,149.609,413.453,586.016,613.278,1,0,160.54,164.152,3,0

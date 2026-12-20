@@ -58,6 +58,16 @@ impl Quant {
         std::array::from_fn(|i| round_level(block[i], self.mul[i], self.shift))
     }
 
+    // Unsigned nearest levels for the trellis, before its rate penalty.
+    pub(super) fn nearest(&self, block: &Block) -> Block {
+        let bias = 1 << (self.shift - 1);
+        std::array::from_fn(|i| (block[i].abs() * self.mul[i] + bias) >> self.shift)
+    }
+
+    pub(super) fn scale(&self, i: usize) -> i32 {
+        self.scale[i]
+    }
+
     pub fn reconstruct(&self, levels: &Block, dc: Option<i32>) -> Block {
         let mut scaled = std::array::from_fn(|i| levels[i] * self.scale[i]);
         if let Some(dc) = dc {

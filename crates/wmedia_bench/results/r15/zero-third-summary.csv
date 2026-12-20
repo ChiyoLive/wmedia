@@ -1,0 +1,2 @@
+mode,clip,point,fps,ref_fps,relative_percent,psnr_percent,ssim_percent,vmaf_percent,cpu_s_per_s,ref_cpu_s_per_s,rss_mib,ref_rss_mib,p95_ms,p99_ms,speed_point_ok,curve_ok,min_pair_percent,max_pair_percent,pairs_ok,repeat_recommended
+zero,camera720,4000000,464.267,470.975,98.576,3.481,3.332,1.071,0.405,0.349,10.391,27.641,2.289,3.076,1,1,92.983,112.57,2,1

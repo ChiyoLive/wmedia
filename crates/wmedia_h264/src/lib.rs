@@ -59,7 +59,9 @@ impl Codec for H264 {
 const L42_FRAME_MBS: u32 = 8_704;
 const L5_FRAME_MBS: u32 = 22_080;
 
-fn progressive_level(cols: u32, rows: u32, interval: TimeBase, high: bool) -> Result<u32, Error> {
+// Annex A, Table A-1. These progressive geometry and rate limits are
+// common to Constrained Baseline, Main and High, including level 5.
+fn progressive_level(cols: u32, rows: u32, interval: TimeBase) -> Result<u32, Error> {
     let (num, den) = interval.ratio();
     let fits = |limit: u32, rate: u64| {
         let (w, h) = (u64::from(cols), u64::from(rows));
@@ -71,7 +73,7 @@ fn progressive_level(cols: u32, rows: u32, interval: TimeBase, high: bool) -> Re
     };
     if fits(L42_FRAME_MBS, 522_240) {
         Ok(42)
-    } else if high && fits(L5_FRAME_MBS, 589_824) {
+    } else if fits(L5_FRAME_MBS, 589_824) {
         Ok(50)
     } else {
         Err(Error::Range)
@@ -86,7 +88,7 @@ enum Layout {
 }
 
 impl ParameterSets {
-    /// A single-slice progressive sequence at level 4.2. The nominal frame
+    /// A progressive Baseline sequence at level 4.2 or 5. The nominal frame
     /// interval is independent of the application's packet time base.
     pub fn baseline(size: Video, interval: TimeBase) -> Result<Self, Error> {
         Self::progressive(size, interval, 66, Layout::Single)
@@ -136,7 +138,7 @@ impl ParameterSets {
         if (width | height) & 1 != 0 {
             return Err(Error::Range);
         }
-        let level = progressive_level(cols, rows, interval, profile == 100)?;
+        let level = progressive_level(cols, rows, interval)?;
         let mut data = Vec::new();
         let mut s = BitWriter::default();
         s.bits(profile, 8)?; // profile_idc
@@ -275,8 +277,7 @@ pub fn independent_header(
     cabac: bool,
     first_mb: u32,
 ) -> Result<(), Error> {
-    let max_mbs = if cabac { L5_FRAME_MBS } else { L42_FRAME_MBS };
-    if first_mb >= max_mbs {
+    if first_mb >= L5_FRAME_MBS {
         return Err(Error::Range);
     }
     write_header(w, slice, qp, 2, cabac, first_mb, Order::Inferred)
@@ -307,6 +308,57 @@ pub fn reordered_header(
         0
     };
     write_header(w, slice, qp, deblock, true, first_mb, Order::Explicit(poc))
+}
+
+/// A disposable spatial-direct B slice with deblocking at the signalled QP.
+/// As for independent P slices, split pictures never filter across slices.
+pub fn filtered_b_header(
+    w: &mut BitWriter,
+    frame_num: u8,
+    qp: u8,
+    first_mb: u32,
+    split: bool,
+    poc: u8,
+) -> Result<(), Error> {
+    if first_mb >= L5_FRAME_MBS || (!split && first_mb != 0) {
+        return Err(Error::Range);
+    }
+    write_header(
+        w,
+        Slice::Bidirectional(frame_num),
+        qp,
+        if split { 2 } else { 0 },
+        true,
+        first_mb,
+        Order::Explicit(poc),
+    )
+}
+
+/// Disposable B slice using temporal direct prediction. The encoder must
+/// derive direct vectors from the collocated picture in list 1. Filtering,
+/// when enabled, stops at independent slice boundaries.
+pub fn temporal_b_header(
+    w: &mut BitWriter,
+    frame_num: u8,
+    qp: u8,
+    first_mb: u32,
+    split: bool,
+    poc: u8,
+    filter: bool,
+) -> Result<(), Error> {
+    if first_mb >= L5_FRAME_MBS || (!split && first_mb != 0) {
+        return Err(Error::Range);
+    }
+    let idc = if filter { 2 * u32::from(split) } else { 1 };
+    write_header(
+        w,
+        Slice::Bidirectional(frame_num),
+        qp,
+        idc,
+        true,
+        first_mb,
+        Order::Temporal(poc),
+    )
 }
 
 /// High-profile P slice with two active short-term list 0 entries.
@@ -395,6 +447,7 @@ pub fn pyramid_header(
 enum Order {
     Inferred,
     Explicit(u8),
+    Temporal(u8),
     Dual(Option<u8>),
     Pyramid(u8, PyramidRole),
 }
@@ -410,7 +463,7 @@ fn write_header(
 ) -> Result<(), Error> {
     let (poc, two) = match order {
         Order::Inferred => (None, false),
-        Order::Explicit(n) => (Some(n), false),
+        Order::Explicit(n) | Order::Temporal(n) => (Some(n), false),
         Order::Dual(n) => (n, true),
         Order::Pyramid(n, role) => (
             Some(n),
@@ -455,7 +508,7 @@ fn write_header(
                 w.bits(n.into(), 8)?;
             }
             if b {
-                w.flag(true);
+                w.flag(!matches!(order, Order::Temporal(_)));
             } // direct_spatial_mv_pred_flag
             w.flag(two);
             if two {
@@ -508,13 +561,15 @@ fn write_header(
 mod reordered_tests {
     use super::*;
     #[test]
-    fn high_level_covers_wide_crops_and_bounds_the_macroblock_rate() {
+    fn progressive_levels_cover_wide_crops_and_bound_the_macroblock_rate() {
         let fps = |f| TimeBase::new(1, f).unwrap();
         let size = Video {
             width: 2340.try_into().unwrap(),
             height: 1080.try_into().unwrap(),
         };
         for build in [
+            ParameterSets::baseline,
+            ParameterSets::main,
             ParameterSets::high,
             ParameterSets::high_dual,
             ParameterSets::high_reordered,
@@ -524,18 +579,26 @@ mod reordered_tests {
             let units = nal::split_annex_b(&sets.data).unwrap();
             assert_eq!(units[0][3], 50);
             assert!(build(size, fps(60)).is_err());
+            let hd = Video {
+                width: 1920.try_into().unwrap(),
+                ..size
+            };
+            let hd_sets = build(hd, fps(60)).unwrap();
+            assert_eq!(nal::split_annex_b(&hd_sets.data).unwrap()[0][3], 42);
         }
-        assert!(ParameterSets::main(size, fps(30)).is_err());
-        assert_eq!(progressive_level(120, 68, fps(60), true), Ok(42));
-        assert_eq!(progressive_level(128, 72, fps(64), true), Ok(50));
-        assert_eq!(progressive_level(128, 72, fps(65), true), Err(Error::Range));
-        assert_eq!(progressive_level(421, 2, fps(30), true), Err(Error::Range));
-        assert_eq!(progressive_level(184, 120, fps(25), true), Ok(50));
-        assert_eq!(
-            progressive_level(184, 121, fps(25), true),
-            Err(Error::Range)
-        );
+        assert_eq!(progressive_level(120, 68, fps(60)), Ok(42));
+        assert_eq!(progressive_level(128, 72, fps(64)), Ok(50));
+        assert_eq!(progressive_level(128, 72, fps(65)), Err(Error::Range));
+        assert_eq!(progressive_level(421, 2, fps(30)), Err(Error::Range));
+        assert_eq!(progressive_level(184, 120, fps(25)), Ok(50));
+        assert_eq!(progressive_level(184, 121, fps(25)), Err(Error::Range));
         let mut w = BitWriter::default();
+        for cabac in [false, true] {
+            for addr in [L42_FRAME_MBS, L5_FRAME_MBS - 1, L5_FRAME_MBS] {
+                let result = independent_header(&mut w, Slice::Predicted(1), 22, cabac, addr);
+                assert_eq!(result.is_ok(), addr < L5_FRAME_MBS);
+            }
+        }
         assert!(reordered_header(&mut w, Slice::Predicted(1), 22, 8800, true, 2).is_ok());
         assert!(reordered_header(&mut w, Slice::Predicted(1), 22, L5_FRAME_MBS, true, 2).is_err());
     }
@@ -564,6 +627,65 @@ mod reordered_tests {
         assert_eq!(r.ue(), Ok(0));
         assert_eq!(r.se(), Ok(3));
         assert_eq!(r.ue(), Ok(2));
+    }
+
+    #[test]
+    fn disposable_b_filter_stops_at_slice_boundaries() {
+        let mut w = BitWriter::default();
+        assert_eq!(
+            filtered_b_header(&mut w, 1, 26, 1, false, 2),
+            Err(Error::Range)
+        );
+        assert_eq!(
+            filtered_b_header(&mut w, 16, 26, 0, true, 2),
+            Err(Error::Range)
+        );
+        assert_eq!(w.bit_len(), 0);
+        for (first, split, idc) in [(0, false, 0), (7, true, 2)] {
+            let mut w = BitWriter::default();
+            filtered_b_header(&mut w, 1, 31, first, split, 254).unwrap();
+            let bytes = w.finish_rbsp();
+            let mut r = bits::BitReader::new(&bytes);
+            assert_eq!([r.ue(), r.ue(), r.ue()], [Ok(first), Ok(1), Ok(0)]);
+            assert_eq!([r.bits(4), r.bits(8), r.bits(4)], [Ok(1), Ok(254), Ok(8)]);
+            assert_eq!(r.ue(), Ok(0));
+            assert_eq!(r.se(), Ok(5));
+            assert_eq!(r.ue(), Ok(idc));
+            assert_eq!([r.se(), r.se()], [Ok(0), Ok(0)]);
+        }
+    }
+
+    #[test]
+    fn temporal_direct_changes_only_the_direct_prediction_flag() {
+        for (first, split, filter) in [
+            (0, false, false),
+            (0, false, true),
+            (9, true, true),
+            (9, true, false),
+        ] {
+            let mut spatial = BitWriter::default();
+            let mut temporal = BitWriter::default();
+            if filter {
+                filtered_b_header(&mut spatial, 2, 31, first, split, 254).unwrap();
+            } else {
+                reordered_header(&mut spatial, Slice::Bidirectional(2), 31, first, split, 254)
+                    .unwrap();
+            }
+            temporal_b_header(&mut temporal, 2, 31, first, split, 254, filter).unwrap();
+            let a = spatial.finish_rbsp();
+            let b = temporal.finish_rbsp();
+            let mut r = bits::BitReader::new(&b);
+            assert_eq!([r.ue(), r.ue(), r.ue()], [Ok(first), Ok(1), Ok(0)]);
+            assert_eq!([r.bits(4), r.bits(8), r.bits(1)], [Ok(2), Ok(254), Ok(0)]);
+            assert_eq!(a.len(), b.len());
+            assert_eq!(
+                a.iter()
+                    .zip(b)
+                    .map(|(x, y)| (x ^ y).count_ones())
+                    .sum::<u32>(),
+                1
+            );
+        }
     }
 
     #[test]

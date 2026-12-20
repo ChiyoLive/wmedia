@@ -1,0 +1,24 @@
+{
+  "recording": {
+    "tools": "aq-tree-b-rdo-angles",
+    "options": {
+      "B_DEBLOCK": "1",
+      "B_INTRA": "1",
+      "B_PAN": "6,24",
+      "B_PARTITION": "8",
+      "B_SPATIAL_PROBE": "90",
+      "B_TEMPORAL": "36",
+      "B_TEMPORAL_COVERAGE": "35",
+      "DISPOSABLE_REPEAT": "4,9",
+      "INTRA_SATD": "1",
+      "MOTION_FLOOR": "0",
+      "OLDER_SEARCH": "64,1",
+      "OVERLAP": "1",
+      "PAIRED_RMS": "1",
+      "SATD_REFINEMENT": "0",
+      "SKIP_RDO": "16,256,20",
+      "TEMPORAL_SEED": "1",
+      "ZERO_MVD_QP": "36"
+    }
+  }
+}

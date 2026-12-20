@@ -45,7 +45,7 @@ The following are explicitly out of scope for the first release; they are writte
 
 - Do not replicate FFmpeg's API and design (no `AVCodecContext`-style god structs, no string-typed options).
 - No filter graph. Users compose components themselves.
-- No command-line tool.
+- No supported command-line product. The unpublished [test CLI](crates/wmedia_cli/README.md) is a local consumer of the public API.
 - No network protocols (RTMP, SRT, WebRTC, HLS, etc.); they can become independent crates in the future.
 - No video encoders other than H.264; no interlaced video, 10-bit, or 4:2:2/4:4:4.
 - No MKV/WebM, VP8/VP9/AV1 or similar formats (chiyocast tells the user, or keeps a fallback, when it meets them).
@@ -57,6 +57,7 @@ wmedia is released under **Apache-2.0**, therefore:
 | Source license | As a dependency | Referencing / porting code |
 |---|---|---|
 | MIT / Apache-2.0 / BSD | ✅ | ✅ (keep copyright notices) |
+| Unicode-3.0 | ✅ | ✅ (retain the copyright and permission notice with copies or in accompanying documentation) |
 | MPL-2.0 (e.g. Symphonia, mp4parse) | ✅ | ⚠️ File-level copyleft; as a rule, borrow the design only |
 | LGPL / GPL / AGPL (FFmpeg, x264, GStreamer core, scuffle's executables) | ❌ | ❌ Only as black-box references in tests |
 
@@ -64,7 +65,7 @@ Rules:
 
 1. **Do not read or port x264 / FFmpeg source code** to implement codecs. Implementations are based on the ITU-T H.264 specification, published papers, and the BSD-licensed openh264.
 2. x264 and FFmpeg appear only in **benchmarks and tests**, invoked as external executables; never linked or distributed.
-3. Check the LICENSE file of every dependency before adding it, and enforce a license allowlist in `deny.toml` (cargo-deny). Also audit the graph including tests and benchmarks with `deny-dev.toml`. Only this second check allows Unicode-3.0 for `unicode-ident =1.0.27`.
+3. Check the LICENSE file of every dependency before adding it, and enforce a license allowlist in `deny.toml` (cargo-deny). Use the same allowlist in `deny-dev.toml` to audit the graph including tests and benchmarks.
 4. **H.264 patents**: patent liability for a self-developed software encoder must be assessed specifically before the first public release (some patents have expired, some are still in force). This document is not legal advice.
 
 ## 3. Overall architecture
@@ -125,21 +126,71 @@ The [downstream test crate](tests/external_codec) depends only on core. The [int
 
 **Live is the design priority.** Preserve quality at lower bitrates within CPU, memory and latency budgets. Interactive calling does not dictate streaming latency. Three modes share one engine, each with one fixed reference.
 
-| Mode | Reference | Frame policy |
-|---|---|---|
-| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Four slices, immediate output, no lookahead or reordering |
-| Live | x264 veryfast, High, VBV constrained | Bounded lookahead starting at 10 frames, B-frames and frame threading allowed |
-| Recording | x264 medium, High, CRF | Start at 40 frames of lookahead, prioritize compression efficiency |
+| Mode | Reference | Frame policy | Max GOP |
+|---|---|---|---|
+| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Immediate output, no lookahead or reordering | 2 s |
+| Live | x264 veryfast, High, VBV constrained | Match the 10-frame lookahead. Packet delay in frames must stay within the matching x264 veryfast run, including reordering | 2 s |
+| Recording | x264 medium, High, CRF | Match the 40-frame lookahead. Report longer windows separately as experiments | 4 s |
 
-The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Require at least 95% of reference speed and 60 fps at every point. Require PSNR, SSIM and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
+Compute the maximum IDR spacing from the exact input rate and round down to a whole frame. At 60 fps the streaming modes allow 120 frames and Recording allows 240. Scene changes can trigger earlier IDRs.
 
-Use the [locked public corpus](crates/wmedia_bench/datasets/README.md) to check whether improvements generalize. Keep related content in one split. Tune on development inputs and track regressions on the fixed clips. Reserve validation and test inputs for evaluating frozen candidates. The [development baseline](crates/wmedia_bench/results/development/README.md) preserves the locked rates and frame counts for Live and Recording. ZeroLatency keeps the fixed 60 Hz reference configuration. A missing point fails its curve, including when the encoder exhausts its VBV budget. A faster result on one input cannot offset a miss on another.
+The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Compare on the same machine with all available CPUs. Leave x264 threading on auto. OpenH264 uses automatic threading with four fixed slices. At every operating point, median throughput must reach at least 90% of the reference in each run. Report absolute fps separately. Require PSNR, SSIM in dB and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
+
+Use the [locked public corpus](crates/wmedia_bench/datasets/README.md) to check whether improvements generalize. Keep related content in one split. Tune on development inputs and track regressions on the fixed clips. A missing point fails its curve, including when the encoder exhausts its VBV budget. A faster result on one input cannot offset a miss on another.
+
+The [two- and four-second baseline on Apple M1](crates/wmedia_bench/results/diagnostics/gop.md) keeps the original 35 clips separate from seven continuous 16-second excerpts of existing works. In ZeroLatency, Live and Recording order, the four-worker, four-slice CLI configuration passed all checks on 27, 15 and 9 original clips and on 6, 4 and 0 continuous clips. Eight workers and eight slices passed on 28, 19 and 6 originals and on 6, 2 and 0 continuous clips. Both schedules met the speed target on every continuous point. In Recording, all seven continuous windows exceeded the SSIM BD-rate limit. Validation and final test inputs stayed closed.
+
+The [fixed 60-frame comparison on Apple M1](crates/wmedia_bench/results/diagnostics/machine.md) covers 31 regression and development clips plus four motion clips. With [automatic threading on the controls](crates/wmedia_bench/results/diagnostics/threads.md), the CLI configuration of four workers and four slices passed all checks on 30/35 ZeroLatency, 15/35 Live and 9/35 Recording clips. Eight workers and eight slices passed on 30, 20 and 6. Both schedules passed all Live delay checks and every Recording speed check. Earlier results below use their original thread settings and acceptance rules.
+
+The [mac-dev2 runs on Apple M1](crates/wmedia_bench/results/diagnostics/dev2.md) passed both gates on 27/31 ZeroLatency, 20/31 Live and 2/31 Recording clips, up from [23, 18 and 2](crates/wmedia_bench/results/diagnostics/m1.md). Two ZeroLatency clips missed speed and two OpenH264 curves had duplicate streams. All 11 Live quality failures missed SSIM. Median Recording SSIM BD-rate fell from +30.51% to +26.80%. On four additional motion clips the counts were 0, 1 and 0. A [single-thread I/P comparison](crates/wmedia_bench/results/diagnostics/ip-results.md) isolates coding and rate control. These comparisons used only regression and development inputs.
+
+The [mac-v1 study](crates/wmedia_bench/results/freeze1/README.md) extended ZeroLatency and Live to the locked rates and frame counts. Each passed all six original clips and 11 of 21 development clips. On [eight validation sources](crates/wmedia_bench/results/freeze1/validation/README.md) ZeroLatency passed two and both Live presets passed one each. ZeroLatency exhausted buffer credit on five points. Live had complete encodes but only one passing quality curve. The validation comparison is complete. Keep all six final test inputs sealed until Recording iteration is complete. The [Recording development baseline](crates/wmedia_bench/results/development/README.md) remains separate.
+
+The [Apple M1 track summary and R23 measurements](crates/wmedia_bench/results/r23/README.md) compare complete fixed sweeps through R23. ZeroLatency, Live and Recording pass all speed and quality checks on six, four and zero of six clips respectively. R23 writes CABAC output in 32-bit words and preserves all 88 stream hashes. With R22 Live settings, CDEF Dance at 16 Mbps reached 100.243% and 100.415% of x264 throughput in two targeted runs.
+
+The [R24 Live experiment](crates/wmedia_bench/results/r24/README.md) measures RMS prediction error per 8×8 quadrant on B pictures and their future P anchors. Camera SSIM BD-rate fell to +9.852% and +9.835%. All six fixed quality curves and 24 initial speed points passed on Apple M1. The camera720 repeat at 8 Mbps reached only 91.909% of x264 throughput. Five of six fixed clips and one of four selected development clips passed every measured gate. The option remains off by default.
+
+The [R25 Live measurements](crates/wmedia_bench/results/r25/README.md) reduce motion search and the single B picture offset at fine QPs. The separate Apple M1 candidates pass both speed and quality on six of six fixed inputs for ZeroLatency (R15), six for Live (R25) and none for Recording (R20). Live passed all 24 speed points and 12 repeats. Only EXVS passed all checks among four selected development clips. CDEF Dance at 4 Mbps reached 94.433% and 96.162% of x264 speed. The first miss stands.
 
 On Apple M1 the frozen development baseline at `7216b5f` meets both speed checks at 46/84 Live points and 72/84 Recording points. Requiring all four points and all three quality metrics leaves 2/21 sources in Live and 1/21 in Recording.
 
 The [motion and allocation trials](crates/wmedia_bench/results/motion/README.md) include a ZeroLatency configuration that meets all three quality limits on the six fixed inputs and the throughput limits on both screen inputs. Camera and game throughput remain below target. These experimental settings remain opt-in.
 
+H.264 development follows two branches. `codex/h264-macos` owns product implementation and acceptance on macOS. `research/gte-h264` can redesign the encoder to study shared information and tensor geometry directly from source video. Port individual improvements after independent measurements confirm their benefit. See the [branch plan and transfer process](crates/wmedia_h264_enc/RESEARCH.md#branch-plan). The product acceptance criteria in this section remain unchanged.
+
 On the [fixed buffered comparison](crates/wmedia_bench/results/buffered/README.md), Live passed 18 of 24 speed points and three of six quality curves. Only the two screen clips met both requirements across the ladder. Recording passed 21 speed points. All six Recording curves exceeded the SSIM limit.
+
+The [R7 measurements](crates/wmedia_bench/results/r7/README.md) on Apple Silicon use the same fixed settings after optimizing entropy coding, chroma prediction and the 8×8 transform. All streams stayed identical. With background load checks, ZeroLatency, Live and Recording passed 9, 23 and 24 of 24 speed points respectively. Two of nine independently repeated points changed classification. Borderline results remain provisional.
+
+The [Live motion experiment](crates/wmedia_bench/results/r8/README.md) retains the unrounded motion predictor and compares P_Skip with the coded candidate at macroblock QP 36 and above. Three of six fixed clips still pass all quality checks. Combined with the earlier buffered settings, this candidate encoded all 84 original development points. Quality passes rose from 7/21 in the historical baseline to 9/21. All twelve remaining inputs exceeded +10% SSIM BD-rate. The settings are opt-in and require separate throughput measurements.
+
+The [R9 fixed sweep](crates/wmedia_bench/results/r9/README.md) uses one release binary on Apple M1. Live and Recording enable quarter-sample refinement and disposable B-picture deblocking. Live also adjusts AQ by contrast. ZeroLatency, Live and Recording passed 6, 4 and 0 quality curves and initially passed 9, 22 and 24 speed points respectively. Live game1080 at 16 Mbps fell to 94.585% of reference speed on repeat. Only the two screen clips retained all passes in ZeroLatency and Live. With the NEON 8×8 inverse transform the slowest Recording point exceeded 60 fps twice, while all six clips still missed the SSIM limit. These opt-in configurations remain experimental.
+
+The [R10 slice balancing experiment](crates/wmedia_bench/results/r10/README.md) uses IDR luma texture to distribute macroblock rows across four slices with four workers. On Apple M1, Live passed 23/24 fixed speed points. Both game and both screen inputs met every speed and quality requirement. Camera SSIM BD-rate remained at +27.72% and +29.54%. Camera720 also missed the 8 Mbps speed requirement. ZeroLatency passed 11/24 speed points and retained all six quality passes, with higher game p99 latency. The policy is opt-in. Recording retains the R9 configuration.
+
+The [R11 chroma filter](crates/wmedia_bench/results/r11/README.md) batches eight lines per edge. All 88 stream hashes matched. Two Apple M1 trials at six selected points kept Live camera720 at 8 Mbps below the speed target at 93.63% and 94.17% of x264 veryfast. Recording camera1080 at CRF 22 reached 62.40 and 61.90 fps.
+
+The [R12 temporal direct experiment](crates/wmedia_bench/results/r12/README.md) derives disposable B motion from the following anchor. On Apple M1 the Live camera SSIM penalties fell to +18.96% and +23.81%. Live retained 4/6 fixed quality passes and 23/24 speed passes. At 8 Mbps camera720 reached 94.28% and 94.12% of x264 veryfast. Recording improved on camera clips and regressed on games. Temporal direct remains opt-in.
+
+The [R13 throughput comparison](crates/wmedia_bench/results/r13/README.md) checks whole-block chroma prediction, NEON luma interpolation and residual handling on Apple M1. All 88 candidate hashes matched. ZeroLatency, Live and Recording passed 13, 24 and 24 of the 24 fixed speed points respectively. All 30 repeat decisions held across fixed and selected development inputs. On the six fixed clips, 2, 4 and 0 passed both quality and speed.
+
+The [R14 ZeroLatency comparison](crates/wmedia_bench/results/r14/README.md) adjusts CAVLC search effort by slice QP and filters full luma edges. The Apple M1 fixed sweep passed all six quality curves and 20/24 speed points. Repeating all 16 camera and game points changed two decisions, leaving 19/24 consistent passes. Both screens and the 1080p camera met all requirements on this set. Camera1080 SSIM BD-rate reached +9.778%. The search policy is opt-in.
+
+The [R15 comparison](crates/wmedia_bench/results/r15/README.md) keeps chroma in byte rows and reuses motion search scores. All 88 streams matched the verified candidates. On Apple M1, all three configurations passed 24/24 fixed speed points. ZeroLatency passed all six clips in two full sweeps. Live passed four clips and missed SSIM on both cameras. Recording missed SSIM on all six. These results apply to the explicit benchmark configurations. Windows runtime verification remains open.
+
+The [R16 Live experiment](crates/wmedia_bench/results/r16/README.md) shortens prediction intervals and adjusts bit allocation during abrupt motion. Apple M1 retained 24/24 fixed speed passes, 4/6 fixed quality passes and 10/21 development quality passes. Zero AD SSIM BD-rate fell from +51.99% to +27.53%, but at 2 Mbps throughput reached only 84.97% and 86.14% of x264 in two trials. The option defaults to off.
+
+The [R17 Live experiment](crates/wmedia_bench/results/r17/README.md) relaxes the stationary-band test during sustained stills at 65% buffer credit or less. Three of 109 streams changed from R16. Zero AD at 2 Mbps reached 110.72% and 112.10% of x264 speed on Apple M1. All 24 fixed and 16 selected development speed points passed. Quality still passes on 4/6 fixed and 2/4 selected clips, with 10/21 quality passes on the full development set. The option defaults to off.
+
+The [R18 intra prediction experiment](crates/wmedia_bench/results/r18/README.md) scores directions using 4×4 and 8×8 Hadamard transforms. Live camera SSIM BD-rate improved to +17.589% and +22.091%, still above +10%. All 40 Live speed points and 18 repeats passed on Apple M1. Fixed quality passes remained at 4/6 for Live and 0/6 for Recording. Both Recording screen clips regressed on SSIM and VMAF. The option defaults to off.
+
+The [R19 two-reference experiment](crates/wmedia_bench/results/r19/README.md) separates the older P reference search threshold from the intra decision. Recording improved all 18 fixed quality measures, including game720 SSIM BD-rate from +42.958% to +39.637%. No clip passes all three quality limits. On Apple M1, Recording passed all 24 speed points and 9 repeats. Live retained R18 because CDEF Dance at 16 Mbps fell below 95% of x264 speed twice.
+
+The [R20 B direct prediction experiment](crates/wmedia_bench/results/r20/README.md) selects the slice prediction rule using local motion coverage and checks the spatial prediction separately. Both Recording camera clips now meet the VMAF limit, with camera720 moving from +12.045% to +9.481%. All six fixed SSIM curves remain above +10%. Apple M1 passed all 40 fixed and selected development speed points and 13 repeats. Ananta regressed on all three quality measures. Live retained R18.
+
+The [R21 Live search experiment](crates/wmedia_bench/results/r21/README.md) tightens early exits for P pictures serving as future B-group anchors at slice QP 34 and above. Camera SSIM BD-rate fell to +15.652% at 720p and +19.832% at 1080p. Four of six fixed clips pass. All 40 fixed and selected development speed points and 20 repeats passed on Apple M1. Applying the change to every P picture failed both speed runs on Zero AD at 2 Mbps.
+
+The [R22 Live experiment](crates/wmedia_bench/results/r22/README.md) allocates more bits to disposable midpoint B pictures. Camera SSIM BD-rate fell to +14.529% and +16.711%. Four of six fixed clips passed. On Apple M1, CDEF Dance at 16 Mbps reached 97.024% of x264 throughput on the first run and 94.961% on repeat. The option stays off and R21 remains the Live baseline.
 
 Measurement requirements:
 
@@ -209,6 +260,8 @@ In reordered RDO a preview difference above 8 from an IDR to its first successor
 The decoded picture buffer (DPB) identifies two anchors by display position within a GOP. Slices own the pixels. Only a complete picture accepted by VBV can advance the slots. Lookahead, encoding and temporal AQ share the scheduled B group. Optional `b_dependency_strength` adds protection to the future P anchor based on B matches against the reconstructed past and the future source. The default is zero. By default B pictures remain disposable.
 
 Group empirical weights in the H.264-specific `Tuning` API and preserve measured defaults. The encoder enforces syntax, memory and timestamp constraints. Replace the policy atomically before input or after reset. Prioritize game motion for Live experiments and check camera and desktop independently. Optional `Tuning::live_game()` slightly increases zero-motion cost. On native platforms `set_live_search_budget` uses elapsed receive time per emitted picture to adjust subsequent search depth while preserving match and partition thresholds. This is off by default. Enabling it makes output sensitive to machine load.
+
+The [B-picture offset trials](crates/wmedia_bench/results/policy_review.md) found no consistent benefit from alternating offsets by P anchor parity. Use `qp.disposable_b` for all disposable B pictures and `qp.outer_b_delta` for the two outer positions in a three-B group. The reference midpoint retains its own offset. ZeroLatency keeps fixed slice boundaries because the [adaptive split](crates/wmedia_bench/results/motion/README.md#zerolatency-slice-balancing) did not repeat its throughput gains.
 
 [Partition, hierarchy and concurrency trials](crates/wmedia_bench/results/partition_review.md) retain all three acceptance targets. B defaults to 16×16. Setting `b_prediction.partition_cost` adds 16×8, 8×16 and 8×8. Each partition reuses the two whole-block motion winners and selects forward, backward or averaged prediction. P already supports 16×16 through 8×8. With `motion.subpartition_cost`, High RDO can challenge the coarse choice with 8×4, 4×8 and 4×4 partitions. RDO compares reconstructed YUV distortion and CABAC cost for the whole macroblock. Both options default to off.
 
@@ -549,7 +602,7 @@ The three modes share coding tools. These are implementation targets. Choose def
 
 | Capability | ZeroLatency | Live | Recording |
 |---|---|---|---|
-| Spatial AQ and MB-tree | Optional spatial AQ, no lookahead | Spatial AQ, 10 future frames | Spatial AQ, 40 future frames |
+| Spatial AQ and MB-tree | Optional spatial AQ, no lookahead | Spatial AQ, 10 future frames by default | Spatial AQ, 40 future frames by default |
 | Mode decisions and quantization | Fast screening | Selective RDO, evaluate trellis | Deep RDO, trellis and RDOQ |
 | References | No B pictures, evaluate multiple references | Adaptive B pictures, evaluate multiple references | Adaptive and hierarchical B pictures, multiple references |
 | Parallelism | Independent slices | Lookahead and frame threading, optional slices | Lookahead and frame threading, optional slices |

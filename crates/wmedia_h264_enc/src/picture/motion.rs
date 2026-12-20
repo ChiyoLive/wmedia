@@ -379,30 +379,48 @@ impl Component {
             return Mv::default();
         }
         // Stagger points to avoid sampling the same part of each glyph or row.
+        const QUIET: u8 = 6;
         let mut samples = [(0usize, 0u8); 256];
-        for (i, slot) in samples.iter_mut().enumerate() {
+        let (mut front, mut back) = (0, samples.len());
+        let mut zero = 0;
+        for i in 0..samples.len() {
             let x =
                 left + margin + ((i % 16) * 16 + (i / 16 * 7) % 16) * (width - 2 * margin) / 256;
             let y = margin + ((i / 16) * 16 + (i * 11) % 16) * (self.height - 2 * margin) / 256;
-            *slot = (y * self.stride + x, plane.data[y * plane.stride + x]);
+            let pos = y * self.stride + x;
+            let sample = plane.data[y * plane.stride + x];
+            let error = sample.abs_diff(self.pixels[pos]);
+            zero += u32::from(error);
+            // Put changed points first so a poor shift can be rejected
+            // early even when most of the strip is stationary.
+            if error >= QUIET {
+                samples[front] = (pos, sample);
+                front += 1;
+            } else {
+                back -= 1;
+                samples[back] = (pos, sample);
+            }
+        }
+        // Quiet strips need no search. Require a substantial improvement over
+        // zero motion before spending another full SAD per macroblock.
+        if zero < u32::from(QUIET) * samples.len() as u32 {
+            return Mv::default();
         }
         let cost = |mv: Mv, limit: u32| {
             let delta = mv.1 as isize * self.stride as isize + mv.0 as isize;
             let mut sad = 0;
-            for &(pos, value) in &samples {
-                sad += u32::from(value.abs_diff(self.pixels[(pos as isize + delta) as usize]));
+            // Each partial SAD is a lower bound. Complete all 256 samples
+            // for a new winner and keep the original candidate tie order.
+            for group in samples.as_chunks::<4>().0 {
+                for &(pos, value) in group {
+                    sad += u32::from(value.abs_diff(self.pixels[(pos as isize + delta) as usize]));
+                }
                 if sad >= limit {
                     break;
                 }
             }
             sad
         };
-        let zero = cost(Mv::default(), u32::MAX);
-        // Quiet strips need no search. Require a substantial improvement over
-        // zero motion before spending another full SAD per macroblock.
-        if zero < 6 * samples.len() as u32 {
-            return Mv::default();
-        }
         let mut best = Mv::default();
         let mut limit = zero / 2;
         for step in 1..=margin as i32 {
@@ -661,6 +679,21 @@ impl Picture {
             {
                 evaluate(Mv(dx, dy), &mut best, &mut lowest);
             }
+            // These neighbours have not been encoded yet. Their source
+            // trajectories can reveal motion absent from the last anchor.
+            if self.search_policy.temporal_neighbors
+                && lowest > price * 64
+                && let Some((path, global)) = path
+            {
+                let mut last = Mv::default();
+                for [dx, dy] in path.neighbors(global, cols) {
+                    let mv = Mv(dx, dy);
+                    if mv != Mv::default() && mv != last && mv != best && mv != hint && mv != seed {
+                        evaluate(mv, &mut best, &mut lowest);
+                        last = mv;
+                    }
+                }
+            }
             let right = index % cols + 1 < cols;
             let at = |field: &[Option<[Mv; 4]>], i: usize, part: usize| {
                 field.get(i).copied().flatten().map(|m| m[part])
@@ -693,11 +726,17 @@ impl Picture {
         // to recover. Use the same QP scale as the partition decisions.
         let simple_limit =
             price * (width * height) as u32 / u32::from(self.search_policy.early_exit_divisor);
+        #[cfg(feature = "residual-stats")]
+        let seed_cost = lowest;
         for step in [16, 8, 4] {
             let mut prior = best;
             for _ in 0..self.search_policy.diamond_iterations {
                 if lowest <= simple_limit {
                     break;
+                }
+                #[cfg(feature = "residual-stats")]
+                {
+                    self.search_stats.rounds += 1;
                 }
                 let Mv(a, b) = best;
                 let neighbours = [
@@ -747,6 +786,11 @@ impl Picture {
                     break;
                 }
             }
+        }
+        #[cfg(feature = "residual-stats")]
+        {
+            self.search_stats.searches += 1;
+            self.search_stats.improvements += u32::from(lowest < seed_cost);
         }
         if !self.priced_search()
             && lowest != 0
@@ -811,6 +855,10 @@ impl Picture {
                 Subpixel::Cache(t) if width == 16 && height == 16 => Some(t),
                 _ => None,
             };
+            #[cfg(feature = "residual-stats")]
+            {
+                self.search_stats.refinements += 1;
+            }
             best = reference.refine(
                 source,
                 [x, y],
@@ -1120,6 +1168,28 @@ fn verify_axes(
 }
 
 #[test]
+fn axial_batch_indices_preserve_position_and_tie_order() {
+    let origin = Mv(-8, 12);
+    let mut seen = Vec::new();
+    let [best, projection] = projected_axes(origin, |mv, _, index| {
+        seen.push(index);
+        let expected = match index {
+            0 => Mv(0, 0),
+            1..=3 => Mv(-(index as i32), 0),
+            4..=6 => Mv(index as i32 - 3, 0),
+            7..=9 => Mv(0, 6 - index as i32),
+            10..=12 => Mv(0, index as i32 - 9),
+            _ => unreachable!(),
+        };
+        assert_eq!(mv.minus(origin), expected);
+        if index == 0 { 100 } else { 10 }
+    });
+    assert_eq!(seen, [0, 2, 5, 1, 4, 3, 6, 8, 11, 7, 10, 9, 12]);
+    assert_eq!(best, Mv(-10, 12));
+    assert_eq!(projection, Mv(-10, 10));
+}
+
+#[test]
 fn projected_motion_checks_diagonal_and_predictor_once_and_keeps_ties() {
     let origin = Mv(4, 8);
     let diagonal = Mv(5, 6);
@@ -1210,6 +1280,17 @@ impl Component {
     }
 
     #[inline]
+    pub(super) fn predict_chroma_mb(&self, x: usize, y: usize, mv: Mv) -> super::Chroma8 {
+        let position = [
+            (x as i32 * 8 + mv.0) as usize,
+            ((y + self.origin) as i32 * 8 + mv.1) as usize,
+        ];
+        self.dsp
+            .chroma_pixels(self.coded(), position)
+            .expect("validated chroma motion")
+    }
+
+    #[inline]
     pub(super) fn predict(&self, x: usize, y: usize, mv: Mv, chroma: bool) -> Block {
         let scale = if chroma { 8 } else { 4 };
         let position = [
@@ -1259,7 +1340,9 @@ fn coherent_motion_requires_neighbours_and_a_full_match_within_budget() {
             };
             let mut trial = LumaTrial::default();
             assert_eq!(
-                current.probe_skip(&reference, [plane, uv, uv], 5, 24, 0, &mut trial),
+                current
+                    .probe_skip_cached(&reference, [plane, uv, uv], 5, 24, 0, Some(&mut trial))
+                    .map(|(v, _)| v),
                 None
             );
             assert_eq!(trial.skip_mv, ((mv.0 | mv.1) & 3 != 0).then_some(mv));
@@ -1387,6 +1470,34 @@ fn shared_hint_recovers_long_pan_without_widening_local_probes() {
     assert_eq!(current.hints[0], Mv(-100, 0));
     let candidate = current.search(&reference, plane, [64, 48], Subpixel::Search, 30, None);
     assert_eq!(candidate.mv, [Mv(-100, 0); 4]);
+}
+
+#[test]
+fn axis_search_keeps_quiet_cutoff_and_first_exact_tie() {
+    let size = wmedia_core::Video {
+        width: 96.try_into().unwrap(),
+        height: 96.try_into().unwrap(),
+    };
+    let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+    let mut pixels = [0; 100 * 96];
+    // Every axial neighbour is an exact match. Also cover a stationary
+    // left half where moving the samples ahead changes the scan order.
+    for (start, contrast, expected) in [(0, 5, Mv::default()), (0, 6, Mv(0, 4)), (48, 32, Mv(0, 4))]
+    {
+        for y in 0..96 {
+            for x in 0..96 {
+                let d = if x >= start { contrast } else { 0 };
+                let a = if (x + y) % 2 == 0 { d } else { 0 };
+                reference.y.pixels[y * 96 + x] = a;
+                pixels[y * 100 + x] = d - a;
+            }
+        }
+        let plane = Plane {
+            data: &pixels,
+            stride: 100,
+        };
+        assert_eq!(reference.y.axis_shift(plane, 0, 96, 48), expected);
+    }
 }
 
 #[test]

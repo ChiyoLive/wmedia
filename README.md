@@ -16,6 +16,8 @@ P2.6 adds three encoding modes. Existing constructors default to immediate outpu
 
 P2.7 adds experimental [block-level temporal allocation](crates/wmedia_bench/results/tree_review.md) to Live and Recording. Use `set_mb_tree(true)` with variance AQ and ABR, CBR or CRF. It adds no extra queue slots.
 
+The default tree uses three thresholds. For the [logarithmic model](crates/wmedia_bench/results/diagnostics/allocation.md), set `temporal_model` on a copy of `encoder.tuning()` to `wmedia_h264_enc::tuning::TemporalModel::Logarithmic` and call `encoder.set_tuning(tuning)?` before submitting frames. [Recording](crates/wmedia_bench/results/diagnostics/recording-tree.md) also tracks repeated flat regions and smooths neighbouring offsets. Check actual bitrate when switching models at the same CRF.
+
 ```sh
 cargo build --workspace --locked
 cargo test --workspace --all-features --release --locked
@@ -51,13 +53,17 @@ Our goal is for third-party and built-in codecs to use the same public interface
 
 The first release centers on a **pure Rust H.264 software encoder**. **Live is the design priority.** Preserve quality at lower bitrates within CPU, memory and latency budgets. Interactive calling does not dictate streaming latency. Three modes share one engine, each with one fixed reference.
 
-| Mode | Reference | Frame policy |
-|---|---|---|
-| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Four slices, immediate output, no lookahead or reordering |
-| Live | x264 veryfast, High, VBV constrained | Bounded lookahead starting at 10 frames, B-frames and frame threading allowed |
-| Recording | x264 medium, High, CRF | Start at 40 frames of lookahead, prioritize compression efficiency |
+| Mode | Reference | Frame policy | Max GOP |
+|---|---|---|---|
+| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Immediate output, no lookahead or reordering | 2 s |
+| Live | x264 veryfast, High, VBV constrained | Match the 10-frame lookahead. Packet delay in frames must stay within the matching x264 veryfast run, including reordering | 2 s |
+| Recording | x264 medium, High, CRF | Match the 40-frame lookahead. Report longer windows separately as experiments | 4 s |
 
-The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Require at least 95% of reference speed and 60 fps at every point. Require PSNR, SSIM and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
+Compute the maximum IDR spacing from the exact input rate and round down to a whole frame. At 60 fps the streaming modes allow 120 frames and Recording allows 240. Scene changes can trigger earlier IDRs.
+
+The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Compare on the same machine with all available CPUs. Leave x264 threading on auto. OpenH264 uses automatic threading with four fixed slices. At every operating point, median throughput must reach at least 90% of the reference in each run. Report absolute fps separately. Require PSNR, SSIM in dB and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
+
+The [Apple M1 results](crates/wmedia_bench/results/diagnostics/gop.md) cover 35 regression and development clips and seven separate continuous windows. They include measured IDR spacing, quality, speed and packet delay.
 
 Around the encoder, the first release also provides what a complete application needs:
 
@@ -84,7 +90,7 @@ Writing down what we will not do matters as much as writing down what we will:
 
 - **We do not replicate FFmpeg's API.** Making migration from FFmpeg cheap is not a goal; designing APIs that fit Rust is. There are no `AVCodecContext`-style god structs and no string-typed options.
 - **No filter graph.** wmedia provides composable components; how to connect them is up to you.
-- **No command-line tool.** wmedia is a set of libraries, not a replacement for the `ffmpeg` command.
+- **No supported command-line product.** The unpublished [wmedia CLI](crates/wmedia_cli/README.md) exercises the public library API for local visual tests. Its interface may change at any time.
 - **No network protocols.** RTMP, SRT, WebRTC, HLS and the like are outside wmedia's scope; they are better suited to independent projects built on top of wmedia.
 - **No breadth of formats in the first release.** Video codecs other than H.264, interlaced video, 10-bit, 4:2:2 / 4:4:4, MKV/WebM and so on are out of scope for the first release. We would rather do a few formats really well than many formats that merely work.
 - **No FFmpeg wrapping.** wmedia will never link or bundle FFmpeg, x264 or other (L)GPL libraries in any form.

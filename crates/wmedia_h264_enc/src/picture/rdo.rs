@@ -1,4 +1,4 @@
-//! A two-entry shortlist for High-profile anchor macroblocks.
+//! Initial shortlist and rate-distortion costs for High-profile anchor macroblocks.
 use super::{Component, Picture, Prediction, decision::Decision, motion::Shape};
 use crate::EncodingMode;
 use wmedia_core::Plane;
@@ -115,6 +115,20 @@ impl Component {
     }
 
     fn distortion<const SIDE: usize>(&self, src: Plane<'_>, x: usize, y: usize) -> u32 {
+        if x + SIDE <= self.width && y + SIDE <= self.height {
+            let origin = Plane {
+                data: &src.data[y * src.stride + x..],
+                stride: src.stride,
+            };
+            let pred = Plane {
+                data: &self.pixels[y * self.stride + x..],
+                stride: self.stride,
+            };
+            return self
+                .dsp
+                .block_error::<SIDE>(origin, pred, None, u32::MAX)
+                .expect("valid RDO square");
+        }
         let width = SIDE.min(self.width - x);
         let mut sum = 0;
         for j in y..(y + SIDE).min(self.height) {
@@ -134,7 +148,50 @@ pub(super) fn price_q8(qp: u8) -> u64 {
     [14u64, 17, 22][usize::from(qp % 3)] << (qp / 3)
 }
 
+pub(super) struct SkipTrial {
+    distortion: u64,
+    bits: u64,
+    rate: u64,
+}
+
+impl SkipTrial {
+    // Keep the standard price for ranking coded modes. Only the final
+    // comparison with an uncoded prediction uses the skip rate scale.
+    pub fn wins(&self, qp: u8, coded_cost: u64, coded_bits: u64) -> bool {
+        let price = price_q8(qp);
+        let distortion = coded_cost - price * coded_bits;
+        16 * self.distortion + price * self.rate * self.bits
+            <= 16 * distortion + price * self.rate * coded_bits
+    }
+}
+
 impl Picture {
+    pub(super) fn skip_trial(
+        &mut self,
+        reference: &Picture,
+        planes: [Plane<'_>; 3],
+        idx: usize,
+        qp: u8,
+        bits: u64,
+        policy: crate::tuning::SkipRdo,
+    ) -> Option<SkipTrial> {
+        let price = super::decision::lambda(qp);
+        let mse = (price * price * u32::from(policy.mse) / 256).min(255 * 255);
+        let (_, sse) = self.probe_skip(reference, planes, idx, qp, mse)?;
+        let distortion = if self.structural_rdo == 0 {
+            // The skip probe already measured all three planes.
+            u64::from(sse) << 16
+        } else {
+            let cols = self.y.stride / 16;
+            self.rd_cost(planes, [idx % cols * 16, idx / cols * 16], qp, 0)
+        };
+        Some(SkipTrial {
+            distortion,
+            bits,
+            rate: u64::from(policy.rate),
+        })
+    }
+
     pub(super) fn rd_cost(
         &self,
         [y, u, v]: [Plane<'_>; 3],
@@ -154,6 +211,53 @@ impl Picture {
         // precision at low QP and enough headroom for PCM-sized trials at 51.
         let lambda_q8 = price_q8(qp);
         (u64::from(sse) << 16) + lambda_q8 * bits_q8
+    }
+}
+
+#[test]
+fn skip_probe_matches_reconstructed_distortion_for_all_pixel_phases_and_crops() {
+    use super::motion::Mv;
+    let size = wmedia_core::Video {
+        width: 50.try_into().unwrap(),
+        height: 50.try_into().unwrap(),
+    };
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let mut picture = Picture::new(size, dsp);
+    let mut reference = Picture::new(size, dsp);
+    for component in std::iter::once(&mut reference.y).chain(&mut reference.uv) {
+        for (i, value) in component.pixels.iter_mut().enumerate() {
+            *value = (i * 71 + i / 11) as u8;
+        }
+    }
+    let planes = [
+        Plane {
+            data: &[120; 52 * 50],
+            stride: 52,
+        },
+        Plane {
+            data: &[100; 26 * 25],
+            stride: 26,
+        },
+        Plane {
+            data: &[140; 26 * 25],
+            stride: 26,
+        },
+    ];
+    let policy = crate::tuning::SkipRdo { rate: 8, mse: 4096 };
+    for idx in [5, 7, 13, 15] {
+        let origin = [idx % 4 * 16, idx / 4 * 16];
+        // Only zero motion can skip on the cropped right and bottom.
+        for phase in 0..if idx == 5 { 64 } else { 1 } {
+            let mv = Mv(phase % 8, phase / 8);
+            picture.motion.fill(Some([mv; 4]));
+            for strength in [0, 8] {
+                picture.structural_rdo = strength;
+                let trial = picture
+                    .skip_trial(&reference, planes, idx, 51, 128, policy)
+                    .unwrap();
+                assert_eq!(trial.distortion, picture.rd_cost(planes, origin, 51, 0));
+            }
+        }
     }
 }
 

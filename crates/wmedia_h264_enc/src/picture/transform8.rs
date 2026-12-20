@@ -1,5 +1,5 @@
 //! Luma 8×8 transform with flat scaling, H.264 §8.5.
-use super::LumaTrial;
+use super::{LumaTrial, trellis::Price};
 use wmedia_dsp::h264::DspFns;
 
 const SCAN: [usize; 64] = [
@@ -75,7 +75,7 @@ pub(super) fn encode(
     qp: u8,
     levels: &mut [[i32; 64]; 4],
     reduce_bias: bool,
-    pricing: Option<(&super::cabac::State, u8)>,
+    pricing: Option<(Price<'_>, bool)>,
 ) -> u8 {
     let mut pattern = 0;
     for (q, scanned) in levels.iter_mut().enumerate() {
@@ -90,67 +90,15 @@ pub(super) fn encode(
 // Distortion is relative to all-zero, in Q8. The inverse basis norms
 // include both transform shifts. The full mode trial still encodes CABAC
 // and scores the clipped reconstruction after this shortlist.
-fn trellis(coeff: &[i32; 64], qp: u8, state: &super::cabac::State, weight: u8) -> [i32; 64] {
+fn trellis(coeff: &[i32; 64], qp: u8, price: Price<'_>) -> [i32; 64] {
     let f = &FACTORS[usize::from(qp % 6)];
     let exp = qp / 6;
-    let lambda = super::rdo::price_q8(qp) as i64 * i64::from(weight);
-    let rate = |bits: i64| (lambda * bits + 2048) >> 12;
-    let mut raster = [0; 64];
-    // Quantize in raster order first. The inexpensive all-zero check
-    // avoids scanning smooth predictions, and sparse tails cost no bins.
-    let levels: [i32; 64] =
+    let levels =
         std::array::from_fn(|i| (coeff[i].abs() * f.mul[i] + (1 << (15 + exp))) >> (16 + exp));
-    if levels == [0; 64] {
-        return raster;
-    }
-    let tail = SCAN.iter().rposition(|&i| levels[i] != 0).unwrap();
-    let mut prefix = 0;
-    let mut best = 0;
-    let mut end = None;
-    for (pos, &i) in SCAN[..=tail].iter().enumerate() {
-        let v = coeff[i].abs();
-        let nearest = levels[i];
-        let [zero, more, last] = state.flags8(pos);
-        if nearest == 0 {
-            prefix += rate(zero);
-            continue;
-        }
+    price.search(coeff, levels, &SCAN, |i, v| {
         let step = i64::from(f.scale[i]) << exp;
-        let square = NORM[i % 4] * NORM[(i / 8) % 4] * step * step;
-        let score = |n: i32| {
-            let x = i64::from(n);
-            ((x * x * square + (1 << 17)) >> 18) - 2 * x * i64::from(v) * step
-                + rate(state.magnitude8(n as u32))
-        };
-        let mut level = nearest;
-        let mut value = score(level);
-        if level > 1 {
-            let lower = score(level - 1);
-            if lower < value {
-                level -= 1;
-                value = lower;
-            }
-        }
-        let signed = level * coeff[i].signum();
-        if prefix + value + rate(last) < best {
-            best = prefix + value + rate(last);
-            end = Some((pos, signed));
-        }
-        if value + rate(more) < rate(zero) {
-            raster[i] = signed;
-            prefix += value + rate(more);
-        } else {
-            prefix += rate(zero);
-        }
-    }
-    let Some((pos, level)) = end else {
-        return [0; 64];
-    };
-    raster[SCAN[pos]] = level;
-    for &i in &SCAN[pos + 1..tail + 1] {
-        raster[i] = 0;
-    }
-    raster
+        (NORM[i % 4] * NORM[i / 8 % 4] * step * step, v * step)
+    })
 }
 
 fn encode_block(
@@ -160,22 +108,24 @@ fn encode_block(
     scanned: &mut [i32; 64],
     q: usize,
     reduce_bias: bool,
-    pricing: Option<(&super::cabac::State, u8)>,
+    pricing: Option<(Price<'_>, bool)>,
 ) -> bool {
     let f = &FACTORS[usize::from(qp % 6)];
     let exp = qp / 6;
     let shift = 16 + exp;
     let bias = (1 << shift) / if reduce_bias { 4 } else { 3 };
-    let (x, y) = (q % 2 * 8, q / 2 * 8);
-    let src = std::array::from_fn(|i| {
-        let (x, y) = (x + i % 8, y + i / 8);
-        i32::from(trial.src[y][x]) - i32::from(trial.pred[y][x])
-    });
-    let coeff = dsp.forward_8x8(src);
+    let coeff = dsp
+        .forward_quadrant_8x8(&trial.src, &trial.pred, q)
+        .expect("luma quadrant");
     // Keep frequency scaling contiguous. Only gather scan-order
     // levels and run the inverse pass for nonempty quadrants.
-    let mut raster: [i32; 64] = if let Some((state, weight)) = pricing {
-        trellis(&coeff, qp, state, weight)
+    let mut raster: [i32; 64] = if let Some((price, local)) = pricing {
+        let price = if local {
+            price.quadrant(&trial.src, q)
+        } else {
+            price
+        };
+        trellis(&coeff, qp, price)
     } else {
         std::array::from_fn(|i| {
             let v = coeff[i];
@@ -192,6 +142,7 @@ fn encode_block(
         *scanned = [0; 64];
         scanned[0] = dc;
         let scaled = (((dc * f.scale[0]) << exp) + 2) >> 2;
+        let (x, y) = (q % 2 * 8, q / 2 * 8);
         let delta = (scaled + 32) >> 6;
         for row in &mut trial.pred[y..y + 8] {
             for pixel in &mut row[x..x + 8] {
@@ -204,11 +155,8 @@ fn encode_block(
     *scanned = SCAN.map(|i| raster[i]);
     let scaled = std::array::from_fn(|i| (((raster[i] * f.scale[i]) << exp) + 2) >> 2);
 
-    let recon = dsp.inverse_8x8(scaled);
-    for (i, v) in recon.into_iter().enumerate() {
-        let pixel = &mut trial.pred[y + i / 8][x + i % 8];
-        *pixel = (i32::from(*pixel) + ((v + 32) >> 6)).clamp(0, 255) as u8;
-    }
+    dsp.add_inverse_8x8(&mut trial.pred, q, &scaled)
+        .expect("luma quadrant");
     true
 }
 
@@ -257,33 +205,9 @@ impl super::Component {
             } else {
                 self.modes[idx - 1].min(self.modes[idx - pitch])
             };
-            let filtered = |top: bool| -> [u8; 8] {
-                if (top && y == 0) || (!top && x == 0) {
-                    return [128; 8];
-                }
-                let (base, step) = if top {
-                    ((y - 1) * self.stride + x, 1)
-                } else {
-                    (y * self.stride + x - 1, self.stride)
-                };
-                let sample = |i| u16::from(self.pixels[base + i * step]);
-                let corner = if x != 0 && y != 0 {
-                    u16::from(self.pixels[(y - 1) * self.stride + x - 1])
-                } else {
-                    sample(0)
-                };
-                let end = if top && q != 3 && x + 8 < self.stride {
-                    8
-                } else {
-                    7
-                };
-                std::array::from_fn(|i| {
-                    let prev = if i == 0 { corner } else { sample(i - 1) };
-                    ((prev + 2 * sample(i) + sample((i + 1).min(end)) + 2) >> 2) as u8
-                })
-            };
-            let top = filtered(true);
-            let left = filtered(false);
+            let edges = self.edges::<8>(x, y);
+            let top: [u8; 8] = edges.top[..8].try_into().unwrap();
+            let left: [u8; 8] = edges.left[..8].try_into().unwrap();
             let dc = match (x > 0, y > 0) {
                 (false, false) => 128,
                 (true, true) => {
@@ -294,15 +218,22 @@ impl super::Component {
                     ((edge.map(u16::from).iter().sum::<u16>() + 4) >> 3) as u8
                 }
             };
-            let mut costs = [0u32; 3];
-            for (j, &l) in left.iter().enumerate() {
-                for (k, &t) in top.iter().enumerate() {
-                    let v = trial.src[dy + j][dx + k];
-                    costs[0] += u32::from(v.abs_diff(t));
-                    costs[1] += u32::from(v.abs_diff(l));
-                    costs[2] += u32::from(v.abs_diff(dc));
+            let source =
+                || std::array::from_fn(|j| trial.src[dy + j][dx..dx + 8].try_into().unwrap());
+            let mut costs = if self.intra_satd {
+                self.dsp.intra8_satd(&source(), top, left, dc)
+            } else {
+                let mut costs = [0u32; 3];
+                for (j, &l) in left.iter().enumerate() {
+                    for (k, &t) in top.iter().enumerate() {
+                        let v = trial.src[dy + j][dx + k];
+                        costs[0] += u32::from(v.abs_diff(t));
+                        costs[1] += u32::from(v.abs_diff(l));
+                        costs[2] += u32::from(v.abs_diff(dc));
+                    }
                 }
-            }
+                costs
+            };
             for (m, cost) in costs.iter_mut().enumerate() {
                 if m != usize::from(predicted) {
                     *cost += price * 3;
@@ -317,13 +248,8 @@ impl super::Component {
             }
             if self.angular
                 && costs[mode] > price * 12
-                && let Some((m, block)) = self.angular::<8>(
-                    [x, y],
-                    std::array::from_fn(|j| trial.src[dy + j][dx..dx + 8].try_into().unwrap()),
-                    predicted,
-                    price * 3,
-                    costs[mode],
-                )
+                && let Some((m, block)) =
+                    self.angular8([x, y], source(), &edges, predicted, price * 3, costs[mode])
             {
                 mode = usize::from(m);
                 for (j, row) in block.iter().enumerate() {
@@ -471,7 +397,7 @@ fn priced_scan_matches_exhaustive_short_prefixes() {
                 };
                 let mut total = 0;
                 for (pos, &i) in SCAN[..=end].iter().enumerate() {
-                    let [zero, more, last] = state.flags8(pos);
+                    let [zero, more, last] = state.flags::<64>(pos);
                     if levels[i] == 0 {
                         total += price(zero);
                     } else {
@@ -480,7 +406,11 @@ fn priced_scan_matches_exhaustive_short_prefixes() {
                             >> 18)
                             - 2 * i64::from(coeff[i]) * scale;
                         total += price(if pos == end { last } else { more })
-                            + price(state.magnitude8(levels[i].unsigned_abs()));
+                            + price(
+                                state
+                                    .magnitude_prices::<64>()
+                                    .cost(levels[i].unsigned_abs()),
+                            );
                     }
                 }
                 total
@@ -497,7 +427,10 @@ fn priced_scan_matches_exhaustive_short_prefixes() {
                 })
                 .min()
                 .unwrap();
-            assert_eq!(score(trellis(&coeff, qp, &state, weight)), best);
+            assert_eq!(
+                score(trellis(&coeff, qp, Price::new(&state, qp, weight))),
+                best
+            );
         }
     }
 }
@@ -506,18 +439,20 @@ fn priced_scan_matches_exhaustive_short_prefixes() {
 fn priced_scan_handles_implicit_final_flag_and_full_range() {
     for qp in 0..=51 {
         let state = super::cabac::State::new(qp, true);
-        assert_eq!(trellis(&[0; 64], qp, &state, 255), [0; 64]);
+        let price = |weight| Price::new(&state, qp, weight);
+        assert_eq!(trellis(&[0; 64], qp, price(255)), [0; 64]);
         let mut tail = [0; 64];
         tail[63] = -16320;
-        let levels = trellis(&tail, qp, &state, 1);
+        let levels = trellis(&tail, qp, price(1));
         assert!(levels[63] < 0);
         assert_eq!(levels[..63], [0; 63]);
         for value in [255, -255] {
-            let coeff = DspFns::scalar().forward_8x8([value; 64]);
-            let levels = trellis(&coeff, qp, &state, 16);
+            let mut coeff = [0; 64];
+            coeff[0] = value * 64;
+            let levels = trellis(&coeff, qp, price(16));
             assert_eq!(levels[0].signum(), value.signum());
             // An extreme price may discard even a full-scale DC term.
-            let costly = trellis(&coeff, qp, &state, 255);
+            let costly = trellis(&coeff, qp, price(255));
             assert!(costly[0].abs() <= levels[0].abs());
             assert_eq!(costly[1..], [0; 63]);
             assert_eq!(levels[1..], [0; 63]);

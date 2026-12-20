@@ -19,6 +19,91 @@ fn drain(enc: &mut H264Encoder) -> (bool, usize) {
     (p.flags.random_access, p.data.len())
 }
 
+#[cfg(feature = "residual-stats")]
+#[test]
+fn single_slice_mode_decision_skips_before_full_motion_search() {
+    let time = TimeBase::new(1, 30).unwrap();
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let mut frame = pool.try_acquire().unwrap();
+    for plane in 0..3 {
+        frame.plane_mut(plane).unwrap().0.fill(128);
+    }
+    let frame = frame.freeze();
+    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+        for mode_decision in [false, true] {
+            let mut enc = H264Encoder::with_tools(
+                size(),
+                time,
+                time,
+                60,
+                RateControl::Cqp(26),
+                CodingTools {
+                    entropy,
+                    mode_decision,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for _ in 0..2 {
+                enc.send(frame.clone()).unwrap();
+                drain(&mut enc);
+            }
+            let p = enc.picture_stats().unwrap();
+            assert_eq!(p.skips, p.blocks);
+            assert_eq!(p.searches, if mode_decision { 0 } else { p.blocks });
+        }
+    }
+}
+
+#[cfg(feature = "residual-stats")]
+#[test]
+fn diagnostics_follow_the_committed_cavlc_picture() {
+    let time = TimeBase::new(1, 30).unwrap();
+    let mut enc = H264Encoder::with_slices(
+        size(),
+        time,
+        time,
+        60,
+        RateControl::Cqp(26),
+        CodingTools {
+            mode_decision: true,
+            subpixel: true,
+            ..Default::default()
+        },
+        2.try_into().unwrap(),
+    )
+    .unwrap();
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let mut frame = pool.try_acquire().unwrap();
+    for i in 0..3 {
+        let (data, stride) = frame.plane_mut(i).unwrap();
+        for (y, row) in data.chunks_mut(stride).enumerate() {
+            for (x, value) in row.iter_mut().enumerate() {
+                *value = ((x * 5 + y * 11) % 128 + 64) as u8;
+            }
+        }
+    }
+    let frame = frame.freeze();
+    assert!(enc.picture_stats().is_none());
+    enc.send(frame.clone()).unwrap();
+    let (_, bytes) = drain(&mut enc);
+    let s = enc.picture_stats().unwrap();
+    assert_eq!((s.blocks, s.intra, s.skips, s.searches), (12, 12, 0, 0));
+    assert_eq!((s.initial_qp, s.retries), (26, 0));
+    assert!(s.residual_q8[0] > 0 && s.residual_q8[3] > 0);
+    assert_eq!(s.residual_q8[1..3], [0, 0]);
+    assert!(s.residual_q8.iter().sum::<u64>() <= bytes as u64 * 2048);
+    assert!(enc.residual_bits_q8().is_none());
+    enc.send(frame).unwrap();
+    drain(&mut enc);
+    let p = enc.picture_stats().unwrap();
+    assert_eq!(p.blocks, 12);
+    assert!(p.skips > 0 && p.skips + p.intra <= p.blocks);
+    assert!(p.improvements <= p.searches && p.refinements <= p.searches);
+    enc.reset().unwrap();
+    assert!(enc.picture_stats().is_none());
+}
+
 #[test]
 fn idr_survives_backpressure_and_restarts_gop() {
     let mut enc = live(RateControl::Cqp(27));
@@ -431,6 +516,135 @@ fn abr_respects_credit_without_padding_and_restarts_deterministically() {
         Err(SubmitError::Failed(_, Error::BufferExceeded))
     ));
     assert!(limited.reconstruction().is_none());
+}
+
+#[test]
+fn idr_reserve_requires_immediate_cavlc_abr_mode_decisions() {
+    let time = TimeBase::new(1, 30).unwrap();
+    let abr = RateControl::Abr {
+        bitrate: 120_000,
+        vbv_buffer: 120_000,
+    };
+    for (mode, entropy, mode_decision, valid) in [
+        (abr, Entropy::Cavlc, true, true),
+        (abr, Entropy::Cavlc, false, false),
+        (abr, Entropy::Cabac, true, false),
+        (RateControl::Cqp(30), Entropy::Cavlc, true, false),
+        (
+            RateControl::Cbr {
+                bitrate: 120_000,
+                vbv_buffer: 120_000,
+            },
+            Entropy::Cavlc,
+            true,
+            false,
+        ),
+    ] {
+        let tools = CodingTools {
+            entropy,
+            mode_decision,
+            ..Default::default()
+        };
+        let mut enc = H264Encoder::with_tools(size(), time, time, 10, mode, tools).unwrap();
+        let mut policy = wmedia_h264_enc::tuning::VbvSkip::default();
+        policy.reserve_idr = true;
+        let mut tuning = enc.tuning();
+        tuning.vbv_skip = Some(policy);
+        assert_eq!(enc.set_tuning(tuning).is_ok(), valid);
+        let accepted = enc.tuning();
+        policy.after_overflow = true;
+        tuning.vbv_skip = Some(policy);
+        assert_eq!(enc.set_tuning(tuning), Err(Error::Range));
+        assert_eq!(enc.tuning(), accepted);
+    }
+}
+
+#[test]
+fn rejected_motion_does_not_change_abr_or_the_next_refresh() {
+    let size = Video {
+        width: 66.try_into().unwrap(),
+        height: 50.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 30).unwrap();
+    let rate = RateControl::Abr {
+        bitrate: 18_000,
+        vbv_buffer: 2400,
+    };
+    let mut enc = H264Encoder::with_slices(
+        size,
+        time,
+        time,
+        5,
+        rate,
+        CodingTools {
+            mode_decision: true,
+            ..Default::default()
+        },
+        2.try_into().unwrap(),
+    )
+    .unwrap();
+    let mut policy = wmedia_h264_enc::tuning::VbvSkip::default();
+    policy.reserve_idr = true;
+    policy.max_rmse = 16;
+    let mut tuning = enc.tuning();
+    tuning.vbv_skip = Some(policy);
+    enc.set_tuning(tuning).unwrap();
+    let mut pool = FramePool::new(size, 1).unwrap();
+    let mut run = |reject| {
+        enc.reset().unwrap();
+        let mut packets = Vec::new();
+        let mut credit = 2400;
+        for (n, luma) in [80, 80, 80, 112, 112, 112, 112, 160]
+            .into_iter()
+            .enumerate()
+        {
+            if reject && n == 3 {
+                let mut noise = pool.try_acquire().unwrap();
+                let mut rng = 42u32;
+                for i in 0..3 {
+                    for sample in noise.plane_mut(i).unwrap().0 {
+                        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *sample = (rng >> 24) as u8;
+                    }
+                }
+                assert!(matches!(
+                    enc.send(noise.freeze()),
+                    Err(SubmitError::Failed(_, Error::BufferExceeded))
+                ));
+                assert_eq!(enc.in_flight(), 0);
+            }
+            let mut frame = pool.try_acquire().unwrap();
+            let (plane, stride) = frame.plane_mut(0).unwrap();
+            for row in plane.chunks_mut(stride) {
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    *pixel = luma + (x % 16) as u8 * 3;
+                }
+            }
+            for i in 1..3 {
+                frame.plane_mut(i).unwrap().0.fill(128);
+            }
+            let mut frame = frame.freeze();
+            frame.pts = Some(wmedia_core::Timestamp {
+                ticks: n as i64,
+                time_base: time,
+            });
+            enc.send(frame).unwrap();
+            let Output::Ready(p) = enc.receive().unwrap() else {
+                panic!()
+            };
+            assert_eq!(p.timing.pts, Some(n as i64));
+            assert_eq!(p.timing.dts, p.timing.pts);
+            assert_eq!(p.flags.random_access, n % 5 == 0);
+            let bits = p.data.len() * 8;
+            assert!(bits <= credit);
+            credit = (credit - bits + 600).min(2400);
+            packets.push((enc.last_qp().unwrap(), p.data));
+        }
+        packets
+    };
+    let baseline = run(false);
+    assert!(baseline[3].0 > baseline[2].0);
+    assert_eq!(run(true), baseline);
 }
 
 #[test]
