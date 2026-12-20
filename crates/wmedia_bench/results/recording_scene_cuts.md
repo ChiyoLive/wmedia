@@ -1,6 +1,6 @@
-# Recording can put the first frame of a new scene in a B group
+# Recording scene cuts with similar luma histograms
 
-**Open issue at `ecdb5d7`.** A hard cut can change the layout of a picture while preserving its luma histogram. Recording can miss the cut, move a future P picture ahead of the new scene's first picture and code that first picture as a high-QP B picture. A clip average can hide the resulting single-frame loss. This note proposes a change to lookahead. It leaves the encoder unchanged.
+At `ecdb5d7`, Recording could miss a hard cut, move a future P picture ahead of the new scene's first picture and code that first picture as a high-QP B picture. A clip average can hide the resulting single-frame loss. Recording now checks for abrupt layout changes before B-group selection. Live and ZeroLatency retain their existing policies.
 
 ## Reproduce without external media
 
@@ -28,13 +28,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 print(*(row[k] for k in ("pts", "idr", "slice_qp")))
 ```
 
-Observed output in coding order was `24 false 28`, `26 false 28`, `25 false 34`. FFprobe confirmed P, B, P in display order. The intended behaviour for this abrupt, sustained layout change is to end the old group at 24 and start a new one with an IDR at 25.
+The old output in coding order was `24 false 28`, `26 false 28`, `25 false 34`. FFprobe confirmed P, B, P in display order. The updated output is `24 false 28`, `25 true 24`, `26 false 34`. The old group ends at 24 and an IDR starts the new scene at 25.
 
 ## What the preview misses
 
 In [lookahead.rs](../../wmedia_h264_enc/src/lookahead.rs), `Preview::cut` requires **both** a 16-bin histogram L1 distance above 576 and a mean absolute luma difference above 32 on the 32×18 preview grid. The synthetic transition scores 0 and 75 respectively. The additional `settled_cut` check and the large-change guard on B grouping are gated by Live ABR transition handling. Recording uses neither guard. Enabling `settled_cut` alone would still miss cuts followed by motion because it requires a successor distance of at most 4.
 
-On a private 719-frame film excerpt, all five transitions below failed the histogram test. The distances compare adjacent input previews in display order. FFprobe identified the coded types in the continuous Recording stream. The two B pictures had slice QP 36 at CRF 27 and 41 at CRF 32.
+On a private 719-frame film excerpt, all five transitions below failed the histogram test. The distances compare adjacent input previews in display order. FFprobe identified the coded types in the original continuous Recording stream. The two B pictures had slice QP 36 at CRF 27 and 41 at CRF 32.
 
 | Frame | Histogram L1 | Previous to current | Current to next | Type | CRF 27 frame VMAF | CRF 32 frame VMAF |
 |---:|---:|---:|---:|:---:|---:|---:|
@@ -57,8 +57,46 @@ We compared one continuous encode to six independent encodes split before frames
 
 This measures a single clip at fixed CRF. Splitting also resets the lookahead window, reference state and rate control. It uses known boundaries and pays for six process launches. It cannot establish the throughput, false-positive rate or equal-quality savings of an automatic detector.
 
-## Proposed fix and acceptance tests
+## Recording decision
 
-1. **Classify boundaries in display order.** Keep the current hard-cut path. For Recording, reuse the existing previews to flag large spatial changes even when histogram overlap is high. Compare the jump with motion immediately before and after it. Require the next picture to remain far from the old scene. Reject one-frame flashes that return to the old scene. Check for translation on ambiguous candidates to avoid treating fast pans as cuts. Tune on separate inputs.
-2. **Decide before reordering.** Share the boundary decision between B-group selection, tree analysis and IDR selection. Limit the group before a confirmed cut, stop dependency propagation across it and start the new scene through the existing IDR path. For uncertain cases, try preventing a B picture at the boundary while keeping a P anchor. Preserve forced IDRs, rate changes, maximum GOP, drain behaviour and timestamp order. Keep Live and ZeroLatency unchanged during evaluation.
-3. **Test decisions and cost separately.** Shift the synthetic cut through each possible B position and test a moving successor, a flash, a pan, a fade, a forced IDR, a rate change and the last queued picture. Assert no reference crosses a confirmed cut and check decoded reconstruction, PTS/DTS and frame count. Compare the original, the B-only guard and the IDR policy in a single process per clip. Measure false positives, missed cuts, per-cut VMAF, fifth-percentile and mean VMAF, equal-quality bitrate, throughput and CPU cycles on held-out clips. Include uncut sequences to expose detector overhead.
+The existing histogram path stays in place. When a successor arrives, Recording checks the newest queued picture against the previous scene. A candidate needs a preview jump of at least 32, at least twice the preceding step if available and three times the following step. This rejects both edges of a single-frame flash. A large signed brightness shift or a translation of up to two preview cells that explains most of the jump vetoes the candidate.
+
+Confirmed cuts use the forced IDR path before reordering. Temporal AQ drops the link back to the old scene and group planning retains only the new anchor as a predecessor. The check uses the existing queue and adds no buffering. It skips boundaries with a pending rate change or forced access point and needs a successor, so the last input can only trigger the original detector.
+
+## Continuous encoding after the change
+
+The same input, preset, build settings and affinity on a Windows Core i5-13400F produced the original stream hashes before the change. The updated encoder selected all five cuts without external hints. The other IDRs were at 0, 260, 419, 514 and 653. FFmpeg decoded all 719 pictures and the resulting I420 matched the encoder reconstruction byte for byte.
+
+| CRF | Updated bytes | Rate change | Mean VMAF, old → new | Lowest VMAF, old → new | Frame 324 | Frame 558 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 27 | 13,686,413 | +0.95% | 93.761 → 93.903 | 71.64 → 84.90 | 91.74 | 100.00 |
+| 32 | 7,009,935 | +0.68% | 86.438 → 86.735 | 54.86 → 73.55 | 81.91 | 100.00 |
+
+For each CRF we ran two batches with opposite starting orders, one warm-up pair and four alternating pairs per batch. All timed streams matched the corresponding verified stream. Median process throughput over eight runs, including file I/O and drain, changed from 90.60 to 90.22 fps at CRF 27 and from 106.89 to 101.93 fps at CRF 32. Median process cycles rose by 0.59% and 1.84%. Timing varied considerably on this host. These results include the change in picture types and GOP placement.
+
+The [lookahead regression](../../wmedia_h264_enc/tests/lookahead.rs) compares automatic and forced IDRs across several group positions with one or three B pictures allowed. It checks packet contents, presentation order and decode timestamps. The six camera, game and desktop inputs at 720p and 1080p retained their previous Recording CRF 27/32, Live and ZeroLatency bitstreams. This limited sample cannot establish a general false-positive rate. Large translations, rapid edits and dissolves warrant separate testing.
+
+## AVX2 throughput follow-up
+
+The AVX2 path now widens whole rows for the 8×8 residual transform and inverse reconstruction, accumulates squared error for 8×8 and 16×16 blocks and filters strength-four luma and chroma edges in parallel. The strong filter uses separate masks for the two sides. The scalar and NEON kernels are unchanged. The [DSP tests](../../wmedia_dsp/src/h264/motion.rs) compare the filters with individual lines, including values exactly at the thresholds.
+
+We reran the three builds together on each Windows host with the same film excerpt, preset, build options and affinity as above. A is the original encoder, B adds the Recording fix and C adds the AVX2 changes to B. For each CRF, warm up each build once and then run all six orderings (ABC, CBA, BAC, CAB, ACB, BCA). Report median process fps including I/O and drain, and the change in median process cycles. Keep every timed run.
+
+| CPU | CRF | A fps | B fps | C fps | C vs B fps | C vs A fps | C vs B cycles |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Ryzen 7 6800H | 27 | 96.97 | 97.58 | 100.96 | +3.46% | +4.11% | −3.70% |
+| Ryzen 7 6800H | 32 | 111.24 | 110.60 | 115.47 | +4.40% | +3.80% | −4.40% |
+| Core i5-13400F | 27 | 87.89 | 86.79 | 88.99 | +2.52% | +1.25% | −5.17% |
+| Core i5-13400F | 32 | 103.10 | 104.95 | 107.96 | +2.86% | +4.71% | −3.93% |
+
+The earlier CRF 32 slowdown varied across runs. Use comparisons within this table for the AVX2 gain. At each CRF, C beat B in all six rounds on the Ryzen host and five of six on the Core i5. Every B and C stream matched the same verified SHA-256 at its CRF on both hosts. All five cuts, the byte counts and the VMAF scores above were preserved. The 24 standard encodes across the three modes also matched their reference hashes. Throughput here covers one film excerpt and two AVX2 CPUs.
+
+## Live comparison
+
+With the same input and the mac-dev3 Live preset, 2, 4 and 8 Mbps ABR all produced IDRs at 43, 125 and 165. The successor distances of 5 and 12 at frames 324 and 558 exceeded the Live limit of 4. Its large-change guard prevented B reordering at both positions. FFprobe confirmed P pictures there. Live used ten frames of lookahead, a 47-frame maximum GOP and a one-second VBV buffer.
+
+| Target Mbps | Actual Mbps | Mean VMAF | Frame 324 VMAF | Frame 558 VMAF |
+|---:|---:|---:|---:|---:|
+| 2 | 1.838 | 79.73 | 88.32 | 94.92 |
+| 4 | 3.756 | 90.09 | 95.27 | 100.00 |
+| 8 | 7.641 | 96.03 | 97.64 | 100.00 |
