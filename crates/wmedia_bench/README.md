@@ -1,5 +1,7 @@
 # wmedia_bench
 
+The [Windows follow-up measurements](results/windows_followup/README.md) compare both optimization passes on Ryzen 7 6800H and Core i5-13400F, including the optional P subpartition search.
+
 See the [Windows shared prediction measurements](results/windows_shared/README.md) for AVX2 Intra8×8 and B-picture scoring results against the macOS merge.
 
 Use `--tools zero-realtime` on the zero track to enable the [ZeroLatency motion policy](results/zero_realtime/README.md). For the [faster search and slice scheduling](results/zero_rows/README.md) use `--tools zero-fast` on that same track. The original `modes` control is unchanged. Add `--point-deltas` to `tools/report.py` to append both measured bitrates, relative bitrate change and absolute score differences at each paired setting. This leaves the BD-rate and speed checks unchanged.
