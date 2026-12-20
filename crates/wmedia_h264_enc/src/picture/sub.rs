@@ -1,6 +1,8 @@
 //! Optional P_8x8 sub-macroblocks. Vectors and MVDs use 4x4 raster order.
 //! Only successful fine predictions occupy a slot in the picture.
-use super::{Block, Component, LUMA, Luma16, Mv, Picture, Prediction, Shape, decision, tile_block};
+use super::{
+    Block, Component, LUMA, LumaTrial, Mv, Picture, Prediction, Shape, decision, tile_block,
+};
 use wmedia_dsp::h264::satd;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,17 +47,18 @@ pub(super) struct Fine {
 
 pub(super) const BASE: [usize; 4] = [0, 2, 8, 10];
 
-impl Fine {
-    pub fn luma(&self, dst: &mut Luma16, r: &Component, x: usize, y: usize) {
+impl LumaTrial {
+    pub(super) fn complete_sub(&mut self) {
         for (dx, dy) in LUMA {
-            let v = self.mv[dy + dx / 4];
-            let pred = r.predict(x + dx, y + dy, v, false);
-            for (row, samples) in dst[dy..dy + 4].iter_mut().zip(pred.as_chunks::<4>().0) {
-                row[dx..dx + 4].copy_from_slice(&samples.map(|v| v as u8));
+            let tile = &self.candidates[self.sub_slots[dy + dx / 4]];
+            for (dst, src) in self.pred[dy..dy + 4].iter_mut().zip(&tile[dy..]) {
+                dst[dx..dx + 4].copy_from_slice(&src[dx..dx + 4]);
             }
         }
     }
+}
 
+impl Fine {
     // Each luma cell maps to 2x2 chroma samples. A shared 4x4 origin
     // keeps the interpolator inside the verified macroblock footprint.
     pub fn chroma(&self, r: &Component, x: usize, y: usize, k: usize) -> Block {
@@ -133,7 +136,7 @@ impl Picture {
         &self,
         idx: usize,
         p: Prediction<'_>,
-        src: &Luma16,
+        luma: &mut LumaTrial,
         qp: u8,
         extra: u8,
     ) -> Option<Fine> {
@@ -141,26 +144,29 @@ impl Picture {
             return None;
         }
         let mut vectors = [Mv::default(); 5];
+        let mut slots = [luma.zero_slot; 5];
         let mut count = 1;
-        for v in p.mv {
+        let selected = luma
+            .selected
+            .expect("split motion requires partition analysis");
+        for (v, slot) in p.mv.into_iter().zip(selected) {
             if !vectors[..count].contains(&v) {
                 vectors[count] = v;
+                slots[count] = slot;
                 count += 1;
             }
         }
         if count < 2 {
             return None;
         }
-        let cols = self.y.stride / 16;
-        let (mx, my) = (idx % cols * 16, idx / cols * 16);
         let price = decision::lambda(qp).max(1);
         let mut result = Fine::default();
         for (q, base) in BASE.into_iter().enumerate() {
             let mut scores = [[0; 4]; 5];
-            for (n, &v) in vectors[..count].iter().enumerate() {
-                for (k, &(dx, dy)) in LUMA[q * 4..q * 4 + 4].iter().enumerate() {
-                    let input = tile_block(src, dx, dy);
-                    let pred = p.reference.y.predict(mx + dx, my + dy, v, false);
+            for (k, &(dx, dy)) in LUMA[q * 4..q * 4 + 4].iter().enumerate() {
+                let input = tile_block(&luma.src, dx, dy);
+                for (n, &slot) in slots[..count].iter().enumerate() {
+                    let pred = tile_block(&luma.candidates[slot], dx, dy);
                     scores[n][k] = satd(std::array::from_fn(|i| input[i] - pred[i]));
                 }
             }
@@ -204,7 +210,16 @@ impl Picture {
             }
             result = winner;
         }
-        (result.parts != [Part::Square; 4]).then_some(result)
+        if result.parts == [Part::Square; 4] {
+            return None;
+        }
+        // Keep slot indices in the trial only. The stored motion survives
+        // the next macroblock, but its prediction cache does not.
+        luma.sub_slots = result.mv.map(|v| {
+            let n = vectors[..count].iter().position(|&m| m == v).unwrap();
+            slots[n]
+        });
+        Some(result)
     }
 }
 
@@ -249,15 +264,22 @@ fn mixed_cell_shapes_predict_luma_and_corresponding_chroma() {
             }
         })
     });
-    let fine = current.sub_candidate(0, p, &src, 18, 3).unwrap();
+    let mut trial = LumaTrial {
+        src,
+        zero_slot: 4,
+        selected: Some([4, 1, 4, 1]),
+        ..Default::default()
+    };
+    trial.candidates[4] = [[20; 16]; 16];
+    trial.candidates[1] = [[200; 16]; 16];
+    let fine = current.sub_candidate(0, p, &mut trial, 18, 3).unwrap();
     assert_eq!(
         fine.parts,
         [Part::Rows, Part::Columns, Part::Cells, Part::Square]
     );
     assert_eq!(fine.mv, cells);
-    let mut pred = [[0; 16]; 16];
-    fine.luma(&mut pred, &r.y, 0, 0);
-    assert_eq!(pred, src);
+    trial.complete_sub();
+    assert_eq!(trial.pred, src);
     for (i, base) in BASE.into_iter().enumerate() {
         let chroma = fine.chroma(&r.uv[0], i % 2 * 4, i / 2 * 4, i);
         assert_eq!(
@@ -268,5 +290,70 @@ fn mixed_cell_shapes_predict_luma_and_corresponding_chroma() {
                 60
             })
         );
+    }
+}
+
+#[test]
+fn fine_search_can_recover_zero_from_a_fractional_neighbour() {
+    use super::motion::Reference;
+    use wmedia_core::{Plane, Video};
+    use wmedia_dsp::h264::DspFns;
+
+    let size = Video {
+        width: 48.try_into().unwrap(),
+        height: 48.try_into().unwrap(),
+    };
+    for dsp in [DspFns::scalar(), DspFns::detect()] {
+        let mut r = Picture::new(size, dsp);
+        let mut noise = 17u32;
+        for v in r.y.pixels.iter_mut() {
+            noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (noise >> 24) as u8;
+        }
+        let mut current = Picture::new(size, dsp);
+        current.search_policy.satd_refinement = Some(0);
+        current.search_policy.subpartition_cost = Some(3);
+        let up = Mv(0, -1);
+        let down = Mv(0, 1);
+        let seed = Prediction {
+            reference: &r,
+            index: Reference::Implicit,
+            mv: [up; 4],
+            mvd: [up; 4],
+            shape: Shape::Whole,
+            skip: down,
+            exact_luma: false,
+            simple: false,
+        };
+        // Zero loses every 8x8 contest but predicts the first 4x4 exactly.
+        let mut data = r.y.pixels.to_vec();
+        let mut cells = [Mv::default(); 16];
+        for (dx, dy) in LUMA {
+            let v = match (dx, dy) {
+                (0, 0) => Mv::default(),
+                (0..8, _) => up,
+                _ => down,
+            };
+            cells[dy + dx / 4] = v;
+            let block = r.y.predict(16 + dx, 16 + dy, v, false);
+            for (i, value) in block.into_iter().enumerate() {
+                data[(16 + dy + i / 4) * 48 + 16 + dx + i % 4] = value as u8;
+            }
+        }
+        let plane = Plane {
+            data: &data,
+            stride: 48,
+        };
+        let mut trial = LumaTrial::default();
+        let coarse = current
+            .decide(plane, 4, seed, 18, &mut trial)
+            .primary
+            .unwrap();
+        assert_eq!(coarse.mv, [up, down, up, down]);
+        let fine = current.sub_candidate(4, coarse, &mut trial, 18, 3).unwrap();
+        assert_eq!(fine.mv, cells);
+        trial.pred.fill([255; 16]);
+        trial.complete_sub();
+        assert_eq!(trial.pred, trial.src);
     }
 }

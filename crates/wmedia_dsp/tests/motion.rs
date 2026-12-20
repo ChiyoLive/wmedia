@@ -959,6 +959,10 @@ proptest! {
                 if std::arch::is_aarch64_feature_detected!("neon"){
                     prop_assert_eq!(shared,!matches!((dx,dy),(0,2)|(2,0)));
                 }
+                #[cfg(target_arch="x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2"){
+                    prop_assert!(shared);
+                }
                 if shared{
                     for (block,pos) in blocks.iter().zip([[x,y],[x-1,y],[x+1,y],[x,y-1],[x,y+1]]){
                         let mut expected=[[0;16];16];

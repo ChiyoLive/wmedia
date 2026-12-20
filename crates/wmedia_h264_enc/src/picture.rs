@@ -89,6 +89,9 @@ struct LumaTrial {
     // pixels separate from pred, which the 8x8 inverse transform mutates.
     candidates: [Luma16; decision::MAX_CANDIDATES],
     selected: Option<[usize; 4]>,
+    // P_8x8 can mix the zero vector and any of the four coarse winners.
+    zero_slot: usize,
+    sub_slots: [usize; 16],
 }
 
 impl LumaTrial {
@@ -972,7 +975,7 @@ impl Picture {
                 && challenger.is_none()
                 && let Some(p) = candidate.inter
             {
-                self.sub_candidate(idx, p, &trial.src, qp, extra)
+                self.sub_candidate(idx, p, &mut trial, qp, extra)
             } else {
                 None
             };
@@ -1376,8 +1379,8 @@ impl Picture {
             trial.load(&self.y, y, mx, my);
         }
         if let Some(p) = inter {
-            if let Some(fine) = sub {
-                fine.luma(&mut trial.pred, &p.reference.y, mx, my);
+            if sub.is_some() {
+                trial.complete_sub();
             } else if b_prediction.is_none() {
                 trial.complete(&self.y, y, mx, my, p);
             }

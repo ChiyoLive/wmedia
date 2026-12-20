@@ -431,6 +431,13 @@ impl Picture {
                 p.mvd = delta;
             }
         }
+        if self.search_policy.subpartition_cost.is_some() && p.shape != Shape::Whole {
+            // Zero is always valid and is the first addition after the seed.
+            // A batched neighbour may occupy a different pixel slot.
+            let zero = usize::from(candidates[0].0 != Mv::default());
+            debug_assert_eq!(candidates[zero].0, Mv::default());
+            trial.zero_slot = slots[zero];
+        }
         // A smooth newly exposed region can be cheap to code even below
         // the threshold for the directional 4x4 search. Use the same SATD
         // units as inter and keep the existing low-QP Intra16 guard.

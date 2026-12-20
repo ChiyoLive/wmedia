@@ -289,8 +289,26 @@ mod native {
                 ("cross_integer", [32, 32]),
                 ("cross_quarter", [33, 34]),
                 ("cross_diagonal", [34, 34]),
+                ("cross_horizontal", [34, 32]),
+                ("cross_vertical", [32, 34]),
             ] {
                 if table.luma_cross(reference, pos, &mut cross) {
+                    let [x, y] = pos;
+                    group.bench_function(format!("{name}_separate"), |b| {
+                        b.iter(|| {
+                            for (out, p) in cross.iter_mut().zip([
+                                [x, y],
+                                [x - 1, y],
+                                [x + 1, y],
+                                [x, y - 1],
+                                [x, y + 1],
+                            ]) {
+                                black_box(table)
+                                    .luma_16x16(black_box(reference), black_box(p), black_box(out))
+                                    .unwrap();
+                            }
+                        })
+                    });
                     group.bench_function(name, |b| {
                         b.iter(|| {
                             black_box(table).luma_cross(

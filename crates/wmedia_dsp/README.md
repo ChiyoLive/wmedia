@@ -28,13 +28,13 @@ On AVX2, `intra8_satd` computes the full 8×8 Hadamard spectrum once. Vertical a
 
 On NEON, `sparse_search` searches an 8×8 luma quadrant using its 16 even-row, even-column samples. The three successive diamond steps can move the centre by at most seven whole pixels. The caller checks motion range and macroblock boundaries. The DSP validates the full 22×22 footprint and returns `None` if this search needs a border fallback or the kernel is unavailable.
 
-`luma_cross` shares six-tap filters across a 16×16 prediction and its left, right, up and down neighbours one quarter sample away. The NEON kernel needs three extra samples on every side. If the position or CPU is unsupported, it returns `false` and the caller evaluates individual predictions with `luma_16x16`.
+`luma_cross` shares six-tap filters across a 16×16 prediction and its left, right, up and down neighbours one quarter sample away. The AVX2 and NEON kernels need three extra samples on every side. AVX2 supports all 16 centre phases, including the two axial half samples. If the position or CPU is unsupported, it returns `false` and the caller evaluates individual predictions with `luma_16x16`.
 
 `chroma_pixels` predicts an 8×8 region as eight rows of bytes (`Chroma8`). NEON shares horizontal interpolation between rows when the full 9×9 footprint fits. The edge path reuses the 4×4 predictor. The existing `chroma_8x8` returns the same byte rows. Use `chroma_blocks` for four raster-ordered blocks of integers.
 
 `chroma_levels` accepts a `Chroma8` source, a `Chroma8` prediction and the encoder's `Quant4` factors. It returns four unquantized DC terms for the separate 2×2 Hadamard transform and a mask of tiles with nonzero quantized AC. Bit zero refers to the top left, followed by the top right, bottom left and bottom right. Marked tiles have zero in their DC slot. Unmarked output tiles keep their previous contents.
 
-`intra16_levels` uses the same operation on 16×16 luma. The sixteen DC values follow the spatial 4×4 grid in raster order. The mask and AC blocks follow H.264 coding order, completing each 8×8 quadrant before the next. This distinction is tested with a single active tile at every position. AArch64 uses the same paired NEON transform as inter luma and chroma.
+`intra16_levels` uses the same operation on 16×16 luma. The sixteen DC values follow the spatial 4×4 grid in raster order. The mask and AC blocks follow H.264 coding order, completing each 8×8 quadrant before the next. This distinction is tested with a single active tile at every position. AArch64 uses the same paired NEON transform as inter luma and chroma. AVX2 transforms four adjacent tiles together, extracts their signed DC terms and clears those lanes before quantizing AC.
 
 The High profile `forward_quadrant_8x8` kernel transforms one quadrant of a source and predictor pair. Use `forward_8x8` for a single signed residual block. All backends apply the horizontal pass first and keep signed rounding between passes.
 

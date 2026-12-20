@@ -57,6 +57,12 @@ pub(super) static TABLE: DspFns = DspFns {
         }
     },
     chroma,
+    intra16_levels: |src, pred, q, out| {
+        let mut dc = [0; 16];
+        // SAFETY: dispatch requires AVX2 and both luma inputs are full macroblocks.
+        let mask = unsafe { quantize::<false>(src, pred, q, out, Some(&mut dc)) };
+        (dc, mask)
+    },
     chroma_levels: |src, pred, q, out| {
         // SAFETY: DspFns::detect checks AVX2 before exposing TABLE.
         unsafe { chroma_levels(src, pred, q, out) }
@@ -112,6 +118,7 @@ pub(super) static TABLE: DspFns = DspFns {
     }),
     integer16,
     fractional_sad: sad,
+    luma_cross: Some(luma_cross),
     predict_mb,
     ..super::SCALAR
 };
@@ -828,6 +835,18 @@ fn unpack_block([a, b, c, d]: Stripe, x: usize) -> Block {
     unsafe { std::mem::transmute::<[__m256i; 2], Block>([combine(a, b), combine(c, d)]) }
 }
 
+// The first signed lane in every 4×4 block is a separate DC input.
+// Return those four coefficients in raster order and clear them before
+// quantization so the nonzero mask depends only on AC.
+#[target_feature(enable = "avx2")]
+fn take_dc(row: &mut __m256i) -> [i32; 4] {
+    let first = _mm256_srai_epi32::<16>(_mm256_slli_epi32::<16>(*row));
+    let packed = _mm256_permutevar8x32_epi32(first, _mm256_setr_epi32(0, 2, 4, 6, 0, 0, 0, 0));
+    *row = _mm256_blend_epi16::<0x11>(*row, _mm256_setzero_si256());
+    // SAFETY: four i32 values fill one 128-bit vector.
+    unsafe { std::mem::transmute::<__m128i, [i32; 4]>(_mm256_castsi256_si128(packed)) }
+}
+
 #[target_feature(enable = "avx2")]
 fn chroma_levels(src: &Chroma8, pred: &Chroma8, q: Quant4, out: &mut [Block; 4]) -> ([i32; 4], u8) {
     // Each half contains the same row of a pair of horizontal blocks.
@@ -839,11 +858,7 @@ fn chroma_levels(src: &Chroma8, pred: &Chroma8, q: Quant4, out: &mut [Block; 4])
     };
     let diff = std::array::from_fn(|i| _mm256_sub_epi16(rows(src, i), rows(pred, i)));
     let mut coeff = transpose(forward(transpose(forward(diff))));
-    // Extract signed DC before rounding AC. The first lane in each group
-    // of four must be zero for the nonzero mask and the inverse transform.
-    let first = _mm256_srai_epi32::<16>(_mm256_slli_epi32::<16>(coeff[0]));
-    let dc = _mm256_permutevar8x32_epi32(first, _mm256_setr_epi32(0, 2, 4, 6, 0, 0, 0, 0));
-    coeff[0] = _mm256_blend_epi16::<0x11>(coeff[0], _mm256_setzero_si256());
+    let dc = take_dc(&mut coeff[0]);
     let levels = quantize_rows(coeff, q);
     let zero = zero_mask(levels);
     let mut mask = 0;
@@ -853,30 +868,35 @@ fn chroma_levels(src: &Chroma8, pred: &Chroma8, q: Quant4, out: &mut [Block; 4])
             *block = unpack_block(levels, x);
         }
     }
-    // SAFETY: the lower 128 bits contain exactly four signed i32 DC values.
-    (
-        unsafe { std::mem::transmute::<__m128i, [i32; 4]>(_mm256_castsi256_si128(dc)) },
-        mask,
-    )
+    (dc, mask)
 }
 
 fn levels(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
     // SAFETY: TABLE is only reachable after runtime AVX2 detection.
-    unsafe { quantize::<false>(src, pred, q, out) }
+    unsafe { quantize::<false>(src, pred, q, out, None) }
 }
 
 fn candidates(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
     // SAFETY: TABLE is only reachable after runtime AVX2 detection.
-    unsafe { quantize::<true>(src, pred, q, out) }
+    unsafe { quantize::<true>(src, pred, q, out, None) }
 }
 
 #[target_feature(enable = "avx2")]
-fn quantize<const RAW: bool>(src: &Luma16, pred: &Luma16, q: Quant4, out: &mut [Block; 16]) -> u16 {
+fn quantize<const RAW: bool>(
+    src: &Luma16,
+    pred: &Luma16,
+    q: Quant4,
+    out: &mut [Block; 16],
+    mut dc: Option<&mut Block>,
+) -> u16 {
     let mut mask = 0;
     for y in (0..16).step_by(4) {
         // Forward coefficients fit in i16 (6*6*255). Keep all 32 product
         // bits until after adding the scalar quantizer's one-third bias.
-        let coeff = transpose(forward(transpose(forward(residual(src, pred, y)))));
+        let mut coeff = transpose(forward(transpose(forward(residual(src, pred, y)))));
+        if let Some(dc) = dc.as_deref_mut() {
+            dc[y..y + 4].copy_from_slice(&take_dc(&mut coeff[0]));
+        }
         let [a, b, c, d] = quantize_rows(coeff, q);
         let zero = zero_mask([a, b, c, d]);
         let [a, b, c, d] = if RAW { coeff } else { [a, b, c, d] };
@@ -1124,6 +1144,178 @@ fn rows(
             }
         }
         _ => each!(|j: usize| _mm_avg_epu8(h(j), vertical(j))),
+    }
+}
+
+fn luma_cross(r: Window<'_>, dst: &mut [Luma16; 5]) -> bool {
+    // An adjacent phase can move the first tap back one sample.
+    if r.col < 3 || r.row < 3 || !r.interior(16, 16) {
+        return false;
+    }
+    // SAFETY: TABLE requires AVX2. The 22×22 window covers all five
+    // phases, including the last row without stride padding.
+    unsafe { quarter_neighbours(r, dst) }
+    true
+}
+
+#[target_feature(enable = "avx2")]
+fn quarter_neighbours(r: Window<'_>, dst: &mut [Luma16; 5]) {
+    let stride = r.plane.stride;
+    let data = r.plane.data;
+    let avg = |a, b| _mm_avg_epu8(a, b);
+    let h = |p: usize| horizontal(&data[p - 2..]);
+    let v = |p: usize| {
+        half(six(std::array::from_fn(|i| {
+            _mm256_cvtepu8_epi16(load(&data[p - 2 * stride + i * stride..]))
+        })))
+    };
+    let mut put = |y: usize, rows: [__m128i; 5]| {
+        for (out, row) in dst.iter_mut().zip(rows) {
+            // SAFETY: one vector contains exactly one row of 16 bytes.
+            out[y] = unsafe { std::mem::transmute::<__m128i, [u8; 16]>(row) };
+        }
+    };
+    let sx = usize::from(r.dx == 3);
+    let sy = usize::from(r.dy == 3);
+    if r.dy == 0 && r.dx != 2 {
+        // Adjacent rows share the vertical half sample.
+        let mut up = v(r.offset(sx, 0) - stride);
+        for y in 0..16 {
+            let p = r.offset(0, y);
+            let f = load(&data[p + sx..]);
+            let right = half(h(p));
+            let down = v(p + sx);
+            let row = match r.dx {
+                0 => [
+                    f,
+                    avg(f, half(h(p - 1))),
+                    avg(f, right),
+                    avg(f, up),
+                    avg(f, down),
+                ],
+                1 => [avg(f, right), f, right, avg(right, up), avg(right, down)],
+                _ => [avg(f, right), right, f, avg(right, up), avg(right, down)],
+            };
+            put(y, row);
+            up = down;
+        }
+        return;
+    }
+    if r.dx == 0 && r.dy != 2 {
+        for y in 0..16 {
+            let p = r.offset(0, y + sy);
+            let f = load(&data[p..]);
+            let mid = v(r.offset(0, y));
+            let mut row = [
+                avg(f, mid),
+                avg(half(h(p - 1)), mid),
+                avg(half(h(p)), mid),
+                f,
+                mid,
+            ];
+            if sy != 0 {
+                row.swap(3, 4);
+            }
+            put(y, row);
+        }
+        return;
+    }
+
+    // Keep unrounded horizontal taps for the diagonal. At an axial
+    // half-pixel the two perpendicular neighbours need *two* diagonals.
+    let start = r.offset(0, 0) - 2 * stride;
+    let mut taps = std::array::from_fn(|i| h(start + i * stride));
+    let mut left_taps = if r.dx == 0 {
+        Some(std::array::from_fn(|i| h(start - 1 + i * stride)))
+    } else {
+        None
+    };
+    let mut above = if r.dy == 0 {
+        Some(diagonal(std::array::from_fn(|i| {
+            h(start - stride + i * stride)
+        })))
+    } else {
+        None
+    };
+    for y in 0..16 {
+        let p = r.offset(0, y);
+        let diag = diagonal(taps);
+        let hor = half(taps[2 + sy]);
+        let vert = || v(p + sx);
+        let mut row = match (r.dx, r.dy) {
+            (2, 0) => {
+                let up = above.replace(diag).unwrap();
+                [
+                    hor,
+                    avg(hor, load(&data[p..])),
+                    avg(hor, load(&data[p + 1..])),
+                    avg(hor, up),
+                    avg(hor, diag),
+                ]
+            }
+            (0, 2) => {
+                let left_taps = left_taps.as_mut().unwrap();
+                let left = diagonal(*left_taps);
+                if y != 15 {
+                    left_taps.rotate_left(1);
+                    left_taps[5] = h(start + (y + 6) * stride - 1);
+                }
+                let mid = vert();
+                [
+                    mid,
+                    avg(mid, left),
+                    avg(mid, diag),
+                    avg(mid, load(&data[p..])),
+                    avg(mid, load(&data[p + stride..])),
+                ]
+            }
+            (2, 2) => [
+                diag,
+                avg(diag, vert()),
+                avg(diag, v(p + 1)),
+                avg(diag, hor),
+                avg(diag, half(taps[3])),
+            ],
+            (2, _) => [
+                avg(hor, diag),
+                avg(hor, vert()),
+                avg(hor, v(p + 1)),
+                hor,
+                diag,
+            ],
+            (_, 2) => {
+                let mid = vert();
+                [
+                    avg(mid, diag),
+                    mid,
+                    diag,
+                    avg(mid, hor),
+                    avg(mid, half(taps[3])),
+                ]
+            }
+            _ => {
+                let f = load(&data[p + sx + sy * stride..]);
+                let mid = vert();
+                [
+                    avg(hor, mid),
+                    avg(f, mid),
+                    avg(hor, diag),
+                    avg(f, hor),
+                    avg(mid, diag),
+                ]
+            }
+        };
+        if sx != 0 {
+            row.swap(1, 2);
+        }
+        if sy != 0 {
+            row.swap(3, 4);
+        }
+        put(y, row);
+        if y != 15 {
+            taps.rotate_left(1);
+            taps[5] = h(start + (y + 6) * stride);
+        }
     }
 }
 
