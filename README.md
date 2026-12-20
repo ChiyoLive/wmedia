@@ -63,6 +63,8 @@ Compute the maximum IDR spacing from the exact input rate and round down to a wh
 
 The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Compare on the same machine with all available CPUs. Leave x264 threading on auto. OpenH264 uses automatic threading with four fixed slices. At every operating point, median throughput must reach at least 90% of the reference in each run. Report absolute fps separately. Require PSNR, SSIM in dB and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
 
+The [Apple M1 results](crates/wmedia_bench/results/diagnostics/gop.md) cover 35 regression and development clips and seven separate continuous windows. They include measured IDR spacing, quality, speed and packet delay.
+
 Around the encoder, the first release also provides what a complete application needs:
 
 | Capability | Scope |

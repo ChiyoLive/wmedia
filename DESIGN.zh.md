@@ -138,6 +138,8 @@ flowchart TD
 
 使用[锁定的公开测试集](crates/wmedia_bench/datasets/README.zh.md)检查改进能否推广到不同内容。同源和相关内容留在同一划分内。使用开发集调优，用固定素材检查回归。任何测量点缺失都判该曲线失败，包括编码器耗尽 VBV 预算的情况。各条素材独立判定。
 
+[Apple M1 上的 2 秒和 4 秒 GOP 基线](crates/wmedia_bench/results/diagnostics/gop.md)分开报告原有 35 段素材和从已有作品另取的 7 段约 16 秒连续片段。按 ZeroLatency、Live、Recording 的顺序，CLI 的 4 个工作线程、4 个切片配置在原有素材中分别有 27、15、9 段通过全部检查，长片中分别有 6、4、0 段通过。8 个工作线程、8 个切片配置在两组中分别通过 28、19、6 段和 6、2、0 段。长片的所有速度点都达标，但两套配置的 Recording 在 7 段长片上均超出 SSIM BD-rate 上限。验证集和最终测试集保持封存。
+
 [Apple M1 的固定 60 帧 GOP 评测](crates/wmedia_bench/results/diagnostics/machine.md)覆盖 31 段回归和开发素材，以及 4 段运动素材。[对照启用自动线程](crates/wmedia_bench/results/diagnostics/threads.md)后，CLI 的 4 个工作线程、4 个切片配置在 ZeroLatency、Live、Recording 上分别有 30/35、15/35、9/35 段通过全部检查。8 个工作线程、8 个切片配置分别通过 30、20、6 段。两套配置的 Live 延迟和 Recording 速度均逐点通过。下列历史评测保留当时的线程设置和验收规则。
 
 [Apple M1 的 mac-dev2 评测](crates/wmedia_bench/results/diagnostics/dev2.md)使用 31 条回归和开发素材。ZeroLatency、Live 和 Recording 同时通过速度和画质的条数从[上一轮的 23、18、2](crates/wmedia_bench/results/diagnostics/m1.md)增加到 27、20、2。ZeroLatency 有两条速度不足，另有两条的 OpenH264 对照出现重复码流。Live 的 11 条画质失败素材都没有达到 SSIM 要求。Recording 的 SSIM 等质码率差中位数从 +30.51% 降到 +26.80%。另选 4 条高运动开发素材，三种模式分别通过 0、1、0 条。[单线程 I/P 对照](crates/wmedia_bench/results/diagnostics/ip-results.md)分别检查预测、编码效率和码控。这些评测均未使用验证集和最终测试集。

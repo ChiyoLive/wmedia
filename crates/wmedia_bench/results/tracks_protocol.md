@@ -29,6 +29,8 @@ The test CLI and Rust track harness use `EncodingMode::recommended_keyframe_inte
 
 Keep the 31 main and four motion windows for short comparisons, including the original longer captures. Add the [seven continuous development windows](../datasets/README.md#continuous-gop-development-windows) as a separate report. At 60 fps a 120-frame clip contains only one scheduled IDR in all three modes. The 16-second windows cover eight streaming or four recording intervals without repeating input or resetting state. These are further windows from seven of the same works. Keep validation and final test media closed.
 
+See the [Apple M1 baseline](diagnostics/gop.md) for both schedules, the [per-clip table](diagnostics/gop.csv) for measured IDR spacing and the [same-frame comparison](diagnostics/gop.md#what-the-interval-change-did) for the effect of changing the limit.
+
 ## Whole-machine comparison
 
 For the Apple Silicon comparison use the [Homebrew](https://formulae.brew.sh/formula/x264) r3222 arm64 executable. Verify `command -v x264`, `file -L "$(command -v x264)"` and `x264 --version` in the same environment as the driver. Keep the runtime CPU capabilities line and check for `ARMv8 NEON DotProd` on this M1. If using a separate binary, prepend its directory to `PATH` for all three stages. Keep r3108 (0.164.3108 31e19f9) for historical comparisons. A thread setting alone cannot identify the build.

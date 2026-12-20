@@ -1,6 +1,6 @@
 # mac-dev3 on Apple M1 with automatic controls
 
-This report uses a fixed 60-frame GOP. Keep these results separate from the [time-based protocol](../tracks_protocol.md#keyframe-intervals).
+This report uses a fixed 60-frame GOP. The [time-based baseline](gop.md) applies the [current protocol](../tracks_protocol.md#keyframe-intervals) to the same clips and seven continuous windows.
 
 [Threading and latency](threads.md) · [Protocol](../tracks_protocol.md) · [Preset](../../presets/mac-dev3.json) · [rusty_h264 comparison](rusty-tracks.md)
 
