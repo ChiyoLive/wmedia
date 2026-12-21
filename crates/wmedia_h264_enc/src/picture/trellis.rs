@@ -1,4 +1,4 @@
-//! Quantize inter luma by choosing both levels and the last significant
+//! Quantize luma by choosing both levels and the last significant
 //! position. CABAC probabilities stay fixed during the coefficient search.
 //! The macroblock trial measures the coded result and clipped reconstruction.
 

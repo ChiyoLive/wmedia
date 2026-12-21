@@ -182,6 +182,7 @@ pub(super) struct Picture {
     pub(crate) inter8_rate: u8,
     pub(crate) inter4_trellis: bool,
     pub(crate) local_trellis: bool,
+    pub(crate) intra_trellis: bool,
     pub(crate) structural_rdo: u8,
     pub(crate) search_policy: crate::tuning::MotionTuning,
     quiet: bool,
@@ -727,6 +728,7 @@ impl Picture {
             inter8_rate: 0,
             inter4_trellis: false,
             local_trellis: false,
+            intra_trellis: false,
             structural_rdo: 0,
             search_policy: Default::default(),
             quiet: false,
@@ -1348,6 +1350,13 @@ impl Picture {
         if choose_intra && !refine {
             trial.load(&self.y, y, mx, my);
         }
+        // An intra reconstruction also supplies the edges used by later
+        // blocks. Discount bits by one quarter for both transform sizes.
+        // The final mode comparison still uses the full CABAC cost.
+        let intra_price = state
+            .as_deref()
+            .filter(|_| choose_intra && self.intra_trellis)
+            .map(|s| trellis::Price::new(s, qp, 12));
         if let Some(p) = inter {
             if let Some(fine) = sub {
                 fine.luma(&mut trial.pred, &p.reference.y, mx, my);
@@ -1459,12 +1468,18 @@ impl Picture {
         {
             let cost = price.unwrap_or_default();
             large = true;
-            pattern = self
-                .y
-                .intra8(trial, [mx, my], qp, cost, quadrants(&mut luma), &mut modes);
+            pattern = self.y.intra8(
+                trial,
+                [mx, my],
+                qp,
+                (cost, intra_price),
+                quadrants(&mut luma),
+                &mut modes,
+            );
         } else {
             // Each Intra4×4 prediction reads reconstructed neighbours.
             let penalty = price.unwrap_or(0) as i32 * if self.y.intra_satd { 3 } else { 2 };
+            let mut local = None;
             for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
                 let (x, y0) = (mx + dx, my + dy);
                 let src = if choose_intra {
@@ -1474,9 +1489,14 @@ impl Picture {
                 };
                 let (pred, mode) = self.y.luma_prediction(x, y0, &src, penalty);
                 modes[i] = mode;
-                let levels = self
-                    .luma
-                    .quantize(forward(std::array::from_fn(|j| src[j] - pred[j])));
+                let coeff = forward(std::array::from_fn(|j| src[j] - pred[j]));
+                if i % 4 == 0 {
+                    local = intra_price.map(|p| p.quadrant(&trial.src, i / 4));
+                }
+                let levels = match local {
+                    Some(p) => p.luma4(&self.luma, coeff),
+                    None => self.luma.quantize(coeff),
+                };
                 let recon = if levels == [0; 16] {
                     [0; 16]
                 } else {

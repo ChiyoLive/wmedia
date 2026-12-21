@@ -110,6 +110,7 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_P_VECTOR_RATE` | Recent-reference P vector price in sixteenths of the SATD bit price, 0–16, default 16 |
 | `WMEDIA_BENCH_OLDER_SEARCH` | `threshold,bits` selects two P references for buffered RDO. Try `64,1` for the SATD price multiplier and the older reference overhead. |
 | `WMEDIA_BENCH_INTER8_RATE` | P-picture 8×8 luma trellis weight in sixteenths of the RDO price. Zero disables the trellis. Append `,local` to a nonzero weight to reduce it in low-variance 8×8 regions for both transform sizes. Requires RDO. |
+| `WMEDIA_BENCH_INTRA_TRELLIS` | Set to `1` for local CABAC pricing on 4×4 and 8×8 intra luma in High RDO. The final mode comparison retains the normal bit price. |
 | `WMEDIA_BENCH_INTER4_TRELLIS` | `1` also prices nonempty 4×4 P inter blocks with the same nonzero `INTER8_RATE`. See [Recording results](results/diagnostics/trellis.md). |
 | `WMEDIA_BENCH_CAVLC_I16` | ZeroLatency with mode decision. Try `2` to select Intra16x16 on smooth blocks. Unset keeps Intra4x4 |
 | `WMEDIA_BENCH_INTER_PRICES` | Baseline/Main early skip QP discount, vector bit price cap and 4×4 residual price in sixteenths. Defaults to `0,12,16` |

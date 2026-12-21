@@ -540,6 +540,7 @@ impl H264Encoder {
                 inter8_rate: self.tuning.inter8_rate,
                 inter4_trellis: self.tuning.inter4_trellis,
                 local_trellis: self.tuning.local_trellis,
+                intra_trellis: self.tuning.intra_trellis && self.rdo.is_some(),
                 structural_rdo: self.tuning.structural_rdo,
                 b_prediction: b_prediction.for_slice(qp),
                 angular: self.angular,

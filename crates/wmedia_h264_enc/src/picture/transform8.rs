@@ -173,7 +173,7 @@ impl super::Component {
         trial: &mut LumaTrial,
         origin: [usize; 2],
         qp: u8,
-        price: u32,
+        (price, trellis): (u32, Option<Price<'_>>),
         levels: &mut [[i32; 64]; 4],
         modes: &mut [Option<u8>],
     ) -> u8 {
@@ -253,7 +253,15 @@ impl super::Component {
             for start in [idx, idx + pitch] {
                 self.modes[start..start + 2].fill(m);
             }
-            if encode_block(self.dsp, trial, qp, block, q, false, None) {
+            if encode_block(
+                self.dsp,
+                trial,
+                qp,
+                block,
+                q,
+                false,
+                trellis.map(|p| (p, true)),
+            ) {
                 pattern |= 1 << q;
             }
             for j in 0..8 {

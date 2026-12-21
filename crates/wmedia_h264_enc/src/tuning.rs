@@ -973,6 +973,9 @@ pub struct Tuning {
     /// The chosen transform size does not affect the activity estimate.
     /// Requires RDO and a nonzero [Self::inter8_rate].
     pub local_trellis: bool,
+    /// Price Intra4×4 and Intra8×8 coefficients with CABAC, taking local
+    /// contrast and the reuse of reconstructed edges into account. Requires RDO.
+    pub intra_trellis: bool,
     /// Weight of local contrast normalization in reconstructed luma RDO.
     /// In sixteenths, from 0 (plain SSE) through 16 (full weighting).
     /// Requires a reconstructed candidate comparison to affect the stream.
@@ -998,6 +1001,7 @@ impl Default for Tuning {
             inter8_rate: 0,
             inter4_trellis: false,
             local_trellis: false,
+            intra_trellis: false,
             structural_rdo: 0,
             live_startup: None,
             live_idr_budget: false,
@@ -1042,6 +1046,7 @@ impl H264Encoder {
         if self.finished
             || self.last_qp.is_some()
             || self.in_flight() != 0
+            || (tuning.intra_trellis && self.rdo.is_none())
             || ((tuning.inter4_trellis || tuning.local_trellis)
                 && (self.rdo.is_none() || tuning.inter8_rate == 0))
             || (tuning.contrast_aq && !self.tools.variance_aq)

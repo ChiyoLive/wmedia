@@ -1042,6 +1042,12 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
             return Err("local coefficient pricing needs a nonzero INTER8_RATE".into());
         }
     }
+    if let Some(v) = options.remove("WMEDIA_BENCH_INTRA_TRELLIS") {
+        if v != "1" || !rdo {
+            return Err("expected WMEDIA_BENCH_INTRA_TRELLIS=1 with RDO".into());
+        }
+        tuning.intra_trellis = true;
+    }
     if let Some(v) = options.remove("WMEDIA_BENCH_INTER4_TRELLIS") {
         if v != "1" || !rdo || tuning.inter8_rate == 0 {
             return Err("expected WMEDIA_BENCH_INTER4_TRELLIS=1 with INTER8_RATE and RDO".into());

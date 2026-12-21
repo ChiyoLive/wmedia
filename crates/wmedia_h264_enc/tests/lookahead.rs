@@ -565,6 +565,16 @@ fn rdo_requires_buffered_high_mode_decision_and_survives_reset() {
         enc.set_directional_intra(true).unwrap();
         let directions = run(&mut enc);
         assert_eq!(directions, run(&mut enc));
+        let mut tuning = enc.tuning();
+        assert!(!tuning.intra_trellis);
+        tuning.intra_trellis = true;
+        enc.set_tuning(tuning).unwrap();
+        let priced = run(&mut enc);
+        assert_ne!(directions, priced);
+        assert_eq!(priced, run(&mut enc));
+        tuning.intra_trellis = false;
+        enc.set_tuning(tuning).unwrap();
+        assert_eq!(directions, run(&mut enc));
         enc.set_encoding_mode(mode).unwrap();
         assert_eq!(control, run(&mut enc));
     }
@@ -926,6 +936,9 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     t.motion.paired_rms = true;
     assert!(e.set_tuning(t).is_err());
     t.motion.paired_rms = false;
+    t.intra_trellis = true;
+    assert!(e.set_tuning(t).is_err());
+    t.intra_trellis = false;
     t.structural_rdo = 17;
     assert!(e.set_tuning(t).is_err());
     t.structural_rdo = 16;
@@ -1180,6 +1193,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             policy.local_trellis = true;
             assert!(enc.set_tuning(policy).is_err());
             policy.inter8_rate = 16;
+            policy.intra_trellis = true;
             policy.structural_rdo = 16;
             policy.motion.skip_rdo = Some(Default::default());
             policy.motion.skip_rdo_min_qp = 20;
