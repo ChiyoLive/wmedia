@@ -1116,12 +1116,13 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         use wmedia_h264_enc::tuning::MotionSearch;
         tuning.motion.strategy = match v.to_str() {
             Some("independent") => MotionSearch::Independent,
+            Some("coupled") => MotionSearch::Coupled,
             Some("projected") => MotionSearch::Projected,
             Some("thorough") => MotionSearch::Thorough,
             Some("hierarchical") => MotionSearch::Hierarchical,
             _ => {
                 return Err(
-                    "expected independent, projected, hierarchical or thorough inter search".into(),
+                    "expected independent, projected, coupled, hierarchical or thorough inter search".into(),
                 );
             }
         };

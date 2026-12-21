@@ -427,7 +427,12 @@ impl Picture {
             search.prepare(self, planes[0], [past, future], job.branch, distances);
         }
         let independent = job.search.strategy != MotionSearch::Local;
-        let fast = job.search.strategy == MotionSearch::Projected;
+        let fast = job.search.strategy.projected();
+        let strategy = match job.search.strategy {
+            MotionSearch::Coupled if job.branch == crate::Branch::Middle => MotionSearch::Projected,
+            other => other,
+        };
+        let coupled = strategy == MotionSearch::Coupled;
         let temporal = job.temporal_direct();
         let metric = if job.search.paired_rms {
             Metric::Rms(self.y.dsp)
@@ -524,16 +529,26 @@ impl Picture {
             };
             // A cheap inferred vector can end both list searches. It
             // is still tested for residual energy in every component.
+            let mut spatial_direct = None;
             let quick = if fast {
-                // Round the capped motion allowance down to a whole
-                // number of bits at the residual price.
-                let limit = price * (44 * rates.price / price);
+                let limit = if coupled {
+                    // Explicit bits have a capped price. For a disposable
+                    // residual, use the actual quantization step. Allow a
+                    // greater error when the two predictors nearly cancel.
+                    let [a, b] = predictor;
+                    let miss = (a.0 + b.0).abs() + (a.1 + b.1).abs();
+                    price * if miss <= 3 { 80 } else { 44 }
+                } else {
+                    // Round the capped allowance down to whole bits.
+                    price * (44 * rates.price / price)
+                };
                 if let Some(p) = &inferred {
                     (p.cost <= limit).then_some((p.pair.mv.map(Some), p.cost, p.pair.pixels[2]))
                 } else {
                     direct.and_then(|mv| {
                         let pixels = Pair::spatial_prediction(None, [past, future], [x, y], mv)?;
                         let cost = metric.error(&trial.src, &pixels);
+                        spatial_direct = Some((pixels, cost));
                         (cost <= limit).then_some((mv, cost, pixels))
                     })
                 }
@@ -561,7 +576,7 @@ impl Picture {
                             refs: [past, future],
                             xy: [x, y],
                             seed: seed.unwrap_or_default(),
-                            strategy: job.search.strategy,
+                            strategy,
                             rates,
                             hints,
                         },
@@ -617,15 +632,16 @@ impl Picture {
             if let (Some(percent), Some(motion)) = (probe, direct)
                 && motion != selected
                 && cost > 0
-                && let Some(pixels) =
-                    Pair::spatial_prediction(pair.as_ref(), [past, future], [x, y], motion)
+                && let Some((pixels, error)) = spatial_direct.or_else(|| {
+                    let pixels =
+                        Pair::spatial_prediction(pair.as_ref(), [past, future], [x, y], motion)?;
+                    Some((pixels, metric.error(&trial.src, &pixels)))
+                })
+                && error * 100 <= cost * u32::from(percent)
             {
-                let error = metric.error(&trial.src, &pixels);
-                if error * 100 <= cost * u32::from(percent) {
-                    selected = motion;
-                    cost = error;
-                    trial.pred = pixels;
-                }
+                selected = motion;
+                cost = error;
+                trial.pred = pixels;
             }
             // Direct and skipped blocks contribute zero MVD to CABAC
             // contexts, while motion prediction still needs both vectors.
@@ -663,7 +679,11 @@ impl Picture {
             let whole = block;
             let mut whole_pixels = None;
             let mut shape = Shape::Whole;
-            if !projected
+            // Reserve the split and spatial RDO trials for predictions
+            // whose residual is large at this block's quantizer.
+            let contested = !coupled || cost > price * 150;
+            if contested
+                && !projected
                 && let Some(pair) = &pair
                 && let Some(extra) = rates.tuning.partition_cost
                 && cost > rates.price * (u32::from(extra) + u32::from(rates.tuning.single))
@@ -691,7 +711,8 @@ impl Picture {
             // spatial and inter activity in the same SATD units. The four
             // means only screen the trial. Intra uses reconstructed edges.
             let intra_rate = u32::from(crate::tuning::IntraProbe::default().bits) * price;
-            let mut intra = check_intra
+            let mut intra = contested
+                && check_intra
                 && pair.is_some()
                 && qp >= 12
                 && whole_pixels.is_none()

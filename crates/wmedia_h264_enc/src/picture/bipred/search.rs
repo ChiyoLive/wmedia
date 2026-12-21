@@ -32,16 +32,23 @@ impl super::Scratch {
     ) {
         dst.guides.clear();
         let strategy = dst.search_policy.strategy;
-        if strategy.hierarchical() || strategy == MotionSearch::Projected {
+        if strategy.hierarchical() || strategy.projected() {
             self.search.pyramid.load(plane, dst);
             self.search.pyramid.estimate(
                 reference,
                 &dst.hints,
                 &mut dst.guides,
-                strategy == MotionSearch::Projected,
+                strategy.projected(),
             );
         }
     }
+}
+
+// The forward displacement lives in a different time interval when
+// the picture is off centre. Round ties towards positive infinity.
+fn opposite(mv: Mv, [left, right]: [i32; 2]) -> Mv {
+    let mirror = |v: i32| (-v * right + left / 2).div_euclid(left);
+    Mv(mirror(mv.0), mirror(mv.1))
 }
 
 impl Search {
@@ -64,7 +71,7 @@ impl Search {
                 self.pyramid.estimate(ref_pic, &dst.hints, field, false);
             }
         }
-        if strategy.hierarchical() || strategy == MotionSearch::Projected {
+        if strategy.hierarchical() || strategy.projected() {
             self.project(refs[1], branch, distances);
         }
     }
@@ -165,10 +172,27 @@ impl Search {
                 direct: rates.direct.and_then(|d| d[l]),
                 price: rates.price.min(12),
             };
-            let v = list.find(
-                [list.predictor, moved, Mv::default(), projected, guide],
-                strategy,
-            );
+            let guided = l == 1 && strategy == MotionSearch::Coupled;
+            let guide = if guided {
+                opposite(vectors[0], [left, right])
+            } else {
+                guide
+            };
+            // A cheap forward prediction and an independently projected
+            // path must agree to within three quarter samples. Otherwise
+            // the mirrored vector is only a seed for the second search.
+            let v = if guided
+                && costs[0] <= 220 * rates.price
+                && (guide.0 - moved.0).abs() + (guide.1 - moved.1).abs() <= 3
+                && list.position(guide).is_some()
+            {
+                guide
+            } else {
+                list.find(
+                    [list.predictor, moved, Mv::default(), projected, guide],
+                    strategy,
+                )
+            };
             vectors[l] = v;
             rate[l] = list.bits(v) * rates.price;
             if let Some(p) = cached
@@ -248,6 +272,13 @@ mod tests {
     }
 
     #[test]
+    fn opposite_uses_the_correct_interval_and_signed_rounding() {
+        assert_eq!(opposite(Mv(7, -3), [1, 1]), Mv(-7, 3));
+        assert_eq!(opposite(Mv(-3, 5), [2, 1]), Mv(2, -2));
+        assert_eq!(opposite(Mv(7, -3), [1, 2]), Mv(-14, 6));
+    }
+
+    #[test]
     fn independent_search_agrees_on_native_and_scalar_subpixel_costs() {
         let scalar = picture(DspFns::scalar());
         let native = picture(DspFns::detect());
@@ -274,6 +305,7 @@ mod tests {
                     MotionSearch::Hierarchical,
                     MotionSearch::Thorough,
                     MotionSearch::Independent,
+                    MotionSearch::Coupled,
                     MotionSearch::Projected,
                 ] {
                     for predictor in [Mv(1, 2), Mv(-4, -1), Mv(24, 18)] {

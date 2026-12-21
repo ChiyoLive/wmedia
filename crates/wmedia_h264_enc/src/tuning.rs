@@ -414,6 +414,9 @@ pub enum MotionSearch {
     /// Use 32×32 guides, project fractional P candidates directly into
     /// partition search and reserve full RDO for close decisions.
     Projected,
+    /// Use Projected for anchors and reference B pictures. On disposable B
+    /// pictures, share motion between lists when the trajectories agree.
+    Coupled,
     /// Also track 32×32 regions and their quadrants at quarter resolution.
     /// Refine both B predictions against the reconstructed reference pixels.
     Hierarchical,
@@ -423,6 +426,10 @@ pub enum MotionSearch {
 }
 
 impl MotionSearch {
+    pub(crate) fn projected(self) -> bool {
+        matches!(self, Self::Projected | Self::Coupled)
+    }
+
     pub(crate) fn hierarchical(self) -> bool {
         matches!(self, Self::Hierarchical | Self::Thorough)
     }

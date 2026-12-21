@@ -67,7 +67,7 @@ impl List<'_> {
         let limit = self.price
             * match strategy {
                 MotionSearch::Hierarchical | MotionSearch::Thorough => 48,
-                MotionSearch::Projected => 52,
+                MotionSearch::Projected | MotionSearch::Coupled => 52,
                 _ => 60,
             };
         let mut best = (u32::MAX, Mv::default());
@@ -81,7 +81,10 @@ impl List<'_> {
             }
         }
         let r = &self.reference.y;
-        for step in [8, 4] {
+        // When both independent seeds round to the same displacement,
+        // go directly to the one-pixel diamond on non-reference pictures.
+        let agree = strategy == MotionSearch::Coupled && rounded[0] == rounded[1];
+        for step in [8, 4].into_iter().skip(usize::from(agree)) {
             let Mv(x, y) = best.1;
             let positions = [
                 Mv(x - step, y),

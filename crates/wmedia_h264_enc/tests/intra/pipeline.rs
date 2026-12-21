@@ -242,6 +242,7 @@ fn independent_lists_do_not_depend_on_band_or_frame_scheduling() {
         MotionSearch::Independent,
         MotionSearch::Projected,
         MotionSearch::Hierarchical,
+        MotionSearch::Coupled,
         MotionSearch::Thorough,
     ] {
         let encode = |depth, workers| {
@@ -386,6 +387,7 @@ fn pipelined_picture_order_and_reconstruction() {
         (RateControl::Crf(25), 3, 8, MotionSearch::Hierarchical),
         (RateControl::Crf(28), 2, 8, MotionSearch::Hierarchical),
         (abr(), 2, 5, MotionSearch::Independent),
+        (abr(), 2, 5, MotionSearch::Coupled),
         (abr(), 2, 5, MotionSearch::Projected),
         (RateControl::Crf(30), 1, 6, MotionSearch::Projected),
     ] {

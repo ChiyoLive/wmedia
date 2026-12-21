@@ -120,7 +120,7 @@ impl Picture {
                 ((y + reference.origin) as i32 * 4 + v.1) as usize,
             ]
         };
-        let alternative = if self.search_policy.strategy == crate::tuning::MotionSearch::Projected {
+        let alternative = if self.search_policy.strategy.projected() {
             let at = pos(p.mv[0]);
             self.project_anchor(&mut p, src, at, price)
         } else {

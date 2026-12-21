@@ -674,7 +674,7 @@ impl Picture {
             price * (width * height) as u32 / u32::from(self.search_policy.early_exit_divisor);
         #[cfg(feature = "residual-stats")]
         let seed_cost = lowest;
-        let projected = self.search_policy.strategy == crate::tuning::MotionSearch::Projected;
+        let projected = self.search_policy.strategy.projected();
         // A regional motion estimate has already visited the coarse grid.
         // Spend one diamond at two pixels and one at a single pixel.
         let steps = [16, 8, 4].into_iter().skip(usize::from(projected));

@@ -988,7 +988,7 @@ impl Picture {
             };
             // Only screen a two-way intra/inter choice. Preserve all
             // inter contests between references, partitions and transforms.
-            if self.search_policy.strategy == crate::tuning::MotionSearch::Projected
+            if self.search_policy.strategy.projected()
                 && qp >= 12
                 && rdo.is_some()
                 && inter_cost > 0
