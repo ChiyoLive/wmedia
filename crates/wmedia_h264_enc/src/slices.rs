@@ -4,6 +4,9 @@ use crate::{CodingTools, Entropy, Error, Picture, References, Trial};
 use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
 use wmedia_h264::{Slice, bits::BitWriter, independent_header, progressive_header};
 
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+pub(crate) mod frames;
+
 enum Display {
     Anchor,
     Intermediate,
@@ -341,7 +344,7 @@ impl Inputs<'_> {
         ];
         let frame = FrameRef::new(layout.size, &planes).ok_or(Error::Range)?;
         let b = matches!(job.kind, Slice::Bidirectional(_));
-        let reference = if matches!(job.kind, Slice::Idr(_)) {
+        let reference = if b || matches!(job.kind, Slice::Idr(_)) {
             None
         } else {
             Some(self.reference.ok_or(Error::Range)?)

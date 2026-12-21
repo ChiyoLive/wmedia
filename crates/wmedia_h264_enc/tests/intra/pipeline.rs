@@ -1,0 +1,411 @@
+//! Check buffered frame ownership, control ordering and independent decoding.
+use super::{compare_decode, size};
+use rayon_core::{ThreadPool, ThreadPoolBuilder};
+use std::sync::Arc;
+use wmedia_core::{
+    Encoder, Frame, FramePool, Output, Session, SubmitError, TimeBase, Timestamp, Yuv420p,
+};
+use wmedia_h264_enc::{
+    CodingTools, EncodingMode, Entropy, Error, H264Encoder, PReferences, RateControl,
+};
+
+const W: u32 = 82;
+const H: u32 = 54;
+const N: usize = 78;
+const RATE: u32 = 180_000;
+
+fn threads(n: usize) -> Arc<ThreadPool> {
+    Arc::new(ThreadPoolBuilder::new().num_threads(n).build().unwrap())
+}
+fn base() -> TimeBase {
+    TimeBase::new(1, 30).unwrap()
+}
+fn abr() -> RateControl {
+    RateControl::Abr {
+        bitrate: RATE,
+        vbv_buffer: RATE / 3,
+    }
+}
+fn open(rate: RateControl, slices: u8) -> H264Encoder {
+    let mut e = H264Encoder::high(
+        size(W, H),
+        base(),
+        base(),
+        53,
+        rate,
+        CodingTools {
+            entropy: Entropy::Cabac,
+            subpixel: true,
+            mode_decision: true,
+            variance_aq: true,
+        },
+        slices.try_into().unwrap(),
+    )
+    .unwrap();
+    e.set_encoding_mode(if matches!(rate, RateControl::Abr { .. }) {
+        EncodingMode::Live
+    } else {
+        EncodingMode::Recording
+    })
+    .unwrap();
+    e.set_rdo(true).unwrap();
+    e.set_mb_tree(!matches!(rate, RateControl::Cqp(_))).unwrap();
+    e.set_max_b_frames(3).unwrap();
+    e.set_p_references(PReferences::Two).unwrap();
+    e.set_b_pyramid(true).unwrap();
+    let mut tuning = e.tuning();
+    tuning.groups.full_span = true;
+    tuning.groups.motion_floor = 0;
+    tuning.groups.pair_qp = [45, 48];
+    tuning.b_prediction.intra8x8 = true;
+    tuning.b_prediction.partition_cost = Some(8);
+    tuning.b_prediction.temporal_direct_min_qp = Some(0);
+    tuning.b_prediction.temporal_8x8 = true;
+    tuning.b_prediction.spatial_probe_percent = Some(90);
+    tuning.b_prediction.deblock = true;
+    tuning.merge_skipped_slices = true;
+    e.set_tuning(tuning).unwrap();
+    e
+}
+
+fn frame(pool: &mut FramePool<Yuv420p>, n: usize) -> Frame<Yuv420p> {
+    let mut f = pool
+        .try_acquire()
+        .expect("published input must be released");
+    let t = if (23..32).contains(&n) { 22 } else { n };
+    for k in 0..3 {
+        let (data, stride) = f.plane_mut(k).unwrap();
+        let shift = usize::from(k != 0);
+        for y in 0..(H as usize >> shift) {
+            for x in 0..(W as usize >> shift) {
+                let p = (x + t) % 40;
+                let v = (p * 5 + y * 3 + ((x / 8 + y / 8) % 3) * 17) % 144;
+                data[y * stride + x] = if k == 0 {
+                    42 + v as u8
+                } else {
+                    100 + (v % 53) as u8
+                };
+            }
+        }
+    }
+    let mut f = f.freeze();
+    f.pts = Some(Timestamp {
+        ticks: pts(n),
+        time_base: base(),
+    });
+    f
+}
+
+fn pts(n: usize) -> i64 {
+    (n * 3 + n / 5) as i64
+}
+
+#[derive(PartialEq, Eq)]
+struct ResultSet {
+    packets: Vec<(i64, i64, bool, u8, Vec<u8>)>,
+    frames: Vec<Vec<u8>>,
+}
+
+fn run(e: &mut H264Encoder, rate: RateControl) -> ResultSet {
+    let ahead = e.encoding_mode().lookahead();
+    let mut sources = FramePool::new(size(W, H), ahead + 1).unwrap();
+    let mut packets = Vec::new();
+    let mut frames = vec![Vec::new(); N];
+    let mut credit = u64::from(RATE / 3);
+    let abr = matches!(rate, RateControl::Abr { .. });
+    let mut reordered = 0;
+    for i in 0..N + ahead {
+        if i < N {
+            if i == 12 || i == 63 {
+                e.request_idr();
+            }
+            if abr && i == 35 {
+                e.set_bitrate(RATE / 2).unwrap();
+            }
+            if abr && i == 52 {
+                e.set_bitrate(RATE).unwrap();
+            }
+            e.send(frame(&mut sources, i)).unwrap();
+            assert_eq!(e.in_flight(), (i + 1).min(ahead + 1));
+        } else if i == N {
+            e.finish().unwrap();
+        }
+        if i < ahead {
+            assert!(matches!(e.receive(), Ok(Output::NeedInput)));
+            assert!(e.reconstruction().is_none());
+            continue;
+        }
+        let Output::Ready(p) = e.receive().unwrap() else {
+            panic!()
+        };
+        let next = packets.len();
+        let dts = p.timing.dts.unwrap();
+        assert_eq!(
+            dts,
+            if next < 2 {
+                next as i64 - 2
+            } else {
+                pts(next - 2)
+            }
+        );
+        let t = (0..N).find(|&k| pts(k) == p.timing.pts.unwrap()).unwrap();
+        assert_eq!(e.in_flight(), (i + 1).min(N) - next - 1);
+        if t != next {
+            reordered += 1;
+        }
+        if matches!(t, 0 | 12 | 63) {
+            assert!(p.flags.random_access);
+        }
+        if abr {
+            let step = |x: usize| {
+                if x < 35 {
+                    0
+                } else if x < 52 {
+                    1
+                } else {
+                    2
+                }
+            };
+            assert_eq!(step(t), step(next));
+            let budget = if step(t) == 1 { RATE / 2 } else { RATE };
+            credit = credit
+                .checked_sub(p.data.len() as u64 * 8)
+                .expect("packet exceeds VBV");
+            credit = (credit + u64::from(budget / 30)).min(u64::from(RATE / 3));
+        }
+        assert!(frames[t].is_empty());
+        for (k, plane) in e.reconstruction().unwrap().iter().enumerate() {
+            let w = W as usize >> usize::from(k != 0);
+            for row in plane.data.chunks_exact(plane.stride) {
+                frames[t].extend_from_slice(&row[..w]);
+            }
+        }
+        assert_eq!(frames[t].len(), (W * H * 3 / 2) as usize);
+        packets.push((
+            pts(t),
+            dts,
+            p.flags.random_access,
+            e.last_qp().unwrap(),
+            p.data.to_vec(),
+        ));
+        if i < N {
+            assert!(matches!(e.receive(), Ok(Output::NeedInput)));
+        }
+    }
+    assert!(matches!(e.receive(), Ok(Output::End)));
+    assert!(reordered > 8);
+    ResultSet { packets, frames }
+}
+
+#[test]
+fn depth_one_matches_serial_and_deeper_queues_are_schedule_independent() {
+    for rate in [RateControl::Crf(29), abr()] {
+        let serial = run(&mut open(rate, 2), rate);
+        let mut a = open(rate, 2);
+        a.set_slice_pool(Some(threads(3)));
+        a.set_frame_pipeline(1).unwrap();
+        assert!(run(&mut a, rate) == serial);
+        a.reset().unwrap();
+        a.set_frame_pipeline(6).unwrap();
+        let expected = run(&mut a, rate);
+        a.reset().unwrap();
+        assert!(run(&mut a, rate) == expected);
+        let one = threads(1);
+        let mut b = open(rate, 2);
+        b.set_slice_pool(Some(one.clone()));
+        b.set_frame_pipeline(6).unwrap();
+        // Wait from a pool thread, with no other worker available.
+        one.install(|| assert!(run(&mut b, rate) == expected));
+    }
+}
+
+#[test]
+fn reset_and_drop_release_unpublished_sources_and_clear_the_dpb() {
+    let mut e = open(abr(), 1);
+    assert_eq!(e.set_frame_pipeline(4), Err(Error::Range));
+    e.set_slice_pool(Some(threads(2)));
+    assert_eq!(e.set_frame_pipeline(11), Err(Error::Range));
+    e.set_frame_pipeline(6).unwrap();
+    let mut pool = FramePool::new(size(W, H), 12).unwrap();
+    for clear in [true, false] {
+        for i in 0..=10 {
+            e.send(frame(&mut pool, i)).unwrap();
+        }
+        assert_eq!(e.set_frame_pipeline(0), Err(Error::Range));
+        assert!(matches!(
+            e.send(frame(&mut pool, 11)),
+            Err(SubmitError::Full(_))
+        ));
+        assert!(matches!(e.receive(), Ok(Output::Ready(_))));
+        e.send(frame(&mut pool, 11)).unwrap();
+        assert!(matches!(e.receive(), Ok(Output::Ready(_))));
+        assert_eq!(e.in_flight(), 10);
+        if clear {
+            e.reset().unwrap();
+            assert_eq!(e.in_flight(), 0);
+            assert_eq!(e.last_qp(), None);
+            assert!(e.reconstruction().is_none());
+        }
+    }
+    drop(e);
+    let _frames: Vec<_> = (0..12).map(|n| frame(&mut pool, n)).collect();
+}
+
+#[test]
+fn failed_head_stays_queued_until_reset() {
+    let mut e = open(
+        RateControl::Abr {
+            bitrate: 3000,
+            vbv_buffer: 100,
+        },
+        1,
+    );
+    e.set_slice_pool(Some(threads(2)));
+    e.set_frame_pipeline(3).unwrap();
+    let mut pool = FramePool::new(size(W, H), 2).unwrap();
+    e.send(frame(&mut pool, 0)).unwrap();
+    e.send(frame(&mut pool, 1)).unwrap();
+    e.finish().unwrap();
+    for _ in 0..2 {
+        assert!(matches!(e.receive(), Err(Error::BufferExceeded)));
+        assert_eq!(e.in_flight(), 2);
+        assert!(e.last_qp().is_none());
+        assert!(e.reconstruction().is_none());
+    }
+    e.reset().unwrap();
+    assert_eq!(e.in_flight(), 0);
+    let _sources = [frame(&mut pool, 0), frame(&mut pool, 1)];
+}
+
+#[test]
+#[ignore = "requires external ffmpeg"]
+fn pipelined_picture_order_and_reconstruction() {
+    for (rate, slices, depth) in [
+        (RateControl::Crf(26), 1, 12),
+        (RateControl::Crf(35), 3, 8),
+        (abr(), 3, 5),
+    ] {
+        let mut e = open(rate, slices);
+        e.set_slice_pool(Some(threads(4)));
+        e.set_frame_pipeline(depth).unwrap();
+        let encoded = run(&mut e, rate);
+        let stream = encoded.packets.into_iter().flat_map(|p| p.4).collect();
+        compare_decode(
+            stream,
+            &encoded.frames.concat(),
+            W as usize,
+            H as usize,
+            &[0],
+            N,
+        );
+    }
+}
+
+// A tight bucket makes a reference picture exceed the available
+// credit. Check both the bit budget and every dependent reconstruction.
+#[test]
+#[ignore = "requires external ffmpeg"]
+fn vbv_replay_reconstructs_children_from_the_accepted_reference() {
+    let rate = RateControl::Abr {
+        bitrate: 60_000,
+        vbv_buffer: 9000,
+    };
+    let mut e = open(rate, 1);
+    e.set_slice_pool(Some(threads(3)));
+    e.set_frame_pipeline(5).unwrap();
+    let mut pool = FramePool::new(size(W, H), 11).unwrap();
+    let mut credit = 9000;
+    let mut stream = Vec::new();
+    let mut frames = vec![Vec::new(); 54];
+    #[cfg(feature = "residual-stats")]
+    let mut retried = false;
+    for n in 0..64 {
+        if n < 54 {
+            e.send(frame(&mut pool, n)).unwrap();
+        } else {
+            e.finish().unwrap();
+        }
+        let Output::Ready(packet) = e.receive().unwrap() else {
+            assert!(n < 10);
+            continue;
+        };
+        let bits = packet.data.len() * 8;
+        assert!(bits <= credit);
+        credit = (credit - bits + 2000).min(9000);
+        let t = (0..54)
+            .find(|&i| packet.timing.pts == Some(pts(i)))
+            .unwrap();
+        #[cfg(feature = "residual-stats")]
+        {
+            let stats = e.picture_stats().unwrap();
+            retried |= stats.retries > 0 && stats.reference && !packet.flags.random_access;
+        }
+        stream.extend_from_slice(&packet.data);
+        for (k, p) in e.reconstruction().unwrap().iter().enumerate() {
+            let w = W as usize >> usize::from(k != 0);
+            for row in p.data.chunks_exact(p.stride) {
+                frames[t].extend_from_slice(&row[..w]);
+            }
+        }
+    }
+    assert_eq!(e.in_flight(), 0);
+    #[cfg(feature = "residual-stats")]
+    assert!(retried);
+    compare_decode(stream, &frames.concat(), W as usize, H as usize, &[0], 54);
+}
+
+#[test]
+fn a_rejected_clock_does_not_pin_the_queue_or_pool() {
+    let workers = threads(2);
+    let mut e = open(abr(), 2);
+    e.set_slice_pool(Some(workers.clone()));
+    e.set_frame_pipeline(4).unwrap();
+    let mut pool = FramePool::new(size(W, H), 1).unwrap();
+    let mut bad = frame(&mut pool, 0);
+    bad.pts = None;
+    assert!(matches!(
+        e.send(bad),
+        Err(SubmitError::Failed(_, Error::Range))
+    ));
+    assert_eq!(e.in_flight(), 0);
+    e.set_frame_pipeline(0).unwrap();
+    e.set_slice_pool(None);
+    assert_eq!(Arc::strong_count(&workers), 1);
+    e.send(frame(&mut pool, 0)).unwrap();
+    e.finish().unwrap();
+    assert!(matches!(e.receive(), Ok(Output::Ready(_))));
+}
+
+#[test]
+fn two_sessions_can_share_a_saturated_pool() {
+    let workers = threads(2);
+    let run_one = || {
+        let mut e = open(RateControl::Crf(29), 3);
+        e.set_slice_pool(Some(workers.clone()));
+        e.set_frame_pipeline(8).unwrap();
+        run(&mut e, RateControl::Crf(29))
+    };
+    let (a, b) = workers.install(|| rayon_core::join(run_one, run_one));
+    assert!(a == b);
+}
+
+#[test]
+fn disabling_reordering_or_reselecting_the_mode_restores_serial_submission() {
+    for change_mode in [false, true] {
+        let mut e = open(abr(), 2);
+        e.set_slice_pool(Some(threads(2)));
+        e.set_frame_pipeline(4).unwrap();
+        if change_mode {
+            e.set_encoding_mode(EncodingMode::Recording).unwrap();
+        } else {
+            e.set_b_frames(false).unwrap();
+            e.set_b_frames(true).unwrap();
+        }
+        e.set_slice_pool(None);
+        let mut pool = FramePool::new(size(W, H), 1).unwrap();
+        e.send(frame(&mut pool, 0)).unwrap();
+        e.finish().unwrap();
+        assert!(matches!(e.receive(), Ok(Output::Ready(_))));
+        assert!(matches!(e.receive(), Ok(Output::End)));
+    }
+}

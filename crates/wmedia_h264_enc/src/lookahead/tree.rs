@@ -232,7 +232,29 @@ pub(crate) struct MotionPath<'a> {
     len: usize,
 }
 
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+pub(crate) struct OwnedMotion {
+    fields: Vec<Vec<Link>>,
+}
+
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+impl OwnedMotion {
+    pub(crate) fn view(&self) -> MotionPath<'_> {
+        MotionPath {
+            len: self.fields.len(),
+            fields: std::array::from_fn(|i| self.fields.get(i).map_or(&[][..], Vec::as_slice)),
+        }
+    }
+}
+
 impl<'a> MotionPath<'a> {
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    pub(crate) fn owned(&self) -> OwnedMotion {
+        OwnedMotion {
+            fields: self.fields[..self.len].iter().map(|f| f.to_vec()).collect(),
+        }
+    }
+
     pub(super) fn new(queue: &'a VecDeque<Entry>, count: usize) -> Self {
         let mut fields: [&[Link]; 4] = [&[]; 4];
         for i in 0..=count {

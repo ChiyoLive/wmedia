@@ -133,18 +133,20 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_MERGE_SKIPPED_SLICES` | Set to `1` to combine adjacent all-skip P bands into one slice at packet assembly. The configured number of slices still determines the parallel work partition. Off when unset |
 | `WMEDIA_BENCH_CONTRAST_AQ` | Set to `1` for larger spatial QP offsets on slices with sustained contrast. Requires variance AQ |
 | `WMEDIA_BENCH_SATD_REFINEMENT` | Test axial quarter samples when whole-block SATD exceeds this multiple of the bit price. Zero tests every nonzero cost after early exits. Requires High profile, subpixel search and mode decision |
-| `WMEDIA_BENCH_B_DEBLOCK` | Set to `1` to filter disposable B pictures inside each slice. Requires B pictures |
-| `WMEDIA_BENCH_B_TEMPORAL` | Minimum slice QP for temporal direct prediction at a disposable midpoint, 0–51. Requires B pictures and RDO. Unset keeps spatial direct prediction |
+| `WMEDIA_BENCH_B_DEBLOCK` | Set to `1` to filter B pictures inside each slice, including reference midpoints. Requires B pictures |
+| `WMEDIA_BENCH_B_TEMPORAL` | Minimum slice QP for temporal direct prediction at an eligible midpoint, 0–51. Requires B pictures and RDO. Unset keeps spatial direct prediction |
 | `WMEDIA_BENCH_B_TEMPORAL_8X8` | Set to `1` to project separate vector pairs per 8×8 quadrant. Requires `WMEDIA_BENCH_B_TEMPORAL` |
 | `WMEDIA_BENCH_B_TEMPORAL_COVERAGE` | Minimum percentage of local non-skipped projections in the future band, 1–100. Requires `WMEDIA_BENCH_B_TEMPORAL`. |
 | `WMEDIA_BENCH_B_SPATIAL_PROBE` | Maximum spatial direct SAD as a percentage of selected motion cost, 1–100. Requires B pictures and RDO. |
-| `WMEDIA_BENCH_B_INTRA` | Set to `1` for an Intra8×8 comparison on disposable B pictures. Requires B pictures and RDO. |
+| `WMEDIA_BENCH_B_INTRA` | Set to `1` for an Intra8×8 comparison on B pictures, including reference midpoints. Requires B pictures and RDO. |
 | `WMEDIA_BENCH_B_PAIR_QP` | Maximum controller QP for conventional and moving Live pairs, e.g. `32,44`. Defaults to `32,40`. Requires Live with B pictures |
 | `WMEDIA_BENCH_B_PARTITION` | Estimated price per additional B partition, requires B pictures |
 | `WMEDIA_BENCH_B_PAN` | Maximum percentage of blocks moving over eight pixels on either axis per step. Add a distance in pixels to check composed anchor paths instead, e.g. `6,24`. Requires temporal AQ and B pictures. Unset disables this limit |
 | `WMEDIA_BENCH_P_SUB` | Estimated price per P subdivision below 8×8, requires RDO |
 | `WMEDIA_BENCH_B_PYRAMID` | Reference midpoint QP offset, requires `-b3` and reserves two initial DTS slots |
+| `WMEDIA_BENCH_B_FULL_SPAN` | Set to `1` to select the longest eligible B group. Requires B pictures |
 | `WMEDIA_BENCH_B_ANCHORS` | Four relative anchor costs in tenths for Recording with `aq-tree-b3-rdo`, default `10,11,16,23` |
+| `WMEDIA_BENCH_FRAME_DEPTH` | Schedule up to this many pictures on the shared pool within the existing lookahead, 1–10 for Live and 1–40 for Recording. Requires B pictures and fixed slice boundaries. Takes precedence over both overlap switches |
 | `WMEDIA_BENCH_OVERLAP` | `1` overlaps independent lookahead analysis on the injected Rayon pool, requires temporal AQ |
 | `WMEDIA_BENCH_PARALLEL_B` | `1` prepares the first B picture's spatial AQ and forward hints during anchor coding. Requires `-b`, `-b2` or `-b3`. Also allows independent disposable B pairs to run together |
 | `WMEDIA_BENCH_B_QP` | Disposable B offset and extra outer offset in a three-B group, e.g. `6,4`. Defaults to `9,0` |

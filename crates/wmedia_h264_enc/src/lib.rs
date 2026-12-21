@@ -83,6 +83,10 @@ pub struct H264Encoder {
     stats: PictureStats,
     id: u16,
     lookahead: Option<Box<lookahead::Lookahead>>,
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    frame_depth: u8,
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    frames: Option<Box<slices::frames::Pipeline>>,
     ready: Option<Packet<Video>>,
     finished: bool,
 }
@@ -93,6 +97,24 @@ enum Branch {
     Middle,
     Left,
     Right,
+}
+
+enum Dispatch {
+    Packet(Packet<Video>),
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    Scheduled {
+        idr: bool,
+    },
+}
+
+impl Dispatch {
+    fn packet(self) -> Result<Packet<Video>, Error> {
+        match self {
+            Self::Packet(packet) => Ok(packet),
+            #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+            Self::Scheduled { .. } => Err(Error::Range),
+        }
+    }
 }
 
 // A B picture has two prediction distances. Only anchors can
@@ -267,17 +289,85 @@ impl H264Encoder {
             stats: PictureStats::default(),
             id: 0,
             lookahead: None,
+            #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+            frame_depth: 0,
+            #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+            frames: None,
             ready: None,
             finished: false,
         })
     }
 
     /// Share an application-owned bounded Rayon pool between sessions.
-    /// Pass None to return to scoped workers. The slice count and bitstream
-    /// are independent of scheduling. Single-slice sessions stay on the caller.
+    /// Pass None to return to scoped workers. An active frame pipeline
+    /// keeps using its current pool until reset. With the pipeline off,
+    /// a single-slice session runs its picture coding on the caller.
     #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
     pub fn set_slice_pool(&mut self, pool: Option<Arc<rayon_core::ThreadPool>>) {
         self.executor.pool = pool;
+    }
+
+    /// Schedule up to `depth` pictures in decoding order on the application
+    /// pool installed by [Self::set_slice_pool]. Zero restores serial frame
+    /// submission. Set this after selecting the buffered High mode and tools.
+    ///
+    /// Jobs share the existing lookahead capacity. A deeper queue leaves
+    /// fewer future inputs for decisions and can change the bitstream.
+    /// A session captures its pool at first input and releases it at reset.
+    /// This takes precedence over the two single-frame overlap options.
+    /// Changing the encoding mode or disabling reordering clears the depth.
+    /// Requires reordered pictures, a fixed slice layout and CRF, CQP or
+    /// ABR. Wall-clock feedback,
+    /// scheduled dependency AQ and reference-based VBV recovery require a
+    /// completed picture at each decision and cannot be combined with this.
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    pub fn set_frame_pipeline(&mut self, depth: u8) -> Result<(), Error> {
+        if self.finished
+            || self.in_flight() != 0
+            || self.last_qp.is_some()
+            || (depth != 0 && !self.can_pipeline(depth))
+        {
+            return Err(Error::Range);
+        }
+        self.frame_depth = depth;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    fn can_pipeline(&self, depth: u8) -> bool {
+        self.executor.pool.is_some()
+            && self.reordered
+            && usize::from(depth) <= self.encoding_mode().lookahead()
+            && (self.rate.is_abr() || self.rate.is_crf() || self.rate.fixed_qp())
+            && self.feedback.target.is_none()
+            && !self.tuning.balance_slices
+            && self.tuning.b_dependency_strength == 0
+            && !self
+                .tuning
+                .vbv_skip
+                .is_some_and(|v| v.reserve_idr || v.after_overflow)
+    }
+
+    fn submitted(&self) -> usize {
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        {
+            self.frames.as_ref().map_or(0, |p| p.len())
+        }
+        #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
+        {
+            0
+        }
+    }
+
+    fn pipelined(&self) -> bool {
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        {
+            self.frames.is_some()
+        }
+        #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
+        {
+            false
+        }
     }
 
     /// Allow independent temporal AQ analysis of the newest input to
@@ -329,7 +419,7 @@ impl H264Encoder {
         }
     }
 
-    /// Slice quantizer of the most recently encoded frame.
+    /// Slice quantizer of the most recently committed frame.
     pub fn last_qp(&self) -> Option<u8> {
         self.last_qp
     }
@@ -354,6 +444,10 @@ impl H264Encoder {
     /// Valid until the next successful encode or reset.
     pub fn reconstruction(&self) -> Option<[Plane<'_>; 3]> {
         self.last_qp?;
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        if let Some(frames) = &self.frames {
+            return frames.planes(&self.joined);
+        }
         let first = self.bands[0].planes(false);
         if self.bands.len() == 1 && self.joined.get().is_none() {
             return Some(first);
@@ -395,12 +489,19 @@ impl H264Encoder {
     fn encode(
         &mut self,
         input: &Frame<Yuv420p>,
+        dts: Option<i64>,
         kind: Slice,
         offset: i8,
         display: u32,
         analysis: Analysis<'_>,
-    ) -> Result<Packet<Video>, Error> {
+    ) -> Result<Dispatch, Error> {
         let pts = Self::pts(self.stream.time_base, input)?;
+        let timing = PacketTiming {
+            pts,
+            dts: if self.reordered { dts } else { pts },
+            duration: None,
+        };
+        let pipeline = self.pipelined();
         let idr = matches!(kind, Slice::Idr(_));
         let (branch, following_b) = match analysis {
             Analysis::Bidirectional(b, ..) => (b, None),
@@ -551,6 +652,19 @@ impl H264Encoder {
                 following_b,
                 job,
             };
+            #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+            if let Some(frames) = &mut self.frames {
+                let retry = slices::frames::Retry {
+                    merge: self.tuning.merge_skipped_slices,
+                    prediction: b_prediction,
+                    skip,
+                    position: self.position,
+                    interval: self.interval,
+                };
+                let task = slices::frames::Input::new(input, plan, nal_header, nominal, retry);
+                frames.submit(timing, task);
+                break;
+            }
             let paired = if prepare && let (Some(p), Some(frame)) = (peer, peer_frame.as_ref()) {
                 let nominal = self.rate.start(frame, false);
                 let qp = if self.rate.fixed_qp() {
@@ -671,15 +785,24 @@ impl H264Encoder {
         if let Some(new) = replacement {
             self.bands = new;
         }
-        self.joined.take();
+        // Picture numbers follow the plan. Physical buffers and rate
+        // credit advance only when their ordered output is accepted.
+        if !pipeline {
+            self.joined.take();
+            self.last_qp = Some(qp);
+        }
         if branch == Branch::Middle {
-            slices::Band::commit_middle(&mut self.bands);
+            if !pipeline {
+                slices::Band::commit_middle(&mut self.bands);
+            }
             self.dpb.commit_middle();
             self.next_reference = (self.next_reference + 1) % 16;
         } else if let References::Bidirectional([_, remaining]) = references {
             let keep = branch == Branch::Left || remaining > 1 || dual;
-            for band in &mut self.bands {
-                band.present_b(keep)
+            if !pipeline {
+                for band in &mut self.bands {
+                    band.present_b(keep)
+                }
             }
             if !keep {
                 self.dpb.retire_older()
@@ -687,10 +810,14 @@ impl H264Encoder {
         } else if matches!(kind, Slice::Disposable(_)) {
             // Retain a diagnostic copy across retries, without replacing
             // the pre-flash reference used for the next prediction.
-            self.joined.get_or_init(|| self.gather(true));
+            if !pipeline {
+                self.joined.get_or_init(|| self.gather(true));
+            }
         } else {
             let keep = !idr && (dual || display > self.position);
-            slices::Band::commit(&mut self.bands, keep);
+            if !pipeline {
+                slices::Band::commit(&mut self.bands, keep);
+            }
             self.dpb.commit(picture, keep);
             self.next_reference = if idr {
                 1
@@ -699,22 +826,21 @@ impl H264Encoder {
             };
         }
         self.prepared_b = next;
-        self.last_qp = Some(qp);
         if idr {
             self.id = self.id.wrapping_add(1);
             self.position = 0;
         }
         self.position = (self.position + 1) % self.interval;
-        Ok(Packet {
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        if pipeline {
+            return Ok(Dispatch::Scheduled { idr });
+        }
+        Ok(Dispatch::Packet(Packet {
             stream: self.stream.clone(),
             data: data.into(),
-            timing: PacketTiming {
-                pts,
-                dts: pts,
-                duration: None,
-            },
+            timing,
             flags: PacketFlags { random_access: idr },
-        })
+        }))
     }
 }
 
@@ -725,6 +851,10 @@ impl Session for H264Encoder {
         Ok(())
     }
     fn reset(&mut self) -> Result<(), Error> {
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        {
+            self.frames = None;
+        }
         self.ready = None;
         self.prepared_b = None;
         if let Some(queue) = &mut self.lookahead {
@@ -751,13 +881,18 @@ impl Encoder for H264Encoder {
         if self.finished {
             return Err(SubmitError::Finished(frame));
         }
-        if self.ready.is_some() || self.lookahead.as_ref().is_some_and(|l| l.full()) {
+        if self.ready.is_some()
+            || self
+                .lookahead
+                .as_ref()
+                .is_some_and(|l| l.full(self.submitted()))
+        {
             return Err(SubmitError::Full(frame));
         }
         if frame.view().size() != self.stream.media {
             return Err(SubmitError::Unsupported(frame));
         }
-        if let Some(queue) = &mut self.lookahead {
+        if let Some(queue) = &self.lookahead {
             let pts = match Self::pts(self.stream.time_base, &frame) {
                 Ok(t) => t,
                 Err(error) => return Err(SubmitError::Failed(frame, error)),
@@ -773,9 +908,23 @@ impl Encoder for H264Encoder {
             } else {
                 None
             };
+            #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+            if self.frame_depth != 0 && self.frames.is_none() {
+                if !self.can_pipeline(self.frame_depth) {
+                    return Err(SubmitError::Failed(frame, Error::Range));
+                }
+                let pool = self.executor.pool.as_ref().unwrap().clone();
+                self.frames = Some(Box::new(slices::frames::Pipeline::new(
+                    self,
+                    pool,
+                    self.frame_depth.into(),
+                )));
+            }
+            let pipeline = self.pipelined();
+            let queue = self.lookahead.as_mut().expect("selected lookahead");
             let plan =
                 self.reordered && self.rate.is_crf() && self.rdo == Some(EncodingMode::Recording);
-            let overlap = self.parallel_lookahead && self.feedback.target.is_none();
+            let overlap = !pipeline && self.parallel_lookahead && self.feedback.target.is_none();
             #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
             let overlap = overlap
                 && self
@@ -783,14 +932,14 @@ impl Encoder for H264Encoder {
                     .pool
                     .as_ref()
                     .is_some_and(|pool| pool.current_num_threads() > 1);
-            queue.push(
-                frame,
-                std::mem::take(&mut self.force),
-                [pts, dts],
-                &self.tuning,
-                plan,
-                overlap,
-            );
+            let force = std::mem::take(&mut self.force);
+            let push = || queue.push(frame, force, [pts, dts], &self.tuning, plan, overlap);
+            #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+            if let Some(frames) = &self.frames {
+                frames.pool.install(push);
+                return Ok(());
+            }
+            push();
             return Ok(());
         }
         let kind = if self.force || self.position == 0 {
@@ -798,24 +947,28 @@ impl Encoder for H264Encoder {
         } else {
             Slice::Predicted(self.next_reference)
         };
-        match self.encode(
-            &frame,
-            kind,
-            0,
-            if matches!(kind, Slice::Idr(_)) {
-                0
-            } else {
-                self.position
-            },
-            Analysis::Anchor {
-                following_b: None,
-                search: self.effective_motion_tuning(),
-                temporal: None,
-                path: None,
-                stationary: false,
-                feedback_delta: 0,
-            },
-        ) {
+        match self
+            .encode(
+                &frame,
+                None,
+                kind,
+                0,
+                if matches!(kind, Slice::Idr(_)) {
+                    0
+                } else {
+                    self.position
+                },
+                Analysis::Anchor {
+                    following_b: None,
+                    search: self.effective_motion_tuning(),
+                    temporal: None,
+                    path: None,
+                    stationary: false,
+                    feedback_delta: 0,
+                },
+            )
+            .and_then(Dispatch::packet)
+        {
             Ok(packet) => {
                 self.force = false;
                 self.ready = Some(packet);

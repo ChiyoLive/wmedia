@@ -3,6 +3,8 @@ use super::{Analysis, Error, Frame, H264Encoder, Output, Packet, Slice, Video, Y
 use std::collections::VecDeque;
 mod tree;
 pub(crate) use tree::MotionPath;
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+pub(crate) use tree::OwnedMotion;
 
 /// Frame buffering policy, independent of profile and search effort.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -194,8 +196,8 @@ pub(super) struct Lookahead {
 }
 
 impl Lookahead {
-    pub fn full(&self) -> bool {
-        self.queue.len() > self.mode.lookahead()
+    pub fn full(&self, submitted: usize) -> bool {
+        self.queue.len() + submitted > self.mode.lookahead()
     }
 
     // Reserve decode slots in display order. A pair exchanges frame ownership
@@ -327,6 +329,30 @@ impl Lookahead {
     }
 
     pub fn receive(&mut self, encoder: &mut H264Encoder) -> Result<Output<Packet<Video>>, Error> {
+        if !encoder.finished && !self.full(encoder.submitted()) {
+            return Ok(Output::NeedInput);
+        }
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        if let Some(pipeline) = &encoder.frames {
+            let pool = pipeline.pool.clone();
+            pool.install(|| self.schedule(encoder))?;
+            let ready = encoder.frames.as_mut().unwrap().take(
+                &mut encoder.rate,
+                #[cfg(feature = "residual-stats")]
+                &mut encoder.stats,
+            )?;
+            return Ok(if let Some((packet, qp)) = ready {
+                encoder.joined.take();
+                encoder.last_qp = Some(qp);
+                Output::Ready(packet)
+            } else {
+                Output::End
+            });
+        }
+        if self.queue.is_empty() {
+            return Ok(Output::End);
+        }
+
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         if let Some(options) = self.deferred.take() {
             let frame = self.queue.back().expect("full queue").frame.clone();
@@ -451,12 +477,55 @@ impl Lookahead {
     }
 
     fn emit(&mut self, encoder: &mut H264Encoder) -> Result<Output<Packet<Video>>, Error> {
-        if !encoder.finished && !self.full() {
-            return Ok(Output::NeedInput);
+        Ok(Output::Ready(self.dispatch(encoder)?.packet()?))
+    }
+
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    fn schedule(&mut self, encoder: &mut H264Encoder) -> Result<(), Error> {
+        let depth = encoder.frames.as_ref().unwrap().depth;
+        while encoder.submitted() < depth && !self.queue.is_empty() {
+            // A rate change belongs to its marked input. A near-repeat
+            // pair updates one controller in two calls. Do not let either
+            // action run ahead of the packet that must precede it.
+            let abr = encoder.rate.is_abr();
+            if abr && encoder.submitted() > 0 && self.pending.is_none() {
+                let head = &self.queue[0];
+                if encoder.position == 0
+                    || head.force
+                    || head.rate.is_some()
+                    || encoder.rate.pair_in_progress()
+                    || encoder
+                        .tuning
+                        .repeat_feedback
+                        .is_some_and(|v| self.repeat_cadence(v.min_change))
+                {
+                    break;
+                }
+            }
+            let forecast = abr && encoder.submitted() > 0;
+            let saved = encoder.rate;
+            if forecast {
+                let Some(projected) = encoder.frames.as_ref().unwrap().projected(saved) else {
+                    break;
+                };
+                encoder.rate = projected;
+            }
+            let result = self.dispatch(encoder);
+            if forecast {
+                encoder.rate = saved;
+            }
+            let crate::Dispatch::Scheduled { idr } = result? else {
+                return Err(Error::Range);
+            };
+            if abr && (idr || encoder.rate.pair_in_progress()) {
+                break;
+            }
         }
-        let Some(head) = self.queue.front() else {
-            return Ok(Output::End);
-        };
+        Ok(())
+    }
+
+    fn dispatch(&mut self, encoder: &mut H264Encoder) -> Result<crate::Dispatch, Error> {
+        let head = self.queue.front().ok_or(Error::Range)?;
         let policy = encoder.tuning;
         let allocation = tree::Allocation::new(&policy, self.mode);
         let origin = if self.tree.is_some() {
@@ -492,8 +561,8 @@ impl Lookahead {
         }
         if let Some((group, remaining)) = self.pending {
             use crate::Branch;
-            // Decode P4, reference B2, B1, B3. Ownership moves only after
-            // the packet fits VBV. Retain each original DTS slot in order.
+            // Decode P4, reference B2, B1, B3. Each input moves to the
+            // frame pipeline or its final output with its original DTS slot.
             let (branch, index, distance) = if encoder.pyramid && group.count == 3 {
                 match remaining {
                     3 => (Branch::Middle, 1, 2),
@@ -509,6 +578,7 @@ impl Lookahead {
                 policy.qp.disposable_offset(group.count, distance)
             };
             let sibling = if remaining == 2
+                && !encoder.pipelined()
                 && encoder.parallel_b
                 && encoder.feedback.target.is_none()
                 && encoder.executor.supports_pair()
@@ -523,8 +593,9 @@ impl Lookahead {
             } else {
                 None
             };
-            let mut packet = encoder.encode(
+            let packet = encoder.encode(
                 &self.queue[index].frame,
+                head.dts,
                 Slice::Bidirectional(encoder.next_reference),
                 origin + offset,
                 group.future.0 - distance as u32,
@@ -540,7 +611,6 @@ impl Lookahead {
                     sibling,
                 ),
             )?;
-            packet.timing.dts = head.dts;
             if index == 1 {
                 self.queue[0].dts = self.queue[1].dts;
             }
@@ -550,7 +620,7 @@ impl Lookahead {
                 tree.input.spare = entry.analysis;
             }
             self.pending = (remaining > 1).then_some((group, remaining - 1));
-            return Ok(Output::Ready(packet));
+            return Ok(packet);
         }
         let future = self.queue.get(1);
         let live = encoder.rdo == Some(EncodingMode::Live) && encoder.rate.is_abr();
@@ -697,13 +767,15 @@ impl Lookahead {
             let path = search
                 .temporal_seed
                 .then(|| MotionPath::new(&self.queue, count));
-            let mut packet = encoder.encode(
+            let packet = encoder.encode(
                 &next.frame,
+                self.queue[0].dts,
                 Slice::Predicted(encoder.next_reference),
                 origin + anchor_offset,
                 group.future.0,
                 Analysis::Anchor {
-                    following_b: (encoder.parallel_b
+                    following_b: (!encoder.pipelined()
+                        && encoder.parallel_b
                         && encoder.feedback.target.is_none()
                         && encoder.executor.supports_pair())
                     .then(|| &self.queue[usize::from(encoder.pyramid && count == 3)].frame),
@@ -714,8 +786,7 @@ impl Lookahead {
                     feedback_delta: 0,
                 },
             )?;
-            packet.timing.dts = self.queue[0].dts;
-            // Rotate only after success. Decode slots follow submission order
+            // After dispatch, decode slots follow submission order
             // even for irregular PTS and partial groups at the end of a GOP.
             for i in 0..count {
                 self.queue[i].dts = self.queue[i + 1].dts;
@@ -726,7 +797,7 @@ impl Lookahead {
             }
             self.previous = Some(anchor.preview);
             self.pending = Some((group, count));
-            return Ok(Output::Ready(packet));
+            return Ok(packet);
         }
         let mut feedback_delta = if live && idr && encoder.last_qp.is_none() {
             policy
@@ -854,8 +925,9 @@ impl Lookahead {
             offset = encoder.rate.still_offset(&head.frame.view());
         }
         let path = (search.temporal_seed && !idr).then(|| MotionPath::new(&self.queue, 0));
-        let mut packet = match encoder.encode(
+        let packet = match encoder.encode(
             &head.frame,
+            head.dts,
             kind,
             origin + offset,
             if idr { 0 } else { encoder.position },
@@ -885,15 +957,11 @@ impl Lookahead {
         ) {
             Ok(packet) => packet,
             Err(error) => {
-                // Accepted frames are owned by the session. Never advance
-                // the queue past an unencodable frame. Reset discards it.
+                // A failed dispatch must leave the input and its control queued.
                 encoder.rate = prior;
                 return Err(error);
             }
         };
-        if encoder.reordered {
-            packet.timing.dts = head.dts;
-        }
         let emitted = self.queue.pop_front().expect("queued input");
         if let Some(tree) = &mut self.tree {
             tree.input.spare = emitted.analysis;
@@ -904,7 +972,7 @@ impl Lookahead {
         if !disposable {
             self.previous = Some(emitted.preview);
         }
-        Ok(Output::Ready(packet))
+        Ok(packet)
     }
 }
 
@@ -925,6 +993,10 @@ impl H264Encoder {
             self.rate.set_bitrate(rate)?;
         }
         self.feedback = Default::default();
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        {
+            self.frame_depth = 0;
+        }
         self.rdo = None;
         self.angular = false;
         self.lookahead = (mode != EncodingMode::ZeroLatency).then(|| {
@@ -1040,7 +1112,12 @@ impl H264Encoder {
         {
             return Err(Error::Range);
         }
-        self.publish_layout(enabled, false, self.p_references)
+        self.publish_layout(enabled, false, self.p_references)?;
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        if !enabled {
+            self.frame_depth = 0;
+        }
+        Ok(())
     }
 
     /// Use a reference midpoint in full three-B groups. Call after
@@ -1079,7 +1156,9 @@ impl H264Encoder {
     pub fn in_flight(&self) -> usize {
         self.lookahead
             .as_ref()
-            .map_or(usize::from(self.ready.is_some()), |l| l.queue.len())
+            .map_or(usize::from(self.ready.is_some()), |l| {
+                l.queue.len() + self.submitted()
+            })
     }
 }
 

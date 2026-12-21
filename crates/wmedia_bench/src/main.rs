@@ -36,6 +36,7 @@ struct Run {
     pyramid: bool,
     parallel_lookahead: bool,
     parallel_b: bool,
+    frame_depth: u8,
     mb_tree: bool,
     rdo: bool,
     angular: bool,
@@ -168,7 +169,11 @@ impl Run {
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         if !matches!(mode, RateControl::Cqp(_))
             && self.slices.is_some_and(|n| {
-                n.get() > 1 || self.workers.get() > 1 || self.parallel_b || self.parallel_lookahead
+                n.get() > 1
+                    || self.workers.get() > 1
+                    || self.parallel_b
+                    || self.parallel_lookahead
+                    || self.frame_depth > 0
             })
         {
             let workers = usize::from(self.workers.get());
@@ -198,11 +203,14 @@ impl Run {
         if self.tuning.motion.older_threshold.is_some() {
             encoder.set_p_references(wmedia_h264_enc::PReferences::Two)?;
         }
-        if self.parallel_b || self.parallel_lookahead {
+        if self.parallel_b || self.parallel_lookahead || self.frame_depth > 0 {
             #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
             {
                 encoder.set_parallel_lookahead(self.parallel_lookahead)?;
                 encoder.set_parallel_b_frames(self.parallel_b)?;
+                if self.frame_depth > 0 {
+                    encoder.set_frame_pipeline(self.frame_depth)?;
+                }
             }
             #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
             return Err("parallel input requires native rayon".into());
@@ -1295,6 +1303,20 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         tuning.groups.anchor_tenths = values.try_into().map_err(|_| "expected four group costs")?;
     }
+    let frame_depth = if let Some(value) = options.remove("WMEDIA_BENCH_FRAME_DEPTH") {
+        let depth = value
+            .to_str()
+            .ok_or("invalid pipeline depth")?
+            .parse::<u8>()?;
+        if depth == 0 || b_frames == 0 || usize::from(depth) > track.lookahead() {
+            return Err(
+                "frame pipeline requires B pictures and a depth within the lookahead".into(),
+            );
+        }
+        depth
+    } else {
+        0
+    };
     let parallel_b = match options.remove("WMEDIA_BENCH_PARALLEL_B") {
         None => false,
         Some(v) if v == "1" && b_frames >= 1 => true,
@@ -1326,14 +1348,15 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
     if let Some(key) = options.keys().next() {
         return Err(format!("unknown benchmark option {key}").into());
     }
-    if parallel_b
+    if frame_depth > 0
+        || parallel_b
         || parallel_lookahead
         || pyramid
         || tuning != Default::default()
         || live_budget.is_some()
     {
         eprintln!(
-            "track tuning={tuning:?} pyramid={pyramid} parallel_lookahead={parallel_lookahead} parallel_b={parallel_b} live_budget={live_budget:?}"
+            "track tuning={tuning:?} pyramid={pyramid} frame_depth={frame_depth} parallel_lookahead={parallel_lookahead} parallel_b={parallel_b} live_budget={live_budget:?}"
         );
     }
     let run = Run {
@@ -1361,6 +1384,7 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         pyramid,
         parallel_lookahead,
         parallel_b,
+        frame_depth,
         mb_tree,
         rdo,
         angular,
@@ -1469,6 +1493,7 @@ fn main() -> Result<()> {
         pyramid: false,
         parallel_lookahead: false,
         parallel_b: false,
+        frame_depth: 0,
         mb_tree: false,
         rdo: false,
         angular: false,
@@ -1547,7 +1572,8 @@ fn main() -> Result<()> {
 // slice. An explicit one-worker budget cannot be honored by that fallback.
 #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
 fn needs_bounded_pool(run: &Run) -> bool {
-    run.workers.get() > 1
+    run.frame_depth > 0
+        || run.workers.get() > 1
         || (run.slices.is_some_and(|n| n.get() > 1)
             && env::var_os("WMEDIA_BENCH_WORKERS").is_some())
 }

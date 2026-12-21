@@ -1115,3 +1115,7 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         );
     }
 }
+
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+#[path = "intra/pipeline.rs"]
+mod pipeline;

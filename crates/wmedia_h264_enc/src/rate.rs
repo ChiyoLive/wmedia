@@ -505,6 +505,28 @@ impl Controller {
 
     // Only commit the controller after the complete access unit fits.
     pub fn accept(&mut self, data: &mut Vec<u8>, qp: u8, all_skip: bool, idr: bool) -> bool {
+        self.charge(data.len(), Some(data), qp, all_skip, idr)
+    }
+
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    pub fn accept_abr(&mut self, bytes: usize, qp: u8, all_skip: bool, idr: bool) -> bool {
+        debug_assert!(self.is_abr());
+        self.charge(bytes, None, qp, all_skip, idr)
+    }
+
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    pub fn pair_in_progress(&self) -> bool {
+        !matches!(self.feedback, AbrFeedback::Single)
+    }
+
+    fn charge(
+        &mut self,
+        size: usize,
+        data: Option<&mut Vec<u8>>,
+        qp: u8,
+        all_skip: bool,
+        idr: bool,
+    ) -> bool {
         let (RateControl::Cbr {
             bitrate,
             vbv_buffer,
@@ -516,7 +538,7 @@ impl Controller {
         else {
             return true;
         };
-        let bits = data.len() as u64 * 8;
+        let bits = size as u64 * 8;
         if bits > self.credit {
             return false;
         }
@@ -605,6 +627,7 @@ impl Controller {
         // Filler data NAL. Carry sub-byte rounding through the buffer.
         if excess != 0 && self.credit - target >= excess.div_ceil(8).max(6) * 8 {
             let bytes = excess.div_ceil(8).max(6);
+            let data = data.expect("CBR filler destination");
             data.extend_from_slice(&[0, 0, 0, 1, 0x0c]);
             data.resize(data.len() + bytes as usize - 6, 0xff);
             data.push(0x80);
