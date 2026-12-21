@@ -1237,16 +1237,27 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         if !mb_tree || b_frames == 0 {
             return Err("B displacement limits require temporal AQ and B pictures".into());
         }
-        use wmedia_h264_enc::tuning::PanLimit;
+        use wmedia_h264_enc::tuning::{PanLimit, StepLimit};
         let text = v.to_str().ok_or("invalid pan limit")?;
-        tuning.groups.pan_limit = Some(match text.split_once(',') {
-            Some((percent, pixels)) => PanLimit::AnchorPath {
+        tuning.groups.pan_limit = Some(match text.split(',').collect::<Vec<_>>().as_slice() {
+            [percent] => PanLimit::PerStep {
+                percent: percent.parse()?,
+            },
+            [percent, pixels] => PanLimit::AnchorPath {
                 percent: percent.parse()?,
                 pixels: pixels.parse()?,
             },
-            None => PanLimit::PerStep {
-                percent: text.parse()?,
-            },
+            [steps, distance, percent, pixels] => {
+                tuning.groups.step_limit = Some(StepLimit {
+                    percent: steps.parse()?,
+                    pixels: distance.parse()?,
+                });
+                PanLimit::AnchorPath {
+                    percent: percent.parse()?,
+                    pixels: pixels.parse()?,
+                }
+            }
+            _ => return Err("expected percent, percent,pixels or two percent,pixels pairs".into()),
         });
     }
     if let Some(v) = options.remove("WMEDIA_BENCH_TREE_ALLOCATION") {

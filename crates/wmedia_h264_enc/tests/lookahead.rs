@@ -954,6 +954,12 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     });
     assert!(e.set_tuning(t).is_err());
     t.groups.pan_limit = Some(PanLimit::PerStep { percent: 100 });
+    t.groups.step_limit = Some(wmedia_h264_enc::tuning::StepLimit {
+        percent: 101,
+        pixels: 24.try_into().unwrap(),
+    });
+    assert!(e.set_tuning(t).is_err());
+    t.groups.step_limit.as_mut().unwrap().percent = 100;
     t.motion.vector_price_cap = 0;
     assert!(e.set_tuning(t).is_err());
     t.motion.vector_price_cap = 8;

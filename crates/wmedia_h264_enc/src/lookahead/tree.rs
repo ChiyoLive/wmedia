@@ -320,15 +320,15 @@ pub(super) struct Field {
 }
 
 impl Field {
-    fn pan_exceeds(&self, percent: u8) -> bool {
+    fn pan_exceeds(&self, percent: u8, pixels: u8) -> bool {
         // One preview sample spans four luma pixels. Ignore matches
         // which could not improve on predicting the local mean.
-        let limit = self.links.len() as u64 * u64::from(percent) / 100;
+        let limit = (self.links.len() as u64 * u64::from(percent) / 100) as usize;
         self.links
             .iter()
-            .filter(|l| l.weight != 0 && l.dx.unsigned_abs().max(l.dy.unsigned_abs()) > 2)
-            .count() as u64
-            > limit
+            .filter(|l| l.weight != 0 && l.dx.unsigned_abs().max(l.dy.unsigned_abs()) > pixels / 4)
+            .nth(limit)
+            .is_some()
     }
 
     pub(super) fn offsets(&self) -> Option<&[i8]> {
@@ -773,13 +773,22 @@ pub(super) fn group_limit(
     // Step limits treat any large jump as evidence. Path limits allow
     // cancellation and count only trajectories supported at every step.
     use crate::tuning::PanLimit;
-    let max_b = match tuning.pan_limit {
-        Some(PanLimit::PerStep { percent }) => queue
+    // A group of k B pictures crosses k+1 steps. A large first or
+    // second step rules out even a single B. Check steps once before
+    // tracing the longer paths through the surviving prefixes.
+    let step_bound = |percent, pixels| {
+        queue
             .iter()
             .take(max_b + 1)
-            .take_while(|e| !e.analysis.pan_exceeds(percent))
+            .take_while(|e| !e.analysis.pan_exceeds(percent, pixels))
             .count()
-            .saturating_sub(1),
+            .saturating_sub(1)
+    };
+    let max_b = tuning
+        .step_limit
+        .map_or(max_b, |s| step_bound(s.percent, s.pixels.get()));
+    let max_b = match tuning.pan_limit {
+        Some(PanLimit::PerStep { percent }) => max_b.min(step_bound(percent, 8)),
         Some(PanLimit::AnchorPath { percent, pixels }) => {
             let cols = (queue[0].frame.view().size().width.get() as usize).div_ceil(16);
             let last = max_b.min(queue.len() - 1).min(remaining as usize);
@@ -918,9 +927,11 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert!(field.pan_exceeds(49));
-        assert!(!field.pan_exceeds(50));
-        assert!(!Field::default().pan_exceeds(0));
+        assert!(field.pan_exceeds(49, 8));
+        assert!(!field.pan_exceeds(50, 8));
+        assert!(field.pan_exceeds(24, 19));
+        assert!(!field.pan_exceeds(0, 20));
+        assert!(!Field::default().pan_exceeds(0, 8));
     }
 
     #[test]
@@ -949,6 +960,83 @@ mod tests {
             len: 2,
         };
         assert!(!reverse.exceeds(4, 0, 1));
+    }
+
+    #[test]
+    fn both_motion_limits_guard_the_entire_group() {
+        use crate::tuning::{GroupTuning, PanLimit, StepLimit};
+        let size = wmedia_core::Video {
+            width: 128.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
+        };
+        let mut pool = wmedia_core::FramePool::new(size, 4).unwrap();
+        let mut queue: VecDeque<_> = (0..4)
+            .map(|_| {
+                let frame = pool.try_acquire().unwrap().freeze();
+                Entry {
+                    preview: super::super::Preview::new(&frame),
+                    frame,
+                    scroll: false,
+                    prefer_intra: false,
+                    force: false,
+                    rate: None,
+                    dts: None,
+                    analysis: Field::default(),
+                }
+            })
+            .collect();
+        let links = |dx: i8| {
+            (0..8)
+                .map(|i| Link {
+                    dx,
+                    dy: 0,
+                    weight: if (0..32).contains(&(4 * i + dx)) {
+                        192
+                    } else {
+                        0
+                    },
+                })
+                .collect::<Vec<_>>()
+        };
+        let path = GroupTuning {
+            full_span: true,
+            pan_limit: Some(PanLimit::AnchorPath {
+                percent: 12,
+                pixels: 48.try_into().unwrap(),
+            }),
+            ..Default::default()
+        };
+        let both = GroupTuning {
+            step_limit: Some(StepLimit {
+                percent: 6,
+                pixels: 24.try_into().unwrap(),
+            }),
+            ..path
+        };
+        // Four steady 16-pixel steps would cross the anchor limit.
+        for entry in &mut queue {
+            entry.analysis.links = links(4);
+        }
+        assert_eq!(group_limit(&queue, 3, 3, both), 2);
+        assert_eq!(group_limit(&queue, 3, 1, both), 1);
+        // A reversal hides two 32-pixel jumps from the net displacement.
+        queue[0].analysis.links = links(8);
+        queue[1].analysis.links = links(-8);
+        assert_eq!(group_limit(&queue, 3, 3, path), 3);
+        assert_eq!(group_limit(&queue, 3, 3, both), 0);
+        // A missing match prevents tracing across the jump. Its own
+        // step still rules out the last B, at any position in the group.
+        for jump in 0..4 {
+            for (i, entry) in queue.iter_mut().enumerate() {
+                entry.analysis.links = if i == jump {
+                    links(-8)
+                } else {
+                    vec![Link::default(); 8]
+                };
+            }
+            assert_eq!(group_limit(&queue, 3, 3, path), 3);
+            assert_eq!(group_limit(&queue, 3, 3, both), jump.saturating_sub(1));
+        }
     }
 
     #[test]

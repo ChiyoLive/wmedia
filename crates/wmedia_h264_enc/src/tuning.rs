@@ -75,6 +75,16 @@ impl PanLimit {
     }
 }
 
+/// Motion allowed between each pair of consecutive inputs in a B group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepLimit {
+    /// Allowed share of long steps in percent, including unmatched blocks
+    /// in the denominator.
+    pub percent: u8,
+    /// A step counts if displacement on either axis exceeds this many pixels.
+    pub pixels: std::num::NonZeroU8,
+}
+
 /// Preview and group costs for adaptive picture scheduling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -90,6 +100,11 @@ pub struct GroupTuning {
     /// Limit long motion to a percentage in 0..=100. Requires temporal AQ.
     /// None disables the displacement check.
     pub pan_limit: Option<PanLimit>,
+    /// Independently limit each adjacent step, including the first and last.
+    /// With an anchor path limit this permits sustained motion while rejecting
+    /// sudden jumps, even if the path reverses or a later match is missing.
+    /// Requires temporal AQ. None adds no restriction.
+    pub step_limit: Option<StepLimit>,
     /// Maximum controller QP for conventional and moving Live ABR pairs.
     pub pair_qp: [u8; 2],
     /// Prefer the longest eligible B group. Still obey motion, cut,
@@ -108,6 +123,7 @@ impl Default for GroupTuning {
             motion_floor: 1,
             live_motion_run: None,
             pan_limit: None,
+            step_limit: None,
             pair_qp: [32, 40],
             full_span: false,
             anchor_tenths: [10, 11, 16, 23],
@@ -1165,6 +1181,7 @@ impl H264Encoder {
             || tuning.dependency_thresholds[0] == 0
             || !tuning.dependency_thresholds.windows(2).all(|w| w[0] < w[1])
             || g.pan_limit.is_some_and(|p| p.percent() > 100)
+            || g.step_limit.is_some_and(|s| s.percent > 100)
             || g.motion_floor > g.reuse_distance
             || g.live_motion_run
                 .is_some_and(|n| usize::from(n.get()) > crate::EncodingMode::Live.lookahead())
