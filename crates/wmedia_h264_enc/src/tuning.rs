@@ -110,6 +110,10 @@ pub struct GroupTuning {
     /// Prefer the longest eligible B group. Still obey motion, cut,
     /// rate, pan and GOP limits. Skips multi-distance cost estimation.
     pub full_span: bool,
+    /// Allow B groups across repeated pictures when temporal analysis
+    /// detects small local changes. In Recording CRF, spend less on
+    /// predictable pictures in these intervals.
+    pub sparse_groups: bool,
     /// P costs in tenths for intervals of one through four, each 1..=255.
     pub anchor_tenths: [u8; 4],
     /// Divide the cheaper one-sided estimate by this nonzero value.
@@ -126,6 +130,7 @@ impl Default for GroupTuning {
             step_limit: None,
             pair_qp: [32, 40],
             full_span: false,
+            sparse_groups: false,
             anchor_tenths: [10, 11, 16, 23],
             b_cost_divisor: 3,
         }

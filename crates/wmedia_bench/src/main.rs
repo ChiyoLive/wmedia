@@ -1318,6 +1318,12 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.groups.full_span = true;
     }
+    if let Some(v) = options.remove("WMEDIA_BENCH_B_SPARSE_GROUPS") {
+        if v != "1" || !mb_tree || b_frames == 0 {
+            return Err("sparse groups require temporal AQ, B pictures and a value of 1".into());
+        }
+        tuning.groups.sparse_groups = true;
+    }
     if let Some(v) = options.remove("WMEDIA_BENCH_B_ANCHORS") {
         if !mb_tree || b_frames != 3 || track != EncodingMode::Recording || !rdo {
             return Err("anchor prices require Recording with aq-tree-b3-rdo".into());

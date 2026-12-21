@@ -388,6 +388,25 @@ impl Lookahead {
             .map(|(a, b)| a.preview.distance(&b.preview))
     }
 
+    // A small moving object may be invisible to the 32×18 preview.
+    // Inspect the motion-compensated residual over one possible group.
+    // Zero or nearly zero throughout means an ordinary run of repeats.
+    fn sparse_peak(&self, remaining: u32) -> f32 {
+        let mut peak = self.queue[0].analysis.prediction_error;
+        for (a, b) in self
+            .queue
+            .iter()
+            .zip(self.queue.iter().skip(1))
+            .take(self.max_b.min(remaining as usize))
+        {
+            if b.force || b.rate.is_some() || a.preview.cut(&b.preview) {
+                break;
+            }
+            peak = peak.max(b.analysis.prediction_error);
+        }
+        peak
+    }
+
     // The arriving picture and three successors must agree with their
     // respective predecessors. A short tail gives insufficient evidence.
     fn sustained_still(&self, remaining: u32) -> bool {
@@ -559,6 +578,8 @@ impl Lookahead {
         {
             search.intra_probe = None;
         }
+        let sparse = policy.groups.sparse_groups && self.tree.is_some() && encoder.reordered;
+        let recording = encoder.rdo == Some(EncodingMode::Recording) && encoder.rate.is_crf();
         if let Some((group, remaining)) = self.pending {
             use crate::Branch;
             // Decode P4, reference B2, B1, B3. Each input moves to the
@@ -572,11 +593,23 @@ impl Lookahead {
             } else {
                 (Branch::Flat, 0, remaining)
             };
-            let offset = if branch == Branch::Middle {
-                policy.qp.reference_b
-            } else {
-                policy.qp.disposable_offset(group.count, distance)
+            // Use the same adjustment for an overlapped sibling as for
+            // its own eventual dispatch, including the right leaf.
+            let adjust = |i: usize, base: i8| {
+                if sparse && recording && self.queue[i].analysis.prediction_error < 1.0 {
+                    (base + 3).min(51)
+                } else {
+                    base
+                }
             };
+            let offset = adjust(
+                index,
+                if branch == Branch::Middle {
+                    policy.qp.reference_b
+                } else {
+                    policy.qp.disposable_offset(group.count, distance)
+                },
+            );
             let sibling = if remaining == 2
                 && !encoder.pipelined()
                 && encoder.parallel_b
@@ -588,7 +621,7 @@ impl Lookahead {
                     frame: &self.queue[1].frame,
                     display: group.future.0 - 1,
                     branch: if layered { Branch::Right } else { Branch::Flat },
-                    offset: origin + policy.qp.disposable_offset(group.count, 1),
+                    offset: origin + adjust(1, policy.qp.disposable_offset(group.count, 1)),
                 })
             } else {
                 None
@@ -652,7 +685,6 @@ impl Lookahead {
                     && head.preview.distance(&n.preview) <= u32::from(policy.groups.reuse_distance)
             })
             .count();
-        let recording = encoder.rdo == Some(EncodingMode::Recording) && encoder.rate.is_crf();
         // A translated picture can remain a valuable predictor even when
         // the fixed grid misses the match. Protect the new anchor only if
         // its first successor is in the same scene and control interval.
@@ -687,8 +719,14 @@ impl Lookahead {
         } else {
             u32::from(policy.groups.reuse_distance)
         };
-        // B prediction needs motion on both sides. A quiet or duplicated
-        // neighbour is cheaper to represent by copying the adjacent anchor.
+        let peak = if sparse {
+            self.sparse_peak(remaining)
+        } else {
+            1.0
+        };
+        let localized = peak > 0.05 && peak < 1.0;
+        // Usually both sides must move. For localized changes, one side
+        // may be a repeat that supplies an accurate one-sided prediction.
         // Never exchange pictures across an IDR, flash, cut or rate step.
         if encoder.reordered
             && encoder
@@ -701,10 +739,10 @@ impl Lookahead {
             && let Some(next) = future
             && !next.force
             && next.rate.is_none()
-            && head.preview.distance(&next.preview) > motion_floor
+            && (localized || head.preview.distance(&next.preview) > motion_floor)
             && !head.preview.cut(&next.preview)
             && let Some(old) = &self.previous
-            && old.distance(&head.preview) > motion_floor
+            && (localized || old.distance(&head.preview) > motion_floor)
             && !old.cut(&next.preview)
             && (!transitions
                 || (old.distance(&head.preview) < LARGE_CHANGE
@@ -714,7 +752,7 @@ impl Lookahead {
         {
             let mut count = 1;
             // A future anchor moves ahead of its disposable pictures.
-            // Never span a rate change, forced cut, flash or stationary pair.
+            // Never span a rate change, forced cut or flash.
             while count < limit.min(remaining as usize) {
                 let Some(later) = self.queue.get(count + 1) else {
                     break;
@@ -725,7 +763,7 @@ impl Lookahead {
                     || current.cut(&later.preview)
                     || (transitions && current.distance(&later.preview) >= LARGE_CHANGE)
                     || old.cut(&later.preview)
-                    || current.distance(&later.preview) <= motion_floor
+                    || (!localized && current.distance(&later.preview) <= motion_floor)
                 {
                     break;
                 }
@@ -744,7 +782,9 @@ impl Lookahead {
             // With two short-term references a paired P can predict
             // past the coarser anchor. Reference B pictures consume a
             // frame_num but do not advance this alternating P policy.
-            let anchor_offset = if recording && self.moving_gop {
+            let anchor_offset = if recording && peak < 1.0 {
+                2
+            } else if recording && self.moving_gop {
                 policy.qp.paired_p[usize::from(!encoder.dpb.recent_even)]
             } else {
                 0
@@ -909,6 +949,9 @@ impl Lookahead {
             disposable = true;
             repeat = true;
             offset = policy.qp_delta as i8;
+        }
+        if recording && peak < 1.0 && !idr && !flash {
+            offset = (offset + 2).min(51);
         }
         let kind = if idr {
             Slice::Idr(encoder.id)

@@ -704,6 +704,76 @@ fn longer_b_groups_preserve_decode_slots_and_stop_before_controls() {
 }
 
 #[test]
+fn sparse_groups_bridge_small_updates_and_respect_forced_boundaries() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let order = |sparse, update, forced| {
+        let mut enc = H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            30,
+            RateControl::Crf(26),
+            CodingTools {
+                entropy: Entropy::Cabac,
+                subpixel: true,
+                mode_decision: true,
+                variance_aq: true,
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        enc.set_encoding_mode(EncodingMode::Recording).unwrap();
+        enc.set_rdo(true).unwrap();
+        enc.set_mb_tree(true).unwrap();
+        enc.set_max_b_frames(3).unwrap();
+        enc.set_b_pyramid(true).unwrap();
+        let mut tuning = enc.tuning();
+        tuning.groups.full_span = true;
+        tuning.groups.sparse_groups = sparse;
+        enc.set_tuning(tuning).unwrap();
+        let mut pool = FramePool::new(size(), 5).unwrap();
+        for i in 0..5 {
+            if forced && i == 3 {
+                enc.request_idr();
+            }
+            let mut f = pool.try_acquire().unwrap();
+            let (data, stride) = f.plane_mut(0).unwrap();
+            for y in 0..18 {
+                for x in 0..32 {
+                    // The only change covers one quarter of one macroblock.
+                    let patch = update && (2..4).contains(&i) && x < 8 && y < 8;
+                    data[y * stride + x] = if x % 8 < 4 { 60 } else { 120 } + 2 * u8::from(patch);
+                }
+            }
+            f.plane_mut(1).unwrap().0.fill(128);
+            f.plane_mut(2).unwrap().0.fill(128);
+            let mut f = f.freeze();
+            f.pts = Some(Timestamp {
+                ticks: i,
+                time_base: time(),
+            });
+            enc.send(f).unwrap();
+        }
+        enc.finish().unwrap();
+        let mut order = Vec::new();
+        for _ in 0..5 {
+            let Output::Ready(packet) = enc.receive().unwrap() else {
+                panic!()
+            };
+            let t = packet.timing.pts.unwrap();
+            assert_eq!(packet.flags.random_access, t == 0 || forced && t == 3);
+            order.push(t);
+        }
+        assert!(matches!(enc.receive().unwrap(), Output::End));
+        order
+    };
+    assert_eq!(order(false, true, false), [0, 1, 2, 3, 4]);
+    assert_eq!(order(true, false, false), [0, 1, 2, 3, 4]);
+    assert_eq!(order(true, true, false), [0, 4, 2, 1, 3]);
+    assert_eq!(order(true, true, true), [0, 2, 1, 3, 4]);
+}
+
+#[test]
 fn small_motion_pairing_respects_mode_rate_control_and_rdo() {
     use wmedia_h264_enc::{CodingTools, Entropy};
     let next = |mode, rate, rdo, [initial, change]: [u8; 2]| {

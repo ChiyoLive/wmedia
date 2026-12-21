@@ -348,6 +348,7 @@ fn pipelined_picture_order_and_reconstruction() {
         let mut e = open(rate, slices);
         let mut tuning = e.tuning();
         tuning.motion.strategy = strategy;
+        tuning.groups.sparse_groups = strategy == MotionSearch::Projected;
         if strategy == MotionSearch::Hierarchical && slices > 1 {
             tuning.temporal_model = TemporalModel::Visibility;
         }

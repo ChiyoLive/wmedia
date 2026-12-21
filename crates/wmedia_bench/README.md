@@ -145,6 +145,7 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_INTER_SEARCH` | `independent` searches both B reference lists separately. `projected` combines regional P search with fractional proposals and early mode decisions. `hierarchical` adds a quarter-resolution P and B motion field and trajectory checks. All three widen the anchor search and require High profile, subpixel motion and mode decision. Unset uses the local search |
 | `WMEDIA_BENCH_P_SUB` | Estimated price per P subdivision below 8×8, requires RDO |
 | `WMEDIA_BENCH_B_PYRAMID` | Reference midpoint QP offset, requires `-b3` and reserves two initial DTS slots |
+| `WMEDIA_BENCH_B_SPARSE_GROUPS` | Set to `1` to allow small local changes to bridge repeated pictures and adapt Recording CRF picture offsets. Requires temporal AQ and B pictures |
 | `WMEDIA_BENCH_B_FULL_SPAN` | Set to `1` to select the longest eligible B group. Requires B pictures |
 | `WMEDIA_BENCH_B_ANCHORS` | Four relative anchor costs in tenths for Recording with `aq-tree-b3-rdo`, default `10,11,16,23` |
 | `WMEDIA_BENCH_FRAME_DEPTH` | Schedule up to this many pictures on the shared pool within the existing lookahead, 1–10 for Live and 1–40 for Recording. Requires B pictures and fixed slice boundaries. Takes precedence over both overlap switches |
