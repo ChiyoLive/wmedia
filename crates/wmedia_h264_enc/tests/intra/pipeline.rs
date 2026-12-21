@@ -263,6 +263,34 @@ fn independent_lists_do_not_depend_on_band_or_frame_scheduling() {
 }
 
 #[test]
+fn b_coefficient_search_requires_pricing_and_is_independent_of_scheduling() {
+    let rate = RateControl::Crf(30);
+    let encode = |enabled, workers| {
+        let mut enc = open(rate, 2);
+        let mut t = enc.tuning();
+        if enabled {
+            t.b_prediction.inter_trellis = true;
+            assert_eq!(enc.set_tuning(t), Err(Error::Range));
+        }
+        t.inter8_rate = 16;
+        t.inter4_trellis = true;
+        t.local_trellis = true;
+        t.motion.strategy = MotionSearch::Hierarchical;
+        enc.set_tuning(t).unwrap();
+        if workers > 0 {
+            enc.set_slice_pool(Some(threads(workers)));
+            enc.set_frame_pipeline(8).unwrap();
+        }
+        run(&mut enc, rate)
+    };
+    let serial = encode(true, 0);
+    assert!(serial != encode(false, 0));
+    for n in [1, 4] {
+        assert!(serial == encode(true, n));
+    }
+}
+
+#[test]
 fn visibility_weights_follow_display_order_across_rate_changes_and_draining() {
     let rate = RateControl::Crf(27);
     let encode = |rate, model, workers| {
@@ -353,6 +381,7 @@ fn pipelined_picture_order_and_reconstruction() {
         (RateControl::Crf(35), 3, 8, MotionSearch::Local),
         (abr(), 3, 5, MotionSearch::Local),
         (RateControl::Crf(31), 1, 8, MotionSearch::Hierarchical),
+        (RateControl::Crf(25), 3, 8, MotionSearch::Hierarchical),
         (RateControl::Crf(28), 2, 8, MotionSearch::Hierarchical),
         (abr(), 2, 5, MotionSearch::Independent),
         (abr(), 2, 5, MotionSearch::Projected),
@@ -361,6 +390,12 @@ fn pipelined_picture_order_and_reconstruction() {
         let mut e = open(rate, slices);
         let mut tuning = e.tuning();
         tuning.motion.strategy = strategy;
+        if rate == RateControl::Crf(25) {
+            tuning.inter8_rate = 16;
+            tuning.inter4_trellis = true;
+            tuning.local_trellis = true;
+            tuning.b_prediction.inter_trellis = true;
+        }
         tuning.groups.sparse_groups = strategy == MotionSearch::Projected;
         if strategy == MotionSearch::Hierarchical && slices > 1 {
             tuning.temporal_model = TemporalModel::Visibility;

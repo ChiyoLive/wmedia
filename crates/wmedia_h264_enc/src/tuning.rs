@@ -733,6 +733,10 @@ pub struct BPrediction {
     /// Let Intra8x8 compete with a whole-block prediction on
     /// B pictures with RDO. Split motion keeps its existing comparison.
     pub intra8x8: bool,
+    /// Price the residual of inter-coded B blocks, including motion
+    /// partitions. Uses the P trellis settings for 8×8 and (optionally)
+    /// 4×4 luma. Requires RDO and a nonzero [Tuning::inter8_rate].
+    pub inter_trellis: bool,
     /// Deblock B pictures within each independent slice, including a
     /// reference midpoint before its children use the reconstructed samples.
     pub deblock: bool,
@@ -760,6 +764,7 @@ impl Default for BPrediction {
             temporal_min_coverage: None,
             spatial_probe_percent: None,
             intra8x8: false,
+            inter_trellis: false,
             deblock: false,
             single: 16,
             bidirectional: 22,
@@ -1119,7 +1124,9 @@ impl H264Encoder {
             || self.last_qp.is_some()
             || self.in_flight() != 0
             || (tuning.intra_trellis && self.rdo.is_none())
-            || ((tuning.inter4_trellis || tuning.local_trellis)
+            || ((tuning.inter4_trellis
+                || tuning.local_trellis
+                || tuning.b_prediction.inter_trellis)
                 && (self.rdo.is_none() || tuning.inter8_rate == 0))
             || (tuning.contrast_aq && !self.tools.variance_aq)
             || !(1..=16).contains(&tuning.motion.diamond_iterations)

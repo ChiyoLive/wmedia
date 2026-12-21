@@ -717,8 +717,11 @@ impl Picture {
                 && self.accept_prediction([past, future], planes, [x, y], &trial, selected, qp);
             let challenger = (shape, block, intra);
             let mut other_score = None;
-            let mut other_pixels = None;
             let measure = whole_pixels.is_some();
+            // The 8×8 inverse transform writes reconstructed samples over
+            // the prediction. A split winner needs its original predictor
+            // if we replay it after scoring the unsplit alternative.
+            let mut other_pixels = (measure && !intra).then_some(trial.pred);
             let start = if measure { cabac.position(w) } else { 0 };
             let saved = (measure || whole_direct && !empty).then(|| cabac.clone());
             loop {
@@ -773,7 +776,7 @@ impl Picture {
                             } else {
                                 super::Basis::Auto
                             },
-                            refine: false,
+                            refine: !intra && job.rdo.is_some() && job.b_prediction.inter_trellis,
                             qp,
                             p_slice: false,
                             neighbours,
@@ -822,8 +825,6 @@ impl Picture {
                             self.y.modes[i..i + 4].fill(2);
                         }
                         intra = false;
-                    } else {
-                        other_pixels = Some(trial.pred);
                     }
                     trial.pred = pixels;
                     shape = Shape::Whole;

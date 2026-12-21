@@ -157,6 +157,8 @@ Under High RDO, `tuning.inter8_rate = 16` enables a two-state coefficient trelli
 
 With that price enabled, `tuning.inter4_trellis = true` extends the search to 4×4 P inter luma. The ordinary quantizer screens out empty blocks. For the rest, the search compares zero, the nearest level and the next smaller magnitude and chooses where to end the scan. The original intra, B and chroma quantizers stay in use.
 
+With RDO and nonzero `inter8_rate`, set `tuning.b_prediction.inter_trellis = true` to extend inter coefficient pricing to both reference and disposable B pictures. Split predictions can use the 8×8 transform. The 4×4 path follows `inter4_trellis`, and `local_trellis` applies the same local bit price as in P pictures. Each trial starts from the original motion predictor so scoring an alternative cannot contaminate a later replay.
+
 With High RDO, `tuning.intra_trellis = true` applies the coefficient search to Intra4×4 and Intra8×8 luma. This works independently of inter pricing. Later blocks can predict from the reconstructed edges. To protect these samples the search uses three quarters of the RDO bit price, reduced further for smooth 8×8 regions. Each group of four 4×4 blocks shares one local price. The final mode contest still measures the full CABAC cost and reconstructed distortion. Intra16×16 and chroma keep their original quantizers.
 
 With the optional `residual-stats` feature, `encoder.residual_bits_q8()` reports the last output's CABAC residual costs in 1/256 bits, ordered as intra Y, inter 4×4 Y, inter 8×8 Y and combined chroma. It returns `None` for CAVLC, before the first output and after reset. This diagnostic excludes block patterns, QP deltas, PCM and NAL overhead.

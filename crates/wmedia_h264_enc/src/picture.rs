@@ -1393,7 +1393,7 @@ impl Picture {
                 && price.is_some()
                 && (basis == Basis::Large
                     || (basis == Basis::Auto
-                        // P partitions cover complete 8×8 quadrants. Test
+                        // These partitions cover complete 8×8 quadrants. Test
                         // residual correlation even across motion boundaries.
                         && (refine || (!p.simple && p.shape == Shape::Whole))
                         && transform8::correlated(trial)))
