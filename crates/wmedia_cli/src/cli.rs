@@ -40,7 +40,7 @@ pub struct Args {
     /// Maximum slices and workers per picture. More slices can change quality
     #[arg(long, default_value_t = 4, value_parser = value_parser!(u8).range(1..=16))]
     pub slices: u8,
-    /// Leave worker placement to Windows even on a hybrid CPU
+    /// Let Windows place slice workers without physical-core or performance-core preferences
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     #[arg(long)]
     pub system_scheduling: bool,

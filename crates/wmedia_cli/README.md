@@ -25,20 +25,23 @@ wmedia input.mov --start 12 --duration 5 --mode zero --bitrate 4M -o target/zero
 
 编码参数取自 [mac-dev3](../wmedia_bench/presets/mac-dev3.json)，在 [preset.rs](src/preset.rs) 中手动配置。评测工具的[整机对照](../wmedia_bench/results/tracks_protocol.md#whole-machine-comparison)单独设置线程和切片。换预设时需重新与 bench 核对。这里的模式只控制编码决策，文件转码不测实时延迟。
 
-## 切片与 Windows 大小核
+## 切片与 Windows 线程调度
 
 原生程序默认用 4 个切片。`--slices 1` 到 `--slices 16` 可调整上限，实际切片数受图像宏块行数限制。多切片时线程池大小等于切片数。增加切片可以提高吞吐，也会改变预测边界、画质和码率。只比较线程调度时请固定切片数。
 
-Windows x64 上，程序从 Windows CPU Sets 读取内核类型和进程允许使用的处理器。检测到不同性能等级时，每个物理核选一个逻辑处理器，优先选当前未停放的线程。性能核足够时，切片线程只在性能核之间调度。切片数超过性能核数量时，加入能效核。仅对本程序创建的切片线程设置亲和性。主线程、外部解码进程和库调用方提供的线程池保持原样。
+Windows x64 上，程序从 Windows CPU Sets 读取核心拓扑和进程允许使用的处理器。每个物理核选一个逻辑处理器，优先选当前未停放的线程。切片线程共享这个集合，由 Windows 在集合内调度。仅对本程序创建的切片线程设置亲和性。主线程、外部解码进程和库调用方提供的线程池保持原样。
 
-物理核不足、单一性能等级、多处理器组、已有进程默认 CPU Sets 或系统查询失败时，沿用系统调度。可用 `--system-scheduling` 主动关闭这一优化。以下命令使用相同的 8 个切片。
+- 同构核心上，优先把切片分到不同物理核，减少 SMT 线程争用。参见 [SER6 Pro 上的调度对照](windows_placement.md)。
+- 大小核上，性能核足够时只用性能核。切片数超过性能核数量时加入能效核。
+
+物理核不足、无需缩小进程允许的集合、多处理器组、已有进程默认 CPU Sets 或拓扑查询失败时，沿用系统调度。可用 `--system-scheduling` 主动关闭这一优化。以下命令使用相同的 8 个切片。
 
 ```powershell
 .\wmedia.exe --mode live --slices 8 input.y4m automatic.264
 .\wmedia.exe --mode live --slices 8 --system-scheduling input.y4m system.264
 ```
 
-可选的 [PGO 构建](../wmedia_bench/results/windows_pgo.md#reproduce-the-optional-build)支持直接训练命令行程序。普通构建也包含大小核调度。[i5-13400F 实测](windows_hybrid.md)分别列出了调度收益和增加切片对吞吐、码率及 VMAF 的影响。
+可选的 [PGO 构建](../wmedia_bench/results/windows_pgo.md#reproduce-the-optional-build)支持直接训练命令行程序。普通构建也包含线程调度优化。[i5-13400F 实测](windows_hybrid.md)分别列出了调度收益和增加切片对吞吐、码率及 VMAF 的影响。
 
 原生多切片 Live 和 Recording 转码普通文件时，主线程在编码当前帧的同时读取下一帧、估计相邻帧运动并统计宏块亮度方差。编码和写出复用原有切片线程池。直接读取 I420、Y4M 和通过 FFmpeg 解码视频均支持。预读最多多占一帧 I420 内存，1920×804 时约 2.21 MiB，另需缩小的亮度图和每帧的宏块统计。编码器的前视深度不变。
 

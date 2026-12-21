@@ -141,7 +141,7 @@ fn worker_placement_preserves_each_slice_layout() {
         args.extend(["--system-scheduling", &system]);
         let b = dir.run(&args);
         assert!(b.status.success(), "{b:?}");
-        assert!(!String::from_utf8_lossy(&b.stderr).contains("hybrid CPU"));
+        assert!(!String::from_utf8_lossy(&b.stderr).contains("slice workers, affinity"));
         assert_eq!(
             fs::read(dir.0.join(normal)).unwrap(),
             fs::read(dir.0.join(system)).unwrap()

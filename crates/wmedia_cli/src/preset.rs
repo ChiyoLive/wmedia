@@ -156,7 +156,7 @@ pub(crate) fn open(
         let builder = if !args.system_scheduling
             && let Some(mask) = super::hybrid::worker_mask(slices)
         {
-            eprintln!("hybrid CPU: {slices} slice workers, affinity {mask:#x}");
+            eprintln!("Windows CPU: {slices} slice workers, affinity {mask:#x}");
             builder.start_handler(move |_| super::hybrid::apply(mask))
         } else {
             builder

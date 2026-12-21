@@ -9,7 +9,11 @@ pub(super) fn worker_mask(workers: u8) -> Option<usize> {
 // SYSTEM_CPU_SET_INFORMATION has a variable record size. Use the stable
 // prefix through AllFlags and skip any future record types or trailing data.
 fn select(mut data: &[u8], allowed: usize, workers: u8) -> Option<usize> {
+    if workers < 2 {
+        return None;
+    }
     let mut cores = BTreeMap::new();
+    let mut seen = 0;
     while !data.is_empty() {
         let len = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
         if len < 8 {
@@ -26,6 +30,10 @@ fn select(mut data: &[u8], allowed: usize, workers: u8) -> Option<usize> {
             return None;
         }
         let bit = 1usize.checked_shl(u32::from(cpu))?;
+        if seen & bit != 0 {
+            return None;
+        }
+        seen |= bit;
         // Reserved sets belong to another process unless AllocatedToTarget
         // is set. Parking is transient and must not hide a whole core class.
         if allowed & bit == 0 || flags & 6 == 2 {
@@ -36,12 +44,13 @@ fn select(mut data: &[u8], allowed: usize, workers: u8) -> Option<usize> {
         let best = cores.entry(core).or_insert(choice);
         *best = choice.min(*best);
     }
-    let fastest = cores.values().map(|&(_, _, class)| class).max()?;
-    if cores.values().all(|&(_, _, class)| class == fastest) {
+    if seen & allowed != allowed {
         return None;
     }
-    // Let Windows balance the workers within the selected cores. Only
-    // include slower cores when the pool outgrows the performance cores.
+    // Even with one efficiency class, workers on SMT siblings compete for
+    // execution resources. Keep one thread per core in the shared mask.
+    // On hybrid systems include slower cores only if the fast cores run out.
+    let fastest = cores.values().map(|&(_, _, class)| class).max()?;
     let mut perf = 0usize;
     let mut physical = 0usize;
     for (_, bit, class) in cores.into_values() {
@@ -53,6 +62,7 @@ fn select(mut data: &[u8], allowed: usize, workers: u8) -> Option<usize> {
     [perf, physical]
         .into_iter()
         .find(|mask| mask.count_ones() >= u32::from(workers))
+        .filter(|&mask| mask != allowed)
 }
 
 pub(super) fn apply(mask: usize) {
@@ -161,13 +171,63 @@ mod tests {
         assert_eq!(select(&sets, 15, 3), Some(7));
         assert_eq!(select(&sets, 15, 4), None);
         assert_eq!(select(&sets, 13, 2), Some(12));
-        assert_eq!(select(&sets, 14, 2), None);
+        // Restricting a hybrid process to the fast cores still leaves SMT.
+        assert_eq!(select(&sets, 14, 2), Some(6));
+    }
+
+    #[test]
+    fn homogeneous_smt_uses_one_allowed_sibling_per_core() {
+        // Neither the logical CPU order nor the core IDs need to be contiguous.
+        let mut sets = [
+            record(3, 7, 0),
+            record(1, 5, 0),
+            record(0, 7, 0),
+            record(2, 5, 0),
+        ]
+        .concat();
+        assert_eq!(select(&sets, 0b1111, 2), Some(0b0011));
+        assert_eq!(select(&sets, 0b1110, 2), Some(0b1010));
+        // A preselected single sibling per core needs no further restriction.
+        assert_eq!(select(&sets, 0b1010, 2), None);
+        assert_eq!(select(&sets, 0b1111, 3), None);
+        assert_eq!(select(&sets, 0b1111, 1), None);
+        // Skip parked siblings when possible and avoid other processes' sets.
+        sets[32 + 19] = 1;
+        sets[64 + 19] = 2;
+        assert_eq!(select(&sets, 0b1111, 2), Some(0b1100));
+    }
+
+    #[test]
+    fn scales_from_fast_cores_to_all_physical_cores() {
+        let mut sets = Vec::new();
+        for cpu in 0..12 {
+            sets.extend(record(cpu, cpu & !1, 1));
+        }
+        for cpu in 12..16 {
+            sets.extend(record(cpu, cpu, 0));
+        }
+        assert_eq!(select(&sets, 0xffff, 4), Some(0x0555));
+        assert_eq!(select(&sets, 0xffff, 6), Some(0x0555));
+        assert_eq!(select(&sets, 0xffff, 8), Some(0xf555));
+        assert_eq!(select(&sets, 0xffff, 10), Some(0xf555));
+        assert_eq!(select(&sets, 0xffff, 11), None);
+        assert_eq!(select(&sets, 0xf000, 4), None);
+        assert_eq!(select(&sets, 0x0fff, 4), Some(0x0555));
+    }
+
+    #[test]
+    fn homogeneous_cpu_without_smt_keeps_system_scheduling() {
+        let sets = [record(0, 0, 0), record(1, 1, 0), record(2, 2, 0)].concat();
+        assert_eq!(select(&sets, 7, 2), None);
+        assert_eq!(select(&sets, 7, 3), None);
     }
 
     #[test]
     fn unusable_records_fall_back_to_windows() {
         let mut sets = [record(0, 0, 1), record(1, 1, 1), record(2, 2, 0)].concat();
         assert_eq!(select(&sets[..70], 7, 2), None);
+        assert_eq!(select(&sets, 15, 2), None);
+        assert_eq!(select(&[sets.clone(), sets.clone()].concat(), 7, 2), None);
         sets[19] = 2;
         assert_eq!(select(&sets, 7, 2), Some(6));
         sets[19] = 6;
