@@ -459,14 +459,16 @@ fn a_rejected_clock_does_not_pin_the_queue_or_pool() {
 #[test]
 fn two_sessions_can_share_a_saturated_pool() {
     let workers = threads(2);
-    let run_one = || {
+    let run_one = |pool| {
         let mut e = open(RateControl::Crf(29), 3);
-        e.set_slice_pool(Some(workers.clone()));
+        e.set_slice_pool(Some(pool));
         e.set_frame_pipeline(8).unwrap();
         run(&mut e, RateControl::Crf(29))
     };
-    let (a, b) = workers.install(|| rayon_core::join(run_one, run_one));
-    assert!(a == b);
+    let serial_bands = run_one(threads(1));
+    let shared = || run_one(workers.clone());
+    let (a, b) = workers.install(|| rayon_core::join(shared, shared));
+    assert!(a == serial_bands && b == serial_bands);
 }
 
 #[test]

@@ -19,11 +19,23 @@ use wmedia_core::{
 };
 use wmedia_h264::{Slice, nal};
 
-type Task = Box<dyn FnOnce() -> Result<Rendered, Error> + Send>;
+struct Task {
+    input: Arc<Input>,
+    job: Job,
+    refs: ReferencesInUse,
+    buffers: Arc<Buffers>,
+    stream: Arc<StreamDesc<Video>>,
+}
+
+// Resolve the graph on a panicking worker too. The caller sees a codec
+// error and can release or reset the session.
+fn guarded<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(Err(Error::Range))
+}
 
 struct Waiting {
     remaining: usize,
-    task: Option<Task>,
+    task: Option<Box<Task>>,
     children: Vec<Arc<Node>>,
 }
 
@@ -41,7 +53,7 @@ impl Node {
             waiting: Mutex::new(Waiting {
                 // A final release by the submitter closes registration.
                 remaining: 1,
-                task: Some(task),
+                task: Some(Box::new(task)),
                 children: Vec::new(),
             }),
             ready: Condvar::new(),
@@ -72,20 +84,22 @@ impl Node {
         };
         let node = self.clone();
         self.pool.spawn_fifo(move || {
-            // A panicking worker must also resolve its dependents. Propagate
-            // a codec error through receive instead of stranding the caller.
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
-                .unwrap_or(Err(Error::Range));
-            let children = {
-                let mut waiting = node.waiting.lock().unwrap();
-                let _ = node.result.set(result);
-                std::mem::take(&mut waiting.children)
-            };
-            node.ready.notify_all();
-            for child in children {
-                child.release();
+            if let Err(e) = guarded(|| task.start(node.clone())) {
+                node.complete(Err(e));
             }
         });
+    }
+
+    fn complete(&self, result: Result<Rendered, Error>) {
+        let children = {
+            let mut waiting = self.waiting.lock().unwrap();
+            let _ = self.result.set(result);
+            std::mem::take(&mut waiting.children)
+        };
+        self.ready.notify_all();
+        for child in children {
+            child.release();
+        }
     }
 
     fn get(&self) -> Result<&Rendered, Error> {
@@ -187,32 +201,116 @@ impl Drop for Rendered {
     }
 }
 
-fn render_bands(
-    dst: &mut [Work],
-    index: usize,
-    refs: [Option<&[Work]>; 3],
-    plan: Plan<'_>,
-) -> Result<(), Error> {
-    if let [band] = dst {
-        let [reference, past, middle] = refs.map(|r| r.map(|v| &v[index].current));
+// Each band owns its work buffer. A worker that finishes a band can
+// immediately pick up another picture. The final owner joins the margins
+// and writes NAL units in slice order before releasing any dependants.
+struct Batch {
+    task: Box<Task>,
+    parts: Vec<OnceLock<Result<Work, Error>>>,
+}
+
+impl Task {
+    fn start(self: Box<Self>, node: Arc<Node>) -> Result<(), Error> {
+        let spare = self.buffers.spare.lock().unwrap().pop();
+        let mut bands = spare.unwrap_or_else(|| {
+            self.buffers
+                .layouts
+                .iter()
+                .copied()
+                .map(Layout::allocate)
+                .collect()
+        });
+        let last = bands.pop().ok_or(Error::Range)?;
+        let index = bands.len();
+        let batch = Arc::new(Batch {
+            task: self,
+            parts: (0..=index).map(|_| OnceLock::new()).collect(),
+        });
+        for (i, band) in bands.into_iter().enumerate() {
+            let work = batch.clone();
+            let owner = node.clone();
+            node.pool.spawn_fifo(move || work.run(owner, i, band));
+        }
+        batch.run(node, index, last);
+        Ok(())
+    }
+
+    fn encode(&self, index: usize, mut band: Work) -> Result<Work, Error> {
+        let [a, b, c] = self.refs.each_ref().map(|r| {
+            r.as_ref()
+                .map(|p| p.get().map(|frame| &frame.bands[index].current))
+                .transpose()
+        });
         let inputs = Inputs {
-            reference,
-            past,
-            middle,
+            reference: a?,
+            past: b?,
+            middle: c?,
         };
-        // Every task has its own source. The serial sibling's deferred
-        // analysis is never carried across recycled frame buffers.
+        let frame = self.input.source.view();
+        let path = self.input.path.as_ref().map(|p| p.view());
+        let plan = Plan {
+            frame: &frame,
+            path: path.as_ref(),
+            temporal: self.input.temporal.as_deref(),
+            following_b: None,
+            job: self.job,
+        };
         band.scratch.prepared = false;
         band.encode(inputs, plan)?;
-        return Ok(());
+        Ok(band)
     }
-    let n = dst.len() / 2;
-    let (a, b) = dst.split_at_mut(n);
-    let (left, right) = rayon_core::join(
-        || render_bands(a, index, refs, plan),
-        || render_bands(b, index + n, refs, plan),
-    );
-    left.and(right)
+}
+
+impl Batch {
+    fn run(self: Arc<Self>, node: Arc<Node>, index: usize, band: Work) {
+        let part = guarded(|| self.task.encode(index, band));
+        let _ = self.parts[index].set(part);
+        // Every owner calls into_inner exactly once. Only the last takes
+        // the buffers. Release its input before waking a caller that may
+        // immediately need the same frame pool slot.
+        if let Some(batch) = Arc::into_inner(self) {
+            let result = guarded(move || batch.assemble());
+            node.complete(result);
+        }
+    }
+
+    fn assemble(self) -> Result<Rendered, Error> {
+        let Task {
+            input,
+            job,
+            buffers,
+            stream,
+            ..
+        } = *self.task;
+        let mut bands = self
+            .parts
+            .into_iter()
+            .map(|part| part.into_inner().ok_or(Error::Range)?)
+            .collect::<Result<Vec<_>, _>>()?;
+        if input.header & 0x60 != 0 {
+            for i in 1..bands.len() {
+                let (above, below) = bands.split_at_mut(i);
+                Picture::link_rows(&mut above[i - 1].current, &mut below[0].current);
+            }
+        }
+        if input.retry.merge && job.split {
+            Work::merge_skipped(bands.iter_mut(), job)?;
+        }
+        let mut data = if matches!(job.kind, Slice::Idr(_)) {
+            stream.codec.init_data.to_vec()
+        } else {
+            Vec::new()
+        };
+        data.reserve(bands.iter().map(|b| b.rbsp.len() + 5).sum());
+        for band in bands.iter().filter(|b| !b.rbsp.is_empty()) {
+            nal::append_annex_b(&mut data, input.header, &band.rbsp)?;
+        }
+        Ok(Rendered {
+            buffers,
+            bands,
+            data: data.into(),
+        })
+    }
 }
 
 /// Recompute decisions that depend on the quantizer for a VBV retry.
@@ -267,61 +365,6 @@ impl Input {
             }),
             ..self.job
         }
-    }
-
-    fn render(
-        &self,
-        job: Job,
-        refs: ReferencesInUse,
-        buffers: Arc<Buffers>,
-        stream: &StreamDesc<Video>,
-    ) -> Result<Rendered, Error> {
-        let [a, b, c] = refs
-            .each_ref()
-            .map(|p| p.as_ref().map(|n| n.get()).transpose());
-        let views = [a?, b?, c?].map(|r| r.map(|v| v.bands.as_slice()));
-        let spare = buffers.spare.lock().unwrap().pop();
-        let mut bands = spare.unwrap_or_else(|| {
-            buffers
-                .layouts
-                .iter()
-                .copied()
-                .map(Layout::allocate)
-                .collect()
-        });
-        let frame = self.source.view();
-        let path = self.path.as_ref().map(|p| p.view());
-        let plan = Plan {
-            frame: &frame,
-            path: path.as_ref(),
-            temporal: self.temporal.as_deref(),
-            following_b: None,
-            job,
-        };
-        render_bands(&mut bands, 0, views, plan)?;
-        if self.header & 0x60 != 0 {
-            for i in 1..bands.len() {
-                let (above, below) = bands.split_at_mut(i);
-                Picture::link_rows(&mut above[i - 1].current, &mut below[0].current);
-            }
-        }
-        if self.retry.merge && job.split {
-            Work::merge_skipped(bands.iter_mut(), job)?;
-        }
-        let mut data = if matches!(job.kind, Slice::Idr(_)) {
-            stream.codec.init_data.to_vec()
-        } else {
-            Vec::new()
-        };
-        data.reserve(bands.iter().map(|b| b.rbsp.len() + 5).sum());
-        for band in bands.iter().filter(|b| !b.rbsp.is_empty()) {
-            nal::append_annex_b(&mut data, self.header, &band.rbsp)?;
-        }
-        Ok(Rendered {
-            buffers,
-            bands,
-            data: data.into(),
-        })
     }
 }
 
@@ -495,11 +538,13 @@ impl Pipeline {
     fn spawn(&self, parents: ReferencesInUse, input: &Arc<Input>, mut job: Job) -> Arc<Node> {
         // Actual credit is checked at the ordered commit below.
         job.limit = usize::MAX;
-        let refs = parents.clone();
-        let frame = input.clone();
-        let buffers = self.buffers.clone();
-        let stream = self.stream.clone();
-        let task = Box::new(move || frame.render(job, refs, buffers, &stream));
+        let task = Task {
+            job,
+            refs: parents.clone(),
+            input: input.clone(),
+            buffers: self.buffers.clone(),
+            stream: self.stream.clone(),
+        };
         Node::schedule(self.pool.clone(), &parents, task)
     }
 
