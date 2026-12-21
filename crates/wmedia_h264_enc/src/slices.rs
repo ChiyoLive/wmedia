@@ -377,6 +377,7 @@ impl Inputs<'_> {
             }
             if !b && let Some(r) = reference {
                 current.prepare_motion(planes[0], r, job.stationary);
+                scratch.anchor_guides(current, planes[0], r);
             }
             if job.tools.variance_aq {
                 if b && scratch.prepared {

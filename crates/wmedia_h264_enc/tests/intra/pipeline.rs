@@ -7,6 +7,7 @@ use wmedia_core::{
 };
 use wmedia_h264_enc::{
     CodingTools, EncodingMode, Entropy, Error, H264Encoder, PReferences, RateControl,
+    tuning::MotionSearch,
 };
 
 const W: u32 = 82;
@@ -220,6 +221,34 @@ fn depth_one_matches_serial_and_deeper_queues_are_schedule_independent() {
 }
 
 #[test]
+fn independent_lists_do_not_depend_on_band_or_frame_scheduling() {
+    let rate = RateControl::Crf(27);
+    let mut results = Vec::new();
+    for strategy in [
+        MotionSearch::Local,
+        MotionSearch::Independent,
+        MotionSearch::Hierarchical,
+    ] {
+        let encode = |depth, workers| {
+            let mut enc = open(rate, 1);
+            let mut t = enc.tuning();
+            t.motion.strategy = strategy;
+            enc.set_tuning(t).unwrap();
+            if workers > 0 {
+                enc.set_slice_pool(Some(threads(workers)));
+                enc.set_frame_pipeline(depth).unwrap();
+            }
+            run(&mut enc, rate)
+        };
+        let serial = encode(0, 0);
+        assert!(encode(1, 3) == serial);
+        assert!(encode(8, 1) == encode(8, 4));
+        assert!(results.iter().all(|previous| previous != &serial));
+        results.push(serial);
+    }
+}
+
+#[test]
 fn reset_and_drop_release_unpublished_sources_and_clear_the_dpb() {
     let mut e = open(abr(), 1);
     assert_eq!(e.set_frame_pipeline(4), Err(Error::Range));
@@ -280,12 +309,18 @@ fn failed_head_stays_queued_until_reset() {
 #[test]
 #[ignore = "requires external ffmpeg"]
 fn pipelined_picture_order_and_reconstruction() {
-    for (rate, slices, depth) in [
-        (RateControl::Crf(26), 1, 12),
-        (RateControl::Crf(35), 3, 8),
-        (abr(), 3, 5),
+    for (rate, slices, depth, strategy) in [
+        (RateControl::Crf(26), 1, 12, MotionSearch::Local),
+        (RateControl::Crf(35), 3, 8, MotionSearch::Local),
+        (abr(), 3, 5, MotionSearch::Local),
+        (RateControl::Crf(31), 1, 8, MotionSearch::Hierarchical),
+        (RateControl::Crf(28), 2, 8, MotionSearch::Hierarchical),
+        (abr(), 2, 5, MotionSearch::Independent),
     ] {
         let mut e = open(rate, slices);
+        let mut tuning = e.tuning();
+        tuning.motion.strategy = strategy;
+        e.set_tuning(tuning).unwrap();
         e.set_slice_pool(Some(threads(4)));
         e.set_frame_pipeline(depth).unwrap();
         let encoded = run(&mut e, rate);

@@ -4,6 +4,9 @@ use super::{
     motion::{Mv, Prediction, Shape},
 };
 use crate::slices::Job;
+use crate::tuning::MotionSearch;
+
+mod search;
 
 #[derive(Clone, Copy)]
 pub(super) struct Blend<'a>(&'a Picture, [Motion; 4]);
@@ -101,6 +104,7 @@ impl MotionCost {
 
 #[derive(Default)]
 pub(crate) struct Scratch {
+    search: search::Search,
     row: Vec<Block>,
     filter_row: Vec<[Motion; 4]>,
     hints: Vec<[Mv; 2]>,
@@ -377,6 +381,7 @@ impl Picture {
             row,
             filter_row,
             hints,
+            search,
             prepared,
             ..
         } = scratch;
@@ -417,7 +422,10 @@ impl Picture {
                 pair[1] = shift(future);
                 *slot = pair[0];
             }
+            self.guides.clear();
+            search.prepare(self, planes[0], [past, future], job.branch, distances);
         }
+        let independent = job.search.strategy != MotionSearch::Local;
         let temporal = job.temporal_direct();
         let metric = if job.search.paired_rms {
             Metric::Rms(self.y.dsp)
@@ -521,18 +529,33 @@ impl Picture {
                 direct = Some(probe.pair.mv.map(Some));
                 (probe.pair.mv.map(Some), probe.cost, probe.pair)
             } else {
-                let (mut selected, mut cost, mut pair) = trial.choose(
-                    [past, future],
-                    [x, y],
-                    seed.unwrap_or_default(),
-                    hints[x / super::motion::STRIP],
-                    rates,
-                    inferred.as_ref().map(|p| &p.pair),
-                );
+                let cached = inferred.as_ref().map(|p| &p.pair);
+                let (mut selected, mut cost, mut pair) = if independent {
+                    search.choose(
+                        &mut trial,
+                        search::BlockSearch {
+                            refs: [past, future],
+                            xy: [x, y],
+                            seed: seed.unwrap_or_default(),
+                            rates,
+                            hints,
+                        },
+                        cached,
+                    )
+                } else {
+                    trial.choose(
+                        [past, future],
+                        [x, y],
+                        seed.unwrap_or_default(),
+                        hints[x / super::motion::STRIP],
+                        rates,
+                        cached,
+                    )
+                };
                 // A strip cannot describe a turning object. When the score
                 // exceeds the per-sample threshold, search list 0 and use the
                 // anchor displacement to infer a corresponding list 1 candidate.
-                if cost > u32::from(job.b_prediction.local_search) * 256 {
+                if !independent && cost > u32::from(job.b_prediction.local_search) * 256 {
                     let mv = self
                         .search(past, planes[0], [x, y], job.tools.subpixel, qp, None)
                         .mv[0];
@@ -1028,13 +1051,24 @@ impl LumaTrial {
                 }
             }
         }
-        let pair = Pair::new(vectors, pred);
+        self.combine(rates, Pair::new(vectors, pred), scores, rate)
+    }
+
+    fn combine(
+        &mut self,
+        rates: MotionCost,
+        pair: Pair,
+        scores: [u32; 2],
+        rate: [u32; 2],
+    ) -> (Motion, u32, Pair) {
+        let vectors = pair.mv;
         self.pred = pair.pixels[2];
         let single = [[Some(vectors[0]), None], [None, Some(vectors[1])]];
         let uni_cost = [0, 1].map(|i| scores[i] + rates.direction(single[i]));
         let uni = usize::from(uni_cost[1] < uni_cost[0]);
         let both = vectors.map(Some);
-        let bi = metric.error(&self.src, &self.pred) + rate[0] + rate[1] + rates.direction(both);
+        let bi =
+            rates.metric.error(&self.src, &self.pred) + rate[0] + rate[1] + rates.direction(both);
         if bi <= uni_cost[uni] {
             (both, bi, pair)
         } else {

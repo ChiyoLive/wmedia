@@ -396,10 +396,28 @@ impl Default for SkipRdo {
     }
 }
 
-/// Integer and fractional motion search for P and the B search fallback. Costs are expressed in estimated bits.
+/// Candidate generation for High-profile inter pictures.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MotionSearch {
+    /// Search from strip and neighbour predictions. A difficult B block can
+    /// borrow the P search and project the result onto the other reference.
+    #[default]
+    Local,
+    /// Expand the P search range and search both B lists independently.
+    Independent,
+    /// Also track 32×32 regions and their quadrants at quarter resolution.
+    /// Refine both B predictions against the reconstructed reference pixels.
+    Hierarchical,
+}
+
+/// Integer and fractional motion search. Costs are expressed in estimated bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MotionTuning {
+    /// Inter search strategy. Non-default strategies require High profile,
+    /// quarter-sample motion and macroblock mode decision.
+    pub strategy: MotionSearch,
     /// Extra vertical candidates for High P pictures. Off by default.
     pub scroll: Option<ScrollSearch>,
     /// Reduce work in near-static, low-noise regions. Off by default.
@@ -637,6 +655,7 @@ fn search_tiers_follow_each_slice_attempt_without_relaxing_caps() {
 impl Default for MotionTuning {
     fn default() -> Self {
         Self {
+            strategy: MotionSearch::Local,
             scroll: None,
             quiet: None,
             fast_search_max_qp: None,
@@ -1168,7 +1187,8 @@ impl H264Encoder {
             || tuning.motion.p_vector_rate > 16
             || tuning.motion.skip_qp_discount > 51
             || tuning.motion.skip_rdo_min_qp > 51
-            || (tuning.motion.satd_refinement.is_some()
+            || ((tuning.motion.satd_refinement.is_some()
+                || tuning.motion.strategy != MotionSearch::Local)
                 && !(self.bands[0].high() && self.tools.subpixel && self.tools.mode_decision))
             || tuning
                 .motion

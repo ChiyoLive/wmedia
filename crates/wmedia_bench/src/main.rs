@@ -1104,6 +1104,14 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         };
         tuning.abr = Some(p);
     }
+    if let Some(v) = options.remove("WMEDIA_BENCH_INTER_SEARCH") {
+        use wmedia_h264_enc::tuning::MotionSearch;
+        tuning.motion.strategy = match v.to_str() {
+            Some("independent") => MotionSearch::Independent,
+            Some("hierarchical") => MotionSearch::Hierarchical,
+            _ => return Err("expected independent or hierarchical inter search".into()),
+        };
+    }
     for (name, enabled) in [
         ("WMEDIA_BENCH_SPARSE_HINTS", &mut tuning.motion.sparse_hints),
         (

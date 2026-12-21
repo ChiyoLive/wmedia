@@ -104,6 +104,16 @@ fn vector_cost(mv: Mv, predictor: Mv, price: u32, zero_penalty: i8, sparse: bool
 
 const RANGE: i32 = 16;
 pub(super) const PAN: usize = 48;
+impl crate::tuning::MotionTuning {
+    pub(super) fn reach(&self) -> usize {
+        if self.strategy == crate::tuning::MotionSearch::Local {
+            PAN
+        } else {
+            super::pyramid::REACH
+        }
+    }
+}
+
 impl Picture {
     // Allow large translations in the shared strip search without growing
     // the quadratic local search window on every difficult tile.
@@ -115,7 +125,7 @@ impl Picture {
 
     fn range(&self) -> i32 {
         if self.priced_search() {
-            PAN as i32
+            self.search_policy.reach() as i32
         } else {
             RANGE
         }
@@ -577,6 +587,14 @@ impl Picture {
             evaluate(Mv::default(), &mut best, &mut lowest);
         }
         let hint = self.hints[x / STRIP];
+        if lowest > price * 24
+            && let Some(&v) = self.guides.get(index)
+            && v != hint
+            && v != Mv::default()
+            && v != best
+        {
+            evaluate(v, &mut best, &mut lowest);
+        }
         if self.priced_search()
             && lowest > price * 48
             && let Some(mvs) = reference.motion[index]
@@ -938,7 +956,7 @@ fn projected_motion(
 }
 
 #[inline]
-fn projected_axes(integer: Mv, mut cost: impl FnMut(Mv, usize, u32) -> u32) -> [Mv; 2] {
+pub(super) fn projected_axes(integer: Mv, mut cost: impl FnMut(Mv, usize, u32) -> u32) -> [Mv; 2] {
     let centre = cost(integer, 0, u32::MAX);
     let mut score = centre;
     let mut best = integer;

@@ -283,6 +283,11 @@ Use `H264Encoder::with_tools` with the same arguments as `live` and a final `Cod
 
 Enable `subpixel` to refine the integer winner at half- and quarter-sample offsets. A sparse diamond search nominates a candidate for a full visible-block cost check. The reference path uses six-tap luma filtering with an unrounded diagonal intermediate and bilinear chroma interpolation at eighth-sample resolution. Motion prediction and deblocking use quarter-sample units. Both entropy modes support refinement.
 
+`tuning.motion.strategy` defaults to `MotionSearch::Local`. High profile with `subpixel` and `mode_decision` also accepts two wider searches. Both extend the anchor search to 96 pixels and replace the B-picture local fallback with separate integer and fractional searches on each reference list.
+
+- `Independent` uses a staggered set of samples to select the fractional displacement, then compares forward, backward and blended predictions at full resolution.
+- `Hierarchical` adds a quarter-resolution luma grid. Forward and reverse passes track 32×32 regions and each 16×16 block can refine its own prediction. Bands smaller than 32 pixels on either axis skip this grid. The B search also projects each future 8×8 vector to the intermediate picture, then checks the resulting trajectory against the independent predictions. These hints never change how a decoder infers Direct motion.
+
 Enable `mode_decision` for rate-weighted motion search and SATD comparisons between 16×16, 16×8, 8×16 and 8×8 P partitions. Single-slice Baseline and Main also use the early skip probe, intra mode prices and chroma prediction choices. The encoder tries Intra4×4 on expensive P macroblocks and estimates the cost of dropping weak inter luma residuals. P_Skip still requires its inferred vector and zero coded residual. This is a single-reference approximation with a shared candidate set. It can trade quality for bitrate at the same QP.
 
 With High profile, subpixel search and mode decision, set `tuning.motion.satd_refinement = Some(0)` to test the four axial quarter-sample neighbours of the initial P search result. Skip exact and simple blocks. A positive threshold restricts this work to whole-block SATD above that multiple of the local bit price. Each distinct, in-bounds prediction also competes for the split partitions. The default `None` omits this step.

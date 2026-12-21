@@ -7,6 +7,7 @@ mod decision;
 mod filter;
 mod intra16;
 mod motion;
+mod pyramid;
 use rdo::Basis;
 mod rdo;
 mod skip;
@@ -175,6 +176,8 @@ pub(super) struct Picture {
     subs: Vec<sub::Fine>,
     offsets: Vec<i8>,
     motion: Vec<Option<[Mv; 4]>>,
+    // Coarse P suggestions are never exposed as decoded motion.
+    guides: Vec<Mv>,
     #[cfg(feature = "residual-stats")]
     pub(super) residual_q8: [u64; 4],
     #[cfg(feature = "residual-stats")]
@@ -234,9 +237,9 @@ impl Picture {
         neighbours: [usize; 2],
         search: crate::tuning::MotionTuning,
     ) {
-        let radius = search
-            .scroll
-            .map_or(motion::PAN, |s| usize::from(s.distance));
+        let radius = search.scroll.map_or(search.reach(), |s| {
+            usize::from(s.distance).max(search.reach())
+        });
         // Both chroma planes must cover the same footprint for odd shifts.
         let extra = neighbours.map(|n| n.min(radius.next_multiple_of(2) + 4));
         self.y.set_margins(extra);
@@ -735,6 +738,7 @@ impl Picture {
             hints: vec![Mv::default(); w.div_ceil(motion::STRIP)],
             local_hints: vec![None; w.div_ceil(motion::TILE) * h.div_ceil(motion::TILE)],
             motion: vec![None; w.div_ceil(16) * h.div_ceil(16)],
+            guides: Vec::new(),
             offsets: Vec::new(),
             subs: Vec::new(),
             meta: vec![Meta::default(); w.div_ceil(16) * h.div_ceil(16)],
