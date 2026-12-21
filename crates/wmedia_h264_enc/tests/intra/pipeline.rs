@@ -242,6 +242,7 @@ fn independent_lists_do_not_depend_on_band_or_frame_scheduling() {
         MotionSearch::Independent,
         MotionSearch::Projected,
         MotionSearch::Hierarchical,
+        MotionSearch::Thorough,
     ] {
         let encode = |depth, workers| {
             let mut enc = open(rate, 1);
@@ -380,6 +381,7 @@ fn pipelined_picture_order_and_reconstruction() {
         (RateControl::Crf(26), 1, 12, MotionSearch::Local),
         (RateControl::Crf(35), 3, 8, MotionSearch::Local),
         (abr(), 3, 5, MotionSearch::Local),
+        (RateControl::Crf(33), 3, 8, MotionSearch::Thorough),
         (RateControl::Crf(31), 1, 8, MotionSearch::Hierarchical),
         (RateControl::Crf(25), 3, 8, MotionSearch::Hierarchical),
         (RateControl::Crf(28), 2, 8, MotionSearch::Hierarchical),

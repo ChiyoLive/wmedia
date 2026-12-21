@@ -417,6 +417,15 @@ pub enum MotionSearch {
     /// Also track 32×32 regions and their quadrants at quarter resolution.
     /// Refine both B predictions against the reconstructed reference pixels.
     Hierarchical,
+    /// Track the same regions as Hierarchical and also refine an older
+    /// P reference. With RDO, include Intra16×16 on contested blocks.
+    Thorough,
+}
+
+impl MotionSearch {
+    pub(crate) fn hierarchical(self) -> bool {
+        matches!(self, Self::Hierarchical | Self::Thorough)
+    }
 }
 
 /// Integer and fractional motion search. Costs are expressed in estimated bits.

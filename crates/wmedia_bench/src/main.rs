@@ -1117,8 +1117,13 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         tuning.motion.strategy = match v.to_str() {
             Some("independent") => MotionSearch::Independent,
             Some("projected") => MotionSearch::Projected,
+            Some("thorough") => MotionSearch::Thorough,
             Some("hierarchical") => MotionSearch::Hierarchical,
-            _ => return Err("expected independent, projected or hierarchical inter search".into()),
+            _ => {
+                return Err(
+                    "expected independent, projected, hierarchical or thorough inter search".into(),
+                );
+            }
         };
     }
     for (name, enabled) in [

@@ -649,13 +649,65 @@ impl Picture {
         let predicted = self.partition_predictor(idx, Shape::Whole, 0, [Mv::default(); 4], true);
         let a = recent.mv[0];
         let b = recent.reference.motion[idx].map_or(a, |v| v[0]);
-        let candidates = [
+        let mut candidates = [
             predicted,
             Mv::default(),
             Mv(a.0 + b.0, a.1 + b.1),
             Mv(2 * a.0, 2 * a.1),
             a,
         ];
+        // A long displacement is the sum of two steps, sampled at
+        // different positions. The first step lands in the recent
+        // reference. Only its motion to our older anchor is useful.
+        if self.search_policy.strategy == crate::tuning::MotionSearch::Thorough
+            && bound > price * 80
+        {
+            let previous = recent.reference;
+            let col = (x as i32 * 4 + a.0 + 32).div_euclid(64);
+            let row = (y as i32 * 4 + a.1 + 32).div_euclid(64);
+            let inherited = usize::try_from(row)
+                .ok()
+                .and_then(|row| {
+                    let col = usize::try_from(col).ok().filter(|&c| c < cols)?;
+                    let at = row * cols + col;
+                    previous
+                        .motion
+                        .get(at)
+                        .copied()
+                        .flatten()
+                        .filter(|_| !previous.meta[at].older)
+                        .map(|v| v[0])
+                })
+                .unwrap_or(b);
+            let carried = Mv(a.0 + inherited.0, a.1 + inherited.1);
+            let search = super::list::List {
+                reference: older,
+                source: wmedia_dsp::h264::Plane8::new(
+                    Plane {
+                        data: src.as_flattened(),
+                        stride: 16,
+                    },
+                    16,
+                    16,
+                )
+                .expect("complete macroblock"),
+                origin: [x, y + r.origin],
+                predictor: predicted,
+                direct: None,
+                price: price.min(12),
+            };
+            let refined = search.find(
+                [
+                    predicted,
+                    carried,
+                    Mv::default(),
+                    candidates[2],
+                    candidates[3],
+                ],
+                self.search_policy.strategy,
+            );
+            candidates[2..].fill(refined);
+        }
         let mut best = bound;
         let mut winner = None;
         let mut dst = [[0; 16]; 16];
@@ -867,6 +919,53 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn older_search_composes_motion_at_the_displaced_position() {
+        use crate::tuning::MotionSearch;
+        let size = Video {
+            width: 96.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
+        };
+        let dsp = wmedia_dsp::h264::DspFns::scalar();
+        let mut older = Picture::new(size, dsp);
+        let mut value = 7u32;
+        for sample in older.y.pixels.iter_mut() {
+            value = value.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *sample = (value >> 24) as u8;
+        }
+        let mut recent = Picture::new(size, dsp);
+        let mut current = Picture::new(size, dsp);
+        current.high = true;
+        let source = std::array::from_fn(|row| {
+            let start = (row + older.y.origin) * older.y.stride + 40;
+            older.y.pixels[start..start + 16].try_into().unwrap()
+        });
+        // Start 16 pixels to the right. Only that destination's motion
+        // points the remaining 24 pixels towards the earlier patch.
+        recent.motion[1] = Some([Mv(96, 0); 4]);
+        let find = |current: &Picture, recent: &Picture| {
+            let prediction = Prediction {
+                index: super::super::motion::Reference::Recent,
+                reference: recent,
+                mv: [Mv(64, 0); 4],
+                mvd: [Mv(64, 0); 4],
+                shape: Shape::Whole,
+                skip: Mv::default(),
+                exact_luma: false,
+                simple: false,
+            };
+            current
+                .older_candidate(&older, 0, prediction, &source, 24, 2000)
+                .map(|p| p.mv)
+        };
+        current.search_policy.strategy = MotionSearch::Hierarchical;
+        assert_eq!(find(&current, &recent), None);
+        current.search_policy.strategy = MotionSearch::Thorough;
+        assert_eq!(find(&current, &recent), Some([Mv(160, 0); 4]));
+        recent.meta[1].older = true;
+        assert_eq!(find(&current, &recent), None);
     }
 
     #[test]

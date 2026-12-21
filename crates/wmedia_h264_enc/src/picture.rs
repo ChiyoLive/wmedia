@@ -6,6 +6,7 @@ mod cabac;
 mod decision;
 mod filter;
 mod intra16;
+mod list;
 mod motion;
 mod pyramid;
 use rdo::Basis;
@@ -1014,6 +1015,26 @@ impl Picture {
             } else {
                 None
             };
+            // The shortlist can contain inter, angular intra, and an
+            // older reference. Price Intra16 as a separate candidate,
+            // retaining every candidate selected by the earlier probes.
+            let mut whole_intra = if self.search_policy.strategy
+                == crate::tuning::MotionSearch::Thorough
+                && rdo.is_some()
+                && qp >= 12
+            {
+                let mut trials = [Some(candidate), challenger, spatial].into_iter().flatten();
+                let intra = trials.clone().any(|c| c.inter.is_none());
+                let present = trials.any(|c| c.inter.is_none() && c.basis == Basis::Intra16);
+                (!present && (intra || inter_cost > decision::lambda(qp) * 48)).then_some(
+                    rdo::Candidate {
+                        inter: None,
+                        basis: Basis::Intra16,
+                    },
+                )
+            } else {
+                None
+            };
             // When spatial prediction is the only challenger it often
             // wins this preselected comparison. Visit it last so a win
             // can keep the reconstructed block and the live CABAC state.
@@ -1029,7 +1050,10 @@ impl Picture {
             let keep_last = |last: u64, first: u64| last < first || (!inter_first && last == first);
             let mut best = None;
             let (coded, skip) = loop {
-                let probe = challenger.take().or_else(|| spatial.take());
+                let probe = whole_intra
+                    .take()
+                    .or_else(|| challenger.take())
+                    .or_else(|| spatial.take());
                 let probing = probe.is_some();
                 let choice = probe.unwrap_or(candidate);
                 let pred = choice.inter;
