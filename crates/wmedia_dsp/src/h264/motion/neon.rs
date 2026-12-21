@@ -40,6 +40,8 @@ pub(super) static TABLE: DspFns = DspFns {
     block_error: None,
     luma_cross: Some(luma_cross),
     diamond_costs: Some(diamond_costs),
+    horizontal_sads: None,
+    tile_search: None,
     sparse_search: Some(sparse_search),
     axial_costs: Some(axial_costs),
 };
@@ -843,22 +845,7 @@ fn packed_satd4_matches_scalar_cost() {
         let cost = unsafe { satd4(vld1q_u8(a.as_ptr()), vld1q_u8(b.as_ptr())) };
         assert_eq!(cost, super::super::satd(diff));
     };
-    check([255; 16], [0; 16]);
-    for i in 0..16 {
-        let mut impulse = [0; 16];
-        impulse[i] = 255;
-        check(impulse, [255; 16]);
-    }
-    let mut state = 90531u32;
-    let mut samples = || {
-        std::array::from_fn(|_| {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            (state >> 24) as u8
-        })
-    };
-    for _ in 0..2048 {
-        check(samples(), samples());
-    }
+    super::check_satd4(check);
 }
 
 fn intra4<const SATD: bool>(
@@ -899,10 +886,7 @@ fn intra4<const SATD: bool>(
         let mut score = cost(2, best);
         let mut mode = 2;
         // Preserve scalar tie order, including cross-direction ties.
-        for (m, indices) in [
-            (0, [7, 8, 9, 10, 7, 8, 9, 10, 7, 8, 9, 10, 7, 8, 9, 10]),
-            (1, [5, 5, 5, 5, 4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2]),
-        ] {
+        for (m, indices) in super::INTRA4_AXES {
             let block = vqtbl1q_u8(edge, vld1q_u8(indices.as_ptr()));
             let s = cost(m, block);
             if s < score {
@@ -917,20 +901,7 @@ fn intra4<const SATD: bool>(
             // selects the rounded average of n and n+1 (§8.3.1.2).
             let smooth = vrhaddq_u8(edge, vhaddq_u8(prev, next));
             let table = uint8x16x2_t(smooth, vrhaddq_u8(edge, next));
-            for (m, indices) in [
-                (
-                    3,
-                    [8, 9, 10, 11, 9, 10, 11, 12, 10, 11, 12, 13, 11, 12, 13, 14],
-                ),
-                (
-                    7,
-                    [23, 24, 25, 26, 8, 9, 10, 11, 24, 25, 26, 27, 9, 10, 11, 12],
-                ),
-                (8, [20, 4, 19, 3, 19, 3, 18, 2, 18, 2, 17, 1, 17, 1, 16, 1]),
-                (4, [6, 7, 8, 9, 5, 6, 7, 8, 4, 5, 6, 7, 3, 4, 5, 6]),
-                (5, [22, 23, 24, 25, 6, 7, 8, 9, 5, 22, 23, 24, 4, 6, 7, 8]),
-                (6, [21, 6, 7, 8, 20, 5, 21, 6, 19, 4, 20, 5, 18, 3, 19, 4]),
-            ] {
+            for (m, indices) in super::INTRA4_ANGLES {
                 let block = vqtbl2q_u8(table, vld1q_u8(indices.as_ptr()));
                 let s = cost(m, block);
                 if s < score {

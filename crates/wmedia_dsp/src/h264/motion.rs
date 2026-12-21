@@ -70,9 +70,66 @@ pub enum Sampling {
 type Quadrants = fn(&Luma16, Window<'_>) -> [[i32; 2]; 4];
 type BlockError = fn(Plane8<'_>, Plane8<'_>, Option<(&mut [u8], usize)>, u32) -> u32;
 type DiamondCosts = fn(Plane8<'_>, Window<'_>, usize) -> [u16; 4];
+type HorizontalSads = fn(&[(usize, u8); 256], &[u8], usize, u16) -> Option<[[u16; 2]; 16]>;
+type TileSearch = fn([u8; 16], Window<'_>, u8) -> [i32; 2];
 type SparseSearch = fn([[u8; 4]; 4], Window<'_>) -> [i32; 2];
 type ChromaLevels = fn(&Chroma8, &Chroma8, Quant4, &mut [Block; 4]) -> ([i32; 4], u8);
 type Intra16Levels = fn(&Luma16, &Luma16, Quant4, &mut [Block; 16]) -> (Block, u16);
+
+#[cfg(all(
+    test,
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )
+))]
+fn check_satd4(check: impl Fn([u8; 16], [u8; 16])) {
+    check([255; 16], [0; 16]);
+    for i in 0..16 {
+        let mut impulse = [0; 16];
+        impulse[i] = 255;
+        check(impulse, [255; 16]);
+    }
+    let mut state = 90531u32;
+    let mut samples = || {
+        std::array::from_fn(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        })
+    };
+    for _ in 0..2048 {
+        check(samples(), samples());
+    }
+}
+
+// Intra4x4 in scalar tie order. Axes index the extended edge. Angles
+// index the smoothed edge (0..15) or the half-sample edge (16..31).
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+const INTRA4_AXES: [(u8, [u8; 16]); 2] = [
+    (0, [7, 8, 9, 10, 7, 8, 9, 10, 7, 8, 9, 10, 7, 8, 9, 10]),
+    (1, [5, 5, 5, 5, 4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2]),
+];
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+const INTRA4_ANGLES: [(u8, [u8; 16]); 6] = [
+    (
+        3,
+        [8, 9, 10, 11, 9, 10, 11, 12, 10, 11, 12, 13, 11, 12, 13, 14],
+    ),
+    (
+        7,
+        [23, 24, 25, 26, 8, 9, 10, 11, 24, 25, 26, 27, 9, 10, 11, 12],
+    ),
+    (8, [20, 4, 19, 3, 19, 3, 18, 2, 18, 2, 17, 1, 17, 1, 16, 1]),
+    (4, [6, 7, 8, 9, 5, 6, 7, 8, 4, 5, 6, 7, 3, 4, 5, 6]),
+    (5, [22, 23, 24, 25, 6, 7, 8, 9, 5, 22, 23, 24, 4, 6, 7, 8]),
+    (6, [21, 6, 7, 8, 20, 5, 21, 6, 19, 4, 20, 5, 18, 3, 19, 4]),
+];
 type Intra4Search = fn(&[u8; 16], [u8; 8], [u8; 4], u8, u8, u32) -> (u8, [u8; 16]);
 type Pixels8 = [[u8; 8]; 8];
 type Intra8Angles = fn(&Pixels8, [u8; 16], [u8; 8], u8, u8, u32) -> (u32, u8, Pixels8);
@@ -94,6 +151,8 @@ pub struct DspFns {
     luma_cross: Option<fn(Window<'_>, &mut [Luma16; 5]) -> bool>,
     block_error: Option<BlockError>,
     diamond_costs: Option<DiamondCosts>,
+    horizontal_sads: Option<HorizontalSads>,
+    tile_search: Option<TileSearch>,
     sparse_search: Option<SparseSearch>,
     axial_costs: Option<AxialCosts>,
     luma: fn(Window<'_>) -> Block,
@@ -135,6 +194,8 @@ static SCALAR: DspFns = DspFns {
     luma_cross: None,
     block_error: None,
     diamond_costs: None,
+    horizontal_sads: None,
+    tile_search: None,
     sparse_search: None,
     axial_costs: None,
     luma: luma_block,
@@ -329,6 +390,40 @@ impl DspFns {
     ) -> Option<(u32, u8, Pixels8)> {
         let search = self.intra8_angles?;
         Some(search(src, top, left, corner, predicted, penalty))
+    }
+
+    /// Score 16 successive pairs of positive and negative byte offsets,
+    /// starting at `first`, for 256 (reference index, source sample) pairs.
+    /// Results are capped at `limit`. The caller keeps offsets within each
+    /// visible row. Returns None without a kernel or on a failed read.
+    /// A batch may stop before visiting every sample once all costs reach the cap.
+    #[inline]
+    pub fn horizontal_sads(
+        &self,
+        samples: &[(usize, u8); 256],
+        reference: &[u8],
+        first: usize,
+        limit: u16,
+    ) -> Option<[[u16; 2]; 16]> {
+        self.horizontal_sads?(samples, reference, first, limit)
+    }
+
+    /// Search whole-pixel displacements within ±16 of a visible 16×16 tile.
+    /// Samples are in raster order at coordinates 2, 6, 10 and 14 on each axis.
+    /// Keep the first minimum in raster order strictly below `limit`, or zero
+    /// displacement if none qualifies. Vertical search stops at visible edges.
+    /// Return None without SIMD or without the full horizontal search span.
+    #[inline]
+    pub fn tile_search(
+        &self,
+        samples: [u8; 16],
+        reference: Plane8<'_>,
+        [x, y]: [usize; 2],
+        limit: u8,
+    ) -> Option<[i32; 2]> {
+        let search = self.tile_search?;
+        let window = reference.window([x.checked_sub(16)?, y], 0, 48, 16)?;
+        Some(search(samples, window, limit))
     }
 
     /// Search one 8×8 quadrant with a four-, two- and one-pixel diamond.

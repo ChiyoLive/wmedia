@@ -1,5 +1,7 @@
 # wmedia_bench
 
+The [Windows AVX2 and profile-guided build results](results/windows_pgo.md) separate the effect of the prediction kernels from compiler training, slice count and processor affinity.
+
 The [Recording scene-cut investigation](results/recording_scene_cuts.md) reproduces a missed hard cut with synthetic I420 frames and measures the effect of ending B groups before the cut.
 
 The [Windows follow-up measurements](results/windows_followup/README.md) compare both optimization passes on Ryzen 7 6800H and Core i5-13400F, including the optional P subpartition search.

@@ -171,6 +171,43 @@ fn chroma_dc_is_unrounded_and_only_ac_sets_the_mask() {
 }
 
 #[test]
+fn fractional_sad_uses_only_the_required_rows() {
+    let dsp = DspFns::detect();
+    let scalar = DspFns::scalar();
+    for height in [1, 2, 3, 7, 14, 15, 16] {
+        let input: Vec<_> = (0..(height - 1) * 19 + 16)
+            .map(|i| (i * 29 + 67) as u8)
+            .collect();
+        let src = view(&input, 19, 16, height);
+        // The interior case has exactly the 21 columns and height + 5
+        // rows required by the filter. The corners need edge replication.
+        for stride in [21, 27] {
+            let pixels: Vec<_> = (0..(height + 4) * stride + 21)
+                .map(|i| ((i * 97) ^ (i * i / 19)) as u8)
+                .collect();
+            let reference = view(&pixels, stride, 21, height + 5);
+            for base in [0, 8, 20] {
+                for phase in 1..16 {
+                    let pos = [base + phase % 4, base + phase / 4];
+                    for sampling in [Sampling::Full, Sampling::Staggered] {
+                        let exact = scalar
+                            .luma_sad(src, reference, pos, sampling, u32::MAX)
+                            .unwrap();
+                        for cap in [exact / 2, exact + 1] {
+                            assert_eq!(
+                                dsp.luma_sad(src, reference, pos, sampling, cap),
+                                Some(exact.min(cap)),
+                                "height {height}, stride {stride}, position {pos:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn staggered_cross_requires_complete_blocks_and_halo() {
     let pixels = [255; 22 * 22];
     let source = view(&pixels, 16, 16, 16);
@@ -683,6 +720,122 @@ fn whole_edges_match_line_filter_with_mixed_strengths() {
                             assert_eq!(
                                 src, expected,
                                 "vertical={vertical} chroma={chroma} qp={qp} bs={bs:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn horizontal_sads_match_both_directions_and_unsigned_limits() {
+    let dsp = DspFns::detect();
+    let mut data = vec![0u8; 97 * 256];
+    let mut seed = 71u32;
+    for uniform in [true, false] {
+        if !uniform {
+            for v in &mut data {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *v = (seed >> 24) as u8;
+            }
+        }
+        let samples = std::array::from_fn(|i| {
+            let at = 97 * i + 48;
+            (at, if uniform { 255 } else { data[at - 17] })
+        });
+        for first in [1, 17, 33] {
+            for limit in [0, 1, 192, 32768, u16::MAX] {
+                let scores = dsp.horizontal_sads(&samples, &data, first, limit);
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(scores.is_some(), std::is_x86_feature_detected!("avx2"));
+                let Some(scores) = scores else { continue };
+                for (i, pair) in scores.into_iter().enumerate() {
+                    let d = first + i;
+                    let mut expected = [0u16; 2];
+                    for &(at, v) in &samples {
+                        expected[0] += u16::from(v.abs_diff(data[at + d]));
+                        expected[1] += u16::from(v.abs_diff(data[at - d]));
+                    }
+                    assert_eq!(pair, expected.map(|sum| sum.min(limit)));
+                }
+            }
+        }
+        for (at, first) in [
+            (15, 1),
+            (data.len() - 16, 1),
+            (usize::MAX, 1),
+            (48, usize::MAX),
+        ] {
+            assert_eq!(
+                dsp.horizontal_sads(&[(at, 0); 256], &data, first, 192),
+                None
+            );
+        }
+    }
+}
+
+#[test]
+fn tile_search_matches_raster_order_and_strict_bound() {
+    let dsp = DspFns::detect();
+    let mut seed = 41u32;
+    for stride in [48, 61] {
+        let mut data = vec![0; 47 * stride + 48];
+        for mask in [0, 7, 255] {
+            for v in &mut data {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *v = (seed >> 24) as u8 & mask;
+            }
+            let r = view(&data, stride, 48, 48);
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(
+                dsp.tile_search([0; 16], r, [16, 0], 192).is_some(),
+                std::is_x86_feature_detected!("avx2")
+            );
+            for pos in [[15, 16], [17, 16], [16, 33], [usize::MAX, 0]] {
+                assert_eq!(dsp.tile_search([0; 16], r, pos, 192), None);
+            }
+            let sample = |x: usize, y: usize, i: usize| {
+                data[(y + 2 + i / 4 * 4) * stride + x + 2 + i % 4 * 4]
+            };
+            for y in [0usize, 16, 32] {
+                let first = y.saturating_sub(16);
+                let last = (y + 16).min(32);
+                for (tx, ty) in [(0, first), (31, y), (32, last)] {
+                    let mut src = std::array::from_fn(|i| sample(tx, ty, i));
+                    for limit in [0, 1, 192, 255] {
+                        let Some(mv) = dsp.tile_search(src, r, [16, y], limit) else {
+                            continue;
+                        };
+                        let mut best = [0, 0];
+                        let mut score = u32::from(limit);
+                        for row in first..=last {
+                            for col in 0..=32 {
+                                let sad = src
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, &v)| u32::from(v.abs_diff(sample(col, row, i))))
+                                    .sum::<u32>();
+                                if sad < score {
+                                    score = sad;
+                                    best = [col as i32 - 16, row as i32 - y as i32];
+                                }
+                            }
+                        }
+                        assert_eq!(mv, best);
+                    }
+                    // The rightmost column must also reject an exact tie
+                    // with the initial bound. Only the 193 limit admits it.
+                    if mask == 255 && tx == 32 {
+                        for v in &mut src {
+                            *v = if *v >= 12 { *v - 12 } else { *v + 12 };
+                        }
+                        if let Some(mv) = dsp.tile_search(src, r, [16, y], 192) {
+                            assert_eq!(mv, [0, 0]);
+                            assert_eq!(
+                                dsp.tile_search(src, r, [16, y], 193),
+                                Some([16, ty as i32 - y as i32])
                             );
                         }
                     }

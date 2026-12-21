@@ -348,7 +348,21 @@ impl Component {
             return Mv::default();
         }
         let mut best = Mv::default();
-        let mut limit = 12 * samples.len() as u32;
+        const LIMIT: u8 = 12 * 16;
+        if let Some(reference) = Plane8::new(
+            Plane {
+                data: &self.pixels,
+                stride: self.stride,
+            },
+            self.width,
+            self.height,
+        ) && let Some([dx, dy]) =
+            self.dsp
+                .tile_search(samples.map(|(_, value)| value), reference, [x, y], LIMIT)
+        {
+            return Mv(dx * 4, dy * 4);
+        }
+        let mut limit = u32::from(LIMIT);
         let right = (self.width - x - 16).min(RANGE as usize) as i32;
         let bottom = (self.height - y - 16).min(RANGE as usize) as i32;
         for dy in -RANGE.min(y as i32)..=bottom {
@@ -423,14 +437,35 @@ impl Component {
         };
         let mut best = Mv::default();
         let mut limit = zero / 2;
-        for step in 1..=margin as i32 {
-            for mv in [Mv(0, step), Mv(0, -step), Mv(step, 0), Mv(-step, 0)] {
-                let sad = cost(mv, limit);
-                if sad < limit {
-                    best = mv;
-                    limit = sad;
-                    if sad == 0 {
-                        return Mv(best.0 * 4, best.1 * 4);
+        // Score horizontal displacements in batches without reordering
+        // the vertical and horizontal probes. A later bound can only fall.
+        for base in (0..margin).step_by(16) {
+            let n = (margin - base).min(16);
+            let batch = if n == 16 {
+                self.dsp
+                    .horizontal_sads(&samples, &self.pixels, base + 1, limit as u16)
+            } else {
+                None
+            };
+            for j in 0..n {
+                let step = (base + j + 1) as i32;
+                for (i, mv) in [Mv(0, step), Mv(0, -step), Mv(step, 0), Mv(-step, 0)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let sad = if i >= 2
+                        && let Some(scores) = &batch
+                    {
+                        u32::from(scores[j][i - 2])
+                    } else {
+                        cost(mv, limit)
+                    };
+                    if sad < limit {
+                        best = mv;
+                        limit = sad;
+                        if sad == 0 {
+                            return Mv(best.0 * 4, best.1 * 4);
+                        }
                     }
                 }
             }
@@ -587,16 +622,14 @@ impl Picture {
             }
         }
         // Bounded diamond search. Every candidate covers a complete padded MB.
+        let max_x = 4 * reference.range();
+        let max_y = 4 * reference.vertical_range();
         let integer = |mv: Mv| Mv((mv.0 + 2) & !3, (mv.1 + 2) & !3);
         let evaluate = |mv: Mv, best: &mut Mv, lowest: &mut u32| {
             let mv = integer(mv);
             let rx = (x as i32 + mv.0 / 4) as usize;
             let ry = ((y + r.origin) as i32 + mv.1 / 4) as usize;
-            if rx > r.stride - 16
-                || ry > r.rows - 16
-                || mv.0.abs() > 4 * reference.range()
-                || mv.1.abs() > 4 * reference.vertical_range()
-            {
+            if rx > r.stride - 16 || ry > r.rows - 16 || mv.0.abs() > max_x || mv.1.abs() > max_y {
                 return;
             }
             let bias = vector_cost(mv, predictor, price, self.search_policy.zero_penalty, false);
@@ -698,6 +731,7 @@ impl Picture {
             let at = |field: &[Option<[Mv; 4]>], i: usize, part: usize| {
                 field.get(i).copied().flatten().map(|m| m[part])
             };
+            let mut last = Mv::default();
             for candidate in [
                 right.then(|| at(&reference.motion, index + 1, 0)).flatten(),
                 at(&reference.motion, index + cols, 0),
@@ -715,9 +749,11 @@ impl Picture {
             {
                 if candidate != seed
                     && candidate != integer(hint)
+                    && candidate != last
                     && candidate != best
                     && candidate != Mv::default()
                 {
+                    last = candidate;
                     evaluate(candidate, &mut best, &mut lowest);
                 }
             }
@@ -747,8 +783,8 @@ impl Picture {
                 ];
                 // Score a complete interior diamond in one pass. Keep
                 // candidate order and strict ties identical to the fallback.
-                if a.abs() + step <= 4 * reference.range()
-                    && b.abs() + step <= 4 * reference.vertical_range()
+                if a.abs() + step <= max_x
+                    && b.abs() + step <= max_y
                     && let Some(scores) = r.dsp.diamond_costs(
                         source,
                         coded,
@@ -759,6 +795,12 @@ impl Picture {
                         step as usize / 4,
                     )
                 {
+                    // Vector costs are nonnegative. Reject the entire
+                    // diamond before pricing if no raw SAD can improve it.
+                    let [l, r, u, d] = scores;
+                    if u32::from(l.min(r).min(u.min(d))) >= lowest {
+                        break;
+                    }
                     for (mv, sad) in neighbours.into_iter().zip(scores) {
                         let cost = u32::from(sad)
                             + vector_cost(
@@ -1379,6 +1421,95 @@ fn coherent_motion_requires_neighbours_and_a_full_match_within_budget() {
 }
 
 #[test]
+fn rejected_coarse_diamonds_still_allow_a_one_pixel_move() {
+    use wmedia_dsp::h264::DspFns;
+    let size = wmedia_core::Video {
+        width: 64.try_into().unwrap(),
+        height: 64.try_into().unwrap(),
+    };
+    // The seed is one pixel short. At steps 4 and 2 no raw SAD
+    // improves on it, including the tie at +2. Only +1 is exact.
+    let pixels: Vec<_> = (0..64 * 64).map(|i| ((i % 64 + 1) * 3) as u8).collect();
+    let plane = Plane {
+        data: &pixels,
+        stride: 64,
+    };
+    for dsp in [DspFns::scalar(), DspFns::detect()] {
+        let mut reference = Picture::new(size, dsp);
+        let mut current = Picture::new(size, dsp);
+        for (i, v) in reference.y.pixels.iter_mut().enumerate() {
+            *v = (i % 64 * 3) as u8;
+        }
+        for priced in [false, true] {
+            reference.mode_decision = priced;
+            current.mode_decision = priced;
+            current.search_policy.zero_penalty = 0;
+            let pred = current.search(&reference, plane, [32, 32], Subpixel::Off, 20, None);
+            assert_eq!(pred.mv, [Mv(4, 0); 4]);
+        }
+    }
+}
+
+#[test]
+fn batch_search_matches_scalar_with_aliasing_seeds_and_signed_penalties() {
+    use wmedia_dsp::h264::DspFns;
+    let size = wmedia_core::Video {
+        width: 96.try_into().unwrap(),
+        height: 80.try_into().unwrap(),
+    };
+    let mut seed = 101u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    let mut reference = Picture::new(size, DspFns::scalar());
+    let mut current = Picture::new(size, DspFns::scalar());
+    reference.high = true;
+    current.high = true;
+    for v in reference.y.pixels.iter_mut() {
+        *v = next() / 2;
+    }
+    let mut pixels = vec![0; 99 * 79 + 96];
+    for (y, row) in pixels.chunks_mut(99).enumerate() {
+        for (x, v) in row[..96].iter_mut().enumerate() {
+            let pos = y * 96 + (x + 5) % 96;
+            *v = reference.y.pixels[pos] + next() / 32;
+        }
+    }
+    let plane = Plane {
+        data: &pixels,
+        stride: 99,
+    };
+    let index = 2 * 6 + 2;
+    // The collocated right and bottom neighbours both round to +5.
+    // The same seed occurs again to the left of the current block.
+    reference.motion[index + 1] = Some([Mv(19, 0); 4]);
+    reference.motion[index + 6] = Some([Mv(21, 1); 4]);
+    current.motion[index - 1] = Some([Mv(20, 0); 4]);
+    current.motion[index - 6] = Some([Mv(1, 0); 4]);
+    current.motion[index - 5] = Some([Mv(-1, 1); 4]);
+    for penalty in [-5, 0, 3] {
+        current.search_policy.zero_penalty = penalty;
+        for projected in [false, true] {
+            current.search_policy.projected_refinement = projected;
+            for pos in [[32, 32], [0, 0], [80, 64]] {
+                let [a, b] = [DspFns::scalar(), DspFns::detect()].map(|dsp| {
+                    current.y.dsp = dsp;
+                    reference.y.dsp = dsp;
+                    current.local_hints.fill(None);
+                    let p = current.search(&reference, plane, pos, Subpixel::Search, 27, None);
+                    (p.mv, p.mvd, p.simple, p.exact_luma)
+                });
+                assert_eq!(a, b);
+                if pos == [32, 32] {
+                    assert_eq!(a.0, [Mv(20, 0); 4]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn fractional_trial_matches_uncached_search_and_prediction() {
     use super::LumaTrial;
     use wmedia_dsp::h264::DspFns;
@@ -1496,7 +1627,91 @@ fn axis_search_keeps_quiet_cutoff_and_first_exact_tie() {
             data: &pixels,
             stride: 100,
         };
-        assert_eq!(reference.y.axis_shift(plane, 0, 96, 48), expected);
+        for dsp in [
+            wmedia_dsp::h264::DspFns::scalar(),
+            wmedia_dsp::h264::DspFns::detect(),
+        ] {
+            reference.y.dsp = dsp;
+            assert_eq!(reference.y.axis_shift(plane, 0, 96, 48), expected);
+        }
+    }
+}
+
+#[test]
+fn local_shift_clips_at_visible_edges_with_padded_input() {
+    use wmedia_dsp::h264::DspFns;
+    let size = wmedia_core::Video {
+        width: 64.try_into().unwrap(),
+        height: 64.try_into().unwrap(),
+    };
+    let mut reference = Picture::new(size, DspFns::scalar());
+    let mut seed = 97u32;
+    for v in reference.y.pixels.iter_mut() {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *v = (seed >> 24) as u8;
+    }
+    for (x, y, tx, ty) in [
+        (0, 0, 16, 1),
+        (15, 16, 0, 32),
+        (16, 0, 32, 16),
+        (32, 48, 16, 32),
+        (48, 48, 47, 43),
+    ] {
+        let mut data = [0; 67 * 63 + 64];
+        for j in 0..16 {
+            let dest = (y + j) * 67 + x;
+            let src = (ty + j) * 64 + tx;
+            data[dest..dest + 16].copy_from_slice(&reference.y.pixels[src..src + 16]);
+        }
+        let plane = Plane {
+            data: &data,
+            stride: 67,
+        };
+        for dsp in [DspFns::scalar(), DspFns::detect()] {
+            reference.y.dsp = dsp;
+            assert_eq!(
+                reference.y.local_shift(plane, x, y),
+                Mv(4 * (tx as i32 - x as i32), 4 * (ty as i32 - y as i32))
+            );
+        }
+    }
+}
+
+#[test]
+fn axis_search_preserves_direction_across_batch_edges_and_short_tails() {
+    use wmedia_dsp::h264::DspFns;
+    let size = wmedia_core::Video {
+        width: 160.try_into().unwrap(),
+        height: 128.try_into().unwrap(),
+    };
+    let mut reference = Picture::new(size, DspFns::scalar());
+    let mut seed = 17u32;
+    for v in reference.y.pixels.iter_mut() {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *v = (seed >> 24) as u8;
+    }
+    let mut pixels = vec![0; 163 * 128];
+    for (range, step) in [(16, 16), (24, 17), (24, 24), (32, 32), (48, 33), (48, 48)] {
+        for Mv(dx, dy) in [Mv(step, 0), Mv(-step, 0), Mv(0, step), Mv(0, -step)] {
+            for (y, row) in pixels.chunks_exact_mut(163).enumerate() {
+                for (x, p) in row[..160].iter_mut().enumerate() {
+                    let r = (y as i32 + dy).rem_euclid(128) as usize;
+                    let c = (x as i32 + dx).rem_euclid(160) as usize;
+                    *p = reference.y.pixels[r * 160 + c].saturating_add(2);
+                }
+            }
+            let plane = Plane {
+                data: &pixels,
+                stride: 163,
+            };
+            for dsp in [DspFns::scalar(), DspFns::detect()] {
+                reference.y.dsp = dsp;
+                assert_eq!(
+                    reference.y.axis_shift(plane, 13, 128, range),
+                    Mv(4 * dx, 4 * dy)
+                );
+            }
+        }
     }
 }
 

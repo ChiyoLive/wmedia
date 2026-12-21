@@ -32,6 +32,33 @@ mod native {
         }
         for (backend, table) in kernels {
             let mut group = c.benchmark_group(format!("motion/{backend}"));
+            let strip: [u8; 96 * 64] = std::array::from_fn(|i| ((i * 101) ^ (i * i / 11)) as u8);
+            let area = Plane8::new(
+                Plane {
+                    data: &strip,
+                    stride: 96,
+                },
+                96,
+                64,
+            )
+            .unwrap();
+            let grid = std::array::from_fn(|i| strip[(34 + 4 * (i / 4)) * 96 + 26 + 4 * (i % 4)]);
+            if table.tile_search(grid, area, [32, 16], 192).is_some() {
+                group.bench_function("tile_search", |b| {
+                    b.iter(|| black_box(table).tile_search(black_box(grid), area, [32, 16], 192))
+                });
+            }
+            let samples = std::array::from_fn(|i| {
+                let at = (i / 4) * 96 + 32 + i % 4 * 8;
+                (at, strip[at - 23])
+            });
+            if table.horizontal_sads(&samples, &strip, 17, 10000).is_some() {
+                group.bench_function("horizontal_sads", |b| {
+                    b.iter(|| {
+                        black_box(table).horizontal_sads(black_box(&samples), &strip, 17, 10000)
+                    })
+                });
+            }
             let input = std::array::from_fn(|i| i32::from(bytes[i]) - 128);
             let coeff = table.forward_8x8(input);
             group.bench_function("forward_8x8", |b| {

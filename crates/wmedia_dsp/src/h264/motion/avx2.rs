@@ -4,6 +4,9 @@ use super::{Block, Chroma8, DspFns, Luma16, Pixels8, Plane8, Quant4, Sampling, W
 use std::arch::x86_64::*;
 
 pub(super) static TABLE: DspFns = DspFns {
+    // SAFETY: runtime AVX2 dispatch with complete 4x4 blocks.
+    intra4_sad: Some(|s, t, l, c, p, w| unsafe { intra4::<false>(s, t, l, c, p, w) }),
+    intra4_satd: Some(|s, t, l, c, p, w| unsafe { intra4::<true>(s, t, l, c, p, w) }),
     gradient: |src, r| {
         // SAFETY: runtime AVX2 dispatch and a validated one-pixel halo.
         unsafe { gradient(src, r) }
@@ -64,6 +67,8 @@ pub(super) static TABLE: DspFns = DspFns {
     levels,
     candidates,
     cost_mb,
+    // SAFETY: runtime AVX2 dispatch with a full luma block.
+    spatial_cost: Some(|a| unsafe { satd::<false, true>(a, a) }.into_iter().sum()),
     // SAFETY: TABLE requires AVX2. Each input has a fixed, complete extent.
     sad_mb: |a, b| unsafe { sad_mb(a, b) },
     rms_mb: |a, b| unsafe { rms_mb(a, b) },
@@ -71,7 +76,7 @@ pub(super) static TABLE: DspFns = DspFns {
     intra8_satd: |src, top, left, dc| unsafe { intra8_satd(src, top, left, dc) },
     cost_dc: |a, b| {
         // SAFETY: TABLE is only reachable after runtime AVX2 detection.
-        unsafe { satd::<true>(a, b) }
+        unsafe { satd::<true, false>(a, b) }
     },
     intra_cost: |src, left, top, limit| {
         // SAFETY: DspFns::detect checks AVX2 before exposing TABLE.
@@ -91,6 +96,14 @@ pub(super) static TABLE: DspFns = DspFns {
         }
     },
     weak_luma,
+    horizontal_sads: Some(|samples, data, first, limit| {
+        // SAFETY: runtime AVX2 dispatch. Both reads are checked per sample.
+        unsafe { horizontal_sads(samples, data, first, limit) }
+    }),
+    tile_search: Some(|samples, area, limit| {
+        // SAFETY: runtime AVX2 detection and a validated 48×16 horizontal strip.
+        unsafe { tile_search(samples, area, limit) }
+    }),
     diamond_costs: Some(|src, area, step| {
         // SAFETY: runtime AVX2 dispatch and verified source and search area.
         unsafe { diamond(src, area, step) }.map(|v| v as u16)
@@ -116,6 +129,103 @@ pub(super) static TABLE: DspFns = DspFns {
     predict_mb,
     ..super::SCALAR
 };
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn satd4(src: __m128i, pred: __m128i) -> u32 {
+    // Two horizontal and two vertical Hadamard stages. The last
+    // pair needs only max(|a|, |b|) = (|a+b| + |a-b|) / 2.
+    let d = _mm256_sub_epi16(_mm256_cvtepu8_epi16(src), _mm256_cvtepu8_epi16(pred));
+    let mut a = _mm256_castsi256_si128(d);
+    let mut b = _mm256_extracti128_si256::<1>(d);
+    for _ in 0..3 {
+        (a, b) = (_mm_hadd_epi16(a, b), _mm_hsub_epi16(a, b));
+    }
+    // Each even word holds the pair maximum. Ignore odd words in the sum.
+    let pair_max = |v| {
+        let v = _mm_abs_epi16(v);
+        _mm_max_epi16(v, _mm_srli_epi32::<16>(v))
+    };
+    let v = _mm_add_epi16(pair_max(a), pair_max(b));
+    let sum = _mm_madd_epi16(v, _mm_set1_epi32(1));
+    let sum = _mm_add_epi32(sum, _mm_srli_si128::<8>(sum));
+    _mm_cvtsi128_si32(_mm_add_epi32(sum, _mm_srli_si128::<4>(sum))) as u32
+}
+
+#[test]
+fn packed_satd4_matches_scalar_cost() {
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    let check = |a: [u8; 16], b: [u8; 16]| {
+        let diff = std::array::from_fn(|i| i32::from(a[i]) - i32::from(b[i]));
+        // SAFETY: feature checked above. The two arrays have 16 bytes each.
+        let cost = unsafe { satd4(load(&a), load(&b)) };
+        assert_eq!(cost, super::super::satd(diff));
+    };
+    super::check_satd4(check);
+}
+
+#[target_feature(enable = "avx2")]
+fn intra4<const SATD: bool>(
+    src: &[u8; 16],
+    top: [u8; 8],
+    left: [u8; 4],
+    corner: u8,
+    predicted: u8,
+    penalty: u32,
+) -> (u8, [u8; 16]) {
+    let pixels = load(src);
+    let cost = |mode, block| {
+        let distortion = if SATD {
+            satd4(pixels, block)
+        } else {
+            distance(pixels, block)
+        };
+        distortion.saturating_add(if mode == predicted { 0 } else { penalty })
+    };
+    let [a, b, c, d, e, f, g, h] = top;
+    let [i, j, k, l] = left;
+    let edge = load(&[l, l, l, k, j, i, corner, a, b, c, d, e, f, g, h, h]);
+    let sum = [a, b, c, d, i, j, k, l]
+        .into_iter()
+        .map(u16::from)
+        .sum::<u16>();
+    let mut best = _mm_set1_epi8(((sum + 4) >> 3) as i8);
+    let mut score = cost(2, best);
+    let mut mode = 2;
+    for (m, indices) in super::INTRA4_AXES {
+        let block = _mm_shuffle_epi8(edge, load(&indices));
+        let s = cost(m, block);
+        if s < score {
+            (mode, best, score) = (m, block, s);
+        }
+    }
+    if score > penalty.saturating_mul(2) {
+        let prev = _mm_slli_si128::<1>(edge);
+        let next = _mm_srli_si128::<1>(edge);
+        // Round the outer pair down and the final average up.
+        let odd = _mm_and_si128(_mm_xor_si128(prev, next), _mm_set1_epi8(1));
+        let smooth = _mm_avg_epu8(edge, _mm_sub_epi8(_mm_avg_epu8(prev, next), odd));
+        let half = _mm_avg_epu8(edge, next);
+        for (m, indices) in super::INTRA4_ANGLES {
+            let idx = load(&indices);
+            let block = _mm_blendv_epi8(
+                _mm_shuffle_epi8(smooth, idx),
+                _mm_shuffle_epi8(half, idx),
+                _mm_cmpgt_epi8(idx, _mm_set1_epi8(15)),
+            );
+            let s = cost(m, block);
+            if s < score {
+                (mode, best, score) = (m, block, s);
+            }
+        }
+    }
+    // SAFETY: the register contains all 16 predicted pixels in raster order.
+    (mode, unsafe {
+        std::mem::transmute::<__m128i, [u8; 16]>(best)
+    })
+}
 
 type Rows8 = [__m256i; 8];
 
@@ -788,7 +898,7 @@ fn rms_mb(a: &Luma16, b: &Luma16) -> [u32; 4] {
 
 fn cost_mb(a: &Luma16, b: &Luma16) -> [u32; 4] {
     // SAFETY: TABLE is only reachable after runtime AVX2 detection.
-    unsafe { satd::<false>(a, b) }
+    unsafe { satd::<false, false>(a, b) }
 }
 
 #[target_feature(enable = "avx2")]
@@ -845,28 +955,48 @@ fn intra_cost(src: &Luma16, left: &[u8; 16], top: &[u8; 16]) -> u32 {
 }
 
 #[target_feature(enable = "avx2")]
-fn satd<const DC: bool>(a: &Luma16, b: &Luma16) -> [u32; 4] {
+fn satd<const DC: bool, const SPATIAL: bool>(a: &Luma16, b: &Luma16) -> [u32; 4] {
     let mut result = [0; 4];
     for y in [0, 8] {
-        // Each 128-bit lane covers one quadrant. Eight absolute coefficients
-        // per column sum to at most 8 * (16 * 255) = 32640.
+        // Each 128-bit lane covers one quadrant. For spatial activity,
+        // broadcast the rounded mean without materializing a flat block.
         let mut sums = _mm256_setzero_si256();
         let mut dc = _mm256_setzero_si256();
+        let mean = if SPATIAL {
+            let mut sum = _mm_set1_epi64x(32);
+            for row in &a[y..y + 8] {
+                sum = _mm_add_epi64(sum, _mm_sad_epu8(load(row), _mm_setzero_si128()));
+            }
+            let avg = _mm_srli_epi64::<6>(sum);
+            _mm256_cvtepu8_epi16(_mm_shuffle_epi8(avg, _mm_set_epi64x(0x0808080808080808, 0)))
+        } else {
+            _mm256_setzero_si256()
+        };
         for j in [y, y + 4] {
-            let h = hadamard(transpose(hadamard(residual(a, b, j))));
+            let diff = if SPATIAL {
+                std::array::from_fn(|i| {
+                    _mm256_sub_epi16(_mm256_cvtepu8_epi16(load(&a[j + i])), mean)
+                })
+            } else {
+                residual(a, b, j)
+            };
+            let [a, b, c, d] = transpose(hadamard(diff));
+            let x = _mm256_add_epi16(a, b);
+            let z = _mm256_add_epi16(c, d);
             if DC {
-                dc = _mm256_add_epi16(dc, h[0]);
+                dc = _mm256_add_epi16(dc, _mm256_add_epi16(x, z));
             }
-            for v in h {
-                sums = _mm256_add_epi16(sums, _mm256_abs_epi16(v));
-            }
+            // Fold normalization into the last butterfly as in satd4.
+            // Four maxima per lane sum to at most 4 * 8 * 255.
+            let pair = |u, v| _mm256_max_epi16(_mm256_abs_epi16(u), _mm256_abs_epi16(v));
+            let lo = pair(x, z);
+            let hi = pair(_mm256_sub_epi16(a, b), _mm256_sub_epi16(c, d));
+            sums = _mm256_add_epi16(sums, _mm256_add_epi16(lo, hi));
         }
         let pairs = _mm256_madd_epi16(sums, _mm256_set1_epi16(1));
         let halves = _mm256_add_epi32(pairs, _mm256_srli_si256::<8>(pairs));
         let total = _mm256_add_epi32(halves, _mm256_srli_si256::<4>(halves));
-        // All coefficients of each Hadamard block share parity, so its
-        // absolute sum is even. Normalize once per quadrant.
-        let mut cost = _mm256_srli_epi32::<1>(total);
+        let mut cost = total;
         if DC {
             // Each 128-bit half starts with two 4×4 column groups. Add
             // their signed DC terms before taking the absolute value.
@@ -1217,11 +1347,26 @@ fn diagonal([a, b, c, d, e, f]: [__m256i; 6]) -> __m128i {
 
 #[target_feature(enable = "avx2")]
 fn horizontal(data: &[u8]) -> __m256i {
-    // Six overlapping 16-byte loads, all inside the 21-sample footprint.
+    // Overlap the two 16-byte lanes by eleven bytes. The high half
+    // starts at pixel five, three bytes before output eight's first tap.
     let row = data.first_chunk::<21>().unwrap();
-    six(std::array::from_fn(|i| {
-        _mm256_cvtepu8_epi16(load(&row[i..]))
-    }))
+    let v = _mm256_set_m128i(load(&row[5..]), load(row));
+    let index = _mm256_setr_epi8(
+        0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10,
+        10, 11,
+    );
+    // Each signed pair lies in [-1275, 10200], so maddubs never saturates.
+    let pair = |delta, a: i8, b: i8| {
+        let bytes = _mm256_shuffle_epi8(v, _mm256_add_epi8(index, _mm256_set1_epi8(delta)));
+        _mm256_maddubs_epi16(
+            bytes,
+            _mm256_set1_epi16(i16::from_le_bytes([a as u8, b as u8])),
+        )
+    };
+    _mm256_add_epi16(
+        _mm256_add_epi16(pair(0, 1, -5), pair(2, 20, 20)),
+        pair(4, -5, 1),
+    )
 }
 
 // Dispatch once per block. Both SAD and compensation consume the same rows.
@@ -1237,8 +1382,15 @@ fn rows(
 ) {
     let x = 2 + usize::from(r.dx == 3);
     let y = 2 + usize::from(r.dy == 3);
-    let row = |j: usize| &data[j * stride..];
-    let sample = |j| load(&row(j)[x..]);
+    // with_border supplies 21 columns for height + 5 rows. Keep the
+    // width explicit so the two horizontal loads share one bounds check.
+    let row = |j: usize| &data[j * stride..][..21];
+    let sample = |j: usize| {
+        debug_assert!(j * stride + x + 16 <= data.len());
+        // SAFETY: j <= height + 4, and x is 2 or 3. Even on an unpadded
+        // last row the full 16-byte load lies inside the 21 columns.
+        unsafe { _mm_loadu_si128(data.as_ptr().add(j * stride + x).cast()) }
+    };
     let vertical = |j: usize| {
         half(six(std::array::from_fn(|i| {
             _mm256_cvtepu8_epi16(sample(j + i))
@@ -1307,8 +1459,15 @@ fn quarter_neighbours(r: Window<'_>, dst: &mut [Luma16; 5]) {
     let avg = |a, b| _mm_avg_epu8(a, b);
     let h = |p: usize| horizontal(&data[p - 2..]);
     let v = |p: usize| {
+        debug_assert!(p >= 2 * stride && p + 3 * stride + 16 <= data.len());
         half(six(std::array::from_fn(|i| {
-            _mm256_cvtepu8_epi16(load(&data[p - 2 * stride + i * stride..]))
+            // SAFETY: luma_cross verified three halo samples on all
+            // sides. The first tap can be at y=-3, the last at y=18,
+            // and both x=0 and x=1 have space for a full 16-byte load.
+            unsafe {
+                let row = data.as_ptr().add(p - 2 * stride + i * stride);
+                _mm256_cvtepu8_epi16(_mm_loadu_si128(row.cast()))
+            }
         })))
     };
     let mut put = |y: usize, rows: [__m128i; 5]| {
@@ -1473,6 +1632,100 @@ fn predict_mb(r: Window<'_>, dst: &mut Luma16) {
     });
 }
 
+#[target_feature(enable = "avx2")]
+fn horizontal_sads(
+    samples: &[(usize, u8); 256],
+    data: &[u8],
+    first: usize,
+    limit: u16,
+) -> Option<[[u16; 2]; 16]> {
+    let reach = first.checked_add(15)?;
+    let bound = _mm256_set1_epi16(limit as i16);
+    let mut pos = _mm256_setzero_si256();
+    let mut neg = pos;
+    for group in samples.as_chunks::<16>().0 {
+        for &(at, sample) in group {
+            let left = data.get(at.checked_sub(reach)?..)?.first_chunk::<16>()?;
+            let right = data.get(at.checked_add(first)?..)?.first_chunk::<16>()?;
+            let row = _mm256_set_m128i(load(left), load(right));
+            let src = _mm256_set1_epi8(sample as i8);
+            let delta = _mm256_or_si256(_mm256_subs_epu8(src, row), _mm256_subs_epu8(row, src));
+            // Each lane sums at most 256 * 255, which fits in u16.
+            pos = _mm256_add_epi16(pos, _mm256_cvtepu8_epi16(_mm256_castsi256_si128(delta)));
+            neg = _mm256_add_epi16(
+                neg,
+                _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(delta)),
+            );
+        }
+        let gap = _mm256_subs_epu16(bound, _mm256_min_epu16(pos, neg));
+        if _mm256_testz_si256(gap, gap) == 1 {
+            return Some([[limit; 2]; 16]);
+        }
+    }
+    // Increasing distance runs backwards through the negative offsets.
+    let cap = |v| {
+        // SAFETY: a full vector is exactly 16 unsigned word sums.
+        unsafe { std::mem::transmute::<__m256i, [u16; 16]>(_mm256_min_epu16(bound, v)) }
+    };
+    let (right, left) = (cap(pos), cap(neg));
+    Some(std::array::from_fn(|i| [right[i], left[15 - i]]))
+}
+
+#[target_feature(enable = "avx2")]
+fn tile_search(samples: [u8; 16], area: Window<'_>, mut limit: u8) -> [i32; 2] {
+    let stride = area.plane.stride;
+    let data = area.plane.data;
+    let top = area.row.saturating_sub(16);
+    let bottom = (area.row + 16).min(area.plane.height - 16);
+    let mut best = [0, 0];
+    let source = load(&samples);
+    for y in top..=bottom {
+        let offset = y * stride + area.col;
+        let mut sums = _mm256_setzero_si256();
+        let mut tail = _mm_setzero_si128();
+        for j in 0..4 {
+            let p = offset + (2 + 4 * j) * stride;
+            let row = &data[p..][..48];
+            // One byte per horizontal displacement. Saturation cannot hide
+            // any improvement because even the initial bound fits in u8.
+            for i in 0..4 {
+                let v = _mm256_set1_epi8(samples[4 * j + i] as i8);
+                // SAFETY: the last vector covers bytes 14..=45 in this row.
+                let r = unsafe { _mm256_loadu_si256(row.as_ptr().add(2 + 4 * i).cast()) };
+                let diff = _mm256_or_si256(_mm256_subs_epu8(v, r), _mm256_subs_epu8(r, v));
+                sums = _mm256_adds_epu8(sums, diff);
+            }
+            // The rightmost (+16) candidate follows all 32 vector lanes.
+            let last = _mm_shuffle_epi8(
+                load(&row[32..]),
+                _mm_setr_epi8(2, 6, 10, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1),
+            );
+            tail = _mm_alignr_epi8::<4>(last, tail);
+        }
+        let dy = y.wrapping_sub(area.row) as i32;
+        let gap = _mm256_subs_epu8(_mm256_set1_epi8(limit as i8), sums);
+        if _mm256_testz_si256(gap, gap) == 0 {
+            // SAFETY: a full register contains exactly 32 byte costs.
+            let costs = unsafe { std::mem::transmute::<__m256i, [u8; 32]>(sums) };
+            for (i, sad) in costs.into_iter().enumerate() {
+                if sad < limit {
+                    limit = sad;
+                    best = [i as i32 - 16, dy];
+                }
+            }
+        }
+        let last = distance(source, tail);
+        if last < u32::from(limit) {
+            limit = last as u8;
+            best = [16, dy];
+        }
+        if limit == 0 {
+            break;
+        }
+    }
+    best
+}
+
 // Load each source row once and keep independent accumulators for
 // the four directions. Each partial sum is at most 16 * 8 * 255.
 #[target_feature(enable = "avx2")]
@@ -1560,6 +1813,26 @@ fn quadrants(src: &Luma16, area: Window<'_>) -> [[i32; 2]; 4] {
 fn cross<const N: usize>(src: Plane8<'_>, r: Window<'_>) -> [u32; N] {
     let stride = r.plane.stride;
     let data = &r.plane.data[r.offset(0, 0) - 3 * stride - 3..];
+    // The dispatch checks a full 16×16 source and a 22×22 reference.
+    // Each load is exactly 16 bytes, including on an unpadded last row.
+    let input = |y: usize| {
+        debug_assert!(y <= 14);
+        // SAFETY: the sampled source rows are 0, 2, ..., 14.
+        unsafe { _mm_loadu_si128(src.data.as_ptr().add(y * src.stride).cast()) }
+    };
+    let row_pair = |y: usize, x: usize, shift: usize| {
+        debug_assert!(y <= 18 && x <= 5 && shift <= 1);
+        debug_assert!((y + 2) * stride + x + shift + 16 <= data.len());
+        // SAFETY: y <= 18, x <= 5 and shift <= 1. The second load ends
+        // at most at column 21 of row 20 within the validated footprint.
+        unsafe {
+            let row = data.as_ptr().add(y * stride + x);
+            _mm256_set_m128i(
+                _mm_loadu_si128(row.add(2 * stride + shift).cast()),
+                _mm_loadu_si128(row.cast()),
+            )
+        }
+    };
     let mut sums = [_mm256_setzero_si256(); 7];
     // Each iteration covers two sampled lines. Even columns are selected
     // on the first, odd columns on the second.
@@ -1573,16 +1846,9 @@ fn cross<const N: usize>(src: Plane8<'_>, r: Window<'_>) -> [u32; N] {
         )
     };
     for y in (0..16).step_by(4) {
-        let a = select(_mm256_set_m128i(
-            load(&src.data[(y + 2) * src.stride..]),
-            load(&src.data[y * src.stride..]),
-        ));
+        let a = select(_mm256_set_m128i(input(y + 2), input(y)));
         let a = _mm256_packus_epi16(a, a);
-        let row = &data[(y + 3) * stride..];
-        // Three halo pixels cover the shifted row, including the last
-        // 16-byte load starting five bytes past its leftmost tap.
-        let pair_load =
-            |i: usize| _mm256_set_m128i(load(&row[2 * stride + 1 + i..]), load(&row[i..]));
+        let pair_load = |i| row_pair(y + 3, i, 1);
         let h = |x: usize| {
             let pair = |i: usize, a: i8, b: i8| {
                 let w = i16::from_le_bytes([a as u8, b as u8]);
@@ -1595,12 +1861,7 @@ fn cross<const N: usize>(src: Plane8<'_>, r: Window<'_>) -> [u32; N] {
         };
         let round = |v| _mm256_srai_epi16::<5>(_mm256_add_epi16(v, _mm256_set1_epi16(16)));
         let horizontal = _mm256_packus_epi16(round(h(0)), round(h(1)));
-        let rows: [__m256i; 7] = std::array::from_fn(|i| {
-            select(_mm256_set_m128i(
-                load(&data[(y + i + 2) * stride + 3..]),
-                load(&data[(y + i) * stride + 3..]),
-            ))
-        });
+        let rows: [__m256i; 7] = std::array::from_fn(|i| select(row_pair(y + i, 3, 0)));
         let centre = _mm256_packus_epi16(rows[3], rows[3]);
         let vertical = _mm256_packus_epi16(
             round(six([rows[0], rows[1], rows[2], rows[3], rows[4], rows[5]])),
