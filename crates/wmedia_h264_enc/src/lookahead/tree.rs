@@ -106,6 +106,7 @@ impl Link {
             Self::default(),
             Allocation::default(),
         )
+        .0
     }
 
     fn estimate(
@@ -116,7 +117,7 @@ impl Link {
         left: Self,
         top: Self,
         allocation: Allocation,
-    ) -> Self {
+    ) -> (Self, u32) {
         let mean = (src.iter().map(|&p| u32::from(p)).sum::<u32>() + 8) >> 4;
         let intra = sad(src, [mean as u8; 16]);
         // Costs sum sixteen preview samples. Keep a one-level
@@ -131,12 +132,15 @@ impl Link {
             // A mean difference of one luma level exhausts that credit.
             if allocation.long_window {
                 let difference = sad(src, reference.block(x, y));
-                return Self {
-                    weight: (192 * noise.saturating_sub(difference) / noise) as u8,
-                    ..Self::default()
-                };
+                return (
+                    Self {
+                        weight: (192 * noise.saturating_sub(difference) / noise) as u8,
+                        ..Self::default()
+                    },
+                    0,
+                );
             }
-            return Self::default();
+            return (Self::default(), 0);
         }
         let mut best = (sad(src, reference.block(x, y)), 0i8, 0i8);
         if best.0 > 16 {
@@ -179,11 +183,17 @@ impl Link {
         } else {
             best.0 - MOTION_PENALTY
         };
-        Self {
-            dx: best.1,
-            dy: best.2,
-            weight: allocation.link_weight(weight, residual),
-        }
+        // Save the better of the motion estimate (including signalling)
+        // and the local mean. Flat cells contribute zero. Keep only the
+        // frame sum, so the stored motion grid stays at three bytes per link.
+        (
+            Self {
+                dx: best.1,
+                dy: best.2,
+                weight: allocation.link_weight(weight, residual),
+            },
+            best.0.min(intra),
+        )
     }
 
     fn propagate(self, index: usize, cols: usize, future: u32, dst: &mut [u32]) {
@@ -281,6 +291,7 @@ impl<'a> MotionPath<'a> {
 
 #[derive(Default)]
 pub(super) struct Field {
+    pub(super) prediction_error: f32,
     links: Vec<Link>,
     costs: [u32; 4],
     offsets: Vec<i8>,
@@ -394,6 +405,7 @@ impl Admission {
         field.offsets.clear();
         let links = &mut field.links;
         links.clear();
+        let mut error = 0u64;
         if !boundary {
             let cols = self.current.stride / 4;
             links.reserve(self.current.data.len() / 16);
@@ -405,7 +417,7 @@ impl Admission {
                 } else {
                     Link::default()
                 };
-                links.push(Link::estimate(
+                let (link, cost) = Link::estimate(
                     self.current.block(x, y),
                     &self.previous,
                     x,
@@ -413,12 +425,15 @@ impl Admission {
                     left,
                     top,
                     allocation,
-                ));
+                );
+                error += u64::from(cost);
+                links.push(link);
             }
         }
         // A group of k B pictures needs distances 1..=k+1. Only the
         // extra k grids are retained, independently of lookahead depth.
         // Zero is reserved for unreachable predecessors across a boundary.
+        field.prediction_error = error as f32 / (16 * links.len()).max(1) as f32;
         field.costs = [0; 4];
         if max_b > 1 {
             if boundary {
@@ -1024,6 +1039,7 @@ mod tests {
                 Link::default(),
                 Allocation::default(),
             )
+            .0
         };
         assert_eq!(estimate([128; 16]).weight, 0);
         let still = estimate(reference.block(4, 0));
@@ -1160,6 +1176,7 @@ fn logarithmic_allocation_keeps_reused_detail_on_predicted_blocks() {
                 ..Default::default()
             },
         )
+        .0
     };
     assert_eq!(estimate(Thresholds).weight, 0);
     let link = estimate(Logarithmic);
@@ -1326,7 +1343,8 @@ fn quantization_preserves_unsupported_and_perfect_motion_links() {
         Link::default(),
         Link::default(),
         allocation,
-    );
+    )
+    .0;
     // The motion penalty belongs only to the rate estimate.
     assert_eq!((link.dx, link.dy, link.weight), (-4, 0, 240));
 }
@@ -1357,7 +1375,7 @@ fn only_the_long_logarithmic_window_carries_flat_reuse() {
             dy: 0,
             weight: 224,
         };
-        let link = Link::estimate(src, &reference, 0, 0, seed, seed, profile);
+        let link = Link::estimate(src, &reference, 0, 0, seed, seed, profile).0;
         assert_eq!((link.dx, link.dy), (0, 0));
         link.weight
     };

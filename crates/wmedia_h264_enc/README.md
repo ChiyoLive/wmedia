@@ -104,6 +104,8 @@ With `set_directional_intra(true)`, set `tuning.intra_satd = true` to score luma
 
 Set `tuning.live_startup = Some(Default::default())` for Live ABR with RDO. Before the first IDR, the encoder counts changes of at least 12 luma levels that reach 200% of local detail or immediately precede a near-repeat. It stops at cuts, forced or periodic IDRs and bitrate changes. The first qualifying transition alone earns no adjustment. Each additional one contributes one ninth of the maximum 16 QP steps, rounded down after summing. Short tails keep the same denominator.
 
+With MB-tree enabled, set `LiveStartup::residual` to use the same preview window to estimate the initial coding cost. For each non-flat 4×4 cell in the downscaled image, take the lower of the motion cost and the error against the local mean. Let `e` be the average cost per sample and `d` the average fixed-grid change over at least two transitions. Use `s = min(e, 2 e² / max(d, 0.25))` to discount predictable translations. Reserve seven QP steps per doubling above 1.75 luma levels, rounded to the nearest step. The greater of the two startup estimates applies, capped at `max_qp_delta`. This option adds no lookahead and defaults to off.
+
 This seeds the nominal QP used for feedback. The ordinary IDR offset still applies to the picture. It can trade first-picture detail for more credit on subsequent motion. Reset starts a new measurement. Later IDRs use ordinary feedback. All three parameters are configurable in `tuning::LiveStartup`. The option defaults to off.
 
 ## Live feedback over near-repeats

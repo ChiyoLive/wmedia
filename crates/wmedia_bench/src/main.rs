@@ -962,6 +962,16 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.live_startup = Some(policy);
     }
+    if let Some(v) = options.remove("WMEDIA_BENCH_LIVE_RESIDUAL") {
+        if v != "1" || !mb_tree {
+            return Err("expected WMEDIA_BENCH_LIVE_RESIDUAL=1 with temporal AQ".into());
+        }
+        tuning
+            .live_startup
+            .as_mut()
+            .ok_or("expected WMEDIA_BENCH_LIVE_STARTUP")?
+            .residual = true;
+    }
     if let Some(v) = options.remove("WMEDIA_BENCH_VBV_SKIP") {
         if !matches!(mode, RateControl::Abr { .. }) {
             return Err("VBV skip requires ABR".into());

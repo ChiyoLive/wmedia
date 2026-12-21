@@ -385,7 +385,15 @@ impl Lookahead {
         // its detail or the next input reuses that picture.
         let mut changes = self.changes(remaining).enumerate().peekable();
         let mut count = 0usize;
+        let mut samples = 0;
+        let mut error = 0.;
+        let mut movement = 0;
         while let Some((i, change)) = changes.next() {
+            if policy.residual {
+                samples += 1;
+                error += self.queue[i + 1].analysis.prediction_error;
+                movement += change;
+            }
             if change < u32::from(policy.min_change) {
                 continue;
             }
@@ -401,8 +409,19 @@ impl Lookahead {
                 count += 1;
             }
         }
-        (usize::from(policy.max_qp_delta) * count.saturating_sub(1)
-            / (EncodingMode::Live.lookahead() - 1)) as u8
+        let density = (usize::from(policy.max_qp_delta) * count.saturating_sub(1)
+            / (EncodingMode::Live.lookahead() - 1)) as u8;
+        if samples < 2 {
+            return density;
+        }
+        // A pan can move the fixed preview grid by many levels without
+        // needing many residual bits. Discount prediction errors below
+        // half that change. Around 1.75 luma levels no reserve is needed.
+        let residual = error / samples as f32;
+        let change = movement as f32 / samples as f32;
+        let signal = residual.min(2. * residual * residual / change.max(0.25));
+        let reserve = (7. * (signal / 1.75).max(1.).log2()).round() as u8;
+        density.max(reserve.min(policy.max_qp_delta))
     }
 
     // Detect two motion-to-still transitions in display order. Do not
@@ -1229,6 +1248,19 @@ fn startup_preserves_texture_unless_motion_is_followed_by_reuse() {
     assert_eq!(look.startup_delta(policy, 5), 1);
     policy.detail_percent = 0;
     assert_eq!(look.startup_delta(policy, 5), 3);
+
+    // The residual test follows the same control boundaries, even if
+    // the density threshold cannot fire. A lone jump is insufficient.
+    policy.min_change = 255;
+    for entry in &mut look.queue {
+        entry.analysis.prediction_error = 14.;
+    }
+    assert_eq!(look.startup_delta(policy, 5), 0);
+    policy.residual = true;
+    assert_eq!(look.startup_delta(policy, 1), 0);
+    assert_eq!(look.startup_delta(policy, 5), policy.max_qp_delta);
+    look.queue[2].force = true;
+    assert_eq!(look.startup_delta(policy, 5), 0);
 }
 
 #[test]

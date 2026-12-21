@@ -100,6 +100,7 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_MOTION_FLOOR` | Exclusive lower bound on mean preview change on both sides of a B picture in Recording and moving Live GOPs, default 1 |
 | `WMEDIA_BENCH_REPEAT_FEEDBACK` | `min_change,repeat_qp,recovery_frames` for Live ABR with RDO. Try `6,6,60`. Unset disables it |
 | `WMEDIA_BENCH_LIVE_STARTUP` | `min_change,max_qp_delta[,detail_percent]` for initial Live ABR allocation with RDO. Try `12,16,200`. Unset disables it |
+| `WMEDIA_BENCH_LIVE_RESIDUAL` | `1` also estimates the initial QP increase from compensated prediction error. Requires `WMEDIA_BENCH_LIVE_STARTUP` and temporal AQ. |
 | `WMEDIA_BENCH_LIVE_IDR_BUDGET` | `1` adjusts the trial QP of each Live ABR IDR using detail, likely reuse and current buffer credit. Requires RDO. See the [quality comparison](results/diagnostics/search.md#budget-live-refresh-pictures). |
 | `WMEDIA_BENCH_LIVE_TRANSITIONS` | `1` enables settled scene cuts, shorter prediction intervals and motion-dependent QP changes with Live RDO. `credit` also suppresses the motion increase if more than 65% credit would remain after an IDR-sized packet. Unset disables it |
 | `WMEDIA_BENCH_LIVE_STILL_MISSES` | Allowed changed samples per 256-sample band after four near-static steps at low buffer credit. Requires reordered Live RDO. Try `40`. Unset preserves the usual threshold |

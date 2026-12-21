@@ -846,6 +846,9 @@ pub struct LiveStartup {
     pub detail_percent: u16,
     /// Increase in nominal QP at full motion density (0..=51).
     pub max_qp_delta: u8,
+    /// Also seed the first Live ABR decision from prediction error on
+    /// the existing MB-tree grid. Has no effect without MB-tree.
+    pub residual: bool,
 }
 
 impl Default for LiveStartup {
@@ -854,6 +857,7 @@ impl Default for LiveStartup {
             min_change: 12,
             detail_percent: 200,
             max_qp_delta: 16,
+            residual: false,
         }
     }
 }
