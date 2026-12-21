@@ -176,7 +176,7 @@ impl Picture {
         for (i, hint) in self.hints.iter_mut().enumerate() {
             let x = i * STRIP;
             let width = (r.width - x).min(STRIP);
-            *hint = r.axis_shift(plane, x, width, range);
+            *hint = r.axis_shift(plane, x, width, range, self.search_policy.sparse_hints);
             if *hint == Mv::default()
                 && !self.quiet
                 && let Some(policy) = self.search_policy.scroll
@@ -359,7 +359,14 @@ impl Component {
         best
     }
 
-    pub(super) fn axis_shift(&self, plane: Plane<'_>, left: usize, width: usize, range: i32) -> Mv {
+    pub(super) fn axis_shift(
+        &self,
+        plane: Plane<'_>,
+        left: usize,
+        width: usize,
+        range: i32,
+        sparse: bool,
+    ) -> Mv {
         let margin = (range as usize)
             .min(width.saturating_sub(16) / 2)
             .min(self.height.saturating_sub(16) / 2);
@@ -394,14 +401,33 @@ impl Component {
         if zero < u32::from(QUIET) * samples.len() as u32 {
             return Mv::default();
         }
+        // Test one sample in sixteen, spread over the changed and quiet
+        // groups. Ask for a 25% reduction here and 50% on the full strip.
+        // Always let a perfect match through, even on a stationary subset.
+        let screen = sparse.then(|| {
+            let subset: [_; 16] = std::array::from_fn(|k| samples[16 * k]);
+            let baseline = subset
+                .iter()
+                .map(|&(pos, value)| u32::from(value.abs_diff(self.pixels[pos])))
+                .sum::<u32>();
+            (subset, (baseline * 3).div_ceil(4).max(1))
+        });
         let cost = |mv: Mv, limit: u32| {
             let delta = mv.1 as isize * self.stride as isize + mv.0 as isize;
+            let error = |(pos, value): (usize, u8)| {
+                u32::from(value.abs_diff(self.pixels[(pos as isize + delta) as usize]))
+            };
+            if let Some((subset, threshold)) = &screen
+                && subset.iter().copied().map(error).sum::<u32>() >= *threshold
+            {
+                return limit;
+            }
             let mut sad = 0;
             // Each partial SAD is a lower bound. Complete all 256 samples
             // for a new winner and keep the original candidate tie order.
             for group in samples.as_chunks::<4>().0 {
-                for &(pos, value) in group {
-                    sad += u32::from(value.abs_diff(self.pixels[(pos as isize + delta) as usize]));
+                for &sample in group {
+                    sad += error(sample);
                 }
                 if sad >= limit {
                     break;
@@ -1081,10 +1107,13 @@ fn shared_hint_recovers_long_pan_without_widening_local_probes() {
     };
     current.high = true;
     reference.high = true;
-    current.prepare_motion(plane, &reference, false);
-    assert_eq!(current.hints[0], Mv(-100, 0));
-    let candidate = current.search(&reference, plane, [64, 48], true, 30, None);
-    assert_eq!(candidate.mv, [Mv(-100, 0); 4]);
+    for sparse in [false, true] {
+        current.search_policy.sparse_hints = sparse;
+        current.prepare_motion(plane, &reference, false);
+        assert_eq!(current.hints[0], Mv(-100, 0));
+        let candidate = current.search(&reference, plane, [64, 48], true, 30, None);
+        assert_eq!(candidate.mv, [Mv(-100, 0); 4]);
+    }
 }
 
 #[test]
@@ -1111,7 +1140,9 @@ fn axis_search_keeps_quiet_cutoff_and_first_exact_tie() {
             data: &pixels,
             stride: 100,
         };
-        assert_eq!(reference.y.axis_shift(plane, 0, 96, 48), expected);
+        for sparse in [false, true] {
+            assert_eq!(reference.y.axis_shift(plane, 0, 96, 48, sparse), expected);
+        }
     }
 }
 

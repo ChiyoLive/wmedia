@@ -120,8 +120,13 @@ impl Scratch {
         for x in (0..past.y.width).step_by(super::motion::STRIP) {
             let width = (past.y.width - x).min(super::motion::STRIP);
             self.hints.push([
-                past.y
-                    .axis_shift(plane, x, width, super::motion::PAN as i32),
+                past.y.axis_shift(
+                    plane,
+                    x,
+                    width,
+                    super::motion::PAN as i32,
+                    job.search.sparse_hints,
+                ),
                 Mv::default(),
             ]);
         }
@@ -340,7 +345,13 @@ impl Picture {
                 let x = i * super::motion::STRIP;
                 let width = (self.y.width - x).min(super::motion::STRIP);
                 let shift = |r: &Picture| {
-                    r.y.axis_shift(planes[0], x, width, super::motion::PAN as i32)
+                    r.y.axis_shift(
+                        planes[0],
+                        x,
+                        width,
+                        super::motion::PAN as i32,
+                        job.search.sparse_hints,
+                    )
                 };
                 if !ready {
                     pair[0] = shift(past);

@@ -403,6 +403,12 @@ pub struct MotionTuning {
     /// Combine independent horizontal and vertical subpixel minima and
     /// verify the resulting vector, best axis and predictor with full SAD.
     pub projected_refinement: bool,
+    /// Screen each strip translation on 16 samples before the full
+    /// 256-sample check. The hint still competes in macroblock search.
+    pub sparse_hints: bool,
+    /// Include unrounded vectors from the left, top and collocated
+    /// blocks in detailed P partition search. High already does this.
+    pub partition_neighbors: bool,
     /// Select local 8×8 searches by residual cost and contrast. None probes all.
     pub partition_probe: Option<PartitionProbe>,
     /// Optional fractional refinement of local P partition candidates.
@@ -617,6 +623,8 @@ impl Default for MotionTuning {
             paired_search_min_qp: None,
             paired_rms: false,
             projected_refinement: false,
+            sparse_hints: false,
+            partition_neighbors: false,
             partition_probe: None,
             partition_flow: None,
             moving_skip: None,

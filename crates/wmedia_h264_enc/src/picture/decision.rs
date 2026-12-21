@@ -214,7 +214,7 @@ impl Picture {
         let detailed = distortion > price * u32::from(self.search_policy.partition_threshold);
         // Integer search rounded the neighbours. On paired anchors the
         // original phases can improve even a low-error whole block.
-        if rms || (detailed && self.high) {
+        if rms || (detailed && (self.high || self.search_policy.partition_neighbors)) {
             if x > 0
                 && let Some(m) = self.motion[idx - 1]
             {
@@ -1031,7 +1031,6 @@ mod tests {
         let dsp = wmedia_dsp::h264::DspFns::scalar();
         let mut reference = Picture::new(size, dsp);
         let mut current = Picture::new(size, dsp);
-        current.high = true;
         let mut noise = 7u32;
         for v in reference.y.pixels.iter_mut() {
             noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1059,12 +1058,23 @@ mod tests {
             exact_luma: false,
             simple: false,
         };
-        let result = current
-            .decide(plane, idx, prediction, 24, &mut Default::default())
-            .primary
-            .unwrap();
-        assert_eq!(result.shape, Shape::Horizontal);
-        assert_eq!(result.mv, [pan, pan, zero, zero]);
+        for high in [true, false] {
+            current.high = high;
+            current.search_policy.partition_neighbors = !high;
+            // Even with all local probes pruned, a split can still
+            // recover a displacement well outside their search radius.
+            current.search_policy.partition_probe = Some(crate::tuning::PartitionProbe {
+                threshold: u16::MAX,
+                floor: u16::MAX,
+                contrast: 2,
+            });
+            let result = current
+                .decide(plane, idx, prediction, 24, &mut Default::default())
+                .primary
+                .unwrap();
+            assert_eq!(result.shape, Shape::Horizontal);
+            assert_eq!(result.mv, [pan, pan, zero, zero]);
+        }
     }
 
     #[test]

@@ -48,6 +48,10 @@ The motion policy separates three decisions. `simple_skip_discount` subtracts QP
 
 For independent Baseline and Main slices, `tuning.motion.coarse = Some(Default::default())` caps the vector bit price at 24 starting at QP 46. In moving bands the skip MSE limit rises quadratically from QP 46 to 50. QP 51 retains its full skip allowance. These choices affect encoder decisions only.
 
+With `tuning.motion.partition_neighbors`, detailed P partition decisions can reuse the left, top and collocated vectors at quarter-sample precision even when independent quadrant searches are pruned. High includes these candidates by default.
+
+`tuning.motion.sparse_hints` first checks 16 of the 256 luma samples used to estimate a strip translation. Candidates need a perfect match or a reduction of more than 25% in this preliminary check. A surviving candidate still needs to halve the full strip error and compete against local vectors in macroblock search. This can miss a translation if the subset underrepresents a moving region. Both options default to false.
+
 ## Scrolling screen captures
 
 For High profile, set `tuning.motion.scroll = Some(Default::default())` before calling `set_tuning`. A P picture can propose a longer vertical displacement when the normal strip search finds no translation. The full block still competes on prediction cost. `ScrollSearch` exposes the distance in luma pixels, the minimum mean change and the maximum relative error of a hint. The default policy reaches 256 pixels. In buffered modes the encoder checks adjacent input pictures for a common vertical shift in multiple strips. Live also recognizes a still window when every following preview differs by less than one luma unit on average. Only a matching window enables the extended reference margins. Immediate mode reserves them unconditionally when the policy is enabled.

@@ -1078,6 +1078,20 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         };
         tuning.abr = Some(p);
     }
+    for (name, enabled) in [
+        ("WMEDIA_BENCH_SPARSE_HINTS", &mut tuning.motion.sparse_hints),
+        (
+            "WMEDIA_BENCH_PARTITION_NEIGHBORS",
+            &mut tuning.motion.partition_neighbors,
+        ),
+    ] {
+        if let Some(v) = options.remove(name) {
+            if v != "1" {
+                return Err(format!("expected {name}=1").into());
+            }
+            *enabled = true;
+        }
+    }
     tuning.motion.projected_refinement = match options.remove("WMEDIA_BENCH_PROJECTED") {
         None => false,
         Some(v) if v == "1" => true,
