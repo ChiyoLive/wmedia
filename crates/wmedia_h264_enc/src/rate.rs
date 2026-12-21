@@ -24,6 +24,25 @@ pub enum RateControl {
     },
 }
 
+impl RateControl {
+    pub(super) fn vbv(self) -> Option<wmedia_h264::Vbv> {
+        match self {
+            Self::Cbr {
+                bitrate,
+                vbv_buffer,
+            }
+            | Self::Abr {
+                bitrate,
+                vbv_buffer,
+            } => Some(wmedia_h264::Vbv {
+                bitrate,
+                buffer_bits: vbv_buffer,
+            }),
+            Self::Cqp(_) | Self::Crf(_) => None,
+        }
+    }
+}
+
 // Only QP feedback can span pictures. Packet credit, including fractional
 // refills, always commits independently in decode order.
 #[derive(Clone, Copy)]
@@ -176,6 +195,10 @@ impl Controller {
             _ => {}
         }
         Ok(rc)
+    }
+
+    pub fn vbv(&self) -> Option<wmedia_h264::Vbv> {
+        self.mode.vbv()
     }
 
     pub fn start_repeat_pair(&mut self, recovery: u16) {

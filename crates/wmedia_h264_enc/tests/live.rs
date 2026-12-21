@@ -679,3 +679,77 @@ fn abr_limits_surplus_on_nearly_static_input() {
         assert!(qp + 2 >= initial);
     }
 }
+
+#[test]
+fn level_limits_apply_to_immediate_and_queued_bitrate_changes() {
+    use wmedia_h264::avc::AvcConfig;
+    use wmedia_h264_enc::EncodingMode;
+
+    for mode in [EncodingMode::ZeroLatency, EncodingMode::Live] {
+        let mut enc = live(RateControl::Cbr {
+            bitrate: 240_000,
+            vbv_buffer: 240_000,
+        });
+        enc.set_encoding_mode(mode).unwrap();
+        let stream = enc.stream().clone();
+        assert_eq!(
+            AvcConfig::new(&stream.codec.init_data)
+                .unwrap()
+                .info()
+                .level_idc,
+            12
+        );
+        enc.set_bitrate(384_000).unwrap();
+        assert_eq!(enc.set_bitrate(384_001), Err(Error::Range));
+        let mut pool = FramePool::new(size(), 1).unwrap();
+        enc.send(pool.try_acquire().unwrap().freeze()).unwrap();
+        enc.finish().unwrap();
+        assert_eq!(drain(&mut enc), (true, 1600));
+        assert_eq!(enc.stream(), &stream);
+    }
+}
+
+#[test]
+fn layout_changes_cover_dpb_and_pending_vbv_requests() {
+    use wmedia_h264::avc::AvcConfig;
+    use wmedia_h264_enc::EncodingMode;
+    let size = Video {
+        width: 320.try_into().unwrap(),
+        height: 240.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 10).unwrap();
+    let mut enc = H264Encoder::high(
+        size,
+        time,
+        time,
+        20,
+        RateControl::Abr {
+            bitrate: 200_000,
+            vbv_buffer: 200_000,
+        },
+        CodingTools {
+            entropy: Entropy::Cabac,
+            ..Default::default()
+        },
+        1.try_into().unwrap(),
+    )
+    .unwrap();
+    let level = |enc: &H264Encoder| {
+        AvcConfig::new(&enc.stream().codec.init_data)
+            .unwrap()
+            .info()
+            .level_idc
+    };
+    enc.set_encoding_mode(EncodingMode::Recording).unwrap();
+    enc.set_max_b_frames(3).unwrap();
+    assert_eq!(level(&enc), 11);
+    assert_eq!(enc.set_bitrate(240_001), Err(Error::Range));
+    enc.set_b_pyramid(true).unwrap(); // 4 × 300 MBs exceed the 900 MB DPB of 1.1
+    assert_eq!(level(&enc), 12);
+    enc.set_bitrate(480_000).unwrap();
+    enc.set_b_pyramid(false).unwrap();
+    assert_eq!(level(&enc), 12);
+    enc.reset().unwrap(); // discard the queued raise
+    enc.set_b_frames(false).unwrap();
+    assert_eq!(level(&enc), 11);
+}

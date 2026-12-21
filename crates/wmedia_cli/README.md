@@ -25,6 +25,16 @@ wmedia input.mov --start 12 --duration 5 --mode zero --bitrate 4M -o target/zero
 
 编码参数取自 [mac-dev3](../wmedia_bench/presets/mac-dev3.json)，在 [preset.rs](src/preset.rs) 中手动配置。原生命令行程序最多使用 4 个切片，线程池大小等于切片数。它复现的是四线程配置。评测工具的[整机对照](../wmedia_bench/results/tracks_protocol.md#whole-machine-comparison)单独设置线程和切片。换预设时需重新与 bench 核对。这里的模式只控制编码决策，文件转码不测实时延迟。
 
+## Profile 和 Level
+
+ZeroLatency 使用 Constrained Baseline，Live 和 Recording 使用 High。编码器按宏块对齐后的尺寸、精确帧率和解码缓冲需求自动选择 Level，直播还会检查目标码率和 VBV 容量。默认参数下，720p30、720p60、1080p30、1080p60 分别声明 3.1、3.2、4.0、4.2。Recording 使用 CRF，Level 声明不限制实际码率。
+
+用以下命令查看输出。ffprobe 将 Level 3.1 显示为 `31`。
+
+```sh
+ffprobe -v error -select_streams v:0 -show_entries stream=profile,level target/preview.mp4
+```
+
 ## 关键帧间隔
 
 程序按编码时的恒定帧率计算 GOP 上限，启动时会输出 `max GOP` 和对应的帧数。场景切换可能让 Live 和 Recording 提前插入 IDR。前视仍为 0、10、40 帧，直播的 VBV 仍为 1 秒。

@@ -4,6 +4,9 @@
 pub mod avc;
 pub mod bits;
 pub mod cavlc;
+mod level;
+pub use level::Vbv;
+use level::{L5_FRAME_MBS, Level};
 pub mod nal;
 mod sps;
 pub use sps::BaselineInfo;
@@ -43,6 +46,7 @@ pub struct H264;
 pub struct ParameterSets {
     size: Video,
     data: Bytes,
+    max_bitrate: u32,
 }
 
 impl Codec for H264 {
@@ -54,82 +58,81 @@ impl Codec for H264 {
     }
 }
 
-// H.264 Annex A, Table A-1. The largest supported DPB holds four
-// pictures, within both levels' DPB limits even at MaxFS.
-const L42_FRAME_MBS: u32 = 8_704;
-const L5_FRAME_MBS: u32 = 22_080;
-
-// Annex A, Table A-1. These progressive geometry and rate limits are
-// common to Constrained Baseline, Main and High, including level 5.
-fn progressive_level(cols: u32, rows: u32, interval: TimeBase) -> Result<u32, Error> {
-    let (num, den) = interval.ratio();
-    let fits = |limit: u32, rate: u64| {
-        let (w, h) = (u64::from(cols), u64::from(rows));
-        let area = w * h;
-        w * w <= 8 * u64::from(limit)
-            && h * h <= 8 * u64::from(limit)
-            && area <= u64::from(limit)
-            && area * u64::from(den) <= rate * u64::from(num)
-    };
-    if fits(L42_FRAME_MBS, 522_240) {
-        Ok(42)
-    } else if fits(L5_FRAME_MBS, 589_824) {
-        Ok(50)
-    } else {
-        Err(Error::Range)
-    }
-}
-
-enum Layout {
-    Single,
-    Dual,
-    Reordered,
-    Pyramid,
+/// Supported profile and decoded picture buffer combinations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// Constrained Baseline with one reference.
+    Baseline,
+    /// Main with one reference.
+    Main,
+    /// High with one reference.
+    High,
+    /// High with two P references in display order.
+    HighDual,
+    /// High with two anchors and disposable B pictures.
+    HighReordered,
+    /// High with a reference B picture and four decoder slots.
+    HighPyramid,
 }
 
 impl ParameterSets {
-    /// A progressive Baseline sequence at level 4.2 or 5. The nominal frame
+    /// A progressive Constrained Baseline sequence. The nominal frame
     /// interval is independent of the application's packet time base.
     pub fn baseline(size: Video, interval: TimeBase) -> Result<Self, Error> {
-        Self::progressive(size, interval, 66, Layout::Single)
+        Self::progressive(size, interval, Layout::Baseline, None)
     }
 
     /// Main profile with CABAC and one progressive reference.
     pub fn main(size: Video, interval: TimeBase) -> Result<Self, Error> {
-        Self::progressive(size, interval, 77, Layout::Single)
+        Self::progressive(size, interval, Layout::Main, None)
     }
 
     /// High profile, 8-bit 4:2:0, CABAC, flat scaling and optional 8×8 transforms.
     pub fn high(size: Video, interval: TimeBase) -> Result<Self, Error> {
-        Self::progressive(size, interval, 100, Layout::Single)
+        Self::progressive(size, interval, Layout::High, None)
     }
 
     /// High profile with two short-term references, explicit eight-bit POC
     /// and one frame of display reordering. Use [reordered_header].
     pub fn high_reordered(size: Video, interval: TimeBase) -> Result<Self, Error> {
-        Self::progressive(size, interval, 100, Layout::Reordered)
+        Self::progressive(size, interval, Layout::HighReordered, None)
     }
 
     /// High profile with a reference midpoint in three-B groups.
     /// Two pictures of reordering and up to four short-term references.
     pub fn high_pyramid(size: Video, interval: TimeBase) -> Result<Self, Error> {
-        Self::progressive(size, interval, 100, Layout::Pyramid)
+        Self::progressive(size, interval, Layout::HighPyramid, None)
     }
 
     /// High profile with two short-term references, no B pictures and
     /// display order inferred from frame_num. No DTS shift is required.
     pub fn high_dual(size: Video, interval: TimeBase) -> Result<Self, Error> {
-        Self::progressive(size, interval, 100, Layout::Dual)
+        Self::progressive(size, interval, Layout::HighDual, None)
     }
 
-    fn progressive(
+    /// VCL bitrate ceiling of the signalled profile and level, in bits per second.
+    pub fn max_bitrate(&self) -> u32 {
+        self.max_bitrate
+    }
+
+    /// Select the lowest supported level for coded geometry, nominal frame
+    /// interval, decoder slots and optional VBV bounds. Without VBV the
+    /// caller remains responsible for actual bitrate and buffer usage.
+    pub fn progressive(
         size: Video,
         interval: TimeBase,
-        profile: u32,
         layout: Layout,
+        vbv: Option<Vbv>,
     ) -> Result<Self, Error> {
-        let pyramid = matches!(layout, Layout::Pyramid);
-        let reorder = pyramid || matches!(layout, Layout::Reordered);
+        let (profile, dpb_frames) = match layout {
+            Layout::Baseline => (66, 1),
+            Layout::Main => (77, 1),
+            Layout::High => (100, 1),
+            Layout::HighDual | Layout::HighReordered => (100, 2),
+            Layout::HighPyramid => (100, 4),
+        };
+        let pyramid = layout == Layout::HighPyramid;
+        let reorder = pyramid || layout == Layout::HighReordered;
         let cabac = profile != 66;
         let (width, height) = (size.width.get(), size.height.get());
         let (cols, rows) = (width.div_ceil(16), height.div_ceil(16));
@@ -138,19 +141,13 @@ impl ParameterSets {
         if (width | height) & 1 != 0 {
             return Err(Error::Range);
         }
-        let level = progressive_level(cols, rows, interval)?;
+        let level = Level::select(cols, rows, interval, dpb_frames, profile, vbv)?;
+        let (constraints, level_idc) = level.signalling(profile);
         let mut data = Vec::new();
         let mut s = BitWriter::default();
         s.bits(profile, 8)?; // profile_idc
-        s.bits(
-            match profile {
-                66 => 0xc0,
-                77 => 0x40,
-                _ => 0,
-            },
-            8,
-        )?;
-        s.bits(level, 8)?;
+        s.bits(constraints, 8)?;
+        s.bits(level_idc, 8)?;
         s.ue(0); // SPS
         if profile == 100 {
             s.ue(1); // chroma_format_idc
@@ -163,11 +160,10 @@ impl ParameterSets {
         if reorder {
             s.ue(0);
             s.ue(4); // log2_max_pic_order_cnt_lsb_minus4
-            s.ue(if pyramid { 4 } else { 2 });
         } else {
             s.ue(2); // POC derived from frame_num
-            s.ue(if matches!(layout, Layout::Dual) { 2 } else { 1 });
         }
+        s.ue(dpb_frames); // max_num_ref_frames
         s.flag(false); // no frame_num gaps
         s.ue(cols - 1);
         s.ue(rows - 1);
@@ -187,7 +183,7 @@ impl ParameterSets {
         s.bits(scale, 32)?;
         s.flag(false); // permit capture gaps
         s.bits(0, 3)?; // no HRD or pic_struct
-        let restricted = !matches!(layout, Layout::Single);
+        let restricted = dpb_frames > 1;
         s.flag(restricted);
         if restricted {
             s.flag(true); // motion_vectors_over_pic_boundaries_flag
@@ -197,7 +193,7 @@ impl ParameterSets {
                 16,
                 16,
                 u32::from(reorder) + u32::from(pyramid),
-                if pyramid { 4 } else { 2 },
+                dpb_frames,
             ] {
                 s.ue(n);
             }
@@ -228,6 +224,7 @@ impl ParameterSets {
         Ok(Self {
             size,
             data: data.into(),
+            max_bitrate: level.max_bitrate(profile),
         })
     }
 }
@@ -586,15 +583,9 @@ mod reordered_tests {
             let hd_sets = build(hd, fps(60)).unwrap();
             assert_eq!(nal::split_annex_b(&hd_sets.data).unwrap()[0][3], 42);
         }
-        assert_eq!(progressive_level(120, 68, fps(60)), Ok(42));
-        assert_eq!(progressive_level(128, 72, fps(64)), Ok(50));
-        assert_eq!(progressive_level(128, 72, fps(65)), Err(Error::Range));
-        assert_eq!(progressive_level(421, 2, fps(30)), Err(Error::Range));
-        assert_eq!(progressive_level(184, 120, fps(25)), Ok(50));
-        assert_eq!(progressive_level(184, 121, fps(25)), Err(Error::Range));
         let mut w = BitWriter::default();
         for cabac in [false, true] {
-            for addr in [L42_FRAME_MBS, L5_FRAME_MBS - 1, L5_FRAME_MBS] {
+            for addr in [8_704, L5_FRAME_MBS - 1, L5_FRAME_MBS] {
                 let result = independent_header(&mut w, Slice::Predicted(1), 22, cabac, addr);
                 assert_eq!(result.is_ok(), addr < L5_FRAME_MBS);
             }

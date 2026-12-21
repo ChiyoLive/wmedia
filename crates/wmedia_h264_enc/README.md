@@ -336,7 +336,7 @@ assert!(matches!(encoder.receive(), Ok(Output::End)));
 
 ## P0 constraints
 
-- Even visible dimensions, with edge replication and SPS cropping to cover non-multiple-of-16 sizes. Baseline, Main and High signal level 4.2 when picture size and nominal macroblock rate fit, then level 5.0 for larger inputs such as 2340×1080 at 30 fps. The same size at 60 fps exceeds the level 5.0 macroblock rate and is rejected. Constant QP has no VBV or bitrate enforcement. A signalled level does not guarantee rate conformance.
+- Even visible dimensions, with edge replication and SPS cropping to cover non-multiple-of-16 sizes.
 - QP 0–51, Constrained Baseline, one slice, CAVLC, Intra4×4 vertical/horizontal/DC luma selection, chroma DC prediction, integer transforms and in-loop reconstruction. An oversized or unrepresentable block uses I_PCM. QP 0 is still lossy. Deblocking is disabled in the slice header.
 - One output slot. Drain it before sending again or recover the frame from `SubmitError::Full`. PTS maps directly to the configured packet time base. Raw Annex B cannot preserve arbitrary application timestamps by itself.
 - Picture buffers are reused. Output bitstreams still allocate. Use the live constructor above for inter prediction and rate control.
@@ -346,6 +346,14 @@ To compare all three reconstructed planes against a separately installed FFmpeg 
 ```sh
 cargo test --locked --release -p wmedia_h264_enc --test intra -- --include-ignored
 ```
+
+## Automatic level selection
+
+Constrained Baseline, Main and High select the lowest supported level from 1 through 5.0 for the padded macroblock dimensions, nominal frame rate and decoder slots. Frame rates above 172 fps and configurations beyond Level 5.0 return `Error::Range`. For example, 2340×1080 fits Level 5.0 at 30 fps and exceeds the macroblock rate at 60 fps. The frame interval is independent of the packet clock.
+
+ABR and CBR also check the target bitrate and VBV capacity against the profile's VCL limits. For example, at 1080p30 High, a 25 Mbit/s target with a one-second buffer fits Level 4.0. A 26 Mbit/s target requires 4.1. Changing the reference layout before encoding regenerates the SPS. Read the stream descriptor after configuration. A runtime `set_bitrate` above the published level returns `Error::Range` and preserves any pending request. Open a new stream to raise the level.
+
+CRF and CQP have no bitrate or VBV bound. Level selection does not constrain their output or certify conformance of individual access units.
 
 ## Profiles and slice workers
 

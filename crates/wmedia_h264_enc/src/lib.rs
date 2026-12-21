@@ -23,7 +23,7 @@ use wmedia_core::{
     StreamDesc, SubmitError, TimeBase, Video, Yuv420p,
 };
 pub use wmedia_h264::Error;
-use wmedia_h264::{H264, ParameterSets, Slice, nal};
+use wmedia_h264::{H264, Layout, ParameterSets, Slice, nal};
 
 /// Backwards-compatible name for the P0 intra-only constructor.
 pub type IntraEncoder = H264Encoder;
@@ -64,6 +64,7 @@ pub struct H264Encoder {
     tuning: Tuning,
     feedback: tuning::Feedback,
     rate: rate::Controller,
+    level_max_bitrate: u32,
     filter: bool,
     period: TimeBase,
     dpb: dpb::Dpb,
@@ -179,16 +180,18 @@ impl H264Encoder {
         tools: CodingTools,
         slices: std::num::NonZeroU8,
     ) -> Result<Self, Error> {
-        let sets = match tools.entropy {
-            Entropy::Cavlc => ParameterSets::baseline(size, interval)?,
-            Entropy::Cabac => ParameterSets::main(size, interval)?,
+        let layout = match tools.entropy {
+            Entropy::Cavlc => Layout::Baseline,
+            Entropy::Cabac => Layout::Main,
         };
+        let sets = ParameterSets::progressive(size, interval, layout, mode.vbv())?;
         Self::open(
             interval,
             keyframe_interval,
             mode,
             tools,
-            StreamDesc::for_codec::<H264>(&sets, time_base),
+            &sets,
+            time_base,
             slices::Band::split(size, slices, false)?,
         )
     }
@@ -209,13 +212,14 @@ impl H264Encoder {
         if tools.entropy != Entropy::Cabac {
             return Err(Error::Range);
         }
-        let sets = ParameterSets::high(size, interval)?;
+        let sets = ParameterSets::progressive(size, interval, Layout::High, mode.vbv())?;
         Self::open(
             interval,
             keyframe_interval,
             mode,
             tools,
-            StreamDesc::for_codec::<H264>(&sets, time_base),
+            &sets,
+            time_base,
             slices::Band::split(size, slices, true)?,
         )
     }
@@ -225,7 +229,8 @@ impl H264Encoder {
         keyframe_interval: u32,
         mode: RateControl,
         tools: CodingTools,
-        stream: Arc<StreamDesc<Video>>,
+        sets: &ParameterSets,
+        time_base: TimeBase,
         bands: Vec<slices::Band>,
     ) -> Result<Self, Error> {
         if keyframe_interval == 0 {
@@ -238,7 +243,8 @@ impl H264Encoder {
             tuning: Tuning::default(),
             feedback: Default::default(),
             rate: rate::Controller::new(mode, interval)?,
-            stream,
+            stream: StreamDesc::for_codec::<H264>(sets, time_base),
+            level_max_bitrate: sets.max_bitrate(),
             bands,
             executor: slices::Executor::default(),
             joined: OnceLock::new(),
@@ -306,7 +312,12 @@ impl H264Encoder {
     }
 
     /// Change the CBR or ABR target for the next accepted frame, preserving buffer credit.
+    /// A target above the published level returns [Error::Range] without
+    /// changing an earlier request. Open a new stream for a higher level.
     pub fn set_bitrate(&mut self, bits_per_second: u32) -> Result<(), Error> {
+        if bits_per_second > self.level_max_bitrate {
+            return Err(Error::Range);
+        }
         if let Some(queue) = &mut self.lookahead {
             let mut check = self.rate;
             check.set_bitrate(bits_per_second)?;
