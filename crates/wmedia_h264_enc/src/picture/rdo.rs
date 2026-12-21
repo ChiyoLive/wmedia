@@ -74,6 +74,53 @@ impl<'a> Decision<'a> {
     }
 }
 
+impl Picture {
+    /// Compare both predictions in SATD units. Reserve the reconstructed
+    /// trial and the CABAC checkpoint for estimates within ten percent.
+    pub(super) fn screen_modes<'a>(
+        &self,
+        trial: &mut super::LumaTrial,
+        src: Plane<'_>,
+        [x, y]: [usize; 2],
+        inter: Prediction<'a>,
+        qp: u8,
+    ) -> Option<Candidate<'a>> {
+        trial.complete(&self.y, src, x, y, inter);
+        let price = super::decision::lambda(qp);
+        let residual = self
+            .y
+            .dsp
+            .satd_16x16(&trial.src, &trial.pred)
+            .into_iter()
+            .sum::<u32>();
+        let bits = if inter.shape == Shape::Whole && inter.mv[0] == inter.skip {
+            0
+        } else {
+            let starts = inter.shape.starts();
+            starts
+                .iter()
+                .map(|&i| super::decision::bits(inter.mvd[i]))
+                .sum::<u32>()
+                + 2 * (starts.len() as u32 - 1)
+        };
+        let cost = residual + price * bits;
+        let spatial = self.y.dsp.spatial_satd_16x16(&trial.src) + 12 * price;
+        if 11 * cost < 10 * spatial {
+            Some(Candidate {
+                inter: Some(inter),
+                basis: Basis::Auto,
+            })
+        } else if 9 * cost > 10 * spatial {
+            Some(Candidate {
+                inter: None,
+                basis: Basis::Large,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 impl Component {
     fn structural_distortion(&self, src: Plane<'_>, x: usize, y: usize, strength: u8) -> u32 {
         let mut cost = 0;

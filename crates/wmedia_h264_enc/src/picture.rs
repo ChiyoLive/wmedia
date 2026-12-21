@@ -985,6 +985,21 @@ impl Picture {
             } else {
                 None
             };
+            // Only screen a two-way intra/inter choice. Preserve all
+            // inter contests between references, partitions and transforms.
+            if self.search_policy.strategy == crate::tuning::MotionSearch::Projected
+                && qp >= 12
+                && rdo.is_some()
+                && inter_cost > 0
+                && ((spatial.is_some() && challenger.is_none())
+                    || challenger.is_some_and(|c| c.inter.is_none() != candidate.inter.is_none()))
+                && let Some(p) = candidate.inter.or_else(|| challenger.and_then(|c| c.inter))
+                && let Some(chosen) = self.screen_modes(&mut trial, y, [mx, my], p, qp)
+            {
+                candidate = chosen;
+                challenger = None;
+                spatial = None;
+            }
             // Each trial writes only this MB and reads previously completed
             // neighbours. The next trial overwrites its pixels, modes and
             // counts in decoding order. Never reuse a mutated prediction.

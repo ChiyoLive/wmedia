@@ -674,9 +674,18 @@ impl Picture {
             price * (width * height) as u32 / u32::from(self.search_policy.early_exit_divisor);
         #[cfg(feature = "residual-stats")]
         let seed_cost = lowest;
-        for step in [16, 8, 4] {
+        let projected = self.search_policy.strategy == crate::tuning::MotionSearch::Projected;
+        // A regional motion estimate has already visited the coarse grid.
+        // Spend one diamond at two pixels and one at a single pixel.
+        let steps = [16, 8, 4].into_iter().skip(usize::from(projected));
+        let rounds = if projected {
+            1
+        } else {
+            self.search_policy.diamond_iterations
+        };
+        for step in steps {
             let mut prior = best;
-            for _ in 0..self.search_policy.diamond_iterations {
+            for _ in 0..rounds {
                 if lowest <= simple_limit {
                     break;
                 }
@@ -796,7 +805,7 @@ impl Picture {
                 evaluate(candidate, &mut best, &mut lowest);
             }
         }
-        if subpixel && lowest > simple_limit {
+        if subpixel && !projected && lowest > simple_limit {
             #[cfg(feature = "residual-stats")]
             {
                 self.search_stats.refinements += 1;
@@ -953,6 +962,74 @@ fn projected_motion(
 ) -> Mv {
     let axes = projected_axes(integer, |mv, _, bound| cost(mv, true, bound));
     verify_projection(integer, predictor, limit, axes, cost)
+}
+
+/// The native kernel and the staggered scalar fallback cover exactly
+/// the same thirteen locations. Positions here are full luma pixels.
+pub(super) fn project(
+    reference: &Component,
+    source: Plane8<'_>,
+    [x, y]: [usize; 2],
+    centre: Mv,
+    price: impl Fn(Mv, u32) -> u32,
+) -> Option<[Mv; 2]> {
+    if x < 3 || y < 3 || x + 19 > reference.stride || y + 19 > reference.rows {
+        return None;
+    }
+    let coded = reference.coded();
+    let batch = reference.dsp.axial_costs(source, coded, [x, y]);
+    Some(projected_axes(centre, |mv, i, _| {
+        let sad = if let Some(values) = &batch {
+            u32::from(values[i])
+        } else {
+            let Mv(dx, dy) = mv.minus(centre);
+            let pos = [(x as i32 * 4 + dx) as usize, (y as i32 * 4 + dy) as usize];
+            reference
+                .dsp
+                .luma_sad(source, coded, pos, Sampling::Staggered, u32::MAX)
+                .expect("checked projection footprint")
+        };
+        price(mv, sad)
+    }))
+}
+
+impl Picture {
+    /// Defer fractional verification until the SATD matrix can serve
+    /// both the whole prediction and every legal split.
+    pub(super) fn project_anchor(
+        &self,
+        p: &mut Prediction<'_>,
+        src: &super::Luma16,
+        at: [usize; 2],
+        price: u32,
+    ) -> Option<Mv> {
+        let source = Plane8::new(
+            Plane {
+                data: src.as_flattened(),
+                stride: 16,
+            },
+            16,
+            16,
+        )
+        .unwrap();
+        let centre = p.mv[0];
+        let predictor = centre.minus(p.mvd[0]);
+        let policy = &self.search_policy;
+        let price = price.min(u32::from(policy.vector_price_cap));
+        let [single, joint] = project(
+            &p.reference.y,
+            source,
+            at.map(|n| n / 4),
+            centre,
+            |v, sad| sad + vector_cost(v, predictor, price, policy.zero_penalty, true),
+        )?;
+        if !p.reference.valid_phase(at[1] as i32 + joint.1 - centre.1) {
+            return None;
+        }
+        p.mv = [joint; 4];
+        p.mvd = [joint.minus(predictor); 4];
+        (single != joint).then_some(single)
+    }
 }
 
 #[inline]

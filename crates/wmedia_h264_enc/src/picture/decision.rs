@@ -27,10 +27,10 @@ pub(super) struct Decision<'a> {
     pub contested: Option<Prediction<'a>>,
 }
 
-// Whole-block winner, zero, predictor, four adjacent quarter samples,
-// five shared hints and up to two vectors per quadrant. P_Skip is
-// either zero or the whole-block predictor.
-pub(super) const MAX_CANDIDATES: usize = 3 + 4 + 5 + 2 * 4;
+// Whole-block winner, projected alternative, zero, predictor, four
+// adjacent quarter samples, five shared hints and up to two vectors per
+// quadrant. P_Skip is either zero or the whole-block predictor.
+pub(super) const MAX_CANDIDATES: usize = 4 + 4 + 5 + 2 * 4;
 
 impl Picture {
     pub(super) fn inter4_cost(&self, price: u32) -> u32 {
@@ -120,6 +120,12 @@ impl Picture {
                 ((y + reference.origin) as i32 * 4 + v.1) as usize,
             ]
         };
+        let alternative = if self.search_policy.strategy == crate::tuning::MotionSearch::Projected {
+            let at = pos(p.mv[0]);
+            self.project_anchor(&mut p, src, at, price)
+        } else {
+            None
+        };
         let cross = self.search_policy.satd_refinement == Some(0)
             && reference.dsp.luma_cross(
                 coded,
@@ -186,6 +192,9 @@ impl Picture {
         };
         add(Mv::default());
         add(p.skip);
+        if let Some(v) = alternative {
+            add(v);
+        }
         // A zero neighbour can force P_Skip to zero even when the median
         // predicts motion. Integer search rounded that median, and its
         // fractional refinement used SAD. Keep the original for SATD too.

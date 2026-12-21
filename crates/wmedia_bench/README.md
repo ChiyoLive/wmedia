@@ -142,7 +142,7 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_B_PAIR_QP` | Maximum controller QP for conventional and moving Live pairs, e.g. `32,44`. Defaults to `32,40`. Requires Live with B pictures |
 | `WMEDIA_BENCH_B_PARTITION` | Estimated price per additional B partition, requires B pictures |
 | `WMEDIA_BENCH_B_PAN` | One percentage limits motion over eight pixels per step. One `percent,pixels` pair checks composed anchor paths. Two pairs such as `6,24,12,48` check each step against the first pair and the complete path against the second. Requires temporal AQ and B pictures. Unset disables both checks |
-| `WMEDIA_BENCH_INTER_SEARCH` | `independent` searches both B reference lists separately. `hierarchical` adds a quarter-resolution P and B motion field and trajectory checks. Both widen the anchor search and require High profile, subpixel motion and mode decision. Unset uses the local search |
+| `WMEDIA_BENCH_INTER_SEARCH` | `independent` searches both B reference lists separately. `projected` combines regional P search with fractional proposals and early mode decisions. `hierarchical` adds a quarter-resolution P and B motion field and trajectory checks. All three widen the anchor search and require High profile, subpixel motion and mode decision. Unset uses the local search |
 | `WMEDIA_BENCH_P_SUB` | Estimated price per P subdivision below 8×8, requires RDO |
 | `WMEDIA_BENCH_B_PYRAMID` | Reference midpoint QP offset, requires `-b3` and reserves two initial DTS slots |
 | `WMEDIA_BENCH_B_FULL_SPAN` | Set to `1` to select the longest eligible B group. Requires B pictures |

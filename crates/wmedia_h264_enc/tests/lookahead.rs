@@ -934,7 +934,11 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     assert!(e.set_tuning(t).is_err());
     t.motion.satd_refinement = None;
     use wmedia_h264_enc::tuning::MotionSearch;
-    for strategy in [MotionSearch::Independent, MotionSearch::Hierarchical] {
+    for strategy in [
+        MotionSearch::Independent,
+        MotionSearch::Projected,
+        MotionSearch::Hierarchical,
+    ] {
         t.motion.strategy = strategy;
         assert!(e.set_tuning(t).is_err());
     }

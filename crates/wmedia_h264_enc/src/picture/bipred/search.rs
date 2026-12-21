@@ -6,7 +6,7 @@ use super::{LumaTrial, Motion, MotionCost, Mv, Pair, Picture, Plane, midpoint};
 use crate::{
     Branch,
     picture::{
-        motion::{STRIP, projected_axes},
+        motion::{STRIP, project},
         pyramid::Pyramid,
     },
     tuning::MotionSearch,
@@ -34,11 +34,18 @@ impl super::Scratch {
         reference: &Picture,
     ) {
         dst.guides.clear();
-        if dst.search_policy.strategy == MotionSearch::Hierarchical {
+        let strategy = dst.search_policy.strategy;
+        if matches!(
+            strategy,
+            MotionSearch::Hierarchical | MotionSearch::Projected
+        ) {
             self.search.pyramid.load(plane, dst);
-            self.search
-                .pyramid
-                .estimate(reference, &dst.hints, &mut dst.guides);
+            self.search.pyramid.estimate(
+                reference,
+                &dst.hints,
+                &mut dst.guides,
+                strategy == MotionSearch::Projected,
+            );
         }
     }
 }
@@ -56,14 +63,19 @@ impl Search {
         for guide in &mut self.guides {
             guide.clear();
         }
-        if dst.search_policy.strategy != MotionSearch::Hierarchical {
-            return;
+        let strategy = dst.search_policy.strategy;
+        if strategy == MotionSearch::Hierarchical {
+            self.pyramid.load(plane, dst);
+            for (ref_pic, field) in refs.into_iter().zip(&mut self.guides) {
+                self.pyramid.estimate(ref_pic, &dst.hints, field, false);
+            }
         }
-        self.pyramid.load(plane, dst);
-        for (ref_pic, field) in refs.into_iter().zip(&mut self.guides) {
-            self.pyramid.estimate(ref_pic, &dst.hints, field);
+        if matches!(
+            strategy,
+            MotionSearch::Projected | MotionSearch::Hierarchical
+        ) {
+            self.project(refs[1], branch, distances);
         }
-        self.project(refs[1], branch, distances);
     }
 
     // Project the position of a moving region as well as its velocity.
@@ -119,6 +131,7 @@ impl Search {
             refs,
             xy: [x, y],
             seed,
+            strategy,
             rates,
             hints,
         } = search;
@@ -132,7 +145,7 @@ impl Search {
             16,
         )
         .unwrap();
-        let precise = !self.projected.is_empty();
+
         let trajectory = self
             .projected
             .get(index)
@@ -163,7 +176,7 @@ impl Search {
             };
             let v = list.find(
                 [list.predictor, moved, Mv::default(), projected, guide],
-                precise,
+                strategy,
             );
             vectors[l] = v;
             rate[l] = list.bits(v) * rates.price;
@@ -200,6 +213,7 @@ pub(super) struct BlockSearch<'a> {
     pub(super) refs: [&'a Picture; 2],
     pub(super) xy: [usize; 2],
     pub(super) seed: Mv,
+    pub(super) strategy: MotionSearch,
     pub(super) rates: MotionCost,
     pub(super) hints: &'a [[Mv; 2]],
 }
@@ -259,8 +273,14 @@ impl List<'_> {
         }
     }
 
-    fn find(&self, starts: [Mv; 5], precise: bool) -> Mv {
-        let limit = self.price * if precise { 48 } else { 60 };
+    fn find(&self, starts: [Mv; 5], strategy: MotionSearch) -> Mv {
+        let precise = strategy == MotionSearch::Hierarchical;
+        let limit = self.price
+            * match strategy {
+                MotionSearch::Hierarchical => 48,
+                MotionSearch::Projected => 52,
+                _ => 60,
+            };
         let mut best = (u32::MAX, Mv::default());
         let rounded = starts.map(|Mv(x, y)| Mv((x + 2) & !3, (y + 2) & !3));
         for (i, &v) in rounded.iter().enumerate() {
@@ -302,26 +322,9 @@ impl List<'_> {
         }
         let centre = best.1;
         let [x, y] = self.position(centre).unwrap().map(|v| v / 4);
-        // A three-sample halo contains all thirteen staggered comparisons.
-        // Follow the same path and tie order without a native batch kernel.
-        if x >= 3 && y >= 3 && x + 19 <= r.stride && y + 19 <= r.rows {
-            let batch = r.dsp.axial_costs(self.source, r.coded(), [x, y]);
-            let [single, joint] = projected_axes(centre, |mv, i, _| {
-                let sad = if let Some(values) = &batch {
-                    u32::from(values[i])
-                } else {
-                    r.dsp
-                        .luma_sad(
-                            self.source,
-                            r.coded(),
-                            self.position(mv).unwrap(),
-                            Sampling::Staggered,
-                            u32::MAX,
-                        )
-                        .unwrap()
-                };
-                sad * 4 + self.penalty(mv)
-            });
+        if let Some([single, joint]) = project(r, self.source, [x, y], centre, |mv, sad| {
+            sad * 4 + self.penalty(mv)
+        }) {
             if !precise {
                 return joint;
             }
@@ -404,7 +407,11 @@ mod tests {
                     16,
                 )
                 .unwrap();
-                for precise in [true, false] {
+                for strategy in [
+                    MotionSearch::Hierarchical,
+                    MotionSearch::Independent,
+                    MotionSearch::Projected,
+                ] {
                     for predictor in [Mv(1, 2), Mv(-4, -1), Mv(24, 18)] {
                         let find = |reference: &Picture| {
                             let list = List {
@@ -417,7 +424,7 @@ mod tests {
                             };
                             let mv = list.find(
                                 [predictor, Mv(-99, 82), Mv::default(), Mv(7, 9), Mv(4, -5)],
-                                precise,
+                                strategy,
                             );
                             assert!(list.position(mv).is_some());
                             mv

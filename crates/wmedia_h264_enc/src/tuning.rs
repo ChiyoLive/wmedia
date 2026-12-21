@@ -406,6 +406,9 @@ pub enum MotionSearch {
     Local,
     /// Expand the P search range and search both B lists independently.
     Independent,
+    /// Use 32×32 guides, project fractional P candidates directly into
+    /// partition search and reserve full RDO for close decisions.
+    Projected,
     /// Also track 32×32 regions and their quadrants at quarter resolution.
     /// Refine both B predictions against the reconstructed reference pixels.
     Hierarchical,

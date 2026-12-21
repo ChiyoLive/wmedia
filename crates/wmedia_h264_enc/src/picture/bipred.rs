@@ -6,6 +6,7 @@ use super::{
 use crate::slices::Job;
 use crate::tuning::MotionSearch;
 
+mod projected;
 mod search;
 
 #[derive(Clone, Copy)]
@@ -180,7 +181,7 @@ impl Pair {
 // predictor can leave the available reference at picture or band edges.
 impl Pair {
     fn spatial_prediction(
-        &self,
+        cache: Option<&Self>,
         refs: [&Picture; 2],
         [x, y]: [usize; 2],
         direct: Motion,
@@ -189,8 +190,8 @@ impl Pair {
         for (l, r) in refs.into_iter().enumerate() {
             let Some(v) = direct[l] else { continue };
             let mut buf = [[0; 16]; 16];
-            let pixels = if v == self.mv[l] {
-                &self.pixels[l]
+            let pixels = if let Some(pair) = cache.filter(|p| v == p.mv[l]) {
+                &pair.pixels[l]
             } else {
                 let rx = x as i32 * 4 + v.0;
                 let ry = (y + r.y.origin) as i32 * 4 + v.1;
@@ -331,7 +332,7 @@ impl LumaTrial {
     }
 }
 
-fn blend(a: &mut super::Luma16, b: &super::Luma16) {
+fn blend<const N: usize>(a: &mut [[u8; N]; N], b: &[[u8; N]; N]) {
     for (v, &other) in a.as_flattened_mut().iter_mut().zip(b.as_flattened()) {
         *v = (u16::from(*v) + u16::from(other)).div_ceil(2) as u8;
     }
@@ -426,6 +427,7 @@ impl Picture {
             search.prepare(self, planes[0], [past, future], job.branch, distances);
         }
         let independent = job.search.strategy != MotionSearch::Local;
+        let fast = job.search.strategy == MotionSearch::Projected;
         let temporal = job.temporal_direct();
         let metric = if job.search.paired_rms {
             Metric::Rms(self.y.dsp)
@@ -520,14 +522,36 @@ impl Picture {
             } else {
                 None
             };
-            let (mut selected, mut cost, pair) = if inferred
+            // A cheap inferred vector can end both list searches. It
+            // is still tested for residual energy in every component.
+            let quick = if fast {
+                // Round the capped motion allowance down to a whole
+                // number of bits at the residual price.
+                let limit = price * (44 * rates.price / price);
+                if let Some(p) = &inferred {
+                    (p.cost <= limit).then_some((p.pair.mv.map(Some), p.cost, p.pair.pixels[2]))
+                } else {
+                    direct.and_then(|mv| {
+                        let pixels = Pair::spatial_prediction(None, [past, future], [x, y], mv)?;
+                        let cost = metric.error(&trial.src, &pixels);
+                        (cost <= limit).then_some((mv, cost, pixels))
+                    })
+                }
+            } else {
+                None
+            };
+            let (mut selected, mut cost, pair) = if let Some((mv, cost, pixels)) = quick {
+                trial.pred = pixels;
+                direct = Some(mv);
+                (mv, cost, None)
+            } else if inferred
                 .as_ref()
                 .is_some_and(|probe| probe.cost <= rates.price * u32::from(rates.tuning.early_exit))
             {
                 let probe = inferred.unwrap();
                 trial.pred = probe.pair.pixels[2];
                 direct = Some(probe.pair.mv.map(Some));
-                (probe.pair.mv.map(Some), probe.cost, probe.pair)
+                (probe.pair.mv.map(Some), probe.cost, Some(probe.pair))
             } else {
                 let cached = inferred.as_ref().map(|p| &p.pair);
                 let (mut selected, mut cost, mut pair) = if independent {
@@ -537,6 +561,7 @@ impl Picture {
                             refs: [past, future],
                             xy: [x, y],
                             seed: seed.unwrap_or_default(),
+                            strategy: job.search.strategy,
                             rates,
                             hints,
                         },
@@ -585,14 +610,15 @@ impl Picture {
                     cost = probe.cost;
                     direct = Some(selected);
                 }
-                (selected, cost, pair)
+                (selected, cost, Some(pair))
             };
             // A jointly good average may lose both single-list searches.
             // Keep their pixels available for the later split trial.
             if let (Some(percent), Some(motion)) = (probe, direct)
                 && motion != selected
                 && cost > 0
-                && let Some(pixels) = pair.spatial_prediction([past, future], [x, y], motion)
+                && let Some(pixels) =
+                    Pair::spatial_prediction(pair.as_ref(), [past, future], [x, y], motion)
             {
                 let error = metric.error(&trial.src, &pixels);
                 if error * 100 <= cost * u32::from(percent) {
@@ -638,6 +664,7 @@ impl Picture {
             let mut whole_pixels = None;
             let mut shape = Shape::Whole;
             if !projected
+                && let Some(pair) = &pair
                 && let Some(extra) = rates.tuning.partition_cost
                 && cost > rates.price * (u32::from(extra) + u32::from(rates.tuning.single))
             {
@@ -647,7 +674,7 @@ impl Picture {
                     extra,
                 };
                 let saved = trial.pred;
-                if let Some((split, winner)) = search.choose(&mut trial, &pair, cost) {
+                if let Some((split, winner)) = search.choose(&mut trial, pair, cost) {
                     if job.rdo.is_some() {
                         whole_pixels = Some(saved);
                     }
@@ -665,6 +692,7 @@ impl Picture {
             // means only screen the trial. Intra uses reconstructed edges.
             let intra_rate = u32::from(crate::tuning::IntraProbe::default().bits) * price;
             let mut intra = check_intra
+                && pair.is_some()
                 && qp >= 12
                 && whole_pixels.is_none()
                 && cost > intra_rate
@@ -681,13 +709,39 @@ impl Picture {
             }
             // Compare reconstructed YUV and the CABAC interval from the
             // same committed neighbours. Replay the challenger only on a win.
+            let empty = fast
+                && !intra
+                && !projected
+                && shape == Shape::Whole
+                && whole_pixels.is_none()
+                && self.accept_prediction([past, future], planes, [x, y], &trial, selected, qp);
             let challenger = (shape, block, intra);
             let mut other_score = None;
             let mut other_pixels = None;
             let measure = whole_pixels.is_some();
             let start = if measure { cabac.position(w) } else { 0 };
-            let saved = (measure || whole_direct).then(|| cabac.clone());
+            let saved = (measure || whole_direct && !empty).then(|| cabac.clone());
             loop {
+                if empty {
+                    let mut syntax = cabac.writer(w);
+                    syntax.b_skip(neighbours, whole_direct);
+                    if !whole_direct {
+                        syntax.b_inter(
+                            neighbours,
+                            shape,
+                            &block.delta,
+                            [&left.delta, &top.delta],
+                            false,
+                        );
+                        syntax.pattern(neighbours, 0);
+                        all_skip = false;
+                    }
+                    self.meta[idx] = Meta {
+                        skip: whole_direct,
+                        ..Default::default()
+                    };
+                    break;
+                }
                 let probing = whole_pixels.is_some();
                 let can_skip = !intra && shape == Shape::Whole && whole_direct;
                 let inferred = can_skip && job.rdo.is_some();
@@ -1190,7 +1244,8 @@ mod tests {
         past.y.pixels.fill(10);
         future.y.pixels.fill(111);
         let pair = Pair::new([Mv(0, 0); 2], [[[10; 16]; 16], [[111; 16]; 16]]);
-        let predict = |a, b| pair.spatial_prediction([&past, &future], [0, 0], [a, b]);
+        let predict =
+            |a, b| Pair::spatial_prediction(Some(&pair), [&past, &future], [0, 0], [a, b]);
         assert_eq!(
             predict(Some(Mv(0, 0)), Some(Mv(4, 0))),
             Some([[61; 16]; 16])

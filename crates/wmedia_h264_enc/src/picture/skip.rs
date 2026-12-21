@@ -146,6 +146,13 @@ impl Picture {
                 }
             }
         }
+        self.clear_inter(x, y);
+        Some((mv, sse))
+    }
+
+    /// Inferred zero coefficients, including the luma prediction modes
+    /// consulted by a later intra neighbour. Motion is committed separately.
+    pub(super) fn clear_inter(&mut self, x: usize, y: usize) {
         self.y.clear_counts(x, y, 16);
         for row in 0..4 {
             let start = (y / 4 + row) * (self.y.stride / 4) + x / 4;
@@ -154,7 +161,6 @@ impl Picture {
         for plane in &mut self.uv {
             plane.clear_counts(x / 2, y / 2, 8);
         }
-        Some((mv, sse))
     }
 
     // A block with nonzero quantized coefficients can still be discarded

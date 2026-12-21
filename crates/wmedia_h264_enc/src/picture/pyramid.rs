@@ -123,7 +123,13 @@ impl Pyramid {
         }
     }
 
-    pub(super) fn estimate(&mut self, reference: &Picture, hints: &[Mv], dst: &mut Vec<Mv>) {
+    pub(super) fn estimate(
+        &mut self,
+        reference: &Picture,
+        hints: &[Mv],
+        dst: &mut Vec<Mv>,
+        regions_only: bool,
+    ) {
         dst.clear();
         let r = &reference.y;
         if r.width < 32 || r.height < 32 {
@@ -145,6 +151,9 @@ impl Pyramid {
         let count = reference.motion.len();
         let stride = cols.div_ceil(2);
         let cells = stride * (count / cols).div_ceil(2);
+        // Regional hints are only the start of a full resolution search.
+        // Skip polishing sub-pixel luma differences on the coarse grid.
+        let limit = if regions_only { STILL * 8 } else { STILL * 4 };
         self.regions.clear();
         self.regions.resize(cells, Match::default());
         let seed = |i: usize| {
@@ -179,7 +188,7 @@ impl Pyramid {
                         cost: cost(Mv::default()),
                     }
                 };
-                if best.cost > STILL * 4 {
+                if best.cost > limit {
                     let previous = i.wrapping_add_signed(delta);
                     let above = i.wrapping_add_signed(delta * stride as isize);
                     let at = |j: usize| self.regions.get(j).map_or(Mv::default(), |m| m.mv);
@@ -204,7 +213,7 @@ impl Pyramid {
                             &[8, 4, 2, 1, 1][..]
                         };
                         for &step in steps {
-                            if best.cost <= STILL * 4 {
+                            if best.cost <= limit {
                                 break;
                             }
                             best.diamond(step, &cost);
@@ -220,7 +229,7 @@ impl Pyramid {
             let j = y / 2 * stride + x / 2;
             let region = self.regions[j];
             let mut mv = region.mv;
-            if region.cost > STILL * 4 {
+            if !regions_only && region.cost > limit {
                 let patch = self.source.patch::<4>(x * 4, y * 4);
                 let cost =
                     |v: Mv| patch.cost(&self.reference, top, v) + 4 * u32::from(v != region.mv);
@@ -284,7 +293,7 @@ mod tests {
         let mut field = Vec::new();
         for _ in 0..2 {
             work.load(plane, &picture);
-            work.estimate(&picture, &picture.hints, &mut field);
+            work.estimate(&picture, &picture.hints, &mut field, false);
             assert_eq!(field.len(), 45);
             for row in field.as_chunks::<9>().0 {
                 assert_eq!(row[..4], [Mv(128, 0); 4]);
@@ -298,7 +307,7 @@ mod tests {
                 DspFns::scalar(),
             );
             work.load(plane, &small);
-            work.estimate(&small, &small.hints, &mut field);
+            work.estimate(&small, &small.hints, &mut field, true);
             assert!(field.is_empty());
         }
     }
