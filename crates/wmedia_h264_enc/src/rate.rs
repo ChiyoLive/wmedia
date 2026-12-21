@@ -509,14 +509,36 @@ impl Controller {
     }
 
     #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-    pub fn accept_abr(&mut self, bytes: usize, qp: u8, all_skip: bool, idr: bool) -> bool {
-        debug_assert!(self.is_abr());
-        self.charge(bytes, None, qp, all_skip, idr)
+    pub fn take_repeat_start(&mut self) -> Option<u16> {
+        // A reservation belongs to the scheduled P picture. The second
+        // half of an accepted pair stays on the committed controller.
+        if let AbrFeedback::First { recovery } = self.feedback {
+            self.feedback = AbrFeedback::Single;
+            Some(recovery)
+        } else {
+            None
+        }
     }
 
     #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-    pub fn pair_in_progress(&self) -> bool {
-        !matches!(self.feedback, AbrFeedback::Single)
+    pub fn accept_abr(
+        &mut self,
+        bytes: usize,
+        qp: u8,
+        all_skip: bool,
+        idr: bool,
+        repeat_start: Option<u16>,
+    ) -> bool {
+        debug_assert!(self.is_abr());
+        let mut next = *self;
+        if let Some(recovery) = repeat_start {
+            next.start_repeat_pair(recovery);
+        }
+        if !next.charge(bytes, None, qp, all_skip, idr) {
+            return false;
+        }
+        *self = next;
+        true
     }
 
     fn charge(
@@ -1170,4 +1192,38 @@ fn still_savings_respect_buffer_threshold_and_qp_headroom() {
         assert_eq!(rc.still_offset(&input.view()), expected);
         assert_eq!((rc.credit, rc.qp), (credit, qp));
     }
+}
+
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+#[test]
+fn queued_repeat_reservations_survive_retries_without_advancing_feedback() {
+    let mut rc = Controller::new(
+        RateControl::Abr {
+            bitrate: 60_001,
+            vbv_buffer: 2_000,
+        },
+        TimeBase::new(1, 60).unwrap(),
+    )
+    .unwrap();
+    rc.start_repeat_pair(60);
+    let start = rc.take_repeat_start();
+    assert_eq!(start, Some(60));
+    assert_eq!(rc.take_repeat_start(), None);
+    let mut forecast = rc;
+    assert!(forecast.accept_abr(200, 32, false, false, start));
+    assert!(forecast.expects_repeat());
+    assert!(forecast.accept_abr(50, 32, false, false, None));
+    assert!(!rc.accept_abr(251, 28, false, false, start));
+    assert!(matches!(rc.feedback, AbrFeedback::Single));
+    assert_eq!((rc.credit, rc.fraction), (2_000, 0));
+    assert!(rc.accept_abr(200, 32, false, false, start));
+    assert_eq!(rc.take_repeat_start(), None);
+    assert!(!rc.accept_abr(176, 32, false, false, None));
+    assert!(rc.expects_repeat());
+    assert!(rc.accept_abr(50, 32, false, false, None));
+    assert!(!rc.expects_repeat());
+    assert_eq!(
+        (rc.credit, rc.fraction, rc.qp),
+        (forecast.credit, forecast.fraction, forecast.qp)
+    );
 }

@@ -108,6 +108,14 @@ struct ResultSet {
 }
 
 fn run(e: &mut H264Encoder, rate: RateControl) -> ResultSet {
+    run_with_source(e, rate, |i| i)
+}
+
+fn run_with_source(
+    e: &mut H264Encoder,
+    rate: RateControl,
+    source: impl Fn(usize) -> usize,
+) -> ResultSet {
     let ahead = e.encoding_mode().lookahead();
     let mut sources = FramePool::new(size(W, H), ahead + 1).unwrap();
     let mut packets = Vec::new();
@@ -126,7 +134,12 @@ fn run(e: &mut H264Encoder, rate: RateControl) -> ResultSet {
             if abr && i == 52 {
                 e.set_bitrate(RATE).unwrap();
             }
-            e.send(frame(&mut sources, i)).unwrap();
+            let mut input = frame(&mut sources, source(i));
+            input.pts = Some(Timestamp {
+                ticks: pts(i),
+                time_base: base(),
+            });
+            e.send(input).unwrap();
             assert_eq!(e.in_flight(), (i + 1).min(ahead + 1));
         } else if i == N {
             e.finish().unwrap();
@@ -475,4 +488,38 @@ fn disabling_reordering_or_reselecting_the_mode_restores_serial_submission() {
         assert!(matches!(e.receive(), Ok(Output::Ready(_))));
         assert!(matches!(e.receive(), Ok(Output::End)));
     }
+}
+
+#[test]
+#[ignore = "requires ffmpeg"]
+fn repeated_live_inputs_can_leave_the_reference_chain_across_bitrate_steps() {
+    let encode = |workers| {
+        let mut e = open(abr(), 2);
+        let mut tuning = e.tuning();
+        let mut cadence = wmedia_h264_enc::tuning::RepeatFeedback::default();
+        cadence.disposable = true;
+        tuning.repeat_feedback = Some(cadence);
+        tuning.groups.sparse_groups = true;
+        e.set_tuning(tuning).unwrap();
+        e.set_slice_pool(Some(threads(workers)));
+        e.set_frame_pipeline(5).unwrap();
+        run_with_source(&mut e, abr(), |i| {
+            if (14..44).contains(&i) { i / 2 * 4 } else { i }
+        })
+    };
+    let encoded = encode(4);
+    assert!(encoded == encode(1));
+    for i in [17, 19, 21] {
+        let (pts_i, _, _, _, data) = &encoded.packets[i];
+        assert_eq!(*pts_i, pts(i));
+        assert!(data.windows(4).any(|p| p == [0, 0, 1, 1]));
+    }
+    compare_decode(
+        encoded.packets.into_iter().flat_map(|p| p.4).collect(),
+        &encoded.frames.concat(),
+        W as usize,
+        H as usize,
+        &[0],
+        N,
+    );
 }

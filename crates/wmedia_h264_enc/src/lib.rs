@@ -661,7 +661,14 @@ impl H264Encoder {
                     position: self.position,
                     interval: self.interval,
                 };
-                let task = slices::frames::Input::new(input, plan, nal_header, nominal, retry);
+                let task = slices::frames::Input::new(
+                    input,
+                    plan,
+                    nal_header,
+                    nominal,
+                    retry,
+                    self.rate.take_repeat_start(),
+                );
                 frames.submit(timing, task);
                 break;
             }

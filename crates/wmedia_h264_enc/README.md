@@ -116,6 +116,8 @@ This seeds the nominal QP used for feedback. The ordinary IDR offset still appli
 
 With Live ABR and RDO, `tuning.repeat_feedback = Some(Default::default())` enables an independent cadence detector. Two changes of at least six luma levels, each immediately followed by a mean change below one, activate it. A changing P picture followed by a near-repeat P in the same GOP and rate interval can share a single QP feedback step. After each packet fits, the encoder spends its actual bytes and applies that packet's fractional refill. The combined cost is compared with the sum of both goals. The default debt recovery horizon for pairs is 60 frames.
 
+Set `RepeatFeedback::disposable` to keep the first picture as a reference when B pictures are enabled. The second picture still codes all planes and carries its own presentation timestamp. This lets the next anchor start while the repeat finishes. A frame pipeline carries the pair reservation on the first job. Both predicted and actual packet costs use it in decoding order. A VBV retry keeps the reservation, and a forced IDR or bitrate step prevents a pair from starting across the boundary.
+
 Near-repeats in this cadence get a temporary six-step QP increase and can qualify for the existing stationary-band test during motion. Skips still check all three planes. Small local updates may receive fewer bits. The offset does not feed back into nominal QP unless VBV forces a retry. See `tuning::RepeatFeedback` for the three controls. This option defaults to off and does not require the intra probe or a change to the B limit.
 
 ## Optional ABR protection under low credit

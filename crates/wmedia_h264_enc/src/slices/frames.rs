@@ -233,6 +233,7 @@ pub(crate) struct Input {
     header: u8,
     retry: Retry,
     nominal: u8,
+    repeat_start: Option<u16>,
 }
 
 impl Input {
@@ -242,6 +243,7 @@ impl Input {
         header: u8,
         nominal: u8,
         retry: Retry,
+        repeat_start: Option<u16>,
     ) -> Self {
         Self {
             source: source.clone(),
@@ -251,6 +253,7 @@ impl Input {
             header,
             retry,
             nominal,
+            repeat_start,
         }
     }
 
@@ -444,7 +447,13 @@ impl Pipeline {
         for pending in &self.waiting {
             let (expected, skip) = self.costs.predict(pending)?;
             let bytes = expected.min(rate.payload_limit(0));
-            if !rate.accept_abr(bytes, pending.feedback(), skip, false) {
+            if !rate.accept_abr(
+                bytes,
+                pending.feedback(),
+                skip,
+                false,
+                pending.input.repeat_start,
+            ) {
                 return None;
             }
         }
@@ -546,7 +555,13 @@ impl Pipeline {
             let idr = matches!(job.kind, Slice::Idr(_));
             if rate.is_abr() {
                 let skip = result.bands.iter().all(|b| b.all_skip == Some(true));
-                if !rate.accept_abr(result.data.len(), p.feedback(), skip, idr) {
+                if !rate.accept_abr(
+                    result.data.len(),
+                    p.feedback(),
+                    skip,
+                    idr,
+                    p.input.repeat_start,
+                ) {
                     changed = p.input.header & 0x60 != 0;
                     self.retry(rate)?;
                     continue;

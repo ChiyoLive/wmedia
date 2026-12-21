@@ -920,6 +920,9 @@ pub struct RepeatFeedback {
     pub repeat_qp: u8,
     /// Repay accumulated debt over this many nominal frames (at least one).
     pub recovery_frames: u16,
+    /// With B pictures enabled, keep the previous anchor in the DPB.
+    /// A near-repeat is still coded as a P picture with its own residual.
+    pub disposable: bool,
 }
 
 impl Default for RepeatFeedback {
@@ -928,6 +931,7 @@ impl Default for RepeatFeedback {
             min_change: std::num::NonZeroU8::new(6).unwrap(),
             repeat_qp: 6,
             recovery_frames: 60,
+            disposable: false,
         }
     }
 }

@@ -98,7 +98,7 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_DISPOSABLE_REPEAT` | Recording CRF with reordered RDO. Use non-reference P pictures for [intermittent repeats](results/development/README.md#non-reference-p-pictures-for-intermittent-motion). Try `4,9` for minimum motion and QP increase. Off when unset |
 | `WMEDIA_BENCH_LIVE_MOTION_RUN` | Reconsider the moving-scene thresholds inside a quiet Live GOP after 1–10 consecutive preview changes above the motion floor. Requires reordered RDO. Off when unset |
 | `WMEDIA_BENCH_MOTION_FLOOR` | Exclusive lower bound on mean preview change on both sides of a B picture in Recording and moving Live GOPs, default 1 |
-| `WMEDIA_BENCH_REPEAT_FEEDBACK` | `min_change,repeat_qp,recovery_frames` for Live ABR with RDO. Try `6,6,60`. Unset disables it |
+| `WMEDIA_BENCH_REPEAT_FEEDBACK` | `min_change,repeat_qp,recovery_frames[,disposable]` for Live ABR with RDO. With B pictures, `6,6,60,disposable` keeps near-repeats out of the reference chain. Unset disables it |
 | `WMEDIA_BENCH_LIVE_STARTUP` | `min_change,max_qp_delta[,detail_percent]` for initial Live ABR allocation with RDO. Try `12,16,200`. Unset disables it |
 | `WMEDIA_BENCH_LIVE_RESIDUAL` | `1` also estimates the initial QP increase from compensated prediction error. Requires `WMEDIA_BENCH_LIVE_STARTUP` and temporal AQ. |
 | `WMEDIA_BENCH_LIVE_IDR_BUDGET` | `1` adjusts the trial QP of each Live ABR IDR using detail, likely reuse and current buffer credit. Requires RDO. See the [quality comparison](results/diagnostics/search.md#budget-live-refresh-pictures). |

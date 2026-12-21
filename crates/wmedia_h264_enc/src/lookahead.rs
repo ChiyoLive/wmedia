@@ -503,21 +503,13 @@ impl Lookahead {
     fn schedule(&mut self, encoder: &mut H264Encoder) -> Result<(), Error> {
         let depth = encoder.frames.as_ref().unwrap().depth;
         while encoder.submitted() < depth && !self.queue.is_empty() {
-            // A rate change belongs to its marked input. A near-repeat
-            // pair updates one controller in two calls. Do not let either
-            // action run ahead of the packet that must precede it.
+            // A rate change belongs to its marked input. Repeat-pair
+            // reservations travel with the job and are replayed in order
+            // on the forecast and again when accepting the actual bytes.
             let abr = encoder.rate.is_abr();
             if abr && encoder.submitted() > 0 && self.pending.is_none() {
                 let head = &self.queue[0];
-                if encoder.position == 0
-                    || head.force
-                    || head.rate.is_some()
-                    || encoder.rate.pair_in_progress()
-                    || encoder
-                        .tuning
-                        .repeat_feedback
-                        .is_some_and(|v| self.repeat_cadence(v.min_change))
-                {
+                if encoder.position == 0 || head.force || head.rate.is_some() {
                     break;
                 }
             }
@@ -536,7 +528,7 @@ impl Lookahead {
             let crate::Dispatch::Scheduled { idr } = result? else {
                 return Err(Error::Range);
             };
-            if abr && (idr || encoder.rate.pair_in_progress()) {
+            if abr && idr {
                 break;
             }
         }
@@ -729,6 +721,7 @@ impl Lookahead {
         // may be a repeat that supplies an accurate one-sided prediction.
         // Never exchange pictures across an IDR, flash, cut or rate step.
         if encoder.reordered
+            && !encoder.rate.expects_repeat()
             && encoder
                 .rate
                 .pair_allowed(policy.groups.pair_qp[usize::from(adaptive)])
@@ -894,8 +887,8 @@ impl Lookahead {
         if let Some(rate) = head.rate {
             encoder.rate.set_bitrate(rate)?;
         }
-        // A near-repeat cannot begin a B group (both sides must move).
-        // Bound the reservation to the next P in this same control interval.
+        // Reserve the second P in the same control interval. Even when
+        // localized updates allow B groups, the reserved P stays in order.
         let mut repeat = false;
         let mut offset = offset;
         if idr && live && policy.live_idr_budget {
@@ -933,7 +926,10 @@ impl Lookahead {
         // A low preview difference alone also occurs on slow pans. Require
         // two more motion-to-still transitions before the next boundary.
         // Code all three planes normally, but keep the sharper anchor.
-        let mut disposable = flash && !idr;
+        let mut disposable = (flash && !idr)
+            || (repeat
+                && encoder.reordered
+                && policy.repeat_feedback.is_some_and(|p| p.disposable));
         if recording
             && encoder.reordered
             && !idr
@@ -1515,4 +1511,88 @@ fn still_run_requires_three_future_steps_before_any_boundary() {
     assert!(!look.sustained_still(3));
     look.queue.pop_back();
     assert!(!look.sustained_still(3));
+}
+
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+#[test]
+fn live_can_queue_both_halves_of_multiple_repeat_pairs() {
+    use crate::{CodingTools, Entropy, RateControl};
+    use wmedia_core::{Encoder, FramePool, Session, TimeBase, Timestamp};
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 60).unwrap();
+    let mut encoder = H264Encoder::high(
+        size,
+        time,
+        time,
+        60,
+        RateControl::Abr {
+            bitrate: 60_000,
+            vbv_buffer: 60_000,
+        },
+        CodingTools {
+            entropy: Entropy::Cabac,
+            mode_decision: true,
+            ..Default::default()
+        },
+        1.try_into().unwrap(),
+    )
+    .unwrap();
+    encoder.set_encoding_mode(EncodingMode::Live).unwrap();
+    encoder.set_rdo(true).unwrap();
+    encoder.set_b_frames(true).unwrap();
+    let mut tuning = encoder.tuning();
+    tuning.repeat_feedback = Some(crate::tuning::RepeatFeedback {
+        disposable: true,
+        ..Default::default()
+    });
+    encoder.set_tuning(tuning).unwrap();
+    encoder.set_slice_pool(Some(std::sync::Arc::new(
+        rayon_core::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    )));
+    encoder.set_frame_pipeline(5).unwrap();
+    let mut pool = FramePool::<Yuv420p>::new(size, 11).unwrap();
+    let mut peak = 0;
+    for n in 0..35usize {
+        if n < 25 {
+            let mut frame = pool.try_acquire().unwrap();
+            frame
+                .plane_mut(0)
+                .unwrap()
+                .0
+                .fill(if n.div_ceil(2) % 2 == 0 { 48 } else { 60 });
+            let mut frame = frame.freeze();
+            frame.pts = Some(Timestamp {
+                ticks: n as i64,
+                time_base: time,
+            });
+            encoder.send(frame).unwrap();
+        } else if n == 25 {
+            encoder.finish().unwrap();
+        }
+        let output = encoder.receive().unwrap();
+        if n < 10 {
+            assert!(matches!(output, Output::NeedInput));
+            continue;
+        }
+        let Output::Ready(packet) = output else {
+            panic!()
+        };
+        let index = n - 10;
+        assert_eq!(packet.timing.pts, Some(index as i64));
+        if (1..=12).contains(&index) {
+            assert_eq!(encoder.rate.expects_repeat(), index % 2 == 1);
+            let disposable = packet.data.windows(4).any(|p| p == [0, 0, 1, 1]);
+            assert_eq!(disposable, index % 2 == 0);
+            peak = peak.max(encoder.submitted());
+        }
+    }
+    assert!(peak >= 3);
+    assert!(matches!(encoder.receive(), Ok(Output::End)));
+    assert!(!encoder.rate.expects_repeat());
 }

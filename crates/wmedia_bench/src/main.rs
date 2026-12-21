@@ -928,9 +928,11 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         policy.min_change = fields.next().ok_or("missing minimum change")?.parse()?;
         policy.repeat_qp = fields.next().ok_or("missing repeat QP")?.parse()?;
         policy.recovery_frames = fields.next().ok_or("missing recovery interval")?.parse()?;
-        if fields.next().is_some() {
-            return Err("expected min_change,repeat_qp,recovery_frames".into());
-        }
+        policy.disposable = match (fields.next(), fields.next()) {
+            (None, None) => false,
+            (Some("disposable"), None) => true,
+            _ => return Err("expected min_change,repeat_qp,recovery_frames[,disposable]".into()),
+        };
         tuning.repeat_feedback = Some(policy);
     }
     if let Some(v) = options.remove("WMEDIA_BENCH_LIVE_STILL_MISSES") {
