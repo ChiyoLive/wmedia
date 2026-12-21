@@ -25,7 +25,7 @@ The 4×4 schedule reproduces the raw CLI. The 8×8 schedule uses all available w
 | Continuous | Recording | 4×4 | 0/7 | 7/7 | 0/7 | 0 | 7 | 0 |
 | Continuous | Recording | 8×8 | 0/7 | 7/7 | 0/7 | 0 | 7 | 0 |
 
-ZeroLatency has five undefined quality comparisons per schedule across the two sets. They stay in the denominator. For Live, the original Apex clip is a [borderline quality pass](#repeatability-of-the-live-control) at 4×4. Counting it as a miss would reduce the original 4×4 Live joint count to 14/35. The recorded result uses the first sweep throughout.
+ZeroLatency has five undefined quality comparisons per schedule across the two sets. They stay in the denominator. The [targeted rerun under the pointwise rule](pointwise.md) reports the revised decisions separately. This table retains the original BD-rate-only rule. For Live, the original Apex clip is a [borderline quality pass](#repeatability-of-the-live-control) at 4×4. Counting it as a miss would reduce the original 4×4 Live joint count to 14/35. The recorded result uses the first sweep throughout.
 
 The four original motion clips account for two ZeroLatency joint passes and zero Live or Recording joint passes with either schedule. Use the `set` column to separate them from the other 31 original clips.
 

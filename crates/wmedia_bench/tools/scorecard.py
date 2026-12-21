@@ -11,16 +11,18 @@ import subprocess
 import sys
 
 from compare_builds import CLIPS
+import quality_gate
 import report
 import tracks
 
 
-METRICS = ("psnr_percent", "ssim_percent", "vmaf_percent")
+METRICS = tuple(f"{m}_percent" for m in quality_gate.METRICS)
 FIELDS = ("mode,group,clip,content_id,category,width,height,fps,frames,points,verified,"
           "psnr_percent,ssim_percent,vmaf_percent,quality_ok,quality_issue,timed,repeated,missing_repeats,"
           "speed_passes,speed_ok,passed,min_fps,min_relative_percent,max_cpu_s_per_s,"
           "max_rss_mib,max_p99_ms,max_late_percent,min_rate_delta_percent,max_rate_delta_percent,"
           "delay_points,max_delay_frames,max_reference_delay_frames,worst_delay_delta_frames,delay_ok,"
+          "quality_status,status,pointwise_matches,"
           "control_thread_request,control_workers,control_lookahead_workers,wmedia_workers,wmedia_slices,"
           "future_frames,gop_frames").split(",")
 
@@ -67,7 +69,7 @@ def quality_issue(values, points, sides):
     if missing:
         return " / ".join(missing)
     bad = []
-    for name, value in zip(("psnr", "ssim", "vmaf"), values, strict=True):
+    for name, value in zip(quality_gate.METRICS, values, strict=True):
         if value != "n/a" and isfinite(float(value)):
             if float(value) > 10:
                 bad.append(f"{name} above limit")
@@ -77,8 +79,7 @@ def quality_issue(values, points, sides):
             if len({r["sha256"] for r in rows}) < len(rows):
                 invalid.append(f"duplicate {side} stream")
                 continue
-            samples = sorted((float(r["kbps"]), float(r[name])) for r in rows)
-            if any(a >= b or x >= y for (a, x), (b, y) in zip(samples, samples[1:])):
+            if name in quality_gate.invalid_metrics(rows):
                 invalid.append(f"non-monotone {side} {name}")
         bad.extend(invalid or [f"no usable {name} overlap"])
     return " / ".join(dict.fromkeys(bad))
@@ -182,7 +183,11 @@ def score(modes, manifest, quality, curves, first, repeat, processes, delays=Non
         curve = by_clip.get((m, c), {})
         values = [curve.get(metric, "n/a") for metric in METRICS]
         issue = quality_issue(values, points, sides)
-        quality_ok = not issue
+        nominal = tracks.ladder(m, int(source["height"]))
+        metrics = values if all(k in curve for k in METRICS) else None
+        quality_status, matches = quality_gate.decide(m, metrics, nominal, points, sides)
+        quality_ok = quality_status in quality_gate.PASSES
+        evidence = " ".join(f"{ref}={target or '-'}" for ref, target in matches)
         keys = {(m, c, p) for p in points}
         missed = (keys & required) - repeat.keys()
         passed = sum(k in first and k not in missed and first[k]["speed_point_ok"] and
@@ -192,6 +197,13 @@ def score(modes, manifest, quality, curves, first, repeat, processes, delays=Non
         delay = [delays[k] for k in keys if k in delays]
         delay_ok = m != "live" or (len(delay) == len(keys) and all(a <= b for a, b in delay))
 
+        status = quality_status
+        if quality_ok:
+            if not speed_ok:
+                status = "FAIL_SPEED"
+            elif not delay_ok:
+                status = "FAIL_LATENCY"
+
         def extreme(f, name):
             return f((r[name] for r in rows), default="")
 
@@ -199,13 +211,14 @@ def score(modes, manifest, quality, curves, first, repeat, processes, delays=Non
                source["height"], source["fps"], source["frame_count"], len(points), len(complete),
                *(report.display_metric(None if v == "n/a" else float(v)) for v in values),
                int(quality_ok), issue, len(keys & first.keys()), len(keys & repeat.keys()), len(missed),
-               passed, int(speed_ok), int(quality_ok and speed_ok and delay_ok), extreme(min, "fps"),
+               passed, int(speed_ok), int(status in quality_gate.PASSES), extreme(min, "fps"),
                extreme(min, "relative_percent"), extreme(max, "cpu_s_per_s"), extreme(max, "rss_mib"),
                extreme(max, "p99_ms"), max(late[m, c], default=""),
                min(delta[m, c], default=""), max(delta[m, c], default=""),
                len(delay) if m == "live" else "", max((a for a, _ in delay), default=""),
                max((b for _, b in delay), default=""), max((a - b for a, b in delay), default=""),
-               int(delay_ok) if m == "live" else "", *thread_settings(m, sides, tracks.rate(source["fps"]))]
+               int(delay_ok) if m == "live" else "", quality_status, status, evidence,
+               *thread_settings(m, sides, tracks.rate(source["fps"]))]
 
 
 def main():

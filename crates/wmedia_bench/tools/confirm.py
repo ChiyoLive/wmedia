@@ -9,6 +9,7 @@ import sys
 from types import SimpleNamespace
 
 from cpu_load import BusyHost, LoadGuard
+import quality_gate
 import report
 import scorecard
 import tracks
@@ -139,7 +140,7 @@ def main():
                                         workers=args.workers, slices=args.slices,
                                         no_bframes=False, flat_b=False)
     # A changed driver or repeat policy also starts a different experiment.
-    files.extend(Path(module.__file__) for module in (tracks, tracks.corpus, report, scorecard))
+    files.extend(Path(module.__file__) for module in (tracks, tracks.corpus, report, scorecard, quality_gate))
     files.extend((Path(__file__), Path(__file__).with_name("cpu_load.py")))
     policy = {k: getattr(args, k) for k in ("execution", "x264_threads", "workers", "slices")}
     digest = [sorted(args.split), policy, *[tracks.corpus.digest(p) for p in files]]

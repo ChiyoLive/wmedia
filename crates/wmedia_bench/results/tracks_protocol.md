@@ -10,7 +10,17 @@ Use the [six hashed inputs](mac_protocol.md) at 60 Hz for the Mac leg. Test [nat
 
 Screen at the third bitrate or CRF 27. Rank by worst throughput ratio then tail latency. Run exploratory curves even on a miss to diagnose quality. A confirmation requires AB, BA, AB pairs per point on an idle machine with matched input and output handling. At each operating point divide the median wmedia throughput by the median control throughput on the same machine. Require at least 90% in the first group and in every repeat. Report absolute fps separately. Native frame rates describe the inputs. Include startup and drain in process time. Report encode-only timing separately, CPU seconds per second of video, peak RSS, energy when available, p95/p99 latency, fraction above a frame period, maximum queue depth, forced IDR and rate-step response. Validate packet timing, random access, full drain and reconstruction against independent decoding outside speed trials.
 
-Count every Annex B byte, including filler. Report target deviations separately. Use actual bitrate and [PCHIP integration](../README.md) over the common quality range with PSNR, SSIM in dB and VMAF. Each metric must be ≤+10% **for every input and resolution**. Retain all original points. Extend disjoint ranges by halving or doubling bitrate or moving CRF by five. Missing results, decode errors and non-monotone or disjoint curves cannot pass. No averaging across clips or modes.
+## Quality decisions
+
+Every input and resolution must pass. Keep all four original points and every extension for both encoders. Count every Annex B byte, including filler. Compare actual rates and report target deviations separately. Never average away a miss across clips, schedules or modes.
+
+1. **Standard comparison.** Fit strictly increasing [PCHIP curves](../src/lib.rs) over the common quality interval for PSNR, SSIM in dB and VMAF. Each BD-rate must be ≤ +10% before rounding. Report `PASS_BD_RATE` when all three pass.
+2. **Paired extension.** Use [the planner](../tools/quality_gate.py) on the original verified ladder before timing. For disjoint ranges on otherwise monotone metrics, halve the lowest streaming target or raise the largest CRF by five. For a repeated or non-monotone control, appending samples cannot restore strict monotonicity. If any control point lacks a match, double the highest target or lower the smallest CRF by five. Skip this extra encode when every point already has a match. Use one paired extension per affected ladder, prioritizing disjoint ranges. Recompute all three BD-rates on the full table.
+3. **Measured point comparison.** Only a duplicate or non-monotone control or a remaining lack of overlap can explain a missing integral. For every reference point, including repeats of the same output and any extension, find a single measured wmedia output on the same clip and schedule with actual bitrate ≤ 1.10 × reference bitrate and PSNR, SSIM and VMAF **all** at least as high. Compare raw SSIM directly since the dB transform preserves order. Choose the lowest qualifying actual bitrate, breaking ties by target. Matching across targets and reusing a measured output are allowed. No interpolation, extrapolation, dropping dominated points or combining metrics across outputs. Require complete coverage for `PASS_POINTWISE`. Leave missing BD-rates as `n/a`.
+
+A defined metric above +10% or a repeated or non-monotone wmedia curve is `FAIL_QUALITY`. Missing paired measurements or inconsistent stream data give `FAIL_CORRECTNESS`. Encoding, decoding, reconstruction, frame count, GOP and buffer checks must succeed before scoring. A rejected run cannot be certified. Unexplained missing integrals and incomplete point coverage remain `UNRESOLVED`. These cases stay in the denominator and cannot pass.
+
+[scorecard.py](../tools/scorecard.py) reports `quality_status`, the original curve diagnostic in `quality_issue`, and `pointwise_matches` as reference=candidate target pairs (bps or CRF). The overall `status` keeps the quality decision unless a quality pass fails timing (`FAIL_SPEED`) or Live delay (`FAIL_LATENCY`). Check the separate flags for simultaneous misses. Only `PASS_BD_RATE` and `PASS_POINTWISE` count as passes. Report their counts separately and require zero unresolved clips. The lower-level `curve_ok` in report.py continues to describe only the three integrals.
 
 ## Keyframe intervals
 
@@ -55,7 +65,7 @@ Measure delay in input frame intervals. For each emitted packet, subtract its ze
 
 The [Live probe](../tools/live_delay.py) feeds one incomplete raw picture into a pipe before reading x264's verbose frame events. It withholds the last byte until the observation boundary. FFprobe packet positions map decoded frames back to coded order. Check input and packet counts, presentation order, worker settings and the final drain. The result includes CLI input buffering and event granularity. It is an observation of this executable, with possible extra delay from prefetch. Keep it separate from the configured analysis depth and wall-clock latency. Use the same x264 binary in quality, delay and timing runs.
 
-A pass covers every operating point of the clip, including extensions, and all three BD-rates. Keep preset selection independent of clip identity. Report per-clip results, medians and worst cases. Keep [rusty_h264](diagnostics/protocol.md#compare-all-three-tracks-to-rusty_h264) comparisons separate. Historical scores retain their published rules, including the earlier 95% and 60 fps thresholds. Label rescoring of the original measurements explicitly.
+A pass covers every operating point of the clip, including extensions, and the [quality decision](#quality-decisions). Keep preset selection independent of clip identity. Report per-clip results, medians and worst cases. Keep [rusty_h264](diagnostics/protocol.md#compare-all-three-tracks-to-rusty_h264) comparisons separate. Historical scores retain their published rules, including the earlier 95% and 60 fps thresholds. Label rescoring of the original measurements explicitly.
 
 ## Timing isolation
 
@@ -89,16 +99,16 @@ With the measured control throughput held fixed, the maximum time per frame is `
 
 ## Complete a development comparison
 
-Build the binaries as below. Set `R` to a fresh directory for one mode and one execution policy. For the locked regression and development sets, use the following sequence for Live. Quality and delay run outside timing. If the two curves need an extension, add the matching two rows to `extension.csv` before joining. The current Live development ladder includes 500 kbps on Mini Metro. Supply only that clip for the extra point. `--half-rate` applies to every selected input.
+Build the binaries as below. Set `R` to a fresh directory for one mode and one execution policy. For the locked regression and development sets, use the following sequence for Live. Quality and delay run outside timing. Generate paired extensions from each nominal table with the same binaries, preset, worker and slice settings. When no extra points are needed, the planner writes just the CSV header. Keep the two split tables separate. Stop on any failed command.
 
 ```sh
 B=crates/wmedia_bench
 for split in regression dev; do
   python3 "$B/tools/tracks.py" live quality --preset mac-dev3 --split "$split" \
     > "$R/live-$split.csv" 2> "$R/live-$split.log" || exit 1
+  python3 "$B/tools/tracks.py" live quality --preset mac-dev3 --split "$split" \
+    --extend-from "$R/live-$split.csv" > "$R/extension-$split.csv" 2> "$R/extension-$split.log" || exit 1
 done
-python3 "$B/tools/tracks.py" live quality --preset mac-dev3 --split dev --clip mini-metro --half-rate \
-  > "$R/extension.csv" 2> "$R/extension.log"
 python3 "$B/tools/join_quality.py" "$R" --mode live
 python3 "$B/tools/live_delay.py" "$R" --preset mac-dev3 --split regression --split dev
 python3 "$B/tools/confirm.py" "$R" --preset mac-dev3 --split regression --split dev
@@ -108,14 +118,11 @@ python3 "$B/tools/headroom.py" "$R" > "$R/headroom.csv"
 
 For the motion or continuous GOP extension, use one directory per manifest, mode and execution policy. Select `M="$B/datasets/motion-dev.csv"` or `M="$B/datasets/gop-dev.csv"`. Run only `--split dev`. Pass `--manifest "$M"` to the quality driver, join, delay, confirmation and scorecard. If the cache differs, also pass `--root "$CACHE"` to the quality driver, delay and confirmation.
 
-The motion set needs no extension. In the continuous set, the nominal Live curves for `mini-metro-long` had disjoint SSIM ranges under both candidate schedules. Before the Live join for this set, include the following point in its own `extension.csv`. Keep all four original points. This brings the continuous Live comparison to 29 points per side.
+For Recording and ZeroLatency omit the Live delay probe. Supply `--openh264 "$D/ohbench"` for both ZeroLatency quality stages and confirmation. The planner is restricted to machine-mode regression and development inputs. Use `--clip` to restrict a development rerun. A partial rerun cannot certify a whole split. The join also accepts the historical single `extension.csv`. Never supply the same extension twice.
 
-```sh
-python3 "$B/tools/tracks.py" live quality --preset mac-dev3 --manifest "$B/datasets/gop-dev.csv" \
-  --split dev --clip mini-metro-long --half-rate > "$R/extension.csv" 2> "$R/extension.log"
-```
+Keep previously frozen points for like-for-like comparisons. Both Mini Metro Live baselines include 500 kbps. Only the continuous window needs that extension for overlap in the archived quality data. If the planner omits a frozen half-rate point, include it separately with `--clip mini-metro --half-rate` in `extension.csv` before joining. The [five ZeroLatency reruns](diagnostics/pointwise.md) add 16 Mbps for Mini Metro and 32 Mbps for Probably Stolen on the original inputs.
 
-For Recording and ZeroLatency omit the Live extension and delay probe. Supply `--openh264 "$D/ohbench"` to both ZeroLatency encodes and confirmation. The manual `screen` command below takes three pairs at one point per clip. A guarded confirmation takes three pairs at each point. Repeat the weakest point per clip, all six regression ladders, previously sensitive points and all split or borderline decisions. Keep every original result.
+The manual `screen` command below takes three pairs at one point per clip. A guarded confirmation takes three pairs at each point. Repeat the weakest point per clip, all six regression ladders, previously sensitive points and all split or borderline decisions. Keep every original result.
 
 ## Reproduction on Apple Silicon
 

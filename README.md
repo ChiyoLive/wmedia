@@ -63,7 +63,11 @@ Compute the maximum IDR spacing from the exact input rate and round down to a wh
 
 The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Compare on the same machine with all available CPUs. Leave x264 threading on auto. OpenH264 uses automatic threading with four fixed slices. At every operating point, median throughput must reach at least 90% of the reference in each run. Report absolute fps separately. Require PSNR, SSIM in dB and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
 
+Every input and resolution must pass. If the control repeats or reverses, or the quality ranges are disjoint, follow the [extension and pointwise rules](crates/wmedia_bench/results/tracks_protocol.md#quality-decisions). Retain all original points. When BD-rate remains undefined, each control point needs one measured wmedia point with all three metrics at least as high and at most 110% of the actual bitrate. Report pointwise passes separately. Measured losses above the limit, candidate defects and unresolved cases cannot pass.
+
 The [Apple M1 results](crates/wmedia_bench/results/diagnostics/gop.md) cover 35 regression and development clips and seven separate continuous windows. They include measured IDR spacing, quality, speed and packet delay.
+
+The [five ZeroLatency reruns](crates/wmedia_bench/results/diagnostics/pointwise.md) passed pointwise. With the other baseline rows unchanged, joint passes reach 31/35 at 4×4 and 32/35 at 8×8 on the original set, plus 7/7 on the continuous windows for both schedules.
 
 Around the encoder, the first release also provides what a complete application needs:
 

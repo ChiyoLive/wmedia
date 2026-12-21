@@ -139,3 +139,59 @@ class ScorecardTests(unittest.TestCase):
             self.assertEqual(scorecard.repeat_points(points), set(points))
         self.first["live", "demo", 8000000]["repeat_recommended"] = 1
         self.assertEqual(scorecard.repeat_points(self.first), {self.key, ("live", "demo", 8000000)})
+
+    def saturate_control(self):
+        self.quality[-1] = dict(self.quality[-3], point=self.quality[-1]["point"])
+        self.curve.update(dict.fromkeys(scorecard.METRICS, "n/a"))
+
+    def test_pointwise_preserves_each_control_and_all_other_gates(self):
+        self.assertEqual(self.result()["status"], "PASS_BD_RATE")
+        self.saturate_control()
+        r = self.result()
+        self.assertEqual((r["passed"], r["status"]), (1, "PASS_POINTWISE"))
+        self.assertEqual(r["pointwise_matches"],
+                         "1000000=1000000 2000000=2000000 4000000=4000000 8000000=4000000")
+        self.assertEqual([r[k] for k in scorecard.METRICS], ["n/a"] * 3)
+        self.delay[self.key] = (13, 12)
+        self.assertEqual(self.result()["status"], "FAIL_LATENCY")
+        self.repeat.clear()
+        r = self.result()
+        self.assertEqual((r["quality_status"], r["status"], r["passed"]),
+                         ("PASS_POINTWISE", "FAIL_SPEED", 0))
+        self.quality.pop()
+        self.assertEqual(self.result()["status"], "FAIL_CORRECTNESS")
+
+    def test_pointwise_uses_actual_rate_and_one_candidate_for_all_metrics(self):
+        self.saturate_control()
+        self.quality[0]["kbps"] = "1100"
+        self.assertEqual(self.result()["passed"], 1)
+        self.quality[0]["kbps"] = "1100.000001"
+        self.assertEqual(self.result()["status"], "UNRESOLVED")
+        self.quality[0].update(kbps=1000, vmaf=79.999999)
+        self.assertEqual(self.result()["passed"], 0)
+        self.quality[2]["kbps"] = 1099
+        self.assertEqual(self.result()["status"], "PASS_POINTWISE")
+
+    def test_pointwise_never_rescues_candidate_anomalies(self):
+        self.saturate_control()
+        self.quality[-2]["vmaf"] = 81.9
+        self.assertEqual(self.result()["status"], "FAIL_QUALITY")
+        self.quality[-2] = dict(self.quality[-4], point=self.quality[-2]["point"])
+        self.assertEqual(self.result()["status"], "FAIL_QUALITY")
+
+    def test_pointwise_never_rescues_a_defined_loss(self):
+        self.quality[-1]["ssim"] = .865  # reversal only in the control
+        self.curve["ssim_percent"] = "n/a"
+        self.assertEqual(self.result()["status"], "PASS_POINTWISE")
+        self.curve["vmaf_percent"] = "10.000001"
+        self.assertEqual(self.result()["status"], "FAIL_QUALITY")
+        self.curve["vmaf_percent"] = "n/a"  # unexplained missing integral
+        self.assertEqual(self.result()["status"], "UNRESOLVED")
+
+    def test_no_unverified_or_inconsistent_fallback(self):
+        self.saturate_control()
+        self.curve.pop("ssim_percent")
+        self.assertEqual(self.result()["status"], "UNRESOLVED")
+        self.curve["ssim_percent"] = "n/a"
+        self.quality[-1]["ssim"] = float("nan")
+        self.assertEqual(self.result()["status"], "FAIL_CORRECTNESS")

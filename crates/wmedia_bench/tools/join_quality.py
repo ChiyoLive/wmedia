@@ -56,10 +56,12 @@ def collect(folder, manifest, modes, controls=None):
     if controls:
         data.extend(r for r in report.rows(controls) if r["mode"] in modes and r["side"] == "reference")
     # An extension augments the nominal ladder. It can never fill an unreported original point.
-    extra = folder / "extension.csv"
-    if extra.is_file():
+    for extra in [folder / "extension.csv", *sorted(folder.glob("extension-*.csv"))]:
+        if not extra.is_file():
+            continue
         for r in report.rows(extra):
             if (r["mode"] not in modes or r["clip"] not in manifest or int(r["point"]) <= 0
+                    or extra.name not in ("extension.csv", f"extension-{manifest[r['clip']]['split']}.csv")
                     or tuple(r[k] for k in KEY) in nominal):
                 raise ValueError("unexpected extension")
             expected.update((r["mode"], r["clip"], r["point"], s) for s in ("reference", "wmedia"))
