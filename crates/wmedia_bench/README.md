@@ -125,7 +125,8 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_STRUCTURAL_RDO` | Contrast normalization of reconstructed luma AC error, 0 (default) to 16 (full weight). Requires RDO |
 | `WMEDIA_BENCH_TEMPORAL_SEED` | Trace P search seeds through the queued motion fields. `1` follows the current block. `3` also tries the right and lower neighbours on unresolved blocks. Requires temporal AQ. |
 | `WMEDIA_BENCH_TREE_ALLOCATION` | Set to `log` for [logarithmic allocation](results/diagnostics/allocation.md) with two QP steps per doubling of effective dependency. [Recording](results/diagnostics/recording-tree.md) also tracks colocated flat blocks and smooths the offsets across neighbours. Recording CRF weighs prediction errors against the nominal quantization step. Adds three to picture offsets in Recording CRF and two elsewhere. Requires temporal AQ. Unset keeps the original three thresholds. |
-| `WMEDIA_BENCH_BALANCE_SLICES` | Set to `1` to choose row boundaries by sampled IDR texture. Keeps the configured number of slices. Off when unset |
+| `WMEDIA_BENCH_BALANCE_SLICES` | Set to `1` to choose row boundaries by sampled IDR texture. Keeps the configured number of worker bands. Off when unset |
+| `WMEDIA_BENCH_MERGE_SKIPPED_SLICES` | Set to `1` to combine adjacent all-skip P bands into one slice at packet assembly. The configured number of slices still determines the parallel work partition. Off when unset |
 | `WMEDIA_BENCH_CONTRAST_AQ` | Set to `1` for larger spatial QP offsets on slices with sustained contrast. Requires variance AQ |
 | `WMEDIA_BENCH_SATD_REFINEMENT` | Test axial quarter samples when whole-block SATD exceeds this multiple of the bit price. Zero tests every nonzero cost after early exits. Requires High profile, subpixel search and mode decision |
 | `WMEDIA_BENCH_B_DEBLOCK` | Set to `1` to filter disposable B pictures inside each slice. Requires B pictures |

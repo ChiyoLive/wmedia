@@ -911,8 +911,12 @@ pub enum TemporalModel {
 #[non_exhaustive]
 pub struct Tuning {
     /// Choose slice heights at each IDR from sampled luma texture.
-    /// The slice count stays fixed across the stream.
+    /// The number of parallel row bands stays fixed across the stream.
     pub balance_slices: bool,
+    /// Join consecutive all-skip P slices at packet assembly. The configured
+    /// slice count remains the number of worker bands and bounds the number
+    /// of emitted slices. Leave disabled for a fixed number of slice NALs.
+    pub merge_skipped_slices: bool,
     /// Rank directional luma predictions by transformed residual cost.
     /// Effective only with [H264Encoder::set_directional_intra] enabled.
     pub intra_satd: bool,
@@ -983,6 +987,7 @@ impl Default for Tuning {
     fn default() -> Self {
         Self {
             balance_slices: false,
+            merge_skipped_slices: false,
             intra_satd: false,
             contrast_aq: false,
             abr: None,

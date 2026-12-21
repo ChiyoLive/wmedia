@@ -200,6 +200,7 @@ impl H264Encoder {
     /// Mode decision enables adaptive 4×4 or 8×8 luma transforms.
     /// By default, each slice uses one worker, including the caller. The slice count
     /// cannot exceed the number of macroblock rows. Wasm supports one slice.
+    /// [Tuning::merge_skipped_slices] can reduce the transmitted slice count.
     pub fn high(
         size: Video,
         interval: TimeBase,
@@ -589,12 +590,15 @@ impl H264Encoder {
             // triggered the row-level check. Avoid assembling that packet.
             let mut large_overshoot = matches!(trial, Trial::OverBudget { early: true });
             if let Trial::Complete { all_skip } = trial {
+                if split && self.tuning.merge_skipped_slices {
+                    slices::Band::merge_skipped(bands, job)?;
+                }
                 let payload = bands.iter().map(|band| band.rbsp.len()).sum::<usize>();
                 if payload <= limit {
                     data.clear();
                     data.reserve_exact(overhead + payload);
                     data.extend_from_slice(prefix);
-                    for band in bands.iter() {
+                    for band in bands.iter().filter(|b| !b.rbsp.is_empty()) {
                         nal::append_annex_b(&mut data, nal_header, &band.rbsp)?;
                     }
                     // A transient lookahead adjustment must not carry into the

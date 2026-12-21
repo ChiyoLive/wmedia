@@ -214,6 +214,17 @@ impl std::ops::DerefMut for Pixels {
     }
 }
 
+// All available neighbours are skipped. Their CABAC context contribution
+// is the same as that of unavailable neighbours, including at row edges.
+pub(super) fn write_skips(w: &mut BitWriter, qp: u8, count: u32) {
+    let mut state = cabac::State::new(qp, true);
+    let mut writer = state.writer(w);
+    for i in 1..=count {
+        writer.skip([None, None], true);
+        writer.terminate(i == count);
+    }
+}
+
 impl Picture {
     // Before reconstruction the work picture contains no live samples.
     // Only anchors need extended margins. Reuse capacity across rotations.

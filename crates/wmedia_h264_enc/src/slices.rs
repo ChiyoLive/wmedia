@@ -24,6 +24,7 @@ pub(super) struct Band {
     middle: Option<Box<Picture>>,
     neighbours: [usize; 2],
     pub rbsp: Vec<u8>,
+    all_skip: bool,
     sibling: Option<Box<Sibling>>,
 }
 
@@ -89,6 +90,53 @@ impl Job<'_> {
             && self.branch == crate::Branch::Flat
             && self.role.is_none()
             && self.references == References::Bidirectional([1, 1])
+    }
+
+    fn header(&self, writer: &mut BitWriter, first: u32) -> Result<(), Error> {
+        let cabac = self.tools.entropy == Entropy::Cabac;
+        if let Some(role) = self.role {
+            wmedia_h264::pyramid_header(
+                writer,
+                self.kind,
+                self.qp,
+                first,
+                self.split,
+                self.poc.ok_or(Error::Range)?,
+                role,
+            )?;
+        } else if let (References::Both, Slice::Predicted(num)) = (self.references, self.kind) {
+            wmedia_h264::two_reference_p_header(writer, num, self.qp, first, self.split, self.poc)?;
+        } else if let Slice::Bidirectional(num) = self.kind
+            && self.temporal_direct()
+        {
+            wmedia_h264::temporal_b_header(
+                writer,
+                num,
+                self.qp,
+                first,
+                self.split,
+                self.poc.ok_or(Error::Range)?,
+                self.b_prediction.deblock,
+            )?;
+        } else if let Slice::Bidirectional(num) = self.kind
+            && self.b_prediction.deblock
+        {
+            wmedia_h264::filtered_b_header(
+                writer,
+                num,
+                self.qp,
+                first,
+                self.split,
+                self.poc.ok_or(Error::Range)?,
+            )?;
+        } else if let Some(poc) = self.poc {
+            wmedia_h264::reordered_header(writer, self.kind, self.qp, first, self.split, poc)?;
+        } else if self.split {
+            independent_header(writer, self.kind, self.qp, cabac, first)?;
+        } else {
+            progressive_header(writer, self.kind, self.qp, self.filter, cabac)?;
+        }
+        Ok(())
     }
 }
 
@@ -207,6 +255,7 @@ impl Band {
                     middle: None,
                     reference: picture(),
                     rbsp: Vec::with_capacity(size.width.get() as usize),
+                    all_skip: false,
                 })
             })
             .collect()
@@ -321,68 +370,12 @@ impl Inputs<'_> {
             job.b_prediction.temporal_direct_min_qp = None;
         }
         let mut writer = BitWriter::with_buffer(std::mem::take(rbsp));
-        let cabac = job.tools.entropy == Entropy::Cabac;
         let older = if job.references == References::Both {
             Some(self.past.ok_or(Error::Range)?)
         } else {
             None
         };
-        if let Some(role) = job.role {
-            wmedia_h264::pyramid_header(
-                &mut writer,
-                job.kind,
-                job.qp,
-                self.first,
-                job.split,
-                job.poc.ok_or(Error::Range)?,
-                role,
-            )?;
-        } else if let (Some(_), Slice::Predicted(num)) = (older, job.kind) {
-            wmedia_h264::two_reference_p_header(
-                &mut writer,
-                num,
-                job.qp,
-                self.first,
-                job.split,
-                job.poc,
-            )?;
-        } else if let Slice::Bidirectional(num) = job.kind
-            && job.temporal_direct()
-        {
-            wmedia_h264::temporal_b_header(
-                &mut writer,
-                num,
-                job.qp,
-                self.first,
-                job.split,
-                job.poc.ok_or(Error::Range)?,
-                job.b_prediction.deblock,
-            )?;
-        } else if let Slice::Bidirectional(num) = job.kind
-            && job.b_prediction.deblock
-        {
-            wmedia_h264::filtered_b_header(
-                &mut writer,
-                num,
-                job.qp,
-                self.first,
-                job.split,
-                job.poc.ok_or(Error::Range)?,
-            )?;
-        } else if let Some(poc) = job.poc {
-            wmedia_h264::reordered_header(
-                &mut writer,
-                job.kind,
-                job.qp,
-                self.first,
-                job.split,
-                poc,
-            )?;
-        } else if job.split {
-            independent_header(&mut writer, job.kind, job.qp, cabac, self.first)?;
-        } else {
-            progressive_header(&mut writer, job.kind, job.qp, job.filter, cabac)?;
-        }
+        job.header(&mut writer, self.first)?;
         #[cfg(feature = "residual-stats")]
         current.reset_search_stats();
         let trial = if b {
@@ -429,7 +422,43 @@ impl Inputs<'_> {
 }
 
 impl Band {
+    /// A P slice made entirely of skips predicts reference zero with
+    /// zero displacement. This holds inductively from the top and left
+    /// edges, including across a removed boundary. There is no residual
+    /// or change of reference or motion to trigger a deblocking edge.
+    /// B direct prediction has different semantics and stays independent.
+    pub fn merge_skipped(bands: &mut [Self], job: Job<'_>) -> Result<(), Error> {
+        if !matches!(job.kind, Slice::Predicted(_) | Slice::Disposable(_)) {
+            return Ok(());
+        }
+        for run in bands.chunk_by_mut(|a, b| a.all_skip && b.all_skip) {
+            if run.len() < 2 {
+                continue;
+            }
+            let rows: u32 = run.iter().map(|b| b.size.height.get().div_ceil(16)).sum();
+            let (first, tail) = run.split_first_mut().expect("at least two bands");
+            let count = rows * first.size.width.get().div_ceil(16);
+            let mut writer = BitWriter::with_buffer(std::mem::take(&mut first.rbsp));
+            job.header(&mut writer, first.first)?;
+            match job.tools.entropy {
+                Entropy::Cavlc => writer.ue(count),
+                Entropy::Cabac => crate::picture::write_skips(&mut writer, job.qp, count),
+            }
+            first.rbsp = writer.finish_rbsp();
+            for band in tail {
+                band.rbsp.clear();
+            }
+        }
+        Ok(())
+    }
+
     fn encode(&mut self, job: Job<'_>, peer: Option<Job<'_>>) -> Result<Trial, Error> {
+        let result = self.encode_work(job, peer)?;
+        self.all_skip = matches!(result, Trial::Complete { all_skip: true });
+        Ok(result)
+    }
+
+    fn encode_work(&mut self, job: Job<'_>, peer: Option<Job<'_>>) -> Result<Trial, Error> {
         if job.prepare && !matches!(job.kind, Slice::Bidirectional(_)) {
             // Also invalidate analysis from an uncommitted anchor after
             // a failed trial. Retries keep the original pending B input.

@@ -756,6 +756,12 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         tuning.balance_slices = true;
     }
+    if let Some(v) = options.remove("WMEDIA_BENCH_MERGE_SKIPPED_SLICES") {
+        if v != "1" {
+            return Err("expected WMEDIA_BENCH_MERGE_SKIPPED_SLICES=1".into());
+        }
+        tuning.merge_skipped_slices = true;
+    }
     if let Some(v) = options.remove("WMEDIA_BENCH_CONTRAST_AQ") {
         if !tools.variance_aq || v != "1" {
             return Err("expected WMEDIA_BENCH_CONTRAST_AQ=1 with variance AQ".into());

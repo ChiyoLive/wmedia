@@ -12,9 +12,15 @@ Queued controls take effect on their designated input. A buffered encode error i
 
 ## Content-dependent slice heights
 
-Set `tuning.balance_slices = true` to adjust row boundaries at IDR pictures. The slice count, pool size and output order stay fixed. At least four macroblock rows per slice on average and one full column are needed. Each complete column contributes a base cost of 32 per macroblock plus the sum of 16 sampled horizontal luma differences, capped at 48. Each boundary goes to the nearest row at its share of cumulative cost. If all boundaries move by at most one row after the initial layout, the encoder keeps its buffers.
+Set `tuning.balance_slices = true` to adjust row boundaries at IDR pictures. The parallel band count, pool size and output order stay fixed. At least four macroblock rows per slice on average and one full column are needed. Each complete column contributes a base cost of 32 per macroblock plus the sum of 16 sampled horizontal luma differences, capped at 48. Each boundary goes to the nearest row at its share of cumulative cost. If all boundaries move by at most one row after the initial layout, the encoder keeps its buffers.
 
 The first IDR after reset ignores the previous layout. A replacement layout becomes visible only on successful packet acceptance. During a change both layouts can be resident. Texture serves as a deterministic estimate of coding work, independent of thread timing. Different boundaries can change the prediction, AQ, deblocking and encoded bytes. Leave this option off for uniform row partitions.
+
+## Compact skipped P slices
+
+With `tuning.merge_skipped_slices = true`, consecutive row bands made entirely of P skips share a slice header and an entropy stream. They all copy reference zero at the same coordinates. There is no filter change across the removed boundary. Other bands keep their original boundaries. This includes every IDR and B slice. The option works with CAVLC and CABAC.
+
+The configured slice count is then an upper bound on transmitted slices. The work partition and thread pool stay the same. Keep the default `false` for a fixed slice count. Rate control checks the actual packet size and can spend the savings on later frames.
 
 ## Motion search at low slice QP
 
