@@ -88,9 +88,11 @@ impl Job<'_> {
             .temporal_direct_min_qp
             .is_some_and(|min| self.qp >= min)
             && self.rdo.is_some()
-            && self.branch == crate::Branch::Flat
-            && self.role.is_none()
-            && self.references == References::Bidirectional([1, 1])
+            // Only these midpoints have the same list 0 anchor as their
+            // collocated P. Both distances double in a three-B pyramid.
+            && matches!((self.branch, self.references),
+                (crate::Branch::Flat, References::Bidirectional([1, 1]))
+                | (crate::Branch::Middle, References::Bidirectional([2, 2])))
     }
 
     fn header(&self, writer: &mut BitWriter, first: u32) -> Result<(), Error> {
@@ -107,22 +109,13 @@ impl Job<'_> {
             )?;
         } else if let (References::Both, Slice::Predicted(num)) = (self.references, self.kind) {
             wmedia_h264::two_reference_p_header(writer, num, self.qp, first, self.split, self.poc)?;
-        } else if let Slice::Bidirectional(num) = self.kind
-            && self.temporal_direct()
-        {
-            wmedia_h264::temporal_b_header(
-                writer,
-                num,
-                self.qp,
-                first,
-                self.split,
-                self.poc.ok_or(Error::Range)?,
-                self.b_prediction.deblock,
-            )?;
-        } else if let Slice::Bidirectional(num) = self.kind
-            && self.b_prediction.deblock
-        {
-            wmedia_h264::filtered_b_header(
+        } else if let Slice::Bidirectional(num) = self.kind {
+            wmedia_h264::BSlice {
+                temporal_direct: self.temporal_direct(),
+                reference: self.branch == crate::Branch::Middle,
+                deblock: self.b_prediction.deblock,
+            }
+            .header(
                 writer,
                 num,
                 self.qp,

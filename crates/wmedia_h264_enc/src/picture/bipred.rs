@@ -21,6 +21,14 @@ struct Block {
     delta: [Motion; 4],
 }
 
+impl Block {
+    fn backward(&self) -> [Mv; 4] {
+        self.mv.map(|[past, future]| {
+            past.unwrap_or_else(|| Mv::default().minus(future.expect("inter prediction")))
+        })
+    }
+}
+
 // Each entry denotes one 8x8 quadrant in raster order. Missing list
 // entries differ from unavailable neighbours for the top-right fallback.
 #[derive(Clone, Copy)]
@@ -374,8 +382,8 @@ impl Picture {
         } = scratch;
         row.resize(cols, Block::default());
         row.fill(Block::default());
-        let check_intra = job.b_prediction.intra8x8 && job.rdo.is_some() && job.role.is_none();
-        let filter = job.b_prediction.deblock && job.role.is_none();
+        let check_intra = job.b_prediction.intra8x8 && job.rdo.is_some();
+        let filter = job.b_prediction.deblock;
         if check_intra {
             self.y.angular = job.angular;
             self.y.intra_satd = job.intra_satd;
@@ -416,12 +424,10 @@ impl Picture {
         } else {
             Metric::Sad
         };
-        let probe = job.b_prediction.spatial_probe_percent.filter(|_| {
-            !temporal
-                && job.rdo.is_some()
-                && job.branch == crate::Branch::Flat
-                && job.role.is_none()
-        });
+        let probe = job
+            .b_prediction
+            .spatial_probe_percent
+            .filter(|_| !temporal && job.rdo.is_some());
         let mut prior = job.qp;
         let mut changed = false;
         let mut quant = None;
@@ -467,6 +473,16 @@ impl Picture {
             let predictor = [0, 1].map(|l| Mv::median(candidates.map(|v| v[l])));
             let active = [0, 1].map(|l| candidates.iter().any(|v| v[l].is_some()));
             let colocated = future.motion[idx];
+            // For the right child the P motion spans both halves. The
+            // child's list 0 starts at the midpoint instead. Only scale
+            // the search seed. Spatial direct needs the original field.
+            let seed = colocated.map(|field| {
+                if job.branch == crate::Branch::Right {
+                    midpoint(field[0])[0]
+                } else {
+                    field[0]
+                }
+            });
             let mut direct = if temporal {
                 None
             } else {
@@ -475,7 +491,7 @@ impl Picture {
                     active,
                     colocated,
                     future.meta[idx].older,
-                    job.branch != crate::Branch::Left && future.fine(idx).is_none(),
+                    future.fine(idx).is_none(),
                     probe.is_some(),
                 )
             };
@@ -508,7 +524,7 @@ impl Picture {
                 let (mut selected, mut cost, mut pair) = trial.choose(
                     [past, future],
                     [x, y],
-                    idx,
+                    seed.unwrap_or_default(),
                     hints[x / super::motion::STRIP],
                     rates,
                     inferred.as_ref().map(|p| &p.pair),
@@ -520,10 +536,16 @@ impl Picture {
                     let mv = self
                         .search(past, planes[0], [x, y], job.tools.subpixel, qp, None)
                         .mv[0];
-                    let other = colocated.map_or(predictor[1], |v| mv.minus(v[0]));
+                    let other = seed.map_or(predictor[1], |v| mv.minus(v));
                     let saved = trial.pred;
-                    let (candidate, revised, local_pair) =
-                        trial.choose([past, future], [x, y], idx, [mv, other], rates, Some(&pair));
+                    let (candidate, revised, local_pair) = trial.choose(
+                        [past, future],
+                        [x, y],
+                        seed.unwrap_or_default(),
+                        [mv, other],
+                        rates,
+                        Some(&pair),
+                    );
                     if revised < cost {
                         selected = candidate;
                         pair = local_pair;
@@ -755,7 +777,15 @@ impl Picture {
                 }
                 break;
             }
-            self.motion[idx] = block.mv[0][0].map(|_| block.mv.map(|m| m[0].unwrap_or_default()));
+            // A reference B may use different lists in each quadrant.
+            // Preserve the collocated zero test for its left child. A
+            // list 1-only vector points forward, so reverse it when
+            // seeding backward search. Its absolute components are exact.
+            self.motion[idx] = if job.branch == crate::Branch::Middle {
+                (!self.meta[idx].b_intra).then(|| block.backward())
+            } else {
+                block.mv[0][0].map(|_| block.mv.map(|m| m[0].unwrap_or_default()))
+            };
             row[col] = block;
             changed = self.meta[idx].pattern != 0 && qp != prior;
             if changed {
@@ -915,7 +945,7 @@ impl LumaTrial {
         &mut self,
         refs: [&Picture; 2],
         [x, y]: [usize; 2],
-        idx: usize,
+        seed: Mv,
         hint: [Mv; 2],
         rates: MotionCost,
         cached: Option<&Pair>,
@@ -933,7 +963,6 @@ impl LumaTrial {
             tuning,
         } = rates;
         let mut scores = [0; 2];
-        let seed = refs[1].motion[idx].map(|m| m[0]).unwrap_or_default();
         for l in 0..2 {
             let r = refs[l];
             let div = (distances[0] + distances[1]) as i32;
@@ -1064,6 +1093,26 @@ mod tests {
         assert!(!anchor.local_midpoints(55));
         anchor.motion[6] = None;
         assert!(anchor.local_midpoints(44));
+    }
+
+    #[test]
+    fn reference_midpoint_preserves_direction_per_quadrant() {
+        let block = Block {
+            mv: [
+                [Some(Mv(1, -1)), None],
+                [None, Some(Mv(1, 1))],
+                [Some(Mv(0, 0)), Some(Mv(8, 0))],
+                [None, Some(Mv(-5, 2))],
+            ],
+            ..Block::default()
+        };
+        let field = block.backward();
+        assert_eq!(field, [Mv(1, -1), Mv(-1, -1), Mv(0, 0), Mv(5, -2)]);
+        // The bottom-right motion rules out a whole-block zero override.
+        assert_eq!(
+            spatial_motion([Mv(4, 0); 2], [true; 2], Some(field), false, true, true),
+            None
+        );
     }
 
     #[test]
@@ -1304,7 +1353,14 @@ mod tests {
                 price: 8,
                 distances: [1, 1],
             };
-            let (selected, _, _) = trial.choose([&past, future], [0, 0], 0, predictor, rates, None);
+            let (selected, _, _) = trial.choose(
+                [&past, future],
+                [0, 0],
+                future.motion[0].unwrap_or_default()[0],
+                predictor,
+                rates,
+                None,
+            );
             assert_eq!(selected, expected);
             assert_eq!(trial.pred, trial.src);
         };

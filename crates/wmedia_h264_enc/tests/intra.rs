@@ -971,6 +971,8 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         (live, 3, 32, true, true, 1, Auto),
         (live, 1, 34, true, true, 1, Auto),
         (recording, 3, 34, true, true, 3, Two),
+        (recording, 1, 35, true, true, 3, Two),
+        (live, 3, 35, true, true, 3, One),
         (live, 4, 35, true, true, 1, Auto),
         (recording, 2, 35, true, true, 1, Two),
         (live, 1, 36, true, true, 1, Auto),
@@ -1005,6 +1007,11 @@ fn bidirectional_wrap_crop_and_forced_cut() {
             tuning.b_prediction.deblock = matches!(qp, 34 | 35);
             tuning.b_prediction.intra8x8 = matches!(qp, 34..=36);
             tuning.b_prediction.temporal_direct_min_qp = matches!(qp, 35 | 36).then_some(0);
+            if pyramid && qp == 35 {
+                tuning.groups.full_span = true;
+                tuning.b_prediction.temporal_8x8 = true;
+                tuning.b_prediction.spatial_probe_percent = Some(90);
+            }
             tuning.contrast_aq = qp == 34;
             tuning.motion.satd_refinement = (qp == 34).then_some(0);
             tuning.motion.subpartition_cost = Some(1);

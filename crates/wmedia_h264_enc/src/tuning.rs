@@ -92,6 +92,9 @@ pub struct GroupTuning {
     pub pan_limit: Option<PanLimit>,
     /// Maximum controller QP for conventional and moving Live ABR pairs.
     pub pair_qp: [u8; 2],
+    /// Prefer the longest eligible B group. Still obey motion, cut,
+    /// rate, pan and GOP limits. Skips multi-distance cost estimation.
+    pub full_span: bool,
     /// P costs in tenths for intervals of one through four, each 1..=255.
     pub anchor_tenths: [u8; 4],
     /// Divide the cheaper one-sided estimate by this nonzero value.
@@ -106,6 +109,7 @@ impl Default for GroupTuning {
             live_motion_run: None,
             pan_limit: None,
             pair_qp: [32, 40],
+            full_span: false,
             anchor_tenths: [10, 11, 16, 23],
             b_cost_divisor: 3,
         }
@@ -668,7 +672,7 @@ pub struct BPrediction {
     /// below nominal QP 26 with paired RMS. At slice QP 39 or less,
     /// cap single-list and bidirectional costs at 8 and 10 respectively.
     pub live_midpoint: bool,
-    /// Use temporal direct prediction from this slice QP for disposable
+    /// Use temporal direct prediction from this slice QP for B
     /// midpoints between consecutive P anchors with RDO enabled. At very
     /// coarse QPs, allow a higher cost for explicit motion signalling.
     pub temporal_direct_min_qp: Option<u8>,
@@ -681,13 +685,13 @@ pub struct BPrediction {
     pub temporal_min_coverage: Option<u8>,
     /// Try the complete spatial direct predictor if the list searches
     /// selected another motion. Accept at most this percentage of its
-    /// estimated cost. Only used for flat disposable B pictures with RDO.
+    /// estimated cost. Only used for spatial-direct B pictures with RDO.
     pub spatial_probe_percent: Option<u8>,
-    /// Let Intra8x8 compete with a whole-block prediction on disposable
+    /// Let Intra8x8 compete with a whole-block prediction on
     /// B pictures with RDO. Split motion keeps its existing comparison.
     pub intra8x8: bool,
-    /// Deblock disposable B pictures within each independent slice.
-    /// Reference B midpoints retain their original reconstruction.
+    /// Deblock B pictures within each independent slice, including a
+    /// reference midpoint before its children use the reconstructed samples.
     pub deblock: bool,
     /// Signalling cost of a single list.
     pub single: u8,

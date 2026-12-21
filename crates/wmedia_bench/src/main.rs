@@ -1277,6 +1277,12 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
     } else {
         false
     };
+    if let Some(v) = options.remove("WMEDIA_BENCH_B_FULL_SPAN") {
+        if v != "1" || b_frames == 0 {
+            return Err("full-span groups require B pictures and a value of 1".into());
+        }
+        tuning.groups.full_span = true;
+    }
     if let Some(v) = options.remove("WMEDIA_BENCH_B_ANCHORS") {
         if !mb_tree || b_frames != 3 || track != EncodingMode::Recording || !rdo {
             return Err("anchor prices require Recording with aq-tree-b3-rdo".into());

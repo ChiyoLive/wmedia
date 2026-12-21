@@ -236,7 +236,11 @@ impl Lookahead {
                         .queue
                         .back()
                         .is_none_or(|last| last.preview.cut(&preview));
-                let max_b = if plan { self.max_b } else { 0 };
+                let max_b = if plan && !tuning.groups.full_span {
+                    self.max_b
+                } else {
+                    0
+                };
                 let options = tree::AnalysisOptions {
                     boundary,
                     max_b,

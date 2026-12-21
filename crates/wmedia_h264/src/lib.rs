@@ -307,6 +307,49 @@ pub fn reordered_header(
     write_header(w, slice, qp, deblock, true, first_mb, Order::Explicit(poc))
 }
 
+/// High-profile B-slice prediction, reference marking and filtering.
+/// The caller supplies the corresponding nal_ref_idc in the NAL header.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BSlice {
+    /// Use temporal direct prediction from the collocated list 1 picture.
+    pub temporal_direct: bool,
+    /// Keep this picture in the DPB. Requires a nonzero nal_ref_idc.
+    pub reference: bool,
+    /// Filter reconstructed samples within each independent slice.
+    pub deblock: bool,
+}
+
+impl BSlice {
+    /// Write a B-slice header with one active entry in each reference list.
+    pub fn header(
+        self,
+        w: &mut BitWriter,
+        frame_num: u8,
+        qp: u8,
+        first_mb: u32,
+        split: bool,
+        poc: u8,
+    ) -> Result<(), Error> {
+        if first_mb >= L5_FRAME_MBS || (!split && first_mb != 0) {
+            return Err(Error::Range);
+        }
+        let idc = if self.deblock {
+            2 * u32::from(split)
+        } else {
+            1
+        };
+        write_header(
+            w,
+            Slice::Bidirectional(frame_num),
+            qp,
+            idc,
+            true,
+            first_mb,
+            Order::B(poc, self),
+        )
+    }
+}
+
 /// A disposable spatial-direct B slice with deblocking at the signalled QP.
 /// As for independent P slices, split pictures never filter across slices.
 pub fn filtered_b_header(
@@ -317,18 +360,11 @@ pub fn filtered_b_header(
     split: bool,
     poc: u8,
 ) -> Result<(), Error> {
-    if first_mb >= L5_FRAME_MBS || (!split && first_mb != 0) {
-        return Err(Error::Range);
+    BSlice {
+        deblock: true,
+        ..BSlice::default()
     }
-    write_header(
-        w,
-        Slice::Bidirectional(frame_num),
-        qp,
-        if split { 2 } else { 0 },
-        true,
-        first_mb,
-        Order::Explicit(poc),
-    )
+    .header(w, frame_num, qp, first_mb, split, poc)
 }
 
 /// Disposable B slice using temporal direct prediction. The encoder must
@@ -343,19 +379,12 @@ pub fn temporal_b_header(
     poc: u8,
     filter: bool,
 ) -> Result<(), Error> {
-    if first_mb >= L5_FRAME_MBS || (!split && first_mb != 0) {
-        return Err(Error::Range);
+    BSlice {
+        temporal_direct: true,
+        reference: false,
+        deblock: filter,
     }
-    let idc = if filter { 2 * u32::from(split) } else { 1 };
-    write_header(
-        w,
-        Slice::Bidirectional(frame_num),
-        qp,
-        idc,
-        true,
-        first_mb,
-        Order::Temporal(poc),
-    )
+    .header(w, frame_num, qp, first_mb, split, poc)
 }
 
 /// High-profile P slice with two active short-term list 0 entries.
@@ -414,7 +443,13 @@ pub fn pyramid_header(
         return Err(Error::Range);
     }
     let filter = match (slice, role) {
-        (Slice::Bidirectional(_), PyramidRole::Middle) => 1,
+        (Slice::Bidirectional(num), PyramidRole::Middle) => {
+            return BSlice {
+                reference: true,
+                ..BSlice::default()
+            }
+            .header(w, num, qp, first_mb, split, poc);
+        }
         (
             Slice::Predicted(_) | Slice::Disposable(_),
             PyramidRole::Anchor {
@@ -444,7 +479,7 @@ pub fn pyramid_header(
 enum Order {
     Inferred,
     Explicit(u8),
-    Temporal(u8),
+    B(u8, BSlice),
     Dual(Option<u8>),
     Pyramid(u8, PyramidRole),
 }
@@ -460,7 +495,7 @@ fn write_header(
 ) -> Result<(), Error> {
     let (poc, two) = match order {
         Order::Inferred => (None, false),
-        Order::Explicit(n) | Order::Temporal(n) => (Some(n), false),
+        Order::Explicit(n) | Order::B(n, _) => (Some(n), false),
         Order::Dual(n) => (n, true),
         Order::Pyramid(n, role) => (
             Some(n),
@@ -505,7 +540,16 @@ fn write_header(
                 w.bits(n.into(), 8)?;
             }
             if b {
-                w.flag(!matches!(order, Order::Temporal(_)));
+                w.flag(!matches!(
+                    order,
+                    Order::B(
+                        _,
+                        BSlice {
+                            temporal_direct: true,
+                            ..
+                        }
+                    )
+                ));
             } // direct_spatial_mv_pred_flag
             w.flag(two);
             if two {
@@ -533,7 +577,16 @@ fn write_header(
                 w.flag(false);
             } // list 1
             if matches!(slice, Slice::Predicted(_))
-                || matches!(order, Order::Pyramid(_, PyramidRole::Middle))
+                || matches!(
+                    order,
+                    Order::B(
+                        _,
+                        BSlice {
+                            reference: true,
+                            ..
+                        }
+                    )
+                )
             {
                 w.flag(false);
             }
@@ -643,6 +696,36 @@ mod reordered_tests {
             assert_eq!(r.se(), Ok(5));
             assert_eq!(r.ue(), Ok(idc));
             assert_eq!([r.se(), r.se()], [Ok(0), Ok(0)]);
+        }
+    }
+
+    #[test]
+    fn reference_midpoint_signals_direct_mode_marking_and_filter() {
+        for temporal_direct in [false, true] {
+            for (split, first, deblock, idc) in
+                [(false, 0, true, 0), (true, 8, true, 2), (true, 3, false, 1)]
+            {
+                let mut w = BitWriter::default();
+                let syntax = BSlice {
+                    reference: true,
+                    temporal_direct,
+                    deblock,
+                };
+                syntax.header(&mut w, 14, 30, first, split, 128).unwrap();
+                let bytes = w.finish_rbsp();
+                let mut r = bits::BitReader::new(&bytes);
+                assert_eq!([r.ue(), r.ue(), r.ue()], [Ok(first), Ok(1), Ok(0)]);
+                assert_eq!([r.bits(4), r.bits(8)], [Ok(14), Ok(128)]);
+                assert_eq!(r.bits(1), Ok(u32::from(!temporal_direct)));
+                // Active-reference override, both list changes and adaptive marking.
+                assert_eq!(r.bits(4), Ok(0));
+                assert_eq!(r.ue(), Ok(0));
+                assert_eq!(r.se(), Ok(4));
+                assert_eq!(r.ue(), Ok(idc));
+                if deblock {
+                    assert_eq!([r.se(), r.se()], [Ok(0), Ok(0)]);
+                }
+            }
         }
     }
 

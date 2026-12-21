@@ -769,7 +769,7 @@ pub(super) fn group_limit(
         }
         None => max_b,
     };
-    if max_b == 0 || queue[0].analysis.costs[0] == 0 {
+    if tuning.full_span || max_b == 0 || queue[0].analysis.costs[0] == 0 {
         return max_b;
     }
     let mut costs = [[0; 4]; HORIZON];

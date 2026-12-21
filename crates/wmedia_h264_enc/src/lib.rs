@@ -423,9 +423,7 @@ impl H264Encoder {
                 _ => [left, right],
             });
         }
-        let role = if branch == Branch::Middle {
-            Some(wmedia_h264::PyramidRole::Middle)
-        } else if self.pyramid {
+        let role = if self.pyramid {
             self.dpb.pyramid_role(kind, references == References::Both)
         } else {
             None
