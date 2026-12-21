@@ -42,6 +42,25 @@ class CorpusTests(unittest.TestCase):
         for key in ("clip_id", "content_id", "group_id", "source_id", "source_sha256", "pixel_sha256"):
             self.assertTrue({r[key] for r in extra.values()}.isdisjoint(r[key] for r in main.values()), key)
 
+    def test_camera_check_uses_independent_native_development_clips(self):
+        manifest = DEFAULT.with_name("camera-dev.csv")
+        camera = load(manifest.with_suffix(".lock.csv"), locked=True)
+        corpus.check_pair(load(manifest), camera)
+        self.assertEqual(len(camera), 4)
+        for row in camera.values():
+            self.assertEqual((row["split"], row["category"], row["provider"]), ("dev", "camera", "aom"))
+            self.assertEqual((row["start_time_ms"], row["frame_count"]), ("0", "120"))
+            self.assertEqual((row["crop"], row["rotate"], row["scale"], row["sample_fps"]), ("", "0", "none", ""))
+            self.assertEqual(rate(row["source_fps"]), rate(row["fps"]))
+            for dimension in ("width", "height"):
+                self.assertEqual(row[dimension], row["source_" + dimension])
+        others = [DEFAULT, *(DEFAULT.with_name(f"{name}-dev.csv") for name in ("motion", "gop", "animation-screen"))]
+        existing = [r for path in others for r in load(path.with_suffix(".lock.csv"), locked=True).values()]
+        for key in ("clip_id", "content_id", "group_id", "source_id", "source_sha256", "pixel_sha256"):
+            identifiers = {r[key] for r in camera.values()}
+            self.assertEqual(len(identifiers), len(camera), key)
+            self.assertTrue(identifiers.isdisjoint(r[key] for r in existing), key)
+
     def test_long_gop_windows_are_disjoint_and_stay_in_development(self):
         main = load(DEFAULT.with_suffix(".lock.csv"), locked=True)
         manifest = DEFAULT.with_name("gop-dev.csv")
