@@ -794,9 +794,10 @@ impl Picture {
         frame: &FrameRef<'_, Yuv420p>,
         reference: Option<&Self>,
         older: Option<&Self>,
-        job: crate::slices::Job<'_>,
+        plan: crate::slices::Plan<'_>,
         first: usize,
     ) -> Result<Trial, Error> {
+        let job = plan.job;
         let crate::slices::Job {
             qp,
             limit,
@@ -892,7 +893,7 @@ impl Picture {
                     [mx, my],
                     tools.subpixel,
                     qp,
-                    job.path.map(|p| (p, first + idx)),
+                    plan.path.map(|p| (p, first + idx)),
                 );
                 if older.is_some() {
                     p.index = motion::Reference::Recent;

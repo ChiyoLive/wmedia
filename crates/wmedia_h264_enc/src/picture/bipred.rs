@@ -113,7 +113,7 @@ impl Scratch {
     // anchor is being encoded. Only use data independent of the new P QP,
     // reconstruction, packet budget and reference rotation.
     #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-    pub(crate) fn prepare(&mut self, past: &Picture, plane: Plane<'_>, job: &Job<'_>) {
+    pub(crate) fn prepare(&mut self, past: &Picture, plane: Plane<'_>, job: &Job) {
         if job.tools.variance_aq {
             super::aq::spatial(
                 &mut self.spatial,
@@ -364,7 +364,7 @@ impl Picture {
         planes: [Plane<'_>; 3],
         past: &Picture,
         future: &Picture,
-        job: Job<'_>,
+        job: Job,
         scratch: &mut Scratch,
     ) -> Result<Trial, Error> {
         let crate::References::Bidirectional(distances) = job.references else {

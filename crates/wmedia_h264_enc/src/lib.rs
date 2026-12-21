@@ -517,12 +517,7 @@ impl H264Encoder {
                 });
             let job = slices::Job {
                 // A future anchor is submitted ahead of its B pictures.
-                // following_b is only populated for parallel preparation.
                 paired_anchor: matches!(kind, Slice::Predicted(_)) && display > self.position,
-                following_b,
-                frame: &frame,
-                temporal,
-                path,
                 references,
                 branch,
                 role,
@@ -549,6 +544,13 @@ impl H264Encoder {
                 prepare,
                 split,
             };
+            let plan = slices::Plan {
+                frame: &frame,
+                path,
+                temporal,
+                following_b,
+                job,
+            };
             let paired = if prepare && let (Some(p), Some(frame)) = (peer, peer_frame.as_ref()) {
                 let nominal = self.rate.start(frame, false);
                 let qp = if self.rate.fixed_qp() {
@@ -562,14 +564,17 @@ impl H264Encoder {
                     self.dpb.references(kind, PictureId(p.display), false)?
                 };
                 next = Some((p.display, qp));
-                Some(slices::Job {
+                Some(slices::Plan {
                     frame,
-                    references,
-                    branch: p.branch,
-                    qp,
-                    poc: Some((p.display as u8).wrapping_mul(2)),
-                    limit: usize::MAX,
-                    ..job
+                    job: slices::Job {
+                        references,
+                        branch: p.branch,
+                        qp,
+                        poc: Some((p.display as u8).wrapping_mul(2)),
+                        limit: usize::MAX,
+                        ..job
+                    },
+                    ..plan
                 })
             } else {
                 None
@@ -581,7 +586,7 @@ impl H264Encoder {
             };
             let trial = match prior {
                 Some(result) => result,
-                None => self.executor.encode(bands, job, paired)?,
+                None => self.executor.encode(bands, plan, paired)?,
             };
             prepare = false;
             // Escaping can only increase the payload. A complete set of
@@ -590,15 +595,15 @@ impl H264Encoder {
             let mut large_overshoot = matches!(trial, Trial::OverBudget { early: true });
             if let Trial::Complete { all_skip } = trial {
                 if split && self.tuning.merge_skipped_slices {
-                    slices::Band::merge_skipped(bands, job)?;
+                    slices::Work::merge_skipped(bands.iter_mut().map(|b| &mut b.work), job)?;
                 }
-                let payload = bands.iter().map(|band| band.rbsp.len()).sum::<usize>();
+                let payload = bands.iter().map(|band| band.work.rbsp.len()).sum::<usize>();
                 if payload <= limit {
                     data.clear();
                     data.reserve_exact(overhead + payload);
                     data.extend_from_slice(prefix);
-                    for band in bands.iter().filter(|b| !b.rbsp.is_empty()) {
-                        nal::append_annex_b(&mut data, nal_header, &band.rbsp)?;
+                    for band in bands.iter().filter(|b| !b.work.rbsp.is_empty()) {
+                        nal::append_annex_b(&mut data, nal_header, &band.work.rbsp)?;
                     }
                     // A transient lookahead adjustment must not carry into the
                     // controller's base QP. Preserve genuine VBV retries.
