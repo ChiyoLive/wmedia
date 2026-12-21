@@ -1,7 +1,13 @@
 //! Local H.264 visual checks through the public wmedia facade.
-#![forbid(unsafe_code)]
+#![cfg_attr(all(target_os = "windows", target_arch = "x86_64"), deny(unsafe_code))]
+#![cfg_attr(
+    not(all(target_os = "windows", target_arch = "x86_64")),
+    forbid(unsafe_code)
+)]
 
 mod cli;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod hybrid;
 mod input;
 mod preset;
 
@@ -14,12 +20,12 @@ use std::{
     time::{Duration, Instant},
 };
 use wmedia::{
-    core::{Encoder, FramePool, Output, Session, Timestamp},
+    core::{Encoder, FramePool, Output, Session, TimeBase, Timestamp},
     format::{Container, Recording},
-    h264_enc::{EncodingMode, RateControl},
+    h264_enc::PreparedFrame,
 };
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn extension(path: &Path) -> String {
     path.extension()
@@ -35,12 +41,12 @@ struct Stats {
 }
 
 fn encode(
-    mode: EncodingMode,
-    rate: RateControl,
+    args: &Args,
     mut src: input::Source<'_>,
-    mut mux: Option<Recording>,
-    out: &mut impl Write,
+    mux: Option<Recording>,
+    out: &mut (impl Write + Send),
 ) -> Result<Stats> {
+    let (mode, rate) = args.encoding();
     let input::Format { size, interval } = src.format;
     let (den, num) = interval.ratio();
     let keyint = mode
@@ -50,20 +56,73 @@ fn encode(
         "{}x{} @ {num}/{den} fps, mac-dev3 {:?} {:?}, max GOP {keyint} frames",
         size.width, size.height, mode, rate
     );
-    let mut enc = preset::open(size, interval, mode, rate, keyint)?;
-    let mut pool = FramePool::new(size, mode.lookahead() + 1).ok_or("invalid frame pool")?;
+    let session = preset::open(size, interval, mode, rate, keyint, args)?;
+    let capacity = mode.lookahead() + 1;
+    #[cfg(not(target_arch = "wasm32"))]
+    if src.prefetch
+        && mode.lookahead() > 0
+        && let Some(workers) = session.pool
+    {
+        // Keep the caller reading and the encoder on its own slice pool.
+        // A rendezvous bounds read-ahead to one additional pooled frame.
+        let mut pool = FramePool::new(size, capacity + 1).ok_or("invalid frame pool")?;
+        let decoder = src.decoder.take();
+        let mut analyzer = session.encoder.input_analyzer();
+        let mut result = None;
+        let slot = &mut result;
+        workers.in_place_scope(move |scope| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            scope.spawn(move |_| {
+                let encoded = drain(session.encoder, interval, mux, out, || rx.recv()?);
+                if encoded.is_err()
+                    && let Some(child) = decoder
+                {
+                    // Release a reader blocked in the decoder's stdout.
+                    let _ = child.kill();
+                }
+                *slot = Some(encoded);
+            });
+            loop {
+                let frame = src.next(&mut pool).map(|input| {
+                    input.map(|frame| match &mut analyzer {
+                        Some(a) => a.prepare(frame),
+                        None => frame.into(),
+                    })
+                });
+                let done = !matches!(frame, Ok(Some(_)));
+                if tx.send(frame).is_err() || done {
+                    break;
+                }
+            }
+        });
+        return result.expect("encoder task completed");
+    }
+    let mut pool = FramePool::new(size, capacity).ok_or("invalid frame pool")?;
+    drain(session.encoder, interval, mux, out, || {
+        Ok(src.next(&mut pool)?.map(Into::into))
+    })
+}
+
+fn drain(
+    mut enc: wmedia::h264_enc::H264Encoder,
+    interval: TimeBase,
+    mut mux: Option<Recording>,
+    out: &mut impl Write,
+    mut next: impl FnMut() -> Result<Option<PreparedFrame>>,
+) -> Result<Stats> {
+    let (den, num) = interval.ratio();
     let (mut sent, mut written) = (0, 0);
     let mut bytes = 0;
     let mut last_update = Instant::now();
     let mut draining = false;
     loop {
         if !draining {
-            if let Some(mut frame) = src.next(&mut pool)? {
-                frame.pts = Some(Timestamp {
+            if let Some(mut frame) = next()? {
+                frame.set_pts(Some(Timestamp {
                     ticks: sent,
                     time_base: interval,
-                });
-                enc.send(frame)
+                }));
+                enc.send_prepared(frame)
                     .map_err(|e| format!("frame {sent} rejected: {e:?}"))?;
                 sent += 1;
             } else {
@@ -112,7 +171,6 @@ fn run() -> Result<()> {
     let Some(args) = cli::parse()? else {
         return Ok(());
     };
-    let (mode, rate) = args.encoding();
     let output = args.output();
     let mux = match extension(output).as_str() {
         "mp4" => Some(Recording::new(Container::Mp4, None)?),
@@ -122,7 +180,7 @@ fn run() -> Result<()> {
     let file = File::create_new(output)
         .map_err(|e| format!("cannot create {} ({e})", output.display()))?;
     let result = input::read(&args, |src| {
-        encode(mode, rate, src, mux, &mut BufWriter::new(file))
+        encode(&args, src, mux, &mut BufWriter::new(file))
     });
     match result {
         Ok(stats) => eprintln!(

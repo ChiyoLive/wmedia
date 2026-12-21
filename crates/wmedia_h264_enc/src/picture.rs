@@ -1,5 +1,6 @@
 mod angular;
 mod aq;
+pub(crate) use aq::Activity;
 mod bipred;
 pub(crate) use bipred::Scratch;
 mod cabac;

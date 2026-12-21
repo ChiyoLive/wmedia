@@ -48,6 +48,7 @@ struct Inputs<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct Job<'a> {
     pub paired_anchor: bool,
+    pub activity: &'a [crate::picture::Activity],
     pub following_b: Option<&'a wmedia_core::Frame<Yuv420p>>,
     pub temporal: Option<&'a [i8]>,
     pub path: Option<&'a crate::lookahead::MotionPath<'a>>,
@@ -321,6 +322,8 @@ impl Inputs<'_> {
             if job.tools.variance_aq {
                 if b && scratch.prepared {
                     current.use_spatial(scratch.spatial());
+                } else if !job.activity.is_empty() {
+                    current.use_activity(&job.activity[self.first as usize..], job.contrast_aq);
                 } else {
                     current.prepare_aq(planes[0], job.contrast_aq);
                 }

@@ -3,6 +3,7 @@
 use super::{Entry, Frame, Yuv420p};
 use crate::tuning::TemporalModel;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 #[derive(Default)]
 struct Image {
@@ -34,7 +35,20 @@ impl Image {
             let bottom = (4 * j + 2).min(height - 1);
             let a = &y.data[top * y.stride..][..width];
             let b = &y.data[bottom * y.stride..][..width];
-            for (i, v) in row.iter_mut().enumerate() {
+            // Keep the full cells free of edge clamps so the compiler can
+            // vectorize the horizontal reduction, including padded strides.
+            let full = width / 4;
+            let (cells, edge) = row.split_at_mut(full);
+            for ((v, a), b) in cells
+                .iter_mut()
+                .zip(a.as_chunks::<4>().0)
+                .zip(b.as_chunks::<4>().0)
+            {
+                *v = ((u16::from(a[1]) + u16::from(a[2]) + u16::from(b[1]) + u16::from(b[2]) + 2)
+                    >> 2) as u8;
+            }
+            for (i, v) in edge.iter_mut().enumerate() {
+                let i = full + i;
                 let l = (4 * i + 1).min(width - 1);
                 let r = (4 * i + 2).min(width - 1);
                 *v = ((u16::from(a[l]) + u16::from(a[r]) + u16::from(b[l]) + u16::from(b[r]) + 2)
@@ -281,6 +295,7 @@ impl<'a> MotionPath<'a> {
 
 #[derive(Default)]
 pub(super) struct Field {
+    pub(super) activity: Vec<crate::picture::Activity>,
     links: Vec<Link>,
     costs: [u32; 4],
     offsets: Vec<i8>,
@@ -305,7 +320,7 @@ impl Field {
 
 // Capture the policy once so deferred matching, backward propagation
 // and the picture offset all use the same horizon.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Allocation {
     model: TemporalModel,
     thresholds: [u16; 3],
@@ -328,6 +343,13 @@ impl Allocation {
                 && mode == super::EncodingMode::Recording,
             noise: 0,
         }
+    }
+
+    fn with_noise(mut self, noise: u32) -> Self {
+        if self.long_window {
+            self.noise = noise;
+        }
+        self
     }
 
     // A given prediction error is easier to correct at fine quantization.
@@ -353,7 +375,7 @@ impl Allocation {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub(super) struct AnalysisOptions {
     pub(super) boundary: bool,
     pub(super) max_b: usize,
@@ -363,11 +385,102 @@ pub(super) struct AnalysisOptions {
 #[derive(Default)]
 pub(super) struct Admission {
     noise: u32,
-    previous: Image,
-    history: [Image; 3],
+    previous: Arc<Image>,
+    history: [Arc<Image>; 3],
     available: usize,
-    current: Image,
+    current: Arc<Image>,
     pub(super) spare: Field,
+}
+
+/// Computes temporal motion fields and spatial AQ activity in display order.
+/// Keeps only reduced luma grids, not full-resolution frames.
+pub struct InputAnalyzer {
+    input: Admission,
+    allocation: Allocation,
+}
+
+pub(super) struct PreparedPair {
+    previous: Arc<Image>,
+    current: Arc<Image>,
+    allocation: Allocation,
+    field: Field,
+}
+
+/// An immutable input and its optional temporal analysis. Timing may be
+/// assigned after preparation. Rejected submissions return the original frame.
+pub struct PreparedFrame {
+    pub(crate) frame: Frame<Yuv420p>,
+    analysis: Option<PreparedPair>,
+}
+
+impl From<Frame<Yuv420p>> for PreparedFrame {
+    fn from(frame: Frame<Yuv420p>) -> Self {
+        Self {
+            frame,
+            analysis: None,
+        }
+    }
+}
+
+impl PreparedFrame {
+    /// Assign the presentation timestamp without changing the analyzed pixels.
+    pub fn set_pts(&mut self, pts: Option<wmedia_core::Timestamp>) {
+        self.frame.pts = pts;
+    }
+
+    pub(super) fn split(self) -> (Frame<Yuv420p>, Option<PreparedPair>) {
+        (self.frame, self.analysis)
+    }
+}
+
+impl crate::H264Encoder {
+    /// Create a producer for buffered temporal AQ with at most one B frame.
+    /// Preparing the next input can overlap encoding without borrowing the
+    /// encoder. Submit results in order with [Self::send_prepared].
+    pub fn input_analyzer(&self) -> Option<InputAnalyzer> {
+        let queue = self.lookahead.as_ref()?;
+        let tree = queue.tree.as_ref()?;
+        if queue.max_b > 1 || self.feedback.target.is_some() {
+            return None;
+        }
+        let allocation = Allocation::new(&self.tuning, queue.mode).with_noise(tree.input.noise);
+        Some(InputAnalyzer {
+            input: Admission {
+                noise: tree.input.noise,
+                ..Default::default()
+            },
+            allocation,
+        })
+    }
+}
+
+impl InputAnalyzer {
+    /// Match this input against the previous call. The encoder still decides
+    /// all scene, rate and prediction boundaries when accepting the frame.
+    pub fn prepare(&mut self, frame: Frame<Yuv420p>) -> PreparedFrame {
+        let previous = self.input.previous.clone();
+        let size = frame.view().size();
+        let boundary = previous.stride != size.width.get().div_ceil(16) as usize * 4
+            || previous.rows != size.height.get().div_ceil(16) as usize * 4;
+        let mut field = self.input.analyze(
+            &frame,
+            AnalysisOptions {
+                boundary,
+                max_b: 0,
+                allocation: self.allocation,
+            },
+        );
+        field.activity = crate::picture::Activity::measure(&frame);
+        PreparedFrame {
+            frame,
+            analysis: Some(PreparedPair {
+                previous,
+                current: self.input.previous.clone(),
+                allocation: self.allocation,
+                field,
+            }),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -380,6 +493,28 @@ pub(super) struct Tree {
 }
 
 impl Admission {
+    // An ordinary send, dropped input or another producer can break the
+    // sequence. Only the exact predecessor used by prepare is interchangeable.
+    pub(super) fn accept(
+        &mut self,
+        mut pair: PreparedPair,
+        options: &AnalysisOptions,
+    ) -> Option<Field> {
+        let allocation = options.allocation.with_noise(self.noise);
+        if options.max_b > 1 || pair.allocation != allocation {
+            return None;
+        }
+        if options.boundary {
+            pair.field.links.clear();
+        } else if !Arc::ptr_eq(&pair.previous, &self.previous) {
+            self.current = pair.current;
+            return Some(self.match_current(*options));
+        }
+        self.previous = pair.current;
+        self.available = 0;
+        Some(pair.field)
+    }
+
     // A successor confirmed the newest picture is an IDR. Keep its image
     // as the sole possible predecessor and discard links to the old scene.
     pub(super) fn start_scene(&mut self, newest: &mut Field) {
@@ -390,39 +525,52 @@ impl Admission {
     }
 
     pub(super) fn analyze(&mut self, frame: &Frame<Yuv420p>, options: AnalysisOptions) -> Field {
+        // A queued preparation may still refer to the old grid. Never
+        // mutate it or clone its pixels just to overwrite them.
+        if let Some(image) = Arc::get_mut(&mut self.current) {
+            image.load(frame);
+        } else {
+            let mut image = Image::default();
+            image.load(frame);
+            self.current = Arc::new(image);
+        }
+        self.match_current(options)
+    }
+
+    fn match_current(&mut self, options: AnalysisOptions) -> Field {
         let AnalysisOptions {
             boundary,
             max_b,
-            mut allocation,
+            allocation,
         } = options;
-        if allocation.long_window {
-            allocation.noise = self.noise;
-        }
-        self.current.load(frame);
+        let allocation = allocation.with_noise(self.noise);
         let mut field = std::mem::take(&mut self.spare);
         field.offsets.clear();
+        field.activity.clear();
         let links = &mut field.links;
         links.clear();
         if !boundary {
             let cols = self.current.stride / 4;
             links.reserve(self.current.data.len() / 16);
-            for i in 0..self.current.data.len() / 16 {
-                let (x, y) = (i % cols * 4, i / cols * 4);
-                let left = if x > 0 { links[i - 1] } else { Link::default() };
-                let top = if y > 0 {
-                    links[i - cols]
-                } else {
-                    Link::default()
-                };
-                links.push(Link::estimate(
-                    self.current.block(x, y),
-                    &self.previous,
-                    x,
-                    y,
-                    left,
-                    top,
-                    allocation,
-                ));
+            for y in (0..self.current.rows).step_by(4) {
+                let mut left = Link::default();
+                for x in (0..self.current.stride).step_by(4) {
+                    let top = if y > 0 {
+                        links[links.len() - cols]
+                    } else {
+                        Link::default()
+                    };
+                    left = Link::estimate(
+                        self.current.block(x, y),
+                        &self.previous,
+                        x,
+                        y,
+                        left,
+                        top,
+                        allocation,
+                    );
+                    links.push(left);
+                }
             }
         }
         // A group of k B pictures needs distances 1..=k+1. Only the
@@ -818,6 +966,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prepared_fields_require_the_same_predecessor_and_policy() {
+        let size = wmedia_core::Video {
+            width: 16.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
+        };
+        let mut pool = wmedia_core::FramePool::<Yuv420p>::new(size, 1).unwrap();
+        let mut producer = InputAnalyzer {
+            input: Admission::default(),
+            allocation: Allocation::default(),
+        };
+        let mut prepare = |flat| {
+            let mut frame = pool.try_acquire().unwrap();
+            let (pixels, stride) = frame.plane_mut(0).unwrap();
+            for row in pixels.chunks_mut(stride) {
+                row[..8].fill(0);
+                row[8..16].fill(if flat { 0 } else { 240 });
+            }
+            producer.prepare(frame.freeze()).analysis.unwrap()
+        };
+        let mut input = Admission::default();
+        let start = AnalysisOptions {
+            boundary: true,
+            ..Default::default()
+        };
+        let next = AnalysisOptions::default();
+        let first = input.accept(prepare(false), &start).unwrap();
+        assert!(first.links.is_empty());
+        assert_eq!(first.activity.len(), 1);
+        // The producer saw an extra black frame. Recompute from the
+        // detailed picture actually accepted, then resume direct reuse.
+        drop(prepare(true));
+        let stale = prepare(false);
+        assert_eq!(stale.field.links[0].weight, 0);
+        let matched = input.accept(stale, &next).unwrap();
+        assert!(matched.links[0].weight > 0);
+        assert_eq!(
+            input.accept(prepare(false), &next).unwrap().activity.len(),
+            1
+        );
+        assert!(
+            input
+                .accept(prepare(false), &start)
+                .unwrap()
+                .links
+                .is_empty()
+        );
+        let mut changed = next;
+        changed.allocation.model = TemporalModel::Logarithmic;
+        assert!(input.accept(prepare(false), &changed).is_none());
+        let groups = AnalysisOptions { max_b: 2, ..next };
+        assert!(input.accept(prepare(false), &groups).is_none());
+    }
+
+    #[test]
     fn groups_charge_each_intermediate_and_optimize_the_remaining_suffix() {
         let select = |costs: &[[u32; 4]], n| super::select(costs, n, Default::default());
         let flat = [90; 4];
@@ -993,6 +1195,35 @@ mod tests {
         }
         .propagate(0, 1, u32::MAX, &mut bounded);
         assert_eq!(bounded, [57567]);
+    }
+
+    #[test]
+    fn preview_matches_clamped_samples_across_cell_and_stride_boundaries() {
+        for width in [2, 4, 14, 16, 18, 60, 62, 64, 66, 130, 1920] {
+            let height = 22;
+            let stride = width + 17;
+            let data: Vec<u8> = (0..stride * height)
+                .map(|i| ((i * 73 + i / 23) & 255) as u8)
+                .collect();
+            let mut preview = Image::default();
+            preview.append(
+                wmedia_core::Plane {
+                    data: &data,
+                    stride,
+                },
+                width,
+                height,
+            );
+            for (i, &value) in preview.data.iter().enumerate() {
+                let x = 4 * (i % preview.stride);
+                let y = 4 * (i / preview.stride);
+                let sample = |dx: usize, dy: usize| {
+                    u16::from(data[(y + dy).min(height - 1) * stride + (x + dx).min(width - 1)])
+                };
+                let total = sample(1, 1) + sample(1, 2) + sample(2, 1) + sample(2, 2);
+                assert_eq!(u16::from(value), (total + 2) / 4);
+            }
+        }
     }
 
     #[test]

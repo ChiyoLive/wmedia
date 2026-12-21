@@ -83,6 +83,10 @@ pub(crate) struct Source<'a> {
     reader: &'a mut dyn BufRead,
     pub format: Format,
     y4m: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub prefetch: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub decoder: Option<&'a mut std::process::Child>,
 }
 
 impl Source<'_> {
@@ -110,26 +114,35 @@ impl Source<'_> {
 }
 
 pub(crate) fn read<T>(args: &Args, encode: impl FnOnce(Source<'_>) -> Result<T>) -> Result<T> {
-    let run = |input: &mut dyn BufRead| {
-        let format = match args.raw {
-            Some(format) => format,
-            None => Format::y4m(input)?,
+    let run =
+        |input: &mut dyn BufRead, prefetch: bool, decoder: Option<&mut std::process::Child>| {
+            #[cfg(target_arch = "wasm32")]
+            let _ = (prefetch, decoder);
+            let format = match args.raw {
+                Some(format) => format,
+                None => Format::y4m(input)?,
+            };
+            encode(Source {
+                reader: input,
+                format,
+                y4m: args.raw.is_none(),
+                #[cfg(not(target_arch = "wasm32"))]
+                prefetch,
+                #[cfg(not(target_arch = "wasm32"))]
+                decoder,
+            })
         };
-        encode(Source {
-            reader: input,
-            format,
-            y4m: args.raw.is_none(),
-        })
-    };
     if args.raw.is_some() || args.input == Path::new("-") || super::extension(&args.input) == "y4m"
     {
         if args.start.is_some() || args.duration.is_some() {
             return Err("--start and --duration require a video file input".into());
         }
         return if args.input == Path::new("-") {
-            run(&mut io::stdin().lock())
+            run(&mut io::stdin().lock(), false, None)
         } else {
-            run(&mut BufReader::new(File::open(&args.input)?))
+            let file = File::open(&args.input)?;
+            let regular = file.metadata().is_ok_and(|m| m.is_file());
+            run(&mut BufReader::new(file), regular, None)
         };
     }
     if matches!(super::extension(&args.input).as_str(), "yuv" | "i420") {
@@ -169,7 +182,8 @@ pub(crate) fn read<T>(args: &Args, encode: impl FnOnce(Source<'_>) -> Result<T>)
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot launch ffmpeg ({e}), try Y4M input"))?;
-    let result = run(&mut BufReader::new(child.stdout.take().unwrap()));
+    let stdout = child.stdout.take().unwrap();
+    let result = run(&mut BufReader::new(stdout), true, Some(&mut child));
     if result.is_err() {
         let _ = child.kill();
     }

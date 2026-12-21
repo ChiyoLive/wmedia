@@ -101,13 +101,20 @@ fn tuning(mode: EncodingMode) -> Tuning {
     t
 }
 
+pub(crate) struct Session {
+    pub encoder: H264Encoder,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub pool: Option<std::sync::Arc<rayon_core::ThreadPool>>,
+}
+
 pub(crate) fn open(
     size: Video,
     interval: TimeBase,
     mode: EncodingMode,
     rate: RateControl,
     keyint: u32,
-) -> super::Result<H264Encoder> {
+    args: &super::Args,
+) -> super::Result<Session> {
     let buffered = mode != EncodingMode::ZeroLatency;
     let tools = CodingTools {
         entropy: if buffered {
@@ -123,7 +130,11 @@ pub(crate) fn open(
         .height
         .get()
         .div_ceil(16)
-        .min(if cfg!(target_arch = "wasm32") { 1 } else { 4 }) as u8;
+        .min(if cfg!(target_arch = "wasm32") {
+            1
+        } else {
+            u32::from(args.slices)
+        }) as u8;
     let create = if buffered {
         H264Encoder::high
     } else {
@@ -139,12 +150,23 @@ pub(crate) fn open(
         slices.try_into()?,
     )?;
     #[cfg(not(target_arch = "wasm32"))]
-    if slices > 1 {
-        let pool = rayon_core::ThreadPoolBuilder::new()
-            .num_threads(usize::from(slices))
-            .build()?;
-        enc.set_slice_pool(Some(std::sync::Arc::new(pool)));
-    }
+    let pool = if slices > 1 {
+        let builder = rayon_core::ThreadPoolBuilder::new().num_threads(usize::from(slices));
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        let builder = if !args.system_scheduling
+            && let Some(mask) = super::hybrid::worker_mask(slices)
+        {
+            eprintln!("hybrid CPU: {slices} slice workers, affinity {mask:#x}");
+            builder.start_handler(move |_| super::hybrid::apply(mask))
+        } else {
+            builder
+        };
+        let pool = std::sync::Arc::new(builder.build()?);
+        enc.set_slice_pool(Some(pool.clone()));
+        Some(pool)
+    } else {
+        None
+    };
     enc.set_encoding_mode(mode)?;
     enc.set_directional_intra(true)?;
     if buffered {
@@ -160,5 +182,9 @@ pub(crate) fn open(
     if buffered && slices > 1 {
         enc.set_parallel_lookahead(true)?;
     }
-    Ok(enc)
+    Ok(Session {
+        encoder: enc,
+        #[cfg(not(target_arch = "wasm32"))]
+        pool,
+    })
 }

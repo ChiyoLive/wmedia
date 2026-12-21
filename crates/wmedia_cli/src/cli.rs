@@ -37,6 +37,13 @@ pub struct Args {
     /// Maximum keyframe interval is 4 seconds for recording and 2 for live/zero
     #[arg(long, value_enum, default_value_t = Mode::Recording)]
     mode: Mode,
+    /// Maximum slices and workers per picture. More slices can change quality
+    #[arg(long, default_value_t = 4, value_parser = value_parser!(u8).range(1..=16))]
+    pub slices: u8,
+    /// Leave worker placement to Windows even on a hybrid CPU
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[arg(long)]
+    pub system_scheduling: bool,
     /// Recording quality, 0..51 (default 27, lower for higher quality)
     #[arg(long, value_parser = value_parser!(u8).range(0..=51))]
     crf: Option<u8>,

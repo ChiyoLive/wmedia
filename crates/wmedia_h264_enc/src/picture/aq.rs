@@ -29,11 +29,45 @@ pub(super) fn spatial(
     dsp: &wmedia_dsp::h264::DspFns,
     contrast: bool,
 ) {
+    map_activity(offsets, activities(plane, width, height, dsp), contrast);
+}
+
+// Independent of slice layout. Keep the density test separate since
+// variances 255 and 256 have the same rounded log activity.
+#[derive(Clone, Copy)]
+pub(crate) struct Activity {
+    log: i8,
+    textured: bool,
+}
+
+impl Activity {
+    pub(crate) fn measure(input: &wmedia_core::Frame<wmedia_core::Yuv420p>) -> Vec<Self> {
+        let frame = input.view();
+        activities(
+            frame.plane(0).expect("I420 luma"),
+            frame.size().width.get() as usize,
+            frame.size().height.get() as usize,
+            wmedia_dsp::h264::DspFns::detect(),
+        )
+        .collect()
+    }
+}
+
+impl Picture {
+    pub(crate) fn use_activity(&mut self, samples: &[Activity], contrast: bool) {
+        let band = &samples[..self.motion.len()];
+        map_activity(&mut self.offsets, band.iter().copied(), contrast);
+    }
+}
+
+fn activities<'a>(
+    plane: Plane<'a>,
+    width: usize,
+    height: usize,
+    dsp: &'a wmedia_dsp::h264::DspFns,
+) -> impl ExactSizeIterator<Item = Activity> + 'a {
     let cols = width.div_ceil(16);
-    offsets.resize(cols * height.div_ceil(16), 0);
-    let (mut total, mut weight) = (0, 0);
-    let mut textured = 0usize;
-    for (idx, activity) in offsets.iter_mut().enumerate() {
+    (0..cols * height.div_ceil(16)).map(move |idx| {
         let (x, y) = (idx % cols * 16, idx / cols * 16);
         let w = (width - x).min(16);
         let h = (height - y).min(16);
@@ -47,8 +81,24 @@ pub(super) fn spatial(
         )
         .expect("visible macroblock");
         let variance = dsp.variance_16x16(view).expect("16x16 footprint");
-        textured += usize::from(variance >= 256);
-        *activity = (1 + variance).ilog2() as i8;
+        Activity {
+            log: (1 + variance).ilog2() as i8,
+            textured: variance >= 256,
+        }
+    })
+}
+
+fn map_activity(
+    offsets: &mut Vec<i8>,
+    samples: impl ExactSizeIterator<Item = Activity>,
+    contrast: bool,
+) {
+    offsets.resize(samples.len(), 0);
+    let (mut total, mut weight) = (0, 0);
+    let mut textured = 0usize;
+    for (activity, sample) in offsets.iter_mut().zip(samples) {
+        textured += usize::from(sample.textured);
+        *activity = sample.log;
         // Weight the log variance by activity. Uniform areas have no
         // texture bits to give back, even when they dominate a screen.
         let a = i32::from(*activity);
@@ -107,6 +157,48 @@ impl Picture {
 mod tests {
     use super::*;
     use wmedia_core::Video;
+
+    #[test]
+    fn prepared_activity_follows_the_final_slice_boundaries() {
+        let size = Video {
+            width: 66.try_into().unwrap(),
+            height: 50.try_into().unwrap(),
+        };
+        let mut pool = wmedia_core::FramePool::new(size, 1).unwrap();
+        let mut frame = pool.try_acquire().unwrap();
+        let (data, stride) = frame.plane_mut(0).unwrap();
+        for (y, row) in data.chunks_mut(stride).enumerate() {
+            row.fill(255);
+            for (x, p) in row[..66].iter_mut().enumerate() {
+                *p = ((x * 41 + y * 19) % (2 + y / 16 * 70)) as u8;
+            }
+        }
+        let frame = frame.freeze();
+        let samples = Activity::measure(&frame);
+        let view = frame.view();
+        let y = view.plane(0).unwrap();
+        for cut in [16, 32, 48] {
+            for (top, height) in [(0, cut), (cut, 50 - cut)] {
+                let band = Video {
+                    height: (height as u32).try_into().unwrap(),
+                    ..size
+                };
+                let mut picture = Picture::new(band, wmedia_dsp::h264::DspFns::scalar());
+                for contrast in [false, true] {
+                    picture.prepare_aq(
+                        Plane {
+                            data: &y.data[top * stride..],
+                            stride,
+                        },
+                        contrast,
+                    );
+                    let expected = picture.offsets.clone();
+                    picture.use_activity(&samples[top / 16 * 5..], contrast);
+                    assert_eq!(picture.offsets, expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn contrast_mapping_requires_both_density_and_weighted_activity() {

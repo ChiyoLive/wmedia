@@ -1230,7 +1230,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
         (EncodingMode::Live, 3, false),
         (EncodingMode::Live, 3, true),
     ] {
-        let run = |parallel: bool, model| {
+        let run = |parallel: bool, model, prepare: bool| {
             let mut enc = H264Encoder::high(
                 size(),
                 time(),
@@ -1312,6 +1312,8 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             enc.set_slice_pool(Some(workers.clone()));
             enc.set_parallel_lookahead(parallel).unwrap();
             enc.set_parallel_b_frames(parallel).unwrap();
+            let mut analyzer = enc.input_analyzer();
+            assert_eq!(analyzer.is_some(), distance == 1);
             let depth = mode.lookahead();
             let mut pool = FramePool::new(size(), depth + 1).unwrap();
             let mut output = Vec::new();
@@ -1335,7 +1337,17 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
                         ticks: i as i64,
                         time_base: time(),
                     });
-                    enc.send(f).unwrap();
+                    if prepare && i != 21 {
+                        let producer = analyzer.as_mut().unwrap();
+                        // Interrupt the sequence twice. The ordinary send at
+                        // 21 and a discarded preparation must both recover.
+                        if i == 35 {
+                            drop(producer.prepare(f.clone()));
+                        }
+                        enc.send_prepared(producer.prepare(f)).unwrap();
+                    } else {
+                        enc.send(f).unwrap();
+                    }
                 } else {
                     enc.finish().unwrap();
                 }
@@ -1390,8 +1402,11 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
         };
         use wmedia_h264_enc::tuning::TemporalModel;
         for model in [TemporalModel::Thresholds, TemporalModel::Logarithmic] {
-            let serial = run(false, model);
-            assert_eq!(serial, run(true, model));
+            let serial = run(false, model, false);
+            assert_eq!(serial, run(true, model, false));
+            if distance == 1 {
+                assert_eq!(serial, run(true, model, true));
+            }
         }
     }
 }

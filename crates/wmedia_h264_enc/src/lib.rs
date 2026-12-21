@@ -5,7 +5,7 @@ mod dpb;
 pub use dpb::PReferences;
 use dpb::{PictureId, References};
 mod lookahead;
-pub use lookahead::EncodingMode;
+pub use lookahead::{EncodingMode, InputAnalyzer, PreparedFrame};
 mod picture;
 #[cfg(feature = "residual-stats")]
 pub use picture::PictureStats;
@@ -383,6 +383,7 @@ impl H264Encoder {
     fn encode(
         &mut self,
         input: &Frame<Yuv420p>,
+        activity: &[picture::Activity],
         kind: Slice,
         offset: i8,
         display: u32,
@@ -510,6 +511,7 @@ impl H264Encoder {
                 // following_b is only populated for parallel preparation.
                 paired_anchor: matches!(kind, Slice::Predicted(_)) && display > self.position,
                 following_b,
+                activity,
                 frame: &frame,
                 temporal,
                 path,
@@ -557,6 +559,7 @@ impl H264Encoder {
                 };
                 next = Some((p.display, qp));
                 Some(slices::Job {
+                    activity: &[],
                     frame,
                     references,
                     branch: p.branch,
@@ -730,30 +733,33 @@ impl Session for H264Encoder {
     }
 }
 
-impl Encoder for H264Encoder {
-    type Input = Frame<Yuv420p>;
-    type Media = Video;
-    fn send(&mut self, frame: Self::Input) -> Result<(), SubmitError<Self::Input, Error>> {
+impl H264Encoder {
+    /// Submit a prepared input with the same ownership and backpressure
+    /// rules as [Encoder::send]. Stale analysis is recomputed as needed.
+    pub fn send_prepared(
+        &mut self,
+        prepared: PreparedFrame,
+    ) -> Result<(), SubmitError<Frame<Yuv420p>, Error>> {
         if self.finished {
-            return Err(SubmitError::Finished(frame));
+            return Err(SubmitError::Finished(prepared.frame));
         }
         if self.ready.is_some() || self.lookahead.as_ref().is_some_and(|l| l.full()) {
-            return Err(SubmitError::Full(frame));
+            return Err(SubmitError::Full(prepared.frame));
         }
-        if frame.view().size() != self.stream.media {
-            return Err(SubmitError::Unsupported(frame));
+        if prepared.frame.view().size() != self.stream.media {
+            return Err(SubmitError::Unsupported(prepared.frame));
         }
         if let Some(queue) = &mut self.lookahead {
-            let pts = match Self::pts(self.stream.time_base, &frame) {
+            let pts = match Self::pts(self.stream.time_base, &prepared.frame) {
                 Ok(t) => t,
-                Err(error) => return Err(SubmitError::Failed(frame, error)),
+                Err(error) => return Err(SubmitError::Failed(prepared.frame, error)),
             };
             let dts = if self.reordered {
                 let step = self
                     .period
                     .rescale(1, self.stream.time_base, Rounding::Nearest);
                 let Some(decode) = queue.decode_time(pts, step, self.pyramid) else {
-                    return Err(SubmitError::Failed(frame, Error::Range));
+                    return Err(SubmitError::Failed(prepared.frame, Error::Range));
                 };
                 Some(decode)
             } else {
@@ -770,7 +776,7 @@ impl Encoder for H264Encoder {
                     .as_ref()
                     .is_some_and(|pool| pool.current_num_threads() > 1);
             queue.push(
-                frame,
+                prepared,
                 std::mem::take(&mut self.force),
                 [pts, dts],
                 &self.tuning,
@@ -779,6 +785,7 @@ impl Encoder for H264Encoder {
             );
             return Ok(());
         }
+        let frame = prepared.frame;
         let kind = if self.force || self.position == 0 {
             Slice::Idr(self.id)
         } else {
@@ -786,6 +793,7 @@ impl Encoder for H264Encoder {
         };
         match self.encode(
             &frame,
+            &[],
             kind,
             0,
             if matches!(kind, Slice::Idr(_)) {
@@ -809,6 +817,14 @@ impl Encoder for H264Encoder {
             }
             Err(error) => Err(SubmitError::Failed(frame, error)),
         }
+    }
+}
+
+impl Encoder for H264Encoder {
+    type Input = Frame<Yuv420p>;
+    type Media = Video;
+    fn send(&mut self, frame: Self::Input) -> Result<(), SubmitError<Self::Input, Error>> {
+        self.send_prepared(frame.into())
     }
     fn receive(&mut self) -> Result<Output<Packet<Video>>, Error> {
         if let Some(mut queue) = self.lookahead.take() {

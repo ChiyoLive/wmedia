@@ -77,6 +77,79 @@ fn padded_i420_matches_y4m_and_drains_short_clips() {
 }
 
 #[test]
+fn file_read_ahead_matches_stdin_and_propagates_late_read_errors() {
+    use std::process::Stdio;
+
+    let dir = Scratch::new("read-ahead");
+    let input = dir.0.join("in.yuv");
+    let mut raw: Vec<u8> = (0..66 * 64 * 3 / 2 * 48)
+        .map(|i| ((i * 5 + i / 89) & 255) as u8)
+        .collect();
+    fs::write(&input, &raw).unwrap();
+    for mode in ["live", "recording"] {
+        let file = format!("{mode}-file.264");
+        let stdin = format!("{mode}-stdin.264");
+        let args = ["--mode", mode, "--raw", "66x64@30", "--slices", "2"];
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wmedia"));
+        command.current_dir(&dir.0).args(args);
+        let piped = command
+            .args(["-", &stdin])
+            .stdin(Stdio::from(fs::File::open(&input).unwrap()))
+            .output()
+            .unwrap();
+        assert!(piped.status.success(), "{piped:?}");
+        let mut options = args.to_vec();
+        options.extend(["in.yuv", &file]);
+        let regular = dir.run(&options);
+        assert!(regular.status.success(), "{regular:?}");
+        assert_eq!(
+            fs::read(dir.0.join(file)).unwrap(),
+            fs::read(dir.0.join(stdin)).unwrap()
+        );
+    }
+    raw.push(1);
+    fs::write(input, raw).unwrap();
+    let result = dir.run(&["--mode", "live", "--raw", "66x64@30", "in.yuv", "short.mp4"]);
+    assert!(!result.status.success());
+    assert!(!dir.0.join("short.mp4").exists());
+}
+
+#[test]
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn worker_placement_preserves_each_slice_layout() {
+    let dir = Scratch::new("affinity");
+    let raw: Vec<u8> = (0..64 * 128 * 3 / 2 * 14)
+        .map(|i| ((i * 7 + i / 61) & 255) as u8)
+        .collect();
+    fs::write(dir.0.join("in.yuv"), raw).unwrap();
+    for slices in ["4", "8"] {
+        let normal = format!("normal-{slices}.264");
+        let system = format!("system-{slices}.264");
+        let mut args = vec![
+            "in.yuv",
+            "--raw",
+            "64x128@30",
+            "--mode",
+            "live",
+            "--slices",
+            slices,
+            &normal,
+        ];
+        let a = dir.run(&args);
+        assert!(a.status.success(), "{a:?}");
+        args.pop();
+        args.extend(["--system-scheduling", &system]);
+        let b = dir.run(&args);
+        assert!(b.status.success(), "{b:?}");
+        assert!(!String::from_utf8_lossy(&b.stderr).contains("hybrid CPU"));
+        assert_eq!(
+            fs::read(dir.0.join(normal)).unwrap(),
+            fs::read(dir.0.join(system)).unwrap()
+        );
+    }
+}
+
+#[test]
 fn raw_video_uses_time_based_idr_spacing() {
     let dir = Scratch::new("keyframes");
     for (fps, short, long) in [("60", 120, 240), ("30000/1001", 59, 119)] {
@@ -116,6 +189,8 @@ fn invalid_options_fail_before_opening_input() {
     let dir = Scratch::new("options");
     for options in [
         &["--mode", "unknown"][..],
+        &["--slices", "0"],
+        &["--slices", "17"],
         &["--mode", "live", "--crf", "27"],
         &["--bitrate", "4M"],
         &["--mode", "zero", "--bitrate", "0"],

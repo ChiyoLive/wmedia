@@ -3,6 +3,7 @@ use super::{Analysis, Error, Frame, H264Encoder, Output, Packet, Slice, Video, Y
 use std::collections::VecDeque;
 mod tree;
 pub(crate) use tree::MotionPath;
+pub use tree::{InputAnalyzer, PreparedFrame};
 
 /// Frame buffering policy, independent of profile and search effort.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -258,13 +259,14 @@ impl Lookahead {
 
     pub fn push(
         &mut self,
-        frame: Frame<Yuv420p>,
+        prepared: PreparedFrame,
         force: bool,
         [pts, dts]: [Option<i64>; 2],
         tuning: &crate::Tuning,
         plan: bool,
         overlap: bool,
     ) {
+        let (frame, pair) = prepared.split();
         self.earlier_pts = self.last_pts;
         self.last_pts = pts;
         let preview = Preview::new(&frame);
@@ -303,6 +305,9 @@ impl Lookahead {
                     max_b,
                     allocation: tree::Allocation::new(tuning, self.mode),
                 };
+                if let Some(field) = pair.and_then(|p| tree.input.accept(p, &options)) {
+                    return field;
+                }
                 // The newest input is outside the 12-entry group DP in
                 // Recording. Live never uses group DP. Only defer work when
                 // every possible current anchor already has its AQ map.
@@ -563,6 +568,7 @@ impl Lookahead {
             };
             let mut packet = encoder.encode(
                 &self.queue[index].frame,
+                &self.queue[index].analysis.activity,
                 Slice::Bidirectional(encoder.next_reference),
                 origin + offset,
                 group.future.0 - distance as u32,
@@ -737,6 +743,7 @@ impl Lookahead {
                 .then(|| MotionPath::new(&self.queue, count));
             let mut packet = encoder.encode(
                 &next.frame,
+                &next.analysis.activity,
                 Slice::Predicted(encoder.next_reference),
                 origin + anchor_offset,
                 group.future.0,
@@ -894,6 +901,7 @@ impl Lookahead {
         let path = (search.temporal_seed && !idr).then(|| MotionPath::new(&self.queue, 0));
         let mut packet = match encoder.encode(
             &head.frame,
+            &head.analysis.activity,
             kind,
             origin + offset,
             if idr { 0 } else { encoder.position },
@@ -1173,7 +1181,14 @@ fn spatial_detail_limits_the_intra_probe_and_forced_idr_clears_its_history() {
                 *p = base + ((x / 4) % 2) as u8 * 20;
             }
         }
-        queue.push(input.freeze(), force, [None; 2], &tuning, false, false);
+        queue.push(
+            input.freeze().into(),
+            force,
+            [None; 2],
+            &tuning,
+            false,
+            false,
+        );
         queue.queue.back().unwrap().prefer_intra
     };
     // Local detail is 10, averaged over horizontal and vertical gradients.
@@ -1204,7 +1219,7 @@ fn live_motion_run_obeys_the_floor_and_control_boundaries() {
         let mut frame = pool.try_acquire().unwrap();
         frame.plane_mut(0).unwrap().0.fill(luma);
         look.push(
-            frame.freeze(),
+            frame.freeze().into(),
             false,
             [None; 2],
             &crate::Tuning::default(),
@@ -1253,7 +1268,7 @@ fn cadence_requires_two_motion_repeat_pairs_inside_one_interval() {
         let mut frame = pool.try_acquire().unwrap();
         frame.plane_mut(0).unwrap().0.fill(luma);
         look.push(
-            frame.freeze(),
+            frame.freeze().into(),
             false,
             [None; 2],
             &crate::Tuning::default(),
@@ -1300,7 +1315,7 @@ fn startup_preserves_texture_unless_motion_is_followed_by_reuse() {
             }
         }
         look.push(
-            frame.freeze(),
+            frame.freeze().into(),
             false,
             [None; 2],
             &crate::Tuning::default(),
@@ -1423,7 +1438,7 @@ fn still_run_requires_three_future_steps_before_any_boundary() {
         let mut frame = pool.try_acquire().unwrap();
         frame.plane_mut(0).unwrap().0.fill(96);
         look.push(
-            frame.freeze(),
+            frame.freeze().into(),
             false,
             [None; 2],
             &crate::Tuning::default(),
