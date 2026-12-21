@@ -1,6 +1,6 @@
 # Two-second and four-second GOPs on Apple M1
 
-[Protocol](../tracks_protocol.md) · [Per-clip results](gop.csv) · [mac-dev3](../../presets/mac-dev3.json) · [Fixed 60-frame comparison](machine.md)
+[Protocol](../tracks_protocol.md) · [Per-clip results](gop.csv) · [mac-dev3](../../presets/mac-dev3.json) · [Fixed 60-frame comparison](machine.md) · [rusty_h264 comparison](rusty-gop.md)
 
 At **two seconds for ZeroLatency and Live and four seconds for Recording**, every point on the seven continuous development windows meets the speed and applicable output delay limits. **Recording misses the SSIM target on all seven** with either worker configuration. On six of the seven, increasing the interval widens the gap to x264 medium at equal SSIM on the same frames.
 

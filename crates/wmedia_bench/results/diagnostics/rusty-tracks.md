@@ -1,6 +1,6 @@
 # mac-dev3 and rusty_h264 0.17.4 on Apple M1
 
-This report uses a fixed 60-frame GOP. Keep these results separate from the [time-based protocol](../tracks_protocol.md#keyframe-intervals).
+This report uses a fixed 60-frame GOP. The [time-based comparison](rusty-gop.md) applies the [current protocol](../tracks_protocol.md#keyframe-intervals) to the same 35 clips and seven continuous windows.
 
 [Comparison protocol](protocol.md#compare-all-three-tracks-to-rusty_h264) · [Per-clip results](rusty-comparison.csv) · [Product controls](machine.md)
 
