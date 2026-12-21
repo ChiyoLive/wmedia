@@ -1269,10 +1269,17 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         });
     }
     if let Some(v) = options.remove("WMEDIA_BENCH_TREE_ALLOCATION") {
-        if !mb_tree || v != "log" {
-            return Err("expected WMEDIA_BENCH_TREE_ALLOCATION=log with temporal AQ".into());
-        }
-        tuning.temporal_model = wmedia_h264_enc::tuning::TemporalModel::Logarithmic;
+        use wmedia_h264_enc::tuning::TemporalModel;
+        tuning.temporal_model = match v.to_str() {
+            Some("log") if mb_tree => TemporalModel::Logarithmic,
+            Some("visibility") if mb_tree => TemporalModel::Visibility,
+            _ => {
+                return Err(
+                    "expected WMEDIA_BENCH_TREE_ALLOCATION=log or visibility with temporal AQ"
+                        .into(),
+                );
+            }
+        };
     }
     if let Some(v) = options.remove("WMEDIA_BENCH_B_DEPENDENCY") {
         if !mb_tree || b_frames == 0 {

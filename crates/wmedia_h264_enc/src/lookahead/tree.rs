@@ -4,6 +4,8 @@ use super::{Entry, Frame, Yuv420p};
 use crate::tuning::TemporalModel;
 use std::collections::VecDeque;
 
+mod visibility;
+
 #[derive(Default)]
 struct Image {
     data: Vec<u8>,
@@ -124,7 +126,7 @@ impl Link {
         // deviation in the longer memory model.
         let (noise, ceiling) = match allocation.model {
             TemporalModel::Thresholds => (32, 224),
-            TemporalModel::Logarithmic => (16, LOG_CEILING),
+            TemporalModel::Logarithmic | TemporalModel::Visibility => (16, LOG_CEILING),
         };
         if intra < noise {
             // Flat blocks cannot identify a displacement. In a long
@@ -197,12 +199,16 @@ impl Link {
     }
 
     fn propagate(self, index: usize, cols: usize, future: u32, dst: &mut [u32]) {
+        self.distribute(index, cols, 256, future, dst);
+    }
+
+    fn distribute(self, index: usize, cols: usize, own: u32, future: u32, dst: &mut [u32]) {
         if self.weight == 0 {
             return;
         }
-        // Each dependent block contributes one unit plus its descendants.
+        // Each dependent block contributes its weight plus its descendants.
         // Saturate dense fan-in before scaling. A zero vector is common.
-        let amount = ((256 + future.min(65535)) * u32::from(self.weight) + 128) >> 8;
+        let amount = ((own + future.min(65535)) * u32::from(self.weight) + 128) >> 8;
         if self.dx == 0 && self.dy == 0 {
             dst[index] += amount;
             return;
@@ -317,6 +323,7 @@ pub(super) struct Field {
     links: Vec<Link>,
     costs: [u32; 4],
     offsets: Vec<i8>,
+    visibility: visibility::Map,
 }
 
 impl Field {
@@ -333,6 +340,14 @@ impl Field {
 
     pub(super) fn offsets(&self) -> Option<&[i8]> {
         (!self.offsets.is_empty()).then_some(&self.offsets)
+    }
+
+    pub(super) fn local_offsets(&self) -> Option<&[i8]> {
+        self.visibility.offsets()
+    }
+
+    pub(super) fn anchor_offsets(&self) -> Option<&[i8]> {
+        self.offsets().or_else(|| self.local_offsets())
     }
 }
 
@@ -357,7 +372,7 @@ impl Allocation {
         Self {
             model: policy.temporal_model,
             thresholds: policy.dependency_thresholds,
-            long_window: policy.temporal_model == TemporalModel::Logarithmic
+            long_window: policy.temporal_model != TemporalModel::Thresholds
                 && mode == super::EncodingMode::Recording,
             noise: 0,
         }
@@ -381,7 +396,9 @@ impl Allocation {
             TemporalModel::Thresholds => 0,
             // One full future use is neutral at +2. A long CRF window
             // also carries credit through sustained flat areas.
-            TemporalModel::Logarithmic => 2 + i8::from(self.long_window && crf),
+            TemporalModel::Logarithmic | TemporalModel::Visibility => {
+                2 + i8::from(self.long_window && crf)
+            }
         }
     }
 }
@@ -425,6 +442,10 @@ impl Admission {
         self.current.load(frame);
         let mut field = std::mem::take(&mut self.spare);
         field.offsets.clear();
+        field.visibility.clear();
+        if allocation.model == TemporalModel::Visibility {
+            field.visibility.analyze(frame);
+        }
         let links = &mut field.links;
         links.clear();
         let mut error = 0u64;
@@ -483,8 +504,12 @@ impl Admission {
 impl TemporalModel {
     // The incoming score and the link to the preceding picture use
     // 256 units per fully dependent block. An IDR inherits nothing.
-    fn offset(self, importance: u32, inherited: u32, thresholds: [u16; 3]) -> i8 {
+    fn offset(self, importance: u32, inherited: u32, thresholds: [u16; 3], own: u32) -> i8 {
         match self {
+            Self::Visibility => {
+                let benefit = (importance.min(65535) * (256 - inherited / 2)) >> 8;
+                visibility::offset(own + benefit)
+            }
             Self::Thresholds => {
                 let benefit = (importance * (256 - inherited)) >> 8;
                 -(thresholds.partition_point(|&v| u32::from(v) <= benefit) as i8)
@@ -565,13 +590,19 @@ impl Tree {
                 .zip(&self.incoming)
                 .enumerate()
             {
-                link.propagate(j, cols, future, &mut self.outgoing);
+                let own = queue[i].analysis.visibility.weight(j);
+                link.distribute(j, cols, own, future, &mut self.outgoing);
             }
             std::mem::swap(&mut self.incoming, &mut self.outgoing);
             // Plan the front quarter together. As new inputs arrive the
             // next batch will use a fresh window. Never cross a boundary.
             if i - start <= count.div_ceil(4) {
-                let Field { links, offsets, .. } = &mut queue[i - 1].analysis;
+                let Field {
+                    links,
+                    offsets,
+                    visibility,
+                    ..
+                } = &mut queue[i - 1].analysis;
                 let independent = (idr && i == start + 1) || links.is_empty();
                 offsets.resize(n, 0);
                 for (j, (qp, &importance)) in offsets.iter_mut().zip(&self.incoming).enumerate() {
@@ -581,9 +612,12 @@ impl Tree {
                     } else {
                         u32::from(links[j].weight)
                     };
-                    *qp = allocation
-                        .model
-                        .offset(importance, inherited, allocation.thresholds);
+                    *qp = allocation.model.offset(
+                        importance,
+                        inherited,
+                        allocation.thresholds,
+                        visibility.weight(j),
+                    );
                 }
                 if allocation.long_window {
                     smooth_offsets(offsets, cols, &mut self.above);
@@ -691,8 +725,14 @@ impl Scheduled {
                 &mut self.benefit,
             );
             self.middle_offsets.resize(n, 0);
-            for (v, &weight) in self.middle_offsets.iter_mut().zip(&self.middle_benefit) {
-                *v = -protection(weight, strength);
+            let local = queue[1].analysis.local_offsets();
+            for (j, (v, &weight)) in self
+                .middle_offsets
+                .iter_mut()
+                .zip(&self.middle_benefit)
+                .enumerate()
+            {
+                *v = local.map_or(0, |a| a[j]) - protection(weight, strength);
             }
         } else {
             for (i, b) in queue.iter().take(group.count).enumerate() {
@@ -710,8 +750,9 @@ impl Scheduled {
         }
         // Leave the cached display-order map intact for retries.
         self.offsets.resize(n, 0);
+        let anchor_offsets = anchor.analysis.anchor_offsets();
         for (j, offset) in self.offsets.iter_mut().enumerate() {
-            let base = anchor.analysis.offsets.get(j).copied().unwrap_or(0);
+            let base = anchor_offsets.map_or(0, |map| map[j]);
             // Cap the extra scheduled credit without weakening a
             // stronger offset from display-order propagation.
             *offset = (base - protection(self.benefit[j], strength)).max(base.min(-5));
@@ -1093,6 +1134,9 @@ mod tests {
         };
         link.propagate(3, 2, 0, &mut dst);
         assert_eq!(dst, [8, 24, 24, 72]);
+        let mut weighted = [0; 4];
+        link.distribute(3, 2, 384, 128, &mut weighted);
+        assert_eq!(weighted, [16, 48, 48, 144]);
         let mut reverse = [0; 4];
         Link {
             dx: 1,
@@ -1257,12 +1301,12 @@ fn logarithmic_steps_round_the_full_dependency_ratio() {
     let thresholds = crate::Tuning::default().dependency_thresholds;
     for score in 0u32..=16_384 {
         let rounded = (2. * (1. + f64::from(score) / 256.).log2()).round() as i8;
-        assert_eq!(model.offset(score, 0, thresholds), -rounded.min(12));
+        assert_eq!(model.offset(score, 0, thresholds, 256), -rounded.min(12));
     }
-    assert_eq!(model.offset(u32::MAX, 240, thresholds), -12);
-    assert_eq!(model.offset(256, 0, thresholds), -2);
-    assert_eq!(model.offset(256, 240, thresholds), -1);
-    assert_eq!(model.offset(0, 0, thresholds), 0);
+    assert_eq!(model.offset(u32::MAX, 240, thresholds, 256), -12);
+    assert_eq!(model.offset(256, 0, thresholds, 256), -2);
+    assert_eq!(model.offset(256, 240, thresholds, 256), -1);
+    assert_eq!(model.offset(0, 0, thresholds, 256), 0);
 }
 
 #[test]
@@ -1299,7 +1343,7 @@ fn logarithmic_allocation_keeps_reused_detail_on_predicted_blocks() {
             link.propagate(0, 1, total, &mut credit);
             total = credit[0];
         }
-        model.offset(total, u32::from(link.weight), thresholds)
+        model.offset(total, u32::from(link.weight), thresholds, 256)
     };
     assert_eq!(
         repeated(

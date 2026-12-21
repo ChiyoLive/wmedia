@@ -7,7 +7,7 @@ use wmedia_core::{
 };
 use wmedia_h264_enc::{
     CodingTools, EncodingMode, Entropy, Error, H264Encoder, PReferences, RateControl,
-    tuning::MotionSearch,
+    tuning::{MotionSearch, TemporalModel},
 };
 
 const W: u32 = 82;
@@ -249,6 +249,31 @@ fn independent_lists_do_not_depend_on_band_or_frame_scheduling() {
 }
 
 #[test]
+fn visibility_weights_follow_display_order_across_rate_changes_and_draining() {
+    let rate = RateControl::Crf(27);
+    let encode = |rate, model, workers| {
+        let mut enc = open(rate, 2);
+        let mut t = enc.tuning();
+        t.temporal_model = model;
+        enc.set_tuning(t).unwrap();
+        if workers > 0 {
+            enc.set_slice_pool(Some(threads(workers)));
+            enc.set_frame_pipeline(8).unwrap();
+        }
+        run(&mut enc, rate)
+    };
+    let serial = encode(rate, TemporalModel::Visibility, 0);
+    assert!(serial != encode(rate, TemporalModel::Logarithmic, 0));
+    for workers in [1, 4] {
+        assert!(serial == encode(rate, TemporalModel::Visibility, workers));
+    }
+    // ABR uses the same outstanding cost estimates at a given depth.
+    assert!(
+        encode(abr(), TemporalModel::Visibility, 1) == encode(abr(), TemporalModel::Visibility, 4)
+    );
+}
+
+#[test]
 fn reset_and_drop_release_unpublished_sources_and_clear_the_dpb() {
     let mut e = open(abr(), 1);
     assert_eq!(e.set_frame_pipeline(4), Err(Error::Range));
@@ -320,6 +345,9 @@ fn pipelined_picture_order_and_reconstruction() {
         let mut e = open(rate, slices);
         let mut tuning = e.tuning();
         tuning.motion.strategy = strategy;
+        if strategy == MotionSearch::Hierarchical && slices > 1 {
+            tuning.temporal_model = TemporalModel::Visibility;
+        }
         e.set_tuning(tuning).unwrap();
         e.set_slice_pool(Some(threads(4)));
         e.set_frame_pipeline(depth).unwrap();

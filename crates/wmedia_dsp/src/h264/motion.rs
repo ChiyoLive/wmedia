@@ -82,6 +82,7 @@ type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 /// validated blocks, without indirect calls inside the pixel loop.
 pub struct DspFns {
     variance: fn(Plane8<'_>) -> u32,
+    quadrant_variance: fn(Plane8<'_>) -> [u32; 4],
     luma_cross: Option<fn(Window<'_>, &mut [Luma16; 5]) -> bool>,
     block_error: Option<BlockError>,
     diamond_costs: Option<DiamondCosts>,
@@ -115,6 +116,7 @@ pub struct DspFns {
 
 static SCALAR: DspFns = DspFns {
     variance,
+    quadrant_variance,
     luma_cross: None,
     block_error: None,
     diamond_costs: None,
@@ -161,6 +163,33 @@ fn variance(plane: Plane8<'_>) -> u32 {
     (squares * n - sum * sum) / (n * n)
 }
 
+fn quadrant_variance(p: Plane8<'_>) -> [u32; 4] {
+    std::array::from_fn(|i| {
+        let (x, y) = (i % 2 * 8, i / 2 * 8);
+        let w = p.width.saturating_sub(x).min(8);
+        let h = p.height.saturating_sub(y).min(8);
+        let n = (w * h) as u32;
+        if n == 0 {
+            return 0;
+        }
+        let (mut sum, mut squares) = (0, 0);
+        for j in y..y + h {
+            for &sample in &p.data[j * p.stride + x..][..w] {
+                let v = u32::from(sample);
+                sum += v;
+                squares += v * v;
+            }
+        }
+        // The full 8×8 footprint has exactly 2^12 sample pairs.
+        let numerator = n * squares - sum * sum;
+        if n == 64 {
+            numerator
+        } else {
+            ((u64::from(numerator) << 12) / u64::from(n * n)) as u32
+        }
+    })
+}
+
 impl DspFns {
     /// Population variance of visible samples, rounded down.
     /// Returns `None` if either side exceeds 16 pixels.
@@ -170,6 +199,18 @@ impl DspFns {
             return None;
         }
         Some((self.variance)(plane))
+    }
+
+    /// Population variance in each 8×8 quadrant, in raster order.
+    /// Multiply by 4096 before rounding down to preserve low contrast.
+    /// Only visible samples participate. An empty quadrant returns zero.
+    /// Returns `None` if either side exceeds 16 pixels.
+    #[inline]
+    pub fn quadrant_variance_q12(&self, plane: Plane8<'_>) -> Option<[u32; 4]> {
+        if plane.width > 16 || plane.height > 16 {
+            return None;
+        }
+        Some((self.quadrant_variance)(plane))
     }
 
     /// Produce a 16x16 luma prediction and the four one-quarter-pixel

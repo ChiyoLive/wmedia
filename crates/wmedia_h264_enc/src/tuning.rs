@@ -959,6 +959,11 @@ pub enum TemporalModel {
     /// picture offsets (three in Recording CRF) before rate control clamps
     /// the result.
     Logarithmic,
+    /// Price visible 8×8 contrast relative to the whole picture. Carry
+    /// each block's weight through its motion links and use the local
+    /// weight alone for disposable pictures. Includes the long-window
+    /// behaviour and picture offsets of [Self::Logarithmic].
+    Visibility,
 }
 
 /// Codec-local tuning. Start from the measured defaults and override individual values.

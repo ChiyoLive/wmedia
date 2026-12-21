@@ -77,10 +77,14 @@ impl Picture {
         use crate::tuning::TemporalModel;
         let floor = match model {
             TemporalModel::Thresholds => -5,
-            TemporalModel::Logarithmic => -8,
+            TemporalModel::Logarithmic | TemporalModel::Visibility => -8,
         };
         debug_assert!(offsets.len() >= self.offsets.len());
         for (spatial, &temporal) in self.offsets.iter_mut().zip(offsets) {
+            if model == TemporalModel::Visibility {
+                // The frame-wide map already accounts for texture.
+                *spatial /= 2;
+            }
             *spatial = (*spatial + temporal).clamp(floor, 4);
         }
     }

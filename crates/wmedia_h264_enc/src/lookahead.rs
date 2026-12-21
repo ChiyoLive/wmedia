@@ -606,7 +606,7 @@ impl Lookahead {
                             .as_ref()
                             .map(|t| t.scheduled.middle_offsets.as_slice())
                     } else {
-                        None
+                        self.queue[index].analysis.local_offsets()
                     },
                     sibling,
                 ),
@@ -762,7 +762,7 @@ impl Lookahead {
                     encoder.pyramid,
                 ))
             } else {
-                next.analysis.offsets()
+                next.analysis.anchor_offsets()
             };
             let path = search
                 .temporal_seed
@@ -939,7 +939,7 @@ impl Lookahead {
                 temporal: if disposable {
                     None
                 } else {
-                    head.analysis.offsets()
+                    head.analysis.anchor_offsets()
                 },
                 // A still band can also occur inside a moving scene. Only
                 // loosen the skip budget for a quiet frame as a whole.

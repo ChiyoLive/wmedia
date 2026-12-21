@@ -575,8 +575,20 @@ proptest! {
             let sum=samples.clone().sum::<i64>();
             let centered=samples.map(|v|(v*n-sum).pow(2)).sum::<i64>();
             let expected=(centered/n.pow(3)) as u32;
+            let quadrants = std::array::from_fn(|i| {
+                let (x, y) = (i % 2 * 8, i / 2 * 8);
+                let samples = (y..h.min(y+8)).flat_map(|r| {
+                    (x..w.min(x+8)).map(move |c| i64::from(tail[r*STRIDE+c]))
+                });
+                let n = samples.clone().count() as i64;
+                if n == 0 { return 0 }
+                let sum = samples.clone().sum::<i64>();
+                let centered = samples.map(|v|(v*n-sum).pow(2)).sum::<i64>();
+                ((centered << 12) / n.pow(3)) as u32
+            });
             for dsp in [DspFns::scalar(),DspFns::detect()] {
                 prop_assert_eq!(dsp.variance_16x16(view(tail,STRIDE,w,h)),Some(expected));
+                prop_assert_eq!(dsp.quadrant_variance_q12(view(tail,STRIDE,w,h)),Some(quadrants));
             }
         }
     }
@@ -587,8 +599,13 @@ fn variance_handles_maximum_sum_and_rejects_an_oversized_side() {
     let data = [255u8; LEN];
     for dsp in [DspFns::scalar(), DspFns::detect()] {
         assert_eq!(dsp.variance_16x16(view(&data, 16, 16, 16)), Some(0));
+        assert_eq!(
+            dsp.quadrant_variance_q12(view(&data, 16, 16, 16)),
+            Some([0; 4])
+        );
         for (w, h) in [(17, 1), (1, 17)] {
             assert_eq!(dsp.variance_16x16(view(&data, STRIDE, w, h)), None);
+            assert_eq!(dsp.quadrant_variance_q12(view(&data, STRIDE, w, h)), None);
         }
     }
 }

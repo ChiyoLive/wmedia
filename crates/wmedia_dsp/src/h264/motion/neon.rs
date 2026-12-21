@@ -29,6 +29,7 @@ pub(super) static TABLE: DspFns = DspFns {
     integer16,
     fractional_sad: sad,
     variance: super::variance,
+    quadrant_variance: super::quadrant_variance,
     block_error: None,
     luma_cross: Some(luma_cross),
     diamond_costs: Some(diamond_costs),
@@ -38,10 +39,45 @@ pub(super) static TABLE: DspFns = DspFns {
 
 pub(super) static DOT: DspFns = DspFns {
     variance: dot_variance,
+    quadrant_variance: dot_quadrant_variance,
     block_error: Some(block_error),
     rms_mb: dot_rms,
     ..TABLE
 };
+
+fn dot_quadrant_variance(p: Plane8<'_>) -> [u32; 4] {
+    if p.width != 16 || p.height != 16 {
+        return super::quadrant_variance(p);
+    }
+    // SAFETY: DOT requires dot product support. Plane8 validates all
+    // 16 bytes of each row, including the final unpadded row.
+    unsafe { quadrant_variance_rows(p) }
+}
+
+#[target_feature(enable = "dotprod")]
+unsafe fn quadrant_variance_rows(p: Plane8<'_>) -> [u32; 4] {
+    let half = |start| {
+        let mut sums = vdupq_n_u16(0);
+        let mut squares = vdupq_n_u32(0);
+        for y in start..start + 8 {
+            // SAFETY: start is 0 or 8 and each row contains 16 bytes.
+            let row = unsafe { vld1q_u8(p.data.as_ptr().add(y * p.stride)) };
+            sums = vpadalq_u8(sums, row);
+            squares = vdotq_u32(squares, row, row);
+        }
+        (vpaddlq_u16(sums), squares)
+    };
+    let (top, a) = half(0);
+    let (bottom, b) = half(8);
+    let sums = vpaddq_u32(top, bottom);
+    let squares = vpaddq_u32(a, b);
+    // Each lane is a complete quadrant. Both products fit in 28 bits.
+    let result = vmlsq_u32(vshlq_n_u32::<6>(squares), sums, sums);
+    let mut out = [0; 4];
+    // SAFETY: a single vector exactly fills this array.
+    unsafe { vst1q_u32(out.as_mut_ptr(), result) };
+    out
+}
 
 fn dot_variance(p: Plane8<'_>) -> u32 {
     if p.width != 16 || p.height != 16 {
