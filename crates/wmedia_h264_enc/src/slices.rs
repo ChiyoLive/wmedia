@@ -350,7 +350,10 @@ impl Inputs<'_> {
             Some(self.reference.ok_or(Error::Range)?)
         };
         if job.prepare {
-            if !b {
+            // A reference B can reuse a buffer from a P with a different
+            // search radius. Its children must see the same margin no
+            // matter which worker released storage first.
+            if !b || job.branch == crate::Branch::Middle {
                 current.prepare_anchor(layout.neighbours, job.search);
             }
             current.inter8_rate = job.inter8_rate;

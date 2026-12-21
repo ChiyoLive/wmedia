@@ -1420,3 +1420,62 @@ fn quiet_search_requires_exact_matches_and_remains_local() {
         }
     }
 }
+
+#[test]
+fn reference_midpoint_sets_its_own_search_margins() {
+    use crate::{CodingTools, EncodingMode, Entropy, H264Encoder, RateControl};
+    use wmedia_core::{Encoder, FramePool, Output, Session, TimeBase, Timestamp, Video, Yuv420p};
+    let size = Video {
+        width: 64.try_into().unwrap(),
+        height: 256.try_into().unwrap(),
+    };
+    let tb = TimeBase::new(1, 30).unwrap();
+    let mut encoder = H264Encoder::high(
+        size,
+        tb,
+        tb,
+        60,
+        RateControl::Crf(28),
+        CodingTools {
+            entropy: Entropy::Cabac,
+            mode_decision: true,
+            subpixel: true,
+            variance_aq: true,
+        },
+        2.try_into().unwrap(),
+    )
+    .unwrap();
+    encoder.set_encoding_mode(EncodingMode::Recording).unwrap();
+    encoder.set_rdo(true).unwrap();
+    encoder.set_max_b_frames(3).unwrap();
+    encoder.set_b_pyramid(true).unwrap();
+    let mut policy = encoder.tuning();
+    policy.groups.full_span = true;
+    policy.groups.motion_floor = 0;
+    policy.motion.scroll = Some(Default::default());
+    encoder.set_tuning(policy).unwrap();
+    let mut input = FramePool::<Yuv420p>::new(size, 5).unwrap();
+    for i in 0..5 {
+        let mut frame = input.try_acquire().unwrap();
+        frame.plane_mut(0).unwrap().0.fill(80 + i * 4);
+        let mut frame = frame.freeze();
+        frame.pts = Some(Timestamp {
+            time_base: tb,
+            ticks: i64::from(i),
+        });
+        encoder.send(frame).unwrap();
+    }
+    encoder.finish().unwrap();
+    for pts in [0, 4, 2] {
+        let Output::Ready(packet) = encoder.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(packet.timing.pts, Some(pts));
+    }
+    // The recycling order cannot decide how far the two children
+    // can search across the midpoint's band boundary.
+    let lower = encoder.bands[1].displayed();
+    assert_eq!(lower.y.origin, 128);
+    assert_eq!(lower.uv[0].origin, 64);
+    assert_eq!(lower.uv[1].origin, 64);
+}
