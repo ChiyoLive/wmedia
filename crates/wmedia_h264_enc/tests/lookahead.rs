@@ -1222,6 +1222,8 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             policy.b_prediction.partition_cost = Some(8);
             policy.b_prediction.live_midpoint = true;
             policy.b_prediction.deblock = true;
+            policy.b_prediction.temporal_8x8 = true;
+            assert!(enc.set_tuning(policy).is_err());
             policy.b_prediction.temporal_direct_min_qp = Some(52);
             assert!(enc.set_tuning(policy).is_err());
             policy.b_prediction.temporal_direct_min_qp = Some(30);

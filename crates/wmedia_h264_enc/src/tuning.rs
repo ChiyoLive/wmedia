@@ -672,6 +672,9 @@ pub struct BPrediction {
     /// midpoints between consecutive P anchors with RDO enabled. At very
     /// coarse QPs, allow a higher cost for explicit motion signalling.
     pub temporal_direct_min_qp: Option<u8>,
+    /// Also test temporal direct on nonuniform 8×8 motion in the future
+    /// anchor. Requires temporal direct. Disabled by default.
+    pub temporal_8x8: bool,
     /// Minimum percentage of whole, non-skipped blocks in the future
     /// anchor band with a midpoint projection spanning at most 16 pixels
     /// of combined horizontal and vertical travel. Requires temporal direct.
@@ -706,6 +709,7 @@ impl Default for BPrediction {
         Self {
             live_midpoint: false,
             temporal_direct_min_qp: None,
+            temporal_8x8: false,
             temporal_min_coverage: None,
             spatial_probe_percent: None,
             intra8x8: false,
@@ -1124,6 +1128,8 @@ impl H264Encoder {
                 .b_prediction
                 .temporal_direct_min_qp
                 .is_some_and(|q| q > 51)
+            || (tuning.b_prediction.temporal_8x8
+                && tuning.b_prediction.temporal_direct_min_qp.is_none())
             || tuning.b_prediction.temporal_min_coverage.is_some_and(|p| {
                 !(1..=100).contains(&p) || tuning.b_prediction.temporal_direct_min_qp.is_none()
             })

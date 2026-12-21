@@ -134,6 +134,7 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_SATD_REFINEMENT` | Test axial quarter samples when whole-block SATD exceeds this multiple of the bit price. Zero tests every nonzero cost after early exits. Requires High profile, subpixel search and mode decision |
 | `WMEDIA_BENCH_B_DEBLOCK` | Set to `1` to filter disposable B pictures inside each slice. Requires B pictures |
 | `WMEDIA_BENCH_B_TEMPORAL` | Minimum slice QP for temporal direct prediction at a disposable midpoint, 0–51. Requires B pictures and RDO. Unset keeps spatial direct prediction |
+| `WMEDIA_BENCH_B_TEMPORAL_8X8` | Set to `1` to project separate vector pairs per 8×8 quadrant. Requires `WMEDIA_BENCH_B_TEMPORAL` |
 | `WMEDIA_BENCH_B_TEMPORAL_COVERAGE` | Minimum percentage of local non-skipped projections in the future band, 1–100. Requires `WMEDIA_BENCH_B_TEMPORAL`. |
 | `WMEDIA_BENCH_B_SPATIAL_PROBE` | Maximum spatial direct SAD as a percentage of selected motion cost, 1–100. Requires B pictures and RDO. |
 | `WMEDIA_BENCH_B_INTRA` | Set to `1` for an Intra8×8 comparison on disposable B pictures. Requires B pictures and RDO. |

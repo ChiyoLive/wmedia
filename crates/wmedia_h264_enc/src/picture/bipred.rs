@@ -236,6 +236,56 @@ struct Midpoint {
 }
 
 impl LumaTrial {
+    // With direct_8x8_inference_flag, each quadrant derives its own
+    // pair. Do not cache these as single-vector search candidates.
+    fn midpoint_quadrants(
+        &self,
+        refs: [&Picture; 2],
+        [x, y]: [usize; 2],
+        idx: usize,
+        metric: Metric,
+    ) -> Option<(Block, super::Luma16, u32)> {
+        let future = refs[1];
+        let field = future.motion[idx]?;
+        if field == [field[0]; 4] || future.meta[idx].older || future.meta[idx].fine != 0 {
+            return None;
+        }
+        let vectors = field.map(midpoint);
+        let mut pred = [[0; 16]; 16];
+        for (q, mv) in vectors.into_iter().enumerate() {
+            let (dx, dy) = (q % 2 * 8, q / 2 * 8);
+            for (l, r) in refs.into_iter().enumerate() {
+                let rx = ((x + dx) as i32) * 4 + mv[l].0;
+                let ry = ((y + dy + r.y.origin) as i32) * 4 + mv[l].1;
+                // The two extra luma taps on the left/top and three on
+                // the right/bottom must avoid internal band replication.
+                // The corresponding chroma position must also fit.
+                if !(0..=(r.y.stride as i32 - 8) * 4).contains(&rx)
+                    || !(0..=(r.y.rows as i32 - 8) * 4).contains(&ry)
+                    || !r.valid_phase_for(ry, 8)
+                {
+                    return None;
+                }
+                let pixels = r.y.dsp.luma_8x8(r.y.coded(), [rx as usize, ry as usize])?;
+                for (line, src) in pred[dy..dy + 8].iter_mut().zip(pixels) {
+                    let dst = &mut line[dx..dx + 8];
+                    if l == 0 {
+                        dst.copy_from_slice(&src);
+                    } else {
+                        for (v, w) in dst.iter_mut().zip(src) {
+                            *v = (u16::from(*v) + u16::from(w)).div_ceil(2) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        let block = Block {
+            mv: vectors.map(|pair| pair.map(Some)),
+            delta: [[Some(Mv::default()); 2]; 4],
+        };
+        Some((block, pred, metric.error(&self.src, &pred)))
+    }
+
     fn midpoint_prediction(
         &self,
         refs: [&Picture; 2],
@@ -521,10 +571,29 @@ impl Picture {
                 mv: [selected; 4],
                 delta: [delta; 4],
             };
+            let mut whole_direct = direct == Some(selected);
+            // A temporal slice can signal four distinct vector pairs with
+            // one Direct or Skip. A partition trial would reuse different
+            // single-vector pixels, so keep only the better whole candidate.
+            let mut projected = false;
+            if temporal
+                && rates.tuning.temporal_8x8
+                && !whole_direct
+                && let Some((tiles, pixels, score)) =
+                    trial.midpoint_quadrants([past, future], [x, y], idx, metric)
+                && score <= cost
+            {
+                trial.pred = pixels;
+                block = tiles;
+                cost = score;
+                whole_direct = true;
+                projected = true;
+            }
             let whole = block;
             let mut whole_pixels = None;
             let mut shape = Shape::Whole;
-            if let Some(extra) = rates.tuning.partition_cost
+            if !projected
+                && let Some(extra) = rates.tuning.partition_cost
                 && cost > rates.price * (u32::from(extra) + u32::from(rates.tuning.single))
             {
                 let search = SplitSearch {
@@ -572,10 +641,10 @@ impl Picture {
             let mut other_pixels = None;
             let measure = whole_pixels.is_some();
             let start = if measure { cabac.position(w) } else { 0 };
-            let saved = (measure || direct == Some(selected)).then(|| cabac.clone());
+            let saved = (measure || whole_direct).then(|| cabac.clone());
             loop {
                 let probing = whole_pixels.is_some();
-                let can_skip = !intra && shape == Shape::Whole && direct == Some(selected);
+                let can_skip = !intra && shape == Shape::Whole && whole_direct;
                 let inferred = can_skip && job.rdo.is_some();
                 self.meta[idx] = Meta {
                     b_intra: intra,
@@ -1099,6 +1168,52 @@ mod tests {
                 .midpoint_prediction([&past, &future], [0, 0], 0, Metric::Sad)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn mixed_midpoint_projects_each_quadrant_and_guards_reference_margins() {
+        let size = Video {
+            width: 48.try_into().unwrap(),
+            height: 48.try_into().unwrap(),
+        };
+        let mut past = Picture::new(size, DspFns::scalar());
+        let mut future = Picture::new(size, DspFns::scalar());
+        for (i, v) in past.y.pixels.iter_mut().enumerate() {
+            *v = (2 * (i % 48) + 2 * (i / 48)) as u8;
+        }
+        future.y.pixels.fill(1);
+        let trial = LumaTrial::default();
+        let field = [Mv(8, 0), Mv(0, -8), Mv(-16, 0), Mv(0, 16)];
+        future.motion[4] = Some(field);
+        let probe = |r: &Picture| trial.midpoint_quadrants([&past, r], [16, 16], 4, Metric::Sad);
+        let (block, pixels, cost) = probe(&future).unwrap();
+        assert_eq!(block.mv, field.map(|mv| midpoint(mv).map(Some)));
+        assert_eq!(block.delta, [[Some(Mv::default()); 2]; 4]);
+        let expected = std::array::from_fn(|y| {
+            std::array::from_fn(|x| {
+                let shift = [1, -1, -2, 2][y / 8 * 2 + x / 8];
+                (33 + (x + y) as i32 + shift) as u8
+            })
+        });
+        assert_eq!(pixels, expected);
+        assert_eq!(cost, Metric::Sad.error(&trial.src, &expected));
+        future.meta[4].older = true;
+        assert!(probe(&future).is_none());
+        future.meta[4].older = false;
+        future.meta[4].fine = 1;
+        assert!(probe(&future).is_none());
+        future.meta[4].fine = 0;
+        future.motion[4] = Some([Mv::default(); 4]);
+        assert!(probe(&future).is_none());
+        future.motion[0] = Some([Mv(1, 0), Mv::default(), Mv::default(), Mv::default()]);
+        let corner = |r: &Picture| trial.midpoint_quadrants([&past, r], [0, 0], 0, Metric::Sad);
+        assert!(corner(&future).is_some());
+        future.motion[0].as_mut().unwrap()[0] = Mv(2, 0);
+        assert!(corner(&future).is_none());
+        future.motion[0].as_mut().unwrap()[0] = Mv(0, -1);
+        assert!(corner(&future).is_some());
+        future.independent = true;
+        assert!(corner(&future).is_none());
     }
 
     #[test]

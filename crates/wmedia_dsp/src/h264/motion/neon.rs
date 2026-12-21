@@ -5,6 +5,7 @@ use std::arch::aarch64::*;
 
 pub(super) static TABLE: DspFns = DspFns {
     luma: predict,
+    luma8: Some(predict8),
     chroma,
     chroma_mb: Some(chroma_mb),
     chroma_levels,
@@ -704,6 +705,19 @@ fn mixed_rows(
         left.copy_within(1.., 0);
         right.copy_within(1.., 0);
     }
+}
+
+fn predict8(r: Window<'_>) -> super::Pixels8 {
+    // SAFETY: the table is selected after feature detection. The caller
+    // has checked the 13×13 footprint, including the last filter tap.
+    unsafe { rows8(r) }
+}
+
+#[target_feature(enable = "neon")]
+fn rows8(r: Window<'_>) -> super::Pixels8 {
+    std::array::from_fn(|y| {
+        vget_lane_u64::<0>(vreinterpret_u64_u8(row::<8>(r, 0, y))).to_le_bytes()
+    })
 }
 
 fn predict_mb(r: Window<'_>, dst: &mut super::Luma16) {

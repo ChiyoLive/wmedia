@@ -457,7 +457,11 @@ impl Picture {
     // The decoder samples a full reference picture. An independent band
     // cannot replicate an internal boundary for a vertical six-tap filter.
     pub(super) fn valid_phase(&self, ry: i32) -> bool {
-        !self.independent || ry & 3 == 0 || (ry >= 8 && ry as usize / 4 + 19 <= self.y.rows)
+        self.valid_phase_for(ry, 16)
+    }
+
+    pub(super) fn valid_phase_for(&self, ry: i32, height: usize) -> bool {
+        !self.independent || ry & 3 == 0 || (ry >= 8 && ry as usize / 4 + height + 3 <= self.y.rows)
     }
 
     // P_Skip is always list 0 index zero, even if another reference

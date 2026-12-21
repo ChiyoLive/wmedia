@@ -844,6 +844,14 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         tuning.b_prediction.temporal_direct_min_qp =
             Some(v.to_str().ok_or("invalid temporal direct QP")?.parse()?);
     }
+    if let Some(v) = options.remove("WMEDIA_BENCH_B_TEMPORAL_8X8") {
+        if v != "1" || tuning.b_prediction.temporal_direct_min_qp.is_none() {
+            return Err(
+                "expected WMEDIA_BENCH_B_TEMPORAL_8X8=1 with WMEDIA_BENCH_B_TEMPORAL".into(),
+            );
+        }
+        tuning.b_prediction.temporal_8x8 = true;
+    }
     if let Some(v) = options.remove("WMEDIA_BENCH_B_TEMPORAL_COVERAGE") {
         if tuning.b_prediction.temporal_direct_min_qp.is_none() {
             return Err("temporal coverage requires WMEDIA_BENCH_B_TEMPORAL".into());

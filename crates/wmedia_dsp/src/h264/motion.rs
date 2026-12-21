@@ -87,6 +87,7 @@ pub struct DspFns {
     diamond_costs: Option<DiamondCosts>,
     sparse_search: Option<SparseSearch>,
     axial_costs: Option<AxialCosts>,
+    luma8: Option<fn(Window<'_>) -> Pixels8>,
     luma: fn(Window<'_>) -> Block,
     chroma: fn(Window<'_>) -> Block,
     chroma_mb: Option<fn(Window<'_>) -> Chroma8>,
@@ -120,6 +121,7 @@ static SCALAR: DspFns = DspFns {
     sparse_search: None,
     axial_costs: None,
     luma: luma_block,
+    luma8: None,
     chroma: chroma_block,
     chroma_mb: None,
     chroma_levels,
@@ -385,6 +387,22 @@ impl DspFns {
         })
     }
 
+    /// Predict one 8×8 luma region as raster-order bytes. The position
+    /// uses quarter samples and the same border rules as `luma_4x4`.
+    #[inline]
+    pub fn luma_8x8(&self, reference: Plane8<'_>, position: [usize; 2]) -> Option<Pixels8> {
+        let r = reference.window(position, 2, 8, 8)?;
+        if r.integer() {
+            return Some(r.integer8());
+        }
+        if r.interior(8, 8)
+            && let Some(predict) = self.luma8
+        {
+            return Some(predict(r));
+        }
+        Some(r.tiled8(self.luma))
+    }
+
     /// Predict a 4×4 chroma block. Coordinates are absolute eighth samples.
     /// Returns None when the integer footprint extends beyond the reference.
     #[inline]
@@ -415,9 +433,7 @@ impl DspFns {
     pub fn chroma_pixels(&self, reference: Plane8<'_>, position: [usize; 2]) -> Option<Chroma8> {
         let r = reference.window(position, 3, 8, 8)?;
         if r.integer() {
-            return Some(std::array::from_fn(|j| {
-                *reference.data[r.offset(0, j)..].first_chunk().unwrap()
-            }));
+            return Some(r.integer8());
         }
         if r.col + 8 < reference.width
             && r.row + 8 < reference.height
@@ -425,20 +441,7 @@ impl DspFns {
         {
             return Some(predict(r));
         }
-        let mut rows = [[0; 8]; 8];
-        for i in 0..4 {
-            let (x, y) = (i % 2 * 4, i / 2 * 4);
-            let tile = Window {
-                col: r.col + x,
-                row: r.row + y,
-                ..r
-            };
-            let block = (self.chroma)(tile);
-            for (j, row) in block.as_chunks::<4>().0.iter().enumerate() {
-                rows[y + j][x..x + 4].copy_from_slice(&row.map(|v| v as u8));
-            }
-        }
-        Some(rows)
+        Some(r.tiled8(self.chroma))
     }
 
     /// Absolute difference against a quarter-sample luma candidate, capped
@@ -492,6 +495,29 @@ impl Window<'_> {
     #[inline]
     fn integer_block(&self) -> Block {
         std::array::from_fn(|i| i32::from(self.plane.data[self.offset(i % 4, i / 4)]))
+    }
+
+    #[inline]
+    fn integer8(&self) -> Pixels8 {
+        std::array::from_fn(|j| *self.plane.data[self.offset(0, j)..].first_chunk().unwrap())
+    }
+
+    #[inline]
+    fn tiled8(self, predict: fn(Window<'_>) -> Block) -> Pixels8 {
+        let mut rows = [[0; 8]; 8];
+        for i in 0..4 {
+            let (x, y) = (i % 2 * 4, i / 2 * 4);
+            let tile = Window {
+                col: self.col + x,
+                row: self.row + y,
+                ..self
+            };
+            let block = predict(tile);
+            for (j, row) in block.as_chunks::<4>().0.iter().enumerate() {
+                rows[y + j][x..x + 4].copy_from_slice(&row.map(|v| v as u8));
+            }
+        }
+        rows
     }
 
     // Select the edge path once for the entire candidate, never per tap.
@@ -871,12 +897,21 @@ fn macroblocks_match_individual_predictions_and_costs() {
     let src = std::array::from_fn(|y| std::array::from_fn(|x| bytes[16 * y + x]));
     for dsp in [DspFns::scalar(), DspFns::detect()] {
         let mut dst = [[77; 16]; 16];
+        assert_eq!(dsp.luma_8x8(view, [100, 0]), None);
+        assert_eq!(dsp.luma_8x8(view, [0, 100]), None);
         assert_eq!(dsp.luma_16x16(view, [68, 0], &mut dst), None);
         assert_eq!(dst, [[77; 16]; 16]);
         for (x, y) in [(0, 0), (1, 8), (2, 2), (13, 13), (14, 2), (16, 16), (7, 9)] {
             for phase in 0..16 {
                 let (a, b) = (4 * x + phase % 4, 4 * y + phase / 4);
                 dsp.luma_16x16(view, [a, b], &mut dst).unwrap();
+                for q in 0..4 {
+                    let (col, row) = (q % 2 * 8, q / 2 * 8);
+                    let pixels = dsp.luma_8x8(view, [a + 4 * col, b + 4 * row]).unwrap();
+                    for (j, line) in pixels.iter().enumerate() {
+                        assert_eq!(*line, dst[row + j][col..col + 8]);
+                    }
+                }
                 for i in 0..16 {
                     let (col, row) = (i % 4 * 4, i / 4 * 4);
                     let block = DspFns::scalar()
