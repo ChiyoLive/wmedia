@@ -401,6 +401,19 @@ impl Picture {
             }
         }
         let mut pending = [Default::default(); 4];
+        let translation = if job.search.strategy == MotionSearch::Coupled && job.qp < 51 {
+            future.translation().map(|v| {
+                // The right child starts at the midpoint, but the future
+                // P picture describes the full anchor interval.
+                if job.branch == crate::Branch::Right {
+                    midpoint(v)[0]
+                } else {
+                    v
+                }
+            })
+        } else {
+            None
+        };
         let mut corner = [None; 2];
         if job.prepare {
             self.local_hints.fill(None);
@@ -421,10 +434,9 @@ impl Picture {
                 if !ready {
                     pair[0] = shift(past);
                 }
-                // Coupled leaves infer the second list's search seed
-                // from the first. Reference B pictures search both lists.
+                // A coupled search derives its backward seed from list 0.
                 pair[1] = if job.search.strategy == MotionSearch::Coupled
-                    && job.branch != crate::Branch::Middle
+                    && (job.branch != crate::Branch::Middle || translation.is_some())
                 {
                     Mv::default()
                 } else {
@@ -438,7 +450,11 @@ impl Picture {
         let independent = job.search.strategy != MotionSearch::Local;
         let fast = job.search.strategy.projected();
         let strategy = match job.search.strategy {
-            MotionSearch::Coupled if job.branch == crate::Branch::Middle => MotionSearch::Projected,
+            MotionSearch::Coupled
+                if job.branch == crate::Branch::Middle && translation.is_none() =>
+            {
+                MotionSearch::Projected
+            }
             other => other,
         };
         let coupled = strategy == MotionSearch::Coupled;
@@ -569,6 +585,20 @@ impl Picture {
                     // Round the capped allowance down to whole bits.
                     price * (44 * rates.price / price)
                 };
+                // Cap the extra Direct allowance at the motion bit price.
+                // Using the full quantizer here can wipe out weak motion
+                // at low rates. Reference B has a tighter residual bound.
+                let limit = if translation.is_some() {
+                    let allowance = match (job.branch == crate::Branch::Middle, reversible) {
+                        (true, true) => 120,
+                        (true, false) => 67,
+                        (false, true) => 160,
+                        (false, false) => 90,
+                    };
+                    limit.max(price.min(12) * allowance)
+                } else {
+                    limit
+                };
                 if let Some(p) = &inferred {
                     (p.cost <= limit).then_some((p.pair.mv.map(Some), p.cost, p.pair.pixels[2]))
                 } else {
@@ -602,6 +632,7 @@ impl Picture {
                         search::BlockSearch {
                             refs: [past, future],
                             xy: [x, y],
+                            translation,
                             seed: seed.unwrap_or_default(),
                             strategy,
                             rates,

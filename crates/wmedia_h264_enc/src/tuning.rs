@@ -429,8 +429,8 @@ pub enum MotionSearch {
     /// Use 32×32 guides, project fractional P candidates directly into
     /// partition search and reserve full RDO for close decisions.
     Projected,
-    /// Use Projected for anchors and reference B pictures. On disposable B
-    /// pictures, share motion between lists when the trajectories agree.
+    /// Use Projected for anchors. Share motion between lists for disposable
+    /// B pictures and during coherent pans when the trajectories agree.
     /// With RDO, price whole B directions using current CABAC contexts
     /// and recheck close P splits against the whole-block prediction.
     /// Use gradient refinement unless axial probes are requested.

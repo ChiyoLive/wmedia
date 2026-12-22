@@ -51,6 +51,48 @@ fn opposite(mv: Mv, [left, right]: [i32; 2]) -> Mv {
     Mv(mirror(mv.0), mirror(mv.1))
 }
 
+impl Picture {
+    // One stratified sample per interval, rotating the quadrant to
+    // avoid favouring one side of partitioned macroblocks. Only the
+    // most recent reference spans the intended display interval.
+    pub(super) fn translation(&self) -> Option<Mv> {
+        const MAX: usize = 63;
+        let mut motion = [Mv::default(); MAX];
+        let mut horizontal = [0; MAX];
+        let mut vertical = [0; MAX];
+        let count = self.motion.len().min(MAX);
+        let mut n = 0;
+        for j in 0..count {
+            let i = (2 * j + 1) * self.motion.len() / (2 * count);
+            if let Some(field) = self.motion[i]
+                && !self.meta[i].older
+            {
+                let mv = field[j % 4];
+                motion[n] = mv;
+                horizontal[n] = mv.0;
+                vertical[n] = mv.1;
+                n += 1;
+            }
+        }
+        if n < 8 || n * 3 < count * 2 {
+            return None;
+        }
+        let x = *horizontal[..n].select_nth_unstable(n / 2).1;
+        let y = *vertical[..n].select_nth_unstable(n / 2).1;
+        // Reserve the shortcut for travel of at least four luma samples.
+        // Two thirds of all sampled locations must support the same
+        // translation to within one sample on both axes.
+        if x.abs() + y.abs() < 16 {
+            return None;
+        }
+        let matches = motion[..n]
+            .iter()
+            .filter(|v| (v.0 - x).abs().max((v.1 - y).abs()) <= 4)
+            .count();
+        (matches * 3 >= count * 2).then_some(Mv(x, y))
+    }
+}
+
 impl Search {
     pub(super) fn prepare(
         &mut self,
@@ -129,6 +171,7 @@ impl Search {
             refs,
             xy: [x, y],
             seed,
+            translation,
             strategy,
             rates,
             hints,
@@ -181,7 +224,16 @@ impl Search {
             // A cheap forward prediction and an independently projected
             // path must agree to within three quarter samples. Otherwise
             // the mirrored vector is only a seed for the second search.
-            let v = if guided
+            // A coherent pan can still have independently moving objects.
+            // Require the projected trajectory to agree with both the
+            // spatial predictor and the time-scaled band motion.
+            let tracks = translation.is_some_and(|mv| {
+                let close = |v: Mv| (v.0 - moved.0).abs() + (v.1 - moved.1).abs() <= 3;
+                close(list.predictor) && close(Mv(scale(mv.0), scale(mv.1)))
+            });
+            let v = if tracks && list.position(moved).is_some() {
+                moved
+            } else if guided
                 && costs[0] <= 220 * rates.price
                 && (guide.0 - moved.0).abs() + (guide.1 - moved.1).abs() <= 3
                 && list.position(guide).is_some()
@@ -227,6 +279,7 @@ impl Search {
 pub(super) struct BlockSearch<'a> {
     pub(super) refs: [&'a Picture; 2],
     pub(super) xy: [usize; 2],
+    pub(super) translation: Option<Mv>,
     pub(super) seed: Mv,
     pub(super) strategy: MotionSearch,
     pub(super) rates: MotionCost<'a>,
@@ -250,6 +303,29 @@ mod tests {
         }
         p.independent = true;
         p
+    }
+
+    #[test]
+    fn pan_needs_joint_support_across_the_entire_band() {
+        let mut p = picture(DspFns::scalar());
+        assert_eq!(p.motion.len(), 12);
+        let v = Mv(-16, 0);
+        p.motion[..8].fill(Some([v; 4]));
+        assert_eq!(p.translation(), Some(v));
+        p.meta[3].older = true;
+        assert_eq!(p.translation(), None);
+        p.meta[3].older = false;
+        p.motion[7] = Some([Mv(-20, 4); 4]);
+        assert_eq!(p.translation(), Some(v));
+        p.motion[7] = Some([Mv(-20, 5); 4]);
+        assert_eq!(p.translation(), None);
+        // Each marginal has a majority, but the outliers differ on
+        // the two axes. Only six samples agree with the vector.
+        p.motion[6..9].fill(Some([Mv(-28, 0); 4]));
+        p.motion[9..].fill(Some([Mv(-16, 8); 4]));
+        assert_eq!(p.translation(), None);
+        p.motion.fill(Some([Mv(8, 7); 4]));
+        assert_eq!(p.translation(), None);
     }
 
     #[test]
