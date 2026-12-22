@@ -18,6 +18,37 @@ pub(super) fn lambda(qp: u8) -> u32 {
     (([16, 18, 20, 23, 25, 29][usize::from(qp % 6)] << (qp / 6)) + 32) >> 6
 }
 
+// The best 16×16 prediction may lose the motion search to a split
+// whose extra syntax or residual costs more after quantization.
+#[derive(Clone, Copy)]
+pub(super) struct Unsplit {
+    pub slot: usize,
+    pub mv: Mv,
+    delta: Mv,
+    cost: u32,
+}
+
+impl Unsplit {
+    pub(super) fn challenger(
+        self,
+        mut prediction: Prediction<'_>,
+        cost: u32,
+    ) -> Option<Prediction<'_>> {
+        // A wide gap in prediction error rarely reverses in the
+        // transform. Identical motion already has a whole-block price.
+        if prediction.shape == Shape::Whole
+            || prediction.mv == [self.mv; 4]
+            || self.cost * 4 > cost * 5
+        {
+            return None;
+        }
+        prediction.shape = Shape::Whole;
+        prediction.mv = [self.mv; 4];
+        prediction.mvd = [self.delta; 4];
+        Some(prediction)
+    }
+}
+
 pub(super) struct Decision<'a> {
     pub fast_intra: Option<super::Basis>,
     pub detailed: bool,
@@ -365,6 +396,16 @@ impl Picture {
             }
             if cost < best {
                 best = cost;
+                if shape == Shape::Whole
+                    && self.search_policy.strategy == crate::tuning::MotionSearch::Thorough
+                {
+                    trial.unsplit = Some(Unsplit {
+                        slot: selected[0],
+                        mv: motion[0],
+                        delta: delta[0],
+                        cost,
+                    });
+                }
                 trial.selected = Some(selected);
                 p.shape = shape;
                 p.mv = motion;
@@ -660,7 +701,7 @@ impl Picture {
         // different positions. The first step lands in the recent
         // reference. Only its motion to our older anchor is useful.
         if self.search_policy.strategy == crate::tuning::MotionSearch::Thorough
-            && bound > price * 80
+            && bound > price * 150
         {
             let previous = recent.reference;
             let col = (x as i32 * 4 + a.0 + 32).div_euclid(64);
@@ -1192,7 +1233,8 @@ mod tests {
             height: 48.try_into().unwrap(),
         };
         let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
-        let current = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        let mut current = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        current.search_policy.strategy = crate::tuning::MotionSearch::Thorough;
         let mut noise = 7u32;
         for v in reference.y.pixels.iter_mut() {
             noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1239,6 +1281,24 @@ mod tests {
             trial.pred.fill([255; 16]);
             trial.complete(&current.y, plane, 16, 16, result);
             assert_eq!(trial.pred, trial.src);
+            if shape != Shape::Whole {
+                let whole = trial.unsplit.expect("saved whole motion");
+                let bound = (whole.cost * 4).div_ceil(5);
+                assert!(whole.challenger(result, bound - 1).is_none());
+                let unsplit = whole.challenger(result, bound).unwrap();
+                assert_eq!(unsplit.shape, Shape::Whole);
+                assert_eq!(unsplit.mv, [whole.mv; 4]);
+                // Previously coded neighbours in this fixture have zero motion.
+                assert_eq!(unsplit.mvd, unsplit.mv);
+                assert!(whole.challenger(unsplit, bound).is_none());
+                let mut fresh = super::super::LumaTrial::default();
+                fresh.complete(&current.y, plane, 16, 16, unsplit);
+                trial.pred.fill([77; 16]);
+                trial.complete(&current.y, plane, 16, 16, unsplit);
+                assert_eq!(fresh.pred, trial.pred);
+                trial.complete(&current.y, plane, 16, 16, result);
+                assert_eq!(trial.pred, trial.src);
+            }
             // Trying the older anchor must bypass cached recent pixels.
             let mut old = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
             old.y.pixels.fill(31);

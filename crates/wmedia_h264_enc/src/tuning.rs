@@ -424,6 +424,8 @@ pub enum MotionSearch {
     /// Track the same regions as Hierarchical and also refine an older
     /// P reference. With RDO, include Intra16×16 on contested blocks
     /// and price whole B directions using current CABAC contexts.
+    /// Recheck close P splits against the whole prediction and try
+    /// both transform sizes on expensive split motion.
     Thorough,
 }
 

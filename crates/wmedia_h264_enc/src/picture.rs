@@ -84,6 +84,7 @@ struct LumaTrial {
     // pixels separate from pred, which the 8x8 inverse transform mutates.
     candidates: [Luma16; decision::MAX_CANDIDATES],
     selected: Option<[usize; 4]>,
+    unsplit: Option<decision::Unsplit>,
 }
 
 impl LumaTrial {
@@ -114,6 +115,13 @@ impl LumaTrial {
     ) {
         if let Some(selected) = self.selected {
             if p.index != motion::Reference::Older {
+                if p.shape == Shape::Whole
+                    && let Some(whole) = self.unsplit
+                {
+                    debug_assert_eq!(p.mv, [whole.mv; 4]);
+                    self.pred = self.candidates[whole.slot];
+                    return;
+                }
                 if selected == [selected[0]; 4] {
                     self.pred = self.candidates[selected[0]];
                 } else {
@@ -912,6 +920,7 @@ impl Picture {
                 p
             });
             trial.selected = None;
+            trial.unsplit = None;
             let decision = match pred {
                 Some(p) if tools.mode_decision => self.decide(y, idx, p, qp, &mut trial),
                 _ => decision::Decision {
@@ -934,6 +943,21 @@ impl Picture {
                 self.older_candidate(old, idx, recent, &trial.src, qp, decision.inter_cost)
             });
             let inter_cost = decision.inter_cost;
+            let thorough = self.search_policy.strategy == crate::tuning::MotionSearch::Thorough
+                && rdo.is_some();
+            let compare_split = thorough && inter_cost > decision::lambda(qp) * 80;
+            let mut unsplit = if compare_split {
+                trial
+                    .unsplit
+                    .zip(decision.primary.or(decision.contested))
+                    .and_then(|(w, p)| w.challenger(p, inter_cost))
+                    .map(|p| rdo::Candidate {
+                        inter: Some(p),
+                        basis: Basis::Auto,
+                    })
+            } else {
+                None
+            };
             let (mut candidate, mut challenger) = decision.shortlist(rdo, edge, qp);
             if self.independent
                 && state.is_none()
@@ -1024,20 +1048,32 @@ impl Picture {
             // The shortlist can contain inter, angular intra, and an
             // older reference. Price Intra16 as a separate candidate,
             // retaining every candidate selected by the earlier probes.
-            let mut whole_intra = if self.search_policy.strategy
-                == crate::tuning::MotionSearch::Thorough
-                && rdo.is_some()
-                && qp >= 12
-            {
+            let mut whole_intra = if thorough && qp >= 12 {
                 let mut trials = [Some(candidate), challenger, spatial].into_iter().flatten();
                 let intra = trials.clone().any(|c| c.inter.is_none());
                 let present = trials.any(|c| c.inter.is_none() && c.basis == Basis::Intra16);
-                (!present && (intra || inter_cost > decision::lambda(qp) * 48)).then_some(
-                    rdo::Candidate {
+                (!present
+                    && (intra
+                        || (compare_split
+                            && self.y.dsp.spatial_satd_16x16(&trial.src) * 4 < inter_cost * 7)))
+                    .then_some(rdo::Candidate {
                         inter: None,
                         basis: Basis::Intra16,
-                    },
-                )
+                    })
+            } else {
+                None
+            };
+            // Give either transform the same reconstructed, partitioned
+            // prediction. Preserve the older-reference and intra trials.
+            let mut large_split = if compare_split
+                && candidate.basis == Basis::Auto
+                && candidate.inter.is_some_and(|p| p.shape != Shape::Whole)
+            {
+                candidate.basis = Basis::Small;
+                Some(rdo::Candidate {
+                    basis: Basis::Large,
+                    ..candidate
+                })
             } else {
                 None
             };
@@ -1056,8 +1092,10 @@ impl Picture {
             let keep_last = |last: u64, first: u64| last < first || (!inter_first && last == first);
             let mut best = None;
             let (coded, skip) = loop {
-                let probe = whole_intra
+                let probe = unsplit
                     .take()
+                    .or_else(|| large_split.take())
+                    .or_else(|| whole_intra.take())
                     .or_else(|| challenger.take())
                     .or_else(|| spatial.take());
                 let probing = probe.is_some();
