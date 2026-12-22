@@ -283,6 +283,45 @@ impl<'a> MotionPath<'a> {
             .is_some()
     }
 
+    // A long step with a well-supported path can be a cheap pan. A fast
+    // object that disappears or changes direction can instead strand a P
+    // anchor four frames from its last useful reference. Sample a bounded
+    // number of tracks before committing to the longest interval.
+    pub(super) fn loses_motion(&self, cols: usize) -> bool {
+        let n = self.fields[0].len();
+        let samples = n.min(512);
+        let (mut moving, mut lost) = (0, 0);
+        for i in 0..samples {
+            let index = (i * n + n / 2) / samples;
+            let (mut dx, mut dy) = (0i32, 0i32);
+            let (mut peak, mut complete) = (0, true);
+            for field in &self.fields[..self.len] {
+                let x = (index % cols).wrapping_add_signed(((dx + 2) >> 2) as isize);
+                let y = (index / cols).wrapping_add_signed(((dy + 2) >> 2) as isize);
+                if x >= cols || y >= field.len() / cols {
+                    complete = false;
+                    break;
+                }
+                let link = field[y * cols + x];
+                // Displacements span four luma pixels. At most one eighth
+                // confidence means we hold position and inspect the
+                // remaining links for evidence of fast motion.
+                if link.weight <= 32 {
+                    complete = false;
+                    continue;
+                }
+                peak = peak.max(link.dx.unsigned_abs()).max(link.dy.unsigned_abs());
+                dx += i32::from(link.dx);
+                dy += i32::from(link.dy);
+            }
+            moving += usize::from(peak != 0);
+            lost += usize::from(peak >= 3 && !complete);
+        }
+        // At least a fifth of moving tracks, and 5% of the picture.
+        // A small cursor alone must not shorten the interval.
+        lost != 0 && 5 * lost >= moving.max(samples.div_ceil(4))
+    }
+
     // Work in picture coordinates, including at a slice boundary. An
     // unavailable lower row fails the first field lookup. The right edge
     // needs an explicit check so it does not wrap to the next row.
@@ -689,9 +728,9 @@ impl Scheduled {
         let n = self.future.data.len() / 16;
         self.benefit.resize(n, 0);
         self.benefit.fill(0);
-        if pyramid && group.count == 3 {
-            // Evaluate the two leaves first. Their contributions flow to
-            // B2, then through its own match to P4. Past pixels are fixed.
+        if pyramid && group.count >= 2 {
+            // Evaluate the leaves first. Their contributions flow to
+            // B2, then through its match to P3 or P4. Past pixels are fixed.
             self.middle.load(&queue[1].frame);
             self.middle_benefit.resize(n, 0);
             self.middle_benefit.fill(0);
@@ -705,16 +744,18 @@ impl Scheduled {
                 None,
                 &mut self.middle_benefit,
             );
-            self.source.load(&queue[2].frame);
-            credit(
-                &self.source,
-                &self.middle,
-                &self.future,
-                [1, 1],
-                None,
-                Some(&mut self.middle_benefit),
-                &mut self.benefit,
-            );
+            if group.count == 3 {
+                self.source.load(&queue[2].frame);
+                credit(
+                    &self.source,
+                    &self.middle,
+                    &self.future,
+                    [1, 1],
+                    None,
+                    Some(&mut self.middle_benefit),
+                    &mut self.benefit,
+                );
+            }
             credit(
                 &self.middle,
                 &self.past,
@@ -973,6 +1014,47 @@ mod tests {
         assert!(field.pan_exceeds(24, 19));
         assert!(!field.pan_exceeds(0, 20));
         assert!(!Field::default().pan_exceeds(0, 8));
+    }
+
+    #[test]
+    fn only_unreliable_fast_motion_shortens_a_pyramid() {
+        let quiet = Link {
+            weight: 200,
+            ..Default::default()
+        };
+        let test = |step: i8, weak: u8, affected: usize, active: usize| {
+            let mut next = [quiet; 100];
+            let mut old = [quiet; 100];
+            // All sample positions are real cells. Starting at 0 here
+            // lets the displaced link land one cell to the right.
+            for link in &mut next[..active] {
+                link.dx = 1;
+            }
+            for link in &mut next[..affected] {
+                link.dx = step;
+            }
+            for link in &mut old[1..=affected] {
+                link.weight = weak;
+            }
+            MotionPath {
+                fields: [&next, &old, &[quiet; 100], &[quiet; 100]],
+                len: 4,
+            }
+            .loses_motion(100)
+        };
+        assert!(!test(3, 33, 20, 100));
+        assert!(!test(3, 32, 19, 100));
+        assert!(test(3, 32, 20, 100));
+        assert!(!test(2, 0, 20, 100));
+        assert!(!test(3, 0, 4, 4));
+        assert!(test(3, 0, 5, 5));
+        assert!(
+            !MotionPath {
+                fields: [&[]; 4],
+                len: 4
+            }
+            .loses_motion(1)
+        );
     }
 
     #[test]

@@ -1220,6 +1220,68 @@ fn reference_midpoint_retains_irregular_decode_slots_and_reset_policy() {
     assert_eq!(e.stream().codec.init_data, flat.codec.init_data);
 }
 
+#[test]
+fn adaptive_pairs_keep_both_decode_slots_at_idr_and_drain() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    for (adaptive, tree, strength) in [
+        (false, true, 0),
+        (true, false, 0),
+        (true, true, 0),
+        (true, true, 16),
+    ] {
+        let mut e = H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            30,
+            RateControl::Crf(25),
+            CodingTools {
+                entropy: Entropy::Cabac,
+                variance_aq: true,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        e.set_encoding_mode(EncodingMode::Recording).unwrap();
+        e.set_max_b_frames(3).unwrap();
+        e.set_b_pyramid(true).unwrap();
+        e.set_mb_tree(tree).unwrap();
+        let mut tuning = e.tuning();
+        tuning.groups.full_span = true;
+        tuning.groups.adaptive_pyramid = adaptive;
+        tuning.b_dependency_strength = strength;
+        e.set_tuning(tuning).unwrap();
+        let mut pool = FramePool::new(size(), 8).unwrap();
+        for i in 0..8 {
+            if i == 4 {
+                e.request_idr();
+            }
+            e.send(input(&mut pool, i, 20 + 10 * (i % 4) as u8))
+                .unwrap();
+        }
+        e.finish().unwrap();
+        let reference = adaptive && tree;
+        let order = if reference {
+            [0, 3, 2, 1]
+        } else {
+            [0, 3, 1, 2]
+        };
+        for slot in 0..8 {
+            let Output::Ready(p) = e.receive().unwrap() else {
+                panic!()
+            };
+            let k = order[slot % 4];
+            assert_eq!(p.timing.pts, Some(k + (slot / 4 * 4) as i64));
+            assert_eq!(p.timing.dts, Some(slot as i64 - 2));
+            if matches!(k, 1 | 2) {
+                assert_eq!(p.data[4] >> 5, 2 * u8::from(reference && k == 2));
+            }
+        }
+        assert!(matches!(e.receive(), Ok(Output::End)));
+    }
+}
+
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
 #[test]
 fn overlapped_temporal_analysis_preserves_order_and_bytes() {

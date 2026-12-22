@@ -39,6 +39,16 @@ impl Default for TemporalQp {
 }
 
 impl TemporalQp {
+    // A two-B group gives its reference one child instead of two.
+    // Share the existing QP scale regardless of the sign of the offsets.
+    pub(crate) fn reference_offset(self, count: usize) -> i8 {
+        if count == 2 {
+            self.reference_b.midpoint(self.disposable_b)
+        } else {
+            self.reference_b
+        }
+    }
+
     pub(crate) fn disposable_offset(self, count: usize, distance: usize) -> i8 {
         if count == 3 && distance != 2 {
             self.disposable_b + self.outer_b_delta
@@ -114,6 +124,10 @@ pub struct GroupTuning {
     /// detects small local changes. In Recording CRF, spend less on
     /// predictable pictures in these intervals.
     pub sparse_groups: bool,
+    /// With a B pyramid and temporal AQ, shorten three-B groups when
+    /// quick motion loses support. In two-B groups use the second B as
+    /// a reference for the first. This also covers short GOP tails.
+    pub adaptive_pyramid: bool,
     /// P costs in tenths for intervals of one through four, each 1..=255.
     pub anchor_tenths: [u8; 4],
     /// Divide the cheaper one-sided estimate by this nonzero value.
@@ -131,6 +145,7 @@ impl Default for GroupTuning {
             pair_qp: [32, 40],
             full_span: false,
             sparse_groups: false,
+            adaptive_pyramid: false,
             anchor_tenths: [10, 11, 16, 23],
             b_cost_divisor: 3,
         }

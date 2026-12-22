@@ -1321,7 +1321,17 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         if b_frames != 3 {
             return Err("reference B requires -b3".into());
         }
-        tuning.qp.reference_b = v.to_str().ok_or("invalid reference B QP")?.parse()?;
+        let value = v.to_str().ok_or("invalid reference B QP")?;
+        let qp = if let Some(qp) = value.strip_suffix(",adaptive") {
+            if !mb_tree {
+                return Err("adaptive B pyramid requires temporal AQ".into());
+            }
+            tuning.groups.adaptive_pyramid = true;
+            qp
+        } else {
+            value
+        };
+        tuning.qp.reference_b = qp.parse()?;
         true
     } else {
         false

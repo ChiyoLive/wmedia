@@ -234,6 +234,34 @@ fn depth_one_matches_serial_and_deeper_queues_are_schedule_independent() {
 }
 
 #[test]
+fn two_b_references_match_serial_and_parallel_submission() {
+    let rate = RateControl::Crf(30);
+    let create = || {
+        let mut e = open(rate, 2);
+        let mut tuning = e.tuning();
+        tuning.groups.adaptive_pyramid = true;
+        e.set_tuning(tuning).unwrap();
+        e
+    };
+    let mut serial = create();
+    let expected = run(&mut serial, rate);
+    let mut paired = create();
+    paired.set_slice_pool(Some(threads(3)));
+    paired.set_parallel_b_frames(true).unwrap();
+    assert!(run(&mut paired, rate) == expected);
+    let mut scheduled = create();
+    scheduled.set_slice_pool(Some(threads(4)));
+    scheduled.set_frame_pipeline(1).unwrap();
+    assert!(run(&mut scheduled, rate) == expected);
+    scheduled.reset().unwrap();
+    scheduled.set_frame_pipeline(8).unwrap();
+    let first = run(&mut scheduled, rate);
+    scheduled.reset().unwrap();
+    scheduled.set_slice_pool(Some(threads(1)));
+    assert!(run(&mut scheduled, rate) == first);
+}
+
+#[test]
 fn four_bands_keep_the_same_motion_across_partial_reference_publication() {
     for rate in [abr(), RateControl::Crf(32)] {
         let encode = |depth, workers| {
@@ -414,6 +442,8 @@ fn pipelined_picture_order_and_reconstruction() {
             tuning.local_trellis = true;
             tuning.b_prediction.inter_trellis = true;
         }
+        tuning.groups.adaptive_pyramid =
+            matches!(strategy, MotionSearch::Thorough | MotionSearch::Coupled);
         tuning.groups.sparse_groups = strategy == MotionSearch::Projected;
         if strategy == MotionSearch::Hierarchical && slices > 1 {
             tuning.temporal_model = TemporalModel::Visibility;

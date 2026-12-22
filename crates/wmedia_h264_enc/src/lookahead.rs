@@ -575,15 +575,20 @@ impl Lookahead {
         }
         let sparse = policy.groups.sparse_groups && self.tree.is_some() && encoder.reordered;
         let recording = encoder.rdo == Some(EncodingMode::Recording) && encoder.rate.is_crf();
+        let adaptive_pyramid =
+            encoder.pyramid && policy.groups.adaptive_pyramid && self.tree.is_some();
+        let layered = |count| encoder.pyramid && (count == 3 || adaptive_pyramid && count == 2);
         if let Some((group, remaining)) = self.pending {
             use crate::Branch;
-            // Decode P4, reference B2, B1, B3. Each input moves to the
-            // frame pipeline or its final output with its original DTS slot.
-            let (branch, index, distance) = if encoder.pyramid && group.count == 3 {
-                match remaining {
-                    3 => (Branch::Middle, 1, 2),
-                    2 => (Branch::Left, 0, 3),
-                    _ => (Branch::Right, 0, 1),
+            // Decode the future P, reference B2, B1 and (when present)
+            // B3. Distances count back from the P in display order.
+            let (branch, index, distance) = if layered(group.count) {
+                if remaining == group.count {
+                    (Branch::Middle, 1, group.count - 1)
+                } else if remaining + 1 == group.count {
+                    (Branch::Left, 0, group.count)
+                } else {
+                    (Branch::Right, 0, 1)
                 }
             } else {
                 (Branch::Flat, 0, remaining)
@@ -600,12 +605,13 @@ impl Lookahead {
             let offset = adjust(
                 index,
                 if branch == Branch::Middle {
-                    policy.qp.reference_b
+                    policy.qp.reference_offset(group.count)
                 } else {
                     policy.qp.disposable_offset(group.count, distance)
                 },
             );
             let sibling = if remaining == 2
+                && branch != Branch::Middle
                 && !encoder.pipelined()
                 && encoder.parallel_b
                 && encoder.feedback.target.is_none()
@@ -765,6 +771,12 @@ impl Lookahead {
                 }
                 count += 1;
             }
+            if adaptive_pyramid && count == 3 {
+                let cols = (head.frame.view().size().width.get() as usize).div_ceil(16);
+                if MotionPath::new(&self.queue, count).loses_motion(cols) {
+                    count = 2;
+                }
+            }
             if let Some(tree) = &mut self.tree {
                 tree.plan(
                     &mut self.queue,
@@ -795,7 +807,7 @@ impl Lookahead {
                     group,
                     &encoder.bands,
                     policy.b_dependency_strength,
-                    encoder.pyramid,
+                    layered(count),
                 ))
             } else {
                 next.analysis.anchor_offsets()
@@ -814,7 +826,7 @@ impl Lookahead {
                         && encoder.parallel_b
                         && encoder.feedback.target.is_none()
                         && encoder.executor.supports_pair())
-                    .then(|| &self.queue[usize::from(encoder.pyramid && count == 3)].frame),
+                    .then(|| &self.queue[usize::from(layered(count))].frame),
                     search,
                     temporal,
                     repeated: &[],
@@ -1176,7 +1188,8 @@ impl H264Encoder {
         Ok(())
     }
 
-    /// Use a reference midpoint in full three-B groups. Call after
+    /// Use a reference B in full three-B groups and, with adaptive
+    /// pyramids and temporal AQ, in two-B groups as well. Call after
     /// `set_max_b_frames(3)` on a fresh buffered High session. This publishes
     /// a new stream with four decoder slots and two frames of DTS lead,
     /// including short tails. Reset preserves the choice. Changing mode or

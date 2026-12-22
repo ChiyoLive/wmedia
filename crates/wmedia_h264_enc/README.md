@@ -264,7 +264,11 @@ let stream = encoder.stream().clone();
 # }
 ```
 
-A full group emits I0, P4, B2, B1, B3 with DTS −2, −1, 0, 1, 2 in frame ticks. B2 can be referenced by B1 and B3. Short groups use disposable B pictures and retain two slots of initial DTS lead. The stream advertises four reference slots. The encoder holds up to five pictures per slice for the two P anchors, the midpoint, the last output and ongoing work. Reset preserves the option. Changing mode or reducing the limit clears it. The group planner may still select a shorter interval.
+A full group emits I0, P4, B2, B1, B3 with DTS −2, −1, 0, 1, 2 in frame ticks. B2 can be referenced by B1 and B3. By default shorter groups use disposable B pictures and retain two slots of initial DTS lead. The stream advertises four reference slots. The encoder holds up to five pictures per slice for the two P anchors, the midpoint, the last output and ongoing work. Reset preserves the option. Changing mode or reducing the limit clears it. The group planner may still select a shorter interval.
+
+With temporal AQ and the pyramid enabled, `tuning.groups.adaptive_pyramid = true` can shorten the interval to three display steps. The encoder follows up to 512 motion tracks across the proposed group. If a step of at least 12 pixels is followed or preceded by a weak match, that track is at risk. The encoder shortens the group when those tracks cover at least one fifth of the moving area and 5% of the picture. A steady pan with reliable matches can keep the longer interval.
+
+In a two-B group the output becomes I0, P3, B2, B1. B2 predicts from I0 and P3, and B1 can use I0 and B2. The QP offset for B2 is the midpoint of `reference_b` and `disposable_b`. The same order applies when an IDR, rate change or drain leaves only two B pictures. A single B remains disposable. Decoder slots, initial DTS lead and the maximum keyframe interval stay unchanged.
 
 Set `tuning.groups.full_span = true` to choose the longest eligible group without pricing the shorter alternatives. Motion, pans, cuts, rate changes, GOP boundaries and the available lookahead can still shorten it. For B1, each quadrant of B2 supplies its list 0 motion or the reversed list 1 motion when only that list is present. For B3 the motion seed comes from P4, scaled to the shorter distance between B2 and P4. Spatial direct still uses the original collocated zero test.
 
