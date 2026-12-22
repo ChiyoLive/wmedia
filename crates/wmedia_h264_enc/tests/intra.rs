@@ -124,6 +124,85 @@ fn verify_tools(w: usize, h: usize, qps: &[u8], live: bool, tools: CodingTools) 
     verify_slices(w, h, qps, live, tools, None, None)
 }
 
+// Five independently encoded rows. The middle one changes after a full
+// repeat. Both outside runs can merge, including a cropped bottom row.
+fn skipped_rows(entropy: Entropy, merge: bool) -> (Vec<u8>, Vec<u8>) {
+    let video = size(50, 78);
+    let tb = TimeBase::new(1, 30).unwrap();
+    let mut enc = IntraEncoder::with_slices(
+        video,
+        tb,
+        tb,
+        3,
+        wmedia_h264_enc::RateControl::Cqp(26),
+        CodingTools {
+            entropy,
+            mode_decision: true,
+            ..Default::default()
+        },
+        5.try_into().unwrap(),
+    )
+    .unwrap();
+    let mut tuning = enc.tuning();
+    assert!(!tuning.merge_skipped_slices);
+    tuning.merge_skipped_slices = merge;
+    enc.set_tuning(tuning).unwrap();
+    let mut pool = FramePool::new(video, 1).unwrap();
+    let (mut stream, mut expected) = (Vec::new(), Vec::new());
+    for n in 0..5 {
+        let mut frame = pool.try_acquire().unwrap();
+        for p in 0..3 {
+            let (data, stride) = frame.plane_mut(p).unwrap();
+            data.fill(128);
+            if n == 2 && p == 0 {
+                data[32 * stride..48 * stride].fill(48);
+            }
+        }
+        enc.send(frame.freeze()).unwrap();
+        let Output::Ready(packet) = enc.receive().unwrap() else {
+            panic!()
+        };
+        let starts: Vec<_> = split_annex_b(&packet.data)
+            .unwrap()
+            .into_iter()
+            .filter(|unit| matches!(unit[0] & 31, 1 | 5))
+            .map(|unit| BitReader::new(&unescape(&unit[1..]).unwrap()).ue().unwrap())
+            .collect();
+        let want: &[u32] = match (merge, n) {
+            (true, 1 | 4) => &[0],
+            (true, 2) => &[0, 8, 12],
+            _ => &[0, 4, 8, 12, 16],
+        };
+        assert_eq!(starts, want, "{entropy:?} frame {n}");
+        stream.extend_from_slice(&packet.data);
+        for (plane, width) in enc.reconstruction().unwrap().iter().zip([50, 25, 25]) {
+            for row in plane.data.chunks_exact(plane.stride) {
+                expected.extend_from_slice(&row[..width]);
+            }
+        }
+    }
+    (stream, expected)
+}
+
+#[test]
+fn merge_skipped_slices_preserves_reconstruction_and_refresh() {
+    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+        let (original, pixels) = skipped_rows(entropy, false);
+        let (merged, actual) = skipped_rows(entropy, true);
+        assert!(merged.len() < original.len());
+        assert_eq!(actual, pixels);
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn merged_skipped_slices_roundtrip() {
+    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+        let (stream, pixels) = skipped_rows(entropy, true);
+        compare_decode(stream, &pixels, 50, 78, &[26], 5);
+    }
+}
+
 #[test]
 #[ignore = "requires FFmpeg"]
 fn balanced_slice_boundaries_only_move_at_idr() {
@@ -1026,6 +1105,8 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         (live, 3, 32, true, true, 1, Auto),
         (live, 1, 34, true, true, 1, Auto),
         (recording, 3, 34, true, true, 3, Two),
+        (recording, 1, 35, true, true, 3, Two),
+        (live, 3, 35, true, true, 3, One),
         (live, 4, 35, true, true, 1, Auto),
         (recording, 2, 35, true, true, 1, Two),
         (live, 1, 36, true, true, 1, Auto),
@@ -1061,6 +1142,11 @@ fn bidirectional_wrap_crop_and_forced_cut() {
             tuning.b_prediction.deblock = matches!(qp, 34 | 35);
             tuning.b_prediction.intra8x8 = matches!(qp, 34..=36);
             tuning.b_prediction.temporal_direct_min_qp = matches!(qp, 35 | 36).then_some(0);
+            if pyramid && qp == 35 {
+                tuning.groups.full_span = true;
+                tuning.b_prediction.temporal_8x8 = true;
+                tuning.b_prediction.spatial_probe_percent = Some(90);
+            }
             tuning.contrast_aq = qp == 34;
             tuning.motion.satd_refinement = (qp == 34).then_some(0);
             tuning.motion.subpartition_cost = Some(1);
@@ -1172,3 +1258,7 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         );
     }
 }
+
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+#[path = "intra/pipeline.rs"]
+mod pipeline;

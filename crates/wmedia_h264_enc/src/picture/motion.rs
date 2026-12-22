@@ -135,6 +135,16 @@ fn vector_cost(mv: Mv, predictor: Mv, price: u32, zero_penalty: i8, sparse: bool
 
 const RANGE: i32 = 16;
 pub(super) const PAN: usize = 48;
+impl crate::tuning::MotionTuning {
+    pub(super) fn reach(&self) -> usize {
+        if self.strategy == crate::tuning::MotionSearch::Local {
+            PAN
+        } else {
+            super::pyramid::REACH
+        }
+    }
+}
+
 impl Picture {
     // Allow large translations in the shared strip search without growing
     // the quadratic local search window on every difficult tile.
@@ -157,7 +167,7 @@ impl Picture {
 
     fn range(&self) -> i32 {
         if self.priced_search() {
-            PAN as i32
+            self.search_policy.reach() as i32
         } else {
             RANGE
         }
@@ -218,7 +228,14 @@ impl Picture {
         for (i, hint) in self.hints.iter_mut().enumerate() {
             let x = i * STRIP;
             let width = (r.width - x).min(STRIP);
-            *hint = r.strip_shift(plane, x, width, range, self.recording_rdo);
+            *hint = r.strip_shift(
+                plane,
+                x,
+                width,
+                range,
+                self.recording_rdo,
+                self.search_policy.sparse_hints,
+            );
             if *hint == Mv::default()
                 && !self.quiet
                 && let Some(policy) = self.search_policy.scroll
@@ -423,9 +440,9 @@ impl Component {
         plane: Plane<'_>,
         left: usize,
         width: usize,
-        job: &crate::slices::Job<'_>,
+        job: &crate::slices::Job,
     ) -> Mv {
-        let first = self.axis_shift(plane, left, width, PAN as i32);
+        let first = self.axis_shift(plane, left, width, PAN as i32, job.search.sparse_hints);
         if first == Mv::default()
             && job.rdo == Some(crate::EncodingMode::Recording)
             && let Some(scroll) = job.search.scroll
@@ -442,8 +459,15 @@ impl Component {
         }
     }
 
-    pub(super) fn axis_shift(&self, plane: Plane<'_>, left: usize, width: usize, range: i32) -> Mv {
-        self.strip_shift(plane, left, width, range, false)
+    pub(super) fn axis_shift(
+        &self,
+        plane: Plane<'_>,
+        left: usize,
+        width: usize,
+        range: i32,
+        sparse: bool,
+    ) -> Mv {
+        self.strip_shift(plane, left, width, range, false, sparse)
     }
 
     fn strip_shift(
@@ -453,6 +477,7 @@ impl Component {
         width: usize,
         range: i32,
         diagonal: bool,
+        sparse: bool,
     ) -> Mv {
         let margin = (range as usize)
             .min(width.saturating_sub(16) / 2)
@@ -488,14 +513,33 @@ impl Component {
         if zero < u32::from(QUIET) * samples.len() as u32 {
             return Mv::default();
         }
+        // Test one sample in sixteen, spread over the changed and quiet
+        // groups. Ask for a 25% reduction here and 50% on the full strip.
+        // Always let a perfect match through, even on a stationary subset.
+        let screen = sparse.then(|| {
+            let subset: [_; 16] = std::array::from_fn(|k| samples[16 * k]);
+            let baseline = subset
+                .iter()
+                .map(|&(pos, value)| u32::from(value.abs_diff(self.pixels[pos])))
+                .sum::<u32>();
+            (subset, (baseline * 3).div_ceil(4).max(1))
+        });
         let cost = |mv: Mv, limit: u32| {
             let delta = mv.1 as isize * self.stride as isize + mv.0 as isize;
+            let error = |(pos, value): (usize, u8)| {
+                u32::from(value.abs_diff(self.pixels[(pos as isize + delta) as usize]))
+            };
+            if let Some((subset, threshold)) = &screen
+                && subset.iter().copied().map(error).sum::<u32>() >= *threshold
+            {
+                return limit;
+            }
             let mut sad = 0;
             // Each partial SAD is a lower bound. Complete all 256 samples
             // for a new winner and keep the original candidate tie order.
             for group in samples.as_chunks::<4>().0 {
-                for &(pos, value) in group {
-                    sad += u32::from(value.abs_diff(self.pixels[(pos as isize + delta) as usize]));
+                for &sample in group {
+                    sad += error(sample);
                 }
                 if sad >= limit {
                     break;
@@ -509,7 +553,7 @@ impl Component {
         // the vertical and horizontal probes. A later bound can only fall.
         for base in (0..margin).step_by(16) {
             let n = (margin - base).min(16);
-            let batch = if n == 16 {
+            let batch = if n == 16 && !sparse {
                 self.dsp
                     .horizontal_sads(&samples, &self.pixels, base + 1, limit as u16)
             } else {
@@ -571,7 +615,11 @@ impl Picture {
     // The decoder samples a full reference picture. An independent band
     // cannot replicate an internal boundary for a vertical six-tap filter.
     pub(super) fn valid_phase(&self, ry: i32) -> bool {
-        !self.independent || ry & 3 == 0 || (ry >= 8 && ry as usize / 4 + 19 <= self.y.rows)
+        self.valid_phase_for(ry, 16)
+    }
+
+    pub(super) fn valid_phase_for(&self, ry: i32, height: usize) -> bool {
+        !self.independent || ry & 3 == 0 || (ry >= 8 && ry as usize / 4 + height + 3 <= self.y.rows)
     }
 
     // P_Skip is always list 0 index zero, even if another reference
@@ -753,6 +801,14 @@ impl Picture {
             evaluate(Mv::default(), &mut best, &mut lowest);
         }
         let hint = self.hints[x / STRIP];
+        if lowest > price * 24
+            && let Some(&v) = self.guides.get(index)
+            && v != hint
+            && v != Mv::default()
+            && v != best
+        {
+            evaluate(v, &mut best, &mut lowest);
+        }
         if self.priced_search()
             && lowest > price * 48
             && let Some(mvs) = reference.motion[index]
@@ -857,9 +913,18 @@ impl Picture {
             price * (width * height) as u32 / u32::from(self.search_policy.early_exit_divisor);
         #[cfg(feature = "residual-stats")]
         let seed_cost = lowest;
-        for step in [16, 8, 4] {
+        let projected = self.search_policy.strategy.projected();
+        // A regional motion estimate has already visited the coarse grid.
+        // Spend one diamond at two pixels and one at a single pixel.
+        let steps = [16, 8, 4].into_iter().skip(usize::from(projected));
+        let rounds = if projected {
+            1
+        } else {
+            self.search_policy.diamond_iterations
+        };
+        for step in steps {
             let mut prior = best;
-            for _ in 0..self.search_policy.diamond_iterations {
+            for _ in 0..rounds {
                 if lowest <= simple_limit {
                     break;
                 }
@@ -985,7 +1050,7 @@ impl Picture {
                 evaluate(candidate, &mut best, &mut lowest);
             }
         }
-        if !matches!(subpixel, Subpixel::Off) && lowest > simple_limit {
+        if !matches!(subpixel, Subpixel::Off) && !projected && lowest > simple_limit {
             let cache = match subpixel {
                 Subpixel::Cache(t) if width == 16 && height == 16 => Some(t),
                 _ => None,
@@ -1229,6 +1294,74 @@ fn projected_motion(
 ) -> Mv {
     let shortlist = projected_axes(integer, |mv, bound, _| cost(mv, true, bound));
     verify_axes(integer, predictor, limit, shortlist, cost, gradient)
+}
+
+/// The native kernel and the staggered scalar fallback cover exactly
+/// the same thirteen locations. Positions here are full luma pixels.
+pub(super) fn project(
+    reference: &Component,
+    source: Plane8<'_>,
+    [x, y]: [usize; 2],
+    centre: Mv,
+    price: impl Fn(Mv, u32) -> u32,
+) -> Option<[Mv; 2]> {
+    if x < 3 || y < 3 || x + 19 > reference.stride || y + 19 > reference.rows {
+        return None;
+    }
+    let coded = reference.coded();
+    let batch = reference.dsp.axial_costs(source, coded, [x, y]);
+    Some(projected_axes(centre, |mv, _, i| {
+        let sad = if let Some(values) = &batch {
+            u32::from(values[i])
+        } else {
+            let Mv(dx, dy) = mv.minus(centre);
+            let pos = [(x as i32 * 4 + dx) as usize, (y as i32 * 4 + dy) as usize];
+            reference
+                .dsp
+                .luma_sad(source, coded, pos, Sampling::Staggered, u32::MAX)
+                .expect("checked projection footprint")
+        };
+        price(mv, sad)
+    }))
+}
+
+impl Picture {
+    /// Defer fractional verification until the SATD matrix can serve
+    /// both the whole prediction and every legal split.
+    pub(super) fn project_anchor(
+        &self,
+        p: &mut Prediction<'_>,
+        src: &super::Luma16,
+        at: [usize; 2],
+        price: u32,
+    ) -> Option<Mv> {
+        let source = Plane8::new(
+            Plane {
+                data: src.as_flattened(),
+                stride: 16,
+            },
+            16,
+            16,
+        )
+        .unwrap();
+        let centre = p.mv[0];
+        let predictor = centre.minus(p.mvd[0]);
+        let policy = &self.search_policy;
+        let price = price.min(u32::from(policy.vector_price_cap));
+        let [single, joint] = project(
+            &p.reference.y,
+            source,
+            at.map(|n| n / 4),
+            centre,
+            |v, sad| sad + vector_cost(v, predictor, price, policy.zero_penalty, true),
+        )?;
+        if !p.reference.valid_phase(at[1] as i32 + joint.1 - centre.1) {
+            return None;
+        }
+        p.mv = [joint; 4];
+        p.mvd = [joint.minus(predictor); 4];
+        (single != joint).then_some(single)
+    }
 }
 
 #[inline]
@@ -1505,7 +1638,7 @@ fn coherent_motion_requires_neighbours_and_a_full_match_within_budget() {
             let mut trial = LumaTrial::default();
             assert_eq!(
                 current
-                    .probe_skip_cached(&reference, [plane, uv, uv], 5, 24, 0, Some(&mut trial))
+                    .probe_skip_cached(&reference, [plane, uv, uv], 5, 24, 0, 0, Some(&mut trial))
                     .map(|(v, _)| v),
                 None
             );
@@ -1719,10 +1852,13 @@ fn shared_hint_recovers_long_pan_without_widening_local_probes() {
     };
     current.high = true;
     reference.high = true;
-    current.prepare_motion(plane, &reference, false);
-    assert_eq!(current.hints[0], Mv(-100, 0));
-    let candidate = current.search(&reference, plane, [64, 48], Subpixel::Search, 30, None);
-    assert_eq!(candidate.mv, [Mv(-100, 0); 4]);
+    for sparse in [false, true] {
+        current.search_policy.sparse_hints = sparse;
+        current.prepare_motion(plane, &reference, false);
+        assert_eq!(current.hints[0], Mv(-100, 0));
+        let candidate = current.search(&reference, plane, [64, 48], Subpixel::Search, 30, None);
+        assert_eq!(candidate.mv, [Mv(-100, 0); 4]);
+    }
 }
 
 #[test]
@@ -1788,7 +1924,9 @@ fn axis_search_keeps_quiet_cutoff_and_first_exact_tie() {
             wmedia_dsp::h264::DspFns::detect(),
         ] {
             reference.y.dsp = dsp;
-            assert_eq!(reference.y.axis_shift(plane, 0, 96, 48), expected);
+            for sparse in [false, true] {
+                assert_eq!(reference.y.axis_shift(plane, 0, 96, 48, sparse), expected);
+            }
         }
     }
 }
@@ -1825,12 +1963,12 @@ fn diagonal_strip_hint_needs_a_match_beyond_the_nominating_tile() {
                     data: &data,
                     stride: 133,
                 };
-                assert_eq!(r.axis_shift(p, left, width, 48), Mv::default());
+                assert_eq!(r.axis_shift(p, left, width, 48, false), Mv::default());
                 assert_eq!(
-                    r.strip_shift(p, left, width, 48, true),
+                    r.strip_shift(p, left, width, 48, true, false),
                     if whole { Mv(-44, 28) } else { Mv::default() }
                 );
-                assert_eq!(r.strip_shift(p, left, 47, 48, true), Mv::default());
+                assert_eq!(r.strip_shift(p, left, 47, 48, true, false), Mv::default());
             }
         }
     }
@@ -1889,10 +2027,10 @@ fn axis_search_preserves_direction_across_batch_edges_and_short_tails() {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         *v = (seed >> 24) as u8;
     }
-    let mut pixels = vec![0; 163 * 128];
+    let mut pixels = vec![[0u8; 163]; 128];
     for (range, step) in [(16, 16), (24, 17), (24, 24), (32, 32), (48, 33), (48, 48)] {
         for Mv(dx, dy) in [Mv(step, 0), Mv(-step, 0), Mv(0, step), Mv(0, -step)] {
-            for (y, row) in pixels.chunks_exact_mut(163).enumerate() {
+            for (y, row) in pixels.iter_mut().enumerate() {
                 for (x, p) in row[..160].iter_mut().enumerate() {
                     let r = (y as i32 + dy).rem_euclid(128) as usize;
                     let c = (x as i32 + dx).rem_euclid(160) as usize;
@@ -1900,13 +2038,13 @@ fn axis_search_preserves_direction_across_batch_edges_and_short_tails() {
                 }
             }
             let plane = Plane {
-                data: &pixels,
+                data: pixels.as_flattened(),
                 stride: 163,
             };
             for dsp in [DspFns::scalar(), DspFns::detect()] {
                 reference.y.dsp = dsp;
                 assert_eq!(
-                    reference.y.axis_shift(plane, 13, 128, range),
+                    reference.y.axis_shift(plane, 13, 128, range, false),
                     Mv(4 * dx, 4 * dy)
                 );
             }
@@ -2224,4 +2362,63 @@ fn quiet_search_requires_exact_matches_and_remains_local() {
             assert_eq!(current.search_policy, policy);
         }
     }
+}
+
+#[test]
+fn reference_midpoint_sets_its_own_search_margins() {
+    use crate::{CodingTools, EncodingMode, Entropy, H264Encoder, RateControl};
+    use wmedia_core::{Encoder, FramePool, Output, Session, TimeBase, Timestamp, Video, Yuv420p};
+    let size = Video {
+        width: 64.try_into().unwrap(),
+        height: 256.try_into().unwrap(),
+    };
+    let tb = TimeBase::new(1, 30).unwrap();
+    let mut encoder = H264Encoder::high(
+        size,
+        tb,
+        tb,
+        60,
+        RateControl::Crf(28),
+        CodingTools {
+            entropy: Entropy::Cabac,
+            mode_decision: true,
+            subpixel: true,
+            variance_aq: true,
+        },
+        2.try_into().unwrap(),
+    )
+    .unwrap();
+    encoder.set_encoding_mode(EncodingMode::Recording).unwrap();
+    encoder.set_rdo(true).unwrap();
+    encoder.set_max_b_frames(3).unwrap();
+    encoder.set_b_pyramid(true).unwrap();
+    let mut policy = encoder.tuning();
+    policy.groups.full_span = true;
+    policy.groups.motion_floor = 0;
+    policy.motion.scroll = Some(Default::default());
+    encoder.set_tuning(policy).unwrap();
+    let mut input = FramePool::<Yuv420p>::new(size, 5).unwrap();
+    for i in 0..5 {
+        let mut frame = input.try_acquire().unwrap();
+        frame.plane_mut(0).unwrap().0.fill(80 + i * 4);
+        let mut frame = frame.freeze();
+        frame.pts = Some(Timestamp {
+            time_base: tb,
+            ticks: i64::from(i),
+        });
+        encoder.send(frame).unwrap();
+    }
+    encoder.finish().unwrap();
+    for pts in [0, 4, 2] {
+        let Output::Ready(packet) = encoder.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(packet.timing.pts, Some(pts));
+    }
+    // The recycling order cannot decide how far the two children
+    // can search across the midpoint's band boundary.
+    let lower = encoder.bands[1].displayed();
+    assert_eq!(lower.y.origin, 128);
+    assert_eq!(lower.uv[0].origin, 64);
+    assert_eq!(lower.uv[1].origin, 64);
 }

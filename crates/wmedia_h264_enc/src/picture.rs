@@ -8,9 +8,12 @@ mod color;
 mod decision;
 mod extension;
 mod filter;
+mod gradients;
 mod inter4;
 mod intra16;
+mod list;
 mod motion;
+mod pyramid;
 use rdo::Basis;
 mod rdo;
 mod skip;
@@ -93,7 +96,7 @@ struct LumaTrial {
     candidates: [Luma16; decision::MAX_CANDIDATES],
     selected: Option<[usize; 4]>,
     // The best whole-block vector and its pixel slot before splitting.
-    whole: Option<(Mv, usize)>,
+    unsplit: Option<decision::Unsplit>,
     // P_8x8 can mix the zero vector and any of the four coarse winners.
     zero_slot: usize,
     sub_slots: [usize; 16],
@@ -111,7 +114,7 @@ impl Default for LumaTrial {
             skip_mv: None,
             candidates: [[[0; 16]; 16]; decision::MAX_CANDIDATES],
             selected: None,
-            whole: None,
+            unsplit: None,
             zero_slot: 0,
             sub_slots: [0; 16],
             chroma: Default::default(),
@@ -148,6 +151,13 @@ impl LumaTrial {
     ) {
         if let Some(selected) = self.selected {
             if p.index.slot() == 0 {
+                if p.shape == Shape::Whole
+                    && let Some(whole) = self.unsplit
+                {
+                    debug_assert_eq!(p.mv, [whole.mv; 4]);
+                    self.pred = self.candidates[whole.slot];
+                    return;
+                }
                 if selected == [selected[0]; 4] {
                     self.pred = self.candidates[selected[0]];
                 } else {
@@ -210,6 +220,8 @@ pub(super) struct Picture {
     offsets: Vec<i8>,
     motion: Vec<Option<[Mv; 4]>>,
     anchor_spans: [u8; 4],
+    // Coarse P suggestions are never exposed as decoded motion.
+    guides: Vec<Mv>,
     #[cfg(feature = "residual-stats")]
     pub(super) residual_q8: [u64; 4],
     #[cfg(feature = "residual-stats")]
@@ -221,6 +233,7 @@ pub(super) struct Picture {
     pub(crate) game_detail: bool,
     pub(crate) recording_rdo: bool,
     pub(crate) weights: [PredictionWeight; 3],
+    pub(crate) intra_trellis: bool,
     pub(crate) structural_rdo: u8,
     pub(crate) search_policy: crate::tuning::MotionTuning,
     quiet: bool,
@@ -253,6 +266,17 @@ impl std::ops::DerefMut for Pixels {
     }
 }
 
+// All available neighbours are skipped. Their CABAC context contribution
+// is the same as that of unavailable neighbours, including at row edges.
+pub(super) fn write_skips(w: &mut BitWriter, qp: u8, count: u32) {
+    let mut state = cabac::State::new(qp, true);
+    let mut writer = state.writer(w);
+    for i in 1..=count {
+        writer.skip([None, None], true);
+        writer.terminate(i == count);
+    }
+}
+
 impl Picture {
     // Before reconstruction the work picture contains no live samples.
     // Only anchors need extended margins. Reuse capacity across rotations.
@@ -261,9 +285,9 @@ impl Picture {
         neighbours: [usize; 2],
         search: crate::tuning::MotionTuning,
     ) {
-        let radius = search
-            .scroll
-            .map_or(motion::PAN, |s| usize::from(s.distance));
+        let radius = search.scroll.map_or(search.reach(), |s| {
+            usize::from(s.distance).max(search.reach())
+        });
         // Both chroma planes must cover the same footprint for odd shifts.
         let extra = neighbours.map(|n| n.min(radius.next_multiple_of(2) + 4));
         self.y.set_margins(extra);
@@ -338,7 +362,8 @@ impl Component {
         self.pixels.data.resize(self.rows * self.stride, 0);
     }
 
-    // Called only after the complete reference has passed rate control.
+    // Both reconstructed bands have finished filtering. The frame
+    // pipeline can share them speculatively before ordered VBV acceptance.
     fn link_rows(a: &mut Self, b: &mut Self) {
         let top = b.origin;
         let bottom = a.rows - a.coded_height - a.origin;
@@ -948,6 +973,7 @@ impl Picture {
             game_detail: false,
             recording_rdo: false,
             weights: [PredictionWeight::IDENTITY; 3],
+            intra_trellis: false,
             structural_rdo: 0,
             search_policy: Default::default(),
             quiet: false,
@@ -955,6 +981,7 @@ impl Picture {
             local_hints: vec![None; w.div_ceil(motion::TILE) * h.div_ceil(motion::TILE)],
             motion: vec![None; w.div_ceil(16) * h.div_ceil(16)],
             anchor_spans: [1; 4],
+            guides: Vec::new(),
             offsets: Vec::new(),
             subs: Vec::new(),
             meta: vec![Meta::default(); w.div_ceil(16) * h.div_ceil(16)],
@@ -1014,9 +1041,10 @@ impl Picture {
         frame: &FrameRef<'_, Yuv420p>,
         reference: Option<&Self>,
         history: [Option<&Self>; 3],
-        job: crate::slices::Job<'_>,
+        plan: crate::slices::Plan<'_>,
         first: usize,
     ) -> Result<Trial, Error> {
+        let job = plan.job;
         let crate::slices::Job {
             qp,
             limit,
@@ -1101,6 +1129,11 @@ impl Picture {
                         qp
                     },
                     job.min_skip_mse,
+                    if job.stationary && plan.repeated.get(first + idx) == Some(&true) {
+                        decision::lambda(qp).pow(2)
+                    } else {
+                        0
+                    },
                     Some(&mut trial),
                 )
             {
@@ -1135,7 +1168,7 @@ impl Picture {
                         tools.subpixel.into()
                     },
                     qp,
-                    job.path.map(|p| (p, first + idx)),
+                    plan.path.map(|p| (p, first + idx)),
                 );
                 if history[0].is_some() {
                     p.index = motion::Reference::Explicit(0);
@@ -1147,8 +1180,8 @@ impl Picture {
                 p
             });
             trial.selected = None;
-            trial.whole = None;
             trial.chroma_prediction = None;
+            trial.unsplit = None;
             let decision = match pred {
                 Some(p) if tools.mode_decision => self.decide(y, idx, p, qp, &mut trial),
                 _ => decision::Decision {
@@ -1174,6 +1207,28 @@ impl Picture {
                 self.older_candidate(history, idx, recent, &trial.src, qp, decision.inter_cost)
             });
             let inter_cost = decision.inter_cost;
+            let thorough = self.search_policy.strategy == crate::tuning::MotionSearch::Thorough
+                && rdo.is_some();
+            let compare_split = rdo.is_some()
+                && self.search_policy.strategy.rechecks_whole()
+                && inter_cost > decision::lambda(qp) * 80;
+            // All strategies share the same unweighted whole-block pixels.
+            // Keep the original trial order for ties with other candidates.
+            let mut whole = trial.unsplit.and_then(|w| {
+                let p = if self.search_policy.strategy.rechecks_whole() {
+                    if !compare_split {
+                        return None;
+                    }
+                    w.challenger(decision.primary.or(decision.contested)?, inter_cost)?
+                } else {
+                    w.prediction(pred?)
+                };
+                Some(rdo::Candidate {
+                    inter: Some(p),
+                    basis: Basis::Auto,
+                })
+            });
+            let mut early_whole = if compare_split { whole.take() } else { None };
             let (mut candidate, mut challenger) = decision.shortlist(rdo, edge, qp);
             if self.independent
                 && state.is_none()
@@ -1248,6 +1303,21 @@ impl Picture {
             } else {
                 None
             };
+            // Only screen a two-way intra/inter choice. Preserve all
+            // inter contests between references, partitions and transforms.
+            if self.search_policy.strategy.projected()
+                && qp >= 12
+                && rdo.is_some()
+                && inter_cost > 0
+                && ((spatial.is_some() && challenger.is_none())
+                    || challenger.is_some_and(|c| c.inter.is_none() != candidate.inter.is_none()))
+                && let Some(p) = candidate.inter.or_else(|| challenger.and_then(|c| c.inter))
+                && let Some(chosen) = self.screen_modes(&mut trial, y, [mx, my], p, qp)
+            {
+                candidate = chosen;
+                challenger = None;
+                spatial = None;
+            }
             // An older match should not displace the recent anchor's spatial
             // or transform alternative. Both must start at the same checkpoint.
             let mut previous = alternate
@@ -1271,20 +1341,6 @@ impl Picture {
                     basis: Basis::Large,
                 });
             }
-            let mut whole = trial.whole.zip(pred).map(|((mv, slot), p)| {
-                let predictor = p.mv[0].minus(p.mvd[0]);
-                rdo::Candidate {
-                    inter: Some(Prediction {
-                        mv: [mv; 4],
-                        mvd: [mv.minus(predictor); 4],
-                        shape: Shape::Whole,
-                        exact_luma: false,
-                        simple: false,
-                        ..p
-                    }),
-                    basis: Basis::Cached(slot),
-                }
-            });
             // Each trial writes only this MB and reads previously completed
             // neighbours. The next trial overwrites its pixels, modes and
             // counts in decoding order. Never reuse a mutated prediction.
@@ -1297,6 +1353,39 @@ impl Picture {
                 && let (Some(r), Some(c)) = (reference, &saved)
             {
                 self.skip_trial(r, [y, u, v], idx, qp, c.skip_bits(neighbours), policy)
+            } else {
+                None
+            };
+            // The shortlist can contain inter, angular intra, and an
+            // older reference. Price Intra16 as a separate candidate,
+            // retaining every candidate selected by the earlier probes.
+            let mut whole_intra = if thorough && qp >= 12 {
+                let mut trials = [Some(candidate), challenger, spatial].into_iter().flatten();
+                let intra = trials.clone().any(|c| c.inter.is_none());
+                let present = trials.any(|c| c.inter.is_none() && c.basis == Basis::Intra16);
+                (!present
+                    && (intra
+                        || (compare_split
+                            && self.y.dsp.spatial_satd_16x16(&trial.src) * 4 < inter_cost * 7)))
+                    .then_some(rdo::Candidate {
+                        inter: None,
+                        basis: Basis::Intra16,
+                    })
+            } else {
+                None
+            };
+            // Give either transform the same reconstructed, partitioned
+            // prediction. Preserve the older-reference and intra trials.
+            let mut large_split = if thorough
+                && compare_split
+                && candidate.basis == Basis::Auto
+                && candidate.inter.is_some_and(|p| p.shape != Shape::Whole)
+            {
+                candidate.basis = Basis::Small;
+                Some(rdo::Candidate {
+                    basis: Basis::Large,
+                    ..candidate
+                })
             } else {
                 None
             };
@@ -1315,8 +1404,11 @@ impl Picture {
             let keep_last = |last: u64, first: u64| last < first || (!inter_first && last == first);
             let mut best = None;
             let (coded, skip) = loop {
-                let probe = challenger
+                let probe = early_whole
                     .take()
+                    .or_else(|| large_split.take())
+                    .or_else(|| whole_intra.take())
+                    .or_else(|| challenger.take())
                     .or_else(|| spatial.take())
                     .or_else(|| previous.take())
                     .or_else(|| whole.take())
@@ -1663,20 +1755,23 @@ impl Picture {
         if choose_intra && !refine {
             trial.load(&self.y, y, mx, my);
         }
-        // Reconstructed intra edges feed subsequent predictions. Use a
-        // lower bit price than for inter, with the same local masking.
+        // Also price the edges reused by following intra blocks. Recording
+        // with local trellis additionally models the level contexts.
+        let local_intra = self.recording_rdo && self.local_trellis;
         let intra_price = state
             .as_deref()
-            .filter(|_| choose_intra && self.recording_rdo && self.local_trellis)
+            .filter(|_| choose_intra && (local_intra || self.intra_trellis))
             .map(|s| {
-                trellis::Price::new(s, qp, 13)
-                    .with_level_contexts()
-                    .for_recording(qp, self.game_detail)
+                if local_intra {
+                    trellis::Price::new(s, qp, 13)
+                        .with_level_contexts()
+                        .for_recording(qp, self.game_detail)
+                } else {
+                    trellis::Price::new(s, qp, 12)
+                }
             });
         if let Some(p) = inter {
-            if let Basis::Cached(slot) = basis {
-                trial.pred = trial.candidates[slot];
-            } else if sub.is_some() {
+            if sub.is_some() {
                 trial.complete_sub();
             } else if b_prediction.is_none() {
                 trial.complete(&self.y, y, mx, my, p);
@@ -1702,7 +1797,7 @@ impl Picture {
             if self.high
                 && price.is_some()
                 && (basis == Basis::Large
-                    || (matches!(basis, Basis::Auto | Basis::Cached(_))
+                    || (basis == Basis::Auto
                         // P partitions cover complete 8×8 quadrants. Test
                         // residual correlation even across motion boundaries.
                         && (refine || (!p.simple && p.shape == Shape::Whole))
@@ -1836,11 +1931,15 @@ impl Picture {
                     self.y.load(y, x, y0)
                 };
                 let (pred, mode) = self.y.luma_prediction(x, y0, &src, penalty);
-                let (pred, mode, levels, recon) = if let Some(price) = local {
+                let (pred, mode, levels, recon) = if let Some(price) = local.filter(|_| local_intra)
+                {
                     self.y.refine_intra4([x, y0], &src, pred, &self.luma, price)
                 } else {
                     let coeff = forward(std::array::from_fn(|j| src[j] - pred[j]));
-                    let levels = self.luma.quantize(coeff);
+                    let levels = match local {
+                        Some(p) => p.luma4(&self.luma, coeff),
+                        None => self.luma.quantize(coeff),
+                    };
                     let recon = if levels == [0; 16] {
                         [0; 16]
                     } else {

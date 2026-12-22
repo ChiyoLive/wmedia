@@ -13,6 +13,7 @@ import tempfile
 import time
 
 import corpus
+import quality_gate
 from cpu_load import LoadGuard
 from corpus_manifest import DEFAULT, SPLITS, load, rate
 
@@ -492,6 +493,8 @@ def main():
     settings.add_argument("--tools", default="aq")
     settings.add_argument("--preset", choices=PRESETS, help="frozen per-mode tools and tuning")
     diagnostic = parser.add_mutually_exclusive_group()
+    diagnostic.add_argument("--extend-from", type=Path, metavar="QUALITY_CSV",
+                            help="emit paired extensions for a verified nominal development ladder")
     diagnostic.add_argument("--half-rate", action="store_true",
                             help="stress ABR at half the lowest target, separate from the ladder")
     diagnostic.add_argument("--crf-tail", action="store_true",
@@ -507,6 +510,9 @@ def main():
     args = parser.parse_args()
     if args.ffmpeg_x264 and (args.mode != "live" or args.no_bframes or args.flat_b or args.execution == "machine" or args.no_mbtree):
         parser.error("--ffmpeg-x264 requires Live with --execution fixed4 and no B-frame or MB-tree diagnostics")
+    if args.extend_from and (args.test != "quality" or args.split not in ("regression", "dev")
+                             or args.side != "both" or args.keep_going or args.execution != "machine"):
+        parser.error("--extend-from requires paired machine quality on a dev or regression split")
     if args.no_mbtree and (args.mode == "zero" or args.side != "reference" or args.test != "quality"
                            or args.split in ("validation", "test") or args.no_bframes or args.flat_b):
         parser.error("--no-mbtree requires Live or Recording development quality with "
@@ -554,6 +560,9 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     guard = LoadGuard(args.load_log) if args.load_log else None
+    if args.extend_from:
+        with args.extend_from.open(newline="") as file:
+            original = list(csv.DictReader(file))
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(AUDITED_HEADER if args.execution == "machine" else HEADER)
     failures = 0
@@ -563,6 +572,17 @@ def main():
         if path.stat().st_size != width*height*3//2*frames:
             raise ValueError(f"{path} must be {frames} I420 frames")
         grid = CRF_TAIL if args.crf_tail else ladder(args.mode, height, half_rate=args.half_rate)
+        if args.extend_from:
+            rows = [r for r in original if r["mode"] == args.mode and r["clip"] == path.stem]
+            if any(r["side"] not in ("reference", "wmedia") or r["pair"] != "0" or r["wall_fps"]
+                   or len(r["sha256"]) != 64 for r in rows):
+                raise ValueError(f"expected verified quality measurements for {path.stem}")
+            check_execution(args, rows, {path.stem: fps})
+            sides = {s: [r for r in rows if r["side"] == s] for s in ("reference", "wmedia")}
+            extra = quality_gate.extension(args.mode, grid, sides)
+            if extra is None:
+                continue
+            grid = [extra]
         if args.point is not None:
             if args.point not in grid:
                 parser.error(f"--point must be one of {grid}")

@@ -63,6 +63,15 @@ The [recipe](animation-screen-dev.csv) and [lock](animation-screen-dev.lock.csv)
 - [Glass Half](https://media.xiph.org/video/aomctc/test_set/b1_syn/GlassHalf_1920x1080p_24p_8bit_420_Copyright.txt) by Ton Roosendaal, © Blender Cloud, 24 fps, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 - [Scene Composition 1](https://media.xiph.org/video/aomctc/test_set/b2_scc/SceneComposition_1.txt), © Yu-Chen Sun, 15 fps, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
+### Camera development check
+
+The [recipe](camera-dev.csv) and [lock](camera-dev.lock.csv) add four independent AOM camera sequences. Use the motion commands with `M="$B/datasets/camera-dev.csv"` and a new output directory. Each window covers the first 120 frames at native resolution and frame rate. Freeze the candidate before looking at these results, keep them separate from the motion and long-window scores, and count subsequent runs as development. Only metadata is distributed here.
+
+- [Kristen and Sara](https://media.xiph.org/video/aomctc/test_set/a3_720p/KristenAndSara_1280x720_60_Copyright.txt) by Vidyo, 720p60, public domain.
+- [Motorcycle](https://media.xiph.org/video/aomctc/test_set/a2_2k/Motorcycle_1920x1080_30fps_8bit_Copyright.txt) by Neil Birkbeck, 1080p30, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+- [Riverbed](https://media.xiph.org/video/aomctc/test_set/a2_2k/Riverbed_1920x1080p25_Copyright.txt) from Taurus Media Technik, 1080p25. The source lists no copyright or restrictions.
+- [World Cup](https://media.xiph.org/video/aomctc/test_set/a2_2k/WorldCup_1920x1080_30p_Copyright.txt) by James Leslie Skinner, 1080p30, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The source notice names BY-SA twice but links to BY. This recipe records the named BY-SA terms.
+
 ## Selection and isolation
 
 The [frozen comparison](../results/freeze1/validation/README.md) used the eight validation inputs once for ZeroLatency and Live. Use archived measurements for review. Keep the six final test inputs sealed until Recording iteration is complete. For new experiments, restrict media operations to `--split dev` or `--split regression`.

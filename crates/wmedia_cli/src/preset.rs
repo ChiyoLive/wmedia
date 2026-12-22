@@ -3,8 +3,8 @@ use wmedia::core::{TimeBase, Video};
 use wmedia::h264_enc::{
     CodingTools, EncodingMode, Entropy, H264Encoder, RateControl, Tuning,
     tuning::{
-        AbrResponse, AbrTuning, IntraProbe, MovingSkip, PanLimit, PartitionProbe, QuietSearch,
-        ScrollSearch, SkipRdo, TemporalModel, VbvSkip,
+        AbrResponse, AbrTuning, IntraProbe, MotionSearch, MovingSkip, PanLimit, PartitionProbe,
+        QuietSearch, ScrollSearch, SkipRdo, StepLimit, TemporalModel, VbvSkip,
     },
 };
 
@@ -82,17 +82,29 @@ fn tuning(mode: EncodingMode) -> Tuning {
         m.skip_rdo_min_qp = 36;
     } else {
         t.disposable_repeat = Some(Default::default());
+        // Keep long groups for sustained motion. For reliable adjacent
+        // predictions or disrupted motion, tighten the anchor path instead.
+        t.groups.full_span = true;
         t.groups.motion_groups = true;
-        t.groups.pan_limit = Some(PanLimit::AnchorPath {
+        t.groups.sparse_groups = true;
+        t.groups.step_limit = Some(StepLimit {
             percent: 6,
             pixels: 24.try_into().unwrap(),
         });
+        t.groups.pan_limit = Some(PanLimit::AnchorPath {
+            percent: 12,
+            pixels: 48.try_into().unwrap(),
+        });
+        t.merge_skipped_slices = true;
+        m.strategy = MotionSearch::Hierarchical;
+        m.thorough_anchors = true;
+        t.b_prediction.inter_trellis = true;
         t.b_prediction.spatial_probe_percent = Some(90);
         // Recording chooses the direct mode from the anchor field per band.
         t.b_prediction.temporal_direct_min_qp = Some(0);
         // Reusable anchors deserve a closer comparison with skip. Disposable
         // pictures carry no prediction error into the next group.
-        t.qp.disposable_b = 8;
+        t.qp.disposable_b = 6;
         m.older_threshold = Some(64);
         m.older_reference_bits = 1;
         m.skip_qp_discount = 12;
@@ -197,8 +209,14 @@ pub(crate) fn open(
     }
     enc.set_tuning(policy)?;
     #[cfg(not(target_arch = "wasm32"))]
-    if buffered && slices > 1 {
-        enc.set_parallel_lookahead(true)?;
+    if slices > 1 {
+        match mode {
+            // Keep one extra picture in flight beyond a four-picture
+            // group. The pool and the total lookahead stay bounded.
+            EncodingMode::Recording => enc.set_frame_pipeline(5)?,
+            EncodingMode::Live => enc.set_parallel_lookahead(true)?,
+            EncodingMode::ZeroLatency => {}
+        }
     }
     Ok(Session {
         encoder: enc,

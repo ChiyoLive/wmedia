@@ -4,6 +4,10 @@ use super::{
     motion::{Mv, Prediction, Shape},
 };
 use crate::slices::Job;
+use crate::tuning::MotionSearch;
+
+mod projected;
+mod search;
 
 /// Weight of the future anchor, in units of 1/64. Both lists have a
 /// single short-term picture and the current picture lies between them.
@@ -29,7 +33,7 @@ impl Mix {
         ((u16::from(a) * (64 - self.0) + u16::from(b) * self.0 + 32) >> 6) as u8
     }
 
-    fn blend(self, a: &mut super::Luma16, b: &super::Luma16) {
+    fn blend<const N: usize>(self, a: &mut [[u8; N]; N], b: &[[u8; N]; N]) {
         for (v, &other) in a.as_flattened_mut().iter_mut().zip(b.as_flattened()) {
             *v = self.sample(*v, other);
         }
@@ -50,6 +54,14 @@ pub(super) type Motion = [Option<Mv>; 2];
 struct Block {
     mv: [Motion; 4],
     delta: [Motion; 4],
+}
+
+impl Block {
+    fn backward(&self) -> [Mv; 4] {
+        self.mv.map(|[past, future]| {
+            past.unwrap_or_else(|| Mv::default().minus(future.expect("inter prediction")))
+        })
+    }
 }
 
 // Each entry denotes one 8x8 quadrant in raster order. Missing list
@@ -98,7 +110,8 @@ impl Edges {
 }
 
 #[derive(Clone, Copy)]
-struct MotionCost {
+struct MotionCost<'a> {
+    prices: Option<&'a cabac::MotionPrices<'a>>,
     metric: Metric,
     tuning: crate::tuning::BPrediction,
     predictor: [Mv; 2],
@@ -108,7 +121,7 @@ struct MotionCost {
     mix: Mix,
 }
 
-impl MotionCost {
+impl MotionCost<'_> {
     // Approximate signalling in SAD units. Direct motion can become a
     // skip once quantization has removed the residual. An explicit second
     // list costs more even when both vector differences are zero.
@@ -125,6 +138,7 @@ impl MotionCost {
 
 #[derive(Default)]
 pub(crate) struct Scratch {
+    search: search::Search,
     row: Vec<Block>,
     filter_row: Vec<[Motion; 4]>,
     hints: Vec<[Mv; 2]>,
@@ -137,7 +151,7 @@ impl Scratch {
     // anchor is being encoded. Only use data independent of the new P QP,
     // reconstruction, packet budget and reference rotation.
     #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-    pub(crate) fn prepare(&mut self, past: &Picture, plane: Plane<'_>, job: &Job<'_>) {
+    pub(crate) fn prepare(&mut self, past: &Picture, plane: Plane<'_>, job: &Job) {
         if job.tools.variance_aq {
             super::aq::spatial(
                 &mut self.spatial,
@@ -164,6 +178,10 @@ impl Scratch {
 
 // Scale once, rounding half steps toward positive infinity. Derive the
 // reverse vector by subtraction so the full displacement is preserved.
+fn midpoint(seed: Mv) -> [Mv; 2] {
+    temporal_vectors(seed, 128)
+}
+
 fn temporal_vectors(seed: Mv, scale: i32) -> [Mv; 2] {
     let project = |v| (v * scale + 128) >> 8;
     let past = Mv(project(seed.0), project(seed.1));
@@ -175,7 +193,6 @@ fn temporal_vectors(seed: Mv, scale: i32) -> [Mv; 2] {
 struct Pair {
     // Present only after the explicit list search on this macroblock.
     hints: Option<[Mv; 2]>,
-    mix: Mix,
     mv: [Mv; 2],
     pixels: [super::Luma16; 3],
     // Scoped to one macroblock and metric. Temporal direct initially
@@ -188,7 +205,6 @@ impl Pair {
         let mut avg = a;
         mix.blend(&mut avg, &b);
         Self {
-            mix,
             mv,
             hints: None,
             pixels: [a, b, avg],
@@ -274,17 +290,18 @@ impl Pair {
     }
 
     fn spatial_prediction(
-        &self,
+        cache: Option<&Self>,
         refs: [&Picture; 2],
         [x, y]: [usize; 2],
         direct: Motion,
+        mix: Mix,
     ) -> Option<super::Luma16> {
         let mut prediction = None;
         for (l, r) in refs.into_iter().enumerate() {
             let Some(v) = direct[l] else { continue };
             let mut buf = [[0; 16]; 16];
-            let pixels = if v == self.mv[l] {
-                &self.pixels[l]
+            let pixels = if let Some(pair) = cache.filter(|p| v == p.mv[l]) {
+                &pair.pixels[l]
             } else {
                 let rx = x as i32 * 4 + v.0;
                 let ry = (y + r.y.origin) as i32 * 4 + v.1;
@@ -292,7 +309,7 @@ impl Pair {
                 &buf
             };
             if let Some(first) = &mut prediction {
-                self.mix.blend(first, pixels);
+                mix.blend(first, pixels);
             } else {
                 prediction = Some(*pixels);
             }
@@ -338,6 +355,56 @@ struct TemporalCandidate {
 }
 
 impl LumaTrial {
+    // With direct_8x8_inference_flag, each quadrant derives its own
+    // pair. Do not cache these as single-vector search candidates.
+    fn midpoint_quadrants(
+        &self,
+        refs: [&Picture; 2],
+        [x, y]: [usize; 2],
+        idx: usize,
+        metric: Metric,
+    ) -> Option<(Block, super::Luma16, u32)> {
+        let future = refs[1];
+        let field = future.motion[idx]?;
+        if field == [field[0]; 4] || future.meta[idx].reference != 0 || future.meta[idx].fine != 0 {
+            return None;
+        }
+        let vectors = field.map(midpoint);
+        let mut pred = [[0; 16]; 16];
+        for (q, mv) in vectors.into_iter().enumerate() {
+            let (dx, dy) = (q % 2 * 8, q / 2 * 8);
+            for (l, r) in refs.into_iter().enumerate() {
+                let rx = ((x + dx) as i32) * 4 + mv[l].0;
+                let ry = ((y + dy + r.y.origin) as i32) * 4 + mv[l].1;
+                // The two extra luma taps on the left/top and three on
+                // the right/bottom must avoid internal band replication.
+                // The corresponding chroma position must also fit.
+                if !(0..=(r.y.stride as i32 - 8) * 4).contains(&rx)
+                    || !(0..=(r.y.rows as i32 - 8) * 4).contains(&ry)
+                    || !r.valid_phase_for(ry, 8)
+                {
+                    return None;
+                }
+                let pixels = r.y.dsp.luma_8x8(r.y.coded(), [rx as usize, ry as usize])?;
+                for (line, src) in pred[dy..dy + 8].iter_mut().zip(pixels) {
+                    let dst = &mut line[dx..dx + 8];
+                    if l == 0 {
+                        dst.copy_from_slice(&src);
+                    } else {
+                        for (v, w) in dst.iter_mut().zip(src) {
+                            *v = (u16::from(*v) + u16::from(w)).div_ceil(2) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        let block = Block {
+            mv: vectors.map(|pair| pair.map(Some)),
+            delta: [[Some(Mv::default()); 2]; 4],
+        };
+        Some((block, pred, metric.error(&self.src, &pred)))
+    }
+
     fn temporal_prediction(
         &self,
         refs: [&Picture; 2],
@@ -586,7 +653,7 @@ impl Picture {
         planes: [Plane<'_>; 3],
         past: &Picture,
         future: &Picture,
-        job: Job<'_>,
+        job: Job,
         scratch: &mut Scratch,
     ) -> Result<Trial, Error> {
         let crate::References::Bidirectional(distances) = job.references else {
@@ -600,13 +667,14 @@ impl Picture {
             row,
             filter_row,
             hints,
+            search,
             prepared,
             ..
         } = scratch;
         row.resize(cols, Block::default());
         row.fill(Block::default());
-        let check_intra = job.b_prediction.intra8x8 && job.rdo.is_some() && job.role.is_none();
-        let filter = job.b_prediction.deblock && job.role.is_none();
+        let check_intra = job.b_prediction.intra8x8 && job.rdo.is_some();
+        let filter = job.b_prediction.deblock;
         if check_intra {
             self.y.angular = job.angular;
             self.y.intra_satd = job.intra_satd;
@@ -617,6 +685,19 @@ impl Picture {
             }
         }
         let mut pending = [Default::default(); 4];
+        let translation = if job.search.strategy == MotionSearch::Coupled && job.qp < 51 {
+            future.translation().map(|v| {
+                // The right child starts at the midpoint, but the future
+                // P picture describes the full anchor interval.
+                if job.branch == crate::Branch::Right {
+                    midpoint(v)[0]
+                } else {
+                    v
+                }
+            })
+        } else {
+            None
+        };
         let mut corner = [None; 2];
         if job.prepare {
             self.local_hints.fill(None);
@@ -629,9 +710,18 @@ impl Picture {
                 if !ready {
                     pair[0] = shift(past);
                 }
-                pair[1] = shift(future);
+                // A coupled search derives its backward seed from list 0.
+                pair[1] = if job.search.strategy == MotionSearch::Coupled
+                    && (job.branch != crate::Branch::Middle || translation.is_some())
+                {
+                    Mv::default()
+                } else {
+                    shift(future)
+                };
                 *slot = pair[0];
             }
+            self.guides.clear();
+            search.prepare(self, planes[0], [past, future], job.branch, distances);
         }
         // A reference midpoint carries list-0 motion to its past
         // anchor. Clear the previous spans when a buffer changes role.
@@ -643,17 +733,37 @@ impl Picture {
         };
         let temporal_scale = job.temporal_scale();
         let temporal = temporal_scale.is_some();
+        let independent = job.search.strategy != MotionSearch::Local;
+        let fast = job.search.strategy.projected();
+        let strategy = match job.search.strategy {
+            MotionSearch::Coupled
+                if job.branch == crate::Branch::Middle && translation.is_none() =>
+            {
+                MotionSearch::Projected
+            }
+            other => other,
+        };
+        let coupled = strategy == MotionSearch::Coupled;
+        // With flat, implicitly weighted B pictures we can use the
+        // CABAC motion prices and residual gate of Thorough without
+        // paying for its second P search on each anchor.
+        let b_costs = match job.search.strategy {
+            MotionSearch::Hierarchical if job.weighted_p && self.recording_rdo => {
+                MotionSearch::Thorough
+            }
+            other => other,
+        };
+        let price_motion =
+            job.rdo.is_some() && matches!(b_costs, MotionSearch::Thorough | MotionSearch::Coupled);
         let metric = if job.search.paired_rms {
             Metric::Rms(self.y.dsp)
         } else {
             Metric::Sad(self.y.dsp)
         };
-        let probe = job.b_prediction.spatial_probe_percent.filter(|_| {
-            !temporal
-                && job.rdo.is_some()
-                && job.branch == crate::Branch::Flat
-                && job.role.is_none()
-        });
+        let probe = job
+            .b_prediction
+            .spatial_probe_percent
+            .filter(|_| !temporal && job.rdo.is_some());
         let mut changed = false;
         let mut quant = None;
         let mut trial = LumaTrial::default();
@@ -698,6 +808,16 @@ impl Picture {
             let predictor = [0, 1].map(|l| Mv::median(candidates.map(|v| v[l])));
             let active = [0, 1].map(|l| candidates.iter().any(|v| v[l].is_some()));
             let colocated = future.motion[idx];
+            // For the right child the P motion spans both halves. The
+            // child's list 0 starts at the midpoint instead. Only scale
+            // the search seed. Spatial direct needs the original field.
+            let seed = colocated.map(|field| {
+                if job.branch == crate::Branch::Right {
+                    midpoint(field[0])[0]
+                } else {
+                    field[0]
+                }
+            });
             let mut direct = if temporal {
                 None
             } else {
@@ -706,7 +826,7 @@ impl Picture {
                     active,
                     colocated,
                     future.meta[idx].reference != 0,
-                    job.branch != crate::Branch::Left && future.fine(idx).is_none(),
+                    future.fine(idx).is_none(),
                     probe.is_some(),
                 )
             };
@@ -741,7 +861,10 @@ impl Picture {
                 changed = false;
                 continue;
             }
+            let prices = price_motion
+                .then(|| cabac.motion_prices(neighbours, [left.delta[1], top.delta[2]], price));
             let rates = MotionCost {
+                prices: prices.as_ref(),
                 metric,
                 predictor,
                 direct,
@@ -757,27 +880,102 @@ impl Picture {
             let inferred = temporal_scale.and_then(|scale| {
                 trial.temporal_prediction([past, future], [x, y], idx, metric, scale, mix)
             });
-            let (mut selected, mut cost, pair) = if inferred
+            // A cheap inferred vector can end both list searches. It
+            // is still tested for residual energy in every component.
+            let mut spatial_direct = None;
+            let quick = if fast {
+                let [a, b] = predictor;
+                let reversible = (a.0 + b.0).abs() + (a.1 + b.1).abs() <= 3;
+                let limit = if job.search.strategy == MotionSearch::Coupled && job.qp == 51 {
+                    // AQ has no headroom left anywhere in the picture.
+                    // Explicit motion now competes with the entire residual
+                    // budget. Reserve the tighter bound for reference B.
+                    let allowance = match (coupled, reversible) {
+                        (true, true) => 112,
+                        (true, false) => 80,
+                        (false, true) => 70,
+                        (false, false) => 50,
+                    };
+                    price.min(80) * allowance
+                } else if coupled {
+                    // For a disposable residual, use the actual quantization
+                    // step. Allow more error when the two predictors cancel.
+                    price * if reversible { 80 } else { 44 }
+                } else {
+                    // Round the capped allowance down to whole bits.
+                    price * (44 * rates.price / price)
+                };
+                // Cap the extra Direct allowance at the motion bit price.
+                // Using the full quantizer here can wipe out weak motion
+                // at low rates. Reference B has a tighter residual bound.
+                let limit = if translation.is_some() {
+                    let allowance = match (job.branch == crate::Branch::Middle, reversible) {
+                        (true, true) => 120,
+                        (true, false) => 67,
+                        (false, true) => 160,
+                        (false, false) => 90,
+                    };
+                    limit.max(price.min(12) * allowance)
+                } else {
+                    limit
+                };
+                if let Some(p) = &inferred {
+                    (p.cost <= limit).then_some((p.pair.mv.map(Some), p.cost, p.pair.pixels[2]))
+                } else {
+                    direct.and_then(|mv| {
+                        let pixels =
+                            Pair::spatial_prediction(None, [past, future], [x, y], mv, mix)?;
+                        let cost = metric.error(&trial.src, &pixels);
+                        spatial_direct = Some((pixels, cost));
+                        (cost <= limit).then_some((mv, cost, pixels))
+                    })
+                }
+            } else {
+                None
+            };
+            let (mut selected, mut cost, pair) = if let Some((mv, cost, pixels)) = quick {
+                trial.pred = pixels;
+                direct = Some(mv);
+                (mv, cost, None)
+            } else if inferred
                 .as_ref()
                 .is_some_and(|probe| probe.cost <= rates.price * u32::from(rates.tuning.early_exit))
             {
                 let probe = inferred.unwrap();
                 trial.pred = probe.pair.pixels[2];
                 direct = Some(probe.pair.mv.map(Some));
-                (probe.pair.mv.map(Some), probe.cost, probe.pair)
+                (probe.pair.mv.map(Some), probe.cost, Some(probe.pair))
             } else {
-                let (mut selected, mut cost, mut pair) = trial.choose(
-                    [past, future],
-                    [x, y],
-                    idx,
-                    hints[x / super::motion::STRIP],
-                    rates,
-                    inferred.as_ref().map(|p| &p.pair),
-                );
-                // A newly exposed block may match only the future anchor.
-                // In Recording, search both lists when the initial error
-                // justifies the cost of signalling different motion.
-                if cost > u32::from(job.b_prediction.local_search) * 256
+                let cached = inferred.as_ref().map(|p| &p.pair);
+                let (mut selected, mut cost, mut pair) = if independent {
+                    search.choose(
+                        &mut trial,
+                        search::BlockSearch {
+                            refs: [past, future],
+                            xy: [x, y],
+                            translation,
+                            seed: seed.unwrap_or_default(),
+                            strategy,
+                            rates,
+                            hints,
+                        },
+                        cached,
+                    )
+                } else {
+                    trial.choose(
+                        [past, future],
+                        [x, y],
+                        seed.unwrap_or_default(),
+                        hints[x / super::motion::STRIP],
+                        rates,
+                        cached,
+                    )
+                };
+                // A strip cannot describe a turning object. When the score
+                // exceeds the per-sample threshold, search list 0 and use the
+                // anchor displacement to infer a corresponding list 1 candidate.
+                if !independent
+                    && cost > u32::from(job.b_prediction.local_search) * 256
                     && (!self.recording_rdo || cost > 128 * rates.price)
                 {
                     let mv = self
@@ -804,11 +1002,17 @@ impl Picture {
                         }
                         backward
                     } else {
-                        colocated.map_or(predictor[1], |v| mv.minus(v[0]))
+                        seed.map_or(predictor[1], |v| mv.minus(v))
                     };
                     let saved = trial.pred;
-                    let (candidate, revised, local_pair) =
-                        trial.choose([past, future], [x, y], idx, [mv, other], rates, Some(&pair));
+                    let (candidate, revised, local_pair) = trial.choose(
+                        [past, future],
+                        [x, y],
+                        seed.unwrap_or_default(),
+                        [mv, other],
+                        rates,
+                        Some(&pair),
+                    );
                     if revised < cost {
                         selected = candidate;
                         pair = local_pair;
@@ -825,21 +1029,28 @@ impl Picture {
                     cost = probe.cost;
                     direct = Some(selected);
                 }
-                (selected, cost, pair)
+                (selected, cost, Some(pair))
             };
             // A jointly good average may lose both single-list searches.
             // Keep their pixels available for the later split trial.
             if let (Some(percent), Some(motion)) = (probe, direct)
                 && motion != selected
                 && cost > 0
-                && let Some(pixels) = pair.spatial_prediction([past, future], [x, y], motion)
+                && let Some((pixels, error)) = spatial_direct.or_else(|| {
+                    let pixels = Pair::spatial_prediction(
+                        pair.as_ref(),
+                        [past, future],
+                        [x, y],
+                        motion,
+                        mix,
+                    )?;
+                    Some((pixels, metric.error(&trial.src, &pixels)))
+                })
+                && error * 100 <= cost * u32::from(percent)
             {
-                let error = metric.error(&trial.src, &pixels);
-                if error * 100 <= cost * u32::from(percent) {
-                    selected = motion;
-                    cost = error;
-                    trial.pred = pixels;
-                }
+                selected = motion;
+                cost = error;
+                trial.pred = pixels;
             }
             // Direct and skipped blocks contribute zero MVD to CABAC
             // contexts, while motion prediction still needs both vectors.
@@ -857,8 +1068,13 @@ impl Picture {
                 delta: [delta; 4],
             };
             let mut whole_direct = direct == Some(selected);
+            // A temporal slice can signal four distinct vector pairs with
+            // one Direct or Skip. A partition trial would reuse different
+            // single-vector pixels, so keep only the better whole candidate.
+            let mut projected = false;
             if let Some(scale) = temporal_scale
-                && self.recording_rdo
+                && job.weighted_p
+                && (self.recording_rdo || rates.tuning.temporal_8x8)
                 && cost > 0
                 && let Some(field) = colocated
                 && field != [field[0]; 4]
@@ -872,16 +1088,36 @@ impl Picture {
                     cost = error;
                     trial.pred = pixels;
                     whole_direct = true;
+                    projected = true;
                     block = Block {
                         mv,
                         delta: [[Some(Mv::default()); 2]; 4],
                     };
                 }
+            } else if temporal
+                && !job.weighted_p
+                && rates.tuning.temporal_8x8
+                && !whole_direct
+                && let Some((tiles, pixels, score)) =
+                    trial.midpoint_quadrants([past, future], [x, y], idx, metric)
+                && score <= cost
+            {
+                trial.pred = pixels;
+                block = tiles;
+                cost = score;
+                whole_direct = true;
+                projected = true;
             }
             let whole = block;
             let mut whole_pixels = None;
             let mut shape = Shape::Whole;
-            if let Some(extra) = rates.tuning.partition_cost
+            // Reserve the split and spatial RDO trials for predictions
+            // whose residual is large at this block's quantizer.
+            let contested = !coupled || cost > price * 150;
+            if contested
+                && !projected
+                && let Some(pair) = &pair
+                && let Some(extra) = rates.tuning.partition_cost
                 && cost > rates.price * (u32::from(extra) + u32::from(rates.tuning.single))
             {
                 let search = SplitSearch {
@@ -890,7 +1126,7 @@ impl Picture {
                     extra,
                 };
                 let saved = trial.pred;
-                if let Some((split, winner)) = search.choose(&mut trial, &pair, cost) {
+                if let Some((split, winner)) = search.choose(&mut trial, pair, cost) {
                     if job.rdo.is_some() {
                         whole_pixels = Some(saved);
                     }
@@ -907,7 +1143,9 @@ impl Picture {
             // spatial and inter activity in the same SATD units. The four
             // means only screen the trial. Intra uses reconstructed edges.
             let intra_rate = u32::from(crate::tuning::IntraProbe::default().bits) * price;
-            let mut intra = check_intra
+            let mut intra = contested
+                && check_intra
+                && pair.is_some()
                 && qp >= 12
                 && whole_pixels.is_none()
                 && cost > intra_rate
@@ -926,6 +1164,7 @@ impl Picture {
             // from direct even if the original prediction could skip.
             let mut explicit = false;
             if self.recording_rdo
+                && let Some(pair) = &pair
                 && whole_pixels.is_none()
                 && cost > rates.price * 48
                 && let Some((other, i)) =
@@ -938,11 +1177,33 @@ impl Picture {
             }
             // Compare reconstructed YUV and the CABAC interval from the
             // same committed neighbours. Replay the challenger only on a win.
+            let empty = !intra
+                && !projected
+                && shape == Shape::Whole
+                && whole_pixels.is_none()
+                && projected::Limit::for_block(
+                    b_costs,
+                    job.branch == crate::Branch::Middle,
+                    cost,
+                    qp,
+                )
+                .is_some_and(|limit| {
+                    self.accept_prediction(
+                        [past, future],
+                        planes,
+                        [x, y],
+                        &trial,
+                        (selected, mix),
+                        limit,
+                    )
+                });
             let challenger = (shape, block, intra, explicit);
             let mut other_score = None;
             let measure = whole_pixels.is_some();
-            // The 8×8 inverse transform adds directly to trial.pred.
-            let mut other_pixels = (measure && !intra && self.recording_rdo).then_some(trial.pred);
+            // The 8×8 inverse transform writes reconstructed samples over
+            // the prediction. A split winner needs its original predictor
+            // if we replay it after scoring the unsplit alternative.
+            let mut other_pixels = (measure && !intra).then_some(trial.pred);
             let compete = |picture: &Picture, bits: u64| {
                 if picture.recording_rdo {
                     // Recording applies a positive QP offset to B pictures.
@@ -954,8 +1215,28 @@ impl Picture {
                 }
             };
             let start = if measure { cabac.position(w) } else { 0 };
-            let saved = (measure || whole_direct).then(|| cabac.clone());
+            let saved = (measure || whole_direct && !empty).then(|| cabac.clone());
             loop {
+                if empty {
+                    let mut syntax = cabac.writer(w);
+                    syntax.b_skip(neighbours, whole_direct);
+                    if !whole_direct {
+                        syntax.b_inter(
+                            neighbours,
+                            shape,
+                            &block.delta,
+                            [&left.delta, &top.delta],
+                            false,
+                        );
+                        syntax.pattern(neighbours, 0);
+                        all_skip = false;
+                    }
+                    self.meta[idx] = Meta {
+                        skip: whole_direct,
+                        ..Default::default()
+                    };
+                    break;
+                }
                 let probing = whole_pixels.is_some();
                 let can_skip = !intra && shape == Shape::Whole && whole_direct && !explicit;
                 let inferred = can_skip && job.rdo.is_some();
@@ -995,7 +1276,7 @@ impl Picture {
                             } else {
                                 super::Basis::Auto
                             },
-                            refine: false,
+                            refine: !intra && job.rdo.is_some() && job.b_prediction.inter_trellis,
                             qp,
                             p_slice: false,
                             neighbours,
@@ -1068,8 +1349,6 @@ impl Picture {
                             self.y.modes[i..i + 4].fill(2);
                         }
                         intra = false;
-                    } else if !self.recording_rdo {
-                        other_pixels = Some(trial.pred);
                     }
                     explicit = false;
                     trial.pred = pixels;
@@ -1099,7 +1378,15 @@ impl Picture {
                 }
                 break;
             }
-            self.motion[idx] = block.mv[0][0].map(|_| block.mv.map(|m| m[0].unwrap_or_default()));
+            // A reference B may use different lists in each quadrant.
+            // Preserve the collocated zero test for its left child. A
+            // list 1-only vector points forward, so reverse it when
+            // seeding backward search. Its absolute components are exact.
+            self.motion[idx] = if job.branch == crate::Branch::Middle {
+                (!self.meta[idx].b_intra).then(|| block.backward())
+            } else {
+                block.mv[0][0].map(|_| block.mv.map(|m| m[0].unwrap_or_default()))
+            };
             row[col] = block;
             changed = self.meta[idx].pattern != 0 && qp != prior;
             if changed {
@@ -1137,13 +1424,13 @@ impl Picture {
     }
 }
 
-struct SplitSearch {
+struct SplitSearch<'a> {
     edges: Edges,
-    rates: MotionCost,
+    rates: MotionCost<'a>,
     extra: u8,
 }
 
-impl SplitSearch {
+impl SplitSearch<'_> {
     // Reuse both list winners, even if the whole block chose one direction.
     // Measure the three directions once per quadrant and reuse for all shapes.
     fn choose(
@@ -1244,9 +1531,9 @@ impl LumaTrial {
         &mut self,
         refs: [&Picture; 2],
         [x, y]: [usize; 2],
-        idx: usize,
+        seed: Mv,
         hint: [Mv; 2],
-        rates: MotionCost,
+        rates: MotionCost<'_>,
         cached: Option<&Pair>,
     ) -> (Motion, u32, Pair) {
         let mut pred = [[[0u8; 16]; 16]; 2];
@@ -1261,10 +1548,10 @@ impl LumaTrial {
             predictor,
             direct,
             tuning,
+            ..
         } = rates;
         let mut errors = [None; 2];
         let mut scores = [0; 2];
-        let seed = refs[1].motion[idx].map(|m| m[0]).unwrap_or_default();
         for l in 0..2 {
             let r = refs[l];
             let div = (distances[0] + distances[1]) as i32;
@@ -1273,6 +1560,7 @@ impl LumaTrial {
             } else {
                 -(distances[1] as i32)
             };
+            let idx = y / 16 * (r.y.stride / 16) + x / 16;
             let mut candidates = [Mv::default(); 12];
             candidates[..4].copy_from_slice(&[
                 predictor[l],
@@ -1365,17 +1653,51 @@ impl LumaTrial {
             _ => metric.quadrants(&self.src, &pair.pixels[2]),
         };
         pair.errors = [errors[0], errors[1], Some(blend)];
+        self.combine(rates, pair, scores, rate)
+    }
+
+    fn combine(
+        &mut self,
+        rates: MotionCost<'_>,
+        pair: Pair,
+        scores: [u32; 2],
+        rate: [u32; 2],
+    ) -> (Motion, u32, Pair) {
+        let vectors = pair.mv;
+        self.pred = pair.pixels[2];
         let single = [[Some(vectors[0]), None], [None, Some(vectors[1])]];
-        let uni_cost = [0, 1].map(|i| scores[i] + rates.direction(single[i]));
-        let uni = usize::from(uni_cost[1] < uni_cost[0]);
         let both = vectors.map(Some);
-        let bi = blend.iter().sum::<u32>() + rate[0] + rate[1] + rates.direction(both);
-        if bi <= uni_cost[uni] {
-            self.pred = pair.pixels[2];
+        let modes = [single[0], single[1], both];
+        // Replace the independent searches' proxy vector costs. An
+        // exact Direct match needs neither a list nor motion deltas.
+        let syntax = if let Some(prices) = rates.prices {
+            let mut bits = prices.estimate([0, 1].map(|i| vectors[i].minus(rates.predictor[i])));
+            for (cost, mode) in bits.iter_mut().zip(modes) {
+                if Some(mode) == rates.direct {
+                    *cost = 0;
+                }
+            }
+            bits
+        } else {
+            let [a, b] = rate;
+            [
+                a + rates.direction(single[0]),
+                b + rates.direction(single[1]),
+                a + b + rates.direction(both),
+            ]
+        };
+        let cost = [0, 1].map(|i| scores[i] - rate[i] + syntax[i]);
+        let uni = usize::from(cost[1] < cost[0]);
+        let bi = pair
+            .quadrants(2, &self.src, rates.metric)
+            .iter()
+            .sum::<u32>()
+            + syntax[2];
+        if bi <= cost[uni] {
             (both, bi, pair)
         } else {
             self.pred = pair.pixels[uni];
-            (single[uni], uni_cost[uni], pair)
+            (single[uni], cost[uni], pair)
         }
     }
 }
@@ -1459,6 +1781,7 @@ mod tests {
         let both = mv.map(Some);
         let mut pair = Pair::new(mv, [[[0; 16]; 16]; 2], Mix::EVEN);
         let rates = MotionCost {
+            prices: None,
             metric: Metric::Sad(DspFns::scalar()),
             tuning: Default::default(),
             predictor: [Mv(1, 2), Mv(-1, 1)],
@@ -1608,6 +1931,26 @@ mod tests {
     }
 
     #[test]
+    fn reference_midpoint_preserves_direction_per_quadrant() {
+        let block = Block {
+            mv: [
+                [Some(Mv(1, -1)), None],
+                [None, Some(Mv(1, 1))],
+                [Some(Mv(0, 0)), Some(Mv(8, 0))],
+                [None, Some(Mv(-5, 2))],
+            ],
+            ..Block::default()
+        };
+        let field = block.backward();
+        assert_eq!(field, [Mv(1, -1), Mv(-1, -1), Mv(0, 0), Mv(5, -2)]);
+        // The bottom-right motion rules out a whole-block zero override.
+        assert_eq!(
+            spatial_motion([Mv(4, 0); 2], [true; 2], Some(field), false, true, true),
+            None
+        );
+    }
+
+    #[test]
     fn spatial_motion_preserves_list_availability_and_checks_all_quadrants() {
         let predicted = [Mv(8, 0), Mv(-4, 2)];
         let small = [Mv(-1, 1); 4];
@@ -1648,7 +1991,9 @@ mod tests {
         past.y.pixels.fill(10);
         future.y.pixels.fill(111);
         let pair = Pair::new([Mv(0, 0); 2], [[[10; 16]; 16], [[111; 16]; 16]], Mix::EVEN);
-        let predict = |a, b| pair.spatial_prediction([&past, &future], [0, 0], [a, b]);
+        let predict = |a, b| {
+            Pair::spatial_prediction(Some(&pair), [&past, &future], [0, 0], [a, b], Mix::EVEN)
+        };
         assert_eq!(
             predict(Some(Mv(0, 0)), Some(Mv(4, 0))),
             Some([[61; 16]; 16])
@@ -1761,6 +2106,59 @@ mod tests {
     }
 
     #[test]
+    fn mixed_midpoint_projects_each_quadrant_and_guards_reference_margins() {
+        let size = Video {
+            width: 48.try_into().unwrap(),
+            height: 48.try_into().unwrap(),
+        };
+        let mut past = Picture::new(size, DspFns::scalar());
+        let mut future = Picture::new(size, DspFns::scalar());
+        for (i, v) in past.y.pixels.iter_mut().enumerate() {
+            *v = (2 * (i % 48) + 2 * (i / 48)) as u8;
+        }
+        future.y.pixels.fill(1);
+        let trial = LumaTrial::default();
+        let field = [Mv(8, 0), Mv(0, -8), Mv(-16, 0), Mv(0, 16)];
+        future.motion[4] = Some(field);
+        let probe = |r: &Picture| {
+            trial.midpoint_quadrants([&past, r], [16, 16], 4, Metric::Sad(DspFns::detect()))
+        };
+        let (block, pixels, cost) = probe(&future).unwrap();
+        assert_eq!(block.mv, field.map(|mv| midpoint(mv).map(Some)));
+        assert_eq!(block.delta, [[Some(Mv::default()); 2]; 4]);
+        let expected = std::array::from_fn(|y| {
+            std::array::from_fn(|x| {
+                let shift = [1, -1, -2, 2][y / 8 * 2 + x / 8];
+                (33 + (x + y) as i32 + shift) as u8
+            })
+        });
+        assert_eq!(pixels, expected);
+        assert_eq!(
+            cost,
+            Metric::Sad(DspFns::detect()).error(&trial.src, &expected)
+        );
+        future.meta[4].reference = 1;
+        assert!(probe(&future).is_none());
+        future.meta[4].reference = 0;
+        future.meta[4].fine = 1;
+        assert!(probe(&future).is_none());
+        future.meta[4].fine = 0;
+        future.motion[4] = Some([Mv::default(); 4]);
+        assert!(probe(&future).is_none());
+        future.motion[0] = Some([Mv(1, 0), Mv::default(), Mv::default(), Mv::default()]);
+        let corner = |r: &Picture| {
+            trial.midpoint_quadrants([&past, r], [0, 0], 0, Metric::Sad(DspFns::detect()))
+        };
+        assert!(corner(&future).is_some());
+        future.motion[0].as_mut().unwrap()[0] = Mv(2, 0);
+        assert!(corner(&future).is_none());
+        future.motion[0].as_mut().unwrap()[0] = Mv(0, -1);
+        assert!(corner(&future).is_some());
+        future.independent = true;
+        assert!(corner(&future).is_none());
+    }
+
+    #[test]
     fn rms_weights_localized_errors_more_than_uniform_residuals() {
         let rms = Metric::Rms(DspFns::detect());
         let blank = [[0; 16]; 16];
@@ -1790,6 +2188,7 @@ mod tests {
             edges,
             extra: 8,
             rates: MotionCost {
+                prices: None,
                 metric: Metric::Sad(DspFns::detect()),
                 predictor: [zero; 2],
                 direct: None,
@@ -1836,6 +2235,7 @@ mod tests {
         let refs = [&anchor, &anchor];
         let phase = Mv(1, 0);
         let rates = MotionCost {
+            prices: None,
             metric: Metric::Sad(DspFns::scalar()),
             predictor: [phase; 2],
             direct: None,
@@ -1849,7 +2249,10 @@ mod tests {
         let cached = Pair::new([phase; 2], [pixels; 2], Mix::EVEN);
         let mut trial = LumaTrial::default();
         let choose = |trial: &mut LumaTrial, cache| {
-            trial.choose(refs, [0, 0], 0, [phase; 2], rates, cache).2.mv
+            trial
+                .choose(refs, [0, 0], Mv::default(), [phase; 2], rates, cache)
+                .2
+                .mv
         };
         assert_eq!(choose(&mut trial, None), [Mv::default(); 2]);
         assert_eq!(choose(&mut trial, Some(&cached)), [Mv::default(); 2]);
@@ -1873,6 +2276,7 @@ mod tests {
         let right = Mv(4, 0);
         let mut trial = LumaTrial::default();
         let mut rates = MotionCost {
+            prices: None,
             metric: Metric::Sad(DspFns::detect()),
             predictor: [zero; 2],
             direct: None,
@@ -1883,21 +2287,23 @@ mod tests {
         };
         rates.tuning.early_exit = 0;
         rates.tuning.non_direct = 1;
-        let (_, _, tied) = trial.choose(refs, [0, 0], 0, [right; 2], rates, None);
+        let (_, _, tied) = trial.choose(refs, [0, 0], Mv::default(), [right; 2], rates, None);
         assert_eq!(tied.mv, [zero; 2]);
         rates.direct = Some([Some(right), None]);
-        let (_, _, direct) = trial.choose(refs, [0, 0], 0, [right; 2], rates, Some(&tied));
+        let (_, _, direct) =
+            trial.choose(refs, [0, 0], Mv::default(), [right; 2], rates, Some(&tied));
         assert_eq!(direct.mv, [right, zero]);
 
         for metric in [Metric::Sad(DspFns::detect()), Metric::Rms(DspFns::detect())] {
             rates.metric = metric;
-            let (selected, cost, pair) = trial.choose(refs, [0, 0], 0, [right; 2], rates, None);
+            let (selected, cost, pair) =
+                trial.choose(refs, [0, 0], Mv::default(), [right; 2], rates, None);
             let saved = trial.pred;
             for (dir, pixels) in pair.pixels.iter().enumerate() {
                 assert_eq!(pair.errors[dir], Some(metric.quadrants(&trial.src, pixels)));
             }
             let (again, price, reused) =
-                trial.choose(refs, [0, 0], 0, [right; 2], rates, Some(&pair));
+                trial.choose(refs, [0, 0], Mv::default(), [right; 2], rates, Some(&pair));
             assert_eq!((again, price, reused.mv), (selected, cost, pair.mv));
             assert_eq!(trial.pred, saved);
             assert_eq!(reused.errors, pair.errors);
@@ -1924,6 +2330,7 @@ mod tests {
                 ..Default::default()
             };
             let rates = MotionCost {
+                prices: None,
                 metric: Metric::Sad(DspFns::detect()),
                 predictor,
                 direct,
@@ -1932,7 +2339,14 @@ mod tests {
                 distances: [1, 1],
                 mix: Mix::EVEN,
             };
-            let (selected, _, _) = trial.choose([&past, future], [0, 0], 0, predictor, rates, None);
+            let (selected, _, _) = trial.choose(
+                [&past, future],
+                [0, 0],
+                future.motion[0].unwrap_or_default()[0],
+                predictor,
+                rates,
+                None,
+            );
             assert_eq!(selected, expected);
             assert_eq!(trial.pred, trial.src);
         };

@@ -23,7 +23,7 @@ CATEGORIES = ("game", "camera", "screen", "animation", "cgi", "avatar", "composi
 NAME = r"[a-z0-9][a-z0-9_-]*"
 SOURCES = {
     "youtube": r"[A-Za-z0-9_-]{11}",
-    "aom": r"(?:a2_2k|b1_syn|b2_scc)/[A-Za-z0-9_-]+\.y4m",
+    "aom": r"(?:a2_2k|a3_720p|b1_syn|b2_scc)/[A-Za-z0-9_-]+\.y4m",
     "xiph": r"(?:twitch/)?[A-Za-z0-9_-]+\.y4m",
     "wikimedia": r"[\w(【『][\w.,!&'();’–【】『』、！-]*\.webm",
 }

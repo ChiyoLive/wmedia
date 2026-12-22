@@ -64,6 +64,11 @@ class JoinTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "missing"):
                     self.collect()
         self.assertEqual(len(self.collect()[0]), 10)
+        split = extra.rename(self.folder / "extension-dev.csv")
+        self.assertEqual(len(self.collect()[0]), 10)
+        split.rename(self.folder / "extension-regression.csv")
+        with self.assertRaisesRegex(ValueError, "extension"):
+            self.collect()
 
     def test_quality_rejects_timed_data(self):
         self.data[self.missing]["wall_fps"] = 125

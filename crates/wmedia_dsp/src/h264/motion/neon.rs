@@ -13,6 +13,7 @@ pub(super) static TABLE: DspFns = DspFns {
     quadrants: None,
     cross: None,
     luma: predict,
+    luma8: Some(predict8),
     chroma,
     chroma_mb: Some(chroma_mb),
     chroma_levels: chroma_levels::<false>,
@@ -38,6 +39,8 @@ pub(super) static TABLE: DspFns = DspFns {
     integer16,
     fractional_sad: sad,
     variance: super::variance,
+    gradients: gradient_products,
+    quadrant_variance: super::quadrant_variance,
     block_error: None,
     luma_cross: Some(luma_cross),
     diamond_costs: Some(diamond_costs),
@@ -49,10 +52,100 @@ pub(super) static TABLE: DspFns = DspFns {
 
 pub(super) static DOT: DspFns = DspFns {
     variance: dot_variance,
+    quadrant_variance: dot_quadrant_variance,
     block_error: Some(block_error),
     rms_mb: dot_rms,
     ..TABLE
 };
+
+fn gradient_products(src: &super::Luma16, pred: &super::Luma16, sparse: bool) -> [[i32; 5]; 4] {
+    // SAFETY: TABLE requires NEON. Both inputs are complete 16×16 blocks.
+    unsafe { gradient_rows(src, pred, sparse) }
+}
+
+#[target_feature(enable = "neon")]
+unsafe fn gradient_rows(src: &super::Luma16, pred: &super::Luma16, sparse: bool) -> [[i32; 5]; 4] {
+    let masks = if sparse {
+        [[-1i16, 0, -1, 0, -1, 0, 0, 0], [0, -1, 0, -1, 0, -1, 0, 0]]
+    } else {
+        [[-1i16, -1, -1, -1, -1, -1, 0, 0]; 2]
+    };
+    // SAFETY: each mask holds eight signed lanes.
+    let masks = masks.map(|p| unsafe { vld1q_s16(p.as_ptr()) });
+    let zero = vdupq_n_s16(0);
+    std::array::from_fn(|q| {
+        let x = q % 2 * 8;
+        let y = q / 2 * 8;
+        let row = |j: usize| {
+            // SAFETY: each 8×8 tile is entirely within the input
+            // blocks. j ranges from 0 to 7 and x is either 0 or 8.
+            let a = unsafe { vld1_u8(src[y + j][x..].as_ptr()) };
+            let b = unsafe { vld1_u8(pred[y + j][x..].as_ptr()) };
+            (
+                vreinterpretq_s16_u16(vaddl_u8(a, b)),
+                vreinterpretq_s16_u16(vsubl_u8(a, b)),
+            )
+        };
+        let mut top = row(0).0;
+        let mut mid = row(1);
+        let mut sums = [vdupq_n_s32(0); 5];
+        for j in 0..6 {
+            let bot = row(j + 2);
+            let half = |v| {
+                // Truncate signed halves toward zero, as in the scalar path.
+                let value = vshrq_n_s16::<1>(vsubq_s16(v, vshrq_n_s16::<15>(v)));
+                vandq_s16(value, masks[j & 1])
+            };
+            let dx = half(vsubq_s16(vextq_s16::<2>(mid.0, zero), mid.0));
+            let dy = half(vextq_s16::<1>(vsubq_s16(bot.0, top), zero));
+            let dt = vextq_s16::<1>(mid.1, zero);
+            for (sum, (a, b)) in
+                sums.iter_mut()
+                    .zip([(dx, dx), (dx, dy), (dy, dy), (dx, dt), (dy, dt)])
+            {
+                let low = vmlal_s16(*sum, vget_low_s16(a), vget_low_s16(b));
+                *sum = vmlal_high_s16(low, a, b);
+            }
+            top = mid.0;
+            mid = bot;
+        }
+        sums.map(|s| vaddvq_s32(s))
+    })
+}
+
+fn dot_quadrant_variance(p: Plane8<'_>) -> [u32; 4] {
+    if p.width != 16 || p.height != 16 {
+        return super::quadrant_variance(p);
+    }
+    // SAFETY: DOT requires dot product support. Plane8 validates all
+    // 16 bytes of each row, including the final unpadded row.
+    unsafe { quadrant_variance_rows(p) }
+}
+
+#[target_feature(enable = "dotprod")]
+unsafe fn quadrant_variance_rows(p: Plane8<'_>) -> [u32; 4] {
+    let half = |start| {
+        let mut sums = vdupq_n_u16(0);
+        let mut squares = vdupq_n_u32(0);
+        for y in start..start + 8 {
+            // SAFETY: start is 0 or 8 and each row contains 16 bytes.
+            let row = unsafe { vld1q_u8(p.data.as_ptr().add(y * p.stride)) };
+            sums = vpadalq_u8(sums, row);
+            squares = vdotq_u32(squares, row, row);
+        }
+        (vpaddlq_u16(sums), squares)
+    };
+    let (top, a) = half(0);
+    let (bottom, b) = half(8);
+    let sums = vpaddq_u32(top, bottom);
+    let squares = vpaddq_u32(a, b);
+    // Each lane is a complete quadrant. Both products fit in 28 bits.
+    let result = vmlsq_u32(vshlq_n_u32::<6>(squares), sums, sums);
+    let mut out = [0; 4];
+    // SAFETY: a single vector exactly fills this array.
+    unsafe { vst1q_u32(out.as_mut_ptr(), result) };
+    out
+}
 
 fn dot_variance(p: Plane8<'_>) -> u32 {
     if p.width != 16 || p.height != 16 {
@@ -716,6 +809,19 @@ fn mixed_rows(
         left.copy_within(1.., 0);
         right.copy_within(1.., 0);
     }
+}
+
+fn predict8(r: Window<'_>) -> super::Pixels8 {
+    // SAFETY: the table is selected after feature detection. The caller
+    // has checked the 13×13 footprint, including the last filter tap.
+    unsafe { rows8(r) }
+}
+
+#[target_feature(enable = "neon")]
+fn rows8(r: Window<'_>) -> super::Pixels8 {
+    std::array::from_fn(|y| {
+        vget_lane_u64::<0>(vreinterpret_u64_u8(row::<8>(r, 0, y))).to_le_bytes()
+    })
 }
 
 fn predict_mb(r: Window<'_>, dst: &mut super::Luma16) {

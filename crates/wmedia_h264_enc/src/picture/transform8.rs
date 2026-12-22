@@ -190,7 +190,7 @@ impl super::Component {
         trial: &mut LumaTrial,
         origin: [usize; 2],
         qp: u8,
-        (price, residual): (u32, Option<Price<'_>>),
+        (price, trellis): (u32, Option<Price<'_>>),
         levels: &mut [[i32; 64]; 4],
         modes: &mut [Option<u8>],
     ) -> u8 {
@@ -277,7 +277,7 @@ impl super::Component {
                 block,
                 q,
                 false,
-                residual.map(|p| (p, true)),
+                trellis.map(|p| (p, true)),
             ) {
                 pattern |= 1 << q;
             }

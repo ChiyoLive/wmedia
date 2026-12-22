@@ -63,6 +63,15 @@ uv run --no-sync python "$B/tools/corpus.py" verify "$M" --split dev
 - [Glass Half](https://media.xiph.org/video/aomctc/test_set/b1_syn/GlassHalf_1920x1080p_24p_8bit_420_Copyright.txt)，作者 Ton Roosendaal，© Blender Cloud，24 fps，[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。
 - [Scene Composition 1](https://media.xiph.org/video/aomctc/test_set/b2_scc/SceneComposition_1.txt)，© Yu-Chen Sun，15 fps，[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。
 
+### 实拍开发复核
+
+独立的[清单](camera-dev.csv)和[锁文件](camera-dev.lock.csv)新增 4 段来自不同作品的 AOM 实拍素材。沿用运动集流程，设置 `M="$B/datasets/camera-dev.csv"` 并使用新的输出目录。每段取开头 120 帧，保留原始分辨率和帧率。先冻结候选配置再看结果，与运动集、长窗口分开报告，此后按开发数据处理。仓库仅分发元数据。
+
+- [Kristen and Sara](https://media.xiph.org/video/aomctc/test_set/a3_720p/KristenAndSara_1280x720_60_Copyright.txt)，作者 Vidyo，720p60，公有领域。
+- [Motorcycle](https://media.xiph.org/video/aomctc/test_set/a2_2k/Motorcycle_1920x1080_30fps_8bit_Copyright.txt)，作者 Neil Birkbeck，1080p30，[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。
+- [Riverbed](https://media.xiph.org/video/aomctc/test_set/a2_2k/Riverbed_1920x1080p25_Copyright.txt)，来源 Taurus Media Technik，1080p25。来源说明列为无版权和使用限制。
+- [World Cup](https://media.xiph.org/video/aomctc/test_set/a2_2k/WorldCup_1920x1080_30p_Copyright.txt)，作者 James Leslie Skinner，1080p30，[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。来源说明两次标明 BY-SA，所附链接却指向 BY。这里按注明的 BY-SA 记录。
+
 ## 选片与隔离
 
 [冻结评测](../results/freeze1/README.zh.md)已使用 8 条验证素材对比 ZeroLatency 和 Live。复核时请使用存档数据，后续实验的媒体操作限定在 `--split dev` 或 `--split regression`。6 条最终测试素材继续封存，等 Recording 迭代完成后再开启。

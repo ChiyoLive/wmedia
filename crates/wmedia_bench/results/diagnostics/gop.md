@@ -1,6 +1,6 @@
 # Two-second and four-second GOPs on Apple M1
 
-[Protocol](../tracks_protocol.md) · [Per-clip results](gop.csv) · [mac-dev3](../../presets/mac-dev3.json) · [Fixed 60-frame comparison](machine.md)
+[Protocol](../tracks_protocol.md) · [Per-clip results](gop.csv) · [mac-dev3](../../presets/mac-dev3.json) · [Fixed 60-frame comparison](machine.md) · [rusty_h264 comparison](rusty-gop.md)
 
 At **two seconds for ZeroLatency and Live and four seconds for Recording**, every point on the seven continuous development windows meets the speed and applicable output delay limits. **Recording misses the SSIM target on all seven** with either worker configuration. On six of the seven, increasing the interval widens the gap to x264 medium at equal SSIM on the same frames.
 
@@ -25,7 +25,7 @@ The 4×4 schedule reproduces the raw CLI. The 8×8 schedule uses all available w
 | Continuous | Recording | 4×4 | 0/7 | 7/7 | 0/7 | 0 | 7 | 0 |
 | Continuous | Recording | 8×8 | 0/7 | 7/7 | 0/7 | 0 | 7 | 0 |
 
-ZeroLatency has five undefined quality comparisons per schedule across the two sets. They stay in the denominator. For Live, the original Apex clip is a [borderline quality pass](#repeatability-of-the-live-control) at 4×4. Counting it as a miss would reduce the original 4×4 Live joint count to 14/35. The recorded result uses the first sweep throughout.
+ZeroLatency has five undefined quality comparisons per schedule across the two sets. They stay in the denominator. The [targeted rerun under the pointwise rule](pointwise.md) reports the revised decisions separately. This table retains the original BD-rate-only rule. For Live, the original Apex clip is a [borderline quality pass](#repeatability-of-the-live-control) at 4×4. Counting it as a miss would reduce the original 4×4 Live joint count to 14/35. The recorded result uses the first sweep throughout.
 
 The four original motion clips account for two ZeroLatency joint passes and zero Live or Recording joint passes with either schedule. Use the `set` column to separate them from the other 31 original clips.
 

@@ -36,6 +36,41 @@ fn uniform_residual(costs: [u32; 4], total: u32) -> bool {
         < 20
 }
 
+// The best 16×16 prediction may lose the motion search to a split
+// whose extra syntax or residual costs more after quantization.
+#[derive(Clone, Copy)]
+pub(super) struct Unsplit {
+    pub slot: usize,
+    pub mv: Mv,
+    delta: Mv,
+    cost: u32,
+}
+
+impl Unsplit {
+    pub(super) fn prediction(self, mut prediction: Prediction<'_>) -> Prediction<'_> {
+        prediction.shape = Shape::Whole;
+        prediction.mv = [self.mv; 4];
+        prediction.mvd = [self.delta; 4];
+        prediction
+    }
+
+    pub(super) fn challenger(
+        self,
+        prediction: Prediction<'_>,
+        cost: u32,
+    ) -> Option<Prediction<'_>> {
+        // A wide gap in prediction error rarely reverses in the
+        // transform. Identical motion already has a whole-block price.
+        if prediction.shape == Shape::Whole
+            || prediction.mv == [self.mv; 4]
+            || self.cost * 4 > cost * 5
+        {
+            return None;
+        }
+        Some(self.prediction(prediction))
+    }
+}
+
 pub(super) struct Decision<'a> {
     pub fast_intra: Option<super::Basis>,
     pub detailed: bool,
@@ -45,11 +80,12 @@ pub(super) struct Decision<'a> {
     pub contested: Option<Prediction<'a>>,
 }
 
-// Whole-block winner, zero, predictor, four adjacent quarter samples,
+// Whole-block winner, projected alternative, zero, predictor,
+// four adjacent quarter samples or five gradient proposals,
 // five shared hints and up to two vectors per quadrant. P_Skip is
 // either zero or the whole-block predictor. Recording adds at most
 // six spatial and six temporal projections, plus four fitted offsets.
-pub(super) const MAX_CANDIDATES: usize = 3 + 4 + 5 + 2 * 4 + 12 + 4;
+pub(super) const MAX_CANDIDATES: usize = 4 + 5 + 5 + 2 * 4 + 12 + 4;
 
 // Fit source - prediction = grad(prediction) · displacement to the
 // inner 6×6 samples. Central differences stay inside the 8×8 quadrant.
@@ -228,12 +264,18 @@ impl Picture {
         let src = &trial.src;
         let reference = &p.reference.y;
         let coded = reference.coded();
-        let rms = self.search_policy.paired_rms && qp >= 20;
+        let paired = self.search_policy.paired_rms && qp >= 20;
         let pos = |v: Mv| {
             [
                 (x as i32 * 4 + v.0) as usize,
                 ((y + reference.origin) as i32 * 4 + v.1) as usize,
             ]
+        };
+        let alternative = if self.search_policy.strategy.projected() {
+            let at = pos(p.mv[0]);
+            self.project_anchor(&mut p, src, at, price)
+        } else {
+            None
         };
         let cross = self.search_policy.satd_refinement == Some(0)
             && reference.dsp.luma_cross(
@@ -262,7 +304,16 @@ impl Picture {
                 self.apply_weight(&mut adjusted);
                 &adjusted
             };
-            if rms {
+            if self.search_policy.strategy.rechecks_whole() {
+                // Measure how concentrated the residual is in the
+                // transform domain. Charge extra for anchor distortion
+                // relative to motion bits to account for future reuse.
+                return reference
+                    .dsp
+                    .satd_16x16(src, dst)
+                    .map(|v| (19 * v + 8) >> 4);
+            }
+            if paired {
                 // At coarse QPs a prediction error can survive in both
                 // pictures. Price it more heavily relative to motion bits.
                 let scale = if qp >= 32 { 30 } else { 26 };
@@ -290,6 +341,22 @@ impl Picture {
         // predictor belong to the four neighbours, even when a skip or
         // zero vector nominates one of them before the refinement loop.
         let mut next = if cross { 5 } else { 1 };
+        let gradients = self.search_policy.strategy.rechecks_whole()
+            && self.search_policy.satd_refinement.is_none();
+        let sparse = gradients
+            && self.search_policy.strategy.projected()
+            && self.search_policy.partition_flow.is_none()
+            && self.search_policy.partition_probe.is_none();
+        let proposals = (gradients && distortion > price * 40).then(|| {
+            super::gradients::proposals(
+                reference.dsp,
+                src,
+                &matches.pixels[0],
+                p.mv[0],
+                price,
+                sparse,
+            )
+        });
         let mut offer = |v: Mv, set: &mut Matches<'_>| {
             let position = [x as i32 * 4 + v.0, (y + reference.origin) as i32 * 4 + v.1];
             let extended = !p.reference.contains_luma(position);
@@ -320,6 +387,9 @@ impl Picture {
         let mut add = |v| offer(v, &mut matches);
         add(Mv::default());
         add(p.skip);
+        if let Some(v) = alternative {
+            add(v);
+        }
         // search() already encoded the whole-block predictor in the MVD.
         // Save it before subsequent shapes replace the winner.
         let whole_predictor = p.mv[0].minus(p.mvd[0]);
@@ -333,6 +403,11 @@ impl Picture {
                     .is_some_and(|min| qp >= min))
         {
             add(whole_predictor);
+        }
+        if let Some(proposals) = proposals {
+            for v in proposals {
+                add(v);
+            }
         }
         // Sparse SAD can rank adjacent phases differently from SATD.
         // Share the full-resolution predictions with the split shapes.
@@ -400,7 +475,7 @@ impl Picture {
                 && uniform_residual(costs, distortion));
         // Integer search rounded the neighbours. On paired anchors the
         // original phases can improve even a low-error whole block.
-        if rms || (detailed && self.high) {
+        if paired || (detailed && (self.high || self.search_policy.partition_neighbors)) {
             if x > 0
                 && let Some(m) = self.motion[idx - 1]
             {
@@ -411,7 +486,7 @@ impl Picture {
             {
                 add(m[2]);
             }
-            if rms
+            if paired
                 && y > 0
                 && idx % cols + 1 < cols
                 && let Some(m) = self.motion[idx - cols + 1]
@@ -428,9 +503,11 @@ impl Picture {
             }
             let least = *costs.iter().min().unwrap();
             let probe = costs.map(|error| {
-                self.search_policy
-                    .partition_probe
-                    .is_none_or(|p| p.search(error, least, price))
+                !sparse
+                    && self
+                        .search_policy
+                        .partition_probe
+                        .is_none_or(|p| p.search(error, least, price))
             });
             let seed = p.mv[0];
             let (sx, sy) = ((seed.0 + 2) >> 2, (seed.1 + 2) >> 2);
@@ -497,7 +574,6 @@ impl Picture {
         let floor = minimum.into_iter().sum::<u32>();
         let min_vector = (bits(Mv::default()) * price * motion_rate + 8) >> 4;
         let mut best = u32::MAX;
-        let mut whole = None;
         // Both overhead and partition count are nondecreasing. A tie
         // keeps the earlier shape, so this bound covers all later shapes.
         for (shape, overhead) in [
@@ -576,10 +652,17 @@ impl Picture {
                 }
             }
             if cost < best {
-                if self.recording_rdo && shape == Shape::Whole {
-                    whole = Some((cost, motion[0], selected[0]));
-                }
                 best = cost;
+                if shape == Shape::Whole
+                    && (self.recording_rdo || self.search_policy.strategy.rechecks_whole())
+                {
+                    trial.unsplit = Some(Unsplit {
+                        slot: selected[0],
+                        mv: motion[0],
+                        delta: delta[0],
+                        cost,
+                    });
+                }
                 trial.selected = Some(selected);
                 p.shape = shape;
                 p.mv = motion;
@@ -589,14 +672,14 @@ impl Picture {
         // When the apparent gain is close to the split's estimated motion
         // cost, let the actual CABAC interval and reconstructed YUV decide.
         // No second motion search or interpolation is needed.
-        if let Some((cost, mv, slot)) = whole
-            && p.shape != Shape::Whole
-        {
-            let motion_bits: u32 = p.shape.starts().iter().map(|&i| bits(p.mvd[i]) + 2).sum();
-            let margin = if self.recording_rdo { 3 } else { 1 };
-            if cost < best + price * motion_bits * margin {
-                trial.whole = Some((mv, slot));
-            }
+        if !self.search_policy.strategy.rechecks_whole() {
+            trial.unsplit = trial.unsplit.filter(|whole| {
+                if p.shape == Shape::Whole {
+                    return false;
+                }
+                let motion_bits: u32 = p.shape.starts().iter().map(|&i| bits(p.mvd[i]) + 2).sum();
+                whole.cost < best + price * motion_bits * 3
+            });
         }
         if self.search_policy.subpartition_cost.is_some() && p.shape != Shape::Whole {
             // Zero is always valid and is the first addition after the seed.
@@ -936,6 +1019,59 @@ impl Picture {
                 scale(a),
                 a,
             ]);
+            // A long displacement is the sum of two steps, sampled at
+            // different positions. The first step lands in the recent
+            // reference. Only its motion to our older anchor is useful.
+            if k == 0
+                && self.search_policy.strategy == crate::tuning::MotionSearch::Thorough
+                && bound > price * 150
+            {
+                let previous = recent.reference;
+                let col = (x as i32 * 4 + a.0 + 32).div_euclid(64);
+                let row = (y as i32 * 4 + a.1 + 32).div_euclid(64);
+                let inherited = usize::try_from(row)
+                    .ok()
+                    .and_then(|row| {
+                        let col = usize::try_from(col).ok().filter(|&c| c < cols)?;
+                        let at = row * cols + col;
+                        previous
+                            .motion
+                            .get(at)
+                            .copied()
+                            .flatten()
+                            .filter(|_| previous.meta[at].reference == 0)
+                            .map(|v| v[0])
+                    })
+                    .unwrap_or(b);
+                let carried = Mv(a.0 + inherited.0, a.1 + inherited.1);
+                let search = super::list::List {
+                    reference: older,
+                    source: wmedia_dsp::h264::Plane8::new(
+                        Plane {
+                            data: src.as_flattened(),
+                            stride: 16,
+                        },
+                        16,
+                        16,
+                    )
+                    .expect("complete macroblock"),
+                    origin: [x, y + older.y.origin],
+                    predictor: predicted,
+                    direct: None,
+                    price: price.min(12),
+                };
+                let refined = search.find(
+                    [
+                        predicted,
+                        carried,
+                        Mv::default(),
+                        candidates[2],
+                        candidates[3],
+                    ],
+                    self.search_policy.strategy,
+                );
+                candidates[2] = refined;
+            }
             let mut count = 5;
             if self.recording_rdo {
                 let near = |i: usize, part: usize| {
@@ -1340,6 +1476,53 @@ mod tests {
     }
 
     #[test]
+    fn older_search_composes_motion_at_the_displaced_position() {
+        use crate::tuning::MotionSearch;
+        let size = Video {
+            width: 96.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
+        };
+        let dsp = wmedia_dsp::h264::DspFns::scalar();
+        let mut older = Picture::new(size, dsp);
+        let mut value = 7u32;
+        for sample in older.y.pixels.iter_mut() {
+            value = value.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *sample = (value >> 24) as u8;
+        }
+        let mut recent = Picture::new(size, dsp);
+        let mut current = Picture::new(size, dsp);
+        current.high = true;
+        let source = std::array::from_fn(|row| {
+            let start = (row + older.y.origin) * older.y.stride + 40;
+            older.y.pixels[start..start + 16].try_into().unwrap()
+        });
+        // Start 16 pixels to the right. Only that destination's motion
+        // points the remaining 24 pixels towards the earlier patch.
+        recent.motion[1] = Some([Mv(96, 0); 4]);
+        let find = |current: &Picture, recent: &Picture| {
+            let prediction = Prediction {
+                index: super::super::motion::Reference::Explicit(0),
+                reference: recent,
+                mv: [Mv(64, 0); 4],
+                mvd: [Mv(64, 0); 4],
+                shape: Shape::Whole,
+                skip: Mv::default(),
+                exact_luma: false,
+                simple: false,
+            };
+            current
+                .older_candidate([Some(&older), None, None], 0, prediction, &source, 24, 2000)
+                .map(|p| p.mv)
+        };
+        current.search_policy.strategy = MotionSearch::Hierarchical;
+        assert_eq!(find(&current, &recent), None);
+        current.search_policy.strategy = MotionSearch::Thorough;
+        assert_eq!(find(&current, &recent), Some([Mv(160, 0); 4]));
+        recent.meta[1].reference = 1;
+        assert_eq!(find(&current, &recent), None);
+    }
+
+    #[test]
     fn older_reference_can_compete_without_an_intra_trial() {
         let size = Video {
             width: 16.try_into().unwrap(),
@@ -1517,7 +1700,6 @@ mod tests {
         let dsp = wmedia_dsp::h264::DspFns::scalar();
         let mut reference = Picture::new(size, dsp);
         let mut current = Picture::new(size, dsp);
-        current.high = true;
         let mut noise = 7u32;
         for v in reference.y.pixels.iter_mut() {
             noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1545,12 +1727,23 @@ mod tests {
             exact_luma: false,
             simple: false,
         };
-        let result = current
-            .decide(plane, idx, prediction, 24, &mut Default::default())
-            .primary
-            .unwrap();
-        assert_eq!(result.shape, Shape::Horizontal);
-        assert_eq!(result.mv, [pan, pan, zero, zero]);
+        for high in [true, false] {
+            current.high = high;
+            current.search_policy.partition_neighbors = !high;
+            // Even with all local probes pruned, a split can still
+            // recover a displacement well outside their search radius.
+            current.search_policy.partition_probe = Some(crate::tuning::PartitionProbe {
+                threshold: u16::MAX,
+                floor: u16::MAX,
+                contrast: 2,
+            });
+            let result = current
+                .decide(plane, idx, prediction, 24, &mut Default::default())
+                .primary
+                .unwrap();
+            assert_eq!(result.shape, Shape::Horizontal);
+            assert_eq!(result.mv, [pan, pan, zero, zero]);
+        }
     }
 
     #[test]
@@ -1560,7 +1753,8 @@ mod tests {
             height: 48.try_into().unwrap(),
         };
         let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
-        let current = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        let mut current = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        current.search_policy.strategy = crate::tuning::MotionSearch::Thorough;
         let mut noise = 7u32;
         for v in reference.y.pixels.iter_mut() {
             noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1607,6 +1801,24 @@ mod tests {
             trial.pred.fill([255; 16]);
             trial.complete(&current.y, plane, 16, 16, result);
             assert_eq!(trial.pred, trial.src);
+            if shape != Shape::Whole {
+                let whole = trial.unsplit.expect("saved whole motion");
+                let bound = (whole.cost * 4).div_ceil(5);
+                assert!(whole.challenger(result, bound - 1).is_none());
+                let unsplit = whole.challenger(result, bound).unwrap();
+                assert_eq!(unsplit.shape, Shape::Whole);
+                assert_eq!(unsplit.mv, [whole.mv; 4]);
+                // Previously coded neighbours in this fixture have zero motion.
+                assert_eq!(unsplit.mvd, unsplit.mv);
+                assert!(whole.challenger(unsplit, bound).is_none());
+                let mut fresh = super::super::LumaTrial::default();
+                fresh.complete(&current.y, plane, 16, 16, unsplit);
+                trial.pred.fill([77; 16]);
+                trial.complete(&current.y, plane, 16, 16, unsplit);
+                assert_eq!(fresh.pred, trial.pred);
+                trial.complete(&current.y, plane, 16, 16, result);
+                assert_eq!(trial.pred, trial.src);
+            }
             // Trying the older anchor must bypass cached recent pixels.
             let mut old = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
             old.y.pixels.fill(31);

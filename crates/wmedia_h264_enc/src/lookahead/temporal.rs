@@ -6,7 +6,7 @@ use wmedia_core::{Frame, FramePool, Plane, Yuv420p};
 
 #[derive(Default)]
 pub(super) struct Target {
-    pool: Option<FramePool<Yuv420p>>,
+    slots: Vec<FramePool<Yuv420p>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -298,12 +298,25 @@ impl Target {
             let shift = Shift::estimate(a.plane(0)?, peer, width, height)?;
             Some((peer, shift))
         });
-        // A single slot can be reused as soon as the synchronous encode
-        // returns. The original input remains available for rate control.
-        if self.pool.is_none() {
-            self.pool = FramePool::new(size, 1);
-        }
-        let mut dst = self.pool.as_mut()?.try_acquire()?;
+        // A queued anchor owns its filtered pixels through publication.
+        // Grow only for simultaneous accepted probes. Reserving every
+        // possible slot up front would penalize clean and high-resolution
+        // inputs. Serial encoding keeps reusing a single slot.
+        let slot = self
+            .slots
+            .iter_mut()
+            .position(|p| p.try_acquire().is_some());
+        let index = if let Some(i) = slot {
+            i
+        } else {
+            if self.slots.len() >= super::EncodingMode::Recording.lookahead() {
+                return None;
+            }
+            self.slots.try_reserve(1).ok()?;
+            self.slots.push(FramePool::new(size, 1)?);
+            self.slots.len() - 1
+        };
+        let mut dst = self.slots[index].try_acquire()?;
         let gain = if crf < 26 { 1 } else { 2 };
         shift.apply(
             a.plane(0)?,
@@ -539,7 +552,7 @@ mod tests {
         ] {
             assert!(target.anchor(a, b, None, q).is_none());
         }
-        assert!(target.pool.is_none());
+        assert!(target.slots.is_empty());
     }
 
     #[test]
@@ -602,6 +615,22 @@ mod tests {
     }
 
     #[test]
+    fn pending_anchors_keep_their_filtered_pixels_and_release_storage() {
+        let mut target = Target::default();
+        let a = make(226, 130, 7, 1);
+        let b = make(226, 130, 17, 1);
+        let first = target.anchor(&a, &b, None, 27).unwrap();
+        let saved = first.frame.view().plane(0).unwrap().data.to_vec();
+        let other = target.anchor(&b, &a, None, 27).unwrap();
+        assert_eq!(first.frame.view().plane(0).unwrap().data, saved);
+        assert_ne!(other.frame.view().plane(0).unwrap().data, saved);
+        drop(first);
+        let next = target.anchor(&a, &b, None, 27).unwrap();
+        assert_eq!(next.frame.view().plane(0).unwrap().data, saved);
+        assert_eq!(target.slots.len(), 2);
+    }
+
+    #[test]
     fn independent_detail_changes_only_bounded_interior_luma() {
         let mut target = Target::default();
         let mut a = make(226, 130, 7, 1);
@@ -632,8 +661,8 @@ mod tests {
             }
         }
         assert!(count > 0);
-        assert!(target.anchor(&a, &b, None, 27).is_none());
         drop(result);
         assert!(target.anchor(&a, &b, None, 22).is_some());
+        assert_eq!(target.slots.len(), 1);
     }
 }

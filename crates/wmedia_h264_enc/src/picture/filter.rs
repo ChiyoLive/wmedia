@@ -53,6 +53,37 @@ fn inferred_b_motion_filters_internal_edges_and_touching_quadrants() {
     assert!(picture.y.pixels[24] < 108);
 }
 
+#[test]
+fn skipped_b_quadrants_filter_internal_and_external_motion_steps() {
+    use super::motion::Mv;
+    use wmedia_core::Video;
+    use wmedia_dsp::h264::DspFns;
+
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 16.try_into().unwrap(),
+    };
+    let mut pic = Picture::new(size, DspFns::scalar());
+    for meta in &mut pic.meta {
+        meta.skip = true;
+        meta.qp = 36;
+    }
+    let zero = [Some(Mv::default()); 2];
+    // Identical fields on the two sides of the macroblock boundary
+    // still place unlike vectors on the touching quadrants.
+    let step = [Some(Mv(4, 0)), Some(Mv(-4, 0))];
+    for (field, filtered) in [([zero; 4], false), ([zero, step, zero, step], true)] {
+        for (i, v) in pic.y.pixels.iter_mut().enumerate() {
+            *v = if i % 16 < 8 { 96 } else { 100 };
+        }
+        pic.filter_b(0, &field, &field, &field);
+        pic.filter_b(1, &field, &field, &field);
+        assert_eq!(pic.y.pixels[7] > 96, filtered);
+        assert_eq!(pic.y.pixels[15] < 100, filtered);
+        assert_eq!(pic.y.pixels[23] > 96, filtered);
+    }
+}
+
 impl Picture {
     pub(crate) fn filter(&mut self) {
         let cols = self.y.stride / 16;
@@ -110,8 +141,8 @@ impl Picture {
         // With no coded luma and one motion vector, all internal
         // strengths are zero even if chroma residuals were signalled.
         let fine = self.meta[idx].fine != 0;
-        // A skipped B block can infer different motion for each 8×8.
-        // Only P_Skip guarantees uniform motion by construction.
+        // P_Skip has one vector. Temporal B_Skip can infer four
+        // different pairs, including steps on the two internal seams.
         let external_only = (self.meta[idx].skip && b_motion.is_none())
             || (!fine
                 && !self.meta[idx].b_intra
@@ -133,6 +164,7 @@ impl Picture {
             }
             let prev = if edge == 0 { idx - across } else { idx };
             if edge == 0
+                && external_only
                 && self.meta[prev].skip
                 && self.meta[idx].skip
                 && b_motion.map_or_else(

@@ -138,7 +138,11 @@ The [protocol](crates/wmedia_bench/results/tracks_protocol.md) covers 8-bit 4:2:
 
 Use the [locked public corpus](crates/wmedia_bench/datasets/README.md) to check whether improvements generalize. Keep related content in one split. Tune on development inputs and track regressions on the fixed clips. A missing point fails its curve, including when the encoder exhausts its VBV budget. A faster result on one input cannot offset a miss on another.
 
+Every input and resolution must pass. If the control repeats or reverses, or the quality ranges are disjoint, follow the [extension and pointwise rules](crates/wmedia_bench/results/tracks_protocol.md#quality-decisions). Retain all original points. When BD-rate remains undefined, each control point needs one measured wmedia point with all three metrics at least as high and at most 110% of the actual bitrate. Report pointwise passes separately. Measured losses above the limit, candidate defects and unresolved cases cannot pass.
+
 The [two- and four-second baseline on Apple M1](crates/wmedia_bench/results/diagnostics/gop.md) keeps the original 35 clips separate from seven continuous 16-second excerpts of existing works. In ZeroLatency, Live and Recording order, the four-worker, four-slice CLI configuration passed all checks on 27, 15 and 9 original clips and on 6, 4 and 0 continuous clips. Eight workers and eight slices passed on 28, 19 and 6 originals and on 6, 2 and 0 continuous clips. Both schedules met the speed target on every continuous point. In Recording, all seven continuous windows exceeded the SSIM BD-rate limit. Validation and final test inputs stayed closed.
+
+The [five ZeroLatency reruns](crates/wmedia_bench/results/diagnostics/pointwise.md) passed pointwise. With the other baseline rows unchanged, joint passes reach 31/35 at 4×4 and 32/35 at 8×8 on the original set, plus 7/7 on the continuous windows for both schedules.
 
 The [fixed 60-frame comparison on Apple M1](crates/wmedia_bench/results/diagnostics/machine.md) covers 31 regression and development clips plus four motion clips. With [automatic threading on the controls](crates/wmedia_bench/results/diagnostics/threads.md), the CLI configuration of four workers and four slices passed all checks on 30/35 ZeroLatency, 15/35 Live and 9/35 Recording clips. Eight workers and eight slices passed on 30, 20 and 6. Both schedules passed all Live delay checks and every Recording speed check. Earlier results below use their original thread settings and acceptance rules.
 
@@ -199,7 +203,7 @@ Measurement requirements:
 - Must be tested on both Windows x86_64 (AVX2) and Apple Silicon (NEON) machines.
 - The harness is built in the first week (see §10 P0), so that every PR shows its effect on speed and quality.
 
-Pin the reference binary, command, input hashes, GOP, VBV, thread budget, timing window and repetitions. In P2, publish the speed tolerance, candidate selection, aggregation and pass rules for all three metrics, quality interval and interpolation method before comparisons. Mark disjoint quality ranges incomparable and add measurements. Report p95/p99 submission latency, deadline misses, in-flight frames, forced IDR spikes, bitrate convergence and concurrent load on a shared pool separately.
+Pin the reference binary, command, input hashes, GOP, VBV, thread budget, timing window and repetitions. In P2, publish the speed tolerance, candidate selection, aggregation and pass rules for all three metrics, quality interval and interpolation method before comparisons. Extend disjoint quality ranges before applying §4.1. Report p95/p99 submission latency, deadline misses, in-flight frames, forced IDR spikes, bitrate convergence and concurrent load on a shared pool separately.
 
 The [P0 measurements](crates/wmedia_bench/results/README.md) compare two intra-only modes and report observed throughput and quality curves without speed matching. [P1 measurements](crates/wmedia_bench/results/README.md#p1-inter-prediction) enable inter prediction and filtering. Matched-speed tests on real footage are still needed.
 

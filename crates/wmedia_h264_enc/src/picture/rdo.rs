@@ -6,8 +6,6 @@ use wmedia_core::Plane;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Basis {
     Auto,
-    // Whole prediction held in a slot from the recent anchor search.
-    Cached(usize),
     Small,
     Sub,
     Large,
@@ -73,6 +71,53 @@ impl<'a> Decision<'a> {
             _ => None,
         };
         (first, other)
+    }
+}
+
+impl Picture {
+    /// Compare both predictions in SATD units. Reserve the reconstructed
+    /// trial and the CABAC checkpoint for estimates within ten percent.
+    pub(super) fn screen_modes<'a>(
+        &self,
+        trial: &mut super::LumaTrial,
+        src: Plane<'_>,
+        [x, y]: [usize; 2],
+        inter: Prediction<'a>,
+        qp: u8,
+    ) -> Option<Candidate<'a>> {
+        trial.complete(&self.y, src, x, y, inter);
+        let price = super::decision::lambda(qp);
+        let residual = self
+            .y
+            .dsp
+            .satd_16x16(&trial.src, &trial.pred)
+            .into_iter()
+            .sum::<u32>();
+        let bits = if inter.shape == Shape::Whole && inter.mv[0] == inter.skip {
+            0
+        } else {
+            let starts = inter.shape.starts();
+            starts
+                .iter()
+                .map(|&i| super::decision::bits(inter.mvd[i]))
+                .sum::<u32>()
+                + 2 * (starts.len() as u32 - 1)
+        };
+        let cost = residual + price * bits;
+        let spatial = self.y.dsp.spatial_satd_16x16(&trial.src) + 12 * price;
+        if 11 * cost < 10 * spatial {
+            Some(Candidate {
+                inter: Some(inter),
+                basis: Basis::Auto,
+            })
+        } else if 9 * cost > 10 * spatial {
+            Some(Candidate {
+                inter: None,
+                basis: Basis::Large,
+            })
+        } else {
+            None
+        }
     }
 }
 
@@ -179,7 +224,7 @@ impl Picture {
     ) -> Option<SkipTrial> {
         let price = super::decision::lambda(qp);
         let mse = (price * price * u32::from(policy.mse) / 256).min(255 * 255);
-        let (_, sse) = self.probe_skip(reference, planes, idx, qp, mse)?;
+        let (_, sse) = self.probe_skip(reference, planes, idx, qp, mse, 0)?;
         let distortion = if self.structural_rdo == 0 {
             // The skip probe already measured all three planes.
             u64::from(sse) << 16

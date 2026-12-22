@@ -138,7 +138,11 @@ flowchart TD
 
 使用[锁定的公开测试集](crates/wmedia_bench/datasets/README.zh.md)检查改进能否推广到不同内容。同源和相关内容留在同一划分内。使用开发集调优，用固定素材检查回归。任何测量点缺失都判该曲线失败，包括编码器耗尽 VBV 预算的情况。各条素材独立判定。
 
+每个输入和分辨率都要通过。若对照曲线重复、非单调或双方没有共同画质区间，按[补测与逐点验收规则](crates/wmedia_bench/results/tracks_protocol.md#quality-decisions)保留全部原始点。补测后仍无法计算时，每个对照点都须对应一个实测码率不超过其 110%、三项画质同时不低于它的 wmedia 点。逐点通过单列，不能覆盖已测出的超标项、wmedia 自身的异常或未解决项。
+
 [Apple M1 上的 2 秒和 4 秒 GOP 基线](crates/wmedia_bench/results/diagnostics/gop.md)分开报告原有 35 段素材和从已有作品另取的 7 段约 16 秒连续片段。按 ZeroLatency、Live、Recording 的顺序，CLI 的 4 个工作线程、4 个切片配置在原有素材中分别有 27、15、9 段通过全部检查，长片中分别有 6、4、0 段通过。8 个工作线程、8 个切片配置在两组中分别通过 28、19、6 段和 6、2、0 段。长片的所有速度点都达标，但两套配置的 Recording 在 7 段长片上均超出 SSIM BD-rate 上限。验证集和最终测试集保持封存。
+
+[ZeroLatency 五段补测](crates/wmedia_bench/results/diagnostics/pointwise.md)均逐点通过。沿用其余基线数据，4×4 和 8×8 配置在原有素材中分别通过 31/35 和 32/35，长片均通过 7/7。
 
 [Apple M1 的固定 60 帧 GOP 评测](crates/wmedia_bench/results/diagnostics/machine.md)覆盖 31 段回归和开发素材，以及 4 段运动素材。[对照启用自动线程](crates/wmedia_bench/results/diagnostics/threads.md)后，CLI 的 4 个工作线程、4 个切片配置在 ZeroLatency、Live、Recording 上分别有 30/35、15/35、9/35 段通过全部检查。8 个工作线程、8 个切片配置分别通过 30、20、6 段。两套配置的 Live 延迟和 Recording 速度均逐点通过。下列历史评测保留当时的线程设置和验收规则。
 
@@ -199,7 +203,7 @@ H.264 开发分两条线。`codex/h264-macos` 负责 macOS 产品实现与验收
 - 必须在 Windows x86_64（AVX2）和 Apple Silicon（NEON）两类机器上测试。
 - 测试台在第一周就要建好（见 §10 P0），之后每个 PR 都能看到性能和画质变化。
 
-固定参考程序版本、完整命令、输入摘要、GOP、VBV、线程预算、计时范围和重复次数。P2 在同速对比前公布同速容差、候选设置选择规则、三项指标的聚合与通过判据、质量区间和插值方法。无共同质量区间时标记不可比并补测。另报 p95/p99 提交至产出耗时、超时比例、在途帧数、强制 IDR 峰值、码率收敛及多路共享池负载。
+固定参考程序版本、完整命令、输入摘要、GOP、VBV、线程预算、计时范围和重复次数。P2 在同速对比前公布同速容差、候选设置选择规则、三项指标的聚合与通过判据、质量区间和插值方法。无共同质量区间时先补测，再按 §4.1 判定。另报 p95/p99 提交至产出耗时、超时比例、在途帧数、强制 IDR 峰值、码率收敛及多路共享池负载。
 
 P0 的[初始测量](crates/wmedia_bench/results/README.md)单独比较两种全帧内模式，报告实测速度与质量曲线，尚未进行同速匹配。 [P1 实测](crates/wmedia_bench/results/README.md#p1-inter-prediction)启用帧间预测和去块，仍需在真实素材和相同速度下验证。
 

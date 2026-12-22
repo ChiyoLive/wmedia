@@ -637,6 +637,16 @@ fn rdo_requires_buffered_high_mode_decision_and_survives_reset() {
         enc.set_directional_intra(true).unwrap();
         let directions = run(&mut enc);
         assert_eq!(directions, run(&mut enc));
+        let mut tuning = enc.tuning();
+        assert!(!tuning.intra_trellis);
+        tuning.intra_trellis = true;
+        enc.set_tuning(tuning).unwrap();
+        let priced = run(&mut enc);
+        assert_ne!(directions, priced);
+        assert_eq!(priced, run(&mut enc));
+        tuning.intra_trellis = false;
+        enc.set_tuning(tuning).unwrap();
+        assert_eq!(directions, run(&mut enc));
         enc.set_encoding_mode(mode).unwrap();
         assert_eq!(control, run(&mut enc));
     }
@@ -832,6 +842,76 @@ fn longer_b_groups_preserve_decode_slots_and_stop_before_controls() {
     enc.reset().unwrap();
     assert_eq!(enc.in_flight(), 0);
     enc.set_max_b_frames(0).unwrap();
+}
+
+#[test]
+fn sparse_groups_bridge_small_updates_and_respect_forced_boundaries() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let order = |sparse, update, forced| {
+        let mut enc = H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            30,
+            RateControl::Crf(26),
+            CodingTools {
+                entropy: Entropy::Cabac,
+                subpixel: true,
+                mode_decision: true,
+                variance_aq: true,
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        enc.set_encoding_mode(EncodingMode::Recording).unwrap();
+        enc.set_rdo(true).unwrap();
+        enc.set_mb_tree(true).unwrap();
+        enc.set_max_b_frames(3).unwrap();
+        enc.set_b_pyramid(true).unwrap();
+        let mut tuning = enc.tuning();
+        tuning.groups.full_span = true;
+        tuning.groups.sparse_groups = sparse;
+        enc.set_tuning(tuning).unwrap();
+        let mut pool = FramePool::new(size(), 5).unwrap();
+        for i in 0..5 {
+            if forced && i == 3 {
+                enc.request_idr();
+            }
+            let mut f = pool.try_acquire().unwrap();
+            let (data, stride) = f.plane_mut(0).unwrap();
+            for y in 0..18 {
+                for x in 0..32 {
+                    // The only change covers one quarter of one macroblock.
+                    let patch = update && (2..4).contains(&i) && x < 8 && y < 8;
+                    data[y * stride + x] = if x % 8 < 4 { 60 } else { 120 } + 2 * u8::from(patch);
+                }
+            }
+            f.plane_mut(1).unwrap().0.fill(128);
+            f.plane_mut(2).unwrap().0.fill(128);
+            let mut f = f.freeze();
+            f.pts = Some(Timestamp {
+                ticks: i,
+                time_base: time(),
+            });
+            enc.send(f).unwrap();
+        }
+        enc.finish().unwrap();
+        let mut order = Vec::new();
+        for _ in 0..5 {
+            let Output::Ready(packet) = enc.receive().unwrap() else {
+                panic!()
+            };
+            let t = packet.timing.pts.unwrap();
+            assert_eq!(packet.flags.random_access, t == 0 || forced && t == 3);
+            order.push(t);
+        }
+        assert!(matches!(enc.receive().unwrap(), Output::End));
+        order
+    };
+    assert_eq!(order(false, true, false), [0, 1, 2, 3, 4]);
+    assert_eq!(order(true, false, false), [0, 1, 2, 3, 4]);
+    assert_eq!(order(true, true, false), [0, 4, 2, 1, 3]);
+    assert_eq!(order(true, true, true), [0, 2, 1, 3, 4]);
 }
 
 #[test]
@@ -1086,9 +1166,22 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     t.motion.satd_refinement = Some(0);
     assert!(e.set_tuning(t).is_err());
     t.motion.satd_refinement = None;
+    use wmedia_h264_enc::tuning::MotionSearch;
+    for strategy in [
+        MotionSearch::Independent,
+        MotionSearch::Projected,
+        MotionSearch::Hierarchical,
+    ] {
+        t.motion.strategy = strategy;
+        assert!(e.set_tuning(t).is_err());
+    }
+    t.motion.strategy = MotionSearch::Local;
     t.motion.paired_rms = true;
     assert!(e.set_tuning(t).is_err());
     t.motion.paired_rms = false;
+    t.intra_trellis = true;
+    assert!(e.set_tuning(t).is_err());
+    t.intra_trellis = false;
     t.structural_rdo = 17;
     assert!(e.set_tuning(t).is_err());
     t.structural_rdo = 16;
@@ -1104,6 +1197,12 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
     });
     assert!(e.set_tuning(t).is_err());
     t.groups.pan_limit = Some(PanLimit::PerStep { percent: 100 });
+    t.groups.step_limit = Some(wmedia_h264_enc::tuning::StepLimit {
+        percent: 101,
+        pixels: 24.try_into().unwrap(),
+    });
+    assert!(e.set_tuning(t).is_err());
+    t.groups.step_limit.as_mut().unwrap().percent = 100;
     t.motion.vector_price_cap = 0;
     assert!(e.set_tuning(t).is_err());
     t.motion.vector_price_cap = 8;
@@ -1290,6 +1389,68 @@ fn reference_midpoint_retains_irregular_decode_slots_and_reset_policy() {
     assert_eq!(e.stream().codec.init_data, flat.codec.init_data);
 }
 
+#[test]
+fn adaptive_pairs_keep_both_decode_slots_at_idr_and_drain() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    for (adaptive, tree, strength) in [
+        (false, true, 0),
+        (true, false, 0),
+        (true, true, 0),
+        (true, true, 16),
+    ] {
+        let mut e = H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            30,
+            RateControl::Crf(25),
+            CodingTools {
+                entropy: Entropy::Cabac,
+                variance_aq: true,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        e.set_encoding_mode(EncodingMode::Recording).unwrap();
+        e.set_max_b_frames(3).unwrap();
+        e.set_b_pyramid(true).unwrap();
+        e.set_mb_tree(tree).unwrap();
+        let mut tuning = e.tuning();
+        tuning.groups.full_span = true;
+        tuning.groups.adaptive_pyramid = adaptive;
+        tuning.b_dependency_strength = strength;
+        e.set_tuning(tuning).unwrap();
+        let mut pool = FramePool::new(size(), 8).unwrap();
+        for i in 0..8 {
+            if i == 4 {
+                e.request_idr();
+            }
+            e.send(input(&mut pool, i, 20 + 10 * (i % 4) as u8))
+                .unwrap();
+        }
+        e.finish().unwrap();
+        let reference = adaptive && tree;
+        let order = if reference {
+            [0, 3, 2, 1]
+        } else {
+            [0, 3, 1, 2]
+        };
+        for slot in 0..8 {
+            let Output::Ready(p) = e.receive().unwrap() else {
+                panic!()
+            };
+            let k = order[slot % 4];
+            assert_eq!(p.timing.pts, Some(k + (slot / 4 * 4) as i64));
+            assert_eq!(p.timing.dts, Some(slot as i64 - 2));
+            if matches!(k, 1 | 2) {
+                assert_eq!(p.data[4] >> 5, 2 * u8::from(reference && k == 2));
+            }
+        }
+        assert!(matches!(e.receive(), Ok(Output::End)));
+    }
+}
+
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
 #[test]
 fn overlapped_temporal_analysis_preserves_order_and_bytes() {
@@ -1338,6 +1499,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             enc.set_b_pyramid(pyramid).unwrap();
             let mut policy = enc.tuning();
             policy.temporal_model = model;
+            policy.groups.full_span = model == TemporalModel::Visibility;
             policy.groups.anchor_tenths = [10, 11, 12, 12];
             policy.b_dependency_strength = 16;
             if pyramid {
@@ -1349,6 +1511,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             policy.local_trellis = true;
             assert!(enc.set_tuning(policy).is_err());
             policy.inter8_rate = 16;
+            policy.intra_trellis = true;
             policy.structural_rdo = 16;
             policy.motion.skip_rdo = Some(Default::default());
             policy.motion.skip_rdo_min_qp = 20;
@@ -1377,6 +1540,8 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             policy.b_prediction.partition_cost = Some(8);
             policy.b_prediction.live_midpoint = true;
             policy.b_prediction.deblock = true;
+            policy.b_prediction.temporal_8x8 = true;
+            assert!(enc.set_tuning(policy).is_err());
             policy.b_prediction.temporal_direct_min_qp = Some(52);
             assert!(enc.set_tuning(policy).is_err());
             policy.b_prediction.temporal_direct_min_qp = Some(30);
@@ -1391,7 +1556,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             enc.set_parallel_lookahead(parallel).unwrap();
             enc.set_parallel_b_frames(parallel).unwrap();
             let mut analyzer = enc.input_analyzer();
-            assert_eq!(analyzer.is_some(), distance == 1);
+            assert_eq!(analyzer.is_some(), distance == 1 || policy.groups.full_span);
             let depth = mode.lookahead();
             let mut pool = FramePool::new(size(), depth + 1).unwrap();
             let mut output = Vec::new();
@@ -1479,10 +1644,14 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             output
         };
         use wmedia_h264_enc::tuning::TemporalModel;
-        for model in [TemporalModel::Thresholds, TemporalModel::Logarithmic] {
+        for model in [
+            TemporalModel::Thresholds,
+            TemporalModel::Logarithmic,
+            TemporalModel::Visibility,
+        ] {
             let serial = run(false, model, false);
             assert_eq!(serial, run(true, model, false));
-            if distance == 1 {
+            if distance == 1 || model == TemporalModel::Visibility {
                 assert_eq!(serial, run(true, model, true));
             }
         }
@@ -1557,6 +1726,10 @@ fn live_idr_budget_is_opt_in_and_scoped_to_abr_with_live_rdo() {
     });
     let mut tune = enc.tuning();
     assert!(!tune.live_idr_budget);
+    assert!(!tune.live_idr_recheck);
+    tune.live_idr_recheck = true;
+    assert!(enc.set_tuning(tune).is_err());
+    tune.live_idr_recheck = false;
     tune.live_idr_budget = true;
     assert!(enc.set_tuning(tune).is_err());
     enc.set_encoding_mode(EncodingMode::Live).unwrap();

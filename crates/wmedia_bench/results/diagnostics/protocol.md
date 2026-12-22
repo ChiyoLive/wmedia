@@ -55,6 +55,8 @@ Time separately on an idle Mac. The default timing run covers QP 34. Use `--rc a
 
 ## Compare all three tracks to rusty_h264
 
+The [Apple M1 results](rusty-gop.md) cover all 1,518 points across three presets, including the two Mini Metro Live extensions for each preset. See the [per-clip table](rusty-gop.csv) for coverage, rate-control diagnostics and speed ranges.
+
 Use [rusty_tracks.py](../../tools/rusty_tracks.py) for a separate comparison of complete encoders. Keep the original OpenH264 and x264 controls for acceptance. Build the external adapter [as above](#build) in the pinned [0.17.4 checkout](https://github.com/Remade-With-Rust/rusty_h264/tree/bc2f54e0f22ec516864c21c0177a8d426b225a89). The `base` and `high` argument values retain the single-slice I/P settings. The new track arguments exercise the [encoder API](https://docs.rs/rusty_h264-encoder/0.17.4/rusty_h264_encoder/) at each of Fast, Balanced and Quality.
 
 | Track | wmedia | rusty_h264 |

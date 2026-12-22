@@ -17,7 +17,7 @@ fn initial_qp(base: u8, offsets: &[i8]) -> u8 {
 }
 
 impl Picture {
-    pub(crate) fn slice_qp(&self, job: crate::slices::Job<'_>) -> u8 {
+    pub(crate) fn slice_qp(&self, job: crate::slices::Job) -> u8 {
         if self.recording_rdo
             && job.weighted_p
             && job.tools.variance_aq
@@ -154,17 +154,21 @@ impl Picture {
         use crate::tuning::TemporalModel;
         let floor = match model {
             TemporalModel::Thresholds => -5,
-            TemporalModel::Logarithmic => -8,
+            TemporalModel::Logarithmic | TemporalModel::Visibility => -8,
         };
         debug_assert!(offsets.len() >= self.offsets.len());
         for (spatial, &temporal) in self.offsets.iter_mut().zip(offsets) {
-            // Temporal offsets are nonpositive. Give persistent blocks
-            // one extra QP step per four steps of dependency credit.
-            let temporal = if self.game_detail {
+            // Give persistent blocks an extra QP step per four steps of
+            // dependency credit. Keep positive visibility penalties intact.
+            let temporal = if self.game_detail && temporal < 0 {
                 (5 * temporal - 2) / 4
             } else {
                 temporal
             };
+            if model == TemporalModel::Visibility {
+                // The frame-wide map already accounts for texture.
+                *spatial /= 2;
+            }
             *spatial = (*spatial + temporal).clamp(floor, 4);
         }
     }
@@ -364,5 +368,8 @@ mod tests {
             assert_eq!(picture.target_qp(i, 50), 49);
             assert_eq!(picture.target_qp(i, 51), 51);
         }
+        picture.use_spatial(&[0, 0]);
+        picture.apply_temporal(&[1, -2], crate::tuning::TemporalModel::Visibility);
+        assert_eq!(picture.offsets, [1, -3]);
     }
 }

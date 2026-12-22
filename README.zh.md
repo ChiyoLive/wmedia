@@ -63,7 +63,11 @@ cargo test --workspace --all-features --release --locked
 
 [验收协议](crates/wmedia_bench/results/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程，OpenH264 使用自动线程和四个固定切片。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
 
+每个输入和分辨率都要通过。若对照曲线重复、非单调或双方没有共同画质区间，按[补测与逐点验收规则](crates/wmedia_bench/results/tracks_protocol.md#quality-decisions)保留全部原始点。补测后仍无法计算时，每个对照点都须对应一个实测码率不超过其 110%、三项画质同时不低于它的 wmedia 点。逐点通过单列，不能覆盖已测出的超标项、wmedia 自身的异常或未解决项。
+
 [Apple M1 实测结果](crates/wmedia_bench/results/diagnostics/gop.md)分开列出 35 段回归和开发素材、7 段连续长素材的 IDR 间隔、画质、速度和出包延迟。
+
+[ZeroLatency 五段补测](crates/wmedia_bench/results/diagnostics/pointwise.md)均逐点通过。沿用其余基线数据，4×4 和 8×8 配置在原有素材中分别通过 31/35 和 32/35，长片均通过 7/7。
 
 围绕编码器，第一版还会提供一个完整应用所需的配套能力：
 

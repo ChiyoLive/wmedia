@@ -16,6 +16,7 @@ pub struct TemporalQp {
     /// Moving GOP, Recording CRF.
     pub recording_idr: i8,
     /// Moving GOP, paired Recording CRF references, odd then even.
+    /// With adaptive motion groups, apply only across a single B picture.
     pub paired_p: [i8; 2],
     /// Single-frame scene flash.
     pub flash: i8,
@@ -39,6 +40,16 @@ impl Default for TemporalQp {
 }
 
 impl TemporalQp {
+    // A two-B group gives its reference one child instead of two.
+    // Share the existing QP scale regardless of the sign of the offsets.
+    pub(crate) fn reference_offset(self, count: usize) -> i8 {
+        if count == 2 {
+            self.reference_b.midpoint(self.disposable_b)
+        } else {
+            self.reference_b
+        }
+    }
+
     pub(crate) fn disposable_offset(self, count: usize, distance: usize) -> i8 {
         if count == 3 && distance != 2 {
             self.disposable_b + self.outer_b_delta
@@ -75,6 +86,16 @@ impl PanLimit {
     }
 }
 
+/// Motion allowed between each pair of consecutive inputs in a B group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepLimit {
+    /// Allowed share of long steps in percent, including unmatched blocks
+    /// in the denominator.
+    pub percent: u8,
+    /// A step counts if displacement on either axis exceeds this many pixels.
+    pub pixels: std::num::NonZeroU8,
+}
+
 /// Preview and group costs for adaptive picture scheduling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -95,13 +116,49 @@ pub struct GroupTuning {
     /// preview in the next eight steps doubles the allowed share of long
     /// anchor paths, capped at 100%. Replaces the multi-distance cost
     /// search so the next frame can still be analyzed in parallel.
+    ///
+    /// With disposable B pictures, `full_span`, an anchor path limit
+    /// and a tighter step limit, switch between motion-based and
+    /// longest-eligible groups for each interval. In motion-based
+    /// groups the step budget applies to the complete anchor path.
     pub motion_groups: bool,
+    /// Independently limit each adjacent step, including the first and last.
+    /// With an anchor path limit this permits sustained motion while rejecting
+    /// sudden jumps, even if the path reverses or a later match is missing.
+    /// See [`Self::motion_groups`] for the adaptive combination.
+    /// Requires temporal AQ. None adds no restriction.
+    pub step_limit: Option<StepLimit>,
     /// Maximum controller QP for conventional and moving Live ABR pairs.
     pub pair_qp: [u8; 2],
+    /// Prefer the longest eligible B group. Still obey motion, cut,
+    /// rate, pan and GOP limits. Skips multi-distance cost estimation.
+    pub full_span: bool,
+    /// Allow B groups across repeated pictures when temporal analysis
+    /// detects small local changes. In Recording CRF, spend less on
+    /// predictable pictures in these intervals.
+    pub sparse_groups: bool,
+    /// With a B pyramid and temporal AQ, shorten three-B groups when
+    /// fast motion loses support. Recording CRF with RDO keeps one B
+    /// picture in that case. Other modes keep two. In any two-B group,
+    /// including a short GOP tail, use the second B as a reference.
+    pub adaptive_pyramid: bool,
     /// P costs in tenths for intervals of one through four, each 1..=255.
     pub anchor_tenths: [u8; 4],
     /// Divide the cheaper one-sided estimate by this nonzero value.
     pub b_cost_divisor: u8,
+}
+
+impl GroupTuning {
+    // Only a more restrictive step budget can replace the path budget.
+    // Preserve both controls otherwise, including per-step pan checks.
+    pub(crate) fn adaptive_step(&self) -> Option<StepLimit> {
+        let PanLimit::AnchorPath { percent, pixels } = self.pan_limit? else {
+            return None;
+        };
+        self.step_limit.filter(|s| {
+            self.motion_groups && self.full_span && s.percent <= percent && s.pixels <= pixels
+        })
+    }
 }
 
 impl Default for GroupTuning {
@@ -112,7 +169,11 @@ impl Default for GroupTuning {
             live_motion_run: None,
             pan_limit: None,
             motion_groups: false,
+            step_limit: None,
             pair_qp: [32, 40],
+            full_span: false,
+            sparse_groups: false,
+            adaptive_pyramid: false,
             anchor_tenths: [10, 11, 16, 23],
             b_cost_divisor: 3,
         }
@@ -386,7 +447,56 @@ impl Default for SkipRdo {
     }
 }
 
-/// Integer and fractional motion search for P and the B search fallback. Costs are expressed in estimated bits.
+/// Candidate generation for High-profile inter pictures.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MotionSearch {
+    /// Search from strip and neighbour predictions. A difficult B block can
+    /// borrow the P search and project the result onto the other reference.
+    #[default]
+    Local,
+    /// Expand the P search range and search both B lists independently.
+    Independent,
+    /// Use 32×32 guides, project fractional P candidates directly into
+    /// partition search and reserve full RDO for close decisions.
+    Projected,
+    /// Use Projected for anchors. Share motion between lists for disposable
+    /// B pictures and during coherent pans when the trajectories agree.
+    /// With RDO, price whole B directions using current CABAC contexts
+    /// and recheck close P splits against the whole-block prediction.
+    /// Use gradient refinement unless axial probes are requested.
+    /// Price P candidates with 4×4 SATD in each quadrant.
+    Coupled,
+    /// Also track 32×32 regions and their quadrants at quarter resolution.
+    /// Refine both B predictions against the reconstructed reference pixels.
+    /// With RDO in flat Recording CRF groups, use the same B motion
+    /// prices and residual checks as Thorough.
+    Hierarchical,
+    /// Track the same regions as Hierarchical and also refine an older
+    /// P reference. With RDO, include Intra16×16 on contested blocks
+    /// and price whole B directions using current CABAC contexts.
+    /// Recheck close P splits against the whole prediction and try
+    /// both transform sizes on expensive split motion. Use gradient
+    /// refinement unless axial probes are requested.
+    /// Price P candidates with 4×4 SATD in each quadrant.
+    Thorough,
+}
+
+impl MotionSearch {
+    pub(crate) fn projected(self) -> bool {
+        matches!(self, Self::Projected | Self::Coupled)
+    }
+
+    pub(crate) fn rechecks_whole(self) -> bool {
+        matches!(self, Self::Coupled | Self::Thorough)
+    }
+
+    pub(crate) fn hierarchical(self) -> bool {
+        matches!(self, Self::Hierarchical | Self::Thorough)
+    }
+}
+
+/// Integer and fractional motion search. Costs are expressed in estimated bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MotionTuning {
@@ -406,6 +516,13 @@ pub struct MotionTuning {
     /// Minimum SATD bit price for screening P partitions and intra modes.
     /// Only affects screening. Vector and residual costs keep the actual QP.
     pub screening_floor: u8,
+    /// Inter search strategy. Non-default strategies require High profile,
+    /// quarter-sample motion and macroblock mode decision.
+    pub strategy: MotionSearch,
+    /// In flat Recording CRF groups with RDO and Hierarchical search,
+    /// use Thorough with gradient refinement for the future P anchor.
+    /// Other P pictures and the B pictures keep the configured policy.
+    pub thorough_anchors: bool,
     /// Extra vertical candidates for High P pictures. Off by default.
     pub scroll: Option<ScrollSearch>,
     /// Reduce work in near-static, low-noise regions. Off by default.
@@ -419,11 +536,13 @@ pub struct MotionTuning {
     /// that serve as the future anchor of a B group.
     /// Requires subpixel search and mode decision. Disabled by default.
     pub paired_search_min_qp: Option<u8>,
-    /// Use quadrant RMS error for B motion and its future P anchor.
-    /// At macroblock QP 20 and above, the anchor also considers unrounded
-    /// neighbouring vectors. Requires High mode decision and subpixel search.
-    /// With Live midpoint allocation, single-B pairs revert to SATD on
-    /// the anchor and SAD on the B picture below nominal QP 26.
+    /// Use quadrant RMS error for B motion. At macroblock QP 20 and
+    /// above, its future P anchor also considers unrounded neighbouring
+    /// vectors. Coupled and Thorough score P motion with SATD. Other
+    /// strategies use RMS for these anchors at QP 20 and above.
+    /// Requires High mode decision and subpixel search.
+    /// With Live midpoint allocation, single-B pairs disable this
+    /// option below nominal QP 26.
     /// Off by default.
     pub paired_rms: bool,
     /// Combine independent horizontal and vertical subpixel minima and
@@ -435,6 +554,12 @@ pub struct MotionTuning {
     /// Charge coherent luma prediction errors in each 8×8 quadrant of
     /// the P motion shortlist. Does not change the final RDO metric.
     pub dc_penalty: bool,
+    /// Screen each strip translation on 16 samples before the full
+    /// 256-sample check. The hint still competes in macroblock search.
+    pub sparse_hints: bool,
+    /// Include unrounded vectors from the left, top and collocated
+    /// blocks in detailed P partition search. High already does this.
+    pub partition_neighbors: bool,
     /// Select local 8×8 searches by residual cost and contrast. None probes all.
     pub partition_probe: Option<PartitionProbe>,
     /// Optional fractional refinement of local P partition candidates.
@@ -453,7 +578,9 @@ pub struct MotionTuning {
     pub zero_mvd_min_qp: Option<u8>,
     /// In High mode decision, test the four adjacent quarter samples
     /// when whole-block SATD exceeds this multiple of the bit price.
-    /// Requires subpixel search. None keeps the SAD shortlist unchanged.
+    /// Requires subpixel search. None leaves refinement to the strategy.
+    /// Coupled and Thorough then use the prediction residual and gradients
+    /// to propose quarter-sample motion for the block and its quadrants.
     pub satd_refinement: Option<u16>,
     /// Reuse the temporal AQ motion fields to seed difficult High P blocks.
     /// Follows the source trajectory through queued B pictures.
@@ -649,6 +776,8 @@ impl Default for MotionTuning {
             spatial_predictor: false,
             high_skip_cap: 16,
             screening_floor: 0,
+            strategy: MotionSearch::Local,
+            thorough_anchors: false,
             scroll: None,
             quiet: None,
             fast_search_max_qp: None,
@@ -657,6 +786,8 @@ impl Default for MotionTuning {
             projected_refinement: false,
             gradient_refinement: false,
             dc_penalty: false,
+            sparse_hints: false,
+            partition_neighbors: false,
             partition_probe: None,
             partition_flow: None,
             moving_skip: None,
@@ -707,23 +838,33 @@ pub struct BPrediction {
     /// Live uses consecutive midpoints. Recording also supports unequal
     /// distances within a flat group of up to three disposable B pictures.
     pub temporal_direct_min_qp: Option<u8>,
+    /// Also test temporal direct on nonuniform 8×8 motion in the future
+    /// anchor. Requires temporal direct. Disabled by default.
+    pub temporal_8x8: bool,
     /// Minimum percentage of whole, non-skipped blocks in the future
     /// anchor band with a midpoint projection spanning at most 16 pixels
     /// of combined horizontal and vertical travel. Requires temporal direct.
     pub temporal_min_coverage: Option<u8>,
     /// Try the complete spatial direct predictor if the list searches
     /// selected another motion. Accept at most this percentage of its
-    /// estimated cost. Only used for flat disposable B pictures with RDO.
+    /// estimated cost. Only used for spatial-direct B pictures with RDO.
     pub spatial_probe_percent: Option<u8>,
-    /// Let Intra8x8 compete with a whole-block prediction on disposable
+    /// Let Intra8x8 compete with a whole-block prediction on
     /// B pictures with RDO. Split motion keeps its existing comparison.
     pub intra8x8: bool,
-    /// Deblock disposable B pictures within each independent slice.
-    /// Reference B midpoints retain their original reconstruction.
+    /// Price the residual of inter-coded B blocks, including motion
+    /// partitions. Uses the P trellis settings for 8×8 and (optionally)
+    /// 4×4 luma. Requires RDO and a nonzero [Tuning::inter8_rate].
+    pub inter_trellis: bool,
+    /// Deblock B pictures within each independent slice, including a
+    /// reference midpoint before its children use the reconstructed samples.
     pub deblock: bool,
-    /// Signalling cost of a single list.
+    /// Signalling cost of a single list. With RDO, Coupled and Thorough
+    /// use CABAC prices instead for whole-block B direction comparisons.
+    /// Hierarchical does the same for flat Recording CRF groups.
     pub single: u8,
-    /// Signalling cost of two lists.
+    /// Signalling cost of two lists. The same exception applies as for
+    /// [BPrediction::single].
     pub bidirectional: u8,
     /// Shortlist surcharge when the vector differs from spatial Direct.
     pub non_direct: u8,
@@ -741,9 +882,11 @@ impl Default for BPrediction {
         Self {
             live_midpoint: false,
             temporal_direct_min_qp: None,
+            temporal_8x8: false,
             temporal_min_coverage: None,
             spatial_probe_percent: None,
             intra8x8: false,
+            inter_trellis: false,
             deblock: false,
             single: 16,
             direct_skip: 0,
@@ -878,6 +1021,9 @@ pub struct LiveStartup {
     pub detail_percent: u16,
     /// Increase in nominal QP at full motion density (0..=51).
     pub max_qp_delta: u8,
+    /// Also seed the first Live ABR decision from prediction error on
+    /// the existing MB-tree grid. Has no effect without MB-tree.
+    pub residual: bool,
 }
 
 impl Default for LiveStartup {
@@ -886,6 +1032,7 @@ impl Default for LiveStartup {
             min_change: 12,
             detail_percent: 200,
             max_qp_delta: 16,
+            residual: false,
         }
     }
 }
@@ -901,6 +1048,12 @@ pub struct RepeatFeedback {
     pub repeat_qp: u8,
     /// Repay accumulated debt over this many nominal frames (at least one).
     pub recovery_frames: u16,
+    /// With B pictures enabled, keep the previous anchor in the DPB.
+    /// A near-repeat is still coded as a P picture. Within a confirmed
+    /// pair, a stationary P_Skip can reuse the anchor if every 8×8
+    /// source tile in all three planes agrees within one level RMS and
+    /// the reconstructed prediction passes the block's error checks.
+    pub disposable: bool,
 }
 
 impl Default for RepeatFeedback {
@@ -909,6 +1062,7 @@ impl Default for RepeatFeedback {
             min_change: std::num::NonZeroU8::new(6).unwrap(),
             repeat_qp: 6,
             recovery_frames: 60,
+            disposable: false,
         }
     }
 }
@@ -960,6 +1114,11 @@ pub enum TemporalModel {
     /// picture offsets (three in Recording CRF) before rate control clamps
     /// the result.
     Logarithmic,
+    /// Price visible 8×8 contrast relative to the whole picture. Carry
+    /// each block's weight through its motion links and use the local
+    /// weight alone for disposable pictures. Includes the long-window
+    /// behaviour and picture offsets of [Self::Logarithmic].
+    Visibility,
 }
 
 /// Codec-local tuning. Start from the measured defaults and override individual values.
@@ -971,8 +1130,13 @@ pub struct Tuning {
     /// when the row count is not divisible by the slice count.
     pub leading_rows: bool,
     /// Choose slice heights at each IDR from sampled luma texture.
-    /// The slice count stays fixed across the stream.
+    /// The number of parallel row bands stays fixed across the stream.
     pub balance_slices: bool,
+    /// Join consecutive all-skip P slices with matching luma and chroma
+    /// prediction weights at packet assembly. The configured
+    /// slice count remains the number of worker bands and bounds the number
+    /// of emitted slices. Leave disabled for a fixed number of slice NALs.
+    pub merge_skipped_slices: bool,
     /// Rank directional luma predictions by transformed residual cost.
     /// Effective only with [H264Encoder::set_directional_intra] enabled.
     pub intra_satd: bool,
@@ -1003,6 +1167,9 @@ pub struct Tuning {
     /// VBV credit. With live transitions, stop temporal AQ at confirmed
     /// layout changes even if their histograms match. Requires Live RDO and ABR.
     pub live_idr_budget: bool,
+    /// Revisit the IDR once if the escaped packet substantially exceeds
+    /// a third of VBV capacity. Requires live_idr_budget.
+    pub live_idr_recheck: bool,
     /// Use adjacent previews to protect Live ABR from motion bursts,
     /// detect settled cuts and recover credit during sustained stills.
     /// Applies only to Live with RDO.
@@ -1041,6 +1208,9 @@ pub struct Tuning {
     /// frequency weights to local variance and QP. Requires Recording RDO
     /// and local trellis.
     pub game_detail: bool,
+    /// Price Intra4×4 and Intra8×8 coefficients with CABAC, taking local
+    /// contrast and the reuse of reconstructed edges into account. Requires RDO.
+    pub intra_trellis: bool,
     /// Weight of local contrast normalization in reconstructed luma RDO.
     /// In sixteenths, from 0 (plain SSE) through 16 (full weighting).
     /// Requires a reconstructed candidate comparison to affect the stream.
@@ -1056,6 +1226,7 @@ impl Default for Tuning {
         Self {
             leading_rows: false,
             balance_slices: false,
+            merge_skipped_slices: false,
             intra_satd: false,
             contrast_aq: false,
             abr: None,
@@ -1068,9 +1239,11 @@ impl Default for Tuning {
             inter4_trellis: false,
             local_trellis: false,
             game_detail: false,
+            intra_trellis: false,
             structural_rdo: 0,
             live_startup: None,
             live_idr_budget: false,
+            live_idr_recheck: false,
             live_transitions: false,
             live_transition_credit: false,
             live_still_misses: None,
@@ -1196,7 +1369,10 @@ impl H264Encoder {
             || self.in_flight() != 0
             || (tuning.game_detail
                 && (self.rdo != Some(super::EncodingMode::Recording) || !tuning.local_trellis))
-            || ((tuning.inter4_trellis || tuning.local_trellis)
+            || (tuning.intra_trellis && self.rdo.is_none())
+            || ((tuning.inter4_trellis
+                || tuning.local_trellis
+                || tuning.b_prediction.inter_trellis)
                 && (self.rdo.is_none() || tuning.inter8_rate == 0))
             || (tuning.contrast_aq && !self.tools.variance_aq)
             || !(1..=16).contains(&tuning.motion.diamond_iterations)
@@ -1242,6 +1418,7 @@ impl H264Encoder {
             })
             || (tuning.live_idr_budget
                 && (self.rdo != Some(crate::EncodingMode::Live) || !self.rate.is_abr()))
+            || (tuning.live_idr_recheck && !tuning.live_idr_budget)
             || (tuning.live_transition_credit && !tuning.live_transitions)
             || tuning
                 .live_startup
@@ -1266,6 +1443,8 @@ impl H264Encoder {
                 .b_prediction
                 .temporal_direct_min_qp
                 .is_some_and(|q| q > 51)
+            || (tuning.b_prediction.temporal_8x8
+                && tuning.b_prediction.temporal_direct_min_qp.is_none())
             || tuning.b_prediction.temporal_min_coverage.is_some_and(|p| {
                 !(1..=100).contains(&p) || tuning.b_prediction.temporal_direct_min_qp.is_none()
             })
@@ -1280,7 +1459,8 @@ impl H264Encoder {
             || tuning.motion.p_vector_rate > 16
             || tuning.motion.skip_qp_discount > 51
             || tuning.motion.skip_rdo_min_qp > 51
-            || (tuning.motion.satd_refinement.is_some()
+            || ((tuning.motion.satd_refinement.is_some()
+                || tuning.motion.strategy != MotionSearch::Local)
                 && !(self.bands[0].high() && self.tools.subpixel && self.tools.mode_decision))
             || tuning
                 .motion
@@ -1293,6 +1473,7 @@ impl H264Encoder {
             || tuning.dependency_thresholds[0] == 0
             || !tuning.dependency_thresholds.windows(2).all(|w| w[0] < w[1])
             || g.pan_limit.is_some_and(|p| p.percent() > 100)
+            || g.step_limit.is_some_and(|s| s.percent > 100)
             || g.motion_floor > g.reuse_distance
             || g.live_motion_run
                 .is_some_and(|n| usize::from(n.get()) > crate::EncodingMode::Live.lookahead())

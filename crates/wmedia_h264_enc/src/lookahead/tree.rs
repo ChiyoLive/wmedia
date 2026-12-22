@@ -5,6 +5,8 @@ use crate::tuning::TemporalModel;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+mod visibility;
+
 #[derive(Default)]
 struct Image {
     data: Vec<u8>,
@@ -224,6 +226,7 @@ impl Link {
             Self::default(),
             Allocation::default(),
         )
+        .0
     }
 
     fn estimate(
@@ -234,7 +237,7 @@ impl Link {
         left: Self,
         top: Self,
         allocation: Allocation,
-    ) -> Self {
+    ) -> (Self, u32) {
         Self::estimate_with_translation(src, reference, [x, y], [left, top], [0; 2], allocation)
     }
 
@@ -245,14 +248,14 @@ impl Link {
         [left, top]: [Self; 2],
         translation: [i8; 2],
         allocation: Allocation,
-    ) -> Self {
+    ) -> (Self, u32) {
         let mean = (src.iter().map(|&p| u32::from(p)).sum::<u32>() + 8) >> 4;
         let intra = sad(src, [mean as u8; 16]);
         // Costs sum sixteen preview samples. Keep a one-level
         // deviation in the longer memory model.
         let (noise, ceiling) = match allocation.model {
             TemporalModel::Thresholds => (32, 224),
-            TemporalModel::Logarithmic => (16, LOG_CEILING),
+            TemporalModel::Logarithmic | TemporalModel::Visibility => (16, LOG_CEILING),
         };
         if intra < noise {
             // Flat blocks cannot identify a displacement. In a long
@@ -260,12 +263,15 @@ impl Link {
             // A mean difference of one luma level exhausts that credit.
             if allocation.long_window {
                 let difference = sad(src, reference.block(x, y));
-                return Self {
-                    weight: (192 * noise.saturating_sub(difference) / noise) as u8,
-                    ..Self::default()
-                };
+                return (
+                    Self {
+                        weight: (192 * noise.saturating_sub(difference) / noise) as u8,
+                        ..Self::default()
+                    },
+                    0,
+                );
             }
-            return Self::default();
+            return (Self::default(), 0);
         }
         let mut best = (sad(src, reference.block(x, y)), 0i8, 0i8);
         if best.0 > 16 {
@@ -324,20 +330,30 @@ impl Link {
         } else {
             best.0 - MOTION_PENALTY
         };
-        Self {
-            dx: best.1,
-            dy: best.2,
-            weight: allocation.link_weight(weight, residual),
-        }
+        // Save the better of the motion estimate (including signalling)
+        // and the local mean. Flat cells contribute zero. Keep only the
+        // frame sum, so the stored motion grid stays at three bytes per link.
+        (
+            Self {
+                dx: best.1,
+                dy: best.2,
+                weight: allocation.link_weight(weight, residual),
+            },
+            best.0.min(intra),
+        )
     }
 
     fn propagate(self, index: usize, cols: usize, future: u32, dst: &mut [u32]) {
+        self.distribute(index, cols, 256, future, dst);
+    }
+
+    fn distribute(self, index: usize, cols: usize, own: u32, future: u32, dst: &mut [u32]) {
         if self.weight == 0 {
             return;
         }
-        // Each dependent block contributes one unit plus its descendants.
+        // Each dependent block contributes its weight plus its descendants.
         // Saturate dense fan-in before scaling. A zero vector is common.
-        let amount = ((256 + future.min(65535)) * u32::from(self.weight) + 128) >> 8;
+        let amount = ((own + future.min(65535)) * u32::from(self.weight) + 128) >> 8;
         if self.dx == 0 && self.dy == 0 {
             dst[index] += amount;
             return;
@@ -367,7 +383,29 @@ pub(crate) struct MotionPath<'a> {
     len: usize,
 }
 
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+pub(crate) struct OwnedMotion {
+    fields: Vec<Vec<Link>>,
+}
+
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+impl OwnedMotion {
+    pub(crate) fn view(&self) -> MotionPath<'_> {
+        MotionPath {
+            len: self.fields.len(),
+            fields: std::array::from_fn(|i| self.fields.get(i).map_or(&[][..], Vec::as_slice)),
+        }
+    }
+}
+
 impl<'a> MotionPath<'a> {
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    pub(crate) fn owned(&self) -> OwnedMotion {
+        OwnedMotion {
+            fields: self.fields[..self.len].iter().map(|f| f.to_vec()).collect(),
+        }
+    }
+
     pub(super) fn new(queue: &'a VecDeque<Entry>, count: usize) -> Self {
         let mut fields: [&[Link]; 4] = [&[]; 4];
         for i in 0..=count {
@@ -388,6 +426,59 @@ impl<'a> MotionPath<'a> {
             .filter(|[x, y]| x.unsigned_abs().max(y.unsigned_abs()) > threshold)
             .nth(allowed)
             .is_some()
+    }
+
+    // A long step with a well-supported path can be a cheap pan. A fast
+    // object that disappears or changes direction can instead strand a P
+    // anchor four frames from its last useful reference. Sample a bounded
+    // number of tracks before committing to the longest interval.
+    fn loses_support(&self, cols: usize) -> bool {
+        debug_assert_eq!(self.len, 4);
+        let n = self.fields[0].len();
+        let samples = n.min(512);
+        let (mut moving, mut lost) = (0, 0);
+        for i in 0..samples {
+            let index = (i * n + n / 2) / samples;
+            let (mut dx, mut dy) = (0i32, 0i32);
+            let (mut peak, mut complete) = (0, true);
+            for field in &self.fields[..self.len] {
+                let x = (index % cols).wrapping_add_signed(((dx + 2) >> 2) as isize);
+                let y = (index / cols).wrapping_add_signed(((dy + 2) >> 2) as isize);
+                if x >= cols || y >= field.len() / cols {
+                    complete = false;
+                    break;
+                }
+                let link = field[y * cols + x];
+                // Displacements span four luma pixels. At most one eighth
+                // confidence means we hold position and inspect the
+                // remaining links for evidence of fast motion.
+                if link.weight <= 32 {
+                    complete = false;
+                    continue;
+                }
+                peak = peak.max(link.dx.unsigned_abs()).max(link.dy.unsigned_abs());
+                dx += i32::from(link.dx);
+                dy += i32::from(link.dy);
+            }
+            moving += usize::from(peak != 0);
+            lost += usize::from(peak >= 3 && !complete);
+        }
+        // At least a fifth of moving tracks, and 5% of the picture.
+        // A small cursor alone must not shorten the interval.
+        lost > 0 && 5 * lost >= moving.max(samples.div_ceil(4))
+    }
+
+    pub(super) fn pyramid_b_count(&self, cols: usize, recording_crf: bool) -> usize {
+        if !self.loses_support(cols) {
+            3
+        } else if recording_crf {
+            // Move the P anchor all the way to the midpoint. A disposable
+            // B can use both anchors without propagating a poor match.
+            1
+        } else {
+            // Keep the reference B and the lower P cadence under ABR.
+            2
+        }
     }
 
     // Work in picture coordinates, including at a slice boundary. An
@@ -427,25 +518,35 @@ impl<'a> MotionPath<'a> {
 #[derive(Default)]
 pub(super) struct Field {
     pub(super) activity: Vec<crate::picture::Activity>,
+    pub(super) prediction_error: f32,
     links: Vec<Link>,
     costs: [u32; 4],
     offsets: Vec<i8>,
+    visibility: visibility::Map,
 }
 
 impl Field {
-    fn pan_exceeds(&self, percent: u8) -> bool {
+    fn pan_exceeds(&self, percent: u8, pixels: u8) -> bool {
         // One preview sample spans four luma pixels. Ignore matches
         // which could not improve on predicting the local mean.
-        let limit = self.links.len() as u64 * u64::from(percent) / 100;
+        let limit = (self.links.len() as u64 * u64::from(percent) / 100) as usize;
         self.links
             .iter()
-            .filter(|l| l.weight != 0 && l.dx.unsigned_abs().max(l.dy.unsigned_abs()) > 2)
-            .count() as u64
-            > limit
+            .filter(|l| l.weight != 0 && l.dx.unsigned_abs().max(l.dy.unsigned_abs()) > pixels / 4)
+            .nth(limit)
+            .is_some()
     }
 
     pub(super) fn offsets(&self) -> Option<&[i8]> {
         (!self.offsets.is_empty()).then_some(&self.offsets)
+    }
+
+    pub(super) fn local_offsets(&self) -> Option<&[i8]> {
+        self.visibility.offsets()
+    }
+
+    pub(super) fn anchor_offsets(&self) -> Option<&[i8]> {
+        self.offsets().or_else(|| self.local_offsets())
     }
 }
 
@@ -470,7 +571,7 @@ impl Allocation {
         Self {
             model: policy.temporal_model,
             thresholds: policy.dependency_thresholds,
-            long_window: policy.temporal_model == TemporalModel::Logarithmic
+            long_window: policy.temporal_model != TemporalModel::Thresholds
                 && mode == super::EncodingMode::Recording,
             noise: 0,
         }
@@ -501,7 +602,9 @@ impl Allocation {
             TemporalModel::Thresholds => 0,
             // One full future use is neutral at +2. A long CRF window
             // also carries credit through sustained flat areas.
-            TemporalModel::Logarithmic => 2 + i8::from(self.long_window && crf),
+            TemporalModel::Logarithmic | TemporalModel::Visibility => {
+                2 + i8::from(self.long_window && crf)
+            }
         }
     }
 }
@@ -565,14 +668,14 @@ impl PreparedFrame {
 }
 
 impl crate::H264Encoder {
-    /// Create a producer for buffered temporal AQ with at most one B frame.
-    /// Preparing the next input can overlap encoding without borrowing the
-    /// encoder. Submit results in order with [Self::send_prepared].
+    /// Create a producer for buffered temporal AQ without multi-distance
+    /// group costs. Up to one B frame, motion groups and full-span groups
+    /// can all prepare the next input without borrowing the encoder.
+    /// Submit results in order with [Self::send_prepared].
     pub fn input_analyzer(&self) -> Option<InputAnalyzer> {
         let queue = self.lookahead.as_ref()?;
         let tree = queue.tree.as_ref()?;
-        if (queue.max_b > 1 && !queue.motion_groups(&self.tuning)) || self.feedback.target.is_some()
-        {
+        if queue.analysis_depth(&self.tuning) > 1 || self.feedback.target.is_some() {
             return None;
         }
         let allocation = Allocation::new(&self.tuning, queue.mode).with_noise(tree.input.noise);
@@ -638,9 +741,15 @@ impl Admission {
         }
         if options.boundary {
             pair.field.links.clear();
+            pair.field.prediction_error = 0.;
         } else if !Arc::ptr_eq(&pair.previous, &self.previous) {
             self.current = pair.current;
-            return Some(self.match_current(*options));
+            // Both maps describe only this source. A stale predecessor
+            // invalidates its motion, not its spatial activity or contrast.
+            let mut field = self.match_current(*options);
+            field.visibility = pair.field.visibility;
+            field.activity = pair.field.activity;
+            return Some(field);
         }
         self.previous = pair.current;
         self.available = 0;
@@ -652,6 +761,7 @@ impl Admission {
     pub(super) fn start_scene(&mut self, newest: &mut Field) {
         debug_assert!(newest.offsets.is_empty());
         newest.links.clear();
+        newest.prediction_error = 0.;
         newest.costs = [0; 4];
         self.available = self.available.min(1);
     }
@@ -666,7 +776,11 @@ impl Admission {
             image.load(frame);
             self.current = Arc::new(image);
         }
-        self.match_current(options)
+        let mut field = self.match_current(options);
+        if options.allocation.model == TemporalModel::Visibility {
+            field.visibility.analyze(frame);
+        }
+        field
     }
 
     fn match_current(&mut self, options: AnalysisOptions) -> Field {
@@ -679,8 +793,10 @@ impl Admission {
         let mut field = std::mem::take(&mut self.spare);
         field.offsets.clear();
         field.activity.clear();
+        field.visibility.clear();
         let links = &mut field.links;
         links.clear();
+        let mut error = 0u64;
         if !boundary {
             let cols = self.current.stride / 4;
             let translation = if allocation.long_window {
@@ -697,7 +813,7 @@ impl Admission {
                     } else {
                         Link::default()
                     };
-                    left = Link::estimate_with_translation(
+                    let (link, cost) = Link::estimate_with_translation(
                         self.current.block(x, y),
                         &self.previous,
                         [x, y],
@@ -705,13 +821,16 @@ impl Admission {
                         translation,
                         allocation,
                     );
-                    links.push(left);
+                    error += u64::from(cost);
+                    left = link;
+                    links.push(link);
                 }
             }
         }
         // A group of k B pictures needs distances 1..=k+1. Only the
         // extra k grids are retained, independently of lookahead depth.
         // Zero is reserved for unreachable predecessors across a boundary.
+        field.prediction_error = error as f32 / (16 * links.len()).max(1) as f32;
         field.costs = [0; 4];
         if max_b > 1 {
             if boundary {
@@ -739,8 +858,12 @@ impl Admission {
 impl TemporalModel {
     // The incoming score and the link to the preceding picture use
     // 256 units per fully dependent block. An IDR inherits nothing.
-    fn offset(self, importance: u32, inherited: u32, thresholds: [u16; 3]) -> i8 {
+    fn offset(self, importance: u32, inherited: u32, thresholds: [u16; 3], own: u32) -> i8 {
         match self {
+            Self::Visibility => {
+                let benefit = (importance.min(65535) * (256 - inherited / 2)) >> 8;
+                visibility::offset(own + benefit)
+            }
             Self::Thresholds => {
                 let benefit = (importance * (256 - inherited)) >> 8;
                 -(thresholds.partition_point(|&v| u32::from(v) <= benefit) as i8)
@@ -821,13 +944,19 @@ impl Tree {
                 .zip(&self.incoming)
                 .enumerate()
             {
-                link.propagate(j, cols, future, &mut self.outgoing);
+                let own = queue[i].analysis.visibility.weight(j);
+                link.distribute(j, cols, own, future, &mut self.outgoing);
             }
             std::mem::swap(&mut self.incoming, &mut self.outgoing);
             // Plan the front quarter together. As new inputs arrive the
             // next batch will use a fresh window. Never cross a boundary.
             if i - start <= count.div_ceil(4) {
-                let Field { links, offsets, .. } = &mut queue[i - 1].analysis;
+                let Field {
+                    links,
+                    offsets,
+                    visibility,
+                    ..
+                } = &mut queue[i - 1].analysis;
                 let independent = (idr && i == start + 1) || links.is_empty();
                 offsets.resize(n, 0);
                 for (j, (qp, &importance)) in offsets.iter_mut().zip(&self.incoming).enumerate() {
@@ -837,9 +966,12 @@ impl Tree {
                     } else {
                         u32::from(links[j].weight)
                     };
-                    *qp = allocation
-                        .model
-                        .offset(importance, inherited, allocation.thresholds);
+                    *qp = allocation.model.offset(
+                        importance,
+                        inherited,
+                        allocation.thresholds,
+                        visibility.weight(j),
+                    );
                 }
                 if allocation.long_window {
                     smooth_offsets(offsets, cols, &mut self.above);
@@ -911,9 +1043,9 @@ impl Scheduled {
         let n = self.future.data.len() / 16;
         self.benefit.resize(n, 0);
         self.benefit.fill(0);
-        if pyramid && group.count == 3 {
-            // Evaluate the two leaves first. Their contributions flow to
-            // B2, then through its own match to P4. Past pixels are fixed.
+        if pyramid && group.count >= 2 {
+            // Evaluate the leaves first. Their contributions flow to
+            // B2, then through its match to P3 or P4. Past pixels are fixed.
             self.middle.load(&queue[1].frame);
             self.middle_benefit.resize(n, 0);
             self.middle_benefit.fill(0);
@@ -927,16 +1059,18 @@ impl Scheduled {
                 None,
                 &mut self.middle_benefit,
             );
-            self.source.load(&queue[2].frame);
-            credit(
-                &self.source,
-                &self.middle,
-                &self.future,
-                [1, 1],
-                None,
-                Some(&mut self.middle_benefit),
-                &mut self.benefit,
-            );
+            if group.count == 3 {
+                self.source.load(&queue[2].frame);
+                credit(
+                    &self.source,
+                    &self.middle,
+                    &self.future,
+                    [1, 1],
+                    None,
+                    Some(&mut self.middle_benefit),
+                    &mut self.benefit,
+                );
+            }
             credit(
                 &self.middle,
                 &self.past,
@@ -947,8 +1081,14 @@ impl Scheduled {
                 &mut self.benefit,
             );
             self.middle_offsets.resize(n, 0);
-            for (v, &weight) in self.middle_offsets.iter_mut().zip(&self.middle_benefit) {
-                *v = -protection(weight, strength);
+            let local = queue[1].analysis.local_offsets();
+            for (j, (v, &weight)) in self
+                .middle_offsets
+                .iter_mut()
+                .zip(&self.middle_benefit)
+                .enumerate()
+            {
+                *v = local.map_or(0, |a| a[j]) - protection(weight, strength);
             }
         } else {
             for (i, b) in queue.iter().take(group.count).enumerate() {
@@ -966,8 +1106,9 @@ impl Scheduled {
         }
         // Leave the cached display-order map intact for retries.
         self.offsets.resize(n, 0);
+        let anchor_offsets = anchor.analysis.anchor_offsets();
         for (j, offset) in self.offsets.iter_mut().enumerate() {
-            let base = anchor.analysis.offsets.get(j).copied().unwrap_or(0);
+            let base = anchor_offsets.map_or(0, |map| map[j]);
             // Cap the extra scheduled credit without weakening a
             // stronger offset from display-order propagation.
             *offset = (base - protection(self.benefit[j], strength)).max(base.min(-5));
@@ -1043,6 +1184,34 @@ pub(super) fn consistent_motion(queue: &VecDeque<Entry>) -> bool {
     false
 }
 
+// Adjacent references are cheap on a clean sequence. On a noisy
+// sequence an unreliable link alone is a poor reason to shorten the
+// group. Require evidence of motion on the same interval as well.
+pub(super) fn prefer_motion_groups(
+    queue: &VecDeque<Entry>,
+    remaining: u32,
+    peak: f32,
+    step: crate::tuning::StepLimit,
+) -> bool {
+    if peak < 4.0 {
+        return true;
+    }
+    if remaining < 3 || queue.len() < 4 {
+        return false;
+    }
+    let mut group = queue.iter().take(4);
+    if group.clone().any(|e| e.force || e.rate.is_some()) {
+        return false;
+    }
+    let cols = (queue[0].frame.view().size().width.get() as usize).div_ceil(16);
+    let path = MotionPath::new(queue, 3);
+    // When many tracks disappear, fewer long steps remain visible.
+    // Half the normal share suffices to request a closer look at the
+    // cadence. The actual group still has to pass the full path check.
+    let long_step = group.any(|e| e.analysis.pan_exceeds(step.percent / 2, step.pixels.get()));
+    long_step && path.loses_support(cols)
+}
+
 pub(super) fn group_limit(
     queue: &VecDeque<Entry>,
     max_b: usize,
@@ -1054,13 +1223,22 @@ pub(super) fn group_limit(
     // Step limits treat any large jump as evidence. Path limits allow
     // cancellation and count only trajectories supported at every step.
     use crate::tuning::PanLimit;
-    let max_b = match tuning.pan_limit {
-        Some(PanLimit::PerStep { percent }) => queue
+    // A group of k B pictures crosses k+1 steps. A large first or
+    // second step rules out even a single B. Check steps once before
+    // tracing the longer paths through the surviving prefixes.
+    let step_bound = |percent, pixels| {
+        queue
             .iter()
             .take(max_b + 1)
-            .take_while(|e| !e.analysis.pan_exceeds(percent))
+            .take_while(|e| !e.analysis.pan_exceeds(percent, pixels))
             .count()
-            .saturating_sub(1),
+            .saturating_sub(1)
+    };
+    let max_b = tuning
+        .step_limit
+        .map_or(max_b, |s| step_bound(s.percent, s.pixels.get()));
+    let max_b = match tuning.pan_limit {
+        Some(PanLimit::PerStep { percent }) => max_b.min(step_bound(percent, 8)),
         Some(PanLimit::AnchorPath { percent, pixels }) => {
             let cols = (queue[0].frame.view().size().width.get() as usize).div_ceil(16);
             let last = max_b.min(queue.len() - 1).min(remaining as usize);
@@ -1072,7 +1250,7 @@ pub(super) fn group_limit(
         }
         None => max_b,
     };
-    if max_b == 0 || queue[0].analysis.costs[0] == 0 {
+    if tuning.full_span || max_b == 0 || queue[0].analysis.costs[0] == 0 {
         return max_b;
     }
     let mut costs = [[0; 4]; HORIZON];
@@ -1189,20 +1367,20 @@ mod tests {
         let options = Allocation::default();
         let last = r.stride - 4;
         let src = r.block(last, 0);
-        let link =
+        let (link, _) =
             Link::estimate_with_translation(src, &r, [last - 95, 0], [seed; 2], [95, 0], options);
         assert_eq!((link.dx, link.dy), (95, 0));
         assert!(link.weight > 0);
         let cols = r.stride / 4;
         let mut dst = vec![0; cols * (r.rows / 4)];
         // Use a legal aligned origin for the propagation test.
-        let link =
+        let (link, _) =
             Link::estimate_with_translation(src, &r, [last - 96, 0], [seed; 2], [96, 0], options);
         link.propagate((last - 96) / 4, cols, 1, &mut dst);
         assert_eq!(dst.iter().filter(|&&n| n > 0).count(), 1);
         assert!(dst[cols - 1] > 0);
         for [dx, dy] in [[-95, 0], [96, 0], [0, -64]] {
-            let zero = Link::estimate_with_translation(
+            let (zero, _) = Link::estimate_with_translation(
                 r.block(0, 0),
                 &r,
                 [0, 0],
@@ -1212,7 +1390,7 @@ mod tests {
             );
             assert_eq!((zero.dx, zero.dy), (0, 0));
         }
-        let guarded = Link::estimate_with_translation(
+        let (guarded, _) = Link::estimate_with_translation(
             r.block(4, 0),
             &r,
             [0, 0],
@@ -1350,9 +1528,50 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert!(field.pan_exceeds(49));
-        assert!(!field.pan_exceeds(50));
-        assert!(!Field::default().pan_exceeds(0));
+        assert!(field.pan_exceeds(49, 8));
+        assert!(!field.pan_exceeds(50, 8));
+        assert!(field.pan_exceeds(24, 19));
+        assert!(!field.pan_exceeds(0, 20));
+        assert!(!Field::default().pan_exceeds(0, 8));
+    }
+
+    #[test]
+    fn only_unreliable_fast_motion_shortens_a_pyramid() {
+        let quiet = Link {
+            weight: 200,
+            ..Default::default()
+        };
+        let test = |step: i8, weak: u8, affected: usize, active: usize| {
+            let mut next = [quiet; 100];
+            let mut old = [quiet; 100];
+            // All sample positions are real cells. Starting at 0 here
+            // lets the displaced link land one cell to the right.
+            for link in &mut next[..active] {
+                link.dx = 1;
+            }
+            for link in &mut next[..affected] {
+                link.dx = step;
+            }
+            for link in &mut old[1..=affected] {
+                link.weight = weak;
+            }
+            let path = MotionPath {
+                fields: [&next, &old, &[quiet; 100], &[quiet; 100]],
+                len: 4,
+            };
+            [false, true].map(|recording| path.pyramid_b_count(100, recording))
+        };
+        assert_eq!(test(3, 33, 20, 100), [3, 3]);
+        assert_eq!(test(3, 32, 19, 100), [3, 3]);
+        assert_eq!(test(3, 32, 20, 100), [2, 1]);
+        assert_eq!(test(2, 0, 20, 100), [3, 3]);
+        assert_eq!(test(3, 0, 4, 4), [3, 3]);
+        assert_eq!(test(3, 0, 5, 5), [2, 1]);
+        let empty = MotionPath {
+            fields: [&[]; 4],
+            len: 4,
+        };
+        assert_eq!(empty.pyramid_b_count(1, true), 3);
     }
 
     #[test]
@@ -1381,6 +1600,151 @@ mod tests {
             len: 2,
         };
         assert!(!reverse.exceeds(4, 0, 1));
+    }
+
+    fn four_pictures() -> VecDeque<Entry> {
+        let size = wmedia_core::Video {
+            width: 128.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
+        };
+        let mut pool = wmedia_core::FramePool::new(size, 4).unwrap();
+        (0..4)
+            .map(|_| {
+                let frame = pool.try_acquire().unwrap().freeze();
+                Entry {
+                    preview: super::super::Preview::new(&frame),
+                    frame,
+                    repeated: Vec::new(),
+                    scroll: false,
+                    prefer_intra: false,
+                    force: false,
+                    rate: None,
+                    dts: None,
+                    analysis: Field::default(),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn adaptive_motion_groups_need_evidence_for_shortening() {
+        let mut queue = four_pictures();
+        let step = crate::tuning::StepLimit {
+            percent: 6,
+            pixels: 24.try_into().unwrap(),
+        };
+        let prefer =
+            |q: &VecDeque<Entry>, remaining, peak| prefer_motion_groups(q, remaining, peak, step);
+        // A cheap adjacent prediction is sufficient even at the GOP tail.
+        assert!(prefer(&queue, 1, 3.99));
+        assert!(!prefer(&queue, 3, 4.0));
+
+        // One broken trajectory among eight moving blocks does not
+        // cross the one-fifth threshold. Two lost tracks do.
+        for e in &mut queue {
+            e.analysis.links = vec![
+                Link {
+                    dx: 0,
+                    dy: 0,
+                    weight: 192
+                };
+                8
+            ];
+        }
+        for link in &mut queue[3].analysis.links {
+            link.dx = -3;
+        }
+        queue[3].analysis.links[7].dx = -8;
+        assert!(!prefer(&queue, 3, 6.0));
+        queue[2].analysis.links[4].weight = 0;
+        assert!(prefer(&queue, 3, 6.0));
+        // One long step out of eight exceeds half a 20% allowance,
+        // but stays below half a 26% allowance.
+        for (percent, expected) in [(20, true), (26, false)] {
+            let limit = crate::tuning::StepLimit { percent, ..step };
+            assert_eq!(prefer_motion_groups(&queue, 3, 6.0, limit), expected);
+        }
+        assert!(!prefer(&queue, 2, 6.0));
+        queue[1].force = true;
+        assert!(!prefer(&queue, 3, 6.0));
+        queue[1].force = false;
+        queue[2].rate = Some(1_000_000);
+        assert!(!prefer(&queue, 3, 6.0));
+        queue[2].rate = None;
+        // Broken short tracks on a fine texture are insufficient.
+        queue[3].analysis.links[7].dx = -3;
+        assert!(!prefer(&queue, 3, 6.0));
+        queue.pop_back();
+        assert!(!prefer(&queue, 3, 6.0));
+    }
+
+    #[test]
+    fn both_motion_limits_guard_the_entire_group() {
+        use crate::tuning::{GroupTuning, PanLimit, StepLimit};
+        let mut queue = four_pictures();
+        let links = |dx: i8| {
+            (0..8)
+                .map(|i| Link {
+                    dx,
+                    dy: 0,
+                    weight: if (0..32).contains(&(4 * i + dx)) {
+                        192
+                    } else {
+                        0
+                    },
+                })
+                .collect::<Vec<_>>()
+        };
+        let path = GroupTuning {
+            full_span: true,
+            pan_limit: Some(PanLimit::AnchorPath {
+                percent: 12,
+                pixels: 48.try_into().unwrap(),
+            }),
+            ..Default::default()
+        };
+        let both = GroupTuning {
+            step_limit: Some(StepLimit {
+                percent: 6,
+                pixels: 24.try_into().unwrap(),
+            }),
+            ..path
+        };
+        assert_eq!(both.adaptive_step(), None);
+        let mut adaptive = GroupTuning {
+            motion_groups: true,
+            ..both
+        };
+        assert_eq!(adaptive.adaptive_step(), both.step_limit);
+        adaptive.step_limit.as_mut().unwrap().pixels = 49.try_into().unwrap();
+        assert_eq!(adaptive.adaptive_step(), None);
+        adaptive.step_limit = both.step_limit;
+        adaptive.step_limit.as_mut().unwrap().percent = 13;
+        assert_eq!(adaptive.adaptive_step(), None);
+        // Four steady 16-pixel steps would cross the anchor limit.
+        for entry in &mut queue {
+            entry.analysis.links = links(4);
+        }
+        assert_eq!(group_limit(&queue, 3, 3, both), 2);
+        assert_eq!(group_limit(&queue, 3, 1, both), 1);
+        // A reversal hides two 32-pixel jumps from the net displacement.
+        queue[0].analysis.links = links(8);
+        queue[1].analysis.links = links(-8);
+        assert_eq!(group_limit(&queue, 3, 3, path), 3);
+        assert_eq!(group_limit(&queue, 3, 3, both), 0);
+        // A missing match prevents tracing across the jump. Its own
+        // step still rules out the last B, at any position in the group.
+        for jump in 0..4 {
+            for (i, entry) in queue.iter_mut().enumerate() {
+                entry.analysis.links = if i == jump {
+                    links(-8)
+                } else {
+                    vec![Link::default(); 8]
+                };
+            }
+            assert_eq!(group_limit(&queue, 3, 3, path), 3);
+            assert_eq!(group_limit(&queue, 3, 3, both), jump.saturating_sub(1));
+        }
     }
 
     #[test]
@@ -1437,6 +1801,9 @@ mod tests {
         };
         link.propagate(3, 2, 0, &mut dst);
         assert_eq!(dst, [8, 24, 24, 72]);
+        let mut weighted = [0; 4];
+        link.distribute(3, 2, 384, 128, &mut weighted);
+        assert_eq!(weighted, [16, 48, 48, 144]);
         let mut reverse = [0; 4];
         Link {
             dx: 1,
@@ -1522,6 +1889,7 @@ mod tests {
                 Link::default(),
                 Allocation::default(),
             )
+            .0
         };
         assert_eq!(estimate([128; 16]).weight, 0);
         let still = estimate(reference.block(4, 0));
@@ -1557,6 +1925,7 @@ fn motion_groups_respect_repeats_motion_and_control_boundaries() {
         assert_eq!(look.motion_group(3, groups), 1);
         let frame = make(level);
         look.queue.push_back(Entry {
+            repeated: Vec::new(),
             scroll: false,
             prefer_intra: false,
             preview: super::Preview::new(&frame),
@@ -1648,6 +2017,7 @@ fn scheduled_credit_is_local_and_retries_do_not_accumulate() {
             }
             let frame = frame.freeze();
             Entry {
+                repeated: Vec::new(),
                 scroll: false,
                 prefer_intra: false,
                 preview: super::Preview::new(&frame),
@@ -1727,12 +2097,12 @@ fn logarithmic_steps_round_the_full_dependency_ratio() {
     let thresholds = crate::Tuning::default().dependency_thresholds;
     for score in 0u32..=16_384 {
         let rounded = (2. * (1. + f64::from(score) / 256.).log2()).round() as i8;
-        assert_eq!(model.offset(score, 0, thresholds), -rounded.min(12));
+        assert_eq!(model.offset(score, 0, thresholds, 256), -rounded.min(12));
     }
-    assert_eq!(model.offset(u32::MAX, 240, thresholds), -12);
-    assert_eq!(model.offset(256, 0, thresholds), -2);
-    assert_eq!(model.offset(256, 240, thresholds), -1);
-    assert_eq!(model.offset(0, 0, thresholds), 0);
+    assert_eq!(model.offset(u32::MAX, 240, thresholds, 256), -12);
+    assert_eq!(model.offset(256, 0, thresholds, 256), -2);
+    assert_eq!(model.offset(256, 240, thresholds, 256), -1);
+    assert_eq!(model.offset(0, 0, thresholds, 256), 0);
 }
 
 #[test]
@@ -1756,6 +2126,7 @@ fn logarithmic_allocation_keeps_reused_detail_on_predicted_blocks() {
                 ..Default::default()
             },
         )
+        .0
     };
     assert_eq!(estimate(Thresholds).weight, 0);
     let link = estimate(Logarithmic);
@@ -1768,7 +2139,7 @@ fn logarithmic_allocation_keeps_reused_detail_on_predicted_blocks() {
             link.propagate(0, 1, total, &mut credit);
             total = credit[0];
         }
-        model.offset(total, u32::from(link.weight), thresholds)
+        model.offset(total, u32::from(link.weight), thresholds, 256)
     };
     assert_eq!(
         repeated(
@@ -1809,6 +2180,7 @@ fn a_settled_layout_change_cannot_cache_a_p_map_for_the_new_idr() {
         .map(|i| {
             let frame = if i == 0 { old.clone() } else { new.clone() };
             Entry {
+                repeated: Vec::new(),
                 scroll: false,
                 prefer_intra: false,
                 preview: super::Preview::new(&frame),
@@ -1922,7 +2294,8 @@ fn quantization_preserves_unsupported_and_perfect_motion_links() {
         Link::default(),
         Link::default(),
         allocation,
-    );
+    )
+    .0;
     // The motion penalty belongs only to the rate estimate.
     assert_eq!((link.dx, link.dy, link.weight), (-4, 0, 240));
 }
@@ -1953,7 +2326,7 @@ fn only_the_long_logarithmic_window_carries_flat_reuse() {
             dy: 0,
             weight: 224,
         };
-        let link = Link::estimate(src, &reference, 0, 0, seed, seed, profile);
+        let link = Link::estimate(src, &reference, 0, 0, seed, seed, profile).0;
         assert_eq!((link.dx, link.dy), (0, 0));
         link.weight
     };

@@ -148,6 +148,8 @@ pub struct DspFns {
     quadrants: Option<Quadrants>,
     cross: Option<fn(Plane8<'_>, Window<'_>) -> [u32; 9]>,
     variance: fn(Plane8<'_>) -> u32,
+    gradients: fn(&Luma16, &Luma16, bool) -> [[i32; 5]; 4],
+    quadrant_variance: fn(Plane8<'_>) -> [u32; 4],
     luma_cross: Option<fn(Window<'_>, &mut [Luma16; 5]) -> bool>,
     block_error: Option<BlockError>,
     diamond_costs: Option<DiamondCosts>,
@@ -155,6 +157,7 @@ pub struct DspFns {
     tile_search: Option<TileSearch>,
     sparse_search: Option<SparseSearch>,
     axial_costs: Option<AxialCosts>,
+    luma8: Option<fn(Window<'_>) -> Pixels8>,
     luma: fn(Window<'_>) -> Block,
     chroma: fn(Window<'_>) -> Block,
     chroma_mb: Option<fn(Window<'_>) -> Chroma8>,
@@ -192,6 +195,8 @@ static SCALAR: DspFns = DspFns {
     intra_cost,
     weak_edge,
     variance,
+    gradients: gradient_products,
+    quadrant_variance,
     luma_cross: None,
     block_error: None,
     diamond_costs: None,
@@ -200,6 +205,7 @@ static SCALAR: DspFns = DspFns {
     sparse_search: None,
     axial_costs: None,
     luma: luma_block,
+    luma8: None,
     chroma: chroma_block,
     chroma_mb: None,
     chroma_levels: chroma_levels::<false>,
@@ -226,6 +232,69 @@ static SCALAR: DspFns = DspFns {
     fractional_sad,
 };
 
+// Central differences on the average of the current and predicted
+// patches. Each quadrant uses only its own interior samples.
+fn gradient_products(src: &Luma16, pred: &Luma16, sparse: bool) -> [[i32; 5]; 4] {
+    std::array::from_fn(|q| {
+        let mut s = [0; 5];
+        for y in 1 + q / 2 * 8..7 + q / 2 * 8 {
+            for x in 1 + q % 2 * 8..7 + q % 2 * 8 {
+                if sparse && (x ^ y) & 1 != 0 {
+                    continue;
+                }
+                let sum = |x: usize, y: usize| i32::from(src[y][x]) + i32::from(pred[y][x]);
+                let a = (sum(x + 1, y) - sum(x - 1, y)) / 2;
+                let b = (sum(x, y + 1) - sum(x, y - 1)) / 2;
+                let d = i32::from(src[y][x]) - i32::from(pred[y][x]);
+                for (v, add) in s.iter_mut().zip([a * a, a * b, b * b, a * d, b * d]) {
+                    *v += add;
+                }
+            }
+        }
+        s
+    })
+}
+
+impl DspFns {
+    /// For each luma quadrant, return sums of xx, xy, yy, xt and yt.
+    /// x and y are central differences of the mean of the two blocks,
+    /// t is source minus prediction. Use the inner 6×6 area, optionally
+    /// keeping just the 18 positions of even checkerboard parity.
+    pub fn gradient_products(&self, src: &Luma16, pred: &Luma16, sparse: bool) -> [[i32; 5]; 4] {
+        (self.gradients)(src, pred, sparse)
+    }
+}
+
+#[test]
+fn gradient_products_match_the_scalar_interior() {
+    let dsp = DspFns::detect();
+    let mut seed = 3u32;
+    let mut sample = || {
+        std::array::from_fn(|_| {
+            std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+        })
+    };
+    let a = std::array::from_fn(|_| std::array::from_fn(|x| x as u8));
+    let b = a.map(|row| row.map(|x| x + 5));
+    for sparse in [false, true] {
+        let n = if sparse { 18 } else { 36 };
+        assert_eq!(
+            dsp.gradient_products(&a, &b, sparse),
+            [[4 * n, 0, 0, -10 * n, 0]; 4]
+        );
+        for _ in 0..256 {
+            let (a, b) = (sample(), sample());
+            assert_eq!(
+                dsp.gradient_products(&a, &b, sparse),
+                gradient_products(&a, &b, sparse)
+            );
+        }
+    }
+}
+
 // Each factor is bounded by a 16x16 block. Even 256^2 * 255^2
 // fits in u32. Keep the products exact until the final division.
 fn variance(plane: Plane8<'_>) -> u32 {
@@ -241,6 +310,33 @@ fn variance(plane: Plane8<'_>) -> u32 {
     (squares * n - sum * sum) / (n * n)
 }
 
+fn quadrant_variance(p: Plane8<'_>) -> [u32; 4] {
+    std::array::from_fn(|i| {
+        let (x, y) = (i % 2 * 8, i / 2 * 8);
+        let w = p.width.saturating_sub(x).min(8);
+        let h = p.height.saturating_sub(y).min(8);
+        let n = (w * h) as u32;
+        if n == 0 {
+            return 0;
+        }
+        let (mut sum, mut squares) = (0, 0);
+        for j in y..y + h {
+            for &sample in &p.data[j * p.stride + x..][..w] {
+                let v = u32::from(sample);
+                sum += v;
+                squares += v * v;
+            }
+        }
+        // The full 8×8 footprint has exactly 2^12 sample pairs.
+        let numerator = n * squares - sum * sum;
+        if n == 64 {
+            numerator
+        } else {
+            ((u64::from(numerator) << 12) / u64::from(n * n)) as u32
+        }
+    })
+}
+
 impl DspFns {
     /// Population variance of visible samples, rounded down.
     /// Returns `None` if either side exceeds 16 pixels.
@@ -250,6 +346,18 @@ impl DspFns {
             return None;
         }
         Some((self.variance)(plane))
+    }
+
+    /// Population variance in each 8×8 quadrant, in raster order.
+    /// Multiply by 4096 before rounding down to preserve low contrast.
+    /// Only visible samples participate. An empty quadrant returns zero.
+    /// Returns `None` if either side exceeds 16 pixels.
+    #[inline]
+    pub fn quadrant_variance_q12(&self, plane: Plane8<'_>) -> Option<[u32; 4]> {
+        if plane.width > 16 || plane.height > 16 {
+            return None;
+        }
+        Some((self.quadrant_variance)(plane))
     }
 
     /// Produce a 16x16 luma prediction and the four one-quarter-pixel
@@ -501,6 +609,22 @@ impl DspFns {
         })
     }
 
+    /// Predict one 8×8 luma region as raster-order bytes. The position
+    /// uses quarter samples and the same border rules as `luma_4x4`.
+    #[inline]
+    pub fn luma_8x8(&self, reference: Plane8<'_>, position: [usize; 2]) -> Option<Pixels8> {
+        let r = reference.window(position, 2, 8, 8)?;
+        if r.integer() {
+            return Some(r.integer8());
+        }
+        if r.interior(8, 8)
+            && let Some(predict) = self.luma8
+        {
+            return Some(predict(r));
+        }
+        Some(r.tiled8(self.luma))
+    }
+
     /// Predict a 4×4 chroma block. Coordinates are absolute eighth samples.
     /// Returns None when the integer footprint extends beyond the reference.
     #[inline]
@@ -536,9 +660,7 @@ impl DspFns {
     pub fn chroma_pixels(&self, reference: Plane8<'_>, position: [usize; 2]) -> Option<Chroma8> {
         let r = reference.window(position, 3, 8, 8)?;
         if r.integer() {
-            return Some(std::array::from_fn(|j| {
-                *reference.data[r.offset(0, j)..].first_chunk().unwrap()
-            }));
+            return Some(r.integer8());
         }
         if r.col + 8 < reference.width
             && r.row + 8 < reference.height
@@ -546,20 +668,7 @@ impl DspFns {
         {
             return Some(predict(r));
         }
-        let mut rows = [[0; 8]; 8];
-        for i in 0..4 {
-            let (x, y) = (i % 2 * 4, i / 2 * 4);
-            let tile = Window {
-                col: r.col + x,
-                row: r.row + y,
-                ..r
-            };
-            let block = (self.chroma)(tile);
-            for (j, row) in block.as_chunks::<4>().0.iter().enumerate() {
-                rows[y + j][x..x + 4].copy_from_slice(&row.map(|v| v as u8));
-            }
-        }
-        Some(rows)
+        Some(r.tiled8(self.chroma))
     }
 
     /// Absolute difference against a quarter-sample luma candidate, capped
@@ -613,6 +722,29 @@ impl Window<'_> {
     #[inline]
     fn integer_block(&self) -> Block {
         std::array::from_fn(|i| i32::from(self.plane.data[self.offset(i % 4, i / 4)]))
+    }
+
+    #[inline]
+    fn integer8(&self) -> Pixels8 {
+        std::array::from_fn(|j| *self.plane.data[self.offset(0, j)..].first_chunk().unwrap())
+    }
+
+    #[inline]
+    fn tiled8(self, predict: fn(Window<'_>) -> Block) -> Pixels8 {
+        let mut rows = [[0; 8]; 8];
+        for i in 0..4 {
+            let (x, y) = (i % 2 * 4, i / 2 * 4);
+            let tile = Window {
+                col: self.col + x,
+                row: self.row + y,
+                ..self
+            };
+            let block = predict(tile);
+            for (j, row) in block.as_chunks::<4>().0.iter().enumerate() {
+                rows[y + j][x..x + 4].copy_from_slice(&row.map(|v| v as u8));
+            }
+        }
+        rows
     }
 
     // Select the edge path once for the entire candidate, never per tap.
@@ -1071,12 +1203,21 @@ fn macroblocks_match_individual_predictions_and_costs() {
     let src = std::array::from_fn(|y| std::array::from_fn(|x| bytes[16 * y + x]));
     for dsp in [DspFns::scalar(), DspFns::detect()] {
         let mut dst = [[77; 16]; 16];
+        assert_eq!(dsp.luma_8x8(view, [100, 0]), None);
+        assert_eq!(dsp.luma_8x8(view, [0, 100]), None);
         assert_eq!(dsp.luma_16x16(view, [68, 0], &mut dst), None);
         assert_eq!(dst, [[77; 16]; 16]);
         for (x, y) in [(0, 0), (1, 8), (2, 2), (13, 13), (14, 2), (16, 16), (7, 9)] {
             for phase in 0..16 {
                 let (a, b) = (4 * x + phase % 4, 4 * y + phase / 4);
                 dsp.luma_16x16(view, [a, b], &mut dst).unwrap();
+                for q in 0..4 {
+                    let (col, row) = (q % 2 * 8, q / 2 * 8);
+                    let pixels = dsp.luma_8x8(view, [a + 4 * col, b + 4 * row]).unwrap();
+                    for (j, line) in pixels.iter().enumerate() {
+                        assert_eq!(*line, dst[row + j][col..col + 8]);
+                    }
+                }
                 for i in 0..16 {
                     let (col, row) = (i % 4 * 4, i / 4 * 4);
                     let block = DspFns::scalar()

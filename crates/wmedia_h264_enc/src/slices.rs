@@ -1,8 +1,12 @@
-//! Each band owns its entropy state, neighbours and two reference buffers.
+//! Each band owns its entropy state, neighbours and active reference buffers.
 //! Only complete, budget-approved access units advance the reference pictures.
 use crate::{CodingTools, Entropy, Error, Picture, References, Trial};
+use std::borrow::Cow;
 use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
 use wmedia_h264::{Slice, bits::BitWriter, independent_header, progressive_header};
+
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+pub(crate) mod frames;
 
 enum Display {
     Anchor,
@@ -12,53 +16,86 @@ enum Display {
 }
 
 pub(super) struct Band {
-    top: usize,
-    size: Video,
-    first: u32,
-    current: Picture,
+    pub work: Work,
     reference: Picture,
     past: Option<Box<Picture>>,
     // Extra anchors are allocated lazily, only for deep P prediction.
     archive: [Option<Box<Picture>>; 2],
-    scratch: crate::picture::Scratch,
     display: Display,
     intermediate: Option<Box<Picture>>,
     middle: Option<Box<Picture>>,
-    neighbours: [usize; 2],
-    pub rbsp: Vec<u8>,
-    sibling: Option<Box<Sibling>>,
+    sibling: Option<Box<Work>>,
 }
 
-struct Sibling {
+#[derive(Clone, Copy)]
+struct Layout {
+    top: usize,
+    size: Video,
+    first: u32,
+    neighbours: [usize; 2],
+    high: bool,
+    independent: bool,
+}
+
+impl Layout {
+    fn picture(self) -> Picture {
+        let mut p = Picture::band(
+            self.size,
+            wmedia_dsp::h264::DspFns::detect(),
+            self.neighbours,
+        );
+        p.independent = self.independent;
+        p.high = self.high;
+        p
+    }
+
+    fn allocate(self) -> Work {
+        Work {
+            layout: self,
+            current: self.picture(),
+            scratch: Default::default(),
+            rbsp: Vec::with_capacity(self.size.width.get() as usize),
+            all_skip: None,
+        }
+    }
+}
+
+// One exclusive destination. References may be borrowed by many pictures.
+pub(super) struct Work {
+    layout: Layout,
     current: Picture,
     scratch: crate::picture::Scratch,
-    rbsp: Vec<u8>,
+    pub rbsp: Vec<u8>,
     all_skip: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
 struct Inputs<'a> {
-    neighbours: [usize; 2],
-    top: usize,
-    first: u32,
-    size: Video,
-    reference: &'a Picture,
+    reference: Option<&'a Picture>,
     history: [Option<&'a Picture>; 3],
     middle: Option<&'a Picture>,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Job<'a> {
-    pub paired_anchor: bool,
-    pub weighted_p: bool,
+pub(super) struct Plan<'a> {
     pub activity: &'a [crate::picture::Activity],
     pub following_b: Option<&'a wmedia_core::Frame<Yuv420p>>,
+    pub repeated: &'a [bool],
     pub temporal: Option<&'a [i8]>,
     pub path: Option<&'a crate::lookahead::MotionPath<'a>>,
+    pub frame: &'a FrameRef<'a, Yuv420p>,
+    pub job: Job,
+}
+
+/// All picture decisions are independent of the lifetime of the input
+/// and its preview. A frame worker can retain this part of a plan.
+#[derive(Clone, Copy)]
+pub(super) struct Job {
+    pub paired_anchor: bool,
+    pub weighted_p: bool,
     pub references: References,
     pub branch: crate::Branch,
     pub role: Option<wmedia_h264::PyramidRole>,
-    pub frame: &'a FrameRef<'a, Yuv420p>,
     pub kind: Slice,
     pub poc: Option<u8>,
     pub anchor_spans: [u8; 4],
@@ -74,6 +111,7 @@ pub(super) struct Job<'a> {
     pub local_trellis: bool,
     pub chroma_discount: bool,
     pub game_detail: bool,
+    pub intra_trellis: bool,
     pub structural_rdo: u8,
     pub search: crate::tuning::MotionTuning,
     pub b_prediction: crate::tuning::BPrediction,
@@ -86,20 +124,25 @@ pub(super) struct Job<'a> {
     pub split: bool,
 }
 
-impl Job<'_> {
+impl Job {
     // Both the slice header and the macroblock search must make this
     // choice on every retry. A flash can extend even a single-B interval.
     pub(super) fn temporal_scale(&self) -> Option<i32> {
         if self.qp < self.b_prediction.temporal_direct_min_qp?
-            || self.branch != crate::Branch::Flat
-            || self.role.is_some()
+            || !matches!(self.branch, crate::Branch::Flat | crate::Branch::Middle)
         {
             return None;
         }
         let References::Bidirectional(distances) = self.references else {
             return None;
         };
-        if self.rdo? != crate::EncodingMode::Recording && distances != [1, 1] {
+        let recording = self.rdo? == crate::EncodingMode::Recording;
+        if self.branch == crate::Branch::Middle {
+            // Only an evenly spaced midpoint has the same list 0
+            // reference and half the forward displacement.
+            return (distances == [2, 2]).then_some(128);
+        }
+        if (!recording || !self.weighted_p) && distances != [1, 1] {
             return None;
         }
         // H.264 §8.4.1.2.3, DistScaleFactor in Q8. Picture order counts
@@ -114,12 +157,74 @@ impl Job<'_> {
             _ => None,
         }
     }
+
+    fn header(
+        &self,
+        writer: &mut BitWriter,
+        first: u32,
+        initial: u8,
+        weight: [wmedia_h264::PredictionWeight; 3],
+    ) -> Result<(), Error> {
+        let cabac = self.tools.entropy == Entropy::Cabac;
+        if let Some(role) = self.role {
+            wmedia_h264::pyramid_header(
+                writer,
+                self.kind,
+                initial,
+                first,
+                self.split,
+                self.poc.ok_or(Error::Range)?,
+                role,
+            )?;
+        } else if self.weighted_p && matches!(self.kind, Slice::Predicted(_) | Slice::Disposable(_))
+        {
+            let mut weights = [[wmedia_h264::PredictionWeight::IDENTITY; 3]; 4];
+            weights[0] = weight;
+            let count = match self.references {
+                References::History(n) => n,
+                _ => 0,
+            };
+            wmedia_h264::weighted_p_header(
+                writer,
+                self.kind,
+                initial,
+                first,
+                self.split,
+                self.poc.ok_or(Error::Range)?,
+                &weights[..=count],
+            )?;
+        } else if let (References::History(1), Slice::Predicted(num)) = (self.references, self.kind)
+        {
+            wmedia_h264::two_reference_p_header(writer, num, initial, first, self.split, self.poc)?;
+        } else if let Slice::Bidirectional(num) = self.kind {
+            wmedia_h264::BSlice {
+                temporal_direct: self.temporal_scale().is_some(),
+                reference: self.branch == crate::Branch::Middle,
+                deblock: self.b_prediction.deblock,
+            }
+            .header(
+                writer,
+                num,
+                initial,
+                first,
+                self.split,
+                self.poc.ok_or(Error::Range)?,
+            )?;
+        } else if let Some(poc) = self.poc {
+            wmedia_h264::reordered_header(writer, self.kind, initial, first, self.split, poc)?;
+        } else if self.split {
+            independent_header(writer, self.kind, initial, cabac, first)?;
+        } else {
+            progressive_header(writer, self.kind, initial, self.filter, cabac)?;
+        }
+        Ok(())
+    }
 }
 
 impl Band {
     #[cfg(feature = "residual-stats")]
     pub(super) fn collect_stats(&self, stats: &mut crate::PictureStats) {
-        self.current.collect_stats(stats);
+        self.work.current.collect_stats(stats);
     }
 
     pub fn split(size: Video, count: std::num::NonZeroU8, high: bool) -> Result<Vec<Self>, Error> {
@@ -203,7 +308,7 @@ impl Band {
         if bands
             .iter()
             .zip(&cuts)
-            .all(|(band, &row)| band.top.abs_diff(row as usize * 16) <= tolerance)
+            .all(|(band, &row)| band.work.layout.top.abs_diff(row as usize * 16) <= tolerance)
         {
             return Ok(None);
         }
@@ -212,7 +317,6 @@ impl Band {
 
     fn from_rows(size: Video, high: bool, cuts: &[u32]) -> Result<Vec<Self>, Error> {
         let n = cuts.len() - 1;
-        let dsp = wmedia_dsp::h264::DspFns::detect();
         let height = |i: usize| (16 * (cuts[i + 1] - cuts[i])) as usize;
         (0..n)
             .map(|i| {
@@ -228,27 +332,23 @@ impl Band {
                     if i > 0 { height(i - 1) } else { 0 },
                     if i + 1 < n { height(i + 1) } else { 0 },
                 ];
-                let picture = || {
-                    let mut p = Picture::band(band, dsp, neighbours);
-                    p.independent = n > 1;
-                    p.high = high;
-                    p
-                };
-                Ok(Self {
+                let layout = Layout {
                     top: first_row as usize * 16,
                     size: band,
                     first: first_row * size.width.get().div_ceil(16),
-                    current: picture(),
                     neighbours,
+                    high,
+                    independent: n > 1,
+                };
+                Ok(Self {
+                    work: layout.allocate(),
                     past: None,
                     archive: [None, None],
-                    scratch: Default::default(),
                     sibling: None,
                     display: Display::Anchor,
                     intermediate: None,
                     middle: None,
-                    reference: picture(),
-                    rbsp: Vec::with_capacity(size.width.get() as usize),
+                    reference: layout.picture(),
                 })
             })
             .collect()
@@ -256,11 +356,14 @@ impl Band {
 
     // Always take the committed anchor, even if the last output was a B.
     pub fn anchor_luma(&self) -> (Plane<'_>, usize) {
-        (self.reference.planes()[0], self.size.height.get() as usize)
+        (
+            self.reference.planes()[0],
+            self.work.layout.size.height.get() as usize,
+        )
     }
 
     pub fn high(&self) -> bool {
-        self.current.high
+        self.work.current.high
     }
 
     pub fn clear_reorder(&mut self) {
@@ -268,7 +371,7 @@ impl Band {
         self.middle = None;
         self.sibling = None;
         self.intermediate = None;
-        self.scratch = Default::default();
+        self.work.scratch = Default::default();
         self.past = None;
         self.archive = [None, None];
     }
@@ -278,14 +381,8 @@ impl Band {
     // Subsequent rotation happens exclusively in commit.
     fn preserve_past(&mut self) {
         if self.past.is_none() {
-            let mut work = Picture::band(
-                self.size,
-                wmedia_dsp::h264::DspFns::detect(),
-                self.neighbours,
-            );
-            work.independent = self.current.independent;
-            work.high = self.current.high;
-            self.past = Some(Box::new(std::mem::replace(&mut self.current, work)));
+            let work = self.work.layout.picture();
+            self.past = Some(Box::new(std::mem::replace(&mut self.work.current, work)));
         }
     }
 }
@@ -296,31 +393,40 @@ impl Inputs<'_> {
         current: &mut Picture,
         scratch: &mut crate::picture::Scratch,
         rbsp: &mut Vec<u8>,
-        job: Job<'_>,
+        layout: Layout,
+        plan: Plan<'_>,
     ) -> Result<Trial, Error> {
-        let [Some(y), Some(u), Some(v)] = [0, 1, 2].map(|i| job.frame.plane(i)) else {
+        let mut job = plan.job;
+        let [Some(y), Some(u), Some(v)] = [0, 1, 2].map(|i| plan.frame.plane(i)) else {
             return Err(Error::Range);
         };
         let planes = [
             Plane {
-                data: &y.data[self.top * y.stride..],
+                data: &y.data[layout.top * y.stride..],
                 stride: y.stride,
             },
             Plane {
-                data: &u.data[(self.top / 2) * u.stride..],
+                data: &u.data[(layout.top / 2) * u.stride..],
                 stride: u.stride,
             },
             Plane {
-                data: &v.data[(self.top / 2) * v.stride..],
+                data: &v.data[(layout.top / 2) * v.stride..],
                 stride: v.stride,
             },
         ];
-        let frame = FrameRef::new(self.size, &planes).ok_or(Error::Range)?;
+        let frame = FrameRef::new(layout.size, &planes).ok_or(Error::Range)?;
         let b = matches!(job.kind, Slice::Bidirectional(_));
-        let reference = (!matches!(job.kind, Slice::Idr(_))).then_some(self.reference);
+        let reference = if b || matches!(job.kind, Slice::Idr(_)) {
+            None
+        } else {
+            Some(self.reference.ok_or(Error::Range)?)
+        };
         if job.prepare {
-            if !b {
-                current.prepare_anchor(self.neighbours, job.search);
+            // A reference B can reuse a buffer from a P with a different
+            // search radius. Its children must see the same margin no
+            // matter which worker released storage first.
+            if !b || job.branch == crate::Branch::Middle {
+                current.prepare_anchor(layout.neighbours, job.search);
             }
             current.inter8_rate = job.inter8_rate;
             current.inter4_trellis = job.inter4_trellis;
@@ -329,6 +435,7 @@ impl Inputs<'_> {
             current.game_detail = job.game_detail;
             current.recording_rdo =
                 job.rdo == Some(crate::EncodingMode::Recording) && job.tools.mode_decision;
+            current.intra_trellis = job.intra_trellis;
             current.structural_rdo = job.structural_rdo;
             current.mode_decision = job.tools.mode_decision;
             current.search_policy = job.search;
@@ -350,34 +457,35 @@ impl Inputs<'_> {
                 if job.weighted_p && current.recording_rdo {
                     current.weights = current.estimate_weights(planes, r);
                 }
+                scratch.anchor_guides(current, planes[0], r);
             }
             if job.tools.variance_aq {
                 if b && scratch.prepared {
                     current.use_spatial(scratch.spatial());
-                } else if !job.activity.is_empty() {
-                    current.use_activity(&job.activity[self.first as usize..], job.contrast_aq);
+                } else if !plan.activity.is_empty() {
+                    current.use_activity(&plan.activity[layout.first as usize..], job.contrast_aq);
                 } else {
                     current.prepare_aq(planes[0], job.contrast_aq);
                 }
-                if let Some(map) = job.temporal {
-                    current.apply_temporal(&map[self.first as usize..], job.temporal_model);
+                if let Some(map) = plan.temporal {
+                    current.apply_temporal(&map[layout.first as usize..], job.temporal_model);
                 }
             }
         }
         // Decide once per band and retry, before writing the slice header.
         // Both the header and the block search consume this copy of the job.
-        let mut job = job;
-        if b && job.temporal_scale().is_some()
-            && ((current.recording_rdo && !self.reference.prefers_temporal())
+        if b && job.temporal_scale().is_some() {
+            let future = self.reference.ok_or(Error::Range)?;
+            if (job.weighted_p && current.recording_rdo && !future.prefers_temporal())
                 || job
                     .b_prediction
                     .temporal_min_coverage
-                    .is_some_and(|minimum| !self.reference.local_midpoints(minimum)))
-        {
-            job.b_prediction.temporal_direct_min_qp = None;
+                    .is_some_and(|minimum| !future.local_midpoints(minimum))
+            {
+                job.b_prediction.temporal_direct_min_qp = None;
+            }
         }
         let mut writer = BitWriter::with_buffer(std::mem::take(rbsp));
-        let cabac = job.tools.entropy == Entropy::Cabac;
         let mut history = self.history;
         let count = match job.references {
             References::History(n) => n,
@@ -389,75 +497,7 @@ impl Inputs<'_> {
         // Inactive slots can still hold allocations from the preceding GOP.
         history[count..].fill(None);
         let initial = current.slice_qp(job);
-        if let Some(role) = job.role {
-            wmedia_h264::pyramid_header(
-                &mut writer,
-                job.kind,
-                initial,
-                self.first,
-                job.split,
-                job.poc.ok_or(Error::Range)?,
-                role,
-            )?;
-        } else if job.weighted_p && matches!(job.kind, Slice::Predicted(_) | Slice::Disposable(_)) {
-            // Older anchors remain available at their original exposure.
-            let mut weights = [[wmedia_h264::PredictionWeight::IDENTITY; 3]; 4];
-            weights[0] = current.weights;
-            wmedia_h264::weighted_p_header(
-                &mut writer,
-                job.kind,
-                initial,
-                self.first,
-                job.split,
-                job.poc.ok_or(Error::Range)?,
-                &weights[..=count],
-            )?;
-        } else if let (1, Slice::Predicted(num)) = (count, job.kind) {
-            wmedia_h264::two_reference_p_header(
-                &mut writer,
-                num,
-                initial,
-                self.first,
-                job.split,
-                job.poc,
-            )?;
-        } else if let Slice::Bidirectional(num) = job.kind
-            && job.temporal_scale().is_some()
-        {
-            wmedia_h264::temporal_b_header(
-                &mut writer,
-                num,
-                initial,
-                self.first,
-                job.split,
-                job.poc.ok_or(Error::Range)?,
-                job.b_prediction.deblock,
-            )?;
-        } else if let Slice::Bidirectional(num) = job.kind
-            && job.b_prediction.deblock
-        {
-            wmedia_h264::filtered_b_header(
-                &mut writer,
-                num,
-                initial,
-                self.first,
-                job.split,
-                job.poc.ok_or(Error::Range)?,
-            )?;
-        } else if let Some(poc) = job.poc {
-            wmedia_h264::reordered_header(
-                &mut writer,
-                job.kind,
-                initial,
-                self.first,
-                job.split,
-                poc,
-            )?;
-        } else if job.split {
-            independent_header(&mut writer, job.kind, initial, cabac, self.first)?;
-        } else {
-            progressive_header(&mut writer, job.kind, initial, job.filter, cabac)?;
-        }
+        job.header(&mut writer, layout.first, initial, current.weights)?;
         #[cfg(feature = "residual-stats")]
         current.reset_search_stats();
         let trial = if b {
@@ -469,7 +509,7 @@ impl Inputs<'_> {
             let future = if job.branch == crate::Branch::Left {
                 self.middle.ok_or(Error::Range)?
             } else {
-                self.reference
+                self.reference.ok_or(Error::Range)?
             };
             current.encode_b(
                 &mut writer,
@@ -489,8 +529,8 @@ impl Inputs<'_> {
                 &frame,
                 reference,
                 history,
-                job,
-                self.first as usize,
+                plan,
+                layout.first as usize,
             );
             current.search_policy = prepared;
             result?
@@ -503,19 +543,146 @@ impl Inputs<'_> {
     }
 }
 
+/// The worker's reconstruction can already be in use when the last slice
+/// finishes. Join the immutable payloads in raster order. Only runs of two
+/// or more skipped slices need new bytes.
+pub(super) struct Payload<'a> {
+    // Immediate mode normally has one slice and the CLI uses four.
+    // Keep the slice descriptors on the stack for both cases.
+    inline: [Cow<'a, [u8]>; 4],
+    used: usize,
+    extra: Vec<Cow<'a, [u8]>>,
+    pub len: usize,
+}
+
+impl<'a> Payload<'a> {
+    fn new(bands: usize) -> Self {
+        let inline = std::array::from_fn(|_| Cow::Borrowed(&[][..]));
+        Self {
+            extra: Vec::with_capacity(bands.saturating_sub(inline.len())),
+            inline,
+            used: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: Cow<'a, [u8]>) {
+        self.len += bytes.len();
+        if let Some(slot) = self.inline.get_mut(self.used) {
+            *slot = bytes;
+            self.used += 1;
+        } else {
+            self.extra.push(bytes);
+        }
+    }
+
+    pub fn collect(
+        bands: impl ExactSizeIterator<Item = &'a Work>,
+        job: Job,
+        merge: bool,
+    ) -> Result<Self, Error> {
+        let pack =
+            merge && job.split && matches!(job.kind, Slice::Predicted(_) | Slice::Disposable(_));
+        let mut payload = Self::new(bands.len());
+        let mut pending = bands.peekable();
+        while let Some(first) = pending.next() {
+            let mut bytes = Cow::Borrowed(first.rbsp.as_slice());
+            if pack && first.all_skip == Some(true) {
+                // Every P_Skip in such a run has reference zero and zero
+                // motion by induction from the top and left. Removing an
+                // edge changes neither prediction nor deblocking. B Direct
+                // does not have that property.
+                let mut extra = 0;
+                // Explicit weights are per slice. A joined run must keep the
+                // same prediction on every row, including skipped blocks.
+                while let Some(next) = pending.next_if(|b| {
+                    b.all_skip == Some(true) && b.current.weights == first.current.weights
+                }) {
+                    extra += next.layout.size.height.get().div_ceil(16);
+                }
+                if extra != 0 {
+                    let size = first.layout.size;
+                    let rows = size.height.get().div_ceil(16) + extra;
+                    let count = rows * size.width.get().div_ceil(16);
+                    let mut w = BitWriter::with_buffer(Vec::new());
+                    let qp = first.current.slice_qp(job);
+                    job.header(&mut w, first.layout.first, qp, first.current.weights)?;
+                    match job.tools.entropy {
+                        Entropy::Cavlc => w.ue(count),
+                        Entropy::Cabac => crate::picture::write_skips(&mut w, qp, count),
+                    }
+                    bytes = Cow::Owned(w.finish_rbsp());
+                }
+            }
+            payload.push(bytes);
+        }
+        Ok(payload)
+    }
+
+    pub fn append(&self, dst: &mut Vec<u8>, prefix: &[u8], header: u8) -> Result<(), Error> {
+        // Include the IDR parameter sets in the initial reservation.
+        dst.reserve_exact(prefix.len() + self.len + 5 * (self.used + self.extra.len()));
+        dst.extend_from_slice(prefix);
+        for rbsp in self.inline[..self.used].iter().chain(&self.extra) {
+            wmedia_h264::nal::append_annex_b(dst, header, rbsp)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn payload_preserves_order_across_inline_and_extra_slices() {
+    for count in [1, 3, 4, 5, 9] {
+        let mut payload = Payload::new(count);
+        let mut bytes = Vec::new();
+        let mut expected = Vec::new();
+        let prefix = [0, 0, 0, 1, 0x67, 0x80];
+        expected.extend_from_slice(&prefix);
+        for i in 0..count {
+            // Include an emulation prevention byte in the owned slices.
+            let rbsp = if i % 2 == 0 {
+                Cow::Owned(vec![0, 0, 1, i as u8, 128])
+            } else {
+                Cow::Borrowed(&[0x80][..])
+            };
+            wmedia_h264::nal::append_annex_b(&mut expected, 0x65, &rbsp).unwrap();
+            payload.push(rbsp);
+        }
+        assert_eq!(payload.extra.len(), count.saturating_sub(4));
+        if count <= 4 {
+            assert_eq!(payload.extra.capacity(), 0);
+        }
+        payload.append(&mut bytes, &prefix, 0x65).unwrap();
+        assert_eq!(bytes, expected);
+    }
+}
+
+impl Work {
+    fn encode(&mut self, inputs: Inputs<'_>, plan: Plan<'_>) -> Result<Trial, Error> {
+        let trial = inputs.render(
+            &mut self.current,
+            &mut self.scratch,
+            &mut self.rbsp,
+            self.layout,
+            plan,
+        )?;
+        self.all_skip = match trial {
+            Trial::Complete { all_skip } => Some(all_skip),
+            Trial::OverBudget { .. } => None,
+        };
+        Ok(trial)
+    }
+}
+
 impl Band {
-    fn encode(&mut self, job: Job<'_>, peer: Option<Job<'_>>) -> Result<Trial, Error> {
-        if job.prepare && !matches!(job.kind, Slice::Bidirectional(_)) {
+    fn encode(&mut self, plan: Plan<'_>, peer: Option<Plan<'_>>) -> Result<Trial, Error> {
+        if plan.job.prepare && !matches!(plan.job.kind, Slice::Bidirectional(_)) {
             // Also invalidate analysis from an uncommitted anchor after
             // a failed trial. Retries keep the original pending B input.
-            self.scratch.prepared = false;
+            self.work.scratch.prepared = false;
         }
         let inputs = Inputs {
-            neighbours: self.neighbours,
-            size: self.size,
-            top: self.top,
-            first: self.first,
-            reference: &self.reference,
+            reference: Some(&self.reference),
             history: [
                 self.past.as_deref(),
                 self.archive[0].as_deref(),
@@ -524,64 +691,49 @@ impl Band {
             middle: self.middle.as_deref(),
         };
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-        if job.prepare
-            && let Some(next) = job.following_b
+        if plan.job.prepare
+            && let Some(next) = plan.following_b
         {
             let view = next.view();
             let y = view.plane(0).ok_or(Error::Range)?;
             let plane = Plane {
-                data: &y.data[self.top * y.stride..],
+                data: &y.data[self.work.layout.top * y.stride..],
                 stride: y.stride,
             };
             let (result, ()) = rayon_core::join(
                 || {
                     inputs.render(
-                        &mut self.current,
+                        &mut self.work.current,
                         &mut Default::default(),
-                        &mut self.rbsp,
-                        job,
+                        &mut self.work.rbsp,
+                        self.work.layout,
+                        plan,
                     )
                 },
-                || self.scratch.prepare(inputs.reference, plane, &job),
+                || self.work.scratch.prepare(&self.reference, plane, &plan.job),
             );
-            return result;
-        }
-        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-        if let Some(other) = peer {
-            let sibling = self.sibling.get_or_insert_with(|| {
-                let mut current = Picture::band(
-                    self.size,
-                    wmedia_dsp::h264::DspFns::detect(),
-                    self.neighbours,
-                );
-                current.high = self.current.high;
-                current.independent = self.current.independent;
-                Box::new(Sibling {
-                    current,
-                    scratch: Default::default(),
-                    rbsp: Vec::new(),
-                    all_skip: None,
-                })
-            });
-            let (result, speculative) = rayon_core::join(
-                || inputs.render(&mut self.current, &mut self.scratch, &mut self.rbsp, job),
-                || {
-                    inputs.render(
-                        &mut sibling.current,
-                        &mut sibling.scratch,
-                        &mut sibling.rbsp,
-                        other,
-                    )
-                },
-            );
-            sibling.all_skip = match speculative {
+            self.work.all_skip = match result {
                 Ok(Trial::Complete { all_skip }) => Some(all_skip),
                 _ => None,
             };
             return result;
         }
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        if let Some(other) = peer {
+            let sibling = self
+                .sibling
+                .get_or_insert_with(|| Box::new(self.work.layout.allocate()));
+            let (result, speculative) = rayon_core::join(
+                || self.work.encode(inputs, plan),
+                || sibling.encode(inputs, other),
+            );
+            if speculative.is_err() {
+                sibling.all_skip = None;
+            }
+            return result;
+        }
         let _ = peer;
-        inputs.render(&mut self.current, &mut self.scratch, &mut self.rbsp, job)
+        self.work.encode(inputs, plan)
     }
 
     // Check every slice before replacing any working buffer. A changed QP
@@ -599,9 +751,7 @@ impl Band {
         }
         for band in bands {
             let s = band.sibling.as_mut().unwrap();
-            std::mem::swap(&mut band.current, &mut s.current);
-            std::mem::swap(&mut band.scratch, &mut s.scratch);
-            std::mem::swap(&mut band.rbsp, &mut s.rbsp);
+            std::mem::swap(&mut band.work, s);
             s.all_skip = None;
         }
         Some(Trial::Complete { all_skip })
@@ -612,21 +762,13 @@ impl Band {
     pub fn present_b(&mut self, keep_anchors: bool) {
         let slot = if keep_anchors {
             self.display = Display::Intermediate;
-            self.intermediate.get_or_insert_with(|| {
-                let mut work = Picture::band(
-                    self.size,
-                    wmedia_dsp::h264::DspFns::detect(),
-                    self.neighbours,
-                );
-                work.independent = self.current.independent;
-                work.high = self.current.high;
-                Box::new(work)
-            })
+            self.intermediate
+                .get_or_insert_with(|| Box::new(self.work.layout.picture()))
         } else {
             self.display = Display::Last;
             self.past.as_mut().expect("B reference pair")
         };
-        std::mem::swap(&mut self.current, slot.as_mut());
+        std::mem::swap(&mut self.work.current, slot.as_mut());
     }
 
     pub fn commit_middle(bands: &mut [Self]) {
@@ -646,9 +788,9 @@ impl Band {
     pub fn commit(bands: &mut [Self], retained: usize) {
         for band in &mut *bands {
             band.display = Display::Anchor;
-            std::mem::swap(&mut band.current, &mut band.reference);
+            std::mem::swap(&mut band.work.current, &mut band.reference);
             if let Some(past) = band.past.as_deref_mut() {
-                std::mem::swap(&mut band.current, past);
+                std::mem::swap(&mut band.work.current, past);
             } else if retained != 0 {
                 band.preserve_past();
             }
@@ -656,17 +798,8 @@ impl Band {
             // current. Rotate it down the history and reuse the last buffer
             // as work space. B pictures and failed trials never rotate it.
             for slot in band.archive.iter_mut().take(retained.saturating_sub(1)) {
-                let next = slot.get_or_insert_with(|| {
-                    let mut work = Picture::band(
-                        band.size,
-                        wmedia_dsp::h264::DspFns::detect(),
-                        band.neighbours,
-                    );
-                    work.independent = band.current.independent;
-                    work.high = band.current.high;
-                    Box::new(work)
-                });
-                std::mem::swap(&mut band.current, next.as_mut());
+                let next = slot.get_or_insert_with(|| Box::new(band.work.layout.picture()));
+                std::mem::swap(&mut band.work.current, next.as_mut());
             }
         }
         for i in 1..bands.len() {
@@ -686,7 +819,7 @@ impl Band {
 
     pub fn planes(&self, disposable: bool) -> [Plane<'_>; 3] {
         if disposable {
-            self.current.planes()
+            self.work.current.planes()
         } else {
             self.displayed().planes()
         }
@@ -713,7 +846,7 @@ pub(super) struct Executor {
 // Always entered through pool.install. The leftmost failure or over-budget
 // trial wins regardless of which worker finishes first.
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-fn split_work(bands: &mut [Band], job: Job<'_>, peer: Option<Job<'_>>) -> Result<Trial, Error> {
+fn split_work(bands: &mut [Band], job: Plan<'_>, peer: Option<Plan<'_>>) -> Result<Trial, Error> {
     if let [band] = bands {
         return band.encode(job, peer);
     }
@@ -739,8 +872,8 @@ impl Executor {
     pub fn encode(
         &self,
         bands: &mut [Band],
-        job: Job<'_>,
-        peer: Option<Job<'_>>,
+        job: Plan<'_>,
+        peer: Option<Plan<'_>>,
     ) -> Result<Trial, Error> {
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         if (bands.len() > 1 || peer.is_some() || job.following_b.is_some())
@@ -782,15 +915,15 @@ fn first_b_trial_retains_both_anchors_across_retries() {
     let pixels = |p: &Picture| p.planes()[0].data.as_ptr();
     Band::commit(&mut bands, 0);
     let past = pixels(&bands[0].reference);
-    let future = pixels(&bands[0].current);
+    let future = pixels(&bands[0].work.current);
     assert!(bands[0].past.is_none());
     Band::commit(&mut bands, 1);
     let band = &mut bands[0];
-    let work = pixels(&band.current);
+    let work = pixels(&band.work.current);
     assert_ne!(work, past);
     assert_ne!(work, future);
     band.preserve_past();
-    assert_eq!(pixels(&band.current), work);
+    assert_eq!(pixels(&band.work.current), work);
     assert_eq!(pixels(band.past.as_ref().unwrap()), past);
     assert_eq!(pixels(&band.reference), future);
     band.present_b(true);
@@ -798,7 +931,7 @@ fn first_b_trial_retains_both_anchors_across_retries() {
     band.preserve_past();
     assert_eq!(pixels(band.past.as_ref().unwrap()), past);
     assert_eq!(pixels(&band.reference), future);
-    let last = pixels(&band.current);
+    let last = pixels(&band.work.current);
     assert_ne!(last, work);
     band.present_b(false);
     assert_eq!(band.planes(false)[0].data.as_ptr(), last);
@@ -822,7 +955,7 @@ fn dual_references_survive_final_b_and_rotate_only_on_commit() {
     let recent = pixels(&bands[0].reference);
     let b = &mut bands[0];
     b.preserve_past();
-    let display = pixels(&b.current);
+    let display = pixels(&b.work.current);
     b.present_b(true);
     for _ in 0..2 {
         b.preserve_past();
@@ -846,7 +979,7 @@ fn archive_rotates_the_oldest_buffer_back_to_work_space() {
     let pixels = |p: &Picture| p.planes()[0].data.as_ptr();
     let mut anchors = Vec::new();
     for i in 0usize..8 {
-        let work = pixels(&bands[0].current);
+        let work = pixels(&bands[0].work.current);
         Band::commit(&mut bands, i.min(3));
         let band = &mut bands[0];
         assert_eq!(pixels(&band.reference), work);
@@ -858,7 +991,7 @@ fn archive_rotates_the_oldest_buffer_back_to_work_space() {
             );
         }
         if i >= 4 {
-            assert_eq!(pixels(&band.current), anchors[i - 4]);
+            assert_eq!(pixels(&band.work.current), anchors[i - 4]);
         }
         if i == 3 {
             band.present_b(true);
@@ -891,6 +1024,7 @@ fn leading_rows_follow_tuning_and_keep_the_cropped_last_row() {
     let layout = |e: &H264Encoder| {
         e.bands
             .iter()
+            .map(|b| b.work.layout)
             .map(|b| (b.first, b.top, b.size.height.get(), b.neighbours))
             .collect::<Vec<_>>()
     };
@@ -952,14 +1086,14 @@ fn balancing_is_transactional_and_reset_can_restore_uniform_slices() {
     enc.send(textured.clone()).unwrap();
     assert!(matches!(enc.receive(), Ok(Output::Ready(_))));
     assert_eq!(enc.bands.len(), 2);
-    assert!(enc.bands[1].top > 128);
+    assert!(enc.bands[1].work.layout.top > 128);
     assert_eq!(
-        enc.bands[1].top + enc.bands[1].size.height.get() as usize,
+        enc.bands[1].work.layout.top + enc.bands[1].work.layout.size.height.get() as usize,
         254
     );
     enc.reset().unwrap();
     enc.set_tuning(Default::default()).unwrap();
-    assert_eq!(enc.bands[1].top, 128);
+    assert_eq!(enc.bands[1].work.layout.top, 128);
     let mut uniform = make(RateControl::Cqp(28));
     let packet = |e: &mut H264Encoder| {
         e.send(textured.clone()).unwrap();
@@ -983,7 +1117,7 @@ fn balancing_is_transactional_and_reset_can_restore_uniform_slices() {
         limited.send(textured),
         Err(SubmitError::Failed(_, Error::BufferExceeded))
     ));
-    assert_eq!(limited.bands[1].top, 128);
+    assert_eq!(limited.bands[1].work.layout.top, 128);
     assert_eq!(limited.reconstruction().unwrap()[0].data, before);
 }
 
@@ -1003,7 +1137,7 @@ fn small_boundary_changes_reuse_buffers_only_within_a_session() {
             .is_none()
     );
     let fresh = Band::balanced(&bands, &flat.view(), true).unwrap().unwrap();
-    assert_eq!(fresh[1].top, 64);
+    assert_eq!(fresh[1].work.layout.top, 64);
     assert!(
         Band::balanced(&fresh, &flat.view(), true)
             .unwrap()

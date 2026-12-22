@@ -193,18 +193,26 @@ impl H264Encoder {
         policy: PReferences,
     ) -> Result<(), Error> {
         let weighted_p = self.use_weights(reordered, pyramid);
-        let constructor = if pyramid {
-            super::ParameterSets::high_pyramid
+        let layout = if pyramid {
+            super::Layout::HighPyramid
         } else if weighted_p {
-            super::ParameterSets::high_weighted
+            super::Layout::HighWeighted
         } else if reordered {
-            super::ParameterSets::high_reordered
+            super::Layout::HighReordered
         } else if policy == PReferences::Two {
-            super::ParameterSets::high_dual
+            super::Layout::HighDual
         } else {
-            super::ParameterSets::high
+            super::Layout::High
         };
-        let sets = constructor(self.stream.media, self.period)?;
+        // A fresh session can already have a rate request queued for its
+        // first input. Reset can discard it, so cover both rates.
+        let mut vbv = self.rate.vbv();
+        if let (Some(v), Some(next)) = (&mut vbv, self.lookahead.as_ref().and_then(|q| q.next_rate))
+        {
+            v.bitrate = v.bitrate.max(next);
+        }
+        let sets = super::ParameterSets::progressive(self.stream.media, self.period, layout, vbv)?;
+        self.level_max_bitrate = sets.max_bitrate();
         self.stream = super::StreamDesc::for_codec::<super::H264>(&sets, self.stream.time_base);
         self.reordered = reordered;
         self.pyramid = pyramid;
