@@ -582,6 +582,8 @@ impl H264Encoder {
                 .saturating_add_signed(b_prediction.midpoint_offset(nominal, offset, discount))
                 .min(51)
         };
+        let recheck_idr = idr && self.tuning.live_idr_recheck;
+        let mut planned = start;
         let mut qp = start;
         let mut data = Vec::new();
         let prefix: &[u8] = if idr {
@@ -661,6 +663,7 @@ impl H264Encoder {
             #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
             if let Some(frames) = &mut self.frames {
                 let retry = slices::frames::Retry {
+                    recheck_idr,
                     merge: self.tuning.merge_skipped_slices,
                     prediction: b_prediction,
                     skip,
@@ -731,9 +734,21 @@ impl H264Encoder {
                     data.reserve_exact(overhead + payload.len);
                     data.extend_from_slice(prefix);
                     payload.append(&mut data, nal_header)?;
+                    if recheck_idr
+                        && qp == start
+                        && let Some(next) = rate.recheck_idr(data.len(), qp)
+                    {
+                        planned = next;
+                        qp = next;
+                        #[cfg(feature = "residual-stats")]
+                        {
+                            retries += 1;
+                        }
+                        continue;
+                    }
                     // A transient lookahead adjustment must not carry into the
                     // controller's base QP. Preserve genuine VBV retries.
-                    let feedback = if qp == start { nominal } else { qp };
+                    let feedback = if qp == planned { nominal } else { qp };
                     if rate.accept(&mut data, feedback, all_skip, idr) {
                         self.rate = rate;
                         #[cfg(feature = "residual-stats")]

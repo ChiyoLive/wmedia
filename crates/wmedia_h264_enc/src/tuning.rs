@@ -1077,6 +1077,9 @@ pub struct Tuning {
     /// VBV credit. With live transitions, stop temporal AQ at confirmed
     /// layout changes even if their histograms match. Requires Live RDO and ABR.
     pub live_idr_budget: bool,
+    /// Revisit the IDR once if the escaped packet substantially exceeds
+    /// a third of VBV capacity. Requires live_idr_budget.
+    pub live_idr_recheck: bool,
     /// Use adjacent previews to protect Live ABR from motion bursts,
     /// detect settled cuts and recover credit during sustained stills.
     /// Applies only to Live with RDO.
@@ -1135,6 +1138,7 @@ impl Default for Tuning {
             structural_rdo: 0,
             live_startup: None,
             live_idr_budget: false,
+            live_idr_recheck: false,
             live_transitions: false,
             live_transition_credit: false,
             live_still_misses: None,
@@ -1225,6 +1229,7 @@ impl H264Encoder {
             })
             || (tuning.live_idr_budget
                 && (self.rdo != Some(crate::EncodingMode::Live) || !self.rate.is_abr()))
+            || (tuning.live_idr_recheck && !tuning.live_idr_budget)
             || (tuning.live_transition_credit && !tuning.live_transitions)
             || tuning
                 .live_startup

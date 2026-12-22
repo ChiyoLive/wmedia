@@ -361,6 +361,7 @@ impl Task {
 
 /// Recompute decisions that depend on the quantizer for a VBV retry.
 pub(crate) struct Retry {
+    pub recheck_idr: bool,
     pub merge: bool,
     pub prediction: BPrediction,
     pub skip: Option<VbvSkip>,
@@ -611,14 +612,14 @@ impl Pipeline {
         });
     }
 
-    fn retry(&mut self, rate: &Controller) -> Result<(), Error> {
+    fn retry(&mut self, rate: &Controller, qp: u8) -> Result<(), Error> {
         let first = self.waiting.front().unwrap();
         if first.qp == 51 {
             return Err(Error::BufferExceeded);
         }
         // Retry only the head until we know its actual size. A failed
         // disposable picture never invalidates work already in progress.
-        let job = first.input.reprice((first.qp + 4).min(51), rate);
+        let job = first.input.reprice(qp, rate);
         let node = self.spawn(self.committed.inputs(job), &first.input, job);
         let pending = self.waiting.front_mut().unwrap();
         pending.node = node;
@@ -641,6 +642,7 @@ impl Pipeline {
         rate: &mut Controller,
         #[cfg(feature = "residual-stats")] stats: &mut crate::PictureStats,
     ) -> Result<Option<(Packet<Video>, u8)>, Error> {
+        let mut adjusted = false;
         let mut changed = false;
         loop {
             let Some(p) = self.waiting.front() else {
@@ -651,9 +653,25 @@ impl Pipeline {
             let idr = matches!(job.kind, Slice::Idr(_));
             if rate.is_abr() {
                 let skip = p.node.completed().all(|b| b.all_skip == Some(true));
-                if !rate.accept_abr(data.len(), p.feedback(), skip, idr, p.input.repeat_start) {
+                if p.input.retry.recheck_idr
+                    && p.retries == 0
+                    && let Some(next) = rate.recheck_idr(data.len(), p.qp)
+                {
+                    // Rebuild descendants only once the new IDR fits.
+                    changed = true;
+                    adjusted = true;
+                    self.retry(rate, next)?;
+                    continue;
+                }
+                let feedback = if adjusted {
+                    p.input.nominal
+                } else {
+                    p.feedback()
+                };
+                if !rate.accept_abr(data.len(), feedback, skip, idr, p.input.repeat_start) {
                     changed = p.input.header & 0x60 != 0;
-                    self.retry(rate)?;
+                    adjusted = false;
+                    self.retry(rate, (p.qp + 4).min(51))?;
                     continue;
                 }
                 self.costs.observe(p, data.len(), skip);

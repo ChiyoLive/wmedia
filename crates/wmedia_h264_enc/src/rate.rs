@@ -433,6 +433,29 @@ impl Controller {
         qp.saturating_add_signed(delta.clamp(floor, 3)).min(51)
     }
 
+    // The sparse gradient estimate can miss fine detail. Check the
+    // assembled IDR, including headers and emulation prevention. Spend
+    // at most one extra trial to reserve credit for following motion.
+    // Use capacity here: a temporary dip in credit must not penalize
+    // the next GOP twice. The normal VBV check remains authoritative.
+    pub fn recheck_idr(&self, bytes: usize, qp: u8) -> Option<u8> {
+        let RateControl::Abr { vbv_buffer, .. } = self.mode else {
+            return None;
+        };
+        // An overflow is a real VBV retry and must affect rate feedback.
+        if qp >= 51 || bytes as u64 > self.credit / 8 {
+            return None;
+        }
+        let target = (u64::from(vbv_buffer) * 33 / 100).max(1);
+        let ratio = bytes as f64 * 8. / target as f64;
+        if ratio <= 1. {
+            return None;
+        }
+        // Five steps per doubling, capped at one doubling of Qstep.
+        let step = (5. * ratio.log2()).round().min(6.) as u8;
+        (step > 0).then_some((qp + step).min(51))
+    }
+
     pub fn start(&self, frame: &FrameRef<'_, Yuv420p>, idr: bool) -> u8 {
         match self.mode {
             RateControl::Cqp(q) => q,
@@ -674,6 +697,33 @@ impl Controller {
         self.qp = (i32::from(qp) + step).clamp(0, 51) as u8;
         true
     }
+}
+
+#[test]
+fn measured_idr_uses_capacity_and_leaves_feedback_untouched() {
+    let interval = TimeBase::new(1, 60).unwrap();
+    let mut rate = Controller::new(
+        RateControl::Abr {
+            bitrate: 80_000,
+            vbv_buffer: 80_000,
+        },
+        interval,
+    )
+    .unwrap();
+    let before = rate.qp;
+    assert_eq!(rate.recheck_idr(0, 22), None);
+    assert_eq!(rate.recheck_idr(3_400, 22), None);
+    assert_eq!(rate.recheck_idr(6_600, 22), Some(27));
+    assert_eq!(rate.recheck_idr(9_000, 48), Some(51));
+    assert_eq!(rate.recheck_idr(9_000, 51), None);
+    assert_eq!(rate.recheck_idr(9_000, 22), Some(28));
+    assert_eq!(rate.recheck_idr(10_001, 22), None);
+    assert_eq!((rate.credit, rate.qp), (80_000, before));
+    assert!(rate.accept(&mut vec![0; 4_000], 27, false, true));
+    assert_eq!(rate.recheck_idr(3_300, 22), None);
+    assert_eq!(rate.recheck_idr(6_600, 22), None);
+    let fixed = Controller::new(RateControl::Crf(24), interval).unwrap();
+    assert_eq!(fixed.recheck_idr(12_000, 22), None);
 }
 
 #[test]

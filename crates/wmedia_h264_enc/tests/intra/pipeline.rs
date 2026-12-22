@@ -120,7 +120,11 @@ fn run_with_source(
     let mut sources = FramePool::new(size(W, H), ahead + 1).unwrap();
     let mut packets = Vec::new();
     let mut frames = vec![Vec::new(); N];
-    let mut credit = u64::from(RATE / 3);
+    let capacity = match rate {
+        RateControl::Abr { vbv_buffer, .. } => u64::from(vbv_buffer),
+        _ => 0,
+    };
+    let mut credit = capacity;
     let abr = matches!(rate, RateControl::Abr { .. });
     let mut reordered = 0;
     for i in 0..N + ahead {
@@ -185,7 +189,7 @@ fn run_with_source(
             credit = credit
                 .checked_sub(p.data.len() as u64 * 8)
                 .expect("packet exceeds VBV");
-            credit = (credit + u64::from(budget / 30)).min(u64::from(RATE / 3));
+            credit = (credit + u64::from(budget / 30)).min(capacity);
         }
         assert!(frames[t].is_empty());
         for (k, plane) in e.reconstruction().unwrap().iter().enumerate() {
@@ -231,6 +235,34 @@ fn depth_one_matches_serial_and_deeper_queues_are_schedule_independent() {
         // Wait from a pool thread, with no other worker available.
         one.install(|| assert!(run(&mut b, rate) == expected));
     }
+}
+
+#[test]
+fn measured_refresh_replaces_references_before_output() {
+    // A short reservoir makes the first IDR expensive but still legal.
+    // Exercise a forced refresh and bitrate steps with descendants queued.
+    let rate = RateControl::Abr {
+        bitrate: RATE,
+        vbv_buffer: 40_000,
+    };
+    let encode = |depth, workers, enabled| {
+        let mut e = open(rate, 2);
+        let mut tune = e.tuning();
+        tune.live_idr_budget = true;
+        tune.live_idr_recheck = enabled;
+        e.set_tuning(tune).unwrap();
+        e.set_slice_pool(Some(threads(workers)));
+        e.set_frame_pipeline(depth).unwrap();
+        run(&mut e, rate)
+    };
+    let base = encode(0, 1, false);
+    let measured = encode(0, 1, true);
+    assert!(base.packets[0].3 < measured.packets[0].3);
+    assert!(base.packets[0].4.len() > measured.packets[0].4.len());
+    assert!(measured == encode(1, 2, true));
+    let queued = encode(5, 1, true);
+    assert!(queued.packets[0] == measured.packets[0]);
+    assert!(queued == encode(5, 4, true));
 }
 
 #[test]

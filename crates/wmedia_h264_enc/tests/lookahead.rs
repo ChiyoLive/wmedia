@@ -1537,6 +1537,10 @@ fn live_idr_budget_is_opt_in_and_scoped_to_abr_with_live_rdo() {
     });
     let mut tune = enc.tuning();
     assert!(!tune.live_idr_budget);
+    assert!(!tune.live_idr_recheck);
+    tune.live_idr_recheck = true;
+    assert!(enc.set_tuning(tune).is_err());
+    tune.live_idr_recheck = false;
     tune.live_idr_budget = true;
     assert!(enc.set_tuning(tune).is_err());
     enc.set_encoding_mode(EncodingMode::Live).unwrap();
