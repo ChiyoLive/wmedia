@@ -416,7 +416,9 @@ pub enum MotionSearch {
     Projected,
     /// Use Projected for anchors and reference B pictures. On disposable B
     /// pictures, share motion between lists when the trajectories agree.
-    /// With RDO, price whole B directions using current CABAC contexts.
+    /// With RDO, price whole B directions using current CABAC contexts
+    /// and recheck close P splits against the whole-block prediction.
+    /// Use gradient refinement unless axial probes are requested.
     Coupled,
     /// Also track 32×32 regions and their quadrants at quarter resolution.
     /// Refine both B predictions against the reconstructed reference pixels.
@@ -425,13 +427,18 @@ pub enum MotionSearch {
     /// P reference. With RDO, include Intra16×16 on contested blocks
     /// and price whole B directions using current CABAC contexts.
     /// Recheck close P splits against the whole prediction and try
-    /// both transform sizes on expensive split motion.
+    /// both transform sizes on expensive split motion. Use gradient
+    /// refinement unless axial probes are requested.
     Thorough,
 }
 
 impl MotionSearch {
     pub(crate) fn projected(self) -> bool {
         matches!(self, Self::Projected | Self::Coupled)
+    }
+
+    pub(crate) fn rechecks_whole(self) -> bool {
+        matches!(self, Self::Coupled | Self::Thorough)
     }
 
     pub(crate) fn hierarchical(self) -> bool {
@@ -493,7 +500,9 @@ pub struct MotionTuning {
     pub zero_mvd_min_qp: Option<u8>,
     /// In High mode decision, test the four adjacent quarter samples
     /// when whole-block SATD exceeds this multiple of the bit price.
-    /// Requires subpixel search. None keeps the SAD shortlist unchanged.
+    /// Requires subpixel search. None leaves refinement to the strategy.
+    /// Coupled and Thorough then use the prediction residual and gradients
+    /// to propose quarter-sample motion for the block and its quadrants.
     pub satd_refinement: Option<u16>,
     /// Reuse the temporal AQ motion fields to seed difficult High P blocks.
     /// Follows the source trajectory through queued B pictures.

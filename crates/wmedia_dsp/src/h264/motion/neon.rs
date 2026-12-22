@@ -29,6 +29,7 @@ pub(super) static TABLE: DspFns = DspFns {
     integer16,
     fractional_sad: sad,
     variance: super::variance,
+    gradients: gradient_products,
     quadrant_variance: super::quadrant_variance,
     block_error: None,
     luma_cross: Some(luma_cross),
@@ -44,6 +45,61 @@ pub(super) static DOT: DspFns = DspFns {
     rms_mb: dot_rms,
     ..TABLE
 };
+
+fn gradient_products(src: &super::Luma16, pred: &super::Luma16, sparse: bool) -> [[i32; 5]; 4] {
+    // SAFETY: TABLE requires NEON. Both inputs are complete 16×16 blocks.
+    unsafe { gradient_rows(src, pred, sparse) }
+}
+
+#[target_feature(enable = "neon")]
+unsafe fn gradient_rows(src: &super::Luma16, pred: &super::Luma16, sparse: bool) -> [[i32; 5]; 4] {
+    let masks = if sparse {
+        [[-1i16, 0, -1, 0, -1, 0, 0, 0], [0, -1, 0, -1, 0, -1, 0, 0]]
+    } else {
+        [[-1i16, -1, -1, -1, -1, -1, 0, 0]; 2]
+    };
+    // SAFETY: each mask holds eight signed lanes.
+    let masks = masks.map(|p| unsafe { vld1q_s16(p.as_ptr()) });
+    let zero = vdupq_n_s16(0);
+    std::array::from_fn(|q| {
+        let x = q % 2 * 8;
+        let y = q / 2 * 8;
+        let row = |j: usize| {
+            // SAFETY: each 8×8 tile is entirely within the input
+            // blocks. j ranges from 0 to 7 and x is either 0 or 8.
+            let a = unsafe { vld1_u8(src[y + j][x..].as_ptr()) };
+            let b = unsafe { vld1_u8(pred[y + j][x..].as_ptr()) };
+            (
+                vreinterpretq_s16_u16(vaddl_u8(a, b)),
+                vreinterpretq_s16_u16(vsubl_u8(a, b)),
+            )
+        };
+        let mut top = row(0).0;
+        let mut mid = row(1);
+        let mut sums = [vdupq_n_s32(0); 5];
+        for j in 0..6 {
+            let bot = row(j + 2);
+            let half = |v| {
+                // Truncate signed halves toward zero, as in the scalar path.
+                let value = vshrq_n_s16::<1>(vsubq_s16(v, vshrq_n_s16::<15>(v)));
+                vandq_s16(value, masks[j & 1])
+            };
+            let dx = half(vsubq_s16(vextq_s16::<2>(mid.0, zero), mid.0));
+            let dy = half(vextq_s16::<1>(vsubq_s16(bot.0, top), zero));
+            let dt = vextq_s16::<1>(mid.1, zero);
+            for (sum, (a, b)) in
+                sums.iter_mut()
+                    .zip([(dx, dx), (dx, dy), (dy, dy), (dx, dt), (dy, dt)])
+            {
+                let low = vmlal_s16(*sum, vget_low_s16(a), vget_low_s16(b));
+                *sum = vmlal_high_s16(low, a, b);
+            }
+            top = mid.0;
+            mid = bot;
+        }
+        sums.map(|s| vaddvq_s32(s))
+    })
+}
 
 fn dot_quadrant_variance(p: Plane8<'_>) -> [u32; 4] {
     if p.width != 16 || p.height != 16 {

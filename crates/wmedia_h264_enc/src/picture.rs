@@ -5,6 +5,7 @@ pub(crate) use bipred::Scratch;
 mod cabac;
 mod decision;
 mod filter;
+mod gradients;
 mod intra16;
 mod list;
 mod motion;
@@ -945,7 +946,9 @@ impl Picture {
             let inter_cost = decision.inter_cost;
             let thorough = self.search_policy.strategy == crate::tuning::MotionSearch::Thorough
                 && rdo.is_some();
-            let compare_split = thorough && inter_cost > decision::lambda(qp) * 80;
+            let compare_split = rdo.is_some()
+                && self.search_policy.strategy.rechecks_whole()
+                && inter_cost > decision::lambda(qp) * 80;
             let mut unsplit = if compare_split {
                 trial
                     .unsplit
@@ -1065,7 +1068,8 @@ impl Picture {
             };
             // Give either transform the same reconstructed, partitioned
             // prediction. Preserve the older-reference and intra trials.
-            let mut large_split = if compare_split
+            let mut large_split = if thorough
+                && compare_split
                 && candidate.basis == Basis::Auto
                 && candidate.inter.is_some_and(|p| p.shape != Shape::Whole)
             {

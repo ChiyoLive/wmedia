@@ -59,9 +59,9 @@ pub(super) struct Decision<'a> {
 }
 
 // Whole-block winner, projected alternative, zero, predictor, four
-// adjacent quarter samples, five shared hints and up to two vectors per
-// quadrant. P_Skip is either zero or the whole-block predictor.
-pub(super) const MAX_CANDIDATES: usize = 4 + 4 + 5 + 2 * 4;
+// axial or five gradient proposals, five shared hints and up to two
+// vectors per quadrant. P_Skip is either zero or the whole predictor.
+pub(super) const MAX_CANDIDATES: usize = 4 + 5 + 5 + 2 * 4;
 
 impl Picture {
     pub(super) fn inter4_cost(&self, price: u32) -> u32 {
@@ -202,6 +202,22 @@ impl Picture {
         // zero vector nominates one of them before the refinement loop.
         let mut next = if cross { 5 } else { 1 };
         let mut slots = [0usize; MAX_CANDIDATES];
+        let gradients = self.search_policy.strategy.rechecks_whole()
+            && self.search_policy.satd_refinement.is_none();
+        let sparse = gradients
+            && self.search_policy.strategy.projected()
+            && self.search_policy.partition_flow.is_none()
+            && self.search_policy.partition_probe.is_none();
+        let proposals = (gradients && distortion > price * 40).then(|| {
+            super::gradients::proposals(
+                reference.dsp,
+                src,
+                &trial.candidates[0],
+                p.mv[0],
+                price,
+                sparse,
+            )
+        });
         let mut add = |v: Mv| {
             if valid(v) && !candidates[..count].iter().any(|(m, _)| *m == v) {
                 let slot = if cross {
@@ -236,6 +252,11 @@ impl Picture {
                 .is_some_and(|min| qp >= min)
         {
             add(p.mv[0].minus(p.mvd[0]));
+        }
+        if let Some(proposals) = proposals {
+            for v in proposals {
+                add(v);
+            }
         }
         // Sparse SAD can rank adjacent phases differently from SATD.
         // Share the full-resolution predictions with the split shapes.
@@ -282,10 +303,11 @@ impl Picture {
             }
             let least = *costs.iter().min().unwrap();
             for (i, &error) in costs.iter().enumerate() {
-                if self
-                    .search_policy
-                    .partition_probe
-                    .is_none_or(|p| p.search(error, least, price))
+                if !sparse
+                    && self
+                        .search_policy
+                        .partition_probe
+                        .is_none_or(|p| p.search(error, least, price))
                 {
                     let local = reference.local_vector(src, [x, y], i, p.mv[0]);
                     add(local);
@@ -396,9 +418,7 @@ impl Picture {
             }
             if cost < best {
                 best = cost;
-                if shape == Shape::Whole
-                    && self.search_policy.strategy == crate::tuning::MotionSearch::Thorough
-                {
+                if shape == Shape::Whole && self.search_policy.strategy.rechecks_whole() {
                     trial.unsplit = Some(Unsplit {
                         slot: selected[0],
                         mv: motion[0],

@@ -82,6 +82,7 @@ type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
 /// validated blocks, without indirect calls inside the pixel loop.
 pub struct DspFns {
     variance: fn(Plane8<'_>) -> u32,
+    gradients: fn(&Luma16, &Luma16, bool) -> [[i32; 5]; 4],
     quadrant_variance: fn(Plane8<'_>) -> [u32; 4],
     luma_cross: Option<fn(Window<'_>, &mut [Luma16; 5]) -> bool>,
     block_error: Option<BlockError>,
@@ -116,6 +117,7 @@ pub struct DspFns {
 
 static SCALAR: DspFns = DspFns {
     variance,
+    gradients: gradient_products,
     quadrant_variance,
     luma_cross: None,
     block_error: None,
@@ -147,6 +149,69 @@ static SCALAR: DspFns = DspFns {
     integer16: |src, r, limit| integer_sad(src, r, 16, limit),
     fractional_sad,
 };
+
+// Central differences on the average of the current and predicted
+// patches. Each quadrant uses only its own interior samples.
+fn gradient_products(src: &Luma16, pred: &Luma16, sparse: bool) -> [[i32; 5]; 4] {
+    std::array::from_fn(|q| {
+        let mut s = [0; 5];
+        for y in 1 + q / 2 * 8..7 + q / 2 * 8 {
+            for x in 1 + q % 2 * 8..7 + q % 2 * 8 {
+                if sparse && (x ^ y) & 1 != 0 {
+                    continue;
+                }
+                let sum = |x: usize, y: usize| i32::from(src[y][x]) + i32::from(pred[y][x]);
+                let a = (sum(x + 1, y) - sum(x - 1, y)) / 2;
+                let b = (sum(x, y + 1) - sum(x, y - 1)) / 2;
+                let d = i32::from(src[y][x]) - i32::from(pred[y][x]);
+                for (v, add) in s.iter_mut().zip([a * a, a * b, b * b, a * d, b * d]) {
+                    *v += add;
+                }
+            }
+        }
+        s
+    })
+}
+
+impl DspFns {
+    /// For each luma quadrant, return sums of xx, xy, yy, xt and yt.
+    /// x and y are central differences of the mean of the two blocks,
+    /// t is source minus prediction. Use the inner 6×6 area, optionally
+    /// keeping just the 18 positions of even checkerboard parity.
+    pub fn gradient_products(&self, src: &Luma16, pred: &Luma16, sparse: bool) -> [[i32; 5]; 4] {
+        (self.gradients)(src, pred, sparse)
+    }
+}
+
+#[test]
+fn gradient_products_match_the_scalar_interior() {
+    let dsp = DspFns::detect();
+    let mut seed = 3u32;
+    let mut sample = || {
+        std::array::from_fn(|_| {
+            std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+        })
+    };
+    let a = std::array::from_fn(|_| std::array::from_fn(|x| x as u8));
+    let b = a.map(|row| row.map(|x| x + 5));
+    for sparse in [false, true] {
+        let n = if sparse { 18 } else { 36 };
+        assert_eq!(
+            dsp.gradient_products(&a, &b, sparse),
+            [[4 * n, 0, 0, -10 * n, 0]; 4]
+        );
+        for _ in 0..256 {
+            let (a, b) = (sample(), sample());
+            assert_eq!(
+                dsp.gradient_products(&a, &b, sparse),
+                gradient_products(&a, &b, sparse)
+            );
+        }
+    }
+}
 
 // Each factor is bounded by a 16x16 block. Even 256^2 * 255^2
 // fits in u32. Keep the products exact until the final division.
