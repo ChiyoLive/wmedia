@@ -1171,8 +1171,8 @@ pub struct Tuning {
     /// a third of VBV capacity. Requires live_idr_budget.
     pub live_idr_recheck: bool,
     /// Use adjacent previews to protect Live ABR from motion bursts,
-    /// detect settled cuts and recover credit during sustained stills.
-    /// Applies only to Live with RDO.
+    /// confirm layout changes before frame reordering and recover credit
+    /// during sustained stills. Applies only to Live with RDO.
     pub live_transitions: bool,
     /// Gate the abrupt-motion QP increase on the credit that would remain
     /// after a packet the size of the last IDR. Requires live_transitions.
@@ -1416,8 +1416,7 @@ impl H264Encoder {
                             || !self.tools.mode_decision
                             || !self.rate.is_abr()))
             })
-            || (tuning.live_idr_budget
-                && (self.rdo != Some(crate::EncodingMode::Live) || !self.rate.is_abr()))
+            || (tuning.live_idr_budget && !self.live_abr_rdo())
             || (tuning.live_idr_recheck && !tuning.live_idr_budget)
             || (tuning.live_transition_credit && !tuning.live_transitions)
             || tuning

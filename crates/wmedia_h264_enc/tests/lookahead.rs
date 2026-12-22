@@ -1976,6 +1976,106 @@ fn recording_cuts_before_reordering_even_when_the_histogram_is_unchanged() {
 }
 
 #[test]
+fn live_confirms_dim_edits_before_choosing_a_b_group() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+
+    let abr = RateControl::Abr {
+        bitrate: 480_000,
+        vbv_buffer: 480_000,
+    };
+    let encode = |rate, rdo, enabled, max_b, cut, force, step, flash: bool| {
+        let mut enc = H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            60,
+            rate,
+            CodingTools {
+                entropy: Entropy::Cabac,
+                mode_decision: true,
+                variance_aq: true,
+                ..Default::default()
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        enc.set_encoding_mode(EncodingMode::Live).unwrap();
+        enc.set_rdo(rdo).unwrap();
+        enc.set_mb_tree(true).unwrap();
+        enc.set_max_b_frames(max_b).unwrap();
+        let mut policy = enc.tuning();
+        policy.live_transitions = enabled;
+        policy.live_idr_budget = rdo && matches!(rate, RateControl::Abr { .. });
+        policy.groups.motion_floor = 0;
+        policy.groups.pair_qp = [51, 51];
+        enc.set_tuning(policy).unwrap();
+
+        let mut pool = FramePool::new(size(), 10).unwrap();
+        for n in 0..10 {
+            if force == Some(n) {
+                enc.request_idr();
+            }
+            if step == Some(n) {
+                enc.set_bitrate(240_000).unwrap();
+            }
+            let mut frame = pool.try_acquire().unwrap();
+            let (pixels, stride) = frame.plane_mut(0).unwrap();
+            // Both shots use the same luma levels. Switching the split
+            // from vertical to horizontal has a mean absolute change near 20.
+            let new = n == cut || (!flash && n > cut);
+            for (y, row) in pixels.chunks_mut(stride).take(18).enumerate() {
+                for (x, pixel) in row[..32].iter_mut().enumerate() {
+                    let dark = if new { y < 9 } else { x < 16 };
+                    *pixel = if dark { 40 } else { 80 } + (n % 2) as u8 * 4;
+                }
+            }
+            let mut frame = frame.freeze();
+            frame.pts = Some(Timestamp {
+                ticks: n,
+                time_base: time(),
+            });
+            enc.send(frame).unwrap();
+        }
+        assert!(matches!(enc.receive().unwrap(), Output::NeedInput));
+        enc.finish().unwrap();
+        let mut packets = Vec::new();
+        while let Output::Ready(p) = enc.receive().unwrap() {
+            let index = packets.len() as i64;
+            assert_eq!(p.timing.dts, Some(index - i64::from(max_b > 0)));
+            if p.flags.random_access {
+                assert_eq!(p.timing.pts, Some(index));
+            }
+            packets.push((p.timing.pts.unwrap(), p.flags.random_access, p.data));
+        }
+        assert_eq!(packets.len(), 10);
+        packets
+    };
+    for max_b in [0, 1, 3] {
+        for cut in [4, 5, 6] {
+            let actual = encode(abr, true, true, max_b, cut, None, None, false);
+            assert!(actual[cut as usize].1, "cut={cut}, max_b={max_b}");
+            assert_eq!(
+                actual,
+                encode(abr, true, true, max_b, cut, Some(cut), None, false)
+            );
+        }
+    }
+    for packets in [
+        encode(abr, true, false, 1, 4, None, None, false),
+        encode(abr, false, true, 1, 4, None, None, false),
+        encode(RateControl::Crf(27), true, true, 1, 4, None, None, false),
+        encode(abr, true, true, 1, 4, None, Some(4), false),
+        encode(abr, true, true, 1, 4, None, Some(5), false),
+        encode(abr, true, true, 1, 4, None, None, true),
+        encode(abr, true, true, 1, 9, None, None, false),
+    ] {
+        assert!(packets[1..].iter().all(|p| !p.1));
+    }
+    let requested = encode(abr, true, true, 1, 4, Some(5), None, false);
+    assert!(!requested[4].1 && requested[5].1);
+}
+
+#[test]
 fn live_layout_change_stops_reordering_and_requires_a_stable_successor() {
     use wmedia_h264_enc::{CodingTools, Entropy};
     let run = |enabled, returns: bool, rate_step| {

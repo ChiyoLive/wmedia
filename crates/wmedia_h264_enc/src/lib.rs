@@ -605,8 +605,7 @@ impl H264Encoder {
         // A future P anchor is submitted ahead of its dependent B picture.
         // Use each picture's own nominal QP, before offsets or VBV retries.
         let mut b_prediction = self.tuning.b_prediction;
-        b_prediction.live_midpoint &=
-            self.rdo == Some(EncodingMode::Live) && self.rate.is_abr() && branch == Branch::Flat;
+        b_prediction.live_midpoint &= self.live_abr_rdo() && branch == Branch::Flat;
         let midpoint = references == References::Bidirectional([1, 1]);
         let anchor =
             matches!(kind, Slice::Predicted(_)) && display.checked_sub(self.position) == Some(1);
@@ -962,6 +961,10 @@ impl Session for H264Encoder {
 }
 
 impl H264Encoder {
+    fn live_abr_rdo(&self) -> bool {
+        self.rdo == Some(EncodingMode::Live) && self.rate.is_abr()
+    }
+
     /// Submit a prepared input with the same ownership and backpressure
     /// rules as [Encoder::send]. Stale analysis is recomputed as needed.
     pub fn send_prepared(
@@ -1011,9 +1014,6 @@ impl H264Encoder {
                 )));
             }
             let pipeline = self.pipelined();
-            let queue = self.lookahead.as_mut().expect("selected lookahead");
-            let plan =
-                self.reordered && self.rate.is_crf() && self.rdo == Some(EncodingMode::Recording);
             let overlap = !pipeline && self.parallel_lookahead && self.feedback.target.is_none();
             #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
             let overlap = overlap
@@ -1022,8 +1022,16 @@ impl H264Encoder {
                     .pool
                     .as_ref()
                     .is_some_and(|pool| pool.current_num_threads() > 1);
+            let options = lookahead::InputOptions {
+                plan_groups: self.reordered
+                    && self.rate.is_crf()
+                    && self.rdo == Some(EncodingMode::Recording),
+                live_transitions: self.tuning.live_transitions && self.live_abr_rdo(),
+                overlap,
+            };
+            let queue = self.lookahead.as_mut().expect("selected lookahead");
             let force = std::mem::take(&mut self.force);
-            let push = || queue.push(prepared, force, [pts, dts], &self.tuning, plan, overlap);
+            let push = || queue.push(prepared, force, [pts, dts], &self.tuning, options);
             #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
             if let Some(frames) = &self.frames {
                 frames.pool.install(push);

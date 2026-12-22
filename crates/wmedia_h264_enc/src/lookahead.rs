@@ -261,7 +261,7 @@ impl Preview {
             current.distance(next) * 3 <= jump && prior.is_none_or(|p| p.distance(self) * 2 <= jump)
         };
         let isolated = jump >= LARGE_CHANGE && peak();
-        // Allow dim cuts in Recording CRF. The two shots must be
+        // For a dim cut confirmed from source frames, the two shots must be
         // uncorrelated on both grids. A dim, moving subject can be less
         // predictable on the first step into the new shot. Only relax
         // that test after a steady shot and a distinct local peak.
@@ -355,6 +355,13 @@ impl Entry {
     }
 }
 
+#[derive(Default)]
+pub(super) struct InputOptions {
+    pub plan_groups: bool,
+    pub live_transitions: bool,
+    pub overlap: bool,
+}
+
 pub(super) struct Lookahead {
     mode: EncodingMode,
     queue: VecDeque<Entry>,
@@ -415,8 +422,7 @@ impl Lookahead {
         force: bool,
         [pts, dts]: [Option<i64>; 2],
         tuning: &crate::Tuning,
-        plan: bool,
-        overlap: bool,
+        input: InputOptions,
     ) {
         let (frame, pair) = prepared.split();
         self.earlier_pts = self.last_pts;
@@ -424,7 +430,12 @@ impl Lookahead {
         let preview = Preview::new(&frame);
         // The last queued picture now has a successor. Confirm a layout
         // change before it can be selected as a B picture or future anchor.
-        if self.mode == EncodingMode::Recording && !force && self.next_rate.is_none() {
+        // Live uses the same source-grid check without enabling Recording's
+        // multi-distance group planning or adding any lookahead.
+        if (self.mode == EncodingMode::Recording || input.live_transitions)
+            && !force
+            && self.next_rate.is_none()
+        {
             let mut tail = self.queue.iter_mut().rev();
             if let (Some(current), Some(old)) = (tail.next(), tail.next())
                 && !current.force
@@ -433,7 +444,8 @@ impl Lookahead {
                     tail.next().map(|e| &e.preview),
                     &current.preview,
                     &preview,
-                    plan.then_some((&old.frame, &current.frame)),
+                    (input.plan_groups || input.live_transitions)
+                        .then_some((&old.frame, &current.frame)),
                 )
             {
                 current.force = true;
@@ -442,7 +454,11 @@ impl Lookahead {
                 }
             }
         }
-        let max_b = if plan { self.analysis_depth(tuning) } else { 0 };
+        let max_b = if input.plan_groups {
+            self.analysis_depth(tuning)
+        } else {
+            0
+        };
         let analysis = self
             .tree
             .as_mut()
@@ -471,7 +487,7 @@ impl Lookahead {
                             .iter()
                             .take(self.max_b + 1)
                             .all(|e| e.analysis.offsets().is_some()));
-                if overlap && ready {
+                if input.overlap && ready {
                     self.deferred = Some(options);
                     tree::Field::default()
                 } else {
@@ -965,7 +981,7 @@ impl Lookahead {
             return Ok(packet);
         }
         let future = self.queue.get(1);
-        let live = encoder.rdo == Some(EncodingMode::Live) && encoder.rate.is_abr();
+        let live = encoder.live_abr_rdo();
         let transitions = live && policy.live_transitions;
         let changed = self.previous.as_ref().is_some_and(|p| {
             // A compensated P can bridge the exposure change. Keep the
@@ -1852,8 +1868,7 @@ fn spatial_detail_limits_the_intra_probe_and_forced_idr_clears_its_history() {
             force,
             [None; 2],
             &tuning,
-            false,
-            false,
+            InputOptions::default(),
         );
         queue.queue.back().unwrap().prefer_intra
     };
@@ -1889,8 +1904,7 @@ fn live_motion_run_obeys_the_floor_and_control_boundaries() {
             false,
             [None; 2],
             &crate::Tuning::default(),
-            false,
-            false,
+            InputOptions::default(),
         );
     }
     assert!(!look.sustained_still(3));
@@ -1938,8 +1952,7 @@ fn cadence_requires_two_motion_repeat_pairs_inside_one_interval() {
             false,
             [None; 2],
             &crate::Tuning::default(),
-            false,
-            false,
+            InputOptions::default(),
         );
     }
     assert!(look.repeat_cadence(min));
@@ -2004,8 +2017,7 @@ fn startup_preserves_texture_unless_motion_is_followed_by_reuse() {
             false,
             [None; 2],
             &crate::Tuning::default(),
-            false,
-            false,
+            InputOptions::default(),
         );
     }
     let mut policy = crate::tuning::LiveStartup::default();
@@ -2140,8 +2152,7 @@ fn still_run_requires_three_future_steps_before_any_boundary() {
             false,
             [None; 2],
             &crate::Tuning::default(),
-            false,
-            false,
+            InputOptions::default(),
         );
     }
     assert!(look.sustained_still(3));
