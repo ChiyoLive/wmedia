@@ -4,14 +4,14 @@ use super::{Block, Chroma8, DspFns, Plane8, Sampling, Window};
 use std::arch::aarch64::*;
 
 pub(super) static TABLE: DspFns = DspFns {
-    gradient: super::gradient,
+    gradient,
     forward_block: super::SCALAR.forward_block,
     inverse8: super::SCALAR.inverse8,
-    cost_dc: |a, b| super::add_dc(a, b, cost_mb(a, b)),
-    intra_cost: super::intra_cost,
-    weak_edge: super::weak_edge,
-    quadrants: None,
-    cross: None,
+    cost_dc,
+    intra_cost,
+    weak_edge,
+    quadrants: Some(quadrants),
+    cross: Some(cross),
     luma: predict,
     luma8: Some(predict8),
     chroma,
@@ -25,7 +25,7 @@ pub(super) static TABLE: DspFns = DspFns {
     intra4_sad: Some(intra4::<false>),
     intra4_satd: Some(intra4::<true>),
     intra8_angles: Some(intra8_angles),
-    sad_mb: super::sad_mb,
+    sad_mb,
     rms_mb,
     satd8,
     intra8_satd,
@@ -41,11 +41,12 @@ pub(super) static TABLE: DspFns = DspFns {
     variance: super::variance,
     gradients: gradient_products,
     quadrant_variance: super::quadrant_variance,
+    luma8_variance: super::luma8_variance,
     block_error: None,
     luma_cross: Some(luma_cross),
     diamond_costs: Some(diamond_costs),
-    horizontal_sads: None,
-    tile_search: None,
+    horizontal_sads: Some(horizontal_sads),
+    tile_search: Some(tile_search),
     sparse_search: Some(sparse_search),
     axial_costs: Some(axial_costs),
 };
@@ -53,6 +54,7 @@ pub(super) static TABLE: DspFns = DspFns {
 pub(super) static DOT: DspFns = DspFns {
     variance: dot_variance,
     quadrant_variance: dot_quadrant_variance,
+    luma8_variance: dot_luma8_variance,
     block_error: Some(block_error),
     rms_mb: dot_rms,
     ..TABLE
@@ -145,6 +147,25 @@ unsafe fn quadrant_variance_rows(p: Plane8<'_>) -> [u32; 4] {
     // SAFETY: a single vector exactly fills this array.
     unsafe { vst1q_u32(out.as_mut_ptr(), result) };
     out
+}
+
+fn dot_luma8_variance(src: &super::Luma16, q: usize) -> u32 {
+    // SAFETY: DOT requires dot product support. The caller checks q.
+    unsafe { luma8_rows(src, q) }
+}
+
+#[target_feature(enable = "dotprod")]
+fn luma8_rows(src: &super::Luma16, q: usize) -> u32 {
+    let (x, y) = (q % 2 * 8, q / 2 * 8);
+    let mut sums = vdupq_n_u16(0);
+    let mut squares = vdupq_n_u32(0);
+    for rows in src[y..y + 8].as_chunks::<2>().0 {
+        let pair = vcombine_u8(load::<8>(&rows[0][x..]), load::<8>(&rows[1][x..]));
+        sums = vpadalq_u8(sums, pair);
+        squares = vdotq_u32(squares, pair, pair);
+    }
+    let sum = vaddlvq_u16(sums);
+    64 * vaddvq_u32(squares) - sum * sum
 }
 
 fn dot_variance(p: Plane8<'_>) -> u32 {
@@ -1987,6 +2008,363 @@ fn chroma_lines(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u
         for (j, row) in [(1, a), (2, b)] {
             pixels[j * stride..][..8]
                 .copy_from_slice(&vget_lane_u64::<0>(vreinterpret_u64_u8(row)).to_le_bytes());
+        }
+    }
+}
+
+fn sad_mb(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
+    // SAFETY: TABLE requires NEON. Both blocks have sixteen full rows.
+    unsafe { quadrant_sads(a, b) }
+}
+
+#[target_feature(enable = "neon")]
+fn quadrant_sads(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
+    // Four pair sums per quadrant, each at most 16 * 255.
+    let half = |start: usize| {
+        let mut sum = vdupq_n_u16(0);
+        for y in start..start + 8 {
+            sum = vpadalq_u8(sum, vabdq_u8(read16(&a[y]), read16(&b[y])));
+        }
+        vpaddlq_u16(sum)
+    };
+    quads(vpaddq_u32(half(0), half(8)))
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn quads(v: uint32x4_t) -> [u32; 4] {
+    let mut out = [0; 4];
+    // SAFETY: the array holds exactly four lanes.
+    unsafe { vst1q_u32(out.as_mut_ptr(), v) };
+    out
+}
+
+fn cost_dc(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
+    // SAFETY: TABLE requires NEON. Both blocks have sixteen full rows.
+    let dc = unsafe { dc_errors(a, b) };
+    let cost = cost_mb(a, b);
+    std::array::from_fn(|i| cost[i] + dc[i])
+}
+
+// A quarter of the absolute residual sum in each quadrant.
+#[target_feature(enable = "neon")]
+fn dc_errors(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {
+    let half = |block: &super::Luma16, start: usize| {
+        let mut sum = vdupq_n_u16(0);
+        for row in &block[start..start + 8] {
+            sum = vpadalq_u8(sum, read16(row));
+        }
+        vpaddlq_u16(sum)
+    };
+    let total = |block| vpaddq_u32(half(block, 0), half(block, 8));
+    quads(vshrq_n_u32::<2>(vabdq_u32(total(a), total(b))))
+}
+
+fn intra_cost(src: &super::Luma16, left: &[u8; 16], top: &[u8; 16], limit: u32) -> u32 {
+    // SAFETY: TABLE requires NEON. Every input has a fixed, full extent.
+    unsafe { intra_costs(src, left, top, limit) }
+}
+
+// Four-point Hadamard transform within each half, in butterfly order.
+#[inline]
+#[target_feature(enable = "neon")]
+fn hadamard_lanes(v: int16x8_t) -> int16x8_t {
+    let swap = vrev32q_s16(v);
+    let v = vreinterpretq_s32_s16(vtrn1q_s16(vaddq_s16(v, swap), vsubq_s16(v, swap)));
+    let (v, swap) = (
+        vreinterpretq_s16_s32(v),
+        vreinterpretq_s16_s32(vrev64q_s32(v)),
+    );
+    vreinterpretq_s16_s32(vtrn1q_s32(
+        vreinterpretq_s32_s16(vaddq_s16(v, swap)),
+        vreinterpretq_s32_s16(vsubq_s16(v, swap)),
+    ))
+}
+
+// Transform each source block once. A vertical or DC prediction changes
+// only the lowest vertical frequency, a horizontal one only the lowest
+// horizontal frequency. Adjust those four terms for each prediction.
+#[target_feature(enable = "neon")]
+fn intra_costs(src: &super::Luma16, left: &[u8; 16], top: &[u8; 16], limit: u32) -> u32 {
+    let wide = |v| vreinterpretq_s16_u16(vmovl_u8(v));
+    let mut sum = 0;
+    for y in (0..16).step_by(4) {
+        let above = if y == 0 { top } else { &src[y - 1] };
+        // The last column of the block to the left, in the upper half.
+        let mut edge = wide(vreinterpret_u8_u32(vdup_lane_u32::<0>(
+            vreinterpret_u32_u8(load::<4>(&left[y..])),
+        )));
+        for x in [0, 8] {
+            let columns = transpose(std::array::from_fn(|j| wide(load::<8>(&src[y + j][x..]))));
+            let l = vextq_s16::<4>(edge, columns[3]);
+            edge = columns[3];
+            let t = wide(load::<8>(&above[x..]));
+            let rows = butterfly(columns);
+            let coeff = butterfly(transpose(rows));
+            let magnitude = |v| vreinterpretq_u16_s16(vabsq_s16(v));
+            // The absolute sum of a whole block is at most 64 * 255.
+            let total = coeff
+                .into_iter()
+                .fold(vdupq_n_u16(0), |acc, v| vaddq_u16(acc, magnitude(v)));
+            let replace = |old, pred| {
+                vaddq_u16(
+                    vsubq_u16(total, magnitude(old)),
+                    magnitude(vsubq_s16(old, pred)),
+                )
+            };
+            let (l, t) = (hadamard_lanes(l), hadamard_lanes(t));
+            // The first lane of each half now contains the edge sums.
+            let mean = vshrq_n_s16::<3>(vaddq_s16(vaddq_s16(l, t), vdupq_n_s16(4)));
+            let mean = vandq_s16(mean, vreinterpretq_s16_u64(vdupq_n_u64(0xffff)));
+            let dc = replace(coeff[0], vshlq_n_s16::<4>(mean));
+            let vertical = replace(coeff[0], vshlq_n_s16::<2>(t));
+            let horizontal = replace(hadamard_lanes(rows[0]), vshlq_n_s16::<2>(l));
+            let sums = vpaddq_u16(vpaddq_u16(dc, horizontal), vpaddq_u16(vertical, vertical));
+            let least = vminq_u16(
+                vminq_u16(sums, vextq_u16::<2>(sums, sums)),
+                vextq_u16::<4>(sums, sums),
+            );
+            // Coefficients of one block share their parity.
+            sum += u32::from(vgetq_lane_u16::<0>(least)) / 2;
+            sum += u32::from(vgetq_lane_u16::<1>(least)) / 2;
+        }
+        if sum >= limit {
+            return limit;
+        }
+    }
+    sum
+}
+
+fn weak_edge(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 4], chroma: bool) {
+    // The public entry point checks the footprint, which starts at p3
+    // for both planes. The chroma kernel starts at p1.
+    if chroma {
+        let start = if vertical { 2 } else { 2 * stride };
+        chroma_edge(&mut pixels[start..], stride, vertical, qp, bs);
+    } else {
+        luma_edge(pixels, stride, vertical, qp, bs);
+    }
+}
+
+fn quadrants(src: &super::Luma16, area: Window<'_>) -> [[i32; 2]; 4] {
+    std::array::from_fn(|i| {
+        let (x, y) = (i % 2 * 8, i / 2 * 8);
+        let samples = std::array::from_fn(|j| std::array::from_fn(|k| src[y + 2 * j][x + 2 * k]));
+        let tile = Window {
+            col: area.col + x,
+            row: area.row + y,
+            ..area
+        };
+        sparse_search(samples, tile)
+    })
+}
+
+fn cross(src: Plane8<'_>, r: Window<'_>) -> [u32; 9] {
+    let sums = axial_costs(src, r);
+    // Centre, the four half-sample positions, then the quarter samples.
+    [0, 2, 5, 8, 11, 1, 4, 7, 10].map(|i| sums[i].into())
+}
+
+fn gradient(src: Plane8<'_>, r: Window<'_>) -> [i32; 5] {
+    // SAFETY: TABLE requires NEON. All loads use checked slices.
+    unsafe { gradient_sums(src, r) }
+}
+
+#[target_feature(enable = "neon")]
+fn gradient_sums(src: Plane8<'_>, r: Window<'_>) -> [i32; 5] {
+    let stride = r.plane.stride;
+    let start = r.offset(0, 0);
+    let read = |k: usize| read16(&r.plane.data[k..]);
+    let mut above = read(start - stride);
+    let mut centre = read(start);
+    let mut sums = [vdupq_n_s32(0); 5];
+    for j in 0..16 {
+        let k = start + j * stride;
+        let below = read(k + stride);
+        let (right, left) = (read(k + 1), read(k - 1));
+        let source = read16(&src.data[j * src.stride..]);
+        let low = |a, b| vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(a), vget_low_u8(b)));
+        let high = |a, b| vreinterpretq_s16_u16(vsubl_high_u8(a, b));
+        for [x, y, d] in [
+            [low(right, left), low(below, above), low(source, centre)],
+            [high(right, left), high(below, above), high(source, centre)],
+        ] {
+            for (sum, (a, b)) in sums
+                .iter_mut()
+                .zip([(x, x), (x, y), (y, y), (x, d), (y, d)])
+            {
+                let half = vmlal_s16(*sum, vget_low_s16(a), vget_low_s16(b));
+                *sum = vmlal_high_s16(half, a, b);
+            }
+        }
+        above = centre;
+        centre = below;
+    }
+    sums.map(|v| vaddvq_s32(v))
+}
+
+fn horizontal_sads(
+    samples: &[(usize, u8); 256],
+    data: &[u8],
+    first: usize,
+    limit: u16,
+) -> Option<[[u16; 2]; 16]> {
+    // SAFETY: TABLE requires NEON. Every read is checked per sample.
+    unsafe { horizontal_rows(samples, data, first, limit) }
+}
+
+#[target_feature(enable = "neon")]
+fn horizontal_rows(
+    samples: &[(usize, u8); 256],
+    data: &[u8],
+    first: usize,
+    limit: u16,
+) -> Option<[[u16; 2]; 16]> {
+    let reach = first.checked_add(15)?;
+    // Lanes 0..16 cover the positive offsets, 16..32 the negative ones.
+    // Each sums at most 256 * 255.
+    let mut sums = [vdupq_n_u16(0); 4];
+    for group in samples.as_chunks::<16>().0 {
+        for &(at, sample) in group {
+            let left = data.get(at.checked_sub(reach)?..)?.first_chunk::<16>()?;
+            let right = data.get(at.checked_add(first)?..)?.first_chunk::<16>()?;
+            let value = vdupq_n_u8(sample);
+            for (pair, row) in sums.as_chunks_mut::<2>().0.iter_mut().zip([right, left]) {
+                let row = read16(row);
+                pair[0] = vabal_u8(pair[0], vget_low_u8(value), vget_low_u8(row));
+                pair[1] = vabal_high_u8(pair[1], value, row);
+            }
+        }
+        let least = vminq_u16(vminq_u16(sums[0], sums[1]), vminq_u16(sums[2], sums[3]));
+        if vminvq_u16(least) >= limit {
+            return Some([[limit; 2]; 16]);
+        }
+    }
+    let mut costs = [0u16; 32];
+    for (out, v) in costs.as_chunks_mut::<8>().0.iter_mut().zip(sums) {
+        // SAFETY: each chunk holds eight lanes.
+        unsafe { vst1q_u16(out.as_mut_ptr(), vminq_u16(v, vdupq_n_u16(limit))) }
+    }
+    // Increasing distance runs backwards through the negative offsets.
+    Some(std::array::from_fn(|i| [costs[i], costs[31 - i]]))
+}
+
+fn tile_search(samples: [u8; 16], area: Window<'_>, limit: u8) -> [i32; 2] {
+    // SAFETY: TABLE requires NEON. All loads use checked slices.
+    unsafe { tile_rows(samples, area, limit) }
+}
+
+#[target_feature(enable = "neon")]
+fn tile_rows(samples: [u8; 16], area: Window<'_>, mut limit: u8) -> [i32; 2] {
+    let stride = area.plane.stride;
+    let top = area.row.saturating_sub(16);
+    let bottom = (area.row + 16).min(area.plane.height - 16);
+    let mut best = [0, 0];
+    for y in top..=bottom {
+        let offset = y * stride + area.col;
+        // One byte per horizontal displacement from -16 to 15. Saturation
+        // cannot hide an improvement because the bound fits in u8.
+        let mut sums = [vdupq_n_u8(0); 2];
+        let mut last = 0;
+        for (j, line) in samples.as_chunks::<4>().0.iter().enumerate() {
+            let row = &area.plane.data[offset + (2 + 4 * j) * stride..][..48];
+            for (i, &sample) in line.iter().enumerate() {
+                let value = vdupq_n_u8(sample);
+                for (k, sum) in sums.iter_mut().enumerate() {
+                    let pixels = read16(&row[2 + 4 * i + 16 * k..]);
+                    *sum = vqaddq_u8(*sum, vabdq_u8(value, pixels));
+                }
+                last += u32::from(sample.abs_diff(row[34 + 4 * i]));
+            }
+        }
+        let dy = y as i32 - area.row as i32;
+        if vminvq_u8(vminq_u8(sums[0], sums[1])) < limit {
+            let mut costs = [0u8; 32];
+            for (out, v) in costs.as_chunks_mut::<16>().0.iter_mut().zip(sums) {
+                // SAFETY: each chunk holds sixteen lanes.
+                unsafe { vst1q_u8(out.as_mut_ptr(), v) }
+            }
+            for (i, sad) in costs.into_iter().enumerate() {
+                if sad < limit {
+                    limit = sad;
+                    best = [i as i32 - 16, dy];
+                }
+            }
+        }
+        if last < u32::from(limit) {
+            limit = last as u8;
+            best = [16, dy];
+        }
+        if limit == 0 {
+            break;
+        }
+    }
+    best
+}
+
+#[test]
+fn block_costs_match_scalar() {
+    if !std::arch::is_aarch64_feature_detected!("neon") {
+        return;
+    }
+    let mut seed = 97u32;
+    let mut rand = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    for round in 0..4096 {
+        // Cover flat, saturated and textured blocks.
+        let mut next = || match round % 4 {
+            0 => rand(),
+            1 => 128 + rand() % 4,
+            2 => rand() / 128 * 255,
+            _ => (round / 16) as u8,
+        };
+        let mut block = || std::array::from_fn(|_| std::array::from_fn(|_| next()));
+        let (a, b): (super::Luma16, super::Luma16) = (block(), block());
+        let (left, top) = (&b[3], &b[9]);
+        assert_eq!(
+            cost_dc(&a, &b),
+            super::add_dc(&a, &b, super::cost_mb(&a, &b))
+        );
+        assert_eq!(sad_mb(&a, &b), super::sad_mb(&a, &b));
+        let cost = super::intra_cost(&a, left, top, u32::MAX);
+        for limit in [0, cost / 2, cost, cost + 1, u32::MAX] {
+            assert_eq!(intra_cost(&a, left, top, limit), cost.min(limit));
+        }
+        let pixels: [u8; 18 * 18] = std::array::from_fn(|i| b[i / 18 % 16][(i + i / 18) % 16]);
+        let plane = |data, stride, side| Plane8 {
+            data,
+            stride,
+            width: side,
+            height: side,
+        };
+        let src = plane(a.as_flattened(), 16, 16);
+        let window = plane(&pixels, 18, 18).window([1, 1], 0, 17, 17).unwrap();
+        assert_eq!(gradient(src, window), super::gradient(src, window));
+    }
+}
+
+#[test]
+fn weak_edges_match_scalar() {
+    if !std::arch::is_aarch64_feature_detected!("neon") {
+        return;
+    }
+    let mut seed = 5u32;
+    for round in 0..8192u32 {
+        let mut rand = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let range = [255, 31, 7][round as usize % 3];
+        let original: [u8; 20 * 16] = std::array::from_fn(|_| 100 + (rand() & range) % 156);
+        let bs = std::array::from_fn(|_| rand() % 4);
+        let qp = 16 + rand() % 36;
+        for (vertical, chroma) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut actual, mut expected) = (original, original);
+            weak_edge(&mut actual, 20, vertical, qp, bs, chroma);
+            super::weak_edge(&mut expected, 20, vertical, qp, bs, chroma);
+            assert_eq!(actual, expected, "{vertical} {chroma} {qp} {bs:?}");
         }
     }
 }

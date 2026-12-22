@@ -1851,7 +1851,7 @@ impl Picture {
                         match previous_quadrant {
                             Some((q, local)) if q == i / 4 => local,
                             _ => {
-                                let local = price.quadrant(&trial.src, i / 4);
+                                let local = price.quadrant(self.y.dsp, &trial.src, i / 4);
                                 previous_quadrant = Some((i / 4, local));
                                 local
                             }
@@ -1922,7 +1922,7 @@ impl Picture {
             let mut local = None;
             for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
                 if i % 4 == 0 {
-                    local = intra_price.map(|p| p.quadrant(&trial.src, i / 4));
+                    local = intra_price.map(|p| p.quadrant(self.y.dsp, &trial.src, i / 4));
                 }
                 let (x, y0) = (mx + dx, my + dy);
                 let src = if choose_intra {

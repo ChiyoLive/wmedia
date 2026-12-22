@@ -3,7 +3,7 @@
 //! The macroblock trial measures the coded result and clipped reconstruction.
 
 use super::{Quant, cabac, rdo};
-use wmedia_dsp::h264::Block;
+use wmedia_dsp::h264::{Block, DspFns};
 
 #[derive(Clone, Copy)]
 pub(super) struct Price<'a> {
@@ -46,17 +46,8 @@ impl<'a> Price<'a> {
     // A fixed error in a smooth region accounts for a larger share
     // of the local contrast. Preserve more of its residual. The
     // maximum sum of squares times 64 is 266,342,400 for 8-bit input.
-    pub(super) fn quadrant(mut self, src: &super::Luma16, q: usize) -> Self {
-        let (x, y) = (q % 2 * 8, q / 2 * 8);
-        let (mut sum, mut squared) = (0u32, 0u32);
-        for row in &src[y..y + 8] {
-            for &sample in &row[x..x + 8] {
-                let value = u32::from(sample);
-                sum += value;
-                squared += value * value;
-            }
-        }
-        let variance = (64 * squared - sum * sum) / 4096;
+    pub(super) fn quadrant(mut self, dsp: &DspFns, src: &super::Luma16, q: usize) -> Self {
+        let variance = dsp.luma8_variance_q12(src, q).expect("luma quadrant") / 4096;
         // Scale from 5/8 at zero variance to full price from 224 on.
         let eighths = (variance + 32).ilog2().min(8);
         self.lambda = self.lambda * i64::from(eighths) / 8;
@@ -530,8 +521,12 @@ mod tests {
                 let src = std::array::from_fn(|_| {
                     std::array::from_fn(|x| if x % 2 == 0 { 0 } else { contrast })
                 });
-                let plain = base.for_recording(qp, false).quadrant(&src, 0);
-                let game = base.for_recording(qp, true).quadrant(&src, 0);
+                let plain = base
+                    .for_recording(qp, false)
+                    .quadrant(DspFns::detect(), &src, 0);
+                let game = base
+                    .for_recording(qp, true)
+                    .quadrant(DspFns::detect(), &src, 0);
                 assert_eq!(base.bands, [16; 3]);
                 assert_eq!(plain.bands, [19, 16, 14]);
                 assert_eq!(game.bands, expected);
@@ -561,7 +556,7 @@ mod tests {
             for weight in [1, 16, 255] {
                 let base = Price::new(&state, qp, weight);
                 for (q, factor) in [5, 6, 7, 8].into_iter().enumerate() {
-                    let local = base.quadrant(&src, q);
+                    let local = base.quadrant(DspFns::detect(), &src, q);
                     assert_eq!(local.lambda, base.lambda * factor / 8);
                     assert!((1..=base.lambda).contains(&local.lambda));
                 }
@@ -585,7 +580,11 @@ mod tests {
             for weight in [1, 16, 19, 255] {
                 let mut price = Price::new(&state, qp, weight);
                 if weight == 19 {
-                    price = price.for_recording(qp, true).quadrant(&[[128; 16]; 16], 0);
+                    price = price.for_recording(qp, true).quadrant(
+                        DspFns::detect(),
+                        &[[128; 16]; 16],
+                        0,
+                    );
                 }
                 let score = |candidate: Block| {
                     let Some(tail) = SCAN.iter().rposition(|&i| candidate[i] != 0) else {

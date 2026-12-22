@@ -150,6 +150,7 @@ pub struct DspFns {
     variance: fn(Plane8<'_>) -> u32,
     gradients: fn(&Luma16, &Luma16, bool) -> [[i32; 5]; 4],
     quadrant_variance: fn(Plane8<'_>) -> [u32; 4],
+    luma8_variance: fn(&Luma16, usize) -> u32,
     luma_cross: Option<fn(Window<'_>, &mut [Luma16; 5]) -> bool>,
     block_error: Option<BlockError>,
     diamond_costs: Option<DiamondCosts>,
@@ -197,6 +198,7 @@ static SCALAR: DspFns = DspFns {
     variance,
     gradients: gradient_products,
     quadrant_variance,
+    luma8_variance,
     luma_cross: None,
     block_error: None,
     diamond_costs: None,
@@ -337,7 +339,54 @@ fn quadrant_variance(p: Plane8<'_>) -> [u32; 4] {
     })
 }
 
+fn luma8_variance(src: &Luma16, q: usize) -> u32 {
+    let (x, y) = (q % 2 * 8, q / 2 * 8);
+    let (mut sum, mut squared) = (0u32, 0u32);
+    for row in &src[y..y + 8] {
+        for &sample in &row[x..x + 8] {
+            let value = u32::from(sample);
+            sum += value;
+            squared += value * value;
+        }
+    }
+    64 * squared - sum * sum
+}
+
+#[test]
+fn luma8_variance_matches_the_quadrant_batch() {
+    let mut seed = 23u32;
+    for mask in [0, 1, 15, 255] {
+        for _ in 0..256 {
+            let block: Luma16 = std::array::from_fn(|_| {
+                std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    !((seed >> 24) as u8 & mask)
+                })
+            });
+            let plane = Plane8 {
+                data: block.as_flattened(),
+                stride: 16,
+                width: 16,
+                height: 16,
+            };
+            let expected = quadrant_variance(plane).map(Some);
+            for dsp in [DspFns::scalar(), DspFns::detect()] {
+                let actual: [_; 4] = std::array::from_fn(|q| dsp.luma8_variance_q12(&block, q));
+                assert_eq!(actual, expected);
+                assert_eq!(dsp.luma8_variance_q12(&block, 4), None);
+            }
+        }
+    }
+}
+
 impl DspFns {
+    /// Population variance of one 8×8 quadrant in raster order, times 4096.
+    /// Returns `None` for quadrants outside 0..4.
+    #[inline]
+    pub fn luma8_variance_q12(&self, src: &Luma16, quadrant: usize) -> Option<u32> {
+        (quadrant < 4).then(|| (self.luma8_variance)(src, quadrant))
+    }
+
     /// Population variance of visible samples, rounded down.
     /// Returns `None` if either side exceeds 16 pixels.
     #[inline]
