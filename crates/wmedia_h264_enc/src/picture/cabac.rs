@@ -1,4 +1,6 @@
 //! Binary arithmetic encoding for progressive 4:2:0 I/P/B slices (H.264 §9.3).
+mod pricing;
+pub(super) use pricing::MotionPrices;
 mod tables;
 use super::{
     ChromaMode, Meta,
@@ -363,18 +365,12 @@ impl Writer<'_> {
     }
 
     pub fn b_skip(&mut self, neighbours: [Option<Meta>; 2], skip: bool) {
-        let count = neighbours.into_iter().flatten().filter(|m| !m.skip).count();
-        self.bin(24 + count, skip);
+        self.bin(pricing::skip(neighbours), skip);
     }
 
     // A coded direct neighbour counts for mb_skip_flag but not for mb_type.
     fn b_prefix(&mut self, neighbours: [Option<Meta>; 2], direct: bool) {
-        let count = neighbours
-            .into_iter()
-            .flatten()
-            .filter(|m| !m.skip && !m.direct)
-            .count();
-        self.bin(27 + count, !direct);
+        self.bin(pricing::prefix(neighbours), !direct);
     }
 
     // H.264 tables 9-36, 9-37 and 9-39. The 1101 escape after the
@@ -593,24 +589,13 @@ impl Writer<'_> {
     }
 
     pub(super) fn vector(&mut self, mvd: Mv, left: Mv, top: Mv) {
-        for (base, value, sum) in [
-            (40, mvd.0, left.0.abs() + top.0.abs()),
-            (47, mvd.1, left.1.abs() + top.1.abs()),
-        ] {
+        for (base, value, a, b) in [(40, mvd.0, left.0, top.0), (47, mvd.1, left.1, top.1)] {
             let mag = value.unsigned_abs();
-            self.bin(
-                base + usize::from(sum >= 3) + usize::from(sum > 32),
-                mag != 0,
-            );
+            self.bin(pricing::first(base, a, b), mag != 0);
             if mag == 0 {
                 continue;
             }
-            for i in 1..=8 {
-                self.bin(base + 2 + i.min(4), mag > i as u32);
-                if mag == i as u32 {
-                    break;
-                }
-            }
+            pricing::unary(base, mag, |ctx, bit| self.bin(ctx, bit));
             if mag >= 9 {
                 self.exp(mag - 9, 3);
             }

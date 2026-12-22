@@ -416,12 +416,14 @@ pub enum MotionSearch {
     Projected,
     /// Use Projected for anchors and reference B pictures. On disposable B
     /// pictures, share motion between lists when the trajectories agree.
+    /// With RDO, price whole B directions using current CABAC contexts.
     Coupled,
     /// Also track 32×32 regions and their quadrants at quarter resolution.
     /// Refine both B predictions against the reconstructed reference pixels.
     Hierarchical,
     /// Track the same regions as Hierarchical and also refine an older
-    /// P reference. With RDO, include Intra16×16 on contested blocks.
+    /// P reference. With RDO, include Intra16×16 on contested blocks
+    /// and price whole B directions using current CABAC contexts.
     Thorough,
 }
 
@@ -756,9 +758,11 @@ pub struct BPrediction {
     /// Deblock B pictures within each independent slice, including a
     /// reference midpoint before its children use the reconstructed samples.
     pub deblock: bool,
-    /// Signalling cost of a single list.
+    /// Signalling cost of a single list. With RDO, Coupled and Thorough
+    /// use CABAC prices instead for whole-block B direction comparisons.
     pub single: u8,
-    /// Signalling cost of two lists.
+    /// Signalling cost of two lists. The same exception applies as for
+    /// [BPrediction::single].
     pub bidirectional: u8,
     /// Shortlist surcharge when the vector differs from spatial Direct.
     pub non_direct: u8,

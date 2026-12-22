@@ -229,7 +229,7 @@ pub(super) struct BlockSearch<'a> {
     pub(super) xy: [usize; 2],
     pub(super) seed: Mv,
     pub(super) strategy: MotionSearch,
-    pub(super) rates: MotionCost,
+    pub(super) rates: MotionCost<'a>,
     pub(super) hints: &'a [[Mv; 2]],
 }
 

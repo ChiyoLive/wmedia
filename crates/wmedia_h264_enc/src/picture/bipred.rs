@@ -79,7 +79,8 @@ impl Edges {
 }
 
 #[derive(Clone, Copy)]
-struct MotionCost {
+struct MotionCost<'a> {
+    prices: Option<&'a cabac::MotionPrices<'a>>,
     metric: Metric,
     tuning: crate::tuning::BPrediction,
     predictor: [Mv; 2],
@@ -88,7 +89,7 @@ struct MotionCost {
     distances: [usize; 2],
 }
 
-impl MotionCost {
+impl MotionCost<'_> {
     // Approximate signalling in SAD units. Direct motion can become a
     // skip once quantization has removed the residual. An explicit second
     // list costs more even when both vector differences are zero.
@@ -433,6 +434,11 @@ impl Picture {
             other => other,
         };
         let coupled = strategy == MotionSearch::Coupled;
+        let price_motion = job.rdo.is_some()
+            && matches!(
+                job.search.strategy,
+                MotionSearch::Thorough | MotionSearch::Coupled
+            );
         let temporal = job.temporal_direct();
         let metric = if job.search.paired_rms {
             Metric::Rms(self.y.dsp)
@@ -510,7 +516,10 @@ impl Picture {
                     probe.is_some(),
                 )
             };
+            let prices = price_motion
+                .then(|| cabac.motion_prices(neighbours, [left.delta[1], top.delta[2]], price));
             let rates = MotionCost {
+                prices: prices.as_ref(),
                 metric,
                 predictor,
                 direct,
@@ -922,13 +931,13 @@ impl Picture {
     }
 }
 
-struct SplitSearch {
+struct SplitSearch<'a> {
     edges: Edges,
-    rates: MotionCost,
+    rates: MotionCost<'a>,
     extra: u8,
 }
 
-impl SplitSearch {
+impl SplitSearch<'_> {
     // Reuse both list winners, even if the whole block chose one direction.
     // Measure the three directions once per quadrant and reuse for all shapes.
     fn choose(
@@ -1046,7 +1055,7 @@ impl LumaTrial {
         [x, y]: [usize; 2],
         seed: Mv,
         hint: [Mv; 2],
-        rates: MotionCost,
+        rates: MotionCost<'_>,
         cached: Option<&Pair>,
     ) -> (Motion, u32, Pair) {
         let mut pred = [[[0u8; 16]; 16]; 2];
@@ -1060,6 +1069,7 @@ impl LumaTrial {
             predictor,
             direct,
             tuning,
+            ..
         } = rates;
         let mut scores = [0; 2];
         for l in 0..2 {
@@ -1132,7 +1142,7 @@ impl LumaTrial {
 
     fn combine(
         &mut self,
-        rates: MotionCost,
+        rates: MotionCost<'_>,
         pair: Pair,
         scores: [u32; 2],
         rate: [u32; 2],
@@ -1140,16 +1150,34 @@ impl LumaTrial {
         let vectors = pair.mv;
         self.pred = pair.pixels[2];
         let single = [[Some(vectors[0]), None], [None, Some(vectors[1])]];
-        let uni_cost = [0, 1].map(|i| scores[i] + rates.direction(single[i]));
-        let uni = usize::from(uni_cost[1] < uni_cost[0]);
         let both = vectors.map(Some);
-        let bi =
-            rates.metric.error(&self.src, &self.pred) + rate[0] + rate[1] + rates.direction(both);
-        if bi <= uni_cost[uni] {
+        let modes = [single[0], single[1], both];
+        // Replace the independent searches' proxy vector costs. An
+        // exact Direct match needs neither a list nor motion deltas.
+        let syntax = if let Some(prices) = rates.prices {
+            let mut bits = prices.estimate([0, 1].map(|i| vectors[i].minus(rates.predictor[i])));
+            for (cost, mode) in bits.iter_mut().zip(modes) {
+                if Some(mode) == rates.direct {
+                    *cost = 0;
+                }
+            }
+            bits
+        } else {
+            let [a, b] = rate;
+            [
+                a + rates.direction(single[0]),
+                b + rates.direction(single[1]),
+                a + b + rates.direction(both),
+            ]
+        };
+        let cost = [0, 1].map(|i| scores[i] - rate[i] + syntax[i]);
+        let uni = usize::from(cost[1] < cost[0]);
+        let bi = rates.metric.error(&self.src, &self.pred) + syntax[2];
+        if bi <= cost[uni] {
             (both, bi, pair)
         } else {
             self.pred = pair.pixels[uni];
-            (single[uni], uni_cost[uni], pair)
+            (single[uni], cost[uni], pair)
         }
     }
 }
@@ -1402,6 +1430,7 @@ mod tests {
             edges,
             extra: 8,
             rates: MotionCost {
+                prices: None,
                 metric: Metric::Sad,
                 predictor: [zero; 2],
                 direct: None,
@@ -1457,6 +1486,7 @@ mod tests {
                 ..Default::default()
             };
             let rates = MotionCost {
+                prices: None,
                 metric: Metric::Sad,
                 predictor,
                 direct,
