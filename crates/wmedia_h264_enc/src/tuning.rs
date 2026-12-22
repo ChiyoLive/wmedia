@@ -125,8 +125,9 @@ pub struct GroupTuning {
     /// predictable pictures in these intervals.
     pub sparse_groups: bool,
     /// With a B pyramid and temporal AQ, shorten three-B groups when
-    /// quick motion loses support. In two-B groups use the second B as
-    /// a reference for the first. This also covers short GOP tails.
+    /// fast motion loses support. Recording CRF with RDO keeps one B
+    /// picture in that case. Other modes keep two. In any two-B group,
+    /// including a short GOP tail, use the second B as a reference.
     pub adaptive_pyramid: bool,
     /// P costs in tenths for intervals of one through four, each 1..=255.
     pub anchor_tenths: [u8; 4],

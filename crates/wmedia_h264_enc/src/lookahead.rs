@@ -773,9 +773,7 @@ impl Lookahead {
             }
             if adaptive_pyramid && count == 3 {
                 let cols = (head.frame.view().size().width.get() as usize).div_ceil(16);
-                if MotionPath::new(&self.queue, count).loses_motion(cols) {
-                    count = 2;
-                }
+                count = MotionPath::new(&self.queue, count).pyramid_b_count(cols, recording);
             }
             if let Some(tree) = &mut self.tree {
                 tree.plan(

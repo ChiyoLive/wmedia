@@ -287,7 +287,8 @@ impl<'a> MotionPath<'a> {
     // object that disappears or changes direction can instead strand a P
     // anchor four frames from its last useful reference. Sample a bounded
     // number of tracks before committing to the longest interval.
-    pub(super) fn loses_motion(&self, cols: usize) -> bool {
+    pub(super) fn pyramid_b_count(&self, cols: usize, recording_crf: bool) -> usize {
+        debug_assert_eq!(self.len, 4);
         let n = self.fields[0].len();
         let samples = n.min(512);
         let (mut moving, mut lost) = (0, 0);
@@ -319,7 +320,16 @@ impl<'a> MotionPath<'a> {
         }
         // At least a fifth of moving tracks, and 5% of the picture.
         // A small cursor alone must not shorten the interval.
-        lost != 0 && 5 * lost >= moving.max(samples.div_ceil(4))
+        if lost == 0 || 5 * lost < moving.max(samples.div_ceil(4)) {
+            3
+        } else if recording_crf {
+            // Move the P anchor all the way to the midpoint. A disposable
+            // B can use both anchors without propagating a poor match.
+            1
+        } else {
+            // Keep the reference B and the lower P cadence under ABR.
+            2
+        }
     }
 
     // Work in picture coordinates, including at a slice boundary. An
@@ -1036,25 +1046,23 @@ mod tests {
             for link in &mut old[1..=affected] {
                 link.weight = weak;
             }
-            MotionPath {
+            let path = MotionPath {
                 fields: [&next, &old, &[quiet; 100], &[quiet; 100]],
                 len: 4,
-            }
-            .loses_motion(100)
+            };
+            [false, true].map(|recording| path.pyramid_b_count(100, recording))
         };
-        assert!(!test(3, 33, 20, 100));
-        assert!(!test(3, 32, 19, 100));
-        assert!(test(3, 32, 20, 100));
-        assert!(!test(2, 0, 20, 100));
-        assert!(!test(3, 0, 4, 4));
-        assert!(test(3, 0, 5, 5));
-        assert!(
-            !MotionPath {
-                fields: [&[]; 4],
-                len: 4
-            }
-            .loses_motion(1)
-        );
+        assert_eq!(test(3, 33, 20, 100), [3, 3]);
+        assert_eq!(test(3, 32, 19, 100), [3, 3]);
+        assert_eq!(test(3, 32, 20, 100), [2, 1]);
+        assert_eq!(test(2, 0, 20, 100), [3, 3]);
+        assert_eq!(test(3, 0, 4, 4), [3, 3]);
+        assert_eq!(test(3, 0, 5, 5), [2, 1]);
+        let empty = MotionPath {
+            fields: [&[]; 4],
+            len: 4,
+        };
+        assert_eq!(empty.pyramid_b_count(1, true), 3);
     }
 
     #[test]
