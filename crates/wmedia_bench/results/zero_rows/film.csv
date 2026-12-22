@@ -1,0 +1,2 @@
+tool,frames,kbps,psnr,ssim,vmaf,sha256
+zero-fast,719,7923.688,40.702594,0.963087,95.149422,53d47916112f9e4f1fc202ffdbd70fc968ea949aa43293f5422c2faac2e2ed72

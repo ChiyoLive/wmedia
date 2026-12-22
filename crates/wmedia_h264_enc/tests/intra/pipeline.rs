@@ -1,0 +1,805 @@
+//! Check buffered frame ownership, control ordering and independent decoding.
+use super::{compare_decode, size};
+use rayon_core::{ThreadPool, ThreadPoolBuilder};
+use std::sync::Arc;
+use wmedia_core::{
+    Encoder, Frame, FramePool, Output, Session, SubmitError, TimeBase, Timestamp, Yuv420p,
+};
+use wmedia_h264_enc::{
+    CodingTools, EncodingMode, Entropy, Error, H264Encoder, PReferences, RateControl,
+    tuning::{MotionSearch, TemporalModel},
+};
+
+const W: u32 = 82;
+const H: u32 = 54;
+const N: usize = 78;
+const RATE: u32 = 180_000;
+
+fn threads(n: usize) -> Arc<ThreadPool> {
+    Arc::new(ThreadPoolBuilder::new().num_threads(n).build().unwrap())
+}
+fn base() -> TimeBase {
+    TimeBase::new(1, 30).unwrap()
+}
+fn abr() -> RateControl {
+    RateControl::Abr {
+        bitrate: RATE,
+        vbv_buffer: RATE / 3,
+    }
+}
+fn open(rate: RateControl, slices: u8) -> H264Encoder {
+    let mut e = H264Encoder::high(
+        size(W, H),
+        base(),
+        base(),
+        53,
+        rate,
+        CodingTools {
+            entropy: Entropy::Cabac,
+            subpixel: true,
+            mode_decision: true,
+            variance_aq: true,
+        },
+        slices.try_into().unwrap(),
+    )
+    .unwrap();
+    e.set_encoding_mode(if matches!(rate, RateControl::Abr { .. }) {
+        EncodingMode::Live
+    } else {
+        EncodingMode::Recording
+    })
+    .unwrap();
+    e.set_rdo(true).unwrap();
+    e.set_mb_tree(!matches!(rate, RateControl::Cqp(_))).unwrap();
+    e.set_max_b_frames(3).unwrap();
+    e.set_p_references(PReferences::Two).unwrap();
+    e.set_b_pyramid(true).unwrap();
+    let mut tuning = e.tuning();
+    tuning.groups.full_span = true;
+    tuning.groups.motion_floor = 0;
+    tuning.groups.pair_qp = [45, 48];
+    tuning.b_prediction.intra8x8 = true;
+    tuning.b_prediction.partition_cost = Some(8);
+    tuning.b_prediction.temporal_direct_min_qp = Some(0);
+    tuning.b_prediction.temporal_8x8 = true;
+    tuning.b_prediction.spatial_probe_percent = Some(90);
+    tuning.b_prediction.deblock = true;
+    tuning.merge_skipped_slices = true;
+    e.set_tuning(tuning).unwrap();
+    e
+}
+
+fn frame(pool: &mut FramePool<Yuv420p>, n: usize) -> Frame<Yuv420p> {
+    exposed_frame(pool, n, 0)
+}
+
+fn exposed_frame(pool: &mut FramePool<Yuv420p>, n: usize, lift: u8) -> Frame<Yuv420p> {
+    let mut f = pool
+        .try_acquire()
+        .expect("published input must be released");
+    let t = if (23..32).contains(&n) { 22 } else { n };
+    for k in 0..3 {
+        let (data, stride) = f.plane_mut(k).unwrap();
+        let shift = usize::from(k != 0);
+        for y in 0..(H as usize >> shift) {
+            for x in 0..(W as usize >> shift) {
+                let p = (x + t) % 40;
+                let v = (p * 5 + y * 3 + ((x / 8 + y / 8) % 3) * 17) % 144;
+                data[y * stride + x] = if k == 0 {
+                    42 + v as u8 + lift
+                } else {
+                    100 + (v % 53) as u8
+                };
+            }
+        }
+    }
+    let mut f = f.freeze();
+    f.pts = Some(Timestamp {
+        ticks: pts(n),
+        time_base: base(),
+    });
+    f
+}
+
+fn pts(n: usize) -> i64 {
+    (n * 3 + n / 5) as i64
+}
+
+#[derive(PartialEq, Eq)]
+struct ResultSet {
+    packets: Vec<(i64, i64, bool, u8, Vec<u8>)>,
+    frames: Vec<Vec<u8>>,
+}
+
+fn run(e: &mut H264Encoder, rate: RateControl) -> ResultSet {
+    run_with_source(e, rate, |i| i)
+}
+
+fn run_with_source(
+    e: &mut H264Encoder,
+    rate: RateControl,
+    source: impl Fn(usize) -> usize,
+) -> ResultSet {
+    run_with_frames(e, rate, |pool, i| frame(pool, source(i)))
+}
+
+fn run_with_frames(
+    e: &mut H264Encoder,
+    rate: RateControl,
+    generate: impl Fn(&mut FramePool<Yuv420p>, usize) -> Frame<Yuv420p>,
+) -> ResultSet {
+    let ahead = e.encoding_mode().lookahead();
+    let delay = 1 + usize::from(e.b_pyramid());
+    let mut sources = FramePool::new(size(W, H), ahead + 1).unwrap();
+    let mut packets = Vec::new();
+    let mut frames = vec![Vec::new(); N];
+    let capacity = match rate {
+        RateControl::Abr { vbv_buffer, .. } => u64::from(vbv_buffer),
+        _ => 0,
+    };
+    let mut credit = capacity;
+    let abr = matches!(rate, RateControl::Abr { .. });
+    let mut reordered = 0;
+    for i in 0..N + ahead {
+        if i < N {
+            if i == 12 || i == 63 {
+                e.request_idr();
+            }
+            if abr && i == 35 {
+                e.set_bitrate(RATE / 2).unwrap();
+            }
+            if abr && i == 52 {
+                e.set_bitrate(RATE).unwrap();
+            }
+            let mut input = generate(&mut sources, i);
+            input.pts = Some(Timestamp {
+                ticks: pts(i),
+                time_base: base(),
+            });
+            e.send(input).unwrap();
+            assert_eq!(e.in_flight(), (i + 1).min(ahead + 1));
+        } else if i == N {
+            e.finish().unwrap();
+        }
+        if i < ahead {
+            assert!(matches!(e.receive(), Ok(Output::NeedInput)));
+            assert!(e.reconstruction().is_none());
+            continue;
+        }
+        let Output::Ready(p) = e.receive().unwrap() else {
+            panic!()
+        };
+        let next = packets.len();
+        let dts = p.timing.dts.unwrap();
+        assert_eq!(
+            dts,
+            if next < delay {
+                next as i64 - delay as i64
+            } else {
+                pts(next - delay)
+            }
+        );
+        let t = (0..N).find(|&k| pts(k) == p.timing.pts.unwrap()).unwrap();
+        assert_eq!(e.in_flight(), (i + 1).min(N) - next - 1);
+        if t != next {
+            reordered += 1;
+        }
+        if matches!(t, 0 | 12 | 63) {
+            assert!(p.flags.random_access);
+        }
+        if abr {
+            let step = |x: usize| {
+                if x < 35 {
+                    0
+                } else if x < 52 {
+                    1
+                } else {
+                    2
+                }
+            };
+            assert_eq!(step(t), step(next));
+            let budget = if step(t) == 1 { RATE / 2 } else { RATE };
+            credit = credit
+                .checked_sub(p.data.len() as u64 * 8)
+                .expect("packet exceeds VBV");
+            credit = (credit + u64::from(budget / 30)).min(capacity);
+        }
+        assert!(frames[t].is_empty());
+        for (k, plane) in e.reconstruction().unwrap().iter().enumerate() {
+            let w = W as usize >> usize::from(k != 0);
+            for row in plane.data.chunks_exact(plane.stride) {
+                frames[t].extend_from_slice(&row[..w]);
+            }
+        }
+        assert_eq!(frames[t].len(), (W * H * 3 / 2) as usize);
+        packets.push((
+            pts(t),
+            dts,
+            p.flags.random_access,
+            e.last_qp().unwrap(),
+            p.data.to_vec(),
+        ));
+        if i < N {
+            assert!(matches!(e.receive(), Ok(Output::NeedInput)));
+        }
+    }
+    assert!(matches!(e.receive(), Ok(Output::End)));
+    assert!(reordered > 8);
+    ResultSet { packets, frames }
+}
+
+#[test]
+fn depth_one_matches_serial_and_deeper_queues_are_schedule_independent() {
+    for rate in [RateControl::Crf(29), abr()] {
+        let serial = run(&mut open(rate, 2), rate);
+        let mut a = open(rate, 2);
+        a.set_slice_pool(Some(threads(3)));
+        a.set_frame_pipeline(1).unwrap();
+        assert!(run(&mut a, rate) == serial);
+        a.reset().unwrap();
+        a.set_frame_pipeline(6).unwrap();
+        let expected = run(&mut a, rate);
+        a.reset().unwrap();
+        assert!(run(&mut a, rate) == expected);
+        let one = threads(1);
+        let mut b = open(rate, 2);
+        b.set_slice_pool(Some(one.clone()));
+        b.set_frame_pipeline(6).unwrap();
+        // Wait from a pool thread, with no other worker available.
+        one.install(|| assert!(run(&mut b, rate) == expected));
+    }
+}
+
+// Flat Recording uses weighted P headers and can retain four anchors.
+// Keep repeated frames, changes of exposure, two forced IDRs and a partial
+// bottom band in the same queue to exercise history publication and drain.
+fn flat_recording(depth: u8, workers: usize, strategy: MotionSearch) -> ResultSet {
+    let rate = RateControl::Crf(28);
+    let mut e = open(rate, 4);
+    e.set_b_pyramid(false).unwrap();
+    e.set_p_references(PReferences::Auto).unwrap();
+    let mut t = e.tuning();
+    t.groups.full_span = strategy == MotionSearch::Hierarchical;
+    t.groups.sparse_groups = t.groups.full_span;
+    t.groups.motion_groups = true;
+    if t.groups.full_span {
+        use wmedia_h264_enc::tuning::{PanLimit, StepLimit};
+        t.groups.step_limit = Some(StepLimit {
+            percent: 6,
+            pixels: 24.try_into().unwrap(),
+        });
+        t.groups.pan_limit = Some(PanLimit::AnchorPath {
+            percent: 12,
+            pixels: 48.try_into().unwrap(),
+        });
+        t.motion.thorough_anchors = true;
+        t.b_prediction.inter_trellis = true;
+    }
+    t.motion.older_threshold = Some(64);
+    t.motion.strategy = strategy;
+    t.temporal_model = TemporalModel::Visibility;
+    t.game_detail = true;
+    t.qp.disposable_b = 8;
+    t.inter8_rate = 19;
+    t.inter4_trellis = true;
+    t.local_trellis = true;
+    t.disposable_repeat = Some(Default::default());
+    e.set_tuning(t).unwrap();
+    if workers > 0 {
+        e.set_slice_pool(Some(threads(workers)));
+        e.set_frame_pipeline(depth).unwrap();
+    }
+    run_with_frames(&mut e, rate, |pool, i| {
+        let lift = match i {
+            32..=43 => (i - 32) as u8 * 4,
+            44..=55 => (55 - i) as u8 * 4,
+            _ => 0,
+        };
+        exposed_frame(pool, i, lift)
+    })
+}
+
+#[test]
+fn weighted_flat_groups_preserve_history_across_frame_and_slice_workers() {
+    for strategy in [
+        MotionSearch::Local,
+        MotionSearch::Hierarchical,
+        MotionSearch::Thorough,
+    ] {
+        let serial = flat_recording(0, 0, strategy);
+        assert!(flat_recording(1, 4, strategy) == serial);
+        assert!(flat_recording(5, 1, strategy) == flat_recording(5, 4, strategy));
+    }
+}
+
+#[test]
+#[ignore = "requires external ffmpeg"]
+fn weighted_flat_groups_match_decoder_after_pipeline_drain() {
+    for strategy in [
+        MotionSearch::Local,
+        MotionSearch::Hierarchical,
+        MotionSearch::Thorough,
+    ] {
+        let result = flat_recording(5, 4, strategy);
+        compare_decode(
+            result.packets.into_iter().flat_map(|p| p.4).collect(),
+            &result.frames.concat(),
+            W as usize,
+            H as usize,
+            &[0],
+            N,
+        );
+    }
+}
+
+// Luma is flat in both pictures. Only the chroma offsets distinguish
+// the two pairs of fully skipped P bands.
+fn skipped_exposure(depth: u8) -> (Vec<u8>, Vec<u8>) {
+    let mut e = open(RateControl::Crf(27), 4);
+    e.set_b_pyramid(false).unwrap();
+    e.set_slice_pool(Some(threads(4)));
+    e.set_frame_pipeline(depth).unwrap();
+    let mut pool = FramePool::new(size(W, H), 2).unwrap();
+    for n in 0..2 {
+        let mut f = pool.try_acquire().unwrap();
+        for p in 0..3 {
+            let (data, stride) = f.plane_mut(p).unwrap();
+            data.fill(128);
+            if n == 1 && p == 1 {
+                data[..16 * stride].fill(136);
+                data[16 * stride..].fill(144);
+            }
+        }
+        let mut f = f.freeze();
+        f.pts = Some(Timestamp {
+            ticks: pts(n),
+            time_base: base(),
+        });
+        e.send(f).unwrap();
+    }
+    e.finish().unwrap();
+    let mut stream = Vec::new();
+    let mut frames = Vec::new();
+    for n in 0..2 {
+        let Output::Ready(packet) = e.receive().unwrap() else {
+            panic!()
+        };
+        if n == 1 {
+            let starts: Vec<_> = super::split_annex_b(&packet.data)
+                .unwrap()
+                .into_iter()
+                .filter(|u| u[0] & 31 == 1)
+                .map(|u| {
+                    super::BitReader::new(&super::unescape(&u[1..]).unwrap())
+                        .ue()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(starts, [0, 2 * W.div_ceil(16)]);
+        }
+        stream.extend_from_slice(&packet.data);
+        for (plane, width) in e.reconstruction().unwrap().iter().zip([W, W / 2, W / 2]) {
+            for row in plane.data.chunks_exact(plane.stride) {
+                frames.extend_from_slice(&row[..width as usize]);
+            }
+        }
+    }
+    assert!(matches!(e.receive(), Ok(Output::End)));
+    (stream, frames)
+}
+
+#[test]
+fn skipped_slices_merge_only_under_matching_chroma_weights() {
+    assert!(skipped_exposure(0) == skipped_exposure(5));
+}
+
+#[test]
+#[ignore = "requires external ffmpeg"]
+fn weighted_skip_runs_match_decoder() {
+    let (stream, frames) = skipped_exposure(5);
+    compare_decode(stream, &frames, W as usize, H as usize, &[0], 2);
+}
+
+#[test]
+fn measured_refresh_replaces_references_before_output() {
+    // A short reservoir makes the first IDR expensive but still legal.
+    // Exercise a forced refresh and bitrate steps with descendants queued.
+    let rate = RateControl::Abr {
+        bitrate: RATE,
+        vbv_buffer: 40_000,
+    };
+    let encode = |depth, workers, enabled| {
+        let mut e = open(rate, 2);
+        let mut tune = e.tuning();
+        tune.live_idr_budget = true;
+        tune.live_idr_recheck = enabled;
+        e.set_tuning(tune).unwrap();
+        e.set_slice_pool(Some(threads(workers)));
+        e.set_frame_pipeline(depth).unwrap();
+        run(&mut e, rate)
+    };
+    let base = encode(0, 1, false);
+    let measured = encode(0, 1, true);
+    assert!(base.packets[0].3 < measured.packets[0].3);
+    assert!(base.packets[0].4.len() > measured.packets[0].4.len());
+    assert!(measured == encode(1, 2, true));
+    let queued = encode(5, 1, true);
+    assert!(queued.packets[0] == measured.packets[0]);
+    assert!(queued == encode(5, 4, true));
+}
+
+#[test]
+fn two_b_references_match_serial_and_parallel_submission() {
+    let rate = RateControl::Crf(30);
+    let create = || {
+        let mut e = open(rate, 2);
+        let mut tuning = e.tuning();
+        tuning.groups.adaptive_pyramid = true;
+        e.set_tuning(tuning).unwrap();
+        e
+    };
+    let mut serial = create();
+    let expected = run(&mut serial, rate);
+    let mut paired = create();
+    paired.set_slice_pool(Some(threads(3)));
+    paired.set_parallel_b_frames(true).unwrap();
+    assert!(run(&mut paired, rate) == expected);
+    let mut scheduled = create();
+    scheduled.set_slice_pool(Some(threads(4)));
+    scheduled.set_frame_pipeline(1).unwrap();
+    assert!(run(&mut scheduled, rate) == expected);
+    scheduled.reset().unwrap();
+    scheduled.set_frame_pipeline(8).unwrap();
+    let first = run(&mut scheduled, rate);
+    scheduled.reset().unwrap();
+    scheduled.set_slice_pool(Some(threads(1)));
+    assert!(run(&mut scheduled, rate) == first);
+}
+
+#[test]
+fn four_bands_keep_the_same_motion_across_partial_reference_publication() {
+    for rate in [abr(), RateControl::Crf(32)] {
+        let encode = |depth, workers| {
+            let mut e = open(rate, 4);
+            e.set_slice_pool(Some(threads(workers)));
+            e.set_frame_pipeline(depth).unwrap();
+            run(&mut e, rate)
+        };
+        assert!(encode(0, 1) == encode(1, 4));
+        assert!(encode(6, 1) == encode(6, 4));
+    }
+}
+
+#[test]
+fn independent_lists_do_not_depend_on_band_or_frame_scheduling() {
+    let rate = RateControl::Crf(27);
+    let mut results = Vec::new();
+    for strategy in [
+        MotionSearch::Local,
+        MotionSearch::Independent,
+        MotionSearch::Projected,
+        MotionSearch::Hierarchical,
+        MotionSearch::Coupled,
+        MotionSearch::Thorough,
+    ] {
+        let encode = |depth, workers| {
+            let mut enc = open(rate, 1);
+            let mut t = enc.tuning();
+            t.motion.strategy = strategy;
+            enc.set_tuning(t).unwrap();
+            if workers > 0 {
+                enc.set_slice_pool(Some(threads(workers)));
+                enc.set_frame_pipeline(depth).unwrap();
+            }
+            run(&mut enc, rate)
+        };
+        let serial = encode(0, 0);
+        assert!(encode(1, 3) == serial);
+        assert!(encode(8, 1) == encode(8, 4));
+        assert!(results.iter().all(|previous| previous != &serial));
+        results.push(serial);
+    }
+}
+
+#[test]
+fn b_coefficient_search_requires_pricing_and_is_independent_of_scheduling() {
+    let rate = RateControl::Crf(30);
+    let encode = |enabled, workers| {
+        let mut enc = open(rate, 2);
+        let mut t = enc.tuning();
+        if enabled {
+            t.b_prediction.inter_trellis = true;
+            assert_eq!(enc.set_tuning(t), Err(Error::Range));
+        }
+        t.inter8_rate = 16;
+        t.inter4_trellis = true;
+        t.local_trellis = true;
+        t.motion.strategy = MotionSearch::Hierarchical;
+        enc.set_tuning(t).unwrap();
+        if workers > 0 {
+            enc.set_slice_pool(Some(threads(workers)));
+            enc.set_frame_pipeline(8).unwrap();
+        }
+        run(&mut enc, rate)
+    };
+    let serial = encode(true, 0);
+    assert!(serial != encode(false, 0));
+    for n in [1, 4] {
+        assert!(serial == encode(true, n));
+    }
+}
+
+#[test]
+fn visibility_weights_follow_display_order_across_rate_changes_and_draining() {
+    let rate = RateControl::Crf(27);
+    let encode = |rate, model, workers| {
+        let mut enc = open(rate, 2);
+        let mut t = enc.tuning();
+        t.temporal_model = model;
+        enc.set_tuning(t).unwrap();
+        if workers > 0 {
+            enc.set_slice_pool(Some(threads(workers)));
+            enc.set_frame_pipeline(8).unwrap();
+        }
+        run(&mut enc, rate)
+    };
+    let serial = encode(rate, TemporalModel::Visibility, 0);
+    assert!(serial != encode(rate, TemporalModel::Logarithmic, 0));
+    for workers in [1, 4] {
+        assert!(serial == encode(rate, TemporalModel::Visibility, workers));
+    }
+    // ABR uses the same outstanding cost estimates at a given depth.
+    assert!(
+        encode(abr(), TemporalModel::Visibility, 1) == encode(abr(), TemporalModel::Visibility, 4)
+    );
+}
+
+#[test]
+fn reset_and_drop_release_unpublished_sources_and_clear_the_dpb() {
+    let mut e = open(abr(), 1);
+    assert_eq!(e.set_frame_pipeline(4), Err(Error::Range));
+    e.set_slice_pool(Some(threads(2)));
+    assert_eq!(e.set_frame_pipeline(11), Err(Error::Range));
+    e.set_frame_pipeline(6).unwrap();
+    let mut pool = FramePool::new(size(W, H), 12).unwrap();
+    for clear in [true, false] {
+        for i in 0..=10 {
+            e.send(frame(&mut pool, i)).unwrap();
+        }
+        assert_eq!(e.set_frame_pipeline(0), Err(Error::Range));
+        assert!(matches!(
+            e.send(frame(&mut pool, 11)),
+            Err(SubmitError::Full(_))
+        ));
+        assert!(matches!(e.receive(), Ok(Output::Ready(_))));
+        e.send(frame(&mut pool, 11)).unwrap();
+        assert!(matches!(e.receive(), Ok(Output::Ready(_))));
+        assert_eq!(e.in_flight(), 10);
+        if clear {
+            e.reset().unwrap();
+            assert_eq!(e.in_flight(), 0);
+            assert_eq!(e.last_qp(), None);
+            assert!(e.reconstruction().is_none());
+        }
+    }
+    drop(e);
+    let _frames: Vec<_> = (0..12).map(|n| frame(&mut pool, n)).collect();
+}
+
+#[test]
+fn failed_head_stays_queued_until_reset() {
+    let mut e = open(
+        RateControl::Abr {
+            bitrate: 3000,
+            vbv_buffer: 100,
+        },
+        1,
+    );
+    e.set_slice_pool(Some(threads(2)));
+    e.set_frame_pipeline(3).unwrap();
+    let mut pool = FramePool::new(size(W, H), 2).unwrap();
+    e.send(frame(&mut pool, 0)).unwrap();
+    e.send(frame(&mut pool, 1)).unwrap();
+    e.finish().unwrap();
+    for _ in 0..2 {
+        assert!(matches!(e.receive(), Err(Error::BufferExceeded)));
+        assert_eq!(e.in_flight(), 2);
+        assert!(e.last_qp().is_none());
+        assert!(e.reconstruction().is_none());
+    }
+    e.reset().unwrap();
+    assert_eq!(e.in_flight(), 0);
+    let _sources = [frame(&mut pool, 0), frame(&mut pool, 1)];
+}
+
+#[test]
+#[ignore = "requires external ffmpeg"]
+fn pipelined_picture_order_and_reconstruction() {
+    for (rate, slices, depth, strategy) in [
+        (RateControl::Crf(26), 1, 12, MotionSearch::Local),
+        (RateControl::Crf(35), 3, 8, MotionSearch::Local),
+        (abr(), 3, 5, MotionSearch::Local),
+        (RateControl::Crf(33), 3, 8, MotionSearch::Thorough),
+        (RateControl::Crf(31), 1, 8, MotionSearch::Hierarchical),
+        (RateControl::Crf(25), 3, 8, MotionSearch::Hierarchical),
+        (RateControl::Crf(28), 2, 8, MotionSearch::Hierarchical),
+        (abr(), 2, 5, MotionSearch::Independent),
+        (abr(), 2, 5, MotionSearch::Coupled),
+        (abr(), 2, 5, MotionSearch::Projected),
+        (RateControl::Crf(30), 1, 6, MotionSearch::Projected),
+    ] {
+        let mut e = open(rate, slices);
+        let mut tuning = e.tuning();
+        tuning.motion.strategy = strategy;
+        if rate == RateControl::Crf(25) {
+            tuning.inter8_rate = 16;
+            tuning.inter4_trellis = true;
+            tuning.local_trellis = true;
+            tuning.b_prediction.inter_trellis = true;
+        }
+        tuning.groups.adaptive_pyramid =
+            matches!(strategy, MotionSearch::Thorough | MotionSearch::Coupled);
+        tuning.groups.sparse_groups = strategy == MotionSearch::Projected;
+        if strategy == MotionSearch::Hierarchical && slices > 1 {
+            tuning.temporal_model = TemporalModel::Visibility;
+        }
+        e.set_tuning(tuning).unwrap();
+        e.set_slice_pool(Some(threads(4)));
+        e.set_frame_pipeline(depth).unwrap();
+        let encoded = run(&mut e, rate);
+        let stream = encoded.packets.into_iter().flat_map(|p| p.4).collect();
+        compare_decode(
+            stream,
+            &encoded.frames.concat(),
+            W as usize,
+            H as usize,
+            &[0],
+            N,
+        );
+    }
+}
+
+// A tight bucket makes a reference picture exceed the available
+// credit. Check both the bit budget and every dependent reconstruction.
+#[test]
+#[ignore = "requires external ffmpeg"]
+fn vbv_replay_reconstructs_children_from_the_accepted_reference() {
+    let rate = RateControl::Abr {
+        bitrate: 60_000,
+        vbv_buffer: 9000,
+    };
+    let mut e = open(rate, 1);
+    e.set_slice_pool(Some(threads(3)));
+    e.set_frame_pipeline(5).unwrap();
+    let mut pool = FramePool::new(size(W, H), 11).unwrap();
+    let mut credit = 9000;
+    let mut stream = Vec::new();
+    let mut frames = vec![Vec::new(); 54];
+    #[cfg(feature = "residual-stats")]
+    let mut retried = false;
+    for n in 0..64 {
+        if n < 54 {
+            e.send(frame(&mut pool, n)).unwrap();
+        } else {
+            e.finish().unwrap();
+        }
+        let Output::Ready(packet) = e.receive().unwrap() else {
+            assert!(n < 10);
+            continue;
+        };
+        let bits = packet.data.len() * 8;
+        assert!(bits <= credit);
+        credit = (credit - bits + 2000).min(9000);
+        let t = (0..54)
+            .find(|&i| packet.timing.pts == Some(pts(i)))
+            .unwrap();
+        #[cfg(feature = "residual-stats")]
+        {
+            let stats = e.picture_stats().unwrap();
+            retried |= stats.retries > 0 && stats.reference && !packet.flags.random_access;
+        }
+        stream.extend_from_slice(&packet.data);
+        for (k, p) in e.reconstruction().unwrap().iter().enumerate() {
+            let w = W as usize >> usize::from(k != 0);
+            for row in p.data.chunks_exact(p.stride) {
+                frames[t].extend_from_slice(&row[..w]);
+            }
+        }
+    }
+    assert_eq!(e.in_flight(), 0);
+    #[cfg(feature = "residual-stats")]
+    assert!(retried);
+    compare_decode(stream, &frames.concat(), W as usize, H as usize, &[0], 54);
+}
+
+#[test]
+fn a_rejected_clock_does_not_pin_the_queue_or_pool() {
+    let workers = threads(2);
+    let mut e = open(abr(), 2);
+    e.set_slice_pool(Some(workers.clone()));
+    e.set_frame_pipeline(4).unwrap();
+    let mut pool = FramePool::new(size(W, H), 1).unwrap();
+    let mut bad = frame(&mut pool, 0);
+    bad.pts = None;
+    assert!(matches!(
+        e.send(bad),
+        Err(SubmitError::Failed(_, Error::Range))
+    ));
+    assert_eq!(e.in_flight(), 0);
+    e.set_frame_pipeline(0).unwrap();
+    e.set_slice_pool(None);
+    assert_eq!(Arc::strong_count(&workers), 1);
+    e.send(frame(&mut pool, 0)).unwrap();
+    e.finish().unwrap();
+    assert!(matches!(e.receive(), Ok(Output::Ready(_))));
+}
+
+#[test]
+fn two_sessions_can_share_a_saturated_pool() {
+    let workers = threads(2);
+    let run_one = |pool| {
+        let mut e = open(RateControl::Crf(29), 3);
+        e.set_slice_pool(Some(pool));
+        e.set_frame_pipeline(8).unwrap();
+        run(&mut e, RateControl::Crf(29))
+    };
+    let serial_bands = run_one(threads(1));
+    let shared = || run_one(workers.clone());
+    let (a, b) = workers.install(|| rayon_core::join(shared, shared));
+    assert!(a == serial_bands && b == serial_bands);
+}
+
+#[test]
+fn disabling_reordering_or_reselecting_the_mode_restores_serial_submission() {
+    for change_mode in [false, true] {
+        let mut e = open(abr(), 2);
+        e.set_slice_pool(Some(threads(2)));
+        e.set_frame_pipeline(4).unwrap();
+        if change_mode {
+            e.set_encoding_mode(EncodingMode::Recording).unwrap();
+        } else {
+            e.set_b_frames(false).unwrap();
+            e.set_b_frames(true).unwrap();
+        }
+        e.set_slice_pool(None);
+        let mut pool = FramePool::new(size(W, H), 1).unwrap();
+        e.send(frame(&mut pool, 0)).unwrap();
+        e.finish().unwrap();
+        assert!(matches!(e.receive(), Ok(Output::Ready(_))));
+        assert!(matches!(e.receive(), Ok(Output::End)));
+    }
+}
+
+#[test]
+#[ignore = "requires ffmpeg"]
+fn repeated_live_inputs_can_leave_the_reference_chain_across_bitrate_steps() {
+    let encode = |workers| {
+        let mut e = open(abr(), 2);
+        let mut tuning = e.tuning();
+        let mut cadence = wmedia_h264_enc::tuning::RepeatFeedback::default();
+        cadence.disposable = true;
+        tuning.repeat_feedback = Some(cadence);
+        tuning.groups.sparse_groups = true;
+        e.set_tuning(tuning).unwrap();
+        e.set_slice_pool(Some(threads(workers)));
+        e.set_frame_pipeline(5).unwrap();
+        run_with_source(&mut e, abr(), |i| {
+            if (14..44).contains(&i) { i / 2 * 4 } else { i }
+        })
+    };
+    let encoded = encode(4);
+    assert!(encoded == encode(1));
+    for i in [17, 19, 21] {
+        let (pts_i, _, _, _, data) = &encoded.packets[i];
+        assert_eq!(*pts_i, pts(i));
+        assert!(data.windows(4).any(|p| p == [0, 0, 1, 1]));
+    }
+    compare_decode(
+        encoded.packets.into_iter().flat_map(|p| p.4).collect(),
+        &encoded.frames.concat(),
+        W as usize,
+        H as usize,
+        &[0],
+        N,
+    );
+}

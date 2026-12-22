@@ -121,7 +121,157 @@ fn aq_roundtrip() {
 }
 
 fn verify_tools(w: usize, h: usize, qps: &[u8], live: bool, tools: CodingTools) {
-    verify_slices(w, h, qps, live, tools, None)
+    verify_slices(w, h, qps, live, tools, None, None)
+}
+
+// Five independently encoded rows. The middle one changes after a full
+// repeat. Both outside runs can merge, including a cropped bottom row.
+fn skipped_rows(entropy: Entropy, merge: bool) -> (Vec<u8>, Vec<u8>) {
+    let video = size(50, 78);
+    let tb = TimeBase::new(1, 30).unwrap();
+    let mut enc = IntraEncoder::with_slices(
+        video,
+        tb,
+        tb,
+        3,
+        wmedia_h264_enc::RateControl::Cqp(26),
+        CodingTools {
+            entropy,
+            mode_decision: true,
+            ..Default::default()
+        },
+        5.try_into().unwrap(),
+    )
+    .unwrap();
+    let mut tuning = enc.tuning();
+    assert!(!tuning.merge_skipped_slices);
+    tuning.merge_skipped_slices = merge;
+    enc.set_tuning(tuning).unwrap();
+    let mut pool = FramePool::new(video, 1).unwrap();
+    let (mut stream, mut expected) = (Vec::new(), Vec::new());
+    for n in 0..5 {
+        let mut frame = pool.try_acquire().unwrap();
+        for p in 0..3 {
+            let (data, stride) = frame.plane_mut(p).unwrap();
+            data.fill(128);
+            if n == 2 && p == 0 {
+                data[32 * stride..48 * stride].fill(48);
+            }
+        }
+        enc.send(frame.freeze()).unwrap();
+        let Output::Ready(packet) = enc.receive().unwrap() else {
+            panic!()
+        };
+        let starts: Vec<_> = split_annex_b(&packet.data)
+            .unwrap()
+            .into_iter()
+            .filter(|unit| matches!(unit[0] & 31, 1 | 5))
+            .map(|unit| BitReader::new(&unescape(&unit[1..]).unwrap()).ue().unwrap())
+            .collect();
+        let want: &[u32] = match (merge, n) {
+            (true, 1 | 4) => &[0],
+            (true, 2) => &[0, 8, 12],
+            _ => &[0, 4, 8, 12, 16],
+        };
+        assert_eq!(starts, want, "{entropy:?} frame {n}");
+        stream.extend_from_slice(&packet.data);
+        for (plane, width) in enc.reconstruction().unwrap().iter().zip([50, 25, 25]) {
+            for row in plane.data.chunks_exact(plane.stride) {
+                expected.extend_from_slice(&row[..width]);
+            }
+        }
+    }
+    (stream, expected)
+}
+
+#[test]
+fn merge_skipped_slices_preserves_reconstruction_and_refresh() {
+    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+        let (original, pixels) = skipped_rows(entropy, false);
+        let (merged, actual) = skipped_rows(entropy, true);
+        assert!(merged.len() < original.len());
+        assert_eq!(actual, pixels);
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn merged_skipped_slices_roundtrip() {
+    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+        let (stream, pixels) = skipped_rows(entropy, true);
+        compare_decode(stream, &pixels, 50, 78, &[26], 5);
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn balanced_slice_boundaries_only_move_at_idr() {
+    let (w, h) = (66, 254);
+    let video = size(w, h);
+    let tb = TimeBase::new(1, 60).unwrap();
+    let mut enc = IntraEncoder::high(
+        video,
+        tb,
+        tb,
+        60,
+        wmedia_h264_enc::RateControl::Cqp(26),
+        CodingTools {
+            entropy: Entropy::Cabac,
+            subpixel: true,
+            mode_decision: true,
+            variance_aq: true,
+        },
+        2.try_into().unwrap(),
+    )
+    .unwrap();
+    let mut tuning = enc.tuning();
+    tuning.balance_slices = true;
+    enc.set_tuning(tuning).unwrap();
+    let mut pool = FramePool::new(video, 1).unwrap();
+    let mut stream = Vec::new();
+    let mut expected = Vec::new();
+    let mut boundaries = Vec::new();
+    for n in 0..6 {
+        let mut frame = pool.try_acquire().unwrap();
+        let (data, stride) = frame.plane_mut(0).unwrap();
+        for (y, row) in data.chunks_mut(stride).enumerate() {
+            for (x, sample) in row.iter_mut().enumerate() {
+                *sample = if (y < 128) == (n >= 2) {
+                    (13 * x + 7 * y + n) as u8
+                } else {
+                    128
+                };
+            }
+        }
+        if n == 3 {
+            enc.request_idr();
+        }
+        enc.send(frame.freeze()).unwrap();
+        let Output::Ready(packet) = enc.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(packet.flags.random_access, n == 0 || n == 3);
+        let starts: Vec<_> = split_annex_b(&packet.data)
+            .unwrap()
+            .into_iter()
+            .filter(|unit| matches!(unit[0] & 31, 1 | 5))
+            .map(|unit| BitReader::new(&unescape(&unit[1..]).unwrap()).ue().unwrap())
+            .collect();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0], 0);
+        assert_eq!(starts[1] % w.div_ceil(16), 0);
+        boundaries.push(starts[1] / w.div_ceil(16));
+        stream.extend_from_slice(&packet.data);
+        for (plane, width) in enc.reconstruction().unwrap().iter().zip([w, w / 2, w / 2]) {
+            for row in plane.data.chunks_exact(plane.stride) {
+                expected.extend_from_slice(&row[..width as usize]);
+            }
+        }
+    }
+    assert!(boundaries[0] > 8 && boundaries[3] < 8);
+    assert_eq!(boundaries[..3], [boundaries[0]; 3]);
+    assert_eq!(boundaries[3..], [boundaries[3]; 3]);
+    compare_decode(stream, &expected, w as usize, h as usize, &[26], 6);
 }
 
 #[test]
@@ -141,6 +291,7 @@ fn sliced_high_roundtrip() {
             true,
             tools,
             std::num::NonZeroU8::new(slices).map(|count| (count, true)),
+            None,
         );
     }
 }
@@ -162,6 +313,142 @@ fn sliced_baseline_and_main_roundtrip() {
             true,
             tools,
             Some((4.try_into().unwrap(), false)),
+            None,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn level_five_cropped_baseline_and_main_roundtrip() {
+    // The last slice starts beyond the level 4.2 frame limit (8,704 MBs).
+    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+        verify_slices(
+            2562,
+            1122,
+            &[35],
+            false,
+            CodingTools {
+                entropy,
+                ..Default::default()
+            },
+            Some((8.try_into().unwrap(), false)),
+            None,
+        );
+    }
+}
+
+#[test]
+fn search_tiers_require_cavlc_mode_decision_and_valid_qp() {
+    let tb = TimeBase::new(1, 60).unwrap();
+    for (entropy, mode_decision, qp, allowed) in [
+        (Entropy::Cavlc, true, 0, true),
+        (Entropy::Cavlc, true, 51, true),
+        (Entropy::Cavlc, true, 52, false),
+        (Entropy::Cavlc, false, 27, false),
+        (Entropy::Cabac, true, 27, false),
+    ] {
+        let mut enc = IntraEncoder::with_slices(
+            size(48, 64),
+            tb,
+            tb,
+            60,
+            wmedia_h264_enc::RateControl::Cqp(27),
+            CodingTools {
+                entropy,
+                subpixel: true,
+                mode_decision,
+                variance_aq: false,
+            },
+            2.try_into().unwrap(),
+        )
+        .unwrap();
+        let original = enc.tuning();
+        assert_eq!(
+            enc.set_directional_intra(true).is_ok(),
+            entropy == Entropy::Cavlc && mode_decision
+        );
+        assert!(enc.set_rdo(true).is_err());
+        let mut tuning = original;
+        tuning.motion.paired_search_min_qp = Some(34);
+        assert!(enc.set_tuning(tuning).is_err());
+        assert_eq!(enc.tuning(), original);
+        tuning = original;
+        tuning.motion.fast_search_max_qp = Some(qp);
+        assert_eq!(enc.set_tuning(tuning).is_ok(), allowed);
+        assert_eq!(enc.tuning(), if allowed { tuning } else { original });
+    }
+}
+
+#[test]
+fn immediate_directional_decision_survives_reset_and_uses_no_extra_input() {
+    let time = TimeBase::new(1, 60).unwrap();
+    let size = size(48, 34);
+    let mut enc = IntraEncoder::with_tools(
+        size,
+        time,
+        time,
+        60,
+        wmedia_h264_enc::RateControl::Cqp(22),
+        CodingTools {
+            entropy: Entropy::Cavlc,
+            mode_decision: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut pool = FramePool::new(size, 1).unwrap();
+    let mut frame = pool.try_acquire().unwrap();
+    for i in 0..3 {
+        let (pixels, stride) = frame.plane_mut(i).unwrap();
+        for (y, row) in pixels.chunks_mut(stride).enumerate() {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                *pixel = if i == 0 {
+                    ((x + y) % 16 * 14) as u8
+                } else {
+                    128
+                };
+            }
+        }
+    }
+    let input = frame.freeze();
+    let run = |e: &mut IntraEncoder| {
+        e.send(input.clone()).unwrap();
+        let Output::Ready(packet) = e.receive().unwrap() else {
+            panic!("expected immediate output")
+        };
+        assert_eq!(e.in_flight(), 0);
+        assert!(e.set_directional_intra(false).is_err());
+        e.reset().unwrap();
+        packet.data
+    };
+    let old = run(&mut enc);
+    enc.set_directional_intra(true).unwrap();
+    let angles = run(&mut enc);
+    assert_ne!(old, angles);
+    assert_eq!(angles, run(&mut enc));
+    enc.set_directional_intra(false).unwrap();
+    assert_eq!(old, run(&mut enc));
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn cavlc_intra16_roundtrip() {
+    let tools = CodingTools {
+        entropy: Entropy::Cavlc,
+        subpixel: true,
+        mode_decision: true,
+        variance_aq: true,
+    };
+    for threshold in [0, 2, 255] {
+        verify_slices(
+            82,
+            130,
+            &[11, 12, 24, 35, 51],
+            true,
+            tools,
+            Some((4.try_into().unwrap(), false)),
+            Some(threshold),
         );
     }
 }
@@ -173,6 +460,7 @@ fn verify_slices(
     live: bool,
     tools: CodingTools,
     slices: Option<(std::num::NonZeroU8, bool)>,
+    cavlc_intra16: Option<u8>,
 ) {
     let size = size(w as u32, h as u32);
     let base = TimeBase::new(1001, 30000).unwrap();
@@ -210,6 +498,19 @@ fn verify_slices(
             IntraEncoder::new(size, base, base, qp)
         }
         .unwrap();
+        if let Some(threshold) = cavlc_intra16 {
+            let mut tuning = enc.tuning();
+            tuning.motion.cavlc_intra16 = Some(threshold);
+            // Exercise mixed 4x4 directions, spatial P probes and Intra16
+            // on cropped slices alongside the original threshold extremes.
+            if threshold == 2 {
+                enc.set_directional_intra(true).unwrap();
+                let mut probe = wmedia_h264_enc::tuning::IntraProbe::default();
+                probe.change_percent = 0;
+                tuning.motion.intra_probe = Some(probe);
+            }
+            enc.set_tuning(tuning).unwrap();
+        }
         for frame in 0..frames {
             let mut input = pool.try_acquire().unwrap();
             for (i, (pw, ph)) in [(w, h), (w / 2, h / 2), (w / 2, h / 2)]
@@ -517,6 +818,254 @@ fn transient_non_reference_pictures_cross_frame_num_wrap() {
     }
 }
 
+fn intra_midpoint(
+    width: u32,
+    height: u32,
+    deblock: bool,
+    temporal: bool,
+    enabled: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    use wmedia_h264_enc::{EncodingMode, RateControl};
+    let clock = TimeBase::new(1, 60).unwrap();
+    let size = size(width, height);
+    let mut encoder = IntraEncoder::high(
+        size,
+        clock,
+        clock,
+        60,
+        RateControl::Cqp(28),
+        CodingTools {
+            entropy: Entropy::Cabac,
+            subpixel: true,
+            mode_decision: true,
+            variance_aq: false,
+        },
+        1.try_into().unwrap(),
+    )
+    .unwrap();
+    encoder.set_encoding_mode(EncodingMode::Live).unwrap();
+    encoder.set_rdo(true).unwrap();
+    encoder.set_directional_intra(true).unwrap();
+    encoder.set_max_b_frames(1).unwrap();
+    let mut tuning = encoder.tuning();
+    tuning.b_prediction.intra8x8 = enabled;
+    tuning.b_prediction.deblock = deblock;
+    tuning.b_prediction.temporal_direct_min_qp = temporal.then_some(0);
+    tuning.groups.motion_floor = 0;
+    encoder.set_tuning(tuning).unwrap();
+    // A smooth foreground patch in the middle picture has no match in
+    // either textured anchor. Mix it with blocks that can use motion.
+    let mut pool = FramePool::new(size, 3).unwrap();
+    for n in 0..3 {
+        let mut input = pool.try_acquire().unwrap();
+        for i in 0..3 {
+            let (pixels, stride) = input.plane_mut(i).unwrap();
+            for (y, row) in pixels.chunks_exact_mut(stride).enumerate() {
+                for (x, v) in row.iter_mut().enumerate() {
+                    let value = if n == 1 && (x / 16 + y / 16) % 3 != 2 {
+                        x + 2 * y
+                    } else {
+                        11 * x + 7 * y + 11 * n
+                    };
+                    *v = ((value + 23 * i) % 168 + 44) as u8;
+                }
+            }
+        }
+        let mut frame = input.freeze();
+        frame.pts = Some(Timestamp {
+            ticks: n as i64,
+            time_base: clock,
+        });
+        encoder.send(frame).unwrap();
+    }
+    encoder.finish().unwrap();
+    let mut stream = Vec::new();
+    let mut frames = [Vec::new(), Vec::new(), Vec::new()];
+    for pts in [0, 2, 1] {
+        let Output::Ready(packet) = encoder.receive().unwrap() else {
+            panic!("missing picture")
+        };
+        assert_eq!(packet.timing.pts, Some(pts as i64));
+        #[cfg(feature = "residual-stats")]
+        if pts == 1 {
+            let stats = encoder.picture_stats().unwrap();
+            assert!(stats.bidirectional && !stats.reference);
+            assert_eq!(stats.intra > 0, enabled);
+        }
+        stream.extend_from_slice(&packet.data);
+        for (plane, w) in
+            encoder
+                .reconstruction()
+                .unwrap()
+                .iter()
+                .zip([width, width / 2, width / 2])
+        {
+            for row in plane.data.chunks_exact(plane.stride) {
+                frames[pts].extend_from_slice(&row[..w as usize]);
+            }
+        }
+    }
+    assert!(matches!(encoder.receive(), Ok(Output::End)));
+    (stream, frames.concat())
+}
+
+#[test]
+fn disposable_intra_changes_the_midpoint_only() {
+    let (w, h) = (82, 66);
+    let a = intra_midpoint(w, h, true, false, false);
+    let b = intra_midpoint(w, h, true, false, true);
+    let bytes = (w * h * 3 / 2) as usize;
+    assert_ne!(a.0, b.0);
+    assert_eq!(a.1[..bytes], b.1[..bytes]);
+    assert_ne!(a.1[bytes..2 * bytes], b.1[bytes..2 * bytes]);
+    assert_eq!(a.1[2 * bytes..], b.1[2 * bytes..]);
+}
+
+#[test]
+#[ignore = "requires external ffmpeg"]
+fn disposable_intra_with_unfiltered_edges() {
+    for (w, h) in [(14, 66), (82, 14), (82, 66)] {
+        for (filter, temporal) in [(true, false), (true, true), (false, false)] {
+            let (stream, frames) = intra_midpoint(w, h, filter, temporal, true);
+            compare_decode(stream, &frames, w as usize, h as usize, &[28], 3);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires external ffmpeg"]
+fn weighted_anchors_and_long_groups_across_exposure_changes() {
+    use wmedia_h264_enc::{EncodingMode, RateControl};
+    let (w, h, frames) = (126, 98, 72);
+    let video = size(w, h);
+    let base = TimeBase::new(1, 60).unwrap();
+    let mode = EncodingMode::Recording;
+    let depth = mode.lookahead();
+    let mut enc = IntraEncoder::high(
+        video,
+        base,
+        base,
+        240,
+        RateControl::Crf(27),
+        CodingTools {
+            entropy: Entropy::Cabac,
+            subpixel: true,
+            variance_aq: true,
+            mode_decision: true,
+        },
+        2.try_into().unwrap(),
+    )
+    .unwrap();
+    enc.set_encoding_mode(mode).unwrap();
+    enc.set_rdo(true).unwrap();
+    enc.set_mb_tree(true).unwrap();
+    enc.set_max_b_frames(3).unwrap();
+    let mut t = enc.tuning();
+    t.groups.motion_groups = true;
+    t.groups.motion_floor = 0;
+    t.b_prediction.temporal_direct_min_qp = Some(0);
+    t.b_prediction.deblock = true;
+    t.b_prediction.intra8x8 = true;
+    t.inter8_rate = 19;
+    t.local_trellis = true;
+    t.inter4_trellis = true;
+    enc.set_tuning(t).unwrap();
+
+    let mut pool = FramePool::new(video, depth + 1).unwrap();
+    let mut expected = vec![Vec::new(); frames];
+    let mut stream = Vec::new();
+    let (mut luma, mut chroma, mut four, mut long) = (false, false, false, false);
+    for n in 0..frames + depth {
+        if n < frames {
+            if n == 40 {
+                enc.request_idr();
+            }
+            let mut handle = pool.try_acquire().unwrap();
+            // Freeze the translation on both changes so only the light
+            // and colour balance change at the transition.
+            let phase = n / 2 - usize::from(n >= 8) - usize::from(n >= 24);
+            let bright = usize::from((8..24).contains(&n));
+            for i in 0..3 {
+                let (data, stride) = handle.plane_mut(i).unwrap();
+                for (y, row) in data.chunks_mut(stride).enumerate() {
+                    for (x, v) in row.iter_mut().enumerate() {
+                        let col = x + if i == 0 { 2 * phase } else { phase };
+                        let pattern = (col / 4 * 31 + y / 4 * 17 + col / 9 * 11) % 64;
+                        *v = match i {
+                            0 => 24 + pattern + bright * 90,
+                            1 => 60 + pattern * (bright + 1) / 2 + bright * 45,
+                            _ => 180 - pattern / 2 - bright * 40,
+                        } as u8;
+                    }
+                }
+            }
+            let mut frame = handle.freeze();
+            frame.pts = Some(Timestamp {
+                ticks: n as i64,
+                time_base: base,
+            });
+            enc.send(frame).unwrap();
+        } else {
+            enc.finish().unwrap();
+        }
+        let Output::Ready(packet) = enc.receive().unwrap() else {
+            assert!(n < depth);
+            continue;
+        };
+        let pts = packet.timing.pts.unwrap() as usize;
+        assert_eq!(
+            packet.flags.random_access,
+            matches!(pts, 0 | 40),
+            "pts={pts}"
+        );
+        long |= pts + depth == n + 3;
+        for nal in split_annex_b(&packet.data).unwrap() {
+            if nal[0] & 31 != 1 {
+                continue;
+            }
+            let raw = unescape(&nal[1..]).unwrap();
+            let mut bits = BitReader::new(&raw);
+            if bits.ue().unwrap() != 0 || bits.ue().unwrap() != 0 {
+                continue; // First slice of each P picture only.
+            }
+            assert_eq!(bits.ue(), Ok(0));
+            bits.bits(12).unwrap(); // frame_num and POC
+            if bits.flag().unwrap() {
+                four |= bits.ue().unwrap() == 3;
+            }
+            assert!(!bits.flag().unwrap()); // default list order
+            bits.ue().unwrap();
+            bits.ue().unwrap();
+            if bits.flag().unwrap() {
+                luma = true;
+                bits.se().unwrap();
+                bits.se().unwrap();
+            }
+            chroma |= bits.flag().unwrap();
+        }
+        stream.extend_from_slice(&packet.data);
+        assert!(expected[pts].is_empty());
+        for (p, width) in enc.reconstruction().unwrap().iter().zip([w, w / 2, w / 2]) {
+            for row in p.data.chunks_exact(p.stride) {
+                expected[pts].extend_from_slice(&row[..width as usize]);
+            }
+        }
+    }
+    assert!(matches!(enc.receive(), Ok(Output::End)));
+    assert!(
+        luma && chroma && four && long,
+        "{luma} {chroma} {four} {long}"
+    );
+    compare_decode(
+        stream,
+        &expected.concat(),
+        w as usize,
+        h as usize,
+        &[27],
+        frames,
+    );
+}
+
 #[test]
 #[ignore = "requires external ffmpeg"]
 fn bidirectional_wrap_crop_and_forced_cut() {
@@ -530,25 +1079,117 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         mode_decision: true,
         variance_aq: true,
     };
-    for (count, qp) in [(1, 0), (4, 27), (2, 51)] {
+    let live = EncodingMode::Live;
+    let recording = EncodingMode::Recording;
+    use wmedia_h264_enc::PReferences::{Auto, One, Two};
+    for (mode, count, qp, tree, rdo, limit, references) in [
+        (live, 1, 0, false, false, 1, Auto),
+        (live, 4, 27, false, false, 1, Auto),
+        (live, 2, 51, false, false, 1, Auto),
+        (live, 4, 27, true, false, 1, Auto),
+        (live, 4, 27, true, true, 1, Auto),
+        (live, 1, 0, false, true, 1, Auto),
+        (live, 2, 51, false, true, 1, Auto),
+        (live, 4, 27, true, true, 3, Auto),
+        (live, 2, 27, false, true, 2, Auto),
+        (recording, 4, 27, true, true, 1, Auto),
+        (recording, 2, 27, true, true, 3, Auto),
+        (recording, 1, 0, false, true, 1, Auto),
+        (recording, 4, 51, false, true, 2, Auto),
+        (live, 1, 27, true, true, 0, Two),
+        (recording, 4, 27, true, true, 0, Two),
+        (recording, 2, 27, true, true, 1, One),
+        (live, 2, 27, true, true, 2, Two),
+        (recording, 1, 27, false, true, 3, Two),
+        (live, 3, 27, true, true, 3, One),
+        (live, 3, 32, true, true, 1, Auto),
+        (live, 1, 34, true, true, 1, Auto),
+        (recording, 3, 34, true, true, 3, Two),
+        (recording, 1, 35, true, true, 3, Two),
+        (live, 3, 35, true, true, 3, One),
+        (live, 4, 35, true, true, 1, Auto),
+        (recording, 2, 35, true, true, 1, Two),
+        (live, 1, 36, true, true, 1, Auto),
+        (recording, 3, 30, true, true, 1, Auto),
+        (recording, 4, 31, true, true, 1, Two),
+    ] {
         let mut enc = IntraEncoder::high(
             size(w, h),
             base,
             base,
             140,
-            RateControl::Cqp(qp),
+            if tree {
+                RateControl::Crf(qp)
+            } else {
+                RateControl::Cqp(qp)
+            },
             tools,
             count.try_into().unwrap(),
         )
         .unwrap();
-        enc.set_encoding_mode(EncodingMode::Live).unwrap();
-        enc.set_b_frames(true).unwrap();
-        let mut pool = FramePool::new(size(w, h), 11).unwrap();
+        enc.set_encoding_mode(mode).unwrap();
+        let depth = mode.lookahead();
+        enc.set_mb_tree(tree).unwrap();
+        enc.set_rdo(rdo).unwrap();
+        enc.set_directional_intra(rdo).unwrap();
+        enc.set_max_b_frames(limit).unwrap();
+        enc.set_p_references(references).unwrap();
+        let pyramid = limit == 3 && references != Auto;
+        enc.set_b_pyramid(pyramid).unwrap();
+        if rdo && limit > 0 {
+            let mut tuning = enc.tuning();
+            tuning.b_prediction.partition_cost = Some(3);
+            tuning.b_prediction.deblock = matches!(qp, 34 | 35);
+            tuning.b_prediction.intra8x8 = matches!(qp, 34..=36);
+            tuning.b_prediction.temporal_direct_min_qp = matches!(qp, 35 | 36).then_some(0);
+            if pyramid && qp == 35 {
+                tuning.groups.full_span = true;
+                tuning.b_prediction.temporal_8x8 = true;
+                tuning.b_prediction.spatial_probe_percent = Some(90);
+            }
+            tuning.contrast_aq = qp == 34;
+            tuning.motion.satd_refinement = (qp == 34).then_some(0);
+            tuning.motion.subpartition_cost = Some(1);
+            if qp == 30 {
+                tuning.inter8_rate = 16;
+                tuning.inter4_trellis = true;
+            } else if qp == 31 {
+                tuning.inter8_rate = 19;
+                tuning.inter4_trellis = true;
+                tuning.local_trellis = true;
+                tuning.game_detail = true;
+                tuning.b_prediction.temporal_direct_min_qp = Some(0);
+                tuning.b_prediction.intra8x8 = true;
+                tuning.b_prediction.deblock = true;
+            } else if qp == 32 {
+                let mut probe = wmedia_h264_enc::tuning::IntraProbe::default();
+                probe.change_percent = 0;
+                tuning.motion.intra_probe = Some(probe);
+                tuning.motion.scroll = Some(Default::default());
+            } else if matches!(qp, 34..=36) {
+                let mut probe = wmedia_h264_enc::tuning::IntraProbe::default();
+                probe.change_percent = 0;
+                probe.rdo = true;
+                tuning.motion.intra_probe = Some(probe);
+            }
+            enc.set_tuning(tuning).unwrap();
+        }
+        if references == Two && limit > 0 {
+            let mut t = enc.tuning();
+            t.b_dependency_strength = 32;
+            t.qp.disposable_b = 6;
+            t.qp.outer_b_delta = 4;
+            t.motion.zero_penalty = 3;
+            t.b_prediction.non_direct = 4;
+            enc.set_tuning(t).unwrap();
+        }
+        let mut pool = FramePool::new(size(w, h), depth + 1).unwrap();
         let mut stream = Vec::new();
         let mut decoded = vec![Vec::new(); frames];
         let mut outputs = 0;
         let mut reordered = 0;
-        for n in 0..frames + 10 {
+        let mut max_lead = 0;
+        for n in 0..frames + depth {
             if n < frames {
                 if n == 134 {
                     enc.request_idr();
@@ -576,14 +1217,18 @@ fn bidirectional_wrap_crop_and_forced_cut() {
                 enc.finish().unwrap();
             }
             let Output::Ready(packet) = enc.receive().unwrap() else {
-                assert!(n < 10);
+                assert!(n < depth);
                 continue;
             };
-            assert_eq!(packet.timing.dts, Some(outputs as i64 - 1));
+            assert_eq!(
+                packet.timing.dts,
+                Some(outputs as i64 - i64::from(limit > 0) - i64::from(pyramid))
+            );
             let t = packet.timing.pts.unwrap() as usize;
             assert_eq!(packet.flags.random_access, matches!(t, 0 | 5 | 134));
             assert!(decoded[t].is_empty());
             reordered += usize::from(t != outputs);
+            max_lead = max_lead.max(t.saturating_sub(outputs));
             outputs += 1;
             stream.extend_from_slice(&packet.data);
             for (plane, width) in enc.reconstruction().unwrap().iter().zip([w, w / 2, w / 2]) {
@@ -593,7 +1238,15 @@ fn bidirectional_wrap_crop_and_forced_cut() {
             }
         }
         assert_eq!(outputs, frames);
-        assert!(reordered > 100);
+        if limit == 0 {
+            assert_eq!(reordered, 0);
+        } else if mode == recording && tree && limit > 1 {
+            assert!(reordered > 0);
+            assert!((1..=usize::from(limit)).contains(&max_lead));
+        } else {
+            assert!(reordered > 100);
+            assert_eq!(max_lead, usize::from(limit));
+        }
         assert!(matches!(enc.receive(), Ok(Output::End)));
         compare_decode(
             stream,
@@ -605,3 +1258,7 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         );
     }
 }
+
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+#[path = "intra/pipeline.rs"]
+mod pipeline;

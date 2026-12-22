@@ -1,0 +1,17 @@
+trial,mode,clip,psnr_percent,ssim_percent,vmaf_percent
+split8,live,camera720,15.413,36.790,4.691
+split8,live,game720,7.925,6.107,9.331
+split8,recording,camera720,29.891,35.939,13.623
+split8,recording,game720,41.158,47.084,46.215
+flat3,recording,camera720,46.849,55.592,26.445
+flat3,recording,game720,50.541,49.709,57.704
+pyr3,recording,camera720,47.500,60.707,26.240
+pyr3,recording,game720,47.610,52.060,56.699
+graph3,recording,camera720,46.791,60.539,25.042
+graph3,recording,game720,47.735,52.456,56.944
+pyr6,recording,camera720,43.756,55.404,24.248
+pyr6,recording,game720,45.848,48.374,54.501
+leaves,recording,camera720,43.756,55.404,24.248
+leaves,recording,game720,45.848,48.374,54.501
+phase6,recording,camera720,43.756,55.404,24.248
+phase6,recording,game720,44.728,46.648,52.766

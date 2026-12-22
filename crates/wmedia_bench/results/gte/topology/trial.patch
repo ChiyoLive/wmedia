@@ -1,0 +1,368 @@
+diff --git a/crates/wmedia_h264_enc/src/gte/live.rs b/crates/wmedia_h264_enc/src/gte/live.rs
+index e0b0ca0..3d806d2 100644
+--- a/crates/wmedia_h264_enc/src/gte/live.rs
++++ b/crates/wmedia_h264_enc/src/gte/live.rs
+@@ -447,6 +447,11 @@ fn live_pairs() {
+             seeds::run(&frames, &windows, &mut file, tb, out);
+             return;
+         }
++        "topology" => {
++            std::fs::write(path, csv).unwrap();
++            sharing::topology(&frames, &windows, &mut file, tb, out);
++            return;
++        }
+         "sharing" => {
+             std::fs::write(path, csv).unwrap();
+             sharing::run(&frames, &windows, &mut file, tb, out);
+diff --git a/crates/wmedia_h264_enc/src/gte/sharing.rs b/crates/wmedia_h264_enc/src/gte/sharing.rs
+index c442e61..57b2924 100644
+--- a/crates/wmedia_h264_enc/src/gte/sharing.rs
++++ b/crates/wmedia_h264_enc/src/gte/sharing.rs
+@@ -71,19 +71,24 @@ impl Probe {
+     }
+ }
+
+-fn picture(enc: &mut H264Encoder, frame: &Frame<Yuv420p>, anchor: &Recipe, b: bool) -> Vec<u8> {
+-    enc.rate = rate::Controller::new(RateControl::Cqp(anchor.qp), enc.period).unwrap();
++fn picture(
++    enc: &mut H264Encoder,
++    frame: &Frame<Yuv420p>,
++    anchor: &Recipe,
++    offset: u32,
++    qp: u8,
++    b: bool,
++) -> Vec<u8> {
++    enc.rate = rate::Controller::new(RateControl::Cqp(qp), enc.period).unwrap();
+     enc.replay.targets.clear();
+-    let (kind, offset, analysis) = if b {
++    let (kind, analysis) = if b {
+         (
+             Slice::Bidirectional(enc.next_reference),
+-            1,
+             Analysis::Bidirectional(Branch::Flat, None, None),
+         )
+     } else {
+         (
+             Slice::Predicted(enc.next_reference),
+-            2,
+             Analysis::Anchor {
+                 following_b: None,
+                 search: enc.effective_motion_tuning(),
+@@ -97,10 +102,46 @@ fn picture(enc: &mut H264Encoder, frame: &Frame<Yuv420p>, anchor: &Recipe, b: bo
+     let packet = enc
+         .encode(frame, kind, 0, anchor.display + offset, analysis)
+         .unwrap();
+-    assert_eq!(enc.last_qp(), Some(anchor.qp));
++    assert_eq!(enc.last_qp(), Some(qp));
+     packet.data.to_vec()
+ }
+
++fn prefix(
++    frames: &[Recipe],
++    w: &Window,
++    input: &mut File,
++    tb: TimeBase,
++    control: &mut File,
++    pool: &mut FramePool<Yuv420p>,
++) -> (H264Encoder, Vec<u8>, Vec<u8>) {
++    let pts = frames[w.anchor].pts;
++    let root = frames[w.start].pts;
++    let mut check = vec![0; BYTES];
++    let mut enc = encoder(tb);
++    let mut stream = Vec::new();
++    let mut pixels = vec![0; (pts + 3 - root) * BYTES];
++    let mut seen = vec![false; pts + 1 - root];
++    // A B displayed before the anchor may follow it in decode order.
++    for f in frames[w.start..].iter().take_while(|f| f.pts <= pts) {
++        let offset = (f.pts * BYTES) as u64;
++        input.seek(SeekFrom::Start(offset)).unwrap();
++        let frame = read_frame(input, pool, tb, f.pts);
++        let packet = encode(&mut enc, &frame, f, None);
++        assert!(packet == f.packet);
++        stream.extend_from_slice(&packet);
++        let pos = f.pts - root;
++        assert!(!std::mem::replace(&mut seen[pos], true));
++        let dst = &mut pixels[pos * BYTES..][..BYTES];
++        copy_pixels(&enc, dst);
++        control.seek(SeekFrom::Start(offset)).unwrap();
++        control.read_exact(&mut check).unwrap();
++        assert!(dst == check);
++    }
++    assert!(seen.into_iter().all(|x| x));
++
++    (enc, stream, pixels)
++}
++
+ pub(super) fn run(
+     frames: &[Recipe],
+     windows: &[Window],
+@@ -117,39 +158,19 @@ pub(super) fn run(
+     )
+     .unwrap();
+     let mut pool = FramePool::new(size(), 3).unwrap();
+-    let mut check = vec![0; BYTES];
+     for w in windows {
+         let r = &frames[w.anchor];
+         let pts = r.pts;
+         let root = frames[w.start].pts;
+         assert!(w.horizon >= 2 && pts + 2 < r.admitted);
+-        let mut enc = encoder(tb);
+-        let mut stream = Vec::new();
+-        let mut pixels = vec![0; (pts + 3 - root) * BYTES];
+-        let mut seen = vec![false; pts + 1 - root];
+-        // A B displayed before the anchor may follow it in decode order.
+-        for f in frames[w.start..].iter().take_while(|f| f.pts <= pts) {
+-            let offset = (f.pts * BYTES) as u64;
+-            input.seek(SeekFrom::Start(offset)).unwrap();
+-            let frame = read_frame(input, &mut pool, tb, f.pts);
+-            let packet = encode(&mut enc, &frame, f, None);
+-            assert!(packet == f.packet);
+-            stream.extend_from_slice(&packet);
+-            let pos = f.pts - root;
+-            assert!(!std::mem::replace(&mut seen[pos], true));
+-            let dst = &mut pixels[pos * BYTES..][..BYTES];
+-            copy_pixels(&enc, dst);
+-            control.seek(SeekFrom::Start(offset)).unwrap();
+-            control.read_exact(&mut check).unwrap();
+-            assert!(dst == check);
+-        }
+-        assert!(seen.into_iter().all(|x| x));
++        let (mut enc, mut stream, mut pixels) =
++            prefix(frames, w, input, tb, &mut control, &mut pool);
+         input
+             .seek(SeekFrom::Start(((pts + 1) * BYTES) as u64))
+             .unwrap();
+         let b = read_frame(input, &mut pool, tb, pts + 1);
+         let future = read_frame(input, &mut pool, tb, pts + 2);
+-        stream.extend(picture(&mut enc, &future, r, false));
++        stream.extend(picture(&mut enc, &future, r, 2, r.qp, false));
+         let pos = (pts + 1 - root) * BYTES;
+         copy_pixels(&enc, &mut pixels[pos + BYTES..]);
+         let mut original = None;
+@@ -158,7 +179,7 @@ pub(super) fn run(
+                 restriction,
+                 ..Default::default()
+             });
+-            let packet = picture(&mut enc, &b, r, true);
++            let packet = picture(&mut enc, &b, r, 1, r.qp, true);
+             let dst = &mut pixels[pos..pos + BYTES];
+             copy_pixels(&enc, dst);
+             if restriction.is_none() {
+@@ -220,3 +241,67 @@ fn centered_residuals_and_rounded_blend() {
+         }
+     }
+ }
++
++pub(super) fn topology(
++    frames: &[Recipe],
++    windows: &[Window],
++    input: &mut File,
++    tb: TimeBase,
++    out: &Path,
++) {
++    let mut control = File::open(out.join("control.yuv")).unwrap();
++    let mut log = File::create(out.join("pairs.csv")).unwrap();
++    writeln!(
++        log,
++        "pts,qp,price_q8,left,right,pp,bp,path,mid_qp,mid_bits,mid_sse,end_bits,end_sse"
++    )
++    .unwrap();
++    let mut pool = FramePool::new(size(), 3).unwrap();
++    for w in windows {
++        let r = &frames[w.anchor];
++        let pts = r.pts;
++        let root = frames[w.start].pts;
++        let pos = (pts + 1 - root) * BYTES;
++        assert!(w.horizon >= 2 && pts + 2 < r.admitted);
++        for path in ["PP", "BP", "BP9"] {
++            let (mut enc, mut stream, mut pixels) =
++                prefix(frames, w, input, tb, &mut control, &mut pool);
++            input.seek(SeekFrom::Start((pts * BYTES) as u64)).unwrap();
++            let first = read_frame(input, &mut pool, tb, pts);
++            let mid = read_frame(input, &mut pool, tb, pts + 1);
++            let end = read_frame(input, &mut pool, tb, pts + 2);
++            let [left, right, pp, bp] = crate::lookahead::path_scores(&first, &mid, &end);
++            let mid_qp = if path == "BP9" {
++                (r.qp + 9).min(51)
++            } else {
++                r.qp
++            };
++            let mut write = |offset| {
++                let middle = offset == 1;
++                let frame = if middle { &mid } else { &end };
++                let qp = if middle { mid_qp } else { r.qp };
++                let packet = picture(&mut enc, frame, r, offset, qp, middle && path != "PP");
++                stream.extend_from_slice(&packet);
++                let at = pos + usize::from(!middle) * BYTES;
++                let dst = &mut pixels[at..at + BYTES];
++                copy_pixels(&enc, dst);
++                (packet.len() * 8, sse(frame, dst))
++            };
++            let ((mb, ms), (eb, es)) = if path == "PP" {
++                (write(1), write(2))
++            } else {
++                let last = write(2);
++                (write(1), last)
++            };
++            verify(stream, pixels);
++            writeln!(
++                log,
++                "{pts},{},{},{left},{right},{pp},{bp},{path},{mid_qp},{mb},{ms},{eb},{es}",
++                r.qp,
++                Picture::bit_price(r.qp)
++            )
++            .unwrap();
++        }
++        eprintln!("verified topology {pts} pictures={}", (pts + 3 - root) * 3);
++    }
++}
+diff --git a/crates/wmedia_h264_enc/src/lib.rs b/crates/wmedia_h264_enc/src/lib.rs
+index 7a133ee..6e1a613 100644
+--- a/crates/wmedia_h264_enc/src/lib.rs
++++ b/crates/wmedia_h264_enc/src/lib.rs
+@@ -534,6 +534,19 @@ impl H264Encoder {
+             // Escaping can only increase the payload. A complete set of
+             // slices may exceed the frame budget even if no single slice
+             // triggered the row-level check. Avoid assembling that packet.
++            if option_env!("WMEDIA_GTE61_TRACE").is_some() && self.rate.is_abr() {
++                let stage = match trial {
++                    Trial::Complete { .. } => "complete",
++                    Trial::OverBudget { early: true } => "early",
++                    Trial::OverBudget { early: false } => "late",
++                };
++                let payload = self.bands.iter().map(|b| b.rbsp.len()).sum::<usize>();
++                eprintln!(
++                    "attempt,{},{},{nominal},{qp},{limit},{overhead},{stage},{payload}",
++                    pts.unwrap(),
++                    self.rate.gate_state().1
++                );
++            }
+             let mut large_overshoot = matches!(trial, Trial::OverBudget { early: true });
+             if let Trial::Complete { all_skip } = trial {
+                 let payload = self.bands.iter().map(|band| band.rbsp.len()).sum::<usize>();
+diff --git a/crates/wmedia_h264_enc/src/lookahead.rs b/crates/wmedia_h264_enc/src/lookahead.rs
+index 2866c5b..1e6464c 100644
+--- a/crates/wmedia_h264_enc/src/lookahead.rs
++++ b/crates/wmedia_h264_enc/src/lookahead.rs
+@@ -66,6 +66,24 @@ impl Preview {
+             / (W * H) as u32
+     }
+
++    // Price the same two presentation slots. Preserve the existing
++    // gap penalty and disposable-picture discount used by tree::select.
++    fn paths(&self, mid: &Self, end: &Self, policy: crate::tuning::GroupTuning) -> [u32; 2] {
++        let (mut left, mut right, mut bridge, mut blend) = (0u32, 0u32, 0u32, 0u32);
++        for ((&a, &b), &c) in self.luma.iter().zip(&mid.luma).zip(&end.luma) {
++            left += u32::from(a.abs_diff(b));
++            right += u32::from(b.abs_diff(c));
++            bridge += u32::from(a.abs_diff(c));
++            let avg = (u16::from(a) + u16::from(c)).div_ceil(2) as u8;
++            blend += u32::from(b.abs_diff(avg));
++        }
++        [
++            left + right,
++            bridge * u32::from(policy.anchor_tenths[1]) / 10
++                + left.min(right).min(blend) / u32::from(policy.b_cost_divisor),
++        ]
++    }
++
+     // Measure local gradients at the preview positions in the current
+     // source. A translation over smooth regions can be much more expensive
+     // than predicting them spatially. Accumulate before dividing so a
+@@ -521,25 +539,58 @@ impl Lookahead {
+         } else {
+             u32::from(policy.groups.reuse_distance)
+         };
+-        // B prediction needs motion on both sides. A quiet or duplicated
+-        // neighbour is cheaper to represent by copying the adjacent anchor.
+-        // Never exchange pictures across an IDR, flash, cut or rate step.
+-        if encoder.reordered
+-            && encoder
+-                .rate
+-                .pair_allowed(policy.groups.pair_qp[usize::from(adaptive)])
++        let ceiling = policy.groups.pair_qp[usize::from(adaptive)];
++        let dynamic = option_env!("WMEDIA_GTE61_PATH").is_some() && live && self.max_b == 1;
++        let pair = self.previous.as_ref().zip(future);
++        let eligible = encoder.reordered
++            && encoder.rate.pair_allowed(ceiling)
+             && !idr
+             && !flash
+             && remaining > 0
+-            && head.rate.is_none()
+-            && let Some(next) = future
++            && head.rate.is_none();
++        let motion = |old: &Preview, next: &Preview| {
++            let floor = if dynamic { 0 } else { motion_floor };
++            old.distance(&head.preview) > floor
++                && head.preview.distance(next) > floor
++                && (!dynamic || {
++                    let [pp, bp] = old.paths(&head.preview, next, policy.groups);
++                    bp < pp
++                })
++        };
++        if option_env!("WMEDIA_GTE61_TRACE").is_some() && live {
++            let (q, credit) = encoder.rate.gate_state();
++            let (left, right, cut, pp, bp) = pair.map_or((0, 0, false, 0, 0), |(old, next)| {
++                let [pp, bp] = old.paths(&head.preview, &next.preview, policy.groups);
++                (
++                    old.distance(&head.preview),
++                    head.preview.distance(&next.preview),
++                    head.preview.cut(&next.preview) || old.cut(&next.preview),
++                    pp,
++                    bp,
++                )
++            });
++            let boundary = idr
++                || flash
++                || remaining == 0
++                || head.rate.is_some()
++                || pair.is_none_or(|(_, n)| n.rate.is_some() || n.force)
++                || cut;
++            let pts = head.frame.pts.unwrap().ticks;
++            eprintln!(
++                "gate,{pts},{q},{ceiling},{credit},{motion_floor},{left},{right},{pp},{bp},{},{},{},{}",
++                u8::from(idr),
++                u8::from(flash),
++                u8::from(cut),
++                u8::from(boundary)
++            );
++        }
++        if eligible
++            && let Some((old, next)) = pair
+             && !next.force
+             && next.rate.is_none()
+-            && head.preview.distance(&next.preview) > motion_floor
+             && !head.preview.cut(&next.preview)
+-            && let Some(old) = &self.previous
+-            && old.distance(&head.preview) > motion_floor
+             && !old.cut(&next.preview)
++            && motion(old, &next.preview)
+             && let limit = tree::group_limit(&self.queue, self.max_b, remaining, policy.groups)
+             && limit > 0
+         {
+@@ -1170,3 +1221,10 @@ fn a_repeat_pair_cannot_cross_an_idr_or_rate_change() {
+         assert!(!enc.rate.expects_repeat());
+     }
+ }
++
++#[cfg(test)]
++pub(super) fn path_scores(a: &Frame<Yuv420p>, b: &Frame<Yuv420p>, c: &Frame<Yuv420p>) -> [u32; 4] {
++    let [old, mid, end] = [a, b, c].map(Preview::new);
++    let [pp, bp] = old.paths(&mid, &end, Default::default());
++    [old.distance(&mid), mid.distance(&end), pp, bp]
++}
+diff --git a/crates/wmedia_h264_enc/src/rate.rs b/crates/wmedia_h264_enc/src/rate.rs
+index 23c8625..2bea5ee 100644
+--- a/crates/wmedia_h264_enc/src/rate.rs
++++ b/crates/wmedia_h264_enc/src/rate.rs
+@@ -98,6 +98,10 @@ impl Controller {
+
+     // A longer reference interval and signalling two motion lists both
+     // need headroom. At coarse QPs the adjacent P predictor costs less.
++    pub(super) fn gate_state(&self) -> (u8, u64) {
++        (self.qp, self.credit)
++    }
++
+     pub fn pair_allowed(&self, ceiling: u8) -> bool {
+         match self.mode {
+             RateControl::Abr { vbv_buffer, .. } | RateControl::Cbr { vbv_buffer, .. } => {

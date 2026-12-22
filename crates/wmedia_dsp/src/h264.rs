@@ -1,7 +1,9 @@
 //! H.264 motion, transform and filtering kernels.
 
 mod motion;
-pub use motion::{DspFns, Luma16, Plane8, Quant4, Sampling};
+mod transform8;
+pub use motion::{Chroma8, DspFns, Luma16, Plane8, Quant4, Sampling};
+pub use transform8::inverse8;
 
 /// Transform block in row-major order.
 pub type Block = [i32; 16];
@@ -50,11 +52,17 @@ pub fn forward(b: Block) -> Block {
 /// Input is restricted to valid dequantized 8-bit residual blocks.
 #[inline]
 pub fn inverse(b: Block) -> Block {
+    inverse_unrounded(b).map(|v| (v + 32) >> 6)
+}
+
+/// 4×4 inverse before the final rounding shift, in 1/64 residual units.
+/// The input restrictions are the same as for [`inverse`].
+#[inline]
+pub fn inverse_unrounded(b: Block) -> Block {
     separable(b, |[a, b, c, d]| {
         let (s, t, u, v) = (a + c, a - c, (b >> 1) - d, b + (d >> 1));
         [s + v, t + u, t - u, s - v]
     })
-    .map(|v| (v + 32) >> 6)
 }
 
 /// Unnormalized 2×2 chroma DC Hadamard, in raster order.

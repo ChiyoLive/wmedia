@@ -27,14 +27,19 @@ impl BitWriter {
         }
     }
 
+    /// Bits written so far, including the partial byte and excluding trailing bits.
+    pub fn bit_len(&self) -> usize {
+        self.bytes.len() * 8 + usize::from(self.used)
+    }
+
     /// Payload size if terminated here, including the stop bit and padding.
     /// Emulation prevention may increase this when forming a NAL.
     pub fn rbsp_len(&self) -> usize {
         self.bytes.len() + 1
     }
 
-    // The accumulator has at most 7 live bits on entry. The largest
-    // Exp-Golomb suffix including its stop bit is 33 bits.
+    // The accumulator has at most 7 live bits on entry. A combined
+    // Exp-Golomb code therefore has up to 57 bits.
     #[inline]
     fn put(&mut self, value: u64, width: u8) {
         self.pending = (self.pending << width) | value;
@@ -57,6 +62,24 @@ impl BitWriter {
         if self.used != 0 {
             self.put(0, 8 - self.used);
         }
+    }
+
+    /// Borrow the bytes written since a bit position, provided both ends are byte aligned.
+    /// Returns `None` if the start is past the end or either position is unaligned.
+    pub fn aligned_suffix(&self, start: usize) -> Option<&[u8]> {
+        if self.used != 0 || !start.is_multiple_of(8) {
+            return None;
+        }
+        self.bytes.get(start / 8..)
+    }
+
+    /// Append bytes without padding. Returns an error if the writer is unaligned.
+    pub fn append_aligned(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if self.used != 0 {
+            return Err(Error::Range);
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
     }
 
     /// Keep an append-only trial encoding only when accepted and within its bit budget.
@@ -91,6 +114,7 @@ impl BitWriter {
     }
 
     /// Write an unsigned fixed field. Rejects out-of-range values and widths over 32.
+    #[inline]
     pub fn bits(&mut self, value: u32, width: u8) -> Result<(), Error> {
         if width > 32 || u64::from(value) >= 1u64 << width {
             return Err(Error::Range);
@@ -99,19 +123,28 @@ impl BitWriter {
         Ok(())
     }
 
+    #[inline]
     fn golomb(&mut self, code: u64) {
         let suffix = code + 1;
         let zeros = suffix.ilog2() as u8;
-        self.put(0, zeros);
-        self.put(suffix, zeros + 1);
+        // The leading zeroes are already implicit in the suffix. Only
+        // unusually large values need two writes to fit the accumulator.
+        if zeros <= 28 {
+            self.put(suffix, zeros * 2 + 1);
+        } else {
+            self.put(0, zeros);
+            self.put(suffix, zeros + 1);
+        }
     }
 
     /// Write an unsigned Exp-Golomb value.
+    #[inline]
     pub fn ue(&mut self, value: u32) {
         self.golomb(value.into());
     }
 
     /// Write a signed Exp-Golomb value.
+    #[inline]
     pub fn se(&mut self, value: i32) {
         self.golomb(u64::from(value.unsigned_abs()) * 2 - u64::from(value > 0));
     }
@@ -216,6 +249,49 @@ mod tests {
     }
 
     #[test]
+    fn golomb_codes_cross_the_accumulator_boundary_at_any_offset() {
+        for used in 0..8 {
+            for zeros in 0..=32 {
+                let v = ((1u64 << zeros) - 1) as u32;
+                let mut w = BitWriter::default();
+                w.bits((1 << used) - 1, used).unwrap();
+                w.ue(v);
+                assert_eq!(w.bit_len(), usize::from(used) + 2 * zeros + 1);
+                let bytes = w.finish_rbsp();
+                let mut r = BitReader::new(&bytes);
+                assert_eq!(r.bits(used), Ok((1 << used) - 1));
+                assert_eq!(r.ue(), Ok(v));
+                assert_eq!(r.flag(), Ok(true));
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_suffix_survives_trial_rollback() {
+        let mut out = BitWriter::default();
+        out.bits(0x5a, 8).unwrap();
+        let mut saved = vec![];
+        assert!(
+            !out.try_bounded(32, |w| {
+                w.bits(0x23ad, 16)?;
+                saved.extend_from_slice(w.aligned_suffix(8).unwrap());
+                Ok(false)
+            })
+            .unwrap()
+        );
+        assert_eq!(out.aligned_suffix(0), Some(&[0x5a][..]));
+        assert_eq!(out.aligned_suffix(1), None);
+        assert_eq!(out.aligned_suffix(16), None);
+        assert_eq!(out.aligned_suffix(8), Some(&[][..]));
+        out.append_aligned(&saved).unwrap();
+        out.flag(false);
+        assert_eq!(out.aligned_suffix(0), None);
+        assert_eq!(out.append_aligned(&[7]), Err(crate::Error::Range));
+        out.bits(3, 7).unwrap();
+        assert_eq!(out.finish_rbsp(), [0x5a, 0x23, 0xad, 3, 0x80]);
+    }
+
+    #[test]
     fn bounded_trials_restore_partial_bytes() {
         let mut w = BitWriter::default();
         w.bits(5, 3).unwrap();
@@ -269,5 +345,56 @@ mod tests {
         assert_eq!(BitReader::new(&[0]).ue(), Err(Error::Truncated));
         assert_eq!(BitReader::new(&[0; 5]).ue(), Err(Error::Range));
         assert_eq!(BitWriter::default().bits(8, 3), Err(Error::Range));
+    }
+    #[test]
+    fn word_flush_alignment_and_rollback() {
+        for offset in 0..64 {
+            let mut w = BitWriter::default();
+            for _ in 0..offset {
+                w.flag(false);
+            }
+            assert!(
+                !w.try_bounded(12, |w| {
+                    w.bits(u32::MAX, 32)?;
+                    w.se(i32::MIN);
+                    Ok(true)
+                })
+                .unwrap()
+            );
+            assert_eq!(w.bit_len(), offset);
+            w.ue(u32::MAX);
+            let pos = w.bit_len();
+            w.align_one();
+            w.bits(0xb3, 8).unwrap();
+            w.bits(5, 3).unwrap();
+            w.align_zero();
+            let size = w.rbsp_len();
+            let bytes = w.finish_rbsp();
+            assert_eq!(bytes.len(), size);
+            let mut r = BitReader::new(&bytes);
+            for _ in 0..offset {
+                assert!(!r.flag().unwrap());
+            }
+            assert_eq!(r.ue(), Ok(u32::MAX));
+            for _ in pos..pos.next_multiple_of(8) {
+                assert!(r.flag().unwrap());
+            }
+            assert_eq!(r.bits(24), Ok(0xb3a080));
+        }
+    }
+    #[test]
+    fn consecutive_maximum_codes_at_word_boundary() {
+        let mut w = BitWriter::default();
+        w.bits(0x7fff_ffff, 31).unwrap();
+        w.ue(u32::MAX);
+        w.se(i32::MIN);
+        w.ue(u32::MAX);
+        let data = w.finish_rbsp();
+        let mut reader = BitReader::new(&data);
+        assert_eq!(reader.bits(31), Ok(0x7fff_ffff));
+        assert_eq!(reader.ue(), Ok(u32::MAX));
+        assert_eq!(reader.se(), Ok(i32::MIN));
+        assert_eq!(reader.ue(), Ok(u32::MAX));
+        assert_eq!(reader.flag(), Ok(true));
     }
 }

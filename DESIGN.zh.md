@@ -2,7 +2,7 @@
 
 [English](DESIGN.md) | 简体中文
 
-> 状态：设计草案 v1，P2.6 分场景验证中。三条主线均待验收，P2.4.2–P2.4.4 待完成。
+> 状态：设计草案 v1，P2.8–P2.11 已提供可选的率失真优化、预测、并行和量化实验。三条主线均待验收，P2.4.2–P2.4.4 待完成。
 > 许可证：Apache-2.0
 > 命名约定：crate、模块、文件名一律使用下划线 `_`，不使用连字符 `-`。
 
@@ -45,7 +45,7 @@ wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据，�
 
 - 不复刻 FFmpeg 的 API 和设计（不做 `AVCodecContext` 式的大结构体、不做字符串参数）。
 - 不做 filter graph。组件由用户自行组合。
-- 不做命令行工具。
+- 不维护命令行产品。仓库内的[测试 CLI](crates/wmedia_cli/README.md) 仅作为公开 API 的本地测试用例。
 - 不做网络协议（RTMP、SRT、WebRTC、HLS 等），它们可以作为未来独立的 crate。
 - 不做 H.264 之外的视频编码器；不支持隔行扫描、10-bit、4:2:2/4:4:4。
 - 不支持 MKV/WebM、VP8/VP9/AV1 等格式（chiyocast 遇到时提示用户或保留兜底方案）。
@@ -57,6 +57,7 @@ wmedia 以 **Apache-2.0** 发布，因此：
 | 来源许可证 | 作为依赖 | 参考/移植代码 |
 |---|---|---|
 | MIT / Apache-2.0 / BSD | ✅ | ✅（保留版权声明） |
+| Unicode-3.0 | ✅ | ✅（在副本或随附文档中保留版权及许可声明） |
 | MPL-2.0（如 Symphonia、mp4parse） | ✅ | ⚠️ 文件级 copyleft，原则上只借鉴设计 |
 | LGPL / GPL / AGPL（FFmpeg、x264、GStreamer 核心、scuffle 的可执行程序） | ❌ | ❌ 仅可作为测试中的黑盒对照 |
 
@@ -64,7 +65,7 @@ wmedia 以 **Apache-2.0** 发布，因此：
 
 1. **不阅读、不移植 x264 / FFmpeg 的源码**来实现编解码器。实现依据为 ITU-T H.264 规范、公开论文、BSD 许可的 openh264。
 2. x264 与 FFmpeg 只出现在 **benchmark 与测试**中，作为外部可执行程序调用，不链接、不分发。
-3. 引入任何依赖前核对其 LICENSE 文件，并在 `deny.toml`（cargo-deny）中强制许可证白名单。 另用 `deny-dev.toml` 检查含测试和基准工具的依赖图。仅在这道检查中允许 `unicode-ident =1.0.27` 使用 Unicode-3.0 许可证。
+3. 引入任何依赖前核对其 LICENSE 文件，并在 `deny.toml`（cargo-deny）中强制许可证白名单。`deny-dev.toml` 使用相同的白名单检查含测试和基准工具的依赖图。
 4. **H.264 专利**：自研软件编码器的专利责任需要在首次公开发布前专门评估（部分专利已过期，仍有部分有效）。本文档不构成法律意见。
 
 ## 3. 整体架构
@@ -73,7 +74,7 @@ Cargo workspace 采用 Rust 2024。门面 `wmedia` 默认仅导出 `wmedia_core`
 
 当前已实现核心契约、CPU 帧池、时间换算、支持标量和 NEON 内核的 H.264 编码、[封装](crates/wmedia_format/README.md)与[性能测试台](crates/wmedia_bench/README.md)。保留 P0 全帧内构造函数。P1 直播路径采用 Constrained Baseline、单 slice、CAVLC、一个短期参考帧、16×16 整像素运动搜索、P_Skip 与环路去块。支持固定 QP、按画面细节调整的初版 CRF 和按标称帧间隔补充预算的 CBR/VBV。预算不足时提高 QP 重试，仍无法容纳时退回输入。没有 HRD 信令或基于实际采集间隔的码率保证。
 
-P2.2 通过 `H264Encoder::with_tools` 显式配置 `CodingTools`。原有 `live` 构造函数保留 CAVLC 和整像素基线。CABAC 对应 Main Profile，初始化参数在创建流描述时确定。亚像素搜索、模式决策和方差 AQ 可以独立启用。单线程标量路径的[实测结果](crates/wmedia_bench/results/p22_review.md)用于评估码率、画质与计算量。[Apple Silicon 对照](crates/wmedia_bench/results/batch_review.md)使用 `H264Encoder::high`，启用 CABAC、4×4 与 8×8 亮度变换自适应选择和独立行 slice。所有 slice 合计符合 VBV 预算后才提交整帧，无跨帧队列。帧级并行和正式验收仍待完成。
+P2.2 通过 `H264Encoder::with_tools` 显式配置 `CodingTools`。原有 `live` 构造函数保留 CAVLC 和整像素基线。CABAC 对应 Main Profile，初始化参数在创建流描述时确定。亚像素搜索、模式决策和方差 AQ 可以独立启用。单线程标量路径的[实测结果](crates/wmedia_bench/results/p22_review.md)用于评估码率、画质与计算量。[Apple Silicon 对照](crates/wmedia_bench/results/batch_review.md)使用 `H264Encoder::high`，启用 CABAC、4×4 与 8×8 亮度变换自适应选择和独立行 slice。所有 slice 合计符合 VBV 预算后才提交整帧，无跨帧队列。完整的跨参考帧并行和正式验收仍待完成。
 
 箭头从使用方指向依赖项。图中展开了门面的可选组件，第三方适配器在应用侧组合。
 
@@ -125,13 +126,75 @@ flowchart TD
 
 **Live 是默认设计重心**。在有限的 CPU、内存和延迟预算下，尽量用更少的码率保留画质。实时通话不决定直播的缓存上限。三条主线共用编码引擎，每条固定一个对照。
 
-| 场景 | 唯一对照 | 帧策略 |
-|---|---|---|
-| ZeroLatency | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，四个 slice，当帧返回 |
-| Live | x264 veryfast，High，受 VBV 约束 | 有界前视，从 10 帧起评估，允许 B 帧与帧级并行 |
-| Recording | x264 medium，High，CRF | 从 40 帧前视起评估，优先压缩效率 |
+| 场景 | 唯一对照 | 帧策略 | GOP 上限 |
+|---|---|---|---|
+| ZeroLatency | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，当帧返回 | 2 秒 |
+| Live | x264 veryfast，High，受 VBV 约束 | 对齐 10 帧前视。包含重排的出包延迟按帧数计，不超过同工况的 x264 veryfast | 2 秒 |
+| Recording | x264 medium，High，CRF | 对齐 40 帧前视。更长前视单列为实验 | 4 秒 |
 
-[验收协议](crates/wmedia_bench/results/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。每个测试点至少达到对照速度的 95% 且不低于 60 fps。每段素材的 PSNR、SSIM、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
+按输入的精确帧率计算 IDR 间隔上限，向下取整到整帧。60 fps 时，直播和录制上限分别为 120 帧和 240 帧。遇到场景切换可以提前插入 IDR。
+
+[验收协议](crates/wmedia_bench/results/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程，OpenH264 使用自动线程和四个固定切片。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
+
+使用[锁定的公开测试集](crates/wmedia_bench/datasets/README.zh.md)检查改进能否推广到不同内容。同源和相关内容留在同一划分内。使用开发集调优，用固定素材检查回归。任何测量点缺失都判该曲线失败，包括编码器耗尽 VBV 预算的情况。各条素材独立判定。
+
+每个输入和分辨率都要通过。若对照曲线重复、非单调或双方没有共同画质区间，按[补测与逐点验收规则](crates/wmedia_bench/results/tracks_protocol.md#quality-decisions)保留全部原始点。补测后仍无法计算时，每个对照点都须对应一个实测码率不超过其 110%、三项画质同时不低于它的 wmedia 点。逐点通过单列，不能覆盖已测出的超标项、wmedia 自身的异常或未解决项。
+
+[Apple M1 上的 2 秒和 4 秒 GOP 基线](crates/wmedia_bench/results/diagnostics/gop.md)分开报告原有 35 段素材和从已有作品另取的 7 段约 16 秒连续片段。按 ZeroLatency、Live、Recording 的顺序，CLI 的 4 个工作线程、4 个切片配置在原有素材中分别有 27、15、9 段通过全部检查，长片中分别有 6、4、0 段通过。8 个工作线程、8 个切片配置在两组中分别通过 28、19、6 段和 6、2、0 段。长片的所有速度点都达标，但两套配置的 Recording 在 7 段长片上均超出 SSIM BD-rate 上限。验证集和最终测试集保持封存。
+
+[ZeroLatency 五段补测](crates/wmedia_bench/results/diagnostics/pointwise.md)均逐点通过。沿用其余基线数据，4×4 和 8×8 配置在原有素材中分别通过 31/35 和 32/35，长片均通过 7/7。
+
+[Apple M1 的固定 60 帧 GOP 评测](crates/wmedia_bench/results/diagnostics/machine.md)覆盖 31 段回归和开发素材，以及 4 段运动素材。[对照启用自动线程](crates/wmedia_bench/results/diagnostics/threads.md)后，CLI 的 4 个工作线程、4 个切片配置在 ZeroLatency、Live、Recording 上分别有 30/35、15/35、9/35 段通过全部检查。8 个工作线程、8 个切片配置分别通过 30、20、6 段。两套配置的 Live 延迟和 Recording 速度均逐点通过。下列历史评测保留当时的线程设置和验收规则。
+
+[Apple M1 的 mac-dev2 评测](crates/wmedia_bench/results/diagnostics/dev2.md)使用 31 条回归和开发素材。ZeroLatency、Live 和 Recording 同时通过速度和画质的条数从[上一轮的 23、18、2](crates/wmedia_bench/results/diagnostics/m1.md)增加到 27、20、2。ZeroLatency 有两条速度不足，另有两条的 OpenH264 对照出现重复码流。Live 的 11 条画质失败素材都没有达到 SSIM 要求。Recording 的 SSIM 等质码率差中位数从 +30.51% 降到 +26.80%。另选 4 条高运动开发素材，三种模式分别通过 0、1、0 条。[单线程 I/P 对照](crates/wmedia_bench/results/diagnostics/ip-results.md)分别检查预测、编码效率和码控。这些评测均未使用验证集和最终测试集。
+
+[mac-v1 冻结评测](crates/wmedia_bench/results/freeze1/README.zh.md)按清单锁定的帧率和帧数测试 ZeroLatency 和 Live。两种模式在原固定集均通过 6/6，在开发集均通过 11/21。[验证集](crates/wmedia_bench/results/freeze1/validation/README.md)上，ZeroLatency 通过 2/8，有 5 个点耗尽缓冲预算。Live 两版均完成所有编码，但都只有 1/8 同时通过三项画质检查。验证集已使用，6 条最终测试素材继续封存，等 Recording 迭代完成后再开启。[Recording 开发集基线](crates/wmedia_bench/results/development/README.md)单独保留。
+
+[Apple M1 三条线的差距与 R23 复测](crates/wmedia_bench/results/r23/README.md)汇总各候选配置的完整固定集结果。ZeroLatency、Live、Recording 分别有 6/6、4/6、0/6 条同时通过画质和速度检查。R23 将 CABAC 改为每次输出 32 位，88 个码流哈希全部保持一致。使用 R22 Live 配置时，CDEF Dance 在 16 Mbps 下两轮达到 x264 速度的 100.243% 和 100.415%。本轮仅复测了部分速度点。
+
+[R24 Live 运动代价实验](crates/wmedia_bench/results/r24/README.md)在 B 帧及其后向参考 P 帧上按 8×8 区域计算均方根误差。两条相机素材的 SSIM 码率差分别降至 +9.852% 和 +9.835%，六条固定素材的三项画质指标全部通过。Apple M1 首轮通过 24/24 个固定速度点，720p 相机在 8 Mbps 下复测仅达到 x264 的 91.909%。固定集有 5/6 条同时通过画质和速度检查，所选开发集有 1/4 条通过。该选项默认关闭。
+
+[R25 Live 复测](crates/wmedia_bench/results/r25/README.md)在低 QP 时减少运动搜索并降低单个 B 帧的量化偏移。Apple M1 固定集同时通过画质和速度检查的素材数为 ZeroLatency 6/6（R15）、Live 6/6（R25）、Recording 0/6（R20）。各模式使用单独测量的候选配置。Live 通过 24 个速度点和 12 个复测点，所选开发素材仅 EXVS 全部通过。CDEF Dance 在 4 Mbps 下两次分别达到对照速度的 94.433% 和 96.162%，保留首轮失败判定。
+
+在 Apple M1 上，冻结的开发集基线 `7216b5f` 中，Live 有 46/84 个测试点同时满足两项速度要求，Recording 有 72/84 个。要求同一素材的四个测试点全部达速且三项质量指标均达标时，Live 通过 2/21 条，Recording 通过 1/21 条。
+
+[运动预测和码率分配实验](crates/wmedia_bench/results/motion/README.md)中，ZeroLatency 有一组配置通过了六条固定素材的三项质量检查，也通过了两条屏幕素材的全部吞吐检查。相机和游戏的吞吐仍未达标。实验设置需显式启用。
+
+H.264 开发分两条线。`codex/h264-macos` 负责 macOS 产品实现与验收。`research/gte-h264` 从原始视频研究时空信息共享和张量几何，允许重构编码器。只将独立复测有效的改动移植到工程分支。详见[分支计划与成果移植流程](crates/wmedia_h264_enc/RESEARCH.zh.md#分支计划)。本节的产品验收标准保持不变。
+
+[固定素材的缓冲编码对照](crates/wmedia_bench/results/buffered/README.md)中，Live 通过了 24 个速度点中的 18 个，六条画质曲线中有三条通过。仅两条屏幕素材同时通过全部速度和画质检查。Recording 通过了 21 个速度点，六条曲线的 SSIM 码率差都超出上限。
+
+[R7 复测](crates/wmedia_bench/results/r7/README.md)在 Apple Silicon 上沿用上述固定配置，优化熵编码、色度预测和 8×8 变换。三个模式的码流保持不变。带后台负载检查时，ZeroLatency、Live、Recording 分别通过 24 个速度点中的 9、23、24 个。独立复测的 9 个点有 2 个判定发生变化，临界结果仍需确认。
+
+[Live 运动决策实验](crates/wmedia_bench/results/r8/README.md)在宏块 QP 达到 36 时保留未取整的预测运动矢量，并比较 P_Skip 与编码候选的率失真代价。固定回归集仍有 3/6 条通过三项画质检查。沿用此前的缓冲编码策略并启用这两项改动后，开发集 84 个原始码率点均完成编码，画质通过数由历史基线的 7/21 提升到 9/21。其余 12 条的 SSIM 码率差均超过 +10%。该配置需显式启用，吞吐待独立复测。
+
+[R9 固定集复测](crates/wmedia_bench/results/r9/README.md)在 Apple M1 上使用同一个发布构建。Live 和 Recording 启用四分之一像素细化和非参考 B 帧去块滤波，Live 还按对比度调整 AQ。ZeroLatency、Live、Recording 分别通过 6、4、0 条画质曲线，首轮分别通过 9、22、24 个速度点。Live 的 1080p 游戏在 16 Mbps 复测时降至对照速度的 94.585%。保留复测结果后，ZeroLatency 和 Live 均只有两条屏幕素材同时满足全部要求。Recording 的 NEON 8×8 逆变换让最慢点两次均超过 60 fps，六条素材的 SSIM 码率差仍超限。这些可选配置尚未通过产品验收。
+
+[R10 切片负载均衡](crates/wmedia_bench/results/r10/README.md)在 IDR 帧上按亮度纹理分配宏块行，仍用四个切片和四个工作线程。Apple M1 上 Live 固定集通过 23/24 个速度点，两个游戏和两个屏幕片段均通过全部速度和画质检查。相机的 SSIM 码率差为 +27.72% 和 +29.54%，720p 相机在 8 Mbps 下的速度仍未达标。ZeroLatency 通过 11/24 个速度点，保留六条画质通过记录，但游戏片段的 P99 延迟上升。新策略需显式启用，Recording 沿用 R9 配置。
+
+[R11 色度去块滤波](crates/wmedia_bench/results/r11/README.md)每次处理同一边界的八条采样线。88 个编码点的码流哈希全部与原版一致。Apple M1 上选取六个点做两轮对照，Live 的 720p 相机在 8 Mbps 下达到 x264 veryfast 的 93.63% 和 94.17%，仍低于目标。Recording 的 1080p 相机在 CRF 22 下达到 62.40 和 61.90 fps。
+
+[R12 时间直接预测](crates/wmedia_bench/results/r12/README.md)利用后一张参考帧的运动矢量预测中间 B 帧。Apple M1 上 Live 两条相机素材的 SSIM 码率差降到 +18.96% 和 +23.81%，固定集画质仍通过 4/6 条，速度通过 23/24 个点。720p 相机在 8 Mbps 下两轮达到 x264 veryfast 的 94.28% 和 94.12%。Recording 的相机画质改善，游戏画质退步。新策略需显式启用。
+
+[R13 吞吐复测](crates/wmedia_bench/results/r13/README.md)在 Apple M1 上优化 B 帧整块色度预测、NEON 亮度插值和残差处理。88 个码流哈希全部一致。固定集的 24 个速度点中，ZeroLatency、Live、Recording 分别通过 13、24、24 个。固定集和选取的开发素材共复测 30 个点，判定均与首轮一致。六条固定素材中，三种模式分别有 2、4、0 条同时通过速度和画质检查。
+
+[R14 ZeroLatency 实验](crates/wmedia_bench/results/r14/README.md)按切片 QP 分配 CAVLC 运动搜索次数，并合并亮度边界的去块滤波。Apple M1 固定集六条画质曲线全部达标，速度首轮通过 20/24 个点。复测全部 16 个相机和游戏点后，两个点的判定翻转，合计 19/24 个点在所有测量中通过。两条屏幕素材和 1080p 相机同时通过画质与速度检查。1080p 相机的 SSIM 码率差为 +9.778%，新搜索策略需显式启用。
+
+[R15 三线对照](crates/wmedia_bench/results/r15/README.md)按行保存色度预测值并复用运动搜索得分。88 条码流与已验证的候选版本完全一致。Apple M1 固定集上，三种配置各自通过 24/24 个速度点。ZeroLatency 两轮完整测试均通过六条素材，Live 通过四条，两条相机素材的 SSIM 仍超出上限。Recording 六条素材的 SSIM 均超出上限。结论限于显式设置的测试配置，Windows 实机性能待验证。
+
+[R16 Live 场景变化实验](crates/wmedia_bench/results/r16/README.md)缩短剧烈运动时的预测距离，调整码率分配。Apple M1 固定集速度通过 24/24 个点，画质通过 4/6 条。开发集画质仍通过 10/21 条。Zero AD 的 SSIM 码率差从 +51.99% 降到 +27.53%，但 2 Mbps 下两轮测速仅达到 x264 的 84.97% 和 86.14%。该选项默认关闭。
+
+[R17 Live 静止区域实验](crates/wmedia_bench/results/r17/README.md)只在连续静止且缓冲额度不超过 65% 时放宽静止区域判断。相对 R16，109 条码流中仅 3 条变化。Apple M1 上 Zero AD 在 2 Mbps 下两轮达到 x264 的 110.72% 和 112.10%。固定集 24 个速度点和选取的 16 个开发集速度点全部通过，画质仍分别通过 4/6 和 2/4 条。完整开发集画质通过 10/21 条。该选项默认关闭。
+
+[R18 帧内预测实验](crates/wmedia_bench/results/r18/README.md)用 4×4 和 8×8 Hadamard 变换估算方向代价。Live 两条相机素材的 SSIM 码率差降至 +17.589% 和 +22.091%，仍超过 +10% 上限。Apple M1 上 Live 的 40 个速度点和 18 个复测点全部通过，固定集画质仍通过 4/6 条。Recording 两条屏幕素材的 SSIM 和 VMAF 均回退，固定集仍为 0/6。该选项默认关闭。
+
+[R19 双参考帧实验](crates/wmedia_bench/results/r19/README.md)把较早 P 参考帧的搜索门槛与帧内决策分开。Recording 固定集 18 项画质指标均有改善，720p 游戏的 SSIM 码率差从 +42.958% 降至 +39.637%，仍无素材三项全部通过。Apple M1 上 Recording 的 24 个速度点和 9 个复测点全部通过。Live 的 CDEF Dance 在 16 Mbps 下两次低于 x264 的 95%，继续沿用 R18。
+
+[R20 B 帧直接预测实验](crates/wmedia_bench/results/r20/README.md)按参考帧中可用的局部运动比例选择切片预测方式，并单独比较空间直接预测。Recording 固定集两条相机素材的 VMAF 均通过，720p 的码率差从 +12.045% 降到 +9.481%。六条素材的 SSIM 仍超出 +10%。Apple M1 上固定集和所选开发集的 40 个速度点、13 个复测点全部通过。开发素材 Ananta 的三项画质指标均回退。Live 保留 R18 配置。
+
+[R21 Live 运动搜索实验](crates/wmedia_bench/results/r21/README.md)对切片 QP 达到 34 且作为 B 帧后向参考的 P 帧收紧搜索提前退出条件。720p 和 1080p 相机的 SSIM 码率差降至 +15.652% 和 +19.832%，固定集仍有 4/6 条通过。Apple M1 上固定集和所选开发集的 40 个速度点、20 个复测点均通过。对所有 P 帧启用的版本在 Zero AD 2 Mbps 两次测速中均未达标。
+
+[R22 Live 实验](crates/wmedia_bench/results/r22/README.md)为两张参考帧正中间的非参考 B 帧分配更多比特。两条相机素材的 SSIM 码率差降至 +14.529% 和 +16.711%，固定集仍通过 4/6 条。Apple M1 上 CDEF Dance 在 16 Mbps 下首轮达到 x264 速度的 97.024%，复测仅为 94.961%。该选项默认关闭，Live 继续以 R21 为基线。
 
 测量要求：
 
@@ -140,7 +203,7 @@ flowchart TD
 - 必须在 Windows x86_64（AVX2）和 Apple Silicon（NEON）两类机器上测试。
 - 测试台在第一周就要建好（见 §10 P0），之后每个 PR 都能看到性能和画质变化。
 
-固定参考程序版本、完整命令、输入摘要、GOP、VBV、线程预算、计时范围和重复次数。P2 在同速对比前公布同速容差、候选设置选择规则、三项指标的聚合与通过判据、质量区间和插值方法。无共同质量区间时标记不可比并补测。另报 p95/p99 提交至产出耗时、超时比例、在途帧数、强制 IDR 峰值、码率收敛及多路共享池负载。
+固定参考程序版本、完整命令、输入摘要、GOP、VBV、线程预算、计时范围和重复次数。P2 在同速对比前公布同速容差、候选设置选择规则、三项指标的聚合与通过判据、质量区间和插值方法。无共同质量区间时先补测，再按 §4.1 判定。另报 p95/p99 提交至产出耗时、超时比例、在途帧数、强制 IDR 峰值、码率收敛及多路共享池负载。
 
 P0 的[初始测量](crates/wmedia_bench/results/README.md)单独比较两种全帧内模式，报告实测速度与质量曲线，尚未进行同速匹配。 [P1 实测](crates/wmedia_bench/results/README.md#p1-inter-prediction)启用帧间预测和去块，仍需在真实素材和相同速度下验证。
 
@@ -153,7 +216,7 @@ P0 的[初始测量](crates/wmedia_bench/results/README.md)单独比较两种全
 | 帧内预测 | I16x16、I4x4、I8x8（8x8 变换） | — |
 | 帧间预测 | P 帧和 B 帧；16x16 ~ 8x8 分割；P_Skip；1–2 个参考帧 | weighted prediction、mixed refs、4x4 子分割 |
 | 运动估计 | dia / hex 整像素搜索 + 1/4 像素精化；MV 预测候选 | UMH、ESA |
-| 模式决策 | SATD 代价 + 轻量 RD | 完整 RDO、trellis 量化、psy-rd |
+| 模式决策 | SATD 初筛、选择性 RDO 和 CABAC 成本估计 | 深度 RDO、trellis 量化、psy-rd |
 | 码率控制 | CBR / ABR + VBV、CRF、CQP、前视、时域码率分配 | 2-pass |
 | 感知优化 | variance AQ | auto-variance AQ |
 | 去块滤波 | ✅（重建必需） | — |
@@ -180,13 +243,45 @@ pub enum Preset { Fast, Balanced, Quality }
 
 预设不能改变模式的延迟保证。缓存模式须声明队列上限、前视和重排深度，区分 PTS 与 DTS。接收端可返回 NeedInput，finish 后须排空尾帧。强制 IDR 和改码率绑定下一次成功提交，背压不能消耗请求或改写已排队帧。
 
-[P2.6 实现与验证](crates/wmedia_bench/results/tracks_review.md)已接入 `EncodingMode`。现有构造函数默认 `ZeroLatency`，通过 `set_encoding_mode` 选择模式。Live 和 Recording 分别最多持有 11 帧和 41 帧输入，默认按显示顺序输出 IDR/P。High 配置可在共享流描述前调用 `set_b_frames(true)` 启用[自适应 B 帧](crates/wmedia_h264_enc/README.md#adaptive-b-pictures)。该模式使用两个短期参考帧，显式传递显示顺序，重排深度最多一帧。遇到场景切换、闪光、控制边界或缓冲预算不足时不配对。非参考 P 帧可保留闪光前的参考图像。预设枚举和帧级并行仍在规划中。
+[P2.6 实现与验证](crates/wmedia_bench/results/tracks_review.md)已接入 `EncodingMode`。现有构造函数默认 `ZeroLatency`，通过 `set_encoding_mode` 选择模式。Live 和 Recording 分别最多持有 11 帧和 41 帧输入，默认按显示顺序输出 IDR/P。High 配置可在共享流描述前调用 `set_b_frames(true)` 启用[自适应 B 帧](crates/wmedia_h264_enc/README.md#adaptive-b-pictures)。该模式使用两个短期参考帧，显式传递显示顺序，重排深度最多一帧。遇到场景切换、闪光、控制边界或缓冲预算不足时不配对。非参考 P 帧可保留闪光前的参考图像。预设枚举仍在规划中。
 
-[M1 的 B 帧对照实验](crates/wmedia_bench/results/b_review.md)沿用原有 x264 对照，单独报告可选路径的表现。每个 16×16 块比较前向预测、后向预测和两者的平均值。运动代价包括矢量差和预测方向的编码开销，误差接近时优先选择可用的空间直接预测。首次试编 B 帧时才为每个切片分配第三块图像缓冲区，后续复用。1080p 游戏录制的 SSIM 码率差缩小，但 VMAF 码率差扩大，因此默认仍使用 IDR/P。
+[M1 的 B 帧对照实验](crates/wmedia_bench/results/b_review.md)沿用原有 x264 对照，单独报告可选路径的表现。每个 16×16 块比较前向预测、后向预测和两者的平均值。运动代价包括矢量差和预测方向的编码开销，误差接近时优先选择可用的空间直接预测。首次需要保留较早参考帧时为每个切片分配第三块图像缓冲区，后续复用。1080p 游戏录制的 SSIM 码率差缩小，但 VMAF 码率差扩大，因此默认仍使用 IDR/P。
 
 [High 配置的 P 帧运动搜索](crates/wmedia_bench/results/anchor_review.md)从当前图像和上一参考图像的相邻块提取运动矢量作为搜索起点。整块未选中的矢量仍可参与分块决策。码流规定的运动矢量预测方式和队列上限保持不变。启用 B 帧的测量结果与默认配置分开报告。
 
-启用重排时，输入 PTS 在换算后必须严格递增。首个 DTS 比首个 PTS 提前一个标称帧间隔，其余解码时刻使用前一份输入的时间戳，保留采集间隔。编码器按解码顺序交付数据包。MP4、fMP4 和 FLV 支持非负的显示时间偏移，音频与视频使用同一解码时间原点。消费者从 IDR 开始，按显示时间丢弃更早的音频。
+[P2.7 时域码率分配](crates/wmedia_bench/results/tree_review.md)需先选择 Live 或 Recording，启用方差 AQ，配合 ABR、CBR 或 CRF，再调用 `set_mb_tree(true)`。编码器在宽高各缩小为四分之一的亮度图上估计预测节省的独立编码成本，沿运动路径反向传播，扣除前一帧已经提供的细节，再与空间 AQ 合并调整 QP。保留帧间平均重要性的差异。每批为可用未来帧数的四分之一，向上取整。切镜、IDR 和码率变更会截断传播，队列上限不变。首版按显示顺序相邻帧估算依赖，仅对参考帧施加时域偏移。更远的依赖仍按此方法估算。
+
+[P2.8 分层率失真优化](crates/wmedia_bench/results/rdo_review.md)在 Live 或 Recording 的 High 配置下使用 `set_rdo(true)` 启用，要求开启模式决策。先用 SAD、SATD 筛选预测和分块，再对接近的候选比较可见 YUV 重建平方误差与 CABAC 比特代价。候选共用已完成邻块，只在当前宏块内写入，淘汰时回滚比特流和熵状态。Recording 还会复选高代价整块帧间预测的变换尺寸。
+
+P2.9 通过 `set_directional_intra(true)` 为 Intra4×4 和 Intra8×8 各增加六个方向。RDO 在平滑区域考虑 Intra16×16。[P 帧优化](crates/wmedia_bench/results/anchor_rdo_review.md)在 RDO 下也对简单预测和分块预测检查残差相关性，以选择变换尺寸。启用 AQ 时，P 宏块的目标 QP 与上一次写入值只差一级就沿用原值。启用 RDO 和 B 帧时，若空间 Direct 可推导出相同的运动矢量，有残差的 B 宏块也能省略矢量差值。默认仍按 IDR/P 输出。可用 `set_max_b_frames` 将连续非参考 B 帧上限设为 0 到 3。每组只提前编码一个未来参考帧，再按显示顺序编码 B 帧。
+
+[双参考与跨帧决策](crates/wmedia_bench/results/dual_review.md)复用重排流已声明的两个短期参考位置。Recording 开启重排与 RDO 后，P 宏块可以用较早的整块预测挑战近期参考候选，比较重建失真及包含参考索引的 CABAC 代价。第二个参考帧也要保留到组末。首次需要保留两个参考帧和上一次成功输出时，每个切片按需分配第四个图像缓冲区。IDR 重置参考关系，失败重试不轮换参考帧。输入队列仍最多容纳 11 或 41 帧，DTS 仍提前一个标称帧周期起步。
+
+重排 RDO 下，若 IDR 到下一帧的预览差超过 8，且两帧之间没有切换场景、强制 IDR 或码率变更，编码器将该 GOP 视为运动场景。Live ABR 将这类 IDR 的 QP 下调 3，允许在缓冲额度至少剩一半、控制器 QP 不高于 40 时对小幅运动配对。Live 在低运动 GOP 的非闪光 P 帧上，只有整帧预览差不超过 1 时才启用多切片静态检测。跳过宏块前仍需检查全部 YUV 分量。Recording CRF 将运动场景的 IDR QP 下调 5，交替调整带 B 帧的 P 参考帧质量。启用时域 AQ 且 B 帧上限大于 1 时，Recording CRF 在最多 12 帧的窗口内通过动态规划比较整组代价。
+
+[决策策略与实测](crates/wmedia_bench/results/policy_review.md)将 P 帧参考深度与 B 帧重排解耦。High 会话可通过 `set_p_references` 选择 `Auto`、`One` 或 `Two`。默认仅在 Recording 开启重排和 RDO 时搜索两个参考帧。`Two` 允许在无 B 帧时声明两个短期参考位置，保持显示顺序输出。应在配置容量与重排后取得流描述快照。改变搜索代价、RDO 或时间预算不会替换快照。
+
+解码图像缓冲区（DPB）按 GOP 内的显示位置标识两个参考帧，像素按切片存储。仅在整帧通过 VBV 检查后提交。前瞻、编码和时域 AQ 共享已确定的 B 帧组。可选的 `b_dependency_strength` 根据 B 帧对已重建的过去参考帧和未来 P 帧源图像的匹配程度，进一步保护未来 P 帧。默认值为零。默认 B 帧不作参考。
+
+经验权重通过 H.264 专属的 `Tuning` 分组开放，保留经过实测的默认值。码流语法、内存边界和时间戳约束由编码器保证。首次输入前或重置后可原子更新策略。Live 优先评估游戏运动，单独检查相机和桌面。可选的 `Tuning::live_game()` 对零运动增加少量代价。原生平台上的 `set_live_search_budget` 按已输出帧的耗时调整后续搜索深度，保留匹配和分块门槛。预算只覆盖接收阶段，默认关闭，启用后码流可能随负载变化。
+
+[B 帧偏移实验](crates/wmedia_bench/results/policy_review.md)中，按 P 锚帧奇偶交替调整 B 帧 QP 没有稳定收益。非参考 B 帧统一使用 `qp.disposable_b`，三 B 帧组的两个外侧位置另加 `qp.outer_b_delta`，中间参考 B 帧保留独立偏移。ZeroLatency 使用固定切片边界，[动态划分实验](crates/wmedia_bench/results/motion/README.md#zerolatency-slice-balancing)的吞吐收益未能在复测中重现。
+
+[分块、分层预测与并行实验](crates/wmedia_bench/results/partition_review.md)沿用三条主线的原验收标准。B 帧默认选择 16×16，设置 `b_prediction.partition_cost` 后增加 16×8、8×16、8×8。各分区复用两张参考帧的整块运动搜索结果，分别选择前向、后向或双向预测。P 帧已有 16×16、16×8、8×16 和 8×8，设置 `motion.subpartition_cost` 后，High RDO 可在 8×8 内测试 8×4、4×8 和 4×4。RDO 比较整宏块的重建 YUV 失真和 CABAC 代价。两个开关默认关闭。
+
+High 可通过 `motion.scroll` 启用[长距离纵向运动搜索](crates/wmedia_bench/results/scroll_review.md)。缓存模式先在相邻输入间检测多个区域一致的纵向位移，再为参考帧预留额外的行。Live 也可识别持续静止的前视窗口。P 帧使用重建像素验证候选，只在静止切片或相邻条带位移一致时减少局部搜索。每侧最多读取一个相邻切片。前视深度、所有权与包时间语义保持不变。
+
+High RDO 可通过 `motion.intra_probe` 启用[P 帧快速帧内判断](crates/wmedia_bench/results/intra_probe_review.md)。前视根据帧间变化与局部空间细节的比值决定是否启用。QP 至少为 12 时，将四个区域相对各自均值的 SATD 加上信令成本，与帧间候选比较。最终预测只使用重建邻域。比特代价、边缘阈值、启用和维持阈值均可调，默认关闭。
+
+可选的 [Live 运动策略](crates/wmedia_bench/results/cadence_review.md) 复用现有的十帧前视。启用 `motion.intra_probe.cadence_min_change` 后，若两次明显变化各自紧跟近重复帧，就额外尝试 P 帧快速帧内判断。每帧仍独立做编码决策。Live ABR 配合 High RDO 时，`live_startup` 可在应用临时 IDR 偏移之前提高初始基准 QP，为持续运动预留码率。仅统计相对局部细节足够大或紧跟近重复帧的明显变化，遇到切镜、IDR 或码率切换即停止。后续 IDR 仍使用正常反馈。启用 `repeat_feedback` 后，可根据变化 P 帧和紧随其后的近重复 P 帧的合计开销更新 QP。每个包仍须在补充额度前满足自身的 VBV 约束。配对不跨越切镜、IDR、码率切换或重排组。三项均默认关闭，解码约定和队列上限不变。
+
+High 缓存会话可在 `set_max_b_frames(3)` 后启用 `set_b_pyramid(true)`。完整组按 P4、参考 B2、B1、B3 编码，短组保留平坦结构。SPS 声明四个短期参考位置和两帧重排深度。编码侧按需增加一张中间参考图像。P 预测列表跳过中间 B 帧，P 的 QP 交替计数只随 P 参考帧推进。启用时域 AQ 和 B 依赖分析后，先把两侧 B 帧的依赖传给中间参考帧，再把累计依赖传给未来 P 帧。更远的组尚未确定，仍按显示顺序估算。
+
+启用重排时，输入 PTS 换算后必须严格递增。平坦组的初始 DTS 提前一个标称周期。分层模式预留两个解码时隙，即使短尾没有完整组也保持此约定。初始时隙结束后依次使用输入 PTS，保留采集间隔。按解码顺序交付数据包。MP4、fMP4 和 FLV 支持非负的显示时间偏移，音频与视频使用同一解码时间原点。消费者从 IDR 开始，按显示时间丢弃更早的音频。
+
+原生 Rayon 会话有两个独立的可选并行策略，均使用应用提供的共享线程池。只有当前决策不依赖最新输入的分析结果时，`set_parallel_lookahead` 才允许前视与编码重叠。`set_parallel_b_frames` 可并行编码两张只读已提交参考帧的非参考 B 帧，额外保留一张工作图像和一份切片输出。按解码顺序重新核对 QP 和 VBV，条件不符就重新编码。开启计时反馈时两种并行均停用。任务不会延续到 receive 返回后，输入上限仍为 11 或 41。依赖尚未滤波完成的参考行的帧级并行仍待验证。
+
+[P2.11 系数实验](crates/wmedia_bench/results/coeff_review.md)在 High RDO 的 P 帧 8×8 亮度变换上试验两状态 trellis。设置 `Tuning::inter8_rate` 可调整码率权重，默认值 0 保留原量化方式。候选选择按当前 CABAC 上下文估计系数和扫描终止代价。可选的 `residual-stats` 单独统计最终提交的残差，排除被淘汰的候选、VBV 重试和推测编码。该实验尚未覆盖其他变换和帧类型。
 
 ## 5. 性能架构
 
@@ -480,11 +575,11 @@ enc.request_idr()?;
 | **P2** | 标量算法、编码工具、性能分析、SIMD、并行（§10.1） | 按 §4.1 分场景验收 |
 | **P3** | 以 Universal 验证软件编码集成，H.264 解码、MP4/MOV demux、像素处理 | 验证 1080p60 直播与导入、seek、缩放、再编码。明确含重排帧的输入支持范围 |
 | **P4** | 硬件后端、音频组件、解码性能 | 在声明支持的平台验证直播、录制和 H.264/AAC 文件路径。分别公布纯 Rust、平台和可选原生能力 |
-| **P5** | 录制调优、trellis、psy-rd；MPEG-TS demux | 对标 x264 `medium`，用于录制 |
+| **P5** | 录制调优、psy-rd 和 MPEG-TS 解封装 | 对标 x264 `medium`，用于录制 |
 
 ### 10.1 P2 实施顺序与验证
 
-P1 轻量审查确认正确性、架构边界与已知风险。保留 P1 作为对照，用同一输入和设置跟踪每次变化。早期测量用于发现回归，正式性能验收安排在 P2.6。
+P1 轻量审查确认正确性、架构边界与已知风险。保留 P1 作为对照，用同一输入和设置跟踪每次变化。早期测量用于发现回归，P2.6 固定验收协议并建立基线，后续各阶段按该协议回归，P2.12 对组合后的编码器正式验收。
 
 | 阶段 | 工作 | 验证重点 |
 |---|---|---|
@@ -499,13 +594,27 @@ P1 轻量审查确认正确性、架构边界与已知风险。保留 P1 作为�
 | P2.4.3 | wasm32 simd128 | 保留可移植构建，对比两种构建的输出与执行时间 |
 | P2.4.4 | 跨架构复审 | 复核标量回退、指令集选择、码流和真实素材性能 |
 | P2.5 | 零帧延迟的 High profile 探索 | 保留原 x264 veryfast + zerolatency 作为历史回归实验 |
-| P2.6 | 按 §4.1 逐场景验收 | 固定三组对照 → ZeroLatency → Live → Recording |
+| P2.6 | 按 §4.1 固定三条主线的基线 | 保留 OpenH264、x264 veryfast VBV、x264 medium CRF 及各自的四档测试 |
+| P2.7 | 低分辨率前视与 MB-tree | 估计块级帧内、帧间成本及运动，沿参考依赖反向传播重要性。与空间 AQ 联合分配 QP，保留帧间重要性差异，验证场景切换、强制 IDR、降码率、VBV 重试和排空 |
+| P2.8 | 分层率失真优化（RDO） | SAD、SATD 初筛后比较重建失真和 CABAC 估算比特数。隔离候选的系数、重建和熵状态，只提交胜出者 |
+| P2.9 | 扩展预测与自适应 GOP | 补齐帧内方向和 Intra16×16，评估 B 帧分块、Direct、加权预测、多参考帧、自适应 B 帧数量及分层 GOP |
+| P2.10 | 前视并行与帧级并行 | 先将前视与编码流水并行，再从 Recording CRF 扩展到 Live VBV。验证参考行滤波进度、预算预留、失败回滚、切换边界、共享线程池和背压 |
+| P2.11 | 量化与系数优化 | 逐项评估 trellis 和 RDOQ，比较实际残差比特数、重建质量和 CPU 开销 |
+| P2.12 | 联合调优与正式验收 | 沿用 §4.1 和 P2.6 的固定对照，按模式、素材、分辨率和码率点公布速度，逐条曲线报告三项 BD-rate，未达标项保持开放 |
 
-Live 先建立有界队列、低分辨率前视和场景切换检测，再验证时域码率分配、B 帧和帧级并行，最后扩展到录制。分别测试共享线程池、强制 IDR 和降码率。以下为[原 Mac 协议](crates/wmedia_bench/results/mac_protocol.md)下的 P2.5 实验。
+三种模式共享编码工具。下表为实现目标，具体启用范围由对照实验决定。
+
+| 能力 | ZeroLatency | Live | Recording |
+|---|---|---|---|
+| 空间 AQ 与 MB-tree | 空间 AQ 可选，无前视 | 空间 AQ，默认前视 10 帧 | 空间 AQ，默认前视 40 帧 |
+| 模式决策与量化 | 快速筛选 | 选择性 RDO，按收益评估 trellis | 深度 RDO、trellis 和 RDOQ |
+| 参考结构 | 无 B 帧，评估多参考 | 自适应 B 帧，评估多参考 | 自适应及分层 B 帧、多参考 |
+| 并行 | 独立切片 | 前视和帧级并行，切片可选 | 前视和帧级并行，切片可选 |
+
+从 P2.7 起，分析结果随显示顺序输入保存，编码任务只读所需区域。分析和编码复用有界存储，重试不推进参考状态。逐项开关新工具，独立解码验证重建，记录 CPU、峰值内存、队列深度和尾延迟。以下是[原 Mac 协议](crates/wmedia_bench/results/mac_protocol.md)下的 P2.5 实验。
 
 | 阶段 | 工作 | 验证 |
-|---|---|
-
+|---|---|---|
 | P2.5.1 | 按宏块和象限批量预测、计算 SATD | 所有运动相位和边缘与原 4×4 路径对照 |
 | P2.5.2 | 融合残差、变换、量化和重建 | 在改变编码决策前验证码流和重建逐字节一致 |
 | P2.5.3 | 增加 8×8 变换选择与 CABAC 语法 | 独立解码验证，单独测量码率和失真变化 |

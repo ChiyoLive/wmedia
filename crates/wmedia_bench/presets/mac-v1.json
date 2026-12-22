@@ -1,0 +1,67 @@
+{
+  "zero": {
+    "tools": "modes",
+    "options": {
+      "ABR": "43,60,6,60",
+      "BALANCE_SLICES": "1",
+      "CAVLC_I16": "2",
+      "COARSE": "24,6",
+      "FAST_SEARCH_QP": "27",
+      "INTER_PRICES": "12,8,19",
+      "MOVING_SKIP": "80,6,145,64",
+      "PARTITION_PROBE": "16,6,2",
+      "PROJECTED": "1",
+      "P_VECTOR_RATE": "10",
+      "QUIET": "64",
+      "SEARCH": "4,16,24"
+    }
+  },
+  "live": {
+    "tools": "aq-tree-b-rdo-angles",
+    "options": {
+      "BALANCE_SLICES": "1",
+      "B_DEBLOCK": "1",
+      "B_PAIR_QP": "32,44",
+      "B_PARTITION": "8",
+      "B_TEMPORAL": "0",
+      "CONTRAST_AQ": "1",
+      "INTRA_PROBE": "12,250,6",
+      "INTRA_SATD": "1",
+      "LIVE_MIDPOINT": "1",
+      "LIVE_MOTION_RUN": "1",
+      "LIVE_STARTUP": "12,16,200",
+      "LIVE_STILL_MISSES": "40",
+      "LIVE_TRANSITIONS": "1",
+      "MOTION_FLOOR": "0",
+      "OVERLAP": "1",
+      "PAIRED_RMS": "1",
+      "PAIRED_SEARCH_QP": "32",
+      "REPEAT_FEEDBACK": "6,6,60",
+      "SATD_REFINEMENT": "0",
+      "SCROLL": "256",
+      "SKIP_RDO": "8,256,36",
+      "TEMPORAL_SEED": "1",
+      "VBV_SKIP": "25,46,96",
+      "ZERO_MVD_QP": "36"
+    }
+  },
+  "recording": {
+    "tools": "aq-tree-b-rdo-angles",
+    "options": {
+      "B_DEBLOCK": "1",
+      "B_PAN": "6,24",
+      "B_PARTITION": "8",
+      "B_SPATIAL_PROBE": "90",
+      "B_TEMPORAL": "36",
+      "B_TEMPORAL_COVERAGE": "35",
+      "DISPOSABLE_REPEAT": "4,9",
+      "MOTION_FLOOR": "0",
+      "OLDER_SEARCH": "64,1",
+      "OVERLAP": "1",
+      "SATD_REFINEMENT": "0",
+      "SKIP_RDO": "8,256,36",
+      "TEMPORAL_SEED": "1",
+      "ZERO_MVD_QP": "36"
+    }
+  }
+}

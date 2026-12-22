@@ -1,0 +1,11 @@
+mode,clip,psnr_percent,ssim_percent,vmaf_percent
+live,ananta,34.787,32.420,10.888
+live,camera1080,0.404,19.832,-14.939
+live,camera720,3.138,15.652,-7.636
+live,cdef-dance,-2.499,6.183,-0.832
+live,exvs,4.108,5.601,0.571
+live,game1080,1.395,2.123,-1.482
+live,game720,0.408,-3.785,-1.968
+live,screen1080,-49.360,-43.603,-43.955
+live,screen720,-49.301,-44.795,-44.039
+live,zero-ad,25.879,25.486,17.970

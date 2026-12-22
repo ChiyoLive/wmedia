@@ -14,6 +14,10 @@ P2.3 根据[摄像头、游戏和录屏素材的性能分析](crates/wmedia_benc
 
 P2.6 支持三种编码模式。现有构造函数默认当帧输出，可在首次提交前调用 `set_encoding_mode`，为直播或录制启用 10 帧或 40 帧前视。默认输出 IDR/P。High 配置的 Live 和 Recording 可用 `set_b_frames(true)` 开启自适应 B 帧，每两个参考帧之间最多插入一帧。[Apple Silicon 分场景实测](crates/wmedia_bench/results/tracks_review.md)显示三条主线都还没有通过全部验收。[B 帧对照实验](crates/wmedia_bench/results/b_review.md)中，游戏片段的 SSIM 码率差缩小，VMAF 结果因分辨率和模式而异。[P 帧运动搜索优化](crates/wmedia_bench/results/anchor_review.md)进一步缩小了游戏和摄像头素材的码率差距。
 
+P2.7 为 Live 和 Recording 加入实验性的[块级时域码率分配](crates/wmedia_bench/results/tree_review.md)。开启方差 AQ 并使用 ABR、CBR 或 CRF 后，可调用 `set_mb_tree(true)` 启用，队列上限不变。
+
+MB-tree 默认按三档阈值调整 QP。要试用[对数分配](crates/wmedia_bench/results/diagnostics/allocation.md)，可在提交首帧前用 `encoder.tuning()` 取得当前配置，把 `temporal_model` 设为 `wmedia_h264_enc::tuning::TemporalModel::Logarithmic`，再调用 `encoder.set_tuning(tuning)?`。[Recording](crates/wmedia_bench/results/diagnostics/recording-tree.md) 还会跟踪连续重复的平坦区域，平滑相邻宏块的 QP 偏移。两种模型在相同 CRF 下的实际码率可能不同。
+
 ```sh
 cargo build --workspace --locked
 cargo test --workspace --all-features --release --locked
@@ -49,13 +53,21 @@ cargo test --workspace --all-features --release --locked
 
 第一版的核心是**纯 Rust H.264 软编**。**Live 是默认设计重心**。在有限的 CPU、内存和延迟预算下，尽量用更少的码率保留画质。实时通话不决定直播的缓存上限。三条主线共用编码引擎，每条固定一个对照。
 
-| 场景 | 唯一对照 | 帧策略 |
-|---|---|---|
-| ZeroLatency | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，四个 slice，当帧返回 |
-| Live | x264 veryfast，High，受 VBV 约束 | 有界前视，从 10 帧起评估，允许 B 帧与帧级并行 |
-| Recording | x264 medium，High，CRF | 从 40 帧前视起评估，优先压缩效率 |
+| 场景 | 唯一对照 | 帧策略 | GOP 上限 |
+|---|---|---|---|
+| ZeroLatency | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，当帧返回 | 2 秒 |
+| Live | x264 veryfast，High，受 VBV 约束 | 对齐 10 帧前视。包含重排的出包延迟按帧数计，不超过同工况的 x264 veryfast | 2 秒 |
+| Recording | x264 medium，High，CRF | 对齐 40 帧前视。更长前视单列为实验 | 4 秒 |
 
-[验收协议](crates/wmedia_bench/results/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。每个测试点至少达到对照速度的 95% 且不低于 60 fps。每段素材的 PSNR、SSIM、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
+按输入的精确帧率计算 IDR 间隔上限，向下取整到整帧。60 fps 时，直播和录制上限分别为 120 帧和 240 帧。遇到场景切换可以提前插入 IDR。
+
+[验收协议](crates/wmedia_bench/results/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程，OpenH264 使用自动线程和四个固定切片。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
+
+每个输入和分辨率都要通过。若对照曲线重复、非单调或双方没有共同画质区间，按[补测与逐点验收规则](crates/wmedia_bench/results/tracks_protocol.md#quality-decisions)保留全部原始点。补测后仍无法计算时，每个对照点都须对应一个实测码率不超过其 110%、三项画质同时不低于它的 wmedia 点。逐点通过单列，不能覆盖已测出的超标项、wmedia 自身的异常或未解决项。
+
+[Apple M1 实测结果](crates/wmedia_bench/results/diagnostics/gop.md)分开列出 35 段回归和开发素材、7 段连续长素材的 IDR 间隔、画质、速度和出包延迟。
+
+[ZeroLatency 五段补测](crates/wmedia_bench/results/diagnostics/pointwise.md)均逐点通过。沿用其余基线数据，4×4 和 8×8 配置在原有素材中分别通过 31/35 和 32/35，长片均通过 7/7。
 
 围绕编码器，第一版还会提供一个完整应用所需的配套能力：
 
@@ -82,7 +94,7 @@ cargo test --workspace --all-features --release --locked
 
 - **不复刻 FFmpeg 的 API。** 我们不追求让用户以低成本从 FFmpeg 迁移过来，而是设计更适合 Rust 的 API。没有 `AVCodecContext` 式的大结构体，也没有字符串形式的参数。
 - **不提供 filter graph。** wmedia 提供可组合的组件，如何串联由使用者决定。
-- **不提供命令行工具。** wmedia 是一组库，不是 `ffmpeg` 命令的替代品。
+- **不维护面向用户的命令行产品。** 仓库内的 [wmedia CLI](crates/wmedia_cli/README.md) 仅用于在本地调用公开 API 做目视测试，不发布，也不承诺命令行兼容性。
 - **不实现网络协议。** RTMP、SRT、WebRTC、HLS 等不在 wmedia 的范围内，它们适合作为基于 wmedia 的独立项目。
 - **第一版不追求格式覆盖面。** H.264 之外的视频编码、隔行扫描、10-bit、4:2:2 / 4:4:4、MKV/WebM 等都不在第一版范围内。我们宁可把少数格式做到最好，也不做一堆“能用但不好用”的格式。
 - **不封装 FFmpeg。** wmedia 不会以任何形式链接或捆绑 FFmpeg、x264 等 (L)GPL 库。
@@ -104,10 +116,10 @@ cargo test --workspace --all-features --release --locked
 |---|---|
 | P0 | 核心类型、H.264 码流写入、benchmark 测试台；只有 I 帧的编码器 |
 | P1 | P 帧、运动估计、码率控制；MP4 / fMP4 / FLV 封装 |
-| [P2](DESIGN.zh.md#101-p2-实施顺序与验证) | P2.1 标量优化 → P2.2 编码工具 → P2.3 性能分析与 DSP 分发 → P2.4 SIMD → P2.5 并行 → P2.6 分场景验收 |
+| [P2](DESIGN.zh.md#101-p2-实施顺序与验证) | P2.1 标量优化 → P2.2 编码工具 → P2.3 性能分析与 DSP 分发 → P2.4 SIMD → P2.5 High 配置 → P2.6 分场景基线 → P2.7 时域分配 → P2.8 RDO → P2.9 预测与 GOP → P2.10 并行 → P2.11 量化 → P2.12 验收 |
 | P3 | 在 ChiyoCast 中验证集成；H.264 解码器、MP4 解封装、像素处理 |
 | P4 | 平台硬件后端、音频组件 |
-| P5 | trellis 等面向录制场景的高画质特性 |
+| P5 | 录制调优、psy-rd 和 MPEG-TS 解封装 |
 
 ChiyoCast 是首个用于验证设计的实际应用。wmedia 第一版的发布与 ChiyoCast 完全移除 FFmpeg 是两个独立的里程碑。
 
@@ -119,6 +131,7 @@ wmedia 以 [Apache-2.0](LICENSE) 许可证发布。除非你另有明确声明�
 
 - 不阅读、不移植 x264、FFmpeg 等 GPL / LGPL 项目的源代码。实现依据为 ITU-T 等公开规范、公开论文，以及许可证兼容的项目。
 - x264、FFmpeg 只作为外部程序出现在测试和 benchmark 中，用于对照，不会被链接或分发。
+- H.264 编码器包含 OpenH264 的数值表和以 Rust 改写的运动搜索逻辑。分发源码或二进制时，请一并保留 [Cisco 的 BSD-2-Clause 版权声明、条款和免责声明](crates/wmedia_h264_enc/LICENSE-OpenH264)。
 - 所有依赖都必须使用与 Apache-2.0 兼容的许可证，并由 `cargo-deny` 在 CI 中检查。
 
 **关于专利**：H.264 等视频编码标准可能受专利保护。wmedia 的许可证只涵盖代码的著作权，不授予任何第三方专利的许可。请在发布使用 wmedia 的产品之前，自行评估所在地区的专利风险。

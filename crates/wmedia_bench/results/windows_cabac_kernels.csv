@@ -1,0 +1,7 @@
+kernel,lower_ns,estimate_ns,upper_ns
+motion/scalar/forward_8x8,36.302,36.709,37.251
+motion/scalar/inverse_8x8,37.615,37.890,38.207
+motion/scalar/chroma_8x8,226.95,227.88,229.07
+motion/detected/forward_8x8,25.220,25.357,25.518
+motion/detected/inverse_8x8,25.076,25.150,25.238
+motion/detected/chroma_8x8,22.926,23.021,23.145
