@@ -1017,6 +1017,7 @@ mod tests {
                 Entry {
                     preview: super::super::Preview::new(&frame),
                     frame,
+                    repeated: Vec::new(),
                     scroll: false,
                     prefer_intra: false,
                     force: false,
@@ -1222,6 +1223,7 @@ fn scheduled_credit_is_local_and_retries_do_not_accumulate() {
             }
             let frame = frame.freeze();
             Entry {
+                repeated: Vec::new(),
                 scroll: false,
                 prefer_intra: false,
                 preview: super::Preview::new(&frame),
@@ -1384,6 +1386,7 @@ fn a_settled_layout_change_cannot_cache_a_p_map_for_the_new_idr() {
         .map(|i| {
             let frame = if i == 0 { old.clone() } else { new.clone() };
             Entry {
+                repeated: Vec::new(),
                 scroll: false,
                 prefer_intra: false,
                 preview: super::Preview::new(&frame),

@@ -76,6 +76,7 @@ struct Inputs<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct Plan<'a> {
     pub following_b: Option<&'a wmedia_core::Frame<Yuv420p>>,
+    pub repeated: &'a [bool],
     pub temporal: Option<&'a [i8]>,
     pub path: Option<&'a crate::lookahead::MotionPath<'a>>,
     pub frame: &'a FrameRef<'a, Yuv420p>,

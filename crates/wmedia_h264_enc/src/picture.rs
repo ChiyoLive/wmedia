@@ -861,7 +861,7 @@ impl Picture {
             ];
             if tools.mode_decision
                 && let Some(r) = reference
-                && let Some(mv) = self.early_skip(
+                && let Some((mv, _)) = self.probe_skip(
                     r,
                     [y, u, v],
                     idx,
@@ -871,6 +871,11 @@ impl Picture {
                         qp
                     },
                     job.min_skip_mse,
+                    if job.stationary && plan.repeated.get(first + idx) == Some(&true) {
+                        decision::lambda(qp).pow(2)
+                    } else {
+                        0
+                    },
                 )
             {
                 if let Some(c) = &mut state {

@@ -224,7 +224,7 @@ impl Picture {
     ) -> Option<SkipTrial> {
         let price = super::decision::lambda(qp);
         let mse = (price * price * u32::from(policy.mse) / 256).min(255 * 255);
-        let (_, sse) = self.probe_skip(reference, planes, idx, qp, mse)?;
+        let (_, sse) = self.probe_skip(reference, planes, idx, qp, mse, 0)?;
         let distortion = if self.structural_rdo == 0 {
             // The skip probe already measured all three planes.
             u64::from(sse) << 16

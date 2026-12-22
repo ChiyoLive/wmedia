@@ -12,7 +12,7 @@ impl Picture {
         qp: u8,
         min_mse: u32,
     ) -> Option<Mv> {
-        self.probe_skip(reference, planes, idx, qp, min_mse)
+        self.probe_skip(reference, planes, idx, qp, min_mse, 0)
             .map(|(mv, _)| mv)
     }
 
@@ -24,6 +24,7 @@ impl Picture {
         idx: usize,
         qp: u8,
         min_mse: u32,
+        repeat_mse: u32,
     ) -> Option<(Mv, u32)> {
         let cols = self.y.stride / 16;
         let (x, y) = (idx % cols * 16, idx / cols * 16);
@@ -78,7 +79,12 @@ impl Picture {
         } else {
             budget.min(24)
         };
-        let budget = budget.max(min_mse);
+        // Use the extra allowance only for the same location in the
+        // reconstructed anchor. Moving P_Skip would copy unrelated
+        // pixels even when the source tiles at this position match.
+        let budget = budget
+            .max(min_mse)
+            .max(if mv == zero { repeat_mse } else { 0 });
         let moving = self
             .search_policy
             .moving_skip
@@ -517,6 +523,46 @@ fn skip_requires_both_chroma_planes_and_copies_reference() {
         Some(Mv::default())
     );
     assert_eq!(decoded.y.pixels, reference.y.pixels);
+}
+
+#[test]
+fn a_repeat_does_not_expand_the_allowance_for_a_moving_skip() {
+    let size = wmedia_core::Video {
+        width: 64.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let mut current = Picture::new(size, dsp);
+    let mut reference = Picture::new(size, dsp);
+    current.high = true;
+    current.independent = true;
+    reference.y.pixels.fill(80);
+    for plane in &mut reference.uv {
+        plane.pixels.fill(80);
+    }
+    let y = Plane {
+        data: &[90; 64 * 32],
+        stride: 64,
+    };
+    let c = Plane {
+        data: &[80; 32 * 16],
+        stride: 32,
+    };
+    let planes = [y, c, c];
+    let idx = 5;
+    assert_eq!(current.probe_skip(&reference, planes, idx, 28, 0, 0), None);
+    let (mv, _) = current
+        .probe_skip(&reference, planes, idx, 28, 0, 144)
+        .unwrap();
+    assert_eq!(mv, Mv::default());
+    for i in [1, 2, 4] {
+        current.motion[i] = Some([Mv(4, 0); 4]);
+    }
+    assert_eq!(current.predictors(idx).1, Mv(4, 0));
+    assert_eq!(
+        current.probe_skip(&reference, planes, idx, 28, 0, 144),
+        None
+    );
 }
 
 #[test]

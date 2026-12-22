@@ -348,6 +348,7 @@ impl Task {
         let plan = Plan {
             frame: &frame,
             path: path.as_ref(),
+            repeated: &self.input.repeated,
             temporal: self.input.temporal.as_deref(),
             following_b: None,
             job: self.job,
@@ -370,6 +371,7 @@ pub(crate) struct Retry {
 /// Immutable inputs retained until publication, including for a VBV retry.
 pub(crate) struct Input {
     source: Frame<Yuv420p>,
+    repeated: Vec<bool>,
     temporal: Option<Vec<i8>>,
     path: Option<OwnedMotion>,
     job: Job,
@@ -390,6 +392,7 @@ impl Input {
     ) -> Self {
         Self {
             source: source.clone(),
+            repeated: plan.repeated.to_vec(),
             temporal: plan.temporal.map(<[_]>::to_vec),
             path: plan.path.map(|p| p.owned()),
             job: plan.job,

@@ -942,7 +942,10 @@ pub struct RepeatFeedback {
     /// Repay accumulated debt over this many nominal frames (at least one).
     pub recovery_frames: u16,
     /// With B pictures enabled, keep the previous anchor in the DPB.
-    /// A near-repeat is still coded as a P picture with its own residual.
+    /// A near-repeat is still coded as a P picture. Within a confirmed
+    /// pair, a stationary P_Skip can reuse the anchor if every 8×8
+    /// source tile in all three planes agrees within one level RMS and
+    /// the reconstructed prediction passes the block's error checks.
     pub disposable: bool,
 }
 

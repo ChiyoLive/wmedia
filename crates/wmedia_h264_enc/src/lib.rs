@@ -123,6 +123,7 @@ enum Analysis<'a> {
     Anchor {
         following_b: Option<&'a Frame<Yuv420p>>,
         search: tuning::MotionTuning,
+        repeated: &'a [bool],
         temporal: Option<&'a [i8]>,
         path: Option<&'a lookahead::MotionPath<'a>>,
         stationary: bool,
@@ -529,6 +530,10 @@ impl H264Encoder {
         } else {
             None
         };
+        let repeated = match &analysis {
+            Analysis::Anchor { repeated, .. } => *repeated,
+            Analysis::Bidirectional(..) => &[],
+        };
         let (temporal, path, stationary, peer, mut search, feedback_delta) = match analysis {
             Analysis::Anchor {
                 temporal,
@@ -648,6 +653,7 @@ impl H264Encoder {
             let plan = slices::Plan {
                 frame: &frame,
                 path,
+                repeated,
                 temporal,
                 following_b,
                 job,
@@ -967,6 +973,7 @@ impl Encoder for H264Encoder {
                 Analysis::Anchor {
                     following_b: None,
                     search: self.effective_motion_tuning(),
+                    repeated: &[],
                     temporal: None,
                     path: None,
                     stationary: false,

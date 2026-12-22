@@ -1,6 +1,7 @@
 //! Bounded display-order analysis shared by streaming and recording.
 use super::{Analysis, Error, Frame, H264Encoder, Output, Packet, Slice, Video, Yuv420p};
 use std::collections::VecDeque;
+mod repeats;
 mod tree;
 pub(crate) use tree::MotionPath;
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
@@ -170,6 +171,7 @@ impl Preview {
 }
 
 struct Entry {
+    repeated: Vec<bool>,
     prefer_intra: bool,
     scroll: bool,
     frame: Frame<Yuv420p>,
@@ -306,6 +308,7 @@ impl Lookahead {
                     preview.changes_faster_than_detail(&last.preview, &frame, threshold)
                 });
         self.queue.push_back(Entry {
+            repeated: Vec::new(),
             prefer_intra,
             scroll,
             preview,
@@ -814,6 +817,7 @@ impl Lookahead {
                     .then(|| &self.queue[usize::from(encoder.pyramid && count == 3)].frame),
                     search,
                     temporal,
+                    repeated: &[],
                     path: path.as_ref(),
                     stationary: false,
                     feedback_delta: 0,
@@ -905,6 +909,7 @@ impl Lookahead {
             let initial = nominal.saturating_add_signed(offset).min(51);
             offset = encoder.rate.live_idr_qp(&frame, initial, reused) as i8 - nominal as i8;
         }
+        let mut compare_pair = false;
         if live
             && !idr
             && !flash
@@ -921,6 +926,7 @@ impl Lookahead {
                 offset = feedback.repeat_qp as i8;
             } else if self.changes(remaining).next() == Some(0) {
                 encoder.rate.start_repeat_pair(feedback.recovery_frames);
+                compare_pair = encoder.reordered && feedback.disposable;
             }
         }
         // A low preview difference alone also occurs on slow pans. Require
@@ -975,6 +981,11 @@ impl Lookahead {
                 search,
                 feedback_delta,
                 path: path.as_ref(),
+                repeated: if disposable && repeat {
+                    &head.repeated
+                } else {
+                    &[]
+                },
                 temporal: if disposable {
                     None
                 } else {
@@ -1007,6 +1018,12 @@ impl Lookahead {
         }
         if idr {
             self.moving_gop = moving;
+        }
+        // Only a successfully dispatched anchor can start a pair. The
+        // next entry owns the mask so neither a retry nor a control change
+        // can accidentally apply it to a different source.
+        if compare_pair && let Some(next) = self.queue.front_mut() {
+            next.repeated = repeats::compare(&emitted.frame, &next.frame);
         }
         if !disposable {
             self.previous = Some(emitted.preview);
