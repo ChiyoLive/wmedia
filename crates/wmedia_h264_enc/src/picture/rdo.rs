@@ -6,6 +6,8 @@ use wmedia_core::Plane;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Basis {
     Auto,
+    // Whole prediction held in a slot from the recent anchor search.
+    Cached(usize),
     Small,
     Sub,
     Large,

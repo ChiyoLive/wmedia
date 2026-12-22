@@ -90,6 +90,12 @@ pub struct GroupTuning {
     /// Limit long motion to a percentage in 0..=100. Requires temporal AQ.
     /// None disables the displacement check.
     pub pan_limit: Option<PanLimit>,
+    /// With a three-B limit and Recording CRF, choose one to three B
+    /// pictures from preview changes and temporal AQ links. A repeated
+    /// preview in the next eight steps doubles the allowed share of long
+    /// anchor paths, capped at 100%. Replaces the multi-distance cost
+    /// search so the next frame can still be analyzed in parallel.
+    pub motion_groups: bool,
     /// Maximum controller QP for conventional and moving Live ABR pairs.
     pub pair_qp: [u8; 2],
     /// P costs in tenths for intervals of one through four, each 1..=255.
@@ -105,6 +111,7 @@ impl Default for GroupTuning {
             motion_floor: 1,
             live_motion_run: None,
             pan_limit: None,
+            motion_groups: false,
             pair_qp: [32, 40],
             anchor_tenths: [10, 11, 16, 23],
             b_cost_divisor: 3,
@@ -696,9 +703,9 @@ pub struct BPrediction {
     /// below nominal QP 26 with paired RMS. At slice QP 39 or less,
     /// cap single-list and bidirectional costs at 8 and 10 respectively.
     pub live_midpoint: bool,
-    /// Use temporal direct prediction from this slice QP for disposable
-    /// midpoints between consecutive P anchors with RDO enabled. At very
-    /// coarse QPs, allow a higher cost for explicit motion signalling.
+    /// Use temporal direct prediction from this slice QP with RDO enabled.
+    /// Live uses consecutive midpoints. Recording also supports unequal
+    /// distances within a flat group of up to three disposable B pictures.
     pub temporal_direct_min_qp: Option<u8>,
     /// Minimum percentage of whole, non-skipped blocks in the future
     /// anchor band with a midpoint projection spanning at most 16 pixels
@@ -1024,8 +1031,16 @@ pub struct Tuning {
     pub inter4_trellis: bool,
     /// Lower the P inter trellis bit price in smooth 8×8 source regions.
     /// The chosen transform size does not affect the activity estimate.
+    /// Recording also weights luma distortion by scan position, prices
+    /// directional intra coefficients, tracks magnitude contexts in reverse
+    /// scan order and compares the cost of chroma
+    /// residuals with their reconstruction gain.
     /// Requires RDO and a nonzero [Self::inter8_rate].
     pub local_trellis: bool,
+    /// Emphasize persistent game detail in temporal AQ and adapt the luma
+    /// frequency weights to local variance and QP. Requires Recording RDO
+    /// and local trellis.
+    pub game_detail: bool,
     /// Weight of local contrast normalization in reconstructed luma RDO.
     /// In sixteenths, from 0 (plain SSE) through 16 (full weighting).
     /// Requires a reconstructed candidate comparison to affect the stream.
@@ -1052,6 +1067,7 @@ impl Default for Tuning {
             inter8_rate: 0,
             inter4_trellis: false,
             local_trellis: false,
+            game_detail: false,
             structural_rdo: 0,
             live_startup: None,
             live_idr_budget: false,
@@ -1178,6 +1194,8 @@ impl H264Encoder {
         if self.finished
             || self.last_qp.is_some()
             || self.in_flight() != 0
+            || (tuning.game_detail
+                && (self.rdo != Some(super::EncodingMode::Recording) || !tuning.local_trellis))
             || ((tuning.inter4_trellis || tuning.local_trellis)
                 && (self.rdo.is_none() || tuning.inter8_rate == 0))
             || (tuning.contrast_aq && !self.tools.variance_aq)

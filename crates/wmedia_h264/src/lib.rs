@@ -84,6 +84,7 @@ enum Layout {
     Single,
     Dual,
     Reordered,
+    Weighted,
     Pyramid,
 }
 
@@ -110,6 +111,14 @@ impl ParameterSets {
         Self::progressive(size, interval, 100, Layout::Reordered)
     }
 
+    /// Same picture order as [Self::high_reordered], with up to four
+    /// short-term references. P slices use explicit list 0 weights and
+    /// B slices use implicit weights derived from picture order counts.
+    /// Use [weighted_p_header] for P slices even for identity weights.
+    pub fn high_weighted(size: Video, interval: TimeBase) -> Result<Self, Error> {
+        Self::progressive(size, interval, 100, Layout::Weighted)
+    }
+
     /// High profile with a reference midpoint in three-B groups.
     /// Two pictures of reordering and up to four short-term references.
     pub fn high_pyramid(size: Video, interval: TimeBase) -> Result<Self, Error> {
@@ -129,7 +138,9 @@ impl ParameterSets {
         layout: Layout,
     ) -> Result<Self, Error> {
         let pyramid = matches!(layout, Layout::Pyramid);
-        let reorder = pyramid || matches!(layout, Layout::Reordered);
+        let weighted = matches!(layout, Layout::Weighted);
+        let reorder = pyramid || weighted || matches!(layout, Layout::Reordered);
+        let capacity = if pyramid || weighted { 4 } else { 2 };
         let cabac = profile != 66;
         let (width, height) = (size.width.get(), size.height.get());
         let (cols, rows) = (width.div_ceil(16), height.div_ceil(16));
@@ -163,7 +174,7 @@ impl ParameterSets {
         if reorder {
             s.ue(0);
             s.ue(4); // log2_max_pic_order_cnt_lsb_minus4
-            s.ue(if pyramid { 4 } else { 2 });
+            s.ue(capacity);
         } else {
             s.ue(2); // POC derived from frame_num
             s.ue(if matches!(layout, Layout::Dual) { 2 } else { 1 });
@@ -197,7 +208,7 @@ impl ParameterSets {
                 16,
                 16,
                 u32::from(reorder) + u32::from(pyramid),
-                if pyramid { 4 } else { 2 },
+                capacity,
             ] {
                 s.ue(n);
             }
@@ -212,7 +223,8 @@ impl ParameterSets {
         p.ue(0); // one slice group
         p.ue(0);
         p.ue(0);
-        p.bits(0, 3)?; // no weighting
+        p.flag(weighted); // weighted_pred_flag
+        p.bits(if weighted { 2 } else { 0 }, 2)?; // weighted_bipred_idc
         p.se(0); // initial QP 26
         p.se(0);
         p.se(0); // chroma offset
@@ -386,6 +398,64 @@ pub fn two_reference_p_header(
     )
 }
 
+/// Explicit prediction for one component of an 8-bit P slice. Apply to
+/// interpolated reference samples before adding the decoded residual.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PredictionWeight {
+    /// Gain in units of 1/64.
+    pub scale: i8,
+    /// Signed adjustment after scaling and rounding.
+    pub offset: i8,
+}
+
+impl PredictionWeight {
+    /// Unweighted prediction.
+    pub const IDENTITY: Self = Self {
+        scale: 64,
+        offset: 0,
+    };
+
+    /// Apply the specified gain, rounding and saturation (H.264 §8.4.2.3).
+    #[inline]
+    pub fn apply(self, sample: u8) -> u8 {
+        let scaled = (i32::from(self.scale) * i32::from(sample) + 32) >> 6;
+        (scaled + i32::from(self.offset)).clamp(0, 255) as u8
+    }
+}
+
+/// Start a P slice for [ParameterSets::high_weighted]. Supply one Y, Cb,
+/// Cr triplet per active reference, in list order. A disposable picture
+/// uses only the most recent reference. A reference P can use up to four.
+pub fn weighted_p_header(
+    w: &mut BitWriter,
+    slice: Slice,
+    qp: u8,
+    first_mb: u32,
+    split: bool,
+    poc: u8,
+    weights: &[[PredictionWeight; 3]],
+) -> Result<(), Error> {
+    if first_mb >= L5_FRAME_MBS || (!split && first_mb != 0) {
+        return Err(Error::Range);
+    }
+    if !matches!(
+        (slice, weights.len()),
+        (Slice::Predicted(_), 1..=4) | (Slice::Disposable(_), 1)
+    ) {
+        return Err(Error::Range);
+    }
+    let order = Order::Weighted(poc, weights);
+    write_header(
+        w,
+        slice,
+        qp,
+        if split { 2 } else { 0 },
+        true,
+        first_mb,
+        order,
+    )
+}
+
 /// Reference-list syntax for a stream created with [ParameterSets::high_pyramid].
 #[derive(Clone, Copy)]
 pub enum PyramidRole {
@@ -444,11 +514,12 @@ pub fn pyramid_header(
     )
 }
 
-enum Order {
+enum Order<'a> {
     Inferred,
     Explicit(u8),
     Temporal(u8),
     Dual(Option<u8>),
+    Weighted(u8, &'a [[PredictionWeight; 3]]),
     Pyramid(u8, PyramidRole),
 }
 
@@ -459,21 +530,22 @@ fn write_header(
     deblock_idc: u32,
     cabac: bool,
     first_mb: u32,
-    order: Order,
+    order: Order<'_>,
 ) -> Result<(), Error> {
-    let (poc, two) = match order {
-        Order::Inferred => (None, false),
-        Order::Explicit(n) | Order::Temporal(n) => (Some(n), false),
-        Order::Dual(n) => (n, true),
+    let (poc, additional) = match order {
+        Order::Inferred => (None, 0),
+        Order::Explicit(n) | Order::Temporal(n) => (Some(n), 0),
+        Order::Dual(n) => (n, 1),
+        Order::Weighted(n, weights) => (Some(n), weights.len() as u32 - 1),
         Order::Pyramid(n, role) => (
             Some(n),
-            matches!(
+            u32::from(matches!(
                 role,
                 PyramidRole::Anchor {
                     older_gap: Some(_),
                     ..
                 }
-            ),
+            )),
         ),
     };
     let b = matches!(slice, Slice::Bidirectional(_));
@@ -510,9 +582,9 @@ fn write_header(
             if b {
                 w.flag(!matches!(order, Order::Temporal(_)));
             } // direct_spatial_mv_pred_flag
-            w.flag(two);
-            if two {
-                w.ue(1); // num_ref_idx_l0_active_minus1
+            w.flag(additional != 0);
+            if additional != 0 {
+                w.ue(additional); // num_ref_idx_l0_active_minus1
             }
             if let Order::Pyramid(
                 _,
@@ -535,6 +607,26 @@ fn write_header(
             if b {
                 w.flag(false);
             } // list 1
+            if let Order::Weighted(_, weights) = order {
+                // All references share a luma denominator and a separate
+                // chroma denominator. Pure offsets use exponent zero.
+                let luma = weights.iter().any(|v| v[0].scale != 64);
+                let chroma = weights.iter().any(|v| v[1].scale != 64 || v[2].scale != 64);
+                w.ue(if luma { 6 } else { 0 });
+                w.ue(if chroma { 6 } else { 0 });
+                for entry in weights {
+                    for (components, scaled) in [(&entry[..1], luma), (&entry[1..], chroma)] {
+                        let active = components.iter().any(|&v| v != PredictionWeight::IDENTITY);
+                        w.flag(active);
+                        if active {
+                            for weight in components {
+                                w.se(if scaled { i32::from(weight.scale) } else { 1 });
+                                w.se(i32::from(weight.offset));
+                            }
+                        }
+                    }
+                }
+            }
             if matches!(slice, Slice::Predicted(_))
                 || matches!(order, Order::Pyramid(_, PyramidRole::Middle))
             {
@@ -573,6 +665,7 @@ mod reordered_tests {
             ParameterSets::high,
             ParameterSets::high_dual,
             ParameterSets::high_reordered,
+            ParameterSets::high_weighted,
             ParameterSets::high_pyramid,
         ] {
             let sets = build(size, fps(30)).unwrap();
@@ -601,6 +694,67 @@ mod reordered_tests {
         }
         assert!(reordered_header(&mut w, Slice::Predicted(1), 22, 8800, true, 2).is_ok());
         assert!(reordered_header(&mut w, Slice::Predicted(1), 22, L5_FRAME_MBS, true, 2).is_err());
+    }
+
+    #[test]
+    fn explicit_weights_preserve_component_and_reference_order_and_header_alignment() {
+        use bits::{BitReader, BitWriter};
+        let offset = PredictionWeight {
+            scale: 64,
+            offset: -7,
+        };
+        let contrast = PredictionWeight {
+            scale: 96,
+            offset: 3,
+        };
+        assert_eq!(offset.apply(4), 0);
+        assert_eq!(contrast.apply(7), 14);
+        assert_eq!(contrast.apply(210), 255);
+        let mut w = BitWriter::default();
+        for (kind, refs) in [
+            (Slice::Bidirectional(1), 1),
+            (Slice::Disposable(1), 2),
+            (Slice::Predicted(1), 0),
+            (Slice::Predicted(1), 5),
+        ] {
+            assert_eq!(
+                weighted_p_header(&mut w, kind, 26, 0, true, 2, &[[offset; 3]; 5][..refs]),
+                Err(Error::Range)
+            );
+        }
+        assert_eq!(w.bit_len(), 0);
+        let same = PredictionWeight::IDENTITY;
+        let entries = [
+            [offset, same, offset],
+            [contrast, same, same],
+            [same; 3],
+            [offset, offset, same],
+        ];
+        weighted_p_header(&mut w, Slice::Predicted(3), 29, 7, true, 8, &entries).unwrap();
+        let bytes = w.finish_rbsp();
+        let mut r = BitReader::new(&bytes);
+        assert_eq!([r.ue(), r.ue(), r.ue()], [Ok(7), Ok(0), Ok(0)]);
+        assert_eq!([r.bits(4), r.bits(8)], [Ok(3), Ok(8)]);
+        assert_eq!([r.bits(1), r.ue(), r.bits(1)], [Ok(1), Ok(3), Ok(0)]);
+        assert_eq!([r.ue(), r.ue()], [Ok(6), Ok(0)]);
+        for [y, u, v] in entries {
+            assert_eq!(r.bits(1), Ok(u32::from(y != same)));
+            if y != same {
+                assert_eq!(r.se(), Ok(i32::from(y.scale)));
+                assert_eq!(r.se(), Ok(i32::from(y.offset)));
+            }
+            assert_eq!(r.bits(1), Ok(u32::from([u, v] != [same; 2])));
+            if [u, v] != [same; 2] {
+                for uv in [u, v] {
+                    assert_eq!(r.se(), Ok(1));
+                    assert_eq!(r.se(), Ok(i32::from(uv.offset)));
+                }
+            }
+        }
+        assert_eq!([r.bits(1), r.ue()], [Ok(0), Ok(0)]);
+        assert_eq!(r.se(), Ok(3));
+        assert_eq!(r.ue(), Ok(2));
+        assert_eq!([r.se(), r.se()], [Ok(0), Ok(0)]);
     }
 
     #[test]

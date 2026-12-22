@@ -116,9 +116,11 @@ impl Picture {
             let n = y / 4 * cols + x / 4;
             let k = y % 4 * 4 + x % 4;
             if n < idx {
-                Some(self.motion[n].map(|m| (self.cell(n, x % 4, y % 4, m), self.meta[n].older)))
+                Some(
+                    self.motion[n].map(|m| (self.cell(n, x % 4, y % 4, m), self.meta[n].reference)),
+                )
             } else if n == idx && order(k) < order(cell) {
-                Some(Some((done.mv[k], false)))
+                Some(Some((done.mv[k], 0)))
             } else {
                 None
             }
@@ -126,7 +128,7 @@ impl Picture {
         let a = at(x - 1, y).flatten();
         let b = at(x, y - 1).flatten();
         let c = at(x + width as isize, y - 1).unwrap_or_else(|| at(x - 1, y - 1).flatten());
-        Mv::matching([a, b, c], false, y == 0)
+        Mv::matching([a, b, c], 0, y == 0)
     }
 
     // Reuse bounded motion candidates from the coarse search. Do not

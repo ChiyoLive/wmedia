@@ -78,6 +78,110 @@ impl Image {
         sum
     }
 
+    // Propose one translation per pair of source pictures. One cell here
+    // spans four luma samples. A fast pan can exceed the local search
+    // radius even before the B pictures in a group have been skipped.
+    fn translation(&self, reference: &Self) -> [i8; 2] {
+        if self.stride < 24 || self.rows < 24 {
+            return [0; 2];
+        }
+        // A common central crop can miss a panning background behind
+        // a moving foreground. Keep the transverse field of view wide
+        // for each axis and compare their relative error reductions.
+        let pan = self.axis_translation(reference, false);
+        let scroll = self.axis_translation(reference, true);
+        if scroll.1 > pan.1 { scroll.0 } else { pan.0 }
+    }
+
+    // Return a displacement and its savings relative to zero motion.
+    // A merely plausible pan must not hide a much better scroll.
+    fn axis_translation(&self, reference: &Self, vertical_only: bool) -> ([i8; 2], u32) {
+        let horizontal = if vertical_only {
+            6
+        } else {
+            (self.stride / 3).min(96)
+        };
+        let vertical = if vertical_only {
+            (self.rows / 3).min(64)
+        } else {
+            6
+        };
+        let reach = if vertical_only { 0 } else { horizontal as i32 };
+        // Jitter a 16 by 8 grid inside the common area. The first two
+        // cycles already visit every row, for the coarse comparison.
+        let mut grid = [(0usize, 0u8); 128];
+        let mut still = 0u32;
+        for (i, sample) in grid.iter_mut().enumerate() {
+            let col = i % 16;
+            let row = (i % 8 * 3 + i / 16) % 8;
+            let x = horizontal
+                + (col * 31 + i * 17 / 16 % 31) * (self.stride - 2 * horizontal) / (16 * 31);
+            let y = vertical + (row * 29 + i * 13 % 29) * (self.rows - 2 * vertical) / (8 * 29);
+            let pos = y * self.stride + x;
+            *sample = (pos, self.data[pos]);
+            still += u32::from(self.data[pos].abs_diff(reference.data[pos]).min(64));
+        }
+        let quiet = grid.len() as u32 * 5;
+        if still < quiet {
+            return ([0; 2], 0u32);
+        }
+        let cost = |dx: i32, dy: i32, limit: u32, count: usize| {
+            let shift = dy as isize * self.stride as isize + dx as isize;
+            let mut sum = 0;
+            for group in grid[..count].as_chunks::<4>().0 {
+                for &(pos, value) in group {
+                    // Bound the effect of foreground objects and occlusion.
+                    let pixel = reference.data[pos.wrapping_add_signed(shift)];
+                    sum += u32::from(value.abs_diff(pixel).min(64));
+                }
+                if sum >= limit {
+                    break;
+                }
+            }
+            sum
+        };
+
+        // Keep a short list on a subset, then require a clear improvement
+        // over the colocated samples on the complete grid. The normal
+        // per-block cost still decides whether a link receives credit.
+        let mut shortlist = [(u32::MAX, 0, 0); 4];
+        for y in -(vertical as i32)..=vertical as i32 {
+            for x in -reach..=reach {
+                let score = cost(x, y, shortlist[3].0, 32);
+                if score < shortlist[3].0 {
+                    shortlist[3] = (score, x, y);
+                    shortlist.sort_unstable();
+                }
+            }
+        }
+        let mut limit = still * 91 / 100;
+        let mut winner = [0; 2];
+        for (_, dx, dy) in shortlist {
+            let score = cost(dx, dy, limit, grid.len());
+            if score < limit {
+                limit = score;
+                winner = [dx as i8, dy as i8];
+            }
+        }
+        if winner[0].unsigned_abs() <= 6 && winner[1].unsigned_abs() <= 6 {
+            return ([0; 2], 0u32);
+        }
+        // A distant copy of a repeating pattern can give a slightly
+        // better match than the actual motion. Such a link can rule
+        // out a useful B group. Prefer a nearby match if it is better
+        // or has nearly the same small error on the complete grid.
+        let tolerance = 2 * grid.len() as u32;
+        let threshold = limit.max((limit + tolerance).min(quiet));
+        for y in -3..=3 {
+            for x in -3..=3 {
+                if cost(x, y, threshold, grid.len()) < threshold {
+                    return ([0; 2], 0);
+                }
+            }
+        }
+        (winner, (still - limit) * 1024 / still)
+    }
+
     fn block(&self, x: usize, y: usize) -> [u8; 16] {
         let mut block = [0; 16];
         for (j, row) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -131,6 +235,17 @@ impl Link {
         top: Self,
         allocation: Allocation,
     ) -> Self {
+        Self::estimate_with_translation(src, reference, [x, y], [left, top], [0; 2], allocation)
+    }
+
+    fn estimate_with_translation(
+        src: [u8; 16],
+        reference: &Image,
+        [x, y]: [usize; 2],
+        [left, top]: [Self; 2],
+        translation: [i8; 2],
+        allocation: Allocation,
+    ) -> Self {
         let mean = (src.iter().map(|&p| u32::from(p)).sum::<u32>() + 8) >> 4;
         let intra = sad(src, [mean as u8; 16]);
         // Costs sum sixteen preview samples. Keep a one-level
@@ -154,11 +269,24 @@ impl Link {
         }
         let mut best = (sad(src, reference.block(x, y)), 0i8, 0i8);
         if best.0 > 16 {
+            // Preserve the local limit on either axis unless the frame
+            // provides a longer seed. Leave room for the four-cell diamond
+            // step in either direction without overflowing the signed link.
+            let horizontal = if translation[0].unsigned_abs() > 6 {
+                96
+            } else {
+                12
+            };
+            let vertical = if translation[1].unsigned_abs() > 6 {
+                64
+            } else {
+                12
+            };
             let probe = |best: &mut (u32, i8, i8), dx: i8, dy: i8| {
                 let rx = x.wrapping_add_signed(dx as isize);
                 let ry = y.wrapping_add_signed(dy as isize);
-                if dx.unsigned_abs() > 12
-                    || dy.unsigned_abs() > 12
+                if dx.unsigned_abs() > horizontal
+                    || dy.unsigned_abs() > vertical
                     || rx > reference.stride - 4
                     || ry > reference.rows - 4
                 {
@@ -174,6 +302,9 @@ impl Link {
             }
             if top.weight > 0 {
                 probe(&mut best, top.dx, top.dy);
+            }
+            if translation != [0; 2] {
+                probe(&mut best, translation[0], translation[1]);
             }
             for step in [4, 2, 1] {
                 if best.0 <= MOTION_PENALTY {
@@ -440,7 +571,8 @@ impl crate::H264Encoder {
     pub fn input_analyzer(&self) -> Option<InputAnalyzer> {
         let queue = self.lookahead.as_ref()?;
         let tree = queue.tree.as_ref()?;
-        if queue.max_b > 1 || self.feedback.target.is_some() {
+        if (queue.max_b > 1 && !queue.motion_groups(&self.tuning)) || self.feedback.target.is_some()
+        {
             return None;
         }
         let allocation = Allocation::new(&self.tuning, queue.mode).with_noise(tree.input.noise);
@@ -551,6 +683,11 @@ impl Admission {
         links.clear();
         if !boundary {
             let cols = self.current.stride / 4;
+            let translation = if allocation.long_window {
+                self.current.translation(&self.previous)
+            } else {
+                [0; 2]
+            };
             links.reserve(self.current.data.len() / 16);
             for y in (0..self.current.rows).step_by(4) {
                 let mut left = Link::default();
@@ -560,13 +697,12 @@ impl Admission {
                     } else {
                         Link::default()
                     };
-                    left = Link::estimate(
+                    left = Link::estimate_with_translation(
                         self.current.block(x, y),
                         &self.previous,
-                        x,
-                        y,
-                        left,
-                        top,
+                        [x, y],
+                        [left, top],
+                        translation,
                         allocation,
                     );
                     links.push(left);
@@ -879,9 +1015,34 @@ fn credit(
 
 const HORIZON: usize = 12;
 
-// Compare complete groups over a common horizon. A B picture can
-// predict from either end, at a coarser QP than its anchor. The endpoint
-// is fixed, so a long interval cannot win simply by deferring its cost.
+// Four consecutive links must agree locally. A one-cell tolerance allows
+// the coarse search to alternate between neighbouring integer positions.
+// Stop once a majority is certain either way.
+pub(super) fn consistent_motion(queue: &VecDeque<Entry>) -> bool {
+    let fields: [&[Link]; 4] = std::array::from_fn(|i| &queue[i].analysis.links[..]);
+    let n = fields[0].len();
+    if n == 0 || fields.iter().any(|field| field.len() != n) {
+        return false;
+    }
+    let mut need = n.div_ceil(2);
+    for (i, first) in fields[0].iter().enumerate() {
+        if first.weight != 0
+            && fields[1..].iter().all(|field| {
+                let v = field[i];
+                v.weight != 0 && v.dx.abs_diff(first.dx) <= 1 && v.dy.abs_diff(first.dy) <= 1
+            })
+        {
+            need -= 1;
+            if need == 0 {
+                return true;
+            }
+        } else if need > n - i - 1 {
+            return false;
+        }
+    }
+    false
+}
+
 pub(super) fn group_limit(
     queue: &VecDeque<Entry>,
     max_b: usize,
@@ -929,6 +1090,9 @@ pub(super) fn group_limit(
     select(&costs[..n], max_b, tuning)
 }
 
+// Compare complete groups over a common horizon. A B picture can
+// predict from either end, at a coarser QP than its anchor. The endpoint
+// is fixed, so a long interval cannot win simply by deferring its cost.
 fn select(costs: &[[u32; 4]], max_b: usize, tuning: crate::tuning::GroupTuning) -> usize {
     // The sparse search underprices occlusion and motion beyond its
     // radius. Increase the anchor cost for wider gaps. A disposable B
@@ -964,6 +1128,100 @@ fn select(costs: &[[u32; 4]], max_b: usize, tuning: crate::tuning::GroupTuning) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn translated_preview(dx: i32, dy: i32) -> Image {
+        let (stride, rows) = (288, 204);
+        let data = (0..stride * rows)
+            .map(|i| {
+                let x = (i % stride) as i32 + dx;
+                let y = (i / stride) as i32 + dy;
+                let a = (x as u32).wrapping_mul(0x9e37_79b9) ^ (y as u32).wrapping_mul(0x7f4a_7c15);
+                (a.wrapping_mul(a ^ 0x85eb_ca6b) >> 24) as u8
+            })
+            .collect();
+        Image { data, stride, rows }
+    }
+
+    #[test]
+    fn translation_requires_a_supported_long_step() {
+        let reference = translated_preview(0, 0);
+        assert_eq!(reference.translation(&reference), [0; 2]);
+        assert_eq!(translated_preview(2, 0).translation(&reference), [0; 2]);
+        for [x, y] in [[-83, 1], [96, -1], [16, 0], [0, 64], [0, -33]] {
+            let current = translated_preview(x, y);
+            assert_eq!(current.translation(&reference), [x as i8, y as i8]);
+        }
+        let tiny = Image {
+            stride: 8,
+            rows: 12,
+            data: vec![0; 96],
+        };
+        assert_eq!(tiny.translation(&tiny), [0; 2]);
+    }
+
+    #[test]
+    fn a_nearly_equal_short_step_disqualifies_a_distant_copy() {
+        // Adjacent periods differ by one luma level. Moving by a
+        // whole period plus one cell has an exact long match.
+        let grating = |dx: usize| {
+            let (stride, rows) = (180, 96);
+            let data = (0..stride * rows)
+                .map(|i| {
+                    let x = i % stride + dx;
+                    let y = i / stride;
+                    let texture = (x % 17 * 79 + y * 31 + (y / 5) * 29) % 208;
+                    (texture + x / 17) as u8
+                })
+                .collect();
+            Image { data, stride, rows }
+        };
+        let reference = grating(0);
+        let current = grating(18);
+        assert_eq!(current.block(20, 8), reference.block(38, 8));
+        assert_ne!(current.block(20, 8), reference.block(21, 8));
+        assert_eq!(current.translation(&reference), [0; 2]);
+    }
+
+    #[test]
+    fn long_link_is_checked_at_each_block_and_can_propagate_to_the_edge() {
+        let r = translated_preview(0, 0);
+        let seed = Link::default();
+        let options = Allocation::default();
+        let last = r.stride - 4;
+        let src = r.block(last, 0);
+        let link =
+            Link::estimate_with_translation(src, &r, [last - 95, 0], [seed; 2], [95, 0], options);
+        assert_eq!((link.dx, link.dy), (95, 0));
+        assert!(link.weight > 0);
+        let cols = r.stride / 4;
+        let mut dst = vec![0; cols * (r.rows / 4)];
+        // Use a legal aligned origin for the propagation test.
+        let link =
+            Link::estimate_with_translation(src, &r, [last - 96, 0], [seed; 2], [96, 0], options);
+        link.propagate((last - 96) / 4, cols, 1, &mut dst);
+        assert_eq!(dst.iter().filter(|&&n| n > 0).count(), 1);
+        assert!(dst[cols - 1] > 0);
+        for [dx, dy] in [[-95, 0], [96, 0], [0, -64]] {
+            let zero = Link::estimate_with_translation(
+                r.block(0, 0),
+                &r,
+                [0, 0],
+                [seed; 2],
+                [dx, dy],
+                options,
+            );
+            assert_eq!((zero.dx, zero.dy), (0, 0));
+        }
+        let guarded = Link::estimate_with_translation(
+            r.block(4, 0),
+            &r,
+            [0, 0],
+            [seed; 2],
+            [-95, -12],
+            options,
+        );
+        assert_eq!((guarded.dx, guarded.dy), (4, 0));
+    }
 
     #[test]
     fn prepared_fields_require_the_same_predecessor_and_policy() {
@@ -1275,6 +1533,104 @@ mod tests {
 }
 
 #[test]
+fn motion_groups_respect_repeats_motion_and_control_boundaries() {
+    use crate::{EncodingMode, H264Encoder, RateControl};
+    use wmedia_core::{FramePool, TimeBase, Video};
+
+    let size = Video {
+        width: 48.try_into().unwrap(),
+        height: 16.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 60).unwrap();
+    let mut enc = H264Encoder::live(size, time, time, 60, RateControl::Crf(27)).unwrap();
+    enc.set_encoding_mode(EncodingMode::Recording).unwrap();
+    let look = enc.lookahead.as_mut().unwrap();
+    let groups = crate::Tuning::default().groups;
+    let mut pool = FramePool::<Yuv420p>::new(size, 5).unwrap();
+    let mut make = |level| {
+        let mut frame = pool.try_acquire().unwrap();
+        frame.plane_mut(0).unwrap().0.fill(level);
+        frame.freeze()
+    };
+    look.previous = Some(super::Preview::new(&make(40)));
+    for level in [42, 44, 46, 48] {
+        assert_eq!(look.motion_group(3, groups), 1);
+        let frame = make(level);
+        look.queue.push_back(Entry {
+            scroll: false,
+            prefer_intra: false,
+            preview: super::Preview::new(&frame),
+            frame,
+            force: false,
+            rate: None,
+            dts: None,
+            analysis: Field {
+                links: vec![
+                    Link {
+                        dx: 1,
+                        dy: 0,
+                        weight: 150
+                    };
+                    3
+                ],
+                ..Default::default()
+            },
+        });
+    }
+    assert_eq!(look.motion_group(3, groups), 3);
+    assert_eq!(look.motion_group(2, groups), 1);
+    look.queue[3].analysis.links[0].weight = 0;
+    assert_eq!(look.motion_group(3, groups), 3);
+    look.queue[1].analysis.links[1].dy = 2;
+    assert_eq!(look.motion_group(3, groups), 1);
+    look.queue[0].preview.luma.fill(40);
+    assert_eq!(look.motion_group(3, groups), 1);
+    look.queue[2].preview.luma.fill(44);
+    assert_eq!(look.motion_group(3, groups), 3);
+    look.queue[3].force = true;
+    assert_eq!(look.motion_group(3, groups), 1);
+    look.queue[3].force = false;
+    look.queue[2].rate = Some(1_000_000);
+    assert_eq!(look.motion_group(3, groups), 1);
+    look.queue[2].rate = None;
+    look.queue[3].preview = super::Preview::new(&make(220));
+    assert_eq!(look.motion_group(3, groups), 1);
+
+    let groups = crate::tuning::GroupTuning {
+        motion_floor: 0,
+        ..groups
+    };
+    for (e, level) in look.queue.iter_mut().zip([44, 44, 48, 52]) {
+        e.preview = super::Preview::new(&make(level));
+    }
+    assert_eq!(look.motion_group(1, groups), 1);
+    assert_eq!(look.motion_group(2, groups), 2);
+    assert_eq!(look.motion_group(3, groups), 2);
+    look.queue[3].force = true;
+    assert_eq!(look.motion_group(3, groups), 2);
+    look.queue[3].force = false;
+    for i in 0..3 {
+        look.queue[i].force = true;
+        assert_eq!(look.motion_group(3, groups), 1);
+        look.queue[i].force = false;
+        look.queue[i].rate = Some(1_000_000);
+        assert_eq!(look.motion_group(3, groups), 1);
+        look.queue[i].rate = None;
+    }
+    look.queue[2].preview = super::Preview::new(&make(220));
+    assert_eq!(look.motion_group(3, groups), 1);
+    for (i, e) in look.queue.iter_mut().enumerate() {
+        e.preview = super::Preview::new(&make(40));
+        e.preview.luma[i] = 90;
+        e.analysis.links.clear();
+    }
+    assert_eq!(look.motion_group(3, groups), 3);
+    assert_eq!(look.motion_group(2, groups), 1);
+    look.previous = Some(super::Preview::new(&make(45)));
+    assert_eq!(look.motion_group(3, groups), 1);
+}
+
+#[test]
 fn scheduled_credit_is_local_and_retries_do_not_accumulate() {
     use crate::dpb::{Dpb, PictureId};
     let size = wmedia_core::Video {
@@ -1307,7 +1663,7 @@ fn scheduled_credit_is_local_and_retries_do_not_accumulate() {
         })
         .collect();
     let mut dpb = Dpb::default();
-    dpb.commit(PictureId(0), false);
+    dpb.commit(PictureId(0), 0);
     let group = dpb.plan_group(1, 1).unwrap();
     let mut scheduled = Scheduled::default();
     for _ in 0..2 {

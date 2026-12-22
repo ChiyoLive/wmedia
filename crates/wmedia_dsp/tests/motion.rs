@@ -106,6 +106,11 @@ fn chroma_dc_is_separate_and_only_ac_tiles_are_written() {
             let mut out = [[i32::MIN; 16]; 4];
             let (dc, bits) = table.chroma_levels(&src, &pred, q, &mut out);
             assert_eq!(bits, mask);
+            let mut raw = [[i32::MIN; 16]; 4];
+            assert_eq!(
+                table.chroma_candidates(&src, &pred, q, &mut raw),
+                (dc, bits)
+            );
             for i in 0..4 {
                 let block = std::array::from_fn::<_, 16, _>(|j| {
                     i32::from(src[i / 2 * 4 + j / 4][i % 2 * 4 + j % 4]) - 128
@@ -113,7 +118,11 @@ fn chroma_dc_is_separate_and_only_ac_tiles_are_written() {
                 assert_eq!(dc[i], block.iter().sum::<i32>());
                 if mask & (1 << i) == 0 {
                     assert_eq!(out[i], [i32::MIN; 16]);
+                    assert_eq!(raw[i], [i32::MIN; 16]);
                 } else {
+                    let mut coeff = wmedia_dsp::h264::forward(block);
+                    coeff[0] = 0;
+                    assert_eq!(raw[i], coeff);
                     assert_eq!(out[i][0], 0);
                     assert!(out[i][1..].iter().any(|&v| v != 0));
                 }
@@ -453,6 +462,9 @@ proptest! {
         let mut actual = expected;
         prop_assert_eq!(DspFns::scalar().chroma_levels(&src, &pred, q, &mut expected),
             DspFns::detect().chroma_levels(&src, &pred, q, &mut actual));
+        prop_assert_eq!(actual, expected);
+        prop_assert_eq!(DspFns::scalar().chroma_candidates(&src, &pred, q, &mut expected),
+            DspFns::detect().chroma_candidates(&src, &pred, q, &mut actual));
         prop_assert_eq!(actual, expected);
     }
 

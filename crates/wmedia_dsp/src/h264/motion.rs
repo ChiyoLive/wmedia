@@ -159,6 +159,7 @@ pub struct DspFns {
     chroma: fn(Window<'_>) -> Block,
     chroma_mb: Option<fn(Window<'_>) -> Chroma8>,
     chroma_levels: ChromaLevels,
+    chroma_candidates: ChromaLevels,
     intra16_levels: Intra16Levels,
     predict_mb: fn(Window<'_>, &mut Luma16),
     levels: fn(&Luma16, &Luma16, Quant4, &mut [Block; 16]) -> u16,
@@ -201,7 +202,8 @@ static SCALAR: DspFns = DspFns {
     luma: luma_block,
     chroma: chroma_block,
     chroma_mb: None,
-    chroma_levels,
+    chroma_levels: chroma_levels::<false>,
+    chroma_candidates: chroma_levels::<true>,
     intra16_levels,
     forward8: super::transform8::forward8,
     inverse8_add: super::transform8::inverse8_add,
@@ -924,6 +926,7 @@ fn quadrant_errors_match_integer_reference() {
     let check = |a: &Luma16, b: &Luma16| {
         assert_eq!(dsp.sad_16x16(a, b), sad_mb(a, b));
         assert_eq!(dsp.scaled_rms_16x16(a, b), rms_mb(a, b));
+        assert_eq!(dsp.satd_16x16(a, b), cost_mb(a, b));
     };
     for v in 0..=255u8 {
         let mut src = [[v; 16]; 16];
@@ -944,6 +947,35 @@ fn quadrant_errors_match_integer_reference() {
     };
     for _ in 0..1024 {
         check(&block(), &block());
+    }
+}
+
+#[test]
+fn satd_preserves_row_and_quadrant_boundaries() {
+    let dsp = DspFns::detect();
+    let black = [[0; 16]; 16];
+    for y in 0..16 {
+        for x in 0..16 {
+            let mut impulse = black;
+            impulse[y][x] = 255;
+            let mut expected = [0; 4];
+            expected[y / 8 * 2 + x / 8] = 8 * 255;
+            assert_eq!(dsp.satd_16x16(&black, &impulse), expected);
+            assert_eq!(dsp.satd_16x16(&impulse, &black), expected);
+        }
+    }
+    for mask in 0..16usize {
+        let a: Luma16 = std::array::from_fn(|y| {
+            std::array::from_fn(|x| {
+                if ((4 * (y % 4) + x % 4) & mask).count_ones() % 2 == 0 {
+                    255
+                } else {
+                    0
+                }
+            })
+        });
+        let b = a.map(|row| row.map(|v| 255 - v));
+        assert_eq!(dsp.satd_16x16(&a, &b), cost_mb(&a, &b));
     }
 }
 
@@ -1116,6 +1148,20 @@ impl DspFns {
         (self.chroma_levels)(src, pred, q, out)
     }
 
+    /// Use the same DC terms and AC mask as [`Self::chroma_levels`] but
+    /// return the unquantized AC coefficients of marked blocks. This lets a
+    /// second quantizer refine the levels without repeating the transform.
+    #[inline]
+    pub fn chroma_candidates(
+        &self,
+        src: &Chroma8,
+        pred: &Chroma8,
+        q: Quant4,
+        out: &mut [Block; 4],
+    ) -> ([i32; 4], u8) {
+        (self.chroma_candidates)(src, pred, q, out)
+    }
+
     /// Transform Intra16×16 luma and separate the sixteen unquantized DC
     /// terms in raster order for the DC Hadamard. The AC mask and output
     /// use H.264 block order. Only marked blocks are written and their
@@ -1170,7 +1216,12 @@ impl Quant4 {
     }
 }
 
-fn chroma_levels(src: &Chroma8, pred: &Chroma8, q: Quant4, out: &mut [Block; 4]) -> ([i32; 4], u8) {
+fn chroma_levels<const RAW: bool>(
+    src: &Chroma8,
+    pred: &Chroma8,
+    q: Quant4,
+    out: &mut [Block; 4],
+) -> ([i32; 4], u8) {
     let mut dc = [0; 4];
     let mut mask = 0;
     for (i, dst) in out.iter_mut().enumerate() {
@@ -1182,7 +1233,7 @@ fn chroma_levels(src: &Chroma8, pred: &Chroma8, q: Quant4, out: &mut [Block; 4])
         dc[i] = std::mem::take(&mut coeff[0]);
         let values = q.apply(coeff);
         if values != [0; 16] {
-            *dst = values;
+            *dst = if RAW { coeff } else { values };
             mask |= 1 << i;
         }
     }

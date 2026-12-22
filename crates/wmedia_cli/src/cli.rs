@@ -14,6 +14,11 @@ enum Mode {
     Zero,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Tune {
+    Game,
+}
+
 /// Experimental H.264 visual test tool (video only)
 #[derive(Parser)]
 #[command(
@@ -40,6 +45,11 @@ pub struct Args {
     /// Maximum slices and workers per picture. More slices can change quality
     #[arg(long, default_value_t = 4, value_parser = value_parser!(u8).range(1..=16))]
     pub slices: u8,
+    /// Optional Recording preference for persistent game detail
+    #[arg(long, value_enum)]
+    tune: Option<Tune>,
+    #[arg(long, hide = true, conflicts_with = "tune")]
+    recording_game: bool,
     /// Let Windows place slice workers without physical-core or performance-core preferences
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     #[arg(long)]
@@ -63,6 +73,10 @@ pub struct Args {
 }
 
 impl Args {
+    pub fn game_detail(&self) -> bool {
+        matches!(self.tune, Some(Tune::Game)) || self.recording_game
+    }
+
     pub fn output(&self) -> &Path {
         self.output_file
             .as_deref()
@@ -125,6 +139,10 @@ pub fn parse() -> std::io::Result<Option<Args>> {
         if args.bitrate.is_some() {
             invalid("--bitrate requires --mode live or zero");
         }
+    } else if args.recording_game {
+        invalid("--recording-game requires --mode recording");
+    } else if args.tune.is_some() {
+        invalid("--tune requires --mode recording");
     } else if args.crf.is_some() {
         invalid("--crf requires --mode recording");
     }

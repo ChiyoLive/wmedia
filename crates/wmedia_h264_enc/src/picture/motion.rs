@@ -22,8 +22,16 @@ pub(super) struct Mv(pub i32, pub i32);
 pub(super) enum Reference {
     #[default]
     Implicit,
-    Recent,
-    Older,
+    Explicit(u8),
+}
+
+impl Reference {
+    pub(super) fn slot(self) -> u8 {
+        match self {
+            Self::Implicit => 0,
+            Self::Explicit(slot) => slot,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -59,21 +67,32 @@ impl Shape {
 }
 
 impl Mv {
+    // Constant-velocity hint only. Direct mode keeps the normative
+    // scaling. Round both signs symmetrically in quarter-sample units.
+    pub(super) fn projected(self, from: u8, to: i32) -> Self {
+        debug_assert!(from > 0 && to.abs() <= 64);
+        let d = i32::from(from);
+        if d == to || self == Self::default() {
+            return self;
+        }
+        let scale = |v: i32| {
+            let value = v * to;
+            (value + value.signum() * (d / 2)) / d
+        };
+        Self(scale(self.0), scale(self.1))
+    }
+
     pub fn minus(self, other: Self) -> Self {
         Self(self.0 - other.0, self.1 - other.1)
     }
     // A unique matching reference wins. Otherwise take the median of
     // all vectors, including those pointing to a different anchor.
-    pub(super) fn matching(
-        neighbours: [Option<(Mv, bool)>; 3],
-        older: bool,
-        top_missing: bool,
-    ) -> Mv {
+    pub(super) fn matching(neighbours: [Option<(Mv, u8)>; 3], slot: u8, top_missing: bool) -> Mv {
         let [a, b, c] = neighbours;
         if top_missing {
             return a.map(|v| v.0).unwrap_or_default();
         }
-        let mut same = neighbours.into_iter().flatten().filter(|v| v.1 == older);
+        let mut same = neighbours.into_iter().flatten().filter(|v| v.1 == slot);
         if let Some((v, _)) = same.next()
             && same.next().is_none()
         {
@@ -123,6 +142,17 @@ impl Picture {
         self.search_policy
             .scroll
             .map_or_else(|| self.range(), |s| i32::from(s.distance))
+    }
+
+    // Full rows are already available. Accept long, independently
+    // nominated vectors without increasing the local diamond budget
+    // or the memory reserved for adjacent bands.
+    fn horizontal_range(&self) -> i32 {
+        if self.recording_rdo {
+            512
+        } else {
+            self.range()
+        }
     }
 
     fn range(&self) -> i32 {
@@ -188,7 +218,7 @@ impl Picture {
         for (i, hint) in self.hints.iter_mut().enumerate() {
             let x = i * STRIP;
             let width = (r.width - x).min(STRIP);
-            *hint = r.axis_shift(plane, x, width, range);
+            *hint = r.strip_shift(plane, x, width, range, self.recording_rdo);
             if *hint == Mv::default()
                 && !self.quiet
                 && let Some(policy) = self.search_policy.scroll
@@ -385,7 +415,45 @@ impl Component {
         best
     }
 
+    // The same anchor may be used in either list. Sample only the
+    // reconstructed rows already linked into this band. Prefer the
+    // existing short estimate when it has sufficient support.
+    pub(super) fn b_shift(
+        &self,
+        plane: Plane<'_>,
+        left: usize,
+        width: usize,
+        job: &crate::slices::Job<'_>,
+    ) -> Mv {
+        let first = self.axis_shift(plane, left, width, PAN as i32);
+        if first == Mv::default()
+            && job.rdo == Some(crate::EncodingMode::Recording)
+            && let Some(scroll) = job.search.scroll
+        {
+            let reference = Plane {
+                data: &self.pixels.data,
+                stride: self.stride,
+            };
+            let dy =
+                scroll.scroll_shift(reference, plane, [left, self.origin], [width, self.height]);
+            Mv(0, 4 * dy)
+        } else {
+            first
+        }
+    }
+
     pub(super) fn axis_shift(&self, plane: Plane<'_>, left: usize, width: usize, range: i32) -> Mv {
+        self.strip_shift(plane, left, width, range, false)
+    }
+
+    fn strip_shift(
+        &self,
+        plane: Plane<'_>,
+        left: usize,
+        width: usize,
+        range: i32,
+        diagonal: bool,
+    ) -> Mv {
         let margin = (range as usize)
             .min(width.saturating_sub(16) / 2)
             .min(self.height.saturating_sub(16) / 2);
@@ -470,6 +538,31 @@ impl Component {
                 }
             }
         }
+        // A diagonal pan can be a poor match on both axes. Nominate
+        // translations from two separated 16x16 tiles only when neither
+        // axis won. A local match must halve the error over the strip.
+        // The margin check leaves room for the entire +/-16 search.
+        if diagonal && best == Mv::default() {
+            let mut previous = Mv::default();
+            for i in [1, 3] {
+                let x = left + 16 + i * (width - 48) / 4;
+                let y = 16 + (4 - i) * (self.height - 48) / 4;
+                let hint = self.local_shift(plane, x, y);
+                if hint.0 == 0 || hint.1 == 0 || hint == previous {
+                    continue;
+                }
+                previous = hint;
+                let mv = Mv(hint.0 / 4, hint.1 / 4);
+                let sad = cost(mv, limit);
+                if sad < limit {
+                    best = mv;
+                    limit = sad;
+                    if sad * 8 < zero {
+                        break;
+                    }
+                }
+            }
+        }
         Mv(best.0 * 4, best.1 * 4)
     }
 }
@@ -491,7 +584,7 @@ impl Picture {
             self.motion[i].map(|m| {
                 (
                     self.cell(i, part % 2 * 3, part / 2 * 3, m),
-                    self.meta[i].older,
+                    self.meta[i].reference,
                 )
             })
         };
@@ -506,8 +599,8 @@ impl Picture {
         } else {
             None
         };
-        let predictor = Mv::matching([a, b, c], false, !top);
-        let zero = Some((Mv::default(), false));
+        let predictor = Mv::matching([a, b, c], 0, !top);
+        let zero = Some((Mv::default(), 0));
         let skip = if !left || !top || a == zero || b == zero {
             Mv::default()
         } else {
@@ -622,7 +715,7 @@ impl Picture {
             }
         }
         // Bounded diamond search. Every candidate covers a complete padded MB.
-        let max_x = 4 * reference.range();
+        let max_x = 4 * reference.horizontal_range();
         let max_y = 4 * reference.vertical_range();
         let integer = |mv: Mv| Mv((mv.0 + 2) & !3, (mv.1 + 2) & !3);
         let evaluate = |mv: Mv, best: &mut Mv, lowest: &mut u32| {
@@ -974,7 +1067,7 @@ impl Picture {
                 || !self.valid_phase(ry)
                 || rx as usize > 4 * (self.y.stride - 16)
                 || ry as usize > 4 * (self.y.rows - 16)
-                || mv.0.abs() > 4 * self.range()
+                || mv.0.abs() > 4 * self.horizontal_range()
                 || mv.1.abs() > 4 * self.vertical_range()
             {
                 return u32::MAX;
@@ -1076,7 +1169,7 @@ impl Picture {
             // is valid and its slot is known without decoding the offset.
             if let Some(scores) = axial
                 && interior
-                && integer.0.abs() + 3 <= 4 * self.range()
+                && integer.0.abs() + 3 <= 4 * self.horizontal_range()
                 && integer.1.abs() + 3 <= 4 * self.vertical_range()
             {
                 let shortlist = projected_axes(integer, |mv, _, i| {
@@ -1323,28 +1416,57 @@ impl Component {
 
     #[inline]
     pub(super) fn predict_chroma_mb(&self, x: usize, y: usize, mv: Mv) -> super::Chroma8 {
-        let position = [
-            (x as i32 * 8 + mv.0) as usize,
-            ((y + self.origin) as i32 * 8 + mv.1) as usize,
-        ];
-        self.dsp
-            .chroma_pixels(self.coded(), position)
-            .expect("validated chroma motion")
+        let position = [x as i32 * 8 + mv.0, (y + self.origin) as i32 * 8 + mv.1];
+        if position[0] >= 0
+            && position[1] >= 0
+            && let Some(pixels) = self
+                .dsp
+                .chroma_pixels(self.coded(), position.map(|v| v as usize))
+        {
+            return pixels;
+        }
+        self.extended_chroma(position)
     }
 
     #[inline]
     pub(super) fn predict(&self, x: usize, y: usize, mv: Mv, chroma: bool) -> Block {
         let scale = if chroma { 8 } else { 4 };
-        let position = [
-            (x as i32 * scale + mv.0) as usize,
-            ((y + self.origin) as i32 * scale + mv.1) as usize,
+        let signed = [
+            x as i32 * scale + mv.0,
+            (y + self.origin) as i32 * scale + mv.1,
         ];
+        let position = signed.map(|v| v as usize);
         if chroma {
-            self.dsp.chroma_4x4(self.coded(), position)
+            if signed[0] >= 0
+                && signed[1] >= 0
+                && let Some(block) = self.dsp.chroma_4x4(self.coded(), position)
+            {
+                return block;
+            }
+            let tile = self.extended_chroma(signed);
+            std::array::from_fn(|i| i32::from(tile[i / 4][i % 4]))
         } else {
-            self.dsp.luma_4x4(self.coded(), position)
+            self.dsp
+                .luma_4x4(self.coded(), position)
+                .expect("bounded luma motion")
         }
-        .expect("motion candidates stay inside the coded reference")
+    }
+}
+
+#[test]
+fn projections_round_half_steps_in_both_directions() {
+    assert_eq!(Mv(3, -1).projected(2, 1), Mv(2, -1));
+    assert_eq!(Mv(3, -1).projected(2, -1), Mv(-2, 1));
+    assert_eq!(Mv(-7, 8).projected(3, 2), Mv(-5, 5));
+    for from in 1..=64 {
+        let value = Mv(63, -47);
+        assert_eq!(value.projected(from, i32::from(from)), value);
+        for to in 1..=64 {
+            let Mv(x, y) = value.projected(from, to);
+            assert_eq!(Mv(-x, -y), value.projected(from, -to));
+            assert_eq!(x, (63.0 * f64::from(to) / f64::from(from)).round() as i32);
+            assert_eq!(y, (-47.0 * f64::from(to) / f64::from(from)).round() as i32);
+        }
     }
 }
 
@@ -1604,6 +1726,40 @@ fn shared_hint_recovers_long_pan_without_widening_local_probes() {
 }
 
 #[test]
+fn long_horizontal_candidates_are_local_to_recording() {
+    let size = wmedia_core::Video {
+        width: 512.try_into().unwrap(),
+        height: 64.try_into().unwrap(),
+    };
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let mut reference = Picture::new(size, dsp);
+    let mut current = Picture::new(size, dsp);
+    reference.high = true;
+    current.high = true;
+    let mut seed = 13u32;
+    for v in reference.y.pixels.iter_mut() {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *v = (seed >> 24) as u8;
+    }
+    let mut src = reference.y.pixels.to_vec();
+    for row in src.chunks_mut(512) {
+        row.rotate_right(161);
+    }
+    let plane = Plane {
+        data: &src,
+        stride: 512,
+    };
+    current.hints[1] = Mv(-644, 0);
+    let short = current.search(&reference, plane, [320, 32], Subpixel::Search, 27, None);
+    assert!(short.mv.iter().all(|v| v.0.abs() <= 4 * PAN as i32));
+    current.recording_rdo = true;
+    reference.recording_rdo = true;
+    assert_eq!(reference.vertical_range(), PAN as i32);
+    let long = current.search(&reference, plane, [320, 32], Subpixel::Search, 27, None);
+    assert_eq!(long.mv, [Mv(-644, 0); 4]);
+}
+
+#[test]
 fn axis_search_keeps_quiet_cutoff_and_first_exact_tie() {
     let size = wmedia_core::Video {
         width: 96.try_into().unwrap(),
@@ -1633,6 +1789,49 @@ fn axis_search_keeps_quiet_cutoff_and_first_exact_tie() {
         ] {
             reference.y.dsp = dsp;
             assert_eq!(reference.y.axis_shift(plane, 0, 96, 48), expected);
+        }
+    }
+}
+
+#[test]
+fn diagonal_strip_hint_needs_a_match_beyond_the_nominating_tile() {
+    use wmedia_dsp::h264::DspFns;
+    let size = wmedia_core::Video {
+        width: 128.try_into().unwrap(),
+        height: 96.try_into().unwrap(),
+    };
+    let mut reference = Picture::new(size, DspFns::scalar());
+    let mut seed = 17u32;
+    for p in reference.y.pixels.iter_mut() {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *p = (seed >> 24) as u8;
+    }
+    for dsp in [DspFns::scalar(), DspFns::detect()] {
+        reference.y.dsp = dsp;
+        let r = &reference.y;
+        for (left, width) in [(8, 96), (75, 48)] {
+            let mut data = [0; 133 * 95 + 128];
+            for whole in [false, true] {
+                let x = left + 16 + (width - 48) / 4;
+                let y = 16 + 3 * (r.height - 48) / 4;
+                for row in 0..96 - 7 {
+                    for col in 11..128 {
+                        if whole || ((x..x + 16).contains(&col) && (y..y + 16).contains(&row)) {
+                            data[row * 133 + col] = r.pixels[(row + 7) * r.stride + col - 11];
+                        }
+                    }
+                }
+                let p = Plane {
+                    data: &data,
+                    stride: 133,
+                };
+                assert_eq!(r.axis_shift(p, left, width, 48), Mv::default());
+                assert_eq!(
+                    r.strip_shift(p, left, width, 48, true),
+                    if whole { Mv(-44, 28) } else { Mv::default() }
+                );
+                assert_eq!(r.strip_shift(p, left, 47, 48, true), Mv::default());
+            }
         }
     }
 }
@@ -1844,16 +2043,13 @@ fn motion_boundary_can_recover_a_non_median_translation() {
 
 #[test]
 fn matching_reference_overrides_the_median_and_skip_uses_index_zero() {
-    let slow = Some((Mv(8, 4), false));
-    let fast = Some((Mv(16, 8), true));
-    let zero = Some((Mv::default(), true));
-    assert_eq!(Mv::matching([fast, slow, slow], true, false), Mv(16, 8));
-    assert_eq!(Mv::matching([fast, slow, zero], false, false), Mv(8, 4));
-    assert_eq!(
-        Mv::matching([fast, None, None], false, false),
-        Mv::default()
-    );
-    assert_eq!(Mv::matching([fast, None, None], false, true), Mv(16, 8));
+    let slow = Some((Mv(8, 4), 0));
+    let fast = Some((Mv(16, 8), 1));
+    let zero = Some((Mv::default(), 1));
+    assert_eq!(Mv::matching([fast, slow, slow], 1, false), Mv(16, 8));
+    assert_eq!(Mv::matching([fast, slow, zero], 0, false), Mv(8, 4));
+    assert_eq!(Mv::matching([fast, None, None], 0, false), Mv::default());
+    assert_eq!(Mv::matching([fast, None, None], 0, true), Mv(16, 8));
     let size = wmedia_core::Video {
         width: 48.try_into().unwrap(),
         height: 32.try_into().unwrap(),
@@ -1863,7 +2059,7 @@ fn matching_reference_overrides_the_median_and_skip_uses_index_zero() {
     pic.motion[1] = Some([Mv(8, 4); 4]);
     pic.motion[2] = Some([Mv(8, 4); 4]);
     assert_eq!(pic.predictors(4).1, Mv::default());
-    pic.meta[3].older = true;
+    pic.meta[3].reference = 1;
     assert_eq!(pic.predictors(4).1, Mv(8, 4));
 }
 

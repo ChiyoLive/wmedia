@@ -25,6 +25,34 @@ fn b_strength_compares_both_anchors_in_quarter_samples() {
     assert!(!b_step([None, zero], [None, Some(Mv(-3, 0))]));
 }
 
+#[test]
+fn inferred_b_motion_filters_internal_edges_and_touching_quadrants() {
+    use super::motion::Mv;
+    use wmedia_core::Video;
+    use wmedia_dsp::h264::DspFns;
+
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 16.try_into().unwrap(),
+    };
+    let mut picture = Picture::new(size, DspFns::scalar());
+    for meta in &mut picture.meta {
+        meta.qp = 36;
+        meta.skip = true;
+    }
+    for (i, v) in picture.y.pixels.iter_mut().enumerate() {
+        *v = if i % 16 < 8 { 100 } else { 108 };
+    }
+    let a = [Some(Mv(4, 0)), Some(Mv(-4, 0))];
+    let b = [Some(Mv(-4, 0)), Some(Mv(4, 0))];
+    let field = [a, b, a, b];
+    // Equal motion arrays do not imply equal motion across the seam.
+    picture.filter_b(1, &field, &field, &field);
+    assert!(picture.y.pixels[16] > 100);
+    assert!(picture.y.pixels[23] > 100);
+    assert!(picture.y.pixels[24] < 108);
+}
+
 impl Picture {
     pub(crate) fn filter(&mut self) {
         let cols = self.y.stride / 16;
@@ -82,7 +110,9 @@ impl Picture {
         // With no coded luma and one motion vector, all internal
         // strengths are zero even if chroma residuals were signalled.
         let fine = self.meta[idx].fine != 0;
-        let external_only = self.meta[idx].skip
+        // A skipped B block can infer different motion for each 8×8.
+        // Only P_Skip guarantees uniform motion by construction.
+        let external_only = (self.meta[idx].skip && b_motion.is_none())
             || (!fine
                 && !self.meta[idx].b_intra
                 && self.meta[idx].pattern & 15 == 0
@@ -105,7 +135,10 @@ impl Picture {
             if edge == 0
                 && self.meta[prev].skip
                 && self.meta[idx].skip
-                && b_motion.map_or_else(|| self.motion[prev] == self.motion[idx], |(p, q)| p == q)
+                && b_motion.map_or_else(
+                    || self.motion[prev] == self.motion[idx],
+                    |(p, q)| external_only && p == q,
+                )
             {
                 continue;
             }
@@ -147,7 +180,7 @@ impl Picture {
                             );
                             let b = self.cell(idx, dx, dy, q);
                             *strength = u8::from(
-                                self.meta[prev].older != self.meta[idx].older
+                                self.meta[prev].reference != self.meta[idx].reference
                                     || a.0.abs_diff(b.0) >= 4
                                     || a.1.abs_diff(b.1) >= 4,
                             );
@@ -169,7 +202,7 @@ impl Picture {
                             b_step(p[adjacent], cur[k])
                         } else {
                             let (p, q) = inter.unwrap();
-                            self.meta[prev].older != self.meta[idx].older
+                            self.meta[prev].reference != self.meta[idx].reference
                                 || p[adjacent].0.abs_diff(q[k].0) >= 4
                                 || p[adjacent].1.abs_diff(q[k].1) >= 4
                         };

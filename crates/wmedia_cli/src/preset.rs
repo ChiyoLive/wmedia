@@ -1,10 +1,10 @@
-//! The mac-dev3 settings via the public API. Keep the benchmark out of the binary.
+//! Encoder presets via the public API. Keep the benchmark out of the binary.
 use wmedia::core::{TimeBase, Video};
 use wmedia::h264_enc::{
-    CodingTools, EncodingMode, Entropy, H264Encoder, PReferences, RateControl, Tuning,
+    CodingTools, EncodingMode, Entropy, H264Encoder, RateControl, Tuning,
     tuning::{
         AbrResponse, AbrTuning, IntraProbe, MovingSkip, PanLimit, PartitionProbe, QuietSearch,
-        SkipRdo, TemporalModel, VbvSkip,
+        ScrollSearch, SkipRdo, TemporalModel, VbvSkip,
     },
 };
 
@@ -82,19 +82,30 @@ fn tuning(mode: EncodingMode) -> Tuning {
         m.skip_rdo_min_qp = 36;
     } else {
         t.disposable_repeat = Some(Default::default());
+        t.groups.motion_groups = true;
         t.groups.pan_limit = Some(PanLimit::AnchorPath {
             percent: 6,
             pixels: 24.try_into().unwrap(),
         });
         t.b_prediction.spatial_probe_percent = Some(90);
-        t.b_prediction.temporal_direct_min_qp = Some(36);
-        t.b_prediction.temporal_min_coverage = Some(35);
-        t.qp.disposable_b = 6;
+        // Recording chooses the direct mode from the anchor field per band.
+        t.b_prediction.temporal_direct_min_qp = Some(0);
+        // Reusable anchors deserve a closer comparison with skip. Disposable
+        // pictures carry no prediction error into the next group.
+        t.qp.disposable_b = 8;
         m.older_threshold = Some(64);
         m.older_reference_bits = 1;
-        m.skip_rdo = Some(SkipRdo { rate: 16, mse: 256 });
-        m.skip_rdo_min_qp = 20;
-        t.inter8_rate = 16;
+        m.skip_qp_discount = 12;
+        // Reserve extra reference rows on a detected scroll. Retain
+        // Recording's diamond, skip and early-exit settings on those rows.
+        let mut scroll = ScrollSearch::default();
+        scroll.diamond_iterations = m.diamond_iterations;
+        scroll.early_exit_divisor = m.early_exit_divisor;
+        scroll.skip_qp_discount = m.skip_qp_discount;
+        m.scroll = Some(scroll);
+        m.skip_rdo = Some(SkipRdo::default());
+        m.skip_rdo_min_qp = 16;
+        t.inter8_rate = 19;
         t.inter4_trellis = true;
         t.local_trellis = true;
     }
@@ -172,12 +183,19 @@ pub(crate) fn open(
     if buffered {
         enc.set_rdo(true)?;
         enc.set_mb_tree(true)?;
-        enc.set_max_b_frames(1)?;
+        enc.set_max_b_frames(if mode == EncodingMode::Recording {
+            3
+        } else {
+            1
+        })?;
     }
-    enc.set_tuning(tuning(mode))?;
-    if mode == EncodingMode::Recording {
-        enc.set_p_references(PReferences::Two)?;
+    let mut policy = tuning(mode);
+    if args.game_detail() {
+        // Preserve persistent detail and favor larger B partitions.
+        policy.game_detail = true;
+        policy.b_prediction.partition_cost = Some(14);
     }
+    enc.set_tuning(policy)?;
     #[cfg(not(target_arch = "wasm32"))]
     if buffered && slices > 1 {
         enc.set_parallel_lookahead(true)?;

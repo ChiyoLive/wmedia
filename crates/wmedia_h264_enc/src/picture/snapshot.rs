@@ -148,7 +148,7 @@ fn restoring_a_trial_preserves_cabac_and_only_the_current_block() {
             p.uv[0].pixels.fill(50);
             p.uv[1].pixels.fill(60);
             p.uv[1].counts.fill(3);
-            p.meta[4].older = true;
+            p.meta[4].reference = 3;
             assert!(retained.save(&p, 4, [16, 16], &c, w, position));
             Ok(false)
         })
@@ -170,7 +170,7 @@ fn restoring_a_trial_preserves_cabac_and_only_the_current_block() {
     retained
         .restore(&mut p, 4, [16, 16], &mut c, &mut w)
         .unwrap();
-    assert!(p.meta[4].older);
+    assert_eq!(p.meta[4].reference, 3);
     for (buf, stride, side, val) in [
         (&p.y.pixels[..], 48, 16, 40),
         (&p.y.counts[..], 12, 4, 4),

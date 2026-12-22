@@ -86,7 +86,7 @@ pub(super) fn encode(
     pattern
 }
 
-// Two scan states: the prefix can continue or end on a nonzero.
+// The price model chooses the scan path and the final nonzero.
 // Distortion is relative to all-zero, in Q8. The inverse basis norms
 // include both transform shifts. The full mode trial still encodes CABAC
 // and scores the clipped reconstruction after this shortlist.
@@ -190,7 +190,7 @@ impl super::Component {
         trial: &mut LumaTrial,
         origin: [usize; 2],
         qp: u8,
-        price: u32,
+        (price, residual): (u32, Option<Price<'_>>),
         levels: &mut [[i32; 64]; 4],
         modes: &mut [Option<u8>],
     ) -> u8 {
@@ -270,7 +270,15 @@ impl super::Component {
             for start in [idx, idx + pitch] {
                 self.modes[start..start + 2].fill(m);
             }
-            if encode_block(self.dsp, trial, qp, block, q, false, None) {
+            if encode_block(
+                self.dsp,
+                trial,
+                qp,
+                block,
+                q,
+                false,
+                residual.map(|p| (p, true)),
+            ) {
                 pattern |= 1 << q;
             }
             for j in 0..8 {
@@ -384,9 +392,11 @@ fn priced_scan_matches_exhaustive_short_prefixes() {
     for qp in [12, 24, 36, 48] {
         let state = State::new(qp, true);
         let step = 1i64 << (qp / 6);
-        for weight in [1, 8, 16, 64, 255] {
+        for weight in [1, 8, 16, 19, 64, 255] {
+            let game = weight == 19;
+            let positions = if game { [0, 7, 8, 21] } else { [0, 1, 2, 3] };
             let mut coeff = [0; 64];
-            for (i, value) in [5, -4, 6, 3].into_iter().enumerate() {
+            for (i, value) in positions.into_iter().zip([5, -4, 6, 3]) {
                 coeff[SCAN[i]] = value * step as i32;
             }
             let price =
@@ -402,9 +412,16 @@ fn priced_scan_matches_exhaustive_short_prefixes() {
                         total += price(zero);
                     } else {
                         let scale = i64::from(FACTORS[0].scale[i]) * step * i64::from(levels[i]);
-                        total += ((scale * scale * NORM[i % 4] * NORM[i / 8 % 4] + (1 << 17))
+                        let delta = ((scale * scale * NORM[i % 4] * NORM[i / 8 % 4] + (1 << 17))
                             >> 18)
                             - 2 * i64::from(coeff[i]) * scale;
+                        let multiplier = match (game, pos) {
+                            (true, 0..=7) if qp < 31 => 19,
+                            (true, 0..=7) => 17,
+                            (true, 21..) => 12,
+                            _ => 16,
+                        };
+                        total += (delta * multiplier + 8) >> 4;
                         total += price(if pos == end { last } else { more })
                             + price(
                                 state
@@ -418,7 +435,8 @@ fn priced_scan_matches_exhaustive_short_prefixes() {
             let best = (0..16)
                 .map(|mask| {
                     let mut levels = [0; 64];
-                    for (j, &i) in SCAN[..4].iter().enumerate() {
+                    for (j, pos) in positions.into_iter().enumerate() {
+                        let i = SCAN[pos];
                         if mask & (1 << j) != 0 {
                             levels[i] = coeff[i].signum();
                         }
@@ -427,10 +445,12 @@ fn priced_scan_matches_exhaustive_short_prefixes() {
                 })
                 .min()
                 .unwrap();
-            assert_eq!(
-                score(trellis(&coeff, qp, Price::new(&state, qp, weight))),
-                best
-            );
+            let mut cost = Price::new(&state, qp, weight);
+            if game {
+                let edge = std::array::from_fn(|_| std::array::from_fn(|x| (x % 2 * 64) as u8));
+                cost = cost.for_recording(qp, true).quadrant(&edge, 0);
+            }
+            assert_eq!(score(trellis(&coeff, qp, cost)), best);
         }
     }
 }

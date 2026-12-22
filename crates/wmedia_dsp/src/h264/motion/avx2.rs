@@ -62,7 +62,11 @@ pub(super) static TABLE: DspFns = DspFns {
     },
     chroma_levels: |src, pred, q, out| {
         // SAFETY: DspFns::detect checks AVX2 before exposing TABLE.
-        unsafe { chroma_levels(src, pred, q, out) }
+        unsafe { chroma_levels::<false>(src, pred, q, out) }
+    },
+    chroma_candidates: |src, pred, q, out| {
+        // SAFETY: same dispatch and buffer sizes as chroma_levels.
+        unsafe { chroma_levels::<true>(src, pred, q, out) }
     },
     levels,
     candidates,
@@ -898,7 +902,73 @@ fn rms_mb(a: &Luma16, b: &Luma16) -> [u32; 4] {
 
 fn cost_mb(a: &Luma16, b: &Luma16) -> [u32; 4] {
     // SAFETY: TABLE is only reachable after runtime AVX2 detection.
-    unsafe { satd::<false, false>(a, b) }
+    unsafe { paired_satd(a, b) }
+}
+
+// Two adjacent rows occupy the two halves of a register. Compute
+// horizontal sum and difference before subtracting the prediction.
+// The unsigned/signed multiply-add cannot saturate (two 8-bit terms).
+#[target_feature(enable = "avx2")]
+fn paired_satd(a: &Luma16, b: &Luma16) -> [u32; 4] {
+    let pairs = |j: usize| {
+        let rows = |p: &Luma16| {
+            let pair = p[j..].first_chunk::<2>().unwrap();
+            // SAFETY: two complete 16-byte rows, no alignment required.
+            unsafe { _mm256_loadu_si256(pair.as_ptr().cast()) }
+        };
+        let src = rows(a);
+        let pred = rows(b);
+        let dot = |sign: i8| {
+            let weights = _mm256_set1_epi16(i16::from_le_bytes([1, sign as u8]));
+            _mm256_sub_epi16(
+                _mm256_maddubs_epi16(src, weights),
+                _mm256_maddubs_epi16(pred, weights),
+            )
+        };
+        [dot(1), dot(-1)]
+    };
+    let horizontal = |v| {
+        // Adjacent words contain the two halves of each 4-pixel row.
+        let swap = _mm256_setr_epi8(
+            2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5, 10, 11,
+            8, 9, 14, 15, 12, 13,
+        );
+        // Alternating +1, -1 in signed 16-bit lanes.
+        let signs = _mm256_set1_epi32(1 - (1 << 16));
+        _mm256_abs_epi16(_mm256_add_epi16(
+            _mm256_shuffle_epi8(v, swap),
+            _mm256_sign_epi16(v, signs),
+        ))
+    };
+    let reduce = |x, y| {
+        let a = horizontal(_mm256_add_epi16(x, y));
+        let b = horizontal(_mm256_sub_epi16(x, y));
+        // The final vertical butterfly combines even and odd rows.
+        // (|u+v| + |u-v|) / 2 = max(|u|, |v|).
+        _mm256_max_epi16(
+            _mm256_permute2x128_si256::<0x20>(a, b),
+            _mm256_permute2x128_si256::<0x31>(a, b),
+        )
+    };
+    let mut result = [0; 4];
+    for y in [0, 8] {
+        let mut sums = _mm256_setzero_si256();
+        for j in [y, y + 4] {
+            let [s, d] = pairs(j);
+            let [t, e] = pairs(j + 2);
+            // Four terms of at most 8 * 255 fit in each signed word.
+            sums = _mm256_add_epi16(sums, _mm256_add_epi16(reduce(s, t), reduce(d, e)));
+        }
+        let packed = _mm256_madd_epi16(sums, _mm256_set1_epi16(1));
+        let halves = _mm_add_epi32(
+            _mm256_castsi256_si128(packed),
+            _mm256_extracti128_si256::<1>(packed),
+        );
+        let total = _mm_add_epi32(halves, _mm_shuffle_epi32::<0xb1>(halves));
+        result[y / 4] = _mm_cvtsi128_si32(total) as u32;
+        result[y / 4 + 1] = _mm_extract_epi32::<2>(total) as u32;
+    }
+    result
 }
 
 #[target_feature(enable = "avx2")]
@@ -1025,25 +1095,80 @@ fn forward([a, b, c, d]: Stripe) -> Stripe {
     ]
 }
 
+// For S = 2^shift and p = |coefficient| * factor, the one-third bias
+// gives floor((p + S/3) / S) = floor((floor(3p / S) + 1) / 3).
+// Tripling a forward coefficient fits in i16 (3 * 36 * 255 = 27540).
 #[target_feature(enable = "avx2")]
-fn quantize_rows(coeff: Stripe, q: Quant4) -> Stripe {
+fn quantize_rows<const RAW: bool>(coeff: Stripe, q: Quant4) -> (Stripe, u32) {
     let scale = |i: usize| _mm256_set1_epi32(i32::from(q.mul[i]) | (i32::from(q.mul[i + 1]) << 16));
     let weights = [scale(0), scale(1)];
-    let shift = _mm_cvtsi32_si128(q.shift as i32);
-    let bias = _mm256_set1_epi32((1 << q.shift) / 3);
-    std::array::from_fn(|i| {
-        let m = weights[i % 2];
+    let triple = |v| _mm256_add_epi16(v, _mm256_slli_epi16::<1>(v));
+    if RAW {
+        // The trellis needs the original coefficients and just one
+        // nonzero flag per block. Rows with the same parity share factors.
+        // A level survives iff 3p >= 2S, a multiple of 2^16.
+        let peak = |i: usize| {
+            let mag = _mm256_max_epi16(_mm256_abs_epi16(coeff[i]), _mm256_abs_epi16(coeff[i + 2]));
+            _mm256_mulhi_epi16(triple(mag), weights[i])
+        };
+        let threshold = _mm256_set1_epi16(1 << (q.shift - 15));
+        let zero = _mm256_cmpgt_epi16(threshold, _mm256_max_epi16(peak(0), peak(1)));
+        return (coeff, _mm256_movemask_epi8(zero) as u32);
+    }
+    // Doubling the factor fits in u16. The high product accounts for
+    // the first 15 shift bits. For n < 32768, floor(n * 21846 / 65536)
+    // is exactly floor(n / 3), since the reciprocal error is below 1/3.
+    let shift = _mm_cvtsi32_si128(q.shift as i32 - 15);
+    let levels = std::array::from_fn(|i| {
         let v = coeff[i];
-        let mag = _mm256_abs_epi16(v);
-        let lo = _mm256_mullo_epi16(mag, m);
-        let hi = _mm256_mulhi_epi16(mag, m);
-        let round = |p| _mm256_srl_epi32(_mm256_add_epi32(p, bias), shift);
-        let quant = _mm256_packs_epi32(
-            round(_mm256_unpacklo_epi16(lo, hi)),
-            round(_mm256_unpackhi_epi16(lo, hi)),
-        );
+        let m = _mm256_slli_epi16::<1>(weights[i % 2]);
+        let high = _mm256_mulhi_epu16(triple(_mm256_abs_epi16(v)), m);
+        let n = _mm256_add_epi16(_mm256_srl_epi16(high, shift), _mm256_set1_epi16(1));
+        let quant = _mm256_mulhi_epu16(n, _mm256_set1_epi16(21846));
         _mm256_sign_epi16(quant, v)
-    })
+    });
+    (levels, zero_mask(levels))
+}
+
+#[test]
+fn third_bias_and_raw_mask_match_the_full_transform_range() {
+    if !std::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    for shift in 15..=23 {
+        for factors in [[0, 13107, i16::MAX], [1, 8066, 5243], [2893, 16384, 8192]] {
+            let q = Quant4::new(factors, shift).unwrap();
+            // Exercise both signs and both parity classes. Only one
+            // row is active so an error cannot hide behind another row.
+            for row in 0..4 {
+                for mag in 0..=36 * 255 {
+                    let mut coeff = [[0i16; 16]; 4];
+                    let mut expected = coeff;
+                    for x in 0..16 {
+                        let factor = i32::from(factors[(row & 1) + (x & 1)]);
+                        let sign = if x & 2 == 0 { 1 } else { -1 };
+                        coeff[row][x] = (sign * mag) as i16;
+                        let level = (mag * factor + (1 << shift) / 3) >> shift;
+                        expected[row][x] = (sign * level) as i16;
+                    }
+                    // SAFETY: AVX2 was detected. Four vectors represent
+                    // exactly four rows of sixteen initialized i16 lanes.
+                    let (actual, zero, raw_zero) = unsafe {
+                        let rows = std::mem::transmute::<[[i16; 16]; 4], Stripe>(coeff);
+                        let (levels, mask) = quantize_rows::<false>(rows, q);
+                        let (_, raw) = quantize_rows::<true>(rows, q);
+                        (
+                            std::mem::transmute::<Stripe, [[i16; 16]; 4]>(levels),
+                            mask,
+                            raw,
+                        )
+                    };
+                    assert_eq!(actual, expected, "shift {shift}, magnitude {mag}");
+                    assert_eq!(zero, raw_zero, "shift {shift}, magnitude {mag}, row {row}");
+                }
+            }
+        }
+    }
 }
 
 #[target_feature(enable = "avx2")]
@@ -1084,7 +1209,12 @@ fn take_dc(row: &mut __m256i) -> [i32; 4] {
 }
 
 #[target_feature(enable = "avx2")]
-fn chroma_levels(src: &Chroma8, pred: &Chroma8, q: Quant4, out: &mut [Block; 4]) -> ([i32; 4], u8) {
+fn chroma_levels<const RAW: bool>(
+    src: &Chroma8,
+    pred: &Chroma8,
+    q: Quant4,
+    out: &mut [Block; 4],
+) -> ([i32; 4], u8) {
     // Each half contains the same row of a pair of horizontal blocks.
     let rows = |p: &Chroma8, i: usize| {
         _mm256_cvtepu8_epi16(_mm_set_epi64x(
@@ -1093,15 +1223,20 @@ fn chroma_levels(src: &Chroma8, pred: &Chroma8, q: Quant4, out: &mut [Block; 4])
         ))
     };
     let diff = std::array::from_fn(|i| _mm256_sub_epi16(rows(src, i), rows(pred, i)));
-    let mut coeff = transpose(forward(transpose(forward(diff))));
+    // The quantizer is symmetric in row and column. Leave the blocks
+    // transposed until a surviving level requires a raster-order output.
+    let mut coeff = forward(transpose(forward(diff)));
     let dc = take_dc(&mut coeff[0]);
-    let levels = quantize_rows(coeff, q);
-    let zero = zero_mask(levels);
+    let (output, zero) = quantize_rows::<RAW>(coeff, q);
+    if zero == u32::MAX {
+        return (dc, 0);
+    }
+    let output = transpose(output);
     let mut mask = 0;
     for (x, block) in out.iter_mut().enumerate() {
         if (zero >> (8 * x)) & 255 != 255 {
             mask |= 1 << x;
-            *block = unpack_block(levels, x);
+            *block = unpack_block(output, x);
         }
     }
     (dc, mask)
@@ -1127,22 +1262,22 @@ fn quantize<const RAW: bool>(
 ) -> u16 {
     let mut mask = 0;
     for y in (0..16).step_by(4) {
-        // Forward coefficients fit in i16 (6*6*255). Keep all 32 product
-        // bits until after adding the scalar quantizer's one-third bias.
-        let mut coeff = transpose(forward(transpose(forward(residual(src, pred, y)))));
+        let mut coeff = forward(transpose(forward(residual(src, pred, y))));
         if let Some(dc) = dc.as_deref_mut() {
             dc[y..y + 4].copy_from_slice(&take_dc(&mut coeff[0]));
         }
-        let [a, b, c, d] = quantize_rows(coeff, q);
-        let zero = zero_mask([a, b, c, d]);
-        let [a, b, c, d] = if RAW { coeff } else { [a, b, c, d] };
+        let (output, zero) = quantize_rows::<RAW>(coeff, q);
+        if zero == u32::MAX {
+            continue;
+        }
+        let output = transpose(output);
         for x in 0..4 {
             if (zero >> (8 * x)) & 255 == 255 {
                 continue;
             }
             let idx = (y / 8) * 8 + (y / 4 % 2) * 2 + x / 2 * 4 + x % 2;
             mask |= 1 << idx;
-            out[idx] = unpack_block([a, b, c, d], x);
+            out[idx] = unpack_block(output, x);
         }
     }
     mask

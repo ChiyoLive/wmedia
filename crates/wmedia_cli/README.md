@@ -23,7 +23,24 @@ wmedia input.mov --start 12 --duration 5 --mode zero --bitrate 4M -o target/zero
 
 默认使用 Recording 和 CRF 27。CRF 范围为 0 到 51，数值越小通常越清晰。Live 和 ZeroLatency 使用 ABR，默认 4 Mbps，可用整数 bps、`2500k` 或 `4M`。控制台显示的平均码率按 H.264 裸码流计算，不含 MP4 封装。短片实际码率可能偏离目标。
 
-编码参数取自 [mac-dev3](../wmedia_bench/presets/mac-dev3.json)，在 [preset.rs](src/preset.rs) 中手动配置。评测工具的[整机对照](../wmedia_bench/results/tracks_protocol.md#whole-machine-comparison)单独设置线程和切片。换预设时需重新与 bench 核对。这里的模式只控制编码决策，文件转码不测实时延迟。
+命令行预设在 [preset.rs](src/preset.rs) 中配置。Live 和 ZeroLatency 沿用 [mac-dev3](../wmedia_bench/presets/mac-dev3.json) 的策略。Recording 有自己的前视分组、参考帧和量化设置。评测工具的[整机对照](../wmedia_bench/results/tracks_protocol.md#whole-machine-comparison)单独配置编码器和线程，复测请先核对两边的参数。文件转码无法测出直播端到端延迟。
+
+## 录制与游戏细节
+
+默认 Recording 用 40 帧前视，GOP 最长 4 秒。编码器根据运动、重复帧和场景边界，决定是否插入一至三张连续的非参考 B 帧。P 帧最多使用四个短期参考，按实际帧距投影运动向量，用局部梯度修正分区预测，并复核跳过决策和较早的参考帧。
+
+快速横移和竖向滚屏时，编码器在缩小的亮度图上分别估算两种运动。长位移还要和附近的短位移竞争，降低重复图案造成的误判。检测到滚屏后，P 帧及 B 帧可以尝试更远的垂直参考位置。每个宏块仍独立决定使用哪个候选。
+
+在 CRF 12 至 44，编码器会检查 IDR 和跨过 B 帧的 P 帧。若运动对齐后局部亮度相近，细节却不相关，编码器可以借用一至两张邻帧的信息调整参考帧的亮度，并在独立噪声较强时调整组内分配。每张邻帧单独检查。抽样会尝试保护重复纹理和固定字幕，仍可能漏掉极小的图案。调整后的编码目标保留输入的色度，前视长度不变。
+
+`--tune game` 会进一步保护后续画面反复使用的细节，按局部对比度和 QP 调整亮度系数权重，并提高 B 帧划分小分区的代价。它会同时改变画质和码率。可以先用默认设置，再对同一素材比较两种输出。
+
+```sh
+wmedia input.mp4 --mode recording --crf 27 --slices 4 -o target/recording.mp4
+wmedia input.mp4 --mode recording --tune game --crf 27 --slices 4 -o target/game.mp4
+```
+
+旧参数 `--recording-game` 与 `--tune game` 等效，两者不能同时使用。Live 和 ZeroLatency 都不接受这些选项。参见 [Windows 同核对照和适用范围](windows_recording.md)。
 
 ## 切片与 Windows 线程调度
 

@@ -40,6 +40,78 @@ fn check(encoder: &mut H264Encoder, n: i64, idr: bool) -> usize {
 }
 
 #[test]
+fn recording_weights_follow_mode_and_reference_layout() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let mut e = H264Encoder::high(
+        size(),
+        time(),
+        time(),
+        30,
+        RateControl::Crf(25),
+        CodingTools {
+            entropy: Entropy::Cabac,
+            ..Default::default()
+        },
+        1.try_into().unwrap(),
+    )
+    .unwrap();
+    e.set_encoding_mode(EncodingMode::Live).unwrap();
+    e.set_b_frames(true).unwrap();
+    let live = e.stream().clone();
+    e.set_encoding_mode(EncodingMode::Recording).unwrap();
+    let flat = e.stream().clone();
+    assert_ne!(live.codec.init_data, flat.codec.init_data);
+    e.set_max_b_frames(3).unwrap();
+    e.set_b_pyramid(true).unwrap();
+    assert_ne!(e.stream().codec.init_data, flat.codec.init_data);
+    e.set_b_pyramid(false).unwrap();
+    assert_eq!(e.stream().codec.init_data, flat.codec.init_data);
+    e.reset().unwrap();
+    assert_eq!(e.stream().codec.init_data, flat.codec.init_data);
+    e.set_encoding_mode(EncodingMode::Live).unwrap();
+    assert_eq!(e.stream().codec.init_data, live.codec.init_data);
+}
+
+#[test]
+fn game_detail_requires_local_trellis_and_recording_rdo() {
+    use wmedia_h264_enc::{CodingTools, Entropy};
+    let tools = CodingTools {
+        entropy: Entropy::Cabac,
+        variance_aq: true,
+        mode_decision: true,
+        subpixel: true,
+    };
+    for mode in [EncodingMode::Live, EncodingMode::Recording] {
+        let mut enc = H264Encoder::high(
+            size(),
+            time(),
+            time(),
+            60,
+            RateControl::Crf(27),
+            tools,
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        enc.set_encoding_mode(mode).unwrap();
+        let original = enc.tuning();
+        let mut policy = original;
+        policy.inter8_rate = 19;
+        policy.game_detail = true;
+        policy.local_trellis = true;
+        assert!(enc.set_tuning(policy).is_err());
+        enc.set_rdo(true).unwrap();
+        policy.local_trellis = false;
+        assert!(enc.set_tuning(policy).is_err());
+        assert_eq!(enc.tuning(), original);
+        policy.local_trellis = true;
+        assert_eq!(
+            enc.set_tuning(policy).is_ok(),
+            mode == EncodingMode::Recording
+        );
+    }
+}
+
+#[test]
 fn queued_controls_survive_full_and_do_not_rewrite_earlier_frames() {
     for mode in [EncodingMode::Live, EncodingMode::Recording] {
         let mut enc = open(
@@ -1143,6 +1215,12 @@ fn p_capacity_and_reordering_publish_independent_stream_snapshots() {
     assert_ne!(b.codec.init_data, dual.codec.init_data);
     e.set_p_references(PReferences::One).unwrap();
     assert!(std::sync::Arc::ptr_eq(&b, e.stream()));
+    // Changing buffering with reordering still enabled must update the
+    // weighted-prediction syntax in the PPS, even for a single reference.
+    e.set_encoding_mode(EncodingMode::Live).unwrap();
+    assert_ne!(b.codec.init_data, e.stream().codec.init_data);
+    e.set_encoding_mode(EncodingMode::Recording).unwrap();
+    assert_eq!(b.codec.init_data, e.stream().codec.init_data);
     e.set_b_frames(false).unwrap();
     assert_eq!(e.stream().codec.init_data, original.codec.init_data);
     e.set_p_references(PReferences::Two).unwrap();

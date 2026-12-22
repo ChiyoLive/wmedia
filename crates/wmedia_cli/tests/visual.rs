@@ -30,6 +30,51 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn game_tune_is_recording_only_and_legacy_spelling_matches() {
+    let dir = Scratch::new("recording-game");
+    for mode in ["zero", "live"] {
+        let result = dir.run(&["--recording-game", "--mode", mode, "unused.y4m", "out.264"]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--recording-game requires"));
+        let result = dir.run(&["--tune", "game", "--mode", mode, "unused.y4m", "out.264"]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--tune requires"));
+    }
+    let help = dir.run(&["--help"]);
+    let usage = String::from_utf8_lossy(&help.stdout);
+    assert!(usage.contains("--tune") && !usage.contains("--recording-game"));
+    let raw: Vec<u8> = (0..64 * 64 * 3 / 2 * 12)
+        .map(|i| ((i * 17 + i / 64 + i / 6144) % 251) as u8)
+        .collect();
+    fs::write(dir.0.join("input.yuv"), raw).unwrap();
+    for (flag, out) in [
+        ("--recording-game", "game.264"),
+        ("--mode=recording", "default.264"),
+    ] {
+        let result = dir.run(&["--raw", "64x64@60", flag, "input.yuv", out]);
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("12 frames written"));
+    }
+    let result = dir.run(&[
+        "--raw",
+        "64x64@60",
+        "--tune",
+        "game",
+        "input.yuv",
+        "tuned.264",
+    ]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        fs::read(dir.0.join("game.264")).unwrap(),
+        fs::read(dir.0.join("tuned.264")).unwrap()
+    );
+    assert_ne!(
+        fs::read(dir.0.join("game.264")).unwrap(),
+        fs::read(dir.0.join("default.264")).unwrap()
+    );
+}
+
+#[test]
 fn padded_i420_matches_y4m_and_drains_short_clips() {
     let dir = Scratch::new("short");
     let mut y4m = b"YUV4MPEG2 W66 H64 F30000:1001 Ip C420jpeg\n".to_vec();

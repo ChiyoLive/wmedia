@@ -1,6 +1,8 @@
 //! Bounded display-order analysis shared by streaming and recording.
 use super::{Analysis, Error, Frame, H264Encoder, Output, Packet, Slice, Video, Yuv420p};
 use std::collections::VecDeque;
+mod temporal;
+pub(crate) use temporal::Adjusted;
 mod tree;
 pub(crate) use tree::MotionPath;
 pub use tree::{InputAnalyzer, PreparedFrame};
@@ -89,8 +91,28 @@ struct Preview {
     hist: [u16; 16],
 }
 
+// Centered sums scaled by the number of samples. The products of
+// variances can exceed i64 even on the small preview grid.
+struct Moments {
+    first: i64,
+    second: i64,
+    covariance: i64,
+}
+
+impl Moments {
+    fn correlated(&self, numerator: i128, denominator: i128) -> bool {
+        self.covariance > 0
+            && denominator * i128::from(self.covariance).pow(2)
+                >= numerator * i128::from(self.first) * i128::from(self.second)
+    }
+}
+
 impl Preview {
     fn new(input: &Frame<Yuv420p>) -> Self {
+        Self::sample(input, false)
+    }
+
+    fn sample(input: &Frame<Yuv420p>, stagger: bool) -> Self {
         let frame = input.view();
         let y = frame.plane(0).expect("I420 luma");
         let size = frame.size();
@@ -98,8 +120,19 @@ impl Preview {
         let height = size.height.get() as usize;
         let mut hist = [0; 16];
         let luma = std::array::from_fn(|i| {
-            let x = ((2 * (i % W) + 1) * width / (2 * W)).min(width - 2);
-            let row = ((2 * (i / W) + 1) * height / (2 * H)).min(height - 2);
+            let (x, row) = if stagger {
+                // Jitter within each cell. Repeating lines or glyphs can
+                // alias with a grid that always samples the cell center.
+                (
+                    (i % W * 32 + (i / W * 17 + i % W * 7) % 32) * (width - 1) / (W * 32),
+                    (i / W * 32 + i * 11 % 32) * (height - 1) / (H * 32),
+                )
+            } else {
+                (
+                    ((2 * (i % W) + 1) * width / (2 * W)).min(width - 2),
+                    ((2 * (i / W) + 1) * height / (2 * H)).min(height - 2),
+                )
+            };
             let pos = row * y.stride + x;
             let pair = |k: usize| u16::from(y.data[k]) + u16::from(y.data[k + 1]);
             let avg = ((pair(pos) + pair(pos + y.stride) + 2) / 4) as u8;
@@ -116,6 +149,20 @@ impl Preview {
             .map(|(a, b)| u32::from(a.abs_diff(*b)))
             .sum::<u32>()
             / (W * H) as u32
+    }
+
+    fn moving_between(&self, past: &Self, next: &Self, floor: u32, recording: bool) -> bool {
+        if past.distance(self) > floor && self.distance(next) > floor {
+            return true;
+        }
+        // The mean rounds down. A small object can move on both steps
+        // yet register as still on one of them. Compare actual samples
+        // for the net change too, excluding a return to the old picture.
+        recording
+            && floor == 0
+            && past.luma != self.luma
+            && self.luma != next.luma
+            && past.luma != next.luma
     }
 
     // Measure local gradients at the preview positions in the current
@@ -159,6 +206,33 @@ impl Preview {
         change > W * H && self.distance(other) > 32
     }
 
+    fn moments(&self, next: &Self) -> Moments {
+        let (mut a, mut b, mut aa, mut bb, mut ab) = (0i64, 0i64, 0i64, 0i64, 0i64);
+        for (&x, &y) in self.luma.iter().zip(&next.luma) {
+            let (x, y) = (i64::from(x), i64::from(y));
+            a += x;
+            b += y;
+            aa += x * x;
+            bb += y * y;
+            ab += x * y;
+        }
+        let n = (W * H) as i64;
+        Moments {
+            first: n * aa - a * a,
+            second: n * bb - b * b,
+            covariance: n * ab - a * b,
+        }
+    }
+
+    // A global gain or offset can move most of the histogram while
+    // preserving the layout. Require texture in both pictures and at
+    // least 85% of the variance explained by an affine luma mapping.
+    fn exposure_change(&self, next: &Self) -> bool {
+        let n = (W * H) as i64;
+        let m = self.moments(next);
+        m.first.min(m.second) >= n * n * 32 && m.correlated(17, 20)
+    }
+
     // A new layout can have the same histogram. Require a stable successor
     // in the same control interval to distinguish it from a flash or pan.
     fn settled_cut(&self, current: &Self, next: Option<&Entry>) -> bool {
@@ -169,13 +243,34 @@ impl Preview {
 
     // A cut with similar histograms changes the layout in both directions.
     // Require an isolated jump, allowing some motion in the new scene.
-    fn layout_cut(&self, prior: Option<&Self>, current: &Self, next: &Self) -> bool {
+    fn layout_cut(
+        &self,
+        prior: Option<&Self>,
+        current: &Self,
+        next: &Self,
+        sources: Option<(&Frame<Yuv420p>, &Frame<Yuv420p>)>,
+    ) -> bool {
         let jump = self.distance(current);
-        if jump < LARGE_CHANGE
-            || current.distance(next) * 3 > jump
-            || prior.is_some_and(|p| p.distance(self) * 2 > jump)
-            || self.cut(current)
-        {
+        if jump < 10 || self.cut(current) {
+            return false;
+        }
+        let isolated = jump >= LARGE_CHANGE
+            && current.distance(next) * 3 <= jump
+            && prior.is_none_or(|p| p.distance(self) * 2 <= jump);
+        // Allow dim cuts in Recording CRF. Across the cut, positive
+        // correlation must be below 0.2. On either side a third of
+        // the variance must still be explained by the adjacent frame.
+        let disconnected = sources.is_some()
+            && prior.is_some()
+            && !self.moments(current).correlated(1, 25)
+            && {
+                let after = current.moments(next);
+                after.correlated(1, 3)
+                    && (isolated
+                        || after.first.max(after.second) <= 2 * after.first.min(after.second))
+            }
+            && prior.is_some_and(|p| p.moments(self).correlated(1, 3));
+        if !isolated && !disconnected {
             return false;
         }
         // Discount global exposure steps. A flash returning to the old
@@ -186,7 +281,7 @@ impl Preview {
             .zip(&current.luma)
             .map(|(&a, &b)| i32::from(a) - i32::from(b))
             .sum();
-        if bias.unsigned_abs() * 2 > jump * (W * H) as u32 {
+        if !disconnected && bias.unsigned_abs() * 2 > jump * (W * H) as u32 {
             return false;
         }
         // Reject abrupt pans when a small translation explains most of
@@ -205,6 +300,12 @@ impl Preview {
                     return false;
                 }
             }
+        }
+        // Confirm only a surviving candidate against the source frames.
+        if let Some((before, after)) = sources {
+            let a = Self::sample(before, true);
+            let b = Self::sample(after, true);
+            return !a.moments(&b).correlated(1, 25);
         }
         true
     }
@@ -230,7 +331,9 @@ pub(super) struct Lookahead {
     last_pts: Option<i64>,
     earlier_pts: Option<i64>,
     // A published plan and the number of B pictures yet to emit.
-    pending: Option<(crate::dpb::Group, usize)>,
+    // Group, remaining B pictures and the QP credit of their anchor.
+    pending: Option<(crate::dpb::Group, usize, i8)>,
+    target: temporal::Target,
     max_b: usize,
     tree: Option<tree::Tree>,
     deferred: Option<tree::AnalysisOptions>,
@@ -257,6 +360,13 @@ impl Lookahead {
         }
     }
 
+    fn motion_groups(&self, policy: &crate::Tuning) -> bool {
+        self.mode == EncodingMode::Recording
+            && self.max_b == 3
+            && self.tree.is_some()
+            && policy.groups.motion_groups
+    }
+
     pub fn push(
         &mut self,
         prepared: PreparedFrame,
@@ -281,6 +391,7 @@ impl Lookahead {
                     tail.next().map(|e| &e.preview),
                     &current.preview,
                     &preview,
+                    plan.then_some((&old.frame, &current.frame)),
                 )
             {
                 current.force = true;
@@ -289,6 +400,7 @@ impl Lookahead {
                 }
             }
         }
+        let costs = plan && !self.motion_groups(tuning);
         let analysis = self
             .tree
             .as_mut()
@@ -299,7 +411,7 @@ impl Lookahead {
                         .queue
                         .back()
                         .is_none_or(|last| last.preview.cut(&preview));
-                let max_b = if plan { self.max_b } else { 0 };
+                let max_b = if costs { self.max_b } else { 0 };
                 let options = tree::AnalysisOptions {
                     boundary,
                     max_b,
@@ -493,6 +605,99 @@ impl Lookahead {
         false
     }
 
+    // A held frame in a moving sequence makes the coarse link field
+    // less reliable, especially on repeating patterns. Allow more long
+    // paths for this decision only. Stop at the next control boundary.
+    fn cadence_limits(
+        &self,
+        mut groups: crate::tuning::GroupTuning,
+        remaining: u32,
+    ) -> crate::tuning::GroupTuning {
+        use crate::tuning::PanLimit;
+        if let Some(PanLimit::AnchorPath {
+            ref mut percent, ..
+        }) = groups.pan_limit
+            && self
+                .queue
+                .iter()
+                .zip(self.queue.iter().skip(1))
+                .take(remaining.min(8) as usize)
+                .take_while(|(a, b)| !b.force && b.rate.is_none() && !a.preview.cut(&b.preview))
+                .any(|(a, b)| a.preview.luma == b.preview.luma)
+        {
+            *percent = percent.saturating_mul(2).min(100);
+        }
+        groups
+    }
+
+    // A single B still needs the normal motion and pan checks in emit.
+    // Longer groups validate the entire interval here. A cut at the
+    // fourth step can invalidate three B pictures but leave two usable.
+    fn motion_group(&self, remaining: u32, groups: crate::tuning::GroupTuning) -> usize {
+        let Some(old) = &self.previous else {
+            return 1;
+        };
+        if remaining < 2 || self.queue.len() < 3 {
+            return 1;
+        }
+        let floor = u32::from(groups.motion_floor);
+        let mut last = old;
+        let mut repeats = 0;
+        let mut moving = 0;
+        let mut gentle = floor == 0;
+        let mut continuous = false;
+        let mut pair = false;
+        for (i, entry) in self
+            .queue
+            .iter()
+            .take(remaining.min(3) as usize + 1)
+            .enumerate()
+        {
+            if entry.force
+                || entry.rate.is_some()
+                || last.cut(&entry.preview)
+                || old.cut(&entry.preview)
+            {
+                break;
+            }
+            let change = last.distance(&entry.preview);
+            let same = last.luma == entry.preview.luma;
+            repeats += usize::from(same);
+            moving += usize::from(change > floor);
+            gentle &= !same && change <= 1;
+            if i == 1 {
+                // The first two steps can move even if the mean rounded
+                // to zero. The later steps must exceed the floor.
+                continuous =
+                    moving == 2 || (floor == 0 && repeats == 0 && old.luma != entry.preview.luma);
+            } else if i > 1 {
+                continuous &= change > floor;
+            }
+            last = &entry.preview;
+            if i == 2 {
+                // A B B C in display order. Both copies can use both
+                // anchors without displacing the following distinct frame.
+                pair = repeats == 1
+                    && (floor == 0 || moving == 2)
+                    && self.queue[0].preview.luma == self.queue[1].preview.luma;
+            } else if i == 3 {
+                let cadence = repeats == 2 && moving == 2;
+                // For a slow fade or a small moving object even the
+                // unrounded changes can be too small for reliable vectors.
+                if (cadence || gentle || (continuous && tree::consistent_motion(&self.queue)))
+                    && tree::group_limit(&self.queue, 3, remaining, groups) == 3
+                {
+                    return 3;
+                }
+            }
+        }
+        if pair && tree::group_limit(&self.queue, 2, remaining, groups) == 2 {
+            2
+        } else {
+            1
+        }
+    }
+
     fn emit(&mut self, encoder: &mut H264Encoder) -> Result<Output<Packet<Video>>, Error> {
         if !encoder.finished && !self.full() {
             return Ok(Output::NeedInput);
@@ -533,8 +738,11 @@ impl Lookahead {
         {
             search.intra_probe = None;
         }
-        if let Some((group, remaining)) = self.pending {
+        if let Some((group, remaining, credit)) = self.pending {
             use crate::Branch;
+            // The sibling can be coded in parallel. Give both pictures
+            // the same adjustment even when the second one is retried.
+            let origin = origin - credit;
             // Decode P4, reference B2, B1, B3. Ownership moves only after
             // the packet fits VBV. Retain each original DTS slot in order.
             let (branch, index, distance) = if encoder.pyramid && group.count == 3 {
@@ -593,14 +801,17 @@ impl Lookahead {
             {
                 tree.input.spare = entry.analysis;
             }
-            self.pending = (remaining > 1).then_some((group, remaining - 1));
+            self.pending = (remaining > 1).then_some((group, remaining - 1, credit));
             return Ok(Output::Ready(packet));
         }
         let future = self.queue.get(1);
         let live = encoder.rdo == Some(EncodingMode::Live) && encoder.rate.is_abr();
         let transitions = live && policy.live_transitions;
         let changed = self.previous.as_ref().is_some_and(|p| {
-            p.cut(&head.preview) || (transitions && p.settled_cut(&head.preview, future))
+            // A compensated P can bridge the exposure change. Keep the
+            // original boundary for B groups and temporal propagation.
+            (p.cut(&head.preview) && !(encoder.weighted_p && p.exposure_change(&head.preview)))
+                || (transitions && p.settled_cut(&head.preview, future))
         });
         // A one-frame flash returns to the old scene. Keep the old anchor
         // through the flash so its falling edge cannot trigger another IDR.
@@ -661,8 +872,19 @@ impl Lookahead {
         } else {
             u32::from(policy.groups.reuse_distance)
         };
-        // B prediction needs motion on both sides. A quiet or duplicated
-        // neighbour is cheaper to represent by copying the adjacent anchor.
+        // Limit temporal target adjustment to Recording CRF with
+        // local trellis and a single reference level. A group is never
+        // formed across an intra request, a rate step or a scene change.
+        let share = recording && encoder.reordered && !encoder.pyramid && policy.local_trellis;
+        let motion_groups = recording && self.motion_groups(&policy);
+        let (groups, span) = if motion_groups && !idr && !flash {
+            let groups = self.cadence_limits(policy.groups, remaining);
+            (groups, self.motion_group(remaining, groups))
+        } else {
+            (policy.groups, 1)
+        };
+        let maximum = if motion_groups { span } else { self.max_b };
+        // An isolated repeat is cheaper to represent by copying its anchor.
         // Never exchange pictures across an IDR, flash, cut or rate step.
         if encoder.reordered
             && encoder
@@ -675,18 +897,24 @@ impl Lookahead {
             && let Some(next) = future
             && !next.force
             && next.rate.is_none()
-            && head.preview.distance(&next.preview) > motion_floor
             && !head.preview.cut(&next.preview)
             && let Some(old) = &self.previous
-            && old.distance(&head.preview) > motion_floor
+            && (span > 1
+                || head
+                    .preview
+                    .moving_between(old, &next.preview, motion_floor, recording))
             && !old.cut(&next.preview)
             && (!transitions
                 || (old.distance(&head.preview) < LARGE_CHANGE
                     && head.preview.distance(&next.preview) < LARGE_CHANGE))
-            && let limit = tree::group_limit(&self.queue, self.max_b, remaining, policy.groups)
+            && let limit = if span > 1 {
+                span
+            } else {
+                tree::group_limit(&self.queue, maximum, remaining, groups)
+            }
             && limit > 0
         {
-            let mut count = 1;
+            let mut count = span;
             // A future anchor moves ahead of its disposable pictures.
             // Never span a rate change, forced cut, flash or stationary pair.
             while count < limit.min(remaining as usize) {
@@ -718,7 +946,7 @@ impl Lookahead {
             // With two short-term references a paired P can predict
             // past the coarser anchor. Reference B pictures consume a
             // frame_num but do not advance this alternating P policy.
-            let anchor_offset = if recording && self.moving_gop {
+            let anchor_offset = if recording && self.moving_gop && span == 1 {
                 policy.qp.paired_p[usize::from(!encoder.dpb.recent_even)]
             } else {
                 0
@@ -741,6 +969,24 @@ impl Lookahead {
             let path = search
                 .temporal_seed
                 .then(|| MotionPath::new(&self.queue, count));
+            let target = if share {
+                self.target.anchor(
+                    &next.frame,
+                    &self.queue[count - 1].frame,
+                    count.checked_sub(2).map(|i| &self.queue[i].frame),
+                    encoder.rate.crf().expect("Recording CRF"),
+                )
+            } else {
+                None
+            };
+            let budget = target.as_ref().and_then(|a| a.budget);
+            let credit = budget.map_or(0, |b| b.b_credit);
+            // Keep an already coarser paired P quantizer.
+            let anchor_offset = if budget.is_some() {
+                anchor_offset.max(2)
+            } else {
+                anchor_offset
+            };
             let mut packet = encoder.encode(
                 &next.frame,
                 &next.analysis.activity,
@@ -748,6 +994,7 @@ impl Lookahead {
                 origin + anchor_offset,
                 group.future.0,
                 Analysis::Anchor {
+                    target: target.as_ref(),
                     following_b: (encoder.parallel_b
                         && encoder.feedback.target.is_none()
                         && encoder.executor.supports_pair())
@@ -770,7 +1017,7 @@ impl Lookahead {
                 tree.input.spare = anchor.analysis;
             }
             self.previous = Some(anchor.preview);
-            self.pending = Some((group, count));
+            self.pending = Some((group, count, credit));
             return Ok(Output::Ready(packet));
         }
         let mut feedback_delta = if live && idr && encoder.last_qp.is_none() {
@@ -899,6 +1146,33 @@ impl Lookahead {
             offset = encoder.rate.still_offset(&head.frame.view());
         }
         let path = (search.temporal_seed && !idr).then(|| MotionPath::new(&self.queue, 0));
+        let target = if share && idr && remaining > 0 {
+            self.queue
+                .get(1)
+                .filter(|e| !e.force && e.rate.is_none() && !head.preview.cut(&e.preview))
+                .and_then(|e| {
+                    self.target.anchor(
+                        &head.frame,
+                        &e.frame,
+                        self.queue
+                            .get(2)
+                            .filter(|q| {
+                                remaining > 1
+                                    && !q.force
+                                    && q.rate.is_none()
+                                    && !head.preview.cut(&q.preview)
+                                    && !e.preview.cut(&q.preview)
+                            })
+                            .map(|q| &q.frame),
+                        encoder.rate.crf().expect("Recording CRF"),
+                    )
+                })
+        } else {
+            None
+        };
+        if target.as_ref().is_some_and(|a| a.budget.is_some()) {
+            offset += 4;
+        }
         let mut packet = match encoder.encode(
             &head.frame,
             &head.analysis.activity,
@@ -907,6 +1181,7 @@ impl Lookahead {
             if idr { 0 } else { encoder.position },
             Analysis::Anchor {
                 following_b: None,
+                target: target.as_ref(),
                 search,
                 feedback_delta,
                 path: path.as_ref(),
@@ -981,6 +1256,7 @@ impl H264Encoder {
                 moving_gop: false,
                 next_rate: None,
                 pending: None,
+                target: temporal::Target::default(),
                 max_b: 1,
                 tree: None,
                 deferred: None,
@@ -988,6 +1264,9 @@ impl H264Encoder {
                 earlier_pts: None,
             })
         });
+        if self.weighted_p != self.use_weights(self.reordered, self.pyramid) {
+            self.publish_layout(self.reordered, self.pyramid, self.p_references)?;
+        }
         Ok(())
     }
 
@@ -1130,6 +1409,35 @@ impl H264Encoder {
 }
 
 #[test]
+fn accumulated_motion_does_not_bridge_repeats_or_a_positive_floor() {
+    let a = Preview {
+        luma: [80; W * H],
+        hist: [0; 16],
+    };
+    let mut b = Preview {
+        luma: a.luma,
+        hist: a.hist,
+    };
+    let mut c = Preview {
+        luma: a.luma,
+        hist: a.hist,
+    };
+    b.luma[..W * H / 2].fill(81);
+    c.luma[..W * H / 2].fill(82);
+    assert_eq!([a.distance(&b), b.distance(&c), a.distance(&c)], [0, 0, 1]);
+    assert!(b.moving_between(&a, &c, 0, true));
+    assert!(!b.moving_between(&a, &c, 0, false));
+    assert!(!b.moving_between(&a, &c, 1, true));
+    assert!(!b.moving_between(&a, &a, 0, true));
+    assert!(!a.moving_between(&a, &c, 0, true));
+    assert!(!c.moving_between(&a, &c, 0, true));
+    c.luma[1..].fill(80);
+    assert_eq!(a.distance(&c), 0);
+    assert!(b.moving_between(&a, &c, 0, true));
+    assert!(!b.moving_between(&a, &c, 0, false));
+}
+
+#[test]
 fn recording_layout_cut_rejects_translation_exposure_and_continuous_motion() {
     let preview = |sample: fn(usize, usize) -> u8| {
         let mut hist = [0; 16];
@@ -1147,11 +1455,72 @@ fn recording_layout_cut_rejects_translation_exposure_and_continuous_motion() {
     for candidate in [&pan, &exposure] {
         assert!(old.distance(candidate) >= LARGE_CHANGE);
         assert!(!old.cut(candidate));
-        assert!(!old.layout_cut(None, candidate, candidate));
+        assert!(!old.layout_cut(None, candidate, candidate, None));
     }
-    assert!(old.layout_cut(None, &new, &new));
-    assert!(!old.layout_cut(Some(&pan), &new, &new));
-    assert!(!old.layout_cut(None, &new, &pan));
+    assert!(old.layout_cut(None, &new, &new, None));
+    assert!(!old.layout_cut(Some(&pan), &new, &new, None));
+    assert!(!old.layout_cut(None, &new, &pan, None));
+
+    let dark = preview(|x, _| 16 + (x % 8) as u8 * 8);
+    let bright = preview(|x, _| 132 + (x % 8) as u8 * 12);
+    assert!(dark.cut(&bright));
+    assert!(dark.exposure_change(&bright));
+    assert!(bright.exposure_change(&dark));
+    assert!(!dark.exposure_change(&preview(|x, _| 196 - (x % 8) as u8 * 8)));
+    assert!(!dark.exposure_change(&preview(|_, y| 132 + (y % 8) as u8 * 12)));
+    assert!(!preview(|_, _| 16).exposure_change(&preview(|_, _| 220)));
+}
+
+#[test]
+fn recording_checks_dim_cuts_and_rejects_preview_aliasing() {
+    use wmedia_core::FramePool;
+    let size = Video {
+        width: (W as u32 * 8).try_into().unwrap(),
+        height: (H as u32 * 8).try_into().unwrap(),
+    };
+    let mut pool = FramePool::<Yuv420p>::new(size, 4).unwrap();
+    let mut make = |seed: u32, amplitude: u8, alias: bool| {
+        let mut picture = pool.try_acquire().unwrap();
+        let (y, stride) = picture.plane_mut(0).unwrap();
+        let mut state = seed;
+        for i in 0..W * H {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let delta = if state >> 31 == 0 {
+                -i16::from(amplitude)
+            } else {
+                i16::from(amplitude)
+            };
+            for dy in 0..8 {
+                for dx in 0..8 {
+                    let pos = (i / W * 8 + dy) * stride + i % W * 8 + dx;
+                    let flip =
+                        alias && state & 1 != 0 && (4..6).contains(&dx) && (4..6).contains(&dy);
+                    y[pos] = (96 + if flip { -delta } else { delta }) as u8;
+                }
+            }
+        }
+        picture.freeze()
+    };
+    let a = make(12, 19, false);
+    let b = make(9837, 19, false);
+    let old = Preview::new(&a);
+    let new = Preview::new(&b);
+    assert!((10..LARGE_CHANGE).contains(&old.distance(&new)));
+    assert!(!old.layout_cut(Some(&old), &new, &new, None));
+    assert!(old.layout_cut(Some(&old), &new, &new, Some((&a, &b))));
+    assert!(!old.layout_cut(None, &new, &new, Some((&a, &b))));
+    assert!(!old.layout_cut(Some(&old), &new, &old, Some((&a, &b))));
+    let faint = make(9837, 5, false);
+    assert!(!old.layout_cut(Some(&old), &new, &Preview::new(&faint), Some((&a, &b))));
+
+    // Change only the centered samples. The rest of the frame is still.
+    drop(faint);
+    let a = make(12, 48, false);
+    let old = Preview::new(&a);
+    let c = make(12, 48, true);
+    let grid = Preview::new(&c);
+    assert!(old.layout_cut(Some(&old), &grid, &grid, None));
+    assert!(!old.layout_cut(Some(&old), &grid, &grid, Some((&a, &c))));
 }
 
 #[test]
@@ -1277,6 +1646,25 @@ fn cadence_requires_two_motion_repeat_pairs_inside_one_interval() {
         );
     }
     assert!(look.repeat_cadence(min));
+    use crate::tuning::{GroupTuning, PanLimit};
+    let limit = |percent| {
+        Some(PanLimit::AnchorPath {
+            percent,
+            pixels: 24.try_into().unwrap(),
+        })
+    };
+    let groups = GroupTuning {
+        pan_limit: limit(6),
+        ..Default::default()
+    };
+    assert_eq!(look.cadence_limits(groups, 1).pan_limit, limit(6));
+    assert_eq!(look.cadence_limits(groups, 2).pan_limit, limit(12));
+    look.queue[2].rate = Some(500_000);
+    assert_eq!(look.cadence_limits(groups, 5).pan_limit, limit(6));
+    look.queue[2].rate = None;
+    look.queue[2].force = true;
+    assert_eq!(look.cadence_limits(groups, 5).pan_limit, limit(6));
+    look.queue[2].force = false;
     assert!(!look.repeat_cadence(std::num::NonZeroU8::new(7).unwrap()));
     look.queue[3].force = true;
     assert!(!look.repeat_cadence(min));

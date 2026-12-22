@@ -15,7 +15,8 @@ pub(super) static TABLE: DspFns = DspFns {
     luma: predict,
     chroma,
     chroma_mb: Some(chroma_mb),
-    chroma_levels,
+    chroma_levels: chroma_levels::<false>,
+    chroma_candidates: chroma_levels::<true>,
     intra16_levels,
     predict_mb,
     cost_mb,
@@ -1327,7 +1328,7 @@ fn intra16_levels(
     (dc, mask)
 }
 
-fn chroma_levels(
+fn chroma_levels<const RAW: bool>(
     a: &Chroma8,
     b: &Chroma8,
     q: super::Quant4,
@@ -1336,7 +1337,7 @@ fn chroma_levels(
     let mut dc = [0; 4];
     // SAFETY: the table is selected only after NEON detection. Two
     // pairs cover the four 4×4 tiles of the supplied 8×8 arrays.
-    let mask = unsafe { quant_mb::<false, _, _>(a, b, q, out, Some(&mut dc)) };
+    let mask = unsafe { quant_mb::<RAW, _, _>(a, b, q, out, Some(&mut dc)) };
     (dc, mask as u8)
 }
 

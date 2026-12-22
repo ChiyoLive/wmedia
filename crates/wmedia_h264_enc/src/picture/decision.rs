@@ -47,8 +47,93 @@ pub(super) struct Decision<'a> {
 
 // Whole-block winner, zero, predictor, four adjacent quarter samples,
 // five shared hints and up to two vectors per quadrant. P_Skip is
-// either zero or the whole-block predictor.
-pub(super) const MAX_CANDIDATES: usize = 3 + 4 + 5 + 2 * 4;
+// either zero or the whole-block predictor. Recording adds at most
+// six spatial and six temporal projections, plus four fitted offsets.
+pub(super) const MAX_CANDIDATES: usize = 3 + 4 + 5 + 2 * 4 + 12 + 4;
+
+// Fit source - prediction = grad(prediction) · displacement to the
+// inner 6×6 samples. Central differences stay inside the 8×8 quadrant.
+// Return two numerators and their common positive denominator.
+fn gradient_fit<'a>(
+    src: &Luma16,
+    quadrant: usize,
+    row: impl Fn(usize) -> &'a [u8],
+) -> (i64, i64, i64) {
+    let (bx, by) = (quadrant % 2 * 8, quadrant / 2 * 8);
+    // Sum each column independently so the compiler can vectorize the fit.
+    let (mut xx, mut xy, mut yy, mut xt, mut yt) = ([0; 6], [0; 6], [0; 6], [0; 6], [0; 6]);
+    for j in 1..7 {
+        let (upper, middle, lower) = (row(j - 1), row(j), row(j + 1));
+        for k in 1..7 {
+            let dx = i32::from(middle[k + 1]) - i32::from(middle[k - 1]);
+            let dy = i32::from(lower[k]) - i32::from(upper[k]);
+            let err = i32::from(src[by + j][bx + k]) - i32::from(middle[k]);
+            xx[k - 1] += dx * dx;
+            xy[k - 1] += dx * dy;
+            yy[k - 1] += dy * dy;
+            xt[k - 1] += dx * err;
+            yt[k - 1] += dy * err;
+        }
+    }
+    let [xx, xy, yy, xt, yt] = [xx, xy, yy, xt, yt].map(|x| x.into_iter().sum::<i32>());
+    // Regularize flat and one-dimensional patches. Each sum is at most
+    // 36 * 255² in magnitude. Widen before forming the determinant.
+    let [xx, xy, yy, xt, yt] = [xx, xy, yy, xt, yt].map(i64::from);
+    let prior = 64 + (xx + yy) / 64;
+    let (xx, yy) = (xx + prior, yy + prior);
+    (yy * xt - xy * yt, xx * yt - xy * xt, xx * yy - xy * xy)
+}
+
+// Fit a correction on already interpolated pixels. A two-sample gradient
+// baseline gives eight quarter-sample units. Slightly overstep to offset
+// attenuation of sharp features by interpolation. The normal motion
+// comparison still prices and validates every proposed vector.
+fn refine_interpolated(src: &Luma16, pred: &Luma16, quadrant: usize, seed: Mv) -> Mv {
+    let (bx, by) = (quadrant % 2 * 8, quadrant / 2 * 8);
+    let (dx, dy, det) = gradient_fit(src, quadrant, |j| &pred[by + j][bx..bx + 8]);
+    let correct = |n: i64| {
+        // Round to nearest, including half steps away from zero.
+        // The cap of four allows four exact half-step comparisons.
+        // Twice the numerator is bounded by 20 * 2 * (37 * 255²)².
+        let twice = n.abs() * 20;
+        let step = i32::from(twice >= det)
+            + i32::from(twice >= 3 * det)
+            + i32::from(twice >= 5 * det)
+            + i32::from(twice >= 7 * det);
+        if n < 0 { -step } else { step }
+    };
+    Mv(seed.0 + correct(dx), seed.1 + correct(dy))
+}
+
+// Keep the interpolation slot separate from insertion order. A batched
+// cross may reserve slots before the first neighbour is nominated.
+struct Matches<'a> {
+    candidates: [(Mv, [u32; 4]); MAX_CANDIDATES],
+    slots: [usize; MAX_CANDIDATES],
+    count: usize,
+    pixels: &'a mut [Luma16; MAX_CANDIDATES],
+}
+
+impl Matches<'_> {
+    // Read the same set for all four quadrants. Inserting a correction
+    // immediately could change the starting point of a later quadrant.
+    fn refinements(&self, src: &Luma16, threshold: u32) -> [Mv; 4] {
+        std::array::from_fn(|i| {
+            if self.candidates[0].1[i] <= threshold {
+                return Mv::default();
+            }
+            let (k, &(seed, errors)) = self.candidates[..self.count]
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, d))| d[i])
+                .unwrap();
+            if errors[i] <= threshold / 2 {
+                return Mv::default();
+            }
+            refine_interpolated(src, &self.pixels[self.slots[k]], i, seed)
+        })
+    }
+}
 
 impl Picture {
     pub(super) fn inter4_cost(&self, price: u32) -> u32 {
@@ -63,7 +148,7 @@ impl Picture {
         shape: Shape,
         part: usize,
         done: [Mv; 4],
-        older: bool,
+        slot: u8,
     ) -> Mv {
         let cols = self.y.stride / 16;
         let (x, y) = (
@@ -75,7 +160,7 @@ impl Picture {
         } else {
             2
         };
-        let at = |x: isize, y: isize| -> Option<Option<(Mv, bool)>> {
+        let at = |x: isize, y: isize| -> Option<Option<(Mv, u8)>> {
             if x < 0 || y < 0 || x >= 4 * cols as isize {
                 return None;
             }
@@ -83,9 +168,11 @@ impl Picture {
             let n = y / 4 * cols + x / 4;
             let k = y % 4 / 2 * 2 + x % 4 / 2;
             if n < idx {
-                Some(self.motion[n].map(|v| (self.cell(n, x % 4, y % 4, v), self.meta[n].older)))
+                Some(
+                    self.motion[n].map(|v| (self.cell(n, x % 4, y % 4, v), self.meta[n].reference)),
+                )
             } else if n == idx && k < part {
-                Some(Some((done[k], older)))
+                Some(Some((done[k], slot)))
             } else {
                 None
             }
@@ -100,9 +187,9 @@ impl Picture {
             _ => None,
         };
         preferred
-            .filter(|v| v.1 == older)
+            .filter(|v| v.1 == slot)
             .map(|v| v.0)
-            .unwrap_or_else(|| Mv::matching([a, b, c], older, y == 0))
+            .unwrap_or_else(|| Mv::matching([a, b, c], slot, y == 0))
     }
 
     // Compare vectors from both P references with the same distortion measure.
@@ -165,6 +252,16 @@ impl Picture {
                     .luma_16x16(coded, pos(v), dst)
                     .expect("bounded motion candidate");
             }
+            // The cache holds unweighted interpolation results. Score a
+            // copy so every mode trial can start from those same samples.
+            let mut adjusted;
+            let dst = if self.weights[0] == super::PredictionWeight::IDENTITY {
+                &*dst
+            } else {
+                adjusted = *dst;
+                self.apply_weight(&mut adjusted);
+                &adjusted
+            };
             if rms {
                 // At coarse QPs a prediction error can survive in both
                 // pictures. Price it more heavily relative to motion bits.
@@ -177,28 +274,28 @@ impl Picture {
                 self.motion_distortion(src, dst)
             }
         };
-        let mut candidates = [(Mv::default(), [0; 4]); MAX_CANDIDATES];
-        let mut count = 1;
-        candidates[0] = (p.mv[0], score(p.mv[0], &mut trial.candidates[0], cross));
-        let distortion = candidates[0].1.iter().sum::<u32>();
+        let costs = score(p.mv[0], &mut trial.candidates[0], cross);
+        let distortion = costs.iter().sum::<u32>();
         if distortion == 0 && p.mv[0] == p.skip {
             return clear(p);
         }
-        let valid = |v: Mv| {
-            p.reference
-                .valid_phase((y + reference.origin) as i32 * 4 + v.1)
-                && (0..=(reference.stride as i32 - 16) * 4).contains(&(x as i32 * 4 + v.0))
-                && (0..=(reference.rows as i32 - 16) * 4)
-                    .contains(&((y + reference.origin) as i32 * 4 + v.1))
+        let mut matches = Matches {
+            candidates: [(Mv::default(), [0; 4]); MAX_CANDIDATES],
+            slots: [0; MAX_CANDIDATES],
+            count: 1,
+            pixels: &mut trial.candidates,
         };
-        let costs = candidates[0].1;
+        matches.candidates[0] = (p.mv[0], costs);
         // Preserve candidate order for ties. Slots 1..=4 in the batched
         // predictor belong to the four neighbours, even when a skip or
         // zero vector nominates one of them before the refinement loop.
         let mut next = if cross { 5 } else { 1 };
-        let mut slots = [0usize; MAX_CANDIDATES];
-        let mut add = |v: Mv| {
-            if valid(v) && !candidates[..count].iter().any(|(m, _)| *m == v) {
+        let mut offer = |v: Mv, set: &mut Matches<'_>| {
+            let position = [x as i32 * 4 + v.0, (y + reference.origin) as i32 * 4 + v.1];
+            let extended = !p.reference.contains_luma(position);
+            if (!extended || p.reference.can_extend(position))
+                && !set.candidates[..set.count].iter().any(|(m, _)| *m == v)
+            {
                 let slot = if cross {
                     match v.minus(p.mv[0]) {
                         Mv(-1, 0) => 1,
@@ -210,12 +307,17 @@ impl Picture {
                 } else {
                     next
                 };
-                candidates[count] = (v, score(v, &mut trial.candidates[slot], slot != next));
-                slots[count] = slot;
+                if extended && slot == next {
+                    reference.extended_luma(position, &mut set.pixels[slot]);
+                }
+                set.candidates[set.count] =
+                    (v, score(v, &mut set.pixels[slot], slot != next || extended));
+                set.slots[set.count] = slot;
                 next += usize::from(slot == next);
-                count += 1;
+                set.count += 1;
             }
         };
+        let mut add = |v| offer(v, &mut matches);
         add(Mv::default());
         add(p.skip);
         // search() already encoded the whole-block predictor in the MVD.
@@ -242,6 +344,44 @@ impl Picture {
             let Mv(a, b) = p.mv[0];
             for v in [Mv(a - 1, b), Mv(a + 1, b), Mv(a, b - 1), Mv(a, b + 1)] {
                 add(v);
+            }
+        }
+        if self.recording_rdo && distortion > price * 48 {
+            // Neighbours can point at older anchors. Scale their vectors
+            // to the recent reference before testing them at full resolution.
+            let target = i32::from(self.anchor_spans[0]);
+            let mut project = |picture: &Picture, i: usize, quadrants: &[usize]| {
+                if let Some(field) = picture.motion[i] {
+                    let slot = usize::from(picture.meta[i].reference);
+                    let span = picture.anchor_spans[slot];
+                    let mut previous = Mv::default();
+                    for &q in quadrants {
+                        if field[q] != previous {
+                            previous = field[q];
+                            add(previous.projected(span, target));
+                        }
+                    }
+                }
+            };
+            let right = idx % cols + 1 < cols;
+            if y > 0 {
+                project(self, idx - cols, &[2, 3]);
+            }
+            if x > 0 {
+                project(self, idx - 1, &[1, 3]);
+            }
+            if y > 0 && right {
+                project(self, idx - cols + 1, &[2]);
+            }
+            project(p.reference, idx, &[0, 1, 2, 3]);
+            if idx + cols < self.motion.len() {
+                project(p.reference, idx + cols, &[0]);
+            }
+            if right {
+                project(p.reference, idx + 1, &[0]);
+            }
+            if x > 0 && y > 0 {
+                project(self, idx - cols - 1, &[3]);
             }
         }
         // Expensive blocks can nominate independent integer offsets for each
@@ -326,6 +466,17 @@ impl Picture {
                 }
             }
         }
+        if self.recording_rdo && detailed {
+            for v in matches.refinements(src, price * 48) {
+                offer(v, &mut matches);
+            }
+        }
+        let Matches {
+            candidates,
+            slots,
+            count,
+            ..
+        } = matches;
         // Scale vector signalling alone. Keep partition/intra screening
         // and the SATD distortion scale independent of the multiplier.
         let motion_rate = u32::from(self.search_policy.p_vector_rate);
@@ -346,6 +497,7 @@ impl Picture {
         let floor = minimum.into_iter().sum::<u32>();
         let min_vector = (bits(Mv::default()) * price * motion_rate + 8) >> 4;
         let mut best = u32::MAX;
+        let mut whole = None;
         // Both overhead and partition count are nondecreasing. A tie
         // keeps the earlier shape, so this bound covers all later shapes.
         for (shape, overhead) in [
@@ -376,14 +528,14 @@ impl Picture {
                     let predictor = p.mv[0].minus(p.mvd[0]);
                     debug_assert_eq!(
                         predictor,
-                        self.partition_predictor(idx, shape, part, motion, false)
+                        self.partition_predictor(idx, shape, part, motion, 0)
                     );
                     predictor
                 } else {
                     // Replace only this partition's lower bound with its
                     // actual cost. Keep the bound for the remaining parts.
                     cost -= error(minimum) + min_vector;
-                    self.partition_predictor(idx, shape, part, motion, false)
+                    self.partition_predictor(idx, shape, part, motion, 0)
                 };
                 let covers = |i: usize| match shape {
                     Shape::Whole => true,
@@ -424,11 +576,26 @@ impl Picture {
                 }
             }
             if cost < best {
+                if self.recording_rdo && shape == Shape::Whole {
+                    whole = Some((cost, motion[0], selected[0]));
+                }
                 best = cost;
                 trial.selected = Some(selected);
                 p.shape = shape;
                 p.mv = motion;
                 p.mvd = delta;
+            }
+        }
+        // When the apparent gain is close to the split's estimated motion
+        // cost, let the actual CABAC interval and reconstructed YUV decide.
+        // No second motion search or interpolation is needed.
+        if let Some((cost, mv, slot)) = whole
+            && p.shape != Shape::Whole
+        {
+            let motion_bits: u32 = p.shape.starts().iter().map(|&i| bits(p.mvd[i]) + 2).sum();
+            let margin = if self.recording_rdo { 3 } else { 1 };
+            if cost < best + price * motion_bits * margin {
+                trial.whole = Some((mv, slot));
             }
         }
         if self.search_policy.subpartition_cost.is_some() && p.shape != Shape::Whole {
@@ -464,7 +631,9 @@ impl Picture {
             detailed: best > price * u32::from(self.search_policy.transform_threshold),
             inter_cost: best,
             primary: (intra * 5 >= best * 4).then_some(p),
-            contested: (intra * 2 > best && intra < best).then_some(p),
+            // The directional estimate sees original neighbours. In Recording
+            // retain the motion result until intra has paid for its residual.
+            contested: ((self.recording_rdo || intra * 2 > best) && intra < best).then_some(p),
         }
     }
 
@@ -580,8 +749,6 @@ impl Component {
         best
     }
 
-    // Fit source - reference = grad(reference) · displacement on the
-    // inner 6×6 samples. Central differences stay inside the 8×8 quadrant.
     // The integer candidate already fits the full padded reference. Read
     // its extended rows, including those owned by adjacent slices.
     fn refine_partition(
@@ -599,26 +766,7 @@ impl Component {
             let at = (ry + j) * self.stride + rx;
             &self.pixels.data[at..at + 8]
         };
-        let (mut xx, mut xy, mut yy, mut xt, mut yt) = (0, 0, 0, 0, 0);
-        for j in 1..7 {
-            let (upper, middle, lower) = (row(j - 1), row(j), row(j + 1));
-            for k in 1..7 {
-                let dx = i32::from(middle[k + 1]) - i32::from(middle[k - 1]);
-                let dy = i32::from(lower[k]) - i32::from(upper[k]);
-                let err = i32::from(src[by + j][bx + k]) - i32::from(middle[k]);
-                xx += dx * dx;
-                xy += dx * dy;
-                yy += dy * dy;
-                xt += dx * err;
-                yt += dy * err;
-            }
-        }
-        // Regularize flat and one-dimensional patches. Each sum is at most
-        // 36 * 255² in magnitude. Widen before forming the determinant.
-        let [xx, xy, yy, xt, yt] = [xx, xy, yy, xt, yt].map(i64::from);
-        let prior = 64 + (xx + yy) / 64;
-        let (xx, yy) = (xx + prior, yy + prior);
-        let det = xx * yy - xy * xy;
+        let (dx, dy, det) = gradient_fit(src, i, row);
         // The factor of eight includes the two-pixel gradient baseline
         // and the four quarter-pixel units per pixel.
         let correct = |n: i64| {
@@ -627,10 +775,7 @@ impl Component {
                 .div_euclid(det)
                 .clamp(-bound, bound) as i32
         };
-        Mv(
-            seed.0 + correct(yy * xt - xy * yt),
-            seed.1 + correct(xx * yt - xy * xt),
-        )
+        Mv(seed.0 + correct(dx), seed.1 + correct(dy))
     }
 
     fn intra_cost(&self, src: &Luma16, [x, y]: [usize; 2], price: u32, limit: u32) -> u32 {
@@ -712,12 +857,11 @@ pub(super) fn discard(residual: Block, recon: Block, levels: &Block, price: u32)
 }
 
 impl Picture {
-    // Shortlist an older anchor using motion continuity, stationary content
-    // and the predictor for index one. Compare the winner in the same CABAC
-    // transaction as the recent prediction, including chroma and signalling.
+    // Shortlist one earlier anchor across the whole history. The final
+    // CABAC trial includes chroma and the actual reference syntax.
     pub(super) fn older_candidate<'a>(
         &self,
-        older: &'a Picture,
+        history: [Option<&'a Picture>; 3],
         idx: usize,
         recent: Prediction<'_>,
         src: &Luma16,
@@ -732,57 +876,151 @@ impl Picture {
         if bound <= price * u32::from(threshold) {
             return None;
         }
-        let r = &older.y;
-        let cols = r.stride / 16;
+        let cols = self.y.stride / 16;
         let x = idx % cols * 16;
         let y = idx / cols * 16;
-        let predicted = self.partition_predictor(idx, Shape::Whole, 0, [Mv::default(); 4], true);
         let a = recent.mv[0];
         let b = recent.reference.motion[idx].map_or(a, |v| v[0]);
-        let candidates = [
-            predicted,
-            Mv::default(),
-            Mv(a.0 + b.0, a.1 + b.1),
-            Mv(2 * a.0, 2 * a.1),
-            a,
-        ];
-        let mut best = bound;
+        let spatial = self.predictors(idx).0;
+        // The recent prediction can use a partitioned RMS estimate,
+        // while this screen uses SATD. Keep a small margin for the
+        // final comparison of the coded and reconstructed blocks.
+        let mut best = if self.recording_rdo {
+            bound + price * 32
+        } else {
+            bound
+        };
         let mut winner = None;
         let mut dst = [[0; 16]; 16];
-        for (i, &v) in candidates.iter().enumerate() {
-            if candidates[..i].contains(&v) {
-                continue;
+        for (k, older) in history.into_iter().flatten().enumerate() {
+            // An uncovered region may have been occluded for several
+            // pictures. Only search farther if both nearer anchors are poor.
+            if k > 0 && best <= 128 * price {
+                break;
             }
-            let rx = x as i32 * 4 + v.0;
-            let ry = (y + r.origin) as i32 * 4 + v.1;
-            if !(0..=(r.stride as i32 - 16) * 4).contains(&rx)
-                || !(0..=(r.rows as i32 - 16) * 4).contains(&ry)
-                || !older.valid_phase(ry)
-            {
-                continue;
+            let slot = k as u8 + 1;
+            let predicted =
+                self.partition_predictor(idx, Shape::Whole, 0, [Mv::default(); 4], slot);
+            let ref_bits = u32::from(self.search_policy.older_reference_bits) + k as u32;
+            let mut probe = |v: Mv, best: &mut u32| {
+                let delta = v.minus(predicted);
+                let rate = (bits(delta) + ref_bits) * price;
+                let rx = x as i32 * 4 + v.0;
+                let ry = (y + older.y.origin) as i32 * 4 + v.1;
+                if rate >= *best || older.project_luma([rx, ry], &mut dst).is_none() {
+                    return false;
+                }
+                let cost = rate + self.motion_distortion(src, &dst).into_iter().sum::<u32>();
+                if cost >= *best {
+                    return false;
+                }
+                *best = cost;
+                true
+            };
+
+            // Project in anchor intervals. A neighbour may itself use
+            // an earlier picture, so divide by its span before comparison.
+            let scale = |v: Mv| Mv(v.0 * (k as i32 + 2), v.1 * (k as i32 + 2));
+            let c = if k > 0 {
+                history[k - 1]
+                    .and_then(|r| r.motion[idx])
+                    .map_or(b, |v| v[0])
+            } else {
+                b
+            };
+            let mut candidates = [Mv::default(); 20];
+            candidates[..5].copy_from_slice(&[
+                predicted,
+                Mv::default(),
+                Mv(a.0 + b.0 + k as i32 * c.0, a.1 + b.1 + k as i32 * c.1),
+                scale(a),
+                a,
+            ]);
+            let mut count = 5;
+            if self.recording_rdo {
+                let near = |i: usize, part: usize| {
+                    self.motion[i].map_or(Mv::default(), |mv| {
+                        let span = i32::from(self.meta[i].reference) + 1;
+                        let v = scale(mv[part]);
+                        Mv(v.0 / span, v.1 / span)
+                    })
+                };
+                let mut add = |v| {
+                    candidates[count] = v;
+                    count += 1;
+                };
+                // Include actual frame distances in addition to the
+                // constant-stride extrapolation. A neighbouring block
+                // may already point to a different short-term slot.
+                let to = i32::from(self.anchor_spans[k + 1]);
+                let from = self.anchor_spans[0];
+                let project = |picture: &Picture, i: usize, part: usize| {
+                    picture.motion[i].map_or(Mv::default(), |field| {
+                        let slot = usize::from(picture.meta[i].reference);
+                        field[part].projected(picture.anchor_spans[slot], to)
+                    })
+                };
+                add(a.projected(from, to));
+                add(spatial.projected(from, to));
+                add(self.hints[x / super::motion::STRIP].projected(from, to));
+                add(project(recent.reference, idx, 0));
+                if idx >= cols {
+                    add(project(self, idx - cols, 2));
+                }
+                if x > 0 {
+                    add(project(self, idx - 1, 1));
+                }
+                if idx >= cols && idx % cols + 1 < cols {
+                    add(project(self, idx - cols + 1, 2));
+                }
+                add(scale(recent.skip));
+                add(scale(spatial));
+                add(scale(b));
+                add(scale(c));
+                add(scale(self.hints[x / super::motion::STRIP]));
+                if idx >= cols {
+                    add(near(idx - cols, 2));
+                }
+                if x > 0 {
+                    add(near(idx - 1, 1));
+                }
+                if idx >= cols && idx % cols + 1 < cols {
+                    add(near(idx - cols + 1, 2));
+                }
             }
-            let delta = v.minus(predicted);
-            let rate = (bits(delta) + u32::from(self.search_policy.older_reference_bits)) * price;
-            if rate >= best {
-                continue;
+            let mut selected = None;
+            for (i, &v) in candidates[..count].iter().enumerate() {
+                if !candidates[..i].contains(&v) && probe(v, &mut best) {
+                    selected = Some(v);
+                }
             }
-            r.dsp
-                .luma_16x16(r.coded(), [rx as usize, ry as usize], &mut dst)
-                .expect("bounded older reference");
-            let cost = rate + self.motion_distortion(src, &dst).into_iter().sum::<u32>();
-            if cost < best {
-                best = cost;
-                winner = Some(Prediction {
-                    index: super::motion::Reference::Older,
-                    reference: older,
-                    mv: [v; 4],
-                    mvd: [delta; 4],
-                    shape: Shape::Whole,
-                    skip: Mv::default(),
-                    exact_luma: false,
-                    simple: false,
-                });
+            // Refine only a winning reference. A coarse vector can be
+            // several quarter-samples off after extrapolation.
+            let Some(mut v) = selected else { continue };
+            if self.recording_rdo && best > price * 64 {
+                for step in [4, 2, 1] {
+                    let center = v;
+                    for (dx, dy) in [(step, 0), (-step, 0), (0, step), (0, -step)] {
+                        let next = Mv(center.0 + dx, center.1 + dy);
+                        if probe(next, &mut best) {
+                            v = next;
+                        }
+                    }
+                    if best <= price * 128 {
+                        break;
+                    }
+                }
             }
+            winner = Some(Prediction {
+                index: super::motion::Reference::Explicit(slot),
+                reference: older,
+                mv: [v; 4],
+                mvd: [v.minus(predicted); 4],
+                shape: Shape::Whole,
+                skip: Mv::default(),
+                exact_luma: false,
+                simple: false,
+            });
         }
         winner
     }
@@ -825,7 +1063,7 @@ mod tests {
             for i in 0..6 {
                 let kind = code % 3;
                 code /= 3;
-                picture.meta[i].older = kind == 2;
+                picture.meta[i].reference = u8::from(kind == 2);
                 picture.motion[i] = (kind != 0).then(|| {
                     std::array::from_fn(|part| {
                         let v = (i * 4 + part) as i32;
@@ -834,8 +1072,7 @@ mod tests {
                 });
             }
             for i in 0..6 {
-                let pred =
-                    picture.partition_predictor(i, Shape::Whole, 0, [Mv::default(); 4], false);
+                let pred = picture.partition_predictor(i, Shape::Whole, 0, [Mv::default(); 4], 0);
                 assert_eq!(picture.predictors(i).0, pred);
             }
         }
@@ -877,6 +1114,63 @@ mod tests {
         dc[0] = 1;
         assert!(discard([1; 16], [1; 16], &dc, 2));
         assert!(!discard([1; 16], [1; 16], &dc, 1));
+    }
+
+    #[test]
+    fn interpolation_fit_is_bounded_and_uses_only_the_requested_quadrant() {
+        let seed = Mv(7, -3);
+        let flat = [[128; 16]; 16];
+        let bright = [[255; 16]; 16];
+        for part in 0..4 {
+            assert_eq!(refine_interpolated(&bright, &flat, part, seed), seed);
+            let x = part % 2 * 8;
+            let y = part / 2 * 8;
+            for vertical in [false, true] {
+                let mut pred = flat;
+                let mut src = bright;
+                for j in 0..8 {
+                    for k in 0..8 {
+                        pred[y + j][x + k] = 80 + 5 * (if vertical { j } else { k }) as u8;
+                    }
+                }
+                for delta in [-40i32, -1, 0, 1, 40] {
+                    for j in 0..8 {
+                        for k in 0..8 {
+                            src[y + j][x + k] = (i32::from(pred[y + j][x + k]) + delta) as u8;
+                        }
+                    }
+                    let q = delta.clamp(-4, 4);
+                    let expected = if vertical {
+                        Mv(seed.0, seed.1 + q)
+                    } else {
+                        Mv(seed.0 + q, seed.1)
+                    };
+                    assert_eq!(refine_interpolated(&src, &pred, part, seed), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interpolation_fit_respects_cached_slots_and_tie_order() {
+        let pred: Luma16 = std::array::from_fn(|_| std::array::from_fn(|i| 52 + 5 * i as u8));
+        let src = pred.map(|row| row.map(|v| v + 1));
+        let mut pixels = [[[0; 16]; 16]; MAX_CANDIDATES];
+        pixels[4] = pred;
+        let mut matches = Matches {
+            candidates: [(Mv::default(), [0; 4]); MAX_CANDIDATES],
+            slots: [0; MAX_CANDIDATES],
+            count: 3,
+            pixels: &mut pixels,
+        };
+        matches.slots[1] = 4;
+        matches.candidates[0] = (Mv(1, 0), [99, 48, 99, 99]);
+        matches.candidates[1] = (Mv(0, -1), [50, 38, 24, 80]);
+        matches.candidates[2] = (Mv(-1, 0), [50, 44, 55, 60]);
+        assert_eq!(
+            matches.refinements(&src, 48),
+            [Mv(1, -1), Mv::default(), Mv::default(), Mv(-1, 0)]
+        );
     }
 
     #[test]
@@ -1063,7 +1357,7 @@ mod tests {
             stride: 16,
         };
         let prediction = Prediction {
-            index: super::super::motion::Reference::Recent,
+            index: super::super::motion::Reference::Explicit(0),
             reference: &recent,
             mv: [Mv::default(); 4],
             mvd: [Mv::default(); 4],
@@ -1082,7 +1376,14 @@ mod tests {
         assert!(!decision.detailed);
         for (threshold, expected) in [(None, false), (Some(65), false), (Some(64), true)] {
             current.search_policy.older_threshold = threshold;
-            let result = current.older_candidate(&older, 0, prediction, &trial.src, qp, cost);
+            let result = current.older_candidate(
+                [Some(&older), None, None],
+                0,
+                prediction,
+                &trial.src,
+                qp,
+                cost,
+            );
             assert_eq!(result.is_some(), expected);
             if let Some(winner) = result {
                 trial.complete(&current.y, plane, 0, 0, winner);
@@ -1102,7 +1403,7 @@ mod tests {
         );
         assert!(
             current
-                .older_candidate(&older, 0, simple, &trial.src, qp, 0)
+                .older_candidate([Some(&older), None, None], 0, simple, &trial.src, qp, 0)
                 .is_none()
         );
     }
@@ -1310,7 +1611,7 @@ mod tests {
             let mut old = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
             old.y.pixels.fill(31);
             let alternate = Prediction {
-                index: super::super::motion::Reference::Older,
+                index: super::super::motion::Reference::Explicit(1),
                 reference: &old,
                 ..p
             };

@@ -52,8 +52,15 @@ fn encode(
     let keyint = mode
         .recommended_keyframe_interval(interval)
         .ok_or("frame rate cannot represent the keyframe interval")?;
+    let preset = if args.game_detail() {
+        "recording (tune game)"
+    } else if mode == wmedia::h264_enc::EncodingMode::Recording {
+        "recording"
+    } else {
+        "mac-dev3"
+    };
     eprintln!(
-        "{}x{} @ {num}/{den} fps, mac-dev3 {:?} {:?}, max GOP {keyint} frames",
+        "{}x{} @ {num}/{den} fps, {preset} {:?} {:?}, max GOP {keyint} frames",
         size.width, size.height, mode, rate
     );
     let session = preset::open(size, interval, mode, rate, keyint, args)?;

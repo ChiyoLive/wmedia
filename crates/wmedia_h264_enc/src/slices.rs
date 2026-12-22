@@ -18,6 +18,8 @@ pub(super) struct Band {
     current: Picture,
     reference: Picture,
     past: Option<Box<Picture>>,
+    // Extra anchors are allocated lazily, only for deep P prediction.
+    archive: [Option<Box<Picture>>; 2],
     scratch: crate::picture::Scratch,
     display: Display,
     intermediate: Option<Box<Picture>>,
@@ -41,13 +43,14 @@ struct Inputs<'a> {
     first: u32,
     size: Video,
     reference: &'a Picture,
-    past: Option<&'a Picture>,
+    history: [Option<&'a Picture>; 3],
     middle: Option<&'a Picture>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Job<'a> {
     pub paired_anchor: bool,
+    pub weighted_p: bool,
     pub activity: &'a [crate::picture::Activity],
     pub following_b: Option<&'a wmedia_core::Frame<Yuv420p>>,
     pub temporal: Option<&'a [i8]>,
@@ -58,6 +61,7 @@ pub(super) struct Job<'a> {
     pub frame: &'a FrameRef<'a, Yuv420p>,
     pub kind: Slice,
     pub poc: Option<u8>,
+    pub anchor_spans: [u8; 4],
     pub tools: CodingTools,
     pub contrast_aq: bool,
     pub temporal_model: crate::tuning::TemporalModel,
@@ -68,6 +72,8 @@ pub(super) struct Job<'a> {
     pub inter8_rate: u8,
     pub inter4_trellis: bool,
     pub local_trellis: bool,
+    pub chroma_discount: bool,
+    pub game_detail: bool,
     pub structural_rdo: u8,
     pub search: crate::tuning::MotionTuning,
     pub b_prediction: crate::tuning::BPrediction,
@@ -83,14 +89,30 @@ pub(super) struct Job<'a> {
 impl Job<'_> {
     // Both the slice header and the macroblock search must make this
     // choice on every retry. A flash can extend even a single-B interval.
-    pub(super) fn temporal_direct(&self) -> bool {
-        self.b_prediction
-            .temporal_direct_min_qp
-            .is_some_and(|min| self.qp >= min)
-            && self.rdo.is_some()
-            && self.branch == crate::Branch::Flat
-            && self.role.is_none()
-            && self.references == References::Bidirectional([1, 1])
+    pub(super) fn temporal_scale(&self) -> Option<i32> {
+        if self.qp < self.b_prediction.temporal_direct_min_qp?
+            || self.branch != crate::Branch::Flat
+            || self.role.is_some()
+        {
+            return None;
+        }
+        let References::Bidirectional(distances) = self.references else {
+            return None;
+        };
+        if self.rdo? != crate::EncodingMode::Recording && distances != [1, 1] {
+            return None;
+        }
+        // H.264 §8.4.1.2.3, DistScaleFactor in Q8. Picture order counts
+        // advance by two per display frame. Limit the table to one, two
+        // or three intervening B pictures with known short-term anchors.
+        match distances {
+            [1, 1] | [2, 2] => Some(128),
+            [1, 2] => Some(85),
+            [2, 1] => Some(171),
+            [1, 3] => Some(64),
+            [3, 1] => Some(192),
+            _ => None,
+        }
     }
 }
 
@@ -219,6 +241,7 @@ impl Band {
                     current: picture(),
                     neighbours,
                     past: None,
+                    archive: [None, None],
                     scratch: Default::default(),
                     sibling: None,
                     display: Display::Anchor,
@@ -247,6 +270,7 @@ impl Band {
         self.intermediate = None;
         self.scratch = Default::default();
         self.past = None;
+        self.archive = [None, None];
     }
 
     // Before the first use of two anchors, the older one still occupies
@@ -301,6 +325,10 @@ impl Inputs<'_> {
             current.inter8_rate = job.inter8_rate;
             current.inter4_trellis = job.inter4_trellis;
             current.local_trellis = job.local_trellis;
+            current.chroma_discount = job.chroma_discount;
+            current.game_detail = job.game_detail;
+            current.recording_rdo =
+                job.rdo == Some(crate::EncodingMode::Recording) && job.tools.mode_decision;
             current.structural_rdo = job.structural_rdo;
             current.mode_decision = job.tools.mode_decision;
             current.search_policy = job.search;
@@ -316,8 +344,12 @@ impl Inputs<'_> {
                         && p.cadence_min_change.is_none()
                 });
             }
+            current.weights = [wmedia_h264::PredictionWeight::IDENTITY; 3];
             if !b && let Some(r) = reference {
                 current.prepare_motion(planes[0], r, job.stationary);
+                if job.weighted_p && current.recording_rdo {
+                    current.weights = current.estimate_weights(planes, r);
+                }
             }
             if job.tools.variance_aq {
                 if b && scratch.prepared {
@@ -335,45 +367,67 @@ impl Inputs<'_> {
         // Decide once per band and retry, before writing the slice header.
         // Both the header and the block search consume this copy of the job.
         let mut job = job;
-        if b && job.temporal_direct()
-            && let Some(minimum) = job.b_prediction.temporal_min_coverage
-            && !self.reference.local_midpoints(minimum)
+        if b && job.temporal_scale().is_some()
+            && ((current.recording_rdo && !self.reference.prefers_temporal())
+                || job
+                    .b_prediction
+                    .temporal_min_coverage
+                    .is_some_and(|minimum| !self.reference.local_midpoints(minimum)))
         {
             job.b_prediction.temporal_direct_min_qp = None;
         }
         let mut writer = BitWriter::with_buffer(std::mem::take(rbsp));
         let cabac = job.tools.entropy == Entropy::Cabac;
-        let older = if job.references == References::Both {
-            Some(self.past.ok_or(Error::Range)?)
-        } else {
-            None
+        let mut history = self.history;
+        let count = match job.references {
+            References::History(n) => n,
+            _ => 0,
         };
+        if history[..count].iter().any(Option::is_none) {
+            return Err(Error::Range);
+        }
+        // Inactive slots can still hold allocations from the preceding GOP.
+        history[count..].fill(None);
+        let initial = current.slice_qp(job);
         if let Some(role) = job.role {
             wmedia_h264::pyramid_header(
                 &mut writer,
                 job.kind,
-                job.qp,
+                initial,
                 self.first,
                 job.split,
                 job.poc.ok_or(Error::Range)?,
                 role,
             )?;
-        } else if let (Some(_), Slice::Predicted(num)) = (older, job.kind) {
+        } else if job.weighted_p && matches!(job.kind, Slice::Predicted(_) | Slice::Disposable(_)) {
+            // Older anchors remain available at their original exposure.
+            let mut weights = [[wmedia_h264::PredictionWeight::IDENTITY; 3]; 4];
+            weights[0] = current.weights;
+            wmedia_h264::weighted_p_header(
+                &mut writer,
+                job.kind,
+                initial,
+                self.first,
+                job.split,
+                job.poc.ok_or(Error::Range)?,
+                &weights[..=count],
+            )?;
+        } else if let (1, Slice::Predicted(num)) = (count, job.kind) {
             wmedia_h264::two_reference_p_header(
                 &mut writer,
                 num,
-                job.qp,
+                initial,
                 self.first,
                 job.split,
                 job.poc,
             )?;
         } else if let Slice::Bidirectional(num) = job.kind
-            && job.temporal_direct()
+            && job.temporal_scale().is_some()
         {
             wmedia_h264::temporal_b_header(
                 &mut writer,
                 num,
-                job.qp,
+                initial,
                 self.first,
                 job.split,
                 job.poc.ok_or(Error::Range)?,
@@ -385,7 +439,7 @@ impl Inputs<'_> {
             wmedia_h264::filtered_b_header(
                 &mut writer,
                 num,
-                job.qp,
+                initial,
                 self.first,
                 job.split,
                 job.poc.ok_or(Error::Range)?,
@@ -394,15 +448,15 @@ impl Inputs<'_> {
             wmedia_h264::reordered_header(
                 &mut writer,
                 job.kind,
-                job.qp,
+                initial,
                 self.first,
                 job.split,
                 poc,
             )?;
         } else if job.split {
-            independent_header(&mut writer, job.kind, job.qp, cabac, self.first)?;
+            independent_header(&mut writer, job.kind, initial, cabac, self.first)?;
         } else {
-            progressive_header(&mut writer, job.kind, job.qp, job.filter, cabac)?;
+            progressive_header(&mut writer, job.kind, initial, job.filter, cabac)?;
         }
         #[cfg(feature = "residual-stats")]
         current.reset_search_stats();
@@ -410,7 +464,7 @@ impl Inputs<'_> {
             let past = if job.branch == crate::Branch::Right {
                 self.middle
             } else {
-                self.past
+                self.history[0]
             };
             let future = if job.branch == crate::Branch::Left {
                 self.middle.ok_or(Error::Range)?
@@ -434,7 +488,7 @@ impl Inputs<'_> {
                 &mut writer,
                 &frame,
                 reference,
-                older,
+                history,
                 job,
                 self.first as usize,
             );
@@ -462,7 +516,11 @@ impl Band {
             top: self.top,
             first: self.first,
             reference: &self.reference,
-            past: self.past.as_deref(),
+            history: [
+                self.past.as_deref(),
+                self.archive[0].as_deref(),
+                self.archive[1].as_deref(),
+            ],
             middle: self.middle.as_deref(),
         };
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
@@ -585,14 +643,30 @@ impl Band {
             );
         }
     }
-    pub fn commit(bands: &mut [Self], keep_previous: bool) {
+    pub fn commit(bands: &mut [Self], retained: usize) {
         for band in &mut *bands {
             band.display = Display::Anchor;
             std::mem::swap(&mut band.current, &mut band.reference);
             if let Some(past) = band.past.as_deref_mut() {
                 std::mem::swap(&mut band.current, past);
-            } else if keep_previous {
+            } else if retained != 0 {
                 band.preserve_past();
+            }
+            // A successful P displaced the previous oldest anchor into
+            // current. Rotate it down the history and reuse the last buffer
+            // as work space. B pictures and failed trials never rotate it.
+            for slot in band.archive.iter_mut().take(retained.saturating_sub(1)) {
+                let next = slot.get_or_insert_with(|| {
+                    let mut work = Picture::band(
+                        band.size,
+                        wmedia_dsp::h264::DspFns::detect(),
+                        band.neighbours,
+                    );
+                    work.independent = band.current.independent;
+                    work.high = band.current.high;
+                    Box::new(work)
+                });
+                std::mem::swap(&mut band.current, next.as_mut());
             }
         }
         for i in 1..bands.len() {
@@ -706,11 +780,11 @@ fn first_b_trial_retains_both_anchors_across_retries() {
     };
     let mut bands = Band::split(size, 2.try_into().unwrap(), true).unwrap();
     let pixels = |p: &Picture| p.planes()[0].data.as_ptr();
-    Band::commit(&mut bands, false);
+    Band::commit(&mut bands, 0);
     let past = pixels(&bands[0].reference);
     let future = pixels(&bands[0].current);
     assert!(bands[0].past.is_none());
-    Band::commit(&mut bands, true);
+    Band::commit(&mut bands, 1);
     let band = &mut bands[0];
     let work = pixels(&band.current);
     assert_ne!(work, past);
@@ -742,9 +816,9 @@ fn dual_references_survive_final_b_and_rotate_only_on_commit() {
     };
     let mut bands = Band::split(size, 1.try_into().unwrap(), true).unwrap();
     let pixels = |p: &Picture| p.planes()[0].data.as_ptr();
-    Band::commit(&mut bands, false);
+    Band::commit(&mut bands, 0);
     let idr = pixels(&bands[0].reference);
-    Band::commit(&mut bands, true);
+    Band::commit(&mut bands, 1);
     let recent = pixels(&bands[0].reference);
     let b = &mut bands[0];
     b.preserve_past();
@@ -756,10 +830,42 @@ fn dual_references_survive_final_b_and_rotate_only_on_commit() {
         assert_eq!(pixels(&b.reference), recent);
         assert_eq!(b.planes(false)[0].data.as_ptr(), display);
     }
-    Band::commit(&mut bands, true);
+    Band::commit(&mut bands, 1);
     assert_eq!(pixels(bands[0].past.as_deref().unwrap()), recent);
-    Band::commit(&mut bands, false);
+    Band::commit(&mut bands, 0);
     assert_ne!(pixels(&bands[0].reference), recent);
+}
+
+#[test]
+fn archive_rotates_the_oldest_buffer_back_to_work_space() {
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let mut bands = Band::split(size, 1.try_into().unwrap(), true).unwrap();
+    let pixels = |p: &Picture| p.planes()[0].data.as_ptr();
+    let mut anchors = Vec::new();
+    for i in 0usize..8 {
+        let work = pixels(&bands[0].current);
+        Band::commit(&mut bands, i.min(3));
+        let band = &mut bands[0];
+        assert_eq!(pixels(&band.reference), work);
+        anchors.push(work);
+        for (k, slot) in band.archive.iter().enumerate() {
+            assert_eq!(
+                slot.as_deref().map(pixels),
+                i.checked_sub(k + 2).map(|j| anchors[j])
+            );
+        }
+        if i >= 4 {
+            assert_eq!(pixels(&band.current), anchors[i - 4]);
+        }
+        if i == 3 {
+            band.present_b(true);
+        }
+    }
+    bands[0].clear_reorder();
+    assert!(bands[0].archive.iter().all(Option::is_none));
 }
 
 #[test]

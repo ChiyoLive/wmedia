@@ -70,6 +70,9 @@ pub struct H264Encoder {
     p_references: PReferences,
     reordered: bool,
     pyramid: bool,
+    // Part of the published PPS. The lookahead queue is temporarily
+    // detached while a packet is being encoded.
+    weighted_p: bool,
     parallel_lookahead: bool,
     parallel_b: bool,
     prepared_b: Option<(u32, u8)>,
@@ -99,6 +102,7 @@ enum Branch {
 enum Analysis<'a> {
     Anchor {
         following_b: Option<&'a Frame<Yuv420p>>,
+        target: Option<&'a lookahead::Adjusted>,
         search: tuning::MotionTuning,
         temporal: Option<&'a [i8]>,
         path: Option<&'a lookahead::MotionPath<'a>>,
@@ -248,6 +252,7 @@ impl H264Encoder {
             p_references: PReferences::Auto,
             reordered: false,
             pyramid: false,
+            weighted_p: false,
             parallel_lookahead: false,
             parallel_b: false,
             prepared_b: None,
@@ -402,6 +407,14 @@ impl H264Encoder {
             Slice::Disposable(_) | Slice::Bidirectional(_) => 0x01,
         };
         let frame = input.view();
+        // Keep the unmodified source for scheduling, timestamps and
+        // rate control. Only the encoding target may share fine detail.
+        let (target, chroma_discount) = match analysis {
+            Analysis::Anchor {
+                target: Some(t), ..
+            } => (Some(t.frame.view()), t.budget.is_some()),
+            _ => (None, false),
+        };
         let picture = PictureId(display);
         let dual = self.dual_search();
         let mut references = self.dpb.references(kind, picture, dual)?;
@@ -415,7 +428,8 @@ impl H264Encoder {
         let role = if branch == Branch::Middle {
             Some(wmedia_h264::PyramidRole::Middle)
         } else if self.pyramid {
-            self.dpb.pyramid_role(kind, references == References::Both)
+            self.dpb
+                .pyramid_role(kind, references == References::History(1))
         } else {
             None
         };
@@ -510,15 +524,17 @@ impl H264Encoder {
                 // A future anchor is submitted ahead of its B pictures.
                 // following_b is only populated for parallel preparation.
                 paired_anchor: matches!(kind, Slice::Predicted(_)) && display > self.position,
+                weighted_p: self.weighted_p,
                 following_b,
                 activity,
-                frame: &frame,
+                frame: target.as_ref().unwrap_or(&frame),
                 temporal,
                 path,
                 references,
                 branch,
                 role,
                 kind,
+                anchor_spans: self.dpb.anchor_spans(picture),
                 poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
                 tools: self.tools,
                 contrast_aq: self.tuning.contrast_aq,
@@ -535,6 +551,8 @@ impl H264Encoder {
                 inter8_rate: self.tuning.inter8_rate,
                 inter4_trellis: self.tuning.inter4_trellis,
                 local_trellis: self.tuning.local_trellis,
+                chroma_discount,
+                game_detail: self.tuning.game_detail && self.rdo == Some(EncodingMode::Recording),
                 structural_rdo: self.tuning.structural_rdo,
                 b_prediction: b_prediction.for_slice(qp),
                 angular: self.angular,
@@ -678,9 +696,15 @@ impl H264Encoder {
             // the pre-flash reference used for the next prediction.
             self.joined.get_or_init(|| self.gather(true));
         } else {
-            let keep = !idr && (dual || display > self.position);
-            slices::Band::commit(&mut self.bands, keep);
-            self.dpb.commit(picture, keep);
+            let depth = if idr {
+                0
+            } else if self.weighted_p && dual && self.p_references == PReferences::Auto {
+                3
+            } else {
+                usize::from(dual || display > self.position)
+            };
+            let retained = self.dpb.commit(picture, depth);
+            slices::Band::commit(&mut self.bands, retained);
             self.next_reference = if idr {
                 1
             } else {
@@ -803,6 +827,7 @@ impl H264Encoder {
             },
             Analysis::Anchor {
                 following_b: None,
+                target: None,
                 search: self.effective_motion_tuning(),
                 temporal: None,
                 path: None,

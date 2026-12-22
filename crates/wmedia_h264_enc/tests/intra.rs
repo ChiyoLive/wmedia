@@ -855,6 +855,140 @@ fn disposable_intra_with_unfiltered_edges() {
 
 #[test]
 #[ignore = "requires external ffmpeg"]
+fn weighted_anchors_and_long_groups_across_exposure_changes() {
+    use wmedia_h264_enc::{EncodingMode, RateControl};
+    let (w, h, frames) = (126, 98, 72);
+    let video = size(w, h);
+    let base = TimeBase::new(1, 60).unwrap();
+    let mode = EncodingMode::Recording;
+    let depth = mode.lookahead();
+    let mut enc = IntraEncoder::high(
+        video,
+        base,
+        base,
+        240,
+        RateControl::Crf(27),
+        CodingTools {
+            entropy: Entropy::Cabac,
+            subpixel: true,
+            variance_aq: true,
+            mode_decision: true,
+        },
+        2.try_into().unwrap(),
+    )
+    .unwrap();
+    enc.set_encoding_mode(mode).unwrap();
+    enc.set_rdo(true).unwrap();
+    enc.set_mb_tree(true).unwrap();
+    enc.set_max_b_frames(3).unwrap();
+    let mut t = enc.tuning();
+    t.groups.motion_groups = true;
+    t.groups.motion_floor = 0;
+    t.b_prediction.temporal_direct_min_qp = Some(0);
+    t.b_prediction.deblock = true;
+    t.b_prediction.intra8x8 = true;
+    t.inter8_rate = 19;
+    t.local_trellis = true;
+    t.inter4_trellis = true;
+    enc.set_tuning(t).unwrap();
+
+    let mut pool = FramePool::new(video, depth + 1).unwrap();
+    let mut expected = vec![Vec::new(); frames];
+    let mut stream = Vec::new();
+    let (mut luma, mut chroma, mut four, mut long) = (false, false, false, false);
+    for n in 0..frames + depth {
+        if n < frames {
+            if n == 40 {
+                enc.request_idr();
+            }
+            let mut handle = pool.try_acquire().unwrap();
+            // Freeze the translation on both changes so only the light
+            // and colour balance change at the transition.
+            let phase = n / 2 - usize::from(n >= 8) - usize::from(n >= 24);
+            let bright = usize::from((8..24).contains(&n));
+            for i in 0..3 {
+                let (data, stride) = handle.plane_mut(i).unwrap();
+                for (y, row) in data.chunks_mut(stride).enumerate() {
+                    for (x, v) in row.iter_mut().enumerate() {
+                        let col = x + if i == 0 { 2 * phase } else { phase };
+                        let pattern = (col / 4 * 31 + y / 4 * 17 + col / 9 * 11) % 64;
+                        *v = match i {
+                            0 => 24 + pattern + bright * 90,
+                            1 => 60 + pattern * (bright + 1) / 2 + bright * 45,
+                            _ => 180 - pattern / 2 - bright * 40,
+                        } as u8;
+                    }
+                }
+            }
+            let mut frame = handle.freeze();
+            frame.pts = Some(Timestamp {
+                ticks: n as i64,
+                time_base: base,
+            });
+            enc.send(frame).unwrap();
+        } else {
+            enc.finish().unwrap();
+        }
+        let Output::Ready(packet) = enc.receive().unwrap() else {
+            assert!(n < depth);
+            continue;
+        };
+        let pts = packet.timing.pts.unwrap() as usize;
+        assert_eq!(
+            packet.flags.random_access,
+            matches!(pts, 0 | 40),
+            "pts={pts}"
+        );
+        long |= pts + depth == n + 3;
+        for nal in split_annex_b(&packet.data).unwrap() {
+            if nal[0] & 31 != 1 {
+                continue;
+            }
+            let raw = unescape(&nal[1..]).unwrap();
+            let mut bits = BitReader::new(&raw);
+            if bits.ue().unwrap() != 0 || bits.ue().unwrap() != 0 {
+                continue; // First slice of each P picture only.
+            }
+            assert_eq!(bits.ue(), Ok(0));
+            bits.bits(12).unwrap(); // frame_num and POC
+            if bits.flag().unwrap() {
+                four |= bits.ue().unwrap() == 3;
+            }
+            assert!(!bits.flag().unwrap()); // default list order
+            bits.ue().unwrap();
+            bits.ue().unwrap();
+            if bits.flag().unwrap() {
+                luma = true;
+                bits.se().unwrap();
+                bits.se().unwrap();
+            }
+            chroma |= bits.flag().unwrap();
+        }
+        stream.extend_from_slice(&packet.data);
+        assert!(expected[pts].is_empty());
+        for (p, width) in enc.reconstruction().unwrap().iter().zip([w, w / 2, w / 2]) {
+            for row in p.data.chunks_exact(p.stride) {
+                expected[pts].extend_from_slice(&row[..width as usize]);
+            }
+        }
+    }
+    assert!(matches!(enc.receive(), Ok(Output::End)));
+    assert!(
+        luma && chroma && four && long,
+        "{luma} {chroma} {four} {long}"
+    );
+    compare_decode(
+        stream,
+        &expected.concat(),
+        w as usize,
+        h as usize,
+        &[27],
+        frames,
+    );
+}
+
+#[test]
+#[ignore = "requires external ffmpeg"]
 fn bidirectional_wrap_crop_and_forced_cut() {
     use wmedia_h264_enc::{EncodingMode, RateControl};
     let (w, h) = (82, 66);
@@ -896,6 +1030,7 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         (recording, 2, 35, true, true, 1, Two),
         (live, 1, 36, true, true, 1, Auto),
         (recording, 3, 30, true, true, 1, Auto),
+        (recording, 4, 31, true, true, 1, Two),
     ] {
         let mut enc = IntraEncoder::high(
             size(w, h),
@@ -932,6 +1067,14 @@ fn bidirectional_wrap_crop_and_forced_cut() {
             if qp == 30 {
                 tuning.inter8_rate = 16;
                 tuning.inter4_trellis = true;
+            } else if qp == 31 {
+                tuning.inter8_rate = 19;
+                tuning.inter4_trellis = true;
+                tuning.local_trellis = true;
+                tuning.game_detail = true;
+                tuning.b_prediction.temporal_direct_min_qp = Some(0);
+                tuning.b_prediction.intra8x8 = true;
+                tuning.b_prediction.deblock = true;
             } else if qp == 32 {
                 let mut probe = wmedia_h264_enc::tuning::IntraProbe::default();
                 probe.change_percent = 0;

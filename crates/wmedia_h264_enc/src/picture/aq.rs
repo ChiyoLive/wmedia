@@ -2,7 +2,34 @@
 use super::Picture;
 use wmedia_core::Plane;
 
+// The first coded QP sets the initial CABAC probabilities and the
+// predictor for mb_qp_delta. Bias it towards the slice's actual QPs,
+// while leaving the frame target used by the rate controller alone.
+fn initial_qp(base: u8, offsets: &[i8]) -> u8 {
+    if offsets.is_empty() {
+        return base;
+    }
+    let n = offsets.len() as i32;
+    let sum = offsets.iter().map(|&v| i32::from(v)).sum::<i32>();
+    let average = (sum + sum.signum() * (n / 2)) / n;
+    base.saturating_add_signed(average.clamp(-10, 10) as i8)
+        .min(51)
+}
+
 impl Picture {
+    pub(crate) fn slice_qp(&self, job: crate::slices::Job<'_>) -> u8 {
+        if self.recording_rdo
+            && job.weighted_p
+            && job.tools.variance_aq
+            && job.tools.entropy == crate::Entropy::Cabac
+            && (12..=49).contains(&job.qp)
+        {
+            initial_qp(job.qp, &self.offsets)
+        } else {
+            job.qp
+        }
+    }
+
     pub(crate) fn prepare_aq(&mut self, plane: Plane<'_>, contrast: bool) {
         spatial(
             &mut self.offsets,
@@ -131,6 +158,13 @@ impl Picture {
         };
         debug_assert!(offsets.len() >= self.offsets.len());
         for (spatial, &temporal) in self.offsets.iter_mut().zip(offsets) {
+            // Temporal offsets are nonpositive. Give persistent blocks
+            // one extra QP step per four steps of dependency credit.
+            let temporal = if self.game_detail {
+                (5 * temporal - 2) / 4
+            } else {
+                temporal
+            };
             *spatial = (*spatial + temporal).clamp(floor, 4);
         }
     }
@@ -157,6 +191,16 @@ impl Picture {
 mod tests {
     use super::*;
     use wmedia_core::Video;
+
+    #[test]
+    fn slice_start_rounds_average_away_from_zero_and_clamps() {
+        assert_eq!(initial_qp(27, &[]), 27);
+        assert_eq!(initial_qp(30, &[-4, -1, -2, 1]), 28);
+        assert_eq!(initial_qp(30, &[4, 1, 2, -1]), 32);
+        assert_eq!(initial_qp(25, &[1, 0, 0]), 25);
+        assert_eq!(initial_qp(30, &[-11; 3]), 20);
+        assert_eq!(initial_qp(49, &[3; 6]), 51);
+    }
 
     #[test]
     fn prepared_activity_follows_the_final_slice_boundaries() {
@@ -305,6 +349,13 @@ mod tests {
         assert_eq!(picture.target_qp(0, 2), 0);
         assert_eq!(picture.target_qp(0, 50), 49);
         assert_eq!(picture.target_qp(0, 51), 51);
+        picture.use_spatial(&[-5, 4]);
+        picture.apply_temporal(&[-12, -12], crate::tuning::TemporalModel::Logarithmic);
+        assert_eq!(picture.offsets, [-8, -8]);
+        picture.game_detail = true;
+        picture.use_spatial(&[1, -1]);
+        picture.apply_temporal(&[-4, -2], crate::tuning::TemporalModel::Logarithmic);
+        assert_eq!(picture.offsets, [-4, -4]);
         picture.use_spatial(&[-5, 4]);
         picture.apply_temporal(&[-12, -12], crate::tuning::TemporalModel::Logarithmic);
         assert_eq!(picture.offsets, [-8, -8]);

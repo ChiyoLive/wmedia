@@ -6,7 +6,8 @@ use super::{EncodingMode, Error, H264Encoder, Slice};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PReferences {
-    /// Two for reordered Recording RDO, one elsewhere.
+    /// Four for reordered Recording CRF with RDO and flat B groups,
+    /// two for other reordered Recording RDO, one elsewhere.
     #[default]
     Auto,
     /// Restrict P prediction to the last anchor.
@@ -39,7 +40,8 @@ impl Group {
 #[derive(Default)]
 pub(super) struct Dpb {
     recent: Option<PictureId>,
-    older: Option<PictureId>,
+    // Newest first. Retain a contiguous prefix of earlier P/IDR anchors.
+    history: [Option<PictureId>; 3],
     // A reference midpoint advances frame_num without displacing either
     // P anchor. Remember gaps across wrap and consecutive pyramids.
     // QP parity counts only anchors, independent of frame_num.
@@ -52,11 +54,24 @@ pub(super) struct Dpb {
 pub(super) enum References {
     Intra,
     Recent,
-    Both,
+    /// Number of active references preceding the recent anchor.
+    History(usize),
     Bidirectional([usize; 2]),
 }
 
 impl Dpb {
+    // Measured in display frames. POC and frame_num both wrap,
+    // and a cut, a flash or a shorter B group can change the stride.
+    // Limit extrapolation across large gaps. Missing slots are unused.
+    pub fn anchor_spans(&self, current: PictureId) -> [u8; 4] {
+        let [a, b, c] = self.history;
+        [self.recent, a, b, c].map(|id| {
+            id.map_or(1, |past| {
+                current.0.saturating_sub(past.0).clamp(1, 64) as u8
+            })
+        })
+    }
+
     pub fn plan_group(&self, first: u32, count: usize) -> Result<Group, Error> {
         let past = self.recent.ok_or(Error::Range)?;
         if first <= past.0 || !(1..=3).contains(&count) {
@@ -81,7 +96,7 @@ impl Dpb {
         }
         let recent = self.recent.ok_or(Error::Range)?;
         if matches!(kind, Slice::Bidirectional(_)) {
-            let older = self.older.ok_or(Error::Range)?;
+            let older = self.history[0].ok_or(Error::Range)?;
             if !(older < current && current < recent) {
                 return Err(Error::Range);
             }
@@ -94,8 +109,8 @@ impl Dpb {
             return Err(Error::Range);
         }
         Ok(
-            if dual && self.older.is_some() && matches!(kind, Slice::Predicted(_)) {
-                References::Both
+            if dual && self.history[0].is_some() && matches!(kind, Slice::Predicted(_)) {
+                References::History(self.history.iter().flatten().count())
             } else {
                 References::Recent
             },
@@ -115,15 +130,19 @@ impl Dpb {
         self.after_recent = true;
     }
 
-    pub fn commit(&mut self, id: PictureId, keep_previous: bool) {
+    /// Return the number of earlier anchors to preserve in every band.
+    pub fn commit(&mut self, id: PictureId, depth: usize) -> usize {
         self.recent_even = id.0 == 0 || !self.recent_even;
-        self.between = keep_previous && self.after_recent;
+        self.between = depth != 0 && self.after_recent;
         self.after_recent = false;
-        self.older = if keep_previous { self.recent } else { None };
+        self.history.rotate_right(1);
+        self.history[0] = self.recent;
+        self.history[depth..].fill(None);
         self.recent = Some(id);
+        self.history.iter().flatten().count()
     }
     pub fn retire_older(&mut self) {
-        self.older = None
+        self.history.fill(None);
     }
 }
 
@@ -158,14 +177,26 @@ impl H264Encoder {
         }
     }
 
+    // The PPS and the slice writer must agree even when no exposure
+    // correction is selected for any of the active references.
+    pub(super) fn use_weights(&self, reordered: bool, pyramid: bool) -> bool {
+        reordered
+            && !pyramid
+            && self.encoding_mode() == EncodingMode::Recording
+            && self.rate.is_crf()
+    }
+
     pub(super) fn publish_layout(
         &mut self,
         reordered: bool,
         pyramid: bool,
         policy: PReferences,
     ) -> Result<(), Error> {
+        let weighted_p = self.use_weights(reordered, pyramid);
         let constructor = if pyramid {
             super::ParameterSets::high_pyramid
+        } else if weighted_p {
+            super::ParameterSets::high_weighted
         } else if reordered {
             super::ParameterSets::high_reordered
         } else if policy == PReferences::Two {
@@ -177,6 +208,7 @@ impl H264Encoder {
         self.stream = super::StreamDesc::for_codec::<super::H264>(&sets, self.stream.time_base);
         self.reordered = reordered;
         self.pyramid = pyramid;
+        self.weighted_p = weighted_p;
         self.dpb = Dpb::default();
         for band in &mut self.bands {
             band.clear_reorder()
@@ -188,12 +220,12 @@ impl H264Encoder {
 #[test]
 fn planned_references_survive_wrap_retries_and_disposable_pictures() {
     let mut dpb = Dpb::default();
-    dpb.commit(PictureId(126), false);
+    dpb.commit(PictureId(126), 0);
     assert_eq!(
         dpb.references(Slice::Predicted(0), PictureId(130), true),
         Ok(References::Recent)
     );
-    dpb.commit(PictureId(130), true);
+    dpb.commit(PictureId(130), 1);
     for _ in 0..2 {
         assert_eq!(
             dpb.references(Slice::Bidirectional(1), PictureId(127), false),
@@ -205,7 +237,7 @@ fn planned_references_survive_wrap_retries_and_disposable_pictures() {
         );
         assert_eq!(
             dpb.references(Slice::Predicted(1), PictureId(132), true),
-            Ok(References::Both)
+            Ok(References::History(1))
         );
     }
     dpb.retire_older();
@@ -213,7 +245,7 @@ fn planned_references_survive_wrap_retries_and_disposable_pictures() {
         dpb.references(Slice::Bidirectional(1), PictureId(127), true)
             .is_err()
     );
-    dpb.commit(PictureId(0), false);
+    dpb.commit(PictureId(0), 0);
     assert_eq!(
         dpb.references(Slice::Predicted(1), PictureId(1), true),
         Ok(References::Recent)
@@ -221,14 +253,61 @@ fn planned_references_survive_wrap_retries_and_disposable_pictures() {
 }
 
 #[test]
+fn deep_history_is_contiguous_across_wrap_and_empty_after_idr() {
+    let mut dpb = Dpb::default();
+    assert_eq!(dpb.commit(PictureId(0), 0), 0);
+    for n in 1..=40 {
+        let num = (n % 16) as u8;
+        let next = PictureId(n * 4);
+        let active = (n as usize - 1).min(3);
+        for _ in 0..2 {
+            assert_eq!(
+                dpb.references(Slice::Predicted(num), next, true),
+                Ok(if active == 0 {
+                    References::Recent
+                } else {
+                    References::History(active)
+                })
+            );
+        }
+        assert_eq!(dpb.commit(next, 3), (n as usize).min(3));
+        assert_eq!(
+            dpb.references(Slice::Bidirectional(num), PictureId(next.0 - 1), false),
+            Ok(References::Bidirectional([3, 1]))
+        );
+    }
+    assert_eq!(dpb.history, [156, 152, 148].map(|n| Some(PictureId(n))));
+    assert_eq!(dpb.commit(PictureId(0), 0), 0);
+    assert_eq!(dpb.history, [None; 3]);
+    assert_eq!(
+        dpb.references(Slice::Predicted(1), PictureId(2), true),
+        Ok(References::Recent)
+    );
+}
+
+#[test]
+fn anchor_distances_survive_wrap_and_reset_at_idr() {
+    let mut dpb = Dpb::default();
+    assert_eq!(dpb.anchor_spans(PictureId(0)), [1; 4]);
+    for id in [0, 123, 126, 130] {
+        dpb.commit(PictureId(id), 3);
+    }
+    assert_eq!(dpb.anchor_spans(PictureId(132)), [2, 6, 9, 64]);
+    dpb.commit_middle();
+    assert_eq!(dpb.anchor_spans(PictureId(134)), [4, 8, 11, 64]);
+    dpb.commit(PictureId(0), 0);
+    assert_eq!(dpb.anchor_spans(PictureId(3)), [3, 1, 1, 1]);
+}
+
+#[test]
 fn selected_group_uses_the_committed_anchor_across_a_flash() {
     let mut dpb = Dpb::default();
-    dpb.commit(PictureId(5), false);
+    dpb.commit(PictureId(5), 0);
     let group = dpb.plan_group(7, 3).unwrap();
     assert_eq!(group.future, PictureId(10));
     assert!(dpb.plan_group(7, 0).is_err());
     assert!(dpb.plan_group(u32::MAX - 1, 2).is_err());
-    dpb.commit(group.future, true);
+    dpb.commit(group.future, 1);
     for i in 0..3 {
         let expected = group.distances(i);
         let emitted = dpb
@@ -242,9 +321,9 @@ fn selected_group_uses_the_committed_anchor_across_a_flash() {
 #[test]
 fn consecutive_midpoints_advance_frame_num_but_not_anchor_parity() {
     let mut dpb = Dpb::default();
-    dpb.commit(PictureId(0), false);
+    dpb.commit(PictureId(0), 0);
     for i in 1..=35 {
-        dpb.commit(PictureId(i * 4), true);
+        dpb.commit(PictureId(i * 4), 1);
         dpb.commit_middle();
         assert_eq!(dpb.recent_even, i % 2 == 0);
         if i >= 2 {
@@ -257,6 +336,6 @@ fn consecutive_midpoints_advance_frame_num_but_not_anchor_parity() {
             ));
         }
     }
-    dpb.commit(PictureId(0), false);
+    dpb.commit(PictureId(0), 0);
     assert!(dpb.recent_even);
 }

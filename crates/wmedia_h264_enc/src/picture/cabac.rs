@@ -94,11 +94,17 @@ impl State {
         i64::from(PRICE[model >> 1][(model & 1) ^ usize::from(bit)])
     }
 
-    // H.264 luma categories 2 (4×4) and 5 (8×8).
+    // H.264 categories 2 (luma 4×4), 4 (chroma AC), and 5 (luma 8×8).
     #[inline]
     pub(super) fn insignificant<const N: usize>(&self, pos: usize) -> i64 {
         debug_assert!(pos < N - 1);
-        self.cost(if N == 64 { 279 + SIG[pos] } else { 134 + pos }, false)
+        let sig = match N {
+            15 => 152 + pos,
+            16 => 134 + pos,
+            64 => 279 + SIG[pos],
+            _ => unreachable!(),
+        };
+        self.cost(sig, false)
     }
 
     #[inline]
@@ -106,10 +112,11 @@ impl State {
         if i + 1 == N {
             return [0; 3];
         }
-        let (sig, last) = if N == 64 {
-            (279 + SIG[i], last8(i))
-        } else {
-            (134 + i, 195 + i)
+        let (sig, last) = match N {
+            15 => (152 + i, 213 + i),
+            16 => (134 + i, 195 + i),
+            64 => (279 + SIG[i], last8(i)),
+            _ => unreachable!(),
         };
         let one = self.cost(sig, true);
         [
@@ -122,12 +129,27 @@ impl State {
     // Use the initial magnitude contexts for each nonzero, plus sign.
     #[inline]
     pub(super) fn magnitude_prices<const N: usize>(&self) -> MagnitudePrices {
-        let level = if N == 64 { 303 } else { 247 };
+        self.magnitude_after::<N>(0)
+    }
+
+    // For luma 4x4, chroma AC and luma 8x8 the cap is four, as in
+    // residual() and residual8(). The DC category has a different cap.
+    #[inline]
+    pub(super) fn magnitude_after<const N: usize>(&self, state: usize) -> MagnitudePrices {
+        debug_assert!(state < 8);
+        let level = match N {
+            15 => 266,
+            16 => 247,
+            64 => 303,
+            _ => unreachable!(),
+        };
+        let first = level + if state < 4 { state + 1 } else { 0 };
+        let unary = level + 5 + state.saturating_sub(3);
         MagnitudePrices {
-            unit: 256 + self.cost(level + 1, false),
-            larger: 256 + self.cost(level + 1, true),
-            unary: self.cost(level + 5, true),
-            stop: self.cost(level + 5, false),
+            unit: 256 + self.cost(first, false),
+            larger: 256 + self.cost(first, true),
+            unary: self.cost(unary, true),
+            stop: self.cost(unary, false),
         }
     }
 
@@ -196,7 +218,16 @@ impl State {
     // A skipped P macroblock has a single bin. Compute the same fractional
     // interval change as the writer without copying contexts or emitting bits.
     pub(super) fn skip_bits(&self, neighbours: [Option<Meta>; 2]) -> u64 {
-        let model = self.models[skip_context(neighbours)];
+        self.skip_bin_bits(skip_context(neighbours))
+    }
+
+    pub(super) fn b_skip_bits(&self, neighbours: [Option<Meta>; 2]) -> u64 {
+        let count = neighbours.into_iter().flatten().filter(|m| !m.skip).count();
+        self.skip_bin_bits(24 + count)
+    }
+
+    fn skip_bin_bits(&self, index: usize) -> u64 {
+        let model = self.models[index];
         let lps = lps_range(usize::from(model), self.range);
         let next = if model & 1 == 0 {
             lps
@@ -590,17 +621,17 @@ impl Writer<'_> {
                 }
             }
         }
-        // Unary ref_idx_l0 precedes all motion differences. Index one
-        // still needs its terminating zero with two active references.
-        if reference != Reference::Implicit {
-            let older = reference == Reference::Older;
-            let [a, b] = neighbours.map(|m| m.is_some_and(|m| m.older));
+        // Unary ref_idx_l0 precedes all motion differences. The first
+        // context depends on the neighbours, the next two on bin number.
+        if let Reference::Explicit(slot) = reference {
+            let older = slot != 0;
+            let [a, b] = neighbours.map(|m| m.is_some_and(|m| m.reference != 0));
             for &i in shape.starts() {
                 let left = if i & 1 == 0 { a } else { older };
                 let top = if i < 2 { b } else { older };
                 self.bin(54 + usize::from(left) + 2 * usize::from(top), older);
-                if older {
-                    self.bin(58, false);
+                for i in 1..=slot {
+                    self.bin(if i == 1 { 58 } else { 59 }, i < slot);
                 }
             }
         }
@@ -1094,6 +1125,41 @@ fn saving4_matches_frozen_block_cost() {
                         assert_eq!(state.saving4(pos, n, last, previous), before - cost(block));
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn skip_bin_price_matches_writer() {
+    let skipped = Meta {
+        skip: true,
+        ..Meta::default()
+    };
+    let direct = Meta {
+        direct: true,
+        ..Meta::default()
+    };
+    let mut base = State::new(37, true);
+    base.pending = 31;
+    base.cached = Some(0x23);
+    base.outstanding = 3;
+    for (index, neighbours) in [
+        (24, [None, None]),
+        (24, [Some(skipped), Some(skipped)]),
+        (25, [Some(direct), Some(skipped)]),
+        (25, [None, Some(Meta::default())]),
+        (26, [Some(direct), Some(Meta::default())]),
+    ] {
+        for range in 256..=510 {
+            for model in 0..128 {
+                base.range = range;
+                base.models[index] = model;
+                let mut state = base.clone();
+                let mut w = BitWriter::default();
+                let before = state.position(&w);
+                state.writer(&mut w).b_skip(neighbours, true);
+                assert_eq!(base.b_skip_bits(neighbours), state.position(&w) - before);
             }
         }
     }
