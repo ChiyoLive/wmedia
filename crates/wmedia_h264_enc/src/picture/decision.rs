@@ -144,7 +144,7 @@ impl Picture {
         let src = &trial.src;
         let reference = &p.reference.y;
         let coded = reference.coded();
-        let rms = self.search_policy.paired_rms && qp >= 20;
+        let paired = self.search_policy.paired_rms && qp >= 20;
         let pos = |v: Mv| {
             [
                 (x as i32 * 4 + v.0) as usize,
@@ -170,7 +170,16 @@ impl Picture {
                     .luma_16x16(coded, pos(v), dst)
                     .expect("bounded motion candidate");
             }
-            if rms {
+            if self.search_policy.strategy.rechecks_whole() {
+                // Measure how concentrated the residual is in the
+                // transform domain. Charge extra for anchor distortion
+                // relative to motion bits to account for future reuse.
+                return reference
+                    .dsp
+                    .satd_16x16(src, dst)
+                    .map(|v| (19 * v + 8) >> 4);
+            }
+            if paired {
                 // At coarse QPs a prediction error can survive in both
                 // pictures. Price it more heavily relative to motion bits.
                 let scale = if qp >= 32 { 30 } else { 26 };
@@ -275,7 +284,7 @@ impl Picture {
         let detailed = distortion > price * u32::from(self.search_policy.partition_threshold);
         // Integer search rounded the neighbours. On paired anchors the
         // original phases can improve even a low-error whole block.
-        if rms || (detailed && (self.high || self.search_policy.partition_neighbors)) {
+        if paired || (detailed && (self.high || self.search_policy.partition_neighbors)) {
             if x > 0
                 && let Some(m) = self.motion[idx - 1]
             {
@@ -286,7 +295,7 @@ impl Picture {
             {
                 add(m[2]);
             }
-            if rms
+            if paired
                 && y > 0
                 && idx % cols + 1 < cols
                 && let Some(m) = self.motion[idx - cols + 1]

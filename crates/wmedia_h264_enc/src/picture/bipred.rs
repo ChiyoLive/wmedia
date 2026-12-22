@@ -739,12 +739,19 @@ impl Picture {
             }
             // Compare reconstructed YUV and the CABAC interval from the
             // same committed neighbours. Replay the challenger only on a win.
-            let empty = fast
-                && !intra
+            let empty = !intra
                 && !projected
                 && shape == Shape::Whole
                 && whole_pixels.is_none()
-                && self.accept_prediction([past, future], planes, [x, y], &trial, selected, qp);
+                && projected::Limit::for_block(
+                    job.search.strategy,
+                    job.branch == crate::Branch::Middle,
+                    cost,
+                    qp,
+                )
+                .is_some_and(|limit| {
+                    self.accept_prediction([past, future], planes, [x, y], &trial, selected, limit)
+                });
             let challenger = (shape, block, intra);
             let mut other_score = None;
             let measure = whole_pixels.is_some();

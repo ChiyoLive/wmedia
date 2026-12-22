@@ -434,6 +434,7 @@ pub enum MotionSearch {
     /// With RDO, price whole B directions using current CABAC contexts
     /// and recheck close P splits against the whole-block prediction.
     /// Use gradient refinement unless axial probes are requested.
+    /// Price P candidates with 4×4 SATD in each quadrant.
     Coupled,
     /// Also track 32×32 regions and their quadrants at quarter resolution.
     /// Refine both B predictions against the reconstructed reference pixels.
@@ -444,6 +445,7 @@ pub enum MotionSearch {
     /// Recheck close P splits against the whole prediction and try
     /// both transform sizes on expensive split motion. Use gradient
     /// refinement unless axial probes are requested.
+    /// Price P candidates with 4×4 SATD in each quadrant.
     Thorough,
 }
 
@@ -481,11 +483,13 @@ pub struct MotionTuning {
     /// that serve as the future anchor of a B group.
     /// Requires subpixel search and mode decision. Disabled by default.
     pub paired_search_min_qp: Option<u8>,
-    /// Use quadrant RMS error for B motion and its future P anchor.
-    /// At macroblock QP 20 and above, the anchor also considers unrounded
-    /// neighbouring vectors. Requires High mode decision and subpixel search.
-    /// With Live midpoint allocation, single-B pairs revert to SATD on
-    /// the anchor and SAD on the B picture below nominal QP 26.
+    /// Use quadrant RMS error for B motion. At macroblock QP 20 and
+    /// above, its future P anchor also considers unrounded neighbouring
+    /// vectors. Coupled and Thorough score P motion with SATD. Other
+    /// strategies use RMS for these anchors at QP 20 and above.
+    /// Requires High mode decision and subpixel search.
+    /// With Live midpoint allocation, single-B pairs disable this
+    /// option below nominal QP 26.
     /// Off by default.
     pub paired_rms: bool,
     /// Combine independent horizontal and vertical subpixel minima and
