@@ -421,7 +421,15 @@ impl Picture {
                 if !ready {
                     pair[0] = shift(past);
                 }
-                pair[1] = shift(future);
+                // Coupled leaves infer the second list's search seed
+                // from the first. Reference B pictures search both lists.
+                pair[1] = if job.search.strategy == MotionSearch::Coupled
+                    && job.branch != crate::Branch::Middle
+                {
+                    Mv::default()
+                } else {
+                    shift(future)
+                };
                 *slot = pair[0];
             }
             self.guides.clear();
@@ -540,13 +548,23 @@ impl Picture {
             // is still tested for residual energy in every component.
             let mut spatial_direct = None;
             let quick = if fast {
-                let limit = if coupled {
-                    // Explicit bits have a capped price. For a disposable
-                    // residual, use the actual quantization step. Allow a
-                    // greater error when the two predictors nearly cancel.
-                    let [a, b] = predictor;
-                    let miss = (a.0 + b.0).abs() + (a.1 + b.1).abs();
-                    price * if miss <= 3 { 80 } else { 44 }
+                let [a, b] = predictor;
+                let reversible = (a.0 + b.0).abs() + (a.1 + b.1).abs() <= 3;
+                let limit = if job.search.strategy == MotionSearch::Coupled && job.qp == 51 {
+                    // AQ has no headroom left anywhere in the picture.
+                    // Explicit motion now competes with the entire residual
+                    // budget. Reserve the tighter bound for reference B.
+                    let allowance = match (coupled, reversible) {
+                        (true, true) => 112,
+                        (true, false) => 80,
+                        (false, true) => 70,
+                        (false, false) => 50,
+                    };
+                    price.min(80) * allowance
+                } else if coupled {
+                    // For a disposable residual, use the actual quantization
+                    // step. Allow more error when the two predictors cancel.
+                    price * if reversible { 80 } else { 44 }
                 } else {
                     // Round the capped allowance down to whole bits.
                     price * (44 * rates.price / price)
