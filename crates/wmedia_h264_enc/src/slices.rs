@@ -450,46 +450,66 @@ impl Inputs<'_> {
     }
 }
 
-impl Work {
-    /// A P slice made entirely of skips predicts reference zero with
-    /// zero displacement. This holds inductively from the top and left
-    /// edges, including across a removed boundary. There is no residual
-    /// or change of reference or motion to trigger a deblocking edge.
-    /// B direct prediction has different semantics and stays independent.
-    pub fn merge_skipped<'a>(
-        bands: impl Iterator<Item = &'a mut Work>,
+/// The worker's reconstruction can already be in use when the last slice
+/// finishes. Join the immutable payloads in raster order. Only runs of two
+/// or more skipped slices need new bytes.
+pub(super) struct Payload<'a> {
+    chunks: Vec<std::borrow::Cow<'a, [u8]>>,
+    pub len: usize,
+}
+
+impl<'a> Payload<'a> {
+    pub fn collect(
+        bands: impl ExactSizeIterator<Item = &'a Work>,
         job: Job,
-    ) -> Result<(), Error> {
-        if !matches!(job.kind, Slice::Predicted(_) | Slice::Disposable(_)) {
-            return Ok(());
-        }
+        merge: bool,
+    ) -> Result<Self, Error> {
+        use std::borrow::Cow;
+        let pack =
+            merge && job.split && matches!(job.kind, Slice::Predicted(_) | Slice::Disposable(_));
+        let mut chunks = Vec::with_capacity(bands.len());
         let mut pending = bands.peekable();
+        let mut len = 0;
         while let Some(first) = pending.next() {
-            if first.all_skip != Some(true) {
-                continue;
+            let mut bytes = Cow::Borrowed(first.rbsp.as_slice());
+            if pack && first.all_skip == Some(true) {
+                // Every P_Skip in such a run has reference zero and zero
+                // motion by induction from the top and left. Removing an
+                // edge changes neither prediction nor deblocking. B Direct
+                // does not have that property.
+                let mut extra = 0;
+                while let Some(next) = pending.next_if(|b| b.all_skip == Some(true)) {
+                    extra += next.layout.size.height.get().div_ceil(16);
+                }
+                if extra != 0 {
+                    let size = first.layout.size;
+                    let rows = size.height.get().div_ceil(16) + extra;
+                    let count = rows * size.width.get().div_ceil(16);
+                    let mut w = BitWriter::with_buffer(Vec::new());
+                    job.header(&mut w, first.layout.first)?;
+                    match job.tools.entropy {
+                        Entropy::Cavlc => w.ue(count),
+                        Entropy::Cabac => crate::picture::write_skips(&mut w, job.qp, count),
+                    }
+                    bytes = Cow::Owned(w.finish_rbsp());
+                }
             }
-            let mut rows = first.layout.size.height.get().div_ceil(16);
-            let mut merged = false;
-            while let Some(next) = pending.next_if(|b| b.all_skip == Some(true)) {
-                rows += next.layout.size.height.get().div_ceil(16);
-                next.rbsp.clear();
-                merged = true;
-            }
-            if !merged {
-                continue;
-            }
-            let count = rows * first.layout.size.width.get().div_ceil(16);
-            let mut writer = BitWriter::with_buffer(std::mem::take(&mut first.rbsp));
-            job.header(&mut writer, first.layout.first)?;
-            match job.tools.entropy {
-                Entropy::Cavlc => writer.ue(count),
-                Entropy::Cabac => crate::picture::write_skips(&mut writer, job.qp, count),
-            }
-            first.rbsp = writer.finish_rbsp();
+            len += bytes.len();
+            chunks.push(bytes);
+        }
+        Ok(Self { chunks, len })
+    }
+
+    pub fn append(&self, dst: &mut Vec<u8>, header: u8) -> Result<(), Error> {
+        dst.reserve_exact(self.len + 5 * self.chunks.len());
+        for rbsp in &self.chunks {
+            wmedia_h264::nal::append_annex_b(dst, header, rbsp)?;
         }
         Ok(())
     }
+}
 
+impl Work {
     fn encode(&mut self, inputs: Inputs<'_>, plan: Plan<'_>) -> Result<Trial, Error> {
         let trial = inputs.render(
             &mut self.current,

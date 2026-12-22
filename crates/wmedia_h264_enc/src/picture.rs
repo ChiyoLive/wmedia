@@ -315,7 +315,8 @@ impl Component {
         self.pixels.data.resize(self.rows * self.stride, 0);
     }
 
-    // Called only after the complete reference has passed rate control.
+    // Both reconstructed bands have finished filtering. The frame
+    // pipeline can share them speculatively before ordered VBV acceptance.
     fn link_rows(a: &mut Self, b: &mut Self) {
         let top = b.origin;
         let bottom = a.rows - a.coded_height - a.origin;

@@ -17,13 +17,12 @@ use std::{
 use wmedia_core::{
     Bytes, Frame, Packet, PacketFlags, PacketTiming, Plane, StreamDesc, Video, Yuv420p,
 };
-use wmedia_h264::{Slice, nal};
+use wmedia_h264::Slice;
 
 struct Task {
     input: Arc<Input>,
     job: Job,
     refs: ReferencesInUse,
-    buffers: Arc<Buffers>,
     stream: Arc<StreamDesc<Video>>,
 }
 
@@ -33,76 +32,231 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(Err(Error::Range))
 }
 
-struct Waiting {
-    remaining: usize,
-    task: Option<Box<Task>>,
+// Each prediction consumes its own band plus the neighbour rows copied
+// into its margins. Register dependencies per band, separately from the
+// ordered access-unit result. The submitter owns one initial dependency
+// per band until it has visited every input.
+struct Gate {
+    parents: usize,
     children: Vec<Arc<Node>>,
+    encoded: Option<Result<Work, Error>>,
+    edges: usize,
+}
+
+impl Gate {
+    fn new_set(count: usize, reference: bool) -> Vec<Self> {
+        (0..count)
+            .map(|i| Gate {
+                parents: 1,
+                children: Vec::new(),
+                encoded: None,
+                edges: if reference {
+                    usize::from(i != 0) + usize::from(i + 1 < count)
+                } else {
+                    0
+                },
+            })
+            .collect()
+    }
+
+    // One arrival can publish the current band and either neighbour.
+    fn finish(
+        gates: &mut [Self],
+        index: usize,
+        value: Result<Work, Error>,
+        mut publish: impl FnMut(usize, Result<Work, Error>, Vec<Arc<Node>>),
+    ) {
+        let lo = index.saturating_sub(1);
+        let hi = (index + 1).min(gates.len() - 1);
+        gates[index].encoded = Some(value);
+        if gates[index].edges != 0 {
+            // The second side to finish resolves an edge exactly once.
+            // Failure still resolves the dependency and is reported in
+            // packet order. In particular, reset cannot wait on an edge
+            // whose other side encountered a codec error.
+            for edge in lo..hi {
+                let (before, after) = gates.split_at_mut(edge + 1);
+                let (top, bottom) = (&mut before[edge], &mut after[0]);
+                if let (Some(a), Some(b)) = (&mut top.encoded, &mut bottom.encoded) {
+                    if let (Ok(above), Ok(below)) = (a.as_mut(), b.as_mut())
+                        && let Err(e) = guarded(|| {
+                            Picture::link_rows(&mut above.current, &mut below.current);
+                            Ok(())
+                        })
+                    {
+                        *a = Err(e);
+                        *b = Err(e);
+                    }
+                    top.edges -= 1;
+                    bottom.edges -= 1;
+                }
+            }
+        }
+        for (i, gate) in gates.iter_mut().enumerate().take(hi + 1).skip(lo) {
+            if gate.edges == 0
+                && let Some(band) = gate.encoded.take()
+            {
+                publish(i, band, std::mem::take(&mut gate.children));
+            }
+        }
+    }
+}
+
+struct Waiting {
+    task: Option<Arc<Task>>,
+    gates: Vec<Gate>,
+    remaining: usize,
+}
+
+// Return a band to the session only after its last consumer has let go.
+// Reuse storage by layout and allocate lazily on the encoding worker.
+struct Storage {
+    layout: Layout,
+    spare: Mutex<Vec<Work>>,
 }
 
 struct Node {
     pool: Arc<ThreadPool>,
+    buffers: Arc<[Storage]>,
     waiting: Mutex<Waiting>,
     ready: Condvar,
-    result: OnceLock<Result<Rendered, Error>>,
+    bands: Vec<OnceLock<Result<Work, Error>>>,
+    result: OnceLock<Result<Bytes, Error>>,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        for (slot, storage) in self.bands.iter_mut().zip(self.buffers.iter()) {
+            if let Some(Ok(work)) = slot.take() {
+                storage.spare.lock().unwrap().push(work);
+            }
+        }
+    }
 }
 
 impl Node {
-    fn schedule(pool: Arc<ThreadPool>, parents: &ReferencesInUse, task: Task) -> Arc<Self> {
+    fn schedule(pool: Arc<ThreadPool>, buffers: Arc<[Storage]>, task: Task) -> Arc<Self> {
+        let count = buffers.len();
+        let reference = task.input.header & 0x60 != 0;
+        let gates = Gate::new_set(count, reference);
+        let task = Arc::new(task);
         let node = Arc::new(Self {
             pool,
+            buffers,
             waiting: Mutex::new(Waiting {
-                // A final release by the submitter closes registration.
-                remaining: 1,
-                task: Some(Box::new(task)),
-                children: Vec::new(),
+                task: Some(task.clone()),
+                gates,
+                remaining: count,
             }),
             ready: Condvar::new(),
+            bands: (0..count).map(|_| OnceLock::new()).collect(),
             result: OnceLock::new(),
         });
         {
-            let mut waiting = node.waiting.lock().unwrap();
-            for parent in parents.iter().flatten() {
-                let mut list = parent.waiting.lock().unwrap();
-                if parent.result.get().is_none() {
-                    list.children.push(node.clone());
-                    waiting.remaining += 1;
+            let mut pending = node.waiting.lock().unwrap();
+            for parent in task.refs.iter().flatten() {
+                // Only lock towards ancestors. A completing parent drops
+                // this lock before notifying any descendants.
+                let mut links = parent.waiting.lock().unwrap();
+                for (i, gate) in links.gates.iter_mut().enumerate() {
+                    if parent.bands[i].get().is_none() {
+                        gate.children.push(node.clone());
+                        pending.gates[i].parents += 1;
+                    }
                 }
             }
         }
-        node.release();
+        drop(task);
+        // Start the bottom band first. A finished top band can already
+        // be the first band released on the next picture.
+        for i in (0..count).rev() {
+            node.release(i);
+        }
         node
     }
 
-    fn release(self: &Arc<Self>) {
+    fn release(self: &Arc<Self>, index: usize) {
         let task = {
             let mut waiting = self.waiting.lock().unwrap();
-            waiting.remaining -= 1;
-            if waiting.remaining > 0 {
+            let gate = &mut waiting.gates[index];
+            gate.parents -= 1;
+            if gate.parents != 0 {
                 return;
             }
-            waiting.task.take().expect("single launch")
+            waiting.task.as_ref().expect("registered task").clone()
         };
         let node = self.clone();
         self.pool.spawn_fifo(move || {
-            if let Err(e) = guarded(|| task.start(node.clone())) {
-                node.complete(Err(e));
-            }
+            let result = guarded(|| {
+                let storage = &node.buffers[index];
+                let spare = storage.spare.lock().unwrap().pop();
+                let band = spare.unwrap_or_else(|| storage.layout.allocate());
+                task.encode(index, band)
+            });
+            drop(task);
+            node.finish_band(index, result);
         });
     }
 
-    fn complete(&self, result: Result<Rendered, Error>) {
-        let children = {
-            let mut waiting = self.waiting.lock().unwrap();
-            let _ = self.result.set(result);
-            std::mem::take(&mut waiting.children)
+    fn finish_band(&self, index: usize, value: Result<Work, Error>) {
+        let mut notify = Vec::new();
+        let last = {
+            let mut w = self.waiting.lock().unwrap();
+            Gate::finish(&mut w.gates, index, value, |i, band, children| {
+                let _ = self.bands[i].set(band);
+                if !children.is_empty() {
+                    notify.push((i, children));
+                }
+            });
+            w.remaining -= 1;
+            if w.remaining == 0 {
+                w.task.take()
+            } else {
+                None
+            }
         };
-        self.ready.notify_all();
-        for child in children {
-            child.release();
+        for (i, children) in notify {
+            for next in children {
+                next.release(i);
+            }
+        }
+        if let Some(task) = last {
+            // Release every input before waking a caller who may need a
+            // source pool slot as soon as receive() returns.
+            let result = guarded(move || self.assemble(&task));
+            let _guard = self.waiting.lock().unwrap();
+            let _ = self.result.set(result);
+            self.ready.notify_all();
         }
     }
 
-    fn get(&self) -> Result<&Rendered, Error> {
+    fn band(&self, index: usize) -> Result<&Work, Error> {
+        self.bands[index]
+            .get()
+            .ok_or(Error::Range)?
+            .as_ref()
+            .map_err(|e| *e)
+    }
+
+    fn completed(&self) -> impl ExactSizeIterator<Item = &Work> {
+        (0..self.bands.len()).map(|i| self.band(i).expect("completed picture"))
+    }
+
+    fn assemble(&self, task: &Task) -> Result<Bytes, Error> {
+        for i in 0..self.bands.len() {
+            self.band(i)?;
+        }
+        let payload = super::Payload::collect(self.completed(), task.job, task.input.retry.merge)?;
+        let mut data = if matches!(task.job.kind, Slice::Idr(_)) {
+            task.stream.codec.init_data.to_vec()
+        } else {
+            Vec::new()
+        };
+        payload.append(&mut data, task.input.header)?;
+        Ok(data.into())
+    }
+
+    fn get(&self) -> Result<&Bytes, Error> {
         self.result
             .get()
             .expect("completed dependency")
@@ -110,7 +264,7 @@ impl Node {
             .map_err(|e| *e)
     }
 
-    fn wait(&self) -> Result<&Rendered, Error> {
+    fn wait(&self) -> Result<&Bytes, Error> {
         if self.pool.current_thread_index().is_some() {
             // The user may call receive or reset inside the same pool,
             // including a single-worker pool. Keep helping its queue.
@@ -177,68 +331,11 @@ impl Pictures {
     }
 }
 
-// A picture returns to the session only after the last display or prediction
-// reference has gone away. Layouts are fixed for the duration of the session.
-#[derive(Default)]
-struct Buffers {
-    layouts: Vec<Layout>,
-    spare: Mutex<Vec<Vec<Work>>>,
-}
-
-struct Rendered {
-    buffers: Arc<Buffers>,
-    bands: Vec<Work>,
-    data: Bytes,
-}
-
-impl Drop for Rendered {
-    fn drop(&mut self) {
-        self.buffers
-            .spare
-            .lock()
-            .unwrap()
-            .push(std::mem::take(&mut self.bands));
-    }
-}
-
-// Each band owns its work buffer. A worker that finishes a band can
-// immediately pick up another picture. The final owner joins the margins
-// and writes NAL units in slice order before releasing any dependants.
-struct Batch {
-    task: Box<Task>,
-    parts: Vec<OnceLock<Result<Work, Error>>>,
-}
-
 impl Task {
-    fn start(self: Box<Self>, node: Arc<Node>) -> Result<(), Error> {
-        let spare = self.buffers.spare.lock().unwrap().pop();
-        let mut bands = spare.unwrap_or_else(|| {
-            self.buffers
-                .layouts
-                .iter()
-                .copied()
-                .map(Layout::allocate)
-                .collect()
-        });
-        let last = bands.pop().ok_or(Error::Range)?;
-        let index = bands.len();
-        let batch = Arc::new(Batch {
-            task: self,
-            parts: (0..=index).map(|_| OnceLock::new()).collect(),
-        });
-        for (i, band) in bands.into_iter().enumerate() {
-            let work = batch.clone();
-            let owner = node.clone();
-            node.pool.spawn_fifo(move || work.run(owner, i, band));
-        }
-        batch.run(node, index, last);
-        Ok(())
-    }
-
     fn encode(&self, index: usize, mut band: Work) -> Result<Work, Error> {
         let [a, b, c] = self.refs.each_ref().map(|r| {
             r.as_ref()
-                .map(|p| p.get().map(|frame| &frame.bands[index].current))
+                .map(|p| p.band(index).map(|band| &band.current))
                 .transpose()
         });
         let inputs = Inputs {
@@ -258,58 +355,6 @@ impl Task {
         band.scratch.prepared = false;
         band.encode(inputs, plan)?;
         Ok(band)
-    }
-}
-
-impl Batch {
-    fn run(self: Arc<Self>, node: Arc<Node>, index: usize, band: Work) {
-        let part = guarded(|| self.task.encode(index, band));
-        let _ = self.parts[index].set(part);
-        // Every owner calls into_inner exactly once. Only the last takes
-        // the buffers. Release its input before waking a caller that may
-        // immediately need the same frame pool slot.
-        if let Some(batch) = Arc::into_inner(self) {
-            let result = guarded(move || batch.assemble());
-            node.complete(result);
-        }
-    }
-
-    fn assemble(self) -> Result<Rendered, Error> {
-        let Task {
-            input,
-            job,
-            buffers,
-            stream,
-            ..
-        } = *self.task;
-        let mut bands = self
-            .parts
-            .into_iter()
-            .map(|part| part.into_inner().ok_or(Error::Range)?)
-            .collect::<Result<Vec<_>, _>>()?;
-        if input.header & 0x60 != 0 {
-            for i in 1..bands.len() {
-                let (above, below) = bands.split_at_mut(i);
-                Picture::link_rows(&mut above[i - 1].current, &mut below[0].current);
-            }
-        }
-        if input.retry.merge && job.split {
-            Work::merge_skipped(bands.iter_mut(), job)?;
-        }
-        let mut data = if matches!(job.kind, Slice::Idr(_)) {
-            stream.codec.init_data.to_vec()
-        } else {
-            Vec::new()
-        };
-        data.reserve(bands.iter().map(|b| b.rbsp.len() + 5).sum());
-        for band in bands.iter().filter(|b| !b.rbsp.is_empty()) {
-            nal::append_annex_b(&mut data, input.header, &band.rbsp)?;
-        }
-        Ok(Rendered {
-            buffers,
-            bands,
-            data: data.into(),
-        })
     }
 }
 
@@ -454,7 +499,7 @@ pub(crate) struct Pipeline {
     pub depth: usize,
     pub pool: Arc<ThreadPool>,
     stream: Arc<StreamDesc<Video>>,
-    buffers: Arc<Buffers>,
+    buffers: Arc<[Storage]>,
     waiting: VecDeque<Pending>,
     planned: Pictures,
     committed: Pictures,
@@ -468,10 +513,14 @@ impl Pipeline {
             depth,
             pool,
             stream: encoder.stream.clone(),
-            buffers: Arc::new(Buffers {
-                layouts: encoder.bands.iter().map(|b| b.work.layout).collect(),
-                ..Buffers::default()
-            }),
+            buffers: encoder
+                .bands
+                .iter()
+                .map(|b| Storage {
+                    layout: b.work.layout,
+                    spare: Mutex::new(Vec::new()),
+                })
+                .collect(),
             waiting: VecDeque::new(),
             planned: Pictures::default(),
             committed: Pictures::default(),
@@ -510,15 +559,15 @@ impl Pipeline {
     }
 
     pub fn planes<'a>(&'a self, joined: &'a OnceLock<[Vec<u8>; 3]>) -> Option<[Plane<'a>; 3]> {
-        let bands = &self.displayed.as_ref()?.get().ok()?.bands;
-        let first = bands[0].current.planes();
-        if bands.len() == 1 {
+        let node = self.displayed.as_ref()?;
+        let first = node.band(0).ok()?.current.planes();
+        if node.bands.len() == 1 {
             return Some(first);
         }
         let data = joined.get_or_init(|| {
             std::array::from_fn(|i| {
                 let mut out = Vec::new();
-                for b in bands {
+                for b in node.completed() {
                     out.extend_from_slice(b.current.planes()[i].data);
                 }
                 out
@@ -540,12 +589,11 @@ impl Pipeline {
         job.limit = usize::MAX;
         let task = Task {
             job,
-            refs: parents.clone(),
+            refs: parents,
             input: input.clone(),
-            buffers: self.buffers.clone(),
             stream: self.stream.clone(),
         };
-        Node::schedule(self.pool.clone(), &parents, task)
+        Node::schedule(self.pool.clone(), self.buffers.clone(), task)
     }
 
     fn launch(&mut self, timing: PacketTiming, input: Arc<Input>, job: Job, retries: u32) {
@@ -595,23 +643,17 @@ impl Pipeline {
             let Some(p) = self.waiting.front() else {
                 return Ok(None);
             };
-            let result = p.node.wait()?;
+            let data = p.node.wait()?;
             let job = p.input.job;
             let idr = matches!(job.kind, Slice::Idr(_));
             if rate.is_abr() {
-                let skip = result.bands.iter().all(|b| b.all_skip == Some(true));
-                if !rate.accept_abr(
-                    result.data.len(),
-                    p.feedback(),
-                    skip,
-                    idr,
-                    p.input.repeat_start,
-                ) {
+                let skip = p.node.completed().all(|b| b.all_skip == Some(true));
+                if !rate.accept_abr(data.len(), p.feedback(), skip, idr, p.input.repeat_start) {
                     changed = p.input.header & 0x60 != 0;
                     self.retry(rate)?;
                     continue;
                 }
-                self.costs.observe(p, result.data.len(), skip);
+                self.costs.observe(p, data.len(), skip);
             }
             #[cfg(feature = "residual-stats")]
             {
@@ -622,13 +664,13 @@ impl Pipeline {
                     retries: p.retries,
                     ..Default::default()
                 };
-                for b in &result.bands {
+                for b in p.node.completed() {
                     b.current.collect_stats(stats);
                 }
             }
             let packet = Packet {
                 stream: self.stream.clone(),
-                data: result.data.clone(),
+                data: data.clone(),
                 timing: p.timing,
                 flags: PacketFlags { random_access: idr },
             };
@@ -647,5 +689,47 @@ impl Pipeline {
 impl Drop for Pipeline {
     fn drop(&mut self) {
         self.finish_work();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_band_waits_only_for_its_own_search_margins() {
+        let size = Video {
+            width: 50.try_into().unwrap(),
+            height: 166.try_into().unwrap(),
+        };
+        let bands = super::super::Band::split(size, 5.try_into().unwrap(), true).unwrap();
+        // Include failures in a middle or an edge band. Every dependency
+        // must resolve even when the picture cannot be returned.
+        for reference in [false, true] {
+            for failure in [None, Some(4), Some(2)] {
+                for order in [[0, 1, 2, 3, 4], [4, 3, 1, 0, 2], [1, 3, 2, 0, 4]] {
+                    let mut gates = Gate::new_set(5, reference);
+                    let mut arrived = [false; 5];
+                    let mut ready = [false; 5];
+                    for i in order {
+                        arrived[i] = true;
+                        let value = if failure == Some(i) {
+                            Err(Error::Range)
+                        } else {
+                            Ok(bands[i].work.layout.allocate())
+                        };
+                        Gate::finish(&mut gates, i, value, |k, result, _| {
+                            assert!(!ready[k]);
+                            assert_eq!(result.is_err(), failure == Some(k));
+                            ready[k] = true;
+                        });
+                        for k in 0..5 {
+                            let joined = (k == 0 || arrived[k - 1]) && (k == 4 || arrived[k + 1]);
+                            assert_eq!(ready[k], arrived[k] && (!reference || joined));
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -23,7 +23,7 @@ use wmedia_core::{
     StreamDesc, SubmitError, TimeBase, Video, Yuv420p,
 };
 pub use wmedia_h264::Error;
-use wmedia_h264::{H264, Layout, ParameterSets, Slice, nal};
+use wmedia_h264::{H264, Layout, ParameterSets, Slice};
 
 /// Backwards-compatible name for the P0 intra-only constructor.
 pub type IntraEncoder = H264Encoder;
@@ -715,17 +715,16 @@ impl H264Encoder {
             // triggered the row-level check. Avoid assembling that packet.
             let mut large_overshoot = matches!(trial, Trial::OverBudget { early: true });
             if let Trial::Complete { all_skip } = trial {
-                if split && self.tuning.merge_skipped_slices {
-                    slices::Work::merge_skipped(bands.iter_mut().map(|b| &mut b.work), job)?;
-                }
-                let payload = bands.iter().map(|band| band.work.rbsp.len()).sum::<usize>();
-                if payload <= limit {
+                let payload = slices::Payload::collect(
+                    bands.iter().map(|b| &b.work),
+                    job,
+                    self.tuning.merge_skipped_slices,
+                )?;
+                if payload.len <= limit {
                     data.clear();
-                    data.reserve_exact(overhead + payload);
+                    data.reserve_exact(overhead + payload.len);
                     data.extend_from_slice(prefix);
-                    for band in bands.iter().filter(|b| !b.work.rbsp.is_empty()) {
-                        nal::append_annex_b(&mut data, nal_header, &band.work.rbsp)?;
-                    }
+                    payload.append(&mut data, nal_header)?;
                     // A transient lookahead adjustment must not carry into the
                     // controller's base QP. Preserve genuine VBV retries.
                     let feedback = if qp == start { nominal } else { qp };
@@ -754,7 +753,7 @@ impl H264Encoder {
                             });
                         break;
                     }
-                } else if split && payload >= limit.saturating_mul(3) / 2 {
+                } else if split && payload.len >= limit.saturating_mul(3) / 2 {
                     large_overshoot = true;
                 }
             }

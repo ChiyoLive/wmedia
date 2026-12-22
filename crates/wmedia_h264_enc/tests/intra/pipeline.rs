@@ -234,6 +234,20 @@ fn depth_one_matches_serial_and_deeper_queues_are_schedule_independent() {
 }
 
 #[test]
+fn four_bands_keep_the_same_motion_across_partial_reference_publication() {
+    for rate in [abr(), RateControl::Crf(32)] {
+        let encode = |depth, workers| {
+            let mut e = open(rate, 4);
+            e.set_slice_pool(Some(threads(workers)));
+            e.set_frame_pipeline(depth).unwrap();
+            run(&mut e, rate)
+        };
+        assert!(encode(0, 1) == encode(1, 4));
+        assert!(encode(6, 1) == encode(6, 4));
+    }
+}
+
+#[test]
 fn independent_lists_do_not_depend_on_band_or_frame_scheduling() {
     let rate = RateControl::Crf(27);
     let mut results = Vec::new();
