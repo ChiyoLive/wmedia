@@ -69,6 +69,7 @@
 ## 待办
 
 - 在 Windows 上用 22 段素材完整验收加入 `mac-dev4` 之后的 Recording。四段素材的[初测](windows/recording.md#验收-mac-dev4-之后的版本)已经完成。
-- 解决 `mac-dev4` 的 Live 在 Windows 桌面内容上[变慢的问题](windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4)，再考虑设为默认。
+- 解决 `mac-dev4` 在 Windows 桌面内容上的两个问题：Live [变慢](windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4)，Recording [多用码率](windows/recording.md#在-windows-上打开-mac-dev4)。因为优先保证游戏直播，它已经是 Windows 的默认预设。
+- 缩小 ZeroLatency 在高动态游戏上[与 x264 zerolatency 的差距](windows/live_and_zero_latency.md#mac-dev4-的-zerolatency)。
 - 根据前视预测切片高度，让以 P 帧为主的素材[不再等最慢的切片](mac/threads.md#next-step)。
 - Recording 中两段 Shaka 和 Omuomu 的 SSIM 仍未达标，Live 中 Pac-Man 256 和 Zero AD 的画质仍未达标，见[验收结果](mac/acceptance.md#clips-not-used-for-tuning)。

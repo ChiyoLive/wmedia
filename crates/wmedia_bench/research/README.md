@@ -69,6 +69,7 @@ Name the machine and the reference encoder for every speed or quality number. A 
 ## Open work
 
 - Run the full 22-clip Windows acceptance of Recording since `mac-dev4`. A [first check on four clips](windows/recording.md#验收-mac-dev4-之后的版本) is done.
-- Fix the [slowdown on desktop content](windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) with `mac-dev4` Live on Windows before making it the default.
+- Fix the [slowdown on desktop content](windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) with `mac-dev4` Live on Windows, and the [extra bitrate on desktop content](windows/recording.md#在-windows-上打开-mac-dev4) in Recording. It is the default there because game streaming matters most.
+- Close the [gap to x264 zerolatency](windows/live_and_zero_latency.md#mac-dev4-的-zerolatency) on fast games in ZeroLatency.
 - Predict slice heights from the lookahead, so clips made mostly of P pictures [stop waiting for the slowest slice](mac/threads.md#next-step).
 - Both Shaka windows and Omuomu still miss the SSIM target in Recording, and Pac-Man 256 and Zero AD miss the quality target in Live. See [the results](mac/acceptance.md#clips-not-used-for-tuning).

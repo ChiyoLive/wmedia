@@ -1,4 +1,4 @@
-use crate::{Error, bits::BitReader, nal::unescape};
+use crate::{ColorTags, Error, bits::BitReader, nal::unescape};
 use wmedia_core::{TimeBase, Video};
 
 /// Metadata from a progressive Baseline, Main or 8-bit 4:2:0 High sequence parameter set.
@@ -10,6 +10,8 @@ pub struct BaselineInfo {
     pub level_idc: u8,
     /// Nominal seconds per frame from VUI timing, when present.
     pub interval: Option<TimeBase>,
+    /// Colour tags from the VUI, when present.
+    pub color: Option<ColorTags>,
 }
 
 impl BaselineInfo {
@@ -69,34 +71,38 @@ impl BaselineInfo {
             width: dimension(cols, crop[0], crop[1])?,
             height: dimension(rows, crop[2], crop[3])?,
         };
-        let interval = if r.flag()? { timing(&mut r)? } else { None };
+        let (color, interval) = if r.flag()? {
+            vui(&mut r)?
+        } else {
+            (None, None)
+        };
         Ok(Self {
             size,
             level_idc,
             interval,
+            color,
         })
     }
 }
 
-fn timing(r: &mut BitReader<'_>) -> Result<Option<TimeBase>, Error> {
+fn vui(r: &mut BitReader<'_>) -> Result<(Option<ColorTags>, Option<TimeBase>), Error> {
     if r.flag()? && r.bits(8)? == 255 {
         r.bits(32)?;
     } // extended SAR
     if r.flag()? {
         r.flag()?;
     } // overscan
-    if r.flag()? {
-        r.bits(4)?; // video format and range
-        if r.flag()? {
-            r.bits(24)?;
-        }
-    }
+    let color = if r.flag()? {
+        Some(ColorTags::read(r)?)
+    } else {
+        None
+    };
     if r.flag()? {
         r.ue()?;
         r.ue()?;
     } // chroma location
     if !r.flag()? {
-        return Ok(None);
+        return Ok((color, None));
     }
     let units = r.bits(32)?;
     let scale = r.bits(32)?;
@@ -106,7 +112,7 @@ fn timing(r: &mut BitReader<'_>) -> Result<Option<TimeBase>, Error> {
     } else {
         TimeBase::new(units.checked_mul(2).ok_or(Error::Range)?, scale)
     };
-    base.map(Some).ok_or(Error::Range)
+    Ok((color, Some(base.ok_or(Error::Range)?)))
 }
 
 #[cfg(test)]
@@ -128,7 +134,8 @@ mod tests {
             Ok(BaselineInfo {
                 size,
                 interval: Some(interval),
-                level_idc: 42
+                level_idc: 42,
+                color: None,
             })
         );
         assert_eq!(BaselineInfo::read(units[1]), Err(Error::InvalidNal));

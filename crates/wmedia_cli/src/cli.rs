@@ -5,13 +5,20 @@ use std::{
     env,
     path::{Path, PathBuf},
 };
-use wmedia::h264_enc::{EncodingMode, RateControl};
+use wmedia::h264_enc::{ColorTags, EncodingMode, RateControl};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Mode {
     Recording,
     Live,
     Zero,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Color {
+    Bt709,
+    Bt601,
+    Bt2020,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -50,6 +57,12 @@ pub struct Args {
     tune: Option<Tune>,
     #[arg(long, hide = true, conflicts_with = "tune")]
     recording_game: bool,
+    /// Write these colour tags. Does not convert the input
+    #[arg(long, value_enum)]
+    color: Option<Color>,
+    /// Tag samples as full range instead of limited range
+    #[arg(long, requires = "color")]
+    full_range: bool,
     /// Let Windows place slice workers without physical-core or performance-core preferences
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     #[arg(long)]
@@ -73,6 +86,18 @@ pub struct Args {
 }
 
 impl Args {
+    pub fn color(&self) -> Option<ColorTags> {
+        let tags = match self.color? {
+            Color::Bt709 => ColorTags::BT709,
+            Color::Bt601 => ColorTags::BT601_525,
+            Color::Bt2020 => ColorTags::BT2020,
+        };
+        Some(ColorTags {
+            full_range: self.full_range,
+            ..tags
+        })
+    }
+
     pub fn game_detail(&self) -> bool {
         matches!(self.tune, Some(Tune::Game)) || self.recording_game
     }

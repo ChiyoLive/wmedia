@@ -1,6 +1,6 @@
 //! Session-wide picture identities. Pixel storage is sharded by slice.
 //! Only completed, budget-approved reference pictures advance the slots.
-use super::{EncodingMode, Error, H264Encoder, Slice};
+use super::{ColorTags, EncodingMode, Error, H264Encoder, Slice};
 
 /// Maximum short-term P search depth. Independent of the disposable B limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -204,16 +204,7 @@ impl H264Encoder {
         } else {
             super::Layout::High
         };
-        // A fresh session can already have a rate request queued for its
-        // first input. Reset can discard it, so cover both rates.
-        let mut vbv = self.rate.vbv();
-        if let (Some(v), Some(next)) = (&mut vbv, self.lookahead.as_ref().and_then(|q| q.next_rate))
-        {
-            v.bitrate = v.bitrate.max(next);
-        }
-        let sets = super::ParameterSets::progressive(self.stream.media, self.period, layout, vbv)?;
-        self.level_max_bitrate = sets.max_bitrate();
-        self.stream = super::StreamDesc::for_codec::<super::H264>(&sets, self.stream.time_base);
+        self.publish(layout, self.color)?;
         self.reordered = reordered;
         self.pyramid = pyramid;
         self.weighted_p = weighted_p;
@@ -221,6 +212,42 @@ impl H264Encoder {
         for band in &mut self.bands {
             band.clear_reorder()
         }
+        Ok(())
+    }
+
+    /// Colour tags written to the VUI. `None`, the default, leaves the
+    /// interpretation to the player.
+    pub fn color(&self) -> Option<ColorTags> {
+        self.color
+    }
+
+    /// Describe the colours of the input on a fresh or reset session. The
+    /// samples are not converted. Obtain the stream snapshot afterwards.
+    /// Reset and mode changes preserve the tags.
+    pub fn set_color(&mut self, color: Option<ColorTags>) -> Result<(), Error> {
+        if self.finished || self.in_flight() != 0 || self.last_qp.is_some() {
+            return Err(Error::Range);
+        }
+        if color != self.color {
+            self.publish(self.layout, color)?;
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self, layout: super::Layout, color: Option<ColorTags>) -> Result<(), Error> {
+        // A fresh session can already have a rate request queued for its
+        // first input. Reset can discard it, so cover both rates.
+        let mut vbv = self.rate.vbv();
+        if let (Some(v), Some(next)) = (&mut vbv, self.lookahead.as_ref().and_then(|q| q.next_rate))
+        {
+            v.bitrate = v.bitrate.max(next);
+        }
+        let sets =
+            super::ParameterSets::tagged(self.stream.media, self.period, layout, vbv, color)?;
+        self.level_max_bitrate = sets.max_bitrate();
+        self.stream = super::StreamDesc::for_codec::<super::H264>(&sets, self.stream.time_base);
+        self.layout = layout;
+        self.color = color;
         Ok(())
     }
 }
