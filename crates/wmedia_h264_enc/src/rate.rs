@@ -43,6 +43,41 @@ impl RateControl {
     }
 }
 
+// Short-term ceiling above the ABR target. This is a second bucket: the
+// ABR credit bounds the average, this one bounds each burst.
+#[derive(Clone, Copy)]
+struct Peak {
+    limit: wmedia_h264::Vbv,
+    credit: u64,
+    fraction: u64,
+}
+
+impl Peak {
+    fn new(limit: wmedia_h264::Vbv) -> Self {
+        Self {
+            limit,
+            credit: limit.buffer_bits.into(),
+            fraction: 0,
+        }
+    }
+
+    // Debit an accepted packet and refill for one frame interval. Returns
+    // the QP step that keeps the next pictures from running into the limit.
+    fn commit(&mut self, bits: u64, interval: TimeBase) -> u8 {
+        let (n, d) = interval.ratio();
+        let refill = u64::from(n) * u64::from(self.limit.bitrate) + self.fraction;
+        let target = refill / u64::from(d);
+        self.fraction = refill % u64::from(d);
+        let capacity = u64::from(self.limit.buffer_bits);
+        self.credit = (self.credit - bits + target).min(capacity);
+        match (bits > target, self.credit * 4) {
+            (true, c) if c < capacity => 2,
+            (true, c) if c < capacity * 2 => 1,
+            _ => 0,
+        }
+    }
+}
+
 // Only QP feedback can span pictures. Packet credit, including fractional
 // refills, always commits independently in decode order.
 #[derive(Clone, Copy)]
@@ -153,6 +188,7 @@ pub(super) struct Controller {
     interval: TimeBase,
     credit: u64,
     fraction: u64,
+    peak: Option<Peak>,
     qp: u8,
     applied_bitrate: Option<u32>,
     feedback: AbrFeedback,
@@ -170,6 +206,7 @@ impl Controller {
             interval,
             credit: 0,
             fraction: 0,
+            peak: None,
             qp: 26,
             applied_bitrate: None,
             feedback: AbrFeedback::Single,
@@ -197,8 +234,33 @@ impl Controller {
         Ok(rc)
     }
 
+    // The peak bucket is the one a decoder has to follow.
     pub fn vbv(&self) -> Option<wmedia_h264::Vbv> {
-        self.mode.vbv()
+        self.peak.map(|p| p.limit).or(self.mode.vbv())
+    }
+
+    pub fn set_peak(&mut self, limit: Option<wmedia_h264::Vbv>) -> Result<(), Error> {
+        if let Some(limit) = limit {
+            let RateControl::Abr { bitrate, .. } = self.mode else {
+                return Err(Error::Range);
+            };
+            let (n, d) = self.interval.ratio();
+            let frame = u64::from(n) * u64::from(limit.bitrate);
+            if limit.bitrate < bitrate
+                || limit.bitrate > 50_000_000
+                || limit.buffer_bits > 62_500_000
+                || frame.div_ceil(d.into()) > limit.buffer_bits.into()
+            {
+                return Err(Error::Range);
+            }
+        }
+        self.peak = limit.map(Peak::new);
+        Ok(())
+    }
+
+    // Bits the next access unit may use.
+    fn available(&self) -> u64 {
+        self.peak.map_or(self.credit, |p| p.credit.min(self.credit))
     }
 
     pub fn start_repeat_pair(&mut self, recovery: u16) {
@@ -334,6 +396,7 @@ impl Controller {
         self.reserve_idr(self.refresh.is_some());
         self.last_idr_bits = 0;
         self.fraction = 0;
+        self.peak = self.peak.map(|p| Peak::new(p.limit));
         self.qp = 26;
         self.applied_bitrate = None;
         self.feedback = AbrFeedback::Single;
@@ -360,6 +423,7 @@ impl Controller {
         let (n, d) = self.interval.ratio();
         let ticks = u64::from(n) * u64::from(rate);
         if rate > 50_000_000
+            || self.peak.is_some_and(|p| rate > p.limit.bitrate)
             || ticks < 48 * u64::from(d)
             || ticks.div_ceil(u64::from(d)) > u64::from(*vbv_buffer)
             || *vbv_buffer > 62_500_000
@@ -377,7 +441,7 @@ impl Controller {
     pub fn payload_limit(&self, overhead: usize) -> usize {
         match self.mode {
             RateControl::Cbr { .. } | RateControl::Abr { .. } => {
-                (self.credit as usize / 8).saturating_sub(overhead)
+                (self.available() as usize / 8).saturating_sub(overhead)
             }
             _ => usize::MAX,
         }
@@ -428,7 +492,7 @@ impl Controller {
         // six QP steps. The actual packet still has to fit in full.
         let estimate = detail as f64 / (samples as f64 * 20.) * w as f64 * h as f64;
         let (scale, floor) = if reused { (2., -6) } else { (3., -3) };
-        let ratio = scale * estimate / self.credit.max(1) as f64;
+        let ratio = scale * estimate / self.available().max(1) as f64;
         let delta = (30. + 6. * ratio.log2() - f64::from(qp)).round() as i8;
         qp.saturating_add_signed(delta.clamp(floor, 3)).min(51)
     }
@@ -443,10 +507,13 @@ impl Controller {
             return None;
         };
         // An overflow is a real VBV retry and must affect rate feedback.
-        if qp >= 51 || bytes as u64 > self.credit / 8 {
+        if qp >= 51 || bytes as u64 > self.available() / 8 {
             return None;
         }
-        let target = (u64::from(vbv_buffer) * 33 / 100).max(1);
+        let capacity = self
+            .peak
+            .map_or(vbv_buffer, |p| vbv_buffer.min(p.limit.buffer_bits));
+        let target = (u64::from(capacity) * 33 / 100).max(1);
         let ratio = bytes as f64 * 8. / target as f64;
         if ratio <= 1. {
             return None;
@@ -566,6 +633,29 @@ impl Controller {
     }
 
     fn charge(
+        &mut self,
+        size: usize,
+        data: Option<&mut Vec<u8>>,
+        qp: u8,
+        all_skip: bool,
+        idr: bool,
+    ) -> bool {
+        let bits = size as u64 * 8;
+        if self.peak.is_some_and(|p| bits > p.credit)
+            || !self.charge_average(size, data, qp, all_skip, idr)
+        {
+            return false;
+        }
+        if let Some(peak) = &mut self.peak {
+            let step = peak.commit(bits, self.interval);
+            if step != 0 && !idr {
+                self.qp = self.qp.max((qp + step).min(51));
+            }
+        }
+        true
+    }
+
+    fn charge_average(
         &mut self,
         size: usize,
         data: Option<&mut Vec<u8>>,
@@ -1311,4 +1401,52 @@ fn queued_repeat_reservations_survive_retries_without_advancing_feedback() {
         (rc.credit, rc.fraction, rc.qp),
         (forecast.credit, forecast.fraction, forecast.qp)
     );
+}
+
+#[test]
+fn peak_limit_bounds_bursts_without_touching_the_average() {
+    let interval = TimeBase::new(1, 10).unwrap();
+    let mode = RateControl::Abr {
+        bitrate: 100_000,
+        vbv_buffer: 400_000,
+    };
+    let limit = |bitrate, buffer_bits| {
+        Some(wmedia_h264::Vbv {
+            bitrate,
+            buffer_bits,
+        })
+    };
+    let mut rc = Controller::new(mode, interval).unwrap();
+    assert_eq!(rc.set_peak(limit(99_999, 200_000)), Err(Error::Range));
+    assert_eq!(rc.set_peak(limit(200_000, 19_999)), Err(Error::Range));
+    rc.set_peak(limit(200_000, 100_000)).unwrap();
+    assert_eq!(rc.vbv(), limit(200_000, 100_000));
+    assert_eq!(rc.set_bitrate(200_001), Err(Error::Range));
+    // The average could pay for this packet, the peak could not.
+    assert!(!rc.accept(&mut vec![0; 12_501], 30, false, false));
+    assert!(rc.accept(&mut vec![0; 12_500], 30, false, false));
+    assert_eq!((rc.available(), rc.credit), (20_000, 310_000));
+    assert!(rc.qp >= 32);
+    // Twenty kilobits per frame is exactly the peak rate. It lasts until
+    // the average runs out after another 31 frames.
+    let mut frames = 0;
+    while rc.accept(&mut vec![0; 2_500], 30, false, false) {
+        frames += 1;
+    }
+    assert_eq!(frames, 30);
+    assert_eq!(rc.available(), 10_000);
+    rc.reset();
+    assert_eq!(rc.available(), 100_000);
+    rc.set_peak(None).unwrap();
+    assert_eq!(rc.available(), 400_000);
+    for mode in [
+        RateControl::Crf(24),
+        RateControl::Cbr {
+            bitrate: 100_000,
+            vbv_buffer: 100_000,
+        },
+    ] {
+        let mut other = Controller::new(mode, interval).unwrap();
+        assert_eq!(other.set_peak(limit(200_000, 200_000)), Err(Error::Range));
+    }
 }

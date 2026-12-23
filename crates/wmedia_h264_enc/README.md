@@ -385,6 +385,19 @@ encoder.set_bitrate(4_500_000).unwrap();
 encoder.request_idr();
 ```
 
+An ABR target can also have a separate maximum. The larger `vbv_buffer` lets a difficult scene borrow from quiet seconds before it, while no burst exceeds the maximum plus its own buffer. Without a maximum the behaviour is unchanged.
+
+```rust
+use wmedia_core::{TimeBase,Video};
+use wmedia_h264_enc::{EncodingMode,H264Encoder,RateControl,Vbv};
+let size=Video{width:1920.try_into().unwrap(),height:1080.try_into().unwrap()};
+let interval=TimeBase::new(1,60).unwrap();
+let rate=RateControl::Abr{bitrate:5_000_000,vbv_buffer:20_000_000};
+let slices=8.try_into().unwrap();
+let mut encoder=H264Encoder::preset(EncodingMode::Live,size,interval,interval,120,rate,slices).unwrap();
+encoder.set_max_bitrate(Some(Vbv{bitrate:10_000_000,buffer_bits:10_000_000})).unwrap();
+```
+
 For the CLI and benchmark presets, pass `mode.recommended_keyframe_interval(frame_interval)` to the constructor after checking for `None`. Use seconds per picture, e.g. `TimeBase::new(1001, 30000)` for 30000/1001 fps. The streaming modes allow up to two seconds (59 frames here) and Recording allows four seconds (119 frames). Explicit constructor intervals remain in frames. Changing the buffering mode leaves that interval alone.
 
 The GOP length includes the IDR. The next accepted frame consumes an IDR request and restarts the GOP. Backpressure, unsupported input and failed encoding leave the previous reference and request intact. A reset clears both and starts at an IDR. Bitrate updates affect the next accepted frame. The queued packet stays unchanged.

@@ -1,6 +1,6 @@
 //! Session-wide picture identities. Pixel storage is sharded by slice.
 //! Only completed, budget-approved reference pictures advance the slots.
-use super::{ColorTags, EncodingMode, Error, H264Encoder, Slice};
+use super::{ColorTags, EncodingMode, Error, H264Encoder, Slice, Vbv};
 
 /// Maximum short-term P search depth. Independent of the disposable B limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -232,6 +232,31 @@ impl H264Encoder {
             self.publish(self.layout, color)?;
         }
         Ok(())
+    }
+
+    /// Allow an ABR session to exceed its target for a while, but never this
+    /// limit. Without one, the target also bounds every burst beyond the
+    /// ABR `vbv_buffer`. To benefit from a limit, choose a `vbv_buffer` of
+    /// several seconds and a limit of about one second at the higher rate.
+    ///
+    /// Requires ABR and a fresh or reset session. The limit must be at least
+    /// the target and hold one frame interval. It selects the published
+    /// level, so obtain the stream snapshot afterwards. Reset preserves it.
+    pub fn set_max_bitrate(&mut self, limit: Option<Vbv>) -> Result<(), Error> {
+        if self.finished || self.in_flight() != 0 || self.last_qp.is_some() {
+            return Err(Error::Range);
+        }
+        let next = self.lookahead.as_ref().and_then(|q| q.next_rate);
+        if limit.is_some_and(|l| next.is_some_and(|n| n > l.bitrate)) {
+            return Err(Error::Range);
+        }
+        let previous = self.rate;
+        self.rate.set_peak(limit)?;
+        let result = self.publish(self.layout, self.color);
+        if result.is_err() {
+            self.rate = previous;
+        }
+        result
     }
 
     fn publish(&mut self, layout: super::Layout, color: Option<ColorTags>) -> Result<(), Error> {

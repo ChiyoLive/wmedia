@@ -3,7 +3,7 @@ use crate::Error;
 use wmedia_core::TimeBase;
 
 /// Bounds used when selecting a level. These do not add HRD syntax.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Vbv {
     /// Maximum refill rate in bits per second.
     pub bitrate: u32,

@@ -3,7 +3,7 @@ use wmedia_core::{
     Encoder, Frame, FramePool, Output, Session, TimeBase, Timestamp, Video, Yuv420p,
 };
 use wmedia_h264::{BaselineInfo, nal};
-use wmedia_h264_enc::{ColorTags, EncodingMode, Error, H264Encoder, RateControl, Tuning};
+use wmedia_h264_enc::{ColorTags, EncodingMode, Error, H264Encoder, RateControl, Tuning, Vbv};
 
 const W: usize = 320;
 const H: usize = 192;
@@ -67,14 +67,18 @@ fn picture(pool: &mut FramePool<Yuv420p>, n: usize) -> Frame<Yuv420p> {
 }
 
 fn encode(e: &mut H264Encoder) -> Vec<u8> {
+    packets(e).concat()
+}
+
+fn packets(e: &mut H264Encoder) -> Vec<Vec<u8>> {
     let frames = 80;
     let mut pool = FramePool::new(e.stream().media, 42).unwrap();
-    let (mut sent, mut stream) = (0, Vec::new());
+    let (mut sent, mut out) = (0, Vec::new());
     loop {
         match e.receive().unwrap() {
             Output::Ready(p) => {
                 assert!(p.timing.dts <= p.timing.pts);
-                stream.extend_from_slice(&p.data);
+                out.push(p.data.to_vec());
             }
             Output::NeedInput if sent < frames => {
                 assert!(e.send(picture(&mut pool, sent)).is_ok());
@@ -83,7 +87,7 @@ fn encode(e: &mut H264Encoder) -> Vec<u8> {
                     e.finish().unwrap();
                 }
             }
-            Output::End => return stream,
+            Output::End => return out,
             other => panic!("{other:?}"),
         }
     }
@@ -182,4 +186,69 @@ fn colour_tags_survive_layout_changes_and_reset() {
         // Without the tags the stream is the untouched default again.
         assert!(encode(&mut e) == encode(&mut open(mode, 1)));
     }
+}
+
+// Bits beyond a steady refill in the worst run of packets.
+fn worst_burst(packets: &[Vec<u8>], bitrate: u32) -> f64 {
+    let refill = f64::from(bitrate) / 60.;
+    let (mut debt, mut worst) = (0f64, 0f64);
+    for p in packets {
+        debt += p.len() as f64 * 8.;
+        worst = worst.max(debt);
+        debt = (debt - refill).max(0.);
+    }
+    worst
+}
+
+#[test]
+fn maximum_bitrate_bounds_every_burst() {
+    let (bitrate, limit) = (
+        300_000,
+        Vbv {
+            bitrate: 600_000,
+            buffer_bits: 50_000,
+        },
+    );
+    for mode in [EncodingMode::ZeroLatency, EncodingMode::Live] {
+        let start = |vbv_buffer| {
+            let size = open(mode, 1).stream().media;
+            let rate = RateControl::Abr {
+                bitrate,
+                vbv_buffer,
+            };
+            H264Encoder::preset(mode, size, base(), base(), 120, rate, 4.try_into().unwrap())
+                .unwrap()
+        };
+        let mut e = start(1_200_000);
+        let free = packets(&mut e);
+        assert_eq!(e.set_max_bitrate(Some(limit)), Err(Error::Range));
+        e.reset().unwrap();
+        e.set_max_bitrate(Some(limit)).unwrap();
+        let mut runs = vec![packets(&mut e)];
+        #[cfg(feature = "rayon")]
+        for threads in [1, 4] {
+            let pool = rayon_core::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let mut e = start(1_200_000);
+            e.set_max_bitrate(Some(limit)).unwrap();
+            e.set_preset_pool(std::sync::Arc::new(pool)).unwrap();
+            runs.push(packets(&mut e));
+        }
+        assert!(worst_burst(&free, limit.bitrate) > f64::from(limit.buffer_bits));
+        for run in &runs {
+            assert!(worst_burst(run, limit.bitrate) <= f64::from(limit.buffer_bits));
+            assert!(worst_burst(run, bitrate) <= 1_200_000.);
+        }
+        assert!(runs.len() < 3 || runs[1] == runs[2]);
+        // Longer bursts may still exceed the target.
+        assert!(worst_burst(&runs[0], bitrate) > f64::from(limit.buffer_bits));
+        e.reset().unwrap();
+        assert_eq!(e.set_bitrate(limit.bitrate + 1), Err(Error::Range));
+        e.set_max_bitrate(None).unwrap();
+        assert!(packets(&mut e) == free);
+    }
+    let mut crf = open(EncodingMode::Recording, 1);
+    assert_eq!(crf.set_max_bitrate(Some(limit)), Err(Error::Range));
 }
