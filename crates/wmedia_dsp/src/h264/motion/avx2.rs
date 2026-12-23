@@ -18,6 +18,13 @@ pub(super) static TABLE: DspFns = DspFns {
     luma8: Some(predict8),
     // SAFETY: runtime AVX2 dispatch and a validated quadrant of a 16×16 array.
     luma8_variance: |src, q| unsafe { variance8(src, q) },
+    quadrant_moments: |a, b| {
+        if a.width != 16 || a.height != 16 {
+            return super::quadrant_moments(a, b);
+        }
+        // SAFETY: dispatch requires AVX2. Both views have the same validated extent.
+        unsafe { quadrant_moments(a, b) }
+    },
     variance: |src| {
         if src.width != 16 || src.height != 16 {
             return super::variance(src);
@@ -1532,6 +1539,36 @@ fn variance8(src: &Luma16, q: usize) -> u32 {
     }
     let sum = sum_i32(_mm256_madd_epi16(sums, _mm256_set1_epi16(1))) as u32;
     64 * sum_i32(squares) as u32 - sum * sum
+}
+
+#[target_feature(enable = "avx2")]
+fn quadrant_moments(a: Plane8<'_>, b: Plane8<'_>) -> [[u32; 5]; 4] {
+    // Each 128-bit lane covers one quadrant. Widen before multiplying so
+    // samples above 127 retain their unsigned value, including white.
+    let mut result = [[0; 5]; 4];
+    for (band, dst) in result.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let mut sums = [_mm256_setzero_si256(); 5];
+        for j in band * 8..band * 8 + 8 {
+            let s = _mm256_cvtepu8_epi16(load(&a.data[j * a.stride..]));
+            let r = _mm256_cvtepu8_epi16(load(&b.data[j * b.stride..]));
+            let diff = _mm256_sub_epi16(s, r);
+            sums[0] = _mm256_add_epi16(sums[0], s);
+            sums[1] = _mm256_add_epi16(sums[1], r);
+            sums[2] = _mm256_add_epi32(sums[2], _mm256_madd_epi16(s, s));
+            sums[3] = _mm256_add_epi32(sums[3], _mm256_madd_epi16(r, r));
+            sums[4] = _mm256_add_epi32(sums[4], _mm256_madd_epi16(diff, diff));
+        }
+        for v in &mut sums[..2] {
+            *v = _mm256_madd_epi16(*v, _mm256_set1_epi16(1));
+        }
+        for (k, v) in sums.into_iter().enumerate() {
+            let pairs = _mm256_add_epi32(v, _mm256_srli_si256::<8>(v));
+            let total = _mm256_add_epi32(pairs, _mm256_srli_si256::<4>(pairs));
+            dst[0][k] = _mm256_extract_epi32::<0>(total) as u32;
+            dst[1][k] = _mm256_extract_epi32::<4>(total) as u32;
+        }
+    }
+    result
 }
 
 #[target_feature(enable = "avx2")]

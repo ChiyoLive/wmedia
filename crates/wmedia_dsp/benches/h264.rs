@@ -285,6 +285,22 @@ mod native {
                         .unwrap()
                 })
             });
+            let other = Plane8::new(
+                Plane {
+                    data: &bytes,
+                    stride: 32,
+                },
+                16,
+                16,
+            )
+            .unwrap();
+            group.bench_function("quadrant_moments", |b| {
+                b.iter(|| {
+                    black_box(table)
+                        .quadrant_moments(black_box(source), black_box(other))
+                        .unwrap()
+                })
+            });
             for (name, sparse) in [("gradient_full", false), ("gradient_sparse", true)] {
                 group.bench_function(name, |b| {
                     b.iter(|| {
