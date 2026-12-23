@@ -25,10 +25,11 @@ wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据，�
 以一条完整的音视频处理路径检验组件之间的组合能力。
 
 - H.264 解码（WebRTC/SRT 订阅、导入视频）
+- 导入 VP8、VP9 编码的 WebM（含透明通道），通过硬件解码导入 HEVC 和 AV1
 - MP4 / fMP4 / FLV 封装，MP4/MOV 解封装
 - 像素格式转换与缩放（yuv420p / nv12 / bgra / rgba）
 - 音频重采样、Opus 编解码、纯 Rust 的 AAC-LC 编码器与 AAC 解码适配（§8.2）
-- 平台硬件编解码后端（VideoToolbox、Media Foundation、WebCodecs）
+- 平台硬件编解码后端（NVENC、D3D12、D3D11、VideoToolbox、WebCodecs）
 
 ### 1.3 支持平台
 
@@ -48,7 +49,7 @@ wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据，�
 - 不维护命令行产品。仓库内的[测试 CLI](crates/wmedia_cli/README.md) 仅作为公开 API 的本地测试用例。
 - 不做网络协议（RTMP、SRT、WebRTC、HLS 等），它们可以作为未来独立的 crate。
 - 不做 H.264 之外的视频编码器；不支持隔行扫描、10-bit、4:2:2/4:4:4。
-- 不导入 WebM（VP8/VP9）、HEVC 和 AV1，它们放在第二版。第一版导入 MP4、MOV、MKV 中的 H.264 和 AAC，以及 MP3、WAV、FLAC、OGG 音频。
+- 不做 HEVC 和 AV1 的软件解码。没有对应硬件解码器的电脑会得到明确的错误。第一版导入 MP4、MOV、MKV、WebM 视频，以及 MP3、WAV、FLAC、OGG 音频。
 
 ## 2. 许可证与知识产权约束
 
@@ -111,10 +112,11 @@ flowchart TD
 | `wmedia_h264` | H.264 码流读写（bit reader/writer、Exp-Golomb）、NAL、SPS/PPS/slice header、Annex B ↔ AVCC、`avcC`、CAVLC/CABAC 表 | core |
 | `wmedia_h264_enc` | H.264 软件编码器 | core, dsp, h264 |
 | `wmedia_h264_dec` | H.264 软件解码器 | core, dsp, h264 |
+| `wmedia_vpx_dec` | VP8 和 VP9 软件解码器（计划中） | core, dsp |
 | `wmedia_format` | sans-IO 容器和独立格式映射，MP4、fMP4、FLV，之后 MKV 和 MPEG-TS | core, h264 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
 | `wmedia_audio` | AAC-LC 编码器；之后加入 Opus、AAC 解码和重采样 | core |
-| `wmedia_hw` | 平台硬件后端：NVENC、D3D11 解码、VideoToolbox、WebCodecs | core |
+| `wmedia_hw` | 平台硬件后端：NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
 | `wmedia_bench` | 对比 OpenH264、x264 和 FFmpeg 的 benchmark 与质量测试台（不发布） | core, h264, h264_enc |
 
@@ -454,7 +456,7 @@ enc.request_idr()?;
 | MP4 / MOV | ✅ | ✅ | 录制、导入用户视频 |
 | FLV | ✅ | — | RTMP 推流 |
 | H.264 Annex B 裸流 | ✅ | ✅ | 调试、测试 |
-| MKV | — | ✅ | 导入 H.264 和 AAC |
+| MKV / WebM | — | ✅ | 导入视频，含 WebM 的透明通道 |
 | MPEG-TS | — | ✅ | SRT 输入 |
 
 ### 7.3 录制默认使用 fMP4
@@ -480,7 +482,8 @@ enc.request_idr()?;
 - macOS：VideoToolbox（H.264 编解码）、AudioToolbox（AAC）。
 - Windows 编码：直接调用 NVENC。`probe` 返回显卡、驱动版本和支持的上限，供应用决定界面选项。打开编码器时会再次检查，因为探测无法预知会话数是否已满。NVENC 使用独立的配置类型，只与软件编码器共用数据包、时间戳和色彩标记。
 - 一套 NVENC 绑定支持 12.2、13.0 和 13.1 三个接口版本，自动使用驱动支持的最高版本。每项设置从哪个版本开始可用记录在一张表里，版本不够时报错并指出是哪项设置。输入支持内存、D3D11 纹理和 D3D12 资源。没有开放的设置及原因见 [crate README](crates/wmedia_hw/README.md)。
-- Windows 解码：D3D11，保留共享纹理。
+- Windows 解码：H.264、HEVC、VP9 和 AV1 优先用 D3D12，其次用 D3D11。D3D12 直接在渲染所用的设备上解码，画面不需要拷贝，并用 fence 标明何时可用。D3D11 用于 D3D12 驱动无法解码该码流的显卡。只在打开解码器时选择一次，并把结果告诉应用，应用也可以指定用哪一个。解码中途出错时不会切换。
+- 两套接口使用相同的图像参数，因此码流解析和参考帧管理共用，只有提交和纹理部分不同。NVIDIA 驱动在两套接口里都不提供 VP8，所以 VP8 用软件解码。
 - 不静默切换后端，也不静默修改设置。没有驱动、驱动过旧、设置不受支持、会话数已满、编码中途失败分别报告不同的错误，由应用决定如何处理。
 - wasm：WebCodecs（`VideoEncoder`/`VideoDecoder`/`AudioEncoder`）。
 - 浏览器按具体配置异步探测 H.264 和 AAC。缺少支持时明确报告。wasm 性能以实测为准。平台发布前的许可评估见 §2。
@@ -508,8 +511,8 @@ enc.request_idr()?;
 | rubato | MIT OR Apache-2.0 | 5.1.1 / 2026-12 | 音频重采样 |
 | libxaac（Ittiam） | Apache-2.0 | 2026-10 | AAC-LC 数值表、心理声学、长短块切换、TNS |
 | libavc（Ittiam） | Apache-2.0 | 2026-12 | H.264 解码，含 B 帧、CABAC 和 High Profile |
-| libhevc（Ittiam） | Apache-2.0 | 2026-12 | HEVC 解码，第二版 |
-| libvpx | BSD-3-Clause | 2026-12 | VP8/VP9 解码，第二版 |
+| libhevc（Ittiam） | Apache-2.0 | 2026-12 | 硬件解码所需的 HEVC 头解析和参考帧管理 |
+| libvpx | BSD-3-Clause | 2026-12 | VP8 和 VP9 解码 |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM 解封装 |
 | nv-codec-headers | MIT（见各头文件） | 13.1.15.0 / 2026-12 | NVENC 接口定义，翻译成 Rust |
 | libopus（xiph/opus） | BSD-3-Clause | 2026-12 | Opus 编解码。其可执行程序用作音质对照 |
@@ -538,7 +541,7 @@ enc.request_idr()?;
 | **P1** | 标量 P 帧、运动估计、去块、CBR/VBV/CRF、fMP4/MP4/FLV mux | 真实 H.264 配合预制 AAC 样本通过中途起录、停止与时间偏移测试（§11） |
 | **P2** | 标量算法、编码工具、性能分析、SIMD、并行（§10.1） | 按 §4.1 分场景验收 |
 | **P3** | 以 Universal 验证软件编码集成，H.264 解码、MP4/MOV demux、像素处理 | 验证 1080p60 直播与导入、seek、缩放、再编码。明确含重排帧的输入支持范围 |
-| **P4** | 硬件后端、音频组件、MKV 和 MPEG-TS 解封装、解码性能 | 在声明支持的平台验证直播、录制和 H.264/AAC 文件路径。分别公布纯 Rust、平台和可选原生能力 |
+| **P4** | 硬件后端、音频组件、MKV/WebM 和 MPEG-TS 解封装、VP8/VP9 解码、解码性能 | 在声明支持的平台验证直播、录制和文件导入。分别公布纯 Rust、平台和可选原生能力 |
 | **P5** | 录制调优和 psy-rd | 对标 x264 `medium`，用于录制 |
 
 ### 10.1 P2 实施顺序与验证
@@ -610,7 +613,7 @@ AST 的 `sample_index` 经范围检查后作为媒体位置，时间基为 `1/sa
 
 ### 11.3 应用迁移单独验收
 
-Universal 可按会话逐步接入。按以下顺序替换 FFmpeg：软件编码的录制和推流、NVENC、连麦和 SRT 收流、文件导入。wmedia 第一版覆盖这四步，透明 WebM、HEVC 和 AV1 放在第二版。虚拟摄像头、`libsrt`、构建与分发依赖由应用负责。完全移除 FFmpeg 的验收包括无 FFmpeg 开发文件的干净构建和产物依赖检查。
+Universal 一次性替换 FFmpeg。在此之前，wmedia 第一版要覆盖软件编码的录制和推流、NVENC、连麦和 SRT 收流，以及文件导入（含透明 WebM）。Intel 和 AMD 的硬件编码不在范围内。10 位 HEVC 需要渲染端支持 P010 输入并把 HDR 转为 SDR。虚拟摄像头、`libsrt`、构建与分发依赖由应用负责。完全移除 FFmpeg 的验收包括无 FFmpeg 开发文件的干净构建和产物依赖检查。
 
 ## 12. 工程规范
 

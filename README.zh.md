@@ -75,11 +75,11 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 
 | 能力 | 内容 |
 |---|---|
-| H.264 解码 | 纯 Rust 软件解码器，与编码器共享 SIMD kernel |
-| 封装 / 解封装 | MP4、fMP4、FLV 封装；MP4/MOV、MKV、MPEG-TS 解封装；sans-IO 设计 |
+| 视频解码 | 纯 Rust 软件解码器：H.264（与编码器共享 SIMD kernel）、VP8 和 VP9（含透明通道） |
+| 封装 / 解封装 | MP4、fMP4、FLV 封装；MP4/MOV、MKV/WebM、MPEG-TS 解封装；sans-IO 设计 |
 | 像素处理 | yuv420p / nv12 / bgra / rgba 之间的转换与缩放 |
 | 音频 | 重采样；Opus 编解码；纯 Rust 的 AAC-LC 编码器；AAC 解码 |
-| 硬件加速 | NVENC 编码和 D3D11 解码（Windows）、VideoToolbox（macOS）、WebCodecs（浏览器） |
+| 硬件加速 | NVENC 编码，D3D12 和 D3D11 解码 H.264、HEVC、VP9、AV1（Windows）、VideoToolbox（macOS）、WebCodecs（浏览器） |
 
 ### 支持平台
 
@@ -98,7 +98,7 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 - **不提供 filter graph。** wmedia 提供可组合的组件，如何串联由使用者决定。
 - **不维护面向用户的命令行产品。** 仓库内的 [wmedia CLI](crates/wmedia_cli/README.md) 仅用于在本地调用公开 API 做目视测试，不发布，也不承诺命令行兼容性。
 - **不实现网络协议。** RTMP、SRT、WebRTC、HLS 等不在 wmedia 的范围内，它们适合作为基于 wmedia 的独立项目。
-- **第一版不追求格式覆盖面。** H.264 之外的视频编码、隔行扫描、10-bit、4:2:2 / 4:4:4 等都不在第一版范围内。WebM（VP8/VP9）、HEVC 和 AV1 的导入计划放在第二版。我们宁可把少数格式做到最好，也不做一堆“能用但不好用”的格式。
+- **第一版不追求格式覆盖面。** 软件编码只支持 8 位逐行 4:2:0 的 H.264。HEVC 和 AV1 只有显卡能解码时才能导入。不支持隔行视频。我们宁可把少数格式做到最好，也不做一堆“能用但不好用”的格式。
 - **不封装 FFmpeg。** wmedia 不会以任何形式链接或捆绑 FFmpeg、x264 等 (L)GPL 库。
 
 ## 设计原则
@@ -120,7 +120,7 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 | P1 | P 帧、运动估计、码率控制；MP4 / fMP4 / FLV 封装 |
 | [P2](DESIGN.zh.md#101-p2-实施顺序与验证) | P2.1 标量优化 → P2.2 编码工具 → P2.3 性能分析与 DSP 分发 → P2.4 SIMD → P2.5 High 配置 → P2.6 分场景基线 → P2.7 时域分配 → P2.8 RDO → P2.9 预测与 GOP → P2.10 并行 → P2.11 量化 → P2.12 验收 |
 | P3 | 在 ChiyoCast 中验证集成；H.264 解码器、MP4 解封装、像素处理 |
-| P4 | 平台硬件后端、音频组件、MKV 和 MPEG-TS 解封装 |
+| P4 | 平台硬件后端、音频组件、MKV/WebM 和 MPEG-TS 解封装、VP8 和 VP9 解码 |
 | P5 | 录制调优和 psy-rd |
 
 ChiyoCast 是首个用于验证设计的实际应用。第一版的目标是补齐 ChiyoCast 移除 FFmpeg 所需的全部能力。

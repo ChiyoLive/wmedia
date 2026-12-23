@@ -25,10 +25,11 @@ The software path covers missing hardware, driver initialization failure and use
 Use an end-to-end media workflow to test how the components compose.
 
 - H.264 decoding (WebRTC/SRT subscriptions, imported videos)
+- Importing WebM with VP8 or VP9, including transparency, and HEVC and AV1 through hardware decoding
 - MP4 / fMP4 / FLV muxing, MP4/MOV demuxing
 - Pixel format conversion and scaling (yuv420p / nv12 / bgra / rgba)
 - Audio resampling, Opus encoding and decoding, a pure Rust AAC-LC encoder and AAC decoder integration (§8.2)
-- Platform hardware codec backends (VideoToolbox, Media Foundation, WebCodecs)
+- Platform hardware codec backends (NVENC, D3D12, D3D11, VideoToolbox, WebCodecs)
 
 ### 1.3 Supported platforms
 
@@ -48,7 +49,7 @@ The following are explicitly out of scope for the first release; they are writte
 - No supported command-line product. The unpublished [test CLI](crates/wmedia_cli/README.md) is a local consumer of the public API.
 - No network protocols (RTMP, SRT, WebRTC, HLS, etc.); they can become independent crates in the future.
 - No video encoders other than H.264; no interlaced video, 10-bit, or 4:2:2/4:4:4.
-- No WebM (VP8/VP9), HEVC or AV1 import. These belong to the second release. The first one imports H.264 with AAC from MP4, MOV and MKV, plus MP3, WAV, FLAC and OGG audio.
+- No software decoding of HEVC or AV1. A computer without a hardware decoder for them gets a clear error. The first release imports MP4, MOV, MKV and WebM video, plus MP3, WAV, FLAC and OGG audio.
 
 ## 2. License and intellectual property constraints
 
@@ -111,10 +112,11 @@ flowchart TD
 | `wmedia_h264` | H.264 bitstream reading and writing (bit reader/writer, Exp-Golomb), NAL, SPS/PPS/slice header, Annex B ↔ AVCC, `avcC`, CAVLC/CABAC tables | core |
 | `wmedia_h264_enc` | H.264 software encoder | core, dsp, h264 |
 | `wmedia_h264_dec` | H.264 software decoder | core, dsp, h264 |
+| `wmedia_vpx_dec` | VP8 and VP9 software decoders (planned) | core, dsp |
 | `wmedia_format` | sans-IO containers and independent mappings for MP4, fMP4, FLV and later MKV and MPEG-TS | core, h264 |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
 | `wmedia_audio` | AAC-LC encoder; later Opus, AAC decoding and resampling | core |
-| `wmedia_hw` | Platform hardware backends: NVENC, D3D11 decoding, VideoToolbox, WebCodecs | core |
+| `wmedia_hw` | Platform hardware backends: NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core |
 | `wmedia` | Feature-gated facade | core, other components optional |
 | `wmedia_bench` | Benchmark and quality harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc |
 
@@ -454,7 +456,7 @@ Expose a public mapping interface per container. [`Mp4CodecMapping`](crates/wmed
 | MP4 / MOV | ✅ | ✅ | Recording, importing user videos |
 | FLV | ✅ | — | RTMP streaming |
 | Raw H.264 Annex B | ✅ | ✅ | Debugging, testing |
-| MKV | — | ✅ | Importing H.264 with AAC |
+| MKV / WebM | — | ✅ | Importing video, including the alpha channel of WebM |
 | MPEG-TS | — | ✅ | SRT input |
 
 ### 7.3 Recording defaults to fMP4
@@ -480,7 +482,8 @@ Default to fMP4, emit the initialization segment early and commit complete fragm
 - macOS: VideoToolbox (H.264 encoding and decoding), AudioToolbox (AAC).
 - Windows encoding: call NVENC directly. `probe` lists the adapters, driver version and supported limits so an application can build its UI. Opening an encoder checks again, because a probe cannot predict a full session limit. NVENC has its own configuration type and shares only packets, timing and color tags with the software encoder.
 - One NVENC binding serves interface versions 12.2, 13.0 and 13.1. The newest version that the driver has is used. A table records the first version of each setting, and an older session refuses the setting by name. Input is host memory, D3D11 textures or D3D12 resources. The [crate README](crates/wmedia_hw/README.md) lists the settings left out and why.
-- Windows decoding: D3D11 with shared textures.
+- Windows decoding: H.264, HEVC, VP9 and AV1 with D3D12 first and D3D11 second. D3D12 decodes on the device that renders, so a picture needs no copy, and a fence tells when it is ready. D3D11 is for adapters whose D3D12 driver cannot decode the stream. The choice is made once, when a decoder opens, and is reported to the application, which can also force one of them. An error in the middle of a stream does not switch.
+- Both interfaces take the same picture parameters, so parsing and reference management are shared and only submission and textures differ. VP8 stays in software, because NVIDIA's driver offers it in neither interface.
 - Never switch backends or change a setting silently. A missing driver, an old driver, an unsupported setting, a full session limit and a failure while encoding are distinct errors. The application decides what to do next.
 - wasm: WebCodecs (`VideoEncoder`/`VideoDecoder`/`AudioEncoder`).
 - Probe browser H.264 and AAC configurations asynchronously. Report unsupported configurations. Measure wasm performance directly. See §2 for the pre-release licensing review.
@@ -508,8 +511,8 @@ Default to fMP4, emit the initialization segment early and commit complete fragm
 | rubato | MIT OR Apache-2.0 | 5.1.1 / 2026-12 | Audio resampling |
 | libxaac (Ittiam) | Apache-2.0 | 2026-10 | AAC-LC tables, psychoacoustics, block switching, TNS |
 | libavc (Ittiam) | Apache-2.0 | 2026-12 | H.264 decoding with B pictures, CABAC and High profile |
-| libhevc (Ittiam) | Apache-2.0 | 2026-12 | HEVC decoding, second release |
-| libvpx | BSD-3-Clause | 2026-12 | VP8/VP9 decoding, second release |
+| libhevc (Ittiam) | Apache-2.0 | 2026-12 | HEVC headers and reference management for hardware decoding |
+| libvpx | BSD-3-Clause | 2026-12 | VP8 and VP9 decoding |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM demuxing |
 | nv-codec-headers | MIT (per header) | 13.1.15.0 / 2026-12 | NVENC API definitions, translated to Rust |
 | libopus (xiph/opus) | BSD-3-Clause | 2026-12 | Opus encoding and decoding. Its executable is the quality control |
@@ -538,7 +541,7 @@ Reference priorities: rav1e for the encoder core; scuffle + h264-reader for the 
 | **P1** | Scalar P-frames, motion estimation, deblocking, CBR/VBV/CRF and fMP4/MP4/FLV mux | Real H.264 and prepared AAC samples pass late recording, stopping and timestamp offset tests (§11) |
 | **P2** | Scalar algorithms, coding tools, profiling, SIMD and parallelism (§10.1) | Validate each mode under §4.1 |
 | **P3** | Validate software encoding with Universal, H.264 decoding, MP4/MOV demux and pixel processing | Verify 1080p60 live output, import, seek, scale and re-encode. Document supported input reordering |
-| **P4** | Hardware backends, audio, MKV and MPEG-TS demuxing, decoder performance | Validate live, recording and H.264/AAC file paths on supported platforms. Publish pure Rust, platform and optional native coverage separately |
+| **P4** | Hardware backends, audio, MKV/WebM and MPEG-TS demuxing, VP8/VP9 decoding, decoder performance | Validate live, recording and file import on supported platforms. Publish pure Rust, platform and optional native coverage separately |
 | **P5** | Recording refinements and psy-rd | Matches x264 `medium`, for recording |
 
 ### 10.1 P2 implementation order and verification
@@ -610,7 +613,7 @@ Use the AST `sample_index` as the media position after range checking, with time
 
 ### 11.3 Separate application migration criteria
 
-Universal can migrate session by session. Replace FFmpeg in this order: software recording and streaming, NVENC, WebRTC and SRT input, then file import. The first wmedia release covers all four. WebM with alpha, HEVC and AV1 wait for the second. The application keeps virtual cameras, `libsrt`, build and distribution dependencies. Verify complete FFmpeg removal with a clean build without FFmpeg development files and an artifact dependency check.
+Universal replaces FFmpeg in one step, after the first wmedia release covers software recording and streaming, NVENC, WebRTC and SRT input, and file import including WebM with alpha. Intel and AMD hardware encoders are not covered. HEVC in 10 bits needs a renderer that accepts P010 and maps HDR to SDR. The application keeps virtual cameras, `libsrt`, build and distribution dependencies. Verify complete FFmpeg removal with a clean build without FFmpeg development files and an artifact dependency check.
 
 ## 12. Engineering conventions
 

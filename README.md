@@ -75,11 +75,11 @@ Around the encoder, the first release also provides what a complete application 
 
 | Capability | Scope |
 |---|---|
-| H.264 decoding | A pure Rust software decoder that shares its SIMD kernels with the encoder |
-| Muxing / demuxing | MP4, fMP4 and FLV muxing; MP4/MOV, MKV and MPEG-TS demuxing; sans-IO design |
+| Video decoding | Pure Rust software decoders for H.264, which shares its SIMD kernels with the encoder, and for VP8 and VP9 with transparency |
+| Muxing / demuxing | MP4, fMP4 and FLV muxing; MP4/MOV, MKV/WebM and MPEG-TS demuxing; sans-IO design |
 | Pixel processing | Conversion and scaling between yuv420p / nv12 / bgra / rgba |
 | Audio | Resampling; Opus encoding and decoding; a pure Rust AAC-LC encoder; AAC decoding |
-| Hardware acceleration | NVENC encoding and D3D11 decoding (Windows), VideoToolbox (macOS), WebCodecs (browsers) |
+| Hardware acceleration | NVENC encoding, D3D12 and D3D11 decoding of H.264, HEVC, VP9 and AV1 (Windows), VideoToolbox (macOS), WebCodecs (browsers) |
 
 ### Supported platforms
 
@@ -98,7 +98,7 @@ Writing down what we will not do matters as much as writing down what we will:
 - **No filter graph.** wmedia provides composable components; how to connect them is up to you.
 - **No supported command-line product.** The unpublished [wmedia CLI](crates/wmedia_cli/README.md) exercises the public library API for local visual tests. Its interface may change at any time.
 - **No network protocols.** RTMP, SRT, WebRTC, HLS and the like are outside wmedia's scope; they are better suited to independent projects built on top of wmedia.
-- **No breadth of formats in the first release.** Video codecs other than H.264, interlaced video, 10-bit, 4:2:2 / 4:4:4 and so on are out of scope for the first release. WebM (VP8/VP9), HEVC and AV1 import are planned for the second. We would rather do a few formats really well than many formats that merely work.
+- **No breadth of formats in the first release.** Software encoding covers 8-bit progressive H.264 in 4:2:0 only. HEVC and AV1 can be imported where the GPU decodes them. Interlaced video is out of scope. We would rather do a few formats really well than many formats that merely work.
 - **No FFmpeg wrapping.** wmedia will never link or bundle FFmpeg, x264 or other (L)GPL libraries in any form.
 
 ## Design principles
@@ -120,7 +120,7 @@ See the [design document](DESIGN.md) for the architecture and trade-offs in deta
 | P1 | P-frames, motion estimation, rate control; MP4 / fMP4 / FLV muxing |
 | [P2](DESIGN.md#101-p2-implementation-order-and-verification) | P2.1 scalar improvements → P2.2 coding tools → P2.3 profiling and DSP dispatch → P2.4 SIMD → P2.5 High profile → P2.6 per-mode baselines → P2.7 temporal allocation → P2.8 RDO → P2.9 prediction and GOP → P2.10 parallelism → P2.11 quantization → P2.12 acceptance |
 | P3 | Validate integration with ChiyoCast; H.264 decoder, MP4 demuxing, pixel processing |
-| P4 | Platform hardware backends, audio components, MKV and MPEG-TS demuxing |
+| P4 | Platform hardware backends, audio components, MKV/WebM and MPEG-TS demuxing, VP8 and VP9 decoding |
 | P5 | Recording tuning and psy-rd |
 
 ChiyoCast is the first real-world application we use to validate the design. The first release aims to cover everything ChiyoCast needs to remove FFmpeg.
