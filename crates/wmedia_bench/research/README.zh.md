@@ -2,52 +2,56 @@
 
 [English](README.md) | 简体中文
 
-这里记录为了让编码器更快、码率更低试过哪些办法，哪些有用，哪些没用。怎么运行测试见 [bench 说明](../README.md)。
+这里记录为了让编码器更快、效果更好试过哪些办法，哪些有用，哪些没用。怎么运行测试见 [bench 说明](../README.md)。
 
 ## 内容放在哪里
 
 | 目录 | 内容 | 语言 |
 |---|---|---|
-| [protocols](protocols/) | 怎么测、怎样算通过 | 英文 |
-| [common](common/) | 所有平台通用的编码思路 | 英文 |
-| [mac](mac/) | NEON、线程和 Apple Silicon 上的结果 | 英文 |
-| [windows](windows/) | AVX2、CPU 调度、PGO 和 Windows 上的结果 | 中文 |
-| [gte](gte/) | 几何张量编码器研究线 | 英文 |
+| [audio](audio/) | 音频编码器，每种格式一篇笔记 | 英文 |
+| [video/protocols](video/protocols/) | 怎么测、怎样算通过 | 英文 |
+| [video/common](video/common/) | 所有平台通用的编码思路 | 英文 |
+| [video/mac](video/mac/) | NEON、线程和 Apple Silicon 上的结果 | 英文 |
+| [video/windows](video/windows/) | AVX2、CPU 调度、PGO 和 Windows 上的结果 | 中文 |
+| [video/gte](video/gte/) | 几何张量编码器研究线 | 英文 |
 
-### 通用思路
+### 音频
 
-- [运动搜索](common/motion_search.md)：从哪里开始搜、怎么比较候选、搜多久
-- [B 帧与参考帧](common/b_pictures.md)：分组长度、金字塔、直接预测
-- [码率分配](common/rate_allocation.md)：哪些块和帧多给比特、缓冲区控制
-- [模式选择与量化](common/mode_decision.md)：跳过、帧内、帧间的取舍，网格量化
-- [场景变化](common/scene_changes.md)：切镜、静止画面、GOP 长度
-- [AAC](common/aac.md)：和其他编码器比较噪声与速度，以及哪些做法有效
+- [AAC](audio/aac.md)：和其他编码器比较噪声与速度，以及哪些做法有效
 
-### Mac
+### 视频：通用思路
 
-- [验收结果](mac/acceptance.md)：最近一次完整结果、[全部测试点](mac/acceptance.csv)和历史
-- [内核](mac/kernels.md)：NEON、变换、去块滤波、CABAC
-- [线程](mac/threads.md)：帧流水线、切片、延迟
-- [其他编码器](mac/other_encoders.md)：与 rusty_h264 的对比
+- [运动搜索](video/common/motion_search.md)：从哪里开始搜、怎么比较候选、搜多久
+- [B 帧与参考帧](video/common/b_pictures.md)：分组长度、金字塔、直接预测
+- [码率分配](video/common/rate_allocation.md)：哪些块和帧多给比特、缓冲区控制
+- [模式选择与量化](video/common/mode_decision.md)：跳过、帧内、帧间的取舍，网格量化
+- [场景变化](video/common/scene_changes.md)：切镜、静止画面、GOP 长度
 
-### Windows
+### 视频：Mac
 
-- [录制](windows/recording.md)：最近一次完整结果，以及下一版怎么测
-- [直播与零延迟](windows/live_and_zero_latency.md)：在 Windows 上开发的可选预设
-- [内核](windows/kernels.md)：AVX2、去块滤波、CABAC
-- [调度](windows/scheduling.md)：选哪些核心、输入流水线、切片数
-- [PGO](windows/pgo.md)：按实际运行数据优化的构建
+- [验收结果](video/mac/acceptance.md)：最近一次完整结果、[全部测试点](video/mac/acceptance.csv)和历史
+- [内核](video/mac/kernels.md)：NEON、变换、去块滤波、CABAC
+- [线程](video/mac/threads.md)：帧流水线、切片、延迟
+- [其他编码器](video/mac/other_encoders.md)：与 rusty_h264 的对比
 
-### 研究线与测试方法
+### 视频：Windows
 
-- [GTE 实验](gte/experiments.md)，以及[研究计划](../../wmedia_h264_enc/RESEARCH.zh.md)
-- [三条产品线的测试协议](protocols/tracks_protocol.md)：验收规则
-- [回归素材](protocols/regression_inputs.md)、[公开素材](protocols/public_inputs.md)和[素材候选](protocols/source_shortlist.md)
-- [单切片测试](protocols/single_slice.md)：排除线程和缓冲影响的对比
+- [录制](video/windows/recording.md)：最近一次完整结果，以及下一版怎么测
+- [直播与零延迟](video/windows/live_and_zero_latency.md)：在 Windows 上开发的可选预设
+- [内核](video/windows/kernels.md)：AVX2、去块滤波、CABAC
+- [调度](video/windows/scheduling.md)：选哪些核心、输入流水线、切片数
+- [PGO](video/windows/pgo.md)：按实际运行数据优化的构建
+
+### 视频：研究线与测试方法
+
+- [GTE 实验](video/gte/experiments.md)，以及[研究计划](../../wmedia_h264_enc/RESEARCH.zh.md)
+- [三条产品线的测试协议](video/protocols/tracks_protocol.md)：验收规则
+- [回归素材](video/protocols/regression_inputs.md)、[公开素材](video/protocols/public_inputs.md)和[素材候选](video/protocols/source_shortlist.md)
+- [单切片测试](video/protocols/single_slice.md)：排除线程和缓冲影响的对比
 
 ## 管理规则
 
-1. **先分平台，再分主题。** 改变编码方式的思路放进 `common/`，不管是在哪个平台上发现的。只有依赖平台的内容才放进 `mac/` 或 `windows/`。
+1. **先分音频和视频，再分平台和主题。** 改变视频编码方式的思路放进 `video/common/`，不管是在哪个平台上发现的。只有依赖平台的内容才放进 `video/mac/` 或 `video/windows/`。音频笔记直接放在 `audio/` 下，等某个平台需要单独记录时再细分。
 2. **一个主题一篇笔记。** 新实验写进已有的同主题笔记，不按轮次、日期或版本新建文件和目录。
 3. **每个实验写清五件事。** 想解决什么、思路、效果、采用了没有、为什么。失败的实验也要留下，免得以后重复尝试。
 4. **不依赖提交号。** PR 用压缩合并，分支上的提交以后会消失。请写成“加入帧流水线之前的版本”这样的说法，有选项名或预设名就一起写上。
@@ -69,8 +73,8 @@
 
 ## 待办
 
-- 在 Windows 上用 22 段素材完整验收加入 `mac-dev4` 之后的 Recording。四段素材的[初测](windows/recording.md#验收-mac-dev4-之后的版本)已经完成。
-- 解决 `mac-dev4` 在 Windows 桌面内容上的两个问题：Live [变慢](windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4)，Recording [多用码率](windows/recording.md#在-windows-上打开-mac-dev4)。因为优先保证游戏直播，它已经是 Windows 的默认预设。
-- 缩小 ZeroLatency 在高动态游戏上[与 x264 zerolatency 的差距](windows/live_and_zero_latency.md#mac-dev4-的-zerolatency)。
-- 根据前视预测切片高度，让以 P 帧为主的素材[不再等最慢的切片](mac/threads.md#next-step)。
-- Recording 中两段 Shaka 和 Omuomu 的 SSIM 仍未达标，Live 中 Pac-Man 256 和 Zero AD 的画质仍未达标，见[验收结果](mac/acceptance.md#clips-not-used-for-tuning)。
+- 在 Windows 上用 22 段素材完整验收加入 `mac-dev4` 之后的 Recording。四段素材的[初测](video/windows/recording.md#验收-mac-dev4-之后的版本)已经完成。
+- 解决 `mac-dev4` 在 Windows 桌面内容上的两个问题：Live [变慢](video/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4)，Recording [多用码率](video/windows/recording.md#在-windows-上打开-mac-dev4)。因为优先保证游戏直播，它已经是 Windows 的默认预设。
+- 缩小 ZeroLatency 在高动态游戏上[与 x264 zerolatency 的差距](video/windows/live_and_zero_latency.md#mac-dev4-的-zerolatency)。
+- 根据前视预测切片高度，让以 P 帧为主的素材[不再等最慢的切片](video/mac/threads.md#next-step)。
+- Recording 中两段 Shaka 和 Omuomu 的 SSIM 仍未达标，Live 中 Pac-Man 256 和 Zero AD 的画质仍未达标，见[验收结果](video/mac/acceptance.md#clips-not-used-for-tuning)。

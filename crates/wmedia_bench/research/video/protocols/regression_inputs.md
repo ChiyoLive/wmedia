@@ -1,6 +1,6 @@
 # Fixed regression inputs
 
-Six short clips that every version is measured on: a camera, a game and a screen recording, each at 720p and 1080p. They repeat 120 frames at 60 Hz and include an enlarged CIF camera, so they do not show the detail or motion of native 1080p60 captures. Use the [public corpus](../../datasets/README.md) for that. The acceptance rules are in the [track protocol](tracks_protocol.md).
+Six short clips that every version is measured on: a camera, a game and a screen recording, each at 720p and 1080p. They repeat 120 frames at 60 Hz and include an enlarged CIF camera, so they do not show the detail or motion of native 1080p60 captures. Use the [public corpus](../../../datasets/README.md) for that. The acceptance rules are in the [track protocol](tracks_protocol.md).
 
 ## Sources
 

@@ -1,6 +1,6 @@
 # Public encoder test corpus
 
-[中文](README.zh.md) · [Recipe](wmedia-bench.csv) · [Generated lock](wmedia-bench.lock.csv) · [Acceptance protocol](../research/protocols/tracks_protocol.md)
+[中文](README.zh.md) · [Recipe](wmedia-bench.csv) · [Generated lock](wmedia-bench.lock.csv) · [Acceptance protocol](../research/video/protocols/tracks_protocol.md)
 
 **Add every new clip to `wmedia-bench.csv`. Do not create another CSV for a topic, platform or experiment.** To run only some clips, [pick them on the command line](#pick-clips-for-a-run).
 
@@ -48,7 +48,7 @@ To choose by content, list the candidates with `corpus.py report` and its filter
 
 ### Long windows
 
-Seven clips whose names end in `-long` each cover about 16 continuous seconds, enough for eight streaming or four recording intervals. They come from recordings that already have a short clip in dev and do not overlap it. They add 5,200 frames and no new works. The encoder starts and drains once per clip. See the [IDR limits](../research/protocols/tracks_protocol.md#keyframe-intervals).
+Seven clips whose names end in `-long` each cover about 16 continuous seconds, enough for eight streaming or four recording intervals. They come from recordings that already have a short clip in dev and do not overlap it. They add 5,200 frames and no new works. The encoder starts and drains once per clip. See the [IDR limits](../research/video/protocols/tracks_protocol.md#keyframe-intervals).
 
 | Native fps | Frames per window | Clips |
 |---|---:|---|
@@ -71,25 +71,25 @@ The clips below use the first 120 frames or a 120-frame window at the native siz
 
 ## Selection and isolation
 
-The [frozen comparison](../research/mac/acceptance.md#what-the-held-out-set-showed) used the eight validation inputs once for ZeroLatency and Live. Use archived measurements for review. Keep the six final test inputs sealed until Recording iteration is complete. For new experiments, restrict media operations to `--split dev` or `--split regression`.
+The [frozen comparison](../research/video/mac/acceptance.md#what-the-held-out-set-showed) used the eight validation inputs once for ZeroLatency and Live. Use archived measurements for review. Keep the six final test inputs sealed until Recording iteration is complete. For new experiments, restrict media operations to `--split dev` or `--split regression`.
 
 | Split | Sources | Use |
 |---|---|---|
-| regression | Foreman, SuperTux and wiki editing at two sizes, plus two YouTube works at two sizes | Tune and preserve the [original six input gates](../research/protocols/regression_inputs.md). Report platform renditions separately |
+| regression | Foreman, SuperTux and wiki editing at two sizes, plus two YouTube works at two sizes | Tune and preserve the [original six input gates](../research/video/protocols/regression_inputs.md). Report platform renditions separately |
 | dev | Games, animation, camera programs, live composites and virtual presenters | Explore algorithms and sweep parameters |
 | validation | DOTA2, Euro Truck Simulator 2, Life, Debugging, MountainBike, TreesAndGrass, Starward, Pukey Goddess Shot Trick | Compare shortlisted policies |
 | test | Minecraft, Witcher 3, Sniper, Spreadsheet, Slides1, WalkingInStreet | Evaluate a fixed release candidate once per holdout version |
 
 Assign each work to one split before selecting recordings or windows. All encoder modes share the assignment. A `content_id` belongs to one `split`. For example, use `minecraft` for Minecraft recordings by different creators. Use one `group_id` per recording, including reuploads, transcodes, windows, crops and other variants. Assign a unique `clip_id` per measurement. The tool checks IDs and identical hashes. Review related works and edited copies manually.
 
-Variants do not increase the independent source count. Report each clip separately, distinguishing native, transformed and platform inputs. Retire a holdout work once its scores inform a decision. Preparation and content analysis never run the encoder under test. The [shortlist](../research/protocols/source_shortlist.md) records initial proposals. Use the locked recipe for actual windows.
+Variants do not increase the independent source count. Report each clip separately, distinguishing native, transformed and platform inputs. Retire a holdout work once its scores inform a decision. Preparation and content analysis never run the encoder under test. The [shortlist](../research/video/protocols/source_shortlist.md) records initial proposals. Use the locked recipe for actual windows.
 
 ### Clip length
 
 Choose duration by measurement. The split controls eligibility for tuning independently of duration.
 
 - Keep 120 frames for fixed regressions and quick comparisons (2 s at 60 fps, 4 s at 30 fps). Keep short AOM excerpts intact. Never loop or duplicate frames to reach a duration.
-- For sustained rate control, choose [10–30 continuous seconds](../research/protocols/public_inputs.md). Several dev clips contain 600 frames (10 s at 60 fps, 20 s at 30 fps). Run once with `--frames 600`, counting startup and drain once. Longer scene transitions or rate steps can use additional windows in the same split.
+- For sustained rate control, choose [10–30 continuous seconds](../research/video/protocols/public_inputs.md). Several dev clips contain 600 frames (10 s at 60 fps, 20 s at 30 fps). Run once with `--frames 600`, counting startup and drain once. Longer scene transitions or rate steps can use additional windows in the same split.
 - Keep the locked playback rate through encoding and measurement. Use `--format 1280x720@25` for `omuomu` and `--format 1920x1080@30000/1001` for `ikiru` and `quizknock`. Report each duration and cadence separately.
 
 The 600-frame development windows cover driving and Apex highlights by the same presenter (`shaka-driving`, `shaka-apex`), game footage with a virtual presenter (`requiem`) and quiet conversation (`ohka-art`). Keep both SHAKA recordings in development. Reserve `pukey-goddess` for validation with a different presenter and layout.
@@ -142,9 +142,9 @@ Only `process` writes the lock. It reuses source downloads and decodes and analy
 
 Analyze the final encoder input using unexpanded luma code values. SI/TI follow the [FFmpeg filter](https://ffmpeg.org/ffmpeg-filters.html#siti) implementation, informed by [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications). Use these descriptors for selection and interpret different resolutions and frame rates separately.
 
-[tracks.py](../research/protocols/public_inputs.md#measuring-supplemental-inputs) requires at least 41 frames. All three modes support `--format WIDTHxHEIGHT@FPS` with an integer or exact fraction and the locked `--frames` count. Rebuild the OpenH264 wrapper for native ZeroLatency runs. Bare heights retain the original six-input protocol.
+[tracks.py](../research/video/protocols/public_inputs.md#measuring-supplemental-inputs) requires at least 41 frames. All three modes support `--format WIDTHxHEIGHT@FPS` with an integer or exact fraction and the locked `--frames` count. Rebuild the OpenH264 wrapper for native ZeroLatency runs. Bare heights retain the original six-input protocol.
 
-For a [full development sweep](../research/mac/acceptance.md#history), use `--split dev` in place of filenames, geometry and frame counts. The driver reads the lock, checks each prepared pixel hash and uses the exact rate and length. It never downloads media. Set `--root` or `WMEDIA_CORPUS_DIR` to use a custom cache. With `--keep-going`, point failures are written to stderr and the command returns a nonzero status after the sweep.
+For a [full development sweep](../research/video/mac/acceptance.md#history), use `--split dev` in place of filenames, geometry and frame counts. The driver reads the lock, checks each prepared pixel hash and uses the exact rate and length. It never downloads media. Set `--root` or `WMEDIA_CORPUS_DIR` to use a custom cache. With `--keep-going`, point failures are written to stderr and the command returns a nonzero status after the sweep.
 
 ```sh
 uv run python crates/wmedia_bench/tools/tracks.py live quality --split dev --tools aq-tree-b-rdo-angles --keep-going > live.csv 2> live.log

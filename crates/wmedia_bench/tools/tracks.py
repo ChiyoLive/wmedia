@@ -1,4 +1,4 @@
-"""Run independent speed screens or verified RD sweeps. See research/protocols/tracks_protocol.md."""
+"""Run independent speed screens or verified RD sweeps. See research/video/protocols/tracks_protocol.md."""
 import argparse
 import csv
 import hashlib

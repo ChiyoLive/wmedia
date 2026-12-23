@@ -1,6 +1,6 @@
 # GTE experiments
 
-The Geometric Tensor Encoder line asks whether shared information between pictures can predict which decisions are worth their bits. The plan and the ideas behind it are in [RESEARCH.md](../../../wmedia_h264_enc/RESEARCH.md). This note records what each finished step showed.
+The Geometric Tensor Encoder line asks whether shared information between pictures can predict which decisions are worth their bits. The plan and the ideas behind it are in [RESEARCH.md](../../../../wmedia_h264_enc/RESEARCH.md). This note records what each finished step showed.
 
 **Outcome so far:** no geometric feature beat a simpler control, and no default changed. The replay tools live on the local branch `research/gte-h264`. Trial patches are not kept here.
 

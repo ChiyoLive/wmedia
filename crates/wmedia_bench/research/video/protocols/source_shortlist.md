@@ -1,12 +1,12 @@
 # Public video shortlist · 公开素材候选
 
-[Research CSV](source_shortlist.csv) · [Active recipe](../../datasets/wmedia-bench.csv) · [Preparation](../../datasets/README.md) · [中文操作说明](../../datasets/README.zh.md)
+[Research CSV](source_shortlist.csv) · [Active recipe](../../../datasets/wmedia-bench.csv) · [Preparation](../../../datasets/README.md) · [中文操作说明](../../../datasets/README.zh.md)
 
 This survey proposed 63 recordings across 60 content groups for development. Counts use the underlying game, film, presenter or program. Keep the four HandyGames broadcasts together even though they show different games.
 
-The first intake used ten of the thirteen priority sources. The [locked recipe](../../datasets/wmedia-bench.lock.csv) records the reviewed windows and measured features. The research CSV preserves the original proposals.
+The first intake used ten of the thirteen priority sources. The [locked recipe](../../../datasets/wmedia-bench.lock.csv) records the reviewed windows and measured features. The research CSV preserves the original proposals.
 
-首批 13 组中已收录 10 组。音霊魂子、Rust EC2 和 Throw Throw Burrito 在制备时遇到下载限流，仍为候选。下表的帧数和空间估算对应最初提案。后续收录的 YouTube 片段另见[正式清单](../../datasets/wmedia-bench.csv)。
+首批 13 组中已收录 10 组。音霊魂子、Rust EC2 和 Throw Throw Burrito 在制备时遇到下载限流，仍为候选。下表的帧数和空间估算对应最初提案。后续收录的 YouTube 片段另见[正式清单](../../../datasets/wmedia-bench.csv)。
 
 | Category · 类别 | Files · 文件 | Distinct works · 独立内容 | First pass · 首批 |
 |---|---:|---:|---:|

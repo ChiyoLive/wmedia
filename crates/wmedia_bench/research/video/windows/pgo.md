@@ -20,7 +20,7 @@ rustup component add llvm-tools-preview
 python crates/wmedia_bench/tools/windows_pgo.py .\inputs
 ```
 
-[构建脚本](../../tools/windows_pgo.py)用 8 Mbps 的 Live 和 ZeroLatency、CRF 27 和 32 的 Recording 训练，重新构建后核对 12 个训练码流的哈希。结果在 `target/windows-pgo/x86_64-pc-windows-msvc/release/wmedia_bench.exe`。
+[构建脚本](../../../tools/windows_pgo.py)用 8 Mbps 的 Live 和 ZeroLatency、CRF 27 和 32 的 Recording 训练，重新构建后核对 12 个训练码流的哈希。结果在 `target/windows-pgo/x86_64-pc-windows-msvc/release/wmedia_bench.exe`。
 
 加 `--cli` 会改为训练命令行程序 `wmedia.exe`，输出在同一目录。
 

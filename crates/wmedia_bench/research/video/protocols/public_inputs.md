@@ -16,7 +16,7 @@ Keep the [six regression inputs](regression_inputs.md) and [acceptance protocol]
 
 ## Selecting public recordings
 
-Use [publicly retrievable inputs](../../datasets/README.md) for new measurements. Choose independent 10–30 second sections of native live program output, including a game, face camera, text overlay and scene switch. For desktop video include small text, scrolling and window movement. For camera footage look for both quiet and detailed moving scenes. Historical measurements on personal captures remain supplemental and are excluded from the public corpus.
+Use [publicly retrievable inputs](../../../datasets/README.md) for new measurements. Choose independent 10–30 second sections of native live program output, including a game, face camera, text overlay and scene switch. For desktop video include small text, scrolling and window movement. For camera footage look for both quiet and detailed moving scenes. Historical measurements on personal captures remain supplemental and are excluded from the public corpus.
 
 Prefer progressive 1920×1080 at 60 fps in SDR. Preserve native rates such as 60000/1001 or 30 fps. Label compressed platform renditions and spatial transforms separately.
 
@@ -24,11 +24,11 @@ Prefer progressive 1920×1080 at 60 fps in SDR. Preserve native rates such as 60
 
 1. Record the provider and source ID, resolution, time base, color metadata, pixel format and known frame drops. Inspect presentation timestamps and frame differences in moving regions. Repeated static UI frames alone do not indicate a capture fault.
 2. Record the source digest, exact frame boundaries, conversion command and SHA-256 of the resulting 8-bit I420 bytes. Label scaled variants separately. Preserve source files.
-3. Preserve the 120-picture regression protocol. For screening, preselect short windows containing steady and changing content and report each independently. For sustained VBV measurements run the full 10–30 second window with startup and drain counted once. At 60 Hz, five cold starts of 120 pictures each cannot substitute for one 600-picture run. The [measurement](../../datasets/README.md#clip-length) determines the length independently of the split.
+3. Preserve the 120-picture regression protocol. For screening, preselect short windows containing steady and changing content and report each independently. For sustained VBV measurements run the full 10–30 second window with startup and drain counted once. At 60 Hz, five cold starts of 120 pictures each cannot substitute for one 600-picture run. The [measurement](../../../datasets/README.md#clip-length) determines the length independently of the split.
 
 ## Measuring supplemental inputs
 
-`tools/tracks.py` accepts `--format WIDTHxHEIGHT@FPS` for all modes. Rebuild the standalone OpenH264 wrapper for ZeroLatency. Use an integer or an exact fraction for FPS. For example, `30000/1001` sets one picture tick to 1001/30000 seconds. Both encoders receive the same visible I420 geometry, playback rate and [maximum IDR interval](tracks_protocol.md#keyframe-intervals). Streaming allows two seconds and recording allows four, rounded down to whole frames. The frame period also controls the Live buffer refill and late-frame count. The rate ladder follows the height (through 720 lines or above). Use `--frames N` for continuous runs of at least 41 pictures. File length must match exactly. Without these options the driver reads 120 pictures at 720p60 or 1080p60. Keep different formats, frame counts and experiments in separate reports with distinct input names. Apply the same relative throughput gate to regression and native inputs. The [long windows](../../datasets/README.md#long-windows) supplement the original short clips.
+`tools/tracks.py` accepts `--format WIDTHxHEIGHT@FPS` for all modes. Rebuild the standalone OpenH264 wrapper for ZeroLatency. Use an integer or an exact fraction for FPS. For example, `30000/1001` sets one picture tick to 1001/30000 seconds. Both encoders receive the same visible I420 geometry, playback rate and [maximum IDR interval](tracks_protocol.md#keyframe-intervals). Streaming allows two seconds and recording allows four, rounded down to whole frames. The frame period also controls the Live buffer refill and late-frame count. The rate ladder follows the height (through 720 lines or above). Use `--frames N` for continuous runs of at least 41 pictures. File length must match exactly. Without these options the driver reads 120 pictures at 720p60 or 1080p60. Keep different formats, frame counts and experiments in separate reports with distinct input names. Apply the same relative throughput gate to regression and native inputs. The [long windows](../../../datasets/README.md#long-windows) supplement the original short clips.
 
 For example, from the workspace root, set D to a local directory of prepared I420 files.
 
@@ -52,7 +52,7 @@ Three 120-picture development clips exercise the additional rates. The quality s
 
 Positive values mean more bits than x264 at matched quality over the shared range. These short platform transcodes are early diagnostics, measured before the Mac presets existed. Keep them separate from the fixed 60 Hz gates. The Live midpoint screen at 8 Mbps produced median process throughput of 126.63 fps for wmedia and 178.91 fps for x264. All three wmedia stream hashes matched the verified midpoint. The multithreaded x264 ABR hashes varied.
 
-Use the prepared clips from the [locked corpus](../../datasets/README.md) and the release build above. Set D to a directory containing the three verified I420 files. If your cache contains older versions, use the paths printed by `corpus.py verify` for this lock.
+Use the prepared clips from the [locked corpus](../../../datasets/README.md) and the release build above. Set D to a directory containing the three verified I420 files. If your cache contains older versions, use the paths printed by `corpus.py verify` for this lock.
 
 ```sh
 T=crates/wmedia_bench/tools/tracks.py

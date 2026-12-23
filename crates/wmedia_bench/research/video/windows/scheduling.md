@@ -43,7 +43,7 @@
 
 - **思路：** 读完一帧就计算相邻帧运动和每个宏块的亮度方差。
 - **效果：** SER6 Pro 上 Live 4 切片 +5.5%，8 切片 +6.9%，Recording +2.6%。
-- **状态：** 采用。库里对应的接口是 [input_analyzer 和 send_prepared](../../../wmedia_h264_enc/README.md#shared-scheduling)。
+- **状态：** 采用。库里对应的接口是 [input_analyzer 和 send_prepared](../../../../wmedia_h264_enc/README.md#shared-scheduling)。
 
 ### 并行准备 B 帧
 

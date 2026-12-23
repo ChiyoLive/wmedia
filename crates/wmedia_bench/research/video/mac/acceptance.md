@@ -4,7 +4,7 @@ The latest full results of the Mac presets, then the history that led here.
 
 ## Current preset: mac-dev4
 
-These development results compare the [mac-dev4 preset](../../presets/mac-dev4.json) with x264 r3222 on an eight-core Apple M1. The encoder uses four workers and four slices. x264 chooses its own thread count and kept 5.4 to 7.1 cores busy on the seven clips checked, against 3.0 to 3.8 here. The gates and controls follow [the protocol](../protocols/tracks_protocol.md): x264 medium CRF for Recording and veryfast ABR for Live. A clip passes quality when the PSNR, SSIM (dB) and VMAF BD-rates are all at most +10%. Speed must reach 0.90 of the control.
+These development results compare the [mac-dev4 preset](../../../presets/mac-dev4.json) with x264 r3222 on an eight-core Apple M1. The encoder uses four workers and four slices. x264 chooses its own thread count and kept 5.4 to 7.1 cores busy on the seven clips checked, against 3.0 to 3.8 here. The gates and controls follow [the protocol](../protocols/tracks_protocol.md): x264 medium CRF for Recording and veryfast ABR for Live. A clip passes quality when the PSNR, SSIM (dB) and VMAF BD-rates are all at most +10%. Speed must reach 0.90 of the control.
 
 "Before" is the encoder just before this preset existed, with the same frame scheduling and the experimental options that preceded `mac-dev4`. [acceptance.csv](acceptance.csv) lists every operating point of both versions and x264.
 
@@ -23,7 +23,7 @@ Both Shaka windows still miss the Recording gate on SSIM, Driving by 1.6 points 
 
 ### Clips not used for tuning
 
-The other 23 regression and development inputs, Blue Sky and [the four camera sources](../../datasets/README.md) were first measured after the preset was frozen.
+The other 23 regression and development inputs, Blue Sky and [the four camera sources](../../../datasets/README.md) were first measured after the preset was frozen.
 
 | Mode | Quality before | Quality | Median BD-rate change (PSNR, SSIM, VMAF) | Largest loss |
 |---|---:|---:|---:|---:|
