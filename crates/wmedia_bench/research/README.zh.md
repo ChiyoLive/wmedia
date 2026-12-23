@@ -21,6 +21,7 @@
 - [码率分配](common/rate_allocation.md)：哪些块和帧多给比特、缓冲区控制
 - [模式选择与量化](common/mode_decision.md)：跳过、帧内、帧间的取舍，网格量化
 - [场景变化](common/scene_changes.md)：切镜、静止画面、GOP 长度
+- [AAC](common/aac.md)：和其他编码器比较噪声与速度，以及哪些做法有效
 
 ### Mac
 

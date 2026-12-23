@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+pub mod ear;
+
 use wmedia_h264_enc::{CodingTools, Entropy};
 
 /// Cumulative tool configurations used in the P2.2 probes and soak test.

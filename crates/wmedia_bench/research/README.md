@@ -21,6 +21,7 @@ What we tried in order to make the encoder faster or its output smaller, what wo
 - [Rate allocation](common/rate_allocation.md): which blocks and pictures get more bits, buffer control
 - [Mode decision and quantization](common/mode_decision.md): skip, intra and inter choice, trellis
 - [Scene changes](common/scene_changes.md): cuts, still pictures, GOP length
+- [AAC](common/aac.md): noise and speed against other encoders, what helped
 
 ### Mac
 
