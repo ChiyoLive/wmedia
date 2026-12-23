@@ -277,6 +277,38 @@ mod native {
             }
             let src = std::array::from_fn(|y| std::array::from_fn(|x| bytes[y * 32 + x]));
             let mut dst = [[0; 16]; 16];
+            let shifted = std::array::from_fn(|y| std::array::from_fn(|x| bytes[y * 32 + x + 1]));
+            group.bench_function("luma8_variance", |b| {
+                b.iter(|| {
+                    black_box(table)
+                        .luma8_variance_q12(black_box(&src), black_box(1))
+                        .unwrap()
+                })
+            });
+            for (name, sparse) in [("gradient_full", false), ("gradient_sparse", true)] {
+                group.bench_function(name, |b| {
+                    b.iter(|| {
+                        black_box(table).gradient_products(
+                            black_box(&src),
+                            black_box(&shifted),
+                            black_box(sparse),
+                        )
+                    })
+                });
+            }
+            for (name, pos) in [
+                ("luma8_horizontal", [34, 32]),
+                ("luma8_diagonal", [34, 34]),
+                ("luma8_quarter", [33, 35]),
+            ] {
+                group.bench_function(name, |b| {
+                    b.iter(|| {
+                        black_box(table)
+                            .luma_8x8(black_box(reference), black_box(pos))
+                            .unwrap()
+                    })
+                });
+            }
             group.bench_function("forward_quadrant_8x8", |b| {
                 b.iter(|| {
                     black_box(table)

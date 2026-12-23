@@ -7,10 +7,17 @@ pub(super) static TABLE: DspFns = DspFns {
     // SAFETY: runtime AVX2 dispatch with complete 4x4 blocks.
     intra4_sad: Some(|s, t, l, c, p, w| unsafe { intra4::<false>(s, t, l, c, p, w) }),
     intra4_satd: Some(|s, t, l, c, p, w| unsafe { intra4::<true>(s, t, l, c, p, w) }),
+    // SAFETY: dispatch checks AVX2 and all edges are fixed-size arrays.
+    intra8_angles: Some(|s, t, l, c, p, w| unsafe { intra8_angles(s, t, l, c, p, w) }),
     gradient: |src, r| {
         // SAFETY: runtime AVX2 dispatch and a validated one-pixel halo.
         unsafe { gradient(src, r) }
     },
+    // SAFETY: runtime AVX2 dispatch and two complete 16×16 inputs.
+    gradients: |src, pred, sparse| unsafe { gradient_products(src, pred, sparse) },
+    luma8: Some(predict8),
+    // SAFETY: runtime AVX2 dispatch and a validated quadrant of a 16×16 array.
+    luma8_variance: |src, q| unsafe { variance8(src, q) },
     variance: |src| {
         if src.width != 16 || src.height != 16 {
             return super::variance(src);
@@ -828,6 +835,97 @@ fn satd8(a: &Pixels8, b: &Pixels8) -> u32 {
     (magnitude8(spectrum(diff)) as u32 + 2) / 4
 }
 
+// H.264 §8.3.2. Index a three-tap edge (0..15) or an adjacent pair
+// (16..31). The diagonal edge runs from left[7] through the corner to
+// top[7]. A backward projection crosses the corner in whole steps.
+const fn angle_indices(mode: u8) -> [u8; 64] {
+    let mut indices = [0; 64];
+    let mut i = 0;
+    while i < 64 {
+        let (x, y) = ((i % 8) as i32, (i / 8) as i32);
+        let (u, v) = if mode == 6 || mode == 8 {
+            (y, x)
+        } else {
+            (x, y)
+        };
+        indices[i] = match mode {
+            3 => x + y,
+            4 => 7 + x - y,
+            7 | 8 => u + v / 2 + if v % 2 == 0 { 16 } else { 0 },
+            _ => {
+                let z = 2 * u - v;
+                let sign = if mode == 5 { 1 } else { -1 };
+                if z >= 0 && z % 2 == 0 {
+                    16 + if mode == 5 { 8 + z / 2 } else { 7 - z / 2 }
+                } else {
+                    7 + sign * if z < 0 { z + 1 } else { (z + 1) / 2 }
+                }
+            }
+        } as u8;
+        i += 1;
+    }
+    indices
+}
+
+#[target_feature(enable = "avx2")]
+fn intra8_angles(
+    src: &Pixels8,
+    top: [u8; 16],
+    left: [u8; 8],
+    corner: u8,
+    predicted: u8,
+    penalty: u32,
+) -> (u32, u8, Pixels8) {
+    // Extend by one byte. Floor the outer average before rounding the
+    // second average up, giving (a + 2*b + c + 2) >> 2 without widening.
+    let filter = |edge, end: u8| {
+        let tail = _mm_set1_epi8(end as i8);
+        let next = _mm_alignr_epi8::<1>(tail, edge);
+        let last = _mm_alignr_epi8::<2>(tail, edge);
+        let odd = _mm_and_si128(_mm_xor_si128(edge, last), _mm_set1_epi8(1));
+        let outer = _mm_sub_epi8(_mm_avg_epu8(edge, last), odd);
+        (_mm_avg_epu8(next, outer), _mm_avg_epu8(edge, next))
+    };
+    let t = load(&top);
+    let l = _mm_cvtsi64_si128(i64::from_le_bytes(left));
+    let side = _mm_unpacklo_epi64(l, _mm_set1_epi8(left[7] as i8));
+    let reversed = _mm_cvtsi64_si128(i64::from_be_bytes(left));
+    let across = _mm_alignr_epi8::<15>(t, _mm_set1_epi8(corner as i8));
+    let diagonal = filter(_mm_unpacklo_epi64(reversed, across), top[7]);
+    let upper = filter(t, top[15]);
+    let lower = filter(side, left[7]);
+    let mut best = (u32::MAX, 3, [[0; 8]; 8]);
+    const MODES: [u8; 6] = [3, 7, 8, 4, 5, 6];
+    const INDEX: [[u8; 64]; 6] = [
+        angle_indices(3),
+        angle_indices(7),
+        angle_indices(8),
+        angle_indices(4),
+        angle_indices(5),
+        angle_indices(6),
+    ];
+    for (mode, idx) in MODES.into_iter().zip(&INDEX) {
+        let (smooth, half) = match mode {
+            3 | 7 => upper,
+            8 => lower,
+            _ => diagonal,
+        };
+        let quad = |offset| {
+            // SAFETY: each 32-byte load covers four complete rows of INDEX.
+            let index = unsafe { _mm256_loadu_si256(idx.as_ptr().add(offset).cast()) };
+            let gather = |a| _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(a), index);
+            _mm256_blendv_epi8(gather(smooth), gather(half), _mm256_slli_epi64::<3>(index))
+        };
+        // SAFETY: two consecutive vectors represent the 64 raster-order bytes.
+        let pixels = unsafe { std::mem::transmute::<[__m256i; 2], Pixels8>([quad(0), quad(32)]) };
+        let cost = satd8(src, &pixels).saturating_add(if mode == predicted { 0 } else { penalty });
+        if mode == 3 || cost < best.0 {
+            best = (cost, mode, pixels);
+        }
+    }
+    best
+}
+
 #[target_feature(enable = "avx2")]
 fn intra8_satd(src: &Pixels8, top: [u8; 8], left: [u8; 8], dc: u8) -> [u32; 3] {
     let coeff = spectrum(std::array::from_fn(|i| paired_rows(&src[i], &src[i + 4])));
@@ -1300,6 +1398,56 @@ fn distance(a: __m128i, b: __m128i) -> u32 {
 }
 
 #[target_feature(enable = "avx2")]
+fn gradient_products(src: &Luma16, pred: &Luma16, sparse: bool) -> [[i32; 5]; 4] {
+    // One 8×8 quadrant per 128-bit lane. The outer columns are masked
+    // before multiplication, so byte shifts never cross a quadrant.
+    let widen = |v: &[u8; 16]| _mm256_cvtepu8_epi16(load(v));
+    let sum = |j: usize| _mm256_add_epi16(widen(&src[j]), widen(&pred[j]));
+    let all = _mm256_broadcastsi128_si256(_mm_setr_epi16(0, -1, -1, -1, -1, -1, -1, 0));
+    let even = _mm256_and_si256(all, _mm256_set1_epi32(0xffff));
+    let mask = if sparse {
+        [even, _mm256_xor_si256(all, even)]
+    } else {
+        [all; 2]
+    };
+    let mut result = [[0; 5]; 4];
+    for (half, out) in result.chunks_exact_mut(2).enumerate() {
+        let start = half * 8;
+        let mut prev = sum(start);
+        let mut mid = sum(start + 1);
+        let mut accum = [_mm256_setzero_si256(); 5];
+        for y in start + 1..start + 7 {
+            let next = sum(y + 1);
+            // Match signed division by two, including negative odd deltas.
+            let slope = |a, b| {
+                let v = _mm256_sub_epi16(a, b);
+                let bias = _mm256_srli_epi16::<15>(v);
+                let half = _mm256_srai_epi16::<1>(_mm256_add_epi16(v, bias));
+                _mm256_and_si256(half, mask[y & 1])
+            };
+            let x = slope(_mm256_srli_si256::<2>(mid), _mm256_slli_si256::<2>(mid));
+            let v = slope(next, prev);
+            let d = _mm256_sub_epi16(widen(&src[y]), widen(&pred[y]));
+            // Each quadrant sums at most 36 products bounded by 255².
+            for (slot, (a, b)) in accum
+                .iter_mut()
+                .zip([(x, x), (x, v), (v, v), (x, d), (v, d)])
+            {
+                *slot = _mm256_add_epi32(*slot, _mm256_madd_epi16(a, b));
+            }
+            (prev, mid) = (mid, next);
+        }
+        for (i, v) in accum.into_iter().enumerate() {
+            let pairs = _mm256_add_epi32(v, _mm256_srli_si256::<8>(v));
+            let totals = _mm256_add_epi32(pairs, _mm256_srli_si256::<4>(pairs));
+            out[0][i] = _mm256_extract_epi32::<0>(totals);
+            out[1][i] = _mm256_extract_epi32::<4>(totals);
+        }
+    }
+    result
+}
+
+#[target_feature(enable = "avx2")]
 fn gradient(src: Plane8<'_>, r: Window<'_>) -> [i32; 5] {
     let stride = r.plane.stride;
     let start = r.offset(0, 0);
@@ -1367,6 +1515,23 @@ fn block_error<const N: usize>(
         }
     }
     sum_i32(sum) as u32
+}
+
+#[target_feature(enable = "avx2")]
+fn variance8(src: &Luma16, q: usize) -> u32 {
+    let (x, y) = (q % 2 * 8, q / 2 * 8);
+    let mut sums = _mm256_setzero_si256();
+    let mut squares = _mm256_setzero_si256();
+    for rows in src[y..y + 8].as_chunks::<2>().0 {
+        let pair = paired_rows(
+            rows[0][x..].first_chunk().unwrap(),
+            rows[1][x..].first_chunk().unwrap(),
+        );
+        sums = _mm256_add_epi16(sums, pair);
+        squares = _mm256_add_epi32(squares, _mm256_madd_epi16(pair, pair));
+    }
+    let sum = sum_i32(_mm256_madd_epi16(sums, _mm256_set1_epi16(1))) as u32;
+    64 * sum_i32(squares) as u32 - sum * sum
 }
 
 #[target_feature(enable = "avx2")]
@@ -1753,6 +1918,23 @@ fn quarter_neighbours(r: Window<'_>, dst: &mut [Luma16; 5]) {
             taps[5] = h(start + (y + 6) * stride);
         }
     }
+}
+
+fn predict8(r: Window<'_>) -> Pixels8 {
+    // Temporal direct prediction can have four distinct motion vectors.
+    // Reuse the 16-wide filter's rolling taps, including its right-edge
+    // scratch buffer when only the smaller footprint is addressable.
+    let mut dst = [[0; 8]; 8];
+    with_border(r, 8, |data, stride| {
+        // SAFETY: AVX2 dispatch, with_border supplies 13 rows of 21 bytes.
+        unsafe {
+            rows(data, stride, r, 8, 1, |j, v| {
+                dst[j] = _mm_cvtsi128_si64(v).to_le_bytes();
+                true
+            })
+        }
+    });
+    dst
 }
 
 fn predict_mb(r: Window<'_>, dst: &mut Luma16) {
