@@ -2,11 +2,17 @@
 name = "wmedia_audio"
 version.workspace = true
 edition.workspace = true
+# The AAC encoder adapts parts of libxaac, which uses the same license. See
+# LICENSE-libxaac for the notice to keep.
 license.workspace = true
-description = "Resampling and audio codec adaptation. No device management or mixing policy."
+description = "AAC-LC encoding. Resampling and further audio codecs are planned. No device management or mixing policy."
 
 [lints]
 workspace = true
 
 [dependencies]
 wmedia_core.workspace = true
+
+[dev-dependencies]
+wmedia_format.workspace = true
+wmedia_h264_enc.workspace = true

@@ -27,7 +27,7 @@ wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据，�
 - H.264 解码（WebRTC/SRT 订阅、导入视频）
 - MP4 / fMP4 / FLV 封装，MP4/MOV 解封装
 - 像素格式转换与缩放（yuv420p / nv12 / bgra / rgba）
-- 音频重采样、Opus 编解码、平台 AAC 编码与 AAC 解码适配（§8.2）
+- 音频重采样、Opus 编解码、纯 Rust 的 AAC-LC 编码器与 AAC 解码适配（§8.2）
 - 平台硬件编解码后端（VideoToolbox、Media Foundation、WebCodecs）
 
 ### 1.3 支持平台
@@ -48,7 +48,7 @@ wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据，�
 - 不维护命令行产品。仓库内的[测试 CLI](crates/wmedia_cli/README.md) 仅作为公开 API 的本地测试用例。
 - 不做网络协议（RTMP、SRT、WebRTC、HLS 等），它们可以作为未来独立的 crate。
 - 不做 H.264 之外的视频编码器；不支持隔行扫描、10-bit、4:2:2/4:4:4。
-- 不支持 MKV/WebM、VP8/VP9/AV1 等格式（chiyocast 遇到时提示用户或保留兜底方案）。
+- 不导入 WebM（VP8/VP9）、HEVC 和 AV1，它们放在第二版。第一版导入 MP4、MOV、MKV 中的 H.264 和 AAC，以及 MP3、WAV、FLAC、OGG 音频。
 
 ## 2. 许可证与知识产权约束
 
@@ -63,10 +63,10 @@ wmedia 以 **Apache-2.0** 发布，因此：
 
 规则：
 
-1. **不阅读、不移植 x264 / FFmpeg 的源码**来实现编解码器。实现依据为 ITU-T H.264 规范、公开论文、BSD 许可的 openh264。
+1. **不阅读、不移植 x264 / FFmpeg 的源码**来实现编解码器。实现依据为 ITU-T H.264 规范、公开论文，以及 §9 中 openh264 等许可宽松的项目。算法和数值表可以参考，API、错误、内存、线程和 SIMD 按 Rust 的方式设计。改写的代码旁注明来源文件和版本，并在所属 crate 中附上原始声明 `LICENSE-<项目名>`。
 2. x264 与 FFmpeg 只出现在 **benchmark 与测试**中，作为外部可执行程序调用，不链接、不分发。
 3. 引入任何依赖前核对其 LICENSE 文件，并在 `deny.toml`（cargo-deny）中强制许可证白名单。`deny-dev.toml` 使用相同的白名单检查含测试和基准工具的依赖图。
-4. **H.264 专利**：自研软件编码器的专利责任需要在首次公开发布前专门评估（部分专利已过期，仍有部分有效）。本文档不构成法律意见。
+4. **编解码专利**：著作权许可不等于专利授权。自研 H.264、AAC 以及之后 HEVC 编解码器的专利责任需要在首次公开发布前专门评估（部分专利已过期，仍有部分有效）。本文档不构成法律意见。
 
 ## 3. 整体架构
 
@@ -111,9 +111,9 @@ flowchart TD
 | `wmedia_h264` | H.264 码流读写（bit reader/writer、Exp-Golomb）、NAL、SPS/PPS/slice header、Annex B ↔ AVCC、`avcC`、CAVLC/CABAC 表 | core |
 | `wmedia_h264_enc` | H.264 软件编码器 | core, dsp, h264 |
 | `wmedia_h264_dec` | H.264 软件解码器 | core, dsp, h264 |
-| `wmedia_format` | sans-IO 容器和独立格式映射，MP4、fMP4、FLV，之后 MPEG-TS | core, h264 |
+| `wmedia_format` | sans-IO 容器和独立格式映射，MP4、fMP4、FLV，之后 MKV 和 MPEG-TS | core, h264 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
-| `wmedia_audio` | 重采样；Opus、平台 AAC 的适配层 | core |
+| `wmedia_audio` | AAC-LC 编码器；之后加入 Opus、AAC 解码和重采样 | core |
 | `wmedia_hw` | 平台硬件后端：VideoToolbox、Media Foundation、WebCodecs | core |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
 | `wmedia_bench` | 对比 OpenH264、x264 和 FFmpeg 的 benchmark 与质量测试台（不发布） | core, h264, h264_enc |
@@ -359,7 +359,7 @@ pub struct PacketTiming {
 [时间类型](crates/wmedia_core/src/time.rs)对每个位置保留原始整数精度。`TimeBase` 是每 tick 的秒数，分子分母均为正并约分。`Timestamp` 允许负起点。包内 PTS、DTS 和非负时长共用描述中的时间基，`None` 表示未知，零是有效值。帧率仅供配置，保留实际采集间隔。
 
 - 时间基换算用 `i128` 中间值一次完成，显式选择向下、向上或最近舍入（正好一半时远离零），结果溢出返回 `None`。时间原点变换与单位换算分开。涉及不同原点时由应用先建立映射。
-- PCM 块计划表达平面或交错布局、采样格式、声道顺序、每声道样本数和起始位置。以累计样本位置和 `1/sample_rate` 为准，换算相邻端点后取差，避免逐块累计舍入误差。报告重采样或编解码延迟、尾部排空及首尾裁剪量。
+- [`PcmBlock`](crates/wmedia_core/src/pcm.rs) 保存不可变的平面 32 位浮点样本，附带格式、每声道样本数和可选的起始位置，可由平面或交错数据构造。其他采样格式和显式声道布局等编解码器需要时再加。以累计样本位置和 `1/sample_rate` 为准，换算相邻端点后取差，避免逐块累计舍入误差。报告重采样或编解码延迟、尾部排空及首尾裁剪量。
 - 验收包含 30 fps 的 PTS 23110 直接换算到 90 kHz 得到 69330000，以及 48 kHz 的 168750 个 1024 样本块恰好覆盖一小时。应用时钟与媒体时间的分工见 §11。
 
 ### 6.5 同步 send / receive 与所有权
@@ -454,7 +454,8 @@ enc.request_idr()?;
 | MP4 / MOV | ✅ | ✅ | 录制、导入用户视频 |
 | FLV | ✅ | — | RTMP 推流 |
 | H.264 Annex B 裸流 | ✅ | ✅ | 调试、测试 |
-| MPEG-TS | — | v1.x | SRT 输入 |
+| MKV | — | ✅ | 导入 H.264 和 AAC |
+| MPEG-TS | — | ✅ | SRT 输入 |
 
 ### 7.3 录制默认使用 fMP4
 
@@ -470,15 +471,18 @@ enc.request_idr()?;
 ### 8.2 `wmedia_audio`
 
 - 重采样：参考或依赖 `rubato`。
-- Opus 编解码是第一版目标。纯 Rust 路径需要独立验证实现。可选 `libopus` 绑定是第三方原生后端，须显式启用，不能作为纯 Rust 路径验收。
-- AAC 编码适配平台 API（AudioToolbox、Media Foundation、WebCodecs AudioEncoder），解码可评估 Symphonia。音频层定义数据与重采样契约，平台调用归 `wmedia_hw`。
+- Opus：参考 libopus，用 Rust 自研。编码器先做 48 kHz、20 ms 一帧的 CELT，覆盖 96 kbps 的音乐和语音。解码器支持 CELT、SILK、混合帧和丢包处理，须通过 RFC 8251 测试数据。
+- AAC：自研纯 Rust 的 AAC-LC 编码器，支持 44.1 和 48 kHz、单声道和立体声，各平台使用同一个编码器。数值表和心理声学模型参考 libxaac。解码可评估 Symphonia。
+- 两个编码器的速度和音质都在 benchmark 中持续跟踪，用外部的 FFmpeg 和 libopus 程序作对照。
 
 ### 8.3 `wmedia_hw`
 
 - macOS：VideoToolbox（H.264 编解码）、AudioToolbox（AAC）。
-- Windows：Media Foundation（H.264 编解码；NVENC/QSV/AMF 先通过 MF 接入，之后视需要直接接入各厂商 SDK）。
+- Windows 编码：直接调用 NVENC。`probe` 返回显卡、驱动版本和支持的上限，供应用决定界面选项。打开编码器时会再次检查，因为探测无法预知会话数是否已满。NVENC 使用独立的配置类型，只与软件编码器共用数据包、时间戳和色彩标记。
+- Windows 解码：D3D11，保留共享纹理。
+- 不静默切换后端，也不静默修改设置。没有驱动、驱动过旧、设置不受支持、会话数已满、编码中途失败分别报告不同的错误，由应用决定如何处理。
 - wasm：WebCodecs（`VideoEncoder`/`VideoDecoder`/`AudioEncoder`）。
-- 浏览器按具体配置异步探测 H.264 和 AAC。缺少支持时优先回退到可用软件实现，无法满足则明确报告。wasm 性能以实测为准。平台发布前的许可评估见 §2。
+- 浏览器按具体配置异步探测 H.264 和 AAC。缺少支持时明确报告。wasm 性能以实测为准。平台发布前的许可评估见 §2。
 
 ## 9. 参考项目
 
@@ -501,8 +505,13 @@ enc.request_idr()?;
 | yuvutils-rs | BSD-3-Clause OR Apache-2.0 | 0.8.3 / 2025-04 | SIMD YUV ↔ RGB 转换 |
 | fast_image_resize | MIT OR Apache-2.0 | 6.2.0 / 2026-11 | SIMD 缩放 |
 | rubato | MIT OR Apache-2.0 | 5.1.1 / 2026-12 | 音频重采样 |
-| libopus（xiph/opus） | BSD-3-Clause | — | Opus 编解码（通过绑定依赖） |
-| `opus` crate（libopus 绑定） | MIT OR Apache-2.0 | 0.4.0 / 2026-08 | 候选绑定（另一候选 `audiopus` 为 ISC，但 2021 年后未更新） |
+| libxaac（Ittiam） | Apache-2.0 | 2026-10 | AAC-LC 数值表、心理声学、长短块切换、TNS |
+| libavc（Ittiam） | Apache-2.0 | 2026-12 | H.264 解码，含 B 帧、CABAC 和 High Profile |
+| libhevc（Ittiam） | Apache-2.0 | 2026-12 | HEVC 解码，第二版 |
+| libvpx | BSD-3-Clause | 2026-12 | VP8/VP9 解码，第二版 |
+| libwebm | BSD-3-Clause | 2026-12 | MKV/WebM 解封装 |
+| nv-codec-headers | MIT（见各头文件） | 2026-10 | NVENC 接口定义 |
+| libopus（xiph/opus） | BSD-3-Clause | 2026-12 | Opus 编解码。其可执行程序用作音质对照 |
 | `openh264` crate（openh264 绑定） | BSD-2-Clause | 0.9.10 / 2026-11 | 可选 benchmark 对照 |
 | bytes | MIT | 1.12.2 / 2026-11 | `Packet` 的数据载体 |
 
@@ -512,7 +521,9 @@ enc.request_idr()?;
 |---|---|
 | x264 | GPL-2.0-or-later |
 | FFmpeg | LGPL-2.1-or-later（启用 `--enable-gpl` 后为 GPL-2.0-or-later） |
-| fdk-aac | Fraunhofer FDK 自有许可证（与 GPL 不兼容，含专利条款），不能作为依赖 |
+| fdk-aac | Fraunhofer FDK 自有许可证（与 GPL 不兼容，含专利条款），不能作为依赖或参考 |
+| FAAC、FAAD2 | LGPL-2.1 / GPL-2.0 |
+| 上述项目的 Rust 移植，或来源不明的实现 | 无论其标注何种许可证 |
 
 许可证于 2026-12-15 通过 crates.io API（crate 的 `license` 字段）和各仓库 LICENSE 文件核对。引入依赖时仍需在 `cargo-deny` 中复核，因为版本更新可能改变许可证。
 
@@ -526,8 +537,8 @@ enc.request_idr()?;
 | **P1** | 标量 P 帧、运动估计、去块、CBR/VBV/CRF、fMP4/MP4/FLV mux | 真实 H.264 配合预制 AAC 样本通过中途起录、停止与时间偏移测试（§11） |
 | **P2** | 标量算法、编码工具、性能分析、SIMD、并行（§10.1） | 按 §4.1 分场景验收 |
 | **P3** | 以 Universal 验证软件编码集成，H.264 解码、MP4/MOV demux、像素处理 | 验证 1080p60 直播与导入、seek、缩放、再编码。明确含重排帧的输入支持范围 |
-| **P4** | 硬件后端、音频组件、解码性能 | 在声明支持的平台验证直播、录制和 H.264/AAC 文件路径。分别公布纯 Rust、平台和可选原生能力 |
-| **P5** | 录制调优、psy-rd 和 MPEG-TS 解封装 | 对标 x264 `medium`，用于录制 |
+| **P4** | 硬件后端、音频组件、MKV 和 MPEG-TS 解封装、解码性能 | 在声明支持的平台验证直播、录制和 H.264/AAC 文件路径。分别公布纯 Rust、平台和可选原生能力 |
+| **P5** | 录制调优和 psy-rd | 对标 x264 `medium`，用于录制 |
 
 ### 10.1 P2 实施顺序与验证
 
@@ -598,7 +609,7 @@ AST 的 `sample_index` 经范围检查后作为媒体位置，时间基为 `1/sa
 
 ### 11.3 应用迁移单独验收
 
-Universal 可按会话逐步接入。应用自行跟踪 SRT 输入所需的 MPEG-TS 解封装、额外素材与透明通道格式、音频文件、虚拟摄像头、容器时长、构建与分发依赖。可由其他 Rust 组件补齐。完全移除 FFmpeg 的验收包括无 FFmpeg 开发文件的干净构建和产物依赖检查。该清单不扩大 wmedia 首版范围。
+Universal 可按会话逐步接入。按以下顺序替换 FFmpeg：软件编码的录制和推流、NVENC、连麦和 SRT 收流、文件导入。wmedia 第一版覆盖这四步，透明 WebM、HEVC 和 AV1 放在第二版。虚拟摄像头、`libsrt`、构建与分发依赖由应用负责。完全移除 FFmpeg 的验收包括无 FFmpeg 开发文件的干净构建和产物依赖检查。
 
 ## 12. 工程规范
 

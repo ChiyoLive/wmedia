@@ -32,7 +32,7 @@ cargo test --workspace --all-features --locked --release
 修改编解码器时，请安装 FFmpeg 和 x264 命令行程序，运行互操作测试。修改 DSP 时，请检查基准程序能否正常执行。
 
 ```sh
-cargo test --locked --release --all-features -p wmedia_h264_enc -p wmedia_format -- --include-ignored
+cargo test --locked --release --all-features -p wmedia_h264_enc -p wmedia_format -p wmedia_audio -- --include-ignored
 cargo bench --locked -p wmedia_dsp --bench h264 -- --test
 ```
 

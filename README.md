@@ -76,10 +76,10 @@ Around the encoder, the first release also provides what a complete application 
 | Capability | Scope |
 |---|---|
 | H.264 decoding | A pure Rust software decoder that shares its SIMD kernels with the encoder |
-| Muxing / demuxing | MP4, fMP4 and FLV muxing; MP4/MOV demuxing; sans-IO design |
+| Muxing / demuxing | MP4, fMP4 and FLV muxing; MP4/MOV, MKV and MPEG-TS demuxing; sans-IO design |
 | Pixel processing | Conversion and scaling between yuv420p / nv12 / bgra / rgba |
-| Audio | Resampling; Opus encoding and decoding; AAC (through platform encoders) |
-| Hardware acceleration | VideoToolbox (macOS), Media Foundation (Windows), WebCodecs (browsers) |
+| Audio | Resampling; Opus encoding and decoding; a pure Rust AAC-LC encoder; AAC decoding |
+| Hardware acceleration | NVENC encoding and D3D11 decoding (Windows), VideoToolbox (macOS), WebCodecs (browsers) |
 
 ### Supported platforms
 
@@ -98,7 +98,7 @@ Writing down what we will not do matters as much as writing down what we will:
 - **No filter graph.** wmedia provides composable components; how to connect them is up to you.
 - **No supported command-line product.** The unpublished [wmedia CLI](crates/wmedia_cli/README.md) exercises the public library API for local visual tests. Its interface may change at any time.
 - **No network protocols.** RTMP, SRT, WebRTC, HLS and the like are outside wmedia's scope; they are better suited to independent projects built on top of wmedia.
-- **No breadth of formats in the first release.** Video codecs other than H.264, interlaced video, 10-bit, 4:2:2 / 4:4:4, MKV/WebM and so on are out of scope for the first release. We would rather do a few formats really well than many formats that merely work.
+- **No breadth of formats in the first release.** Video codecs other than H.264, interlaced video, 10-bit, 4:2:2 / 4:4:4 and so on are out of scope for the first release. WebM (VP8/VP9), HEVC and AV1 import are planned for the second. We would rather do a few formats really well than many formats that merely work.
 - **No FFmpeg wrapping.** wmedia will never link or bundle FFmpeg, x264 or other (L)GPL libraries in any form.
 
 ## Design principles
@@ -120,10 +120,23 @@ See the [design document](DESIGN.md) for the architecture and trade-offs in deta
 | P1 | P-frames, motion estimation, rate control; MP4 / fMP4 / FLV muxing |
 | [P2](DESIGN.md#101-p2-implementation-order-and-verification) | P2.1 scalar improvements → P2.2 coding tools → P2.3 profiling and DSP dispatch → P2.4 SIMD → P2.5 High profile → P2.6 per-mode baselines → P2.7 temporal allocation → P2.8 RDO → P2.9 prediction and GOP → P2.10 parallelism → P2.11 quantization → P2.12 acceptance |
 | P3 | Validate integration with ChiyoCast; H.264 decoder, MP4 demuxing, pixel processing |
-| P4 | Platform hardware backends, audio components |
-| P5 | Recording tuning, psy-rd and MPEG-TS demuxing |
+| P4 | Platform hardware backends, audio components, MKV and MPEG-TS demuxing |
+| P5 | Recording tuning and psy-rd |
 
-ChiyoCast is the first real-world application we use to validate the design. Shipping the first release of wmedia and removing FFmpeg entirely from ChiyoCast are separate milestones.
+ChiyoCast is the first real-world application we use to validate the design. The first release aims to cover everything ChiyoCast needs to remove FFmpeg.
+
+## Special thanks
+
+Parts of wmedia are based on or inspired by these open-source projects. Thank you to everyone who built them.
+
+| Project | License | What wmedia takes from it |
+|---|---|---|
+| [OpenH264](https://github.com/cisco/openh264) (Cisco) | [BSD-2-Clause](crates/wmedia_h264_enc/LICENSE-OpenH264) | CABAC tables; motion search candidates and partition screening, rewritten in Rust |
+| [libxaac](https://github.com/ittiam-systems/libxaac) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC-LC tables and the psychoacoustic model, rewritten in Rust |
+| [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | Ideas for verifying encoder optimizations and testing screen scrolling |
+| [rav1e](https://github.com/xiph/rav1e) | BSD-2-Clause | Ideas for organizing DSP dispatch and lookahead |
+
+The [design document](DESIGN.md#9-reference-projects) lists every reference and how it may be used. This list says thanks and does not replace the license files. Keep the linked notices when you distribute wmedia in source or binary form.
 
 ## License and intellectual property
 
@@ -134,9 +147,10 @@ To keep its licensing clean, wmedia follows a **clean-room** policy:
 - We do not read or port source code from GPL / LGPL projects such as x264 and FFmpeg. Implementations are based on public specifications such as those of the ITU-T, published papers, and projects under compatible licenses.
 - x264 and FFmpeg appear only as external programs in tests and benchmarks, for comparison. They are never linked or distributed.
 - The H.264 encoder includes numeric tables and Rust adaptations of motion search from OpenH264. Include [Cisco’s BSD-2-Clause notices, terms and disclaimers](crates/wmedia_h264_enc/LICENSE-OpenH264) in source and binary distributions.
+- The AAC encoder includes numeric tables and Rust adaptations from libxaac. Include [its Apache-2.0 notice](crates/wmedia_audio/LICENSE-libxaac) as well.
 - Every dependency must use a license compatible with Apache-2.0, enforced in CI by `cargo-deny`.
 
-**On patents**: video coding standards such as H.264 may be covered by patents. wmedia's license covers the copyright in its code only and grants no license to any third-party patent. Assess the patent risk in your jurisdiction before shipping a product that uses wmedia.
+**On patents**: media coding standards such as H.264, AAC and HEVC may be covered by patents. wmedia's license covers the copyright in its code only and grants no license to any third-party patent. Assess the patent risk in your jurisdiction before shipping a product that uses wmedia.
 
 ## Contributing
 

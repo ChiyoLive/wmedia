@@ -76,10 +76,10 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 | 能力 | 内容 |
 |---|---|
 | H.264 解码 | 纯 Rust 软件解码器，与编码器共享 SIMD kernel |
-| 封装 / 解封装 | MP4、fMP4、FLV 封装；MP4/MOV 解封装；sans-IO 设计 |
+| 封装 / 解封装 | MP4、fMP4、FLV 封装；MP4/MOV、MKV、MPEG-TS 解封装；sans-IO 设计 |
 | 像素处理 | yuv420p / nv12 / bgra / rgba 之间的转换与缩放 |
-| 音频 | 重采样；Opus 编解码；AAC（通过平台编码器） |
-| 硬件加速 | VideoToolbox（macOS）、Media Foundation（Windows）、WebCodecs（浏览器） |
+| 音频 | 重采样；Opus 编解码；纯 Rust 的 AAC-LC 编码器；AAC 解码 |
+| 硬件加速 | NVENC 编码和 D3D11 解码（Windows）、VideoToolbox（macOS）、WebCodecs（浏览器） |
 
 ### 支持平台
 
@@ -98,7 +98,7 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 - **不提供 filter graph。** wmedia 提供可组合的组件，如何串联由使用者决定。
 - **不维护面向用户的命令行产品。** 仓库内的 [wmedia CLI](crates/wmedia_cli/README.md) 仅用于在本地调用公开 API 做目视测试，不发布，也不承诺命令行兼容性。
 - **不实现网络协议。** RTMP、SRT、WebRTC、HLS 等不在 wmedia 的范围内，它们适合作为基于 wmedia 的独立项目。
-- **第一版不追求格式覆盖面。** H.264 之外的视频编码、隔行扫描、10-bit、4:2:2 / 4:4:4、MKV/WebM 等都不在第一版范围内。我们宁可把少数格式做到最好，也不做一堆“能用但不好用”的格式。
+- **第一版不追求格式覆盖面。** H.264 之外的视频编码、隔行扫描、10-bit、4:2:2 / 4:4:4 等都不在第一版范围内。WebM（VP8/VP9）、HEVC 和 AV1 的导入计划放在第二版。我们宁可把少数格式做到最好，也不做一堆“能用但不好用”的格式。
 - **不封装 FFmpeg。** wmedia 不会以任何形式链接或捆绑 FFmpeg、x264 等 (L)GPL 库。
 
 ## 设计原则
@@ -120,10 +120,23 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 | P1 | P 帧、运动估计、码率控制；MP4 / fMP4 / FLV 封装 |
 | [P2](DESIGN.zh.md#101-p2-实施顺序与验证) | P2.1 标量优化 → P2.2 编码工具 → P2.3 性能分析与 DSP 分发 → P2.4 SIMD → P2.5 High 配置 → P2.6 分场景基线 → P2.7 时域分配 → P2.8 RDO → P2.9 预测与 GOP → P2.10 并行 → P2.11 量化 → P2.12 验收 |
 | P3 | 在 ChiyoCast 中验证集成；H.264 解码器、MP4 解封装、像素处理 |
-| P4 | 平台硬件后端、音频组件 |
-| P5 | 录制调优、psy-rd 和 MPEG-TS 解封装 |
+| P4 | 平台硬件后端、音频组件、MKV 和 MPEG-TS 解封装 |
+| P5 | 录制调优和 psy-rd |
 
-ChiyoCast 是首个用于验证设计的实际应用。wmedia 第一版的发布与 ChiyoCast 完全移除 FFmpeg 是两个独立的里程碑。
+ChiyoCast 是首个用于验证设计的实际应用。第一版的目标是补齐 ChiyoCast 移除 FFmpeg 所需的全部能力。
+
+## 特别感谢
+
+wmedia 的部分实现参考了以下开源项目。感谢所有作者。
+
+| 项目 | 许可证 | 参考内容 |
+|---|---|---|
+| [OpenH264](https://github.com/cisco/openh264)（Cisco） | [BSD-2-Clause](crates/wmedia_h264_enc/LICENSE-OpenH264) | CABAC 数值表；用 Rust 改写的运动搜索候选和分区筛选 |
+| [libxaac](https://github.com/ittiam-systems/libxaac)（Ittiam、Android 开源项目） | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC-LC 数值表；用 Rust 改写的心理声学模型 |
+| [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | 编码器优化的验证方法和屏幕滚动测试的思路 |
+| [rav1e](https://github.com/xiph/rav1e) | BSD-2-Clause | DSP 分发和前视组织方式的思路 |
+
+全部参考项目及其使用方式见[设计文档](DESIGN.zh.md#9-参考项目)。这份名单用于致谢，不能代替许可证文件。分发 wmedia 的源码或二进制时，请保留表中链接的声明。
 
 ## 许可证与知识产权
 
@@ -134,9 +147,10 @@ wmedia 以 [Apache-2.0](LICENSE) 许可证发布。除非你另有明确声明�
 - 不阅读、不移植 x264、FFmpeg 等 GPL / LGPL 项目的源代码。实现依据为 ITU-T 等公开规范、公开论文，以及许可证兼容的项目。
 - x264、FFmpeg 只作为外部程序出现在测试和 benchmark 中，用于对照，不会被链接或分发。
 - H.264 编码器包含 OpenH264 的数值表和以 Rust 改写的运动搜索逻辑。分发源码或二进制时，请一并保留 [Cisco 的 BSD-2-Clause 版权声明、条款和免责声明](crates/wmedia_h264_enc/LICENSE-OpenH264)。
+- AAC 编码器包含 libxaac 的数值表和以 Rust 改写的算法。请同样保留[它的 Apache-2.0 声明](crates/wmedia_audio/LICENSE-libxaac)。
 - 所有依赖都必须使用与 Apache-2.0 兼容的许可证，并由 `cargo-deny` 在 CI 中检查。
 
-**关于专利**：H.264 等视频编码标准可能受专利保护。wmedia 的许可证只涵盖代码的著作权，不授予任何第三方专利的许可。请在发布使用 wmedia 的产品之前，自行评估所在地区的专利风险。
+**关于专利**：H.264、AAC、HEVC 等编码标准可能受专利保护。wmedia 的许可证只涵盖代码的著作权，不授予任何第三方专利的许可。请在发布使用 wmedia 的产品之前，自行评估所在地区的专利风险。
 
 ## 参与贡献
 

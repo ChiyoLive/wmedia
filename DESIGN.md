@@ -27,7 +27,7 @@ Use an end-to-end media workflow to test how the components compose.
 - H.264 decoding (WebRTC/SRT subscriptions, imported videos)
 - MP4 / fMP4 / FLV muxing, MP4/MOV demuxing
 - Pixel format conversion and scaling (yuv420p / nv12 / bgra / rgba)
-- Audio resampling, Opus encoding and decoding, platform AAC encoding and AAC decoder integration (§8.2)
+- Audio resampling, Opus encoding and decoding, a pure Rust AAC-LC encoder and AAC decoder integration (§8.2)
 - Platform hardware codec backends (VideoToolbox, Media Foundation, WebCodecs)
 
 ### 1.3 Supported platforms
@@ -48,7 +48,7 @@ The following are explicitly out of scope for the first release; they are writte
 - No supported command-line product. The unpublished [test CLI](crates/wmedia_cli/README.md) is a local consumer of the public API.
 - No network protocols (RTMP, SRT, WebRTC, HLS, etc.); they can become independent crates in the future.
 - No video encoders other than H.264; no interlaced video, 10-bit, or 4:2:2/4:4:4.
-- No MKV/WebM, VP8/VP9/AV1 or similar formats (chiyocast tells the user, or keeps a fallback, when it meets them).
+- No WebM (VP8/VP9), HEVC or AV1 import. These belong to the second release. The first one imports H.264 with AAC from MP4, MOV and MKV, plus MP3, WAV, FLAC and OGG audio.
 
 ## 2. License and intellectual property constraints
 
@@ -63,10 +63,10 @@ wmedia is released under **Apache-2.0**, therefore:
 
 Rules:
 
-1. **Do not read or port x264 / FFmpeg source code** to implement codecs. Implementations are based on the ITU-T H.264 specification, published papers, and the BSD-licensed openh264.
+1. **Do not read or port x264 / FFmpeg source code** to implement codecs. Implementations are based on the ITU-T H.264 specification, published papers, and permissively licensed projects from §9 such as openh264. Follow their algorithms and tables where useful, but design the API, errors, memory, threading and SIMD for Rust. Name the source file and version next to adapted code and ship the original notice in a `LICENSE-<project>` file of the crate.
 2. x264 and FFmpeg appear only in **benchmarks and tests**, invoked as external executables; never linked or distributed.
 3. Check the LICENSE file of every dependency before adding it, and enforce a license allowlist in `deny.toml` (cargo-deny). Use the same allowlist in `deny-dev.toml` to audit the graph including tests and benchmarks.
-4. **H.264 patents**: patent liability for a self-developed software encoder must be assessed specifically before the first public release (some patents have expired, some are still in force). This document is not legal advice.
+4. **Codec patents**: a copyright license does not grant patents. Patent liability for self-developed H.264, AAC and later HEVC codecs must be assessed specifically before the first public release (some patents have expired, some are still in force). This document is not legal advice.
 
 ## 3. Overall architecture
 
@@ -111,9 +111,9 @@ flowchart TD
 | `wmedia_h264` | H.264 bitstream reading and writing (bit reader/writer, Exp-Golomb), NAL, SPS/PPS/slice header, Annex B ↔ AVCC, `avcC`, CAVLC/CABAC tables | core |
 | `wmedia_h264_enc` | H.264 software encoder | core, dsp, h264 |
 | `wmedia_h264_dec` | H.264 software decoder | core, dsp, h264 |
-| `wmedia_format` | sans-IO containers and independent mappings for MP4, fMP4, FLV and later MPEG-TS | core, h264 |
+| `wmedia_format` | sans-IO containers and independent mappings for MP4, fMP4, FLV and later MKV and MPEG-TS | core, h264 |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
-| `wmedia_audio` | Resampling; adapters for Opus and platform AAC | core |
+| `wmedia_audio` | AAC-LC encoder; later Opus, AAC decoding and resampling | core |
 | `wmedia_hw` | Platform hardware backends: VideoToolbox, Media Foundation, WebCodecs | core |
 | `wmedia` | Feature-gated facade | core, other components optional |
 | `wmedia_bench` | Benchmark and quality harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc |
@@ -359,7 +359,7 @@ Pixel layout and CPU access are independent. Platform adapters handle import, sy
 [Time types](crates/wmedia_core/src/time.rs) preserve integer positions in their original units. `TimeBase` is a reduced positive ratio in seconds per tick. A `Timestamp` may be negative. Packet PTS, DTS and nonnegative duration share the descriptor's time base. `None` means unknown and zero is valid. Nominal frame rate is a configuration hint. Preserve gaps in capture time.
 
 - Rescale directly with `i128` intermediates. Choose floor, ceil or nearest with ties away from zero. Overflow returns `None`. Changing the origin is separate from changing the unit. The application establishes mappings across origins.
-- Planned PCM blocks describe planar or interleaved storage, sample format, channel order, frames per channel and start position. Use accumulated sample positions with `1/sample_rate`. Subtract adjacent rescaled endpoints to avoid accumulating rounding error. Report resampler and codec delays, tail draining and trim counts.
+- [`PcmBlock`](crates/wmedia_core/src/pcm.rs) holds immutable planar 32-bit float samples with the format, frames per channel and an optional start position. It accepts planar and interleaved input. Other sample formats and explicit channel layouts can follow when a codec needs them. Use accumulated sample positions with `1/sample_rate`. Subtract adjacent rescaled endpoints to avoid accumulating rounding error. Report resampler and codec delays, tail draining and trim counts.
 - Regression cases include converting PTS 23110 at 30 fps directly to 69330000 at 90 kHz and preserving exactly one hour across 168750 blocks of 1024 sample frames at 48 kHz. See §11 for application clocks.
 
 ### 6.5 Synchronous send / receive and ownership
@@ -454,7 +454,8 @@ Expose a public mapping interface per container. [`Mp4CodecMapping`](crates/wmed
 | MP4 / MOV | ✅ | ✅ | Recording, importing user videos |
 | FLV | ✅ | — | RTMP streaming |
 | Raw H.264 Annex B | ✅ | ✅ | Debugging, testing |
-| MPEG-TS | — | v1.x | SRT input |
+| MKV | — | ✅ | Importing H.264 with AAC |
+| MPEG-TS | — | ✅ | SRT input |
 
 ### 7.3 Recording defaults to fMP4
 
@@ -470,15 +471,18 @@ Default to fMP4, emit the initialization segment early and commit complete fragm
 ### 8.2 `wmedia_audio`
 
 - Resampling: reference or depend on `rubato`.
-- Opus encoding and decoding are first-release goals. Validate a pure Rust implementation independently. An optional `libopus` binding is a native third-party backend requiring explicit opt-in and does not count toward pure Rust coverage.
-- Use platform AAC encoders (AudioToolbox, Media Foundation, WebCodecs AudioEncoder). Evaluate Symphonia for decoding. The audio layer owns data and resampling contracts. Platform calls belong to `wmedia_hw`.
+- Opus: write the codec in Rust with libopus as the reference. The encoder starts with CELT at 48 kHz in 20 ms frames, which covers music and voice at 96 kbps. The decoder supports CELT, SILK, hybrid frames and packet loss, and must pass the RFC 8251 test vectors.
+- AAC: a pure Rust AAC-LC encoder for 44.1 and 48 kHz, mono and stereo, is the same encoder on every platform. libxaac is the reference for tables and the psychoacoustic model. Evaluate Symphonia for decoding.
+- Track the speed and sound quality of both encoders in the benchmarks. External FFmpeg and libopus executables serve as controls.
 
 ### 8.3 `wmedia_hw`
 
 - macOS: VideoToolbox (H.264 encoding and decoding), AudioToolbox (AAC).
-- Windows: Media Foundation (H.264 encoding and decoding; NVENC/QSV/AMF go through MF first, with direct vendor SDK integration later if needed).
+- Windows encoding: call NVENC directly. `probe` lists the adapters, driver version and supported limits so an application can build its UI. Opening an encoder checks again, because a probe cannot predict a full session limit. NVENC has its own configuration type and shares only packets, timing and color tags with the software encoder.
+- Windows decoding: D3D11 with shared textures.
+- Never switch backends or change a setting silently. A missing driver, an old driver, an unsupported setting, a full session limit and a failure while encoding are distinct errors. The application decides what to do next.
 - wasm: WebCodecs (`VideoEncoder`/`VideoDecoder`/`AudioEncoder`).
-- Probe browser H.264 and AAC configurations asynchronously. Fall back to available software or report unsupported configurations. Measure wasm performance directly. See §2 for the pre-release licensing review.
+- Probe browser H.264 and AAC configurations asynchronously. Report unsupported configurations. Measure wasm performance directly. See §2 for the pre-release licensing review.
 
 ## 9. Reference projects
 
@@ -501,8 +505,13 @@ Default to fMP4, emit the initialization segment early and commit complete fragm
 | yuvutils-rs | BSD-3-Clause OR Apache-2.0 | 0.8.3 / 2025-04 | SIMD YUV ↔ RGB conversion |
 | fast_image_resize | MIT OR Apache-2.0 | 6.2.0 / 2026-11 | SIMD scaling |
 | rubato | MIT OR Apache-2.0 | 5.1.1 / 2026-12 | Audio resampling |
-| libopus (xiph/opus) | BSD-3-Clause | — | Opus encoding and decoding (as a dependency through a binding) |
-| `opus` crate (libopus binding) | MIT OR Apache-2.0 | 0.4.0 / 2026-08 | Candidate binding (the other candidate, `audiopus`, is ISC but has not been updated since 2021) |
+| libxaac (Ittiam) | Apache-2.0 | 2026-10 | AAC-LC tables, psychoacoustics, block switching, TNS |
+| libavc (Ittiam) | Apache-2.0 | 2026-12 | H.264 decoding with B pictures, CABAC and High profile |
+| libhevc (Ittiam) | Apache-2.0 | 2026-12 | HEVC decoding, second release |
+| libvpx | BSD-3-Clause | 2026-12 | VP8/VP9 decoding, second release |
+| libwebm | BSD-3-Clause | 2026-12 | MKV/WebM demuxing |
+| nv-codec-headers | MIT (per header) | 2026-10 | NVENC API definitions |
+| libopus (xiph/opus) | BSD-3-Clause | 2026-12 | Opus encoding and decoding. Its executable is the quality control |
 | `openh264` crate (openh264 binding) | BSD-2-Clause | 0.9.10 / 2026-11 | Optional benchmark baseline |
 | bytes | MIT | 1.12.2 / 2026-11 | Data carrier for `Packet` |
 
@@ -512,7 +521,9 @@ Default to fMP4, emit the initialization segment early and commit complete fragm
 |---|---|
 | x264 | GPL-2.0-or-later |
 | FFmpeg | LGPL-2.1-or-later (GPL-2.0-or-later with `--enable-gpl`) |
-| fdk-aac | Fraunhofer FDK's own license (GPL-incompatible, with patent clauses); cannot be a dependency |
+| fdk-aac | Fraunhofer FDK's own license (GPL-incompatible, with patent clauses); cannot be a dependency or a reference |
+| FAAC, FAAD2 | LGPL-2.1 / GPL-2.0 |
+| Rust ports of the projects above, or of unclear origin | Regardless of the stated license |
 
 Licenses were checked on 2026-12-15 against the crates.io API (each crate's `license` field) and each repository's LICENSE file. Re-check with `cargo-deny` when adding a dependency, since a new version can change its license.
 
@@ -526,8 +537,8 @@ Reference priorities: rav1e for the encoder core; scuffle + h264-reader for the 
 | **P1** | Scalar P-frames, motion estimation, deblocking, CBR/VBV/CRF and fMP4/MP4/FLV mux | Real H.264 and prepared AAC samples pass late recording, stopping and timestamp offset tests (§11) |
 | **P2** | Scalar algorithms, coding tools, profiling, SIMD and parallelism (§10.1) | Validate each mode under §4.1 |
 | **P3** | Validate software encoding with Universal, H.264 decoding, MP4/MOV demux and pixel processing | Verify 1080p60 live output, import, seek, scale and re-encode. Document supported input reordering |
-| **P4** | Hardware backends, audio and decoder performance | Validate live, recording and H.264/AAC file paths on supported platforms. Publish pure Rust, platform and optional native coverage separately |
-| **P5** | Recording refinements, psy-rd and MPEG-TS demuxing | Matches x264 `medium`, for recording |
+| **P4** | Hardware backends, audio, MKV and MPEG-TS demuxing, decoder performance | Validate live, recording and H.264/AAC file paths on supported platforms. Publish pure Rust, platform and optional native coverage separately |
+| **P5** | Recording refinements and psy-rd | Matches x264 `medium`, for recording |
 
 ### 10.1 P2 implementation order and verification
 
@@ -598,7 +609,7 @@ Use the AST `sample_index` as the media position after range checking, with time
 
 ### 11.3 Separate application migration criteria
 
-Universal can migrate session by session. Track MPEG-TS demux for SRT input, additional import formats and alpha, audio files, virtual cameras, container duration, build and distribution dependencies in the application. Other Rust components may fill gaps. Verify complete FFmpeg removal with a clean build without FFmpeg development files and an artifact dependency check. This list does not expand the first wmedia release.
+Universal can migrate session by session. Replace FFmpeg in this order: software recording and streaming, NVENC, WebRTC and SRT input, then file import. The first wmedia release covers all four. WebM with alpha, HEVC and AV1 wait for the second. The application keeps virtual cameras, `libsrt`, build and distribution dependencies. Verify complete FFmpeg removal with a clean build without FFmpeg development files and an artifact dependency check.
 
 ## 12. Engineering conventions
 

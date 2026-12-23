@@ -586,6 +586,8 @@ name = "wmedia_audio"
 version = "0.1.0"
 dependencies = [
  "wmedia_core",
+ "wmedia_format",
+ "wmedia_h264_enc",
 ]
 
 [[package]]
