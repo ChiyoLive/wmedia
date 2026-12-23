@@ -180,7 +180,8 @@ impl Recording {
                 if self.kind == Container::Flv {
                     out = flv::header(&config, self.audio.as_deref())?;
                 }
-                (Some(avc), mp4::avc_entry(stream.media, &config)?)
+                let entry = mp4::avc_entry(stream.media, &config, avc.info().color)?;
+                (Some(avc), entry)
             };
             let movie = mp4::Movie::new(stream, &entry, self.audio.as_deref())?;
             if self.kind != Container::Flv {
@@ -248,6 +249,8 @@ impl Recording {
 
     /// Ignore preroll and whole AAC units beginning before the first IDR.
     /// Keep the offset of the first retained sample instead of zeroing it independently.
+    /// A gap or a small overlap between units moves the next one. Flat MP4
+    /// stores it in the duration of the earlier unit.
     pub fn audio(&mut self, pkt: &Packet<Audio>) -> Result<Bytes, MuxError> {
         let Some(state) = &mut self.state else {
             return Ok(Bytes::new());
