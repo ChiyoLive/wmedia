@@ -8,25 +8,47 @@ from pathlib import Path
 from urllib.parse import quote
 
 DEFAULT = Path(__file__).resolve().parents[1] / "datasets/wmedia-bench.csv"
-FIELDS = ("clip_id group_id content_id split category tags provider source_id format_id license source_quality "
+FIELDS = ("clip_id group_id content_id split media category tags provider source_id format_id license source_quality "
           "start_time_ms frame_count sample_fps crop rotate scale width height fps "
           "pixel_format").split()
+# Blank for clips without a picture.
+VIDEO_FIELDS = "sample_fps crop rotate scale width height fps pixel_format".split()
 ANALYSIS_VERSION = "1"
-LOCK_FIELDS = FIELDS + (
-    "source_sha256 pixel_sha256 source_width source_height source_fps source_codec "
+LOCK_VIDEO = (
+    "pixel_sha256 source_width source_height source_fps source_codec "
     "source_pixel_format source_bitrate si_mean si_p95 ti_mean ti_p95 edge_density "
-    "duplicate_frame_ratio scene_cut_count luma_mean luma_stddev analysis_version"
+    "duplicate_frame_ratio scene_cut_count luma_mean luma_stddev"
 ).split()
+LOCK_AUDIO = "audio_sha256 source_audio_codec source_sample_rate source_channels".split()
+LOCK_FIELDS = [*FIELDS, "source_sha256", *LOCK_VIDEO, *LOCK_AUDIO, "analysis_version"]
+MEDIA = ("video", "audio", "both")
+# Prepared sound is always interleaved stereo f32 at this rate.
+SAMPLE_RATE = 48_000
 QUALITIES = ("original", "lossless", "lossy", "platform", "unknown")
 SPLITS = ("regression", "dev", "validation", "test")
-CATEGORIES = ("game", "camera", "screen", "animation", "cgi", "avatar", "composite", "synthetic")
+VIDEO_CATEGORIES = ("game", "camera", "screen", "animation", "cgi", "avatar", "composite", "synthetic")
+AUDIO_CATEGORIES = ("music", "speech", "percussion", "game", "composite", "synthetic")
+CATEGORIES = tuple(dict.fromkeys(VIDEO_CATEGORIES + AUDIO_CATEGORIES))
 NAME = r"[a-z0-9][a-z0-9_-]*"
 SOURCES = {
     "youtube": r"[A-Za-z0-9_-]{11}",
     "aom": r"(?:a2_2k|a3_720p|b1_syn|b2_scc)/[A-Za-z0-9_-]+\.y4m",
     "xiph": r"(?:twitch/)?[A-Za-z0-9_-]+\.y4m",
-    "wikimedia": r"[\w(【『][\w.,!&'();’–【】『』、！-]*\.webm",
+    "wikimedia": r"[\w(【『][\w.,!&'();’–【】『』、！-]*\.(?:webm|flac|wav)",
+    "xiph-film": r"(?:sintel|tearsofsteel|BBB|ED)/[A-Za-z0-9_-]+\.flac",
+    "archive": r"[A-Za-z0-9._-]+(?:/(?!\.\.?/)[\w.,()' -]+)+\.(?:flac|wav)",
+    "vcsl": r"(?:(?!\.\.?/)[\w.,# -]+/)+[\w.,# -]+\.wav",
 }
+VCSL_COMMIT = "c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e"
+
+
+def has(row, kind):
+    """Whether a clip takes part in tests of "video" or "audio"."""
+    return row["media"] in (kind, "both")
+
+
+def only(rows, kind):
+    return {name: row for name, row in rows.items() if has(row, kind)}
 
 
 def source_url(row):
@@ -44,6 +66,12 @@ def source_url(row):
     if provider == "xiph":
         folder, sep, name = source.rpartition("/")
         return f"https://media.xiph.org/video/derf/{folder}{sep}y4m/{name}"
+    if provider == "xiph-film":
+        return "https://media.xiph.org/" + source
+    if provider == "archive":
+        return "https://archive.org/download/" + quote(source)
+    if provider == "vcsl":
+        return f"https://raw.githubusercontent.com/sgossner/VCSL/{VCSL_COMMIT}/{quote(source)}"
     # Commons hashes the original UTF-8 title before URL escaping.
     key = hashlib.md5(source.encode(), usedforsecurity=False).hexdigest()
     return f"https://upload.wikimedia.org/wikipedia/commons/{key[0]}/{key[:2]}/{quote(source)}"
@@ -53,6 +81,17 @@ def rate(value):
     if not re.fullmatch(r"[1-9][0-9]*(?:/[1-9][0-9]*)?", value):
         raise ValueError("expected a positive integer or rational frame rate")
     return Fraction(value)
+
+
+def samples(row):
+    """First sample frame and the one after the last, counted at SAMPLE_RATE."""
+    if row["media"] == "audio":
+        first = math.ceil(Fraction(int(row["start_time_ms"]) * SAMPLE_RATE, 1000))
+        return first, first + int(row["frame_count"])
+    # Cover exactly the selected pictures.
+    fps = rate(row["fps"])
+    first, stop = interval(row)
+    return round(first * SAMPLE_RATE / fps), round(stop * SAMPLE_RATE / fps)
 
 
 def interval(row):
@@ -115,8 +154,10 @@ def filters(row):
 def validate(row):
     if None in row or None in row.values():
         raise ValueError("wrong column count")
-    if row["split"] not in SPLITS or row["category"] not in CATEGORIES:
-        raise ValueError("invalid split or category")
+    if row["split"] not in SPLITS or row["media"] not in MEDIA:
+        raise ValueError("invalid split or media")
+    if row["category"] not in (VIDEO_CATEGORIES if has(row, "video") else AUDIO_CATEGORIES):
+        raise ValueError(f"invalid category for {row['media']}")
     if row["source_quality"] not in QUALITIES:
         raise ValueError("invalid source_quality")
     tags = row["tags"].split(";") if row["tags"] else []
@@ -125,9 +166,20 @@ def validate(row):
         raise ValueError("invalid clip_id, group_id, content_id or tags")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", row["license"]):
         raise ValueError("expected license identifier or unknown")
-    for field in ("start_time_ms", "frame_count", "width", "height"):
+    sizes = ("width", "height") if has(row, "video") else ()
+    for field in ("start_time_ms", "frame_count", *sizes):
         if not re.fullmatch(r"[0-9]+", row[field]) or (field != "start_time_ms" and not int(row[field])):
             raise ValueError(f"invalid {field}")
+    if has(row, "video"):
+        validate_video(row)
+    elif any(row[field] for field in VIDEO_FIELDS):
+        raise ValueError("audio clips leave the picture fields blank")
+    if row["media"] == "both" and row["sample_fps"]:
+        raise ValueError("resampled pictures would lose their sound position")
+    return source_url(row)
+
+
+def validate_video(row):
     dimensions = int(row["width"]), int(row["height"])
     if row["pixel_format"] != "yuv420p" or min(dimensions) < 4 or any(n % 2 for n in dimensions):
         raise ValueError("analysis requires yuv420p and even dimensions of at least four")
@@ -139,15 +191,35 @@ def validate(row):
     if row["scale"] not in ("none", "lanczos", "bilinear", "bicubic"):
         raise ValueError("invalid scale")
     check_geometry(row)
-    return source_url(row)
+
+
+def check_sha(row, field):
+    if not re.fullmatch(r"[0-9a-f]{64}", row[field]):
+        raise ValueError(f"invalid {field}")
 
 
 def validate_lock(row):
-    for field in ("source_sha256", "pixel_sha256"):
-        if not re.fullmatch(r"[0-9a-f]{64}", row[field]):
-            raise ValueError(f"invalid {field}")
+    check_sha(row, "source_sha256")
     if row["analysis_version"] != ANALYSIS_VERSION:
         raise ValueError("analysis version changed, run process")
+    for kind, fields, check in (("video", LOCK_VIDEO, validate_video_lock),
+                                ("audio", LOCK_AUDIO, validate_audio_lock)):
+        if has(row, kind):
+            check(row)
+        elif any(row[field] for field in fields):
+            raise ValueError(f"unexpected {kind} measurements")
+
+
+def validate_audio_lock(row):
+    check_sha(row, "audio_sha256")
+    if not row["source_audio_codec"] or row["source_channels"] not in ("1", "2"):
+        raise ValueError("invalid source audio")
+    if not re.fullmatch(r"[1-9][0-9]*", row["source_sample_rate"]):
+        raise ValueError("invalid source_sample_rate")
+
+
+def validate_video_lock(row):
+    check_sha(row, "pixel_sha256")
     rate(row["source_fps"])
     for key in ("source_width", "source_height", "source_bitrate"):
         if key == "source_bitrate" and not row[key]:
@@ -192,7 +264,7 @@ def load(path, *, locked=False):
                 if locked:
                     validate_lock(row)
                     sha = row["source_sha256"]
-                    for key in (sha, row["pixel_sha256"]):
+                    for key in filter(None, (sha, row["pixel_sha256"], row["audio_sha256"])):
                         if owners.setdefault(key, group) != group:
                             raise ValueError("identical bytes cross groups")
                     if pins.setdefault((url, row["format_id"]), sha) != sha:

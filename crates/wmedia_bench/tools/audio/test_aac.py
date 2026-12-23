@@ -56,6 +56,22 @@ class AacTests(unittest.TestCase):
         rows = [row("wmedia", 96, 1), row("wmedia", 96, 3), row("wmedia", 128, 50), row("aac", 96, 70)]
         self.assertEqual(aac.mean(rows, "wmedia", 96), [2] + [-2] * len(aac.FIELDS))
 
+    def test_corpus_inputs_need_sound_in_the_requested_split(self):
+        def row(name, split, media):
+            return dict(clip_id=name, split=split, media=media, audio_sha256="ab")
+        rows = {r["clip_id"]: r for r in (row("song", "dev", "audio"), row("film", "dev", "both"),
+                                          row("silent", "dev", "video"), row("held", "validation", "audio"))}
+        with (patch.object(aac, "load", return_value=rows), patch.object(aac.corpus, "check_pair"),
+              patch.object(aac.corpus, "sound") as check):
+            def names(*args):
+                return [p.name for p in aac.locked_inputs(Path("a.csv"), self.folder, *args)]
+            self.assertEqual(names("dev"), ["song.f32", "film.f32"])
+            self.assertEqual(check.call_count, 2)
+            self.assertEqual(names("dev", ["film"]), ["film.f32"])
+            for args in (("dev", ["silent"]), ("dev", ["held"]), ("test",)):
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    names(*args)
+
     @unittest.skipUnless(shutil.which("ffmpeg") and (aac.BIN / f"encode_aac{aac.EXE}").exists()
                          and (aac.BIN / f"audio_quality{aac.EXE}").exists(), "requires FFmpeg and built examples")
     def test_more_bits_leave_less_noise(self):

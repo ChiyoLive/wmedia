@@ -113,9 +113,10 @@ class Diagnostics(unittest.TestCase):
             tracks.budget_debt([0], 800, 4)
 
     def test_only_reviewed_splits_before_media_io(self):
-        for selection in (["dev", "hold"], ["unknown"], ["dev", "dev"], []):
+        for selection in (["dev", "hold"], ["sound"], ["unknown"], ["dev", "dev"], []):
             with (patch.object(ipbench.corpus, "load", return_value={
-                    "dev": dict(split="dev"), "hold": dict(split="validation")}),
+                    "dev": dict(split="dev", media="video"), "hold": dict(split="validation", media="video"),
+                    "sound": dict(split="dev", media="audio")}),
                   patch.object(ipbench.corpus, "check_pair"),
                   patch.object(ipbench.corpus, "pixels") as pixels):
                 with self.assertRaises(ValueError):

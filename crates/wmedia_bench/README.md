@@ -2,7 +2,7 @@
 
 Private codec comparison harness. Requires external `x264` and `ffmpeg` executables on PATH. VMAF is optional and detected from FFmpeg's filter list. No reference codec is linked into the Rust libraries.
 
-This page explains how to run the benchmarks. For results and the ideas behind them see the [research notes](research/README.md). For the acceptance rules see the [track protocol](research/video/protocols/tracks_protocol.md). To select, prepare and verify inputs see [datasets](datasets/README.md) · [中文](datasets/README.zh.md).
+This page explains how to run the benchmarks. For results and the ideas behind them see the [research notes](research/README.md). For the acceptance rules see the [track protocol](research/video/protocols/tracks_protocol.md). To select, prepare and verify pictures and sound see [datasets](datasets/README.md) · [中文](datasets/README.zh.md).
 
 ## Compare against the reference encoders
 
@@ -30,6 +30,8 @@ The comparison with [rusty_h264](research/video/protocols/single_slice.md#compar
 ```sh
 python3 crates/wmedia_bench/tools/audio/aac.py music.wav speech.wav --bitrate 96000 --bitrate 128000 --encoder aac --encoder aac_mf
 ```
+
+Give it any files, or use `--split dev` for the clips with sound in the [shared corpus](datasets/README.md#pictures-and-sound). Prepare those first with `corpus.py sync --media audio`. The corpus has no sound clips yet.
 
 The first clip is always a synthetic one with clicks and plucked strings. The [ear model](src/audio/ear.rs) reports noise-to-mask ratios in decibels. Lower is better. `typical` is the usual frame, `worst5` the level that 5% of the frames exceed, `disturbed` the percentage of frames with a clearly audible band, and the `transient` columns use short windows to expose pre-echo. The model follows parts of BS.1387 but is not PEAQ and was not checked against listeners. Use it to compare encoders and versions, then listen. The [AAC notes](research/audio/aac.md) have the results.
 

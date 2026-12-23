@@ -25,6 +25,7 @@ SPEED = KEY + ["trial", "fps", "cpu_s_per_s", "rss_mib", "sha256"]
 def inputs(manifest, root, clips):
     locked = corpus.load(manifest.with_suffix(".lock.csv"), locked=True)
     corpus.check_pair(corpus.load(manifest), locked)
+    locked = corpus.only(locked, "video")
     if not clips or len(set(clips)) != len(clips) or any(
             name not in locked or locked[name]["split"] not in ("regression", "dev")
             for name in clips):

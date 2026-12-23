@@ -19,8 +19,12 @@ import tempfile
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import corpus  # noqa: E402
+from corpus_manifest import DEFAULT, SAMPLE_RATE, SPLITS, load, only  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[4]
-RATE = 48_000
+RATE = SAMPLE_RATE
 FIELDS = ["total", "typical", "worst5", "disturbed", "transient_total", "transient_worst5"]
 
 
@@ -81,6 +85,21 @@ def quality(encoder, pcm, bitrate, folder):
             "kbps": stream.stat().st_size * 8 / seconds / 1000, **dict(zip(FIELDS, values))}
 
 
+def locked_inputs(manifest, root, split, clips=()):
+    """Prepared sound from the shared corpus, checked against the lock. Never downloads."""
+    pinned = load(manifest.with_suffix(".lock.csv"), locked=True)
+    corpus.check_pair(load(manifest), pinned)
+    rows = {k: r for k, r in only(pinned, "audio").items() if r["split"] == split and (not clips or k in clips)}
+    if missing := set(clips).difference(rows):
+        raise ValueError(f"no sound in {split}: {', '.join(sorted(missing))}")
+    if not rows:
+        raise ValueError(f"no locked sound for {split}")
+    for row in rows.values():
+        path = corpus.audio_path(row, root)
+        corpus.sound(row, path)
+        yield path
+
+
 def mean(rows, encoder, bitrate):
     own = [r for r in rows if r["encoder"] == encoder and r["target"] == bitrate]
     return [sum(r[f] for r in own) / len(own) for f in ["kbps", *FIELDS]]
@@ -89,12 +108,22 @@ def mean(rows, encoder, bitrate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("clips", nargs="*", type=Path, help="any audio or video files")
-    parser.add_argument("--seconds", type=float, default=30, help="use at most this much of each clip")
+    parser.add_argument("--split", choices=SPLITS, help="also use the sound clips of this corpus split")
+    parser.add_argument("--clip", action="append", default=[], help="with --split, only these clips")
+    parser.add_argument("--manifest", type=Path, default=DEFAULT)
+    parser.add_argument("--root", type=Path, default=corpus.cache_root())
+    parser.add_argument("--seconds", type=float, default=30, help="use at most this much of each given file")
     parser.add_argument("--bitrate", type=int, action="append", help="repeatable, default 128000")
     parser.add_argument("--encoder", action="append", help="FFmpeg encoder names, default aac")
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     parser.add_argument("--csv", type=Path)
     args = parser.parse_args()
+    if args.clip and not args.split:
+        parser.error("--clip requires --split")
+    try:
+        locked = list(locked_inputs(args.manifest, args.root.expanduser(), args.split, args.clip)) if args.split else []
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     encoders = ["wmedia", *(args.encoder or ["aac"])]
     for package, example in (("wmedia_audio", "encode_aac"), ("wmedia_bench", "audio_quality")):
         subprocess.run(["cargo", "build", "--release", "--locked", "-p", package, "--example", example],
@@ -107,6 +136,7 @@ def main():
             inputs.append(folder / f"{i}-{clip.stem}.f32")
             run("ffmpeg", "-v", "error", "-t", args.seconds, "-i", clip, "-map", "0:a:0",
                 "-ar", RATE, "-ac", 2, "-f", "f32le", inputs[-1])
+        inputs += locked
         rows = []
         for bitrate in args.bitrate or [128_000]:
             jobs = [(e, pcm, bitrate, folder) for pcm in inputs for e in encoders]

@@ -2,9 +2,9 @@
 
 [中文](README.zh.md) · [Recipe](wmedia-bench.csv) · [Generated lock](wmedia-bench.lock.csv) · [Acceptance protocol](../research/video/protocols/tracks_protocol.md)
 
-**Add every new clip to `wmedia-bench.csv`. Do not create another CSV for a topic, platform or experiment.** To run only some clips, [pick them on the command line](#pick-clips-for-a-run).
+**Add every new clip to `wmedia-bench.csv`. Do not create another CSV for a topic, platform or experiment.** Pictures and sound share the recipe. The [`media`](#pictures-and-sound) column says which tests a clip is for. To run only some clips, [pick them on the command line](#pick-clips-for-a-run).
 
-Edit only the recipe. Maintainers generate `wmedia-bench.lock.csv` alongside `wmedia-bench.csv` with `process`. Review and commit both files together. The recipe has 21 fields. The lock repeats them and appends 18 measured fields. Git versions the pair. Keep media out of the repository. Private recordings, local paths and arbitrary URLs are excluded.
+Edit only the recipe. Maintainers generate `wmedia-bench.lock.csv` alongside `wmedia-bench.csv` with `process`. Review and commit both files together. The recipe has 22 fields. The lock repeats them and appends 22 measured fields. Git versions the pair. Keep media out of the repository. Private recordings, local paths and arbitrary URLs are excluded.
 
 ## Use the checked-in lock
 
@@ -22,12 +22,27 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 ```
 
 - Commands use this directory by default. For local trials you can supply a custom recipe after the command or pass `path/name.lock.csv` to a consumer with `name.csv` beside it. Consumers validate the whole pair before filtering. Missing rows, stale recipes, obsolete analysis versions and split leakage fail.
-- Filter with `--split`, `--provider`, `--source-quality`, `--category`, `--content-id` or `--clip`. Repeat an option to accept any of its values. Different options must all match. Without filters the command selects all clips, including long YouTube recordings. Even short windows need the entire source video stream on first use. Preview the selection with `report`.
+- Filter with `--split`, `--media`, `--provider`, `--source-quality`, `--category`, `--content-id` or `--clip`. Repeat an option to accept any of its values. Different options must all match. `--media video` and `--media audio` both include clips marked `both`, and the option is given once. Without filters the command selects all clips, including long YouTube recordings. Even short windows need the entire source video stream on first use. Preview the selection with `report`.
 - `sync` downloads missing renditions, prepares missing clips and checks both hashes. Windows and variants share downloads. Only `sync` and `process` use the network. `verify` rechecks the cached source and final pixels offline. A mismatch stops the command and leaves the lock unchanged.
-- `process`, `sync` and `verify` use `--root PATH` first, then the `WMEDIA_CORPUS_DIR` environment variable. If unset or empty, the default is `~/.cache/wmedia/corpus/`. This shared cache survives `cargo clean`. Downloads live under `sources/` and prepared inputs under `clips/<pixel_sha256>/<clip_id>.yuv`.
+- `process`, `sync` and `verify` use `--root PATH` first, then the `WMEDIA_CORPUS_DIR` environment variable. If unset or empty, the default is `~/.cache/wmedia/corpus/`. This shared cache survives `cargo clean`. Downloads live under `sources/` and prepared inputs under `clips/<pixel_sha256>/<clip_id>.yuv` or `clips/<audio_sha256>/<clip_id>.f32`.
 - Changing the cache directory does not migrate files. To reuse an existing cache, copy both `sources/` and `clips/` from `target/corpus/public-v1/` to the new directory or keep using `--root target/corpus/public-v1`.
 
 The 62 locked clips cover 49 distinct content IDs. A full sync takes about 25 GB for the sources and 39 GB for the prepared clips.
+
+## Pictures and sound
+
+| `media` | Prepared input | Used by |
+|---|---|---|
+| `video` | yuv420p pictures | The video tools |
+| `audio` | Interleaved stereo 32-bit float at 48 kHz | [tools/audio](../tools/audio/) |
+| `both` | Both files, covering the same moment | Either kind of tool, and tests of audio/video sync |
+
+- Video tools skip `audio` clips and audio tools skip `video` clips. A tool that needs sync takes only `both`.
+- For `audio`, leave `sample_fps`, `crop`, `rotate`, `scale`, `width`, `height`, `fps` and `pixel_format` blank. `frame_count` counts sample frames at 48 kHz, so 20 seconds are `960000`.
+- For `both`, `start_time_ms` and `frame_count` keep their video meaning. The first sample belongs to the first selected picture, whichever stream starts first in the file. Missing sound at the start is filled with silence. `sample_fps` must be blank.
+- Sound comes from the first audio stream, with one or two channels. Mono goes to both channels, 3 dB quieter in each. Resampling uses integers, so the hash does not depend on the CPU. Sound that is already stereo at 48 kHz stays unchanged.
+- Audio quality tests need `original` or `lossless` sources. `source_quality` describes the pictures of a `both` clip.
+- There is no sync test yet and no clip marked `both`. The format is ready for them.
 
 ## Pick clips for a run
 
@@ -99,10 +114,11 @@ The 600-frame development windows cover driving and Apex highlights by the same 
 | Fields | Meaning |
 |---|---|
 | `clip_id`, `group_id`, `content_id`, `split` | Clip, recording, underlying work and split. Use lowercase letters, digits, hyphens and underscores for IDs |
-| `category`, `tags` | One of game, camera, screen, animation, cgi, avatar, composite or synthetic. Optional semicolon-separated labels such as `hud;text` serve analysis only |
+| `media` | `video`, `audio` or `both`. See [pictures and sound](#pictures-and-sound) |
+| `category`, `tags` | With a picture, one of game, camera, screen, animation, cgi, avatar, composite or synthetic. For `audio`, one of music, speech, percussion, game, composite or synthetic. Optional semicolon-separated labels such as `hud;text` serve analysis only |
 | `provider`, `source_id`, `format_id` | Choose a provider and ID below. Only YouTube requires a single numeric format ID |
 | `license`, `source_quality` | Declared license identifier or `unknown`, plus compression history as defined below |
-| `start_time_ms`, `frame_count` | Native sampling starts at the first video picture, regardless of audio preroll. Round the start in seconds times the sampling rate up to a frame index. Require exactly this many consecutive frames |
+| `start_time_ms`, `frame_count` | Native sampling starts at the first video picture, regardless of audio preroll. Round the start in seconds times the sampling rate up to a frame index. Require exactly this many consecutive frames. For `audio` both count from the first sample |
 | `sample_fps`, `fps` | Leave the first blank for strict native cadence. Set it to resample before selecting frames. The second is encoder playback rate. Both accept fractions |
 | `crop`, `rotate`, `scale` | Optional even `x:y:width:height` from the top left, then clockwise rotation by 0, 90, 180 or 270 degrees, then scaling with none, lanczos, bilinear or bicubic |
 | `width`, `height`, `pixel_format` | Final progressive yuv420p input. Even dimensions of at least 4. Autorotation is disabled. With `scale=none` dimensions must match after cropping and rotation |
@@ -115,6 +131,11 @@ Choose `original` for confirmed uncompressed originals, `lossless` for verified 
 | wikimedia | Original Commons title such as [SuperTux_level_1_all_coins_run.webm](https://commons.wikimedia.org/wiki/File:SuperTux_level_1_all_coins_run.webm) or [Editing_a_table_using_the_visual_editor.webm](https://commons.wikimedia.org/wiki/File:Editing_a_table_using_the_visual_editor.webm) |
 | aom | [Archive](https://media.xiph.org/video/aomctc/test_set/) path such as `b1_syn/DOTA2_1920x1080_60_8bit_420.y4m` |
 | youtube | Eleven-character video ID such as `HiV4mL3h-eg` |
+| xiph-film | Soundtrack of an open film on [media.xiph.org](https://media.xiph.org/), such as `sintel/sintel-master-st.flac` |
+| archive | [Internet Archive](https://archive.org/) item and file, FLAC or WAV. Uploaders declare the license, so confirm that the uploader is the artist or label |
+| vcsl | WAV path in the [Versilian Community Sample Library](https://github.com/sgossner/VCSL), pinned to one commit |
+
+Commons titles may also end in `.flac` or `.wav`.
 
 ## Update the lock
 
@@ -133,12 +154,16 @@ Only `process` writes the lock. It reuses source downloads and decodes and analy
 | Generated fields | Calculation |
 |---|---|
 | `source_sha256`, `pixel_sha256` | SHA-256 over the full download and all final packed Y, U, V frames respectively |
+| `audio_sha256` | SHA-256 over the prepared sound |
+| `source_audio_codec`, `source_sample_rate`, `source_channels` | ffprobe first audio stream |
 | `source_width`, `source_height`, `source_fps`, `source_codec`, `source_pixel_format`, `source_bitrate` | ffprobe first video stream dimensions, average frame rate, codec, pixel format and bitrate in bit/s if available |
 | `si_mean`, `si_p95`, `ti_mean`, `ti_p95` | Mean and nearest-rank P95 of FFmpeg siti per-frame values. Exclude the first frame from TI. Single frames have zero TI and duplicate ratio |
 | `edge_density` | Fraction of luma pixels with Sobel response of at least 64 |
 | `duplicate_frame_ratio`, `scene_cut_count` | Fraction of adjacent pairs with all planes byte-identical, and number of cuts detected by FFmpeg scdet at threshold 10 |
 | `luma_mean`, `luma_stddev` | Mean and population standard deviation over all luma samples |
 | `analysis_version` | Currently 1. Increment and rebuild the entire lock when changing metric definitions |
+
+Fields for a missing picture or missing sound stay blank.
 
 Analyze the final encoder input using unexpanded luma code values. SI/TI follow the [FFmpeg filter](https://ffmpeg.org/ffmpeg-filters.html#siti) implementation, informed by [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications). Use these descriptors for selection and interpret different resolutions and frame rates separately.
 
