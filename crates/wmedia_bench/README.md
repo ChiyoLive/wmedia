@@ -25,10 +25,10 @@ The comparison with [rusty_h264](research/video/protocols/single_slice.md#compar
 
 ## Compare AAC encoders
 
-`tools/aac.py` encodes the same audio with `wmedia_audio` and any AAC encoder of the installed FFmpeg, decodes everything with FFmpeg and measures the remaining noise. It needs `ffmpeg` on PATH.
+`tools/audio/aac.py` encodes the same audio with `wmedia_audio` and any AAC encoder of the installed FFmpeg, decodes everything with FFmpeg and measures the remaining noise. It needs `ffmpeg` on PATH.
 
 ```sh
-python3 crates/wmedia_bench/tools/aac.py music.wav speech.wav --bitrate 96000 --bitrate 128000 --encoder aac --encoder aac_mf
+python3 crates/wmedia_bench/tools/audio/aac.py music.wav speech.wav --bitrate 96000 --bitrate 128000 --encoder aac --encoder aac_mf
 ```
 
 The first clip is always a synthetic one with clicks and plucked strings. The [ear model](src/audio/ear.rs) reports noise-to-mask ratios in decibels. Lower is better. `typical` is the usual frame, `worst5` the level that 5% of the frames exceed, `disturbed` the percentage of frames with a clearly audible band, and the `transient` columns use short windows to expose pre-echo. The model follows parts of BS.1387 but is not PEAQ and was not checked against listeners. Use it to compare encoders and versions, then listen. The [AAC notes](research/audio/aac.md) have the results.

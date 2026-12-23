@@ -1,6 +1,6 @@
 # AAC-LC against other encoders
 
-Measured on 2026-12-23 with `tools/aac.py` on a Ryzen 7 3700X under Windows 11, FFmpeg 9.1. `aac` is FFmpeg's own encoder, `aac_mf` the one in Windows Media Foundation. fdk-aac was not available in this build.
+Measured on 2026-12-23 with `tools/audio/aac.py` on a Ryzen 7 3700X under Windows 11, FFmpeg 9.1. `aac` is FFmpeg's own encoder, `aac_mf` the one in Windows Media Foundation. fdk-aac was not available in this build.
 
 Seven clips of 12 to 30 seconds, 48 kHz stereo: one song, three pieces of narration over music, one game capture, system sounds and the synthetic clip. The numbers are means over the clips. Noise-to-mask ratios are in decibels and lower is better.
 

@@ -19,7 +19,7 @@ import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[4]
 RATE = 48_000
 FIELDS = ["total", "typical", "worst5", "disturbed", "transient_total", "transient_worst5"]
 
@@ -81,6 +81,11 @@ def quality(encoder, pcm, bitrate, folder):
             "kbps": stream.stat().st_size * 8 / seconds / 1000, **dict(zip(FIELDS, values))}
 
 
+def mean(rows, encoder, bitrate):
+    own = [r for r in rows if r["encoder"] == encoder and r["target"] == bitrate]
+    return [sum(r[f] for r in own) / len(own) for f in ["kbps", *FIELDS]]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("clips", nargs="*", type=Path, help="any audio or video files")
@@ -113,14 +118,13 @@ def main():
             print(f"\n{bitrate // 1000} kbit/s, mean of {len(inputs)} clips, noise-to-mask ratio in dB (lower is better)")
             print(f"{'encoder':10}{'kbit/s':>8}" + "".join(f"{f:>18}" for f in FIELDS) + f"{'x realtime':>12}")
             for e in encoders:
-                own = [r for r in rows if r["encoder"] == e and r["target"] == bitrate]
-                mean = [sum(r[f] for r in own) / len(own) for f in ["kbps", *FIELDS]]
+                average = mean(rows, e, bitrate)
                 spent = []
                 for _ in range(3):
                     start = time.perf_counter()
                     encode(e, longest, folder / "speed.aac", bitrate)
                     spent.append(time.perf_counter() - start)
-                print(f"{e:10}{mean[0]:8.1f}" + "".join(f"{v:18.2f}" for v in mean[1:])
+                print(f"{e:10}{average[0]:8.1f}" + "".join(f"{v:18.2f}" for v in average[1:])
                       + f"{seconds / min(spent):12.0f}")
     if args.csv:
         with args.csv.open("w", newline="", encoding="utf-8") as f:
