@@ -31,7 +31,7 @@ The comparison with [rusty_h264](research/protocols/single_slice.md#compare-all-
 python3 crates/wmedia_bench/tools/aac.py music.wav speech.wav --bitrate 96000 --bitrate 128000 --encoder aac --encoder aac_mf
 ```
 
-The first clip is always a synthetic one with clicks and plucked strings. The [ear model](src/ear.rs) reports noise-to-mask ratios in decibels. Lower is better. `typical` is the usual frame, `worst5` the level that 5% of the frames exceed, `disturbed` the percentage of frames with a clearly audible band, and the `transient` columns use short windows to expose pre-echo. The model follows parts of BS.1387 but is not PEAQ and was not checked against listeners. Use it to compare encoders and versions, then listen. The [AAC notes](research/common/aac.md) have the results.
+The first clip is always a synthetic one with clicks and plucked strings. The [ear model](src/audio/ear.rs) reports noise-to-mask ratios in decibels. Lower is better. `typical` is the usual frame, `worst5` the level that 5% of the frames exceed, `disturbed` the percentage of frames with a clearly audible band, and the `transient` columns use short windows to expose pre-echo. The model follows parts of BS.1387 but is not PEAQ and was not checked against listeners. Use it to compare encoders and versions, then listen. The [AAC notes](research/common/aac.md) have the results.
 
 ## Choose the coding tools
 

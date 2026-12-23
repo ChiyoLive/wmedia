@@ -3,7 +3,7 @@
 //! `audio_quality ORIGINAL RATE CHANNELS DECODED...` reads interleaved
 //! little-endian f32 files and prints one CSV row per decoded file.
 use std::{env, error::Error, fs};
-use wmedia_bench::ear;
+use wmedia_bench::audio::ear;
 
 fn channels(path: &str, n: usize) -> std::io::Result<Vec<Vec<f32>>> {
     let data = fs::read(path)?;
