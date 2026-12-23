@@ -704,14 +704,14 @@ fn diagonal(p: [int16x8_t; 6]) -> uint8x8_t {
     let a = vaddq_s16(p[0], p[5]);
     let b = vaddq_s16(p[1], p[4]);
     let c = vaddq_s16(p[2], p[3]);
-    // Factor a - 5b + 20c as (a - b) + 4(c - b) + 16c.
-    // Arithmetic shifts floor the partial sums, so these four low bits
-    // would also be discarded by the final rounded shift by ten.
-    let d = vsubq_s16(vshrq_n_s16::<2>(vsubq_s16(a, b)), b);
-    // d is in -28050..=11730. Halving add avoids overflow of d + c.
-    // Adding c to floor((d + c)/4) gives -13388..=29707.
-    let partial = vshrq_n_s16::<1>(vhaddq_s16(d, c));
-    vqrshrun_n_s16::<6>(vaddq_s16(partial, c))
+    // Widen the weighted sum, so only the final shift rounds.
+    let filter = |a, b, c| {
+        let sum = vmlal_n_s16(vmlsl_n_s16(vmovl_s16(a), b, 5), c, 20);
+        vqrshrun_n_s32::<10>(sum)
+    };
+    let lo = filter(vget_low_s16(a), vget_low_s16(b), vget_low_s16(c));
+    let hi = filter(vget_high_s16(a), vget_high_s16(b), vget_high_s16(c));
+    vqmovn_u16(vcombine_u16(lo, hi))
 }
 
 #[inline]

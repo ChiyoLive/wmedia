@@ -12,7 +12,7 @@ The first profile showed fractional motion search as the largest cost, with inte
 |---|---|---|
 | Score a whole fractional candidate at once instead of predicting tiles | 37% to 66% more throughput with all tools on, single thread | Adopted |
 | 16-wide SAD with one bounds check | 22.0 to 14.0 ns for a full block | Adopted |
-| Keep the diagonal half-sample filter in 16-bit arithmetic with two shifts and a halving add | With the next two rows, 6% to 9% in Live | Adopted |
+| Keep the second pass of the diagonal half-sample filter in 16 bits | With the next two rows, 6% to 9% in Live. Alone, 4% to 5% on three of four diagonal benchmarks and no measurable change in whole encodes | Replaced by exact 32-bit sums, as in AVX2, with the same output |
 | Interpolate one 8×8 chroma block when all tiles share a vector | See above | Adopted |
 | Load a visible luma block without replicating edges | See above | Adopted |
 | Interpolate packed 8-sample chroma rows, and score 13 staggered positions in one batch | 8% to 22% in ZeroLatency, 3% to 10% in Live | Adopted |
