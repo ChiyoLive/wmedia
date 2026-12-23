@@ -1,4 +1,4 @@
-"""Run independent speed screens or verified RD sweeps. See results/tracks_protocol.md."""
+"""Run independent speed screens or verified RD sweeps. See research/protocols/tracks_protocol.md."""
 import argparse
 import csv
 import hashlib
@@ -19,7 +19,7 @@ from corpus_manifest import DEFAULT, SPLITS, load, rate
 
 PRESETS = {name: Path(__file__).resolve().parents[1] / "presets" / f"{name}.json"
            for name in ("mac-v1", "mac-lean", "mac-refresh", "mac-spatial", "mac-angles",
-                        "mac-live", "mac-recording", "mac-dev2", "mac-dev3")}
+                        "mac-live", "mac-recording", "mac-dev2", "mac-dev3", "mac-dev4")}
 MODES = ("zero", "live", "recording")
 RECORDING_CRF = (22, 27, 32, 37)
 CRF_TAIL = (RECORDING_CRF[-1], 42, 47)
@@ -475,7 +475,7 @@ def main():
     parser.add_argument("test", choices=["screen", "quality", "confirm"])
     parser.add_argument("inputs", type=Path, nargs="*")
     parser.add_argument("--split", choices=SPLITS, help="use the locked corpus at native rates")
-    parser.add_argument("--clip", help="one locked development or regression clip for an extra point")
+    parser.add_argument("--clip", action="append", help="locked development or regression clip, repeat for more")
     parser.add_argument("--manifest", type=Path, help="recipe with a matching .lock.csv for --split")
     parser.add_argument("--root", type=Path, help="prepared corpus cache for --split")
     parser.add_argument("--keep-going", action="store_true",
@@ -540,11 +540,15 @@ def main():
         parser.error("--load-log requires timing groups without --keep-going")
     if args.clip and args.split not in ("regression", "dev"):
         parser.error("--clip requires --split regression or --split dev")
+    if args.clip:
+        rows = locked_rows(args.manifest or DEFAULT)
+        if missing := {c for c in args.clip if c not in rows or rows[c]["split"] != args.split}:
+            parser.error(f"clips outside {args.split}: {', '.join(sorted(missing))}")
     if args.split:
         if args.inputs or args.format or args.frames is not None:
             parser.error("--split excludes files, --format and --frames")
         inputs = locked_inputs(args.split, (args.root or corpus.cache_root()).expanduser(),
-                               {args.clip} if args.clip else None,
+                               set(args.clip) if args.clip else None,
                                manifest=args.manifest or DEFAULT)
     else:
         if not args.inputs or args.root or args.manifest:

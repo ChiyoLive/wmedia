@@ -861,7 +861,13 @@ impl Component {
         Mv(seed.0 + correct(dx), seed.1 + correct(dy))
     }
 
-    fn intra_cost(&self, src: &Luma16, [x, y]: [usize; 2], price: u32, limit: u32) -> u32 {
+    pub(super) fn intra_cost(
+        &self,
+        src: &Luma16,
+        [x, y]: [usize; 2],
+        price: u32,
+        limit: u32,
+    ) -> u32 {
         let mut total = price * 32;
         if total >= limit {
             return limit;
@@ -968,7 +974,11 @@ impl Picture {
         // The recent prediction can use a partitioned RMS estimate,
         // while this screen uses SATD. Keep a small margin for the
         // final comparison of the coded and reconstructed blocks.
-        let mut best = if self.recording_rdo {
+        let mut best = if self.search_policy.strategy == crate::tuning::MotionSearch::Thorough {
+            // Both estimates use the same transform metric here. A smaller
+            // gain seldom pays for the longer reference index and vector.
+            bound - bound / 16
+        } else if self.recording_rdo {
             bound + price * 32
         } else {
             bound

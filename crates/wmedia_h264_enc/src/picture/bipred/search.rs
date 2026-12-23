@@ -262,12 +262,22 @@ impl Search {
         // The integer and staggered searches optimize each list separately.
         // A shared trajectory can have a better compound prediction. Compare
         // its full-resolution pixels on the same metric as the final mode.
+        let exhaustive = rates.tuning.challengers == crate::tuning::BChallengers::One;
         if let Some(path) = trajectory
             && path != vectors
+            && (exhaustive || winner.1 > rates.price * 60)
         {
             let saved = trial.pred;
-            let alternative = trial.choose(refs, [x, y], seed, path, rates, Some(&winner.2));
-            if alternative.1 < winner.1 {
+            // Both lists were just searched around these positions. Unless
+            // a whole-block choice is final, only price the exact path.
+            let alternative = if exhaustive {
+                Some(trial.choose(refs, [x, y], seed, path, rates, Some(&winner.2)))
+            } else {
+                trial.price_pair(refs, [x, y], path, rates, &winner.2)
+            };
+            if let Some(alternative) = alternative
+                && alternative.1 < winner.1
+            {
                 return alternative;
             }
             trial.pred = saved;

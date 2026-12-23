@@ -9,14 +9,10 @@ import tracks
 from cpu_load import LoadGuard
 from tracks import ladder
 
-RESULTS = Path(__file__).resolve().parents[1] / "results"
 CLIPS = {f"{subject}{height}" for subject in ("camera", "game", "screen")
          for height in (720, 1080)}
-QUALITY = {
-    "zero": RESULTS / "motion/moving_skip.csv",
-    "live": RESULTS / "buffered/live.csv",
-    "recording": RESULTS / "buffered/recording.csv",
-}
+QUALITY = {mode: Path(__file__).resolve().parent / "verified" / f"{mode}.csv"
+           for mode in ("zero", "live", "recording")}
 
 
 def settings(mode):

@@ -350,6 +350,7 @@ impl Entry {
         super::Source {
             frame: &self.frame,
             activity: &self.analysis.activity,
+            quiet: self.analysis.quiet,
             dts,
         }
     }
@@ -944,6 +945,7 @@ impl Lookahead {
                 Some(crate::Sibling {
                     frame: &self.queue[1].frame,
                     activity: &self.queue[1].analysis.activity,
+                    quiet: self.queue[1].analysis.quiet,
                     temporal: self.queue[1].analysis.local_offsets(),
                     display: group.future.0 - 1,
                     branch: if layered { Branch::Right } else { Branch::Flat },

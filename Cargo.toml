@@ -19,6 +19,12 @@ wmedia_scale = { version = "0.1.0", path = "crates/wmedia_scale" }
 wmedia_audio = { version = "0.1.0", path = "crates/wmedia_audio" }
 wmedia_hw = { version = "0.1.0", path = "crates/wmedia_hw" }
 
+# Inline across the encoder, DSP and bitstream crates. Applications that
+# depend on these crates need the same settings in their own workspace.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 [workspace.lints.rust]
 missing_docs = "warn"
 unsafe_op_in_unsafe_fn = "deny"

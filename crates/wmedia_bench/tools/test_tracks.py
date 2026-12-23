@@ -253,6 +253,10 @@ class TrackTests(unittest.TestCase):
               patch.object(tracks, "locked_inputs", return_value=[]) as inputs):
             tracks.main()
         self.assertEqual(inputs.call_args.args[2], {"mini-metro"})
+        with (patch("sys.argv", [*args, "dev", "--clip", "typo"]), redirect_stderr(StringIO()) as err,
+              self.assertRaises(SystemExit)):
+            tracks.main()
+        self.assertIn("typo", err.getvalue())
         for split in ["test", "validation"]:
             with (patch("sys.argv", [*args, split]), redirect_stderr(StringIO()), self.assertRaises(SystemExit)):
                 tracks.main()

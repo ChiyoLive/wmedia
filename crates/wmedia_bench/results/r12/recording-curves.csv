@@ -1,7 +1,0 @@
-mode,clip,psnr_percent,ssim_percent,vmaf_percent
-recording,camera1080,19.268,33.319,-0.022
-recording,camera720,22.055,29.048,9.889
-recording,game1080,32.254,52.258,26.870
-recording,game720,33.411,44.536,39.849
-recording,screen1080,3.405,14.736,13.191
-recording,screen720,6.433,16.831,21.306

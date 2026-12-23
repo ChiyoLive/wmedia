@@ -1,0 +1,82 @@
+# Rate allocation
+
+Which pictures and blocks get more bits, and how the encoder stays inside its buffer. BD-rates compare with x264 veryfast (Live) or medium (Recording) unless a line says "against itself". Negative values save bits.
+
+## Current design
+
+Live and Recording trace how much each block is reused by later pictures and lower its QP accordingly. The benefit is weighted by local contrast and turned into QP on a logarithmic scale (`TREE_ALLOCATION=visibility`). ZeroLatency has no lookahead and uses rate feedback only.
+
+## Bits follow future use
+
+### Three thresholds
+
+- **Problem:** Spatial AQ alone does not know which blocks are copied into many later pictures.
+- **Idea:** Follow motion links backwards through the lookahead on a reduced picture. Lower the QP by one to three steps when the inherited credit passes fixed thresholds.
+- **Result:** 30 of 36 BD-rates improved, games by about 4 points.
+- **Status:** Replaced by the logarithmic scale. It is still the library default.
+
+### A logarithmic scale
+
+- **Problem:** The thresholds protected only 2.5% of the P blocks. A block that copies its predecessor perfectly lost almost all of its credit, although improving it would still help later pictures. In x264, switching the same kind of tool off costs 13% SSIM.
+- **Idea:** Keep at least half of the inherited benefit and lower the QP by two steps per doubling. Raise the picture QP by two so the file size stays comparable.
+- **Result:** Against itself, Recording saved 3.3% PSNR, 1.9% SSIM and 4.5% VMAF. Live saved 2.4%, 1.9% and 2.7%. Without the picture offset the same CRF produced 31% more bits.
+- **Status:** Adopted, then refined below.
+
+### Flat areas and smoothing
+
+- **Problem:** Flat blocks give no motion evidence, so chains of reuse broke there.
+- **Idea:** If a flat block barely changed at the same position, link it to the previous picture. Average each offset with its four neighbours.
+- **Result:** Against the first logarithmic version, Recording saved another 1.7% SSIM on 28 of 31 clips. It cost some SSIM on moving clips.
+- **Status:** Adopted in Recording.
+
+### Weighting by contrast
+
+- **Problem:** Equal squared error is not equally visible in flat and in detailed areas.
+- **Idea:** Weight local and inherited demand by 8×8 contrast and use 2.5 steps per doubling. Live counts 87% of the demand.
+- **Status:** Adopted in both modes. Live falls back to the plain logarithmic scale while the lookahead window hardly changes (mean compensated error below 0.3). Without that exception, near-static clips such as RWBY and the screen captures lost 2% to 4%.
+
+### What the lookahead contributes
+
+Removing one part at a time from Recording showed that the motion hints matter as much as the QP map. Without the QP map SSIM got 5.3% worse, without the whole path 7.6%. The gain varies widely: CDEF Dance lost 18%, while Camera 1080 gained 0.7% without the map.
+
+A finer B offset only paid off together with the logarithmic scale. With the old thresholds it made most clips worse. **Test such pairs together.**
+
+## Live rate control
+
+### Bits for the IDR
+
+- **Problem:** A Live IDR is coded before the encoder knows how much of the buffer the following pictures need.
+- **Idea:** Estimate the cost of the IDR from its gradients, then set its QP from detail, expected reuse and current credit. The estimate follows published work on gradient-based intra rate models.
+- **Result:** Median SSIM rose by 0.19 dB, with 21 of 31 clips improving.
+- **Status:** Adopted (`LIVE_IDR_BUDGET`). Simply lowering every IDR by three QP steps was rejected because motion clips got worse.
+
+### Starting QP on fast content
+
+- **Problem:** With changes in every picture, the first IDR and P pictures spend the whole buffer.
+- **Idea:** Count large changes in the lookahead and raise the first QP by up to 16. Require evidence that the change exceeds local detail or is followed by a repeat.
+- **Result:** Fast game footage went from +22% to +16% SSIM. Counting changes without that evidence made a regular game 20 points worse.
+- **Status:** Adopted (`LIVE_STARTUP`, `LIVE_RESIDUAL`).
+
+### Repeated pictures
+
+- **Problem:** Video at 30 fps inside a 60 fps stream alternates large changes and near-copies. Feedback reacted to each picture and swung back and forth.
+- **Idea:** Treat the pair as one step and code the near-copy at a coarser QP, outside the reference chain.
+- **Result:** A fast stream improved from +45% to +16% SSIM together with the startup rule. Pooling alone was not enough.
+- **Status:** Adopted (`REPEAT_FEEDBACK`). Recording uses non-reference P pictures for the same case (`DISPOSABLE_REPEAT`).
+
+### Pooling feedback over a whole group
+
+Charging a P picture and its B pictures together rescued Pac-Man 256 (+18% to +7% SSIM) but made Shields and Crowd Run about 4 points worse. The median over 14 clips got 0.7 points worse. Rejected.
+
+## ZeroLatency buffer recovery
+
+- **Problem:** Nine of 124 encodes stopped because the packet no longer fit the one-second buffer.
+- **Idea:** Reserve part of the cost of the next periodic IDR. When credit runs low, relax the skip test before the picture fails. React to motion only if the buffer is short.
+- **Result:** All 124 encodes completed. Reacting to motion with a full buffer cost 14 to 25 points and was dropped.
+- **Status:** Adopted (`VBV_SKIP=…,reserve`). Live uses the simpler form.
+
+## Measuring this correctly
+
+- The same CRF can mean a very different file size after a change. Compare at measured rates, never at equal settings.
+- BD-rate only covers the quality range both curves share. Extending the curves to CRF 47 confirmed the gains above, but turned a 6% VMAF saving on one screen clip into a 2% loss.
+- wmedia spent about 67% of its bytes on reference P pictures against 48% in x264, whose reference B pictures take over part of that role. This finding led to the [B pyramid](b_pictures.md#an-adaptive-pyramid).

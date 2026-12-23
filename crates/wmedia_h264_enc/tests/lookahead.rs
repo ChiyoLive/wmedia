@@ -1551,6 +1551,17 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             policy.b_prediction.spatial_probe_percent = Some(0);
             assert!(enc.set_tuning(policy).is_err());
             policy.b_prediction.spatial_probe_percent = Some(90);
+            for (neighbours, max_qp, max_percent) in
+                [(0, 36, 60), (5, 36, 60), (2, 52, 60), (2, 36, 0)]
+            {
+                let mut invalid = policy;
+                invalid.motion.intra_clusters = Some(wmedia_h264_enc::tuning::IntraClusters {
+                    neighbours,
+                    max_qp,
+                    max_percent,
+                });
+                assert!(enc.set_tuning(invalid).is_err());
+            }
             enc.set_tuning(policy).unwrap();
             enc.set_slice_pool(Some(workers.clone()));
             enc.set_parallel_lookahead(parallel).unwrap();

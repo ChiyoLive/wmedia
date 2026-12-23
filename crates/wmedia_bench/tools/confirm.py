@@ -151,7 +151,8 @@ def main():
         raise ValueError("cannot resume with different inputs or binaries")
     stamp.write_text(json.dumps(digest))
     sources = {s[0].stem: s for split in args.split
-               for s in tracks.locked_inputs(split, args.root.expanduser(), manifest=args.manifest)}
+               for s in tracks.locked_inputs(split, args.root.expanduser(), {c for _, c, _ in verified},
+                                             manifest=args.manifest)}
     bd = subprocess.check_output([args.bd, "--full-precision", table], text=True)
     curves = list(csv.DictReader(bd.splitlines()))
     # The scorecard retains all missing points as failures. Time only verified pairs.

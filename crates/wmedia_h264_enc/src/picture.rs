@@ -278,6 +278,26 @@ pub(super) fn write_skips(w: &mut BitWriter, qp: u8, count: u32) {
 }
 
 impl Picture {
+    // Motion fails in groups. Count the coded intra neighbours and the
+    // block at the same position in the reference.
+    fn intra_around(&self, reference: Option<&Picture>, idx: usize, cols: usize) -> usize {
+        let x = idx % cols;
+        let mut near = [None; 3];
+        if x > 0 {
+            near[0] = Some(idx - 1);
+        }
+        if idx >= cols {
+            near[1] = Some(idx - cols);
+            near[2] = (x + 1 < cols).then(|| idx - cols + 1);
+        }
+        near.into_iter()
+            .flatten()
+            .map(|i| &self.motion[i])
+            .chain(reference.map(|r| &r.motion[idx]))
+            .filter(|m| m.is_none())
+            .count()
+    }
+
     // Before reconstruction the work picture contains no live samples.
     // Only anchors need extended margins. Reuse capacity across rotations.
     pub(super) fn prepare_anchor(
@@ -455,6 +475,15 @@ impl Component {
         Ok(())
     }
 
+    // The value inter macroblocks contribute to Intra4x4 mode prediction.
+    fn clear_modes(&mut self, [x, y]: [usize; 2]) {
+        let pitch = self.stride / 4;
+        for r in 0..4 {
+            let i = (y / 4 + r) * pitch + x / 4;
+            self.modes[i..i + 4].fill(2);
+        }
+    }
+
     // Re-evaluate the fast direction and the three basic modes after
     // quantization. All candidates see the same reconstructed edges.
     fn refine_intra4(
@@ -496,6 +525,8 @@ impl Component {
             } else {
                 [128; 4]
             };
+            let error = |p: &Block| wmedia_dsp::h264::satd(std::array::from_fn(|k| src[k] - p[k]));
+            let limit = error(&pred);
             for m in 0..3 {
                 if m == chosen || (m == 0 && y == 0) || (m == 1 && x == 0) {
                     continue;
@@ -511,6 +542,11 @@ impl Component {
                     }
                 };
                 if pixels == pred && m != predicted {
+                    continue;
+                }
+                // A direction with both a worse residual estimate and extra
+                // mode bits is not worth a level search.
+                if m != predicted && error(&pixels) > limit {
                     continue;
                 }
                 if !local.can_improve(src, &pixels, m != predicted, winner.0) {
@@ -1084,6 +1120,9 @@ impl Picture {
             }
         };
         let cols = self.y.stride / 16;
+        let mut yields = [Yield::default(); 2];
+        let clusters = self.search_policy.intra_clusters.filter(|_| rdo.is_some());
+        let mut spatial_blocks = 0;
         for idx in 0..self.motion.len() {
             if limit != usize::MAX
                 && idx.is_multiple_of(cols)
@@ -1207,7 +1246,14 @@ impl Picture {
                 self.older_candidate(history, idx, recent, &trial.src, qp, decision.inter_cost)
             });
             let inter_cost = decision.inter_cost;
-            let thorough = self.search_policy.strategy == crate::tuning::MotionSearch::Thorough
+            let mixed = clusters.is_some_and(|c| {
+                spatial_blocks += usize::from(idx > 0 && self.motion[idx - 1].is_none());
+                qp <= c.max_qp
+                    && (idx < 64 || spatial_blocks * 100 <= idx * usize::from(c.max_percent))
+                    && self.intra_around(reference, idx, cols) >= usize::from(c.neighbours)
+            });
+            let thorough = (self.search_policy.strategy == crate::tuning::MotionSearch::Thorough
+                || mixed)
                 && rdo.is_some();
             let compare_split = rdo.is_some()
                 && self.search_policy.strategy.rechecks_whole()
@@ -1249,6 +1295,19 @@ impl Picture {
                     inter: Some(p),
                     basis: Basis::Auto,
                 });
+            }
+            // The directional estimate prefers intra by a wide margin. A full
+            // inter trial would almost never overturn it.
+            if thorough
+                && inter_cost > 0
+                && candidate.inter.is_none()
+                && challenger.is_some_and(|c| c.inter.is_some())
+            {
+                let limit = inter_cost * 2 / 3;
+                let price = decision::lambda(qp);
+                if self.y.intra_cost(&trial.src, [mx, my], price, limit) < limit {
+                    challenger = None;
+                }
             }
             // Keep the existing intra and older-reference contests intact.
             let sub = if let Some(extra) = self.search_policy.subpartition_cost
@@ -1306,6 +1365,7 @@ impl Picture {
             // Only screen a two-way intra/inter choice. Preserve all
             // inter contests between references, partitions and transforms.
             if self.search_policy.strategy.projected()
+                && !mixed
                 && qp >= 12
                 && rdo.is_some()
                 && inter_cost > 0
@@ -1363,14 +1423,21 @@ impl Picture {
                 let mut trials = [Some(candidate), challenger, spatial].into_iter().flatten();
                 let intra = trials.clone().any(|c| c.inter.is_none());
                 let present = trials.any(|c| c.inter.is_none() && c.basis == Basis::Intra16);
+                let spatial = self.y.dsp.spatial_satd_16x16(&trial.src);
+                // Whole-block prediction rarely recovers from a residual close
+                // to the inter estimate. Flat blocks can still win on rate.
+                let hopeless = inter_cost > 0
+                    && spatial * 3 >= inter_cost * 2
+                    && (self.y.intra16_satd(&trial.src, [mx, my]) + 4 * decision::lambda(qp)) * 20
+                        >= inter_cost * 17;
                 (!present
-                    && (intra
-                        || (compare_split
-                            && self.y.dsp.spatial_satd_16x16(&trial.src) * 4 < inter_cost * 7)))
-                    .then_some(rdo::Candidate {
-                        inter: None,
-                        basis: Basis::Intra16,
-                    })
+                    && !hopeless
+                    && (intra || (compare_split && spatial * 4 < inter_cost * 7))
+                    && yields[0].open(clusters.is_some()))
+                .then_some(rdo::Candidate {
+                    inter: None,
+                    basis: Basis::Intra16,
+                })
             } else {
                 None
             };
@@ -1380,6 +1447,7 @@ impl Picture {
                 && compare_split
                 && candidate.basis == Basis::Auto
                 && candidate.inter.is_some_and(|p| p.shape != Shape::Whole)
+                && yields[1].open(clusters.is_some())
             {
                 candidate.basis = Basis::Small;
                 Some(rdo::Candidate {
@@ -1389,6 +1457,7 @@ impl Picture {
             } else {
                 None
             };
+            let tried = [whole_intra.is_some(), large_split.is_some()];
             // When spatial prediction is the only challenger it often
             // wins this preselected comparison. Visit it last so a win
             // can keep the reconstructed block and the live CABAC state.
@@ -1554,6 +1623,15 @@ impl Picture {
             };
             if !coded {
                 state = saved;
+            }
+            let won = [
+                candidate.basis == Basis::Intra16,
+                candidate.basis == Basis::Large && candidate.inter.is_some(),
+            ];
+            for i in 0..2 {
+                if tried[i] {
+                    yields[i].record(coded && won[i]);
+                }
             }
             if skip {
                 if let Some(c) = &mut state {
@@ -1727,10 +1805,11 @@ impl Picture {
                 }
             }
         } else if let Some(c) = &mut state {
-            if self.meta[idx].b_intra {
-                debug_assert!(basis == Basis::Large);
+            if basis == Basis::Intra16 && intra {
+                // The type also carries the coded block pattern.
+            } else if self.meta[idx].b_intra {
                 c.writer(w).b_intra_nxn(neighbours);
-            } else if basis != Basis::Intra16 {
+            } else {
                 c.writer(w).intra(neighbours, p_slice, false);
             }
         } else if basis != Basis::Intra16 {
@@ -1851,7 +1930,7 @@ impl Picture {
                         match previous_quadrant {
                             Some((q, local)) if q == i / 4 => local,
                             _ => {
-                                let local = price.quadrant(&trial.src, i / 4);
+                                let local = price.quadrant(self.y.dsp, &trial.src, i / 4);
                                 previous_quadrant = Some((i / 4, local));
                                 local
                             }
@@ -1922,7 +2001,7 @@ impl Picture {
             let mut local = None;
             for (i, (dx, dy)) in LUMA.into_iter().enumerate() {
                 if i % 4 == 0 {
-                    local = intra_price.map(|p| p.quadrant(&trial.src, i / 4));
+                    local = intra_price.map(|p| p.quadrant(self.y.dsp, &trial.src, i / 4));
                 }
                 let (x, y0) = (mx + dx, my + dy);
                 let src = if choose_intra {
@@ -2065,7 +2144,11 @@ impl Picture {
         if let Some(c) = &mut state {
             if let Some(block) = &whole {
                 let mut b = c.writer(w);
-                b.intra16(neighbours, p_slice, block.mode, pattern);
+                if self.meta[idx].b_intra {
+                    b.b_intra16(neighbours, block.mode, pattern);
+                } else {
+                    b.intra16(neighbours, p_slice, block.mode, pattern);
+                }
                 b.modes(&[], chroma_mode, neighbours);
             } else {
                 c.writer(w).pattern(neighbours, pattern);
@@ -2218,6 +2301,58 @@ impl Picture {
         }
         Ok(Coding::Residual)
     }
+}
+
+// How often an optional trial has won in this slice. Trials that keep
+// losing are thinned out, but never stop entirely.
+#[derive(Default, Clone, Copy)]
+struct Yield {
+    tries: u32,
+    wins: u32,
+    passed: u32,
+}
+
+impl Yield {
+    // A strict budget requires one win in six trials instead of any win.
+    fn open(&mut self, strict: bool) -> bool {
+        let needed = if strict { self.tries.div_ceil(6) } else { 1 };
+        if self.tries < 16 || self.wins >= needed {
+            return true;
+        }
+        self.passed += 1;
+        self.passed.is_multiple_of(4)
+    }
+
+    fn record(&mut self, won: bool) {
+        self.tries += 1;
+        self.wins += u32::from(won);
+        if self.tries == 128 {
+            self.tries /= 2;
+            self.wins /= 2;
+        }
+    }
+}
+
+#[test]
+fn losing_trials_are_thinned_and_recover_after_a_change() {
+    let mut y = Yield::default();
+    for _ in 0..16 {
+        assert!(y.open(true) && y.open(false));
+        y.record(false);
+    }
+    // One trial in four stays open to notice new content.
+    assert_eq!((0..40).filter(|_| y.open(true)).count(), 10);
+    y.record(true);
+    assert!(y.open(false));
+    for _ in 0..4 {
+        y.record(true);
+    }
+    assert!(y.wins * 6 >= y.tries && y.open(true));
+    // Old results fade, so the counters stay small.
+    for _ in 0..1000 {
+        y.record(false);
+    }
+    assert!(y.tries < 128 && y.wins == 0);
 }
 
 enum Coding {

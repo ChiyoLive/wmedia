@@ -1,8 +1,10 @@
 # Public encoder test corpus
 
-[中文](README.zh.md) · [Recipe](wmedia-bench.csv) · [Generated lock](wmedia-bench.lock.csv) · [Acceptance protocol](../results/tracks_protocol.md)
+[中文](README.zh.md) · [Recipe](wmedia-bench.csv) · [Generated lock](wmedia-bench.lock.csv) · [Acceptance protocol](../research/protocols/tracks_protocol.md)
 
-Edit only the recipe. For the main corpus, maintainers generate `wmedia-bench.lock.csv` alongside `wmedia-bench.csv` with `process`. Review and commit both files together. The recipe has 21 fields. The lock repeats them and appends 18 measured fields. Git versions the pair. Keep media out of the repository. Private recordings, local paths and arbitrary URLs are excluded.
+**Add every new clip to `wmedia-bench.csv`. Do not create another CSV for a topic, platform or experiment.** To run only some clips, [pick them on the command line](#pick-clips-for-a-run).
+
+Edit only the recipe. Maintainers generate `wmedia-bench.lock.csv` alongside `wmedia-bench.csv` with `process`. Review and commit both files together. The recipe has 21 fields. The lock repeats them and appends 18 measured fields. Git versions the pair. Keep media out of the repository. Private recordings, local paths and arbitrary URLs are excluded.
 
 ## Use the checked-in lock
 
@@ -19,33 +21,34 @@ uv run --no-sync python "$C" verify --clip camera720
 uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 ```
 
-- Commands use this directory by default. Supply a custom recipe after the command or pass `path/name.lock.csv` to a consumer with `name.csv` beside it. Consumers validate the whole pair before filtering. Missing rows, stale recipes, obsolete analysis versions and split leakage fail.
+- Commands use this directory by default. For local trials you can supply a custom recipe after the command or pass `path/name.lock.csv` to a consumer with `name.csv` beside it. Consumers validate the whole pair before filtering. Missing rows, stale recipes, obsolete analysis versions and split leakage fail.
 - Filter with `--split`, `--provider`, `--source-quality`, `--category`, `--content-id` or `--clip`. Repeat an option to accept any of its values. Different options must all match. Without filters the command selects all clips, including long YouTube recordings. Even short windows need the entire source video stream on first use. Preview the selection with `report`.
 - `sync` downloads missing renditions, prepares missing clips and checks both hashes. Windows and variants share downloads. Only `sync` and `process` use the network. `verify` rechecks the cached source and final pixels offline. A mismatch stops the command and leaves the lock unchanged.
 - `process`, `sync` and `verify` use `--root PATH` first, then the `WMEDIA_CORPUS_DIR` environment variable. If unset or empty, the default is `~/.cache/wmedia/corpus/`. This shared cache survives `cargo clean`. Downloads live under `sources/` and prepared inputs under `clips/<pixel_sha256>/<clip_id>.yuv`.
 - Changing the cache directory does not migrate files. To reuse an existing cache, copy both `sources/` and `clips/` from `target/corpus/public-v1/` to the new directory or keep using `--root target/corpus/public-v1`.
 
-The 45 locked clips cover 40 distinct content IDs. A full sync takes about 19.3 GB for the sources and 21.8 GB for the prepared clips.
+The 62 locked clips cover 49 distinct content IDs. A full sync takes about 25 GB for the sources and 39 GB for the prepared clips.
 
-### Motion development extension
+## Pick clips for a run
 
-The separate [recipe](motion-dev.csv) and [lock](motion-dev.lock.csv) contain four native 120-frame windows at 25 or 50 Hz. They cover foliage during a pan, moving fine detail, crowds and splashing water. The main development inputs already include platform transcodes. These [Xiph sequences](https://media.xiph.org/video/derf/) add camera motion without another platform download. Count three works. Crowd Run and Ducks share one SVT content ID. Check [SVT conditions, section 2](https://media.xiph.org/video/derf/vqeg.its.bldrdoc.gov/HDTV/SVT_MultiFormat/SVT_MultiFormat_v10.pdf) and source permissions. Unspecified licenses remain unknown.
-
-Choose a candidate before scoring these clips. Report them separately as development evidence and keep the frozen denominator unchanged. Check content overlap across recipes manually. The tools validate one recipe at a time.
+The corpus is meant to grow, so a full split takes longer over time. Name the clips you need for a quick test. `--clip` can be repeated and works in `tracks.py`, `join_quality.py`, `scorecard.py` and `rusty_tracks.py`. `live_delay.py` and `confirm.py` follow the clips in the joined quality table.
 
 ```sh
 B=crates/wmedia_bench
-M="$B/datasets/motion-dev.csv"
-uv run --no-sync python "$B/tools/corpus.py" check "$M"
-uv run --no-sync python "$B/tools/corpus.py" sync "$M" --split dev
-uv run --no-sync python "$B/tools/corpus.py" verify "$M" --split dev
+R=$(mktemp -d)
+uv run --no-sync python "$B/tools/corpus.py" sync --clip shields --clip ducks
+python3 "$B/tools/tracks.py" live quality --preset mac-dev4 --split dev --clip shields --clip ducks \
+  > "$R/live-dev.csv" 2> "$R/live-dev.log"
+python3 "$B/tools/join_quality.py" "$R" --mode live --clip shields --clip ducks
 ```
 
-Pass `--manifest "$M" --split dev` to `tracks.py`, `confirm.py` and `scorecard.py`. With a custom cache, pass the same `--root` to preparation and both runners. Save both sides of a quality run as `MODE-dev.csv` with stderr in `MODE-dev.log`. Assemble the four-clip comparison with `join_quality.py "$R" --manifest "$M" --mode "$MODE"` in its own output directory. The motion manifest contains only development clips and uses its own controls.
+To choose by content, list the candidates with `corpus.py report` and its filters, such as `--category camera`. State which clips a result covers. Two pass counts are comparable only if they use the same clips. A partial run cannot certify a whole split.
 
-### Continuous GOP development windows
+## Notes on some development clips
 
-The [recipe](gop-dev.csv) and [lock](gop-dev.lock.csv) select seven new, non-overlapping windows from sources already in development. Each covers about 16 continuous seconds, enough for eight streaming or four recording intervals. Start and drain the encoder once per clip. The seven windows contribute 5,200 frames and no new independent works. Keep their results separate from the 31 main and four motion clips.
+### Long windows
+
+Seven clips whose names end in `-long` each cover about 16 continuous seconds, enough for eight streaming or four recording intervals. They come from recordings that already have a short clip in dev and do not overlap it. They add 5,200 frames and no new works. The encoder starts and drains once per clip. See the [IDR limits](../research/protocols/tracks_protocol.md#keyframe-intervals).
 
 | Native fps | Frames per window | Clips |
 |---|---:|---|
@@ -54,19 +57,13 @@ The [recipe](gop-dev.csv) and [lock](gop-dev.lock.csv) select seven new, non-ove
 | 30000/1001 | 480 | quizknock-long |
 | 25 | 400 | omuomu-long |
 
-Use the motion commands above with `M="$B/datasets/gop-dev.csv"` and a new output directory. Use the original cache to reuse verified source downloads. The lock supplies frame counts, crop and rate. Pass `--manifest "$M" --split dev` to the Live delay probe too. See the [IDR limits](../results/tracks_protocol.md#keyframe-intervals).
+### Sources and licenses
 
-### Animation and screen development check
+The clips below use the first 120 frames or a 120-frame window at the native size and rate. The repository distributes metadata only.
 
-The [recipe](animation-screen-dev.csv) and [lock](animation-screen-dev.lock.csv) reserve two fresh AOM inputs for a comparison after the candidate settings are fixed. Use the motion procedure above with `M="$B/datasets/animation-screen-dev.csv"` and a separate output directory. Each window takes the first 120 frames at 1920×1080 with the source frame rate and no crop. Report both results separately. Once inspected, treat both clips as development data. The repository distributes metadata only.
-
+- Blue Sky, Shields, Crowd Run and Ducks are [Xiph sequences](https://media.xiph.org/video/derf/) with camera motion and fine detail. Crowd Run and Ducks share one SVT content ID. Check [SVT conditions, section 2](https://media.xiph.org/video/derf/vqeg.its.bldrdoc.gov/HDTV/SVT_MultiFormat/SVT_MultiFormat_v10.pdf) and the source permissions. Unspecified licenses remain unknown.
 - [Glass Half](https://media.xiph.org/video/aomctc/test_set/b1_syn/GlassHalf_1920x1080p_24p_8bit_420_Copyright.txt) by Ton Roosendaal, © Blender Cloud, 24 fps, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 - [Scene Composition 1](https://media.xiph.org/video/aomctc/test_set/b2_scc/SceneComposition_1.txt), © Yu-Chen Sun, 15 fps, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
-
-### Camera development check
-
-The [recipe](camera-dev.csv) and [lock](camera-dev.lock.csv) add four independent AOM camera sequences. Use the motion commands with `M="$B/datasets/camera-dev.csv"` and a new output directory. Each window covers the first 120 frames at native resolution and frame rate. Freeze the candidate before looking at these results, keep them separate from the motion and long-window scores, and count subsequent runs as development. Only metadata is distributed here.
-
 - [Kristen and Sara](https://media.xiph.org/video/aomctc/test_set/a3_720p/KristenAndSara_1280x720_60_Copyright.txt) by Vidyo, 720p60, public domain.
 - [Motorcycle](https://media.xiph.org/video/aomctc/test_set/a2_2k/Motorcycle_1920x1080_30fps_8bit_Copyright.txt) by Neil Birkbeck, 1080p30, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 - [Riverbed](https://media.xiph.org/video/aomctc/test_set/a2_2k/Riverbed_1920x1080p25_Copyright.txt) from Taurus Media Technik, 1080p25. The source lists no copyright or restrictions.
@@ -74,25 +71,25 @@ The [recipe](camera-dev.csv) and [lock](camera-dev.lock.csv) add four independen
 
 ## Selection and isolation
 
-The [frozen comparison](../results/freeze1/validation/README.md) used the eight validation inputs once for ZeroLatency and Live. Use archived measurements for review. Keep the six final test inputs sealed until Recording iteration is complete. For new experiments, restrict media operations to `--split dev` or `--split regression`.
+The [frozen comparison](../research/mac/acceptance.md#what-the-held-out-set-showed) used the eight validation inputs once for ZeroLatency and Live. Use archived measurements for review. Keep the six final test inputs sealed until Recording iteration is complete. For new experiments, restrict media operations to `--split dev` or `--split regression`.
 
 | Split | Sources | Use |
 |---|---|---|
-| regression | Foreman, SuperTux and wiki editing at two sizes, plus two YouTube works at two sizes | Tune and preserve the [original six input gates](../results/mac_protocol.md). Report platform renditions separately |
+| regression | Foreman, SuperTux and wiki editing at two sizes, plus two YouTube works at two sizes | Tune and preserve the [original six input gates](../research/protocols/regression_inputs.md). Report platform renditions separately |
 | dev | Games, animation, camera programs, live composites and virtual presenters | Explore algorithms and sweep parameters |
 | validation | DOTA2, Euro Truck Simulator 2, Life, Debugging, MountainBike, TreesAndGrass, Starward, Pukey Goddess Shot Trick | Compare shortlisted policies |
 | test | Minecraft, Witcher 3, Sniper, Spreadsheet, Slides1, WalkingInStreet | Evaluate a fixed release candidate once per holdout version |
 
 Assign each work to one split before selecting recordings or windows. All encoder modes share the assignment. A `content_id` belongs to one `split`. For example, use `minecraft` for Minecraft recordings by different creators. Use one `group_id` per recording, including reuploads, transcodes, windows, crops and other variants. Assign a unique `clip_id` per measurement. The tool checks IDs and identical hashes. Review related works and edited copies manually.
 
-Variants do not increase the independent source count. Report each clip separately, distinguishing native, transformed and platform inputs. Retire a holdout work once its scores inform a decision. Preparation and content analysis never run the encoder under test. The [shortlist](../results/source_shortlist.md) records initial proposals. Use the locked recipe for actual windows.
+Variants do not increase the independent source count. Report each clip separately, distinguishing native, transformed and platform inputs. Retire a holdout work once its scores inform a decision. Preparation and content analysis never run the encoder under test. The [shortlist](../research/protocols/source_shortlist.md) records initial proposals. Use the locked recipe for actual windows.
 
 ### Clip length
 
 Choose duration by measurement. The split controls eligibility for tuning independently of duration.
 
 - Keep 120 frames for fixed regressions and quick comparisons (2 s at 60 fps, 4 s at 30 fps). Keep short AOM excerpts intact. Never loop or duplicate frames to reach a duration.
-- For sustained rate control, choose [10–30 continuous seconds](../results/native_inputs.md). The main manifest’s long windows contain 600 frames (10 s at 60 fps, 20 s at 30 fps). Run once with `--frames 600`, counting startup and drain once. Longer scene transitions or rate steps can use additional windows in the same split.
+- For sustained rate control, choose [10–30 continuous seconds](../research/protocols/public_inputs.md). Several dev clips contain 600 frames (10 s at 60 fps, 20 s at 30 fps). Run once with `--frames 600`, counting startup and drain once. Longer scene transitions or rate steps can use additional windows in the same split.
 - Keep the locked playback rate through encoding and measurement. Use `--format 1280x720@25` for `omuomu` and `--format 1920x1080@30000/1001` for `ikiru` and `quizknock`. Report each duration and cadence separately.
 
 The 600-frame development windows cover driving and Apex highlights by the same presenter (`shaka-driving`, `shaka-apex`), game footage with a virtual presenter (`requiem`) and quiet conversation (`ohka-art`). Keep both SHAKA recordings in development. Reserve `pukey-goddess` for validation with a different presenter and layout.
@@ -145,9 +142,9 @@ Only `process` writes the lock. It reuses source downloads and decodes and analy
 
 Analyze the final encoder input using unexpanded luma code values. SI/TI follow the [FFmpeg filter](https://ffmpeg.org/ffmpeg-filters.html#siti) implementation, informed by [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications). Use these descriptors for selection and interpret different resolutions and frame rates separately.
 
-[tracks.py](../results/native_inputs.md#measuring-supplemental-inputs) requires at least 41 frames. All three modes support `--format WIDTHxHEIGHT@FPS` with an integer or exact fraction and the locked `--frames` count. Rebuild the OpenH264 wrapper for native ZeroLatency runs. Bare heights retain the original six-input protocol.
+[tracks.py](../research/protocols/public_inputs.md#measuring-supplemental-inputs) requires at least 41 frames. All three modes support `--format WIDTHxHEIGHT@FPS` with an integer or exact fraction and the locked `--frames` count. Rebuild the OpenH264 wrapper for native ZeroLatency runs. Bare heights retain the original six-input protocol.
 
-For a [full development sweep](../results/development/README.md), use `--split dev` in place of filenames, geometry and frame counts. The driver reads the lock, checks each prepared pixel hash and uses the exact rate and length. It never downloads media. Set `--root` or `WMEDIA_CORPUS_DIR` to use a custom cache. With `--keep-going`, point failures are written to stderr and the command returns a nonzero status after the sweep.
+For a [full development sweep](../research/mac/acceptance.md#history), use `--split dev` in place of filenames, geometry and frame counts. The driver reads the lock, checks each prepared pixel hash and uses the exact rate and length. It never downloads media. Set `--root` or `WMEDIA_CORPUS_DIR` to use a custom cache. With `--keep-going`, point failures are written to stderr and the command returns a nonzero status after the sweep.
 
 ```sh
 uv run python crates/wmedia_bench/tools/tracks.py live quality --split dev --tools aq-tree-b-rdo-angles --keep-going > live.csv 2> live.log

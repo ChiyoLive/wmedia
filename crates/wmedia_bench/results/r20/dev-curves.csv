@@ -1,5 +1,0 @@
-mode,clip,psnr_percent,ssim_percent,vmaf_percent
-recording,ananta,31.678,56.396,25.851
-recording,cdef-dance,21.354,38.208,29.413
-recording,exvs,40.125,60.563,36.481
-recording,zero-ad,19.988,31.268,31.320

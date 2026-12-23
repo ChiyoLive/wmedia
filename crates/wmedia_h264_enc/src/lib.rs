@@ -7,6 +7,7 @@ use dpb::{PictureId, References};
 mod lookahead;
 pub use lookahead::{EncodingMode, InputAnalyzer, PreparedFrame};
 mod picture;
+mod preset;
 #[cfg(feature = "residual-stats")]
 pub use picture::PictureStats;
 mod quant;
@@ -22,7 +23,7 @@ use wmedia_core::{
     Encoder, Frame, Output, Packet, PacketFlags, PacketTiming, Plane, Rounding, Session,
     StreamDesc, SubmitError, TimeBase, Video, Yuv420p,
 };
-pub use wmedia_h264::Error;
+pub use wmedia_h264::{ColorTags, Error};
 use wmedia_h264::{H264, Layout, ParameterSets, Slice};
 
 /// Backwards-compatible name for the P0 intra-only constructor.
@@ -55,6 +56,8 @@ pub struct CodingTools {
 /// Progressive H.264 encoder. Defaults to immediate IDR/P output.
 pub struct H264Encoder {
     stream: Arc<StreamDesc<Video>>,
+    layout: Layout,
+    color: Option<ColorTags>,
     tools: CodingTools,
     rdo: Option<EncodingMode>,
     angular: bool,
@@ -107,6 +110,7 @@ enum Branch {
 struct Source<'a> {
     frame: &'a Frame<Yuv420p>,
     activity: &'a [picture::Activity],
+    quiet: bool,
     dts: Option<i64>,
 }
 
@@ -148,6 +152,7 @@ enum Analysis<'a> {
 struct Sibling<'a> {
     frame: &'a Frame<Yuv420p>,
     activity: &'a [picture::Activity],
+    quiet: bool,
     temporal: Option<&'a [i8]>,
     display: u32,
     offset: i8,
@@ -227,7 +232,7 @@ impl H264Encoder {
             keyframe_interval,
             mode,
             tools,
-            &sets,
+            (layout, &sets),
             time_base,
             slices::Band::split(size, slices, false)?,
         )
@@ -256,7 +261,7 @@ impl H264Encoder {
             keyframe_interval,
             mode,
             tools,
-            &sets,
+            (Layout::High, &sets),
             time_base,
             slices::Band::split(size, slices, true)?,
         )
@@ -267,7 +272,7 @@ impl H264Encoder {
         keyframe_interval: u32,
         mode: RateControl,
         tools: CodingTools,
-        sets: &ParameterSets,
+        (layout, sets): (Layout, &ParameterSets),
         time_base: TimeBase,
         bands: Vec<slices::Band>,
     ) -> Result<Self, Error> {
@@ -282,6 +287,8 @@ impl H264Encoder {
             feedback: Default::default(),
             rate: rate::Controller::new(mode, interval)?,
             stream: StreamDesc::for_codec::<H264>(sets, time_base),
+            layout,
+            color: None,
             level_max_bitrate: sets.max_bitrate(),
             bands,
             executor: slices::Executor::default(),
@@ -513,6 +520,7 @@ impl H264Encoder {
         let Source {
             frame: input,
             activity,
+            quiet,
             dts,
         } = source;
         let pts = Self::pts(self.stream.time_base, input)?;
@@ -521,6 +529,7 @@ impl H264Encoder {
             dts: if self.reordered { dts } else { pts },
             duration: None,
         };
+        let (contrast_aq, temporal_model) = self.tuning.allocation(quiet);
         let pipeline = self.pipelined();
         let idr = matches!(kind, Slice::Idr(_));
         let (branch, following_b) = match analysis {
@@ -674,8 +683,8 @@ impl H264Encoder {
                 anchor_spans: self.dpb.anchor_spans(picture),
                 poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
                 tools: self.tools,
-                contrast_aq: self.tuning.contrast_aq,
-                temporal_model: self.tuning.temporal_model,
+                contrast_aq,
+                temporal_model,
                 rdo: self.rdo,
                 stationary,
                 search,
@@ -744,6 +753,7 @@ impl H264Encoder {
                     self.dpb.references(kind, PictureId(p.display), false)?
                 };
                 next = Some((p.display, qp));
+                let (contrast_aq, temporal_model) = self.tuning.allocation(p.quiet);
                 Some(slices::Plan {
                     frame,
                     // Visibility and spatial activity belong to each input,
@@ -755,6 +765,8 @@ impl H264Encoder {
                         b_prediction: b_prediction.for_slice(qp),
                         branch: p.branch,
                         qp,
+                        contrast_aq,
+                        temporal_model,
                         poc: Some((p.display as u8).wrapping_mul(2)),
                         limit: usize::MAX,
                         ..job
@@ -1051,6 +1063,7 @@ impl H264Encoder {
                 Source {
                     frame: &frame,
                     activity: &[],
+                    quiet: false,
                     dts: None,
                 },
                 kind,

@@ -4,7 +4,7 @@ use super::{
     motion::{Mv, Prediction, Shape},
 };
 use crate::slices::Job;
-use crate::tuning::MotionSearch;
+use crate::tuning::{BChallengers, MotionSearch};
 
 mod projected;
 mod search;
@@ -522,11 +522,29 @@ impl Picture {
         &mut self,
         planes: [Plane<'_>; 3],
         refs: [&Picture; 2],
-        [x, y]: [usize; 2],
+        at: [usize; 2],
         prediction: &super::Luma16,
         blend: Blend<'_>,
         limit: u64,
     ) -> bool {
+        let Some((_, uv)) = self.direct_error(planes, refs, at, prediction, blend, limit) else {
+            return false;
+        };
+        self.store_prediction(at, prediction, &uv);
+        true
+    }
+
+    // Squared error of an uncropped prediction over all three planes and
+    // its chroma samples, or None as soon as the error exceeds the limit.
+    fn direct_error(
+        &self,
+        planes: [Plane<'_>; 3],
+        refs: [&Picture; 2],
+        [x, y]: [usize; 2],
+        prediction: &super::Luma16,
+        blend: Blend<'_>,
+        limit: u64,
+    ) -> Option<(u64, [[[u8; 8]; 8]; 2])> {
         let error = |src: Plane<'_>, samples: &[u8], side: usize| {
             let origin = Plane {
                 data: &src.data[y * side / 16 * src.stride + x * side / 16..],
@@ -545,7 +563,7 @@ impl Picture {
         };
         let mut sse = error(planes[0], prediction.as_flattened(), 16);
         if sse > limit {
-            return false;
+            return None;
         }
         let uv = [0, 1].map(|i| {
             super::ChromaRef {
@@ -560,9 +578,18 @@ impl Picture {
         for (plane, samples) in planes[1..].iter().zip(&uv) {
             sse += error(*plane, samples.as_flattened(), 8);
             if sse > limit {
-                return false;
+                return None;
             }
         }
+        Some((sse, uv))
+    }
+
+    fn store_prediction(
+        &mut self,
+        [x, y]: [usize; 2],
+        prediction: &super::Luma16,
+        uv: &[[[u8; 8]; 8]; 2],
+    ) {
         fn copy<const N: usize>(
             dst: &mut super::Component,
             x: usize,
@@ -576,10 +603,9 @@ impl Picture {
             dst.clear_counts(x, y, N);
         }
         copy(&mut self.y, x, y, prediction);
-        for (c, src) in self.uv.iter_mut().zip(&uv) {
+        for (c, src) in self.uv.iter_mut().zip(uv) {
             copy(c, x / 2, y / 2, src);
         }
-        true
     }
 
     fn probe_direct(
@@ -768,6 +794,20 @@ impl Picture {
         let mut quant = None;
         let mut trial = LumaTrial::default();
         let mut all_skip = true;
+        let challengers = if job.rdo.is_some() {
+            job.b_prediction.challengers
+        } else {
+            BChallengers::One
+        };
+        let wide = challengers != BChallengers::One;
+        let full = challengers == BChallengers::All;
+        // Extensive intra coding in the anchor means this whole area is
+        // hard to predict. Another flat predictor will not change that.
+        let saturated = job.search.intra_clusters.is_some_and(|c| {
+            let n = future.motion.iter().filter(|m| m.is_none()).count();
+            n * 100 > future.motion.len() * usize::from(c.max_percent)
+        });
+        let mut choices = Vec::with_capacity(5);
         for idx in 0..self.motion.len() {
             let (x, y) = (idx % cols * 16, idx / cols * 16);
             if x == 0 && cabac.bit_len(w) / 8 + 1 > job.limit {
@@ -916,6 +956,11 @@ impl Picture {
                         (false, false) => 90,
                     };
                     limit.max(price.min(12) * allowance)
+                } else {
+                    limit
+                };
+                let limit = if challengers == BChallengers::Intra {
+                    limit * 80 / 100
                 } else {
                     limit
                 };
@@ -1108,12 +1153,12 @@ impl Picture {
                 whole_direct = true;
                 projected = true;
             }
-            let whole = block;
-            let mut whole_pixels = None;
             let mut shape = Shape::Whole;
+            choices.clear();
             // Reserve the split and spatial RDO trials for predictions
             // whose residual is large at this block's quantizer.
-            let contested = !coupled || cost > price * 150;
+            let threshold = if wide { 100 } else { 150 };
+            let contested = !coupled || cost > price * threshold;
             if contested
                 && !projected
                 && let Some(pair) = &pair
@@ -1128,10 +1173,17 @@ impl Picture {
                 let saved = trial.pred;
                 if let Some((split, winner)) = search.choose(&mut trial, pair, cost) {
                     if job.rdo.is_some() {
-                        whole_pixels = Some(saved);
+                        choices.push(Choice {
+                            shape: split,
+                            block: winner,
+                            intra: None,
+                            pixels: trial.pred,
+                        });
+                        trial.pred = saved;
+                    } else {
+                        block = winner;
+                        shape = split;
                     }
-                    block = winner;
-                    shape = split;
                 }
             }
             if quant != Some(qp) {
@@ -1139,48 +1191,68 @@ impl Picture {
                 self.chroma = Quant::new(Quant::chroma_qp(qp));
                 quant = Some(qp);
             }
-            // Keep at most one challenger. If there is no split, compare
-            // spatial and inter activity in the same SATD units. The four
-            // means only screen the trial. Intra uses reconstructed edges.
+            // Without the wide search keep at most one challenger. If there
+            // is no split, compare spatial and inter activity in the same
+            // SATD units. The four means only screen the trial. Intra uses
+            // reconstructed edges.
             let intra_rate = u32::from(crate::tuning::IntraProbe::default().bits) * price;
-            let mut intra = contested
+            if contested
                 && check_intra
                 && pair.is_some()
                 && qp >= 12
-                && whole_pixels.is_none()
+                && (wide || choices.is_empty())
                 && cost > intra_rate
-                && self.y.dsp.spatial_satd_16x16(&trial.src) + intra_rate
-                    < self
-                        .y
-                        .dsp
-                        .satd_16x16(&trial.src, &trial.pred)
-                        .into_iter()
-                        .sum();
-            if intra {
-                whole_pixels = Some(trial.pred);
-                block = Block::default();
+            {
+                let inter = self
+                    .y
+                    .dsp
+                    .satd_16x16(&trial.src, &trial.pred)
+                    .into_iter()
+                    .sum::<u32>();
+                let mut add = |basis| {
+                    choices.push(Choice {
+                        shape: Shape::Whole,
+                        block: Block::default(),
+                        intra: Some(basis),
+                        pixels: trial.pred,
+                    });
+                };
+                let spatial = self.y.dsp.spatial_satd_16x16(&trial.src);
+                if spatial + intra_rate < inter {
+                    add(super::Basis::Large);
+                    if full && trial.edge_strength() > 12 {
+                        add(super::Basis::Small);
+                    }
+                }
+                if wide
+                    && !saturated
+                    && spatial * 3 < inter * 4
+                    && self.y.intra16_satd(&trial.src, [x, y]) + 4 * price < inter
+                {
+                    add(super::Basis::Intra16);
+                }
             }
             // Only fill a free trial slot. Keep explicit motion separate
             // from direct even if the original prediction could skip.
-            let mut explicit = false;
             if self.recording_rdo
                 && let Some(pair) = &pair
-                && whole_pixels.is_none()
+                && (full || choices.is_empty())
                 && cost > rates.price * 48
                 && let Some((other, i)) =
                     pair.alternate_direction(&trial.src, block.mv[0], direct, rates, cost)
             {
-                explicit = true;
-                whole_pixels = Some(trial.pred);
-                trial.pred = pair.pixels[i];
-                block = other;
+                choices.push(Choice {
+                    shape: Shape::Whole,
+                    block: other,
+                    intra: None,
+                    pixels: pair.pixels[i],
+                });
             }
             // Compare reconstructed YUV and the CABAC interval from the
             // same committed neighbours. Replay the challenger only on a win.
-            let empty = !intra
-                && !projected
+            let empty = !projected
                 && shape == Shape::Whole
-                && whole_pixels.is_none()
+                && choices.is_empty()
                 && projected::Limit::for_block(
                     b_costs,
                     job.branch == crate::Branch::Middle,
@@ -1197,13 +1269,6 @@ impl Picture {
                         limit,
                     )
                 });
-            let challenger = (shape, block, intra, explicit);
-            let mut other_score = None;
-            let measure = whole_pixels.is_some();
-            // The 8×8 inverse transform writes reconstructed samples over
-            // the prediction. A split winner needs its original predictor
-            // if we replay it after scoring the unsplit alternative.
-            let mut other_pixels = (measure && !intra).then_some(trial.pred);
             let compete = |picture: &Picture, bits: u64| {
                 if picture.recording_rdo {
                     // Recording applies a positive QP offset to B pictures.
@@ -1214,8 +1279,52 @@ impl Picture {
                     picture.rd_cost(planes, [x, y], qp, bits)
                 }
             };
+            // The decoder's Direct prediction without a residual competes
+            // with every coded mode, even when explicit motion matched
+            // the source more closely before quantization.
+            let inherited = if full
+                && !empty
+                && !projected
+                && !whole_direct
+                && !temporal
+                && self.structural_rdo == 0
+                && x + 16 <= self.y.width
+                && y + 16 <= self.y.height
+                && let Some(motion) = direct
+            {
+                spatial_direct
+                    .map(|(pixels, _)| pixels)
+                    .or_else(|| {
+                        Pair::spatial_prediction(pair.as_ref(), [past, future], [x, y], motion, mix)
+                    })
+                    .and_then(|pixels| {
+                        let blend = Blend(future, [motion; 4], mix);
+                        let (sse, uv) = self.direct_error(
+                            planes,
+                            [past, future],
+                            [x, y],
+                            &pixels,
+                            blend,
+                            u64::MAX,
+                        )?;
+                        let bits = cabac.b_skip_bits(neighbours);
+                        let price = super::rdo::price_q8(qp) * bits;
+                        let price = price >> u32::from(self.recording_rdo);
+                        Some(((sse << 16) + price, motion, pixels, uv))
+                    })
+            } else {
+                None
+            };
+            let mut best = inherited.as_ref().map(|v| (v.0, None));
+            let measure = !choices.is_empty() || best.is_some();
+            // The 8×8 inverse transform writes reconstructed samples over
+            // the prediction. Every replay needs its original predictor.
+            let whole = (block, shape, measure.then_some(trial.pred));
             let start = if measure { cabac.position(w) } else { 0 };
             let saved = (measure || whole_direct && !empty).then(|| cabac.clone());
+            let mut next = 0;
+            let mut replay = false;
+            let mut dirty = false;
             loop {
                 if empty {
                     let mut syntax = cabac.writer(w);
@@ -1237,11 +1346,24 @@ impl Picture {
                     };
                     break;
                 }
-                let probing = whole_pixels.is_some();
-                let can_skip = !intra && shape == Shape::Whole && whole_direct && !explicit;
+                let choice = choices.get(next);
+                let intra = choice.and_then(|c| c.intra);
+                if let Some(c) = choice {
+                    (shape, block, trial.pred) = (c.shape, c.block, c.pixels);
+                } else if let Some(pixels) = whole.2 {
+                    (block, shape, trial.pred) = (whole.0, whole.1, pixels);
+                }
+                if dirty && intra.is_none() {
+                    // The last trial populated prediction modes. Restore
+                    // the DC values an inter winner contributes.
+                    self.y.clear_modes([x, y]);
+                }
+                dirty = intra.is_some();
+                let probing = choice.is_some() && !replay;
+                let can_skip = choice.is_none() && shape == Shape::Whole && whole_direct;
                 let inferred = can_skip && job.rdo.is_some();
                 self.meta[idx] = Meta {
-                    b_intra: intra,
+                    b_intra: intra.is_some(),
                     ..Default::default()
                 };
                 let mut score = 0;
@@ -1255,7 +1377,7 @@ impl Picture {
                     .then(|| (trial.pred, cabac.position(w)));
                 let coded = w.try_bounded(usize::MAX, |writer| {
                     cabac.writer(writer).b_skip(neighbours, false);
-                    if !intra {
+                    if intra.is_none() {
                         cabac.writer(writer).b_inter(
                             neighbours,
                             shape,
@@ -1271,19 +1393,17 @@ impl Picture {
                         Plan {
                             trial: &mut trial,
                             inter4_rdo: crate::tuning::Inter4Rdo::Off,
-                            basis: if intra {
-                                super::Basis::Large
-                            } else {
-                                super::Basis::Auto
-                            },
-                            refine: !intra && job.rdo.is_some() && job.b_prediction.inter_trellis,
+                            basis: intra.unwrap_or(super::Basis::Auto),
+                            refine: intra.is_none()
+                                && job.rdo.is_some()
+                                && job.b_prediction.inter_trellis,
                             qp,
                             p_slice: false,
                             neighbours,
-                            b_prediction: (!intra).then_some(Blend(future, block.mv, mix)),
+                            b_prediction: intra.is_none().then_some(Blend(future, block.mv, mix)),
                             sub: None,
                             price: Some(price),
-                            inter: (!intra).then_some(Prediction {
+                            inter: intra.is_none().then_some(Prediction {
                                 index: super::motion::Reference::Implicit,
                                 reference: past,
                                 mv: block.mv.map(|v| v[0].unwrap_or_default()),
@@ -1299,6 +1419,11 @@ impl Picture {
                         },
                         Some(&mut cabac),
                     )?;
+                    if matches!(result, Coding::Pcm) && probing {
+                        // A DC level outside the residual range.
+                        score = u64::MAX;
+                        return Ok(false);
+                    }
                     if !matches!(result, Coding::Residual) {
                         return Err(Error::Range);
                     }
@@ -1330,44 +1455,43 @@ impl Picture {
                             return Ok(false);
                         }
                     }
-                    if probing || other_score.is_some() {
+                    if measure && !replay {
                         score = compete(self, cabac.position(writer) - start);
                     }
-                    Ok(!probing && other_score.is_none_or(|cost| score <= cost))
+                    Ok(!probing && (replay || best.is_none_or(|(cost, _)| score <= cost)))
                 })?;
                 if !coded {
                     cabac.clone_from(saved.as_ref().expect("trial checkpoint"));
                 }
-                if let Some(pixels) = whole_pixels.take() {
-                    other_score = Some(score);
-                    if intra {
-                        // The first trial populated prediction modes. Restore
-                        // the DC values an inter winner contributes.
-                        let pitch = self.y.stride / 4;
-                        for r in 0..4 {
-                            let i = (y / 4 + r) * pitch + x / 4;
-                            self.y.modes[i..i + 4].fill(2);
+                if probing {
+                    if best.is_none_or(|(cost, _)| score < cost) {
+                        best = Some((score, Some(next)));
+                    }
+                    next += 1;
+                    continue;
+                }
+                if !replay && let Some((cost, winner)) = best {
+                    if skip {
+                        // The trial has rolled back. A skip changes exactly
+                        // one bin from this interval, with no other syntax.
+                        debug_assert_eq!(cabac.position(w), start);
+                        score = compete(self, cabac.b_skip_bits(neighbours));
+                    }
+                    if cost < score {
+                        if let Some(index) = winner {
+                            next = index;
+                            replay = true;
+                            continue;
                         }
-                        intra = false;
+                        let (_, motion, pixels, uv) = inherited.as_ref().expect("Direct winner");
+                        self.store_prediction([x, y], pixels, uv);
+                        block = Block {
+                            mv: [*motion; 4],
+                            delta: [motion.map(|v| v.map(|_| Mv::default())); 4],
+                        };
+                        self.meta[idx] = Meta::default();
+                        skip = true;
                     }
-                    explicit = false;
-                    trial.pred = pixels;
-                    shape = Shape::Whole;
-                    block = whole;
-                    continue;
-                }
-                if skip && other_score.is_some() {
-                    // The trial has rolled back. A skip changes exactly
-                    // one bin from this interval, with no other syntax.
-                    debug_assert_eq!(cabac.position(w), start);
-                    score = compete(self, cabac.b_skip_bits(neighbours));
-                }
-                if other_score.take().is_some_and(|cost| cost < score) {
-                    (shape, block, intra, explicit) = challenger;
-                    if !intra {
-                        trial.pred = other_pixels.take().expect("inter predictor");
-                    }
-                    continue;
                 }
                 if skip {
                     cabac.writer(w).b_skip(neighbours, true);
@@ -1388,7 +1512,9 @@ impl Picture {
                 block.mv[0][0].map(|_| block.mv.map(|m| m[0].unwrap_or_default()))
             };
             row[col] = block;
-            changed = self.meta[idx].pattern != 0 && qp != prior;
+            // Intra16x16 signals a QP difference even without residual.
+            let signalled = self.meta[idx].pattern != 0 || self.meta[idx].intra16;
+            changed = signalled && qp != prior;
             if changed {
                 prior = qp;
             }
@@ -1422,6 +1548,14 @@ impl Picture {
         cabac.writer(w).terminate(true);
         Ok(Trial::Complete { all_skip })
     }
+}
+
+// One complete coding choice, in the order the trials visit them.
+struct Choice {
+    shape: Shape,
+    block: Block,
+    intra: Option<super::Basis>,
+    pixels: super::Luma16,
 }
 
 struct SplitSearch<'a> {
@@ -1654,6 +1788,39 @@ impl LumaTrial {
         };
         pair.errors = [errors[0], errors[1], Some(blend)];
         self.combine(rates, pair, scores, rate)
+    }
+
+    // Compare the three directions of one given vector pair. Reuse the
+    // interpolation of a list whose search already ended on its vector.
+    fn price_pair(
+        &mut self,
+        refs: [&Picture; 2],
+        [x, y]: [usize; 2],
+        vectors: [Mv; 2],
+        rates: MotionCost<'_>,
+        known: &Pair,
+    ) -> Option<(Motion, u32, Pair)> {
+        let mut pixels = [[[0; 16]; 16]; 2];
+        let mut errors = [None; 3];
+        let mut scores = [0; 2];
+        let mut rate = [0; 2];
+        for l in 0..2 {
+            let (r, v) = (refs[l], vectors[l]);
+            let at = [x as i32 * 4 + v.0, (y + r.y.origin) as i32 * 4 + v.1];
+            let error = if known.mv[l] == v {
+                pixels[l] = known.pixels[l];
+                known.quadrants(l, &self.src, rates.metric)
+            } else {
+                r.project_luma(at, &mut pixels[l])?;
+                rates.metric.quadrants(&self.src, &pixels[l])
+            };
+            rate[l] = rates.price * decision::bits(v.minus(rates.predictor[l]));
+            scores[l] = error.iter().sum::<u32>() + rate[l];
+            errors[l] = Some(error);
+        }
+        let mut pair = Pair::new(vectors, pixels, rates.mix);
+        pair.errors = errors;
+        Some(self.combine(rates, pair, scores, rate))
     }
 
     fn combine(

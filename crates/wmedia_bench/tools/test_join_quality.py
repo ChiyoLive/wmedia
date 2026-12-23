@@ -1,5 +1,5 @@
 """Assemble nominal checks, failures and shared controls using synthetic inputs."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 import tempfile
@@ -95,10 +95,11 @@ class JoinTests(unittest.TestCase):
             join.main(args)
             bd.assert_called_once()
 
-    def test_motion_manifest_sets_its_own_denominator(self):
-        manifest = tracks.DEFAULT.with_name("motion-dev.csv")
-        clips = join.scorecard.inputs(("dev",), manifest)
-        args = [str(self.folder), "--manifest", str(manifest), "--mode", "live"]
+    def test_named_clips_set_the_denominator(self):
+        names = ("blue-sky", "shields")
+        clips = join.scorecard.inputs(("dev",), clips=names)
+        self.assertEqual(clips.keys(), set(names))
+        args = [str(self.folder), *(a for n in names for a in ("--clip", n)), "--mode", "live"]
         with redirect_stdout(StringIO()), patch.object(join.subprocess, "run") as bd:
             join.write(self.csv, tracks.HEADER, self.data)
             with self.assertRaisesRegex(ValueError, "wrong quality"):
@@ -114,29 +115,5 @@ class JoinTests(unittest.TestCase):
             bd.assert_called_once()
             rows = list(join.report.rows(self.folder / "quality.csv"))
             self.assertEqual({tuple(r[k] for k in join.KEY) for r in rows}, set(data))
-        for option, message in (("--pin-history", "original manifest"),
-                                ("--validation", "no clips")):
-            with self.subTest(option=option), redirect_stderr(StringIO()) as err:
-                with self.assertRaises(SystemExit):
-                    join.main([*args, option])
-                self.assertIn(message, err.getvalue())
-
-    def test_history_pins_x264_and_rejects_wmedia_changes(self):
-        rec = ("recording", "demo", "27", "reference")
-        self.data[rec] = dict(zip(join.KEY, rec), pair="0", sha256="a"*64)
-        for name in ("r25/live.csv", "development/quality.csv", "r14/tier.csv", "r20/recording.csv"):
-            path = self.folder / name
-            path.parent.mkdir()
-            rows = {k: v for k, v in self.data.items() if k != rec} if name.startswith("r25") else {}
-            join.write(path, tracks.HEADER, {rec: self.data[rec]} if name.startswith("r20") else rows)
-        control = (*self.missing[:3], "reference")
-        self.data[control]["sha256"] = "e"*64
-        self.data[rec]["sha256"] = "b"*64
-        fresh = join.pin_history(self.data, self.folder)
-        self.assertEqual(fresh[rec]["sha256"], "b"*64)
-        self.assertEqual(self.data[rec]["sha256"], "a"*64)
-        self.assertEqual(fresh[control]["sha256"], "e"*64)
-        self.assertEqual(self.data[control]["sha256"], "1"*64)
-        self.data[self.missing]["sha256"] = "d"*64
-        with self.assertRaisesRegex(ValueError, "deterministic"):
-            join.pin_history(self.data, self.folder)
+        with self.assertRaisesRegex(ValueError, "outside selected split"):
+            join.main([*args, "--validation"])

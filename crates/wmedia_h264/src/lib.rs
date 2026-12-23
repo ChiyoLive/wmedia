@@ -4,6 +4,8 @@
 pub mod avc;
 pub mod bits;
 pub mod cavlc;
+mod color;
+pub use color::ColorTags;
 mod level;
 pub use level::Vbv;
 use level::{L5_FRAME_MBS, Level};
@@ -135,6 +137,18 @@ impl ParameterSets {
         layout: Layout,
         vbv: Option<Vbv>,
     ) -> Result<Self, Error> {
+        Self::tagged(size, interval, layout, vbv, None)
+    }
+
+    /// Same as [Self::progressive], with colour tags in the VUI. `None`
+    /// leaves the interpretation of the samples to the player.
+    pub fn tagged(
+        size: Video,
+        interval: TimeBase,
+        layout: Layout,
+        vbv: Option<Vbv>,
+        color: Option<ColorTags>,
+    ) -> Result<Self, Error> {
         let (profile, dpb_frames) = match layout {
             Layout::Baseline => (66, 1),
             Layout::Main => (77, 1),
@@ -189,7 +203,12 @@ impl ParameterSets {
             }
         }
         s.flag(true); // VUI
-        s.bits(0, 4)?; // no aspect, overscan, video signal or chroma location
+        s.bits(0, 2)?; // no aspect or overscan
+        s.flag(color.is_some());
+        if let Some(color) = color {
+            color.write(&mut s)?;
+        }
+        s.flag(false); // no chroma location
         s.flag(true);
         s.bits(num, 32)?;
         s.bits(scale, 32)?;

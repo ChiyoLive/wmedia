@@ -139,10 +139,10 @@ def main():
     except ValueError as exc:
         p.error(str(exc))
     args.encoder_env = tracks.execution_env(args, env)
-    clips = {s[0].stem: s for split in args.split for s in tracks.locked_inputs(
-        split, args.root.expanduser(), manifest=args.manifest)}
     quality = report.unique((r for r in report.rows(args.directory / "quality.csv") if r["mode"] == "live"),
                             ("clip", "point", "side"))
+    clips = {s[0].stem: s for split in args.split for s in tracks.locked_inputs(
+        split, args.root.expanduser(), {c for c, _, _ in quality}, manifest=args.manifest)}
     tracks.check_execution(args, quality.values(), {c: s[3] for c, s in clips.items()})
     keys = sorted({(c, int(pt)) for c, pt, _ in quality})
     if not keys or not {c for c, _ in keys} <= clips.keys():

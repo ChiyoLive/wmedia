@@ -1,5 +1,0 @@
-clip_id,group_id,content_id,split,category,tags,provider,source_id,format_id,license,source_quality,start_time_ms,frame_count,sample_fps,crop,rotate,scale,width,height,fps,pixel_format
-kristen-sara,vidyo-kristen-sara,kristen-sara,dev,camera,people;conversation,aom,a3_720p/KristenAndSara_1280x720_60.y4m,,public-domain,unknown,0,120,,,0,none,1280,720,60,yuv420p
-motorcycle,aom-motorcycle,motorcycle,dev,camera,motion,aom,a2_2k/Motorcycle_1920x1080_30fps_8bit.y4m,,CC-BY-SA-4.0,unknown,0,120,,,0,none,1920,1080,30,yuv420p
-riverbed,taurus-riverbed,riverbed,dev,camera,water;texture,aom,a2_2k/Riverbed_1920x1080p25.y4m,,public-domain,unknown,0,120,,,0,none,1920,1080,25,yuv420p
-world-cup,aom-world-cup,world-cup,dev,camera,motion;sports,aom,a2_2k/WorldCup_1920x1080_30p.y4m,,CC-BY-SA-4.0,unknown,0,120,,,0,none,1920,1080,30,yuv420p

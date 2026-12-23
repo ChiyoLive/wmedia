@@ -58,12 +58,11 @@ pub(super) fn correlated(trial: &LumaTrial) -> bool {
     let mut sum = 0;
     let mut diff = 0;
     for y in [1, 5, 9, 13] {
-        let residual = |x: usize| i32::from(trial.src[y][x]) - i32::from(trial.pred[y][x]);
-        for x in (0..16).step_by(2) {
-            let a = residual(x);
-            let b = residual(x + 1);
-            sum += (a + b).abs();
-            diff += (a - b).abs();
+        let residual: [i16; 16] =
+            std::array::from_fn(|x| i16::from(trial.src[y][x]) - i16::from(trial.pred[y][x]));
+        for &[a, b] in residual.as_chunks::<2>().0 {
+            sum += i32::from((a + b).abs());
+            diff += i32::from((a - b).abs());
         }
     }
     sum > 2 * diff
@@ -121,7 +120,7 @@ fn encode_block(
     // levels and run the inverse pass for nonempty quadrants.
     let mut raster: [i32; 64] = if let Some((price, local)) = pricing {
         let price = if local {
-            price.quadrant(&trial.src, q)
+            price.quadrant(dsp, &trial.src, q)
         } else {
             price
         };
@@ -135,7 +134,8 @@ fn encode_block(
     // With no AC, both inverse passes broadcast DC without a right shift.
     // Fold the DC test into the existing zero scan and round only once.
     let dc = std::mem::take(&mut raster[0]);
-    if raster == [0; 64] {
+    // OR all lanes: an array comparison calls memcmp.
+    if raster.iter().fold(0, |acc, &v| acc | v) == 0 {
         if dc == 0 {
             return false;
         }
@@ -448,7 +448,9 @@ fn priced_scan_matches_exhaustive_short_prefixes() {
             let mut cost = Price::new(&state, qp, weight);
             if game {
                 let edge = std::array::from_fn(|_| std::array::from_fn(|x| (x % 2 * 64) as u8));
-                cost = cost.for_recording(qp, true).quadrant(&edge, 0);
+                cost = cost
+                    .for_recording(qp, true)
+                    .quadrant(DspFns::detect(), &edge, 0);
             }
             assert_eq!(score(trellis(&coeff, qp, cost)), best);
         }

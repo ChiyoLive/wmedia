@@ -523,6 +523,9 @@ pub(super) struct Field {
     costs: [u32; 4],
     offsets: Vec<i8>,
     visibility: visibility::Map,
+    // The window around this picture has too little residual for a
+    // contrast-based trade. See [Allocation::adapt].
+    pub(super) quiet: bool,
 }
 
 impl Field {
@@ -542,7 +545,7 @@ impl Field {
     }
 
     pub(super) fn local_offsets(&self) -> Option<&[i8]> {
-        self.visibility.offsets()
+        self.visibility.offsets().filter(|_| !self.quiet)
     }
 
     pub(super) fn anchor_offsets(&self) -> Option<&[i8]> {
@@ -577,6 +580,13 @@ impl Allocation {
         }
     }
 
+    // Live only sees ten pictures ahead. Its short window misjudges how
+    // long flat areas persist, and protecting them at full strength
+    // overspends the bit rate. Price slightly less demand there.
+    fn demand(self) -> u32 {
+        if self.long_window { 100 } else { 87 }
+    }
+
     fn with_noise(mut self, noise: u32) -> Self {
         if self.long_window {
             self.noise = noise;
@@ -595,6 +605,18 @@ impl Allocation {
         let total = self.noise + residual * residual;
         let fraction = (LOG_CEILING * self.noise + total / 2) / total;
         (weight + fraction).div_ceil(2) as u8
+    }
+
+    // Moving bits towards visible detail needs a residual to move. In a
+    // Live window that repeats almost exactly, the contrast map only
+    // coarsens areas that every later picture inherits. Rely on the
+    // dependencies alone there. `error` is the mean absolute difference
+    // per reduced luma sample after motion compensation.
+    fn adapt(mut self, error: f32) -> Self {
+        if self.model == TemporalModel::Visibility && !self.long_window && error < 0.3 {
+            self.model = TemporalModel::Logarithmic;
+        }
+        self
     }
 
     pub(super) fn origin(self, crf: bool) -> i8 {
@@ -778,7 +800,7 @@ impl Admission {
         }
         let mut field = self.match_current(options);
         if options.allocation.model == TemporalModel::Visibility {
-            field.visibility.analyze(frame);
+            field.visibility.analyze(frame, options.allocation.demand());
         }
         field
     }
@@ -794,6 +816,7 @@ impl Admission {
         field.offsets.clear();
         field.activity.clear();
         field.visibility.clear();
+        field.quiet = false;
         let links = &mut field.links;
         links.clear();
         let mut error = 0u64;
@@ -858,11 +881,17 @@ impl Admission {
 impl TemporalModel {
     // The incoming score and the link to the preceding picture use
     // 256 units per fully dependent block. An IDR inherits nothing.
-    fn offset(self, importance: u32, inherited: u32, thresholds: [u16; 3], own: u32) -> i8 {
+    fn offset(
+        self,
+        importance: u32,
+        inherited: u32,
+        thresholds: [u16; 3],
+        [own, percent]: [u32; 2],
+    ) -> i8 {
         match self {
             Self::Visibility => {
                 let benefit = (importance.min(65535) * (256 - inherited / 2)) >> 8;
-                visibility::offset(own + benefit)
+                visibility::offset(own + benefit, percent)
             }
             Self::Thresholds => {
                 let benefit = (importance * (256 - inherited)) >> 8;
@@ -930,6 +959,22 @@ impl Tree {
         if count == 0 {
             return;
         }
+        let error = queue
+            .iter()
+            .skip(start + 1)
+            .take(count)
+            .map(|e| e.analysis.prediction_error)
+            .sum::<f32>()
+            / count as f32;
+        let adapted = allocation.adapt(error);
+        let quiet = adapted.model != allocation.model;
+        let allocation = adapted;
+        for entry in queue.iter_mut().skip(start).take(count + 1) {
+            // Finished maps keep the policy they were computed with.
+            if entry.analysis.offsets.is_empty() {
+                entry.analysis.quiet = quiet;
+            }
+        }
         let cols = self.input.previous.stride / 4;
         let n = self.input.previous.data.len() / 16;
         self.incoming.resize(n, 0);
@@ -944,7 +989,11 @@ impl Tree {
                 .zip(&self.incoming)
                 .enumerate()
             {
-                let own = queue[i].analysis.visibility.weight(j);
+                let own = if quiet {
+                    256
+                } else {
+                    queue[i].analysis.visibility.weight(j)
+                };
                 link.distribute(j, cols, own, future, &mut self.outgoing);
             }
             std::mem::swap(&mut self.incoming, &mut self.outgoing);
@@ -970,7 +1019,7 @@ impl Tree {
                         importance,
                         inherited,
                         allocation.thresholds,
-                        visibility.weight(j),
+                        [visibility.weight(j), allocation.demand()],
                     );
                 }
                 if allocation.long_window {
@@ -2097,12 +2146,15 @@ fn logarithmic_steps_round_the_full_dependency_ratio() {
     let thresholds = crate::Tuning::default().dependency_thresholds;
     for score in 0u32..=16_384 {
         let rounded = (2. * (1. + f64::from(score) / 256.).log2()).round() as i8;
-        assert_eq!(model.offset(score, 0, thresholds, 256), -rounded.min(12));
+        assert_eq!(
+            model.offset(score, 0, thresholds, [256, 100]),
+            -rounded.min(12)
+        );
     }
-    assert_eq!(model.offset(u32::MAX, 240, thresholds, 256), -12);
-    assert_eq!(model.offset(256, 0, thresholds, 256), -2);
-    assert_eq!(model.offset(256, 240, thresholds, 256), -1);
-    assert_eq!(model.offset(0, 0, thresholds, 256), 0);
+    assert_eq!(model.offset(u32::MAX, 240, thresholds, [256, 100]), -12);
+    assert_eq!(model.offset(256, 0, thresholds, [256, 100]), -2);
+    assert_eq!(model.offset(256, 240, thresholds, [256, 100]), -1);
+    assert_eq!(model.offset(0, 0, thresholds, [256, 100]), 0);
 }
 
 #[test]
@@ -2139,7 +2191,7 @@ fn logarithmic_allocation_keeps_reused_detail_on_predicted_blocks() {
             link.propagate(0, 1, total, &mut credit);
             total = credit[0];
         }
-        model.offset(total, u32::from(link.weight), thresholds, 256)
+        model.offset(total, u32::from(link.weight), thresholds, [256, 100])
     };
     assert_eq!(
         repeated(
@@ -2217,6 +2269,81 @@ fn a_settled_layout_change_cannot_cache_a_p_map_for_the_new_idr() {
     queue.pop_front();
     tree.plan(&mut queue, 0, 5, true, policy, true);
     assert_eq!(queue[0].analysis.offsets(), Some(&[-2; 4][..]));
+}
+
+#[test]
+fn live_visibility_follows_dependencies_while_the_window_repeats() {
+    use super::EncodingMode::{Live, Recording};
+    let size = wmedia_core::Video {
+        width: 64.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let mut pool = wmedia_core::FramePool::new(size, 8).unwrap();
+    let mut picture = |n: usize| {
+        let mut input = pool.try_acquire().unwrap();
+        let (data, stride) = input.plane_mut(0).unwrap();
+        for (y, row) in data.chunks_mut(stride).take(32).enumerate() {
+            for (x, sample) in row[..64].iter_mut().enumerate() {
+                // Texture on the left, a gentle ramp on the right.
+                *sample = if x < 32 {
+                    64 + ((x / 4 * 31 + y / 4 * 17) % 96) as u8
+                } else {
+                    (100 + x / 8 + n * (x / 4 % 2)) as u8
+                };
+            }
+        }
+        input.freeze()
+    };
+    let still = vec![picture(0); 6];
+    let moving: Vec<_> = (0..6).map(|i| picture(4 * i)).collect();
+    let plan = |frames: &[Frame<Yuv420p>], model, mode| {
+        let policy = crate::Tuning {
+            temporal_model: model,
+            ..Default::default()
+        };
+        let allocation = Allocation::new(&policy, mode);
+        let mut tree = Tree::default();
+        let mut queue: VecDeque<_> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, frame)| Entry {
+                repeated: Vec::new(),
+                scroll: false,
+                prefer_intra: false,
+                preview: super::Preview::new(frame),
+                analysis: tree.input.analyze(
+                    frame,
+                    AnalysisOptions {
+                        boundary: i == 0,
+                        max_b: 1,
+                        allocation,
+                    },
+                ),
+                frame: frame.clone(),
+                force: false,
+                rate: None,
+                dts: None,
+            })
+            .collect();
+        tree.plan(&mut queue, 0, 5, true, allocation, false);
+        let head = &queue[0].analysis;
+        let last = &queue[5].analysis;
+        (
+            head.offsets().unwrap().to_vec(),
+            [head.quiet, last.quiet],
+            last.local_offsets().is_some(),
+        )
+    };
+    use TemporalModel::{Logarithmic, Visibility};
+    let expected = plan(&still, Logarithmic, Live).0;
+    // The whole window switches, including pictures without a map yet.
+    assert_eq!(plan(&still, Visibility, Live), (expected, [true; 2], false));
+    let (offsets, quiet, local) = plan(&moving, Visibility, Live);
+    assert!(quiet == [false; 2] && local);
+    assert_ne!(offsets, plan(&moving, Logarithmic, Live).0);
+    // Forty pictures of context keep the contrast map everywhere.
+    let (_, quiet, local) = plan(&still, Visibility, Recording);
+    assert!(quiet == [false; 2] && local);
 }
 
 #[test]

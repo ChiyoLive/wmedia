@@ -8,15 +8,15 @@ wmedia 是一套 Rust 原生的音视频处理生态，以 [Apache-2.0](LICENSE)
 
 P1 已提供[纯 Rust H.264 直播编码器](crates/wmedia_h264_enc/README.md)、[核心类型](crates/wmedia_core/README.md)和 [fMP4、MP4、FLV 录制](crates/wmedia_format/README.md)。[测试台](crates/wmedia_bench/README.md)分别测量全帧内和帧间编码。
 
-P2.2 增加可选的 Main Profile CABAC、四分之一像素运动估计、宏块模式决策和方差 AQ。默认仍为 CAVLC。[真实素材对照](crates/wmedia_bench/results/p22_review.md)显示压缩效率已有改善，当前标量路径尚未达到 1080p60 直播目标。
+P2.2 增加可选的 Main Profile CABAC、四分之一像素运动估计、宏块模式决策和方差 AQ。默认仍为 CAVLC。[真实素材对照](crates/wmedia_bench/research/mac/acceptance.md#before-the-presets)显示压缩效率已有改善，当前标量路径尚未达到 1080p60 直播目标。
 
-P2.3 根据[摄像头、游戏和录屏素材的性能分析](crates/wmedia_bench/results/p23_review.md)，将分数像素搜索与预测移入 [DSP 内核](crates/wmedia_dsp/README.md)。P2.4.1 在支持 NEON 的小端 AArch64 上加速[亮度插值和运动搜索](crates/wmedia_bench/results/p241_review.md)，保留标量回退。
+P2.3 根据[摄像头、游戏和录屏素材的性能分析](crates/wmedia_bench/research/mac/kernels.md#which-kernels-matter)，将分数像素搜索与预测移入 [DSP 内核](crates/wmedia_dsp/README.md)。P2.4.1 在支持 NEON 的小端 AArch64 上加速[亮度插值和运动搜索](crates/wmedia_bench/research/mac/kernels.md#motion-search-and-prediction)，保留标量回退。
 
-P2.6 支持三种编码模式。现有构造函数默认当帧输出，可在首次提交前调用 `set_encoding_mode`，为直播或录制启用 10 帧或 40 帧前视。默认输出 IDR/P。High 配置的 Live 和 Recording 可用 `set_b_frames(true)` 开启自适应 B 帧，每两个参考帧之间最多插入一帧。[Apple Silicon 分场景实测](crates/wmedia_bench/results/tracks_review.md)显示三条主线都还没有通过全部验收。[B 帧对照实验](crates/wmedia_bench/results/b_review.md)中，游戏片段的 SSIM 码率差缩小，VMAF 结果因分辨率和模式而异。[P 帧运动搜索优化](crates/wmedia_bench/results/anchor_review.md)进一步缩小了游戏和摄像头素材的码率差距。
+P2.6 支持三种编码模式。现有构造函数默认当帧输出，可在首次提交前调用 `set_encoding_mode`，为直播或录制启用 10 帧或 40 帧前视。默认输出 IDR/P。High 配置的 Live 和 Recording 可用 `set_b_frames(true)` 开启自适应 B 帧，每两个参考帧之间最多插入一帧。[Apple Silicon 分场景实测](crates/wmedia_bench/research/mac/acceptance.md#history)显示三条主线都还没有通过全部验收。[B 帧对照实验](crates/wmedia_bench/research/common/b_pictures.md#one-disposable-b-picture)中，游戏片段的 SSIM 码率差缩小，VMAF 结果因分辨率和模式而异。[P 帧运动搜索优化](crates/wmedia_bench/research/common/motion_search.md#neighbours-and-the-previous-vector-field)进一步缩小了游戏和摄像头素材的码率差距。
 
-P2.7 为 Live 和 Recording 加入实验性的[块级时域码率分配](crates/wmedia_bench/results/tree_review.md)。开启方差 AQ 并使用 ABR、CBR 或 CRF 后，可调用 `set_mb_tree(true)` 启用，队列上限不变。
+P2.7 为 Live 和 Recording 加入实验性的[块级时域码率分配](crates/wmedia_bench/research/common/rate_allocation.md#three-thresholds)。开启方差 AQ 并使用 ABR、CBR 或 CRF 后，可调用 `set_mb_tree(true)` 启用，队列上限不变。
 
-MB-tree 默认按三档阈值调整 QP。要试用[对数分配](crates/wmedia_bench/results/diagnostics/allocation.md)，可在提交首帧前用 `encoder.tuning()` 取得当前配置，把 `temporal_model` 设为 `wmedia_h264_enc::tuning::TemporalModel::Logarithmic`，再调用 `encoder.set_tuning(tuning)?`。[Recording](crates/wmedia_bench/results/diagnostics/recording-tree.md) 还会跟踪连续重复的平坦区域，平滑相邻宏块的 QP 偏移。两种模型在相同 CRF 下的实际码率可能不同。
+MB-tree 默认按三档阈值调整 QP。要试用[对数分配](crates/wmedia_bench/research/common/rate_allocation.md#a-logarithmic-scale)，可在提交首帧前用 `encoder.tuning()` 取得当前配置，把 `temporal_model` 设为 `wmedia_h264_enc::tuning::TemporalModel::Logarithmic`，再调用 `encoder.set_tuning(tuning)?`。[Recording](crates/wmedia_bench/research/common/rate_allocation.md#flat-areas-and-smoothing) 还会跟踪连续重复的平坦区域，平滑相邻宏块的 QP 偏移。两种模型在相同 CRF 下的实际码率可能不同。
 
 ```sh
 cargo build --workspace --locked
@@ -61,13 +61,15 @@ cargo test --workspace --all-features --release --locked
 
 按输入的精确帧率计算 IDR 间隔上限，向下取整到整帧。60 fps 时，直播和录制上限分别为 120 帧和 240 帧。遇到场景切换可以提前插入 IDR。
 
-[验收协议](crates/wmedia_bench/results/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程，OpenH264 使用自动线程和四个固定切片。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
+[验收协议](crates/wmedia_bench/research/protocols/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程，OpenH264 使用自动线程和四个固定切片。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
 
-每个输入和分辨率都要通过。若对照曲线重复、非单调或双方没有共同画质区间，按[补测与逐点验收规则](crates/wmedia_bench/results/tracks_protocol.md#quality-decisions)保留全部原始点。补测后仍无法计算时，每个对照点都须对应一个实测码率不超过其 110%、三项画质同时不低于它的 wmedia 点。逐点通过单列，不能覆盖已测出的超标项、wmedia 自身的异常或未解决项。
+每个输入和分辨率都要通过。若对照曲线重复、非单调或双方没有共同画质区间，按[补测与逐点验收规则](crates/wmedia_bench/research/protocols/tracks_protocol.md#quality-decisions)保留全部原始点。补测后仍无法计算时，每个对照点都须对应一个实测码率不超过其 110%、三项画质同时不低于它的 wmedia 点。逐点通过单列，不能覆盖已测出的超标项、wmedia 自身的异常或未解决项。
 
-[Apple M1 实测结果](crates/wmedia_bench/results/diagnostics/gop.md)分开列出 35 段回归和开发素材、7 段连续长素材的 IDR 间隔、画质、速度和出包延迟。
+Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 段素材通过画质检查。Motorcycle 和 Zero AD 在部分测试点仍未达到速度要求。ZeroLatency 沿用 `mac-dev3` 的行为，在四线程、四切片下有 31/35 段素材同时通过速度和画质检查，七段连续长片全部通过。详见 [Mac 结果](crates/wmedia_bench/research/mac/acceptance.md)。
 
-[ZeroLatency 五段补测](crates/wmedia_bench/results/diagnostics/pointwise.md)均逐点通过。沿用其余基线数据，4×4 和 8×8 配置在原有素材中分别通过 31/35 和 32/35，长片均通过 7/7。
+在 Windows 上，最近一次用全部 22 段素材实测的 Recording 版本与 x264 medium 相比，同等 PSNR、SSIM、VMAF 下码率中位数分别低 7.4%、4.7% 和 8.7%，22 段素材全部快 10% 以上。那个版本使用较早的策略。现在所有平台默认使用 `mac-dev4`，在 Windows 上只测了四段素材：Live 和 ZeroLatency 四段画质全部达标，Recording 三段达标，桌面内容的 SSIM 没有达标。详见 [Recording](crates/wmedia_bench/research/windows/recording.md#在-windows-上打开-mac-dev4) 以及 [Live 和 ZeroLatency](crates/wmedia_bench/research/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) 的结果。
+
+[研究笔记](crates/wmedia_bench/research/README.md)记录了试过哪些思路、效果如何，以及哪些没有采用。
 
 围绕编码器，第一版还会提供一个完整应用所需的配套能力：
 

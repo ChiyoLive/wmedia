@@ -1,0 +1,185 @@
+//! Frozen defaults: exact streams, later overrides and colour tags.
+use wmedia_core::{
+    Encoder, Frame, FramePool, Output, Session, TimeBase, Timestamp, Video, Yuv420p,
+};
+use wmedia_h264::{BaselineInfo, nal};
+use wmedia_h264_enc::{ColorTags, EncodingMode, Error, H264Encoder, RateControl, Tuning};
+
+const W: usize = 320;
+const H: usize = 192;
+const MODES: [EncodingMode; 3] = [
+    EncodingMode::ZeroLatency,
+    EncodingMode::Live,
+    EncodingMode::Recording,
+];
+
+fn base() -> TimeBase {
+    TimeBase::new(1, 60).unwrap()
+}
+
+fn open(mode: EncodingMode, slices: u8) -> H264Encoder {
+    let size = Video {
+        width: (W as u32).try_into().unwrap(),
+        height: (H as u32).try_into().unwrap(),
+    };
+    let rate = if mode == EncodingMode::Recording {
+        RateControl::Crf(27)
+    } else {
+        RateControl::Abr {
+            bitrate: 700_000,
+            vbv_buffer: 700_000,
+        }
+    };
+    let keyint = mode.recommended_keyframe_interval(base()).unwrap();
+    let slices = slices.try_into().unwrap();
+    H264Encoder::preset(mode, size, base(), base(), keyint, rate, slices).unwrap()
+}
+
+// A panning texture with a moving object, sensor noise, repeated pictures
+// and one cut. Integer arithmetic keeps it identical on every platform.
+fn picture(pool: &mut FramePool<Yuv420p>, n: usize) -> Frame<Yuv420p> {
+    let scene = usize::from(n >= 50);
+    let t = if (30..38).contains(&n) { 30 } else { n };
+    let mut frame = pool.try_acquire().unwrap();
+    for plane in 0..3 {
+        let shift = usize::from(plane > 0);
+        let (data, stride) = frame.plane_mut(plane).unwrap();
+        for y in 0..H >> shift {
+            for x in 0..W >> shift {
+                let (px, py) = ((x << shift) + 3 * t, (y << shift) + t * scene);
+                let mut v = (px * (5 + scene) / 7 + py) & 63;
+                v += ((px / 16) ^ (py / 16) ^ plane) % 5 * 24;
+                let (ox, oy) = ((x << shift) + W - 5 * t % W, y << shift);
+                if (oy / 32) == 2 && ox % W < 40 {
+                    v = 200 - (ox % 8) * 6;
+                }
+                let noise = (((x * 31 + y * 17 + t * 101) as u64 * 2654435761) >> 7) as usize;
+                data[y * stride + x] = (v + 20 + noise % 5) as u8;
+            }
+        }
+    }
+    let mut frame = frame.freeze();
+    frame.pts = Some(Timestamp {
+        ticks: n as i64,
+        time_base: base(),
+    });
+    frame
+}
+
+fn encode(e: &mut H264Encoder) -> Vec<u8> {
+    let frames = 80;
+    let mut pool = FramePool::new(e.stream().media, 42).unwrap();
+    let (mut sent, mut stream) = (0, Vec::new());
+    loop {
+        match e.receive().unwrap() {
+            Output::Ready(p) => {
+                assert!(p.timing.dts <= p.timing.pts);
+                stream.extend_from_slice(&p.data);
+            }
+            Output::NeedInput if sent < frames => {
+                assert!(e.send(picture(&mut pool, sent)).is_ok());
+                sent += 1;
+                if sent == frames {
+                    e.finish().unwrap();
+                }
+            }
+            Output::End => return stream,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+fn hash(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf29ce484222325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
+}
+
+// These streams are what applications get by default. A pure speedup must
+// not change them. After an intended change, repeat the quality comparison
+// before updating the numbers.
+#[cfg(feature = "rayon")]
+#[test]
+fn default_streams_are_frozen() {
+    let mut actual = Vec::new();
+    for mode in MODES {
+        let streams = [1, 4].map(|threads| {
+            let pool = rayon_core::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let mut e = open(mode, 4);
+            e.set_preset_pool(std::sync::Arc::new(pool)).unwrap();
+            encode(&mut e)
+        });
+        assert!(streams[0] == streams[1], "{mode:?} depends on threads");
+        let single = encode(&mut open(mode, 1));
+        actual.push((
+            streams[0].len(),
+            hash(&streams[0]),
+            single.len(),
+            hash(&single),
+        ));
+    }
+    // Bytes and FNV-1a hash with four slices, then with one.
+    let expected = [
+        (133117, 0x27fbd69ed2f1431c, 128274, 0x73420b8d52a7589f),
+        (116332, 0xaa1a910e4fa91a33, 108320, 0xe4031933a0007ae5),
+        (104756, 0x807fffb1a1f9426c, 94531, 0xd8c34531a1a6b3e2),
+    ];
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn defaults_can_be_changed_before_the_first_frame() {
+    for mode in MODES {
+        let mut e = open(mode, 1);
+        assert_eq!(e.encoding_mode(), mode);
+        assert_eq!(e.tuning(), Tuning::preset(mode));
+        let mut t = e.tuning();
+        t.motion.early_exit_divisor = 8;
+        e.set_tuning(t).unwrap();
+        if mode != EncodingMode::ZeroLatency {
+            e.set_max_b_frames(0).unwrap();
+        }
+        assert_eq!(e.tuning(), t);
+        assert!(!encode(&mut e).is_empty());
+    }
+}
+
+#[test]
+fn colour_tags_survive_layout_changes_and_reset() {
+    let parse = |data: &[u8]| {
+        let sps = nal::split_annex_b(data)
+            .unwrap()
+            .into_iter()
+            .find(|n| n[0] & 31 == 7)
+            .unwrap();
+        BaselineInfo::read(sps).unwrap()
+    };
+    for mode in MODES {
+        let mut e = open(mode, 1);
+        assert_eq!(parse(&e.stream().codec.init_data).color, None);
+        e.set_color(Some(ColorTags::BT709)).unwrap();
+        assert_eq!(e.color(), Some(ColorTags::BT709));
+        let info = parse(&e.stream().codec.init_data);
+        assert_eq!(info.color, Some(ColorTags::BT709));
+        assert_eq!(info.interval, Some(base()));
+        // Reordering publishes another layout and must keep the tags.
+        if mode != EncodingMode::ZeroLatency {
+            e.set_b_pyramid(false).unwrap();
+            assert_eq!(
+                parse(&e.stream().codec.init_data).color,
+                Some(ColorTags::BT709)
+            );
+            e.set_b_pyramid(true).unwrap();
+        }
+        assert_eq!(parse(&encode(&mut e)).color, Some(ColorTags::BT709));
+        assert_eq!(e.set_color(None), Err(Error::Range));
+        e.reset().unwrap();
+        assert_eq!(e.color(), Some(ColorTags::BT709));
+        e.set_color(None).unwrap();
+        // Without the tags the stream is the untouched default again.
+        assert!(encode(&mut e) == encode(&mut open(mode, 1)));
+    }
+}

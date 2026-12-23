@@ -1,3 +1,0 @@
-mode,clip,point,fps,ref_fps,relative_percent,psnr_percent,ssim_percent,vmaf_percent,cpu_s_per_s,ref_cpu_s_per_s,rss_mib,ref_rss_mib,p95_ms,p99_ms,speed_point_ok,curve_ok,min_pair_percent,max_pair_percent,pairs_ok,repeat_recommended
-live,camera720,8000000,202.683,208.99,96.982,5.825,19.320,-5.581,0.96,1.19,26.844,106.359,60.485,64.923,1,0,94.806,101.405,2,1
-live,game720,8000000,270.539,262.322,103.132,2.592,-1.201,0.103,0.676,0.709,27.578,109.797,50.703,56.942,1,1,102.214,109.247,3,0

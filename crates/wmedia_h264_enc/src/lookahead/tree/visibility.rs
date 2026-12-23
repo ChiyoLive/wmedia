@@ -27,11 +27,14 @@ fn sensitivity(variances: [u32; 4]) -> (u16, u32) {
 
 // Round -2.5 * log2(weight / 256) with ties away from zero. The local
 // weight starts at 128. Saturate after fifteen steps of protection.
-pub(super) fn offset(weight: u32) -> i8 {
+//
+// `percent` scales the demand first. See [super::Allocation::demand].
+pub(super) fn offset(weight: u32, percent: u32) -> i8 {
     const STEPS: [u32; 18] = [
         129, 169, 223, 295, 389, 512, 676, 892, 1177, 1553, 2048, 2703, 3566, 4706, 6209, 8192,
         10810, 14264,
     ];
+    let weight = weight * percent / 100;
     3 - STEPS.partition_point(|&v| v <= weight) as i8
 }
 
@@ -56,7 +59,7 @@ impl Map {
         (!self.local.is_empty()).then_some(&self.local)
     }
 
-    pub(super) fn analyze(&mut self, frame: &Frame<Yuv420p>) {
+    pub(super) fn analyze(&mut self, frame: &Frame<Yuv420p>, percent: u32) {
         let view = frame.view();
         let src = view.plane(0).expect("I420 luma");
         let size = view.size();
@@ -90,7 +93,7 @@ impl Map {
         for value in &mut self.weights {
             let relative = (u64::from(*value) * 256 * 128 + average / 2) / average;
             *value = (128 + relative).min(6 * 256) as u16;
-            self.local.push(offset(u32::from(*value)).max(-6));
+            self.local.push(offset(u32::from(*value), percent).max(-6));
         }
     }
 }
@@ -104,7 +107,11 @@ mod tests {
     fn integer_cutoffs_match_the_logarithmic_price() {
         for weight in 128..=65535 + 1536 {
             let exact = -2.5 * (f64::from(weight) / 256.0).log2();
-            assert_eq!(offset(weight), (exact.round() as i8).max(-15), "{weight}");
+            assert_eq!(
+                offset(weight, 100),
+                (exact.round() as i8).max(-15),
+                "{weight}"
+            );
         }
     }
 
@@ -128,7 +135,7 @@ mod tests {
             map.clear();
             assert_eq!(map.offsets(), None);
             assert_eq!(map.weight(0), 256);
-            map.analyze(&input.freeze());
+            map.analyze(&input.freeze(), 100);
             let offsets = map.offsets().unwrap();
             assert_eq!(offsets.len(), 6);
             assert_eq!(map.weights[2..], [map.weights[2]; 4]);
