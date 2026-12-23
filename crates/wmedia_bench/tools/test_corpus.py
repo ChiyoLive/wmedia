@@ -89,7 +89,7 @@ class CorpusTests(unittest.TestCase):
         corpus.check_pair(main, locked)
         self.assertEqual(len(FIELDS), 22)
         self.assertEqual(len(LOCK_FIELDS), 44)
-        self.assertEqual({r["provider"] for r in main.values()}, {"xiph", "wikimedia", "aom", "youtube"})
+        self.assertEqual({r["provider"] for r in main.values()}, {"xiph", "wikimedia", "aom", "youtube", "xiph-film", "archive", "vcsl"})
         self.assertEqual(source_url(main["camera720"]),
                          "https://media.xiph.org/video/derf/y4m/foreman_cif.y4m")
         self.assertEqual(source_url(main["game1080"]),

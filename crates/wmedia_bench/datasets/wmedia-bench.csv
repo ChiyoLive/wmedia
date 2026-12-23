@@ -61,3 +61,14 @@ shaka-apex-long,yt-shaka-apex,apex-legends,dev,video,composite,facecam;chat;fps;
 ileheart-milk-crown-long,commons-146742410,ileheart-milk-crown,dev,video,animation,music-video;pastel,wikimedia,いるはーと『milk_crown』MV.webm,,CC-BY-3.0,platform,125000,480,,,0,none,1920,1080,30,yuv420p
 omuomu-long,yt-omuomu,omuomu,dev,video,animation,minimal;sketch,youtube,LLUocbDWbaM,136,unknown,platform,260000,400,,,0,none,1280,720,25,yuv420p
 quizknock-long,yt-quizknock,quizknock,dev,video,camera,studio;text;subtitles,youtube,sZ6Re6UCwTI,137,unknown,platform,220000,480,,,0,none,1920,1080,30000/1001,yuv420p
+sintel-sound,sintel,sintel,dev,audio,composite,speech;effects;music,xiph-film,sintel/sintel-master-st.flac,,CC-BY-3.0,lossless,560000,960000,,,,,,,,
+bunny-sound,big-buck-bunny,big-buck-bunny,dev,audio,composite,effects;music,xiph-film,BBB/BigBuckBunny-stereo.flac,,CC-BY-3.0,lossless,500000,960000,,,,,,,,
+goldberg-piano,open-goldberg,open-goldberg,dev,audio,music,piano,archive,"OpenGoldbergVariations/Kimiko Ishizaka - J.S. Bach- -Open- Goldberg Variations, BWV 988 (Piano) - 02 Variatio 1 a 1 Clav..flac",,CC0-1.0,lossless,0,960000,,,,,,,,
+flag-nebula,adhesion-new-folder,adhesion-new-folder,dev,audio,music,,archive,AdhesionNewFolder/01-FlagNebula.flac,,CC-BY-2.5,lossless,100000,960000,,,,,,,,
+triangle-roll,vcsl-triangle,vcsl-triangle,dev,audio,percussion,triangle,vcsl,Idiophones/Struck Idiophones/Triangles/Triangle3_Roll_v2_rr1_Mid.wav,,CC0-1.0,original,0,960000,,,,,,,,
+harpsichord,vcsl-harpsichord,vcsl-harpsichord,dev,audio,music,harpsichord,vcsl,"Chordophones/Zithers/Harpsichord, French/Sustains/Harpsi2_Normal_A#0_rr1_Main.wav",,CC0-1.0,original,0,480000,,,,,,,,
+tears-sound,tears-of-steel,tears-of-steel,validation,audio,composite,speech;effects;music,xiph-film,tearsofsteel/tearsofsteel-stereo.flac,,CC-BY-3.0,lossless,460000,960000,,,,,,,,
+beethoven-quartet,beethoven-op18-6,beethoven-op18-6,validation,audio,music,strings,archive,MusopenCollectionAsFlac/Beethoven_StringQuartetNo.6inBFlatMajorOp.18/LudwigVanBeethoven-StringQuartetNo.6InBFlatMajorOp.18No.6-01-AllegroConBrio.flac,,public-domain,lossless,80000,960000,,,,,,,,
+los-polacos,orquesta-de-perros,orquesta-de-perros,validation,audio,music,band,archive,OrquestaDePerros-RolesYOficios/01LosPolacos.flac,,CC-BY-3.0,lossless,180000,960000,,,,,,,,
+tears-dialogue,tears-of-steel,tears-of-steel,validation,audio,speech,dialogue;film,xiph-film,tearsofsteel/tearsofsteel-stereo.flac,,CC-BY-3.0,lossless,22000,960000,,,,,,,,
+tambourine-roll,vcsl-tambourine,vcsl-tambourine,validation,audio,percussion,tambourine,vcsl,Idiophones/Struck Idiophones/Tambourine 2/Tamb2_Roll_v1_rr1_Mid.wav,,CC0-1.0,original,0,480000,,,,,,,,

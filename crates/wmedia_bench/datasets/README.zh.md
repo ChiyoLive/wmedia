@@ -27,7 +27,7 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 - `process`、`sync` 和 `verify` 优先使用 `--root PATH`，其次读取环境变量 `WMEDIA_CORPUS_DIR`，未设置或为空时使用 `~/.cache/wmedia/corpus/`。默认缓存可在不同工作区间共享，`cargo clean` 不会清除它。原视频在 `sources/`，制备结果在 `clips/<pixel_sha256>/<clip_id>.yuv` 或 `clips/<audio_sha256>/<clip_id>.f32`。
 - 切换目录不会自动迁移文件。要复用旧缓存，可将 `target/corpus/public-v1/` 下的 `sources/` 和 `clips/` 一起复制到新目录，或用 `--root target/corpus/public-v1` 继续使用原目录。
 
-当前锁定 62 个片段，覆盖 49 个独立作品。完整同步约需 25 GB 源文件空间和 39 GB 制备空间。
+当前锁定 73 个片段，覆盖 59 个独立作品，其中 62 个有画面，11 个只有声音。完整同步约需 25 GB 源文件空间和 39 GB 制备空间，只同步声音约需 0.5 GB。
 
 ## 画面与声音
 
@@ -41,7 +41,7 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 - `audio` 片段的 `sample_fps`、`crop`、`rotate`、`scale`、`width`、`height`、`fps` 和 `pixel_format` 留空。`frame_count` 按 48 kHz 计每声道样本数，20 秒就是 `960000`。
 - `both` 片段的 `start_time_ms` 和 `frame_count` 仍按视频理解。不管文件里哪条流先开始，第一个样本都对应选中的第一帧，开头缺少的声音补静音。`sample_fps` 必须留空。
 - 声音取第一条音频流，支持单声道和立体声。单声道会复制到两个声道，每个声道低 3 dB。重采样用整数运算，哈希不受 CPU 影响。已经是 48 kHz 立体声的声音保持原样。
-- 测音质需要 `original` 或 `lossless` 来源。`both` 片段的 `source_quality` 描述的是画面。
+- 测音质需要 `original` 或 `lossless` 来源。只凭 FLAC 格式不能证明无损。如果高频在某处突然截断，常见于 16 kHz 附近，说明它多半由 MP3 或 AAC 转来。`both` 片段的 `source_quality` 描述的是画面。
 - 目前还没有音画同步测试，也没有标为 `both` 的片段，规范已经为它们留好位置。
 
 ## 运行时挑选片段
@@ -83,6 +83,24 @@ python3 "$B/tools/join_quality.py" "$R" --mode live --clip shields --clip ducks
 - [Motorcycle](https://media.xiph.org/video/aomctc/test_set/a2_2k/Motorcycle_1920x1080_30fps_8bit_Copyright.txt)，作者 Neil Birkbeck，1080p30，[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。
 - [Riverbed](https://media.xiph.org/video/aomctc/test_set/a2_2k/Riverbed_1920x1080p25_Copyright.txt)，来源 Taurus Media Technik，1080p25。来源说明列为无版权和使用限制。
 - [World Cup](https://media.xiph.org/video/aomctc/test_set/a2_2k/WorldCup_1920x1080_30p_Copyright.txt)，作者 James Leslie Skinner，1080p30，[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。来源说明两次标明 BY-SA，所附链接却指向 BY。这里按注明的 BY-SA 记录。
+
+### 声音片段
+
+长录音按 20 秒分格，取最响的一格。`tears-dialogue` 改取一段电影对白，乐器采样从头开始取。所有片段都在运行编码器之前选定。
+
+| 分组 | 片段 |
+|---|---|
+| dev | sintel-sound、bunny-sound、goldberg-piano、flag-nebula、triangle-roll、harpsichord |
+| validation | tears-sound、tears-dialogue、beethoven-quartet、los-polacos、tambourine-roll |
+
+- [Sintel](https://durian.blender.org/)、[Big Buck Bunny](https://peach.blender.org/) 和 [Tears of Steel](https://mango.blender.org/)，© Blender Foundation，声轨来自 [media.xiph.org](https://media.xiph.org/)，[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。
+- [Open Goldberg Variations](https://archive.org/details/OpenGoldbergVariations) 第 1 变奏，Kimiko Ishizaka 演奏，[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)。
+- [Flag Nebula](https://archive.org/details/AdhesionNewFolder)，作者 Adhesion，专辑 New Folder，[CC BY 2.5](https://creativecommons.org/licenses/by/2.5/)。
+- [Los Polacos](https://archive.org/details/OrquestaDePerros-RolesYOficios)，作者 Orquesta de Perros，专辑 Roles y Oficios，[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。
+- 贝多芬第 6 号弦乐四重奏第一乐章，Musopen String Quartet 演奏，来自 [Musopen 合集](https://archive.org/details/MusopenCollectionAsFlac)，公有领域。
+- 三角铁、羽管键琴和铃鼓来自 [Versilian Community Sample Library](https://github.com/sgossner/VCSL)，CC0 1.0。
+
+目前还没有声音无损的游戏录像，暂时用电影里的响亮场面代替。
 
 ## 选片与隔离
 

@@ -27,7 +27,7 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 - `process`, `sync` and `verify` use `--root PATH` first, then the `WMEDIA_CORPUS_DIR` environment variable. If unset or empty, the default is `~/.cache/wmedia/corpus/`. This shared cache survives `cargo clean`. Downloads live under `sources/` and prepared inputs under `clips/<pixel_sha256>/<clip_id>.yuv` or `clips/<audio_sha256>/<clip_id>.f32`.
 - Changing the cache directory does not migrate files. To reuse an existing cache, copy both `sources/` and `clips/` from `target/corpus/public-v1/` to the new directory or keep using `--root target/corpus/public-v1`.
 
-The 62 locked clips cover 49 distinct content IDs. A full sync takes about 25 GB for the sources and 39 GB for the prepared clips.
+The 73 locked clips cover 59 distinct content IDs: 62 clips with pictures and 11 with sound. A full sync takes about 25 GB for the sources and 39 GB for the prepared clips. The sound clips alone take about 0.5 GB.
 
 ## Pictures and sound
 
@@ -41,7 +41,7 @@ The 62 locked clips cover 49 distinct content IDs. A full sync takes about 25 GB
 - For `audio`, leave `sample_fps`, `crop`, `rotate`, `scale`, `width`, `height`, `fps` and `pixel_format` blank. `frame_count` counts sample frames at 48 kHz, so 20 seconds are `960000`.
 - For `both`, `start_time_ms` and `frame_count` keep their video meaning. The first sample belongs to the first selected picture, whichever stream starts first in the file. Missing sound at the start is filled with silence. `sample_fps` must be blank.
 - Sound comes from the first audio stream, with one or two channels. Mono goes to both channels, 3 dB quieter in each. Resampling uses integers, so the hash does not depend on the CPU. Sound that is already stereo at 48 kHz stays unchanged.
-- Audio quality tests need `original` or `lossless` sources. `source_quality` describes the pictures of a `both` clip.
+- Audio quality tests need `original` or `lossless` sources. A FLAC file alone does not prove that. Treble that stops at a sharp edge, often near 16 kHz, points to an earlier MP3 or AAC version. `source_quality` describes the pictures of a `both` clip.
 - There is no sync test yet and no clip marked `both`. The format is ready for them.
 
 ## Pick clips for a run
@@ -83,6 +83,24 @@ The clips below use the first 120 frames or a 120-frame window at the native siz
 - [Motorcycle](https://media.xiph.org/video/aomctc/test_set/a2_2k/Motorcycle_1920x1080_30fps_8bit_Copyright.txt) by Neil Birkbeck, 1080p30, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 - [Riverbed](https://media.xiph.org/video/aomctc/test_set/a2_2k/Riverbed_1920x1080p25_Copyright.txt) from Taurus Media Technik, 1080p25. The source lists no copyright or restrictions.
 - [World Cup](https://media.xiph.org/video/aomctc/test_set/a2_2k/WorldCup_1920x1080_30p_Copyright.txt) by James Leslie Skinner, 1080p30, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The source notice names BY-SA twice but links to BY. This recipe records the named BY-SA terms.
+
+### Sound clips
+
+Long recordings use their loudest 20 seconds on a 20-second grid. `tears-dialogue` is a stretch of film dialogue instead, and the instrument samples start at the beginning. The windows were fixed before any encoder ran on them.
+
+| Split | Clips |
+|---|---|
+| dev | sintel-sound, bunny-sound, goldberg-piano, flag-nebula, triangle-roll, harpsichord |
+| validation | tears-sound, tears-dialogue, beethoven-quartet, los-polacos, tambourine-roll |
+
+- [Sintel](https://durian.blender.org/), [Big Buck Bunny](https://peach.blender.org/) and [Tears of Steel](https://mango.blender.org/), © Blender Foundation, soundtracks from [media.xiph.org](https://media.xiph.org/), [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+- [Open Goldberg Variations](https://archive.org/details/OpenGoldbergVariations), Variation 1, played by Kimiko Ishizaka, [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+- [Flag Nebula](https://archive.org/details/AdhesionNewFolder) by Adhesion from the album New Folder, [CC BY 2.5](https://creativecommons.org/licenses/by/2.5/).
+- [Los Polacos](https://archive.org/details/OrquestaDePerros-RolesYOficios) by Orquesta de Perros from the album Roles y Oficios, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+- Beethoven, String Quartet No. 6, first movement, by the Musopen String Quartet, from the [Musopen collection](https://archive.org/details/MusopenCollectionAsFlac), public domain.
+- Triangle, harpsichord and tambourine from the [Versilian Community Sample Library](https://github.com/sgossner/VCSL), CC0 1.0.
+
+There is no game recording with lossless sound yet. The loud film scenes stand in for it.
 
 ## Selection and isolation
 

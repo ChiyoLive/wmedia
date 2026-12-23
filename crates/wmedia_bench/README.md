@@ -31,7 +31,7 @@ The comparison with [rusty_h264](research/video/protocols/single_slice.md#compar
 python3 crates/wmedia_bench/tools/audio/aac.py music.wav speech.wav --bitrate 96000 --bitrate 128000 --encoder aac --encoder aac_mf
 ```
 
-Give it any files, or use `--split dev` for the clips with sound in the [shared corpus](datasets/README.md#pictures-and-sound). Prepare those first with `corpus.py sync --media audio`. The corpus has no sound clips yet.
+Give it any files, or use `--split dev` for the clips with sound in the [shared corpus](datasets/README.md#pictures-and-sound). Prepare those first with `corpus.py sync --media audio`, about 0.5 GB. Tune with `dev` and keep `validation` for checking a finished change.
 
 The first clip is always a synthetic one with clicks and plucked strings. The [ear model](src/audio/ear.rs) reports noise-to-mask ratios in decibels. Lower is better. `typical` is the usual frame, `worst5` the level that 5% of the frames exceed, `disturbed` the percentage of frames with a clearly audible band, and the `transient` columns use short windows to expose pre-echo. The model follows parts of BS.1387 but is not PEAQ and was not checked against listeners. Use it to compare encoders and versions, then listen. The [AAC notes](research/audio/aac.md) have the results.
 
