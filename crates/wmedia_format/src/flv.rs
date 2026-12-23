@@ -2,17 +2,31 @@
 use crate::MuxError;
 use wmedia_core::{Audio, StreamDesc};
 
-/// AVC sequence header or length-prefixed access unit, without composition delay.
-pub fn avc_payload(key: bool, sequence: bool, data: &[u8]) -> Vec<u8> {
+/// AVC sequence header or length-prefixed access unit.
+///
+/// `delay_ms` is PTS minus DTS in milliseconds. Send the message itself with
+/// the DTS as its timestamp. Streams with B pictures play out of order if
+/// this delay is left at zero. Sequence headers have no delay. Returns
+/// [MuxError::Timestamp] for a negative delay or one above 8388607 ms.
+pub fn avc_payload(
+    key: bool,
+    sequence: bool,
+    delay_ms: i32,
+    data: &[u8],
+) -> Result<Vec<u8>, MuxError> {
+    if !(0..1 << 23).contains(&delay_ms) || (sequence && delay_ms != 0) {
+        return Err(MuxError::Timestamp);
+    }
+    let [_, a, b, c] = delay_ms.to_be_bytes();
     let mut v = vec![
         if key || sequence { 0x17 } else { 0x27 },
         u8::from(!sequence),
-        0,
-        0,
-        0,
+        a,
+        b,
+        c,
     ];
     v.extend_from_slice(data);
-    v
+    Ok(v)
 }
 
 /// AudioSpecificConfig or a raw AAC access unit.
@@ -49,9 +63,8 @@ pub(crate) fn tag(
     let body = if audio {
         aac_payload(sequence, data)
     } else {
-        let mut payload = avc_payload(key, sequence, data);
-        payload[2..5].copy_from_slice(&delay.to_be_bytes()[1..]);
-        payload
+        let delay = i32::try_from(delay).map_err(|_| MuxError::Timestamp)?;
+        avc_payload(key, sequence, delay, data)?
     };
     let len = body.len() as u32;
     out.push(if audio { 8 } else { 9 });
@@ -62,4 +75,20 @@ pub(crate) fn tag(
     out.extend_from_slice(&body);
     out.extend_from_slice(&(len + 11).to_be_bytes());
     Ok(())
+}
+
+#[test]
+fn composition_delay_is_written_and_checked() {
+    let body = avc_payload(false, false, 0x12345, &[9]).unwrap();
+    assert_eq!(body, [0x27, 1, 0x01, 0x23, 0x45, 9]);
+    assert_eq!(
+        avc_payload(true, true, 0, &[7]).unwrap(),
+        [0x17, 0, 0, 0, 0, 7]
+    );
+    for (sequence, delay) in [(false, -1), (false, 1 << 23), (true, 17)] {
+        assert_eq!(
+            avc_payload(true, sequence, delay, &[]),
+            Err(MuxError::Timestamp)
+        );
+    }
 }

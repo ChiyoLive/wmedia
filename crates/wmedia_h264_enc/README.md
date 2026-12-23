@@ -2,13 +2,46 @@
 
 A pure Rust H.264 encoder for 8-bit progressive YUV420P. Fractional luma motion search and prediction use AVX2 on supported x86-64 processors and NEON on supported little-endian AArch64 processors, with portable scalar fallback. By default each accepted frame immediately produces one Annex B access unit. IDRs include SPS and PPS. The stream snapshot carries configuration for late consumers.
 
+## Default presets
+
+`H264Encoder::preset` opens a session with the settings we recommend for a mode. They are frozen as `mac-dev4` and are the same on every platform. The other constructors start from a plain configuration for experiments and older comparisons.
+
+```rust
+use wmedia_core::{TimeBase, Video};
+use wmedia_h264_enc::{ColorTags, EncodingMode, H264Encoder, RateControl};
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let size = Video { width: 1920.try_into()?, height: 1080.try_into()? };
+let interval = TimeBase::new(1, 60).unwrap();
+let clock = TimeBase::new(1, 90_000).unwrap();
+let mode = EncodingMode::Live;
+let rate = RateControl::Abr { bitrate: 8_000_000, vbv_buffer: 8_000_000 };
+let keyint = mode.recommended_keyframe_interval(interval).unwrap();
+let mut encoder = H264Encoder::preset(mode, size, interval, clock, keyint, rate, 8.try_into()?)?;
+encoder.set_color(Some(ColorTags::BT709))?;
+
+// Every setting can still be changed before the first frame.
+let mut tuning = encoder.tuning();
+tuning.qp.disposable_b = 3;
+encoder.set_tuning(tuning)?;
+# Ok(())
+# }
+```
+
+With the `rayon` feature, finish by calling `set_preset_pool` with a pool of one thread per slice. It also schedules up to five pictures at once in Live and twelve in Recording. This changes the bitstream compared with one picture at a time. The number of threads does not. Release builds need thin LTO and one codegen unit in the application's own workspace to reach the measured speed.
+
+Live and Recording write B pictures, so packets arrive in decode order. Pass both PTS and DTS to the container or transport. For RTMP, send the DTS as the timestamp and PTS minus DTS as the composition time.
+
+`set_color` writes the colour primaries, transfer, matrix and range to the stream. Nothing is written by default and samples are never converted. Tag the stream with whatever the application used to produce its YUV.
+
+A test compares short streams of all three modes with stored hashes. Speedups must leave them unchanged. Change them only together with a new quality comparison.
+
 ## Buffering and lookahead
 
 All constructors default to `EncodingMode::ZeroLatency`, including the historical `live` constructor. Use `set_encoding_mode` before the first submission or after reset. `Live` inspects ten future pictures and `Recording` forty. Provide at least 11 or 41 input pool slots respectively. A successful submission retains one frame until its packet is returned. Query `in_flight()` for the current count. When full, drain before retrying. Call `finish` and receive up to `Output::End` even for a short clip.
 
 Buffered modes compare 32×18 luma previews, histograms and adjacent pictures to distinguish cuts from flashes. A confirmed one-frame flash can use a non-reference P slice. The encoder keeps the preceding reference for the return to the scene and a separate diagnostic reconstruction of the flash. Recording checks for abrupt changes in layout even when the histograms are similar. Reordered Recording CRF with RDO and Live ABR with RDO and `live_transitions` enabled both check temporal correlation on either side of a potential cut and confirm the change on a staggered sampling grid. Two shots can retain a fixed overlay. A large isolated step between two stable sequences can still trigger an IDR if both grids show weak correlation across that step. Dim changes keep the stricter test. These heuristics can still miss cuts or confuse motion with a scene change.
 
-The library defaults to display-order IDR/P pictures with PTS equal to DTS. The [CLI Recording preset](../wmedia_cli/src/preset.rs) enables reordering, RDO, temporal AQ and adaptive groups of up to three disposable B pictures. Lookahead limits count future inputs independently of encoding time.
+The library defaults to display-order IDR/P pictures with PTS equal to DTS. The [default presets](#default-presets) for Live and Recording enable reordering, RDO, temporal AQ and adaptive groups of up to three B pictures. Lookahead limits count future inputs independently of encoding time.
 
 Queued controls take effect on their designated input. A buffered encode error is reported on receive and blocks further output until reset. Reset discards queued pictures and unapplied controls. The immediate mode returns a rejected input to the caller on encode failure.
 

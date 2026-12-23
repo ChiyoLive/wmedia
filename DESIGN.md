@@ -142,7 +142,7 @@ Every input and resolution must pass. If the control repeats or reverses, or the
 
 On Apple M1 with the `mac-dev4` preset, quality passes on 37 of 39 Live and 36 of 39 Recording clips. Motorcycle and Zero AD still miss the speed target at some points. ZeroLatency keeps its `mac-dev3` behaviour, which passed both speed and quality on 31 of 35 clips and on all seven continuous windows with four workers and four slices. See the [Mac results](crates/wmedia_bench/research/mac/acceptance.md).
 
-On Windows, the latest measured Recording version needs a median of 7.4% less bitrate than x264 medium at equal PSNR, 4.7% less at equal SSIM and 8.7% less at equal VMAF, and runs at least 10% faster on all 22 clips. The version that adds `mac-dev4` has not been measured there yet. See the [Windows results](crates/wmedia_bench/research/windows/recording.md).
+On Windows, the last Recording version measured on all 22 clips needs a median of 7.4% less bitrate than x264 medium at equal PSNR, 4.7% less at equal SSIM and 8.7% less at equal VMAF, and runs at least 10% faster on all 22 clips. That version used an earlier policy. Every platform now defaults to `mac-dev4`, so far checked on four Windows clips. Live and ZeroLatency pass the quality target on all four and Recording on three. Desktop content misses it on SSIM. See the [Recording](crates/wmedia_bench/research/windows/recording.md#在-windows-上打开-mac-dev4) and [Live and ZeroLatency](crates/wmedia_bench/research/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) results.
 
 The [research notes](crates/wmedia_bench/research/README.md) explain which ideas were tried, what they achieved and which were rejected.
 

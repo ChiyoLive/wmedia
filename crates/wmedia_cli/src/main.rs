@@ -53,13 +53,9 @@ fn encode(
         .recommended_keyframe_interval(interval)
         .ok_or("frame rate cannot represent the keyframe interval")?;
     let preset = if args.game_detail() {
-        "recording (tune game)"
-    } else if mode == wmedia::h264_enc::EncodingMode::Recording {
-        "recording"
-    } else if preset::APPLE {
-        "mac-dev4"
+        "mac-dev4 (tune game)"
     } else {
-        "mac-dev3"
+        "mac-dev4"
     };
     eprintln!(
         "{}x{} @ {num}/{den} fps, {preset} {:?} {:?}, max GOP {keyint} frames",
