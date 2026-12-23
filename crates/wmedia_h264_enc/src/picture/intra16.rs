@@ -76,13 +76,7 @@ pub(super) struct Residual {
 }
 
 impl Component {
-    pub(super) fn intra16(
-        &mut self,
-        trial: &LumaTrial,
-        [x, y]: [usize; 2],
-        q: &Quant,
-        levels: &mut [Block; 16],
-    ) -> Residual {
+    fn predict16(&self, src: &Luma16, [x, y]: [usize; 2]) -> (u8, Luma16) {
         let top = (y > 0).then(|| {
             std::array::from_fn(|i| i32::from(self.pixels[(y - 1) * self.stride + x + i]))
         });
@@ -94,7 +88,24 @@ impl Component {
         } else {
             128
         };
-        let (mode, pred) = predict(&trial.src, top, left, corner);
+        predict(src, top, left, corner)
+    }
+
+    /// SATD of the prediction a full Intra16x16 trial would use. The outer
+    /// neighbours are final before any trial of this macroblock starts.
+    pub(super) fn intra16_satd(&self, src: &Luma16, at: [usize; 2]) -> u32 {
+        let (_, pred) = self.predict16(src, at);
+        self.dsp.satd_16x16(src, &pred).iter().sum()
+    }
+
+    pub(super) fn intra16(
+        &mut self,
+        trial: &LumaTrial,
+        [x, y]: [usize; 2],
+        q: &Quant,
+        levels: &mut [Block; 16],
+    ) -> Residual {
+        let (mode, pred) = self.predict16(&trial.src, [x, y]);
         let (means, mask) = self
             .dsp
             .intra16_levels(&trial.src, &pred, q.batch(), levels);

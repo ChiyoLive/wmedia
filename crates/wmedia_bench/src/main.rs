@@ -931,6 +931,36 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
                 .parse()?,
         );
     }
+    if let Some(v) = options.remove("WMEDIA_BENCH_B_CHALLENGERS") {
+        use wmedia_h264_enc::tuning::BChallengers;
+        if !rdo || b_frames == 0 {
+            return Err("B challengers require B pictures and RDO".into());
+        }
+        tuning.b_prediction.challengers = match v.to_str() {
+            Some("intra") => BChallengers::Intra,
+            Some("all") => BChallengers::All,
+            _ => return Err("expected WMEDIA_BENCH_B_CHALLENGERS=intra or all".into()),
+        };
+    }
+    if let Some(v) = options.remove("WMEDIA_BENCH_INTRA_CLUSTERS") {
+        if !rdo {
+            return Err("intra clusters require RDO".into());
+        }
+        let values = v
+            .to_str()
+            .ok_or("invalid intra clusters")?
+            .split(',')
+            .map(str::parse::<u8>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let [neighbours, max_qp, max_percent] = values[..] else {
+            return Err("expected neighbours,qp,percent for intra clusters".into());
+        };
+        tuning.motion.intra_clusters = Some(wmedia_h264_enc::tuning::IntraClusters {
+            neighbours,
+            max_qp,
+            max_percent,
+        });
+    }
     if let Some(v) = options.remove("WMEDIA_BENCH_B_PAIR_QP") {
         if track != EncodingMode::Live || b_frames == 0 {
             return Err("pair QP limits require Live with B pictures".into());

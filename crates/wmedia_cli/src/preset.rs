@@ -3,12 +3,81 @@ use wmedia::core::{TimeBase, Video};
 use wmedia::h264_enc::{
     CodingTools, EncodingMode, Entropy, H264Encoder, RateControl, Tuning,
     tuning::{
-        AbrResponse, AbrTuning, IntraProbe, MotionSearch, MovingSkip, PanLimit, PartitionProbe,
-        QuietSearch, ScrollSearch, SkipRdo, StepLimit, TemporalModel, VbvSkip,
+        AbrResponse, AbrTuning, BChallengers, IntraClusters, IntraProbe, MotionSearch,
+        MotionTuning, MovingSkip, PanLimit, PartitionProbe, QuietSearch, ScrollSearch, SkipRdo,
+        StepLimit, TemporalModel, VbvSkip,
     },
 };
 
+// Measured on Apple M1. Windows x64 and WebAssembly keep the policy that
+// was tuned there. See crates/wmedia_bench/presets/mac-dev4.json.
+pub(crate) const APPLE: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
+fn apple(mode: EncodingMode) -> Tuning {
+    let mut t = shared(mode);
+    t.merge_skipped_slices = true;
+    let m = &mut t.motion;
+    m.sparse_hints = true;
+    if mode == EncodingMode::ZeroLatency {
+        m.fast_search_max_qp = None;
+        m.partition_neighbors = true;
+        m.early_exit_divisor = 12;
+        m.partition_threshold = 80;
+        m.inter4_price = 16;
+        m.partition_probe = Some(PartitionProbe {
+            threshold: 160,
+            floor: 96,
+            contrast: 2,
+        });
+        return t;
+    }
+    m.satd_refinement = None;
+    t.balance_slices = false;
+    t.intra_trellis = true;
+    t.temporal_model = TemporalModel::Visibility;
+    t.b_prediction.temporal_direct_min_qp = None;
+    t.b_prediction.spatial_probe_percent = Some(100);
+    t.qp.reference_b = 2;
+    t.groups.adaptive_pyramid = true;
+    t.groups.full_span = true;
+    t.groups.motion_groups = false;
+    t.groups.sparse_groups = true;
+    t.groups.step_limit = Some(StepLimit {
+        percent: 6,
+        pixels: 24.try_into().unwrap(),
+    });
+    t.groups.pan_limit = Some(PanLimit::AnchorPath {
+        percent: 12,
+        pixels: 48.try_into().unwrap(),
+    });
+    if mode == EncodingMode::Live {
+        m.strategy = MotionSearch::Coupled;
+        m.intra_clusters = Some(IntraClusters::default());
+        t.b_prediction.challengers = BChallengers::Intra;
+        t.live_idr_recheck = true;
+        t.live_startup.as_mut().unwrap().residual = true;
+        t.repeat_feedback.as_mut().unwrap().disposable = true;
+        t.groups.pair_qp = [32, 51];
+        t.qp.disposable_b = 4;
+    } else {
+        m.strategy = MotionSearch::Thorough;
+        m.thorough_anchors = false;
+        m.scroll = None;
+        m.skip_qp_discount = MotionTuning::default().skip_qp_discount;
+        m.skip_rdo_min_qp = 20;
+        m.skip_rdo = Some(SkipRdo { rate: 16, mse: 256 });
+        t.b_prediction.challengers = BChallengers::All;
+        t.inter8_rate = 16;
+        t.qp.disposable_b = 5;
+    }
+    t
+}
+
 fn tuning(mode: EncodingMode) -> Tuning {
+    if APPLE { apple(mode) } else { shared(mode) }
+}
+
+fn shared(mode: EncodingMode) -> Tuning {
     let buffered = mode != EncodingMode::ZeroLatency;
     let mut t = Tuning::default();
     t.balance_slices = mode != EncodingMode::Recording;
@@ -195,11 +264,12 @@ pub(crate) fn open(
     if buffered {
         enc.set_rdo(true)?;
         enc.set_mb_tree(true)?;
-        enc.set_max_b_frames(if mode == EncodingMode::Recording {
+        enc.set_max_b_frames(if APPLE || mode == EncodingMode::Recording {
             3
         } else {
             1
         })?;
+        enc.set_b_pyramid(APPLE)?;
     }
     let mut policy = tuning(mode);
     if args.game_detail() {
@@ -211,6 +281,8 @@ pub(crate) fn open(
     #[cfg(not(target_arch = "wasm32"))]
     if slices > 1 {
         match mode {
+            EncodingMode::Recording if APPLE => enc.set_frame_pipeline(12)?,
+            EncodingMode::Live if APPLE => enc.set_frame_pipeline(5)?,
             // Keep one extra picture in flight beyond a four-picture
             // group. The pool and the total lookahead stay bounded.
             EncodingMode::Recording => enc.set_frame_pipeline(5)?,

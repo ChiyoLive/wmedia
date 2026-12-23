@@ -626,6 +626,9 @@ pub struct MotionTuning {
     /// Requires QP >= 12 and either High RDO or unconditional CAVLC
     /// mode decision. Disabled by default.
     pub intra_probe: Option<IntraProbe>,
+    /// Optional extra RDO trials around existing intra blocks in High P
+    /// pictures. Has no effect without RDO.
+    pub intra_clusters: Option<IntraClusters>,
     /// SATD price multiplier above which intra can challenge inter.
     pub intra_threshold: u16,
     /// SATD price multiplier above which to compare inter transforms.
@@ -813,6 +816,7 @@ impl Default for MotionTuning {
             subpartition_cost: None,
             older_threshold: None,
             older_reference_bits: 4,
+            intra_clusters: None,
             intra_probe: None,
             intra_threshold: 160,
             transform_threshold: 320,
@@ -852,6 +856,9 @@ pub struct BPrediction {
     /// Let Intra8x8 compete with a whole-block prediction on
     /// B pictures with RDO. Split motion keeps its existing comparison.
     pub intra8x8: bool,
+    /// Alternatives for expensive B blocks. Intra choices also require
+    /// [Self::intra8x8]. No effect without RDO.
+    pub challengers: BChallengers,
     /// Price the residual of inter-coded B blocks, including motion
     /// partitions. Uses the P trellis settings for 8×8 and (optionally)
     /// 4×4 luma. Requires RDO and a nonzero [Tuning::inter8_rate].
@@ -886,6 +893,7 @@ impl Default for BPrediction {
             temporal_min_coverage: None,
             spatial_probe_percent: None,
             intra8x8: false,
+            challengers: BChallengers::One,
             inter_trellis: false,
             deblock: false,
             single: 16,
@@ -1117,8 +1125,51 @@ pub enum TemporalModel {
     /// Price visible 8×8 contrast relative to the whole picture. Carry
     /// each block's weight through its motion links and use the local
     /// weight alone for disposable pictures. Includes the long-window
-    /// behaviour and picture offsets of [Self::Logarithmic].
+    /// behaviour and picture offsets of [Self::Logarithmic]. Live falls
+    /// back to that model while its window repeats almost exactly.
     Visibility,
+}
+
+/// Coding choices compared on reconstructed pixels when a B block stays
+/// expensive after motion search. Each one costs a complete trial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BChallengers {
+    /// Compare the whole-block prediction with at most one alternative.
+    #[default]
+    One,
+    /// Compare a split, Intra8×8 and Intra16×16 side by side. Accept the
+    /// early Direct exit less often. Stops trying Intra16×16 when most
+    /// of the future anchor is itself intra.
+    Intra,
+    /// Also compare Intra4×4, the other prediction direction and the
+    /// inferred Direct motion without a residual.
+    All,
+}
+
+/// Compare more P candidates on reconstructed pixels where motion search
+/// has already failed nearby. Adds Intra16×16 and the 8×8 transform on
+/// split motion, and prices close intra decisions in full. Trials that
+/// rarely win are thinned out within each slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntraClusters {
+    /// Intra blocks required among the left, upper and upper-right
+    /// neighbours and this position in the reference, 1..=4.
+    pub neighbours: u8,
+    /// Coarsest macroblock QP for the additional trials, 0..=51.
+    pub max_qp: u8,
+    /// Stop once more than this share of the slice is intra, 1..=100.
+    /// Also bounds the future anchor for [BChallengers::Intra].
+    pub max_percent: u8,
+}
+
+impl Default for IntraClusters {
+    fn default() -> Self {
+        Self {
+            neighbours: 2,
+            max_qp: 36,
+            max_percent: 60,
+        }
+    }
 }
 
 /// Codec-local tuning. Start from the measured defaults and override individual values.
@@ -1141,7 +1192,8 @@ pub struct Tuning {
     /// Effective only with [H264Encoder::set_directional_intra] enabled.
     pub intra_satd: bool,
     /// Increase spatial QP separation in high-contrast slices.
-    /// Requires variance AQ. Off by default.
+    /// Requires variance AQ. Off by default. Pictures allocated by
+    /// [TemporalModel::Visibility] ignore it.
     pub contrast_aq: bool,
     /// Optional ABR debt recovery and soft feedback ceiling.
     pub abr: Option<AbrTuning>,
@@ -1287,6 +1339,20 @@ impl Tuning {
             },
             ..Default::default()
         }
+    }
+
+    // The contrast option and the temporal model for one picture.
+    // Visibility already accounts for texture across the whole frame.
+    pub(crate) fn allocation(&self, quiet: bool) -> (bool, TemporalModel) {
+        let model = if quiet {
+            TemporalModel::Logarithmic
+        } else {
+            self.temporal_model
+        };
+        (
+            self.contrast_aq && model != TemporalModel::Visibility,
+            model,
+        )
     }
 
     /// Start from [Self::zero_realtime] and allow early selection of
@@ -1451,6 +1517,11 @@ impl H264Encoder {
                 .b_prediction
                 .spatial_probe_percent
                 .is_some_and(|p| !(1..=100).contains(&p))
+            || tuning.motion.intra_clusters.is_some_and(|c| {
+                !(1..=4).contains(&c.neighbours)
+                    || c.max_qp > 51
+                    || !(1..=100).contains(&c.max_percent)
+            })
             || tuning.motion.simple_skip_discount > 51
             || (tuning.motion.temporal_neighbors && !tuning.motion.temporal_seed)
             || tuning.motion.vector_price_cap == 0

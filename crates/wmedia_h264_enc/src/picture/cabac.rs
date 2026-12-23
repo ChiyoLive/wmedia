@@ -343,18 +343,12 @@ impl Writer<'_> {
     }
 
     #[inline]
-    fn renorm(&mut self, sign: Option<bool>) {
+    fn renorm(&mut self) {
         // The range is in 2..=510, so at most seven shifts restore bit 8.
         let count = self.s.range.leading_zeros() - 23;
         self.s.range <<= count;
-        // The sign is a bypass bin, so it uses the normalized range
-        // without updating any model. Transfer both shifts together.
-        let shifts = count + u32::from(sign.is_some());
-        self.s.low <<= shifts;
-        if sign == Some(true) {
-            self.s.low += u64::from(self.s.range);
-        }
-        self.advance(shifts as u8);
+        self.s.low <<= count;
+        self.advance(count as u8);
     }
     #[inline]
     fn interval(&mut self, ctx: usize, bit: bool) {
@@ -369,12 +363,7 @@ impl Writer<'_> {
     #[inline]
     fn bin(&mut self, ctx: usize, bit: bool) {
         self.interval(ctx, bit);
-        self.renorm(None);
-    }
-    #[inline]
-    fn zero_then_sign(&mut self, ctx: usize, negative: bool) {
-        self.interval(ctx, false);
-        self.renorm(Some(negative));
+        self.renorm();
     }
     fn bypass(&mut self, bit: bool) {
         self.s.low *= 2;
@@ -400,7 +389,7 @@ impl Writer<'_> {
             self.s.low += u64::from(self.s.range);
             self.s.range = 2;
         }
-        self.renorm(None);
+        self.renorm();
         if end {
             let width = self.s.pending + 1;
             self.flush((self.s.low >> (width + 8)) as u32);
@@ -430,10 +419,14 @@ impl Writer<'_> {
     // H.264 tables 9-36, 9-37 and 9-39. The 1101 escape after the
     // initial two ones introduces an intra type. I_NxN has suffix 0.
     pub fn b_intra_nxn(&mut self, neighbours: [Option<Meta>; 2]) {
+        self.b_intra_prefix(neighbours, false);
+    }
+
+    fn b_intra_prefix(&mut self, neighbours: [Option<Meta>; 2], whole: bool) {
         self.b_prefix(neighbours, false);
         self.bin(30, true);
         self.bin(31, true);
-        for bit in [true, false, true, false] {
+        for bit in [true, false, true, whole] {
             self.bin(32, bit);
         }
     }
@@ -546,11 +539,26 @@ impl Writer<'_> {
     // The type suffix for I16 carries the entire coded block pattern.
     pub fn intra16(&mut self, neighbours: [Option<Meta>; 2], p_slice: bool, mode: u8, pattern: u8) {
         self.intra_prefix(neighbours, p_slice, true);
-        let (ac, chroma, second, msb, lsb) = if p_slice {
-            (18, 19, 19, 20, 20)
+        let contexts = if p_slice {
+            [18, 19, 19, 20, 20]
         } else {
-            (6, 7, 8, 9, 10)
+            [6, 7, 8, 9, 10]
         };
+        self.intra16_suffix(contexts, mode, pattern);
+    }
+
+    // The B suffix repeats the P binarization from context 32.
+    pub fn b_intra16(&mut self, neighbours: [Option<Meta>; 2], mode: u8, pattern: u8) {
+        self.b_intra_prefix(neighbours, true);
+        self.intra16_suffix([33, 34, 34, 35, 35], mode, pattern);
+    }
+
+    fn intra16_suffix(
+        &mut self,
+        [ac, chroma, second, msb, lsb]: [usize; 5],
+        mode: u8,
+        pattern: u8,
+    ) {
         self.terminate(false);
         self.bin(ac, pattern & 15 != 0);
         self.bin(chroma, pattern >= 16);
@@ -759,26 +767,101 @@ impl Writer<'_> {
     ) -> u8 {
         let mut values = [0; N];
         let mut count = 0;
+        let mut run = Run::new(self);
         for (i, &v) in coeffs[..end].iter().enumerate() {
             values[count] = v;
             count += usize::from(v != 0);
             let (sig, last) = contexts(i);
-            self.bin(sig, v != 0);
+            run.bin(sig, v != 0);
             if v != 0 {
-                self.bin(last, false);
+                run.bin(last, false);
             }
         }
         // The final scan position is implicitly significant.
         if end + 1 < coeffs.len() {
             let (sig, last) = contexts(end);
-            self.bin(sig, true);
-            self.bin(last, true);
+            run.bin(sig, true);
+            run.bin(last, true);
         }
         values[count] = coeffs[end];
-        self.levels(&values[..=count], level, cap);
+        run.levels(&values[..=count], level, cap);
+        run.store();
         (count + 1) as u8
     }
+}
 
+// Residual bins with the interval held in registers. The state in memory
+// is stale until the next store or complete word.
+struct Run<'a, 'b> {
+    writer: &'a mut Writer<'b>,
+    low: u64,
+    range: u32,
+    pending: u32,
+}
+
+impl<'a, 'b> Run<'a, 'b> {
+    #[inline(always)]
+    fn new(writer: &'a mut Writer<'b>) -> Self {
+        Self {
+            low: writer.s.low,
+            range: writer.s.range,
+            pending: u32::from(writer.s.pending),
+            writer,
+        }
+    }
+
+    #[inline(always)]
+    fn store(&mut self) {
+        self.writer.s.low = self.low;
+        self.writer.s.range = self.range;
+        self.writer.s.pending = self.pending as u8;
+    }
+
+    #[inline(always)]
+    fn shift(&mut self, count: u32) {
+        self.pending += count;
+        if self.pending >= 32 {
+            self.store();
+            self.writer.emit_word();
+            self.low = self.writer.s.low;
+            self.pending = u32::from(self.writer.s.pending);
+        }
+    }
+
+    // Code one bin and normalize the range. The caller shifts the base,
+    // possibly together with a following bypass bin.
+    #[inline(always)]
+    fn interval(&mut self, ctx: usize, bit: bool) -> u32 {
+        let slot = &mut self.writer.s.models[ctx];
+        let model = usize::from(*slot & 127);
+        *slot = TRANSITION[model][usize::from(bit)];
+        let lps = lps_range(model, self.range);
+        let mps = self.range - lps;
+        let hit = model & 1 == usize::from(bit);
+        self.low += if hit { 0 } else { u64::from(mps) };
+        self.range = if hit { mps } else { lps };
+        let count = self.range.leading_zeros() - 23;
+        self.range <<= count;
+        count
+    }
+
+    #[inline(always)]
+    fn bin(&mut self, ctx: usize, bit: bool) {
+        let count = self.interval(ctx, bit);
+        self.low <<= count;
+        self.shift(count);
+    }
+
+    // The sign is a bypass bin, so it uses the normalized range
+    // without updating any model. Transfer both shifts together.
+    #[inline(always)]
+    fn zero_then_sign(&mut self, ctx: usize, negative: bool) {
+        let count = self.interval(ctx, false) + 1;
+        self.low = (self.low << count) + if negative { u64::from(self.range) } else { 0 };
+        self.shift(count);
+    }
+
+    #[inline(always)]
     fn levels(&mut self, nonzero: &[i32], level: usize, cap: usize) {
         let mut larger = 0;
         for (seen, &v) in nonzero.iter().rev().enumerate() {
@@ -798,8 +881,11 @@ impl Writer<'_> {
             if n < 15 {
                 self.zero_then_sign(ctx, v < 0);
             } else {
-                self.exp(n - 15, 0);
-                self.bypass(v < 0);
+                self.store();
+                self.writer.exp(n - 15, 0);
+                self.writer.bypass(v < 0);
+                self.low = self.writer.s.low;
+                self.pending = u32::from(self.writer.s.pending);
             }
         }
     }
@@ -888,6 +974,42 @@ fn compact_scans_match_individual_significance_level_and_sign_bins() {
     assert_eq!(out.finish_rbsp(), expected.finish_rbsp());
 }
 
+// Table 9-37 and the B column of ctxIdxOffset for mb_type.
+#[test]
+fn b_intra16_repeats_the_p_suffix_after_the_escape_prefix() {
+    let neighbours = [Some(Meta::default()), None];
+    for mode in 0..4 {
+        for pattern in [0, 15, 16, 31, 32, 47] {
+            let mut actual = State::new(30, true);
+            let mut reference = actual.clone();
+            let (mut a, mut b) = (BitWriter::default(), BitWriter::default());
+            actual.writer(&mut a).b_intra16(neighbours, mode, pattern);
+            let mut w = reference.writer(&mut b);
+            w.b_prefix(neighbours, false);
+            for (ctx, bit) in [
+                (30, true),
+                (31, true),
+                (32, true),
+                (32, false),
+                (32, true),
+                (32, true),
+            ] {
+                w.bin(ctx, bit);
+            }
+            w.terminate(false);
+            w.bin(33, pattern & 15 != 0);
+            w.bin(34, pattern >= 16);
+            if pattern >= 16 {
+                w.bin(34, pattern >= 32);
+            }
+            w.bin(35, mode & 2 != 0);
+            w.bin(35, mode & 1 != 0);
+            assert_eq!(actual.models, reference.models);
+            assert_eq!(actual.position(&a), reference.position(&b));
+        }
+    }
+}
+
 #[test]
 fn transition_preserves_mps_except_for_a_state_zero_miss() {
     for model in 0..128u8 {
@@ -970,7 +1092,15 @@ fn word_carries_match_an_unbounded_interval_until_termination() {
                         let sign = seed & 8 != 0;
                         low = 2 * low + u128::from(sign) * u128::from(range);
                         shifts += 1;
-                        s.writer(&mut actual).zero_then_sign(ctx, sign);
+                        let mut writer = s.writer(&mut actual);
+                        let mut run = Run::new(&mut writer);
+                        run.zero_then_sign(ctx, sign);
+                        run.store();
+                    } else if seed & 16 != 0 {
+                        let mut writer = s.writer(&mut actual);
+                        let mut run = Run::new(&mut writer);
+                        run.bin(ctx, bit);
+                        run.store();
                     } else {
                         s.writer(&mut actual).bin(ctx, bit);
                     }

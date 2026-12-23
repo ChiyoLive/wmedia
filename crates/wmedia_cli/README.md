@@ -23,7 +23,10 @@ wmedia input.mov --start 12 --duration 5 --mode zero --bitrate 4M -o target/zero
 
 默认使用 Recording 和 CRF 27。CRF 范围为 0 到 51，数值越小通常越清晰。Live 和 ZeroLatency 使用 ABR，默认 4 Mbps，可用整数 bps、`2500k` 或 `4M`。控制台显示的平均码率按 H.264 裸码流计算，不含 MP4 封装。短片实际码率可能偏离目标。
 
-命令行预设在 [preset.rs](src/preset.rs) 中配置。Live 和 ZeroLatency 沿用 [mac-dev3](../wmedia_bench/presets/mac-dev3.json) 的策略。Recording 有自己的前视分组、参考帧和量化设置。评测工具的[整机对照](../wmedia_bench/results/tracks_protocol.md#whole-machine-comparison)单独配置编码器和线程，复测请先核对两边的参数。文件转码无法测出直播端到端延迟。
+命令行预设在 [preset.rs](src/preset.rs) 中配置，按平台区分。
+
+- Apple Silicon 的三种模式都使用 [mac-dev4](../wmedia_bench/presets/mac-dev4.json)。
+- 其他平台的 Live 和 ZeroLatency 沿用 [mac-dev3](../wmedia_bench/presets/mac-dev3.json) 的策略。Recording 有自己的前视分组、参考帧和量化设置。评测工具的[整机对照](../wmedia_bench/results/tracks_protocol.md#whole-machine-comparison)单独配置编码器和线程，复测请先核对两边的参数。文件转码无法测出直播端到端延迟。
 
 ## 录制与游戏细节
 
@@ -50,7 +53,7 @@ wmedia input.mp4 --mode recording --tune game --crf 27 --slices 4 -o target/game
 
 原生程序默认用 4 个切片。`--slices 1` 到 `--slices 16` 可调整上限，实际切片数受图像宏块行数限制。多切片时线程池大小等于切片数。增加切片可以提高吞吐，也会改变预测边界、画质和码率。只比较线程调度时请固定切片数。
 
-原生多切片 Recording 在同一线程池中最多同时调度 5 张图。参考行准备好后，后续图像的相应切片就能开始编码。正在编码的图像占用原有队列名额，会增加重建图和临时缓冲的内存用量，也可能改变分组和码流。满足预测和量化条件的相邻全跳过切片可以合并。单切片和 WebAssembly 保持逐帧提交。Live 沿用并行前视，ZeroLatency 仍逐帧输出。
+原生多切片 Recording 在同一线程池中最多同时调度 5 张图。Apple Silicon 上 Recording 最多 12 张，Live 最多 5 张。参考行准备好后，后续图像的相应切片就能开始编码。正在编码的图像占用原有队列名额，会增加重建图和临时缓冲的内存用量，也可能改变分组和码流。满足预测和量化条件的相邻全跳过切片可以合并。单切片和 WebAssembly 保持逐帧提交。Live 沿用并行前视，ZeroLatency 仍逐帧输出。
 
 Windows x64 上，程序从 Windows CPU Sets 读取核心拓扑和进程允许使用的处理器。每个物理核选一个逻辑处理器，优先选当前未停放的线程。切片线程共享这个集合，由 Windows 在集合内调度。仅对本程序创建的切片线程设置亲和性。主线程、外部解码进程和库调用方提供的线程池保持原样。
 

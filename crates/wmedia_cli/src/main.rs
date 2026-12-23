@@ -56,6 +56,8 @@ fn encode(
         "recording (tune game)"
     } else if mode == wmedia::h264_enc::EncodingMode::Recording {
         "recording"
+    } else if preset::APPLE {
+        "mac-dev4"
     } else {
         "mac-dev3"
     };

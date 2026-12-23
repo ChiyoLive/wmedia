@@ -7,7 +7,7 @@ use wmedia_core::{
 };
 use wmedia_h264_enc::{
     CodingTools, EncodingMode, Entropy, Error, H264Encoder, PReferences, RateControl,
-    tuning::{MotionSearch, TemporalModel},
+    tuning::{BChallengers, IntraClusters, MotionSearch, TemporalModel},
 };
 
 const W: u32 = 82;
@@ -656,6 +656,81 @@ fn pipelined_picture_order_and_reconstruction() {
             &[0],
             N,
         );
+    }
+}
+
+// Smooth patches appear for one picture over a moving texture. Neither
+// anchor predicts them, so B blocks compare every kind of alternative.
+fn patched_frame(pool: &mut FramePool<Yuv420p>, n: usize) -> Frame<Yuv420p> {
+    let mut f = pool
+        .try_acquire()
+        .expect("published input must be released");
+    for k in 0..3 {
+        let (data, stride) = f.plane_mut(k).unwrap();
+        let side = 16 >> usize::from(k != 0);
+        for (y, row) in data.chunks_mut(stride).enumerate() {
+            for (x, v) in row.iter_mut().enumerate() {
+                let (bx, by) = (x / side, y / side);
+                let seed = (bx * 7 + by * 13 + n * 11) % 9;
+                *v = match seed {
+                    0 | 1 => 60 + n * 37 % 120 + x % side,
+                    2 => 80 + n * 53 % 90 + 2 * (y % side),
+                    3 => (x * 73 + y * 151 + n * 199) % 251,
+                    _ => 50 + ((x + n) * 5 + y * 3) % 140,
+                } as u8;
+            }
+        }
+    }
+    let mut f = f.freeze();
+    f.pts = Some(Timestamp {
+        ticks: pts(n),
+        time_base: base(),
+    });
+    f
+}
+
+#[test]
+#[ignore = "requires external ffmpeg"]
+fn every_b_challenger_matches_an_independent_decoder() {
+    for (rate, strategy) in [
+        (RateControl::Crf(18), MotionSearch::Thorough),
+        (RateControl::Crf(27), MotionSearch::Thorough),
+        (RateControl::Crf(38), MotionSearch::Hierarchical),
+        (abr(), MotionSearch::Coupled),
+    ] {
+        let encode = |challengers, clusters| {
+            let mut e = open(rate, 2);
+            let mut tuning = e.tuning();
+            tuning.motion.strategy = strategy;
+            tuning.motion.intra_clusters = clusters;
+            tuning.temporal_model = TemporalModel::Visibility;
+            tuning.b_prediction.challengers = challengers;
+            // Temporal Direct leaves no room for the inferred candidate.
+            tuning.b_prediction.temporal_8x8 = false;
+            tuning.b_prediction.temporal_direct_min_qp = None;
+            e.set_tuning(tuning).unwrap();
+            e.set_slice_pool(Some(threads(2)));
+            e.set_frame_pipeline(5).unwrap();
+            run_with_frames(&mut e, rate, patched_frame)
+        };
+        let one = encode(BChallengers::One, None);
+        for (challengers, clusters) in [
+            (BChallengers::Intra, None),
+            (BChallengers::Intra, Some(IntraClusters::default())),
+            (BChallengers::All, None),
+        ] {
+            let encoded = encode(challengers, clusters);
+            assert!(encoded != one, "{rate:?} {challengers:?}");
+            let stream = encoded.packets.into_iter().flat_map(|p| p.4).collect();
+            compare_decode(
+                stream,
+                &encoded.frames.concat(),
+                W as usize,
+                H as usize,
+                &[0],
+                N,
+            );
+        }
     }
 }
 

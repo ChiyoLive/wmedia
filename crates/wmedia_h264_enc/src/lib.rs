@@ -107,6 +107,7 @@ enum Branch {
 struct Source<'a> {
     frame: &'a Frame<Yuv420p>,
     activity: &'a [picture::Activity],
+    quiet: bool,
     dts: Option<i64>,
 }
 
@@ -148,6 +149,7 @@ enum Analysis<'a> {
 struct Sibling<'a> {
     frame: &'a Frame<Yuv420p>,
     activity: &'a [picture::Activity],
+    quiet: bool,
     temporal: Option<&'a [i8]>,
     display: u32,
     offset: i8,
@@ -513,6 +515,7 @@ impl H264Encoder {
         let Source {
             frame: input,
             activity,
+            quiet,
             dts,
         } = source;
         let pts = Self::pts(self.stream.time_base, input)?;
@@ -521,6 +524,7 @@ impl H264Encoder {
             dts: if self.reordered { dts } else { pts },
             duration: None,
         };
+        let (contrast_aq, temporal_model) = self.tuning.allocation(quiet);
         let pipeline = self.pipelined();
         let idr = matches!(kind, Slice::Idr(_));
         let (branch, following_b) = match analysis {
@@ -674,8 +678,8 @@ impl H264Encoder {
                 anchor_spans: self.dpb.anchor_spans(picture),
                 poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
                 tools: self.tools,
-                contrast_aq: self.tuning.contrast_aq,
-                temporal_model: self.tuning.temporal_model,
+                contrast_aq,
+                temporal_model,
                 rdo: self.rdo,
                 stationary,
                 search,
@@ -744,6 +748,7 @@ impl H264Encoder {
                     self.dpb.references(kind, PictureId(p.display), false)?
                 };
                 next = Some((p.display, qp));
+                let (contrast_aq, temporal_model) = self.tuning.allocation(p.quiet);
                 Some(slices::Plan {
                     frame,
                     // Visibility and spatial activity belong to each input,
@@ -755,6 +760,8 @@ impl H264Encoder {
                         b_prediction: b_prediction.for_slice(qp),
                         branch: p.branch,
                         qp,
+                        contrast_aq,
+                        temporal_model,
                         poc: Some((p.display as u8).wrapping_mul(2)),
                         limit: usize::MAX,
                         ..job
@@ -1051,6 +1058,7 @@ impl H264Encoder {
                 Source {
                     frame: &frame,
                     activity: &[],
+                    quiet: false,
                     dts: None,
                 },
                 kind,
