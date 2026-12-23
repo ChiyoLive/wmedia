@@ -1,2 +1,0 @@
-mode,clip,point,fps,ref_fps,relative_percent,psnr_percent,ssim_percent,vmaf_percent,cpu_s_per_s,ref_cpu_s_per_s,rss_mib,ref_rss_mib,p95_ms,p99_ms,speed_point_ok,curve_ok,min_pair_percent,max_pair_percent,pairs_ok,repeat_recommended
-live,ohka-art,2000000,435.657,102.647,424.423,-1.826,5.564,-0.463,0.159,0.591,58.984,214.812,41.311,45.272,1,1,424.423,443.415,3,0

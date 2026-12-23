@@ -1,3 +1,0 @@
-mode,clip,point,fps,ref_fps,relative_percent,psnr_percent,ssim_percent,vmaf_percent,cpu_s_per_s,ref_cpu_s_per_s,rss_mib,ref_rss_mib,p95_ms,p99_ms,speed_point_ok,curve_ok,min_pair_percent,max_pair_percent,pairs_ok,repeat_recommended
-recording,camera1080,22,70.363,34.77,202.364,20.351,34.370,1.962,2.84,4.762,148.156,398.844,598.34,614.107,1,0,201.944,203.522,3,0
-recording,game1080,22,96.955,61.834,156.798,31.240,51.021,25.416,1.603,3.307,149.047,414.453,436.101,439.527,1,0,156.078,163.853,3,0

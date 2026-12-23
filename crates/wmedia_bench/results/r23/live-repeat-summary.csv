@@ -1,3 +1,0 @@
-mode,clip,point,fps,ref_fps,relative_percent,psnr_percent,ssim_percent,vmaf_percent,cpu_s_per_s,ref_cpu_s_per_s,rss_mib,ref_rss_mib,p95_ms,p99_ms,speed_point_ok,curve_ok,min_pair_percent,max_pair_percent,pairs_ok,repeat_recommended
-live,cdef-dance,16000000,156.526,155.878,100.415,-2.847,6.902,-0.888,1.163,1.407,54.625,224.984,84.279,88.619,1,1,98.116,106.192,3,0
-live,cdef-dance,8000000,195.698,178.233,109.799,-2.847,6.902,-0.888,0.883,1.168,54.344,221.859,67.894,73.555,1,1,107.395,112.085,3,0

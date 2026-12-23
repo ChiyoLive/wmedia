@@ -1,0 +1,73 @@
+# Research notes
+
+English | [简体中文](README.zh.md)
+
+What we tried in order to make the encoder faster or its output smaller, what worked and what did not. To run the benchmarks see the [bench README](../README.md).
+
+## Where things are
+
+| Folder | Contents | Language |
+|---|---|---|
+| [protocols](protocols/) | How to measure and what counts as a pass | English |
+| [common](common/) | Encoding ideas that apply to every platform | English |
+| [mac](mac/) | NEON kernels, threads and results on Apple Silicon | English |
+| [windows](windows/) | AVX2 kernels, CPU scheduling, PGO and results on Windows | Chinese |
+| [gte](gte/) | The Geometric Tensor Encoder research line | English |
+
+### Common ideas
+
+- [Motion search](common/motion_search.md): where the search starts, how candidates are compared and how long it runs
+- [B pictures and references](common/b_pictures.md): group lengths, the pyramid, direct prediction
+- [Rate allocation](common/rate_allocation.md): which blocks and pictures get more bits, buffer control
+- [Mode decision and quantization](common/mode_decision.md): skip, intra and inter choice, trellis
+- [Scene changes](common/scene_changes.md): cuts, still pictures, GOP length
+
+### Mac
+
+- [Acceptance](mac/acceptance.md): the latest full results, with [every point](mac/acceptance.csv), and the history
+- [Kernels](mac/kernels.md): NEON, transforms, deblocking, CABAC
+- [Threads](mac/threads.md): frame pipeline, slices, delay
+- [Other encoders](mac/other_encoders.md): comparison with rusty_h264
+
+### Windows
+
+- [Recording](windows/recording.md): the latest full results and how to test the next version
+- [Live and ZeroLatency](windows/live_and_zero_latency.md): the optional presets developed on Windows
+- [Kernels](windows/kernels.md): AVX2, deblocking, CABAC
+- [Scheduling](windows/scheduling.md): choice of cores, input pipeline, number of slices
+- [PGO](windows/pgo.md): profile-guided builds
+
+### Research and protocols
+
+- [GTE experiments](gte/experiments.md), with the [plan](../../wmedia_h264_enc/RESEARCH.md)
+- [Track protocol](protocols/tracks_protocol.md): the acceptance rules
+- [Regression inputs](protocols/regression_inputs.md), [public inputs](protocols/public_inputs.md) and the [source shortlist](protocols/source_shortlist.md)
+- [Single-slice test](protocols/single_slice.md): comparisons that leave out threads and buffering
+
+## Rules
+
+1. **Platform first, then topic.** An idea that changes how we encode goes into `common/`, even if it was found on one platform. Only things that depend on the platform go into `mac/` or `windows/`.
+2. **One note per topic.** Add a new experiment to the note that already covers the topic. Do not create a file or folder per round, date or version.
+3. **Say five things about each experiment.** What problem it addresses, the idea, the result, whether we use it, and why. Keep failed experiments. They stop us from trying the same thing twice.
+4. **Do not rely on commit hashes.** Pull requests are squash-merged, so branch commits disappear. Write "the version before the frame pipeline" instead. Name the option or preset if there is one.
+5. **Keep little data.** Write the key numbers into the text. Commit a CSV only if it supports a current conclusion, and keep only the latest acceptance data per platform. Raw logs and intermediate tables stay on your machine. Replace old numbers when a new acceptance run succeeds them, and move one summary row to the history.
+6. **Use underscores in file names**, as in `motion_search.md`.
+
+Name the machine and the reference encoder for every speed or quality number. A result from one platform says nothing about the other until it is measured there.
+
+### Template
+
+```md
+### Short name of the idea
+
+- **Problem:** What went wrong, on which clips.
+- **Idea:** What we changed, in one or two sentences.
+- **Result:** The numbers that decided it, with their reference.
+- **Status:** Adopted, optional or rejected, and why. Name the option.
+```
+
+## Open work
+
+- Measure the version with `mac-dev4` on Windows. The [steps](windows/recording.md#验收-mac-dev4-之后的版本) are written down.
+- Predict slice heights from the lookahead, so clips made mostly of P pictures [stop waiting for the slowest slice](mac/threads.md#next-step).
+- Both Shaka windows and Omuomu still miss the SSIM target in Recording, and Pac-Man 256 and Zero AD miss the quality target in Live. See [the results](mac/acceptance.md#clips-not-used-for-tuning).

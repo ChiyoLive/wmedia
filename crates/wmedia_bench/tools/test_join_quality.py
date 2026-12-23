@@ -114,29 +114,7 @@ class JoinTests(unittest.TestCase):
             bd.assert_called_once()
             rows = list(join.report.rows(self.folder / "quality.csv"))
             self.assertEqual({tuple(r[k] for k in join.KEY) for r in rows}, set(data))
-        for option, message in (("--pin-history", "original manifest"),
-                                ("--validation", "no clips")):
-            with self.subTest(option=option), redirect_stderr(StringIO()) as err:
-                with self.assertRaises(SystemExit):
-                    join.main([*args, option])
-                self.assertIn(message, err.getvalue())
-
-    def test_history_pins_x264_and_rejects_wmedia_changes(self):
-        rec = ("recording", "demo", "27", "reference")
-        self.data[rec] = dict(zip(join.KEY, rec), pair="0", sha256="a"*64)
-        for name in ("r25/live.csv", "development/quality.csv", "r14/tier.csv", "r20/recording.csv"):
-            path = self.folder / name
-            path.parent.mkdir()
-            rows = {k: v for k, v in self.data.items() if k != rec} if name.startswith("r25") else {}
-            join.write(path, tracks.HEADER, {rec: self.data[rec]} if name.startswith("r20") else rows)
-        control = (*self.missing[:3], "reference")
-        self.data[control]["sha256"] = "e"*64
-        self.data[rec]["sha256"] = "b"*64
-        fresh = join.pin_history(self.data, self.folder)
-        self.assertEqual(fresh[rec]["sha256"], "b"*64)
-        self.assertEqual(self.data[rec]["sha256"], "a"*64)
-        self.assertEqual(fresh[control]["sha256"], "e"*64)
-        self.assertEqual(self.data[control]["sha256"], "1"*64)
-        self.data[self.missing]["sha256"] = "d"*64
-        with self.assertRaisesRegex(ValueError, "deterministic"):
-            join.pin_history(self.data, self.folder)
+        with redirect_stderr(StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                join.main([*args, "--validation"])
+            self.assertIn("no clips", err.getvalue())

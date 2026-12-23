@@ -4,7 +4,6 @@ import csv
 from pathlib import Path
 import re
 import subprocess
-import tempfile
 
 import report
 import scorecard
@@ -75,24 +74,6 @@ def collect(folder, manifest, modes, controls=None):
     return table, failed
 
 
-def pin_history(table, results):
-    """Use fixed and development controls. Keep fresh x264 for sensitivity."""
-    fresh, locked = {}, {}
-    for name in ("r14/tier.csv", "r25/live.csv", "r20/recording.csv", "development/quality.csv"):
-        for row in report.rows(results / name):
-            k = tuple(row[field] for field in KEY)
-            if k not in table or (name.startswith("development") and row["side"] == "wmedia"):
-                continue
-            if row["mode"] in ("live", "recording") and row["side"] == "reference":
-                if locked.setdefault(k, row)["sha256"] != row["sha256"]:
-                    raise ValueError(f"inconsistent historical control {k}")
-                fresh[k] = table[k]
-            elif table[k]["sha256"] != row["sha256"]:
-                raise ValueError(f"changed deterministic stream {k}")
-    table.update(locked)
-    return fresh
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="contains MODE-SPLIT.csv and .log from tracks.py quality")
@@ -101,14 +82,8 @@ def main(argv=None):
                         help="locked input manifest used for these quality runs")
     parser.add_argument("--validation", action="store_true", help="validation only, default regression plus dev")
     parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
-    control = parser.add_mutually_exclusive_group()
-    control.add_argument("--pin-history", action="store_true", help="mac-v1 development and regression baseline")
-    control.add_argument("--controls", type=Path, help="quality.csv for --side candidate runs")
+    parser.add_argument("--controls", type=Path, help="quality.csv for --side candidate runs")
     args = parser.parse_args(argv)
-    if args.validation and args.pin_history:
-        parser.error("validation requires new controls")
-    if args.pin_history and args.manifest.resolve() != tracks.DEFAULT.resolve():
-        parser.error("historical controls apply only to the original manifest")
     splits = ("validation",) if args.validation else ("regression", "dev")
     manifest = scorecard.inputs(splits, args.manifest)
     if not manifest:
@@ -116,7 +91,7 @@ def main(argv=None):
     folder = args.directory
     table, failed = collect(folder, manifest, args.mode or ("zero", "live"), args.controls)
     formats = {"execution" in r for r in table.values()}
-    if len(formats) > 1 or (True in formats and args.pin_history):
+    if len(formats) > 1:
         parser.error("cannot mix automatic and historical rows, replay archives with --execution fixed4")
     if True in formats:
         for row in table.values():
@@ -126,13 +101,6 @@ def main(argv=None):
         with (folder / output).open("w") as out:
             subprocess.run([args.bd, "--full-precision", path], stdout=out, check=True)
 
-    if args.pin_history:
-        fresh = pin_history(table, Path(__file__).resolve().parents[1] / "results")
-        write(folder / "fresh-x264.csv", tracks.HEADER, fresh)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "fresh.csv"
-            write(path, tracks.HEADER, {**table, **fresh})
-            curves(path, "fresh-curves.csv")
     write(folder / "quality.csv", tracks.AUDITED_HEADER if True in formats else tracks.HEADER, table)
     write(folder / "failures.csv", FAILURE, failed)
     curves(folder / "quality.csv", "curves.csv")

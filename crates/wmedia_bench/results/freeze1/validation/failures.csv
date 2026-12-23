@@ -1,6 +1,0 @@
-mode,clip,point,side,reason,rejected_input_pts
-zero,aom-bike,2000000,wmedia,BufferExceeded,5
-zero,aom-bike,4000000,wmedia,BufferExceeded,25
-zero,aom-trees,2000000,wmedia,BufferExceeded,49
-zero,aom-trees,4000000,wmedia,BufferExceeded,75
-zero,starward,2000000,wmedia,BufferExceeded,61

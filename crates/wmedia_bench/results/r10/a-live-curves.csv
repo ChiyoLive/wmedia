@@ -1,7 +1,0 @@
-mode,clip,psnr_percent,ssim_percent,vmaf_percent
-live,camera1080,7.196,29.781,-6.597
-live,camera720,10.989,27.405,1.429
-live,cdef-dance,-0.521,9.133,1.660
-live,exvs,5.991,8.813,2.315
-live,game1080,2.113,10.161,-2.635
-live,game720,0.677,0.676,-1.661

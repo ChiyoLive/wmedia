@@ -1,9 +1,0 @@
-mode,group,clip,content_id,category,width,height,fps,frames,points,verified,psnr_percent,ssim_percent,vmaf_percent,quality_ok,quality_issue,timed,repeated,missing_repeats,speed_passes,speed_ok,passed,min_fps,min_relative_percent,max_cpu_s_per_s,max_rss_mib,max_p99_ms,max_late_percent,min_rate_delta_percent,max_rate_delta_percent
-live,validation,aom-bike,bike,camera,1920,1080,30,120,4,4,32.811,33.219,27.211,0,psnr above limit / ssim above limit / vmaf above limit,4,1,0,4,1,0,70.863,145.039,1.376,67.141,242.497,100.0,-9.407,21.999
-live,validation,aom-debugging,debugging,screen,1920,1080,30,120,4,4,-23.462,-19.529,-22.476,1,,4,1,0,4,1,1,291.994,128.805,0.255,66.641,51.828,57.5,-80.511,-31.452
-live,validation,aom-dota2,dota2,game,1920,1080,60,120,4,4,11.686,16.117,1.947,0,psnr above limit / ssim above limit,4,1,0,4,1,0,121.056,97.788,1.3,58.688,115.128,100.0,-12.497,-6.356
-live,validation,aom-eurotruck,euro-truck-simulator-2,game,1920,1080,60,120,4,4,14.142,7.415,5.350,0,psnr above limit,4,2,0,3,0,0,80.983,86.221,2.289,53.234,166.557,100.0,-6.311,2.47
-live,validation,aom-life,life,synthetic,1920,1080,30,120,4,4,6.736,37.606,-10.656,0,ssim above limit,4,1,0,3,0,0,102.565,94.134,0.839,54.844,134.753,100.0,-8.582,-1.265
-live,validation,aom-trees,trees,camera,1920,1080,30,120,4,4,161.053,181.681,132.396,0,psnr above limit / ssim above limit / vmaf above limit,4,2,0,2,0,0,52.936,64.331,1.627,55.297,295.703,100.0,-10.208,16.287
-live,validation,pukey-goddess,pukey-goddess,composite,1280,720,60,600,4,4,13.657,25.905,12.527,0,psnr above limit / ssim above limit / vmaf above limit,4,1,0,4,1,0,374.195,185.469,0.458,33.969,38.226,99.5,-34.798,-0.004
-live,validation,starward,starward,game,1920,1080,60,120,4,4,22.509,32.440,12.636,0,psnr above limit / ssim above limit / vmaf above limit,4,1,0,4,1,0,107.901,119.377,1.631,65.109,124.102,100.0,-3.866,4.066

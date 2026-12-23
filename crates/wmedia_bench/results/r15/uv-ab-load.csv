@@ -1,6 +1,0 @@
-mode,clip,point,attempt,idle_checks,before_cores,background_cores,peak_run_cores,accepted
-zero,camera720,2000000,1,1,0.7731,0.633,0.8491,1
-zero,camera720,4000000,1,4,0.6924,1.1949,3.1262,0
-zero,camera720,4000000,2,1,0.767,0.5475,0.725,1
-zero,game1080,4000000,1,1,0.7434,0.6274,0.8232,1
-zero,game720,4000000,1,3,0.7335,0.598,0.6853,1

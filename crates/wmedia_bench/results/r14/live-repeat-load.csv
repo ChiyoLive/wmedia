@@ -1,9 +1,0 @@
-mode,clip,point,attempt,idle_checks,before_cores,background_cores,peak_run_cores,accepted
-live,camera1080,16000000,1,4,0.7507,0.5984,0.7166,1
-live,camera720,8000000,1,1,0.7669,0.5788,0.7708,1
-live,cdef-dance,16000000,1,1,0.7541,0.653,0.7273,1
-live,cdef-dance,8000000,1,1,0.7798,0.641,0.8486,1
-live,game1080,16000000,1,1,0.688,0.6288,0.7263,1
-live,game720,8000000,1,1,0.754,0.5663,0.7357,1
-live,zero-ad,2000000,1,5,0.765,0.6388,0.7654,1
-live,zero-ad,8000000,1,1,0.6167,0.6456,1.0994,1

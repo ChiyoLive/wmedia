@@ -26,7 +26,7 @@ wmedia input.mov --start 12 --duration 5 --mode zero --bitrate 4M -o target/zero
 命令行预设在 [preset.rs](src/preset.rs) 中配置，按平台区分。
 
 - Apple Silicon 的三种模式都使用 [mac-dev4](../wmedia_bench/presets/mac-dev4.json)。
-- 其他平台的 Live 和 ZeroLatency 沿用 [mac-dev3](../wmedia_bench/presets/mac-dev3.json) 的策略。Recording 有自己的前视分组、参考帧和量化设置。评测工具的[整机对照](../wmedia_bench/results/tracks_protocol.md#whole-machine-comparison)单独配置编码器和线程，复测请先核对两边的参数。文件转码无法测出直播端到端延迟。
+- 其他平台的 Live 和 ZeroLatency 沿用 [mac-dev3](../wmedia_bench/presets/mac-dev3.json) 的策略。Recording 有自己的前视分组、参考帧和量化设置。评测工具的[整机对照](../wmedia_bench/research/protocols/tracks_protocol.md#whole-machine-comparison)单独配置编码器和线程，复测请先核对两边的参数。文件转码无法测出直播端到端延迟。
 
 ## 录制与游戏细节
 
@@ -47,7 +47,7 @@ wmedia input.mp4 --mode recording --crf 27 --slices 4 -o target/recording.mp4
 wmedia input.mp4 --mode recording --tune game --crf 27 --slices 4 -o target/game.mp4
 ```
 
-旧参数 `--recording-game` 与 `--tune game` 等效，两者不能同时使用。Live 和 ZeroLatency 都不接受这些选项。参见 [Windows 同核对照和适用范围](windows_recording.md)。
+旧参数 `--recording-game` 与 `--tune game` 等效，两者不能同时使用。Live 和 ZeroLatency 都不接受这些选项。参见 [Windows 同核对照和适用范围](../wmedia_bench/research/windows/recording.md)。
 
 ## 切片与 Windows 线程调度
 
@@ -57,7 +57,7 @@ wmedia input.mp4 --mode recording --tune game --crf 27 --slices 4 -o target/game
 
 Windows x64 上，程序从 Windows CPU Sets 读取核心拓扑和进程允许使用的处理器。每个物理核选一个逻辑处理器，优先选当前未停放的线程。切片线程共享这个集合，由 Windows 在集合内调度。仅对本程序创建的切片线程设置亲和性。主线程、外部解码进程和库调用方提供的线程池保持原样。
 
-- 同构核心上，优先把切片分到不同物理核，减少 SMT 线程争用。参见 [SER6 Pro 上的调度对照](windows_placement.md)。
+- 同构核心上，优先把切片分到不同物理核，减少 SMT 线程争用。参见 [SER6 Pro 上的调度对照](../wmedia_bench/research/windows/scheduling.md#避开同一个物理核)。
 - 大小核上，性能核足够时只用性能核。切片数超过性能核数量时加入能效核。
 
 物理核不足、无需缩小进程允许的集合、多处理器组、已有进程默认 CPU Sets 或拓扑查询失败时，沿用系统调度。可用 `--system-scheduling` 主动关闭这一优化。以下命令使用相同的 8 个切片。
@@ -67,13 +67,13 @@ Windows x64 上，程序从 Windows CPU Sets 读取核心拓扑和进程允许�
 .\wmedia.exe --mode live --slices 8 --system-scheduling input.y4m system.264
 ```
 
-可选的 [PGO 构建](../wmedia_bench/results/windows_pgo.md#reproduce-the-optional-build)支持直接训练命令行程序。普通构建也包含线程调度优化。[i5-13400F 实测](windows_hybrid.md)分别列出了调度收益和增加切片对吞吐、码率及 VMAF 的影响。
+可选的 [PGO 构建](../wmedia_bench/research/windows/pgo.md#构建方法)支持直接训练命令行程序。普通构建也包含线程调度优化。[i5-13400F 实测](../wmedia_bench/research/windows/scheduling.md#大小核)分别列出了调度收益和增加切片对吞吐、码率及 VMAF 的影响。
 
 原生多切片 Live 和 Recording 转码普通文件时，主线程在编码当前帧的同时读取下一帧、估计相邻帧运动并统计宏块亮度方差。编码和写出复用原有切片线程池。直接读取 I420、Y4M 和通过 FFmpeg 解码视频均支持。预读最多多占一帧 I420 内存，1920×804 时约 2.21 MiB，另需缩小的亮度图和每帧的宏块统计。编码器的前视深度不变。
 
-ZeroLatency、单切片、标准输入和直接读取的命名管道继续同步读帧。预读与 Windows 亲和性独立，使用 `--system-scheduling` 也会预读。参见 [SER6 Pro 的分步对照](windows_input_analysis.md)。
+ZeroLatency、单切片、标准输入和直接读取的命名管道继续同步读帧。预读与 Windows 亲和性独立，使用 `--system-scheduling` 也会预读。参见 [SER6 Pro 的分步对照](../wmedia_bench/research/windows/scheduling.md#读取线程顺便做分析)。
 
-支持 AVX2 的 x64 处理器还会批量比较局部运动和条带水平位移。SER6 Pro 的对照测试分别记录了[局部与条带搜索](windows_avx2_motion.md)和[宏块与亚像素搜索](windows_macroblock.md)的吞吐和码流校验结果。
+支持 AVX2 的 x64 处理器还会批量比较局部运动和条带水平位移。SER6 Pro 的对照测试分别记录了[局部与条带搜索](../wmedia_bench/research/windows/kernels.md#运动搜索与插值)和[宏块与亚像素搜索](../wmedia_bench/research/windows/kernels.md#运动搜索与插值)的吞吐和码流校验结果。
 
 ## Profile 和 Level
 

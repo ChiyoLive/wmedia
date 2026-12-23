@@ -1,0 +1,100 @@
+# Motion search
+
+How P and B pictures find their vectors, and how much time each block may spend. Unless stated otherwise, BD-rates compare with x264 veryfast (Live), x264 medium (Recording) or OpenH264 (ZeroLatency). Negative values save bits.
+
+## Where the search starts
+
+### Neighbours and the previous vector field
+
+- **Problem:** The median predictor often points at the still background when only one neighbour belongs to a moving object.
+- **Idea:** After a poor first match, also start from the left, top and top-right vectors, and from the right and lower blocks of the previous picture. Try the same vectors on 16×8, 8×16 and 8×8 partitions, because a vector that loses on the whole block can win on a part.
+- **Result:** All 36 buffered BD-rates improved. The SSIM gap of a 1080p game fell from +65.6% to +45.7%.
+- **Status:** Adopted.
+
+### Vectors from the lookahead
+
+- **Problem:** Long motion is out of reach of a local search.
+- **Idea:** Reuse the vectors the lookahead already found on its reduced picture as extra starting points.
+- **Result:** Recording SSIM improved by 0.7 to 4 points on three moving clips.
+- **Status:** Adopted in Live and Recording (`TEMPORAL_SEED`).
+
+### Long vertical scrolls
+
+- **Problem:** A desktop capture scrolled by 57 to 228 pixels per picture. The strip search covered 48, so the encoder spent most bits on intra blocks.
+- **Idea:** Let the strip search reach 256 pixels, and do less work on bands that are still or move as one.
+- **Result:** On that capture SSIM BD-rate went from +118% to −22%. All four speed points passed.
+- **Status:** Adopted in Live (`SCROLL`).
+
+### Unrounded predictors at coarse QP
+
+- **Problem:** At low rates coefficients take only about 10% of the bytes. The rest is motion, flags and headers. A zero neighbour can also force P_Skip to zero when the real motion is fractional.
+- **Idea:** From QP 36, keep the unrounded predictor as a candidate since it costs almost nothing to signal. Compare P_Skip with the coded block using reconstructed samples and the real CABAC state.
+- **Result:** SSIM improved by 0.2 to 1.7 points on camera and game clips. One game gained 1.6 dB at 1 Mbps.
+- **Status:** Adopted (`ZERO_MVD_QP`, `SKIP_RDO`).
+
+### A second, older reference
+
+- **Problem:** A good match in the latest picture stopped the search before it tried the older one. Uncovered backgrounds and repeating textures often match the older picture better.
+- **Idea:** Give the older reference its own, lower threshold. Start from its predictor, zero, the continued motion and the current vector. Let reconstruction and CABAC cost decide.
+- **Result:** Recording improved on all six clips and all three metrics, by up to 3.3 points of SSIM, for up to 6% of speed. Demanding a predicted saving of 10% first removed the gain.
+- **Status:** Adopted in Recording (`OLDER_SEARCH`). Not in Live, where CDEF Dance lost its speed margin.
+
+## How candidates are compared
+
+### RMS error on pictures that others depend on
+
+- **Problem:** At low rates about two thirds of the excess SSIM loss was in nearly flat areas. A small constant error looks cheap to a Hadamard cost, no coefficient corrects it, and the next B picture inherits it.
+- **Idea:** Compare candidates by the root mean square error of each 8×8 quadrant on P pictures that serve as future anchors, and on B pictures.
+- **Result:** The two camera clips went from about +15% and +20% to +9.8% on SSIM. This took fixed Live quality from four to six clips out of six. It cost 14% to 18% of speed on those cameras.
+- **Status:** Adopted (`PAIRED_RMS`), together with the next item.
+
+### Cheaper costs at fine QP
+
+- **Problem:** The RMS cost made the highest rates too slow.
+- **Idea:** Below QP 26 the residual can correct a prediction error, so return to SATD on P and SAD on B, and give the B picture a finer QP instead.
+- **Result:** Recovered 17% to 23% of speed at the highest camera rates, with slightly better SSIM.
+- **Status:** Adopted in Live (`LIVE_MIDPOINT`).
+
+### Costs that did not help
+
+| Idea | Outcome |
+|---|---|
+| 8×8 Hadamard in the P search | SSIM worse by about 1 point |
+| SAD instead of SATD from QP 32 | Camera SSIM about 15% to 17% instead of about 10% |
+| Drop weak 8×8 residuals by an estimated bit price | Smaller SSIM gaps, but worse VMAF on all four clips |
+| Weight AC error by local contrast | 1.8 points on one Live clip, nothing in Recording |
+
+## How long the search runs
+
+### Search longer in Live and Recording
+
+- **Problem:** One threshold stopped the full-pixel search, the fractional refinement and the later contest between predictions.
+- **Idea:** Tighten that exit threshold to about a third.
+- **Result:** Recording improved on every clip, median SSIM by 3.4 points. Live improved on 30 of 31 clips by about 2 points.
+- **Status:** Adopted (`SEARCH=4,16,180`).
+
+### Search longer only on future anchors
+
+- **Problem:** Searching longer on every P picture from QP 34 cost 22% of speed on Zero AD.
+- **Idea:** Do so only when the P picture will also predict earlier B pictures.
+- **Result:** Kept the 2-point SSIM gain on camera clips. All 44 speed points passed.
+- **Status:** Adopted (`PAIRED_SEARCH_QP`, now from QP 32).
+
+### Search less in ZeroLatency
+
+Real-time encoding needed roughly twice the speed. These steps closed the gap while all six quality curves kept passing.
+
+| Idea | Effect | Status |
+|---|---|---|
+| Accept a larger skip error for moving blocks when the 4×4 error sums stay small | Camera 1080 SSIM from +9.2% to +7.9%, with about 7% fewer instructions | Adopted (`MOVING_SKIP`) |
+| Detect quiet bands from exact matches, then lower the search budget | Screen clips from 0.61 to over 1.1 of OpenH264 | Adopted (`QUIET=64`) |
+| Combine the best horizontal and vertical offsets of a staggered SAD grid, then verify in full | 3% less CPU on camera | Adopted (`PROJECTED`) |
+| Search a quadrant only if its cost stands out from the others | Same quality with fewer trials | Adopted (`PARTITION_PROBE`) |
+| Reject partitions by a lower bound on their cost | About 4% fewer instructions, same bitstream | Adopted |
+| Shorten the search by slice QP | 15% to 38% faster at high camera rates. Camera 1080 came within 0.2 points of the SSIM limit | Optional (`FAST_SEARCH_QP`) |
+| Skip the large diamond steps when the first match is good | Under 2% fewer instructions | Rejected |
+| Skip the search if the predicted vector leaves no residual | Lost up to 1.4 dB. An empty residual does not rule out a better match | Rejected |
+
+## When motion should end a B group
+
+A step in which more than 6% of the blocks move over eight pixels can shorten the B group. This cut Recording SSIM on Freedoom from +104% to +62%, but hurt the scrolling maze of Pac-Man 256. A plain cutoff is therefore not enough. The later version adds limits on the whole path (`B_PAN`). See [B pictures](b_pictures.md).

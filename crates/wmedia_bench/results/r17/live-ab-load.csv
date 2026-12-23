@@ -1,5 +1,0 @@
-mode,clip,point,attempt,idle_checks,before_cores,background_cores,peak_run_cores,accepted
-live,zero-ad,16000000,1,1,0.7423,0.6151,0.7243,1
-live,zero-ad,2000000,1,1,0.7828,0.5709,0.7291,1
-live,zero-ad,4000000,1,1,0.7868,0.5901,0.7038,1
-live,zero-ad,8000000,1,5,0.7408,0.5357,0.7446,1

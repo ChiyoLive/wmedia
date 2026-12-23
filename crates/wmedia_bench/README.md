@@ -1,126 +1,64 @@
 # wmedia_bench
 
-The [Windows AVX2 and profile-guided build results](results/windows_pgo.md) separate the effect of the prediction kernels from compiler training, slice count and processor affinity.
+Private codec comparison harness. Requires external `x264` and `ffmpeg` executables on PATH. VMAF is optional and detected from FFmpeg's filter list. No reference codec is linked into the Rust libraries.
 
-The [Recording scene-cut investigation](results/recording_scene_cuts.md) reproduces a missed hard cut with synthetic I420 frames and measures the effect of ending B groups before the cut.
+This page explains how to run the benchmarks. For results and the ideas behind them see the [research notes](research/README.md). For the acceptance rules see the [track protocol](research/protocols/tracks_protocol.md). To select, prepare and verify inputs see [datasets](datasets/README.md) · [中文](datasets/README.zh.md).
 
-The [Windows follow-up measurements](results/windows_followup/README.md) compare both optimization passes on Ryzen 7 6800H and Core i5-13400F, including the optional P subpartition search.
+## Compare against the reference encoders
 
-See the [Windows shared prediction measurements](results/windows_shared/README.md) for AVX2 Intra8×8 and B-picture scoring results against the macOS merge.
+`tools/tracks.py` runs one of three tracks.
 
-Use `--tools zero-realtime` on the zero track to enable the [ZeroLatency motion policy](results/zero_realtime/README.md). For the [faster search and slice scheduling](results/zero_rows/README.md) use `--tools zero-fast` on that same track. The original `modes` control is unchanged. Add `--point-deltas` to `tools/report.py` to append both measured bitrates, relative bitrate change and absolute score differences at each paired setting. This leaves the BD-rate and speed checks unchanged.
+| Track | Reference | Reference lookahead | Longest GOP |
+|---|---|---:|---:|
+| `zero` | OpenH264 2.7.0 | 0 | 2 s |
+| `live` | x264 veryfast | 10 | 2 s |
+| `recording` | x264 medium | 40 | 4 s |
 
-The [current protocol](results/tracks_protocol.md) requires at least 90% of the same-machine control throughput at every point and at most +10% BD-rate on each metric per clip. The [scorecard](results/tracks_protocol.md#quality-decisions) checks all measured points when a control curve is unusable or the ranges remain disjoint after extension. Only `PASS_BD_RATE` and `PASS_POINTWISE` count toward full coverage. ZeroLatency uses OpenH264 and must return each picture immediately. Live also checks packet delay in frames against x264 veryfast. Match reference lookahead at 0, 10 and 40 future pictures. The track drivers default to whole-machine comparisons. Both sides use [time-based GOP limits](results/tracks_protocol.md#keyframe-intervals) of two seconds for ZeroLatency and Live and four seconds for Recording. Run the [seven continuous windows](datasets/gop-dev.csv) separately. Use `--execution fixed4` for the original four-worker, 60-frame protocol. The [rusty_h264 runs](results/diagnostics/protocol.md#compare-all-three-tracks-to-rusty_h264) are separate diagnostics. Archived scores retain their original gates.
+Every point needs at least 90% of the reference throughput on the same machine. Every clip needs a BD-rate of at most +10% on PSNR, SSIM and VMAF separately. `tools/scorecard.py` applies the [quality rules](research/protocols/tracks_protocol.md#quality-decisions), including the comparison point by point when a reference curve is unusable. Follow the [complete development comparison](research/protocols/tracks_protocol.md#complete-a-development-comparison) for the order of the commands.
 
-Use the [development commands](results/tracks_protocol.md#complete-a-development-comparison) to run the same execution policy through quality, timing and the Live delay check. The three drivers accept `--workers N`, `--slices N` and `--x264-threads auto|N` for isolated comparisons. The Rust driver accepts `WMEDIA_BENCH_WORKERS` and `WMEDIA_BENCH_SLICES`. The Python drivers set these for machine runs and reject ambient tuning when a frozen preset is selected. The test CLI and application API keep their own worker configuration.
+* **Threads.** By default both sides may use the whole machine. `--workers N`, `--slices N` and `--x264-threads auto|N` change one setting at a time. The drivers pass the first two to the Rust driver as `WMEDIA_BENCH_WORKERS` and `WMEDIA_BENCH_SLICES`. `--execution fixed4` selects the older protocol with four workers and a 60-frame GOP.
+* **Presets.** `--preset NAME` loads a file from [presets](presets). The drivers reject other `WMEDIA_BENCH_*` settings while a preset is active. [mac-dev4](presets/mac-dev4.json) is the CLI default for Live and Recording on Apple Silicon.
+* **Inputs.** `--split dev` or `--split regression` selects locked clips. Run the [seven continuous windows](datasets/gop-dev.csv) separately. Keep the six final test clips sealed.
+* **Other formats.** `tracks.py --format WIDTHxHEIGHT@FPS` accepts exact rates such as `24000/1001`. The Rust driver takes them directly, for example `wmedia_bench --track live aq 8000000 1280x720@24000/1001 120 input.yuv`. Bare `720` and `1080` mean 60 Hz. Each run replaces the stream and timing files, so use a scratch directory.
 
-The [frame scheduling and adaptive GOP experiments](results/diagnostics/parallel-gop.md) compare single-slice frame threading with a hybrid scheduler, three- and seven-B structures, and the latest targeted rate-control trials. The published presets remain unchanged.
+The comparison with [rusty_h264](research/protocols/single_slice.md#compare-all-three-tracks-to-rusty_h264) and the [single-slice test](research/protocols/single_slice.md) are separate diagnostics.
 
-The [two- and four-second baseline on Apple M1](results/diagnostics/gop.md) measures the CLI configuration and the machine defaults on 35 original windows and seven continuous windows. Both schedules clear every continuous speed check. All seven continuous Recording windows miss the SSIM target. The [per-clip results](results/diagnostics/gop.csv) include IDR spacing, quality, the limiting speed point and packet delay. The [same-frame comparison](results/diagnostics/gop.md#what-the-interval-change-did) measures each encoder against its own 60-frame output.
+## Choose the coding tools
 
-The [rusty_h264 0.17.4 comparison](results/diagnostics/rusty-gop.md) uses the same time-based GOPs and the same two sets of windows. Fast, Balanced and Quality each cover 506 operating points. The [per-clip table](results/diagnostics/rusty-gop.csv) gives both schedules’ quality results, rate-control deficits and all-point throughput ranges for eight workers and eight slices. The product controls remain OpenH264 and x264.
+`--tools` selects a set by name.
 
-The [fixed 60-frame mac-dev3 results on Apple M1](results/diagnostics/machine.md) cover 31 main regression and development inputs and four motion inputs. With automatic reference threading, the CLI configuration passed all checks on 30/35 ZeroLatency, 15/35 Live and 9/35 Recording clips. Eight workers and eight slices passed on 30, 20 and 6. The [threading audit](results/diagnostics/threads.md) covers the two arm64 x264 releases, worker and slice counts, observed packet delay and the effective MB-tree analysis span. The [earlier quality checkpoint](results/diagnostics/dev3-quality.md) used fixed four-thread controls and the same [preset](presets/mac-dev3.json).
+| Name | Track | Contents |
+|---|---|---|
+| `modes` | zero | CAVLC, subpixel search and mode decision. Append `-angles` for six more intra directions |
+| `zero-realtime` | zero | A [motion policy with less search](research/windows/live_and_zero_latency.md#zero-realtime) |
+| `zero-fast` | zero | [Faster search](research/windows/live_and_zero_latency.md#zero-fast) and slice scheduling |
+| `aq` | live, recording | High profile with adaptive quantization. Append in this order `-tree`, then `-b`, `-b2` or `-b3`, then `-rdo`, then `-angles` |
+| `live-balanced` | live | An [experimental ABR policy](research/windows/live_and_zero_latency.md#live-balanced) |
+| `live-refined` | live | `live-balanced` with [finer motion search](research/windows/live_and_zero_latency.md#更准的亚像素搜索) |
 
-The [fixed 60-frame rusty_h264 0.17.4 comparison](results/diagnostics/rusty-tracks.md) uses the same 35 regression and development inputs for Fast, Balanced and Quality. It reports both wmedia schedules for compression efficiency and the eight-worker configuration for paired throughput. The [per-clip table](results/diagnostics/rusty-comparison.csv) retains undefined curves and rate-control deficits.
+For example, `aq-tree-b-rdo-angles` combines both quantization stages, one B picture, RDO and directional intra search.
 
-The [mac-dev4 development preset](presets/mac-dev4.json) and its [Apple M1 results](results/diagnostics/dev4.md) cover Live and Recording at four workers. It is the CLI default on Apple Silicon.
+## Compare two builds
 
-The [mac-dev2 development preset](presets/mac-dev2.json) and its [Apple M1 results](results/diagnostics/dev2.md) cover all three modes. On 31 regression and development clips, ZeroLatency passed both gates on 27, Live on 20 and Recording on 2. On the four motion clips the counts were 0, 1 and 0. ZeroLatency responds faster to rate overshoot and checks stationary skip residuals. The buffered modes can compare an additional Intra8×8 candidate with inter prediction in P pictures. Use `--preset mac-dev2` with any track. Keep these results separate from the frozen evaluation.
+`python3 tools/compare_builds.py CONTROL CANDIDATE` times two release binaries that should produce identical streams. Build each with the `rayon` feature. The driver uses the six [regression inputs](research/protocols/regression_inputs.md) and one fixed configuration per mode. It rejects any stream whose hash differs from the decoded runs in [tools/verified](tools/verified). These fixed configurations predate the presets, so they check correctness and speed, not the current quality. By default it runs three alternating pairs per screening point. Add `--all-points` for all four rates or `--mode live` for one track.
 
-The [preceding Apple M1 comparison](results/diagnostics/m1.md) recorded 23/31, 18/31 and 2/31 joint passes. The [single-slice results](results/diagnostics/ip-results.md) compare wmedia directly with rusty_h264 and OpenH264.
+Use `tools/tool_cost.py` to time two tool sets on the same binary. Use `tools/picture_cost.py` to split the bytes by picture type, with `--mb-tree` and `--b-frames` where the streams used them. `tools/report.py --point-deltas` adds the bitrate and score differences at each paired setting. The report rejects any timed stream whose hash differs from the quality run.
 
-The [ZeroLatency buffer experiment](results/diagnostics/refresh.md) adds the `mac-refresh` preset and a separate half-rate stress run. The comparison keeps the original 31 regression and development clips.
+The last column in `latency.csv` is `slice_qp`, the slice QP after any VBV retries and before macroblock offsets. Use `pts` to join packets to the source pictures.
 
-The [mac-spatial results](results/diagnostics/spatial.md) cover an extra [P-picture intra probe](results/diagnostics/modes.md) on top of `mac-refresh`. It uses four quadrant means to estimate local detail. Coding still predicts pixels from reconstructed neighbours. This setting keeps the original CAVLC choice of 4×4 or 16×16 prediction.
+## Tuning variables
 
-The [mac-angles preset](presets/mac-angles.json) changes only the tool string in `mac-spatial` to `modes-angles`. This adds six Intra4×4 directions, keeps frame delivery immediate and preserves the CAVLC profile. The [directional comparison](results/diagnostics/angles.md) covers both standard and half-rate runs.
-
-The [mac-live candidate](presets/mac-live.json) enables B-picture Intra8×8 and uses the last IDR size to decide when a burst of motion needs a higher QP. It keeps the `mac-v1` Live lookahead, motion search and buffer limits.
-
-The [Recording baseline](results/diagnostics/recording.md) covers the same 31 clips. It supplies the x264 medium controls for comparing future candidates on measured bitrate.
-
-The [mac-recording candidate](presets/mac-recording.json) keeps the 40-frame lookahead and one-B limit from `mac-v1`. It enables B-picture Intra8×8, Hadamard scoring for intra directions and RMS costs for paired motion. For P_Skip trials it uses the full RDO bit price from QP 20. Use `--preset mac-recording` with the original Recording controls.
-
-The [single-slice diagnostic](results/diagnostics/protocol.md) compares wmedia, rusty_h264, OpenH264 and the x264 CLI under matched I/P constraints. The same guide covers non-timed replay of four-slice streams with picture, motion and budget counters.
-
-The [frozen Apple M1 evaluation](results/freeze1/README.md) ([中文报告](results/freeze1/README.zh.md)) covers all 10 regression and 21 development clips. On the [eight validation inputs](results/freeze1/validation/README.md) ZeroLatency passed 2/8. Both Live candidates passed 1/8. Recording remains a replay control. Keep the six final test inputs sealed until Recording iteration is complete.
-
-Use `tracks.py --preset mac-v1` to reproduce ZeroLatency R15, Live R25 and Recording R20. The [mac-lean comparison](results/freeze1/lean/README.md) supplies a second Live preset. Its ZeroLatency variant missed a fixed speed gate and was excluded from validation. Unset other benchmark overrides first.
-
-The [R25 Live comparison](results/r25/README.md) passed all six fixed clips on Apple M1, including the camera720 repeat at 8 Mbps. Only one of four selected development clips passed all checks.
-
-See the [Apple M1 track summary](results/r23/README.md) for the fixed-set gaps by metric, the R23 CABAC comparison and the two CDEF Dance repeats.
-
-The [R24 Live comparison](results/r24/README.md) covers quadrant RMS motion costs. All six fixed quality curves pass, with a camera720 speed miss on repeat and two speed misses on CDEF Dance.
-
-The [development baseline](results/development/README.md) measures Live and Recording at the locked rates and lengths. The [motion experiments](results/motion/README.md) include verified ZeroLatency quality and paired timing sweeps.
-
-Use `python3 tools/compare_builds.py CONTROL CANDIDATE` to compare two release binaries that should produce identical streams. Build each with the `rayon` feature. The driver checks the six locked regression inputs, applies one fixed configuration per mode and rejects any candidate or control hash that differs from the decoded quality archive. By default it runs three alternating pairs at each screening point. Add `--all-points` for all four rates or `--mode live` for one track. See the [R7 results](results/r7/README.md) and use [the external comparisons](results/tracks_protocol.md) for acceptance.
-
-[Select, prepare and verify benchmark inputs](datasets/README.md) · [中文](datasets/README.zh.md).
-Edit [wmedia-bench.csv](datasets/wmedia-bench.csv) and generate [wmedia-bench.lock.csv](datasets/wmedia-bench.lock.csv) with `tools/corpus.py process`. Limit media operations to the intended clips or splits. For development use `--split dev` or `--split regression`. Audit validation using the archived tables.
-
-See the [P2.6 protocol](results/tracks_protocol.md) for ZeroLatency, Live and Recording comparisons. The [adaptive B-picture review](results/b_review.md) includes commands for the optional `aq-b` configuration. The [P-picture search review](results/anchor_review.md) compares the new High motion candidates with both earlier paths.
-
-The [P2.7 review](results/tree_review.md) covers `--tools aq-tree` and the spatial AQ control. Use `aq-tree-b` to combine the two experiments. For packet accounting pass `--mb-tree` and optionally `--b-frames` to `tools/picture_cost.py`. Use `tools/tool_cost.py` to time two tool sets on the same binary against their verified midpoint hashes.
-
-The [RDO and prediction review](results/rdo_review.md) compares the buffered tools. The [P-picture follow-up](results/anchor_rdo_review.md) covers QP stability, partition transforms and reference structure. The [two-reference review](results/dual_review.md) covers P reference selection, group planning, anchor allocation and Live skip checks. Append `-b`, `-b2` or `-b3` for an optional B group limit, then optionally `-rdo` and `-angles` in that order. For example, `--tools aq-tree-b-rdo-angles` combines both AQ stages, up to one B picture, RDO and directional intra search.
-
-The [coefficient review](results/coeff_review.md) reports 8×8 quantization and CABAC residual statistics. The [partition and concurrency review](results/partition_review.md) covers split motion, reference B groups, parallel analysis and disposable pictures. The [policy review](results/policy_review.md) includes the Live game policy, B offsets, search limits and scheduled B dependencies. The following overrides apply only to the benchmark's `--track` command. Use command-local variables so that a later baseline run starts with defaults. The driver logs overrides to stderr.
-
-The [scroll search review](results/scroll_review.md) covers long vertical motion and static bands. The [P-picture intra probe review](results/intra_probe_review.md) includes the combined Live configuration, activation trade-offs and paired timings. Keep the same environment for quality and timing runs. The report rejects any timed wmedia stream with a different hash.
-
-The [Live cadence and startup review](results/cadence_review.md) measures the cost of near-repeats and the effect of reserving credit for motion in the first GOP.
-
-The [Windows veryfast comparison](results/windows_veryfast.md) gives build and benchmark commands. The [chroma and subpixel follow-up](results/windows_chroma.md) compares the previous native build with the updated portable and native executables on the same inputs. The [AVX2 edge filtering and integer search report](results/windows_simd.md) separates individual kernel speedups from encoding throughput. The [CABAC and transform measurements](results/windows_cabac.md) cover batched arithmetic output, partition reconstruction and AVX2 8×8 transforms.
-
-The [Windows AVX2 review](results/windows_motion.md) compares fractional motion kernels and checks sensitivity to the search cutoff. For supplemental I420 clips, the Rust driver accepts a positive rational frame rate directly, for example `wmedia_bench --track live aq 8000000 1280x720@24000/1001 120 input.yuv`. Each input frame advances the clock by 1001/24000 seconds. The driver reads the given frame count without resampling. Bare `720` and `1080` still mean 60 Hz. Run in a scratch directory because each invocation replaces the stream and timing files. The Python comparison tool `tools/tracks.py` also accepts rational frame rates through `--format WIDTHxHEIGHT@NUM/DEN`.
-
-For buffered encodes, the last column in `latency.csv` is `slice_qp`. It records the accepted slice QP after any VBV retries, before macroblock AQ deltas. Use `pts` to join packets to display-order source statistics.
-The [Live motion comparison](results/r8/README.md) tests the unrounded predictor and P_Skip comparison at coarse macroblock QPs on the six regressions and three native development inputs. The same candidate passed all three quality checks on 9 of 21 native development clips, up from 7 in the historical baseline. Throughput for this candidate remains open.
-
-The [R9 buffered comparison](results/r9/README.md) measures quarter-sample refinement, disposable B-picture deblocking and Live contrast AQ together. It also isolates the NEON 8×8 inverse transform on identical streams. The report includes independent repeats of marginal speed results.
-
-The [R10 slice balancing comparison](results/r10/README.md) estimates work from IDR texture and adjusts slice heights. It records the quality changes, paired throughput and tail latency against uniform slices, and independent comparisons with x264 veryfast and OpenH264.
-
-The [R11 chroma filter comparison](results/r11/README.md) checks 88 bitstreams, repeats paired measurements at eight points and compares six points with external encoders. It also breaks down the camera quality gap by plane and picture type.
-
-The [R12 temporal direct comparison](results/r12/README.md) measures Live and Recording quality, the Live speed ladder and independent repeats. The paired tests isolate the cost of reusing B predictions across partition shapes.
-
-The [R13 throughput comparison](results/r13/README.md) verifies 88 streams and repeats 30 speed decisions. It includes paired encoder builds and independent comparisons with OpenH264, x264 veryfast and x264 medium.
-
-The [R14 ZeroLatency comparison](results/r14/README.md) measures QP-dependent motion search and full-edge luma deblocking. It includes paired implementation trials, a decoded quality sweep and independent speed repeats.
-
-The [R15 comparison](results/r15/README.md) verifies 88 unchanged streams after packing chroma and reusing motion scores. It covers all three fixed speed ladders on Apple M1, a second full ZeroLatency sweep, selected development inputs and additional measurements near the speed threshold.
-
-The [R16 Live comparison](results/r16/README.md) measures scene cuts, shorter prediction intervals and buffer recovery on the fixed ladder and the locked development set. It includes individual rate and quality changes on Zero AD.
-
-The [R17 Live comparison](results/r17/README.md) checks the stationary-band threshold on 109 streams. It repeats 17 speed points, compares the two builds on Zero AD and measures the affected Ohka Art point at its native frame rate.
-
-The [R18 directional prediction comparison](results/r18/README.md) measures full 8×8 Hadamard scoring in Live and Recording. It includes a breakdown of Recording quality by picture type and color plane.
-
-The [R19 reference search comparison](results/r19/README.md) evaluates the older P reference on Recording and selected Live clips.
-
-The [R20 direct prediction experiment](results/r20/README.md) compares spatial and temporal prediction on matching B slices and tests their selection in Recording.
-
-The [R21 Live experiment](results/r21/README.md) compares additional search on every coarse P picture with restricting it to future anchors of B groups. It includes both timing sweeps and the rejected configuration.
-
-The [R22 Live experiment](results/r22/README.md) checks B-picture allocation, including a failed CDEF Dance speed repeat and an independent comparison of prediction reuse.
-
-For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It records the accepted slice QP after any VBV retries, before macroblock AQ deltas. Use `pts` to join packets to display-order source statistics.
-
-`--track` rejects unknown `WMEDIA_BENCH_*` variables. Run archived commands with the revision named in the report.
+These overrides apply only to the `--track` command, which logs them to stderr and rejects unknown `WMEDIA_BENCH_*` names. Set them for a single command so a later baseline starts from the defaults. Keep them identical for quality and timing runs.
 
 | Variable | Value |
 |---|---|
-| `WMEDIA_BENCH_DISPOSABLE_REPEAT` | Recording CRF with reordered RDO. Use non-reference P pictures for [intermittent repeats](results/development/README.md#non-reference-p-pictures-for-intermittent-motion). Try `4,9` for minimum motion and QP increase. Off when unset |
+| `WMEDIA_BENCH_DISPOSABLE_REPEAT` | Recording CRF with reordered RDO. Use non-reference P pictures for [intermittent repeats](research/common/rate_allocation.md#repeated-pictures). Try `4,9` for minimum motion and QP increase. Off when unset |
 | `WMEDIA_BENCH_LIVE_MOTION_RUN` | Reconsider the moving-scene thresholds inside a quiet Live GOP after 1–10 consecutive preview changes above the motion floor. Requires reordered RDO. Off when unset |
 | `WMEDIA_BENCH_MOTION_FLOOR` | Exclusive lower bound on mean preview change on both sides of a B picture in Recording and moving Live GOPs, default 1 |
 | `WMEDIA_BENCH_REPEAT_FEEDBACK` | `min_change,repeat_qp,recovery_frames[,disposable]` for Live ABR with RDO. With B pictures, `6,6,60,disposable` keeps near-repeats out of the reference chain. Unset disables it |
 | `WMEDIA_BENCH_LIVE_STARTUP` | `min_change,max_qp_delta[,detail_percent]` for initial Live ABR allocation with RDO. Try `12,16,200`. Unset disables it |
 | `WMEDIA_BENCH_LIVE_RESIDUAL` | `1` also estimates the initial QP increase from compensated prediction error. Requires `WMEDIA_BENCH_LIVE_STARTUP` and temporal AQ. |
-| `WMEDIA_BENCH_LIVE_IDR_BUDGET` | `1` adjusts the trial QP of each Live ABR IDR using detail, likely reuse and current buffer credit. Requires RDO. See the [quality comparison](results/diagnostics/search.md#budget-live-refresh-pictures). |
+| `WMEDIA_BENCH_LIVE_IDR_BUDGET` | `1` adjusts the trial QP of each Live ABR IDR using detail, likely reuse and current buffer credit. Requires RDO. See the [quality comparison](research/common/rate_allocation.md#bits-for-the-idr). |
 | `WMEDIA_BENCH_LIVE_TRANSITIONS` | `1` enables settled scene cuts, shorter prediction intervals and motion-dependent QP changes with Live RDO. `credit` also suppresses the motion increase if more than 65% credit would remain after an IDR-sized packet. Unset disables it |
 | `WMEDIA_BENCH_LIVE_STILL_MISSES` | Allowed changed samples per 256-sample band after four near-static steps at low buffer credit. Requires reordered Live RDO. Try `40`. Unset preserves the usual threshold |
 | `WMEDIA_BENCH_INTRA_SATD` | Set to `1` with `-angles` to score Intra4×4 and Intra8×8 directions with Hadamard costs. |
@@ -132,15 +70,15 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_INTER8_RATE` | P-picture 8×8 luma trellis weight in sixteenths of the RDO price. Zero disables the trellis. Append `,local` to a nonzero weight to reduce it in low-variance 8×8 regions for both transform sizes. Requires RDO. |
 | `WMEDIA_BENCH_INTRA_TRELLIS` | Set to `1` for local CABAC pricing on 4×4 and 8×8 intra luma in High RDO. The final mode comparison retains the normal bit price. |
 | `WMEDIA_BENCH_B_TRELLIS` | Set to `1` to apply inter luma trellis pricing to B pictures with RDO and a nonzero `INTER8_RATE`. Includes 4×4 blocks when `INTER4_TRELLIS=1`. |
-| `WMEDIA_BENCH_INTER4_TRELLIS` | `1` also prices nonempty 4×4 P inter blocks with the same nonzero `INTER8_RATE`. See [Recording results](results/diagnostics/trellis.md). |
+| `WMEDIA_BENCH_INTER4_TRELLIS` | `1` also prices nonempty 4×4 P inter blocks with the same nonzero `INTER8_RATE`. See [Recording results](research/common/mode_decision.md#trellis-on-p-pictures). |
 | `WMEDIA_BENCH_CAVLC_I16` | ZeroLatency with mode decision. Try `2` to select Intra16x16 on smooth blocks. Unset keeps Intra4x4 |
 | `WMEDIA_BENCH_INTER_PRICES` | Baseline/Main early skip QP discount, vector bit price cap and 4×4 residual price in sixteenths. Defaults to `0,12,16` |
 | `WMEDIA_BENCH_ABR` | Soft feedback QP ceiling, release credit percentage, percentage points per QP step and recovery frames. Append `,overshoot` to `43,60,6,60` for a larger response to heavy packets or `,qstep` for a smoothed inter rate estimate |
 | `WMEDIA_BENCH_COARSE` | ZeroLatency coarse-QP vector price cap and quadratic skip growth. Try `24,6` |
 | `WMEDIA_BENCH_SPARSE_HINTS` | Set to `1` to screen strip translations with a 16-sample subset before the 256-sample comparison. Off by default. |
 | `WMEDIA_BENCH_PARTITION_NEIGHBORS` | Set to `1` to share unrounded neighbouring motion vectors across detailed P partitions. Already active in High. |
-| `WMEDIA_BENCH_PROJECTED` | Set to `1` to verify the combined axial subpixel minima, best axis and predictor with full SAD. Use `gradient` to add a [joint gradient estimate](results/live_balanced/gradient/README.md) when the best axis wins. |
-| `WMEDIA_BENCH_DC_PENALTY` | Set to `1` to penalize 8×8 luma bias in the P motion shortlist or `0` to disable it. The [live-refined preset](results/live_balanced/dc/README.md) combines this with gradient refinement on top of `live-balanced`. |
+| `WMEDIA_BENCH_PROJECTED` | Set to `1` to verify the combined axial subpixel minima, best axis and predictor with full SAD. Use `gradient` to add a [joint gradient estimate](research/windows/live_and_zero_latency.md#更准的亚像素搜索) when the best axis wins. |
+| `WMEDIA_BENCH_DC_PENALTY` | Set to `1` to penalize 8×8 luma bias in the P motion shortlist or `0` to disable it. The [live-refined preset](research/windows/live_and_zero_latency.md#更准的亚像素搜索) combines this with gradient refinement on top of `live-balanced`. |
 | `WMEDIA_BENCH_PARTITION_PROBE` | Local 8×8 motion search thresholds, e.g. `16,6,2`. Probe above 16 estimated bits or above 6 bits and twice the cheapest quadrant SATD. Unset probes all detailed quadrants |
 | `WMEDIA_BENCH_MOVING_SKIP` | ZeroLatency nonzero P_Skip checks. Use `80,6,145,64` for the default luma MSE scale, 4×4 peak, energy and chroma MSE scale. See `MovingSkip` for units. Off when unset |
 | `WMEDIA_BENCH_RESIDUAL_SKIP` | Set to `1` to check quantized residuals before motion search in a stationary run of ZeroLatency skips. Applies only to uncropped blocks with inferred zero motion at QP below 46 |
@@ -149,7 +87,7 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_ZERO_MVD_QP` | Minimum macroblock QP (0–51) to include the original whole-block predictor in High P mode decision when the inferred P_Skip vector is zero. Off when unset |
 | `WMEDIA_BENCH_STRUCTURAL_RDO` | Contrast normalization of reconstructed luma AC error, 0 (default) to 16 (full weight). Requires RDO |
 | `WMEDIA_BENCH_TEMPORAL_SEED` | Trace P search seeds through the queued motion fields. `1` follows the current block. `3` also tries the right and lower neighbours on unresolved blocks. Requires temporal AQ. |
-| `WMEDIA_BENCH_TREE_ALLOCATION` | Set to `log` for [logarithmic allocation](results/diagnostics/allocation.md) with two QP steps per doubling of effective dependency. [Recording](results/diagnostics/recording-tree.md) also tracks colocated flat blocks and smooths the offsets across neighbours. Recording CRF weighs prediction errors against the nominal quantization step. Adds three to picture offsets in Recording CRF and two elsewhere. Set to `visibility` to weight both local and inherited demand with 8×8 contrast and use 2.5 QP steps per doubling. Live prices 87% of that demand. Requires temporal AQ. Unset keeps the original three thresholds. |
+| `WMEDIA_BENCH_TREE_ALLOCATION` | Set to `log` for [logarithmic allocation](research/common/rate_allocation.md#a-logarithmic-scale) with two QP steps per doubling of effective dependency. [Recording](research/common/rate_allocation.md#flat-areas-and-smoothing) also tracks colocated flat blocks and smooths the offsets across neighbours. Recording CRF weighs prediction errors against the nominal quantization step. Adds three to picture offsets in Recording CRF and two elsewhere. Set to `visibility` to weight both local and inherited demand with 8×8 contrast and use 2.5 QP steps per doubling. Live prices 87% of that demand. Requires temporal AQ. Unset keeps the original three thresholds. |
 | `WMEDIA_BENCH_BALANCE_SLICES` | Set to `1` to choose row boundaries by sampled IDR texture. Keeps the configured number of worker bands. Off when unset |
 | `WMEDIA_BENCH_MERGE_SKIPPED_SLICES` | Set to `1` to combine adjacent all-skip P bands into one slice at packet assembly. The configured number of slices still determines the parallel work partition. Off when unset |
 | `WMEDIA_BENCH_CONTRAST_AQ` | Set to `1` for larger spatial QP offsets on slices with sustained contrast. Requires variance AQ |
@@ -182,8 +120,6 @@ For all three wmedia modes, the last column in `latency.csv` is `slice_qp`. It r
 | `WMEDIA_BENCH_LIVE_BUDGET_US` | Positive Live receive budget in microseconds, off by default |
 
 Timed feedback is diagnostic only. `reduced_search_pictures` counts outputs under a smaller search cap, including pictures that might never need a diamond search. Timing can change the bitstream. Keep these runs separate from fixed-policy hash checks.
-
-Private codec comparison harness. Requires external `x264` and `ffmpeg` executables on PATH. VMAF is optional and detected from FFmpeg's filter list. No reference codec is linked into the Rust libraries.
 
 ## Run
 
@@ -236,7 +172,7 @@ Append a slice count after the directory to exercise High with all coding tools,
 
 ## Quality at common bitrates
 
-A change to rate control can shift the measured bitrate range and therefore the quality interval used for BD-rate. Compare two builds directly as a second check. Start with two complete [track quality CSVs](results/tracks_protocol.md) that use the same clips, windows, ladder, metric versions and pinned control rows.
+A change to rate control can shift the measured bitrate range and therefore the quality interval used for BD-rate. Compare two builds directly as a second check. Start with two complete [track quality CSVs](research/protocols/tracks_protocol.md) that use the same clips, windows, ladder, metric versions and pinned control rows.
 
 For ZeroLatency and Live, check quality at the same requested bitrate first. Each row reports the percentage of target used by the control and both builds, followed by new minus old PSNR, SSIM in dB and VMAF. A saturated SSIM has no finite dB difference. Use `--curves` to pair the two builds for interpolation at common measured bitrates. This labels the older stream as `reference` in a separate diagnostic file.
 
@@ -254,7 +190,7 @@ python3 "$B/tools/quality_delta.py" recording old-rec/quality.csv new-rec/qualit
 
 Use `--shared-quality` when the builds cover different parts of the control curve. It fits each curve on its original samples and integrates all three over the same quality interval for each clip and metric. The output includes the interval, the percentage of the control's quality span it covers, and the BD-rates for old versus control, new versus control and new versus old. For example, moving from 50% to 20% excess rate saves 20% of the old stream's bits on that interval. Missing overlap or an invalid curve yields `n/a`. Keep the original two-curve scores for the acceptance gate.
 
-`track_bd --quality-delta` reports the candidate's mean quality change over the shared log-bitrate interval in PSNR dB, SSIM dB and VMAF points. Positive values favour the candidate. The tool interpolates quality as a function of log bitrate with shape-preserving cubics. It requires four or more strictly monotone points on each curve and reports `n/a` for invalid curves or no interval in common. Always inspect the measured rate ranges too. The [track gates](results/tracks_protocol.md) continue to use the default BD-rate calculation.
+`track_bd --quality-delta` reports the candidate's mean quality change over the shared log-bitrate interval in PSNR dB, SSIM dB and VMAF points. Positive values favour the candidate. The tool interpolates quality as a function of log bitrate with shape-preserving cubics. It requires four or more strictly monotone points on each curve and reports `n/a` for invalid curves or no interval in common. Always inspect the measured rate ranges too. The [track gates](research/protocols/tracks_protocol.md) continue to use the default BD-rate calculation.
 
 `--by-content` gives each work one vote. It averages the measured-rate differences across the supplied windows and resolutions of each locked `content_id`, then reports the median across works. Supply `--manifest "$B/datasets/motion-dev.csv"` for the motion supplement. A missing metric in any window leaves that work out of that metric only. Check `valid_contents` against `contents`. The two omission columns show the range of medians after leaving out any one valid work. This measures sensitivity to individual works within the sample. It cannot estimate performance on unseen material. The clip-level gates still apply separately.
 
@@ -283,7 +219,7 @@ python3 "$B/tools/quality_delta.py" recording target/medium.csv target/medium-of
   --control-effect target/release/examples/track_bd
 ```
 
-Positive BD-rate means disabling the tool cost bits at equal quality. The original CSV can also be a complete paired quality sweep. Only its reference observations enter the curves. The second CSV must contain exactly the corresponding reference points, with four or more per window. For Live, repeat any extra low point with `--half-rate` on the same development input and include it on both sides. Keep the ordinary reference fixed in the track scorecard. `--no-mbtree` is restricted to Live and Recording reference quality runs, excludes the validation and test splits, and keeps the preset's B settings. See [Recording tool sensitivity](results/diagnostics/tool-sensitivity.md).
+Positive BD-rate means disabling the tool cost bits at equal quality. The original CSV can also be a complete paired quality sweep. Only its reference observations enter the curves. The second CSV must contain exactly the corresponding reference points, with four or more per window. For Live, repeat any extra low point with `--half-rate` on the same development input and include it on both sides. Keep the ordinary reference fixed in the track scorecard. `--no-mbtree` is restricted to Live and Recording reference quality runs, excludes the validation and test splits, and keeps the preset's B settings. See [Recording tool sensitivity](research/common/mode_decision.md#which-tools-matter-in-x264).
 
 To compare the tool's effect in **both** encoders, integrate all four rate curves over one quality interval per metric. Use two paired tables with the same original control. The second supplies the changed wmedia observations. A third, reference-only sweep supplies the changed control.
 
@@ -313,7 +249,7 @@ The two supplemental files must cover the same clips. They may cover a subset of
 
 ## Rate convergence and allocation checks
 
-Both examples take 300 packed 352×288 I420 frames at 30 fps. See the [P2.1 review](results/p21_review.md) for public inputs, measured results and limitations.
+Both examples take 300 packed 352×288 I420 frames at 30 fps. `foreman.yuv` is one of the [regression inputs](research/protocols/regression_inputs.md).
 
 ```sh
 cargo run --release --locked -p wmedia_bench --example allocations -- foreman.yuv
@@ -327,13 +263,13 @@ ffmpeg -v error -xerror -err_detect explode -i target/soak/stream.264 -fps_mode 
 
 ## Frame comparisons
 
-For each wmedia run, `latency_<qp>.csv` records the frame index, encode time in nanoseconds, packet size in bytes, PTS, DTS and IDR flag. The harness checks timestamps and random access against the configured GOP. For implementation changes, compare all fields except elapsed time along with the elementary stream and the reconstructed frames. See [P2.3 profiling and DSP dispatch](results/p23_review.md) for comparison commands and [P2.4.1 NEON](results/p241_review.md) for paired scalar and vector measurements.
+For each wmedia run, `latency_<qp>.csv` records the frame index, encode time in nanoseconds, packet size in bytes, PTS, DTS and IDR flag. The harness checks timestamps and random access against the configured GOP. For implementation changes, compare all fields except elapsed time along with the elementary stream and the reconstructed frames. See the [kernel notes](research/mac/kernels.md#which-kernels-matter) for what these comparisons showed.
 
 ## Coding tool probes
 
 Use `--probe TOOLS QP` in place of `--inter` for a single wmedia measurement. The probe checks reconstruction with FFmpeg, logs the selected configuration and writes the same metrics without running x264 or fitting a curve. The cumulative settings are `baseline`, `cabac`, `subpel`, `modes` and `aq`.
 
-Use `--inter --tools TOOLS` for a sweep. The x264 control stays on the original Baseline configuration to isolate changes in wmedia. An optional tool set after the input file selects the same configuration for `soak`. See the [P2.2 measurements](results/p22_review.md).
+Use `--inter --tools TOOLS` for a sweep. The x264 control stays on the original Baseline configuration to isolate changes in wmedia. An optional tool set after the input file selects the same configuration for `soak`.
 
 ```sh
 target/release/wmedia_bench --probe modes 30 target/modes30 352 288 30 300 foreman.yuv
@@ -343,7 +279,7 @@ cargo run --release --locked -p wmedia_bench --example soak -- target/soak-aq fo
 
 ## High profile diagnostics
 
-Prefix `--inter --tools aq` or `--probe aq` with `--high N` for N row slices and an equal x264 thread budget. For sweeps, the optional `--preset superfast|veryfast|faster` immediately after the count selects the external reference. The default is veryfast. See the [Mac protocol](results/mac_protocol.md).
+Prefix `--inter --tools aq` or `--probe aq` with `--high N` for N row slices and an equal x264 thread budget. For sweeps, the optional `--preset superfast|veryfast|faster` immediately after the count selects the external reference. The default is veryfast.
 
 ```sh
 target/release/wmedia_bench --high 4 --inter --tools aq --qps 22,27,32,37 target/high 1920 1080 60 120 game1080.yuv
@@ -364,9 +300,9 @@ cargo run --release --locked -p wmedia_bench --example soak -- target/soak-high 
 
 Use `--encode-only TOOLS QP` in place of `--probe TOOLS QP` with a packed I420 file. This reads the specified number of frames directly, checks packet timing and flags, writes Annex B and a latency CSV, and prints send-through-receive fps. It skips source staging, reconstruction output, external tools and metrics. Check the output against a separate verified probe before interpreting the timing.
 
-The [Mac screen driver](results/mac_screen.py) times both command-line processes from launch to exit, including input reads and stream writes. It requires Python 3 and x264 on PATH. Use the six [protocol inputs](results/mac_protocol.md) named `game720.yuv`, `game1080.yuv` and likewise for `camera` and `screen`.
+The [Mac screen driver](tools/mac_screen.py) times both command-line processes from launch to exit, including input reads and stream writes. It requires Python 3 and x264 on PATH. Use the six [protocol inputs](research/protocols/regression_inputs.md) named `game720.yuv`, `game1080.yuv` and likewise for `camera` and `screen`.
 
 ```sh
 cargo build --release --locked -p wmedia_bench
-python3 crates/wmedia_bench/results/mac_screen.py target/release/wmedia_bench target/inputs target/screen
+python3 crates/wmedia_bench/tools/mac_screen.py target/release/wmedia_bench target/inputs target/screen
 ```
