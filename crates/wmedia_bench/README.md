@@ -18,7 +18,7 @@ Every point needs at least 90% of the reference throughput on the same machine. 
 
 * **Threads.** By default both sides may use the whole machine. `--workers N`, `--slices N` and `--x264-threads auto|N` change one setting at a time. The drivers pass the first two to the Rust driver as `WMEDIA_BENCH_WORKERS` and `WMEDIA_BENCH_SLICES`. `--execution fixed4` selects the older protocol with four workers and a 60-frame GOP.
 * **Presets.** `--preset NAME` loads a file from [presets](presets). The drivers reject other `WMEDIA_BENCH_*` settings while a preset is active. [mac-dev4](presets/mac-dev4.json) is the CLI default for Live and Recording on Apple Silicon.
-* **Inputs.** `--split dev` or `--split regression` selects locked clips. Run the [seven continuous windows](datasets/gop-dev.csv) separately. Keep the six final test clips sealed.
+* **Inputs.** `--split dev` or `--split regression` selects locked clips. Repeat `--clip NAME` to [run only some of them](datasets/README.md#pick-clips-for-a-run). Keep the six final test clips sealed.
 * **Other formats.** `tracks.py --format WIDTHxHEIGHT@FPS` accepts exact rates such as `24000/1001`. The Rust driver takes them directly, for example `wmedia_bench --track live aq 8000000 1280x720@24000/1001 120 input.yuv`. Bare `720` and `1080` mean 60 Hz. Each run replaces the stream and timing files, so use a scratch directory.
 
 The comparison with [rusty_h264](research/protocols/single_slice.md#compare-all-three-tracks-to-rusty_h264) and the [single-slice test](research/protocols/single_slice.md) are separate diagnostics.
@@ -192,7 +192,7 @@ Use `--shared-quality` when the builds cover different parts of the control curv
 
 `track_bd --quality-delta` reports the candidate's mean quality change over the shared log-bitrate interval in PSNR dB, SSIM dB and VMAF points. Positive values favour the candidate. The tool interpolates quality as a function of log bitrate with shape-preserving cubics. It requires four or more strictly monotone points on each curve and reports `n/a` for invalid curves or no interval in common. Always inspect the measured rate ranges too. The [track gates](research/protocols/tracks_protocol.md) continue to use the default BD-rate calculation.
 
-`--by-content` gives each work one vote. It averages the measured-rate differences across the supplied windows and resolutions of each locked `content_id`, then reports the median across works. Supply `--manifest "$B/datasets/motion-dev.csv"` for the motion supplement. A missing metric in any window leaves that work out of that metric only. Check `valid_contents` against `contents`. The two omission columns show the range of medians after leaving out any one valid work. This measures sensitivity to individual works within the sample. It cannot estimate performance on unseen material. The clip-level gates still apply separately.
+`--by-content` gives each work one vote. It averages the measured-rate differences across the supplied windows and resolutions of each locked `content_id`, then reports the median across works. A missing metric in any window leaves that work out of that metric only. Check `valid_contents` against `contents`. The two omission columns show the range of medians after leaving out any one valid work. This measures sensitivity to individual works within the sample. It cannot estimate performance on unseen material. The clip-level gates still apply separately.
 
 ### Repeating the control
 

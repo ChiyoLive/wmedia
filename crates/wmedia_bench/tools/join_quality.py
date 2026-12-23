@@ -80,12 +80,13 @@ def main(argv=None):
     parser.add_argument("--mode", action="append", choices=tracks.MODES)
     parser.add_argument("--manifest", type=Path, default=tracks.DEFAULT,
                         help="locked input manifest used for these quality runs")
+    parser.add_argument("--clip", action="append", help="join only these clips, default the whole split")
     parser.add_argument("--validation", action="store_true", help="validation only, default regression plus dev")
     parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
     parser.add_argument("--controls", type=Path, help="quality.csv for --side candidate runs")
     args = parser.parse_args(argv)
     splits = ("validation",) if args.validation else ("regression", "dev")
-    manifest = scorecard.inputs(splits, args.manifest)
+    manifest = scorecard.inputs(splits, args.manifest, args.clip)
     if not manifest:
         parser.error("no clips in the selected splits")
     folder = args.directory

@@ -204,6 +204,7 @@ def main():
     p.add_argument("preset", choices=PRESETS)
     p.add_argument("--control", type=Path, required=True)
     p.add_argument("--manifest", type=Path, default=tracks.DEFAULT)
+    p.add_argument("--clip", action="append", help="compare only these clips, default all development inputs")
     p.add_argument("--root", type=Path, default=corpus.cache_root())
     p.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
     p.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
@@ -212,7 +213,7 @@ def main():
     p.add_argument("--busy-retries", type=int, default=0)
     args = p.parse_args()
     splits = ("regression", "dev")
-    manifest = scorecard.inputs(splits, args.manifest)
+    manifest = scorecard.inputs(splits, args.manifest, args.clip)
     if not manifest or args.busy_retries < 0:
         p.error("need development inputs and non-negative retries")
     candidates = baseline(args.baseline, args.mode, manifest)
@@ -220,7 +221,7 @@ def main():
              Path(__file__), Path(tracks.__file__), Path(shutil.which("ffmpeg") or "ffmpeg")]
     pin(args.directory / "points", [args.mode, args.preset], files)
     sources = {s[0].stem: s for split in splits if any(r["split"] == split for r in manifest.values())
-               for s in tracks.locked_inputs(split, args.root.expanduser(), manifest=args.manifest)}
+               for s in tracks.locked_inputs(split, args.root.expanduser(), manifest.keys(), manifest=args.manifest)}
     keys = sorted(candidates, key=lambda k: (k[1], -k[2]))
     verified = verify(args, sources, candidates, keys)
     if args.time:

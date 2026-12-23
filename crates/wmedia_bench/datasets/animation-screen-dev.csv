@@ -1,3 +1,0 @@
-clip_id,group_id,content_id,split,category,tags,provider,source_id,format_id,license,source_quality,start_time_ms,frame_count,sample_fps,crop,rotate,scale,width,height,fps,pixel_format
-glass-half,blender-glass-half,glass-half,dev,animation,short-film,aom,b1_syn/GlassHalf_1920x1080p_24p_8bit_420.y4m,,CC-BY-4.0,unknown,0,120,,,0,none,1920,1080,24,yuv420p
-scene-composition,scene-composition,scene-composition,dev,screen,desktop,aom,b2_scc/SceneComposition_1.y4m,,CC-BY-SA-4.0,unknown,0,120,,,0,none,1920,1080,15,yuv420p

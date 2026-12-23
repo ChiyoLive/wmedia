@@ -27,10 +27,13 @@ FIELDS = ("mode,group,clip,content_id,category,width,height,fps,frames,points,ve
           "future_frames,gop_frames").split(",")
 
 
-def inputs(splits, manifest=tracks.DEFAULT):
+def inputs(splits, manifest=tracks.DEFAULT, clips=None):
     """Use the manifest as the denominator even when a clip has no output."""
     pinned = tracks.locked_rows(manifest)
-    return {k: r for k, r in pinned.items() if r["split"] in splits}
+    rows = {k: r for k, r in pinned.items() if r["split"] in splits and (not clips or k in clips)}
+    if missing := set(clips or ()) - rows.keys():
+        raise ValueError(f"clips outside selected split: {', '.join(sorted(missing))}")
+    return rows
 
 
 def group(row):
@@ -227,6 +230,7 @@ def main():
     parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
     parser.add_argument("--mode", action="append", choices=tracks.MODES)
     parser.add_argument("--manifest", type=Path, default=tracks.DEFAULT)
+    parser.add_argument("--clip", action="append", help="score only these clips, default the whole split")
     parser.add_argument("--split", action="append", required=True, choices=("regression", "dev", "validation"))
     args = parser.parse_args()
     folder = args.directory
@@ -240,7 +244,7 @@ def main():
         summaries.append(speed_rows(quality, curves, records, report.rows(folder / f"{name}-load.csv")))
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(FIELDS)
-    manifest = inputs(args.split, args.manifest)
+    manifest = inputs(args.split, args.manifest, args.clip)
     path = folder / "delay.csv"
     delays = {}
     if path.exists():

@@ -1,5 +1,5 @@
 """Assemble nominal checks, failures and shared controls using synthetic inputs."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 import tempfile
@@ -95,10 +95,11 @@ class JoinTests(unittest.TestCase):
             join.main(args)
             bd.assert_called_once()
 
-    def test_motion_manifest_sets_its_own_denominator(self):
-        manifest = tracks.DEFAULT.with_name("motion-dev.csv")
-        clips = join.scorecard.inputs(("dev",), manifest)
-        args = [str(self.folder), "--manifest", str(manifest), "--mode", "live"]
+    def test_named_clips_set_the_denominator(self):
+        names = ("blue-sky", "shields")
+        clips = join.scorecard.inputs(("dev",), clips=names)
+        self.assertEqual(clips.keys(), set(names))
+        args = [str(self.folder), *(a for n in names for a in ("--clip", n)), "--mode", "live"]
         with redirect_stdout(StringIO()), patch.object(join.subprocess, "run") as bd:
             join.write(self.csv, tracks.HEADER, self.data)
             with self.assertRaisesRegex(ValueError, "wrong quality"):
@@ -114,7 +115,5 @@ class JoinTests(unittest.TestCase):
             bd.assert_called_once()
             rows = list(join.report.rows(self.folder / "quality.csv"))
             self.assertEqual({tuple(r[k] for k in join.KEY) for r in rows}, set(data))
-        with redirect_stderr(StringIO()) as err:
-            with self.assertRaises(SystemExit):
-                join.main([*args, "--validation"])
-            self.assertIn("no clips", err.getvalue())
+        with self.assertRaisesRegex(ValueError, "outside selected split"):
+            join.main([*args, "--validation"])

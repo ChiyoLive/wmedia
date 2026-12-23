@@ -31,22 +31,20 @@ class CorpusTests(unittest.TestCase):
             writer.writerows(rows)
         return load(path, locked=locked)
 
-    def test_motion_extension_is_separate_development_material(self):
-        main = load(DEFAULT.with_suffix(".lock.csv"), locked=True)
-        manifest = DEFAULT.with_name("motion-dev.csv")
-        extra = load(manifest.with_suffix(".lock.csv"), locked=True)
-        corpus.check_pair(load(manifest), extra)
+    def pick(self, *names):
+        """Split the locked corpus into the named clips and the rest."""
+        rows = load(DEFAULT.with_suffix(".lock.csv"), locked=True)
+        return {k: rows.pop(k) for k in names}, rows
+
+    def test_motion_clips_are_independent_development_material(self):
+        extra, main = self.pick("blue-sky", "shields", "crowd-run", "ducks")
         self.assertEqual({r["split"] for r in extra.values()}, {"dev"})
-        self.assertEqual(len(extra), 4)
         self.assertEqual(len({r["content_id"] for r in extra.values()}), 3)
         for key in ("clip_id", "content_id", "group_id", "source_id", "source_sha256", "pixel_sha256"):
             self.assertTrue({r[key] for r in extra.values()}.isdisjoint(r[key] for r in main.values()), key)
 
     def test_camera_check_uses_independent_native_development_clips(self):
-        manifest = DEFAULT.with_name("camera-dev.csv")
-        camera = load(manifest.with_suffix(".lock.csv"), locked=True)
-        corpus.check_pair(load(manifest), camera)
-        self.assertEqual(len(camera), 4)
+        camera, others = self.pick("kristen-sara", "motorcycle", "riverbed", "world-cup")
         for row in camera.values():
             self.assertEqual((row["split"], row["category"], row["provider"]), ("dev", "camera", "aom"))
             self.assertEqual((row["start_time_ms"], row["frame_count"]), ("0", "120"))
@@ -54,21 +52,15 @@ class CorpusTests(unittest.TestCase):
             self.assertEqual(rate(row["source_fps"]), rate(row["fps"]))
             for dimension in ("width", "height"):
                 self.assertEqual(row[dimension], row["source_" + dimension])
-        others = [DEFAULT, *(DEFAULT.with_name(f"{name}-dev.csv") for name in ("motion", "gop", "animation-screen"))]
-        existing = [r for path in others for r in load(path.with_suffix(".lock.csv"), locked=True).values()]
         for key in ("clip_id", "content_id", "group_id", "source_id", "source_sha256", "pixel_sha256"):
             identifiers = {r[key] for r in camera.values()}
             self.assertEqual(len(identifiers), len(camera), key)
-            self.assertTrue(identifiers.isdisjoint(r[key] for r in existing), key)
+            self.assertTrue(identifiers.isdisjoint(r[key] for r in others.values()), key)
 
     def test_long_gop_windows_are_disjoint_and_stay_in_development(self):
-        main = load(DEFAULT.with_suffix(".lock.csv"), locked=True)
-        manifest = DEFAULT.with_name("gop-dev.csv")
-        extra = load(manifest.with_suffix(".lock.csv"), locked=True)
-        corpus.check_pair(load(manifest), extra)
-        self.assertEqual(len(extra), 7)
+        extra, main = self.pick(*(f"{name}-long" for name in (
+            "cdef-dance", "freedoom", "mini-metro", "shaka-apex", "ileheart-milk-crown", "omuomu", "quizknock")))
         self.assertEqual(len({r["content_id"] for r in extra.values()}), 7)
-        self.assertTrue(extra.keys().isdisjoint(main))
         for row in extra.values():
             self.assertEqual(row["split"], "dev")
             self.assertFalse(row["sample_fps"])
@@ -80,6 +72,10 @@ class CorpusTests(unittest.TestCase):
                 for key in ("split", "content_id", "group_id", "source_id", "width", "height", "fps"):
                     self.assertEqual(row[key], original[key])
                 self.assertGreaterEqual(interval(row)[0], interval(original)[1])
+
+    def test_one_recipe_and_one_lock_hold_every_clip(self):
+        self.assertEqual({p.name for p in DEFAULT.parent.glob("*.csv")},
+                         {DEFAULT.name, DEFAULT.with_suffix(".lock.csv").name})
 
     def test_public_manifests(self):
         main = load(DEFAULT)

@@ -37,7 +37,7 @@ Use the encoded constant frame rate `num/den` and the largest whole number of pi
 
 The test CLI and Rust track harness use `EncodingMode::recommended_keyframe_interval`. The harness checks its settings against the Python calculation. OpenH264 returns the configured intra period. x264 receives `--keyint` and reports the value in its SEI. Quality runs read the Annex B stream independently. Count one first slice per progressive picture, require an initial IDR, bound every IDR gap and check the final partial GOP. ZeroLatency uses the exact period. Live and Recording allow earlier IDRs at cuts and count from the last IDR. Keep closed GOPs and the existing scene-change policy.
 
-Keep the 31 main and four motion windows for short comparisons, including the original longer captures. Add the [seven continuous development windows](../../datasets/README.md#continuous-gop-development-windows) as a separate report. At 60 fps a 120-frame clip contains only one scheduled IDR in all three modes. The 16-second windows cover eight streaming or four recording intervals without repeating input or resetting state. These are further windows from seven of the same works. Keep validation and final test media closed.
+All development clips share one list. Seven of them are [long windows](../../datasets/README.md#long-windows). At 60 fps a 120-frame clip contains only one scheduled IDR in all three modes. The 16-second windows cover eight streaming or four recording intervals without repeating input or resetting state. These are further windows from seven of the same works. Keep validation and final test media closed.
 
 Changing the limit from 60 frames to a fixed time had [its own effect](../common/scene_changes.md#gop-length).
 
@@ -118,9 +118,9 @@ python3 "$B/tools/scorecard.py" "$R" --mode live --split regression --split dev 
 python3 "$B/tools/headroom.py" "$R" > "$R/headroom.csv"
 ```
 
-For the motion or continuous GOP extension, use one directory per manifest, mode and execution policy. Select `M="$B/datasets/motion-dev.csv"` or `M="$B/datasets/gop-dev.csv"`. Run only `--split dev`. Pass `--manifest "$M"` to the quality driver, join, delay, confirmation and scorecard. If the cache differs, also pass `--root "$CACHE"` to the quality driver, delay and confirmation.
+To test only some clips, repeat `--clip NAME` in the quality driver, the join and the scorecard. Drop the splits you do not use. Delay and confirmation follow the joined quality table. Use one directory per selection, mode and execution policy. With a custom cache, pass `--root "$CACHE"` to the quality driver, delay and confirmation.
 
-For Recording and ZeroLatency omit the Live delay probe. Supply `--openh264 "$D/ohbench"` for both ZeroLatency quality stages and confirmation. The planner is restricted to machine-mode regression and development inputs. Use `--clip` to restrict a development rerun. A partial rerun cannot certify a whole split. The join also accepts the historical single `extension.csv`. Never supply the same extension twice.
+For Recording and ZeroLatency omit the Live delay probe. Supply `--openh264 "$D/ohbench"` for both ZeroLatency quality stages and confirmation. The planner is restricted to machine-mode regression and development inputs. A partial run cannot certify a whole split. The join also accepts the historical single `extension.csv`. Never supply the same extension twice.
 
 Keep previously frozen points for like-for-like comparisons. Both Mini Metro Live baselines include 500 kbps. Only the continuous window needs that extension for overlap in the archived quality data. If the planner omits a frozen half-rate point, include it separately with `--clip mini-metro --half-rate` in `extension.csv` before joining. ZeroLatency adds 16 Mbps for Mini Metro and 32 Mbps for Probably Stolen on the original inputs.
 
@@ -168,11 +168,11 @@ target/release/examples/track_bd defaults.csv ip-live.csv ip-recording.csv
 
 ## IDR and inter bytes
 
-Use the verified quality table for one schedule and the same preset, manifest, inputs and worker settings. For the continuous development windows and the four-worker CLI configuration run
+Use the verified quality table for one schedule and the same preset, manifest, inputs and worker settings. For the four-worker CLI configuration run
 
 ```sh
 python3 "$B/tools/picture_cost.py" "$R/quality.csv" --preset mac-dev3 --workers 4 --slices 4 \
-  --split dev --manifest "$B/datasets/gop-dev.csv" --root "$GOP_CACHE" --details > "$R/costs.csv"
+  --split regression --split dev --details > "$R/costs.csv"
 ```
 
-For the machine defaults omit both overrides. For the main set use `--split regression --split dev` and the main manifest and cache. The driver re-encodes each wmedia point and verifies its execution settings and SHA-256 before summing packet lengths by IDR flag. Inter bytes include the B pictures. All Annex B overhead stays with its access unit. Reject incomplete runs and use the original full-stream rates for acceptance.
+For the machine defaults omit both overrides. The tool re-encodes only the clips in the table. The driver re-encodes each wmedia point and verifies its execution settings and SHA-256 before summing packet lengths by IDR flag. Inter bytes include the B pictures. All Annex B overhead stays with its access unit. Reject incomplete runs and use the original full-stream rates for acceptance.

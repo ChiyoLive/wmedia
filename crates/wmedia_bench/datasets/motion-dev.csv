@@ -1,5 +1,0 @@
-clip_id,group_id,content_id,split,category,tags,provider,source_id,format_id,license,source_quality,start_time_ms,frame_count,sample_fps,crop,rotate,scale,width,height,fps,pixel_format
-blue-sky,xiph-blue-sky,blue-sky,dev,camera,pan;foliage,xiph,blue_sky_1080p25.y4m,,unknown,unknown,0,120,,,0,none,1920,1080,25,yuv420p
-shields,xiph-shields,shields,dev,camera,detail;movement,xiph,720p50_shields_ter.y4m,,unknown,unknown,0,120,,,0,none,1280,720,50,yuv420p
-crowd-run,svt-crowd-run,svt-fairytale,dev,camera,crowd;running,xiph,crowd_run_1080p50.y4m,,LicenseRef-SVT-HD,unknown,0,120,,,0,none,1920,1080,50,yuv420p
-ducks,svt-ducks,svt-fairytale,dev,camera,water;birds,xiph,ducks_take_off_420_720p50.y4m,,LicenseRef-SVT-HD,unknown,0,120,,,0,none,1280,720,50,yuv420p
