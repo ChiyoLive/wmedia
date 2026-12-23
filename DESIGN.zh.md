@@ -114,7 +114,7 @@ flowchart TD
 | `wmedia_format` | sans-IO 容器和独立格式映射，MP4、fMP4、FLV，之后 MKV 和 MPEG-TS | core, h264 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
 | `wmedia_audio` | AAC-LC 编码器；之后加入 Opus、AAC 解码和重采样 | core |
-| `wmedia_hw` | 平台硬件后端：VideoToolbox、Media Foundation、WebCodecs | core |
+| `wmedia_hw` | 平台硬件后端：NVENC、D3D11 解码、VideoToolbox、WebCodecs | core |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
 | `wmedia_bench` | 对比 OpenH264、x264 和 FFmpeg 的 benchmark 与质量测试台（不发布） | core, h264, h264_enc |
 
@@ -479,6 +479,7 @@ enc.request_idr()?;
 
 - macOS：VideoToolbox（H.264 编解码）、AudioToolbox（AAC）。
 - Windows 编码：直接调用 NVENC。`probe` 返回显卡、驱动版本和支持的上限，供应用决定界面选项。打开编码器时会再次检查，因为探测无法预知会话数是否已满。NVENC 使用独立的配置类型，只与软件编码器共用数据包、时间戳和色彩标记。
+- 一套 NVENC 绑定支持 12.2、13.0 和 13.1 三个接口版本，自动使用驱动支持的最高版本。每项设置从哪个版本开始可用记录在一张表里，版本不够时报错并指出是哪项设置。输入支持内存、D3D11 纹理和 D3D12 资源。没有开放的设置及原因见 [crate README](crates/wmedia_hw/README.md)。
 - Windows 解码：D3D11，保留共享纹理。
 - 不静默切换后端，也不静默修改设置。没有驱动、驱动过旧、设置不受支持、会话数已满、编码中途失败分别报告不同的错误，由应用决定如何处理。
 - wasm：WebCodecs（`VideoEncoder`/`VideoDecoder`/`AudioEncoder`）。
@@ -510,7 +511,7 @@ enc.request_idr()?;
 | libhevc（Ittiam） | Apache-2.0 | 2026-12 | HEVC 解码，第二版 |
 | libvpx | BSD-3-Clause | 2026-12 | VP8/VP9 解码，第二版 |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM 解封装 |
-| nv-codec-headers | MIT（见各头文件） | 2026-10 | NVENC 接口定义 |
+| nv-codec-headers | MIT（见各头文件） | 13.1.15.0 / 2026-12 | NVENC 接口定义，翻译成 Rust |
 | libopus（xiph/opus） | BSD-3-Clause | 2026-12 | Opus 编解码。其可执行程序用作音质对照 |
 | `openh264` crate（openh264 绑定） | BSD-2-Clause | 0.9.10 / 2026-11 | 可选 benchmark 对照 |
 | bytes | MIT | 1.12.2 / 2026-11 | `Packet` 的数据载体 |

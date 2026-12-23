@@ -114,7 +114,7 @@ flowchart TD
 | `wmedia_format` | sans-IO containers and independent mappings for MP4, fMP4, FLV and later MKV and MPEG-TS | core, h264 |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
 | `wmedia_audio` | AAC-LC encoder; later Opus, AAC decoding and resampling | core |
-| `wmedia_hw` | Platform hardware backends: VideoToolbox, Media Foundation, WebCodecs | core |
+| `wmedia_hw` | Platform hardware backends: NVENC, D3D11 decoding, VideoToolbox, WebCodecs | core |
 | `wmedia` | Feature-gated facade | core, other components optional |
 | `wmedia_bench` | Benchmark and quality harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc |
 
@@ -479,6 +479,7 @@ Default to fMP4, emit the initialization segment early and commit complete fragm
 
 - macOS: VideoToolbox (H.264 encoding and decoding), AudioToolbox (AAC).
 - Windows encoding: call NVENC directly. `probe` lists the adapters, driver version and supported limits so an application can build its UI. Opening an encoder checks again, because a probe cannot predict a full session limit. NVENC has its own configuration type and shares only packets, timing and color tags with the software encoder.
+- One NVENC binding serves interface versions 12.2, 13.0 and 13.1. The newest version that the driver has is used. A table records the first version of each setting, and an older session refuses the setting by name. Input is host memory, D3D11 textures or D3D12 resources. The [crate README](crates/wmedia_hw/README.md) lists the settings left out and why.
 - Windows decoding: D3D11 with shared textures.
 - Never switch backends or change a setting silently. A missing driver, an old driver, an unsupported setting, a full session limit and a failure while encoding are distinct errors. The application decides what to do next.
 - wasm: WebCodecs (`VideoEncoder`/`VideoDecoder`/`AudioEncoder`).
@@ -510,7 +511,7 @@ Default to fMP4, emit the initialization segment early and commit complete fragm
 | libhevc (Ittiam) | Apache-2.0 | 2026-12 | HEVC decoding, second release |
 | libvpx | BSD-3-Clause | 2026-12 | VP8/VP9 decoding, second release |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM demuxing |
-| nv-codec-headers | MIT (per header) | 2026-10 | NVENC API definitions |
+| nv-codec-headers | MIT (per header) | 13.1.15.0 / 2026-12 | NVENC API definitions, translated to Rust |
 | libopus (xiph/opus) | BSD-3-Clause | 2026-12 | Opus encoding and decoding. Its executable is the quality control |
 | `openh264` crate (openh264 binding) | BSD-2-Clause | 0.9.10 / 2026-11 | Optional benchmark baseline |
 | bytes | MIT | 1.12.2 / 2026-11 | Data carrier for `Packet` |

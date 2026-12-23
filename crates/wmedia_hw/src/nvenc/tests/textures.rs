@@ -1,0 +1,422 @@
+//! Direct3D 11 and Direct3D 12 textures.
+use super::*;
+use ::windows::{
+    Win32::Graphics::{
+        Direct3D::D3D_FEATURE_LEVEL_11_0,
+        Direct3D11::*,
+        Direct3D12::*,
+        Dxgi::{Common::*, CreateDXGIFactory1, IDXGIFactory4},
+    },
+    core::Interface,
+};
+
+fn pixels(n: u64) -> Vec<u8> {
+    let (width, height) = SIZE;
+    let luma = (0..height).flat_map(|y| (0..width).map(move |x| sample(x, y, n)));
+    let chroma = (0..height / 2).flat_map(|_| (0..width).map(|x| 96 + (x % 2 * 64) as u8));
+    luma.chain(chroma).collect()
+}
+
+fn texture11(device: &ID3D11Device, n: u64) -> ID3D11Texture2D {
+    filled11(device, DXGI_FORMAT_NV12, &pixels(n), SIZE.0)
+}
+
+fn filled11(
+    device: &ID3D11Device,
+    format: DXGI_FORMAT,
+    pixels: &[u8],
+    pitch: u32,
+) -> ID3D11Texture2D {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: SIZE.0,
+        Height: SIZE.1,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        ..Default::default()
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: pixels.as_ptr().cast(),
+        SysMemPitch: pitch,
+        SysMemSlicePitch: 0,
+    };
+    let mut texture = None;
+    // SAFETY: the initial data covers all planes and outlives the call.
+    unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }.unwrap();
+    texture.unwrap()
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and ffmpeg"]
+fn direct3d11_textures_are_encoded_in_place() {
+    let device = device();
+    let Device::D3d11(d3d) = &device else {
+        unreachable!()
+    };
+    let textures: Vec<_> = (0..12).map(|n| texture11(d3d, n)).collect();
+    for api in ApiVersion::ALL {
+        for tuning in [Tuning::LowLatency, Tuning::HighQuality] {
+            let nvenc = Nvenc::open_with(device.clone(), api).unwrap();
+            let config = nvenc.preset(Preset::P4, tuning, Format::Nv12).unwrap();
+            let mut encoder = nvenc
+                .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
+                .unwrap();
+            let (packets, _) = run(&mut encoder, 12, |n| {
+                Picture::new(
+                    Image::D3d11 {
+                        texture: textures[n as usize].clone(),
+                        subresource: 0,
+                    },
+                    at(n),
+                )
+            });
+            assert!(textures.iter().all(|t| !encoder.uses_texture(t)));
+            let error = luma_error(&decode(stream(&packets), "nv12"), 12);
+            assert!(error < 30.0, "{api} {tuning:?} {error}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn a_texture_can_be_repeated_while_it_is_in_use() {
+    let device = device();
+    let Device::D3d11(d3d) = &device else {
+        unreachable!()
+    };
+    let texture = texture11(d3d, 0);
+    let nvenc = Nvenc::open(device.clone()).unwrap();
+    let config = nvenc
+        .preset(Preset::P4, Tuning::HighQuality, Format::Nv12)
+        .unwrap();
+    let mut encoder = nvenc
+        .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
+        .unwrap();
+    let image = || Image::D3d11 {
+        texture: texture.clone(),
+        subresource: 0,
+    };
+    for n in 0..3 {
+        encoder.send(Picture::new(image(), at(n))).unwrap();
+    }
+    assert!(encoder.uses_texture(&texture));
+    encoder.finish().unwrap();
+    let (mut packets, mut reports) = (Vec::new(), Vec::new());
+    drain(&mut encoder, &mut packets, &mut reports);
+    assert_eq!(packets.len(), 3);
+    assert!(!encoder.uses_texture(&texture));
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn foreign_and_mismatched_textures_are_returned() {
+    let (mine, other) = (device(), device());
+    let Device::D3d11(d3d) = &other else {
+        unreachable!()
+    };
+    let texture = texture11(d3d, 0);
+    let mut pool = FramePool::new(size(SIZE.0, SIZE.1), 1).unwrap();
+    for (device, format, image) in [
+        (mine.clone(), Format::Nv12, Some(texture.clone())),
+        (other.clone(), Format::Bgra, Some(texture.clone())),
+        (mine, Format::Bgra, None),
+    ] {
+        let nvenc = Nvenc::open(device).unwrap();
+        let config = nvenc
+            .preset(Preset::P1, Tuning::LowLatency, format)
+            .unwrap();
+        let mut encoder = nvenc
+            .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
+            .unwrap();
+        let picture = match image {
+            Some(texture) => Picture::new(
+                Image::D3d11 {
+                    texture,
+                    subresource: 0,
+                },
+                at(0),
+            ),
+            None => nv12(&mut pool, 0),
+        };
+        assert!(matches!(
+            encoder.send(picture),
+            Err(wmedia_core::SubmitError::Unsupported(_))
+        ));
+    }
+}
+
+struct Direct3d12 {
+    device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    value: u64,
+    kept: Vec<(
+        ID3D12Resource,
+        ID3D12CommandAllocator,
+        ID3D12GraphicsCommandList,
+    )>,
+}
+
+impl Direct3d12 {
+    fn new() -> Self {
+        let luid = probe().unwrap()[0].luid;
+        // SAFETY: plain object creation with valid arguments.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
+            let adapter: ::windows::Win32::Graphics::Dxgi::IDXGIAdapter1 = factory
+                .EnumAdapterByLuid(::windows::Win32::Foundation::LUID {
+                    LowPart: luid as u32,
+                    HighPart: (luid >> 32) as i32,
+                })
+                .unwrap();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let queue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            Self {
+                device,
+                queue,
+                fence,
+                value: 0,
+                kept: Vec::new(),
+            }
+        }
+    }
+
+    fn resource(&self, desc: &D3D12_RESOURCE_DESC, upload: bool) -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: if upload {
+                D3D12_HEAP_TYPE_UPLOAD
+            } else {
+                D3D12_HEAP_TYPE_DEFAULT
+            },
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+            ..Default::default()
+        };
+        let state = if upload {
+            D3D12_RESOURCE_STATE_GENERIC_READ
+        } else {
+            D3D12_RESOURCE_STATE_COPY_DEST
+        };
+        let mut resource = None;
+        // SAFETY: all pointers refer to locals.
+        unsafe {
+            self.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    desc,
+                    state,
+                    None,
+                    &mut resource,
+                )
+                .unwrap();
+        }
+        resource.unwrap()
+    }
+
+    /// Start copying `pixels` into a new texture and return without waiting.
+    fn texture(&mut self, format: DXGI_FORMAT, pixels: &[u8]) -> (ID3D12Resource, u64) {
+        let sample = DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: SIZE.0.into(),
+            Height: SIZE.1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: sample,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let texture = self.resource(&desc, false);
+        let planes = if format == DXGI_FORMAT_NV12 { 2 } else { 1 };
+        let mut layouts = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+        let (mut rows, mut row_bytes, mut total) = ([0u32; 2], [0u64; 2], 0);
+        // SAFETY: buffers have room for each plane as reported by the device,
+        // and objects stay alive in self.kept until the test ends.
+        unsafe {
+            self.device.GetCopyableFootprints(
+                &desc,
+                0,
+                planes,
+                0,
+                Some(layouts.as_mut_ptr()),
+                Some(rows.as_mut_ptr()),
+                Some(row_bytes.as_mut_ptr()),
+                Some(&mut total),
+            );
+            let buffer = self.resource(
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: total,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: sample,
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                true,
+            );
+            let mut target = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut target)).unwrap();
+            let mut source = pixels;
+            for plane in 0..planes as usize {
+                let start = target.cast::<u8>().add(layouts[plane].Offset as usize);
+                for row in 0..rows[plane] as usize {
+                    let (line, rest) = source.split_at(row_bytes[plane] as usize);
+                    let at = start.add(row * layouts[plane].Footprint.RowPitch as usize);
+                    std::ptr::copy_nonoverlapping(line.as_ptr(), at, line.len());
+                    source = rest;
+                }
+            }
+            buffer.Unmap(0, None);
+            let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let allocator: ID3D12CommandAllocator =
+                self.device.CreateCommandAllocator(kind).unwrap();
+            let list: ID3D12GraphicsCommandList = self
+                .device
+                .CreateCommandList(0, kind, &allocator, None)
+                .unwrap();
+            for plane in 0..planes {
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&buffer),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: layouts[plane as usize],
+                    },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: plane,
+                    },
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&texture),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                        StateAfter: D3D12_RESOURCE_STATE_COMMON,
+                    }),
+                },
+                ..Default::default()
+            }]);
+            list.Close().unwrap();
+            self.queue
+                .ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            self.value += 1;
+            self.queue.Signal(&self.fence, self.value).unwrap();
+            self.kept.push((buffer, allocator, list));
+        }
+        (texture, self.value)
+    }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and ffmpeg"]
+fn direct3d12_textures_wait_for_their_fence() {
+    let mut gpu = Direct3d12::new();
+    for api in ApiVersion::ALL {
+        for tuning in [Tuning::LowLatency, Tuning::HighQuality] {
+            let nvenc = Nvenc::open_with(Device::D3d12(gpu.device.clone()), api).unwrap();
+            let config = nvenc.preset(Preset::P4, tuning, Format::Nv12).unwrap();
+            let mut encoder = nvenc
+                .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
+                .unwrap();
+            let mut used = Vec::new();
+            let (packets, _) = run(&mut encoder, 12, |n| {
+                let (texture, value) = gpu.texture(DXGI_FORMAT_NV12, &pixels(n));
+                used.push(texture.clone());
+                let fence = gpu.fence.clone();
+                Picture::new(
+                    Image::D3d12 {
+                        texture,
+                        fence,
+                        value,
+                    },
+                    at(n),
+                )
+            });
+            check_timing(&packets, tuning == Tuning::LowLatency);
+            assert!(used.iter().all(|t| !encoder.uses_resource(t)));
+            let error = luma_error(&decode(stream(&packets), "nv12"), 12);
+            assert!(error < 30.0, "{api} {tuning:?} {error}");
+        }
+    }
+}
+
+/// Desktop capture delivers BGRA. The GPU converts it as the tags say.
+#[test]
+#[ignore = "requires an NVIDIA GPU and ffmpeg"]
+fn bgra_textures_are_converted_as_tagged() {
+    use super::session::{COLORS, convert, middles, quarter};
+    let pixels: Vec<u8> = (0..SIZE.1)
+        .flat_map(|y| (0..SIZE.0).map(move |x| COLORS[quarter(x, y)]))
+        .flat_map(|[r, g, b]| [b, g, r, 255])
+        .collect();
+    let mut gpu = Direct3d12::new();
+    for direct3d12 in [false, true] {
+        let device = if direct3d12 {
+            Device::D3d12(gpu.device.clone())
+        } else {
+            device()
+        };
+        let nvenc = Nvenc::open(device.clone()).unwrap();
+        let mut config = nvenc
+            .preset(Preset::P4, Tuning::LowLatency, Format::Bgra)
+            .unwrap();
+        config.rate.mode = RateMode::ConstantQp;
+        config.rate.constant_qp = Qp::all(8);
+        config.vui.color = Some(wmedia_h264::ColorTags::BT709);
+        let mut encoder = nvenc
+            .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
+            .unwrap();
+        let mut used = Vec::new();
+        let (packets, _) = run(&mut encoder, 4, |n| {
+            let image = if let Device::D3d11(d3d) = &device {
+                Image::D3d11 {
+                    texture: filled11(d3d, DXGI_FORMAT_B8G8R8A8_UNORM, &pixels, SIZE.0 * 4),
+                    subresource: 0,
+                }
+            } else {
+                let (texture, value) = gpu.texture(DXGI_FORMAT_B8G8R8A8_UNORM, &pixels);
+                used.push(texture.clone());
+                Image::D3d12 {
+                    texture,
+                    fence: gpu.fence.clone(),
+                    value,
+                }
+            };
+            Picture::new(image, at(n))
+        });
+        let seen = middles(&decode(stream(&packets), "yuv444p"));
+        for (rgb, seen) in COLORS.iter().zip(seen) {
+            for (want, seen) in convert(*rgb, 0.2126, 0.0722, false).iter().zip(seen) {
+                assert!((want - f64::from(seen)).abs() < 1.5, "{want} {seen}");
+            }
+        }
+    }
+}
