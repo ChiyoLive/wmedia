@@ -1,10 +1,9 @@
 //! Session-wide picture identities. Pixel storage is sharded by slice.
 //! Only completed, budget-approved reference pictures advance the slots.
 use super::{
-    EncodingMode, Error, H264Encoder, Vbv,
+    EncodingMode, Error, H264Encoder,
     headers::{AnchorGaps, Slice},
 };
-use wmedia_core::ColorTags;
 
 /// Maximum short-term P search depth. Independent of the disposable B limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,11 +76,11 @@ impl Dpb {
     }
 
     pub fn plan_group(&self, first: u32, count: usize) -> Result<Group, Error> {
-        let past = self.recent.ok_or(Error::Range)?;
+        let past = self.recent.ok_or(Error::Internal)?;
         if first <= past.0 || !(1..=3).contains(&count) {
-            return Err(Error::Range);
+            return Err(Error::Internal);
         }
-        let future = PictureId(first.checked_add(count as u32).ok_or(Error::Range)?);
+        let future = PictureId(first.checked_add(count as u32).ok_or(Error::Internal)?);
         Ok(Group {
             past,
             future,
@@ -98,11 +97,11 @@ impl Dpb {
         if matches!(kind, Slice::Idr(_)) {
             return Ok(References::Intra);
         }
-        let recent = self.recent.ok_or(Error::Range)?;
+        let recent = self.recent.ok_or(Error::Internal)?;
         if matches!(kind, Slice::Bidirectional(_)) {
-            let older = self.history[0].ok_or(Error::Range)?;
+            let older = self.history[0].ok_or(Error::Internal)?;
             if !(older < current && current < recent) {
-                return Err(Error::Range);
+                return Err(Error::Internal);
             }
             return Ok(References::Bidirectional([
                 (current.0 - older.0) as usize,
@@ -110,7 +109,7 @@ impl Dpb {
             ]));
         }
         if current <= recent {
-            return Err(Error::Range);
+            return Err(Error::Internal);
         }
         Ok(
             if dual && self.history[0].is_some() && matches!(kind, Slice::Predicted(_)) {
@@ -149,132 +148,12 @@ impl Dpb {
 }
 
 impl H264Encoder {
-    /// P prediction policy retained across resets and mode changes.
-    pub fn p_references(&self) -> PReferences {
-        self.p_references
-    }
-
-    /// Select P search depth on a fresh or reset High session. Obtain the
-    /// stream snapshot after configuration. Two reserves decoder capacity
-    /// independently of RDO. No change to input timestamps or queue depth.
-    pub fn set_p_references(&mut self, policy: PReferences) -> Result<(), Error> {
-        if self.finished || self.in_flight() != 0 || self.last_qp.is_some() || !self.bands[0].high()
-        {
-            return Err(Error::Range);
-        }
-        if !self.reordered
-            && (self.p_references == PReferences::Two) != (policy == PReferences::Two)
-        {
-            self.publish_layout(false, false, policy)?;
-        }
-        self.p_references = policy;
-        Ok(())
-    }
-
     pub(super) fn dual_search(&self) -> bool {
         match self.p_references {
             PReferences::Auto => self.reordered && self.rdo == Some(EncodingMode::Recording),
             PReferences::One => false,
             PReferences::Two => self.rdo.is_some(),
         }
-    }
-
-    // The PPS and the slice writer must agree even when no exposure
-    // correction is selected for any of the active references.
-    pub(super) fn use_weights(&self, reordered: bool, pyramid: bool) -> bool {
-        reordered
-            && !pyramid
-            && self.encoding_mode() == EncodingMode::Recording
-            && self.rate.is_crf()
-    }
-
-    pub(super) fn publish_layout(
-        &mut self,
-        reordered: bool,
-        pyramid: bool,
-        policy: PReferences,
-    ) -> Result<(), Error> {
-        let weighted_p = self.use_weights(reordered, pyramid);
-        let layout = if pyramid {
-            super::Layout::HighPyramid
-        } else if weighted_p {
-            super::Layout::HighWeighted
-        } else if reordered {
-            super::Layout::HighReordered
-        } else if policy == PReferences::Two {
-            super::Layout::HighDual
-        } else {
-            super::Layout::High
-        };
-        self.publish(layout, self.color)?;
-        self.reordered = reordered;
-        self.pyramid = pyramid;
-        self.weighted_p = weighted_p;
-        self.dpb = Dpb::default();
-        for band in &mut self.bands {
-            band.clear_reorder()
-        }
-        Ok(())
-    }
-
-    /// Colour tags written to the VUI. `None`, the default, leaves the
-    /// interpretation to the player.
-    pub fn color(&self) -> Option<ColorTags> {
-        self.color
-    }
-
-    /// Describe the colours of the input on a fresh or reset session. The
-    /// samples are not converted. Obtain the stream snapshot afterwards.
-    /// Reset and mode changes preserve the tags.
-    pub fn set_color(&mut self, color: Option<ColorTags>) -> Result<(), Error> {
-        if self.finished || self.in_flight() != 0 || self.last_qp.is_some() {
-            return Err(Error::Range);
-        }
-        if color != self.color {
-            self.publish(self.layout, color)?;
-        }
-        Ok(())
-    }
-
-    /// Allow an ABR session to exceed its target for a while, but never this
-    /// limit. Without one, the target also bounds every burst beyond the
-    /// ABR `vbv_buffer`. To benefit from a limit, choose a `vbv_buffer` of
-    /// several seconds and a limit of about one second at the higher rate.
-    ///
-    /// Requires ABR and a fresh or reset session. The limit must be at least
-    /// the target and hold one frame interval. It selects the published
-    /// level, so obtain the stream snapshot afterwards. Reset preserves it.
-    pub fn set_max_bitrate(&mut self, limit: Option<Vbv>) -> Result<(), Error> {
-        if self.finished || self.in_flight() != 0 || self.last_qp.is_some() {
-            return Err(Error::Range);
-        }
-        let next = self.lookahead.as_ref().and_then(|q| q.next_rate);
-        if limit.is_some_and(|l| next.is_some_and(|n| n > l.bitrate)) {
-            return Err(Error::Range);
-        }
-        let previous = self.rate;
-        self.rate.set_peak(limit)?;
-        let result = self.publish(self.layout, self.color);
-        if result.is_err() {
-            self.rate = previous;
-        }
-        result
-    }
-
-    fn publish(&mut self, layout: super::Layout, color: Option<ColorTags>) -> Result<(), Error> {
-        // A fresh session can already have a rate request queued for its
-        // first input. Reset can discard it, so cover both rates.
-        let mut vbv = self.rate.vbv();
-        if let (Some(v), Some(next)) = (&mut vbv, self.lookahead.as_ref().and_then(|q| q.next_rate))
-        {
-            v.bitrate = v.bitrate.max(next);
-        }
-        let sets = layout.sets(self.stream.media, self.period, vbv, color)?;
-        self.stream = super::StreamDesc::for_codec::<super::H264>(&sets, self.stream.time_base);
-        self.sets = sets.into();
-        self.layout = layout;
-        self.color = color;
-        Ok(())
     }
 }
 

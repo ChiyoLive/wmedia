@@ -1,5 +1,5 @@
-use crate::Packet;
-use std::task::Waker;
+use crate::{Packet, StreamDesc};
+use std::{sync::Arc, task::Waker};
 
 /// A rejected submission always returns ownership of its input.
 #[derive(Debug)]
@@ -49,6 +49,8 @@ pub trait Encoder: Session {
     type Input;
     /// Encoded media category.
     type Media;
+    /// Description of the packets, including the codec's configuration.
+    fn stream(&self) -> &Arc<StreamDesc<Self::Media>>;
     /// Submit one frame without blocking for capacity.
     fn send(&mut self, input: Self::Input) -> Result<(), SubmitError<Self::Input, Self::Error>>;
     /// Receive one compressed sample or a progress state.

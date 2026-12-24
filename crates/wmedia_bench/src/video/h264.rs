@@ -1,29 +1,30 @@
 //! Coding tool sets for H.264 experiments.
-use wmedia_h264_enc::{CodingTools, Entropy};
+use wmedia_h264_enc::{Profile, Tools};
 
-/// Cumulative tool configurations used in the P2.2 probes and soak test.
-pub fn coding_tools(name: &str) -> Option<CodingTools> {
-    let cabac = CodingTools {
-        entropy: Entropy::Cabac,
-        ..CodingTools::default()
-    };
-    let subpel = CodingTools {
+/// Cumulative tool configurations used in the P2.2 probes and soak test,
+/// each with the lowest profile that has them.
+pub fn coding_tools(name: &str) -> Option<(Profile, Tools)> {
+    let none = Tools::default();
+    let subpel = Tools {
         subpixel: true,
-        ..cabac
+        ..none
     };
-    let modes = CodingTools {
+    let modes = Tools {
         mode_decision: true,
         ..subpel
     };
     Some(match name {
-        "baseline" => CodingTools::default(),
-        "cabac" => cabac,
-        "subpel" => subpel,
-        "modes" => modes,
-        "aq" => CodingTools {
-            variance_aq: true,
-            ..modes
-        },
+        "baseline" => (Profile::Baseline, none),
+        "cabac" => (Profile::Main, none),
+        "subpel" => (Profile::Main, subpel),
+        "modes" => (Profile::Main, modes),
+        "aq" => (
+            Profile::Main,
+            Tools {
+                spatial_aq: true,
+                ..modes
+            },
+        ),
         _ => return None,
     })
 }

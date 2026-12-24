@@ -31,7 +31,7 @@ struct Task {
 // Resolve the graph on a panicking worker too. The caller sees a codec
 // error and can release or reset the session.
 fn guarded<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(Err(Error::Range))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(Err(Error::Internal))
 }
 
 // Each prediction consumes its own band plus the neighbour rows copied
@@ -235,7 +235,7 @@ impl Node {
     fn band(&self, index: usize) -> Result<&Work, Error> {
         self.bands[index]
             .get()
-            .ok_or(Error::Range)?
+            .ok_or(Error::Internal)?
             .as_ref()
             .map_err(|e| *e)
     }
@@ -754,7 +754,7 @@ mod tests {
                     for i in order {
                         arrived[i] = true;
                         let value = if failure == Some(i) {
-                            Err(Error::Range)
+                            Err(Error::Internal)
                         } else {
                             Ok(bands[i].work.layout.allocate())
                         };

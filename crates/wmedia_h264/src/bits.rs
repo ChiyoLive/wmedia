@@ -84,11 +84,11 @@ impl BitWriter {
 
     /// Keep an append-only trial encoding only when accepted and within its bit budget.
     /// On rejection or error, restore the previous bit position and partial byte.
-    pub fn try_bounded(
+    pub fn try_bounded<E: From<Error>>(
         &mut self,
         budget: usize,
-        encode: impl FnOnce(&mut Self) -> Result<bool, Error>,
-    ) -> Result<bool, Error> {
+        encode: impl FnOnce(&mut Self) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         let (len, pending, used) = (self.bytes.len(), self.pending, self.used);
         let result = encode(self);
         let length = self
@@ -98,7 +98,7 @@ impl BitWriter {
             .and_then(|added| added.checked_mul(8))
             .and_then(|added| (added + usize::from(self.used)).checked_sub(usize::from(used)))
             .ok_or(Error::Range)?;
-        if result == Ok(true) && length <= budget {
+        if matches!(result, Ok(true)) && length <= budget {
             return Ok(true);
         }
         self.bytes.truncate(len);
@@ -295,7 +295,7 @@ mod tests {
         out.bits(0x5a, 8).unwrap();
         let mut saved = vec![];
         assert!(
-            !out.try_bounded(32, |w| {
+            !out.try_bounded::<Error>(32, |w| {
                 w.bits(0x23ad, 16)?;
                 saved.extend_from_slice(w.aligned_suffix(8).unwrap());
                 Ok(false)
@@ -319,28 +319,28 @@ mod tests {
         let mut w = BitWriter::default();
         w.bits(5, 3).unwrap();
         assert!(
-            !w.try_bounded(4, |w| {
+            !w.try_bounded::<Error>(4, |w| {
                 w.ue(1337);
                 Ok(true)
             })
             .unwrap()
         );
         assert!(
-            !w.try_bounded(10, |w| {
+            !w.try_bounded::<Error>(10, |w| {
                 w.flag(true);
                 Ok(false)
             })
             .unwrap()
         );
         assert_eq!(
-            w.try_bounded(99, |w| {
+            w.try_bounded::<Error>(99, |w| {
                 w.ue(15);
                 Err(Error::Range)
             }),
             Err(Error::Range)
         );
         assert!(
-            w.try_bounded(4, |w| {
+            w.try_bounded::<Error>(4, |w| {
                 w.bits(6, 4)?;
                 Ok(true)
             })
@@ -398,7 +398,7 @@ mod tests {
                 w.flag(false);
             }
             assert!(
-                !w.try_bounded(12, |w| {
+                !w.try_bounded::<Error>(12, |w| {
                     w.bits(u32::MAX, 32)?;
                     w.se(i32::MIN);
                     Ok(true)

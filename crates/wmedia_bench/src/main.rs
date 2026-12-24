@@ -10,7 +10,9 @@ use std::{
 };
 use wmedia_bench::{Point, bd_rate};
 use wmedia_core::{Encoder, FramePool, Output, Session, TimeBase, Timestamp, Video};
-use wmedia_h264_enc::{CodingTools, EncodingMode, H264Encoder, RateControl};
+use wmedia_h264_enc::{
+    EncodingMode, H264Config, H264Encoder, PReferences, Profile, RateControl, SearchTuning, Tools,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -28,9 +30,10 @@ struct Run {
     log: File,
     vmaf: bool,
     keyint: u32,
-    tools: CodingTools,
+    profile: Profile,
+    tools: Tools,
     track: EncodingMode,
-    tuning: wmedia_h264_enc::Tuning,
+    tuning: SearchTuning,
     live_budget: Option<std::time::Duration>,
     b_frames: u8,
     pyramid: bool,
@@ -148,24 +151,48 @@ impl Run {
         verify: bool,
     ) -> Result<f64> {
         let base = self.interval;
-        let mut encoder = if let Some(count) = self.slices {
-            let open = match self.tools.entropy {
-                wmedia_h264_enc::Entropy::Cabac => H264Encoder::high,
-                wmedia_h264_enc::Entropy::Cavlc => H264Encoder::with_slices,
-            };
-            open(self.size, base, base, self.keyint, mode, self.tools, count)?
-        } else if self.keyint > 1 {
-            H264Encoder::with_tools(self.size, base, base, self.keyint, mode, self.tools)?
-        } else {
-            let RateControl::Cqp(qp) = mode else {
-                return Err("intra requires CQP".into());
-            };
-            H264Encoder::new(self.size, base, base, qp)?
-        };
-        #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
-        if needs_bounded_pool(self) {
-            return Err("a bounded pool requires a native build with the rayon feature".into());
+        if self.keyint == 1 && !matches!(mode, RateControl::Cqp(_)) {
+            return Err("intra requires CQP".into());
         }
+        #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
+        {
+            if needs_bounded_pool(self) {
+                return Err("a bounded pool requires a native build with the rayon feature".into());
+            }
+            if self.parallel_b || self.parallel_lookahead {
+                return Err("parallel input requires native rayon".into());
+            }
+        }
+        let mut config = H264Config {
+            mode: self.track,
+            // Independent slices use High where the tool set has CABAC.
+            profile: match self.profile {
+                Profile::Main if self.slices.is_some() => Profile::High,
+                profile => profile,
+            },
+            keyframe_interval: Some(self.keyint),
+            slices: self.slices.map_or(1, |n| n.get()),
+            tools: Tools {
+                directional_intra: self.angular,
+                rdo: self.rdo,
+                temporal_aq: self.mb_tree,
+                deblocking: self.keyint > 1 || self.slices.is_some(),
+                ..self.tools
+            },
+            b_frames: self.b_frames,
+            b_pyramid: self.b_frames > 0 && self.pyramid,
+            p_references: if self.tuning.motion.older_threshold.is_some() {
+                PReferences::Two
+            } else {
+                PReferences::Auto
+            },
+            search: self.tuning,
+            search_budget: self.live_budget,
+            parallel_lookahead: self.parallel_lookahead,
+            parallel_b_frames: self.parallel_b,
+            ..H264Config::basic(mode)
+        };
+        config.threads.pictures = Some(self.frame_depth);
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         if !matches!(mode, RateControl::Cqp(_))
             && self.slices.is_some_and(|n| {
@@ -183,41 +210,9 @@ impl Run {
             if pool.current_num_threads() != workers {
                 return Err("unexpected slice pool size".into());
             }
-            encoder.set_slice_pool(Some(std::sync::Arc::new(pool)));
+            config.threads.pool = Some(pool.into());
         }
-        encoder.set_encoding_mode(self.track)?;
-        if self.angular {
-            encoder.set_directional_intra(true)?;
-        }
-        if self.rdo {
-            encoder.set_rdo(true)?;
-        }
-        if self.mb_tree {
-            encoder.set_mb_tree(true)?;
-        }
-        if self.b_frames > 0 {
-            encoder.set_max_b_frames(self.b_frames)?;
-            encoder.set_b_pyramid(self.pyramid)?;
-        }
-        encoder.set_tuning(self.tuning)?;
-        if self.tuning.motion.older_threshold.is_some() {
-            encoder.set_p_references(wmedia_h264_enc::PReferences::Two)?;
-        }
-        if self.parallel_b || self.parallel_lookahead || self.frame_depth > 0 {
-            #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-            {
-                encoder.set_parallel_lookahead(self.parallel_lookahead)?;
-                encoder.set_parallel_b_frames(self.parallel_b)?;
-                if self.frame_depth > 0 {
-                    encoder.set_frame_pipeline(self.frame_depth)?;
-                }
-            }
-            #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
-            return Err("parallel input requires native rayon".into());
-        }
-        if self.live_budget.is_some() {
-            encoder.set_live_search_budget(self.live_budget)?;
-        }
+        let mut encoder = H264Encoder::new(config, self.size, base, base)?;
         let depth = self.track.lookahead();
         if direct.is_some() {
             eprintln!(
@@ -705,8 +700,8 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
     let arg = |i: usize| args[i].to_str().ok_or("invalid argument");
     let preset = arg(1)?;
     let live_policy = match preset {
-        "live-balanced" => Some(wmedia_h264_enc::Tuning::live_balanced()),
-        "live-refined" => Some(wmedia_h264_enc::Tuning::live_refined()),
+        "live-balanced" => Some(SearchTuning::live_balanced()),
+        "live-refined" => Some(SearchTuning::live_refined()),
         _ => None,
     };
     let zero = matches!(preset, "zero-realtime" | "zero-fast");
@@ -731,7 +726,7 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         (name, 0)
     };
     let mb_tree = name == "aq-tree";
-    let mut tools =
+    let (mut profile, tools) =
         wmedia_bench::coding_tools(if mb_tree { "aq" } else { name }).ok_or("unknown tool set")?;
     let (width, height, interval) = track_format(arg(3)?)?;
     let frames = arg(4)?.parse::<u32>()?;
@@ -744,7 +739,7 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
     }
     let track = match arg(0)? {
         "zero" | "ip-base" => {
-            tools.entropy = wmedia_h264_enc::Entropy::Cavlc;
+            profile = Profile::Baseline;
             EncodingMode::ZeroLatency
         }
         "ip-high" => EncodingMode::ZeroLatency,
@@ -752,7 +747,7 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         "recording" => EncodingMode::Recording,
         _ => return Err("unsupported encoding mode".into()),
     };
-    if track != EncodingMode::ZeroLatency && tools.entropy != wmedia_h264_enc::Entropy::Cabac {
+    if track != EncodingMode::ZeroLatency && profile == Profile::Baseline {
         return Err("buffered tracks require CABAC".into());
     }
     let mode = match track {
@@ -763,7 +758,7 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
             let bitrate = arg(2)?.parse()?;
             RateControl::Abr {
                 bitrate,
-                vbv_buffer: bitrate,
+                vbv_size: bitrate,
             }
         }
         EncodingMode::Recording => RateControl::Crf(arg(2)?.parse()?),
@@ -787,9 +782,9 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
             return Err(format!("{preset} requires the ZeroLatency track").into());
         }
         if preset == "zero-fast" {
-            wmedia_h264_enc::Tuning::zero_fast()
+            SearchTuning::zero_fast()
         } else {
-            wmedia_h264_enc::Tuning::zero_realtime()
+            SearchTuning::zero_realtime()
         }
     } else {
         live_policy.unwrap_or_default()
@@ -819,7 +814,7 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
         tuning.merge_skipped_slices = true;
     }
     if let Some(v) = options.remove("WMEDIA_BENCH_CONTRAST_AQ") {
-        if !tools.variance_aq || v != "1" {
+        if !tools.spatial_aq || v != "1" {
             return Err("expected WMEDIA_BENCH_CONTRAST_AQ=1 with variance AQ".into());
         }
         tuning.contrast_aq = true;
@@ -851,9 +846,7 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
             return Err("expected bits[,change_percent[,cadence_min_change]][,rdo]".into());
         }
         if !(rdo
-            || tools.entropy == wmedia_h264_enc::Entropy::Cavlc
-                && tools.mode_decision
-                && policy.change_percent == 0)
+            || profile == Profile::Baseline && tools.mode_decision && policy.change_percent == 0)
         {
             return Err(
                 "intra probe requires RDO or CAVLC mode decision with change_percent=0".into(),
@@ -1543,6 +1536,7 @@ fn track(mut args: Vec<std::ffi::OsString>) -> Result<()> {
                 .recommended_keyframe_interval(interval)
                 .ok_or("frame rate cannot represent the keyframe interval")?
         },
+        profile,
         tools,
         track,
         b_frames,
@@ -1594,14 +1588,14 @@ fn main() -> Result<()> {
     let direct = args.next_if(|s| s == "--encode-only").is_some();
     let probe = direct || args.next_if(|s| s == "--probe").is_some();
     let inter = probe || args.next_if(|s| s == "--inter").is_some();
-    let tools = if probe || (inter && args.next_if(|s| s == "--tools").is_some()) {
+    let (profile, tools) = if probe || (inter && args.next_if(|s| s == "--tools").is_some()) {
         let name = args.next().ok_or("missing tool set")?;
         wmedia_bench::coding_tools(name.to_str().ok_or("invalid tool set")?)
             .ok_or("unknown tool set")?
     } else {
-        CodingTools::default()
+        Default::default()
     };
-    if high.is_some() && (!inter || tools.entropy != wmedia_h264_enc::Entropy::Cabac) {
+    if high.is_some() && (!inter || profile == Profile::Baseline) {
         return Err("High requires a CABAC tool set".into());
     }
     let qps = if probe {
@@ -1635,7 +1629,11 @@ fn main() -> Result<()> {
         return Err("frame count must be positive".into());
     }
     // Refuse sizes and rates outside the supported levels before creating files.
-    H264Encoder::new(size, interval, interval, 26)?;
+    let smallest = H264Config {
+        keyframe_interval: Some(1),
+        ..H264Config::basic(RateControl::Cqp(26))
+    };
+    H264Encoder::new(smallest, size, interval, interval)?;
     let input = args.get(5).map(Path::new);
     if direct && input.is_none() {
         return Err("--encode-only requires an I420 input file".into());
@@ -1651,6 +1649,7 @@ fn main() -> Result<()> {
         log,
         vmaf: false,
         keyint: if inter { 60 } else { 1 },
+        profile,
         tools,
         track: EncodingMode::ZeroLatency,
         tuning: Default::default(),
@@ -1669,7 +1668,7 @@ fn main() -> Result<()> {
     };
     writeln!(
         run.log,
-        "{tools:?} high_slices={high:?} preset={}",
+        "{profile:?} {tools:?} high_slices={high:?} preset={}",
         run.preset
     )?;
     if direct {

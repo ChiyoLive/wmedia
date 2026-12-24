@@ -79,10 +79,22 @@ fn drain(encoder: &mut Encoder, packets: &mut Vec<Packet<Video>>, reports: &mut 
 fn run(
     encoder: &mut Encoder,
     count: u64,
+    picture: impl FnMut(u64) -> Picture,
+) -> (Vec<Packet<Video>>, Vec<Report>) {
+    run_with_idr(encoder, count, None, picture)
+}
+
+fn run_with_idr(
+    encoder: &mut Encoder,
+    count: u64,
+    idr: Option<u64>,
     mut picture: impl FnMut(u64) -> Picture,
 ) -> (Vec<Packet<Video>>, Vec<Report>) {
     let (mut packets, mut reports) = (Vec::new(), Vec::new());
     for n in 0..count {
+        if idr == Some(n) {
+            encoder.request_idr();
+        }
         encoder.send(picture(n)).unwrap();
         drain(encoder, &mut packets, &mut reports);
     }

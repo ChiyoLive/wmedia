@@ -396,7 +396,8 @@ pub struct RateControl {
     pub constant_qp: Qp,
     /// Average bitrate in bits per second.
     pub bitrate: u32,
-    /// Maximum bitrate in bits per second for [RateMode::Variable].
+    /// Maximum bitrate in bits per second for [RateMode::Variable]. Zero
+    /// selects the driver's limit.
     pub max_bitrate: u32,
     /// VBV size in bits. Zero selects the driver's size.
     pub vbv_size: u32,
@@ -470,7 +471,7 @@ pub struct Structure {
     /// Pictures from one I picture to the next, or [INFINITE].
     pub gop_length: u32,
     /// Pictures from one IDR picture to the next, or [INFINITE]. Zero follows
-    /// the GOP length. [H264Config::set_gop] sets both.
+    /// the GOP length. [H264Config::set_keyframe_interval] sets both.
     pub idr_period: u32,
     /// Distance between P pictures. 0 codes only I, 1 no B, 3 two B pictures.
     pub anchor_distance: u32,
@@ -746,7 +747,7 @@ impl H264Config {
     }
 
     /// Set the distance between IDR pictures, or [INFINITE].
-    pub fn set_gop(&mut self, pictures: u32) {
+    pub fn set_keyframe_interval(&mut self, pictures: u32) {
         self.structure.gop_length = pictures;
         self.structure.idr_period = pictures;
     }
@@ -1291,6 +1292,11 @@ const CONFLICTS: &[(&str, &str, Used)] = &[
     ),
     ("target quality", "must be from 0 to 51", |c| {
         !(0.0..=51.0).contains(&c.rate.target_quality)
+    }),
+    ("maximum bitrate", "is below the target bitrate", |c| {
+        c.rate.mode == RateMode::Variable
+            && c.rate.max_bitrate > 0
+            && c.rate.bitrate > c.rate.max_bitrate
     }),
     ("target quality", "needs variable bitrate", |c| {
         c.rate.target_quality > 0.0 && c.rate.mode != RateMode::Variable

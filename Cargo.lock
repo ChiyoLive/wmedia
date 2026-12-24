@@ -728,6 +728,7 @@ name = "wmedia_core"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "rayon-core",
 ]
 
 [[package]]

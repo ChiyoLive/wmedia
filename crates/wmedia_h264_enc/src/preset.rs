@@ -1,18 +1,16 @@
 //! Frozen default settings for each [EncodingMode], published as `mac-dev4`.
 //! `crates/wmedia_bench/presets/mac-dev4.json` holds the same values.
-use super::{CodingTools, EncodingMode, Entropy, Error, H264Encoder, RateControl, TimeBase, Video};
 use crate::tuning::{
     AbrResponse, AbrTuning, BChallengers, IntraClusters, IntraProbe, LiveStartup, MotionSearch,
-    MovingSkip, PanLimit, PartitionProbe, QuietSearch, RepeatFeedback, SkipRdo, StepLimit,
-    TemporalModel, Tuning, VbvSkip,
+    MovingSkip, PanLimit, PartitionProbe, QuietSearch, RepeatFeedback, SearchTuning, SkipRdo,
+    StepLimit, TemporalModel, VbvSkip,
 };
+use crate::{EncodingMode, H264Config, Profile, RateControl, Tools};
 use std::num::NonZeroU8;
 
-impl Tuning {
+impl SearchTuning {
     /// The frozen policy for this mode, the same on every platform.
-    /// [H264Encoder::preset] also selects the coding tools it relies on.
-    /// Change individual fields and pass the result to
-    /// [H264Encoder::set_tuning].
+    /// [H264Config::preset] also selects the coding tools it relies on.
     pub fn preset(mode: EncodingMode) -> Self {
         match mode {
             EncodingMode::ZeroLatency => zero(),
@@ -30,8 +28,8 @@ fn probe(rdo: bool) -> Option<IntraProbe> {
     })
 }
 
-fn zero() -> Tuning {
-    let mut t = Tuning {
+fn zero() -> SearchTuning {
+    let mut t = SearchTuning {
         balance_slices: true,
         merge_skipped_slices: true,
         abr: Some(AbrTuning {
@@ -78,8 +76,8 @@ fn zero() -> Tuning {
 }
 
 // Settings shared by the two modes with lookahead and B pictures.
-fn buffered() -> Tuning {
-    let mut t = Tuning {
+fn buffered() -> SearchTuning {
+    let mut t = SearchTuning {
         merge_skipped_slices: true,
         intra_satd: true,
         intra_trellis: true,
@@ -116,7 +114,7 @@ fn buffered() -> Tuning {
     t
 }
 
-fn live() -> Tuning {
+fn live() -> SearchTuning {
     let mut t = buffered();
     t.contrast_aq = true;
     t.live_idr_budget = true;
@@ -148,7 +146,7 @@ fn live() -> Tuning {
     t
 }
 
-fn recording() -> Tuning {
+fn recording() -> SearchTuning {
     let mut t = buffered();
     t.disposable_repeat = Some(Default::default());
     t.inter8_rate = 16;
@@ -166,84 +164,38 @@ fn recording() -> Tuning {
     t
 }
 
-impl H264Encoder {
-    /// Open a session with the frozen defaults for `mode`: coding tools,
-    /// B pictures and [Tuning::preset]. ZeroLatency writes Constrained
-    /// Baseline. Live and Recording write High with up to three B pictures,
-    /// so packets arrive in decode order with DTS below PTS.
+impl H264Config {
+    /// The frozen defaults for `mode`: coding tools, B pictures and
+    /// [SearchTuning::preset]. ZeroLatency writes Constrained Baseline. Live
+    /// and Recording write High with up to three B pictures, so packets
+    /// arrive in decode order with DTS below PTS.
     ///
-    /// The setters still work until the first frame. Pass
-    /// [EncodingMode::recommended_keyframe_interval] unless the application
-    /// has its own limit. With several slices, install the workers through
-    /// `set_preset_pool` to get the measured speed.
-    pub fn preset(
-        mode: EncodingMode,
-        size: Video,
-        interval: TimeBase,
-        time_base: TimeBase,
-        keyframe_interval: u32,
-        rate: RateControl,
-        slices: NonZeroU8,
-    ) -> Result<Self, Error> {
+    /// The defaults use one slice on the calling thread. To get the measured
+    /// speed, set [Self::slices] and give [Self::threads] a pool with one
+    /// thread per slice. Live then schedules up to five pictures at once and
+    /// Recording twelve, where the other settings allow it.
+    pub fn preset(mode: EncodingMode, rate: RateControl) -> Self {
         let buffered = mode != EncodingMode::ZeroLatency;
-        let tools = CodingTools {
-            entropy: if buffered {
-                Entropy::Cabac
+        Self {
+            mode,
+            profile: if buffered {
+                Profile::High
             } else {
-                Entropy::Cavlc
+                Profile::Baseline
             },
-            subpixel: true,
-            mode_decision: true,
-            variance_aq: buffered,
-        };
-        let create = if buffered {
-            Self::high
-        } else {
-            Self::with_slices
-        };
-        let mut encoder = create(
-            size,
-            interval,
-            time_base,
-            keyframe_interval,
-            rate,
-            tools,
-            slices,
-        )?;
-        encoder.set_encoding_mode(mode)?;
-        encoder.set_directional_intra(true)?;
-        if buffered {
-            encoder.set_rdo(true)?;
-            encoder.set_mb_tree(!encoder.rate.fixed_qp())?;
-            encoder.set_max_b_frames(3)?;
-            encoder.set_b_pyramid(true)?;
+            tools: Tools {
+                subpixel: true,
+                mode_decision: true,
+                directional_intra: true,
+                rdo: buffered,
+                spatial_aq: buffered,
+                temporal_aq: buffered && !matches!(rate, RateControl::Cqp(_)),
+                deblocking: true,
+            },
+            b_frames: if buffered { 3 } else { 0 },
+            b_pyramid: buffered,
+            search: SearchTuning::preset(mode),
+            ..Self::basic(rate)
         }
-        encoder.set_tuning(Tuning::preset(mode))?;
-        Ok(encoder)
-    }
-
-    /// Run the slices on an application-owned pool and schedule several
-    /// pictures at once, up to five for Live and twelve for Recording. Use
-    /// one thread per slice. Call after [Self::preset] and any changes to it.
-    ///
-    /// The pipeline can change the bitstream, but the number of threads
-    /// does not. ZeroLatency, single-slice sessions and settings rejected by
-    /// [Self::set_frame_pipeline], such as CBR, keep one picture at a time.
-    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-    pub fn set_preset_pool(
-        &mut self,
-        pool: std::sync::Arc<rayon_core::ThreadPool>,
-    ) -> Result<(), Error> {
-        if self.finished || self.in_flight() != 0 || self.last_qp.is_some() {
-            return Err(Error::Range);
-        }
-        self.set_slice_pool(Some(pool));
-        let depth = match self.encoding_mode() {
-            EncodingMode::ZeroLatency => 0,
-            EncodingMode::Live => 5,
-            EncodingMode::Recording => 12,
-        };
-        let supported = self.bands.len() > 1 && self.can_pipeline(depth);
-        self.set_frame_pipeline(if supported { depth } else { 0 })
     }
 }

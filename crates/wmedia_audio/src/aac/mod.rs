@@ -49,8 +49,18 @@ const BUFFER_BITS: usize = 6144;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-    /// The rate, channel count or bitrate is outside the supported range.
-    Unsupported,
+    /// The value is invalid.
+    Invalid {
+        /// Name of the setting.
+        setting: &'static str,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// This encoder does not have the setting.
+    Unsupported {
+        /// Name of the setting.
+        setting: &'static str,
+    },
     /// The block does not start where the previous one ended. Reset the
     /// session to continue after a gap.
     Discontinuity,
@@ -60,11 +70,14 @@ pub enum Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Unsupported => "unsupported audio format or bitrate",
-            Self::Discontinuity => "audio block does not follow the previous one",
-            Self::Timestamp => "audio position out of range",
-        })
+        match self {
+            Self::Invalid { setting, reason } => write!(f, "invalid {setting}: {reason}"),
+            Self::Unsupported { setting } => {
+                write!(f, "the AAC encoder does not support {setting}")
+            }
+            Self::Discontinuity => f.write_str("audio block does not follow the previous one"),
+            Self::Timestamp => f.write_str("audio position out of range"),
+        }
     }
 }
 impl std::error::Error for Error {}
@@ -192,13 +205,23 @@ impl AacEncoder {
     pub fn new(media: Audio, bitrate: u32) -> Result<Self, Error> {
         let rate = media.sample_rate.get();
         let channels = media.channels.get();
-        if !matches!(rate, 44_100 | 48_000) {
-            return Err(Error::Unsupported);
+        for (supported, setting) in [
+            (matches!(rate, 44_100 | 48_000), "this sample rate"),
+            (channels <= 2, "more than two channels"),
+        ] {
+            if !supported {
+                return Err(Error::Unsupported { setting });
+            }
         }
-        if channels > 2 || !(24_000..=256_000).contains(&(bitrate / channels)) {
-            return Err(Error::Unsupported);
+        if !(24_000..=256_000).contains(&(bitrate / channels)) {
+            return Err(Error::Invalid {
+                setting: "bitrate",
+                reason: "must be from 24 to 256 kbit/s per channel",
+            });
         }
-        let config = AudioSpecificConfig::lc(media).map_err(|_| Error::Unsupported)?;
+        let config = AudioSpecificConfig::lc(media).map_err(|_| Error::Unsupported {
+            setting: "this audio format",
+        })?;
         let bandwidth = bandwidth(bitrate / channels);
         Ok(Self {
             stream: StreamDesc::for_codec::<Aac>(
@@ -223,12 +246,6 @@ impl AacEncoder {
             packets: 0,
             finished: false,
         })
-    }
-
-    /// Snapshot used by every packet: raw AAC with a two-byte
-    /// AudioSpecificConfig.
-    pub fn stream(&self) -> Arc<StreamDesc<Audio>> {
-        self.stream.clone()
     }
 
     /// Target in bits per second. The long-term average does not exceed it
@@ -664,6 +681,11 @@ impl Session for AacEncoder {
 impl Encoder for AacEncoder {
     type Input = PcmBlock;
     type Media = Audio;
+
+    /// Raw AAC with a two-byte AudioSpecificConfig.
+    fn stream(&self) -> &Arc<StreamDesc<Audio>> {
+        &self.stream
+    }
 
     fn send(&mut self, block: PcmBlock) -> Result<(), SubmitError<PcmBlock, Error>> {
         if self.finished {

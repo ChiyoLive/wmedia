@@ -48,6 +48,10 @@ encoder.finish()?;
 # fn main() {}
 ```
 
+### Control while encoding
+
+`request_idr` and `set_bitrate` mean the same as in the software encoder: they take effect at the next accepted picture, and a bitrate above the configured maximum is an error. `reconfigure` changes several settings, the picture size or the frame rate at once. `PictureOptions` holds everything that applies to a single picture.
+
 ### No fallback
 
 Nothing here switches to another encoder or changes a setting. These are separate values of `Error`: no driver, driver too old, no encoder on the GPU, a setting that needs a newer interface version, a setting the GPU lacks, a contradiction between settings, no free session, and a failure while encoding. The application decides what to do.

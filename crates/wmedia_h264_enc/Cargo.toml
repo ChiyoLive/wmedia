@@ -16,7 +16,7 @@ wmedia_h264.workspace = true
 
 [features]
 residual-stats = []
-rayon = ["dep:rayon-core"]
+rayon = ["dep:rayon-core", "wmedia_core/rayon"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon-core = { version = "1.13", optional = true }

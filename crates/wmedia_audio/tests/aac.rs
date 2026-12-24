@@ -11,7 +11,7 @@ use wmedia_core::{
     Video,
 };
 use wmedia_format::{Container, Recording};
-use wmedia_h264_enc::{H264Encoder, RateControl};
+use wmedia_h264_enc::{H264Config, H264Encoder, RateControl};
 
 fn media(rate: u32, channels: u32) -> Audio {
     Audio {
@@ -170,19 +170,17 @@ fn positions_follow_the_first_block_and_gaps_are_refused() {
 
 #[test]
 fn unsupported_formats_are_refused() {
-    for (rate, channels, bitrate) in [
-        (32_000, 2, 128_000),
-        (96_000, 2, 128_000),
-        (48_000, 3, 128_000),
-        (48_000, 2, 47_999),
-        (48_000, 1, 256_001),
-        (48_000, 1, 0),
-    ] {
-        assert_eq!(
-            AacEncoder::new(media(rate, channels), bitrate).err(),
-            Some(Error::Unsupported)
-        );
-    }
+    let refused =
+        |rate, channels, bitrate| match AacEncoder::new(media(rate, channels), bitrate).err() {
+            Some(Error::Unsupported { setting } | Error::Invalid { setting, .. }) => setting,
+            other => panic!("{other:?}"),
+        };
+    assert_eq!(refused(32_000, 2, 128_000), "this sample rate");
+    assert_eq!(refused(96_000, 2, 128_000), "this sample rate");
+    assert_eq!(refused(48_000, 3, 128_000), "more than two channels");
+    assert_eq!(refused(48_000, 2, 47_999), "bitrate");
+    assert_eq!(refused(48_000, 1, 256_001), "bitrate");
+    assert_eq!(refused(48_000, 1, 0), "bitrate");
 }
 
 fn hostile(frames: usize) -> Vec<(&'static str, Vec<f32>)> {
@@ -367,7 +365,16 @@ fn sound_stays_in_sync_inside_a_recording() {
     };
     let interval = TimeBase::new(1, 30).unwrap();
     let clock = TimeBase::new(1, 48_000).unwrap();
-    let mut video = H264Encoder::live(size, interval, clock, 30, RateControl::Cqp(30)).unwrap();
+    let mut video = H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(30),
+            ..H264Config::basic(RateControl::Cqp(30))
+        },
+        size,
+        interval,
+        clock,
+    )
+    .unwrap();
     let mut pool = FramePool::new(size, 2).unwrap();
     for (kind, name) in [
         (Container::FragmentedMp4, "mp4"),
@@ -376,7 +383,7 @@ fn sound_stays_in_sync_inside_a_recording() {
     ] {
         video.reset().unwrap();
         let mut file = Vec::new();
-        let mut r = Recording::new(kind, Some(e.stream())).unwrap();
+        let mut r = Recording::new(kind, Some(e.stream().clone())).unwrap();
         for i in 0..30 {
             let mut frame = pool.try_acquire().unwrap().freeze();
             frame.pts = Some(Timestamp {

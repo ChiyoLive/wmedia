@@ -207,7 +207,7 @@ fn encoder(edit: impl Fn(&mut H264Config)) -> Encoder {
         .unwrap();
     config.rate.mode = RateMode::Constant;
     config.rate.bitrate = 8_000_000;
-    config.set_gop(INFINITE);
+    config.set_keyframe_interval(INFINITE);
     edit(&mut config);
     nvenc
         .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
@@ -238,7 +238,7 @@ fn bitrate_and_frame_rate_change_while_encoding() {
     let mut sizes = Vec::new();
     for step in 0..3u64 {
         match step {
-            1 => encoder.set_bitrate(1_500_000, 0).unwrap(),
+            1 => encoder.set_bitrate(1_500_000).unwrap(),
             2 => {
                 let config = encoder.config().clone();
                 encoder
@@ -568,7 +568,7 @@ fn packets_fit_the_mp4_muxer() {
         config.rate.mode = RateMode::ConstantQp;
         config.rate.constant_qp = Qp::all(20);
         config.vui.color = Some(ColorTags::BT709);
-        config.set_gop(10);
+        config.set_keyframe_interval(10);
         edit(&mut config);
         let mut encoder = nvenc
             .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
@@ -605,4 +605,60 @@ fn packets_fit_the_mp4_muxer() {
         );
         assert!(luma_error(&output.stdout, 30) < 30.0);
     }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn a_new_bitrate_respects_the_maximum_and_needs_rate_control() {
+    let refused = |result: Result<(), Error>| match result {
+        Err(Error::Invalid { setting, .. }) => setting,
+        other => panic!("{other:?}"),
+    };
+    let mut variable = encoder(|c| {
+        c.rate.mode = RateMode::Variable;
+        c.rate.bitrate = 4_000_000;
+        c.rate.max_bitrate = 6_000_000;
+    });
+    assert_eq!(refused(variable.set_bitrate(6_000_001)), "maximum bitrate");
+    assert_eq!(variable.config().rate.bitrate, 4_000_000);
+    variable.set_bitrate(6_000_000).unwrap();
+    assert_eq!(variable.config().rate.bitrate, 6_000_000);
+    assert_eq!(variable.config().rate.max_bitrate, 6_000_000);
+    let mut constant = encoder(|c| {
+        c.rate.mode = RateMode::ConstantQp;
+    });
+    refused(constant.set_bitrate(1_000_000));
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn an_idr_request_waits_for_an_accepted_picture() {
+    let manual = |kind, order| PictureOptions {
+        manual: Some(Manual {
+            kind,
+            order,
+            reference: true,
+        }),
+        ..Default::default()
+    };
+    let mut pool = FramePool::new(size(SIZE.0, SIZE.1), 1).unwrap();
+    let mut encoder = encoder(|c| c.structure.manual_types = true);
+    let (mut packets, mut reports) = (Vec::new(), Vec::new());
+    let mut send = |encoder: &mut Encoder, n, options| {
+        let result = encoder.send(Picture {
+            options,
+            ..nv12(&mut pool, n)
+        });
+        drain(encoder, &mut packets, &mut reports);
+        result.is_ok()
+    };
+    assert!(send(&mut encoder, 0, manual(PictureKind::Idr, 0)));
+    encoder.request_idr();
+    assert!(!send(&mut encoder, 1, manual(PictureKind::P, 2)));
+    assert!(send(&mut encoder, 1, manual(PictureKind::Idr, 0)));
+    assert!(send(&mut encoder, 2, manual(PictureKind::P, 2)));
+    encoder.finish().unwrap();
+    drain(&mut encoder, &mut packets, &mut reports);
+    let access: Vec<_> = packets.iter().map(|p| p.flags.random_access).collect();
+    assert_eq!(access, [true, true, false]);
 }

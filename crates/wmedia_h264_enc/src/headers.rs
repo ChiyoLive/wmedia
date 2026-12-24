@@ -47,7 +47,7 @@ impl Layout {
         };
         let (width, height) = (size.width.get(), size.height.get());
         if (width | height) & 1 != 0 {
-            return Err(Error::Range);
+            return Err(Error::Internal);
         }
         let (units, rate) = interval.ratio();
         let padding = |n: u32| (n.wrapping_neg() % 16) / 2;
@@ -66,7 +66,7 @@ impl Layout {
                 color,
                 timing: Some(Timing {
                     units,
-                    scale: rate.checked_mul(2).ok_or(Error::Range)?,
+                    scale: rate.checked_mul(2).ok_or(Error::Internal)?,
                     // Permit capture gaps.
                     fixed: false,
                 }),
@@ -95,7 +95,7 @@ impl Layout {
             transform_8x8: profile == 100,
             ..Pps::default()
         };
-        ParameterSets::new(sps, pps)
+        Ok(ParameterSets::new(sps, pps)?)
     }
 }
 
@@ -158,7 +158,7 @@ impl Job {
         let explicit = matches!(sets.sps().order, PictureOrder::Explicit { .. });
         let b = matches!(self.kind, Slice::Bidirectional(_));
         if (!self.split && first_mb != 0) || explicit != self.poc.is_some() || (b && !explicit) {
-            return Err(Error::Range);
+            return Err(Error::Internal);
         }
         let filtered = if b {
             self.b_prediction.deblock
@@ -172,7 +172,7 @@ impl Job {
                 ..SliceOrder::default()
             },
             active: [1; 2],
-            qp: qp.try_into().map_err(|_| Error::Range)?,
+            qp: qp.try_into().map_err(|_| Error::Internal)?,
             deblocking: Deblocking {
                 edges: match (filtered, self.split) {
                     (false, _) => FilteredEdges::None,
@@ -214,7 +214,7 @@ impl Job {
                     // Only the most recent reference is weighted.
                     let mut entries = [[PredictionWeight::IDENTITY; 3]; 4];
                     entries[0] = weight;
-                    header.weights = Some(weights(entries.get(..=older).ok_or(Error::Range)?));
+                    header.weights = Some(weights(entries.get(..=older).ok_or(Error::Internal)?));
                 }
             }
             Slice::Bidirectional(number) => {
@@ -224,7 +224,7 @@ impl Job {
                 header.spatial_direct = self.temporal_scale().is_none();
             }
         }
-        header.write(writer, sets.sps(), sets.pps())
+        Ok(header.write(writer, sets.sps(), sets.pps())?)
     }
 }
 

@@ -107,15 +107,6 @@ choices! {
     }
 }
 
-/// Picture type to force while the driver chooses the others.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum Force {
-    /// Intra picture that keeps earlier references.
-    Intra,
-    /// Intra picture that starts a new sequence.
-    Idr,
-}
-
 /// Supplemental enhancement information to insert before the picture.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Sei {
@@ -216,8 +207,9 @@ pub struct Manual {
 /// Settings for one picture.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PictureOptions {
-    /// Force an intra picture.
-    pub force: Option<Force>,
+    /// Code an intra picture that keeps earlier references. For an IDR
+    /// picture use [Encoder::request_idr](super::Encoder::request_idr).
+    pub force_intra: bool,
     /// Write the parameter sets before this picture. The driver does it only
     /// for a forced IDR picture.
     pub parameter_sets: bool,
@@ -297,14 +289,11 @@ unsafe impl Send for Payload {}
 impl Payload {
     /// Move the picture's settings into driver parameters. Lengths were
     /// checked by the encoder.
-    pub fn apply(options: PictureOptions, raw: &mut sys::NV_ENC_PIC_PARAMS) -> Self {
+    pub fn apply(options: PictureOptions, idr: bool, raw: &mut sys::NV_ENC_PIC_PARAMS) -> Self {
         let mut kept = Self::default();
-        raw.encodePicFlags |= match options.force {
-            None => 0,
-            Some(Force::Intra) => sys::NV_ENC_PIC_FLAG_FORCEINTRA,
-            Some(Force::Idr) => sys::NV_ENC_PIC_FLAG_FORCEIDR,
-        };
         for (flag, set) in [
+            (sys::NV_ENC_PIC_FLAG_FORCEIDR, idr),
+            (sys::NV_ENC_PIC_FLAG_FORCEINTRA, options.force_intra && !idr),
             (sys::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS, options.parameter_sets),
             (
                 sys::NV_ENC_PIC_FLAG_PREQPDELTAMINQP,

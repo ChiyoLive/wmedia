@@ -1,6 +1,6 @@
 //! Open the library preset with the options and workers of this command.
 use wmedia::core::{TimeBase, Video};
-use wmedia::h264_enc::{EncodingMode, H264Encoder, RateControl};
+use wmedia::h264_enc::{EncodingMode, H264Config, H264Encoder, RateControl};
 
 pub(crate) struct Session {
     pub encoder: H264Encoder,
@@ -25,22 +25,16 @@ pub(crate) fn open(
         } else {
             u32::from(args.slices)
         }) as u8;
-    let mut enc = H264Encoder::preset(
-        mode,
-        size,
-        interval,
-        interval,
-        keyint,
-        rate,
-        slices.try_into()?,
-    )?;
-    enc.set_color(args.color())?;
+    let mut config = H264Config {
+        slices,
+        keyframe_interval: Some(keyint),
+        color: args.color(),
+        ..H264Config::preset(mode, rate)
+    };
     if args.game_detail() {
         // Preserve persistent detail and favor larger B partitions.
-        let mut policy = enc.tuning();
-        policy.game_detail = true;
-        policy.b_prediction.partition_cost = Some(14);
-        enc.set_tuning(policy)?;
+        config.search.game_detail = true;
+        config.search.b_prediction.partition_cost = Some(14);
     }
     #[cfg(not(target_arch = "wasm32"))]
     let pool = if slices > 1 {
@@ -55,13 +49,13 @@ pub(crate) fn open(
             builder
         };
         let pool = std::sync::Arc::new(builder.build()?);
-        enc.set_preset_pool(pool.clone())?;
+        config.threads.pool = Some(pool.clone());
         Some(pool)
     } else {
         None
     };
     Ok(Session {
-        encoder: enc,
+        encoder: H264Encoder::new(config, size, interval, interval)?,
         #[cfg(not(target_arch = "wasm32"))]
         pool,
     })

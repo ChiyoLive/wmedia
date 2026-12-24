@@ -27,7 +27,7 @@ impl EncodingMode {
     ///
     /// Round down to stay within two seconds for streaming or four seconds
     /// for recording. Returns `None` if no whole frame fits or the result
-    /// exceeds `u32`. Pass this explicitly to the encoder constructor.
+    /// exceeds `u32`. The encoder uses it when the settings name no interval.
     pub fn recommended_keyframe_interval(
         self,
         frame_interval: wmedia_core::TimeBase,
@@ -400,7 +400,7 @@ impl Lookahead {
         }
     }
 
-    fn motion_groups(&self, policy: &crate::Tuning) -> bool {
+    fn motion_groups(&self, policy: &crate::SearchTuning) -> bool {
         self.mode == EncodingMode::Recording
             && self.max_b == 3
             && self.tree.is_some()
@@ -409,7 +409,7 @@ impl Lookahead {
 
     // Only multi-distance group costs need older reduced images. All
     // other policies can prepare consecutive pairs on the input thread.
-    fn analysis_depth(&self, policy: &crate::Tuning) -> usize {
+    fn analysis_depth(&self, policy: &crate::SearchTuning) -> usize {
         if policy.groups.full_span || self.motion_groups(policy) {
             0
         } else {
@@ -422,7 +422,7 @@ impl Lookahead {
         prepared: PreparedFrame,
         force: bool,
         [pts, dts]: [Option<i64>; 2],
-        tuning: &crate::Tuning,
+        tuning: &crate::SearchTuning,
         input: InputOptions,
     ) {
         let (frame, pair) = prepared.split();
@@ -546,6 +546,23 @@ impl Lookahead {
             dts,
             rate: self.next_rate.take(),
         });
+    }
+
+    pub fn new(mode: EncodingMode, b_frames: u8, temporal_aq: Option<Option<u8>>) -> Self {
+        Self {
+            mode,
+            queue: VecDeque::with_capacity(mode.lookahead() + 1),
+            previous: None,
+            moving_gop: false,
+            next_rate: None,
+            pending: None,
+            target: temporal::Target::default(),
+            max_b: usize::from(b_frames.max(1)),
+            tree: temporal_aq.map(tree::Tree::new),
+            deferred: None,
+            last_pts: None,
+            earlier_pts: None,
+        }
     }
 
     pub fn clear(&mut self) {
@@ -850,7 +867,7 @@ impl Lookahead {
                 encoder.rate = saved;
             }
             let crate::Dispatch::Scheduled { idr } = result? else {
-                return Err(Error::Range);
+                return Err(Error::Internal);
             };
             if abr && idr {
                 break;
@@ -860,7 +877,7 @@ impl Lookahead {
     }
 
     fn dispatch(&mut self, encoder: &mut H264Encoder) -> Result<crate::Dispatch, Error> {
-        let head = self.queue.front().ok_or(Error::Range)?;
+        let head = self.queue.front().ok_or(Error::Internal)?;
         let policy = encoder.tuning;
         let allocation = tree::Allocation::new(&policy, self.mode);
         let origin = if self.tree.is_some() {
@@ -1471,186 +1488,6 @@ impl Lookahead {
 }
 
 impl H264Encoder {
-    /// Select buffering on a fresh or reset session. The queue owns at most
-    /// `mode.lookahead() + 1` frames. Call finish and receive to drain the tail.
-    pub fn set_encoding_mode(&mut self, mode: EncodingMode) -> Result<(), Error> {
-        if self.finished || self.last_qp.is_some() || self.in_flight() != 0 {
-            return Err(Error::Range);
-        }
-        if self.pyramid {
-            self.set_b_pyramid(false)?;
-        }
-        if self.reordered && mode == EncodingMode::ZeroLatency {
-            self.set_b_frames(false)?;
-        }
-        if let Some(rate) = self.lookahead.as_ref().and_then(|l| l.next_rate) {
-            self.rate.set_bitrate(rate)?;
-        }
-        self.feedback = Default::default();
-        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-        {
-            self.frame_depth = 0;
-        }
-        self.rdo = None;
-        self.angular = false;
-        self.lookahead = (mode != EncodingMode::ZeroLatency).then(|| {
-            Box::new(Lookahead {
-                mode,
-                queue: VecDeque::with_capacity(mode.lookahead() + 1),
-                previous: None,
-                moving_gop: false,
-                next_rate: None,
-                pending: None,
-                target: temporal::Target::default(),
-                max_b: 1,
-                tree: None,
-                deferred: None,
-                last_pts: None,
-                earlier_pts: None,
-            })
-        });
-        if self.weighted_p != self.use_weights(self.reordered, self.pyramid) {
-            self.publish_layout(self.reordered, self.pyramid, self.p_references)?;
-        }
-        Ok(())
-    }
-
-    /// Search six additional directions in Intra4x4 blocks with CAVLC or
-    /// buffered High. High also searches Intra8x8. Requires mode decision.
-    /// Set before submitting frames. Selecting an encoding mode clears it.
-    pub fn set_directional_intra(&mut self, enabled: bool) -> Result<(), Error> {
-        let supported = self.tools.entropy == crate::Entropy::Cavlc || self.buffered_high();
-        self.check_search(enabled, supported)?;
-        self.angular = enabled;
-        Ok(())
-    }
-
-    /// Compare shortlisted High-profile I/P modes using reconstructed samples
-    /// and CABAC cost. Select Live or Recording first, with mode decision on.
-    /// Reset preserves the setting. Selecting an encoding mode clears it.
-    pub fn set_rdo(&mut self, enabled: bool) -> Result<(), Error> {
-        self.check_search(enabled, self.buffered_high())?;
-        self.rdo = enabled.then(|| self.encoding_mode());
-        Ok(())
-    }
-
-    fn buffered_high(&self) -> bool {
-        self.lookahead.is_some() && self.bands[0].high()
-    }
-
-    fn check_search(&self, enabled: bool, supported: bool) -> Result<(), Error> {
-        if self.finished
-            || self.last_qp.is_some()
-            || self.in_flight() != 0
-            || (enabled && (!self.tools.mode_decision || !supported))
-        {
-            return Err(Error::Range);
-        }
-        Ok(())
-    }
-
-    /// Enable experimental temporal AQ after selecting Live or Recording.
-    /// Requires spatial variance AQ and non-CQP rate control. Selecting a
-    /// new encoding mode clears this option. Reset preserves the setting.
-    pub fn set_mb_tree(&mut self, enabled: bool) -> Result<(), Error> {
-        if self.finished
-            || self.last_qp.is_some()
-            || self.in_flight() != 0
-            || (enabled && (self.rate.fixed_qp() || !self.tools.variance_aq))
-        {
-            return Err(Error::Range);
-        }
-        let Some(queue) = &mut self.lookahead else {
-            return if enabled { Err(Error::Range) } else { Ok(()) };
-        };
-        queue.tree = enabled.then(|| tree::Tree::new(self.rate.crf()));
-        Ok(())
-    }
-
-    /// Allow up to three consecutive disposable B pictures in buffered High
-    /// sessions. Zero disables reordering. The decoder still holds just one
-    /// future anchor. Selecting a new buffered mode restores a limit of one.
-    pub fn set_max_b_frames(&mut self, count: u8) -> Result<(), Error> {
-        if count > 3 {
-            return Err(Error::Range);
-        }
-        if self.pyramid && count > 0 && count < 3 {
-            self.set_b_pyramid(false)?;
-        }
-        self.configure_reorder(count > 0)?;
-        if let Some(q) = &mut self.lookahead {
-            q.max_b = usize::from(count.max(1));
-        }
-        Ok(())
-    }
-
-    /// Opt in to one disposable B picture between High-profile anchors.
-    /// Select Live or Recording first. This changes the stream descriptor,
-    /// requires strictly increasing input PTS and returns packets in decode
-    /// order. The first DTS precedes the first PTS by one nominal frame.
-    pub fn set_b_frames(&mut self, enabled: bool) -> Result<(), Error> {
-        self.set_max_b_frames(u8::from(enabled))
-    }
-
-    fn configure_reorder(&mut self, enabled: bool) -> Result<(), Error> {
-        if self.finished || self.last_qp.is_some() || self.in_flight() != 0 {
-            return Err(Error::Range);
-        }
-        if enabled == self.reordered {
-            return Ok(());
-        }
-        if self.lookahead.is_none() || !self.bands[0].high() {
-            return Err(Error::Range);
-        }
-        if enabled
-            && self
-                .period
-                .rescale(1, self.stream.time_base, super::Rounding::Nearest)
-                .is_none_or(|t| t <= 0)
-        {
-            return Err(Error::Range);
-        }
-        self.publish_layout(enabled, false, self.p_references)?;
-        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-        if !enabled {
-            self.frame_depth = 0;
-        }
-        Ok(())
-    }
-
-    /// Use a reference B in full three-B groups and, with adaptive
-    /// pyramids and temporal AQ, in two-B groups as well. Call after
-    /// `set_max_b_frames(3)` on a fresh buffered High session. This publishes
-    /// a new stream with four decoder slots and two frames of DTS lead,
-    /// including short tails. Reset preserves the choice. Changing mode or
-    /// reducing the B limit clears it.
-    pub fn set_b_pyramid(&mut self, enabled: bool) -> Result<(), Error> {
-        if self.finished
-            || self.in_flight() != 0
-            || self.last_qp.is_some()
-            || (enabled
-                && (!self.reordered || self.lookahead.as_ref().is_none_or(|l| l.max_b != 3)))
-        {
-            return Err(Error::Range);
-        }
-        if self.pyramid != enabled {
-            self.publish_layout(true, enabled, self.p_references)?;
-        }
-        Ok(())
-    }
-
-    /// Whether full three-B groups use a reference midpoint.
-    pub fn b_pyramid(&self) -> bool {
-        self.pyramid
-    }
-
-    /// Current software buffering policy.
-    pub fn encoding_mode(&self) -> EncodingMode {
-        self.lookahead
-            .as_ref()
-            .map_or(EncodingMode::ZeroLatency, |l| l.mode)
-    }
-
     /// Accepted frames whose packets have not yet been returned.
     pub fn in_flight(&self) -> usize {
         self.lookahead
@@ -1846,11 +1683,20 @@ fn spatial_detail_limits_the_intra_probe_and_forced_idr_clears_its_history() {
         height: 144.try_into().unwrap(),
     };
     let time = TimeBase::new(1, 60).unwrap();
-    let mut enc = H264Encoder::live(size, time, time, 60, crate::RateControl::Crf(27)).unwrap();
-    enc.set_encoding_mode(EncodingMode::Live).unwrap();
+    let mut enc = H264Encoder::new(
+        crate::H264Config {
+            keyframe_interval: Some(60),
+            ..crate::H264Config::basic(crate::RateControl::Crf(27))
+        },
+        size,
+        time,
+        time,
+    )
+    .unwrap();
+    enc.change(|c| c.mode = EncodingMode::Live).unwrap();
     let queue = enc.lookahead.as_mut().unwrap();
     let mut pool = FramePool::<Yuv420p>::new(size, 7).unwrap();
-    let tuning = crate::Tuning {
+    let tuning = crate::SearchTuning {
         motion: crate::tuning::MotionTuning {
             intra_probe: Some(Default::default()),
             ..Default::default()
@@ -1894,8 +1740,17 @@ fn live_motion_run_obeys_the_floor_and_control_boundaries() {
         height: 32.try_into().unwrap(),
     };
     let time = TimeBase::new(1, 60).unwrap();
-    let mut enc = H264Encoder::live(size, time, time, 60, crate::RateControl::Crf(27)).unwrap();
-    enc.set_encoding_mode(EncodingMode::Live).unwrap();
+    let mut enc = H264Encoder::new(
+        crate::H264Config {
+            keyframe_interval: Some(60),
+            ..crate::H264Config::basic(crate::RateControl::Crf(27))
+        },
+        size,
+        time,
+        time,
+    )
+    .unwrap();
+    enc.change(|c| c.mode = EncodingMode::Live).unwrap();
     let look = enc.lookahead.as_mut().unwrap();
     let mut pool = FramePool::<Yuv420p>::new(size, 4).unwrap();
     for luma in [40, 43, 46, 46] {
@@ -1905,7 +1760,7 @@ fn live_motion_run_obeys_the_floor_and_control_boundaries() {
             frame.freeze().into(),
             false,
             [None; 2],
-            &crate::Tuning::default(),
+            &crate::SearchTuning::default(),
             InputOptions::default(),
         );
     }
@@ -1940,8 +1795,17 @@ fn cadence_requires_two_motion_repeat_pairs_inside_one_interval() {
         height: 32.try_into().unwrap(),
     };
     let time = TimeBase::new(1, 60).unwrap();
-    let mut enc = H264Encoder::live(size, time, time, 60, crate::RateControl::Crf(27)).unwrap();
-    enc.set_encoding_mode(EncodingMode::Live).unwrap();
+    let mut enc = H264Encoder::new(
+        crate::H264Config {
+            keyframe_interval: Some(60),
+            ..crate::H264Config::basic(crate::RateControl::Crf(27))
+        },
+        size,
+        time,
+        time,
+    )
+    .unwrap();
+    enc.change(|c| c.mode = EncodingMode::Live).unwrap();
     let look = enc.lookahead.as_mut().unwrap();
     let mut pool = FramePool::<Yuv420p>::new(size, 6).unwrap();
     let min = std::num::NonZeroU8::new(6).unwrap();
@@ -1953,7 +1817,7 @@ fn cadence_requires_two_motion_repeat_pairs_inside_one_interval() {
             frame.freeze().into(),
             false,
             [None; 2],
-            &crate::Tuning::default(),
+            &crate::SearchTuning::default(),
             InputOptions::default(),
         );
     }
@@ -2002,8 +1866,17 @@ fn startup_preserves_texture_unless_motion_is_followed_by_reuse() {
         height: 144.try_into().unwrap(),
     };
     let time = TimeBase::new(1, 60).unwrap();
-    let mut enc = H264Encoder::live(size, time, time, 60, crate::RateControl::Crf(27)).unwrap();
-    enc.set_encoding_mode(EncodingMode::Live).unwrap();
+    let mut enc = H264Encoder::new(
+        crate::H264Config {
+            keyframe_interval: Some(60),
+            ..crate::H264Config::basic(crate::RateControl::Crf(27))
+        },
+        size,
+        time,
+        time,
+    )
+    .unwrap();
+    enc.change(|c| c.mode = EncodingMode::Live).unwrap();
     let look = enc.lookahead.as_mut().unwrap();
     let mut pool = FramePool::<Yuv420p>::new(size, 6).unwrap();
     for base in [40, 55, 70, 70, 85, 85] {
@@ -2018,7 +1891,7 @@ fn startup_preserves_texture_unless_motion_is_followed_by_reuse() {
             frame.freeze().into(),
             false,
             [None; 2],
-            &crate::Tuning::default(),
+            &crate::SearchTuning::default(),
             InputOptions::default(),
         );
     }
@@ -2046,7 +1919,7 @@ fn startup_preserves_texture_unless_motion_is_followed_by_reuse() {
 
 #[test]
 fn a_repeat_pair_cannot_cross_an_idr_or_rate_change() {
-    use crate::{CodingTools, Entropy, RateControl};
+    use crate::{H264Config, Profile, RateControl, Tools};
     use wmedia_core::{Encoder, FramePool, Session, TimeBase, Timestamp};
     let size = Video {
         width: 32.try_into().unwrap(),
@@ -2059,29 +1932,30 @@ fn a_repeat_pair_cannot_cross_an_idr_or_rate_change() {
         (60, true, false, false),
         (60, false, true, false),
     ] {
-        let mut enc = H264Encoder::high(
+        let mut enc = H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(gop),
+                tools: Tools {
+                    mode_decision: true,
+                    ..Default::default()
+                },
+                ..H264Config::basic(RateControl::Abr {
+                    bitrate: 60_000,
+                    vbv_size: 60_000,
+                })
+            },
             size,
             time,
             time,
-            gop,
-            RateControl::Abr {
-                bitrate: 60_000,
-                vbv_buffer: 60_000,
-            },
-            CodingTools {
-                entropy: Entropy::Cabac,
-                mode_decision: true,
-                ..Default::default()
-            },
-            1.try_into().unwrap(),
         )
         .unwrap();
-        enc.set_encoding_mode(EncodingMode::Live).unwrap();
-        enc.set_rdo(true).unwrap();
-        enc.set_b_frames(true).unwrap();
-        let mut tuning = enc.tuning();
+        enc.change(|c| c.mode = EncodingMode::Live).unwrap();
+        enc.change(|c| c.tools.rdo = true).unwrap();
+        enc.change(|c| c.b_frames = 1).unwrap();
+        let mut tuning = enc.config().search;
         tuning.repeat_feedback = Some(Default::default());
-        enc.set_tuning(tuning).unwrap();
+        enc.change(|c| c.search = tuning).unwrap();
         let mut pool = FramePool::<Yuv420p>::new(size, 7).unwrap();
         for (i, luma) in [40, 56, 56, 72, 72, 88, 88].into_iter().enumerate() {
             if i == 2 {
@@ -2132,18 +2006,20 @@ fn still_run_requires_three_future_steps_before_any_boundary() {
         height: 32.try_into().unwrap(),
     };
     let time = TimeBase::new(1, 60).unwrap();
-    let mut enc = H264Encoder::live(
+    let mut enc = H264Encoder::new(
+        crate::H264Config {
+            keyframe_interval: Some(60),
+            ..crate::H264Config::basic(crate::RateControl::Abr {
+                bitrate: 480_000,
+                vbv_size: 480_000,
+            })
+        },
         size,
         time,
         time,
-        60,
-        crate::RateControl::Abr {
-            bitrate: 480_000,
-            vbv_buffer: 480_000,
-        },
     )
     .unwrap();
-    enc.set_encoding_mode(EncodingMode::Live).unwrap();
+    enc.change(|c| c.mode = EncodingMode::Live).unwrap();
     let look = enc.lookahead.as_mut().unwrap();
     let mut pool = FramePool::<Yuv420p>::new(size, 4).unwrap();
     for _ in 0..4 {
@@ -2153,7 +2029,7 @@ fn still_run_requires_three_future_steps_before_any_boundary() {
             frame.freeze().into(),
             false,
             [None; 2],
-            &crate::Tuning::default(),
+            &crate::SearchTuning::default(),
             InputOptions::default(),
         );
     }
@@ -2174,46 +2050,51 @@ fn still_run_requires_three_future_steps_before_any_boundary() {
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
 #[test]
 fn live_can_queue_both_halves_of_multiple_repeat_pairs() {
-    use crate::{CodingTools, Entropy, RateControl};
+    use crate::{H264Config, Profile, RateControl, Tools};
     use wmedia_core::{Encoder, FramePool, Session, TimeBase, Timestamp};
     let size = Video {
         width: 32.try_into().unwrap(),
         height: 32.try_into().unwrap(),
     };
     let time = TimeBase::new(1, 60).unwrap();
-    let mut encoder = H264Encoder::high(
+    let mut encoder = H264Encoder::new(
+        H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(60),
+            tools: Tools {
+                mode_decision: true,
+                ..Default::default()
+            },
+            ..H264Config::basic(RateControl::Abr {
+                bitrate: 60_000,
+                vbv_size: 60_000,
+            })
+        },
         size,
         time,
         time,
-        60,
-        RateControl::Abr {
-            bitrate: 60_000,
-            vbv_buffer: 60_000,
-        },
-        CodingTools {
-            entropy: Entropy::Cabac,
-            mode_decision: true,
-            ..Default::default()
-        },
-        1.try_into().unwrap(),
     )
     .unwrap();
-    encoder.set_encoding_mode(EncodingMode::Live).unwrap();
-    encoder.set_rdo(true).unwrap();
-    encoder.set_b_frames(true).unwrap();
-    let mut tuning = encoder.tuning();
+    encoder.change(|c| c.mode = EncodingMode::Live).unwrap();
+    encoder.change(|c| c.tools.rdo = true).unwrap();
+    encoder.change(|c| c.b_frames = 1).unwrap();
+    let mut tuning = encoder.config().search;
     tuning.repeat_feedback = Some(crate::tuning::RepeatFeedback {
         disposable: true,
         ..Default::default()
     });
-    encoder.set_tuning(tuning).unwrap();
-    encoder.set_slice_pool(Some(std::sync::Arc::new(
-        rayon_core::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap(),
-    )));
-    encoder.set_frame_pipeline(5).unwrap();
+    encoder.change(|c| c.search = tuning).unwrap();
+    encoder
+        .change(|c| {
+            c.threads.pool = Some(std::sync::Arc::new(
+                rayon_core::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .build()
+                    .unwrap(),
+            ))
+        })
+        .unwrap();
+    encoder.change(|c| c.threads.pictures = Some(5)).unwrap();
     let mut pool = FramePool::<Yuv420p>::new(size, 11).unwrap();
     let mut peak = 0;
     for n in 0..35usize {

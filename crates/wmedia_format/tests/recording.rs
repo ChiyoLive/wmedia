@@ -10,7 +10,7 @@ use wmedia_core::{
     StreamDesc, TimeBase, Timestamp, Video,
 };
 use wmedia_format::{Container, MuxError, Recording};
-use wmedia_h264_enc::{H264Encoder, RateControl};
+use wmedia_h264_enc::{H264Config, H264Encoder, RateControl};
 
 const KINDS: [Container; 3] = [Container::FragmentedMp4, Container::Mp4, Container::Flv];
 
@@ -45,8 +45,16 @@ fn timeline(kind: Container, rate: RateControl) -> Vec<u8> {
         height: 34.try_into().unwrap(),
     };
     let interval = TimeBase::new(1, 30).unwrap();
-    let mut enc =
-        H264Encoder::live(size, interval, TimeBase::new(1, 90000).unwrap(), 60, rate).unwrap();
+    let mut enc = H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(60),
+            ..H264Config::basic(rate)
+        },
+        size,
+        interval,
+        TimeBase::new(1, 90000).unwrap(),
+    )
+    .unwrap();
     let mut pool = FramePool::new(size, 1).unwrap();
     let mut live = Recording::new(Container::Flv, None).unwrap();
     let audio = audio();
@@ -241,7 +249,7 @@ fn playback_with_vbv_and_filler() {
         Container::FragmentedMp4,
         RateControl::Cbr {
             bitrate: 1_200_000,
-            vbv_buffer: 1_200_000,
+            vbv_size: 1_200_000,
         },
     );
     assert!(
@@ -258,7 +266,16 @@ fn decode_epoch_and_rejection_preserve_pending_samples() {
         height: 16.try_into().unwrap(),
     };
     let base = TimeBase::new(1, 30).unwrap();
-    let mut enc = H264Encoder::live(size, base, base, 60, RateControl::Cqp(28)).unwrap();
+    let mut enc = H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(60),
+            ..H264Config::basic(RateControl::Cqp(28))
+        },
+        size,
+        base,
+        base,
+    )
+    .unwrap();
     let mut pool = FramePool::new(size, 1).unwrap();
     enc.send(pool.try_acquire().unwrap().freeze()).unwrap();
     let Output::Ready(mut pkt) = enc.receive().unwrap() else {
@@ -297,8 +314,17 @@ fn tagged_with_audio(kind: Container, color: Option<ColorTags>, times: &[i64]) -
         height: 32.try_into().unwrap(),
     };
     let second = TimeBase::new(1, 1).unwrap();
-    let mut enc = H264Encoder::live(size, second, second, 60, RateControl::Cqp(28)).unwrap();
-    enc.set_color(color).unwrap();
+    let mut enc = H264Encoder::new(
+        H264Config {
+            color,
+            keyframe_interval: Some(60),
+            ..H264Config::basic(RateControl::Cqp(28))
+        },
+        size,
+        second,
+        second,
+    )
+    .unwrap();
     let mut pool = FramePool::new(size, 1).unwrap();
     let track = audio();
     let mut mux = Recording::new(kind, Some(track.clone())).unwrap();
@@ -388,27 +414,21 @@ fn audio_gaps_keep_their_place() {
 #[ignore = "requires ffprobe and ffmpeg"]
 fn verify_real_b_frames_and_audio_start() {
     use wmedia_core::Session;
-    use wmedia_h264_enc::{CodingTools, EncodingMode, Entropy};
+    use wmedia_h264_enc::{EncodingMode, Profile};
     let size = Video {
         width: 32.try_into().unwrap(),
         height: 32.try_into().unwrap(),
     };
     let base = TimeBase::new(1, 30).unwrap();
-    let mut enc = H264Encoder::high(
-        size,
-        base,
-        base,
-        5,
-        RateControl::Cqp(24),
-        CodingTools {
-            entropy: Entropy::Cabac,
-            ..Default::default()
-        },
-        2.try_into().unwrap(),
-    )
-    .unwrap();
-    enc.set_encoding_mode(EncodingMode::Live).unwrap();
-    enc.set_b_frames(true).unwrap();
+    let config = H264Config {
+        mode: EncodingMode::Live,
+        profile: Profile::High,
+        keyframe_interval: Some(5),
+        slices: 2,
+        b_frames: 1,
+        ..H264Config::basic(RateControl::Cqp(24))
+    };
+    let mut enc = H264Encoder::new(config, size, base, base).unwrap();
     let mut pool = FramePool::new(size, 5).unwrap();
     for i in 0..5 {
         let mut h = pool.try_acquire().unwrap();

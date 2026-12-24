@@ -6,6 +6,7 @@ mod format;
 mod frame;
 mod pcm;
 mod stream;
+mod threads;
 mod time;
 
 pub use bytes::Bytes;
@@ -14,4 +15,5 @@ pub use format::*;
 pub use frame::*;
 pub use pcm::*;
 pub use stream::*;
+pub use threads::*;
 pub use time::*;

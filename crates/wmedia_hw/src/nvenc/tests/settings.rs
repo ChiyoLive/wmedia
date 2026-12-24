@@ -105,6 +105,7 @@ struct Case {
     tuning: Tuning,
     edit: fn(&mut H264Config),
     options: fn(u64) -> PictureOptions,
+    idr: Option<u64>,
     check: fn(&Seen),
 }
 
@@ -118,6 +119,7 @@ fn case(name: &'static str, edit: fn(&mut H264Config), check: fn(&Seen)) -> Case
         tuning: Tuning::LowLatency,
         edit,
         options: |_| PictureOptions::default(),
+        idr: None,
         check,
     }
 }
@@ -133,6 +135,10 @@ impl Case {
     }
     fn each(mut self, options: fn(u64) -> PictureOptions) -> Self {
         self.options = options;
+        self
+    }
+    fn idr_at(mut self, n: u64) -> Self {
+        self.idr = Some(n);
         self
     }
 }
@@ -295,7 +301,7 @@ fn structure_cases() -> Vec<Case> {
     vec![
         case(
             "GOP",
-            |c| c.set_gop(6),
+            |c| c.set_keyframe_interval(6),
             |s| assert_eq!(s.kinds(), "DPPPPP".repeat(4)),
         ),
         case(
@@ -410,7 +416,7 @@ fn structure_cases() -> Vec<Case> {
         case(
             "periodic intra refresh",
             |c| {
-                c.set_gop(INFINITE);
+                c.set_keyframe_interval(INFINITE);
                 c.structure.intra_refresh = Some(IntraRefresh {
                     period: 10,
                     duration: 5,
@@ -427,7 +433,7 @@ fn structure_cases() -> Vec<Case> {
         case(
             "intra refresh on request",
             |c| {
-                c.set_gop(INFINITE);
+                c.set_keyframe_interval(INFINITE);
                 c.structure.intra_refresh = Some(IntraRefresh {
                     period: 1000,
                     duration: 5,
@@ -498,19 +504,16 @@ fn structure_cases() -> Vec<Case> {
         }),
         case(
             "forced pictures",
-            |c| c.set_gop(INFINITE),
+            |c| c.set_keyframe_interval(INFINITE),
             |s| {
                 assert_eq!(s.kinds(), "DPPIPPDPPPPPPPPPPPPPPPPP");
             },
         )
         .each(|n| PictureOptions {
-            force: match n {
-                3 => Some(Force::Intra),
-                6 => Some(Force::Idr),
-                _ => None,
-            },
+            force_intra: n == 3,
             ..Default::default()
-        }),
+        })
+        .idr_at(6),
         case("reference distance", |_| {}, |_| {})
             .since(ApiVersion::V13_1)
             .each(|n| PictureOptions {
@@ -749,23 +752,23 @@ fn header_cases() -> Vec<Case> {
         case(
             "repeated parameter sets",
             |c| {
-                c.set_gop(8);
+                c.set_keyframe_interval(8);
                 c.headers.repeat_parameter_sets = true;
             },
             |s| assert_eq!(s.count(7).iter().sum::<usize>(), 3),
         ),
         case(
             "parameter sets on request",
-            |c| c.set_gop(INFINITE),
+            |c| c.set_keyframe_interval(INFINITE),
             |s| {
                 assert_eq!((s.count(7)[4], s.count(7)[5]), (0, 1));
             },
         )
         .each(|n| PictureOptions {
             parameter_sets: n == 5,
-            force: (n == 5).then_some(Force::Idr),
             ..Default::default()
-        }),
+        })
+        .idr_at(5),
         case(
             "parameter set numbers",
             |c| {
@@ -920,7 +923,7 @@ fn try_all(cases: &[Case]) {
                     return;
                 }
                 let mut encoder = encoder.unwrap_or_else(|e| panic!("{e}"));
-                let (packets, reports) = run(&mut encoder, COUNT, picture);
+                let (packets, reports) = run_with_idr(&mut encoder, COUNT, case.idr, picture);
                 let error = luma_error(&decode(stream(&packets), "nv12"), COUNT);
                 assert!(error < 400.0, "decoded error {error}");
                 (case.check)(&Seen::new(packets, reports));

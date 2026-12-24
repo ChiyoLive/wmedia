@@ -22,14 +22,12 @@ pub use sps::{Hrd, PictureOrder, Restrictions, Sps, Timing, Vui};
 
 use wmedia_core::{Bytes, Codec, CodecId, FramingId, Video};
 
-/// Errors while reading, writing or producing H.264 syntax.
+/// Errors while reading or writing H.264 syntax.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Error {
     /// Syntax element or configuration outside the supported range.
     Range,
-    /// Even the maximum QP exceeded the available VBV budget.
-    BufferExceeded,
     /// Unexpected end of bitstream.
     Truncated,
     /// Malformed Annex B framing or emulation prevention.
@@ -62,7 +60,6 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Range => "unsupported H.264 syntax value or configuration",
-            Self::BufferExceeded => "frame exceeds available VBV budget",
             Self::Truncated => "truncated H.264 syntax element",
             Self::InvalidNal => "invalid H.264 NAL unit",
             Self::MissingParameterSet => "missing H.264 parameter set",

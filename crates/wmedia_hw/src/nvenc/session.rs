@@ -1,7 +1,7 @@
 //! The running encoder.
 use super::{
-    ApiVersion, AreaStatistics, Capabilities, Error, Force, H264Config, Image, Nvenc, Payload,
-    Picture, PictureKind, QpMap, RateMode, Report, Slices, Statistics, Status,
+    ApiVersion, AreaStatistics, Capabilities, Error, H264Config, Image, Nvenc, Payload, Picture,
+    PictureKind, QpMap, RateMode, Report, Slices, Statistics, Status,
     api::{Handle, call},
     config::raw_format,
     surface::{Event, HostBuffer, Listener, OutputSlot, Target, Textures, fence, with_event},
@@ -64,6 +64,8 @@ pub struct Encoder {
     size: Video,
     interval: TimeBase,
     stream: Arc<StreamDesc<Video>>,
+    /// The next accepted picture starts a new sequence.
+    force_idr: bool,
     free: Vec<OutputSlot>,
     waiting: VecDeque<Waiting>,
     submitted: BTreeMap<u64, Submitted>,
@@ -127,6 +129,7 @@ impl Nvenc {
             size,
             interval,
             stream,
+            force_idr: false,
             free: Vec::new(),
             waiting: VecDeque::new(),
             submitted: BTreeMap::new(),
@@ -285,11 +288,6 @@ impl Encoder {
         &self.config
     }
 
-    /// Description of the packets, including the parameter sets.
-    pub fn stream(&self) -> &Arc<StreamDesc<Video>> {
-        &self.stream
-    }
-
     /// What the driver reported about the last packet from
     /// [wmedia_core::Encoder::receive].
     pub fn report(&self) -> Option<&Report> {
@@ -316,12 +314,24 @@ impl Encoder {
                 .is_some_and(|w| w.slot.event.wait(limit))
     }
 
-    /// Change the bitrate from the next picture on. `max_bitrate` applies to
-    /// variable bitrate.
-    pub fn set_bitrate(&mut self, bitrate: u32, max_bitrate: u32) -> Result<(), Error> {
+    /// Code the next accepted picture as an IDR picture. A rejected one
+    /// leaves the request in place.
+    pub fn request_idr(&mut self) {
+        self.force_idr = true;
+    }
+
+    /// Change the target bitrate from the next accepted picture on. The VBV
+    /// size and the maximum bitrate stay. A target above the maximum is an
+    /// error. Use [Self::reconfigure] to change both.
+    pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), Error> {
+        if self.config.rate.mode == RateMode::ConstantQp {
+            return Err(Error::Invalid {
+                setting: "bitrate",
+                reason: "needs variable or constant bitrate",
+            });
+        }
         let mut config = self.config.clone();
         config.rate.bitrate = bitrate;
-        config.rate.max_bitrate = max_bitrate;
         self.reconfigure(config, self.size, self.interval, false)
     }
 
@@ -490,12 +500,11 @@ impl Encoder {
                 return invalid("motion hints", "contain a value outside its range");
             }
         }
-        let idr = options.force == Some(Force::Idr)
-            || options.manual.is_some_and(|m| m.kind == PictureKind::Idr);
+        let idr = self.force_idr || options.manual.is_some_and(|m| m.kind == PictureKind::Idr);
         if options.parameter_sets && !idr {
             return invalid(
                 "parameter sets",
-                "are only written before a forced IDR picture",
+                "are only written before a requested IDR picture",
             );
         }
         if options.slices.is_some() && !self.capabilities.dynamic_slices {
@@ -557,8 +566,11 @@ impl Encoder {
         match (c.structure.manual_types, options.manual) {
             (true, None) => return invalid("picture type", "is missing"),
             (false, Some(_)) => return invalid("picture type", "is chosen by the driver"),
-            (true, Some(_)) if options.force.is_some() => {
-                return invalid("forced picture type", "conflicts with the given type");
+            (true, Some(_)) if options.force_intra => {
+                return invalid("forced intra picture", "conflicts with the given type");
+            }
+            (true, Some(m)) if self.force_idr && m.kind != PictureKind::Idr => {
+                return invalid("picture type", "must be IDR after a request for one");
             }
             _ => {}
         }
@@ -944,6 +956,7 @@ impl Session for Encoder {
         }
         self.base = self.count;
         self.finishing = false;
+        self.force_idr = false;
         Ok(())
     }
 
@@ -970,6 +983,10 @@ impl Encoder {
 impl wmedia_core::Encoder for Encoder {
     type Input = Picture;
     type Media = Video;
+
+    fn stream(&self) -> &Arc<StreamDesc<Video>> {
+        &self.stream
+    }
 
     fn send(&mut self, picture: Picture) -> Result<(), SubmitError<Picture, Error>> {
         if self.finishing {
@@ -1002,7 +1019,7 @@ impl wmedia_core::Encoder for Encoder {
         let h = unsafe { &mut raw.codecPicParams.h264PicParams };
         (h.sliceMode, h.sliceModeData) = self.config.coding.slices.raw();
         let options = picture.options.clone();
-        let payload = Payload::apply(options, &mut raw);
+        let payload = Payload::apply(options, self.force_idr, &mut raw);
         let Picture {
             image,
             pts: time,
@@ -1010,6 +1027,7 @@ impl wmedia_core::Encoder for Encoder {
             options,
         } = picture;
         self.accept(image, raw, payload, pts, duration)
+            .map(|()| self.force_idr = false)
             .map_err(|(image, error)| {
                 let picture = Picture {
                     image,

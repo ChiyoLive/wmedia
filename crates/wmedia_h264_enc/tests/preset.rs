@@ -3,7 +3,10 @@ use wmedia_core::{
     ColorTags, Encoder, Frame, FramePool, Output, Session, TimeBase, Timestamp, Video, Yuv420p,
 };
 use wmedia_h264::{Sps, nal};
-use wmedia_h264_enc::{EncodingMode, Error, H264Encoder, RateControl, Tuning, Vbv};
+use wmedia_h264_enc::{EncodingMode, H264Config, H264Encoder, RateControl, SearchTuning, Vbv};
+
+mod common;
+use common::{Change, rejected};
 
 const W: usize = 320;
 const H: usize = 192;
@@ -27,12 +30,14 @@ fn open(mode: EncodingMode, slices: u8) -> H264Encoder {
     } else {
         RateControl::Abr {
             bitrate: 700_000,
-            vbv_buffer: 700_000,
+            vbv_size: 700_000,
         }
     };
-    let keyint = mode.recommended_keyframe_interval(base()).unwrap();
-    let slices = slices.try_into().unwrap();
-    H264Encoder::preset(mode, size, base(), base(), keyint, rate, slices).unwrap()
+    let config = H264Config {
+        slices,
+        ..H264Config::preset(mode, rate)
+    };
+    H264Encoder::new(config, size, base(), base()).unwrap()
 }
 
 // A panning texture with a moving object, sensor noise, repeated pictures
@@ -103,6 +108,9 @@ fn hash(data: &[u8]) -> u64 {
 // not change them. After an intended change, repeat the quality comparison
 // before updating the numbers.
 #[cfg(feature = "rayon")]
+use wmedia_h264_enc::Threads;
+
+#[cfg(feature = "rayon")]
 #[test]
 fn default_streams_are_frozen() {
     let mut actual = Vec::new();
@@ -113,7 +121,8 @@ fn default_streams_are_frozen() {
                 .build()
                 .unwrap();
             let mut e = open(mode, 4);
-            e.set_preset_pool(std::sync::Arc::new(pool)).unwrap();
+            e.change(|c| c.threads = Threads::pool(pool.into()))
+                .unwrap();
             encode(&mut e)
         });
         assert!(streams[0] == streams[1], "{mode:?} depends on threads");
@@ -138,15 +147,16 @@ fn default_streams_are_frozen() {
 fn defaults_can_be_changed_before_the_first_frame() {
     for mode in MODES {
         let mut e = open(mode, 1);
-        assert_eq!(e.encoding_mode(), mode);
-        assert_eq!(e.tuning(), Tuning::preset(mode));
-        let mut t = e.tuning();
+        assert_eq!(e.config().mode, mode);
+        assert_eq!(e.config().search, SearchTuning::preset(mode));
+        let mut t = e.config().search;
         t.motion.early_exit_divisor = 8;
-        e.set_tuning(t).unwrap();
+        e.change(|c| c.search = t).unwrap();
         if mode != EncodingMode::ZeroLatency {
-            e.set_max_b_frames(0).unwrap();
+            e.change(|c| (c.b_frames, c.b_pyramid) = (0, false))
+                .unwrap();
         }
-        assert_eq!(e.tuning(), t);
+        assert_eq!(e.config().search, t);
         assert!(!encode(&mut e).is_empty());
     }
 }
@@ -164,25 +174,24 @@ fn colour_tags_survive_layout_changes_and_reset() {
     for mode in MODES {
         let mut e = open(mode, 1);
         assert_eq!(parse(&e.stream().codec.init_data).color(), None);
-        e.set_color(Some(ColorTags::BT709)).unwrap();
-        assert_eq!(e.color(), Some(ColorTags::BT709));
+        e.change(|c| c.color = Some(ColorTags::BT709)).unwrap();
         let info = parse(&e.stream().codec.init_data);
         assert_eq!(info.color(), Some(ColorTags::BT709));
         assert_eq!(info.interval(), Some(base()));
         // Reordering publishes another layout and must keep the tags.
         if mode != EncodingMode::ZeroLatency {
-            e.set_b_pyramid(false).unwrap();
+            e.change(|c| c.b_pyramid = false).unwrap();
             assert_eq!(
                 parse(&e.stream().codec.init_data).color(),
                 Some(ColorTags::BT709)
             );
-            e.set_b_pyramid(true).unwrap();
+            e.change(|c| c.b_pyramid = true).unwrap();
         }
         assert_eq!(parse(&encode(&mut e)).color(), Some(ColorTags::BT709));
-        assert_eq!(e.set_color(None), Err(Error::Range));
+        assert_eq!(rejected(e.change(|c| c.color = None)), "colour");
         e.reset().unwrap();
-        assert_eq!(e.color(), Some(ColorTags::BT709));
-        e.set_color(None).unwrap();
+        assert_eq!(e.config().color, Some(ColorTags::BT709));
+        e.change(|c| c.color = None).unwrap();
         // Without the tags the stream is the untouched default again.
         assert!(encode(&mut e) == encode(&mut open(mode, 1)));
     }
@@ -210,20 +219,23 @@ fn maximum_bitrate_bounds_every_burst() {
         },
     );
     for mode in [EncodingMode::ZeroLatency, EncodingMode::Live] {
-        let start = |vbv_buffer| {
+        let start = |vbv_size| {
             let size = open(mode, 1).stream().media;
-            let rate = RateControl::Abr {
-                bitrate,
-                vbv_buffer,
+            let rate = RateControl::Abr { bitrate, vbv_size };
+            let config = H264Config {
+                slices: 4,
+                ..H264Config::preset(mode, rate)
             };
-            H264Encoder::preset(mode, size, base(), base(), 120, rate, 4.try_into().unwrap())
-                .unwrap()
+            H264Encoder::new(config, size, base(), base()).unwrap()
         };
         let mut e = start(1_200_000);
         let free = packets(&mut e);
-        assert_eq!(e.set_max_bitrate(Some(limit)), Err(Error::Range));
+        assert_eq!(
+            rejected(e.change(|c| c.max_bitrate = Some(limit))),
+            "maximum bitrate"
+        );
         e.reset().unwrap();
-        e.set_max_bitrate(Some(limit)).unwrap();
+        e.change(|c| c.max_bitrate = Some(limit)).unwrap();
         let mut runs = vec![packets(&mut e)];
         #[cfg(feature = "rayon")]
         for threads in [1, 4] {
@@ -232,8 +244,9 @@ fn maximum_bitrate_bounds_every_burst() {
                 .build()
                 .unwrap();
             let mut e = start(1_200_000);
-            e.set_max_bitrate(Some(limit)).unwrap();
-            e.set_preset_pool(std::sync::Arc::new(pool)).unwrap();
+            e.change(|c| c.max_bitrate = Some(limit)).unwrap();
+            e.change(|c| c.threads = Threads::pool(pool.into()))
+                .unwrap();
             runs.push(packets(&mut e));
         }
         assert!(worst_burst(&free, limit.bitrate) > f64::from(limit.buffer_bits));
@@ -245,10 +258,13 @@ fn maximum_bitrate_bounds_every_burst() {
         // Longer bursts may still exceed the target.
         assert!(worst_burst(&runs[0], bitrate) > f64::from(limit.buffer_bits));
         e.reset().unwrap();
-        assert_eq!(e.set_bitrate(limit.bitrate + 1), Err(Error::Range));
-        e.set_max_bitrate(None).unwrap();
+        assert_eq!(rejected(e.set_bitrate(limit.bitrate + 1)), "bitrate");
+        e.change(|c| c.max_bitrate = None).unwrap();
         assert!(packets(&mut e) == free);
     }
     let mut crf = open(EncodingMode::Recording, 1);
-    assert_eq!(crf.set_max_bitrate(Some(limit)), Err(Error::Range));
+    assert_eq!(
+        rejected(crf.change(|c| c.max_bitrate = Some(limit))),
+        "maximum bitrate"
+    );
 }

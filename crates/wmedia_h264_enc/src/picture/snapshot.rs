@@ -2,7 +2,8 @@
 //! No frame-wide copy. Each trial writes only the current macroblock.
 
 use super::{Component, Meta, Picture, cabac};
-use wmedia_h264::{Error, bits::BitWriter};
+use crate::Error;
+use wmedia_h264::bits::BitWriter;
 
 // A CABAC trial is capped at the size of the PCM samples. A delayed
 // carry can also release words charged to earlier blocks. If the actual
@@ -139,7 +140,7 @@ fn restoring_a_trial_preserves_cabac_and_only_the_current_block() {
         }
     };
     assert!(
-        !w.try_bounded(usize::MAX, |w| {
+        !w.try_bounded::<Error>(usize::MAX, |w| {
             encode(&mut c, w);
             assert!(w.bit_len() > position);
             p.y.pixels.fill(40);

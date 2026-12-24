@@ -1,6 +1,6 @@
 //! The benchmark preset file and the library defaults must not drift apart.
 use std::process::Command;
-use wmedia_h264_enc::{EncodingMode, Tuning};
+use wmedia_h264_enc::{EncodingMode, SearchTuning};
 
 // The file is flat enough to read line by line without a JSON dependency.
 fn entries(mode: &str) -> Vec<(String, String)> {
@@ -50,7 +50,7 @@ fn preset_file_matches_the_library_defaults() {
         let log = String::from_utf8_lossy(&out.stderr);
         let expected = format!(
             "track tuning={:?} pyramid={pyramid} frame_depth={depth} ",
-            Tuning::preset(mode)
+            SearchTuning::preset(mode)
         );
         assert!(log.contains(&expected), "{name}\n{expected}\n{log}");
     }

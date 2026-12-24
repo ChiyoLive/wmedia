@@ -69,6 +69,10 @@ impl Encoder for DemoEncoder {
     type Input = Frame<Yuv420p>;
     type Media = Video;
 
+    fn stream(&self) -> &Arc<StreamDesc<Video>> {
+        &self.stream
+    }
+
     fn send(&mut self, input: Self::Input) -> Result<(), SubmitError<Self::Input, Self::Error>> {
         if self.finished {
             return Err(SubmitError::Finished(input));
