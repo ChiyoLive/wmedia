@@ -683,7 +683,7 @@ impl Picture {
         scratch: &mut Scratch,
     ) -> Result<Trial, Error> {
         let crate::References::Bidirectional(distances) = job.references else {
-            return Err(Error::Internal);
+            return Err(Error::Range);
         };
         let cols = self.y.stride / 16;
         let mut prior = self.slice_qp(job);
@@ -1425,7 +1425,7 @@ impl Picture {
                         return Ok(false);
                     }
                     if !matches!(result, Coding::Residual) {
-                        return Err(Error::Internal);
+                        return Err(Error::Range);
                     }
                     skip = can_skip && self.meta[idx].pattern == 0;
                     if skip {

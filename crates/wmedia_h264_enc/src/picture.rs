@@ -26,14 +26,15 @@ mod sub;
 mod transform8;
 mod trellis;
 mod weight;
+use crate::Entropy;
 use crate::quant::{Quant, scan};
 use crate::tuning::Inter4Rdo;
-use crate::{Entropy, Error};
 use motion::{Mv, Prediction, Shape};
 pub(crate) use weight::PredictionWeight;
 use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
 use wmedia_dsp::h264::{Block, Chroma8, DspFns, Luma16, forward};
-use wmedia_h264::{bits::BitWriter, cavlc};
+// Returned for every macroblock, so it has to stay small.
+use wmedia_h264::{Error, bits::BitWriter, cavlc};
 
 // H.264 visits the four 8×8 groups in raster order, then four blocks in each.
 const LUMA: [(usize, usize); 16] = [
@@ -1090,7 +1091,7 @@ impl Picture {
             ..
         } = job;
         let [Some(y), Some(u), Some(v)] = [0, 1, 2].map(|i| frame.plane(i)) else {
-            return Err(Error::Internal);
+            return Err(Error::Range);
         };
         self.anchor_spans = job.anchor_spans;
         self.subs.clear();
@@ -1511,7 +1512,7 @@ impl Picture {
                 };
                 let mut captured = false;
                 let writer_start = w.bit_len();
-                let coded = w.try_bounded::<Error>(budget, |w| {
+                let coded = w.try_bounded(budget, |w| {
                     if let Some(c) = &mut state {
                         if reference.is_some() {
                             c.writer(w).skip(neighbours, false);
