@@ -1,4 +1,5 @@
 use super::{ApiVersion, sys};
+use crate::d3d;
 use std::fmt;
 
 /// Why NVENC cannot do what was asked. Nothing here is retried or replaced
@@ -40,17 +41,8 @@ pub enum Error {
         /// What is wrong with it.
         reason: &'static str,
     },
-    /// The GPU was reset, removed or its driver was updated. Create a new device.
-    DeviceLost,
-    /// A Direct3D or Windows call failed.
-    Windows {
-        /// The failed operation.
-        call: &'static str,
-        /// HRESULT.
-        code: i32,
-        /// Description from Windows.
-        detail: String,
-    },
+    /// Problem with the adapter or device.
+    Device(d3d::Error),
     /// The driver rejected a call.
     Driver {
         /// Function in the NVENC interface.
@@ -88,10 +80,7 @@ impl fmt::Display for Error {
             ),
             Self::Unsupported { setting } => write!(f, "this GPU does not support {setting}"),
             Self::Invalid { setting, reason } => write!(f, "invalid {setting}: {reason}"),
-            Self::DeviceLost => f.write_str("the GPU was reset or removed"),
-            Self::Windows { call, code, detail } => {
-                write!(f, "{call} failed with {code:#010x}: {detail}")
-            }
+            Self::Device(error) => error.fmt(f),
             Self::Driver {
                 call,
                 status,
@@ -108,6 +97,12 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl From<d3d::Error> for Error {
+    fn from(error: d3d::Error) -> Self {
+        Self::Device(error)
+    }
+}
 
 /// Status code of the NVENC interface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -169,13 +164,5 @@ impl fmt::Display for Status {
         ];
         let name = NAMES.get(self.0 as usize).unwrap_or(&"unknown status");
         write!(f, "{name} ({})", self.0)
-    }
-}
-
-pub(crate) fn windows_error(call: &'static str) -> impl FnOnce(windows::core::Error) -> Error {
-    move |error| Error::Windows {
-        call,
-        code: error.code().0,
-        detail: error.message(),
     }
 }

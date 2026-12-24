@@ -1,149 +1,42 @@
 //! Adapters, devices and driver sessions before encoding starts.
 use super::{
     ApiVersion, Error, H264Config, Preset, Profile, Tuning, api::Handle, api::call,
-    config::raw_format, error::windows_error, sys,
+    config::raw_format, sys,
 };
-use std::ffi::c_void;
-use windows::{
-    Win32::{
-        Foundation::{HMODULE, LUID},
-        Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
-            Direct3D11::{
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
-                ID3D11Device, ID3D11Multithread,
-            },
-            Direct3D12::ID3D12Device,
-            Dxgi::{
-                CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
-            },
-        },
-    },
-    core::Interface,
-};
+use crate::d3d::{self, Adapter, Device, Interface};
+use windows::{Win32::Graphics::Direct3D11::ID3D11Multithread, core::Interface as _};
 use wmedia_core::PixelFormat;
 
 const NVIDIA: u32 = 0x10de;
 
-/// The Direct3D device whose textures are encoded.
-#[derive(Clone, Debug)]
-pub enum Device {
-    /// Accepts CPU images and textures of this device. Multithread protection
-    /// is switched on, because the driver also uses the immediate context.
-    D3d11(ID3D11Device),
-    /// Accepts textures of this device together with a fence.
-    D3d12(ID3D12Device),
-}
-
-impl Device {
-    /// Create a Direct3D 11 device on an adapter from [probe], for CPU images.
-    pub fn on_adapter(luid: i64) -> Result<Self, Error> {
-        for adapter in adapters()? {
-            // SAFETY: the adapter is a live COM object.
-            let desc = unsafe { adapter.GetDesc1() }.map_err(windows_error("GetDesc1"))?;
-            if join(desc.AdapterLuid) == luid {
-                return create(&adapter);
-            }
-        }
-        Err(Error::NoEncoder)
-    }
-
-    pub(crate) fn raw(&self) -> *mut c_void {
-        match self {
-            Self::D3d11(device) => device.as_raw(),
-            Self::D3d12(device) => device.as_raw(),
-        }
-    }
-
-    /// Whether the GPU disappeared. Both calls only read a stored state.
-    pub(crate) fn lost(&self) -> bool {
-        // SAFETY: the device is a live COM object.
-        unsafe {
-            match self {
-                Self::D3d11(device) => device.GetDeviceRemovedReason(),
-                Self::D3d12(device) => device.GetDeviceRemovedReason(),
-            }
-        }
-        .is_err()
-    }
-}
-
-fn join(luid: LUID) -> i64 {
-    (i64::from(luid.HighPart) << 32) | i64::from(luid.LowPart)
-}
-
-fn adapters() -> Result<Vec<IDXGIAdapter1>, Error> {
-    // SAFETY: plain factory creation.
-    let factory: IDXGIFactory1 =
-        unsafe { CreateDXGIFactory1() }.map_err(windows_error("CreateDXGIFactory1"))?;
-    let mut found = Vec::new();
-    loop {
-        // SAFETY: the factory is a live COM object.
-        match unsafe { factory.EnumAdapters1(found.len() as u32) } {
-            Ok(adapter) => found.push(adapter),
-            Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => return Ok(found),
-            Err(e) => return Err(windows_error("EnumAdapters1")(e)),
-        }
-    }
-}
-
-fn create(adapter: &IDXGIAdapter1) -> Result<Device, Error> {
-    let mut device = None;
-    // SAFETY: the adapter is live and the output pointer is valid for one write.
-    unsafe {
-        D3D11CreateDevice(
-            adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_0]),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            None,
-        )
-    }
-    .map_err(windows_error("D3D11CreateDevice"))?;
-    device.map(Device::D3d11).ok_or(Error::NoEncoder)
-}
-
 /// An NVIDIA adapter found by [probe].
 #[derive(Clone, Debug)]
 pub struct Gpu {
-    /// Name reported by Windows.
-    pub name: String,
-    /// Identifies the adapter for [Device::on_adapter] until the next restart.
-    pub luid: i64,
+    /// The adapter. Its LUID opens a device for the encoder.
+    pub adapter: Adapter,
     /// Driver version in NVIDIA's numbering, such as 610.88.
     pub driver: Option<String>,
     /// H.264 abilities, or why no session could be opened.
     pub h264: Result<Capabilities, Error>,
 }
 
-/// List the NVIDIA adapters with the interface version and H.264 abilities.
-/// Each entry briefly opens a session, so entries can report [Error::SessionLimit].
+/// List the NVIDIA adapters with the interface version and H.264 abilities,
+/// which do not depend on the version of Direct3D. Each entry briefly opens a
+/// session, so entries can report [Error::SessionLimit].
 pub fn probe() -> Result<Vec<Gpu>, Error> {
     let api = ApiVersion::newest()?;
-    let mut found = Vec::new();
-    for adapter in adapters()? {
-        // SAFETY: the adapter is a live COM object.
-        let desc = unsafe { adapter.GetDesc1() }.map_err(windows_error("GetDesc1"))?;
-        if desc.VendorId != NVIDIA {
-            continue;
-        }
-        let name = desc.Description;
-        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-        // SAFETY: the adapter is a live COM object.
-        let version = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok();
-        found.push(Gpu {
-            name: String::from_utf16_lossy(&name[..end]),
-            luid: join(desc.AdapterLuid),
-            driver: version.map(nvidia_version),
-            h264: create(&adapter)
+    let found: Vec<_> = d3d::adapters()?
+        .into_iter()
+        .filter(|adapter| adapter.vendor == NVIDIA)
+        .map(|adapter| Gpu {
+            driver: adapter.driver.map(nvidia_version),
+            h264: Device::on_adapter(adapter.luid, Interface::D3d11)
+                .map_err(Error::from)
                 .and_then(|device| Nvenc::open_with(device, api))
                 .map(|session| session.capabilities),
-        });
-    }
+            adapter,
+        })
+        .collect();
     if found.is_empty() {
         return Err(Error::NoEncoder);
     }
@@ -151,9 +44,8 @@ pub fn probe() -> Result<Vec<Gpu>, Error> {
 }
 
 /// Windows shows 32.0.16.1088 for driver 610.88. The last five digits count.
-fn nvidia_version(version: i64) -> String {
-    let (build, revision) = ((version >> 16) & 0xffff, version & 0xffff);
-    let digits = build % 10 * 10000 + revision;
+fn nvidia_version([_, _, build, revision]: [u16; 4]) -> String {
+    let digits = u32::from(build % 10) * 10000 + u32::from(revision);
     format!("{}.{:02}", digits / 100, digits % 100)
 }
 
@@ -166,7 +58,8 @@ pub struct Nvenc {
 
 impl Nvenc {
     /// Open a session with the newest interface version that the driver and
-    /// this crate share.
+    /// this crate share. The encoder takes textures of this device. With
+    /// Direct3D 11 it also takes CPU frames.
     pub fn open(device: Device) -> Result<Self, Error> {
         Self::open_with(device, ApiVersion::newest()?)
     }
@@ -174,8 +67,7 @@ impl Nvenc {
     /// Open a session with a chosen interface version.
     pub fn open_with(device: Device, api: ApiVersion) -> Result<Self, Error> {
         if let Device::D3d11(d3d) = &device {
-            let guard: ID3D11Multithread =
-                d3d.cast().map_err(windows_error("ID3D11Multithread"))?;
+            let guard: ID3D11Multithread = d3d.cast().map_err(d3d::failed("ID3D11Multithread"))?;
             // SAFETY: the device is a live COM object.
             let _ = unsafe { guard.SetMultithreadProtected(true) };
         }
@@ -458,8 +350,7 @@ fn profiles(handle: &Handle) -> Result<Vec<Profile>, Error> {
 
 #[test]
 fn windows_and_nvidia_driver_numbers() {
-    let parts = |a: i64, b: i64, c: i64, d: i64| (a << 48) | (b << 32) | (c << 16) | d;
-    assert_eq!(nvidia_version(parts(32, 0, 16, 1088)), "610.88");
-    assert_eq!(nvidia_version(parts(31, 0, 15, 5176)), "551.76");
-    assert_eq!(nvidia_version(parts(32, 0, 15, 7000)), "570.00");
+    assert_eq!(nvidia_version([32, 0, 16, 1088]), "610.88");
+    assert_eq!(nvidia_version([31, 0, 15, 5176]), "551.76");
+    assert_eq!(nvidia_version([32, 0, 15, 7000]), "570.00");
 }

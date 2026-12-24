@@ -4,6 +4,10 @@ Opt-in platform codec adapters. No global backend selection policy.
 
 Available now: H.264 encoding with NVENC on 64-bit Windows. On other targets the crate is empty. D3D11 decoding, VideoToolbox and WebCodecs are planned.
 
+## Direct3D
+
+`d3d` holds what all codecs on Windows share: the list of adapters, devices of both Direct3D versions and textures with their fence. The application opens a codec with its own device or with a new one from `Device::on_adapter`.
+
 ## NVENC
 
 `nvenc` calls the interface of the NVIDIA driver directly. It needs no SDK at build time and no extra DLL.
@@ -12,10 +16,11 @@ Available now: H.264 encoding with NVENC on 64-bit Windows. On other targets the
 # #[cfg(all(windows, target_pointer_width = "64"))]
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 use wmedia_core::{Encoder, FramePool, Nv12, Output, PixelFormat, Session, TimeBase, Timestamp, Video};
-use wmedia_hw::nvenc::{Device, Nvenc, Preset, RateMode, Tuning, probe};
+use wmedia_hw::d3d::{Device, Interface};
+use wmedia_hw::nvenc::{Nvenc, Preset, RateMode, Tuning, probe};
 
 let gpus = probe()?;
-let nvenc = Nvenc::open(Device::on_adapter(gpus[0].luid)?)?;
+let nvenc = Nvenc::open(Device::on_adapter(gpus[0].adapter.luid, Interface::D3d11)?)?;
 let mut config = nvenc.preset(Preset::P4, Tuning::LowLatency, PixelFormat::Nv12)?;
 config.rate.mode = RateMode::Constant;
 config.rate.bitrate = 6_000_000;
@@ -65,7 +70,9 @@ A setting that is newer than the open version returns `Error::NeedsNewerApi` wit
 
 - Host memory in all formats the GPU lists, as `wmedia_core` frames. `AnyFrame::from_planes` wraps existing memory.
 - Direct3D 11 textures without a copy.
-- Direct3D 12 resources without a copy. The caller passes the fence and the value that signal the end of its drawing.
+- Direct3D 12 textures without a copy. The caller passes the fence and the value that signal the end of its drawing.
+
+The encoder reads a texture in place. `Encoder::uses` tells when it can be written again.
 
 For RGB input the GPU converts to YUV as `config.vui.color` says, in matrix and range. Without color tags it uses BT.601 with limited range, also for HD. Set the tags for RGB input. 10-bit RGB cannot be coded as 4:4:4 on an RTX 3060.
 

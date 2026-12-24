@@ -25,8 +25,7 @@ mod tests;
 
 pub use api::{ApiVersion, StructVersion, driver_api, functions};
 pub use config::*;
-pub use device::{Capabilities, Device, Gpu, Nvenc, probe};
+pub use device::{Capabilities, Gpu, Nvenc, probe};
 pub use error::{Error, Status};
 pub use picture::*;
 pub use session::Encoder;
-pub use windows;

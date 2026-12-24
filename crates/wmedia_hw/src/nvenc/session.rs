@@ -1,28 +1,20 @@
 //! The running encoder.
 use super::{
-    ApiVersion, AreaStatistics, Capabilities, Device, Error, Force, H264Config, Image, Nvenc,
-    Payload, Picture, PictureKind, QpMap, RateMode, Report, Slices, Statistics, Status,
+    ApiVersion, AreaStatistics, Capabilities, Error, Force, H264Config, Image, Nvenc, Payload,
+    Picture, PictureKind, QpMap, RateMode, Report, Slices, Statistics, Status,
     api::{Handle, call},
     config::raw_format,
-    surface::{
-        Event, HostBuffer, Listener, OutputSlot, Target, TextureKey, Textures, check_d3d11,
-        check_d3d12, fence, with_event,
-    },
+    surface::{Event, HostBuffer, Listener, OutputSlot, Target, Textures, fence, with_event},
     sys,
 };
+use crate::d3d::{self, Device, Texture, TextureId};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
     task::Waker,
     time::{Duration, Instant},
 };
-use windows::{
-    Win32::Graphics::{
-        Direct3D11::ID3D11Texture2D,
-        Direct3D12::{ID3D12Fence, ID3D12Resource},
-    },
-    core::Interface,
-};
+use windows::{Win32::Graphics::Direct3D12::ID3D12Fence, core::Interface as _};
 use wmedia_core::{
     Bytes, Chroma, Codec, CodecParameters, FramingId, Output, Packet, PacketFlags, PacketTiming,
     Rounding, Session, StreamDesc, SubmitError, TimeBase, Video,
@@ -35,7 +27,7 @@ const DRAIN: Duration = Duration::from_secs(5);
 /// Where the pixels of a submitted picture live.
 enum Input {
     Host(HostBuffer),
-    Texture(TextureKey),
+    Texture(TextureId),
 }
 
 /// A picture between submission and its packet.
@@ -309,14 +301,9 @@ impl Encoder {
         self.count
     }
 
-    /// Whether the encoder still reads this Direct3D 11 texture.
-    pub fn uses_texture(&self, texture: &ID3D11Texture2D) -> bool {
-        self.textures.uses(texture.as_raw())
-    }
-
-    /// Whether the encoder still reads this Direct3D 12 texture.
-    pub fn uses_resource(&self, texture: &ID3D12Resource) -> bool {
-        self.textures.uses(texture.as_raw())
+    /// Whether the encoder still reads this texture.
+    pub fn uses(&self, texture: &Texture) -> bool {
+        self.textures.uses(texture)
     }
 
     /// Block until the next packet is ready. Returns false when the time is
@@ -600,13 +587,7 @@ impl Encoder {
                 matches!(self.device, Device::D3d11(_))
                     && (frame.format(), frame.size()) == (format, self.size)
             }
-            Image::D3d11 {
-                texture,
-                subresource,
-            } => check_d3d11(&self.device, texture, *subresource, size, format),
-            Image::D3d12 { texture, fence, .. } => {
-                check_d3d12(&self.device, texture, fence, size, format)
-            }
+            Image::Texture(texture) => texture.fits(&self.device, format, size),
         }
     }
 
@@ -617,8 +598,7 @@ impl Encoder {
     ) -> Result<(Input, Option<Box<sys::NV_ENC_INPUT_RESOURCE_D3D12>>), Error> {
         let (size, format) = (self.dimensions(), self.config.input);
         let keep = self.capacity() * 2;
-        // Upcasting keeps the interface pointer that the driver expects.
-        let (object, subresource) = match image {
+        let texture = match image {
             Image::Frame(frame) => {
                 let buffer = loop {
                     match self.hosts.pop() {
@@ -639,17 +619,13 @@ impl Encoder {
                     }
                 };
             }
-            Image::D3d11 {
-                texture,
-                subresource,
-            } => (texture.clone().into(), *subresource),
-            Image::D3d12 { texture, .. } => (texture.clone().into(), 0),
+            Image::Texture(texture) => texture,
         };
-        let (key, mapped) =
-            self.textures
-                .acquire(&self.handle, object, subresource, size, format, keep)?;
+        let (key, mapped) = self
+            .textures
+            .acquire(&self.handle, texture, size, format, keep)?;
         raw.inputBuffer = mapped;
-        let resource = if let Image::D3d12 { fence, value, .. } = image {
+        let resource = if let Texture::D3d12 { fence, value, .. } = texture {
             let mut resource = Box::new(sys::NV_ENC_INPUT_RESOURCE_D3D12 {
                 version: sys::NV_ENC_INPUT_RESOURCE_D3D12_VER.of(self.handle.api),
                 pInputBuffer: mapped,
@@ -717,7 +693,7 @@ impl Encoder {
 
     fn failure(&self, call: &'static str, status: Status) -> Error {
         if status.0 == sys::NV_ENC_ERR_DEVICE_NOT_EXIST || self.device.lost() {
-            return Error::DeviceLost;
+            return Error::Device(d3d::Error::Lost);
         }
         status.error(call, self.handle.detail())
     }
@@ -759,7 +735,14 @@ impl Encoder {
             Err(error) => {
                 self.free.push(slot);
                 let lost = self.device.lost();
-                return Err((image, Some(if lost { Error::DeviceLost } else { error })));
+                return Err((
+                    image,
+                    Some(if lost {
+                        Error::Device(d3d::Error::Lost)
+                    } else {
+                        error
+                    }),
+                ));
             }
         };
         match self.submit(&mut slot, &mut raw) {
@@ -847,7 +830,7 @@ impl Encoder {
         self.free.push(waiting.slot);
         let data = match data {
             Ok(data) => data,
-            Err(_) if self.device.lost() => return Err(Error::DeviceLost),
+            Err(_) if self.device.lost() => return Err(Error::Device(d3d::Error::Lost)),
             Err(error) => return Err(error),
         };
         // The packet can belong to another picture than its buffer, because B
@@ -914,7 +897,7 @@ impl Encoder {
                 .wait(end.saturating_duration_since(Instant::now()))
             {
                 return Err(if self.device.lost() {
-                    Error::DeviceLost
+                    Error::Device(d3d::Error::Lost)
                 } else {
                     self.failure("draining", Status(sys::NV_ENC_ERR_ENCODER_BUSY))
                 });
@@ -1054,7 +1037,7 @@ impl wmedia_core::Encoder for Encoder {
                 return Ok(Output::NeedInput);
             }
             if self.device.lost() {
-                return Err(Error::DeviceLost);
+                return Err(Error::Device(d3d::Error::Lost));
             }
             self.arm()?;
             return Ok(Output::Pending);

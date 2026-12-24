@@ -5,6 +5,7 @@ mod settings;
 mod textures;
 
 use super::*;
+use crate::d3d::{Device, Interface, Texture};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use wmedia_core::{
@@ -33,7 +34,7 @@ fn at(n: u64) -> Option<Timestamp> {
 }
 
 fn device() -> Device {
-    Device::on_adapter(probe().unwrap()[0].luid).unwrap()
+    Device::on_adapter(probe().unwrap()[0].adapter.luid, Interface::D3d11).unwrap()
 }
 
 /// Moving diagonal stripes with some texture.

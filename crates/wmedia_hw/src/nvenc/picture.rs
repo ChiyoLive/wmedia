@@ -1,47 +1,29 @@
 //! Input pictures, their settings and what the driver reports about them.
 use super::{ApiVersion, Error, HintCounts, Slices, config::choices, sys};
-use std::fmt;
-use windows::Win32::Graphics::{
-    Direct3D11::ID3D11Texture2D,
-    Direct3D12::{ID3D12Fence, ID3D12Resource},
-};
+use crate::d3d::Texture;
 use wmedia_core::{AnyFrame, Frame, PixelLayout, Timestamp};
 
 /// Pixels of one picture.
-///
-/// Textures are read without a copy, so they must keep their content until
-/// [Encoder::uses_texture](super::Encoder::uses_texture) or
-/// [Encoder::uses_resource](super::Encoder::uses_resource) reports that they
-/// are free. Writing earlier changes the coded picture.
+#[derive(Debug)]
 pub enum Image {
     /// CPU frame. The session copies it before `send` returns.
     Frame(AnyFrame),
-    /// Texture of the Direct3D 11 device that the session was opened with.
-    D3d11 {
-        /// Texture with the size of the picture.
-        texture: ID3D11Texture2D,
-        /// Subresource index for texture arrays.
-        subresource: u32,
-    },
-    /// Texture of the Direct3D 12 device that the session was opened with.
-    /// It must be in the common state when the fence is reached.
-    D3d12 {
-        /// Texture with the size of the picture.
-        texture: ID3D12Resource,
-        /// Fence signalled by the queue that draws the texture.
-        fence: ID3D12Fence,
-        /// The encoder waits on the GPU until the fence reaches this value.
-        value: u64,
-    },
+    /// Texture of the device that the session was opened with. It is read
+    /// without a copy, so it must keep its content until
+    /// [Encoder::uses](super::Encoder::uses) returns false. Writing earlier
+    /// changes the coded picture.
+    Texture(Texture),
 }
 
-impl fmt::Debug for Image {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Frame(_) => "Frame",
-            Self::D3d11 { .. } => "D3d11",
-            Self::D3d12 { .. } => "D3d12",
-        })
+impl From<AnyFrame> for Image {
+    fn from(frame: AnyFrame) -> Self {
+        Self::Frame(frame)
+    }
+}
+
+impl From<Texture> for Image {
+    fn from(texture: Texture) -> Self {
+        Self::Texture(texture)
     }
 }
 
@@ -60,9 +42,9 @@ pub struct Picture {
 
 impl Picture {
     /// A picture with default settings.
-    pub fn new(image: Image, pts: Option<Timestamp>) -> Self {
+    pub fn new(image: impl Into<Image>, pts: Option<Timestamp>) -> Self {
         Self {
-            image,
+            image: image.into(),
             pts,
             duration: None,
             options: PictureOptions::default(),
@@ -73,7 +55,7 @@ impl Picture {
 impl From<AnyFrame> for Picture {
     fn from(frame: AnyFrame) -> Self {
         let pts = frame.pts;
-        Self::new(Image::Frame(frame), pts)
+        Self::new(frame, pts)
     }
 }
 

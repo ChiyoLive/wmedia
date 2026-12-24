@@ -1,13 +1,8 @@
 //! Direct3D 11 and Direct3D 12 textures.
 use super::*;
 use ::windows::{
-    Win32::Graphics::{
-        Direct3D::D3D_FEATURE_LEVEL_11_0,
-        Direct3D11::*,
-        Direct3D12::*,
-        Dxgi::{Common::*, CreateDXGIFactory1, IDXGIFactory4},
-    },
-    core::Interface,
+    Win32::Graphics::{Direct3D11::*, Direct3D12::*, Dxgi::Common::*},
+    core::Interface as _,
 };
 
 fn pixels(n: u64) -> Vec<u8> {
@@ -17,16 +12,11 @@ fn pixels(n: u64) -> Vec<u8> {
     luma.chain(chroma).collect()
 }
 
-fn texture11(device: &ID3D11Device, n: u64) -> ID3D11Texture2D {
+fn texture11(device: &ID3D11Device, n: u64) -> Texture {
     filled11(device, DXGI_FORMAT_NV12, &pixels(n), SIZE.0)
 }
 
-fn filled11(
-    device: &ID3D11Device,
-    format: DXGI_FORMAT,
-    pixels: &[u8],
-    pitch: u32,
-) -> ID3D11Texture2D {
+fn filled11(device: &ID3D11Device, format: DXGI_FORMAT, pixels: &[u8], pitch: u32) -> Texture {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: SIZE.0,
         Height: SIZE.1,
@@ -49,7 +39,10 @@ fn filled11(
     let mut texture = None;
     // SAFETY: the initial data covers all planes and outlives the call.
     unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }.unwrap();
-    texture.unwrap()
+    Texture::D3d11 {
+        texture: texture.unwrap(),
+        subresource: 0,
+    }
 }
 
 #[test]
@@ -68,15 +61,9 @@ fn direct3d11_textures_are_encoded_in_place() {
                 .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
                 .unwrap();
             let (packets, _) = run(&mut encoder, 12, |n| {
-                Picture::new(
-                    Image::D3d11 {
-                        texture: textures[n as usize].clone(),
-                        subresource: 0,
-                    },
-                    at(n),
-                )
+                Picture::new(textures[n as usize].clone(), at(n))
             });
-            assert!(textures.iter().all(|t| !encoder.uses_texture(t)));
+            assert!(textures.iter().all(|t| !encoder.uses(t)));
             let error = luma_error(&decode(stream(&packets), "nv12"), 12);
             assert!(error < 30.0, "{api} {tuning:?} {error}");
         }
@@ -98,19 +85,15 @@ fn a_texture_can_be_repeated_while_it_is_in_use() {
     let mut encoder = nvenc
         .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
         .unwrap();
-    let image = || Image::D3d11 {
-        texture: texture.clone(),
-        subresource: 0,
-    };
     for n in 0..3 {
-        encoder.send(Picture::new(image(), at(n))).unwrap();
+        encoder.send(Picture::new(texture.clone(), at(n))).unwrap();
     }
-    assert!(encoder.uses_texture(&texture));
+    assert!(encoder.uses(&texture));
     encoder.finish().unwrap();
     let (mut packets, mut reports) = (Vec::new(), Vec::new());
     drain(&mut encoder, &mut packets, &mut reports);
     assert_eq!(packets.len(), 3);
-    assert!(!encoder.uses_texture(&texture));
+    assert!(!encoder.uses(&texture));
 }
 
 #[test]
@@ -135,13 +118,7 @@ fn foreign_and_mismatched_textures_are_returned() {
             .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
             .unwrap();
         let picture = match image {
-            Some(texture) => Picture::new(
-                Image::D3d11 {
-                    texture,
-                    subresource: 0,
-                },
-                at(0),
-            ),
+            Some(texture) => Picture::new(texture, at(0)),
             None => nv12(&mut pool, 0),
         };
         assert!(matches!(
@@ -165,19 +142,12 @@ struct Direct3d12 {
 
 impl Direct3d12 {
     fn new() -> Self {
-        let luid = probe().unwrap()[0].luid;
+        let luid = probe().unwrap()[0].adapter.luid;
+        let Device::D3d12(device) = Device::on_adapter(luid, Interface::D3d12).unwrap() else {
+            unreachable!()
+        };
         // SAFETY: plain object creation with valid arguments.
         unsafe {
-            let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
-            let adapter: ::windows::Win32::Graphics::Dxgi::IDXGIAdapter1 = factory
-                .EnumAdapterByLuid(::windows::Win32::Foundation::LUID {
-                    LowPart: luid as u32,
-                    HighPart: (luid >> 32) as i32,
-                })
-                .unwrap();
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
-            let device = device.unwrap();
             let queue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -229,7 +199,7 @@ impl Direct3d12 {
     }
 
     /// Start copying `pixels` into a new texture and return without waiting.
-    fn texture(&mut self, format: DXGI_FORMAT, pixels: &[u8]) -> (ID3D12Resource, u64) {
+    fn texture(&mut self, format: DXGI_FORMAT, pixels: &[u8]) -> Texture {
         let sample = DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -331,7 +301,11 @@ impl Direct3d12 {
             self.queue.Signal(&self.fence, self.value).unwrap();
             self.kept.push((buffer, allocator, list));
         }
-        (texture, self.value)
+        Texture::D3d12 {
+            texture,
+            fence: self.fence.clone(),
+            value: self.value,
+        }
     }
 }
 
@@ -348,20 +322,12 @@ fn direct3d12_textures_wait_for_their_fence() {
                 .unwrap();
             let mut used = Vec::new();
             let (packets, _) = run(&mut encoder, 12, |n| {
-                let (texture, value) = gpu.texture(DXGI_FORMAT_NV12, &pixels(n));
+                let texture = gpu.texture(DXGI_FORMAT_NV12, &pixels(n));
                 used.push(texture.clone());
-                let fence = gpu.fence.clone();
-                Picture::new(
-                    Image::D3d12 {
-                        texture,
-                        fence,
-                        value,
-                    },
-                    at(n),
-                )
+                Picture::new(texture, at(n))
             });
             check_timing(&packets, tuning == Tuning::LowLatency);
-            assert!(used.iter().all(|t| !encoder.uses_resource(t)));
+            assert!(used.iter().all(|t| !encoder.uses(t)));
             let error = luma_error(&decode(stream(&packets), "nv12"), 12);
             assert!(error < 30.0, "{api} {tuning:?} {error}");
         }
@@ -394,23 +360,13 @@ fn bgra_textures_are_converted_as_tagged() {
         let mut encoder = nvenc
             .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
             .unwrap();
-        let mut used = Vec::new();
         let (packets, _) = run(&mut encoder, 4, |n| {
-            let image = if let Device::D3d11(d3d) = &device {
-                Image::D3d11 {
-                    texture: filled11(d3d, DXGI_FORMAT_B8G8R8A8_UNORM, &pixels, SIZE.0 * 4),
-                    subresource: 0,
-                }
+            let texture = if let Device::D3d11(d3d) = &device {
+                filled11(d3d, DXGI_FORMAT_B8G8R8A8_UNORM, &pixels, SIZE.0 * 4)
             } else {
-                let (texture, value) = gpu.texture(DXGI_FORMAT_B8G8R8A8_UNORM, &pixels);
-                used.push(texture.clone());
-                Image::D3d12 {
-                    texture,
-                    fence: gpu.fence.clone(),
-                    value,
-                }
+                gpu.texture(DXGI_FORMAT_B8G8R8A8_UNORM, &pixels)
             };
-            Picture::new(image, at(n))
+            Picture::new(texture, at(n))
         });
         let seen = middles(&decode(stream(&packets), "yuv444p"));
         for (rgb, seen) in COLORS.iter().zip(seen) {

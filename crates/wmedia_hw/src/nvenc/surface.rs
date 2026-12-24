@@ -1,5 +1,6 @@
 //! Driver resources: completion events, output buffers and registered textures.
-use super::{Device, Error, api::Handle, api::call, config::raw_format, error::windows_error, sys};
+use super::{Error, api::Handle, api::call, config::raw_format, sys};
+use crate::d3d::{self, Device, Texture, TextureId, failed};
 use std::{
     ffi::c_void,
     sync::{Arc, Mutex, PoisonError},
@@ -10,55 +11,23 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
         Graphics::{
-            Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D},
             Direct3D12::{
                 D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
                 D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_MEMORY_POOL_UNKNOWN,
-                D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-                D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE,
                 D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device,
                 ID3D12Fence, ID3D12Resource,
             },
-            Dxgi::Common::{
-                DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_TYPELESS,
-                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_NV12,
-                DXGI_FORMAT_P010, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
-                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_TYPELESS,
-                DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
-            },
+            Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
         },
         System::Threading::{
             CreateEventW, INFINITE, RegisterWaitForSingleObject, ResetEvent, UnregisterWaitEx,
             WT_EXECUTEONLYONCE, WaitForSingleObject,
         },
     },
-    core::{IUnknown, Interface},
+    core::Interface as _,
 };
 use wmedia_core::{AnyFrame, PixelFormat, Plane};
-
-/// Texture formats that hold this layout.
-fn textures(format: PixelFormat) -> &'static [DXGI_FORMAT] {
-    match format {
-        PixelFormat::Nv12 => &[DXGI_FORMAT_NV12],
-        PixelFormat::P010 => &[DXGI_FORMAT_P010],
-        PixelFormat::Ayuv => &[DXGI_FORMAT_AYUV],
-        PixelFormat::Bgra => &[
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-            DXGI_FORMAT_B8G8R8A8_TYPELESS,
-        ],
-        PixelFormat::Rgba => &[
-            DXGI_FORMAT_R8G8B8A8_UNORM,
-            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-            DXGI_FORMAT_R8G8B8A8_TYPELESS,
-        ],
-        PixelFormat::Rgb10A2 => &[
-            DXGI_FORMAT_R10G10B10A2_UNORM,
-            DXGI_FORMAT_R10G10B10A2_TYPELESS,
-        ],
-        _ => &[],
-    }
-}
 
 /// Listener shared with callbacks on the Windows thread pool.
 #[derive(Default)]
@@ -106,8 +75,8 @@ unsafe impl Send for Event {}
 impl Event {
     pub fn new() -> Result<Self, Error> {
         // SAFETY: creates an unnamed event with default security.
-        let handle = unsafe { CreateEventW(None, true, false, None) }
-            .map_err(windows_error("CreateEventW"))?;
+        let handle =
+            unsafe { CreateEventW(None, true, false, None) }.map_err(failed("CreateEventW"))?;
         Ok(Self { handle, wait: None })
     }
 
@@ -140,7 +109,7 @@ impl Event {
                 WT_EXECUTEONLYONCE,
             )
         }
-        .map_err(windows_error("RegisterWaitForSingleObject"))?;
+        .map_err(failed("RegisterWaitForSingleObject"))?;
         self.wait = Some((wait, Arc::clone(listener)));
         Ok(())
     }
@@ -156,7 +125,8 @@ impl Event {
     pub fn reset(&mut self) -> Result<(), Error> {
         self.silence();
         // SAFETY: the handle is open.
-        unsafe { ResetEvent(self.handle) }.map_err(windows_error("ResetEvent"))
+        unsafe { ResetEvent(self.handle) }.map_err(failed("ResetEvent"))?;
+        Ok(())
     }
 }
 
@@ -170,8 +140,7 @@ impl Drop for Event {
 
 /// Resource registered with the driver.
 struct Registered {
-    object: IUnknown,
-    subresource: u32,
+    texture: Texture,
     resource: sys::NV_ENC_REGISTERED_PTR,
     mapped: sys::NV_ENC_INPUT_PTR,
     uses: usize,
@@ -185,40 +154,31 @@ pub(crate) struct Textures(Vec<Registered>);
 // with the encoder that owns them.
 unsafe impl Send for Textures {}
 
-/// Identifies a texture in use.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct TextureKey(*mut c_void, u32);
-
-// SAFETY: the pointer is only compared.
-unsafe impl Send for TextureKey {}
-
 impl Textures {
     /// Map a texture for one more picture and return the driver's pointer.
     pub fn acquire(
         &mut self,
         handle: &Handle,
-        object: IUnknown,
-        subresource: u32,
+        texture: &Texture,
         size: (u32, u32),
         format: PixelFormat,
         keep: usize,
-    ) -> Result<(TextureKey, sys::NV_ENC_INPUT_PTR), Error> {
-        let key = TextureKey(object.as_raw(), subresource);
+    ) -> Result<(TextureId, sys::NV_ENC_INPUT_PTR), Error> {
+        let key = texture.id();
         let index = match self.find(key) {
             Some(index) => index,
             None => {
                 self.trim(handle, keep);
                 let resource = register(
                     handle,
-                    key.0,
-                    subresource,
+                    key.object(),
+                    key.subresource(),
                     size,
                     raw_format(format),
                     sys::NV_ENC_INPUT_IMAGE,
                 )?;
                 self.0.push(Registered {
-                    object,
-                    subresource,
+                    texture: texture.clone(),
                     resource,
                     mapped: std::ptr::null_mut(),
                     uses: 0,
@@ -234,13 +194,11 @@ impl Textures {
         Ok((key, entry.mapped))
     }
 
-    fn find(&self, key: TextureKey) -> Option<usize> {
-        self.0
-            .iter()
-            .position(|t| t.object.as_raw() == key.0 && t.subresource == key.1)
+    fn find(&self, key: TextureId) -> Option<usize> {
+        self.0.iter().position(|t| t.texture.id() == key)
     }
 
-    pub fn release(&mut self, handle: &Handle, key: TextureKey) {
+    pub fn release(&mut self, handle: &Handle, key: TextureId) {
         if let Some(index) = self.find(key) {
             let entry = &mut self.0[index];
             entry.uses -= 1;
@@ -250,10 +208,9 @@ impl Textures {
         }
     }
 
-    pub fn uses(&self, object: *mut c_void) -> bool {
-        self.0
-            .iter()
-            .any(|t| t.object.as_raw() == object && t.uses > 0)
+    pub fn uses(&self, texture: &Texture) -> bool {
+        self.find(texture.id())
+            .is_some_and(|index| self.0[index].uses > 0)
     }
 
     /// Forget the oldest unused textures until fewer than `keep` remain.
@@ -315,59 +272,6 @@ fn map(
     };
     call!(handle, nvEncMapInputResource, &mut raw)?;
     Ok(raw.mappedResource)
-}
-
-/// Check that a texture belongs to the session and matches its settings.
-pub(crate) fn check_d3d11(
-    device: &Device,
-    texture: &ID3D11Texture2D,
-    subresource: u32,
-    size: (u32, u32),
-    format: PixelFormat,
-) -> bool {
-    let Device::D3d11(device) = device else {
-        return false;
-    };
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    // SAFETY: the texture is a live COM object and the output is valid.
-    let owner = unsafe {
-        texture.GetDesc(&mut desc);
-        texture.GetDevice()
-    };
-    let level = subresource % desc.MipLevels.max(1);
-    owner.is_ok_and(|owner| owner.as_raw() == device.as_raw())
-        && textures(format).contains(&desc.Format)
-        && level == 0
-        && subresource < desc.MipLevels.max(1) * desc.ArraySize
-        && desc.SampleDesc.Count == 1
-        && (desc.Width, desc.Height) == size
-}
-
-/// Same as [check_d3d11] for Direct3D 12.
-pub(crate) fn check_d3d12(
-    device: &Device,
-    texture: &ID3D12Resource,
-    fence: &ID3D12Fence,
-    size: (u32, u32),
-    format: PixelFormat,
-) -> bool {
-    let Device::D3d12(device) = device else {
-        return false;
-    };
-    let same = |owner: windows::core::Result<Option<ID3D12Device>>| {
-        owner.is_ok_and(|o| o.is_some_and(|o| o.as_raw() == device.as_raw()))
-    };
-    // SAFETY: all three are live COM objects.
-    let (desc, mine) = unsafe {
-        let (mut a, mut b) = (None, None);
-        let a = texture.GetDevice(&mut a).map(|()| a);
-        let b = fence.GetDevice(&mut b).map(|()| b);
-        (texture.GetDesc(), same(a) && same(b))
-    };
-    mine && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && textures(format).contains(&desc.Format)
-        && desc.SampleDesc.Count == 1
-        && (desc.Width, desc.Height) == (u64::from(size.0), size.1)
 }
 
 /// Destination of one packet.
@@ -530,8 +434,8 @@ fn readback(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource, Error> 
             &mut buffer,
         )
     }
-    .map_err(windows_error("CreateCommittedResource"))?;
-    buffer.ok_or(Error::DeviceLost)
+    .map_err(failed("CreateCommittedResource"))?;
+    buffer.ok_or(Error::Device(d3d::Error::Lost))
 }
 
 /// Fence that the encoder signals after each packet.
@@ -541,7 +445,7 @@ pub(crate) fn fence(device: &Device) -> Result<Option<ID3D12Fence>, Error> {
         // SAFETY: the device is a live COM object.
         Device::D3d12(device) => unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
             .map(Some)
-            .map_err(windows_error("CreateFence")),
+            .map_err(|e| failed("CreateFence")(e).into()),
     }
 }
 
