@@ -2,11 +2,64 @@
 
 Opt-in platform codec adapters. No global backend selection policy.
 
-Available now: H.264 encoding with NVENC on 64-bit Windows. On other targets the crate is empty. D3D11 decoding, VideoToolbox and WebCodecs are planned.
+Available now, on 64-bit Windows: H.264 encoding with NVENC, and H.264 decoding through Direct3D 12 and Direct3D 11. On other targets the crate is empty. Decoding of HEVC, VP9 and AV1, VideoToolbox and WebCodecs are planned.
 
 ## Direct3D
 
 `d3d` holds what all codecs on Windows share: the list of adapters, devices of both Direct3D versions and textures with their fence. The application opens a codec with its own device or with a new one from `Device::on_adapter`.
+
+## Decoding
+
+`dxva` decodes on the GPU of any vendor through the video interfaces of Windows. It takes the same packets as the [software decoder](../wmedia_h264_dec/README.md) and follows the same rules for starting, losses, output order and waiting, because both share [their code](../wmedia_h264/README.md) for all of it.
+
+```rust,no_run
+# #[cfg(all(windows, target_pointer_width = "64"))]
+# mod example {
+use std::time::Duration;
+use wmedia_core::{Decoder, Output, Packet, Session, Video};
+use wmedia_hw::d3d::Device;
+use wmedia_hw::dxva::{Error, H264Decoder, H264DecoderConfig};
+
+/// The device is the one that draws the frames.
+fn open(device: Device) -> Result<H264Decoder, Error> {
+    let mut config = H264DecoderConfig::default();
+    config.frames = 3; // On screen, next, and one to spare.
+    H264Decoder::new(device, config)
+}
+
+fn show(decoder: &mut H264Decoder, packet: Packet<Video>) -> Result<(), Error> {
+    decoder.send(packet).expect("all earlier frames were received");
+    loop {
+        match decoder.receive()? {
+            Output::Ready(frame) => println!("{:?} {:?}", frame.pts, frame.texture()),
+            Output::Pending => _ = decoder.wait(Duration::from_secs(1)),
+            Output::NeedInput | Output::End => return Ok(()),
+        }
+    }
+}
+# }
+# fn main() {}
+```
+
+- **Choice.** `probe` lists what each adapter decodes through each interface. `check` tells whether a device decodes a stream whose parameter sets are known. The application picks the device. An unsupported stream is an error, and nothing switches to another interface or to software. Use Direct3D 12 if the application draws with it, because frames cannot move between the interfaces without a copy.
+- **Frames** are NV12 textures in GPU memory. The texture is larger than the picture if its size is not a multiple of 16, so draw only `size` from `crop` on. With Direct3D 11 it is one element of an array.
+- **Holding frames.** The texture is used again once the last clone of a frame is dropped. Keep one until the GPU has finished drawing it. `H264DecoderConfig::frames` says how many the application can hold, up to 64. Beyond that `send` returns `Full`. Direct3D 11 allocates all textures at the start, Direct3D 12 when they are needed.
+- **Encoding.** NVENC takes a frame as it is, without a copy, and keeps it as long as necessary.
+- **Host memory.** `d3d::Download` copies a frame and blocks until the GPU is done. Nothing else copies.
+
+It decodes progressive H.264 with 8 bits and 4:2:0 chroma, like the software decoder, with these differences:
+
+| | |
+|---|---|
+| Size | 48 to 4096 pixels wide and at most 4096 high |
+| Redundant pictures | Refused. The software decoder skips them |
+| Damage inside a slice | Direct3D 12 reports it if the driver does. Direct3D 11 has no such report, so `damaged` is set only for lost slices and pictures |
+| Direct3D 12 decoders that need separate textures for references | Refused with `Error::NeedsCopy` |
+| Direct3D 11 pictures with more data than the driver has room for | `Error::PictureTooLarge`. For 1920×1080 the room is 3.1 MB |
+
+The first two rows protect the application. NVIDIA's driver accepts such streams and then loses the whole Direct3D 12 device, together with everything that the application has on it.
+
+All 101 supported ITU-T streams match in every sample through both interfaces, and the other 103 are refused. Damaged copies of all streams leave the device alive. The [notes](../wmedia_bench/research/video/dec/h264.md#on-a-gpu) compare the speed with FFmpeg. Only an RTX 3060 with driver 610.88 has been tried. AMD and Intel GPUs have not.
 
 ## NVENC
 
@@ -75,8 +128,9 @@ A setting that is newer than the open version returns `Error::NeedsNewerApi` wit
 - Host memory in all formats the GPU lists, as `wmedia_core` frames. `AnyFrame::from_planes` wraps existing memory.
 - Direct3D 11 textures without a copy.
 - Direct3D 12 textures without a copy. The caller passes the fence and the value that signal the end of its drawing.
+- [Decoded frames](#decoding) of the same device without a copy.
 
-The encoder reads a texture in place. `Encoder::uses` tells when it can be written again.
+The encoder reads a texture in place. `Encoder::uses` tells when it can be written again. Decoded frames need no such care.
 
 For RGB input the GPU converts to YUV as `config.vui.color` says, in matrix and range. Without color tags it uses BT.601 with limited range, also for HD. Set the tags for RGB input. 10-bit RGB cannot be coded as 4:4:4 on an RTX 3060.
 
@@ -99,13 +153,13 @@ For RGB input the GPU converts to YUV as `config.vui.color` says, in matrix and 
 
 ### Tests
 
-The structure layouts are compared with those that MSVC computes from NVIDIA's header. The tests on the GPU need an NVIDIA GPU and FFmpeg:
+The structure layouts are compared with those that MSVC computes from NVIDIA's header. The structures of DXVA are compared in the same way. The tests on the GPU need an NVIDIA GPU and FFmpeg:
 
 ```sh
 cargo test -p wmedia_hw --release --lib -- --ignored --test-threads 2
 ```
 
-They have run on an RTX 3060 with driver 610.88, forcing each of the three interface versions. No older driver and no other GPU has been tried. That GPU has no 10-bit or 4:2:2 H.264, no monochrome coding, no hierarchical B references and no block statistics, so these settings are only checked for a correct refusal, or not at all.
+The tests of the encoder have run on an RTX 3060 with driver 610.88, forcing each of the three interface versions. No older driver and no other GPU has been tried. That GPU has no 10-bit or 4:2:2 H.264, no monochrome coding, no hierarchical B references and no block statistics, so these settings are only checked for a correct refusal, or not at all.
 
 ## Notices
 

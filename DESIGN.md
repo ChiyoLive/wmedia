@@ -109,7 +109,7 @@ flowchart TD
 |---|---|---|
 | `wmedia_core` | Open `Codec` contract, stream descriptions, packets, frames and pools, time and codec sessions | `bytes` |
 | `wmedia_dsp` | All SIMD hot kernels and runtime CPU feature dispatch | core |
-| `wmedia_h264` | H.264 bitstream reading and writing (bit reader/writer, Exp-Golomb), NAL, one structure each for SPS, PPS and slice header that encoders and decoders share, Annex B ↔ AVCC, `avcC`, CAVLC/CABAC tables, reference pictures and output order for software and hardware decoders | core |
+| `wmedia_h264` | H.264 bitstream reading and writing (bit reader/writer, Exp-Golomb), NAL, one structure each for SPS, PPS and slice header that encoders and decoders share, Annex B ↔ AVCC, `avcC`, CAVLC/CABAC tables, reference pictures and output order, and the whole decoding process around the part that software and hardware decoders do differently | core |
 | `wmedia_h264_enc` | H.264 software encoder | core, dsp, h264 |
 | `wmedia_h264_dec` | H.264 software decoder for progressive 8-bit 4:2:0 | core, dsp, h264 |
 | `wmedia_vpx_dec` | VP8 and VP9 software decoders (planned) | core, dsp |
@@ -410,7 +410,7 @@ Dynamic backends should expose a queryable control interface. Report when bitrat
 
 ### 6.7 Typed configuration
 
-Every encoder opens the same way: a preset fills a settings value, the application edits it, and opening checks everything together. An error names the setting and what is wrong with it. Decoders learn everything else from the stream, so their settings only choose the threads and opening cannot fail.
+Every encoder opens the same way: a preset fills a settings value, the application edits it, and opening checks everything together. An error names the setting and what is wrong with it. Decoders learn everything else from the stream. Their settings only choose the threads, or how many frames in GPU memory the application can hold. Opening one in software cannot fail, and on a GPU it fails without a suitable device.
 
 ```rust
 let rate = RateControl::Abr { bitrate: 6_000_000, vbv_size: 6_000_000 };
@@ -485,8 +485,11 @@ Default to fMP4, emit the initialization segment early and commit complete fragm
 
 - macOS: VideoToolbox (H.264 encoding and decoding), AudioToolbox (AAC).
 - Windows encoding: call NVENC directly. `probe` lists the adapters, driver version and supported limits so an application can build its UI. Opening an encoder checks again, because a probe cannot predict a full session limit. NVENC has its own configuration type and shares only packets, timing and color tags with the software encoder.
-- One NVENC binding serves interface versions 12.2, 13.0 and 13.1. The newest version that the driver has is used. A table records the first version of each setting, and an older session refuses the setting by name. Input is host memory, D3D11 textures or D3D12 resources. The [crate README](crates/wmedia_hw/README.md) lists the settings left out and why.
+- One NVENC binding serves interface versions 12.2, 13.0 and 13.1. The newest version that the driver has is used. A table records the first version of each setting, and an older session refuses the setting by name. Input is host memory, D3D11 textures, D3D12 resources or frames of the decoders, which stay in GPU memory. The [crate README](crates/wmedia_hw/README.md) lists the settings left out and why.
 - Windows decoding: H.264, HEVC, VP9 and AV1 through D3D12 or D3D11, with the same rules as NVENC. `probe` lists for each adapter and interface which codecs, bit depths and sizes it decodes. The application picks an interface, and an unsupported stream is an error. The library never tries the other one. D3D12 is the recommended choice, because it decodes on the device that renders, so a picture needs no copy, and a fence tells when it is ready.
+- H.264 decodes today. The others follow one by one.
+- A decoded frame is a texture with the same time, size, color tags and damage flag as a frame in host memory. It returns to the decoder when the application drops it. The application sets how many it can hold, and beyond that `send` returns `Full`. Copying a frame to host memory is a separate call and never happens by itself.
+- Drivers cannot be trusted with everything they claim. NVIDIA's reports support for sizes up to 8192×8192 in D3D12, but the whole device is lost when such an H.264 decoder is opened. Limits and stream features with this effect are refused before the driver sees them.
 - Both interfaces take the same picture parameters, so parsing and reference management are shared and only submission and textures differ. VP8 stays in software, because NVIDIA's driver offers it in neither interface.
 - Never switch backends or change a setting silently. A missing driver, an old driver, an unsupported setting, a full session limit and a failure while encoding are distinct errors. The application decides what to do next.
 - wasm: WebCodecs (`VideoEncoder`/`VideoDecoder`/`AudioEncoder`).

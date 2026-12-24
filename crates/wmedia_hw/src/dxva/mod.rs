@@ -1,0 +1,384 @@
+//! Video decoding on the GPU through Direct3D 12 and Direct3D 11.
+//!
+//! Both interfaces take the picture parameters of DXVA (DirectX Video
+//! Acceleration) and work with the GPUs of all vendors. [probe] tells what
+//! each adapter decodes. The application picks a device, and nothing here
+//! falls back to another one.
+mod d3d11;
+mod d3d12;
+mod h264;
+mod surface;
+
+use crate::d3d::{self, Adapter, Device, Interface};
+use h264::Hardware;
+use std::{fmt, sync::Arc, task::Waker, time::Duration};
+use surface::{Picture, Pool, Slot};
+use windows::{Win32::Graphics::Dxgi::Common::DXGI_FORMAT, core::GUID};
+use wmedia_core::{
+    Decoder, Listener, Output, Packet, PixelFormat, Session, StreamDesc, SubmitError, Video,
+};
+use wmedia_h264::{Feature, decode::Pipeline};
+
+/// Pictures that the device works on at once.
+const DEPTH: usize = 4;
+/// Most frames that the application can ask for. Direct3D 11 has names for
+/// 127 textures, which include references and pictures in work.
+const MOST_FRAMES: u8 = 64;
+
+/// Why the GPU cannot decode something. Nothing here is replaced with another
+/// decoder. The application decides what to do next.
+///
+/// Lost and damaged data is not an error. It leaves frames with
+/// [damaged](d3d::Frame::damaged) set.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Error {
+    /// The device has no decoder for this kind of video or for pictures of
+    /// this size.
+    NoDecoder,
+    /// The device can only decode into textures that nothing else can read.
+    /// This library does not support that kind of Direct3D 12 decoder.
+    NeedsCopy,
+    /// [H264DecoderConfig::frames] is more than 64.
+    TooManyFrames,
+    /// The driver has no room for the data of a picture. Only Direct3D 11 has
+    /// such a limit. Later pictures that refer to this one are damaged.
+    PictureTooLarge,
+    /// The stream uses a part of the standard that this decoder lacks.
+    Unsupported(Feature),
+    /// The stream should start here, but its parameter sets are not known.
+    MissingParameterSet,
+    /// The initialization data or a parameter set is not valid.
+    InvalidConfiguration,
+    /// Problem with the adapter or device.
+    Device(d3d::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoDecoder => f.write_str("the GPU does not decode video of this kind and size"),
+            Self::NeedsCopy => {
+                f.write_str("the GPU decodes only into textures that nothing else can read")
+            }
+            Self::TooManyFrames => {
+                write!(f, "an application can hold at most {MOST_FRAMES} frames")
+            }
+            Self::PictureTooLarge => f.write_str("the driver has no room for this picture"),
+            Self::Unsupported(feature) => write!(f, "cannot decode {feature}"),
+            Self::MissingParameterSet => f.write_str("parameter sets of the stream are missing"),
+            Self::InvalidConfiguration => f.write_str("invalid parameter sets"),
+            Self::Device(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<d3d::Error> for Error {
+    fn from(error: d3d::Error) -> Self {
+        Self::Device(error)
+    }
+}
+
+impl From<wmedia_h264::Error> for Error {
+    fn from(error: wmedia_h264::Error) -> Self {
+        match error {
+            wmedia_h264::Error::Unsupported(feature) => Self::Unsupported(feature),
+            wmedia_h264::Error::MissingParameterSet => Self::MissingParameterSet,
+            _ => Self::InvalidConfiguration,
+        }
+    }
+}
+
+/// An adapter with one version of Direct3D and what it decodes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gpu {
+    /// The adapter.
+    pub adapter: Adapter,
+    /// Version of Direct3D.
+    pub interface: Interface,
+    /// H.264 with 8 bits per sample and 4:2:0 chroma.
+    pub h264: Result<Capabilities, Error>,
+}
+
+/// What a decoder can do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct Capabilities {
+    /// Largest usual picture size that the driver accepts. The driver can
+    /// still refuse such a stream, so ask [check] about a concrete one.
+    pub largest: Video,
+}
+
+/// Ask all adapters what they decode, in the order of Windows and with
+/// Direct3D 12 first. This creates a device on each adapter.
+pub fn probe() -> Result<Vec<Gpu>, Error> {
+    let mut found = Vec::new();
+    for adapter in d3d::adapters()? {
+        for interface in [Interface::D3d12, Interface::D3d11] {
+            let device = Device::on_adapter(adapter.luid, interface);
+            found.push(Gpu {
+                adapter: adapter.clone(),
+                interface,
+                h264: device.map_err(Error::Device).and_then(|d| capabilities(&d)),
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// What a device decodes.
+pub fn capabilities(device: &Device) -> Result<Capabilities, Error> {
+    const SIZES: [[u16; 2]; 5] = [
+        [4096, 4096],
+        [4096, 2304],
+        [3840, 2160],
+        [2560, 1440],
+        [1920, 1088],
+    ];
+    let mut last = Error::NoDecoder;
+    for [width, height] in SIZES {
+        match h264::supports(device, [width.into(), height.into()]) {
+            Ok(()) => {
+                let size =
+                    |v: u16| std::num::NonZeroU32::from(std::num::NonZeroU16::new(v)?).into();
+                let (Some(width), Some(height)) = (size(width), size(height)) else {
+                    continue;
+                };
+                return Ok(Capabilities {
+                    largest: Video { width, height },
+                });
+            }
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+fn supports(
+    device: &Device,
+    profile: GUID,
+    format: DXGI_FORMAT,
+    size: [u32; 2],
+) -> Result<(), Error> {
+    match device {
+        Device::D3d12(device) => d3d12::support(device, profile, format, size).map(|_| ()),
+        Device::D3d11(device) => d3d11::support(device, profile, format, size).map(|_| ()),
+    }
+}
+
+/// Whether the device decodes this stream, as far as its description tells.
+///
+/// Without parameter sets in the description, as in raw streams, this returns
+/// [MissingParameterSet](Error::MissingParameterSet).
+pub fn check(device: &Device, stream: &StreamDesc<Video>) -> Result<(), Error> {
+    let sets = wmedia_h264::decode::parameter_sets(stream)?;
+    let mut any = false;
+    for pair in sets.pairs() {
+        let (sps, pps) = pair?;
+        sps.require_basic()?;
+        h264::require(pps)?;
+        h264::supports(device, h264::coded_size(sps))?;
+        any = true;
+    }
+    if any {
+        Ok(())
+    } else {
+        Err(Error::MissingParameterSet)
+    }
+}
+
+/// One picture in the terms of DXVA.
+struct Request<'a> {
+    /// References with their entries. Entries can appear twice.
+    references: &'a [(u8, &'a Picture)],
+    parameters: &'a [u8],
+    matrices: &'a [u8],
+    slices: &'a [u8],
+    bitstream: &'a [u8],
+}
+
+/// Memory for the next picture.
+struct Target {
+    slot: Slot,
+    /// Name of the picture in the parameters.
+    entry: u8,
+}
+
+/// The part that differs between the versions of Direct3D.
+enum Submission {
+    D3d11(d3d11::Engine),
+    D3d12(d3d12::Engine),
+}
+
+struct Engine {
+    submission: Submission,
+    device: Device,
+    listener: Arc<Listener>,
+    pool: Arc<Pool>,
+}
+
+impl Engine {
+    fn new(device: Device) -> Result<Self, Error> {
+        let listener = Arc::<Listener>::default();
+        Ok(Self {
+            submission: match &device {
+                Device::D3d12(device) => Submission::D3d12(d3d12::Engine::new(device)?),
+                Device::D3d11(device) => Submission::D3d11(d3d11::Engine::new(device)?),
+            },
+            device,
+            pool: Pool::new(0, listener.clone()),
+            listener,
+        })
+    }
+
+    fn configure(
+        &mut self,
+        profile: GUID,
+        format: DXGI_FORMAT,
+        size: [u32; 2],
+        references: usize,
+        slots: usize,
+    ) -> Result<(), Error> {
+        let result = match &mut self.submission {
+            Submission::D3d11(engine) => engine.configure(profile, format, size, slots),
+            Submission::D3d12(engine) => engine.configure(profile, format, size, references, slots),
+        };
+        self.checked(result)?;
+        // Frames that the application still holds belong to the old pool.
+        self.pool = Pool::new(slots, self.listener.clone());
+        Ok(())
+    }
+
+    /// Choose the texture of the next picture. `taken` tells which entries
+    /// its references have.
+    fn target(&self, taken: impl Fn(&u8) -> bool) -> Result<Target, Error> {
+        let slot = self.pool.take().ok_or(d3d::Error::Lost)?;
+        let entry = match &self.submission {
+            Submission::D3d11(_) => slot.index as u8,
+            Submission::D3d12(_) => (0..=16).find(|e| !taken(e)).unwrap_or(16),
+        };
+        Ok(Target { slot, entry })
+    }
+
+    fn empty(&mut self) -> Result<Picture, Error> {
+        let slot = self.pool.take().ok_or(d3d::Error::Lost)?;
+        match &mut self.submission {
+            Submission::D3d11(engine) => engine.empty(slot),
+            Submission::D3d12(engine) => engine.empty(slot),
+        }
+    }
+
+    fn decode(&mut self, target: Target, request: &Request<'_>) -> Result<Picture, Error> {
+        let result = match &mut self.submission {
+            Submission::D3d11(engine) => engine.decode(target.slot, request, &self.listener),
+            Submission::D3d12(engine) => {
+                engine.decode(target.slot, target.entry, request, &self.listener)
+            }
+        };
+        self.checked(result)
+    }
+
+    /// Any call can fail once the device is lost.
+    fn checked<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        match result {
+            Err(_) if self.device.lost() => Err(Error::Device(d3d::Error::Lost)),
+            result => result,
+        }
+    }
+}
+
+/// Settings of an [H264Decoder].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct H264DecoderConfig {
+    /// Frames that the application can hold at once while decoding goes on.
+    /// Holding more can make [send](Decoder::send) return
+    /// [Full](SubmitError::Full) until one of them is dropped. At most 64.
+    pub frames: u8,
+}
+
+impl Default for H264DecoderConfig {
+    fn default() -> Self {
+        Self { frames: 4 }
+    }
+}
+
+/// H.264 decoder on a GPU for progressive video with 8 bits per sample and
+/// 4:2:0 chroma.
+///
+/// It takes the same packets as the decoder in software and follows the same
+/// rules, but its frames stay in GPU memory. No call blocks.
+/// [receive](Decoder::receive) returns [Pending](Output::Pending) while the
+/// GPU works on the next frame. Frames are complete when they are received.
+pub struct H264Decoder {
+    pipeline: Pipeline<Hardware>,
+}
+
+impl H264Decoder {
+    /// Create a decoder on the device where the frames are needed.
+    pub fn new(device: Device, config: H264DecoderConfig) -> Result<Self, Error> {
+        capabilities(&device)?;
+        if config.frames > MOST_FRAMES {
+            return Err(Error::TooManyFrames);
+        }
+        let hardware = Hardware::new(Engine::new(device)?, config.frames.into());
+        Ok(Self {
+            pipeline: Pipeline::new(hardware, DEPTH),
+        })
+    }
+}
+
+impl Session for H264Decoder {
+    type Error = Error;
+    fn finish(&mut self) -> Result<(), Error> {
+        self.pipeline.finish()
+    }
+    fn reset(&mut self) -> Result<(), Error> {
+        self.pipeline.reset();
+        Ok(())
+    }
+    fn set_waker(&mut self, waker: &Waker) {
+        self.pipeline.backend().engine().listener.set(waker);
+    }
+    fn wait(&self, limit: Duration) -> bool {
+        self.pipeline.wait(limit)
+    }
+}
+
+impl Decoder for H264Decoder {
+    type Media = Video;
+    type Frame = d3d::Frame;
+    /// Decode one access unit. Returns [Full](SubmitError::Full) while the GPU
+    /// works on several pictures, frames wait to be received, or the
+    /// application holds too many of them.
+    fn send(&mut self, packet: Packet<Video>) -> Result<(), SubmitError<Packet<Video>, Error>> {
+        self.pipeline.send(packet)
+    }
+    fn receive(&mut self) -> Result<Output<d3d::Frame>, Error> {
+        Ok(match self.pipeline.receive()? {
+            Output::Ready(decoded) => {
+                if self.pipeline.backend().engine().device.lost() {
+                    return Err(Error::Device(d3d::Error::Lost));
+                }
+                Output::Ready(d3d::Frame {
+                    texture: decoded.picture.texture.clone(),
+                    format: PixelFormat::Nv12,
+                    size: decoded.info.size,
+                    crop: decoded.info.crop,
+                    lease: decoded.picture.lease(),
+                    pts: decoded.info.pts,
+                    color: decoded.info.color,
+                    damaged: decoded.damaged,
+                })
+            }
+            Output::NeedInput => Output::NeedInput,
+            Output::Pending => Output::Pending,
+            Output::End => Output::End,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -32,7 +32,7 @@ enum Encoder {
 
 #[derive(Subcommand)]
 enum Decoder {
-    /// Software decoder for H.264
+    /// Decoders for H.264
     #[command(subcommand)]
     H264(dec::Command),
 }

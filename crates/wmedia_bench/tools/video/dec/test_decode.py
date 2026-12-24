@@ -32,7 +32,7 @@ def record(date, fps, threads="1", **change):
 
 class DecodeTests(unittest.TestCase):
     def setUp(self):
-        self.args = SimpleNamespace(threads=[1], rounds=3, damage=None, save=False, machine="cpu")
+        self.args = SimpleNamespace(backend="software", threads=[1], rounds=3, damage=None, save=False, machine="cpu")
 
     def test_problems(self):
         for driver, row, text in (
@@ -53,7 +53,7 @@ class DecodeTests(unittest.TestCase):
                 self.assertEqual(decode.survives(self.args, ROW, 1, 7)[:6], text)
 
     def test_one_thread_uses_no_pool(self):
-        args = SimpleNamespace(bin="bin", root=Path())
+        args = SimpleNamespace(bin="bin", root=Path(), backend="software")
         with patch.object(decode, "path_of", return_value="a.264"):
             for threads, value in ((1, 0), (4, 4)):
                 self.assertEqual(decode.wmedia(args, ROW, "run", threads=threads)[-2:], ["--threads", value])
@@ -80,7 +80,7 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(calls, ["wmedia", "ffmpeg", "ffmpeg", "wmedia", "wmedia", "ffmpeg"])
         self.assertEqual(len(rows), len(OURS) + len(OTHER))
         self.assertEqual([r["value"] for r in rows if r["metric"] == "fps"], ["82", "102"])
-        self.assertIn("| a | 1 | 82 / 102 | 80% |", out.getvalue())
+        self.assertIn("| a | software | 1 | 82 / 102 | 80% |", out.getvalue())
 
     def test_records_need_a_commit(self):
         self.args.save = True
@@ -98,9 +98,9 @@ class DecodeTests(unittest.TestCase):
         self.assertTrue(report(record("1", 80), record("2", 77))[0])
         ok, text = report(record("1", 60), record("2", 80), record("3", 70))
         self.assertFalse(ok)
-        self.assertIn("a with 1 threads fell from 80% to 70%", text)
-        # Other streams, thread counts and machines say nothing about a change.
-        for change in ({"stream_sha256": "2"}, {"threads": "8"}, {"machine": "other"}):
+        self.assertIn("a on software with 1 threads fell from 80% to 70%", text)
+        # Other streams, thread counts, backends and machines say nothing about a change.
+        for change in ({"stream_sha256": "2"}, {"threads": "8"}, {"machine": "other"}, {"backend": "d3d12"}):
             self.assertTrue(report(record("1", 80, **change), record("2", 60))[0])
 
     def test_other_schemas_are_rejected(self):

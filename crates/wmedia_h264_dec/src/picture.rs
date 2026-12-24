@@ -6,16 +6,11 @@ use crate::{
     slice::NO_SLOT,
 };
 use std::{
-    sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
-use wmedia_core::{
-    AnyFrame, Bytes, ColorTags, Frame, PixelFormat, SharedPlane, Timestamp, Video, Yuv420p,
-};
-use wmedia_h264::Sps;
+use wmedia_core::{AnyFrame, Bytes, Frame, PixelFormat, SharedPlane, Yuv420p};
+use wmedia_h264::decode::Decoded;
 
 /// Size of a picture in macroblocks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -158,28 +153,6 @@ impl Pool {
     }
 }
 
-/// What a frame needs besides its samples.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Info {
-    pub size: Video,
-    /// First visible column and row.
-    pub crop: [usize; 2],
-    pub color: Option<ColorTags>,
-    pub pts: Option<Timestamp>,
-}
-
-impl Info {
-    pub fn new(sps: &Sps, size: Video, pts: Option<Timestamp>) -> Self {
-        Self {
-            size,
-            // Units of two samples for progressive 4:2:0.
-            crop: [sps.crop[0] as usize * 2, sps.crop[2] as usize * 2],
-            color: sps.color(),
-            pts,
-        }
-    }
-}
-
 /// How the decoding of a picture went.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Outcome {
@@ -211,10 +184,6 @@ pub(crate) struct Picture {
     motion: Motion,
     /// IDs of the pictures that the slices refer to.
     pub numbers: Vec<u32>,
-    pub info: Info,
-    /// Some samples may differ from those that the encoder intended. Set
-    /// before the picture leaves the decoder.
-    pub damaged: AtomicBool,
     progress: Mutex<Progress>,
     complete: Condvar,
     pool: Arc<Pool>,
@@ -249,7 +218,6 @@ impl Picture {
         pool: &Arc<Pool>,
         planes: &[Writer<u8>; 3],
         motion: &MotionWriter,
-        info: Info,
         numbers: Vec<u32>,
     ) -> Arc<Self> {
         let [a, b] = &motion.vectors;
@@ -261,8 +229,6 @@ impl Picture {
                 slots: motion.slots.buffer().clone(),
             },
             numbers,
-            info,
-            damaged: AtomicBool::new(false),
             progress: Mutex::default(),
             complete: Condvar::new(),
             pool: pool.clone(),
@@ -319,6 +285,7 @@ impl Picture {
         self.complete.notify_all();
     }
 
+    /// What happened to a complete picture.
     pub fn outcome(&self) -> Option<Outcome> {
         lock(&self.progress).outcome.clone()
     }
@@ -337,24 +304,29 @@ impl Picture {
     }
 
     /// The visible part without a copy.
-    pub fn frame(self: Arc<Self>) -> Option<Frame<Yuv420p>> {
-        let layout = self.pool.layout;
-        let [x, y] = self.info.crop;
+    pub fn frame(decoded: Decoded<Arc<Self>>) -> Option<Frame<Yuv420p>> {
+        let Decoded {
+            picture,
+            info,
+            damaged,
+        } = decoded;
+        let layout = picture.pool.layout;
+        let [x, y] = info.crop.map(|v| v as usize);
         let planes = [0, 1, 2].map(|i| {
             let stride = layout.stride(i);
             let shift = usize::from(i > 0);
             let first = (y >> shift) * stride + (x >> shift);
-            let data = Bytes::from_owner(SharedSamples(self.clone(), i));
+            let data = Bytes::from_owner(SharedSamples(picture.clone(), i));
             SharedPlane {
                 data: data.slice(first.min(data.len())..),
                 stride,
             }
         });
-        let frame = AnyFrame::from_planes(PixelFormat::Yuv420p, self.info.size, &planes)?;
+        let frame = AnyFrame::from_planes(PixelFormat::Yuv420p, info.size, &planes)?;
         let mut frame = frame.into_layout::<Yuv420p>().ok()?;
-        frame.pts = self.info.pts;
-        frame.color = self.info.color;
-        frame.damaged = self.damaged.load(Ordering::Relaxed);
+        frame.pts = info.pts;
+        frame.color = info.color;
+        frame.damaged = damaged;
         Some(frame)
     }
 }

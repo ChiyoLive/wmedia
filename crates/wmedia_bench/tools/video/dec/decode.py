@@ -28,6 +28,9 @@ UNITS = {"fps": "1/s", "cpu": "ms/frame", "memory": "MiB", "delay": "packets",
          "latency_p95": "ms", "latency_p99": "ms"}
 KEY = ("machine", "stream_id", "stream_sha256", "threads", "backend")
 RECORD = ("date", "commit")
+# What FFmpeg calls the same way to decode. Its pictures stay on the GPU like ours.
+FFMPEG = {"software": [], **{name: ["-hwaccel", name + "va", "-hwaccel_output_format", name]
+                             for name in ("d3d12", "d3d11")}}
 SLOWER = 0.95
 
 
@@ -45,7 +48,7 @@ def path_of(args, row):
 def wmedia(args, row, command, *rest, threads):
     # One thread means the calling thread, without a pool.
     return [args.bin, "dec", row["codec"], command, path_of(args, row), *rest,
-            "--threads", 0 if threads == 1 else threads]
+            "--backend", args.backend, "--threads", 0 if threads == 1 else threads]
 
 
 def values(text):
@@ -91,7 +94,9 @@ def check(args, rows):
         return problem(args, row, threads)
 
     bad = 0
-    with ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
+    # A GPU has one or two decoders, whatever the processor can do.
+    workers = max(1, (os.cpu_count() or 2) // 2) if args.backend == "software" else 3
+    with ThreadPoolExecutor(workers) as pool:
         for (row, threads), text in zip(jobs, pool.map(run, jobs), strict=True):
             if text:
                 bad += 1
@@ -116,7 +121,7 @@ def run_wmedia(args, row, threads):
 
 def run_ffmpeg(args, row, threads):
     cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-benchmark", "-threads", threads,
-           "-i", path_of(args, row), "-fps_mode", "passthrough", "-f", "null", "-"]
+           *FFMPEG[args.backend], "-i", path_of(args, row), "-fps_mode", "passthrough", "-f", "null", "-"]
     with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
         _, cpu, memory = process.timed(cmd, log)
         log.seek(0)
@@ -144,7 +149,7 @@ def speed(args, rows):
     versions = {"wmedia": output("git", "rev-parse", "--short=10", "HEAD").strip() + ("-dirty" if changed else ""),
                 "ffmpeg": output("ffmpeg", "-version").split()[2]}
     base = {"schema": SCHEMA, "date": date.today().isoformat(), "commit": versions["wmedia"],
-            "machine": process.machine(), "backend": "software", "rounds": args.rounds}
+            "machine": process.machine(), "backend": args.backend, "rounds": args.rounds}
     lacking = [name for name, row in rows.items() if row["needs"]]
     if lacking:
         raise ValueError(f"cannot time streams that a decoder may reject: {', '.join(lacking)}")
@@ -205,20 +210,21 @@ def points(rows):
 
 def table(rows):
     """Markdown with our value, FFmpeg's and the ratio of the speeds."""
-    lines = ["| Stream | Threads | fps, wmedia / FFmpeg | Ratio | CPU ms per frame | Memory MiB "
-             "| Delay in packets | Latency p95 / p99 ms |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    lines = ["| Stream | Backend | Threads | fps, wmedia / FFmpeg | Ratio | CPU ms per frame | Memory MiB "
+             "| Delay in packets | Latency p95 / p99 ms |", "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
     ratios = defaultdict(list)
     for key, sides in points(rows).items():
         ours, other = sides["wmedia"], sides["ffmpeg"]
         ratio = ours["fps"] / other["fps"]
-        threads = key[KEY.index("threads")]
-        ratios[threads].append(ratio)
-        lines.append(f"| {key[KEY.index('stream_id')]} | {threads} | {ours['fps']:.0f} / {other['fps']:.0f} "
+        backend, threads = key[KEY.index("backend")], key[KEY.index("threads")]
+        ratios[f"{backend} with {threads}"].append(ratio)
+        lines.append(f"| {key[KEY.index('stream_id')]} | {backend} | {threads} "
+                     f"| {ours['fps']:.0f} / {other['fps']:.0f} "
                      f"| {ratio:.0%} | {ours['cpu']:.1f} / {other['cpu']:.1f} "
                      f"| {ours['memory']:.0f} / {other['memory']:.0f} | {ours['delay']:.0f} "
                      f"| {ours['latency_p95']:.1f} / {ours['latency_p99']:.1f} |")
-    means = ", ".join(f"{geometric_mean(v):.0%} with {k}" for k, v in ratios.items())
-    return "\n".join(lines) + f"\n\nMean speed relative to FFmpeg by threads: {means}."
+    means = ", ".join(f"{geometric_mean(v):.0%} for {k}" for k, v in ratios.items())
+    return "\n".join(lines) + f"\n\nMean speed relative to FFmpeg by backend and threads: {means}."
 
 
 def changes(old, new):
@@ -227,7 +233,8 @@ def changes(old, new):
     for key in after.keys() & before.keys():
         a, b = (side["wmedia"]["fps"] / side["ffmpeg"]["fps"] for side in (before[key], after[key]))
         if b < a * SLOWER:
-            yield f"{key[KEY.index('stream_id')]} with {key[KEY.index('threads')]} threads fell from {a:.0%} to {b:.0%}"
+            name, threads, backend = (key[KEY.index(k)] for k in ("stream_id", "threads", "backend"))
+            yield f"{name} on {backend} with {threads} threads fell from {a:.0%} to {b:.0%}"
 
 
 def report(args, rows):
@@ -261,7 +268,8 @@ def main():
     parser.add_argument("action", choices=("check", "speed", "report"))
     streams.add_selection(parser)
     parser.add_argument("--bin", type=Path, default=binary(), help="release build with the rayon feature")
-    parser.add_argument("--threads", type=thread_counts, help="for example 1,4,8,all")
+    parser.add_argument("--backend", choices=FFMPEG, default="software", help="check and speed: who decodes")
+    parser.add_argument("--threads", type=thread_counts, help="for example 1,4,8,all. Only for software")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--damage", type=int, metavar="SEED", help="check: damage the streams with this seed")
     parser.add_argument("--save", action="store_true", help="speed: append to the results")
@@ -271,7 +279,10 @@ def main():
     args.root = args.root.expanduser()
     timing = args.action != "check"
     args.set = args.set or ("speed" if timing and not args.stream else None)
-    args.threads = args.threads or thread_counts("1,4,8,all" if timing else "1,4")
+    default = "1" if args.backend != "software" else "1,4,8,all" if timing else "1,4"
+    args.threads = args.threads or thread_counts(default)
+    if args.backend != "software" and args.threads != [1]:
+        parser.error("a GPU decodes without threads")
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     try:

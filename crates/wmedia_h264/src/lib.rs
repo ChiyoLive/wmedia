@@ -6,6 +6,7 @@ pub mod avc;
 pub mod bits;
 pub mod cabac;
 pub mod cavlc;
+pub mod decode;
 mod level;
 pub mod nal;
 mod pictures;
@@ -18,7 +19,7 @@ mod sps;
 
 pub use access::AccessUnits;
 pub use level::Vbv;
-pub use pictures::{Pictures, Reference, Started};
+pub use pictures::{Kept, Pictures, Reference, Started};
 pub use pps::{Pps, WeightedB};
 pub use scaling::{ScalingList, ScalingLists, ScalingMatrices};
 pub use sei::recovery_point;
@@ -65,6 +66,8 @@ pub enum Feature {
     DataPartitions,
     /// Arbitrary slice order.
     SliceOrder,
+    /// Redundant coded pictures, which only some decoders skip.
+    RedundantPictures,
 }
 
 impl std::fmt::Display for Error {
@@ -92,6 +95,7 @@ impl std::fmt::Display for Feature {
             Self::SwitchingSlices => "SP or SI slices",
             Self::DataPartitions => "data partitions",
             Self::SliceOrder => "slices in arbitrary order",
+            Self::RedundantPictures => "redundant pictures",
         })
     }
 }

@@ -13,19 +13,12 @@ mod picture;
 mod reconstruct;
 mod slice;
 
-use decoder::{Pipeline, Unit};
+use decoder::Software;
 use job::Runner;
-use std::{
-    fmt,
-    sync::Arc,
-    task::Waker,
-    time::{Duration, Instant},
-};
-use wmedia_core::{
-    Codec, Decoder, Frame, Output, Packet, Session, StreamDesc, SubmitError, Threads, Timestamp,
-    Video, Yuv420p,
-};
-use wmedia_h264::{ANNEX_B, H264, LENGTH_PREFIXED, avc::AvcRecord, nal};
+use picture::Picture;
+use std::{fmt, sync::Arc, task::Waker, time::Duration};
+use wmedia_core::{Decoder, Frame, Output, Packet, Session, SubmitError, Threads, Video, Yuv420p};
+use wmedia_h264::decode::Pipeline;
 
 pub use wmedia_h264::Feature;
 
@@ -85,13 +78,9 @@ pub struct H264DecoderConfig {
 /// later one can come before it in display order. With a thread pool no call
 /// blocks. [receive](Decoder::receive) returns [Pending](Output::Pending)
 /// while threads work on the next picture. Then send more packets, call
-/// [wait](Self::wait) or let the waker tell about progress.
+/// [wait](Session::wait) or let the waker tell about progress.
 pub struct H264Decoder {
-    stream: Option<Arc<StreamDesc<Video>>>,
-    // Bytes per length field, or none for start codes.
-    length_size: Option<usize>,
-    pipeline: Pipeline,
-    finished: bool,
+    pipeline: Pipeline<Software>,
 }
 
 impl Default for H264Decoder {
@@ -115,89 +104,27 @@ impl H264Decoder {
             listener: Arc::default(),
         };
         Self {
-            stream: None,
-            length_size: None,
-            pipeline: Pipeline::new(runner, depth),
-            finished: false,
+            pipeline: Pipeline::new(Software::new(runner), depth),
         }
-    }
-
-    /// Block until the next frame is ready. Returns false when the time is
-    /// over, or at once when the decoder needs more input or has ended.
-    ///
-    /// A thread of the decoder's own pool has to use this instead of a waker,
-    /// because it helps with the work meanwhile.
-    pub fn wait(&self, limit: Duration) -> bool {
-        let mut start = None;
-        while let Some(picture) = self.pipeline.pending() {
-            let start = start.get_or_insert_with(Instant::now);
-            let left = limit.saturating_sub(start.elapsed());
-            if !self.pipeline.wait(picture, left) {
-                return false;
-            }
-        }
-        self.pipeline.is_ready()
-    }
-
-    fn configure(&mut self, stream: &Arc<StreamDesc<Video>>) -> Result<(), Error> {
-        let same = |old: &Arc<_>| Arc::ptr_eq(old, stream) || old == stream;
-        if self.stream.as_ref().is_some_and(same) {
-            return Ok(());
-        }
-        let data = &stream.codec.init_data;
-        if stream.codec.framing == LENGTH_PREFIXED {
-            let record = AvcRecord::read(data)?;
-            for unit in &record.units {
-                self.pipeline.insert_set(unit)?;
-            }
-            self.length_size = Some(record.length_size);
-        } else {
-            for unit in nal::annex_b_units(data) {
-                self.pipeline.insert_set(unit)?;
-            }
-            self.length_size = None;
-        }
-        self.stream = Some(stream.clone());
-        Ok(())
-    }
-
-    fn decode(&mut self, packet: &Packet<Video>) -> Result<(), Error> {
-        self.configure(&packet.stream)?;
-        let mut unit = Unit {
-            pts: packet.timing.pts.map(|ticks| Timestamp {
-                ticks,
-                time_base: packet.stream.time_base,
-            }),
-            random_access: packet.flags.random_access,
-        };
-        let pipeline = &mut self.pipeline;
-        let mut decode = |data: &[u8]| pipeline.unit(data, &mut unit);
-        match self.length_size {
-            Some(size) => nal::length_prefixed_units(&packet.data, size).try_for_each(&mut decode),
-            None => nal::annex_b_units(&packet.data).try_for_each(&mut decode),
-        }?;
-        // Nothing else belongs to this picture, so it need not wait.
-        pipeline.end_picture();
-        Ok(())
     }
 }
 
 impl Session for H264Decoder {
     type Error = Error;
     fn finish(&mut self) -> Result<(), Error> {
-        if !self.finished {
-            self.pipeline.flush();
-            self.finished = true;
-        }
-        Ok(())
+        self.pipeline.finish()
     }
     fn reset(&mut self) -> Result<(), Error> {
         self.pipeline.reset();
-        self.finished = false;
         Ok(())
     }
     fn set_waker(&mut self, waker: &Waker) {
-        self.pipeline.listen(waker);
+        self.pipeline.backend().runner.listener.set(waker);
+    }
+    /// A thread of the decoder's own pool has to use this instead of a waker,
+    /// because it helps with the work meanwhile.
+    fn wait(&self, limit: Duration) -> bool {
+        self.pipeline.wait(limit)
     }
 }
 
@@ -208,34 +135,19 @@ impl Decoder for H264Decoder {
     /// threads work on as many pictures as allowed, or more frames than that
     /// wait to be received.
     fn send(&mut self, packet: Packet<Video>) -> Result<(), SubmitError<Packet<Video>, Error>> {
-        if self.finished {
-            return Err(SubmitError::Finished(packet));
-        }
-        if self.pipeline.full() {
-            return Err(SubmitError::Full(packet));
-        }
-        let codec = &packet.stream.codec;
-        if codec.codec != H264::ID || ![ANNEX_B, LENGTH_PREFIXED].contains(&codec.framing) {
-            return Err(SubmitError::Unsupported(packet));
-        }
-        match self.decode(&packet) {
-            Ok(()) => Ok(()),
-            Err(error) => Err(SubmitError::Failed(packet, error)),
-        }
+        self.pipeline.send(packet)
     }
     fn receive(&mut self) -> Result<Output<Frame<Yuv420p>>, Error> {
-        while self.pipeline.pending().is_none() {
-            let Some(picture) = self.pipeline.receive() else {
-                return Ok(if self.finished {
-                    Output::End
-                } else {
-                    Output::NeedInput
-                });
-            };
-            if let Some(frame) = picture.frame() {
-                return Ok(Output::Ready(frame));
-            }
+        loop {
+            return Ok(match self.pipeline.receive()? {
+                Output::Ready(decoded) => match Picture::frame(decoded) {
+                    Some(frame) => Output::Ready(frame),
+                    None => continue,
+                },
+                Output::NeedInput => Output::NeedInput,
+                Output::Pending => Output::Pending,
+                Output::End => Output::End,
+            });
         }
-        Ok(Output::Pending)
     }
 }

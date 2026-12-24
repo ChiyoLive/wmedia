@@ -1,109 +1,15 @@
-//! Driver resources: completion events, output buffers and registered textures.
+//! Driver resources: output buffers and registered textures.
 use super::{Error, api::Handle, api::call, config::raw_format, sys};
-use crate::d3d::{self, Device, Texture, TextureId, failed};
-use std::{ffi::c_void, sync::Arc, time::Duration};
+use crate::d3d::{self, Device, Event, Texture, TextureId, failed};
+use std::ffi::c_void;
 use windows::{
-    Win32::{
-        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
-        Graphics::{
-            Direct3D12::{
-                D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
-                D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_MEMORY_POOL_UNKNOWN,
-                D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE,
-                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device,
-                ID3D12Fence, ID3D12Resource,
-            },
-            Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
-        },
-        System::Threading::{
-            CreateEventW, INFINITE, RegisterWaitForSingleObject, ResetEvent, UnregisterWaitEx,
-            WT_EXECUTEONLYONCE, WaitForSingleObject,
-        },
+    Win32::Graphics::Direct3D12::{
+        D3D12_FENCE_FLAG_NONE, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+        ID3D12Fence, ID3D12Resource,
     },
     core::Interface as _,
 };
-use wmedia_core::{AnyFrame, Listener, PixelFormat, Plane};
-
-unsafe extern "system" fn completed(context: *mut c_void, _: bool) {
-    // SAFETY: Event keeps the listener alive until its wait is unregistered,
-    // which waits for running callbacks.
-    unsafe { &*context.cast::<Listener>() }.wake();
-}
-
-/// Manual-reset event with an optional pending notification.
-pub(crate) struct Event {
-    handle: HANDLE,
-    wait: Option<(HANDLE, Arc<Listener>)>,
-}
-
-// SAFETY: event and wait handles may be used from any thread.
-unsafe impl Send for Event {}
-
-impl Event {
-    pub fn new() -> Result<Self, Error> {
-        // SAFETY: creates an unnamed event with default security.
-        let handle =
-            unsafe { CreateEventW(None, true, false, None) }.map_err(failed("CreateEventW"))?;
-        Ok(Self { handle, wait: None })
-    }
-
-    pub fn raw(&self) -> HANDLE {
-        self.handle
-    }
-
-    /// Returns false when the time is over first.
-    pub fn wait(&self, limit: Duration) -> bool {
-        let limit = u32::try_from(limit.as_millis()).map_or(INFINITE - 1, |n| n.min(INFINITE - 1));
-        // SAFETY: the handle is open.
-        unsafe { WaitForSingleObject(self.handle, limit) == WAIT_OBJECT_0 }
-    }
-
-    /// Wake the listener once when the event is or becomes signalled.
-    pub fn notify(&mut self, listener: &Arc<Listener>) -> Result<(), Error> {
-        if self.wait.is_some() {
-            return Ok(());
-        }
-        let mut wait = HANDLE::default();
-        // SAFETY: the context stays valid because self.wait holds the listener
-        // until UnregisterWaitEx returns.
-        unsafe {
-            RegisterWaitForSingleObject(
-                &mut wait,
-                self.handle,
-                Some(completed),
-                Some(Arc::as_ptr(listener).cast()),
-                INFINITE,
-                WT_EXECUTEONLYONCE,
-            )
-        }
-        .map_err(failed("RegisterWaitForSingleObject"))?;
-        self.wait = Some((wait, Arc::clone(listener)));
-        Ok(())
-    }
-
-    fn silence(&mut self) {
-        if let Some((wait, _listener)) = self.wait.take() {
-            // SAFETY: the wait is registered. INVALID_HANDLE_VALUE makes the
-            // call return only after a running callback has finished.
-            let _ = unsafe { UnregisterWaitEx(wait, Some(INVALID_HANDLE_VALUE)) };
-        }
-    }
-
-    pub fn reset(&mut self) -> Result<(), Error> {
-        self.silence();
-        // SAFETY: the handle is open.
-        unsafe { ResetEvent(self.handle) }.map_err(failed("ResetEvent"))?;
-        Ok(())
-    }
-}
-
-impl Drop for Event {
-    fn drop(&mut self) {
-        self.silence();
-        // SAFETY: the handle is open and not used again.
-        let _ = unsafe { CloseHandle(self.handle) };
-    }
-}
+use wmedia_core::{AnyFrame, PixelFormat, Plane};
 
 /// Resource registered with the driver.
 struct Registered {
@@ -287,7 +193,12 @@ impl OutputSlot {
                 return Ok(slot);
             }
             Device::D3d12(device) => {
-                let buffer = readback(device, bytes as u64)?;
+                let buffer = d3d::buffer(
+                    device,
+                    D3D12_HEAP_TYPE_READBACK,
+                    bytes as u64,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )?;
                 let resource = register(
                     handle,
                     buffer.as_raw(),
@@ -364,45 +275,6 @@ pub(crate) fn with_event(
         ..Default::default()
     };
     call(handle, &mut params)
-}
-
-fn readback(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource, Error> {
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_READBACK,
-        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-        MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
-        CreationNodeMask: 1,
-        VisibleNodeMask: 1,
-    };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Alignment: 0,
-        Width: bytes,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: DXGI_FORMAT_UNKNOWN,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_NONE,
-    };
-    let mut buffer = None;
-    // SAFETY: the device is live and all pointers refer to locals.
-    unsafe {
-        device.CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            &desc,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            None,
-            &mut buffer,
-        )
-    }
-    .map_err(failed("CreateCommittedResource"))?;
-    buffer.ok_or(Error::Device(d3d::Error::Lost))
 }
 
 /// Fence that the encoder signals after each packet.

@@ -2,6 +2,7 @@ use crate::{Packet, StreamDesc};
 use std::{
     sync::{Arc, Mutex, PoisonError},
     task::Waker,
+    time::Duration,
 };
 
 /// A rejected submission always returns ownership of its input.
@@ -46,6 +47,14 @@ pub trait Session {
     /// Replace the readiness listener. Backends returning Pending must wake it
     /// on progress, including errors and completion. Purely synchronous backends may ignore it.
     fn set_waker(&mut self, _waker: &Waker) {}
+
+    /// Block until the next output is ready, instead of using a waker. Returns
+    /// false when the time is over, or at once when the session needs more
+    /// input or has ended. A session that never returns [Pending](Output::Pending)
+    /// has nothing to wait for and always returns false.
+    fn wait(&self, _limit: Duration) -> bool {
+        false
+    }
 }
 
 /// Holds the waker of a session for the threads that finish its work.
