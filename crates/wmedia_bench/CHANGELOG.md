@@ -28,6 +28,8 @@ Changes that break commands, file formats or measuring rules of this harness. It
   | `presets/*.json` | `presets/video/enc/h264/` |
   | `research/video/*` | `research/video/enc/` |
   | `research/audio/aac.md` | `research/audio/enc/aac.md` |
+  | `datasets/wmedia-bench.csv` | `datasets/av.enc.csv` |
+  | `datasets/wmedia-bench.lock.csv` | `datasets/av.enc.lock.csv` |
   | `wmedia_bench::coding_tools` | `wmedia_bench::video::enc::h264::coding_tools` |
 
 - The harness follows decoders. The examples of `wmedia_h264_dec` moved here.

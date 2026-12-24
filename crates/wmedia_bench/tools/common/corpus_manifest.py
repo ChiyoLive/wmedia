@@ -7,7 +7,7 @@ from fractions import Fraction
 from pathlib import Path
 from urllib.parse import quote
 
-DEFAULT = Path(__file__).resolve().parents[2] / "datasets/wmedia-bench.csv"
+DEFAULT = Path(__file__).resolve().parents[2] / "datasets/av.enc.csv"
 FIELDS = ("clip_id group_id content_id split media category tags provider source_id format_id license source_quality "
           "start_time_ms frame_count sample_fps crop rotate scale width height fps "
           "pixel_format").split()

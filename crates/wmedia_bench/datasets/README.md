@@ -1,10 +1,17 @@
 # Public test corpus
 
-[中文](README.zh.md) · [Recipe](wmedia-bench.csv) · [Generated lock](wmedia-bench.lock.csv) · [Encoded streams](#encoded-streams) · [Acceptance protocol](../research/video/enc/protocols/tracks_protocol.md)
+[中文](README.zh.md) · [Recipe](av.enc.csv) · [Generated lock](av.enc.lock.csv) · [Encoded streams](#encoded-streams) · [Acceptance protocol](../research/video/enc/protocols/tracks_protocol.md)
 
-**Add every new clip to `wmedia-bench.csv` and every encoded stream to `streams.csv`. Do not create another CSV for a topic, platform or experiment.** Pictures and sound share the recipe. The [`media`](#pictures-and-sound) column says which tests a clip is for. To run only some clips, [pick them on the command line](#pick-clips-for-a-run).
+Names say which media a table holds and which side of a codec it feeds:
 
-Edit only the recipe. Maintainers generate `wmedia-bench.lock.csv` alongside `wmedia-bench.csv` with `process`. Review and commit both files together. The recipe has 22 fields. The lock repeats them and appends 22 measured fields. Git versions the pair. Keep media out of the repository. Private recordings, local paths and arbitrary URLs are excluded.
+| File | Contents | Tool |
+|---|---|---|
+| `av.enc.csv`, `av.enc.lock.csv` | Clips, the input of encoders | `tools/common/corpus.py` |
+| `video.dec.csv` | Encoded video, the input of decoders | `tools/common/streams.py` |
+
+**Add every new clip to `av.enc.csv` and every encoded video stream to `video.dec.csv`. Do not create another CSV for a topic, platform or experiment.** Pictures and sound share the table of clips, because one clip can have both. The [`media`](#pictures-and-sound) column says which tests a clip is for. To run only some clips, [pick them on the command line](#pick-clips-for-a-run).
+
+Edit only the recipe. Maintainers generate `av.enc.lock.csv` alongside `av.enc.csv` with `process`. Review and commit both files together. The recipe has 22 fields. The lock repeats them and appends 22 measured fields. Git versions the pair. Keep media out of the repository. Private recordings, local paths and arbitrary URLs are excluded.
 
 ## Use the checked-in lock
 
@@ -46,7 +53,7 @@ The 73 locked clips cover 59 distinct content IDs: 62 clips with pictures and 11
 
 ## Encoded streams
 
-[`streams.csv`](streams.csv) lists the inputs of decoder tests. Like the clips, only the recipe and hashes are in the repository. The prepared files are in the same cache under `streams/<stream_sha256>.<codec>`.
+[`video.dec.csv`](video.dec.csv) lists the inputs of video decoder tests. Like the clips, only the recipe and hashes are in the repository. The prepared files are in the same cache under `streams/<stream_sha256>.<codec>`.
 
 ```sh
 S=crates/wmedia_bench/tools/common/streams.py
@@ -62,7 +69,7 @@ python3 "$S" sync --set conformance --stream AUD_MW_E
 - `pixel_sha256` covers the visible planes of all pictures in output order. It comes from the pictures of the suite, or from FFmpeg for the speed streams. It is blank where the suite has no pictures.
 - `needs` names a feature that a decoder may lack. It must then refuse the stream. All other streams must decode exactly.
 - The speed streams depend on the encoder version and, for NVENC, on the GPU. `sync` stops if it makes a different stream. Copy the cached file from another machine then. The recorded ones come from FFmpeg 9.1 and an RTX 3060. The wmedia stream needs `--wmedia` with the command line tool built from the commit in its recipe.
-- To add a stream, write its row without hashes and run `lock --stream NAME`. New formats use the same table with another `codec`, `container` or `pixel_format`.
+- To add a stream, write its row without hashes and run `lock --stream NAME`. New video formats use the same table with another `codec`, `container` or `pixel_format`.
 
 ## Pick clips for a run
 

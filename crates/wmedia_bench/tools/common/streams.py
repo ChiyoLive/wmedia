@@ -13,7 +13,7 @@ import zipfile
 import corpus
 import corpus_manifest
 
-DEFAULT = Path(__file__).resolve().parents[2] / "datasets/streams.csv"
+DEFAULT = Path(__file__).resolve().parents[2] / "datasets/video.dec.csv"
 FIELDS = ("stream_id,set,codec,container,profile,width,height,fps,pixel_format,frames,needs,"
           "source,recipe,stream_sha256,pixel_sha256").split(",")
 SETS = ("conformance", "speed")

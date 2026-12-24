@@ -1,10 +1,17 @@
 # 公开测试集
 
-[English](README.md) · [原始清单](wmedia-bench.csv) · [生成的锁文件](wmedia-bench.lock.csv) · [编码后的码流](#编码后的码流) · [验收协议](../research/video/enc/protocols/tracks_protocol.md)
+[English](README.md) · [原始清单](av.enc.csv) · [生成的锁文件](av.enc.lock.csv) · [编码后的码流](#编码后的码流) · [验收协议](../research/video/enc/protocols/tracks_protocol.md)
 
-**新素材一律加进 `wmedia-bench.csv`，编码后的码流一律加进 `streams.csv`，不要按主题、平台或实验另开 CSV。** 画面和声音共用这份清单，由 [`media`](#画面与声音) 列说明片段用于哪类测试。 只想测其中几段时，[在运行时挑选](#运行时挑选片段)。
+文件名写明表里是哪种媒体，以及给编码器还是解码器用：
 
-只编辑原始清单。维护者用 `process` 从 `wmedia-bench.csv` 生成同目录的 `wmedia-bench.lock.csv`，两个文件一起评审和提交。前者描述选片与制备规则，后者保留全部 22 列并追加 22 列实测数据。版本由 Git 管理。仓库不收录视频、私有录像、本地路径或任意下载 URL。
+| 文件 | 内容 | 脚本 |
+|---|---|---|
+| `av.enc.csv`、`av.enc.lock.csv` | 素材片段，编码器的输入 | `tools/common/corpus.py` |
+| `video.dec.csv` | 编码后的视频，解码器的输入 | `tools/common/streams.py` |
+
+**新素材一律加进 `av.enc.csv`，编码后的视频码流一律加进 `video.dec.csv`，不要按主题、平台或实验另开 CSV。** 一个片段可以同时有画面和声音，所以两者共用素材清单，由 [`media`](#画面与声音) 列说明片段用于哪类测试。 只想测其中几段时，[在运行时挑选](#运行时挑选片段)。
+
+只编辑原始清单。维护者用 `process` 从 `av.enc.csv` 生成同目录的 `av.enc.lock.csv`，两个文件一起评审和提交。前者描述选片与制备规则，后者保留全部 22 列并追加 22 列实测数据。版本由 Git 管理。仓库不收录视频、私有录像、本地路径或任意下载 URL。
 
 ## 使用已有锁文件
 
@@ -46,7 +53,7 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 
 ## 编码后的码流
 
-[`streams.csv`](streams.csv) 列出解码测试用的输入。和素材一样，仓库里只放制备方法和哈希，文件在同一个缓存的 `streams/<stream_sha256>.<codec>` 下。
+[`video.dec.csv`](video.dec.csv) 列出视频解码测试用的输入。和素材一样，仓库里只放制备方法和哈希，文件在同一个缓存的 `streams/<stream_sha256>.<codec>` 下。
 
 ```sh
 S=crates/wmedia_bench/tools/common/streams.py
@@ -62,7 +69,7 @@ python3 "$S" sync --set conformance --stream AUD_MW_E
 - `pixel_sha256` 按输出顺序覆盖所有画面的可见部分。一致性码流用官方附带的画面计算，性能码流用 FFmpeg 解码计算。官方没有附画面时留空。
 - `needs` 写明解码器可以不支持的特性，这时必须明确拒绝。其他码流都必须逐位一致。
 - 性能码流取决于编码器版本，NVENC 还取决于显卡。`sync` 编出不同的码流时会报错停止，请从其他机器的缓存复制。现有码流由 FFmpeg 9.1 和 RTX 3060 编出。wmedia 那条需要用 `--wmedia` 传入命令行工具，按清单里写的提交构建。
-- 添加码流时，先写一行不带哈希的记录，再运行 `lock --stream NAME`。新格式继续用这张表，填写相应的 `codec`、`container` 或 `pixel_format`。
+- 添加码流时，先写一行不带哈希的记录，再运行 `lock --stream NAME`。新的视频格式继续用这张表，填写相应的 `codec`、`container` 或 `pixel_format`。
 
 ## 运行时挑选片段
 
