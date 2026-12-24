@@ -621,7 +621,7 @@ Universal 一次性替换 FFmpeg。在此之前，wmedia 第一版要覆盖软�
 
 ## 12. 工程规范
 
-- Rust edition 2024，MSRV 在第一次发布时确定，stable 工具链。
+- Rust edition 2024，MSRV 在第一次发布时确定。[rust-toolchain.toml](rust-toolchain.toml) 为开发和 CI 固定一个稳定的次版本。
 - 命名：crate、模块、文件一律用下划线（`wmedia_h264_enc`）。
 - CI 骨架运行原生 release 测试、wasm 编译、clippy、rustfmt、rustdoc 和 cargo-deny 许可证检查。随实现加入 Miri 标量路径、定期 cargo-fuzz 和浏览器运行测试。
 - 性能回归：`wmedia_bench` 在固定机器上运行，PR 中报告 fps 与 BD-rate 变化。解码器报告相对 FFmpeg 的速度，并保留每次记录。
