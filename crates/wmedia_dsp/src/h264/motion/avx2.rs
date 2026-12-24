@@ -1418,7 +1418,7 @@ fn gradient_products(src: &Luma16, pred: &Luma16, sparse: bool) -> [[i32; 5]; 4]
         [all; 2]
     };
     let mut result = [[0; 5]; 4];
-    for (half, out) in result.chunks_exact_mut(2).enumerate() {
+    for (half, out) in result.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let start = half * 8;
         let mut prev = sum(start);
         let mut mid = sum(start + 1);
