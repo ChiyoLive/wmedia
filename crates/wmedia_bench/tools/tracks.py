@@ -60,9 +60,14 @@ def add_execution_options(parser):
     parser.add_argument("--slices", type=int, help="override independent slices per candidate picture")
 
 
+def uses_openh264(args, mode):
+    """ZeroLatency has an OpenH264 reference unless the x264 diagnostic replaces it."""
+    return mode == "zero" and not getattr(args, "x264_zero", False)
+
+
 def check_control_version(args, modes):
     """Fail before encoding if PATH would select a different buffered control."""
-    if getattr(args, "side", None) == "candidate" or not set(modes).difference({"zero"}):
+    if getattr(args, "side", None) == "candidate" or all(uses_openh264(args, m) for m in modes):
         return
     expected = args.x264_version
     if expected is None:
@@ -96,7 +101,7 @@ def available_cpus():
 
 def resolve_execution(args, modes):
     """Resolve once per invocation. Persist actual counts on resume, including auto defaults."""
-    if args.x264_threads is not None and set(modes) == {"zero"}:
+    if args.x264_threads is not None and all(uses_openh264(args, m) for m in modes):
         raise ValueError("ZeroLatency uses OpenH264")
     if args.execution == "fixed4" and any(v is not None for v in (args.x264_threads, args.workers, args.slices)):
         raise ValueError("fixed4 replays the original settings without overrides")
@@ -127,7 +132,7 @@ def execution_tag(args, ours, stream, log, fps):
         if not match or tuple(map(int, match.groups())) != expected:
             raise ValueError("candidate worker, slice, lookahead or GOP mismatch")
         return f"wmedia/{args.workers}/{args.slices}/{LOOKAHEAD[args.mode]}/gop{limit}"
-    if args.mode == "zero":
+    if uses_openh264(args, args.mode):
         match = re.search(r"^v2\.7\.0 threads=(\d+) slices=4 keyint=(\d+) ", log, re.M)
         if not match or not 1 <= int(match[1]) <= 4 or int(match[2]) != limit:
             raise ValueError("unexpected OpenH264 configuration")
@@ -162,8 +167,10 @@ def x264_tag(stream, mode, requested, fps, *, diagnostic=False):
         raise ValueError("unexpected x264 GOP")
     if actual < 1 or workers < 0 or (requested != "auto" and int(requested) != actual):
         raise ValueError("unexpected x264 thread count")
-    if not diagnostic and (depth != LOOKAHEAD[mode] or fields.get("mbtree") != "1"
-                           or fields.get("bframes") != "3" or fields.get("sliced_threads") != "0"):
+    # The zerolatency tune replaces frame threads with slices, which one thread does not need.
+    policy = ("0", "0", "1" if actual > 1 else "0") if mode == "zero" else ("1", "3", "0")
+    if not diagnostic and (depth != LOOKAHEAD[mode] or policy != tuple(
+            fields.get(k) for k in ("mbtree", "bframes", "sliced_threads"))):
         raise ValueError("unexpected x264 lookahead, MB-tree, B-frame or threading policy")
     return f"x264/{requested}/{actual}/{workers}/{depth}/{hashlib.sha256(match[0]).hexdigest()}/gop{limit}"
 
@@ -262,7 +269,7 @@ def command(args, source, height, point, ours, *, width, fps, frames):
         return [args.encoder.resolve(), "--track", args.mode, args.tools, point,
                 geometry_arg(width, height, fps), frames, source,
                 *([] if machine else ["--legacy-gop"]), *(["--verify"] if args.test == "quality" else [])]
-    if args.mode == "zero":
+    if uses_openh264(args, args.mode):
         cmd = [args.openh264.resolve(), source, height, point, frames]
         if machine or geometry_arg(width, height, fps) != height:
             cmd.extend([width, fps.numerator, fps.denominator])
@@ -279,7 +286,7 @@ def command(args, source, height, point, ours, *, width, fps, frames):
     rc = (["--preset", "medium", "--crf", point] if args.mode == "recording" else
           ["--preset", "veryfast", "--bitrate", point//1000, "--vbv-maxrate",
            point//1000, "--vbv-bufsize", point//1000])
-    extra = ["--bframes", 0] if args.no_bframes else []
+    extra = ["--tune", "zerolatency"] if args.mode == "zero" else ["--bframes", 0] if args.no_bframes else []
     if args.flat_b:
         extra = ["--ref", 1, "--bframes", 1, "--b-pyramid", "none"]
     if getattr(args, "no_mbtree", False):
@@ -422,11 +429,12 @@ def measure(args, source, height, point, ours, pair, *, width=None, fps=60, fram
         if getattr(args, "execution", None) == "machine":
             tag.append(execution_tag(args, ours, stream, (cwd / "tool.log").read_text(), fps))
             if args.test == "quality":
-                idrs = check_idrs(stream, frames, keyint(args.mode, fps), periodic=args.mode == "zero")
+                idrs = check_idrs(stream, frames, keyint(args.mode, fps),
+                                  periodic=args.mode == "zero" and (ours or uses_openh264(args, args.mode)))
                 print("idr_indices=" + ",".join(map(str, idrs)), file=sys.stderr)
         latency = cwd / "latency.csv"
         times = [""] * 4
-        if ours or args.mode == "zero":
+        if ours or uses_openh264(args, args.mode):
             with latency.open() as file:
                 rows = list(csv.DictReader(file))
             ns = sorted(int(r["encode_ns"]) for r in rows)
@@ -485,6 +493,8 @@ def main():
     parser.add_argument("--frames", type=int, help="consecutive frames per file (default 120)")
     parser.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
     parser.add_argument("--openh264", type=Path)
+    parser.add_argument("--x264-zero", action="store_true",
+                        help="diagnostic x264 veryfast zerolatency reference for ZeroLatency, not for acceptance")
     parser.add_argument("--ffmpeg-x264", action="store_true",
                         help="use FFmpeg libx264 veryfast for the Live reference")
     add_execution_options(parser)
@@ -510,6 +520,9 @@ def main():
     args = parser.parse_args()
     if args.ffmpeg_x264 and (args.mode != "live" or args.no_bframes or args.flat_b or args.execution == "machine" or args.no_mbtree):
         parser.error("--ffmpeg-x264 requires Live with --execution fixed4 and no B-frame or MB-tree diagnostics")
+    if args.x264_zero and (args.mode != "zero" or args.execution != "machine" or args.openh264
+                           or args.extend_from or args.split in ("validation", "test")):
+        parser.error("--x264-zero requires a machine ZeroLatency development run without --openh264 or --extend-from")
     if args.extend_from and (args.test != "quality" or args.split not in ("regression", "dev")
                              or args.side != "both" or args.keep_going or args.execution != "machine"):
         parser.error("--extend-from requires paired machine quality on a dev or regression split")
@@ -557,8 +570,8 @@ def main():
     if args.no_bframes or args.flat_b:
         if args.mode == "zero" or args.side != "reference" or args.test != "quality":
             parser.error("x264 diagnostics require Live or Recording quality --side reference")
-    if args.mode == "zero" and args.side != "candidate" and not args.openh264:
-        parser.error("zero needs --openh264 PATH")
+    if args.mode == "zero" and args.side != "candidate" and not (args.openh264 or args.x264_zero):
+        parser.error("zero needs --openh264 PATH or --x264-zero")
     try:
         check_control_version(args, [args.mode])
     except ValueError as exc:

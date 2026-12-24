@@ -156,6 +156,48 @@ class TrackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "OpenH264"):
             tracks.resolve_execution(self.args, ["zero"])
 
+    def test_x264_zero_reference_has_its_own_command_and_policy(self):
+        self.args.mode, self.args.x264_zero, self.args.execution = "zero", True, "machine"
+        tracks.add_execution_options(parser := tracks.argparse.ArgumentParser())
+        cfg = parser.parse_args(["--x264-threads", "4"])
+        cfg.x264_zero = True
+        tracks.resolve_execution(cfg, ["zero"])
+        self.assertEqual(cfg.x264_threads, "4")
+        self.args.x264_threads = "auto"
+        cmd = tracks.command(self.args, "src", 720, 2_000_000, False, width=1280, fps=60, frames=120)
+        self.assertEqual(cmd[0], "x264")
+        for flag, value in [("--preset", "veryfast"), ("--tune", "zerolatency"), ("--profile", "high"),
+                            ("--bitrate", 2000), ("--vbv-bufsize", 2000), ("--keyint", 120)]:
+            self.assertEqual(cmd[cmd.index(flag) + 1], value)
+        self.args.mode = "live"
+        self.assertNotIn("--tune", tracks.command(self.args, "src", 720, 2_000_000, False,
+                                                  width=1280, fps=60, frames=120))
+        sei = (b"\0x264 - core 165 - options: threads=8 lookahead_threads=8 rc_lookahead=0 "
+               b"mbtree=0 sliced_threads=1 bframes=0 keyint=120\0")
+        self.assertTrue(tracks.x264_tag(sei, "zero", "auto", 60).startswith("x264/auto/8/8/0/"))
+        single = sei.replace(b"sliced_threads=1", b"sliced_threads=0")
+        tracks.x264_tag(single.replace(b" threads=8", b" threads=1"), "zero", "auto", 60)
+        for bad in (single, sei.replace(b"rc_lookahead=0", b"rc_lookahead=10"),
+                    sei.replace(b"bframes=0", b"bframes=3"), sei.replace(b"mbtree=0", b"mbtree=1")):
+            with self.assertRaisesRegex(ValueError, "threading policy"):
+                tracks.x264_tag(bad, "zero", "auto", 60)
+
+    def test_x264_zero_is_pinned_and_kept_out_of_acceptance(self):
+        args = SimpleNamespace(execution="machine", x264_version=None, x264_zero=True)
+        with (patch.object(tracks.shutil, "which", return_value=None),
+              self.assertRaisesRegex(ValueError, "PATH")):
+            tracks.check_control_version(args, ["zero"])
+        for extra in (["live", "--split", "dev"], ["zero", "--split", "test"], ["zero", "--split", "validation"],
+                      ["zero", "--split", "dev", "--openh264", "ohbench"],
+                      ["zero", "--split", "dev", "--execution", "fixed4"],
+                      ["zero", "--split", "dev", "--extend-from", "quality.csv"]):
+            cmd = ["tracks", extra[0], "quality", *extra[1:], "--x264-zero"]
+            with (self.subTest(cmd=cmd), patch("sys.argv", cmd), redirect_stderr(StringIO()) as err,
+                  patch.object(tracks, "locked_inputs") as inputs, self.assertRaises(SystemExit)):
+                tracks.main()
+            self.assertIn("--x264-zero requires", err.getvalue())
+            inputs.assert_not_called()
+
     def test_apple_silicon_control_requires_native_simd_and_high_profile(self):
         log = "using cpu capabilities: ARMv8 NEON DotProd\nprofile High, level 4.2, 4:2:0, 8-bit"
         with (patch.object(tracks.sys, "platform", "darwin"),

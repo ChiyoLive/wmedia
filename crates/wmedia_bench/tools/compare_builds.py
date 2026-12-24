@@ -57,7 +57,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--all-points", action="store_true", help="time the full four-point ladder")
     parser.add_argument("--identical", action="store_true", help="fail if the two builds' streams differ")
-    parser.add_argument("--no-reference", action="store_true", help="skip x264 in Live and Recording")
+    parser.add_argument("--no-reference", action="store_true", help="skip x264")
     parser.add_argument("--x264-version", metavar='"VERSION REVISION"', help="require another x264 build")
     parser.add_argument("--workers", type=int)
     parser.add_argument("--slices", type=int)
@@ -70,6 +70,7 @@ def main():
     modes = [args.mode] if args.mode else tracks.MODES
     args.test, args.execution, args.x264_threads = "confirm", "machine", None
     args.no_bframes = args.flat_b = False
+    args.x264_zero = True
     args.side = "candidate" if args.no_reference else "both"
     try:
         settings = {mode: tracks.preset(args.preset, mode) for mode in modes}
@@ -90,7 +91,7 @@ def main():
         args.mode = mode
         args.tools, env = settings[mode]
         args.encoder_env = tracks.execution_env(args, env)
-        sides = BUILDS if mode == "zero" or args.no_reference else ("x264", *BUILDS)
+        sides = BUILDS if args.no_reference else ("x264", *BUILDS)
         totals = []
         for source in sources:
             clip, height = source[0].stem, source[2]

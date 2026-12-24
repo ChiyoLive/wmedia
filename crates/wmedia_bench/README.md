@@ -40,9 +40,13 @@ For example, `aq-tree-b-rdo-angles` combines both quantization stages, one B pic
 
 ## Compare two builds
 
-`python3 tools/compare_builds.py CONTROL CANDIDATE` times two release binaries on one machine. Build each with the `rayon` feature. Every point runs three rounds in forward, reverse and forward order, with x264 in the same rounds for Live and Recording. Compare the ratios repeated at the end of stderr, not frame rates from different machines or sessions. ZeroLatency times only the two builds. The driver writes each run to stdout as CSV.
+`python3 tools/compare_builds.py CONTROL CANDIDATE` times two release binaries on one machine. Build each with the `rayon` feature. Every point runs three rounds in forward, reverse and forward order, with x264 in the same rounds. Compare the ratios repeated at the end of stderr, not frame rates from different machines or sessions. For ZeroLatency x264 runs veryfast with `--tune zerolatency`, as in the [diagnostic below](#compare-zerolatency-with-x264). The driver writes each run to stdout as CSV.
 
 It uses the `mac-dev4` preset file of the current checkout and the six [regression inputs](research/protocols/regression_inputs.md) at the screening point. Change these with `--preset`, `--split dev`, `--clip`, `--mode` and `--all-points`. A build older than the preset can reject its options. Choose an earlier `--preset` that both builds accept. Each ratio line says whether the two builds wrote the same stream. Add `--identical` for a pure speedup so that any difference fails. When the streams differ, compare quality separately before reading the speed ratio as a gain. `--no-reference` skips x264.
+
+## Compare ZeroLatency with x264
+
+`tracks.py zero quality --x264-zero` replaces OpenH264 with x264 veryfast and `--tune zerolatency`, at High profile with a one-second VBV and the same bitrate ladder and longest GOP. x264 may place extra IDRs at cuts. The driver checks that B-frames, lookahead and MB-tree are off and that threads work on slices. The rows keep the `reference` label and their execution field starts with `x264/`. Its output changes between runs of the same command. In three runs of the six regression inputs, BD-rates against it moved by up to 2 points, so judge small changes build against build. **This is a diagnostic. OpenH264 remains the acceptance control**, so `confirm.py` and `scorecard.py` do not accept these rows.
 
 Use `tools/tool_cost.py` to time two tool sets on the same binary. Use `tools/picture_cost.py` to split the bytes by picture type, with `--mb-tree` and `--b-frames` where the streams used them. `tools/report.py --point-deltas` adds the bitrate and score differences at each paired setting. The report rejects any timed stream whose hash differs from the quality run.
 
