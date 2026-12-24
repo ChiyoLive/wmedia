@@ -1,0 +1,325 @@
+//! Streams of the workspace encoder, intact and damaged.
+use std::sync::Arc;
+use wmedia_core::{
+    Bytes, CodecId, Decoder, Encoder, Frame, FramePool, Output, Packet, Session, StreamDesc,
+    SubmitError, TimeBase, Video, Yuv420p,
+};
+use wmedia_h264::{LENGTH_PREFIXED, avc::AvcConfig, nal::annex_b_units};
+use wmedia_h264_dec::{Error, H264Decoder};
+use wmedia_h264_enc::{EncodingMode, H264Config, H264Encoder, Profile, RateControl};
+
+type Planes = [Vec<u8>; 3];
+
+struct Clip {
+    packets: Vec<Packet<Video>>,
+    // What the encoder predicts from, by presentation time.
+    pictures: Vec<Planes>,
+}
+
+fn rows(size: Video, plane: usize) -> [usize; 2] {
+    [size.width.get(), size.height.get()].map(|v| (v as usize).div_ceil(1 + usize::from(plane > 0)))
+}
+
+fn visible(size: Video, planes: [wmedia_core::Plane<'_>; 3]) -> Planes {
+    let mut index = 0;
+    planes.map(|plane| {
+        let [w, h] = rows(size, index);
+        index += 1;
+        let lines = plane.data.chunks(plane.stride).take(h);
+        lines.flat_map(|line| &line[..w]).copied().collect()
+    })
+}
+
+fn decoded(frame: &Frame<Yuv420p>) -> Planes {
+    let view = frame.view();
+    visible(view.size(), [0, 1, 2].map(|i| view.plane(i).unwrap()))
+}
+
+// Texture that moves, a square that moves against it and some noise.
+fn clip(config: H264Config, size: [u32; 2], frames: usize) -> Clip {
+    let size = Video::new(size[0], size[1]).unwrap();
+    let time = TimeBase::new(1, 30).unwrap();
+    let mut encoder = H264Encoder::new(config, size, time, time).unwrap();
+    let mut pool = FramePool::<Yuv420p>::new(size, 32).unwrap();
+    let mut seed = 1u32;
+    let mut clip = Clip {
+        packets: Vec::new(),
+        pictures: vec![Planes::default(); frames],
+    };
+    let drain = |encoder: &mut H264Encoder, clip: &mut Clip| {
+        while let Output::Ready(packet) = encoder.receive().unwrap() {
+            let at = packet.timing.pts.unwrap() as usize;
+            clip.pictures[at] = visible(size, encoder.reconstruction().unwrap());
+            clip.packets.push(packet);
+        }
+    };
+    for n in 0..frames {
+        let mut frame = pool.try_acquire().unwrap();
+        for i in 0..3 {
+            let [w, h] = rows(size, i);
+            let (data, stride) = frame.plane_mut(i).unwrap();
+            for y in 0..h {
+                for x in 0..w {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let (a, b) = (x + 3 * n / 2, y + n / 2);
+                    let square = (x + 40).wrapping_sub(5 * n) % 97 < 20 && y % 61 < 24;
+                    let base = if square { 200 } else { 60 + (a * b / 7) % 90 };
+                    data[y * stride + x] = (base as u32 + (seed >> 29)) as u8;
+                }
+            }
+        }
+        let mut frame = frame.freeze();
+        frame.pts = Some(wmedia_core::Timestamp {
+            ticks: n as i64,
+            time_base: time,
+        });
+        encoder.send(frame).unwrap();
+        drain(&mut encoder, &mut clip);
+    }
+    encoder.finish().unwrap();
+    drain(&mut encoder, &mut clip);
+    assert_eq!(clip.packets.len(), frames);
+    clip
+}
+
+fn config(mode: EncodingMode) -> H264Config {
+    let mut config = H264Config::basic(RateControl::Cqp(27));
+    config.mode = mode;
+    config.keyframe_interval = Some(10);
+    config.threads.pictures = Some(0);
+    config
+}
+
+fn configurations() -> Vec<H264Config> {
+    let mut low = config(EncodingMode::ZeroLatency);
+    low.slices = 3;
+    let mut main = config(EncodingMode::Live);
+    main.profile = Profile::Main;
+    let mut high = config(EncodingMode::Recording);
+    high.profile = Profile::High;
+    high.b_frames = 2;
+    vec![low, main, high]
+}
+
+/// Receive everything that is ready.
+fn receive(decoder: &mut H264Decoder) -> Vec<Frame<Yuv420p>> {
+    let mut frames = Vec::new();
+    while let Output::Ready(frame) = decoder.receive().unwrap() {
+        frames.push(frame);
+    }
+    frames
+}
+
+fn decode(packets: impl IntoIterator<Item = Packet<Video>>) -> Vec<Frame<Yuv420p>> {
+    let mut decoder = H264Decoder::new();
+    let mut frames = Vec::new();
+    for packet in packets {
+        decoder.send(packet).unwrap();
+        frames.extend(receive(&mut decoder));
+    }
+    decoder.finish().unwrap();
+    frames.extend(receive(&mut decoder));
+    assert!(matches!(decoder.receive(), Ok(Output::End)));
+    frames
+}
+
+#[test]
+fn pictures_match_the_encoder_in_display_order() {
+    for config in configurations() {
+        let mode = config.mode;
+        let clip = clip(config, [178, 98], 24);
+        let frames = decode(clip.packets.iter().cloned());
+        assert_eq!(frames.len(), 24);
+        for (n, frame) in frames.iter().enumerate() {
+            assert_eq!(frame.pts.unwrap().ticks, n as i64);
+            assert!(!frame.damaged);
+            assert!(decoded(frame) == clip.pictures[n], "{mode:?} picture {n}");
+        }
+    }
+}
+
+#[test]
+fn pictures_without_reordering_come_at_once() {
+    let clip = clip(config(EncodingMode::ZeroLatency), [64, 64], 12);
+    let mut decoder = H264Decoder::new();
+    for packet in clip.packets {
+        decoder.send(packet).unwrap();
+        assert_eq!(receive(&mut decoder).len(), 1);
+    }
+}
+
+#[test]
+fn length_prefixed_packets_decode_the_same() {
+    let clip = clip(config(EncodingMode::ZeroLatency), [64, 64], 12);
+    let old = &clip.packets[0].stream;
+    let avc = AvcConfig::new(&old.codec.init_data).unwrap();
+    let mut stream = StreamDesc::clone(old);
+    stream.codec.framing = LENGTH_PREFIXED;
+    stream.codec.init_data = avc.record();
+    let stream = Arc::new(stream);
+    let packets = clip.packets.iter().map(|p| Packet {
+        stream: stream.clone(),
+        data: avc.sample(&p.data, p.flags.random_access).unwrap(),
+        ..p.clone()
+    });
+    let frames = decode(packets);
+    assert!(frames.iter().map(decoded).eq(clip.pictures));
+}
+
+#[test]
+fn a_lost_picture_damages_the_ones_after_it_until_the_next_keyframe() {
+    let clip = clip(config(EncodingMode::ZeroLatency), [64, 64], 20);
+    let mut packets = clip.packets;
+    packets.remove(4);
+    let frames = decode(packets);
+    assert_eq!(frames.len(), 19);
+    for frame in frames {
+        let n = frame.pts.unwrap().ticks as usize;
+        assert_eq!(frame.damaged, (5..10).contains(&n), "picture {n}");
+        if !frame.damaged {
+            assert!(decoded(&frame) == clip.pictures[n]);
+        }
+    }
+}
+
+#[test]
+fn a_lost_slice_is_filled_from_the_last_picture() {
+    let mut config = config(EncodingMode::ZeroLatency);
+    config.slices = 4;
+    let clip = clip(config, [64, 64], 10);
+    let mut packets = clip.packets;
+    // Each slice is one row. Leave out the third of picture 6.
+    let mut data = Vec::new();
+    let slices = annex_b_units(&packets[6].data).enumerate();
+    for (_, unit) in slices.filter(|&(i, _)| i != 2) {
+        data.extend([0, 0, 1]);
+        data.extend(unit);
+    }
+    packets[6].data = data.into();
+    let frames = decode(packets);
+    assert!(!frames[5].damaged && frames[6].damaged && frames[9].damaged);
+    let (last, frame) = (decoded(&frames[5]), decoded(&frames[6]));
+    // Filters reach three samples into the row from both sides.
+    assert_eq!(frame[0][64 * 36..64 * 44], last[0][64 * 36..64 * 44]);
+    assert_eq!(frame[0][..64 * 28], clip.pictures[6][0][..64 * 28]);
+}
+
+#[test]
+fn decoding_starts_at_a_keyframe() {
+    let clip = clip(config(EncodingMode::ZeroLatency), [64, 64], 14);
+    let frames = decode(clip.packets.into_iter().skip(3));
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[0].pts.unwrap().ticks, 10);
+    assert!(frames.iter().all(|f| !f.damaged));
+}
+
+#[test]
+fn the_size_can_change_and_frames_outlive_the_decoder() {
+    let [a, b] = [[64, 64], [98, 50]].map(|size| {
+        let mut config = config(EncodingMode::Recording);
+        config.profile = Profile::High;
+        config.b_frames = 2;
+        clip(config, size, 9)
+    });
+    let packets = a.packets.iter().chain(&b.packets).cloned();
+    let frames = decode(packets);
+    let expected = a.pictures.into_iter().chain(b.pictures);
+    assert!(frames.iter().map(decoded).eq(expected));
+}
+
+#[test]
+fn sessions_apply_backpressure_and_restart() {
+    let clip = clip(config(EncodingMode::ZeroLatency), [64, 64], 3);
+    let [a, b, c] = <[_; 3]>::try_from(clip.packets).unwrap();
+    let mut decoder = H264Decoder::new();
+    assert!(matches!(decoder.receive(), Ok(Output::NeedInput)));
+    decoder.send(a.clone()).unwrap();
+    let Err(SubmitError::Full(b)) = decoder.send(b) else {
+        panic!("the first picture is not received");
+    };
+    assert_eq!(receive(&mut decoder).len(), 1);
+    decoder.send(b).unwrap();
+    decoder.reset().unwrap();
+    // The reference is gone, so nothing can come of this.
+    decoder.send(c.clone()).unwrap();
+    assert!(receive(&mut decoder).is_empty());
+    decoder.finish().unwrap();
+    decoder.finish().unwrap();
+    assert!(matches!(decoder.send(c), Err(SubmitError::Finished(_))));
+    assert!(matches!(decoder.receive(), Ok(Output::End)));
+    decoder.reset().unwrap();
+    let mut other = StreamDesc::clone(&a.stream);
+    other.codec.codec = CodecId("hevc");
+    let foreign = Packet {
+        stream: Arc::new(other),
+        ..a.clone()
+    };
+    assert!(matches!(
+        decoder.send(foreign),
+        Err(SubmitError::Unsupported(_))
+    ));
+    decoder.send(a).unwrap();
+    assert_eq!(receive(&mut decoder).len(), 1);
+}
+
+#[test]
+fn a_keyframe_without_parameter_sets_is_an_error() {
+    let mut packet = clip(config(EncodingMode::ZeroLatency), [64, 64], 1)
+        .packets
+        .remove(0);
+    let mut stream = StreamDesc::clone(&packet.stream);
+    stream.codec.init_data = Bytes::new();
+    packet.stream = Arc::new(stream);
+    let mut data = Vec::new();
+    for unit in annex_b_units(&packet.data).filter(|u| u[0] & 31 == 5) {
+        data.extend([0, 0, 1]);
+        data.extend(unit);
+    }
+    packet.data = data.into();
+    let result = H264Decoder::new().send(packet);
+    assert!(matches!(
+        result,
+        Err(SubmitError::Failed(_, Error::MissingParameterSet))
+    ));
+}
+
+#[test]
+fn random_damage_never_stops_the_decoder() {
+    let mut seed = 77u32;
+    let mut random = |limit: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as usize % limit
+    };
+    for config in configurations() {
+        let clip = clip(config, [98, 64], 24);
+        for round in 0..150 {
+            let mut decoder = H264Decoder::new();
+            let mut frames = 0;
+            for packet in &clip.packets {
+                let mut packet = packet.clone();
+                let mut data = packet.data.to_vec();
+                match random(6) {
+                    0 => {
+                        let at = random(data.len());
+                        data[at] ^= 1 << random(8);
+                    }
+                    1 => data.truncate(random(data.len())),
+                    2 if round % 2 > 0 => {
+                        let at = random(data.len());
+                        for byte in data.iter_mut().skip(at).take(8) {
+                            *byte = random(256) as u8;
+                        }
+                    }
+                    _ => {}
+                }
+                packet.data = data.into();
+                let _ = decoder.send(packet);
+                frames += receive(&mut decoder).len();
+            }
+            decoder.finish().unwrap();
+            frames += receive(&mut decoder).len();
+            // Damaged headers can split a picture, but not without limit.
+            assert!(frames <= 4 * clip.packets.len());
+        }
+    }
+}

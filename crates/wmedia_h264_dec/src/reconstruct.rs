@@ -13,6 +13,8 @@ pub(crate) struct Target<'a> {
     pub kernels: &'static BlockFns,
     /// Set after prediction from a damaged or missing picture.
     pub inherited: bool,
+    /// Room for the prediction from list 1.
+    pub second: [u8; 256],
 }
 
 /// Fill the macroblocks of a row that no slice contained, with what was there
@@ -192,7 +194,6 @@ impl Target<'_> {
             let stride = self.layout.stride(component);
             let size = [w * 4 >> shift, h * 4 >> shift];
             let start = (position[1] >> shift) * stride + (position[0] >> shift);
-            let mut second = [0; 256];
             let mut filled = false;
             for list in 0..2 {
                 let entry = indices[list].and_then(|i| slice.lists[list].get(i));
@@ -210,7 +211,7 @@ impl Target<'_> {
                 };
                 let vector = motion.vectors[list][at][4 * by + bx];
                 let (dst, dst_stride) = if filled {
-                    (&mut second[..], 16)
+                    (&mut self.second[..], 16)
                 } else {
                     (&mut self.planes[component][start..], stride)
                 };
@@ -222,7 +223,7 @@ impl Target<'_> {
                 let phase = vector.map(|v| (v & ((1 << units) - 1)) as u8);
                 if component == 0 {
                     let position = position.map(|v| v - 2);
-                    reference.window(position, [size[0] + 5, size[1] + 5], |src, stride| {
+                    reference.window(position, [WINDOW, size[1] + 5], |src, stride| {
                         self.kernels.luma(dst, dst_stride, src, stride, size, phase);
                     });
                 } else {
@@ -235,15 +236,23 @@ impl Target<'_> {
             let dst = &mut self.planes[component][start..];
             let both = indices[0].is_some() && indices[1].is_some();
             match slice.scale(component, indices) {
-                None if both => self.kernels.average(dst, stride, &second, 16, size),
+                None if both => self.kernels.average(dst, stride, &self.second, 16, size),
                 None => {}
                 Some(Scale {
                     weights,
                     offset,
                     shift,
                 }) if both => {
-                    self.kernels
-                        .combine(dst, stride, &second, 16, size, weights, offset, shift);
+                    self.kernels.combine(
+                        dst,
+                        stride,
+                        &self.second,
+                        16,
+                        size,
+                        weights,
+                        offset,
+                        shift,
+                    );
                 }
                 Some(s) => {
                     self.kernels

@@ -1718,13 +1718,13 @@ fn horizontal(data: &[u8]) -> __m256i {
 fn rows(
     data: &[u8],
     stride: usize,
-    r: Window<'_>,
+    [dx, dy]: [u8; 2],
     height: usize,
     step: usize,
     mut emit: impl FnMut(usize, __m128i) -> bool,
 ) {
-    let x = 2 + usize::from(r.dx == 3);
-    let y = 2 + usize::from(r.dy == 3);
+    let x = 2 + usize::from(dx == 3);
+    let y = 2 + usize::from(dy == 3);
     // with_border supplies 21 columns for height + 5 rows. Keep the
     // width explicit so the two horizontal loads share one bounds check.
     let row = |j: usize| &data[j * stride..][..21];
@@ -1750,7 +1750,7 @@ fn rows(
             }
         }};
     }
-    match (r.dx, r.dy) {
+    match (dx, dy) {
         (2, 0) => each!(h),
         (0, 2) => each!(vertical),
         (_, 0) => each!(|j: usize| _mm_avg_epu8(h(j), sample(j + y))),
@@ -1762,7 +1762,7 @@ fn rows(
             let mut j = 0;
             loop {
                 let diag = diagonal(taps);
-                let v = match (r.dx, r.dy) {
+                let v = match (dx, dy) {
                     (2, 2) => diag,
                     (2, _) => _mm_avg_epu8(diag, half(taps[y])),
                     _ => _mm_avg_epu8(diag, vertical(j)),
@@ -1781,6 +1781,81 @@ fn rows(
             }
         }
         _ => each!(|j: usize| _mm_avg_epu8(h(j), vertical(j))),
+    }
+}
+
+// Store the first `W` bytes, 16, 8 or 4.
+#[target_feature(enable = "avx2")]
+fn store_row<const W: usize>(row: &mut [u8], v: __m128i) {
+    if let Some(row) = row.first_chunk_mut::<16>().filter(|_| W == 16) {
+        // SAFETY: the array has 16 bytes. No alignment is required.
+        unsafe { _mm_storeu_si128(row.as_mut_ptr().cast(), v) };
+    } else if W == 8 {
+        row[..8].copy_from_slice(&_mm_cvtsi128_si64(v).to_le_bytes());
+    } else {
+        row[..W].copy_from_slice(&_mm_cvtsi128_si32(v).to_le_bytes()[..W]);
+    }
+}
+
+// Luma prediction for decoders. `src` starts two rows above and two columns
+// before the block and has 21 columns.
+#[target_feature(enable = "avx2")]
+pub(in crate::h264) fn predict_luma<const W: usize>(
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    stride: usize,
+    height: usize,
+    phase: [u8; 2],
+) {
+    // The rows below are read without further checks.
+    assert!(stride >= 21 && height <= 16 && src.len() >= (height + 4) * stride + 21);
+    if phase == [0, 0] {
+        for y in 0..height {
+            dst[y * dst_stride..][..W].copy_from_slice(&src[(y + 2) * stride + 2..][..W]);
+        }
+        return;
+    }
+    rows(src, stride, phase, height, 1, |y, v| {
+        store_row::<W>(&mut dst[y * dst_stride..], v);
+        true
+    });
+}
+
+// Chroma prediction for blocks 8, 4 or 2 wide with one more row and column.
+#[target_feature(enable = "avx2")]
+pub(in crate::h264) fn predict_chroma<const W: usize>(
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    stride: usize,
+    height: usize,
+    [dx, dy]: [u8; 2],
+) {
+    if [dx, dy] == [0, 0] {
+        for y in 0..height {
+            dst[y * dst_stride..][..W].copy_from_slice(&src[y * stride..][..W]);
+        }
+        return;
+    }
+    let load = |row: &[u8]| {
+        let mut bytes = [0; 8];
+        bytes[..W].copy_from_slice(&row[..W]);
+        _mm_cvtsi64_si128(i64::from_le_bytes(bytes))
+    };
+    let across = _mm_set1_epi16(i16::from_le_bytes([8 - dx, dx]));
+    let line = |y: usize| {
+        let row = &src[y * stride..][..W + 1];
+        _mm_maddubs_epi16(_mm_unpacklo_epi8(load(row), load(&row[1..])), across)
+    };
+    let [above, below] = [8 - dy, dy].map(|w| _mm_set1_epi16(w.into()));
+    let mut top = line(0);
+    for y in 0..height {
+        let bottom = line(y + 1);
+        let sum = _mm_add_epi16(_mm_mullo_epi16(top, above), _mm_mullo_epi16(bottom, below));
+        let v = _mm_srli_epi16::<6>(_mm_add_epi16(sum, _mm_set1_epi16(32)));
+        store_row::<W>(&mut dst[y * dst_stride..], _mm_packus_epi16(v, v));
+        top = bottom;
     }
 }
 
@@ -1971,7 +2046,7 @@ fn predict8(r: Window<'_>) -> Pixels8 {
     with_border(r, 8, |data, stride| {
         // SAFETY: AVX2 dispatch, with_border supplies 13 rows of 21 bytes.
         unsafe {
-            rows(data, stride, r, 8, 1, |j, v| {
+            rows(data, stride, [r.dx, r.dy], 8, 1, |j, v| {
                 dst[j] = _mm_cvtsi128_si64(v).to_le_bytes();
                 true
             })
@@ -1984,7 +2059,7 @@ fn predict_mb(r: Window<'_>, dst: &mut Luma16) {
     with_border(r, 16, |data, stride| {
         // SAFETY: TABLE is selected only on AVX2. Each line has 16 bytes.
         unsafe {
-            rows(data, stride, r, 16, 1, |j, v| {
+            rows(data, stride, [r.dx, r.dy], 16, 1, |j, v| {
                 _mm_storeu_si128(dst[j].as_mut_ptr().cast(), v);
                 true
             })
@@ -2288,7 +2363,7 @@ fn score(src: Plane8<'_>, r: Window<'_>, sampling: Sampling, limit: u32) -> u32 
         }
     } else {
         with_border(r, src.height, |data, stride| {
-            rows(data, stride, r, src.height, step, accumulate);
+            rows(data, stride, [r.dx, r.dy], src.height, step, accumulate);
         });
     }
     total.min(limit)

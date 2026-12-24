@@ -324,6 +324,7 @@ impl Pipeline {
                 layout,
                 kernels: self.kernels,
                 inherited: false,
+                second: [0; 256],
             };
             let last = self.last.as_deref();
             let lost = conceal_row(&mut target, &self.syntax, &mut buffers.motion, last, row);

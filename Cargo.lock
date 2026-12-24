@@ -765,6 +765,7 @@ dependencies = [
  "wmedia_core",
  "wmedia_dsp",
  "wmedia_h264",
+ "wmedia_h264_enc",
 ]
 
 [[package]]

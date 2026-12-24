@@ -385,7 +385,45 @@ static SCALAR: BlockFns = BlockFns {
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 mod avx2 {
+    use super::super::motion::avx2::{predict_chroma, predict_luma};
     use super::BlockFns;
+
+    fn luma(
+        dst: &mut [u8],
+        dst_stride: usize,
+        src: &[u8],
+        stride: usize,
+        [w, h]: [usize; 2],
+        phase: [u8; 2],
+    ) {
+        // SAFETY: detect returns this table only after it found AVX2.
+        unsafe {
+            match w {
+                16 => predict_luma::<16>(dst, dst_stride, src, stride, h, phase),
+                8 => predict_luma::<8>(dst, dst_stride, src, stride, h, phase),
+                _ => predict_luma::<4>(dst, dst_stride, src, stride, h, phase),
+            }
+        }
+    }
+
+    fn chroma(
+        dst: &mut [u8],
+        dst_stride: usize,
+        src: &[u8],
+        stride: usize,
+        [w, h]: [usize; 2],
+        phase: [u8; 2],
+    ) {
+        let phase = phase.map(|v| v & 7);
+        // SAFETY: as for luma.
+        unsafe {
+            match w {
+                8 => predict_chroma::<8>(dst, dst_stride, src, stride, h, phase),
+                4 => predict_chroma::<4>(dst, dst_stride, src, stride, h, phase),
+                _ => predict_chroma::<2>(dst, dst_stride, src, stride, h, phase),
+            }
+        }
+    }
 
     // The same functions, inlined into a copy that may use AVX2.
     macro_rules! compile {
@@ -400,6 +438,8 @@ mod avx2 {
                 )*
             }
             pub(super) static TABLE: BlockFns = BlockFns {
+                luma,
+                chroma,
                 $(
                     // SAFETY: detect returns this table only after it found AVX2.
                     $name: |$($arg),*| unsafe { kernels::$name($($arg),*) },
@@ -409,8 +449,6 @@ mod avx2 {
     }
 
     compile! {
-        luma(dst: &mut [u8], a: usize, src: &[u8], b: usize, size: [usize; 2], phase: [u8; 2]);
-        chroma(dst: &mut [u8], a: usize, src: &[u8], b: usize, size: [usize; 2], phase: [u8; 2]);
         average(dst: &mut [u8], a: usize, src: &[u8], b: usize, size: [usize; 2]);
         scale(dst: &mut [u8], a: usize, size: [usize; 2], w: i32, offset: i32, shift: u32);
         combine(
@@ -439,8 +477,9 @@ impl BlockFns {
     }
 
     /// Predict a luma block 16, 8 or 4 samples wide and at most 16 high.
-    /// `src` starts two rows above and two columns to the left of the block
-    /// and has three more on the other sides. `phase` is in quarter samples.
+    /// `src` starts two rows above and two columns to the left of the block.
+    /// It has three more rows below and always 21 columns. `phase` is in
+    /// quarter samples.
     #[inline]
     pub fn luma(
         &self,

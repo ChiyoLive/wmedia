@@ -19,8 +19,10 @@ fn place(x: usize, y: usize) -> usize {
     (y + 1) * ROW + x + 1
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct List {
+    // Zero for neighbours without a reference. Those of blocks that are not
+    // decoded yet are old.
     vectors: [Vector; SIZE],
     references: [i8; SIZE],
     differences: [[u8; 2]; SIZE],
@@ -28,16 +30,24 @@ struct List {
     larger: [bool; 9],
 }
 
+#[derive(Default)]
 struct Direct {
     vectors: [[Vector; 16]; 2],
     references: [[i8; 4]; 2],
 }
 
+/// Memory of [Field]. Keeping it saves clearing it for every macroblock.
+#[derive(Default)]
+pub(crate) struct Lists {
+    lists: [List; 2],
+    direct: Direct,
+}
+
 /// Motion of the current macroblock and of the blocks around it.
 pub(crate) struct Field<'a> {
     slice: &'a Slice,
-    lists: [List; 2],
-    direct: Direct,
+    lists: &'a mut [List; 2],
+    direct: &'a mut Direct,
 }
 
 impl<'a> Field<'a> {
@@ -45,18 +55,25 @@ impl<'a> Field<'a> {
     /// and above left belong to the slice.
     pub fn new(
         slice: &'a Slice,
+        memory: &'a mut Lists,
         motion: &Motion,
         near: &Near,
         at: usize,
         width: usize,
         beside: [bool; 4],
     ) -> Self {
-        let mut lists = [List {
-            vectors: [[0; 2]; SIZE],
-            references: [UNAVAILABLE; SIZE],
-            differences: [[0; 2]; SIZE],
-            larger: [false; 9],
-        }; 2];
+        let Lists { lists, direct } = memory;
+        for list in lists.iter_mut().take(slice.active_lists) {
+            list.references = [UNAVAILABLE; SIZE];
+            list.vectors[..ROW].fill([0; 2]);
+            for row in 1..5 {
+                list.vectors[row * ROW] = [0; 2];
+            }
+            if slice.cabac {
+                list.differences = [[0; 2]; SIZE];
+                list.larger = [false; 9];
+            }
+        }
         let mut copy = |mb: usize, blocks: &[(usize, usize)]| {
             for (list, into) in lists.iter_mut().enumerate().take(slice.active_lists) {
                 let references = &motion.references[mb][list];
@@ -100,10 +117,7 @@ impl<'a> Field<'a> {
         Self {
             slice,
             lists,
-            direct: Direct {
-                vectors: [[[0; 2]; 16]; 2],
-                references: [[-1; 4]; 2],
-            },
+            direct,
         }
     }
 
@@ -322,7 +336,7 @@ impl<'a> Field<'a> {
         let Direct {
             vectors,
             references,
-        } = &self.direct;
+        } = &*self.direct;
         let same = (0..2)
             .all(|l| vectors[l] == [vectors[l][0]; 16] && references[l] == [references[l][0]; 4]);
         Ok(if same { Split::Whole } else { Split::Quarters })
@@ -342,7 +356,7 @@ impl<'a> Field<'a> {
 
     /// What the next macroblocks need for the contexts of CABAC.
     pub fn edges(&self, list: usize, right: &mut Edge, bottom: &mut Edge) {
-        if !self.slice.cabac {
+        if !self.slice.cabac || list >= self.slice.active_lists {
             return;
         }
         let from = &self.lists[list];
@@ -354,10 +368,14 @@ impl<'a> Field<'a> {
 
     /// Write the result to the picture.
     pub fn store(&self, motion: &mut Motion, at: usize) {
-        for (list, from) in self.lists.iter().enumerate() {
+        let (active, unused) = self.lists.split_at(self.slice.active_lists);
+        for list in active.len()..active.len() + unused.len() {
+            motion.references[at][list] = [-1; 4];
+            motion.slots[at][list] = [NO_SLOT; 4];
+        }
+        for (list, from) in active.iter().enumerate() {
             let references = [place(0, 0), place(2, 0), place(0, 2), place(2, 2)];
-            // An unused second list was never filled.
-            let references = references.map(|i| from.references[i].max(-1));
+            let references = references.map(|i| from.references[i]);
             motion.references[at][list] = references;
             motion.slots[at][list] = references.map(|r| slot(self.slice, list, r));
             if references != [-1; 4] {

@@ -1,7 +1,7 @@
 //! Macroblock layer: turns the elements of a slice into motion, prediction
 //! modes and scaled coefficients. Nothing here touches samples.
 use crate::{
-    motion::Field,
+    motion::{Field, Lists},
     picture::Motion,
     slice::{Entropy, NO_SLOT, Slice, ZIGZAG_4X4, ZIGZAG_8X8, chroma_qp},
 };
@@ -213,6 +213,7 @@ pub(crate) struct Syntax {
     pub blocks: Vec<Coefficients>,
     above: Vec<Edge>,
     left: Edge,
+    field: Lists,
 }
 
 impl Syntax {
@@ -335,7 +336,15 @@ fn decode<E: Entropy>(
     let mut changed = false;
     if let MbType::Inter(code) = kind {
         current.mb.kind = Kind::Inter;
-        let mut field = Field::new(slice, motion, &current.near, at, width, beside);
+        let mut field = Field::new(
+            slice,
+            &mut syntax.field,
+            motion,
+            &current.near,
+            at,
+            width,
+            beside,
+        );
         // Whether all blocks are large enough for the 8×8 transform.
         let mut large = true;
         let mut direct = false;
@@ -668,7 +677,8 @@ impl<E: Entropy> Current<'_, E> {
         // Enough for the whole macroblock, so that no block has to grow it.
         blocks.reserve(24);
         let intra = self.mb.kind.intra();
-        let scales = self.slice.scales.clone();
+        let slice = self.slice;
+        let scales = &*slice.scales;
         let list = if intra { 0 } else { 3 };
         let qp = usize::from(self.mb.qp[0]);
         if self.mb.transform_8x8 {

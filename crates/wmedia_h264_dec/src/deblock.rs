@@ -1,6 +1,6 @@
 //! Deblocking filter (clause 8.7) for whole rows of macroblocks.
 use crate::{
-    macroblock::{Kind, Mb, Vector},
+    macroblock::{Kind, Mb, Split, Vector},
     picture::{Buffers, Layout, Motion},
     slice::{NO_SLOT, Slice},
 };
@@ -46,17 +46,92 @@ fn differs(p: &Side<'_>, i: usize, q: &Side<'_>, j: usize) -> bool {
     }
 }
 
-// Strengths of the four segments of one edge without intra macroblocks. `q`
-// is the block behind the edge and `p` the one before it.
+// Whether all blocks of an inter macroblock move together.
+fn uniform(side: &Side<'_>) -> bool {
+    side.mb.split == Split::Whole
+}
+
+// Strengths at the border between two inter macroblocks.
 #[inline]
-fn strengths(p: &Side<'_>, q: &Side<'_>, blocks: [(usize, usize); 4]) -> [u8; 4] {
-    blocks.map(|(i, j)| {
-        if (p.mb.coded >> i | q.mb.coded >> j) & 1 != 0 {
+fn border(p: &Side<'_>, q: &Side<'_>, vertical: bool) -> [u8; 4] {
+    let blocks = |i: usize| {
+        if vertical {
+            (4 * i + 3, 4 * i)
+        } else {
+            (12 + i, i)
+        }
+    };
+    let coded = |(i, j): (usize, usize)| (p.mb.coded >> i | q.mb.coded >> j) & 1 != 0;
+    if uniform(p) && uniform(q) {
+        let moved = u8::from(differs(p, 0, q, 0));
+        return [0, 1, 2, 3].map(|i| if coded(blocks(i)) { 2 } else { moved });
+    }
+    [0, 1, 2, 3].map(|i| {
+        let (i, j) = blocks(i);
+        if coded((i, j)) {
             2
         } else {
             u8::from(differs(p, i, q, j))
         }
     })
+}
+
+// Strengths of the inner edges of an inter macroblock, by edge.
+#[inline]
+fn inner(mb: &Side<'_>, vertical: bool) -> [[u8; 4]; 4] {
+    // A bit for each block that has an edge before it: whether one side has
+    // coefficients, and whether both sides move differently.
+    let coded = mb.mb.coded & 0xffff;
+    let step = if vertical { 1 } else { 4 };
+    let mut mask = if vertical { 0xeeee } else { 0xfff0 };
+    if mb.mb.transform_8x8 {
+        mask &= if vertical { 0x4444 } else { 0x0f00 };
+    }
+    let coded = (coded | coded << step) & mask;
+    let mut moved = 0u32;
+    let mut compare = |block: usize| {
+        moved |= u32::from(differs(mb, block - step, mb, block)) << block;
+    };
+    match (mb.mb.split, vertical) {
+        (Split::Whole, _) | (Split::Rows, true) | (Split::Columns, false) => {}
+        (Split::Columns, true) => {
+            compare(2);
+            moved |= moved << 4 | moved << 8 | moved << 12;
+        }
+        (Split::Rows, false) => {
+            compare(8);
+            moved |= moved << 1 | moved << 2 | moved << 3;
+        }
+        (Split::Quarters, _) => {
+            let mut middle = if vertical { 0x4444 } else { 0x0f00 };
+            for (i, split) in mb.mb.quarters.iter().enumerate() {
+                if *split != Split::Whole {
+                    let inside = if vertical { 0x22 } else { 0x30 };
+                    middle |= inside << (i % 2 * 2 + i / 2 * 8);
+                }
+            }
+            let mut left = middle & mask & !coded;
+            while left != 0 {
+                compare(left.trailing_zeros() as usize);
+                left &= left - 1;
+            }
+        }
+    }
+    let mut strengths = [[0; 4]; 4];
+    let moved = moved & mask;
+    if (coded | moved) == 0 {
+        return strengths;
+    }
+    for (edge, strengths) in strengths.iter_mut().enumerate().skip(1) {
+        for (i, strength) in strengths.iter_mut().enumerate() {
+            let block = if vertical { 4 * i + edge } else { 4 * edge + i };
+            *strength = match (coded >> block & 1, moved >> block & 1) {
+                (1, _) => 2,
+                (_, moved) => moved as u8,
+            };
+        }
+    }
+    strengths
 }
 
 /// Filter one row. The row above must be filtered and the one below
@@ -89,39 +164,28 @@ pub(crate) fn deblock_row(
             } else {
                 (row > 0, layout.width)
             };
-            for edge in 0..4 {
-                // The place of block i along this edge, and the one before.
-                let block = |i: usize| if vertical { 4 * i + edge } else { 4 * edge + i };
-                let step = if vertical { 1 } else { 4 };
-                let (bs, qps);
-                if edge == 0 {
-                    if !inside {
-                        continue;
-                    }
-                    let p = Side::new(mbs, motion, at - back);
-                    if p.mb.kind == Kind::Lost
-                        || (slice.edges == FilteredEdges::WithinSlice && p.mb.slice != q.mb.slice)
-                    {
-                        continue;
-                    }
-                    bs = if intra || p.mb.kind.intra() {
+            let mut strengths = match (intra, q.mb.transform_8x8) {
+                (false, _) => inner(&q, vertical),
+                (true, false) => [[3; 4]; 4],
+                (true, true) => [[0; 4], [0; 4], [3; 4], [0; 4]],
+            };
+            strengths[0] = [0; 4];
+            let mut outer = q.mb.qp;
+            if inside {
+                let p = Side::new(mbs, motion, at - back);
+                let skipped = p.mb.kind == Kind::Lost
+                    || (slice.edges == FilteredEdges::WithinSlice && p.mb.slice != q.mb.slice);
+                if !skipped {
+                    strengths[0] = if intra || p.mb.kind.intra() {
                         [4; 4]
                     } else {
-                        let pairs = [0, 1, 2, 3].map(|i| (block(i) + 3 * step, block(i)));
-                        strengths(&p, &q, pairs)
+                        border(&p, &q, vertical)
                     };
-                    qps = std::array::from_fn(|i| (p.mb.qp[i] + q.mb.qp[i] + 1) >> 1);
-                } else {
-                    if edge % 2 == 1 && q.mb.transform_8x8 {
-                        continue;
-                    }
-                    bs = if intra {
-                        [3; 4]
-                    } else {
-                        strengths(&q, &q, [0, 1, 2, 3].map(|i| (block(i) - step, block(i))))
-                    };
-                    qps = q.mb.qp;
+                    outer = std::array::from_fn(|i| (p.mb.qp[i] + q.mb.qp[i] + 1) >> 1);
                 }
+            }
+            for (edge, bs) in strengths.into_iter().enumerate() {
+                let qps = if edge == 0 { outer } else { q.mb.qp };
                 if bs == [0; 4] {
                     continue;
                 }

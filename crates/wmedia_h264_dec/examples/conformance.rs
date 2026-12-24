@@ -1,7 +1,10 @@
 //! Decodes the unpacked streams of the ITU-T H.264.1 suite and compares them
 //! with the pictures next to them.
 //!
-//! `cargo run --release -p wmedia_h264_dec --example conformance -- FOLDER [NAME]`
+//! `cargo run --release -p wmedia_h264_dec --example conformance -- FOLDER [NAME] [SEED]`
+//!
+//! With a seed it damages the streams instead, and only checks that decoding
+//! goes on.
 use std::{
     fs::File,
     io::Read,
@@ -75,12 +78,8 @@ impl Comparison {
     }
 }
 
-fn check(stream: &Path, pictures: &Path) -> Result<Verdict, Box<dyn std::error::Error>> {
-    let mut units = Vec::new();
-    let mut splitter = AccessUnits::default();
-    splitter.push(&std::fs::read(stream)?, |unit| units.push(unit));
-    splitter.finish(|unit| units.push(unit));
-    let description = Arc::new(StreamDesc {
+fn description() -> Result<Arc<StreamDesc<Video>>, &'static str> {
+    Ok(Arc::new(StreamDesc {
         media: Video::new(16, 16).ok_or("size")?,
         codec: CodecParameters {
             codec: H264::ID,
@@ -88,7 +87,25 @@ fn check(stream: &Path, pictures: &Path) -> Result<Verdict, Box<dyn std::error::
             init_data: Bytes::new(),
         },
         time_base: TimeBase::new(1, 25).ok_or("time base")?,
-    });
+    }))
+}
+
+fn packet(stream: &Arc<StreamDesc<Video>>, data: Bytes) -> Packet<Video> {
+    Packet {
+        stream: stream.clone(),
+        data,
+        timing: PacketTiming::default(),
+        flags: PacketFlags::default(),
+    }
+}
+
+fn check(stream: &Path, pictures: &Path) -> Result<Verdict, Box<dyn std::error::Error>> {
+    let mut units = Vec::new();
+    let mut splitter = AccessUnits::default();
+    splitter.push(&std::fs::read(stream)?, |unit| units.push(unit));
+    splitter.finish(|unit| units.push(unit));
+
+    let description = description()?;
     let mut decoder = H264Decoder::new();
     let mut comparison = Comparison {
         expected: File::open(pictures)?,
@@ -110,13 +127,7 @@ fn check(stream: &Path, pictures: &Path) -> Result<Verdict, Box<dyn std::error::
             decoder.finish()?;
             continue;
         };
-        let packet = Packet {
-            stream: description.clone(),
-            data,
-            timing: PacketTiming::default(),
-            flags: PacketFlags::default(),
-        };
-        match decoder.send(packet) {
+        match decoder.send(packet(&description, data)) {
             Ok(()) => {}
             Err(SubmitError::Failed(_, Error::Unsupported(feature))) => {
                 return Ok(Verdict::Unsupported(feature.to_string()));
@@ -150,13 +161,56 @@ fn files(folder: &Path, kinds: &[&str]) -> Vec<PathBuf> {
     files
 }
 
+// Flip bits, overwrite and cut access units. Returns the number of pictures.
+fn damage(stream: &Path, mut seed: u32) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut random = |limit: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as usize % limit.max(1)
+    };
+    let mut units = Vec::new();
+    let mut splitter = AccessUnits::default();
+    // Enough to reach all tools without reading for minutes.
+    let mut data = Vec::new();
+    File::open(stream)?.take(4 << 20).read_to_end(&mut data)?;
+    splitter.push(&data, |unit| units.push(unit));
+    splitter.finish(|unit| units.push(unit));
+    let description = description()?;
+    let mut decoder = H264Decoder::new();
+    let mut frames = 0;
+    for data in units {
+        let mut data = data.to_vec();
+        let at = random(data.len());
+        match random(8) {
+            0 | 1 => data[at] ^= 1 << random(8),
+            2 => data[at..]
+                .iter_mut()
+                .take(6)
+                .for_each(|b| *b = random(256) as u8),
+            3 => data.truncate(at),
+            _ => {}
+        }
+        let _ = decoder.send(packet(&description, data.into()));
+        while let Output::Ready(_) = decoder.receive()? {
+            frames += 1;
+        }
+    }
+    Ok(frames)
+}
+
 // Some folders have more than one stream or sequence of pictures. Any pair
 // that fits is enough.
-fn folder(folder: &Path) -> Verdict {
+fn folder(folder: &Path, seed: Option<u32>) -> Verdict {
     let streams = files(
         folder,
         &["264", "h264", "avc", "26l", "jsv", "jvt", "bit", "bits"],
     );
+    if let Some(seed) = seed {
+        let results = streams.iter().map(|stream| damage(stream, seed));
+        return match results.sum::<Result<usize, _>>() {
+            Ok(frames) => Verdict::Exact(frames),
+            Err(e) => Verdict::Wrong(e.to_string()),
+        };
+    }
     let pictures = files(folder, &["yuv", "qcif"]);
     let mut verdict = Verdict::Wrong("no stream or no pictures".into());
     if let ([stream, ..], []) = (&streams[..], &pictures[..]) {
@@ -184,6 +238,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let name = arguments.next().unwrap_or_default();
+    let seed = arguments.next().and_then(|s| s.parse().ok());
     let mut folders: Vec<_> = std::fs::read_dir(root)
         .into_iter()
         .flatten()
@@ -202,7 +257,7 @@ fn main() -> ExitCode {
                     let Some(path) = folders.lock().expect("no panics").next() else {
                         return;
                     };
-                    let verdict = folder(&path);
+                    let verdict = folder(&path, seed);
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     let result = (name.into_owned(), verdict);
                     results.lock().expect("no panics").push(result);
