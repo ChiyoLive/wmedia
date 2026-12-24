@@ -21,11 +21,3 @@ rayon-core = { version = "1.13", optional = true }
 
 [dev-dependencies]
 wmedia_h264_enc.workspace = true
-
-[[example]]
-name = "conformance"
-required-features = ["rayon"]
-
-[[example]]
-name = "decode"
-required-features = ["rayon"]

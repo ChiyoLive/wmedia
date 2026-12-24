@@ -1,0 +1,118 @@
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+from io import StringIO
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import decode
+
+SHA = hashlib.sha256(b"pictures").hexdigest()
+ROW = {"stream_id": "a", "needs": "", "pixel_sha256": SHA, "stream_sha256": "1" * 64, "frames": "4", "codec": "h264"}
+OURS = {"fps": 80., "cpu": 9., "memory": 30., "delay": 5, "latency_p95": 20., "latency_p99": 25.}
+OTHER = {"fps": 100., "cpu": 6., "memory": 50.}
+
+
+def child(out="pictures", err="frames=4\ndamaged=0\nseconds=0.5\n", code=0):
+    """Stands in for the driver."""
+    text = f"import sys; sys.stdout.write({out!r}); sys.stderr.write({err!r}); sys.exit({code})"
+    return lambda *_, **__: [sys.executable, "-c", text]
+
+
+def record(date, fps, threads="1", **change):
+    base = {"schema": "1", "date": date, "commit": "c" + date, "machine": "cpu", "backend": "software", "version": "v",
+            "stream_id": "a", "stream_sha256": "1", "threads": threads, "rounds": "3", "unit": ""} | change
+    return [{**base, "decoder": name, "metric": metric, "value": str(value)}
+            for name, side in (("wmedia", OURS | {"fps": fps}), ("ffmpeg", OTHER)) for metric, value in side.items()]
+
+
+class DecodeTests(unittest.TestCase):
+    def setUp(self):
+        self.args = SimpleNamespace(threads=[1], rounds=3, damage=None, save=False, machine="cpu")
+
+    def test_problems(self):
+        for driver, row, text in (
+                (child(), ROW, ""),
+                (child(out="other"), ROW, "wrong pictures"),
+                (child(code=1, err="Error: bad"), ROW, "failed: Error: bad"),
+                (child(err="frames=4\ndamaged=2\n"), ROW, "2 pictures"),
+                (child(err="frames=0\ndamaged=0\nunsupported=interlaced pictures\n"), ROW, "rejected: interlaced"),
+                (child(err="frames=0\ndamaged=0\nunsupported=x\n"), ROW | {"needs": "interlaced"}, ""),
+                (child(out="other"), ROW | {"needs": "interlaced"}, "wrong pictures")):
+            with self.subTest(text), patch.object(decode, "wmedia", driver):
+                result = decode.problem(self.args, row, 1)
+                self.assertTrue(result.startswith(text) and bool(result) == bool(text), result)
+
+    def test_damage_only_reports_crashes(self):
+        for code, text in ((0, ""), (3, "failed")):
+            with patch.object(decode, "wmedia", child(code=code)):
+                self.assertEqual(decode.survives(self.args, ROW, 1, 7)[:6], text)
+
+    def test_one_thread_uses_no_pool(self):
+        args = SimpleNamespace(bin="bin", root=Path())
+        with patch.object(decode, "path_of", return_value="a.264"):
+            for threads, value in ((1, 0), (4, 4)):
+                self.assertEqual(decode.wmedia(args, ROW, "run", threads=threads)[-2:], ["--threads", value])
+
+    def test_speed_alternates_and_takes_the_median(self):
+        calls = []
+
+        def run(name, side):
+            def measure(*_):
+                calls.append(name)
+                return side | {"fps": side["fps"] + calls.count(name)}
+            return measure
+        with TemporaryDirectory() as tmp:
+            self.args.results, self.args.save = Path(tmp) / "dec/results.csv", True
+            with (patch.object(decode, "DECODERS", {"wmedia": run("wmedia", OURS), "ffmpeg": run("ffmpeg", OTHER)}),
+                  patch.object(decode, "output", lambda *c: "" if "status" in c else "a b c"),
+                  patch.object(decode, "check", return_value=True) as check,
+                  redirect_stdout(StringIO()) as out, redirect_stderr(StringIO())):
+                decode.speed(self.args, {"a": ROW})
+                check.return_value = False
+                self.assertRaises(ValueError, decode.speed, self.args, {"a": ROW})
+                self.assertRaises(ValueError, decode.speed, self.args, {"a": ROW | {"needs": "interlaced"}})
+            rows = decode.read(self.args.results)
+        self.assertEqual(calls, ["wmedia", "ffmpeg", "ffmpeg", "wmedia", "wmedia", "ffmpeg"])
+        self.assertEqual(len(rows), len(OURS) + len(OTHER))
+        self.assertEqual([r["value"] for r in rows if r["metric"] == "fps"], ["82", "102"])
+        self.assertIn("| a | 1 | 82 / 102 | 80% |", out.getvalue())
+
+    def test_records_need_a_commit(self):
+        self.args.save = True
+        with patch.object(decode, "output", lambda *_: " M file"), self.assertRaisesRegex(ValueError, "commit first"):
+            decode.speed(self.args, {"a": ROW})
+
+    def test_report_compares_with_the_record_before(self):
+        def report(*records):
+            with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as out:
+                self.args.results = Path(tmp) / "results.csv"
+                for rows in records:
+                    decode.append(self.args.results, rows)
+                return decode.report(self.args, {"a": ROW}), out.getvalue()
+        self.assertTrue(report(record("1", 80))[0])
+        self.assertTrue(report(record("1", 80), record("2", 77))[0])
+        ok, text = report(record("1", 60), record("2", 80), record("3", 70))
+        self.assertFalse(ok)
+        self.assertIn("a with 1 threads fell from 80% to 70%", text)
+        # Other streams, thread counts and machines say nothing about a change.
+        for change in ({"stream_sha256": "2"}, {"threads": "8"}, {"machine": "other"}):
+            self.assertTrue(report(record("1", 80, **change), record("2", 60))[0])
+
+    def test_other_schemas_are_rejected(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "results.csv"
+            decode.append(path, record("1", 80, schema="0"))
+            self.assertRaises(ValueError, decode.append, path, record("2", 80))
+
+    def test_thread_counts(self):
+        self.assertEqual(decode.thread_counts("1,4,all,4"), list(dict.fromkeys([1, 4, os.cpu_count()])))
+        self.assertRaises(ValueError, decode.thread_counts, "x")
+
+
+if __name__ == "__main__":
+    unittest.main()

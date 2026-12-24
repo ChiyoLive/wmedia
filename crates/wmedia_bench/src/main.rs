@@ -7,6 +7,10 @@ fn main() -> Result<()> {
     let mut word = || args.next().and_then(|s| s.into_string().ok());
     match (word().as_deref(), word().as_deref()) {
         (Some("enc"), Some("h264")) => video::enc::h264::run(args),
-        _ => Err("usage: wmedia_bench enc h264 track|compare ...".into()),
+        (Some("dec"), Some("h264")) => video::dec::h264::run(args),
+        _ => Err(
+            "usage: wmedia_bench enc h264 track|compare ... or dec h264 run|compare|damage ..."
+                .into(),
+        ),
     }
 }

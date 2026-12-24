@@ -711,6 +711,7 @@ dependencies = [
  "rayon-core",
  "wmedia_core",
  "wmedia_h264",
+ "wmedia_h264_dec",
  "wmedia_h264_enc",
 ]
 

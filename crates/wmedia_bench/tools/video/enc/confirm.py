@@ -142,7 +142,7 @@ def main():
                                         workers=args.workers, slices=args.slices,
                                         no_bframes=False, flat_b=False)
     # A changed driver or repeat policy also starts a different experiment.
-    files.extend(Path(module.__file__) for module in (tracks, tracks.corpus, report, scorecard, quality_gate))
+    files.extend(Path(module.__file__) for module in (tracks, tracks.corpus, tracks.process, report, scorecard, quality_gate))
     files.extend((Path(__file__), Path(cpu_load.__file__)))
     policy = {k: getattr(args, k) for k in ("execution", "x264_threads", "workers", "slices")}
     digest = [sorted(args.split), policy, *[tracks.corpus.digest(p) for p in files]]

@@ -80,7 +80,7 @@ class CorpusTests(unittest.TestCase):
                 self.assertGreaterEqual(interval(row)[0], interval(original)[1])
 
     def test_one_recipe_and_one_lock_hold_every_clip(self):
-        self.assertEqual({p.name for p in DEFAULT.parent.glob("*.csv")},
+        self.assertEqual({p.name for p in DEFAULT.parent.glob("wmedia-bench*.csv")},
                          {DEFAULT.name, DEFAULT.with_suffix(".lock.csv").name})
 
     def test_public_manifests(self):

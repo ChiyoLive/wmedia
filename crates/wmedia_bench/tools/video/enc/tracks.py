@@ -10,13 +10,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 
 import _common  # noqa: F401
 import corpus
 import quality_gate
 from cpu_load import LoadGuard
 from corpus_manifest import DEFAULT, SPLITS, load, only, rate
+import process
 
 PRESETS = {name: Path(__file__).resolve().parents[3] / "presets/video/enc/h264" / f"{name}.json"
            for name in ("mac-v1", "mac-lean", "mac-refresh", "mac-spatial", "mac-angles",
@@ -293,47 +293,14 @@ def command(args, source, height, point, ours, *, width, fps, frames):
             "--frames", frames, "--no-progress", "-o", "stream.264", source]
 
 
-def windows_usage(proc):
-    """Read CPU seconds and peak working set in MiB before Popen closes the handle."""
-    import ctypes as ct
-    from ctypes import wintypes as win
-
-    class Counters(ct.Structure):
-        _fields_ = [("cb", win.DWORD), ("faults", win.DWORD),
-                    ("peak", ct.c_size_t), ("remaining", ct.c_size_t * 7)]
-
-    handle = win.HANDLE(int(proc._handle))
-    created, exited, kernel, user = (ct.c_uint64() for _ in range(4))
-    if not ct.windll.kernel32.GetProcessTimes(handle, ct.byref(created), ct.byref(exited),
-                                             ct.byref(kernel), ct.byref(user)):
-        raise ct.WinError()
-    mem = Counters()
-    mem.cb = ct.sizeof(mem)
-    if not ct.windll.psapi.GetProcessMemoryInfo(handle, ct.byref(mem), mem.cb):
-        raise ct.WinError()
-    return (kernel.value + user.value) / 1e7, mem.peak / 1048576
-
-
 def timed(cmd, cwd, frames, fps, *, env=None):
     with (cwd / "tool.log").open("w+") as log:
         print(*cmd, file=sys.stderr)
-        start = time.monotonic()
-        with subprocess.Popen(list(map(str, cmd)), cwd=cwd, stdout=log, stderr=log, env=env) as proc:
-            if os.name == "nt":
-                proc.wait()
-                elapsed = time.monotonic() - start
-                cpu, mem = windows_usage(proc)
-            else:
-                _, status, usage = os.wait4(proc.pid, 0)
-                elapsed = time.monotonic() - start
-                proc.returncode = os.waitstatus_to_exitcode(status)
-                mem = usage.ru_maxrss / (1048576 if sys.platform == "darwin" else 1024)
-                cpu = usage.ru_utime + usage.ru_stime
+        try:
+            elapsed, cpu, mem = process.timed(cmd, log, cwd=cwd, env=env)
+        finally:
             log.seek(0)
-            details = log.read()
-            print(details, file=sys.stderr)
-            if proc.returncode:
-                raise subprocess.CalledProcessError(proc.returncode, cmd)
+            print(log.read(), file=sys.stderr)
     return [frames/elapsed, cpu*fps/frames, mem]
 
 
