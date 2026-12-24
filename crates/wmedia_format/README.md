@@ -15,7 +15,7 @@ fn record(packets:&[Packet<Video>])->Result<Vec<u8>,MuxError> {
 }
 ```
 
-Append chunks in call order. Send packets from the same source epoch with strictly increasing DTS per track. Missing DTS defaults to PTS. Video PTS may reorder but must be at or after DTS and the first IDR presentation time. Audio uses equal PTS and DTS. Pass an optional descriptor from `aac_lc` at construction and interleave `audio` calls in timestamp order. Supply raw AAC-LC access units of 1024 samples at 44.1 or 48 kHz, mono or stereo. The built-in video adapter expects progressive Baseline, Main or High AVC in Annex B with SPS and PPS in the stream description.
+Append chunks in call order. Send packets from the same source epoch with strictly increasing DTS per track. Missing DTS defaults to PTS. Video PTS may reorder but must be at or after DTS and the first IDR presentation time. Audio uses equal PTS and DTS. Pass the optional stream description of the AAC encoder, or one made with `wmedia_aac`, at construction and interleave `audio` calls in timestamp order. Supply raw AAC-LC access units of 1024 samples at 44.1 or 48 kHz, mono or stereo. The built-in video adapter expects progressive Baseline, Main or High AVC in Annex B with SPS and PPS in the stream description.
 
 The mux waits for a random access picture. Cancellation before it produces no output. The first IDR decode time becomes zero. Preserve its presentation delay for video and audio. Drop whole AAC units beginning before the first IDR presentation time, rounded to the nearest audio sample. Later configuration changes are rejected, so the application can start a new recording. Stopping the mux leaves all other consumers and the encoder running.
 

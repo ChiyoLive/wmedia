@@ -11,6 +11,7 @@ description = "AAC-LC encoding. Resampling and further audio codecs are planned.
 workspace = true
 
 [dependencies]
+wmedia_aac.workspace = true
 wmedia_core.workspace = true
 
 [dev-dependencies]

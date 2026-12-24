@@ -4,12 +4,13 @@ use std::{
     process::{Command, Stdio},
     thread,
 };
+use wmedia_aac::AudioSpecificConfig;
 use wmedia_audio::aac::{AacEncoder, Error, PRIMING};
 use wmedia_core::{
     Audio, Encoder, FramePool, Output, Packet, PcmBlock, Session, SubmitError, TimeBase, Timestamp,
     Video,
 };
-use wmedia_format::{Container, Recording, aac_lc};
+use wmedia_format::{Container, Recording};
 use wmedia_h264_enc::{H264Encoder, RateControl};
 
 fn media(rate: u32, channels: u32) -> Audio {
@@ -91,7 +92,8 @@ fn check_buffer(packets: &[Packet<Audio>], bitrate: u32) {
 fn session_contract_and_positions() {
     let format = media(48_000, 2);
     let mut e = AacEncoder::new(format, 128_000).unwrap();
-    assert_eq!(*e.stream(), *aac_lc(format).unwrap());
+    let config = AudioSpecificConfig::read(&e.stream().codec.init_data).unwrap();
+    assert_eq!(config, AudioSpecificConfig::lc(format).unwrap());
     let pcm = music(48_000, 2, 10_000);
     let whole = encode(&mut e, &pcm, 1024);
     // Priming, then ten units for 10000 samples.

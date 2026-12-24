@@ -27,9 +27,10 @@ use mdct::{FRAME, Mdct, Sequence};
 use psy::{MAX_BANDS, Model};
 use quant::{Band, Channel, Tables};
 use std::{fmt, sync::Arc};
+use wmedia_aac::{Aac, AudioSpecificConfig};
 use wmedia_core::{
-    Audio, Bytes, CodecId, CodecParameters, Encoder, FramingId, Output, Packet, PacketFlags,
-    PacketTiming, PcmBlock, Rounding, Session, StreamDesc, SubmitError, TimeBase,
+    Audio, Encoder, Output, Packet, PacketFlags, PacketTiming, PcmBlock, Rounding, Session,
+    StreamDesc, SubmitError, TimeBase,
 };
 
 /// Samples the decoder produces ahead of the first input sample. The first
@@ -191,26 +192,19 @@ impl AacEncoder {
     pub fn new(media: Audio, bitrate: u32) -> Result<Self, Error> {
         let rate = media.sample_rate.get();
         let channels = media.channels.get();
-        let index = match rate {
-            48_000 => 3u16,
-            44_100 => 4,
-            _ => return Err(Error::Unsupported),
-        };
+        if !matches!(rate, 44_100 | 48_000) {
+            return Err(Error::Unsupported);
+        }
         if channels > 2 || !(24_000..=256_000).contains(&(bitrate / channels)) {
             return Err(Error::Unsupported);
         }
-        let config = 0x1000 | index << 7 | (channels as u16) << 3;
+        let config = AudioSpecificConfig::lc(media).map_err(|_| Error::Unsupported)?;
         let bandwidth = bandwidth(bitrate / channels);
         Ok(Self {
-            stream: Arc::new(StreamDesc {
-                media,
-                time_base: TimeBase::from_sample_rate(media.sample_rate),
-                codec: CodecParameters {
-                    codec: CodecId("aac"),
-                    framing: FramingId("aac/raw"),
-                    init_data: Bytes::copy_from_slice(&config.to_be_bytes()),
-                },
-            }),
+            stream: StreamDesc::for_codec::<Aac>(
+                &config,
+                TimeBase::from_sample_rate(media.sample_rate),
+            ),
             bitrate,
             shapes: [false, true].map(|short| Shape::new(rate, short, bandwidth)),
             tables: Tables::new(),

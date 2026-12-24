@@ -4,21 +4,23 @@ use std::{
     process::{Command, Stdio},
     sync::Arc,
 };
+use wmedia_aac::{Aac, AudioSpecificConfig};
 use wmedia_core::{
     Audio, Bytes, ColorTags, Encoder, FramePool, Output, Packet, PacketFlags, PacketTiming,
     StreamDesc, TimeBase, Timestamp, Video,
 };
-use wmedia_format::{Container, MuxError, Recording, aac_lc};
+use wmedia_format::{Container, MuxError, Recording};
 use wmedia_h264_enc::{H264Encoder, RateControl};
 
 const KINDS: [Container; 3] = [Container::FragmentedMp4, Container::Mp4, Container::Flv];
 
 fn audio() -> Arc<StreamDesc<Audio>> {
-    aac_lc(Audio {
+    let media = Audio {
         sample_rate: 48000.try_into().unwrap(),
         channels: 2.try_into().unwrap(),
-    })
-    .unwrap()
+    };
+    let config = AudioSpecificConfig::lc(media).unwrap();
+    StreamDesc::for_codec::<Aac>(&config, TimeBase::from_sample_rate(media.sample_rate))
 }
 
 fn silence(desc: &Arc<StreamDesc<Audio>>, pts: i64) -> Packet<Audio> {

@@ -674,6 +674,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 name = "wmedia"
 version = "0.1.0"
 dependencies = [
+ "wmedia_aac",
  "wmedia_audio",
  "wmedia_core",
  "wmedia_dsp",
@@ -686,9 +687,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wmedia_aac"
+version = "0.1.0"
+dependencies = [
+ "wmedia_core",
+]
+
+[[package]]
 name = "wmedia_audio"
 version = "0.1.0"
 dependencies = [
+ "wmedia_aac",
  "wmedia_core",
  "wmedia_format",
  "wmedia_h264_enc",
@@ -735,6 +744,7 @@ name = "wmedia_format"
 version = "0.1.0"
 dependencies = [
  "external_codec",
+ "wmedia_aac",
  "wmedia_core",
  "wmedia_h264",
  "wmedia_h264_enc",

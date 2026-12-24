@@ -1,8 +1,8 @@
 use crate::{flv, mp4};
 use std::sync::Arc;
+use wmedia_aac::{Aac, AudioSpecificConfig};
 use wmedia_core::{
-    Audio, Bytes, CodecId, CodecParameters, FramingId, Packet, Rounding, StreamDesc, TimeBase,
-    Timestamp, Video,
+    Audio, Bytes, CodecId, FramingId, Packet, Rounding, StreamDesc, TimeBase, Timestamp, Video,
 };
 use wmedia_h264::avc::AvcConfig;
 
@@ -42,28 +42,19 @@ impl std::fmt::Display for MuxError {
 }
 impl std::error::Error for MuxError {}
 
-/// Describe raw AAC-LC access units of 1024 samples with a two-byte
-/// AudioSpecificConfig. Timestamps count samples in the common source epoch.
-pub fn aac_lc(media: Audio) -> Result<Arc<StreamDesc<Audio>>, MuxError> {
-    let rate = media.sample_rate.get();
-    let index = match rate {
-        48000 => 3,
-        44100 => 4,
-        _ => return Err(MuxError::Unsupported),
-    };
-    if media.channels.get() > 2 {
-        return Err(MuxError::Unsupported);
+// The sample entries and FLV tags are written for these streams only.
+fn check_audio(stream: &StreamDesc<Audio>) -> Result<(), MuxError> {
+    let media = stream.media;
+    let config = AudioSpecificConfig::lc(media).map_err(|_| MuxError::Unsupported)?;
+    let time_base = TimeBase::from_sample_rate(media.sample_rate);
+    if matches!(media.sample_rate.get(), 44_100 | 48_000)
+        && media.channels.get() <= 2
+        && *stream == *StreamDesc::for_codec::<Aac>(&config, time_base)
+    {
+        Ok(())
+    } else {
+        Err(MuxError::Unsupported)
     }
-    let config = 0x1000u16 | index << 7 | (media.channels.get() as u16) << 3;
-    Ok(Arc::new(StreamDesc {
-        media,
-        time_base: TimeBase::from_sample_rate(media.sample_rate),
-        codec: CodecParameters {
-            codec: CodecId("aac"),
-            framing: FramingId("aac/raw"),
-            init_data: Bytes::copy_from_slice(&config.to_be_bytes()),
-        },
-    }))
 }
 
 struct Started {
@@ -95,10 +86,8 @@ fn stamp<M>(pkt: &Packet<M>) -> Result<i64, MuxError> {
 impl Recording {
     /// Wait for an AVC IDR, optionally declaring a raw AAC-LC track up front.
     pub fn new(kind: Container, audio: Option<Arc<StreamDesc<Audio>>>) -> Result<Self, MuxError> {
-        if let Some(a) = &audio
-            && *a != aac_lc(a.media)?
-        {
-            return Err(MuxError::Unsupported);
+        if let Some(audio) = &audio {
+            check_audio(audio)?;
         }
         Ok(Self {
             kind,
