@@ -25,13 +25,15 @@ SCHEMA = "1"
 FIELDS = ("schema,date,commit,machine,decoder,backend,version,stream_id,stream_sha256,threads,rounds,"
           "metric,value,unit").split(",")
 UNITS = {"fps": "1/s", "cpu": "ms/frame", "memory": "MiB", "delay": "packets",
-         "latency_p95": "ms", "latency_p99": "ms"}
+         "latency_p95": "ms", "latency_p99": "ms", "first_frame": "ms"}
 KEY = ("machine", "stream_id", "stream_sha256", "threads", "backend")
 RECORD = ("date", "commit")
 # What FFmpeg calls the same way to decode. Its pictures stay on the GPU like ours.
 FFMPEG = {"software": [], **{name: ["-hwaccel", name + "va", "-hwaccel_output_format", name]
                              for name in ("d3d12", "d3d11")}}
 SLOWER = 0.95
+# How often a GPU decodes the same stream in a row for the longer of two runs.
+REPEAT = 5
 
 
 def binary():
@@ -39,6 +41,8 @@ def binary():
 
 
 def path_of(args, row):
+    if "path" in row:
+        return row["path"]
     path = streams.stream_path(row, args.root)
     if not path.exists():
         raise ValueError(f"{row['stream_id']} is missing. Run tools/common/streams.py sync")
@@ -116,7 +120,7 @@ def run_wmedia(args, row, threads):
         raise ValueError(f"{row['stream_id']}: wmedia returned {frames} pictures")
     return {"fps": frames / float(result["seconds"]), "cpu": cpu * 1000 / frames, "memory": memory,
             "delay": int(result["delay_packets"]), "latency_p95": float(result["latency_p95_ms"]),
-            "latency_p99": float(result["latency_p99_ms"])}
+            "latency_p99": float(result["latency_p99_ms"]), "first_frame": float(result["first_frame_ms"])}
 
 
 def run_ffmpeg(args, row, threads):
@@ -136,6 +140,36 @@ def run_ffmpeg(args, row, threads):
 
 
 DECODERS = {"wmedia": run_wmedia, "ffmpeg": run_ffmpeg}
+
+
+def repeated(args, row, folder):
+    """The same stream several times in a row. Each begins with an IDR picture and its parameter sets."""
+    path = Path(folder) / f"{row['stream_id']}.{row['codec']}"
+    data = path_of(args, row).read_bytes()
+    with path.open("wb") as file:
+        for _ in range(REPEAT):
+            file.write(data)
+    return row | {"path": path, "frames": str(int(row["frames"]) * REPEAT)}
+
+
+def measure(run, args, row, longer, threads):
+    """Values of one decoder. With a longer stream, time per picture is that of the pictures it has more.
+
+    Creating a decoder on a GPU takes as long as many pictures, and the two
+    programs start their clocks at different points. The difference of two
+    runs has neither.
+    """
+    short = run(args, row, threads)
+    if longer is None:
+        return short
+    long = run(args, longer, threads)
+    n, m = int(row["frames"]), int(longer["frames"])
+    seconds = (m / long["fps"] - n / short["fps"]) / (m - n)
+    cpu = (m * long["cpu"] - n * short["cpu"]) / (m - n)
+    if min(seconds, cpu) <= 0:
+        raise ValueError(f"{row['stream_id']}: the longer stream took less time. Something else is running")
+    first = {k: v for k, v in short.items() if k == "first_frame"}
+    return long | first | {"fps": 1 / seconds, "cpu": cpu}
 
 
 def output(*cmd):
@@ -159,10 +193,12 @@ def speed(args, rows):
     for name, row in rows.items():
         for threads in args.threads:
             samples = defaultdict(list)
-            for n in range(args.rounds):
-                order = list(DECODERS)
-                for decoder in order[::-1] if n % 2 else order:
-                    samples[decoder].append(DECODERS[decoder](args, row, threads))
+            with tempfile.TemporaryDirectory() as folder:
+                longer = None if args.backend == "software" else repeated(args, row, folder)
+                for n in range(args.rounds):
+                    order = list(DECODERS)
+                    for decoder in order[::-1] if n % 2 else order:
+                        samples[decoder].append(measure(DECODERS[decoder], args, row, longer, threads))
             for decoder, runs in samples.items():
                 for metric in runs[0]:
                     # Neither side may profit from one lucky run.
@@ -211,18 +247,24 @@ def points(rows):
 def table(rows):
     """Markdown with our value, FFmpeg's and the ratio of the speeds."""
     lines = ["| Stream | Backend | Threads | fps, wmedia / FFmpeg | Ratio | CPU ms per frame | Memory MiB "
-             "| Delay in packets | Latency p95 / p99 ms |", "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+             "| Delay in packets | Latency p95 / p99 ms | First frame ms |",
+             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
     ratios = defaultdict(list)
+
+    def small(value):
+        return f"{value:.1f}" if value >= 1 else f"{value:.2f}"
     for key, sides in points(rows).items():
         ours, other = sides["wmedia"], sides["ffmpeg"]
         ratio = ours["fps"] / other["fps"]
         backend, threads = key[KEY.index("backend")], key[KEY.index("threads")]
+        # The first records lack it.
+        first = f"{ours['first_frame']:.0f}" if "first_frame" in ours else "–"
         ratios[f"{backend} with {threads}"].append(ratio)
         lines.append(f"| {key[KEY.index('stream_id')]} | {backend} | {threads} "
                      f"| {ours['fps']:.0f} / {other['fps']:.0f} "
-                     f"| {ratio:.0%} | {ours['cpu']:.1f} / {other['cpu']:.1f} "
+                     f"| {ratio:.0%} | {small(ours['cpu'])} / {small(other['cpu'])} "
                      f"| {ours['memory']:.0f} / {other['memory']:.0f} | {ours['delay']:.0f} "
-                     f"| {ours['latency_p95']:.1f} / {ours['latency_p99']:.1f} |")
+                     f"| {ours['latency_p95']:.1f} / {ours['latency_p99']:.1f} | {first} |")
     means = ", ".join(f"{geometric_mean(v):.0%} for {k}" for k, v in ratios.items())
     return "\n".join(lines) + f"\n\nMean speed relative to FFmpeg by backend and threads: {means}."
 

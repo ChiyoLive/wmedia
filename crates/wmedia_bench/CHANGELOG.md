@@ -5,6 +5,8 @@ Changes that break commands, file formats or measuring rules of this harness. It
 ## 2026-12-25
 
 - `decode.py report` compares each stream, backend and thread count with its own last record. Before it took the record before as a whole, which can be one of another backend. The output says how many points have an earlier record.
+- `decode.py speed` measures a GPU with two lengths of each stream. `fps` and `cpu` no longer contain the time to start. The GPU records of the old rule are gone. Software is measured as before.
+- New metric `first_frame`. The driver prints it as `first_frame_ms`.
 
 ## 2026-12-24
 

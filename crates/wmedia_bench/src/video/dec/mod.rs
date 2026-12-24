@@ -128,6 +128,8 @@ struct Report {
     delay: usize,
     /// From submitting a packet to receiving its picture, sorted.
     latency: Vec<Duration>,
+    /// From opening the decoder to the first picture.
+    first_frame: Duration,
     elapsed: Duration,
     unsupported: Option<Feature>,
 }
@@ -159,6 +161,7 @@ impl Report {
         eprintln!("size={w}x{h}");
         eprintln!("damaged={}", self.damaged);
         eprintln!("seconds={:.6}", self.elapsed.as_secs_f64());
+        eprintln!("first_frame_ms={:.3}", self.first_frame.as_secs_f64() * 1e3);
         eprintln!("delay_packets={}", self.delay);
         eprintln!("latency_p95_ms={:.3}", self.percentile(95));
         eprintln!("latency_p99_ms={:.3}", self.percentile(99));
@@ -169,6 +172,7 @@ impl Report {
 }
 
 struct Player<C: Codec> {
+    start: Instant,
     decoder: C::Decoder,
     stream: Arc<StreamDesc<Video>>,
     submitted: Vec<Instant>,
@@ -177,9 +181,11 @@ struct Player<C: Codec> {
 
 impl<C: Codec> Player<C> {
     fn new(codec: &C, threads: usize) -> Result<Self> {
+        let start = Instant::now();
         let mut decoder = codec.open(threads)?;
         decoder.set_waker(&Waker::from(Arc::new(Unpark(std::thread::current()))));
         Ok(Self {
+            start,
             decoder,
             stream: Arc::new(StreamDesc {
                 // The parameter sets in the stream have the real size.
@@ -219,6 +225,9 @@ impl<C: Codec> Player<C> {
         loop {
             let pending = match self.decoder.receive()? {
                 Output::Ready(frame) => {
+                    if self.report.frames == 0 {
+                        self.report.first_frame = self.start.elapsed();
+                    }
                     self.report.add(&frame, &self.submitted)?;
                     picture(&frame)?;
                     continue;
@@ -265,8 +274,8 @@ impl<C: Codec> Player<C> {
         }
     }
 
-    fn end(mut self, start: Instant) -> Report {
-        self.report.elapsed = start.elapsed();
+    fn end(mut self) -> Report {
+        self.report.elapsed = self.start.elapsed();
         self.report.latency.sort_unstable();
         self.report
     }
@@ -278,7 +287,6 @@ fn decode<C: Codec>(
     threads: usize,
     mut picture: impl FnMut(&mut C, &<C::Decoder as Decoder>::Frame) -> Result<()>,
 ) -> Result<Report> {
-    let start = Instant::now();
     let mut player = Player::<C>::new(codec, threads)?;
     let packets = C::packets(path)?.map(|data| Ok(data?));
     let picture = |frame: &_| picture(codec, frame);
@@ -293,7 +301,7 @@ fn decode<C: Codec>(
     if player.report.latency.len() != player.report.frames {
         return Err("a picture has no PTS".into());
     }
-    Ok(player.end(start))
+    Ok(player.end())
 }
 
 /// The first difference in words, if there is one.
@@ -345,7 +353,6 @@ fn damage<C: Codec>(codec: &C, stream: &Path, mut seed: u32, threads: usize) -> 
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (seed >> 8) as usize % limit.max(1)
     };
-    let start = Instant::now();
     let mut player = Player::<C>::new(codec, threads)?;
     let mut bytes = 0;
     let packets = C::packets(stream)?.map_while(|data| {
@@ -372,7 +379,7 @@ fn damage<C: Codec>(codec: &C, stream: &Path, mut seed: u32, threads: usize) -> 
     });
     // Any error is fine here.
     player.play(packets, |_| Ok(()), |_, _| Ok(ControlFlow::Continue(())))?;
-    Ok(player.end(start))
+    Ok(player.end())
 }
 
 /// What to do with a stream.
