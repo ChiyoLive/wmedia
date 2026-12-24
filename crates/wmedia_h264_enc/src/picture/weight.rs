@@ -1,6 +1,31 @@
 //! Exposure compensation for P slices. Only the recent reference is
 //! weighted. Estimate each component independently in its own sample grid.
-use super::{Luma16, Picture, Plane, PredictionWeight, motion};
+use super::{Luma16, Picture, Plane, motion};
+
+/// Explicit prediction for one component. Apply to interpolated reference
+/// samples before adding the decoded residual.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PredictionWeight {
+    /// Gain in units of 1/64.
+    pub scale: i8,
+    /// Signed adjustment after scaling and rounding.
+    pub offset: i8,
+}
+
+impl PredictionWeight {
+    /// Unweighted prediction.
+    pub const IDENTITY: Self = Self {
+        scale: 64,
+        offset: 0,
+    };
+
+    /// Apply the specified gain, rounding and saturation (H.264 §8.4.2.3).
+    #[inline]
+    pub fn apply(self, sample: u8) -> u8 {
+        let scaled = (i32::from(self.scale) * i32::from(sample) + 32) >> 6;
+        (scaled + i32::from(self.offset)).clamp(0, 255) as u8
+    }
+}
 
 impl Picture {
     pub(crate) fn estimate_weights(
@@ -101,6 +126,14 @@ fn fit(pairs: &[(u8, u8); 1024]) -> PredictionWeight {
         }
     }
     best
+}
+
+#[test]
+fn weights_round_and_saturate() {
+    let weight = |scale, offset| PredictionWeight { scale, offset };
+    assert_eq!(weight(64, -7).apply(4), 0);
+    assert_eq!(weight(96, 3).apply(7), 14);
+    assert_eq!(weight(96, 3).apply(210), 255);
 }
 
 #[test]

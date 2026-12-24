@@ -1,6 +1,9 @@
 //! Session-wide picture identities. Pixel storage is sharded by slice.
 //! Only completed, budget-approved reference pictures advance the slots.
-use super::{EncodingMode, Error, H264Encoder, Slice, Vbv};
+use super::{
+    EncodingMode, Error, H264Encoder, Vbv,
+    headers::{AnchorGaps, Slice},
+};
 use wmedia_core::ColorTags;
 
 /// Maximum short-term P search depth. Independent of the disposable B limit.
@@ -118,13 +121,11 @@ impl Dpb {
         )
     }
 
-    pub fn pyramid_role(&self, kind: Slice, dual: bool) -> Option<wmedia_h264::PyramidRole> {
-        matches!(kind, Slice::Predicted(_) | Slice::Disposable(_)).then_some(
-            wmedia_h264::PyramidRole::Anchor {
-                recent_gap: 1 + u8::from(self.after_recent),
-                older_gap: dual.then_some(1 + u8::from(self.between)),
-            },
-        )
+    pub fn anchor_gaps(&self, kind: Slice, dual: bool) -> Option<AnchorGaps> {
+        matches!(kind, Slice::Predicted(_) | Slice::Disposable(_)).then_some(AnchorGaps {
+            recent: 1 + u8::from(self.after_recent),
+            older: dual.then_some(1 + u8::from(self.between)),
+        })
     }
 
     pub fn commit_middle(&mut self) {
@@ -268,10 +269,9 @@ impl H264Encoder {
         {
             v.bitrate = v.bitrate.max(next);
         }
-        let sets =
-            super::ParameterSets::tagged(self.stream.media, self.period, layout, vbv, color)?;
-        self.level_max_bitrate = sets.max_bitrate();
+        let sets = layout.sets(self.stream.media, self.period, vbv, color)?;
         self.stream = super::StreamDesc::for_codec::<super::H264>(&sets, self.stream.time_base);
+        self.sets = sets.into();
         self.layout = layout;
         self.color = color;
         Ok(())
@@ -388,13 +388,13 @@ fn consecutive_midpoints_advance_frame_num_but_not_anchor_parity() {
         dpb.commit_middle();
         assert_eq!(dpb.recent_even, i % 2 == 0);
         if i >= 2 {
-            assert!(matches!(
-                dpb.pyramid_role(Slice::Predicted(1), true),
-                Some(wmedia_h264::PyramidRole::Anchor {
-                    recent_gap: 2,
-                    older_gap: Some(2)
+            assert_eq!(
+                dpb.anchor_gaps(Slice::Predicted(1), true),
+                Some(AnchorGaps {
+                    recent: 2,
+                    older: Some(2)
                 })
-            ));
+            );
         }
     }
     dpb.commit(PictureId(0), 0);

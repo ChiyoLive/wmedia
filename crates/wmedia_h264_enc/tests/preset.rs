@@ -2,7 +2,7 @@
 use wmedia_core::{
     ColorTags, Encoder, Frame, FramePool, Output, Session, TimeBase, Timestamp, Video, Yuv420p,
 };
-use wmedia_h264::{BaselineInfo, nal};
+use wmedia_h264::{Sps, nal};
 use wmedia_h264_enc::{EncodingMode, Error, H264Encoder, RateControl, Tuning, Vbv};
 
 const W: usize = 320;
@@ -159,26 +159,26 @@ fn colour_tags_survive_layout_changes_and_reset() {
             .into_iter()
             .find(|n| n[0] & 31 == 7)
             .unwrap();
-        BaselineInfo::read(sps).unwrap()
+        Sps::read(sps).unwrap()
     };
     for mode in MODES {
         let mut e = open(mode, 1);
-        assert_eq!(parse(&e.stream().codec.init_data).color, None);
+        assert_eq!(parse(&e.stream().codec.init_data).color(), None);
         e.set_color(Some(ColorTags::BT709)).unwrap();
         assert_eq!(e.color(), Some(ColorTags::BT709));
         let info = parse(&e.stream().codec.init_data);
-        assert_eq!(info.color, Some(ColorTags::BT709));
-        assert_eq!(info.interval, Some(base()));
+        assert_eq!(info.color(), Some(ColorTags::BT709));
+        assert_eq!(info.interval(), Some(base()));
         // Reordering publishes another layout and must keep the tags.
         if mode != EncodingMode::ZeroLatency {
             e.set_b_pyramid(false).unwrap();
             assert_eq!(
-                parse(&e.stream().codec.init_data).color,
+                parse(&e.stream().codec.init_data).color(),
                 Some(ColorTags::BT709)
             );
             e.set_b_pyramid(true).unwrap();
         }
-        assert_eq!(parse(&encode(&mut e)).color, Some(ColorTags::BT709));
+        assert_eq!(parse(&encode(&mut e)).color(), Some(ColorTags::BT709));
         assert_eq!(e.set_color(None), Err(Error::Range));
         e.reset().unwrap();
         assert_eq!(e.color(), Some(ColorTags::BT709));

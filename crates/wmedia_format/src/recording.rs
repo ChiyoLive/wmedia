@@ -173,14 +173,14 @@ impl Recording {
                 }
                 let avc =
                     AvcConfig::new(&stream.codec.init_data).map_err(|_| MuxError::Unsupported)?;
-                if avc.info().size != stream.media {
+                if avc.sps().size() != Some(stream.media) {
                     return Err(MuxError::Unsupported);
                 }
                 let config = avc.record();
                 if self.kind == Container::Flv {
                     out = flv::header(&config, self.audio.as_deref())?;
                 }
-                let entry = mp4::avc_entry(stream.media, &config, avc.info().color)?;
+                let entry = mp4::avc_entry(stream.media, &config, avc.sps().color())?;
                 (Some(avc), entry)
             };
             let movie = mp4::Movie::new(stream, &entry, self.audio.as_deref())?;
@@ -214,7 +214,7 @@ impl Recording {
             None => state
                 .avc
                 .as_ref()
-                .and_then(|avc| avc.info().interval)
+                .and_then(|avc| avc.sps().interval())
                 .and_then(|interval| {
                     let unit = TimeBase::new(1, d)?;
                     u32::try_from(interval.rescale(1, unit, Rounding::Nearest)?).ok()

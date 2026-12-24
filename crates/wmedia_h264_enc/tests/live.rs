@@ -367,7 +367,7 @@ fn main_profile_and_packet_conversion_survive_reset() {
     let mut enc = H264Encoder::with_tools(size(), tb, tb, 60, RateControl::Cqp(28), tools).unwrap();
     let config = AvcConfig::new(&enc.stream().codec.init_data).unwrap();
     assert_eq!(config.record()[1], 77);
-    assert_eq!(config.info().size, size());
+    assert_eq!(config.sps().size(), Some(size()));
     let mut pool = FramePool::new(size(), 1).unwrap();
     let mut idr = None;
     for _ in 0..2 {
@@ -693,10 +693,7 @@ fn level_limits_apply_to_immediate_and_queued_bitrate_changes() {
         enc.set_encoding_mode(mode).unwrap();
         let stream = enc.stream().clone();
         assert_eq!(
-            AvcConfig::new(&stream.codec.init_data)
-                .unwrap()
-                .info()
-                .level_idc,
+            AvcConfig::new(&stream.codec.init_data).unwrap().sps().level,
             12
         );
         enc.set_bitrate(384_000).unwrap();
@@ -737,8 +734,8 @@ fn layout_changes_cover_dpb_and_pending_vbv_requests() {
     let level = |enc: &H264Encoder| {
         AvcConfig::new(&enc.stream().codec.init_data)
             .unwrap()
-            .info()
-            .level_idc
+            .sps()
+            .level
     };
     enc.set_encoding_mode(EncodingMode::Recording).unwrap();
     enc.set_max_b_frames(3).unwrap();

@@ -3,6 +3,7 @@
 //! spends rate credit. A worker never waits for another picture to finish.
 
 use super::{Inputs, Job, Layout, Plan, Work};
+use crate::headers::Slice;
 use crate::{
     Branch, Error, Picture, References,
     lookahead::OwnedMotion,
@@ -17,13 +18,14 @@ use std::{
 use wmedia_core::{
     Bytes, Frame, Packet, PacketFlags, PacketTiming, Plane, StreamDesc, Video, Yuv420p,
 };
-use wmedia_h264::Slice;
+use wmedia_h264::ParameterSets;
 
 struct Task {
     input: Arc<Input>,
     job: Job,
     refs: ReferencesInUse,
     stream: Arc<StreamDesc<Video>>,
+    sets: Arc<ParameterSets>,
 }
 
 // Resolve the graph on a panicking worker too. The caller sees a codec
@@ -246,7 +248,12 @@ impl Node {
         for i in 0..self.bands.len() {
             self.band(i)?;
         }
-        let payload = super::Payload::collect(self.completed(), task.job, task.input.retry.merge)?;
+        let payload = super::Payload::collect(
+            self.completed(),
+            &task.sets,
+            task.job,
+            task.input.retry.merge,
+        )?;
         let prefix: &[u8] = if matches!(task.job.kind, Slice::Idr(_)) {
             &task.stream.codec.init_data
         } else {
@@ -351,6 +358,7 @@ impl Task {
         let frame = self.input.source.view();
         let path = self.input.path.as_ref().map(|p| p.view());
         let plan = Plan {
+            sets: &self.sets,
             frame: &frame,
             activity: &self.input.activity,
             path: path.as_ref(),
@@ -511,6 +519,7 @@ pub(crate) struct Pipeline {
     pub depth: usize,
     pub pool: Arc<ThreadPool>,
     stream: Arc<StreamDesc<Video>>,
+    sets: Arc<ParameterSets>,
     buffers: Arc<[Storage]>,
     waiting: VecDeque<Pending>,
     planned: Pictures,
@@ -525,6 +534,7 @@ impl Pipeline {
             depth,
             pool,
             stream: encoder.stream.clone(),
+            sets: encoder.sets.clone(),
             buffers: encoder
                 .bands
                 .iter()
@@ -604,6 +614,7 @@ impl Pipeline {
             refs: parents,
             input: input.clone(),
             stream: self.stream.clone(),
+            sets: self.sets.clone(),
         };
         Node::schedule(self.pool.clone(), self.buffers.clone(), task)
     }

@@ -8,7 +8,7 @@ use std::task::{Wake, Waker};
 use std::time::{Duration, Instant};
 use wmedia_core::{AnyFrame, Bytes, Chroma, ColorTags, SharedPlane, SubmitError};
 use wmedia_format::{Container, Recording};
-use wmedia_h264::{BaselineInfo, nal};
+use wmedia_h264::{Sps, nal};
 
 /// Red, green, blue and grey quarters.
 pub(super) const COLORS: [[u8; 3]; 4] =
@@ -298,7 +298,7 @@ fn picture_size_changes_with_a_new_stream_description() {
         };
         assert_eq!(packet.stream.media, media);
         let sets = nal::split_annex_b(&packet.stream.codec.init_data).unwrap();
-        assert_eq!(BaselineInfo::read(sets[0]).unwrap().size, media);
+        assert_eq!(Sps::read(sets[0]).unwrap().size(), Some(media));
         if n % 5 == 0 {
             // The description is what the stream carries.
             let units = nal::split_annex_b(&packet.data).unwrap();

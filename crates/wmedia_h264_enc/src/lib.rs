@@ -4,6 +4,8 @@
 mod dpb;
 pub use dpb::PReferences;
 use dpb::{PictureId, References};
+mod headers;
+use headers::{Layout, Slice};
 mod lookahead;
 pub use lookahead::{EncodingMode, InputAnalyzer, PreparedFrame};
 mod picture;
@@ -24,7 +26,7 @@ use wmedia_core::{
     StreamDesc, SubmitError, TimeBase, Video, Yuv420p,
 };
 pub use wmedia_h264::{Error, Vbv};
-use wmedia_h264::{H264, Layout, ParameterSets, Slice};
+use wmedia_h264::{H264, ParameterSets};
 
 /// Backwards-compatible name for the P0 intra-only constructor.
 pub type IntraEncoder = H264Encoder;
@@ -56,6 +58,8 @@ pub struct CodingTools {
 /// Progressive H.264 encoder. Defaults to immediate IDR/P output.
 pub struct H264Encoder {
     stream: Arc<StreamDesc<Video>>,
+    // The description of `stream` in the form that slice headers need.
+    sets: Arc<ParameterSets>,
     layout: Layout,
     color: Option<ColorTags>,
     tools: CodingTools,
@@ -67,7 +71,6 @@ pub struct H264Encoder {
     tuning: Tuning,
     feedback: tuning::Feedback,
     rate: rate::Controller,
-    level_max_bitrate: u32,
     filter: bool,
     period: TimeBase,
     dpb: dpb::Dpb,
@@ -226,13 +229,13 @@ impl H264Encoder {
             Entropy::Cavlc => Layout::Baseline,
             Entropy::Cabac => Layout::Main,
         };
-        let sets = ParameterSets::progressive(size, interval, layout, mode.vbv())?;
+        let sets = layout.sets(size, interval, mode.vbv(), None)?;
         Self::open(
             interval,
             keyframe_interval,
             mode,
             tools,
-            (layout, &sets),
+            (layout, sets),
             time_base,
             slices::Band::split(size, slices, false)?,
         )
@@ -255,13 +258,13 @@ impl H264Encoder {
         if tools.entropy != Entropy::Cabac {
             return Err(Error::Range);
         }
-        let sets = ParameterSets::progressive(size, interval, Layout::High, mode.vbv())?;
+        let sets = Layout::High.sets(size, interval, mode.vbv(), None)?;
         Self::open(
             interval,
             keyframe_interval,
             mode,
             tools,
-            (Layout::High, &sets),
+            (Layout::High, sets),
             time_base,
             slices::Band::split(size, slices, true)?,
         )
@@ -272,7 +275,7 @@ impl H264Encoder {
         keyframe_interval: u32,
         mode: RateControl,
         tools: CodingTools,
-        (layout, sets): (Layout, &ParameterSets),
+        (layout, sets): (Layout, ParameterSets),
         time_base: TimeBase,
         bands: Vec<slices::Band>,
     ) -> Result<Self, Error> {
@@ -286,10 +289,10 @@ impl H264Encoder {
             tuning: Tuning::default(),
             feedback: Default::default(),
             rate: rate::Controller::new(mode, interval)?,
-            stream: StreamDesc::for_codec::<H264>(sets, time_base),
+            stream: StreamDesc::for_codec::<H264>(&sets, time_base),
+            sets: Arc::new(sets),
             layout,
             color: None,
-            level_max_bitrate: sets.max_bitrate(),
             bands,
             executor: slices::Executor::default(),
             joined: OnceLock::new(),
@@ -429,7 +432,12 @@ impl H264Encoder {
     /// A target above the published level returns [Error::Range] without
     /// changing an earlier request. Open a new stream for a higher level.
     pub fn set_bitrate(&mut self, bits_per_second: u32) -> Result<(), Error> {
-        if bits_per_second > self.level_max_bitrate {
+        if self
+            .sets
+            .sps()
+            .max_bitrate()
+            .is_none_or(|most| bits_per_second > most)
+        {
             return Err(Error::Range);
         }
         if let Some(queue) = &mut self.lookahead {
@@ -574,9 +582,9 @@ impl H264Encoder {
                 _ => [left, right],
             });
         }
-        let role = if self.pyramid {
+        let gaps = if self.pyramid {
             self.dpb
-                .pyramid_role(kind, references == References::History(1))
+                .anchor_gaps(kind, references == References::History(1))
         } else {
             None
         };
@@ -678,7 +686,7 @@ impl H264Encoder {
                 weighted_p: self.weighted_p,
                 references,
                 branch,
-                role,
+                gaps,
                 kind,
                 anchor_spans: self.dpb.anchor_spans(picture),
                 poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
@@ -711,6 +719,7 @@ impl H264Encoder {
                 split,
             };
             let plan = slices::Plan {
+                sets: &self.sets,
                 frame: &coding_view,
                 activity,
                 path,
@@ -793,6 +802,7 @@ impl H264Encoder {
             if let Trial::Complete { all_skip } = trial {
                 let payload = slices::Payload::collect(
                     bands.iter().map(|b| &b.work),
+                    &self.sets,
                     job,
                     self.tuning.merge_skipped_slices,
                 )?;

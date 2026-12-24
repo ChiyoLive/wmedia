@@ -2,7 +2,7 @@
 //! and the effect is checked where the stream or the report shows it.
 use super::*;
 use wmedia_core::ColorTags;
-use wmedia_h264::{BaselineInfo, bits::BitReader, nal};
+use wmedia_h264::{Sps, bits::BitReader, nal};
 
 /// What one run produced.
 struct Seen {
@@ -726,9 +726,9 @@ fn header_cases() -> Vec<Case> {
                 });
             },
             |s| {
-                let info = BaselineInfo::read(&s.sps).unwrap();
+                let info = Sps::read(&s.sps).unwrap();
                 assert_eq!(
-                    info.color,
+                    info.color(),
                     Some(ColorTags {
                         full_range: true,
                         ..ColorTags::BT709
@@ -744,12 +744,7 @@ fn header_cases() -> Vec<Case> {
                 c.vui.bitstream_restriction = true;
                 c.vui.timing = Some((1, 100));
             },
-            |s| {
-                assert_eq!(
-                    BaselineInfo::read(&s.sps).unwrap().interval,
-                    TimeBase::new(1, 50)
-                )
-            },
+            |s| assert_eq!(Sps::read(&s.sps).unwrap().interval(), TimeBase::new(1, 50)),
         ),
         case(
             "repeated parameter sets",

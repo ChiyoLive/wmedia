@@ -1,9 +1,13 @@
 //! Each band owns its entropy state, neighbours and active reference buffers.
 //! Only complete, budget-approved access units advance the reference pictures.
-use crate::{CodingTools, Entropy, Error, Picture, References, Trial};
+use crate::{
+    CodingTools, Entropy, Error, Picture, References, Trial,
+    headers::{AnchorGaps, Slice},
+    picture::PredictionWeight,
+};
 use std::borrow::Cow;
 use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
-use wmedia_h264::{Slice, bits::BitWriter, independent_header, progressive_header};
+use wmedia_h264::{ParameterSets, bits::BitWriter};
 
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
 pub(crate) mod frames;
@@ -78,6 +82,7 @@ struct Inputs<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct Plan<'a> {
+    pub sets: &'a ParameterSets,
     pub activity: &'a [crate::picture::Activity],
     pub following_b: Option<&'a wmedia_core::Frame<Yuv420p>>,
     pub repeated: &'a [bool],
@@ -95,7 +100,7 @@ pub(super) struct Job {
     pub weighted_p: bool,
     pub references: References,
     pub branch: crate::Branch,
-    pub role: Option<wmedia_h264::PyramidRole>,
+    pub gaps: Option<AnchorGaps>,
     pub kind: Slice,
     pub poc: Option<u8>,
     pub anchor_spans: [u8; 4],
@@ -156,68 +161,6 @@ impl Job {
             [3, 1] => Some(192),
             _ => None,
         }
-    }
-
-    fn header(
-        &self,
-        writer: &mut BitWriter,
-        first: u32,
-        initial: u8,
-        weight: [wmedia_h264::PredictionWeight; 3],
-    ) -> Result<(), Error> {
-        let cabac = self.tools.entropy == Entropy::Cabac;
-        if let Some(role) = self.role {
-            wmedia_h264::pyramid_header(
-                writer,
-                self.kind,
-                initial,
-                first,
-                self.split,
-                self.poc.ok_or(Error::Range)?,
-                role,
-            )?;
-        } else if self.weighted_p && matches!(self.kind, Slice::Predicted(_) | Slice::Disposable(_))
-        {
-            let mut weights = [[wmedia_h264::PredictionWeight::IDENTITY; 3]; 4];
-            weights[0] = weight;
-            let count = match self.references {
-                References::History(n) => n,
-                _ => 0,
-            };
-            wmedia_h264::weighted_p_header(
-                writer,
-                self.kind,
-                initial,
-                first,
-                self.split,
-                self.poc.ok_or(Error::Range)?,
-                &weights[..=count],
-            )?;
-        } else if let (References::History(1), Slice::Predicted(num)) = (self.references, self.kind)
-        {
-            wmedia_h264::two_reference_p_header(writer, num, initial, first, self.split, self.poc)?;
-        } else if let Slice::Bidirectional(num) = self.kind {
-            wmedia_h264::BSlice {
-                temporal_direct: self.temporal_scale().is_some(),
-                reference: self.branch == crate::Branch::Middle,
-                deblock: self.b_prediction.deblock,
-            }
-            .header(
-                writer,
-                num,
-                initial,
-                first,
-                self.split,
-                self.poc.ok_or(Error::Range)?,
-            )?;
-        } else if let Some(poc) = self.poc {
-            wmedia_h264::reordered_header(writer, self.kind, initial, first, self.split, poc)?;
-        } else if self.split {
-            independent_header(writer, self.kind, initial, cabac, first)?;
-        } else {
-            progressive_header(writer, self.kind, initial, self.filter, cabac)?;
-        }
-        Ok(())
     }
 }
 
@@ -451,7 +394,7 @@ impl Inputs<'_> {
                         && p.cadence_min_change.is_none()
                 });
             }
-            current.weights = [wmedia_h264::PredictionWeight::IDENTITY; 3];
+            current.weights = [PredictionWeight::IDENTITY; 3];
             if !b && let Some(r) = reference {
                 current.prepare_motion(planes[0], r, job.stationary);
                 if job.weighted_p && current.recording_rdo {
@@ -497,7 +440,13 @@ impl Inputs<'_> {
         // Inactive slots can still hold allocations from the preceding GOP.
         history[count..].fill(None);
         let initial = current.slice_qp(job);
-        job.header(&mut writer, layout.first, initial, current.weights)?;
+        job.header(
+            &mut writer,
+            plan.sets,
+            layout.first,
+            initial,
+            current.weights,
+        )?;
         #[cfg(feature = "residual-stats")]
         current.reset_search_stats();
         let trial = if b {
@@ -578,6 +527,7 @@ impl<'a> Payload<'a> {
 
     pub fn collect(
         bands: impl ExactSizeIterator<Item = &'a Work>,
+        sets: &ParameterSets,
         job: Job,
         merge: bool,
     ) -> Result<Self, Error> {
@@ -606,7 +556,7 @@ impl<'a> Payload<'a> {
                     let count = rows * size.width.get().div_ceil(16);
                     let mut w = BitWriter::with_buffer(Vec::new());
                     let qp = first.current.slice_qp(job);
-                    job.header(&mut w, first.layout.first, qp, first.current.weights)?;
+                    job.header(&mut w, sets, first.layout.first, qp, first.current.weights)?;
                     match job.tools.entropy {
                         Entropy::Cavlc => w.ue(count),
                         Entropy::Cabac => crate::picture::write_skips(&mut w, qp, count),

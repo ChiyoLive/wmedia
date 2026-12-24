@@ -1634,7 +1634,8 @@ fn main() -> Result<()> {
     if frames == 0 {
         return Err("frame count must be positive".into());
     }
-    wmedia_h264::ParameterSets::baseline(size, interval)?;
+    // Refuse sizes and rates outside the supported levels before creating files.
+    H264Encoder::new(size, interval, interval, 26)?;
     let input = args.get(5).map(Path::new);
     if direct && input.is_none() {
         return Err("--encode-only requires an I420 input file".into());
