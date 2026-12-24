@@ -1,6 +1,7 @@
-"""Frozen regression coverage and timing order for bit-exact optimizations."""
-from contextlib import redirect_stdout
+"""Timing order, stream checks and ratios when comparing two encoder builds."""
+from contextlib import redirect_stderr, redirect_stdout
 import csv
+from fractions import Fraction
 from io import StringIO
 import os
 from pathlib import Path
@@ -10,51 +11,89 @@ from unittest.mock import patch
 
 import compare_builds as compare
 
+SPEED = {"x264": 200.0, "old": 100.0, "new": 110.0}
+
 
 class CompareBuildsTests(unittest.TestCase):
-    def test_ladder_includes_cropped_720p_in_the_lower_rate_group(self):
-        for height in (716, 720):
-            self.assertEqual(compare.ladder("live", height),
-                             [1_000_000, 2_000_000, 4_000_000, 8_000_000])
-        self.assertEqual(compare.ladder("live", 1080),
-                         [2_000_000, 4_000_000, 8_000_000, 16_000_000])
-        self.assertEqual(compare.ladder("recording", 716), [22, 27, 32, 37])
+    def run_main(self, *options, stream=lambda build, call: build, clips=compare.CLIPS):
+        """Replace the encoders. `stream` maps a build and call number to a stream hash."""
+        self.calls = []
+        self.envs = []
 
-    def test_quality_control_requires_all_24_unique_points_per_track(self):
-        for mode, path in compare.QUALITY.items():
-            with path.open() as file:
-                rows = [r for r in csv.DictReader(file) if r["side"] == "wmedia"]
-            self.assertEqual(len(compare.verified(mode, rows)), 24)
-            for invalid in [rows[1:], rows + rows[:1], [dict(rows[0], sha256=""), *rows[1:]]]:
-                with self.assertRaises(ValueError):
-                    compare.verified(mode, invalid)
+        def measure(args, src, height, point, ours, pair, **kwargs):
+            build = args.encoder.name if ours else "x264"
+            self.calls.append((args.mode, build))
+            self.envs.append(args.encoder_env)
+            row = dict.fromkeys(compare.tracks.AUDITED_HEADER, 1)
+            row.update(mode=args.mode, clip=src.stem, point=point, pair=pair,
+                       wall_fps=SPEED[build], sha256=stream(build, len(self.calls)))
+            return list(row.values())
 
-    def test_alternates_builds_and_rejects_a_changed_packet_stream(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {"WMEDIA_CORPUS_DIR": tmp}, clear=True):
-            a, b = (Path(tmp) / name for name in ["old", "new"])
-            a.touch()
-            b.touch()
-            clips = [(Path(name + ".yuv"), 1280, 720, 60, 120) if name.endswith("720")
-                     else (Path(name + ".yuv"), 1920, 1080, 60, 120)
-                     for name in sorted(compare.CLIPS)]
-            with compare.QUALITY["live"].open() as file:
-                hashes = compare.verified("live", csv.DictReader(file))
-            builds = []
-
-            def measure(args, src, height, point, ours, pair, **kwargs):
-                builds.append(args.encoder)
-                self.assertEqual(os.environ["WMEDIA_BENCH_VBV_SKIP"], "25,46,96")
-                return ["live", src.stem, point, "wmedia", pair, *([1] * 12),
-                        hashes[src.stem, point]]
-
-            with (patch("sys.argv", ["compare", str(a), str(b), "--mode", "live"]),
-                  patch.object(compare.tracks, "locked_inputs", return_value=clips),
+            builds = [Path(tmp) / name for name in ("old", "new")]
+            for path in builds:
+                path.touch()
+            sources = [(Path(name + ".yuv"), 1280, 720, Fraction(60), 120) for name in sorted(clips)]
+            with (patch("sys.argv", ["compare", *map(str, builds), *options]),
+                  patch.object(compare.tracks, "locked_inputs", return_value=sources) as inputs,
+                  patch.object(compare.tracks, "check_control_version"),
                   patch.object(compare.tracks, "measure", side_effect=measure),
-                  redirect_stdout(StringIO()) as output):
-                compare.main()
-                self.assertEqual(builds, [a, b, b, a, a, b] * 6)
-                self.assertEqual(len(output.getvalue().splitlines()), 37)
-                hashes = dict.fromkeys(hashes, "bad stream")
-                with self.assertRaisesRegex(ValueError, "stream mismatch"):
+                  redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err):
+                try:
                     compare.main()
-                self.assertNotIn("WMEDIA_BENCH_VBV_SKIP", os.environ)
+                finally:
+                    self.inputs, self.out, self.err = inputs, out.getvalue(), err.getvalue()
+        return list(csv.DictReader(StringIO(self.out)))
+
+    def test_alternates_x264_and_both_builds_with_the_frozen_preset(self):
+        rows = self.run_main("--mode", "live", "--workers", "6")
+        order = ["x264", "old", "new", "new", "old", "x264", "x264", "old", "new"]
+        self.assertEqual([b for _, b in self.calls], order * 6)
+        self.assertEqual([r["build"] for r in rows[:3]], ["x264", "control", "candidate"])
+        self.assertEqual(self.inputs.call_args.args[2], compare.CLIPS)
+        with patch.dict(os.environ, {}, clear=True):
+            _, preset = compare.tracks.preset("mac-dev4", "live")
+        for env in self.envs:
+            self.assertLessEqual(preset.items(), env.items())
+            self.assertEqual((env["WMEDIA_BENCH_WORKERS"], env["WMEDIA_BENCH_SLICES"]), ("6", "6"))
+
+    def test_zero_latency_and_no_reference_time_only_the_builds(self):
+        self.run_main("--no-reference", "--rounds", "2")
+        self.assertEqual({m for m, _ in self.calls}, set(compare.tracks.MODES))
+        self.assertNotIn("x264", {b for _, b in self.calls})
+        self.run_main("--mode", "zero")
+        self.assertNotIn("x264", {b for _, b in self.calls})
+
+    def test_reports_ratios_of_medians(self):
+        self.run_main("--mode", "recording", "--clip", "camera720", clips={"camera720"})
+        last = self.err.splitlines()[-1]
+        self.assertEqual(last, "recording geomean of 1 candidate/control=1.100 "
+                               "control/x264=0.500 candidate/x264=0.550")
+
+    def test_changed_streams_fail_only_when_identity_is_required(self):
+        self.run_main("--mode", "live")
+        self.assertIn("streams=differ", self.err)
+        with self.assertRaisesRegex(ValueError, "streams differ"):
+            self.run_main("--mode", "live", "--identical")
+        # x264 may vary between runs and never takes part in the check.
+        self.run_main("--mode", "live", "--identical",
+                      stream=lambda build, call: call if build == "x264" else "same")
+        self.assertNotIn("streams=differ", self.err)
+
+    def test_rejects_a_build_whose_stream_changes_between_rounds(self):
+        with self.assertRaisesRegex(ValueError, "unstable stream from control"):
+            self.run_main("--mode", "live", stream=lambda build, call: call if build == "old" else build)
+
+    def test_rejects_missing_clips_and_the_same_build_twice(self):
+        with self.assertRaises(SystemExit):
+            self.run_main("--clip", "camera720", "--clip", "absent", clips={"camera720"})
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "build"
+            path.touch()
+            with (patch("sys.argv", ["compare", str(path), str(path)]),
+                  redirect_stderr(StringIO()), self.assertRaises(SystemExit)):
+                compare.main()
+
+
+if __name__ == "__main__":
+    unittest.main()

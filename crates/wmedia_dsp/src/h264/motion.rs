@@ -135,6 +135,7 @@ type Pixels8 = [[u8; 8]; 8];
 type Intra8Angles = fn(&Pixels8, [u8; 16], [u8; 8], u8, u8, u32) -> (u32, u8, Pixels8);
 type Intra8Satd = fn(&Pixels8, [u8; 8], [u8; 8], u8) -> [u32; 3];
 type AxialCosts = fn(Plane8<'_>, Window<'_>) -> [u16; 13];
+type QuadrantMoments = fn(Plane8<'_>, Plane8<'_>) -> [[u32; 5]; 4];
 
 /// Function table selected once when opening an encoder. Kernels operate on
 /// validated blocks, without indirect calls inside the pixel loop.
@@ -150,6 +151,7 @@ pub struct DspFns {
     variance: fn(Plane8<'_>) -> u32,
     gradients: fn(&Luma16, &Luma16, bool) -> [[i32; 5]; 4],
     quadrant_variance: fn(Plane8<'_>) -> [u32; 4],
+    quadrant_moments: QuadrantMoments,
     luma8_variance: fn(&Luma16, usize) -> u32,
     luma_cross: Option<fn(Window<'_>, &mut [Luma16; 5]) -> bool>,
     block_error: Option<BlockError>,
@@ -198,6 +200,7 @@ static SCALAR: DspFns = DspFns {
     variance,
     gradients: gradient_products,
     quadrant_variance,
+    quadrant_moments,
     luma8_variance,
     luma_cross: None,
     block_error: None,
@@ -339,6 +342,25 @@ fn quadrant_variance(p: Plane8<'_>) -> [u32; 4] {
     })
 }
 
+fn quadrant_moments(a: Plane8<'_>, b: Plane8<'_>) -> [[u32; 5]; 4] {
+    std::array::from_fn(|q| {
+        let (x, y) = (q % 2 * 8, q / 2 * 8);
+        let mut sums = [0; 5];
+        for j in y..(y + 8).min(a.height) {
+            for i in x..(x + 8).min(a.width) {
+                let s = u32::from(a.data[j * a.stride + i]);
+                let r = u32::from(b.data[j * b.stride + i]);
+                sums[0] += s;
+                sums[1] += r;
+                sums[2] += s * s;
+                sums[3] += r * r;
+                sums[4] += s.abs_diff(r).pow(2);
+            }
+        }
+        sums
+    })
+}
+
 fn luma8_variance(src: &Luma16, q: usize) -> u32 {
     let (x, y) = (q % 2 * 8, q / 2 * 8);
     let (mut sum, mut squared) = (0u32, 0u32);
@@ -350,6 +372,37 @@ fn luma8_variance(src: &Luma16, q: usize) -> u32 {
         }
     }
     64 * squared - sum * sum
+}
+
+#[test]
+fn paired_moments_match_unpadded_quadrants() {
+    let a: [u8; 19 * 16] = std::array::from_fn(|i| (i * 137 + i / 5) as u8);
+    let b: [u8; 23 * 16] = std::array::from_fn(|i| (i * 43 + i / 11) as u8);
+    let dsp = DspFns::detect();
+    for w in 1..=16 {
+        for h in 1..=16 {
+            let view = |data, stride| Plane8::new(Plane { data, stride }, w, h).unwrap();
+            let (x, y) = (view(&a[1..], 19), view(&b[3..], 23));
+            assert_eq!(dsp.quadrant_moments(x, y), Some(quadrant_moments(x, y)));
+        }
+    }
+    let full = |data| Plane8::new(Plane { data, stride: 16 }, 16, 16).unwrap();
+    let black = full(&[0; 256]);
+    let white = full(&[255; 256]);
+    assert_eq!(
+        dsp.quadrant_moments(white, black),
+        Some([[16320, 0, 4161600, 0, 4161600]; 4])
+    );
+    let short = Plane8::new(
+        Plane {
+            data: &a,
+            stride: 16,
+        },
+        15,
+        16,
+    )
+    .unwrap();
+    assert_eq!(dsp.quadrant_moments(black, short), None);
 }
 
 #[test]
@@ -380,6 +433,20 @@ fn luma8_variance_matches_the_quadrant_batch() {
 }
 
 impl DspFns {
+    /// For each 8×8 quadrant in raster order, return the sums of source,
+    /// reconstruction, their respective squares and squared differences.
+    /// Only visible samples count. Empty quadrants return zeroes.
+    pub fn quadrant_moments(&self, src: Plane8<'_>, recon: Plane8<'_>) -> Option<[[u32; 5]; 4]> {
+        if src.width > 16
+            || src.height > 16
+            || src.width != recon.width
+            || src.height != recon.height
+        {
+            return None;
+        }
+        Some((self.quadrant_moments)(src, recon))
+    }
+
     /// Population variance of one 8×8 quadrant in raster order, times 4096.
     /// Returns `None` for quadrants outside 0..4.
     #[inline]

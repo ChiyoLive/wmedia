@@ -5,6 +5,7 @@ use std::arch::aarch64::*;
 
 pub(super) static TABLE: DspFns = DspFns {
     gradient,
+    quadrant_moments: super::quadrant_moments,
     forward_block: super::SCALAR.forward_block,
     inverse8: super::SCALAR.inverse8,
     cost_dc,
