@@ -19,7 +19,7 @@ Every point needs at least 90% of the reference throughput on the same machine. 
 * **Threads.** By default both sides may use the whole machine. `--workers N`, `--slices N` and `--x264-threads auto|N` change one setting at a time. The drivers pass the first two to the Rust driver as `WMEDIA_BENCH_WORKERS` and `WMEDIA_BENCH_SLICES`. `--execution fixed4` selects the older protocol with four workers and a 60-frame GOP.
 * **Presets.** `--preset NAME` loads a file from [presets](presets/video/enc/h264). The drivers reject other `WMEDIA_BENCH_*` settings while a preset is active. [mac-dev4](presets/video/enc/h264/mac-dev4.json) is the frozen default of the library and the CLI in all three modes. A test keeps the file equal to `SearchTuning::preset`.
 * **Inputs.** `--split dev` or `--split regression` selects locked clips. Repeat `--clip NAME` to [run only some of them](datasets/README.md#pick-clips-for-a-run). Keep the six final test clips sealed.
-* **Other formats.** `tracks.py --format WIDTHxHEIGHT@FPS` accepts exact rates such as `24000/1001`. The Rust driver takes them directly, for example `wmedia_bench --track live aq 8000000 1280x720@24000/1001 120 input.yuv`. Bare `720` and `1080` mean 60 Hz. Each run replaces the stream and timing files, so use a scratch directory.
+* **Other formats.** `tracks.py --format WIDTHxHEIGHT@FPS` accepts exact rates such as `24000/1001`. The Rust driver takes them directly, for example `wmedia_bench enc h264 track live aq 8000000 1280x720@24000/1001 120 input.yuv`. Bare `720` and `1080` mean 60 Hz. Each run replaces the stream and timing files, so use a scratch directory.
 
 The comparison with [rusty_h264](research/video/enc/protocols/single_slice.md#compare-all-three-tracks-to-rusty_h264) and the [single-slice test](research/video/enc/protocols/single_slice.md) are separate diagnostics.
 
@@ -62,7 +62,7 @@ The last column in `latency.csv` is `slice_qp`, the slice QP after any VBV retri
 
 ## Tuning variables
 
-These overrides apply only to the `--track` command, which logs them to stderr and rejects unknown `WMEDIA_BENCH_*` names. Set them for a single command so a later baseline starts from the defaults. Keep them identical for quality and timing runs.
+These overrides apply only to the `track` command, which logs them to stderr and rejects unknown `WMEDIA_BENCH_*` names. Set them for a single command so a later baseline starts from the defaults. Keep them identical for quality and timing runs.
 
 | Variable | Value |
 |---|---|
@@ -140,8 +140,8 @@ Timed feedback is diagnostic only. `reduced_search_pictures` counts outputs unde
 From the repository root, pass a new directory, even width and height, a positive frame rate (integer or ratio such as `30000/1001`) and a frame count. An optional final argument supplies a packed, planar 8-bit I420 file. The harness reads exactly the requested number of frames from the beginning. Otherwise it generates deterministic moving edges, gradients and texture.
 
 ```sh
-cargo run --release --locked -p wmedia_bench -- target/p0_720 1280 720 60 60
-cargo run --release --locked -p wmedia_bench -- target/p0_1080 1920 1080 60 60
+cargo run --release --locked -p wmedia_bench -- enc h264 compare target/p0_720 1280 720 60 60
+cargo run --release --locked -p wmedia_bench -- enc h264 compare target/p0_1080 1920 1080 60 60
 ```
 
 The output directory must not already exist. Retained data includes the input, two elementary streams per QP, the latest reconstruction and decode scratch files, command and version logs, per-frame timing CSVs, `points.csv` and `bd_rate.csv`. Reserve disk space for at least three uncompressed sequences plus all streams. The log includes an FNV-1a 64-bit input fingerprint for reproducibility.
@@ -151,8 +151,8 @@ The output directory must not already exist. Retained data includes the input, t
 Place `--inter` before the output directory to enable filtered IDR/P coding with a 60-frame GOP. In this mode x264 uses `--keyint 60 --no-scenecut` and its default loop filter. The other settings, verification, measurements and output files follow the protocol below.
 
 ```sh
-cargo run --release --locked -p wmedia_bench -- --inter target/p1_720 1280 720 60 60
-cargo run --release --locked -p wmedia_bench -- --inter target/p1_1080 1920 1080 60 60
+cargo run --release --locked -p wmedia_bench -- enc h264 compare --inter target/p1_720 1280 720 60 60
+cargo run --release --locked -p wmedia_bench -- enc h264 compare --inter target/p1_1080 1920 1080 60 60
 ```
 
 For a supplementary sweep, place `--qps 18,22,26,30,34` immediately before the output directory. Supply at least four strictly increasing integers from 1 through 51. Keep the default sweep alongside any narrower comparison.
@@ -286,8 +286,8 @@ Use `--probe TOOLS QP` in place of `--inter` for a single wmedia measurement. Th
 Use `--inter --tools TOOLS` for a sweep. The x264 control stays on the original Baseline configuration to isolate changes in wmedia. An optional tool set after the input file selects the same configuration for `soak`.
 
 ```sh
-target/release/wmedia_bench --probe modes 30 target/modes30 352 288 30 300 foreman.yuv
-target/release/wmedia_bench --inter --tools aq target/all-tools 352 288 30 300 foreman.yuv
+target/release/wmedia_bench enc h264 compare --probe modes 30 target/modes30 352 288 30 300 foreman.yuv
+target/release/wmedia_bench enc h264 compare --inter --tools aq target/all-tools 352 288 30 300 foreman.yuv
 cargo run --release --locked -p wmedia_bench --example soak -- target/soak-aq foreman.yuv aq
 ```
 
@@ -296,7 +296,7 @@ cargo run --release --locked -p wmedia_bench --example soak -- target/soak-aq fo
 Prefix `--inter --tools aq` or `--probe aq` with `--high N` for N row slices and an equal x264 thread budget. For sweeps, the optional `--preset superfast|veryfast|faster` immediately after the count selects the external reference. The default is veryfast.
 
 ```sh
-target/release/wmedia_bench --high 4 --inter --tools aq --qps 22,27,32,37 target/high 1920 1080 60 120 game1080.yuv
+target/release/wmedia_bench enc h264 compare --high 4 --inter --tools aq --qps 22,27,32,37 target/high 1920 1080 60 120 game1080.yuv
 ```
 
 ### Shared pool and bitrate changes

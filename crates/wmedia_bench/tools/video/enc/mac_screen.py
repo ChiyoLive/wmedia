@@ -24,7 +24,7 @@ def screen(writer, binary, root, out, clip, height):
         for encoder in order:
             if encoder == "w":
                 w_wall, log = timed([
-                    binary, "--high", "4", "--encode-only", "aq", "30", dest,
+                    binary, "enc", "h264", "compare", "--high", "4", "--encode-only", "aq", "30", dest,
                     str(width), str(height), "60", "120", source,
                 ])
                 w_fps = float(log.split("encode_fps=")[1])

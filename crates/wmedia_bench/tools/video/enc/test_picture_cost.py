@@ -33,7 +33,7 @@ class PictureCosts(unittest.TestCase):
         sha = hashlib.sha256(stream).hexdigest()
 
         def encode(cmd, cwd, **kwargs):
-            self.assertEqual(cmd[5:7], ["1920x1080@30000/1001", "600"])
+            self.assertEqual(cmd[7:9], ["1920x1080@30000/1001", "600"])
             self.assertIn("--legacy-gop", cmd)
             (Path(cwd) / "stream.264").write_bytes(stream)
             with (Path(cwd) / "latency.csv").open("w") as f:

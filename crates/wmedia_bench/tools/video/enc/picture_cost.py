@@ -95,7 +95,7 @@ def costs(encoder, source, geometry, frames, row, b_frames, mb_tree, rdo, angles
     if mode not in ("zero", "live", "recording"):
         raise ValueError("unknown input")
     with tempfile.TemporaryDirectory() as temp:
-        cmd = [encoder, "--track", mode, tools, point, str(geometry), str(frames), source, "--legacy-gop"]
+        cmd = [encoder, "enc", "h264", "track", mode, tools, point, str(geometry), str(frames), source, "--legacy-gop"]
         subprocess.run(cmd, cwd=temp, check=True, stdout=subprocess.DEVNULL)
         stream = (Path(temp) / "stream.264").read_bytes()
         if hashlib.sha256(stream).hexdigest() != row["sha256"]:

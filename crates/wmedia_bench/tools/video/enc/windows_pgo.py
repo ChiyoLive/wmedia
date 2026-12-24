@@ -40,7 +40,7 @@ def encode(exe, clips, tmp, cfg):
                 rate = "--crf" if track == "recording" else "--bitrate"
                 cmd = [exe, "--mode", track, rate, str(point), "--raw", "1920x1080@60", clip, stream]
             else:
-                cmd = [exe, "--track", track, preset["tools"], str(point), "1080", "120", clip]
+                cmd = [exe, "enc", "h264", "track", track, preset["tools"], str(point), "1080", "120", clip]
             subprocess.run(cmd, cwd=tmp, env=env, check=True)
             hashes[track, point, clip.name] = hashlib.sha256(stream.read_bytes()).hexdigest()
     return hashes

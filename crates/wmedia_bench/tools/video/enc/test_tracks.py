@@ -283,7 +283,7 @@ class TrackTests(unittest.TestCase):
             ref = tracks.command(config, src, 64, 1000000, False, **params)
             self.assertEqual(ref[2:], [64, 1000000, 41, 80, 30000, 1001])
             enc = tracks.command(config, src, 64, 1000000, True, **params)
-            self.assertEqual(enc[5], "80x64@30000/1001")
+            self.assertEqual(enc[7], "80x64@30000/1001")
             fixed = tracks.command(config, src, 720, 1000000, False, width=1280, fps=60, frames=120)
             self.assertEqual(fixed[2:], [720, 1000000, 120])
 
@@ -499,13 +499,13 @@ class TrackTests(unittest.TestCase):
         def command(ours, width, fps):
             return tracks.command(self.args, "source", 1080, 8000000, ours,
                                   width=width, fps=fps, frames=600)
-        self.assertEqual(command(True, 1920, 60)[5:7], [1080, 600])
-        self.assertEqual(command(True, 2340, 30)[5:7], ["2340x1080@30", 600])
+        self.assertEqual(command(True, 1920, 60)[7:9], [1080, 600])
+        self.assertEqual(command(True, 2340, 30)[7:9], ["2340x1080@30", 600])
         ref = command(False, 2340, 30)
         for flag, value in [("--fps", 30), ("--frames", 600), ("--input-res", "2340x1080")]:
             self.assertEqual(ref[ref.index(flag)+1], value)
         fps = Fraction(30000, 1001)
-        self.assertEqual(command(True, 1920, fps)[5], "1920x1080@30000/1001")
+        self.assertEqual(command(True, 1920, fps)[7], "1920x1080@30000/1001")
         ref = command(False, 1920, fps)
         self.assertEqual(str(ref[ref.index("--fps")+1]), "30000/1001")
 

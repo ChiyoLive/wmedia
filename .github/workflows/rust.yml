@@ -36,12 +36,12 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg x264
       - run: cargo test --locked --release --all-features -p wmedia_h264_enc -p wmedia_format -p wmedia_audio -- --include-ignored
-      - run: cargo run --locked --release -p wmedia_bench -- target/p0_smoke 320 180 30 10
-      - run: cargo run --locked --release -p wmedia_bench -- --inter target/p1_smoke 320 180 30 20
+      - run: cargo run --locked --release -p wmedia_bench -- enc h264 compare target/p0_smoke 320 180 30 10
+      - run: cargo run --locked --release -p wmedia_bench -- enc h264 compare --inter target/p1_smoke 320 180 30 20
       - name: Compare timed and verified High streams
         run: |
-          target/release/wmedia_bench --high 4 --probe aq 30 target/verified 320 180 30 20 target/p1_smoke/source.yuv
-          target/release/wmedia_bench --high 4 --encode-only aq 30 target/timed 320 180 30 20 target/p1_smoke/source.yuv
+          target/release/wmedia_bench enc h264 compare --high 4 --probe aq 30 target/verified 320 180 30 20 target/p1_smoke/source.yuv
+          target/release/wmedia_bench enc h264 compare --high 4 --encode-only aq 30 target/timed 320 180 30 20 target/p1_smoke/source.yuv
           cmp target/verified/wmedia_30.264 target/timed/wmedia_30.264
       - name: Check local motion and live bitrate changes
         shell: bash

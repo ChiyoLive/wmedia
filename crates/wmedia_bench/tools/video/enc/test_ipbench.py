@@ -70,7 +70,7 @@ class Diagnostics(unittest.TestCase):
                               ("--qp", 28), ("--bframes", 0), ("--rc-lookahead", 0),
                               ("--fps", Fraction(30000, 1001)), ("--aq-mode", 0)]:
             self.assertEqual(x[x.index(option) + 1], value)
-        self.assertEqual(cmd("base", "qp", 28, "wmedia-v1")[4:6], ["qp=28", "1920x1080@30000/1001"])
+        self.assertEqual(cmd("base", "qp", 28, "wmedia-v1")[6:8], ["qp=28", "1920x1080@30000/1001"])
         self.assertEqual(cmd("base", "abr", 2000000, "openh264")[-3:], [30000, 1001, "ip-abr"])
         self.assertEqual(cmd("high", "abr", 2000000, "rusty-balanced")[-4:],
                          ["high", "balanced", "abr", 2000000])

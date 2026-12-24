@@ -28,8 +28,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vbv_size: VBV,
     };
     let (profile, tools) = match args.next() {
-        Some(name) => wmedia_bench::coding_tools(name.to_str().ok_or("invalid tool set")?)
-            .ok_or("unknown tool set")?,
+        Some(name) => {
+            wmedia_bench::video::enc::h264::coding_tools(name.to_str().ok_or("invalid tool set")?)
+                .ok_or("unknown tool set")?
+        }
         None => Default::default(),
     };
     let mut config = H264Config {

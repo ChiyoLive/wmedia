@@ -6,4 +6,6 @@ pub mod curve;
 pub mod video;
 
 pub use curve::{Point, SharedRates, bd_quality, bd_rate, shared_bd_rates, tool_effect};
-pub use video::h264::coding_tools;
+
+/// Any failure of a benchmark. It ends the run with a message.
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

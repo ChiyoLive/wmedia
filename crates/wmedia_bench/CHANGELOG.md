@@ -1,0 +1,24 @@
+# Changelog
+
+Changes that break commands, file formats or measuring rules of this harness. It is a private tool without compatibility code, so everybody uses the latest version. Rebuild an older encoder with the current harness when you compare against it.
+
+## 2026-12-24
+
+- Commands name the direction and the format first.
+
+  | Before | Now |
+  |---|---|
+  | `wmedia_bench --track MODE ...` | `wmedia_bench enc h264 track MODE ...` |
+  | `wmedia_bench [--high N] ... NEW_DIR ...` | `wmedia_bench enc h264 compare [--high N] ... NEW_DIR ...` |
+
+- Files follow the same order, media, then `enc` or `dec`, then the format.
+
+  | Before | Now |
+  |---|---|
+  | `tools/corpus*.py`, `tools/cpu_load.py` | `tools/common/` |
+  | the other scripts in `tools/` | `tools/video/enc/` |
+  | `tools/audio/aac.py` | `tools/audio/enc/aac.py` |
+  | `presets/*.json` | `presets/video/enc/h264/` |
+  | `research/video/*` | `research/video/enc/` |
+  | `research/audio/aac.md` | `research/audio/enc/aac.md` |
+  | `wmedia_bench::coding_tools` | `wmedia_bench::video::enc::h264::coding_tools` |

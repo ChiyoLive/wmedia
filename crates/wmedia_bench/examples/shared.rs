@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build()?,
     );
     let run = |pooled: bool, gate: &Barrier| {
-        let (_, tools) = wmedia_bench::coding_tools("aq").unwrap();
+        let (_, tools) = wmedia_bench::video::enc::h264::coding_tools("aq").unwrap();
         let mut config = H264Config {
             profile: Profile::High,
             keyframe_interval: Some(60),

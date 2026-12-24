@@ -44,7 +44,9 @@ fn preset_file_matches_the_library_defaults() {
         // The settings are printed before encoding, which needs `rayon`.
         let out = cmd
             .current_dir(&dir)
-            .args(["--track", name, &tools, point, "64x64@30", "1", "in.yuv"])
+            .args([
+                "enc", "h264", "track", name, &tools, point, "64x64@30", "1", "in.yuv",
+            ])
             .output()
             .unwrap();
         let log = String::from_utf8_lossy(&out.stderr);

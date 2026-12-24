@@ -261,7 +261,7 @@ def geometry_arg(width, height, fps):
 def command(args, source, height, point, ours, *, width, fps, frames):
     machine = getattr(args, "execution", None) == "machine"
     if ours:
-        return [args.encoder.resolve(), "--track", args.mode, args.tools, point,
+        return [args.encoder.resolve(), "enc", "h264", "track", args.mode, args.tools, point,
                 geometry_arg(width, height, fps), frames, source,
                 *([] if machine else ["--legacy-gop"]), *(["--verify"] if args.test == "quality" else [])]
     if args.mode == "zero":

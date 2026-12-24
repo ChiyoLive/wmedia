@@ -44,7 +44,7 @@ def command(folder, src, profile, rc, point, engine, verify):
     if engine not in ENGINES[profile] or rc not in ("qp", "abr"):
         raise ValueError("unsupported encoder or mode")
     if engine in ("wmedia", "wmedia-v1"):
-        return [folder / "wmedia_bench", "--track", "ip-" + profile, "modes",
+        return [folder / "wmedia_bench", "enc", "h264", "track", "ip-" + profile, "modes",
                 f"qp={point}" if rc == "qp" else point,
                 tracks.geometry_arg(width, height, fps), frames, source,
                 *(["--verify"] if verify else [])]

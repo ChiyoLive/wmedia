@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         if let Some(count) = slices {
             config.profile = Profile::High;
-            (_, config.tools) = wmedia_bench::coding_tools("aq").unwrap();
+            (_, config.tools) = wmedia_bench::video::enc::h264::coding_tools("aq").unwrap();
             config.slices = count.get();
         }
         let mut encoder = H264Encoder::new(config, size, tb, tb)?;
