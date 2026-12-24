@@ -35,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg x264
-      - run: cargo test --locked --release --all-features -p wmedia_h264_enc -p wmedia_format -- --include-ignored
+      - run: cargo test --locked --release --all-features -p wmedia_h264_enc -p wmedia_format -p wmedia_audio -- --include-ignored
       - run: cargo run --locked --release -p wmedia_bench -- target/p0_smoke 320 180 30 10
       - run: cargo run --locked --release -p wmedia_bench -- --inter target/p1_smoke 320 180 30 20
       - name: Compare timed and verified High streams

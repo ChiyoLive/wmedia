@@ -1,4 +1,4 @@
-"""Run independent speed screens or verified RD sweeps. See research/protocols/tracks_protocol.md."""
+"""Run independent speed screens or verified RD sweeps. See research/video/protocols/tracks_protocol.md."""
 import argparse
 import csv
 import hashlib
@@ -15,7 +15,7 @@ import time
 import corpus
 import quality_gate
 from cpu_load import LoadGuard
-from corpus_manifest import DEFAULT, SPLITS, load, rate
+from corpus_manifest import DEFAULT, SPLITS, load, only, rate
 
 PRESETS = {name: Path(__file__).resolve().parents[1] / "presets" / f"{name}.json"
            for name in ("mac-v1", "mac-lean", "mac-refresh", "mac-spatial", "mac-angles",
@@ -204,9 +204,10 @@ def preset(name, mode, *, omit=()):
 
 
 def locked_rows(manifest):
+    """Every clip with a picture. Sound is measured by tools/audio."""
     pinned = load(manifest.with_suffix(".lock.csv"), locked=True)
     corpus.check_pair(load(manifest), pinned)
-    return pinned
+    return only(pinned, "video")
 
 
 def locked_inputs(split, root, clips=None, *, manifest=DEFAULT):

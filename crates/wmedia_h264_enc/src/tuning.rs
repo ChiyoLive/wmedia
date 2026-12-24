@@ -1,5 +1,5 @@
 //! Optional encoder policy. None of these values change the stream descriptor.
-use super::{Error, H264Encoder};
+use super::H264Encoder;
 
 /// Offsets from each picture's own nominal QP. Fixed QP ignores them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +79,7 @@ pub enum PanLimit {
 }
 
 impl PanLimit {
-    fn percent(self) -> u8 {
+    pub(crate) fn percent(self) -> u8 {
         match self {
             Self::PerStep { percent } | Self::AnchorPath { percent, .. } => percent,
         }
@@ -861,7 +861,7 @@ pub struct BPrediction {
     pub challengers: BChallengers,
     /// Price the residual of inter-coded B blocks, including motion
     /// partitions. Uses the P trellis settings for 8×8 and (optionally)
-    /// 4×4 luma. Requires RDO and a nonzero [Tuning::inter8_rate].
+    /// 4×4 luma. Requires RDO and a nonzero [SearchTuning::inter8_rate].
     pub inter_trellis: bool,
     /// Deblock B pictures within each independent slice, including a
     /// reference midpoint before its children use the reconstructed samples.
@@ -1107,11 +1107,11 @@ pub enum Inter4Rdo {
     Incremental,
 }
 
-/// How [H264Encoder::set_mb_tree] converts future use into macroblock QP offsets.
+/// How [Tools::temporal_aq](crate::Tools::temporal_aq) converts future use into macroblock QP offsets.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TemporalModel {
-    /// Up to three steps of protection using [Tuning::dependency_thresholds].
+    /// Up to three steps of protection using [SearchTuning::dependency_thresholds].
     #[default]
     Thresholds,
     /// Track weaker texture and longer runs of reuse. Allocate two QP
@@ -1175,7 +1175,7 @@ impl Default for IntraClusters {
 /// Codec-local tuning. Start from the measured defaults and override individual values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Tuning {
+pub struct SearchTuning {
     /// Round independent Baseline slice boundaries up to whole macroblock
     /// rows. Leaves an equal split unchanged and shortens the last slice
     /// when the row count is not divisible by the slice count.
@@ -1189,7 +1189,7 @@ pub struct Tuning {
     /// of emitted slices. Leave disabled for a fixed number of slice NALs.
     pub merge_skipped_slices: bool,
     /// Rank directional luma predictions by transformed residual cost.
-    /// Effective only with [H264Encoder::set_directional_intra] enabled.
+    /// Effective only with [Tools::directional_intra](crate::Tools::directional_intra).
     pub intra_satd: bool,
     /// Increase spatial QP separation in high-contrast slices.
     /// Requires variance AQ. Off by default. Pictures allocated by
@@ -1200,7 +1200,7 @@ pub struct Tuning {
     /// B-picture motion and direction pricing.
     pub b_prediction: BPrediction,
     /// Dependency analysis and QP mapping for buffered macroblock trees.
-    /// Has no effect until [H264Encoder::set_mb_tree] is enabled.
+    /// Has no effect until [Tools::temporal_aq](crate::Tools::temporal_aq) is enabled.
     pub temporal_model: TemporalModel,
     /// Thresholds for one, two and three QP steps of temporal protection.
     /// Used only by [TemporalModel::Thresholds].
@@ -1273,7 +1273,7 @@ pub struct Tuning {
     pub groups: GroupTuning,
 }
 
-impl Default for Tuning {
+impl Default for SearchTuning {
     fn default() -> Self {
         Self {
             leading_rows: false,
@@ -1309,7 +1309,7 @@ impl Default for Tuning {
     }
 }
 
-impl Tuning {
+impl SearchTuning {
     /// ZeroLatency policy for independent CAVLC slices with ABR, mode
     /// decision and subpixel motion. Does not change the coding tools.
     pub fn zero_realtime() -> Self {
@@ -1419,177 +1419,6 @@ impl Tuning {
     }
 }
 
-impl H264Encoder {
-    /// Current policy, retained across reset.
-    pub fn tuning(&self) -> Tuning {
-        self.tuning
-    }
-
-    /// Apply atomically before submission or after reset. QP offsets including
-    /// combined B offsets must fit −51..=51. Rate control still enforces VBV.
-    pub fn set_tuning(&mut self, tuning: Tuning) -> Result<(), Error> {
-        let q = tuning.qp;
-        let g = tuning.groups;
-        if self.finished
-            || self.last_qp.is_some()
-            || self.in_flight() != 0
-            || (tuning.game_detail
-                && (self.rdo != Some(super::EncodingMode::Recording) || !tuning.local_trellis))
-            || (tuning.intra_trellis && self.rdo.is_none())
-            || ((tuning.inter4_trellis
-                || tuning.local_trellis
-                || tuning.b_prediction.inter_trellis)
-                && (self.rdo.is_none() || tuning.inter8_rate == 0))
-            || (tuning.contrast_aq && !self.tools.variance_aq)
-            || !(1..=16).contains(&tuning.motion.diamond_iterations)
-            || !(1..=16).contains(&tuning.motion.live_iteration_floor)
-            || tuning.motion.scroll.is_some_and(|s| {
-                !self.bands[0].high()
-                    || !(49..=256).contains(&s.distance)
-                    || !(1..=100).contains(&s.max_cost_percent)
-                    || !(1..=16).contains(&s.diamond_iterations)
-                    || s.early_exit_divisor == 0
-                    || s.skip_qp_discount > 51
-            })
-            || tuning.motion.fast_search_max_qp.is_some_and(|qp| {
-                qp > 51 || self.tools.entropy != crate::Entropy::Cavlc || !self.tools.mode_decision
-            })
-            || tuning.motion.paired_search_min_qp.is_some_and(|qp| qp > 51)
-            || ((tuning.motion.paired_rms || tuning.motion.paired_search_min_qp.is_some())
-                && (!self.bands[0].high() || !self.tools.subpixel || !self.tools.mode_decision))
-            || tuning.motion.quiet.is_some_and(|s| {
-                self.bands[0].high()
-                    || !(1..=256).contains(&s.min_exact)
-                    || !(1..=16).contains(&s.diamond_iterations)
-                    || s.early_exit_divisor == 0
-                    || s.skip_discount > 51
-            })
-            || tuning
-                .motion
-                .partition_probe
-                .is_some_and(|p| p.floor > p.threshold || p.contrast == 0)
-            || tuning
-                .motion
-                .partition_flow
-                .is_some_and(|p| !(1..=16).contains(&p.gain) || !(1..=4).contains(&p.limit))
-            || tuning.motion.early_exit_divisor == 0
-            || tuning.vbv_skip.is_some_and(|v| {
-                v.first_qp > 51
-                    || !(1..=100).contains(&v.credit_percent)
-                    || (v.reserve_idr
-                        && (v.after_overflow
-                            || self.tools.entropy != crate::Entropy::Cavlc
-                            || !self.tools.mode_decision
-                            || !self.rate.is_abr()))
-            })
-            || (tuning.live_idr_budget && !self.live_abr_rdo())
-            || (tuning.live_idr_recheck && !tuning.live_idr_budget)
-            || (tuning.live_transition_credit && !tuning.live_transitions)
-            || tuning
-                .live_startup
-                .is_some_and(|s| s.min_change == 0 || s.max_qp_delta > 51)
-            || tuning
-                .repeat_feedback
-                .is_some_and(|r| r.repeat_qp > 51 || r.recovery_frames == 0)
-            || tuning.disposable_repeat.is_some_and(|r| r.qp_delta > 51)
-            || tuning.abr.is_some_and(|v| {
-                v.soft_qp > 51
-                    || v.floor_drop > 51
-                    || v.recovery_frames == 0
-                    || !(1..=100).contains(&v.release_percent)
-                    || !(1..=100).contains(&v.step_percent)
-            })
-            || tuning
-                .motion
-                .coarse
-                .is_some_and(|v| v.vector_price_cap == 0)
-            || tuning.structural_rdo > 16
-            || tuning
-                .b_prediction
-                .temporal_direct_min_qp
-                .is_some_and(|q| q > 51)
-            || (tuning.b_prediction.temporal_8x8
-                && tuning.b_prediction.temporal_direct_min_qp.is_none())
-            || tuning.b_prediction.temporal_min_coverage.is_some_and(|p| {
-                !(1..=100).contains(&p) || tuning.b_prediction.temporal_direct_min_qp.is_none()
-            })
-            || tuning
-                .b_prediction
-                .spatial_probe_percent
-                .is_some_and(|p| !(1..=100).contains(&p))
-            || tuning.motion.intra_clusters.is_some_and(|c| {
-                !(1..=4).contains(&c.neighbours)
-                    || c.max_qp > 51
-                    || !(1..=100).contains(&c.max_percent)
-            })
-            || tuning.motion.simple_skip_discount > 51
-            || (tuning.motion.temporal_neighbors && !tuning.motion.temporal_seed)
-            || tuning.motion.vector_price_cap == 0
-            || tuning.motion.inter4_price > 64
-            || tuning.motion.p_vector_rate > 16
-            || tuning.motion.skip_qp_discount > 51
-            || tuning.motion.skip_rdo_min_qp > 51
-            || ((tuning.motion.satd_refinement.is_some()
-                || tuning.motion.strategy != MotionSearch::Local)
-                && !(self.bands[0].high() && self.tools.subpixel && self.tools.mode_decision))
-            || tuning
-                .motion
-                .zero_mvd_min_qp
-                .is_some_and(|q| q > 51 || !self.bands[0].high())
-            || tuning
-                .motion
-                .skip_rdo
-                .is_some_and(|p| !(1..=64).contains(&p.rate) || p.mse == 0)
-            || tuning.dependency_thresholds[0] == 0
-            || !tuning.dependency_thresholds.windows(2).all(|w| w[0] < w[1])
-            || g.pan_limit.is_some_and(|p| p.percent() > 100)
-            || g.step_limit.is_some_and(|s| s.percent > 100)
-            || g.motion_floor > g.reuse_distance
-            || g.live_motion_run
-                .is_some_and(|n| usize::from(n.get()) > crate::EncodingMode::Live.lookahead())
-            || g.pair_qp.iter().any(|&p| p > 51)
-            || g.b_cost_divisor == 0
-            || g.anchor_tenths.contains(&0)
-            || [
-                q.live_idr,
-                q.recording_idr,
-                q.flash,
-                q.before_cut,
-                q.paired_p[0],
-                q.paired_p[1],
-                q.disposable_b,
-                q.outer_b_delta,
-                q.reference_b,
-            ]
-            .iter()
-            .any(|p| p.unsigned_abs() > 51)
-            || (i16::from(q.disposable_b) + i16::from(q.outer_b_delta)).unsigned_abs() > 51
-        {
-            return Err(Error::Range);
-        }
-        // Rebuild both margins on reset if a retained adaptive layout or
-        // a change in CAVLC rounding requires different boundaries.
-        let leading = self.tools.entropy == crate::Entropy::Cavlc && tuning.leading_rows;
-        if !tuning.balance_slices
-            && (self.tuning.balance_slices
-                || (self.tools.entropy == crate::Entropy::Cavlc
-                    && self.tuning.leading_rows != leading))
-        {
-            self.bands = crate::slices::Band::split_rows(
-                self.stream.media,
-                (self.bands.len() as u8).try_into().unwrap(),
-                self.bands[0].high(),
-                leading,
-            )?;
-        }
-        self.rate.abr = tuning.abr;
-        self.rate
-            .reserve_idr(tuning.vbv_skip.is_some_and(|v| v.reserve_idr));
-        self.tuning = tuning;
-        Ok(())
-    }
-}
-
 #[test]
 fn disposable_offsets_follow_group_position() {
     let qp = TemporalQp {
@@ -1613,6 +1442,13 @@ pub(crate) struct Feedback {
 }
 
 impl Feedback {
+    pub(crate) fn new(target: Option<Duration>) -> Self {
+        Self {
+            target,
+            debt: Duration::ZERO,
+        }
+    }
+
     pub(crate) fn reset(&mut self) {
         self.debt = Duration::ZERO;
     }
@@ -1647,31 +1483,6 @@ impl Feedback {
 }
 
 impl H264Encoder {
-    /// Set a soft wall-time target per emitted Live picture. Includes retries,
-    /// excludes capture, queue residence and application work. Opting in can
-    /// produce different bitstreams on different runs. None is deterministic.
-    /// Select Live first. Reset clears debt and retains the target. Changing
-    /// mode disables feedback. Unavailable on wasm32 without a host clock.
-    pub fn set_live_search_budget(&mut self, target: Option<Duration>) -> Result<(), Error> {
-        if self.finished
-            || self.last_qp.is_some()
-            || self.in_flight() != 0
-            || target.is_some_and(|t| {
-                t.is_zero()
-                    || self.encoding_mode() != crate::EncodingMode::Live
-                    || !self.tools.mode_decision
-                    || cfg!(target_arch = "wasm32")
-            })
-        {
-            return Err(Error::Range);
-        }
-        self.feedback = Feedback {
-            target,
-            ..Default::default()
-        };
-        Ok(())
-    }
-
     /// Effective motion policy for the next picture, including Live feedback.
     pub fn effective_motion_tuning(&self) -> MotionTuning {
         self.feedback.effective(self.tuning.motion)

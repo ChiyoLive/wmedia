@@ -8,7 +8,12 @@ use wmedia_h264::{
     bits::BitReader,
     nal::{split_annex_b, unescape},
 };
-use wmedia_h264_enc::{CodingTools, Entropy, IntraEncoder};
+use wmedia_h264_enc::{EncodingMode, H264Config, H264Encoder, Profile, RateControl, Tools};
+
+mod common;
+#[cfg(feature = "rayon")]
+use common::rejected;
+use common::{Change, basic};
 
 fn size(width: u32, height: u32) -> Video {
     Video {
@@ -21,9 +26,52 @@ fn size(width: u32, height: u32) -> Video {
 fn session_and_headers() {
     let base = TimeBase::new(1, 30).unwrap();
     let ticks = TimeBase::new(1, 90000).unwrap();
-    assert!(IntraEncoder::new(size(15, 16), base, ticks, 25).is_err());
-    assert!(IntraEncoder::new(size(16, 16), base, ticks, 52).is_err());
-    let mut enc = IntraEncoder::new(size(18, 10), base, ticks, 25).unwrap();
+    assert!(
+        H264Encoder::new(
+            H264Config {
+                keyframe_interval: Some(1),
+                tools: Tools {
+                    deblocking: false,
+                    ..Default::default()
+                },
+                ..basic(RateControl::Cqp(25))
+            },
+            size(15, 16),
+            base,
+            ticks
+        )
+        .is_err()
+    );
+    assert!(
+        H264Encoder::new(
+            H264Config {
+                keyframe_interval: Some(1),
+                tools: Tools {
+                    deblocking: false,
+                    ..Default::default()
+                },
+                ..basic(RateControl::Cqp(52))
+            },
+            size(16, 16),
+            base,
+            ticks
+        )
+        .is_err()
+    );
+    let mut enc = H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(1),
+            tools: Tools {
+                deblocking: false,
+                ..Default::default()
+            },
+            ..basic(RateControl::Cqp(25))
+        },
+        size(18, 10),
+        base,
+        ticks,
+    )
+    .unwrap();
     let mut pool = FramePool::new(size(18, 10), 1).unwrap();
     let mut frame = pool.try_acquire().unwrap().freeze();
     frame.pts = Some(Timestamp {
@@ -58,48 +106,43 @@ fn session_and_headers() {
 }
 
 fn verify(w: usize, h: usize, qps: &[u8], live: bool) {
-    verify_tools(w, h, qps, live, CodingTools::default());
+    verify_tools(w, h, qps, live, Profile::Baseline, Tools::default());
 }
 
 #[test]
 #[ignore = "requires FFmpeg"]
 fn cabac_roundtrip() {
-    let tools = CodingTools {
-        entropy: Entropy::Cabac,
-        ..CodingTools::default()
-    };
-    verify_tools(16, 16, &[26], true, tools);
-    verify_tools(66, 50, &[26, 0, 12, 39, 51], true, tools);
-    verify_tools(2, 2, &[0, 51], true, tools);
+    let tools = Tools::default();
+    verify_tools(16, 16, &[26], true, Profile::Main, tools);
+    verify_tools(66, 50, &[26, 0, 12, 39, 51], true, Profile::Main, tools);
+    verify_tools(2, 2, &[0, 51], true, Profile::Main, tools);
 }
 
 #[test]
 #[ignore = "requires FFmpeg"]
 fn subpel_roundtrip() {
-    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
-        let tools = CodingTools {
-            entropy,
+    for profile in [Profile::Baseline, Profile::Main] {
+        let tools = Tools {
             subpixel: true,
-            ..CodingTools::default()
+            ..Tools::default()
         };
-        verify_tools(66, 50, &[0, 24, 41, 51], true, tools);
-        verify_tools(6, 10, &[21], true, tools);
+        verify_tools(66, 50, &[0, 24, 41, 51], true, profile, tools);
+        verify_tools(6, 10, &[21], true, profile, tools);
     }
 }
 
 #[test]
 #[ignore = "requires FFmpeg"]
 fn modes_roundtrip() {
-    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+    for profile in [Profile::Baseline, Profile::Main] {
         for subpixel in [false, true] {
-            let tools = CodingTools {
-                entropy,
+            let tools = Tools {
                 subpixel,
                 mode_decision: true,
-                ..CodingTools::default()
+                ..Tools::default()
             };
-            verify_tools(82, 66, &[0, 24, 41, 51], true, tools);
-            verify_tools(6, 10, &[21], true, tools);
+            verify_tools(82, 66, &[0, 24, 41, 51], true, profile, tools);
+            verify_tools(6, 10, &[21], true, profile, tools);
         }
     }
 }
@@ -107,46 +150,48 @@ fn modes_roundtrip() {
 #[test]
 #[ignore = "requires FFmpeg"]
 fn aq_roundtrip() {
-    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+    for profile in [Profile::Baseline, Profile::Main] {
         for mode_decision in [false, true] {
-            let tools = CodingTools {
-                entropy,
+            let tools = Tools {
                 subpixel: mode_decision,
                 mode_decision,
-                variance_aq: true,
+                spatial_aq: true,
+                ..Default::default()
             };
-            verify_tools(82, 66, &[0, 1, 18, 27, 39, 50, 51], true, tools);
+            verify_tools(82, 66, &[0, 1, 18, 27, 39, 50, 51], true, profile, tools);
         }
     }
 }
 
-fn verify_tools(w: usize, h: usize, qps: &[u8], live: bool, tools: CodingTools) {
-    verify_slices(w, h, qps, live, tools, None, None)
+fn verify_tools(w: usize, h: usize, qps: &[u8], live: bool, profile: Profile, tools: Tools) {
+    verify_slices((w, h), qps, live, profile, tools, None, None)
 }
 
 // Five independently encoded rows. The middle one changes after a full
 // repeat. Both outside runs can merge, including a cropped bottom row.
-fn skipped_rows(entropy: Entropy, merge: bool) -> (Vec<u8>, Vec<u8>) {
+fn skipped_rows(profile: Profile, merge: bool) -> (Vec<u8>, Vec<u8>) {
     let video = size(50, 78);
     let tb = TimeBase::new(1, 30).unwrap();
-    let mut enc = IntraEncoder::with_slices(
+    let mut enc = H264Encoder::new(
+        H264Config {
+            profile,
+            keyframe_interval: Some(3),
+            slices: 5,
+            tools: Tools {
+                mode_decision: true,
+                ..Default::default()
+            },
+            ..basic(RateControl::Cqp(26))
+        },
         video,
         tb,
         tb,
-        3,
-        wmedia_h264_enc::RateControl::Cqp(26),
-        CodingTools {
-            entropy,
-            mode_decision: true,
-            ..Default::default()
-        },
-        5.try_into().unwrap(),
     )
     .unwrap();
-    let mut tuning = enc.tuning();
+    let mut tuning = enc.config().search;
     assert!(!tuning.merge_skipped_slices);
     tuning.merge_skipped_slices = merge;
-    enc.set_tuning(tuning).unwrap();
+    enc.change(|c| c.search = tuning).unwrap();
     let mut pool = FramePool::new(video, 1).unwrap();
     let (mut stream, mut expected) = (Vec::new(), Vec::new());
     for n in 0..5 {
@@ -173,7 +218,7 @@ fn skipped_rows(entropy: Entropy, merge: bool) -> (Vec<u8>, Vec<u8>) {
             (true, 2) => &[0, 8, 12],
             _ => &[0, 4, 8, 12, 16],
         };
-        assert_eq!(starts, want, "{entropy:?} frame {n}");
+        assert_eq!(starts, want, "{profile:?} frame {n}");
         stream.extend_from_slice(&packet.data);
         for (plane, width) in enc.reconstruction().unwrap().iter().zip([50, 25, 25]) {
             for row in plane.data.chunks_exact(plane.stride) {
@@ -186,9 +231,9 @@ fn skipped_rows(entropy: Entropy, merge: bool) -> (Vec<u8>, Vec<u8>) {
 
 #[test]
 fn merge_skipped_slices_preserves_reconstruction_and_refresh() {
-    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
-        let (original, pixels) = skipped_rows(entropy, false);
-        let (merged, actual) = skipped_rows(entropy, true);
+    for profile in [Profile::Baseline, Profile::Main] {
+        let (original, pixels) = skipped_rows(profile, false);
+        let (merged, actual) = skipped_rows(profile, true);
         assert!(merged.len() < original.len());
         assert_eq!(actual, pixels);
     }
@@ -197,8 +242,8 @@ fn merge_skipped_slices_preserves_reconstruction_and_refresh() {
 #[test]
 #[ignore = "requires FFmpeg"]
 fn merged_skipped_slices_roundtrip() {
-    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
-        let (stream, pixels) = skipped_rows(entropy, true);
+    for profile in [Profile::Baseline, Profile::Main] {
+        let (stream, pixels) = skipped_rows(profile, true);
         compare_decode(stream, &pixels, 50, 78, &[26], 5);
     }
 }
@@ -209,24 +254,27 @@ fn balanced_slice_boundaries_only_move_at_idr() {
     let (w, h) = (66, 254);
     let video = size(w, h);
     let tb = TimeBase::new(1, 60).unwrap();
-    let mut enc = IntraEncoder::high(
+    let mut enc = H264Encoder::new(
+        H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(60),
+            slices: 2,
+            tools: Tools {
+                subpixel: true,
+                mode_decision: true,
+                spatial_aq: true,
+                ..Default::default()
+            },
+            ..basic(RateControl::Cqp(26))
+        },
         video,
         tb,
         tb,
-        60,
-        wmedia_h264_enc::RateControl::Cqp(26),
-        CodingTools {
-            entropy: Entropy::Cabac,
-            subpixel: true,
-            mode_decision: true,
-            variance_aq: true,
-        },
-        2.try_into().unwrap(),
     )
     .unwrap();
-    let mut tuning = enc.tuning();
+    let mut tuning = enc.config().search;
     tuning.balance_slices = true;
-    enc.set_tuning(tuning).unwrap();
+    enc.change(|c| c.search = tuning).unwrap();
     let mut pool = FramePool::new(video, 1).unwrap();
     let mut stream = Vec::new();
     let mut expected = Vec::new();
@@ -277,20 +325,20 @@ fn balanced_slice_boundaries_only_move_at_idr() {
 #[test]
 #[ignore = "requires FFmpeg"]
 fn sliced_high_roundtrip() {
-    let tools = CodingTools {
-        entropy: Entropy::Cabac,
+    let tools = Tools {
         subpixel: true,
         mode_decision: true,
-        variance_aq: true,
+        spatial_aq: true,
+        ..Default::default()
     };
     for (w, h, slices) in [(18, 18, 2), (82, 130, 4), (98, 66, 1)] {
         verify_slices(
-            w,
-            h,
+            (w, h),
             &[0, 24, 35, 51],
             true,
+            Profile::High,
             tools,
-            std::num::NonZeroU8::new(slices).map(|count| (count, true)),
+            Some(slices),
             None,
         );
     }
@@ -299,20 +347,20 @@ fn sliced_high_roundtrip() {
 #[test]
 #[ignore = "requires FFmpeg"]
 fn sliced_baseline_and_main_roundtrip() {
-    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
-        let tools = CodingTools {
-            entropy,
+    for profile in [Profile::Baseline, Profile::Main] {
+        let tools = Tools {
             subpixel: true,
             mode_decision: true,
-            variance_aq: true,
+            spatial_aq: true,
+            ..Default::default()
         };
         verify_slices(
-            82,
-            130,
+            (82, 130),
             &[0, 24, 35, 51],
             true,
+            profile,
             tools,
-            Some((4.try_into().unwrap(), false)),
+            Some(4),
             None,
         );
     }
@@ -322,17 +370,14 @@ fn sliced_baseline_and_main_roundtrip() {
 #[ignore = "requires FFmpeg"]
 fn level_five_cropped_baseline_and_main_roundtrip() {
     // The last slice starts beyond the level 4.2 frame limit (8,704 MBs).
-    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+    for profile in [Profile::Baseline, Profile::Main] {
         verify_slices(
-            2562,
-            1122,
+            (2562, 1122),
             &[35],
             false,
-            CodingTools {
-                entropy,
-                ..Default::default()
-            },
-            Some((8.try_into().unwrap(), false)),
+            profile,
+            Tools::default(),
+            Some(8),
             None,
         );
     }
@@ -341,42 +386,45 @@ fn level_five_cropped_baseline_and_main_roundtrip() {
 #[test]
 fn search_tiers_require_cavlc_mode_decision_and_valid_qp() {
     let tb = TimeBase::new(1, 60).unwrap();
-    for (entropy, mode_decision, qp, allowed) in [
-        (Entropy::Cavlc, true, 0, true),
-        (Entropy::Cavlc, true, 51, true),
-        (Entropy::Cavlc, true, 52, false),
-        (Entropy::Cavlc, false, 27, false),
-        (Entropy::Cabac, true, 27, false),
+    for (profile, mode_decision, qp, allowed) in [
+        (Profile::Baseline, true, 0, true),
+        (Profile::Baseline, true, 51, true),
+        (Profile::Baseline, true, 52, false),
+        (Profile::Baseline, false, 27, false),
+        (Profile::Main, true, 27, false),
     ] {
-        let mut enc = IntraEncoder::with_slices(
+        let mut enc = H264Encoder::new(
+            H264Config {
+                profile,
+                keyframe_interval: Some(60),
+                slices: 2,
+                tools: Tools {
+                    subpixel: true,
+                    mode_decision,
+                    spatial_aq: false,
+                    ..Default::default()
+                },
+                ..basic(RateControl::Cqp(27))
+            },
             size(48, 64),
             tb,
             tb,
-            60,
-            wmedia_h264_enc::RateControl::Cqp(27),
-            CodingTools {
-                entropy,
-                subpixel: true,
-                mode_decision,
-                variance_aq: false,
-            },
-            2.try_into().unwrap(),
         )
         .unwrap();
-        let original = enc.tuning();
+        let original = enc.config().search;
         assert_eq!(
-            enc.set_directional_intra(true).is_ok(),
-            entropy == Entropy::Cavlc && mode_decision
+            enc.change(|c| c.tools.directional_intra = true).is_ok(),
+            profile == Profile::Baseline && mode_decision
         );
-        assert!(enc.set_rdo(true).is_err());
+        assert!(enc.change(|c| c.tools.rdo = true).is_err());
         let mut tuning = original;
         tuning.motion.paired_search_min_qp = Some(34);
-        assert!(enc.set_tuning(tuning).is_err());
-        assert_eq!(enc.tuning(), original);
+        assert!(enc.change(|c| c.search = tuning).is_err());
+        assert_eq!(enc.config().search, original);
         tuning = original;
         tuning.motion.fast_search_max_qp = Some(qp);
-        assert_eq!(enc.set_tuning(tuning).is_ok(), allowed);
-        assert_eq!(enc.tuning(), if allowed { tuning } else { original });
+        assert_eq!(enc.change(|c| c.search = tuning).is_ok(), allowed);
+        assert_eq!(enc.config().search, if allowed { tuning } else { original });
     }
 }
 
@@ -384,17 +432,18 @@ fn search_tiers_require_cavlc_mode_decision_and_valid_qp() {
 fn immediate_directional_decision_survives_reset_and_uses_no_extra_input() {
     let time = TimeBase::new(1, 60).unwrap();
     let size = size(48, 34);
-    let mut enc = IntraEncoder::with_tools(
+    let mut enc = H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(60),
+            tools: Tools {
+                mode_decision: true,
+                ..Default::default()
+            },
+            ..basic(RateControl::Cqp(22))
+        },
         size,
         time,
         time,
-        60,
-        wmedia_h264_enc::RateControl::Cqp(22),
-        CodingTools {
-            entropy: Entropy::Cavlc,
-            mode_decision: true,
-            ..Default::default()
-        },
     )
     .unwrap();
     let mut pool = FramePool::new(size, 1).unwrap();
@@ -412,54 +461,54 @@ fn immediate_directional_decision_survives_reset_and_uses_no_extra_input() {
         }
     }
     let input = frame.freeze();
-    let run = |e: &mut IntraEncoder| {
+    let run = |e: &mut H264Encoder| {
         e.send(input.clone()).unwrap();
         let Output::Ready(packet) = e.receive().unwrap() else {
             panic!("expected immediate output")
         };
         assert_eq!(e.in_flight(), 0);
-        assert!(e.set_directional_intra(false).is_err());
+        assert!(e.change(|c| c.tools.directional_intra ^= true).is_err());
         e.reset().unwrap();
         packet.data
     };
     let old = run(&mut enc);
-    enc.set_directional_intra(true).unwrap();
+    enc.change(|c| c.tools.directional_intra = true).unwrap();
     let angles = run(&mut enc);
     assert_ne!(old, angles);
     assert_eq!(angles, run(&mut enc));
-    enc.set_directional_intra(false).unwrap();
+    enc.change(|c| c.tools.directional_intra = false).unwrap();
     assert_eq!(old, run(&mut enc));
 }
 
 #[test]
 #[ignore = "requires FFmpeg"]
 fn cavlc_intra16_roundtrip() {
-    let tools = CodingTools {
-        entropy: Entropy::Cavlc,
+    let tools = Tools {
         subpixel: true,
         mode_decision: true,
-        variance_aq: true,
+        spatial_aq: true,
+        ..Default::default()
     };
     for threshold in [0, 2, 255] {
         verify_slices(
-            82,
-            130,
+            (82, 130),
             &[11, 12, 24, 35, 51],
             true,
+            Profile::Baseline,
             tools,
-            Some((4.try_into().unwrap(), false)),
+            Some(4),
             Some(threshold),
         );
     }
 }
 
 fn verify_slices(
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     qps: &[u8],
     live: bool,
-    tools: CodingTools,
-    slices: Option<(std::num::NonZeroU8, bool)>,
+    profile: Profile,
+    tools: Tools,
+    slices: Option<u8>,
     cavlc_intra16: Option<u8>,
 ) {
     let size = size(w as u32, h as u32);
@@ -470,46 +519,30 @@ fn verify_slices(
     let mut rng = 123456789u32;
     let frames = if live { 38 } else { 6 };
     for &qp in qps {
-        let mut enc = if let Some((count, high)) = slices {
-            let open = if high {
-                IntraEncoder::high
-            } else {
-                IntraEncoder::with_slices
-            };
-            open(
-                size,
-                base,
-                base,
-                35,
-                wmedia_h264_enc::RateControl::Cqp(qp),
-                tools,
-                count,
-            )
-        } else if live {
-            IntraEncoder::with_tools(
-                size,
-                base,
-                base,
-                35,
-                wmedia_h264_enc::RateControl::Cqp(qp),
-                tools,
-            )
-        } else {
-            IntraEncoder::new(size, base, base, qp)
-        }
-        .unwrap();
+        let intra_only = !live && slices.is_none();
+        let config = H264Config {
+            profile,
+            keyframe_interval: Some(if intra_only { 1 } else { 35 }),
+            slices: slices.unwrap_or(1),
+            tools: Tools {
+                deblocking: !intra_only,
+                ..tools
+            },
+            ..basic(RateControl::Cqp(qp))
+        };
+        let mut enc = H264Encoder::new(config, size, base, base).unwrap();
         if let Some(threshold) = cavlc_intra16 {
-            let mut tuning = enc.tuning();
+            let mut tuning = enc.config().search;
             tuning.motion.cavlc_intra16 = Some(threshold);
             // Exercise mixed 4x4 directions, spatial P probes and Intra16
             // on cropped slices alongside the original threshold extremes.
             if threshold == 2 {
-                enc.set_directional_intra(true).unwrap();
+                enc.change(|c| c.tools.directional_intra = true).unwrap();
                 let mut probe = wmedia_h264_enc::tuning::IntraProbe::default();
                 probe.change_percent = 0;
                 tuning.motion.intra_probe = Some(probe);
             }
-            enc.set_tuning(tuning).unwrap();
+            enc.change(|c| c.search = tuning).unwrap();
         }
         for frame in 0..frames {
             let mut input = pool.try_acquire().unwrap();
@@ -654,9 +687,16 @@ fn screen_sequence(check_decode: bool) {
         .collect();
     const SHIFTS: [(i32, i32); 6] = [(0, 16), (0, -15), (14, 0), (-16, 0), (11, 7), (-11, -7)];
     for (dx, dy) in SHIFTS {
-        let mut enc =
-            IntraEncoder::live(size, base, base, 60, wmedia_h264_enc::RateControl::Cqp(26))
-                .unwrap();
+        let mut enc = H264Encoder::new(
+            H264Config {
+                keyframe_interval: Some(60),
+                ..basic(RateControl::Cqp(26))
+            },
+            size,
+            base,
+            base,
+        )
+        .unwrap();
         let mut idr = 0;
         let mut predicted = 0;
         for t in 0..FRAMES {
@@ -728,8 +768,16 @@ fn scroll_reconstruction() {
 fn equal_luma_does_not_hide_chroma_changes() {
     let size = size(48, 32);
     let base = TimeBase::new(1, 30).unwrap();
-    let mut enc =
-        IntraEncoder::live(size, base, base, 60, wmedia_h264_enc::RateControl::Cqp(26)).unwrap();
+    let mut enc = H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(60),
+            ..basic(RateControl::Cqp(26))
+        },
+        size,
+        base,
+        base,
+    )
+    .unwrap();
     let mut pool = FramePool::new(size, 1).unwrap();
     for changed in [None, None, Some(1), Some(2), None, None] {
         let mut image = pool.try_acquire().unwrap();
@@ -756,31 +804,33 @@ fn equal_luma_does_not_hide_chroma_changes() {
 #[test]
 #[ignore = "requires FFmpeg"]
 fn transient_non_reference_pictures_cross_frame_num_wrap() {
-    use wmedia_h264_enc::{EncodingMode, RateControl};
     let size = size(50, 34);
     let base = TimeBase::new(1, 60).unwrap();
-    for (entropy, count) in [
-        (Entropy::Cavlc, 1),
-        (Entropy::Cavlc, 2),
-        (Entropy::Cabac, 2),
+    for (profile, count) in [
+        (Profile::Baseline, 1),
+        (Profile::Baseline, 2),
+        (Profile::Main, 2),
     ] {
-        let tools = CodingTools {
-            entropy,
+        let tools = Tools {
             mode_decision: true,
             subpixel: true,
-            variance_aq: true,
+            spatial_aq: true,
+            ..Default::default()
         };
-        let mut enc = IntraEncoder::with_slices(
+        let mut enc = H264Encoder::new(
+            H264Config {
+                profile,
+                keyframe_interval: Some(60),
+                slices: count,
+                tools,
+                ..basic(RateControl::Cqp(24))
+            },
             size,
             base,
             base,
-            60,
-            RateControl::Cqp(24),
-            tools,
-            count.try_into().unwrap(),
         )
         .unwrap();
-        enc.set_encoding_mode(EncodingMode::Recording).unwrap();
+        enc.change(|c| c.mode = EncodingMode::Recording).unwrap();
         let mut pool = FramePool::new(size, 40).unwrap();
         let flashes = [1, 17, 19, 36];
         for i in 0..40 {
@@ -825,34 +875,37 @@ fn intra_midpoint(
     temporal: bool,
     enabled: bool,
 ) -> (Vec<u8>, Vec<u8>) {
-    use wmedia_h264_enc::{EncodingMode, RateControl};
     let clock = TimeBase::new(1, 60).unwrap();
     let size = size(width, height);
-    let mut encoder = IntraEncoder::high(
+    let mut encoder = H264Encoder::new(
+        H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(60),
+            tools: Tools {
+                subpixel: true,
+                mode_decision: true,
+                spatial_aq: false,
+                ..Default::default()
+            },
+            ..basic(RateControl::Cqp(28))
+        },
         size,
         clock,
         clock,
-        60,
-        RateControl::Cqp(28),
-        CodingTools {
-            entropy: Entropy::Cabac,
-            subpixel: true,
-            mode_decision: true,
-            variance_aq: false,
-        },
-        1.try_into().unwrap(),
     )
     .unwrap();
-    encoder.set_encoding_mode(EncodingMode::Live).unwrap();
-    encoder.set_rdo(true).unwrap();
-    encoder.set_directional_intra(true).unwrap();
-    encoder.set_max_b_frames(1).unwrap();
-    let mut tuning = encoder.tuning();
+    encoder.change(|c| c.mode = EncodingMode::Live).unwrap();
+    encoder.change(|c| c.tools.rdo = true).unwrap();
+    encoder
+        .change(|c| c.tools.directional_intra = true)
+        .unwrap();
+    encoder.change(|c| c.b_frames = 1).unwrap();
+    let mut tuning = encoder.config().search;
     tuning.b_prediction.intra8x8 = enabled;
     tuning.b_prediction.deblock = deblock;
     tuning.b_prediction.temporal_direct_min_qp = temporal.then_some(0);
     tuning.groups.motion_floor = 0;
-    encoder.set_tuning(tuning).unwrap();
+    encoder.change(|c| c.search = tuning).unwrap();
     // A smooth foreground patch in the middle picture has no match in
     // either textured anchor. Mix it with blocks that can use motion.
     let mut pool = FramePool::new(size, 3).unwrap();
@@ -935,32 +988,34 @@ fn disposable_intra_with_unfiltered_edges() {
 #[test]
 #[ignore = "requires external ffmpeg"]
 fn weighted_anchors_and_long_groups_across_exposure_changes() {
-    use wmedia_h264_enc::{EncodingMode, RateControl};
     let (w, h, frames) = (126, 98, 72);
     let video = size(w, h);
     let base = TimeBase::new(1, 60).unwrap();
     let mode = EncodingMode::Recording;
     let depth = mode.lookahead();
-    let mut enc = IntraEncoder::high(
+    let mut enc = H264Encoder::new(
+        H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(240),
+            slices: 2,
+            tools: Tools {
+                subpixel: true,
+                spatial_aq: true,
+                mode_decision: true,
+                ..Default::default()
+            },
+            ..basic(RateControl::Crf(27))
+        },
         video,
         base,
         base,
-        240,
-        RateControl::Crf(27),
-        CodingTools {
-            entropy: Entropy::Cabac,
-            subpixel: true,
-            variance_aq: true,
-            mode_decision: true,
-        },
-        2.try_into().unwrap(),
     )
     .unwrap();
-    enc.set_encoding_mode(mode).unwrap();
-    enc.set_rdo(true).unwrap();
-    enc.set_mb_tree(true).unwrap();
-    enc.set_max_b_frames(3).unwrap();
-    let mut t = enc.tuning();
+    enc.change(|c| c.mode = mode).unwrap();
+    enc.change(|c| c.tools.rdo = true).unwrap();
+    enc.change(|c| c.tools.temporal_aq = true).unwrap();
+    enc.change(|c| c.b_frames = 3).unwrap();
+    let mut t = enc.config().search;
     t.groups.motion_groups = true;
     t.groups.motion_floor = 0;
     t.b_prediction.temporal_direct_min_qp = Some(0);
@@ -969,7 +1024,7 @@ fn weighted_anchors_and_long_groups_across_exposure_changes() {
     t.inter8_rate = 19;
     t.local_trellis = true;
     t.inter4_trellis = true;
-    enc.set_tuning(t).unwrap();
+    enc.change(|c| c.search = t).unwrap();
 
     let mut pool = FramePool::new(video, depth + 1).unwrap();
     let mut expected = vec![Vec::new(); frames];
@@ -1069,15 +1124,14 @@ fn weighted_anchors_and_long_groups_across_exposure_changes() {
 #[test]
 #[ignore = "requires external ffmpeg"]
 fn bidirectional_wrap_crop_and_forced_cut() {
-    use wmedia_h264_enc::{EncodingMode, RateControl};
     let (w, h) = (82, 66);
     let base = TimeBase::new(1, 60).unwrap();
     let frames = 143;
-    let tools = CodingTools {
-        entropy: Entropy::Cabac,
+    let tools = Tools {
         subpixel: true,
         mode_decision: true,
-        variance_aq: true,
+        spatial_aq: true,
+        ..Default::default()
     };
     let live = EncodingMode::Live;
     let recording = EncodingMode::Recording;
@@ -1113,31 +1167,34 @@ fn bidirectional_wrap_crop_and_forced_cut() {
         (recording, 3, 30, true, true, 1, Auto),
         (recording, 4, 31, true, true, 1, Two),
     ] {
-        let mut enc = IntraEncoder::high(
+        let mut enc = H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(140),
+                slices: count,
+                tools,
+                ..basic(if tree {
+                    RateControl::Crf(qp)
+                } else {
+                    RateControl::Cqp(qp)
+                })
+            },
             size(w, h),
             base,
             base,
-            140,
-            if tree {
-                RateControl::Crf(qp)
-            } else {
-                RateControl::Cqp(qp)
-            },
-            tools,
-            count.try_into().unwrap(),
         )
         .unwrap();
-        enc.set_encoding_mode(mode).unwrap();
+        enc.change(|c| c.mode = mode).unwrap();
         let depth = mode.lookahead();
-        enc.set_mb_tree(tree).unwrap();
-        enc.set_rdo(rdo).unwrap();
-        enc.set_directional_intra(rdo).unwrap();
-        enc.set_max_b_frames(limit).unwrap();
-        enc.set_p_references(references).unwrap();
+        enc.change(|c| c.tools.temporal_aq = tree).unwrap();
+        enc.change(|c| c.tools.rdo = rdo).unwrap();
+        enc.change(|c| c.tools.directional_intra = rdo).unwrap();
+        enc.change(|c| c.b_frames = limit).unwrap();
+        enc.change(|c| c.p_references = references).unwrap();
         let pyramid = limit == 3 && references != Auto;
-        enc.set_b_pyramid(pyramid).unwrap();
+        enc.change(|c| c.b_pyramid = pyramid).unwrap();
         if rdo && limit > 0 {
-            let mut tuning = enc.tuning();
+            let mut tuning = enc.config().search;
             tuning.b_prediction.partition_cost = Some(3);
             tuning.b_prediction.deblock = matches!(qp, 34 | 35);
             tuning.b_prediction.intra8x8 = matches!(qp, 34..=36);
@@ -1172,16 +1229,16 @@ fn bidirectional_wrap_crop_and_forced_cut() {
                 probe.rdo = true;
                 tuning.motion.intra_probe = Some(probe);
             }
-            enc.set_tuning(tuning).unwrap();
+            enc.change(|c| c.search = tuning).unwrap();
         }
         if references == Two && limit > 0 {
-            let mut t = enc.tuning();
+            let mut t = enc.config().search;
             t.b_dependency_strength = 32;
             t.qp.disposable_b = 6;
             t.qp.outer_b_delta = 4;
             t.motion.zero_penalty = 3;
             t.b_prediction.non_direct = 4;
-            enc.set_tuning(t).unwrap();
+            enc.change(|c| c.search = t).unwrap();
         }
         let mut pool = FramePool::new(size(w, h), depth + 1).unwrap();
         let mut stream = Vec::new();

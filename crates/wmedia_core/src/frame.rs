@@ -1,12 +1,11 @@
-use crate::{Timestamp, Video};
+use crate::{ColorTags, PixelFormat, Timestamp, Video};
+use bytes::Bytes;
 use std::{marker::PhantomData, sync::Arc};
 
-/// CPU layout. Dimensions describe visible row bytes and row count for each plane.
+/// CPU layout known at compile time.
 pub trait PixelLayout {
-    /// Number of independent planes.
-    const PLANES: usize;
-    /// Rejects unavailable planes and arithmetic overflow.
-    fn shape(size: Video, index: usize) -> Option<(usize, usize)>;
+    /// The same layout as a run-time value.
+    const FORMAT: PixelFormat;
 }
 
 /// Planar 8-bit 4:2:0.
@@ -18,55 +17,29 @@ pub struct Bgra;
 /// Packed red, green, blue and alpha.
 pub struct Rgba;
 
-impl PixelLayout for Yuv420p {
-    const PLANES: usize = 3;
-    fn shape(size: Video, index: usize) -> Option<(usize, usize)> {
-        let (w, h) = (size.width.get() as usize, size.height.get() as usize);
-        match index {
-            0 => Some((w, h)),
-            1 | 2 => Some((w.div_ceil(2), h.div_ceil(2))),
-            _ => None,
+macro_rules! layouts {
+    ($($name:ident),+) => {$(
+        impl PixelLayout for $name {
+            const FORMAT: PixelFormat = PixelFormat::$name;
         }
-    }
+    )+};
 }
-
-impl PixelLayout for Nv12 {
-    const PLANES: usize = 2;
-    fn shape(size: Video, index: usize) -> Option<(usize, usize)> {
-        let (w, h) = Yuv420p::shape(size, index)?;
-        match index {
-            0 => Some((w, h)),
-            1 => Some((w.checked_mul(2)?, h)),
-            _ => None,
-        }
-    }
-}
-
-impl PixelLayout for Rgba {
-    const PLANES: usize = 1;
-    fn shape(size: Video, index: usize) -> Option<(usize, usize)> {
-        if index != 0 {
-            return None;
-        }
-        Some((
-            (size.width.get() as usize).checked_mul(4)?,
-            size.height.get() as usize,
-        ))
-    }
-}
-
-impl PixelLayout for Bgra {
-    const PLANES: usize = 1;
-    fn shape(size: Video, index: usize) -> Option<(usize, usize)> {
-        Rgba::shape(size, index)
-    }
-}
+layouts!(Yuv420p, Nv12, Bgra, Rgba);
 
 /// A plane starting at the first visible pixel. The last row may omit padding.
 #[derive(Clone, Copy)]
 pub struct Plane<'a> {
     /// Accessible bytes.
     pub data: &'a [u8],
+    /// Distance between consecutive rows in bytes.
+    pub stride: usize,
+}
+
+/// A plane that shares its bytes, for pixels that do not come from a pool.
+#[derive(Clone)]
+pub struct SharedPlane {
+    /// Bytes from the first visible pixel. The last row may omit padding.
+    pub data: Bytes,
     /// Distance between consecutive rows in bytes.
     pub stride: usize,
 }
@@ -79,6 +52,52 @@ struct Buffer {
 enum Planes<'a> {
     External(&'a [Plane<'a>]),
     Pooled(&'a [Buffer]),
+    Shared(&'a [SharedPlane]),
+}
+
+impl<'a> Planes<'a> {
+    fn get(&self, index: usize) -> Option<Plane<'a>> {
+        match self {
+            Self::External(planes) => planes.get(index).copied(),
+            Self::Pooled(planes) => planes.get(index).map(|p| Plane {
+                data: &p.data,
+                stride: p.stride,
+            }),
+            Self::Shared(planes) => planes.get(index).map(|p| Plane {
+                data: &p.data,
+                stride: p.stride,
+            }),
+        }
+    }
+
+    // Whether every visible row of every plane is there.
+    fn cover(&self, format: PixelFormat, size: Video) -> bool {
+        (0..format.planes()).all(|i| {
+            let (Some(plane), Some((width, height))) = (self.get(i), format.shape(size, i)) else {
+                return false;
+            };
+            let required = plane
+                .stride
+                .checked_mul(height - 1)
+                .and_then(|n| n.checked_add(width));
+            plane.stride >= width && required.is_some_and(|n| plane.data.len() >= n)
+        })
+    }
+}
+
+#[derive(Clone)]
+enum Storage {
+    Pooled(Arc<Vec<Buffer>>),
+    Shared(Arc<[SharedPlane]>),
+}
+
+impl Storage {
+    fn planes(&self) -> Planes<'_> {
+        match self {
+            Self::Pooled(planes) => Planes::Pooled(planes),
+            Self::Shared(planes) => Planes::Shared(planes),
+        }
+    }
 }
 
 /// Validated, borrowed CPU image. Does not require a reference-frame border.
@@ -91,22 +110,11 @@ pub struct FrameRef<'a, P: PixelLayout> {
 impl<'a, P: PixelLayout> FrameRef<'a, P> {
     /// Checks all visible rows before accepting external memory.
     pub fn new(size: Video, planes: &'a [Plane<'a>]) -> Option<Self> {
-        if planes.len() != P::PLANES {
-            return None;
-        }
-        for (i, plane) in planes.iter().enumerate() {
-            let (width, height) = P::shape(size, i)?;
-            let required = plane
-                .stride
-                .checked_mul(height.checked_sub(1)?)?
-                .checked_add(width)?;
-            if plane.stride < width || plane.data.len() < required {
-                return None;
-            }
-        }
-        Some(Self {
+        let count = planes.len();
+        let planes = Planes::External(planes);
+        (count == P::FORMAT.planes() && planes.cover(P::FORMAT, size)).then_some(Self {
             size,
-            planes: Planes::External(planes),
+            planes,
             layout: PhantomData,
         })
     }
@@ -118,13 +126,7 @@ impl<'a, P: PixelLayout> FrameRef<'a, P> {
 
     /// A plane with its actual row stride.
     pub fn plane(&self, index: usize) -> Option<Plane<'a>> {
-        match self.planes {
-            Planes::External(planes) => planes.get(index).copied(),
-            Planes::Pooled(planes) => planes.get(index).map(|p| Plane {
-                data: &p.data,
-                stride: p.stride,
-            }),
-        }
+        self.planes.get(index)
     }
 }
 
@@ -145,9 +147,9 @@ impl<P: PixelLayout> FramePool<P> {
         slots.try_reserve_exact(capacity).ok()?;
         for _ in 0..capacity {
             let mut planes = Vec::new();
-            planes.try_reserve_exact(P::PLANES).ok()?;
-            for i in 0..P::PLANES {
-                let (width, height) = P::shape(size, i)?;
+            planes.try_reserve_exact(P::FORMAT.planes()).ok()?;
+            for i in 0..P::FORMAT.planes() {
+                let (width, height) = P::FORMAT.shape(size, i)?;
                 let stride = width.checked_next_multiple_of(64)?;
                 let len = stride.checked_mul(height)?;
                 let mut data = Vec::new();
@@ -196,9 +198,10 @@ impl<P: PixelLayout> FrameMut<'_, P> {
     /// Share pixels without copying. Releases the mutable pool borrow.
     pub fn freeze(self) -> Frame<P> {
         Frame {
-            planes: Arc::clone(self.slot),
+            planes: Storage::Pooled(Arc::clone(self.slot)),
             size: self.size,
             pts: None,
+            color: None,
             layout: PhantomData,
         }
     }
@@ -206,10 +209,13 @@ impl<P: PixelLayout> FrameMut<'_, P> {
 
 /// Immutable shared pixels with per-submission timing.
 pub struct Frame<P: PixelLayout> {
-    planes: Arc<Vec<Buffer>>,
+    planes: Storage,
     size: Video,
     /// Presentation position, if known.
     pub pts: Option<Timestamp>,
+    /// Interpretation of the samples, if known. Decoders and conversions set
+    /// it. An encoder describes its stream once, in its own settings.
+    pub color: Option<ColorTags>,
     layout: PhantomData<P>,
 }
 
@@ -219,6 +225,7 @@ impl<P: PixelLayout> std::fmt::Debug for Frame<P> {
             .field("layout", &std::any::type_name::<P>())
             .field("size", &self.size)
             .field("pts", &self.pts)
+            .field("color", &self.color)
             .finish_non_exhaustive()
     }
 }
@@ -229,6 +236,7 @@ impl<P: PixelLayout> Clone for Frame<P> {
             planes: self.planes.clone(),
             size: self.size,
             pts: self.pts,
+            color: self.color,
             layout: PhantomData,
         }
     }
@@ -239,22 +247,92 @@ impl<P: PixelLayout> Frame<P> {
     pub fn view(&self) -> FrameRef<'_, P> {
         FrameRef {
             size: self.size,
-            planes: Planes::Pooled(&self.planes),
+            planes: self.planes.planes(),
             layout: PhantomData,
         }
     }
 }
 
-/// Runtime layout selection for the initial CPU formats.
-pub enum AnyFrame {
-    /// Planar 4:2:0.
-    Yuv420p(Frame<Yuv420p>),
-    /// Semi-planar 4:2:0.
-    Nv12(Frame<Nv12>),
-    /// Packed BGRA.
-    Bgra(Frame<Bgra>),
-    /// Packed RGBA.
-    Rgba(Frame<Rgba>),
+/// Immutable shared pixels whose layout is known at run time. Every
+/// [`Frame`] converts into it without a copy.
+#[derive(Clone)]
+pub struct AnyFrame {
+    format: PixelFormat,
+    planes: Storage,
+    size: Video,
+    /// Presentation position, if known.
+    pub pts: Option<Timestamp>,
+    /// Interpretation of the samples, as in [`Frame::color`].
+    pub color: Option<ColorTags>,
+}
+
+impl AnyFrame {
+    /// Share existing planes without a copy. Returns `None` unless all visible
+    /// rows of every plane are there.
+    pub fn from_planes(format: PixelFormat, size: Video, planes: &[SharedPlane]) -> Option<Self> {
+        (planes.len() == format.planes() && Planes::Shared(planes).cover(format, size)).then(|| {
+            Self {
+                format,
+                planes: Storage::Shared(planes.into()),
+                size,
+                pts: None,
+                color: None,
+            }
+        })
+    }
+
+    /// Memory layout.
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    /// Visible dimensions.
+    pub fn size(&self) -> Video {
+        self.size
+    }
+
+    /// A plane with its actual row stride.
+    pub fn plane(&self, index: usize) -> Option<Plane<'_>> {
+        self.planes.planes().get(index)
+    }
+
+    /// Select the layout at compile time. Returns the frame when it has
+    /// another layout.
+    pub fn into_layout<P: PixelLayout>(self) -> Result<Frame<P>, Self> {
+        if self.format != P::FORMAT {
+            return Err(self);
+        }
+        Ok(Frame {
+            planes: self.planes,
+            size: self.size,
+            pts: self.pts,
+            color: self.color,
+            layout: PhantomData,
+        })
+    }
+}
+
+impl<P: PixelLayout> From<Frame<P>> for AnyFrame {
+    fn from(frame: Frame<P>) -> Self {
+        Self {
+            format: P::FORMAT,
+            planes: frame.planes,
+            size: frame.size,
+            pts: frame.pts,
+            color: frame.color,
+        }
+    }
+}
+
+impl std::fmt::Debug for AnyFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnyFrame")
+            .field("format", &self.format)
+            .field("size", &self.size)
+            .field("pts", &self.pts)
+            .field("color", &self.color)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]
@@ -334,5 +412,42 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn layouts_convert_both_ways_without_copies() {
+        let mut pool = FramePool::<Yuv420p>::new(size(), 1).unwrap();
+        let mut frame = pool.try_acquire().unwrap().freeze();
+        frame.color = Some(ColorTags::BT709);
+        let at = frame.view().plane(2).unwrap().data.as_ptr();
+        let any = AnyFrame::from(frame);
+        assert_eq!((any.format(), any.size()), (PixelFormat::Yuv420p, size()));
+        let any = any.into_layout::<Nv12>().map(drop).unwrap_err();
+        let frame = any.into_layout::<Yuv420p>().unwrap();
+        assert_eq!(frame.view().plane(2).unwrap().data.as_ptr(), at);
+        assert_eq!(frame.color, Some(ColorTags::BT709));
+    }
+
+    #[test]
+    fn shared_planes_keep_their_bytes_and_are_checked() {
+        let plane = |bytes: usize, stride| SharedPlane {
+            data: vec![7; bytes].into(),
+            stride,
+        };
+        // The last chroma row leaves out its padding.
+        let planes = [plane(18, 6), plane(18, 10)];
+        let frame = AnyFrame::from_planes(PixelFormat::P010, size(), &planes).unwrap();
+        assert_eq!(
+            frame.plane(1).unwrap().data.as_ptr(),
+            planes[1].data.as_ptr()
+        );
+        assert!(frame.plane(2).is_none());
+        for bad in [
+            &planes[..1],
+            &[plane(17, 6), plane(18, 10)],
+            &[plane(18, 5), plane(18, 10)],
+        ] {
+            assert!(AnyFrame::from_planes(PixelFormat::P010, size(), bad).is_none());
+        }
     }
 }

@@ -8,15 +8,15 @@ wmedia 是一套 Rust 原生的音视频处理生态，以 [Apache-2.0](LICENSE)
 
 P1 已提供[纯 Rust H.264 直播编码器](crates/wmedia_h264_enc/README.md)、[核心类型](crates/wmedia_core/README.md)和 [fMP4、MP4、FLV 录制](crates/wmedia_format/README.md)。[测试台](crates/wmedia_bench/README.md)分别测量全帧内和帧间编码。
 
-P2.2 增加可选的 Main Profile CABAC、四分之一像素运动估计、宏块模式决策和方差 AQ。默认仍为 CAVLC。[真实素材对照](crates/wmedia_bench/research/mac/acceptance.md#before-the-presets)显示压缩效率已有改善，当前标量路径尚未达到 1080p60 直播目标。
+P2.2 增加可选的 Main Profile CABAC、四分之一像素运动估计、宏块模式决策和方差 AQ。默认仍为 CAVLC。[真实素材对照](crates/wmedia_bench/research/video/mac/acceptance.md#before-the-presets)显示压缩效率已有改善，当前标量路径尚未达到 1080p60 直播目标。
 
-P2.3 根据[摄像头、游戏和录屏素材的性能分析](crates/wmedia_bench/research/mac/kernels.md#which-kernels-matter)，将分数像素搜索与预测移入 [DSP 内核](crates/wmedia_dsp/README.md)。P2.4.1 在支持 NEON 的小端 AArch64 上加速[亮度插值和运动搜索](crates/wmedia_bench/research/mac/kernels.md#motion-search-and-prediction)，保留标量回退。
+P2.3 根据[摄像头、游戏和录屏素材的性能分析](crates/wmedia_bench/research/video/mac/kernels.md#which-kernels-matter)，将分数像素搜索与预测移入 [DSP 内核](crates/wmedia_dsp/README.md)。P2.4.1 在支持 NEON 的小端 AArch64 上加速[亮度插值和运动搜索](crates/wmedia_bench/research/video/mac/kernels.md#motion-search-and-prediction)，保留标量回退。
 
-P2.6 支持三种编码模式。现有构造函数默认当帧输出，可在首次提交前调用 `set_encoding_mode`，为直播或录制启用 10 帧或 40 帧前视。默认输出 IDR/P。High 配置的 Live 和 Recording 可用 `set_b_frames(true)` 开启自适应 B 帧，每两个参考帧之间最多插入一帧。[Apple Silicon 分场景实测](crates/wmedia_bench/research/mac/acceptance.md#history)显示三条主线都还没有通过全部验收。[B 帧对照实验](crates/wmedia_bench/research/common/b_pictures.md#one-disposable-b-picture)中，游戏片段的 SSIM 码率差缩小，VMAF 结果因分辨率和模式而异。[P 帧运动搜索优化](crates/wmedia_bench/research/common/motion_search.md#neighbours-and-the-previous-vector-field)进一步缩小了游戏和摄像头素材的码率差距。
+P2.6 支持三种编码模式。`H264Config::mode` 选择当帧输出、直播的 10 帧前视或录制的 40 帧前视。`H264Config::preset` 返回各模式的推荐设置，直播和录制含 B 帧。`H264Config::basic` 只输出 IDR/P。[Apple Silicon 分场景实测](crates/wmedia_bench/research/video/mac/acceptance.md#history)显示三条主线都还没有通过全部验收。[B 帧对照实验](crates/wmedia_bench/research/video/common/b_pictures.md#one-disposable-b-picture)中，游戏片段的 SSIM 码率差缩小，VMAF 结果因分辨率和模式而异。[P 帧运动搜索优化](crates/wmedia_bench/research/video/common/motion_search.md#neighbours-and-the-previous-vector-field)进一步缩小了游戏和摄像头素材的码率差距。
 
-P2.7 为 Live 和 Recording 加入实验性的[块级时域码率分配](crates/wmedia_bench/research/common/rate_allocation.md#three-thresholds)。开启方差 AQ 并使用 ABR、CBR 或 CRF 后，可调用 `set_mb_tree(true)` 启用，队列上限不变。
+P2.7 为 Live 和 Recording 加入实验性的[块级时域码率分配](crates/wmedia_bench/research/video/common/rate_allocation.md#three-thresholds)。开启空间 AQ 并使用 ABR、CBR 或 CRF 后，可用 `Tools::temporal_aq` 启用，队列上限不变。
 
-MB-tree 默认按三档阈值调整 QP。要试用[对数分配](crates/wmedia_bench/research/common/rate_allocation.md#a-logarithmic-scale)，可在提交首帧前用 `encoder.tuning()` 取得当前配置，把 `temporal_model` 设为 `wmedia_h264_enc::tuning::TemporalModel::Logarithmic`，再调用 `encoder.set_tuning(tuning)?`。[Recording](crates/wmedia_bench/research/common/rate_allocation.md#flat-areas-and-smoothing) 还会跟踪连续重复的平坦区域，平滑相邻宏块的 QP 偏移。两种模型在相同 CRF 下的实际码率可能不同。
+MB-tree 默认按三档阈值调整 QP。要试用[对数分配](crates/wmedia_bench/research/video/common/rate_allocation.md#a-logarithmic-scale)，可把设置中的 `search.temporal_model` 设为 `wmedia_h264_enc::tuning::TemporalModel::Logarithmic`。[Recording](crates/wmedia_bench/research/video/common/rate_allocation.md#flat-areas-and-smoothing) 还会跟踪连续重复的平坦区域，平滑相邻宏块的 QP 偏移。两种模型在相同 CRF 下的实际码率可能不同。
 
 ```sh
 cargo build --workspace --locked
@@ -61,13 +61,13 @@ cargo test --workspace --all-features --release --locked
 
 按输入的精确帧率计算 IDR 间隔上限，向下取整到整帧。60 fps 时，直播和录制上限分别为 120 帧和 240 帧。遇到场景切换可以提前插入 IDR。
 
-[验收协议](crates/wmedia_bench/research/protocols/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程，OpenH264 使用自动线程和四个固定切片。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
+[验收协议](crates/wmedia_bench/research/video/protocols/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程，OpenH264 使用自动线程和四个固定切片。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
 
-每个输入和分辨率都要通过。若对照曲线重复、非单调或双方没有共同画质区间，按[补测与逐点验收规则](crates/wmedia_bench/research/protocols/tracks_protocol.md#quality-decisions)保留全部原始点。补测后仍无法计算时，每个对照点都须对应一个实测码率不超过其 110%、三项画质同时不低于它的 wmedia 点。逐点通过单列，不能覆盖已测出的超标项、wmedia 自身的异常或未解决项。
+每个输入和分辨率都要通过。若对照曲线重复、非单调或双方没有共同画质区间，按[补测与逐点验收规则](crates/wmedia_bench/research/video/protocols/tracks_protocol.md#quality-decisions)保留全部原始点。补测后仍无法计算时，每个对照点都须对应一个实测码率不超过其 110%、三项画质同时不低于它的 wmedia 点。逐点通过单列，不能覆盖已测出的超标项、wmedia 自身的异常或未解决项。
 
-Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 段素材通过画质检查。Motorcycle 和 Zero AD 在部分测试点仍未达到速度要求。ZeroLatency 沿用 `mac-dev3` 的行为，在四线程、四切片下有 31/35 段素材同时通过速度和画质检查，七段连续长片全部通过。详见 [Mac 结果](crates/wmedia_bench/research/mac/acceptance.md)。
+Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 段素材通过画质检查。Motorcycle 和 Zero AD 在部分测试点仍未达到速度要求。ZeroLatency 沿用 `mac-dev3` 的行为，在四线程、四切片下有 31/35 段素材同时通过速度和画质检查，七段连续长片全部通过。详见 [Mac 结果](crates/wmedia_bench/research/video/mac/acceptance.md)。
 
-在 Windows 上，最近一次用全部 22 段素材实测的 Recording 版本与 x264 medium 相比，同等 PSNR、SSIM、VMAF 下码率中位数分别低 7.4%、4.7% 和 8.7%，22 段素材全部快 10% 以上。那个版本使用较早的策略。现在所有平台默认使用 `mac-dev4`，在 Windows 上只测了四段素材：Live 和 ZeroLatency 四段画质全部达标，Recording 三段达标，桌面内容的 SSIM 没有达标。详见 [Recording](crates/wmedia_bench/research/windows/recording.md#在-windows-上打开-mac-dev4) 以及 [Live 和 ZeroLatency](crates/wmedia_bench/research/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) 的结果。
+在 Windows 上，最近一次用全部 22 段素材实测的 Recording 版本与 x264 medium 相比，同等 PSNR、SSIM、VMAF 下码率中位数分别低 7.4%、4.7% 和 8.7%，22 段素材全部快 10% 以上。那个版本使用较早的策略。现在所有平台默认使用 `mac-dev4`，在 Windows 上只测了四段素材：Live 和 ZeroLatency 四段画质全部达标，Recording 三段达标，桌面内容的 SSIM 没有达标。详见 [Recording](crates/wmedia_bench/research/video/windows/recording.md#在-windows-上打开-mac-dev4) 以及 [Live 和 ZeroLatency](crates/wmedia_bench/research/video/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) 的结果。
 
 [研究笔记](crates/wmedia_bench/research/README.md)记录了试过哪些思路、效果如何，以及哪些没有采用。
 
@@ -75,11 +75,11 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 
 | 能力 | 内容 |
 |---|---|
-| H.264 解码 | 纯 Rust 软件解码器，与编码器共享 SIMD kernel |
-| 封装 / 解封装 | MP4、fMP4、FLV 封装；MP4/MOV 解封装；sans-IO 设计 |
+| 视频解码 | 纯 Rust 软件解码器：H.264（与编码器共享 SIMD kernel）、VP8 和 VP9（含透明通道） |
+| 封装 / 解封装 | MP4、fMP4、FLV 封装；MP4/MOV、MKV/WebM、MPEG-TS 解封装；sans-IO 设计 |
 | 像素处理 | yuv420p / nv12 / bgra / rgba 之间的转换与缩放 |
-| 音频 | 重采样；Opus 编解码；AAC（通过平台编码器） |
-| 硬件加速 | VideoToolbox（macOS）、Media Foundation（Windows）、WebCodecs（浏览器） |
+| 音频 | 重采样；Opus 编解码；纯 Rust 的 AAC-LC 编码器；AAC 解码 |
+| 硬件加速 | NVENC 编码，D3D12 和 D3D11 解码 H.264、HEVC、VP9、AV1（Windows）、VideoToolbox（macOS）、WebCodecs（浏览器） |
 
 ### 支持平台
 
@@ -98,7 +98,7 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 - **不提供 filter graph。** wmedia 提供可组合的组件，如何串联由使用者决定。
 - **不维护面向用户的命令行产品。** 仓库内的 [wmedia CLI](crates/wmedia_cli/README.md) 仅用于在本地调用公开 API 做目视测试，不发布，也不承诺命令行兼容性。
 - **不实现网络协议。** RTMP、SRT、WebRTC、HLS 等不在 wmedia 的范围内，它们适合作为基于 wmedia 的独立项目。
-- **第一版不追求格式覆盖面。** H.264 之外的视频编码、隔行扫描、10-bit、4:2:2 / 4:4:4、MKV/WebM 等都不在第一版范围内。我们宁可把少数格式做到最好，也不做一堆“能用但不好用”的格式。
+- **第一版不追求格式覆盖面。** 软件编码只支持 8 位逐行 4:2:0 的 H.264。HEVC 和 AV1 只有显卡能解码时才能导入。不支持隔行视频。我们宁可把少数格式做到最好，也不做一堆“能用但不好用”的格式。
 - **不封装 FFmpeg。** wmedia 不会以任何形式链接或捆绑 FFmpeg、x264 等 (L)GPL 库。
 
 ## 设计原则
@@ -120,10 +120,24 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 | P1 | P 帧、运动估计、码率控制；MP4 / fMP4 / FLV 封装 |
 | [P2](DESIGN.zh.md#101-p2-实施顺序与验证) | P2.1 标量优化 → P2.2 编码工具 → P2.3 性能分析与 DSP 分发 → P2.4 SIMD → P2.5 High 配置 → P2.6 分场景基线 → P2.7 时域分配 → P2.8 RDO → P2.9 预测与 GOP → P2.10 并行 → P2.11 量化 → P2.12 验收 |
 | P3 | 在 ChiyoCast 中验证集成；H.264 解码器、MP4 解封装、像素处理 |
-| P4 | 平台硬件后端、音频组件 |
-| P5 | 录制调优、psy-rd 和 MPEG-TS 解封装 |
+| P4 | 平台硬件后端、音频组件、MKV/WebM 和 MPEG-TS 解封装、VP8 和 VP9 解码 |
+| P5 | 录制调优和 psy-rd |
 
-ChiyoCast 是首个用于验证设计的实际应用。wmedia 第一版的发布与 ChiyoCast 完全移除 FFmpeg 是两个独立的里程碑。
+ChiyoCast 是首个用于验证设计的实际应用。第一版的目标是补齐 ChiyoCast 移除 FFmpeg 所需的全部能力。
+
+## 特别感谢
+
+wmedia 的部分实现参考了以下开源项目。感谢所有作者。
+
+| 项目 | 许可证 | 参考内容 |
+|---|---|---|
+| [OpenH264](https://github.com/cisco/openh264)（Cisco） | [BSD-2-Clause](crates/wmedia_h264_enc/LICENSE-OpenH264) | CABAC 数值表；用 Rust 改写的运动搜索候选和分区筛选 |
+| [libxaac](https://github.com/ittiam-systems/libxaac)（Ittiam、Android 开源项目） | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC-LC 数值表；用 Rust 改写的心理声学模型 |
+| [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers)（NVIDIA、FFmpeg） | [MIT](crates/wmedia_hw/LICENSE-nv-codec-headers) | 翻译成 Rust 的 NVENC 接口声明 |
+| [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | 编码器优化的验证方法和屏幕滚动测试的思路 |
+| [rav1e](https://github.com/xiph/rav1e) | BSD-2-Clause | DSP 分发和前视组织方式的思路 |
+
+全部参考项目及其使用方式见[设计文档](DESIGN.zh.md#9-参考项目)。这份名单用于致谢，不能代替许可证文件。分发 wmedia 的源码或二进制时，请保留表中链接的声明。
 
 ## 许可证与知识产权
 
@@ -134,9 +148,11 @@ wmedia 以 [Apache-2.0](LICENSE) 许可证发布。除非你另有明确声明�
 - 不阅读、不移植 x264、FFmpeg 等 GPL / LGPL 项目的源代码。实现依据为 ITU-T 等公开规范、公开论文，以及许可证兼容的项目。
 - x264、FFmpeg 只作为外部程序出现在测试和 benchmark 中，用于对照，不会被链接或分发。
 - H.264 编码器包含 OpenH264 的数值表和以 Rust 改写的运动搜索逻辑。分发源码或二进制时，请一并保留 [Cisco 的 BSD-2-Clause 版权声明、条款和免责声明](crates/wmedia_h264_enc/LICENSE-OpenH264)。
+- AAC 编码器包含 libxaac 的数值表和以 Rust 改写的算法。请同样保留[它的 Apache-2.0 声明](crates/wmedia_audio/LICENSE-libxaac)。
+- NVENC 适配层包含由 nv-codec-headers 翻译的声明。请同样保留[它的 MIT 声明](crates/wmedia_hw/LICENSE-nv-codec-headers)。
 - 所有依赖都必须使用与 Apache-2.0 兼容的许可证，并由 `cargo-deny` 在 CI 中检查。
 
-**关于专利**：H.264 等视频编码标准可能受专利保护。wmedia 的许可证只涵盖代码的著作权，不授予任何第三方专利的许可。请在发布使用 wmedia 的产品之前，自行评估所在地区的专利风险。
+**关于专利**：H.264、AAC、HEVC 等编码标准可能受专利保护。wmedia 的许可证只涵盖代码的著作权，不授予任何第三方专利的许可。请在发布使用 wmedia 的产品之前，自行评估所在地区的专利风险。
 
 ## 参与贡献
 

@@ -1,7 +1,7 @@
 //! Append-only ISO BMFF. Each sample has its own mdat. Only flat files
 //! retain a sample table. Fragment offsets are relative to the current moof.
 use crate::MuxError;
-use wmedia_core::{Audio, Bytes, StreamDesc, Video};
+use wmedia_core::{Audio, Bytes, ColorTags, StreamDesc, Video};
 
 const MOVIE_SCALE: u32 = 1_000_000;
 const UNIT: [u32; 9] = [65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30];
@@ -74,7 +74,11 @@ impl Boxes {
     }
 }
 
-pub(crate) fn avc_entry(size: Video, avcc: &[u8]) -> Result<Bytes, MuxError> {
+pub(crate) fn avc_entry(
+    size: Video,
+    avcc: &[u8],
+    color: Option<ColorTags>,
+) -> Result<Bytes, MuxError> {
     let width = u16::try_from(size.width.get()).map_err(|_| MuxError::Limit)?;
     let height = u16::try_from(size.height.get()).map_err(|_| MuxError::Limit)?;
     let mut entry = Boxes::default();
@@ -88,6 +92,16 @@ pub(crate) fn avc_entry(size: Video, avcc: &[u8]) -> Result<Bytes, MuxError> {
         b.short(24);
         b.short(0xffff);
         b.atom(b"avcC", |b| b.bytes(avcc));
+        // Players that skip the SPS still find the colour description here.
+        if let Some(c) = color {
+            b.atom(b"colr", |b| {
+                b.bytes(b"nclx");
+                for code in [c.primaries, c.transfer, c.matrix] {
+                    b.short(code.into());
+                }
+                b.bytes(&[u8::from(c.full_range) << 7]);
+            });
+        }
     });
     Ok(entry.0.into())
 }
@@ -210,9 +224,6 @@ impl Movie {
             let next = offset.checked_add(u64::from(len)).ok_or(MuxError::Limit)?;
             if let Some(prev) = track.index.last_mut() {
                 let delta = u32::try_from(s.time - prev.time).map_err(|_| MuxError::Timestamp)?;
-                if s.audio && delta != prev.duration {
-                    return Err(MuxError::Timestamp);
-                }
                 let prev_end = s
                     .time
                     .checked_add(u64::from(prev.delay))

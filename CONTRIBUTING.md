@@ -32,7 +32,7 @@ cargo test --workspace --all-features --locked --release
 For codec changes, install the external FFmpeg and x264 executables and run the interoperability tests. For DSP changes, exercise the benchmark harness.
 
 ```sh
-cargo test --locked --release --all-features -p wmedia_h264_enc -p wmedia_format -- --include-ignored
+cargo test --locked --release --all-features -p wmedia_h264_enc -p wmedia_format -p wmedia_audio -- --include-ignored
 cargo bench --locked -p wmedia_dsp --bench h264 -- --test
 ```
 

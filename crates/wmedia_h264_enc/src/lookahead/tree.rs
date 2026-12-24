@@ -565,12 +565,12 @@ pub(super) struct Allocation {
 
 impl Default for Allocation {
     fn default() -> Self {
-        Self::new(&crate::Tuning::default(), super::EncodingMode::Live)
+        Self::new(&crate::SearchTuning::default(), super::EncodingMode::Live)
     }
 }
 
 impl Allocation {
-    pub(super) fn new(policy: &crate::Tuning, mode: super::EncodingMode) -> Self {
+    pub(super) fn new(policy: &crate::SearchTuning, mode: super::EncodingMode) -> Self {
         Self {
             model: policy.temporal_model,
             thresholds: policy.dependency_thresholds,
@@ -1959,10 +1959,19 @@ fn motion_groups_respect_repeats_motion_and_control_boundaries() {
         height: 16.try_into().unwrap(),
     };
     let time = TimeBase::new(1, 60).unwrap();
-    let mut enc = H264Encoder::live(size, time, time, 60, RateControl::Crf(27)).unwrap();
-    enc.set_encoding_mode(EncodingMode::Recording).unwrap();
+    let mut enc = H264Encoder::new(
+        crate::H264Config {
+            keyframe_interval: Some(60),
+            ..crate::H264Config::basic(RateControl::Crf(27))
+        },
+        size,
+        time,
+        time,
+    )
+    .unwrap();
+    enc.change(|c| c.mode = EncodingMode::Recording).unwrap();
     let look = enc.lookahead.as_mut().unwrap();
-    let groups = crate::Tuning::default().groups;
+    let groups = crate::SearchTuning::default().groups;
     let mut pool = FramePool::<Yuv420p>::new(size, 5).unwrap();
     let mut make = |level| {
         let mut frame = pool.try_acquire().unwrap();
@@ -2143,7 +2152,7 @@ fn midpoint_descendants_propagate_through_both_lists() {
 #[test]
 fn logarithmic_steps_round_the_full_dependency_ratio() {
     let model = TemporalModel::Logarithmic;
-    let thresholds = crate::Tuning::default().dependency_thresholds;
+    let thresholds = crate::SearchTuning::default().dependency_thresholds;
     for score in 0u32..=16_384 {
         let rounded = (2. * (1. + f64::from(score) / 256.).log2()).round() as i8;
         assert_eq!(
@@ -2183,7 +2192,7 @@ fn logarithmic_allocation_keeps_reused_detail_on_predicted_blocks() {
     assert_eq!(estimate(Thresholds).weight, 0);
     let link = estimate(Logarithmic);
     assert_eq!(link.weight, 240);
-    let thresholds = crate::Tuning::default().dependency_thresholds;
+    let thresholds = crate::SearchTuning::default().dependency_thresholds;
     let repeated = |link: Link, model: TemporalModel| {
         let mut total = 0;
         for _ in 0..super::EncodingMode::Recording.lookahead() {
@@ -2256,7 +2265,7 @@ fn a_settled_layout_change_cannot_cache_a_p_map_for_the_new_idr() {
     assert!(!before.cut(after));
     assert!(before.settled_cut(after, queue.get(2)));
     assert!(queue[1].analysis.links.iter().all(|link| link.weight > 0));
-    let policy = Allocation::new(&crate::Tuning::default(), super::EncodingMode::Live);
+    let policy = Allocation::new(&crate::SearchTuning::default(), super::EncodingMode::Live);
     // Six successors normally prepare two maps. The second has an
     // incoming link to the old scene and would be priced as a P picture.
     tree.plan(&mut queue, 0, 6, true, policy, false);
@@ -2297,7 +2306,7 @@ fn live_visibility_follows_dependencies_while_the_window_repeats() {
     let still = vec![picture(0); 6];
     let moving: Vec<_> = (0..6).map(|i| picture(4 * i)).collect();
     let plan = |frames: &[Frame<Yuv420p>], model, mode| {
-        let policy = crate::Tuning {
+        let policy = crate::SearchTuning {
             temporal_model: model,
             ..Default::default()
         };
@@ -2349,7 +2358,7 @@ fn live_visibility_follows_dependencies_while_the_window_repeats() {
 #[test]
 fn reference_credit_depends_on_residual_size_in_recording_crf() {
     use super::EncodingMode::{Live, Recording};
-    let mut policy = crate::Tuning::default();
+    let mut policy = crate::SearchTuning::default();
     let prior = Allocation::new(&policy, Recording);
     policy.temporal_model = TemporalModel::Logarithmic;
     let live = Allocation::new(&policy, Live);
@@ -2400,7 +2409,7 @@ fn reference_credit_depends_on_residual_size_in_recording_crf() {
 
 #[test]
 fn quantization_preserves_unsupported_and_perfect_motion_links() {
-    let policy = crate::Tuning {
+    let policy = crate::SearchTuning {
         temporal_model: TemporalModel::Logarithmic,
         ..Default::default()
     };
@@ -2430,7 +2439,7 @@ fn quantization_preserves_unsupported_and_perfect_motion_links() {
 #[test]
 fn only_the_long_logarithmic_window_carries_flat_reuse() {
     use super::EncodingMode::{Live, Recording};
-    let mut tuning = crate::Tuning::default();
+    let mut tuning = crate::SearchTuning::default();
     let base = Allocation::new(&tuning, Recording);
     tuning.temporal_model = TemporalModel::Logarithmic;
     let live = Allocation::new(&tuning, Live);

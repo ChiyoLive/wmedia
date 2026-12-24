@@ -1,9 +1,16 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+mod config;
+pub use config::{H264Config, Profile, Tools};
 mod dpb;
 pub use dpb::PReferences;
 use dpb::{PictureId, References};
+mod error;
+pub use error::Error;
+use error::invalid;
+mod headers;
+use headers::Slice;
 mod lookahead;
 pub use lookahead::{EncodingMode, InputAnalyzer, PreparedFrame};
 mod picture;
@@ -15,7 +22,8 @@ mod rate;
 mod slices;
 pub mod tuning;
 pub use rate::RateControl;
-pub use tuning::Tuning;
+pub use tuning::SearchTuning;
+pub use wmedia_core::Threads;
 
 use picture::{Picture, Trial};
 use std::sync::{Arc, OnceLock};
@@ -23,51 +31,41 @@ use wmedia_core::{
     Encoder, Frame, Output, Packet, PacketFlags, PacketTiming, Plane, Rounding, Session,
     StreamDesc, SubmitError, TimeBase, Video, Yuv420p,
 };
-pub use wmedia_h264::{ColorTags, Error};
-use wmedia_h264::{H264, Layout, ParameterSets, Slice};
+pub use wmedia_h264::Vbv;
+use wmedia_h264::{H264, ParameterSets};
 
-/// Backwards-compatible name for the P0 intra-only constructor.
-pub type IntraEncoder = H264Encoder;
-
-/// Entropy coding and corresponding profile.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Entropy {
-    /// Constrained Baseline.
+pub(crate) enum Entropy {
     #[default]
     Cavlc,
-    /// Main profile, P slices use cabac_init_idc zero.
+    // P slices use cabac_init_idc zero.
     Cabac,
 }
 
-/// Optional coding tools. Defaults preserve the original live configuration.
+// The part of the settings that the block loops read.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CodingTools {
-    /// Slice entropy coding.
+pub(crate) struct CodingTools {
     pub entropy: Entropy,
-    /// Refine the integer search at half- and quarter-luma resolution.
     pub subpixel: bool,
-    /// Use rate-weighted motion search, early skip and SATD mode decisions
-    /// for both single-slice pictures and independent slices.
     pub mode_decision: bool,
-    /// Redistribute slice QP by local luma variance (up to three QP steps).
     pub variance_aq: bool,
 }
 
-/// Progressive H.264 encoder. Defaults to immediate IDR/P output.
+/// Progressive H.264 encoder with the settings of a [H264Config].
 pub struct H264Encoder {
+    config: H264Config,
     stream: Arc<StreamDesc<Video>>,
-    layout: Layout,
-    color: Option<ColorTags>,
+    // The description of `stream` in the form that slice headers need.
+    sets: Arc<ParameterSets>,
     tools: CodingTools,
     rdo: Option<EncodingMode>,
     angular: bool,
     bands: Vec<slices::Band>,
     executor: slices::Executor,
     joined: OnceLock<[Vec<u8>; 3]>,
-    tuning: Tuning,
+    tuning: SearchTuning,
     feedback: tuning::Feedback,
     rate: rate::Controller,
-    level_max_bitrate: u32,
     filter: bool,
     period: TimeBase,
     dpb: dpb::Dpb,
@@ -127,7 +125,7 @@ impl Dispatch {
         match self {
             Self::Packet(packet) => Ok(packet),
             #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-            Self::Scheduled { .. } => Err(Error::Range),
+            Self::Scheduled { .. } => Err(Error::Internal),
         }
     }
 }
@@ -160,150 +158,56 @@ struct Sibling<'a> {
 }
 
 impl H264Encoder {
-    /// P0 constant-QP, all-IDR path with deblocking disabled.
+    /// Open an encoder. `interval` is the duration of one picture in seconds
+    /// and `time_base` the unit of packet timestamps.
     pub fn new(
+        config: H264Config,
         size: Video,
         interval: TimeBase,
         time_base: TimeBase,
-        qp: u8,
     ) -> Result<Self, Error> {
-        let mut enc = Self::live(size, interval, time_base, 1, RateControl::Cqp(qp))?;
-        enc.filter = false;
-        Ok(enc)
-    }
-
-    /// Create a filtered IDR/P sequence. Supply seconds per frame and seconds
-    /// per packet tick separately. GOP length includes the initial IDR.
-    pub fn live(
-        size: Video,
-        interval: TimeBase,
-        time_base: TimeBase,
-        keyframe_interval: u32,
-        mode: RateControl,
-    ) -> Result<Self, Error> {
-        Self::with_tools(
-            size,
-            interval,
-            time_base,
-            keyframe_interval,
-            mode,
-            CodingTools::default(),
-        )
-    }
-
-    /// Configure the live encoder before creating the stream description.
-    pub fn with_tools(
-        size: Video,
-        interval: TimeBase,
-        time_base: TimeBase,
-        keyframe_interval: u32,
-        mode: RateControl,
-        tools: CodingTools,
-    ) -> Result<Self, Error> {
-        Self::with_slices(
-            size,
-            interval,
-            time_base,
-            keyframe_interval,
-            mode,
-            tools,
-            std::num::NonZeroU8::MIN,
-        )
-    }
-
-    /// Constrained Baseline (CAVLC) or Main (CABAC) with independent row
-    /// slices. The worker and geometry limits are the same as for [Self::high].
-    pub fn with_slices(
-        size: Video,
-        interval: TimeBase,
-        time_base: TimeBase,
-        keyframe_interval: u32,
-        mode: RateControl,
-        tools: CodingTools,
-        slices: std::num::NonZeroU8,
-    ) -> Result<Self, Error> {
-        let layout = match tools.entropy {
-            Entropy::Cavlc => Layout::Baseline,
-            Entropy::Cabac => Layout::Main,
-        };
-        let sets = ParameterSets::progressive(size, interval, layout, mode.vbv())?;
-        Self::open(
-            interval,
-            keyframe_interval,
-            mode,
-            tools,
-            (layout, &sets),
-            time_base,
-            slices::Band::split(size, slices, false)?,
-        )
-    }
-
-    /// High profile with CABAC and one to sixteen row slices.
-    /// Mode decision enables adaptive 4×4 or 8×8 luma transforms.
-    /// By default, each slice uses one worker, including the caller. The slice count
-    /// cannot exceed the number of macroblock rows. Wasm supports one slice.
-    /// [Tuning::merge_skipped_slices] can reduce the transmitted slice count.
-    pub fn high(
-        size: Video,
-        interval: TimeBase,
-        time_base: TimeBase,
-        keyframe_interval: u32,
-        mode: RateControl,
-        tools: CodingTools,
-        slices: std::num::NonZeroU8,
-    ) -> Result<Self, Error> {
-        if tools.entropy != Entropy::Cabac {
-            return Err(Error::Range);
-        }
-        let sets = ParameterSets::progressive(size, interval, Layout::High, mode.vbv())?;
-        Self::open(
-            interval,
-            keyframe_interval,
-            mode,
-            tools,
-            (Layout::High, &sets),
-            time_base,
-            slices::Band::split(size, slices, true)?,
-        )
-    }
-
-    fn open(
-        interval: TimeBase,
-        keyframe_interval: u32,
-        mode: RateControl,
-        tools: CodingTools,
-        (layout, sets): (Layout, &ParameterSets),
-        time_base: TimeBase,
-        bands: Vec<slices::Band>,
-    ) -> Result<Self, Error> {
-        if keyframe_interval == 0 {
-            return Err(Error::Range);
-        }
+        let resolved = config.resolve(size, interval, time_base)?;
+        let mut rate = rate::Controller::new(config.rate, interval)?;
+        rate.set_peak(config.max_bitrate)?;
+        let search = config.search;
+        rate.abr = search.abr;
+        rate.reserve_idr(search.vbv_skip.is_some_and(|v| v.reserve_idr));
+        let tools = config.coding_tools();
+        // Adaptive slices choose their own rows at each IDR.
+        let leading =
+            search.leading_rows && !search.balance_slices && tools.entropy == Entropy::Cavlc;
+        let slices = config.slices.try_into().map_err(|_| Error::Internal)?;
+        let bands = slices::Band::split_rows(size, slices, config.high(), leading)?;
+        let lookahead = (config.mode != EncodingMode::ZeroLatency).then(|| {
+            Box::new(lookahead::Lookahead::new(
+                config.mode,
+                config.b_frames,
+                config.tools.temporal_aq.then_some(rate.crf()),
+            ))
+        });
         Ok(Self {
             tools,
-            rdo: None,
-            angular: false,
-            tuning: Tuning::default(),
-            feedback: Default::default(),
-            rate: rate::Controller::new(mode, interval)?,
-            stream: StreamDesc::for_codec::<H264>(sets, time_base),
-            layout,
-            color: None,
-            level_max_bitrate: sets.max_bitrate(),
+            rdo: config.tools.rdo.then_some(config.mode),
+            angular: config.tools.directional_intra,
+            tuning: search,
+            feedback: tuning::Feedback::new(config.search_budget),
+            rate,
+            stream: StreamDesc::for_codec::<H264>(&resolved.sets, time_base),
+            sets: Arc::new(resolved.sets),
             bands,
-            executor: slices::Executor::default(),
+            executor: slices::Executor::new(&config.threads),
             joined: OnceLock::new(),
-            filter: true,
+            filter: config.tools.deblocking,
             period: interval,
             dpb: Default::default(),
-            p_references: PReferences::Auto,
-            reordered: false,
-            pyramid: false,
-            weighted_p: false,
-            parallel_lookahead: false,
-            parallel_b: false,
+            p_references: config.p_references,
+            reordered: config.b_frames > 0,
+            pyramid: config.b_pyramid,
+            weighted_p: resolved.weighted_p,
+            parallel_lookahead: config.parallel_lookahead,
+            parallel_b: config.parallel_b_frames,
             prepared_b: None,
-            interval: keyframe_interval,
+            interval: resolved.keyframe_interval,
             position: 0,
             next_reference: 1,
             force: false,
@@ -311,64 +215,55 @@ impl H264Encoder {
             #[cfg(feature = "residual-stats")]
             stats: PictureStats::default(),
             id: 0,
-            lookahead: None,
+            lookahead,
             #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-            frame_depth: 0,
+            frame_depth: resolved.pictures,
             #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
             frames: None,
             ready: None,
             finished: false,
+            config,
         })
     }
 
-    /// Share an application-owned bounded Rayon pool between sessions.
-    /// Pass None to return to scoped workers. An active frame pipeline
-    /// keeps using its current pool until reset. With the pipeline off,
-    /// a single-slice session runs its picture coding on the caller.
-    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-    pub fn set_slice_pool(&mut self, pool: Option<Arc<rayon_core::ThreadPool>>) {
-        self.executor.pool = pool;
+    /// Settings in use, including the last accepted bitrate.
+    pub fn config(&self) -> &H264Config {
+        &self.config
     }
 
-    /// Schedule up to `depth` pictures in decoding order on the application
-    /// pool installed by [Self::set_slice_pool]. Zero restores serial frame
-    /// submission. Set this after selecting the buffered High mode and tools.
-    ///
-    /// Jobs share the existing lookahead capacity. A deeper queue leaves
-    /// fewer future inputs for decisions and can change the bitstream.
-    /// A session captures its pool at first input and releases it at reset.
-    /// This takes precedence over the two single-frame overlap options.
-    /// Changing the encoding mode or disabling reordering clears the depth.
-    /// Requires reordered pictures, a fixed slice layout and CRF, CQP or
-    /// ABR. Wall-clock feedback,
-    /// scheduled dependency AQ and reference-based VBV recovery require a
-    /// completed picture at each decision and cannot be combined with this.
-    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-    pub fn set_frame_pipeline(&mut self, depth: u8) -> Result<(), Error> {
-        if self.finished
-            || self.in_flight() != 0
-            || self.last_qp.is_some()
-            || (depth != 0 && !self.can_pipeline(depth))
-        {
-            return Err(Error::Range);
+    /// Change settings. Before the first picture and after a reset, every
+    /// setting can change, and the stream description follows. In between,
+    /// only the bitrate and the thread pool can, and a pool that schedules
+    /// several pictures at once stays in use until the reset. An error
+    /// leaves the old settings in place.
+    pub fn reconfigure(&mut self, config: H264Config) -> Result<(), Error> {
+        if !self.finished && self.last_qp.is_none() && self.in_flight() == 0 {
+            let mut next = Self::new(
+                config,
+                self.stream.media,
+                self.period,
+                self.stream.time_base,
+            )?;
+            if next.stream == self.stream {
+                next.stream = self.stream.clone();
+            }
+            *self = next;
+            return Ok(());
         }
-        self.frame_depth = depth;
+        if let Some(setting) = self.config.frozen_difference(&config) {
+            return Err(invalid(
+                setting,
+                "can only change before the first picture or after a reset",
+            ));
+        }
+        if config.rate != self.config.rate
+            && let Some(vbv) = config.rate.vbv()
+        {
+            self.set_bitrate(vbv.bitrate)?;
+        }
+        self.executor = slices::Executor::new(&config.threads);
+        self.config.threads = config.threads;
         Ok(())
-    }
-
-    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-    fn can_pipeline(&self, depth: u8) -> bool {
-        self.executor.pool.is_some()
-            && self.reordered
-            && usize::from(depth) <= self.encoding_mode().lookahead()
-            && (self.rate.is_abr() || self.rate.is_crf() || self.rate.fixed_qp())
-            && self.feedback.target.is_none()
-            && !self.tuning.balance_slices
-            && self.tuning.b_dependency_strength == 0
-            && !self
-                .tuning
-                .vbv_skip
-                .is_some_and(|v| v.reserve_idr || v.after_overflow)
     }
 
     fn submitted(&self) -> usize {
@@ -393,53 +288,34 @@ impl H264Encoder {
         }
     }
 
-    /// Allow independent temporal AQ analysis of the newest input to
-    /// overlap coding of a picture whose dependencies were planned earlier.
-    /// Uses only the caller's slice pool. No work survives receive. Select
-    /// before input or after reset. Disabled by default.
-    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-    pub fn set_parallel_lookahead(&mut self, enabled: bool) -> Result<(), Error> {
-        if self.finished || self.last_qp.is_some() || self.in_flight() != 0 {
-            return Err(Error::Range);
-        }
-        self.parallel_lookahead = enabled;
-        Ok(())
-    }
-
-    /// Overlap the first B picture's spatial AQ and forward strip search
-    /// with its anchor. For two independent disposable pictures, allow
-    /// concurrent coding with one extra picture and bitstream. Packet order and
-    /// reference commits remain serial. A VBV or QP mismatch discards the
-    /// speculative work. Disabled when wall-clock feedback is active.
-    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-    pub fn set_parallel_b_frames(&mut self, enabled: bool) -> Result<(), Error> {
-        if self.finished || self.in_flight() != 0 || self.last_qp.is_some() {
-            return Err(Error::Range);
-        }
-        self.parallel_b = enabled;
-        Ok(())
-    }
-
-    /// Start a fresh GOP on the next accepted input. Rejected sends preserve the request.
+    /// Code the next accepted picture as an IDR picture. A rejected one
+    /// leaves the request in place.
     pub fn request_idr(&mut self) {
         self.force = true;
     }
 
-    /// Change the CBR or ABR target for the next accepted frame, preserving buffer credit.
-    /// A target above the published level returns [Error::Range] without
-    /// changing an earlier request. Open a new stream for a higher level.
-    pub fn set_bitrate(&mut self, bits_per_second: u32) -> Result<(), Error> {
-        if bits_per_second > self.level_max_bitrate {
-            return Err(Error::Range);
+    /// Change the target bitrate from the next accepted picture on. The VBV
+    /// size, its fullness and the maximum bitrate stay. A target above the
+    /// maximum or above the level of the stream is an error and leaves an
+    /// earlier request in place.
+    pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), Error> {
+        if self
+            .sets
+            .sps()
+            .max_bitrate()
+            .is_none_or(|most| bitrate > most)
+        {
+            return Err(invalid("bitrate", "above the level of the stream"));
         }
         if let Some(queue) = &mut self.lookahead {
             let mut check = self.rate;
-            check.set_bitrate(bits_per_second)?;
-            queue.next_rate = Some(bits_per_second);
-            Ok(())
+            check.set_bitrate(bitrate)?;
+            queue.next_rate = Some(bitrate);
         } else {
-            self.rate.set_bitrate(bits_per_second)
+            self.rate.set_bitrate(bitrate)?;
         }
+        self.config.rate = self.config.rate.with_bitrate(bitrate);
+        Ok(())
     }
 
     /// Slice quantizer of the most recently committed frame.
@@ -493,18 +369,13 @@ impl H264Encoder {
         })
     }
 
-    /// Effective stream configuration including SPS and PPS.
-    pub fn stream(&self) -> &Arc<StreamDesc<Video>> {
-        &self.stream
-    }
-
     fn pts(time_base: TimeBase, input: &Frame<Yuv420p>) -> Result<Option<i64>, Error> {
         input
             .pts
             .map(|t| {
                 t.rescale(time_base, Rounding::Nearest)
                     .map(|t| t.ticks)
-                    .ok_or(Error::Range)
+                    .ok_or(Error::Timestamp)
             })
             .transpose()
     }
@@ -574,9 +445,9 @@ impl H264Encoder {
                 _ => [left, right],
             });
         }
-        let role = if self.pyramid {
+        let gaps = if self.pyramid {
             self.dpb
-                .pyramid_role(kind, references == References::History(1))
+                .anchor_gaps(kind, references == References::History(1))
         } else {
             None
         };
@@ -678,7 +549,7 @@ impl H264Encoder {
                 weighted_p: self.weighted_p,
                 references,
                 branch,
-                role,
+                gaps,
                 kind,
                 anchor_spans: self.dpb.anchor_spans(picture),
                 poc: self.reordered.then_some((display as u8).wrapping_mul(2)),
@@ -711,6 +582,7 @@ impl H264Encoder {
                 split,
             };
             let plan = slices::Plan {
+                sets: &self.sets,
                 frame: &coding_view,
                 activity,
                 path,
@@ -793,6 +665,7 @@ impl H264Encoder {
             if let Trial::Complete { all_skip } = trial {
                 let payload = slices::Payload::collect(
                     bands.iter().map(|b| &b.work),
+                    &self.sets,
                     job,
                     self.tuning.merge_skipped_slices,
                 )?;
@@ -965,6 +838,8 @@ impl Session for H264Encoder {
         self.position = 0;
         self.force = false;
         self.rate.reset();
+        // Queued pictures can hold a bitrate that never came into effect.
+        self.config.rate = self.rate.mode();
         self.feedback.reset();
         self.dpb = Default::default();
         self.last_qp = None;
@@ -1007,7 +882,7 @@ impl H264Encoder {
                     .period
                     .rescale(1, self.stream.time_base, Rounding::Nearest);
                 let Some(decode) = queue.decode_time(pts, step, self.pyramid) else {
-                    return Err(SubmitError::Failed(prepared.frame, Error::Range));
+                    return Err(SubmitError::Failed(prepared.frame, Error::Timestamp));
                 };
                 Some(decode)
             } else {
@@ -1015,10 +890,9 @@ impl H264Encoder {
             };
             #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
             if self.frame_depth != 0 && self.frames.is_none() {
-                if !self.can_pipeline(self.frame_depth) {
-                    return Err(SubmitError::Failed(prepared.frame, Error::Range));
-                }
-                let pool = self.executor.pool.as_ref().unwrap().clone();
+                let Some(pool) = self.executor.pool.clone() else {
+                    return Err(SubmitError::Failed(prepared.frame, Error::Internal));
+                };
                 self.frames = Some(Box::new(slices::frames::Pipeline::new(
                     self,
                     pool,
@@ -1099,6 +973,9 @@ impl H264Encoder {
 impl Encoder for H264Encoder {
     type Input = Frame<Yuv420p>;
     type Media = Video;
+    fn stream(&self) -> &Arc<StreamDesc<Video>> {
+        &self.stream
+    }
     fn send(&mut self, frame: Self::Input) -> Result<(), SubmitError<Self::Input, Error>> {
         self.send_prepared(frame.into())
     }
@@ -1119,5 +996,14 @@ impl Encoder for H264Encoder {
             None if self.finished => Output::End,
             None => Output::NeedInput,
         })
+    }
+}
+
+#[cfg(test)]
+impl H264Encoder {
+    fn change(&mut self, edit: impl FnOnce(&mut H264Config)) -> Result<(), Error> {
+        let mut config = self.config.clone();
+        edit(&mut config);
+        self.reconfigure(config)
     }
 }

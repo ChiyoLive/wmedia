@@ -1,6 +1,9 @@
 //! Live control and submission invariants.
 use wmedia_core::{Encoder, FramePool, Output, Session, SubmitError, TimeBase, Video};
-use wmedia_h264_enc::{CodingTools, Entropy, Error, H264Encoder, RateControl};
+use wmedia_h264_enc::{EncodingMode, Error, H264Config, H264Encoder, Profile, RateControl, Tools};
+
+mod common;
+use common::{Change, basic, rejected};
 
 fn size() -> Video {
     Video {
@@ -10,7 +13,16 @@ fn size() -> Video {
 }
 fn live(mode: RateControl) -> H264Encoder {
     let tb = TimeBase::new(1, 30).unwrap();
-    H264Encoder::live(size(), tb, tb, 4, mode).unwrap()
+    H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(4),
+            ..basic(mode)
+        },
+        size(),
+        tb,
+        tb,
+    )
+    .unwrap()
 }
 fn drain(enc: &mut H264Encoder) -> (bool, usize) {
     let Output::Ready(p) = enc.receive().unwrap() else {
@@ -29,19 +41,21 @@ fn single_slice_mode_decision_skips_before_full_motion_search() {
         frame.plane_mut(plane).unwrap().0.fill(128);
     }
     let frame = frame.freeze();
-    for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+    for profile in [Profile::Baseline, Profile::Main] {
         for mode_decision in [false, true] {
-            let mut enc = H264Encoder::with_tools(
+            let mut enc = H264Encoder::new(
+                H264Config {
+                    profile,
+                    keyframe_interval: Some(60),
+                    tools: Tools {
+                        mode_decision,
+                        ..Default::default()
+                    },
+                    ..basic(RateControl::Cqp(26))
+                },
                 size(),
                 time,
                 time,
-                60,
-                RateControl::Cqp(26),
-                CodingTools {
-                    entropy,
-                    mode_decision,
-                    ..Default::default()
-                },
             )
             .unwrap();
             for _ in 0..2 {
@@ -59,18 +73,20 @@ fn single_slice_mode_decision_skips_before_full_motion_search() {
 #[test]
 fn diagnostics_follow_the_committed_cavlc_picture() {
     let time = TimeBase::new(1, 30).unwrap();
-    let mut enc = H264Encoder::with_slices(
+    let mut enc = H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(60),
+            slices: 2,
+            tools: Tools {
+                mode_decision: true,
+                subpixel: true,
+                ..Default::default()
+            },
+            ..basic(RateControl::Cqp(26))
+        },
         size(),
         time,
         time,
-        60,
-        RateControl::Cqp(26),
-        CodingTools {
-            mode_decision: true,
-            subpixel: true,
-            ..Default::default()
-        },
-        2.try_into().unwrap(),
     )
     .unwrap();
     let mut pool = FramePool::new(size(), 1).unwrap();
@@ -134,7 +150,7 @@ fn idr_survives_backpressure_and_restarts_gop() {
 fn change_rate_without_reopening_or_rewriting_queued_packet() {
     let mut enc = live(RateControl::Cbr {
         bitrate: 240_000,
-        vbv_buffer: 240_000,
+        vbv_size: 240_000,
     });
     let mut pool = FramePool::new(size(), 1).unwrap();
     let frame = pool.try_acquire().unwrap().freeze();
@@ -148,7 +164,7 @@ fn change_rate_without_reopening_or_rewriting_queued_packet() {
     }
     let mut limited = live(RateControl::Cbr {
         bitrate: 1440,
-        vbv_buffer: 48,
+        vbv_size: 48,
     });
     let Err(SubmitError::Failed(_, Error::BufferExceeded)) = limited.send(frame) else {
         panic!()
@@ -176,26 +192,52 @@ fn crf_adjusts_for_detail() {
 
 #[test]
 fn failed_reencode_keeps_last_reference_and_pending_request() {
-    check_failure(CodingTools::default());
-    check_failure(CodingTools {
-        entropy: Entropy::Cabac,
-        subpixel: true,
-        mode_decision: true,
-        variance_aq: true,
-    });
+    check_failure(Profile::Baseline, Tools::default());
+    check_failure(
+        Profile::Main,
+        Tools {
+            subpixel: true,
+            mode_decision: true,
+            spatial_aq: true,
+            ..Default::default()
+        },
+    );
 }
 
-fn check_failure(tools: CodingTools) {
+fn check_failure(profile: Profile, tools: Tools) {
     let tb = TimeBase::new(1, 30).unwrap();
     let mode = RateControl::Cbr {
         bitrate: 48000,
-        vbv_buffer: 1600,
+        vbv_size: 1600,
     };
-    let enc = H264Encoder::with_tools(size(), tb, tb, 4, mode, tools).unwrap();
+    let enc = H264Encoder::new(
+        H264Config {
+            profile,
+            keyframe_interval: Some(4),
+            tools,
+            ..basic(mode)
+        },
+        size(),
+        tb,
+        tb,
+    )
+    .unwrap();
     reject_and_retry(enc);
-    if tools.entropy == Entropy::Cabac {
+    if profile == Profile::Main {
         reject_and_retry(
-            H264Encoder::high(size(), tb, tb, 4, mode, tools, 2.try_into().unwrap()).unwrap(),
+            H264Encoder::new(
+                H264Config {
+                    profile: Profile::High,
+                    keyframe_interval: Some(4),
+                    slices: 2,
+                    tools,
+                    ..basic(mode)
+                },
+                size(),
+                tb,
+                tb,
+            )
+            .unwrap(),
         );
     }
 }
@@ -231,15 +273,17 @@ fn reject_and_retry(mut enc: H264Encoder) {
 #[test]
 fn fractional_rate_tracks_total_budget() {
     let interval = TimeBase::new(1001, 30000).unwrap();
-    let mut enc = H264Encoder::live(
+    let mut enc = H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(60),
+            ..basic(RateControl::Cbr {
+                bitrate: 100_001,
+                vbv_size: 100_001,
+            })
+        },
         size(),
         interval,
         interval,
-        60,
-        RateControl::Cbr {
-            bitrate: 100_001,
-            vbv_buffer: 100_001,
-        },
     )
     .unwrap();
     let mut pool = FramePool::new(size(), 1).unwrap();
@@ -267,7 +311,7 @@ fn simultaneous_idr_and_rate_cut_survive_backpressure() {
     let run = |cut: bool| {
         let mut enc = live(RateControl::Cbr {
             bitrate: 120_000,
-            vbv_buffer: 120_000,
+            vbv_size: 120_000,
         });
         enc.send(frame.clone()).unwrap();
         enc.request_idr();
@@ -296,27 +340,33 @@ fn simultaneous_idr_and_rate_cut_survive_backpressure() {
 
 #[test]
 fn skips_preserve_headroom_for_a_cut_and_vbv_retries() {
-    check_cut(CodingTools::default());
-    check_cut(CodingTools {
-        entropy: Entropy::Cabac,
-        subpixel: true,
-        mode_decision: true,
-        variance_aq: true,
-    });
+    check_cut(Profile::Baseline, Tools::default());
+    check_cut(
+        Profile::Main,
+        Tools {
+            subpixel: true,
+            mode_decision: true,
+            spatial_aq: true,
+            ..Default::default()
+        },
+    );
 }
 
-fn check_cut(tools: CodingTools) {
+fn check_cut(profile: Profile, tools: Tools) {
     let tb = TimeBase::new(1, 30).unwrap();
-    let mut enc = H264Encoder::with_tools(
+    let mut enc = H264Encoder::new(
+        H264Config {
+            profile,
+            keyframe_interval: Some(90),
+            tools,
+            ..basic(RateControl::Cbr {
+                bitrate: 60_000,
+                vbv_size: 12_000,
+            })
+        },
         size(),
         tb,
         tb,
-        90,
-        RateControl::Cbr {
-            bitrate: 60_000,
-            vbv_buffer: 12_000,
-        },
-        tools,
     )
     .unwrap();
     let mut pool = FramePool::new(size(), 1).unwrap();
@@ -360,14 +410,22 @@ fn main_profile_and_packet_conversion_survive_reset() {
     use wmedia_h264::avc::AvcConfig;
 
     let tb = TimeBase::new(1, 30).unwrap();
-    let tools = CodingTools {
-        entropy: Entropy::Cabac,
-        ..CodingTools::default()
-    };
-    let mut enc = H264Encoder::with_tools(size(), tb, tb, 60, RateControl::Cqp(28), tools).unwrap();
+    let tools = Tools::default();
+    let mut enc = H264Encoder::new(
+        H264Config {
+            profile: Profile::Main,
+            keyframe_interval: Some(60),
+            tools,
+            ..basic(RateControl::Cqp(28))
+        },
+        size(),
+        tb,
+        tb,
+    )
+    .unwrap();
     let config = AvcConfig::new(&enc.stream().codec.init_data).unwrap();
     assert_eq!(config.record()[1], 77);
-    assert_eq!(config.info().size, size());
+    assert_eq!(config.sps().size(), Some(size()));
     let mut pool = FramePool::new(size(), 1).unwrap();
     let mut idr = None;
     for _ in 0..2 {
@@ -389,24 +447,22 @@ fn main_profile_and_packet_conversion_survive_reset() {
 #[test]
 fn high_slice_addresses_and_limits() {
     let tb = TimeBase::new(1, 60).unwrap();
-    let high = |n: u8, tools| {
-        H264Encoder::high(
+    let high = |n: u8| {
+        H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(60),
+                slices: n,
+                ..basic(RateControl::Cqp(28))
+            },
             size(),
             tb,
             tb,
-            60,
-            RateControl::Cqp(28),
-            tools,
-            n.try_into().unwrap(),
         )
     };
-    let tools = CodingTools {
-        entropy: Entropy::Cabac,
-        ..CodingTools::default()
-    };
-    assert!(high(4, tools).is_err());
-    assert!(high(1, CodingTools::default()).is_err());
-    let mut enc = high(3, tools).unwrap();
+    assert!(high(0).is_err());
+    assert!(high(4).is_err());
+    let mut enc = high(3).unwrap();
     let mut pool = FramePool::new(size(), 1).unwrap();
     for idr in [true, false] {
         enc.send(pool.try_acquire().unwrap().freeze()).unwrap();
@@ -437,24 +493,27 @@ fn pool_can_change_between_frames_without_changing_packets() {
             .unwrap(),
     );
     let tb = TimeBase::new(1, 30).unwrap();
-    let tools = CodingTools {
-        entropy: Entropy::Cabac,
+    let tools = Tools {
         subpixel: true,
         mode_decision: true,
-        variance_aq: true,
+        spatial_aq: true,
+        ..Default::default()
     };
     let open = || {
-        H264Encoder::high(
+        H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(20),
+                slices: 3,
+                tools,
+                ..basic(RateControl::Cbr {
+                    bitrate: 240000,
+                    vbv_size: 32000,
+                })
+            },
             size(),
             tb,
             tb,
-            20,
-            RateControl::Cbr {
-                bitrate: 240000,
-                vbv_buffer: 32000,
-            },
-            tools,
-            3.try_into().unwrap(),
         )
         .unwrap()
     };
@@ -466,7 +525,8 @@ fn pool_can_change_between_frames_without_changing_packets() {
             *p = (j * 31 + i * 11) as u8;
         }
         let frame = frame.freeze();
-        b.set_slice_pool((i % 3 != 0).then(|| workers.clone()));
+        b.change(|c| c.threads.pool = (i % 3 != 0).then(|| workers.clone()))
+            .unwrap();
         let encode = |enc: &mut H264Encoder| {
             if i == 11 {
                 enc.request_idr();
@@ -490,7 +550,7 @@ fn pool_can_change_between_frames_without_changing_packets() {
 fn abr_respects_credit_without_padding_and_restarts_deterministically() {
     let mut enc = live(RateControl::Abr {
         bitrate: 240_000,
-        vbv_buffer: 240_000,
+        vbv_size: 240_000,
     });
     let mut pool = FramePool::new(size(), 1).unwrap();
     let frame = pool.try_acquire().unwrap().freeze();
@@ -509,7 +569,7 @@ fn abr_respects_credit_without_padding_and_restarts_deterministically() {
     assert_eq!(drain(&mut enc), first);
     let mut limited = live(RateControl::Abr {
         bitrate: 1440,
-        vbv_buffer: 48,
+        vbv_size: 48,
     });
     assert!(matches!(
         limited.send(frame),
@@ -523,39 +583,52 @@ fn idr_reserve_requires_immediate_cavlc_abr_mode_decisions() {
     let time = TimeBase::new(1, 30).unwrap();
     let abr = RateControl::Abr {
         bitrate: 120_000,
-        vbv_buffer: 120_000,
+        vbv_size: 120_000,
     };
-    for (mode, entropy, mode_decision, valid) in [
-        (abr, Entropy::Cavlc, true, true),
-        (abr, Entropy::Cavlc, false, false),
-        (abr, Entropy::Cabac, true, false),
-        (RateControl::Cqp(30), Entropy::Cavlc, true, false),
+    for (mode, profile, mode_decision, valid) in [
+        (abr, Profile::Baseline, true, true),
+        (abr, Profile::Baseline, false, false),
+        (abr, Profile::Main, true, false),
+        (RateControl::Cqp(30), Profile::Baseline, true, false),
         (
             RateControl::Cbr {
                 bitrate: 120_000,
-                vbv_buffer: 120_000,
+                vbv_size: 120_000,
             },
-            Entropy::Cavlc,
+            Profile::Baseline,
             true,
             false,
         ),
     ] {
-        let tools = CodingTools {
-            entropy,
+        let tools = Tools {
             mode_decision,
             ..Default::default()
         };
-        let mut enc = H264Encoder::with_tools(size(), time, time, 10, mode, tools).unwrap();
+        let mut enc = H264Encoder::new(
+            H264Config {
+                profile,
+                keyframe_interval: Some(10),
+                tools,
+                ..basic(mode)
+            },
+            size(),
+            time,
+            time,
+        )
+        .unwrap();
         let mut policy = wmedia_h264_enc::tuning::VbvSkip::default();
         policy.reserve_idr = true;
-        let mut tuning = enc.tuning();
+        let mut tuning = enc.config().search;
         tuning.vbv_skip = Some(policy);
-        assert_eq!(enc.set_tuning(tuning).is_ok(), valid);
-        let accepted = enc.tuning();
+        assert_eq!(enc.change(|c| c.search = tuning).is_ok(), valid);
+        let accepted = enc.config().search;
         policy.after_overflow = true;
         tuning.vbv_skip = Some(policy);
-        assert_eq!(enc.set_tuning(tuning), Err(Error::Range));
-        assert_eq!(enc.tuning(), accepted);
+        assert_eq!(
+            rejected(enc.change(|c| c.search = tuning)),
+            "vbv_skip.reserve_idr"
+        );
+        assert_eq!(enc.config().search, accepted);
     }
 }
 
@@ -568,27 +641,29 @@ fn rejected_motion_does_not_change_abr_or_the_next_refresh() {
     let time = TimeBase::new(1, 30).unwrap();
     let rate = RateControl::Abr {
         bitrate: 18_000,
-        vbv_buffer: 2400,
+        vbv_size: 2400,
     };
-    let mut enc = H264Encoder::with_slices(
+    let mut enc = H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(5),
+            slices: 2,
+            tools: Tools {
+                mode_decision: true,
+                ..Default::default()
+            },
+            ..basic(rate)
+        },
         size,
         time,
         time,
-        5,
-        rate,
-        CodingTools {
-            mode_decision: true,
-            ..Default::default()
-        },
-        2.try_into().unwrap(),
     )
     .unwrap();
     let mut policy = wmedia_h264_enc::tuning::VbvSkip::default();
     policy.reserve_idr = true;
     policy.max_rmse = 16;
-    let mut tuning = enc.tuning();
+    let mut tuning = enc.config().search;
     tuning.vbv_skip = Some(policy);
-    enc.set_tuning(tuning).unwrap();
+    enc.change(|c| c.search = tuning).unwrap();
     let mut pool = FramePool::new(size, 1).unwrap();
     let mut run = |reject| {
         enc.reset().unwrap();
@@ -654,15 +729,17 @@ fn abr_limits_surplus_on_nearly_static_input() {
         height: 240.try_into().unwrap(),
     };
     let base = TimeBase::new(1, 60).unwrap();
-    let mut enc = H264Encoder::live(
+    let mut enc = H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(30),
+            ..basic(RateControl::Abr {
+                bitrate: 160_000,
+                vbv_size: 160_000,
+            })
+        },
         size,
         base,
         base,
-        30,
-        RateControl::Abr {
-            bitrate: 160_000,
-            vbv_buffer: 160_000,
-        },
     )
     .unwrap();
     let mut pool = FramePool::new(size, 1).unwrap();
@@ -683,24 +760,20 @@ fn abr_limits_surplus_on_nearly_static_input() {
 #[test]
 fn level_limits_apply_to_immediate_and_queued_bitrate_changes() {
     use wmedia_h264::avc::AvcConfig;
-    use wmedia_h264_enc::EncodingMode;
 
     for mode in [EncodingMode::ZeroLatency, EncodingMode::Live] {
         let mut enc = live(RateControl::Cbr {
             bitrate: 240_000,
-            vbv_buffer: 240_000,
+            vbv_size: 240_000,
         });
-        enc.set_encoding_mode(mode).unwrap();
+        enc.change(|c| c.mode = mode).unwrap();
         let stream = enc.stream().clone();
         assert_eq!(
-            AvcConfig::new(&stream.codec.init_data)
-                .unwrap()
-                .info()
-                .level_idc,
+            AvcConfig::new(&stream.codec.init_data).unwrap().sps().level,
             12
         );
         enc.set_bitrate(384_000).unwrap();
-        assert_eq!(enc.set_bitrate(384_001), Err(Error::Range));
+        assert_eq!(rejected(enc.set_bitrate(384_001)), "bitrate");
         let mut pool = FramePool::new(size(), 1).unwrap();
         enc.send(pool.try_acquire().unwrap().freeze()).unwrap();
         enc.finish().unwrap();
@@ -712,44 +785,44 @@ fn level_limits_apply_to_immediate_and_queued_bitrate_changes() {
 #[test]
 fn layout_changes_cover_dpb_and_pending_vbv_requests() {
     use wmedia_h264::avc::AvcConfig;
-    use wmedia_h264_enc::EncodingMode;
     let size = Video {
         width: 320.try_into().unwrap(),
         height: 240.try_into().unwrap(),
     };
     let time = TimeBase::new(1, 10).unwrap();
-    let mut enc = H264Encoder::high(
+    let rate = RateControl::Abr {
+        bitrate: 200_000,
+        vbv_size: 200_000,
+    };
+    let mut enc = H264Encoder::new(
+        H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(20),
+            ..basic(rate)
+        },
         size,
         time,
         time,
-        20,
-        RateControl::Abr {
-            bitrate: 200_000,
-            vbv_buffer: 200_000,
-        },
-        CodingTools {
-            entropy: Entropy::Cabac,
-            ..Default::default()
-        },
-        1.try_into().unwrap(),
     )
     .unwrap();
     let level = |enc: &H264Encoder| {
         AvcConfig::new(&enc.stream().codec.init_data)
             .unwrap()
-            .info()
-            .level_idc
+            .sps()
+            .level
     };
-    enc.set_encoding_mode(EncodingMode::Recording).unwrap();
-    enc.set_max_b_frames(3).unwrap();
+    enc.change(|c| c.mode = EncodingMode::Recording).unwrap();
+    enc.change(|c| c.b_frames = 3).unwrap();
     assert_eq!(level(&enc), 11);
-    assert_eq!(enc.set_bitrate(240_001), Err(Error::Range));
-    enc.set_b_pyramid(true).unwrap(); // 4 × 300 MBs exceed the 900 MB DPB of 1.1
+    assert_eq!(rejected(enc.set_bitrate(240_001)), "bitrate");
+    enc.change(|c| c.b_pyramid = true).unwrap(); // 4 × 300 MBs exceed the 900 MB DPB of 1.1
     assert_eq!(level(&enc), 12);
     enc.set_bitrate(480_000).unwrap();
-    enc.set_b_pyramid(false).unwrap();
+    enc.reset().unwrap(); // discards a change that no picture has used
+    assert_eq!(enc.config().rate, rate);
+    enc.set_bitrate(480_000).unwrap();
+    enc.change(|c| c.b_pyramid = false).unwrap();
     assert_eq!(level(&enc), 12);
-    enc.reset().unwrap(); // discard the queued raise
-    enc.set_b_frames(false).unwrap();
+    enc.change(|c| (c.b_frames, c.rate) = (0, rate)).unwrap();
     assert_eq!(level(&enc), 11);
 }

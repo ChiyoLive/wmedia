@@ -2,7 +2,10 @@
 use wmedia_core::{
     Encoder, Frame, FramePool, Output, Session, SubmitError, TimeBase, Timestamp, Video, Yuv420p,
 };
-use wmedia_h264_enc::{EncodingMode, Error, H264Encoder, RateControl};
+use wmedia_h264_enc::{EncodingMode, Error, H264Config, H264Encoder, Profile, RateControl, Tools};
+
+mod common;
+use common::{Change, basic, rejected};
 
 fn size() -> Video {
     Video {
@@ -14,9 +17,18 @@ fn time() -> TimeBase {
     TimeBase::new(1, 60).unwrap()
 }
 fn open(mode: EncodingMode, rate: RateControl) -> H264Encoder {
-    let mut encoder = H264Encoder::live(size(), time(), time(), 60, rate).unwrap();
-    assert_eq!(encoder.encoding_mode(), EncodingMode::ZeroLatency);
-    encoder.set_encoding_mode(mode).unwrap();
+    let mut encoder = H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(60),
+            ..basic(rate)
+        },
+        size(),
+        time(),
+        time(),
+    )
+    .unwrap();
+    assert_eq!(encoder.config().mode, EncodingMode::ZeroLatency);
+    encoder.change(|c| c.mode = mode).unwrap();
     encoder
 }
 fn input(pool: &mut FramePool<Yuv420p>, n: i64, luma: u8) -> Frame<Yuv420p> {
@@ -41,71 +53,69 @@ fn check(encoder: &mut H264Encoder, n: i64, idr: bool) -> usize {
 
 #[test]
 fn recording_weights_follow_mode_and_reference_layout() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
-    let mut e = H264Encoder::high(
+    let mut e = H264Encoder::new(
+        H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(30),
+            ..basic(RateControl::Crf(25))
+        },
         size(),
         time(),
         time(),
-        30,
-        RateControl::Crf(25),
-        CodingTools {
-            entropy: Entropy::Cabac,
-            ..Default::default()
-        },
-        1.try_into().unwrap(),
     )
     .unwrap();
-    e.set_encoding_mode(EncodingMode::Live).unwrap();
-    e.set_b_frames(true).unwrap();
+    e.select(EncodingMode::Live).unwrap();
+    e.change(|c| c.b_frames = 1).unwrap();
     let live = e.stream().clone();
-    e.set_encoding_mode(EncodingMode::Recording).unwrap();
+    e.select(EncodingMode::Recording).unwrap();
     let flat = e.stream().clone();
     assert_ne!(live.codec.init_data, flat.codec.init_data);
-    e.set_max_b_frames(3).unwrap();
-    e.set_b_pyramid(true).unwrap();
+    e.change(|c| c.b_frames = 3).unwrap();
+    e.change(|c| c.b_pyramid = true).unwrap();
     assert_ne!(e.stream().codec.init_data, flat.codec.init_data);
-    e.set_b_pyramid(false).unwrap();
+    e.change(|c| c.b_pyramid = false).unwrap();
     assert_eq!(e.stream().codec.init_data, flat.codec.init_data);
     e.reset().unwrap();
     assert_eq!(e.stream().codec.init_data, flat.codec.init_data);
-    e.set_encoding_mode(EncodingMode::Live).unwrap();
+    e.select(EncodingMode::Live).unwrap();
     assert_eq!(e.stream().codec.init_data, live.codec.init_data);
 }
 
 #[test]
 fn game_detail_requires_local_trellis_and_recording_rdo() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
-    let tools = CodingTools {
-        entropy: Entropy::Cabac,
-        variance_aq: true,
+    let tools = Tools {
+        spatial_aq: true,
         mode_decision: true,
         subpixel: true,
+        ..Default::default()
     };
     for mode in [EncodingMode::Live, EncodingMode::Recording] {
-        let mut enc = H264Encoder::high(
+        let mut enc = H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(60),
+                tools,
+                ..basic(RateControl::Crf(27))
+            },
             size(),
             time(),
             time(),
-            60,
-            RateControl::Crf(27),
-            tools,
-            1.try_into().unwrap(),
         )
         .unwrap();
-        enc.set_encoding_mode(mode).unwrap();
-        let original = enc.tuning();
+        enc.change(|c| c.mode = mode).unwrap();
+        let original = enc.config().search;
         let mut policy = original;
         policy.inter8_rate = 19;
         policy.game_detail = true;
         policy.local_trellis = true;
-        assert!(enc.set_tuning(policy).is_err());
-        enc.set_rdo(true).unwrap();
+        assert!(enc.change(|c| c.search = policy).is_err());
+        enc.change(|c| c.tools.rdo = true).unwrap();
         policy.local_trellis = false;
-        assert!(enc.set_tuning(policy).is_err());
-        assert_eq!(enc.tuning(), original);
+        assert!(enc.change(|c| c.search = policy).is_err());
+        assert_eq!(enc.config().search, original);
         policy.local_trellis = true;
         assert_eq!(
-            enc.set_tuning(policy).is_ok(),
+            enc.change(|c| c.search = policy).is_ok(),
             mode == EncodingMode::Recording
         );
     }
@@ -118,7 +128,7 @@ fn queued_controls_survive_full_and_do_not_rewrite_earlier_frames() {
             mode,
             RateControl::Cbr {
                 bitrate: 480_000,
-                vbv_buffer: 480_000,
+                vbv_size: 480_000,
             },
         );
         let depth = mode.lookahead();
@@ -133,7 +143,7 @@ fn queued_controls_survive_full_and_do_not_rewrite_earlier_frames() {
         enc.request_idr();
         enc.set_bitrate(240_000).unwrap();
         assert!(enc.set_bitrate(0).is_err());
-        assert!(enc.set_encoding_mode(EncodingMode::ZeroLatency).is_err());
+        assert!(enc.select(EncodingMode::ZeroLatency).is_err());
         let last = depth as i64 + 1;
         let Err(SubmitError::Full(retry)) = enc.send(input(&mut pool, last, 100)) else {
             panic!()
@@ -153,7 +163,7 @@ fn queued_controls_survive_full_and_do_not_rewrite_earlier_frames() {
         assert_eq!(enc.in_flight(), 0);
         assert!(matches!(enc.receive(), Ok(Output::End)));
         enc.reset().unwrap();
-        enc.set_encoding_mode(EncodingMode::ZeroLatency).unwrap();
+        enc.select(EncodingMode::ZeroLatency).unwrap();
         enc.send(input(&mut pool, 100, 60)).unwrap();
         assert_eq!(check(&mut enc, 100, true), 500);
     }
@@ -180,7 +190,7 @@ fn reset_releases_frames_and_clears_pending_control_and_errors() {
         EncodingMode::Live,
         RateControl::Abr {
             bitrate: 2880,
-            vbv_buffer: 48,
+            vbv_size: 48,
         },
     );
     let mut pool = FramePool::new(size(), 1).unwrap();
@@ -245,34 +255,31 @@ fn flash_does_not_displace_reference_or_consume_forced_idr() {
 
 #[test]
 fn reordered_controls_and_irregular_decode_clock() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
     let mut baseline = open(EncodingMode::Live, RateControl::Cqp(24));
-    assert!(baseline.set_b_frames(true).is_err());
-    let mut enc = H264Encoder::high(
+    assert!(baseline.change(|c| c.b_frames = 1).is_err());
+    let mut enc = H264Encoder::new(
+        H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(5),
+            ..basic(RateControl::Abr {
+                bitrate: 480000,
+                vbv_size: 480000,
+            })
+        },
         size(),
         time(),
         time(),
-        5,
-        RateControl::Abr {
-            bitrate: 480000,
-            vbv_buffer: 480000,
-        },
-        CodingTools {
-            entropy: Entropy::Cabac,
-            ..Default::default()
-        },
-        1.try_into().unwrap(),
     )
     .unwrap();
     let original = enc.stream().clone();
-    assert!(enc.set_b_frames(true).is_err());
-    enc.set_encoding_mode(EncodingMode::Recording).unwrap();
-    enc.set_b_frames(true).unwrap();
+    assert!(enc.change(|c| c.b_frames = 1).is_err());
+    enc.select(EncodingMode::Recording).unwrap();
+    enc.change(|c| c.b_frames = 1).unwrap();
     assert_ne!(*enc.stream(), original);
     let mut pool = FramePool::new(size(), 13).unwrap();
     assert!(matches!(
         enc.send(pool.try_acquire().unwrap().freeze()),
-        Err(SubmitError::Failed(_, Error::Range))
+        Err(SubmitError::Failed(_, Error::Timestamp))
     ));
     assert!(enc.send(input(&mut pool, i64::MIN, 100)).is_err());
     for (i, n) in [0, 1, 3, 4, 7, 8, 9, 10, 12, 14, 17, 20]
@@ -288,7 +295,7 @@ fn reordered_controls_and_irregular_decode_clock() {
         enc.send(input(&mut pool, n, 20 + 10 * i as u8)).unwrap();
         assert!(enc.send(input(&mut pool, n, 100)).is_err());
     }
-    assert!(enc.set_b_frames(false).is_err());
+    assert!(enc.change(|c| c.b_frames = 0).is_err());
     enc.finish().unwrap();
     for (pts, dts) in [0, 3, 1, 4, 7, 8, 9, 12, 10, 14, 20, 17]
         .into_iter()
@@ -302,7 +309,7 @@ fn reordered_controls_and_irregular_decode_clock() {
     }
     assert!(matches!(enc.receive(), Ok(Output::End)));
     enc.reset().unwrap();
-    enc.set_encoding_mode(EncodingMode::ZeroLatency).unwrap();
+    enc.select(EncodingMode::ZeroLatency).unwrap();
     assert_eq!(*enc.stream(), original);
     enc.send(input(&mut pool, 0, 100)).unwrap();
     check(&mut enc, 0, true);
@@ -310,30 +317,30 @@ fn reordered_controls_and_irregular_decode_clock() {
 
 #[test]
 fn reset_discards_pending_b_and_rejects_unrepresentable_clock() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
     let open = |clock| {
-        H264Encoder::high(
+        H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(8),
+                ..basic(RateControl::Cqp(26))
+            },
             size(),
             time(),
             clock,
-            8,
-            RateControl::Cqp(26),
-            CodingTools {
-                entropy: Entropy::Cabac,
-                ..Default::default()
-            },
-            1.try_into().unwrap(),
         )
         .unwrap()
     };
     let mut coarse = open(TimeBase::new(1, 1).unwrap());
-    coarse.set_encoding_mode(EncodingMode::Live).unwrap();
+    coarse.select(EncodingMode::Live).unwrap();
     let before = coarse.stream().clone();
-    assert_eq!(coarse.set_b_frames(true), Err(Error::Range));
+    assert_eq!(
+        rejected(coarse.change(|c| c.b_frames = 1)),
+        "packet time base"
+    );
     assert_eq!(before, *coarse.stream());
     let mut enc = open(time());
-    enc.set_encoding_mode(EncodingMode::Live).unwrap();
-    enc.set_b_frames(true).unwrap();
+    enc.select(EncodingMode::Live).unwrap();
+    enc.change(|c| c.b_frames = 1).unwrap();
     let mut pool = FramePool::new(size(), 3).unwrap();
     for n in 0..3 {
         enc.send(input(&mut pool, n, 80 + 12 * n as u8)).unwrap();
@@ -377,51 +384,65 @@ fn textured(pool: &mut FramePool<Yuv420p>, level: u8) -> Frame<Yuv420p> {
 }
 
 fn adaptive(rate: RateControl, interval: u32) -> H264Encoder {
-    let tools = wmedia_h264_enc::CodingTools {
-        variance_aq: true,
+    let tools = Tools {
+        spatial_aq: true,
         ..Default::default()
     };
-    H264Encoder::with_tools(size(), time(), time(), interval, rate, tools).unwrap()
+    H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(interval),
+            tools,
+            ..basic(rate)
+        },
+        size(),
+        time(),
+        time(),
+    )
+    .unwrap()
 }
 
 #[test]
 fn temporal_aq_is_opt_in_and_scoped_to_buffered_adaptive_sessions() {
     let rate = RateControl::Crf(32);
     let mut enc = adaptive(rate, 60);
-    assert!(enc.set_mb_tree(true).is_err());
-    assert!(open(EncodingMode::Live, rate).set_mb_tree(true).is_err());
+    assert!(enc.change(|c| c.tools.temporal_aq = true).is_err());
+    assert!(
+        open(EncodingMode::Live, rate)
+            .change(|c| c.tools.temporal_aq = true)
+            .is_err()
+    );
     let mut fixed = adaptive(RateControl::Cqp(32), 60);
-    fixed.set_encoding_mode(EncodingMode::Live).unwrap();
-    assert!(fixed.set_mb_tree(true).is_err());
+    fixed.select(EncodingMode::Live).unwrap();
+    assert!(fixed.change(|c| c.tools.temporal_aq = true).is_err());
 
     let mut pool = FramePool::new(size(), 1).unwrap();
     let frame = textured(&mut pool, 40);
     let run = |enc: &mut H264Encoder| {
-        for _ in 0..=enc.encoding_mode().lookahead() {
+        for _ in 0..=enc.config().mode.lookahead() {
             enc.send(frame.clone()).unwrap();
         }
         assert!(matches!(enc.send(frame.clone()), Err(SubmitError::Full(_))));
-        assert!(enc.set_mb_tree(false).is_err());
+        assert!(enc.change(|c| c.tools.temporal_aq ^= true).is_err());
         let Output::Ready(first) = enc.receive().unwrap() else {
             panic!()
         };
         enc.finish().unwrap();
-        for _ in 0..enc.encoding_mode().lookahead() {
+        for _ in 0..enc.config().mode.lookahead() {
             assert!(matches!(enc.receive(), Ok(Output::Ready(_))));
         }
         assert!(matches!(enc.receive(), Ok(Output::End)));
-        assert!(enc.set_mb_tree(false).is_err());
+        assert!(enc.change(|c| c.tools.temporal_aq ^= true).is_err());
         enc.reset().unwrap();
         first.data
     };
     for mode in [EncodingMode::Live, EncodingMode::Recording] {
-        enc.set_encoding_mode(mode).unwrap();
+        enc.select(mode).unwrap();
         let control = run(&mut enc);
-        enc.set_mb_tree(true).unwrap();
+        enc.change(|c| c.tools.temporal_aq = true).unwrap();
         let enabled = run(&mut enc);
         assert_ne!(enabled, control);
         assert_eq!(run(&mut enc), enabled);
-        enc.set_encoding_mode(mode).unwrap();
+        enc.select(mode).unwrap();
         assert_eq!(run(&mut enc), control);
     }
 }
@@ -433,15 +454,15 @@ fn logarithmic_tree_is_opt_in_and_scoped_to_buffered_aq() {
     let frame = textured(&mut pool, 40);
     let run = |tree, model, rate| {
         let mut enc = adaptive(rate, 60);
-        enc.set_encoding_mode(EncodingMode::Recording).unwrap();
-        enc.set_mb_tree(tree).unwrap();
-        let mut tuning = enc.tuning();
+        enc.change(|c| c.mode = EncodingMode::Recording).unwrap();
+        enc.change(|c| c.tools.temporal_aq = tree).unwrap();
+        let mut tuning = enc.config().search;
         assert_eq!(tuning.temporal_model, TemporalModel::Thresholds);
         tuning.temporal_model = model;
-        enc.set_tuning(tuning).unwrap();
+        enc.change(|c| c.search = tuning).unwrap();
         let once = |e: &mut H264Encoder| {
             let mut packets = Vec::new();
-            for _ in 0..=e.encoding_mode().lookahead() {
+            for _ in 0..=e.config().mode.lookahead() {
                 e.send(frame.clone()).unwrap();
             }
             e.finish().unwrap();
@@ -477,15 +498,15 @@ fn temporal_aq_stops_at_control_boundaries_and_cuts() {
             let mut enc = adaptive(
                 RateControl::Abr {
                     bitrate: 48000,
-                    vbv_buffer: 48000,
+                    vbv_size: 48000,
                 },
                 interval,
             );
-            enc.set_encoding_mode(EncodingMode::Live).unwrap();
-            enc.set_mb_tree(true).unwrap();
-            let mut policy = enc.tuning();
+            enc.change(|c| c.mode = EncodingMode::Live).unwrap();
+            enc.change(|c| c.tools.temporal_aq = true).unwrap();
+            let mut policy = enc.config().search;
             policy.temporal_model = model;
-            enc.set_tuning(policy).unwrap();
+            enc.change(|c| c.search = policy).unwrap();
             enc.send(frame.clone()).unwrap();
             if force {
                 enc.request_idr();
@@ -520,15 +541,15 @@ fn temporal_aq_vbv_failure_keeps_the_batch_until_reset() {
         let mut enc = adaptive(
             RateControl::Abr {
                 bitrate: 2880,
-                vbv_buffer: 48,
+                vbv_size: 48,
             },
             60,
         );
-        enc.set_encoding_mode(EncodingMode::Live).unwrap();
-        enc.set_mb_tree(true).unwrap();
-        let mut policy = enc.tuning();
+        enc.change(|c| c.mode = EncodingMode::Live).unwrap();
+        enc.change(|c| c.tools.temporal_aq = true).unwrap();
+        let mut policy = enc.config().search;
         policy.temporal_model = model;
-        enc.set_tuning(policy).unwrap();
+        enc.change(|c| c.search = policy).unwrap();
         let mut pool = FramePool::new(size(), 1).unwrap();
         let frame = textured(&mut pool, 40);
         for _ in 0..11 {
@@ -546,31 +567,32 @@ fn temporal_aq_vbv_failure_keeps_the_batch_until_reset() {
 
 #[test]
 fn spatial_probe_can_win_a_p_trial_with_the_regular_intra_search_pruned() {
-    use wmedia_h264_enc::{CodingTools, Entropy, tuning::IntraProbe};
+    use wmedia_h264_enc::tuning::IntraProbe;
     let run = |enabled: bool| {
-        let mut enc = H264Encoder::high(
+        let mut enc = H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(60),
+                tools: Tools {
+                    mode_decision: true,
+                    ..Default::default()
+                },
+                ..basic(RateControl::Cqp(28))
+            },
             size(),
             time(),
             time(),
-            60,
-            RateControl::Cqp(28),
-            CodingTools {
-                entropy: Entropy::Cabac,
-                mode_decision: true,
-                ..Default::default()
-            },
-            1.try_into().unwrap(),
         )
         .unwrap();
-        enc.set_encoding_mode(EncodingMode::Live).unwrap();
-        enc.set_rdo(true).unwrap();
-        let mut policy = enc.tuning();
+        enc.change(|c| c.mode = EncodingMode::Live).unwrap();
+        enc.change(|c| c.tools.rdo = true).unwrap();
+        let mut policy = enc.config().search;
         policy.motion.intra_threshold = u16::MAX;
         let mut probe = IntraProbe::default();
         probe.change_percent = 0;
         probe.rdo = true;
         policy.motion.intra_probe = enabled.then_some(probe);
-        enc.set_tuning(policy).unwrap();
+        enc.change(|c| c.search = policy).unwrap();
         let mut pool = FramePool::new(size(), 2).unwrap();
         // In the second picture the DC prediction equals the source,
         // even at the cropped bottom edge. Motion leaves a DC residual.
@@ -590,36 +612,40 @@ fn spatial_probe_can_win_a_p_trial_with_the_regular_intra_search_pruned() {
 
 #[test]
 fn rdo_requires_buffered_high_mode_decision_and_survives_reset() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
     let create = |mode_decision| {
-        H264Encoder::high(
+        H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(60),
+                tools: Tools {
+                    mode_decision,
+                    ..Default::default()
+                },
+                ..basic(RateControl::Cqp(29))
+            },
             size(),
             time(),
             time(),
-            60,
-            RateControl::Cqp(29),
-            CodingTools {
-                entropy: Entropy::Cabac,
-                mode_decision,
-                ..Default::default()
-            },
-            1.try_into().unwrap(),
         )
         .unwrap()
     };
     let mut disabled = create(false);
-    disabled.set_encoding_mode(EncodingMode::Recording).unwrap();
-    assert!(disabled.set_rdo(true).is_err());
-    assert!(disabled.set_directional_intra(true).is_err());
+    disabled.select(EncodingMode::Recording).unwrap();
+    assert!(disabled.change(|c| c.tools.rdo = true).is_err());
+    assert!(
+        disabled
+            .change(|c| c.tools.directional_intra = true)
+            .is_err()
+    );
     let mut enc = create(true);
-    assert!(enc.set_rdo(true).is_err());
-    assert!(enc.set_directional_intra(true).is_err());
+    assert!(enc.change(|c| c.tools.rdo = true).is_err());
+    assert!(enc.change(|c| c.tools.directional_intra = true).is_err());
     let mut pool = FramePool::new(size(), 1).unwrap();
     let input = textured(&mut pool, 40);
     let run = |e: &mut H264Encoder| {
         e.send(input.clone()).unwrap();
-        assert!(e.set_rdo(false).is_err());
-        assert!(e.set_directional_intra(false).is_err());
+        assert!(e.change(|c| c.tools.rdo ^= true).is_err());
+        assert!(e.change(|c| c.tools.directional_intra ^= true).is_err());
         e.finish().unwrap();
         let Output::Ready(first) = e.receive().unwrap() else {
             panic!()
@@ -629,32 +655,32 @@ fn rdo_requires_buffered_high_mode_decision_and_survives_reset() {
         first.data
     };
     for mode in [EncodingMode::Live, EncodingMode::Recording] {
-        enc.set_encoding_mode(mode).unwrap();
+        enc.select(mode).unwrap();
         let control = run(&mut enc);
-        enc.set_rdo(true).unwrap();
+        enc.change(|c| c.tools.rdo = true).unwrap();
         let enabled = run(&mut enc);
         assert_eq!(enabled, run(&mut enc));
-        enc.set_directional_intra(true).unwrap();
+        enc.change(|c| c.tools.directional_intra = true).unwrap();
         let directions = run(&mut enc);
         assert_eq!(directions, run(&mut enc));
-        let mut tuning = enc.tuning();
+        let mut tuning = enc.config().search;
         assert!(!tuning.intra_trellis);
         tuning.intra_trellis = true;
-        enc.set_tuning(tuning).unwrap();
+        enc.change(|c| c.search = tuning).unwrap();
         let priced = run(&mut enc);
         assert_ne!(directions, priced);
         assert_eq!(priced, run(&mut enc));
         tuning.intra_trellis = false;
-        enc.set_tuning(tuning).unwrap();
+        enc.change(|c| c.search = tuning).unwrap();
         assert_eq!(directions, run(&mut enc));
-        enc.set_encoding_mode(mode).unwrap();
+        enc.select(mode).unwrap();
         assert_eq!(control, run(&mut enc));
     }
 }
 
 #[test]
 fn inter4_search_is_bit_exact_and_limited_to_recording_rdo() {
-    use wmedia_h264_enc::{CodingTools, Entropy, tuning::Inter4Rdo};
+    use wmedia_h264_enc::tuning::Inter4Rdo;
     let mut pool = FramePool::new(size(), 8).unwrap();
     let mut seed = 17_u32;
     let frames: Vec<_> = (0..8)
@@ -671,26 +697,27 @@ fn inter4_search_is_bit_exact_and_limited_to_recording_rdo() {
         })
         .collect();
     let encode = |mode, rdo, qp, search| {
-        let mut enc = H264Encoder::high(
+        let mut enc = H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(60),
+                tools: Tools {
+                    mode_decision: true,
+                    ..Default::default()
+                },
+                ..basic(RateControl::Cqp(qp))
+            },
             size(),
             time(),
             time(),
-            60,
-            RateControl::Cqp(qp),
-            CodingTools {
-                entropy: Entropy::Cabac,
-                mode_decision: true,
-                ..Default::default()
-            },
-            1.try_into().unwrap(),
         )
         .unwrap();
-        enc.set_encoding_mode(mode).unwrap();
-        enc.set_rdo(rdo).unwrap();
-        let mut tuning = enc.tuning();
+        enc.change(|c| c.mode = mode).unwrap();
+        enc.change(|c| c.tools.rdo = rdo).unwrap();
+        let mut tuning = enc.config().search;
         assert_eq!(tuning.inter4_rdo, Inter4Rdo::Off);
         tuning.inter4_rdo = search;
-        enc.set_tuning(tuning).unwrap();
+        enc.change(|c| c.search = tuning).unwrap();
         for frame in &frames {
             enc.send(frame.clone()).unwrap();
         }
@@ -723,28 +750,28 @@ fn inter4_search_is_bit_exact_and_limited_to_recording_rdo() {
 
 #[test]
 fn midpoint_discount_only_changes_live_abr_b_pictures() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
     let run = |mode, rate, enabled| {
-        let mut enc = H264Encoder::high(
+        let mut enc = H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(30),
+                tools: Tools {
+                    mode_decision: true,
+                    ..Default::default()
+                },
+                ..basic(rate)
+            },
             size(),
             time(),
             time(),
-            30,
-            rate,
-            CodingTools {
-                entropy: Entropy::Cabac,
-                mode_decision: true,
-                ..Default::default()
-            },
-            1.try_into().unwrap(),
         )
         .unwrap();
-        enc.set_encoding_mode(mode).unwrap();
-        enc.set_rdo(true).unwrap();
-        enc.set_b_frames(true).unwrap();
-        let mut policy = enc.tuning();
+        enc.change(|c| c.mode = mode).unwrap();
+        enc.change(|c| c.tools.rdo = true).unwrap();
+        enc.change(|c| c.b_frames = 1).unwrap();
+        let mut policy = enc.config().search;
         policy.b_prediction.live_midpoint = enabled;
-        enc.set_tuning(policy).unwrap();
+        enc.change(|c| c.search = policy).unwrap();
         let mut pool = FramePool::new(size(), 3).unwrap();
         for i in 0..3 {
             enc.send(input(&mut pool, i, 40 + 10 * i as u8)).unwrap();
@@ -760,7 +787,7 @@ fn midpoint_discount_only_changes_live_abr_b_pictures() {
     };
     let abr = RateControl::Abr {
         bitrate: 480000,
-        vbv_buffer: 480000,
+        vbv_size: 480000,
     };
     for (mode, rate) in [
         (EncodingMode::Live, abr),
@@ -778,27 +805,24 @@ fn midpoint_discount_only_changes_live_abr_b_pictures() {
 
 #[test]
 fn longer_b_groups_preserve_decode_slots_and_stop_before_controls() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
-    let mut enc = H264Encoder::high(
+    let mut enc = H264Encoder::new(
+        H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(30),
+            ..basic(RateControl::Abr {
+                bitrate: 480000,
+                vbv_size: 480000,
+            })
+        },
         size(),
         time(),
         time(),
-        30,
-        RateControl::Abr {
-            bitrate: 480000,
-            vbv_buffer: 480000,
-        },
-        CodingTools {
-            entropy: Entropy::Cabac,
-            ..Default::default()
-        },
-        1.try_into().unwrap(),
     )
     .unwrap();
-    assert!(enc.set_max_b_frames(3).is_err());
-    enc.set_encoding_mode(EncodingMode::Recording).unwrap();
-    enc.set_max_b_frames(3).unwrap();
-    assert!(enc.set_max_b_frames(4).is_err());
+    assert!(enc.change(|c| c.b_frames = 3).is_err());
+    enc.change(|c| c.mode = EncodingMode::Recording).unwrap();
+    enc.change(|c| c.b_frames = 3).unwrap();
+    assert!(enc.change(|c| c.b_frames = 4).is_err());
     let mut pool = FramePool::new(size(), 16).unwrap();
     let pts = [0, 1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 66, 78, 91, 105];
     for (i, t) in pts.into_iter().enumerate() {
@@ -812,7 +836,7 @@ fn longer_b_groups_preserve_decode_slots_and_stop_before_controls() {
             .unwrap();
     }
     enc.finish().unwrap();
-    assert!(enc.set_max_b_frames(0).is_err());
+    assert!(enc.change(|c| c.b_frames = 0).is_err());
     for (i, k) in [0, 4, 1, 2, 3, 7, 5, 6, 8, 10, 9, 11, 14, 12, 13]
         .into_iter()
         .enumerate()
@@ -841,37 +865,38 @@ fn longer_b_groups_preserve_decode_slots_and_stop_before_controls() {
     assert_eq!(anchor.timing.pts, Some(4));
     enc.reset().unwrap();
     assert_eq!(enc.in_flight(), 0);
-    enc.set_max_b_frames(0).unwrap();
+    enc.change(|c| c.b_frames = 0).unwrap();
 }
 
 #[test]
 fn sparse_groups_bridge_small_updates_and_respect_forced_boundaries() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
     let order = |sparse, update, forced| {
-        let mut enc = H264Encoder::high(
+        let mut enc = H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(30),
+                tools: Tools {
+                    subpixel: true,
+                    mode_decision: true,
+                    spatial_aq: true,
+                    ..Default::default()
+                },
+                ..basic(RateControl::Crf(26))
+            },
             size(),
             time(),
             time(),
-            30,
-            RateControl::Crf(26),
-            CodingTools {
-                entropy: Entropy::Cabac,
-                subpixel: true,
-                mode_decision: true,
-                variance_aq: true,
-            },
-            1.try_into().unwrap(),
         )
         .unwrap();
-        enc.set_encoding_mode(EncodingMode::Recording).unwrap();
-        enc.set_rdo(true).unwrap();
-        enc.set_mb_tree(true).unwrap();
-        enc.set_max_b_frames(3).unwrap();
-        enc.set_b_pyramid(true).unwrap();
-        let mut tuning = enc.tuning();
+        enc.change(|c| c.mode = EncodingMode::Recording).unwrap();
+        enc.change(|c| c.tools.rdo = true).unwrap();
+        enc.change(|c| c.tools.temporal_aq = true).unwrap();
+        enc.change(|c| c.b_frames = 3).unwrap();
+        enc.change(|c| c.b_pyramid = true).unwrap();
+        let mut tuning = enc.config().search;
         tuning.groups.full_span = true;
         tuning.groups.sparse_groups = sparse;
-        enc.set_tuning(tuning).unwrap();
+        enc.change(|c| c.search = tuning).unwrap();
         let mut pool = FramePool::new(size(), 5).unwrap();
         for i in 0..5 {
             if forced && i == 3 {
@@ -916,25 +941,25 @@ fn sparse_groups_bridge_small_updates_and_respect_forced_boundaries() {
 
 #[test]
 fn small_motion_pairing_respects_mode_rate_control_and_rdo() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
     let next = |mode, rate, rdo, [initial, change]: [u8; 2]| {
-        let mut enc = H264Encoder::high(
+        let mut enc = H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(30),
+                tools: Tools {
+                    mode_decision: true,
+                    ..Default::default()
+                },
+                ..basic(rate)
+            },
             size(),
             time(),
             time(),
-            30,
-            rate,
-            CodingTools {
-                entropy: Entropy::Cabac,
-                mode_decision: true,
-                ..Default::default()
-            },
-            1.try_into().unwrap(),
         )
         .unwrap();
-        enc.set_encoding_mode(mode).unwrap();
-        enc.set_rdo(rdo).unwrap();
-        enc.set_b_frames(true).unwrap();
+        enc.change(|c| c.mode = mode).unwrap();
+        enc.change(|c| c.tools.rdo = rdo).unwrap();
+        enc.change(|c| c.b_frames = 1).unwrap();
         let mut pool = FramePool::new(size(), 3).unwrap();
         for (i, value) in [40, 40 + initial, 40 + initial + change]
             .into_iter()
@@ -954,7 +979,7 @@ fn small_motion_pairing_respects_mode_rate_control_and_rdo() {
     };
     let abr = RateControl::Abr {
         bitrate: 480000,
-        vbv_buffer: 480000,
+        vbv_size: 480000,
     };
     assert_eq!(next(EncodingMode::Live, abr, true, [3, 3]), 1);
     assert_eq!(next(EncodingMode::Live, abr, true, [12, 3]), 2);
@@ -972,7 +997,7 @@ fn small_motion_pairing_respects_mode_rate_control_and_rdo() {
             EncodingMode::Recording,
             RateControl::Abr {
                 bitrate: 480000,
-                vbv_buffer: 480000
+                vbv_size: 480000
             },
             true,
             [3, 3]
@@ -984,28 +1009,29 @@ fn small_motion_pairing_respects_mode_rate_control_and_rdo() {
 #[test]
 fn repeated_pictures_keep_the_anchor_only_inside_a_confirmed_cadence() {
     for (enabled, cut) in [(true, false), (false, false), (true, true)] {
-        let mut enc = H264Encoder::high(
+        let mut enc = H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(60),
+                tools: Tools {
+                    mode_decision: true,
+                    ..Default::default()
+                },
+                ..basic(RateControl::Crf(27))
+            },
             size(),
             time(),
             time(),
-            60,
-            RateControl::Crf(27),
-            wmedia_h264_enc::CodingTools {
-                entropy: wmedia_h264_enc::Entropy::Cabac,
-                mode_decision: true,
-                ..Default::default()
-            },
-            1.try_into().unwrap(),
         )
         .unwrap();
-        enc.set_encoding_mode(EncodingMode::Recording).unwrap();
-        enc.set_rdo(true).unwrap();
-        enc.set_b_frames(true).unwrap();
-        let mut tuning = enc.tuning();
+        enc.change(|c| c.mode = EncodingMode::Recording).unwrap();
+        enc.change(|c| c.tools.rdo = true).unwrap();
+        enc.change(|c| c.b_frames = 1).unwrap();
+        let mut tuning = enc.config().search;
         if enabled {
             tuning.disposable_repeat = Some(Default::default());
         }
-        enc.set_tuning(tuning).unwrap();
+        enc.change(|c| c.search = tuning).unwrap();
         let mut pool = FramePool::new(size(), 6).unwrap();
         for (i, y) in [40, 40, 52, 52, 64, 64].into_iter().enumerate() {
             if i == 4 && cut {
@@ -1033,23 +1059,26 @@ fn repeated_pictures_keep_the_anchor_only_inside_a_confirmed_cadence() {
 
 #[test]
 fn recording_prices_moving_anchors_and_restarts_on_forced_idr() {
-    let mut encoder = H264Encoder::high(
+    let mut encoder = H264Encoder::new(
+        H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(60),
+            tools: Tools {
+                mode_decision: true,
+                ..Default::default()
+            },
+            ..basic(RateControl::Crf(27))
+        },
         size(),
         time(),
         time(),
-        60,
-        RateControl::Crf(27),
-        wmedia_h264_enc::CodingTools {
-            entropy: wmedia_h264_enc::Entropy::Cabac,
-            mode_decision: true,
-            ..Default::default()
-        },
-        1.try_into().unwrap(),
     )
     .unwrap();
-    encoder.set_encoding_mode(EncodingMode::Recording).unwrap();
-    encoder.set_rdo(true).unwrap();
-    encoder.set_b_frames(true).unwrap();
+    encoder
+        .change(|c| c.mode = EncodingMode::Recording)
+        .unwrap();
+    encoder.change(|c| c.tools.rdo = true).unwrap();
+    encoder.change(|c| c.b_frames = 1).unwrap();
     let mut pool = FramePool::new(size(), 8).unwrap();
     for (i, luma) in [40, 52, 64, 76, 88, 100, 103, 106].into_iter().enumerate() {
         if i == 5 {
@@ -1079,9 +1108,9 @@ fn recording_prices_moving_anchors_and_restarts_on_forced_idr() {
 
 #[test]
 fn refined_live_policy_only_changes_motion_scoring() {
-    use wmedia_h264_enc::Tuning;
-    let mut expected = Tuning::live_balanced();
-    for policy in [Tuning::default(), expected] {
+    use wmedia_h264_enc::SearchTuning;
+    let mut expected = SearchTuning::live_balanced();
+    for policy in [SearchTuning::default(), expected] {
         assert!(!policy.motion.projected_refinement);
         assert!(!policy.motion.gradient_refinement);
         assert!(!policy.motion.dc_penalty);
@@ -1089,56 +1118,58 @@ fn refined_live_policy_only_changes_motion_scoring() {
     expected.motion.projected_refinement = true;
     expected.motion.gradient_refinement = true;
     expected.motion.dc_penalty = true;
-    assert_eq!(Tuning::live_refined(), expected);
+    assert_eq!(SearchTuning::live_refined(), expected);
     let mut e = open(EncodingMode::Live, RateControl::Crf(27));
-    e.set_tuning(Tuning::live_refined()).unwrap();
+    e.change(|c| c.search = SearchTuning::live_refined())
+        .unwrap();
     assert_eq!(e.effective_motion_tuning(), expected.motion);
 }
 
 #[test]
 fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
+    let mut names = Vec::new();
     let mut e = open(EncodingMode::Live, RateControl::Crf(27));
     let original = e.stream().clone();
-    let mut t = e.tuning();
-    assert_eq!(t, wmedia_h264_enc::Tuning::default());
-    let mut balanced = wmedia_h264_enc::Tuning::live_balanced();
+    let mut t = e.config().search;
+    assert_eq!(t, wmedia_h264_enc::SearchTuning::default());
+    let mut balanced = wmedia_h264_enc::SearchTuning::live_balanced();
     balanced.abr.as_mut().unwrap().floor_drop = 52;
-    assert!(e.set_tuning(balanced).is_err());
-    assert_eq!(e.tuning(), t);
+    assert!(e.change(|c| c.search = balanced).is_err());
+    assert_eq!(e.config().search, t);
     let mut startup = wmedia_h264_enc::tuning::LiveStartup::default();
     startup.max_qp_delta = 52;
     t.live_startup = Some(startup);
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     startup.max_qp_delta = 16;
     startup.min_change = 0;
     t.live_startup = Some(startup);
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.live_startup = Some(Default::default());
     let mut repeat = wmedia_h264_enc::tuning::RepeatFeedback::default();
     repeat.repeat_qp = 52;
     t.repeat_feedback = Some(repeat);
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     repeat.repeat_qp = 6;
     repeat.recovery_frames = 0;
     t.repeat_feedback = Some(repeat);
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.repeat_feedback = Some(Default::default());
     let mut disposable = wmedia_h264_enc::tuning::DisposableRepeat::default();
     disposable.qp_delta = 52;
     t.disposable_repeat = Some(disposable);
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.disposable_repeat = Some(Default::default());
     let mut skip = wmedia_h264_enc::tuning::VbvSkip::default();
     skip.credit_percent = 0;
     t.vbv_skip = Some(skip);
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     skip.credit_percent = 25;
     skip.first_qp = 52;
     t.vbv_skip = Some(skip);
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.vbv_skip = Some(Default::default());
     t.motion.p_vector_rate = 17;
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.motion.p_vector_rate = 16;
     for (gain, limit) in [(0, 1), (17, 1), (8, 0), (8, 5)] {
         t.motion.partition_flow = Some(wmedia_h264_enc::tuning::PartitionFlow {
@@ -1146,25 +1177,25 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
             limit,
             threshold: 0,
         });
-        assert!(e.set_tuning(t).is_err());
+        names.push(rejected(e.change(|c| c.search = t)));
     }
     t.motion.partition_flow = Some(Default::default());
     for (rate, mse) in [(65, 256), (0, 256), (8, 0)] {
         t.motion.skip_rdo = Some(wmedia_h264_enc::tuning::SkipRdo { rate, mse });
-        assert!(e.set_tuning(t).is_err());
+        names.push(rejected(e.change(|c| c.search = t)));
     }
     t.motion.skip_rdo = Some(Default::default());
     t.motion.skip_rdo_min_qp = 52;
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.motion.skip_rdo_min_qp = 51;
     t.motion.zero_mvd_min_qp = Some(36);
-    assert!(e.set_tuning(t).is_err()); // Not a High session.
+    names.push(rejected(e.change(|c| c.search = t))); // Not a High session.
     t.motion.zero_mvd_min_qp = None;
     t.contrast_aq = true;
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.contrast_aq = false;
     t.motion.satd_refinement = Some(0);
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.motion.satd_refinement = None;
     use wmedia_h264_enc::tuning::MotionSearch;
     for strategy in [
@@ -1173,186 +1204,236 @@ fn tuning_is_atomic_and_does_not_publish_a_new_stream() {
         MotionSearch::Hierarchical,
     ] {
         t.motion.strategy = strategy;
-        assert!(e.set_tuning(t).is_err());
+        names.push(rejected(e.change(|c| c.search = t)));
     }
     t.motion.strategy = MotionSearch::Local;
     t.motion.paired_rms = true;
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.motion.paired_rms = false;
     t.intra_trellis = true;
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.intra_trellis = false;
     t.structural_rdo = 17;
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.structural_rdo = 16;
     use wmedia_h264_enc::tuning::PanLimit;
     t.groups.live_motion_run = std::num::NonZeroU8::new(11);
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.groups.live_motion_run = std::num::NonZeroU8::new(10);
     t.groups.pan_limit = Some(PanLimit::PerStep { percent: 101 });
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.groups.pan_limit = Some(PanLimit::AnchorPath {
         percent: 101,
         pixels: 24.try_into().unwrap(),
     });
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.groups.pan_limit = Some(PanLimit::PerStep { percent: 100 });
     t.groups.step_limit = Some(wmedia_h264_enc::tuning::StepLimit {
         percent: 101,
         pixels: 24.try_into().unwrap(),
     });
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.groups.step_limit.as_mut().unwrap().percent = 100;
     t.motion.vector_price_cap = 0;
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.motion.vector_price_cap = 8;
     t.motion.inter4_price = 65;
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.motion.inter4_price = 64;
     t.motion.simple_skip_discount = 52;
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.motion.simple_skip_discount = 8;
     let mut abr = wmedia_h264_enc::tuning::AbrTuning::default();
     abr.step_percent = 0;
     t.abr = Some(abr);
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     abr.step_percent = 6;
     abr.recovery_frames = 0;
     t.abr = Some(abr);
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.abr = Some(Default::default());
     let mut coarse = wmedia_h264_enc::tuning::CoarseSearch::default();
     coarse.vector_price_cap = 0;
     t.motion.coarse = Some(coarse);
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.motion.coarse = Some(Default::default());
     t.groups.b_cost_divisor = 0;
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.groups.b_cost_divisor = 2;
     for (base, outer) in [(51, 1), (-51, -1), (52, -1), (1, -52)] {
         t.qp.disposable_b = base;
         t.qp.outer_b_delta = outer;
-        assert!(e.set_tuning(t).is_err());
-        assert_eq!(e.tuning(), Default::default());
+        names.push(rejected(e.change(|c| c.search = t)));
+        assert_eq!(e.config().search, Default::default());
     }
     t.qp.disposable_b = 6;
     t.qp.outer_b_delta = 4;
     t.motion.live_iteration_floor = 0;
-    assert!(e.set_tuning(t).is_err());
-    t.motion = wmedia_h264_enc::Tuning::live_game().motion;
+    names.push(rejected(e.change(|c| c.search = t)));
+    t.motion = wmedia_h264_enc::SearchTuning::live_game().motion;
     t.dependency_thresholds = [1, 2, 2];
-    assert!(e.set_tuning(t).is_err());
+    names.push(rejected(e.change(|c| c.search = t)));
     t.dependency_thresholds = [1, 2, 3];
-    e.set_tuning(t).unwrap();
+    assert_eq!(
+        names,
+        [
+            "live_startup",
+            "live_startup",
+            "repeat_feedback",
+            "repeat_feedback",
+            "disposable_repeat.qp_delta",
+            "vbv_skip",
+            "vbv_skip",
+            "motion.p_vector_rate",
+            "motion.partition_flow",
+            "motion.partition_flow",
+            "motion.partition_flow",
+            "motion.partition_flow",
+            "motion.skip_rdo",
+            "motion.skip_rdo",
+            "motion.skip_rdo",
+            "motion.skip_rdo_min_qp",
+            "motion.zero_mvd_min_qp",
+            "contrast_aq",
+            "motion.satd_refinement and motion.strategy",
+            "motion.satd_refinement and motion.strategy",
+            "motion.satd_refinement and motion.strategy",
+            "motion.satd_refinement and motion.strategy",
+            "motion.paired_rms and motion.paired_search_min_qp",
+            "intra_trellis",
+            "structural_rdo",
+            "groups.live_motion_run",
+            "groups.pan_limit",
+            "groups.pan_limit",
+            "groups.step_limit",
+            "motion.vector_price_cap",
+            "motion.inter4_price",
+            "motion.simple_skip_discount",
+            "abr",
+            "abr",
+            "motion.coarse.vector_price_cap",
+            "groups.b_cost_divisor",
+            "qp",
+            "qp",
+            "qp",
+            "qp",
+            "motion.live_iteration_floor",
+            "dependency_thresholds"
+        ]
+    );
+    e.change(|c| c.search = t).unwrap();
     assert_eq!(e.effective_motion_tuning().zero_penalty, 3);
     assert!(std::sync::Arc::ptr_eq(&original, e.stream()));
     let mut pool = FramePool::new(size(), 1).unwrap();
     e.send(input(&mut pool, 0, 64)).unwrap();
-    assert!(e.set_tuning(Default::default()).is_err());
+    assert!(e.change(|c| c.search = Default::default()).is_err());
     e.reset().unwrap();
-    assert_eq!(e.tuning(), t);
+    assert_eq!(e.config().search, t);
     e.finish().unwrap();
-    assert!(e.set_tuning(t).is_err());
+    assert!(e.change(|c| c.search = Default::default()).is_err());
 }
 
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn live_feedback_is_opt_in_and_mode_local() {
     use std::time::Duration;
-    let mut e = H264Encoder::with_tools(
+    let mut e = H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(60),
+            tools: Tools {
+                mode_decision: true,
+                ..Default::default()
+            },
+            ..basic(RateControl::Crf(27))
+        },
         size(),
         time(),
         time(),
-        60,
-        RateControl::Crf(27),
-        wmedia_h264_enc::CodingTools {
-            mode_decision: true,
-            ..Default::default()
-        },
     )
     .unwrap();
     let target = Some(Duration::from_millis(12));
-    assert!(e.set_live_search_budget(target).is_err());
-    e.set_encoding_mode(EncodingMode::Live).unwrap();
-    assert!(e.set_live_search_budget(Some(Duration::ZERO)).is_err());
-    e.set_live_search_budget(target).unwrap();
+    assert!(e.change(|c| c.search_budget = target).is_err());
+    e.select(EncodingMode::Live).unwrap();
+    assert!(
+        e.change(|c| c.search_budget = Some(Duration::ZERO))
+            .is_err()
+    );
+    e.change(|c| c.search_budget = target).unwrap();
     let mut pool = FramePool::new(size(), 1).unwrap();
     e.send(input(&mut pool, 0, 80)).unwrap();
-    assert!(e.set_live_search_budget(None).is_err());
+    assert!(e.change(|c| c.search_budget = None).is_err());
     e.reset().unwrap();
-    assert_eq!(e.effective_motion_tuning(), e.tuning().motion);
-    e.set_encoding_mode(EncodingMode::Recording).unwrap();
-    assert!(e.set_live_search_budget(target).is_err());
+    assert_eq!(e.effective_motion_tuning(), e.config().search.motion);
+    e.select(EncodingMode::Recording).unwrap();
+    assert!(e.change(|c| c.search_budget = target).is_err());
 }
 
 #[test]
 fn p_capacity_and_reordering_publish_independent_stream_snapshots() {
-    use wmedia_h264_enc::{CodingTools, Entropy, PReferences};
-    let mut e = H264Encoder::high(
+    use wmedia_h264_enc::PReferences;
+    let mut e = H264Encoder::new(
+        H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(60),
+            tools: Tools {
+                mode_decision: true,
+                ..Default::default()
+            },
+            ..basic(RateControl::Crf(27))
+        },
         size(),
         time(),
         time(),
-        60,
-        RateControl::Crf(27),
-        CodingTools {
-            entropy: Entropy::Cabac,
-            mode_decision: true,
-            ..Default::default()
-        },
-        1.try_into().unwrap(),
     )
     .unwrap();
-    e.set_encoding_mode(EncodingMode::Recording).unwrap();
+    e.select(EncodingMode::Recording).unwrap();
     let original = e.stream().clone();
-    e.set_p_references(PReferences::Two).unwrap();
+    e.change(|c| c.p_references = PReferences::Two).unwrap();
     let dual = e.stream().clone();
     assert_ne!(original.codec.init_data, dual.codec.init_data);
-    e.set_rdo(true).unwrap();
+    e.change(|c| c.tools.rdo = true).unwrap();
     assert!(std::sync::Arc::ptr_eq(&dual, e.stream()));
-    e.set_b_frames(true).unwrap();
+    e.change(|c| c.b_frames = 1).unwrap();
     let b = e.stream().clone();
     assert_ne!(b.codec.init_data, dual.codec.init_data);
-    e.set_p_references(PReferences::One).unwrap();
+    e.change(|c| c.p_references = PReferences::One).unwrap();
     assert!(std::sync::Arc::ptr_eq(&b, e.stream()));
     // Changing buffering with reordering still enabled must update the
     // weighted-prediction syntax in the PPS, even for a single reference.
-    e.set_encoding_mode(EncodingMode::Live).unwrap();
+    e.select(EncodingMode::Live).unwrap();
     assert_ne!(b.codec.init_data, e.stream().codec.init_data);
-    e.set_encoding_mode(EncodingMode::Recording).unwrap();
+    e.select(EncodingMode::Recording).unwrap();
     assert_eq!(b.codec.init_data, e.stream().codec.init_data);
-    e.set_b_frames(false).unwrap();
+    e.change(|c| c.b_frames = 0).unwrap();
     assert_eq!(e.stream().codec.init_data, original.codec.init_data);
-    e.set_p_references(PReferences::Two).unwrap();
+    e.change(|c| c.p_references = PReferences::Two).unwrap();
     let mut pool = FramePool::new(size(), 1).unwrap();
     e.send(input(&mut pool, 0, 64)).unwrap();
-    assert!(e.set_p_references(PReferences::Auto).is_err());
+    assert!(e.change(|c| c.p_references = PReferences::Auto).is_err());
     e.reset().unwrap();
-    assert_eq!(e.p_references(), PReferences::Two);
+    assert_eq!(e.config().p_references, PReferences::Two);
     assert_eq!(e.stream().codec.init_data, dual.codec.init_data);
 }
 
 #[test]
 fn reference_midpoint_retains_irregular_decode_slots_and_reset_policy() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
-    let mut e = H264Encoder::high(
+    let mut e = H264Encoder::new(
+        H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(30),
+            ..basic(RateControl::Cqp(25))
+        },
         size(),
         time(),
         time(),
-        30,
-        RateControl::Cqp(25),
-        CodingTools {
-            entropy: Entropy::Cabac,
-            ..Default::default()
-        },
-        1.try_into().unwrap(),
     )
     .unwrap();
-    e.set_encoding_mode(EncodingMode::Recording).unwrap();
-    e.set_max_b_frames(2).unwrap();
-    assert!(e.set_b_pyramid(true).is_err());
-    e.set_max_b_frames(3).unwrap();
+    e.change(|c| c.mode = EncodingMode::Recording).unwrap();
+    e.change(|c| c.b_frames = 2).unwrap();
+    assert!(e.change(|c| c.b_pyramid = true).is_err());
+    e.change(|c| c.b_frames = 3).unwrap();
     let flat = e.stream().clone();
-    e.set_b_pyramid(true).unwrap();
+    e.change(|c| c.b_pyramid = true).unwrap();
     let pyramid = e.stream().clone();
     assert_ne!(flat.codec.init_data, pyramid.codec.init_data);
     let mut pool = FramePool::new(size(), 10).unwrap();
@@ -1365,7 +1446,7 @@ fn reference_midpoint_retains_irregular_decode_slots_and_reset_policy() {
         e.send(input(&mut pool, t, 20 + 10 * (i % 4) as u8))
             .unwrap();
     }
-    assert!(e.set_b_pyramid(false).is_err());
+    assert!(e.change(|c| c.b_pyramid = false).is_err());
     e.finish().unwrap();
     for (i, k) in [0, 4, 2, 1, 3, 7, 5, 6, 8, 9].into_iter().enumerate() {
         let Output::Ready(packet) = e.receive().unwrap() else {
@@ -1383,44 +1464,45 @@ fn reference_midpoint_retains_irregular_decode_slots_and_reset_policy() {
     }
     assert_eq!(e.in_flight(), 0);
     e.reset().unwrap();
-    assert!(e.b_pyramid());
-    e.set_max_b_frames(2).unwrap();
-    assert!(!e.b_pyramid());
+    assert!(e.config().b_pyramid);
+    assert_eq!(rejected(e.change(|c| c.b_frames = 2)), "B pyramid");
+    e.change(|c| (c.b_frames, c.b_pyramid) = (2, false))
+        .unwrap();
     assert_eq!(e.stream().codec.init_data, flat.codec.init_data);
 }
 
 #[test]
 fn adaptive_pairs_keep_both_decode_slots_at_idr_and_drain() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
     for (adaptive, tree, strength) in [
         (false, true, 0),
         (true, false, 0),
         (true, true, 0),
         (true, true, 16),
     ] {
-        let mut e = H264Encoder::high(
+        let mut e = H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(30),
+                tools: Tools {
+                    spatial_aq: true,
+                    ..Default::default()
+                },
+                ..basic(RateControl::Crf(25))
+            },
             size(),
             time(),
             time(),
-            30,
-            RateControl::Crf(25),
-            CodingTools {
-                entropy: Entropy::Cabac,
-                variance_aq: true,
-                ..Default::default()
-            },
-            1.try_into().unwrap(),
         )
         .unwrap();
-        e.set_encoding_mode(EncodingMode::Recording).unwrap();
-        e.set_max_b_frames(3).unwrap();
-        e.set_b_pyramid(true).unwrap();
-        e.set_mb_tree(tree).unwrap();
-        let mut tuning = e.tuning();
+        e.change(|c| c.mode = EncodingMode::Recording).unwrap();
+        e.change(|c| c.b_frames = 3).unwrap();
+        e.change(|c| c.b_pyramid = true).unwrap();
+        e.change(|c| c.tools.temporal_aq = tree).unwrap();
+        let mut tuning = e.config().search;
         tuning.groups.full_span = true;
         tuning.groups.adaptive_pyramid = adaptive;
         tuning.b_dependency_strength = strength;
-        e.set_tuning(tuning).unwrap();
+        e.change(|c| c.search = tuning).unwrap();
         let mut pool = FramePool::new(size(), 8).unwrap();
         for i in 0..8 {
             if i == 4 {
@@ -1454,7 +1536,6 @@ fn adaptive_pairs_keep_both_decode_slots_at_idr_and_drain() {
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
 #[test]
 fn overlapped_temporal_analysis_preserves_order_and_bytes() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
     let workers = std::sync::Arc::new(
         rayon_core::ThreadPoolBuilder::new()
             .num_threads(2)
@@ -1470,56 +1551,59 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
         (EncodingMode::Live, 3, true),
     ] {
         let run = |parallel: bool, model, prepare: bool| {
-            let mut enc = H264Encoder::high(
+            let mut enc = H264Encoder::new(
+                H264Config {
+                    profile: Profile::High,
+                    keyframe_interval: Some(70),
+                    slices: 2,
+                    tools: Tools {
+                        spatial_aq: true,
+                        mode_decision: true,
+                        subpixel: true,
+                        ..Default::default()
+                    },
+                    ..basic(if mode == EncodingMode::Recording {
+                        RateControl::Crf(24)
+                    } else {
+                        RateControl::Abr {
+                            bitrate: 260000,
+                            vbv_size: 260000,
+                        }
+                    })
+                },
                 size(),
                 time(),
                 time(),
-                70,
-                if mode == EncodingMode::Recording {
-                    RateControl::Crf(24)
-                } else {
-                    RateControl::Abr {
-                        bitrate: 260000,
-                        vbv_buffer: 260000,
-                    }
-                },
-                CodingTools {
-                    entropy: Entropy::Cabac,
-                    variance_aq: true,
-                    mode_decision: true,
-                    subpixel: true,
-                },
-                2.try_into().unwrap(),
             )
             .unwrap();
-            enc.set_encoding_mode(mode).unwrap();
-            enc.set_rdo(true).unwrap();
-            enc.set_mb_tree(true).unwrap();
-            enc.set_max_b_frames(distance).unwrap();
-            enc.set_b_pyramid(pyramid).unwrap();
-            let mut policy = enc.tuning();
+            enc.change(|c| c.mode = mode).unwrap();
+            enc.change(|c| c.tools.rdo = true).unwrap();
+            enc.change(|c| c.tools.temporal_aq = true).unwrap();
+            enc.change(|c| c.b_frames = distance).unwrap();
+            enc.change(|c| c.b_pyramid = pyramid).unwrap();
+            let mut policy = enc.config().search;
             policy.temporal_model = model;
             policy.groups.full_span = model == TemporalModel::Visibility;
             policy.groups.anchor_tenths = [10, 11, 12, 12];
             policy.b_dependency_strength = 16;
             if pyramid {
                 policy.inter4_trellis = true;
-                let original = enc.tuning();
-                assert!(enc.set_tuning(policy).is_err());
-                assert_eq!(enc.tuning(), original);
+                let original = enc.config().search;
+                assert!(enc.change(|c| c.search = policy).is_err());
+                assert_eq!(enc.config().search, original);
             }
             policy.local_trellis = true;
-            assert!(enc.set_tuning(policy).is_err());
+            assert!(enc.change(|c| c.search = policy).is_err());
             policy.inter8_rate = 16;
             policy.intra_trellis = true;
             policy.structural_rdo = 16;
             policy.motion.skip_rdo = Some(Default::default());
             policy.motion.skip_rdo_min_qp = 20;
             policy.motion.zero_mvd_min_qp = Some(52);
-            assert!(enc.set_tuning(policy).is_err());
+            assert!(enc.change(|c| c.search = policy).is_err());
             policy.motion.zero_mvd_min_qp = Some(20);
             policy.motion.paired_search_min_qp = Some(52);
-            assert!(enc.set_tuning(policy).is_err());
+            assert!(enc.change(|c| c.search = policy).is_err());
             policy.motion.paired_search_min_qp = Some(20);
             policy.motion.paired_rms = true;
             policy.motion.satd_refinement = Some(0);
@@ -1528,11 +1612,11 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             policy.contrast_aq = true;
             policy.live_transitions = true;
             policy.live_still_misses = Some(40);
-            enc.set_directional_intra(true).unwrap();
+            enc.change(|c| c.tools.directional_intra = true).unwrap();
             policy.intra_satd = true;
             policy.motion.partition_flow = Some(Default::default());
             policy.motion.temporal_neighbors = true;
-            assert!(enc.set_tuning(policy).is_err());
+            assert!(enc.change(|c| c.search = policy).is_err());
             policy.motion.temporal_seed = true;
             #[cfg(feature = "residual-stats")]
             assert_eq!(enc.residual_bits_q8(), None);
@@ -1541,15 +1625,15 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             policy.b_prediction.live_midpoint = true;
             policy.b_prediction.deblock = true;
             policy.b_prediction.temporal_8x8 = true;
-            assert!(enc.set_tuning(policy).is_err());
+            assert!(enc.change(|c| c.search = policy).is_err());
             policy.b_prediction.temporal_direct_min_qp = Some(52);
-            assert!(enc.set_tuning(policy).is_err());
+            assert!(enc.change(|c| c.search = policy).is_err());
             policy.b_prediction.temporal_direct_min_qp = Some(30);
             policy.b_prediction.temporal_min_coverage = Some(101);
-            assert!(enc.set_tuning(policy).is_err());
+            assert!(enc.change(|c| c.search = policy).is_err());
             policy.b_prediction.temporal_min_coverage = Some(35);
             policy.b_prediction.spatial_probe_percent = Some(0);
-            assert!(enc.set_tuning(policy).is_err());
+            assert!(enc.change(|c| c.search = policy).is_err());
             policy.b_prediction.spatial_probe_percent = Some(90);
             for (neighbours, max_qp, max_percent) in
                 [(0, 36, 60), (5, 36, 60), (2, 52, 60), (2, 36, 0)]
@@ -1560,12 +1644,13 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
                     max_qp,
                     max_percent,
                 });
-                assert!(enc.set_tuning(invalid).is_err());
+                assert!(enc.change(|c| c.search = invalid).is_err());
             }
-            enc.set_tuning(policy).unwrap();
-            enc.set_slice_pool(Some(workers.clone()));
-            enc.set_parallel_lookahead(parallel).unwrap();
-            enc.set_parallel_b_frames(parallel).unwrap();
+            enc.change(|c| c.search = policy).unwrap();
+            enc.change(|c| c.threads.pool = Some(workers.clone()))
+                .unwrap();
+            enc.change(|c| c.parallel_lookahead = parallel).unwrap();
+            enc.change(|c| c.parallel_b_frames = parallel).unwrap();
             let mut analyzer = enc.input_analyzer();
             assert_eq!(analyzer.is_some(), distance == 1 || policy.groups.full_span);
             let depth = mode.lookahead();
@@ -1606,10 +1691,11 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
                     enc.finish().unwrap();
                 }
                 if i == 53 {
-                    enc.set_slice_pool(None);
+                    enc.change(|c| c.threads.pool = None).unwrap();
                 }
                 if i == 59 {
-                    enc.set_slice_pool(Some(workers.clone()));
+                    enc.change(|c| c.threads.pool = Some(workers.clone()))
+                        .unwrap();
                 }
                 if let Output::Ready(p) = enc.receive().unwrap() {
                     let pixels = enc
@@ -1671,32 +1757,30 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
 
 #[test]
 fn scroll_search_checks_profile_and_policy_before_changing_state() {
-    use wmedia_h264_enc::{CodingTools, Entropy, tuning::ScrollSearch};
+    use wmedia_h264_enc::tuning::ScrollSearch;
     let rate = RateControl::Crf(27);
     let mut baseline = open(EncodingMode::Live, rate);
-    let mut encoder = H264Encoder::high(
+    let mut encoder = H264Encoder::new(
+        H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(60),
+            ..basic(rate)
+        },
         size(),
         time(),
         time(),
-        60,
-        rate,
-        CodingTools {
-            entropy: Entropy::Cabac,
-            ..Default::default()
-        },
-        1.try_into().unwrap(),
     )
     .unwrap();
-    let mut t = encoder.tuning();
+    let mut t = encoder.config().search;
     let mut scroll = ScrollSearch::default();
     t.motion.scroll = Some(scroll);
-    assert!(baseline.set_tuning(t).is_err());
+    assert!(baseline.change(|c| c.search = t).is_err());
     for (distance, cost) in [(48, 67), (257, 67), (97, 0), (97, 101)] {
         scroll.distance = distance;
         scroll.max_cost_percent = cost;
         t.motion.scroll = Some(scroll);
-        assert!(encoder.set_tuning(t).is_err());
-        assert_eq!(encoder.tuning(), Default::default());
+        assert!(encoder.change(|c| c.search = t).is_err());
+        assert_eq!(encoder.config().search, Default::default());
     }
     for (iterations, divisor, discount) in [(0, 1, 1), (17, 1, 1), (1, 0, 1), (1, 1, 52)] {
         let mut scroll = ScrollSearch::default();
@@ -1704,53 +1788,53 @@ fn scroll_search_checks_profile_and_policy_before_changing_state() {
         scroll.early_exit_divisor = divisor;
         scroll.skip_qp_discount = discount;
         t.motion.scroll = Some(scroll);
-        assert!(encoder.set_tuning(t).is_err());
-        assert_eq!(encoder.tuning(), Default::default());
+        assert!(encoder.change(|c| c.search = t).is_err());
+        assert_eq!(encoder.config().search, Default::default());
     }
     t.motion.scroll = Some(Default::default());
-    encoder.set_tuning(t).unwrap();
-    assert_eq!(encoder.tuning(), t);
+    encoder.change(|c| c.search = t).unwrap();
+    assert_eq!(encoder.config().search, t);
 }
 
 #[test]
 fn live_idr_budget_is_opt_in_and_scoped_to_abr_with_live_rdo() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
     let create = |rate| {
-        H264Encoder::high(
+        H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(60),
+                tools: Tools {
+                    mode_decision: true,
+                    ..Default::default()
+                },
+                ..basic(rate)
+            },
             size(),
             time(),
             time(),
-            60,
-            rate,
-            CodingTools {
-                entropy: Entropy::Cabac,
-                mode_decision: true,
-                ..Default::default()
-            },
-            1.try_into().unwrap(),
         )
         .unwrap()
     };
     let mut enc = create(RateControl::Abr {
         bitrate: 60_000,
-        vbv_buffer: 60_000,
+        vbv_size: 60_000,
     });
-    let mut tune = enc.tuning();
+    let mut tune = enc.config().search;
     assert!(!tune.live_idr_budget);
     assert!(!tune.live_idr_recheck);
     tune.live_idr_recheck = true;
-    assert!(enc.set_tuning(tune).is_err());
+    assert!(enc.change(|c| c.search = tune).is_err());
     tune.live_idr_recheck = false;
     tune.live_idr_budget = true;
-    assert!(enc.set_tuning(tune).is_err());
-    enc.set_encoding_mode(EncodingMode::Live).unwrap();
-    assert!(enc.set_tuning(tune).is_err());
-    assert!(!enc.tuning().live_idr_budget);
-    enc.set_rdo(true).unwrap();
+    assert!(enc.change(|c| c.search = tune).is_err());
+    enc.select(EncodingMode::Live).unwrap();
+    assert!(enc.change(|c| c.search = tune).is_err());
+    assert!(!enc.config().search.live_idr_budget);
+    enc.change(|c| c.tools.rdo = true).unwrap();
     let mut fixed = create(RateControl::Crf(27));
-    fixed.set_encoding_mode(EncodingMode::Live).unwrap();
-    fixed.set_rdo(true).unwrap();
-    assert!(fixed.set_tuning(tune).is_err());
+    fixed.select(EncodingMode::Live).unwrap();
+    fixed.change(|c| c.tools.rdo = true).unwrap();
+    assert!(fixed.change(|c| c.search = tune).is_err());
     let mut pool = FramePool::new(size(), 2).unwrap();
     let mut ramp = pool.try_acquire().unwrap();
     let (data, stride) = ramp.plane_mut(0).unwrap();
@@ -1766,7 +1850,7 @@ fn live_idr_budget_is_opt_in_and_scoped_to_abr_with_live_rdo() {
     });
     let run = |e: &mut H264Encoder| {
         e.send(frame.clone()).unwrap();
-        assert!(e.set_tuning(tune).is_err());
+        assert!(e.change(|c| c.search.live_idr_budget ^= true).is_err());
         e.finish().unwrap();
         let bytes = check(e, 0, true);
         let qp = e.last_qp().unwrap();
@@ -1774,7 +1858,7 @@ fn live_idr_budget_is_opt_in_and_scoped_to_abr_with_live_rdo() {
         (qp, bytes)
     };
     let base = run(&mut enc);
-    enc.set_tuning(tune).unwrap();
+    enc.change(|c| c.search = tune).unwrap();
     let live = run(&mut enc);
     assert_eq!(live.0 + 3, base.0);
     assert_eq!(run(&mut enc), live);
@@ -1804,35 +1888,42 @@ fn live_idr_budget_is_opt_in_and_scoped_to_abr_with_live_rdo() {
     assert_eq!(repeated(&mut enc, 0) + 7, base.0);
     assert_eq!(repeated(&mut enc, 1), live.0);
     assert_eq!(repeated(&mut enc, 2), live.0);
-    enc.set_encoding_mode(EncodingMode::Recording).unwrap();
-    enc.set_rdo(true).unwrap();
-    assert!(enc.set_tuning(tune).is_err());
+    assert_eq!(
+        rejected(enc.select(EncodingMode::Recording)),
+        "live_idr_budget"
+    );
+    enc.change(|c| {
+        c.mode = EncodingMode::Recording;
+        c.search = Default::default();
+    })
+    .unwrap();
+    assert!(enc.change(|c| c.search = tune).is_err());
     assert_eq!(run(&mut enc), base);
 }
 
 #[test]
 fn live_startup_seeds_feedback_once_and_respects_queued_boundaries() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
     let rate = RateControl::Abr {
         bitrate: 60_000,
-        vbv_buffer: 60_000,
+        vbv_size: 60_000,
     };
-    let mut encoder = H264Encoder::high(
+    let mut encoder = H264Encoder::new(
+        H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(60),
+            tools: Tools {
+                mode_decision: true,
+                ..Default::default()
+            },
+            ..basic(rate)
+        },
         size(),
         time(),
         time(),
-        60,
-        rate,
-        CodingTools {
-            entropy: Entropy::Cabac,
-            mode_decision: true,
-            ..Default::default()
-        },
-        1.try_into().unwrap(),
     )
     .unwrap();
-    encoder.set_encoding_mode(EncodingMode::Live).unwrap();
-    encoder.set_rdo(true).unwrap();
+    encoder.select(EncodingMode::Live).unwrap();
+    encoder.change(|c| c.tools.rdo = true).unwrap();
     let mut pool = FramePool::new(size(), 11).unwrap();
     let mut run = |e: &mut H264Encoder, boundary: usize| {
         for i in 0..11 {
@@ -1852,50 +1943,50 @@ fn live_startup_seeds_feedback_once_and_respects_queued_boundaries() {
         (first, second)
     };
     let baseline = run(&mut encoder, 11);
-    let mut tuning = encoder.tuning();
+    let mut tuning = encoder.config().search;
     tuning.live_startup = Some(Default::default());
-    encoder.set_tuning(tuning).unwrap();
+    encoder.change(|c| c.search = tuning).unwrap();
     let full = run(&mut encoder, 11);
     assert_eq!(full.0, baseline.0 + 16);
     assert!(full.1 > baseline.1);
     assert_eq!(run(&mut encoder, 2), baseline);
     assert_eq!(run(&mut encoder, 5).0, baseline.0 + 5);
     assert_eq!(run(&mut encoder, 11), full);
-    encoder.set_encoding_mode(EncodingMode::Recording).unwrap();
-    encoder.set_rdo(true).unwrap();
+    encoder.select(EncodingMode::Recording).unwrap();
+    encoder.change(|c| c.tools.rdo = true).unwrap();
     assert_eq!(run(&mut encoder, 11), baseline);
 }
 
 #[test]
 fn live_transition_credit_keeps_an_affordable_motion_burst_at_its_normal_qp() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
-    let mut encoder = H264Encoder::high(
+    let mut encoder = H264Encoder::new(
+        H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(60),
+            tools: Tools {
+                mode_decision: true,
+                ..Default::default()
+            },
+            ..basic(RateControl::Abr {
+                bitrate: 60_000,
+                vbv_size: 60_000,
+            })
+        },
         size(),
         time(),
         time(),
-        60,
-        RateControl::Abr {
-            bitrate: 60_000,
-            vbv_buffer: 60_000,
-        },
-        CodingTools {
-            entropy: Entropy::Cabac,
-            mode_decision: true,
-            ..Default::default()
-        },
-        1.try_into().unwrap(),
     )
     .unwrap();
-    encoder.set_encoding_mode(EncodingMode::Live).unwrap();
-    encoder.set_rdo(true).unwrap();
-    let mut tuning = encoder.tuning();
+    encoder.change(|c| c.mode = EncodingMode::Live).unwrap();
+    encoder.change(|c| c.tools.rdo = true).unwrap();
+    let mut tuning = encoder.config().search;
     tuning.live_transition_credit = true;
-    assert!(encoder.set_tuning(tuning).is_err());
+    assert!(encoder.change(|c| c.search = tuning).is_err());
     let mut pool = FramePool::new(size(), 3).unwrap();
     let mut run = |transitions, credit| {
         tuning.live_transitions = transitions;
         tuning.live_transition_credit = credit;
-        encoder.set_tuning(tuning).unwrap();
+        encoder.change(|c| c.search = tuning).unwrap();
         // Exactly 32 on both steps enters the motion gate without a cut.
         for i in 0..3 {
             encoder
@@ -1917,27 +2008,27 @@ fn live_transition_credit_keeps_an_affordable_motion_burst_at_its_normal_qp() {
 
 #[test]
 fn recording_cuts_before_reordering_even_when_the_histogram_is_unchanged() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
     let encode = |cut: i64, max_b, force: bool, flash: bool| {
-        let mut enc = H264Encoder::high(
+        let mut enc = H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(96),
+                tools: Tools {
+                    mode_decision: true,
+                    spatial_aq: true,
+                    ..Default::default()
+                },
+                ..basic(RateControl::Crf(27))
+            },
             size(),
             time(),
             time(),
-            96,
-            RateControl::Crf(27),
-            CodingTools {
-                entropy: Entropy::Cabac,
-                mode_decision: true,
-                variance_aq: true,
-                ..Default::default()
-            },
-            1.try_into().unwrap(),
         )
         .unwrap();
-        enc.set_encoding_mode(EncodingMode::Recording).unwrap();
-        enc.set_rdo(true).unwrap();
-        enc.set_mb_tree(true).unwrap();
-        enc.set_max_b_frames(max_b).unwrap();
+        enc.change(|c| c.mode = EncodingMode::Recording).unwrap();
+        enc.change(|c| c.tools.rdo = true).unwrap();
+        enc.change(|c| c.tools.temporal_aq = true).unwrap();
+        enc.change(|c| c.b_frames = max_b).unwrap();
         let mut pool = FramePool::new(size(), 14).unwrap();
         for t in 0..14 {
             if force && t == cut {
@@ -1988,38 +2079,37 @@ fn recording_cuts_before_reordering_even_when_the_histogram_is_unchanged() {
 
 #[test]
 fn live_confirms_dim_edits_before_choosing_a_b_group() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
-
     let abr = RateControl::Abr {
         bitrate: 480_000,
-        vbv_buffer: 480_000,
+        vbv_size: 480_000,
     };
     let encode = |rate, rdo, enabled, max_b, cut, force, step, flash: bool| {
-        let mut enc = H264Encoder::high(
+        let mut enc = H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(60),
+                tools: Tools {
+                    mode_decision: true,
+                    spatial_aq: true,
+                    ..Default::default()
+                },
+                ..basic(rate)
+            },
             size(),
             time(),
             time(),
-            60,
-            rate,
-            CodingTools {
-                entropy: Entropy::Cabac,
-                mode_decision: true,
-                variance_aq: true,
-                ..Default::default()
-            },
-            1.try_into().unwrap(),
         )
         .unwrap();
-        enc.set_encoding_mode(EncodingMode::Live).unwrap();
-        enc.set_rdo(rdo).unwrap();
-        enc.set_mb_tree(true).unwrap();
-        enc.set_max_b_frames(max_b).unwrap();
-        let mut policy = enc.tuning();
+        enc.change(|c| c.mode = EncodingMode::Live).unwrap();
+        enc.change(|c| c.tools.rdo = rdo).unwrap();
+        enc.change(|c| c.tools.temporal_aq = true).unwrap();
+        enc.change(|c| c.b_frames = max_b).unwrap();
+        let mut policy = enc.config().search;
         policy.live_transitions = enabled;
         policy.live_idr_budget = rdo && matches!(rate, RateControl::Abr { .. });
         policy.groups.motion_floor = 0;
         policy.groups.pair_qp = [51, 51];
-        enc.set_tuning(policy).unwrap();
+        enc.change(|c| c.search = policy).unwrap();
 
         let mut pool = FramePool::new(size(), 10).unwrap();
         for n in 0..10 {
@@ -2088,34 +2178,34 @@ fn live_confirms_dim_edits_before_choosing_a_b_group() {
 
 #[test]
 fn live_layout_change_stops_reordering_and_requires_a_stable_successor() {
-    use wmedia_h264_enc::{CodingTools, Entropy};
     let run = |enabled, returns: bool, rate_step| {
-        let mut enc = H264Encoder::high(
+        let mut enc = H264Encoder::new(
+            H264Config {
+                profile: Profile::High,
+                keyframe_interval: Some(60),
+                tools: Tools {
+                    mode_decision: true,
+                    ..Default::default()
+                },
+                ..basic(RateControl::Abr {
+                    bitrate: 480_000,
+                    vbv_size: 480_000,
+                })
+            },
             size(),
             time(),
             time(),
-            60,
-            RateControl::Abr {
-                bitrate: 480_000,
-                vbv_buffer: 480_000,
-            },
-            CodingTools {
-                entropy: Entropy::Cabac,
-                mode_decision: true,
-                ..Default::default()
-            },
-            1.try_into().unwrap(),
         )
         .unwrap();
-        enc.set_encoding_mode(EncodingMode::Live).unwrap();
-        enc.set_rdo(true).unwrap();
-        enc.set_b_frames(true).unwrap();
-        let mut policy = enc.tuning();
+        enc.change(|c| c.mode = EncodingMode::Live).unwrap();
+        enc.change(|c| c.tools.rdo = true).unwrap();
+        enc.change(|c| c.b_frames = 1).unwrap();
+        let mut policy = enc.config().search;
         policy.live_transitions = enabled;
         policy.groups.motion_floor = 0;
         policy.groups.live_motion_run = std::num::NonZeroU8::new(1);
         policy.groups.pair_qp = [51, 51];
-        enc.set_tuning(policy).unwrap();
+        enc.change(|c| c.search = policy).unwrap();
         let mut pool = FramePool::new(size(), 4).unwrap();
         for n in 0..4 {
             if rate_step && n == 3 {

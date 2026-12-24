@@ -170,6 +170,29 @@ impl<'a> BitReader<'a> {
         Self { bytes, offset: 0 }
     }
 
+    /// Bits read so far.
+    pub fn position(&self) -> usize {
+        self.offset
+    }
+
+    /// Whether syntax is left before the RBSP trailing bits.
+    pub fn more_data(&self) -> bool {
+        let Some(last) = self.bytes.iter().rposition(|&b| b != 0) else {
+            return false;
+        };
+        self.offset < 8 * last + 7 - self.bytes[last].trailing_zeros() as usize
+    }
+
+    /// Skip the one bits before the next byte boundary, as in CABAC slices.
+    pub fn align_one(&mut self) -> Result<(), Error> {
+        while !self.offset.is_multiple_of(8) {
+            if !self.flag()? {
+                return Err(Error::Range);
+            }
+        }
+        Ok(())
+    }
+
     /// Read one flag.
     pub fn flag(&mut self) -> Result<bool, Error> {
         let b = *self.bytes.get(self.offset / 8).ok_or(Error::Truncated)?;
@@ -338,6 +361,27 @@ mod tests {
             assert_eq!(buf.len(), 1 + usize::from(bits) / 8);
             assert_eq!(buf.last(), Some(&(128 >> (bits % 8))));
         }
+    }
+
+    #[test]
+    fn trailing_bits_are_not_data() {
+        for (bytes, bits) in [(&[0xb0, 0, 0][..], 3), (&[0x80], 0), (&[1, 0x80], 8)] {
+            let mut r = BitReader::new(bytes);
+            for _ in 0..bits {
+                assert!(r.more_data());
+                r.flag().unwrap();
+            }
+            assert!(!r.more_data());
+        }
+        assert!(!BitReader::new(&[0, 0]).more_data());
+        let mut r = BitReader::new(&[0x7f, 0x5f]);
+        assert_eq!(r.align_one(), Ok(()));
+        assert_eq!(
+            (r.flag(), r.align_one(), r.position()),
+            (Ok(false), Ok(()), 8)
+        );
+        r.flag().unwrap();
+        assert_eq!(r.align_one(), Err(Error::Range));
     }
 
     #[test]

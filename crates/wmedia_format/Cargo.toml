@@ -9,6 +9,7 @@ description = "Byte-oriented container interfaces and independent codec mappings
 workspace = true
 
 [dependencies]
+wmedia_aac.workspace = true
 wmedia_core.workspace = true
 wmedia_h264.workspace = true
 

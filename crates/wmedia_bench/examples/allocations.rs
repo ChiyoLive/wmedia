@@ -3,7 +3,7 @@ mod cif;
 use allocation_counter::{AllocationInfo, measure};
 use std::{env, hint::black_box};
 use wmedia_core::{Encoder, FramePool, Output, TimeBase};
-use wmedia_h264_enc::{H264Encoder, RateControl};
+use wmedia_h264_enc::{H264Config, H264Encoder, RateControl};
 
 fn count<T>(stats: &mut AllocationInfo, f: impl FnOnce() -> T) -> T {
     let mut result = None;
@@ -21,11 +21,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "cbr",
             RateControl::Cbr {
                 bitrate: 750_000,
-                vbv_buffer: 1_500_000,
+                vbv_size: 1_500_000,
             },
         ),
     ] {
-        let mut encoder = H264Encoder::live(cif::size(), tb, tb, 60, mode)?;
+        let mut encoder = H264Encoder::new(
+            H264Config {
+                keyframe_interval: Some(60),
+                ..H264Config::basic(mode)
+            },
+            cif::size(),
+            tb,
+            tb,
+        )?;
         let mut pool = FramePool::new(cif::size(), 1).unwrap();
         for pass in 0..2 {
             let mut input = AllocationInfo::default();

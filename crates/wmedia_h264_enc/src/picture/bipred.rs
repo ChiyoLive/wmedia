@@ -1371,7 +1371,7 @@ impl Picture {
                 let uncoded = (inferred
                     && self.recording_rdo
                     && self.structural_rdo == 0
-                    && job.role.is_none()
+                    && job.gaps.is_none()
                     && x + 16 <= self.y.width
                     && y + 16 <= self.y.height)
                     .then(|| (trial.pred, cabac.position(w)));

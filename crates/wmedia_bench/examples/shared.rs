@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         time::Instant,
     };
     use wmedia_core::{Encoder, FramePool, Output, TimeBase, Timestamp, Video, Yuv420p};
-    use wmedia_h264_enc::{H264Encoder, RateControl};
+    use wmedia_h264_enc::{H264Config, H264Encoder, Profile, RateControl};
     let mut args = env::args_os().skip(1);
     let mut input = BufReader::new(File::open(args.next().ok_or("expected FILE HEIGHT")?)?);
     let height = args
@@ -53,19 +53,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build()?,
     );
     let run = |pooled: bool, gate: &Barrier| {
-        let mut encoder = H264Encoder::high(
-            size,
-            tb,
-            tb,
-            60,
-            RateControl::Cqp(30),
-            wmedia_bench::coding_tools("aq").unwrap(),
-            4.try_into().unwrap(),
-        )
-        .unwrap();
-        if pooled {
-            encoder.set_slice_pool(Some(pool.clone()));
-        }
+        let (_, tools) = wmedia_bench::coding_tools("aq").unwrap();
+        let mut config = H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(60),
+            slices: 4,
+            tools,
+            ..H264Config::basic(RateControl::Cqp(30))
+        };
+        config.threads.pool = pooled.then(|| pool.clone());
+        let mut encoder = H264Encoder::new(config, size, tb, tb).unwrap();
         let mut bytes = Vec::with_capacity(120);
         let mut times = Vec::with_capacity(120);
         gate.wait();

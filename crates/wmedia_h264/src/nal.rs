@@ -37,6 +37,16 @@ pub fn unescape(payload: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// Unescaped payload of a complete parameter set of the given type.
+pub(crate) fn parameter_set(unit: &[u8], kind: u8) -> Result<Vec<u8>, Error> {
+    match unit.split_first() {
+        Some((&header, payload)) if header & 0x9f == kind && header & 0x60 != 0 => {
+            unescape(payload)
+        }
+        _ => Err(Error::InvalidNal),
+    }
+}
+
 /// Split complete Annex B data into borrowed NAL units including each header.
 /// Accepts three- and four-byte start codes and skips leading/trailing zero bytes.
 pub fn split_annex_b(data: &[u8]) -> Result<Vec<&[u8]>, Error> {

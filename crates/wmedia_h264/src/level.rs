@@ -1,9 +1,9 @@
 //! Static level selection for progressive sequences, through Level 5.0.
-use crate::Error;
+use crate::{Error, Sps};
 use wmedia_core::TimeBase;
 
 /// Bounds used when selecting a level. These do not add HRD syntax.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Vbv {
     /// Maximum refill rate in bits per second.
     pub bitrate: u32,
@@ -12,8 +12,8 @@ pub struct Vbv {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Level {
-    idc: u32,
+struct Level {
+    idc: u8,
     max_mbps: u32,
     max_fs: u32,
     max_dpb_mbs: u32,
@@ -21,7 +21,7 @@ pub(super) struct Level {
     max_cpb: u32,
 }
 
-pub(super) const L5_FRAME_MBS: u32 = 22_080;
+const L5_FRAME_MBS: u32 = 22_080;
 
 // ITU-T H.264 Tables A-1 and A-2. BR and CPB are in profile-dependent
 // units. Use the High representation (9) for 1b until writing the SPS.
@@ -46,7 +46,7 @@ const LEVELS: &[Level] = &[
 ];
 
 const fn level(
-    idc: u32,
+    idc: u8,
     max_mbps: u32,
     max_fs: u32,
     max_dpb_mbs: u32,
@@ -63,17 +63,22 @@ const fn level(
     }
 }
 
-fn vcl_factor(profile: u32) -> u32 {
+fn vcl_factor(profile: u8) -> u32 {
     if profile == 100 { 1250 } else { 1000 }
 }
 
+// The other profiles have different factors, and nothing here writes them.
+fn known(profile: u8) -> bool {
+    matches!(profile, 66 | 77 | 100)
+}
+
 impl Level {
-    pub(super) fn select(
+    fn select(
         cols: u32,
         rows: u32,
         interval: TimeBase,
         dpb_frames: u32,
-        profile: u32,
+        profile: u8,
         vbv: Option<Vbv>,
     ) -> Result<Self, Error> {
         let (num, den) = interval.ratio();
@@ -100,11 +105,12 @@ impl Level {
             .ok_or(Error::Range)
     }
 
-    pub(super) fn max_bitrate(self, profile: u32) -> u32 {
+    fn max_bitrate(self, profile: u8) -> u32 {
         self.max_br * vcl_factor(profile)
     }
 
-    pub(super) fn signalling(self, profile: u32) -> (u32, u32) {
+    // Constraint flags and level_idc.
+    fn signalling(self, profile: u8) -> (u8, u8) {
         let flags = match profile {
             66 => 0xc0,
             77 => 0x40,
@@ -118,21 +124,64 @@ impl Level {
     }
 }
 
+impl Sps {
+    /// Set the constraint flags and the lowest level for the size, timing,
+    /// reference frames and optional VBV bounds. Without VBV the caller
+    /// remains responsible for actual bitrate and buffer usage.
+    ///
+    /// Covers progressive Constrained Baseline, Main and High streams through
+    /// level 5.0. The timing is required.
+    pub fn select_level(&mut self, vbv: Option<Vbv>) -> Result<(), Error> {
+        if !known(self.profile) || !self.frame_only {
+            return Err(Error::Range);
+        }
+        let level = Level::select(
+            self.width_mbs,
+            self.height_units,
+            self.interval().ok_or(Error::Range)?,
+            self.reference_frames.into(),
+            self.profile,
+            vbv,
+        )?;
+        (self.constraints, self.level) = level.signalling(self.profile);
+        Ok(())
+    }
+
+    /// VCL bitrate ceiling of the signalled profile and level, in bits per
+    /// second. `None` for combinations that [Self::select_level] never sets.
+    pub fn max_bitrate(&self) -> Option<u32> {
+        let level = LEVELS
+            .iter()
+            .find(|l| l.signalling(self.profile) == (self.constraints, self.level))?;
+        known(self.profile).then(|| level.max_bitrate(self.profile))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Layout, ParameterSets, avc::AvcConfig};
-    use wmedia_core::Video;
+    use crate::{Timing, Vui};
 
-    fn size(width: u32, height: u32) -> Video {
-        Video {
-            width: width.try_into().unwrap(),
-            height: height.try_into().unwrap(),
+    fn sps(profile: u8, mbs: [u32; 2], rate: [u32; 2], reference_frames: u8) -> Sps {
+        Sps {
+            profile,
+            width_mbs: mbs[0],
+            height_units: mbs[1],
+            reference_frames,
+            vui: Some(Vui {
+                timing: Some(Timing {
+                    units: rate[1],
+                    scale: 2 * rate[0],
+                    fixed: false,
+                }),
+                ..Vui::default()
+            }),
+            ..Sps::default()
         }
     }
 
     #[test]
-    fn common_sizes_crop_and_fractional_rates() {
+    fn common_sizes_and_fractional_rates() {
         for (w, h, fps, scale, expected) in [
             (176, 144, 15, 1, 10),
             (320, 240, 10, 1, 11),
@@ -149,22 +198,18 @@ mod tests {
             (1920, 1080, 60, 1, 42),
             (2340, 1080, 30, 1, 50),
         ] {
-            let interval = TimeBase::new(scale, fps).unwrap();
-            let sets = ParameterSets::high_reordered(size(w, h), interval).unwrap();
-            let config = AvcConfig::new(&sets.data).unwrap();
-            assert_eq!(
-                config.info().level_idc,
-                expected,
-                "{w}×{h} at {fps}/{scale}"
-            );
-            assert_eq!(config.record()[3], expected);
+            let mbs = [w, h].map(|n: u32| n.div_ceil(16));
+            let mut s = sps(100, mbs, [fps, scale], 2);
+            s.select_level(None).unwrap();
+            assert_eq!(s.level, expected, "{w}×{h} at {fps}/{scale}");
         }
     }
 
     #[test]
-    fn bound_frame_size_side_and_macroblock_rate_before_cropping() {
+    fn bound_frame_size_side_and_macroblock_rate() {
         let level = |w, h, fps| {
-            Level::select(w, h, TimeBase::new(1, fps).unwrap(), 4, 100, None).map(|l| l.idc)
+            let mut s = sps(100, [w, h], [fps, 1], 4);
+            s.select_level(None).map(|()| s.level)
         };
         assert_eq!(level(120, 68, 60), Ok(42));
         assert_eq!(level(128, 72, 64), Ok(50));
@@ -176,19 +221,19 @@ mod tests {
         assert_eq!(level(184, 121, 25), Err(Error::Range));
         assert_eq!(level(1, 1, 172), Ok(10));
         assert_eq!(level(1, 1, 173), Err(Error::Range));
-        let huge = size(u32::MAX - 1, u32::MAX - 1);
-        assert!(ParameterSets::baseline(huge, TimeBase::new(1, 30).unwrap()).is_err());
+        assert_eq!(level(u32::MAX, u32::MAX, 30), Err(Error::Range));
     }
 
     #[test]
     fn check_rate_and_buffer_independently_in_profile_units() {
         let select = |profile, bitrate, buffer_bits| {
-            let vbv = Vbv {
+            let mut s = sps(profile, [80, 45], [30, 1], 2);
+            s.select_level(Some(Vbv {
                 bitrate,
                 buffer_bits,
-            };
-            Level::select(80, 45, TimeBase::new(1, 30).unwrap(), 2, profile, Some(vbv))
-                .map(|l| l.idc)
+            }))?;
+            assert!(s.max_bitrate().unwrap() >= bitrate);
+            Ok(s.level)
         };
         for (profile, unit) in [(66, 1000), (77, 1000), (100, 1250)] {
             let limit = 14_000 * unit;
@@ -200,24 +245,24 @@ mod tests {
             assert_eq!(select(profile, limit, 25_000 * unit + 1), Ok(41));
             assert_eq!(select(profile, u32::MAX, limit), Err(Error::Range));
         }
+        assert_eq!(select(110, 1000, 1000), Err(Error::Range));
     }
 
     #[test]
-    fn level_1b_uses_profile_specific_sps_and_avcc_signalling() {
-        let interval = TimeBase::new(1, 15).unwrap();
-        for (layout, expected) in [
-            (Layout::Baseline, [66, 0xd0, 11]),
-            (Layout::Main, [77, 0x50, 11]),
-            (Layout::High, [100, 0, 9]),
+    fn level_1b_uses_profile_specific_signalling() {
+        for (profile, expected, limit) in [
+            (66, (0xd0, 11), 128_000),
+            (77, (0x50, 11), 128_000),
+            (100, (0, 9), 160_000),
         ] {
-            let vbv = Vbv {
+            let mut s = sps(profile, [11, 9], [15, 1], 1);
+            s.select_level(Some(Vbv {
                 bitrate: 100_000,
                 buffer_bits: 100_000,
-            };
-            let sets =
-                ParameterSets::progressive(size(176, 144), interval, layout, Some(vbv)).unwrap();
-            let config = AvcConfig::new(&sets.data).unwrap();
-            assert_eq!(config.record()[1..4], expected);
+            }))
+            .unwrap();
+            assert_eq!((s.constraints, s.level), expected);
+            assert_eq!(s.max_bitrate(), Some(limit));
         }
     }
 }
