@@ -87,13 +87,12 @@ Frames per second for 1080p streams on a Ryzen 7 3700X (8 cores) under Windows, 
 
 | Stream | Bitrate | 1 thread | FFmpeg | 8 threads | FFmpeg |
 |---|---|---|---|---|---|
-| Game, x264 | 9.6 Mbps | 119 | 178 | 640 | 876 |
-| Game, x264 with CAVLC | 10.5 Mbps | 136 | 228 | 713 | 1055 |
-| Game, NVENC | 13.3 Mbps | 101 | 152 | 480 | 664 |
-| Game, NVENC | 39.8 Mbps | 68 | 92 | 319 | 376 |
-| Game, wmedia | 7.6 Mbps | 136 | 216 | 710 | 949 |
-| Animation at 30 fps, x264 | 1.2 Mbps | 164 | 282 | 788 | 1079 |
+| Animation at 60 fps | 7.3 Mbps | 127 | 205 | 494 | 681 |
+| Camera at 30 fps | 10.6 Mbps | 79 | 119 | 367 | 557 |
+| Camera at 30 fps | 42.3 Mbps | 42 | 55 | 223 | 283 |
+| Shooter at 30 fps | 5.0 Mbps | 112 | 200 | 529 | 906 |
+| Building game at 60 fps | 11.8 Mbps | 103 | 157 | 454 | 598 |
 
-On average that is 64% of FFmpeg's speed on one thread and 74% on eight. The decoder needs 30% to 60% more CPU time and about a third less memory. The [notes](../wmedia_bench/research/video/dec/h264.md) have all points, and the [harness](../wmedia_bench/README.md#follow-the-decoders) repeats the measurement.
+On average that is 65% of FFmpeg's speed on one thread and 70% on eight. The decoder needs 25% to 85% more CPU time and about a third less memory. The [notes](../wmedia_bench/research/video/dec/h264.md) have all points, and the [harness](../wmedia_bench/README.md#follow-the-decoders) repeats the measurement.
 
 Release builds need thin LTO and one codegen unit in the application's own workspace to reach this speed.
