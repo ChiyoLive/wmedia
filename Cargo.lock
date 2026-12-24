@@ -762,6 +762,7 @@ dependencies = [
 name = "wmedia_h264_dec"
 version = "0.1.0"
 dependencies = [
+ "rayon-core",
  "wmedia_core",
  "wmedia_dsp",
  "wmedia_h264",

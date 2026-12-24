@@ -1,6 +1,7 @@
 //! Decodes a raw H.264 stream and prints the speed.
 //!
-//! `cargo run --release -p wmedia_h264_dec --example decode -- INPUT [OUTPUT.yuv]`
+//! `cargo run --release -p wmedia_h264_dec --features rayon --example decode -- INPUT [THREADS] [OUTPUT.yuv]`
+use rayon_core::ThreadPoolBuilder;
 use std::{
     fs::File,
     io::{BufWriter, Write},
@@ -9,10 +10,20 @@ use std::{
 };
 use wmedia_core::{
     Bytes, Codec, CodecParameters, Decoder, Frame, Output, Packet, PacketFlags, PacketTiming,
-    Session, StreamDesc, SubmitError, TimeBase, Video, Yuv420p,
+    Session, StreamDesc, SubmitError, Threads, TimeBase, Video, Yuv420p,
 };
 use wmedia_h264::{ANNEX_B, AccessUnits, H264};
-use wmedia_h264_dec::H264Decoder;
+use wmedia_h264_dec::{H264Decoder, H264DecoderConfig};
+
+// No threads decode on the calling thread.
+fn config(threads: usize) -> Result<H264DecoderConfig, rayon_core::ThreadPoolBuildError> {
+    let mut config = H264DecoderConfig::default();
+    if threads > 0 {
+        let pool = ThreadPoolBuilder::new().num_threads(threads).build()?;
+        config.threads = Threads::pool(Arc::new(pool));
+    }
+    Ok(config)
+}
 
 fn write(frame: &Frame<Yuv420p>, output: &mut impl Write) -> std::io::Result<()> {
     let view = frame.view();
@@ -29,7 +40,10 @@ fn write(frame: &Frame<Yuv420p>, output: &mut impl Write) -> std::io::Result<()>
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);
-    let input = arguments.next().ok_or("usage: decode INPUT [OUTPUT.yuv]")?;
+    let input = arguments
+        .next()
+        .ok_or("usage: decode INPUT [THREADS] [OUTPUT.yuv]")?;
+    let threads = arguments.next().map_or(Ok(0), |t| t.parse())?;
     let mut output = match arguments.next() {
         Some(path) => Some(BufWriter::new(File::create(path)?)),
         None => None,
@@ -48,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         time_base: TimeBase::new(1, 25).ok_or("time base")?,
     });
-    let mut decoder = H264Decoder::new();
+    let mut decoder = H264Decoder::new(config(threads)?);
     let mut units = units.into_iter();
     let (mut frames, mut damaged, mut time) = (0, 0, Duration::ZERO);
     loop {

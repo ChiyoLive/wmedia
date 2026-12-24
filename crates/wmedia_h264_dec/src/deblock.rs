@@ -1,7 +1,8 @@
 //! Deblocking filter (clause 8.7) for whole rows of macroblocks.
 use crate::{
     macroblock::{Kind, Mb, Split, Vector},
-    picture::{Buffers, Layout, Motion},
+    picture::MotionRows,
+    reconstruct::Target,
     slice::{NO_SLOT, Slice},
 };
 use wmedia_dsp::h264::DspFns;
@@ -14,9 +15,11 @@ struct Side<'a> {
 }
 
 impl<'a> Side<'a> {
-    fn new(mbs: &'a [Mb], motion: &'a Motion, at: usize) -> Self {
+    fn new(mbs: &'a [Mb], motion: &'a MotionRows<'_>, at: usize) -> Self {
+        let mb = at;
+        let at = at - motion.first;
         Self {
-            mb: &mbs[at],
+            mb: &mbs[mb],
             slots: &motion.slots[at],
             vectors: [&motion.vectors[0][at], &motion.vectors[1][at]],
         }
@@ -138,13 +141,13 @@ fn inner(mb: &Side<'_>, vertical: bool) -> [[u8; 4]; 4] {
 /// reconstructed, because its intra prediction needs the original samples.
 pub(crate) fn deblock_row(
     kernels: &DspFns,
-    buffers: &mut Buffers,
-    layout: Layout,
+    target: &mut Target<'_>,
+    motion: &MotionRows<'_>,
     mbs: &[Mb],
     slices: &[Slice],
     row: usize,
 ) {
-    let Buffers { planes, motion } = buffers;
+    let layout = target.layout;
     for x in 0..layout.width {
         let at = row * layout.width + x;
         let q = Side::new(mbs, motion, at);
@@ -194,7 +197,7 @@ pub(crate) fn deblock_row(
                         .filter_offsets
                         .map(|o| (qp as i8 + o).clamp(0, 51) as u8)
                 };
-                for (i, plane) in planes.iter_mut().enumerate() {
+                for (i, plane) in target.planes.iter_mut().enumerate() {
                     if i > 0 && edge % 2 == 1 {
                         continue;
                     }
@@ -207,7 +210,7 @@ pub(crate) fn deblock_row(
                     if i == 0 {
                         let start = 16 * (row * stride + x) + 4 * edge * across - 4 * across;
                         let _ = kernels.luma_edge_offset(
-                            &mut plane[start..],
+                            &mut plane[start - target.first[i]..],
                             stride,
                             vertical,
                             indices,
@@ -216,7 +219,7 @@ pub(crate) fn deblock_row(
                     } else {
                         let start = 8 * (row * stride + x) + 2 * edge * across - 2 * across;
                         let _ = kernels.chroma_edge_offset(
-                            &mut plane[start..],
+                            &mut plane[start - target.first[i]..],
                             stride,
                             vertical,
                             indices,

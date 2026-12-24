@@ -1,7 +1,7 @@
 //! Motion vector prediction and direct modes (clause 8.4.1) for frames.
 use crate::{
     macroblock::{Edge, Near, Split, Vector, slot},
-    picture::Motion,
+    picture::MotionRows,
     slice::{Distance, NO_SLOT, Slice},
 };
 use wmedia_h264::Error;
@@ -56,7 +56,7 @@ impl<'a> Field<'a> {
     pub fn new(
         slice: &'a Slice,
         memory: &'a mut Lists,
-        motion: &Motion,
+        motion: &MotionRows<'_>,
         near: &Near,
         at: usize,
         width: usize,
@@ -76,6 +76,7 @@ impl<'a> Field<'a> {
         }
         let mut copy = |mb: usize, blocks: &[(usize, usize)]| {
             for (list, into) in lists.iter_mut().enumerate().take(slice.active_lists) {
+                let mb = mb - motion.first;
                 let references = &motion.references[mb][list];
                 let vectors = &motion.vectors[list][mb];
                 for &(from, to) in blocks {
@@ -239,7 +240,12 @@ impl<'a> Field<'a> {
         let slice = self.slice;
         let future = slice.lists[1].first().ok_or(Error::Range)?;
         let motion = future.picture.motion();
-        let colocated = motion.references.get(at).ok_or(Error::Range)?;
+        let colocated = motion.references.done().get(at).ok_or(Error::Range)?;
+        let vectors = [0, 1].map(|list: usize| motion.vectors[list].done().get(at));
+        let [Some(first), Some(second)] = vectors else {
+            return Err(Error::Range);
+        };
+        let future_vectors = [first, second];
         // Block of the colocated picture for each block here.
         let source = |block: usize| {
             if slice.direct_8x8_inference {
@@ -275,7 +281,7 @@ impl<'a> Field<'a> {
             if moving != [false; 2] && !future.long_term {
                 for block in 0..16 {
                     let (list, reference) = origin(quarter(block));
-                    let vector = motion.vectors[list][at][source(block)];
+                    let vector = future_vectors[list][source(block)];
                     if reference == 0 && vector.iter().all(|v| (-1..=1).contains(v)) {
                         for list in 0..2 {
                             if moving[list] {
@@ -286,7 +292,7 @@ impl<'a> Field<'a> {
                 }
             }
         } else {
-            let slots = &motion.slots[at];
+            let slots = motion.slots.done().get(at).ok_or(Error::Range)?;
             let mut distances = [Distance::Whole; 4];
             for (i, distance) in distances.iter_mut().enumerate() {
                 // The others may refer to pictures that this slice lacks.
@@ -296,7 +302,7 @@ impl<'a> Field<'a> {
                 let (list, reference) = origin(i);
                 let mut index = 0;
                 if reference >= 0 {
-                    let id = motion.numbers.get(usize::from(slots[list][i]));
+                    let id = future.picture.numbers.get(usize::from(slots[list][i]));
                     let same = |r: &wmedia_h264::Reference<_>| Some(&r.id) == id;
                     index = slice.lists[0].iter().position(same).ok_or(Error::Range)?;
                 }
@@ -307,7 +313,7 @@ impl<'a> Field<'a> {
             for block in 0..16 {
                 let (list, reference) = origin(quarter(block));
                 let vector = if reference >= 0 {
-                    motion.vectors[list][at][source(block)]
+                    future_vectors[list][source(block)]
                 } else {
                     [0; 2]
                 };
@@ -367,7 +373,8 @@ impl<'a> Field<'a> {
     }
 
     /// Write the result to the picture.
-    pub fn store(&self, motion: &mut Motion, at: usize) {
+    pub fn store(&self, motion: &mut MotionRows<'_>, at: usize) {
+        let at = at - motion.first;
         let (active, unused) = self.lists.split_at(self.slice.active_lists);
         for list in active.len()..active.len() + unused.len() {
             motion.references[at][list] = [-1; 4];
@@ -385,13 +392,5 @@ impl<'a> Field<'a> {
                 }
             }
         }
-    }
-}
-
-impl Motion {
-    /// Mark a macroblock as intra.
-    pub fn clear(&mut self, at: usize) {
-        self.references[at] = [[-1; 4]; 2];
-        self.slots[at] = [[NO_SLOT; 4]; 2];
     }
 }

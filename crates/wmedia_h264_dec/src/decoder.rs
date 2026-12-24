@@ -1,14 +1,14 @@
 //! Decoding of access units into pictures.
 use crate::{
-    cabac::Cabac,
-    cavlc::Cavlc,
-    deblock::deblock_row,
-    macroblock::{Cursor, Kind, Syntax, decode_row},
+    job::{Data, Job, Position, Runner},
+    macroblock::Syntax,
     picture::{Info, Layout, Picture, Pool},
-    reconstruct::{Target, conceal_row, reconstruct_row},
-    slice::{Entropy, Scales, Slice},
+    slice::{Scales, Slice},
 };
-use std::sync::Arc;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, atomic::Ordering},
+};
 use wmedia_core::Timestamp;
 use wmedia_dsp::h264::{BlockFns, DspFns};
 use wmedia_h264::{
@@ -26,32 +26,47 @@ pub(crate) struct Unit {
     pub random_access: bool,
 }
 
+// Slices of the picture that the packets describe now.
 struct Current {
     header: SliceHeader,
     started: Started,
-    picture: Picture,
+    info: Info,
     slices: Vec<Slice>,
-    // Rows that are reconstructed.
-    rows: usize,
-    // Macroblock behind the last slice.
-    next: usize,
-    // Prediction from pictures that are damaged themselves.
-    inherited: bool,
+    data: Vec<Data>,
+    numbers: Vec<u32>,
+    references: Vec<Arc<Picture>>,
+    // A slice was not usable.
+    damaged: bool,
+    repaired_at: Option<u16>,
+}
+
+// A picture whose damage is not known yet, in decoding order.
+struct Running {
+    picture: Arc<Picture>,
+    references: Vec<Arc<Picture>>,
+    number: u16,
+    damaged: bool,
+    // A recovery point promises right pictures from this frame_num on.
+    repaired_at: Option<u16>,
 }
 
 pub(crate) struct Pipeline {
     kernels: &'static BlockFns,
     filters: &'static DspFns,
+    runner: Runner,
+    // Pictures that may be incomplete at once.
+    depth: usize,
     sets: ParameterStore,
     scales: Vec<(Arc<Pps>, Arc<Scales>)>,
     pool: Arc<Pool>,
     pictures: Pictures<Arc<Picture>>,
     // Replacement for whatever is lost next.
     last: Option<Arc<Picture>>,
-    syntax: Syntax,
     current: Option<Current>,
+    running: VecDeque<Running>,
+    ready: VecDeque<Arc<Picture>>,
     // Whether there was a picture where decoding can start.
-    running: bool,
+    started: bool,
     // recovery_frame_cnt before the next picture.
     recovery: Option<u16>,
     // frame_num from which on the damage of older pictures is repaired.
@@ -60,18 +75,21 @@ pub(crate) struct Pipeline {
 }
 
 impl Pipeline {
-    pub fn new() -> Self {
+    pub fn new(runner: Runner, depth: usize) -> Self {
         Self {
             kernels: BlockFns::detect(),
             filters: DspFns::detect(),
+            runner,
+            depth,
             sets: ParameterStore::default(),
             scales: Vec::new(),
             pool: Arc::default(),
             pictures: Pictures::default(),
             last: None,
-            syntax: Syntax::default(),
             current: None,
-            running: false,
+            running: VecDeque::new(),
+            ready: VecDeque::new(),
+            started: false,
             recovery: None,
             repaired: None,
             raw: Vec::new(),
@@ -83,7 +101,10 @@ impl Pipeline {
         self.pictures.clear();
         self.current = None;
         self.last = None;
-        self.running = false;
+        // Jobs that still run keep what they need.
+        self.running.clear();
+        self.ready.clear();
+        self.started = false;
         self.recovery = None;
         self.repaired = None;
     }
@@ -93,12 +114,7 @@ impl Pipeline {
     }
 
     /// Decode one NAL unit. Damage is not an error, but shows in the picture.
-    pub fn unit(
-        &mut self,
-        unit: &[u8],
-        info: &mut Unit,
-        output: &mut impl FnMut(Arc<Picture>),
-    ) -> Result<(), Error> {
+    pub fn unit(&mut self, unit: &[u8], info: &mut Unit) -> Result<(), Error> {
         let Some((&header, payload)) = unit.split_first() else {
             return Ok(());
         };
@@ -106,19 +122,19 @@ impl Pipeline {
             1..=5 => {
                 let mut raw = std::mem::take(&mut self.raw);
                 nal::unescape_into(payload, &mut raw);
-                let result = self.slice(header, &raw, info, output);
+                let result = self.slice(header, &raw, info);
                 self.raw = raw;
                 result
             }
             6 => {
                 if let Some(count) = recovery_point(unit) {
-                    self.end_picture(output);
+                    self.end_picture();
                     self.recovery = Some(count);
                 }
                 Ok(())
             }
             7 | 8 => {
-                self.end_picture(output);
+                self.end_picture();
                 // A damaged set shows when a slice refers to it.
                 let _ = self.sets.insert(unit);
                 Ok(())
@@ -127,13 +143,7 @@ impl Pipeline {
         }
     }
 
-    fn slice(
-        &mut self,
-        unit: u8,
-        raw: &[u8],
-        info: &mut Unit,
-        output: &mut impl FnMut(Arc<Picture>),
-    ) -> Result<(), Error> {
+    fn slice(&mut self, unit: u8, raw: &[u8], info: &mut Unit) -> Result<(), Error> {
         let mut bits = BitReader::new(raw);
         let mut found = Err(Error::MissingParameterSet);
         let sets = &self.sets;
@@ -147,7 +157,7 @@ impl Pipeline {
             // Without its sets, a stream can only be joined later.
             (Err(Error::MissingParameterSet), Err(e)) => {
                 let starts = unit & 31 == 5 || info.random_access;
-                return if self.running || starts {
+                return if self.started || starts {
                     Err(*e)
                 } else {
                     Ok(())
@@ -166,17 +176,17 @@ impl Pipeline {
             .as_ref()
             .is_none_or(|c| header.starts_picture(&c.header));
         if new {
-            self.end_picture(output);
-            if !self.running {
+            self.end_picture();
+            if !self.started {
                 let intra = header.kind == SliceKind::I && header.first_mb == 0;
                 let starts = header.idr.is_some() || self.recovery.is_some() || info.random_access;
                 if !starts && !intra {
                     return Ok(());
                 }
             }
-            self.start_picture(&header, &sps, info, output)?;
+            self.start_picture(&header, &sps, info)?;
         }
-        self.decode(header, &sps, &pps, bits)
+        self.add_slice(&header, &sps, &pps, raw, bits.position())
     }
 
     fn start_picture(
@@ -184,7 +194,6 @@ impl Pipeline {
         header: &SliceHeader,
         sps: &Sps,
         info: &mut Unit,
-        output: &mut impl FnMut(Arc<Picture>),
     ) -> Result<(), Error> {
         let size = sps.size().ok_or(Error::Range)?;
         let layout = Layout {
@@ -195,78 +204,79 @@ impl Pipeline {
             return Err(Error::Range);
         }
         if layout != self.pool.layout() {
-            self.pictures.flush(&mut *output);
+            let ready = &mut self.ready;
+            self.pictures.flush(|picture| ready.push_back(picture));
             self.pictures.clear();
             self.last = None;
             self.pool = Pool::new(layout);
         }
         let started = self.pictures.start(header, sps)?;
-        self.running = true;
-        if let Some(count) = self.recovery.take() {
+        self.started = true;
+        let repaired_at = self.recovery.take().map(|count| {
             let modulus = 1u32 << sps.frame_num_bits;
-            let target = (u32::from(header.frame_num) + u32::from(count)) % modulus;
-            self.repaired = Some(target as u16);
-        }
-        self.syntax.reset(layout.width, layout.height);
+            ((u32::from(header.frame_num) + u32::from(count)) % modulus) as u16
+        });
         self.current = Some(Current {
             header: header.clone(),
             started,
             // The time belongs to the first picture of the packet.
-            picture: self.pool.take(Info::new(sps, size, info.pts.take())),
+            info: Info::new(sps, size, info.pts.take()),
             slices: Vec::new(),
-            rows: 0,
-            next: 0,
-            inherited: false,
+            data: Vec::new(),
+            numbers: Vec::new(),
+            references: Vec::new(),
+            damaged: false,
+            repaired_at,
         });
         Ok(())
     }
 
-    fn decode(
+    fn add_slice(
         &mut self,
-        header: SliceHeader,
+        header: &SliceHeader,
         sps: &Sps,
         pps: &Arc<Pps>,
-        bits: BitReader<'_>,
+        raw: &[u8],
+        position: usize,
     ) -> Result<(), Error> {
         let scales = self.scales(sps, pps);
+        let macroblocks = self.pool.layout().len();
         let Some(current) = &mut self.current else {
             return Ok(());
         };
         let first = header.first_mb as usize;
-        let Some(mb) = self.syntax.mbs.get(first) else {
-            current.picture.info.damaged = true;
-            return Ok(());
-        };
-        if first < current.next {
+        let known = |s: &Slice| s.first_mb == first;
+        if current.slices.last().is_some_and(|s| first <= s.first_mb) {
             // A repeated slice adds nothing. Only the Baseline profile allows
             // slices in any order.
-            if mb.kind == Kind::Lost {
+            if !current.slices.iter().any(known) {
                 if sps.profile == 66 && sps.constraints & 0x40 == 0 {
                     return Err(Error::Unsupported(Feature::SliceOrder));
                 }
-                current.picture.info.damaged = true;
+                current.damaged = true;
             }
             return Ok(());
         }
         let order = current.started.order;
-        let lists = self.pictures.lists(&header, order);
-        let numbers = &mut current.picture.buffers.motion.numbers;
-        let slice = Slice::new(&header, sps, pps, lists, order, scales, numbers);
-        let number = u16::try_from(current.slices.len() + 1);
-        let (Ok(slice), Ok(number)) = (slice, number) else {
-            current.picture.info.damaged = true;
-            return Ok(());
-        };
-        current.slices.push(slice);
-        self.advance(first / self.pool.layout().width);
-        if pps.cabac {
-            let init = (header.kind != SliceKind::I).then_some(header.cabac_init);
-            let Some(data) = bits.rest() else {
-                return Ok(());
-            };
-            self.rows(Cabac::new(data, init, header.qp as u8), number);
-        } else {
-            self.rows(Cavlc::new(bits), number);
+        let slice = Slice::new(
+            header,
+            sps,
+            pps,
+            self.pictures.lists(header, order),
+            order,
+            scales,
+            &mut current.numbers,
+            &mut current.references,
+        );
+        match slice {
+            Ok(slice) if first < macroblocks => {
+                current.slices.push(slice);
+                current.data.push(Data {
+                    bytes: raw.to_vec().into(),
+                    header: position,
+                });
+            }
+            _ => current.damaged = true,
         }
         Ok(())
     }
@@ -284,101 +294,116 @@ impl Pipeline {
         scales
     }
 
-    // Decode the last slice. An error ends it, and the rest stays lost.
-    fn rows<E: Entropy>(&mut self, mut entropy: E, number: u16) {
-        let width = self.syntax.width;
-        let Some(slice) = self.current.as_ref().and_then(|c| c.slices.last()) else {
+    /// Start to decode the picture that the last packet described, if any.
+    pub fn end_picture(&mut self) {
+        let Some(current) = self.current.take() else {
             return;
         };
-        let mut cursor = Cursor::new(slice, number);
-        loop {
-            let Some(current) = &mut self.current else {
-                return;
-            };
-            let Some(slice) = current.slices.last() else {
-                return;
-            };
-            let motion = &mut current.picture.buffers.motion;
-            let ended = decode_row(slice, &mut entropy, &mut cursor, &mut self.syntax, motion);
-            current.next = cursor.mb;
-            self.advance(cursor.mb / width);
-            if !matches!(ended, Ok(false)) {
-                return;
-            }
-        }
-    }
-
-    // Reconstruct all rows before `end`, whose syntax is complete.
-    fn advance(&mut self, end: usize) {
-        let Some(current) = &mut self.current else {
-            return;
-        };
-        if current.rows >= end {
-            return;
+        while self.incomplete() > self.depth.saturating_sub(1) {
+            self.resolve();
         }
         let layout = self.pool.layout();
-        for row in current.rows..end {
-            let buffers = &mut current.picture.buffers;
-            let mut target = Target {
-                planes: &mut buffers.planes,
-                layout,
-                kernels: self.kernels,
-                inherited: false,
-                second: [0; 256],
-            };
-            let last = self.last.as_deref();
-            let lost = conceal_row(&mut target, &self.syntax, &mut buffers.motion, last, row);
-            let motion = &buffers.motion;
-            reconstruct_row(&mut target, &self.syntax, &current.slices, motion, row);
-            current.inherited |= target.inherited;
-            current.picture.info.damaged |= lost;
-            // The last row has none below it that needs the original samples.
-            let ready = (row > 0).then(|| row - 1).into_iter();
-            for row in ready.chain((row + 1 == layout.height).then_some(row)) {
-                deblock_row(
-                    self.filters,
-                    buffers,
-                    layout,
-                    &self.syntax.mbs,
-                    &current.slices,
-                    row,
-                );
-            }
-        }
-        current.rows = end;
-        self.syntax.blocks.clear();
+        let (planes, motion) = self.pool.take();
+        let (info, numbers) = (current.info, current.numbers);
+        let picture = Picture::new(&self.pool, &planes, &motion, info, numbers);
+        let mut syntax = Syntax::default();
+        syntax.reset(layout.width, layout.height);
+        let last = self.last.replace(picture.clone());
+        self.runner.run(Box::new(Job {
+            planes,
+            motion,
+            picture: picture.clone(),
+            layout,
+            slices: current.slices,
+            data: current.data,
+            references: current.references.clone(),
+            last,
+            syntax,
+            kernels: self.kernels,
+            filters: self.filters,
+            runner: self.runner.clone(),
+            progress: Position::default(),
+        }));
+        self.running.push_back(Running {
+            picture: picture.clone(),
+            references: current.references,
+            number: current.header.frame_num,
+            damaged: current.damaged,
+            repaired_at: current.repaired_at,
+        });
+        let ready = &mut self.ready;
+        self.pictures
+            .finish(&current.header, current.started, picture, |picture| {
+                ready.push_back(picture);
+            });
     }
 
-    /// Complete the picture that is being decoded, if any.
-    pub fn end_picture(&mut self, output: &mut impl FnMut(Arc<Picture>)) {
-        let layout = self.pool.layout();
-        self.advance(layout.height);
-        let Some(mut current) = self.current.take() else {
+    fn incomplete(&self) -> usize {
+        let running = self.running.iter();
+        running.filter(|r| !r.picture.is_complete()).count()
+    }
+
+    // Wait for the oldest picture and find out whether it is damaged.
+    fn resolve(&mut self) {
+        let Some(running) = self.running.pop_front() else {
             return;
         };
-        let number = current.header.frame_num;
-        let info = &mut current.picture.info;
-        if info.damaged {
-            // New damage may lie in what was already repaired.
+        self.runner.wait(&running.picture);
+        let outcome = running.picture.outcome().unwrap_or_default();
+        if running.repaired_at.is_some() {
+            self.repaired = running.repaired_at;
+        }
+        let mut damaged = outcome.lost || running.damaged;
+        if damaged {
+            // This may lie in what was already repaired.
             self.repaired = None;
         }
-        if self.repaired == Some(number) {
+        if self.repaired == Some(running.number) {
             self.repaired = None;
         } else {
-            info.damaged |= current.inherited;
+            let used = running.references.iter().zip(&outcome.used);
+            damaged |= outcome.missing
+                || used
+                    .into_iter()
+                    .any(|(r, &used)| used && r.damaged.load(Ordering::Relaxed));
         }
-        // The slices keep reference pictures alive.
-        drop(current.slices);
-        let picture = Arc::new(current.picture);
-        self.last = Some(picture.clone());
-        self.pictures
-            .finish(&current.header, current.started, picture, output);
+        running.picture.damaged.store(damaged, Ordering::Relaxed);
     }
 
-    /// Complete the last picture and output everything.
-    pub fn flush(&mut self, output: &mut impl FnMut(Arc<Picture>)) {
-        self.end_picture(output);
-        self.pictures.flush(&mut *output);
-        self.reset();
+    /// Whether pictures have to be received before more can be decoded.
+    pub fn full(&self) -> bool {
+        self.ready.len() > self.depth
+    }
+
+    /// The next picture in display order. Waits for it if the queue is full
+    /// or if `all` pictures are wanted.
+    pub fn receive(&mut self, all: bool) -> Option<Arc<Picture>> {
+        let wait = all || self.full();
+        let next = self.ready.front()?;
+        // Damage passes from picture to picture in decoding order.
+        let position = self
+            .running
+            .iter()
+            .position(|r| Arc::ptr_eq(&r.picture, next));
+        if let Some(at) = position {
+            let known = |r: &Running| r.picture.is_complete();
+            if !wait && !self.running.iter().take(at + 1).all(known) {
+                return None;
+            }
+            for _ in 0..=at {
+                self.resolve();
+            }
+        }
+        self.ready.pop_front()
+    }
+
+    /// Complete the last picture and queue everything.
+    pub fn flush(&mut self) {
+        self.end_picture();
+        let ready = &mut self.ready;
+        self.pictures.flush(|picture| ready.push_back(picture));
+        self.pictures.clear();
+        self.last = None;
+        self.started = false;
     }
 }

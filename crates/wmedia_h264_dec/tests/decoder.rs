@@ -111,7 +111,13 @@ fn receive(decoder: &mut H264Decoder) -> Vec<Frame<Yuv420p>> {
 }
 
 fn decode(packets: impl IntoIterator<Item = Packet<Video>>) -> Vec<Frame<Yuv420p>> {
-    let mut decoder = H264Decoder::new();
+    decode_with(H264Decoder::default(), packets)
+}
+
+fn decode_with(
+    mut decoder: H264Decoder,
+    packets: impl IntoIterator<Item = Packet<Video>>,
+) -> Vec<Frame<Yuv420p>> {
     let mut frames = Vec::new();
     for packet in packets {
         decoder.send(packet).unwrap();
@@ -141,7 +147,7 @@ fn pictures_match_the_encoder_in_display_order() {
 #[test]
 fn pictures_without_reordering_come_at_once() {
     let clip = clip(config(EncodingMode::ZeroLatency), [64, 64], 12);
-    let mut decoder = H264Decoder::new();
+    let mut decoder = H264Decoder::default();
     for packet in clip.packets {
         decoder.send(packet).unwrap();
         assert_eq!(receive(&mut decoder).len(), 1);
@@ -231,7 +237,7 @@ fn the_size_can_change_and_frames_outlive_the_decoder() {
 fn sessions_apply_backpressure_and_restart() {
     let clip = clip(config(EncodingMode::ZeroLatency), [64, 64], 3);
     let [a, b, c] = <[_; 3]>::try_from(clip.packets).unwrap();
-    let mut decoder = H264Decoder::new();
+    let mut decoder = H264Decoder::default();
     assert!(matches!(decoder.receive(), Ok(Output::NeedInput)));
     decoder.send(a.clone()).unwrap();
     let Err(SubmitError::Full(b)) = decoder.send(b) else {
@@ -276,24 +282,27 @@ fn a_keyframe_without_parameter_sets_is_an_error() {
         data.extend(unit);
     }
     packet.data = data.into();
-    let result = H264Decoder::new().send(packet);
+    let result = H264Decoder::default().send(packet);
     assert!(matches!(
         result,
         Err(SubmitError::Failed(_, Error::MissingParameterSet))
     ));
 }
 
-#[test]
-fn random_damage_never_stops_the_decoder() {
-    let mut seed = 77u32;
-    let mut random = |limit: usize| {
+fn generator(mut seed: u32) -> impl FnMut(usize) -> usize {
+    move |limit| {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (seed >> 8) as usize % limit
-    };
+    }
+}
+
+#[test]
+fn random_damage_never_stops_the_decoder() {
+    let mut random = generator(77);
     for config in configurations() {
         let clip = clip(config, [98, 64], 24);
         for round in 0..150 {
-            let mut decoder = H264Decoder::new();
+            let mut decoder = H264Decoder::default();
             let mut frames = 0;
             for packet in &clip.packets {
                 let mut packet = packet.clone();
@@ -321,5 +330,103 @@ fn random_damage_never_stops_the_decoder() {
             // Damaged headers can split a picture, but not without limit.
             assert!(frames <= 4 * clip.packets.len());
         }
+    }
+}
+
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+mod threads {
+    use super::*;
+    use wmedia_core::Threads;
+    use wmedia_h264_dec::H264DecoderConfig;
+
+    fn pool(threads: usize) -> Arc<rayon_core::ThreadPool> {
+        let builder = rayon_core::ThreadPoolBuilder::new();
+        Arc::new(builder.num_threads(threads).build().unwrap())
+    }
+
+    fn decoder(pool: &Arc<rayon_core::ThreadPool>, pictures: Option<u8>) -> H264Decoder {
+        let mut config = H264DecoderConfig::default();
+        config.threads = Threads::pool(pool.clone());
+        config.threads.pictures = pictures;
+        H264Decoder::new(config)
+    }
+
+    fn same(a: &[Frame<Yuv420p>], b: &[Frame<Yuv420p>]) -> bool {
+        let all = |f: &Frame<Yuv420p>| (f.pts, f.damaged, decoded(f));
+        a.iter().map(all).eq(b.iter().map(all))
+    }
+
+    #[test]
+    fn threads_do_not_change_the_frames() {
+        let pools = [1, 3].map(pool);
+        for config in configurations() {
+            let packets = clip(config, [178, 98], 24).packets;
+            let expected = decode(packets.iter().cloned());
+            for pool in &pools {
+                for pictures in [None, Some(0), Some(1), Some(5)] {
+                    let frames = decode_with(decoder(pool, pictures), packets.iter().cloned());
+                    assert!(same(&frames, &expected), "{pictures:?}");
+                }
+                // A caller on the only thread of the pool must not wait for
+                // itself.
+                let frames = pool.install(|| decode_with(decoder(pool, None), packets.clone()));
+                assert!(same(&frames, &expected));
+            }
+        }
+    }
+
+    #[test]
+    fn threads_do_not_change_damaged_frames() {
+        let pool = pool(4);
+        let mut random = generator(5);
+        for config in configurations() {
+            let clip = clip(config, [98, 64], 24);
+            for _ in 0..60 {
+                let mut packets = clip.packets.clone();
+                for packet in &mut packets {
+                    let mut data = packet.data.to_vec();
+                    // Leave the start code and the type of the first unit.
+                    let at = 6 + random(data.len() - 6);
+                    match random(8) {
+                        0 => data[at] ^= 1 << random(8),
+                        1 => data.truncate(at),
+                        _ => {}
+                    }
+                    packet.data = data.into();
+                }
+                let run = |mut decoder: H264Decoder| {
+                    let mut frames = Vec::new();
+                    for packet in &packets {
+                        let _ = decoder.send(packet.clone());
+                        frames.extend(receive(&mut decoder));
+                    }
+                    decoder.finish().unwrap();
+                    frames.extend(receive(&mut decoder));
+                    frames
+                };
+                let expected = run(H264Decoder::default());
+                assert!(same(&run(decoder(&pool, None)), &expected));
+            }
+        }
+    }
+
+    #[test]
+    fn a_decoder_can_be_reset_or_dropped_while_threads_work() {
+        let pool = pool(3);
+        let clip = clip(config(EncodingMode::ZeroLatency), [178, 98], 12);
+        let expected = decode(clip.packets.iter().cloned());
+        let mut decoder = decoder(&pool, None);
+        for count in [1, 2, 3, 3] {
+            for packet in &clip.packets[..count] {
+                decoder.send(packet.clone()).unwrap();
+            }
+            decoder.reset().unwrap();
+        }
+        let frames = decode_with(decoder, clip.packets.iter().cloned());
+        assert!(same(&frames, &expected));
+        let mut decoder = self::decoder(&pool, None);
+        decoder.send(clip.packets[0].clone()).unwrap();
+        decoder.send(clip.packets[1].clone()).unwrap();
+        drop(decoder);
     }
 }

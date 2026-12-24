@@ -1,54 +1,54 @@
 //! Samples from the results of the macroblock layer (clauses 8.3 to 8.5).
 use crate::{
     macroblock::{Coefficients, Kind, LEFT, Mb, RASTER, Split, Syntax, TOP, TOP_LEFT, TOP_RIGHT},
-    picture::{Layout, Motion, Picture},
+    picture::{Layout, MotionRows, Outcome, Picture},
     slice::{Scale, Slice},
 };
 use wmedia_dsp::h264::BlockFns;
 
 /// The current picture, which is not deblocked yet.
 pub(crate) struct Target<'a> {
-    pub planes: &'a mut [Vec<u8>; 3],
+    /// The samples that still change.
+    pub planes: [&'a mut [u8]; 3],
+    /// Position of the first of them in the whole plane.
+    pub first: [usize; 3],
     pub layout: Layout,
     pub kernels: &'static BlockFns,
-    /// Set after prediction from a damaged or missing picture.
-    pub inherited: bool,
+    pub outcome: &'a mut Outcome,
     /// Room for the prediction from list 1.
     pub second: [u8; 256],
 }
 
 /// Fill the macroblocks of a row that no slice contained, with what was there
-/// in the last picture. Returns whether there are any.
+/// in the last picture.
 pub(crate) fn conceal_row(
     target: &mut Target<'_>,
     syntax: &Syntax,
-    motion: &mut Motion,
+    motion: &mut MotionRows<'_>,
     last: Option<&Picture>,
     row: usize,
-) -> bool {
+) {
     let width = target.layout.width;
-    let mut lost = false;
     for x in 0..width {
         let at = row * width + x;
         if syntax.mbs[at].kind != Kind::Lost {
             continue;
         }
-        lost = true;
+        target.outcome.lost = true;
         motion.clear(at);
         for (i, plane) in target.planes.iter_mut().enumerate() {
             let size = if i == 0 { 16 } else { 8 };
             let stride = target.layout.stride(i);
             for y in 0..size {
                 let start = (row * size + y) * stride + x * size;
-                let samples = &mut plane[start..start + size];
+                let samples = &mut plane[start - target.first[i]..][..size];
                 match last {
-                    Some(last) => samples.copy_from_slice(&last.plane(i)[start..start + size]),
+                    Some(last) => samples.copy_from_slice(&last.plane(i)[start..][..size]),
                     None => samples.fill(128),
                 }
             }
         }
     }
-    lost
 }
 
 /// Reconstruct one row of macroblocks. Lost ones are left alone.
@@ -56,7 +56,7 @@ pub(crate) fn reconstruct_row(
     target: &mut Target<'_>,
     syntax: &Syntax,
     slices: &[Slice],
-    motion: &Motion,
+    motion: &MotionRows<'_>,
     row: usize,
 ) {
     let width = target.layout.width;
@@ -130,7 +130,7 @@ impl Target<'_> {
         let (cb, cr) = chroma.split_at(64);
         for (i, (samples, size)) in [(luma, 16), (cb, 8), (cr, 8)].into_iter().enumerate() {
             let stride = self.layout.stride(i);
-            let rows = self.planes[i][(y * stride + x) * size..].chunks_mut(stride);
+            let rows = self.planes[i][(y * stride + x) * size - self.first[i]..].chunks_mut(stride);
             for (row, samples) in rows.zip(samples.chunks_exact(size)) {
                 for (v, &s) in row.iter_mut().zip(samples) {
                     *v = s as u8;
@@ -139,7 +139,14 @@ impl Target<'_> {
         }
     }
 
-    fn inter(&mut self, mb: &Mb, slice: &Slice, motion: &Motion, at: usize, place: [usize; 2]) {
+    fn inter(
+        &mut self,
+        mb: &Mb,
+        slice: &Slice,
+        motion: &MotionRows<'_>,
+        at: usize,
+        place: [usize; 2],
+    ) {
         let mut part = |x: usize, y: usize, w: usize, h: usize| {
             self.predict(slice, motion, at, place, [x, y, w, h]);
         };
@@ -181,11 +188,12 @@ impl Target<'_> {
     fn predict(
         &mut self,
         slice: &Slice,
-        motion: &Motion,
+        motion: &MotionRows<'_>,
         at: usize,
         place: [usize; 2],
         [bx, by, w, h]: [usize; 4],
     ) {
+        let at = at - motion.first;
         let quarter = bx / 2 + by / 2 * 2;
         let indices = [0, 1].map(|l| usize::try_from(motion.references[at][l][quarter]).ok());
         let position = [place[0] * 16 + 4 * bx, place[1] * 16 + 4 * by];
@@ -194,13 +202,18 @@ impl Target<'_> {
             let stride = self.layout.stride(component);
             let size = [w * 4 >> shift, h * 4 >> shift];
             let start = (position[1] >> shift) * stride + (position[0] >> shift);
+            let start = start - self.first[component];
             let mut filled = false;
             for list in 0..2 {
                 let entry = indices[list].and_then(|i| slice.lists[list].get(i));
                 let Some(entry) = entry else {
                     continue;
                 };
-                self.inherited |= entry.missing || entry.picture.info.damaged;
+                self.outcome.missing |= entry.missing;
+                let slot = slice.slots[list][indices[list].unwrap_or(0) & 31];
+                if let Some(used) = self.outcome.used.get_mut(usize::from(slot)) {
+                    *used = true;
+                }
                 let reference = Reference {
                     data: entry.picture.plane(component),
                     stride,
@@ -267,7 +280,7 @@ impl Target<'_> {
             return;
         }
         let stride = self.layout.stride(0);
-        let start = 16 * (y * stride + x);
+        let start = 16 * (y * stride + x) - self.first[0];
         let mut blocks = blocks;
         let step = if mb.transform_8x8 { 4 } else { 1 };
         for &at in RASTER.iter().step_by(step) {
@@ -297,6 +310,7 @@ impl Target<'_> {
                 let component = 1 + i / 4;
                 let stride = self.layout.stride(component);
                 let start = 8 * (y * stride + x) + i % 4 / 2 * 4 * stride + i % 2 * 4;
+                let start = start - self.first[component];
                 let dst = &mut self.planes[component][start..];
                 let ac = mb.ac >> (16 + i) & 1 != 0;
                 blocks = add(self.kernels, dst, stride, blocks, 1, ac);
@@ -306,9 +320,9 @@ impl Target<'_> {
 
     fn intra_luma(&mut self, mb: &Mb, blocks: &[Coefficients], x: usize, y: usize) {
         let stride = self.layout.stride(0);
-        let start = 16 * (y * stride + x);
+        let start = 16 * (y * stride + x) - self.first[0];
         if mb.kind == Kind::Intra16 {
-            let edges = Edges::<16>::new(&self.planes[0], stride, start, mb.available);
+            let edges = Edges::<16>::new(self.planes[0], stride, start, mb.available);
             let dst = &mut self.planes[0][start..];
             match mb.luma_mode {
                 0 => fill::<16>(dst, stride, |x, _| edges.top[x]),
@@ -351,7 +365,7 @@ impl Target<'_> {
             if right {
                 available |= TOP_RIGHT;
             }
-            let plane = &mut self.planes[0];
+            let plane = &mut *self.planes[0];
             if eight {
                 predict_8x8(plane, stride, start, available, mb.modes[at]);
             } else {
@@ -368,8 +382,8 @@ impl Target<'_> {
     fn intra_chroma(&mut self, mb: &Mb, x: usize, y: usize) {
         for component in 1..3 {
             let stride = self.layout.stride(component);
-            let start = 8 * (y * stride + x);
-            let plane = &mut self.planes[component];
+            let start = 8 * (y * stride + x) - self.first[component];
+            let plane = &mut *self.planes[component];
             let edges = Edges::<8>::new(plane, stride, start, mb.available);
             let dst = &mut plane[start..];
             match mb.chroma_mode {

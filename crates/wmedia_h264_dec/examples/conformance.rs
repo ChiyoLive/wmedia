@@ -1,10 +1,11 @@
 //! Decodes the unpacked streams of the ITU-T H.264.1 suite and compares them
 //! with the pictures next to them.
 //!
-//! `cargo run --release -p wmedia_h264_dec --example conformance -- FOLDER [NAME] [SEED]`
+//! `cargo run --release -p wmedia_h264_dec --features rayon --example conformance -- FOLDER [NAME] [THREADS] [SEED]`
 //!
 //! With a seed it damages the streams instead, and only checks that decoding
 //! goes on.
+use rayon_core::ThreadPoolBuilder;
 use std::{
     fs::File,
     io::Read,
@@ -14,10 +15,20 @@ use std::{
 };
 use wmedia_core::{
     Bytes, Codec, CodecParameters, Decoder, Frame, Output, Packet, PacketFlags, PacketTiming,
-    Session, StreamDesc, SubmitError, TimeBase, Video, Yuv420p,
+    Session, StreamDesc, SubmitError, Threads, TimeBase, Video, Yuv420p,
 };
 use wmedia_h264::{ANNEX_B, AccessUnits, H264};
-use wmedia_h264_dec::{Error, H264Decoder};
+use wmedia_h264_dec::{Error, H264Decoder, H264DecoderConfig};
+
+// No threads decode on the calling thread.
+fn config(threads: usize) -> Result<H264DecoderConfig, rayon_core::ThreadPoolBuildError> {
+    let mut config = H264DecoderConfig::default();
+    if threads > 0 {
+        let pool = ThreadPoolBuilder::new().num_threads(threads).build()?;
+        config.threads = Threads::pool(Arc::new(pool));
+    }
+    Ok(config)
+}
 
 enum Verdict {
     Exact(usize),
@@ -99,14 +110,18 @@ fn packet(stream: &Arc<StreamDesc<Video>>, data: Bytes) -> Packet<Video> {
     }
 }
 
-fn check(stream: &Path, pictures: &Path) -> Result<Verdict, Box<dyn std::error::Error>> {
+fn check(
+    config: &H264DecoderConfig,
+    stream: &Path,
+    pictures: &Path,
+) -> Result<Verdict, Box<dyn std::error::Error>> {
     let mut units = Vec::new();
     let mut splitter = AccessUnits::default();
     splitter.push(&std::fs::read(stream)?, |unit| units.push(unit));
     splitter.finish(|unit| units.push(unit));
 
     let description = description()?;
-    let mut decoder = H264Decoder::new();
+    let mut decoder = H264Decoder::new(config.clone());
     let mut comparison = Comparison {
         expected: File::open(pictures)?,
         buffer: Vec::new(),
@@ -162,7 +177,11 @@ fn files(folder: &Path, kinds: &[&str]) -> Vec<PathBuf> {
 }
 
 // Flip bits, overwrite and cut access units. Returns the number of pictures.
-fn damage(stream: &Path, mut seed: u32) -> Result<usize, Box<dyn std::error::Error>> {
+fn damage(
+    config: &H264DecoderConfig,
+    stream: &Path,
+    mut seed: u32,
+) -> Result<usize, Box<dyn std::error::Error>> {
     let mut random = |limit: usize| {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (seed >> 8) as usize % limit.max(1)
@@ -175,7 +194,7 @@ fn damage(stream: &Path, mut seed: u32) -> Result<usize, Box<dyn std::error::Err
     splitter.push(&data, |unit| units.push(unit));
     splitter.finish(|unit| units.push(unit));
     let description = description()?;
-    let mut decoder = H264Decoder::new();
+    let mut decoder = H264Decoder::new(config.clone());
     let mut frames = 0;
     for data in units {
         let mut data = data.to_vec();
@@ -194,18 +213,22 @@ fn damage(stream: &Path, mut seed: u32) -> Result<usize, Box<dyn std::error::Err
             frames += 1;
         }
     }
+    decoder.finish()?;
+    while let Output::Ready(_) = decoder.receive()? {
+        frames += 1;
+    }
     Ok(frames)
 }
 
 // Some folders have more than one stream or sequence of pictures. Any pair
 // that fits is enough.
-fn folder(folder: &Path, seed: Option<u32>) -> Verdict {
+fn folder(config: &H264DecoderConfig, folder: &Path, seed: Option<u32>) -> Verdict {
     let streams = files(
         folder,
         &["264", "h264", "avc", "26l", "jsv", "jvt", "bit", "bits"],
     );
     if let Some(seed) = seed {
-        let results = streams.iter().map(|stream| damage(stream, seed));
+        let results = streams.iter().map(|stream| damage(config, stream, seed));
         return match results.sum::<Result<usize, _>>() {
             Ok(frames) => Verdict::Exact(frames),
             Err(e) => Verdict::Wrong(e.to_string()),
@@ -215,13 +238,13 @@ fn folder(folder: &Path, seed: Option<u32>) -> Verdict {
     let mut verdict = Verdict::Wrong("no stream or no pictures".into());
     if let ([stream, ..], []) = (&streams[..], &pictures[..]) {
         // Streams without pictures are fine if they use unsupported features.
-        if let Ok(result @ Verdict::Unsupported(_)) = check(stream, stream) {
+        if let Ok(result @ Verdict::Unsupported(_)) = check(config, stream, stream) {
             return result;
         }
     }
     for stream in &streams {
         for pictures in &pictures {
-            verdict = match check(stream, pictures) {
+            verdict = match check(config, stream, pictures) {
                 Ok(Verdict::Wrong(problem)) => Verdict::Wrong(problem),
                 Ok(verdict) => return verdict,
                 Err(e) => Verdict::Wrong(e.to_string()),
@@ -234,10 +257,11 @@ fn folder(folder: &Path, seed: Option<u32>) -> Verdict {
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
     let Some(root) = arguments.next() else {
-        eprintln!("usage: conformance FOLDER [NAME]");
+        eprintln!("usage: conformance FOLDER [NAME] [THREADS] [SEED]");
         return ExitCode::FAILURE;
     };
     let name = arguments.next().unwrap_or_default();
+    let threads = arguments.next().and_then(|t| t.parse().ok()).unwrap_or(0);
     let seed = arguments.next().and_then(|s| s.parse().ok());
     let mut folders: Vec<_> = std::fs::read_dir(root)
         .into_iter()
@@ -253,11 +277,12 @@ fn main() -> ExitCode {
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
+                let config = config(threads).expect("threads");
                 loop {
                     let Some(path) = folders.lock().expect("no panics").next() else {
                         return;
                     };
-                    let verdict = folder(&path, seed);
+                    let verdict = folder(&config, &path, seed);
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     let result = (name.into_owned(), verdict);
                     results.lock().expect("no panics").push(result);

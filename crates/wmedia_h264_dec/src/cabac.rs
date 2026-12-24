@@ -32,7 +32,37 @@ pub(crate) struct Cabac<'a> {
     models: [u8; 512],
 }
 
+/// Decoder without its data.
+pub(crate) struct State {
+    position: usize,
+    value: u64,
+    spare: i32,
+    range: u32,
+    models: [u8; 512],
+}
+
 impl<'a> Cabac<'a> {
+    pub fn resume(data: &'a [u8], state: &State) -> Self {
+        Self {
+            data,
+            position: state.position,
+            value: state.value,
+            spare: state.spare,
+            range: state.range,
+            models: state.models,
+        }
+    }
+
+    pub fn suspend(self) -> Box<State> {
+        Box::new(State {
+            position: self.position,
+            value: self.value,
+            spare: self.spare,
+            range: self.range,
+            models: self.models,
+        })
+    }
+
     /// `init` is cabac_init_idc, or `None` in I slices.
     pub fn new(data: &'a [u8], init: Option<u8>, qp: u8) -> Self {
         let mut all = [0; 512];

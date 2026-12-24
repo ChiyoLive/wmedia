@@ -183,6 +183,7 @@ pub(crate) enum Distance {
 pub(crate) struct Slice {
     pub kind: SliceKind,
     pub cabac: bool,
+    pub cabac_init: u8,
     pub first_mb: usize,
     pub qp: u8,
     pub active: [u8; 2],
@@ -219,7 +220,7 @@ fn distance(order: i32, list0: &Reference<Arc<Picture>>, list1_order: i32) -> Op
 
 impl Slice {
     /// `numbers` lists the IDs of the pictures that earlier slices of the
-    /// same picture used and gets the new ones.
+    /// same picture used and gets the new ones. `pictures` has the pictures.
     pub fn new(
         header: &SliceHeader,
         sps: &Sps,
@@ -228,6 +229,7 @@ impl Slice {
         order: i32,
         scales: Arc<Scales>,
         numbers: &mut Vec<u32>,
+        pictures: &mut Vec<Arc<Picture>>,
     ) -> Result<Self, Error> {
         for (i, list) in lists.iter().enumerate().take(header.lists()) {
             if list.len() != usize::from(header.active[i]) || list.len() > 32 {
@@ -240,6 +242,7 @@ impl Slice {
                 let known = numbers.iter().position(|&id| id == entry.id);
                 let number = known.unwrap_or_else(|| {
                     numbers.push(entry.id);
+                    pictures.push(entry.picture.clone());
                     numbers.len() - 1
                 });
                 *slot = u8::try_from(number).map_err(|_| Error::Range)?;
@@ -282,6 +285,7 @@ impl Slice {
         Ok(Self {
             kind: header.kind,
             cabac: pps.cabac,
+            cabac_init: header.cabac_init,
             first_mb: header.first_mb as usize,
             qp: header.qp as u8,
             active: header.active,

@@ -16,12 +16,34 @@ pub(crate) struct Cavlc<'a> {
     levels: Levels,
 }
 
+/// Position of the reader.
+pub(crate) struct State {
+    bits: usize,
+    run: Option<u32>,
+}
+
+impl State {
+    /// Before the first macroblock, `bits` from the start of the data.
+    pub fn new(bits: usize) -> Self {
+        Self { bits, run: None }
+    }
+}
+
 impl<'a> Cavlc<'a> {
-    pub fn new(bits: BitReader<'a>) -> Self {
-        Self {
+    /// `bits` is at the start of the data.
+    pub fn resume(mut bits: BitReader<'a>, state: &State) -> Result<Self, Error> {
+        bits.skip(state.bits)?;
+        Ok(Self {
             bits,
-            run: None,
+            run: state.run,
             levels: Levels::default(),
+        })
+    }
+
+    pub fn suspend(self) -> State {
+        State {
+            bits: self.bits.position(),
+            run: self.run,
         }
     }
 

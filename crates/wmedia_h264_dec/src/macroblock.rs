@@ -2,7 +2,7 @@
 //! modes and scaled coefficients. Nothing here touches samples.
 use crate::{
     motion::{Field, Lists},
-    picture::Motion,
+    picture::MotionRows,
     slice::{Entropy, NO_SLOT, Slice, ZIGZAG_4X4, ZIGZAG_8X8, chroma_qp},
 };
 use wmedia_dsp::h264::hadamard;
@@ -264,7 +264,7 @@ pub(crate) fn decode_row<E: Entropy>(
     entropy: &mut E,
     cursor: &mut Cursor,
     syntax: &mut Syntax,
-    motion: &mut Motion,
+    motion: &mut MotionRows<'_>,
 ) -> Result<bool, Error> {
     loop {
         if cursor.mb >= syntax.mbs.len() {
@@ -286,7 +286,7 @@ fn decode<E: Entropy>(
     entropy: &mut E,
     cursor: &mut Cursor,
     syntax: &mut Syntax,
-    motion: &mut Motion,
+    motion: &mut MotionRows<'_>,
 ) -> Result<(), Error> {
     let (at, width) = (cursor.mb, syntax.width);
     let x = at % width;
