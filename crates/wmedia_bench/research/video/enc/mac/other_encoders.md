@@ -1,6 +1,6 @@
 # Comparison with other encoders
 
-Diagnostic comparisons on an Apple M1. Acceptance still uses OpenH264 and x264 only. The numbers belong to mac-dev3 and are older than the current preset.
+Diagnostic comparisons on an Apple M1. All three modes use x264 for acceptance. OpenH264 and rusty_h264 are optional comparisons. The numbers belong to mac-dev3 and are older than the current preset.
 
 ## rusty_h264 0.17.4
 

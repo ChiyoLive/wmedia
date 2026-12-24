@@ -24,7 +24,7 @@ class CompareBuildsTests(unittest.TestCase):
             build = args.encoder.name if ours else "x264"
             self.calls.append((args.mode, build))
             self.envs.append(args.encoder_env)
-            self.x264_zero = args.x264_zero
+            self.assertFalse(compare.tracks.uses_openh264(args, args.mode))
             row = dict.fromkeys(compare.tracks.AUDITED_HEADER, 1)
             row.update(mode=args.mode, clip=src.stem, point=point, pair=pair,
                        wall_fps=SPEED[build], sha256=stream(build, len(self.calls)))
@@ -66,7 +66,6 @@ class CompareBuildsTests(unittest.TestCase):
     def test_zero_latency_alternates_with_x264_like_the_other_modes(self):
         self.run_main("--mode", "zero", "--clip", "camera720", clips={"camera720"})
         self.assertEqual([b for _, b in self.calls[:6]], ["x264", "old", "new", "new", "old", "x264"])
-        self.assertTrue(self.x264_zero)
         self.assertIn("candidate/x264=0.550", self.err)
 
     def test_reports_ratios_of_medians(self):

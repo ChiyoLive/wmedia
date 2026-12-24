@@ -54,7 +54,7 @@ def add_execution_options(parser):
     parser.add_argument("--execution", choices=("machine", "fixed4"), default="machine",
                         help="use time-based GOPs and automatic controls, or replay the fixed 60-frame archive")
     parser.add_argument("--x264-threads", type=thread_count,
-                        help="override the buffered control with auto or a positive count")
+                        help="override x264 threading with auto or a positive count")
     parser.add_argument("--x264-version", metavar='"VERSION REVISION"',
                         help=f"require an alternate x264 build for diagnostics (machine defaults to {X264_VERSION})")
     parser.add_argument("--workers", type=int, help="override the candidate Rayon pool size")
@@ -62,12 +62,11 @@ def add_execution_options(parser):
 
 
 def uses_openh264(args, mode):
-    """ZeroLatency has an OpenH264 reference unless the x264 diagnostic replaces it."""
-    return mode == "zero" and not getattr(args, "x264_zero", False)
+    return mode == "zero" and getattr(args, "openh264", None) is not None
 
 
 def check_control_version(args, modes):
-    """Fail before encoding if PATH would select a different buffered control."""
+    """Fail before encoding if PATH would select a different x264 build."""
     if getattr(args, "side", None) == "candidate" or all(uses_openh264(args, m) for m in modes):
         return
     expected = args.x264_version
@@ -77,7 +76,7 @@ def check_control_version(args, modes):
         expected = X264_VERSION
     binary = shutil.which("x264")
     if not binary:
-        raise ValueError("the buffered control requires x264 on PATH")
+        raise ValueError("the control requires x264 on PATH")
     result = subprocess.run([binary, "--version"], text=True, capture_output=True)
     first = result.stdout.partition("\n")[0].strip()
     if result.returncode or not expected or first != f"x264 {expected}":
@@ -102,8 +101,14 @@ def available_cpus():
 
 def resolve_execution(args, modes):
     """Resolve once per invocation. Persist actual counts on resume, including auto defaults."""
+    if getattr(args, "openh264", None) is not None and "zero" not in modes:
+        raise ValueError("--openh264 applies only to ZeroLatency")
+    # Archive CSVs lack execution tags. Their ZeroLatency control was always OpenH264.
+    if (args.execution == "fixed4" and "zero" in modes and getattr(args, "side", None) != "candidate"
+            and not uses_openh264(args, "zero")):
+        raise ValueError("ZeroLatency archive replay requires --openh264 PATH")
     if args.x264_threads is not None and all(uses_openh264(args, m) for m in modes):
-        raise ValueError("ZeroLatency uses OpenH264")
+        raise ValueError("cannot set x264 threads for an OpenH264 comparison")
     if args.execution == "fixed4" and any(v is not None for v in (args.x264_threads, args.workers, args.slices)):
         raise ValueError("fixed4 replays the original settings without overrides")
     fixed = args.execution == "fixed4"
@@ -187,7 +192,7 @@ def check_execution(args, rows, rates):
             ok = "execution" not in row
         elif row["side"] == "wmedia":
             ok = tag == f"wmedia/{args.workers}/{args.slices}/{LOOKAHEAD[mode]}"
-        elif mode == "zero":
+        elif uses_openh264(args, mode):
             ok = re.fullmatch("openh264/auto/[1-4]/4/0", tag or "")
         else:
             ok = re.fullmatch(rf"x264/{args.x264_threads}/[1-9]\d*/\d+/{LOOKAHEAD[mode]}/[a-f0-9]{{64}}", tag or "")
@@ -461,9 +466,7 @@ def main():
                         help="I420 geometry and integer or rational FPS, e.g. 1920x1080@30000/1001")
     parser.add_argument("--frames", type=int, help="consecutive frames per file (default 120)")
     parser.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
-    parser.add_argument("--openh264", type=Path)
-    parser.add_argument("--x264-zero", action="store_true",
-                        help="diagnostic x264 veryfast zerolatency reference for ZeroLatency, not for acceptance")
+    parser.add_argument("--openh264", type=Path, help="compare ZeroLatency to OpenH264 for diagnostics only")
     parser.add_argument("--ffmpeg-x264", action="store_true",
                         help="use FFmpeg libx264 veryfast for the Live reference")
     add_execution_options(parser)
@@ -489,9 +492,6 @@ def main():
     args = parser.parse_args()
     if args.ffmpeg_x264 and (args.mode != "live" or args.no_bframes or args.flat_b or args.execution == "machine" or args.no_mbtree):
         parser.error("--ffmpeg-x264 requires Live with --execution fixed4 and no B-frame or MB-tree diagnostics")
-    if args.x264_zero and (args.mode != "zero" or args.execution != "machine" or args.openh264
-                           or args.extend_from or args.split in ("validation", "test")):
-        parser.error("--x264-zero requires a machine ZeroLatency development run without --openh264 or --extend-from")
     if args.extend_from and (args.test != "quality" or args.split not in ("regression", "dev")
                              or args.side != "both" or args.keep_going or args.execution != "machine"):
         parser.error("--extend-from requires paired machine quality on a dev or regression split")
@@ -539,8 +539,6 @@ def main():
     if args.no_bframes or args.flat_b:
         if args.mode == "zero" or args.side != "reference" or args.test != "quality":
             parser.error("x264 diagnostics require Live or Recording quality --side reference")
-    if args.mode == "zero" and args.side != "candidate" and not (args.openh264 or args.x264_zero):
-        parser.error("zero needs --openh264 PATH or --x264-zero")
     try:
         check_control_version(args, [args.mode])
     except ValueError as exc:

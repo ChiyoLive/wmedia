@@ -57,19 +57,19 @@ cargo test --workspace --all-features --release --locked
 
 | 场景 | 唯一对照 | 帧策略 | GOP 上限 |
 |---|---|---|---|
-| ZeroLatency | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，当帧返回 | 2 秒 |
+| ZeroLatency | x264 veryfast，`--tune zerolatency`，High，1 秒 VBV | 无前视或重排，当帧返回 | 2 秒 |
 | Live | x264 veryfast，High，受 VBV 约束 | 对齐 10 帧前视。包含重排的出包延迟按帧数计，不超过同工况的 x264 veryfast | 2 秒 |
 | Recording | x264 medium，High，CRF | 对齐 40 帧前视。更长前视单列为实验 | 4 秒 |
 
 按输入的精确帧率计算 IDR 间隔上限，向下取整到整帧。60 fps 时，直播和录制上限分别为 120 帧和 240 帧。遇到场景切换可以提前插入 IDR。
 
-[验收协议](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程，OpenH264 使用自动线程和四个固定切片。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
+[验收协议](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程。ZeroLatency 面向 WebRTC，保留 Constrained Baseline 输出。OpenH264 仅供工程实现和速度对比参考。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
 
 每个输入和分辨率都要通过。若对照曲线重复、非单调或双方没有共同画质区间，按[补测与逐点验收规则](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.md#quality-decisions)保留全部原始点。补测后仍无法计算时，每个对照点都须对应一个实测码率不超过其 110%、三项画质同时不低于它的 wmedia 点。逐点通过单列，不能覆盖已测出的超标项、wmedia 自身的异常或未解决项。
 
-Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 段素材通过画质检查。Motorcycle 和 Zero AD 在部分测试点仍未达到速度要求。ZeroLatency 沿用 `mac-dev3` 的行为，在四线程、四切片下有 31/35 段素材同时通过速度和画质检查，七段连续长片全部通过。详见 [Mac 结果](crates/wmedia_bench/research/video/enc/mac/acceptance.md)。
+Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 段素材通过画质检查。Motorcycle 和 Zero AD 在部分测试点仍未达到速度要求。ZeroLatency 以 OpenH264 为对照时，使用 `mac-dev3`、四线程和四切片，有 31/35 段素材同时通过速度和画质检查，七段连续长片全部通过。详见 [Mac 结果](crates/wmedia_bench/research/video/enc/mac/acceptance.md)。
 
-在 Windows 上，最近一次用全部 22 段素材实测的 Recording 版本与 x264 medium 相比，同等 PSNR、SSIM、VMAF 下码率中位数分别低 7.4%、4.7% 和 8.7%，22 段素材全部快 10% 以上。那个版本使用较早的策略。现在所有平台默认使用 `mac-dev4`，在 Windows 上只测了四段素材：Live 和 ZeroLatency 四段画质全部达标，Recording 三段达标，桌面内容的 SSIM 没有达标。详见 [Recording](crates/wmedia_bench/research/video/enc/windows/recording.md#在-windows-上打开-mac-dev4) 以及 [Live 和 ZeroLatency](crates/wmedia_bench/research/video/enc/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) 的结果。
+在 Windows 上，最近一次用全部 22 段素材实测的 Recording 版本与 x264 medium 相比，同等 PSNR、SSIM、VMAF 下码率中位数分别低 7.4%、4.7% 和 8.7%，22 段素材全部快 10% 以上。那个版本使用较早的策略。现在所有平台默认使用 `mac-dev4`，在 Windows 上只测了四段素材：Live 四段画质全部达标，ZeroLatency 在旧的 OpenH264 2.6.0 对照下四段达标，Recording 三段达标，桌面内容的 SSIM 没有达标。详见 [Recording](crates/wmedia_bench/research/video/enc/windows/recording.md#在-windows-上打开-mac-dev4) 以及 [Live 和 ZeroLatency](crates/wmedia_bench/research/video/enc/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) 的结果。
 
 [研究笔记](crates/wmedia_bench/research/README.md)记录了试过哪些思路、效果如何，以及哪些没有采用。
 

@@ -23,7 +23,7 @@ def measurements(args, source, point, hashes):
     for i, ours in enumerate((False, True, True, False, False, True)):
         row = tracks.measure(args, src.resolve(), height, point, ours, i // 2,
                              width=width, fps=fps, frames=frames)
-        if (ours or args.mode == "zero") and row[-1] != hashes[row[3]]:
+        if (ours or tracks.uses_openh264(args, args.mode)) and row[-1] != hashes[row[3]]:
             raise ValueError(f"stream hash mismatch: {row[:4]}")
         # Compare the two process medians before rounding.
         yield row
@@ -97,7 +97,7 @@ def main():
     parser.add_argument("--root", type=Path, default=tracks.corpus.cache_root())
     parser.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
     parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
-    parser.add_argument("--openh264", type=Path)
+    parser.add_argument("--openh264", type=Path, help="replay a ZeroLatency OpenH264 comparison")
     tracks.add_execution_options(parser)
     parser.add_argument("--busy-retries", type=int, default=0, help="retry only after load-guard timeouts")
     args = parser.parse_args()
@@ -131,9 +131,7 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     for mode in modes:
-        if mode == "zero" and not args.openh264:
-            parser.error("zero requires --openh264")
-        files.append(args.openh264 if mode == "zero" else Path(shutil.which("x264") or "x264"))
+        files.append(args.openh264 if tracks.uses_openh264(args, mode) else Path(shutil.which("x264") or "x264"))
         tools, env = tracks.preset(args.preset, mode)
         env = tracks.execution_env(args, env)
         configs[mode] = SimpleNamespace(mode=mode, tools=tools, encoder_env=env, test="confirm",

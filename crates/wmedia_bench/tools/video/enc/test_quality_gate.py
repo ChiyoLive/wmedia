@@ -56,22 +56,29 @@ class ExtensionTests(unittest.TestCase):
             path.write_bytes(bytes(64 * 64 * 3 // 2 * 41))
             table = path.with_suffix(".csv")
 
-            def run():
+            def run(*reference):
                 with table.open("w") as f:
                     writer = csv.DictWriter(f, fieldnames=tracks.AUDITED_HEADER)
                     writer.writeheader()
                     for rows in self.sides.values():
                         writer.writerows(rows)
                 cmd = ["tracks", "zero", "quality", "--split", "dev", "--extend-from", str(table),
-                       "--workers", "4", "--slices", "4", "--openh264", "oh"]
+                       "--workers", "4", "--slices", "4", *reference]
                 with (patch("sys.argv", cmd), redirect_stdout(StringIO()),
+                      patch.object(tracks, "check_control_version"),
                       patch.object(tracks, "locked_inputs", return_value=[(path, 64, 64, 30, 41)]),
                       patch.object(tracks, "measure", return_value=[]) as measure):
                     tracks.main()
                 return [call.args[3:5] for call in measure.call_args_list]
-            self.assertEqual(run(), [])
+            self.assertEqual(run("--openh264", "oh"), [])
             self.sides["reference"][-1].update(vmaf=81, psnr=34)
-            self.assertEqual(run(), [(16000000, False), (16000000, True)])
+            expected = [(16000000, False), (16000000, True)]
+            self.assertEqual(run("--openh264", "oh"), expected)
+            with self.assertRaisesRegex(ValueError, "execution settings"):
+                run()
+            for r in self.sides["reference"]:
+                r["execution"] = "x264/auto/8/8/0/" + "a"*64 + "/gop60"
+            self.assertEqual(run(), expected)
             self.sides["wmedia"].pop()
             with self.assertRaisesRegex(ValueError, "incomplete"):
                 run()

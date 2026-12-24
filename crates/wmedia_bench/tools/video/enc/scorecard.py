@@ -23,7 +23,7 @@ FIELDS = ("mode,group,clip,content_id,category,width,height,fps,frames,points,ve
           "max_rss_mib,max_p99_ms,max_late_percent,min_rate_delta_percent,max_rate_delta_percent,"
           "delay_points,max_delay_frames,max_reference_delay_frames,worst_delay_delta_frames,delay_ok,"
           "quality_status,status,pointwise_matches,"
-          "control_thread_request,control_workers,control_lookahead_workers,wmedia_workers,wmedia_slices,"
+          "control,control_thread_request,control_workers,control_lookahead_workers,wmedia_workers,wmedia_slices,"
           "future_frames,gop_frames").split(",")
 
 
@@ -137,7 +137,7 @@ def thread_settings(mode, sides, fps):
         elif row["side"] == "reference" and mode == "zero" and len(parts) == 5 and parts[0] == "openh264":
             controls.add((parts[1], parts[2], ""))
             depth = parts[4]
-        elif row["side"] == "reference" and mode != "zero" and len(parts) == 6 and parts[0] == "x264":
+        elif row["side"] == "reference" and len(parts) == 6 and parts[0] == "x264":
             controls.add(tuple(parts[1:4]))
             depth = parts[4]
         else:
@@ -152,6 +152,7 @@ def thread_settings(mode, sides, fps):
 
 def score(modes, manifest, quality, curves, first, repeat, processes, delays=None):
     delays = delays or {}
+    zero = report.zero_control(quality)
     expected = {(m, c): set(tracks.ladder(m, int(r["height"])))
                 for m in modes for c, r in manifest.items()}
     verified = defaultdict(list)
@@ -207,6 +208,10 @@ def score(modes, manifest, quality, curves, first, repeat, processes, delays=Non
             elif not delay_ok:
                 status = "FAIL_LATENCY"
 
+        control = zero if m == "zero" else "x264"
+        if control == "openh264":
+            status = "COMPARISON_ONLY"
+
         def extreme(f, name):
             return f((r[name] for r in rows), default="")
 
@@ -220,7 +225,7 @@ def score(modes, manifest, quality, curves, first, repeat, processes, delays=Non
                min(delta[m, c], default=""), max(delta[m, c], default=""),
                len(delay) if m == "live" else "", max((a for a, _ in delay), default=""),
                max((b for _, b in delay), default=""), max((a - b for a, b in delay), default=""),
-               int(delay_ok) if m == "live" else "", quality_status, status, evidence,
+               int(delay_ok) if m == "live" else "", quality_status, status, evidence, control,
                *thread_settings(m, sides, tracks.rate(source["fps"]))]
 
 

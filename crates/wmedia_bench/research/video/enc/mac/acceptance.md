@@ -71,7 +71,7 @@ How to check it on Windows is described in [Windows Recording](../windows/record
 
 ## History
 
-Every row used the protocol of its time, so compare rows only roughly. "Main" is the set of 31 regression and development clips. The table counts clips whose three BD-rates are all at most +10%, without the speed gate.
+Every row used the protocol of its time. Historical ZeroLatency pass counts use OpenH264 and cannot establish a pass against x264 zerolatency. "Main" is the set of 31 regression and development clips. The table counts clips whose three BD-rates are all at most +10%, without the speed gate.
 
 | Version | ZeroLatency | Live | Recording | What was new |
 |---|---:|---:|---:|---|

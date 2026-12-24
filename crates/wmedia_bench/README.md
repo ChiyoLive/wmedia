@@ -55,7 +55,7 @@ If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.
 
 | Track | Reference | Reference lookahead | Longest GOP |
 |---|---|---:|---:|
-| `zero` | OpenH264 2.7.0 | 0 | 2 s |
+| `zero` | x264 veryfast with `--tune zerolatency` | 0 | 2 s |
 | `live` | x264 veryfast | 10 | 2 s |
 | `recording` | x264 medium | 40 | 4 s |
 
@@ -97,15 +97,17 @@ For example, `aq-tree-b-rdo-angles` combines both quantization stages, one B pic
 
 ## Compare two builds
 
-`python3 tools/video/enc/compare_builds.py CONTROL CANDIDATE` times two release binaries on one machine. Build each with the `rayon` feature. Every point runs three rounds in forward, reverse and forward order, with x264 in the same rounds. Compare the ratios repeated at the end of stderr, not frame rates from different machines or sessions. For ZeroLatency x264 runs veryfast with `--tune zerolatency`, as in the [diagnostic below](#compare-zerolatency-with-x264). The driver writes each run to stdout as CSV.
+`python3 tools/video/enc/compare_builds.py CONTROL CANDIDATE` times two release binaries on one machine. Build each with the `rayon` feature. Every point runs three rounds in forward, reverse and forward order, with x264 in the same rounds. Compare the ratios repeated at the end of stderr, not frame rates from different machines or sessions. For ZeroLatency x264 runs veryfast with `--tune zerolatency`, as in the [comparison below](#compare-zerolatency-with-x264). The driver writes each run to stdout as CSV.
 
 It uses the `mac-dev4` preset file of the current checkout and the six [regression inputs](research/video/enc/protocols/regression_inputs.md) at the screening point. Change these with `--preset`, `--split dev`, `--clip`, `--mode` and `--all-points`. A build older than the preset can reject its options. Choose an earlier `--preset` that both builds accept. Each ratio line says whether the two builds wrote the same stream. Add `--identical` for a pure speedup so that any difference fails. When the streams differ, compare quality separately before reading the speed ratio as a gain. `--no-reference` skips x264.
 
 ## Compare ZeroLatency with x264
 
-`python3 tools/video/enc/tracks.py zero quality --x264-zero` replaces OpenH264 with x264 veryfast and `--tune zerolatency`, at High profile with a one-second VBV and the same bitrate ladder and longest GOP. x264 may place extra IDRs at cuts. The driver checks that B-frames, lookahead and MB-tree are off and that threads work on slices. The rows keep the `reference` label and their execution field starts with `x264/`. Its output changes between runs of the same command. In three runs of the six regression inputs, BD-rates against it moved by up to 2 points, so judge small changes build against build. **This is a diagnostic. OpenH264 remains the acceptance control**, so `confirm.py` and `scorecard.py` do not accept these rows.
+From the workspace root, run `python3 crates/wmedia_bench/tools/video/enc/tracks.py zero quality --split regression --preset mac-dev4`. The default reference is x264 veryfast with `--tune zerolatency`, High profile, one second of VBV and the same bitrate ladder and maximum GOP as wmedia. The driver checks for zero B pictures, lookahead and MB-tree, and slice threading when multithreaded. wmedia keeps Constrained Baseline and immediate output for WebRTC.
 
-Use `tools/video/enc/tool_cost.py` to time two tool sets on the same binary. Use `tools/video/enc/picture_cost.py` to split the bytes by picture type, with `--mb-tree` and `--b-frames` where the streams used them. `tools/video/enc/report.py --point-deltas` adds the bitrate and score differences at each paired setting. The report rejects any timed stream whose hash differs from the quality run.
+For a separate OpenH264 comparison add `--openh264 PATH` to both quality stages and timing. This is also required when replaying a ZeroLatency control with `--execution fixed4`. The scorecard identifies the `control` and reports `COMPARISON_ONLY` for OpenH264. Keep different controls in different directories.
+
+Use `tools/video/enc/tool_cost.py` to time two tool sets on the same binary. Use `tools/video/enc/picture_cost.py` to split the bytes by picture type, with `--mb-tree` and `--b-frames` where the streams used them. `tools/video/enc/report.py --point-deltas` adds the bitrate and score differences at each paired setting. The report checks execution settings for every encoder and stream hashes for wmedia and OpenH264. Threaded x264 can produce different bytes across runs.
 
 The last column in `latency.csv` is `slice_qp`, the slice QP after any VBV retries and before macroblock offsets. Use `pts` to join packets to the source pictures.
 

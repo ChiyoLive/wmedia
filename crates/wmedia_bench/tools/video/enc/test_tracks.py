@@ -15,7 +15,7 @@ import tracks
 
 
 class TrackTests(unittest.TestCase):
-    def test_buffered_control_release_is_pinned_before_encoding(self):
+    def test_x264_release_is_pinned_before_encoding(self):
         args = SimpleNamespace(execution="machine", x264_version=None)
         version = SimpleNamespace(returncode=0, stdout="x264 0.164.3108 31e19f9\nbuilt yesterday\n")
         with (patch.object(tracks.shutil, "which", return_value="/tmp/x264") as lookup,
@@ -39,6 +39,7 @@ class TrackTests(unittest.TestCase):
 
     def test_unrelated_modes_and_archives_do_not_require_a_new_x264(self):
         args = SimpleNamespace(execution="machine", x264_version=None)
+        args.openh264 = Path("ohbench")
         with patch.object(tracks.shutil, "which") as lookup:
             tracks.check_control_version(args, ["zero"])
             args.side = "candidate"
@@ -157,10 +158,9 @@ class TrackTests(unittest.TestCase):
             tracks.resolve_execution(self.args, ["zero"])
 
     def test_x264_zero_reference_has_its_own_command_and_policy(self):
-        self.args.mode, self.args.x264_zero, self.args.execution = "zero", True, "machine"
+        self.args.mode, self.args.execution = "zero", "machine"
         tracks.add_execution_options(parser := tracks.argparse.ArgumentParser())
         cfg = parser.parse_args(["--x264-threads", "4"])
-        cfg.x264_zero = True
         tracks.resolve_execution(cfg, ["zero"])
         self.assertEqual(cfg.x264_threads, "4")
         self.args.x264_threads = "auto"
@@ -182,21 +182,26 @@ class TrackTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "threading policy"):
                 tracks.x264_tag(bad, "zero", "auto", 60)
 
-    def test_x264_zero_is_pinned_and_kept_out_of_acceptance(self):
-        args = SimpleNamespace(execution="machine", x264_version=None, x264_zero=True)
+    def test_zero_defaults_to_pinned_x264_and_rejects_the_wrong_ladder(self):
+        args = SimpleNamespace(execution="machine", x264_version=None, x264_threads="auto")
         with (patch.object(tracks.shutil, "which", return_value=None),
               self.assertRaisesRegex(ValueError, "PATH")):
             tracks.check_control_version(args, ["zero"])
-        for extra in (["live", "--split", "dev"], ["zero", "--split", "test"], ["zero", "--split", "validation"],
-                      ["zero", "--split", "dev", "--openh264", "ohbench"],
-                      ["zero", "--split", "dev", "--execution", "fixed4"],
-                      ["zero", "--split", "dev", "--extend-from", "quality.csv"]):
-            cmd = ["tracks", extra[0], "quality", *extra[1:], "--x264-zero"]
-            with (self.subTest(cmd=cmd), patch("sys.argv", cmd), redirect_stderr(StringIO()) as err,
-                  patch.object(tracks, "locked_inputs") as inputs, self.assertRaises(SystemExit)):
-                tracks.main()
-            self.assertIn("--x264-zero requires", err.getvalue())
-            inputs.assert_not_called()
+        x264 = dict(mode="zero", clip="demo", side="reference",
+                    execution="x264/auto/8/8/0/" + "a"*64 + "/gop120")
+        cisco = dict(x264, execution="openh264/auto/4/4/0/gop120")
+        for path, correct, wrong in [(None, x264, cisco), (Path("ohbench"), cisco, x264)]:
+            args.openh264 = path
+            tracks.check_execution(args, [correct], {"demo": 60})
+            with self.assertRaisesRegex(ValueError, "execution settings"):
+                tracks.check_execution(args, [wrong], {"demo": 60})
+
+    def test_zero_archive_cannot_silently_change_control(self):
+        args = SimpleNamespace(execution="fixed4", workers=None, slices=None, x264_threads=None)
+        with self.assertRaisesRegex(ValueError, "archive replay"):
+            tracks.resolve_execution(args, ["zero"])
+        args.openh264 = Path("ohbench")
+        tracks.resolve_execution(args, ["zero"])
 
     def test_apple_silicon_control_requires_native_simd_and_high_profile(self):
         log = "using cpu capabilities: ARMv8 NEON DotProd\nprofile High, level 4.2, 4:2:0, 8-bit"

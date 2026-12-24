@@ -33,8 +33,11 @@ class ConfirmTests(unittest.TestCase):
             return [args.mode, "clip", p, "wmedia" if ours else "reference", pair,
                     "same" if ours else "varies"]
         with patch.object(tracks, "measure", measure):
+            args = SimpleNamespace(mode="zero", openh264=Path("ohbench"))
             with self.assertRaisesRegex(ValueError, "hash mismatch"):
-                list(confirm.measurements(SimpleNamespace(mode="zero"), src, 2000000, verified))
+                list(confirm.measurements(args, src, 2000000, verified))
+            args.openh264 = None
+            self.assertEqual(len(list(confirm.measurements(args, src, 2000000, verified))), 6)
             rows = list(confirm.measurements(SimpleNamespace(mode="live"), src, 2000000, verified))
             recording = list(confirm.measurements(SimpleNamespace(mode="recording"), src, 27, verified))
             self.assertEqual([r[2] for r in recording], [27] * 6)

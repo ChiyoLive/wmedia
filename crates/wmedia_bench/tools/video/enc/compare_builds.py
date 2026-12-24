@@ -71,7 +71,6 @@ def main():
     modes = [args.mode] if args.mode else tracks.MODES
     args.test, args.execution, args.x264_threads = "confirm", "machine", None
     args.no_bframes = args.flat_b = False
-    args.x264_zero = True
     args.side = "candidate" if args.no_reference else "both"
     try:
         settings = {mode: tracks.preset(args.preset, mode) for mode in modes}

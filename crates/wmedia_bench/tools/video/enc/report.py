@@ -37,6 +37,15 @@ def unique(records, keys):
     return out
 
 
+def zero_control(rows):
+    """One reference per ZeroLatency run, including extensions and different clips."""
+    controls = {r.get("execution", "openh264").split("/")[0] for r in rows
+                if r["mode"] == "zero" and r["side"] == "reference"}
+    if len(controls) > 1:
+        raise ValueError("mixed ZeroLatency controls")
+    return next(iter(controls), "")
+
+
 def point_deltas(candidate, reference):
     """Compare actual payloads and decoded scores at one nominal operating point."""
     values = []
@@ -91,6 +100,7 @@ def summarize(quality, timed, bd, load=None, *, deltas=False):
         check_load(timed, load)
     keys = ["mode", "clip", "point", "side"]
     verified = unique(quality, keys)
+    zero = zero_control(verified.values())
     unique(timed, keys + ["pair"])
     curves = unique(bd, ["mode", "clip"])
     pairs = defaultdict(lambda: defaultdict(list))
@@ -106,7 +116,7 @@ def summarize(quality, timed, bd, load=None, *, deltas=False):
             raise ValueError(f"invalid timing {key}")
         # Threaded x264 ABR can vary across invocations. Always check wmedia
         # and the deterministic OpenH264 control against the decoded sweep.
-        if side == "wmedia" or mode == "zero":
+        if side == "wmedia" or (mode == "zero" and zero != "x264"):
             if not row["sha256"] or row["sha256"] != verified[key]["sha256"]:
                 raise ValueError(f"timed bitstream differs from verified encode {key}")
         pairs[mode, clip, point][side].append(row)

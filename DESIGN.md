@@ -16,7 +16,7 @@ wmedia is independent. The [README](README.md) defines release scope. The native
 
 ### 1.1 Core deliverable of the first release
 
-**A pure Rust H.264 software encoder targeting x264 and OpenH264 speed and compression efficiency by mode.**
+**A pure Rust H.264 software encoder targeting x264 speed and compression efficiency by mode.**
 
 The software path covers missing hardware, driver initialization failure and use cases requiring repeatable encoding. Exercise backends with common inputs and acceptance criteria.
 
@@ -131,21 +131,21 @@ The [downstream test crate](tests/external_codec) depends only on core. The [int
 
 | Mode | Reference | Frame policy | Max GOP |
 |---|---|---|---|
-| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Immediate output, no lookahead or reordering | 2 s |
+| ZeroLatency | x264 veryfast, `--tune zerolatency`, High, one-second VBV | Immediate output, no lookahead or reordering | 2 s |
 | Live | x264 veryfast, High, VBV constrained | Match the 10-frame lookahead. Packet delay in frames must stay within the matching x264 veryfast run, including reordering | 2 s |
 | Recording | x264 medium, High, CRF | Match the 40-frame lookahead. Report longer windows separately as experiments | 4 s |
 
 Compute the maximum IDR spacing from the exact input rate and round down to a whole frame. At 60 fps the streaming modes allow 120 frames and Recording allows 240. Scene changes can trigger earlier IDRs.
 
-The [protocol](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Compare on the same machine with all available CPUs. Leave x264 threading on auto. OpenH264 uses automatic threading with four fixed slices. At every operating point, median throughput must reach at least 90% of the reference in each run. Report absolute fps separately. Require PSNR, SSIM in dB and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
+The [protocol](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Compare on the same machine with all available CPUs. Leave x264 threading on auto. ZeroLatency targets WebRTC and keeps Constrained Baseline output. OpenH264 is an optional implementation and speed reference. At every operating point, median throughput must reach at least 90% of the reference in each run. Report absolute fps separately. Require PSNR, SSIM in dB and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
 
 Use the [locked public corpus](crates/wmedia_bench/datasets/README.md) to check whether improvements generalize. Keep related content in one split. Tune on development inputs and track regressions on the fixed clips. A missing point fails its curve, including when the encoder exhausts its VBV budget. A faster result on one input cannot offset a miss on another.
 
 Every input and resolution must pass. If the control repeats or reverses, or the quality ranges are disjoint, follow the [extension and pointwise rules](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.md#quality-decisions). Retain all original points. When BD-rate remains undefined, each control point needs one measured wmedia point with all three metrics at least as high and at most 110% of the actual bitrate. Report pointwise passes separately. Measured losses above the limit, candidate defects and unresolved cases cannot pass.
 
-On Apple M1 with the `mac-dev4` preset, quality passes on 37 of 39 Live and 36 of 39 Recording clips. Motorcycle and Zero AD still miss the speed target at some points. ZeroLatency keeps its `mac-dev3` behaviour, which passed both speed and quality on 31 of 35 clips and on all seven continuous windows with four workers and four slices. See the [Mac results](crates/wmedia_bench/research/video/enc/mac/acceptance.md).
+On Apple M1 with the `mac-dev4` preset, quality passes on 37 of 39 Live and 36 of 39 Recording clips. Motorcycle and Zero AD still miss the speed target at some points. Against the former OpenH264 control, ZeroLatency with `mac-dev3` passed both speed and quality on 31 of 35 clips and on all seven continuous windows with four workers and four slices. See the [Mac results](crates/wmedia_bench/research/video/enc/mac/acceptance.md).
 
-On Windows, the last Recording version measured on all 22 clips needs a median of 7.4% less bitrate than x264 medium at equal PSNR, 4.7% less at equal SSIM and 8.7% less at equal VMAF, and runs at least 10% faster on all 22 clips. That version used an earlier policy. Every platform now defaults to `mac-dev4`, so far checked on four Windows clips. Live and ZeroLatency pass the quality target on all four and Recording on three. Desktop content misses it on SSIM. See the [Recording](crates/wmedia_bench/research/video/enc/windows/recording.md#在-windows-上打开-mac-dev4) and [Live and ZeroLatency](crates/wmedia_bench/research/video/enc/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) results.
+On Windows, the last Recording version measured on all 22 clips needs a median of 7.4% less bitrate than x264 medium at equal PSNR, 4.7% less at equal SSIM and 8.7% less at equal VMAF, and runs at least 10% faster on all 22 clips. That version used an earlier policy. Every platform now defaults to `mac-dev4`, so far checked on four Windows clips. Live passed quality on all four and Recording on three. ZeroLatency passed all four against OpenH264 2.6.0 under the earlier comparison. Desktop content misses it on SSIM. See the [Recording](crates/wmedia_bench/research/video/enc/windows/recording.md#在-windows-上打开-mac-dev4) and [Live and ZeroLatency](crates/wmedia_bench/research/video/enc/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) results.
 
 The [research notes](crates/wmedia_bench/research/README.md) explain which ideas were tried, what they achieved and which were rejected.
 
@@ -564,8 +564,8 @@ The P1 review covers correctness, architecture and known risks. Keep P1 as a bas
 | P2.4.2 | x86_64 AVX2 | Verify feature detection, bit equality and encoding gains for the same kernels |
 | P2.4.3 | wasm32 simd128 | Retain a portable build and compare both artifacts for output equality and speed |
 | P2.4.4 | Cross-platform review | Recheck scalar fallback, instruction set selection, encoded bytes and real footage performance |
-| P2.5 | Zero-delay High profile experiments | Keep x264 veryfast + zerolatency as a historical regression control |
-| P2.6 | Pin the three baselines under §4.1 | Keep OpenH264, x264 veryfast VBV and x264 medium CRF with their four operating points |
+| P2.5 | Zero-delay High profile experiments | Keep Constrained Baseline for WebRTC and evaluate High separately |
+| P2.6 | Pin the three baselines under §4.1 | Use x264 veryfast + zerolatency, veryfast VBV and medium CRF with their four operating points |
 | P2.7 | Low-resolution lookahead and MB-tree | Estimate intra and inter costs and motion per block. Propagate importance backwards along reference dependencies and combine it with spatial AQ without erasing differences between pictures. Test cuts, forced IDR, rate drops, VBV retries and drain |
 | P2.8 | Layered rate-distortion optimization (RDO) | Shortlist by SAD and SATD, then compare reconstructed distortion and estimated CABAC bits. Isolate coefficients, reconstruction and entropy state per trial. Commit only the winner |
 | P2.9 | Prediction tools and adaptive GOP | Complete intra directions and Intra16×16. Evaluate B partitions, Direct, weighted prediction, multiple references, adaptive B counts and hierarchical GOPs |

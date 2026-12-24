@@ -29,6 +29,25 @@ class ScorecardTests(unittest.TestCase):
                                self.first, self.repeat, processes, self.delay)
         return dict(zip(scorecard.FIELDS, row, strict=True))
 
+    def test_zero_control_is_identified_and_only_x264_can_pass(self):
+        first = {("zero", c, p): r for (_, c, p), r in self.first.items()}
+        processes = [[dict(mode=m, clip=c, point=p, side="wmedia", late=0) for m, c, p in first]] * 2
+
+        def result(rows):
+            out, = scorecard.score(["zero"], {"demo": self.meta}, rows, [dict(self.curve, mode="zero")],
+                                   first, first, processes)
+            return dict(zip(scorecard.FIELDS, out, strict=True))
+
+        for tag, expected in [("x264/auto/8/8/0/" + "a"*64, 1), ("openh264/auto/4/4/0", 0)]:
+            rows = [dict(r, mode="zero", execution=(tag if r["side"] == "reference"
+                                                    else "wmedia/8/8/0") + "/gop60") for r in self.quality]
+            scored = result(rows)
+            self.assertEqual((scored["control"], scored["passed"]), (tag.split("/")[0], expected))
+        self.assertEqual(scored["status"], "COMPARISON_ONLY")
+        self.assertEqual(result([dict(r, mode="zero") for r in self.quality])["control"], "openh264")
+        with self.assertRaisesRegex(ValueError, "mixed ZeroLatency"):
+            result(rows + [dict(rows[1], clip="other", execution="x264/auto/8/8/0/" + "a"*64 + "/gop60")])
+
     def test_delay_is_a_separate_pointwise_requirement(self):
         self.delay[self.key] = (12, 12)
         self.assertEqual(self.result()["passed"], 1)

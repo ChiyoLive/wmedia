@@ -4,6 +4,8 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## 2026-12-24
 
+- ZeroLatency now uses x264 veryfast with `--tune zerolatency` for quality and speed. Drop `--x264-zero`. Passing `--openh264 PATH` selects a separate comparison. The scorecard adds `control` and marks OpenH264 results `COMPARISON_ONLY`. Keep historical tables separate and measure fresh x264 ladders, including any extensions.
+
 - Commands name the direction and the format first.
 
   | Before | Now |
