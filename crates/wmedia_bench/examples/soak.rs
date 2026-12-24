@@ -1,25 +1,45 @@
 //! Five minutes of continuous CBR. Replay ten seconds of CIF I420 at 30 fps.
 mod cif;
 use cif::{FPS, FRAME_BYTES, W};
+use clap::Parser;
 use std::{
-    env,
     fs::{self, File},
     io::{BufWriter, Write},
     path::PathBuf,
     time::Instant,
 };
+use wmedia_bench::video::enc::h264::coding_tools;
 use wmedia_core::{Encoder, FramePool, Output, TimeBase};
 use wmedia_h264::nal::split_annex_b;
-use wmedia_h264_enc::{H264Config, H264Encoder, Profile, RateControl};
+use wmedia_h264_enc::{H264Config, H264Encoder, Profile, RateControl, Tools};
 
 const STAGE: usize = 75;
 const RATES: [u32; 4] = [1_500_000, 750_000, 500_000, 1_200_000];
 const VBV: u32 = 1_500_000;
 
+/// Encode five minutes with a changing bitrate
+#[derive(Parser)]
+struct Args {
+    /// Directory for the results. It must not exist
+    #[arg(value_name = "NEW_DIR")]
+    dir: PathBuf,
+    /// 300 frames of packed 352x288 I420
+    input: PathBuf,
+    /// Coding tools: baseline, cabac, subpel, modes or aq
+    #[arg(value_parser = coding_tools)]
+    tools: Option<(Profile, Tools)>,
+    /// High profile with this number of slices
+    slices: Option<u8>,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args_os().skip(1);
-    let dir = PathBuf::from(args.next().ok_or("expected NEW_DIR INPUT.yuv")?);
-    let source = cif::read(args.next().ok_or("expected CIF I420 file")?)?;
+    let Args {
+        dir,
+        input,
+        tools,
+        slices,
+    } = Args::parse();
+    let source = cif::read(input)?;
     let size = cif::size();
     let tb = TimeBase::new(1, FPS as u32).unwrap();
     let mut pool = FramePool::new(size, 1).unwrap();
@@ -27,27 +47,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bitrate: RATES[0],
         vbv_size: VBV,
     };
-    let (profile, tools) = match args.next() {
-        Some(name) => {
-            wmedia_bench::video::enc::h264::coding_tools(name.to_str().ok_or("invalid tool set")?)
-                .ok_or("unknown tool set")?
-        }
-        None => Default::default(),
-    };
+    let (profile, tools) = tools.unwrap_or_default();
     let mut config = H264Config {
         profile,
         keyframe_interval: Some(60),
         tools,
         ..H264Config::basic(mode)
     };
-    if let Some(count) = args.next() {
+    if let Some(slices) = slices {
         config.profile = Profile::High;
-        config.slices = count.to_str().ok_or("invalid slices")?.parse()?;
+        config.slices = slices;
     }
     let mut encoder = H264Encoder::new(config, size, tb, tb)?;
-    if args.next().is_some() {
-        return Err("expected NEW_DIR INPUT.yuv [TOOLS [SLICES]]".into());
-    }
     fs::create_dir(&dir)?;
     let mut stream = BufWriter::new(File::create(dir.join("stream.264"))?);
     let mut recon = BufWriter::new(File::create(dir.join("recon.yuv"))?);

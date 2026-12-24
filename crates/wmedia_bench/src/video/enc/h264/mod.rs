@@ -2,12 +2,12 @@
 mod track;
 
 use crate::{Point, Result, bd_rate};
+use clap::{Args, Subcommand, value_parser};
 use std::{
-    ffi::{OsStr, OsString},
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Write},
+    num::{NonZeroU8, NonZeroU32},
     path::{Path, PathBuf},
-    process::Command,
     time::Instant,
 };
 use wmedia_core::{Encoder, FramePool, Output, Session, TimeBase, Timestamp, Video};
@@ -17,7 +17,7 @@ use wmedia_h264_enc::{
 
 /// Cumulative tool configurations used in the P2.2 probes and soak test,
 /// each with the lowest profile that has them.
-pub fn coding_tools(name: &str) -> Option<(Profile, Tools)> {
+pub fn coding_tools(name: &str) -> std::result::Result<(Profile, Tools), String> {
     let none = Tools::default();
     let subpel = Tools {
         subpixel: true,
@@ -27,7 +27,7 @@ pub fn coding_tools(name: &str) -> Option<(Profile, Tools)> {
         mode_decision: true,
         ..subpel
     };
-    Some(match name {
+    Ok(match name {
         "baseline" => (Profile::Baseline, none),
         "cabac" => (Profile::Main, none),
         "subpel" => (Profile::Main, subpel),
@@ -39,7 +39,7 @@ pub fn coding_tools(name: &str) -> Option<(Profile, Tools)> {
                 ..modes
             },
         ),
-        _ => return None,
+        _ => return Err("unknown tool set".into()),
     })
 }
 
@@ -153,7 +153,7 @@ impl Run {
 
     fn command(&mut self, program: &str, args: &[&str]) -> Result<String> {
         writeln!(self.log, "{program} {args:?}")?;
-        let out = Command::new(program)
+        let out = std::process::Command::new(program)
             .args(args)
             .current_dir(&self.dir)
             .output()
@@ -598,11 +598,14 @@ fn bd_text(reference: &[Sample], candidate: &[Sample], quality: fn(&Sample) -> f
         .map_or_else(|| "n/a".into(), |d| format!("{d:+.3}"))
 }
 
-fn parse_qps(list: &str) -> Result<Vec<u8>> {
-    let qps = list
-        .split(',')
-        .map(str::parse::<u8>)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+#[derive(Clone)]
+struct Qps(Vec<u8>);
+
+fn parse_qps(list: &str) -> std::result::Result<Qps, String> {
+    let qps = list.split(',').map(str::parse::<u8>);
+    let qps: Vec<_> = qps
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| e.to_string())?;
     // x264 lossless QP 0 is incompatible with the Baseline reference.
     if qps.len() < 4
         || qps.iter().any(|qp| !(1..=51).contains(qp))
@@ -610,17 +613,17 @@ fn parse_qps(list: &str) -> Result<Vec<u8>> {
     {
         return Err("expected at least four increasing QPs in 1..=51".into());
     }
-    Ok(qps)
+    Ok(Qps(qps))
 }
 
 // One tick per frame. Invert FPS only at the CLI boundary.
-fn frame_interval(value: &str) -> Result<TimeBase> {
+fn frame_interval(value: &str) -> std::result::Result<TimeBase, String> {
     let (num, den) = value.split_once('/').unwrap_or((value, "1"));
-    let component = |s: &str| -> Result<u32> {
+    let component = |s: &str| {
         if s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("expected positive FPS or NUM/DEN".into());
+            return Err("expected positive FPS or NUM/DEN".to_owned());
         }
-        Ok(s.parse()?)
+        s.parse::<u32>().map_err(|e| e.to_string())
     };
     let interval = TimeBase::new(component(den)?, component(num)?).ok_or("invalid rate")?;
     if interval.ratio().1 > u32::MAX / 2 {
@@ -636,96 +639,97 @@ fn fps_text(interval: TimeBase) -> String {
     }
 }
 
-/// Run `track` or `compare` with the arguments that follow it.
-pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
-    let mut args = args.into_iter();
-    match args.next().as_deref().and_then(OsStr::to_str) {
-        Some("track") => track::track(args.collect()),
-        Some("compare") => compare(args),
-        _ => Err("expected enc h264 track or enc h264 compare".into()),
+/// What to measure.
+#[derive(Subcommand)]
+pub enum Command {
+    /// Encode one point of a track. Tuning options come from WMEDIA_BENCH_*
+    /// environment variables
+    Track(track::Track),
+    /// Compare fixed QP points with x264. FFmpeg decodes and measures every
+    /// stream
+    Compare(Compare),
+}
+
+/// Settings of [Command::Compare].
+#[derive(Args)]
+pub struct Compare {
+    /// High profile with this number of slices, and as many x264 threads
+    #[arg(long, value_name = "SLICES", requires = "tools")]
+    high: Option<NonZeroU8>,
+    /// Preset of x264
+    #[arg(long, requires = "high", default_value = "veryfast",
+          value_parser = ["superfast", "veryfast", "faster"])]
+    preset: String,
+    /// Code P pictures, with a keyframe every 60 pictures
+    #[arg(long, group = "mode")]
+    inter: bool,
+    /// Like --inter for one QP and without x264
+    #[arg(long, group = "mode", value_name = "QP", value_parser = value_parser!(u8).range(..=51))]
+    probe: Option<u8>,
+    /// Like --probe, but only encode INPUT and print the speed
+    #[arg(long, group = "mode", value_name = "QP", requires = "input",
+          value_parser = value_parser!(u8).range(..=51))]
+    encode_only: Option<u8>,
+    /// Coding tools: baseline, cabac, subpel, modes or aq
+    #[arg(long, requires = "mode", value_parser = coding_tools)]
+    tools: Option<(Profile, Tools)>,
+    /// At least four increasing QPs
+    #[arg(long, value_name = "Q1,Q2,...", conflicts_with_all = ["probe", "encode_only"],
+          default_value = "18,24,30,36,42", value_parser = parse_qps)]
+    qps: Qps,
+    /// Directory for the results. It must not exist
+    new_dir: PathBuf,
+    /// Even width
+    width: NonZeroU32,
+    /// Even height
+    height: NonZeroU32,
+    /// Integer or ratio such as 30000/1001
+    #[arg(value_parser = frame_interval)]
+    fps: TimeBase,
+    /// Number of pictures
+    #[arg(value_parser = value_parser!(u32).range(1..))]
+    frames: u32,
+    /// Packed 8-bit I420. Without it a pattern is generated
+    input: Option<PathBuf>,
+}
+
+/// Run a command with the software encoder.
+pub fn run(command: Command) -> Result<()> {
+    match command {
+        Command::Track(args) => track::track(args),
+        Command::Compare(args) => compare(args),
     }
 }
 
-/// Fixed QP points against x264, every stream decoded and measured by FFmpeg.
-fn compare(args: impl Iterator<Item = OsString>) -> Result<()> {
-    let mut args = args.peekable();
-    let high: Option<std::num::NonZeroU8> = if args.next_if(|s| s == "--high").is_some() {
-        Some(
-            args.next()
-                .ok_or("missing slice count")?
-                .to_str()
-                .ok_or("invalid slice count")?
-                .parse()?,
-        )
-    } else {
-        None
-    };
-    let preset = if high.is_some() && args.next_if(|s| s == "--preset").is_some() {
-        let p = args
-            .next()
-            .ok_or("missing preset")?
-            .into_string()
-            .map_err(|_| "invalid preset")?;
-        if !matches!(p.as_str(), "superfast" | "veryfast" | "faster") {
-            return Err("invalid preset".into());
-        }
-        p
-    } else {
-        "veryfast".into()
-    };
-    let direct = args.next_if(|s| s == "--encode-only").is_some();
-    let probe = direct || args.next_if(|s| s == "--probe").is_some();
-    let inter = probe || args.next_if(|s| s == "--inter").is_some();
-    let (profile, tools) = if probe || (inter && args.next_if(|s| s == "--tools").is_some()) {
-        let name = args.next().ok_or("missing tool set")?;
-        coding_tools(name.to_str().ok_or("invalid tool set")?).ok_or("unknown tool set")?
-    } else {
-        Default::default()
-    };
-    if high.is_some() && (!inter || profile == Profile::Baseline) {
+fn compare(args: Compare) -> Result<()> {
+    let Compare {
+        high,
+        preset,
+        new_dir: dir,
+        fps: interval,
+        frames,
+        ..
+    } = args;
+    let direct = args.encode_only.is_some();
+    let single = args.probe.or(args.encode_only);
+    let probe = single.is_some();
+    let inter = args.inter || probe;
+    let (profile, tools) = args.tools.unwrap_or_default();
+    if high.is_some() && profile == Profile::Baseline {
         return Err("High requires a CABAC tool set".into());
     }
-    let qps = if probe {
-        let qp = args.next().ok_or("missing probe QP")?;
-        let qp = qp.to_str().ok_or("invalid QP")?.parse::<u8>()?;
-        if qp > 51 {
-            return Err("QP must be in 0..=51".into());
-        }
-        vec![qp]
-    } else if args.next_if(|s| s == "--qps").is_some() {
-        let list = args.next().ok_or("missing QP list")?;
-        parse_qps(list.to_str().ok_or("invalid QP list")?)?
-    } else {
-        vec![18, 24, 30, 36, 42]
-    };
-    let args = args.collect::<Vec<_>>();
-    if !(5..=6).contains(&args.len()) {
-        return Err(
-            "usage: wmedia_bench enc h264 compare [--high N [--preset PRESET]] [--inter [--tools TOOLS] [--qps Q1,Q2,...] | --probe TOOLS QP | --encode-only TOOLS QP] NEW_DIR WIDTH HEIGHT FPS FRAMES [INPUT.yuv]".into(),
-        );
-    }
-    let num = |i: usize| -> Result<u32> { Ok(args[i].to_str().ok_or("invalid number")?.parse()?) };
+    let qps = single.map_or(args.qps.0, |qp| vec![qp]);
     let size = Video {
-        width: num(1)?.try_into()?,
-        height: num(2)?.try_into()?,
+        width: args.width,
+        height: args.height,
     };
-    let fps = args[3].to_str().ok_or("invalid rate")?;
-    let interval = frame_interval(fps)?;
-    let frames = num(4)?;
-    if frames == 0 {
-        return Err("frame count must be positive".into());
-    }
+    let input = args.input.as_deref();
     // Refuse sizes and rates outside the supported levels before creating files.
     let smallest = H264Config {
         keyframe_interval: Some(1),
         ..H264Config::basic(RateControl::Cqp(26))
     };
     H264Encoder::new(smallest, size, interval, interval)?;
-    let input = args.get(5).map(Path::new);
-    if direct && input.is_none() {
-        return Err("--encode-only requires an I420 input file".into());
-    }
-    let dir = PathBuf::from(&args[0]);
     fs::create_dir(&dir)?;
     let log = File::create(dir.join("run.log"))?;
     let mut run = Run {
@@ -762,7 +766,8 @@ fn compare(args: impl Iterator<Item = OsString>) -> Result<()> {
         let qp = qps[0];
         writeln!(
             run.log,
-            "input={input:?} size={size:?} frames={frames} fps={fps} qp={qp}"
+            "input={input:?} size={size:?} frames={frames} fps={} qp={qp}",
+            fps_text(interval)
         )?;
         let throughput = run.encode(
             RateControl::Cqp(qp),
@@ -856,7 +861,7 @@ mod tests {
 
     #[test]
     fn requires_a_comparable_qp_grid() {
-        assert_eq!(parse_qps("1,22,30,51").unwrap(), [1, 22, 30, 51]);
+        assert_eq!(parse_qps("1,22,30,51").unwrap().0, [1, 22, 30, 51]);
         for list in [
             "0,10,20,30",
             "10,20,30,52",

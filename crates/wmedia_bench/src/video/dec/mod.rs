@@ -1,22 +1,16 @@
 //! Decoder driver for every format, and one module per format.
 //!
-//! * `run STREAM [--threads N] [--output FILE|-]` decodes a stream and prints
-//!   `key=value` lines to stderr. The raw pictures go to `FILE` or stdout.
-//! * `compare STREAM PICTURES [--threads N]` finds the first wrong sample.
-//! * `damage STREAM SEED [--threads N]` damages the stream and only checks
-//!   that decoding goes on.
-//!
 //! `tools/video/dec/decode.py` runs these commands and measures the process.
 pub mod h264;
 
 use crate::Result;
+use clap::{Args, Subcommand};
 use std::{
     error::Error,
-    ffi::OsString,
     fs::File,
     io::{self, BufWriter, Read, Write},
     ops::ControlFlow,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     task::{Wake, Waker},
     thread::Thread,
@@ -355,41 +349,71 @@ fn damage<C: Codec>(stream: &Path, mut seed: u32, threads: usize) -> Result<Repo
     Ok(player.end(start))
 }
 
-fn run<C: Codec>(args: impl IntoIterator<Item = OsString>) -> Result<()> {
-    let usage = "expected run STREAM [--threads N] [--output FILE|-], \
-                 compare STREAM PICTURES [--threads N] or damage STREAM SEED [--threads N]";
-    let (mut words, mut count, mut output) = (Vec::new(), 0, None);
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        if arg == "--threads" {
-            let value = args.next().ok_or(usage)?;
-            count = value.to_str().ok_or(usage)?.parse()?;
-        } else if arg == "--output" {
-            output = Some(args.next().ok_or(usage)?);
-        } else {
-            words.push(arg);
-        }
-    }
-    let words: Vec<_> = words.iter().map(Path::new).collect();
-    let command = words.first().and_then(|w| w.to_str());
-    let report = match (command, &words[..], output) {
-        (Some("run"), &[_, stream], None) => decode::<C>(stream, count, |_| Ok(()))?,
-        (Some("run"), &[_, stream], Some(output)) => {
-            let mut output: BufWriter<Box<dyn Write>> = BufWriter::new(if output == "-" {
-                Box::new(io::stdout())
-            } else {
-                Box::new(File::create(output)?)
-            });
-            let report = decode::<C>(stream, count, |frame| Ok(frame.write(&mut output)?))?;
+/// What to do with a stream.
+#[derive(Subcommand)]
+pub enum Command {
+    /// Decode a stream and print what it took
+    Run {
+        /// What to decode
+        #[command(flatten)]
+        input: Input,
+        /// Write the pictures to this file, or to stdout for "-"
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Compare all pictures with those of another decoder
+    Compare {
+        /// What to decode
+        #[command(flatten)]
+        input: Input,
+        /// Raw pictures in display order
+        pictures: PathBuf,
+    },
+    /// Damage a stream at random. Only a crash or a hang is a failure
+    Damage {
+        /// What to decode
+        #[command(flatten)]
+        input: Input,
+        /// Selects the damage
+        seed: u32,
+    },
+}
+
+/// The stream of a [Command].
+#[derive(Args)]
+pub struct Input {
+    /// Elementary stream
+    stream: PathBuf,
+    /// Threads of the pool, or 0 to decode on the calling thread
+    #[arg(long, default_value_t = 0)]
+    threads: usize,
+}
+
+fn run<C: Codec>(command: Command) -> Result<()> {
+    let report = match command {
+        Command::Run {
+            input,
+            output: None,
+        } => decode::<C>(&input.stream, input.threads, |_| Ok(()))?,
+        Command::Run {
+            input,
+            output: Some(output),
+        } => {
+            let mut output: BufWriter<Box<dyn Write>> =
+                BufWriter::new(if output.as_os_str() == "-" {
+                    Box::new(io::stdout())
+                } else {
+                    Box::new(File::create(output)?)
+                });
+            let write = |frame: &<C::Decoder as Decoder>::Frame| Ok(frame.write(&mut output)?);
+            let report = decode::<C>(&input.stream, input.threads, write)?;
             output.flush()?;
             report
         }
-        (Some("compare"), &[_, stream, pictures], None) => compare::<C>(stream, pictures, count)?,
-        (Some("damage"), &[_, stream, seed], None) => {
-            let seed = seed.to_str().ok_or(usage)?.parse()?;
-            damage::<C>(stream, seed, count)?
+        Command::Compare { input, pictures } => {
+            compare::<C>(&input.stream, &pictures, input.threads)?
         }
-        _ => return Err(usage.into()),
+        Command::Damage { input, seed } => damage::<C>(&input.stream, seed, input.threads)?,
     };
     report.print();
     Ok(())

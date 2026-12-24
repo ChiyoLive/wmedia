@@ -40,8 +40,8 @@ jobs:
       - run: cargo run --locked --release -p wmedia_bench -- enc h264 compare --inter target/p1_smoke 320 180 30 20
       - name: Compare timed and verified High streams
         run: |
-          target/release/wmedia_bench enc h264 compare --high 4 --probe aq 30 target/verified 320 180 30 20 target/p1_smoke/source.yuv
-          target/release/wmedia_bench enc h264 compare --high 4 --encode-only aq 30 target/timed 320 180 30 20 target/p1_smoke/source.yuv
+          target/release/wmedia_bench enc h264 compare --high 4 --probe 30 --tools aq target/verified 320 180 30 20 target/p1_smoke/source.yuv
+          target/release/wmedia_bench enc h264 compare --high 4 --encode-only 30 --tools aq target/timed 320 180 30 20 target/p1_smoke/source.yuv
           cmp target/verified/wmedia_30.264 target/timed/wmedia_30.264
       - name: Check local motion and live bitrate changes
         shell: bash

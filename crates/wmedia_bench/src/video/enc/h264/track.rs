@@ -1,43 +1,73 @@
 //! One point of a track, the unit that tools/video/enc/tracks.py runs and times.
 use super::{DEFAULT_WORKERS, Run, coding_tools, frame_interval};
 use crate::Result;
-use std::{
-    env,
-    ffi::OsString,
-    fs::File,
-    path::{Path, PathBuf},
-};
+use clap::{Args, ValueEnum, value_parser};
+use std::{env, fs::File, path::PathBuf};
 use wmedia_core::{TimeBase, Video};
 use wmedia_h264_enc::{EncodingMode, Profile, RateControl, SearchTuning};
 
-fn track_format(value: &str) -> Result<(u32, u32, TimeBase)> {
+/// Settings of [Command::Track](super::Command::Track).
+#[derive(Args)]
+pub struct Track {
+    mode: Mode,
+    /// Tool set, such as aq-b2-rdo, or a preset, such as live-balanced
+    tools: String,
+    /// Bitrate in bit/s, CRF for recording, or qp=N for the I/P modes
+    point: String,
+    /// 720, 1080 or WIDTHxHEIGHT@FPS
+    #[arg(value_parser = track_format)]
+    format: (u32, u32, TimeBase),
+    /// Number of pictures
+    #[arg(value_parser = value_parser!(u32).range(1..))]
+    frames: u32,
+    /// Packed 8-bit I420
+    input: PathBuf,
+    /// A keyframe every 60 pictures, as in the four-thread archive
+    #[arg(long)]
+    legacy_gop: bool,
+    /// Also write the reconstruction and check every packet
+    #[arg(long)]
+    verify: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Mode {
+    /// No delay, Baseline profile
+    Zero,
+    Live,
+    Recording,
+    /// Single-slice I and P pictures, Baseline profile
+    IpBase,
+    /// Single-slice I and P pictures, higher profiles
+    IpHigh,
+}
+
+fn track_format(value: &str) -> std::result::Result<(u32, u32, TimeBase), String> {
     let (size, fps) = match value {
         "720" => ("1280x720", "60"),
         "1080" => ("1920x1080", "60"),
         _ => value.split_once('@').ok_or("expected WIDTHxHEIGHT@FPS")?,
     };
     let (width, height) = size.split_once('x').ok_or("expected WIDTHxHEIGHT@FPS")?;
-    let (w, h) = (width.parse::<u32>()?, height.parse::<u32>()?);
+    let number = |s: &str| s.parse::<u32>().map_err(|e| e.to_string());
+    let (w, h) = (number(width)?, number(height)?);
     if !(2..=4096).contains(&w) || !(64..=2160).contains(&h) || w % 2 != 0 || h % 2 != 0 {
         return Err("expected even I420 dimensions".into());
     }
     Ok((w, h, frame_interval(fps)?))
 }
 
-pub(super) fn track(mut args: Vec<OsString>) -> Result<()> {
-    let verify = args.len() > 6 && args.last().is_some_and(|v| v == "--verify");
-    if verify {
-        args.pop();
-    }
-    let legacy = args.len() == 7 && args[6] == "--legacy-gop";
-    if args.len() != 6 && !legacy {
-        return Err(
-            "track MODE TOOLS POINT HEIGHT|WIDTHxHEIGHT@FPS FRAMES INPUT [--legacy-gop] [--verify]"
-                .into(),
-        );
-    }
-    let arg = |i: usize| args[i].to_str().ok_or("invalid argument");
-    let preset = arg(1)?;
+pub(super) fn track(args: Track) -> Result<()> {
+    let Track {
+        mode,
+        format: (width, height, interval),
+        frames,
+        legacy_gop: legacy,
+        verify,
+        ..
+    } = args;
+    let preset = args.tools.as_str();
+    let point = args.point.as_str();
     let live_policy = match preset {
         "live-balanced" => Some(SearchTuning::live_balanced()),
         "live-refined" => Some(SearchTuning::live_refined()),
@@ -65,42 +95,34 @@ pub(super) fn track(mut args: Vec<OsString>) -> Result<()> {
         (name, 0)
     };
     let mb_tree = name == "aq-tree";
-    let (mut profile, tools) =
-        coding_tools(if mb_tree { "aq" } else { name }).ok_or("unknown tool set")?;
-    let (width, height, interval) = track_format(arg(3)?)?;
-    let frames = arg(4)?.parse::<u32>()?;
-    if frames == 0 {
-        return Err("invalid geometry or frame count".into());
-    }
-    let ip = matches!(arg(0)?, "ip-base" | "ip-high");
-    if ip && arg(1)? != "modes" {
+    let (mut profile, tools) = coding_tools(if mb_tree { "aq" } else { name })?;
+    let ip = matches!(mode, Mode::IpBase | Mode::IpHigh);
+    if ip && preset != "modes" {
         return Err("single-slice I/P diagnostics require the modes tool set".into());
     }
-    let track = match arg(0)? {
-        "zero" | "ip-base" => {
-            profile = Profile::Baseline;
-            EncodingMode::ZeroLatency
-        }
-        "ip-high" => EncodingMode::ZeroLatency,
-        "live" => EncodingMode::Live,
-        "recording" => EncodingMode::Recording,
-        _ => return Err("unsupported encoding mode".into()),
+    if matches!(mode, Mode::Zero | Mode::IpBase) {
+        profile = Profile::Baseline;
+    }
+    let track = match mode {
+        Mode::Zero | Mode::IpBase | Mode::IpHigh => EncodingMode::ZeroLatency,
+        Mode::Live => EncodingMode::Live,
+        Mode::Recording => EncodingMode::Recording,
     };
     if track != EncodingMode::ZeroLatency && profile == Profile::Baseline {
         return Err("buffered tracks require CABAC".into());
     }
     let mode = match track {
-        EncodingMode::ZeroLatency if ip && arg(2)?.starts_with("qp=") => {
-            RateControl::Cqp(arg(2)?[3..].parse()?)
+        EncodingMode::ZeroLatency if ip && point.starts_with("qp=") => {
+            RateControl::Cqp(point[3..].parse()?)
         }
         EncodingMode::ZeroLatency | EncodingMode::Live => {
-            let bitrate = arg(2)?.parse()?;
+            let bitrate = point.parse()?;
             RateControl::Abr {
                 bitrate,
                 vbv_size: bitrate,
             }
         }
-        EncodingMode::Recording => RateControl::Crf(arg(2)?.parse()?),
+        EncodingMode::Recording => RateControl::Crf(point.parse()?),
     };
     // Consume every override so a misspelling or retired experiment cannot
     // silently produce a benchmark of the defaults.
@@ -890,7 +912,7 @@ pub(super) fn track(mut args: Vec<OsString>) -> Result<()> {
         workers,
         preset: String::new(),
     };
-    let fps = run.encode(mode, "stream.264", Some(Path::new(&args[5])), verify)?;
+    let fps = run.encode(mode, "stream.264", Some(&args.input), verify)?;
     println!("encode_fps={fps:.3}");
     Ok(())
 }
@@ -902,9 +924,18 @@ mod tests {
     #[test]
     fn zero_presets_require_immediate_output() {
         for preset in ["zero-realtime", "zero-fast"] {
-            for mode in ["live", "recording"] {
-                let args = [mode, preset, "24", "720", "120", "unused.yuv"];
-                let err = track(args.into_iter().map(Into::into).collect()).unwrap_err();
+            for mode in [Mode::Live, Mode::Recording] {
+                let args = Track {
+                    mode,
+                    tools: preset.into(),
+                    point: "24".into(),
+                    format: track_format("720").unwrap(),
+                    frames: 120,
+                    input: "unused.yuv".into(),
+                    legacy_gop: false,
+                    verify: false,
+                };
+                let err = track(args).unwrap_err();
                 assert_eq!(
                     err.to_string(),
                     format!("{preset} requires the ZeroLatency track")

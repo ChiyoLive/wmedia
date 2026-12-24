@@ -4,26 +4,31 @@ fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use clap::{
+        Parser,
+        builder::{PossibleValuesParser, TypedValueParser},
+    };
     use std::{
-        env,
         fs::File,
         io::{BufReader, Read},
+        path::PathBuf,
         sync::{Arc, Barrier},
         time::Instant,
     };
     use wmedia_core::{Encoder, FramePool, Output, TimeBase, Timestamp, Video, Yuv420p};
     use wmedia_h264_enc::{H264Config, H264Encoder, Profile, RateControl};
-    let mut args = env::args_os().skip(1);
-    let mut input = BufReader::new(File::open(args.next().ok_or("expected FILE HEIGHT")?)?);
-    let height = args
-        .next()
-        .ok_or("missing height")?
-        .into_string()
-        .map_err(|_| "invalid size")?
-        .parse::<u32>()?;
-    if !matches!(height, 720 | 1080) {
-        return Err("expected 720 or 1080".into());
+
+    /// Compare scoped and pooled scheduling
+    #[derive(Parser)]
+    struct Args {
+        /// Packed I420 with at least 120 frames
+        input: PathBuf,
+        #[arg(value_parser = PossibleValuesParser::new(["720", "1080"]).try_map(|s| s.parse::<u32>()))]
+        height: u32,
     }
+
+    let Args { input, height } = Args::parse();
+    let mut input = BufReader::new(File::open(input)?);
     let width = height * 16 / 9;
     let size = Video {
         width: width.try_into()?,

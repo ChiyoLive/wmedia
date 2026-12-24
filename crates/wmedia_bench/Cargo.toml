@@ -10,6 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
+clap.workspace = true
 wmedia_core.workspace = true
 wmedia_h264.workspace = true
 wmedia_h264_dec.workspace = true

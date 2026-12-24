@@ -1,9 +1,8 @@
 //! Drives the H.264 decoder with raw Annex B streams.
-use super::{Codec, Feature};
+use super::{Codec, Command, Feature};
 use crate::Result;
 use std::{
     collections::VecDeque,
-    ffi::OsString,
     fs::File,
     io::{self, Read},
     path::Path,
@@ -12,9 +11,9 @@ use wmedia_core::{Bytes, Codec as _, CodecParameters};
 use wmedia_h264::{ANNEX_B, AccessUnits, H264};
 use wmedia_h264_dec::{Error, H264Decoder, H264DecoderConfig};
 
-/// Run a command of the [parent module](super) with the arguments after it.
-pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
-    super::run::<Software>(args)
+/// Run a command with the software decoder.
+pub fn run(command: Command) -> Result<()> {
+    super::run::<Software>(command)
 }
 
 struct Software;

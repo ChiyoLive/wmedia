@@ -11,6 +11,13 @@ Changes that break commands, file formats or measuring rules of this harness. It
   | `wmedia_bench --track MODE ...` | `wmedia_bench enc h264 track MODE ...` |
   | `wmedia_bench [--high N] ... NEW_DIR ...` | `wmedia_bench enc h264 compare [--high N] ... NEW_DIR ...` |
 
+- Commands and examples have `--help`, and options can stand anywhere. The tool set of a probe is an option, as for `--inter`.
+
+  | Before | Now |
+  |---|---|
+  | `--probe TOOLS QP` | `--probe QP --tools TOOLS` |
+  | `--encode-only TOOLS QP` | `--encode-only QP --tools TOOLS` |
+
 - Files follow the same order, media, then `enc` or `dec`, then the format.
 
   | Before | Now |

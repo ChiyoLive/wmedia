@@ -9,6 +9,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 bytes = "1"
+clap = { version = "4.6", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 wmedia_core = { version = "0.1.0", path = "crates/wmedia_core" }
 wmedia_dsp = { version = "0.1.0", path = "crates/wmedia_dsp" }
 wmedia_h264 = { version = "0.1.0", path = "crates/wmedia_h264" }

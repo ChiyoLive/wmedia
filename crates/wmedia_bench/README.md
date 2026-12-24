@@ -182,6 +182,8 @@ Timed feedback is diagnostic only. `reduced_search_pictures` counts outputs unde
 
 ## Run
 
+Every command explains its arguments with `--help`. Options can stand before or after the other arguments.
+
 From the repository root, pass a new directory, even width and height, a positive frame rate (integer or ratio such as `30000/1001`) and a frame count. An optional final argument supplies a packed, planar 8-bit I420 file. The harness reads exactly the requested number of frames from the beginning. Otherwise it generates deterministic moving edges, gradients and texture.
 
 ```sh
@@ -193,14 +195,14 @@ The output directory must not already exist. Retained data includes the input, t
 
 ## Inter mode
 
-Place `--inter` before the output directory to enable filtered IDR/P coding with a 60-frame GOP. In this mode x264 uses `--keyint 60 --no-scenecut` and its default loop filter. The other settings, verification, measurements and output files follow the protocol below.
+Use `--inter` to enable filtered IDR/P coding with a 60-frame GOP. In this mode x264 uses `--keyint 60 --no-scenecut` and its default loop filter. The other settings, verification, measurements and output files follow the protocol below.
 
 ```sh
 cargo run --release --locked -p wmedia_bench -- enc h264 compare --inter target/p1_720 1280 720 60 60
 cargo run --release --locked -p wmedia_bench -- enc h264 compare --inter target/p1_1080 1920 1080 60 60
 ```
 
-For a supplementary sweep, place `--qps 18,22,26,30,34` immediately before the output directory. Supply at least four strictly increasing integers from 1 through 51. Keep the default sweep alongside any narrower comparison.
+For a supplementary sweep, use `--qps 18,22,26,30,34`. Supply at least four strictly increasing integers from 1 through 51. Keep the default sweep alongside any narrower comparison.
 
 ## Default intra-only measurement protocol
 
@@ -326,19 +328,19 @@ For each wmedia run, `latency_<qp>.csv` records the frame index, encode time in 
 
 ## Coding tool probes
 
-Use `--probe TOOLS QP` in place of `--inter` for a single wmedia measurement. The probe checks reconstruction with FFmpeg, logs the selected configuration and writes the same metrics without running x264 or fitting a curve. The cumulative settings are `baseline`, `cabac`, `subpel`, `modes` and `aq`.
+Use `--probe QP --tools TOOLS` in place of `--inter` for a single wmedia measurement. The probe checks reconstruction with FFmpeg, logs the selected configuration and writes the same metrics without running x264 or fitting a curve. The cumulative settings are `baseline`, `cabac`, `subpel`, `modes` and `aq`.
 
 Use `--inter --tools TOOLS` for a sweep. The x264 control stays on the original Baseline configuration to isolate changes in wmedia. An optional tool set after the input file selects the same configuration for `soak`.
 
 ```sh
-target/release/wmedia_bench enc h264 compare --probe modes 30 target/modes30 352 288 30 300 foreman.yuv
+target/release/wmedia_bench enc h264 compare --probe 30 --tools modes target/modes30 352 288 30 300 foreman.yuv
 target/release/wmedia_bench enc h264 compare --inter --tools aq target/all-tools 352 288 30 300 foreman.yuv
 cargo run --release --locked -p wmedia_bench --example soak -- target/soak-aq foreman.yuv aq
 ```
 
 ## High profile diagnostics
 
-Prefix `--inter --tools aq` or `--probe aq` with `--high N` for N row slices and an equal x264 thread budget. For sweeps, the optional `--preset superfast|veryfast|faster` immediately after the count selects the external reference. The default is veryfast.
+Combine `--inter --tools aq` or `--probe QP --tools aq` with `--high N` for N row slices and an equal x264 thread budget. For sweeps, the optional `--preset superfast|veryfast|faster` selects the external reference. The default is veryfast.
 
 ```sh
 target/release/wmedia_bench enc h264 compare --high 4 --inter --tools aq --qps 22,27,32,37 target/high 1920 1080 60 120 game1080.yuv
@@ -357,7 +359,7 @@ cargo run --release --locked -p wmedia_bench --example soak -- target/soak-high 
 
 ## Encode-only process timing
 
-Use `--encode-only TOOLS QP` in place of `--probe TOOLS QP` with a packed I420 file. This reads the specified number of frames directly, checks packet timing and flags, writes Annex B and a latency CSV, and prints send-through-receive fps. It skips source staging, reconstruction output, external tools and metrics. Check the output against a separate verified probe before interpreting the timing.
+Use `--encode-only QP` in place of `--probe QP` with a packed I420 file. This reads the specified number of frames directly, checks packet timing and flags, writes Annex B and a latency CSV, and prints send-through-receive fps. It skips source staging, reconstruction output, external tools and metrics. Check the output against a separate verified probe before interpreting the timing.
 
 The [Mac screen driver](tools/video/enc/mac_screen.py) times both command-line processes from launch to exit, including input reads and stream writes. It requires Python 3 and x264 on PATH. Use the six [protocol inputs](research/video/enc/protocols/regression_inputs.md) named `game720.yuv`, `game1080.yuv` and likewise for `camera` and `screen`.
 
