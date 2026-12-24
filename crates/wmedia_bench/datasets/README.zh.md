@@ -1,10 +1,10 @@
 # 编码器公开测试集
 
-[English](README.md) · [原始清单](wmedia-bench.csv) · [生成的锁文件](wmedia-bench.lock.csv) · [验收协议](../research/protocols/tracks_protocol.md)
+[English](README.md) · [原始清单](wmedia-bench.csv) · [生成的锁文件](wmedia-bench.lock.csv) · [验收协议](../research/video/protocols/tracks_protocol.md)
 
-**新素材一律加进 `wmedia-bench.csv`，不要按主题、平台或实验另开 CSV。** 只想测其中几段时，[在运行时挑选](#运行时挑选片段)。
+**新素材一律加进 `wmedia-bench.csv`，不要按主题、平台或实验另开 CSV。** 画面和声音共用这份清单，由 [`media`](#画面与声音) 列说明片段用于哪类测试。 只想测其中几段时，[在运行时挑选](#运行时挑选片段)。
 
-只编辑原始清单。维护者用 `process` 从 `wmedia-bench.csv` 生成同目录的 `wmedia-bench.lock.csv`，两个文件一起评审和提交。前者描述选片与制备规则，后者保留全部 21 列并追加 18 列实测数据。版本由 Git 管理。仓库不收录视频、私有录像、本地路径或任意下载 URL。
+只编辑原始清单。维护者用 `process` 从 `wmedia-bench.csv` 生成同目录的 `wmedia-bench.lock.csv`，两个文件一起评审和提交。前者描述选片与制备规则，后者保留全部 22 列并追加 22 列实测数据。版本由 Git 管理。仓库不收录视频、私有录像、本地路径或任意下载 URL。
 
 ## 使用已有锁文件
 
@@ -22,12 +22,27 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 ```
 
 - 默认使用本目录的两个文件。本地试验时也可在子命令后传自定义清单路径，消费命令可直接传 `path/name.lock.csv`，旁边须有 `name.csv`。脚本先核对整份清单和锁文件，拒绝缺行、旧参数、旧分析版本和跨集合泄漏。
-- 支持 `--split`、`--provider`、`--source-quality`、`--category`、`--content-id` 和 `--clip`。同一条件可重复，取并集，不同条件取交集。省略条件会选择全部片段，包括 YouTube 长录像。即使只取几秒，首次也需下载完整视频流，建议先用 `report` 检查选片。
+- 支持 `--split`、`--media`、`--provider`、`--source-quality`、`--category`、`--content-id` 和 `--clip`。同一条件可重复，取并集，不同条件取交集。`--media video` 和 `--media audio` 都包含标为 `both` 的片段，这个选项只能写一次。省略条件会选择全部片段，包括 YouTube 长录像。即使只取几秒，首次也需下载完整视频流，建议先用 `report` 检查选片。
 - `sync` 下载缺少的版本，制备缺少的输入，检查源与像素哈希。相同下载版本跨片段共用。只有 `sync` 和 `process` 会联网。`verify` 离线复核本机的源文件及最终像素。哈希不符就停止，不会更新锁文件。
-- `process`、`sync` 和 `verify` 优先使用 `--root PATH`，其次读取环境变量 `WMEDIA_CORPUS_DIR`，未设置或为空时使用 `~/.cache/wmedia/corpus/`。默认缓存可在不同工作区间共享，`cargo clean` 不会清除它。原视频在 `sources/`，制备结果在 `clips/<pixel_sha256>/<clip_id>.yuv`。
+- `process`、`sync` 和 `verify` 优先使用 `--root PATH`，其次读取环境变量 `WMEDIA_CORPUS_DIR`，未设置或为空时使用 `~/.cache/wmedia/corpus/`。默认缓存可在不同工作区间共享，`cargo clean` 不会清除它。原视频在 `sources/`，制备结果在 `clips/<pixel_sha256>/<clip_id>.yuv` 或 `clips/<audio_sha256>/<clip_id>.f32`。
 - 切换目录不会自动迁移文件。要复用旧缓存，可将 `target/corpus/public-v1/` 下的 `sources/` 和 `clips/` 一起复制到新目录，或用 `--root target/corpus/public-v1` 继续使用原目录。
 
-当前锁定 62 个片段，覆盖 49 个独立作品。完整同步约需 25 GB 源文件空间和 39 GB 制备空间。
+当前锁定 73 个片段，覆盖 59 个独立作品，其中 62 个有画面，11 个只有声音。完整同步约需 25 GB 源文件空间和 39 GB 制备空间，只同步声音约需 0.5 GB。
+
+## 画面与声音
+
+| `media` | 制备结果 | 使用者 |
+|---|---|---|
+| `video` | yuv420p 画面 | 视频工具 |
+| `audio` | 48 kHz 立体声交错 32 位浮点 | [tools/audio](../tools/audio/) |
+| `both` | 两种文件都有，对应同一段时间 | 两类工具，以及音画同步测试 |
+
+- 视频工具跳过 `audio` 片段，音频工具跳过 `video` 片段。测同步的工具只取 `both`。
+- `audio` 片段的 `sample_fps`、`crop`、`rotate`、`scale`、`width`、`height`、`fps` 和 `pixel_format` 留空。`frame_count` 按 48 kHz 计每声道样本数，20 秒就是 `960000`。
+- `both` 片段的 `start_time_ms` 和 `frame_count` 仍按视频理解。不管文件里哪条流先开始，第一个样本都对应选中的第一帧，开头缺少的声音补静音。`sample_fps` 必须留空。
+- 声音取第一条音频流，支持单声道和立体声。单声道会复制到两个声道，每个声道低 3 dB。重采样用整数运算，哈希不受 CPU 影响。已经是 48 kHz 立体声的声音保持原样。
+- 测音质需要 `original` 或 `lossless` 来源。只凭 FLAC 格式不能证明无损。如果高频在某处突然截断，常见于 16 kHz 附近，说明它多半由 MP3 或 AAC 转来。`both` 片段的 `source_quality` 描述的是画面。
+- 目前还没有音画同步测试，也没有标为 `both` 的片段，规范已经为它们留好位置。
 
 ## 运行时挑选片段
 
@@ -48,7 +63,7 @@ python3 "$B/tools/join_quality.py" "$R" --mode live --clip shields --clip ducks
 
 ### 长片段
 
-名字以 `-long` 结尾的 7 段各取约 16 秒连续画面，每段至少覆盖 8 个直播周期或 4 个录制周期。它们来自开发集中已有短片段的录像，与短片段不重叠。共增加 5,200 帧，没有新增独立作品。编码器只在开始时启动一次，末尾排空一次。详见[关键帧间隔规则](../research/protocols/tracks_protocol.md#keyframe-intervals)。
+名字以 `-long` 结尾的 7 段各取约 16 秒连续画面，每段至少覆盖 8 个直播周期或 4 个录制周期。它们来自开发集中已有短片段的录像，与短片段不重叠。共增加 5,200 帧，没有新增独立作品。编码器只在开始时启动一次，末尾排空一次。详见[关键帧间隔规则](../research/video/protocols/tracks_protocol.md#keyframe-intervals)。
 
 | 原始帧率 | 每段帧数 | 片段 |
 |---|---:|---|
@@ -69,27 +84,45 @@ python3 "$B/tools/join_quality.py" "$R" --mode live --clip shields --clip ducks
 - [Riverbed](https://media.xiph.org/video/aomctc/test_set/a2_2k/Riverbed_1920x1080p25_Copyright.txt)，来源 Taurus Media Technik，1080p25。来源说明列为无版权和使用限制。
 - [World Cup](https://media.xiph.org/video/aomctc/test_set/a2_2k/WorldCup_1920x1080_30p_Copyright.txt)，作者 James Leslie Skinner，1080p30，[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。来源说明两次标明 BY-SA，所附链接却指向 BY。这里按注明的 BY-SA 记录。
 
+### 声音片段
+
+长录音按 20 秒分格，取最响的一格。`tears-dialogue` 改取一段电影对白，乐器采样从头开始取。所有片段都在运行编码器之前选定。
+
+| 分组 | 片段 |
+|---|---|
+| dev | sintel-sound、bunny-sound、goldberg-piano、flag-nebula、triangle-roll、harpsichord |
+| validation | tears-sound、tears-dialogue、beethoven-quartet、los-polacos、tambourine-roll |
+
+- [Sintel](https://durian.blender.org/)、[Big Buck Bunny](https://peach.blender.org/) 和 [Tears of Steel](https://mango.blender.org/)，© Blender Foundation，声轨来自 [media.xiph.org](https://media.xiph.org/)，[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。
+- [Open Goldberg Variations](https://archive.org/details/OpenGoldbergVariations) 第 1 变奏，Kimiko Ishizaka 演奏，[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)。
+- [Flag Nebula](https://archive.org/details/AdhesionNewFolder)，作者 Adhesion，专辑 New Folder，[CC BY 2.5](https://creativecommons.org/licenses/by/2.5/)。
+- [Los Polacos](https://archive.org/details/OrquestaDePerros-RolesYOficios)，作者 Orquesta de Perros，专辑 Roles y Oficios，[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。
+- 贝多芬第 6 号弦乐四重奏第一乐章，Musopen String Quartet 演奏，来自 [Musopen 合集](https://archive.org/details/MusopenCollectionAsFlac)，公有领域。
+- 三角铁、羽管键琴和铃鼓来自 [Versilian Community Sample Library](https://github.com/sgossner/VCSL)，CC0 1.0。
+
+目前还没有声音无损的游戏录像，暂时用电影里的响亮场面代替。
+
 ## 选片与隔离
 
-[冻结评测](../research/mac/acceptance.md#what-the-held-out-set-showed)已使用 8 条验证素材对比 ZeroLatency 和 Live。复核时请使用存档数据，后续实验的媒体操作限定在 `--split dev` 或 `--split regression`。6 条最终测试素材继续封存，等 Recording 迭代完成后再开启。
+[冻结评测](../research/video/mac/acceptance.md#what-the-held-out-set-showed)已使用 8 条验证素材对比 ZeroLatency 和 Live。复核时请使用存档数据，后续实验的媒体操作限定在 `--split dev` 或 `--split regression`。6 条最终测试素材继续封存，等 Recording 迭代完成后再开启。
 
 | 分组 | 内容 | 用途 |
 |---|---|---|
-| regression | Foreman、SuperTux、维基编辑各两档，另有两个 YouTube 作品各两档 | 允许调参，保留[原六个输入的验收规则](../research/protocols/regression_inputs.md)，平台转码单独报告 |
+| regression | Foreman、SuperTux、维基编辑各两档，另有两个 YouTube 作品各两档 | 允许调参，保留[原六个输入的验收规则](../research/video/protocols/regression_inputs.md)，平台转码单独报告 |
 | dev | 游戏、动画、真人节目、主播合成和虚拟主播 | 试算法和扫参数 |
 | validation | DOTA2、Euro Truck Simulator 2、Life、Debugging、MountainBike、TreesAndGrass、星之翼、Pukey Goddess Shot Trick | 比较少量候选方案 |
 | test | Minecraft、Witcher 3、Sniper、Spreadsheet、Slides1、WalkingInStreet | 固定发布候选方案后，每版只评估一次 |
 
 先分作品，再选录像和时间窗。三个编码模式共用分组。一个 `content_id` 只能进入一个 `split`，如不同作者的 Minecraft 录像都使用 `minecraft`。一次录制或原视频用一个 `group_id`，包括跨站转载、重编码、不同时间窗、裁剪和分辨率变体。每个具体测量使用不同的 `clip_id`。脚本检查 ID 和相同哈希，作品关联与剪辑版仍需人工核对。
 
-变体不增加独立来源数。原生、变换、平台转码逐片分开报告。看过测试成绩并据此调参的作品退出后续留出集。制备和内容分析不运行被测编码器。[候选调查](../research/protocols/source_shortlist.md)记录最初提案，实际选段以已锁定的清单为准。
+变体不增加独立来源数。原生、变换、平台转码逐片分开报告。看过测试成绩并据此调参的作品退出后续留出集。制备和内容分析不运行被测编码器。[候选调查](../research/video/protocols/source_shortlist.md)记录最初提案，实际选段以已锁定的清单为准。
 
 ### 片段长度
 
 按测量目的选长度。`split` 决定能否用于调参，和长度无关。
 
 - 固定回归和快速筛选保留 120 帧。60 fps 下为 2 秒，30 fps 下为 4 秒。AOM 短序列也保留原窗口，不用循环或补帧延长。
-- 持续码率控制使用 [10–30 秒连续直播画面](../research/protocols/public_inputs.md)。开发集中有几段取 600 帧，60 fps 下为 10 秒，30 fps 下为 20 秒。用 `--frames 600` 一次送完，启动和排空各计一次。更长的场景切换或码率阶跃实验可以另取长窗，沿用同一作品的分组。
+- 持续码率控制使用 [10–30 秒连续直播画面](../research/video/protocols/public_inputs.md)。开发集中有几段取 600 帧，60 fps 下为 10 秒，30 fps 下为 20 秒。用 `--frames 600` 一次送完，启动和排空各计一次。更长的场景切换或码率阶跃实验可以另取长窗，沿用同一作品的分组。
 - 编码和测量沿用锁定的回放帧率。`omuomu` 使用 `--format 1280x720@25`，`ikiru` 和 `quizknock` 使用 `--format 1920x1080@30000/1001`。不同帧率和时长分开报告。
 
 600 帧的开发片段覆盖驾驶和 Apex 直播剪辑（`shaka-driving`、`shaka-apex`）、虚拟主播游戏合成（`requiem`）和低运动杂谈（`ohka-art`）。前两段由同一位主播录制，均留在开发集。`pukey-goddess` 留作验证，使用不同的主播和画面布局。
@@ -99,10 +132,11 @@ python3 "$B/tools/join_quality.py" "$R" --mode live --clip shields --clip ducks
 | 字段 | 约定 |
 |---|---|
 | `clip_id`、`group_id`、`content_id`、`split` | 片段、录制、作品、分组。ID 使用小写字母、数字、短横线或下划线 |
-| `category`、`tags` | 主类为 game、camera、screen、animation、cgi、avatar、composite 或 synthetic。可选标签用分号分隔，如 `hud;text`，仅用于分析 |
+| `media` | `video`、`audio` 或 `both`，见[画面与声音](#画面与声音) |
+| `category`、`tags` | 有画面的片段，主类为 game、camera、screen、animation、cgi、avatar、composite 或 synthetic。`audio` 片段的主类为 music、speech、percussion、game、composite 或 synthetic。可选标签用分号分隔，如 `hud;text`，仅用于分析 |
 | `provider`、`source_id`、`format_id` | 按下表指定来源，只有 YouTube 必填单一数字版本号 |
 | `license`、`source_quality` | 来源许可标识，未确认填 `unknown`。按压缩历史标注质量，详见下文 |
-| `start_time_ms`、`frame_count` | 起始毫秒和连续帧数。原生取帧以视频第一帧为时间原点，忽略音轨提前量。首帧序号为起始秒数乘采样帧率后向上取整，帧数不足则拒绝 |
+| `start_time_ms`、`frame_count` | 起始毫秒和连续帧数。原生取帧以视频第一帧为时间原点，忽略音轨提前量。首帧序号为起始秒数乘采样帧率后向上取整，帧数不足则拒绝。`audio` 片段从第一个样本算起 |
 | `sample_fps`、`fps` | 前者留空时严格匹配原生帧率。显式填写时先按指定帧率重采样再取片。后者为编码回放帧率。均支持有理数 |
 | `crop`、`rotate`、`scale` | 按源图左上角裁剪 `x:y:宽:高`（可空，四项均为偶数），再顺时针旋转 0、90、180 或 270 度，最后按目标尺寸缩放。算法为 none、lanczos、bilinear 或 bicubic |
 | `width`、`height`、`pixel_format` | 最终编码输入。逐行 yuv420p，宽高均为至少 4 的偶数。关闭自动旋转，`scale=none` 时尺寸须与变换后相同 |
@@ -115,6 +149,11 @@ python3 "$B/tools/join_quality.py" "$R" --mode live --clip shields --clip ducks
 | wikimedia | Commons 原始文件名，如 [SuperTux_level_1_all_coins_run.webm](https://commons.wikimedia.org/wiki/File:SuperTux_level_1_all_coins_run.webm) 或 [Editing_a_table_using_the_visual_editor.webm](https://commons.wikimedia.org/wiki/File:Editing_a_table_using_the_visual_editor.webm) |
 | aom | [归档](https://media.xiph.org/video/aomctc/test_set/)相对路径，如 `b1_syn/DOTA2_1920x1080_60_8bit_420.y4m` |
 | youtube | 11 位视频 ID，如 `HiV4mL3h-eg` |
+| xiph-film | [media.xiph.org](https://media.xiph.org/) 上开放电影的声音，如 `sintel/sintel-master-st.flac` |
+| archive | [Internet Archive](https://archive.org/) 的条目和文件，FLAC 或 WAV。许可由上传者填写，须确认上传者就是作者或厂牌 |
+| vcsl | [Versilian Community Sample Library](https://github.com/sgossner/VCSL) 中的 WAV 路径，固定到一个提交 |
+
+Commons 标题也可以用 `.flac` 或 `.wav` 结尾。
 
 ## 更新锁文件
 
@@ -133,6 +172,8 @@ uv run --no-sync python "$C" check
 | 生成字段 | 计算方式 |
 |---|---|
 | `source_sha256`、`pixel_sha256` | 完整下载文件和最终所有帧紧密排列的 Y、U、V 字节的 SHA-256 |
+| `audio_sha256` | 制备后声音的 SHA-256 |
+| `source_audio_codec`、`source_sample_rate`、`source_channels` | ffprobe 第一条音频流的编码、采样率和声道数 |
 | `source_width`、`source_height`、`source_fps`、`source_codec`、`source_pixel_format`、`source_bitrate` | ffprobe 第一条视频流的原始尺寸、平均帧率、编码、像素格式和比特率（bit/s，未知留空） |
 | `si_mean`、`si_p95`、`ti_mean`、`ti_p95` | FFmpeg siti 逐帧值的均值和最近秩 P95。TI 排除首帧。单帧时 TI 与重复率为零 |
 | `edge_density` | 亮度平面 Sobel 响应至少为 64 的像素占比 |
@@ -142,9 +183,9 @@ uv run --no-sync python "$C" check
 
 内容特征均针对最终编码输入，按原始亮度码值分析，不扩展范围。SI/TI 参考 [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications)，采用 [FFmpeg 滤镜](https://ffmpeg.org/ffmpeg-filters.html#siti)的实现，仅用于选片，跨尺寸或帧率应分开解读。
 
-[tracks.py](../research/protocols/public_inputs.md#measuring-supplemental-inputs) 要求至少 41 帧。三个模式均支持 `--format 宽x高@帧率`，帧率传整数或精确分数，`--frames` 传锁定的帧数。ZeroLatency 的原六个回归输入仍可省略 `--format`。其他尺寸或帧率需要重新编译支持原生规格的 OpenH264 对照程序。
+[tracks.py](../research/video/protocols/public_inputs.md#measuring-supplemental-inputs) 要求至少 41 帧。三个模式均支持 `--format 宽x高@帧率`，帧率传整数或精确分数，`--frames` 传锁定的帧数。ZeroLatency 的原六个回归输入仍可省略 `--format`。其他尺寸或帧率需要重新编译支持原生规格的 OpenH264 对照程序。
 
-[整组开发集复测](../research/mac/acceptance.md#history)可直接传 `--split dev`，省去逐条指定文件、尺寸、帧率和帧数。驱动会核对清单和锁文件，逐条校验已制备像素的哈希，再使用锁定的帧率和帧数。这个命令不会下载素材。自定义缓存目录沿用 `--root` 或 `WMEDIA_CORPUS_DIR`。加上 `--keep-going` 可在单个测量点失败后继续，错误记录在标准错误流中，整组结束时返回非零退出码。
+[整组开发集复测](../research/video/mac/acceptance.md#history)可直接传 `--split dev`，省去逐条指定文件、尺寸、帧率和帧数。驱动会核对清单和锁文件，逐条校验已制备像素的哈希，再使用锁定的帧率和帧数。这个命令不会下载素材。自定义缓存目录沿用 `--root` 或 `WMEDIA_CORPUS_DIR`。加上 `--keep-going` 可在单个测量点失败后继续，错误记录在标准错误流中，整组结束时返回非零退出码。
 
 ```sh
 uv run python crates/wmedia_bench/tools/tracks.py live quality --split dev --tools aq-tree-b-rdo-angles --keep-going > live.csv 2> live.log

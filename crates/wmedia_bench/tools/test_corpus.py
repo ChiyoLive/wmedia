@@ -1,8 +1,10 @@
 """Offline tests for the public dataset manager."""
+import array
 import csv
 import io
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,7 +13,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import corpus
-from corpus_manifest import DEFAULT, FIELDS, LOCK_FIELDS, interval, load, rate, source_url
+from corpus_manifest import (DEFAULT, FIELDS, LOCK_FIELDS, VIDEO_FIELDS, interval, load, rate, samples,
+                             source_url)
 
 
 class CorpusTests(unittest.TestCase):
@@ -22,6 +25,9 @@ class CorpusTests(unittest.TestCase):
         self.row = dict(load(DEFAULT)["aom-life"], width="4", height="4",
                         start_time_ms="100", frame_count="45")
         self.youtube = load(DEFAULT)["circus-720"]
+        self.sound = dict(self.row, **dict.fromkeys(VIDEO_FIELDS, ""), clip_id="sound", group_id="sound",
+                          content_id="sound", media="audio", category="music", provider="xiph-film",
+                          source_id="sintel/sintel-master-st.flac", start_time_ms="250", frame_count="24000")
 
     def manifest(self, *rows, locked=False):
         path = self.root / ("draft.lock.csv" if locked else "draft.csv")
@@ -81,9 +87,9 @@ class CorpusTests(unittest.TestCase):
         main = load(DEFAULT)
         locked = load(DEFAULT.with_suffix(".lock.csv"), locked=True)
         corpus.check_pair(main, locked)
-        self.assertEqual(len(FIELDS), 21)
-        self.assertEqual(len(LOCK_FIELDS), 39)
-        self.assertEqual({r["provider"] for r in main.values()}, {"xiph", "wikimedia", "aom", "youtube"})
+        self.assertEqual(len(FIELDS), 22)
+        self.assertEqual(len(LOCK_FIELDS), 44)
+        self.assertEqual({r["provider"] for r in main.values()}, {"xiph", "wikimedia", "aom", "youtube", "xiph-film", "archive", "vcsl"})
         self.assertEqual(source_url(main["camera720"]),
                          "https://media.xiph.org/video/derf/y4m/foreman_cif.y4m")
         self.assertEqual(source_url(main["game1080"]),
@@ -306,6 +312,98 @@ class CorpusTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), bytes(expected))
         scaled = dict(row, rotate="90", scale="lanczos", width="8", height="16")
         self.assertEqual(len(corpus.prepare(scaled, self.root)), 64)
+
+
+    def test_media_decides_which_fields_apply(self):
+        self.manifest(self.row, self.sound)
+        for row in (dict(self.row, media=""), dict(self.row, media="av"), dict(self.row, category="music"),
+                    dict(self.row, media="both", sample_fps="30"), dict(self.sound, category="camera"),
+                    dict(self.sound, fps="30"), dict(self.sound, media="both"), dict(self.sound, media="video"),
+                    dict(self.sound, frame_count="0")):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                self.manifest(row)
+
+    def test_sound_windows_count_samples_or_follow_the_pictures(self):
+        self.assertEqual(samples(self.sound), (12_000, 36_000))
+        self.assertEqual(samples(dict(self.sound, start_time_ms="1", frame_count="1")), (48, 49))
+        both = dict(self.row, media="both", fps="30000/1001", start_time_ms="1000", frame_count="30")
+        self.assertEqual(interval(both), (30, 60))
+        self.assertEqual(samples(both), (48_048, 96_096))
+
+    def test_sound_sources(self):
+        for provider, source, url in [
+            ("xiph-film", "BBB/BigBuckBunny-stereo.flac", "https://media.xiph.org/BBB/BigBuckBunny-stereo.flac"),
+            ("archive", "item/Some folder/02 - Take (1)..flac",
+             "https://archive.org/download/item/Some%20folder/02%20-%20Take%20%281%29..flac"),
+        ]:
+            self.assertEqual(source_url(dict(self.sound, provider=provider, source_id=source)), url)
+        vcsl = source_url(dict(self.sound, provider="vcsl", source_id="Zithers/Harpsichord, French/A#0.wav"))
+        self.assertRegex(vcsl, r"/VCSL/[0-9a-f]{40}/Zithers/Harpsichord%2C%20French/A%230\.wav$")
+        for provider, source in [("archive", "item/../x.flac"), ("archive", "x.flac"), ("archive", "item/x.mp3"),
+                                 ("archive", "item/x?y.flac"), ("vcsl", "../x.wav"), ("xiph-film", "other/x.flac")]:
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                source_url(dict(self.sound, provider=provider, source_id=source))
+
+    def make(self, row, *args):
+        """Create a cached source with FFmpeg instead of downloading it."""
+        source = corpus.source_path(row, self.root)
+        source.parent.mkdir(parents=True)
+        subprocess.run(["ffmpeg", "-v", "error", *args, source], check=True)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    def test_sound_is_locked_verified_and_kept_out_of_video_tests(self):
+        self.make(self.sound, "-f", "lavfi", "-i", "sine=1000:r=44100:d=1", "-ac", "1", "-f", "flac")
+        self.manifest(self.sound)
+        lock = self.root / "draft.lock.csv"
+        self.cli("process", str(self.root / "draft.csv"))
+        row = load(lock, locked=True)["sound"]
+        self.assertEqual((row["source_audio_codec"], row["source_sample_rate"], row["source_channels"]),
+                         ("flac", "44100", "1"))
+        self.assertEqual((row["pixel_sha256"], row["si_mean"]), ("", ""))
+        path = corpus.audio_path(row, self.root)
+        pcm = array.array("f", path.read_bytes())
+        self.assertEqual(len(pcm), 48_000)
+        self.assertEqual(pcm[::2], pcm[1::2])
+        crossings = sum(a < 0 <= b for a, b in zip(pcm[::2], pcm[2::2]))
+        self.assertAlmostEqual(crossings, 500, delta=1)
+        self.assertIn("media audio=1", self.cli("report", str(lock)))
+        self.cli("verify", str(lock), "--media", "audio")
+        self.cli("verify", str(lock), "--media", "video", fails=True)
+        path.unlink()
+        self.cli("sync", str(lock))
+        path.write_bytes(bytes(24_000 * 8))
+        self.cli("verify", str(lock), fails=True)
+        for change in (dict(audio_sha256=""), dict(source_channels="6"), dict(luma_mean="1.0"),
+                       dict(source_sample_rate="0")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.manifest(dict(row, **change), locked=True)
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            corpus.prepare_audio(dict(self.sound, frame_count="48000"), self.root)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    def test_both_keeps_sound_and_picture_aligned(self):
+        """White pictures and a tone both last from 1.0 s to 1.2 s, whichever stream starts first."""
+        row = dict(self.row, clip_id="both", media="both", provider="wikimedia", source_id="both.webm",
+                   width="64", height="64", start_time_ms="500", frame_count="30", fps="30")
+        for name, video, audio in (("sound late", 0, .1), ("picture late", .1, 0)):
+            row = dict(row, source_id=name.replace(" ", "_") + ".webm", clip_id=name.replace(" ", "-"))
+            picture = "color=black:s=64x64:r=30:d=2,geq=lum='if(between(N,30,35),235,16)':cb=128:cr=128"
+            tone = f"aevalsrc='if(between(t,{1 + video - audio},{1.2 + video - audio}),0.5*sin(6283*t),0)':s=48000:d=2"
+            with self.subTest(name):
+                self.make(row, "-itsoffset", str(video), "-f", "lavfi", "-i", picture, "-itsoffset", str(audio),
+                          "-f", "lavfi", "-i", tone, "-map", "0:v", "-map", "1:a", "-c:v", "ffv1",
+                          "-pix_fmt", "yuv420p", "-c:a", "flac", "-f", "matroska")
+                pinned = corpus.process(row, self.root)
+                size = 64 * 64 * 3 // 2
+                yuv = corpus.clip_path(pinned, self.root).read_bytes()
+                white = [i for i in range(30) if yuv[i * size] > 128]
+                pcm = array.array("f", corpus.audio_path(pinned, self.root).read_bytes())[::2]
+                loud = [i for i, v in enumerate(pcm) if abs(v) > .1]
+                self.assertEqual(len(pcm), 48_000)
+                self.assertEqual((white[0], white[-1]), (15, 20))
+                # One millisecond is the resolution of Matroska timestamps.
+                self.assertAlmostEqual(loud[0] / 48, 500, delta=1.5)
+                self.assertAlmostEqual(loud[-1] / 48, 700, delta=1.5)
 
 
 if __name__ == "__main__":

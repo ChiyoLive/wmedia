@@ -1,8 +1,8 @@
 use crate::{flv, mp4};
 use std::sync::Arc;
+use wmedia_aac::{Aac, AudioSpecificConfig};
 use wmedia_core::{
-    Audio, Bytes, CodecId, CodecParameters, FramingId, Packet, Rounding, StreamDesc, TimeBase,
-    Timestamp, Video,
+    Audio, Bytes, CodecId, FramingId, Packet, Rounding, StreamDesc, TimeBase, Timestamp, Video,
 };
 use wmedia_h264::avc::AvcConfig;
 
@@ -42,28 +42,19 @@ impl std::fmt::Display for MuxError {
 }
 impl std::error::Error for MuxError {}
 
-/// Describe raw AAC-LC access units of 1024 samples with a two-byte
-/// AudioSpecificConfig. Timestamps count samples in the common source epoch.
-pub fn aac_lc(media: Audio) -> Result<Arc<StreamDesc<Audio>>, MuxError> {
-    let rate = media.sample_rate.get();
-    let index = match rate {
-        48000 => 3,
-        44100 => 4,
-        _ => return Err(MuxError::Unsupported),
-    };
-    if media.channels.get() > 2 {
-        return Err(MuxError::Unsupported);
+// The sample entries and FLV tags are written for these streams only.
+fn check_audio(stream: &StreamDesc<Audio>) -> Result<(), MuxError> {
+    let media = stream.media;
+    let config = AudioSpecificConfig::lc(media).map_err(|_| MuxError::Unsupported)?;
+    let time_base = TimeBase::from_sample_rate(media.sample_rate);
+    if matches!(media.sample_rate.get(), 44_100 | 48_000)
+        && media.channels.get() <= 2
+        && *stream == *StreamDesc::for_codec::<Aac>(&config, time_base)
+    {
+        Ok(())
+    } else {
+        Err(MuxError::Unsupported)
     }
-    let config = 0x1000u16 | index << 7 | (media.channels.get() as u16) << 3;
-    Ok(Arc::new(StreamDesc {
-        media,
-        time_base: TimeBase::from_sample_rate(media.sample_rate),
-        codec: CodecParameters {
-            codec: CodecId("aac"),
-            framing: FramingId("aac/raw"),
-            init_data: Bytes::copy_from_slice(&config.to_be_bytes()),
-        },
-    }))
 }
 
 struct Started {
@@ -95,10 +86,8 @@ fn stamp<M>(pkt: &Packet<M>) -> Result<i64, MuxError> {
 impl Recording {
     /// Wait for an AVC IDR, optionally declaring a raw AAC-LC track up front.
     pub fn new(kind: Container, audio: Option<Arc<StreamDesc<Audio>>>) -> Result<Self, MuxError> {
-        if let Some(a) = &audio
-            && *a != aac_lc(a.media)?
-        {
-            return Err(MuxError::Unsupported);
+        if let Some(audio) = &audio {
+            check_audio(audio)?;
         }
         Ok(Self {
             kind,
@@ -173,14 +162,15 @@ impl Recording {
                 }
                 let avc =
                     AvcConfig::new(&stream.codec.init_data).map_err(|_| MuxError::Unsupported)?;
-                if avc.info().size != stream.media {
+                if avc.sps().size() != Some(stream.media) {
                     return Err(MuxError::Unsupported);
                 }
                 let config = avc.record();
                 if self.kind == Container::Flv {
                     out = flv::header(&config, self.audio.as_deref())?;
                 }
-                (Some(avc), mp4::avc_entry(stream.media, &config)?)
+                let entry = mp4::avc_entry(stream.media, &config, avc.sps().color())?;
+                (Some(avc), entry)
             };
             let movie = mp4::Movie::new(stream, &entry, self.audio.as_deref())?;
             if self.kind != Container::Flv {
@@ -213,7 +203,7 @@ impl Recording {
             None => state
                 .avc
                 .as_ref()
-                .and_then(|avc| avc.info().interval)
+                .and_then(|avc| avc.sps().interval())
                 .and_then(|interval| {
                     let unit = TimeBase::new(1, d)?;
                     u32::try_from(interval.rescale(1, unit, Rounding::Nearest)?).ok()
@@ -248,6 +238,8 @@ impl Recording {
 
     /// Ignore preroll and whole AAC units beginning before the first IDR.
     /// Keep the offset of the first retained sample instead of zeroing it independently.
+    /// A gap or a small overlap between units moves the next one. Flat MP4
+    /// stores it in the duration of the earlier unit.
     pub fn audio(&mut self, pkt: &Packet<Audio>) -> Result<Bytes, MuxError> {
         let Some(state) = &mut self.state else {
             return Ok(Bytes::new());

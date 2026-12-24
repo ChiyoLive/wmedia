@@ -4,21 +4,23 @@ use std::{
     process::{Command, Stdio},
     sync::Arc,
 };
+use wmedia_aac::{Aac, AudioSpecificConfig};
 use wmedia_core::{
-    Audio, Bytes, Encoder, FramePool, Output, Packet, PacketFlags, PacketTiming, StreamDesc,
-    TimeBase, Timestamp, Video,
+    Audio, Bytes, ColorTags, Encoder, FramePool, Output, Packet, PacketFlags, PacketTiming,
+    StreamDesc, TimeBase, Timestamp, Video,
 };
-use wmedia_format::{Container, MuxError, Recording, aac_lc};
-use wmedia_h264_enc::{H264Encoder, RateControl};
+use wmedia_format::{Container, MuxError, Recording};
+use wmedia_h264_enc::{H264Config, H264Encoder, RateControl};
 
 const KINDS: [Container; 3] = [Container::FragmentedMp4, Container::Mp4, Container::Flv];
 
 fn audio() -> Arc<StreamDesc<Audio>> {
-    aac_lc(Audio {
+    let media = Audio {
         sample_rate: 48000.try_into().unwrap(),
         channels: 2.try_into().unwrap(),
-    })
-    .unwrap()
+    };
+    let config = AudioSpecificConfig::lc(media).unwrap();
+    StreamDesc::for_codec::<Aac>(&config, TimeBase::from_sample_rate(media.sample_rate))
 }
 
 fn silence(desc: &Arc<StreamDesc<Audio>>, pts: i64) -> Packet<Audio> {
@@ -43,8 +45,16 @@ fn timeline(kind: Container, rate: RateControl) -> Vec<u8> {
         height: 34.try_into().unwrap(),
     };
     let interval = TimeBase::new(1, 30).unwrap();
-    let mut enc =
-        H264Encoder::live(size, interval, TimeBase::new(1, 90000).unwrap(), 60, rate).unwrap();
+    let mut enc = H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(60),
+            ..H264Config::basic(rate)
+        },
+        size,
+        interval,
+        TimeBase::new(1, 90000).unwrap(),
+    )
+    .unwrap();
     let mut pool = FramePool::new(size, 1).unwrap();
     let mut live = Recording::new(Container::Flv, None).unwrap();
     let audio = audio();
@@ -239,7 +249,7 @@ fn playback_with_vbv_and_filler() {
         Container::FragmentedMp4,
         RateControl::Cbr {
             bitrate: 1_200_000,
-            vbv_buffer: 1_200_000,
+            vbv_size: 1_200_000,
         },
     );
     assert!(
@@ -256,7 +266,16 @@ fn decode_epoch_and_rejection_preserve_pending_samples() {
         height: 16.try_into().unwrap(),
     };
     let base = TimeBase::new(1, 30).unwrap();
-    let mut enc = H264Encoder::live(size, base, base, 60, RateControl::Cqp(28)).unwrap();
+    let mut enc = H264Encoder::new(
+        H264Config {
+            keyframe_interval: Some(60),
+            ..H264Config::basic(RateControl::Cqp(28))
+        },
+        size,
+        base,
+        base,
+    )
+    .unwrap();
     let mut pool = FramePool::new(size, 1).unwrap();
     enc.send(pool.try_acquire().unwrap().freeze()).unwrap();
     let Output::Ready(mut pkt) = enc.receive().unwrap() else {
@@ -288,31 +307,128 @@ fn decode_epoch_and_rejection_preserve_pending_samples() {
     }
 }
 
+/// Two pictures one second apart and audio units at the given sample positions.
+fn tagged_with_audio(kind: Container, color: Option<ColorTags>, times: &[i64]) -> Vec<u8> {
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let second = TimeBase::new(1, 1).unwrap();
+    let mut enc = H264Encoder::new(
+        H264Config {
+            color,
+            keyframe_interval: Some(60),
+            ..H264Config::basic(RateControl::Cqp(28))
+        },
+        size,
+        second,
+        second,
+    )
+    .unwrap();
+    let mut pool = FramePool::new(size, 1).unwrap();
+    let track = audio();
+    let mut mux = Recording::new(kind, Some(track.clone())).unwrap();
+    let mut data = vec![];
+    for i in 0..2 {
+        let mut frame = pool.try_acquire().unwrap().freeze();
+        frame.pts = Some(Timestamp {
+            ticks: i,
+            time_base: second,
+        });
+        enc.send(frame).unwrap();
+        let Output::Ready(packet) = enc.receive().unwrap() else {
+            panic!()
+        };
+        data.extend_from_slice(&mux.video(&packet).unwrap());
+        for &t in times.iter().filter(|&&t| t / 48000 == i) {
+            data.extend_from_slice(&mux.audio(&silence(&track, t)).unwrap());
+        }
+    }
+    assert_eq!(
+        mux.audio(&silence(&track, *times.last().unwrap())),
+        Err(MuxError::Timestamp)
+    );
+    data.extend_from_slice(&mux.finish().unwrap());
+    data
+}
+
+// A split encoder leaves gaps, and a microsecond clock rounds by one sample.
+const GAPS: [i64; 6] = [0, 1024, 2047, 3072, 5000, 60000];
+
+#[test]
+fn color_tags_reach_both_mp4_layouts() {
+    let full = ColorTags {
+        full_range: true,
+        ..ColorTags::BT709
+    };
+    for kind in [Container::Mp4, Container::FragmentedMp4] {
+        for (color, range) in [(ColorTags::BT709, 0), (full, 0x80)] {
+            let data = tagged_with_audio(kind, Some(color), &GAPS);
+            let colr = [b"\0\0\0\x13colrnclx\0\x01\0\x01\0\x01" as &[u8], &[range]].concat();
+            assert_eq!(data.windows(colr.len()).filter(|w| *w == colr).count(), 1);
+        }
+        let plain = tagged_with_audio(kind, None, &GAPS);
+        assert!(!plain.windows(4).any(|w| w == b"colr"));
+    }
+}
+
+#[test]
+#[ignore = "requires ffprobe and ffmpeg"]
+fn audio_gaps_keep_their_place() {
+    for kind in KINDS {
+        let data = tagged_with_audio(kind, Some(ColorTags::BT709), &GAPS);
+        run(
+            "ffmpeg",
+            &["-v", "error", "-xerror", "-i", "pipe:0", "-f", "null", "-"],
+            &data,
+        );
+        let probe = |entries, select| {
+            let args = [
+                "-v",
+                "error",
+                "-select_streams",
+                select,
+                "-show_entries",
+                entries,
+                "-of",
+                "csv=p=0",
+                "pipe:0",
+            ];
+            run("ffprobe", &args, &data)
+        };
+        let times = probe("packet=pts_time", "a");
+        let times: Vec<f64> = times
+            .lines()
+            .map(|l| l.trim_end_matches(',').parse().unwrap())
+            .collect();
+        assert_eq!(times.len(), GAPS.len());
+        for (t, want) in times.iter().zip(GAPS) {
+            assert!((t - want as f64 / 48000.).abs() < 0.00051, "{kind:?}");
+        }
+        let color = probe("stream=color_range,color_space,color_transfer", "v");
+        assert_eq!(color.trim(), "tv,bt709,bt709", "{kind:?}");
+    }
+}
+
 #[test]
 #[ignore = "requires ffprobe and ffmpeg"]
 fn verify_real_b_frames_and_audio_start() {
     use wmedia_core::Session;
-    use wmedia_h264_enc::{CodingTools, EncodingMode, Entropy};
+    use wmedia_h264_enc::{EncodingMode, Profile};
     let size = Video {
         width: 32.try_into().unwrap(),
         height: 32.try_into().unwrap(),
     };
     let base = TimeBase::new(1, 30).unwrap();
-    let mut enc = H264Encoder::high(
-        size,
-        base,
-        base,
-        5,
-        RateControl::Cqp(24),
-        CodingTools {
-            entropy: Entropy::Cabac,
-            ..Default::default()
-        },
-        2.try_into().unwrap(),
-    )
-    .unwrap();
-    enc.set_encoding_mode(EncodingMode::Live).unwrap();
-    enc.set_b_frames(true).unwrap();
+    let config = H264Config {
+        mode: EncodingMode::Live,
+        profile: Profile::High,
+        keyframe_interval: Some(5),
+        slices: 2,
+        b_frames: 1,
+        ..H264Config::basic(RateControl::Cqp(24))
+    };
+    let mut enc = H264Encoder::new(config, size, base, base).unwrap();
     let mut pool = FramePool::new(size, 5).unwrap();
     for i in 0..5 {
         let mut h = pool.try_acquire().unwrap();

@@ -17,6 +17,7 @@ h264_rayon = ["h264_enc", "wmedia_h264_enc/rayon"]
 h264_dec = ["dep:wmedia_h264_dec"]
 format = ["dep:wmedia_format"]
 scale = ["dep:wmedia_scale"]
+aac = ["dep:wmedia_aac"]
 audio = ["dep:wmedia_audio"]
 hw = ["dep:wmedia_hw"]
 
@@ -28,5 +29,6 @@ wmedia_h264_enc = { workspace = true, optional = true }
 wmedia_h264_dec = { workspace = true, optional = true }
 wmedia_format = { workspace = true, optional = true }
 wmedia_scale = { workspace = true, optional = true }
+wmedia_aac = { workspace = true, optional = true }
 wmedia_audio = { workspace = true, optional = true }
 wmedia_hw = { workspace = true, optional = true }

@@ -1619,7 +1619,7 @@ fn coherent_motion_requires_neighbours_and_a_full_match_within_budget() {
         reference.independent = true;
         current.independent = true;
         reference.y.pixels.fill(100);
-        current.search_policy = crate::Tuning::zero_fast().motion;
+        current.search_policy = crate::SearchTuning::zero_fast().motion;
         let mut test = |mv: Mv, diff: u8, outlier: Option<usize>, enabled: bool| {
             current.search_policy.coherent_motion = enabled;
             current.motion.fill(Some([mv; 4]));
@@ -2366,37 +2366,42 @@ fn quiet_search_requires_exact_matches_and_remains_local() {
 
 #[test]
 fn reference_midpoint_sets_its_own_search_margins() {
-    use crate::{CodingTools, EncodingMode, Entropy, H264Encoder, RateControl};
+    use crate::{EncodingMode, H264Config, H264Encoder, Profile, RateControl, Tools};
     use wmedia_core::{Encoder, FramePool, Output, Session, TimeBase, Timestamp, Video, Yuv420p};
     let size = Video {
         width: 64.try_into().unwrap(),
         height: 256.try_into().unwrap(),
     };
     let tb = TimeBase::new(1, 30).unwrap();
-    let mut encoder = H264Encoder::high(
+    let mut encoder = H264Encoder::new(
+        H264Config {
+            profile: Profile::High,
+            keyframe_interval: Some(60),
+            slices: 2,
+            tools: Tools {
+                mode_decision: true,
+                subpixel: true,
+                spatial_aq: true,
+                ..Default::default()
+            },
+            ..H264Config::basic(RateControl::Crf(28))
+        },
         size,
         tb,
         tb,
-        60,
-        RateControl::Crf(28),
-        CodingTools {
-            entropy: Entropy::Cabac,
-            mode_decision: true,
-            subpixel: true,
-            variance_aq: true,
-        },
-        2.try_into().unwrap(),
     )
     .unwrap();
-    encoder.set_encoding_mode(EncodingMode::Recording).unwrap();
-    encoder.set_rdo(true).unwrap();
-    encoder.set_max_b_frames(3).unwrap();
-    encoder.set_b_pyramid(true).unwrap();
-    let mut policy = encoder.tuning();
+    encoder
+        .change(|c| c.mode = EncodingMode::Recording)
+        .unwrap();
+    encoder.change(|c| c.tools.rdo = true).unwrap();
+    encoder.change(|c| c.b_frames = 3).unwrap();
+    encoder.change(|c| c.b_pyramid = true).unwrap();
+    let mut policy = encoder.config().search;
     policy.groups.full_span = true;
     policy.groups.motion_floor = 0;
     policy.motion.scroll = Some(Default::default());
-    encoder.set_tuning(policy).unwrap();
+    encoder.change(|c| c.search = policy).unwrap();
     let mut input = FramePool::<Yuv420p>::new(size, 5).unwrap();
     for i in 0..5 {
         let mut frame = input.try_acquire().unwrap();

@@ -30,9 +30,11 @@ use crate::Entropy;
 use crate::quant::{Quant, scan};
 use crate::tuning::Inter4Rdo;
 use motion::{Mv, Prediction, Shape};
+pub(crate) use weight::PredictionWeight;
 use wmedia_core::{FrameRef, Plane, Video, Yuv420p};
 use wmedia_dsp::h264::{Block, Chroma8, DspFns, Luma16, forward};
-use wmedia_h264::{Error, PredictionWeight, bits::BitWriter, cavlc};
+// Returned for every macroblock, so it has to stay small.
+use wmedia_h264::{Error, bits::BitWriter, cavlc};
 
 // H.264 visits the four 8×8 groups in raster order, then four blocks in each.
 const LUMA: [(usize, usize); 16] = [

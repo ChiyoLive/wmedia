@@ -242,8 +242,9 @@ class TrackTests(unittest.TestCase):
 
     def test_locked_inputs_only_verify_the_requested_split(self):
         rows = {
-            "excluded": dict(split="test"),
-            "chosen": dict(split="dev", width="1920", height="1080", fps="30000/1001",
+            "excluded": dict(split="test", media="video"),
+            "sound": dict(split="dev", media="audio", clip_id="sound"),
+            "chosen": dict(split="dev", media="both", width="1920", height="1080", fps="30000/1001",
                            frame_count="600", clip_id="chosen", pixel_sha256="abcd"),
         }
         with (patch.object(tracks, "load", return_value=rows),
@@ -262,8 +263,9 @@ class TrackTests(unittest.TestCase):
         import scorecard
         manifest = Path("audit/extra.csv")
         rows = {
-            "outside": dict(split="test"),
-            "chosen": dict(split="dev", width="1280", height="720", fps="50",
+            "outside": dict(split="test", media="video"),
+            "sound": dict(split="dev", media="audio", clip_id="sound"),
+            "chosen": dict(split="dev", media="video", width="1280", height="720", fps="50",
                            frame_count="120", clip_id="chosen", pixel_sha256="abcd"),
         }
         with (patch.object(tracks, "load", return_value=rows) as load,

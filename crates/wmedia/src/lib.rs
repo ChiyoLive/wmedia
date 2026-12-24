@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
+#[cfg(feature = "aac")]
+pub use wmedia_aac as aac;
 #[cfg(feature = "audio")]
 pub use wmedia_audio as audio;
 pub use wmedia_core as core;

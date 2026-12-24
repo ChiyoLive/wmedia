@@ -5,7 +5,8 @@ use std::{
     env,
     path::{Path, PathBuf},
 };
-use wmedia::h264_enc::{ColorTags, EncodingMode, RateControl};
+use wmedia::core::ColorTags;
+use wmedia::h264_enc::{EncodingMode, RateControl};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Mode {
@@ -121,7 +122,7 @@ impl Args {
             let bitrate = self.bitrate.unwrap_or(4_000_000);
             RateControl::Abr {
                 bitrate,
-                vbv_buffer: bitrate,
+                vbv_size: bitrate,
             }
         };
         (mode, rate)

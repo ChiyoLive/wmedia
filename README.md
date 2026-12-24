@@ -8,15 +8,15 @@ Parts of it are already in use, and proven, in our cross-platform cloud live pro
 
 P1 provides a [pure Rust H.264 live encoder](crates/wmedia_h264_enc/README.md), [core types](crates/wmedia_core/README.md) and [fMP4, MP4 and FLV recording](crates/wmedia_format/README.md). The [benchmark harness](crates/wmedia_bench/README.md) measures intra and inter modes separately.
 
-P2.2 adds optional Main profile CABAC, quarter-pel motion estimation, macroblock mode decisions and variance AQ. CAVLC remains the default. [Real footage measurements](crates/wmedia_bench/research/mac/acceptance.md#before-the-presets) show improved compression. The scalar encoder still falls short of the 1080p60 live target.
+P2.2 adds optional Main profile CABAC, quarter-pel motion estimation, macroblock mode decisions and variance AQ. CAVLC remains the default. [Real footage measurements](crates/wmedia_bench/research/video/mac/acceptance.md#before-the-presets) show improved compression. The scalar encoder still falls short of the 1080p60 live target.
 
-P2.3 moves fractional motion search costs and prediction into [DSP kernels](crates/wmedia_dsp/README.md) based on [camera, game and screen profiles](crates/wmedia_bench/research/mac/kernels.md#which-kernels-matter). P2.4.1 accelerates [luma interpolation and motion search](crates/wmedia_bench/research/mac/kernels.md#motion-search-and-prediction) on little-endian AArch64 with NEON and retains scalar fallback.
+P2.3 moves fractional motion search costs and prediction into [DSP kernels](crates/wmedia_dsp/README.md) based on [camera, game and screen profiles](crates/wmedia_bench/research/video/mac/kernels.md#which-kernels-matter). P2.4.1 accelerates [luma interpolation and motion search](crates/wmedia_bench/research/video/mac/kernels.md#motion-search-and-prediction) on little-endian AArch64 with NEON and retains scalar fallback.
 
-P2.6 adds three encoding modes. Existing constructors default to immediate output. Before submitting the first frame, use `set_encoding_mode` for 10 future frames in Live or 40 in Recording. High-profile Live and Recording can opt into one adaptive B picture between anchors with `set_b_frames(true)`. IDR/P output remains the default. [Apple Silicon results](crates/wmedia_bench/research/mac/acceptance.md#history) show that all three modes still have unmet targets. The [B-picture trials](crates/wmedia_bench/research/common/b_pictures.md#one-disposable-b-picture) improved game SSIM but showed mixed VMAF results. The [P-picture search update](crates/wmedia_bench/research/common/motion_search.md#neighbours-and-the-previous-vector-field) reduces bitrate gaps on both camera and game inputs.
+P2.6 adds three encoding modes. `H264Config::mode` selects immediate output, 10 future frames in Live or 40 in Recording. `H264Config::preset` returns the recommended settings of each mode, including B pictures in Live and Recording. `H264Config::basic` codes IDR/P only. [Apple Silicon results](crates/wmedia_bench/research/video/mac/acceptance.md#history) show that all three modes still have unmet targets. The [B-picture trials](crates/wmedia_bench/research/video/common/b_pictures.md#one-disposable-b-picture) improved game SSIM but showed mixed VMAF results. The [P-picture search update](crates/wmedia_bench/research/video/common/motion_search.md#neighbours-and-the-previous-vector-field) reduces bitrate gaps on both camera and game inputs.
 
-P2.7 adds experimental [block-level temporal allocation](crates/wmedia_bench/research/common/rate_allocation.md#three-thresholds) to Live and Recording. Use `set_mb_tree(true)` with variance AQ and ABR, CBR or CRF. It adds no extra queue slots.
+P2.7 adds experimental [block-level temporal allocation](crates/wmedia_bench/research/video/common/rate_allocation.md#three-thresholds) to Live and Recording. Use `Tools::temporal_aq` with spatial AQ and ABR, CBR or CRF. It adds no extra queue slots.
 
-The default tree uses three thresholds. For the [logarithmic model](crates/wmedia_bench/research/common/rate_allocation.md#a-logarithmic-scale), set `temporal_model` on a copy of `encoder.tuning()` to `wmedia_h264_enc::tuning::TemporalModel::Logarithmic` and call `encoder.set_tuning(tuning)?` before submitting frames. [Recording](crates/wmedia_bench/research/common/rate_allocation.md#flat-areas-and-smoothing) also tracks repeated flat regions and smooths neighbouring offsets. Check actual bitrate when switching models at the same CRF.
+The default tree uses three thresholds. For the [logarithmic model](crates/wmedia_bench/research/video/common/rate_allocation.md#a-logarithmic-scale), set `search.temporal_model` in the settings to `wmedia_h264_enc::tuning::TemporalModel::Logarithmic`. [Recording](crates/wmedia_bench/research/video/common/rate_allocation.md#flat-areas-and-smoothing) also tracks repeated flat regions and smooths neighbouring offsets. Check actual bitrate when switching models at the same CRF.
 
 ```sh
 cargo build --workspace --locked
@@ -61,13 +61,13 @@ The first release centers on a **pure Rust H.264 software encoder**. **Live is t
 
 Compute the maximum IDR spacing from the exact input rate and round down to a whole frame. At 60 fps the streaming modes allow 120 frames and Recording allows 240. Scene changes can trigger earlier IDRs.
 
-The [protocol](crates/wmedia_bench/research/protocols/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Compare on the same machine with all available CPUs. Leave x264 threading on auto. OpenH264 uses automatic threading with four fixed slices. At every operating point, median throughput must reach at least 90% of the reference in each run. Report absolute fps separately. Require PSNR, SSIM in dB and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
+The [protocol](crates/wmedia_bench/research/video/protocols/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Compare on the same machine with all available CPUs. Leave x264 threading on auto. OpenH264 uses automatic threading with four fixed slices. At every operating point, median throughput must reach at least 90% of the reference in each run. Report absolute fps separately. Require PSNR, SSIM in dB and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
 
-Every input and resolution must pass. If the control repeats or reverses, or the quality ranges are disjoint, follow the [extension and pointwise rules](crates/wmedia_bench/research/protocols/tracks_protocol.md#quality-decisions). Retain all original points. When BD-rate remains undefined, each control point needs one measured wmedia point with all three metrics at least as high and at most 110% of the actual bitrate. Report pointwise passes separately. Measured losses above the limit, candidate defects and unresolved cases cannot pass.
+Every input and resolution must pass. If the control repeats or reverses, or the quality ranges are disjoint, follow the [extension and pointwise rules](crates/wmedia_bench/research/video/protocols/tracks_protocol.md#quality-decisions). Retain all original points. When BD-rate remains undefined, each control point needs one measured wmedia point with all three metrics at least as high and at most 110% of the actual bitrate. Report pointwise passes separately. Measured losses above the limit, candidate defects and unresolved cases cannot pass.
 
-On Apple M1 with the `mac-dev4` preset, quality passes on 37 of 39 Live and 36 of 39 Recording clips. Motorcycle and Zero AD still miss the speed target at some points. ZeroLatency keeps its `mac-dev3` behaviour, which passed both speed and quality on 31 of 35 clips and on all seven continuous windows with four workers and four slices. See the [Mac results](crates/wmedia_bench/research/mac/acceptance.md).
+On Apple M1 with the `mac-dev4` preset, quality passes on 37 of 39 Live and 36 of 39 Recording clips. Motorcycle and Zero AD still miss the speed target at some points. ZeroLatency keeps its `mac-dev3` behaviour, which passed both speed and quality on 31 of 35 clips and on all seven continuous windows with four workers and four slices. See the [Mac results](crates/wmedia_bench/research/video/mac/acceptance.md).
 
-On Windows, the last Recording version measured on all 22 clips needs a median of 7.4% less bitrate than x264 medium at equal PSNR, 4.7% less at equal SSIM and 8.7% less at equal VMAF, and runs at least 10% faster on all 22 clips. That version used an earlier policy. Every platform now defaults to `mac-dev4`, so far checked on four Windows clips. Live and ZeroLatency pass the quality target on all four and Recording on three. Desktop content misses it on SSIM. See the [Recording](crates/wmedia_bench/research/windows/recording.md#在-windows-上打开-mac-dev4) and [Live and ZeroLatency](crates/wmedia_bench/research/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) results.
+On Windows, the last Recording version measured on all 22 clips needs a median of 7.4% less bitrate than x264 medium at equal PSNR, 4.7% less at equal SSIM and 8.7% less at equal VMAF, and runs at least 10% faster on all 22 clips. That version used an earlier policy. Every platform now defaults to `mac-dev4`, so far checked on four Windows clips. Live and ZeroLatency pass the quality target on all four and Recording on three. Desktop content misses it on SSIM. See the [Recording](crates/wmedia_bench/research/video/windows/recording.md#在-windows-上打开-mac-dev4) and [Live and ZeroLatency](crates/wmedia_bench/research/video/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) results.
 
 The [research notes](crates/wmedia_bench/research/README.md) explain which ideas were tried, what they achieved and which were rejected.
 
@@ -75,11 +75,11 @@ Around the encoder, the first release also provides what a complete application 
 
 | Capability | Scope |
 |---|---|
-| H.264 decoding | A pure Rust software decoder that shares its SIMD kernels with the encoder |
-| Muxing / demuxing | MP4, fMP4 and FLV muxing; MP4/MOV demuxing; sans-IO design |
+| Video decoding | Pure Rust software decoders for H.264, which shares its SIMD kernels with the encoder, and for VP8 and VP9 with transparency |
+| Muxing / demuxing | MP4, fMP4 and FLV muxing; MP4/MOV, MKV/WebM and MPEG-TS demuxing; sans-IO design |
 | Pixel processing | Conversion and scaling between yuv420p / nv12 / bgra / rgba |
-| Audio | Resampling; Opus encoding and decoding; AAC (through platform encoders) |
-| Hardware acceleration | VideoToolbox (macOS), Media Foundation (Windows), WebCodecs (browsers) |
+| Audio | Resampling; Opus encoding and decoding; a pure Rust AAC-LC encoder; AAC decoding |
+| Hardware acceleration | NVENC encoding, D3D12 and D3D11 decoding of H.264, HEVC, VP9 and AV1 (Windows), VideoToolbox (macOS), WebCodecs (browsers) |
 
 ### Supported platforms
 
@@ -98,7 +98,7 @@ Writing down what we will not do matters as much as writing down what we will:
 - **No filter graph.** wmedia provides composable components; how to connect them is up to you.
 - **No supported command-line product.** The unpublished [wmedia CLI](crates/wmedia_cli/README.md) exercises the public library API for local visual tests. Its interface may change at any time.
 - **No network protocols.** RTMP, SRT, WebRTC, HLS and the like are outside wmedia's scope; they are better suited to independent projects built on top of wmedia.
-- **No breadth of formats in the first release.** Video codecs other than H.264, interlaced video, 10-bit, 4:2:2 / 4:4:4, MKV/WebM and so on are out of scope for the first release. We would rather do a few formats really well than many formats that merely work.
+- **No breadth of formats in the first release.** Software encoding covers 8-bit progressive H.264 in 4:2:0 only. HEVC and AV1 can be imported where the GPU decodes them. Interlaced video is out of scope. We would rather do a few formats really well than many formats that merely work.
 - **No FFmpeg wrapping.** wmedia will never link or bundle FFmpeg, x264 or other (L)GPL libraries in any form.
 
 ## Design principles
@@ -120,10 +120,24 @@ See the [design document](DESIGN.md) for the architecture and trade-offs in deta
 | P1 | P-frames, motion estimation, rate control; MP4 / fMP4 / FLV muxing |
 | [P2](DESIGN.md#101-p2-implementation-order-and-verification) | P2.1 scalar improvements → P2.2 coding tools → P2.3 profiling and DSP dispatch → P2.4 SIMD → P2.5 High profile → P2.6 per-mode baselines → P2.7 temporal allocation → P2.8 RDO → P2.9 prediction and GOP → P2.10 parallelism → P2.11 quantization → P2.12 acceptance |
 | P3 | Validate integration with ChiyoCast; H.264 decoder, MP4 demuxing, pixel processing |
-| P4 | Platform hardware backends, audio components |
-| P5 | Recording tuning, psy-rd and MPEG-TS demuxing |
+| P4 | Platform hardware backends, audio components, MKV/WebM and MPEG-TS demuxing, VP8 and VP9 decoding |
+| P5 | Recording tuning and psy-rd |
 
-ChiyoCast is the first real-world application we use to validate the design. Shipping the first release of wmedia and removing FFmpeg entirely from ChiyoCast are separate milestones.
+ChiyoCast is the first real-world application we use to validate the design. The first release aims to cover everything ChiyoCast needs to remove FFmpeg.
+
+## Special thanks
+
+Parts of wmedia are based on or inspired by these open-source projects. Thank you to everyone who built them.
+
+| Project | License | What wmedia takes from it |
+|---|---|---|
+| [OpenH264](https://github.com/cisco/openh264) (Cisco) | [BSD-2-Clause](crates/wmedia_h264_enc/LICENSE-OpenH264) | CABAC tables; motion search candidates and partition screening, rewritten in Rust |
+| [libxaac](https://github.com/ittiam-systems/libxaac) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC-LC tables and the psychoacoustic model, rewritten in Rust |
+| [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) (NVIDIA, FFmpeg) | [MIT](crates/wmedia_hw/LICENSE-nv-codec-headers) | Declarations of the NVENC interface, translated to Rust |
+| [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | Ideas for verifying encoder optimizations and testing screen scrolling |
+| [rav1e](https://github.com/xiph/rav1e) | BSD-2-Clause | Ideas for organizing DSP dispatch and lookahead |
+
+The [design document](DESIGN.md#9-reference-projects) lists every reference and how it may be used. This list says thanks and does not replace the license files. Keep the linked notices when you distribute wmedia in source or binary form.
 
 ## License and intellectual property
 
@@ -134,9 +148,11 @@ To keep its licensing clean, wmedia follows a **clean-room** policy:
 - We do not read or port source code from GPL / LGPL projects such as x264 and FFmpeg. Implementations are based on public specifications such as those of the ITU-T, published papers, and projects under compatible licenses.
 - x264 and FFmpeg appear only as external programs in tests and benchmarks, for comparison. They are never linked or distributed.
 - The H.264 encoder includes numeric tables and Rust adaptations of motion search from OpenH264. Include [Cisco’s BSD-2-Clause notices, terms and disclaimers](crates/wmedia_h264_enc/LICENSE-OpenH264) in source and binary distributions.
+- The AAC encoder includes numeric tables and Rust adaptations from libxaac. Include [its Apache-2.0 notice](crates/wmedia_audio/LICENSE-libxaac) as well.
+- The NVENC adapter includes declarations translated from nv-codec-headers. Include [its MIT notice](crates/wmedia_hw/LICENSE-nv-codec-headers) as well.
 - Every dependency must use a license compatible with Apache-2.0, enforced in CI by `cargo-deny`.
 
-**On patents**: video coding standards such as H.264 may be covered by patents. wmedia's license covers the copyright in its code only and grants no license to any third-party patent. Assess the patent risk in your jurisdiction before shipping a product that uses wmedia.
+**On patents**: media coding standards such as H.264, AAC and HEVC may be covered by patents. wmedia's license covers the copyright in its code only and grants no license to any third-party patent. Assess the patent risk in your jurisdiction before shipping a product that uses wmedia.
 
 ## Contributing
 

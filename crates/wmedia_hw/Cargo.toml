@@ -2,11 +2,32 @@
 name = "wmedia_hw"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# Original code plus NVIDIA's interface definitions in LICENSE-nv-codec-headers.
+license = "Apache-2.0 AND MIT"
 description = "Opt-in platform codec adapters. No global backend selection policy."
 
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+
 [dependencies]
 wmedia_core.workspace = true
+wmedia_h264.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+wmedia_format.workspace = true

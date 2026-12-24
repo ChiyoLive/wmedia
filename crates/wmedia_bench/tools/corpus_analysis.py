@@ -1,8 +1,9 @@
-"""Measurements on the original video stream and final packed encoder input."""
+"""Measurements on the original streams and final packed encoder input."""
 from collections import Counter, defaultdict
 import json
 import math
 import subprocess
+from fractions import Fraction
 
 from corpus_manifest import ANALYSIS_VERSION
 
@@ -20,6 +21,31 @@ def probe(source):
     return dict(source_width=str(stream["width"]), source_height=str(stream["height"]),
                 source_fps=stream["avg_frame_rate"], source_codec=stream["codec_name"],
                 source_pixel_format=stream["pix_fmt"], source_bitrate=stream.get("bit_rate", ""))
+
+
+def probe_audio(source):
+    data = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-select_streams", "a:0",
+        "-show_entries", "stream=codec_name,sample_rate,channels", "-of", "json", source,
+    ]))["streams"]
+    if not data:
+        raise ValueError(f"{source}: no audio stream")
+    if data[0]["channels"] > 2:
+        raise ValueError(f"{source}: more than two channels")
+    return dict(source_audio_codec=data[0]["codec_name"], source_sample_rate=data[0]["sample_rate"],
+                source_channels=str(data[0]["channels"]))
+
+
+def picture_origin(source):
+    """Seconds from the start of the file to its first picture."""
+    data = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0",
+        "-show_entries", "stream=start_time:format=start_time", "-of", "json", source,
+    ]))
+    times = data["streams"][0].get("start_time"), data["format"].get("start_time")
+    if None in times:
+        raise ValueError(f"{source}: no start time, so the sound cannot be placed")
+    return Fraction(times[0]) - Fraction(times[1])
 
 
 def distribution(values):

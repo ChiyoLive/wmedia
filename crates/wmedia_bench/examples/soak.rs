@@ -10,7 +10,7 @@ use std::{
 };
 use wmedia_core::{Encoder, FramePool, Output, TimeBase};
 use wmedia_h264::nal::split_annex_b;
-use wmedia_h264_enc::{H264Encoder, RateControl};
+use wmedia_h264_enc::{H264Config, H264Encoder, Profile, RateControl};
 
 const STAGE: usize = 75;
 const RATES: [u32; 4] = [1_500_000, 750_000, 500_000, 1_200_000];
@@ -25,22 +25,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pool = FramePool::new(size, 1).unwrap();
     let mode = RateControl::Cbr {
         bitrate: RATES[0],
-        vbv_buffer: VBV,
+        vbv_size: VBV,
     };
-    let tools = match args.next() {
+    let (profile, tools) = match args.next() {
         Some(name) => wmedia_bench::coding_tools(name.to_str().ok_or("invalid tool set")?)
             .ok_or("unknown tool set")?,
         None => Default::default(),
     };
-    let mut encoder = if let Some(count) = args.next() {
-        let count = count
-            .to_str()
-            .ok_or("invalid slices")?
-            .parse::<std::num::NonZeroU8>()?;
-        H264Encoder::high(size, tb, tb, 60, mode, tools, count)?
-    } else {
-        H264Encoder::with_tools(size, tb, tb, 60, mode, tools)?
+    let mut config = H264Config {
+        profile,
+        keyframe_interval: Some(60),
+        tools,
+        ..H264Config::basic(mode)
     };
+    if let Some(count) = args.next() {
+        config.profile = Profile::High;
+        config.slices = count.to_str().ok_or("invalid slices")?.parse()?;
+    }
+    let mut encoder = H264Encoder::new(config, size, tb, tb)?;
     if args.next().is_some() {
         return Err("expected NEW_DIR INPUT.yuv [TOOLS [SLICES]]".into());
     }

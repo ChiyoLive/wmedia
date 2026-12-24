@@ -11,9 +11,10 @@ from collections import Counter
 from fractions import Fraction
 from pathlib import Path
 
-from corpus_analysis import analyze, probe
-from corpus_manifest import (CATEGORIES, DEFAULT, FIELDS, LOCK_FIELDS, QUALITIES, SOURCES,
-                             SPLITS, check_geometry, filters, interval, load, rate, source_url)
+from corpus_analysis import analyze, picture_origin, probe, probe_audio
+from corpus_manifest import (ANALYSIS_VERSION, CATEGORIES, DEFAULT, FIELDS, LOCK_FIELDS, MEDIA, QUALITIES,
+                             SAMPLE_RATE, SOURCES, SPLITS, check_geometry, filters, has, interval, load,
+                             only, rate, samples, source_url)
 
 
 def cache_root():
@@ -115,46 +116,94 @@ def pixels(row, path):
     return digest(path, row.get("pixel_sha256"))
 
 
+def decode_audio(row, source, output):
+    first, stop = samples(row)
+    # Integer resampling gives the same samples on every CPU.
+    resample = f"aresample={SAMPLE_RATE}:internal_sample_fmt=s32p:out_chlayout=stereo"
+    if row["media"] == "both":
+        # Sample zero belongs to the first picture. Pad or trim to get there.
+        resample += f":async=1:first_pts={round(picture_origin(source) * SAMPLE_RATE)}"
+    graph = f"{resample},asetpts=N,atrim=start_sample={first}:end_sample={stop}"
+    run = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-xerror",
+                          "-protocol_whitelist", "file", "-i", source, "-map", "0:a:0", "-af", graph,
+                          "-f", "f32le", output], stderr=subprocess.PIPE, text=True, errors="replace")
+    if run.returncode:
+        raise ValueError(run.stderr[-700:])
+
+
+def sound(row, path):
+    first, stop = samples(row)
+    if path.stat().st_size != (stop - first) * 8:
+        raise ValueError("unexpected stereo f32 byte count or truncated clip")
+    return digest(path, row.get("audio_sha256"))
+
+
 def clip_path(row, root):
     return root / "clips" / row["pixel_sha256"] / (row["clip_id"] + ".yuv")
 
 
-def prepare(row, root):
+def audio_path(row, root):
+    return root / "clips" / row["audio_sha256"] / (row["clip_id"] + ".f32")
+
+
+def publish(row, root, write, check, field, path):
     """Stage and validate bytes before publishing a content-addressed clip."""
     folder = root / "clips"
     folder.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
-        out = Path(tmp) / "clip.yuv"
-        decode(row, source_path(row, root), out)
-        sha = pixels(row, out)
-        dest = clip_path(dict(row, pixel_sha256=sha), root)
+        out = Path(tmp) / "clip"
+        write(row, source_path(row, root), out)
+        sha = check(row, out)
+        dest = path({**row, field: sha}, root)
         dest.parent.mkdir(exist_ok=True)
         out.replace(dest)
     return sha
 
 
+def prepare(row, root):
+    return publish(row, root, decode, pixels, "pixel_sha256", clip_path)
+
+
+def prepare_audio(row, root):
+    return publish(row, root, decode_audio, sound, "audio_sha256", audio_path)
+
+
+# How to find, check and rebuild each kind of prepared input.
+KINDS = {"video": (clip_path, pixels, prepare), "audio": (audio_path, sound, prepare_audio)}
+
+
 def process(row, root):
-    sha = fetch(row, root)
-    info = probe(source_path(row, root))
-    pinned = dict(row, source_sha256=sha, pixel_sha256=prepare(row, root), **info)
-    return dict(pinned, **analyze(row, clip_path(pinned, root)))
+    source = source_path(row, root)
+    pinned = {**dict.fromkeys(LOCK_FIELDS, ""), **row, "source_sha256": fetch(row, root),
+              "analysis_version": ANALYSIS_VERSION}
+    if has(row, "video"):
+        pinned |= probe(source)
+        pinned["pixel_sha256"] = prepare(row, root)
+        pinned |= analyze(row, clip_path(pinned, root))
+    if has(row, "audio"):
+        pinned |= probe_audio(source)
+        pinned["audio_sha256"] = prepare_audio(row, root)
+    return pinned
 
 
 def sync(row, root):
     fetch(row, root)
-    dest = clip_path(row, root)
-    if dest.exists():
-        pixels(row, dest)
-    else:
-        prepare(row, root)
-    print("verified", dest)
+    for kind, (path, check, build) in KINDS.items():
+        if has(row, kind):
+            dest = path(row, root)
+            if dest.exists():
+                check(row, dest)
+            else:
+                build(row, root)
+            print("verified", dest)
 
 
 def verify(row, root):
     digest(source_path(row, root), row["source_sha256"])
-    path = clip_path(row, root)
-    pixels(row, path)
-    print("verified", path)
+    for kind, (path, check, _) in KINDS.items():
+        if has(row, kind):
+            check(row, path(row, root))
+            print("verified", path(row, root))
 
 
 def check_pair(rows, locked):
@@ -194,12 +243,12 @@ def update(path, rows, selected, root):
 def report(rows):
     print(f"clips={len(rows)} groups={len({r['group_id'] for r in rows})} "
           f"content_ids={len({r['content_id'] for r in rows})}")
-    for key in ("split", "category", "provider", "source_quality"):
+    for key in ("split", "media", "category", "provider", "source_quality"):
         counts = Counter(r[key] for r in rows)
         print(key, " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     # Keep complexity per clip. Different raster sizes and cadences are not pooled.
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    fields = ("clip_id", "content_id", "split", "width", "height", "fps", "frame_count",
+    fields = ("clip_id", "content_id", "split", "media", "width", "height", "fps", "frame_count",
               "si_mean", "si_p95", "ti_mean", "ti_p95", "edge_density",
               "duplicate_frame_ratio", "scene_cut_count")
     writer.writerow(fields)
@@ -211,7 +260,8 @@ def select(rows, args):
     filters = {key: getattr(args, key) for key in
                ("clip_id", "content_id", "split", "category", "provider", "source_quality")}
     selected = {k: row for k, row in rows.items()
-                if all(not values or row[key] in values for key, values in filters.items())}
+                if all(not values or row[key] in values for key, values in filters.items())
+                and (not args.media or has(row, args.media))}
     if not selected:
         raise ValueError("no matching clips")
     if args.clip_id and (missing := set(args.clip_id).difference(selected)):
@@ -229,6 +279,7 @@ def main():
     parser.add_argument("--clip", dest="clip_id", action="append")
     parser.add_argument("--content-id", action="append")
     parser.add_argument("--split", action="append", choices=SPLITS)
+    parser.add_argument("--media", choices=MEDIA[:2], help="clips for this kind of test, including both")
     parser.add_argument("--category", action="append", choices=CATEGORIES)
     parser.add_argument("--provider", action="append", choices=SOURCES)
     parser.add_argument("--source-quality", action="append", choices=QUALITIES)

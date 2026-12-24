@@ -28,4 +28,4 @@ pub trait Mp4CodecMapping {
 pub mod flv;
 mod mp4;
 mod recording;
-pub use recording::{Container, MuxError, Recording, aac_lc};
+pub use recording::{Container, MuxError, Recording};

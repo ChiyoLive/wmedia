@@ -8,7 +8,7 @@ use std::{
     time::Instant,
 };
 use wmedia_core::{Encoder, FramePool, Output, TimeBase, Timestamp, Video};
-use wmedia_h264_enc::{H264Encoder, RateControl};
+use wmedia_h264_enc::{H264Config, H264Encoder, Profile, RateControl};
 
 const W: usize = 640;
 const H: usize = 360;
@@ -51,35 +51,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "local" => RateControl::Cqp(26),
             "cut" => RateControl::Cbr {
                 bitrate: 3_000_000,
-                vbv_buffer: 480_000,
+                vbv_size: 480_000,
             },
             _ => RateControl::Cbr {
                 bitrate: 2_000_000,
-                vbv_buffer: 2_000_000,
+                vbv_size: 2_000_000,
             },
         };
         let (mut bitrate, capacity) = match mode {
-            RateControl::Cbr {
-                bitrate,
-                vbv_buffer,
-            } => (u64::from(bitrate), u64::from(vbv_buffer)),
+            RateControl::Cbr { bitrate, vbv_size } => (u64::from(bitrate), u64::from(vbv_size)),
             _ => (0, 0),
         };
         let mut credit = capacity;
         let mut fraction = 0;
-        let mut encoder = if let Some(count) = slices {
-            H264Encoder::high(
-                size,
-                tb,
-                tb,
-                60,
-                mode,
-                wmedia_bench::coding_tools("aq").unwrap(),
-                count,
-            )?
-        } else {
-            H264Encoder::live(size, tb, tb, 60, mode)?
+        let mut config = H264Config {
+            keyframe_interval: Some(60),
+            ..H264Config::basic(mode)
         };
+        if let Some(count) = slices {
+            config.profile = Profile::High;
+            (_, config.tools) = wmedia_bench::coding_tools("aq").unwrap();
+            config.slices = count.get();
+        }
+        let mut encoder = H264Encoder::new(config, size, tb, tb)?;
         for t in 0..30 {
             let mut image = pool.try_acquire().unwrap();
             let (plane, stride) = image.plane_mut(0).unwrap();
