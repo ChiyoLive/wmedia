@@ -19,6 +19,16 @@ pub struct Video {
     pub height: NonZeroU32,
 }
 
+impl Video {
+    /// Returns `None` when a dimension is zero.
+    pub fn new(width: u32, height: u32) -> Option<Self> {
+        Some(Self {
+            width: NonZeroU32::new(width)?,
+            height: NonZeroU32::new(height)?,
+        })
+    }
+}
+
 /// Audio stream properties independent of PCM storage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Audio {

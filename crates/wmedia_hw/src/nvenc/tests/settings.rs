@@ -1,7 +1,8 @@
 //! Every setting is used once per interface version. The stream must decode,
 //! and the effect is checked where the stream or the report shows it.
 use super::*;
-use wmedia_h264::{BaselineInfo, ColorTags, bits::BitReader, nal};
+use wmedia_core::ColorTags;
+use wmedia_h264::{BaselineInfo, bits::BitReader, nal};
 
 /// What one run produced.
 struct Seen {
@@ -897,7 +898,9 @@ fn try_all(cases: &[Case]) {
         for case in cases {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let nvenc = Nvenc::open_with(device.clone(), api).unwrap();
-                let mut config = nvenc.preset(Preset::P4, case.tuning, Format::Nv12).unwrap();
+                let mut config = nvenc
+                    .preset(Preset::P4, case.tuning, PixelFormat::Nv12)
+                    .unwrap();
                 config.rate.bitrate = 8_000_000;
                 config.rate.max_bitrate = 12_000_000;
                 (case.edit)(&mut config);

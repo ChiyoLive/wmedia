@@ -1,5 +1,5 @@
-use crate::{ColorTags, Error, bits::BitReader, nal::unescape};
-use wmedia_core::{TimeBase, Video};
+use crate::{Error, bits::BitReader, color, nal::unescape};
+use wmedia_core::{ColorTags, TimeBase, Video};
 
 /// Metadata from a progressive Baseline, Main or 8-bit 4:2:0 High sequence parameter set.
 #[derive(Debug, PartialEq, Eq)]
@@ -93,7 +93,7 @@ fn vui(r: &mut BitReader<'_>) -> Result<(Option<ColorTags>, Option<TimeBase>), E
         r.flag()?;
     } // overscan
     let color = if r.flag()? {
-        Some(ColorTags::read(r)?)
+        Some(color::read(r)?)
     } else {
         None
     };

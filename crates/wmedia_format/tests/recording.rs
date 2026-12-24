@@ -5,11 +5,10 @@ use std::{
     sync::Arc,
 };
 use wmedia_core::{
-    Audio, Bytes, Encoder, FramePool, Output, Packet, PacketFlags, PacketTiming, StreamDesc,
-    TimeBase, Timestamp, Video,
+    Audio, Bytes, ColorTags, Encoder, FramePool, Output, Packet, PacketFlags, PacketTiming,
+    StreamDesc, TimeBase, Timestamp, Video,
 };
 use wmedia_format::{Container, MuxError, Recording, aac_lc};
-use wmedia_h264::ColorTags;
 use wmedia_h264_enc::{H264Encoder, RateControl};
 
 const KINDS: [Container; 3] = [Container::FragmentedMp4, Container::Mp4, Container::Flv];

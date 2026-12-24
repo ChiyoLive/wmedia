@@ -5,7 +5,6 @@ pub mod avc;
 pub mod bits;
 pub mod cavlc;
 mod color;
-pub use color::ColorTags;
 mod level;
 pub use level::Vbv;
 use level::{L5_FRAME_MBS, Level};
@@ -14,7 +13,7 @@ mod sps;
 pub use sps::BaselineInfo;
 
 use bits::BitWriter;
-use wmedia_core::{Bytes, Codec, CodecId, FramingId, TimeBase, Video};
+use wmedia_core::{Bytes, Codec, CodecId, ColorTags, FramingId, TimeBase, Video};
 
 /// Errors for the progressive 8-bit 4:2:0 syntax subset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -205,8 +204,8 @@ impl ParameterSets {
         s.flag(true); // VUI
         s.bits(0, 2)?; // no aspect or overscan
         s.flag(color.is_some());
-        if let Some(color) = color {
-            color.write(&mut s)?;
+        if let Some(tags) = color {
+            color::write(tags, &mut s)?;
         }
         s.flag(false); // no chroma location
         s.flag(true);

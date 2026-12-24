@@ -1,20 +1,11 @@
 //! Input pictures, their settings and what the driver reports about them.
-use super::{ApiVersion, Error, Format, HintCounts, Slices, config::choices, sys};
+use super::{ApiVersion, Error, HintCounts, Slices, config::choices, sys};
 use std::fmt;
 use windows::Win32::Graphics::{
     Direct3D11::ID3D11Texture2D,
     Direct3D12::{ID3D12Fence, ID3D12Resource},
 };
-use wmedia_core::{AnyFrame, Bgra, Bytes, Frame, Nv12, Rgba, Timestamp, Yuv420p};
-
-/// One plane of a CPU image.
-#[derive(Clone)]
-pub struct HostPlane {
-    /// Bytes from the first visible pixel. The last row may omit padding.
-    pub data: Bytes,
-    /// Bytes from one row to the next.
-    pub stride: usize,
-}
+use wmedia_core::{AnyFrame, Frame, PixelLayout, Timestamp};
 
 /// Pixels of one picture.
 ///
@@ -23,10 +14,8 @@ pub struct HostPlane {
 /// [Encoder::uses_resource](super::Encoder::uses_resource) reports that they
 /// are free. Writing earlier changes the coded picture.
 pub enum Image {
-    /// CPU frame in one of the shared layouts.
+    /// CPU frame. The session copies it before `send` returns.
     Frame(AnyFrame),
-    /// CPU planes in the order given by [Format].
-    Planes(Vec<HostPlane>),
     /// Texture of the Direct3D 11 device that the session was opened with.
     D3d11 {
         /// Texture with the size of the picture.
@@ -50,7 +39,6 @@ impl fmt::Debug for Image {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Frame(_) => "Frame",
-            Self::Planes(_) => "Planes",
             Self::D3d11 { .. } => "D3d11",
             Self::D3d12 { .. } => "D3d12",
         })
@@ -82,17 +70,18 @@ impl Picture {
     }
 }
 
-macro_rules! from_frame {
-    ($($layout:ident),+) => {$(
-        impl From<Frame<$layout>> for Picture {
-            fn from(frame: Frame<$layout>) -> Self {
-                let pts = frame.pts;
-                Self::new(Image::Frame(AnyFrame::$layout(frame)), pts)
-            }
-        }
-    )+};
+impl From<AnyFrame> for Picture {
+    fn from(frame: AnyFrame) -> Self {
+        let pts = frame.pts;
+        Self::new(Image::Frame(frame), pts)
+    }
 }
-from_frame!(Yuv420p, Nv12, Bgra, Rgba);
+
+impl<P: PixelLayout> From<Frame<P>> for Picture {
+    fn from(frame: Frame<P>) -> Self {
+        AnyFrame::from(frame).into()
+    }
+}
 
 choices! {
     /// Type of a coded picture.
@@ -487,46 +476,4 @@ pub struct Report {
     pub average_motion: (i32, i32),
     /// Blocks or rows, according to [H264Config::statistics](super::H264Config::statistics).
     pub statistics: Vec<AreaStatistics>,
-}
-
-/// Planes of a CPU image after checking the layout.
-pub(crate) fn host_planes(
-    image: &Image,
-    format: Format,
-    width: u32,
-    height: u32,
-) -> Option<Vec<(&[u8], usize)>> {
-    fn frame<P: wmedia_core::PixelLayout>(
-        frame: &Frame<P>,
-        width: u32,
-        height: u32,
-    ) -> Option<Vec<(&[u8], usize)>> {
-        let view = frame.view();
-        let size = view.size();
-        if (size.width.get(), size.height.get()) != (width, height) {
-            return None;
-        }
-        (0..P::PLANES)
-            .map(|i| view.plane(i).map(|p| (p.data, p.stride)))
-            .collect()
-    }
-    match (image, format) {
-        (Image::Frame(AnyFrame::Yuv420p(f)), Format::Yuv420p) => frame(f, width, height),
-        (Image::Frame(AnyFrame::Nv12(f)), Format::Nv12) => frame(f, width, height),
-        (Image::Frame(AnyFrame::Bgra(f)), Format::Bgra) => frame(f, width, height),
-        (Image::Frame(AnyFrame::Rgba(f)), Format::Rgba) => frame(f, width, height),
-        (Image::Planes(planes), _) => {
-            let shape = format.planes(width, height);
-            let fits = planes.len() == shape.len()
-                && planes.iter().zip(&shape).all(|(p, &(bytes, rows))| {
-                    let needed = p
-                        .stride
-                        .checked_mul(rows - 1)
-                        .and_then(|n| n.checked_add(bytes));
-                    p.stride >= bytes && needed.is_some_and(|n| p.data.len() >= n)
-                });
-            fits.then(|| planes.iter().map(|p| (&p.data[..], p.stride)).collect())
-        }
-        _ => None,
-    }
 }

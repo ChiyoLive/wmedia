@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod codec;
+mod format;
 mod frame;
 mod pcm;
 mod stream;
@@ -9,6 +10,7 @@ mod time;
 
 pub use bytes::Bytes;
 pub use codec::*;
+pub use format::*;
 pub use frame::*;
 pub use pcm::*;
 pub use stream::*;

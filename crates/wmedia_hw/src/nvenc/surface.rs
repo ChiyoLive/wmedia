@@ -1,5 +1,5 @@
 //! Driver resources: completion events, output buffers and registered textures.
-use super::{Device, Error, Format, api::Handle, api::call, error::windows_error, sys};
+use super::{Device, Error, api::Handle, api::call, config::raw_format, error::windows_error, sys};
 use std::{
     ffi::c_void,
     sync::{Arc, Mutex, PoisonError},
@@ -34,30 +34,29 @@ use windows::{
     },
     core::{IUnknown, Interface},
 };
+use wmedia_core::{AnyFrame, PixelFormat, Plane};
 
-impl Format {
-    /// Texture formats that hold this layout.
-    fn textures(self) -> &'static [DXGI_FORMAT] {
-        match self {
-            Self::Nv12 => &[DXGI_FORMAT_NV12],
-            Self::P010 => &[DXGI_FORMAT_P010],
-            Self::Ayuv => &[DXGI_FORMAT_AYUV],
-            Self::Bgra => &[
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-                DXGI_FORMAT_B8G8R8A8_TYPELESS,
-            ],
-            Self::Rgba => &[
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-                DXGI_FORMAT_R8G8B8A8_TYPELESS,
-            ],
-            Self::Rgb10A2 => &[
-                DXGI_FORMAT_R10G10B10A2_UNORM,
-                DXGI_FORMAT_R10G10B10A2_TYPELESS,
-            ],
-            _ => &[],
-        }
+/// Texture formats that hold this layout.
+fn textures(format: PixelFormat) -> &'static [DXGI_FORMAT] {
+    match format {
+        PixelFormat::Nv12 => &[DXGI_FORMAT_NV12],
+        PixelFormat::P010 => &[DXGI_FORMAT_P010],
+        PixelFormat::Ayuv => &[DXGI_FORMAT_AYUV],
+        PixelFormat::Bgra => &[
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+            DXGI_FORMAT_B8G8R8A8_TYPELESS,
+        ],
+        PixelFormat::Rgba => &[
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+        ],
+        PixelFormat::Rgb10A2 => &[
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R10G10B10A2_TYPELESS,
+        ],
+        _ => &[],
     }
 }
 
@@ -201,7 +200,7 @@ impl Textures {
         object: IUnknown,
         subresource: u32,
         size: (u32, u32),
-        format: Format,
+        format: PixelFormat,
         keep: usize,
     ) -> Result<(TextureKey, sys::NV_ENC_INPUT_PTR), Error> {
         let key = TextureKey(object.as_raw(), subresource);
@@ -214,7 +213,7 @@ impl Textures {
                     key.0,
                     subresource,
                     size,
-                    format.raw(),
+                    raw_format(format),
                     sys::NV_ENC_INPUT_IMAGE,
                 )?;
                 self.0.push(Registered {
@@ -324,7 +323,7 @@ pub(crate) fn check_d3d11(
     texture: &ID3D11Texture2D,
     subresource: u32,
     size: (u32, u32),
-    format: Format,
+    format: PixelFormat,
 ) -> bool {
     let Device::D3d11(device) = device else {
         return false;
@@ -337,7 +336,7 @@ pub(crate) fn check_d3d11(
     };
     let level = subresource % desc.MipLevels.max(1);
     owner.is_ok_and(|owner| owner.as_raw() == device.as_raw())
-        && format.textures().contains(&desc.Format)
+        && textures(format).contains(&desc.Format)
         && level == 0
         && subresource < desc.MipLevels.max(1) * desc.ArraySize
         && desc.SampleDesc.Count == 1
@@ -350,7 +349,7 @@ pub(crate) fn check_d3d12(
     texture: &ID3D12Resource,
     fence: &ID3D12Fence,
     size: (u32, u32),
-    format: Format,
+    format: PixelFormat,
 ) -> bool {
     let Device::D3d12(device) = device else {
         return false;
@@ -366,7 +365,7 @@ pub(crate) fn check_d3d12(
         (texture.GetDesc(), same(a) && same(b))
     };
     mine && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && format.textures().contains(&desc.Format)
+        && textures(format).contains(&desc.Format)
         && desc.SampleDesc.Count == 1
         && (desc.Width, desc.Height) == (u64::from(size.0), size.1)
 }
@@ -556,12 +555,12 @@ pub(crate) struct HostBuffer {
 unsafe impl Send for HostBuffer {}
 
 impl HostBuffer {
-    pub fn new(handle: &Handle, size: (u32, u32), format: Format) -> Result<Self, Error> {
+    pub fn new(handle: &Handle, size: (u32, u32), format: PixelFormat) -> Result<Self, Error> {
         let mut raw = sys::NV_ENC_CREATE_INPUT_BUFFER {
             version: sys::NV_ENC_CREATE_INPUT_BUFFER_VER.of(handle.api),
             width: size.0,
             height: size.1,
-            bufferFmt: format.raw(),
+            bufferFmt: raw_format(format),
             ..Default::default()
         };
         call!(handle, nvEncCreateInputBuffer, &mut raw)?;
@@ -571,13 +570,8 @@ impl HostBuffer {
         })
     }
 
-    /// Copy all planes. The caller checked their sizes.
-    pub fn fill(
-        &self,
-        handle: &Handle,
-        format: Format,
-        planes: &[(&[u8], usize)],
-    ) -> Result<u32, Error> {
+    /// Copy all planes of a frame with the format and size of this buffer.
+    pub fn fill(&self, handle: &Handle, frame: &AnyFrame) -> Result<u32, Error> {
         let mut lock = sys::NV_ENC_LOCK_INPUT_BUFFER {
             version: sys::NV_ENC_LOCK_INPUT_BUFFER_VER.of(handle.api),
             inputBuffer: self.raw,
@@ -586,13 +580,15 @@ impl HostBuffer {
         call!(handle, nvEncLockInputBuffer, &mut lock)?;
         let pitch = lock.pitch as usize;
         let mut target = lock.bufferDataPtr.cast::<u8>();
-        for (index, (&(data, stride), (bytes, rows))) in planes
-            .iter()
-            .zip(format.planes(self.size.0, self.size.1))
-            .enumerate()
-        {
+        let format = frame.format();
+        for index in 0..format.planes() {
+            let (Some(Plane { data, stride }), Some((bytes, rows))) =
+                (frame.plane(index), format.shape(frame.size(), index))
+            else {
+                break;
+            };
             // The driver stores chroma planes of 4:2:0 with half the pitch.
-            let pitch = if format == Format::Yuv420p && index > 0 {
+            let pitch = if format == PixelFormat::Yuv420p && index > 0 {
                 pitch / 2
             } else {
                 pitch

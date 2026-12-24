@@ -3,7 +3,7 @@ use super::{
     ApiVersion, AreaStatistics, Capabilities, Device, Error, Force, H264Config, Image, Nvenc,
     Payload, Picture, PictureKind, QpMap, RateMode, Report, Slices, Statistics, Status,
     api::{Handle, call},
-    host_planes,
+    config::raw_format,
     surface::{
         Event, HostBuffer, Listener, OutputSlot, Target, TextureKey, Textures, check_d3d11,
         check_d3d12, fence, with_event,
@@ -24,8 +24,8 @@ use windows::{
     core::Interface,
 };
 use wmedia_core::{
-    Bytes, Codec, CodecParameters, FramingId, Output, Packet, PacketFlags, PacketTiming, Rounding,
-    Session, StreamDesc, SubmitError, TimeBase, Video,
+    Bytes, Chroma, Codec, CodecParameters, FramingId, Output, Packet, PacketFlags, PacketTiming,
+    Rounding, Session, StreamDesc, SubmitError, TimeBase, Video,
 };
 use wmedia_h264::H264;
 
@@ -116,13 +116,9 @@ impl Nvenc {
         params.encodeConfig = &mut *raw_config;
         call!(handle, nvEncInitializeEncoder, &mut params).map_err(refused)?;
         let stream = describe(&handle, size, time_base)?;
-        let (width, height) = config
-            .max_size
-            .unwrap_or((size.width.get(), size.height.get()));
-        let output_bytes = config
-            .input
-            .planes(width, height)
-            .iter()
+        let largest = config.max_size.unwrap_or(size);
+        let output_bytes = (0..config.input.planes())
+            .filter_map(|i| config.input.shape(largest, i))
             .map(|(bytes, rows)| bytes * rows)
             .sum::<usize>()
             // Lossless noise can exceed the source size. NVIDIA recommends twice the input.
@@ -179,8 +175,12 @@ fn refused(error: Error) -> Error {
     }
 }
 
+fn dimensions(size: Video) -> (u32, u32) {
+    (size.width.get(), size.height.get())
+}
+
 fn check_size(config: &H264Config, caps: &Capabilities, size: Video) -> Result<(), Error> {
-    let (width, height) = (size.width.get(), size.height.get());
+    let (width, height) = dimensions(size);
     let invalid = |reason| {
         Err(Error::Invalid {
             setting: "picture size",
@@ -190,7 +190,7 @@ fn check_size(config: &H264Config, caps: &Capabilities, size: Video) -> Result<(
     if width < caps.min_width || height < caps.min_height {
         return invalid("smaller than the GPU supports");
     }
-    let (max_width, max_height) = config.max_size.unwrap_or((width, height));
+    let (max_width, max_height) = dimensions(config.max_size.unwrap_or(size));
     if max_width > caps.max_width || max_height > caps.max_height {
         return invalid("larger than the GPU supports");
     }
@@ -198,9 +198,9 @@ fn check_size(config: &H264Config, caps: &Capabilities, size: Video) -> Result<(
         return invalid("larger than the maximum size of the settings");
     }
     let odd = match config.coding.chroma {
-        super::Chroma::Yuv420 => (width | height) & 1,
-        super::Chroma::Yuv422 => width & 1,
-        super::Chroma::Yuv444 => 0,
+        Chroma::Yuv420 => (width | height) & 1,
+        Chroma::Yuv422 => width & 1,
+        Chroma::Yuv444 => 0,
     };
     if odd != 0 {
         return invalid("must be even with subsampled chroma");
@@ -215,10 +215,10 @@ fn initialize(
     interval: TimeBase,
     direct3d12: bool,
 ) -> sys::NV_ENC_INITIALIZE_PARAMS {
-    let (width, height) = (size.width.get(), size.height.get());
+    let (width, height) = dimensions(size);
     let (dar_width, dar_height) = config.display_aspect.unwrap_or((width, height));
     // Direct3D 12 sessions require a maximum.
-    let (max_width, max_height) = config.max_size.unwrap_or((width, height));
+    let (max_width, max_height) = dimensions(config.max_size.unwrap_or(size));
     let (seconds, pictures) = interval.ratio();
     let mut raw = sys::NV_ENC_INITIALIZE_PARAMS {
         version: sys::NV_ENC_INITIALIZE_PARAMS_VER.of(handle.api),
@@ -236,7 +236,11 @@ fn initialize(
         maxEncodeWidth: max_width,
         maxEncodeHeight: max_height,
         tuningInfo: config.tuning().raw(),
-        bufferFormat: if direct3d12 { config.input.raw() } else { 0 },
+        bufferFormat: if direct3d12 {
+            raw_format(config.input)
+        } else {
+            0
+        },
         outputStatsLevel: config.statistics.raw(),
         ..Default::default()
     };
@@ -445,7 +449,7 @@ impl Encoder {
     }
 
     fn dimensions(&self) -> (u32, u32) {
-        (self.size.width.get(), self.size.height.get())
+        dimensions(self.size)
     }
 
     fn blocks(&self) -> (usize, usize) {
@@ -592,9 +596,9 @@ impl Encoder {
     fn matches(&self, image: &Image) -> bool {
         let (size, format) = (self.dimensions(), self.config.input);
         match image {
-            Image::Frame(_) | Image::Planes(_) => {
+            Image::Frame(frame) => {
                 matches!(self.device, Device::D3d11(_))
-                    && host_planes(image, format, size.0, size.1).is_some()
+                    && (frame.format(), frame.size()) == (format, self.size)
             }
             Image::D3d11 {
                 texture,
@@ -615,8 +619,7 @@ impl Encoder {
         let keep = self.capacity() * 2;
         // Upcasting keeps the interface pointer that the driver expects.
         let (object, subresource) = match image {
-            Image::Frame(_) | Image::Planes(_) => {
-                let planes = host_planes(image, format, size.0, size.1).unwrap_or_default();
+            Image::Frame(frame) => {
                 let buffer = loop {
                     match self.hosts.pop() {
                         Some(buffer) if buffer.size == size => break buffer,
@@ -624,7 +627,7 @@ impl Encoder {
                         None => break HostBuffer::new(&self.handle, size, format)?,
                     }
                 };
-                return match buffer.fill(&self.handle, format, &planes) {
+                return match buffer.fill(&self.handle, frame) {
                     Ok(pitch) => {
                         raw.inputBuffer = buffer.raw;
                         raw.inputPitch = pitch;
@@ -1008,7 +1011,7 @@ impl wmedia_core::Encoder for Encoder {
             frameIdx: (self.count - self.base) as u32,
             inputTimeStamp: self.count,
             inputDuration: 1,
-            bufferFmt: self.config.input.raw(),
+            bufferFmt: raw_format(self.config.input),
             pictureStruct: sys::NV_ENC_PIC_STRUCT_FRAME,
             ..Default::default()
         });

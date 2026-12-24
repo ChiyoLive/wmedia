@@ -1,6 +1,7 @@
 //! Session-wide picture identities. Pixel storage is sharded by slice.
 //! Only completed, budget-approved reference pictures advance the slots.
-use super::{ColorTags, EncodingMode, Error, H264Encoder, Slice, Vbv};
+use super::{EncodingMode, Error, H264Encoder, Slice, Vbv};
+use wmedia_core::ColorTags;
 
 /// Maximum short-term P search depth. Independent of the disposable B limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

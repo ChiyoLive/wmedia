@@ -5,7 +5,8 @@ use std::{
     env,
     path::{Path, PathBuf},
 };
-use wmedia::h264_enc::{ColorTags, EncodingMode, RateControl};
+use wmedia::core::ColorTags;
+use wmedia::h264_enc::{EncodingMode, RateControl};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Mode {

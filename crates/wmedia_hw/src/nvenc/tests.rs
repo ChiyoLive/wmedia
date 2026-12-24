@@ -8,7 +8,8 @@ use super::*;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use wmedia_core::{
-    Encoder as _, FramePool, Nv12, Output, Packet, Session, TimeBase, Timestamp, Video,
+    BitDepth, Encoder as _, FramePool, Nv12, Output, Packet, PixelFormat, Session, TimeBase,
+    Timestamp, Video,
 };
 
 const SIZE: (u32, u32) = (640, 368);
@@ -195,7 +196,7 @@ fn presets_survive_the_translation_byte_for_byte() {
                 Tuning::UltraLowLatency,
                 Tuning::Lossless,
             ] {
-                let config = nvenc.preset(preset, tuning, Format::Nv12).unwrap();
+                let config = nvenc.preset(preset, tuning, PixelFormat::Nv12).unwrap();
                 let again = config.write(api);
                 let mut raw = sys::NV_ENC_PRESET_CONFIG {
                     version: sys::NV_ENC_PRESET_CONFIG_VER.of(api),
@@ -238,7 +239,7 @@ fn every_version_encodes_every_preset() {
                 Tuning::Lossless,
             ] {
                 let nvenc = Nvenc::open_with(device.clone(), api).unwrap();
-                let config = nvenc.preset(preset, tuning, Format::Nv12).unwrap();
+                let config = nvenc.preset(preset, tuning, PixelFormat::Nv12).unwrap();
                 let mut encoder = nvenc
                     .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
                     .unwrap();

@@ -6,9 +6,9 @@ use std::sync::{
 };
 use std::task::{Wake, Waker};
 use std::time::{Duration, Instant};
-use wmedia_core::{Bytes, SubmitError};
+use wmedia_core::{AnyFrame, Bytes, Chroma, ColorTags, SharedPlane, SubmitError};
 use wmedia_format::{Container, Recording};
-use wmedia_h264::{BaselineInfo, ColorTags, nal};
+use wmedia_h264::{BaselineInfo, nal};
 
 /// Red, green, blue and grey quarters.
 pub(super) const COLORS: [[u8; 3]; 4] =
@@ -19,14 +19,10 @@ pub(super) fn quarter(x: u32, y: u32) -> usize {
 }
 
 /// An image whose quarters hold these samples, as Y, U, V or R, G, B.
-fn quarters(format: Format, colors: &[[u8; 3]; 4]) -> Image {
+fn quarters(format: PixelFormat, colors: &[[u8; 3]; 4]) -> Image {
     let (width, height) = SIZE;
     let at = |x, y| colors[quarter(x, y)];
-    let mut planes: Vec<Vec<u8>> = format
-        .planes(width, height)
-        .iter()
-        .map(|_| Vec::new())
-        .collect();
+    let mut planes = vec![Vec::new(); format.planes()];
     for y in 0..height {
         for x in 0..width {
             let [a, b, c] = at(x, y);
@@ -35,38 +31,36 @@ fn quarters(format: Format, colors: &[[u8; 3]; 4]) -> Image {
                 (wide(low) | wide(middle) << 10 | wide(high) << 20 | 3 << 30).to_le_bytes()
             };
             match format {
-                Format::Nv12 | Format::Yuv420p => {
+                PixelFormat::Nv12 | PixelFormat::Yuv420p => {
                     planes[0].push(a);
                     if (x | y) & 1 == 0 {
                         planes[1].push(b);
-                        planes[if format == Format::Nv12 { 1 } else { 2 }].push(c);
+                        planes[if format == PixelFormat::Nv12 { 1 } else { 2 }].push(c);
                     }
                 }
-                Format::Yuv444p => {
+                PixelFormat::Yuv444p => {
                     for (plane, n) in planes.iter_mut().zip([a, b, c]) {
                         plane.push(n);
                     }
                 }
-                Format::Ayuv => planes[0].extend([c, b, a, 255]),
-                Format::Bgra => planes[0].extend([c, b, a, 255]),
-                Format::Rgba => planes[0].extend([a, b, c, 255]),
-                Format::Bgr10A2 => planes[0].extend(word(c, b, a)),
-                Format::Rgb10A2 => planes[0].extend(word(a, b, c)),
+                PixelFormat::Ayuv => planes[0].extend([c, b, a, 255]),
+                PixelFormat::Bgra => planes[0].extend([c, b, a, 255]),
+                PixelFormat::Rgba => planes[0].extend([a, b, c, 255]),
+                PixelFormat::Bgr10A2 => planes[0].extend(word(c, b, a)),
+                PixelFormat::Rgb10A2 => planes[0].extend(word(a, b, c)),
                 _ => unreachable!(),
             }
         }
     }
-    let strides = format.planes(width, height);
-    Image::Planes(
-        planes
-            .into_iter()
-            .zip(strides)
-            .map(|(data, (stride, _))| HostPlane {
-                data: Bytes::from(data),
-                stride,
-            })
-            .collect(),
-    )
+    let planes: Vec<_> = planes
+        .into_iter()
+        .enumerate()
+        .map(|(i, data)| SharedPlane {
+            data: Bytes::from(data),
+            stride: format.shape(size(width, height), i).unwrap().0,
+        })
+        .collect();
+    Image::Frame(AnyFrame::from_planes(format, size(width, height), &planes).unwrap())
 }
 
 /// Decoded Y, U and V in the middle of each quarter.
@@ -90,7 +84,7 @@ pub(super) fn convert(rgb: [u8; 3], red: f64, blue: f64, full: bool) -> [f64; 3]
 }
 
 fn encode_quarters(
-    format: Format,
+    format: PixelFormat,
     colors: &[[u8; 3]; 4],
     edit: impl Fn(&mut H264Config),
 ) -> [[u8; 3]; 4] {
@@ -137,7 +131,7 @@ fn every_input_format_keeps_its_colors() {
                 }),
             ),
         ] {
-            let ten_bit = matches!(format, Format::Bgr10A2 | Format::Rgb10A2);
+            let ten_bit = matches!(format, PixelFormat::Bgr10A2 | PixelFormat::Rgb10A2);
             for chroma in [Chroma::Yuv420, Chroma::Yuv444] {
                 if ten_bit && chroma == Chroma::Yuv444 {
                     continue;
@@ -194,7 +188,7 @@ fn versions_mix_between_threads() {
                 for _ in 0..60 {
                     let nvenc = Nvenc::open_with(device.clone(), api).unwrap();
                     let config = nvenc
-                        .preset(Preset::P1, Tuning::LowLatency, Format::Nv12)
+                        .preset(Preset::P1, Tuning::LowLatency, PixelFormat::Nv12)
                         .unwrap();
                     let mut encoder = nvenc
                         .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
@@ -209,7 +203,7 @@ fn versions_mix_between_threads() {
 fn encoder(edit: impl Fn(&mut H264Config)) -> Encoder {
     let nvenc = Nvenc::open(device()).unwrap();
     let mut config = nvenc
-        .preset(Preset::P4, Tuning::LowLatency, Format::Nv12)
+        .preset(Preset::P4, Tuning::LowLatency, PixelFormat::Nv12)
         .unwrap();
     config.rate.mode = RateMode::Constant;
     config.rate.bitrate = 8_000_000;
@@ -274,7 +268,7 @@ fn bitrate_and_frame_rate_change_while_encoding() {
 #[ignore = "requires an NVIDIA GPU and ffmpeg"]
 fn picture_size_changes_with_a_new_stream_description() {
     let small = size(320, 192);
-    let mut encoder = encoder(|c| c.max_size = Some(SIZE));
+    let mut encoder = encoder(|c| c.max_size = Some(size(SIZE.0, SIZE.1)));
     let mut pool = FramePool::new(size(SIZE.0, SIZE.1), 1).unwrap();
     let mut small_pool = FramePool::<Nv12>::new(small, 1).unwrap();
     let (mut packets, mut reports) = (Vec::new(), Vec::new());
@@ -473,7 +467,7 @@ fn refused_settings_are_named() {
     let refuse = |edit: fn(&mut H264Config)| {
         let nvenc = Nvenc::open(device()).unwrap();
         let mut config = nvenc
-            .preset(Preset::P4, Tuning::LowLatency, Format::Nv12)
+            .preset(Preset::P4, Tuning::LowLatency, PixelFormat::Nv12)
             .unwrap();
         edit(&mut config);
         nvenc
@@ -537,7 +531,7 @@ fn the_session_limit_is_a_separate_error() {
     let mut open = Vec::new();
     let error = loop {
         let started = Nvenc::open(device.clone()).and_then(|nvenc| {
-            let config = nvenc.preset(Preset::P1, Tuning::LowLatency, Format::Nv12)?;
+            let config = nvenc.preset(Preset::P1, Tuning::LowLatency, PixelFormat::Nv12)?;
             nvenc.encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
         });
         match started {
@@ -571,7 +565,7 @@ fn packets_fit_the_mp4_muxer() {
     ];
     for (index, (tuning, edit)) in edits.into_iter().enumerate() {
         let nvenc = Nvenc::open(device()).unwrap();
-        let mut config = nvenc.preset(Preset::P4, tuning, Format::Nv12).unwrap();
+        let mut config = nvenc.preset(Preset::P4, tuning, PixelFormat::Nv12).unwrap();
         config.rate.mode = RateMode::ConstantQp;
         config.rate.constant_qp = Qp::all(20);
         config.vui.color = Some(ColorTags::BT709);

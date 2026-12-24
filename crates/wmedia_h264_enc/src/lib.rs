@@ -20,10 +20,10 @@ pub use tuning::Tuning;
 use picture::{Picture, Trial};
 use std::sync::{Arc, OnceLock};
 use wmedia_core::{
-    Encoder, Frame, Output, Packet, PacketFlags, PacketTiming, Plane, Rounding, Session,
+    ColorTags, Encoder, Frame, Output, Packet, PacketFlags, PacketTiming, Plane, Rounding, Session,
     StreamDesc, SubmitError, TimeBase, Video, Yuv420p,
 };
-pub use wmedia_h264::{ColorTags, Error, Vbv};
+pub use wmedia_h264::{Error, Vbv};
 use wmedia_h264::{H264, Layout, ParameterSets, Slice};
 
 /// Backwards-compatible name for the P0 intra-only constructor.

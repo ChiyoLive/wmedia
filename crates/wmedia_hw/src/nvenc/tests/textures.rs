@@ -63,7 +63,7 @@ fn direct3d11_textures_are_encoded_in_place() {
     for api in ApiVersion::ALL {
         for tuning in [Tuning::LowLatency, Tuning::HighQuality] {
             let nvenc = Nvenc::open_with(device.clone(), api).unwrap();
-            let config = nvenc.preset(Preset::P4, tuning, Format::Nv12).unwrap();
+            let config = nvenc.preset(Preset::P4, tuning, PixelFormat::Nv12).unwrap();
             let mut encoder = nvenc
                 .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
                 .unwrap();
@@ -93,7 +93,7 @@ fn a_texture_can_be_repeated_while_it_is_in_use() {
     let texture = texture11(d3d, 0);
     let nvenc = Nvenc::open(device.clone()).unwrap();
     let config = nvenc
-        .preset(Preset::P4, Tuning::HighQuality, Format::Nv12)
+        .preset(Preset::P4, Tuning::HighQuality, PixelFormat::Nv12)
         .unwrap();
     let mut encoder = nvenc
         .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
@@ -123,9 +123,9 @@ fn foreign_and_mismatched_textures_are_returned() {
     let texture = texture11(d3d, 0);
     let mut pool = FramePool::new(size(SIZE.0, SIZE.1), 1).unwrap();
     for (device, format, image) in [
-        (mine.clone(), Format::Nv12, Some(texture.clone())),
-        (other.clone(), Format::Bgra, Some(texture.clone())),
-        (mine, Format::Bgra, None),
+        (mine.clone(), PixelFormat::Nv12, Some(texture.clone())),
+        (other.clone(), PixelFormat::Bgra, Some(texture.clone())),
+        (mine, PixelFormat::Bgra, None),
     ] {
         let nvenc = Nvenc::open(device).unwrap();
         let config = nvenc
@@ -342,7 +342,7 @@ fn direct3d12_textures_wait_for_their_fence() {
     for api in ApiVersion::ALL {
         for tuning in [Tuning::LowLatency, Tuning::HighQuality] {
             let nvenc = Nvenc::open_with(Device::D3d12(gpu.device.clone()), api).unwrap();
-            let config = nvenc.preset(Preset::P4, tuning, Format::Nv12).unwrap();
+            let config = nvenc.preset(Preset::P4, tuning, PixelFormat::Nv12).unwrap();
             let mut encoder = nvenc
                 .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
                 .unwrap();
@@ -386,11 +386,11 @@ fn bgra_textures_are_converted_as_tagged() {
         };
         let nvenc = Nvenc::open(device.clone()).unwrap();
         let mut config = nvenc
-            .preset(Preset::P4, Tuning::LowLatency, Format::Bgra)
+            .preset(Preset::P4, Tuning::LowLatency, PixelFormat::Bgra)
             .unwrap();
         config.rate.mode = RateMode::ConstantQp;
         config.rate.constant_qp = Qp::all(8);
-        config.vui.color = Some(wmedia_h264::ColorTags::BT709);
+        config.vui.color = Some(wmedia_core::ColorTags::BT709);
         let mut encoder = nvenc
             .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
             .unwrap();

@@ -1,9 +1,9 @@
 //! Frozen defaults: exact streams, later overrides and colour tags.
 use wmedia_core::{
-    Encoder, Frame, FramePool, Output, Session, TimeBase, Timestamp, Video, Yuv420p,
+    ColorTags, Encoder, Frame, FramePool, Output, Session, TimeBase, Timestamp, Video, Yuv420p,
 };
 use wmedia_h264::{BaselineInfo, nal};
-use wmedia_h264_enc::{ColorTags, EncodingMode, Error, H264Encoder, RateControl, Tuning, Vbv};
+use wmedia_h264_enc::{EncodingMode, Error, H264Encoder, RateControl, Tuning, Vbv};
 
 const W: usize = 320;
 const H: usize = 192;

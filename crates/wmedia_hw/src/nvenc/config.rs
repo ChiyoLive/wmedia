@@ -1,6 +1,6 @@
 //! H.264 settings, their translation and the tables of what they need.
 use super::{ApiVersion, Capabilities, Error, sys};
-use wmedia_h264::ColorTags;
+use wmedia_core::{BitDepth, Chroma, ColorTags, PixelFormat, Video};
 
 /// Never insert pictures of this kind automatically.
 pub const INFINITE: u32 = sys::NVENC_INFINITE_GOPLENGTH;
@@ -223,16 +223,6 @@ choices! {
 }
 
 choices! {
-    /// Bits per coded sample.
-    BitDepth, "bit depth" {
-        /// Eight bits.
-        Eight = NV_ENC_BIT_DEPTH_8,
-        /// Ten bits. Needs NVENC 13.0 and a GPU with H.264 High 10.
-        Ten = NV_ENC_BIT_DEPTH_10,
-    }
-}
-
-choices! {
     /// Two views packed into one picture, signalled in an SEI message.
     FramePacking, "frame packing" {
         /// No message.
@@ -282,121 +272,30 @@ choices! {
     }
 }
 
-/// Memory layout of the input pictures.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum Format {
-    /// 8-bit 4:2:0, luma and interleaved chroma.
-    Nv12,
-    /// 8-bit 4:2:0 in three planes. CPU images only.
-    Yuv420p,
-    /// 10-bit 4:2:0, luma and interleaved chroma in the upper bits of 16.
-    P010,
-    /// 8-bit 4:2:2, luma and interleaved chroma. CPU images only.
-    Nv16,
-    /// 10-bit 4:2:2, luma and interleaved chroma in the upper bits of 16.
-    P210,
-    /// 8-bit 4:4:4 in three planes. CPU images only.
-    Yuv444p,
-    /// 10-bit 4:4:4 in three planes, upper bits of 16. CPU images only.
-    Yuv444p10,
-    /// Packed 4:4:4 with the bytes V, U, Y, A.
-    Ayuv,
-    /// Bytes B, G, R, A. The GPU converts to YUV.
-    Bgra,
-    /// Bytes R, G, B, A. The GPU converts to YUV.
-    Rgba,
-    /// 32-bit words with blue in the lowest ten bits.
-    Bgr10A2,
-    /// 32-bit words with red in the lowest ten bits.
-    Rgb10A2,
-}
-
-impl Format {
-    /// Every format.
-    pub const ALL: [Self; 12] = [
-        Self::Nv12,
-        Self::Yuv420p,
-        Self::P010,
-        Self::Nv16,
-        Self::P210,
-        Self::Yuv444p,
-        Self::Yuv444p10,
-        Self::Ayuv,
-        Self::Bgra,
-        Self::Rgba,
-        Self::Bgr10A2,
-        Self::Rgb10A2,
-    ];
-
-    pub(crate) const fn raw(self) -> sys::NV_ENC_BUFFER_FORMAT {
-        match self {
-            Self::Nv12 => sys::NV_ENC_BUFFER_FORMAT_NV12,
-            Self::Yuv420p => sys::NV_ENC_BUFFER_FORMAT_IYUV,
-            Self::P010 => sys::NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
-            Self::Nv16 => sys::NV_ENC_BUFFER_FORMAT_NV16,
-            Self::P210 => sys::NV_ENC_BUFFER_FORMAT_P210,
-            Self::Yuv444p => sys::NV_ENC_BUFFER_FORMAT_YUV444,
-            Self::Yuv444p10 => sys::NV_ENC_BUFFER_FORMAT_YUV444_10BIT,
-            Self::Ayuv => sys::NV_ENC_BUFFER_FORMAT_AYUV,
-            Self::Bgra => sys::NV_ENC_BUFFER_FORMAT_ARGB,
-            Self::Rgba => sys::NV_ENC_BUFFER_FORMAT_ABGR,
-            Self::Bgr10A2 => sys::NV_ENC_BUFFER_FORMAT_ARGB10,
-            Self::Rgb10A2 => sys::NV_ENC_BUFFER_FORMAT_ABGR10,
-        }
-    }
-
-    pub(crate) fn from_raw(raw: sys::NV_ENC_BUFFER_FORMAT) -> Option<Self> {
-        Self::ALL.into_iter().find(|f| f.raw() == raw)
-    }
-
-    /// Chroma of a YUV format. RGB can be coded with 4:2:0 or 4:4:4.
-    pub const fn chroma(self) -> Option<Chroma> {
-        match self {
-            Self::Nv12 | Self::Yuv420p | Self::P010 => Some(Chroma::Yuv420),
-            Self::Nv16 | Self::P210 => Some(Chroma::Yuv422),
-            Self::Yuv444p | Self::Yuv444p10 | Self::Ayuv => Some(Chroma::Yuv444),
-            _ => None,
-        }
-    }
-
-    /// Bits per input sample.
-    pub const fn depth(self) -> BitDepth {
-        match self {
-            Self::P010 | Self::P210 | Self::Yuv444p10 | Self::Bgr10A2 | Self::Rgb10A2 => {
-                BitDepth::Ten
-            }
-            _ => BitDepth::Eight,
-        }
-    }
-
-    /// Bytes per row and number of rows of each plane.
-    pub fn planes(self, width: u32, height: u32) -> Vec<(usize, usize)> {
-        let (w, h) = (width as usize, height as usize);
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        match self {
-            Self::Nv12 => vec![(w, h), (cw * 2, ch)],
-            Self::P010 => vec![(w * 2, h), (cw * 4, ch)],
-            Self::Yuv420p => vec![(w, h), (cw, ch), (cw, ch)],
-            Self::Nv16 => vec![(w, h), (cw * 2, h)],
-            Self::P210 => vec![(w * 2, h), (cw * 4, h)],
-            Self::Yuv444p => vec![(w, h); 3],
-            Self::Yuv444p10 => vec![(w * 2, h); 3],
-            Self::Ayuv | Self::Bgra | Self::Rgba | Self::Bgr10A2 | Self::Rgb10A2 => {
-                vec![(w * 4, h)]
-            }
-        }
+/// Value of the driver interface, or undefined for a layout it lacks.
+pub(crate) const fn raw_format(format: PixelFormat) -> sys::NV_ENC_BUFFER_FORMAT {
+    match format {
+        PixelFormat::Nv12 => sys::NV_ENC_BUFFER_FORMAT_NV12,
+        PixelFormat::Yuv420p => sys::NV_ENC_BUFFER_FORMAT_IYUV,
+        PixelFormat::P010 => sys::NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
+        PixelFormat::Nv16 => sys::NV_ENC_BUFFER_FORMAT_NV16,
+        PixelFormat::P210 => sys::NV_ENC_BUFFER_FORMAT_P210,
+        PixelFormat::Yuv444p => sys::NV_ENC_BUFFER_FORMAT_YUV444,
+        PixelFormat::Yuv444p10 => sys::NV_ENC_BUFFER_FORMAT_YUV444_10BIT,
+        PixelFormat::Ayuv => sys::NV_ENC_BUFFER_FORMAT_AYUV,
+        PixelFormat::Bgra => sys::NV_ENC_BUFFER_FORMAT_ARGB,
+        PixelFormat::Rgba => sys::NV_ENC_BUFFER_FORMAT_ABGR,
+        PixelFormat::Bgr10A2 => sys::NV_ENC_BUFFER_FORMAT_ARGB10,
+        PixelFormat::Rgb10A2 => sys::NV_ENC_BUFFER_FORMAT_ABGR10,
+        _ => sys::NV_ENC_BUFFER_FORMAT_UNDEFINED,
     }
 }
 
-/// Coded chroma resolution.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum Chroma {
-    /// Half width and half height.
-    Yuv420,
-    /// Half width. Needs NVENC 13.0.
-    Yuv422,
-    /// Full size.
-    Yuv444,
+const fn raw_depth(depth: BitDepth) -> sys::NV_ENC_BIT_DEPTH {
+    match depth {
+        BitDepth::Eight => sys::NV_ENC_BIT_DEPTH_8,
+        BitDepth::Ten => sys::NV_ENC_BIT_DEPTH_10,
+    }
 }
 
 /// H.264 profile.
@@ -786,7 +685,7 @@ pub struct H264Config {
     // Keeps driver values that have no field here.
     base: Box<sys::NV_ENC_CONFIG>,
     /// Layout of the input pictures. See [Self::set_input].
-    pub input: Format,
+    pub input: PixelFormat,
     /// Profile.
     pub profile: Profile,
     /// level_idc, with 9 for level 1b. `None` selects the lowest level that fits.
@@ -804,7 +703,7 @@ pub struct H264Config {
     /// Display aspect ratio. `None` means square pixels.
     pub display_aspect: Option<(u32, u32)>,
     /// Largest picture size for later changes of the size. `None` fixes the size.
-    pub max_size: Option<(u32, u32)>,
+    pub max_size: Option<Video>,
     /// Largest number of motion hints per block for list 0 and list 1.
     pub motion_hints: Option<[HintCounts; 2]>,
     /// Statistics for each block or row.
@@ -840,7 +739,7 @@ impl H264Config {
 
     /// Set the input format together with the coded chroma and bit depth
     /// that keep all of its information. RGB is coded as 4:2:0.
-    pub fn set_input(&mut self, input: Format) {
+    pub fn set_input(&mut self, input: PixelFormat) {
         self.input = input;
         self.coding.chroma = input.chroma().unwrap_or(Chroma::Yuv420);
         self.coding.depth = input.depth();
@@ -865,7 +764,7 @@ impl H264Config {
         Ok(Self {
             preset,
             tuning,
-            input: Format::Nv12,
+            input: PixelFormat::Nv12,
             profile: if raw.profileGUID == sys::GUID::default() {
                 // Presets leave the choice open.
                 Profile::Auto
@@ -944,8 +843,9 @@ impl H264Config {
                     _ => return Err(unknown("chroma")),
                 },
                 depth: match h.outputBitDepth {
-                    0 => BitDepth::Eight,
-                    n => BitDepth::read(n)?,
+                    0 | sys::NV_ENC_BIT_DEPTH_8 => BitDepth::Eight,
+                    sys::NV_ENC_BIT_DEPTH_10 => BitDepth::Ten,
+                    _ => return Err(unknown("bit depth")),
                 },
                 entropy: Entropy::read(h.entropyCodingMode)?,
                 adaptive_transform: AdaptiveTransform::read(h.adaptiveTransformMode)?,
@@ -1116,8 +1016,8 @@ impl H264Config {
             Chroma::Yuv422 => 2,
             Chroma::Yuv444 => 3,
         };
-        h.outputBitDepth = c.depth.raw();
-        h.inputBitDepth = self.input.depth().raw();
+        h.outputBitDepth = raw_depth(c.depth);
+        h.inputBitDepth = raw_depth(self.input.depth());
         h.entropyCodingMode = c.entropy.raw();
         h.adaptiveTransformMode = c.adaptive_transform.raw();
         h.bdirectMode = c.direct.raw();
@@ -1259,7 +1159,7 @@ const SINCE: &[(&str, ApiVersion, Used)] = &[
         c.coding.chroma == Chroma::Yuv422
     }),
     ("4:2:2 input", ApiVersion::V13_0, |c| {
-        matches!(c.input, Format::Nv16 | Format::P210)
+        matches!(c.input, PixelFormat::Nv16 | PixelFormat::P210)
     }),
     ("temporal filter", ApiVersion::V13_0, |c| {
         c.structure.temporal_filter != TemporalFilter::Off

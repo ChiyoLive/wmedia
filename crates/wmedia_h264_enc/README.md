@@ -7,8 +7,8 @@ A pure Rust H.264 encoder for 8-bit progressive YUV420P. Fractional luma motion 
 `H264Encoder::preset` opens a session with the settings we recommend for a mode. They are frozen as `mac-dev4` and are the same on every platform. The other constructors start from a plain configuration for experiments and older comparisons.
 
 ```rust
-use wmedia_core::{TimeBase, Video};
-use wmedia_h264_enc::{ColorTags, EncodingMode, H264Encoder, RateControl};
+use wmedia_core::{ColorTags, TimeBase, Video};
+use wmedia_h264_enc::{EncodingMode, H264Encoder, RateControl};
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 let size = Video { width: 1920.try_into()?, height: 1080.try_into()? };
 let interval = TimeBase::new(1, 60).unwrap();

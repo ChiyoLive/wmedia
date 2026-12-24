@@ -1,7 +1,7 @@
 //! Adapters, devices and driver sessions before encoding starts.
 use super::{
-    ApiVersion, Error, Format, H264Config, Preset, Profile, Tuning, api::Handle, api::call,
-    error::windows_error, sys,
+    ApiVersion, Error, H264Config, Preset, Profile, Tuning, api::Handle, api::call,
+    config::raw_format, error::windows_error, sys,
 };
 use std::ffi::c_void;
 use windows::{
@@ -21,6 +21,7 @@ use windows::{
     },
     core::Interface,
 };
+use wmedia_core::PixelFormat;
 
 const NVIDIA: u32 = 0x10de;
 
@@ -218,7 +219,7 @@ impl Nvenc {
         &self,
         preset: Preset,
         tuning: Tuning,
-        input: Format,
+        input: PixelFormat,
     ) -> Result<H264Config, Error> {
         let api = self.handle.api;
         let mut raw = Box::new(sys::NV_ENC_PRESET_CONFIG {
@@ -265,7 +266,7 @@ macro_rules! capabilities {
             /// Interface version of the session that was asked.
             pub api: ApiVersion,
             /// Input formats for H.264.
-            pub formats: Vec<Format>,
+            pub formats: Vec<PixelFormat>,
             /// Selectable profiles.
             pub profiles: Vec<Profile>,
             $($(#[$doc])* pub $name: $kind,)+
@@ -417,7 +418,7 @@ fn capability(handle: &Handle, cap: sys::NV_ENC_CAPS) -> Result<i32, Error> {
     Ok(value)
 }
 
-fn formats(handle: &Handle) -> Result<Vec<Format>, Error> {
+fn formats(handle: &Handle) -> Result<Vec<PixelFormat>, Error> {
     let codec = sys::NV_ENC_CODEC_H264_GUID;
     let mut count = 0;
     call!(handle, nvEncGetInputFormatCount, codec, &mut count)?;
@@ -432,7 +433,10 @@ fn formats(handle: &Handle) -> Result<Vec<Format>, Error> {
     )?;
     raw.truncate(count as usize);
     // Formats without a safe name are left out.
-    Ok(raw.into_iter().filter_map(Format::from_raw).collect())
+    Ok(PixelFormat::ALL
+        .into_iter()
+        .filter(|&f| raw.contains(&raw_format(f)))
+        .collect())
 }
 
 fn profiles(handle: &Handle) -> Result<Vec<Profile>, Error> {

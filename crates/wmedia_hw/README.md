@@ -11,12 +11,12 @@ Available now: H.264 encoding with NVENC on 64-bit Windows. On other targets the
 ```rust,no_run
 # #[cfg(all(windows, target_pointer_width = "64"))]
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
-use wmedia_core::{Encoder, FramePool, Nv12, Output, Session, TimeBase, Timestamp, Video};
-use wmedia_hw::nvenc::{Device, Format, Nvenc, Preset, RateMode, Tuning, probe};
+use wmedia_core::{Encoder, FramePool, Nv12, Output, PixelFormat, Session, TimeBase, Timestamp, Video};
+use wmedia_hw::nvenc::{Device, Nvenc, Preset, RateMode, Tuning, probe};
 
 let gpus = probe()?;
 let nvenc = Nvenc::open(Device::on_adapter(gpus[0].luid)?)?;
-let mut config = nvenc.preset(Preset::P4, Tuning::LowLatency, Format::Nv12)?;
+let mut config = nvenc.preset(Preset::P4, Tuning::LowLatency, PixelFormat::Nv12)?;
 config.rate.mode = RateMode::Constant;
 config.rate.bitrate = 6_000_000;
 let size = Video { width: 1920.try_into()?, height: 1080.try_into()? };
@@ -63,7 +63,7 @@ A setting that is newer than the open version returns `Error::NeedsNewerApi` wit
 
 ### Input
 
-- Host memory in all formats the GPU lists, as `wmedia_core` frames or as planes.
+- Host memory in all formats the GPU lists, as `wmedia_core` frames. `AnyFrame::from_planes` wraps existing memory.
 - Direct3D 11 textures without a copy.
 - Direct3D 12 resources without a copy. The caller passes the fence and the value that signal the end of its drawing.
 

@@ -1,8 +1,7 @@
 //! Append-only ISO BMFF. Each sample has its own mdat. Only flat files
 //! retain a sample table. Fragment offsets are relative to the current moof.
 use crate::MuxError;
-use wmedia_core::{Audio, Bytes, StreamDesc, Video};
-use wmedia_h264::ColorTags;
+use wmedia_core::{Audio, Bytes, ColorTags, StreamDesc, Video};
 
 const MOVIE_SCALE: u32 = 1_000_000;
 const UNIT: [u32; 9] = [65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30];
