@@ -1,19 +1,28 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+mod access;
 pub mod avc;
 pub mod bits;
+pub mod cabac;
 pub mod cavlc;
 mod level;
 pub mod nal;
+mod pictures;
 mod pps;
 mod scaling;
+mod sei;
+mod sets;
 mod slice;
 mod sps;
 
+pub use access::AccessUnits;
 pub use level::Vbv;
+pub use pictures::{Pictures, Reference, Started};
 pub use pps::{Pps, WeightedB};
-pub use scaling::{ScalingList, ScalingLists};
+pub use scaling::{ScalingList, ScalingLists, ScalingMatrices};
+pub use sei::recovery_point;
+pub use sets::ParameterStore;
 pub use slice::{
     Deblocking, Field, FilteredEdges, ListChange, Marking, MarkingOperation, SliceHeader,
     SliceKind, SliceOrder, Weight, Weights,
@@ -54,6 +63,8 @@ pub enum Feature {
     SwitchingSlices,
     /// Slices split into partitions.
     DataPartitions,
+    /// Arbitrary slice order.
+    SliceOrder,
 }
 
 impl std::fmt::Display for Error {
@@ -80,12 +91,21 @@ impl std::fmt::Display for Feature {
             Self::SliceGroups => "slice groups",
             Self::SwitchingSlices => "SP or SI slices",
             Self::DataPartitions => "data partitions",
+            Self::SliceOrder => "slices in arbitrary order",
         })
     }
 }
 
 /// H.264 video with one complete access unit per packet.
 pub struct H264;
+
+/// Units behind start codes. The initialization data holds the parameter sets
+/// in the same form and may be empty, because the packets can repeat them.
+pub const ANNEX_B: FramingId = FramingId("h264/annex-b");
+
+/// Units behind length fields, as in MP4 and FLV. The initialization data is
+/// the AVCDecoderConfigurationRecord.
+pub const LENGTH_PREFIXED: FramingId = FramingId("h264/length-prefixed");
 
 /// One sequence and one picture parameter set with their Annex B form.
 #[derive(Clone, Debug)]
@@ -126,6 +146,6 @@ impl Codec for H264 {
     type Config = ParameterSets;
     const ID: CodecId = CodecId("h264");
     fn describe(config: &ParameterSets) -> (Video, FramingId, Bytes) {
-        (config.size, FramingId("h264/annex-b"), config.data.clone())
+        (config.size, ANNEX_B, config.data.clone())
     }
 }

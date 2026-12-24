@@ -1733,17 +1733,16 @@ fn axial<const H: bool, const V: bool>(
     sum
 }
 
-fn luma_edge(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 4]) {
+fn luma_edge(pixels: &mut [u8], stride: usize, vertical: bool, at: [u8; 2], bs: [u8; 4]) {
     // SAFETY: dispatch requires NEON. The caller validated all sixteen lines.
-    unsafe { luma_lines(pixels, stride, vertical, qp, bs) }
+    unsafe { luma_lines(pixels, stride, vertical, at, bs) }
 }
 
 #[target_feature(enable = "neon")]
-fn luma_lines(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 4]) {
-    let index = usize::from(qp - 16);
+fn luma_lines(pixels: &mut [u8], stride: usize, vertical: bool, at: [u8; 2], bs: [u8; 4]) {
+    let index = usize::from(at[0] - 16);
     let threshold = |i: usize| super::super::LIMITS[i][index] as i16;
-    let alpha = vdupq_n_s16(threshold(0));
-    let beta = vdupq_n_s16(threshold(1));
+    let [alpha, beta] = super::super::thresholds(at).map(|v| vdupq_n_s16(v as i16));
     let strong = bs == [4; 4];
     for (half, [lo, hi]) in [[bs[0], bs[1]], [bs[2], bs[3]]].into_iter().enumerate() {
         if lo | hi == 0 {
@@ -1936,13 +1935,13 @@ fn weak_lines(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, strength
     }
 }
 
-fn chroma_edge(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 4]) {
+fn chroma_edge(pixels: &mut [u8], stride: usize, vertical: bool, at: [u8; 2], bs: [u8; 4]) {
     // SAFETY: dispatch checks NEON and chroma_edge checks the full rectangle.
-    unsafe { chroma_lines(pixels, stride, vertical, qp, bs) }
+    unsafe { chroma_lines(pixels, stride, vertical, at, bs) }
 }
 
 #[target_feature(enable = "neon")]
-fn chroma_lines(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 4]) {
+fn chroma_lines(pixels: &mut [u8], stride: usize, vertical: bool, at: [u8; 2], bs: [u8; 4]) {
     let [p1, p, q, q1] = if vertical {
         // Gather the four columns of eight rows without reading any padding.
         let [a, b, c, d] = [0, 2, 4, 6].map(|j| {
@@ -1960,13 +1959,14 @@ fn chroma_lines(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u
     } else {
         [0, 1, 2, 3].map(|j| load::<8>(&pixels[j * stride..]))
     };
-    let i = usize::from(qp - 16);
+    let i = usize::from(at[0] - 16);
     let limits = &super::super::LIMITS;
+    let [alpha, beta] = super::super::thresholds(at);
     let enable = vand_u8(
-        vclt_u8(vabd_u8(p, q), vdup_n_u8(limits[0][i] as u8)),
+        vclt_u8(vabd_u8(p, q), vdup_n_u8(alpha as u8)),
         vclt_u8(
             vmax_u8(vabd_u8(p1, p), vabd_u8(q1, q)),
-            vdup_n_u8(limits[1][i] as u8),
+            vdup_n_u8(beta as u8),
         ),
     );
     let (left, right) = if bs[0] == 4 {
@@ -2141,9 +2141,9 @@ fn weak_edge(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 
     // for both planes. The chroma kernel starts at p1.
     if chroma {
         let start = if vertical { 2 } else { 2 * stride };
-        chroma_edge(&mut pixels[start..], stride, vertical, qp, bs);
+        chroma_edge(&mut pixels[start..], stride, vertical, [qp; 2], bs);
     } else {
-        luma_edge(pixels, stride, vertical, qp, bs);
+        luma_edge(pixels, stride, vertical, [qp; 2], bs);
     }
 }
 

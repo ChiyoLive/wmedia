@@ -183,6 +183,70 @@ impl<'a> BitReader<'a> {
         self.offset < 8 * last + 7 - self.bytes[last].trailing_zeros() as usize
     }
 
+    // At least 57 bits from the current position, first bit highest. Bits
+    // after the end are zero.
+    #[inline]
+    fn window(&self) -> u64 {
+        let first = self.offset / 8;
+        let bytes = match self.bytes.get(first..) {
+            Some(rest) => match rest.first_chunk::<8>() {
+                Some(chunk) => u64::from_be_bytes(*chunk),
+                None => {
+                    let mut chunk = [0; 8];
+                    chunk[..rest.len()].copy_from_slice(rest);
+                    u64::from_be_bytes(chunk)
+                }
+            },
+            None => 0,
+        };
+        bytes << (self.offset % 8)
+    }
+
+    /// The next 32 bits without consuming them. Zeros follow the end.
+    #[inline]
+    pub fn peek(&self) -> u32 {
+        (self.window() >> 32) as u32
+    }
+
+    /// Consume bits that [Self::peek] returned.
+    #[inline]
+    pub fn skip(&mut self, count: usize) -> Result<(), Error> {
+        let end = self.offset.checked_add(count).ok_or(Error::Range)?;
+        if end > 8 * self.bytes.len() {
+            return Err(Error::Truncated);
+        }
+        self.offset = end;
+        Ok(())
+    }
+
+    /// Borrow whole bytes at a byte boundary and continue behind them.
+    pub fn take(&mut self, count: usize) -> Result<&'a [u8], Error> {
+        if !self.offset.is_multiple_of(8) {
+            return Err(Error::Range);
+        }
+        let first = self.offset / 8;
+        self.skip(count.checked_mul(8).ok_or(Error::Range)?)?;
+        Ok(&self.bytes[first..first + count])
+    }
+
+    /// The bytes behind a byte boundary.
+    pub fn rest(&self) -> Option<&'a [u8]> {
+        if !self.offset.is_multiple_of(8) {
+            return None;
+        }
+        self.bytes.get(self.offset / 8..)
+    }
+
+    /// Skip the zero bits before the next byte boundary, as before I_PCM.
+    pub fn align_zero(&mut self) -> Result<(), Error> {
+        while !self.offset.is_multiple_of(8) {
+            if self.flag()? {
+                return Err(Error::Range);
+            }
+        }
+        Ok(())
+    }
+
     /// Skip the one bits before the next byte boundary, as in CABAC slices.
     pub fn align_one(&mut self) -> Result<(), Error> {
         while !self.offset.is_multiple_of(8) {
@@ -194,26 +258,39 @@ impl<'a> BitReader<'a> {
     }
 
     /// Read one flag.
+    #[inline]
     pub fn flag(&mut self) -> Result<bool, Error> {
         let b = *self.bytes.get(self.offset / 8).ok_or(Error::Truncated)?;
         let bit = b & (128 >> (self.offset % 8)) != 0;
-        self.offset = self.offset.checked_add(1).ok_or(Error::Range)?;
+        self.offset += 1;
         Ok(bit)
     }
 
     /// Read a fixed field of at most 32 bits.
+    #[inline]
     pub fn bits(&mut self, width: u8) -> Result<u32, Error> {
         if width > 32 {
             return Err(Error::Range);
         }
-        let mut value = 0;
-        for _ in 0..width {
-            value = (value << 1) | u32::from(self.flag()?);
-        }
-        Ok(value)
+        let value = (self.window() >> 32) >> (32 - width);
+        self.skip(width.into())?;
+        Ok(value as u32)
     }
 
+    #[inline]
     fn golomb(&mut self) -> Result<u64, Error> {
+        let window = self.window();
+        let zeros = window.leading_zeros() as usize;
+        // The whole code is in the window.
+        if zeros <= 28 {
+            self.skip(2 * zeros + 1)?;
+            return Ok((window >> (63 - 2 * zeros)) - 1);
+        }
+        self.long_golomb()
+    }
+
+    #[cold]
+    fn long_golomb(&mut self) -> Result<u64, Error> {
         let mut zeros = 0;
         while !self.flag()? {
             zeros += 1;
@@ -225,11 +302,13 @@ impl<'a> BitReader<'a> {
     }
 
     /// Read an unsigned Exp-Golomb value.
+    #[inline]
     pub fn ue(&mut self) -> Result<u32, Error> {
         self.golomb()?.try_into().map_err(|_| Error::Range)
     }
 
     /// Read a signed Exp-Golomb value.
+    #[inline]
     pub fn se(&mut self) -> Result<i32, Error> {
         let code = self.golomb()? as i64;
         let value = if code & 1 != 0 {
@@ -382,6 +461,28 @@ mod tests {
         );
         r.flag().unwrap();
         assert_eq!(r.align_one(), Err(Error::Range));
+    }
+
+    #[test]
+    fn whole_bytes_and_peeking() {
+        let mut r = BitReader::new(&[0x12, 0x34, 0x56]);
+        assert_eq!(r.peek(), 0x1234_5600);
+        r.skip(4).unwrap();
+        assert_eq!(r.peek(), 0x2345_6000);
+        assert_eq!((r.take(1), r.rest()), (Err(Error::Range), None));
+        r.skip(4).unwrap();
+        assert_eq!(r.take(1), Ok(&[0x34][..]));
+        assert_eq!(r.rest(), Some(&[0x56][..]));
+        assert_eq!(r.take(2), Err(Error::Truncated));
+        assert_eq!(r.skip(9), Err(Error::Truncated));
+        r.skip(8).unwrap();
+        assert_eq!((r.peek(), r.rest()), (0, Some(&[][..])));
+        let mut r = BitReader::new(&[0xc0, 0x10]);
+        r.skip(2).unwrap();
+        r.align_zero().unwrap();
+        assert_eq!(r.position(), 8);
+        r.skip(1).unwrap();
+        assert_eq!(r.align_zero(), Err(Error::Range));
     }
 
     #[test]

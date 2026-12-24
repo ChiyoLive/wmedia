@@ -1,6 +1,8 @@
 //! Intra and inter coded block patterns and residual syntax (ITU-T H.264 §9.2).
+mod read;
 mod tables;
 use crate::{Error, bits::BitWriter};
+pub use read::{Levels, read_inter_pattern, read_intra_pattern, read_residual};
 
 /// Write the mapped Exp-Golomb value for an Intra4x4 coded block pattern.
 pub fn intra_pattern(w: &mut BitWriter, pattern: u8) -> Result<(), Error> {
@@ -11,13 +13,16 @@ pub fn intra_pattern(w: &mut BitWriter, pattern: u8) -> Result<(), Error> {
     Ok(())
 }
 
+// H.264 Table 9-4.
+const INTER_CBP: [u8; 48] = [
+    0, 2, 3, 7, 4, 8, 17, 13, 5, 18, 9, 14, 10, 15, 16, 11, 1, 32, 33, 36, 34, 37, 44, 40, 35, 45,
+    38, 41, 39, 42, 43, 19, 6, 24, 25, 20, 26, 21, 46, 28, 27, 47, 22, 29, 23, 30, 31, 12,
+];
+
 /// Map an inter coded block pattern to codeNum (H.264 Table 9-4).
 pub fn inter_pattern(w: &mut BitWriter, pattern: u8) -> Result<(), Error> {
-    const CODE: [u8; 48] = [
-        0, 2, 3, 7, 4, 8, 17, 13, 5, 18, 9, 14, 10, 15, 16, 11, 1, 32, 33, 36, 34, 37, 44, 40, 35,
-        45, 38, 41, 39, 42, 43, 19, 6, 24, 25, 20, 26, 21, 46, 28, 27, 47, 22, 29, 23, 30, 31, 12,
-    ];
-    w.ue((*CODE.get(usize::from(pattern)).ok_or(Error::Range)?).into());
+    let code = INTER_CBP.get(usize::from(pattern)).ok_or(Error::Range)?;
+    w.ue((*code).into());
     Ok(())
 }
 

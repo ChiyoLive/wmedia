@@ -49,22 +49,22 @@ pub(super) static TABLE: DspFns = DspFns {
             block_error::<8>(a, b, dst, limit)
         }
     }),
-    luma_edge: |pixels, stride, vertical, qp, bs| {
+    luma_edge: |pixels, stride, vertical, at, bs| {
         if bs == [4; 4] {
             // SAFETY: AVX2 dispatch and a validated p3..q3 footprint.
-            unsafe { strong_edge::<false>(pixels, stride, vertical, qp) }
+            unsafe { strong_edge::<false>(pixels, stride, vertical, at) }
         } else {
             // SAFETY: TABLE requires AVX2 and luma_edge validates the whole p3..q3 footprint.
-            unsafe { edge::<false>(pixels, stride, vertical, qp, bs) }
+            unsafe { edge::<false>(pixels, stride, vertical, at, bs) }
         }
     },
-    chroma_edge: |pixels, stride, vertical, qp, bs| {
+    chroma_edge: |pixels, stride, vertical, at, bs| {
         if bs == [4; 4] {
             // SAFETY: AVX2 dispatch and a validated p1..q1 footprint.
-            unsafe { strong_edge::<true>(pixels, stride, vertical, qp) }
+            unsafe { strong_edge::<true>(pixels, stride, vertical, at) }
         } else {
             // SAFETY: AVX2 dispatch, with a validated p1..q1 footprint.
-            unsafe { edge::<true>(pixels, stride, vertical, qp, bs) }
+            unsafe { edge::<true>(pixels, stride, vertical, at, bs) }
         }
     },
     chroma,
@@ -107,9 +107,9 @@ pub(super) static TABLE: DspFns = DspFns {
             if chroma {
                 // The legacy weak_edge API starts at p3 for both planes.
                 let start = if vertical { 2 } else { 2 * stride };
-                edge::<true>(&mut pixels[start..], stride, vertical, qp, bs);
+                edge::<true>(&mut pixels[start..], stride, vertical, [qp; 2], bs);
             } else {
-                edge::<false>(pixels, stride, vertical, qp, bs);
+                edge::<false>(pixels, stride, vertical, [qp; 2], bs);
             }
         }
     },
@@ -457,11 +457,10 @@ fn store_columns<const CHROMA: bool>(pixels: &mut [u8], stride: usize, [a, b, c,
 // Strength four may update three samples on either side independently.
 // Test both sides against the original pixels before writing either one.
 #[target_feature(enable = "avx2")]
-fn strong_edge<const CHROMA: bool>(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8) {
+fn strong_edge<const CHROMA: bool>(pixels: &mut [u8], stride: usize, vertical: bool, at: [u8; 2]) {
     let [p3, p2, p1, p, q, q1, q2, q3] = edge_samples::<CHROMA>(pixels, stride, vertical);
-    let index = usize::from(qp - 16);
-    let alpha = super::super::LIMITS[0][index] as i16;
-    let beta = _mm256_set1_epi16(super::super::LIMITS[1][index] as i16);
+    let [alpha, beta] = super::super::thresholds(at).map(|v| v as i16);
+    let beta = _mm256_set1_epi16(beta);
     let diff = |a, b| _mm256_abs_epi16(_mm256_sub_epi16(a, b));
     let boundary = diff(p, q);
     let enable = _mm256_and_si256(
@@ -523,9 +522,16 @@ fn strong_edge<const CHROMA: bool>(pixels: &mut [u8], stride: usize, vertical: b
 }
 
 #[target_feature(enable = "avx2")]
-fn edge<const CHROMA: bool>(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 4]) {
+fn edge<const CHROMA: bool>(
+    pixels: &mut [u8],
+    stride: usize,
+    vertical: bool,
+    at: [u8; 2],
+    bs: [u8; 4],
+) {
     let [_, p2, p1, p, q, q1, q2, _] = edge_samples::<CHROMA>(pixels, stride, vertical);
-    let index = usize::from(qp - 16);
+    let [alpha, beta] = super::super::thresholds(at).map(|v| v as i16);
+    let index = usize::from(at[0] - 16);
     let limit = |i: usize| super::super::LIMITS[i][index] as i16;
     // A disabled segment has a negative clip limit, distinct from tc0=0.
     let [a, b, c, d] = bs.map(|s| {
@@ -540,13 +546,13 @@ fn edge<const CHROMA: bool>(pixels: &mut [u8], stride: usize, vertical: bool, qp
     } else {
         _mm256_setr_epi16(a, a, a, a, b, b, b, b, c, c, c, c, d, d, d, d)
     };
-    let beta = _mm256_set1_epi16(limit(1));
+    let beta = _mm256_set1_epi16(beta);
     let zero = _mm256_setzero_si256();
     let diff = |a, b| _mm256_abs_epi16(_mm256_sub_epi16(a, b));
     let enable = _mm256_andnot_si256(
         _mm256_cmpgt_epi16(zero, tc0),
         _mm256_and_si256(
-            _mm256_cmpgt_epi16(_mm256_set1_epi16(limit(0)), diff(p, q)),
+            _mm256_cmpgt_epi16(_mm256_set1_epi16(alpha), diff(p, q)),
             _mm256_cmpgt_epi16(beta, _mm256_max_epi16(diff(p1, p), diff(q1, q))),
         ),
     );

@@ -1,18 +1,20 @@
 //! Binary arithmetic encoding for progressive 4:2:0 I/P/B slices (H.264 §9.3).
 mod pricing;
-pub(super) use pricing::MotionPrices;
-mod tables;
 use super::{
     ChromaMode, Meta,
     bipred::Motion,
     motion::{Mv, Reference, Shape},
 };
-use wmedia_h264::bits::BitWriter;
+pub(super) use pricing::MotionPrices;
+use wmedia_h264::{
+    bits::BitWriter,
+    cabac::{CONTEXTS, LAST_8X8, LPS, SIGNIFICANT_8X8, TRANSITION, models},
+};
 
 #[derive(Clone)]
 pub(super) struct State {
     // High bits hold pStateIdx, low bit holds valMPS.
-    models: [u8; 313],
+    models: [u8; CONTEXTS],
     // Clone with the arithmetic state so losing RDO trials leave no trace.
     #[cfg(feature = "residual-stats")]
     pub(super) residual_q8: [u64; 4],
@@ -25,25 +27,13 @@ pub(super) struct State {
     outstanding: usize,
 }
 
-// H.264 §9.3.3.1, frame scan ctxIdxInc values for ctxBlockCat 5.
-const SIG: [usize; 63] = [
-    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
-    7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12,
-    13, 11, 14, 10, 12,
-];
-fn last8(i: usize) -> usize {
-    let last = match i {
-        0 => 0,
-        1..=15 => 1,
-        16..=31 => 2,
-        32..=39 => 3,
-        40..=47 => 4,
-        48..=51 => 5,
-        52..=55 => 6,
-        56..=59 => 7,
-        _ => 8,
-    };
-    294 + last
+// Contexts of the significance flags at one position of an 8×8 block.
+#[inline]
+fn flags8(i: usize) -> (usize, usize) {
+    (
+        279 + usize::from(SIGNIFICANT_8X8[i]),
+        294 + usize::from(LAST_8X8[i]),
+    )
 }
 
 pub(super) struct MagnitudePrices {
@@ -76,7 +66,7 @@ impl State {
             let mut p = [[0; 2]; 64];
             let mut i = 0;
             while i < 64 {
-                let lps = tables::LPS[i][2] as usize;
+                let lps = LPS[i][2] as usize;
                 let mut j = 0;
                 while j < 2 {
                     let mut r = if j == 0 { 416 - lps } else { lps };
@@ -103,7 +93,7 @@ impl State {
         let sig = match N {
             15 => 152 + pos,
             16 => 134 + pos,
-            64 => 279 + SIG[pos],
+            64 => flags8(pos).0,
             _ => unreachable!(),
         };
         self.cost(sig, false)
@@ -117,7 +107,7 @@ impl State {
         let (sig, last) = match N {
             15 => (152 + i, 213 + i),
             16 => (134 + i, 195 + i),
-            64 => (279 + SIG[i], last8(i)),
+            64 => flags8(i),
             _ => unreachable!(),
         };
         let one = self.cost(sig, true);
@@ -179,21 +169,9 @@ impl State {
     }
 
     pub fn new(qp: u8, inter: bool) -> Self {
-        let init = if inter {
-            &tables::INIT_P
-        } else {
-            &tables::INIT_I
-        };
-        let models = init.map(|[m, n]| {
-            let p = (((i32::from(m) * i32::from(qp)) >> 4) + i32::from(n)).clamp(1, 126) as u8;
-            if p <= 63 {
-                (63 - p) * 2
-            } else {
-                (p - 64) * 2 + 1
-            }
-        });
         Self {
-            models,
+            // P slices use cabac_init_idc zero.
+            models: models(inter.then_some(0), qp),
             #[cfg(feature = "residual-stats")]
             residual_q8: [0; 4],
             low: 0,
@@ -278,7 +256,7 @@ fn skip_context(neighbours: [Option<Meta>; 2]) -> usize {
 fn lps_range(model: usize, range: u32) -> u32 {
     // Load all four buckets independently of the previous bin's range.
     // Bits 6 and 7 of the range select one byte of this row.
-    let row = u32::from_le_bytes(tables::LPS[model >> 1]);
+    let row = u32::from_le_bytes(LPS[model >> 1]);
     (row >> ((range >> 3) & 24)) & 255
 }
 
@@ -286,21 +264,6 @@ pub(super) struct Writer<'a> {
     s: &'a mut State,
     w: &'a mut BitWriter,
 }
-
-// Include valMPS in both the input and output model. Index by the
-// observed bin so updating a context does not depend on the interval.
-const TRANSITION: [[u8; 2]; 128] = {
-    let mut next = [[0; 2]; 128];
-    let mut i = 0;
-    while i < 128 {
-        let state = i >> 1;
-        let mps = i & 1;
-        next[i][mps] = 2 * tables::NEXT[state][1] + mps as u8;
-        next[i][1 - mps] = 2 * tables::NEXT[state][0] + (mps ^ (state == 0) as usize) as u8;
-        i += 1;
-    }
-    next
-};
 
 impl Writer<'_> {
     fn flush(&mut self, carry: u32) {
@@ -714,7 +677,7 @@ impl Writer<'_> {
             .iter()
             .rposition(|&v| v != 0)
             .expect("8x8 CBP implies nonzero");
-        self.significance::<64>(coeffs, end, |i| (279 + SIG[i], last8(i)), 303, 4);
+        self.significance::<64>(coeffs, end, flags8, 303, 4);
     }
 
     pub fn residual(&mut self, coeffs: &[i32], left: bool, top: bool) -> u8 {
@@ -912,7 +875,7 @@ fn compact_scans_match_individual_significance_level_and_sign_bins() {
                     4 => (149 + i, 210 + i),
                     15 => (152 + i, 213 + i),
                     16 => (134 + i, 195 + i),
-                    _ => (279 + SIG[i], last8(i)),
+                    _ => flags8(i),
                 };
                 let (level, cap) = match size {
                     4 => (257, 3),
@@ -1011,21 +974,6 @@ fn b_intra16_repeats_the_p_suffix_after_the_escape_prefix() {
 }
 
 #[test]
-fn transition_preserves_mps_except_for_a_state_zero_miss() {
-    for model in 0..128u8 {
-        for bit in [false, true] {
-            let state = usize::from(model >> 1);
-            let hit = u8::from(bit) == model & 1;
-            let mut s = State::new(24, true);
-            s.models[17] = model;
-            s.writer(&mut BitWriter::default()).bin(17, bit);
-            assert_eq!(s.models[17] >> 1, tables::NEXT[state][usize::from(hit)]);
-            assert_eq!(s.models[17] & 1, (model & 1) ^ u8::from(!hit && state == 0));
-        }
-    }
-}
-
-#[test]
 fn skip_price_matches_writer_for_every_interval_and_model() {
     let mut base = State::new(26, true);
     // The next shift can flush bytes that belong to earlier bins.
@@ -1076,8 +1024,7 @@ fn word_carries_match_an_unbounded_interval_until_termination() {
                 } else {
                     let ctx = (seed >> 8) as usize % s.models.len();
                     let model = s.models[ctx];
-                    let lps =
-                        u32::from(tables::LPS[usize::from(model >> 1)][(range as usize >> 6) & 3]);
+                    let lps = u32::from(LPS[usize::from(model >> 1)][(range as usize >> 6) & 3]);
                     range -= lps;
                     if model & 1 != u8::from(bit) {
                         low += u128::from(range);

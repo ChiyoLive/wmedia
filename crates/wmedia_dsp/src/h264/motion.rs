@@ -181,8 +181,8 @@ pub struct DspFns {
     rms_mb: fn(&Luma16, &Luma16) -> [u32; 4],
     satd8: fn(&Pixels8, &Pixels8) -> u32,
     intra8_satd: Intra8Satd,
-    luma_edge: fn(&mut [u8], usize, bool, u8, [u8; 4]),
-    chroma_edge: fn(&mut [u8], usize, bool, u8, [u8; 4]),
+    luma_edge: fn(&mut [u8], usize, bool, [u8; 2], [u8; 4]),
+    chroma_edge: fn(&mut [u8], usize, bool, [u8; 2], [u8; 4]),
     weak_luma: fn(&mut [u8], usize, bool, u8, u8),
     integer16: fn(Plane8<'_>, Window<'_>, u32) -> u32,
     fractional_sad: fn(Plane8<'_>, Window<'_>, Sampling, u32) -> u32,
@@ -1659,14 +1659,29 @@ impl DspFns {
         qp: u8,
         bs: [u8; 4],
     ) -> Option<()> {
+        self.luma_edge_offset(pixels, stride, vertical, [qp; 2], bs)
+    }
+
+    /// [luma_edge](Self::luma_edge) with separate indexA and indexB (clause
+    /// 8.7.2.2), as slices with filter offsets need them.
+    #[inline]
+    pub fn luma_edge_offset(
+        &self,
+        pixels: &mut [u8],
+        stride: usize,
+        vertical: bool,
+        at: [u8; 2],
+        bs: [u8; 4],
+    ) -> Option<()> {
         let (width, height) = if vertical { (8, 16) } else { (16, 8) };
         let len = stride.checked_mul(height - 1)?.checked_add(width)?;
-        if stride < width || qp > 51 || (bs != [4; 4] && bs.iter().any(|&s| s > 3)) {
+        if stride < width || at[0] > 51 || at[1] > 51 || (bs != [4; 4] && bs.iter().any(|&s| s > 3))
+        {
             return None;
         }
         let data = pixels.get_mut(..len)?;
-        if qp >= 16 && bs != [0; 4] {
-            (self.luma_edge)(data, stride, vertical, qp, bs);
+        if at[0] >= 16 && at[1] >= 16 && bs != [0; 4] {
+            (self.luma_edge)(data, stride, vertical, at, bs);
         }
         Some(())
     }
@@ -1684,14 +1699,29 @@ impl DspFns {
         qp: u8,
         bs: [u8; 4],
     ) -> Option<()> {
+        self.chroma_edge_offset(pixels, stride, vertical, [qp; 2], bs)
+    }
+
+    /// [chroma_edge](Self::chroma_edge) with separate indexA and indexB (clause
+    /// 8.7.2.2), as slices with filter offsets need them.
+    #[inline]
+    pub fn chroma_edge_offset(
+        &self,
+        pixels: &mut [u8],
+        stride: usize,
+        vertical: bool,
+        at: [u8; 2],
+        bs: [u8; 4],
+    ) -> Option<()> {
         let (width, height) = if vertical { (4, 8) } else { (8, 4) };
         let len = stride.checked_mul(height - 1)?.checked_add(width)?;
-        if stride < width || qp > 51 || (bs != [4; 4] && bs.iter().any(|&s| s > 3)) {
+        if stride < width || at[0] > 51 || at[1] > 51 || (bs != [4; 4] && bs.iter().any(|&s| s > 3))
+        {
             return None;
         }
         let data = pixels.get_mut(..len)?;
-        if qp >= 16 && bs != [0; 4] {
-            (self.chroma_edge)(data, stride, vertical, qp, bs);
+        if at[0] >= 16 && at[1] >= 16 && bs != [0; 4] {
+            (self.chroma_edge)(data, stride, vertical, at, bs);
         }
         Some(())
     }
@@ -1721,7 +1751,7 @@ impl DspFns {
     }
 }
 
-fn luma_edge(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 4]) {
+fn luma_edge(pixels: &mut [u8], stride: usize, vertical: bool, at: [u8; 2], bs: [u8; 4]) {
     let (along, step) = if vertical { (stride, 1) } else { (1, stride) };
     for (segment, strength) in bs.into_iter().enumerate() {
         if strength == 0 {
@@ -1730,7 +1760,7 @@ fn luma_edge(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 
         for j in 0..4 {
             let start = (4 * segment + j) * along;
             let mut line = std::array::from_fn(|i| pixels[start + i * step]);
-            super::deblock(&mut line, qp, strength, false);
+            super::filter_line(&mut line, at, strength, false);
             for i in 1..7 {
                 pixels[start + i * step] = line[i];
             }
@@ -1738,7 +1768,7 @@ fn luma_edge(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 
     }
 }
 
-fn chroma_edge(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8; 4]) {
+fn chroma_edge(pixels: &mut [u8], stride: usize, vertical: bool, at: [u8; 2], bs: [u8; 4]) {
     let (along, step) = if vertical { (stride, 1) } else { (1, stride) };
     for (pair, strength) in bs.into_iter().enumerate() {
         if strength == 0 {
@@ -1750,7 +1780,7 @@ fn chroma_edge(pixels: &mut [u8], stride: usize, vertical: bool, qp: u8, bs: [u8
             for (i, tap) in line[2..6].iter_mut().enumerate() {
                 *tap = pixels[start + i * step];
             }
-            super::deblock(&mut line, qp, strength, true);
+            super::filter_line(&mut line, at, strength, true);
             pixels[start + step] = line[3];
             pixels[start + 2 * step] = line[4];
         }
@@ -1970,6 +2000,8 @@ fn chroma_edge_matches_scalar_for_every_strength_pattern() {
                 } else {
                     std::array::from_fn(|i| ((pattern >> (2 * i)) & 3) as u8)
                 };
+                // Half of the patterns use slice offsets.
+                let at = [qp, (qp + (pattern % 2 * pattern % 52) as u8) % 52];
                 let base = [0, 128, 255][usize::from(pattern) % 3];
                 let mut pixels = [0; 81];
                 for v in &mut pixels {
@@ -1977,10 +2009,13 @@ fn chroma_edge_matches_scalar_for_every_strength_pattern() {
                     *v = (base + (seed >> 28) as i32 - 8).clamp(0, 255) as u8;
                 }
                 let mut expected = pixels;
-                chroma_edge(&mut expected, 11, vertical, qp, bs);
-                dsp.chroma_edge(&mut pixels[..len], 11, vertical, qp, bs)
+                chroma_edge(&mut expected, 11, vertical, at, bs);
+                dsp.chroma_edge_offset(&mut pixels[..len], 11, vertical, at, bs)
                     .unwrap();
-                assert_eq!(pixels, expected, "vertical={vertical}, qp={qp}, bs={bs:?}");
+                assert_eq!(
+                    pixels, expected,
+                    "vertical={vertical}, at={at:?}, bs={bs:?}"
+                );
             }
         }
     }
@@ -2023,6 +2058,8 @@ fn luma_edge_matches_individual_lines() {
                 } else {
                     std::array::from_fn(|i| ((pattern >> (2 * i)) & 3) as u8)
                 };
+                // Half of the patterns use slice offsets.
+                let at = [qp, (qp + (pattern % 2 * pattern % 52) as u8) % 52];
                 // Exercise asymmetric strong filtering, clipping near both
                 // limits and mixed weak strengths including disabled segments.
                 for base in [0, 128, 255] {
@@ -2032,10 +2069,13 @@ fn luma_edge_matches_individual_lines() {
                         *v = (base + (seed >> 27) as i32 - 16).clamp(0, 255) as u8;
                     }
                     let mut expected = pixels;
-                    luma_edge(&mut expected, 19, vertical, qp, bs);
-                    dsp.luma_edge(&mut pixels[..len], 19, vertical, qp, bs)
+                    luma_edge(&mut expected, 19, vertical, at, bs);
+                    dsp.luma_edge_offset(&mut pixels[..len], 19, vertical, at, bs)
                         .unwrap();
-                    assert_eq!(pixels, expected, "vertical={vertical}, qp={qp}, bs={bs:?}");
+                    assert_eq!(
+                        pixels, expected,
+                        "vertical={vertical}, at={at:?}, bs={bs:?}"
+                    );
                 }
             }
         }
