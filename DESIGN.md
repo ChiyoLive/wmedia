@@ -621,7 +621,7 @@ Universal replaces FFmpeg in one step, after the first wmedia release covers sof
 
 ## 12. Engineering conventions
 
-- Rust edition 2024; the MSRV is set at the first release; stable toolchain.
+- Rust edition 2024; the MSRV is set at the first release. [rust-toolchain.toml](rust-toolchain.toml) pins one stable minor version for development and CI.
 - Naming: crates, modules and files always use underscores (`wmedia_h264_enc`).
 - Initial CI runs native release tests, wasm compilation, clippy, rustfmt, rustdoc and cargo-deny license checks. Add Miri for scalar paths, periodic cargo-fuzz and browser execution as implementations land.
 - Performance regressions: `wmedia_bench` runs on fixed machines and reports fps and BD-rate changes on PRs. Decoders report their speed relative to FFmpeg and keep every record.

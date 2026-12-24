@@ -794,10 +794,6 @@ dependencies = [
 [[package]]
 name = "wmedia_scale"
 version = "0.1.0"
-dependencies = [
- "wmedia_core",
- "wmedia_dsp",
-]
 
 [[package]]
 name = "zerocopy"

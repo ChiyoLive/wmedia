@@ -1,0 +1,7 @@
+# The only place that sets the Rust version, for CI and every developer.
+# CONTRIBUTING.md says when and how to upgrade.
+[toolchain]
+channel = "1.100" # the latest patch release of 1.100
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]

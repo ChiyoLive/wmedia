@@ -161,11 +161,11 @@ fn coefficients(
         return Err(Error::Range);
     }
     let signs = r.bits(trailing as u8)?;
-    for i in 0..trailing {
-        out.level[i] = 1 - 2 * (signs >> (trailing - 1 - i) & 1) as i32;
+    for (i, level) in out.level[..trailing].iter_mut().enumerate() {
+        *level = 1 - 2 * (signs >> (trailing - 1 - i) & 1) as i32;
     }
     let mut suffix = u32::from(total > 10 && trailing < 3);
-    for i in trailing..total {
+    for (i, level) in out.level[..total].iter_mut().enumerate().skip(trailing) {
         let bits = r.peek();
         let prefix = bits.leading_zeros();
         // Longer prefixes need more than 32 bits and exceed every level that
@@ -192,7 +192,7 @@ fn coefficients(
             code += 2;
         }
         let magnitude = (code >> 1) + 1;
-        out.level[i] = if code & 1 == 0 {
+        *level = if code & 1 == 0 {
             magnitude as i32
         } else {
             -(magnitude as i32)

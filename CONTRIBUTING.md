@@ -21,7 +21,7 @@ git switch --no-track -c fix/cropped-luma upstream/main
 
 ## Check your work
 
-Use stable Rust with rustfmt and Clippy. Run these commands from the repository root.
+[rust-toolchain.toml](rust-toolchain.toml) pins the minor version of Rust, so a new release cannot break a change that did not touch it. rustup reads the file and installs what is missing. CI takes the latest patch release. Run `rustup update` to get it too. It does not limit projects that depend on wmedia. Run these commands from the repository root.
 
 ```sh
 cargo fmt --all --check
@@ -36,6 +36,7 @@ cargo test --locked --release --all-features -p wmedia_h264_enc -p wmedia_format
 cargo bench --locked -p wmedia_dsp --bench h264 -- --test
 ```
 
+- Upgrade Rust in its own pull request, when we need a new feature or a fix, or before a release. Change the version only in `rust-toolchain.toml` and fix what the new Clippy finds. Repeat all checks and take new speed records, because the compiler changes the speed.
 - Keep a scalar reference for SIMD. Add randomized bit-exact comparisons, including edges, cropped blocks and unusual strides. Document the safety invariants of every `unsafe` block.
 - For performance changes, report measured before/after results with the CPU, inputs, build options, thread count and settings. Include bitstream or reconstruction comparisons, or quality and bitrate changes when coding decisions change. A benchmark smoke test alone cannot establish a speedup. See the [benchmark guide](crates/wmedia_bench/README.md).
 - A new codec, muxer, converter or backend comes with its track in `wmedia_bench`: inputs, a correctness check, speed and resource use next to a reference. Microbenchmarks of single functions belong in `wmedia_dsp`. When you change a command or file format of the harness, replace the old one and note it in the [changelog](crates/wmedia_bench/CHANGELOG.md).
