@@ -83,10 +83,12 @@ class DecodeTests(unittest.TestCase):
         self.assertIn("| a | software | 1 | 82 / 102 | 80% |", out.getvalue())
 
     def test_a_longer_run_removes_the_fixed_time(self):
+        cpu_to_start = iter((1000, 1000, 9000, 1000, 1000, 1000))
+
         def run(_, row, __):
             frames = int(row["frames"])
             # Two seconds to start and half a second per picture.
-            seconds, cpu = 2 + frames / 2, 1000 + frames * 10
+            seconds, cpu = 2 + frames / 2, next(cpu_to_start) + frames * 10
             return OURS | {"fps": frames / seconds, "cpu": cpu / frames, "first_frame": frames}
         with TemporaryDirectory() as tmp:
             source = Path(tmp) / "source"
@@ -94,14 +96,19 @@ class DecodeTests(unittest.TestCase):
             row = ROW | {"path": source}
             longer = decode.repeated(self.args, row, tmp)
             self.assertEqual(longer["path"].read_bytes(), b"abc" * decode.REPEAT)
-        self.assertEqual(int(longer["frames"]), 4 * decode.REPEAT)
-        result = decode.measure(run, self.args, row, longer, 1)
-        self.assertAlmostEqual(result["fps"], 2)
-        self.assertAlmostEqual(result["cpu"], 10)
-        self.assertEqual(result["first_frame"], 4)
-        self.assertEqual(decode.measure(run, self.args, row, None, 1)["fps"], 1)
-        self.assertRaises(ValueError, decode.measure, lambda a, r, t: OURS | {"fps": int(r["frames"]) ** 2},
-                          self.args, row, longer, 1)
+            self.assertEqual(int(longer["frames"]), 4 * decode.REPEAT)
+            self.args.backend = "d3d12"
+            self.args.results, self.args.save = Path(tmp) / "results.csv", True
+            with (patch.object(decode, "DECODERS", {"wmedia": run, "ffmpeg": lambda *_: OTHER}),
+                  patch.object(decode, "output", lambda *c: "" if "status" in c else "a b c"),
+                  patch.object(decode, "check", return_value=True),
+                  redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+                decode.speed(self.args, {"a": row})
+            values = {r["metric"]: float(r["value"]) for r in decode.read(self.args.results) if r["decoder"] == "wmedia"}
+        # One slow start of three changes nothing.
+        self.assertEqual([values[k] for k in ("fps", "cpu", "first_frame")], [2, 10, 4])
+        with self.assertRaisesRegex(ValueError, "less time"):
+            decode.difference(OURS | {"fps": 1}, OURS | {"fps": 100}, [4, 20])
 
     def test_records_need_a_commit(self):
         self.args.save = True

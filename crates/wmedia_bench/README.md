@@ -45,7 +45,7 @@ python3 "$D" report                          # the last record and what became s
 | Metric | Meaning |
 |---|---|
 | `fps` | Pictures per second while decoding, without starting the process. On a GPU also without creating the decoder. Nothing is written |
-| `cpu` | CPU time of the whole process per picture. On a GPU without starting and ending it |
+| `cpu` | CPU time of the whole process per picture. On a GPU without starting and ending it, and rough, because the CPU time to start varies by hundreds of milliseconds |
 | `memory` | Peak memory of the whole process. The input is read as it is needed |
 | `delay` | Most packets that went in after the one of a picture before it came out. Includes reordering |
 | `latency_p95`, `latency_p99` | From submitting a packet to receiving its picture when packets arrive as fast as possible |

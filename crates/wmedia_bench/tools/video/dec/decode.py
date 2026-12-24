@@ -152,22 +152,23 @@ def repeated(args, row, folder):
     return row | {"path": path, "frames": str(int(row["frames"]) * REPEAT)}
 
 
-def measure(run, args, row, longer, threads):
-    """Values of one decoder. With a longer stream, time per picture is that of the pictures it has more.
+def middle(runs):
+    """The median of each metric. Neither side may profit from one lucky run."""
+    return {metric: median(run[metric] for run in runs) for metric in runs[0]}
+
+
+def difference(short, long, frames):
+    """Values for the pictures that the longer stream has more. `frames` are the pictures of both.
 
     Creating a decoder on a GPU takes as long as many pictures, and the two
     programs start their clocks at different points. The difference of two
     runs has neither.
     """
-    short = run(args, row, threads)
-    if longer is None:
-        return short
-    long = run(args, longer, threads)
-    n, m = int(row["frames"]), int(longer["frames"])
+    n, m = frames
     seconds = (m / long["fps"] - n / short["fps"]) / (m - n)
     cpu = (m * long["cpu"] - n * short["cpu"]) / (m - n)
     if min(seconds, cpu) <= 0:
-        raise ValueError(f"{row['stream_id']}: the longer stream took less time. Something else is running")
+        raise ValueError(f"the longer stream took less time ({seconds:.2g} s) or CPU time ({cpu:.2g} ms) per picture")
     first = {k: v for k, v in short.items() if k == "first_frame"}
     return long | first | {"fps": 1 / seconds, "cpu": cpu}
 
@@ -194,15 +195,17 @@ def speed(args, rows):
         for threads in args.threads:
             samples = defaultdict(list)
             with tempfile.TemporaryDirectory() as folder:
-                longer = None if args.backend == "software" else repeated(args, row, folder)
+                lengths = [row] if args.backend == "software" else [row, repeated(args, row, folder)]
                 for n in range(args.rounds):
                     order = list(DECODERS)
                     for decoder in order[::-1] if n % 2 else order:
-                        samples[decoder].append(measure(DECODERS[decoder], args, row, longer, threads))
+                        samples[decoder].append([DECODERS[decoder](args, r, threads) for r in lengths])
             for decoder, runs in samples.items():
-                for metric in runs[0]:
-                    # Neither side may profit from one lucky run.
-                    value = median(run[metric] for run in runs)
+                # First the medians, because the CPU time to start varies.
+                result, *longer = map(middle, zip(*runs, strict=True))
+                if longer:
+                    result = difference(result, *longer, [int(r["frames"]) for r in lengths])
+                for metric, value in result.items():
                     measured.append({**base, "decoder": decoder, "version": versions[decoder], "stream_id": name,
                                      "stream_sha256": row["stream_sha256"], "threads": str(threads),
                                      "metric": metric, "value": f"{value:.4g}", "unit": UNITS[metric]})
