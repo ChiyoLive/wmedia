@@ -161,7 +161,7 @@ impl Picture {
 
 /// What the device tells about a complete picture.
 pub(crate) enum Report {
-    /// Nothing was decoded, or the interface has no reports.
+    /// Nothing was decoded, or nobody asked for reports.
     None,
     D3d12(super::d3d12::Report),
 }

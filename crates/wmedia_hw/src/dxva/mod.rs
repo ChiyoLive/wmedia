@@ -41,6 +41,9 @@ pub enum Error {
     NeedsCopy,
     /// [H264DecoderConfig::frames] is more than 64.
     TooManyFrames,
+    /// [H264DecoderConfig::detect_errors] is set, but this interface does not
+    /// tell about errors. Only Direct3D 12 does.
+    NoErrorReports,
     /// The driver has no room for the data of a picture. Only Direct3D 11 has
     /// such a limit. Later pictures that refer to this one are damaged.
     PictureTooLarge,
@@ -63,6 +66,9 @@ impl fmt::Display for Error {
             }
             Self::TooManyFrames => {
                 write!(f, "an application can hold at most {MOST_FRAMES} frames")
+            }
+            Self::NoErrorReports => {
+                f.write_str("only Direct3D 12 tells about errors inside of slices")
             }
             Self::PictureTooLarge => f.write_str("the driver has no room for this picture"),
             Self::Unsupported(feature) => write!(f, "cannot decode {feature}"),
@@ -109,6 +115,8 @@ pub struct Capabilities {
     /// Largest usual picture size that the driver accepts. The driver can
     /// still refuse such a stream, so ask [check] about a concrete one.
     pub largest: Video,
+    /// Whether [H264DecoderConfig::detect_errors] is available.
+    pub error_reports: bool,
 }
 
 /// Ask all adapters what they decode, in the order of Windows and with
@@ -148,6 +156,7 @@ pub fn capabilities(device: &Device) -> Result<Capabilities, Error> {
                 };
                 return Ok(Capabilities {
                     largest: Video { width, height },
+                    error_reports: matches!(device, Device::D3d12(_)),
                 });
             }
             Err(error) => last = error,
@@ -220,11 +229,13 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(device: Device) -> Result<Self, Error> {
+    fn new(device: Device, detect_errors: bool) -> Result<Self, Error> {
         let listener = Arc::<Listener>::default();
         Ok(Self {
             submission: match &device {
-                Device::D3d12(device) => Submission::D3d12(d3d12::Engine::new(device)?),
+                Device::D3d12(device) => {
+                    Submission::D3d12(d3d12::Engine::new(device, detect_errors)?)
+                }
                 Device::D3d11(device) => Submission::D3d11(d3d11::Engine::new(device)?),
             },
             device,
@@ -297,11 +308,22 @@ pub struct H264DecoderConfig {
     /// Holding more can make [send](Decoder::send) return
     /// [Full](SubmitError::Full) until one of them is dropped. At most 64.
     pub frames: u8,
+    /// Ask the GPU after each picture whether it could decode all of it, and
+    /// set [damaged](d3d::Frame::damaged) if not. This finds wrong data inside
+    /// of slices. Lost slices and pictures are found without it.
+    ///
+    /// Off by default, because it takes about 7% of the speed on an RTX 3060.
+    /// Only Direct3D 12 has these reports. With Direct3D 11 the decoder does
+    /// not open.
+    pub detect_errors: bool,
 }
 
 impl Default for H264DecoderConfig {
     fn default() -> Self {
-        Self { frames: 4 }
+        Self {
+            frames: 4,
+            detect_errors: false,
+        }
     }
 }
 
@@ -319,11 +341,15 @@ pub struct H264Decoder {
 impl H264Decoder {
     /// Create a decoder on the device where the frames are needed.
     pub fn new(device: Device, config: H264DecoderConfig) -> Result<Self, Error> {
-        capabilities(&device)?;
+        let capabilities = capabilities(&device)?;
         if config.frames > MOST_FRAMES {
             return Err(Error::TooManyFrames);
         }
-        let hardware = Hardware::new(Engine::new(device)?, config.frames.into());
+        if config.detect_errors && !capabilities.error_reports {
+            return Err(Error::NoErrorReports);
+        }
+        let engine = Engine::new(device, config.detect_errors)?;
+        let hardware = Hardware::new(engine, config.frames.into());
         Ok(Self {
             pipeline: Pipeline::new(hardware, DEPTH),
         })

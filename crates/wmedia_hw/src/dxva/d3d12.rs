@@ -169,7 +169,8 @@ unsafe impl Sync for Upload {}
 struct Stage {
     decoder: ID3D12VideoDecoder,
     heap: ID3D12VideoDecoderHeap,
-    statistics: Arc<Statistics>,
+    // Only if the application wants to know about errors.
+    statistics: Option<Arc<Statistics>>,
 }
 
 pub(crate) struct Engine {
@@ -180,13 +181,14 @@ pub(crate) struct Engine {
     fence: ID3D12Fence,
     value: u64,
     jobs: Vec<Job>,
+    detect_errors: bool,
     stage: Option<Arc<Stage>>,
     texture: D3D12_RESOURCE_DESC,
     textures: Vec<Option<ID3D12Resource>>,
 }
 
 impl Engine {
-    pub fn new(device: &ID3D12Device) -> Result<Self, Error> {
+    pub fn new(device: &ID3D12Device, detect_errors: bool) -> Result<Self, Error> {
         let kind = D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE;
         let video: ID3D12VideoDevice = device.cast().map_err(|_| Error::NoDecoder)?;
         let desc = D3D12_COMMAND_QUEUE_DESC {
@@ -217,6 +219,7 @@ impl Engine {
                 value: 0,
                 // The list refers to the allocator until its first reset.
                 jobs: vec![Job::new(allocator)?],
+                detect_errors,
                 stage: None,
                 texture: D3D12_RESOURCE_DESC::default(),
                 textures: Vec::new(),
@@ -259,10 +262,14 @@ impl Engine {
                 .map_err(failed("CreateVideoDecoderHeap"))?;
             (decoder, heap)
         };
+        let statistics = match self.detect_errors {
+            true => Some(Arc::new(self.statistics(slots)?)),
+            false => None,
+        };
         self.stage = Some(Arc::new(Stage {
             decoder,
             heap,
-            statistics: Arc::new(self.statistics(slots)?),
+            statistics,
         }));
         self.texture = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -464,16 +471,16 @@ impl Engine {
                 self.list.Reset(&job.allocator).map_err(failed("Reset"))?;
                 transition(&self.list, &states, false);
                 self.list.DecodeFrame(&stage.decoder, &target, &input);
-                self.list.EndQuery(&stage.statistics.heap, query, index);
+                if let Some(statistics) = &stage.statistics {
+                    self.list.EndQuery(&statistics.heap, query, index);
+                }
                 transition(&self.list, &states, true);
-                self.list.ResolveQueryData(
-                    &stage.statistics.heap,
-                    query,
-                    index,
-                    1,
-                    &stage.statistics.buffer,
-                    index as u64 * size as u64,
-                );
+                if let Some(statistics) = &stage.statistics {
+                    let at = index as u64 * size as u64;
+                    let (heap, buffer) = (&statistics.heap, &statistics.buffer);
+                    self.list
+                        .ResolveQueryData(heap, query, index, 1, buffer, at);
+                }
                 self.list.Close().map_err(failed("Close"))?;
                 self.list
                     .cast::<ID3D12CommandList>()
@@ -500,10 +507,13 @@ impl Engine {
         job.event.notify(listener)?;
         job.value = self.value;
         used.push(output.clone());
-        let report = AnyReport::D3d12(Report {
-            buffer: stage.statistics.clone(),
-            index: slot.index,
-        });
+        let report = match &stage.statistics {
+            Some(buffer) => AnyReport::D3d12(Report {
+                buffer: buffer.clone(),
+                index: slot.index,
+            }),
+            None => AnyReport::None,
+        };
         job._used = Some((stage, used));
         self.jobs.push(job);
         Ok(self.picture(slot, output, entry, self.value, report))

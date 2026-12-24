@@ -143,7 +143,11 @@ fn same(frame: &AnyFrame, (expected, pixels): &(AnyFrame, Vec<u8>)) {
 }
 
 fn decoder(device: &Device, frames: u8) -> H264Decoder {
-    H264Decoder::new(device.clone(), H264DecoderConfig { frames }).unwrap()
+    let config = H264DecoderConfig {
+        frames,
+        ..Default::default()
+    };
+    H264Decoder::new(device.clone(), config).unwrap()
 }
 
 #[test]
@@ -255,7 +259,10 @@ fn many_frames_can_be_held() {
         drop(decoder);
         frames.into_iter().for_each(check);
         assert_eq!(count, 90);
-        let many = H264DecoderConfig { frames: 65 };
+        let many = H264DecoderConfig {
+            frames: 65,
+            ..Default::default()
+        };
         let error = H264Decoder::new(device, many).err();
         assert_eq!(error, Some(Error::TooManyFrames));
     }
@@ -294,6 +301,60 @@ fn a_finished_picture_wakes_the_application() {
             }
         }
         assert_eq!(count, 30);
+    }
+}
+
+/// The headers are intact, so only the decoder of the samples can notice.
+#[test]
+#[ignore = "requires a GPU that decodes H.264"]
+fn errors_inside_of_slices_are_found_on_request() {
+    let mut packets = clip(SIZE, 36);
+    let mut data = packets[14].data.to_vec();
+    let middle = data.len() / 2;
+    data[middle..middle + 24].fill(0x5a);
+    packets[14].data = data.into();
+    let marked = |damaged: &mut Vec<_>, frame: Option<Timestamp>, is: bool| {
+        damaged.extend(frame.filter(|_| is).map(|pts| pts.ticks));
+    };
+    let mut expected = Vec::new();
+    for (frame, _) in software(&packets) {
+        marked(&mut expected, frame.pts, frame.damaged);
+    }
+    // Up to the next IDR picture.
+    assert!(!expected.is_empty() && expected.len() < 12, "{expected:?}");
+    for interface in [Interface::D3d12, Interface::D3d11] {
+        let device = device(interface);
+        let config = H264DecoderConfig {
+            detect_errors: true,
+            ..Default::default()
+        };
+        let reports = capabilities(&device).unwrap().error_reports;
+        assert_eq!(reports, interface == Interface::D3d12);
+        let detecting = H264Decoder::new(device.clone(), config);
+        if reports {
+            let mut damaged = Vec::new();
+            play(&mut detecting.unwrap(), &packets, |frame| {
+                marked(&mut damaged, frame.pts, frame.damaged);
+            });
+            assert_eq!(damaged, expected);
+        } else {
+            assert_eq!(detecting.err(), Some(Error::NoErrorReports));
+        }
+        let mut count = 0;
+        play(&mut decoder(&device, 1), &packets, |frame| {
+            assert!(!frame.damaged);
+            count += 1;
+        });
+        assert_eq!(count, 36);
+        // A lost picture is found without reports.
+        let mut rest = packets.clone();
+        rest.remove(12 + 3);
+        let mut damaged = 0;
+        play(&mut decoder(&device, 1), &rest, |frame| {
+            damaged += usize::from(frame.damaged);
+        });
+        assert!(damaged > 0);
+        assert!(!device.lost());
     }
 }
 

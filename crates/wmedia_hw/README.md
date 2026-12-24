@@ -44,6 +44,7 @@ fn show(decoder: &mut H264Decoder, packet: Packet<Video>) -> Result<(), Error> {
 - **Choice.** `probe` lists what each adapter decodes through each interface. `check` tells whether a device decodes a stream whose parameter sets are known. The application picks the device. An unsupported stream is an error, and nothing switches to another interface or to software. Use Direct3D 12 if the application draws with it, because frames cannot move between the interfaces without a copy.
 - **Frames** are NV12 textures in GPU memory. The texture is larger than the picture if its size is not a multiple of 16, so draw only `size` from `crop` on. With Direct3D 11 it is one element of an array.
 - **Holding frames.** The texture is used again once the last clone of a frame is dropped. Keep one until the GPU has finished drawing it. `H264DecoderConfig::frames` says how many the application can hold, up to 64. Beyond that `send` returns `Full`. Direct3D 11 allocates all textures at the start, Direct3D 12 when they are needed.
+- **Errors.** `Frame::damaged` is set when slices or pictures are lost, and on what is predicted from them. Wrong data inside of a slice is found only with `H264DecoderConfig::detect_errors`, for example to hide broken frames or to ask the sender for a new IDR picture. It is off by default, because the question to the GPU takes about 7% of the speed. Only Direct3D 12 answers it. With Direct3D 11 the decoder then does not open. `Capabilities::error_reports` tells in advance.
 - **Encoding.** NVENC takes a frame as it is, without a copy, and keeps it as long as necessary.
 - **Host memory.** `d3d::Download` copies a frame and blocks until the GPU is done. Nothing else copies.
 
@@ -53,7 +54,7 @@ It decodes progressive H.264 with 8 bits and 4:2:0 chroma, like the software dec
 |---|---|
 | Size | 48 to 4096 pixels wide and at most 4096 high |
 | Redundant pictures | Refused. The software decoder skips them |
-| Damage inside a slice | Direct3D 12 reports it if the driver does. Direct3D 11 has no such report, so `damaged` is set only for lost slices and pictures |
+| Wrong data inside a slice | The software decoder always finds it. Direct3D 12 does on request and Direct3D 11 never. NVIDIA's driver answers the status query of DXVA there, but calls every picture intact |
 | Direct3D 12 decoders that need separate textures for references | Refused with `Error::NeedsCopy` |
 | Direct3D 11 pictures with more data than the driver has room for | `Error::PictureTooLarge`. For 1920×1080 the room is 3.1 MB |
 
