@@ -68,7 +68,7 @@ def problem(args, row, threads):
         return "" if row["needs"] else f"rejected: {result['unsupported']}"
     if result["damaged"] != "0":
         return f"{result['damaged']} pictures of an intact stream are marked as damaged"
-    return "" if sha == row["pixel_sha256"] else "wrong pictures. Find the first with the compare command"
+    return "" if sha == row["output_sha256"] else "wrong pictures. Find the first with the compare command"
 
 
 def survives(args, row, threads, seed):
@@ -275,7 +275,7 @@ def main():
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     try:
-        ok = {"check": check, "speed": speed, "report": report}[args.action](args, streams.select(streams.load(), args))
+        ok = {"check": check, "speed": speed, "report": report}[args.action](args, streams.select(streams.pinned(), args))
     except (OSError, ValueError, subprocess.CalledProcessError) as e:
         sys.exit(str(e))
     sys.exit(not ok)

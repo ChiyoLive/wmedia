@@ -2,16 +2,24 @@
 
 [中文](README.zh.md) · [Recipe](av.enc.csv) · [Generated lock](av.enc.lock.csv) · [Encoded streams](#encoded-streams) · [Acceptance protocol](../research/video/enc/protocols/tracks_protocol.md)
 
-Names say which media a table holds and which side of a codec it feeds:
+There is one table for each side of a codec. Both hold pictures and sound, but each has only the columns that its tools need:
 
 | File | Contents | Tool |
 |---|---|---|
 | `av.enc.csv`, `av.enc.lock.csv` | Clips, the input of encoders | `tools/common/corpus.py` |
-| `video.dec.csv` | Encoded video, the input of decoders | `tools/common/streams.py` |
+| `av.dec.csv`, `av.dec.lock.csv` | Encoded streams, the input of decoders | `tools/common/streams.py` |
 
-**Add every new clip to `av.enc.csv` and every encoded video stream to `video.dec.csv`. Do not create another CSV for a topic, platform or experiment.** Pictures and sound share the table of clips, because one clip can have both. The [`media`](#pictures-and-sound) column says which tests a clip is for. To run only some clips, [pick them on the command line](#pick-clips-for-a-run).
+Both pairs follow the same rules:
 
-Edit only the recipe. Maintainers generate `av.enc.lock.csv` alongside `av.enc.csv` with `process`. Review and commit both files together. The recipe has 22 fields. The lock repeats them and appends 22 measured fields. Git versions the pair. Keep media out of the repository. Private recordings, local paths and arbitrary URLs are excluded.
+- **A person writes the recipe `*.csv`.** It says where the data comes from and labels it, and nothing else.
+- **A script writes the lock `*.lock.csv`.** Everything that can be calculated belongs there, such as hashes and frame counts. Never edit it by hand. `process` generates it, and both files are reviewed and committed together.
+- **Anybody can prepare the data with only the recipe and the scripts.** Each row names its own source, and everybody can download that source from the internet. Do not point to a local file or to a row of another table, and do not add data that only you can make, such as a stream from your own encoder.
+- **A provider and an ID name the source, not a URL.** The scripts build the URL from them. To use another website, add it to the providers in `tools/common/corpus_manifest.py`.
+- **There is one pair for each side of a codec.** Add every new clip to `av.enc.csv` and every encoded stream to `av.dec.csv`. Do not create another CSV for a topic, platform or experiment.
+
+Git versions the tables. Keep media, private recordings and local paths out of the repository.
+
+The next sections describe the clips. [Encoded streams](#encoded-streams) have their own section. The recipe of the clips has 22 fields. Its lock repeats them and appends 22 measured fields. One clip can have both pictures and sound. The [`media`](#pictures-and-sound) column says which tests a clip is for. To run only some clips, [pick them on the command line](#pick-clips-for-a-run).
 
 ## Use the checked-in lock
 
@@ -53,23 +61,41 @@ The 73 locked clips cover 59 distinct content IDs: 62 clips with pictures and 11
 
 ## Encoded streams
 
-[`video.dec.csv`](video.dec.csv) lists the inputs of video decoder tests. Like the clips, only the recipe and hashes are in the repository. The prepared files are in the same cache under `streams/<stream_sha256>.<codec>`.
+[`av.dec.csv`](av.dec.csv) lists the inputs of decoder tests, so far only video. [`av.dec.lock.csv`](av.dec.lock.csv) is its lock. The downloads are in `sources/` of the same cache, the prepared streams in `streams/<stream_sha256>.<codec>`.
 
 ```sh
 S=crates/wmedia_bench/tools/common/streams.py
-python3 "$S" sync                             # all streams, 0.3 GB. Downloads 3 GB
+python3 "$S" check                            # compare both tables, works offline
+python3 "$S" sync                             # prepare all streams. Downloads 4.2 GB
 python3 "$S" sync --set conformance --stream AUD_MW_E
 ```
 
-| `set` | Contents | `source` and `recipe` |
+| `set` | Contents | Right output |
 |---|---|---|
-| `conformance` | All 204 streams of the ITU-T H.264.1 suite | The archive, then the names of the stream and its pictures inside |
-| `speed` | Six 1080p streams of x264, NVENC and wmedia, 480 pictures each | A clip of the corpus, then the encoder and its options |
+| `conformance` | All 204 streams of the ITU-T H.264.1 suite | The pictures of the suite |
+| `speed` | Five 1080p streams, 480 pictures each: animation, camera at 10 and 40 Mbps, and two games | What FFmpeg decodes |
 
-- `pixel_sha256` covers the visible planes of all pictures in output order. It comes from the pictures of the suite, or from FFmpeg for the speed streams. It is blank where the suite has no pictures.
-- `needs` names a feature that a decoder may lack. It must then refuse the stream. All other streams must decode exactly.
-- The speed streams depend on the encoder version and, for NVENC, on the GPU. `sync` stops if it makes a different stream. Copy the cached file from another machine then. The recorded ones come from FFmpeg 9.1 and an RTX 3060. The wmedia stream needs `--wmedia` with the command line tool built from the commit in its recipe.
-- To add a stream, write its row without hashes and run `lock --stream NAME`. New video formats use the same table with another `codec`, `container` or `pixel_format`.
+The fields of the recipe:
+
+| Fields | Meaning |
+|---|---|
+| `stream_id` | Unique name. The conformance streams keep the names of the suite |
+| `set` | `conformance` tests correctness. `speed` is also timed |
+| `codec` | Such as `h264`. It also tells pictures from sound |
+| `needs` | A feature that a decoder may lack. It must then refuse the stream. All other streams must decode exactly |
+| `provider`, `source_id`, `format_id`, `license` | The source, as for the [clips](#maintain-the-recipe) |
+| `members` | Only for a zip archive. The file name of the stream inside, then after a vertical bar that of the right output, if there is one |
+| `start_time_ms`, `frame_count` | Only to use a part of the source. The part starts at the last keyframe at or before this time and has this many pictures. Packets are copied, never encoded again |
+
+The size, profile and pixel format are not in the table, because the stream itself tells them. `process` measures the other fields of the lock:
+
+| Generated fields | Calculation |
+|---|---|
+| `frames` | Pictures that ffprobe decodes. Blank if FFmpeg does not support the stream either |
+| `stream_sha256` | SHA-256 of the prepared stream |
+| `output_sha256` | SHA-256 of what a right decoder returns, for video the visible planes of all pictures in output order. It never comes from our own decoder. Blank where the suite has no pictures, which is allowed only together with `needs` |
+
+To add a stream, write its row and run `process --stream NAME`. It needs FFmpeg and ffprobe and leaves the other rows of the lock as they are. New formats use the same tables with another `codec`.
 
 ## Pick clips for a run
 
@@ -177,8 +203,11 @@ Choose `original` for confirmed uncompressed originals, `lossless` for verified 
 | aom | [Archive](https://media.xiph.org/video/aomctc/test_set/) path such as `b1_syn/DOTA2_1920x1080_60_8bit_420.y4m` |
 | youtube | Eleven-character video ID such as `HiV4mL3h-eg` |
 | xiph-film | Soundtrack of an open film on [media.xiph.org](https://media.xiph.org/), such as `sintel/sintel-master-st.flac` |
-| archive | [Internet Archive](https://archive.org/) item and file, FLAC or WAV. Uploaders declare the license, so confirm that the uploader is the artist or label |
+| archive | [Internet Archive](https://archive.org/) item and file, FLAC or WAV for sound, MP4 or MKV for streams. Uploaders declare the license, so confirm that the uploader is the artist or label |
 | vcsl | WAV path in the [Versilian Community Sample Library](https://github.com/sgossner/VCSL), pinned to one commit |
+| itu | Archive of the [H.264.1 suite](https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/) such as `AVCv1/AUD_MW_E.zip`. For streams |
+| blender | Path on [download.blender.org](https://download.blender.org/) below `demo/movies/`. For streams |
+| jellyfin | File in the [Jellyfish mirror](https://repo.jellyfin.org/archive/jellyfish/media/) such as `jellyfish-40-mbps-hd-h264.mkv`. For streams |
 
 Commons titles may also end in `.flac` or `.wav`.
 

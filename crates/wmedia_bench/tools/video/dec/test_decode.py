@@ -12,7 +12,7 @@ from unittest.mock import patch
 import decode
 
 SHA = hashlib.sha256(b"pictures").hexdigest()
-ROW = {"stream_id": "a", "needs": "", "pixel_sha256": SHA, "stream_sha256": "1" * 64, "frames": "4", "codec": "h264"}
+ROW = {"stream_id": "a", "needs": "", "output_sha256": SHA, "stream_sha256": "1" * 64, "frames": "4", "codec": "h264"}
 OURS = {"fps": 80., "cpu": 9., "memory": 30., "delay": 5, "latency_p95": 20., "latency_p99": 25.}
 OTHER = {"fps": 100., "cpu": 6., "memory": 50.}
 

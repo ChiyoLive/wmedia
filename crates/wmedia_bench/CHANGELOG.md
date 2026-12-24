@@ -39,3 +39,6 @@ Changes that break commands, file formats or measuring rules of this harness. It
   | `--example decode -- INPUT [THREADS] [OUTPUT]` | `wmedia_bench dec h264 run INPUT [--threads N] [--output FILE]` |
   | `--example conformance -- FOLDER` | `tools/video/dec/decode.py check` |
   | `--example conformance -- FOLDER NAME THREADS SEED` | `tools/video/dec/decode.py check --damage SEED` |
+
+- The inputs of decoder tests are in `datasets/av.dec.csv`, written by hand, and `datasets/av.dec.lock.csv`, generated. The [rules](datasets/README.md) are the same as for the clips. `tools/common/streams.py` has the actions `check`, `process` and `sync`.
+- The speed streams are downloaded instead of encoded here, so that everybody gets the same ones. Compare speeds only between records of the same streams.

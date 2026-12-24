@@ -206,11 +206,11 @@ def verify(row, root):
             print("verified", path(row, root))
 
 
-def check_pair(rows, locked):
+def check_pair(rows, locked, fields=FIELDS):
     if rows.keys() != locked.keys():
-        raise ValueError("manifest and lock contain different clips, run process")
+        raise ValueError("manifest and lock contain different rows, run process")
     for name, row in rows.items():
-        for key in FIELDS:
+        for key in fields:
             if locked[name][key] != row[key]:
                 raise ValueError(f"{name}: changed {key}, run process")
 

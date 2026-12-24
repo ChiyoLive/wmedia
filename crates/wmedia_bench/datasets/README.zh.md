@@ -2,16 +2,24 @@
 
 [English](README.md) · [原始清单](av.enc.csv) · [生成的锁文件](av.enc.lock.csv) · [编码后的码流](#编码后的码流) · [验收协议](../research/video/enc/protocols/tracks_protocol.md)
 
-文件名写明表里是哪种媒体，以及给编码器还是解码器用：
+编码器和解码器各有一张表，都可以放画面和声音，但各自只保留脚本需要的列：
 
 | 文件 | 内容 | 脚本 |
 |---|---|---|
 | `av.enc.csv`、`av.enc.lock.csv` | 素材片段，编码器的输入 | `tools/common/corpus.py` |
-| `video.dec.csv` | 编码后的视频，解码器的输入 | `tools/common/streams.py` |
+| `av.dec.csv`、`av.dec.lock.csv` | 编码后的码流，解码器的输入 | `tools/common/streams.py` |
 
-**新素材一律加进 `av.enc.csv`，编码后的视频码流一律加进 `video.dec.csv`，不要按主题、平台或实验另开 CSV。** 一个片段可以同时有画面和声音，所以两者共用素材清单，由 [`media`](#画面与声音) 列说明片段用于哪类测试。 只想测其中几段时，[在运行时挑选](#运行时挑选片段)。
+两组表遵守同样的规则：
 
-只编辑原始清单。维护者用 `process` 从 `av.enc.csv` 生成同目录的 `av.enc.lock.csv`，两个文件一起评审和提交。前者描述选片与制备规则，后者保留全部 22 列并追加 22 列实测数据。版本由 Git 管理。仓库不收录视频、私有录像、本地路径或任意下载 URL。
+- **原始清单 `*.csv` 由人手写。** 只写数据从哪里来、打什么标签，别的都不写。
+- **锁文件 `*.lock.csv` 由脚本生成。** 凡是能算出来的都放在这里，例如哈希和帧数。不要手工修改。用 `process` 生成，两个文件一起评审和提交。
+- **任何人只凭原始清单和脚本就能制备数据。** 每一行都写明自己的来源，而且任何人都能从互联网下载。不要指向本地文件或另一张表里的某一行，也不要加入只有自己才能做出来的数据，例如自己编码的码流。
+- **来源用 provider 和 ID 表示，不写 URL。** 脚本据此拼出地址。要用新的网站，先把它加进 `tools/common/corpus_manifest.py` 的 provider 列表。
+- **编码器和解码器各一组表。** 新素材一律加进 `av.enc.csv`，编码后的码流一律加进 `av.dec.csv`，不要按主题、平台或实验另开 CSV。
+
+版本由 Git 管理。仓库不收录视频、私有录像和本地路径。
+
+下面几节讲素材片段，[编码后的码流](#编码后的码流)另有一节。素材的原始清单有 22 列，锁文件保留全部 22 列并追加 22 列实测数据。一个片段可以同时有画面和声音，由 [`media`](#画面与声音) 列说明片段用于哪类测试。只想测其中几段时，[在运行时挑选](#运行时挑选片段)。
 
 ## 使用已有锁文件
 
@@ -53,23 +61,41 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 
 ## 编码后的码流
 
-[`video.dec.csv`](video.dec.csv) 列出视频解码测试用的输入。和素材一样，仓库里只放制备方法和哈希，文件在同一个缓存的 `streams/<stream_sha256>.<codec>` 下。
+[`av.dec.csv`](av.dec.csv) 列出解码测试用的输入，目前只有视频。[`av.dec.lock.csv`](av.dec.lock.csv) 是它的锁文件。下载的文件放在同一个缓存的 `sources/`，制备好的码流放在 `streams/<stream_sha256>.<codec>`。
 
 ```sh
 S=crates/wmedia_bench/tools/common/streams.py
-python3 "$S" sync                             # 全部码流，占 0.3 GB，需下载 3 GB
+python3 "$S" check                            # 核对两张表，可离线运行
+python3 "$S" sync                             # 制备全部码流，需下载 4.2 GB
 python3 "$S" sync --set conformance --stream AUD_MW_E
 ```
 
-| `set` | 内容 | `source` 和 `recipe` |
+| `set` | 内容 | 正确输出 |
 |---|---|---|
-| `conformance` | ITU-T H.264.1 的全部 204 条码流 | 压缩包地址，以及其中码流和画面的文件名 |
-| `speed` | x264、NVENC 和 wmedia 编的六条 1080p 码流，各 480 帧 | 素材库里的片段，以及编码器和参数 |
+| `conformance` | ITU-T H.264.1 的全部 204 条码流 | 官方附带的画面 |
+| `speed` | 五条 1080p 码流，各 480 帧：动画、10 和 40 Mbps 的实拍、两种游戏 | FFmpeg 的解码结果 |
 
-- `pixel_sha256` 按输出顺序覆盖所有画面的可见部分。一致性码流用官方附带的画面计算，性能码流用 FFmpeg 解码计算。官方没有附画面时留空。
-- `needs` 写明解码器可以不支持的特性，这时必须明确拒绝。其他码流都必须逐位一致。
-- 性能码流取决于编码器版本，NVENC 还取决于显卡。`sync` 编出不同的码流时会报错停止，请从其他机器的缓存复制。现有码流由 FFmpeg 9.1 和 RTX 3060 编出。wmedia 那条需要用 `--wmedia` 传入命令行工具，按清单里写的提交构建。
-- 添加码流时，先写一行不带哈希的记录，再运行 `lock --stream NAME`。新的视频格式继续用这张表，填写相应的 `codec`、`container` 或 `pixel_format`。
+原始清单的各列：
+
+| 字段 | 含义 |
+|---|---|
+| `stream_id` | 唯一名称。一致性码流沿用官方名称 |
+| `set` | `conformance` 检查正确性，`speed` 还用于测速 |
+| `codec` | 例如 `h264`，也用来区分画面和声音 |
+| `needs` | 解码器可以不支持的特性，这时必须明确拒绝。其他码流都必须逐位一致 |
+| `provider`、`source_id`、`format_id`、`license` | 来源，写法和[素材](#维护原始清单)相同 |
+| `members` | 只用于 zip 压缩包。先写其中码流的文件名，如果附带正确输出，再用竖线隔开写它的文件名 |
+| `start_time_ms`、`frame_count` | 只在取来源的一段时填写。从这个时间或之前最近的关键帧开始，取这么多帧。直接复制数据包，不重新编码 |
+
+尺寸、profile 和像素格式不写进表里，码流自己会说明。锁文件的其余各列由 `process` 测出：
+
+| 生成的字段 | 计算方法 |
+|---|---|
+| `frames` | ffprobe 解出的帧数。FFmpeg 也不支持时留空 |
+| `stream_sha256` | 制备好的码流的 SHA-256 |
+| `output_sha256` | 正确解码结果的 SHA-256。视频按输出顺序覆盖所有画面的可见部分。绝不用我们自己的解码器计算。官方没有附画面时留空，只有填了 `needs` 的码流才允许留空 |
+
+添加码流时，先写好这一行，再运行 `process --stream NAME`。需要 FFmpeg 和 ffprobe，锁文件里的其他行保持不变。新格式继续用这两张表，填写相应的 `codec`。
 
 ## 运行时挑选片段
 
@@ -177,8 +203,11 @@ python3 "$B/tools/video/enc/join_quality.py" "$R" --mode live --clip shields --c
 | aom | [归档](https://media.xiph.org/video/aomctc/test_set/)相对路径，如 `b1_syn/DOTA2_1920x1080_60_8bit_420.y4m` |
 | youtube | 11 位视频 ID，如 `HiV4mL3h-eg` |
 | xiph-film | [media.xiph.org](https://media.xiph.org/) 上开放电影的声音，如 `sintel/sintel-master-st.flac` |
-| archive | [Internet Archive](https://archive.org/) 的条目和文件，FLAC 或 WAV。许可由上传者填写，须确认上传者就是作者或厂牌 |
+| archive | [Internet Archive](https://archive.org/) 的条目和文件，声音用 FLAC 或 WAV，码流用 MP4 或 MKV。许可由上传者填写，须确认上传者就是作者或厂牌 |
 | vcsl | [Versilian Community Sample Library](https://github.com/sgossner/VCSL) 中的 WAV 路径，固定到一个提交 |
+| itu | [H.264.1 测试集](https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/)中的压缩包，如 `AVCv1/AUD_MW_E.zip`。用于码流 |
+| blender | [download.blender.org](https://download.blender.org/) 上 `demo/movies/` 下的路径。用于码流 |
+| jellyfin | [Jellyfish 镜像](https://repo.jellyfin.org/archive/jellyfish/media/)中的文件，如 `jellyfish-40-mbps-hd-h264.mkv`。用于码流 |
 
 Commons 标题也可以用 `.flac` 或 `.wav` 结尾。
 

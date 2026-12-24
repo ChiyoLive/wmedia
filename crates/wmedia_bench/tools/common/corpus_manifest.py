@@ -36,8 +36,18 @@ SOURCES = {
     "xiph": r"(?:twitch/)?[A-Za-z0-9_-]+\.y4m",
     "wikimedia": r"[\w(【『][\w.,!&'();’–【】『』、！-]*\.(?:webm|flac|wav)",
     "xiph-film": r"(?:sintel|tearsofsteel|BBB|ED)/[A-Za-z0-9_-]+\.flac",
-    "archive": r"[A-Za-z0-9._-]+(?:/(?!\.\.?/)[\w.,()' -]+)+\.(?:flac|wav)",
+    "archive": r"[A-Za-z0-9._-]+(?:/(?!\.\.?/)[\w.,()' -]+)+\.(?:flac|wav|mp4|mkv)",
     "vcsl": r"(?:(?!\.\.?/)[\w.,# -]+/)+[\w.,# -]+\.wav",
+    "itu": r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.zip",
+    "blender": r"demo/movies/(?:[A-Za-z0-9_-]+/)+[A-Za-z0-9_.-]+\.(?:zip|mp4|mkv|mov)",
+    "jellyfin": r"[a-z0-9-]+\.mkv",
+}
+FOLDERS = {
+    "aom": "https://media.xiph.org/video/aomctc/test_set/",
+    "xiph-film": "https://media.xiph.org/",
+    "itu": "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/",
+    "blender": "https://download.blender.org/",
+    "jellyfin": "https://repo.jellyfin.org/archive/jellyfish/media/",
 }
 VCSL_COMMIT = "c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e"
 
@@ -61,13 +71,11 @@ def source_url(row):
         return "https://www.youtube.com/watch?v=" + source
     if row["format_id"]:
         raise ValueError("format_id is only for YouTube")
-    if provider == "aom":
-        return "https://media.xiph.org/video/aomctc/test_set/" + source
+    if provider in FOLDERS:
+        return FOLDERS[provider] + source
     if provider == "xiph":
         folder, sep, name = source.rpartition("/")
         return f"https://media.xiph.org/video/derf/{folder}{sep}y4m/{name}"
-    if provider == "xiph-film":
-        return "https://media.xiph.org/" + source
     if provider == "archive":
         return "https://archive.org/download/" + quote(source)
     if provider == "vcsl":
