@@ -6,6 +6,8 @@ wmedia is a Rust-native audio and video processing ecosystem, released under the
 
 Parts of it are already in use, and proven, in our cross-platform cloud live production software [ChiyoCast](https://chiyocast.com). The repository as a whole, however, is still at an early stage, and its APIs may change incompatibly at any time.
 
+The [H.264 decoder](crates/wmedia_h264_dec/README.md) covers progressive Baseline, Main and High streams, matches the ITU conformance streams in that range and can decode several pictures at once on an application thread pool.
+
 P1 provides a [pure Rust H.264 live encoder](crates/wmedia_h264_enc/README.md), [core types](crates/wmedia_core/README.md) and [fMP4, MP4 and FLV recording](crates/wmedia_format/README.md). The [benchmark harness](crates/wmedia_bench/README.md) measures intra and inter modes separately.
 
 P2.2 adds optional Main profile CABAC, quarter-pel motion estimation, macroblock mode decisions and variance AQ. CAVLC remains the default. [Real footage measurements](crates/wmedia_bench/research/video/mac/acceptance.md#before-the-presets) show improved compression. The scalar encoder still falls short of the 1080p60 live target.
@@ -131,7 +133,8 @@ Parts of wmedia are based on or inspired by these open-source projects. Thank yo
 
 | Project | License | What wmedia takes from it |
 |---|---|---|
-| [OpenH264](https://github.com/cisco/openh264) (Cisco) | [BSD-2-Clause](crates/wmedia_h264_enc/LICENSE-OpenH264) | CABAC tables; motion search candidates and partition screening, rewritten in Rust |
+| [OpenH264](https://github.com/cisco/openh264) (Cisco) | [BSD-2-Clause](crates/wmedia_h264_enc/LICENSE-OpenH264) | [CABAC tables](crates/wmedia_h264/LICENSE-OpenH264); motion search candidates and partition screening, rewritten in Rust |
+| [libavc](https://android.googlesource.com/platform/external/libavc) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_h264/LICENSE-libavc) | Initial CABAC states of P and B slices |
 | [libxaac](https://github.com/ittiam-systems/libxaac) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC-LC tables and the psychoacoustic model, rewritten in Rust |
 | [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) (NVIDIA, FFmpeg) | [MIT](crates/wmedia_hw/LICENSE-nv-codec-headers) | Declarations of the NVENC interface, translated to Rust |
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | Ideas for verifying encoder optimizations and testing screen scrolling |
@@ -147,7 +150,8 @@ To keep its licensing clean, wmedia follows a **clean-room** policy:
 
 - We do not read or port source code from GPL / LGPL projects such as x264 and FFmpeg. Implementations are based on public specifications such as those of the ITU-T, published papers, and projects under compatible licenses.
 - x264 and FFmpeg appear only as external programs in tests and benchmarks, for comparison. They are never linked or distributed.
-- The H.264 encoder includes numeric tables and Rust adaptations of motion search from OpenH264. Include [Cisco’s BSD-2-Clause notices, terms and disclaimers](crates/wmedia_h264_enc/LICENSE-OpenH264) in source and binary distributions.
+- The H.264 crates include CABAC tables from OpenH264, and the encoder also Rust adaptations of its motion search. Include [Cisco’s BSD-2-Clause notices, terms and disclaimers](crates/wmedia_h264/LICENSE-OpenH264) in source and binary distributions.
+- Other CABAC states come from libavc. Include [its Apache-2.0 notice](crates/wmedia_h264/LICENSE-libavc) as well.
 - The AAC encoder includes numeric tables and Rust adaptations from libxaac. Include [its Apache-2.0 notice](crates/wmedia_audio/LICENSE-libxaac) as well.
 - The NVENC adapter includes declarations translated from nv-codec-headers. Include [its MIT notice](crates/wmedia_hw/LICENSE-nv-codec-headers) as well.
 - Every dependency must use a license compatible with Apache-2.0, enforced in CI by `cargo-deny`.

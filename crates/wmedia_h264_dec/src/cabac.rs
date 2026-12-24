@@ -21,93 +21,40 @@ const RANGES: [[u8; 4]; 128] = {
     rows
 };
 
-pub(crate) struct Cabac<'a> {
-    data: &'a [u8],
+/// Arithmetic decoder. Long loops work on a copy, which stays in registers.
+#[derive(Clone, Copy)]
+struct Engine {
     position: usize,
     // codIOffset, followed by `spare` bits that were read ahead. Spare bits
     // are never negative between two calls.
     value: u64,
     spare: i32,
     range: u32,
-    models: [u8; 512],
 }
 
-/// Decoder without its data.
-pub(crate) struct State {
-    position: usize,
-    value: u64,
-    spare: i32,
-    range: u32,
-    models: [u8; 512],
-}
-
-impl<'a> Cabac<'a> {
-    pub fn resume(data: &'a [u8], state: &State) -> Self {
-        Self {
-            data,
-            position: state.position,
-            value: state.value,
-            spare: state.spare,
-            range: state.range,
-            models: state.models,
-        }
-    }
-
-    pub fn suspend(self) -> Box<State> {
-        Box::new(State {
-            position: self.position,
-            value: self.value,
-            spare: self.spare,
-            range: self.range,
-            models: self.models,
-        })
-    }
-
-    /// `init` is cabac_init_idc, or `None` in I slices.
-    pub fn new(data: &'a [u8], init: Option<u8>, qp: u8) -> Self {
-        let mut all = [0; 512];
-        let initial = models(init, qp);
-        all[..initial.len()].copy_from_slice(&initial);
-        let mut decoder = Self {
-            data,
-            position: 0,
+impl Engine {
+    fn new(data: &[u8], position: usize) -> Self {
+        let mut engine = Self {
+            position,
             value: 0,
-            spare: 0,
-            range: 0,
-            models: all,
+            spare: -9,
+            range: 510,
         };
-        decoder.start(0);
-        decoder
-    }
-
-    fn start(&mut self, position: usize) {
-        self.position = position;
-        self.value = 0;
-        self.spare = -9;
-        self.range = 510;
-        self.refill();
+        engine.refill(data);
+        engine
     }
 
     // Append 32 bits. Zeros follow the end of the data.
-    #[inline]
-    fn refill(&mut self) {
-        let next = match self
-            .data
-            .get(self.position..)
-            .and_then(|d| d.first_chunk::<4>())
-        {
+    #[inline(always)]
+    fn refill(&mut self, data: &[u8]) {
+        let rest = data.get(self.position..);
+        let next = match rest.and_then(|d| d.first_chunk::<4>()) {
             Some(bytes) => u32::from_be_bytes(*bytes),
-            None => self.tail(),
+            None => tail(data, self.position),
         };
         self.position += 4;
         self.value = self.value << 32 | u64::from(next);
         self.spare += 32;
-    }
-
-    #[cold]
-    fn tail(&self) -> u32 {
-        let byte = |i| self.data.get(self.position + i).copied().unwrap_or(0);
-        u32::from_be_bytes([byte(0), byte(1), byte(2), byte(3)])
     }
 
     // Bits consumed so far, as if they were read one by one.
@@ -116,8 +63,7 @@ impl<'a> Cabac<'a> {
     }
 
     #[inline(always)]
-    fn bin(&mut self, context: usize) -> bool {
-        let model = &mut self.models[context & 511];
+    fn bin(&mut self, data: &[u8], model: &mut u8) -> bool {
         let index = usize::from(*model & 127);
         let lps = u32::from(RANGES[index][(self.range >> 6 & 3) as usize]);
         let mps_range = self.range - lps;
@@ -136,46 +82,29 @@ impl<'a> Cabac<'a> {
         self.value = value;
         self.spare -= shift as i32;
         if self.spare < 0 {
-            self.refill();
+            self.refill(data);
         }
         bit != 0
     }
 
     #[inline(always)]
-    fn bypass(&mut self) -> bool {
+    fn bypass(&mut self, data: &[u8]) -> bool {
         self.spare -= 1;
         if self.spare < 0 {
-            self.refill();
+            self.refill(data);
         }
         let split = u64::from(self.range) << self.spare;
         let bit = self.value >= split;
-        if bit {
-            self.value -= split;
-        }
+        self.value -= if bit { split } else { 0 };
         bit
-    }
-
-    #[inline]
-    fn terminate(&mut self) -> bool {
-        self.range -= 2;
-        if self.value >= u64::from(self.range) << self.spare {
-            return true;
-        }
-        if self.range < 256 {
-            self.range <<= 1;
-            self.spare -= 1;
-            if self.spare < 0 {
-                self.refill();
-            }
-        }
-        false
     }
 
     // Exp-Golomb suffix of order `k`. Longer codes than 8-bit video can have
     // end the slice.
-    fn golomb(&mut self, mut k: u32) -> Result<u32, Error> {
+    #[inline(never)]
+    fn golomb(mut self, data: &[u8], mut k: u32) -> Result<(Self, u32), Error> {
         let mut value = 0;
-        while self.bypass() {
+        while self.bypass(data) {
             value += 1 << k;
             k += 1;
             if k > 20 {
@@ -184,9 +113,84 @@ impl<'a> Cabac<'a> {
         }
         while k > 0 {
             k -= 1;
-            value += u32::from(self.bypass()) << k;
+            value += u32::from(self.bypass(data)) << k;
         }
-        Ok(value)
+        Ok((self, value))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn tail(data: &[u8], position: usize) -> u32 {
+    let byte = |i| data.get(position + i).copied().unwrap_or(0);
+    u32::from_be_bytes([byte(0), byte(1), byte(2), byte(3)])
+}
+
+/// Decoder without its data.
+pub(crate) struct State {
+    engine: Engine,
+    models: [u8; 512],
+}
+
+pub(crate) struct Cabac<'a> {
+    data: &'a [u8],
+    engine: Engine,
+    models: [u8; 512],
+}
+
+impl<'a> Cabac<'a> {
+    /// `init` is cabac_init_idc, or `None` in I slices.
+    pub fn new(data: &'a [u8], init: Option<u8>, qp: u8) -> Self {
+        let mut all = [0; 512];
+        let initial = models(init, qp);
+        all[..initial.len()].copy_from_slice(&initial);
+        Self {
+            data,
+            engine: Engine::new(data, 0),
+            models: all,
+        }
+    }
+
+    pub fn resume(data: &'a [u8], state: &State) -> Self {
+        Self {
+            data,
+            engine: state.engine,
+            models: state.models,
+        }
+    }
+
+    pub fn suspend(self) -> Box<State> {
+        Box::new(State {
+            engine: self.engine,
+            models: self.models,
+        })
+    }
+
+    #[inline(always)]
+    fn bin(&mut self, context: usize) -> bool {
+        self.engine.bin(self.data, &mut self.models[context & 511])
+    }
+
+    #[inline]
+    fn bypass(&mut self) -> bool {
+        self.engine.bypass(self.data)
+    }
+
+    #[inline]
+    fn terminate(&mut self) -> bool {
+        let engine = &mut self.engine;
+        engine.range -= 2;
+        if engine.value >= u64::from(engine.range) << engine.spare {
+            return true;
+        }
+        if engine.range < 256 {
+            engine.range <<= 1;
+            engine.spare -= 1;
+            if engine.spare < 0 {
+                engine.refill(self.data);
+            }
+        }
+        false
     }
 
     // Suffix of I macroblock types after the first bin. `base` is the context
@@ -224,6 +228,9 @@ impl<'a> Cabac<'a> {
         larger_limit: usize,
         mut place: impl FnMut(usize, i32),
     ) -> Result<u8, Error> {
+        let data = self.data;
+        let models = &mut self.models;
+        let mut engine = self.engine;
         let mut positions = [0u8; 64];
         let mut count = 0;
         let mut i = 0;
@@ -234,10 +241,10 @@ impl<'a> Cabac<'a> {
                 break;
             }
             let (s, l) = flags(i);
-            if self.bin(significant + s) {
+            if engine.bin(data, &mut models[(significant + s) & 511]) {
                 positions[count & 63] = i as u8;
                 count += 1;
-                if self.bin(last + l) {
+                if engine.bin(data, &mut models[(last + l) & 511]) {
                     break;
                 }
             }
@@ -247,22 +254,29 @@ impl<'a> Cabac<'a> {
         for &position in positions[..count.min(64)].iter().rev() {
             let first = if larger > 0 { 0 } else { (ones + 1).min(4) };
             let mut magnitude = 1;
-            if self.bin(level + first) {
+            if engine.bin(data, &mut models[(level + first) & 511]) {
                 let context = level + 5 + larger.min(larger_limit);
                 magnitude = 2;
-                while magnitude < 15 && self.bin(context) {
+                while magnitude < 15 && engine.bin(data, &mut models[(context) & 511]) {
                     magnitude += 1;
                 }
                 if magnitude == 15 {
-                    magnitude += self.golomb(0)? as i32;
+                    let suffix;
+                    (engine, suffix) = engine.golomb(data, 0)?;
+                    magnitude += suffix as i32;
                 }
                 larger += 1;
             } else {
                 ones += 1;
             }
-            let value = if self.bypass() { -magnitude } else { magnitude };
+            let value = if engine.bypass(data) {
+                -magnitude
+            } else {
+                magnitude
+            };
             place(position.into(), value);
         }
+        self.engine = engine;
         Ok(count as u8)
     }
 }
@@ -406,7 +420,9 @@ impl Entropy for Cabac<'_> {
                 }
             }
             if magnitude == 9 {
-                magnitude += self.golomb(3)? as i32;
+                let suffix;
+                (self.engine, suffix) = self.engine.golomb(self.data, 3)?;
+                magnitude += suffix as i32;
             }
             *out = if self.bypass() { -magnitude } else { magnitude } as i16;
         }
@@ -502,16 +518,16 @@ impl Entropy for Cabac<'_> {
     }
 
     fn pcm(&mut self) -> Result<&[u8], Error> {
-        let start = self.consumed().div_ceil(8);
+        let start = self.engine.consumed().div_ceil(8);
         let data = self.data;
         let samples = data.get(start..start + 384).ok_or(Error::Truncated)?;
-        self.start(start + 384);
+        self.engine = Engine::new(data, start + 384);
         Ok(samples)
     }
 
     fn end(&mut self) -> Result<bool, Error> {
         let end = self.terminate();
-        if self.consumed() > 8 * self.data.len() {
+        if self.engine.consumed() > 8 * self.data.len() {
             return Err(Error::Truncated);
         }
         Ok(end)

@@ -1740,6 +1740,21 @@ fn rows(
         })))
     };
     let h = |j: usize| half(horizontal(row(j + y)));
+    // Consecutive rows share five taps, so load only one line for each.
+    macro_rules! columns {
+        ($predict:expr) => {{
+            let predict = $predict;
+            let wide = |j: usize| _mm256_cvtepu8_epi16(sample(j));
+            let mut taps: [__m256i; 6] = std::array::from_fn(wide);
+            for j in 0..height {
+                if !emit(j, predict(j, half(six(taps)))) || j + 1 == height {
+                    break;
+                }
+                let [_, b, c, d, e, f] = taps;
+                taps = [b, c, d, e, f, wide(j + 6)];
+            }
+        }};
+    }
     macro_rules! each {
         ($predict:expr) => {{
             let predict = $predict;
@@ -1752,6 +1767,9 @@ fn rows(
     }
     match (dx, dy) {
         (2, 0) => each!(h),
+        (0, 2) if step == 1 => columns!(|_, v| v),
+        (0, 1 | 3) if step == 1 => columns!(|j: usize, v| _mm_avg_epu8(v, sample(j + y))),
+        (1 | 3, 1 | 3) if step == 1 => columns!(|j: usize, v| _mm_avg_epu8(v, h(j))),
         (0, 2) => each!(vertical),
         (_, 0) => each!(|j: usize| _mm_avg_epu8(h(j), sample(j + y))),
         (0, _) => each!(|j: usize| _mm_avg_epu8(vertical(j), sample(j + y))),

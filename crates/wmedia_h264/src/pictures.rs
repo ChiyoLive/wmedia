@@ -519,3 +519,189 @@ impl Kept {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Restrictions, Vui};
+
+    // A stream with `references` reference frames that delays the output by
+    // up to `reordered` pictures.
+    struct Stream {
+        sps: Sps,
+        pictures: Pictures<u32>,
+        shown: Vec<u32>,
+    }
+
+    impl Stream {
+        fn new(references: u8, reordered: u32) -> Self {
+            let restrictions = Restrictions {
+                motion_over_edges: true,
+                picture_bytes_denominator: 0,
+                macroblock_bits_denominator: 0,
+                log2_motion: [16; 2],
+                reorder_frames: reordered,
+                buffered_frames: 4,
+            };
+            let sps = Sps {
+                profile: 100,
+                order: PictureOrder::Explicit { bits: 6 },
+                reference_frames: references,
+                vui: Some(Vui {
+                    restrictions: Some(restrictions),
+                    ..Vui::default()
+                }),
+                ..Sps::default()
+            };
+            Self {
+                sps,
+                pictures: Pictures::default(),
+                shown: Vec::new(),
+            }
+        }
+
+        // Pictures are named after their display order.
+        fn add(&mut self, header: SliceHeader) -> Started {
+            let started = self.pictures.start(&header, &self.sps).unwrap();
+            let name = u32::from(header.order.low_bits);
+            self.pictures
+                .finish(&header, started, name, |p| self.shown.push(p));
+            started
+        }
+
+        fn lists(&mut self, header: &SliceHeader) -> [Vec<(u32, bool)>; 2] {
+            let started = self.pictures.start(header, &self.sps).unwrap();
+            let lists = self.pictures.lists(header, started.order);
+            lists.map(|l| l.iter().map(|r| (r.picture, r.missing)).collect())
+        }
+    }
+
+    fn header(kind: SliceKind, frame_num: u16, order: u16) -> SliceHeader {
+        let mut header = SliceHeader {
+            kind,
+            frame_num,
+            reference: true,
+            active: [2; 2],
+            ..SliceHeader::default()
+        };
+        header.order.low_bits = order;
+        header
+    }
+
+    fn idr() -> SliceHeader {
+        SliceHeader {
+            idr: Some(0),
+            marking: Marking::Idr {
+                discard_output: false,
+                long_term: false,
+            },
+            ..header(SliceKind::I, 0, 0)
+        }
+    }
+
+    const FOUND: bool = false;
+    const MISSING: bool = true;
+
+    #[test]
+    fn p_lists_begin_with_the_latest_picture_and_can_be_changed() {
+        let mut stream = Stream::new(3, 0);
+        stream.add(idr());
+        for n in 1..5 {
+            stream.add(header(SliceKind::P, n, 2 * n));
+        }
+        let mut next = header(SliceKind::P, 5, 10);
+        // The first two pictures left the window of three.
+        next.active[0] = 4;
+        let expected = vec![(8, FOUND), (6, FOUND), (4, FOUND), (8, MISSING)];
+        assert_eq!(stream.lists(&next)[0], expected);
+        next.active[0] = 3;
+        next.reorder[0] = vec![ListChange::Back(3), ListChange::Forward(1)];
+        let expected = vec![(4, FOUND), (6, FOUND), (8, FOUND)];
+        assert_eq!(stream.lists(&next)[0], expected);
+    }
+
+    #[test]
+    fn b_lists_follow_the_display_order() {
+        let mut stream = Stream::new(3, 1);
+        stream.add(idr());
+        stream.add(header(SliceKind::P, 1, 8));
+        stream.add(header(SliceKind::P, 2, 4));
+        let mut b = header(SliceKind::B, 3, 6);
+        b.active = [3; 2];
+        let [past, future] = stream.lists(&b);
+        assert_eq!(past, [(4, FOUND), (0, FOUND), (8, FOUND)]);
+        assert_eq!(future, [(8, FOUND), (4, FOUND), (0, FOUND)]);
+        // Without a future picture the second list must differ.
+        b.order.low_bits = 10;
+        let [past, future] = stream.lists(&b);
+        assert_eq!(past, [(8, FOUND), (4, FOUND), (0, FOUND)]);
+        assert_eq!(future, [(4, FOUND), (8, FOUND), (0, FOUND)]);
+    }
+
+    #[test]
+    fn long_term_pictures_stay_until_they_are_dropped() {
+        let mut stream = Stream::new(2, 0);
+        stream.add(idr());
+        let mut keep = header(SliceKind::P, 1, 2);
+        let convert = MarkingOperation::Convert { back: 1, index: 0 };
+        keep.marking = Marking::Operations(vec![MarkingOperation::LimitLongTerm(1), convert]);
+        stream.add(keep);
+        for n in 2..6 {
+            stream.add(header(SliceKind::P, n, 2 * n));
+        }
+        let next = header(SliceKind::P, 6, 12);
+        assert_eq!(stream.lists(&next)[0], [(10, FOUND), (0, FOUND)]);
+        let mut drop = next;
+        drop.marking = Marking::Operations(vec![MarkingOperation::DropLongTerm(0)]);
+        stream.add(drop);
+        let next = header(SliceKind::P, 7, 14);
+        assert_eq!(stream.lists(&next)[0], [(12, FOUND), (10, FOUND)]);
+    }
+
+    #[test]
+    fn lost_references_leave_marked_replacements() {
+        let mut stream = Stream::new(2, 0);
+        assert!(!stream.add(idr()).lost);
+        assert!(!stream.add(header(SliceKind::P, 1, 2)).lost);
+        let after = header(SliceKind::P, 3, 6);
+        assert_eq!(stream.lists(&after)[0], [(2, MISSING), (2, FOUND)]);
+        let mut stream = Stream::new(2, 0);
+        stream.add(idr());
+        assert!(stream.add(header(SliceKind::P, 3, 6)).lost);
+        // The stream can also leave numbers out on purpose.
+        let mut stream = Stream::new(2, 0);
+        stream.sps.frame_num_gaps = true;
+        stream.add(idr());
+        assert!(!stream.add(header(SliceKind::P, 3, 6)).lost);
+    }
+
+    #[test]
+    fn output_waits_no_longer_than_the_reordering_needs() {
+        let mut stream = Stream::new(2, 1);
+        stream.add(idr());
+        assert_eq!(stream.shown, []);
+        stream.add(header(SliceKind::P, 1, 4));
+        assert_eq!(stream.shown, [0]);
+        let mut b = header(SliceKind::B, 2, 2);
+        b.reference = false;
+        stream.add(b);
+        assert_eq!(stream.shown, [0, 2]);
+        // An IDR picture restarts the count and releases everything.
+        stream.add(idr());
+        assert_eq!(stream.shown, [0, 2, 4]);
+        stream.pictures.flush(|p| stream.shown.push(p));
+        assert_eq!(stream.shown, [0, 2, 4, 0]);
+    }
+
+    #[test]
+    fn display_order_continues_when_its_counters_wrap() {
+        let mut stream = Stream::new(1, 0);
+        let mut orders = vec![stream.add(idr()).order];
+        for n in 1u16..80 {
+            let started = stream.add(header(SliceKind::P, n % 16, 2 * n % 64));
+            assert!(!started.lost);
+            orders.push(started.order);
+        }
+        assert!(orders.into_iter().eq((0..80).map(|n| 2 * n)));
+    }
+}

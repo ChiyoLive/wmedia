@@ -1,7 +1,6 @@
 //! Decoding of access units into pictures.
 use crate::{
     job::{Data, Job, Position, Runner},
-    macroblock::Syntax,
     picture::{Info, Layout, Picture, Pool},
     slice::{Scales, Slice},
 };
@@ -33,8 +32,8 @@ struct Current {
     info: Info,
     slices: Vec<Slice>,
     data: Vec<Data>,
-    numbers: Vec<u32>,
-    references: Vec<Arc<Picture>>,
+    // Pictures that the slices refer to, with their IDs.
+    references: Vec<(u32, Arc<Picture>)>,
     // A slice was not usable.
     damaged: bool,
     repaired_at: Option<u16>,
@@ -223,7 +222,6 @@ impl Pipeline {
             info: Info::new(sps, size, info.pts.take()),
             slices: Vec::new(),
             data: Vec::new(),
-            numbers: Vec::new(),
             references: Vec::new(),
             damaged: false,
             repaired_at,
@@ -265,7 +263,6 @@ impl Pipeline {
             self.pictures.lists(header, order),
             order,
             scales,
-            &mut current.numbers,
             &mut current.references,
         );
         match slice {
@@ -304,10 +301,9 @@ impl Pipeline {
         }
         let layout = self.pool.layout();
         let (planes, motion) = self.pool.take();
-        let (info, numbers) = (current.info, current.numbers);
+        let info = current.info;
+        let (numbers, references): (_, Vec<_>) = current.references.into_iter().unzip();
         let picture = Picture::new(&self.pool, &planes, &motion, info, numbers);
-        let mut syntax = Syntax::default();
-        syntax.reset(layout.width, layout.height);
         let last = self.last.replace(picture.clone());
         self.runner.run(Box::new(Job {
             planes,
@@ -316,9 +312,9 @@ impl Pipeline {
             layout,
             slices: current.slices,
             data: current.data,
-            references: current.references.clone(),
+            references: references.clone(),
             last,
-            syntax,
+            syntax: self.pool.syntax(),
             kernels: self.kernels,
             filters: self.filters,
             runner: self.runner.clone(),
@@ -326,7 +322,7 @@ impl Pipeline {
         }));
         self.running.push_back(Running {
             picture: picture.clone(),
-            references: current.references,
+            references,
             number: current.header.frame_num,
             damaged: current.damaged,
             repaired_at: current.repaired_at,

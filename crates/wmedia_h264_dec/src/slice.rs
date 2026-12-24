@@ -219,8 +219,8 @@ fn distance(order: i32, list0: &Reference<Arc<Picture>>, list1_order: i32) -> Op
 }
 
 impl Slice {
-    /// `numbers` lists the IDs of the pictures that earlier slices of the
-    /// same picture used and gets the new ones. `pictures` has the pictures.
+    /// `known` lists the pictures that earlier slices of the same picture
+    /// refer to, with their IDs, and gets the new ones.
     pub fn new(
         header: &SliceHeader,
         sps: &Sps,
@@ -228,8 +228,7 @@ impl Slice {
         lists: [Vec<Reference<Arc<Picture>>>; 2],
         order: i32,
         scales: Arc<Scales>,
-        numbers: &mut Vec<u32>,
-        pictures: &mut Vec<Arc<Picture>>,
+        known: &mut Vec<(u32, Arc<Picture>)>,
     ) -> Result<Self, Error> {
         for (i, list) in lists.iter().enumerate().take(header.lists()) {
             if list.len() != usize::from(header.active[i]) || list.len() > 32 {
@@ -239,11 +238,10 @@ impl Slice {
         let mut slots = [[NO_SLOT; 32]; 2];
         for (slots, list) in slots.iter_mut().zip(&lists) {
             for (slot, entry) in slots.iter_mut().zip(list) {
-                let known = numbers.iter().position(|&id| id == entry.id);
-                let number = known.unwrap_or_else(|| {
-                    numbers.push(entry.id);
-                    pictures.push(entry.picture.clone());
-                    numbers.len() - 1
+                let number = known.iter().position(|k| k.0 == entry.id);
+                let number = number.unwrap_or_else(|| {
+                    known.push((entry.id, entry.picture.clone()));
+                    known.len() - 1
                 });
                 *slot = u8::try_from(number).map_err(|_| Error::Range)?;
             }
@@ -262,10 +260,9 @@ impl Slice {
                         let Some(b) = lists[1].get(i).filter(|b| !b.long_term) else {
                             return 32;
                         };
-                        match distance(order, a, b.order).map(|d| d >> 2) {
-                            Some(w @ -64..=128) => w,
-                            _ => 32,
-                        }
+                        let weight = distance(order, a, b.order).map(|d| d >> 2);
+                        let allowed = weight.filter(|w| (-64..=128).contains(w));
+                        allowed.unwrap_or(32)
                     })
                 };
                 Weighting::Implicit(lists[0].iter().map(row).collect())
@@ -327,7 +324,7 @@ impl Slice {
                 _,
             ) => {
                 let denominator = u32::from(denominators[usize::from(component > 0)]);
-                let entry = |list: usize| Some(lists[list].get(references[list]?)?.get(component)?);
+                let entry = |list: usize| lists[list].get(references[list]?)?.get(component);
                 match (entry(0), entry(1)) {
                     (Some(a), Some(b)) => {
                         let scale = Scale {

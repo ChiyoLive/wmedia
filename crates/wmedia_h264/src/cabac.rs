@@ -77,13 +77,10 @@ pub fn models(init: Option<u8>, qp: u8) -> [u8; CONTEXTS] {
 fn transition_preserves_mps_except_for_a_state_zero_miss() {
     for (model, next) in TRANSITION.into_iter().enumerate() {
         let (state, mps) = (model >> 1, model & 1);
-        for bit in 0..2 {
+        for (bit, next) in next.into_iter().enumerate() {
             let hit = bit == mps;
-            assert_eq!(next[bit] >> 1, tables::NEXT[state][usize::from(hit)]);
-            assert_eq!(
-                usize::from(next[bit] & 1),
-                mps ^ usize::from(!hit && state == 0)
-            );
+            assert_eq!(next >> 1, tables::NEXT[state][usize::from(hit)]);
+            assert_eq!(usize::from(next & 1), mps ^ usize::from(!hit && state == 0));
         }
     }
 }

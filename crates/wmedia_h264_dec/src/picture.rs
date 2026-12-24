@@ -2,7 +2,7 @@
 use crate::{
     growing::{Growing, Writer},
     job::Job,
-    macroblock::Vector,
+    macroblock::{Syntax, Vector},
     slice::NO_SLOT,
 };
 use std::sync::{
@@ -96,6 +96,7 @@ struct Buffers {
 pub(crate) struct Pool {
     layout: Layout,
     free: Mutex<Vec<Buffers>>,
+    syntax: Mutex<Vec<Syntax>>,
 }
 
 // More are only left after the application held many frames at once.
@@ -110,11 +111,23 @@ impl Pool {
         Arc::new(Self {
             layout,
             free: Mutex::default(),
+            syntax: Mutex::default(),
         })
     }
 
     pub fn layout(&self) -> Layout {
         self.layout
+    }
+
+    pub fn syntax(&self) -> Syntax {
+        let mut syntax = lock(&self.syntax).pop().unwrap_or_default();
+        syntax.reset(self.layout.width, self.layout.height);
+        syntax
+    }
+
+    pub fn keep_syntax(&self, syntax: Syntax) {
+        // There are never more than pictures in work.
+        lock(&self.syntax).push(syntax);
     }
 
     /// Memory for one more picture.
@@ -284,6 +297,8 @@ impl Picture {
     }
 
     /// Jobs that can go on after progress was made.
+    // A job is large, and running it needs the box.
+    #[allow(clippy::vec_box)]
     pub fn resume(&self) -> Vec<Box<Job>> {
         let mut progress = lock(&self.progress);
         if progress.waiting.is_empty() {
@@ -294,7 +309,9 @@ impl Picture {
         jobs.map(|(_, job)| job).collect()
     }
 
-    pub fn finish(&self, outcome: Outcome) {
+    /// `syntax` is not needed any more.
+    pub fn finish(&self, outcome: Outcome, syntax: Syntax) {
+        self.pool.keep_syntax(syntax);
         lock(&self.progress).outcome = Some(outcome);
         self.complete.notify_all();
     }

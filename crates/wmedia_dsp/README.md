@@ -53,6 +53,10 @@ assert_eq!(dsp.luma_4x4(block, [1, 2]), Some([64; 16]));
 assert_eq!(dsp.luma_sad(block, block, [1, 2], Sampling::Full, 500), Some(0));
 ```
 
+## Reconstruction in place
+
+`BlockFns` serves decoders, which predict and add residuals directly in the picture. `luma` and `chroma` interpolate a whole partition, `average`, `combine` and `scale` form bidirectional and weighted prediction, and `add_4x4`, `add_8x8` and `add_flat` add inverse transforms. `BlockFns::detect()` returns the AVX2 build where the CPU has it, and `BlockFns::scalar()` the portable one. For deblocking, use `luma_edge_offset` and `chroma_edge_offset` of `DspFns`, which take indexA and indexB separately.
+
 For native differential tests and per-kernel benchmarks, run these commands from the workspace.
 
 ```sh

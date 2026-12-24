@@ -62,7 +62,8 @@ impl From<wmedia_h264::Error> for Error {
 }
 
 /// Settings of an [H264Decoder].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct H264DecoderConfig {
     /// Without a pool every picture is decoded on the calling thread. With
     /// one, up to `pictures` are decoded at once, by default one for each

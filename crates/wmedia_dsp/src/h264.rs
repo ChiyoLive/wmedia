@@ -3,7 +3,7 @@
 mod blocks;
 mod motion;
 mod transform8;
-pub use blocks::{BlockFns, filters};
+pub use blocks::BlockFns;
 pub use motion::{Chroma8, DspFns, Luma16, Plane8, Quant4, Sampling};
 pub use transform8::inverse8;
 

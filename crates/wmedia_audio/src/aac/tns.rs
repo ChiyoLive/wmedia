@@ -139,8 +139,8 @@ impl Config {
     /// Replace a spectrum by its prediction residual.
     pub fn apply(&self, filter: &Filter, spec: &mut [f32]) {
         let mut lpc = [0f32; MAX_ORDER];
-        for m in 0..filter.order {
-            extend(&mut lpc, m, self.dequantize(filter.index[m]));
+        for (m, &index) in filter.index.iter().enumerate().take(filter.order) {
+            extend(&mut lpc, m, self.dequantize(index));
         }
         let x = &mut spec[self.range.clone()];
         for n in (0..x.len()).rev() {
@@ -213,8 +213,8 @@ mod tests {
         assert!(sum(&coded) < 0.2 * sum(&spec));
         // The all-pole filter of the standard.
         let mut lpc = [0f32; MAX_ORDER];
-        for m in 0..filter.order {
-            extend(&mut lpc, m, config.dequantize(filter.index[m]));
+        for (m, &index) in filter.index.iter().enumerate().take(filter.order) {
+            extend(&mut lpc, m, config.dequantize(index));
         }
         for n in range.clone() {
             for i in 0..filter.order.min(n - range.start) {

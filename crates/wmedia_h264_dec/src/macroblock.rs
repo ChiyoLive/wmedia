@@ -512,7 +512,7 @@ impl<E: Entropy> Current<'_, E> {
             (false, 4) => return self.quarters(field, at, false),
             (true, 1..=3) => (Split::Whole, [usize::from(code - 1); 2]),
             (true, 4..=21) => {
-                let split = if code % 2 == 0 {
+                let split = if code.is_multiple_of(2) {
                     Split::Rows
                 } else {
                     Split::Columns

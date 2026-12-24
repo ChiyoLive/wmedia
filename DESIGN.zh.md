@@ -109,9 +109,9 @@ flowchart TD
 |---|---|---|
 | `wmedia_core` | 开放的 `Codec` 契约、流描述、包、帧与池、时间、编解码会话 | `bytes` |
 | `wmedia_dsp` | 所有 SIMD 热点 kernel 及运行时 CPU 特性分发 | core |
-| `wmedia_h264` | H.264 码流读写（bit reader/writer、Exp-Golomb）、NAL、编码与解码共用的 SPS、PPS、slice header 结构、Annex B ↔ AVCC、`avcC`、CAVLC/CABAC 表 | core |
+| `wmedia_h264` | H.264 码流读写（bit reader/writer、Exp-Golomb）、NAL、编码与解码共用的 SPS、PPS、slice header 结构、Annex B ↔ AVCC、`avcC`、CAVLC/CABAC 表、软硬件解码共用的参考帧管理和输出顺序 | core |
 | `wmedia_h264_enc` | H.264 软件编码器 | core, dsp, h264 |
-| `wmedia_h264_dec` | H.264 软件解码器 | core, dsp, h264 |
+| `wmedia_h264_dec` | H.264 软件解码器，支持逐行 8 位 4:2:0 | core, dsp, h264 |
 | `wmedia_vpx_dec` | VP8 和 VP9 软件解码器（计划中） | core, dsp |
 | `wmedia_aac` | AAC 流描述：AudioSpecificConfig、profile、`esds` 字节，以及编码、解码和容器共用的 codec 类型 | core |
 | `wmedia_format` | sans-IO 容器和独立格式映射，MP4、fMP4、FLV，之后 MKV 和 MPEG-TS | core, aac, h264 |
@@ -288,13 +288,15 @@ kernel 清单（第一版）：
 
 原生 H.264 编码器可通过可选的 `rayon` feature 和 `H264Config::threads` 接收应用提供的共享线程池。多 slice 默认使用作用域线程，单 slice 在调用线程执行。
 
+H.264 解码器通过 `H264DecoderConfig` 接收同样的 `Threads`。每帧是一个任务，逐行完成解析、重建和去块，并公布已完成的行。如果任务需要另一帧尚未完成的行，它会挂在那一帧上，等这些行就绪后重新调度，因此不会阻塞线程池中的线程。这种边写边读的缓冲区是该 crate 中唯一的 `unsafe` 代码。输出与线程池无关。
+
 - 编码器、解码器不自行创建全局线程池。线程池可以**从外部注入**（例如共享一个 rayon 池），避免 chiyocast 中多个编码器各开一组线程、互相争抢 CPU。
 - 无外部池时允许单线程执行，或使用有上限且生命周期明确的会话池。固定尺寸与池容量下，预热后分别测量像素、共享句柄、压缩包和整条链路的分配与复制量。帧池复用不等于整条链路零分配。
 - stable 单线程 wasm 是基础构建。多线程作为可选独立产物，另测 `wasm-bindgen-rayon` 的工具链、共享内存与页面隔离要求。宿主负责选择产物，缺少共享内存时单线程仍可用。
 
 ### 5.5 正确性测试
 
-- **编码器重建一致性**：编码器的重建帧必须与 FFmpeg（以及之后的 `wmedia_h264_dec`）解码同一码流的输出**逐字节相同**。
+- **编码器重建一致性**：编码器的重建帧必须与 FFmpeg 和 `wmedia_h264_dec` 解码同一码流的输出**逐字节相同**。
 - **解码器一致性**：使用 JVT / ITU-T 官方 H.264 一致性码流。
 - **封装器**：输出用 `ffprobe` 校验，并用 `mp4parse` 等独立解析器交叉验证。
 
@@ -408,7 +410,7 @@ pub trait Encoder: Session {
 
 ### 6.7 类型化配置
 
-所有编码器的打开方式相同：预设填好一份设置，应用修改后，打开时统一检查。错误会指出是哪一项设置、问题在哪里。解码器也按这一方式设计。
+所有编码器的打开方式相同：预设填好一份设置，应用修改后，打开时统一检查。错误会指出是哪一项设置、问题在哪里。解码器从码流中得到其余信息，因此设置只用来选择线程，打开时不会失败。
 
 ```rust
 let rate = RateControl::Abr { bitrate: 6_000_000, vbv_size: 6_000_000 };

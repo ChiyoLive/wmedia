@@ -113,7 +113,13 @@ impl Reference<'_> {
         }
         let mut copy = [0; WINDOW * WINDOW_STRIDE];
         let (right, bottom) = (width as i32 - 1, height as i32 - 1);
-        for (row, y) in copy.chunks_exact_mut(WINDOW_STRIDE).take(h).zip(y..) {
+        for (row, y) in copy
+            .as_chunks_mut::<WINDOW_STRIDE>()
+            .0
+            .iter_mut()
+            .zip(y..)
+            .take(h)
+        {
             let line = &self.data[y.clamp(0, bottom) as usize * self.stride..][..width];
             for (v, x) in row[..w].iter_mut().zip(x..) {
                 *v = line[x.clamp(0, right) as usize];
@@ -197,32 +203,32 @@ impl Target<'_> {
         let quarter = bx / 2 + by / 2 * 2;
         let indices = [0, 1].map(|l| usize::try_from(motion.references[at][l][quarter]).ok());
         let position = [place[0] * 16 + 4 * bx, place[1] * 16 + 4 * by];
+        let entries = [0, 1].map(|list: usize| {
+            let index = indices[list]?;
+            let entry = slice.lists[list].get(index)?;
+            self.outcome.missing |= entry.missing;
+            let slot = usize::from(slice.slots[list][index & 31]);
+            if let Some(used) = self.outcome.used.get_mut(slot) {
+                *used = true;
+            }
+            Some((&*entry.picture, motion.vectors[list][at][4 * by + bx]))
+        });
         for component in 0..3 {
             let shift = usize::from(component > 0);
             let stride = self.layout.stride(component);
-            let size = [w * 4 >> shift, h * 4 >> shift];
+            let size = [(w * 4) >> shift, (h * 4) >> shift];
             let start = (position[1] >> shift) * stride + (position[0] >> shift);
             let start = start - self.first[component];
             let mut filled = false;
-            for list in 0..2 {
-                let entry = indices[list].and_then(|i| slice.lists[list].get(i));
-                let Some(entry) = entry else {
-                    continue;
-                };
-                self.outcome.missing |= entry.missing;
-                let slot = slice.slots[list][indices[list].unwrap_or(0) & 31];
-                if let Some(used) = self.outcome.used.get_mut(usize::from(slot)) {
-                    *used = true;
-                }
+            for (picture, vector) in entries.into_iter().flatten() {
                 let reference = Reference {
-                    data: entry.picture.plane(component),
+                    data: picture.plane(component),
                     stride,
                     size: [
-                        self.layout.width * 16 >> shift,
-                        self.layout.height * 16 >> shift,
+                        (self.layout.width * 16) >> shift,
+                        (self.layout.height * 16) >> shift,
                     ],
                 };
-                let vector = motion.vectors[list][at][4 * by + bx];
                 let (dst, dst_stride) = if filled {
                     (&mut self.second[..], 16)
                 } else {
@@ -247,7 +253,7 @@ impl Target<'_> {
                 }
             }
             let dst = &mut self.planes[component][start..];
-            let both = indices[0].is_some() && indices[1].is_some();
+            let both = entries[0].is_some() && entries[1].is_some();
             match slice.scale(component, indices) {
                 None if both => self.kernels.average(dst, stride, &self.second, 16, size),
                 None => {}
@@ -350,9 +356,9 @@ impl Target<'_> {
                 (_, 0) => has(TOP),
                 _ => true,
             };
-            let mut available = u8::from(bx > 0 || has(LEFT)) * LEFT
-                | u8::from(by > 0 || has(TOP)) * TOP
-                | u8::from(corner) * TOP_LEFT;
+            let mut available = (u8::from(bx > 0 || has(LEFT)) * LEFT)
+                | (u8::from(by > 0 || has(TOP)) * TOP)
+                | (u8::from(corner) * TOP_LEFT);
             // Blocks behind the current one in coding order do not count.
             let right = if by == 0 {
                 let last = if eight { bx == 2 } else { bx == 3 };

@@ -127,7 +127,8 @@ impl Job {
         self.planes.iter_mut().for_each(Writer::publish_all);
         self.motion.publish(usize::MAX);
         let outcome = std::mem::take(&mut self.progress.outcome);
-        self.picture.finish(outcome);
+        let syntax = std::mem::take(&mut self.syntax);
+        self.picture.finish(outcome, syntax);
         self.wake();
     }
 

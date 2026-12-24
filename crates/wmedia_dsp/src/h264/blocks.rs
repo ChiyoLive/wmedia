@@ -1,18 +1,23 @@
 //! Prediction and residual kernels that write to a picture, as decoders need
 //! them. The code is portable. On x86-64 it is compiled a second time for
 //! AVX2, which the loops with fixed widths are laid out for.
-use super::{LIMITS, inverse8};
+use super::inverse8;
+
+// Destination and source with their strides, the size and the phase.
+type Predict = fn(&mut [u8], usize, &[u8], usize, [usize; 2], [u8; 2]);
+// Then the weights, the offset and the shift.
+type Combine = fn(&mut [u8], usize, &[u8], usize, [usize; 2], [i32; 2], i32, u32);
 
 /// Block kernels for one instruction set.
 ///
 /// Sizes and strides are checked by slicing. A slice that is too short for a
 /// block panics, so callers have to provide complete windows.
 pub struct BlockFns {
-    luma: fn(&mut [u8], usize, &[u8], usize, [usize; 2], [u8; 2]),
-    chroma: fn(&mut [u8], usize, &[u8], usize, [usize; 2], [u8; 2]),
+    luma: Predict,
+    chroma: Predict,
     average: fn(&mut [u8], usize, &[u8], usize, [usize; 2]),
     scale: fn(&mut [u8], usize, [usize; 2], i32, i32, u32),
-    combine: fn(&mut [u8], usize, &[u8], usize, [usize; 2], [i32; 2], i32, u32),
+    combine: Combine,
     add_4x4: fn(&mut [u8], usize, &[i16; 16]),
     add_8x8: fn(&mut [u8], usize, &[i16; 64]),
     add_flat: fn(&mut [u8], usize, usize, i16),
@@ -569,12 +574,6 @@ impl BlockFns {
     pub fn add_flat(&self, dst: &mut [u8], stride: usize, size: usize, dc: i16) {
         (self.add_flat)(dst, stride, size, dc);
     }
-}
-
-/// Whether the deblocking filter can change samples at this indexA.
-#[inline]
-pub fn filters(index: u8) -> bool {
-    usize::from(index) >= 52 - LIMITS[0].len()
 }
 
 #[cfg(test)]

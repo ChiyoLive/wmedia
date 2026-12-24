@@ -109,9 +109,9 @@ flowchart TD
 |---|---|---|
 | `wmedia_core` | Open `Codec` contract, stream descriptions, packets, frames and pools, time and codec sessions | `bytes` |
 | `wmedia_dsp` | All SIMD hot kernels and runtime CPU feature dispatch | core |
-| `wmedia_h264` | H.264 bitstream reading and writing (bit reader/writer, Exp-Golomb), NAL, one structure each for SPS, PPS and slice header that encoders and decoders share, Annex B ↔ AVCC, `avcC`, CAVLC/CABAC tables | core |
+| `wmedia_h264` | H.264 bitstream reading and writing (bit reader/writer, Exp-Golomb), NAL, one structure each for SPS, PPS and slice header that encoders and decoders share, Annex B ↔ AVCC, `avcC`, CAVLC/CABAC tables, reference pictures and output order for software and hardware decoders | core |
 | `wmedia_h264_enc` | H.264 software encoder | core, dsp, h264 |
-| `wmedia_h264_dec` | H.264 software decoder | core, dsp, h264 |
+| `wmedia_h264_dec` | H.264 software decoder for progressive 8-bit 4:2:0 | core, dsp, h264 |
 | `wmedia_vpx_dec` | VP8 and VP9 software decoders (planned) | core, dsp |
 | `wmedia_aac` | AAC stream description: AudioSpecificConfig, profiles, `esds` bytes and the codec type shared by encoders, decoders and containers | core |
 | `wmedia_format` | sans-IO containers and independent mappings for MP4, fMP4, FLV and later MKV and MPEG-TS | core, aac, h264 |
@@ -288,13 +288,15 @@ Start with intrinsics everywhere. Use `asm!` for individual kernels only when pr
 
 The native H.264 encoder accepts an application-owned Rayon pool in `H264Config::threads` with the optional `rayon` feature. Scoped workers are the fallback for multiple slices. Single-slice sessions run on the caller.
 
+The H.264 decoder takes the same `Threads` value in `H264DecoderConfig`. Each picture is one job. It parses, reconstructs and deblocks row by row and publishes finished rows. A job that needs unfinished rows of another picture is stored with that picture and scheduled again when they are ready, so it never blocks a pool thread. The buffers that grow this way are the only `unsafe` code of the crate. Output does not depend on the pool.
+
 - Encoders and decoders never create global thread pools of their own. A thread pool can be **injected from outside** (for example a shared rayon pool), so that multiple encoders in chiyocast do not each spawn their own threads and fight over the CPU.
 - Without an injected pool, support single-threaded operation or a bounded pool with explicit session lifetime. After warmup at fixed dimensions and capacity, measure allocations and copied bytes separately for pixels, shared handles, packets and the entire pipeline. Frame reuse alone cannot establish zero allocations across the pipeline.
 - Single-threaded wasm on stable is the baseline. Test an optional threaded artifact separately for `wasm-bindgen-rayon` toolchain, shared memory and page isolation requirements. The host selects the artifact and can always use the single-thread build without shared memory.
 
 ### 5.5 Correctness testing
 
-- **Encoder reconstruction consistency**: the encoder's reconstructed frames must be **byte-identical** to what FFmpeg (and later `wmedia_h264_dec`) produces when decoding the same bitstream.
+- **Encoder reconstruction consistency**: the encoder's reconstructed frames must be **byte-identical** to what FFmpeg and `wmedia_h264_dec` produce when decoding the same bitstream.
 - **Decoder conformance**: the official JVT / ITU-T H.264 conformance bitstreams.
 - **Muxers**: output is validated with `ffprobe` and cross-checked with independent parsers such as `mp4parse`.
 
@@ -408,7 +410,7 @@ Dynamic backends should expose a queryable control interface. Report when bitrat
 
 ### 6.7 Typed configuration
 
-Every encoder opens the same way: a preset fills a settings value, the application edits it, and opening checks everything together. An error names the setting and what is wrong with it. Decoders will follow this pattern.
+Every encoder opens the same way: a preset fills a settings value, the application edits it, and opening checks everything together. An error names the setting and what is wrong with it. Decoders learn everything else from the stream, so their settings only choose the threads and opening cannot fail.
 
 ```rust
 let rate = RateControl::Abr { bitrate: 6_000_000, vbv_size: 6_000_000 };

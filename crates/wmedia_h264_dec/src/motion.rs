@@ -283,9 +283,9 @@ impl<'a> Field<'a> {
                     let (list, reference) = origin(quarter(block));
                     let vector = future_vectors[list][source(block)];
                     if reference == 0 && vector.iter().all(|v| (-1..=1).contains(v)) {
-                        for list in 0..2 {
-                            if moving[list] {
-                                self.direct.vectors[list][block] = [0; 2];
+                        for (vectors, moving) in self.direct.vectors.iter_mut().zip(moving) {
+                            if moving {
+                                vectors[block] = [0; 2];
                             }
                         }
                     }
