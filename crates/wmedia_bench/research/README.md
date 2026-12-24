@@ -2,22 +2,27 @@
 
 English | [简体中文](README.zh.md)
 
-What we tried in order to make the encoders faster or their output better, what worked and what did not. To run the benchmarks see the [bench README](../README.md).
+What we tried in order to make the codecs faster or their output better, what worked and what did not. To run the benchmarks see the [bench README](../README.md).
 
 ## Where things are
 
 | Folder | Contents | Language |
 |---|---|---|
-| [audio](audio/) | Audio encoders, one note per format | English |
-| [video/protocols](video/enc/protocols/) | How to measure and what counts as a pass | English |
-| [video/common](video/enc/common/) | Encoding ideas that apply to every platform | English |
-| [video/mac](video/enc/mac/) | NEON kernels, threads and results on Apple Silicon | English |
-| [video/windows](video/enc/windows/) | AVX2 kernels, CPU scheduling, PGO and results on Windows | Chinese |
-| [video/gte](video/enc/gte/) | The Geometric Tensor Encoder research line | English |
+| [audio/enc](audio/enc/) | Audio encoders, one note per format | English |
+| [video/dec](video/dec/) | Video decoders, one note per format, and [every record](video/dec/results.csv) | English |
+| [video/enc/protocols](video/enc/protocols/) | How to measure and what counts as a pass | English |
+| [video/enc/common](video/enc/common/) | Encoding ideas that apply to every platform | English |
+| [video/enc/mac](video/enc/mac/) | NEON kernels, threads and results on Apple Silicon | English |
+| [video/enc/windows](video/enc/windows/) | AVX2 kernels, CPU scheduling, PGO and results on Windows | Chinese |
+| [video/enc/gte](video/enc/gte/) | The Geometric Tensor Encoder research line | English |
 
 ### Audio
 
 - [AAC](audio/enc/aac.md): noise and speed against other encoders, what helped
+
+### Video decoders
+
+- [H.264](video/dec/h264.md): speed, memory and delay next to FFmpeg, and what is left to do
 
 ### Video: common ideas
 
@@ -51,11 +56,11 @@ What we tried in order to make the encoders faster or their output better, what 
 
 ## Rules
 
-1. **Audio or video first, then platform, then topic.** An idea that changes how we encode video goes into `video/common/`, even if it was found on one platform. Only things that depend on the platform go into `video/mac/` or `video/windows/`. Audio notes stay flat in `audio/` until a platform needs its own.
+1. **Audio or video first, then `enc` or `dec`, then platform, then topic.** An idea that changes how we encode video goes into `video/enc/common/`, even if it was found on one platform. Only things that depend on the platform go into `video/enc/mac/` or `video/enc/windows/`. Audio and decoder notes stay flat until a platform needs its own.
 2. **One note per topic.** Add a new experiment to the note that already covers the topic. Do not create a file or folder per round, date or version.
 3. **Say five things about each experiment.** What problem it addresses, the idea, the result, whether we use it, and why. Keep failed experiments. They stop us from trying the same thing twice.
 4. **Do not rely on commit hashes.** Pull requests are squash-merged, so branch commits disappear. Write "the version before the frame pipeline" instead. Name the option or preset if there is one.
-5. **Keep little data.** Write the key numbers into the text. Commit a CSV only if it supports a current conclusion, and keep only the latest acceptance data per platform. Raw logs and intermediate tables stay on your machine. Replace old numbers when a new acceptance run succeeds them, and move one summary row to the history.
+5. **Keep little data.** Write the key numbers into the text. Commit a CSV only if it supports a current conclusion, and keep only the latest acceptance data per platform. `video/dec/results.csv` is the exception. It keeps all records to show the trend. Raw logs and intermediate tables stay on your machine. Replace old numbers when a new acceptance run succeeds them, and move one summary row to the history.
 6. **Use underscores in file names**, as in `motion_search.md`.
 
 Name the machine and the reference encoder for every speed or quality number. A result from one platform says nothing about the other until it is measured there.

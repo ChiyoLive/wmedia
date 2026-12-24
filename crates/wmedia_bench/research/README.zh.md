@@ -2,22 +2,27 @@
 
 [English](README.md) | 简体中文
 
-这里记录为了让编码器更快、效果更好试过哪些办法，哪些有用，哪些没用。怎么运行测试见 [bench 说明](../README.md)。
+这里记录为了让编解码器更快、效果更好试过哪些办法，哪些有用，哪些没用。怎么运行测试见 [bench 说明](../README.md)。
 
 ## 内容放在哪里
 
 | 目录 | 内容 | 语言 |
 |---|---|---|
-| [audio](audio/) | 音频编码器，每种格式一篇笔记 | 英文 |
-| [video/protocols](video/enc/protocols/) | 怎么测、怎样算通过 | 英文 |
-| [video/common](video/enc/common/) | 所有平台通用的编码思路 | 英文 |
-| [video/mac](video/enc/mac/) | NEON、线程和 Apple Silicon 上的结果 | 英文 |
-| [video/windows](video/enc/windows/) | AVX2、CPU 调度、PGO 和 Windows 上的结果 | 中文 |
-| [video/gte](video/enc/gte/) | 几何张量编码器研究线 | 英文 |
+| [audio/enc](audio/enc/) | 音频编码器，每种格式一篇笔记 | 英文 |
+| [video/dec](video/dec/) | 视频解码器，每种格式一篇笔记，以及[全部测量记录](video/dec/results.csv) | 英文 |
+| [video/enc/protocols](video/enc/protocols/) | 怎么测、怎样算通过 | 英文 |
+| [video/enc/common](video/enc/common/) | 所有平台通用的编码思路 | 英文 |
+| [video/enc/mac](video/enc/mac/) | NEON、线程和 Apple Silicon 上的结果 | 英文 |
+| [video/enc/windows](video/enc/windows/) | AVX2、CPU 调度、PGO 和 Windows 上的结果 | 中文 |
+| [video/enc/gte](video/enc/gte/) | 几何张量编码器研究线 | 英文 |
 
 ### 音频
 
 - [AAC](audio/enc/aac.md)：和其他编码器比较噪声与速度，以及哪些做法有效
+
+### 视频解码器
+
+- [H.264](video/dec/h264.md)：与 FFmpeg 对比速度、内存和延迟，以及还要改进什么
 
 ### 视频：通用思路
 
@@ -51,11 +56,11 @@
 
 ## 管理规则
 
-1. **先分音频和视频，再分平台和主题。** 改变视频编码方式的思路放进 `video/common/`，不管是在哪个平台上发现的。只有依赖平台的内容才放进 `video/mac/` 或 `video/windows/`。音频笔记直接放在 `audio/` 下，等某个平台需要单独记录时再细分。
+1. **先分音频和视频，再分 `enc` 和 `dec`，然后是平台和主题。** 改变视频编码方式的思路放进 `video/enc/common/`，不管是在哪个平台上发现的。只有依赖平台的内容才放进 `video/enc/mac/` 或 `video/enc/windows/`。音频和解码器的笔记先不细分，等某个平台需要单独记录时再分。
 2. **一个主题一篇笔记。** 新实验写进已有的同主题笔记，不按轮次、日期或版本新建文件和目录。
 3. **每个实验写清五件事。** 想解决什么、思路、效果、采用了没有、为什么。失败的实验也要留下，免得以后重复尝试。
 4. **不依赖提交号。** PR 用压缩合并，分支上的提交以后会消失。请写成“加入帧流水线之前的版本”这样的说法，有选项名或预设名就一起写上。
-5. **少留数据。** 关键数字写进正文。只有支撑当前结论的 CSV 才提交，每个平台只留最近一次验收数据。原始日志和中间表格留在自己的机器上。有了新的验收结果就替换旧数字，在历史里留一行摘要。
+5. **少留数据。** 关键数字写进正文。只有支撑当前结论的 CSV 才提交，每个平台只留最近一次验收数据。`video/dec/results.csv` 例外，保留全部记录来看变化趋势。原始日志和中间表格留在自己的机器上。有了新的验收结果就替换旧数字，在历史里留一行摘要。
 6. **文件名用下划线**，例如 `motion_search.md`。
 
 速度和画质数字都要写明机器和对照编码器。一个平台上的结果不能直接当作另一个平台的结论，要实测过才算。

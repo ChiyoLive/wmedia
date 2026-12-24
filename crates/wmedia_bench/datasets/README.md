@@ -1,8 +1,8 @@
-# Public encoder test corpus
+# Public test corpus
 
-[中文](README.zh.md) · [Recipe](wmedia-bench.csv) · [Generated lock](wmedia-bench.lock.csv) · [Acceptance protocol](../research/video/enc/protocols/tracks_protocol.md)
+[中文](README.zh.md) · [Recipe](wmedia-bench.csv) · [Generated lock](wmedia-bench.lock.csv) · [Encoded streams](#encoded-streams) · [Acceptance protocol](../research/video/enc/protocols/tracks_protocol.md)
 
-**Add every new clip to `wmedia-bench.csv`. Do not create another CSV for a topic, platform or experiment.** Pictures and sound share the recipe. The [`media`](#pictures-and-sound) column says which tests a clip is for. To run only some clips, [pick them on the command line](#pick-clips-for-a-run).
+**Add every new clip to `wmedia-bench.csv` and every encoded stream to `streams.csv`. Do not create another CSV for a topic, platform or experiment.** Pictures and sound share the recipe. The [`media`](#pictures-and-sound) column says which tests a clip is for. To run only some clips, [pick them on the command line](#pick-clips-for-a-run).
 
 Edit only the recipe. Maintainers generate `wmedia-bench.lock.csv` alongside `wmedia-bench.csv` with `process`. Review and commit both files together. The recipe has 22 fields. The lock repeats them and appends 22 measured fields. Git versions the pair. Keep media out of the repository. Private recordings, local paths and arbitrary URLs are excluded.
 
@@ -34,7 +34,7 @@ The 73 locked clips cover 59 distinct content IDs: 62 clips with pictures and 11
 | `media` | Prepared input | Used by |
 |---|---|---|
 | `video` | yuv420p pictures | The video tools |
-| `audio` | Interleaved stereo 32-bit float at 48 kHz | [tools/audio](../tools/audio/) |
+| `audio` | Interleaved stereo 32-bit float at 48 kHz | [tools/audio](../tools/audio/enc/) |
 | `both` | Both files, covering the same moment | Either kind of tool, and tests of audio/video sync |
 
 - Video tools skip `audio` clips and audio tools skip `video` clips. A tool that needs sync takes only `both`.
@@ -43,6 +43,26 @@ The 73 locked clips cover 59 distinct content IDs: 62 clips with pictures and 11
 - Sound comes from the first audio stream, with one or two channels. Mono goes to both channels, 3 dB quieter in each. Resampling uses integers, so the hash does not depend on the CPU. Sound that is already stereo at 48 kHz stays unchanged.
 - Audio quality tests need `original` or `lossless` sources. A FLAC file alone does not prove that. Treble that stops at a sharp edge, often near 16 kHz, points to an earlier MP3 or AAC version. `source_quality` describes the pictures of a `both` clip.
 - There is no sync test yet and no clip marked `both`. The format is ready for them.
+
+## Encoded streams
+
+[`streams.csv`](streams.csv) lists the inputs of decoder tests. Like the clips, only the recipe and hashes are in the repository. The prepared files are in the same cache under `streams/<stream_sha256>.<codec>`.
+
+```sh
+S=crates/wmedia_bench/tools/common/streams.py
+python3 "$S" sync                             # all streams, 0.3 GB. Downloads 3 GB
+python3 "$S" sync --set conformance --stream AUD_MW_E
+```
+
+| `set` | Contents | `source` and `recipe` |
+|---|---|---|
+| `conformance` | All 204 streams of the ITU-T H.264.1 suite | The archive, then the names of the stream and its pictures inside |
+| `speed` | Six 1080p streams of x264, NVENC and wmedia, 480 pictures each | A clip of the corpus, then the encoder and its options |
+
+- `pixel_sha256` covers the visible planes of all pictures in output order. It comes from the pictures of the suite, or from FFmpeg for the speed streams. It is blank where the suite has no pictures.
+- `needs` names a feature that a decoder may lack. It must then refuse the stream. All other streams must decode exactly.
+- The speed streams depend on the encoder version and, for NVENC, on the GPU. `sync` stops if it makes a different stream. Copy the cached file from another machine then. The recorded ones come from FFmpeg 9.1 and an RTX 3060. The wmedia stream needs `--wmedia` with the command line tool built from the commit in its recipe.
+- To add a stream, write its row without hashes and run `lock --stream NAME`. New formats use the same table with another `codec`, `container` or `pixel_format`.
 
 ## Pick clips for a run
 

@@ -1,8 +1,53 @@
 # wmedia_bench
 
-Private codec comparison harness. Requires external `x264` and `ffmpeg` executables on PATH. VMAF is optional and detected from FFmpeg's filter list. No reference codec is linked into the Rust libraries.
+Private harness that follows the speed, resource use and correctness of every codec in this workspace. Requires external `x264` and `ffmpeg` executables on PATH. VMAF is optional and detected from FFmpeg's filter list. No reference codec is linked into the Rust libraries.
 
 This page explains how to run the benchmarks. For results and the ideas behind them see the [research notes](research/README.md). For the acceptance rules see the [track protocol](research/video/enc/protocols/tracks_protocol.md). To select, prepare and verify pictures and sound see [datasets](datasets/README.md) · [中文](datasets/README.zh.md).
+
+## Where things are
+
+Code, scripts, presets and notes share one order: audio or video, then `enc` or `dec`, then the format. A folder appears with its first file. Changes that break commands or file formats are in the [changelog](CHANGELOG.md).
+
+| Path | Contents |
+|---|---|
+| `src/video/enc/h264` | `wmedia_bench enc h264 track` and `compare` |
+| `src/video/dec` | `wmedia_bench dec FORMAT run`, `compare` and `damage`. A format or backend adds only its packets and settings |
+| `tools/common` | Corpus, streams and process measurement |
+| `tools/video/enc`, `tools/video/dec`, `tools/audio/enc` | Comparisons with other codecs |
+| `datasets` | [Clips and encoded streams](datasets/README.md) |
+| `research` | [Results and what we learned](research/README.md) |
+
+Every component gets its track here when it is added. Microbenchmarks of single functions stay in `wmedia_dsp`.
+
+## Follow the decoders
+
+`tools/video/dec/decode.py` checks the decoders and times them in turn with FFmpeg on the [same streams](datasets/README.md#encoded-streams). It needs `ffmpeg` on PATH and a release build with the `rayon` feature.
+
+```sh
+cargo build --release --locked -p wmedia_bench --features rayon
+python3 crates/wmedia_bench/tools/common/streams.py sync
+D=crates/wmedia_bench/tools/video/dec/decode.py
+python3 "$D" check                           # every sample of every stream, half a minute
+python3 "$D" check --damage 7                # damaged copies may not crash or hang
+python3 "$D" speed --threads 1,8 --rounds 1  # a quick look
+python3 "$D" speed --save                    # all points, five minutes, append to the results
+python3 "$D" report                          # the last record and what became slower
+```
+
+- **Correctness comes first.** `speed` starts with `check` and stops if a sample is wrong. A stream with a feature outside our decoder must be refused by name.
+- **Compare ratios, not frames per second.** Both programs run on the same machine, in alternating order, and each value is the median of the rounds. `report` fails when the speed relative to FFmpeg drops by more than 5% from the record before on the same processor. Repeat such a measurement, then explain or fix it.
+- **The goal is 90% of FFmpeg's speed**, as for the encoders. It does not block a change yet.
+- **Records.** [results.csv](research/video/dec/results.csv) has one metric per row, so new metrics need no new column. `--save` wants a clean working tree. Take a record when the speed of a decoder changes or before a release, not for every pull request.
+
+| Metric | Meaning |
+|---|---|
+| `fps` | Pictures per second while decoding, without starting the process. Nothing is written |
+| `cpu` | CPU time of the whole process per picture |
+| `memory` | Peak memory of the whole process. The input is read as it is needed |
+| `delay` | Most packets that went in after the one of a picture before it came out. Includes reordering |
+| `latency_p95`, `latency_p99` | From submitting a packet to receiving its picture when packets arrive as fast as possible |
+
+If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.yuv` names the first wrong sample.
 
 ## Compare against the reference encoders
 

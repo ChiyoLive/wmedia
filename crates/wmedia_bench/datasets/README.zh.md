@@ -1,8 +1,8 @@
-# 编码器公开测试集
+# 公开测试集
 
-[English](README.md) · [原始清单](wmedia-bench.csv) · [生成的锁文件](wmedia-bench.lock.csv) · [验收协议](../research/video/enc/protocols/tracks_protocol.md)
+[English](README.md) · [原始清单](wmedia-bench.csv) · [生成的锁文件](wmedia-bench.lock.csv) · [编码后的码流](#编码后的码流) · [验收协议](../research/video/enc/protocols/tracks_protocol.md)
 
-**新素材一律加进 `wmedia-bench.csv`，不要按主题、平台或实验另开 CSV。** 画面和声音共用这份清单，由 [`media`](#画面与声音) 列说明片段用于哪类测试。 只想测其中几段时，[在运行时挑选](#运行时挑选片段)。
+**新素材一律加进 `wmedia-bench.csv`，编码后的码流一律加进 `streams.csv`，不要按主题、平台或实验另开 CSV。** 画面和声音共用这份清单，由 [`media`](#画面与声音) 列说明片段用于哪类测试。 只想测其中几段时，[在运行时挑选](#运行时挑选片段)。
 
 只编辑原始清单。维护者用 `process` 从 `wmedia-bench.csv` 生成同目录的 `wmedia-bench.lock.csv`，两个文件一起评审和提交。前者描述选片与制备规则，后者保留全部 22 列并追加 22 列实测数据。版本由 Git 管理。仓库不收录视频、私有录像、本地路径或任意下载 URL。
 
@@ -34,7 +34,7 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 | `media` | 制备结果 | 使用者 |
 |---|---|---|
 | `video` | yuv420p 画面 | 视频工具 |
-| `audio` | 48 kHz 立体声交错 32 位浮点 | [tools/audio](../tools/audio/) |
+| `audio` | 48 kHz 立体声交错 32 位浮点 | [tools/audio](../tools/audio/enc/) |
 | `both` | 两种文件都有，对应同一段时间 | 两类工具，以及音画同步测试 |
 
 - 视频工具跳过 `audio` 片段，音频工具跳过 `video` 片段。测同步的工具只取 `both`。
@@ -43,6 +43,26 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 - 声音取第一条音频流，支持单声道和立体声。单声道会复制到两个声道，每个声道低 3 dB。重采样用整数运算，哈希不受 CPU 影响。已经是 48 kHz 立体声的声音保持原样。
 - 测音质需要 `original` 或 `lossless` 来源。只凭 FLAC 格式不能证明无损。如果高频在某处突然截断，常见于 16 kHz 附近，说明它多半由 MP3 或 AAC 转来。`both` 片段的 `source_quality` 描述的是画面。
 - 目前还没有音画同步测试，也没有标为 `both` 的片段，规范已经为它们留好位置。
+
+## 编码后的码流
+
+[`streams.csv`](streams.csv) 列出解码测试用的输入。和素材一样，仓库里只放制备方法和哈希，文件在同一个缓存的 `streams/<stream_sha256>.<codec>` 下。
+
+```sh
+S=crates/wmedia_bench/tools/common/streams.py
+python3 "$S" sync                             # 全部码流，占 0.3 GB，需下载 3 GB
+python3 "$S" sync --set conformance --stream AUD_MW_E
+```
+
+| `set` | 内容 | `source` 和 `recipe` |
+|---|---|---|
+| `conformance` | ITU-T H.264.1 的全部 204 条码流 | 压缩包地址，以及其中码流和画面的文件名 |
+| `speed` | x264、NVENC 和 wmedia 编的六条 1080p 码流，各 480 帧 | 素材库里的片段，以及编码器和参数 |
+
+- `pixel_sha256` 按输出顺序覆盖所有画面的可见部分。一致性码流用官方附带的画面计算，性能码流用 FFmpeg 解码计算。官方没有附画面时留空。
+- `needs` 写明解码器可以不支持的特性，这时必须明确拒绝。其他码流都必须逐位一致。
+- 性能码流取决于编码器版本，NVENC 还取决于显卡。`sync` 编出不同的码流时会报错停止，请从其他机器的缓存复制。现有码流由 FFmpeg 9.1 和 RTX 3060 编出。wmedia 那条需要用 `--wmedia` 传入命令行工具，按清单里写的提交构建。
+- 添加码流时，先写一行不带哈希的记录，再运行 `lock --stream NAME`。新格式继续用这张表，填写相应的 `codec`、`container` 或 `pixel_format`。
 
 ## 运行时挑选片段
 

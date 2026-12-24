@@ -52,27 +52,28 @@ A picture waits until the rows that it refers to are ready. Meanwhile its thread
 
 ## Conformance
 
-The decoder is compared with 204 streams of the [ITU-T H.264.1](https://www.itu.int/rec/T-REC-H.264.1) suite. All 101 streams within the supported features match in every sample. The other 103 are refused with the right reason. 77 of them are interlaced, 19 use another chroma format, 3 slice groups, 2 SP or SI slices and 2 more than 8 bits. Unpack each archive into its own folder and run:
+The decoder is compared with 204 streams of the [ITU-T H.264.1](https://www.itu.int/rec/T-REC-H.264.1) suite. All 101 streams within the supported features match in every sample. The other 103 are refused with the right reason. 77 of them are interlaced, 19 use another chroma format, 3 slice groups, 2 SP or SI slices and 2 more than 8 bits.
 
 ```sh
-cargo run --release --locked -p wmedia_h264_dec --features rayon --example conformance -- FOLDER
+python3 crates/wmedia_bench/tools/common/streams.py sync --set conformance
+python3 crates/wmedia_bench/tools/video/dec/decode.py check --set conformance
 ```
 
-The arguments after the folder select streams by name, the number of threads and a seed. With a seed the program damages the streams at random and only checks that decoding goes on.
+With `--damage SEED` the second command damages the streams at random and only checks that decoding goes on.
 
 ## Speed
 
-Frames per second for 1080p streams on a Ryzen 7 3700X (8 cores) under Windows, the better of two runs. The reference is FFmpeg 9.1. FFmpeg used the same number of threads, and neither program wrote the frames.
+Frames per second for 1080p streams on a Ryzen 7 3700X (8 cores) under Windows, the median of three runs. The reference is FFmpeg 9.1 with the same number of threads.
 
-| Stream | Bitrate at 60 fps | 1 thread | FFmpeg | 4 threads | FFmpeg | 8 threads | FFmpeg |
-|---|---|---|---|---|---|---|---|
-| NVENC, High | 12.6 Mbps | 108 | 160 | 273 | 373 | 396 | 530 |
-| NVENC, High | 36.8 Mbps | 81 | 104 | 128 | 145 | 217 | 241 |
-| wmedia, High | 7.8 Mbps | 151 | 236 | 308 | 437 | 520 | 696 |
-| x264, Main with CAVLC | 8.4 Mbps | 150 | 274 | 318 | 499 | 550 | 829 |
-| x264, High | 4.4 Mbps | 138 | 218 | 288 | 395 | 511 | 647 |
-| x264, 5 references, weighted, temporal direct | 3.2 Mbps | 126 | 195 | 307 | 387 | 457 | 577 |
+| Stream | Bitrate | 1 thread | FFmpeg | 8 threads | FFmpeg |
+|---|---|---|---|---|---|
+| Game, x264 | 9.6 Mbps | 119 | 178 | 640 | 876 |
+| Game, x264 with CAVLC | 10.5 Mbps | 136 | 228 | 713 | 1055 |
+| Game, NVENC | 13.3 Mbps | 101 | 152 | 480 | 664 |
+| Game, NVENC | 39.8 Mbps | 68 | 92 | 319 | 376 |
+| Game, wmedia | 7.6 Mbps | 136 | 216 | 710 | 949 |
+| Animation at 30 fps, x264 | 1.2 Mbps | 164 | 282 | 788 | 1079 |
 
-The decoder reaches 55% to 77% of FFmpeg's speed on one thread and 66% to 90% on eight. The output of both is identical for all six streams. Measure your own streams with the `decode` example, which takes a raw stream and a number of threads.
+On average that is 64% of FFmpeg's speed on one thread and 74% on eight. The decoder needs 30% to 60% more CPU time and about a third less memory. The [notes](../wmedia_bench/research/video/dec/h264.md) have all points, and the [harness](../wmedia_bench/README.md#follow-the-decoders) repeats the measurement.
 
 Release builds need thin LTO and one codegen unit in the application's own workspace to reach this speed.

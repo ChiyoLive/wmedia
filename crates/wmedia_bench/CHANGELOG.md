@@ -22,3 +22,11 @@ Changes that break commands, file formats or measuring rules of this harness. It
   | `research/video/*` | `research/video/enc/` |
   | `research/audio/aac.md` | `research/audio/enc/aac.md` |
   | `wmedia_bench::coding_tools` | `wmedia_bench::video::enc::h264::coding_tools` |
+
+- The harness follows decoders. The examples of `wmedia_h264_dec` moved here.
+
+  | Before | Now |
+  |---|---|
+  | `--example decode -- INPUT [THREADS] [OUTPUT]` | `wmedia_bench dec h264 run INPUT [--threads N] [--output FILE]` |
+  | `--example conformance -- FOLDER` | `tools/video/dec/decode.py check` |
+  | `--example conformance -- FOLDER NAME THREADS SEED` | `tools/video/dec/decode.py check --damage SEED` |
