@@ -1,9 +1,17 @@
 //! Single-threaded allocation accounting for one warm and one measured pass.
 mod cif;
 use allocation_counter::{AllocationInfo, measure};
-use std::{env, hint::black_box};
+use clap::Parser;
+use std::{hint::black_box, path::PathBuf};
 use wmedia_core::{Encoder, FramePool, Output, TimeBase};
 use wmedia_h264_enc::{H264Config, H264Encoder, RateControl};
+
+/// Count the allocations of the encoder
+#[derive(Parser)]
+struct Args {
+    /// 300 frames of packed 352x288 I420
+    input: PathBuf,
+}
 
 fn count<T>(stats: &mut AllocationInfo, f: impl FnOnce() -> T) -> T {
     let mut result = None;
@@ -12,7 +20,7 @@ fn count<T>(stats: &mut AllocationInfo, f: impl FnOnce() -> T) -> T {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let source = cif::read(env::args_os().nth(1).ok_or("expected INPUT.yuv")?)?;
+    let source = cif::read(Args::parse().input)?;
     let tb = TimeBase::new(1, cif::FPS as u32).unwrap();
     println!("mode,phase,allocations,bytes_requested,net_bytes");
     for (name, mode) in [

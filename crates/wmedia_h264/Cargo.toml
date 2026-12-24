@@ -2,7 +2,8 @@
 name = "wmedia_h264"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# Original code plus tables documented in LICENSE-OpenH264 and LICENSE-libavc.
+license = "Apache-2.0 AND BSD-2-Clause"
 description = "H.264 bitstream syntax, parameter sets and framing. Encoding and decoding live in separate crates."
 
 [lints]

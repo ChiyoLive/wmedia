@@ -205,6 +205,18 @@ fn minus_one(count: u32) -> Result<u32, Error> {
 }
 
 impl SliceHeader {
+    /// Whether this slice belongs to another picture than the one decoded
+    /// before it (clause 7.4.1.2.4). Slices of one picture never differ here,
+    /// even if some of them are lost.
+    pub fn starts_picture(&self, previous: &Self) -> bool {
+        self.frame_num != previous.frame_num
+            || self.pps_id != previous.pps_id
+            || self.field != previous.field
+            || self.reference != previous.reference
+            || self.idr != previous.idr
+            || self.order != previous.order
+    }
+
     /// Lists that the slice predicts from.
     pub fn lists(&self) -> usize {
         match self.kind {

@@ -4,7 +4,7 @@ mod native {
     use criterion::Criterion;
     use std::hint::black_box;
     use wmedia_core::Plane;
-    use wmedia_dsp::h264::{self, DspFns, Plane8, Sampling};
+    use wmedia_dsp::h264::{self, BlockFns, DspFns, Plane8, Sampling};
 
     fn motion(c: &mut Criterion) {
         let bytes: [u8; 32 * 32] = std::array::from_fn(|i| ((i * 101) ^ (i * i / 11)) as u8);
@@ -563,10 +563,57 @@ mod native {
         group.finish();
     }
 
+    // What decoders do with whole blocks in place.
+    fn decoding(c: &mut Criterion) {
+        let source: [u8; 32 * 21] = std::array::from_fn(|i| ((i * 101) ^ (i * i / 11)) as u8);
+        let mut kernels = vec![("scalar", BlockFns::scalar())];
+        if !std::ptr::eq(BlockFns::detect(), BlockFns::scalar()) {
+            kernels.push(("detected", BlockFns::detect()));
+        }
+        for (backend, table) in kernels {
+            let mut group = c.benchmark_group(format!("decoding/{backend}"));
+            let mut picture = [128u8; 32 * 16];
+            for (name, phase) in [
+                ("luma_copy", [0, 0]),
+                ("luma_vertical", [0, 2]),
+                ("luma_diagonal", [1, 1]),
+                ("luma_centre", [2, 2]),
+            ] {
+                group.bench_function(name, |b| {
+                    let src = black_box(&source);
+                    b.iter(|| table.luma(&mut picture, 32, src, 32, [16, 16], black_box(phase)))
+                });
+            }
+            group.bench_function("chroma", |b| {
+                let src = black_box(&source);
+                b.iter(|| table.chroma(&mut picture, 32, src, 32, [8, 8], black_box([3, 5])))
+            });
+            group.bench_function("average", |b| {
+                let src = black_box(&source);
+                b.iter(|| table.average(&mut picture, 32, src, 32, [16, 16]))
+            });
+            group.bench_function("combine", |b| {
+                let src = black_box(&source);
+                let weights = black_box([40, 24]);
+                b.iter(|| table.combine(&mut picture, 32, src, 32, [16, 16], weights, 0, 6))
+            });
+            let block: [i16; 64] = std::array::from_fn(|i| ((i * 47) % 511) as i16 - 255);
+            group.bench_function("add_4x4", |b| {
+                let block = black_box(block.first_chunk().expect("64 values"));
+                b.iter(|| table.add_4x4(&mut picture, 32, block))
+            });
+            group.bench_function("add_8x8", |b| {
+                b.iter(|| table.add_8x8(&mut picture, 32, black_box(&block)))
+            });
+            group.finish();
+        }
+    }
+
     pub(super) fn run() {
         let mut criterion = Criterion::default().configure_from_args();
         motion(&mut criterion);
         blocks(&mut criterion);
+        decoding(&mut criterion);
         criterion.final_summary();
     }
 }

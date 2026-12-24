@@ -202,6 +202,7 @@ impl<P: PixelLayout> FrameMut<'_, P> {
             size: self.size,
             pts: None,
             color: None,
+            damaged: false,
             layout: PhantomData,
         }
     }
@@ -216,6 +217,9 @@ pub struct Frame<P: PixelLayout> {
     /// Interpretation of the samples, if known. Decoders and conversions set
     /// it. An encoder describes its stream once, in its own settings.
     pub color: Option<ColorTags>,
+    /// The samples may differ from the intended ones, because a decoder had
+    /// to work around lost or damaged data.
+    pub damaged: bool,
     layout: PhantomData<P>,
 }
 
@@ -226,6 +230,7 @@ impl<P: PixelLayout> std::fmt::Debug for Frame<P> {
             .field("size", &self.size)
             .field("pts", &self.pts)
             .field("color", &self.color)
+            .field("damaged", &self.damaged)
             .finish_non_exhaustive()
     }
 }
@@ -237,6 +242,7 @@ impl<P: PixelLayout> Clone for Frame<P> {
             size: self.size,
             pts: self.pts,
             color: self.color,
+            damaged: self.damaged,
             layout: PhantomData,
         }
     }
@@ -264,6 +270,8 @@ pub struct AnyFrame {
     pub pts: Option<Timestamp>,
     /// Interpretation of the samples, as in [`Frame::color`].
     pub color: Option<ColorTags>,
+    /// Whether data was missing, as in [`Frame::damaged`].
+    pub damaged: bool,
 }
 
 impl AnyFrame {
@@ -277,6 +285,7 @@ impl AnyFrame {
                 size,
                 pts: None,
                 color: None,
+                damaged: false,
             }
         })
     }
@@ -307,6 +316,7 @@ impl AnyFrame {
             size: self.size,
             pts: self.pts,
             color: self.color,
+            damaged: self.damaged,
             layout: PhantomData,
         })
     }
@@ -320,6 +330,7 @@ impl<P: PixelLayout> From<Frame<P>> for AnyFrame {
             size: frame.size,
             pts: frame.pts,
             color: frame.color,
+            damaged: frame.damaged,
         }
     }
 }
@@ -331,6 +342,7 @@ impl std::fmt::Debug for AnyFrame {
             .field("size", &self.size)
             .field("pts", &self.pts)
             .field("color", &self.color)
+            .field("damaged", &self.damaged)
             .finish_non_exhaustive()
     }
 }

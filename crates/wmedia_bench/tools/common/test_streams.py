@@ -1,0 +1,129 @@
+import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import shutil
+import subprocess
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import corpus
+import streams
+
+ROW = dict.fromkeys(streams.FIELDS, "") | {
+    "stream_id": "a", "set": "conformance", "codec": "h264", "provider": "itu", "source_id": "FRExt/a.zip",
+    "license": "unknown", "members": "a.264|a.yuv"}
+LOCKED = ROW | {"frames": "1", "stream_sha256": hashlib.sha256(b"stream").hexdigest(),
+                "output_sha256": hashlib.sha256(b"pictures").hexdigest()}
+CLIP = ROW | {"stream_id": "b", "set": "speed", "provider": "jellyfin", "source_id": "b.mkv", "members": "",
+              "start_time_ms": "0", "frame_count": "5"}
+
+
+def download(row, root):
+    path = corpus.source_path(row, root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as file:
+        file.writestr("folder/a.264", b"stream")
+        file.writestr("folder\\a.yuv", b"pictures")
+
+
+class StreamTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_public_tables_belong_together(self):
+        rows = streams.pinned()
+        self.assertEqual({row["set"] for row in rows.values()}, set(streams.SETS))
+        for row in rows.values():
+            if row["set"] == "speed":
+                self.assertFalse(row["needs"])
+                self.assertEqual(row["frames"], row["frame_count"])
+
+    def test_invalid_rows(self):
+        streams.check(ROW)
+        streams.check(CLIP)
+        for change in ({"set": "other"}, {"codec": "x"}, {"needs": "luck"}, {"stream_id": "a b"}, {"license": ""},
+                       {"provider": "other"}, {"source_id": "../a.zip"}, {"members": ""}, {"start_time_ms": "5"},
+                       {"start_time_ms": "-1", "frame_count": "5"}, {"start_time_ms": "0", "frame_count": "0"}):
+            with self.subTest(change), self.assertRaises(ValueError):
+                streams.check(ROW | change)
+        with self.assertRaises(ValueError):
+            streams.check(CLIP | {"members": "b.264"})
+
+    def test_only_refused_streams_may_lack_an_output(self):
+        streams.check_lock(LOCKED)
+        blank = {"frames": "", "output_sha256": ""}
+        streams.check_lock(LOCKED | blank | {"needs": "interlaced"})
+        for change in (blank, {"output_sha256": "zz", "needs": "interlaced"},
+                       {"stream_sha256": "", "needs": "interlaced"}, {"frames": "0"}):
+            with self.subTest(change), self.assertRaises(ValueError):
+                streams.check_lock(LOCKED | change)
+
+    def test_process_writes_a_lock_that_follows_the_recipe(self):
+        recipe, lock = self.root / "a.csv", self.root / "a.lock.csv"
+
+        def table(*rows):
+            recipe.write_text("\n".join([",".join(streams.FIELDS), *(",".join(r.values()) for r in rows)]) + "\n")
+            return streams.load(recipe)
+
+        with patch.object(corpus, "fetch", side_effect=download), patch.object(streams, "count", return_value="1"):
+            rows = table(ROW)
+            streams.update(lock, rows, rows, self.root)
+            self.assertEqual(streams.pinned(recipe), {"a": LOCKED})
+            self.assertTrue(streams.stream_path(LOCKED, self.root).exists())
+            # A new stream leaves the other rows as they are.
+            other = ROW | {"stream_id": "c"}
+            rows = table(ROW, other)
+            self.assertRaises(ValueError, streams.pinned, recipe)
+            streams.update(lock, rows, {"c": other}, self.root)
+            self.assertEqual(list(streams.pinned(recipe)), ["a", "c"])
+            # A changed row has to be measured again.
+            rows = table(ROW | {"license": "CC0-1.0"}, other)
+            self.assertRaises(ValueError, streams.pinned, recipe)
+            self.assertRaises(ValueError, streams.update, lock, rows, {"c": other}, self.root)
+        self.assertEqual({p.name for p in self.root.iterdir()}, {"a.csv", "a.lock.csv", "sources", "streams"})
+
+    def test_sync_prepares_once_and_checks(self):
+        with patch.object(corpus, "fetch", side_effect=download) as fetch:
+            self.assertEqual(streams.sync(LOCKED, self.root), "added")
+            self.assertEqual(streams.sync(LOCKED, self.root), "ready")
+            self.assertEqual(fetch.call_count, 1)
+            folder = self.root / "streams"
+            self.assertEqual([p.read_bytes() for p in folder.iterdir()], [b"stream"])
+            with self.assertRaises(ValueError):
+                streams.sync(LOCKED | {"stream_sha256": "0" * 64}, self.root)
+            self.assertEqual(len(list(folder.iterdir())), 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    def test_cuts_copy_packets_from_a_keyframe(self):
+        source = corpus.source_path(CLIP, self.root)
+        source.parent.mkdir(parents=True)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10", "-frames:v", "40",
+                        "-c:v", "libx264", "-g", "10", "-keyint_min", "10", "-sc_threshold", "0", "-bf", "0",
+                        "-pix_fmt", "yuv420p", "-f", "matroska", source], check=True)
+        with patch.object(corpus, "fetch"):
+            whole = streams.process(CLIP | {"frame_count": "40"}, self.root)
+            first = streams.process(CLIP, self.root)
+            later = streams.process(CLIP | {"start_time_ms": "1500"}, self.root)
+            self.assertRaises(ValueError, streams.process, CLIP | {"frame_count": "41"}, self.root)
+        self.assertEqual((whole["frames"], first["frames"], later["frames"]), ("40", "5", "5"))
+        cmd = ["ffmpeg", "-v", "error", "-i", source, "-f", "rawvideo", "-"]
+        pictures = subprocess.run(cmd, check=True, stdout=subprocess.PIPE).stdout
+        size = 64 * 64 * 3 // 2
+        for row, start, end in ((whole, 0, 40), (first, 0, 5), (later, 10, 15)):
+            self.assertEqual(row["output_sha256"], hashlib.sha256(pictures[start * size:end * size]).hexdigest())
+
+    def test_selection(self):
+        rows = {"a": ROW, "b": CLIP}
+        pick = lambda **k: streams.select(rows, SimpleNamespace(**{"stream": None, "set": None, "codec": None} | k))
+        self.assertEqual(list(pick(set="speed")), ["b"])
+        self.assertEqual(list(pick(stream=["a"])), ["a"])
+        for wrong in ({"stream": ["c"]}, {"stream": ["a"], "set": "speed"}):
+            self.assertRaises(ValueError, pick, **wrong)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -708,9 +708,11 @@ name = "wmedia_bench"
 version = "0.1.0"
 dependencies = [
  "allocation-counter",
+ "clap",
  "rayon-core",
  "wmedia_core",
  "wmedia_h264",
+ "wmedia_h264_dec",
  "wmedia_h264_enc",
 ]
 
@@ -762,9 +764,11 @@ dependencies = [
 name = "wmedia_h264_dec"
 version = "0.1.0"
 dependencies = [
+ "rayon-core",
  "wmedia_core",
  "wmedia_dsp",
  "wmedia_h264",
+ "wmedia_h264_enc",
 ]
 
 [[package]]
@@ -790,10 +794,6 @@ dependencies = [
 [[package]]
 name = "wmedia_scale"
 version = "0.1.0"
-dependencies = [
- "wmedia_core",
- "wmedia_dsp",
-]
 
 [[package]]
 name = "zerocopy"

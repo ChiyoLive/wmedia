@@ -2,60 +2,65 @@
 
 English | [简体中文](README.zh.md)
 
-What we tried in order to make the encoders faster or their output better, what worked and what did not. To run the benchmarks see the [bench README](../README.md).
+What we tried in order to make the codecs faster or their output better, what worked and what did not. To run the benchmarks see the [bench README](../README.md).
 
 ## Where things are
 
 | Folder | Contents | Language |
 |---|---|---|
-| [audio](audio/) | Audio encoders, one note per format | English |
-| [video/protocols](video/protocols/) | How to measure and what counts as a pass | English |
-| [video/common](video/common/) | Encoding ideas that apply to every platform | English |
-| [video/mac](video/mac/) | NEON kernels, threads and results on Apple Silicon | English |
-| [video/windows](video/windows/) | AVX2 kernels, CPU scheduling, PGO and results on Windows | Chinese |
-| [video/gte](video/gte/) | The Geometric Tensor Encoder research line | English |
+| [audio/enc](audio/enc/) | Audio encoders, one note per format | English |
+| [video/dec](video/dec/) | Video decoders, one note per format, and [every record](video/dec/results.csv) | English |
+| [video/enc/protocols](video/enc/protocols/) | How to measure and what counts as a pass | English |
+| [video/enc/common](video/enc/common/) | Encoding ideas that apply to every platform | English |
+| [video/enc/mac](video/enc/mac/) | NEON kernels, threads and results on Apple Silicon | English |
+| [video/enc/windows](video/enc/windows/) | AVX2 kernels, CPU scheduling, PGO and results on Windows | Chinese |
+| [video/enc/gte](video/enc/gte/) | The Geometric Tensor Encoder research line | English |
 
 ### Audio
 
-- [AAC](audio/aac.md): noise and speed against other encoders, what helped
+- [AAC](audio/enc/aac.md): noise and speed against other encoders, what helped
+
+### Video decoders
+
+- [H.264](video/dec/h264.md): speed, memory and delay next to FFmpeg, and what is left to do
 
 ### Video: common ideas
 
-- [Motion search](video/common/motion_search.md): where the search starts, how candidates are compared and how long it runs
-- [B pictures and references](video/common/b_pictures.md): group lengths, the pyramid, direct prediction
-- [Rate allocation](video/common/rate_allocation.md): which blocks and pictures get more bits, buffer control
-- [Mode decision and quantization](video/common/mode_decision.md): skip, intra and inter choice, trellis
-- [Scene changes](video/common/scene_changes.md): cuts, still pictures, GOP length
+- [Motion search](video/enc/common/motion_search.md): where the search starts, how candidates are compared and how long it runs
+- [B pictures and references](video/enc/common/b_pictures.md): group lengths, the pyramid, direct prediction
+- [Rate allocation](video/enc/common/rate_allocation.md): which blocks and pictures get more bits, buffer control
+- [Mode decision and quantization](video/enc/common/mode_decision.md): skip, intra and inter choice, trellis
+- [Scene changes](video/enc/common/scene_changes.md): cuts, still pictures, GOP length
 
 ### Video: Mac
 
-- [Acceptance](video/mac/acceptance.md): the latest full results, with [every point](video/mac/acceptance.csv), and the history
-- [Kernels](video/mac/kernels.md): NEON, transforms, deblocking, CABAC
-- [Threads](video/mac/threads.md): frame pipeline, slices, delay
-- [Other encoders](video/mac/other_encoders.md): comparison with rusty_h264
+- [Acceptance](video/enc/mac/acceptance.md): the latest full results, with [every point](video/enc/mac/acceptance.csv), and the history
+- [Kernels](video/enc/mac/kernels.md): NEON, transforms, deblocking, CABAC
+- [Threads](video/enc/mac/threads.md): frame pipeline, slices, delay
+- [Other encoders](video/enc/mac/other_encoders.md): comparison with rusty_h264
 
 ### Video: Windows
 
-- [Recording](video/windows/recording.md): the latest full results and how to test the next version
-- [Live and ZeroLatency](video/windows/live_and_zero_latency.md): the optional presets developed on Windows
-- [Kernels](video/windows/kernels.md): AVX2, deblocking, CABAC
-- [Scheduling](video/windows/scheduling.md): choice of cores, input pipeline, number of slices
-- [PGO](video/windows/pgo.md): profile-guided builds
+- [Recording](video/enc/windows/recording.md): the latest full results and how to test the next version
+- [Live and ZeroLatency](video/enc/windows/live_and_zero_latency.md): the optional presets developed on Windows
+- [Kernels](video/enc/windows/kernels.md): AVX2, deblocking, CABAC
+- [Scheduling](video/enc/windows/scheduling.md): choice of cores, input pipeline, number of slices
+- [PGO](video/enc/windows/pgo.md): profile-guided builds
 
 ### Video: research and protocols
 
-- [GTE experiments](video/gte/experiments.md), with the [plan](../../wmedia_h264_enc/RESEARCH.md)
-- [Track protocol](video/protocols/tracks_protocol.md): the acceptance rules
-- [Regression inputs](video/protocols/regression_inputs.md), [public inputs](video/protocols/public_inputs.md) and the [source shortlist](video/protocols/source_shortlist.md)
-- [Single-slice test](video/protocols/single_slice.md): comparisons that leave out threads and buffering
+- [GTE experiments](video/enc/gte/experiments.md), with the [plan](../../wmedia_h264_enc/RESEARCH.md)
+- [Track protocol](video/enc/protocols/tracks_protocol.md): the acceptance rules
+- [Regression inputs](video/enc/protocols/regression_inputs.md), [public inputs](video/enc/protocols/public_inputs.md) and the [source shortlist](video/enc/protocols/source_shortlist.md)
+- [Single-slice test](video/enc/protocols/single_slice.md): comparisons that leave out threads and buffering
 
 ## Rules
 
-1. **Audio or video first, then platform, then topic.** An idea that changes how we encode video goes into `video/common/`, even if it was found on one platform. Only things that depend on the platform go into `video/mac/` or `video/windows/`. Audio notes stay flat in `audio/` until a platform needs its own.
+1. **Audio or video first, then `enc` or `dec`, then platform, then topic.** An idea that changes how we encode video goes into `video/enc/common/`, even if it was found on one platform. Only things that depend on the platform go into `video/enc/mac/` or `video/enc/windows/`. Audio and decoder notes stay flat until a platform needs its own.
 2. **One note per topic.** Add a new experiment to the note that already covers the topic. Do not create a file or folder per round, date or version.
 3. **Say five things about each experiment.** What problem it addresses, the idea, the result, whether we use it, and why. Keep failed experiments. They stop us from trying the same thing twice.
 4. **Do not rely on commit hashes.** Pull requests are squash-merged, so branch commits disappear. Write "the version before the frame pipeline" instead. Name the option or preset if there is one.
-5. **Keep little data.** Write the key numbers into the text. Commit a CSV only if it supports a current conclusion, and keep only the latest acceptance data per platform. Raw logs and intermediate tables stay on your machine. Replace old numbers when a new acceptance run succeeds them, and move one summary row to the history.
+5. **Keep little data.** Write the key numbers into the text. Commit a CSV only if it supports a current conclusion, and keep only the latest acceptance data per platform. `video/dec/results.csv` is the exception. It keeps all records to show the trend. Raw logs and intermediate tables stay on your machine. Replace old numbers when a new acceptance run succeeds them, and move one summary row to the history.
 6. **Use underscores in file names**, as in `motion_search.md`.
 
 Name the machine and the reference encoder for every speed or quality number. A result from one platform says nothing about the other until it is measured there.
@@ -73,8 +78,8 @@ Name the machine and the reference encoder for every speed or quality number. A 
 
 ## Open work
 
-- Run the full 22-clip Windows acceptance of Recording since `mac-dev4`. A [first check on four clips](video/windows/recording.md#验收-mac-dev4-之后的版本) is done.
-- Fix the [slowdown on desktop content](video/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) with `mac-dev4` Live on Windows, and the [extra bitrate on desktop content](video/windows/recording.md#在-windows-上打开-mac-dev4) in Recording. It is the default there because game streaming matters most.
-- Close the [gap to x264 zerolatency](video/windows/live_and_zero_latency.md#mac-dev4-的-zerolatency) on fast games in ZeroLatency.
-- Predict slice heights from the lookahead, so clips made mostly of P pictures [stop waiting for the slowest slice](video/mac/threads.md#next-step).
-- Both Shaka windows and Omuomu still miss the SSIM target in Recording, and Pac-Man 256 and Zero AD miss the quality target in Live. See [the results](video/mac/acceptance.md#clips-not-used-for-tuning).
+- Run the full 22-clip Windows acceptance of Recording since `mac-dev4`. A [first check on four clips](video/enc/windows/recording.md#验收-mac-dev4-之后的版本) is done.
+- Fix the [slowdown on desktop content](video/enc/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) with `mac-dev4` Live on Windows, and the [extra bitrate on desktop content](video/enc/windows/recording.md#在-windows-上打开-mac-dev4) in Recording. It is the default there because game streaming matters most.
+- Close the [gap to x264 zerolatency](video/enc/windows/live_and_zero_latency.md#mac-dev4-的-zerolatency) on fast games in ZeroLatency.
+- Predict slice heights from the lookahead, so clips made mostly of P pictures [stop waiting for the slowest slice](video/enc/mac/threads.md#next-step).
+- Both Shaka windows and Omuomu still miss the SSIM target in Recording, and Pac-Man 256 and Zero AD miss the quality target in Live. See [the results](video/enc/mac/acceptance.md#clips-not-used-for-tuning).

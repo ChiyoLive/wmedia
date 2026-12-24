@@ -12,3 +12,12 @@ workspace = true
 wmedia_core.workspace = true
 wmedia_dsp.workspace = true
 wmedia_h264.workspace = true
+
+[features]
+rayon = ["dep:rayon-core", "wmedia_core/rayon"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon-core = { version = "1.13", optional = true }
+
+[dev-dependencies]
+wmedia_h264_enc.workspace = true
