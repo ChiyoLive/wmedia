@@ -4,7 +4,7 @@ use wmedia_h264_enc::{EncodingMode, SearchTuning};
 
 // The file is flat enough to read line by line without a JSON dependency.
 fn entries(mode: &str) -> Vec<(String, String)> {
-    let text = include_str!("../presets/mac-dev4.json");
+    let text = include_str!("../presets/video/enc/h264/mac-dev4.json");
     let start = text.find(&format!("\"{mode}\": {{")).unwrap();
     text[start..]
         .lines()

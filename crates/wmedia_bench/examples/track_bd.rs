@@ -1,4 +1,4 @@
-//! Integrate track sweeps or comparisons assembled by tools/quality_delta.py.
+//! Integrate track sweeps or comparisons assembled by tools/video/enc/quality_delta.py.
 #![forbid(unsafe_code)]
 use std::{collections::BTreeMap, env, fs};
 use wmedia_bench::{Point, SharedRates, bd_quality, bd_rate, shared_bd_rates, tool_effect};

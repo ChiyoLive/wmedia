@@ -1,5 +1,5 @@
 //! Frozen default settings for each [EncodingMode], published as `mac-dev4`.
-//! `crates/wmedia_bench/presets/mac-dev4.json` holds the same values.
+//! `crates/wmedia_bench/presets/video/enc/h264/mac-dev4.json` holds the same values.
 use crate::tuning::{
     AbrResponse, AbrTuning, BChallengers, IntraClusters, IntraProbe, LiveStartup, MotionSearch,
     MovingSkip, PanLimit, PartitionProbe, QuietSearch, RepeatFeedback, SearchTuning, SkipRdo,

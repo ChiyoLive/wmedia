@@ -1,6 +1,6 @@
 # 编码器公开测试集
 
-[English](README.md) · [原始清单](wmedia-bench.csv) · [生成的锁文件](wmedia-bench.lock.csv) · [验收协议](../research/video/protocols/tracks_protocol.md)
+[English](README.md) · [原始清单](wmedia-bench.csv) · [生成的锁文件](wmedia-bench.lock.csv) · [验收协议](../research/video/enc/protocols/tracks_protocol.md)
 
 **新素材一律加进 `wmedia-bench.csv`，不要按主题、平台或实验另开 CSV。** 画面和声音共用这份清单，由 [`media`](#画面与声音) 列说明片段用于哪类测试。 只想测其中几段时，[在运行时挑选](#运行时挑选片段)。
 
@@ -11,7 +11,7 @@
 在仓库根目录使用 uv 管理的 Python 3.14，脚本只用标准库。`check` 和 `report` 都能离线运行，不需要缓存。制备需要系统的 FFmpeg 和 curl，YouTube 另需 yt-dlp。首次下载前请确认来源许可和[平台条款](https://www.youtube.com/static?template=terms)。
 
 ```sh
-C=crates/wmedia_bench/tools/corpus.py
+C=crates/wmedia_bench/tools/common/corpus.py
 uv run --no-sync python "$C" check
 uv run --no-sync python "$C" report --split validation
 # 只下载原来的三个公开源，制备六个 60 Hz 回归片段
@@ -51,10 +51,10 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 ```sh
 B=crates/wmedia_bench
 R=$(mktemp -d)
-uv run --no-sync python "$B/tools/corpus.py" sync --clip shields --clip ducks
-python3 "$B/tools/tracks.py" live quality --preset mac-dev4 --split dev --clip shields --clip ducks \
+uv run --no-sync python "$B/tools/common/corpus.py" sync --clip shields --clip ducks
+python3 "$B/tools/video/enc/tracks.py" live quality --preset mac-dev4 --split dev --clip shields --clip ducks \
   > "$R/live-dev.csv" 2> "$R/live-dev.log"
-python3 "$B/tools/join_quality.py" "$R" --mode live --clip shields --clip ducks
+python3 "$B/tools/video/enc/join_quality.py" "$R" --mode live --clip shields --clip ducks
 ```
 
 想按内容挑选，可以先用 `corpus.py report` 加筛选条件列出候选，例如 `--category camera`。写结论时注明测了哪些片段。只有片段相同，两次的通过数才能直接比较。只测一部分不能代表整组通过。
@@ -63,7 +63,7 @@ python3 "$B/tools/join_quality.py" "$R" --mode live --clip shields --clip ducks
 
 ### 长片段
 
-名字以 `-long` 结尾的 7 段各取约 16 秒连续画面，每段至少覆盖 8 个直播周期或 4 个录制周期。它们来自开发集中已有短片段的录像，与短片段不重叠。共增加 5,200 帧，没有新增独立作品。编码器只在开始时启动一次，末尾排空一次。详见[关键帧间隔规则](../research/video/protocols/tracks_protocol.md#keyframe-intervals)。
+名字以 `-long` 结尾的 7 段各取约 16 秒连续画面，每段至少覆盖 8 个直播周期或 4 个录制周期。它们来自开发集中已有短片段的录像，与短片段不重叠。共增加 5,200 帧，没有新增独立作品。编码器只在开始时启动一次，末尾排空一次。详见[关键帧间隔规则](../research/video/enc/protocols/tracks_protocol.md#keyframe-intervals)。
 
 | 原始帧率 | 每段帧数 | 片段 |
 |---|---:|---|
@@ -104,25 +104,25 @@ python3 "$B/tools/join_quality.py" "$R" --mode live --clip shields --clip ducks
 
 ## 选片与隔离
 
-[冻结评测](../research/video/mac/acceptance.md#what-the-held-out-set-showed)已使用 8 条验证素材对比 ZeroLatency 和 Live。复核时请使用存档数据，后续实验的媒体操作限定在 `--split dev` 或 `--split regression`。6 条最终测试素材继续封存，等 Recording 迭代完成后再开启。
+[冻结评测](../research/video/enc/mac/acceptance.md#what-the-held-out-set-showed)已使用 8 条验证素材对比 ZeroLatency 和 Live。复核时请使用存档数据，后续实验的媒体操作限定在 `--split dev` 或 `--split regression`。6 条最终测试素材继续封存，等 Recording 迭代完成后再开启。
 
 | 分组 | 内容 | 用途 |
 |---|---|---|
-| regression | Foreman、SuperTux、维基编辑各两档，另有两个 YouTube 作品各两档 | 允许调参，保留[原六个输入的验收规则](../research/video/protocols/regression_inputs.md)，平台转码单独报告 |
+| regression | Foreman、SuperTux、维基编辑各两档，另有两个 YouTube 作品各两档 | 允许调参，保留[原六个输入的验收规则](../research/video/enc/protocols/regression_inputs.md)，平台转码单独报告 |
 | dev | 游戏、动画、真人节目、主播合成和虚拟主播 | 试算法和扫参数 |
 | validation | DOTA2、Euro Truck Simulator 2、Life、Debugging、MountainBike、TreesAndGrass、星之翼、Pukey Goddess Shot Trick | 比较少量候选方案 |
 | test | Minecraft、Witcher 3、Sniper、Spreadsheet、Slides1、WalkingInStreet | 固定发布候选方案后，每版只评估一次 |
 
 先分作品，再选录像和时间窗。三个编码模式共用分组。一个 `content_id` 只能进入一个 `split`，如不同作者的 Minecraft 录像都使用 `minecraft`。一次录制或原视频用一个 `group_id`，包括跨站转载、重编码、不同时间窗、裁剪和分辨率变体。每个具体测量使用不同的 `clip_id`。脚本检查 ID 和相同哈希，作品关联与剪辑版仍需人工核对。
 
-变体不增加独立来源数。原生、变换、平台转码逐片分开报告。看过测试成绩并据此调参的作品退出后续留出集。制备和内容分析不运行被测编码器。[候选调查](../research/video/protocols/source_shortlist.md)记录最初提案，实际选段以已锁定的清单为准。
+变体不增加独立来源数。原生、变换、平台转码逐片分开报告。看过测试成绩并据此调参的作品退出后续留出集。制备和内容分析不运行被测编码器。[候选调查](../research/video/enc/protocols/source_shortlist.md)记录最初提案，实际选段以已锁定的清单为准。
 
 ### 片段长度
 
 按测量目的选长度。`split` 决定能否用于调参，和长度无关。
 
 - 固定回归和快速筛选保留 120 帧。60 fps 下为 2 秒，30 fps 下为 4 秒。AOM 短序列也保留原窗口，不用循环或补帧延长。
-- 持续码率控制使用 [10–30 秒连续直播画面](../research/video/protocols/public_inputs.md)。开发集中有几段取 600 帧，60 fps 下为 10 秒，30 fps 下为 20 秒。用 `--frames 600` 一次送完，启动和排空各计一次。更长的场景切换或码率阶跃实验可以另取长窗，沿用同一作品的分组。
+- 持续码率控制使用 [10–30 秒连续直播画面](../research/video/enc/protocols/public_inputs.md)。开发集中有几段取 600 帧，60 fps 下为 10 秒，30 fps 下为 20 秒。用 `--frames 600` 一次送完，启动和排空各计一次。更长的场景切换或码率阶跃实验可以另取长窗，沿用同一作品的分组。
 - 编码和测量沿用锁定的回放帧率。`omuomu` 使用 `--format 1280x720@25`，`ikiru` 和 `quizknock` 使用 `--format 1920x1080@30000/1001`。不同帧率和时长分开报告。
 
 600 帧的开发片段覆盖驾驶和 Apex 直播剪辑（`shaka-driving`、`shaka-apex`）、虚拟主播游戏合成（`requiem`）和低运动杂谈（`ohka-art`）。前两段由同一位主播录制，均留在开发集。`pukey-goddess` 留作验证，使用不同的主播和画面布局。
@@ -183,10 +183,10 @@ uv run --no-sync python "$C" check
 
 内容特征均针对最终编码输入，按原始亮度码值分析，不扩展范围。SI/TI 参考 [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications)，采用 [FFmpeg 滤镜](https://ffmpeg.org/ffmpeg-filters.html#siti)的实现，仅用于选片，跨尺寸或帧率应分开解读。
 
-[tracks.py](../research/video/protocols/public_inputs.md#measuring-supplemental-inputs) 要求至少 41 帧。三个模式均支持 `--format 宽x高@帧率`，帧率传整数或精确分数，`--frames` 传锁定的帧数。ZeroLatency 的原六个回归输入仍可省略 `--format`。其他尺寸或帧率需要重新编译支持原生规格的 OpenH264 对照程序。
+[tracks.py](../research/video/enc/protocols/public_inputs.md#measuring-supplemental-inputs) 要求至少 41 帧。三个模式均支持 `--format 宽x高@帧率`，帧率传整数或精确分数，`--frames` 传锁定的帧数。ZeroLatency 的原六个回归输入仍可省略 `--format`。其他尺寸或帧率需要重新编译支持原生规格的 OpenH264 对照程序。
 
-[整组开发集复测](../research/video/mac/acceptance.md#history)可直接传 `--split dev`，省去逐条指定文件、尺寸、帧率和帧数。驱动会核对清单和锁文件，逐条校验已制备像素的哈希，再使用锁定的帧率和帧数。这个命令不会下载素材。自定义缓存目录沿用 `--root` 或 `WMEDIA_CORPUS_DIR`。加上 `--keep-going` 可在单个测量点失败后继续，错误记录在标准错误流中，整组结束时返回非零退出码。
+[整组开发集复测](../research/video/enc/mac/acceptance.md#history)可直接传 `--split dev`，省去逐条指定文件、尺寸、帧率和帧数。驱动会核对清单和锁文件，逐条校验已制备像素的哈希，再使用锁定的帧率和帧数。这个命令不会下载素材。自定义缓存目录沿用 `--root` 或 `WMEDIA_CORPUS_DIR`。加上 `--keep-going` 可在单个测量点失败后继续，错误记录在标准错误流中，整组结束时返回非零退出码。
 
 ```sh
-uv run python crates/wmedia_bench/tools/tracks.py live quality --split dev --tools aq-tree-b-rdo-angles --keep-going > live.csv 2> live.log
+uv run python crates/wmedia_bench/tools/video/enc/tracks.py live quality --split dev --tools aq-tree-b-rdo-angles --keep-going > live.csv 2> live.log
 ```
