@@ -75,7 +75,7 @@ The Rust 2024 Cargo workspace exposes `wmedia_core` by default through the `wmed
 
 Core contracts, CPU pools, time conversion, H.264 encoding with scalar and NEON kernels, [muxing](crates/wmedia_format/README.md) and the [benchmark harness](crates/wmedia_bench/README.md) are implemented. The P0 intra-only constructor remains available. P1 live encoding uses Constrained Baseline, one CAVLC slice, one short-term reference, 16×16 full-pel search, P_Skip and in-loop deblocking. Rate control includes fixed QP, an initial spatial-activity CRF heuristic and CBR/VBV refilled at the nominal frame interval. Retry over-budget pictures at higher QP and return the input if they still cannot fit. No HRD signalling or wall-clock rate guarantee is provided.
 
-P2.2 exposes `CodingTools` through `H264Encoder::with_tools`. The original `live` constructor keeps the integer-motion CAVLC control. Selecting CABAC sets up a Main profile stream before publishing the descriptor. Subpixel search, mode decisions and variance AQ are independently selectable. The [single-threaded scalar measurements](crates/wmedia_bench/research/video/mac/acceptance.md#before-the-presets) track bitrate, quality and compute cost. The [Apple Silicon comparison](crates/wmedia_bench/research/video/mac/kernels.md) uses `H264Encoder::high` with CABAC, adaptive 4×4 and 8×8 luma transforms and independent row slices. Each frame commits only after all slices fit the VBV budget. There is no inter-frame queue. Frame parallelism and real-time acceptance remain open.
+P2.2 exposes the profile and `Tools` in `H264Config`. `H264Config::basic` keeps the integer-motion CAVLC control. Main and High use CABAC. Subpixel search, mode decisions and spatial AQ are independently selectable. The [single-threaded scalar measurements](crates/wmedia_bench/research/video/mac/acceptance.md#before-the-presets) track bitrate, quality and compute cost. The [Apple Silicon comparison](crates/wmedia_bench/research/video/mac/kernels.md) uses High with CABAC, adaptive 4×4 and 8×8 luma transforms and independent row slices. Each frame commits only after all slices fit the VBV budget. There is no inter-frame queue. Frame parallelism and real-time acceptance remain open.
 
 Arrows point from consumers to dependencies. The diagram expands optional facade components. The application supplies third-party adapters.
 
@@ -109,14 +109,15 @@ flowchart TD
 |---|---|---|
 | `wmedia_core` | Open `Codec` contract, stream descriptions, packets, frames and pools, time and codec sessions | `bytes` |
 | `wmedia_dsp` | All SIMD hot kernels and runtime CPU feature dispatch | core |
-| `wmedia_h264` | H.264 bitstream reading and writing (bit reader/writer, Exp-Golomb), NAL, SPS/PPS/slice header, Annex B ↔ AVCC, `avcC`, CAVLC/CABAC tables | core |
+| `wmedia_h264` | H.264 bitstream reading and writing (bit reader/writer, Exp-Golomb), NAL, one structure each for SPS, PPS and slice header that encoders and decoders share, Annex B ↔ AVCC, `avcC`, CAVLC/CABAC tables | core |
 | `wmedia_h264_enc` | H.264 software encoder | core, dsp, h264 |
 | `wmedia_h264_dec` | H.264 software decoder | core, dsp, h264 |
 | `wmedia_vpx_dec` | VP8 and VP9 software decoders (planned) | core, dsp |
-| `wmedia_format` | sans-IO containers and independent mappings for MP4, fMP4, FLV and later MKV and MPEG-TS | core, h264 |
+| `wmedia_aac` | AAC stream description: AudioSpecificConfig, profiles, `esds` bytes and the codec type shared by encoders, decoders and containers | core |
+| `wmedia_format` | sans-IO containers and independent mappings for MP4, fMP4, FLV and later MKV and MPEG-TS | core, aac, h264 |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
-| `wmedia_audio` | AAC-LC encoder; later Opus, AAC decoding and resampling | core |
-| `wmedia_hw` | Platform hardware backends: NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core |
+| `wmedia_audio` | AAC-LC encoder; later Opus, AAC decoding and resampling | core, aac |
+| `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264 |
 | `wmedia` | Feature-gated facade | core, other components optional |
 | `wmedia_bench` | Benchmark and quality harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc |
 
@@ -197,27 +198,27 @@ pub enum Preset { Fast, Balanced, Quality }
 
 Presets must respect mode latency guarantees. Buffered modes declare queue bounds, lookahead and reorder depth and distinguish PTS from DTS. Receive may need more input. Drain every tail frame after finish. Bind IDR and bitrate changes to the next accepted input even under backpressure. Queued inputs retain their controls.
 
-[P2.6 implementation and validation](crates/wmedia_bench/research/video/mac/acceptance.md#history) cover `EncodingMode`. Constructors default to `ZeroLatency`. Choose a mode with `set_encoding_mode`. Live and Recording hold at most 11 and 41 inputs respectively. Both default to display-order IDR/P. High sessions can enable [adaptive B pictures](crates/wmedia_h264_enc/README.md#adaptive-b-pictures) with `set_b_frames(true)` before sharing the stream description. This uses two short-term references, explicit display order and at most one reordered picture. Skip pairing across cuts, flashes, control boundaries and periods of tight buffer credit. A non-reference P picture preserves the pre-flash anchor. The preset enum remains planned.
+[P2.6 implementation and validation](crates/wmedia_bench/research/video/mac/acceptance.md#history) cover `EncodingMode`, the `mode` of `H264Config`. Live and Recording hold at most 11 and 41 inputs respectively. `H264Config::basic` codes display-order IDR/P. High can use [adaptive B pictures](crates/wmedia_h264_enc/README.md#adaptive-b-pictures) with `b_frames`. This uses two short-term references, explicit display order and at most one reordered picture. Skip pairing across cuts, flashes, control boundaries and periods of tight buffer credit. A non-reference P picture preserves the pre-flash anchor. `H264Config::preset` returns the recommended settings of a mode.
 
 The [M1 B-picture comparison](crates/wmedia_bench/research/video/common/b_pictures.md#one-disposable-b-picture) keeps the original x264 references and reports the optional path separately. Each 16×16 block compares list 0, list 1 and their average. Motion cost includes the vector differences and the prediction direction, with a preference for spatial direct motion when errors are close. Each slice allocates a third picture when it first needs to preserve an older anchor. Subsequent groups reuse that storage. On 1080p game recording the SSIM gap narrowed while VMAF regressed, so IDR/P remains the default.
 
 [High P-picture search](crates/wmedia_bench/research/video/common/motion_search.md#neighbours-and-the-previous-vector-field) uses neighbouring motion from the current picture and the previous reference to initialize the search. A partition can reuse a candidate that lost on the whole block. This preserves the syntax predictor and queue bounds. Keep the B comparison separate from the default acceptance results.
 
-[P2.7 temporal allocation](crates/wmedia_bench/research/video/common/rate_allocation.md#three-thresholds) is opt-in via `set_mb_tree(true)` after selecting Live or Recording with variance AQ and ABR, CBR or CRF. A quarter-resolution luma search estimates how much independent coding cost is saved by prediction. The encoder propagates that saving backwards along motion paths, accounts for detail already supplied by the preceding picture and combines the resulting QP reduction with spatial AQ. It preserves differences in mean importance between pictures. A batch covers the first quarter of the available future span, rounded up. Cuts, IDRs and rate changes bound propagation. The queue depth stays fixed. The first model uses adjacent display pictures, including when B pictures are enabled. Only references receive temporal offsets. This estimate still applies beyond the scheduled group.
+[P2.7 temporal allocation](crates/wmedia_bench/research/video/common/rate_allocation.md#three-thresholds) is opt-in via `Tools::temporal_aq` in Live or Recording with spatial AQ and ABR, CBR or CRF. A quarter-resolution luma search estimates how much independent coding cost is saved by prediction. The encoder propagates that saving backwards along motion paths, accounts for detail already supplied by the preceding picture and combines the resulting QP reduction with spatial AQ. It preserves differences in mean importance between pictures. A batch covers the first quarter of the available future span, rounded up. Cuts, IDRs and rate changes bound propagation. The queue depth stays fixed. The first model uses adjacent display pictures, including when B pictures are enabled. Only references receive temporal offsets. This estimate still applies beyond the scheduled group.
 
-[P2.8 layered RDO](crates/wmedia_bench/research/video/common/mode_decision.md#reconstruct-the-best-candidates) is opt-in via `set_rdo(true)` on High sessions with mode decision and Live or Recording buffering. SAD and SATD shortlist predictors and partitions. Close candidates compete on visible reconstructed YUV squared error and fractional CABAC cost. Trials read committed neighbours and overwrite only the current macroblock, rolling back the bitstream and entropy state on rejection. Recording also compares transform sizes for expensive whole-block inter predictions.
+[P2.8 layered RDO](crates/wmedia_bench/research/video/common/mode_decision.md#reconstruct-the-best-candidates) is opt-in via `Tools::rdo` on High sessions with mode decision and Live or Recording buffering. SAD and SATD shortlist predictors and partitions. Close candidates compete on visible reconstructed YUV squared error and fractional CABAC cost. Trials read committed neighbours and overwrite only the current macroblock, rolling back the bitstream and entropy state on rejection. Recording also compares transform sizes for expensive whole-block inter predictions.
 
-In P2.9, `set_directional_intra(true)` adds six directions each for Intra4×4 and Intra8×8. RDO considers Intra16×16 on smooth regions. The [P-picture experiments](crates/wmedia_bench/research/video/common/mode_decision.md#reconstruct-the-best-candidates) extend the residual correlation test to simple and partitioned predictions under RDO. With AQ enabled, P blocks retain the last signalled QP for one-step changes. When RDO and B pictures are enabled, coded B macroblocks can use spatial Direct if inferred motion matches. IDR/P remains the default. Use `set_max_b_frames` to allow zero to three consecutive disposable B pictures. Each group encodes one future anchor early and then emits the B pictures in display order.
+In P2.9, `Tools::directional_intra` adds six directions each for Intra4×4 and Intra8×8. RDO considers Intra16×16 on smooth regions. The [P-picture experiments](crates/wmedia_bench/research/video/common/mode_decision.md#reconstruct-the-best-candidates) extend the residual correlation test to simple and partitioned predictions under RDO. With AQ enabled, P blocks retain the last signalled QP for one-step changes. When RDO and B pictures are enabled, coded B macroblocks can use spatial Direct if inferred motion matches. IDR/P remains the default. `b_frames` allows zero to three consecutive disposable B pictures. Each group encodes one future anchor early and then emits the B pictures in display order.
 
 [Two-reference and cross-picture decisions](crates/wmedia_bench/research/video/common/b_pictures.md#references) use the two short-term slots already advertised for reordered streams. In reordered Recording RDO, a whole-block prediction from the older anchor can challenge the recent prediction on reconstructed distortion and CABAC cost including reference signalling. Both anchors survive the last B picture. Each slice lazily allocates a fourth picture when both references and the last successful output need protection. IDR resets reference eligibility. Retries do not rotate references. Input limits remain 11 and 41, with an initial DTS lead of one nominal frame.
 
 In reordered RDO a preview difference above 8 from an IDR to its first successor marks a moving GOP, subject to scene, IDR and rate boundaries. Live ABR lowers that IDR's QP by three and permits small-motion pairing with at least half the buffer credit and controller QP at most 40. In a quiet GOP, a non-flash P picture with preview distance at most one can use static band detection in multi-slice Live. Each skip still checks all three planes. Recording CRF lowers a moving IDR's QP by five and alternates the quality of paired P anchors. With temporal AQ and a B limit above one, Recording CRF uses dynamic programming to compare group costs over at most 12 frames.
 
-[Decision policies and measurements](crates/wmedia_bench/research/video/common/rate_allocation.md) separate P reference depth from B reordering. High sessions can select `Auto`, `One` or `Two` with `set_p_references`. By default only reordered Recording RDO searches both references. `Two` can advertise two short-term slots even with display-order output and no B pictures. Obtain the stream snapshot after configuring capacity and reordering. Changing search costs, RDO or timing budgets preserves that snapshot.
+[Decision policies and measurements](crates/wmedia_bench/research/video/common/rate_allocation.md) separate P reference depth from B reordering. High sessions can select `Auto`, `One` or `Two` with `p_references`. By default only reordered Recording RDO searches both references. `Two` can advertise two short-term slots even with display-order output and no B pictures. Obtain the stream snapshot after configuring capacity and reordering. Changing search costs, RDO or timing budgets preserves that snapshot.
 
 The decoded picture buffer (DPB) identifies two anchors by display position within a GOP. Slices own the pixels. Only a complete picture accepted by VBV can advance the slots. Lookahead, encoding and temporal AQ share the scheduled B group. Optional `b_dependency_strength` adds protection to the future P anchor based on B matches against the reconstructed past and the future source. The default is zero. By default B pictures remain disposable.
 
-Group empirical weights in the H.264-specific `Tuning` API and preserve measured defaults. The encoder enforces syntax, memory and timestamp constraints. Replace the policy atomically before input or after reset. Prioritize game motion for Live experiments and check camera and desktop independently. Optional `Tuning::live_game()` slightly increases zero-motion cost. On native platforms `set_live_search_budget` uses elapsed receive time per emitted picture to adjust subsequent search depth while preserving match and partition thresholds. This is off by default. Enabling it makes output sensitive to machine load.
+Group empirical weights in the H.264-specific `SearchTuning` and preserve measured defaults. The encoder enforces syntax, memory and timestamp constraints. Replace the policy atomically before input or after reset. Prioritize game motion for Live experiments and check camera and desktop independently. Optional `SearchTuning::live_game()` slightly increases zero-motion cost. On native platforms `search_budget` uses elapsed receive time per emitted picture to adjust subsequent search depth while preserving match and partition thresholds. This is off by default. Enabling it makes output sensitive to machine load.
 
 The [B-picture offset trials](crates/wmedia_bench/research/video/common/rate_allocation.md) found no consistent benefit from alternating offsets by P anchor parity. Use `qp.disposable_b` for all disposable B pictures and `qp.outer_b_delta` for the two outer positions in a three-B group. The reference midpoint retains its own offset. ZeroLatency keeps fixed slice boundaries because the [adaptive split](crates/wmedia_bench/research/video/mac/threads.md#from-measured-time) did not repeat its throughput gains.
 
@@ -229,13 +230,13 @@ An optional [P-picture intra probe](crates/wmedia_bench/research/video/common/mo
 
 The opt-in [Live motion policies](crates/wmedia_bench/research/video/common/rate_allocation.md#repeated-pictures) reuse the existing ten-frame lookahead. `motion.intra_probe.cadence_min_change` lets two motion transitions each followed by a near-repeat activate the P-picture probe. Every input still receives its own coding decision. In Live ABR with High RDO, `live_startup` reserves credit for sustained motion by raising the first nominal QP before temporary IDR offsets. Count large changes relative to local detail or followed by immediate reuse. Stop at scene cuts, IDRs and bitrate changes. Later IDRs retain normal feedback. With `repeat_feedback`, the controller can compare a changing P and its near-repeat to a combined goal. Each packet must fit its own VBV credit before its refill. A pair cannot span a cut, IDR, rate change or reordered group. All three options default to off and preserve the decoder contract and queue bound.
 
-Buffered High sessions may call `set_b_pyramid(true)` after `set_max_b_frames(3)`. Full groups encode P4, reference B2, B1, B3. Short groups remain flat. The SPS advertises four short-term reference slots and two frames of reordering. The encoder allocates one extra midpoint picture on demand. P prediction lists skip intervening B references. Only P anchors advance the alternating P quantizer policy. With temporal AQ and B dependency analysis, propagate both leaves to the midpoint before crediting the future P anchor for its descendants. More distant groups still use display-order estimates.
+Buffered High sessions may enable `b_pyramid` with `b_frames` at three. Full groups encode P4, reference B2, B1, B3. Short groups remain flat. The SPS advertises four short-term reference slots and two frames of reordering. The encoder allocates one extra midpoint picture on demand. P prediction lists skip intervening B references. Only P anchors advance the alternating P quantizer policy. With temporal AQ and B dependency analysis, propagate both leaves to the midpoint before crediting the future P anchor for its descendants. More distant groups still use display-order estimates.
 
 Reordered sessions require strictly increasing rescaled PTS. Flat groups start DTS one nominal period early. Pyramids reserve two initial decode slots even on short tails. Subsequent decode slots use input PTS in order, preserving capture gaps. Packets arrive in decode order. MP4, fMP4 and FLV carry nonnegative presentation offsets, with audio measured from the same decode epoch. A consumer joins on an IDR and discards earlier audio by presentation time.
 
-Native Rayon sessions have two independent opt-in policies on the application pool. `set_parallel_lookahead` overlaps analysis of the newest input with encoding only when the current decision is independent of that analysis. `set_parallel_b_frames` can encode two disposable B pictures sharing committed references, using one extra work picture and slice output. Recheck QP and VBV in decode order and encode again when necessary. Timing feedback disables both policies. All tasks join before receive returns. Input limits remain 11 or 41. Overlap across partially filtered reference rows remains open.
+Native Rayon sessions have two independent opt-in policies on the application pool. `parallel_lookahead` overlaps analysis of the newest input with encoding only when the current decision is independent of that analysis. `parallel_b_frames` can encode two disposable B pictures sharing committed references, using one extra work picture and slice output. Recheck QP and VBV in decode order and encode again when necessary. Timing feedback disables both policies. All tasks join before receive returns. Input limits remain 11 or 41. Overlap across partially filtered reference rows remains open.
 
-The [P2.11 coefficient experiment](crates/wmedia_bench/research/video/common/mode_decision.md#coefficient-rounding) adds a two-state trellis for High RDO P-picture 8×8 luma. `Tuning::inter8_rate` controls rate weighting. Its default of zero preserves existing quantization. The search estimates coefficient and scan termination costs using the current CABAC contexts. The optional `residual-stats` feature counts only committed residuals, excluding losing candidates, failed VBV attempts and discarded speculative work. Other transforms and picture types remain open.
+The [P2.11 coefficient experiment](crates/wmedia_bench/research/video/common/mode_decision.md#coefficient-rounding) adds a two-state trellis for High RDO P-picture 8×8 luma. `SearchTuning::inter8_rate` controls rate weighting. Its default of zero preserves existing quantization. The search estimates coefficient and scan termination costs using the current CABAC contexts. The optional `residual-stats` feature counts only committed residuals, excluding losing candidates, failed VBV attempts and discarded speculative work. Other transforms and picture types remain open.
 
 ## 5. Performance architecture
 
@@ -285,7 +286,7 @@ Start with intrinsics everywhere. Use `asm!` for individual kernels only when pr
 
 ### 5.4 Threading model
 
-The native H.264 encoder accepts an application-owned Rayon pool through `set_slice_pool` with the optional `rayon` feature. Scoped workers are the fallback for multiple slices. Single-slice sessions run on the caller.
+The native H.264 encoder accepts an application-owned Rayon pool in `H264Config::threads` with the optional `rayon` feature. Scoped workers are the fallback for multiple slices. Single-slice sessions run on the caller.
 
 - Encoders and decoders never create global thread pools of their own. A thread pool can be **injected from outside** (for example a shared rayon pool), so that multiple encoders in chiyocast do not each spawn their own threads and fight over the CPU.
 - Without an injected pool, support single-threaded operation or a bounded pool with explicit session lifetime. After warmup at fixed dimensions and capacity, measure allocations and copied bytes separately for pixels, shared handles, packets and the entire pipeline. Frame reuse alone cannot establish zero allocations across the pipeline.
@@ -348,7 +349,7 @@ The actual encoding session or demuxer produces [descriptors and packets](crates
 
 ### 6.3 Writing, sharing and borrowing frames
 
-[CPU frames](crates/wmedia_core/src/frame.rs) carry the pixel layout as a type parameter. Initial layouts are `Yuv420p`, `Nv12`, `Bgra` and `Rgba`, with `AnyFrame` at dynamic boundaries.
+[CPU frames](crates/wmedia_core/src/frame.rs) carry the pixel layout as a type parameter. `AnyFrame` serves dynamic boundaries. [`PixelFormat` and `ColorTags`](crates/wmedia_core/src/format.rs) describe pictures in memory and on the GPU for every codec.
 
 1. `FramePool<P>::try_acquire()` returns an exclusive `FrameMut<'_, P>` without blocking, or `None` on exhaustion. The current single-producer pool lends one writer at a time. Overwrite the visible pixels using the actual stride. Reused storage may retain old contents.
 2. `freeze()` consumes the writer, releases its borrow of the pool and returns a shareable `Frame<P>`. Clones share pixels and have independent PTS. The pool can reuse the slot after the last reader releases it. Frames can outlive the pool.
@@ -381,6 +382,7 @@ pub enum Output<T> { Ready(T), NeedInput, Pending, End }
 pub trait Encoder: Session {
     type Input;
     type Media;
+    fn stream(&self) -> &Arc<StreamDesc<Self::Media>>;
     fn send(&mut self, input: Self::Input)
         -> Result<(), SubmitError<Self::Input, Self::Error>>;
     fn receive(&mut self) -> Result<Output<Packet<Self::Media>>, Self::Error>;
@@ -406,23 +408,23 @@ Dynamic backends should expose a queryable control interface. Report when bitrat
 
 ### 6.7 Typed configuration
 
-Planned builders and enums reject incompatible settings at `build()` time. The following illustrates the intended interface.
+Every encoder opens the same way: a preset fills a settings value, the application edits it, and opening checks everything together. An error names the setting and what is wrong with it. Decoders will follow this pattern.
 
 ```rust
-let mut enc = H264Encoder::builder()
-    .size(1920, 1080)
-    .frame_rate(FrameRate::new(60, 1)?)
-    .profile(Profile::High)
-    .mode(EncodingMode::Live)
-    .preset(Preset::Balanced)
-    .rate_control(RateControl::Cbr { bitrate: 6_000_000, vbv_buffer: 6_000_000 })
-    .keyframe_interval(120)
-    .thread_pool(pool.clone())
-    .build()?;
+let rate = RateControl::Abr { bitrate: 6_000_000, vbv_size: 6_000_000 };
+let mut config = H264Config::preset(EncodingMode::Live, rate);  // every field can be changed
+config.slices = 8;
+config.color = Some(ColorTags::BT709);
+config.threads = Threads::pool(pool.clone());
+let mut enc = H264Encoder::new(config, size, interval, time_base)?;
 
 enc.set_bitrate(4_500_000)?;  // runtime adjustment
-enc.request_idr()?;
+enc.request_idr();
 ```
+
+- `request_idr`, `set_bitrate` and `stream` mean the same in software and hardware encoders. `set_bitrate` only changes the target, and a target above the maximum is an error. `reconfigure` applies a whole settings value.
+- `Threads` in core holds the application's pool and the number of pictures scheduled at once. Codecs never create a pool.
+- Settings with the same meaning have the same name in every encoder. Quality scales such as CRF and the target quality of NVENC differ and stay separate.
 
 Options specific to a hardware backend are provided through that backend's typed extension struct, not through `set_option("rc", "vbr")`.
 
@@ -432,7 +434,7 @@ Report compiled backends, device availability and support for the requested conf
 
 ### 6.9 Errors and logging
 
-- Each crate has its own error type (`thiserror`); library code does not panic.
+- Each crate has its own error type; library code does not panic. Encoders share the forms `Invalid { setting, reason }` and `Unsupported { setting }`.
 - Logging goes through the `tracing` facade, without imposing an implementation.
 
 ## 7. Container layer (`wmedia_format`)

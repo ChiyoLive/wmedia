@@ -75,7 +75,7 @@ Cargo workspace 采用 Rust 2024。门面 `wmedia` 默认仅导出 `wmedia_core`
 
 当前已实现核心契约、CPU 帧池、时间换算、支持标量和 NEON 内核的 H.264 编码、[封装](crates/wmedia_format/README.md)与[性能测试台](crates/wmedia_bench/README.md)。保留 P0 全帧内构造函数。P1 直播路径采用 Constrained Baseline、单 slice、CAVLC、一个短期参考帧、16×16 整像素运动搜索、P_Skip 与环路去块。支持固定 QP、按画面细节调整的初版 CRF 和按标称帧间隔补充预算的 CBR/VBV。预算不足时提高 QP 重试，仍无法容纳时退回输入。没有 HRD 信令或基于实际采集间隔的码率保证。
 
-P2.2 通过 `H264Encoder::with_tools` 显式配置 `CodingTools`。原有 `live` 构造函数保留 CAVLC 和整像素基线。CABAC 对应 Main Profile，初始化参数在创建流描述时确定。亚像素搜索、模式决策和方差 AQ 可以独立启用。单线程标量路径的[实测结果](crates/wmedia_bench/research/video/mac/acceptance.md#before-the-presets)用于评估码率、画质与计算量。[Apple Silicon 对照](crates/wmedia_bench/research/video/mac/kernels.md)使用 `H264Encoder::high`，启用 CABAC、4×4 与 8×8 亮度变换自适应选择和独立行 slice。所有 slice 合计符合 VBV 预算后才提交整帧，无跨帧队列。完整的跨参考帧并行和正式验收仍待完成。
+P2.2 在 `H264Config` 中提供 profile 和 `Tools`。`H264Config::basic` 保留 CAVLC 和整像素基线。Main 和 High 使用 CABAC。亚像素搜索、模式决策和空间 AQ 可以独立启用。单线程标量路径的[实测结果](crates/wmedia_bench/research/video/mac/acceptance.md#before-the-presets)用于评估码率、画质与计算量。[Apple Silicon 对照](crates/wmedia_bench/research/video/mac/kernels.md)使用 High，启用 CABAC、4×4 与 8×8 亮度变换自适应选择和独立行 slice。所有 slice 合计符合 VBV 预算后才提交整帧，无跨帧队列。完整的跨参考帧并行和正式验收仍待完成。
 
 箭头从使用方指向依赖项。图中展开了门面的可选组件，第三方适配器在应用侧组合。
 
@@ -109,14 +109,15 @@ flowchart TD
 |---|---|---|
 | `wmedia_core` | 开放的 `Codec` 契约、流描述、包、帧与池、时间、编解码会话 | `bytes` |
 | `wmedia_dsp` | 所有 SIMD 热点 kernel 及运行时 CPU 特性分发 | core |
-| `wmedia_h264` | H.264 码流读写（bit reader/writer、Exp-Golomb）、NAL、SPS/PPS/slice header、Annex B ↔ AVCC、`avcC`、CAVLC/CABAC 表 | core |
+| `wmedia_h264` | H.264 码流读写（bit reader/writer、Exp-Golomb）、NAL、编码与解码共用的 SPS、PPS、slice header 结构、Annex B ↔ AVCC、`avcC`、CAVLC/CABAC 表 | core |
 | `wmedia_h264_enc` | H.264 软件编码器 | core, dsp, h264 |
 | `wmedia_h264_dec` | H.264 软件解码器 | core, dsp, h264 |
 | `wmedia_vpx_dec` | VP8 和 VP9 软件解码器（计划中） | core, dsp |
-| `wmedia_format` | sans-IO 容器和独立格式映射，MP4、fMP4、FLV，之后 MKV 和 MPEG-TS | core, h264 |
+| `wmedia_aac` | AAC 流描述：AudioSpecificConfig、profile、`esds` 字节，以及编码、解码和容器共用的 codec 类型 | core |
+| `wmedia_format` | sans-IO 容器和独立格式映射，MP4、fMP4、FLV，之后 MKV 和 MPEG-TS | core, aac, h264 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
-| `wmedia_audio` | AAC-LC 编码器；之后加入 Opus、AAC 解码和重采样 | core |
-| `wmedia_hw` | 平台硬件后端：NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core |
+| `wmedia_audio` | AAC-LC 编码器；之后加入 Opus、AAC 解码和重采样 | core, aac |
+| `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264 |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
 | `wmedia_bench` | 对比 OpenH264、x264 和 FFmpeg 的 benchmark 与质量测试台（不发布） | core, h264, h264_enc |
 
@@ -197,27 +198,27 @@ pub enum Preset { Fast, Balanced, Quality }
 
 预设不能改变模式的延迟保证。缓存模式须声明队列上限、前视和重排深度，区分 PTS 与 DTS。接收端可返回 NeedInput，finish 后须排空尾帧。强制 IDR 和改码率绑定下一次成功提交，背压不能消耗请求或改写已排队帧。
 
-[P2.6 实现与验证](crates/wmedia_bench/research/video/mac/acceptance.md#history)已接入 `EncodingMode`。现有构造函数默认 `ZeroLatency`，通过 `set_encoding_mode` 选择模式。Live 和 Recording 分别最多持有 11 帧和 41 帧输入，默认按显示顺序输出 IDR/P。High 配置可在共享流描述前调用 `set_b_frames(true)` 启用[自适应 B 帧](crates/wmedia_h264_enc/README.md#adaptive-b-pictures)。该模式使用两个短期参考帧，显式传递显示顺序，重排深度最多一帧。遇到场景切换、闪光、控制边界或缓冲预算不足时不配对。非参考 P 帧可保留闪光前的参考图像。预设枚举仍在规划中。
+[P2.6 实现与验证](crates/wmedia_bench/research/video/mac/acceptance.md#history)已接入 `EncodingMode`，即 `H264Config` 的 `mode`。Live 和 Recording 分别最多持有 11 帧和 41 帧输入，`H264Config::basic` 按显示顺序输出 IDR/P。High 配置可用 `b_frames` 启用[自适应 B 帧](crates/wmedia_h264_enc/README.md#adaptive-b-pictures)。该模式使用两个短期参考帧，显式传递显示顺序，重排深度最多一帧。遇到场景切换、闪光、控制边界或缓冲预算不足时不配对。非参考 P 帧可保留闪光前的参考图像。`H264Config::preset` 返回各模式的推荐设置。
 
 [M1 的 B 帧对照实验](crates/wmedia_bench/research/video/common/b_pictures.md#one-disposable-b-picture)沿用原有 x264 对照，单独报告可选路径的表现。每个 16×16 块比较前向预测、后向预测和两者的平均值。运动代价包括矢量差和预测方向的编码开销，误差接近时优先选择可用的空间直接预测。首次需要保留较早参考帧时为每个切片分配第三块图像缓冲区，后续复用。1080p 游戏录制的 SSIM 码率差缩小，但 VMAF 码率差扩大，因此默认仍使用 IDR/P。
 
 [High 配置的 P 帧运动搜索](crates/wmedia_bench/research/video/common/motion_search.md#neighbours-and-the-previous-vector-field)从当前图像和上一参考图像的相邻块提取运动矢量作为搜索起点。整块未选中的矢量仍可参与分块决策。码流规定的运动矢量预测方式和队列上限保持不变。启用 B 帧的测量结果与默认配置分开报告。
 
-[P2.7 时域码率分配](crates/wmedia_bench/research/video/common/rate_allocation.md#three-thresholds)需先选择 Live 或 Recording，启用方差 AQ，配合 ABR、CBR 或 CRF，再调用 `set_mb_tree(true)`。编码器在宽高各缩小为四分之一的亮度图上估计预测节省的独立编码成本，沿运动路径反向传播，扣除前一帧已经提供的细节，再与空间 AQ 合并调整 QP。保留帧间平均重要性的差异。每批为可用未来帧数的四分之一，向上取整。切镜、IDR 和码率变更会截断传播，队列上限不变。首版按显示顺序相邻帧估算依赖，仅对参考帧施加时域偏移。更远的依赖仍按此方法估算。
+[P2.7 时域码率分配](crates/wmedia_bench/research/video/common/rate_allocation.md#three-thresholds)在 Live 或 Recording 下用 `Tools::temporal_aq` 启用，要求开启空间 AQ，配合 ABR、CBR 或 CRF。编码器在宽高各缩小为四分之一的亮度图上估计预测节省的独立编码成本，沿运动路径反向传播，扣除前一帧已经提供的细节，再与空间 AQ 合并调整 QP。保留帧间平均重要性的差异。每批为可用未来帧数的四分之一，向上取整。切镜、IDR 和码率变更会截断传播，队列上限不变。首版按显示顺序相邻帧估算依赖，仅对参考帧施加时域偏移。更远的依赖仍按此方法估算。
 
-[P2.8 分层率失真优化](crates/wmedia_bench/research/video/common/mode_decision.md#reconstruct-the-best-candidates)在 Live 或 Recording 的 High 配置下使用 `set_rdo(true)` 启用，要求开启模式决策。先用 SAD、SATD 筛选预测和分块，再对接近的候选比较可见 YUV 重建平方误差与 CABAC 比特代价。候选共用已完成邻块，只在当前宏块内写入，淘汰时回滚比特流和熵状态。Recording 还会复选高代价整块帧间预测的变换尺寸。
+[P2.8 分层率失真优化](crates/wmedia_bench/research/video/common/mode_decision.md#reconstruct-the-best-candidates)在 Live 或 Recording 的 High 配置下使用 `Tools::rdo` 启用，要求开启模式决策。先用 SAD、SATD 筛选预测和分块，再对接近的候选比较可见 YUV 重建平方误差与 CABAC 比特代价。候选共用已完成邻块，只在当前宏块内写入，淘汰时回滚比特流和熵状态。Recording 还会复选高代价整块帧间预测的变换尺寸。
 
-P2.9 通过 `set_directional_intra(true)` 为 Intra4×4 和 Intra8×8 各增加六个方向。RDO 在平滑区域考虑 Intra16×16。[P 帧优化](crates/wmedia_bench/research/video/common/mode_decision.md#reconstruct-the-best-candidates)在 RDO 下也对简单预测和分块预测检查残差相关性，以选择变换尺寸。启用 AQ 时，P 宏块的目标 QP 与上一次写入值只差一级就沿用原值。启用 RDO 和 B 帧时，若空间 Direct 可推导出相同的运动矢量，有残差的 B 宏块也能省略矢量差值。默认仍按 IDR/P 输出。可用 `set_max_b_frames` 将连续非参考 B 帧上限设为 0 到 3。每组只提前编码一个未来参考帧，再按显示顺序编码 B 帧。
+P2.9 通过 `Tools::directional_intra` 为 Intra4×4 和 Intra8×8 各增加六个方向。RDO 在平滑区域考虑 Intra16×16。[P 帧优化](crates/wmedia_bench/research/video/common/mode_decision.md#reconstruct-the-best-candidates)在 RDO 下也对简单预测和分块预测检查残差相关性，以选择变换尺寸。启用 AQ 时，P 宏块的目标 QP 与上一次写入值只差一级就沿用原值。启用 RDO 和 B 帧时，若空间 Direct 可推导出相同的运动矢量，有残差的 B 宏块也能省略矢量差值。默认仍按 IDR/P 输出。`b_frames` 将连续非参考 B 帧上限设为 0 到 3。每组只提前编码一个未来参考帧，再按显示顺序编码 B 帧。
 
 [双参考与跨帧决策](crates/wmedia_bench/research/video/common/b_pictures.md#references)复用重排流已声明的两个短期参考位置。Recording 开启重排与 RDO 后，P 宏块可以用较早的整块预测挑战近期参考候选，比较重建失真及包含参考索引的 CABAC 代价。第二个参考帧也要保留到组末。首次需要保留两个参考帧和上一次成功输出时，每个切片按需分配第四个图像缓冲区。IDR 重置参考关系，失败重试不轮换参考帧。输入队列仍最多容纳 11 或 41 帧，DTS 仍提前一个标称帧周期起步。
 
 重排 RDO 下，若 IDR 到下一帧的预览差超过 8，且两帧之间没有切换场景、强制 IDR 或码率变更，编码器将该 GOP 视为运动场景。Live ABR 将这类 IDR 的 QP 下调 3，允许在缓冲额度至少剩一半、控制器 QP 不高于 40 时对小幅运动配对。Live 在低运动 GOP 的非闪光 P 帧上，只有整帧预览差不超过 1 时才启用多切片静态检测。跳过宏块前仍需检查全部 YUV 分量。Recording CRF 将运动场景的 IDR QP 下调 5，交替调整带 B 帧的 P 参考帧质量。启用时域 AQ 且 B 帧上限大于 1 时，Recording CRF 在最多 12 帧的窗口内通过动态规划比较整组代价。
 
-[决策策略与实测](crates/wmedia_bench/research/video/common/rate_allocation.md)将 P 帧参考深度与 B 帧重排解耦。High 会话可通过 `set_p_references` 选择 `Auto`、`One` 或 `Two`。默认仅在 Recording 开启重排和 RDO 时搜索两个参考帧。`Two` 允许在无 B 帧时声明两个短期参考位置，保持显示顺序输出。应在配置容量与重排后取得流描述快照。改变搜索代价、RDO 或时间预算不会替换快照。
+[决策策略与实测](crates/wmedia_bench/research/video/common/rate_allocation.md)将 P 帧参考深度与 B 帧重排解耦。High 会话可通过 `p_references` 选择 `Auto`、`One` 或 `Two`。默认仅在 Recording 开启重排和 RDO 时搜索两个参考帧。`Two` 允许在无 B 帧时声明两个短期参考位置，保持显示顺序输出。应在配置容量与重排后取得流描述快照。改变搜索代价、RDO 或时间预算不会替换快照。
 
 解码图像缓冲区（DPB）按 GOP 内的显示位置标识两个参考帧，像素按切片存储。仅在整帧通过 VBV 检查后提交。前瞻、编码和时域 AQ 共享已确定的 B 帧组。可选的 `b_dependency_strength` 根据 B 帧对已重建的过去参考帧和未来 P 帧源图像的匹配程度，进一步保护未来 P 帧。默认值为零。默认 B 帧不作参考。
 
-经验权重通过 H.264 专属的 `Tuning` 分组开放，保留经过实测的默认值。码流语法、内存边界和时间戳约束由编码器保证。首次输入前或重置后可原子更新策略。Live 优先评估游戏运动，单独检查相机和桌面。可选的 `Tuning::live_game()` 对零运动增加少量代价。原生平台上的 `set_live_search_budget` 按已输出帧的耗时调整后续搜索深度，保留匹配和分块门槛。预算只覆盖接收阶段，默认关闭，启用后码流可能随负载变化。
+经验权重通过 H.264 专属的 `SearchTuning` 分组开放，保留经过实测的默认值。码流语法、内存边界和时间戳约束由编码器保证。首次输入前或重置后可原子更新策略。Live 优先评估游戏运动，单独检查相机和桌面。可选的 `SearchTuning::live_game()` 对零运动增加少量代价。原生平台上的 `search_budget` 按已输出帧的耗时调整后续搜索深度，保留匹配和分块门槛。预算只覆盖接收阶段，默认关闭，启用后码流可能随负载变化。
 
 [B 帧偏移实验](crates/wmedia_bench/research/video/common/rate_allocation.md)中，按 P 锚帧奇偶交替调整 B 帧 QP 没有稳定收益。非参考 B 帧统一使用 `qp.disposable_b`，三 B 帧组的两个外侧位置另加 `qp.outer_b_delta`，中间参考 B 帧保留独立偏移。ZeroLatency 使用固定切片边界，[动态划分实验](crates/wmedia_bench/research/video/mac/threads.md#from-measured-time)的吞吐收益未能在复测中重现。
 
@@ -229,13 +230,13 @@ High RDO 可通过 `motion.intra_probe` 启用[P 帧快速帧内判断](crates/w
 
 可选的 [Live 运动策略](crates/wmedia_bench/research/video/common/rate_allocation.md#repeated-pictures) 复用现有的十帧前视。启用 `motion.intra_probe.cadence_min_change` 后，若两次明显变化各自紧跟近重复帧，就额外尝试 P 帧快速帧内判断。每帧仍独立做编码决策。Live ABR 配合 High RDO 时，`live_startup` 可在应用临时 IDR 偏移之前提高初始基准 QP，为持续运动预留码率。仅统计相对局部细节足够大或紧跟近重复帧的明显变化，遇到切镜、IDR 或码率切换即停止。后续 IDR 仍使用正常反馈。启用 `repeat_feedback` 后，可根据变化 P 帧和紧随其后的近重复 P 帧的合计开销更新 QP。每个包仍须在补充额度前满足自身的 VBV 约束。配对不跨越切镜、IDR、码率切换或重排组。三项均默认关闭，解码约定和队列上限不变。
 
-High 缓存会话可在 `set_max_b_frames(3)` 后启用 `set_b_pyramid(true)`。完整组按 P4、参考 B2、B1、B3 编码，短组保留平坦结构。SPS 声明四个短期参考位置和两帧重排深度。编码侧按需增加一张中间参考图像。P 预测列表跳过中间 B 帧，P 的 QP 交替计数只随 P 参考帧推进。启用时域 AQ 和 B 依赖分析后，先把两侧 B 帧的依赖传给中间参考帧，再把累计依赖传给未来 P 帧。更远的组尚未确定，仍按显示顺序估算。
+High 缓存会话可在 `b_frames` 为 3 时启用 `b_pyramid`。完整组按 P4、参考 B2、B1、B3 编码，短组保留平坦结构。SPS 声明四个短期参考位置和两帧重排深度。编码侧按需增加一张中间参考图像。P 预测列表跳过中间 B 帧，P 的 QP 交替计数只随 P 参考帧推进。启用时域 AQ 和 B 依赖分析后，先把两侧 B 帧的依赖传给中间参考帧，再把累计依赖传给未来 P 帧。更远的组尚未确定，仍按显示顺序估算。
 
 启用重排时，输入 PTS 换算后必须严格递增。平坦组的初始 DTS 提前一个标称周期。分层模式预留两个解码时隙，即使短尾没有完整组也保持此约定。初始时隙结束后依次使用输入 PTS，保留采集间隔。按解码顺序交付数据包。MP4、fMP4 和 FLV 支持非负的显示时间偏移，音频与视频使用同一解码时间原点。消费者从 IDR 开始，按显示时间丢弃更早的音频。
 
-原生 Rayon 会话有两个独立的可选并行策略，均使用应用提供的共享线程池。只有当前决策不依赖最新输入的分析结果时，`set_parallel_lookahead` 才允许前视与编码重叠。`set_parallel_b_frames` 可并行编码两张只读已提交参考帧的非参考 B 帧，额外保留一张工作图像和一份切片输出。按解码顺序重新核对 QP 和 VBV，条件不符就重新编码。开启计时反馈时两种并行均停用。任务不会延续到 receive 返回后，输入上限仍为 11 或 41。依赖尚未滤波完成的参考行的帧级并行仍待验证。
+原生 Rayon 会话有两个独立的可选并行策略，均使用应用提供的共享线程池。只有当前决策不依赖最新输入的分析结果时，`parallel_lookahead` 才允许前视与编码重叠。`parallel_b_frames` 可并行编码两张只读已提交参考帧的非参考 B 帧，额外保留一张工作图像和一份切片输出。按解码顺序重新核对 QP 和 VBV，条件不符就重新编码。开启计时反馈时两种并行均停用。任务不会延续到 receive 返回后，输入上限仍为 11 或 41。依赖尚未滤波完成的参考行的帧级并行仍待验证。
 
-[P2.11 系数实验](crates/wmedia_bench/research/video/common/mode_decision.md#coefficient-rounding)在 High RDO 的 P 帧 8×8 亮度变换上试验两状态 trellis。设置 `Tuning::inter8_rate` 可调整码率权重，默认值 0 保留原量化方式。候选选择按当前 CABAC 上下文估计系数和扫描终止代价。可选的 `residual-stats` 单独统计最终提交的残差，排除被淘汰的候选、VBV 重试和推测编码。该实验尚未覆盖其他变换和帧类型。
+[P2.11 系数实验](crates/wmedia_bench/research/video/common/mode_decision.md#coefficient-rounding)在 High RDO 的 P 帧 8×8 亮度变换上试验两状态 trellis。设置 `SearchTuning::inter8_rate` 可调整码率权重，默认值 0 保留原量化方式。候选选择按当前 CABAC 上下文估计系数和扫描终止代价。可选的 `residual-stats` 单独统计最终提交的残差，排除被淘汰的候选、VBV 重试和推测编码。该实验尚未覆盖其他变换和帧类型。
 
 ## 5. 性能架构
 
@@ -285,7 +286,7 @@ kernel 清单（第一版）：
 
 ### 5.4 线程模型
 
-原生 H.264 编码器可通过可选的 `rayon` feature 和 `set_slice_pool` 接收应用提供的共享线程池。多 slice 默认使用作用域线程，单 slice 在调用线程执行。
+原生 H.264 编码器可通过可选的 `rayon` feature 和 `H264Config::threads` 接收应用提供的共享线程池。多 slice 默认使用作用域线程，单 slice 在调用线程执行。
 
 - 编码器、解码器不自行创建全局线程池。线程池可以**从外部注入**（例如共享一个 rayon 池），避免 chiyocast 中多个编码器各开一组线程、互相争抢 CPU。
 - 无外部池时允许单线程执行，或使用有上限且生命周期明确的会话池。固定尺寸与池容量下，预热后分别测量像素、共享句柄、压缩包和整条链路的分配与复制量。帧池复用不等于整条链路零分配。
@@ -348,7 +349,7 @@ pub struct PacketTiming {
 
 ### 6.3 帧的写入、共享和借用
 
-[CPU 帧](crates/wmedia_core/src/frame.rs)的像素布局是类型参数。首批布局有 `Yuv420p`、`Nv12`、`Bgra` 和 `Rgba`，动态边界使用 `AnyFrame`。
+[CPU 帧](crates/wmedia_core/src/frame.rs)的像素布局是类型参数。动态边界使用 `AnyFrame`。[`PixelFormat` 和 `ColorTags`](crates/wmedia_core/src/format.rs) 为所有编解码器描述内存和显卡中的画面。
 
 1. `FramePool<P>::try_acquire()` 非阻塞取出独占的 `FrameMut<'_, P>`，耗尽返回 `None`。当前单生产者实现一次借出一个写入者。按实际 stride 覆写可见像素，不假设旧内容已清零。
 2. `freeze()` 消耗写入者并解除对池的借用，得到可跨提交共享的 `Frame<P>`。克隆共享像素，PTS 独立。最后一个读者释放后，池可再次取得该槽。帧也可以比池存活更久。
@@ -381,6 +382,7 @@ pub enum Output<T> { Ready(T), NeedInput, Pending, End }
 pub trait Encoder: Session {
     type Input;
     type Media;
+    fn stream(&self) -> &Arc<StreamDesc<Self::Media>>;
     fn send(&mut self, input: Self::Input)
         -> Result<(), SubmitError<Self::Input, Self::Error>>;
     fn receive(&mut self) -> Result<Output<Packet<Self::Media>>, Self::Error>;
@@ -406,23 +408,23 @@ pub trait Encoder: Session {
 
 ### 6.7 类型化配置
 
-计划使用 builder 和 enum，在 `build()` 时拒绝不兼容的组合。以下是目标接口示例。
+所有编码器的打开方式相同：预设填好一份设置，应用修改后，打开时统一检查。错误会指出是哪一项设置、问题在哪里。解码器也按这一方式设计。
 
 ```rust
-let mut enc = H264Encoder::builder()
-    .size(1920, 1080)
-    .frame_rate(FrameRate::new(60, 1)?)
-    .profile(Profile::High)
-    .mode(EncodingMode::Live)
-    .preset(Preset::Balanced)
-    .rate_control(RateControl::Cbr { bitrate: 6_000_000, vbv_buffer: 6_000_000 })
-    .keyframe_interval(120)
-    .thread_pool(pool.clone())
-    .build()?;
+let rate = RateControl::Abr { bitrate: 6_000_000, vbv_size: 6_000_000 };
+let mut config = H264Config::preset(EncodingMode::Live, rate);  // 每一项都可以再改
+config.slices = 8;
+config.color = Some(ColorTags::BT709);
+config.threads = Threads::pool(pool.clone());
+let mut enc = H264Encoder::new(config, size, interval, time_base)?;
 
 enc.set_bitrate(4_500_000)?;  // 运行时调整
-enc.request_idr()?;
+enc.request_idr();
 ```
+
+- `request_idr`、`set_bitrate` 和 `stream` 在软件和硬件编码器中含义相同。`set_bitrate` 只改目标码率，超过最大码率时报错。`reconfigure` 一次应用整份设置。
+- core 的 `Threads` 保存应用提供的线程池和同时处理的画面数。编解码器从不自建线程池。
+- 含义相同的设置在各编码器中同名。CRF 与 NVENC 的目标质量等刻度不同，保持分开。
 
 硬件后端各自特有的参数通过各后端的类型化扩展结构提供，而不是 `set_option("rc", "vbr")`。
 
@@ -432,7 +434,7 @@ enc.request_idr()?;
 
 ### 6.9 错误与日志
 
-- 每个 crate 有自己的错误类型（`thiserror`），库代码中不 panic。
+- 每个 crate 有自己的错误类型，库代码中不 panic。编码器共用 `Invalid { setting, reason }` 和 `Unsupported { setting }` 两种形式。
 - 日志使用 `tracing` facade，不强制具体实现。
 
 ## 7. 封装层（`wmedia_format`）

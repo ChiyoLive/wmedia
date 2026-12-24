@@ -12,11 +12,11 @@ P2.2 增加可选的 Main Profile CABAC、四分之一像素运动估计、宏�
 
 P2.3 根据[摄像头、游戏和录屏素材的性能分析](crates/wmedia_bench/research/video/mac/kernels.md#which-kernels-matter)，将分数像素搜索与预测移入 [DSP 内核](crates/wmedia_dsp/README.md)。P2.4.1 在支持 NEON 的小端 AArch64 上加速[亮度插值和运动搜索](crates/wmedia_bench/research/video/mac/kernels.md#motion-search-and-prediction)，保留标量回退。
 
-P2.6 支持三种编码模式。现有构造函数默认当帧输出，可在首次提交前调用 `set_encoding_mode`，为直播或录制启用 10 帧或 40 帧前视。默认输出 IDR/P。High 配置的 Live 和 Recording 可用 `set_b_frames(true)` 开启自适应 B 帧，每两个参考帧之间最多插入一帧。[Apple Silicon 分场景实测](crates/wmedia_bench/research/video/mac/acceptance.md#history)显示三条主线都还没有通过全部验收。[B 帧对照实验](crates/wmedia_bench/research/video/common/b_pictures.md#one-disposable-b-picture)中，游戏片段的 SSIM 码率差缩小，VMAF 结果因分辨率和模式而异。[P 帧运动搜索优化](crates/wmedia_bench/research/video/common/motion_search.md#neighbours-and-the-previous-vector-field)进一步缩小了游戏和摄像头素材的码率差距。
+P2.6 支持三种编码模式。`H264Config::mode` 选择当帧输出、直播的 10 帧前视或录制的 40 帧前视。`H264Config::preset` 返回各模式的推荐设置，直播和录制含 B 帧。`H264Config::basic` 只输出 IDR/P。[Apple Silicon 分场景实测](crates/wmedia_bench/research/video/mac/acceptance.md#history)显示三条主线都还没有通过全部验收。[B 帧对照实验](crates/wmedia_bench/research/video/common/b_pictures.md#one-disposable-b-picture)中，游戏片段的 SSIM 码率差缩小，VMAF 结果因分辨率和模式而异。[P 帧运动搜索优化](crates/wmedia_bench/research/video/common/motion_search.md#neighbours-and-the-previous-vector-field)进一步缩小了游戏和摄像头素材的码率差距。
 
-P2.7 为 Live 和 Recording 加入实验性的[块级时域码率分配](crates/wmedia_bench/research/video/common/rate_allocation.md#three-thresholds)。开启方差 AQ 并使用 ABR、CBR 或 CRF 后，可调用 `set_mb_tree(true)` 启用，队列上限不变。
+P2.7 为 Live 和 Recording 加入实验性的[块级时域码率分配](crates/wmedia_bench/research/video/common/rate_allocation.md#three-thresholds)。开启空间 AQ 并使用 ABR、CBR 或 CRF 后，可用 `Tools::temporal_aq` 启用，队列上限不变。
 
-MB-tree 默认按三档阈值调整 QP。要试用[对数分配](crates/wmedia_bench/research/video/common/rate_allocation.md#a-logarithmic-scale)，可在提交首帧前用 `encoder.tuning()` 取得当前配置，把 `temporal_model` 设为 `wmedia_h264_enc::tuning::TemporalModel::Logarithmic`，再调用 `encoder.set_tuning(tuning)?`。[Recording](crates/wmedia_bench/research/video/common/rate_allocation.md#flat-areas-and-smoothing) 还会跟踪连续重复的平坦区域，平滑相邻宏块的 QP 偏移。两种模型在相同 CRF 下的实际码率可能不同。
+MB-tree 默认按三档阈值调整 QP。要试用[对数分配](crates/wmedia_bench/research/video/common/rate_allocation.md#a-logarithmic-scale)，可把设置中的 `search.temporal_model` 设为 `wmedia_h264_enc::tuning::TemporalModel::Logarithmic`。[Recording](crates/wmedia_bench/research/video/common/rate_allocation.md#flat-areas-and-smoothing) 还会跟踪连续重复的平坦区域，平滑相邻宏块的 QP 偏移。两种模型在相同 CRF 下的实际码率可能不同。
 
 ```sh
 cargo build --workspace --locked
