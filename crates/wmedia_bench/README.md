@@ -37,7 +37,7 @@ python3 "$D" report                          # the last record and what became s
 ```
 
 - **Correctness comes first.** `speed` starts with `check` and stops if a sample is wrong. A stream with a feature outside our decoder must be refused by name.
-- **Compare ratios, not frames per second.** Both programs run on the same machine, in alternating order, and each value is the median of the rounds. `report` fails when the speed relative to FFmpeg drops by more than 5% from the record before on the same processor. Repeat such a measurement, then explain or fix it.
+- **Compare ratios, not frames per second.** Both programs run on the same machine, in alternating order, and each value is the median of the rounds. `report` fails when the speed relative to FFmpeg drops by more than 5% from the last record of the same point, which is a stream, backend and thread count on one processor. Repeat such a measurement, then explain or fix it.
 - **The goal is 90% of FFmpeg's speed**, as for the encoders. It does not block a change yet.
 - **On a GPU** the pictures of both programs stay in its memory. Opening the device is not part of the time. The goal is the same speed, because both wait for the same hardware.
 - **Records.** [results.csv](research/video/dec/results.csv) has one metric per row, so new metrics need no new column. `--save` wants a clean working tree. Take a record when the speed of a decoder changes or before a release, not for every pull request.

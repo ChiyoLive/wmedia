@@ -98,10 +98,18 @@ class DecodeTests(unittest.TestCase):
         self.assertTrue(report(record("1", 80), record("2", 77))[0])
         ok, text = report(record("1", 60), record("2", 80), record("3", 70))
         self.assertFalse(ok)
-        self.assertIn("a on software with 1 threads fell from 80% to 70%", text)
+        self.assertIn("a on software with 1 threads fell from 80% at c2 to 70%", text)
+        self.assertIn("1 of 1 points have an earlier record. 1 are", text)
+        # A record of another backend in between hides nothing.
+        ok, text = report(record("1", 80), record("2", 90, backend="d3d12"), record("3", 70))
+        self.assertFalse(ok)
+        self.assertIn("a on software with 1 threads fell from 80% at c1 to 70%", text)
         # Other streams, thread counts, backends and machines say nothing about a change.
         for change in ({"stream_sha256": "2"}, {"threads": "8"}, {"machine": "other"}, {"backend": "d3d12"}):
-            self.assertTrue(report(record("1", 80, **change), record("2", 60))[0])
+            ok, text = report(record("1", 80, **change), record("2", 60))
+            self.assertTrue(ok)
+            if "machine" not in change and "stream_sha256" not in change:
+                self.assertIn("0 of 1 points have an earlier record", text)
 
     def test_other_schemas_are_rejected(self):
         with TemporaryDirectory() as tmp:

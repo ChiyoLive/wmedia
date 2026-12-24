@@ -2,6 +2,10 @@
 
 Changes that break commands, file formats or measuring rules of this harness. It is a private tool without compatibility code, so everybody uses the latest version. Rebuild an older encoder with the current harness when you compare against it.
 
+## 2026-12-25
+
+- `decode.py report` compares each stream, backend and thread count with its own last record. Before it took the record before as a whole, which can be one of another backend. The output says how many points have an earlier record.
+
 ## 2026-12-24
 
 - Commands name the direction and the format first.

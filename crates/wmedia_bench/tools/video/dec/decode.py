@@ -227,14 +227,14 @@ def table(rows):
     return "\n".join(lines) + f"\n\nMean speed relative to FFmpeg by backend and threads: {means}."
 
 
-def changes(old, new):
+def changes(before, after):
     """Points whose speed relative to FFmpeg fell by more than the limit."""
-    before, after = points(old), points(new)
     for key in after.keys() & before.keys():
-        a, b = (side["wmedia"]["fps"] / side["ffmpeg"]["fps"] for side in (before[key], after[key]))
+        commit, old = before[key]
+        a, b = (side["wmedia"]["fps"] / side["ffmpeg"]["fps"] for side in (old, after[key]))
         if b < a * SLOWER:
             name, threads, backend = (key[KEY.index(k)] for k in ("stream_id", "threads", "backend"))
-            yield f"{name} on {backend} with {threads} threads fell from {a:.0%} to {b:.0%}"
+            yield f"{name} on {backend} with {threads} threads fell from {a:.0%} at {commit} to {b:.0%}"
 
 
 def report(args, rows):
@@ -247,11 +247,13 @@ def report(args, rows):
     # The file only grows at its end.
     *earlier, last = records
     print(f"{last[0]}, {last[1]}\n\n{table(records[last])}")
-    if not earlier:
-        return True
-    slower = sorted(changes(records[earlier[-1]], records[last]))
-    print(f"\nCompared with {earlier[-1][0]}, {earlier[-1][1]}: {len(slower)} points are more than "
-          f"{1 - SLOWER:.0%} slower relative to FFmpeg.")
+    # A record can lack backends, streams or thread counts, so each point has
+    # its own predecessor.
+    before = {key: (record[1], sides) for record in earlier for key, sides in points(records[record]).items()}
+    after = points(records[last])
+    slower = sorted(changes(before, after))
+    print(f"\n{len(after.keys() & before.keys())} of {len(after)} points have an earlier record. {len(slower)} are "
+          f"more than {1 - SLOWER:.0%} slower relative to FFmpeg.")
     print("\n".join(slower))
     return not slower
 
