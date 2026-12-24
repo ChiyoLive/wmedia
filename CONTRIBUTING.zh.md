@@ -38,6 +38,7 @@ cargo bench --locked -p wmedia_dsp --bench h264 -- --test
 
 - SIMD 保留标量参考实现，补充随机逐位一致性测试，覆盖边界、裁剪块和非紧凑行跨度。每个 `unsafe` 块都要说明安全前提。
 - 性能改动请提供前后实测数据，注明 CPU、输入、构建选项、线程数和参数。附上码流或重建对比。如果改变编码决策，请报告画质与码率变化。基准冒烟测试只能验证程序可以运行。详见[基准指南](crates/wmedia_bench/README.md)。
+- 新增编解码器、封装、转换或硬件后端时，要同时在 `wmedia_bench` 里加上对应的测试项目：输入、正确性检查，以及与参考程序对比的速度和资源占用。单个函数的微基准放在 `wmedia_dsp`。修改测试台的命令或文件格式时，直接替换旧写法，并记入[变更记录](crates/wmedia_bench/CHANGELOG.md)。
 - 遵守[净室原则](DESIGN.zh.md#2-许可证与知识产权约束)。使用公开规范、论文和许可证兼容的资料。不得阅读或移植 FFmpeg、x264 等 GPL/LGPL 项目的源码，只能通过外部程序进行对照。新增依赖请运行 `cargo deny check licenses` 和 `cargo deny --config deny-dev.toml check licenses`。
 - 请亲自逐行审查改动，包括 AI 辅助生成的部分。只提交你能解释、维护并确认来源合规的代码。贡献适用[项目的 Apache-2.0 授权约定](README.zh.md#许可证与知识产权)。
 

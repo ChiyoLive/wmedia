@@ -1,0 +1,260 @@
+"""Prepare the encoded streams that decoders are tested with. See datasets/README.md."""
+import argparse
+import csv
+import hashlib
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+import corpus
+from corpus_manifest import source_url
+
+DEFAULT = Path(__file__).resolve().parents[2] / "datasets/av.dec.csv"
+# Written by hand: what a stream is and how anybody gets it.
+FIELDS = ("stream_id set codec needs provider source_id format_id license members "
+          "start_time_ms frame_count").split()
+# Measured by process.
+LOCK_FIELDS = [*FIELDS, "frames", "stream_sha256", "output_sha256"]
+SETS = ("conformance", "speed")
+# The filter that turns packets of a container into an elementary stream.
+CODECS = {"h264": "h264_mp4toannexb"}
+SHA = r"[0-9a-f]{64}"
+# Parts of a standard that a decoder may lack. It must then say so.
+NEEDS = ("", "interlaced", "chroma_format", "bit_depth", "slice_groups", "sp_si")
+
+
+def check(row):
+    """Reject anything that a later step would misread."""
+    if None in row or None in row.values():
+        raise ValueError("wrong column count")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", row["stream_id"]):
+        raise ValueError("invalid stream_id")
+    for field, allowed in (("set", SETS), ("codec", CODECS), ("needs", NEEDS)):
+        if row[field] not in allowed:
+            raise ValueError(f"unknown {field} {row[field]!r}")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", row["license"]):
+        raise ValueError("expected license identifier or unknown")
+    if source_url(row).endswith(".zip") != bool(row["members"]):
+        raise ValueError("members name the files in a zip archive")
+    if bool(row["start_time_ms"]) != bool(row["frame_count"]):
+        raise ValueError("a cut has both start_time_ms and frame_count")
+    if row["frame_count"] and not (row["start_time_ms"].isdecimal() and re.fullmatch(r"[1-9][0-9]*", row["frame_count"])):
+        raise ValueError("invalid start_time_ms or frame_count")
+
+
+def check_lock(row):
+    for field, pattern in (("frames", r"[1-9][0-9]*"), ("stream_sha256", SHA), ("output_sha256", SHA)):
+        # Without a known output a stream can only show that a decoder rejects it.
+        if not row[field] and row["needs"] and field != "stream_sha256":
+            continue
+        if not re.fullmatch(pattern, row[field]):
+            raise ValueError(f"invalid {field}")
+
+
+def load(path, *, locked=False):
+    rows = {}
+    with path.open(newline="", encoding="utf-8") as file:
+        reader = csv.DictReader(file, strict=True)
+        if reader.fieldnames != (LOCK_FIELDS if locked else FIELDS):
+            raise ValueError(f"{path}: unexpected columns")
+        for row in reader:
+            try:
+                check(row)
+                if locked:
+                    check_lock(row)
+                if row["stream_id"] in rows:
+                    raise ValueError("duplicate stream_id")
+            except ValueError as error:
+                raise ValueError(f"{path}:{reader.line_num}: {error}") from error
+            rows[row["stream_id"]] = row
+    return rows
+
+
+def pinned(path=DEFAULT):
+    """The rows of the lock, if it belongs to the recipe."""
+    locked = load(path.with_suffix(".lock.csv"), locked=True)
+    corpus.check_pair(load(path), locked, FIELDS)
+    return locked
+
+
+def select(rows, args):
+    chosen = {k: r for k, r in rows.items() if (not args.stream or k in args.stream)
+              and (not args.set or r["set"] == args.set) and (not args.codec or r["codec"] == args.codec)}
+    if missing := set(args.stream or ()) - set(chosen):
+        raise ValueError(f"unmatched streams: {', '.join(sorted(missing))}")
+    if not chosen:
+        raise ValueError("no matching streams")
+    return chosen
+
+
+def add_selection(parser):
+    parser.add_argument("--root", type=Path, default=corpus.cache_root(),
+                        help="cache directory (default: WMEDIA_CORPUS_DIR or ~/.cache/wmedia/corpus)")
+    parser.add_argument("--stream", action="append", help="only these streams")
+    parser.add_argument("--set", choices=SETS)
+    parser.add_argument("--codec", choices=CODECS)
+
+
+def stream_path(row, root):
+    return root / "streams" / f"{row['stream_sha256']}.{row['codec']}"
+
+
+def unpack(archive, names, folder):
+    """Extract files by their base name."""
+    found = []
+    with zipfile.ZipFile(archive) as file:
+        members = {PurePosixPath(i.filename.replace("\\", "/")).name: i for i in file.infolist() if not i.is_dir()}
+        for n, name in enumerate(names):
+            if name not in members:
+                raise ValueError(f"no {name} in the archive")
+            found.append(folder / f"member{n}")
+            with file.open(members[name]) as source, found[-1].open("wb") as out:
+                shutil.copyfileobj(source, out, 1 << 20)
+    return found
+
+
+def cut(row, source, out):
+    """Copy packets from the last keyframe at or before the start. Nothing is encoded again."""
+    subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-xerror", "-protocol_whitelist", "file",
+                    "-ss", f"{row['start_time_ms']}ms", "-i", source, "-map", "0:v:0", "-c", "copy",
+                    "-frames:v", row["frame_count"], "-bsf:v", CODECS[row["codec"]], "-f", row["codec"], out], check=True)
+
+
+def build(row, folder, root):
+    """Return the stream and, if the source has it, the right output."""
+    corpus.fetch(row, root)
+    files = [corpus.source_path(row, root)]
+    if row["members"]:
+        files = unpack(files[0], row["members"].split("|"), folder)
+    stream = folder / "stream"
+    if row["frame_count"]:
+        cut(row, files[0], stream)
+    else:
+        shutil.copyfile(files[0], stream)
+    return stream, *files[1:2]
+
+
+def publish(stream, row, root):
+    path = stream_path(row, root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream.replace(path)
+
+
+def workspace(root):
+    root.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(dir=root)
+
+
+def sync(row, root):
+    path = stream_path(row, root)
+    if path.exists():
+        corpus.digest(path, row["stream_sha256"])
+        return "ready"
+    with workspace(root) as tmp:
+        stream, *_ = build(row, Path(tmp), root)
+        corpus.digest(stream, row["stream_sha256"])
+        publish(stream, row, root)
+    return "added"
+
+
+def count(stream, codec):
+    """The number of pictures, or nothing if FFmpeg cannot decode them either."""
+    text = subprocess.run(["ffprobe", "-v", "error", "-f", codec, "-count_frames", "-select_streams", "v:0",
+                           "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", stream],
+                          check=True, stdout=subprocess.PIPE, text=True).stdout
+    text = text.strip().strip(",")
+    return "" if text == "N/A" else text
+
+
+def decode(stream, codec):
+    """The SHA-256 of what FFmpeg decodes."""
+    cmd = ["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-f", codec, "-i", stream, "-fps_mode", "passthrough",
+           "-f", "rawvideo", "-"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+        sha = hashlib.file_digest(proc.stdout, "sha256").hexdigest()
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+    return sha
+
+
+def process(row, root):
+    """Prepare the stream anew and measure it."""
+    with workspace(root) as tmp:
+        stream, *output = build(row, Path(tmp), root)
+        frames = count(stream, row["codec"])
+        if row["frame_count"] not in ("", frames):
+            raise ValueError(f"{row['stream_id']}: {frames} pictures instead of {row['frame_count']}")
+        if output:
+            sha = corpus.digest(output[0])
+        else:
+            # The suite leaves out the pictures of some streams. Another decoder is no proof for them.
+            sha = decode(stream, row["codec"]) if row["set"] == "speed" else ""
+        locked = {**row, "frames": frames, "stream_sha256": corpus.digest(stream), "output_sha256": sha}
+        publish(stream, locked, root)
+    return locked
+
+
+def write_lock(path, rows, locked):
+    # Build beside the destination so replacement is atomic across volumes.
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        candidate = Path(tmp) / path.name
+        with candidate.open("w", newline="", encoding="utf-8") as file:
+            writer = csv.DictWriter(file, LOCK_FIELDS, lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(locked[name] for name in rows)
+        corpus.check_pair(rows, load(candidate, locked=True), FIELDS)
+        candidate.replace(path)
+
+
+def update(path, rows, selected, root):
+    """Measure the selected streams. All others must still match the lock."""
+    locked = {}
+    if len(selected) != len(rows):
+        rest = {k: v for k, v in rows.items() if k not in selected}
+        locked = {k: v for k, v in load(path, locked=True).items() if k in rest}
+        corpus.check_pair(rest, locked, FIELDS)
+    for name, row in selected.items():
+        print("processing", name, flush=True)
+        locked[name] = process(row, root)
+    write_lock(path, rows, locked)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("check", "process", "sync"),
+                        help="compare both tables, write the lock, or prepare the locked streams")
+    parser.add_argument("csv", nargs="?", type=Path, default=DEFAULT, help="recipe. The lock is next to it")
+    add_selection(parser)
+    args = parser.parse_args()
+    root = args.root.expanduser()
+    failed = 0
+    try:
+        if args.action == "process":
+            rows = load(args.csv)
+            lock = args.csv.with_suffix(".lock.csv")
+            update(lock, rows, select(rows, args), root)
+            print("wrote", lock)
+            return
+        rows = pinned(args.csv)
+        chosen = select(rows, args)
+        if args.action == "check":
+            print(f"{len(rows)} locked streams, {len(chosen)} selected")
+            return
+        for name, row in chosen.items():
+            try:
+                print(name, sync(row, root), flush=True)
+            except (OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as e:
+                print(f"{name}: {e}", file=sys.stderr, flush=True)
+                failed += 1
+    except (OSError, ValueError, csv.Error, subprocess.CalledProcessError, zipfile.BadZipFile) as e:
+        sys.exit(str(e))
+    if failed:
+        sys.exit(f"{failed} of {len(chosen)} streams failed")
+
+
+if __name__ == "__main__":
+    main()

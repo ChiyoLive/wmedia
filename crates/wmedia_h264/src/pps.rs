@@ -88,6 +88,22 @@ fn large_lists(chroma: Option<Chroma>, transform_8x8: bool) -> usize {
 }
 
 impl Pps {
+    // Both IDs, which do not depend on the rest.
+    fn ids(unit: &[u8]) -> Result<[u8; 2], Error> {
+        let raw = nal::parameter_set(unit, 8)?;
+        let mut r = BitReader::new(&raw);
+        let mut id = || u8::try_from(r.ue()?).map_err(|_| Error::Range);
+        Ok([id()?, id()?])
+    }
+
+    pub(crate) fn read_id(unit: &[u8]) -> Result<u8, Error> {
+        Ok(Self::ids(unit)?[0])
+    }
+
+    pub(crate) fn read_sps_id(unit: &[u8]) -> Result<u8, Error> {
+        Ok(Self::ids(unit)?[1])
+    }
+
     /// Read one NAL unit including its header, without a start code. `find`
     /// returns the sequence parameter set with an ID.
     pub fn read<'a>(unit: &[u8], find: impl FnOnce(u8) -> Option<&'a Sps>) -> Result<Self, Error> {

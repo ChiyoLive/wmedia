@@ -1,9 +1,29 @@
-//! Integrate track sweeps or comparisons assembled by tools/quality_delta.py.
+//! Integrate track sweeps or comparisons assembled by tools/video/enc/quality_delta.py.
 #![forbid(unsafe_code)]
-use std::{collections::BTreeMap, env, fs};
+use clap::Parser;
+use std::{collections::BTreeMap, fs, path::PathBuf};
 use wmedia_bench::{Point, SharedRates, bd_quality, bd_rate, shared_bd_rates, tool_effect};
 
 type Curves = [[Vec<Point>; 3]; 4];
+
+/// Integrate the curves of quality CSV files. The default is the BD-rate
+#[derive(Parser)]
+struct Args {
+    /// Print all digits
+    #[arg(long)]
+    full_precision: bool,
+    /// Mean quality change at the same bitrate
+    #[arg(long, group = "comparison")]
+    quality_delta: bool,
+    /// Compare old, new and reference over a shared quality range
+    #[arg(long, group = "comparison")]
+    shared_quality: bool,
+    /// Compare what a tool gains in both encoders
+    #[arg(long, group = "comparison")]
+    tool_effect: bool,
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+}
 
 fn emit_comparison<const N: usize>(result: Option<SharedRates<N>>, emit: impl Fn(Option<f64>)) {
     for index in 0..2 {
@@ -19,36 +39,14 @@ fn emit_comparison<const N: usize>(result: Option<SharedRates<N>>, emit: impl Fn
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut candidate_label = None;
     let mut clips = BTreeMap::<String, Curves>::new();
-    let mut args = env::args_os().skip(1).peekable();
-    let mut full_precision = false;
-    let mut quality_delta = false;
-    let mut shared_quality = false;
-    let mut effect = false;
-    while let Some(arg) = args.next_if(|arg| {
-        arg == "--full-precision"
-            || arg == "--quality-delta"
-            || arg == "--shared-quality"
-            || arg == "--tool-effect"
-    }) {
-        if arg == "--full-precision" {
-            full_precision = true;
-        } else if arg == "--shared-quality" {
-            shared_quality = true;
-        } else if arg == "--tool-effect" {
-            effect = true;
-        } else {
-            quality_delta = true;
-        }
-    }
-    if [shared_quality, quality_delta, effect]
-        .into_iter()
-        .filter(|v| *v)
-        .count()
-        > 1
-    {
-        return Err("choose a single comparison".into());
-    }
-    for path in args {
+    let Args {
+        full_precision,
+        quality_delta,
+        shared_quality,
+        tool_effect: effect,
+        files,
+    } = Args::parse();
+    for path in files {
         let data = fs::read_to_string(path)?;
         let mut rows = data.lines();
         let audited = rows

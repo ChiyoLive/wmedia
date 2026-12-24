@@ -1,17 +1,32 @@
-# 编码器公开测试集
+# 公开测试集
 
-[English](README.md) · [原始清单](wmedia-bench.csv) · [生成的锁文件](wmedia-bench.lock.csv) · [验收协议](../research/video/protocols/tracks_protocol.md)
+[English](README.md) · [原始清单](av.enc.csv) · [生成的锁文件](av.enc.lock.csv) · [编码后的码流](#编码后的码流) · [验收协议](../research/video/enc/protocols/tracks_protocol.md)
 
-**新素材一律加进 `wmedia-bench.csv`，不要按主题、平台或实验另开 CSV。** 画面和声音共用这份清单，由 [`media`](#画面与声音) 列说明片段用于哪类测试。 只想测其中几段时，[在运行时挑选](#运行时挑选片段)。
+编码器和解码器各有一张表，都可以放画面和声音，但各自只保留脚本需要的列：
 
-只编辑原始清单。维护者用 `process` 从 `wmedia-bench.csv` 生成同目录的 `wmedia-bench.lock.csv`，两个文件一起评审和提交。前者描述选片与制备规则，后者保留全部 22 列并追加 22 列实测数据。版本由 Git 管理。仓库不收录视频、私有录像、本地路径或任意下载 URL。
+| 文件 | 内容 | 脚本 |
+|---|---|---|
+| `av.enc.csv`、`av.enc.lock.csv` | 素材片段，编码器的输入 | `tools/common/corpus.py` |
+| `av.dec.csv`、`av.dec.lock.csv` | 编码后的码流，解码器的输入 | `tools/common/streams.py` |
+
+两组表遵守同样的规则：
+
+- **原始清单 `*.csv` 由人手写。** 只写数据从哪里来、打什么标签，别的都不写。
+- **锁文件 `*.lock.csv` 由脚本生成。** 凡是能算出来的都放在这里，例如哈希和帧数。不要手工修改。用 `process` 生成，两个文件一起评审和提交。
+- **任何人只凭原始清单和脚本就能制备数据。** 每一行都写明自己的来源，而且任何人都能从互联网下载。不要指向本地文件或另一张表里的某一行，也不要加入只有自己才能做出来的数据，例如自己编码的码流。
+- **来源用 provider 和 ID 表示，不写 URL。** 脚本据此拼出地址。要用新的网站，先把它加进 `tools/common/corpus_manifest.py` 的 provider 列表。
+- **编码器和解码器各一组表。** 新素材一律加进 `av.enc.csv`，编码后的码流一律加进 `av.dec.csv`，不要按主题、平台或实验另开 CSV。
+
+版本由 Git 管理。仓库不收录视频、私有录像和本地路径。
+
+下面几节讲素材片段，[编码后的码流](#编码后的码流)另有一节。素材的原始清单有 22 列，锁文件保留全部 22 列并追加 22 列实测数据。一个片段可以同时有画面和声音，由 [`media`](#画面与声音) 列说明片段用于哪类测试。只想测其中几段时，[在运行时挑选](#运行时挑选片段)。
 
 ## 使用已有锁文件
 
 在仓库根目录使用 uv 管理的 Python 3.14，脚本只用标准库。`check` 和 `report` 都能离线运行，不需要缓存。制备需要系统的 FFmpeg 和 curl，YouTube 另需 yt-dlp。首次下载前请确认来源许可和[平台条款](https://www.youtube.com/static?template=terms)。
 
 ```sh
-C=crates/wmedia_bench/tools/corpus.py
+C=crates/wmedia_bench/tools/common/corpus.py
 uv run --no-sync python "$C" check
 uv run --no-sync python "$C" report --split validation
 # 只下载原来的三个公开源，制备六个 60 Hz 回归片段
@@ -34,7 +49,7 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 | `media` | 制备结果 | 使用者 |
 |---|---|---|
 | `video` | yuv420p 画面 | 视频工具 |
-| `audio` | 48 kHz 立体声交错 32 位浮点 | [tools/audio](../tools/audio/) |
+| `audio` | 48 kHz 立体声交错 32 位浮点 | [tools/audio](../tools/audio/enc/) |
 | `both` | 两种文件都有，对应同一段时间 | 两类工具，以及音画同步测试 |
 
 - 视频工具跳过 `audio` 片段，音频工具跳过 `video` 片段。测同步的工具只取 `both`。
@@ -44,6 +59,44 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 - 测音质需要 `original` 或 `lossless` 来源。只凭 FLAC 格式不能证明无损。如果高频在某处突然截断，常见于 16 kHz 附近，说明它多半由 MP3 或 AAC 转来。`both` 片段的 `source_quality` 描述的是画面。
 - 目前还没有音画同步测试，也没有标为 `both` 的片段，规范已经为它们留好位置。
 
+## 编码后的码流
+
+[`av.dec.csv`](av.dec.csv) 列出解码测试用的输入，目前只有视频。[`av.dec.lock.csv`](av.dec.lock.csv) 是它的锁文件。下载的文件放在同一个缓存的 `sources/`，制备好的码流放在 `streams/<stream_sha256>.<codec>`。
+
+```sh
+S=crates/wmedia_bench/tools/common/streams.py
+python3 "$S" check                            # 核对两张表，可离线运行
+python3 "$S" sync                             # 制备全部码流，需下载 4.2 GB
+python3 "$S" sync --set conformance --stream AUD_MW_E
+```
+
+| `set` | 内容 | 正确输出 |
+|---|---|---|
+| `conformance` | ITU-T H.264.1 的全部 204 条码流 | 官方附带的画面 |
+| `speed` | 五条 1080p 码流，各 480 帧：动画、10 和 40 Mbps 的实拍、两种游戏 | FFmpeg 的解码结果 |
+
+原始清单的各列：
+
+| 字段 | 含义 |
+|---|---|
+| `stream_id` | 唯一名称。一致性码流沿用官方名称 |
+| `set` | `conformance` 检查正确性，`speed` 还用于测速 |
+| `codec` | 例如 `h264`，也用来区分画面和声音 |
+| `needs` | 解码器可以不支持的特性，这时必须明确拒绝。其他码流都必须逐位一致 |
+| `provider`、`source_id`、`format_id`、`license` | 来源，写法和[素材](#维护原始清单)相同 |
+| `members` | 只用于 zip 压缩包。先写其中码流的文件名，如果附带正确输出，再用竖线隔开写它的文件名 |
+| `start_time_ms`、`frame_count` | 只在取来源的一段时填写。从这个时间或之前最近的关键帧开始，取这么多帧。直接复制数据包，不重新编码 |
+
+尺寸、profile 和像素格式不写进表里，码流自己会说明。锁文件的其余各列由 `process` 测出：
+
+| 生成的字段 | 计算方法 |
+|---|---|
+| `frames` | ffprobe 解出的帧数。FFmpeg 也不支持时留空 |
+| `stream_sha256` | 制备好的码流的 SHA-256 |
+| `output_sha256` | 正确解码结果的 SHA-256。视频按输出顺序覆盖所有画面的可见部分。绝不用我们自己的解码器计算。官方没有附画面时留空，只有填了 `needs` 的码流才允许留空 |
+
+添加码流时，先写好这一行，再运行 `process --stream NAME`。需要 FFmpeg 和 ffprobe，锁文件里的其他行保持不变。新格式继续用这两张表，填写相应的 `codec`。
+
 ## 运行时挑选片段
 
 测试集会越加越多，整组跑一遍也会越来越久。想快速测试时，直接写出要用的片段。`tracks.py`、`join_quality.py`、`scorecard.py` 和 `rusty_tracks.py` 都支持 `--clip`，可以重复写多个。`live_delay.py` 和 `confirm.py` 会按汇总后的画质表自动选用同样的片段。
@@ -51,10 +104,10 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 ```sh
 B=crates/wmedia_bench
 R=$(mktemp -d)
-uv run --no-sync python "$B/tools/corpus.py" sync --clip shields --clip ducks
-python3 "$B/tools/tracks.py" live quality --preset mac-dev4 --split dev --clip shields --clip ducks \
+uv run --no-sync python "$B/tools/common/corpus.py" sync --clip shields --clip ducks
+python3 "$B/tools/video/enc/tracks.py" live quality --preset mac-dev4 --split dev --clip shields --clip ducks \
   > "$R/live-dev.csv" 2> "$R/live-dev.log"
-python3 "$B/tools/join_quality.py" "$R" --mode live --clip shields --clip ducks
+python3 "$B/tools/video/enc/join_quality.py" "$R" --mode live --clip shields --clip ducks
 ```
 
 想按内容挑选，可以先用 `corpus.py report` 加筛选条件列出候选，例如 `--category camera`。写结论时注明测了哪些片段。只有片段相同，两次的通过数才能直接比较。只测一部分不能代表整组通过。
@@ -63,7 +116,7 @@ python3 "$B/tools/join_quality.py" "$R" --mode live --clip shields --clip ducks
 
 ### 长片段
 
-名字以 `-long` 结尾的 7 段各取约 16 秒连续画面，每段至少覆盖 8 个直播周期或 4 个录制周期。它们来自开发集中已有短片段的录像，与短片段不重叠。共增加 5,200 帧，没有新增独立作品。编码器只在开始时启动一次，末尾排空一次。详见[关键帧间隔规则](../research/video/protocols/tracks_protocol.md#keyframe-intervals)。
+名字以 `-long` 结尾的 7 段各取约 16 秒连续画面，每段至少覆盖 8 个直播周期或 4 个录制周期。它们来自开发集中已有短片段的录像，与短片段不重叠。共增加 5,200 帧，没有新增独立作品。编码器只在开始时启动一次，末尾排空一次。详见[关键帧间隔规则](../research/video/enc/protocols/tracks_protocol.md#keyframe-intervals)。
 
 | 原始帧率 | 每段帧数 | 片段 |
 |---|---:|---|
@@ -104,25 +157,25 @@ python3 "$B/tools/join_quality.py" "$R" --mode live --clip shields --clip ducks
 
 ## 选片与隔离
 
-[冻结评测](../research/video/mac/acceptance.md#what-the-held-out-set-showed)已使用 8 条验证素材对比 ZeroLatency 和 Live。复核时请使用存档数据，后续实验的媒体操作限定在 `--split dev` 或 `--split regression`。6 条最终测试素材继续封存，等 Recording 迭代完成后再开启。
+[冻结评测](../research/video/enc/mac/acceptance.md#what-the-held-out-set-showed)已使用 8 条验证素材对比 ZeroLatency 和 Live。复核时请使用存档数据，后续实验的媒体操作限定在 `--split dev` 或 `--split regression`。6 条最终测试素材继续封存，等 Recording 迭代完成后再开启。
 
 | 分组 | 内容 | 用途 |
 |---|---|---|
-| regression | Foreman、SuperTux、维基编辑各两档，另有两个 YouTube 作品各两档 | 允许调参，保留[原六个输入的验收规则](../research/video/protocols/regression_inputs.md)，平台转码单独报告 |
+| regression | Foreman、SuperTux、维基编辑各两档，另有两个 YouTube 作品各两档 | 允许调参，保留[原六个输入的验收规则](../research/video/enc/protocols/regression_inputs.md)，平台转码单独报告 |
 | dev | 游戏、动画、真人节目、主播合成和虚拟主播 | 试算法和扫参数 |
 | validation | DOTA2、Euro Truck Simulator 2、Life、Debugging、MountainBike、TreesAndGrass、星之翼、Pukey Goddess Shot Trick | 比较少量候选方案 |
 | test | Minecraft、Witcher 3、Sniper、Spreadsheet、Slides1、WalkingInStreet | 固定发布候选方案后，每版只评估一次 |
 
 先分作品，再选录像和时间窗。三个编码模式共用分组。一个 `content_id` 只能进入一个 `split`，如不同作者的 Minecraft 录像都使用 `minecraft`。一次录制或原视频用一个 `group_id`，包括跨站转载、重编码、不同时间窗、裁剪和分辨率变体。每个具体测量使用不同的 `clip_id`。脚本检查 ID 和相同哈希，作品关联与剪辑版仍需人工核对。
 
-变体不增加独立来源数。原生、变换、平台转码逐片分开报告。看过测试成绩并据此调参的作品退出后续留出集。制备和内容分析不运行被测编码器。[候选调查](../research/video/protocols/source_shortlist.md)记录最初提案，实际选段以已锁定的清单为准。
+变体不增加独立来源数。原生、变换、平台转码逐片分开报告。看过测试成绩并据此调参的作品退出后续留出集。制备和内容分析不运行被测编码器。[候选调查](../research/video/enc/protocols/source_shortlist.md)记录最初提案，实际选段以已锁定的清单为准。
 
 ### 片段长度
 
 按测量目的选长度。`split` 决定能否用于调参，和长度无关。
 
 - 固定回归和快速筛选保留 120 帧。60 fps 下为 2 秒，30 fps 下为 4 秒。AOM 短序列也保留原窗口，不用循环或补帧延长。
-- 持续码率控制使用 [10–30 秒连续直播画面](../research/video/protocols/public_inputs.md)。开发集中有几段取 600 帧，60 fps 下为 10 秒，30 fps 下为 20 秒。用 `--frames 600` 一次送完，启动和排空各计一次。更长的场景切换或码率阶跃实验可以另取长窗，沿用同一作品的分组。
+- 持续码率控制使用 [10–30 秒连续直播画面](../research/video/enc/protocols/public_inputs.md)。开发集中有几段取 600 帧，60 fps 下为 10 秒，30 fps 下为 20 秒。用 `--frames 600` 一次送完，启动和排空各计一次。更长的场景切换或码率阶跃实验可以另取长窗，沿用同一作品的分组。
 - 编码和测量沿用锁定的回放帧率。`omuomu` 使用 `--format 1280x720@25`，`ikiru` 和 `quizknock` 使用 `--format 1920x1080@30000/1001`。不同帧率和时长分开报告。
 
 600 帧的开发片段覆盖驾驶和 Apex 直播剪辑（`shaka-driving`、`shaka-apex`）、虚拟主播游戏合成（`requiem`）和低运动杂谈（`ohka-art`）。前两段由同一位主播录制，均留在开发集。`pukey-goddess` 留作验证，使用不同的主播和画面布局。
@@ -150,8 +203,11 @@ python3 "$B/tools/join_quality.py" "$R" --mode live --clip shields --clip ducks
 | aom | [归档](https://media.xiph.org/video/aomctc/test_set/)相对路径，如 `b1_syn/DOTA2_1920x1080_60_8bit_420.y4m` |
 | youtube | 11 位视频 ID，如 `HiV4mL3h-eg` |
 | xiph-film | [media.xiph.org](https://media.xiph.org/) 上开放电影的声音，如 `sintel/sintel-master-st.flac` |
-| archive | [Internet Archive](https://archive.org/) 的条目和文件，FLAC 或 WAV。许可由上传者填写，须确认上传者就是作者或厂牌 |
+| archive | [Internet Archive](https://archive.org/) 的条目和文件，声音用 FLAC 或 WAV，码流用 MP4 或 MKV。许可由上传者填写，须确认上传者就是作者或厂牌 |
 | vcsl | [Versilian Community Sample Library](https://github.com/sgossner/VCSL) 中的 WAV 路径，固定到一个提交 |
+| itu | [H.264.1 测试集](https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/)中的压缩包，如 `AVCv1/AUD_MW_E.zip`。用于码流 |
+| blender | [download.blender.org](https://download.blender.org/) 上 `demo/movies/` 下的路径。用于码流 |
+| jellyfin | [Jellyfish 镜像](https://repo.jellyfin.org/archive/jellyfish/media/)中的文件，如 `jellyfish-40-mbps-hd-h264.mkv`。用于码流 |
 
 Commons 标题也可以用 `.flac` 或 `.wav` 结尾。
 
@@ -183,10 +239,10 @@ uv run --no-sync python "$C" check
 
 内容特征均针对最终编码输入，按原始亮度码值分析，不扩展范围。SI/TI 参考 [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications)，采用 [FFmpeg 滤镜](https://ffmpeg.org/ffmpeg-filters.html#siti)的实现，仅用于选片，跨尺寸或帧率应分开解读。
 
-[tracks.py](../research/video/protocols/public_inputs.md#measuring-supplemental-inputs) 要求至少 41 帧。三个模式均支持 `--format 宽x高@帧率`，帧率传整数或精确分数，`--frames` 传锁定的帧数。ZeroLatency 的原六个回归输入仍可省略 `--format`。其他尺寸或帧率需要重新编译支持原生规格的 OpenH264 对照程序。
+[tracks.py](../research/video/enc/protocols/public_inputs.md#measuring-supplemental-inputs) 要求至少 41 帧。三个模式均支持 `--format 宽x高@帧率`，帧率传整数或精确分数，`--frames` 传锁定的帧数。ZeroLatency 的原六个回归输入仍可省略 `--format`。其他尺寸或帧率需要重新编译支持原生规格的 OpenH264 对照程序。
 
-[整组开发集复测](../research/video/mac/acceptance.md#history)可直接传 `--split dev`，省去逐条指定文件、尺寸、帧率和帧数。驱动会核对清单和锁文件，逐条校验已制备像素的哈希，再使用锁定的帧率和帧数。这个命令不会下载素材。自定义缓存目录沿用 `--root` 或 `WMEDIA_CORPUS_DIR`。加上 `--keep-going` 可在单个测量点失败后继续，错误记录在标准错误流中，整组结束时返回非零退出码。
+[整组开发集复测](../research/video/enc/mac/acceptance.md#history)可直接传 `--split dev`，省去逐条指定文件、尺寸、帧率和帧数。驱动会核对清单和锁文件，逐条校验已制备像素的哈希，再使用锁定的帧率和帧数。这个命令不会下载素材。自定义缓存目录沿用 `--root` 或 `WMEDIA_CORPUS_DIR`。加上 `--keep-going` 可在单个测量点失败后继续，错误记录在标准错误流中，整组结束时返回非零退出码。
 
 ```sh
-uv run python crates/wmedia_bench/tools/tracks.py live quality --split dev --tools aq-tree-b-rdo-angles --keep-going > live.csv 2> live.log
+uv run python crates/wmedia_bench/tools/video/enc/tracks.py live quality --split dev --tools aq-tree-b-rdo-angles --keep-going > live.csv 2> live.log
 ```

@@ -1,5 +1,5 @@
 //! Static level selection for progressive sequences, through Level 5.0.
-use crate::{Error, Sps};
+use crate::{Error, PictureOrder, Sps};
 use wmedia_core::TimeBase;
 
 /// Bounds used when selecting a level. These do not add HRD syntax.
@@ -145,6 +145,47 @@ impl Sps {
         )?;
         (self.constraints, self.level) = level.signalling(self.profile);
         Ok(())
+    }
+
+    /// Frames that a decoder has to keep for reference and for reordering, up
+    /// to 16 (clause A.3.1, item h, and max_dec_frame_buffering).
+    pub fn buffered_frames(&self) -> usize {
+        // Levels above 5.0 are not selected by encoders here.
+        let mbs = match self.level {
+            11 if self.constraints & 0x10 != 0 && self.profile < 100 => 396,
+            51 | 52 => 184_320,
+            60..=62 => 696_320,
+            level => LEVELS
+                .iter()
+                .find(|l| l.idc == level)
+                .map_or(696_320, |l| l.max_dpb_mbs),
+        };
+        let area = u64::from(self.width_mbs) * u64::from(self.height_mbs());
+        let most = (u64::from(mbs) / area.max(1)).min(16) as usize;
+        let signalled = match self.vui.as_ref().and_then(|v| v.restrictions) {
+            Some(r) => r.buffered_frames.min(16) as usize,
+            None if self.intra_only() => 0,
+            None => most,
+        };
+        signalled.max(self.reference_frames.into())
+    }
+
+    /// Frames that can precede another one in decoding order and follow it in
+    /// display order. Zero means that both orders are the same.
+    pub fn reordered_frames(&self) -> usize {
+        if self.order == PictureOrder::Decoding {
+            return 0;
+        }
+        match self.vui.as_ref().and_then(|v| v.restrictions) {
+            Some(r) => (r.reorder_frames as usize).min(self.buffered_frames()),
+            None if self.intra_only() => 0,
+            None => self.buffered_frames(),
+        }
+    }
+
+    // Profiles in which constraint_set3_flag promises intra pictures only.
+    fn intra_only(&self) -> bool {
+        self.constraints & 0x10 != 0 && matches!(self.profile, 44 | 86 | 100 | 110 | 122 | 244)
     }
 
     /// VCL bitrate ceiling of the signalled profile and level, in bits per

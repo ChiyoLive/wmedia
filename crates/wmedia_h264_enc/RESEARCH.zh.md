@@ -1,10 +1,10 @@
 # H.264 编码器研究计划：时空信息共享与率失真决策
 
-[English](RESEARCH.md) | 简体中文 · [设计目标](../../DESIGN.zh.md#41-可量化的目标) · [验收协议](../wmedia_bench/research/video/protocols/tracks_protocol.md)
+[English](RESEARCH.md) | 简体中文 · [设计目标](../../DESIGN.zh.md#41-可量化的目标) · [验收协议](../wmedia_bench/research/video/enc/protocols/tracks_protocol.md)
 
 **研究问题**　给一个参考块多花一些比特，能让多少后续画面以更低的总代价达到相同画质？能否在有限前视内估计这份边际价值，用它指导参考帧选择、分块、运动搜索和量化？
 
-**进度**　R1–R6.1 已完成，Live 默认配置不变。R6 在固定窗口中验证了 B 帧方向复选的收益，实际排帧下触发机会有限。R6.1 保留原调度策略，新增可选的 VBV 恢复机制。[实验记录](../wmedia_bench/research/video/gte/experiments.md)保留了这些取舍的依据。
+**进度**　R1–R6.1 已完成，Live 默认配置不变。R6 在固定窗口中验证了 B 帧方向复选的收益，实际排帧下触发机会有限。R6.1 保留原调度策略，新增可选的 VBV 恢复机制。[实验记录](../wmedia_bench/research/video/enc/gte/experiments.md)保留了这些取舍的依据。
 
 ## 分支计划
 
@@ -21,11 +21,11 @@ G1 先从原始画面提出信息共享关系，再检查 H.264 能否经济地�
 
 1. 在研究分支记录假设、对照版本、输入哈希、复现命令、成本和失败案例。说明候选要替换哪段实现，预期改善什么。用开发集筛选，按[数据集规则](../wmedia_bench/datasets/README.zh.md)隔离验证集和测试集。
 2. 从当前工程分支出发，只移植候选实现、必要依赖、回归测试和证据。独立提交可以直接 cherry-pick，与研究架构耦合的原型可按工程接口重新实现，并写明来自哪项实验。避免整条合并研究分支。
-3. 在相同输入和预算下对照当前工程实现，独立解码核对重建，检查时序、VBV、强制 IDR 和排空。等价提速要求码流逐字节一致。改变决策时，按实测码率比较完整质量曲线，并单独测量吞吐、CPU、峰值内存和尾延迟。只有可复现的净收益才支持保留改动。产品验收仍按[原协议](../wmedia_bench/research/video/protocols/tracks_protocol.md)执行。
+3. 在相同输入和预算下对照当前工程实现，独立解码核对重建，检查时序、VBV、强制 IDR 和排空。等价提速要求码流逐字节一致。改变决策时，按实测码率比较完整质量曲线，并单独测量吞吐、CPU、峰值内存和尾延迟。只有可复现的净收益才支持保留改动。产品验收仍按[原协议](../wmedia_bench/research/video/enc/protocols/tracks_protocol.md)执行。
 
 ### 工程分支的清理边界
 
-淘汰未获益的在线路径及其专用开关，负面结果写进[研究笔记](../wmedia_bench/research/video/gte/experiments.md)，保留必要的正确性测试和可复用的回放工具。仅供单次实验使用的代码留在研究分支。
+淘汰未获益的在线路径及其专用开关，负面结果写进[研究笔记](../wmedia_bench/research/video/enc/gte/experiments.md)，保留必要的正确性测试和可复用的回放工具。仅供单次实验使用的代码留在研究分支。
 
 R5 的 NEON 剪枝、R6 的方向复选和 R6.1 的动态排帧试验代码不在工程分支中。GTE 专用的 Rust 回放、编码器探针、Python 驱动及其测试由 `research/gte-h264` 维护。可选的 `VbvSkip::after_overflow` 有独立的恢复测试，默认关闭。
 
@@ -45,7 +45,7 @@ Geometric Tensor Encoder（GTE，几何张量编码器）尝试从视频的共�
 
 [欧氏张量几何](https://github.com/openai/math/blob/main/preprints/Euclidean-geometry-in-the-asymptotic-spectrum-of-tensors-November-24-2026/paper.pdf)给共享索引赋予几何代价。在平面模型中，代价为各点凸包周长的一半乘以索引取值数的二进制对数。[算术张量几何](https://github.com/openai/math/blob/main/preprints/Arithmetic-tensor-geometry-December-11-2026/paper.pdf)研究特定近似误差下共享索引的代价下界。两篇[研究手稿](https://github.com/openai/math)启发我们考察多个参考能否互相替代。它们没有给出视频块到几何点的映射，也没有证明这个代价等于 H.264 码长。任何几何特征都要与更简单的预测器做对照。
 
-当前的 [MB-tree](src/lookahead/tree.rs) 在宽高各缩至四分之一的亮度图上估计预测收益，沿显示顺序反向传播。可选的双参考分析按匹配强度和时间距离分配权重。[历史实验](../wmedia_bench/research/video/common/rate_allocation.md)中，这项分析改善了 camera720 的 Recording VMAF 码率差，但 SSIM 码率差略有扩大。另一项[提前跳过搜索的实验](../wmedia_bench/research/video/common/motion_search.md#search-less-in-zerolatency)在 camera1080 的 4 Mbps 点损失了 1.383 dB PSNR。这两次实验分别促成了 R1 和 R5。
+当前的 [MB-tree](src/lookahead/tree.rs) 在宽高各缩至四分之一的亮度图上估计预测收益，沿显示顺序反向传播。可选的双参考分析按匹配强度和时间距离分配权重。[历史实验](../wmedia_bench/research/video/enc/common/rate_allocation.md)中，这项分析改善了 camera720 的 Recording VMAF 码率差，但 SSIM 码率差略有扩大。另一项[提前跳过搜索的实验](../wmedia_bench/research/video/enc/common/motion_search.md#search-less-in-zerolatency)在 camera1080 的 4 Mbps 点损失了 1.383 dB PSNR。这两次实验分别促成了 R1 和 R5。
 
 ## 研究顺序
 
@@ -56,20 +56,20 @@ Geometric Tensor Encoder（GTE，几何张量编码器）尝试从视频的共�
 | R3 多参考信息共享 | 对比单独用过去、单独用未来和允许两端预测。测量加入一个参考后还剩多少额外收益，再试运动对齐后的局部协方差或低秩特征 | 相比 R2 和简单双向代价，能区分重复纹理、新露背景与遮挡，并改善真实编码曲线 |
 | R4 结构化运动预测 | 将运动场分为全局运动、局部运动和残差。依次对照现有时域种子、全局平移、局部低秩候选。低置信度区域保留原搜索 | 同等搜索预算下提高优质候选命中率，或保持画质并减少端到端耗时 |
 | R5 搜索下界 | 从分区像素和构造 SAD 下界，与同一候选集的完整搜索比较 | 保留胜者和平局规则，码流逐字节一致，测得净提速。近似剪枝另做有损实验 |
-| R6 跨帧联合决策 | 分别启用时域 QP、结构感知失真和跨帧候选复选，再组合。对照现有[分层 RDO](../wmedia_bench/research/video/common/mode_decision.md#reconstruct-the-best-candidates) | 拆出各项独立收益，检查是否重复奖励同一参考，核对 VBV、尾延迟和逐片曲线 |
+| R6 跨帧联合决策 | 分别启用时域 QP、结构感知失真和跨帧候选复选，再组合。对照现有[分层 RDO](../wmedia_bench/research/video/enc/common/mode_decision.md#reconstruct-the-best-candidates) | 拆出各项独立收益，检查是否重复奖励同一参考，核对 VBV、尾延迟和逐片曲线 |
 | R7 并行与 SIMD | 固定胜出的决策，依次评估帧级调度、分析结果复用和热点内核向量化 | 对照串行与标量实现，检查确定性、重建、吞吐和资源占用，再按原协议验收 |
 
 R4 和 R5 可独立验证。R3 若无法稳定优于简单模型，就保留较便宜的模型进入 R6。仅在性能剖析确认变换是瓶颈后，再研究小尺寸整数变换的张量分解。
 
 ## GTE-1 首轮实验
 
-**结论**　[512 组配对重放](../wmedia_bench/research/video/gte/experiments.md#r1-ranking-blocks-by-geometry)全部完成。C 在 0/4 条素材上同时取得正收益并超过所有对照。32 个窗口中仅 3 个改变了 B 选出的四块，分别为一胜、一平、一负。四片等权平均每块净收益为 A −6414.16、B −18733.62、C −14997.38，零表示不干预。这些数值是率失真代价，不能换算成同画质码率节省。保留现有 MB-tree 和简单统计对照，不将该特征接入在线编码。
+**结论**　[512 组配对重放](../wmedia_bench/research/video/enc/gte/experiments.md#r1-ranking-blocks-by-geometry)全部完成。C 在 0/4 条素材上同时取得正收益并超过所有对照。32 个窗口中仅 3 个改变了 B 选出的四块，分别为一胜、一平、一负。四片等权平均每块净收益为 A −6414.16、B −18733.62、C −14997.38，零表示不干预。这些数值是率失真代价，不能换算成同画质码率节省。保留现有 MB-tree 和简单统计对照，不将该特征接入在线编码。
 
 **目标**　同一帧给出 16 个候选参考块，只能优先保护其中 4 个。加入依赖区域的空间分布后，选出的块能否带来更高的窗口净收益？GTE-0 中，宽度为二的束搜索在六组条件下都没超过最佳统一 QP。本轮先用 R1 测量真实收益，再用同一批样本离线检验一个几何特征。暂不改变在线求解器或产品默认值。
 
 ### R1 配对重放
 
-1. **固定输入和对照。** 先跑 Live，使用[锁文件](../wmedia_bench/datasets/wmedia-bench.lock.csv)中的 `ohka-art`、`shaka-driving`、`exvs` 和 `ananta`，覆盖静态立绘、平移与叠加层、粒子和切镜。保留原帧率和帧数。先用 1080p 的 8 Mbps 点、四线程、四个 slice 和 `aq-tree-b-rdo-angles`。记录全部参数。
+1. **固定输入和对照。** 先跑 Live，使用[锁文件](../wmedia_bench/datasets/av.enc.lock.csv)中的 `ohka-art`、`shaka-driving`、`exvs` 和 `ananta`，覆盖静态立绘、平移与叠加层、粒子和切镜。保留原帧率和帧数。先用 1080p 的 8 Mbps 点、四线程、四个 slice 和 `aq-tree-b-rdo-angles`。记录全部参数。
 2. **验证重放。** 按预先记录的规则抽取参考宏块，覆盖不同依赖分数和运动强度。从相同状态重放相同输入，先做零扰动检查，要求码流和重建哈希一致。固定 GOP、参考关系和其余块的目标 QP。后续预测允许重选模式。遇到切镜、IDR、码率变更或窗口末尾就停止追踪。
 3. **一次改变一块。** 相对对照组，实验组只将一个可调整的参考块的目标 QP 降低一级。记录实际 QP、重建是否变化、参考边和重试。按编码依赖追踪受影响帧，包含显示时间早于未来锚点的 B 帧。分别统计当前整帧和其余依赖帧的可见 YUV 平方误差与实际 Annex B 比特数。保留无变化、失败和预算耗尽样本，单独标注。
 4. **计算标签。** 对照和实验共用对照帧的切片 QP，按 `λ = price_q8(QP) / 256` 换算每比特的平方误差代价。用对照代价减去实验代价，得到依赖帧节省的代价。再扣去当前帧多付的代价，得到单块窗口净收益 `−ΔJ`。不调整 QP 的净收益为零。
@@ -105,7 +105,7 @@ B、C 使用相同的岭回归，训练集标准化，最小化平均平方误�
 
 ## GTE-3 Live 双参考可用性实验
 
-**结论**　[512 个 B 帧位置的配对实验](../wmedia_bench/research/video/gte/experiments.md#r3-the-value-of-a-second-reference)中，开放未来比只用过去在 324 个位置获益，其中包括 163 个无预览路径位置中的 117 个。按 SAD 改善量选出的块平均净收益为 23026.13，高于 S 的 19791.32 和 G 的 19022.69。G 在四部作品中均未超过全部对照。正常开放两端时，有 132 个位置的代价高于事后选出的较优单向预测。保留这些案例供 R6 复选候选时检验。线上策略不变。
+**结论**　[512 个 B 帧位置的配对实验](../wmedia_bench/research/video/enc/gte/experiments.md#r3-the-value-of-a-second-reference)中，开放未来比只用过去在 324 个位置获益，其中包括 163 个无预览路径位置中的 117 个。按 SAD 改善量选出的块平均净收益为 23026.13，高于 S 的 19791.32 和 G 的 19022.69。G 在四部作品中均未超过全部对照。正常开放两端时，有 132 个位置的代价高于事后选出的较优单向预测。保留这些案例供 R6 复选候选时检验。线上策略不变。
 
 GTE-1 采样窗口中只有 Shaka Driving 出现 B 帧。为覆盖四部开发作品，重放原始前缀到锚帧 t，包含显示时间更早的重排画面。随后用锚帧已接受的 slice QP 和空间 AQ 编码 P 帧 t+2 和非参考 B 帧 t+1。保留原来的 512 个光栅位置，包括无预览路径的样本。这次在相同坐标上测量新的 B 帧决策，重新采集标签。
 
@@ -117,7 +117,7 @@ GTE-1 采样窗口中只有 Shaka Driving 出现 B 帧。为覆盖四部开发�
 
 ## GTE-4 Live 运动种子
 
-**结论**　[3222 次搜索](../wmedia_bench/research/video/gte/experiments.md#r4-starting-points-for-motion-search)中，时域路径命中率为 80.22%，局部中位数 79.71%，秩一拟合 79.40%，公共搜索 79.30%。全局中位数全部为零。L 在四部作品上均未通过。另用生产编码器在 8 Mbps 目标点对比已有的时域种子开关，只有 EXVS 的 PSNR、SSIM 和 VMAF 同时提高。默认设置不变。
+**结论**　[3222 次搜索](../wmedia_bench/research/video/enc/gte/experiments.md#r4-starting-points-for-motion-search)中，时域路径命中率为 80.22%，局部中位数 79.71%，秩一拟合 79.40%，公共搜索 79.30%。全局中位数全部为零。L 在四部作品上均未通过。另用生产编码器在 8 Mbps 目标点对比已有的时域种子开关，只有 EXVS 的 PSNR、SSIM 和 VMAF 同时提高。默认设置不变。
 
 在同一批 32 个 P 锚帧上重放，使用实际重建参考帧。保留原有 512 个坐标，测量运动代价前在每帧其余完整宏块中按光栅顺序等距增取 128 个。单列提前跳过的块，所有进入运动搜索的采样块均参与比较。沿用开发集、锁定的对照哈希与独立解码检查。
 
@@ -135,7 +135,7 @@ L 须在至少三部作品及四片等权均值上，相对**每组**简单对�
 
 用无计数器的 release 构建计时，四轮轮换顺序，平衡各方案在每部作品中的运行位置。比较配对端到端吞吐比的中位数和每秒视频消耗的 CPU 时间。至少三部作品提速、四片等权平均提速至少 1% 且平均 CPU 开销不增加，才独立复测。复测通过后才保留热路径改动。此门槛只用于本轮实验。
 
-**结论**　每种方案核对了 21,591,136 组搜索，四部作品的码流和重建像素均与对照一致。H 在 23.80% 的搜索组中省去了剩余八行的计算。四片等权计算，P、H、F 的端到端吞吐分别变化 −1.60%、−0.36%、−0.59%，平均 CPU 开销均上升。[三种方案均未达到复测门槛](../wmedia_bench/research/video/gte/experiments.md#r5-pruning-with-sad-bounds)。保留原有 NEON 内核。
+**结论**　每种方案核对了 21,591,136 组搜索，四部作品的码流和重建像素均与对照一致。H 在 23.80% 的搜索组中省去了剩余八行的计算。四片等权计算，P、H、F 的端到端吞吐分别变化 −1.60%、−0.36%、−0.59%，平均 CPU 开销均上升。[三种方案均未达到复测门槛](../wmedia_bench/research/video/enc/gte/experiments.md#r5-pruning-with-sad-bounds)。保留原有 NEON 内核。
 
 ## GTE-6 跨帧联合决策
 
@@ -147,7 +147,7 @@ L 须在至少三部作品及四片等权均值上，相对**每组**简单对�
 
 **探索性补充**　在查看前两部作品的部分重放结果后，检验能否在编码 B 前估计它对 P 选择的影响。使用已入队的 B 原图、已提交的过去参考与各候选 P 重建。每个 8×8 单元取左上 4×4 亮度块，比较同位置的过去、未来和四舍五入的双向平均。Z 取最小预测 SSE，T 在锚帧 QP 下沿用 R2 变换及 CAVLC 估计，取重建 SSE 加残差代价的最小值。总量乘四。对照为仅看 P，以及将 P 的失真改善量折半计作一次 B 收益。平局保留原 QP，按实际 P+B 代价评估，另报额外 P 编码耗时。探索结果不能直接用于上线。仅在默认失真与方向下，至少三部作品和等权平均均超过两个对照，才考虑另取窗口复查。
 
-**结论**　[整帧方向复选](../wmedia_bench/research/video/gte/experiments.md#r6-direction-and-qp-of-b-pictures)在 32 个构造窗口中均降低了固定比特价格下的 B 帧代价。原策略计入 B 帧后，有 5 个窗口改变了只看 P 帧时的 QP 选择。预测 SSE 和量化残差估计都只找回其中 3 个 EXVS 窗口。按局部梯度结构张量分别加权边缘和纹理，没有改变这些选择。自然排帧下，对照完成的 15 个标准测试点中仅 3 个出现 B 帧。Q+D 在 Shaka Driving 上降低了 0.333% 的 SSIM BD-rate。[所有 Live 组合均未通过复测门槛](../wmedia_bench/research/video/gte/experiments.md#r6-direction-and-qp-of-b-pictures)，EXVS 的 2 Mbps 档在所有组合下都耗尽了 VBV 预算。保留对照。后续扩展 B 帧搜索前，先分别检查排帧和 VBV。
+**结论**　[整帧方向复选](../wmedia_bench/research/video/enc/gte/experiments.md#r6-direction-and-qp-of-b-pictures)在 32 个构造窗口中均降低了固定比特价格下的 B 帧代价。原策略计入 B 帧后，有 5 个窗口改变了只看 P 帧时的 QP 选择。预测 SSE 和量化残差估计都只找回其中 3 个 EXVS 窗口。按局部梯度结构张量分别加权边缘和纹理，没有改变这些选择。自然排帧下，对照完成的 15 个标准测试点中仅 3 个出现 B 帧。Q+D 在 Shaka Driving 上降低了 0.333% 的 SSIM BD-rate。[所有 Live 组合均未通过复测门槛](../wmedia_bench/research/video/enc/gte/experiments.md#r6-direction-and-qp-of-b-pictures)，EXVS 的 2 Mbps 档在所有组合下都耗尽了 VBV 预算。保留对照。后续扩展 B 帧搜索前，先分别检查排帧和 VBV。
 
 ## GTE-6.1 Live 参考帧拓扑与 VBV
 
@@ -157,7 +157,7 @@ L 须在至少三部作品及四片等权均值上，相对**每组**简单对�
 
 在原有码控和边界限制下测试动态 Live 决策。进入更大范围复测需至少三片曲线有效，三片同时降低 SSIM 和 VMAF BD-rate，PSNR 平均回退不超过 1%，无新增失败，8 Mbps 平均配对吞吐至少为对照的 95%。缺点按失败记录。另行验证 EXVS 的恢复方案，与已有的低余额跳过策略比较，检查重试、排空、逐包预算与解码重建。自动回退若要保留，必须保证原已成功点的码流哈希不变。禁止丢帧、用填充掩盖问题或额外透支。继续封存 validation 和 test。
 
-**结论**　[拓扑回放](../wmedia_bench/research/video/gte/experiments.md#r61-choosing-b-pictures-and-recovering-the-buffer)中，同 QP 下 BP 胜出 7/32 个窗口，B 帧 QP 加 9 并截到上限时胜出 13/32 个。预览在两组对比中各选中 8 个窗口，全部落败。实际 Live 的三条完整曲线中，没有一条同时改善 SSIM 和 VMAF，平均配对吞吐为对照的 1.041 倍。保留原调度策略。独立试验中，启用 `VbvSkip::after_overflow` 后 EXVS 在 2 Mbps 档额外重试一次 QP 51 即可排空，原先成功的 15 个点均保持码流哈希不变。两秒片段消耗了初始余额，平均码率为 2.82 Mbps。该选项可能掩盖运动，默认关闭。调度对比仍将原缺失点计为失败。
+**结论**　[拓扑回放](../wmedia_bench/research/video/enc/gte/experiments.md#r61-choosing-b-pictures-and-recovering-the-buffer)中，同 QP 下 BP 胜出 7/32 个窗口，B 帧 QP 加 9 并截到上限时胜出 13/32 个。预览在两组对比中各选中 8 个窗口，全部落败。实际 Live 的三条完整曲线中，没有一条同时改善 SSIM 和 VMAF，平均配对吞吐为对照的 1.041 倍。保留原调度策略。独立试验中，启用 `VbvSkip::after_overflow` 后 EXVS 在 2 Mbps 档额外重试一次 QP 51 即可排空，原先成功的 15 个点均保持码流哈希不变。两秒片段消耗了初始余额，平均码率为 2.82 Mbps。该选项可能掩盖运动，默认关闭。调度对比仍将原缺失点计为失败。
 
 ## 决策与实现边界
 
@@ -182,19 +182,19 @@ R1 先令所有 `w_i = 1`，每个受影响画面只计一次。R6 再单独检�
 
 按[数据集规则](../wmedia_bench/datasets/README.zh.md)在 dev 调优，用固定输入检查回归。冻结少量候选后比较 validation，发布候选锁定后每版只评估一次 test。每条主线全程使用同一套配置，禁止按片名选参数。
 
-按[验收协议](../wmedia_bench/research/video/protocols/tracks_protocol.md)独立解码核对重建、时序、强制 IDR、码率阶跃与排空。质量与计时分开跑。逐片逐分辨率使用实测码率，PSNR、SSIM 和 VMAF 的 BD-rate 各自 ≤ +10%。每个点的吞吐中位数都须达到同机对照的 90%，绝对 fps 单独报告。Live 的出包延迟不超过同工况的 x264 veryfast。整机对照允许使用全部可用核心。三个模式分别对齐 0、10 和 40 帧前视，更长的 Recording 前视单列为实验。缺失测试点、解码失败和无效曲线均不能通过。另报 CPU、峰值 RSS、可测能耗、队列峰值与 p95/p99 延迟。
+按[验收协议](../wmedia_bench/research/video/enc/protocols/tracks_protocol.md)独立解码核对重建、时序、强制 IDR、码率阶跃与排空。质量与计时分开跑。逐片逐分辨率使用实测码率，PSNR、SSIM 和 VMAF 的 BD-rate 各自 ≤ +10%。每个点的吞吐中位数都须达到同机对照的 90%，绝对 fps 单独报告。Live 的出包延迟不超过同工况的 x264 veryfast。整机对照允许使用全部可用核心。三个模式分别对齐 0、10 和 40 帧前视，更长的 Recording 前视单列为实验。缺失测试点、解码失败和无效曲线均不能通过。另报 CPU、峰值 RSS、可测能耗、队列峰值与 p95/p99 延迟。
 
-每轮都按[研究笔记的规则](../wmedia_bench/research/README.md)写进[实验笔记](../wmedia_bench/research/video/gte/experiments.md)，写明机器、参数、关键数字和失败样本，原始数据不进仓库。将结论链接到下表，包括放弃的方案及重新考虑它所需的证据。
+每轮都按[研究笔记的规则](../wmedia_bench/research/README.md)写进[实验笔记](../wmedia_bench/research/video/enc/gte/experiments.md)，写明机器、参数、关键数字和失败样本，原始数据不进仓库。将结论链接到下表，包括放弃的方案及重新考虑它所需的证据。
 
 | 阶段 | 状态 | 证据与下一步 |
 |---|---|---|
-| GTE-0 | 帧级 QP 小实验完成 | [合成窗口对照](../wmedia_bench/research/video/gte/experiments.md)中，穷举在六个条件中的三个优于最佳统一 QP。尚未验证几何特征。后续保留统一 QP 对照 |
-| GTE-1 / R1 | 完成，凸包特征未通过 | [逐片得分与误判案例](../wmedia_bench/research/video/gte/experiments.md#r1-ranking-blocks-by-geometry)。停止本特征的多块实验 |
-| GTE-2 / R2 | 完成，四部作品中仅一部通过 | [得分与误判](../wmedia_bench/research/video/gte/experiments.md#r2-ranking-blocks-by-reconstruction-error)。T 平均得分低于只增加本地误差的对照。保留简单对照，停止本特征的多块实验 |
-| GTE-3 / R3 | 完成，相关性特征未通过 | [直接按 SAD 改善量排序在四部作品上均领先](../wmedia_bench/research/video/gte/experiments.md#r3-the-value-of-a-second-reference)。保留该对照，R6 复查高 QP 下的方向选择 |
-| GTE-4 / R4 | 完成，局部秩一拟合未通过 | [固定预算得分与时域开关实测](../wmedia_bench/research/video/gte/experiments.md#r4-starting-points-for-motion-search)。T 保持可选 |
-| GTE-5 / R5 | 完成，精确剪枝未带来净提速 | [逐片配对测量](../wmedia_bench/research/video/gte/experiments.md#r5-pruning-with-sad-bounds)。保留原菱形搜索 |
-| GTE-6 / R6 | 完成，无组合通过 Live 复测门槛 | [P+B 代价与实际曲线](../wmedia_bench/research/video/gte/experiments.md#r6-direction-and-qp-of-b-pictures)。保留方向复选实验供对照 |
-| GTE-6.1 / R6.1 | 完成，保留原调度 | [拓扑对比和 VBV 恢复](../wmedia_bench/research/video/gte/experiments.md#r61-choosing-b-pictures-and-recovering-the-buffer)分开评估，恢复策略可选 |
-| R7 | 工程线，已投入使用 | [帧级调度](../wmedia_bench/research/video/mac/threads.md#frame-pipeline)、共享分析和 SIMD 内核已在编码器中 |
+| GTE-0 | 帧级 QP 小实验完成 | [合成窗口对照](../wmedia_bench/research/video/enc/gte/experiments.md)中，穷举在六个条件中的三个优于最佳统一 QP。尚未验证几何特征。后续保留统一 QP 对照 |
+| GTE-1 / R1 | 完成，凸包特征未通过 | [逐片得分与误判案例](../wmedia_bench/research/video/enc/gte/experiments.md#r1-ranking-blocks-by-geometry)。停止本特征的多块实验 |
+| GTE-2 / R2 | 完成，四部作品中仅一部通过 | [得分与误判](../wmedia_bench/research/video/enc/gte/experiments.md#r2-ranking-blocks-by-reconstruction-error)。T 平均得分低于只增加本地误差的对照。保留简单对照，停止本特征的多块实验 |
+| GTE-3 / R3 | 完成，相关性特征未通过 | [直接按 SAD 改善量排序在四部作品上均领先](../wmedia_bench/research/video/enc/gte/experiments.md#r3-the-value-of-a-second-reference)。保留该对照，R6 复查高 QP 下的方向选择 |
+| GTE-4 / R4 | 完成，局部秩一拟合未通过 | [固定预算得分与时域开关实测](../wmedia_bench/research/video/enc/gte/experiments.md#r4-starting-points-for-motion-search)。T 保持可选 |
+| GTE-5 / R5 | 完成，精确剪枝未带来净提速 | [逐片配对测量](../wmedia_bench/research/video/enc/gte/experiments.md#r5-pruning-with-sad-bounds)。保留原菱形搜索 |
+| GTE-6 / R6 | 完成，无组合通过 Live 复测门槛 | [P+B 代价与实际曲线](../wmedia_bench/research/video/enc/gte/experiments.md#r6-direction-and-qp-of-b-pictures)。保留方向复选实验供对照 |
+| GTE-6.1 / R6.1 | 完成，保留原调度 | [拓扑对比和 VBV 恢复](../wmedia_bench/research/video/enc/gte/experiments.md#r61-choosing-b-pictures-and-recovering-the-buffer)分开评估，恢复策略可选 |
+| R7 | 工程线，已投入使用 | [帧级调度](../wmedia_bench/research/video/enc/mac/threads.md#frame-pipeline)、共享分析和 SIMD 内核已在编码器中 |
 | G1 | 研究分支，待开始 | 从原始画面定义共享信息，检验几何代价能否预测编码收益 |

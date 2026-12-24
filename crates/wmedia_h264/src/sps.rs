@@ -213,6 +213,13 @@ fn number<T: TryFrom<u32>>(value: u32, limit: u32) -> Result<T, Error> {
 }
 
 impl Sps {
+    pub(crate) fn read_id(unit: &[u8]) -> Result<u8, Error> {
+        let raw = nal::parameter_set(unit, 7)?;
+        let mut r = BitReader::new(&raw);
+        r.skip(24)?;
+        number(r.ue()?, 31)
+    }
+
     /// Read one NAL unit including its header, without a start code. Data
     /// after the known syntax is ignored.
     pub fn read(unit: &[u8]) -> Result<Self, Error> {

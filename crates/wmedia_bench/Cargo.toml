@@ -10,8 +10,10 @@ publish = false
 workspace = true
 
 [dependencies]
+clap.workspace = true
 wmedia_core.workspace = true
 wmedia_h264.workspace = true
+wmedia_h264_dec.workspace = true
 wmedia_h264_enc.workspace = true
 
 [dev-dependencies]
@@ -19,7 +21,7 @@ allocation-counter = "0.8.1"
 
 [features]
 residual-stats = ["wmedia_h264_enc/residual-stats"]
-rayon = ["wmedia_h264_enc/rayon", "dep:rayon-core"]
+rayon = ["wmedia_h264_dec/rayon", "wmedia_h264_enc/rayon", "dep:rayon-core"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon-core = { version = "1.13", optional = true }

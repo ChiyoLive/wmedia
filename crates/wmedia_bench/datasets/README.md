@@ -1,17 +1,32 @@
-# Public encoder test corpus
+# Public test corpus
 
-[中文](README.zh.md) · [Recipe](wmedia-bench.csv) · [Generated lock](wmedia-bench.lock.csv) · [Acceptance protocol](../research/video/protocols/tracks_protocol.md)
+[中文](README.zh.md) · [Recipe](av.enc.csv) · [Generated lock](av.enc.lock.csv) · [Encoded streams](#encoded-streams) · [Acceptance protocol](../research/video/enc/protocols/tracks_protocol.md)
 
-**Add every new clip to `wmedia-bench.csv`. Do not create another CSV for a topic, platform or experiment.** Pictures and sound share the recipe. The [`media`](#pictures-and-sound) column says which tests a clip is for. To run only some clips, [pick them on the command line](#pick-clips-for-a-run).
+There is one table for each side of a codec. Both hold pictures and sound, but each has only the columns that its tools need:
 
-Edit only the recipe. Maintainers generate `wmedia-bench.lock.csv` alongside `wmedia-bench.csv` with `process`. Review and commit both files together. The recipe has 22 fields. The lock repeats them and appends 22 measured fields. Git versions the pair. Keep media out of the repository. Private recordings, local paths and arbitrary URLs are excluded.
+| File | Contents | Tool |
+|---|---|---|
+| `av.enc.csv`, `av.enc.lock.csv` | Clips, the input of encoders | `tools/common/corpus.py` |
+| `av.dec.csv`, `av.dec.lock.csv` | Encoded streams, the input of decoders | `tools/common/streams.py` |
+
+Both pairs follow the same rules:
+
+- **A person writes the recipe `*.csv`.** It says where the data comes from and labels it, and nothing else.
+- **A script writes the lock `*.lock.csv`.** Everything that can be calculated belongs there, such as hashes and frame counts. Never edit it by hand. `process` generates it, and both files are reviewed and committed together.
+- **Anybody can prepare the data with only the recipe and the scripts.** Each row names its own source, and everybody can download that source from the internet. Do not point to a local file or to a row of another table, and do not add data that only you can make, such as a stream from your own encoder.
+- **A provider and an ID name the source, not a URL.** The scripts build the URL from them. To use another website, add it to the providers in `tools/common/corpus_manifest.py`.
+- **There is one pair for each side of a codec.** Add every new clip to `av.enc.csv` and every encoded stream to `av.dec.csv`. Do not create another CSV for a topic, platform or experiment.
+
+Git versions the tables. Keep media, private recordings and local paths out of the repository.
+
+The next sections describe the clips. [Encoded streams](#encoded-streams) have their own section. The recipe of the clips has 22 fields. Its lock repeats them and appends 22 measured fields. One clip can have both pictures and sound. The [`media`](#pictures-and-sound) column says which tests a clip is for. To run only some clips, [pick them on the command line](#pick-clips-for-a-run).
 
 ## Use the checked-in lock
 
 Run from the repository root with uv and Python 3.14. The script uses the standard library. Both `check` and `report` work offline without a cache. Preparation uses system FFmpeg and curl. YouTube also needs yt-dlp. Check source permissions and [platform terms](https://www.youtube.com/static?template=terms) before downloading.
 
 ```sh
-C=crates/wmedia_bench/tools/corpus.py
+C=crates/wmedia_bench/tools/common/corpus.py
 uv run --no-sync python "$C" check
 uv run --no-sync python "$C" report --split validation
 # Only the three source downloads and six 60 Hz regression clips
@@ -34,7 +49,7 @@ The 73 locked clips cover 59 distinct content IDs: 62 clips with pictures and 11
 | `media` | Prepared input | Used by |
 |---|---|---|
 | `video` | yuv420p pictures | The video tools |
-| `audio` | Interleaved stereo 32-bit float at 48 kHz | [tools/audio](../tools/audio/) |
+| `audio` | Interleaved stereo 32-bit float at 48 kHz | [tools/audio](../tools/audio/enc/) |
 | `both` | Both files, covering the same moment | Either kind of tool, and tests of audio/video sync |
 
 - Video tools skip `audio` clips and audio tools skip `video` clips. A tool that needs sync takes only `both`.
@@ -44,6 +59,44 @@ The 73 locked clips cover 59 distinct content IDs: 62 clips with pictures and 11
 - Audio quality tests need `original` or `lossless` sources. A FLAC file alone does not prove that. Treble that stops at a sharp edge, often near 16 kHz, points to an earlier MP3 or AAC version. `source_quality` describes the pictures of a `both` clip.
 - There is no sync test yet and no clip marked `both`. The format is ready for them.
 
+## Encoded streams
+
+[`av.dec.csv`](av.dec.csv) lists the inputs of decoder tests, so far only video. [`av.dec.lock.csv`](av.dec.lock.csv) is its lock. The downloads are in `sources/` of the same cache, the prepared streams in `streams/<stream_sha256>.<codec>`.
+
+```sh
+S=crates/wmedia_bench/tools/common/streams.py
+python3 "$S" check                            # compare both tables, works offline
+python3 "$S" sync                             # prepare all streams. Downloads 4.2 GB
+python3 "$S" sync --set conformance --stream AUD_MW_E
+```
+
+| `set` | Contents | Right output |
+|---|---|---|
+| `conformance` | All 204 streams of the ITU-T H.264.1 suite | The pictures of the suite |
+| `speed` | Five 1080p streams, 480 pictures each: animation, camera at 10 and 40 Mbps, and two games | What FFmpeg decodes |
+
+The fields of the recipe:
+
+| Fields | Meaning |
+|---|---|
+| `stream_id` | Unique name. The conformance streams keep the names of the suite |
+| `set` | `conformance` tests correctness. `speed` is also timed |
+| `codec` | Such as `h264`. It also tells pictures from sound |
+| `needs` | A feature that a decoder may lack. It must then refuse the stream. All other streams must decode exactly |
+| `provider`, `source_id`, `format_id`, `license` | The source, as for the [clips](#maintain-the-recipe) |
+| `members` | Only for a zip archive. The file name of the stream inside, then after a vertical bar that of the right output, if there is one |
+| `start_time_ms`, `frame_count` | Only to use a part of the source. The part starts at the last keyframe at or before this time and has this many pictures. Packets are copied, never encoded again |
+
+The size, profile and pixel format are not in the table, because the stream itself tells them. `process` measures the other fields of the lock:
+
+| Generated fields | Calculation |
+|---|---|
+| `frames` | Pictures that ffprobe decodes. Blank if FFmpeg does not support the stream either |
+| `stream_sha256` | SHA-256 of the prepared stream |
+| `output_sha256` | SHA-256 of what a right decoder returns, for video the visible planes of all pictures in output order. It never comes from our own decoder. Blank where the suite has no pictures, which is allowed only together with `needs` |
+
+To add a stream, write its row and run `process --stream NAME`. It needs FFmpeg and ffprobe and leaves the other rows of the lock as they are. New formats use the same tables with another `codec`.
+
 ## Pick clips for a run
 
 The corpus is meant to grow, so a full split takes longer over time. Name the clips you need for a quick test. `--clip` can be repeated and works in `tracks.py`, `join_quality.py`, `scorecard.py` and `rusty_tracks.py`. `live_delay.py` and `confirm.py` follow the clips in the joined quality table.
@@ -51,10 +104,10 @@ The corpus is meant to grow, so a full split takes longer over time. Name the cl
 ```sh
 B=crates/wmedia_bench
 R=$(mktemp -d)
-uv run --no-sync python "$B/tools/corpus.py" sync --clip shields --clip ducks
-python3 "$B/tools/tracks.py" live quality --preset mac-dev4 --split dev --clip shields --clip ducks \
+uv run --no-sync python "$B/tools/common/corpus.py" sync --clip shields --clip ducks
+python3 "$B/tools/video/enc/tracks.py" live quality --preset mac-dev4 --split dev --clip shields --clip ducks \
   > "$R/live-dev.csv" 2> "$R/live-dev.log"
-python3 "$B/tools/join_quality.py" "$R" --mode live --clip shields --clip ducks
+python3 "$B/tools/video/enc/join_quality.py" "$R" --mode live --clip shields --clip ducks
 ```
 
 To choose by content, list the candidates with `corpus.py report` and its filters, such as `--category camera`. State which clips a result covers. Two pass counts are comparable only if they use the same clips. A partial run cannot certify a whole split.
@@ -63,7 +116,7 @@ To choose by content, list the candidates with `corpus.py report` and its filter
 
 ### Long windows
 
-Seven clips whose names end in `-long` each cover about 16 continuous seconds, enough for eight streaming or four recording intervals. They come from recordings that already have a short clip in dev and do not overlap it. They add 5,200 frames and no new works. The encoder starts and drains once per clip. See the [IDR limits](../research/video/protocols/tracks_protocol.md#keyframe-intervals).
+Seven clips whose names end in `-long` each cover about 16 continuous seconds, enough for eight streaming or four recording intervals. They come from recordings that already have a short clip in dev and do not overlap it. They add 5,200 frames and no new works. The encoder starts and drains once per clip. See the [IDR limits](../research/video/enc/protocols/tracks_protocol.md#keyframe-intervals).
 
 | Native fps | Frames per window | Clips |
 |---|---:|---|
@@ -104,25 +157,25 @@ There is no game recording with lossless sound yet. The loud film scenes stand i
 
 ## Selection and isolation
 
-The [frozen comparison](../research/video/mac/acceptance.md#what-the-held-out-set-showed) used the eight validation inputs once for ZeroLatency and Live. Use archived measurements for review. Keep the six final test inputs sealed until Recording iteration is complete. For new experiments, restrict media operations to `--split dev` or `--split regression`.
+The [frozen comparison](../research/video/enc/mac/acceptance.md#what-the-held-out-set-showed) used the eight validation inputs once for ZeroLatency and Live. Use archived measurements for review. Keep the six final test inputs sealed until Recording iteration is complete. For new experiments, restrict media operations to `--split dev` or `--split regression`.
 
 | Split | Sources | Use |
 |---|---|---|
-| regression | Foreman, SuperTux and wiki editing at two sizes, plus two YouTube works at two sizes | Tune and preserve the [original six input gates](../research/video/protocols/regression_inputs.md). Report platform renditions separately |
+| regression | Foreman, SuperTux and wiki editing at two sizes, plus two YouTube works at two sizes | Tune and preserve the [original six input gates](../research/video/enc/protocols/regression_inputs.md). Report platform renditions separately |
 | dev | Games, animation, camera programs, live composites and virtual presenters | Explore algorithms and sweep parameters |
 | validation | DOTA2, Euro Truck Simulator 2, Life, Debugging, MountainBike, TreesAndGrass, Starward, Pukey Goddess Shot Trick | Compare shortlisted policies |
 | test | Minecraft, Witcher 3, Sniper, Spreadsheet, Slides1, WalkingInStreet | Evaluate a fixed release candidate once per holdout version |
 
 Assign each work to one split before selecting recordings or windows. All encoder modes share the assignment. A `content_id` belongs to one `split`. For example, use `minecraft` for Minecraft recordings by different creators. Use one `group_id` per recording, including reuploads, transcodes, windows, crops and other variants. Assign a unique `clip_id` per measurement. The tool checks IDs and identical hashes. Review related works and edited copies manually.
 
-Variants do not increase the independent source count. Report each clip separately, distinguishing native, transformed and platform inputs. Retire a holdout work once its scores inform a decision. Preparation and content analysis never run the encoder under test. The [shortlist](../research/video/protocols/source_shortlist.md) records initial proposals. Use the locked recipe for actual windows.
+Variants do not increase the independent source count. Report each clip separately, distinguishing native, transformed and platform inputs. Retire a holdout work once its scores inform a decision. Preparation and content analysis never run the encoder under test. The [shortlist](../research/video/enc/protocols/source_shortlist.md) records initial proposals. Use the locked recipe for actual windows.
 
 ### Clip length
 
 Choose duration by measurement. The split controls eligibility for tuning independently of duration.
 
 - Keep 120 frames for fixed regressions and quick comparisons (2 s at 60 fps, 4 s at 30 fps). Keep short AOM excerpts intact. Never loop or duplicate frames to reach a duration.
-- For sustained rate control, choose [10–30 continuous seconds](../research/video/protocols/public_inputs.md). Several dev clips contain 600 frames (10 s at 60 fps, 20 s at 30 fps). Run once with `--frames 600`, counting startup and drain once. Longer scene transitions or rate steps can use additional windows in the same split.
+- For sustained rate control, choose [10–30 continuous seconds](../research/video/enc/protocols/public_inputs.md). Several dev clips contain 600 frames (10 s at 60 fps, 20 s at 30 fps). Run once with `--frames 600`, counting startup and drain once. Longer scene transitions or rate steps can use additional windows in the same split.
 - Keep the locked playback rate through encoding and measurement. Use `--format 1280x720@25` for `omuomu` and `--format 1920x1080@30000/1001` for `ikiru` and `quizknock`. Report each duration and cadence separately.
 
 The 600-frame development windows cover driving and Apex highlights by the same presenter (`shaka-driving`, `shaka-apex`), game footage with a virtual presenter (`requiem`) and quiet conversation (`ohka-art`). Keep both SHAKA recordings in development. Reserve `pukey-goddess` for validation with a different presenter and layout.
@@ -150,8 +203,11 @@ Choose `original` for confirmed uncompressed originals, `lossless` for verified 
 | aom | [Archive](https://media.xiph.org/video/aomctc/test_set/) path such as `b1_syn/DOTA2_1920x1080_60_8bit_420.y4m` |
 | youtube | Eleven-character video ID such as `HiV4mL3h-eg` |
 | xiph-film | Soundtrack of an open film on [media.xiph.org](https://media.xiph.org/), such as `sintel/sintel-master-st.flac` |
-| archive | [Internet Archive](https://archive.org/) item and file, FLAC or WAV. Uploaders declare the license, so confirm that the uploader is the artist or label |
+| archive | [Internet Archive](https://archive.org/) item and file, FLAC or WAV for sound, MP4 or MKV for streams. Uploaders declare the license, so confirm that the uploader is the artist or label |
 | vcsl | WAV path in the [Versilian Community Sample Library](https://github.com/sgossner/VCSL), pinned to one commit |
+| itu | Archive of the [H.264.1 suite](https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/) such as `AVCv1/AUD_MW_E.zip`. For streams |
+| blender | Path on [download.blender.org](https://download.blender.org/) below `demo/movies/`. For streams |
+| jellyfin | File in the [Jellyfish mirror](https://repo.jellyfin.org/archive/jellyfish/media/) such as `jellyfish-40-mbps-hd-h264.mkv`. For streams |
 
 Commons titles may also end in `.flac` or `.wav`.
 
@@ -185,10 +241,10 @@ Fields for a missing picture or missing sound stay blank.
 
 Analyze the final encoder input using unexpanded luma code values. SI/TI follow the [FFmpeg filter](https://ffmpeg.org/ffmpeg-filters.html#siti) implementation, informed by [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications). Use these descriptors for selection and interpret different resolutions and frame rates separately.
 
-[tracks.py](../research/video/protocols/public_inputs.md#measuring-supplemental-inputs) requires at least 41 frames. All three modes support `--format WIDTHxHEIGHT@FPS` with an integer or exact fraction and the locked `--frames` count. Rebuild the OpenH264 wrapper for native ZeroLatency runs. Bare heights retain the original six-input protocol.
+[tracks.py](../research/video/enc/protocols/public_inputs.md#measuring-supplemental-inputs) requires at least 41 frames. All three modes support `--format WIDTHxHEIGHT@FPS` with an integer or exact fraction and the locked `--frames` count. Rebuild the OpenH264 wrapper for native ZeroLatency runs. Bare heights retain the original six-input protocol.
 
-For a [full development sweep](../research/video/mac/acceptance.md#history), use `--split dev` in place of filenames, geometry and frame counts. The driver reads the lock, checks each prepared pixel hash and uses the exact rate and length. It never downloads media. Set `--root` or `WMEDIA_CORPUS_DIR` to use a custom cache. With `--keep-going`, point failures are written to stderr and the command returns a nonzero status after the sweep.
+For a [full development sweep](../research/video/enc/mac/acceptance.md#history), use `--split dev` in place of filenames, geometry and frame counts. The driver reads the lock, checks each prepared pixel hash and uses the exact rate and length. It never downloads media. Set `--root` or `WMEDIA_CORPUS_DIR` to use a custom cache. With `--keep-going`, point failures are written to stderr and the command returns a nonzero status after the sweep.
 
 ```sh
-uv run python crates/wmedia_bench/tools/tracks.py live quality --split dev --tools aq-tree-b-rdo-angles --keep-going > live.csv 2> live.log
+uv run python crates/wmedia_bench/tools/video/enc/tracks.py live quality --split dev --tools aq-tree-b-rdo-angles --keep-going > live.csv 2> live.log
 ```

@@ -4,7 +4,7 @@ use wmedia_h264_enc::{EncodingMode, SearchTuning};
 
 // The file is flat enough to read line by line without a JSON dependency.
 fn entries(mode: &str) -> Vec<(String, String)> {
-    let text = include_str!("../presets/mac-dev4.json");
+    let text = include_str!("../presets/video/enc/h264/mac-dev4.json");
     let start = text.find(&format!("\"{mode}\": {{")).unwrap();
     text[start..]
         .lines()
@@ -44,7 +44,9 @@ fn preset_file_matches_the_library_defaults() {
         // The settings are printed before encoding, which needs `rayon`.
         let out = cmd
             .current_dir(&dir)
-            .args(["--track", name, &tools, point, "64x64@30", "1", "in.yuv"])
+            .args([
+                "enc", "h264", "track", name, &tools, point, "64x64@30", "1", "in.yuv",
+            ])
             .output()
             .unwrap();
         let log = String::from_utf8_lossy(&out.stderr);

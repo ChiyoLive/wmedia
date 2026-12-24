@@ -4,7 +4,7 @@ use super::{
     PictureKind, QpMap, RateMode, Report, Slices, Statistics, Status,
     api::{Handle, call},
     config::raw_format,
-    surface::{Event, HostBuffer, Listener, OutputSlot, Target, Textures, fence, with_event},
+    surface::{Event, HostBuffer, OutputSlot, Target, Textures, fence, with_event},
     sys,
 };
 use crate::d3d::{self, Device, Texture, TextureId};
@@ -16,8 +16,8 @@ use std::{
 };
 use windows::{Win32::Graphics::Direct3D12::ID3D12Fence, core::Interface as _};
 use wmedia_core::{
-    Bytes, Chroma, Codec, CodecParameters, FramingId, Output, Packet, PacketFlags, PacketTiming,
-    Rounding, Session, StreamDesc, SubmitError, TimeBase, Video,
+    Bytes, Chroma, Codec, CodecParameters, FramingId, Listener, Output, Packet, PacketFlags,
+    PacketTiming, Rounding, Session, StreamDesc, SubmitError, TimeBase, Video,
 };
 use wmedia_h264::H264;
 

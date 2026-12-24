@@ -1,9 +1,10 @@
 //! Deterministic live-control and local-motion diagnostic.
 //! Run with a fresh output directory. See the benchmark README for decoding.
+use clap::Parser;
 use std::{
-    env,
     fs::{self, File},
     io::{BufWriter, Write},
+    num::NonZeroU8,
     path::PathBuf,
     time::Instant,
 };
@@ -25,16 +26,18 @@ fn texture(x: usize, y: usize) -> u8 {
     }
 }
 
+/// Encode local motion, cuts and bitrate changes, and keep the reconstruction
+#[derive(Parser)]
+struct Args {
+    /// Directory for the results. It must not exist
+    #[arg(value_name = "NEW_DIR")]
+    dir: PathBuf,
+    /// High profile with this number of slices
+    slices: Option<NonZeroU8>,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = PathBuf::from(
-        env::args_os()
-            .nth(1)
-            .ok_or("expected a new output directory")?,
-    );
-    let slices = env::args_os()
-        .nth(2)
-        .map(|v| v.to_str().unwrap_or("").parse::<std::num::NonZeroU8>())
-        .transpose()?;
+    let Args { dir, slices } = Args::parse();
     fs::create_dir(&dir)?;
     let size = Video {
         width: (W as u32).try_into()?,
@@ -70,7 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         if let Some(count) = slices {
             config.profile = Profile::High;
-            (_, config.tools) = wmedia_bench::coding_tools("aq").unwrap();
+            (_, config.tools) = wmedia_bench::video::enc::h264::coding_tools("aq").unwrap();
             config.slices = count.get();
         }
         let mut encoder = H264Encoder::new(config, size, tb, tb)?;

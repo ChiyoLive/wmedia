@@ -1,7 +1,9 @@
 //! H.264 motion, transform and filtering kernels.
 
+mod blocks;
 mod motion;
 mod transform8;
+pub use blocks::BlockFns;
 pub use motion::{Chroma8, DspFns, Luma16, Plane8, Quant4, Sampling};
 pub use transform8::inverse8;
 
@@ -153,11 +155,21 @@ const LIMITS: [[i32; 36]; 5] = [
 /// Zero slice offsets. QP outside 16..=51 or strength outside 1..=4 is a no-op.
 #[inline]
 pub fn deblock(line: &mut [u8; 8], qp: u8, strength: u8, chroma: bool) {
-    if !(16..=51).contains(&qp) || !(1..=4).contains(&strength) {
+    filter_line(line, [qp; 2], strength, chroma);
+}
+
+// Alpha and beta for indexA and indexB, both from 16 to 51.
+#[inline]
+fn thresholds(at: [u8; 2]) -> [i32; 2] {
+    [0, 1].map(|i| LIMITS[i][usize::from(at[i] - 16)])
+}
+
+#[inline]
+fn filter_line(line: &mut [u8; 8], at: [u8; 2], strength: u8, chroma: bool) {
+    if at.iter().any(|i| !(16..=51).contains(i)) || !(1..=4).contains(&strength) {
         return;
     }
-    let i = usize::from(qp - 16);
-    let (alpha, beta) = (LIMITS[0][i], LIMITS[1][i]);
+    let [alpha, beta] = thresholds(at);
     let [p3, p2, p1, p, q, q1, q2, q3] = line.map(i32::from);
     if (p - q).abs() >= alpha || (p - p1).abs() >= beta || (q - q1).abs() >= beta {
         return;
@@ -181,7 +193,7 @@ pub fn deblock(line: &mut [u8; 8], qp: u8, strength: u8, chroma: bool) {
             line[4] = ((2 * q1 + q + p1 + 2) >> 2) as u8;
         }
     } else {
-        let tc0 = LIMITS[usize::from(strength) + 1][i];
+        let tc0 = LIMITS[usize::from(strength) + 1][usize::from(at[0] - 16)];
         let tc = tc0 + i32::from(chroma) + i32::from(ap) + i32::from(aq);
         let delta = (((q - p) * 4 + p1 - q1 + 4) >> 3).clamp(-tc, tc);
         line[3] = (p + delta).clamp(0, 255) as u8;

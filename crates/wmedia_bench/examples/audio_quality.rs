@@ -1,9 +1,19 @@
 //! Noise-to-mask ratios of decoded audio, aligned automatically.
-//!
-//! `audio_quality ORIGINAL RATE CHANNELS DECODED...` reads interleaved
-//! little-endian f32 files and prints one CSV row per decoded file.
+use clap::Parser;
 use std::{env, error::Error, fs};
 use wmedia_bench::audio::ear;
+
+/// Print the noise-to-mask ratios of decoded audio as CSV. All files hold
+/// interleaved little-endian f32 samples
+#[derive(Parser)]
+struct Args {
+    original: String,
+    /// Samples per second
+    rate: u32,
+    channels: usize,
+    #[arg(required = true)]
+    decoded: Vec<String>,
+}
 
 fn channels(path: &str, n: usize) -> std::io::Result<Vec<Vec<f32>>> {
     let data = fs::read(path)?;
@@ -19,14 +29,15 @@ fn channels(path: &str, n: usize) -> std::io::Result<Vec<Vec<f32>>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let [original, rate, n, decoded @ ..] = &args[..] else {
-        return Err("expected ORIGINAL RATE CHANNELS DECODED...".into());
-    };
-    let (rate, n) = (rate.parse()?, n.parse()?);
-    let x = channels(original, n)?;
+    let Args {
+        original,
+        rate,
+        channels: n,
+        decoded,
+    } = Args::parse();
+    let x = channels(&original, n)?;
     println!("file,delay,total,typical,worst5,disturbed,transient_total,transient_worst5");
-    for path in decoded {
+    for path in &decoded {
         let y = channels(path, n)?;
         let delay = ear::delay(&x[0], &y[0], 4096);
         let mean = |size| {
