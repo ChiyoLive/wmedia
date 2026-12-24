@@ -159,6 +159,26 @@ fn every_interpolation_phase_at_borders_and_interior() {
 }
 
 #[test]
+fn luma8_matches_six_tap_lattice_with_and_without_wide_padding() {
+    let data: Vec<_> = (0..LEN).map(|i| ((i * 193) ^ (i * i / 3)) as u8).collect();
+    let reference = view(&data, STRIDE, SIDE, SIDE);
+    // At x=4 a full 21-byte filter row just fits. At x=12 only the
+    // 13-byte footprint fits. Both touch the short final row at y=12.
+    for (x, y) in [(0, 0), (2, 2), (4, 12), (5, 6), (12, 12), (15, 15)] {
+        for phase in 0..16 {
+            let a = 4 * x + phase % 4;
+            let b = 4 * y + phase / 4;
+            let expected = std::array::from_fn(|j| {
+                std::array::from_fn(|i| luma(&data, a + 4 * i, b + 4 * j) as u8)
+            });
+            for dsp in [DspFns::scalar(), DspFns::detect()] {
+                assert_eq!(dsp.luma_8x8(reference, [a, b]), Some(expected));
+            }
+        }
+    }
+}
+
+#[test]
 fn chroma_dc_is_unrounded_and_only_ac_sets_the_mask() {
     let pred = [[128; 8]; 8];
     let q = wmedia_dsp::h264::Quant4::new([13107, 8066, 5243], 15).unwrap();

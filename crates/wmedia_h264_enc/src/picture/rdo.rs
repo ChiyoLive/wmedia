@@ -123,25 +123,34 @@ impl Picture {
 
 impl Component {
     fn structural_distortion(&self, src: Plane<'_>, x: usize, y: usize, strength: u8) -> u32 {
+        use wmedia_dsp::h264::Plane8;
+        let (width, height) = (16.min(self.width - x), 16.min(self.height - y));
+        let input = Plane8::new(
+            Plane {
+                data: &src.data[y * src.stride + x..],
+                stride: src.stride,
+            },
+            width,
+            height,
+        )
+        .unwrap();
+        let recon = Plane8::new(
+            Plane {
+                data: &self.pixels[y * self.stride + x..],
+                stride: self.stride,
+            },
+            width,
+            height,
+        )
+        .unwrap();
+        let moments = self.dsp.quadrant_moments(input, recon).unwrap();
         let mut cost = 0;
-        for top in (y..(y + 16).min(self.height)).step_by(8) {
-            for left in (x..(x + 16).min(self.width)).step_by(8) {
-                let w = 8.min(self.width - left);
-                let h = 8.min(self.height - top);
+        for top in (0..height).step_by(8) {
+            for left in (0..width).step_by(8) {
+                let w = 8.min(width - left);
+                let h = 8.min(height - top);
                 let n = (w * h) as u32;
-                let (mut a, mut b, mut aa, mut bb, mut sse) = (0u32, 0u32, 0u32, 0u32, 0u32);
-                for j in top..top + h {
-                    let input = &src.data[j * src.stride + left..][..w];
-                    let recon = &self.pixels[j * self.stride + left..][..w];
-                    for (&s, &r) in input.iter().zip(recon) {
-                        let (s, r) = (u32::from(s), u32::from(r));
-                        a += s;
-                        b += r;
-                        aa += s * s;
-                        bb += r * r;
-                        sse += s.abs_diff(r).pow(2);
-                    }
-                }
+                let [a, b, aa, bb, sse] = moments[top / 8 * 2 + left / 8];
                 // The contrast/structure part of SSIM penalizes AC error
                 // relative to the sum of both variances. Normalize to SSE
                 // at equal contrast. Keep the mean error at its SSE price.
