@@ -15,7 +15,12 @@ mod slice;
 
 use decoder::{Pipeline, Unit};
 use job::Runner;
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::Arc,
+    task::Waker,
+    time::{Duration, Instant},
+};
 use wmedia_core::{
     Codec, Decoder, Frame, Output, Packet, Session, StreamDesc, SubmitError, Threads, Timestamp,
     Video, Yuv420p,
@@ -76,9 +81,11 @@ pub struct H264DecoderConfig {
 /// chroma.
 ///
 /// Each packet holds one access unit, in the framing that its stream
-/// description names. A picture is available as soon as no later one can come
-/// before it in display order. With a thread pool it can come up to
-/// `threads.pictures` packets later.
+/// description names. A picture is available as soon as it is decoded and no
+/// later one can come before it in display order. With a thread pool no call
+/// blocks. [receive](Decoder::receive) returns [Pending](Output::Pending)
+/// while threads work on the next picture. Then send more packets, call
+/// [wait](Self::wait) or let the waker tell about progress.
 pub struct H264Decoder {
     stream: Option<Arc<StreamDesc<Video>>>,
     // Bytes per length field, or none for start codes.
@@ -105,6 +112,7 @@ impl H264Decoder {
         let runner = Runner {
             #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
             pool: config.threads.pool.filter(|_| depth > 0),
+            listener: Arc::default(),
         };
         Self {
             stream: None,
@@ -112,6 +120,23 @@ impl H264Decoder {
             pipeline: Pipeline::new(runner, depth),
             finished: false,
         }
+    }
+
+    /// Block until the next frame is ready. Returns false when the time is
+    /// over, or at once when the decoder needs more input or has ended.
+    ///
+    /// A thread of the decoder's own pool has to use this instead of a waker,
+    /// because it helps with the work meanwhile.
+    pub fn wait(&self, limit: Duration) -> bool {
+        let mut start = None;
+        while let Some(picture) = self.pipeline.pending() {
+            let start = start.get_or_insert_with(Instant::now);
+            let left = limit.saturating_sub(start.elapsed());
+            if !self.pipeline.wait(picture, left) {
+                return false;
+            }
+        }
+        self.pipeline.is_ready()
     }
 
     fn configure(&mut self, stream: &Arc<StreamDesc<Video>>) -> Result<(), Error> {
@@ -171,13 +196,17 @@ impl Session for H264Decoder {
         self.finished = false;
         Ok(())
     }
+    fn set_waker(&mut self, waker: &Waker) {
+        self.pipeline.listen(waker);
+    }
 }
 
 impl Decoder for H264Decoder {
     type Media = Video;
     type Frame = Frame<Yuv420p>;
-    /// Decode one access unit. Returns [Full](SubmitError::Full) while more
-    /// frames wait to be received than pictures are decoded at once.
+    /// Decode one access unit. Returns [Full](SubmitError::Full) while
+    /// threads work on as many pictures as allowed, or more frames than that
+    /// wait to be received.
     fn send(&mut self, packet: Packet<Video>) -> Result<(), SubmitError<Packet<Video>, Error>> {
         if self.finished {
             return Err(SubmitError::Finished(packet));
@@ -195,15 +224,18 @@ impl Decoder for H264Decoder {
         }
     }
     fn receive(&mut self) -> Result<Output<Frame<Yuv420p>>, Error> {
-        while let Some(picture) = self.pipeline.receive(self.finished) {
+        while self.pipeline.pending().is_none() {
+            let Some(picture) = self.pipeline.receive() else {
+                return Ok(if self.finished {
+                    Output::End
+                } else {
+                    Output::NeedInput
+                });
+            };
             if let Some(frame) = picture.frame() {
                 return Ok(Output::Ready(frame));
             }
         }
-        Ok(if self.finished {
-            Output::End
-        } else {
-            Output::NeedInput
-        })
+        Ok(Output::Pending)
     }
 }

@@ -397,7 +397,7 @@ pub trait Encoder: Session {
 | `Full(input)` | Keep the original input, drain or await capacity and retry. A synchronous backend must allow progress on at least one side |
 | `Finished` / `Unsupported` / `Failed` | Recover the rejected input and handle closure, incompatible input or submission failure |
 | `Ready(item)` / `NeedInput` | Consume output and keep receiving, or submit more input |
-| `Pending` | Wait for an external callback. Register or replace a waker via `set_waker` before polling. The backend wakes it on progress, error or completion. Browser callers yield to the event loop |
+| `Pending` | Threads or a device still work on the next item. Send more input until `Full`, or wait. Register or replace a waker via `set_waker` before polling. The backend wakes it on progress, error or completion. Sessions that can be pending also have a `wait` with a time limit. Browser callers yield to the event loop |
 | `End` | All accepted inputs have drained. Repeated receives return `End` |
 
 `finish()` idempotently closes input. Continue receiving until `End` without further input requests. `reset()` discards queued data and isolates stale callbacks for seeks or restarts. Stopping one recording finishes only its mux while other consumers still use the shared encoder.

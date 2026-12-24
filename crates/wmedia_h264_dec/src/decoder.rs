@@ -7,6 +7,8 @@ use crate::{
 use std::{
     collections::VecDeque,
     sync::{Arc, atomic::Ordering},
+    task::Waker,
+    time::Duration,
 };
 use wmedia_core::Timestamp;
 use wmedia_dsp::h264::{BlockFns, DspFns};
@@ -296,7 +298,8 @@ impl Pipeline {
         let Some(current) = self.current.take() else {
             return;
         };
-        while self.incomplete() > self.depth.saturating_sub(1) {
+        // Only a damaged packet can have more pictures than there is room for.
+        while self.busy() {
             self.resolve();
         }
         let layout = self.pool.layout();
@@ -344,7 +347,7 @@ impl Pipeline {
         let Some(running) = self.running.pop_front() else {
             return;
         };
-        self.runner.wait(&running.picture);
+        self.runner.wait(&running.picture, Duration::MAX);
         let outcome = running.picture.outcome().unwrap_or_default();
         if running.repaired_at.is_some() {
             self.repaired = running.repaired_at;
@@ -366,31 +369,59 @@ impl Pipeline {
         running.picture.damaged.store(damaged, Ordering::Relaxed);
     }
 
-    /// Whether pictures have to be received before more can be decoded.
+    /// Whether pictures have to be received or completed before more can be
+    /// decoded.
     pub fn full(&self) -> bool {
-        self.ready.len() > self.depth
+        self.ready.len() > self.depth || self.busy()
     }
 
-    /// The next picture in display order. Waits for it if the queue is full
-    /// or if `all` pictures are wanted.
-    pub fn receive(&mut self, all: bool) -> Option<Arc<Picture>> {
-        let wait = all || self.full();
-        let next = self.ready.front()?;
-        // Damage passes from picture to picture in decoding order.
-        let position = self
-            .running
-            .iter()
-            .position(|r| Arc::ptr_eq(&r.picture, next));
-        if let Some(at) = position {
-            let known = |r: &Running| r.picture.is_complete();
-            if !wait && !self.running.iter().take(at + 1).all(known) {
-                return None;
+    // As many pictures are incomplete as there may be.
+    fn busy(&self) -> bool {
+        self.incomplete() >= self.depth.max(1)
+    }
+
+    /// The incomplete picture that the application has to wait for, if there
+    /// is one.
+    pub fn pending(&self) -> Option<&Picture> {
+        let blocking = match self.ready.front() {
+            // Damage passes from picture to picture in decoding order.
+            Some(next) => {
+                let is_next = |r: &Running| Arc::ptr_eq(&r.picture, next);
+                self.running.iter().position(is_next).map_or(0, |at| at + 1)
             }
+            None if self.busy() => self.running.len(),
+            None => 0,
+        };
+        let mut pictures = self.running.iter().take(blocking).map(|r| &*r.picture);
+        pictures.find(|p| !p.is_complete())
+    }
+
+    /// Wait for a picture. Returns false when the time is over.
+    pub fn wait(&self, picture: &Picture, limit: Duration) -> bool {
+        self.runner.wait(picture, limit)
+    }
+
+    /// Whether [receive](Self::receive) has a picture.
+    pub fn is_ready(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
+    /// The next picture in display order. Does not block if none is
+    /// [pending](Self::pending).
+    pub fn receive(&mut self) -> Option<Arc<Picture>> {
+        let next = self.ready.pop_front()?;
+        let is_next = |r: &Running| Arc::ptr_eq(&r.picture, &next);
+        if let Some(at) = self.running.iter().position(is_next) {
             for _ in 0..=at {
                 self.resolve();
             }
         }
-        self.ready.pop_front()
+        Some(next)
+    }
+
+    /// Call this waker whenever a thread completes a picture.
+    pub fn listen(&self, waker: &Waker) {
+        self.runner.listener.set(waker);
     }
 
     /// Complete the last picture and queue everything.

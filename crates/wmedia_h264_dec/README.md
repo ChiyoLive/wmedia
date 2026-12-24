@@ -36,7 +36,7 @@ fn count(packets: impl IntoIterator<Item = Packet<Video>>) -> Result<usize, Erro
 
 Each packet holds one access unit, either as Annex B or length-prefixed with an `avcC` record in the stream description. `wmedia_h264::AccessUnits` splits a raw stream into such packets. Parameter sets may come from the description or from the packets, and the picture size can change at any keyframe.
 
-Frames come in display order as `Frame<Yuv420p>`. The decoder returns a picture as soon as the stream guarantees that no later one precedes it, so streams without reordering have no delay. The pixels are those of the decoded picture without a copy. A frame that the application holds keeps its memory. `send` returns `Full` while frames wait to be received.
+Frames come in display order as `Frame<Yuv420p>`. The decoder returns a picture as soon as the stream guarantees that no later one precedes it, so streams without reordering have no delay. The pixels are those of the decoded picture without a copy. A frame that the application holds keeps its memory. `send` returns `Full` while frames wait to be received or all threads are busy.
 
 Decoding starts at an IDR picture, a recovery point, a packet with `random_access` set or an I picture. Earlier packets are skipped without an error. `reset` drops all pictures but keeps the parameter sets, for example to seek.
 
@@ -48,7 +48,27 @@ Losses do not stop the decoder. Missing macroblocks repeat the last picture. `Fr
 
 Without a thread pool everything runs on the calling thread. With the `rayon` feature, set `threads` in `H264DecoderConfig` to `Threads::pool(pool)` to decode several pictures at once. By default there is one for each thread, up to 16. `threads.pictures` sets another number, and zero decodes on the calling thread. The frames are the same for every setting.
 
-A picture waits until the rows that it refers to are ready. Meanwhile its thread takes other work, so sessions can share a small pool, and a caller inside that pool cannot block itself. The cost is latency: `receive` returns `NeedInput` while a picture is unfinished, so a frame can arrive up to `threads.pictures` packets later. Decode live streams with few pictures at once.
+With a pool no call blocks. `receive` returns `Pending` while threads work on the next frame. Then send more packets until `send` returns `Full`, and wait for progress with the waker of `set_waker` or with `H264Decoder::wait`. NVENC sessions work the same way. For a live stream wait at once, so that the frame does not have to wait for the next packet. After `finish`, receive until `End`.
+
+```rust
+use std::time::Duration;
+use wmedia_core::{Decoder, Output, Packet, Video};
+use wmedia_h264_dec::{Error, H264Decoder};
+
+/// Decode a packet of a live stream and show its frames as soon as possible.
+fn show(decoder: &mut H264Decoder, packet: Packet<Video>) -> Result<(), Error> {
+    decoder.send(packet).expect("all earlier frames were received");
+    loop {
+        match decoder.receive()? {
+            Output::Ready(frame) => println!("{:?}", frame.pts),
+            Output::Pending => _ = decoder.wait(Duration::from_secs(1)),
+            Output::NeedInput | Output::End => return Ok(()),
+        }
+    }
+}
+```
+
+A picture waits until the rows that it refers to are ready. Meanwhile its thread takes other work, so sessions can share a small pool. A thread of that pool may call the decoder too, but has to use `wait` instead of a waker, because it helps with the work.
 
 ## Conformance
 

@@ -5,9 +5,12 @@ use crate::{
     macroblock::{Syntax, Vector},
     slice::NO_SLOT,
 };
-use std::sync::{
-    Arc, Condvar, Mutex, MutexGuard, PoisonError,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 use wmedia_core::{
     AnyFrame, Bytes, ColorTags, Frame, PixelFormat, SharedPlane, Timestamp, Video, Yuv420p,
@@ -324,11 +327,13 @@ impl Picture {
         lock(&self.progress).outcome.is_some()
     }
 
-    /// Block until the picture is complete.
-    pub fn wait(&self) {
+    /// Block until the picture is complete or the time is over.
+    pub fn wait(&self, limit: Duration) -> bool {
         let guard = lock(&self.progress);
         let unfinished = |p: &mut Progress| p.outcome.is_none();
-        drop(self.complete.wait_while(guard, unfinished));
+        let result = self.complete.wait_timeout_while(guard, limit, unfinished);
+        let (progress, _) = result.unwrap_or_else(PoisonError::into_inner);
+        progress.outcome.is_some()
     }
 
     /// The visible part without a copy.

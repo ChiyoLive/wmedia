@@ -1,12 +1,7 @@
 //! Driver resources: completion events, output buffers and registered textures.
 use super::{Error, api::Handle, api::call, config::raw_format, sys};
 use crate::d3d::{self, Device, Texture, TextureId, failed};
-use std::{
-    ffi::c_void,
-    sync::{Arc, Mutex, PoisonError},
-    task::Waker,
-    time::Duration,
-};
+use std::{ffi::c_void, sync::Arc, time::Duration};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
@@ -27,35 +22,7 @@ use windows::{
     },
     core::Interface as _,
 };
-use wmedia_core::{AnyFrame, PixelFormat, Plane};
-
-/// Listener shared with callbacks on the Windows thread pool.
-#[derive(Default)]
-pub(crate) struct Listener(Mutex<Option<Waker>>);
-
-impl Listener {
-    pub fn set(&self, waker: &Waker) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker.clone());
-    }
-
-    pub fn is_set(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
-    }
-
-    fn wake(&self) {
-        let waker = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
+use wmedia_core::{AnyFrame, Listener, PixelFormat, Plane};
 
 unsafe extern "system" fn completed(context: *mut c_void, _: bool) {
     // SAFETY: Event keeps the listener alive until its wait is unregistered,

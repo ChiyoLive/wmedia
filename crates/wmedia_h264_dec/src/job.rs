@@ -10,11 +10,14 @@ use crate::{
     reconstruct::{Target, conceal_row, reconstruct_row},
     slice::{NO_SLOT, Slice},
 };
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+use std::time::Instant;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
+    time::Duration,
 };
-use wmedia_core::Bytes;
+use wmedia_core::{Bytes, Listener};
 use wmedia_dsp::h264::{BlockFns, DspFns};
 use wmedia_h264::{SliceKind, bits::BitReader};
 
@@ -23,6 +26,7 @@ use wmedia_h264::{SliceKind, bits::BitReader};
 pub(crate) struct Runner {
     #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
     pub pool: Option<Arc<rayon_core::ThreadPool>>,
+    pub listener: Arc<Listener>,
 }
 
 impl Runner {
@@ -35,18 +39,32 @@ impl Runner {
         job.drive();
     }
 
-    /// Wait for a picture. A thread of the pool helps with the work.
-    pub fn wait(&self, picture: &Picture) {
+    /// Wait for a picture, but not longer than the limit. A thread of the
+    /// pool helps with the work.
+    pub fn wait(&self, picture: &Picture, limit: Duration) -> bool {
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         if let Some(pool) = &self.pool
             && pool.current_thread_index().is_some()
         {
+            let start = Instant::now();
             while !picture.is_complete() {
+                if start.elapsed() >= limit {
+                    return false;
+                }
                 rayon_core::yield_now();
             }
-            return;
+            return true;
         }
-        picture.wait();
+        picture.wait(limit)
+    }
+
+    /// Tell the application that a picture is complete. Without a pool it is
+    /// in a call of the decoder and sees that itself.
+    fn notify(&self) {
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        if self.pool.is_some() {
+            self.listener.wake();
+        }
     }
 }
 
@@ -130,6 +148,7 @@ impl Job {
         let syntax = std::mem::take(&mut self.syntax);
         self.picture.finish(outcome, syntax);
         self.wake();
+        self.runner.notify();
     }
 
     fn wake(&self) {

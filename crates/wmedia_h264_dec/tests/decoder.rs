@@ -1,5 +1,5 @@
 //! Streams of the workspace encoder, intact and damaged.
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use wmedia_core::{
     Bytes, CodecId, Decoder, Encoder, Frame, FramePool, Output, Packet, Session, StreamDesc,
     SubmitError, TimeBase, Video, Yuv420p,
@@ -101,6 +101,39 @@ fn configurations() -> Vec<H264Config> {
     vec![low, main, high]
 }
 
+/// Send a packet and receive all frames that are ready. Waits for room.
+fn send(
+    decoder: &mut H264Decoder,
+    mut packet: Packet<Video>,
+) -> Result<Vec<Frame<Yuv420p>>, Error> {
+    let mut frames = Vec::new();
+    loop {
+        let result = decoder.send(packet);
+        frames.extend(receive(decoder));
+        match result {
+            Ok(()) => return Ok(frames),
+            Err(SubmitError::Full(rejected)) => packet = rejected,
+            Err(SubmitError::Failed(_, error)) => return Err(error),
+            Err(error) => panic!("{error:?}"),
+        }
+        decoder.wait(Duration::MAX);
+    }
+}
+
+/// Receive all frames up to the end.
+fn finish(decoder: &mut H264Decoder) -> Vec<Frame<Yuv420p>> {
+    decoder.finish().unwrap();
+    let mut frames = Vec::new();
+    loop {
+        match decoder.receive().unwrap() {
+            Output::Ready(frame) => frames.push(frame),
+            Output::Pending => _ = decoder.wait(Duration::MAX),
+            Output::End => return frames,
+            Output::NeedInput => panic!("input is closed"),
+        }
+    }
+}
+
 /// Receive everything that is ready.
 fn receive(decoder: &mut H264Decoder) -> Vec<Frame<Yuv420p>> {
     let mut frames = Vec::new();
@@ -120,11 +153,9 @@ fn decode_with(
 ) -> Vec<Frame<Yuv420p>> {
     let mut frames = Vec::new();
     for packet in packets {
-        decoder.send(packet).unwrap();
-        frames.extend(receive(&mut decoder));
+        frames.extend(send(&mut decoder, packet).unwrap());
     }
-    decoder.finish().unwrap();
-    frames.extend(receive(&mut decoder));
+    frames.extend(finish(&mut decoder));
     assert!(matches!(decoder.receive(), Ok(Output::End)));
     frames
 }
@@ -336,6 +367,10 @@ fn random_damage_never_stops_the_decoder() {
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
 mod threads {
     use super::*;
+    use std::{
+        sync::{Mutex, mpsc},
+        task::{Wake, Waker},
+    };
     use wmedia_core::Threads;
     use wmedia_h264_dec::H264DecoderConfig;
 
@@ -397,11 +432,9 @@ mod threads {
                 let run = |mut decoder: H264Decoder| {
                     let mut frames = Vec::new();
                     for packet in &packets {
-                        let _ = decoder.send(packet.clone());
-                        frames.extend(receive(&mut decoder));
+                        frames.extend(send(&mut decoder, packet.clone()).unwrap_or_default());
                     }
-                    decoder.finish().unwrap();
-                    frames.extend(receive(&mut decoder));
+                    frames.extend(finish(&mut decoder));
                     frames
                 };
                 let expected = run(H264Decoder::default());
@@ -428,5 +461,55 @@ mod threads {
         decoder.send(clip.packets[0].clone()).unwrap();
         decoder.send(clip.packets[1].clone()).unwrap();
         drop(decoder);
+    }
+
+    struct Bell(Mutex<mpsc::Sender<()>>);
+
+    impl Wake for Bell {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.lock().unwrap().send(());
+        }
+    }
+
+    #[test]
+    fn calls_do_not_block_and_the_waker_tells_about_progress() {
+        const SECONDS: Duration = Duration::from_secs(20);
+        let clip = clip(config(EncodingMode::ZeroLatency), [64, 64], 3);
+        let expected = decode(clip.packets.iter().cloned());
+        let [a, b, c] = <[_; 3]>::try_from(clip.packets).unwrap();
+        // The only thread is busy until told otherwise.
+        let pool = pool(1);
+        let (go, gate) = mpsc::channel::<()>();
+        pool.spawn(move || _ = gate.recv());
+        let mut decoder = decoder(&pool, Some(2));
+        let (bell, rings) = mpsc::channel();
+        decoder.set_waker(&Waker::from(Arc::new(Bell(Mutex::new(bell)))));
+
+        assert!(matches!(decoder.receive(), Ok(Output::NeedInput)));
+        assert!(!decoder.wait(SECONDS), "there is nothing to wait for");
+        decoder.send(a).unwrap();
+        assert!(matches!(decoder.receive(), Ok(Output::Pending)));
+        decoder.send(b).unwrap();
+        let Err(SubmitError::Full(c)) = decoder.send(c) else {
+            panic!("two pictures are in work");
+        };
+        assert!(matches!(decoder.receive(), Ok(Output::Pending)));
+        assert!(!decoder.wait(Duration::from_millis(5)));
+        assert!(rings.try_recv().is_err());
+
+        // Without another packet the frames come as soon as they are done.
+        go.send(()).unwrap();
+        let mut frames = Vec::new();
+        while frames.len() < 2 {
+            rings.recv_timeout(SECONDS).unwrap();
+            frames.extend(receive(&mut decoder));
+        }
+        assert!(matches!(decoder.receive(), Ok(Output::NeedInput)));
+        decoder.send(c).unwrap();
+        decoder.finish().unwrap();
+        assert!(decoder.wait(SECONDS));
+        frames.extend(receive(&mut decoder));
+        assert!(matches!(decoder.receive(), Ok(Output::End)));
+        assert!(same(&frames, &expected));
     }
 }

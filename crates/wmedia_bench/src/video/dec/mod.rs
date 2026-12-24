@@ -15,6 +15,7 @@ use std::{
     ffi::OsString,
     fs::File,
     io::{self, BufWriter, Read, Write},
+    ops::ControlFlow,
     path::Path,
     sync::Arc,
     task::{Wake, Waker},
@@ -119,6 +120,19 @@ struct Report {
 }
 
 impl Report {
+    fn add(&mut self, frame: &impl Picture, submitted: &[Instant]) -> Result<()> {
+        if let Some(pts) = frame.pts() {
+            let packet = pts.ticks as usize;
+            let sent = submitted.get(packet).ok_or("unknown PTS")?;
+            self.latency.push(sent.elapsed());
+            self.delay = self.delay.max(submitted.len() - 1 - packet);
+        }
+        self.frames += 1;
+        self.damaged += usize::from(frame.damaged());
+        self.size = frame.size();
+        Ok(())
+    }
+
     fn percentile(&self, percent: usize) -> f64 {
         let last = self.latency.len().saturating_sub(1);
         let at = (self.latency.len() * percent).div_ceil(100).max(1) - 1;
@@ -166,47 +180,75 @@ impl<C: Codec> Player<C> {
         })
     }
 
-    fn send(&mut self, data: Bytes) -> std::result::Result<(), Rejected<C>> {
-        let ticks = self.submitted.len() as i64;
-        let packet = Packet {
+    fn packet(&self, data: Bytes) -> Packet<Video> {
+        Packet {
             stream: self.stream.clone(),
             data,
             timing: PacketTiming {
-                pts: Some(ticks),
+                pts: Some(self.submitted.len() as i64),
                 ..PacketTiming::default()
             },
             flags: PacketFlags::default(),
-        };
-        self.submitted.push(Instant::now());
-        self.decoder.send(packet)
+        }
     }
 
-    /// Hand out pictures until the decoder needs input. True at the end.
-    fn drain(
+    /// Decode all packets as fast as possible. `failed` gets the errors of
+    /// single packets and may end it early.
+    fn play(
         &mut self,
+        packets: impl IntoIterator<Item = Result<Bytes>>,
         mut picture: impl FnMut(&<C::Decoder as Decoder>::Frame) -> Result<()>,
-    ) -> Result<bool> {
+        mut failed: impl FnMut(&mut Report, C::Error) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        let mut packets = packets.into_iter();
+        let mut waiting = None;
+        let mut finished = false;
         loop {
-            let frame = match self.decoder.receive()? {
-                Output::Ready(frame) => frame,
-                Output::Pending => {
-                    std::thread::park();
+            let pending = match self.decoder.receive()? {
+                Output::Ready(frame) => {
+                    self.report.add(&frame, &self.submitted)?;
+                    picture(&frame)?;
                     continue;
                 }
-                Output::NeedInput => return Ok(false),
-                Output::End => return Ok(true),
+                Output::End => return Ok(()),
+                Output::Pending => true,
+                Output::NeedInput => false,
             };
-            let report = &mut self.report;
-            if let Some(pts) = frame.pts() {
-                let packet = pts.ticks as usize;
-                let sent = self.submitted.get(packet).ok_or("unknown PTS")?;
-                report.latency.push(sent.elapsed());
-                report.delay = report.delay.max(self.submitted.len() - 1 - packet);
+            // Keep the decoder busy also while it works on the next picture.
+            if !finished {
+                let next = match waiting.take() {
+                    Some(packet) => Some(packet),
+                    None => packets.next().transpose()?.map(|data| self.packet(data)),
+                };
+                let Some(packet) = next else {
+                    self.decoder.finish()?;
+                    finished = true;
+                    continue;
+                };
+                let now = Instant::now();
+                match self.decoder.send(packet) {
+                    Err(SubmitError::Full(packet)) if pending => waiting = Some(packet),
+                    result => {
+                        self.submitted.push(now);
+                        match result {
+                            Ok(()) => {}
+                            Err(SubmitError::Failed(_, e)) => {
+                                if failed(&mut self.report, e)?.is_break() {
+                                    return Ok(());
+                                }
+                            }
+                            Err(_) => {
+                                return Err("the decoder needs input, but rejects it".into());
+                            }
+                        }
+                        continue;
+                    }
+                }
             }
-            report.frames += 1;
-            report.damaged += usize::from(frame.damaged());
-            report.size = frame.size();
-            picture(&frame)?;
+            if !pending {
+                return Err("the decoder did not drain".into());
+            }
+            std::thread::park();
         }
     }
 
@@ -217,34 +259,21 @@ impl<C: Codec> Player<C> {
     }
 }
 
-type Rejected<C> = SubmitError<Packet<Video>, <C as Codec>::Error>;
-
 fn decode<C: Codec>(
     path: &Path,
     threads: usize,
-    mut picture: impl FnMut(&<C::Decoder as Decoder>::Frame) -> Result<()>,
+    picture: impl FnMut(&<C::Decoder as Decoder>::Frame) -> Result<()>,
 ) -> Result<Report> {
     let start = Instant::now();
     let mut player = Player::<C>::new(threads)?;
-    for data in C::packets(path)? {
-        player.drain(&mut picture)?;
-        match player.send(data?) {
-            Ok(()) => {}
-            Err(SubmitError::Failed(_, e)) => {
-                let feature = C::unsupported(&e);
-                if feature.is_none() {
-                    return Err(e.into());
-                }
-                player.report.unsupported = feature;
-                return Ok(player.end(start));
-            }
-            Err(_) => return Err("the decoder asked for a packet and rejected it".into()),
+    let packets = C::packets(path)?.map(|data| Ok(data?));
+    player.play(packets, picture, |report, error| {
+        report.unsupported = C::unsupported(&error);
+        match report.unsupported {
+            Some(_) => Ok(ControlFlow::Break(())),
+            None => Err(error.into()),
         }
-    }
-    player.decoder.finish()?;
-    if !player.drain(&mut picture)? {
-        return Err("the decoder did not drain".into());
-    }
+    })?;
     // Only a damaged packet can look like two pictures.
     if player.report.latency.len() != player.report.frames {
         return Err("a picture has no PTS".into());
@@ -299,12 +328,15 @@ fn damage<C: Codec>(stream: &Path, mut seed: u32, threads: usize) -> Result<Repo
     let start = Instant::now();
     let mut player = Player::<C>::new(threads)?;
     let mut bytes = 0;
-    for data in C::packets(stream)? {
-        let mut data = data?.to_vec();
+    let packets = C::packets(stream)?.map_while(|data| {
+        let mut data = match data {
+            Ok(data) => data.to_vec(),
+            Err(e) => return Some(Err(e.into())),
+        };
         bytes += data.len();
         // Enough to reach all tools without running for minutes.
         if bytes > 4 << 20 {
-            break;
+            return None;
         }
         let at = random(data.len());
         match random(8) {
@@ -316,12 +348,10 @@ fn damage<C: Codec>(stream: &Path, mut seed: u32, threads: usize) -> Result<Repo
             3 => data.truncate(at),
             _ => {}
         }
-        // Any error is fine here.
-        let _ = player.send(data.into());
-        player.drain(|_| Ok(()))?;
-    }
-    player.decoder.finish()?;
-    player.drain(|_| Ok(()))?;
+        Some(Ok(data.into()))
+    });
+    // Any error is fine here.
+    player.play(packets, |_| Ok(()), |_, _| Ok(ControlFlow::Continue(())))?;
     Ok(player.end(start))
 }
 

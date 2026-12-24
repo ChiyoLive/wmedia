@@ -1,5 +1,8 @@
 use crate::{Packet, StreamDesc};
-use std::{sync::Arc, task::Waker};
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    task::Waker,
+};
 
 /// A rejected submission always returns ownership of its input.
 #[derive(Debug)]
@@ -19,9 +22,11 @@ pub enum SubmitError<I, E> {
 pub enum Output<T> {
     /// An item is available.
     Ready(T),
-    /// Submit another input or finish.
+    /// Submit another input or finish. There is capacity for it.
     NeedInput,
-    /// Await an external event. Register a waker before polling callback backends.
+    /// Other threads or a device still work on the next item. The session
+    /// wakes its waker on progress. More input can be sent in the meantime,
+    /// until the session returns [Full](SubmitError::Full).
     Pending,
     /// Finished and fully drained.
     End,
@@ -41,6 +46,33 @@ pub trait Session {
     /// Replace the readiness listener. Backends returning Pending must wake it
     /// on progress, including errors and completion. Purely synchronous backends may ignore it.
     fn set_waker(&mut self, _waker: &Waker) {}
+}
+
+/// Holds the waker of a session for the threads that finish its work.
+#[derive(Debug, Default)]
+pub struct Listener(Mutex<Option<Waker>>);
+
+impl Listener {
+    /// Replace the waker.
+    pub fn set(&self, waker: &Waker) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker.clone());
+    }
+
+    /// Whether anybody listens.
+    pub fn is_set(&self) -> bool {
+        let waker = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        waker.is_some()
+    }
+
+    /// Wake the listener, if there is one. It keeps listening.
+    pub fn wake(&self) {
+        let waker = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let waker = waker.clone();
+        // The lock is free again, because waking can run any code.
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
 }
 
 /// Typed encoder. Only a successful send consumes the frame.
