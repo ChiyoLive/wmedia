@@ -3,14 +3,54 @@ from contextlib import redirect_stderr
 import csv
 from io import StringIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
+import sys
+import time
+from tempfile import TemporaryDirectory, TemporaryFile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cpu_load
+import process
 
 
 class LoadTests(unittest.TestCase):
+    def test_other_programs_are_what_is_left(self):
+        cpu = object.__new__(cpu_load.WindowsCpu)
+        self.assertEqual(cpu.background((1, 10, 2), (3, 20, 9)), 1.5)
+        self.assertEqual(cpu.background((1, 10, 2), (3, 20, 13)), 0)
+
+    @unittest.skipUnless(sys.platform in ("darwin", "win32"), "reads the processor")
+    def test_our_own_work_does_not_count(self):
+        cpu = cpu_load.host()
+        start = cpu.read()
+        used = time.process_time()
+        while time.process_time() < used + .2:
+            pass
+        with TemporaryFile() as log:
+            _, child, _ = process.timed([sys.executable, "-c", ""], log)
+        end = cpu.read()
+        self.assertGreaterEqual(end[2] - start[2], .19 + child)
+        self.assertLess(cpu.background(start, end), cpu.cores)
+
+    def test_disturbed_runs_are_repeated(self):
+        results = iter("abcdefgh")
+        with patch.object(cpu_load.time, "sleep") as sleep, redirect_stderr(StringIO()) as err:
+            cpu = Mock(cores=8)
+            # Busy, quiet, disturbed run, quiet, good run.
+            cpu.background.side_effect = [3, .1, 2, .1, .5]
+            self.assertEqual(cpu_load.alone(cpu, lambda: next(results)), "b")
+            self.assertEqual(sleep.call_count, 3)
+            self.assertIn("used 2.0 cores", err.getvalue())
+            cpu.cores = 16
+            cpu.background.side_effect = [1.5, 2]
+            self.assertEqual(cpu_load.alone(cpu, lambda: next(results)), "c")
+            cpu.cores = 8
+            cpu.background.side_effect = [.1, 2] * 5
+            self.assertRaises(cpu_load.BusyHost, cpu_load.alone, cpu, lambda: next(results))
+            cpu.background.side_effect = None
+            cpu.background.return_value = 3
+            self.assertRaises(cpu_load.BusyHost, cpu_load.alone, cpu, self.fail)
+
     def test_tick_wrap_and_process_cpu_subtraction(self):
         cpu = object.__new__(cpu_load.MacCpu)
         cpu.cores = 8
@@ -22,7 +62,7 @@ class LoadTests(unittest.TestCase):
             cpu.background(start, start)
 
     def test_wait_then_discard_all_six_for_a_single_spike(self):
-        with TemporaryDirectory() as tmp, patch.object(cpu_load, "MacCpu") as cpu, \
+        with TemporaryDirectory() as tmp, patch.object(cpu_load, "host") as cpu, \
                 patch.object(cpu_load.time, "sleep") as sleep, redirect_stderr(StringIO()):
             path = Path(tmp) / "load.csv"
             guard = cpu_load.LoadGuard(path)
@@ -39,7 +79,7 @@ class LoadTests(unittest.TestCase):
                 self.assertEqual([r["accepted"] for r in csv.DictReader(log)], ["0", "1"])
 
     def test_never_retry_an_encoder_failure(self):
-        with TemporaryDirectory() as tmp, patch.object(cpu_load, "MacCpu") as cpu, \
+        with TemporaryDirectory() as tmp, patch.object(cpu_load, "host") as cpu, \
                 patch.object(cpu_load.time, "sleep"):
             guard = cpu_load.LoadGuard(Path(tmp) / "load.csv")
             cpu.return_value.background.return_value = 0.0
@@ -51,7 +91,7 @@ class LoadTests(unittest.TestCase):
                 guard.run(("live", "game720", 8000000), fail)
 
     def test_preflight_timeout_and_repeated_group_load_fail_closed(self):
-        with TemporaryDirectory() as tmp, patch.object(cpu_load, "MacCpu") as cpu, \
+        with TemporaryDirectory() as tmp, patch.object(cpu_load, "host") as cpu, \
                 patch.object(cpu_load.time, "sleep"), redirect_stderr(StringIO()):
             path = Path(tmp) / "load.csv"
             guard = cpu_load.LoadGuard(path)

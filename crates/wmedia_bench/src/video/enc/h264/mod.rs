@@ -1,6 +1,8 @@
 //! Drives the H.264 encoder. All reference tools run as separate processes.
 #[cfg(all(windows, target_pointer_width = "64"))]
 mod nvenc;
+mod run;
+mod software;
 mod track;
 
 use crate::{Point, Result, bd_rate};
@@ -650,9 +652,8 @@ pub enum Command {
     /// Compare fixed QP points with x264. FFmpeg decodes and measures every
     /// stream
     Compare(Compare),
-    /// Encode on a GPU and print what it took
-    #[cfg(all(windows, target_pointer_width = "64"))]
-    Run(nvenc::Run),
+    /// Encode in software or on a GPU and print what it took
+    Run(run::Run),
 }
 
 /// Settings of [Command::Compare].
@@ -703,8 +704,7 @@ pub fn run(command: Command) -> Result<()> {
     match command {
         Command::Track(args) => track::track(args),
         Command::Compare(args) => compare(args),
-        #[cfg(all(windows, target_pointer_width = "64"))]
-        Command::Run(args) => nvenc::run(&args),
+        Command::Run(args) => run::run(&args),
     }
 }
 

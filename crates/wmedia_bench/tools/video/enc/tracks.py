@@ -474,7 +474,7 @@ def main():
                             help="diagnostic x264 sweep with --ref 1 --bframes 1 --b-pyramid none")
     parser.add_argument("--no-mbtree", action="store_true",
                         help="measure x264 without MB-tree on development quality runs")
-    parser.add_argument("--load-log", type=Path, help="check macOS background CPU and log attempts")
+    parser.add_argument("--load-log", type=Path, help="check background CPU on macOS or Windows and log attempts")
     parser.add_argument("--point", type=int, help="repeat one confirm group at this bitrate (bps) or CRF")
     args = parser.parse_args()
     if args.ffmpeg_x264 and (args.mode != "live" or args.no_bframes or args.flat_b or args.execution == "machine" or args.no_mbtree):

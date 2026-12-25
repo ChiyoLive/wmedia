@@ -4,7 +4,9 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## 2026-12-25
 
-- New command `wmedia_bench enc h264 run` and new tool `tools/video/enc/encode.py` for NVENC, with the actions `check`, `speed` and `report`.
+- New command `wmedia_bench enc h264 run` and new tool `tools/video/enc/encode.py` for the software encoder and NVENC, with the actions `check`, `speed`, `quality` and `report`.
+- New command `wmedia_bench bd-rate` for curves from stdin.
+- The CPU load log of `tracks.py` also works on Windows.
 - `tools/common/records.py` keeps and compares the results of all tools. The commands and the results of `decode.py` stay the same.
 - `decode.py report` compares each stream, backend and thread count with its own last record. Before it took the record before as a whole, which can be one of another backend. The output says how many points have an earlier record.
 - `decode.py speed` measures a GPU with two lengths of each stream. `fps` and `cpu` no longer contain the time to start. The GPU records of the old rule are gone. Software is measured as before.

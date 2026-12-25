@@ -13,7 +13,7 @@ What we tried in order to make the codecs faster or their output better, what wo
 | [video/enc/protocols](video/enc/protocols/) | How to measure and what counts as a pass | English |
 | [video/enc/common](video/enc/common/) | Encoding ideas that apply to every platform | English |
 | [video/enc/mac](video/enc/mac/) | NEON kernels, threads and results on Apple Silicon | English |
-| [video/enc/windows](video/enc/windows/) | AVX2 kernels, CPU scheduling, PGO, NVENC and results on Windows. [Every record](video/enc/results.csv) of the GPU encoders | Chinese |
+| [video/enc/windows](video/enc/windows/) | AVX2 kernels, CPU scheduling, PGO, NVENC and results on Windows. [Every record](video/enc/results.csv) of the encoders | Chinese |
 | [video/enc/gte](video/enc/gte/) | The Geometric Tensor Encoder research line | English |
 
 ### Audio

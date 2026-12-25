@@ -1,9 +1,11 @@
-"""Optional macOS load check around whole alternating H.264 timing groups."""
+"""Keep other programs out of timings, on macOS and Windows."""
 import csv
 import ctypes
 import os
 import sys
 import time
+
+import process
 
 PREFLIGHT_LIMIT = 0.8
 GROUP_LIMIT = 1.0
@@ -59,11 +61,56 @@ class MacCpu:
         return max(0, busy - (end[2] - start[2]) / wall)
 
 
+class WindowsCpu:
+    def __init__(self):
+        self.cores = os.cpu_count()
+
+    def read(self):
+        # The kernel time includes the idle time.
+        idle, kernel, user = (ctypes.c_uint64() for _ in range(3))
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            raise ctypes.WinError()
+        busy = (kernel.value + user.value - idle.value) / 1e7
+        return time.monotonic(), busy, process.children + time.process_time()
+
+    def background(self, start, end):
+        wall, busy, own = (b - a for a, b in zip(start, end, strict=True))
+        if wall <= 0:
+            raise RuntimeError("empty CPU sampling interval")
+        return max(0, (busy - own) / wall)
+
+
+def host():
+    """Reads how many cores other programs use."""
+    return WindowsCpu() if os.name == "nt" else MacCpu()
+
+
+def alone(cpu, run):
+    """The result of `run` while other programs are quiet. Repeats it without looking at the result."""
+    # The limits are for eight cores.
+    scale = cpu.cores / 8
+    for _ in range(5):
+        for _ in range(600):
+            start = cpu.read()
+            time.sleep(1)
+            if cpu.background(start, cpu.read()) <= PREFLIGHT_LIMIT * scale:
+                break
+        else:
+            raise BusyHost("other programs keep the processor busy, so no speed is reliable")
+        start = cpu.read()
+        result = run()
+        used = cpu.background(start, cpu.read())
+        if used <= GROUP_LIMIT * scale:
+            return result
+        print(f"Other programs used {used:.1f} cores, so this run counts for nothing", file=sys.stderr, flush=True)
+    raise BusyHost("other programs disturbed five runs in a row")
+
+
 class LoadGuard:
     """Apply predeclared CPU limits without selecting on benchmark outcomes."""
 
     def __init__(self, path):
-        self.cpu = MacCpu()
+        self.cpu = host()
         self.path = path
         with path.open("x") as file:
             csv.writer(file, lineterminator="\n").writerow(

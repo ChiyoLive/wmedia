@@ -10,7 +10,7 @@ Code, scripts, presets and notes share one order: audio or video, then `enc` or 
 
 | Path | Contents |
 |---|---|
-| `src/video/enc/h264` | `wmedia_bench enc h264 track` and `compare` for the software encoder, `run` for a GPU |
+| `src/video/enc/h264` | `wmedia_bench enc h264 track` and `compare` to tune the software encoder, `run` for the presets and a GPU |
 | `src/video/dec` | `wmedia_bench dec FORMAT run`, `compare` and `damage`. A format or backend adds only its packets and settings |
 | `tools/common` | Corpus, streams, process measurement and the records of results |
 | `tools/video/enc`, `tools/video/dec`, `tools/audio/enc` | Comparisons with other codecs |
@@ -53,33 +53,62 @@ python3 "$D" report                          # the last record and what became s
 
 If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.yuv` names the first wrong sample.
 
-## Follow the GPU encoders
+## Follow the encoders
 
-`tools/video/enc/encode.py` does the same for NVENC. It needs 64-bit Windows, an NVIDIA GPU, `ffmpeg` with `h264_nvenc` on PATH and a release build.
+`tools/video/enc/encode.py` does the same for our software encoder and for NVENC. It needs `ffmpeg` with `libx264`, `libvmaf` and `h264_nvenc` on PATH and a release build with the `rayon` feature. NVENC also needs 64-bit Windows and an NVIDIA GPU. Without them, pass `--backend software`.
 
 ```sh
-cargo build --release --locked -p wmedia_bench
+cargo build --release --locked -p wmedia_bench --features rayon
 python3 crates/wmedia_bench/tools/common/streams.py sync --stream bunny-60 --stream minetest-60
-python3 crates/wmedia_bench/tools/common/corpus.py sync --clip freedoom-long
+python3 crates/wmedia_bench/tools/common/corpus.py sync --clip freedoom-long --clip cdef-dance-long \
+  --clip shaka-apex-long --clip mini-metro-long       # 1.5 GB to download, 10 GB of pictures
 E=crates/wmedia_bench/tools/video/enc/encode.py
-python3 "$E" check                                 # all streams next to those of FFmpeg, 40 seconds
-python3 "$E" speed --rounds 1 --settings live      # a quick look
-python3 "$E" speed --save                          # all points, eight minutes, append to the results
-python3 "$E" report                                # the last record and what became slower
+python3 "$E" check                                    # all streams, two minutes
+python3 "$E" speed --backend software --input freedoom-long --settings live --rounds 1   # a quick look
+python3 "$E" speed --save                             # all points, half an hour, append to the results
+python3 "$E" quality --save                           # all curves, ten minutes, with a new FFmpeg twenty
+python3 "$E" report                                   # the last records and what became worse
 ```
+
+`--backend`, `--input` and `--settings` choose a part. A record can miss some points, and each point is compared with its own last record.
+
+### Software
+
+- **What runs.** `H264Config::preset` with eight slices and a pool of eight threads, as in an application. Pictures come from another thread. The reference is `libx264` in FFmpeg with eight threads.
+- **Inputs.** Four clips of 960 pictures: a game, a stage, a live program with a facecam and chat, and a game at 720p. Shorter clips would mostly measure the start and the end.
+
+| Settings | x264 | Rate for `speed` | Rates for `quality` | Longest GOP |
+|---|---|---|---|---:|
+| `zero` | veryfast, `zerolatency` | 8 Mbit/s, at 720p 4 | 2, 4, 8, 16 Mbit/s, at 720p half | 2 s |
+| `live` | veryfast | 8 Mbit/s, at 720p 4 | 2, 4, 8, 16 Mbit/s, at 720p half | 2 s |
+| `recording` | medium | CRF 27 | CRF 22, 27, 32, 37 | 4 s |
+
+- **Correctness comes first.** FFmpeg must decode each picture to exactly the samples that our encoder has as its reference.
+- **Speed at the same CRF is not speed at the same quality.** The two scales differ. Use the ratio for `recording` to follow our speed over time, not to rank the encoders.
+- **Quality** is the extra bitrate for the same PSNR, SSIM or VMAF over the whole curve (BD-rate). Below zero is better. VMAF looks at every fifth picture, which takes a fifth of the time. x264 repeats its streams exactly, so its curves are measured once for each version of FFmpeg.
+- **What counts as worse.** `report` fails if the speed relative to x264 fell by more than 5%, or if a curve needs over 1% more bitrate than our last record for the same quality.
+
+This follows the encoder from commit to commit. The [full comparison](#compare-against-the-reference-encoders) with many more clips decides about a new preset.
+
+### NVENC
 
 - **Inputs.** `bunny-60` and `minetest-60` are decoded on the same GPU, and the pictures stay in its memory. `freedoom-long` comes from CPU memory, which NVENC takes only through Direct3D 11.
 - **Settings.** `live` is preset P4 tuned for low latency without B pictures, `recording` P4 tuned for quality with two. Both use QP 28 for all pictures and a keyframe every 120, so that both programs have the same work.
-- **Correctness comes first.** FFmpeg must decode all pictures of each stream. The stream may differ from FFmpeg's by at most 1% in size and 0.1 dB in PSNR. More means that the settings differ and a speed would say nothing. The driver checks the times and the number of the packets.
+- **Correctness comes first.** FFmpeg must decode all pictures of each stream. The stream may differ from FFmpeg's by at most 1% in size and 0.1 dB in PSNR. More means that the settings differ and a speed would say nothing.
 - **The reference is always FFmpeg with Direct3D 11**, because its `h264_nvenc` takes no pictures from Direct3D 12. With Direct3D 11 the goal is the same speed. Direct3D 12 is slower in the driver of NVIDIA, see the [notes](research/video/enc/windows/nvenc.md).
-- **Speed, CPU time and memory** are measured as for decoders on a GPU, from 480 pictures and five times as many. For the first two inputs they include decoding.
-- **Records.** [results.csv](research/video/enc/results.csv) also names the GPU and its driver. A new driver does not start a new point, so `report` shows if it made us slower.
+- **Speed and CPU time** are measured as for decoders on a GPU, from 480 pictures and five times as many. For the first two inputs they include decoding.
+- **A new driver does not start a new point**, so `report` shows if it made us slower. The [results](research/video/enc/results.csv) name the GPU and its driver.
+
+### What is measured
 
 | Metric | Meaning |
 |---|---|
-| `fps`, `cpu`, `memory` | As for the [decoders on a GPU](#follow-the-decoders) |
-| `latency_p50`, `latency_p95`, `latency_p99` | From submitting a picture to receiving its packet when 480 pictures arrive at 60 per second, as in a live program. With B pictures it includes waiting for the later reference. FFmpeg has no such number, so compare it with earlier records |
-| `first_packet` | From opening the encoder to receiving the first packet. The device is there before |
+| `fps`, `cpu`, `memory` | As for the [decoders](#follow-the-decoders). `cpu` contains the time to start for software |
+| `latency_p50`, `latency_p95`, `latency_p99` | From submitting a picture to receiving its packet when 480 pictures arrive at 60 per second, as in a live program. It includes the lookahead and waiting for a later reference. FFmpeg has no such number, so compare it with earlier records |
+| `first_packet` | From opening the encoder to receiving the first packet. A GPU is open before |
+| `kbps`, `psnr`, `ssim`, `vmaf` | One point of a quality curve. SSIM is in decibels |
+
+A speed counts only while other programs are quiet. The tool waits for that, repeats a disturbed run and gives up after five. The limit is an eighth of the processor. What was measured before stays in the results, so go on with the missing inputs.
 
 ## Compare against the reference encoders
 

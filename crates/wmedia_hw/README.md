@@ -162,7 +162,7 @@ cargo test -p wmedia_hw --release --lib -- --ignored --test-threads 2
 
 The tests of the encoder have run on an RTX 3060 with driver 610.88, forcing each of the three interface versions. No older driver and no other GPU has been tried. That GPU has no 10-bit or 4:2:2 H.264, no monochrome coding, no hierarchical B references and no block statistics, so these settings are only checked for a correct refusal, or not at all.
 
-The benchmark [compares speed and delay](../wmedia_bench/README.md#follow-the-gpu-encoders) with FFmpeg.
+The benchmark [compares speed and delay](../wmedia_bench/README.md#follow-the-encoders) with FFmpeg.
 
 ## Notices
 

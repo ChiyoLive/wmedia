@@ -1,6 +1,6 @@
 # NVENC
 
-用 [`encode.py`](../../../../README.md#follow-the-gpu-encoders) 与 FFmpeg 的 `h264_nvenc` 对比，[results.csv](../results.csv) 保留每次记录。两边设置相同，码流大小相差不超过 1%，PSNR 相差不超过 0.1 dB，否则不测速。
+用 [`encode.py`](../../../../README.md#follow-the-encoders) 与 FFmpeg 的 `h264_nvenc` 对比，[results.csv](../results.csv) 保留每次记录。两边设置相同，码流大小相差不超过 1%，PSNR 相差不超过 0.1 dB，否则不测速。
 
 ## 最近一次记录
 

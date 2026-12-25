@@ -13,7 +13,7 @@
 | [video/enc/protocols](video/enc/protocols/) | 怎么测、怎样算通过 | 英文 |
 | [video/enc/common](video/enc/common/) | 所有平台通用的编码思路 | 英文 |
 | [video/enc/mac](video/enc/mac/) | NEON、线程和 Apple Silicon 上的结果 | 英文 |
-| [video/enc/windows](video/enc/windows/) | AVX2、CPU 调度、PGO、NVENC 和 Windows 上的结果，以及 GPU 编码器的[全部测量记录](video/enc/results.csv) | 中文 |
+| [video/enc/windows](video/enc/windows/) | AVX2、CPU 调度、PGO、NVENC 和 Windows 上的结果，以及编码器的[全部测量记录](video/enc/results.csv) | 中文 |
 | [video/enc/gte](video/enc/gte/) | 几何张量编码器研究线 | 英文 |
 
 ### 音频

@@ -1,8 +1,9 @@
 //! Command line of the benchmark harness.
 #![forbid(unsafe_code)]
 use clap::{Parser, Subcommand};
+use std::{collections::BTreeMap, io::stdin};
 use wmedia_bench::{
-    Result,
+    Point, Result, bd_rate,
     video::{dec, enc},
 };
 
@@ -21,6 +22,10 @@ enum Direction {
     /// Drive a decoder
     #[command(subcommand)]
     Dec(Decoder),
+    /// Extra bitrate for the same quality in percent. Reads
+    /// NAME,SIDE,RATE,QUALITY lines from stdin. SIDE is 0 for the reference
+    /// and 1 for the candidate
+    BdRate,
 }
 
 #[derive(Subcommand)]
@@ -41,7 +46,35 @@ fn main() -> Result<()> {
     match Cli::parse().direction {
         Direction::Enc(Encoder::H264(command)) => enc::h264::run(command),
         Direction::Dec(Decoder::H264(command)) => dec::h264::run(command),
+        Direction::BdRate => bd_rates(),
     }
+}
+
+fn bd_rates() -> Result<()> {
+    let mut curves = BTreeMap::<String, [Vec<Point>; 2]>::new();
+    for line in stdin().lines() {
+        let line = line?;
+        let [name, side, rate, quality] = line.split(',').collect::<Vec<_>>()[..] else {
+            return Err(format!("expected NAME,SIDE,RATE,QUALITY instead of {line}").into());
+        };
+        let point = Point {
+            rate: rate.parse()?,
+            quality: quality.parse()?,
+        };
+        curves
+            .entry(name.into())
+            .or_default()
+            .get_mut(side.parse::<usize>()?)
+            .ok_or("SIDE is 0 or 1")?
+            .push(point);
+    }
+    for (name, [reference, candidate]) in curves {
+        match bd_rate(&reference, &candidate) {
+            Some(percent) => println!("{name},{percent:.3}"),
+            None => println!("{name},n/a"),
+        }
+    }
+    Ok(())
 }
 
 #[test]
