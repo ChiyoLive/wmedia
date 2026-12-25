@@ -23,8 +23,10 @@ GitHub uses [fnmatch patterns](https://docs.github.com/en/repositories/configuri
 
 | Event | In a fork | In ChiyoLive/wmedia |
 | --- | --- | --- |
-| Topic branch push | [Rust](../workflows/ci.yml) | No runner jobs |
+| Topic branch push | [Rust](../workflows/ci.yml) | No run, the workflow is disabled |
 | Main or release branch push | No runner jobs | [Integrated Rust](../workflows/integrated.yml) |
 | PR event or tag push | No trigger | No trigger |
+
+A workflow file cannot limit its triggers to forks. In ChiyoLive/wmedia every push of a topic branch would therefore create a run that is skipped at once. To avoid that, the **Rust** workflow is disabled there in the Actions settings, which no file records. `gh workflow disable ci.yml -R ChiyoLive/wmedia` does it, and `enable` reverts it. **Integrated Rust** must stay enabled.
 
 Both workflows call the [same checks](../workflows/rust.yml) with read-only repository contents access. Reviewers follow the [contribution guide](../../CONTRIBUTING.md#review-and-merge) to verify the source fork, current SHA, workflow changes and all four job results. The branch rules intentionally omit required status checks because the fork controls its own run and [an absent required workflow can block merging](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks#handling-skipped-but-required-checks). Review any changes that introduce PR triggers before approving a workflow run.

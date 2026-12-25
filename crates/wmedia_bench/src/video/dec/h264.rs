@@ -67,7 +67,7 @@ impl Codec for Software {
 }
 
 #[cfg(all(windows, target_pointer_width = "64"))]
-mod gpu {
+pub(in crate::video) mod gpu {
     use super::{Codec, CodecParameters, Feature, Path, Result, Units, Write, annex_b, io};
     use crate::video::dec::Picture;
     use wmedia_core::Timestamp;
@@ -76,23 +76,29 @@ mod gpu {
         dxva::{self, Error, H264Decoder, H264DecoderConfig},
     };
 
-    pub(super) struct Hardware {
+    pub(in crate::video) struct Hardware {
         device: Device,
+        /// Pictures that the caller can hold at once.
+        pub(in crate::video) frames: u8,
         download: Download,
         chroma: Vec<u8>,
     }
 
     impl Hardware {
-        pub fn new(interface: Interface) -> Result<Self> {
+        pub(super) fn new(interface: Interface) -> Result<Self> {
             let gpus = dxva::probe()?;
             let gpu = gpus
                 .iter()
                 .find(|gpu| gpu.interface == interface && gpu.h264.is_ok())
                 .ok_or("no GPU decodes H.264 through this interface")?;
-            let device = Device::on_adapter(gpu.adapter.luid, interface)?;
+            Self::on(Device::on_adapter(gpu.adapter.luid, interface)?)
+        }
+
+        pub(in crate::video) fn on(device: Device) -> Result<Self> {
             Ok(Self {
                 download: Download::new(&device)?,
                 device,
+                frames: H264DecoderConfig::default().frames,
                 chroma: Vec::new(),
             })
         }
@@ -126,7 +132,8 @@ mod gpu {
             if threads > 0 {
                 return Err("a GPU decodes without threads".into());
             }
-            let config = H264DecoderConfig::default();
+            let mut config = H264DecoderConfig::default();
+            config.frames = self.frames;
             Ok(H264Decoder::new(self.device.clone(), config)?)
         }
 
@@ -139,6 +146,11 @@ mod gpu {
                 Error::Unsupported(feature) => Some(feature.to_string()),
                 _ => None,
             }
+        }
+
+        fn download(&mut self, frame: &Frame) -> Result<()> {
+            self.download.frame(frame)?;
+            Ok(())
         }
 
         fn write(&mut self, frame: &Frame, output: &mut impl Write) -> Result<()> {
@@ -159,7 +171,7 @@ mod gpu {
 
 /// Access units, read as they are needed. The file never is in memory as a
 /// whole, which would hide what the decoder uses.
-struct Units {
+pub(crate) struct Units {
     input: Option<File>,
     splitter: AccessUnits,
     ready: VecDeque<Bytes>,
@@ -167,7 +179,7 @@ struct Units {
 }
 
 impl Units {
-    fn open(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         Ok(Self {
             input: Some(File::open(path)?),
             splitter: AccessUnits::default(),

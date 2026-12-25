@@ -26,4 +26,4 @@ The mux waits for a random access picture. Cancellation before it produces no ou
 
 For an external video codec, supply a local `Mp4CodecMapping` to `Recording::mapped_video`. The adapter supplies a complete sample entry and the application supplies ready-to-write MP4 samples with explicit durations. The writer checks entry framing and limits the entry to 16 MiB. The mapping owns codec-specific validation. See the [downstream test](tests/interop.rs) and [recording tests](tests/recording.rs).
 
-Run `cargo test --release --locked -p wmedia_format -- --include-ignored` with external ffprobe and FFmpeg installed to check playback and packet times.
+Run `cargo test --release --locked -p wmedia_format -- --include-ignored` with external ffprobe and FFmpeg installed to check playback and packet times. The [benchmark](../wmedia_bench/README.md#follow-the-muxers) follows speed, memory and added size.

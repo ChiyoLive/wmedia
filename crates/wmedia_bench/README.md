@@ -10,10 +10,13 @@ Code, scripts, presets and notes share one order: audio or video, then `enc` or 
 
 | Path | Contents |
 |---|---|
-| `src/video/enc/h264` | `wmedia_bench enc h264 track` and `compare` |
+| `src/video/enc/h264` | `wmedia_bench enc h264 track` and `compare` to tune the software encoder, `run` for the presets and a GPU |
 | `src/video/dec` | `wmedia_bench dec FORMAT run`, `compare` and `damage`. A format or backend adds only its packets and settings |
-| `tools/common` | Corpus, streams and process measurement |
+| `src/audio` | `wmedia_bench enc aac run`, and the ear model |
+| `src/mux.rs` | `wmedia_bench mux`, which records a raw stream into a container |
+| `tools/common` | Corpus, streams, process measurement and the records of results |
 | `tools/video/enc`, `tools/video/dec`, `tools/audio/enc` | Comparisons with other codecs |
+| `tools/mux` | Check and timing of the MP4 and FLV writers |
 | `datasets` | [Clips and encoded streams](datasets/README.md) |
 | `research` | [Results and what we learned](research/README.md) |
 
@@ -30,28 +33,89 @@ D=crates/wmedia_bench/tools/video/dec/decode.py
 python3 "$D" check                           # every sample of every stream, half a minute
 python3 "$D" check --damage 7                # damaged copies may not crash or hang
 python3 "$D" speed --threads 1,8 --rounds 1  # a quick look
-python3 "$D" speed --save                    # all points, five minutes, append to the results
+python3 "$D" speed --save                    # all points, 20 minutes on a quiet machine, append to the results
 python3 "$D" check --backend d3d12           # the same for a GPU, also d3d11. Windows only
-python3 "$D" speed --backend d3d12 --save    # next to FFmpeg with the same interface, two minutes
-python3 "$D" report                          # the last record and what became slower
+python3 "$D" speed --backend d3d12 --save    # next to FFmpeg with the same interface, six minutes
+python3 "$D" report                          # the last record of each backend and what became slower
 ```
 
 - **Correctness comes first.** `speed` starts with `check` and stops if a sample is wrong. A stream with a feature outside our decoder must be refused by name.
 - **Compare ratios, not frames per second.** Both programs run on the same machine, in alternating order, and each value is the median of the rounds. `report` fails when the speed relative to FFmpeg drops by more than 5% from the last record of the same point, which is a stream, backend and thread count on one processor. Repeat such a measurement, then explain or fix it.
 - **The goal is 90% of FFmpeg's speed**, as for the encoders. It does not block a change yet.
-- **On a GPU** the pictures of both programs stay in its memory. Each round decodes a stream once and five times in a row. `fps` and `cpu` come from the difference between the two, because creating a decoder takes as long as many pictures and the two programs start their clocks at different points. The goal is the same speed, because both wait for the same hardware.
+- **Starting does not count.** Each round decodes a stream once and five times in a row. `fps` and `cpu` come from the difference between the two. With many threads a stream takes half a second, so the start would move the ratio by up to ten points, and on a GPU creating a decoder takes as long as many pictures. Only one software thread decodes each stream just once. That takes seconds, so the start hardly matters.
+- **Other programs.** A run counts only while they use less than one core in eight. The tool waits for that, repeats a disturbed run without looking at its speed, and gives up after ten in a row. With `--save` each finished point is kept. Choose the missing ones with `--stream` and `--threads`.
+- **On a GPU** the pictures of both programs stay in its memory. The goal is the same speed, because both wait for the same hardware.
 - **Records.** [results.csv](research/video/dec/results.csv) has one metric per row, so new metrics need no new column. `--save` wants a clean working tree. Take a record when the speed of a decoder changes or before a release, not for every pull request.
 
 | Metric | Meaning |
 |---|---|
-| `fps` | Pictures per second while decoding, without starting the process. On a GPU also without creating the decoder. Nothing is written |
-| `cpu` | CPU time of the whole process per picture. On a GPU without starting and ending it, and rough, because the CPU time to start varies by hundreds of milliseconds |
+| `fps` | Pictures per second while decoding, without starting the process. Except with one software thread also without creating the decoder. Nothing is written |
+| `cpu` | CPU time per picture. With one software thread it contains starting and ending the process. On a GPU it is rough, because the CPU time to start varies by hundreds of milliseconds |
 | `memory` | Peak memory of the whole process. The input is read as it is needed |
 | `delay` | Most packets that went in after the one of a picture before it came out. Includes reordering |
 | `latency_p95`, `latency_p99` | From submitting a packet to receiving its picture when packets arrive as fast as possible |
+| `live_p50`, `live_p95`, `live_p99` | The same when 60 packets arrive per second, as from a live source. A late packet counts from when it was due. Measured with eight software threads and on a GPU. FFmpeg has no such number, so compare it with earlier records |
+| `download_p50`, `download_p95` | Only on a GPU: time to copy a picture to memory, for a program that needs it there. Measured in a run of its own with 60 packets per second. Compare it with earlier records |
 | `first_frame` | From opening our decoder to receiving the first picture. The device is there before. FFmpeg has no such number, so compare it with earlier records |
 
 If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.yuv` names the first wrong sample.
+
+## Follow the encoders
+
+`tools/video/enc/encode.py` does the same for our software encoder and for NVENC. It needs `ffmpeg` with `libx264`, `libvmaf` and `h264_nvenc` on PATH and a release build with the `rayon` feature. NVENC also needs 64-bit Windows and an NVIDIA GPU. Without them, pass `--backend software`.
+
+```sh
+cargo build --release --locked -p wmedia_bench --features rayon
+python3 crates/wmedia_bench/tools/common/streams.py sync --stream bunny-60 --stream minetest-60
+python3 crates/wmedia_bench/tools/common/corpus.py sync --clip freedoom-long --clip cdef-dance-long \
+  --clip shaka-apex-long --clip mini-metro-long       # 1.5 GB to download, 10 GB of pictures
+E=crates/wmedia_bench/tools/video/enc/encode.py
+python3 "$E" check                                    # all streams, two minutes
+python3 "$E" speed --backend software --input freedoom-long --settings live --rounds 1   # a quick look
+python3 "$E" speed --save                             # all points, half an hour, append to the results
+python3 "$E" quality --save                           # all curves, six minutes, with a new FFmpeg twelve
+python3 "$E" report                                   # the last records and what became worse
+```
+
+`--backend`, `--input` and `--settings` choose a part. A record can miss some points, and each point is compared with its own last record.
+
+### Software
+
+- **What runs.** `H264Config::preset` with eight slices and a pool of eight threads, as in an application. Pictures come from another thread. The reference is `libx264` in FFmpeg with eight threads.
+- **Inputs.** Four clips of 960 pictures: a game, a stage, a live program with a facecam and chat, and a game at 720p. Shorter clips would mostly measure the start and the end.
+
+| Settings | x264 | Rate for `speed` | Rates for `quality` | Longest GOP |
+|---|---|---|---|---:|
+| `zero` | veryfast, `zerolatency` | 8 Mbit/s, at 720p 4 | 2, 4, 8, 16 Mbit/s, at 720p half | 2 s |
+| `live` | veryfast | 8 Mbit/s, at 720p 4 | 2, 4, 8, 16 Mbit/s, at 720p half | 2 s |
+| `recording` | medium | CRF 27 | CRF 22, 27, 32, 37 | 4 s |
+
+- **Correctness comes first.** FFmpeg must decode each picture to exactly the samples that our encoder has as its reference.
+- **Speed at the same CRF is not speed at the same quality.** The two scales differ. Use the ratio for `recording` to follow our speed over time, not to rank the encoders.
+- **Quality** is the extra bitrate for the same PSNR, SSIM or VMAF over the whole curve (BD-rate). Below zero is better. VMAF looks at every fifth picture, which takes a fifth of the time. Our encoder repeats its streams exactly. x264 does so only for `recording`, elsewhere its curve moves by about 0.2%. It is measured once for each version of FFmpeg and then stays fixed. See the [notes](research/video/enc/windows/h264.md).
+- **What counts as worse.** `report` fails if the speed relative to x264 fell by more than 5%, or if a curve needs over 1% more bitrate than our last record for the same quality.
+
+This follows the encoder from commit to commit. The [full comparison](#compare-against-the-reference-encoders) with many more clips decides about a new preset.
+
+### NVENC
+
+- **Inputs.** `bunny-60` and `minetest-60` are decoded on the same GPU, and the pictures stay in its memory. `freedoom-long` comes from CPU memory, which NVENC takes only through Direct3D 11.
+- **Settings.** `live` is preset P4 tuned for low latency without B pictures, `recording` P4 tuned for quality with two. Both use QP 28 for all pictures and a keyframe every 120, so that both programs have the same work.
+- **Correctness comes first.** FFmpeg must decode all pictures of each stream. The stream may differ from FFmpeg's by at most 1% in size and 0.1 dB in PSNR. More means that the settings differ and a speed would say nothing.
+- **The reference is always FFmpeg with Direct3D 11**, because its `h264_nvenc` takes no pictures from Direct3D 12. With Direct3D 11 the goal is the same speed. Direct3D 12 is slower in the driver of NVIDIA, see the [notes](research/video/enc/windows/nvenc.md).
+- **Speed and CPU time** are measured as for decoders on a GPU, from 480 pictures and five times as many. For the first two inputs they include decoding.
+- **A new driver does not start a new point**, so `report` shows if it made us slower. The [results](research/video/enc/results.csv) name the GPU and its driver.
+
+### What is measured
+
+| Metric | Meaning |
+|---|---|
+| `fps`, `cpu`, `memory` | As for the [decoders](#follow-the-decoders). `cpu` contains the time to start for software |
+| `latency_p50`, `latency_p95`, `latency_p99` | From submitting a picture to receiving its packet when 480 pictures arrive at 60 per second, as in a live program. It includes the lookahead and waiting for a later reference. FFmpeg has no such number, so compare it with earlier records |
+| `first_packet` | From opening the encoder to receiving the first packet. A GPU is open before |
+| `kbps`, `psnr`, `ssim`, `vmaf` | One point of a quality curve. SSIM is in decibels |
+
+A speed counts only while other programs are quiet. The tool waits for that, repeats a disturbed run and gives up after ten. The limit is an eighth of the processor. What was measured before stays in the results, so go on with the missing inputs.
 
 ## Compare against the reference encoders
 
@@ -73,17 +137,47 @@ Every point needs at least 90% of the reference throughput on the same machine. 
 
 The comparison with [rusty_h264](research/video/enc/protocols/single_slice.md#compare-all-three-tracks-to-rusty_h264) and the [single-slice test](research/video/enc/protocols/single_slice.md) are separate diagnostics.
 
-## Compare AAC encoders
+## Follow the AAC encoder
 
-`tools/audio/enc/aac.py` encodes the same audio with `wmedia_audio` and any AAC encoder of the installed FFmpeg, decodes everything with FFmpeg and measures the remaining noise. It needs `ffmpeg` on PATH.
+`tools/audio/enc/aac.py` encodes the same sound with `wmedia_audio` and with FFmpeg's own `aac`, decodes both with FFmpeg and measures the noise that remains. It needs `ffmpeg` on PATH, a release build and the [sound clips](datasets/README.md#pictures-and-sound), about 0.5 GB.
 
 ```sh
-python3 crates/wmedia_bench/tools/audio/enc/aac.py music.wav speech.wav --bitrate 96000 --bitrate 128000 --encoder aac --encoder aac_mf
+cargo build --release --locked -p wmedia_bench --features rayon --bin wmedia_bench --example audio_quality
+python3 crates/wmedia_bench/tools/common/corpus.py sync --media audio
+A=crates/wmedia_bench/tools/audio/enc/aac.py
+python3 "$A" check                           # FFmpeg decodes every stream and gets the right length, seconds
+python3 "$A" speed --save                    # one thread, three minutes on a quiet machine
+python3 "$A" quality --save                  # 96, 128 and 192 kbit/s, half a minute
+python3 "$A" report                          # the last records and what became worse
+python3 "$A" quality --file music.wav --encoder aac_mf --bitrate 128000  # any file and encoder, without a record
 ```
 
-Give it any files, or use `--split dev` for the clips with sound in the [shared corpus](datasets/README.md#pictures-and-sound). Prepare those first with `corpus.py sync --media audio`, about 0.5 GB. Tune with `dev` and keep `validation` for checking a finished change.
+- **Speed.** All clips in a row, once and five times, at 128 kbit/s. As for the decoders, the difference leaves out the start and only a quiet machine counts. `realtime` is seconds of sound per second, `cpu` the CPU time in ms per second of sound. `report` fails when the speed relative to FFmpeg drops by more than 5%.
+- **Quality.** Every clip and a synthetic one with clicks and plucked strings. The [ear model](src/audio/ear.rs) reports noise-to-mask ratios in decibels. Lower is better. `typical` is the usual frame, `worst5` the level that 5% of the frames exceed, `disturbed` the percentage of frames with a clearly audible band, and the `transient` metrics use short windows to expose pre-echo. `report` fails when one of the ratios is more than 0.1 dB higher than in our last record.
+- **Limits.** The model follows parts of BS.1387 but is not PEAQ and was not checked against listeners. Use it to compare encoders and versions, then listen. The records use all clips, also those of `validation`, so choose other sound or `--input` with `dev` clips to tune.
 
-The first clip is always a synthetic one with clicks and plucked strings. The [ear model](src/audio/ear.rs) reports noise-to-mask ratios in decibels. Lower is better. `typical` is the usual frame, `worst5` the level that 5% of the frames exceed, `disturbed` the percentage of frames with a clearly audible band, and the `transient` columns use short windows to expose pre-echo. The model follows parts of BS.1387 but is not PEAQ and was not checked against listeners. Use it to compare encoders and versions, then listen. The [AAC notes](research/audio/enc/aac.md) have the results.
+The [AAC notes](research/audio/enc/aac.md) have the results, and [results.csv](research/audio/enc/results.csv) every record.
+
+## Follow the muxers
+
+`tools/mux/mux.py` records the [H.264 streams](datasets/README.md#encoded-streams) of the decoders with AAC sound into fragmented MP4, plain MP4 and FLV. Nothing is encoded or decoded while the clock runs. It needs `ffmpeg` and `ffprobe` on PATH and a release build.
+
+```sh
+cargo build --release --locked -p wmedia_bench --features rayon
+python3 crates/wmedia_bench/tools/common/streams.py sync
+M=crates/wmedia_bench/tools/mux/mux.py
+python3 "$M" check                           # all streams in all containers, seconds
+python3 "$M" speed --save                    # recordings of one hour, five minutes on a quiet machine
+python3 "$M" report                          # the last record and what became worse
+```
+
+- **Correctness.** FFmpeg reads each file back. All packets must be there with the same content, times and keyframes. FLV stores whole milliseconds, so there a time may be off by one.
+- **Speed.** Recordings of one hour at 60 pictures per second. `fps` is how many pictures with their sound we write per second. The output goes nowhere, so the disk does not matter.
+- **Memory.** `memory` is the peak of the process after that hour. Plain MP4 keeps its index in memory until the end, so it grows with the length.
+- **Size.** `overhead` is what the container adds to the packets, in bytes per picture. The parameter sets count as part of the container.
+- **FFmpeg is only for orientation.** It copies the same hour with `-c copy`, but it also has to read an MP4 file, and its values contain that. `report` therefore compares with our own last record and fails with 10% less speed, 5% more memory or 0.5% more overhead.
+
+The [notes](research/mux/mux.md) have the results, and [results.csv](research/mux/results.csv) every record.
 
 ## Choose the coding tools
 

@@ -2,11 +2,32 @@
 
 Changes that break commands, file formats or measuring rules of this harness. It is a private tool without compatibility code, so everybody uses the latest version. Rebuild an older encoder with the current harness when you compare against it.
 
+## 2026-12-26
+
+- `tools/audio/enc/aac.py` has the actions `check`, `speed`, `quality` and `report` and keeps its results. It needs a release build and no longer calls cargo. FFmpeg's `aac` is the only reference with records.
+
+  | Before | Now |
+  |---|---|
+  | `aac.py FILE...` | `aac.py quality --file FILE`, repeatable |
+  | `aac.py --split dev --clip NAME` | `aac.py quality --input NAME`. Without it all sound clips |
+  | `--encoder aac --encoder aac_mf` | `--encoder NAME`, one for each run |
+  | `cargo run -p wmedia_audio --example encode_aac` | `wmedia_bench enc aac run` |
+
+- New command `wmedia_bench mux` and new tool `tools/mux/mux.py` for fragmented MP4, plain MP4 and FLV.
+- New metrics `download_p50` and `download_p95` for decoders on a GPU, and the option `--download` of `wmedia_bench dec h264 run`.
+- `decode.py speed` measures software with several threads as it does a GPU, from two lengths of each stream. The software records of the old rule are gone, because the time to start made us look up to nine points faster next to FFmpeg.
+- `decode.py speed` waits until other programs are quiet, repeats disturbed runs and saves each point when it is done.
+- `decode.py report` shows the last record of every backend. Before, a record of a GPU hid the software.
+- New metrics `live_p50`, `live_p95` and `live_p99`, and the option `--pace FPS` of `wmedia_bench dec h264 run`.
+
 ## 2026-12-25
 
+- New command `wmedia_bench enc h264 run` and new tool `tools/video/enc/encode.py` for the software encoder and NVENC, with the actions `check`, `speed`, `quality` and `report`.
+- New command `wmedia_bench bd-rate` for curves from stdin.
+- The CPU load log of `tracks.py` also works on Windows.
+- `tools/common/records.py` keeps and compares the results of all tools. The commands and the results of `decode.py` stay the same.
 - ZeroLatency now defaults to Constrained High against x264 veryfast with `--tune zerolatency`. For Constrained Baseline use `--profile baseline --openh264 PATH`. Providing the wrapper selects Baseline by default. Candidate-only measurements need no wrapper.
 - Machine ZeroLatency rows include the verified candidate profile before `/gopN`. The scorecard adds `profile`. Remeasure both sides and extensions in separate directories. Untagged ZeroLatency archives cannot pass the new gate. Live and Recording tables keep their execution tags.
-
 - `decode.py report` compares each stream, backend and thread count with its own last record. Before it took the record before as a whole, which can be one of another backend. The output says how many points have an earlier record.
 - `decode.py speed` measures a GPU with two lengths of each stream. `fps` and `cpu` no longer contain the time to start. The GPU records of the old rule are gone. Software is measured as before.
 - New metric `first_frame`. The driver prints it as `first_frame_ms`.

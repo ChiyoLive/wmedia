@@ -6,7 +6,7 @@
 
 ## 在自己的 fork 中创建分支
 
-1. [Fork wmedia](https://github.com/ChiyoLive/wmedia/fork)，在自己仓库的 **Actions** 页面启用工作流。已有 fork 也需要同步上游最新的工作流文件。
+1. [Fork wmedia](https://github.com/ChiyoLive/wmedia/fork)，在自己仓库的 **Actions** 页面启用工作流。主仓库停用了 **Rust** 工作流，请确认自己的 fork 里它是启用状态。已有 fork 也需要同步上游最新的工作流文件。
 2. 克隆自己的 fork。把 `YOUR-ACCOUNT` 换成你的账号，并为分支取一个简短、明确的名字。
 
 ```sh

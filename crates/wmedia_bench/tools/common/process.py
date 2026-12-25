@@ -4,6 +4,9 @@ import subprocess
 import sys
 import time
 
+# CPU seconds of all children so far. Only Unix counts them for us.
+children = 0.
+
 
 def windows_usage(proc):
     """Read CPU seconds and peak working set in MiB before Popen closes the handle."""
@@ -28,6 +31,7 @@ def windows_usage(proc):
 
 def timed(cmd, log, *, cwd=None, env=None):
     """Return wall seconds, CPU seconds and peak memory in MiB. All output goes to the file `log`."""
+    global children
     start = time.monotonic()
     with subprocess.Popen(list(map(str, cmd)), cwd=cwd, stdout=log, stderr=log, env=env) as proc:
         if os.name == "nt":
@@ -40,6 +44,7 @@ def timed(cmd, log, *, cwd=None, env=None):
             proc.returncode = os.waitstatus_to_exitcode(status)
             mem = usage.ru_maxrss / (1048576 if sys.platform == "darwin" else 1024)
             cpu = usage.ru_utime + usage.ru_stime
+        children += cpu
         if proc.returncode:
             raise subprocess.CalledProcessError(proc.returncode, cmd)
     return elapsed, cpu, mem

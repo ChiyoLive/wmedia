@@ -1,39 +1,36 @@
 """Check decoders, time them against FFmpeg and follow the results. See the bench README."""
 import argparse
-import csv
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
 import hashlib
 import os
 from pathlib import Path
 import re
-from statistics import geometric_mean, median
+from statistics import geometric_mean
 import subprocess
 import sys
 import tempfile
 
 import _common  # noqa: F401
+import cpu_load
 import process
+import records
 import streams
 
-BENCH = Path(__file__).resolve().parents[3]
-RESULTS = BENCH / "research/video/dec/results.csv"
-# One metric per row, so a new metric needs no new column. Raise the number
-# when a metric changes its meaning.
-SCHEMA = "1"
-FIELDS = ("schema,date,commit,machine,decoder,backend,version,stream_id,stream_sha256,threads,rounds,"
-          "metric,value,unit").split(",")
+RESULTS = records.BENCH / "research/video/dec/results.csv"
 UNITS = {"fps": "1/s", "cpu": "ms/frame", "memory": "MiB", "delay": "packets",
-         "latency_p95": "ms", "latency_p99": "ms", "first_frame": "ms"}
-KEY = ("machine", "stream_id", "stream_sha256", "threads", "backend")
-RECORD = ("date", "commit")
+         "latency_p95": "ms", "latency_p99": "ms", "first_frame": "ms",
+         "live_p50": "ms", "live_p95": "ms", "live_p99": "ms", "download_p50": "ms", "download_p95": "ms"}
+RECORDS = records.Records("decoder", ("decoder", "backend", "version", "stream_id", "stream_sha256", "threads"),
+                          ("stream_id", "stream_sha256", "threads", "backend"), UNITS)
 # What FFmpeg calls the same way to decode. Its pictures stay on the GPU like ours.
 FFMPEG = {"software": [], **{name: ["-hwaccel", name + "va", "-hwaccel_output_format", name]
                              for name in ("d3d12", "d3d11")}}
-SLOWER = 0.95
-# How often a GPU decodes the same stream in a row for the longer of two runs.
+# How often the longer of two runs decodes the same stream in a row.
 REPEAT = 5
+# Packets per second of a live source, and the threads that software has for it.
+LIVE_FPS = 60
+LIVE_THREADS = 8
 
 
 def binary():
@@ -142,6 +139,28 @@ def run_ffmpeg(args, row, threads):
 DECODERS = {"wmedia": run_wmedia, "ffmpeg": run_ffmpeg}
 
 
+def paced(args, row, threads, *rest):
+    """What the driver prints when packets come at a fixed rate."""
+    done = subprocess.run(list(map(str, wmedia(args, row, "run", "--pace", LIVE_FPS, *rest, threads=threads))),
+                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    result = values(done.stderr)
+    if done.returncode or result.get("frames") != row["frames"]:
+        raise ValueError(f"{row['stream_id']}: failed with packets in real time: {done.stderr.strip()[-300:]}")
+    return result
+
+
+def live(args, row, threads):
+    """From when a packet is due to its picture."""
+    result = paced(args, row, threads)
+    return {f"live_p{p}": float(result[f"latency_p{p}_ms"]) for p in (50, 95, 99)}
+
+
+def download(args, row, threads):
+    """Copying each picture from the GPU to memory. A run of its own, because it delays the pictures."""
+    result = paced(args, row, threads, "--download")
+    return {f"download_p{p}": float(result[f"download_p{p}_ms"]) for p in (50, 95)}
+
+
 def repeated(args, row, folder):
     """The same stream several times in a row. Each begins with an IDR picture and its parameter sets."""
     path = Path(folder) / f"{row['stream_id']}.{row['codec']}"
@@ -152,39 +171,35 @@ def repeated(args, row, folder):
     return row | {"path": path, "frames": str(int(row["frames"]) * REPEAT)}
 
 
-def middle(runs):
-    """The median of each metric. Neither side may profit from one lucky run."""
-    return {metric: median(run[metric] for run in runs) for metric in runs[0]}
+def measure(args, version, row, threads):
+    """The rows of one stream and thread count."""
+    cpu = cpu_load.host()
+    with tempfile.TemporaryDirectory() as folder:
+        # Starting takes as long as many pictures on a GPU and with many threads. The difference of two
+        # lengths leaves it out. One software thread runs for seconds, where the start does not matter.
+        single = args.backend == "software" and threads == 1
+        lengths = [row] if single else [row, repeated(args, row, folder)]
 
-
-def difference(short, long, frames):
-    """Values for the pictures that the longer stream has more. `frames` are the pictures of both.
-
-    Creating a decoder on a GPU takes as long as many pictures, and the two
-    programs start their clocks at different points. The difference of two
-    runs has neither.
-    """
-    n, m = frames
-    seconds = (m / long["fps"] - n / short["fps"]) / (m - n)
-    cpu = (m * long["cpu"] - n * short["cpu"]) / (m - n)
-    if min(seconds, cpu) <= 0:
-        raise ValueError(f"the longer stream took less time ({seconds:.2g} s) or CPU time ({cpu:.2g} ms) per picture")
-    first = {k: v for k, v in short.items() if k == "first_frame"}
-    return long | first | {"fps": 1 / seconds, "cpu": cpu}
-
-
-def output(*cmd):
-    return subprocess.run(cmd, check=True, capture_output=True, text=True, cwd=BENCH).stdout
+        def side(run):
+            return lambda: [cpu_load.alone(cpu, lambda r=r: run(args, r, threads)) for r in lengths]
+        samples = records.alternate({decoder: side(run) for decoder, run in DECODERS.items()}, args.rounds)
+    rows = []
+    for decoder, runs in samples.items():
+        # First the medians, because the CPU time to start varies.
+        result, *longer = map(records.middle, zip(*runs, strict=True))
+        if longer:
+            result = records.difference(result, *longer, [int(r["frames"]) for r in lengths], ("first_frame",))
+        if decoder == records.OURS and (args.backend != "software" or threads == LIVE_THREADS):
+            result |= cpu_load.alone(cpu, lambda: live(args, row, threads))
+        if decoder == records.OURS and args.backend != "software":
+            result |= cpu_load.alone(cpu, lambda: download(args, row, threads))
+        rows += RECORDS.rows(args, version, result, decoder=decoder, backend=args.backend, stream_id=row["stream_id"],
+                             stream_sha256=row["stream_sha256"], threads=str(threads))
+    return rows
 
 
 def speed(args, rows):
-    changed = bool(output("git", "status", "--porcelain", "--untracked-files=no").strip())
-    if args.save and changed:
-        raise ValueError("commit first, so that the record names what was measured")
-    versions = {"wmedia": output("git", "rev-parse", "--short=10", "HEAD").strip() + ("-dirty" if changed else ""),
-                "ffmpeg": output("ffmpeg", "-version").split()[2]}
-    base = {"schema": SCHEMA, "date": date.today().isoformat(), "commit": versions["wmedia"],
-            "machine": process.machine(), "backend": args.backend, "rounds": args.rounds}
+    version = records.versions(args.save)
     lacking = [name for name, row in rows.items() if row["needs"]]
     if lacking:
         raise ValueError(f"cannot time streams that a decoder may reject: {', '.join(lacking)}")
@@ -193,114 +208,63 @@ def speed(args, rows):
     measured = []
     for name, row in rows.items():
         for threads in args.threads:
-            samples = defaultdict(list)
-            with tempfile.TemporaryDirectory() as folder:
-                lengths = [row] if args.backend == "software" else [row, repeated(args, row, folder)]
-                for n in range(args.rounds):
-                    order = list(DECODERS)
-                    for decoder in order[::-1] if n % 2 else order:
-                        samples[decoder].append([DECODERS[decoder](args, r, threads) for r in lengths])
-            for decoder, runs in samples.items():
-                # First the medians, because the CPU time to start varies.
-                result, *longer = map(middle, zip(*runs, strict=True))
-                if longer:
-                    result = difference(result, *longer, [int(r["frames"]) for r in lengths])
-                for metric, value in result.items():
-                    measured.append({**base, "decoder": decoder, "version": versions[decoder], "stream_id": name,
-                                     "stream_sha256": row["stream_sha256"], "threads": str(threads),
-                                     "metric": metric, "value": f"{value:.4g}", "unit": UNITS[metric]})
+            point = measure(args, version, row, threads)
+            measured += point
             print(f"{name} with {threads} threads", file=sys.stderr, flush=True)
+            # What is done stays if another program disturbs the rest.
+            if args.save:
+                RECORDS.append(args.results, point)
     print(table(measured))
-    if args.save:
-        append(args.results, measured)
     return True
-
-
-def append(path, rows):
-    new = not path.exists()
-    if not new:
-        read(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, FIELDS, lineterminator="\n")
-        if new:
-            writer.writeheader()
-        writer.writerows(rows)
-
-
-def read(path):
-    with path.open(newline="", encoding="utf-8") as file:
-        reader = csv.DictReader(file)
-        if reader.fieldnames != FIELDS:
-            raise ValueError(f"{path}: unexpected columns")
-        rows = list(reader)
-    if any(row["schema"] != SCHEMA for row in rows):
-        raise ValueError(f"{path}: rows of another schema")
-    return rows
-
-
-def points(rows):
-    """Values of each decoder by stream and thread count."""
-    result = defaultdict(lambda: defaultdict(dict))
-    for row in rows:
-        result[tuple(row[k] for k in KEY)][row["decoder"]][row["metric"]] = float(row["value"])
-    return result
 
 
 def table(rows):
     """Markdown with our value, FFmpeg's and the ratio of the speeds."""
     lines = ["| Stream | Backend | Threads | fps, wmedia / FFmpeg | Ratio | CPU ms per frame | Memory MiB "
-             "| Delay in packets | Latency p95 / p99 ms | First frame ms |",
-             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+             "| Delay in packets | Latency p95 / p99 ms | Live latency p50 / p95 / p99 ms | Copy to memory p50 / p95 ms | First frame ms |",
+             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     ratios = defaultdict(list)
 
     def small(value):
         return f"{value:.1f}" if value >= 1 else f"{value:.2f}"
-    for key, sides in points(rows).items():
-        ours, other = sides["wmedia"], sides["ffmpeg"]
+    for key, (ours, other) in RECORDS.points(rows).items():
         ratio = ours["fps"] / other["fps"]
-        backend, threads = key[KEY.index("backend")], key[KEY.index("threads")]
-        # The first records lack it.
-        first = f"{ours['first_frame']:.0f}" if "first_frame" in ours else "–"
+        point = RECORDS.names(key)
+        backend, threads = point["backend"], point["threads"]
+
+        # Not every point has them.
+        def optional(name, *percents):
+            found = [ours.get(f"{name}_p{p}") for p in percents]
+            return "–" if None in found else " / ".join(f"{v:.1f}" for v in found)
         ratios[f"{backend} with {threads}"].append(ratio)
-        lines.append(f"| {key[KEY.index('stream_id')]} | {backend} | {threads} "
+        lines.append(f"| {point['stream_id']} | {backend} | {threads} "
                      f"| {ours['fps']:.0f} / {other['fps']:.0f} "
                      f"| {ratio:.0%} | {small(ours['cpu'])} / {small(other['cpu'])} "
                      f"| {ours['memory']:.0f} / {other['memory']:.0f} | {ours['delay']:.0f} "
-                     f"| {ours['latency_p95']:.1f} / {ours['latency_p99']:.1f} | {first} |")
+                     f"| {ours['latency_p95']:.1f} / {ours['latency_p99']:.1f} "
+                     f"| {optional('live', 50, 95, 99)} | {optional('download', 50, 95)} | {ours['first_frame']:.0f} |")
     means = ", ".join(f"{geometric_mean(v):.0%} for {k}" for k, v in ratios.items())
     return "\n".join(lines) + f"\n\nMean speed relative to FFmpeg by backend and threads: {means}."
 
 
-def changes(before, after):
-    """Points whose speed relative to FFmpeg fell by more than the limit."""
-    for key in after.keys() & before.keys():
-        commit, old = before[key]
-        a, b = (side["wmedia"]["fps"] / side["ffmpeg"]["fps"] for side in (old, after[key]))
-        if b < a * SLOWER:
-            name, threads, backend = (key[KEY.index(k)] for k in ("stream_id", "threads", "backend"))
-            yield f"{name} on {backend} with {threads} threads fell from {a:.0%} at {commit} to {b:.0%}"
+def describe(point):
+    return "{stream_id} on {backend} with {threads} threads".format(**point)
 
 
 def report(args, rows):
-    records = defaultdict(list)
-    for row in read(args.results):
-        if row["machine"] == (args.machine or process.machine()) and row["stream_id"] in rows:
-            records[tuple(row[k] for k in RECORD)].append(row)
-    if not records:
+    """Each backend next to its own last record."""
+    machine = args.machine or process.machine()
+    recorded = {row["backend"] for row in RECORDS.read(args.results)
+                if row["machine"] == machine and row["stream_id"] in rows}
+    if not recorded:
         raise ValueError("no records of this machine")
-    # The file only grows at its end.
-    *earlier, last = records
-    print(f"{last[0]}, {last[1]}\n\n{table(records[last])}")
-    # A record can lack backends, streams or thread counts, so each point has
-    # its own predecessor.
-    before = {key: (record[1], sides) for record in earlier for key, sides in points(records[record]).items()}
-    after = points(records[last])
-    slower = sorted(changes(before, after))
-    print(f"\n{len(after.keys() & before.keys())} of {len(after)} points have an earlier record. {len(slower)} are "
-          f"more than {1 - SLOWER:.0%} slower relative to FFmpeg.")
-    print("\n".join(slower))
-    return not slower
+    ok = True
+    for backend in filter(recorded.__contains__, FFMPEG):
+        print(f"## {backend}\n")
+        ok &= RECORDS.report(args.results, args.machine,
+                             lambda row, b=backend: row["stream_id"] in rows and row["backend"] == b, table, describe)
+        print()
+    return ok
 
 
 def thread_counts(text):
@@ -334,7 +298,7 @@ def main():
         parser.error("--rounds must be positive")
     try:
         ok = {"check": check, "speed": speed, "report": report}[args.action](args, streams.select(streams.pinned(), args))
-    except (OSError, ValueError, subprocess.CalledProcessError) as e:
+    except (OSError, ValueError, cpu_load.BusyHost, subprocess.CalledProcessError) as e:
         sys.exit(str(e))
     sys.exit(not ok)
 

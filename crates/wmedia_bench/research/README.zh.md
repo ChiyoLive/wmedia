@@ -8,17 +8,22 @@
 
 | 目录 | 内容 | 语言 |
 |---|---|---|
-| [audio/enc](audio/enc/) | 音频编码器，每种格式一篇笔记 | 英文 |
+| [audio/enc](audio/enc/) | 音频编码器，每种格式一篇笔记，以及[全部测量记录](audio/enc/results.csv) | 英文 |
+| [mux](mux/) | MP4 和 FLV 封装器，以及[全部测量记录](mux/results.csv) | 英文 |
 | [video/dec](video/dec/) | 视频解码器，每种格式一篇笔记，以及[全部测量记录](video/dec/results.csv) | 英文 |
 | [video/enc/protocols](video/enc/protocols/) | 怎么测、怎样算通过 | 英文 |
 | [video/enc/common](video/enc/common/) | 所有平台通用的编码思路 | 英文 |
 | [video/enc/mac](video/enc/mac/) | NEON、线程和 Apple Silicon 上的结果 | 英文 |
-| [video/enc/windows](video/enc/windows/) | AVX2、CPU 调度、PGO 和 Windows 上的结果 | 中文 |
+| [video/enc/windows](video/enc/windows/) | AVX2、CPU 调度、PGO、NVENC 和 Windows 上的结果，以及编码器的[全部测量记录](video/enc/results.csv) | 中文 |
 | [video/enc/gte](video/enc/gte/) | 几何张量编码器研究线 | 英文 |
 
 ### 音频
 
 - [AAC](audio/enc/aac.md)：和其他编码器比较噪声与速度，以及哪些做法有效
+
+### 封装器
+
+- [MP4 与 FLV](mux/mux.md)：长时间录制的耗时、内存和文件大小
 
 ### 视频解码器
 
@@ -46,6 +51,8 @@
 - [内核](video/enc/windows/kernels.md)：AVX2、去块滤波、CABAC
 - [调度](video/enc/windows/scheduling.md)：选哪些核心、输入流水线、切片数
 - [PGO](video/enc/windows/pgo.md)：按实际运行数据优化的构建
+- [H.264 软件编码器](video/enc/windows/h264.md)：每次提交与 x264 对比的速度和画质
+- [NVENC](video/enc/windows/nvenc.md)：与 FFmpeg 对比速度和延迟，以及 D3D12 为什么更慢
 
 ### 视频：研究线与测试方法
 
@@ -60,7 +67,7 @@
 2. **一个主题一篇笔记。** 新实验写进已有的同主题笔记，不按轮次、日期或版本新建文件和目录。
 3. **每个实验写清五件事。** 想解决什么、思路、效果、采用了没有、为什么。失败的实验也要留下，免得以后重复尝试。
 4. **不依赖提交号。** PR 用压缩合并，分支上的提交以后会消失。请写成“加入帧流水线之前的版本”这样的说法，有选项名或预设名就一起写上。
-5. **少留数据。** 关键数字写进正文。只有支撑当前结论的 CSV 才提交，每个平台只留最近一次验收数据。`video/dec/results.csv` 例外，保留全部记录来看变化趋势。原始日志和中间表格留在自己的机器上。有了新的验收结果就替换旧数字，在历史里留一行摘要。
+5. **少留数据。** 关键数字写进正文。只有支撑当前结论的 CSV 才提交，每个平台只留最近一次验收数据。各个 `results.csv` 例外，保留全部记录来看变化趋势。原始日志和中间表格留在自己的机器上。有了新的验收结果就替换旧数字，在历史里留一行摘要。
 6. **文件名用下划线**，例如 `motion_search.md`。
 
 速度和画质数字都要写明机器和对照编码器。一个平台上的结果不能直接当作另一个平台的结论，要实测过才算。
