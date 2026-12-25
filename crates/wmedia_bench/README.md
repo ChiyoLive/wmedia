@@ -35,7 +35,7 @@ python3 "$D" check --damage 7                # damaged copies may not crash or h
 python3 "$D" speed --threads 1,8 --rounds 1  # a quick look
 python3 "$D" speed --save                    # all points, 20 minutes on a quiet machine, append to the results
 python3 "$D" check --backend d3d12           # the same for a GPU, also d3d11. Windows only
-python3 "$D" speed --backend d3d12 --save    # next to FFmpeg with the same interface, four minutes
+python3 "$D" speed --backend d3d12 --save    # next to FFmpeg with the same interface, six minutes
 python3 "$D" report                          # the last record of each backend and what became slower
 ```
 

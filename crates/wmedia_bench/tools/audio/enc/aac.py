@@ -307,7 +307,7 @@ def report(args):
     for title, table, wanted, rest in (
             ("Speed", speed_table, lambda row: row["input_id"] == SPEED, {}),
             ("Noise-to-mask ratios in dB, lower is better", noise_table, lambda row: row["input_id"] != SPEED,
-             {"changes": noisier, "limit": f"values more than {WORSE} dB higher"})):
+             {"changes": noisier, "limit": f"increases of more than {WORSE} dB"})):
         if any(map(wanted, rows)):
             print(f"## {title}\n")
             ok &= RECORDS.report(args.results, args.machine, wanted, table, "{input_id} at {bitrate}".format_map, **rest)

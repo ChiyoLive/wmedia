@@ -1,0 +1,29 @@
+# MP4 and FLV writers
+
+Measured with [`mux.py`](../../README.md#follow-the-muxers). [results.csv](results.csv) has every record. Correctness is a condition for a measurement: FFmpeg reads all five speed streams back from all three containers with the same packets, times and keyframes.
+
+## Latest record
+
+2026-12-26, commit 7823a549ac, Ryzen 7 3700X, Windows 11, FFmpeg 9.1, median of three rounds. A recording of one hour with 60 pictures per second and AAC sound at 128 kbit/s, written to nowhere. The first value is wmedia, the second FFmpeg.
+
+| Container | Stream | Microseconds per frame | Peak memory MiB | Bytes per frame beside the data |
+|---|---|---:|---:|---:|
+| fragmented MP4 | bunny-60 | 21.9 / 40.2 | 16 / 52 | 195 |
+| MP4 | bunny-60 | 21.4 / 18.6 | 44 / 67 | 58 |
+| FLV | bunny-60 | 25.7 / 15.6 | 19 / 28 | 33 |
+| fragmented MP4 | openarena-30 | 29.7 / 40.1 | 19 / 49 | 192 |
+| MP4 | openarena-30 | 29.0 / 19.5 | 40 / 65 | 50 |
+| FLV | openarena-30 | 30.5 / 16.3 | 20 / 27 | 33 |
+
+FFmpeg's values contain reading the MP4 file that it copies, so they are only for orientation.
+
+- **Time.** 21 to 31 microseconds per picture, which is under 0.2% of one core at 60 pictures per second. An hour takes 5 to 7 seconds.
+- **Next to FFmpeg.** Faster in fragmented MP4, slower in the other two, by up to 1.9 times in FLV, although FFmpeg also reads its input. Why has not been profiled.
+- **Memory.** Fragmented MP4 and FLV keep nothing, so an hour needs 16 to 20 MiB, including the input clip. Plain MP4 keeps its index and needs 40 to 44 MiB, about 21 to 28 MiB more for each hour.
+- **Size.** A fragment for each packet costs 192 to 195 bytes per picture with its sound, about 0.1 Mbit/s. Plain MP4 needs 50 to 58 and FLV 33.
+
+## What this does not show
+
+- Only streams of ordinary bitrates. The writers search each picture for start codes and copy it, so the time grows with its size.
+- Nothing about slow disks or networks. The library returns the bytes, and the application writes them.
+- Not measured on macOS yet.

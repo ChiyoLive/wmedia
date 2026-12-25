@@ -1,8 +1,27 @@
 # AAC-LC against other encoders
 
+## Latest record
+
+2026-12-26, commit 7823a549ac, Ryzen 7 3700X, Windows 11, next to FFmpeg 9.1's own `aac`. Measured with [`aac.py`](../../../README.md#follow-the-aac-encoder). [results.csv](results.csv) has every record. The noise values are means over all eleven [sound clips](../../../datasets/README.md#sound-clips) and the synthetic one, in decibels, and lower is better. All 36 streams decode without a warning and to the right length.
+
+| Target | Encoder | Actual kbit/s | Total | Typical frame | Worst 5% | Disturbed frames | Transients |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 96 | wmedia | 96.2 | **-11.9** | **-13.2** | **-8.8** | **14.7%** | **-11.7** |
+| | FFmpeg | 97.3 | -10.2 | -11.2 | -7.5 | 36.7% | -10.0 |
+| 128 | wmedia | 125.8 | **-14.8** | **-16.2** | **-12.0** | **3.2%** | **-14.5** |
+| | FFmpeg | 128.4 | -13.7 | -14.7 | -10.7 | 7.0% | -13.0 |
+| 192 | wmedia | 182.9 | **-19.2** | **-20.6** | **-16.7** | 0.2% | **-19.1** |
+| | FFmpeg | 190.4 | -18.2 | -19.5 | -15.0 | 0.2% | -17.4 |
+
+- **Noise.** Unchanged since the first measurement below. In a typical frame FFmpeg is ahead only at 192 kbit/s, on `harpsichord` by 0.1 dB and on the synthetic clip by 1.6 dB. Both clips need fewer bits than the target. On `harpsichord` we use 134 kbit/s and FFmpeg 196.
+- **Speed.** 54 times real time on one thread at 128 kbit/s, 106% of FFmpeg's 51. A second of sound takes 18.4 ms of CPU time, FFmpeg needs 20.6 ms. This leaves out the start.
+- **Memory.** 9 MiB for the whole process, FFmpeg needs 23 MiB.
+
+## First measurement
+
 Measured on 2026-12-23 with `tools/audio/enc/aac.py` on a Ryzen 7 3700X under Windows 11, FFmpeg 9.1. `aac` is FFmpeg's own encoder, `aac_mf` the one in Windows Media Foundation. fdk-aac was not available in this build.
 
-## Fresh clips from the shared corpus
+### Fresh clips from the shared corpus
 
 Six `dev` and five `validation` [sound clips](../../../datasets/README.md#sound-clips), 10 or 20 seconds each, all from lossless sources. The encoder was finished before these clips were chosen, and nothing was changed afterwards. The numbers are means over the clips, without the synthetic one. Noise-to-mask ratios are in decibels and lower is better.
 
@@ -50,7 +69,7 @@ At 128 kbit/s wmedia is ahead on every clip:
 
 Actual rates include ADTS headers. wmedia spends less than the target on solo instruments that need fewer bits.
 
-## Clips used for tuning
+### Clips used for tuning
 
 Seven clips of 12 to 30 seconds, 48 kHz stereo: one song, three pieces of narration over music, one game capture, system sounds and the synthetic clip. The numbers are means over the clips.
 
@@ -74,7 +93,7 @@ Actual rates differ because wmedia and `aac` do not pad quiet passages. `aac_mf`
 - wmedia was tuned with this model and the others were not. Fresh clips remove the bias towards the clips, but not the bias towards the model.
 - The tuning clips were mostly lossy already, and the margins on them are optimistic.
 - Eleven clips are few. There is no lossless game recording and no mono speech.
-- Speed includes program start and file access.
+- The speeds of the first measurement include program start and file access.
 
 ## What helped
 
