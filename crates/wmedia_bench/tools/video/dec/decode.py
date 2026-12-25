@@ -26,6 +26,8 @@ RECORDS = records.Records("decoder", ("decoder", "backend", "version", "stream_i
 # What FFmpeg calls the same way to decode. Its pictures stay on the GPU like ours.
 FFMPEG = {"software": [], **{name: ["-hwaccel", name + "va", "-hwaccel_output_format", name]
                              for name in ("d3d12", "d3d11")}}
+# What we have no software decoder for.
+GPU_ONLY = {"h265"}
 # How often the longer of two runs decodes the same stream in a row.
 REPEAT = 5
 # Packets per second of a live source, and the threads that software has for it.
@@ -297,7 +299,12 @@ def main():
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     try:
-        ok = {"check": check, "speed": speed, "report": report}[args.action](args, streams.select(streams.pinned(), args))
+        rows = streams.select(streams.pinned(), args)
+        if args.backend == "software" and args.action != "report":
+            rows = {name: row for name, row in rows.items() if row["codec"] not in GPU_ONLY}
+            if not rows:
+                raise ValueError("only GPUs decode these streams, so choose another --backend")
+        ok = {"check": check, "speed": speed, "report": report}[args.action](args, rows)
     except (OSError, ValueError, cpu_load.BusyHost, subprocess.CalledProcessError) as e:
         sys.exit(str(e))
     sys.exit(not ok)

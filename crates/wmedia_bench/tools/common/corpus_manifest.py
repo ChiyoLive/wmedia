@@ -39,6 +39,7 @@ SOURCES = {
     "archive": r"[A-Za-z0-9._-]+(?:/(?!\.\.?/)[\w.,()' -]+)+\.(?:flac|wav|mp4|mkv)",
     "vcsl": r"(?:(?!\.\.?/)[\w.,# -]+/)+[\w.,# -]+\.wav",
     "itu": r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.zip",
+    "itu-hevc": r"[A-Za-z0-9_.-]+\.zip",
     "blender": r"demo/movies/(?:[A-Za-z0-9_-]+/)+[A-Za-z0-9_.-]+\.(?:zip|mp4|mkv|mov)",
     "jellyfin": r"[a-z0-9-]+\.mkv",
 }
@@ -46,6 +47,7 @@ FOLDERS = {
     "aom": "https://media.xiph.org/video/aomctc/test_set/",
     "xiph-film": "https://media.xiph.org/",
     "itu": "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/",
+    "itu-hevc": "https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/",
     "blender": "https://download.blender.org/",
     "jellyfin": "https://repo.jellyfin.org/archive/jellyfish/media/",
 }

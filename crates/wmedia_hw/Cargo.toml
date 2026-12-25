@@ -15,6 +15,7 @@ default-target = "x86_64-pc-windows-msvc"
 [target.'cfg(windows)'.dependencies]
 wmedia_core.workspace = true
 wmedia_h264.workspace = true
+wmedia_h265.workspace = true
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

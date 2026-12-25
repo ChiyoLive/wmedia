@@ -16,6 +16,7 @@ h264_enc = ["dep:wmedia_h264_enc"]
 # Thread pools for every enabled codec that supports them
 rayon = ["wmedia_core/rayon", "wmedia_h264_enc?/rayon", "wmedia_h264_dec?/rayon"]
 h264_dec = ["dep:wmedia_h264_dec"]
+h265 = ["dep:wmedia_h265"]
 format = ["dep:wmedia_format"]
 scale = ["dep:wmedia_scale"]
 aac = ["dep:wmedia_aac"]
@@ -28,6 +29,7 @@ wmedia_dsp = { workspace = true, optional = true }
 wmedia_h264 = { workspace = true, optional = true }
 wmedia_h264_enc = { workspace = true, optional = true }
 wmedia_h264_dec = { workspace = true, optional = true }
+wmedia_h265 = { workspace = true, optional = true }
 wmedia_format = { workspace = true, optional = true }
 wmedia_scale = { workspace = true, optional = true }
 wmedia_aac = { workspace = true, optional = true }

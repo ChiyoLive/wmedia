@@ -86,6 +86,24 @@ class StreamTests(unittest.TestCase):
             self.assertRaises(ValueError, streams.update, lock, rows, {"c": other}, self.root)
         self.assertEqual({p.name for p in self.root.iterdir()}, {"a.csv", "a.lock.csv", "sources", "streams"})
 
+    def test_an_md5_confirms_what_ffmpeg_decodes(self):
+        file = self.root / "a.md5"
+        with patch.object(streams, "decode", return_value=("sha", "0123456789abcdef" * 2)):
+            for text in ("0123456789ABCDEF0123456789abcdef *a.yuv\n", "MD5 (a.yuv) = 0123456789abcdef0123456789abcdef"):
+                file.write_text(text)
+                self.assertEqual(streams.confirmed("stream", "h265", file), "sha")
+            file.write_text("f" * 32)
+            self.assertRaises(ValueError, streams.confirmed, "stream", "h265", file)
+
+    def test_parameter_sets_are_sorted_for_ffmpeg(self):
+        def unit(kind, start=b"\0\0\1"):
+            return start + bytes([kind << 1, 1, 7])
+        stream = self.root / "stream"
+        stream.write_bytes(b"\0" + unit(34) + unit(32) + unit(33) + unit(19) + unit(34) + unit(1))
+        self.assertEqual(streams.in_order(stream, "h264", self.root), stream)
+        expected = b"".join(unit(kind, b"\0\0\0\1") for kind in (32, 33, 34, 19, 34, 1))
+        self.assertEqual(streams.in_order(stream, "h265", self.root).read_bytes(), expected)
+
     def test_sync_prepares_once_and_checks(self):
         with patch.object(corpus, "fetch", side_effect=download) as fetch:
             self.assertEqual(streams.sync(LOCKED, self.root), "added")

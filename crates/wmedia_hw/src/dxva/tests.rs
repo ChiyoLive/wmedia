@@ -1,5 +1,7 @@
 //! Tests on the local GPUs. CI has none, so they are ignored there. The
 //! software decoder tells what the pictures should be.
+pub(super) mod h265;
+
 use super::*;
 use crate::{
     d3d::{Download, Frame},
@@ -7,7 +9,8 @@ use crate::{
 };
 use std::{sync::Arc, task::Wake, thread::Thread};
 use wmedia_core::{
-    AnyFrame, Bytes, CodecParameters, ColorTags, Encoder, FramePool, TimeBase, Timestamp, Yuv420p,
+    AnyFrame, Bytes, CodecParameters, ColorTags, Encoder, FramePool, PixelFormat, TimeBase,
+    Timestamp, Yuv420p,
 };
 use wmedia_h264_enc::{EncodingMode, H264Config, H264Encoder, Profile, RateControl};
 
@@ -87,7 +90,12 @@ where
         match decoder.send(packet) {
             Ok(()) => next = rest.next(),
             Err(SubmitError::Full(packet)) => {
-                assert!(decoder.wait(LIMIT), "nothing happens");
+                // False also means that the decoder has room again.
+                let start = std::time::Instant::now();
+                assert!(
+                    decoder.wait(LIMIT) || start.elapsed() < LIMIT,
+                    "nothing happens"
+                );
                 next = Some(packet);
             }
             Err(error) => panic!("{error:?}"),
@@ -143,7 +151,7 @@ fn same(frame: &AnyFrame, (expected, pixels): &(AnyFrame, Vec<u8>)) {
 }
 
 fn decoder(device: &Device, frames: u8) -> H264Decoder {
-    let config = H264DecoderConfig {
+    let config = DecoderConfig {
         frames,
         ..Default::default()
     };
@@ -259,7 +267,7 @@ fn many_frames_can_be_held() {
         drop(decoder);
         frames.into_iter().for_each(check);
         assert_eq!(count, 90);
-        let many = H264DecoderConfig {
+        let many = DecoderConfig {
             frames: 65,
             ..Default::default()
         };
@@ -324,11 +332,11 @@ fn errors_inside_of_slices_are_found_on_request() {
     assert!(!expected.is_empty() && expected.len() < 12, "{expected:?}");
     for interface in [Interface::D3d12, Interface::D3d11] {
         let device = device(interface);
-        let config = H264DecoderConfig {
+        let config = DecoderConfig {
             detect_errors: true,
             ..Default::default()
         };
-        let reports = capabilities(&device).unwrap().error_reports;
+        let reports = capabilities(&device, Format::H264).unwrap().error_reports;
         assert_eq!(reports, interface == Interface::D3d12);
         let detecting = H264Decoder::new(device.clone(), config);
         if reports {

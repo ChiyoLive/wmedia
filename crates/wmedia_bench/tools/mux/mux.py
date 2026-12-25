@@ -258,6 +258,8 @@ def main():
     if args.action != "check" and not (args.stream or args.set):
         args.stream = list(STREAMS)
     args.set = args.set or (None if args.stream else "speed")
+    # The muxers take no other format yet.
+    args.codec = args.codec or "h264"
     if args.rounds < 1 or args.seconds < 60:
         parser.error("--rounds must be positive and --seconds at least 60")
     try:

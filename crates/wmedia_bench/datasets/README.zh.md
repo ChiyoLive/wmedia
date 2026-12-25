@@ -66,14 +66,17 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 ```sh
 S=crates/wmedia_bench/tools/common/streams.py
 python3 "$S" check                            # 核对两张表，可离线运行
-python3 "$S" sync                             # 制备全部码流，需下载 4.2 GB
+python3 "$S" sync                             # 制备全部码流，需下载 5 GB
 python3 "$S" sync --set conformance --stream AUD_MW_E
+python3 "$S" sync --codec h265                 # 只要一种格式，0.8 GB
 ```
 
-| `set` | 内容 | 正确输出 |
+| `set`、`codec` | 内容 | 正确输出 |
 |---|---|---|
-| `conformance` | ITU-T H.264.1 的全部 204 条码流 | 官方附带的画面 |
-| `speed` | 五条 1080p 码流，各 480 帧：动画、10 和 40 Mbps 的实拍、两种游戏 | FFmpeg 的解码结果 |
+| `conformance`、`h264` | ITU-T H.264.1 的全部 204 条码流 | 官方附带的画面 |
+| `conformance`、`h265` | ITU-T H.265.1 第一版的全部 147 条码流，profile 为 Main 和 Main 10 | FFmpeg 的解码结果，并用官方 MD5 核对 |
+| `speed`、`h264` | 五条 1080p 码流，各 480 帧：动画、10 和 40 Mbps 的实拍、两种游戏 | FFmpeg 的解码结果 |
+| `speed`、`h265` | 同一段实拍的三条码流，各 480 帧：1080p 8 位 10 Mbps、1080p 10 位 40 Mbps、4K 10 位 120 Mbps | FFmpeg 的解码结果 |
 
 原始清单的各列：
 
@@ -81,10 +84,10 @@ python3 "$S" sync --set conformance --stream AUD_MW_E
 |---|---|
 | `stream_id` | 唯一名称。一致性码流沿用官方名称 |
 | `set` | `conformance` 检查正确性，`speed` 还用于测速 |
-| `codec` | 例如 `h264`，也用来区分画面和声音 |
-| `needs` | 解码器可以不支持的特性，这时必须明确拒绝。其他码流都必须逐位一致 |
+| `codec` | `h264` 或 `h265`，也用来区分画面和声音 |
+| `needs` | 解码器可以不支持的特性，例如 `picture_size` 表示显卡不接受的尺寸，这时必须明确拒绝。其他码流都必须逐位一致 |
 | `provider`、`source_id`、`format_id`、`license` | 来源，写法和[素材](#维护原始清单)相同 |
-| `members` | 只用于 zip 压缩包。先写其中码流的文件名，如果附带正确输出，再用竖线隔开写它的文件名 |
+| `members` | 只用于 zip 压缩包。先写其中码流的文件名，如果附带正确输出，再用竖线隔开写它的文件名。这个文件可以是画面，也可以是写有画面 MD5 的文本 |
 | `start_time_ms`、`frame_count` | 只在取来源的一段时填写。从这个时间或之前最近的关键帧开始，取这么多帧。直接复制数据包，不重新编码 |
 
 尺寸、profile 和像素格式不写进表里，码流自己会说明。锁文件的其余各列由 `process` 测出：
@@ -93,7 +96,7 @@ python3 "$S" sync --set conformance --stream AUD_MW_E
 |---|---|
 | `frames` | ffprobe 解出的帧数。FFmpeg 也不支持时留空 |
 | `stream_sha256` | 制备好的码流的 SHA-256 |
-| `output_sha256` | 正确解码结果的 SHA-256。视频按输出顺序覆盖所有画面的可见部分。绝不用我们自己的解码器计算。官方没有附画面时留空，只有填了 `needs` 的码流才允许留空 |
+| `output_sha256` | 正确解码结果的 SHA-256。视频按输出顺序覆盖所有画面的可见部分。绝不用我们自己的解码器计算。官方只给 MD5 时，由 FFmpeg 解码，画面的 MD5 与官方不一致则 `process` 失败。官方没有附画面时留空，只有填了 `needs` 的码流才允许留空 |
 
 添加码流时，先写好这一行，再运行 `process --stream NAME`。需要 FFmpeg 和 ffprobe，锁文件里的其他行保持不变。新格式继续用这两张表，填写相应的 `codec`。
 

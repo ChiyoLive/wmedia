@@ -1,12 +1,16 @@
 //! Decoder driver for every format, and one module per format.
 //!
 //! `tools/video/dec/decode.py` runs these commands and measures the process.
+#[cfg(all(windows, target_pointer_width = "64"))]
+pub(super) mod gpu;
 pub mod h264;
+pub mod h265;
 
 use super::percentile;
 use crate::Result;
 use clap::{Args, Subcommand, ValueEnum};
 use std::{
+    collections::VecDeque,
     error::Error,
     fs::File,
     io::{self, BufWriter, Read, Write},
@@ -56,12 +60,62 @@ pub(super) trait Codec {
     fn download(&mut self, _: &<Self::Decoder as Decoder>::Frame) -> Result<()> {
         Err("these pictures already are in memory".into())
     }
-    /// The visible samples as yuv420p, plane by plane without padding.
+    /// The visible samples as FFmpeg's yuv420p or yuv420p10le, plane by plane
+    /// without padding.
     fn write(
         &mut self,
         frame: &<Self::Decoder as Decoder>::Frame,
         output: &mut impl Write,
     ) -> Result<()>;
+}
+
+/// Finds the pictures in a raw stream.
+pub(crate) trait Splitter: Default {
+    fn push(&mut self, data: &[u8], output: impl FnMut(Bytes));
+    fn finish(&mut self, output: impl FnMut(Bytes));
+}
+
+/// Access units, read as they are needed. The file never is in memory as a
+/// whole, which would hide what the decoder uses.
+pub(crate) struct Units<S> {
+    input: Option<File>,
+    splitter: S,
+    ready: VecDeque<Bytes>,
+    buffer: Vec<u8>,
+}
+
+impl<S: Splitter> Units<S> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            input: Some(File::open(path)?),
+            splitter: S::default(),
+            ready: VecDeque::new(),
+            buffer: vec![0; 64 << 10],
+        })
+    }
+}
+
+impl<S: Splitter> Iterator for Units<S> {
+    type Item = io::Result<Bytes>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.ready.is_empty() {
+            let input = self.input.as_mut()?;
+            let ready = &mut self.ready;
+            match input.read(&mut self.buffer) {
+                Ok(0) => {
+                    self.splitter.finish(|unit| ready.push_back(unit));
+                    self.input = None;
+                }
+                Ok(n) => self
+                    .splitter
+                    .push(&self.buffer[..n], |unit| ready.push_back(unit)),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        self.ready.pop_front().map(Ok)
+    }
 }
 
 /// Decoded output, in memory or on a device.
@@ -357,9 +411,16 @@ fn decode<C: Codec>(
 
 /// The first difference in words, if there is one.
 fn difference(size: [usize; 2], ours: &[u8], expected: &[u8]) -> Option<String> {
-    let mut at = ours.iter().zip(expected).position(|(a, b)| a != b)?;
-    let (a, b) = (ours[at], expected[at]);
-    for (i, [w, h]) in planes(size).into_iter().enumerate() {
+    let at = ours.iter().zip(expected).position(|(a, b)| a != b)?;
+    let planes = planes(size);
+    let bytes = ours.len() / planes.iter().map(|[w, h]| w * h).sum::<usize>();
+    let mut at = at / bytes;
+    let value = |data: &[u8]| {
+        let sample = data[bytes * at..].iter().take(bytes).rev();
+        sample.fold(0, |all, &byte| all << 8 | u32::from(byte))
+    };
+    let (a, b) = (value(ours), value(expected));
+    for (i, [w, h]) in planes.into_iter().enumerate() {
         if at < w * h {
             let (x, y) = (at % w, at / w);
             return Some(format!("plane {i} sample {x},{y} is {a}, not {b}"));

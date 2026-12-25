@@ -35,6 +35,7 @@ python3 "$D" check --damage 7                # damaged copies may not crash or h
 python3 "$D" speed --threads 1,8 --rounds 1  # a quick look
 python3 "$D" speed --save                    # all points, 20 minutes on a quiet machine, append to the results
 python3 "$D" check --backend d3d12           # the same for a GPU, also d3d11. Windows only
+python3 "$D" check --backend d3d12 --codec h265  # one format
 python3 "$D" speed --backend d3d12 --save    # next to FFmpeg with the same interface, six minutes
 python3 "$D" report                          # the last record of each backend and what became slower
 ```
@@ -44,6 +45,7 @@ python3 "$D" report                          # the last record of each backend a
 - **The goal is 90% of FFmpeg's speed**, as for the encoders. It does not block a change yet.
 - **Starting does not count.** Each round decodes a stream once and five times in a row. `fps` and `cpu` come from the difference between the two. With many threads a stream takes half a second, so the start would move the ratio by up to ten points, and on a GPU creating a decoder takes as long as many pictures. Only one software thread decodes each stream just once. That takes seconds, so the start hardly matters.
 - **Other programs.** A run counts only while they use less than one core in eight. The tool waits for that, repeats a disturbed run without looking at its speed, and gives up after ten in a row. With `--save` each finished point is kept. Choose the missing ones with `--stream` and `--threads`.
+- **Formats.** Without `--codec` all formats run that the backend has. H.265 needs a GPU, so the default software backend checks and times only H.264.
 - **On a GPU** the pictures of both programs stay in its memory. The goal is the same speed, because both wait for the same hardware.
 - **Records.** [results.csv](research/video/dec/results.csv) has one metric per row, so new metrics need no new column. `--save` wants a clean working tree. Take a record when the speed of a decoder changes or before a release, not for every pull request.
 
@@ -58,7 +60,7 @@ python3 "$D" report                          # the last record of each backend a
 | `download_p50`, `download_p95` | Only on a GPU: time to copy a picture to memory, for a program that needs it there. Measured in a run of its own with 60 packets per second. Compare it with earlier records |
 | `first_frame` | From opening our decoder to receiving the first picture. The device is there before. FFmpeg has no such number, so compare it with earlier records |
 
-If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.yuv` names the first wrong sample.
+If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.yuv` names the first wrong sample. `dec h265` does it for the other format. Pictures with 10 bits are `yuv420p10le`.
 
 ## Follow the encoders
 

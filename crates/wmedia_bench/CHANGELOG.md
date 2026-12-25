@@ -13,6 +13,8 @@ Changes that break commands, file formats or measuring rules of this harness. It
   | `--encoder aac --encoder aac_mf` | `--encoder NAME`, one for each run |
   | `cargo run -p wmedia_audio --example encode_aac` | `wmedia_bench enc aac run` |
 
+- New command `wmedia_bench dec h265` for the decoders on a GPU, and the codec `h265` in `av.dec.csv` with 150 streams. `decode.py --backend d3d12` and `d3d11` now run both formats. Choose one with `--codec`.
+- `streams.py` takes an MD5 file as the right output of a stream. New provider `itu-hevc` and new value `picture_size` of `needs`.
 - New command `wmedia_bench mux` and new tool `tools/mux/mux.py` for fragmented MP4, plain MP4 and FLV.
 - New metrics `download_p50` and `download_p95` for decoders on a GPU, and the option `--download` of `wmedia_bench dec h264 run`.
 - `decode.py speed` measures software with several threads as it does a GPU, from two lengths of each stream. The software records of the old rule are gone, because the time to start made us look up to nine points faster next to FFmpeg.

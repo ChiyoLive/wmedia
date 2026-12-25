@@ -1,7 +1,7 @@
 //! Submission of pictures through Direct3D 12.
 use super::{
     Error, Request,
-    surface::{Fence, Picture, Report as AnyReport, Slot},
+    surface::{Fence, Picture, Report as AnyReport, Slot, pixel_format},
 };
 use crate::d3d::{self, Event, Texture, failed};
 use std::{ffi::c_void, mem::ManuallyDrop, sync::Arc, time::Duration};
@@ -106,6 +106,7 @@ pub(crate) struct Support {
 const UNKNOWN: u64 = u64::MAX;
 
 /// Statistics of one picture in memory that the device writes.
+#[derive(Clone)]
 pub(crate) struct Report {
     buffer: Arc<Statistics>,
     index: usize,
@@ -138,6 +139,10 @@ struct Job {
     event: Event,
     value: u64,
     bitstream: Option<Upload>,
+    // Of the last picture, until it is complete.
+    report: Option<Report>,
+    // The last picture failed.
+    failed: bool,
     // Command lists do not keep the objects that they refer to.
     _used: Option<(Arc<Stage>, Vec<ID3D12Resource>)>,
 }
@@ -149,6 +154,8 @@ impl Job {
             event: Event::new()?,
             value: 0,
             bitstream: None,
+            report: None,
+            failed: false,
             _used: None,
         })
     }
@@ -181,6 +188,8 @@ pub(crate) struct Engine {
     fence: ID3D12Fence,
     value: u64,
     jobs: Vec<Job>,
+    // The last allocator that was replaced.
+    retired: Option<ID3D12CommandAllocator>,
     detect_errors: bool,
     stage: Option<Arc<Stage>>,
     texture: D3D12_RESOURCE_DESC,
@@ -219,6 +228,7 @@ impl Engine {
                 value: 0,
                 // The list refers to the allocator until its first reset.
                 jobs: vec![Job::new(allocator)?],
+                retired: None,
                 detect_errors,
                 stage: None,
                 texture: D3D12_RESOURCE_DESC::default(),
@@ -374,6 +384,7 @@ impl Engine {
     ) -> Picture {
         Picture {
             texture: self.texture(texture, value),
+            format: pixel_format(self.texture.Format),
             slot: Arc::new(slot),
             entry,
             fence: Fence::D3d12(self.fence.clone()),
@@ -507,13 +518,11 @@ impl Engine {
         job.event.notify(listener)?;
         job.value = self.value;
         used.push(output.clone());
-        let report = match &stage.statistics {
-            Some(buffer) => AnyReport::D3d12(Report {
-                buffer: buffer.clone(),
-                index: slot.index,
-            }),
-            None => AnyReport::None,
-        };
+        job.report = stage.statistics.as_ref().map(|buffer| Report {
+            buffer: buffer.clone(),
+            index: slot.index,
+        });
+        let report = job.report.clone().map_or(AnyReport::None, AnyReport::D3d12);
         job._used = Some((stage, used));
         self.jobs.push(job);
         Ok(self.picture(slot, output, entry, self.value, report))
@@ -523,16 +532,33 @@ impl Engine {
     fn job(&mut self) -> Result<Job, Error> {
         // SAFETY: the fence is live.
         let done = unsafe { self.fence.GetCompletedValue() };
-        if let Some(at) = self.jobs.iter().position(|j| j.value <= done) {
-            return Ok(self.jobs.swap_remove(at));
+        // Before a later picture can write its report to the same place.
+        for job in self.jobs.iter_mut().filter(|job| job.value <= done) {
+            job.failed |= job.report.take().is_some_and(|report| report.failed());
         }
+        if let Some(at) = self.jobs.iter().position(|j| j.value <= done) {
+            let mut job = self.jobs.swap_remove(at);
+            // NVIDIA's driver keeps the status of an H.265 picture in the
+            // memory of the allocator and only ever sets it. With the same
+            // allocator, all later pictures would fail too.
+            if std::mem::take(&mut job.failed) {
+                let old = std::mem::replace(&mut job.allocator, self.allocator()?);
+                // The driver crashes without the allocator that the command
+                // list had last, so keep this one until the next is replaced.
+                self.retired = Some(old);
+            }
+            return Ok(job);
+        }
+        Job::new(self.allocator()?)
+    }
+
+    fn allocator(&self) -> Result<ID3D12CommandAllocator, Error> {
         // SAFETY: the device is live.
         let allocator = unsafe {
             self.device
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE)
-        }
-        .map_err(failed("CreateCommandAllocator"))?;
-        Job::new(allocator)
+        };
+        Ok(allocator.map_err(failed("CreateCommandAllocator"))?)
     }
 }
 

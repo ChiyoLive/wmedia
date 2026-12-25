@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod codec;
+pub mod decode;
 mod format;
 mod frame;
 mod pcm;

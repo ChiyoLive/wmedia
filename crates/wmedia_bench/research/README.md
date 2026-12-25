@@ -28,6 +28,7 @@ What we tried in order to make the codecs faster or their output better, what wo
 ### Video decoders
 
 - [H.264](video/dec/h264.md): speed, memory and delay next to FFmpeg, and what is left to do
+- [H.265](video/dec/h265.md): decoding on a GPU next to FFmpeg, and what the driver does not tell
 
 ### Video: common ideas
 

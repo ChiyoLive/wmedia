@@ -8,44 +8,23 @@ use crate::{
     ANNEX_B, Error, Feature, H264, Kept, LENGTH_PREFIXED, ParameterStore, Pictures, Pps, Reference,
     SliceHeader, SliceKind, Sps, Started, avc::AvcRecord, bits::BitReader, nal, recovery_point,
 };
-use std::{
-    collections::VecDeque,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
+use std::{sync::Arc, time::Duration};
+use wmedia_core::{
+    Codec, Output, Packet, StreamDesc, SubmitError, Timestamp, Video,
+    decode::{self, Decoded, Handle, Info, Queue, Work},
 };
-use wmedia_core::{Codec, ColorTags, Output, Packet, StreamDesc, SubmitError, Timestamp, Video};
 
 // The largest frame of any level (table A-1).
 const MOST_MACROBLOCKS: u32 = 139_264;
 
 /// Decodes single pictures. It gets the slices of a picture one after the
-/// other and then [submit](Self::submit), which need not wait for the result.
-pub trait Backend {
-    /// Handle of a picture. Clones refer to the same one.
-    type Picture: Clone;
-    /// Failures of the backend and of the stream.
-    type Error: From<Error>;
-
+/// other and then [submit](decode::Backend::submit).
+pub trait Backend: decode::Backend<Error: From<Error>> {
     /// Whether the memory of the pictures suits this parameter set.
     fn fits(&self, sps: &Sps) -> bool;
 
     /// Prepare for pictures of another kind. Nothing refers to earlier ones.
     fn configure(&mut self, sps: &Sps) -> Result<(), Self::Error>;
-
-    /// Whether there is memory for one more picture. A limit has to leave room
-    /// for all references, the pictures that wait for display and those in
-    /// work, so that only the application can use it up.
-    fn has_room(&self) -> bool {
-        true
-    }
-
-    /// Block until the application returns memory or the time is over.
-    fn wait_for_room(&self, _limit: Duration) -> bool {
-        true
-    }
 
     /// Begin a picture. Its slices follow.
     fn start(&mut self, _start: Start<'_, Self::Picture>) -> Result<(), Self::Error> {
@@ -54,22 +33,6 @@ pub trait Backend {
 
     /// Add a slice to the current picture. Returns false if it is not usable.
     fn slice(&mut self, slice: Slice<'_, Self::Picture>) -> Result<bool, Self::Error>;
-
-    /// Start to decode the current picture. All its slices are known.
-    fn submit(&mut self) -> Result<Self::Picture, Self::Error>;
-
-    /// Forget the current picture and the last ones, before a jump.
-    fn reset(&mut self);
-
-    /// Whether the picture is decoded, successfully or not.
-    fn is_complete(&self, picture: &Self::Picture) -> bool;
-
-    /// Block until the picture is complete. Returns false when the time is
-    /// over.
-    fn wait(&self, picture: &Self::Picture, limit: Duration) -> bool;
-
-    /// What happened to a complete picture.
-    fn outcome(&self, picture: &Self::Picture) -> Outcome;
 }
 
 /// What all slices of a picture share. The header is that of the first one.
@@ -108,53 +71,6 @@ pub struct Slice<'a, P> {
     /// the alignment.
     pub header_bits: usize,
 }
-
-/// How the decoding of a picture went.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Outcome {
-    /// Some samples were not decoded.
-    pub lost: bool,
-    /// Prediction from a picture that was never received.
-    pub missing: bool,
-    /// A reference list has entries without a picture, and nobody knows
-    /// whether they were used. Streams may have such lists.
-    pub unknown: bool,
-    /// [IDs](Reference::id) of the pictures that this one was predicted from.
-    pub used: Vec<u32>,
-}
-
-/// What a frame needs besides its samples.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Info {
-    /// Visible size.
-    pub size: Video,
-    /// First visible column and row of the decoded picture.
-    pub crop: [u32; 2],
-    /// Color description of the stream.
-    pub color: Option<ColorTags>,
-    /// Presentation time of the packet.
-    pub pts: Option<Timestamp>,
-}
-
-/// A picture that is ready for display.
-#[derive(Clone, Debug)]
-pub struct Decoded<P> {
-    /// Handle from the backend.
-    pub picture: P,
-    /// Size, color and time.
-    pub info: Info,
-    /// Some samples may differ from those that the encoder intended.
-    pub damaged: bool,
-}
-
-struct Stored<P> {
-    picture: P,
-    info: Info,
-    // Set before the picture leaves the decoder.
-    damaged: AtomicBool,
-}
-
-type Handle<P> = Arc<Stored<P>>;
 
 /// Parameter sets in the description of a stream. Streams with start codes can
 /// have them in the packets instead.
@@ -200,41 +116,27 @@ struct Current<P> {
     references: Vec<(u32, Handle<P>)>,
     // A slice was not usable.
     damaged: bool,
-    repaired_at: Option<u16>,
-}
-
-// A picture whose damage is not known yet, in decoding order.
-struct Running<P> {
-    picture: Handle<P>,
-    references: Vec<(u32, Handle<P>)>,
-    number: u16,
-    damaged: bool,
-    // A recovery point promises right pictures from this frame_num on.
-    repaired_at: Option<u16>,
+    recovers: bool,
 }
 
 /// Decoder without the part that decodes pictures. Its methods follow the
 /// contract of [Decoder](wmedia_core::Decoder).
 pub struct Pipeline<B: Backend> {
     backend: B,
-    // Pictures that may be incomplete at once.
-    depth: usize,
+    queue: Queue<B::Picture>,
     stream: Option<Arc<StreamDesc<Video>>>,
     // Bytes per length field, or none for start codes.
     length_size: Option<usize>,
     sets: ParameterStore,
     pictures: Pictures<Handle<B::Picture>>,
     current: Option<Current<B::Picture>>,
-    running: VecDeque<Running<B::Picture>>,
-    ready: VecDeque<Handle<B::Picture>>,
     // Whether there was a picture where decoding can start.
     started: bool,
     // recovery_frame_cnt before the next picture.
     recovery: Option<u16>,
-    // frame_num from which on the damage of older pictures is repaired.
+    // frame_num from which on a recovery point promises right pictures.
     repaired: Option<u16>,
     raw: Vec<u8>,
-    finished: bool,
 }
 
 impl<B: Backend> Pipeline<B> {
@@ -243,19 +145,16 @@ impl<B: Backend> Pipeline<B> {
     pub fn new(backend: B, depth: usize) -> Self {
         Self {
             backend,
-            depth,
+            queue: Queue::new(depth),
             stream: None,
             length_size: None,
             sets: ParameterStore::default(),
             pictures: Pictures::default(),
             current: None,
-            running: VecDeque::new(),
-            ready: VecDeque::new(),
             started: false,
             recovery: None,
             repaired: None,
             raw: Vec::new(),
-            finished: false,
         }
     }
 
@@ -269,11 +168,10 @@ impl<B: Backend> Pipeline<B> {
         &mut self,
         packet: Packet<Video>,
     ) -> Result<(), SubmitError<Packet<Video>, B::Error>> {
-        if self.finished {
+        if self.queue.is_finished() {
             return Err(SubmitError::Finished(packet));
         }
-        self.settle();
-        if self.ready.len() > self.depth || self.busy() || !self.backend.has_room() {
+        if !self.queue.accepts(&self.backend) {
             return Err(SubmitError::Full(packet));
         }
         let codec = &packet.stream.codec;
@@ -288,41 +186,19 @@ impl<B: Backend> Pipeline<B> {
 
     /// The next picture in display order.
     pub fn receive(&mut self) -> Result<Output<Decoded<B::Picture>>, B::Error> {
-        self.settle();
-        if self.pending().is_some() {
-            return Ok(Output::Pending);
-        }
-        let Some(next) = self.ready.pop_front() else {
-            return Ok(if self.finished {
-                Output::End
-            } else if self.backend.has_room() {
-                Output::NeedInput
-            } else {
-                Output::Pending
-            });
-        };
-        if let Some(at) = self.position(&next) {
-            for _ in 0..=at {
-                self.resolve();
-            }
-        }
-        Ok(Output::Ready(Decoded {
-            picture: next.picture.clone(),
-            info: next.info,
-            damaged: next.damaged.load(Ordering::Relaxed),
-        }))
+        Ok(self.queue.receive(&self.backend))
     }
 
     /// Complete the last picture and queue everything.
     pub fn finish(&mut self) -> Result<(), B::Error> {
-        if self.finished {
+        if self.queue.is_finished() {
             return Ok(());
         }
         self.end_picture()?;
         self.release();
         self.backend.reset();
         self.started = false;
-        self.finished = true;
+        self.queue.finish();
         Ok(())
     }
 
@@ -330,38 +206,18 @@ impl<B: Backend> Pipeline<B> {
     pub fn reset(&mut self) {
         self.pictures.clear();
         self.current = None;
-        // The backend keeps what unfinished pictures need.
-        self.running.clear();
-        self.ready.clear();
+        self.queue.reset();
         self.backend.reset();
         self.started = false;
         self.recovery = None;
         self.repaired = None;
-        self.finished = false;
     }
 
     /// Block until the next picture is ready. Returns false when the time is
     /// over, or at once when the decoder needs more input or has ended. If the
     /// application holds all memory, this waits for it to return some.
     pub fn wait(&self, limit: Duration) -> bool {
-        let mut start = None;
-        let mut left = || {
-            let start = start.get_or_insert_with(Instant::now);
-            limit.saturating_sub(start.elapsed())
-        };
-        while let Some(picture) = self.pending() {
-            if !self.backend.wait(picture, left()) {
-                return false;
-            }
-        }
-        if !self.ready.is_empty() {
-            return true;
-        }
-        if self.finished || self.backend.has_room() {
-            return false;
-        }
-        // Receiving lets go of what complete pictures refer to.
-        !self.running.is_empty() || self.backend.wait_for_room(left())
+        self.queue.wait(&self.backend, limit)
     }
 
     fn configure(&mut self, stream: &Arc<StreamDesc<Video>>) -> Result<(), Error> {
@@ -494,10 +350,12 @@ impl<B: Backend> Pipeline<B> {
             references: references.collect(),
         })?;
         self.started = true;
-        let repaired_at = self.recovery.take().map(|count| {
+        let recovery = self.recovery.take();
+        if let Some(count) = recovery {
             let modulus = 1u32 << sps.frame_num_bits;
-            ((u32::from(header.frame_num) + u32::from(count)) % modulus) as u16
-        });
+            let number = (u32::from(header.frame_num) + u32::from(count)) % modulus;
+            self.repaired = Some(number as u16);
+        }
         self.current = Some(Current {
             header: header.clone(),
             started,
@@ -512,7 +370,7 @@ impl<B: Backend> Pipeline<B> {
             slices: Vec::new(),
             references: Vec::new(),
             damaged: false,
-            repaired_at,
+            recovers: recovery.is_some(),
         });
         Ok(())
     }
@@ -577,110 +435,40 @@ impl<B: Backend> Pipeline<B> {
         let Some(current) = self.current.take() else {
             return Ok(());
         };
-        // Only a damaged packet can have more pictures than there is room for.
-        while self.busy() || !self.backend.has_room() {
-            if self.running.is_empty() {
-                // The application holds all memory, so this one is lost.
-                return Ok(());
-            }
-            self.resolve();
+        let recovered = self.repaired == Some(current.header.frame_num);
+        if recovered {
+            self.repaired = None;
         }
-        let picture = Arc::new(Stored {
-            picture: self.backend.submit()?,
+        let work = Work {
             info: current.info,
-            damaged: AtomicBool::new(false),
-        });
-        self.running.push_back(Running {
-            picture: picture.clone(),
             references: current.references,
-            number: current.header.frame_num,
             damaged: current.damaged,
-            repaired_at: current.repaired_at,
-        });
-        let ready = &mut self.ready;
+            recovers: current.recovers,
+            recovered,
+        };
+        let Some(picture) = self.queue.submit(&mut self.backend, work)? else {
+            return Ok(());
+        };
+        let queue = &mut self.queue;
         self.pictures
             .finish(&current.header, current.started, picture, |picture| {
-                ready.push_back(picture);
+                queue.show(picture);
             });
         Ok(())
     }
 
     // Queue all pictures for output. Later ones cannot refer to them.
     fn release(&mut self) {
-        let ready = &mut self.ready;
-        self.pictures.flush(|picture| ready.push_back(picture));
+        let queue = &mut self.queue;
+        self.pictures.flush(|picture| queue.show(picture));
         self.pictures.clear();
-    }
-
-    // Let go of what complete pictures refer to.
-    fn settle(&mut self) {
-        let complete = |r: &Running<_>| self.backend.is_complete(&r.picture.picture);
-        let count = self.running.iter().take_while(|r| complete(r)).count();
-        for _ in 0..count {
-            self.resolve();
-        }
-    }
-
-    // Wait for the oldest picture and find out whether it is damaged.
-    fn resolve(&mut self) {
-        let Some(running) = self.running.pop_front() else {
-            return;
-        };
-        self.backend.wait(&running.picture.picture, Duration::MAX);
-        let outcome = self.backend.outcome(&running.picture.picture);
-        if running.repaired_at.is_some() {
-            self.repaired = running.repaired_at;
-        }
-        let mut damaged = outcome.lost || running.damaged;
-        if damaged {
-            // This may lie in what was already repaired.
-            self.repaired = None;
-        }
-        if self.repaired == Some(running.number) {
-            self.repaired = None;
-        } else {
-            // Until a recovery point is complete, references are missing
-            // because decoding began in the middle of the stream.
-            damaged |= outcome.missing
-                || outcome.unknown && self.repaired.is_some()
-                || running.references.iter().any(|(id, picture)| {
-                    picture.damaged.load(Ordering::Relaxed) && outcome.used.contains(id)
-                });
-        }
-        running.picture.damaged.store(damaged, Ordering::Relaxed);
-    }
-
-    // As many pictures are incomplete as there may be.
-    fn busy(&self) -> bool {
-        let running = self.running.iter();
-        let incomplete = running.filter(|r| !self.backend.is_complete(&r.picture.picture));
-        incomplete.count() >= self.depth.max(1)
-    }
-
-    fn position(&self, picture: &Handle<B::Picture>) -> Option<usize> {
-        let mut running = self.running.iter();
-        running.position(|r| Arc::ptr_eq(&r.picture, picture))
-    }
-
-    // The incomplete picture that the application has to wait for.
-    fn pending(&self) -> Option<&B::Picture> {
-        let blocking = match self.ready.front() {
-            // Damage passes from picture to picture in decoding order.
-            Some(next) => self.position(next).map_or(0, |at| at + 1),
-            None if self.busy() || !self.backend.has_room() => self.running.len(),
-            None => 0,
-        };
-        let running = self.running.iter().take(blocking);
-        running
-            .map(|r| &r.picture.picture)
-            .find(|picture| !self.backend.is_complete(picture))
     }
 }
 
 impl<P: Clone> Reference<Handle<P>> {
     fn handle(self) -> Reference<P> {
         Reference {
-            picture: self.picture.picture.clone(),
+            picture: self.picture.picture().clone(),
             id: self.id,
             order: self.order,
             long_term: self.long_term,
@@ -692,7 +480,7 @@ impl<P: Clone> Reference<Handle<P>> {
 impl<P: Clone> Kept<Handle<P>> {
     fn handle(self) -> Kept<P> {
         Kept {
-            picture: self.picture.picture.clone(),
+            picture: self.picture.picture().clone(),
             id: self.id,
             number: self.number,
             long_term: self.long_term,
