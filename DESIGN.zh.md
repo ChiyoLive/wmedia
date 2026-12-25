@@ -119,7 +119,7 @@ flowchart TD
 | `wmedia_audio` | AAC-LC 编码器；之后加入 Opus、AAC 解码和重采样 | core, aac |
 | `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264 |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
-| `wmedia_bench` | 对比 OpenH264、x264 和 FFmpeg 的 benchmark、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec |
+| `wmedia_bench` | 对比 OpenH264、x264 和 FFmpeg 的 benchmark、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, hw, aac, audio, format |
 
 [第三方测试 crate](tests/external_codec) 只依赖 core。[互操作测试](crates/wmedia_format/tests/interop.rs) 在外部实现映射，把合成样本写入 MP4 与 fMP4，另测重试、配置切换与快照共享。[录制测试](crates/wmedia_format/tests/recording.rs) 用真实 H.264 与预制 AAC-LC 验证 §11.2 的中途起录、取消、音频偏移、配置拒绝与停止，覆盖 fMP4 尾部截断后仅保留完整分片的场景。
 

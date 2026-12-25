@@ -52,6 +52,10 @@ pub(super) trait Codec {
     fn open(&self, threads: usize) -> Result<Self::Decoder>;
     fn packets(path: &Path) -> io::Result<Self::Packets>;
     fn unsupported(error: &Self::Error) -> Option<Feature>;
+    /// Copy a picture from the device to memory.
+    fn download(&mut self, _: &<Self::Decoder as Decoder>::Frame) -> Result<()> {
+        Err("these pictures already are in memory".into())
+    }
     /// The visible samples as yuv420p, plane by plane without padding.
     fn write(
         &mut self,
@@ -444,6 +448,9 @@ pub enum Command {
         /// fast as possible
         #[arg(long, value_name = "FPS")]
         pace: Option<NonZeroU32>,
+        /// Copy each picture from the GPU to memory and print how long it takes
+        #[arg(long, conflicts_with = "output")]
+        download: bool,
     },
     /// Compare all pictures with those of another decoder
     Compare {
@@ -492,13 +499,35 @@ fn run<C: Codec>(mut codec: C, command: Command) -> Result<()> {
     let report = match command {
         Command::Run {
             input,
+            download: true,
+            pace,
+            ..
+        } => {
+            let mut times = Vec::new();
+            let report = decode(codec, &input.stream, input.threads, pace, |codec, frame| {
+                let start = Instant::now();
+                codec.download(frame)?;
+                times.push(start.elapsed());
+                Ok(())
+            })?;
+            times.sort_unstable();
+            for percent in [50, 95] {
+                let value = percentile(&times, percent);
+                eprintln!("download_p{percent}_ms={value:.3}");
+            }
+            report
+        }
+        Command::Run {
+            input,
             output: None,
             pace,
+            ..
         } => decode(codec, &input.stream, input.threads, pace, |_, _| Ok(()))?,
         Command::Run {
             input,
             output: Some(output),
             pace,
+            ..
         } => {
             let mut output: BufWriter<Box<dyn Write>> =
                 BufWriter::new(if output.as_os_str() == "-" {

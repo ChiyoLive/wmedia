@@ -36,14 +36,14 @@ assert_eq!(packets.len(), 48);
 ```
 
 - **Formats.** 44.1 and 48 kHz, mono and stereo, 24 to 256 kbit/s per channel. Input is 32-bit float with full scale at ±1.0.
-- **Output.** Raw access units of 1024 samples with a two-byte AudioSpecificConfig, as the muxers in `wmedia_format` expect. `encoder.stream()` equals `wmedia_format::aac_lc(format)`. Add ADTS headers yourself where a transport needs them, as in the [example](examples/encode_aac.rs).
+- **Output.** Raw access units of 1024 samples with a two-byte AudioSpecificConfig, as the muxers in `wmedia_format` expect. `encoder.stream()` describes them for a muxer. Add ADTS headers yourself where a transport needs them, as the [benchmark](../wmedia_bench/src/audio/enc/aac.rs) does.
 - **Time.** A packet's position is that of the samples a decoder returns for it. The first packet therefore starts 1024 samples before the input. Muxers drop it when a recording starts there. Beyond those 1024 samples the encoder needs the next 1600, which adds 33 ms at 48 kHz.
 - **Gaps.** Blocks must follow one another. A block with a position that does not match returns `Error::Discontinuity` and is handed back. Send silence, or drain and reset the session.
 - **Bitrate.** The rate varies inside the decoder buffer that the standard defines. The average stays at the target or below it. Quiet passages use less and are not padded.
 
 The encoder uses block switching, temporal noise shaping, mid/side stereo and a psychoacoustic model. Scalefactors come from a shortest-path search over measured bits and noise. It does not use perceptual noise substitution, intensity stereo or HE-AAC. Floating-point library functions differ between platforms, so streams are not guaranteed to be identical bit by bit across them.
 
-See the [benchmark](../wmedia_bench/README.md#compare-aac-encoders) for speed and measured noise against other encoders.
+See the [benchmark](../wmedia_bench/README.md#follow-the-aac-encoder) for speed and measured noise against other encoders.
 
 ## Third-party code
 

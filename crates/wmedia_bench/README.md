@@ -12,8 +12,11 @@ Code, scripts, presets and notes share one order: audio or video, then `enc` or 
 |---|---|
 | `src/video/enc/h264` | `wmedia_bench enc h264 track` and `compare` to tune the software encoder, `run` for the presets and a GPU |
 | `src/video/dec` | `wmedia_bench dec FORMAT run`, `compare` and `damage`. A format or backend adds only its packets and settings |
+| `src/audio` | `wmedia_bench enc aac run`, and the ear model |
+| `src/mux.rs` | `wmedia_bench mux`, which records a raw stream into a container |
 | `tools/common` | Corpus, streams, process measurement and the records of results |
 | `tools/video/enc`, `tools/video/dec`, `tools/audio/enc` | Comparisons with other codecs |
+| `tools/mux` | Check and timing of the MP4 and FLV writers |
 | `datasets` | [Clips and encoded streams](datasets/README.md) |
 | `research` | [Results and what we learned](research/README.md) |
 
@@ -52,6 +55,7 @@ python3 "$D" report                          # the last record of each backend a
 | `delay` | Most packets that went in after the one of a picture before it came out. Includes reordering |
 | `latency_p95`, `latency_p99` | From submitting a packet to receiving its picture when packets arrive as fast as possible |
 | `live_p50`, `live_p95`, `live_p99` | The same when 60 packets arrive per second, as from a live source. A late packet counts from when it was due. Measured with eight software threads and on a GPU. FFmpeg has no such number, so compare it with earlier records |
+| `download_p50`, `download_p95` | Only on a GPU: time to copy a picture to memory, for a program that needs it there. Measured in a run of its own with 60 packets per second. Compare it with earlier records |
 | `first_frame` | From opening our decoder to receiving the first picture. The device is there before. FFmpeg has no such number, so compare it with earlier records |
 
 If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.yuv` names the first wrong sample.
@@ -133,17 +137,47 @@ Every point needs at least 90% of the reference throughput on the same machine. 
 
 The comparison with [rusty_h264](research/video/enc/protocols/single_slice.md#compare-all-three-tracks-to-rusty_h264) and the [single-slice test](research/video/enc/protocols/single_slice.md) are separate diagnostics.
 
-## Compare AAC encoders
+## Follow the AAC encoder
 
-`tools/audio/enc/aac.py` encodes the same audio with `wmedia_audio` and any AAC encoder of the installed FFmpeg, decodes everything with FFmpeg and measures the remaining noise. It needs `ffmpeg` on PATH.
+`tools/audio/enc/aac.py` encodes the same sound with `wmedia_audio` and with FFmpeg's own `aac`, decodes both with FFmpeg and measures the noise that remains. It needs `ffmpeg` on PATH, a release build and the [sound clips](datasets/README.md#pictures-and-sound), about 0.5 GB.
 
 ```sh
-python3 crates/wmedia_bench/tools/audio/enc/aac.py music.wav speech.wav --bitrate 96000 --bitrate 128000 --encoder aac --encoder aac_mf
+cargo build --release --locked -p wmedia_bench --features rayon --bin wmedia_bench --example audio_quality
+python3 crates/wmedia_bench/tools/common/corpus.py sync --media audio
+A=crates/wmedia_bench/tools/audio/enc/aac.py
+python3 "$A" check                           # FFmpeg decodes every stream and gets the right length, seconds
+python3 "$A" speed --save                    # one thread, three minutes on a quiet machine
+python3 "$A" quality --save                  # 96, 128 and 192 kbit/s, half a minute
+python3 "$A" report                          # the last records and what became worse
+python3 "$A" quality --file music.wav --encoder aac_mf --bitrate 128000  # any file and encoder, without a record
 ```
 
-Give it any files, or use `--split dev` for the clips with sound in the [shared corpus](datasets/README.md#pictures-and-sound). Prepare those first with `corpus.py sync --media audio`, about 0.5 GB. Tune with `dev` and keep `validation` for checking a finished change.
+- **Speed.** All clips in a row, once and five times, at 128 kbit/s. As for the decoders, the difference leaves out the start and only a quiet machine counts. `realtime` is seconds of sound per second, `cpu` the CPU time in ms per second of sound. `report` fails when the speed relative to FFmpeg drops by more than 5%.
+- **Quality.** Every clip and a synthetic one with clicks and plucked strings. The [ear model](src/audio/ear.rs) reports noise-to-mask ratios in decibels. Lower is better. `typical` is the usual frame, `worst5` the level that 5% of the frames exceed, `disturbed` the percentage of frames with a clearly audible band, and the `transient` metrics use short windows to expose pre-echo. `report` fails when one of the ratios is more than 0.1 dB higher than in our last record.
+- **Limits.** The model follows parts of BS.1387 but is not PEAQ and was not checked against listeners. Use it to compare encoders and versions, then listen. The records use all clips, also those of `validation`, so choose other sound or `--input` with `dev` clips to tune.
 
-The first clip is always a synthetic one with clicks and plucked strings. The [ear model](src/audio/ear.rs) reports noise-to-mask ratios in decibels. Lower is better. `typical` is the usual frame, `worst5` the level that 5% of the frames exceed, `disturbed` the percentage of frames with a clearly audible band, and the `transient` columns use short windows to expose pre-echo. The model follows parts of BS.1387 but is not PEAQ and was not checked against listeners. Use it to compare encoders and versions, then listen. The [AAC notes](research/audio/enc/aac.md) have the results.
+The [AAC notes](research/audio/enc/aac.md) have the results, and [results.csv](research/audio/enc/results.csv) every record.
+
+## Follow the muxers
+
+`tools/mux/mux.py` records the [H.264 streams](datasets/README.md#encoded-streams) of the decoders with AAC sound into fragmented MP4, plain MP4 and FLV. Nothing is encoded or decoded while the clock runs. It needs `ffmpeg` and `ffprobe` on PATH and a release build.
+
+```sh
+cargo build --release --locked -p wmedia_bench --features rayon
+python3 crates/wmedia_bench/tools/common/streams.py sync
+M=crates/wmedia_bench/tools/mux/mux.py
+python3 "$M" check                           # all streams in all containers, seconds
+python3 "$M" speed --save                    # recordings of one hour, five minutes on a quiet machine
+python3 "$M" report                          # the last record and what became worse
+```
+
+- **Correctness.** FFmpeg reads each file back. All packets must be there with the same content, times and keyframes. FLV stores whole milliseconds, so there a time may be off by one.
+- **Speed.** Recordings of one hour at 60 pictures per second. `fps` is how many pictures with their sound we write per second. The output goes nowhere, so the disk does not matter.
+- **Memory.** `memory` is the peak of the process after that hour. Plain MP4 keeps its index in memory until the end, so it grows with the length.
+- **Size.** `overhead` is what the container adds to the packets, in bytes per picture. The parameter sets count as part of the container.
+- **FFmpeg is only for orientation.** It copies the same hour with `-c copy`, but it also has to read an MP4 file, and its values contain that. `report` therefore compares with our own last record and fails with 10% less speed, 5% more memory or 0.5% more overhead.
+
+The [notes](research/mux/mux.md) have the results, and [results.csv](research/mux/results.csv) every record.
 
 ## Choose the coding tools
 

@@ -4,6 +4,17 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## 2026-12-26
 
+- `tools/audio/enc/aac.py` has the actions `check`, `speed`, `quality` and `report` and keeps its results. It needs a release build and no longer calls cargo. FFmpeg's `aac` is the only reference with records.
+
+  | Before | Now |
+  |---|---|
+  | `aac.py FILE...` | `aac.py quality --file FILE`, repeatable |
+  | `aac.py --split dev --clip NAME` | `aac.py quality --input NAME`. Without it all sound clips |
+  | `--encoder aac --encoder aac_mf` | `--encoder NAME`, one for each run |
+  | `cargo run -p wmedia_audio --example encode_aac` | `wmedia_bench enc aac run` |
+
+- New command `wmedia_bench mux` and new tool `tools/mux/mux.py` for fragmented MP4, plain MP4 and FLV.
+- New metrics `download_p50` and `download_p95` for decoders on a GPU, and the option `--download` of `wmedia_bench dec h264 run`.
 - `decode.py speed` measures software with several threads as it does a GPU, from two lengths of each stream. The software records of the old rule are gone, because the time to start made us look up to nine points faster next to FFmpeg.
 - `decode.py speed` waits until other programs are quiet, repeats disturbed runs and saves each point when it is done.
 - `decode.py report` shows the last record of every backend. Before, a record of a GPU hid the software.

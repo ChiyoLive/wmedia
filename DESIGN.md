@@ -119,7 +119,7 @@ flowchart TD
 | `wmedia_audio` | AAC-LC encoder; later Opus, AAC decoding and resampling | core, aac |
 | `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264 |
 | `wmedia` | Feature-gated facade | core, other components optional |
-| `wmedia_bench` | Benchmark, quality and conformance harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc, h264_dec |
+| `wmedia_bench` | Benchmark, quality and conformance harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc, h264_dec, hw, aac, audio, format |
 
 The [downstream test crate](tests/external_codec) depends only on core. The [interoperability test](crates/wmedia_format/tests/interop.rs) writes synthetic samples to MP4 and fMP4 using an external mapping and checks retries, configuration changes and shared snapshots. The [recording test](crates/wmedia_format/tests/recording.rs) uses real H.264 and prepared AAC-LC for late joins, cancellation, audio offsets, configuration rejection and independent stopping (§11.2). It also checks playback of complete fragments after truncation.
 

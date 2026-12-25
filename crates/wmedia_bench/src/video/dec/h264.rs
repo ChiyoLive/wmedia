@@ -148,6 +148,11 @@ pub(in crate::video) mod gpu {
             }
         }
 
+        fn download(&mut self, frame: &Frame) -> Result<()> {
+            self.download.frame(frame)?;
+            Ok(())
+        }
+
         fn write(&mut self, frame: &Frame, output: &mut impl Write) -> Result<()> {
             let frame = self.download.frame(frame)?;
             let plane = |i| frame.plane(i).ok_or("not NV12");
@@ -166,7 +171,7 @@ pub(in crate::video) mod gpu {
 
 /// Access units, read as they are needed. The file never is in memory as a
 /// whole, which would hide what the decoder uses.
-pub(in crate::video) struct Units {
+pub(crate) struct Units {
     input: Option<File>,
     splitter: AccessUnits,
     ready: VecDeque<Bytes>,
@@ -174,7 +179,7 @@ pub(in crate::video) struct Units {
 }
 
 impl Units {
-    pub(in crate::video) fn open(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         Ok(Self {
             input: Some(File::open(path)?),
             splitter: AccessUnits::default(),

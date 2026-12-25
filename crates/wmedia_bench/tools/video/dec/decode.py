@@ -20,7 +20,7 @@ import streams
 RESULTS = records.BENCH / "research/video/dec/results.csv"
 UNITS = {"fps": "1/s", "cpu": "ms/frame", "memory": "MiB", "delay": "packets",
          "latency_p95": "ms", "latency_p99": "ms", "first_frame": "ms",
-         "live_p50": "ms", "live_p95": "ms", "live_p99": "ms"}
+         "live_p50": "ms", "live_p95": "ms", "live_p99": "ms", "download_p50": "ms", "download_p95": "ms"}
 RECORDS = records.Records("decoder", ("decoder", "backend", "version", "stream_id", "stream_sha256", "threads"),
                           ("stream_id", "stream_sha256", "threads", "backend"), UNITS)
 # What FFmpeg calls the same way to decode. Its pictures stay on the GPU like ours.
@@ -139,14 +139,26 @@ def run_ffmpeg(args, row, threads):
 DECODERS = {"wmedia": run_wmedia, "ffmpeg": run_ffmpeg}
 
 
-def live(args, row, threads):
-    """From when a packet is due to its picture when packets come at a fixed rate."""
-    done = subprocess.run(list(map(str, wmedia(args, row, "run", "--pace", LIVE_FPS, threads=threads))),
+def paced(args, row, threads, *rest):
+    """What the driver prints when packets come at a fixed rate."""
+    done = subprocess.run(list(map(str, wmedia(args, row, "run", "--pace", LIVE_FPS, *rest, threads=threads))),
                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     result = values(done.stderr)
     if done.returncode or result.get("frames") != row["frames"]:
         raise ValueError(f"{row['stream_id']}: failed with packets in real time: {done.stderr.strip()[-300:]}")
+    return result
+
+
+def live(args, row, threads):
+    """From when a packet is due to its picture."""
+    result = paced(args, row, threads)
     return {f"live_p{p}": float(result[f"latency_p{p}_ms"]) for p in (50, 95, 99)}
+
+
+def download(args, row, threads):
+    """Copying each picture from the GPU to memory. A run of its own, because it delays the pictures."""
+    result = paced(args, row, threads, "--download")
+    return {f"download_p{p}": float(result[f"download_p{p}_ms"]) for p in (50, 95)}
 
 
 def repeated(args, row, folder):
@@ -179,6 +191,8 @@ def measure(args, version, row, threads):
             result = records.difference(result, *longer, [int(r["frames"]) for r in lengths], ("first_frame",))
         if decoder == records.OURS and (args.backend != "software" or threads == LIVE_THREADS):
             result |= cpu_load.alone(cpu, lambda: live(args, row, threads))
+        if decoder == records.OURS and args.backend != "software":
+            result |= cpu_load.alone(cpu, lambda: download(args, row, threads))
         rows += RECORDS.rows(args, version, result, decoder=decoder, backend=args.backend, stream_id=row["stream_id"],
                              stream_sha256=row["stream_sha256"], threads=str(threads))
     return rows
@@ -207,8 +221,8 @@ def speed(args, rows):
 def table(rows):
     """Markdown with our value, FFmpeg's and the ratio of the speeds."""
     lines = ["| Stream | Backend | Threads | fps, wmedia / FFmpeg | Ratio | CPU ms per frame | Memory MiB "
-             "| Delay in packets | Latency p95 / p99 ms | Live latency p50 / p95 / p99 ms | First frame ms |",
-             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+             "| Delay in packets | Latency p95 / p99 ms | Live latency p50 / p95 / p99 ms | Copy to memory p50 / p95 ms | First frame ms |",
+             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     ratios = defaultdict(list)
 
     def small(value):
@@ -217,14 +231,18 @@ def table(rows):
         ratio = ours["fps"] / other["fps"]
         point = RECORDS.names(key)
         backend, threads = point["backend"], point["threads"]
-        # Not every point has it.
-        paced = " / ".join(f"{ours[f'live_p{p}']:.1f}" for p in (50, 95, 99)) if "live_p50" in ours else "–"
+
+        # Not every point has them.
+        def optional(name, *percents):
+            found = [ours.get(f"{name}_p{p}") for p in percents]
+            return "–" if None in found else " / ".join(f"{v:.1f}" for v in found)
         ratios[f"{backend} with {threads}"].append(ratio)
         lines.append(f"| {point['stream_id']} | {backend} | {threads} "
                      f"| {ours['fps']:.0f} / {other['fps']:.0f} "
                      f"| {ratio:.0%} | {small(ours['cpu'])} / {small(other['cpu'])} "
                      f"| {ours['memory']:.0f} / {other['memory']:.0f} | {ours['delay']:.0f} "
-                     f"| {ours['latency_p95']:.1f} / {ours['latency_p99']:.1f} | {paced} | {ours['first_frame']:.0f} |")
+                     f"| {ours['latency_p95']:.1f} / {ours['latency_p99']:.1f} "
+                     f"| {optional('live', 50, 95, 99)} | {optional('download', 50, 95)} | {ours['first_frame']:.0f} |")
     means = ", ".join(f"{geometric_mean(v):.0%} for {k}" for k, v in ratios.items())
     return "\n".join(lines) + f"\n\nMean speed relative to FFmpeg by backend and threads: {means}."
 

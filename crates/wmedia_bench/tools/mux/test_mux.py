@@ -1,0 +1,76 @@
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+
+import mux
+
+LOG = "video,1,0,1\naudio,1024\nvideo,2,1,0\naudio,2048\n"
+
+
+class MuxTests(unittest.TestCase):
+    def setUp(self):
+        self.wanted, self.sound = mux.expected(LOG)
+
+    def found(self, offset=0.0, **change):
+        copy = {kind: [(a + offset, b + offset, key) for a, b, key in packets] for kind, packets in self.wanted.items()}
+        return copy | change
+
+    def test_log_gives_seconds_and_packets(self):
+        self.assertEqual(self.wanted["video"], [(1 / 60, 0, True), (2 / 60, 1 / 60, False)])
+        self.assertEqual(self.wanted["audio"][1], (2048 / 48000, 2048 / 48000, True))
+        self.assertEqual(self.sound, [1, 2])
+
+    def test_a_container_may_only_move_everything(self):
+        for offset in (0, 0.5):
+            self.assertEqual(mux.difference(self.wanted, self.found(offset), 2e-6), "")
+        late = self.found(audio=[(a + 0.001, b + 0.001, key) for a, b, key in self.wanted["audio"]])
+        self.assertIn("audio packet 0", mux.difference(self.wanted, late, 2e-6))
+        self.assertEqual(mux.difference(self.wanted, late, mux.TOLERANCE["flv"]), "")
+        for change, text in (({"audio": self.wanted["audio"][:1]}, "1 audio packets instead of 2"),
+                             ({"video": []}, "0 video packets"),
+                             ({"video": [(a, b, True) for a, b, _ in self.wanted["video"]]}, "video packet 1")):
+            self.assertIn(text, mux.difference(self.wanted, self.found(**change), 1))
+
+    def test_streams_are_split_into_packets(self):
+        stream = b"\0\0\0\1\x67set\0\0\0\1\x68set\0\0\1\x65a\0\0\3\0b\0\0\0\1\x41c"
+        self.assertEqual(mux.nal_units(stream), [b"\x65a\0\0\3\0b", b"\x41c"])
+
+        def adts(data):
+            size = len(data) + 7
+            return bytes([0xff, 0xf1, 0x4c, 0x80 | size >> 11, size >> 3 & 255, (size & 7) << 5 | 31, 0xfc]) + data
+        packets = [b"a" * 5, b"b" * 3000]
+        self.assertEqual(mux.adts_packets(b"".join(map(adts, packets))), packets)
+        with self.assertRaisesRegex(ValueError, "broken"):
+            mux.adts_packets(adts(b"a") + bytes(9))
+
+    def test_report_compares_with_our_own_record(self):
+        def record(commit, **change):
+            base = {"schema": "1", "date": commit, "commit": commit, "machine": "cpu", "version": "v", "container": "mp4",
+                    "stream_id": "a", "stream_sha256": "1", "seconds": "3600", "rounds": "3", "unit": ""}
+            sides = {"wmedia": {"fps": 1e5, "memory": 40, "overhead": 50} | change, "ffmpeg": {"fps": 2e5, "memory": 60}}
+            return [base | {"muxer": side, "metric": k, "value": str(v)} for side, values in sides.items()
+                    for k, v in values.items()]
+
+        def report(*records):
+            with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as out:
+                args = SimpleNamespace(results=Path(tmp) / "results.csv", machine="cpu")
+                for rows in records:
+                    mux.RECORDS.append(args.results, rows)
+                return mux.report(args, {"a": {}}), out.getvalue()
+        ok, text = report(record("1"))
+        self.assertTrue(ok)
+        self.assertIn("| mp4 | a | 60 min | 10.0 / 5.0 | 40 / 60 | 50 |", text)
+        self.assertTrue(report(record("1"), record("2", fps=9.1e4, memory=41, overhead=50.1))[0])
+        for change, text in (({"fps": 8e4}, "a in mp4: 12.5 instead of 10.0 us per frame at 1"),
+                             ({"memory": 43}, "a in mp4: memory rose from 40.0 at 1 to 43.0 MiB"),
+                             ({"overhead": 51}, "a in mp4: overhead rose from 50.0")):
+            ok, out = report(record("1"), record("2", **change))
+            self.assertFalse(ok)
+            self.assertIn(text, out)
+
+
+if __name__ == "__main__":
+    unittest.main()

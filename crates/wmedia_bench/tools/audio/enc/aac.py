@@ -1,35 +1,65 @@
-"""Compare the AAC-LC encoder with other encoders on the same audio.
-
-Every encoder gets the same 48 kHz stereo float input and target bitrate.
-FFmpeg decodes all streams. The ear model of this crate then measures the
-noise. Speed is the best of three single-threaded runs of the whole program,
-so short clips understate it.
-"""
-
+"""Check the AAC-LC encoder, time it against FFmpeg and follow the results. See the bench README."""
 import argparse
 import array
-import concurrent.futures
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import csv
+import hashlib
 import math
 import os
+from pathlib import Path
 import random
+import re
+from statistics import mean
 import subprocess
 import sys
 import tempfile
-import time
-from pathlib import Path
+from typing import NamedTuple
 
 import _common  # noqa: F401
 import corpus
-from corpus_manifest import DEFAULT, SAMPLE_RATE, SPLITS, load, only
+from corpus_manifest import DEFAULT, SAMPLE_RATE, load, only
+import cpu_load
+import process
+import records
 
-ROOT = Path(__file__).resolve().parents[5]
+RESULTS = records.BENCH / "research/audio/enc/results.csv"
 RATE = SAMPLE_RATE
-FIELDS = ["total", "typical", "worst5", "disturbed", "transient_total", "transient_worst5"]
+# Bytes of a stereo sample as f32.
+FRAME = 8
+# A decoder returns these samples before the input.
+PRIMING = 1024
+# Noise-to-mask ratios in dB from the ear model, and the percentage of disturbed frames.
+NOISE = {"total": "dB", "typical": "dB", "worst5": "dB", "disturbed": "%", "transient_total": "dB",
+         "transient_worst5": "dB"}
+UNITS = {"realtime": "s/s", "cpu": "ms/s", "memory": "MiB", "kbps": "kbit/s", **NOISE}
+RECORDS = records.Records("encoder", ("encoder", "version", "input_id", "input_sha256", "bitrate"),
+                          ("input_id", "input_sha256", "bitrate"), UNITS, speed="realtime")
+BITRATES = (96_000, 128_000, 192_000)
+# All clips in a row, about three minutes, and how often the longer of two runs has them.
+SPEED = "all-sound"
+SPEED_BITRATE = 128_000
+REPEAT = 5
+# More noise than this in dB at the same target is worse. Our streams repeat exactly.
+WORSE = 0.1
 
 
-def run(*args, **kwargs):
-    return subprocess.run([str(a) for a in args], check=True, capture_output=True, text=True, **kwargs)
+class Input(NamedTuple):
+    name: str
+    sha: str
+    path: Path
+
+    @property
+    def seconds(self):
+        return self.path.stat().st_size / FRAME / RATE
+
+
+def executable(name):
+    return records.BENCH.parents[1] / "target/release" / (name + (".exe" if os.name == "nt" else ""))
+
+
+def run(*args):
+    return subprocess.run([str(a) for a in args], check=True, capture_output=True, text=True)
 
 
 def synthetic(path):
@@ -62,108 +92,271 @@ def synthetic(path):
     path.write_bytes(pcm.tobytes())
 
 
-def encode(encoder, pcm, out, bitrate):
-    if encoder == "wmedia":
-        run(BIN / f"encode_aac{EXE}", pcm, out, RATE, 2, bitrate)
-    else:
-        run("ffmpeg", "-v", "error", "-y", "-threads", 1, "-f", "f32le", "-ar", RATE, "-ac", 2, "-i", pcm,
-            "-c:a", encoder, "-b:a", bitrate, "-threads", 1, "-f", "adts", out)
-
-
-def quality(encoder, pcm, bitrate, folder):
-    stream = folder / f"{pcm.stem}.{encoder}.{bitrate}.aac"
-    decoded = stream.with_suffix(".f32")
-    encode(encoder, pcm, stream, bitrate)
-    result = run("ffmpeg", "-v", "error", "-y", "-f", "aac", "-i", stream, "-f", "f32le", decoded)
-    if result.stderr:
-        sys.exit(f"{stream.name} does not decode cleanly:\n{result.stderr}")
-    row = run(BIN / f"audio_quality{EXE}", pcm, RATE, 2, decoded).stdout.splitlines()[1]
-    values = [float(v) for v in row.rsplit(",", len(FIELDS))[1:]]
-    seconds = pcm.stat().st_size / 8 / RATE
-    decoded.unlink()
-    return {"clip": pcm.stem, "encoder": encoder, "target": bitrate,
-            "kbps": stream.stat().st_size * 8 / seconds / 1000, **dict(zip(FIELDS, values))}
-
-
-def locked_inputs(manifest, root, split, clips=()):
-    """Prepared sound from the shared corpus, checked against the lock. Never downloads."""
-    pinned = load(manifest.with_suffix(".lock.csv"), locked=True)
-    corpus.check_pair(load(manifest), pinned)
-    rows = {k: r for k, r in only(pinned, "audio").items() if r["split"] == split and (not clips or k in clips)}
-    if missing := set(clips).difference(rows):
-        raise ValueError(f"no sound in {split}: {', '.join(sorted(missing))}")
-    if not rows:
-        raise ValueError(f"no locked sound for {split}")
-    for row in rows.values():
-        path = corpus.audio_path(row, root)
+def clips(args):
+    """The locked sound clips, checked against the lock. Never downloads."""
+    pinned = load(args.manifest.with_suffix(".lock.csv"), locked=True)
+    corpus.check_pair(load(args.manifest), pinned)
+    found = []
+    for name, row in only(pinned, "audio").items():
+        path = corpus.audio_path(row, args.root)
+        if not path.exists():
+            raise ValueError(f"{name} is missing. Run tools/common/corpus.py sync --media audio")
         corpus.sound(row, path)
-        yield path
+        found.append(Input(name, row["audio_sha256"], path))
+    return found
 
 
-def mean(rows, encoder, bitrate):
-    own = [r for r in rows if r["encoder"] == encoder and r["target"] == bitrate]
-    return [sum(r[f] for r in own) / len(own) for f in ["kbps", *FIELDS]]
+def inputs(args, folder):
+    """Everything that `check` and `quality` encode."""
+    if args.file:
+        found = []
+        for i, source in enumerate(args.file):
+            path = folder / f"{i}.f32"
+            run("ffmpeg", "-v", "error", "-t", 30, "-i", source, "-map", "0:a:0", "-ar", RATE, "-ac", 2, "-f", "f32le", path)
+            found.append(Input(source.stem, corpus.digest(path), path))
+    else:
+        path = folder / "synthetic.f32"
+        synthetic(path)
+        found = [Input("synthetic", corpus.digest(path), path), *clips(args)]
+    if missing := set(args.input).difference(i.name for i in found):
+        raise ValueError(f"unknown input: {', '.join(sorted(missing))}")
+    return [i for i in found if not args.input or i.name in args.input]
+
+
+def ours(args, source, bitrate, *rest):
+    return [args.bin, "enc", "aac", "run", source, "--bitrate", bitrate, *rest]
+
+
+def theirs(args, source, bitrate, *rest):
+    return ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-y", "-threads", 1, "-f", "f32le", "-ar", RATE, "-ac", 2,
+            "-i", source, "-c:a", args.encoder, "-b:a", bitrate, "-threads", 1, *rest]
+
+
+def coded(args, side, source, bitrate, folder):
+    """Encode a clip and decode it with FFmpeg. Return the stream and its samples."""
+    stream = folder / f"{source.name}.{side}.{bitrate}.aac"
+    decoded = stream.with_suffix(".f32")
+    if side == records.OURS:
+        run(*ours(args, source.path, bitrate, "--output", stream))
+    else:
+        run(*theirs(args, source.path, bitrate, "-f", "adts", stream))
+    if errors := run("ffmpeg", "-v", "error", "-y", "-f", "aac", "-i", stream, "-f", "f32le", decoded).stderr:
+        raise ValueError(f"{source.name} at {bitrate} by {side} does not decode cleanly: {errors.strip()[-300:]}")
+    return stream, decoded
+
+
+def problem(args, source, bitrate, folder):
+    """Return what is wrong with our stream, or nothing."""
+    try:
+        stream, decoded = coded(args, records.OURS, source, bitrate, folder)
+    except ValueError as e:
+        return str(e)
+    more = (decoded.stat().st_size - source.path.stat().st_size) // FRAME - PRIMING
+    stream.unlink()
+    decoded.unlink()
+    # The last packet is filled up with silence.
+    return "" if 0 <= more < 1024 else f"{source.name} at {bitrate} decodes to {more} samples more than the input"
+
+
+def check(args, found, folder):
+    jobs = [(source, bitrate) for source in found for bitrate in args.bitrate]
+    with ThreadPoolExecutor(args.jobs) as pool:
+        bad = [text for text in pool.map(lambda job: problem(args, *job, folder), jobs) if text]
+    print("\n".join([*bad, f"{len(bad)} of {len(jobs)} streams are wrong"]), flush=True)
+    return not bad
+
+
+def run_wmedia(args, source, seconds):
+    with tempfile.TemporaryFile("w+", encoding="utf-8") as log:
+        _, cpu, memory = process.timed(ours(args, source, SPEED_BITRATE), log)
+        log.seek(0)
+        spent = re.search(r"^seconds=(\S+)", log.read(), re.M)
+    return {"realtime": seconds / float(spent[1]), "cpu": cpu * 1000 / seconds, "memory": memory}
+
+
+def run_ffmpeg(args, source, seconds):
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
+        _, cpu, memory = process.timed(theirs(args, source, SPEED_BITRATE, "-benchmark", "-f", "null", "-"), log)
+        log.seek(0)
+        # Like the time of our driver, this leaves out starting the process.
+        spent = re.search(r"\brtime=([0-9.]+)", log.read())
+    return {"realtime": seconds / float(spent[1]), "cpu": cpu * 1000 / seconds, "memory": memory}
+
+
+SIDES = {records.OURS: run_wmedia, "ffmpeg": run_ffmpeg}
+
+
+def speed(args, folder):
+    version = records.versions(args.save)
+    found = clips(args)
+    if not check(args, found, folder):
+        raise ValueError("a wrong encoder has no speed")
+    data = b"".join(source.path.read_bytes() for source in found)
+    sha = hashlib.sha256(data).hexdigest()
+    runs = []
+    for count in (1, REPEAT):
+        path = folder / f"{count}.f32"
+        with path.open("wb") as file:
+            for _ in range(count):
+                file.write(data)
+        runs.append((path, len(data) * count / FRAME / RATE))
+    cpu = cpu_load.host()
+
+    def side(measure):
+        return lambda: [cpu_load.alone(cpu, lambda r=r: measure(args, *r)) for r in runs]
+    samples = records.alternate({name: side(measure) for name, measure in SIDES.items()}, args.rounds)
+    rows = []
+    for name, taken in samples.items():
+        short, long = map(records.middle, zip(*taken, strict=True))
+        # The time to start weighs more for the faster program.
+        result = records.difference(short, long, [seconds for _, seconds in runs], speed="realtime")
+        rows += RECORDS.rows(args, version, result, encoder=name, input_id=SPEED, input_sha256=sha,
+                             bitrate=str(SPEED_BITRATE))
+    if args.save:
+        RECORDS.append(args.results, rows)
+    print(speed_table(rows))
+    return True
+
+
+def speed_table(rows):
+    lines = ["| Input | Target | Times real time, wmedia / FFmpeg | Ratio | CPU ms per second of sound | Memory MiB |",
+             "|---|---:|---:|---:|---:|---:|"]
+    for key, (own, other) in RECORDS.points(rows).items():
+        point = RECORDS.names(key)
+        lines.append(f"| {point['input_id']} | {int(point['bitrate']) // 1000} "
+                     f"| {own['realtime']:.0f} / {other['realtime']:.0f} | {own['realtime'] / other['realtime']:.0%} "
+                     f"| {own['cpu']:.1f} / {other['cpu']:.1f} | {own['memory']:.0f} / {other['memory']:.0f} |")
+    return "\n".join(lines)
+
+
+def noise(args, side, source, bitrate, folder):
+    """What the ear model hears of the coding noise."""
+    stream, decoded = coded(args, side, source, bitrate, folder)
+    line = run(args.ear, source.path, RATE, 2, decoded).stdout.splitlines()[1]
+    # The path can contain commas.
+    delay, *values = line.rsplit(",", len(NOISE) + 1)[1:]
+    if side == records.OURS and int(delay) != PRIMING:
+        raise ValueError(f"{source.name} at {bitrate} comes {delay} samples late instead of {PRIMING}")
+    kbps = stream.stat().st_size * 8 / source.seconds / 1000
+    stream.unlink()
+    decoded.unlink()
+    return {"kbps": kbps, **dict(zip(NOISE, map(float, values), strict=True))}
+
+
+def quality(args, found, folder):
+    version = records.versions(args.save)
+    jobs = [(side, source, bitrate) for bitrate in args.bitrate for source in found for side in SIDES]
+    rows = []
+    args.rounds = 1
+    with ThreadPoolExecutor(args.jobs) as pool:
+        for (side, source, bitrate), result in zip(jobs, pool.map(lambda job: noise(args, *job, folder), jobs), strict=True):
+            rows += RECORDS.rows(args, version, result, encoder=side, input_id=source.name, input_sha256=source.sha,
+                                 bitrate=str(bitrate))
+    if args.save:
+        RECORDS.append(args.results, rows)
+    print(noise_table(rows))
+    if args.csv:
+        with args.csv.open("w", newline="", encoding="utf-8") as file:
+            writer = csv.DictWriter(file, RECORDS.fields, lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(rows)
+    return True
+
+
+def noise_table(rows):
+    """Means over the inputs, then the usual frame of each."""
+    points = defaultdict(list)
+    for key, sides in RECORDS.points(rows).items():
+        point = RECORDS.names(key)
+        points[int(point["bitrate"])].append((point["input_id"], *sides))
+    lines = ["| Target | Encoder | kbit/s | Total | Typical | Worst 5% | Disturbed | Transients | Transients, worst 5% |",
+             "|---:|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for bitrate, inputs_ in sorted(points.items()):
+        for name, i in (("wmedia", 1), ("FFmpeg", 2)):
+            average = {k: mean(p[i][k] for p in inputs_) for k in ("kbps", *NOISE)}
+            cells = " | ".join(f"{average[k]:.1f}%" if unit == "%" else f"{average[k]:.2f}" for k, unit in NOISE.items())
+            lines.append(f"| {bitrate // 1000} | {name} | {average['kbps']:.1f} | {cells} |")
+    names = sorted({name for values in points.values() for name, *_ in values})
+    lines += ["", "| Typical, wmedia / FFmpeg | " + " | ".join(str(b // 1000) for b in sorted(points)) + " |",
+              "|---|" + "---:|" * len(points)]
+    for name in names:
+        cells = [next((f"{a['typical']:.1f} / {b['typical']:.1f}" for n, a, b in points[bitrate] if n == name), "–")
+                 for bitrate in sorted(points)]
+        lines.append(f"| {name} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def noisier(before, after, describe):
+    """Inputs with more noise than in the record before."""
+    for key in after.keys() & before.keys():
+        commit, (old, _) = before[key]
+        new = after[key][0]
+        for metric in (m for m, unit in NOISE.items() if unit == "dB"):
+            # Nothing beyond the two digits that the ear model prints.
+            if round(new[metric] - old[metric], 2) > WORSE:
+                yield f"{describe(RECORDS.names(key))}: {metric} rose from {old[metric]} dB at {commit} to {new[metric]} dB"
+
+
+def report(args):
+    """The last records of speed and quality."""
+    machine = args.machine or process.machine()
+    rows = [row for row in RECORDS.read(args.results) if row["machine"] == machine]
+    if not rows:
+        raise ValueError("no records of this machine")
+    ok = True
+    for title, table, wanted, rest in (
+            ("Speed", speed_table, lambda row: row["input_id"] == SPEED, {}),
+            ("Noise-to-mask ratios in dB, lower is better", noise_table, lambda row: row["input_id"] != SPEED,
+             {"changes": noisier, "limit": f"values more than {WORSE} dB higher"})):
+        if any(map(wanted, rows)):
+            print(f"## {title}\n")
+            ok &= RECORDS.report(args.results, args.machine, wanted, table, "{input_id} at {bitrate}".format_map, **rest)
+            print()
+    return ok
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("clips", nargs="*", type=Path, help="any audio or video files")
-    parser.add_argument("--split", choices=SPLITS, help="also use the sound clips of this corpus split")
-    parser.add_argument("--clip", action="append", default=[], help="with --split, only these clips")
+    parser.add_argument("action", choices=("check", "speed", "quality", "report"))
+    parser.add_argument("--input", action="append", default=[], help="check and quality: only this clip. Repeatable")
+    parser.add_argument("--file", type=Path, action="append", default=[],
+                        help="check and quality: the first 30 seconds of any file instead of the clips. Repeatable")
+    parser.add_argument("--bitrate", type=int, action="append", help="check and quality: repeatable, default 96, 128, 192k")
+    parser.add_argument("--encoder", default="aac", help="another AAC encoder of FFmpeg, such as aac_mf")
     parser.add_argument("--manifest", type=Path, default=DEFAULT)
     parser.add_argument("--root", type=Path, default=corpus.cache_root())
-    parser.add_argument("--seconds", type=float, default=30, help="use at most this much of each given file")
-    parser.add_argument("--bitrate", type=int, action="append", help="repeatable, default 128000")
-    parser.add_argument("--encoder", action="append", help="FFmpeg encoder names, default aac")
+    parser.add_argument("--bin", type=Path, default=executable("wmedia_bench"), help="release build")
+    parser.add_argument("--ear", type=Path, default=executable("examples/audio_quality"), help="release build")
+    parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
-    parser.add_argument("--csv", type=Path)
+    parser.add_argument("--save", action="store_true", help="speed and quality: append to the results")
+    parser.add_argument("--csv", type=Path, help="quality: write all values to this file")
+    parser.add_argument("--results", type=Path, default=RESULTS)
+    parser.add_argument("--machine", help="report: name of the processor if not this one")
     args = parser.parse_args()
-    if args.clip and not args.split:
-        parser.error("--clip requires --split")
+    args.root = args.root.expanduser()
+    args.bitrate = args.bitrate or list(BITRATES)
+    if args.save and (args.file or args.encoder != "aac"):
+        parser.error("only the clips next to FFmpeg's own encoder have records")
+    if args.action == "speed" and (args.file or args.input):
+        parser.error("speed always takes all clips")
+    if min(args.rounds, args.jobs) < 1:
+        parser.error("--rounds and --jobs must be positive")
     try:
-        locked = list(locked_inputs(args.manifest, args.root.expanduser(), args.split, args.clip)) if args.split else []
-    except (OSError, ValueError) as error:
-        parser.error(str(error))
-    encoders = ["wmedia", *(args.encoder or ["aac"])]
-    for package, example in (("wmedia_audio", "encode_aac"), ("wmedia_bench", "audio_quality")):
-        subprocess.run(["cargo", "build", "--release", "--locked", "-p", package, "--example", example],
-                       cwd=ROOT, check=True)
-    with tempfile.TemporaryDirectory() as name:
-        folder = Path(name)
-        inputs = [folder / "synthetic.f32"]
-        synthetic(inputs[0])
-        for i, clip in enumerate(args.clips):
-            inputs.append(folder / f"{i}-{clip.stem}.f32")
-            run("ffmpeg", "-v", "error", "-t", args.seconds, "-i", clip, "-map", "0:a:0",
-                "-ar", RATE, "-ac", 2, "-f", "f32le", inputs[-1])
-        inputs += locked
-        rows = []
-        for bitrate in args.bitrate or [128_000]:
-            jobs = [(e, pcm, bitrate, folder) for pcm in inputs for e in encoders]
-            with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-                rows += pool.map(lambda job: quality(*job), jobs)
-            # Nothing else runs while timing.
-            longest = max(inputs, key=lambda p: p.stat().st_size)
-            seconds = longest.stat().st_size / 8 / RATE
-            print(f"\n{bitrate // 1000} kbit/s, mean of {len(inputs)} clips, noise-to-mask ratio in dB (lower is better)")
-            print(f"{'encoder':10}{'kbit/s':>8}" + "".join(f"{f:>18}" for f in FIELDS) + f"{'x realtime':>12}")
-            for e in encoders:
-                average = mean(rows, e, bitrate)
-                spent = []
-                for _ in range(3):
-                    start = time.perf_counter()
-                    encode(e, longest, folder / "speed.aac", bitrate)
-                    spent.append(time.perf_counter() - start)
-                print(f"{e:10}{average[0]:8.1f}" + "".join(f"{v:18.2f}" for v in average[1:])
-                      + f"{seconds / min(spent):12.0f}")
-    if args.csv:
-        with args.csv.open("w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, rows[0])
-            writer.writeheader()
-            writer.writerows(rows)
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            if args.action == "report":
+                ok = report(args)
+            elif args.action == "speed":
+                ok = speed(args, folder)
+            else:
+                ok = {"check": check, "quality": quality}[args.action](args, inputs(args, folder), folder)
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"{e}\n{e.stderr or ''}")
+    except (OSError, ValueError, cpu_load.BusyHost) as e:
+        sys.exit(str(e))
+    sys.exit(not ok)
 
 
-BIN = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "release/examples"
-EXE = ".exe" if os.name == "nt" else ""
 if __name__ == "__main__":
     main()

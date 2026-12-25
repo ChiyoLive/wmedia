@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -48,6 +50,24 @@ class RecordsTests(unittest.TestCase):
         self.assertEqual({k: round(v, 9) for k, v in result.items()}, {"fps": 2, "cpu": 10, "memory": 20, "first": 4})
         with self.assertRaisesRegex(ValueError, "less time"):
             records.difference(short | {"fps": .1}, long | {"fps": 100}, [4, 20])
+        # Sound has seconds instead of pictures and another name for its speed.
+        sound = [{"realtime": v["fps"], "cpu": v["cpu"]} for v in (short, long)]
+        self.assertAlmostEqual(records.difference(*sound, [4, 20], speed="realtime")["realtime"], 2)
+
+    def test_report_takes_other_rules(self):
+        sound = records.Records("encoder", ("encoder", "clip"), ("clip",), {"realtime": "s/s"}, speed="realtime")
+        before, after = ({("cpu", "a"): ("c1", ({"realtime": v}, {"realtime": 100}))} for v in (90, 80))
+        after = {key: sides for key, (_, sides) in after.items()}
+        self.assertEqual(list(sound.slower(before, after, "{clip}".format_map)), ["a fell from 90% at c1 to 80%"])
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as out:
+            path = Path(tmp) / "results.csv"
+            for commit in "ab":
+                TABLE.append(path, [r | {"commit": commit, "date": commit} for side in ("wmedia", "ffmpeg")
+                                    for r in rows(side, "x", fps=9, cpu=2)])
+            for found, ok in (([], True), (["clip a is worse"], False)):
+                self.assertEqual(TABLE.report(path, "cpu", lambda _: True, lambda _: "", "{clip}".format_map,
+                                              lambda *_, found=found: found, "worse than ever"), ok)
+        self.assertIn("1 are worse than ever.\nclip a is worse", out.getvalue())
 
 
 if __name__ == "__main__":

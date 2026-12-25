@@ -132,6 +132,20 @@ class DecodeTests(unittest.TestCase):
             self.assertEqual(live.call_count, count)
             self.assertEqual("17.0 / 33.0 / 50.0" in decode.table(rows), bool(count))
 
+    def test_only_a_gpu_copies_to_memory(self):
+        copy = {"download_p50": 1.25, "download_p95": 2.}
+        with patch.object(decode, "wmedia", child(err="frames=4\ndownload_p50_ms=1.25\ndownload_p95_ms=2\n")):
+            self.assertEqual(decode.download(self.args, ROW, 1), copy)
+        for backend, count in (("software", 0), ("d3d12", 1)):
+            self.args.backend = backend
+            with (patch.object(decode, "DECODERS", {"wmedia": lambda *_: OURS, "ffmpeg": lambda *_: OTHER}),
+                  patch.object(decode, "repeated", lambda *_: ROW | {"frames": "20"}),
+                  patch.object(decode, "live", return_value=LIVE),
+                  patch.object(decode, "download", return_value=copy) as download):
+                rows = decode.measure(self.args, {"wmedia": "a", "ffmpeg": "b"}, ROW, 1)
+            self.assertEqual(download.call_count, count)
+            self.assertEqual("| 1.2 / 2.0 |" in decode.table(rows), bool(count))
+
     def test_records_need_a_commit(self):
         self.args.save = True
         with patch.object(records, "output", lambda *_: " M file"), self.assertRaisesRegex(ValueError, "commit first"):

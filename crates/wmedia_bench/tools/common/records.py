@@ -47,19 +47,20 @@ def middle(runs):
     return {metric: median(run[metric] for run in runs) for metric in runs[0]}
 
 
-def difference(short, long, frames, once=()):
+def difference(short, long, frames, once=(), speed="fps"):
     """Values for the pictures that the longer run has more. `frames` are the pictures of both.
 
     Opening a codec on a GPU takes as long as many pictures, and the two
     programs start their clocks at different points. The difference of two
-    runs has neither. The metrics in `once` belong to the start.
+    runs has neither. The metrics in `once` belong to the start. Sound counts
+    in seconds instead of pictures, and `speed` is the name of its metric.
     """
     n, m = frames
-    seconds = (m / long["fps"] - n / short["fps"]) / (m - n)
+    seconds = (m / long[speed] - n / short[speed]) / (m - n)
     cpu = (m * long["cpu"] - n * short["cpu"]) / (m - n)
     if min(seconds, cpu) <= 0:
         raise ValueError(f"the longer run took less time ({seconds:.2g} s) or CPU time ({cpu:.2g} ms) per picture")
-    return long | {k: v for k, v in short.items() if k in once} | {"fps": 1 / seconds, "cpu": cpu}
+    return long | {k: v for k, v in short.items() if k in once} | {speed: 1 / seconds, "cpu": cpu}
 
 
 class Records:
@@ -68,13 +69,14 @@ class Records:
     `side` is the column that tells who worked, `fields` are the columns
     between the machine and the rounds, and `key` those that make a point.
     `free` are the columns of the key in which the reference may differ.
+    `speed` is the metric that tells how fast it is.
     """
 
-    def __init__(self, side, fields, key, units, free=()):
+    def __init__(self, side, fields, key, units, free=(), speed="fps"):
         self.side, self.units = side, units
         self.fields = [*HEAD, *fields, *TAIL]
         self.key = ("machine", *key)
-        self.free = free
+        self.free, self.speed = free, speed
 
     def rows(self, args, version, values, **about):
         """The rows of one side of a point."""
@@ -123,12 +125,16 @@ class Records:
         """Points whose speed relative to the reference fell by more than the limit."""
         for key in after.keys() & before.keys():
             commit, old = before[key]
-            a, b = (ours["fps"] / other["fps"] for ours, other in (old, after[key]))
+            a, b = (ours[self.speed] / other[self.speed] for ours, other in (old, after[key]))
             if b < a * SLOWER:
                 yield f"{describe(self.names(key))} fell from {a:.0%} at {commit} to {b:.0%}"
 
-    def report(self, path, machine, wanted, table, describe):
-        """Print the last record. Return whether no point became slower."""
+    def report(self, path, machine, wanted, table, describe, changes=None,
+               limit=f"more than {1 - SLOWER:.0%} slower relative to FFmpeg"):
+        """Print the last record. Return whether no point became worse.
+
+        `changes` replaces the comparison of the speed. `limit` says in words what it looks for.
+        """
         records = defaultdict(list)
         for row in self.read(path):
             if row["machine"] == (machine or process.machine()) and wanted(row):
@@ -141,8 +147,8 @@ class Records:
         # A record can lack some points, so each has its own predecessor.
         before = {key: (record[1], sides) for record in earlier for key, sides in self.points(records[record]).items()}
         after = self.points(records[last])
-        slower = sorted(self.slower(before, after, describe))
-        print(f"\n{len(after.keys() & before.keys())} of {len(after)} points have an earlier record. {len(slower)} are "
-              f"more than {1 - SLOWER:.0%} slower relative to FFmpeg.")
-        print("\n".join(slower))
-        return not slower
+        worse = sorted((changes or self.slower)(before, after, describe))
+        print(f"\n{len(after.keys() & before.keys())} of {len(after)} points have an earlier record. {len(worse)} are "
+              f"{limit}.")
+        print("\n".join(worse))
+        return not worse
