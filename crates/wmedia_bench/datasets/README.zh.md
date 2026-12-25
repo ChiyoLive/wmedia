@@ -42,7 +42,7 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 - `process`、`sync` 和 `verify` 优先使用 `--root PATH`，其次读取环境变量 `WMEDIA_CORPUS_DIR`，未设置或为空时使用 `~/.cache/wmedia/corpus/`。默认缓存可在不同工作区间共享，`cargo clean` 不会清除它。原视频在 `sources/`，制备结果在 `clips/<pixel_sha256>/<clip_id>.yuv` 或 `clips/<audio_sha256>/<clip_id>.f32`。
 - 切换目录不会自动迁移文件。要复用旧缓存，可将 `target/corpus/public-v1/` 下的 `sources/` 和 `clips/` 一起复制到新目录，或用 `--root target/corpus/public-v1` 继续使用原目录。
 
-当前锁定 73 个片段，覆盖 59 个独立作品，其中 62 个有画面，11 个只有声音。完整同步约需 25 GB 源文件空间和 39 GB 制备空间，只同步声音约需 0.5 GB。
+当前锁定 85 个片段，覆盖 62 个独立作品，其中 74 个有画面，11 个只有声音。完整同步约需 37 GB 源文件空间和 61 GB 制备空间，只同步声音约需 0.5 GB。
 
 ## 画面与声音
 
@@ -124,6 +124,25 @@ python3 "$B/tools/video/enc/join_quality.py" "$R" --mode live --clip shields --c
 | 30 | 480 | ileheart-milk-crown-long |
 | 30000/1001 | 480 | quizknock-long |
 | 25 | 400 | omuomu-long |
+
+### 游戏镜头运动
+
+视频开发集从 38 段增至 50 段。新增 12 个窗口覆盖 8 款游戏，其中 3 款为新作品。每段保留原生 1920×1080、60 fps 的连续 600 帧。编码前先分析原始画面的运动并检查预览。同一录像内的窗口互不重叠。回归时逐段检查，评估泛化能力时按 `content_id` 合并同一作品的结果。
+
+| 游戏 | 片段 ID | 观察重点 |
+|---|---|---|
+| CS:GO | `csgo-turn`、`csgo-hold` | 快速转视角与较稳定的视角，均有固定 HUD |
+| 0 A.D. | `zero-ad-pan`、`zero-ad-base` | 拖动地图与相对静止的基地 |
+| CarX Street | `carx-drift`、`carx-start` | 第三人称漂移与起步加速 |
+| GTA V | `shaka-driving-chase`、`shaka-driving-turn` | 带直播叠层的驾驶与转向 |
+| Apex Legends | `shaka-apex-combat` | 战斗、转视角与人像小窗 |
+| Freedoom | `freedoom-turn` | 第一人称在走廊中转向 |
+| EXVS | `exvs-combat` | 移动目标、粒子和镜头变化 |
+| Total War: Pharaoh | `pharaoh-battle` | 镜头横扫战场 |
+
+两个 CS:GO 窗口共用约 11.2 GB 的 [Xiph 录像](https://media.xiph.org/video/derf/twitch/y4m/CSGO.y4m)。请查看[录像与游戏内容的权利说明](https://media.xiph.org/video/derf/twitch/copyright.txt)，清单中整体许可和压缩历史均保留为未知。[Total War 官方演示](https://commons.wikimedia.org/wiki/File:Total_War-_PHARAOH_-_High_Tide_Gameplay_Showcase.webm)使用 [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。[CarX Street 录像](https://www.youtube.com/watch?v=YyB8VM0QyWA)取编号 299 的纯视频轨，许可未知。其余 5 款游戏使用开发集已有来源。Git 只保存清单和锁文件。
+
+独立估计水平位移的方法见[运动分析记录](../research/video/enc/common/motion_search.md#game-camera-motion)。锁文件中的 SI 和 TI 不表示位移量。
 
 ### 来源与许可
 
@@ -239,7 +258,7 @@ uv run --no-sync python "$C" check
 
 内容特征均针对最终编码输入，按原始亮度码值分析，不扩展范围。SI/TI 参考 [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications)，采用 [FFmpeg 滤镜](https://ffmpeg.org/ffmpeg-filters.html#siti)的实现，仅用于选片，跨尺寸或帧率应分开解读。
 
-[tracks.py](../research/video/enc/protocols/public_inputs.md#measuring-supplemental-inputs) 要求至少 41 帧。三个模式均支持 `--format 宽x高@帧率`，帧率传整数或精确分数，`--frames` 传锁定的帧数。ZeroLatency 的原六个回归输入仍可省略 `--format`。其他尺寸或帧率需要重新编译支持原生规格的 OpenH264 对照程序。
+[tracks.py](../research/video/enc/protocols/public_inputs.md#measuring-supplemental-inputs) 要求至少 41 帧。三个模式均支持 `--format 宽x高@帧率`，帧率传整数或精确分数，`--frames` 传锁定的帧数。ZeroLatency 的原六个回归输入仍可省略 `--format`。ZeroLatency Baseline 使用 OpenH264 对照程序。
 
 [整组开发集复测](../research/video/enc/mac/acceptance.md#history)可直接传 `--split dev`，省去逐条指定文件、尺寸、帧率和帧数。驱动会核对清单和锁文件，逐条校验已制备像素的哈希，再使用锁定的帧率和帧数。这个命令不会下载素材。自定义缓存目录沿用 `--root` 或 `WMEDIA_CORPUS_DIR`。加上 `--keep-going` 可在单个测量点失败后继续，错误记录在标准错误流中，整组结束时返回非零退出码。
 

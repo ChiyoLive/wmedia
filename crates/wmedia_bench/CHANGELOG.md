@@ -8,11 +8,15 @@ Changes that break commands, file formats or measuring rules of this harness. It
 - New command `wmedia_bench bd-rate` for curves from stdin.
 - The CPU load log of `tracks.py` also works on Windows.
 - `tools/common/records.py` keeps and compares the results of all tools. The commands and the results of `decode.py` stay the same.
+- ZeroLatency now defaults to Constrained High against x264 veryfast with `--tune zerolatency`. For Constrained Baseline use `--profile baseline --openh264 PATH`. Providing the wrapper selects Baseline by default. Candidate-only measurements need no wrapper.
+- Machine ZeroLatency rows include the verified candidate profile before `/gopN`. The scorecard adds `profile`. Remeasure both sides and extensions in separate directories. Untagged ZeroLatency archives cannot pass the new gate. Live and Recording tables keep their execution tags.
 - `decode.py report` compares each stream, backend and thread count with its own last record. Before it took the record before as a whole, which can be one of another backend. The output says how many points have an earlier record.
 - `decode.py speed` measures a GPU with two lengths of each stream. `fps` and `cpu` no longer contain the time to start. The GPU records of the old rule are gone. Software is measured as before.
 - New metric `first_frame`. The driver prints it as `first_frame_ms`.
 
 ## 2026-12-24
+
+- ZeroLatency now uses x264 veryfast with `--tune zerolatency` for quality and speed. Drop `--x264-zero`. Passing `--openh264 PATH` selects a separate comparison. The scorecard adds `control` and marks OpenH264 results `COMPARISON_ONLY`. Keep historical tables separate and measure fresh x264 ladders, including any extensions.
 
 - Commands name the direction and the format first.
 

@@ -95,11 +95,11 @@ def execution(candidates, sources):
     labels = {tracks.execution_policy(row, rates[row["clip"]]) for row in candidates.values()}
     if len(labels) != 1:
         raise ValueError("mixed candidate execution settings")
-    match = re.fullmatch(r"wmedia/(\d+)/(\d+)/(\d+)", labels.pop() or "")
+    match = re.fullmatch(r"wmedia/(\d+)/(\d+)/(\d+)(?:/(high|baseline))?", labels.pop() or "")
     if not match or not 1 <= int(match[1]) <= 255 or not 1 <= int(match[2]) <= 16:
         raise ValueError("bad candidate execution settings")
     cfg = SimpleNamespace(execution="machine", workers=int(match[1]), slices=int(match[2]),
-                          header=tracks.AUDITED_HEADER)
+                          profile=match[4], header=tracks.AUDITED_HEADER)
     tracks.check_execution(cfg, candidates.values(), rates)
     return cfg
 
@@ -162,8 +162,8 @@ def verify(args, sources, candidates, keys):
 
 def time_pairs(args, sources, candidates, keys, verified):
     out = args.directory
-    tools, env = tracks.preset(args.candidate, args.mode)
     settings = execution(candidates, sources)
+    tools, env = tracks.preset(args.candidate, args.mode, profile=getattr(settings, "profile", None))
     config = SimpleNamespace(mode=args.mode, tools=tools, encoder=args.encoder,
                              encoder_env=tracks.execution_env(settings, env), test="confirm",
                              no_bframes=False, flat_b=False, **vars(settings))

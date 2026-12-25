@@ -112,7 +112,7 @@ A speed counts only while other programs are quiet. The tool waits for that, rep
 
 ## Compare against the reference encoders
 
-`tools/video/enc/tracks.py` runs one of three tracks.
+The three modes have four acceptance tracks. Use the same profile in the [wmedia CLI](../wmedia_cli/README.md) and the benchmark drivers.
 
 | Track | Reference | Reference lookahead | Longest GOP |
 |---|---|---:|---:|
@@ -159,11 +159,17 @@ For example, `aq-tree-b-rdo-angles` combines both quantization stages, one B pic
 
 ## Compare two builds
 
-`python3 tools/video/enc/compare_builds.py CONTROL CANDIDATE` times two release binaries on one machine. Build each with the `rayon` feature. Every point runs three rounds in forward, reverse and forward order, with x264 in the same rounds for Live and Recording. Compare the ratios repeated at the end of stderr, not frame rates from different machines or sessions. ZeroLatency times only the two builds. The driver writes each run to stdout as CSV.
+`python3 tools/video/enc/compare_builds.py CONTROL CANDIDATE` times two release binaries on one machine. Build each with the `rayon` feature. Every point runs three rounds in forward, reverse and forward order, with the matching reference in the same rounds. Compare the ratios repeated at the end of stderr, not frame rates from different machines or sessions. For ZeroLatency High, x264 runs veryfast with `--tune zerolatency`, as in the [comparison below](#compare-zerolatency-with-x264). The driver writes each run to stdout as CSV.
 
-It uses the `mac-dev4` preset file of the current checkout and the six [regression inputs](research/video/enc/protocols/regression_inputs.md) at the screening point. Change these with `--preset`, `--split dev`, `--clip`, `--mode` and `--all-points`. A build older than the preset can reject its options. Choose an earlier `--preset` that both builds accept. Each ratio line says whether the two builds wrote the same stream. Add `--identical` for a pure speedup so that any difference fails. When the streams differ, compare quality separately before reading the speed ratio as a gain. `--no-reference` skips x264.
+It uses the `mac-dev4` preset file of the current checkout and the six [regression inputs](research/video/enc/protocols/regression_inputs.md) at the screening point. Change these with `--preset`, `--split dev`, `--clip`, `--mode` and `--all-points`. A build older than the preset can reject its options. Choose an earlier `--preset` that both builds accept. Each ratio line says whether the two builds wrote the same stream. Add `--identical` for a pure speedup so that any difference fails. When the streams differ, compare quality separately before reading the speed ratio as a gain. `--no-reference` skips the external encoder.
 
-Use `tools/video/enc/tool_cost.py` to time two tool sets on the same binary. Use `tools/video/enc/picture_cost.py` to split the bytes by picture type, with `--mb-tree` and `--b-frames` where the streams used them. `tools/video/enc/report.py --point-deltas` adds the bitrate and score differences at each paired setting. The report rejects any timed stream whose hash differs from the quality run.
+## Compare ZeroLatency with x264
+
+From the workspace root, run `python3 crates/wmedia_bench/tools/video/enc/tracks.py zero quality --split regression --preset mac-dev4`. The default reference is x264 veryfast with `--tune zerolatency`, High profile, one second of VBV and the same bitrate ladder and maximum GOP as wmedia. The driver checks for zero B pictures, lookahead and MB-tree, and slice threading when multithreaded. The `mac-dev4` zero preset emits Constrained High with immediate output.
+
+For the WebRTC fallback, add `--profile baseline --openh264 PATH` to `tracks.py`, `confirm.py` and `compare_builds.py --mode zero`. Use the [OpenH264 wrapper](research/video/enc/protocols/tracks_protocol.md#openh264-comparison-for-zerolatency). This selects `zero_baseline` in `mac-dev4`. For candidate-only runs use `--profile baseline` alone. Use a separate directory per profile. Both profiles keep the mode name `zero`. The driver verifies the candidate SPS and the scorecard exports `profile` and `control`. Old ZeroLatency tables without a verified profile cannot certify either track.
+
+Use `tools/video/enc/tool_cost.py` to time two tool sets on the same binary. Use `tools/video/enc/picture_cost.py` to split the bytes by picture type, with `--mb-tree` and `--b-frames` where the streams used them. `tools/video/enc/report.py --point-deltas` adds the bitrate and score differences at each paired setting. The report checks execution settings for every encoder and stream hashes for wmedia and OpenH264. Threaded x264 can produce different bytes across runs.
 
 The last column in `latency.csv` is `slice_qp`, the slice QP after any VBV retries and before macroblock offsets. Use `pts` to join packets to the source pictures.
 

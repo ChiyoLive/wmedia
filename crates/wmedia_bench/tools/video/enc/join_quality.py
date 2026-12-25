@@ -71,6 +71,7 @@ def collect(folder, manifest, modes, controls=None):
     for k, row in table.items():
         if row["pair"] != "0" or len(row["sha256"]) != 64 or row["wall_fps"]:
             raise ValueError(f"expected an independently decoded quality row {k}")
+    report.zero_control(table.values())
     return table, failed
 
 

@@ -42,7 +42,7 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 - `process`, `sync` and `verify` use `--root PATH` first, then the `WMEDIA_CORPUS_DIR` environment variable. If unset or empty, the default is `~/.cache/wmedia/corpus/`. This shared cache survives `cargo clean`. Downloads live under `sources/` and prepared inputs under `clips/<pixel_sha256>/<clip_id>.yuv` or `clips/<audio_sha256>/<clip_id>.f32`.
 - Changing the cache directory does not migrate files. To reuse an existing cache, copy both `sources/` and `clips/` from `target/corpus/public-v1/` to the new directory or keep using `--root target/corpus/public-v1`.
 
-The 73 locked clips cover 59 distinct content IDs: 62 clips with pictures and 11 with sound. A full sync takes about 25 GB for the sources and 39 GB for the prepared clips. The sound clips alone take about 0.5 GB.
+The 85 locked clips cover 62 distinct content IDs. There are 74 clips with pictures and 11 with sound. A full sync takes about 37 GB for the sources and 61 GB for the prepared clips. The sound clips alone take about 0.5 GB.
 
 ## Pictures and sound
 
@@ -124,6 +124,25 @@ Seven clips whose names end in `-long` each cover about 16 continuous seconds, e
 | 30 | 480 | ileheart-milk-crown-long |
 | 30000/1001 | 480 | quizknock-long |
 | 25 | 400 | omuomu-long |
+
+### Game camera motion
+
+The video development set grew from 38 to 50 clips. The 12 additional windows cover eight games, including three new works. Each uses 600 consecutive frames at native 1920×1080 and 60 fps. We inspected the source motion and previews before encoding. Windows from the same recording do not overlap. Count them separately for regression checks and group them by `content_id` when assessing generalization.
+
+| Game | Clip IDs | What to compare |
+|---|---|---|
+| CS:GO | `csgo-turn`, `csgo-hold` | Rapid view changes and a steadier view with a fixed HUD |
+| 0 A.D. | `zero-ad-pan`, `zero-ad-base` | Map scrolling and a mostly stationary base |
+| CarX Street | `carx-drift`, `carx-start` | Drifting and accelerating with a third-person camera |
+| GTA V | `shaka-driving-chase`, `shaka-driving-turn` | Driving and turning under a live overlay |
+| Apex Legends | `shaka-apex-combat` | Combat, camera movement and a face camera |
+| Freedoom | `freedoom-turn` | First-person turns in corridors |
+| EXVS | `exvs-combat` | Moving targets, particles and camera changes |
+| Total War: Pharaoh | `pharaoh-battle` | A camera moving across a battle |
+
+The [Xiph CS:GO recording](https://media.xiph.org/video/derf/twitch/y4m/CSGO.y4m) is about 11.2 GB and shared by both windows. See the [recording and underlying rights notice](https://media.xiph.org/video/derf/twitch/copyright.txt). The recipe leaves its overall license and compression history unknown. [Total War's gameplay showcase](https://commons.wikimedia.org/wiki/File:Total_War-_PHARAOH_-_High_Tide_Gameplay_Showcase.webm) is [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). The [CarX Street recording](https://www.youtube.com/watch?v=YyB8VM0QyWA) uses video-only rendition 299 with unknown license. The other five games reuse existing development sources. Store only the recipe and lock in Git.
+
+See the [motion measurements](../research/video/enc/common/motion_search.md#game-camera-motion) for the independent horizontal displacement check. SI and TI in the lock do not measure displacement.
 
 ### Sources and licenses
 
@@ -241,7 +260,7 @@ Fields for a missing picture or missing sound stay blank.
 
 Analyze the final encoder input using unexpanded luma code values. SI/TI follow the [FFmpeg filter](https://ffmpeg.org/ffmpeg-filters.html#siti) implementation, informed by [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications). Use these descriptors for selection and interpret different resolutions and frame rates separately.
 
-[tracks.py](../research/video/enc/protocols/public_inputs.md#measuring-supplemental-inputs) requires at least 41 frames. All three modes support `--format WIDTHxHEIGHT@FPS` with an integer or exact fraction and the locked `--frames` count. Rebuild the OpenH264 wrapper for native ZeroLatency runs. Bare heights retain the original six-input protocol.
+[tracks.py](../research/video/enc/protocols/public_inputs.md#measuring-supplemental-inputs) requires at least 41 frames. All three modes support `--format WIDTHxHEIGHT@FPS` with an integer or exact fraction and the locked `--frames` count. Use the OpenH264 wrapper for ZeroLatency Baseline. Bare heights retain the original six-input protocol.
 
 For a [full development sweep](../research/video/enc/mac/acceptance.md#history), use `--split dev` in place of filenames, geometry and frame counts. The driver reads the lock, checks each prepared pixel hash and uses the exact rate and length. It never downloads media. Set `--root` or `WMEDIA_CORPUS_DIR` to use a custom cache. With `--keep-going`, point failures are written to stderr and the command returns a nonzero status after the sweep.
 

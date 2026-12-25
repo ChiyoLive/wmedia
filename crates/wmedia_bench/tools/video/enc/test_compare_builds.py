@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import compare_builds as compare
 
-SPEED = {"x264": 200.0, "old": 100.0, "new": 110.0}
+SPEED = {"openh264": 100.0, "x264": 200.0, "old": 100.0, "new": 110.0}
 
 
 class CompareBuildsTests(unittest.TestCase):
@@ -21,9 +21,12 @@ class CompareBuildsTests(unittest.TestCase):
         self.envs = []
 
         def measure(args, src, height, point, ours, pair, **kwargs):
-            build = args.encoder.name if ours else "x264"
+            reference = "openh264" if compare.tracks.uses_openh264(args, args.mode) else "x264"
+            build = args.encoder.name if ours else reference
             self.calls.append((args.mode, build))
             self.envs.append(args.encoder_env)
+            if reference == "openh264":
+                self.assertEqual(args.tools, "modes-angles")
             row = dict.fromkeys(compare.tracks.AUDITED_HEADER, 1)
             row.update(mode=args.mode, clip=src.stem, point=point, pair=pair,
                        wall_fps=SPEED[build], sha256=stream(build, len(self.calls)))
@@ -57,12 +60,22 @@ class CompareBuildsTests(unittest.TestCase):
             self.assertLessEqual(preset.items(), env.items())
             self.assertEqual((env["WMEDIA_BENCH_WORKERS"], env["WMEDIA_BENCH_SLICES"]), ("6", "6"))
 
-    def test_zero_latency_and_no_reference_time_only_the_builds(self):
+    def test_no_reference_times_only_the_builds(self):
         self.run_main("--no-reference", "--rounds", "2")
         self.assertEqual({m for m, _ in self.calls}, set(compare.tracks.MODES))
         self.assertNotIn("x264", {b for _, b in self.calls})
-        self.run_main("--mode", "zero")
-        self.assertNotIn("x264", {b for _, b in self.calls})
+
+    def test_zero_latency_alternates_with_x264_like_the_other_modes(self):
+        self.run_main("--mode", "zero", "--clip", "camera720", clips={"camera720"})
+        self.assertEqual([b for _, b in self.calls[:6]], ["x264", "old", "new", "new", "old", "x264"])
+        self.assertIn("candidate/x264=0.550", self.err)
+
+    def test_zero_baseline_uses_openh264_and_its_own_preset(self):
+        self.run_main("--mode", "zero", "--profile", "baseline", "--openh264", "oh")
+        self.assertEqual([b for _, b in self.calls[:3]], ["openh264", "old", "new"])
+        self.assertIn("candidate/openh264=1.100", self.err)
+        with self.assertRaises(SystemExit):
+            self.run_main("--mode", "zero", "--profile", "baseline")
 
     def test_reports_ratios_of_medians(self):
         self.run_main("--mode", "recording", "--clip", "camera720", clips={"camera720"})
