@@ -714,6 +714,7 @@ dependencies = [
  "wmedia_h264",
  "wmedia_h264_dec",
  "wmedia_h264_enc",
+ "wmedia_hw",
 ]
 
 [[package]]
@@ -789,6 +790,8 @@ dependencies = [
  "wmedia_core",
  "wmedia_format",
  "wmedia_h264",
+ "wmedia_h264_dec",
+ "wmedia_h264_enc",
 ]
 
 [[package]]

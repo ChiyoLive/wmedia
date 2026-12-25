@@ -3,7 +3,9 @@ use wmedia_core::{
     ColorTags, Encoder, Frame, FramePool, Output, Session, TimeBase, Timestamp, Video, Yuv420p,
 };
 use wmedia_h264::{Sps, nal};
-use wmedia_h264_enc::{EncodingMode, H264Config, H264Encoder, RateControl, SearchTuning, Vbv};
+use wmedia_h264_enc::{
+    EncodingMode, H264Config, H264Encoder, Profile, RateControl, SearchTuning, Vbv,
+};
 
 mod common;
 use common::{Change, rejected};
@@ -136,7 +138,7 @@ fn default_streams_are_frozen() {
     }
     // Bytes and FNV-1a hash with four slices, then with one.
     let expected = [
-        (133117, 0x27fbd69ed2f1431c, 128274, 0x73420b8d52a7589f),
+        (136014, 0x02636ce7d3be5269, 128478, 0x026df9e4f9cee5fd),
         (116332, 0xaa1a910e4fa91a33, 108320, 0xe4031933a0007ae5),
         (104756, 0x807fffb1a1f9426c, 94531, 0xd8c34531a1a6b3e2),
     ];
@@ -266,5 +268,75 @@ fn maximum_bitrate_bounds_every_burst() {
     assert_eq!(
         rejected(crf.change(|c| c.max_bitrate = Some(limit))),
         "maximum bitrate"
+    );
+}
+
+#[test]
+fn zero_latency_profiles_and_constrained_high_sps() {
+    let parse_sps = |data: &[u8]| {
+        let sps = nal::split_annex_b(data)
+            .unwrap()
+            .into_iter()
+            .find(|n| n[0] & 31 == 7)
+            .unwrap();
+        Sps::read(sps).unwrap()
+    };
+    let size = Video {
+        width: (W as u32).try_into().unwrap(),
+        height: (H as u32).try_into().unwrap(),
+    };
+    let rate = RateControl::Abr {
+        bitrate: 700_000,
+        vbv_size: 700_000,
+    };
+
+    // Default ZeroLatency uses Constrained High (640cXX) with immediate output.
+    let high_cfg = H264Config {
+        slices: 4,
+        ..H264Config::preset(EncodingMode::ZeroLatency, rate)
+    };
+    let mut high = H264Encoder::new(high_cfg, size, base(), base()).unwrap();
+    let sps = parse_sps(&high.stream().codec.init_data);
+    assert_eq!(sps.profile, 100);
+    assert_eq!(sps.constraints, 0x0c);
+    let restrictions = sps.vui.unwrap().restrictions.unwrap();
+    assert_eq!(restrictions.reorder_frames, 0);
+    assert_eq!(restrictions.buffered_frames, 1);
+
+    let mut pool = FramePool::new(size, 2).unwrap();
+    for i in 0..8 {
+        assert!(matches!(high.receive().unwrap(), Output::NeedInput));
+        high.send(picture(&mut pool, i)).unwrap();
+        assert!(matches!(high.receive().unwrap(), Output::Ready(_)));
+    }
+
+    // Explicit Baseline preset reproduces the exact frozen Constrained Baseline streams.
+    for (slices, expected_len, expected_hash) in [
+        (4, 133117, 0x27fbd69ed2f1431c),
+        (1, 128274, 0x73420b8d52a7589f),
+    ] {
+        let cfg = H264Config {
+            slices,
+            ..H264Config::preset_with_profile(EncodingMode::ZeroLatency, Profile::Baseline, rate)
+                .unwrap()
+        };
+        let mut enc = H264Encoder::new(cfg, size, base(), base()).unwrap();
+        assert_eq!(parse_sps(&enc.stream().codec.init_data).profile, 66);
+        let bytes = encode(&mut enc);
+        assert_eq!((bytes.len(), hash(&bytes)), (expected_len, expected_hash));
+    }
+
+    // Unsupported mode/profile combinations are rejected.
+    assert!(H264Config::preset_with_profile(EncodingMode::Live, Profile::Baseline, rate).is_err());
+    assert!(
+        H264Config::preset_with_profile(
+            EncodingMode::Recording,
+            Profile::Baseline,
+            RateControl::Crf(27)
+        )
+        .is_err()
+    );
+    assert!(
+        H264Config::preset_with_profile(EncodingMode::ZeroLatency, Profile::Main, rate).is_err()
     );
 }

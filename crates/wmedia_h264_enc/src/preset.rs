@@ -5,17 +5,30 @@ use crate::tuning::{
     MovingSkip, PanLimit, PartitionProbe, QuietSearch, RepeatFeedback, SearchTuning, SkipRdo,
     StepLimit, TemporalModel, VbvSkip,
 };
-use crate::{EncodingMode, H264Config, Profile, RateControl, Tools};
+use crate::{EncodingMode, Error, H264Config, Profile, RateControl, Tools, error::invalid};
 use std::num::NonZeroU8;
 
 impl SearchTuning {
     /// The frozen policy for this mode, the same on every platform.
     /// [H264Config::preset] also selects the coding tools it relies on.
     pub fn preset(mode: EncodingMode) -> Self {
-        match mode {
-            EncodingMode::ZeroLatency => zero(),
-            EncodingMode::Live => live(),
-            EncodingMode::Recording => recording(),
+        Self::preset_with_profile(mode, Profile::High).expect("High preset")
+    }
+
+    /// The frozen policy for `mode` and `profile`.
+    /// `ZeroLatency` supports [Profile::High] (Constrained High) and
+    /// [Profile::Baseline] (Constrained Baseline). `Live` and `Recording`
+    /// require [Profile::High].
+    pub fn preset_with_profile(mode: EncodingMode, profile: Profile) -> Result<Self, Error> {
+        match (mode, profile) {
+            (EncodingMode::ZeroLatency, Profile::High) => Ok(zero()),
+            (EncodingMode::ZeroLatency, Profile::Baseline) => Ok(zero_baseline()),
+            (EncodingMode::Live, Profile::High) => Ok(live()),
+            (EncodingMode::Recording, Profile::High) => Ok(recording()),
+            _ => Err(invalid(
+                "profile",
+                "ZeroLatency accepts High or Baseline; Live and Recording require High",
+            )),
         }
     }
 }
@@ -29,6 +42,53 @@ fn probe(rdo: bool) -> Option<IntraProbe> {
 }
 
 fn zero() -> SearchTuning {
+    let mut t = SearchTuning {
+        balance_slices: true,
+        merge_skipped_slices: true,
+        abr: Some(AbrTuning {
+            response: AbrResponse::Overshoot,
+            ..Default::default()
+        }),
+        vbv_skip: Some(VbvSkip {
+            reserve_idr: false,
+            max_rmse: 128,
+            ..Default::default()
+        }),
+        intra_satd: true,
+        inter8_rate: 16,
+        local_trellis: true,
+        inter4_trellis: true,
+        structural_rdo: 0,
+        ..Default::default()
+    };
+    let m = &mut t.motion;
+    m.intra_probe = probe(true);
+    m.sparse_hints = true;
+    m.early_exit_divisor = 12;
+    m.coarse = Some(Default::default());
+    m.simple_skip_discount = 12;
+    m.vector_price_cap = 8;
+    m.inter4_price = 16;
+    m.moving_skip = Some(MovingSkip {
+        luma: 80,
+        peak: 6,
+        energy: 145,
+        chroma: 64,
+    });
+    m.partition_neighbors = true;
+    m.partition_probe = Some(PartitionProbe {
+        threshold: 160,
+        floor: 96,
+        contrast: 2,
+    });
+    m.partition_threshold = 80;
+    m.projected_refinement = true;
+    m.p_vector_rate = 10;
+    m.residual_skip = true;
+    t
+}
+
+fn zero_baseline() -> SearchTuning {
     let mut t = SearchTuning {
         balance_slices: true,
         merge_skipped_slices: true,
@@ -166,36 +226,48 @@ fn recording() -> SearchTuning {
 
 impl H264Config {
     /// The frozen defaults for `mode`: coding tools, B pictures and
-    /// [SearchTuning::preset]. ZeroLatency writes Constrained Baseline. Live
-    /// and Recording write High with up to three B pictures, so packets
-    /// arrive in decode order with DTS below PTS.
+    /// [SearchTuning::preset]. ZeroLatency writes Constrained High (`640cXX`)
+    /// with zero reorder frames and immediate output; use
+    /// [Self::preset_with_profile] with [Profile::Baseline] for Constrained
+    /// Baseline WebRTC compatibility. Live and Recording write High with up to
+    /// three B pictures, so packets arrive in decode order with DTS below PTS.
     ///
     /// The defaults use one slice on the calling thread. To get the measured
     /// speed, set [Self::slices] and give [Self::threads] a pool with one
     /// thread per slice. Live then schedules up to five pictures at once and
     /// Recording twelve, where the other settings allow it.
     pub fn preset(mode: EncodingMode, rate: RateControl) -> Self {
+        Self::preset_with_profile(mode, Profile::High, rate).expect("High preset")
+    }
+
+    /// The frozen defaults for `mode` and `profile`.
+    /// `ZeroLatency` accepts [Profile::High] (Constrained High `640cXX`, no
+    /// B pictures) and [Profile::Baseline] (Constrained Baseline, CAVLC).
+    /// `Live` and `Recording` require [Profile::High].
+    pub fn preset_with_profile(
+        mode: EncodingMode,
+        profile: Profile,
+        rate: RateControl,
+    ) -> Result<Self, Error> {
+        let search = SearchTuning::preset_with_profile(mode, profile)?;
+        let high = profile == Profile::High;
         let buffered = mode != EncodingMode::ZeroLatency;
-        Self {
+        Ok(Self {
             mode,
-            profile: if buffered {
-                Profile::High
-            } else {
-                Profile::Baseline
-            },
+            profile,
             tools: Tools {
                 subpixel: true,
                 mode_decision: true,
                 directional_intra: true,
-                rdo: buffered,
+                rdo: high,
                 spatial_aq: buffered,
                 temporal_aq: buffered && !matches!(rate, RateControl::Cqp(_)),
                 deblocking: true,
             },
             b_frames: if buffered { 3 } else { 0 },
             b_pyramid: buffered,
-            search: SearchTuning::preset(mode),
+            search,
             ..Self::basic(rate)
-        }
+        })
     }
 }

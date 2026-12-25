@@ -4,7 +4,7 @@
 pub mod h264;
 
 use crate::Result;
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use std::{
     error::Error,
     fs::File,
@@ -24,7 +24,22 @@ use wmedia_core::{
 /// Name of a part of a standard that a decoder lacks.
 type Feature = String;
 
-/// What a format or a backend adds to the driver.
+/// Who decodes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum Backend {
+    /// Decoder in Rust
+    #[default]
+    Software,
+    /// First GPU with a decoder, through Direct3D 12
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    D3d12,
+    /// First GPU with a decoder, through Direct3D 11
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    D3d11,
+}
+
+/// What a format or a backend adds to the driver. The value holds what an
+/// application has before it opens a decoder, such as a device.
 trait Codec {
     type Error: Error + 'static;
     type Decoder: Decoder<Media = Video, Frame: Picture> + Session<Error = Self::Error>;
@@ -32,9 +47,15 @@ trait Codec {
 
     fn parameters() -> CodecParameters;
     /// Zero threads decode on the calling thread.
-    fn open(threads: usize) -> Result<Self::Decoder>;
+    fn open(&self, threads: usize) -> Result<Self::Decoder>;
     fn packets(path: &Path) -> io::Result<Self::Packets>;
     fn unsupported(error: &Self::Error) -> Option<Feature>;
+    /// The visible samples as yuv420p, plane by plane without padding.
+    fn write(
+        &mut self,
+        frame: &<Self::Decoder as Decoder>::Frame,
+        output: &mut impl Write,
+    ) -> Result<()>;
 }
 
 /// Decoded output, in memory or on a device.
@@ -42,8 +63,6 @@ trait Picture {
     fn pts(&self) -> Option<Timestamp>;
     fn damaged(&self) -> bool;
     fn size(&self) -> [usize; 2];
-    /// The visible samples without padding, plane by plane.
-    fn write(&self, output: &mut impl Write) -> io::Result<()>;
 }
 
 impl Picture for Frame<Yuv420p> {
@@ -59,17 +78,17 @@ impl Picture for Frame<Yuv420p> {
         let size = self.view().size();
         [size.width, size.height].map(|v| v.get() as usize)
     }
+}
 
-    fn write(&self, output: &mut impl Write) -> io::Result<()> {
-        let view = self.view();
-        for (i, [w, h]) in planes(self.size()).into_iter().enumerate() {
-            let Some(plane) = view.plane(i) else { continue };
-            for row in plane.data.chunks(plane.stride).take(h) {
-                output.write_all(&row[..w])?;
-            }
+fn write(frame: &Frame<Yuv420p>, output: &mut impl Write) -> io::Result<()> {
+    let view = frame.view();
+    for (i, [w, h]) in planes(frame.size()).into_iter().enumerate() {
+        let Some(plane) = view.plane(i) else { continue };
+        for row in plane.data.chunks(plane.stride).take(h) {
+            output.write_all(&row[..w])?;
         }
-        Ok(())
     }
+    Ok(())
 }
 
 fn planes([w, h]: [usize; 2]) -> [[usize; 2]; 3] {
@@ -109,6 +128,8 @@ struct Report {
     delay: usize,
     /// From submitting a packet to receiving its picture, sorted.
     latency: Vec<Duration>,
+    /// From opening the decoder to the first picture.
+    first_frame: Duration,
     elapsed: Duration,
     unsupported: Option<Feature>,
 }
@@ -140,6 +161,7 @@ impl Report {
         eprintln!("size={w}x{h}");
         eprintln!("damaged={}", self.damaged);
         eprintln!("seconds={:.6}", self.elapsed.as_secs_f64());
+        eprintln!("first_frame_ms={:.3}", self.first_frame.as_secs_f64() * 1e3);
         eprintln!("delay_packets={}", self.delay);
         eprintln!("latency_p95_ms={:.3}", self.percentile(95));
         eprintln!("latency_p99_ms={:.3}", self.percentile(99));
@@ -150,6 +172,7 @@ impl Report {
 }
 
 struct Player<C: Codec> {
+    start: Instant,
     decoder: C::Decoder,
     stream: Arc<StreamDesc<Video>>,
     submitted: Vec<Instant>,
@@ -157,10 +180,12 @@ struct Player<C: Codec> {
 }
 
 impl<C: Codec> Player<C> {
-    fn new(threads: usize) -> Result<Self> {
-        let mut decoder = C::open(threads)?;
+    fn new(codec: &C, threads: usize) -> Result<Self> {
+        let start = Instant::now();
+        let mut decoder = codec.open(threads)?;
         decoder.set_waker(&Waker::from(Arc::new(Unpark(std::thread::current()))));
         Ok(Self {
+            start,
             decoder,
             stream: Arc::new(StreamDesc {
                 // The parameter sets in the stream have the real size.
@@ -200,6 +225,9 @@ impl<C: Codec> Player<C> {
         loop {
             let pending = match self.decoder.receive()? {
                 Output::Ready(frame) => {
+                    if self.report.frames == 0 {
+                        self.report.first_frame = self.start.elapsed();
+                    }
                     self.report.add(&frame, &self.submitted)?;
                     picture(&frame)?;
                     continue;
@@ -246,21 +274,22 @@ impl<C: Codec> Player<C> {
         }
     }
 
-    fn end(mut self, start: Instant) -> Report {
-        self.report.elapsed = start.elapsed();
+    fn end(mut self) -> Report {
+        self.report.elapsed = self.start.elapsed();
         self.report.latency.sort_unstable();
         self.report
     }
 }
 
 fn decode<C: Codec>(
+    codec: &mut C,
     path: &Path,
     threads: usize,
-    picture: impl FnMut(&<C::Decoder as Decoder>::Frame) -> Result<()>,
+    mut picture: impl FnMut(&mut C, &<C::Decoder as Decoder>::Frame) -> Result<()>,
 ) -> Result<Report> {
-    let start = Instant::now();
-    let mut player = Player::<C>::new(threads)?;
+    let mut player = Player::<C>::new(codec, threads)?;
     let packets = C::packets(path)?.map(|data| Ok(data?));
+    let picture = |frame: &_| picture(codec, frame);
     player.play(packets, picture, |report, error| {
         report.unsupported = C::unsupported(&error);
         match report.unsupported {
@@ -272,7 +301,7 @@ fn decode<C: Codec>(
     if player.report.latency.len() != player.report.frames {
         return Err("a picture has no PTS".into());
     }
-    Ok(player.end(start))
+    Ok(player.end())
 }
 
 /// The first difference in words, if there is one.
@@ -289,13 +318,18 @@ fn difference(size: [usize; 2], ours: &[u8], expected: &[u8]) -> Option<String> 
     None
 }
 
-fn compare<C: Codec>(stream: &Path, pictures: &Path, threads: usize) -> Result<Report> {
+fn compare<C: Codec>(
+    codec: &mut C,
+    stream: &Path,
+    pictures: &Path,
+    threads: usize,
+) -> Result<Report> {
     let mut expected = File::open(pictures)?;
     let (mut a, mut b) = (Vec::new(), Vec::new());
     let mut count = 0;
-    let report = decode::<C>(stream, threads, |frame| {
+    let report = decode(codec, stream, threads, |codec, frame| {
         a.clear();
-        frame.write(&mut a)?;
+        codec.write(frame, &mut a)?;
         b.resize(a.len(), 0);
         expected
             .read_exact(&mut b)
@@ -314,13 +348,12 @@ fn compare<C: Codec>(stream: &Path, pictures: &Path, threads: usize) -> Result<R
 }
 
 /// Flip bits, overwrite and cut packets.
-fn damage<C: Codec>(stream: &Path, mut seed: u32, threads: usize) -> Result<Report> {
+fn damage<C: Codec>(codec: &C, stream: &Path, mut seed: u32, threads: usize) -> Result<Report> {
     let mut random = |limit: usize| {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (seed >> 8) as usize % limit.max(1)
     };
-    let start = Instant::now();
-    let mut player = Player::<C>::new(threads)?;
+    let mut player = Player::<C>::new(codec, threads)?;
     let mut bytes = 0;
     let packets = C::packets(stream)?.map_while(|data| {
         let mut data = match data {
@@ -346,7 +379,7 @@ fn damage<C: Codec>(stream: &Path, mut seed: u32, threads: usize) -> Result<Repo
     });
     // Any error is fine here.
     player.play(packets, |_| Ok(()), |_, _| Ok(ControlFlow::Continue(())))?;
-    Ok(player.end(start))
+    Ok(player.end())
 }
 
 /// What to do with a stream.
@@ -387,14 +420,29 @@ pub struct Input {
     /// Threads of the pool, or 0 to decode on the calling thread
     #[arg(long, default_value_t = 0)]
     threads: usize,
+    /// Who decodes
+    #[arg(long, value_enum, default_value_t)]
+    backend: Backend,
 }
 
-fn run<C: Codec>(command: Command) -> Result<()> {
+impl Command {
+    /// Who decodes.
+    pub fn backend(&self) -> Backend {
+        match self {
+            Self::Run { input, .. } | Self::Compare { input, .. } | Self::Damage { input, .. } => {
+                input.backend
+            }
+        }
+    }
+}
+
+fn run<C: Codec>(mut codec: C, command: Command) -> Result<()> {
+    let codec = &mut codec;
     let report = match command {
         Command::Run {
             input,
             output: None,
-        } => decode::<C>(&input.stream, input.threads, |_| Ok(()))?,
+        } => decode(codec, &input.stream, input.threads, |_, _| Ok(()))?,
         Command::Run {
             input,
             output: Some(output),
@@ -405,15 +453,16 @@ fn run<C: Codec>(command: Command) -> Result<()> {
                 } else {
                     Box::new(File::create(output)?)
                 });
-            let write = |frame: &<C::Decoder as Decoder>::Frame| Ok(frame.write(&mut output)?);
-            let report = decode::<C>(&input.stream, input.threads, write)?;
+            let report = decode(codec, &input.stream, input.threads, |codec, frame| {
+                codec.write(frame, &mut output)
+            })?;
             output.flush()?;
             report
         }
         Command::Compare { input, pictures } => {
-            compare::<C>(&input.stream, &pictures, input.threads)?
+            compare(codec, &input.stream, &pictures, input.threads)?
         }
-        Command::Damage { input, seed } => damage::<C>(&input.stream, seed, input.threads)?,
+        Command::Damage { input, seed } => damage(codec, &input.stream, seed, input.threads)?,
     };
     report.print();
     Ok(())

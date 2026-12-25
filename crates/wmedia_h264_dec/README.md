@@ -48,11 +48,11 @@ Losses do not stop the decoder. Missing macroblocks repeat the last picture. `Fr
 
 Without a thread pool everything runs on the calling thread. With the `rayon` feature, set `threads` in `H264DecoderConfig` to `Threads::pool(pool)` to decode several pictures at once. By default there is one for each thread, up to 16. `threads.pictures` sets another number, and zero decodes on the calling thread. The frames are the same for every setting.
 
-With a pool no call blocks. `receive` returns `Pending` while threads work on the next frame. Then send more packets until `send` returns `Full`, and wait for progress with the waker of `set_waker` or with `H264Decoder::wait`. NVENC sessions work the same way. For a live stream wait at once, so that the frame does not have to wait for the next packet. After `finish`, receive until `End`.
+With a pool no call blocks. `receive` returns `Pending` while threads work on the next frame. Then send more packets until `send` returns `Full`, and wait for progress with the waker of `set_waker` or with `wait`. Decoders and encoders on a GPU work the same way. For a live stream wait at once, so that the frame does not have to wait for the next packet. After `finish`, receive until `End`.
 
 ```rust
 use std::time::Duration;
-use wmedia_core::{Decoder, Output, Packet, Video};
+use wmedia_core::{Decoder, Output, Packet, Session, Video};
 use wmedia_h264_dec::{Error, H264Decoder};
 
 /// Decode a packet of a live stream and show its frames as soon as possible.

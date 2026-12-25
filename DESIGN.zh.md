@@ -16,7 +16,7 @@ wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据，�
 
 ### 1.1 第一版的核心交付物
 
-**一个纯 Rust 的 H.264 软件编码器，按场景对标 x264 的速度和压缩效率。**
+**一个纯 Rust 的 H.264 软件编码器，按模式和 Profile 对标 x264 和 OpenH264 的速度和压缩效率。**
 
 软件路径要覆盖硬件不可用、驱动初始化失败和需要可重复编码的场景。使用同一组输入和验收条件验证各后端。
 
@@ -109,7 +109,7 @@ flowchart TD
 |---|---|---|
 | `wmedia_core` | 开放的 `Codec` 契约、流描述、包、帧与池、时间、编解码会话 | `bytes` |
 | `wmedia_dsp` | 所有 SIMD 热点 kernel 及运行时 CPU 特性分发 | core |
-| `wmedia_h264` | H.264 码流读写（bit reader/writer、Exp-Golomb）、NAL、编码与解码共用的 SPS、PPS、slice header 结构、Annex B ↔ AVCC、`avcC`、CAVLC/CABAC 表、软硬件解码共用的参考帧管理和输出顺序 | core |
+| `wmedia_h264` | H.264 码流读写（bit reader/writer、Exp-Golomb）、NAL、编码与解码共用的 SPS、PPS、slice header 结构、Annex B ↔ AVCC、`avcC`、CAVLC/CABAC 表、参考帧管理和输出顺序，以及软硬件解码共用的整个解码流程，两者只有真正解码图像的部分不同 | core |
 | `wmedia_h264_enc` | H.264 软件编码器 | core, dsp, h264 |
 | `wmedia_h264_dec` | H.264 软件解码器，支持逐行 8 位 4:2:0 | core, dsp, h264 |
 | `wmedia_vpx_dec` | VP8 和 VP9 软件解码器（计划中） | core, dsp |
@@ -127,17 +127,18 @@ flowchart TD
 
 ### 4.1 可量化的目标
 
-**Live 是默认设计重心**。在有限的 CPU、内存和延迟预算下，尽量用更少的码率保留画质。实时通话不决定直播的缓存上限。三条主线共用编码引擎，每条固定一个对照。
+**Live 是默认设计重心**。在有限的 CPU、内存和延迟预算下，尽量用更少的码率保留画质。实时通话不决定直播的缓存上限。三种模式共用编码引擎，每种模式和 Profile 的组合固定一个对照。
 
 | 场景 | 唯一对照 | 帧策略 | GOP 上限 |
 |---|---|---|---|
-| ZeroLatency | x264 veryfast，`--tune zerolatency`，High，1 秒 VBV | 无前视或重排，当帧返回 | 2 秒 |
-| Live | x264 veryfast，High，受 VBV 约束 | 对齐 10 帧前视。包含重排的出包延迟按帧数计，不超过同工况的 x264 veryfast | 2 秒 |
-| Recording | x264 medium，High，CRF | 对齐 40 帧前视。更长前视单列为实验 | 4 秒 |
+| ZeroLatency（`Profile::Baseline`） | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，当帧返回（WebRTC 兼容回退） | 2 秒 |
+| ZeroLatency（`Profile::High`，默认） | x264 veryfast，`--tune zerolatency`，High，1 秒 VBV | wmedia 输出 Constrained High（`640cXX`，VUI `max_num_reorder_frames = 0`），无前视或重排，当帧返回 | 2 秒 |
+| Live（`Profile::High`，默认） | x264 veryfast，High，受 VBV 约束 | 对齐 10 帧前视。包含重排的出包延迟按帧数计，不超过同工况的 x264 veryfast | 2 秒 |
+| Recording（`Profile::High`，默认） | x264 medium，High，CRF | 对齐 40 帧前视。更长前视单列为实验 | 4 秒 |
 
 按输入的精确帧率计算 IDR 间隔上限，向下取整到整帧。60 fps 时，直播和录制上限分别为 120 帧和 240 帧。遇到场景切换可以提前插入 IDR。
 
-[验收协议](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程。ZeroLatency 面向 WebRTC，保留 Constrained Baseline 输出。OpenH264 仅供工程实现和速度对比参考。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
+[验收协议](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程。OpenH264 使用自动线程和四个固定切片。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
 
 使用[锁定的公开测试集](crates/wmedia_bench/datasets/README.zh.md)检查改进能否推广到不同内容。同源和相关内容留在同一划分内。使用开发集调优，用固定素材检查回归。任何测量点缺失都判该曲线失败，包括编码器耗尽 VBV 预算的情况。各条素材独立判定。
 
@@ -410,7 +411,7 @@ pub trait Encoder: Session {
 
 ### 6.7 类型化配置
 
-所有编码器的打开方式相同：预设填好一份设置，应用修改后，打开时统一检查。错误会指出是哪一项设置、问题在哪里。解码器从码流中得到其余信息，因此设置只用来选择线程，打开时不会失败。
+所有编码器的打开方式相同：预设填好一份设置，应用修改后，打开时统一检查。错误会指出是哪一项设置、问题在哪里。解码器从码流中得到其余信息，设置只用来选择线程，或应用可以同时持有多少个显存帧。软件解码器打开时不会失败，GPU 解码器在没有合适设备时会失败。
 
 ```rust
 let rate = RateControl::Abr { bitrate: 6_000_000, vbv_size: 6_000_000 };
@@ -485,8 +486,12 @@ enc.request_idr();
 
 - macOS：VideoToolbox（H.264 编解码）、AudioToolbox（AAC）。
 - Windows 编码：直接调用 NVENC。`probe` 返回显卡、驱动版本和支持的上限，供应用决定界面选项。打开编码器时会再次检查，因为探测无法预知会话数是否已满。NVENC 使用独立的配置类型，只与软件编码器共用数据包、时间戳和色彩标记。
-- 一套 NVENC 绑定支持 12.2、13.0 和 13.1 三个接口版本，自动使用驱动支持的最高版本。每项设置从哪个版本开始可用记录在一张表里，版本不够时报错并指出是哪项设置。输入支持内存、D3D11 纹理和 D3D12 资源。没有开放的设置及原因见 [crate README](crates/wmedia_hw/README.md)。
+- 一套 NVENC 绑定支持 12.2、13.0 和 13.1 三个接口版本，自动使用驱动支持的最高版本。每项设置从哪个版本开始可用记录在一张表里，版本不够时报错并指出是哪项设置。输入支持内存、D3D11 纹理、D3D12 资源，以及解码器输出的帧，这些帧始终留在显存中。没有开放的设置及原因见 [crate README](crates/wmedia_hw/README.md)。
 - Windows 解码：H.264、HEVC、VP9 和 AV1 可以走 D3D12 或 D3D11，规则与 NVENC 相同。`probe` 列出每张显卡在每套接口下能解码的格式、位深和尺寸。由应用选择接口，码流不受支持时报错，库不会改用另一套。推荐 D3D12，因为它直接在渲染所用的设备上解码，画面不需要拷贝，并用 fence 标明何时可用。
+- 目前已支持 H.264，其余格式逐个添加。
+- 解码出的帧是一张纹理，时间、尺寸、色彩标记和损坏标志与内存帧相同。应用释放后，纹理归还给解码器。应用设置最多同时持有多少帧，超出后 `send` 返回 `Full`。复制到内存是一个单独的调用，不会自动发生。
+- 丢失的片和帧始终会标记。发现片内部的错误数据是一个选项，默认关闭，因为向驱动查询会降低速度，而且只有 D3D12 的报告可用。在 D3D11 上打开这个选项会报错。软件解码器不需要额外开销就能发现，因此没有这个选项。
+- 驱动声称支持的能力不能全信。NVIDIA 驱动在 D3D12 中报告支持到 8192×8192，但打开这样的 H.264 解码器会让整个设备丢失。会造成这种后果的尺寸和码流特性，在交给驱动之前就会被拒绝。
 - 两套接口使用相同的图像参数，因此码流解析和参考帧管理共用，只有提交和纹理部分不同。NVIDIA 驱动在两套接口里都不提供 VP8，所以 VP8 用软件解码。
 - 不静默切换后端，也不静默修改设置。没有驱动、驱动过旧、设置不受支持、会话数已满、编码中途失败分别报告不同的错误，由应用决定如何处理。
 - wasm：WebCodecs（`VideoEncoder`/`VideoDecoder`/`AudioEncoder`）。
@@ -565,7 +570,7 @@ P1 轻量审查确认正确性、架构边界与已知风险。保留 P1 作为�
 | P2.4.3 | wasm32 simd128 | 保留可移植构建，对比两种构建的输出与执行时间 |
 | P2.4.4 | 跨架构复审 | 复核标量回退、指令集选择、码流和真实素材性能 |
 | P2.5 | 零帧延迟的 High profile 探索 | WebRTC 保留 Constrained Baseline，单独评测 High |
-| P2.6 | 按 §4.1 固定三条主线的基线 | 使用 x264 veryfast + zerolatency、veryfast VBV、medium CRF 及各自的四档测试 |
+| P2.6 | 按 §4.1 固定四组基线 | 使用 OpenH264、x264 veryfast + zerolatency、veryfast VBV、medium CRF 及各自的四档测试 |
 | P2.7 | 低分辨率前视与 MB-tree | 估计块级帧内、帧间成本及运动，沿参考依赖反向传播重要性。与空间 AQ 联合分配 QP，保留帧间重要性差异，验证场景切换、强制 IDR、降码率、VBV 重试和排空 |
 | P2.8 | 分层率失真优化（RDO） | SAD、SATD 初筛后比较重建失真和 CABAC 估算比特数。隔离候选的系数、重建和熵状态，只提交胜出者 |
 | P2.9 | 扩展预测与自适应 GOP | 补齐帧内方向和 Intra16×16，评估 B 帧分块、Direct、加权预测、多参考帧、自适应 B 帧数量及分层 GOP |

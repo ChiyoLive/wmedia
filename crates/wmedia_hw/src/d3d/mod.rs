@@ -3,6 +3,13 @@
 //! [adapters] lists what Windows offers. [Device] is the application's own
 //! device or a new one on a chosen adapter, and [Texture] is a picture on it
 //! that moves between decoders, encoders and drawing without a copy.
+mod event;
+mod frame;
+
+pub(crate) use event::Event;
+pub(crate) use frame::Lease;
+pub use frame::{Download, Frame};
+
 use std::{ffi::c_void, fmt};
 use windows::{
     Win32::{
@@ -14,8 +21,10 @@ use windows::{
                 D3D11CreateDevice, ID3D11Device, ID3D11Texture2D,
             },
             Direct3D12::{
-                D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12CreateDevice, ID3D12Device, ID3D12Fence,
-                ID3D12Resource,
+                D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_RESOURCE_DESC,
+                D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12CreateDevice,
+                ID3D12Device, ID3D12Fence, ID3D12Resource,
             },
             Dxgi::{
                 Common::{
@@ -23,7 +32,7 @@ use windows::{
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_NV12,
                     DXGI_FORMAT_P010, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
                     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_TYPELESS,
-                    DXGI_FORMAT_R10G10B10A2_UNORM,
+                    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC,
                 },
                 CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIDevice,
                 IDXGIFactory1,
@@ -42,6 +51,8 @@ pub enum Error {
     NoAdapter,
     /// The GPU was reset, removed or its driver was updated. Create a new device.
     Lost,
+    /// The texture belongs to another device.
+    OtherDevice,
     /// A Direct3D or Windows call failed.
     Windows {
         /// The failed operation.
@@ -58,6 +69,7 @@ impl fmt::Display for Error {
         match self {
             Self::NoAdapter => f.write_str("the graphics adapter does not exist"),
             Self::Lost => f.write_str("the GPU was reset or removed"),
+            Self::OtherDevice => f.write_str("the texture belongs to another device"),
             Self::Windows { call, code, detail } => {
                 write!(f, "{call} failed with {code:#010x}: {detail}")
             }
@@ -73,6 +85,39 @@ pub(crate) fn failed(call: &'static str) -> impl FnOnce(windows::core::Error) ->
         code: error.code().0,
         detail: error.message(),
     }
+}
+
+/// Create a buffer in memory that the processor can reach.
+pub(crate) fn buffer(
+    device: &ID3D12Device,
+    heap: D3D12_HEAP_TYPE,
+    bytes: u64,
+    state: D3D12_RESOURCE_STATES,
+) -> Result<ID3D12Resource, Error> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: heap,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer = None;
+    // SAFETY: the descriptions are complete and the output is valid.
+    unsafe {
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut buffer)
+    }
+    .map_err(failed("CreateCommittedResource"))?;
+    buffer.ok_or(Error::Lost)
 }
 
 /// Version of Direct3D.
@@ -275,9 +320,9 @@ impl Texture {
         }
     }
 
-    /// Whether the texture belongs to the device and holds one picture with
-    /// this format and size.
-    pub(crate) fn fits(&self, device: &Device, format: PixelFormat, size: (u32, u32)) -> bool {
+    /// Width and height, if the texture belongs to the device and holds one
+    /// picture with this format.
+    pub(crate) fn size(&self, device: &Device, format: PixelFormat) -> Option<(u32, u32)> {
         match (self, device) {
             (
                 Self::D3d11 {
@@ -293,12 +338,12 @@ impl Texture {
                     texture.GetDevice()
                 };
                 let levels = desc.MipLevels.max(1);
-                owner.is_ok_and(|owner| owner.as_raw() == device.as_raw())
+                let fits = owner.is_ok_and(|owner| owner.as_raw() == device.as_raw())
                     && formats(format).contains(&desc.Format)
                     && subresource % levels == 0
                     && subresource / levels < desc.ArraySize
-                    && desc.SampleDesc.Count == 1
-                    && (desc.Width, desc.Height) == size
+                    && desc.SampleDesc.Count == 1;
+                fits.then_some((desc.Width, desc.Height))
             }
             (Self::D3d12 { texture, fence, .. }, Device::D3d12(device)) => {
                 let same = |owner: windows::core::Result<Option<ID3D12Device>>| {
@@ -311,12 +356,13 @@ impl Texture {
                     let b = fence.GetDevice(&mut b).map(|()| b);
                     (texture.GetDesc(), same(a) && same(b))
                 };
-                mine && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                let fits = mine
+                    && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                     && formats(format).contains(&desc.Format)
-                    && desc.SampleDesc.Count == 1
-                    && (desc.Width, desc.Height) == (u64::from(size.0), size.1)
+                    && desc.SampleDesc.Count == 1;
+                fits.then_some((desc.Width as u32, desc.Height))
             }
-            _ => false,
+            _ => None,
         }
     }
 }

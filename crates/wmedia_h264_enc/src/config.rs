@@ -27,10 +27,10 @@ pub struct Tools {
     /// Use rate-weighted motion search, early skip and SATD mode decisions.
     pub mode_decision: bool,
     /// Search six more directions in Intra4x4 blocks, and Intra8x8 with
-    /// High. Needs mode decision, and either Baseline or High with lookahead.
+    /// High. Needs mode decision, and either Baseline or High.
     pub directional_intra: bool,
     /// Compare shortlisted I and P modes by reconstructed samples and CABAC
-    /// cost. Needs mode decision and High with lookahead.
+    /// cost. Needs mode decision and High.
     pub rdo: bool,
     /// Redistribute the slice QP by local luma variance, up to three steps.
     pub spatial_aq: bool,
@@ -253,14 +253,14 @@ impl H264Config {
             ),
             (
                 !tools.directional_intra
-                    || tools.mode_decision && (self.profile == Profile::Baseline || buffered_high),
+                    || tools.mode_decision && (self.profile == Profile::Baseline || high),
                 "directional intra search",
-                "needs mode decision, and Baseline or High with lookahead",
+                "needs mode decision, and Baseline or High",
             ),
             (
-                !tools.rdo || tools.mode_decision && buffered_high,
+                !tools.rdo || tools.mode_decision && high,
                 "RDO",
-                "needs mode decision and High with lookahead",
+                "needs mode decision and High",
             ),
             (
                 !tools.temporal_aq || self.buffered() && tools.spatial_aq && !fixed_qp,

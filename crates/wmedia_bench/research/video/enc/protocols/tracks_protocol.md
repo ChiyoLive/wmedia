@@ -1,20 +1,21 @@
 # Software encoder comparisons
 
-Use the [six hashed inputs](regression_inputs.md) at 60 Hz for the Mac leg. Test [native captures](public_inputs.md) and Windows separately. One configuration per mode across the whole corpus. Use progressive I420 and the [same maximum IDR interval](#keyframe-intervals) on both sides. Never permit drops. Reference engines run as external programs only.
+Use the [six hashed inputs](regression_inputs.md) at 60 Hz for the Mac leg. Test [native captures](public_inputs.md) and Windows separately. One configuration per mode and profile across the whole corpus. Use progressive I420 and the [same maximum IDR interval](#keyframe-intervals) on both sides. Never permit drops. Reference engines run as external programs only.
 
 | Mode | Fixed reference | Operating points |
 |---|---|---|
-| ZeroLatency | x264 0.165.3222 b35605a veryfast, `--tune zerolatency`, High, bitrate = VBV maxrate, one second VBV | 1, 2, 4, 8 Mbps at 720p and twice those at 1080p. wmedia keeps Constrained Baseline, ABR, one second of buffer credit, no filler and immediate output for WebRTC. Strict CBR with filler is a separate experiment. |
-| Live | x264 0.165.3222 b35605a veryfast, High, bitrate = VBV maxrate, one second VBV, default tune | Same ladder. Keep scene detection, B-frames, rate lookahead and frame threading. |
-| Recording | Same x264 binary, medium, High, default tune | CRF 22, 27, 32, 37. No VBV. |
+| ZeroLatency (`Profile::Baseline`) | [Cisco OpenH264 v2.7.0](https://github.com/cisco/openh264/releases/tag/v2.7.0), CAMERA_VIDEO_REAL_TIME, MEDIUM_COMPLEXITY, RC_BITRATE_MODE, Constrained Baseline, CAVLC, one short reference and one spatial and temporal layer, four fixed slices, AQ off (effective setting with this RC mode), no load balancing, no scene detection, no frame skip | 1, 2, 4, 8 Mbps at 720p and twice those at 1080p. wmedia uses ABR with one second of buffer credit and no filler. Strict CBR with filler remains a separate control. Verify immediate output and periodic IDRs with a two-second limit. |
+| ZeroLatency (`Profile::High`, default) | x264 0.165.3222 b35605a veryfast, `--tune zerolatency`, High, bitrate = VBV maxrate, one second VBV | Same ladder. wmedia writes Constrained High (`640cXX`, VUI `max_num_reorder_frames = 0`), no lookahead or reordering, immediate output, and periodic IDRs with a two-second limit. |
+| Live (`Profile::High`, default) | x264 0.165.3222 b35605a veryfast, High, bitrate = VBV maxrate, one second VBV, default tune | Same ladder. Keep scene detection, B-frames, rate lookahead and frame threading. |
+| Recording (`Profile::High`, default) | Same x264 binary, medium, High, default tune | CRF 22, 27, 32, 37. No VBV. |
 
 Screen at the third bitrate or CRF 27. Rank by worst throughput ratio then tail latency. Run exploratory curves even on a miss to diagnose quality. A confirmation requires AB, BA, AB pairs per point on an idle machine with matched input and output handling. At each operating point divide the median wmedia throughput by the median control throughput on the same machine. Require at least 90% in the first group and in every repeat. Report absolute fps separately. Native frame rates describe the inputs. Include startup and drain in process time. Report encode-only timing separately, CPU seconds per second of video, peak RSS, energy when available, p95/p99 latency, fraction above a frame period, maximum queue depth, forced IDR and rate-step response. Validate packet timing, random access, full drain and reconstruction against independent decoding outside speed trials.
 
-### Why ZeroLatency uses x264
+### ZeroLatency profiles and earlier comparisons
 
 An exploratory Apple M1 comparison with four workers and four slices on 21 development and regression inputs found 20 quality passes against OpenH264 and one undefined curve. Against x264 veryfast with `--tune zerolatency`, only 12 passed. All nine misses exceeded the SSIM limit, particularly on games and camera footage. This makes x264 a more useful target for improving compression. The pilot measured luma PSNR and SSIM. Keep it separate from the all-plane scores below. Large gains on static content can reflect how little of the requested rate each encoder uses. Report actual rates.
 
-Use High on the x264 side even though wmedia targets Constrained Baseline for WebRTC. Keep OpenH264 as an optional implementation and speed reference. Neither it nor rusty_h264 determines acceptance.
+That pilot used Constrained Baseline for wmedia. Keep its results separate from the default Constrained High track. Compare the WebRTC Baseline fallback to OpenH264. Keep rusty_h264 results separate from acceptance.
 
 ## Quality decisions
 
@@ -26,7 +27,7 @@ Every input and resolution must pass. Keep all four original points and every ex
 
 A defined metric above +10% or a repeated or non-monotone wmedia curve is `FAIL_QUALITY`. Missing paired measurements or inconsistent stream data give `FAIL_CORRECTNESS`. Encoding, decoding, reconstruction, frame count, GOP and buffer checks must succeed before scoring. A rejected run cannot be certified. Unexplained missing integrals and incomplete point coverage remain `UNRESOLVED`. These cases stay in the denominator and cannot pass.
 
-[scorecard.py](../../../../tools/video/enc/scorecard.py) reports `quality_status`, the original curve diagnostic in `quality_issue`, and `pointwise_matches` as reference=candidate target pairs (bps or CRF). The overall `status` keeps the quality decision unless a quality pass fails timing (`FAIL_SPEED`) or Live delay (`FAIL_LATENCY`). Check the separate flags for simultaneous misses. For the official x264 control only `PASS_BD_RATE` and `PASS_POINTWISE` count as passes. Report their counts separately and require zero unresolved clips. The lower-level `curve_ok` in report.py continues to describe only the three integrals.
+[scorecard.py](../../../../tools/video/enc/scorecard.py) reports `quality_status`, the original curve diagnostic in `quality_issue`, and `pointwise_matches` as reference=candidate target pairs (bps or CRF). The overall `status` keeps the quality decision unless a quality pass fails timing (`FAIL_SPEED`) or Live delay (`FAIL_LATENCY`). Check the separate flags for simultaneous misses. For the matching control in the table above, only `PASS_BD_RATE` and `PASS_POINTWISE` count as passes. Report their counts separately and require zero unresolved clips. The lower-level `curve_ok` in report.py continues to describe only the three integrals.
 
 ## Keyframe intervals
 
@@ -41,7 +42,7 @@ Use the encoded constant frame rate `num/den` and the largest whole number of pi
 | 60000/1001 | 119 | 239 |
 | 60 | 120 | 240 |
 
-The test CLI and Rust track harness use `EncodingMode::recommended_keyframe_interval`. The harness checks its settings against the Python calculation. OpenH264 returns the configured intra period. x264 receives `--keyint` and reports the value in its SEI. Quality runs read the Annex B stream independently. Count one first slice per progressive picture, require an initial IDR, bound every IDR gap and check the final partial GOP. In ZeroLatency, wmedia and the optional OpenH264 comparison use the exact period. In all three modes x264 may insert earlier IDRs at cuts. Live and Recording also allow earlier IDRs for wmedia. Count from the last IDR. Keep closed GOPs and the existing scene-change policy.
+The test CLI and Rust track harness use `EncodingMode::recommended_keyframe_interval`. The harness checks its settings against the Python calculation. OpenH264 returns the configured intra period. x264 receives `--keyint` and reports the value in its SEI. Quality runs read the Annex B stream independently. Count one first slice per progressive picture, require an initial IDR, bound every IDR gap and check the final partial GOP. In ZeroLatency, wmedia and OpenH264 use the exact period. In all three modes x264 may insert earlier IDRs at cuts. Live and Recording also allow earlier IDRs for wmedia. Count from the last IDR. Keep closed GOPs and the existing scene-change policy.
 
 All development clips share one list. Seven of them are [long windows](../../../../datasets/README.md#long-windows). At 60 fps a 120-frame clip contains only one scheduled IDR in all three modes. The 16-second windows cover eight streaming or four recording intervals without repeating input or resetting state. These are further windows from seven of the same works. Keep validation and final test media closed.
 
@@ -61,13 +62,13 @@ Keep `--execution fixed4` for the four-thread, 60-frame archive. ZeroLatency arc
 
 To evaluate the [local CLI's configuration](../../../../../wmedia_cli/README.md) against the automatic controls, add `--workers 4 --slices 4` to every invocation of `tracks.py`, `live_delay.py` and `confirm.py` in a separate directory. Leave the execution policy at `machine`. The `fixed4` policy also changes the control. Verify CLI parity by passing the same I420 file, `--raw WIDTHxHEIGHT@FPS`, mode and operating point to `wmedia` and comparing the SHA-256 of its raw `.264` output with the candidate quality row. Measure both configurations through the same benchmark executable to avoid charging just one of them for container I/O or format detection.
 
-Machine rows carry an `execution` field before the stream SHA-256. For wmedia it records workers, slices and lookahead. For the optional OpenH264 comparison it records the request, effective workers, slices and lookahead. For x264 it records the request, effective encoding threads (slice threads for ZeroLatency), lookahead threads, rate-control lookahead and the SHA-256 of the encoder's settings string in the SEI. Each field ends in `/gopN`, where N is the verified frame limit. Check the suffix against the manifest rate on join, confirmation, Live delay and scorecard export. Check each timed row against the corresponding quality row. A different control build or policy requires fresh measurements. Four-thread archive rows lack the execution field. Earlier automatic-thread rows lack the GOP suffix and cannot be reused with the new protocol. Keep build identities, load logs, detailed process records and unrounded results in the local experiment directory.
+Machine rows carry an `execution` field before the stream SHA-256. For wmedia it records workers, slices and lookahead. For OpenH264 it records the request, effective workers, slices and lookahead. For x264 it records the request, effective encoding threads (slice threads for ZeroLatency), lookahead threads, rate-control lookahead and the SHA-256 of the encoder's settings string in the SEI. Each field ends in `/gopN`, where N is the verified frame limit. Check the suffix against the manifest rate on join, confirmation, Live delay and scorecard export. Check each timed row against the corresponding quality row. A different control build or policy requires fresh measurements. Four-thread archive rows lack the execution field. Earlier automatic-thread rows lack the GOP suffix and cannot be reused with the new protocol. Keep build identities, load logs, detailed process records and unrounded results in the local experiment directory.
 
 ## Delay and acceptance
 
 Measure delay in input frame intervals. For each emitted packet, subtract its zero-based presentation index from the index of the most recent complete input submitted, including the final drain. Take the maximum over the clip. This measures the input needed for a specific picture to reach the caller, including B-picture reordering. Also report peak outstanding inputs and p95/p99 time in milliseconds. A queue count includes the current input and does not capture all reordering.
 
-* ZeroLatency returns each picture immediately, with no lookahead or reordering. Verify one packet per input and at most one outstanding input. Both quality and throughput use x264 veryfast with `--tune zerolatency`.
+* Both ZeroLatency profiles return each picture immediately, with no lookahead or reordering. Verify one packet per input and at most one outstanding input. Use the same reference for quality and throughput, OpenH264 2.7.0 for Baseline and `x264 veryfast --tune zerolatency` for High.
 * Live must stay at or below x264 veryfast's maximum packet delay on the same input, point and machine. Match the ten future pictures in the rate-control analysis window. The control can buffer additional frames for threading and reordering. Measure the pinned CLI separately from throughput using raw input, verbose per-frame output and presentation order recovered by independent decoding. Keep the same thread policy and ABR/VBV ladder. A missing or incomplete delay measurement cannot certify Live.
 * Recording matches the 40 future pictures of x264 medium. A longer window is a separate experiment. Recheck speed, quality, peak queue, memory, priming, backpressure, drain and reconstruction before changing the baseline.
 
@@ -126,7 +127,7 @@ python3 "$B/tools/video/enc/headroom.py" "$R" > "$R/headroom.csv"
 
 To test only some clips, repeat `--clip NAME` in the quality driver, the join and the scorecard. Drop the splits you do not use. Delay and confirmation follow the joined quality table. Use one directory per selection, mode and execution policy. With a custom cache, pass `--root "$CACHE"` to the quality driver, delay and confirmation.
 
-For Recording and ZeroLatency omit the Live delay probe. For ZeroLatency use `zero` in place of `live` in commands and filenames. Use `--preset mac-dev4` throughout for the frozen baseline. The two quality stages and confirmation default to the same x264 control. The planner is restricted to machine-mode regression and development inputs. A partial run cannot certify a whole split. The join also accepts the historical single `extension.csv`. Never supply the same extension twice.
+For Recording and ZeroLatency omit the Live delay probe. For ZeroLatency High use `zero` in place of `live` in commands and filenames. Use `--preset mac-dev4` throughout for the frozen baseline. The two quality stages and confirmation default to the same x264 control. The planner is restricted to machine-mode regression and development inputs. A partial run cannot certify a whole split. The join also accepts the historical single `extension.csv`. Never supply the same extension twice.
 
 Keep previously frozen points for like-for-like comparisons. Both Mini Metro Live baselines include 500 kbps. Only the continuous window needs that extension for overlap in the archived quality data. If the planner omits a frozen half-rate point, include it separately with `--clip mini-metro --half-rate` in `extension.csv` before joining. The historical ZeroLatency runs against OpenH264 added 16 Mbps for Mini Metro and 32 Mbps for Probably Stolen. Plan any extensions afresh for x264.
 
@@ -149,9 +150,9 @@ The report checks the execution tag at each point, including the x264 settings d
 
 Use `confirm` for the repeated speed ladder. Use `live` or `recording` in place of `zero` for the other tracks. Use `--side reference` or `--side candidate` to isolate an encoder. The POSIX driver measures individual process costs via wait4. x264 CLI does not provide per-frame latency. Quality runs include separate reconstruction output and are excluded from process comparisons.
 
-The ZeroLatency example uses the frozen CAVLC settings. The buffered candidates use High with AQ and 10 or 40 future frames. Use the named preset for the full comparison. Check peak outstanding inputs (1, 11, 41, capped by clip length). Buffered p95/p99 include queue residence in an unpaced run. The late count measures residence above one frame period, which is expected for buffered modes. Quality passes include reconstruction writes and do not establish latency. The buffered encode clock excludes priming calls that produced no packet. Use the process clock including priming and drain to compare throughput.
+The ZeroLatency example uses Constrained High with CABAC. The buffered candidates use High with AQ and 10 or 40 future frames. Use the named preset for the full comparison. Check peak outstanding inputs (1, 11, 41, capped by clip length). Buffered p95/p99 include queue residence in an unpaced run. The late count measures residence above one frame period, which is expected for buffered modes. Quality passes include reconstruction writes and do not establish latency. The buffered encode clock excludes priming calls that produced no packet. Use the process clock including priming and drain to compare throughput.
 
-### Optional OpenH264 comparison
+### OpenH264 comparison for ZeroLatency
 
 Build the [Cisco v2.7.0 source archive](https://codeload.github.com/cisco/openh264/tar.gz/refs/tags/v2.7.0) separately. SHA-256 `5178775c8b440073e70920e97d195efff721c0e56d0a78cc82c919e95d54924d`. Set O to its absolute extracted path.
 
@@ -159,6 +160,8 @@ Build the [Cisco v2.7.0 source archive](https://codeload.github.com/cisco/openh2
 make -C "$O" -j4 OS=darwin ARCH=arm64 libopenh264.a
 c++ -O3 -std=c++17 -I"$O/codec/api" "$B/tools/video/enc/openh264.cpp" "$O/libopenh264.a" -o "$D/ohbench"
 ```
+
+The Baseline acceptance target is OpenH264. The current Python driver selects the `zero` preset and cannot select `zero_baseline` from `mac-dev4`. Changing the reference alone leaves the candidate on High, so this command only provides a diagnostic.
 
 In a separate directory, add `--openh264 "$D/ohbench"` to both quality stages and timing. Keep one ZeroLatency control across the entire table. The scorecard names the `control`, preserves the individual quality and speed checks, and gives OpenH264 `status=COMPARISON_ONLY` and `passed=0`. This also applies to archived ZeroLatency rows without execution tags. Previously published pass counts retain their original meaning.
 

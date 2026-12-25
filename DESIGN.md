@@ -16,7 +16,7 @@ wmedia is independent. The [README](README.md) defines release scope. The native
 
 ### 1.1 Core deliverable of the first release
 
-**A pure Rust H.264 software encoder targeting x264 speed and compression efficiency by mode.**
+**A pure Rust H.264 software encoder targeting x264 and OpenH264 speed and compression efficiency by mode and profile.**
 
 The software path covers missing hardware, driver initialization failure and use cases requiring repeatable encoding. Exercise backends with common inputs and acceptance criteria.
 
@@ -109,7 +109,7 @@ flowchart TD
 |---|---|---|
 | `wmedia_core` | Open `Codec` contract, stream descriptions, packets, frames and pools, time and codec sessions | `bytes` |
 | `wmedia_dsp` | All SIMD hot kernels and runtime CPU feature dispatch | core |
-| `wmedia_h264` | H.264 bitstream reading and writing (bit reader/writer, Exp-Golomb), NAL, one structure each for SPS, PPS and slice header that encoders and decoders share, Annex B ↔ AVCC, `avcC`, CAVLC/CABAC tables, reference pictures and output order for software and hardware decoders | core |
+| `wmedia_h264` | H.264 bitstream reading and writing (bit reader/writer, Exp-Golomb), NAL, one structure each for SPS, PPS and slice header that encoders and decoders share, Annex B ↔ AVCC, `avcC`, CAVLC/CABAC tables, reference pictures and output order, and the whole decoding process around the part that software and hardware decoders do differently | core |
 | `wmedia_h264_enc` | H.264 software encoder | core, dsp, h264 |
 | `wmedia_h264_dec` | H.264 software decoder for progressive 8-bit 4:2:0 | core, dsp, h264 |
 | `wmedia_vpx_dec` | VP8 and VP9 software decoders (planned) | core, dsp |
@@ -127,23 +127,24 @@ The [downstream test crate](tests/external_codec) depends only on core. The [int
 
 ### 4.1 Measurable target
 
-**Live is the design priority.** Preserve quality at lower bitrates within CPU, memory and latency budgets. Interactive calling does not dictate streaming latency. Three modes share one engine, each with one fixed reference.
+**Live is the design priority.** Preserve quality at lower bitrates within CPU, memory and latency budgets. Interactive calling does not dictate streaming latency. Three modes share one engine. Each combination of mode and profile has one fixed reference.
 
 | Mode | Reference | Frame policy | Max GOP |
 |---|---|---|---|
-| ZeroLatency | x264 veryfast, `--tune zerolatency`, High, one-second VBV | Immediate output, no lookahead or reordering | 2 s |
-| Live | x264 veryfast, High, VBV constrained | Match the 10-frame lookahead. Packet delay in frames must stay within the matching x264 veryfast run, including reordering | 2 s |
-| Recording | x264 medium, High, CRF | Match the 40-frame lookahead. Report longer windows separately as experiments | 4 s |
+| ZeroLatency (`Profile::Baseline`) | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Immediate output, no lookahead or reordering (WebRTC fallback) | 2 s |
+| ZeroLatency (`Profile::High`, default) | x264 veryfast, `--tune zerolatency`, High, 1 s VBV | wmedia emits Constrained High (`640cXX`, VUI `max_num_reorder_frames = 0`) immediately, without lookahead or reordering | 2 s |
+| Live (`Profile::High`, default) | x264 veryfast, High, VBV constrained | Match the 10-frame lookahead. Packet delay in frames must stay within the matching x264 veryfast run, including reordering | 2 s |
+| Recording (`Profile::High`, default) | x264 medium, High, CRF | Match the 40-frame lookahead. Report longer windows separately as experiments | 4 s |
 
 Compute the maximum IDR spacing from the exact input rate and round down to a whole frame. At 60 fps the streaming modes allow 120 frames and Recording allows 240. Scene changes can trigger earlier IDRs.
 
-The [protocol](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Compare on the same machine with all available CPUs. Leave x264 threading on auto. ZeroLatency targets WebRTC and keeps Constrained Baseline output. OpenH264 is an optional implementation and speed reference. At every operating point, median throughput must reach at least 90% of the reference in each run. Report absolute fps separately. Require PSNR, SSIM in dB and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
+The [protocol](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.md) covers 8-bit 4:2:0 at 720p60 and 1080p60. Compare on the same machine with all available CPUs. Leave x264 threading on auto. OpenH264 uses automatic threading with four fixed slices. At every operating point, median throughput must reach at least 90% of the reference in each run. Report absolute fps separately. Require PSNR, SSIM in dB and VMAF BD-rate each at most +10% per clip using measured rates. Also report CPU time per input second, peak memory, energy where available and observed queue depth.
 
 Use the [locked public corpus](crates/wmedia_bench/datasets/README.md) to check whether improvements generalize. Keep related content in one split. Tune on development inputs and track regressions on the fixed clips. A missing point fails its curve, including when the encoder exhausts its VBV budget. A faster result on one input cannot offset a miss on another.
 
 Every input and resolution must pass. If the control repeats or reverses, or the quality ranges are disjoint, follow the [extension and pointwise rules](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.md#quality-decisions). Retain all original points. When BD-rate remains undefined, each control point needs one measured wmedia point with all three metrics at least as high and at most 110% of the actual bitrate. Report pointwise passes separately. Measured losses above the limit, candidate defects and unresolved cases cannot pass.
 
-On Apple M1 with the `mac-dev4` preset, quality passes on 37 of 39 Live and 36 of 39 Recording clips. Motorcycle and Zero AD still miss the speed target at some points. Against the former OpenH264 control, ZeroLatency with `mac-dev3` passed both speed and quality on 31 of 35 clips and on all seven continuous windows with four workers and four slices. See the [Mac results](crates/wmedia_bench/research/video/enc/mac/acceptance.md).
+On Apple M1 with the `mac-dev4` preset, quality passes on 37 of 39 Live and 36 of 39 Recording clips. Motorcycle and Zero AD still miss the speed target at some points. Against OpenH264, ZeroLatency with `mac-dev3` passed both speed and quality on 31 of 35 clips and on all seven continuous windows with four workers and four slices. See the [Mac results](crates/wmedia_bench/research/video/enc/mac/acceptance.md).
 
 On Windows, the last Recording version measured on all 22 clips needs a median of 7.4% less bitrate than x264 medium at equal PSNR, 4.7% less at equal SSIM and 8.7% less at equal VMAF, and runs at least 10% faster on all 22 clips. That version used an earlier policy. Every platform now defaults to `mac-dev4`, so far checked on four Windows clips. Live passed quality on all four and Recording on three. ZeroLatency passed all four against OpenH264 2.6.0 under the earlier comparison. Desktop content misses it on SSIM. See the [Recording](crates/wmedia_bench/research/video/enc/windows/recording.md#在-windows-上打开-mac-dev4) and [Live and ZeroLatency](crates/wmedia_bench/research/video/enc/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) results.
 
@@ -410,7 +411,7 @@ Dynamic backends should expose a queryable control interface. Report when bitrat
 
 ### 6.7 Typed configuration
 
-Every encoder opens the same way: a preset fills a settings value, the application edits it, and opening checks everything together. An error names the setting and what is wrong with it. Decoders learn everything else from the stream, so their settings only choose the threads and opening cannot fail.
+Every encoder opens the same way: a preset fills a settings value, the application edits it, and opening checks everything together. An error names the setting and what is wrong with it. Decoders learn everything else from the stream. Their settings only choose the threads, or how many frames in GPU memory the application can hold. Opening one in software cannot fail, and on a GPU it fails without a suitable device.
 
 ```rust
 let rate = RateControl::Abr { bitrate: 6_000_000, vbv_size: 6_000_000 };
@@ -485,8 +486,12 @@ Default to fMP4, emit the initialization segment early and commit complete fragm
 
 - macOS: VideoToolbox (H.264 encoding and decoding), AudioToolbox (AAC).
 - Windows encoding: call NVENC directly. `probe` lists the adapters, driver version and supported limits so an application can build its UI. Opening an encoder checks again, because a probe cannot predict a full session limit. NVENC has its own configuration type and shares only packets, timing and color tags with the software encoder.
-- One NVENC binding serves interface versions 12.2, 13.0 and 13.1. The newest version that the driver has is used. A table records the first version of each setting, and an older session refuses the setting by name. Input is host memory, D3D11 textures or D3D12 resources. The [crate README](crates/wmedia_hw/README.md) lists the settings left out and why.
+- One NVENC binding serves interface versions 12.2, 13.0 and 13.1. The newest version that the driver has is used. A table records the first version of each setting, and an older session refuses the setting by name. Input is host memory, D3D11 textures, D3D12 resources or frames of the decoders, which stay in GPU memory. The [crate README](crates/wmedia_hw/README.md) lists the settings left out and why.
 - Windows decoding: H.264, HEVC, VP9 and AV1 through D3D12 or D3D11, with the same rules as NVENC. `probe` lists for each adapter and interface which codecs, bit depths and sizes it decodes. The application picks an interface, and an unsupported stream is an error. The library never tries the other one. D3D12 is the recommended choice, because it decodes on the device that renders, so a picture needs no copy, and a fence tells when it is ready.
+- H.264 decodes today. The others follow one by one.
+- A decoded frame is a texture with the same time, size, color tags and damage flag as a frame in host memory. It returns to the decoder when the application drops it. The application sets how many it can hold, and beyond that `send` returns `Full`. Copying a frame to host memory is a separate call and never happens by itself.
+- Lost slices and pictures are always marked. Finding wrong data inside of a slice is an option that is off by default, because the driver's report costs speed and only Direct3D 12 has a useful one. Asking for it with Direct3D 11 is an error. The software decoder finds it at no cost and has no option.
+- Drivers cannot be trusted with everything they claim. NVIDIA's reports support for sizes up to 8192×8192 in D3D12, but the whole device is lost when such an H.264 decoder is opened. Limits and stream features with this effect are refused before the driver sees them.
 - Both interfaces take the same picture parameters, so parsing and reference management are shared and only submission and textures differ. VP8 stays in software, because NVIDIA's driver offers it in neither interface.
 - Never switch backends or change a setting silently. A missing driver, an old driver, an unsupported setting, a full session limit and a failure while encoding are distinct errors. The application decides what to do next.
 - wasm: WebCodecs (`VideoEncoder`/`VideoDecoder`/`AudioEncoder`).
@@ -565,7 +570,7 @@ The P1 review covers correctness, architecture and known risks. Keep P1 as a bas
 | P2.4.3 | wasm32 simd128 | Retain a portable build and compare both artifacts for output equality and speed |
 | P2.4.4 | Cross-platform review | Recheck scalar fallback, instruction set selection, encoded bytes and real footage performance |
 | P2.5 | Zero-delay High profile experiments | Keep Constrained Baseline for WebRTC and evaluate High separately |
-| P2.6 | Pin the three baselines under §4.1 | Use x264 veryfast + zerolatency, veryfast VBV and medium CRF with their four operating points |
+| P2.6 | Pin the four baselines under §4.1 | Use OpenH264, x264 veryfast + zerolatency, veryfast VBV and medium CRF with their four operating points |
 | P2.7 | Low-resolution lookahead and MB-tree | Estimate intra and inter costs and motion per block. Propagate importance backwards along reference dependencies and combine it with spatial AQ without erasing differences between pictures. Test cuts, forced IDR, rate drops, VBV retries and drain |
 | P2.8 | Layered rate-distortion optimization (RDO) | Shortlist by SAD and SATD, then compare reconstructed distortion and estimated CABAC bits. Isolate coefficients, reconstruction and entropy state per trial. Commit only the winner |
 | P2.9 | Prediction tools and adaptive GOP | Complete intra directions and Intra16×16. Evaluate B partitions, Direct, weighted prediction, multiple references, adaptive B counts and hierarchical GOPs |

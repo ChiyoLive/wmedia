@@ -19,6 +19,7 @@ wmedia input.mov --start 12 --duration 5 --crf 22 -o target/quality22.mp4
 wmedia input.mov --start 12 --duration 5 --crf 27 -o target/quality27.mp4
 wmedia input.mov --start 12 --duration 5 --mode live --bitrate 4M -o target/live.mp4
 wmedia input.mov --start 12 --duration 5 --mode zero --bitrate 4M -o target/zero.mp4
+wmedia input.mov --start 12 --duration 5 --mode zero --profile baseline --bitrate 4M -o target/zero-baseline.mp4
 ```
 
 默认使用 Recording 和 CRF 27。CRF 范围为 0 到 51，数值越小通常越清晰。Live 和 ZeroLatency 使用 ABR，默认 4 Mbps，可用整数 bps、`2500k` 或 `4M`。控制台显示的平均码率按 H.264 裸码流计算，不含 MP4 封装。短片实际码率可能偏离目标。
@@ -74,7 +75,7 @@ ZeroLatency、单切片、标准输入和直接读取的命名管道继续同步
 
 ## Profile 和 Level
 
-ZeroLatency 使用 Constrained Baseline，Live 和 Recording 使用 High。编码器按宏块对齐后的尺寸、精确帧率和解码缓冲需求自动选择 Level，直播还会检查目标码率和 VBV 容量。默认参数下，720p30、720p60、1080p30、1080p60 分别声明 3.1、3.2、4.0、4.2。Recording 使用 CRF，Level 声明不限制实际码率。
+默认所有模式均使用 High：`ZeroLatency` 写入 Constrained High（`640cXX`，VUI 显式声明 `max_num_reorder_frames = 0`、无 B 帧，对标 `x264 veryfast --tune zerolatency`）；如需兼容仅支持 Constrained Baseline 的 WebRTC 对端，可加 `--profile baseline`（仅 `--mode zero` 支持，对标 OpenH264）。Live 和 Recording 使用 High 并含 B 帧。编码器按宏块对齐后的尺寸、精确帧率和解码缓冲需求自动选择 Level，直播还会检查目标码率和 VBV 容量。默认参数下，720p30、720p60、1080p30、1080p60 分别声明 3.1、3.2、4.0、4.2。Recording 使用 CRF，Level 声明不限制实际码率。
 
 用以下命令查看输出。ffprobe 将 Level 3.1 显示为 `31`。
 

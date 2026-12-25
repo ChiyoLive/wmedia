@@ -31,33 +31,38 @@ python3 "$D" check                           # every sample of every stream, hal
 python3 "$D" check --damage 7                # damaged copies may not crash or hang
 python3 "$D" speed --threads 1,8 --rounds 1  # a quick look
 python3 "$D" speed --save                    # all points, five minutes, append to the results
+python3 "$D" check --backend d3d12           # the same for a GPU, also d3d11. Windows only
+python3 "$D" speed --backend d3d12 --save    # next to FFmpeg with the same interface, two minutes
 python3 "$D" report                          # the last record and what became slower
 ```
 
 - **Correctness comes first.** `speed` starts with `check` and stops if a sample is wrong. A stream with a feature outside our decoder must be refused by name.
-- **Compare ratios, not frames per second.** Both programs run on the same machine, in alternating order, and each value is the median of the rounds. `report` fails when the speed relative to FFmpeg drops by more than 5% from the record before on the same processor. Repeat such a measurement, then explain or fix it.
+- **Compare ratios, not frames per second.** Both programs run on the same machine, in alternating order, and each value is the median of the rounds. `report` fails when the speed relative to FFmpeg drops by more than 5% from the last record of the same point, which is a stream, backend and thread count on one processor. Repeat such a measurement, then explain or fix it.
 - **The goal is 90% of FFmpeg's speed**, as for the encoders. It does not block a change yet.
+- **On a GPU** the pictures of both programs stay in its memory. Each round decodes a stream once and five times in a row. `fps` and `cpu` come from the difference between the two, because creating a decoder takes as long as many pictures and the two programs start their clocks at different points. The goal is the same speed, because both wait for the same hardware.
 - **Records.** [results.csv](research/video/dec/results.csv) has one metric per row, so new metrics need no new column. `--save` wants a clean working tree. Take a record when the speed of a decoder changes or before a release, not for every pull request.
 
 | Metric | Meaning |
 |---|---|
-| `fps` | Pictures per second while decoding, without starting the process. Nothing is written |
-| `cpu` | CPU time of the whole process per picture |
+| `fps` | Pictures per second while decoding, without starting the process. On a GPU also without creating the decoder. Nothing is written |
+| `cpu` | CPU time of the whole process per picture. On a GPU without starting and ending it, and rough, because the CPU time to start varies by hundreds of milliseconds |
 | `memory` | Peak memory of the whole process. The input is read as it is needed |
 | `delay` | Most packets that went in after the one of a picture before it came out. Includes reordering |
 | `latency_p95`, `latency_p99` | From submitting a packet to receiving its picture when packets arrive as fast as possible |
+| `first_frame` | From opening our decoder to receiving the first picture. The device is there before. FFmpeg has no such number, so compare it with earlier records |
 
 If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.yuv` names the first wrong sample.
 
 ## Compare against the reference encoders
 
-`tools/video/enc/tracks.py` runs one of three tracks.
+The three modes have four acceptance tracks. The profile flags below belong to the [wmedia CLI](../wmedia_cli/README.md).
 
 | Track | Reference | Reference lookahead | Longest GOP |
 |---|---|---:|---:|
-| `zero` | x264 veryfast with `--tune zerolatency` | 0 | 2 s |
-| `live` | x264 veryfast | 10 | 2 s |
-| `recording` | x264 medium | 40 | 4 s |
+| `zero` (`--profile baseline`) | OpenH264 2.7.0 (Constrained Baseline) | 0 | 2 s |
+| `zero` (`--profile high`, default) | x264 veryfast `--tune zerolatency` (High, 1 s VBV) | 0 | 2 s |
+| `live` (default `high`) | x264 veryfast | 10 | 2 s |
+| `recording` (default `high`) | x264 medium | 40 | 4 s |
 
 Every point needs at least 90% of the reference throughput on the same machine. Every clip needs a BD-rate of at most +10% on PSNR, SSIM and VMAF separately. `tools/video/enc/scorecard.py` applies the [quality rules](research/video/enc/protocols/tracks_protocol.md#quality-decisions), including the comparison point by point when a reference curve is unusable. Follow the [complete development comparison](research/video/enc/protocols/tracks_protocol.md#complete-a-development-comparison) for the order of the commands.
 
@@ -103,9 +108,9 @@ It uses the `mac-dev4` preset file of the current checkout and the six [regressi
 
 ## Compare ZeroLatency with x264
 
-From the workspace root, run `python3 crates/wmedia_bench/tools/video/enc/tracks.py zero quality --split regression --preset mac-dev4`. The default reference is x264 veryfast with `--tune zerolatency`, High profile, one second of VBV and the same bitrate ladder and maximum GOP as wmedia. The driver checks for zero B pictures, lookahead and MB-tree, and slice threading when multithreaded. wmedia keeps Constrained Baseline and immediate output for WebRTC.
+From the workspace root, run `python3 crates/wmedia_bench/tools/video/enc/tracks.py zero quality --split regression --preset mac-dev4`. The default reference is x264 veryfast with `--tune zerolatency`, High profile, one second of VBV and the same bitrate ladder and maximum GOP as wmedia. The driver checks for zero B pictures, lookahead and MB-tree, and slice threading when multithreaded. The `mac-dev4` zero preset emits Constrained High with immediate output.
 
-For a separate OpenH264 comparison add `--openh264 PATH` to both quality stages and timing. This is also required when replaying a ZeroLatency control with `--execution fixed4`. The scorecard identifies the `control` and reports `COMPARISON_ONLY` for OpenH264. Keep different controls in different directories.
+The Python driver currently selects the `zero` entry of `mac-dev4`. It does not expose `zero_baseline`. For a separate OpenH264 comparison add `--openh264 PATH` to both quality stages and timing. This changes only the reference. The option is also required when replaying a ZeroLatency control with `--execution fixed4`. The scorecard identifies the `control` and reports `COMPARISON_ONLY` for OpenH264. These results cannot certify the Baseline track. Keep different controls in different directories.
 
 Use `tools/video/enc/tool_cost.py` to time two tool sets on the same binary. Use `tools/video/enc/picture_cost.py` to split the bytes by picture type, with `--mb-tree` and `--b-frames` where the streams used them. `tools/video/enc/report.py --point-deltas` adds the bitrate and score differences at each paired setting. The report checks execution settings for every encoder and stream hashes for wmedia and OpenH264. Threaded x264 can produce different bytes across runs.
 

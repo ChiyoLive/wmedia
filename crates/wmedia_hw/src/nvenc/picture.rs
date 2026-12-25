@@ -1,6 +1,6 @@
 //! Input pictures, their settings and what the driver reports about them.
 use super::{ApiVersion, Error, HintCounts, Slices, config::choices, sys};
-use crate::d3d::Texture;
+use crate::d3d::{self, Texture};
 use wmedia_core::{AnyFrame, Frame, PixelLayout, Timestamp};
 
 /// Pixels of one picture.
@@ -13,11 +13,21 @@ pub enum Image {
     /// [Encoder::uses](super::Encoder::uses) returns false. Writing earlier
     /// changes the coded picture.
     Texture(Texture),
+    /// Decoded picture on the device that the session was opened with. It is
+    /// read without a copy, and the encoder keeps it as long as it needs it.
+    /// A picture with a [crop offset](d3d::Frame::crop) is refused.
+    Decoded(d3d::Frame),
 }
 
 impl From<AnyFrame> for Image {
     fn from(frame: AnyFrame) -> Self {
         Self::Frame(frame)
+    }
+}
+
+impl From<d3d::Frame> for Image {
+    fn from(frame: d3d::Frame) -> Self {
+        Self::Decoded(frame)
     }
 }
 
@@ -54,6 +64,13 @@ impl Picture {
 
 impl From<AnyFrame> for Picture {
     fn from(frame: AnyFrame) -> Self {
+        let pts = frame.pts;
+        Self::new(frame, pts)
+    }
+}
+
+impl From<d3d::Frame> for Picture {
+    fn from(frame: d3d::Frame) -> Self {
         let pts = frame.pts;
         Self::new(frame, pts)
     }

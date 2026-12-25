@@ -22,6 +22,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Media",
+    "Win32_Media_MediaFoundation",
     "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
@@ -29,3 +31,5 @@ windows = { version = "0.62", features = [
 
 [dev-dependencies]
 wmedia_format.workspace = true
+wmedia_h264_dec.workspace = true
+wmedia_h264_enc.workspace = true

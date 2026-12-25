@@ -1,5 +1,28 @@
 {
   "zero": {
+    "tools": "modes-rdo-angles",
+    "options": {
+      "ABR": "43,60,6,60,overshoot",
+      "BALANCE_SLICES": "1",
+      "COARSE": "24,6",
+      "INTER4_TRELLIS": "1",
+      "INTER8_RATE": "16,local",
+      "INTER_PRICES": "12,8,16",
+      "INTRA_PROBE": "12,0,rdo",
+      "INTRA_SATD": "1",
+      "MERGE_SKIPPED_SLICES": "1",
+      "MOVING_SKIP": "80,6,145,64",
+      "PARTITION_NEIGHBORS": "1",
+      "PARTITION_PROBE": "160,96,2",
+      "PROJECTED": "1",
+      "P_VECTOR_RATE": "10",
+      "RESIDUAL_SKIP": "1",
+      "SEARCH": "4,12,80",
+      "SPARSE_HINTS": "1",
+      "VBV_SKIP": "25,46,128"
+    }
+  },
+  "zero_baseline": {
     "tools": "modes-angles",
     "options": {
       "ABR": "43,60,6,60,overshoot",
