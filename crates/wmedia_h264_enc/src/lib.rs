@@ -87,6 +87,7 @@ pub struct H264Encoder {
     stats: PictureStats,
     id: u16,
     lookahead: Option<Box<lookahead::Lookahead>>,
+    pan: Option<Box<lookahead::Pan>>,
     #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
     frame_depth: u8,
     #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
@@ -216,6 +217,7 @@ impl H264Encoder {
             stats: PictureStats::default(),
             id: 0,
             lookahead,
+            pan: (config.mode == EncodingMode::ZeroLatency && config.high()).then(Box::default),
             #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
             frame_depth: resolved.pictures,
             #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
@@ -518,6 +520,8 @@ impl H264Encoder {
         } else {
             None
         };
+        // All slices and VBV retries use the same source pair.
+        let pan = self.pan.as_mut().map(|p| p.prepare(input, idr));
         let bands = replacement.as_mut().unwrap_or(&mut self.bands);
         let overhead = prefix.len() + 5 * bands.len();
         let limit = self.rate.payload_limit(overhead);
@@ -557,6 +561,7 @@ impl H264Encoder {
                 contrast_aq,
                 temporal_model,
                 rdo: self.rdo,
+                pan,
                 stationary,
                 search,
                 min_skip_mse,
@@ -828,6 +833,9 @@ impl Session for H264Encoder {
         }
         self.ready = None;
         self.prepared_b = None;
+        if let Some(pan) = &mut self.pan {
+            pan.reset();
+        }
         if let Some(queue) = &mut self.lookahead {
             queue.clear();
         }
@@ -961,6 +969,9 @@ impl H264Encoder {
             .and_then(Dispatch::packet)
         {
             Ok(packet) => {
+                if let Some(pan) = &mut self.pan {
+                    pan.commit();
+                }
                 self.force = false;
                 self.ready = Some(packet);
                 Ok(())

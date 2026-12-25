@@ -142,6 +142,32 @@ class TrackTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     config(**{flag: value})
 
+    def test_profile_is_read_back_from_the_candidate_sps(self):
+        line = "track workers=8 slices=8 lookahead=0 keyint=120"
+        cfg = SimpleNamespace(mode="zero", workers=8, slices=8)
+        for name, sps in (("high", b"\x64\x0c"), ("baseline", b"\x42\xc0")):
+            cfg.profile = name
+            stream = b"\0\0\0\1\x67" + sps + b"\x28"
+            tag = tracks.execution_tag(cfg, True, stream, line, 60)
+            self.assertEqual(tag, f"wmedia/8/8/0/{name}/gop120")
+            cfg.profile = "baseline" if name == "high" else "high"
+            with self.assertRaisesRegex(ValueError, "expected ZeroLatency"):
+                tracks.execution_tag(cfg, True, stream, line, 60)
+        for bad in (b"", b"\0\0\1\x67\x64\0\x28"):
+            with self.assertRaisesRegex(ValueError, "SPS"):
+                tracks.zero_profile(bad)
+
+    def test_zero_profiles_are_paired_before_encoding(self):
+        for mode, profile, wrapper in (("zero", "high", "oh"), ("live", "baseline", None),
+                                       ("recording", "baseline", "oh"), ("zero", "baseline", None)):
+            with self.assertRaises(ValueError):
+                tracks.resolve_profile(SimpleNamespace(profile=profile, openh264=wrapper), [mode])
+        cfg = SimpleNamespace(profile="baseline", side="candidate")
+        tracks.resolve_profile(cfg, ["zero"])
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(tracks.preset("mac-dev4", "zero", profile="baseline")[0], "modes-angles")
+            self.assertEqual(tracks.preset("mac-dev4", "zero", profile="high")[0], "modes-rdo-angles")
+
     def test_openh264_keeps_the_fixed_slice_count_with_auto_workers(self):
         self.args.mode = "zero"
         self.args.openh264 = Path("ohbench")

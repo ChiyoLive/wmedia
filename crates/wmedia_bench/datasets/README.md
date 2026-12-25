@@ -241,7 +241,7 @@ Fields for a missing picture or missing sound stay blank.
 
 Analyze the final encoder input using unexpanded luma code values. SI/TI follow the [FFmpeg filter](https://ffmpeg.org/ffmpeg-filters.html#siti) implementation, informed by [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications). Use these descriptors for selection and interpret different resolutions and frame rates separately.
 
-[tracks.py](../research/video/enc/protocols/public_inputs.md#measuring-supplemental-inputs) requires at least 41 frames. All three modes support `--format WIDTHxHEIGHT@FPS` with an integer or exact fraction and the locked `--frames` count. Only rebuild the OpenH264 wrapper for optional comparisons against that encoder. Bare heights retain the original six-input protocol.
+[tracks.py](../research/video/enc/protocols/public_inputs.md#measuring-supplemental-inputs) requires at least 41 frames. All three modes support `--format WIDTHxHEIGHT@FPS` with an integer or exact fraction and the locked `--frames` count. Use the OpenH264 wrapper for ZeroLatency Baseline. Bare heights retain the original six-input protocol.
 
 For a [full development sweep](../research/video/enc/mac/acceptance.md#history), use `--split dev` in place of filenames, geometry and frame counts. The driver reads the lock, checks each prepared pixel hash and uses the exact rate and length. It never downloads media. Set `--root` or `WMEDIA_CORPUS_DIR` to use a custom cache. With `--keep-going`, point failures are written to stderr and the command returns a nonzero status after the sweep.
 

@@ -32,7 +32,7 @@ pub struct Track {
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum Mode {
-    /// No delay, Baseline profile
+    /// No delay, Constrained High with RDO or Constrained Baseline without it
     Zero,
     Live,
     Recording,

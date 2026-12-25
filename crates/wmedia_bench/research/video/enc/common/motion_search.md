@@ -1,6 +1,6 @@
 # Motion search
 
-How P and B pictures find their vectors, and how much time each block may spend. Unless stated otherwise, BD-rates compare with x264 veryfast (Live), x264 medium (Recording) or OpenH264 (ZeroLatency). Negative values save bits.
+How P and B pictures find their vectors, and how much time each block may spend. Unless stated otherwise, BD-rates compare with x264 veryfast (Live), x264 medium (Recording), x264 veryfast with the zerolatency tune (ZeroLatency High) or OpenH264 (ZeroLatency Baseline). Negative values save bits.
 
 ## Where the search starts
 
@@ -17,6 +17,14 @@ How P and B pictures find their vectors, and how much time each block may spend.
 - **Idea:** Reuse the vectors the lookahead already found on its reduced picture as extra starting points.
 - **Result:** Recording SSIM improved by 0.7 to 4 points on three moving clips.
 - **Status:** Adopted in Live and Recording (`TEMPORAL_SEED`).
+
+### Fast horizontal motion without lookahead
+
+- **Problem:** The 48-pixel horizontal limit in ZeroLatency High ruled out a match even when the entire background moved together.
+- **Idea:** Reuse the horizontal part of Recording's translation search on quarter-size luma from the current and last successfully encoded inputs. Try one distinct nonzero vector after the strip hint. Let nominated horizontal vectors reach 512 pixels. Keep the vertical band, local refinement budget and immediate output unchanged.
+- **Result:** On 10 regression and 38 development clips, 44 passed quality against x264 veryfast with the zerolatency tune in both runs. On the original four points, 46 clips had a shared SSIM interval across x264 and both builds. The median change in rate at equal SSIM was zero. Freedoom saved 5.02%, Zero AD saved 3.86% and Circus 720 cost 0.62%. In three alternating rounds on the six fixed clips at four points, throughput fell by 3.49% on AMD EPYC and 2.85% on Google Axion (eight vCPUs each).
+- **Diagnostic:** Move a 720p crop back and forth across one 1080p frame of Freedoom or Motorcycle for 60 frames. At 128 pixels per frame and a 4 Mbps target, throughput rose from 175 to 412 fps and from 158 to 298 fps on EPYC. At 16 pixels per frame all eight streams were unchanged and throughput fell by 4% to 7% at the same target. These synthetic sequences are outside the 48-clip count.
+- **Status:** Enabled for ZeroLatency High in the candidate. In nine alternating rounds on the five new speed misses, Glass Half, Shields and Circus 720 still fell below 0.90 times x264 on EPYC. Ananta and Not Broken cleared the limit. The remaining question is how to avoid the search cost on pictures with little horizontal motion.
 
 ### Long vertical scrolls
 

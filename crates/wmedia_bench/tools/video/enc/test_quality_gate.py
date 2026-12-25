@@ -15,7 +15,7 @@ class ExtensionTests(unittest.TestCase):
     def setUp(self):
         self.grid = tracks.ladder("zero", 720)
         self.sides = {}
-        for side, tag in [("reference", "openh264/auto/4/4/0/gop60"), ("wmedia", "wmedia/4/4/0/gop60")]:
+        for side, tag in [("reference", "openh264/auto/4/4/0/gop60"), ("wmedia", "wmedia/4/4/0/baseline/gop60")]:
             self.sides[side] = [dict(mode="zero", clip="demo", side=side, point=p,
                                      kbps=p/1000, pair=0, wall_fps="", sha256=f"{p:064x}",
                                      execution=tag, psnr=30+i, ssim=.8+i*.01, vmaf=80+i)
@@ -78,6 +78,8 @@ class ExtensionTests(unittest.TestCase):
                 run()
             for r in self.sides["reference"]:
                 r["execution"] = "x264/auto/8/8/0/" + "a"*64 + "/gop60"
+            for r in self.sides["wmedia"]:
+                r["execution"] = "wmedia/4/4/0/high/gop60"
             self.assertEqual(run(), expected)
             self.sides["wmedia"].pop()
             with self.assertRaisesRegex(ValueError, "incomplete"):

@@ -174,7 +174,8 @@ Keep analysis with the display-order input. Let GOP planning, rate control and m
 
 | Mode | Reference | Analysis budget |
 |---|---|---|
-| ZeroLatency | x264 veryfast + `--tune zerolatency` (High, VBV) | Current and historical information only, immediate output, no reordering |
+| ZeroLatency (Baseline) | OpenH264 2.7.0 | Current and historical information only, immediate output, no reordering |
+| ZeroLatency (High, default) | x264 veryfast + `--tune zerolatency` (High, VBV) | Current and historical information only, immediate output, no reordering |
 | Live (priority) | x264 veryfast with VBV | 10 future pictures, test bounded approximations first |
 | Recording | x264 medium with CRF | 40 future pictures, compare more complete joint decisions |
 

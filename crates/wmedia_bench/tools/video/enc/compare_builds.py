@@ -1,4 +1,4 @@
-"""Time two encoder builds with one frozen preset, alternating them with x264 on the same machine."""
+"""Time two encoder builds with one frozen preset, alternating them with the reference on the same machine."""
 import argparse
 import csv
 from pathlib import Path
@@ -22,7 +22,7 @@ def group(args, source, point, sides):
     for pair in range(args.rounds):
         for side in sides[::-1] if pair % 2 else sides:
             args.encoder = args.candidate if side == "candidate" else args.control
-            row = tracks.measure(args, path.resolve(), height, point, side != "x264", pair,
+            row = tracks.measure(args, path.resolve(), height, point, side in BUILDS, pair,
                                  width=width, fps=fps, frames=frames)
             row = dict(zip(tracks.AUDITED_HEADER, row, strict=True))
             # Threaded x264 ABR can vary between runs. Our streams must not.
@@ -36,8 +36,8 @@ def ratios(rows):
     fps = {side: median(r["wall_fps"] for r in rows if r["build"] == side)
            for side in {r["build"] for r in rows}}
     result = {"candidate/control": fps["candidate"] / fps["control"]}
-    if "x264" in fps:
-        result.update({f"{side}/x264": fps[side] / fps["x264"] for side in BUILDS})
+    for reference in fps.keys() - set(BUILDS):
+        result.update({f"{side}/{reference}": fps[side] / fps[reference] for side in BUILDS})
     return result
 
 
@@ -58,7 +58,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--all-points", action="store_true", help="time the full four-point ladder")
     parser.add_argument("--identical", action="store_true", help="fail if the two builds' streams differ")
-    parser.add_argument("--no-reference", action="store_true", help="skip x264")
+    tracks.add_profile_options(parser)
+    parser.add_argument("--no-reference", action="store_true", help="skip the external reference")
     parser.add_argument("--x264-version", metavar='"VERSION REVISION"', help="require another x264 build")
     parser.add_argument("--workers", type=int)
     parser.add_argument("--slices", type=int)
@@ -73,8 +74,8 @@ def main():
     args.no_bframes = args.flat_b = False
     args.side = "candidate" if args.no_reference else "both"
     try:
-        settings = {mode: tracks.preset(args.preset, mode) for mode in modes}
         tracks.resolve_execution(args, modes)
+        settings = {mode: tracks.preset(args.preset, mode, profile=args.profile) for mode in modes}
         tracks.check_control_version(args, modes)
     except ValueError as exc:
         parser.error(str(exc))
@@ -91,7 +92,8 @@ def main():
         args.mode = mode
         args.tools, env = settings[mode]
         args.encoder_env = tracks.execution_env(args, env)
-        sides = BUILDS if args.no_reference else ("x264", *BUILDS)
+        reference = "openh264" if tracks.uses_openh264(args, mode) else "x264"
+        sides = BUILDS if args.no_reference else (reference, *BUILDS)
         totals = []
         for source in sources:
             clip, height = source[0].stem, source[2]

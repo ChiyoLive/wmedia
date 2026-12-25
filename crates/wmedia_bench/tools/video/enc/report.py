@@ -2,6 +2,7 @@
 import argparse
 import csv
 import math
+import re
 from collections import defaultdict
 from itertools import groupby
 from math import isfinite
@@ -37,13 +38,30 @@ def unique(records, keys):
     return out
 
 
+def zero_profile(rows):
+    """Keep untagged archives separate from both SPS-verified profiles."""
+    profiles = set()
+    for r in rows:
+        if r["mode"] != "zero" or r["side"] != "wmedia":
+            continue
+        match = re.fullmatch(r"wmedia/\d+/\d+/0/(baseline|high)/gop\d+", r.get("execution", ""))
+        profiles.add(match[1] if match else "")
+    if len(profiles) > 1:
+        raise ValueError("mixed ZeroLatency profiles")
+    return next(iter(profiles), "")
+
+
 def zero_control(rows):
-    """One reference per ZeroLatency run, including extensions and different clips."""
-    controls = {r.get("execution", "openh264").split("/")[0] for r in rows
-                if r["mode"] == "zero" and r["side"] == "reference"}
+    """One reference per ZeroLatency profile, including extensions and different clips."""
+    zero = [r for r in rows if r["mode"] == "zero"]
+    controls = {r.get("execution", "openh264").split("/")[0] for r in zero if r["side"] == "reference"}
     if len(controls) > 1:
         raise ValueError("mixed ZeroLatency controls")
-    return next(iter(controls), "")
+    control = next(iter(controls), "")
+    profile = zero_profile(zero)
+    if profile and control and control != {"baseline": "openh264", "high": "x264"}[profile]:
+        raise ValueError("ZeroLatency profile and control differ")
+    return control
 
 
 def point_deltas(candidate, reference):

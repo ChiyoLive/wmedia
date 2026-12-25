@@ -158,7 +158,7 @@ impl Picture {
     // nominated vectors without increasing the local diamond budget
     // or the memory reserved for adjacent bands.
     fn horizontal_range(&self) -> i32 {
-        if self.recording_rdo {
+        if self.recording_rdo || self.pan.is_some() {
             512
         } else {
             self.range()
@@ -801,6 +801,7 @@ impl Picture {
             evaluate(Mv::default(), &mut best, &mut lowest);
         }
         let hint = self.hints[x / STRIP];
+        let mut pan = self.pan.map(|[x, y]| Mv(x, y));
         if lowest > price * 24
             && let Some(&v) = self.guides.get(index)
             && v != hint
@@ -808,6 +809,9 @@ impl Picture {
             && v != best
         {
             evaluate(v, &mut best, &mut lowest);
+            if pan == Some(integer(v)) {
+                pan = None;
+            }
         }
         if self.priced_search()
             && lowest > price * 48
@@ -816,9 +820,19 @@ impl Picture {
             && integer(mvs[0]) != Mv::default()
         {
             evaluate(mvs[0], &mut best, &mut lowest);
+            if pan == Some(integer(mvs[0])) {
+                pan = None;
+            }
         }
         if self.priced_search() && integer(hint) != Mv::default() && integer(hint) != seed {
             evaluate(hint, &mut best, &mut lowest);
+        }
+        if let Some(mv) = pan
+            && mv != Mv::default()
+            && mv != seed
+            && mv != integer(hint)
+        {
+            evaluate(mv, &mut best, &mut lowest);
         }
         // Adapted from WelsMdP16x16 in Cisco OpenH264 v2.7.0
         // (Copyright (c) 2009-2013, Cisco Systems, see LICENSE-OpenH264).
@@ -1862,7 +1876,7 @@ fn shared_hint_recovers_long_pan_without_widening_local_probes() {
 }
 
 #[test]
-fn long_horizontal_candidates_are_local_to_recording() {
+fn only_recording_and_immediate_high_accept_long_horizontal_candidates() {
     let size = wmedia_core::Video {
         width: 512.try_into().unwrap(),
         height: 64.try_into().unwrap(),
@@ -1893,6 +1907,23 @@ fn long_horizontal_candidates_are_local_to_recording() {
     assert_eq!(reference.vertical_range(), PAN as i32);
     let long = current.search(&reference, plane, [320, 32], Subpixel::Search, 27, None);
     assert_eq!(long.mv, [Mv(-644, 0); 4]);
+
+    current.recording_rdo = false;
+    reference.recording_rdo = false;
+    reference.pan = Some([0, 0]);
+    current.hints[1] = Mv::default();
+    for row in src.chunks_mut(512) {
+        row.rotate_left(1);
+    }
+    let plane = Plane {
+        data: &src,
+        stride: 512,
+    };
+    current.pan = Some([-640, 0]);
+    assert_eq!(reference.horizontal_range(), 512);
+    assert_eq!(reference.vertical_range(), PAN as i32);
+    let refined = current.search(&reference, plane, [320, 32], Subpixel::Search, 27, None);
+    assert_eq!(refined.mv, [Mv(-640, 0); 4]);
 }
 
 #[test]

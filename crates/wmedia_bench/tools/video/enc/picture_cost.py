@@ -9,6 +9,7 @@ import tempfile
 
 import _common  # noqa: F401
 import corpus
+import report
 import tracks
 from corpus_manifest import DEFAULT, SPLITS
 from tracks import geometry_arg, locked_inputs
@@ -67,7 +68,7 @@ def preset_costs(args, row, source):
     """Replay the track, worker count, slices and time-based interval from the quality sweep."""
     path, width, height, fps, frames = source
     args.mode = row["mode"]
-    args.tools, env = tracks.preset(args.preset, args.mode)
+    args.tools, env = tracks.preset(args.preset, args.mode, profile=args.profile)
     args.encoder_env = tracks.execution_env(args, env)
     packets = []
     args.packet_observer = packets.extend
@@ -155,6 +156,8 @@ def main():
         if clips - inputs.keys():
             parser.error(f"clips outside selected split: {sorted(clips - inputs.keys())}")
         if args.preset:
+            args.side = "candidate"
+            args.profile = report.zero_profile(rows)
             tracks.resolve_execution(args, {r["mode"] for r in rows})
             tracks.check_execution(args, rows, {c: src[3] for c, src in inputs.items()})
     else:

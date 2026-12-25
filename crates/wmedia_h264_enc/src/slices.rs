@@ -108,6 +108,7 @@ pub(super) struct Job {
     pub contrast_aq: bool,
     pub temporal_model: crate::tuning::TemporalModel,
     pub rdo: Option<crate::EncodingMode>,
+    pub pan: Option<[i32; 2]>,
     pub stationary: bool,
     pub min_skip_mse: u32,
     pub inter4_rdo: crate::tuning::Inter4Rdo,
@@ -367,6 +368,7 @@ impl Inputs<'_> {
             current.local_trellis = job.local_trellis;
             current.chroma_discount = job.chroma_discount;
             current.game_detail = job.game_detail;
+            current.pan = job.pan;
             current.recording_rdo =
                 job.rdo == Some(crate::EncodingMode::Recording) && job.tools.mode_decision;
             current.intra_trellis = job.intra_trellis;
