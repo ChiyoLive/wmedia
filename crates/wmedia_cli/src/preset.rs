@@ -1,6 +1,6 @@
 //! Open the library preset with the options and workers of this command.
 use wmedia::core::{TimeBase, Video};
-use wmedia::h264_enc::{EncodingMode, H264Config, H264Encoder, RateControl};
+use wmedia::h264_enc::{EncodingMode, H264Config, H264Encoder, Profile, RateControl};
 
 pub(crate) struct Session {
     pub encoder: H264Encoder,
@@ -29,7 +29,7 @@ pub(crate) fn open(
         slices,
         keyframe_interval: Some(keyint),
         color: args.color(),
-        ..H264Config::preset(mode, rate)
+        ..H264Config::preset_with_profile(mode, args.profile().unwrap_or(Profile::High), rate)?
     };
     if args.game_detail() {
         // Preserve persistent detail and favor larger B partitions.

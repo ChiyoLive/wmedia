@@ -53,6 +53,7 @@ impl Layout {
         let padding = |n: u32| (n.wrapping_neg() % 16) / 2;
         let mut sps = Sps {
             profile,
+            constraints: if self == Self::High { 0x0c } else { 0xc0 },
             order: if reorder_frames > 0 {
                 PictureOrder::Explicit { bits: 8 }
             } else {
@@ -70,19 +71,24 @@ impl Layout {
                     // Permit capture gaps.
                     fixed: false,
                 }),
-                restrictions: (reference_frames > 1).then_some(Restrictions {
-                    motion_over_edges: true,
-                    picture_bytes_denominator: 2,
-                    macroblock_bits_denominator: 1,
-                    log2_motion: [16; 2],
-                    reorder_frames,
-                    buffered_frames: reference_frames.into(),
-                }),
+                restrictions: (reference_frames > 1 || self == Self::High).then_some(
+                    Restrictions {
+                        motion_over_edges: true,
+                        picture_bytes_denominator: 2,
+                        macroblock_bits_denominator: 1,
+                        log2_motion: [16; 2],
+                        reorder_frames,
+                        buffered_frames: reference_frames.into(),
+                    },
+                ),
                 ..Vui::default()
             }),
             ..Sps::default()
         };
         sps.select_level(vbv)?;
+        if self == Self::High {
+            sps.constraints = 0x0c;
+        }
         let weighted = self == Self::HighWeighted;
         let pps = Pps {
             cabac: profile != 66,

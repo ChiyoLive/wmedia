@@ -4,7 +4,7 @@ A pure Rust H.264 encoder for 8-bit progressive YUV420P. Fractional luma motion 
 
 ## Default presets
 
-`H264Config::preset` returns the settings we recommend for a mode. Change what the application needs and pass the result to `H264Encoder::new`. The presets are frozen as `mac-dev4` and are the same on every platform. `H264Config::basic` starts from a plain Constrained Baseline configuration for experiments and older comparisons.
+`H264Config::preset` returns the settings we recommend for a mode. Change what the application needs and pass the result to `H264Encoder::new`. The presets are frozen as `mac-dev4` and are the same on every platform. `ZeroLatency` defaults to Constrained High (`640cXX` with VUI `max_num_reorder_frames = 0` and immediate output); call `H264Config::preset_with_profile(EncodingMode::ZeroLatency, Profile::Baseline, rate)` for the Constrained Baseline WebRTC fallback. `H264Config::basic` starts from a plain Constrained Baseline configuration for experiments and older comparisons.
 
 ```rust
 use wmedia_core::{ColorTags, TimeBase, Video};
