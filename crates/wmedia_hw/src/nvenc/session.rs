@@ -4,10 +4,10 @@ use super::{
     PictureKind, QpMap, RateMode, Report, Slices, Statistics, Status,
     api::{Handle, call},
     config::raw_format,
-    surface::{Event, HostBuffer, OutputSlot, Target, Textures, fence, with_event},
+    surface::{HostBuffer, OutputSlot, Target, Textures, fence, with_event},
     sys,
 };
-use crate::d3d::{self, Device, Texture, TextureId};
+use crate::d3d::{self, Device, Event, Lease, Texture, TextureId};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -38,6 +38,8 @@ struct Submitted {
     /// Memory that the driver may still read.
     _payload: Payload,
     _resource: Option<Box<sys::NV_ENC_INPUT_RESOURCE_D3D12>>,
+    /// The decoder must not write to the texture before.
+    _lease: Option<Lease>,
 }
 
 // SAFETY: the raw pointers inside belong to the encoder that holds this value.
@@ -302,16 +304,6 @@ impl Encoder {
     /// Whether the encoder still reads this texture.
     pub fn uses(&self, texture: &Texture) -> bool {
         self.textures.uses(texture)
-    }
-
-    /// Block until the next packet is ready. Returns false when the time is
-    /// over, or at once when the encoder needs more input or has ended.
-    pub fn wait(&self, limit: Duration) -> bool {
-        self.expected()
-            && self
-                .waiting
-                .front()
-                .is_some_and(|w| w.slot.event.wait(limit))
     }
 
     /// Code the next accepted picture as an IDR picture. A rejected one
@@ -599,7 +591,13 @@ impl Encoder {
                 matches!(self.device, Device::D3d11(_))
                     && (frame.format(), frame.size()) == (format, self.size)
             }
-            Image::Texture(texture) => texture.fits(&self.device, format, size),
+            Image::Texture(texture) => texture.size(&self.device, format) == Some(size),
+            // Decoders round the size of their textures up.
+            Image::Decoded(frame) => {
+                let whole = frame.texture.size(&self.device, format);
+                (frame.size, frame.crop) == (self.size, [0, 0])
+                    && whole.is_some_and(|whole| whole.0 >= size.0 && whole.1 >= size.1)
+            }
         }
     }
 
@@ -632,6 +630,7 @@ impl Encoder {
                 };
             }
             Image::Texture(texture) => texture,
+            Image::Decoded(frame) => &frame.texture,
         };
         let (key, mapped) = self
             .textures
@@ -727,34 +726,33 @@ impl Encoder {
         self.last_pts = Some(pts);
     }
 
+    /// Submit a picture. Fails without an error when there is no room.
     fn accept(
         &mut self,
-        image: Image,
+        image: &Image,
         mut raw: Box<sys::NV_ENC_PIC_PARAMS>,
         payload: Payload,
         pts: Option<i64>,
         duration: Option<u64>,
-    ) -> Result<(), (Image, Option<Error>)> {
+    ) -> Result<(), Option<Error>> {
         let Some(mut slot) = self.free.pop() else {
-            return Err((image, None));
+            return Err(None);
         };
         let prepared = slot
             .event
             .reset()
-            .and_then(|()| self.prepare(&image, &mut raw));
+            .map_err(Error::from)
+            .and_then(|()| self.prepare(image, &mut raw));
         let (input, resource) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 self.free.push(slot);
                 let lost = self.device.lost();
-                return Err((
-                    image,
-                    Some(if lost {
-                        Error::Device(d3d::Error::Lost)
-                    } else {
-                        error
-                    }),
-                ));
+                return Err(Some(if lost {
+                    Error::Device(d3d::Error::Lost)
+                } else {
+                    error
+                }));
             }
         };
         match self.submit(&mut slot, &mut raw) {
@@ -763,7 +761,7 @@ impl Encoder {
                 self.release(Some(input));
                 self.free.push(slot);
                 let busy = status.0 == sys::NV_ENC_ERR_ENCODER_BUSY;
-                Err((image, (!busy).then_some(error)))
+                Err((!busy).then_some(error))
             }
             Ok(coded) => {
                 self.fence_value += u64::from(self.fence.is_some());
@@ -775,6 +773,10 @@ impl Encoder {
                         duration,
                         _payload: payload,
                         _resource: resource,
+                        _lease: match image {
+                            Image::Decoded(frame) => Some(frame.lease.clone()),
+                            _ => None,
+                        },
                     },
                 );
                 self.waiting.push_back(Waiting {
@@ -965,6 +967,14 @@ impl Session for Encoder {
         // A failure here appears again in receive.
         let _ = self.arm();
     }
+
+    fn wait(&self, limit: Duration) -> bool {
+        self.expected()
+            && self
+                .waiting
+                .front()
+                .is_some_and(|w| w.slot.event.wait(limit))
+    }
 }
 
 impl Encoder {
@@ -974,7 +984,7 @@ impl Encoder {
             return Ok(());
         }
         match self.waiting.front_mut() {
-            Some(waiting) => waiting.slot.event.notify(&self.listener),
+            Some(waiting) => Ok(waiting.slot.event.notify(&self.listener)?),
             None => Ok(()),
         }
     }
@@ -1026,9 +1036,9 @@ impl wmedia_core::Encoder for Encoder {
             duration,
             options,
         } = picture;
-        self.accept(image, raw, payload, pts, duration)
+        self.accept(&image, raw, payload, pts, duration)
             .map(|()| self.force_idr = false)
-            .map_err(|(image, error)| {
+            .map_err(|error| {
                 let picture = Picture {
                     image,
                     pts: time,

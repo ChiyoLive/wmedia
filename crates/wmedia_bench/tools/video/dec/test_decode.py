@@ -13,7 +13,7 @@ import decode
 
 SHA = hashlib.sha256(b"pictures").hexdigest()
 ROW = {"stream_id": "a", "needs": "", "output_sha256": SHA, "stream_sha256": "1" * 64, "frames": "4", "codec": "h264"}
-OURS = {"fps": 80., "cpu": 9., "memory": 30., "delay": 5, "latency_p95": 20., "latency_p99": 25.}
+OURS = {"fps": 80., "cpu": 9., "memory": 30., "delay": 5, "latency_p95": 20., "latency_p99": 25., "first_frame": 30.}
 OTHER = {"fps": 100., "cpu": 6., "memory": 50.}
 
 
@@ -32,7 +32,7 @@ def record(date, fps, threads="1", **change):
 
 class DecodeTests(unittest.TestCase):
     def setUp(self):
-        self.args = SimpleNamespace(threads=[1], rounds=3, damage=None, save=False, machine="cpu")
+        self.args = SimpleNamespace(backend="software", threads=[1], rounds=3, damage=None, save=False, machine="cpu")
 
     def test_problems(self):
         for driver, row, text in (
@@ -53,7 +53,7 @@ class DecodeTests(unittest.TestCase):
                 self.assertEqual(decode.survives(self.args, ROW, 1, 7)[:6], text)
 
     def test_one_thread_uses_no_pool(self):
-        args = SimpleNamespace(bin="bin", root=Path())
+        args = SimpleNamespace(bin="bin", root=Path(), backend="software")
         with patch.object(decode, "path_of", return_value="a.264"):
             for threads, value in ((1, 0), (4, 4)):
                 self.assertEqual(decode.wmedia(args, ROW, "run", threads=threads)[-2:], ["--threads", value])
@@ -80,7 +80,35 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(calls, ["wmedia", "ffmpeg", "ffmpeg", "wmedia", "wmedia", "ffmpeg"])
         self.assertEqual(len(rows), len(OURS) + len(OTHER))
         self.assertEqual([r["value"] for r in rows if r["metric"] == "fps"], ["82", "102"])
-        self.assertIn("| a | 1 | 82 / 102 | 80% |", out.getvalue())
+        self.assertIn("| a | software | 1 | 82 / 102 | 80% |", out.getvalue())
+
+    def test_a_longer_run_removes_the_fixed_time(self):
+        cpu_to_start = iter((1000, 1000, 9000, 1000, 1000, 1000))
+
+        def run(_, row, __):
+            frames = int(row["frames"])
+            # Two seconds to start and half a second per picture.
+            seconds, cpu = 2 + frames / 2, next(cpu_to_start) + frames * 10
+            return OURS | {"fps": frames / seconds, "cpu": cpu / frames, "first_frame": frames}
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            source.write_bytes(b"abc")
+            row = ROW | {"path": source}
+            longer = decode.repeated(self.args, row, tmp)
+            self.assertEqual(longer["path"].read_bytes(), b"abc" * decode.REPEAT)
+            self.assertEqual(int(longer["frames"]), 4 * decode.REPEAT)
+            self.args.backend = "d3d12"
+            self.args.results, self.args.save = Path(tmp) / "results.csv", True
+            with (patch.object(decode, "DECODERS", {"wmedia": run, "ffmpeg": lambda *_: OTHER}),
+                  patch.object(decode, "output", lambda *c: "" if "status" in c else "a b c"),
+                  patch.object(decode, "check", return_value=True),
+                  redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+                decode.speed(self.args, {"a": row})
+            values = {r["metric"]: float(r["value"]) for r in decode.read(self.args.results) if r["decoder"] == "wmedia"}
+        # One slow start of three changes nothing.
+        self.assertEqual([values[k] for k in ("fps", "cpu", "first_frame")], [2, 10, 4])
+        with self.assertRaisesRegex(ValueError, "less time"):
+            decode.difference(OURS | {"fps": 1}, OURS | {"fps": 100}, [4, 20])
 
     def test_records_need_a_commit(self):
         self.args.save = True
@@ -98,10 +126,18 @@ class DecodeTests(unittest.TestCase):
         self.assertTrue(report(record("1", 80), record("2", 77))[0])
         ok, text = report(record("1", 60), record("2", 80), record("3", 70))
         self.assertFalse(ok)
-        self.assertIn("a with 1 threads fell from 80% to 70%", text)
-        # Other streams, thread counts and machines say nothing about a change.
-        for change in ({"stream_sha256": "2"}, {"threads": "8"}, {"machine": "other"}):
-            self.assertTrue(report(record("1", 80, **change), record("2", 60))[0])
+        self.assertIn("a on software with 1 threads fell from 80% at c2 to 70%", text)
+        self.assertIn("1 of 1 points have an earlier record. 1 are", text)
+        # A record of another backend in between hides nothing.
+        ok, text = report(record("1", 80), record("2", 90, backend="d3d12"), record("3", 70))
+        self.assertFalse(ok)
+        self.assertIn("a on software with 1 threads fell from 80% at c1 to 70%", text)
+        # Other streams, thread counts, backends and machines say nothing about a change.
+        for change in ({"stream_sha256": "2"}, {"threads": "8"}, {"machine": "other"}, {"backend": "d3d12"}):
+            ok, text = report(record("1", 80, **change), record("2", 60))
+            self.assertTrue(ok)
+            if "machine" not in change and "stream_sha256" not in change:
+                self.assertIn("0 of 1 points have an earlier record", text)
 
     def test_other_schemas_are_rejected(self):
         with TemporaryDirectory() as tmp:

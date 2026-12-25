@@ -2,6 +2,12 @@
 
 Changes that break commands, file formats or measuring rules of this harness. It is a private tool without compatibility code, so everybody uses the latest version. Rebuild an older encoder with the current harness when you compare against it.
 
+## 2026-12-25
+
+- `decode.py report` compares each stream, backend and thread count with its own last record. Before it took the record before as a whole, which can be one of another backend. The output says how many points have an earlier record.
+- `decode.py speed` measures a GPU with two lengths of each stream. `fps` and `cpu` no longer contain the time to start. The GPU records of the old rule are gone. Software is measured as before.
+- New metric `first_frame`. The driver prints it as `first_frame_ms`.
+
 ## 2026-12-24
 
 - Commands name the direction and the format first.
@@ -40,5 +46,6 @@ Changes that break commands, file formats or measuring rules of this harness. It
   | `--example conformance -- FOLDER` | `tools/video/dec/decode.py check` |
   | `--example conformance -- FOLDER NAME THREADS SEED` | `tools/video/dec/decode.py check --damage SEED` |
 
+- `wmedia_bench dec h264` and `decode.py` take `--backend software`, `d3d12` or `d3d11`. The tables of `decode.py` have a column for it. The file with the results already had one.
 - The inputs of decoder tests are in `datasets/av.dec.csv`, written by hand, and `datasets/av.dec.lock.csv`, generated. The [rules](datasets/README.md) are the same as for the clips. `tools/common/streams.py` has the actions `check`, `process` and `sync`.
 - The speed streams are downloaded instead of encoded here, so that everybody gets the same ones. Compare speeds only between records of the same streams.

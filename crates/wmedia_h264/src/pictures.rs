@@ -22,11 +22,30 @@ pub struct Reference<T> {
     pub missing: bool,
 }
 
+/// A picture that is kept as a reference, whether a slice uses it or not.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Kept<T> {
+    /// The picture that the decoder stored.
+    pub picture: T,
+    /// The same as [Reference::id].
+    pub id: u32,
+    /// frame_num, or LongTermFrameIdx of a long-term reference.
+    pub number: u32,
+    /// Long-term reference.
+    pub long_term: bool,
+    /// Picture order counts of the top and bottom field.
+    pub fields: [i32; 2],
+    /// Placeholder for a picture that was never received.
+    pub missing: bool,
+}
+
 /// What [Pictures::start] found out about a new picture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Started {
     /// Picture order count.
     pub order: i32,
+    /// The same for the top and bottom field.
+    pub fields: [i32; 2],
     /// Reference pictures before this one were not received.
     pub lost: bool,
 }
@@ -34,13 +53,14 @@ pub struct Started {
 struct Entry<T> {
     reference: Reference<T>,
     frame_num: i32,
+    fields: [i32; 2],
     // None for pictures that are only waiting for their output.
-    kept: Option<Kept>,
+    kept: Option<Term>,
     waiting: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kept {
+enum Term {
     Short,
     Long(u32),
 }
@@ -107,8 +127,10 @@ impl<T: Clone> Pictures<T> {
                 lost = !sps.frame_num_gaps;
             }
         }
+        let fields = self.picture_order(header, sps);
         Ok(Started {
-            order: self.picture_order(header, sps),
+            order: fields[0].min(fields[1]),
+            fields,
             lost,
         })
     }
@@ -124,8 +146,8 @@ impl<T: Clone> Pictures<T> {
                 frame_num: frame_num as u16,
                 ..SliceHeader::default()
             };
-            let order = match sps.order {
-                PictureOrder::Explicit { .. } => i32::MIN,
+            let fields = match sps.order {
+                PictureOrder::Explicit { .. } => [i32::MIN; 2],
                 _ => self.picture_order(&header, sps),
             };
             self.previous_reference_num = frame_num;
@@ -136,14 +158,15 @@ impl<T: Clone> Pictures<T> {
             let id = self.id();
             self.entries.push(Entry {
                 reference: Reference {
-                    order,
+                    order: fields[0].min(fields[1]),
                     id,
                     long_term: false,
                     missing: true,
                     ..recent
                 },
                 frame_num,
-                kept: Some(Kept::Short),
+                fields,
+                kept: Some(Term::Short),
                 waiting: false,
             });
         }
@@ -159,8 +182,9 @@ impl<T: Clone> Pictures<T> {
         self.next_id
     }
 
-    // Clause 8.2.1. Damaged streams can contain any values.
-    fn picture_order(&mut self, header: &SliceHeader, sps: &Sps) -> i32 {
+    // Counts of both fields (clause 8.2.1). Damaged streams can contain any
+    // values.
+    fn picture_order(&mut self, header: &SliceHeader, sps: &Sps) -> [i32; 2] {
         let state = &mut self.order;
         let number = i32::from(header.frame_num);
         if !matches!(sps.order, PictureOrder::Explicit { .. }) {
@@ -184,7 +208,7 @@ impl<T: Clone> Pictures<T> {
                     (state.high, state.low) = (high, low);
                 }
                 let top = high.wrapping_add(low);
-                top.min(top.wrapping_add(header.order.bottom))
+                [top, top.wrapping_add(header.order.bottom)]
             }
             PictureOrder::Pattern {
                 non_reference,
@@ -211,11 +235,12 @@ impl<T: Clone> Pictures<T> {
                 }
                 let [first, second] = header.order.corrections;
                 let top = expected.wrapping_add(first);
-                top.min(top.wrapping_add(*bottom).wrapping_add(second))
+                [top, top.wrapping_add(*bottom).wrapping_add(second)]
             }
-            PictureOrder::Decoding => count
-                .wrapping_mul(2)
-                .wrapping_sub(i32::from(!header.reference)),
+            PictureOrder::Decoding => {
+                let order = count.wrapping_mul(2);
+                [order.wrapping_sub(i32::from(!header.reference)); 2]
+            }
         }
     }
 
@@ -235,9 +260,9 @@ impl<T: Clone> Pictures<T> {
     /// empty when there is no picture at all to predict from.
     pub fn lists(&self, header: &SliceHeader, order: i32) -> [Vec<Reference<T>>; 2] {
         let current = i32::from(header.frame_num);
-        let mut short: Vec<_> = self.kept(|k| k == Kept::Short).collect();
-        let mut long: Vec<_> = self.kept(|k| k != Kept::Short).collect();
-        long.sort_by_key(|e| e.kept.and_then(Kept::index));
+        let mut short: Vec<_> = self.kept(|k| k == Term::Short).collect();
+        let mut long: Vec<_> = self.kept(|k| k != Term::Short).collect();
+        long.sort_by_key(|e| e.kept.and_then(Term::index));
         let mut lists = [Vec::new(), Vec::new()];
         match header.kind {
             SliceKind::I => return [Vec::new(), Vec::new()],
@@ -285,7 +310,23 @@ impl<T: Clone> Pictures<T> {
         result
     }
 
-    fn kept(&self, matches: impl Fn(Kept) -> bool) -> impl Iterator<Item = &Entry<T>> {
+    /// All pictures that are kept as references. Decoders in hardware need
+    /// them for every picture.
+    pub fn references(&self) -> impl Iterator<Item = Kept<T>> {
+        self.entries.iter().filter_map(|entry| {
+            let term = entry.kept?;
+            Some(Kept {
+                picture: entry.reference.picture.clone(),
+                id: entry.reference.id,
+                number: term.index().unwrap_or(entry.frame_num as u32),
+                long_term: term != Term::Short,
+                fields: entry.fields,
+                missing: entry.reference.missing,
+            })
+        })
+    }
+
+    fn kept(&self, matches: impl Fn(Term) -> bool) -> impl Iterator<Item = &Entry<T>> {
         let matches = move |e: &&Entry<T>| e.kept.is_some_and(&matches);
         self.entries.iter().filter(matches)
     }
@@ -315,10 +356,10 @@ impl<T: Clone> Pictures<T> {
                     } else {
                         predicted
                     };
-                    self.kept(|k| k == Kept::Short)
+                    self.kept(|k| k == Term::Short)
                         .find(|e| i64::from(self.wrapped(e, current)) == number)
                 }
-                ListChange::LongTerm(n) => self.kept(|k| k == Kept::Long(n)).next(),
+                ListChange::LongTerm(n) => self.kept(|k| k == Term::Long(n)).next(),
             };
             // The rest keeps its order, without the entry that moved.
             list.insert(slot, found);
@@ -340,7 +381,7 @@ impl<T: Clone> Pictures<T> {
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.kept == Some(Kept::Short))
+                .filter(|(_, e)| e.kept == Some(Term::Short))
                 .min_by_key(|(_, e)| self.wrapped(e, current))
                 .map(|(i, _)| i);
             // Long-term references alone fill the buffer of a damaged stream.
@@ -353,7 +394,7 @@ impl<T: Clone> Pictures<T> {
         self.entries.retain(|e| e.waiting || e.kept.is_some());
     }
 
-    fn drop_kept(&mut self, matches: impl Fn(&Entry<T>, Kept) -> bool) {
+    fn drop_kept(&mut self, matches: impl Fn(&Entry<T>, Term) -> bool) {
         for entry in &mut self.entries {
             if entry.kept.is_some_and(|k| matches(entry, k)) {
                 entry.kept = None;
@@ -380,7 +421,8 @@ impl<T: Clone> Pictures<T> {
                 missing: false,
             },
             frame_num: number,
-            kept: header.reference.then_some(Kept::Short),
+            fields: started.fields,
+            kept: header.reference.then_some(Term::Short),
             waiting: true,
         };
         if header.idr.is_some() {
@@ -392,7 +434,7 @@ impl<T: Clone> Pictures<T> {
                 Marking::SlidingWindow => self.slide(number),
                 Marking::Idr { long_term, .. } => {
                     if *long_term {
-                        current.kept = Some(Kept::Long(0));
+                        current.kept = Some(Term::Long(0));
                     }
                 }
                 Marking::Operations(operations) => {
@@ -409,7 +451,7 @@ impl<T: Clone> Pictures<T> {
                 }
             }
         }
-        current.reference.long_term = matches!(current.kept, Some(Kept::Long(_)));
+        current.reference.long_term = matches!(current.kept, Some(Term::Long(_)));
         self.store(current, &mut output);
     }
 
@@ -425,11 +467,11 @@ impl<T: Clone> Pictures<T> {
             MarkingOperation::DropShortTerm(back) => {
                 self.drop_short(short(back), number);
             }
-            MarkingOperation::DropLongTerm(n) => self.drop_kept(|_, k| k == Kept::Long(n)),
+            MarkingOperation::DropLongTerm(n) => self.drop_kept(|_, k| k == Term::Long(n)),
             MarkingOperation::Convert { back, index } => {
-                self.drop_kept(|_, k| k == Kept::Long(index));
+                self.drop_kept(|_, k| k == Term::Long(index));
                 if let Some(i) = self.find_short(short(back), number) {
-                    self.entries[i].kept = Some(Kept::Long(index));
+                    self.entries[i].kept = Some(Term::Long(index));
                     self.entries[i].reference.long_term = true;
                 }
             }
@@ -441,19 +483,21 @@ impl<T: Clone> Pictures<T> {
                 // The picture now counts as the first one after the reset.
                 current.frame_num = 0;
                 current.reference.order = 0;
+                let first = current.fields[0].min(current.fields[1]);
+                current.fields = current.fields.map(|f| f.wrapping_sub(first));
                 self.previous_reference_num = 0;
                 self.order = Order::default();
             }
             MarkingOperation::KeepLongTerm(index) => {
-                self.drop_kept(|_, k| k == Kept::Long(index));
-                current.kept = Some(Kept::Long(index));
+                self.drop_kept(|_, k| k == Term::Long(index));
+                current.kept = Some(Term::Long(index));
             }
         }
     }
 
     fn find_short(&self, number: i64, current: i32) -> Option<usize> {
         self.entries.iter().position(|e| {
-            e.kept == Some(Kept::Short) && i64::from(self.wrapped(e, current)) == number
+            e.kept == Some(Term::Short) && i64::from(self.wrapped(e, current)) == number
         })
     }
 
@@ -511,7 +555,7 @@ impl<T: Clone> Pictures<T> {
     }
 }
 
-impl Kept {
+impl Term {
     fn index(self) -> Option<u32> {
         match self {
             Self::Short => None,
@@ -651,6 +695,12 @@ mod tests {
         }
         let next = header(SliceKind::P, 6, 12);
         assert_eq!(stream.lists(&next)[0], [(10, FOUND), (0, FOUND)]);
+        let kept = stream.pictures.references();
+        let kept = kept.map(|k| (k.number, k.long_term, k.fields));
+        assert_eq!(
+            kept.collect::<Vec<_>>(),
+            [(0, true, [0; 2]), (5, false, [10; 2])]
+        );
         let mut drop = next;
         drop.marking = Marking::Operations(vec![MarkingOperation::DropLongTerm(0)]);
         stream.add(drop);
@@ -665,6 +715,9 @@ mod tests {
         assert!(!stream.add(header(SliceKind::P, 1, 2)).lost);
         let after = header(SliceKind::P, 3, 6);
         assert_eq!(stream.lists(&after)[0], [(2, MISSING), (2, FOUND)]);
+        let kept = stream.pictures.references();
+        let kept = kept.map(|k| (k.picture, k.number, k.missing));
+        assert_eq!(kept.collect::<Vec<_>>(), [(2, 1, FOUND), (2, 2, MISSING)]);
         let mut stream = Stream::new(2, 0);
         stream.add(idr());
         assert!(stream.add(header(SliceKind::P, 3, 6)).lost);

@@ -71,6 +71,12 @@ impl ParameterStore {
         .map(Arc::new)
     }
 
+    /// All picture parameter sets with their sequence parameter sets.
+    pub fn pairs(&self) -> impl Iterator<Item = Result<(&Arc<Sps>, &Arc<Pps>), Error>> {
+        let stored = self.pps.iter().zip(0..).filter(|(pps, _)| pps.is_some());
+        stored.map(|(_, id)| self.get(id))
+    }
+
     /// The sets for a pic_parameter_set_id.
     pub fn get(&self, pps_id: u8) -> Result<(&Arc<Sps>, &Arc<Pps>), Error> {
         let stored = self.pps.get(usize::from(pps_id)).and_then(Option::as_ref);

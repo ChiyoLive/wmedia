@@ -6,8 +6,8 @@ use crate::{
 };
 use std::sync::Arc;
 use wmedia_h264::{
-    Error, FilteredEdges, Pps, Reference, ScalingMatrices, SliceHeader, SliceKind, Sps, Weight,
-    WeightedB,
+    Error, FilteredEdges, Pps, Reference, ScalingMatrices, SliceKind, Sps, Weight, WeightedB,
+    decode,
 };
 
 /// Reads the elements of the macroblock layer. The two implementations differ
@@ -220,20 +220,23 @@ fn distance(order: i32, list0: &Reference<Arc<Picture>>, list1_order: i32) -> Op
 
 impl Slice {
     /// `known` lists the pictures that earlier slices of the same picture
-    /// refer to, with their IDs, and gets the new ones.
+    /// refer to, with their IDs, and gets the new ones. Returns
+    /// `None` for more references than the standard allows.
     pub fn new(
-        header: &SliceHeader,
-        sps: &Sps,
-        pps: &Pps,
-        lists: [Vec<Reference<Arc<Picture>>>; 2],
-        order: i32,
+        slice: decode::Slice<'_, Arc<Picture>>,
         scales: Arc<Scales>,
         known: &mut Vec<(u32, Arc<Picture>)>,
-    ) -> Result<Self, Error> {
-        for (i, list) in lists.iter().enumerate().take(header.lists()) {
-            if list.len() != usize::from(header.active[i]) || list.len() > 32 {
-                return Err(Error::Range);
-            }
+    ) -> Option<Self> {
+        let decode::Slice {
+            header,
+            sps,
+            pps,
+            lists,
+            order,
+            ..
+        } = slice;
+        if lists.iter().any(|list| list.len() > 32) {
+            return None;
         }
         let mut slots = [[NO_SLOT; 32]; 2];
         for (slots, list) in slots.iter_mut().zip(&lists) {
@@ -243,7 +246,7 @@ impl Slice {
                     known.push((entry.id, entry.picture.clone()));
                     known.len() - 1
                 });
-                *slot = u8::try_from(number).map_err(|_| Error::Range)?;
+                *slot = u8::try_from(number).ok()?;
             }
         }
         let weighting = match header.kind {
@@ -279,7 +282,7 @@ impl Slice {
                 .collect(),
             _ => Vec::new(),
         };
-        Ok(Self {
+        Some(Self {
             kind: header.kind,
             cabac: pps.cabac,
             cabac_init: header.cabac_init,
