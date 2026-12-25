@@ -108,7 +108,7 @@ This follows the encoder from commit to commit. The [full comparison](#compare-a
 | `first_packet` | From opening the encoder to receiving the first packet. A GPU is open before |
 | `kbps`, `psnr`, `ssim`, `vmaf` | One point of a quality curve. SSIM is in decibels |
 
-A speed counts only while other programs are quiet. The tool waits for that, repeats a disturbed run and gives up after five. The limit is an eighth of the processor. What was measured before stays in the results, so go on with the missing inputs.
+A speed counts only while other programs are quiet. The tool waits for that, repeats a disturbed run and gives up after ten. The limit is an eighth of the processor. What was measured before stays in the results, so go on with the missing inputs.
 
 ## Compare against the reference encoders
 

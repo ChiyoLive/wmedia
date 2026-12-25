@@ -24,7 +24,9 @@ def output(*cmd):
 
 def versions(save):
     """What is compared. A record must name the commit that was measured."""
-    changed = bool(output("git", "status", "--porcelain", "--untracked-files=no").strip())
+    # A record that was just saved changes nothing that is measured.
+    changed = bool(output("git", "status", "--porcelain", "--untracked-files=no", "--", ":/",
+                          ":(top,exclude)*/results.csv").strip())
     if save and changed:
         raise ValueError("commit first, so that the record names what was measured")
     return {OURS: output("git", "rev-parse", "--short=10", "HEAD").strip() + ("-dirty" if changed else ""),

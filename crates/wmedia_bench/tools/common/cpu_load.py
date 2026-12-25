@@ -89,10 +89,11 @@ def alone(cpu, run):
     """The result of `run` while other programs are quiet. Repeats it without looking at the result."""
     # The limits are for eight cores.
     scale = cpu.cores / 8
-    for _ in range(5):
+    for attempt in range(10):
         for _ in range(600):
             start = cpu.read()
-            time.sleep(1)
+            # A build has short breaks. After a disturbed run, wait for its end.
+            time.sleep(10 if attempt else 1)
             if cpu.background(start, cpu.read()) <= PREFLIGHT_LIMIT * scale:
                 break
         else:
@@ -103,7 +104,7 @@ def alone(cpu, run):
         if used <= GROUP_LIMIT * scale:
             return result
         print(f"Other programs used {used:.1f} cores, so this run counts for nothing", file=sys.stderr, flush=True)
-    raise BusyHost("other programs disturbed five runs in a row")
+    raise BusyHost("other programs disturbed ten runs in a row")
 
 
 class LoadGuard:

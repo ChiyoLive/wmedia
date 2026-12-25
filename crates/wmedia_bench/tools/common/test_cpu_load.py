@@ -33,19 +33,19 @@ class LoadTests(unittest.TestCase):
         self.assertLess(cpu.background(start, end), cpu.cores)
 
     def test_disturbed_runs_are_repeated(self):
-        results = iter("abcdefgh")
+        results = iter(range(20))
         with patch.object(cpu_load.time, "sleep") as sleep, redirect_stderr(StringIO()) as err:
             cpu = Mock(cores=8)
             # Busy, quiet, disturbed run, quiet, good run.
             cpu.background.side_effect = [3, .1, 2, .1, .5]
-            self.assertEqual(cpu_load.alone(cpu, lambda: next(results)), "b")
+            self.assertEqual(cpu_load.alone(cpu, lambda: next(results)), 1)
             self.assertEqual(sleep.call_count, 3)
             self.assertIn("used 2.0 cores", err.getvalue())
             cpu.cores = 16
             cpu.background.side_effect = [1.5, 2]
-            self.assertEqual(cpu_load.alone(cpu, lambda: next(results)), "c")
+            self.assertEqual(cpu_load.alone(cpu, lambda: next(results)), 2)
             cpu.cores = 8
-            cpu.background.side_effect = [.1, 2] * 5
+            cpu.background.side_effect = [.1, 2] * 10
             self.assertRaises(cpu_load.BusyHost, cpu_load.alone, cpu, lambda: next(results))
             cpu.background.side_effect = None
             cpu.background.return_value = 3
