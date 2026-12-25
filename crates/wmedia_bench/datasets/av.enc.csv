@@ -72,3 +72,15 @@ beethoven-quartet,beethoven-op18-6,beethoven-op18-6,validation,audio,music,strin
 los-polacos,orquesta-de-perros,orquesta-de-perros,validation,audio,music,band,archive,OrquestaDePerros-RolesYOficios/01LosPolacos.flac,,CC-BY-3.0,lossless,180000,960000,,,,,,,,
 tears-dialogue,tears-of-steel,tears-of-steel,validation,audio,speech,dialogue;film,xiph-film,tearsofsteel/tearsofsteel-stereo.flac,,CC-BY-3.0,lossless,22000,960000,,,,,,,,
 tambourine-roll,vcsl-tambourine,vcsl-tambourine,validation,audio,percussion,tambourine,vcsl,Idiophones/Struck Idiophones/Tambourine 2/Tamb2_Roll_v1_rr1_Mid.wav,,CC0-1.0,original,0,480000,,,,,,,,
+csgo-turn,xiph-counter-strike-go,counter-strike-go,dev,video,game,fps;hud;turn,xiph,twitch/CSGO.y4m,,unknown,unknown,32000,600,,,0,none,1920,1080,60,yuv420p
+csgo-hold,xiph-counter-strike-go,counter-strike-go,dev,video,game,fps;hud;hold,xiph,twitch/CSGO.y4m,,unknown,unknown,45000,600,,,0,none,1920,1080,60,yuv420p
+zero-ad-pan,commons-79004910,zero-ad,dev,video,game,rts;hud;map-pan,wikimedia,0_A.D._-_Gameplay-Test_15052019_Full-HD.webm,,CC-BY-SA-4.0,lossy,30000,600,,,0,none,1920,1080,60,yuv420p
+zero-ad-base,commons-79004910,zero-ad,dev,video,game,rts;hud;base,wikimedia,0_A.D._-_Gameplay-Test_15052019_Full-HD.webm,,CC-BY-SA-4.0,lossy,11000,600,,,0,none,1920,1080,60,yuv420p
+pharaoh-battle,commons-147952393,total-war-pharaoh,dev,video,game,strategy;battle;camera,wikimedia,Total_War-_PHARAOH_-_High_Tide_Gameplay_Showcase.webm,,CC-BY-3.0,platform,543000,600,,,0,none,1920,1080,60,yuv420p
+carx-drift,yt-carx-street,carx-street,dev,video,game,driving;drift;hud,youtube,YyB8VM0QyWA,299,unknown,platform,26000,600,,,0,none,1920,1080,60,yuv420p
+carx-start,yt-carx-street,carx-street,dev,video,game,driving;start;hud,youtube,YyB8VM0QyWA,299,unknown,platform,7000,600,,,0,none,1920,1080,60,yuv420p
+freedoom-turn,commons-127473910,freedoom,dev,video,game,fps;hud;turn,wikimedia,Freedoom_-_Short_gameplay.webm,,CC-BY-SA-4.0,lossy,19000,600,,,0,none,1920,1080,60,yuv420p
+exvs-combat,yt-exvs,exvs,dev,video,game,mecha;hud;particles;combat,youtube,z0FkfZNikzE,299,unknown,platform,129000,600,,,0,none,1920,1080,60,yuv420p
+shaka-apex-combat,yt-shaka-apex,apex-legends,dev,video,composite,facecam;chat;fps;stream-highlights;combat,youtube,V7u_4MfJ8RU,299,unknown,platform,420000,600,,,0,none,1920,1080,60,yuv420p
+shaka-driving-chase,yt-shaka-driving,gta,dev,video,composite,facecam;chat;driving;stream-highlights;chase,youtube,lwAszsxhyMY,299,unknown,platform,115000,600,,,0,none,1920,1080,60,yuv420p
+shaka-driving-turn,yt-shaka-driving,gta,dev,video,composite,facecam;chat;driving;stream-highlights;turn,youtube,lwAszsxhyMY,299,unknown,platform,127000,600,,,0,none,1920,1080,60,yuv420p
