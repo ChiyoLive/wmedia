@@ -6,7 +6,7 @@ We use [GitHub Flow](https://docs.github.com/en/get-started/using-github/github-
 
 ## Start a branch in your fork
 
-1. [Fork wmedia](https://github.com/ChiyoLive/wmedia/fork). In your fork's **Actions** tab, enable workflows before pushing. Existing forks should fetch the latest upstream workflow files.
+1. [Fork wmedia](https://github.com/ChiyoLive/wmedia/fork). In your fork's **Actions** tab, enable workflows before pushing. The **Rust** workflow is disabled in the main repository, so check that yours is enabled. Existing forks should fetch the latest upstream workflow files.
 2. Clone your fork. Replace `YOUR-ACCOUNT` and choose a short descriptive branch name.
 
 ```sh
