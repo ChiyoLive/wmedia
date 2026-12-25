@@ -66,7 +66,7 @@ E=crates/wmedia_bench/tools/video/enc/encode.py
 python3 "$E" check                                    # all streams, two minutes
 python3 "$E" speed --backend software --input freedoom-long --settings live --rounds 1   # a quick look
 python3 "$E" speed --save                             # all points, half an hour, append to the results
-python3 "$E" quality --save                           # all curves, ten minutes, with a new FFmpeg twenty
+python3 "$E" quality --save                           # all curves, six minutes, with a new FFmpeg twelve
 python3 "$E" report                                   # the last records and what became worse
 ```
 
@@ -85,7 +85,7 @@ python3 "$E" report                                   # the last records and wha
 
 - **Correctness comes first.** FFmpeg must decode each picture to exactly the samples that our encoder has as its reference.
 - **Speed at the same CRF is not speed at the same quality.** The two scales differ. Use the ratio for `recording` to follow our speed over time, not to rank the encoders.
-- **Quality** is the extra bitrate for the same PSNR, SSIM or VMAF over the whole curve (BD-rate). Below zero is better. VMAF looks at every fifth picture, which takes a fifth of the time. x264 repeats its streams exactly, so its curves are measured once for each version of FFmpeg.
+- **Quality** is the extra bitrate for the same PSNR, SSIM or VMAF over the whole curve (BD-rate). Below zero is better. VMAF looks at every fifth picture, which takes a fifth of the time. Our encoder repeats its streams exactly. x264 does so only for `recording`, elsewhere its curve moves by about 0.2%. It is measured once for each version of FFmpeg and then stays fixed. See the [notes](research/video/enc/windows/h264.md).
 - **What counts as worse.** `report` fails if the speed relative to x264 fell by more than 5%, or if a curve needs over 1% more bitrate than our last record for the same quality.
 
 This follows the encoder from commit to commit. The [full comparison](#compare-against-the-reference-encoders) with many more clips decides about a new preset.

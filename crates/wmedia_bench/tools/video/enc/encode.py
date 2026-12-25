@@ -384,7 +384,8 @@ def measure_quality(args, found):
         raise ValueError("only the software encoder has a quality of its own")
     version = records.versions(args.save)
     old = RECORDS.read(args.results) if args.results.exists() else []
-    # x264 repeats its streams exactly, so one record serves until its version changes.
+    # With a bitrate, the streams of x264 differ a little each time. One record keeps the reference fixed
+    # until its version changes.
     known = {(curve(r), r["point"]) for r in old
              if r["encoder"] == "ffmpeg" and r["metric"] == "vmaf" and r["version"] == version["ffmpeg"]
              and r["machine"] == process.machine()}

@@ -46,6 +46,7 @@ What we tried in order to make the codecs faster or their output better, what wo
 - [Kernels](video/enc/windows/kernels.md): AVX2, deblocking, CABAC
 - [Scheduling](video/enc/windows/scheduling.md): choice of cores, input pipeline, number of slices
 - [PGO](video/enc/windows/pgo.md): profile-guided builds
+- [H.264 software encoder](video/enc/windows/h264.md): speed and quality next to x264 from commit to commit
 - [NVENC](video/enc/windows/nvenc.md): speed and delay next to FFmpeg, and why Direct3D 12 is slower
 
 ### Video: research and protocols

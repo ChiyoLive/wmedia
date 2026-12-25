@@ -46,6 +46,7 @@
 - [内核](video/enc/windows/kernels.md)：AVX2、去块滤波、CABAC
 - [调度](video/enc/windows/scheduling.md)：选哪些核心、输入流水线、切片数
 - [PGO](video/enc/windows/pgo.md)：按实际运行数据优化的构建
+- [H.264 软件编码器](video/enc/windows/h264.md)：每次提交与 x264 对比的速度和画质
 - [NVENC](video/enc/windows/nvenc.md)：与 FFmpeg 对比速度和延迟，以及 D3D12 为什么更慢
 
 ### 视频：研究线与测试方法
