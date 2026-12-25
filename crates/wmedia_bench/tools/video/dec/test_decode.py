@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import decode
+import records
 
 SHA = hashlib.sha256(b"pictures").hexdigest()
 ROW = {"stream_id": "a", "needs": "", "output_sha256": SHA, "stream_sha256": "1" * 64, "frames": "4", "codec": "h264"}
@@ -69,14 +70,14 @@ class DecodeTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             self.args.results, self.args.save = Path(tmp) / "dec/results.csv", True
             with (patch.object(decode, "DECODERS", {"wmedia": run("wmedia", OURS), "ffmpeg": run("ffmpeg", OTHER)}),
-                  patch.object(decode, "output", lambda *c: "" if "status" in c else "a b c"),
+                  patch.object(records, "output", lambda *c: "" if "status" in c else "a b c"),
                   patch.object(decode, "check", return_value=True) as check,
                   redirect_stdout(StringIO()) as out, redirect_stderr(StringIO())):
                 decode.speed(self.args, {"a": ROW})
                 check.return_value = False
                 self.assertRaises(ValueError, decode.speed, self.args, {"a": ROW})
                 self.assertRaises(ValueError, decode.speed, self.args, {"a": ROW | {"needs": "interlaced"}})
-            rows = decode.read(self.args.results)
+            rows = decode.RECORDS.read(self.args.results)
         self.assertEqual(calls, ["wmedia", "ffmpeg", "ffmpeg", "wmedia", "wmedia", "ffmpeg"])
         self.assertEqual(len(rows), len(OURS) + len(OTHER))
         self.assertEqual([r["value"] for r in rows if r["metric"] == "fps"], ["82", "102"])
@@ -100,19 +101,17 @@ class DecodeTests(unittest.TestCase):
             self.args.backend = "d3d12"
             self.args.results, self.args.save = Path(tmp) / "results.csv", True
             with (patch.object(decode, "DECODERS", {"wmedia": run, "ffmpeg": lambda *_: OTHER}),
-                  patch.object(decode, "output", lambda *c: "" if "status" in c else "a b c"),
+                  patch.object(records, "output", lambda *c: "" if "status" in c else "a b c"),
                   patch.object(decode, "check", return_value=True),
                   redirect_stdout(StringIO()), redirect_stderr(StringIO())):
                 decode.speed(self.args, {"a": row})
-            values = {r["metric"]: float(r["value"]) for r in decode.read(self.args.results) if r["decoder"] == "wmedia"}
+            values = {r["metric"]: float(r["value"]) for r in decode.RECORDS.read(self.args.results) if r["decoder"] == "wmedia"}
         # One slow start of three changes nothing.
         self.assertEqual([values[k] for k in ("fps", "cpu", "first_frame")], [2, 10, 4])
-        with self.assertRaisesRegex(ValueError, "less time"):
-            decode.difference(OURS | {"fps": 1}, OURS | {"fps": 100}, [4, 20])
 
     def test_records_need_a_commit(self):
         self.args.save = True
-        with patch.object(decode, "output", lambda *_: " M file"), self.assertRaisesRegex(ValueError, "commit first"):
+        with patch.object(records, "output", lambda *_: " M file"), self.assertRaisesRegex(ValueError, "commit first"):
             decode.speed(self.args, {"a": ROW})
 
     def test_report_compares_with_the_record_before(self):
@@ -120,7 +119,7 @@ class DecodeTests(unittest.TestCase):
             with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as out:
                 self.args.results = Path(tmp) / "results.csv"
                 for rows in records:
-                    decode.append(self.args.results, rows)
+                    decode.RECORDS.append(self.args.results, rows)
                 return decode.report(self.args, {"a": ROW}), out.getvalue()
         self.assertTrue(report(record("1", 80))[0])
         self.assertTrue(report(record("1", 80), record("2", 77))[0])
@@ -138,12 +137,6 @@ class DecodeTests(unittest.TestCase):
             self.assertTrue(ok)
             if "machine" not in change and "stream_sha256" not in change:
                 self.assertIn("0 of 1 points have an earlier record", text)
-
-    def test_other_schemas_are_rejected(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "results.csv"
-            decode.append(path, record("1", 80, schema="0"))
-            self.assertRaises(ValueError, decode.append, path, record("2", 80))
 
     def test_thread_counts(self):
         self.assertEqual(decode.thread_counts("1,4,all,4"), list(dict.fromkeys([1, 4, os.cpu_count()])))

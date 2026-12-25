@@ -3,6 +3,7 @@
 //! `tools/video/dec/decode.py` runs these commands and measures the process.
 pub mod h264;
 
+use super::percentile;
 use crate::Result;
 use clap::{Args, Subcommand, ValueEnum};
 use std::{
@@ -40,7 +41,7 @@ pub enum Backend {
 
 /// What a format or a backend adds to the driver. The value holds what an
 /// application has before it opens a decoder, such as a device.
-trait Codec {
+pub(super) trait Codec {
     type Error: Error + 'static;
     type Decoder: Decoder<Media = Video, Frame: Picture> + Session<Error = Self::Error>;
     type Packets: Iterator<Item = io::Result<Bytes>>;
@@ -59,7 +60,7 @@ trait Codec {
 }
 
 /// Decoded output, in memory or on a device.
-trait Picture {
+pub(super) trait Picture {
     fn pts(&self) -> Option<Timestamp>;
     fn damaged(&self) -> bool;
     fn size(&self) -> [usize; 2];
@@ -119,7 +120,7 @@ impl Wake for Unpark {
 }
 
 #[derive(Default)]
-struct Report {
+pub(super) struct Report {
     frames: usize,
     damaged: usize,
     size: [usize; 2],
@@ -148,13 +149,6 @@ impl Report {
         Ok(())
     }
 
-    fn percentile(&self, percent: usize) -> f64 {
-        let last = self.latency.len().saturating_sub(1);
-        let at = (self.latency.len() * percent).div_ceil(100).max(1) - 1;
-        let value = self.latency.get(at.min(last));
-        value.map_or(0., |v| v.as_secs_f64() * 1e3)
-    }
-
     fn print(&self) {
         let [w, h] = self.size;
         eprintln!("frames={}", self.frames);
@@ -163,15 +157,15 @@ impl Report {
         eprintln!("seconds={:.6}", self.elapsed.as_secs_f64());
         eprintln!("first_frame_ms={:.3}", self.first_frame.as_secs_f64() * 1e3);
         eprintln!("delay_packets={}", self.delay);
-        eprintln!("latency_p95_ms={:.3}", self.percentile(95));
-        eprintln!("latency_p99_ms={:.3}", self.percentile(99));
+        eprintln!("latency_p95_ms={:.3}", percentile(&self.latency, 95));
+        eprintln!("latency_p99_ms={:.3}", percentile(&self.latency, 99));
         if let Some(feature) = &self.unsupported {
             eprintln!("unsupported={feature}");
         }
     }
 }
 
-struct Player<C: Codec> {
+pub(super) struct Player<C: Codec> {
     start: Instant,
     decoder: C::Decoder,
     stream: Arc<StreamDesc<Video>>,
@@ -180,7 +174,7 @@ struct Player<C: Codec> {
 }
 
 impl<C: Codec> Player<C> {
-    fn new(codec: &C, threads: usize) -> Result<Self> {
+    pub(super) fn new(codec: &C, threads: usize) -> Result<Self> {
         let start = Instant::now();
         let mut decoder = codec.open(threads)?;
         decoder.set_waker(&Waker::from(Arc::new(Unpark(std::thread::current()))));
@@ -213,7 +207,7 @@ impl<C: Codec> Player<C> {
 
     /// Decode all packets as fast as possible. `failed` gets the errors of
     /// single packets and may end it early.
-    fn play(
+    pub(super) fn play(
         &mut self,
         packets: impl IntoIterator<Item = Result<Bytes>>,
         mut picture: impl FnMut(&<C::Decoder as Decoder>::Frame) -> Result<()>,
@@ -486,16 +480,5 @@ mod tests {
             b[at] = 9;
             assert_eq!(difference(size, &a, &b).as_deref(), Some(text));
         }
-    }
-
-    #[test]
-    fn percentiles_use_the_nearest_rank() {
-        let report = Report {
-            latency: (1..=200).map(Duration::from_millis).collect(),
-            ..Report::default()
-        };
-        assert_eq!(report.percentile(95), 190.);
-        assert_eq!(report.percentile(99), 198.);
-        assert_eq!(Report::default().percentile(99), 0.);
     }
 }

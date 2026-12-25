@@ -25,7 +25,7 @@ enum Direction {
 
 #[derive(Subcommand)]
 enum Encoder {
-    /// Software encoder for H.264
+    /// Encoders for H.264
     #[command(subcommand)]
     H264(enc::h264::Command),
 }

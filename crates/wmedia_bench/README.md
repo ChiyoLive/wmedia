@@ -10,9 +10,9 @@ Code, scripts, presets and notes share one order: audio or video, then `enc` or 
 
 | Path | Contents |
 |---|---|
-| `src/video/enc/h264` | `wmedia_bench enc h264 track` and `compare` |
+| `src/video/enc/h264` | `wmedia_bench enc h264 track` and `compare` for the software encoder, `run` for a GPU |
 | `src/video/dec` | `wmedia_bench dec FORMAT run`, `compare` and `damage`. A format or backend adds only its packets and settings |
-| `tools/common` | Corpus, streams and process measurement |
+| `tools/common` | Corpus, streams, process measurement and the records of results |
 | `tools/video/enc`, `tools/video/dec`, `tools/audio/enc` | Comparisons with other codecs |
 | `datasets` | [Clips and encoded streams](datasets/README.md) |
 | `research` | [Results and what we learned](research/README.md) |
@@ -52,6 +52,34 @@ python3 "$D" report                          # the last record and what became s
 | `first_frame` | From opening our decoder to receiving the first picture. The device is there before. FFmpeg has no such number, so compare it with earlier records |
 
 If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.yuv` names the first wrong sample.
+
+## Follow the GPU encoders
+
+`tools/video/enc/encode.py` does the same for NVENC. It needs 64-bit Windows, an NVIDIA GPU, `ffmpeg` with `h264_nvenc` on PATH and a release build.
+
+```sh
+cargo build --release --locked -p wmedia_bench
+python3 crates/wmedia_bench/tools/common/streams.py sync --stream bunny-60 --stream minetest-60
+python3 crates/wmedia_bench/tools/common/corpus.py sync --clip freedoom-long
+E=crates/wmedia_bench/tools/video/enc/encode.py
+python3 "$E" check                                 # all streams next to those of FFmpeg, 40 seconds
+python3 "$E" speed --rounds 1 --settings live      # a quick look
+python3 "$E" speed --save                          # all points, eight minutes, append to the results
+python3 "$E" report                                # the last record and what became slower
+```
+
+- **Inputs.** `bunny-60` and `minetest-60` are decoded on the same GPU, and the pictures stay in its memory. `freedoom-long` comes from CPU memory, which NVENC takes only through Direct3D 11.
+- **Settings.** `live` is preset P4 tuned for low latency without B pictures, `recording` P4 tuned for quality with two. Both use QP 28 for all pictures and a keyframe every 120, so that both programs have the same work.
+- **Correctness comes first.** FFmpeg must decode all pictures of each stream. The stream may differ from FFmpeg's by at most 1% in size and 0.1 dB in PSNR. More means that the settings differ and a speed would say nothing. The driver checks the times and the number of the packets.
+- **The reference is always FFmpeg with Direct3D 11**, because its `h264_nvenc` takes no pictures from Direct3D 12. With Direct3D 11 the goal is the same speed. Direct3D 12 is slower in the driver of NVIDIA, see the [notes](research/video/enc/windows/nvenc.md).
+- **Speed, CPU time and memory** are measured as for decoders on a GPU, from 480 pictures and five times as many. For the first two inputs they include decoding.
+- **Records.** [results.csv](research/video/enc/results.csv) also names the GPU and its driver. A new driver does not start a new point, so `report` shows if it made us slower.
+
+| Metric | Meaning |
+|---|---|
+| `fps`, `cpu`, `memory` | As for the [decoders on a GPU](#follow-the-decoders) |
+| `latency_p50`, `latency_p95`, `latency_p99` | From submitting a picture to receiving its packet when 480 pictures arrive at 60 per second, as in a live program. With B pictures it includes waiting for the later reference. FFmpeg has no such number, so compare it with earlier records |
+| `first_packet` | From opening the encoder to receiving the first packet. The device is there before |
 
 ## Compare against the reference encoders
 
