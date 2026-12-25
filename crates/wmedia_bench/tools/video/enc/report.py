@@ -2,6 +2,7 @@
 import argparse
 import csv
 import math
+import re
 from collections import defaultdict
 from itertools import groupby
 from math import isfinite
@@ -35,6 +36,32 @@ def unique(records, keys):
             raise ValueError(f"duplicate row {key}")
         out[key] = row
     return out
+
+
+def zero_profile(rows):
+    """Keep untagged archives separate from both SPS-verified profiles."""
+    profiles = set()
+    for r in rows:
+        if r["mode"] != "zero" or r["side"] != "wmedia":
+            continue
+        match = re.fullmatch(r"wmedia/\d+/\d+/0/(baseline|high)/gop\d+", r.get("execution", ""))
+        profiles.add(match[1] if match else "")
+    if len(profiles) > 1:
+        raise ValueError("mixed ZeroLatency profiles")
+    return next(iter(profiles), "")
+
+
+def zero_control(rows):
+    """One reference per ZeroLatency profile, including extensions and different clips."""
+    zero = [r for r in rows if r["mode"] == "zero"]
+    controls = {r.get("execution", "openh264").split("/")[0] for r in zero if r["side"] == "reference"}
+    if len(controls) > 1:
+        raise ValueError("mixed ZeroLatency controls")
+    control = next(iter(controls), "")
+    profile = zero_profile(zero)
+    if profile and control and control != {"baseline": "openh264", "high": "x264"}[profile]:
+        raise ValueError("ZeroLatency profile and control differ")
+    return control
 
 
 def point_deltas(candidate, reference):
@@ -91,6 +118,7 @@ def summarize(quality, timed, bd, load=None, *, deltas=False):
         check_load(timed, load)
     keys = ["mode", "clip", "point", "side"]
     verified = unique(quality, keys)
+    zero = zero_control(verified.values())
     unique(timed, keys + ["pair"])
     curves = unique(bd, ["mode", "clip"])
     pairs = defaultdict(lambda: defaultdict(list))
@@ -106,7 +134,7 @@ def summarize(quality, timed, bd, load=None, *, deltas=False):
             raise ValueError(f"invalid timing {key}")
         # Threaded x264 ABR can vary across invocations. Always check wmedia
         # and the deterministic OpenH264 control against the decoded sweep.
-        if side == "wmedia" or mode == "zero":
+        if side == "wmedia" or (mode == "zero" and zero != "x264"):
             if not row["sha256"] or row["sha256"] != verified[key]["sha256"]:
                 raise ValueError(f"timed bitstream differs from verified encode {key}")
         pairs[mode, clip, point][side].append(row)

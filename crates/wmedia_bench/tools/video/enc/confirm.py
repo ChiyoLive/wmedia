@@ -23,7 +23,7 @@ def measurements(args, source, point, hashes):
     for i, ours in enumerate((False, True, True, False, False, True)):
         row = tracks.measure(args, src.resolve(), height, point, ours, i // 2,
                              width=width, fps=fps, frames=frames)
-        if (ours or args.mode == "zero") and row[-1] != hashes[row[3]]:
+        if (ours or tracks.uses_openh264(args, args.mode)) and row[-1] != hashes[row[3]]:
             raise ValueError(f"stream hash mismatch: {row[:4]}")
         # Compare the two process medians before rounding.
         yield row
@@ -97,7 +97,7 @@ def main():
     parser.add_argument("--root", type=Path, default=tracks.corpus.cache_root())
     parser.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
     parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
-    parser.add_argument("--openh264", type=Path)
+    tracks.add_profile_options(parser)
     tracks.add_execution_options(parser)
     parser.add_argument("--busy-retries", type=int, default=0, help="retry only after load-guard timeouts")
     args = parser.parse_args()
@@ -131,20 +131,18 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     for mode in modes:
-        if mode == "zero" and not args.openh264:
-            parser.error("zero requires --openh264")
-        files.append(args.openh264 if mode == "zero" else Path(shutil.which("x264") or "x264"))
-        tools, env = tracks.preset(args.preset, mode)
+        files.append(args.openh264 if tracks.uses_openh264(args, mode) else Path(shutil.which("x264") or "x264"))
+        tools, env = tracks.preset(args.preset, mode, profile=args.profile)
         env = tracks.execution_env(args, env)
         configs[mode] = SimpleNamespace(mode=mode, tools=tools, encoder_env=env, test="confirm",
-                                        encoder=args.encoder, openh264=args.openh264,
+                                        encoder=args.encoder, openh264=args.openh264, profile=args.profile,
                                         x264_threads=args.x264_threads, execution=args.execution,
                                         workers=args.workers, slices=args.slices,
                                         no_bframes=False, flat_b=False)
     # A changed driver or repeat policy also starts a different experiment.
     files.extend(Path(module.__file__) for module in (tracks, tracks.corpus, tracks.process, report, scorecard, quality_gate))
     files.extend((Path(__file__), Path(cpu_load.__file__)))
-    policy = {k: getattr(args, k) for k in ("execution", "x264_threads", "workers", "slices")}
+    policy = {k: getattr(args, k) for k in ("execution", "x264_threads", "workers", "slices", "profile")}
     digest = [sorted(args.split), policy, *[tracks.corpus.digest(p) for p in files]]
     work = folder / ".runs"
     work.mkdir(exist_ok=True)

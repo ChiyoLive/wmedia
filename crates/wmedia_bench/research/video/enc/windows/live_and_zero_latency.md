@@ -1,6 +1,6 @@
 # 直播和零延迟的画质与速度
 
-这些可选预设在 Windows 上开发，代码所有平台共用。对照是 FFmpeg libx264 veryfast 和 OpenH264 2.7.0，素材为[六段标准素材](../protocols/regression_inputs.md)，它们参与了调参。BD-rate 为负表示同画质下更省码率。命令行程序在 Windows 上的 Live 和 ZeroLatency 使用 mac-dev3 的策略，这里的预设需要显式选择。
+这些可选预设在 Windows 上开发，代码所有平台共用。对照是 FFmpeg libx264 veryfast 和 OpenH264 2.7.0，素材为[六段标准素材](../protocols/regression_inputs.md)，它们参与了调参。BD-rate 为负表示同画质下更省码率。当时命令行程序在 Windows 上的 Live 和 ZeroLatency 使用 mac-dev3 的策略，这里的预设需要显式选择。
 
 ## Live
 
@@ -55,8 +55,8 @@
 | 桌面 | 487.6 | 490.0 | +1.4 / +1.7 / +0.6% | -17.0 / -14.1 / -24.5% |
 | 长录像 | 171.0 | 177.6 | -1.3 / -1.3 / -1.5% | -0.2 / +1.5 / -1.0% |
 
-- **限制：** 对照用的是 vcpkg 的 OpenH264 2.6.0，不是协议规定的 2.7.0。它的速度异常低，原因没有查明，所以这里不比较速度。x264 veryfast 加 zerolatency 在游戏片段上优势明显，mac-dev4 要多用 29.1%、41.5% 和 24.9% 的码率。
-- **状态：** 采用，画质四段全部达标。
+- **限制：** 对照用的是 vcpkg 的 OpenH264 2.6.0，当时协议规定的版本为 2.7.0。这次 OpenH264 的速度异常低，原因没有查明，所以这里不比较速度。x264 veryfast 加 zerolatency 在游戏片段上优势明显，mac-dev4 要多用 29.1%、41.5% 和 24.9% 的码率。
+- **状态：** 采用。四段画质均达到当时的 OpenH264 对照要求。现在 ZeroLatency 的 Constrained Baseline 对标 OpenH264 2.7.0，默认的 Constrained High 对标 x264 veryfast 加 zerolatency。
 
 ### zero-realtime
 

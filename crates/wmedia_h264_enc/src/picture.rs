@@ -234,6 +234,8 @@ pub(super) struct Picture {
     pub(crate) chroma_discount: bool,
     pub(crate) game_detail: bool,
     pub(crate) recording_rdo: bool,
+    // Some enables long horizontal vectors even if the IDR has no hint.
+    pub(crate) pan: Option<[i32; 2]>,
     pub(crate) weights: [PredictionWeight; 3],
     pub(crate) intra_trellis: bool,
     pub(crate) structural_rdo: u8,
@@ -1010,6 +1012,7 @@ impl Picture {
             chroma_discount: false,
             game_detail: false,
             recording_rdo: false,
+            pan: None,
             weights: [PredictionWeight::IDENTITY; 3],
             intra_trellis: false,
             structural_rdo: 0,

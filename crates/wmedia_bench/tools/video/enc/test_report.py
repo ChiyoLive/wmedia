@@ -20,6 +20,27 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "execution settings differ"):
             list(report.summarize(self.quality, self.timed, [self.curve]))
 
+    def test_zero_hash_check_depends_on_the_verified_control(self):
+        for row in [*self.quality, *self.timed, self.curve]:
+            row["mode"] = "zero"
+        self.timed[0]["sha256"] = "changed"
+        for tag in ("x264/auto/8/8/0/" + "a"*64 + "/gop120", "openh264/auto/4/4/0/gop120"):
+            for row in self.quality + self.timed:
+                row["execution"] = tag if row["side"] == "reference" else "wmedia/8/8/0/gop120"
+            if tag.startswith("x264/"):
+                self.assertEqual(len(list(report.summarize(self.quality, self.timed, [self.curve]))), 1)
+                self.timed[1]["sha256"] = "changed"
+            with self.assertRaisesRegex(ValueError, "bitstream differs"):
+                list(report.summarize(self.quality, self.timed, [self.curve]))
+            self.timed[1]["sha256"] = "wmedia"
+
+    def test_mixed_zero_controls_rejected_even_across_clips(self):
+        quality = [dict(mode="zero", clip=clip, side="reference", point="1", execution=tag)
+                   for clip, tag in [("a", "openh264/auto/4/4/0/gop60"),
+                                     ("b", "x264/auto/4/4/0/" + "a"*64 + "/gop60")]]
+        with self.assertRaisesRegex(ValueError, "mixed ZeroLatency"):
+            list(report.summarize(quality, [], []))
+
     def test_gate_precedes_display_rounding(self):
         for value, ok in [("9.9999", 1), ("10", 1), ("10.0004", 0), ("n/a", 0),
                           ("nan", 0), ("-inf", 0)]:

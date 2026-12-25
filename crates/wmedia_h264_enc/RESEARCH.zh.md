@@ -174,7 +174,8 @@ R1 先令所有 `w_i = 1`，每个受影响画面只计一次。R6 再单独检�
 
 | 模式 | 对照 | 分析预算 |
 |---|---|---|
-| ZeroLatency | OpenH264 2.7.0 | 只用当前和历史信息，当帧输出，无重排 |
+| ZeroLatency (Baseline) | OpenH264 2.7.0 | 只用当前和历史信息，当帧输出，无重排 |
+| ZeroLatency (High，默认) | x264 veryfast + `--tune zerolatency` (High, VBV) | 只用当前和历史信息，当帧输出，无重排 |
 | Live（优先） | x264 veryfast，VBV | 10 帧前视，先检验有界的近似决策 |
 | Recording | x264 medium，CRF | 40 帧前视，可比较更完整的联合决策 |
 

@@ -14,6 +14,38 @@ struct Image {
     rows: usize,
 }
 
+/// Source previews for immediate High. Only a successfully coded picture
+/// advances the reference, including when an IDR replaces the previous GOP.
+#[derive(Default)]
+pub(crate) struct Pan {
+    previous: Image,
+    current: Image,
+}
+
+impl Pan {
+    pub(crate) fn prepare(&mut self, frame: &Frame<Yuv420p>, idr: bool) -> [i32; 2] {
+        self.current.load(frame);
+        if idr
+            || self.previous.data.is_empty()
+            || self.current.stride < 24
+            || self.current.rows < 24
+        {
+            return [0; 2];
+        }
+        // One preview cell is four luma pixels, or sixteen quarter-pels.
+        let (shift, _) = self.current.axis_translation(&self.previous, false);
+        shift.map(|v| i32::from(v) * 16)
+    }
+
+    pub(crate) fn commit(&mut self) {
+        std::mem::swap(&mut self.previous, &mut self.current);
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.previous.data.clear();
+    }
+}
+
 impl Image {
     fn load(&mut self, input: &Frame<Yuv420p>) {
         let frame = input.view();
@@ -1367,6 +1399,37 @@ mod tests {
             })
             .collect();
         Image { data, stride, rows }
+    }
+
+    #[test]
+    fn immediate_pan_uses_only_the_last_committed_input() {
+        let size = wmedia_core::Video {
+            width: 512.try_into().unwrap(),
+            height: 128.try_into().unwrap(),
+        };
+        let mut pool = wmedia_core::FramePool::<Yuv420p>::new(size, 1).unwrap();
+        let mut input = |shift| {
+            let preview = translated_preview(shift, 0);
+            let mut f = pool.try_acquire().unwrap();
+            let (y, stride) = f.plane_mut(0).unwrap();
+            for (j, row) in y.chunks_mut(stride).take(128).enumerate() {
+                for (i, value) in row[..512].iter_mut().enumerate() {
+                    *value = preview.data[j / 4 * preview.stride + i / 4];
+                }
+            }
+            f.freeze()
+        };
+        let mut pan = Pan::default();
+        assert_eq!(pan.prepare(&input(0), true), [0; 2]);
+        pan.commit();
+        // Discard the first trial. The next one must still compare to shift 0.
+        assert_eq!(pan.prepare(&input(-24), false), [-384, 0]);
+        assert_eq!(pan.prepare(&input(32), false), [512, 0]);
+        pan.commit();
+        assert_eq!(pan.prepare(&input(0), false), [-512, 0]);
+        assert_eq!(pan.prepare(&input(0), true), [0; 2]);
+        pan.reset();
+        assert_eq!(pan.prepare(&input(0), false), [0; 2]);
     }
 
     #[test]

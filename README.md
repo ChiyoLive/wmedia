@@ -53,12 +53,12 @@ Our goal is for third-party and built-in codecs to use the same public interface
 
 ### Goals for the first release
 
-The first release centers on a **pure Rust H.264 software encoder**. **Live is the design priority.** Preserve quality at lower bitrates within CPU, memory and latency budgets. Interactive calling does not dictate streaming latency. Three modes share one engine, each with one fixed reference.
+The first release centers on a **pure Rust H.264 software encoder**. **Live is the design priority.** Preserve quality at lower bitrates within CPU, memory and latency budgets. Interactive calling does not dictate streaming latency. Three modes share one engine. Each combination of mode and profile has one fixed reference.
 
 | Mode | Reference | Frame policy | Max GOP |
 |---|---|---|---|
 | ZeroLatency (`Profile::Baseline`) | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Immediate output, no lookahead or reordering (WebRTC fallback via `H264Config::preset_with_profile`) | 2 s |
-| ZeroLatency (`Profile::High`, default) | x264 veryfast, `--tune zerolatency`, Constrained High (`640cXX`, VUI `max_num_reorder_frames = 0`), 1 s VBV | Immediate output, no lookahead or reordering | 2 s |
+| ZeroLatency (`Profile::High`, default) | x264 veryfast, `--tune zerolatency`, High, 1 s VBV | wmedia emits Constrained High (`640cXX`, VUI `max_num_reorder_frames = 0`) immediately, without lookahead or reordering | 2 s |
 | Live (`Profile::High`, default) | x264 veryfast, High, VBV constrained | Match the 10-frame lookahead. Packet delay in frames must stay within the matching x264 veryfast run, including reordering | 2 s |
 | Recording (`Profile::High`, default) | x264 medium, High, CRF | Match the 40-frame lookahead. Report longer windows separately as experiments | 4 s |
 
@@ -68,9 +68,9 @@ The [protocol](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.
 
 Every input and resolution must pass. If the control repeats or reverses, or the quality ranges are disjoint, follow the [extension and pointwise rules](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.md#quality-decisions). Retain all original points. When BD-rate remains undefined, each control point needs one measured wmedia point with all three metrics at least as high and at most 110% of the actual bitrate. Report pointwise passes separately. Measured losses above the limit, candidate defects and unresolved cases cannot pass.
 
-On Apple M1 with the `mac-dev4` preset, quality passes on 37 of 39 Live and 36 of 39 Recording clips. Motorcycle and Zero AD still miss the speed target at some points. ZeroLatency keeps its `mac-dev3` behaviour, which passed both speed and quality on 31 of 35 clips and on all seven continuous windows with four workers and four slices. See the [Mac results](crates/wmedia_bench/research/video/enc/mac/acceptance.md).
+On Apple M1 with the `mac-dev4` preset, quality passes on 37 of 39 Live and 36 of 39 Recording clips. Motorcycle and Zero AD still miss the speed target at some points. Against OpenH264, ZeroLatency with `mac-dev3` passed both speed and quality on 31 of 35 clips and on all seven continuous windows with four workers and four slices. See the [Mac results](crates/wmedia_bench/research/video/enc/mac/acceptance.md).
 
-On Windows, the last Recording version measured on all 22 clips needs a median of 7.4% less bitrate than x264 medium at equal PSNR, 4.7% less at equal SSIM and 8.7% less at equal VMAF, and runs at least 10% faster on all 22 clips. That version used an earlier policy. Every platform now defaults to `mac-dev4`, so far checked on four Windows clips. Live and ZeroLatency pass the quality target on all four and Recording on three. Desktop content misses it on SSIM. See the [Recording](crates/wmedia_bench/research/video/enc/windows/recording.md#在-windows-上打开-mac-dev4) and [Live and ZeroLatency](crates/wmedia_bench/research/video/enc/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) results.
+On Windows, the last Recording version measured on all 22 clips needs a median of 7.4% less bitrate than x264 medium at equal PSNR, 4.7% less at equal SSIM and 8.7% less at equal VMAF, and runs at least 10% faster on all 22 clips. That version used an earlier policy. Every platform now defaults to `mac-dev4`, so far checked on four Windows clips. Live passed quality on all four and Recording on three. ZeroLatency passed all four against OpenH264 2.6.0 under the earlier comparison. Desktop content misses it on SSIM. See the [Recording](crates/wmedia_bench/research/video/enc/windows/recording.md#在-windows-上打开-mac-dev4) and [Live and ZeroLatency](crates/wmedia_bench/research/video/enc/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) results.
 
 The [research notes](crates/wmedia_bench/research/README.md) explain which ideas were tried, what they achieved and which were rejected.
 

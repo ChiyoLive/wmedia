@@ -15,7 +15,7 @@ import tracks
 
 
 class TrackTests(unittest.TestCase):
-    def test_buffered_control_release_is_pinned_before_encoding(self):
+    def test_x264_release_is_pinned_before_encoding(self):
         args = SimpleNamespace(execution="machine", x264_version=None)
         version = SimpleNamespace(returncode=0, stdout="x264 0.164.3108 31e19f9\nbuilt yesterday\n")
         with (patch.object(tracks.shutil, "which", return_value="/tmp/x264") as lookup,
@@ -39,6 +39,7 @@ class TrackTests(unittest.TestCase):
 
     def test_unrelated_modes_and_archives_do_not_require_a_new_x264(self):
         args = SimpleNamespace(execution="machine", x264_version=None)
+        args.openh264 = Path("ohbench")
         with patch.object(tracks.shutil, "which") as lookup:
             tracks.check_control_version(args, ["zero"])
             args.side = "candidate"
@@ -141,6 +142,32 @@ class TrackTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     config(**{flag: value})
 
+    def test_profile_is_read_back_from_the_candidate_sps(self):
+        line = "track workers=8 slices=8 lookahead=0 keyint=120"
+        cfg = SimpleNamespace(mode="zero", workers=8, slices=8)
+        for name, sps in (("high", b"\x64\x0c"), ("baseline", b"\x42\xc0")):
+            cfg.profile = name
+            stream = b"\0\0\0\1\x67" + sps + b"\x28"
+            tag = tracks.execution_tag(cfg, True, stream, line, 60)
+            self.assertEqual(tag, f"wmedia/8/8/0/{name}/gop120")
+            cfg.profile = "baseline" if name == "high" else "high"
+            with self.assertRaisesRegex(ValueError, "expected ZeroLatency"):
+                tracks.execution_tag(cfg, True, stream, line, 60)
+        for bad in (b"", b"\0\0\1\x67\x64\0\x28"):
+            with self.assertRaisesRegex(ValueError, "SPS"):
+                tracks.zero_profile(bad)
+
+    def test_zero_profiles_are_paired_before_encoding(self):
+        for mode, profile, wrapper in (("zero", "high", "oh"), ("live", "baseline", None),
+                                       ("recording", "baseline", "oh"), ("zero", "baseline", None)):
+            with self.assertRaises(ValueError):
+                tracks.resolve_profile(SimpleNamespace(profile=profile, openh264=wrapper), [mode])
+        cfg = SimpleNamespace(profile="baseline", side="candidate")
+        tracks.resolve_profile(cfg, ["zero"])
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(tracks.preset("mac-dev4", "zero", profile="baseline")[0], "modes-angles")
+            self.assertEqual(tracks.preset("mac-dev4", "zero", profile="high")[0], "modes-rdo-angles")
+
     def test_openh264_keeps_the_fixed_slice_count_with_auto_workers(self):
         self.args.mode = "zero"
         self.args.openh264 = Path("ohbench")
@@ -155,6 +182,52 @@ class TrackTests(unittest.TestCase):
         self.args.x264_threads = "auto"
         with self.assertRaisesRegex(ValueError, "OpenH264"):
             tracks.resolve_execution(self.args, ["zero"])
+
+    def test_x264_zero_reference_has_its_own_command_and_policy(self):
+        self.args.mode, self.args.execution = "zero", "machine"
+        tracks.add_execution_options(parser := tracks.argparse.ArgumentParser())
+        cfg = parser.parse_args(["--x264-threads", "4"])
+        tracks.resolve_execution(cfg, ["zero"])
+        self.assertEqual(cfg.x264_threads, "4")
+        self.args.x264_threads = "auto"
+        cmd = tracks.command(self.args, "src", 720, 2_000_000, False, width=1280, fps=60, frames=120)
+        self.assertEqual(cmd[0], "x264")
+        for flag, value in [("--preset", "veryfast"), ("--tune", "zerolatency"), ("--profile", "high"),
+                            ("--bitrate", 2000), ("--vbv-bufsize", 2000), ("--keyint", 120)]:
+            self.assertEqual(cmd[cmd.index(flag) + 1], value)
+        self.args.mode = "live"
+        self.assertNotIn("--tune", tracks.command(self.args, "src", 720, 2_000_000, False,
+                                                  width=1280, fps=60, frames=120))
+        sei = (b"\0x264 - core 165 - options: threads=8 lookahead_threads=8 rc_lookahead=0 "
+               b"mbtree=0 sliced_threads=1 bframes=0 keyint=120\0")
+        self.assertTrue(tracks.x264_tag(sei, "zero", "auto", 60).startswith("x264/auto/8/8/0/"))
+        single = sei.replace(b"sliced_threads=1", b"sliced_threads=0")
+        tracks.x264_tag(single.replace(b" threads=8", b" threads=1"), "zero", "auto", 60)
+        for bad in (single, sei.replace(b"rc_lookahead=0", b"rc_lookahead=10"),
+                    sei.replace(b"bframes=0", b"bframes=3"), sei.replace(b"mbtree=0", b"mbtree=1")):
+            with self.assertRaisesRegex(ValueError, "threading policy"):
+                tracks.x264_tag(bad, "zero", "auto", 60)
+
+    def test_zero_defaults_to_pinned_x264_and_rejects_the_wrong_ladder(self):
+        args = SimpleNamespace(execution="machine", x264_version=None, x264_threads="auto")
+        with (patch.object(tracks.shutil, "which", return_value=None),
+              self.assertRaisesRegex(ValueError, "PATH")):
+            tracks.check_control_version(args, ["zero"])
+        x264 = dict(mode="zero", clip="demo", side="reference",
+                    execution="x264/auto/8/8/0/" + "a"*64 + "/gop120")
+        cisco = dict(x264, execution="openh264/auto/4/4/0/gop120")
+        for path, correct, wrong in [(None, x264, cisco), (Path("ohbench"), cisco, x264)]:
+            args.openh264 = path
+            tracks.check_execution(args, [correct], {"demo": 60})
+            with self.assertRaisesRegex(ValueError, "execution settings"):
+                tracks.check_execution(args, [wrong], {"demo": 60})
+
+    def test_zero_archive_cannot_silently_change_control(self):
+        args = SimpleNamespace(execution="fixed4", workers=None, slices=None, x264_threads=None)
+        with self.assertRaisesRegex(ValueError, "archive replay"):
+            tracks.resolve_execution(args, ["zero"])
+        args.openh264 = Path("ohbench")
+        tracks.resolve_execution(args, ["zero"])
 
     def test_apple_silicon_control_requires_native_simd_and_high_profile(self):
         log = "using cpu capabilities: ARMv8 NEON DotProd\nprofile High, level 4.2, 4:2:0, 8-bit"

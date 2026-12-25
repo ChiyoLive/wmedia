@@ -16,7 +16,7 @@ wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据，�
 
 ### 1.1 第一版的核心交付物
 
-**一个纯 Rust 的 H.264 软件编码器，按场景对标 x264 与 OpenH264 的速度和压缩效率。**
+**一个纯 Rust 的 H.264 软件编码器，按模式和 Profile 对标 x264 和 OpenH264 的速度和压缩效率。**
 
 软件路径要覆盖硬件不可用、驱动初始化失败和需要可重复编码的场景。使用同一组输入和验收条件验证各后端。
 
@@ -127,26 +127,26 @@ flowchart TD
 
 ### 4.1 可量化的目标
 
-**Live 是默认设计重心**。在有限的 CPU、内存和延迟预算下，尽量用更少的码率保留画质。实时通话不决定直播的缓存上限。三条主线共用编码引擎，每条固定一个对照。
+**Live 是默认设计重心**。在有限的 CPU、内存和延迟预算下，尽量用更少的码率保留画质。实时通话不决定直播的缓存上限。三种模式共用编码引擎，每种模式和 Profile 的组合固定一个对照。
 
 | 场景 | 唯一对照 | 帧策略 | GOP 上限 |
 |---|---|---|---|
 | ZeroLatency（`Profile::Baseline`） | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，当帧返回（WebRTC 兼容回退） | 2 秒 |
-| ZeroLatency（`Profile::High`，默认） | x264 veryfast，`--tune zerolatency`，Constrained High（`640cXX`，VUI `max_num_reorder_frames = 0`），1 秒 VBV | 无前视或重排，当帧返回 | 2 秒 |
+| ZeroLatency（`Profile::High`，默认） | x264 veryfast，`--tune zerolatency`，High，1 秒 VBV | wmedia 输出 Constrained High（`640cXX`，VUI `max_num_reorder_frames = 0`），无前视或重排，当帧返回 | 2 秒 |
 | Live（`Profile::High`，默认） | x264 veryfast，High，受 VBV 约束 | 对齐 10 帧前视。包含重排的出包延迟按帧数计，不超过同工况的 x264 veryfast | 2 秒 |
 | Recording（`Profile::High`，默认） | x264 medium，High，CRF | 对齐 40 帧前视。更长前视单列为实验 | 4 秒 |
 
 按输入的精确帧率计算 IDR 间隔上限，向下取整到整帧。60 fps 时，直播和录制上限分别为 120 帧和 240 帧。遇到场景切换可以提前插入 IDR。
 
-[验收协议](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程，OpenH264 使用自动线程和四个固定切片。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
+[验收协议](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.md)覆盖 8-bit 4:2:0、720p60 和 1080p60。整机对照允许使用同机全部可用核心。x264 使用自动线程。OpenH264 使用自动线程和四个固定切片。每个测试点的首测和复测吞吐中位数均须达到同组对照的 90%。绝对 fps 单独报告。每段素材的 PSNR、SSIM（换算为 dB）、VMAF 三项 BD-rate 各自不超过 +10%。按实测码率计算，另报每秒输入消耗的 CPU 时间、峰值内存、可测时的能耗和实际排队深度。
 
 使用[锁定的公开测试集](crates/wmedia_bench/datasets/README.zh.md)检查改进能否推广到不同内容。同源和相关内容留在同一划分内。使用开发集调优，用固定素材检查回归。任何测量点缺失都判该曲线失败，包括编码器耗尽 VBV 预算的情况。各条素材独立判定。
 
 每个输入和分辨率都要通过。若对照曲线重复、非单调或双方没有共同画质区间，按[补测与逐点验收规则](crates/wmedia_bench/research/video/enc/protocols/tracks_protocol.md#quality-decisions)保留全部原始点。补测后仍无法计算时，每个对照点都须对应一个实测码率不超过其 110%、三项画质同时不低于它的 wmedia 点。逐点通过单列，不能覆盖已测出的超标项、wmedia 自身的异常或未解决项。
 
-Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 段素材通过画质检查。Motorcycle 和 Zero AD 在部分测试点仍未达到速度要求。ZeroLatency 沿用 `mac-dev3` 的行为，在四线程、四切片下有 31/35 段素材同时通过速度和画质检查，七段连续长片全部通过。详见 [Mac 结果](crates/wmedia_bench/research/video/enc/mac/acceptance.md)。
+Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 段素材通过画质检查。Motorcycle 和 Zero AD 在部分测试点仍未达到速度要求。ZeroLatency 以 OpenH264 为对照时，使用 `mac-dev3`、四线程和四切片，有 31/35 段素材同时通过速度和画质检查，七段连续长片全部通过。详见 [Mac 结果](crates/wmedia_bench/research/video/enc/mac/acceptance.md)。
 
-在 Windows 上，最近一次用全部 22 段素材实测的 Recording 版本与 x264 medium 相比，同等 PSNR、SSIM、VMAF 下码率中位数分别低 7.4%、4.7% 和 8.7%，22 段素材全部快 10% 以上。那个版本使用较早的策略。现在所有平台默认使用 `mac-dev4`，在 Windows 上只测了四段素材：Live 和 ZeroLatency 四段画质全部达标，Recording 三段达标，桌面内容的 SSIM 没有达标。详见 [Recording](crates/wmedia_bench/research/video/enc/windows/recording.md#在-windows-上打开-mac-dev4) 以及 [Live 和 ZeroLatency](crates/wmedia_bench/research/video/enc/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) 的结果。
+在 Windows 上，最近一次用全部 22 段素材实测的 Recording 版本与 x264 medium 相比，同等 PSNR、SSIM、VMAF 下码率中位数分别低 7.4%、4.7% 和 8.7%，22 段素材全部快 10% 以上。那个版本使用较早的策略。现在所有平台默认使用 `mac-dev4`，在 Windows 上只测了四段素材：Live 四段画质全部达标，ZeroLatency 在旧的 OpenH264 2.6.0 对照下四段达标，Recording 三段达标，桌面内容的 SSIM 没有达标。详见 [Recording](crates/wmedia_bench/research/video/enc/windows/recording.md#在-windows-上打开-mac-dev4) 以及 [Live 和 ZeroLatency](crates/wmedia_bench/research/video/enc/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4) 的结果。
 
 [研究笔记](crates/wmedia_bench/research/README.md)记录了试过哪些思路、效果如何，以及哪些没有采用。
 
@@ -569,8 +569,8 @@ P1 轻量审查确认正确性、架构边界与已知风险。保留 P1 作为�
 | P2.4.2 | x86_64 AVX2 | 对相同内核验证特性检测、逐位一致和实际编码收益 |
 | P2.4.3 | wasm32 simd128 | 保留可移植构建，对比两种构建的输出与执行时间 |
 | P2.4.4 | 跨架构复审 | 复核标量回退、指令集选择、码流和真实素材性能 |
-| P2.5 | 零帧延迟的 High profile 探索 | 保留原 x264 veryfast + zerolatency 作为历史回归实验 |
-| P2.6 | 按 §4.1 固定三条主线的基线 | 保留 OpenH264、x264 veryfast VBV、x264 medium CRF 及各自的四档测试 |
+| P2.5 | 零帧延迟的 High profile 探索 | WebRTC 保留 Constrained Baseline，单独评测 High |
+| P2.6 | 按 §4.1 固定四组基线 | 使用 OpenH264、x264 veryfast + zerolatency、veryfast VBV、medium CRF 及各自的四档测试 |
 | P2.7 | 低分辨率前视与 MB-tree | 估计块级帧内、帧间成本及运动，沿参考依赖反向传播重要性。与空间 AQ 联合分配 QP，保留帧间重要性差异，验证场景切换、强制 IDR、降码率、VBV 重试和排空 |
 | P2.8 | 分层率失真优化（RDO） | SAD、SATD 初筛后比较重建失真和 CABAC 估算比特数。隔离候选的系数、重建和熵状态，只提交胜出者 |
 | P2.9 | 扩展预测与自适应 GOP | 补齐帧内方向和 Intra16×16，评估 B 帧分块、Direct、加权预测、多参考帧、自适应 B 帧数量及分层 GOP |

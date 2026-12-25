@@ -29,6 +29,31 @@ class ScorecardTests(unittest.TestCase):
                                self.first, self.repeat, processes, self.delay)
         return dict(zip(scorecard.FIELDS, row, strict=True))
 
+    def test_zero_requires_matching_profile_and_control(self):
+        first = {("zero", c, p): r for (_, c, p), r in self.first.items()}
+        processes = [[dict(mode=m, clip=c, point=p, side="wmedia", late=0) for m, c, p in first]] * 2
+
+        def result(rows):
+            out, = scorecard.score(["zero"], {"demo": self.meta}, rows, [dict(self.curve, mode="zero")],
+                                   first, first, processes)
+            return dict(zip(scorecard.FIELDS, out, strict=True))
+
+        for tag, profile in [("x264/auto/8/8/0/" + "a"*64, "high"), ("openh264/auto/4/4/0", "baseline")]:
+            rows = [dict(r, mode="zero", execution=(tag if r["side"] == "reference"
+                                                    else f"wmedia/8/8/0/{profile}") + "/gop60") for r in self.quality]
+            scored = result(rows)
+            self.assertEqual((scored["profile"], scored["control"], scored["passed"]), (profile, tag.split("/")[0], 1))
+            legacy = [dict(r, execution=r["execution"].replace(f"/{profile}/", "/")) for r in rows]
+            self.assertEqual(result(legacy)["status"], "COMPARISON_ONLY")
+            with self.assertRaisesRegex(ValueError, "mixed ZeroLatency profiles"):
+                result([legacy[0], *rows[1:]])
+            wrong = "baseline" if profile == "high" else "high"
+            with self.assertRaisesRegex(ValueError, "profile and control"):
+                result([dict(r, execution=r["execution"].replace(profile, wrong)) for r in rows])
+        self.assertEqual(result([dict(r, mode="zero") for r in self.quality])["control"], "openh264")
+        with self.assertRaisesRegex(ValueError, "mixed ZeroLatency"):
+            result(rows + [dict(rows[1], clip="other", execution="x264/auto/8/8/0/" + "a"*64 + "/gop60")])
+
     def test_delay_is_a_separate_pointwise_requirement(self):
         self.delay[self.key] = (12, 12)
         self.assertEqual(self.result()["passed"], 1)

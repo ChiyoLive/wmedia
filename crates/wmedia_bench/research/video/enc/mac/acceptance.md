@@ -37,7 +37,7 @@ The first Live run lost 2.1% to 3.9% on Screen 720, Screen 1080, RWBY and We Are
 * The median Live bit rate is 0.996 of the previous one at the same target. The median PSNR at the same target rises by 0.04 dB. Ducks at 8 Mbps has the largest drop with −0.36 dB at 0.89 of the previous rate.
 * A Live packet follows its input by at most 12 frames. x264 needs 27 or 28 on the six clips probed.
 
-ZeroLatency streams are bit-identical to the previous version with the same options.
+The original ZeroLatency Baseline streams were bit-identical to the previous version with the same options. These measurements predate the High default.
 
 ### Slice balance on Motorcycle and Zero AD
 
@@ -71,7 +71,7 @@ How to check it on Windows is described in [Windows Recording](../windows/record
 
 ## History
 
-Every row used the protocol of its time, so compare rows only roughly. "Main" is the set of 31 regression and development clips. The table counts clips whose three BD-rates are all at most +10%, without the speed gate.
+Every row used the protocol of its time. Historical ZeroLatency pass counts use OpenH264 and cannot establish a pass against x264 zerolatency. "Main" is the set of 31 regression and development clips. The table counts clips whose three BD-rates are all at most +10%, without the speed gate.
 
 | Version | ZeroLatency | Live | Recording | What was new |
 |---|---:|---:|---:|---|
