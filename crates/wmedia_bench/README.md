@@ -59,9 +59,10 @@ If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.
 
 | Track | Reference | Reference lookahead | Longest GOP |
 |---|---|---:|---:|
-| `zero` | OpenH264 2.7.0 | 0 | 2 s |
-| `live` | x264 veryfast | 10 | 2 s |
-| `recording` | x264 medium | 40 | 4 s |
+| `zero` (`--profile baseline`) | OpenH264 2.7.0 (Constrained Baseline) | 0 | 2 s |
+| `zero` (`--profile high`, default) | x264 veryfast `--tune zerolatency` (High, 1 s VBV) | 0 | 2 s |
+| `live` (default `high`) | x264 veryfast | 10 | 2 s |
+| `recording` (default `high`) | x264 medium | 40 | 4 s |
 
 Every point needs at least 90% of the reference throughput on the same machine. Every clip needs a BD-rate of at most +10% on PSNR, SSIM and VMAF separately. `tools/video/enc/scorecard.py` applies the [quality rules](research/video/enc/protocols/tracks_protocol.md#quality-decisions), including the comparison point by point when a reference curve is unusable. Follow the [complete development comparison](research/video/enc/protocols/tracks_protocol.md#complete-a-development-comparison) for the order of the commands.
 

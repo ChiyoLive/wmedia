@@ -131,9 +131,10 @@ flowchart TD
 
 | 场景 | 唯一对照 | 帧策略 | GOP 上限 |
 |---|---|---|---|
-| ZeroLatency | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，当帧返回 | 2 秒 |
-| Live | x264 veryfast，High，受 VBV 约束 | 对齐 10 帧前视。包含重排的出包延迟按帧数计，不超过同工况的 x264 veryfast | 2 秒 |
-| Recording | x264 medium，High，CRF | 对齐 40 帧前视。更长前视单列为实验 | 4 秒 |
+| ZeroLatency（`Profile::Baseline`） | OpenH264 2.7.0，实时相机、中等复杂度、Constrained Baseline，按码率控制 | 无前视或重排，当帧返回（WebRTC 兼容回退） | 2 秒 |
+| ZeroLatency（`Profile::High`，默认） | x264 veryfast，`--tune zerolatency`，Constrained High（`640cXX`，VUI `max_num_reorder_frames = 0`），1 秒 VBV | 无前视或重排，当帧返回 | 2 秒 |
+| Live（`Profile::High`，默认） | x264 veryfast，High，受 VBV 约束 | 对齐 10 帧前视。包含重排的出包延迟按帧数计，不超过同工况的 x264 veryfast | 2 秒 |
+| Recording（`Profile::High`，默认） | x264 medium，High，CRF | 对齐 40 帧前视。更长前视单列为实验 | 4 秒 |
 
 按输入的精确帧率计算 IDR 间隔上限，向下取整到整帧。60 fps 时，直播和录制上限分别为 120 帧和 240 帧。遇到场景切换可以提前插入 IDR。
 

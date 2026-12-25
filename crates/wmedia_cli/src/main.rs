@@ -54,6 +54,8 @@ fn encode(
         .ok_or("frame rate cannot represent the keyframe interval")?;
     let preset = if args.game_detail() {
         "mac-dev4 (tune game)"
+    } else if matches!(args.profile(), Some(wmedia::h264_enc::Profile::Baseline)) {
+        "mac-dev4 (baseline)"
     } else {
         "mac-dev4"
     };

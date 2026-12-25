@@ -100,8 +100,10 @@ pub(super) fn track(args: Track) -> Result<()> {
     if ip && preset != "modes" {
         return Err("single-slice I/P diagnostics require the modes tool set".into());
     }
-    if matches!(mode, Mode::Zero | Mode::IpBase) {
+    if matches!(mode, Mode::IpBase) || (mode == Mode::Zero && !rdo) {
         profile = Profile::Baseline;
+    } else if mode == Mode::Zero && rdo {
+        profile = Profile::High;
     }
     let track = match mode {
         Mode::Zero | Mode::IpBase | Mode::IpHigh => EncodingMode::ZeroLatency,

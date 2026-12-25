@@ -6,13 +6,19 @@ use std::{
     path::{Path, PathBuf},
 };
 use wmedia::core::ColorTags;
-use wmedia::h264_enc::{EncodingMode, RateControl};
+use wmedia::h264_enc::{EncodingMode, Profile, RateControl};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Mode {
     Recording,
     Live,
     Zero,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliProfile {
+    High,
+    Baseline,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -50,6 +56,9 @@ pub struct Args {
     /// Maximum keyframe interval is 4 seconds for recording and 2 for live/zero
     #[arg(long, value_enum, default_value_t = Mode::Recording)]
     mode: Mode,
+    /// H.264 profile (default high; baseline is supported only with --mode zero)
+    #[arg(long, value_enum)]
+    profile: Option<CliProfile>,
     /// Maximum slices and workers per picture. More slices can change quality
     #[arg(long, default_value_t = 4, value_parser = value_parser!(u8).range(1..=16))]
     pub slices: u8,
@@ -96,6 +105,13 @@ impl Args {
         Some(ColorTags {
             full_range: self.full_range,
             ..tags
+        })
+    }
+
+    pub fn profile(&self) -> Option<Profile> {
+        self.profile.map(|p| match p {
+            CliProfile::High => Profile::High,
+            CliProfile::Baseline => Profile::Baseline,
         })
     }
 
@@ -160,6 +176,9 @@ pub fn parse() -> std::io::Result<Option<Args>> {
         || args.duration.is_some_and(|x| !x.is_finite() || x <= 0.)
     {
         invalid("expected nonnegative start and positive duration in seconds");
+    }
+    if matches!(args.profile, Some(CliProfile::Baseline)) && !matches!(args.mode, Mode::Zero) {
+        invalid("--profile baseline requires --mode zero");
     }
     if matches!(args.mode, Mode::Recording) {
         if args.bitrate.is_some() {

@@ -131,9 +131,10 @@ The [downstream test crate](tests/external_codec) depends only on core. The [int
 
 | Mode | Reference | Frame policy | Max GOP |
 |---|---|---|---|
-| ZeroLatency | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Immediate output, no lookahead or reordering | 2 s |
-| Live | x264 veryfast, High, VBV constrained | Match the 10-frame lookahead. Packet delay in frames must stay within the matching x264 veryfast run, including reordering | 2 s |
-| Recording | x264 medium, High, CRF | Match the 40-frame lookahead. Report longer windows separately as experiments | 4 s |
+| ZeroLatency (`Profile::Baseline`) | OpenH264 2.7.0, real-time camera, medium complexity, Constrained Baseline, bitrate control | Immediate output, no lookahead or reordering (WebRTC fallback) | 2 s |
+| ZeroLatency (`Profile::High`, default) | x264 veryfast, `--tune zerolatency`, Constrained High (`640cXX`, VUI `max_num_reorder_frames = 0`), 1 s VBV | Immediate output, no lookahead or reordering | 2 s |
+| Live (`Profile::High`, default) | x264 veryfast, High, VBV constrained | Match the 10-frame lookahead. Packet delay in frames must stay within the matching x264 veryfast run, including reordering | 2 s |
+| Recording (`Profile::High`, default) | x264 medium, High, CRF | Match the 40-frame lookahead. Report longer windows separately as experiments | 4 s |
 
 Compute the maximum IDR spacing from the exact input rate and round down to a whole frame. At 60 fps the streaming modes allow 120 frames and Recording allows 240. Scene changes can trigger earlier IDRs.
 

@@ -638,8 +638,14 @@ fn rdo_requires_buffered_high_mode_decision_and_survives_reset() {
             .is_err()
     );
     let mut enc = create(true);
-    assert!(enc.change(|c| c.tools.rdo = true).is_err());
-    assert!(enc.change(|c| c.tools.directional_intra = true).is_err());
+    // High profile now permits RDO and directional intra in ZeroLatency too.
+    assert!(enc.change(|c| c.tools.rdo = true).is_ok());
+    assert!(enc.change(|c| c.tools.directional_intra = true).is_ok());
+    enc.change(|c| {
+        c.tools.rdo = false;
+        c.tools.directional_intra = false;
+    })
+    .unwrap();
     let mut pool = FramePool::new(size(), 1).unwrap();
     let input = textured(&mut pool, 40);
     let run = |e: &mut H264Encoder| {

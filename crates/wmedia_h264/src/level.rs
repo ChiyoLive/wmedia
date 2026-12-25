@@ -191,9 +191,15 @@ impl Sps {
     /// VCL bitrate ceiling of the signalled profile and level, in bits per
     /// second. `None` for combinations that [Self::select_level] never sets.
     pub fn max_bitrate(&self) -> Option<u32> {
+        // Constrained High (0x0c) shares High's level bitrate limits.
+        let constraints = if self.profile == 100 && self.constraints == 0x0c {
+            0
+        } else {
+            self.constraints
+        };
         let level = LEVELS
             .iter()
-            .find(|l| l.signalling(self.profile) == (self.constraints, self.level))?;
+            .find(|l| l.signalling(self.profile) == (constraints, self.level))?;
         known(self.profile).then(|| level.max_bitrate(self.profile))
     }
 }
