@@ -13,7 +13,7 @@ What we tried in order to make the codecs faster or their output better, what wo
 | [video/enc/protocols](video/enc/protocols/) | How to measure and what counts as a pass | English |
 | [video/enc/common](video/enc/common/) | Encoding ideas that apply to every platform | English |
 | [video/enc/mac](video/enc/mac/) | NEON kernels, threads and results on Apple Silicon | English |
-| [video/enc/windows](video/enc/windows/) | AVX2 kernels, CPU scheduling, PGO and results on Windows | Chinese |
+| [video/enc/windows](video/enc/windows/) | AVX2 kernels, CPU scheduling, PGO, NVENC and results on Windows. [Every record](video/enc/results.csv) of the GPU encoders | Chinese |
 | [video/enc/gte](video/enc/gte/) | The Geometric Tensor Encoder research line | English |
 
 ### Audio
@@ -46,6 +46,7 @@ What we tried in order to make the codecs faster or their output better, what wo
 - [Kernels](video/enc/windows/kernels.md): AVX2, deblocking, CABAC
 - [Scheduling](video/enc/windows/scheduling.md): choice of cores, input pipeline, number of slices
 - [PGO](video/enc/windows/pgo.md): profile-guided builds
+- [NVENC](video/enc/windows/nvenc.md): speed and delay next to FFmpeg, and why Direct3D 12 is slower
 
 ### Video: research and protocols
 
@@ -60,7 +61,7 @@ What we tried in order to make the codecs faster or their output better, what wo
 2. **One note per topic.** Add a new experiment to the note that already covers the topic. Do not create a file or folder per round, date or version.
 3. **Say five things about each experiment.** What problem it addresses, the idea, the result, whether we use it, and why. Keep failed experiments. They stop us from trying the same thing twice.
 4. **Do not rely on commit hashes.** Pull requests are squash-merged, so branch commits disappear. Write "the version before the frame pipeline" instead. Name the option or preset if there is one.
-5. **Keep little data.** Write the key numbers into the text. Commit a CSV only if it supports a current conclusion, and keep only the latest acceptance data per platform. `video/dec/results.csv` is the exception. It keeps all records to show the trend. Raw logs and intermediate tables stay on your machine. Replace old numbers when a new acceptance run succeeds them, and move one summary row to the history.
+5. **Keep little data.** Write the key numbers into the text. Commit a CSV only if it supports a current conclusion, and keep only the latest acceptance data per platform. `video/dec/results.csv` and `video/enc/results.csv` are the exceptions. They keep all records to show the trend. Raw logs and intermediate tables stay on your machine. Replace old numbers when a new acceptance run succeeds them, and move one summary row to the history.
 6. **Use underscores in file names**, as in `motion_search.md`.
 
 Name the machine and the reference encoder for every speed or quality number. A result from one platform says nothing about the other until it is measured there.
