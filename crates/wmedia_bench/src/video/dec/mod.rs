@@ -10,11 +10,12 @@ use std::{
     error::Error,
     fs::File,
     io::{self, BufWriter, Read, Write},
+    num::NonZeroU32,
     ops::ControlFlow,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, mpsc},
     task::{Wake, Waker},
-    thread::Thread,
+    thread::{self, Thread},
     time::{Duration, Instant},
 };
 use wmedia_core::{
@@ -119,6 +120,39 @@ impl Wake for Unpark {
     }
 }
 
+/// Packets of a live source, one after each interval.
+struct Pace {
+    interval: Duration,
+    /// When the first packet was due.
+    first: Option<Instant>,
+    /// Wakes the thread of the player at these times. Parking with a timeout
+    /// would be late by up to 16 ms on Windows.
+    alarm: mpsc::Sender<Instant>,
+}
+
+impl Pace {
+    /// For the calling thread.
+    fn new(fps: NonZeroU32) -> Self {
+        let player = thread::current();
+        let (alarm, times) = mpsc::channel::<Instant>();
+        thread::spawn(move || {
+            for time in times {
+                thread::sleep(time.saturating_duration_since(Instant::now()));
+                player.unpark();
+            }
+        });
+        Self {
+            interval: Duration::from_secs(1) / fps.get(),
+            first: None,
+            alarm,
+        }
+    }
+
+    fn due(&mut self, packet: usize) -> Instant {
+        *self.first.get_or_insert_with(Instant::now) + self.interval * packet as u32
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Report {
     frames: usize,
@@ -127,7 +161,8 @@ pub(super) struct Report {
     /// Most packets that the decoder took after that of a picture, before it
     /// returned the picture.
     delay: usize,
-    /// From submitting a packet to receiving its picture, sorted.
+    /// From submitting a packet, or from when it was due, to receiving its
+    /// picture, sorted.
     latency: Vec<Duration>,
     /// From opening the decoder to the first picture.
     first_frame: Duration,
@@ -157,8 +192,10 @@ impl Report {
         eprintln!("seconds={:.6}", self.elapsed.as_secs_f64());
         eprintln!("first_frame_ms={:.3}", self.first_frame.as_secs_f64() * 1e3);
         eprintln!("delay_packets={}", self.delay);
-        eprintln!("latency_p95_ms={:.3}", percentile(&self.latency, 95));
-        eprintln!("latency_p99_ms={:.3}", percentile(&self.latency, 99));
+        for percent in [50, 95, 99] {
+            let value = percentile(&self.latency, percent);
+            eprintln!("latency_p{percent}_ms={value:.3}");
+        }
         if let Some(feature) = &self.unsupported {
             eprintln!("unsupported={feature}");
         }
@@ -170,6 +207,7 @@ pub(super) struct Player<C: Codec> {
     decoder: C::Decoder,
     stream: Arc<StreamDesc<Video>>,
     submitted: Vec<Instant>,
+    pace: Option<Pace>,
     report: Report,
 }
 
@@ -177,7 +215,7 @@ impl<C: Codec> Player<C> {
     pub(super) fn new(codec: &C, threads: usize) -> Result<Self> {
         let start = Instant::now();
         let mut decoder = codec.open(threads)?;
-        decoder.set_waker(&Waker::from(Arc::new(Unpark(std::thread::current()))));
+        decoder.set_waker(&Waker::from(Arc::new(Unpark(thread::current()))));
         Ok(Self {
             start,
             decoder,
@@ -189,6 +227,7 @@ impl<C: Codec> Player<C> {
                 time_base: TimeBase::new(1, 60).ok_or("time base")?,
             }),
             submitted: Vec::new(),
+            pace: None,
             report: Report::default(),
         })
     }
@@ -205,8 +244,8 @@ impl<C: Codec> Player<C> {
         }
     }
 
-    /// Decode all packets as fast as possible. `failed` gets the errors of
-    /// single packets and may end it early.
+    /// Decode all packets, as fast as possible without a pace. `failed` gets
+    /// the errors of single packets and may end it early.
     pub(super) fn play(
         &mut self,
         packets: impl IntoIterator<Item = Result<Bytes>>,
@@ -241,7 +280,19 @@ impl<C: Codec> Player<C> {
                     finished = true;
                     continue;
                 };
-                let now = Instant::now();
+                let mut now = Instant::now();
+                if let Some(pace) = &mut self.pace {
+                    let due = pace.due(self.submitted.len());
+                    if now < due {
+                        waiting = Some(packet);
+                        pace.alarm.send(due)?;
+                        // A finished picture also ends this.
+                        thread::park();
+                        continue;
+                    }
+                    // A late packet counts from when it was due.
+                    now = due;
+                }
                 match self.decoder.send(packet) {
                     Err(SubmitError::Full(packet)) if pending => waiting = Some(packet),
                     result => {
@@ -264,7 +315,7 @@ impl<C: Codec> Player<C> {
             if !pending {
                 return Err("the decoder did not drain".into());
             }
-            std::thread::park();
+            thread::park();
         }
     }
 
@@ -279,9 +330,11 @@ fn decode<C: Codec>(
     codec: &mut C,
     path: &Path,
     threads: usize,
+    pace: Option<NonZeroU32>,
     mut picture: impl FnMut(&mut C, &<C::Decoder as Decoder>::Frame) -> Result<()>,
 ) -> Result<Report> {
     let mut player = Player::<C>::new(codec, threads)?;
+    player.pace = pace.map(Pace::new);
     let packets = C::packets(path)?.map(|data| Ok(data?));
     let picture = |frame: &_| picture(codec, frame);
     player.play(packets, picture, |report, error| {
@@ -321,7 +374,7 @@ fn compare<C: Codec>(
     let mut expected = File::open(pictures)?;
     let (mut a, mut b) = (Vec::new(), Vec::new());
     let mut count = 0;
-    let report = decode(codec, stream, threads, |codec, frame| {
+    let report = decode(codec, stream, threads, None, |codec, frame| {
         a.clear();
         codec.write(frame, &mut a)?;
         b.resize(a.len(), 0);
@@ -387,6 +440,10 @@ pub enum Command {
         /// Write the pictures to this file, or to stdout for "-"
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Send so many packets per second like a live source, instead of as
+        /// fast as possible
+        #[arg(long, value_name = "FPS")]
+        pace: Option<NonZeroU32>,
     },
     /// Compare all pictures with those of another decoder
     Compare {
@@ -436,10 +493,12 @@ fn run<C: Codec>(mut codec: C, command: Command) -> Result<()> {
         Command::Run {
             input,
             output: None,
-        } => decode(codec, &input.stream, input.threads, |_, _| Ok(()))?,
+            pace,
+        } => decode(codec, &input.stream, input.threads, pace, |_, _| Ok(()))?,
         Command::Run {
             input,
             output: Some(output),
+            pace,
         } => {
             let mut output: BufWriter<Box<dyn Write>> =
                 BufWriter::new(if output.as_os_str() == "-" {
@@ -447,7 +506,7 @@ fn run<C: Codec>(mut codec: C, command: Command) -> Result<()> {
                 } else {
                     Box::new(File::create(output)?)
                 });
-            let report = decode(codec, &input.stream, input.threads, |codec, frame| {
+            let report = decode(codec, &input.stream, input.threads, pace, |codec, frame| {
                 codec.write(frame, &mut output)
             })?;
             output.flush()?;
@@ -465,6 +524,18 @@ fn run<C: Codec>(mut codec: C, command: Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_packets_are_due_at_a_fixed_rate() {
+        let mut pace = Pace::new(NonZeroU32::new(100).unwrap());
+        let first = pace.due(0);
+        let due = pace.due(3);
+        assert_eq!(due - first, Duration::from_millis(30));
+        pace.alarm.send(due).unwrap();
+        while Instant::now() < due {
+            thread::park();
+        }
+    }
 
     #[test]
     fn differences_name_plane_and_position() {

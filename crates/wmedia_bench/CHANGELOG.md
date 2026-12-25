@@ -2,6 +2,13 @@
 
 Changes that break commands, file formats or measuring rules of this harness. It is a private tool without compatibility code, so everybody uses the latest version. Rebuild an older encoder with the current harness when you compare against it.
 
+## 2026-12-26
+
+- `decode.py speed` measures software with several threads as it does a GPU, from two lengths of each stream. The software records of the old rule are gone, because the time to start made us look up to nine points faster next to FFmpeg.
+- `decode.py speed` waits until other programs are quiet, repeats disturbed runs and saves each point when it is done.
+- `decode.py report` shows the last record of every backend. Before, a record of a GPU hid the software.
+- New metrics `live_p50`, `live_p95` and `live_p99`, and the option `--pace FPS` of `wmedia_bench dec h264 run`.
+
 ## 2026-12-25
 
 - New command `wmedia_bench enc h264 run` and new tool `tools/video/enc/encode.py` for the software encoder and NVENC, with the actions `check`, `speed`, `quality` and `report`.

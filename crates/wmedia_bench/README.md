@@ -30,25 +30,28 @@ D=crates/wmedia_bench/tools/video/dec/decode.py
 python3 "$D" check                           # every sample of every stream, half a minute
 python3 "$D" check --damage 7                # damaged copies may not crash or hang
 python3 "$D" speed --threads 1,8 --rounds 1  # a quick look
-python3 "$D" speed --save                    # all points, five minutes, append to the results
+python3 "$D" speed --save                    # all points, 20 minutes on a quiet machine, append to the results
 python3 "$D" check --backend d3d12           # the same for a GPU, also d3d11. Windows only
-python3 "$D" speed --backend d3d12 --save    # next to FFmpeg with the same interface, two minutes
-python3 "$D" report                          # the last record and what became slower
+python3 "$D" speed --backend d3d12 --save    # next to FFmpeg with the same interface, four minutes
+python3 "$D" report                          # the last record of each backend and what became slower
 ```
 
 - **Correctness comes first.** `speed` starts with `check` and stops if a sample is wrong. A stream with a feature outside our decoder must be refused by name.
 - **Compare ratios, not frames per second.** Both programs run on the same machine, in alternating order, and each value is the median of the rounds. `report` fails when the speed relative to FFmpeg drops by more than 5% from the last record of the same point, which is a stream, backend and thread count on one processor. Repeat such a measurement, then explain or fix it.
 - **The goal is 90% of FFmpeg's speed**, as for the encoders. It does not block a change yet.
-- **On a GPU** the pictures of both programs stay in its memory. Each round decodes a stream once and five times in a row. `fps` and `cpu` come from the difference between the two, because creating a decoder takes as long as many pictures and the two programs start their clocks at different points. The goal is the same speed, because both wait for the same hardware.
+- **Starting does not count.** Each round decodes a stream once and five times in a row. `fps` and `cpu` come from the difference between the two. With many threads a stream takes half a second, so the start would move the ratio by up to ten points, and on a GPU creating a decoder takes as long as many pictures. Only one software thread decodes each stream just once. That takes seconds, so the start hardly matters.
+- **Other programs.** A run counts only while they use less than one core in eight. The tool waits for that, repeats a disturbed run without looking at its speed, and gives up after ten in a row. With `--save` each finished point is kept. Choose the missing ones with `--stream` and `--threads`.
+- **On a GPU** the pictures of both programs stay in its memory. The goal is the same speed, because both wait for the same hardware.
 - **Records.** [results.csv](research/video/dec/results.csv) has one metric per row, so new metrics need no new column. `--save` wants a clean working tree. Take a record when the speed of a decoder changes or before a release, not for every pull request.
 
 | Metric | Meaning |
 |---|---|
-| `fps` | Pictures per second while decoding, without starting the process. On a GPU also without creating the decoder. Nothing is written |
-| `cpu` | CPU time of the whole process per picture. On a GPU without starting and ending it, and rough, because the CPU time to start varies by hundreds of milliseconds |
+| `fps` | Pictures per second while decoding, without starting the process. Except with one software thread also without creating the decoder. Nothing is written |
+| `cpu` | CPU time per picture. With one software thread it contains starting and ending the process. On a GPU it is rough, because the CPU time to start varies by hundreds of milliseconds |
 | `memory` | Peak memory of the whole process. The input is read as it is needed |
 | `delay` | Most packets that went in after the one of a picture before it came out. Includes reordering |
 | `latency_p95`, `latency_p99` | From submitting a packet to receiving its picture when packets arrive as fast as possible |
+| `live_p50`, `live_p95`, `live_p99` | The same when 60 packets arrive per second, as from a live source. A late packet counts from when it was due. Measured with eight software threads and on a GPU. FFmpeg has no such number, so compare it with earlier records |
 | `first_frame` | From opening our decoder to receiving the first picture. The device is there before. FFmpeg has no such number, so compare it with earlier records |
 
 If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.yuv` names the first wrong sample.
