@@ -35,6 +35,24 @@ Live and Recording trace how much each block is reused by later pictures and low
 - **Idea:** Weight local and inherited demand by 8×8 contrast and use 2.5 steps per doubling. Live counts 87% of the demand.
 - **Status:** Adopted in both modes. Live falls back to the plain logarithmic scale while the lookahead window hardly changes (mean compensated error below 0.3). Without that exception, near-static clips such as RWBY and the screen captures lost 2% to 4%.
 
+### Smooth the Live anchor map on active material
+
+The short visibility window can give adjacent 16×16 blocks sharply different offsets. Average the raw map once using half the centre and one eighth from each direct neighbour. Round both signs symmetrically and replicate edges. The pass stores one row and uses the existing motion error. Skip it below a mean error of 0.5 per reduced luma sample to keep a small update from affecting static neighbours. Giving flat blocks extra colocated credit as well raised the screen VMAF BD-rate by 2% to 3% in the initial subsampled check.
+
+On Windows against `94e1b70`, four-point Live ABR tests used eight workers, eight slices and a one-second buffer. Each locked 120-frame input ran at 60 fps. Targets were 1, 2, 4 and 8 Mbps at 720p and twice those rates at 1080p. The curves use measured Annex B bytes and every reconstructed frame.
+
+| Input | VMAF BD-rate | SSIM dB BD-rate | PSNR BD-rate |
+|---|---:|---:|---:|
+| camera720 | −0.84% | −0.64% | −0.70% |
+| camera1080 | −1.37% | −1.01% | −1.04% |
+| game720 | −0.38% | −0.29% | −0.51% |
+| game1080 | −1.37% | −0.36% | −0.94% |
+| screen720 and screen1080 | 0% | 0% | 0% |
+
+Both screen streams stayed byte-identical at all four rates. The lowest game720 point lost 0.50 VMAF while spending 0.69% fewer bits. The FFmpeg decode of camera720 at 2 Mbps matched the encoder reconstruction on every plane.
+
+With a 375 ms buffer at 180 kbps, smoothing increased retries from 5 to 16 on 42 frames of 640×360 `testsrc2` at 30000/1001 fps. Limit the pass to Live ABR with RDO, at least one second of VBV capacity, no separate peak limit and no search deadline. All 18 short-buffer and peak-limited controls then matched the original bytes and retry counts.
+
 ### What the lookahead contributes
 
 Removing one part at a time from Recording showed that the motion hints matter as much as the QP map. Without the QP map SSIM got 5.3% worse, without the whole path 7.6%. The gain varies widely: CDEF Dance lost 18%, while Camera 1080 gained 0.7% without the map.

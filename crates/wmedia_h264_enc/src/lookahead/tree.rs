@@ -813,6 +813,7 @@ pub(super) struct Allocation {
     model: TemporalModel,
     thresholds: [u16; 3],
     long_window: bool,
+    pub(super) smooth_live: bool,
     noise: u32,
 }
 
@@ -829,6 +830,7 @@ impl Allocation {
             thresholds: policy.dependency_thresholds,
             long_window: policy.temporal_model != TemporalModel::Thresholds
                 && mode == super::EncodingMode::Recording,
+            smooth_live: false,
             noise: 0,
         }
     }
@@ -1275,8 +1277,14 @@ impl Tree {
                         [visibility.weight(j), allocation.demand()],
                     );
                 }
-                if allocation.long_window {
-                    smooth_offsets(offsets, cols, &mut self.above);
+                // In Live, avoid spreading a local change into a nearly
+                // static background. Reuse the compensated window error.
+                if allocation.long_window
+                    || (allocation.smooth_live
+                        && allocation.model == TemporalModel::Visibility
+                        && error >= 0.5)
+                {
+                    smooth_offsets(offsets, cols, &mut self.above, allocation.long_window);
                 }
             }
         }
@@ -1286,7 +1294,7 @@ impl Tree {
 /// One pass over the raw temporal offsets. Use the four original
 /// neighbours of each block, replicating the edges. Retain
 /// just one row of input as the output overwrites it.
-fn smooth_offsets(values: &mut [i8], cols: usize, above: &mut Vec<i8>) {
+fn smooth_offsets(values: &mut [i8], cols: usize, above: &mut Vec<i8>, long_window: bool) {
     debug_assert!(cols > 0 && values.len().is_multiple_of(cols));
     above.clear();
     above.extend_from_slice(&values[..cols]);
@@ -1298,10 +1306,11 @@ fn smooth_offsets(values: &mut [i8], cols: usize, above: &mut Vec<i8>) {
             let centre = row[x];
             let right = row.get(x + 1).copied().unwrap_or(centre);
             let below = next.get(x).copied().unwrap_or(centre);
-            // Each raw offset is in −12..=0. Round halves away from
-            // zero and preserve a constant map, including at corners.
+            // Visibility offsets span −15..=3. Preserve both signs in
+            // Live and retain the existing rounding bias in Recording.
             let sum = 4 * centre + left + right + above[x] + below;
-            row[x] = (sum - 4) / 8;
+            let bias = if !long_window && sum > 0 { 4 } else { -4 };
+            row[x] = (sum + bias) / 8;
             above[x] = centre;
             left = centre;
         }
@@ -2874,7 +2883,7 @@ fn smoothing_uses_unmodified_neighbours_and_replicates_edges() {
             let n = cols * rows;
             let raw: Vec<i8> = (0..n).map(|i| -((i * 5 % 13) as i8)).collect();
             let mut result = raw.clone();
-            smooth_offsets(&mut result, cols, &mut above);
+            smooth_offsets(&mut result, cols, &mut above, true);
             for (i, &v) in result.iter().enumerate() {
                 let (x, y) = (i % cols, i / cols);
                 let sample = |x, y| f64::from(raw[y * cols + x]);
@@ -2887,8 +2896,25 @@ fn smoothing_uses_unmodified_neighbours_and_replicates_edges() {
                 assert_eq!(v, avg.round() as i8);
             }
             result.fill(-12);
-            smooth_offsets(&mut result, cols, &mut above);
+            smooth_offsets(&mut result, cols, &mut above, true);
             assert_eq!(result, vec![-12; n]);
         }
+    }
+}
+
+#[test]
+fn live_smoothing_keeps_constant_offsets_and_rounds_halves_away_from_zero() {
+    let mut above = Vec::new();
+    for offset in -15..=3 {
+        let mut field = [offset; 6];
+        smooth_offsets(&mut field, 3, &mut above, false);
+        assert_eq!(field, [offset; 6]);
+    }
+    // The centre carries half the weight. Use opposite signs in
+    // successive maps to check both directions of a half-step.
+    for sign in [-1, 1] {
+        let mut field = [0, 0, 0, 0, sign, 0, 0, 0, 0];
+        smooth_offsets(&mut field, 3, &mut above, false);
+        assert_eq!(field, [0, 0, 0, 0, sign, 0, 0, 0, 0]);
     }
 }

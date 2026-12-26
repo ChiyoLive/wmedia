@@ -902,6 +902,17 @@ impl H264Encoder {
         self.rdo == Some(EncodingMode::Live) && self.rate.is_abr()
     }
 
+    // Changes to reference quality can raise the retry cost under
+    // a tight VBV. Require room for one second at the applicable rate,
+    // including an update queued on the input about to be dispatched.
+    fn live_abr_headroom(&self, pending: Option<u32>) -> bool {
+        self.live_abr_rdo()
+            && self.config.search_budget.is_none()
+            && self.config.max_bitrate.is_none()
+            && matches!(self.rate.mode(), RateControl::Abr { bitrate, vbv_size }
+                if vbv_size >= pending.unwrap_or(bitrate))
+    }
+
     /// Submit a prepared input with the same ownership and backpressure
     /// rules as [Encoder::send]. Stale analysis is recomputed as needed.
     pub fn send_prepared(

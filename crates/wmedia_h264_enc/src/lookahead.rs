@@ -879,7 +879,8 @@ impl Lookahead {
     fn dispatch(&mut self, encoder: &mut H264Encoder) -> Result<crate::Dispatch, Error> {
         let head = self.queue.front().ok_or(Error::Internal)?;
         let policy = encoder.tuning;
-        let allocation = tree::Allocation::new(&policy, self.mode);
+        let mut allocation = tree::Allocation::new(&policy, self.mode);
+        allocation.smooth_live = encoder.live_abr_headroom(head.rate);
         let origin = if self.tree.is_some() {
             allocation.origin(encoder.rate.is_crf())
         } else {
@@ -1676,6 +1677,33 @@ fn recording_checks_dim_cuts_and_rejects_preview_aliasing() {
     let grid = Preview::new(&c);
     assert!(old.layout_cut(Some(&old), &grid, &grid, None));
     assert!(!old.layout_cut(Some(&old), &grid, &grid, Some((&a, &c))));
+}
+
+#[test]
+fn live_headroom_uses_the_queued_rate_and_respects_a_second_bucket() {
+    let size = Video {
+        width: 320.try_into().unwrap(),
+        height: 180.try_into().unwrap(),
+    };
+    let time = wmedia_core::TimeBase::new(1, 60).unwrap();
+    let mut config = crate::H264Config::preset(
+        EncodingMode::Live,
+        crate::RateControl::Abr {
+            bitrate: 200_000,
+            vbv_size: 200_000,
+        },
+    );
+    let encoder = H264Encoder::new(config.clone(), size, time, time).unwrap();
+    assert!(encoder.live_abr_headroom(None));
+    assert!(encoder.live_abr_headroom(Some(100_000)));
+    assert!(!encoder.live_abr_headroom(Some(200_001)));
+    config.max_bitrate = Some(crate::Vbv {
+        bitrate: 300_000,
+        buffer_bits: 100_000,
+    });
+    let encoder = H264Encoder::new(config, size, time, time).unwrap();
+    assert!(!encoder.live_abr_headroom(None));
+    assert!(!encoder.live_abr_headroom(Some(100_000)));
 }
 
 #[test]
