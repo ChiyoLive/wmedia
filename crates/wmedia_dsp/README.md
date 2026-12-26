@@ -16,6 +16,8 @@ For interior 16×16 blocks, `axial_costs` on AVX2 and NEON scores 13 positions o
 
 `variance_16x16` computes integer population variance for adaptive quantization. It uses the Arm dot-product extension for full macroblocks. Partial blocks at cropped edges count only visible pixels.
 
+`quadrant_variance_q12` measures each 8×8 quadrant in raster order and scales its variance by 4096. Full 16×16 macroblocks use AVX2 or the Arm dot-product extension when available. Cropped blocks use visible samples only. Empty quadrants return zero.
+
 The `scaled_rms_16x16` kernel returns four integer costs in quadrant order. Each cost is the floor of 64 times the root mean square luma difference within an 8×8 block. NEON and AVX2 match the scalar integer square root. `sad_16x16` returns absolute differences summed over the same quadrants. The B search can reuse these four costs across whole and split predictions.
 
 On AVX2, `intra8_satd` computes the full 8×8 Hadamard spectrum once. Vertical and horizontal predictions each change a single frequency axis. A constant prediction changes only the DC coefficient. The three costs are rounded independently, as in three calls to `satd_8x8`.
