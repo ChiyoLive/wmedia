@@ -1108,9 +1108,12 @@ impl Lookahead {
         // Never exchange pictures across an IDR, flash, cut or rate step.
         if encoder.reordered
             && !encoder.rate.expects_repeat()
-            && encoder
-                .rate
-                .pair_allowed(policy.groups.pair_qp[usize::from(adaptive)])
+            && encoder.rate.pair_allowed(
+                policy.groups.pair_qp,
+                adaptive,
+                self.max_b,
+                policy.vbv_skip,
+            )
             && !idr
             && !flash
             && remaining > 0

@@ -484,13 +484,20 @@ impl Costs {
         [4096, 4871, 5793, 6889][usize::from(qp % 4)] << (qp / 4)
     }
 
-    fn observe(&mut self, p: &Pending, bytes: usize, skipped: bool) {
+    fn observe(&mut self, p: &Pending, bytes: usize, skipped: bool, peak: bool) {
         let Some(i) = p.input.job.cost_class() else {
             *self = Self::default();
             return;
         };
         for a in &mut self.age {
             *a = a.saturating_add(1);
+        }
+        // A relaxed P_Skip threshold can make this packet much smaller
+        // than an ordinary P at the same QP. With a peak limit, wait for
+        // a fresh sample before projecting credit past this class again.
+        if peak && p.min_skip_mse != 0 {
+            self.scaled[i] = 0;
+            return;
         }
         let sample = bytes as u64 * Self::scale(p.qp);
         self.scaled[i] = if self.scaled[i] == 0 {
@@ -700,7 +707,7 @@ impl Pipeline {
                     self.retry(rate, (p.qp + 4).min(51))?;
                     continue;
                 }
-                self.costs.observe(p, data.len(), skip);
+                self.costs.observe(p, data.len(), skip, rate.has_peak());
             }
             #[cfg(feature = "residual-stats")]
             {

@@ -67,6 +67,15 @@ impl Peak {
         }
     }
 
+    // A group can include a future anchor and up to three B pictures.
+    // Cap the headroom check at half the bucket for short peak windows.
+    fn covers_group(self, interval: TimeBase, max_b: usize) -> bool {
+        let (n, d) = interval.ratio();
+        self.credit * 2 >= u64::from(self.limit.buffer_bits)
+            || self.credit * u64::from(d)
+                >= u64::from(self.limit.bitrate) * u64::from(n) * (max_b as u64 + 1)
+    }
+
     // Debit an accepted packet and refill for one frame interval. Returns
     // the QP step that keeps the next pictures from running into the limit.
     fn commit(&mut self, bits: u64, interval: TimeBase) -> u8 {
@@ -280,6 +289,11 @@ impl Controller {
         matches!(self.mode, RateControl::Abr { .. })
     }
 
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    pub fn has_peak(&self) -> bool {
+        self.peak.is_some()
+    }
+
     // Recover credit on still pictures only after at least 35% of the
     // buffer has been spent. Keep the feedback QP and packet limit intact.
     pub fn needs_still_credit(&self) -> bool {
@@ -307,10 +321,23 @@ impl Controller {
 
     // A longer reference interval and signalling two motion lists both
     // need headroom. At coarse QPs the adjacent P predictor costs less.
-    pub fn pair_allowed(&self, ceiling: u8) -> bool {
+    // Below the skip policy's QP floor a B group can still save bits
+    // over separate P pictures, even with little peak credit left.
+    pub fn pair_allowed(
+        &self,
+        ceilings: [u8; 2],
+        adaptive: bool,
+        max_b: usize,
+        skip: Option<crate::tuning::VbvSkip>,
+    ) -> bool {
         match self.mode {
             RateControl::Abr { vbv_size, .. } | RateControl::Cbr { vbv_size, .. } => {
-                self.qp <= ceiling && self.credit * 2 >= u64::from(vbv_size)
+                self.qp <= ceilings[usize::from(adaptive)]
+                    && self.credit * 2 >= u64::from(vbv_size)
+                    && (self.qp <= ceilings[0]
+                        || self.peak.zip(skip).is_none_or(|(p, s)| {
+                            self.qp < s.first_qp || p.covers_group(self.interval, max_b)
+                        }))
             }
             _ => true,
         }
@@ -1122,15 +1149,53 @@ fn live_pairing_still_requires_half_a_buffer() {
     )
     .unwrap();
     rc.qp = 40;
-    assert!(!rc.pair_allowed(32));
-    assert!(rc.pair_allowed(40));
+    let ceilings = [32, 40];
+    assert!(!rc.pair_allowed(ceilings, false, 3, None));
+    assert!(rc.pair_allowed(ceilings, true, 3, None));
     rc.qp = 41;
-    assert!(!rc.pair_allowed(40));
+    assert!(!rc.pair_allowed(ceilings, true, 3, None));
     rc.qp = 40;
     rc.credit = 299_999;
-    assert!(!rc.pair_allowed(40));
+    assert!(!rc.pair_allowed(ceilings, true, 3, None));
     rc.credit += 1;
-    assert!(rc.pair_allowed(40));
+    assert!(rc.pair_allowed(ceilings, true, 3, None));
+}
+
+#[test]
+fn extra_live_pairing_headroom_needs_one_group_or_half_the_peak_buffer() {
+    let mode = RateControl::Abr {
+        bitrate: 192_000,
+        vbv_size: 192_000,
+    };
+    for (buffer_bits, bytes, allowed) in [
+        (47_999, 4_000, false),
+        (48_000, 4_000, true),
+        (48_001, 4_000, true),
+        (71_999, 6_000, false),
+        (72_000, 6_000, true),
+        (72_001, 6_000, true),
+    ] {
+        let mut rc = Controller::new(mode, TimeBase::new(1, 30).unwrap()).unwrap();
+        rc.set_peak(Some(wmedia_h264::Vbv {
+            bitrate: 240_000,
+            buffer_bits,
+        }))
+        .unwrap();
+        // After the 8,000-bit refill, test both sides of half a small
+        // bucket or four intervals of peak credit in a larger bucket.
+        assert!(rc.accept(&mut vec![0; bytes], 40, false, false));
+        let skip = crate::tuning::VbvSkip::default();
+        rc.qp = skip.first_qp - 1;
+        assert!(rc.pair_allowed([32, 51], true, 3, Some(skip)));
+        rc.qp += 1;
+        assert_eq!(rc.pair_allowed([32, 51], true, 3, Some(skip)), allowed);
+        assert!(rc.pair_allowed([32, 51], true, 1, Some(skip)));
+        assert!(rc.pair_allowed([32, 51], true, 3, None));
+        assert!(rc.pair_allowed([rc.qp, 51], true, 3, Some(skip)));
+        assert!(rc.accept(&mut vec![0; 999], 40, false, false));
+        rc.qp = skip.first_qp;
+        assert!(rc.pair_allowed([32, 51], true, 3, Some(skip)));
+    }
 }
 
 #[test]

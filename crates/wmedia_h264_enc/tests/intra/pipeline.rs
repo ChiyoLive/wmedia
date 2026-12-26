@@ -619,7 +619,7 @@ fn reset_and_drop_release_unpublished_sources_and_clear_the_dpb() {
 #[test]
 fn a_speculative_qp_51_picture_can_retry_with_committed_credit() {
     let video = size(160, 96);
-    let run = |max_rmse| -> Result<usize, Error> {
+    let run = |amplitude: u32, max_rmse| -> Result<usize, Error> {
         let rate = RateControl::Abr {
             bitrate: 40_000,
             vbv_size: 40_000,
@@ -649,7 +649,7 @@ fn a_speculative_qp_51_picture_can_retry_with_committed_credit() {
                 if i >= 6 {
                     for tile in &mut tiles {
                         rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-                        *tile = 32 + (rng >> 25) as u8;
+                        *tile = 32 + (((rng >> 24) * amplitude) >> 8) as u8;
                     }
                 }
                 let mut f = pool.try_acquire().unwrap();
@@ -687,8 +687,11 @@ fn a_speculative_qp_51_picture_can_retry_with_committed_credit() {
         assert!(retried);
         Ok(count)
     };
-    assert_eq!(run(96).unwrap(), 30);
-    assert!(matches!(run(32), Err(Error::BufferExceeded)));
+    assert_eq!(run(128, 96).unwrap(), 30);
+    assert!(matches!(run(128, 32), Err(Error::BufferExceeded)));
+    // Milder changes permit more B groups. With low peak credit a
+    // further group used to leave too little for its last B picture.
+    assert_eq!(run(94, 96).unwrap(), 30);
 }
 
 #[test]
