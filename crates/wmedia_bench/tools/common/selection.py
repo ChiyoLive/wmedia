@@ -77,8 +77,8 @@ def checked_path(row, root, media):
         raise ValueError(f"{name} is missing. Run tools/common/{prepare} --root {root}")
     if media == "stream":
         corpus.digest(path, row["stream_sha256"])
-        if row["codec"] in streams.SOUND:
-            corpus.digest(streams.output_path(row, root), row["output_sha256"])
+        for output, sha in streams.output_paths(row, root).values():
+            corpus.digest(output, sha)
     elif media == "video":
         corpus.pixels(row, path)
     else:
