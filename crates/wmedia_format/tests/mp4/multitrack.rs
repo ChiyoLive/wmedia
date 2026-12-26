@@ -1,5 +1,63 @@
 //! Tracks that join, end and have mistakes.
 use super::*;
+use std::ops::Range;
+
+/// These recordings include one full AAC unit before the first audible one.
+/// Derive every expected duration from the input clock, independently of playback.
+fn assert_sound_index(data: &[u8], track: &Read, s: &Sound, at: usize, valid: Range<i64>) {
+    let rate = u64::from(s.stream.media.sample_rate.get());
+    let micros = |n: u64| (n * 1_000_000 + rate / 2) / rate;
+    let start = (valid.start - s.first) as u64;
+    let length = (valid.end - valid.start) as u64;
+    let skip = 1024 + start % 1024;
+    let media = skip + length;
+    assert_eq!(u64::from(track.scale), rate);
+    assert_eq!(track.media_duration, media);
+    assert_eq!(track.duration, micros(at as u64) + micros(length));
+    let edit = (micros(length), skip);
+    if at == 0 {
+        assert_eq!(track.edits, [edit]);
+    } else {
+        assert_eq!(track.edits, [(micros(at as u64), u64::MAX), edit]);
+    }
+
+    let first = (start / 1024) as usize;
+    let count = media.div_ceil(1024) as usize;
+    assert_eq!(track.samples.len(), count);
+    for (i, &(duration, _, _)) in track.samples.iter().enumerate() {
+        assert_eq!(u64::from(duration), (media - i as u64 * 1024).min(1024));
+    }
+    let packets = &s.packets[first..first + count];
+    assert_samples(data, track, packets.iter().map(|p| &p.data));
+}
+
+/// FFmpeg can stop at the edit, play the whole last unit, or subtract the
+/// first packet's positive offset if that still ends inside the last unit.
+fn known_end(track: &Read, at: usize, extra: i64) -> bool {
+    let first_pts = at as i64 - track.edits.last().unwrap().1 as i64;
+    let last_duration = i64::from(track.samples.last().unwrap().0);
+    extra == 0
+        || extra == 1024 - last_duration
+        || ((1..last_duration).contains(&first_pts) && extra == -first_pts)
+}
+
+fn assert_playback(heard: &[f32], track: &Read, s: &Sound, at: usize, valid: Range<i64>) {
+    let end = at + (valid.end - valid.start) as usize;
+    let extra = heard.len() as i64 - end as i64;
+    eprintln!(
+        "FFmpeg track {} at {at}, end {end}, last unit {}, difference {extra:+} samples",
+        track.id,
+        track.samples.last().unwrap().0
+    );
+    assert!(
+        known_end(track, at, extra),
+        "unexpected end at {}",
+        heard.len()
+    );
+    // Compare only after checking the raw length. Some players stop early.
+    let audible = valid.start..valid.end + extra.min(0);
+    assert_heard(&heard[..heard.len().min(end)], at, s, audible);
+}
 
 #[test]
 #[ignore = "requires ffprobe and ffmpeg"]
@@ -105,11 +163,15 @@ fn a2_equal_and_mixed_formats_keep_apart() {
     for (id, end) in ids.iter().zip(ends) {
         file.mux.end_audio(*id, end).unwrap();
     }
-    let (data, _) = file.finish();
+    let (data, end) = file.finish();
+    let (_, _, tracks) = index(&end.data);
+    assert_eq!(tracks.len(), 4);
     let file = Temp::new("a2", &data);
     for (i, s) in sounds.iter().enumerate() {
+        let track = &tracks[i + 1];
+        assert_sound_index(&data, track, s, 0, 0..ends[i]);
         let heard = file.decode(i);
-        assert_heard(&heard, 0, s, 0..ends[i]);
+        assert_playback(&heard, track, s, 0, 0..ends[i]);
         if i == 1 {
             let silence = &heard[2 * 48_000 + 2048..5 * 48_000 - 2048];
             assert!(silence.iter().all(|v| v.abs() < 1e-3));
@@ -577,49 +639,72 @@ fn a_short_sound_is_not_lost_while_it_waits_in_the_encoder() {
     );
 }
 
+fn record_range(video: &[Packet<Video>], s: &Sound, valid: Range<i64>) -> (Vec<u8>, Read) {
+    let mut file = File::new();
+    let id = file.add(s, "", false, Some(valid.start));
+    for p in video {
+        file.video(p);
+    }
+    for p in &s.packets {
+        file.audio(id, p);
+    }
+    file.mux.end_audio(id, valid.end).unwrap();
+    let (data, end) = file.finish();
+    let (_, _, mut tracks) = index(&end.data);
+    assert_eq!(tracks.len(), 2);
+    (data, tracks.pop().unwrap())
+}
+
+#[test]
+fn aac_ends_are_exact_in_the_index_and_have_distinct_playback_boundaries() {
+    let sound = chord(format(48_000, 2), 0, 8192, 440.);
+    let plain = pictures(0, 12, false);
+    let reordered = pictures(0, 12, true);
+    // Enumerate the allowed offsets, including an exact cut on future players.
+    for (video, at, valid, offsets) in [
+        (&plain, 0, 0..2017, &[0, 31][..]),
+        (&reordered, 1600, 0..1536, &[0, 512]),
+        (&reordered, 1600, 0..2047, &[-576, 0, 1]),
+        (&reordered, 1600, 0..2048, &[-576, 0]),
+        (&reordered, 3600, 2000..4095, &[0, 1]),
+    ] {
+        let (data, track) = record_range(video, &sound, valid.clone());
+        assert_sound_index(&data, &track, &sound, at, valid);
+        let accepted: Vec<_> = (-1024..=1024)
+            .filter(|&extra| known_end(&track, at, extra))
+            .collect();
+        assert_eq!(accepted, offsets);
+    }
+}
+
 #[test]
 #[ignore = "requires ffmpeg"]
 fn ffmpeg_misses_the_end_of_a_delayed_track() {
     let video = pictures(0, 120, true);
     // The encoder is shared and its sound goes on at full level.
     let shared = chord(format(48_000, 2), 0, 90_000, 440.);
-    // The two pictures of delay are 1600 samples. The preroll of the first
-    // track starts 576 samples into the file and FFmpeg stops as much too
-    // early, if that lies in the last unit. Otherwise it plays this unit
-    // whole. It always does so for the second track.
-    let mut cases = Vec::new();
-    for (rest, near, far) in [
-        (1, 1023, 1023),
-        (512, 512, 512),
-        (1023, -576, 1),
-        (0, -576, 0),
-    ] {
-        cases.extend([(rest, 0, near), (rest, 20_000, far)]);
-    }
-    for (rest, start, extra) in cases {
+    // Two pictures of delay put the first packet at 1600 - 1024 = 576.
+    // A later join puts even the preroll more than a unit into the file.
+    let cases = [1, 512, 1023, 0]
+        .into_iter()
+        .flat_map(|rest| [(rest, 0), (rest, 20_000)]);
+    for (rest, start) in cases {
         let case = format!("{rest} {start}");
         let end = 40 * 1024 + rest;
-        let mut file = File::new();
-        let id = file.add(&shared, "", false, Some(start));
-        for p in &video {
-            file.video(p);
-        }
-        for p in &shared.packets {
-            file.audio(id, p);
-        }
-        file.mux.end_audio(id, end).unwrap();
-        let (data, _) = file.finish();
+        let (data, track) = record_range(&video, &shared, start..end);
+        let at = 1600 + start as usize;
+        assert_sound_index(&data, &track, &shared, at, start..end);
         let file = Temp::new(&format!("tail{rest}_{start}"), &data);
         let heard = file.decode(0);
-        let at = 1600 + end as usize;
-        assert_eq!(heard.len() as i64 - at as i64, extra, "{case}");
-        if extra > 100 {
+        assert_playback(&heard, &track, &shared, at, start..end);
+        let after = 1600 + end as usize;
+        if heard.len() > after + 100 {
             let source: Vec<f32> = (end as usize..)
-                .take(extra as usize)
+                .take(heard.len() - after)
                 .map(|i| shared.pcm[2 * i])
                 .collect();
             let level: f32 = source.iter().map(|v| v * v).sum();
-            let error: f32 = (heard[at..].iter().zip(&source))
+            let error: f32 = (heard[after..].iter().zip(&source))
                 .map(|(a, b)| (a - b).powi(2))
                 .sum();
             // It is what the source has there, not silence or noise.

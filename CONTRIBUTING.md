@@ -64,6 +64,8 @@ Before approving, verify the run belongs to the source fork, matches the current
 
 Use **Squash and merge** for every PR into `main` or a release branch. Choose a descriptive PR title for the resulting commit. Each PR adds one commit to the target's linear history. Check the upstream run and promptly fix or revert regressions through a PR. Contributors can then delete their topic branch.
 
+We maintain `research/*` branches separately for long-term research. Keep both local and remote research branches during cleanup, even after individual results have been ported to `main`. See the [H.264 research branch plan](crates/wmedia_h264_enc/RESEARCH.md#branch-plan) for an example.
+
 ## Release maintenance
 
 Repository administrators create one maintenance branch per major version, such as `release/v1`, from a reviewed, tested `main` commit. For a backport, branch from `upstream/release/v1` in your fork, apply the relevant fix, and open a separate PR against `release/v1`. Link the original PR and follow the same CI and review process.
