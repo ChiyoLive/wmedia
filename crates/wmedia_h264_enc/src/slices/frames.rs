@@ -437,6 +437,7 @@ struct Pending {
     timing: PacketTiming,
     input: Arc<Input>,
     qp: u8,
+    min_skip_mse: u32,
     node: Arc<Node>,
     retries: u32,
 }
@@ -626,6 +627,7 @@ impl Pipeline {
             input,
             timing,
             qp: job.qp,
+            min_skip_mse: job.min_skip_mse,
             node,
             retries,
         });
@@ -633,16 +635,21 @@ impl Pipeline {
 
     fn retry(&mut self, rate: &Controller, qp: u8) -> Result<(), Error> {
         let first = self.waiting.front().unwrap();
-        if first.qp == 51 {
+        let job = first.input.reprice(qp, rate);
+        // A speculative job can already be at QP 51 when the preceding
+        // pictures spend more credit than predicted. Retry once if the
+        // committed credit allows more skips. It cannot change again
+        // while this picture is at the head of the queue.
+        if first.qp == 51 && job.min_skip_mse <= first.min_skip_mse {
             return Err(Error::BufferExceeded);
         }
         // Retry only the head until we know its actual size. A failed
         // disposable picture never invalidates work already in progress.
-        let job = first.input.reprice(qp, rate);
         let node = self.spawn(self.committed.inputs(job), &first.input, job);
         let pending = self.waiting.front_mut().unwrap();
         pending.node = node;
         pending.qp = job.qp;
+        pending.min_skip_mse = job.min_skip_mse;
         pending.retries += 1;
         Ok(())
     }

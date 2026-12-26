@@ -617,6 +617,81 @@ fn reset_and_drop_release_unpublished_sources_and_clear_the_dpb() {
 }
 
 #[test]
+fn a_speculative_qp_51_picture_can_retry_with_committed_credit() {
+    let video = size(160, 96);
+    let run = |max_rmse| -> Result<usize, Error> {
+        let rate = RateControl::Abr {
+            bitrate: 40_000,
+            vbv_size: 40_000,
+        };
+        let mut config = H264Config::preset(EncodingMode::Live, rate);
+        config.max_bitrate = Some(wmedia_h264_enc::Vbv {
+            bitrate: 40_000,
+            buffer_bits: 16_000,
+        });
+        config.slices = 4;
+        config.threads.pool = Some(threads(2));
+        config.threads.pictures = Some(5);
+        config.search.vbv_skip.as_mut().unwrap().max_rmse = max_rmse;
+        let mut enc = H264Encoder::new(config, video, base(), base())?;
+        let mut pool = FramePool::new(video, 12).unwrap();
+        let mut tiles = [96u8; 240];
+        let mut rng = 42u32;
+        let (mut count, mut credit, mut fraction) = (0, 16_000, 0);
+        #[cfg(feature = "residual-stats")]
+        let mut retried = false;
+        for i in 0..=30 {
+            if i == 30 {
+                enc.finish()?;
+            } else {
+                // After six stills, changing 8x8 tiles spend the peak
+                // budget faster than the pipeline initially predicts.
+                if i >= 6 {
+                    for tile in &mut tiles {
+                        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *tile = 32 + (rng >> 25) as u8;
+                    }
+                }
+                let mut f = pool.try_acquire().unwrap();
+                let (luma, stride) = f.plane_mut(0).unwrap();
+                for (y, row) in luma.chunks_mut(stride).take(96).enumerate() {
+                    for (x, sample) in row[..160].iter_mut().enumerate() {
+                        *sample = tiles[y / 8 * 20 + x / 8];
+                    }
+                }
+                for k in [1, 2] {
+                    f.plane_mut(k).unwrap().0.fill(128);
+                }
+                let mut f = f.freeze();
+                f.pts = Some(Timestamp {
+                    ticks: i,
+                    time_base: base(),
+                });
+                enc.send(f).unwrap();
+            }
+            while let Output::Ready(packet) = enc.receive()? {
+                let bits = packet.data.len() * 8;
+                assert!(bits <= credit);
+                #[cfg(feature = "residual-stats")]
+                {
+                    let stats = enc.picture_stats().unwrap();
+                    retried |= stats.initial_qp == 51 && stats.retries == 1 && stats.skips > 0;
+                }
+                fraction += 40_000;
+                credit = (credit - bits + fraction / 30).min(16_000);
+                fraction %= 30;
+                count += 1;
+            }
+        }
+        #[cfg(feature = "residual-stats")]
+        assert!(retried);
+        Ok(count)
+    };
+    assert_eq!(run(96).unwrap(), 30);
+    assert!(matches!(run(32), Err(Error::BufferExceeded)));
+}
+
+#[test]
 fn failed_head_stays_queued_until_reset() {
     let mut e = open(
         RateControl::Abr {
