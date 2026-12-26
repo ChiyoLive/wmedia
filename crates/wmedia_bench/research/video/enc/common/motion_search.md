@@ -24,7 +24,27 @@ How P and B pictures find their vectors, and how much time each block may spend.
 - **Idea:** Reuse the horizontal part of Recording's translation search on quarter-size luma from the current and last successfully encoded inputs. Try one distinct nonzero vector after the strip hint. Let nominated horizontal vectors reach 512 pixels. Keep the vertical band, local refinement budget and immediate output unchanged.
 - **Result:** On 10 regression and 38 development clips, 44 passed quality against x264 veryfast with the zerolatency tune in both runs. On the original four points, 46 clips had a shared SSIM interval across x264 and both builds. The median change in rate at equal SSIM was zero. Freedoom saved 5.02%, Zero AD saved 3.86% and Circus 720 cost 0.62%. In three alternating rounds on the six fixed clips at four points, throughput fell by 3.49% on AMD EPYC and 2.85% on Google Axion (eight vCPUs each).
 - **Diagnostic:** Move a 720p crop back and forth across one 1080p frame of Freedoom or Motorcycle for 60 frames. At 128 pixels per frame and a 4 Mbps target, throughput rose from 175 to 412 fps and from 158 to 298 fps on EPYC. At 16 pixels per frame all eight streams were unchanged and throughput fell by 4% to 7% at the same target. These synthetic sequences are outside the 48-clip count.
-- **Status:** Enabled for ZeroLatency High in the candidate. In nine alternating rounds on the five new speed misses, Glass Half, Shields and Circus 720 still fell below 0.90 times x264 on EPYC. Ananta and Not Broken cleared the limit. The remaining question is how to avoid the search cost on pictures with little horizontal motion.
+- **Status:** Enabled for ZeroLatency High in the candidate. In nine alternating rounds on the five new speed misses, Glass Half, Shields and Circus 720 still fell below 0.90 times x264 on EPYC. Ananta and Not Broken cleared the limit. The speed cost on pictures with little horizontal motion led to the checks below.
+
+### Cost of checking for a pan
+
+ZeroLatency High pays for a preview on every input. Once the stillness check fails, a 720p picture can require 193 × 13 horizontal candidates, each visiting up to 32 scattered samples. The previous search stopped a candidate as soon as it could no longer enter the shortlist.
+
+The new search accumulates all horizontal offsets for one sample and one vertical displacement at a time. This reads consecutive pixels and uses at most 386 bytes of row scores. Visit the completed scores in scan order, with the original strict cutoff for ties. Keep the early exit on the vertical search, which has just one candidate per row. The preview reuses its allocation without clearing it and loads each four-pixel cell as a unit before averaging the central pixels.
+
+On Windows with a Core i5-13400F and Rust 1.100.1 (release, thin LTO), we compared the two wmedia implementations in the same process. We alternated their order over five rounds of 64 calls on eight synthetic 720p frames in memory. For a 16-pixel step the median horizontal search time fell from 304 to 9.3 µs and the complete preview and pan check from 389 to 39 µs. On still frames the complete check fell from 36 to 24 µs. These times exclude the rest of the encoder. We kept both changes. The two implementations returned identical displacements and savings on both axes for 1,200 additional pairs including narrow previews and repeating textures.
+
+ZeroLatency High can also omit preview cells outside the reach of all 128 samples. Cache one span per row, rounded out to whole macroblocks. This covers 91.8% of the cells at 720p, 79.0% at 1080p and 55.7% at 2160p. The 2160p measurements exercise the preview alone, beyond the encoder's current picture size limit. The extra table takes 4,352 bytes at 1080p on a 64-bit target. The two preview allocations keep their original size. Buffered modes still need complete images for block matching.
+
+We kept the spans. Against the row search with complete previews on the same i5, two runs pinned to different cores reduced the complete still-frame check by 21–24% at 1080p and 19–35% at 2160p (median paired times, seven alternating rounds of 128 calls). At 720p the effect on preview time was small compared with timing variation. We also tried checking all 49 nearby offsets before the coarse search. That shortened an exact four-pixel step but added work on scene changes and longer moves, so we kept the original check after the shortlist.
+
+The narrower early check tests only the six horizontal steps of ±4, ±8 and ±12 pixels. The final nearby-match threshold is at least 256, even when the distant match has zero error. If one of these steps costs strictly less than 256 over all 128 samples, the final test would reject every distant match. At equality the full search still runs. Each probe stops as soon as the sum reaches 256. The 49-offset check remains in place after the shortlist.
+
+ZeroLatency High reuses a 128-entry grid of positions and sample values, costing 2,048 bytes on a 64-bit target plus the vector header. Each P picture refreshes the values at those positions. In the coarse horizontal search each pair of errors sums to at most 128 after clipping, so two samples can share a widening addition without changing any score.
+
+With several slices and workers the search reads the current 128 centre averages directly from luma. The previous preview already contains all the cells the search can reach. Each slice builds its rows of the next preview before coding, using the boundaries chosen for this picture. The first attempt owns these writes. An encoder retry reuses the estimate, and only acceptance advances history. This keeps the single-input-slot contract and does not add a task, lock or frame. A single worker or slice uses the serial preview.
+
+On Windows with a Ryzen 7 6800H and eight workers, moving the next preview to a separate concurrent task slowed ZeroLatency High by 4.96% relative to the serial row-span implementation over the six fixed inputs. We discarded it. Splitting the work among the existing slices gained 1.25% over the cached serial search in eight alternating rounds. A second comparison with the same sparse strip change on both sides gained 1.69%. At four workers the two estimates were 0.35% and 0.90%, with more variation between clips. We kept the slice implementation. Batching sparse strip scores separately gained 0.37% in one comparison and lost 0.08% once the grid cache was present. We left the strip code alone.
 
 ### Game camera motion
 
@@ -42,6 +62,16 @@ How P and B pictures find their vectors, and how much time each block may spend.
 - **Idea:** Let the strip search reach 256 pixels, and do less work on bands that are still or move as one.
 - **Result:** On that capture SSIM BD-rate went from +118% to −22%. All four speed points passed.
 - **Status:** Adopted in Live (`SCROLL`).
+
+### Long vertical scrolls with immediate output
+
+A horizontal search can find a plausible patch of texture during a fast vertical scroll. Restricting the scroll search to pictures without a pan left four of nine synthetic scrolls above the 10% BD-rate limit in at least one metric. Testing only the vertical edge of the pan search still missed many displacements.
+
+ZeroLatency High now keeps a pan that halves the sampled error. For weaker evidence it searches the current luma plane in reverse from 128 samples of the last filtered centre slice. It tries both signs, from 25 rows up to the smaller of 256 rows and one third of the height. The winner must cost less than 40% of the unshifted error. Before replacing a nonzero pan, the same comparison must succeed on 128 samples over the full overlap. A diagonal motion test exposed the need for that second check. Tightening the centre threshold alone lost real scrolls on a low-rate screen capture.
+
+Only a confirmed scroll extends the filtered reference margins across slices. A retry starts from committed rows. The normal block search still prices the vector. This uses the existing picture slots and keeps immediate output. It applies to the preset motion policy with one active reference, RDO and no time budget.
+
+For the diagnostic, move a 1280×720 crop back and forth vertically over frame 59 (zero based) of each fixed 1080p input for 120 frames at 60 Hz. Use steps of 64, 128 and 192 rows and targets of 1, 2, 4 and 8 Mbps. With eight workers and eight slices, all nine curves passed against x264 veryfast with the zerolatency tune. The least favourable result across the three metrics was −37.69% for SSIM. These repeated crops favour a single exact translation. They are separate from the regression inputs.
 
 ### Unrounded predictors at coarse QP
 

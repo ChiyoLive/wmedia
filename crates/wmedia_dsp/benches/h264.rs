@@ -163,6 +163,13 @@ mod native {
             group.bench_function("variance_16x16", |b| {
                 b.iter(|| black_box(table).variance_16x16(black_box(source)).unwrap())
             });
+            group.bench_function("quadrant_variance_q12", |b| {
+                b.iter(|| {
+                    black_box(table)
+                        .quadrant_variance_q12(black_box(source))
+                        .unwrap()
+                })
+            });
             for (name, position, sampling, limit) in [
                 ("integer_sad", [32, 32], Sampling::Full, u32::MAX),
                 ("integer_reject", [32, 32], Sampling::Full, 500),

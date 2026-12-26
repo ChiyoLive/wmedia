@@ -18,6 +18,13 @@ pub(super) static TABLE: DspFns = DspFns {
     luma8: Some(predict8),
     // SAFETY: runtime AVX2 dispatch and a validated quadrant of a 16×16 array.
     luma8_variance: |src, q| unsafe { variance8(src, q) },
+    quadrant_variance: |src| {
+        if src.width != 16 || src.height != 16 {
+            return super::quadrant_variance(src);
+        }
+        // SAFETY: runtime dispatch requires AVX2. Every row has 16 visible bytes.
+        unsafe { quadrant_variance(src) }
+    },
     quadrant_moments: |a, b| {
         if a.width != 16 || a.height != 16 {
             return super::quadrant_moments(a, b);
@@ -1589,6 +1596,39 @@ fn variance8(src: &Luma16, q: usize) -> u32 {
 }
 
 #[target_feature(enable = "avx2")]
+fn quadrant_totals(v: __m256i) -> [u32; 2] {
+    let pairs = _mm256_add_epi32(v, _mm256_srli_si256::<8>(v));
+    let total = _mm256_add_epi32(pairs, _mm256_srli_si256::<4>(pairs));
+    [
+        _mm256_extract_epi32::<0>(total) as u32,
+        _mm256_extract_epi32::<4>(total) as u32,
+    ]
+}
+
+#[target_feature(enable = "avx2")]
+fn quadrant_variance(src: Plane8<'_>) -> [u32; 4] {
+    let mut result = [0; 4];
+    for (band, dst) in result.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        // Keep the two 8×8 regions in separate lanes. A column sum
+        // fits in 16 bits and a sum of 64 squares fits in 32 bits.
+        let mut sums = _mm256_setzero_si256();
+        let mut squares = _mm256_setzero_si256();
+        for y in band * 8..band * 8 + 8 {
+            let row = _mm256_cvtepu8_epi16(load(&src.data[y * src.stride..]));
+            sums = _mm256_add_epi16(sums, row);
+            squares = _mm256_add_epi32(squares, _mm256_madd_epi16(row, row));
+        }
+        let sum = quadrant_totals(_mm256_madd_epi16(sums, _mm256_set1_epi16(1)));
+        let total = quadrant_totals(squares);
+        // 64² samples in the denominator cancel the Q12 scale.
+        for i in 0..2 {
+            dst[i] = 64 * total[i] - sum[i] * sum[i];
+        }
+    }
+    result
+}
+
+#[target_feature(enable = "avx2")]
 fn quadrant_moments(a: Plane8<'_>, b: Plane8<'_>) -> [[u32; 5]; 4] {
     // Each 128-bit lane covers one quadrant. Widen before multiplying so
     // samples above 127 retain their unsigned value, including white.
@@ -1609,10 +1649,7 @@ fn quadrant_moments(a: Plane8<'_>, b: Plane8<'_>) -> [[u32; 5]; 4] {
             *v = _mm256_madd_epi16(*v, _mm256_set1_epi16(1));
         }
         for (k, v) in sums.into_iter().enumerate() {
-            let pairs = _mm256_add_epi32(v, _mm256_srli_si256::<8>(v));
-            let total = _mm256_add_epi32(pairs, _mm256_srli_si256::<4>(pairs));
-            dst[0][k] = _mm256_extract_epi32::<0>(total) as u32;
-            dst[1][k] = _mm256_extract_epi32::<4>(total) as u32;
+            [dst[0][k], dst[1][k]] = quadrant_totals(v);
         }
     }
     result

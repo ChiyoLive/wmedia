@@ -1194,6 +1194,27 @@ proptest! {
 }
 
 #[test]
+fn quadrant_variance_keeps_distinct_contrasts_in_raster_order() {
+    let peaks = [0u8, 1, 128, 255];
+    for stride in [16, 17, 31, 64, 127] {
+        let mut data = vec![211; 3 + 15 * stride + 16];
+        // Leave no padding after the last row. Alternate values around
+        // a different mean in each quadrant, including full white.
+        for (y, row) in data[3..].chunks_mut(stride).enumerate() {
+            for (x, pixel) in row[..16].iter_mut().enumerate() {
+                let peak = peaks[2 * (y / 8) + x / 8];
+                *pixel = if (x + y) % 2 == 0 { 255 } else { 255 - peak };
+            }
+        }
+        let block = view(&data[3..], stride, 16, 16);
+        let expected = peaks.map(|p| 1024 * u32::from(p).pow(2));
+        for dsp in [DspFns::scalar(), DspFns::detect()] {
+            assert_eq!(dsp.quadrant_variance_q12(block), Some(expected));
+        }
+    }
+}
+
+#[test]
 fn variance_handles_maximum_sum_and_rejects_an_oversized_side() {
     let data = [255u8; LEN];
     for dsp in [DspFns::scalar(), DspFns::detect()] {

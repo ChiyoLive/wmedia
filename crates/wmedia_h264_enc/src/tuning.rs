@@ -129,6 +129,11 @@ pub struct GroupTuning {
     /// Requires temporal AQ. None adds no restriction.
     pub step_limit: Option<StepLimit>,
     /// Maximum controller QP for conventional and moving Live ABR pairs.
+    /// Pairing requires at least half the average VBV credit. Above the
+    /// conventional ceiling, [VbvSkip] also checks peak credit once
+    /// controller QP reaches [VbvSkip::first_qp]. It needs the smaller
+    /// of half the peak capacity and the nominal peak bits for a full
+    /// group (future anchor and maximum number of B pictures).
     pub pair_qp: [u8; 2],
     /// Prefer the longest eligible B group. Still obey motion, cut,
     /// rate, pan and GOP limits. Skips multi-distance cost estimation.
@@ -996,12 +1001,16 @@ pub struct VbvSkip {
     /// motion surges and allow a bounded P retry after QP 51 fails.
     /// Requires CAVLC ABR, mode decision and immediate relaxation.
     pub reserve_idr: bool,
-    /// Start relaxing below this percentage of capacity (1..=100).
+    /// Start relaxing below this percentage of capacity (1..=100)
+    /// in either the average bucket or the optional peak bucket.
     pub credit_percent: u8,
-    /// Lowest slice QP eligible for relaxation (0..=51).
+    /// Lowest slice QP eligible for relaxation (0..=51). Also applies
+    /// to the controller QP check for [GroupTuning::pair_qp].
     pub first_qp: u8,
     /// Additional skip tolerance at QP 51 with an empty buffer, in
     /// root-mean-square sample units. Each plane is checked independently.
+    /// With a peak limit, a shortage before the periodic IDR can raise
+    /// an active average-buffer allowance to this bound at QP 51.
     pub max_rmse: u8,
 }
 
@@ -1183,8 +1192,9 @@ pub struct SearchTuning {
     /// Choose slice heights at each IDR from sampled luma texture.
     /// The number of parallel row bands stays fixed across the stream.
     pub balance_slices: bool,
-    /// Join consecutive all-skip P slices with matching luma and chroma
-    /// prediction weights at packet assembly. The configured
+    /// Join consecutive all-skip slices at packet assembly for P pictures
+    /// with matching prediction weights and B pictures restricted to
+    /// spatial Direct. The configured
     /// slice count remains the number of worker bands and bounds the number
     /// of emitted slices. Leave disabled for a fixed number of slice NALs.
     pub merge_skipped_slices: bool,

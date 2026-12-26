@@ -8,7 +8,7 @@ mod tree;
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
 pub(crate) use tree::OwnedMotion;
 pub use tree::{InputAnalyzer, PreparedFrame};
-pub(crate) use tree::{MotionPath, Pan};
+pub(crate) use tree::{MotionPath, Pan, PanEstimate, PanRows};
 
 /// Frame buffering policy, independent of profile and search effort.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -359,8 +359,33 @@ impl Entry {
 #[derive(Default)]
 pub(super) struct InputOptions {
     pub plan_groups: bool,
+    pub recording_costs: bool,
     pub live_transitions: bool,
     pub overlap: bool,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GopPlan {
+    #[default]
+    Regular,
+    Steady,
+    LargeSteps,
+    Quiet,
+    Variable,
+    Holds,
+    Returning,
+}
+
+impl GopPlan {
+    // Recurring poses need four distinct P references. Ordinary groups
+    // use only the two anchors available in both reordered layouts.
+    fn with_references(self, depth: crate::PReferences) -> Self {
+        if self == Self::Returning && depth != crate::PReferences::Auto {
+            Self::Regular
+        } else {
+            self
+        }
+    }
 }
 
 pub(super) struct Lookahead {
@@ -455,7 +480,9 @@ impl Lookahead {
                 }
             }
         }
-        let max_b = if input.plan_groups {
+        let max_b = if input.recording_costs {
+            self.max_b
+        } else if input.plan_groups {
             self.analysis_depth(tuning)
         } else {
             0
@@ -473,6 +500,7 @@ impl Lookahead {
                 let options = tree::AnalysisOptions {
                     boundary,
                     max_b,
+                    defer_costs: input.recording_costs,
                     allocation: tree::Allocation::new(tuning, self.mode),
                 };
                 if let Some(field) = pair.and_then(|p| tree.input.accept(p, &options)) {
@@ -634,6 +662,102 @@ impl Lookahead {
             .take(remaining as usize)
             .take_while(|(a, b)| !b.force && b.rate.is_none() && !a.preview.cut(&b.preview))
             .map(|(a, b)| a.preview.distance(&b.preview))
+    }
+
+    // Check two full groups in Live and two planning horizons in
+    // Recording. The last input can still be under analysis. Stay
+    // inside the completed prefix and stop at prediction boundaries.
+    fn gop_plan(&self, remaining: u32) -> GopPlan {
+        let recording = self.mode == EncodingMode::Recording;
+        let horizon = if recording { 2 * tree::HORIZON } else { 8 };
+        let mut frames = 0;
+        let mut travel = 0;
+        let mut pans = 0;
+        let mut holds = 0;
+        let mut changes = 0;
+        let mut total = 0.;
+        let mut variation = 0.;
+        let mut last = None;
+        for (i, distance) in self.changes(remaining).take(horizon).enumerate() {
+            let field = &self.queue[i + 1].analysis;
+            let error = field.prediction_error;
+            if let Some(old) = last.replace(error) {
+                variation += (error - old).abs();
+            }
+            total += error;
+            travel += distance;
+            holds += usize::from(error < 0.05);
+            changes += usize::from(error >= 0.5);
+            frames += 1;
+            pans += usize::from(recording && field.coherent_pan());
+        }
+        let moving = total >= 0.5 * frames as f32;
+        let steady = 4. * variation < total;
+        if frames >= 8 && moving && steady {
+            // A good one-step predictor need not cover the next anchor.
+            // Keep the path checks if the expected change over a whole
+            // group reaches the same limit as a single large transition.
+            if travel * (self.max_b as u32 + 1) >= LARGE_CHANGE * frames as u32 {
+                return if recording {
+                    GopPlan::LargeSteps
+                } else {
+                    GopPlan::Regular
+                };
+            }
+            // The longer Recording window can distinguish coherent
+            // movement from local changes with similar residual energy.
+            if !recording || 8 * pans >= frames {
+                return GopPlan::Steady;
+            }
+        }
+        if !recording || frames < 2 * self.max_b || 4 * pans >= frames {
+            return GopPlan::Regular;
+        }
+        if !steady && 2 * holds >= frames && self.returns_to_anchor(frames) {
+            GopPlan::Returning
+        } else if moving && !steady {
+            GopPlan::Variable
+        } else if !steady && 3 * holds >= frames && 4 * changes >= frames {
+            // Mixture of near-exact holds and distinct updates. A
+            // localized change here is not a reason to reorder a hold.
+            GopPlan::Holds
+        } else if !moving
+            && total >= 0.05 * frames as f32
+            && travel < frames as u32
+            && (steady || 2 * holds >= frames)
+        {
+            // Keep local contrast on stable residuals and isolated
+            // updates. On continuously changing texture keep the
+            // frame-wide map's attenuation of spatial AQ.
+            GopPlan::Quiet
+        } else {
+            GopPlan::Regular
+        }
+    }
+
+    // Keep a short history of distinct layouts. An animation can hold a
+    // picture for several frames and then return to a much better match
+    // than the last update. Do not count a run of adjacent near-repeats.
+    fn returns_to_anchor(&self, frames: usize) -> bool {
+        let mut anchors = [None; 4];
+        anchors[0] = Some(&self.queue[0].preview);
+        for entry in self.queue.iter().skip(1).take(frames) {
+            let current = &entry.preview;
+            let distance = current.distance(anchors[0].unwrap());
+            if distance < 3 {
+                continue;
+            }
+            if anchors[1..]
+                .iter()
+                .flatten()
+                .any(|old| current.distance(old) * 4 <= distance)
+            {
+                return true;
+            }
+            anchors.rotate_right(1);
+            anchors[0] = Some(current);
+        }
+        false
     }
 
     // A small moving object may be invisible to the 32×18 preview.
@@ -877,9 +1001,37 @@ impl Lookahead {
     }
 
     fn dispatch(&mut self, encoder: &mut H264Encoder) -> Result<crate::Dispatch, Error> {
+        // A group already in progress consumes its B pictures in decode
+        // order. Wait for the next anchor decision before pricing its
+        // display-order horizon. The other plans never need these costs.
+        if encoder.gop_plan == GopPlan::Variable && self.pending.is_none() {
+            for entry in self.queue.iter_mut().take(tree::HORIZON) {
+                entry.analysis.price_group();
+            }
+        }
         let head = self.queue.front().ok_or(Error::Internal)?;
-        let policy = encoder.tuning;
-        let allocation = tree::Allocation::new(&policy, self.mode);
+        let mut policy = encoder.tuning;
+        let refine_live = encoder.live_abr_headroom(head.rate);
+        if encoder.gop_plan == GopPlan::Variable {
+            // The group planner now prices all intermediate pictures.
+            // Avoid shortening it a second time and keep its P anchors
+            // at even quality when the chosen distance changes.
+            policy.groups.full_span = false;
+        }
+        if matches!(encoder.gop_plan, GopPlan::Variable | GopPlan::LargeSteps) {
+            policy.qp.paired_p = [0; 2];
+        } else if encoder.gop_plan == GopPlan::Holds {
+            policy.groups.sparse_groups = false;
+        }
+        if encoder.gop_plan == GopPlan::Variable
+            || (encoder.gop_plan == GopPlan::Steady && (refine_live || encoder.recording_costs))
+        {
+            policy.groups.pan_limit = None;
+            policy.groups.step_limit = None;
+            policy.groups.adaptive_pyramid = false;
+        }
+        let mut allocation = tree::Allocation::new(&policy, self.mode);
+        allocation.smooth_live = refine_live;
         let origin = if self.tree.is_some() {
             allocation.origin(encoder.rate.is_crf())
         } else {
@@ -1021,6 +1173,18 @@ impl Lookahead {
         // next random access point or when the scene no longer resembles
         // this frame. Stop at queued rate changes and requested cuts.
         let remaining = encoder.interval - if idr { 1 } else { encoder.position + 1 };
+        let plan = if idr {
+            if encoder.recording_costs
+                || (refine_live && encoder.pyramid && self.max_b == 3 && self.tree.is_some())
+            {
+                self.gop_plan(remaining)
+                    .with_references(encoder.p_references)
+            } else {
+                GopPlan::Regular
+            }
+        } else {
+            encoder.gop_plan
+        };
         let reuse = self
             .queue
             .iter()
@@ -1044,6 +1208,10 @@ impl Lookahead {
         let offset = if moving && (live || recording) {
             if live {
                 policy.qp.live_idr
+            } else if plan == GopPlan::Variable {
+                -1
+            } else if plan == GopPlan::LargeSteps {
+                -2
             } else {
                 policy.qp.recording_idr
             }
@@ -1107,10 +1275,14 @@ impl Lookahead {
         // may be a repeat that supplies an accurate one-sided prediction.
         // Never exchange pictures across an IDR, flash, cut or rate step.
         if encoder.reordered
+            && encoder.gop_plan != GopPlan::Returning
             && !encoder.rate.expects_repeat()
-            && encoder
-                .rate
-                .pair_allowed(policy.groups.pair_qp[usize::from(adaptive)])
+            && encoder.rate.pair_allowed(
+                policy.groups.pair_qp,
+                adaptive,
+                self.max_b,
+                policy.vbv_skip,
+            )
             && !idr
             && !flash
             && remaining > 0
@@ -1185,6 +1357,7 @@ impl Lookahead {
             } else {
                 0
             };
+            let anchor_offset = anchor_offset - i8::from(recording && plan == GopPlan::Steady);
             let group = encoder.dpb.plan_group(encoder.position, count)?;
             let next = &self.queue[count];
             let temporal = if policy.b_dependency_strength > 0
@@ -1374,7 +1547,18 @@ impl Lookahead {
                 .previous
                 .as_ref()
                 .is_some_and(|p| p.distance(&head.preview) == 0)
-            && self.repeat_cadence_within(policy.min_change, remaining)
+            && (if encoder.gop_plan == GopPlan::Returning {
+                // Picture order count uses eight bits and advances by two.
+                // Refresh a long hold well before the half-range limit,
+                // even when the last pose persists until the next IDR.
+                head.analysis.prediction_error < 0.05
+                    && encoder
+                        .dpb
+                        .anchor_spans(crate::dpb::PictureId(encoder.position))[0]
+                        < 32
+            } else {
+                self.repeat_cadence_within(policy.min_change, remaining)
+            })
         {
             disposable = true;
             repeat = true;
@@ -1382,6 +1566,14 @@ impl Lookahead {
         }
         if recording && peak < 1.0 && !idr && !flash {
             offset = (offset + 2).min(51);
+        }
+        // Keep the full dependency credit on future anchors. Spend less
+        // on standalone P pictures between them in a run of holds.
+        if encoder.gop_plan == GopPlan::Holds && !idr && !disposable {
+            offset += 4;
+        }
+        if idr && recording && plan == GopPlan::Steady {
+            offset -= 2;
         }
         let kind = if idr {
             Slice::Idr(encoder.id)
@@ -1425,6 +1617,9 @@ impl Lookahead {
         if target.as_ref().is_some_and(|a| a.budget.is_some()) {
             offset += 4;
         }
+        // Apply the new spatial policy to the IDR itself. A failed
+        // submission must leave the previous plan in force.
+        let prior_plan = std::mem::replace(&mut encoder.gop_plan, plan);
         let packet = match encoder.encode(
             head.source(head.dts),
             kind,
@@ -1464,6 +1659,7 @@ impl Lookahead {
             Err(error) => {
                 // A failed dispatch must leave the input and its control queued.
                 encoder.rate = prior;
+                encoder.gop_plan = prior_plan;
                 return Err(error);
             }
         };
@@ -1673,6 +1869,45 @@ fn recording_checks_dim_cuts_and_rejects_preview_aliasing() {
     let grid = Preview::new(&c);
     assert!(old.layout_cut(Some(&old), &grid, &grid, None));
     assert!(!old.layout_cut(Some(&old), &grid, &grid, Some((&a, &c))));
+}
+
+#[test]
+fn live_headroom_uses_the_queued_rate_and_respects_a_second_bucket() {
+    let size = Video {
+        width: 320.try_into().unwrap(),
+        height: 180.try_into().unwrap(),
+    };
+    let time = wmedia_core::TimeBase::new(1, 60).unwrap();
+    let mut config = crate::H264Config::preset(
+        EncodingMode::Live,
+        crate::RateControl::Abr {
+            bitrate: 200_000,
+            vbv_size: 200_000,
+        },
+    );
+    let encoder = H264Encoder::new(config.clone(), size, time, time).unwrap();
+    assert!(encoder.live_abr_headroom(None));
+    assert!(encoder.live_abr_headroom(Some(100_000)));
+    assert!(!encoder.live_abr_headroom(Some(200_001)));
+    // Individual overrides must not silently pick up a longer search,
+    // even if the motion policy itself still matches the preset.
+    let mut custom = config.clone();
+    custom.search.inter8_rate = 12;
+    let encoder = H264Encoder::new(custom, size, time, time).unwrap();
+    assert!(!encoder.live_abr_headroom(None));
+    assert!(encoder.allow_b_refinement);
+    let mut limited = config.clone();
+    limited.search_budget = Some(std::time::Duration::from_millis(8));
+    let encoder = H264Encoder::new(limited, size, time, time).unwrap();
+    assert!(!encoder.live_abr_headroom(None));
+    assert!(!encoder.allow_b_refinement);
+    config.max_bitrate = Some(crate::Vbv {
+        bitrate: 300_000,
+        buffer_bits: 100_000,
+    });
+    let encoder = H264Encoder::new(config, size, time, time).unwrap();
+    assert!(!encoder.live_abr_headroom(None));
+    assert!(!encoder.live_abr_headroom(Some(100_000)));
 }
 
 #[test]
@@ -1996,6 +2231,151 @@ fn a_repeat_pair_cannot_cross_an_idr_or_rate_change() {
         assert!(matches!(enc.receive(), Ok(Output::End)));
         assert!(!enc.rate.expects_repeat());
     }
+}
+
+#[test]
+fn steady_motion_needs_two_complete_groups_in_the_same_scene() {
+    use wmedia_core::FramePool;
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let mut pool = FramePool::<Yuv420p>::new(size, 1).unwrap();
+    let frame = pool.try_acquire().unwrap().freeze();
+    let mut look = Lookahead::new(EncodingMode::Live, 3, None);
+    for _ in 0..=EncodingMode::Live.lookahead() {
+        look.push(
+            frame.clone().into(),
+            false,
+            [None; 2],
+            &crate::SearchTuning::default(),
+            InputOptions::default(),
+        );
+    }
+    assert_eq!(look.gop_plan(8), GopPlan::Regular);
+    for entry in look.queue.iter_mut().skip(1).take(8) {
+        entry.analysis.prediction_error = 2.;
+    }
+    assert_eq!(look.gop_plan(u32::MAX), GopPlan::Steady);
+    assert_eq!(look.gop_plan(7), GopPlan::Regular);
+    look.queue[8].force = true;
+    assert_eq!(look.gop_plan(8), GopPlan::Regular);
+    look.queue[8].force = false;
+    look.queue[3].rate = Some(500_000);
+    assert_eq!(look.gop_plan(8), GopPlan::Regular);
+    look.queue[3].rate = None;
+    look.queue[3].analysis.prediction_error = 6.;
+    assert_eq!(look.gop_plan(8), GopPlan::Regular);
+    look.queue[3].analysis.prediction_error = 2.;
+    for entry in look.queue.iter_mut().step_by(2) {
+        entry.preview.luma.fill(24);
+    }
+    for entry in look.queue.iter_mut().skip(1).step_by(2) {
+        entry.preview.luma.fill(0);
+    }
+    assert_eq!(look.gop_plan(8), GopPlan::Regular);
+}
+
+#[test]
+fn gop_plans_stop_at_control_boundaries_and_ignore_unfinished_inputs() {
+    use wmedia_core::FramePool;
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let mut look = Lookahead::new(EncodingMode::Recording, 3, None);
+    let mut pool = FramePool::<Yuv420p>::new(size, 1).unwrap();
+    let frame = pool.try_acquire().unwrap().freeze();
+    for _ in 0..=EncodingMode::Recording.lookahead() {
+        look.push(
+            frame.clone().into(),
+            false,
+            [None; 2],
+            &crate::SearchTuning::default(),
+            InputOptions::default(),
+        );
+    }
+    let plan = |look: &Lookahead| look.gop_plan(u32::MAX);
+    assert_eq!(plan(&look), GopPlan::Regular);
+    for entry in &mut look.queue {
+        entry.analysis.prediction_error = 2.;
+    }
+    look.queue.back_mut().unwrap().analysis.prediction_error = 100.;
+    assert_eq!(plan(&look), GopPlan::Regular);
+    for (i, entry) in look.queue.iter_mut().enumerate() {
+        entry.preview.luma.fill(if i % 2 == 0 { 8 } else { 0 });
+    }
+    assert_eq!(plan(&look), GopPlan::LargeSteps);
+    for entry in &mut look.queue {
+        entry.preview.luma.fill(0);
+        entry.analysis.prediction_error = 0.25;
+    }
+    assert_eq!(plan(&look), GopPlan::Quiet);
+    for entry in &mut look.queue {
+        entry.analysis.prediction_error = 0.01;
+    }
+    assert_eq!(plan(&look), GopPlan::Regular);
+    for (i, entry) in look.queue.iter_mut().enumerate() {
+        entry.analysis.prediction_error = if i % 2 == 0 { 0.1 } else { 0.4 };
+    }
+    assert_eq!(plan(&look), GopPlan::Regular);
+    for entry in &mut look.queue {
+        entry.analysis.prediction_error = 2.;
+    }
+    for entry in look.queue.iter_mut().step_by(2) {
+        entry.analysis.prediction_error = 0.;
+    }
+    assert_eq!(plan(&look), GopPlan::Variable);
+    assert_eq!(look.gop_plan(5), GopPlan::Regular);
+    look.queue[5].force = true;
+    assert_eq!(plan(&look), GopPlan::Regular);
+    look.queue[5].force = false;
+    look.queue[1].rate = Some(100_000);
+    assert_eq!(plan(&look), GopPlan::Regular);
+    look.queue[1].rate = None;
+    for entry in look.queue.iter_mut().skip(1).step_by(2) {
+        entry.analysis.prediction_error = 0.75;
+    }
+    assert_eq!(plan(&look), GopPlan::Holds);
+    look.queue[3].preview.luma.fill(15);
+    look.queue[4].preview.luma.fill(15);
+    assert!(look.returns_to_anchor(8));
+    assert!(!look.returns_to_anchor(4));
+    assert_eq!(plan(&look), GopPlan::Returning);
+    look.queue[5].force = true;
+    assert_eq!(plan(&look), GopPlan::Regular);
+}
+
+#[test]
+fn recording_anchor_policy_resets_and_respects_explicit_references() {
+    use crate::{H264Config, PReferences, RateControl};
+    use wmedia_core::{Session, TimeBase};
+
+    let size = Video {
+        width: 128.try_into().unwrap(),
+        height: 96.try_into().unwrap(),
+    };
+    let clock = TimeBase::new(1, 60).unwrap();
+    let mut config = H264Config::preset(EncodingMode::Recording, RateControl::Crf(28));
+    let mut enc = H264Encoder::new(config.clone(), size, clock, clock).unwrap();
+    assert!(enc.recording_costs);
+    enc.gop_plan = GopPlan::Returning;
+    enc.reset().unwrap();
+    assert_eq!(enc.gop_plan, GopPlan::Regular);
+    for depth in [PReferences::One, PReferences::Two] {
+        config.p_references = depth;
+        enc.reconfigure(config.clone()).unwrap();
+        assert_eq!(enc.recording_costs, depth == PReferences::Two);
+        assert_eq!(GopPlan::Returning.with_references(depth), GopPlan::Regular);
+    }
+    assert_eq!(
+        GopPlan::Returning.with_references(PReferences::Auto),
+        GopPlan::Returning
+    );
+    assert_eq!(
+        GopPlan::Steady.with_references(PReferences::Two),
+        GopPlan::Steady
+    );
 }
 
 #[test]

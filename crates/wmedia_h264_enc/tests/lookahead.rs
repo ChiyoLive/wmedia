@@ -1541,6 +1541,77 @@ fn adaptive_pairs_keep_both_decode_slots_at_idr_and_drain() {
 
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
 #[test]
+fn recording_accepts_the_same_reduced_history_with_and_without_preparation() {
+    let workers = std::sync::Arc::new(
+        rayon_core::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap(),
+    );
+    let size = Video {
+        width: 96.try_into().unwrap(),
+        height: 66.try_into().unwrap(),
+    };
+    let run = |prepare: bool, overlap: bool, pictures: u8| {
+        let mut config = H264Config::preset(EncodingMode::Recording, RateControl::Crf(29));
+        config.keyframe_interval = Some(42);
+        config.slices = 3;
+        config.threads.pool = Some(workers.clone());
+        config.threads.pictures = Some(pictures);
+        config.parallel_lookahead = overlap;
+        let mut enc = H264Encoder::new(config, size, time(), time()).unwrap();
+        let mut analyzer = enc.input_analyzer().unwrap();
+        let depth = EncodingMode::Recording.lookahead();
+        let mut pool = FramePool::<Yuv420p>::new(size, depth + 2).unwrap();
+        let mut output = Vec::new();
+        for i in 0..104 + depth {
+            if i < 104 {
+                if i == 51 {
+                    enc.request_idr();
+                }
+                let mut frame = pool.try_acquire().unwrap();
+                let (pixels, stride) = frame.plane_mut(0).unwrap();
+                // Alternate exact repeats and irregular updates to a
+                // textured region. Keep the rest of the picture stable.
+                let phase = (i / 2 * 11) % 37;
+                for (y, row) in pixels.chunks_mut(stride).enumerate() {
+                    for (x, px) in row.iter_mut().take(96).enumerate() {
+                        let shift = if x < 64 { phase } else { 0 };
+                        *px = (32 + ((x + shift) * 19 + y * 31 + x * y) % 192) as u8;
+                    }
+                }
+                let mut f = frame.freeze();
+                f.pts = Some(Timestamp {
+                    ticks: i as i64,
+                    time_base: time(),
+                });
+                if prepare && i != 24 {
+                    if i == 33 {
+                        drop(analyzer.prepare(f.clone()));
+                    }
+                    enc.send_prepared(analyzer.prepare(f)).unwrap();
+                } else {
+                    enc.send(f).unwrap();
+                }
+            } else {
+                enc.finish().unwrap();
+            }
+            if let Output::Ready(packet) = enc.receive().unwrap() {
+                output.push((packet.timing.pts, packet.timing.dts, packet.data.to_vec()));
+            }
+        }
+        assert_eq!(output.len(), 104);
+        assert!(matches!(enc.receive(), Ok(Output::End)));
+        output
+    };
+    let serial = run(false, false, 0);
+    assert_eq!(serial, run(false, true, 0));
+    assert_eq!(serial, run(true, true, 0));
+    assert_eq!(run(true, false, 4), run(false, false, 4));
+}
+
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+#[test]
 fn overlapped_temporal_analysis_preserves_order_and_bytes() {
     let workers = std::sync::Arc::new(
         rayon_core::ThreadPoolBuilder::new()
