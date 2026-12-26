@@ -369,7 +369,7 @@ pub(super) enum GopPlan {
     #[default]
     Regular,
     Steady,
-    FastPan,
+    LargeSteps,
     Quiet,
     Variable,
     Holds,
@@ -682,13 +682,20 @@ impl Lookahead {
         let moving = total >= 0.5 * frames as f32;
         let steady = 4. * variation < total;
         if frames >= 8 && moving && steady {
-            // Prediction error can stay small even when motion over
-            // several consecutive pictures exceeds the search range.
-            if travel < (LARGE_CHANGE / 2) * frames as u32 {
-                return GopPlan::Steady;
+            // A good one-step predictor need not cover the next anchor.
+            // Keep the path checks if the expected change over a whole
+            // group reaches the same limit as a single large transition.
+            if travel * (self.max_b as u32 + 1) >= LARGE_CHANGE * frames as u32 {
+                return if recording {
+                    GopPlan::LargeSteps
+                } else {
+                    GopPlan::Regular
+                };
             }
-            if 4 * pans >= frames {
-                return GopPlan::FastPan;
+            // The longer Recording window can distinguish coherent
+            // movement from local changes with similar residual energy.
+            if !recording || 8 * pans >= frames {
+                return GopPlan::Steady;
             }
         }
         if !recording || frames < 2 * self.max_b || 4 * pans >= frames {
@@ -992,7 +999,7 @@ impl Lookahead {
             // at even quality when the chosen distance changes.
             policy.groups.full_span = false;
         }
-        if matches!(encoder.gop_plan, GopPlan::Variable | GopPlan::FastPan) {
+        if matches!(encoder.gop_plan, GopPlan::Variable | GopPlan::LargeSteps) {
             policy.qp.paired_p = [0; 2];
         } else if encoder.gop_plan == GopPlan::Holds {
             policy.groups.sparse_groups = false;
@@ -1183,7 +1190,7 @@ impl Lookahead {
                 policy.qp.live_idr
             } else if plan == GopPlan::Variable {
                 -1
-            } else if plan == GopPlan::FastPan {
+            } else if plan == GopPlan::LargeSteps {
                 -2
             } else {
                 policy.qp.recording_idr
@@ -2274,8 +2281,13 @@ fn gop_plans_stop_at_control_boundaries_and_ignore_unfinished_inputs() {
         entry.analysis.prediction_error = 2.;
     }
     look.queue.back_mut().unwrap().analysis.prediction_error = 100.;
-    assert_eq!(plan(&look), GopPlan::Steady);
+    assert_eq!(plan(&look), GopPlan::Regular);
+    for (i, entry) in look.queue.iter_mut().enumerate() {
+        entry.preview.luma.fill(if i % 2 == 0 { 8 } else { 0 });
+    }
+    assert_eq!(plan(&look), GopPlan::LargeSteps);
     for entry in &mut look.queue {
+        entry.preview.luma.fill(0);
         entry.analysis.prediction_error = 0.25;
     }
     assert_eq!(plan(&look), GopPlan::Quiet);
