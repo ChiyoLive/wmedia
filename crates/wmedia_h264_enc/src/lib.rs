@@ -79,6 +79,7 @@ pub struct H264Encoder {
     parallel_b: bool,
     prepared_b: Option<(u32, u8)>,
     allow_b_refinement: bool,
+    live_preset: bool,
     b_exhausted: bool,
     interval: u32,
     position: u32,
@@ -178,15 +179,13 @@ impl H264Encoder {
         let tools = config.coding_tools();
         // Save the caller's policy before picture offsets and motion feedback.
         // Never expand a custom search or a time-budgeted one.
-        let allow_b_refinement = config.mode == EncodingMode::Live
+        let live = config.mode == EncodingMode::Live
             && config.tools.rdo
             && rate.is_abr()
-            && config.search_budget.is_none()
-            && search.motion.strategy == tuning::MotionSearch::Coupled
-            && {
-                let preset = SearchTuning::preset(EncodingMode::Live);
-                search.motion == preset.motion && search.b_prediction == preset.b_prediction
-            };
+            && config.search_budget.is_none();
+        let preset = live.then(|| SearchTuning::preset(EncodingMode::Live));
+        let allow_b_refinement = preset
+            .is_some_and(|p| search.motion == p.motion && search.b_prediction == p.b_prediction);
         // Adaptive slices choose their own rows at each IDR.
         let leading =
             search.leading_rows && !search.balance_slices && tools.entropy == Entropy::Cavlc;
@@ -222,6 +221,7 @@ impl H264Encoder {
             parallel_b: config.parallel_b_frames,
             prepared_b: None,
             allow_b_refinement,
+            live_preset: preset == Some(search),
             b_exhausted: false,
             interval: resolved.keyframe_interval,
             position: 0,
@@ -493,6 +493,12 @@ impl H264Encoder {
         } else {
             rate.motion_delta(&frame, &self.bands)?
         };
+        let refine_live = self.live_abr_headroom(None);
+        if refine_live {
+            // Preserve the caller's tuning and the lookahead's per-picture
+            // decisions. Refine the integer partition winners in this job only.
+            search.partition_flow = Some(Default::default());
+        }
         // Seed the feedback QP before applying temporary picture offsets.
         let nominal = rate
             .start(&frame, idr)
@@ -591,6 +597,7 @@ impl H264Encoder {
                 contrast_aq,
                 temporal_model,
                 rdo: self.rdo,
+                refine_live,
                 pan,
                 stationary,
                 search,
@@ -600,9 +607,13 @@ impl H264Encoder {
                 } else {
                     tuning::Inter4Rdo::Off
                 },
-                inter8_rate: self.tuning.inter8_rate,
-                inter4_trellis: self.tuning.inter4_trellis,
-                local_trellis: self.tuning.local_trellis,
+                inter8_rate: if refine_live {
+                    16
+                } else {
+                    self.tuning.inter8_rate
+                },
+                inter4_trellis: refine_live || self.tuning.inter4_trellis,
+                local_trellis: refine_live || self.tuning.local_trellis,
                 chroma_discount,
                 game_detail: self.tuning.game_detail && self.rdo == Some(EncodingMode::Recording),
                 intra_trellis: self.tuning.intra_trellis && self.rdo.is_some(),
@@ -906,8 +917,7 @@ impl H264Encoder {
     // a tight VBV. Require room for one second at the applicable rate,
     // including an update queued on the input about to be dispatched.
     fn live_abr_headroom(&self, pending: Option<u32>) -> bool {
-        self.live_abr_rdo()
-            && self.config.search_budget.is_none()
+        self.live_preset
             && self.config.max_bitrate.is_none()
             && matches!(self.rate.mode(), RateControl::Abr { bitrate, vbv_size }
                 if vbv_size >= pending.unwrap_or(bitrate))

@@ -139,7 +139,7 @@ fn default_streams_are_frozen() {
     // Bytes and FNV-1a hash with four slices, then with one.
     let expected = [
         (136049, 0xf6442f15b13b3b14, 128510, 0xe855ceda9f6a7061),
-        (116332, 0xaa1a910e4fa91a33, 108320, 0xe4031933a0007ae5),
+        (115791, 0xe9d568bace3be62f, 109680, 0x64cc64f613c79969),
         (104756, 0x807fffb1a1f9426c, 94531, 0xd8c34531a1a6b3e2),
     ];
     assert_eq!(actual, expected);

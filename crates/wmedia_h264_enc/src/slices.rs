@@ -109,6 +109,7 @@ pub(super) struct Job {
     pub contrast_aq: bool,
     pub temporal_model: crate::tuning::TemporalModel,
     pub rdo: Option<crate::EncodingMode>,
+    pub refine_live: bool,
     pub pan: Option<[i32; 2]>,
     pub stationary: bool,
     pub min_skip_mse: u32,

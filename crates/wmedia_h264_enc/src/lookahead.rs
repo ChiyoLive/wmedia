@@ -1697,6 +1697,18 @@ fn live_headroom_uses_the_queued_rate_and_respects_a_second_bucket() {
     assert!(encoder.live_abr_headroom(None));
     assert!(encoder.live_abr_headroom(Some(100_000)));
     assert!(!encoder.live_abr_headroom(Some(200_001)));
+    // Individual overrides must not silently pick up a longer search,
+    // even if the motion policy itself still matches the preset.
+    let mut custom = config.clone();
+    custom.search.inter8_rate = 12;
+    let encoder = H264Encoder::new(custom, size, time, time).unwrap();
+    assert!(!encoder.live_abr_headroom(None));
+    assert!(encoder.allow_b_refinement);
+    let mut limited = config.clone();
+    limited.search_budget = Some(std::time::Duration::from_millis(8));
+    let encoder = H264Encoder::new(limited, size, time, time).unwrap();
+    assert!(!encoder.live_abr_headroom(None));
+    assert!(!encoder.allow_b_refinement);
     config.max_bitrate = Some(crate::Vbv {
         bitrate: 300_000,
         buffer_bits: 100_000,
