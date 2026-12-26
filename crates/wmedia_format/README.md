@@ -69,12 +69,14 @@ A rejected call changes nothing, and errors about sound name the track. The `Con
 
 A position in the file is rounded once, to the nearest microsecond. With the sample of slack above, a sound is never more than one sample and half a microsecond off its place.
 
-FFmpeg 9.1 plays the start of each track on the exact sample. It finds the end only if the first unit of the track, with its preroll, starts at the start of the file or earlier. The index is right in all cases, and an application that knows the duration of the track can cut the sound itself.
+### Playback at the end of an AAC track
 
-- **The first unit starts within the first 1024 samples of the file.** FFmpeg can stop too early, by as many samples as the unit starts after the file. B pictures delay the first picture and lead to this. With two pictures of delay at 60 per second and a new encoder, the last 576 valid samples (12 ms) can be missing. Add silence at the end if every sample counts.
-- **It starts later.** FFmpeg plays the last unit whole, which is up to 1023 samples too much. If a shared encoder goes on after the end, this is its real sound at full level.
+The MP4 index gives the last AAC unit its exact duration. A player can still output all 1024 samples. In the multi-track tests FFmpeg aligned the start correctly, but the end depended on the player.
 
-Other players and editors have not been tested.
+- **FFmpeg 6.1.1, 7.1.1 and 8.0.1** played the whole last unit even for a track starting at zero. For example, a cut at sample 300001 left 993 valid samples in the last unit and playback returned 300032 samples.
+- **FFmpeg 9.1** respected the cut when the first packet, including preroll, started at or before file time zero. For a later start it played the last unit whole or stopped early by the offset of that first packet when the resulting end fell inside the last unit. Two pictures of delay at 60 fps put the first packet at sample 1600 − 1024 = 576 at 48 kHz. A player can then omit 576 valid samples (12 ms).
+
+For an exact cut, decode the complete units including preroll and apply the indexed range to the PCM. Trimming a player's output cannot restore missing samples. Up to 1023 extra samples can contain real sound from a shared encoder. Other players and editors have not been tested.
 
 ## Recover a flat MP4
 
@@ -150,3 +152,9 @@ The index needs 24 bytes of memory for each picture and 8 for each unit of sound
 For an external video codec, supply a local `Mp4CodecMapping` to `Recording::mapped_video`. The adapter supplies a complete sample entry and the application supplies ready-to-write MP4 samples with explicit durations. The writer checks entry framing and limits the entry to 16 MiB. The mapping owns codec-specific validation. See the [downstream test](tests/interop.rs).
 
 Run `cargo test --release --locked -p wmedia_format -- --include-ignored` with external ffprobe and FFmpeg installed to check playback and packet times. The [recording tests](tests/recording.rs) cover all containers, the [multi-track tests](tests/mp4/multitrack.rs) read the index independently and compare decoded sound with its source. The [recovery tests](tests/mp4/recovery.rs) cut and damage both files at every kind of place and kill a process that records.
+
+The AAC end tests check the edit list, track and media durations, each unit's duration and the indexed bytes against the input. These checks are exact. For playback the tests accept an exact cut or one of the [observed last-unit boundaries](#playback-at-the-end-of-an-aac-track). They check the decoded sample count before comparing the audible part with the source. To see each difference in samples, run
+
+```sh
+cargo test --release --locked -p wmedia_format --test mp4 -- --include-ignored --nocapture multitrack
+```
