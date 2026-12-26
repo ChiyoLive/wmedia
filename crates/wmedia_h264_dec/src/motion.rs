@@ -6,6 +6,90 @@ use crate::{
 };
 use wmedia_h264::Error;
 
+type Candidates = [(i8, Vector); 3];
+
+/// One motion predictor per list for a whole macroblock. Only three of the
+/// surrounding blocks participate, so no scratch field is needed.
+#[derive(Clone, Copy)]
+pub(crate) struct Position {
+    pub at: usize,
+    pub width: usize,
+    pub beside: [bool; 4],
+}
+
+impl Position {
+    #[inline]
+    fn neighbours(self, motion: &MotionRows<'_>, list: usize) -> Candidates {
+        let Self { at, width, beside } = self;
+        let read = |mb: usize, block: usize, quarter: usize| {
+            let i = mb - motion.first;
+            let reference = motion.references[i][list][quarter];
+            let vector = if reference >= 0 {
+                motion.vectors[list][i][block]
+            } else {
+                [0; 2]
+            };
+            (reference, vector)
+        };
+        let missing = (UNAVAILABLE, [0; 2]);
+        let a = if beside[0] {
+            read(at - 1, 3, 1)
+        } else {
+            missing
+        };
+        let b = if beside[1] {
+            read(at - width, 12, 2)
+        } else {
+            missing
+        };
+        let c = if beside[2] {
+            read(at + 1 - width, 12, 2)
+        } else if beside[3] {
+            read(at - width - 1, 15, 3)
+        } else {
+            missing
+        };
+        [a, b, c]
+    }
+
+    #[inline]
+    pub fn predict(self, motion: &MotionRows<'_>, list: usize, index: i8, skip: bool) -> Vector {
+        let near = self.neighbours(motion, list);
+        if skip
+            && near[..2]
+                .iter()
+                .any(|&(r, v)| r == UNAVAILABLE || (r == 0 && v == [0; 2]))
+        {
+            [0; 2]
+        } else {
+            median(near, index)
+        }
+    }
+}
+
+/// Median prediction (clause 8.4.1.3).
+#[inline]
+fn median(near: Candidates, reference: i8) -> Vector {
+    let [a, b, c] = near;
+    // A single matching reference takes precedence over the median.
+    let mask = u8::from(a.0 == reference)
+        | (u8::from(b.0 == reference) << 1)
+        | (u8::from(c.0 == reference) << 2);
+    match mask {
+        1 => return a.1,
+        2 => return b.1,
+        4 => return c.1,
+        _ => {}
+    }
+    if b.0 == UNAVAILABLE && c.0 == UNAVAILABLE && a.0 != UNAVAILABLE {
+        return a.1;
+    }
+    std::array::from_fn(|i| {
+        let (a, b, c) = (a.1[i], b.1[i], c.1[i]);
+        a.max(b).min(a.min(b).max(c))
+    })
+}
+
 // One row above the macroblock and one column on either side. Rows have six
 // entries, and the one at the top right is the only neighbour on that side.
 const ROW: usize = 6;
@@ -31,7 +115,7 @@ struct List {
 }
 
 #[derive(Default)]
-struct Direct {
+pub(crate) struct Direct {
     vectors: [[Vector; 16]; 2],
     references: [[i8; 4]; 2],
 }
@@ -40,7 +124,7 @@ struct Direct {
 #[derive(Default)]
 pub(crate) struct Lists {
     lists: [List; 2],
-    direct: Direct,
+    pub direct: Direct,
 }
 
 /// Motion of the current macroblock and of the blocks around it.
@@ -58,10 +142,9 @@ impl<'a> Field<'a> {
         memory: &'a mut Lists,
         motion: &MotionRows<'_>,
         near: &Near,
-        at: usize,
-        width: usize,
-        beside: [bool; 4],
+        position: Position,
     ) -> Self {
+        let Position { at, width, beside } = position;
         let Lists { lists, direct } = memory;
         for list in lists.iter_mut().take(slice.active_lists) {
             list.references = [UNAVAILABLE; SIZE];
@@ -102,14 +185,14 @@ impl<'a> Field<'a> {
         }
         if slice.cabac {
             for (list, into) in lists.iter_mut().enumerate().take(slice.active_lists) {
-                if let Some(left) = &near.left {
+                if let Some(left) = near.left {
                     for y in 0..4 {
                         into.differences[place(0, y) - 1] = left.differences[list][y];
                     }
                     into.larger[3] = left.larger[list][0];
                     into.larger[6] = left.larger[list][1];
                 }
-                if let Some(top) = &near.top {
+                if let Some(top) = near.top {
                     into.differences[1..5].copy_from_slice(&top.differences[list]);
                     into.larger[1..3].copy_from_slice(&top.larger[list]);
                 }
@@ -163,34 +246,9 @@ impl<'a> Field<'a> {
         [larger[at - 1], larger[at - 3]]
     }
 
-    // References and vectors of the neighbours A, B and C.
-    #[inline]
-    fn neighbours(&self, list: usize, [x, y, w, _]: [usize; 4]) -> [(i8, Vector); 3] {
-        let list = &self.lists[list];
-        let at = place(x, y);
-        let get = |i: usize| (list.references[i], list.vectors[i]);
-        let mut c = get(at - ROW + w);
-        if c.0 == UNAVAILABLE {
-            c = get(at - ROW - 1);
-        }
-        [get(at - 1), get(at - ROW), c]
-    }
-
     /// Median prediction (clause 8.4.1.3).
     pub fn predict(&self, list: usize, part: [usize; 4], reference: i8) -> Vector {
-        let near = self.neighbours(list, part);
-        let [a, b, c] = near;
-        let mut equal = near.iter().filter(|n| n.0 == reference);
-        if let (Some(only), None) = (equal.next(), equal.next()) {
-            return only.1;
-        }
-        if b.0 == UNAVAILABLE && c.0 == UNAVAILABLE && a.0 != UNAVAILABLE {
-            return a.1;
-        }
-        std::array::from_fn(|i| {
-            let (a, b, c) = (a.1[i], b.1[i], c.1[i]);
-            a.max(b).min(a.min(b).max(c))
-        })
+        median(neighbours(&self.lists[list], part), reference)
     }
 
     /// Prediction of the parts of a macroblock, which prefers one neighbour
@@ -209,7 +267,7 @@ impl<'a> Field<'a> {
             (Split::Columns, _) => 2,
             _ => return self.predict(list, part, reference),
         };
-        let near = self.neighbours(list, part)[preferred];
+        let near = neighbours(&self.lists[list], part)[preferred];
         if near.0 == reference {
             near.1
         } else {
@@ -217,135 +275,14 @@ impl<'a> Field<'a> {
         }
     }
 
-    /// Motion of P_Skip.
-    pub fn skip(&mut self) {
-        const WHOLE: [usize; 4] = [0, 0, 4, 4];
-        let list = &self.lists[0];
-        let still = [place(0, 0) - 1, place(0, 0) - ROW].iter().any(|&i| {
-            list.references[i] == UNAVAILABLE
-                || (list.references[i] == 0 && list.vectors[i] == [0; 2])
-        });
-        let vector = if still {
-            [0; 2]
-        } else {
-            self.predict(0, WHOLE, 0)
-        };
-        self.fill(0, WHOLE, 0, vector);
-    }
-
-    /// Derive direct motion. Without `quarters` it applies to the whole
-    /// macroblock, and the result is the coarsest possible split. Otherwise
-    /// [use_direct](Self::use_direct) selects quarters later.
-    pub fn direct(&mut self, at: usize, quarters: Option<[bool; 4]>) -> Result<Split, Error> {
-        let slice = self.slice;
-        let future = slice.lists[1].first().ok_or(Error::Range)?;
-        let motion = future.picture.motion();
-        let colocated = motion.references.done().get(at).ok_or(Error::Range)?;
-        let vectors = [0, 1].map(|list: usize| motion.vectors[list].done().get(at));
-        let [Some(first), Some(second)] = vectors else {
-            return Err(Error::Range);
-        };
-        let future_vectors = [first, second];
-        // Block of the colocated picture for each block here.
-        let source = |block: usize| {
-            if slice.direct_8x8_inference {
-                block % 4 / 2 * 3 + block / 8 * 12
-            } else {
-                block
-            }
-        };
-        let quarter = |block: usize| block % 4 / 2 + block / 8 * 2;
-        // List and index of the colocated reference.
-        let origin = |quarter: usize| {
-            let [first, second] = [colocated[0][quarter], colocated[1][quarter]];
-            if first >= 0 { (0, first) } else { (1, second) }
-        };
-        if slice.spatial_direct {
-            let mut references = [-1i8; 2];
-            let mut vectors = [[0i16; 2]; 2];
-            for list in 0..2 {
-                let near = self.neighbours(list, [0, 0, 4, 4]);
-                let least = near.map(|n| n.0 as u8).into_iter().min().unwrap_or(255);
-                if least < 128 {
-                    references[list] = least as i8;
-                    vectors[list] = self.predict(list, [0, 0, 4, 4], least as i8);
-                }
-            }
-            if references == [-1; 2] {
-                references = [0; 2];
-            }
-            let moving = [0, 1].map(|l| references[l] == 0 && vectors[l] != [0; 2]);
-            self.direct.references = references.map(|r| [r; 4]);
-            self.direct.vectors = vectors.map(|v| [v; 16]);
-            // Blocks that stand still in the next picture do so here.
-            if moving != [false; 2] && !future.long_term {
-                for block in 0..16 {
-                    let (list, reference) = origin(quarter(block));
-                    let vector = future_vectors[list][source(block)];
-                    if reference == 0 && vector.iter().all(|v| (-1..=1).contains(v)) {
-                        for (vectors, moving) in self.direct.vectors.iter_mut().zip(moving) {
-                            if moving {
-                                vectors[block] = [0; 2];
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            let slots = motion.slots.done().get(at).ok_or(Error::Range)?;
-            let mut distances = [Distance::Whole; 4];
-            for (i, distance) in distances.iter_mut().enumerate() {
-                // The others may refer to pictures that this slice lacks.
-                if quarters.is_some_and(|q| !q[i]) {
-                    continue;
-                }
-                let (list, reference) = origin(i);
-                let mut index = 0;
-                if reference >= 0 {
-                    let id = future.picture.numbers.get(usize::from(slots[list][i]));
-                    let same = |r: &wmedia_h264::Reference<_>| Some(&r.id) == id;
-                    index = slice.lists[0].iter().position(same).ok_or(Error::Range)?;
-                }
-                *distance = *slice.distances.get(index).ok_or(Error::Range)?;
-                self.direct.references[0][i] = index as i8;
-                self.direct.references[1][i] = 0;
-            }
-            for block in 0..16 {
-                let (list, reference) = origin(quarter(block));
-                let vector = if reference >= 0 {
-                    future_vectors[list][source(block)]
-                } else {
-                    [0; 2]
-                };
-                let past = match distances[quarter(block)] {
-                    Distance::Whole => vector,
-                    Distance::Scaled(factor) => {
-                        vector.map(|v| ((factor * i32::from(v) + 128) >> 8) as i16)
-                    }
-                };
-                let next = match distances[quarter(block)] {
-                    Distance::Whole => [0; 2],
-                    Distance::Scaled(_) => std::array::from_fn(|i| past[i].wrapping_sub(vector[i])),
-                };
-                self.direct.vectors[0][block] = past;
-                self.direct.vectors[1][block] = next;
-            }
-        }
-        if quarters.is_some() {
-            return Ok(Split::Quarters);
-        }
-        for list in 0..2 {
-            for quarter in 0..4 {
-                self.use_direct(list, quarter);
-            }
-        }
-        let Direct {
-            vectors,
-            references,
-        } = &*self.direct;
-        let same = (0..2)
-            .all(|l| vectors[l] == [vectors[l][0]; 16] && references[l] == [references[l][0]; 4]);
-        Ok(if same { Split::Whole } else { Split::Quarters })
+    /// Prepare the direct quarters before decoding any other partitions.
+    pub fn direct(&mut self, at: usize, quarters: [bool; 4]) -> Result<(), Error> {
+        let lists = &self.lists;
+        self.direct
+            .derive(self.slice, at, Some(quarters), |list| {
+                neighbours(&lists[list], [0, 0, 4, 4])
+            })
+            .map(|_| ())
     }
 
     /// Copy one quarter of the derived direct motion.
@@ -392,5 +329,258 @@ impl<'a> Field<'a> {
                 }
             }
         }
+    }
+}
+
+// References and vectors of the neighbours A, B and C of a partition.
+#[inline]
+fn neighbours(list: &List, [x, y, w, _]: [usize; 4]) -> Candidates {
+    let at = place(x, y);
+    let get = |i: usize| (list.references[i], list.vectors[i]);
+    let mut c = get(at - ROW + w);
+    if c.0 == UNAVAILABLE {
+        c = get(at - ROW - 1);
+    }
+    [get(at - 1), get(at - ROW), c]
+}
+
+// With direct_8x8_inference_flag one colocated corner supplies all
+// four 4×4 blocks of a quarter. Scale or test its vector only once.
+#[inline(always)]
+fn direct_blocks(infer: bool, mut visit: impl FnMut(usize, usize, &[usize])) {
+    if infer {
+        for (quarter, source) in [0, 3, 12, 15].into_iter().enumerate() {
+            let i = quarter % 2 * 2 + quarter / 2 * 8;
+            visit(quarter, source, &[i, i + 1, i + 4, i + 5]);
+        }
+    } else {
+        for block in 0..16 {
+            visit(block % 4 / 2 + block / 8 * 2, block, &[block]);
+        }
+    }
+}
+
+// Spatial direct predicts one vector per list. Only blocks forced to
+// zero by colocated motion can differ. Interpolate equal 8x8 neighbours
+// as one rectangle, preserving all vectors for prediction and filtering.
+fn spatial_split(still: u16, infer: bool) -> Split {
+    match still {
+        0 | 0xffff => Split::Whole,
+        0x00ff | 0xff00 if infer => Split::Rows,
+        0x3333 | 0xcccc if infer => Split::Columns,
+        _ => Split::Quarters,
+    }
+}
+
+impl Direct {
+    /// Direct macroblocks have no coded differences or reference indices
+    /// for the entropy contexts. Publish the derived motion directly.
+    pub fn whole(
+        &mut self,
+        slice: &Slice,
+        pos: Position,
+        motion: &mut MotionRows<'_>,
+    ) -> Result<Split, Error> {
+        let split = self.derive(slice, pos.at, None, |l| pos.neighbours(motion, l))?;
+        let at = pos.at - motion.first;
+        for list in 0..2 {
+            let references = self.references[list];
+            motion.vectors[list][at] = self.vectors[list];
+            motion.references[at][list] = references;
+            motion.slots[at][list] = if slice.spatial_direct {
+                [slot(slice, list, references[0]); 4]
+            } else {
+                references.map(|r| slot(slice, list, r))
+            };
+        }
+        Ok(split)
+    }
+
+    fn derive(
+        &mut self,
+        slice: &Slice,
+        at: usize,
+        quarters: Option<[bool; 4]>,
+        neighbours: impl Fn(usize) -> Candidates,
+    ) -> Result<Split, Error> {
+        let future = slice.lists[1].first().ok_or(Error::Range)?;
+        let motion = future.picture.motion();
+        let colocated = motion.references.done().get(at).ok_or(Error::Range)?;
+        let vectors = [0, 1].map(|list: usize| motion.vectors[list].done().get(at));
+        let [Some(first), Some(second)] = vectors else {
+            return Err(Error::Range);
+        };
+        let future_vectors = [first, second];
+        // List and index of the colocated reference.
+        let origin = |quarter: usize| {
+            let [first, second] = [colocated[0][quarter], colocated[1][quarter]];
+            if first >= 0 { (0, first) } else { (1, second) }
+        };
+        if slice.spatial_direct {
+            let mut references = [-1i8; 2];
+            let mut vectors = [[0i16; 2]; 2];
+            for list in 0..2 {
+                let near = neighbours(list);
+                let least = near.map(|n| n.0 as u8).into_iter().min().unwrap_or(255);
+                if least < 128 {
+                    references[list] = least as i8;
+                    vectors[list] = median(near, least as i8);
+                }
+            }
+            if references == [-1; 2] {
+                references = [0; 2];
+            }
+            let moving = [0, 1].map(|l| references[l] == 0 && vectors[l] != [0; 2]);
+            self.references = references.map(|r| [r; 4]);
+            self.vectors = vectors.map(|v| [v; 16]);
+            // Blocks that stand still in the next picture do so here.
+            let mut still = 0u16;
+            if moving != [false; 2] && !future.long_term {
+                direct_blocks(slice.direct_8x8_inference, |quarter, source, blocks| {
+                    let (list, reference) = origin(quarter);
+                    let vector = future_vectors[list][source];
+                    if reference == 0 && vector.iter().all(|v| (-1..=1).contains(v)) {
+                        for &block in blocks {
+                            still |= 1 << block;
+                        }
+                        for (vectors, moving) in self.vectors.iter_mut().zip(moving) {
+                            if moving {
+                                for &block in blocks {
+                                    vectors[block] = [0; 2];
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            Ok(spatial_split(still, slice.direct_8x8_inference))
+        } else {
+            let slots = motion.slots.done().get(at).ok_or(Error::Range)?;
+            let mut distances = [Distance::Whole; 4];
+            for (i, distance) in distances.iter_mut().enumerate() {
+                // The others may refer to pictures that this slice lacks.
+                if quarters.is_some_and(|q| !q[i]) {
+                    continue;
+                }
+                let (list, reference) = origin(i);
+                let mut index = 0;
+                if reference >= 0 {
+                    let id = future.picture.numbers.get(usize::from(slots[list][i]));
+                    let same = |r: &wmedia_h264::Reference<_>| Some(&r.id) == id;
+                    index = slice.lists[0].iter().position(same).ok_or(Error::Range)?;
+                }
+                *distance = *slice.distances.get(index).ok_or(Error::Range)?;
+                self.references[0][i] = index as i8;
+                self.references[1][i] = 0;
+            }
+            direct_blocks(slice.direct_8x8_inference, |quarter, source, blocks| {
+                let (list, reference) = origin(quarter);
+                let vector = if reference >= 0 {
+                    future_vectors[list][source]
+                } else {
+                    [0; 2]
+                };
+                let past = match distances[quarter] {
+                    Distance::Whole => vector,
+                    Distance::Scaled(factor) => {
+                        vector.map(|v| ((factor * i32::from(v) + 128) >> 8) as i16)
+                    }
+                };
+                let next = match distances[quarter] {
+                    Distance::Whole => [0; 2],
+                    Distance::Scaled(_) => std::array::from_fn(|i| past[i].wrapping_sub(vector[i])),
+                };
+                for &block in blocks {
+                    self.vectors[0][block] = past;
+                    self.vectors[1][block] = next;
+                }
+            });
+            let uniform = (0..2).all(|l| {
+                self.vectors[l] == [self.vectors[l][0]; 16]
+                    && self.references[l] == [self.references[l][0]; 4]
+            });
+            Ok(if uniform {
+                Split::Whole
+            } else {
+                Split::Quarters
+            })
+        }
+    }
+}
+
+#[test]
+fn whole_block_uses_the_touching_partitions_and_falls_back_to_above_left() {
+    // The first row has already been published. Decode the centre block of
+    // the next two rows, with different references within its neighbours.
+    let mut a = [[[0; 2]; 16]; 5];
+    let mut b = a;
+    let mut references = [[[-1; 4]; 2]; 5];
+    let mut slots = [[[NO_SLOT; 4]; 2]; 5];
+    for (mb, block, quarter, index, vector) in [
+        (3, 3, 1, 0, [4, -6]),
+        (1, 12, 2, 0, [8, -2]),
+        (2, 12, 2, 1, [17, 2]),
+        (0, 15, 3, 1, [1, -9]),
+    ] {
+        references[mb][0][quarter] = index;
+        a[mb][block] = vector;
+    }
+    let motion = MotionRows {
+        first: 3,
+        vectors: [&mut a, &mut b],
+        references: &mut references,
+        slots: &mut slots,
+    };
+    let mut pos = Position {
+        at: 7,
+        width: 3,
+        beside: [true; 4],
+    };
+    assert_eq!(pos.predict(&motion, 0, 0, true), [8, -2]);
+    assert_eq!(pos.predict(&motion, 0, 1, false), [17, 2]);
+    pos.beside[2] = false;
+    assert_eq!(pos.predict(&motion, 0, 1, false), [1, -9]);
+    pos.beside[0] = false;
+    assert_eq!(pos.predict(&motion, 0, 0, true), [0, 0]);
+    assert_eq!(pos.predict(&motion, 0, 0, false), [8, -2]);
+}
+
+#[test]
+fn only_one_matching_reference_overrides_the_median() {
+    let vectors = [[3, -1], [9, -4], [-2, 8]];
+    for mask in 0u8..8 {
+        let near = std::array::from_fn(|i| (((mask >> i) & 1) as i8, vectors[i]));
+        let predicted = if mask.count_ones() == 1 {
+            vectors[mask.trailing_zeros() as usize]
+        } else {
+            [3, -1]
+        };
+        assert_eq!(median(near, 1), predicted);
+    }
+    let absent = (UNAVAILABLE, [0, 0]);
+    assert_eq!(median([(0, vectors[1]), absent, absent], 1), vectors[1]);
+}
+
+#[test]
+fn spatial_direct_only_combines_identical_neighbours() {
+    for pattern in 0..16 {
+        let mut mask = 0;
+        direct_blocks(true, |quarter, _, blocks| {
+            if pattern & (1 << quarter) != 0 {
+                for &block in blocks {
+                    mask |= 1 << block;
+                }
+            }
+        });
+        let expected = match pattern {
+            0 | 15 => Split::Whole,
+            3 | 12 => Split::Rows,
+            5 | 10 => Split::Columns,
+            _ => Split::Quarters,
+        };
+        assert_eq!(spatial_split(mask, true), expected);
+    }
+    for mask in 1..u16::MAX {
+        assert_eq!(spatial_split(mask, false), Split::Quarters);
     }
 }

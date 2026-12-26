@@ -1,7 +1,7 @@
 //! Decoding of one picture, row by row. A job that needs rows of another
 //! picture first is kept there, so that it never blocks a thread.
 use crate::{
-    cabac::{self, Cabac},
+    cabac,
     cavlc::{self, Cavlc},
     deblock::deblock_row,
     growing::Writer,
@@ -171,7 +171,7 @@ impl Job {
             }
             self.check_references(row)?;
             self.finish_row(row);
-            self.syntax.blocks.clear();
+            self.syntax.next_row();
             self.progress.row += 1;
             self.progress.parsed = false;
         }
@@ -187,6 +187,7 @@ impl Job {
                 None => {
                     let index = position.next_slice;
                     let Some(slice) = self.slices.get(index).filter(|s| s.first_mb < end) else {
+                        self.syntax.lost_until(self.layout.width);
                         return Ok(());
                     };
                     position.next_slice += 1;
@@ -195,11 +196,13 @@ impl Job {
                         position.outcome.lost = true;
                         continue;
                     }
+                    self.syntax
+                        .lost_until(slice.first_mb - row * self.layout.width);
                     let data = &self.data[index];
                     let state = if slice.cabac {
                         let first = data.header.div_ceil(8).min(data.bytes.len());
                         let init = (slice.kind != SliceKind::I).then_some(slice.cabac_init);
-                        State::Cabac(Cabac::new(&data.bytes[first..], init, slice.qp).suspend())
+                        State::Cabac(cabac::State::new(&data.bytes[first..], init, slice.qp))
                     } else {
                         State::Cavlc(cavlc::State::new(data.header))
                     };
@@ -223,10 +226,9 @@ impl Job {
             let ended = match &mut active.state {
                 State::Cabac(state) => {
                     let first = data.header.div_ceil(8).min(data.bytes.len());
-                    let mut entropy = Cabac::resume(&data.bytes[first..], state);
-                    let ended = decode_row(slice, &mut entropy, cursor, syntax, motion);
-                    **state = *entropy.suspend();
-                    ended
+                    state.read(&data.bytes[first..], |entropy| {
+                        decode_row(slice, entropy, cursor, syntax, motion)
+                    })
                 }
                 State::Cavlc(state) => match Cavlc::resume(BitReader::new(&data.bytes), state) {
                     Ok(mut entropy) => {
@@ -251,9 +253,9 @@ impl Job {
     // Whether all samples that a row is predicted from are done.
     fn check_references(&mut self, row: usize) -> Result<(), Blocked> {
         let Layout { width, height } = self.layout;
-        let mbs = &self.syntax.mbs[row * width..][..width];
+        let mbs = &self.syntax.mbs;
         if let Some(last) = &self.last
-            && mbs.iter().any(|mb| mb.kind == Kind::Lost)
+            && self.syntax.lost
         {
             let need = Need::Lines(16 * (row + 1));
             if !last.has(need) {
@@ -274,6 +276,18 @@ impl Job {
                 continue;
             }
             let at = row * width + x - motion.first;
+            if mb.split == Split::Whole {
+                for list in 0..2 {
+                    let slot = motion.slots[at][list][0];
+                    if slot != NO_SLOT {
+                        let [_, y] = motion.vectors[list][at][0];
+                        let end = 16 * (row + 1) as i32 + (i32::from(y) >> 2) + 3;
+                        let lowest = &mut lines[usize::from(slot)];
+                        *lowest = (*lowest).max(end).max(1);
+                    }
+                }
+                continue;
+            }
             for list in 0..2 {
                 for (quarter, &slot) in motion.slots[at][list].iter().enumerate() {
                     if slot == NO_SLOT {
@@ -312,7 +326,16 @@ impl Job {
             let [(a, y), (b, cb), (c, cr)] = [y.rest(), cb.rest(), cr.rest()];
             ([y, cb, cr], [a, b, c])
         };
+        // check_references has acquired every line needed by this row.
+        // Snapshot the published prefixes once per picture, not for every
+        // partition and component that predicts from it.
+        let sources: Vec<_> = self
+            .references
+            .iter()
+            .map(|p| [0, 1, 2].map(|i| p.plane(i)))
+            .collect();
         let mut target = Target {
+            sources: &sources,
             planes,
             first,
             layout: self.layout,
@@ -320,28 +343,38 @@ impl Job {
             outcome: &mut self.progress.outcome,
             second: [0; 256],
         };
-        conceal_row(
-            &mut target,
-            &self.syntax,
-            &mut motion,
-            self.last.as_deref(),
-            row,
-        );
-        reconstruct_row(&mut target, &self.syntax, &self.slices, &motion, row);
-        // The row below needs the original samples of this one. The last row
-        // has none.
-        let ready = if row + 1 == height { height } else { row };
-        for row in row.saturating_sub(1)..ready {
-            deblock_row(
-                self.filters,
+        if self.syntax.lost {
+            conceal_row(
                 &mut target,
-                &motion,
-                &self.syntax.mbs,
-                &self.slices,
+                &self.syntax,
+                &mut motion,
+                self.last.as_deref(),
                 row,
             );
         }
-        if ready == height || ready == 0 {
+        reconstruct_row(&mut target, &self.syntax, &self.slices, &motion, row);
+        // The next row's intra predictors need only this unfiltered
+        // scanline. Save it and filter now, while the pixels are hot.
+        let ready = row + 1;
+        if ready < height {
+            for (i, line) in self.syntax.last_line.iter_mut().enumerate() {
+                let stride = self.layout.stride(i);
+                let lines = if i == 0 { 16 } else { 8 };
+                let start = (ready * lines - 1) * stride - first[i];
+                let width = self.layout.width * lines;
+                line.resize(width, 0);
+                line.copy_from_slice(&target.planes[i][start..][..width]);
+            }
+        }
+        deblock_row(
+            self.filters,
+            &mut target,
+            &motion,
+            &self.syntax,
+            &self.slices,
+            row,
+        );
+        if ready == height {
             return;
         }
         // The next filter still reads four lines of luma and two of chroma.

@@ -9,16 +9,38 @@ use wmedia_h264::{
     cabac::{LAST_8X8, LPS, SIGNIFICANT_8X8, TRANSITION, models},
 };
 
-// Rows by complete model instead of pStateIdx, so that one index serves both
-// tables without a bounds check.
-const RANGES: [[u8; 4]; 128] = {
-    let mut rows = [[0; 4]; 128];
+// Keep all four LPS sizes in the context with the state and MPS. The
+// transition then loads the sizes for the next time the context is used.
+#[derive(Clone, Copy)]
+struct Model(u64);
+
+impl Model {
+    const fn new(index: u8) -> Self {
+        let sizes = u32::from_le_bytes(LPS[(index >> 1) as usize]);
+        Self((index as u64) << 32 | sizes as u64)
+    }
+}
+
+const NEXT: [[Model; 2]; 128] = {
+    let mut rows = [[Model(0); 2]; 128];
     let mut i = 0;
-    while i < 128 {
-        rows[i] = LPS[i >> 1];
+    while i < rows.len() {
+        let t = TRANSITION[i];
+        rows[i] = [Model::new(t[i & 1]), Model::new(t[1 ^ (i & 1)])];
         i += 1;
     }
     rows
+};
+
+#[cfg(target_arch = "x86_64")]
+const NORMALIZE: [u8; 512] = {
+    let mut shifts = [0; 512];
+    let mut range = 1;
+    while range < shifts.len() {
+        shifts[range] = ((range as u32).leading_zeros() - 23) as u8;
+        range += 1;
+    }
+    shifts
 };
 
 /// Arithmetic decoder. Long loops work on a copy, which stays in registers.
@@ -63,9 +85,12 @@ impl Engine {
     }
 
     #[inline(always)]
-    fn bin(&mut self, data: &[u8], model: &mut u8) -> bool {
-        let index = usize::from(*model & 127);
-        let lps = u32::from(RANGES[index][(self.range >> 6 & 3) as usize]);
+    fn bin(&mut self, data: &[u8], model: &mut Model) -> bool {
+        let index = (model.0 >> 32) as usize & 127;
+        // Load all four probabilities independently of the previous bin's
+        // range. Bits 6 and 7 choose the byte once that range is available.
+        let table = model.0 as u32;
+        let lps = (table >> (self.range >> 3 & 24)) & 255;
         let mps_range = self.range - lps;
         let split = u64::from(mps_range) << self.spare;
         let miss = self.value >= split;
@@ -76,7 +101,10 @@ impl Engine {
             (mps_range, self.value)
         };
         let bit = (index & 1) ^ usize::from(miss);
-        *model = TRANSITION[index][bit];
+        *model = NEXT[index][usize::from(miss)];
+        #[cfg(target_arch = "x86_64")]
+        let shift = u32::from(NORMALIZE[range as usize & 511]);
+        #[cfg(not(target_arch = "x86_64"))]
         let shift = range.leading_zeros() - 23;
         self.range = range << shift;
         self.value = value;
@@ -129,43 +157,43 @@ fn tail(data: &[u8], position: usize) -> u32 {
 /// Decoder without its data.
 pub(crate) struct State {
     engine: Engine,
-    models: [u8; 512],
+    models: [Model; 512],
+}
+
+impl State {
+    /// `init` is cabac_init_idc, or `None` in I slices.
+    pub fn new(data: &[u8], init: Option<u8>, qp: u8) -> Box<Self> {
+        let mut all = [Model::new(0); 512];
+        for (model, index) in all.iter_mut().zip(models(init, qp)) {
+            *model = Model::new(index);
+        }
+        Box::new(Self {
+            engine: Engine::new(data, 0),
+            models: all,
+        })
+    }
+
+    /// Contexts live for the whole slice. Only the arithmetic registers
+    /// need saving when a row finishes or the job pauses.
+    pub fn read<T>(&mut self, data: &[u8], f: impl FnOnce(&mut Cabac<'_>) -> T) -> T {
+        let mut decoder = Cabac {
+            data,
+            engine: self.engine,
+            models: &mut self.models,
+        };
+        let ret = f(&mut decoder);
+        self.engine = decoder.engine;
+        ret
+    }
 }
 
 pub(crate) struct Cabac<'a> {
     data: &'a [u8],
     engine: Engine,
-    models: [u8; 512],
+    models: &'a mut [Model; 512],
 }
 
-impl<'a> Cabac<'a> {
-    /// `init` is cabac_init_idc, or `None` in I slices.
-    pub fn new(data: &'a [u8], init: Option<u8>, qp: u8) -> Self {
-        let mut all = [0; 512];
-        let initial = models(init, qp);
-        all[..initial.len()].copy_from_slice(&initial);
-        Self {
-            data,
-            engine: Engine::new(data, 0),
-            models: all,
-        }
-    }
-
-    pub fn resume(data: &'a [u8], state: &State) -> Self {
-        Self {
-            data,
-            engine: state.engine,
-            models: state.models,
-        }
-    }
-
-    pub fn suspend(self) -> Box<State> {
-        Box::new(State {
-            engine: self.engine,
-            models: self.models,
-        })
-    }
-
+impl Cabac<'_> {
     #[inline(always)]
     fn bin(&mut self, context: usize) -> bool {
         self.engine.bin(self.data, &mut self.models[context & 511])
@@ -229,7 +257,7 @@ impl<'a> Cabac<'a> {
         mut place: impl FnMut(usize, i32),
     ) -> Result<u8, Error> {
         let data = self.data;
-        let models = &mut self.models;
+        let models = &mut *self.models;
         let mut engine = self.engine;
         let mut positions = [0u8; 64];
         let mut count = 0;
@@ -531,5 +559,61 @@ impl Entropy for Cabac<'_> {
             return Err(Error::Truncated);
         }
         Ok(end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Compare the buffered decoder with clause 9.3, one bit at a time.
+    // Different end positions exercise every partial refill and zero fill.
+    #[test]
+    fn arithmetic_matches_bit_at_a_time() {
+        let data: [u8; 71] = std::array::from_fn(|i| (i * 173 + i * i + 29) as u8);
+        for len in 0..=data.len() {
+            let data = &data[..len];
+            let mut n = 0;
+            let read =
+                |at: usize| u32::from(data.get(at / 8).copied().unwrap_or(0) >> (7 - at % 8) & 1);
+            let (mut offset, mut range) = (0, 510u32);
+            for _ in 0..9 {
+                offset = 2 * offset + read(n);
+                n += 1;
+            }
+            let mut decoder = Engine::new(data, 0);
+            for i in 0..700 {
+                if i % 7 == 0 {
+                    offset = 2 * offset + read(n);
+                    n += 1;
+                    let bit = offset >= range;
+                    if bit {
+                        offset -= range;
+                    }
+                    assert_eq!(decoder.bypass(data), bit);
+                } else {
+                    let state = (i * 59 + len * 13) % 128;
+                    let mut model = Model::new(state as u8);
+                    let lps = u32::from(LPS[state / 2][(range / 64 - 4) as usize]);
+                    range -= lps;
+                    let mut bit = state & 1;
+                    if offset >= range {
+                        bit ^= 1;
+                        offset -= range;
+                        range = lps;
+                    }
+                    while range < 256 {
+                        range *= 2;
+                        offset = 2 * offset + read(n);
+                        n += 1;
+                    }
+                    assert_eq!(decoder.bin(data, &mut model), bit != 0);
+                    assert_eq!(model.0, Model::new(TRANSITION[state][bit]).0);
+                }
+                assert_eq!(decoder.range, range);
+                assert_eq!(decoder.consumed(), n);
+                assert_eq!(decoder.value >> decoder.spare, u64::from(offset));
+            }
+        }
     }
 }
