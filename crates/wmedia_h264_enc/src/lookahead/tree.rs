@@ -14,27 +14,137 @@ struct Image {
     rows: usize,
 }
 
+const PAN_REACH: usize = 96;
+const PAN_MARGIN: usize = 6;
+const GRID_SAMPLES: usize = 128;
+
+fn pan_reach(stride: usize) -> usize {
+    (stride / 3).min(PAN_REACH)
+}
+
+// Jitter a 16 by 8 grid inside the common area. The first two cycles
+// already visit every row for the coarse comparison.
+fn sample_points(
+    stride: usize,
+    rows: usize,
+    horizontal: usize,
+    vertical: usize,
+) -> impl Iterator<Item = [usize; 2]> {
+    (0..GRID_SAMPLES).map(move |i| {
+        let col = i % 16;
+        let row = (i % 8 * 3 + i / 16) % 8;
+        let x = horizontal + (col * 31 + i * 17 / 16 % 31) * (stride - 2 * horizontal) / (16 * 31);
+        let y = vertical + (row * 29 + i * 13 % 29) * (rows - 2 * vertical) / (8 * 29);
+        [x, y]
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PanEstimate {
+    /// Displacement from the current picture to its reference, in quarter-pels.
+    pub shift: [i32; 2],
+    /// Reduction in sampled error relative to zero motion, in units of 1/1024.
+    pub savings: u32,
+}
+
+impl PanEstimate {
+    fn from_preview((cells, savings): ([i8; 2], u32)) -> Self {
+        // One preview cell spans four luma pixels.
+        Self {
+            shift: cells.map(|v| i32::from(v) * 16),
+            savings,
+        }
+    }
+}
+
 /// Source previews for immediate High. Only a successfully coded picture
 /// advances the reference, including when an IDR replaces the previous GOP.
 #[derive(Default)]
 pub(crate) struct Pan {
     previous: Image,
     current: Image,
+    spans: Vec<[usize; 2]>,
+    grid: Vec<(usize, u8)>,
 }
 
 impl Pan {
-    pub(crate) fn prepare(&mut self, frame: &Frame<Yuv420p>, idr: bool) -> [i32; 2] {
-        self.current.load(frame);
-        if idr
-            || self.previous.data.is_empty()
-            || self.current.stride < 24
-            || self.current.rows < 24
-        {
-            return [0; 2];
+    fn setup(&mut self, frame: &Frame<Yuv420p>) -> bool {
+        if self.spans.is_empty() {
+            let size = frame.view().size();
+            let stride = (size.width.get() as usize).div_ceil(16) * 4;
+            let rows = (size.height.get() as usize).div_ceil(16) * 4;
+            if stride < 24 || rows < 24 {
+                return false;
+            }
+            // The input geometry is fixed. Cache each sample position and
+            // the span of each row reachable at any pan offset.
+            let reach = pan_reach(stride);
+            self.spans.resize(rows, [stride, 0]);
+            self.grid.reserve_exact(GRID_SAMPLES);
+            for [x, y] in sample_points(stride, rows, reach, PAN_MARGIN) {
+                self.grid.push((y * stride + x, 0));
+                for [lo, hi] in &mut self.spans[y - PAN_MARGIN..=y + PAN_MARGIN] {
+                    *lo = (*lo).min(x - reach);
+                    *hi = (*hi).max(x + reach + 1);
+                }
+            }
+            // Round out to complete macroblocks. Rows with no samples
+            // become empty ranges and the edge cells still clamp below.
+            for [lo, hi] in &mut self.spans {
+                *lo = (*lo).min(*hi) / 4 * 4;
+                *hi = hi.next_multiple_of(4).min(stride);
+            }
         }
-        // One preview cell is four luma pixels, or sixteen quarter-pels.
-        let (shift, _) = self.current.axis_translation(&self.previous, false);
-        shift.map(|v| i32::from(v) * 16)
+        true
+    }
+
+    pub(crate) fn prepare(&mut self, frame: &Frame<Yuv420p>, idr: bool) -> PanEstimate {
+        if !self.setup(frame) {
+            return PanEstimate::default();
+        }
+        self.current.load_spans(frame, &self.spans);
+        if idr || self.previous.data.is_empty() {
+            return PanEstimate::default();
+        }
+        PanEstimate::from_preview(self.current.search_axis(
+            &self.previous,
+            &mut self.grid,
+            pan_reach(self.current.stride),
+            PAN_MARGIN,
+        ))
+    }
+
+    // Only the previous picture needs a complete search window. Read
+    // the current samples directly and let the slices build the next one.
+    pub(crate) fn prepare_sliced(
+        &mut self,
+        input: &Frame<Yuv420p>,
+        idr: bool,
+    ) -> (PanEstimate, Option<PanRows<'_>>) {
+        if !self.setup(input) {
+            return (PanEstimate::default(), None);
+        }
+        let frame = input.view();
+        let width = frame.size().width.get() as usize;
+        let height = frame.size().height.get() as usize;
+        self.current.rows = 0;
+        let rows = self.current.add_rows(width, height, &self.spans);
+        if idr || self.previous.data.is_empty() {
+            return (PanEstimate::default(), Some(rows));
+        }
+        let plane = frame.plane(0).expect("I420 luma");
+        let stride = self.previous.stride;
+        let estimate =
+            self.previous
+                .search_samples(&mut self.grid, pan_reach(stride), PAN_MARGIN, |pos| {
+                    // The search margins keep this central 2x2 inside the
+                    // visible picture even at a partial macroblock.
+                    let (x, y) = (pos % stride, pos / stride);
+                    let start = (4 * y + 1) * plane.stride + 4 * x + 1;
+                    let pair = |i: usize| u16::from(plane.data[i]) + u16::from(plane.data[i + 1]);
+                    ((pair(start) + pair(start + plane.stride) + 2) >> 2) as u8
+                });
+        (PanEstimate::from_preview(estimate), Some(rows))
     }
 
     pub(crate) fn commit(&mut self) {
@@ -46,25 +156,43 @@ impl Pan {
     }
 }
 
-impl Image {
-    fn load(&mut self, input: &Frame<Yuv420p>) {
-        let frame = input.view();
-        let y = frame.plane(0).expect("I420 luma");
-        let width = frame.size().width.get() as usize;
-        let height = frame.size().height.get() as usize;
-        self.data.clear();
-        self.rows = 0;
-        self.append(y, width, height);
+/// Exclusive rows of a reusable quarter-resolution preview.
+pub(crate) struct PanRows<'a> {
+    data: &'a mut [u8],
+    spans: &'a [[usize; 2]],
+    stride: usize,
+    top: usize,
+}
+
+impl PanRows<'_> {
+    #[cfg(any(test, all(feature = "rayon", not(target_arch = "wasm32"))))]
+    pub(crate) fn split_at(self, luma_row: usize) -> (Self, Self) {
+        let top = luma_row / 4;
+        let (a, b) = self.data.split_at_mut((top - self.top) * self.stride);
+        (
+            Self { data: a, ..self },
+            Self {
+                data: b,
+                top,
+                ..self
+            },
+        )
     }
 
-    fn append(&mut self, y: wmedia_core::Plane<'_>, width: usize, height: usize) {
-        self.stride = width.div_ceil(16) * 4;
-        let start = self.data.len();
-        self.rows += height.div_ceil(16) * 4;
-        self.data.resize(self.stride * self.rows, 0);
+    #[cfg(any(test, all(feature = "rayon", not(target_arch = "wasm32"))))]
+    pub(crate) fn fill(self, frame: &wmedia_core::FrameRef<'_, Yuv420p>) {
+        self.write(
+            frame.plane(0).expect("I420 luma"),
+            frame.size().width.get() as usize,
+            frame.size().height.get() as usize,
+        );
+    }
+
+    fn write(self, y: wmedia_core::Plane<'_>, width: usize, height: usize) {
         // Average the centre 2x2 of each 4x4 cell. Extend the visible
         // edge for a partial macroblock, never sample stride padding.
-        for (j, row) in self.data[start..].chunks_exact_mut(self.stride).enumerate() {
+        for (i, row) in self.data.chunks_exact_mut(self.stride).enumerate() {
+            let j = self.top + i;
             let top = (4 * j + 1).min(height - 1);
             let bottom = (4 * j + 2).min(height - 1);
             let a = &y.data[top * y.stride..][..width];
@@ -73,13 +201,18 @@ impl Image {
             // vectorize the horizontal reduction, including padded strides.
             let full = width / 4;
             let (cells, edge) = row.split_at_mut(full);
-            for ((v, a), b) in cells
+            let [lo, hi] = self.spans.get(j).copied().unwrap_or([0, full]);
+            for ((v, a), b) in cells[lo..hi.min(full)]
                 .iter_mut()
-                .zip(a.as_chunks::<4>().0)
-                .zip(b.as_chunks::<4>().0)
+                .zip(a[4 * lo..].as_chunks::<4>().0)
+                .zip(b[4 * lo..].as_chunks::<4>().0)
             {
-                *v = ((u16::from(a[1]) + u16::from(a[2]) + u16::from(b[1]) + u16::from(b[2]) + 2)
-                    >> 2) as u8;
+                // Load whole cells so adjacent pairs share a vector load.
+                let pair = |cell| {
+                    let pixels = u32::from_le_bytes(cell);
+                    ((pixels >> 8) & 255) + ((pixels >> 16) & 255)
+                };
+                *v = ((pair(*a) + pair(*b) + 2) >> 2) as u8;
             }
             for (i, v) in edge.iter_mut().enumerate() {
                 let i = full + i;
@@ -90,9 +223,54 @@ impl Image {
             }
         }
     }
+}
+
+impl Image {
+    fn load(&mut self, input: &Frame<Yuv420p>) {
+        self.load_spans(input, &[]);
+    }
+
+    fn load_spans(&mut self, input: &Frame<Yuv420p>, spans: &[[usize; 2]]) {
+        let frame = input.view();
+        let y = frame.plane(0).expect("I420 luma");
+        let width = frame.size().width.get() as usize;
+        let height = frame.size().height.get() as usize;
+        // Keep the length so resize need not clear the previous preview.
+        // Every cell the caller can read is overwritten.
+        self.rows = 0;
+        self.append(y, width, height, spans);
+    }
+
+    fn append(
+        &mut self,
+        y: wmedia_core::Plane<'_>,
+        width: usize,
+        height: usize,
+        spans: &[[usize; 2]],
+    ) {
+        self.add_rows(width, height, spans).write(y, width, height);
+    }
+
+    fn add_rows<'a>(
+        &'a mut self,
+        width: usize,
+        height: usize,
+        spans: &'a [[usize; 2]],
+    ) -> PanRows<'a> {
+        self.stride = width.div_ceil(16) * 4;
+        let start = self.stride * self.rows;
+        self.rows += height.div_ceil(16) * 4;
+        self.data.resize(self.stride * self.rows, 0);
+        PanRows {
+            data: &mut self.data[start..],
+            spans,
+            stride: self.stride,
+            top: 0,
+        }
+    }
 
     // Sample whole 4x4 cells across the quarter-size image. Search each
-    // pair only once at admission. The planning window reuses scalar costs.
+    // pair at most once. The planning window reuses the resulting costs.
     fn cost(&self, reference: &Self) -> u32 {
         let cols = self.stride / 4;
         let n = self.data.len() / 16;
@@ -133,28 +311,54 @@ impl Image {
         let horizontal = if vertical_only {
             6
         } else {
-            (self.stride / 3).min(96)
+            pan_reach(self.stride)
         };
         let vertical = if vertical_only {
             (self.rows / 3).min(64)
         } else {
-            6
+            PAN_MARGIN
         };
-        let reach = if vertical_only { 0 } else { horizontal as i32 };
-        // Jitter a 16 by 8 grid inside the common area. The first two
-        // cycles already visit every row, for the coarse comparison.
-        let mut grid = [(0usize, 0u8); 128];
-        let mut still = 0u32;
-        for (i, sample) in grid.iter_mut().enumerate() {
-            let col = i % 16;
-            let row = (i % 8 * 3 + i / 16) % 8;
-            let x = horizontal
-                + (col * 31 + i * 17 / 16 % 31) * (self.stride - 2 * horizontal) / (16 * 31);
-            let y = vertical + (row * 29 + i * 13 % 29) * (self.rows - 2 * vertical) / (8 * 29);
-            let pos = y * self.stride + x;
-            *sample = (pos, self.data[pos]);
-            still += u32::from(self.data[pos].abs_diff(reference.data[pos]).min(64));
+        let mut grid = [(0usize, 0u8); GRID_SAMPLES];
+        let points = sample_points(self.stride, self.rows, horizontal, vertical);
+        for ((pos, _), [x, y]) in grid.iter_mut().zip(points) {
+            *pos = y * self.stride + x;
         }
+        let reach = if vertical_only { 0 } else { horizontal };
+        self.search_axis(reference, &mut grid, reach, vertical)
+    }
+
+    fn search_axis(
+        &self,
+        reference: &Self,
+        grid: &mut [(usize, u8)],
+        reach: usize,
+        vertical: usize,
+    ) -> ([i8; 2], u32) {
+        reference.search_samples(grid, reach, vertical, |pos| self.data[pos])
+    }
+
+    fn search_samples(
+        &self,
+        grid: &mut [(usize, u8)],
+        reach: usize,
+        vertical: usize,
+        sample: impl Fn(usize) -> u8,
+    ) -> ([i8; 2], u32) {
+        let mut still = 0u32;
+        for (pos, value) in grid.iter_mut() {
+            *value = sample(*pos);
+            still += u32::from(value.abs_diff(self.data[*pos]).min(64));
+        }
+        self.score_axis(grid, reach, vertical, still)
+    }
+
+    fn score_axis(
+        &self,
+        grid: &[(usize, u8)],
+        reach: usize,
+        vertical: usize,
+        still: u32,
+    ) -> ([i8; 2], u32) {
         let quiet = grid.len() as u32 * 5;
         if still < quiet {
             return ([0; 2], 0u32);
@@ -165,7 +369,7 @@ impl Image {
             for group in grid[..count].as_chunks::<4>().0 {
                 for &(pos, value) in group {
                     // Bound the effect of foreground objects and occlusion.
-                    let pixel = reference.data[pos.wrapping_add_signed(shift)];
+                    let pixel = self.data[pos.wrapping_add_signed(shift)];
                     sum += u32::from(value.abs_diff(pixel).min(64));
                 }
                 if sum >= limit {
@@ -175,15 +379,49 @@ impl Image {
             sum
         };
 
+        // The final nearby-match threshold is always at least tolerance.
+        // A short horizontal step below it rules out every distant winner.
+        let tolerance = 2 * grid.len() as u32;
+        if reach != 0 {
+            for x in [-1, 1, -2, 2, -3, 3] {
+                if cost(x, 0, tolerance, grid.len()) < tolerance {
+                    return ([0; 2], 0);
+                }
+            }
+        }
+
         // Keep a short list on a subset, then require a clear improvement
         // over the colocated samples on the complete grid. The normal
         // per-block cost still decides whether a link receives credit.
         let mut shortlist = [(u32::MAX, 0, 0); 4];
+        // Each coarse score is at most 32 * 64.
+        let mut scores = [0u16; 2 * PAN_REACH + 1];
+        let row = &mut scores[..2 * reach + 1];
         for y in -(vertical as i32)..=vertical as i32 {
-            for x in -reach..=reach {
-                let score = cost(x, y, shortlist[3].0, 32);
+            if reach == 0 {
+                row[0] = cost(0, y, shortlist[3].0, 32) as u16;
+            } else {
+                // Consecutive offsets vectorize. Two clipped errors fit
+                // in one byte, so each pair needs just one widening add.
+                row.fill(0);
+                let shift = y as isize * self.stride as isize - reach as isize;
+                let width = row.len();
+                let pixels = |pos: usize| {
+                    let start = pos.wrapping_add_signed(shift);
+                    &self.data[start..start + width]
+                };
+                for &[(a, va), (b, vb)] in grid[..32].as_chunks::<2>().0 {
+                    for ((score, &pa), &pb) in row.iter_mut().zip(pixels(a)).zip(pixels(b)) {
+                        *score += u16::from(va.abs_diff(pa).min(64) + vb.abs_diff(pb).min(64));
+                    }
+                }
+            }
+            // Visit in scan order. Equal scores at the cutoff keep the
+            // earlier candidate even if the later tuple would sort first.
+            for (i, &score) in row.iter().enumerate() {
+                let score = u32::from(score);
                 if score < shortlist[3].0 {
-                    shortlist[3] = (score, x, y);
+                    shortlist[3] = (score, i as i32 - reach as i32, y);
                     shortlist.sort_unstable();
                 }
             }
@@ -204,7 +442,6 @@ impl Image {
         // better match than the actual motion. Such a link can rule
         // out a useful B group. Prefer a nearby match if it is better
         // or has nearly the same small error on the complete grid.
-        let tolerance = 2 * grid.len() as u32;
         let threshold = limit.max((limit + tolerance).min(quiet));
         for y in -3..=3 {
             for x in -3..=3 {
@@ -216,11 +453,16 @@ impl Image {
         (winner, (still - limit) * 1024 / still)
     }
 
+    #[inline]
     fn block(&self, x: usize, y: usize) -> [u8; 16] {
+        // Establish the complete footprint once for the four row loads.
+        let stride = self.stride;
+        let source = &self.data[y * stride + x..];
+        assert!(stride < usize::MAX / 4 && source.len() >= 3 * stride + 4);
         let mut block = [0; 16];
         for (j, row) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let offset = (y + j) * self.stride + x;
-            row.copy_from_slice(&self.data[offset..offset + 4]);
+            let offset = j * stride;
+            row.copy_from_slice(&source[offset..offset + 4]);
         }
         block
     }
@@ -238,11 +480,15 @@ struct Link {
 const LOG_CEILING: u32 = 240;
 const MOTION_PENALTY: u32 = 4;
 
+#[inline]
 fn sad(a: [u8; 16], b: [u8; 16]) -> u32 {
-    a.into_iter()
-        .zip(b)
-        .map(|(l, r)| u32::from(l.abs_diff(r)))
-        .sum()
+    // Keep the 16 differences in byte lanes through the reduction.
+    // Widening each pair first prevents a packed SAD on x86-64.
+    let mut differences = [0u8; 16];
+    for i in 0..16 {
+        differences[i] = a[i].max(b[i]) - a[i].min(b[i]);
+    }
+    differences.into_iter().map(u32::from).sum()
 }
 
 impl Link {
@@ -335,10 +581,13 @@ impl Link {
                     *best = (cost, dx, dy);
                 }
             };
-            if left.weight > 0 {
+            // The colocated block is already priced without a motion
+            // penalty. Equal seeds can only reproduce the first cost.
+            let seeded = |v: Self| v.weight > 0 && (v.dx != 0 || v.dy != 0);
+            if seeded(left) {
                 probe(&mut best, left.dx, left.dy);
             }
-            if top.weight > 0 {
+            if seeded(top) && (!seeded(left) || (left.dx, left.dy) != (top.dx, top.dy)) {
                 probe(&mut best, top.dx, top.dy);
             }
             if translation != [0; 2] {
@@ -553,6 +802,9 @@ pub(super) struct Field {
     pub(super) prediction_error: f32,
     links: Vec<Link>,
     costs: [u32; 4],
+    // The accepted current image followed by its reachable predecessors.
+    // Entries share the same reduced grids throughout the lookahead.
+    group_images: Vec<Arc<Image>>,
     offsets: Vec<i8>,
     visibility: visibility::Map,
     // The window around this picture has too little residual for a
@@ -561,6 +813,44 @@ pub(super) struct Field {
 }
 
 impl Field {
+    // The source stays in the queue until this picture is dispatched.
+    // Normalised weights do not depend on the prediction window.
+    fn ensure_visibility(&mut self, frame: &Frame<Yuv420p>, allocation: Allocation) {
+        if allocation.model == TemporalModel::Visibility && self.visibility.offsets().is_none() {
+            self.visibility.analyze(frame, allocation.demand());
+        }
+    }
+
+    pub(super) fn price_group(&mut self) {
+        if let Some((current, previous)) = self.group_images.split_first() {
+            for (cost, reference) in self.costs.iter_mut().zip(previous) {
+                *cost = current.cost(reference);
+            }
+            self.group_images.clear();
+        }
+    }
+
+    pub(super) fn coherent_pan(&self) -> bool {
+        // Sample the signed and absolute displacement. A camera move
+        // should cover the picture and agree in direction.
+        let mut sum = [0i32; 2];
+        let mut travel = 0;
+        let mut moving = 0;
+        let step = self.links.len().div_ceil(128).max(1);
+        for link in self.links.iter().step_by(step) {
+            if link.weight == 0 || (link.dx == 0 && link.dy == 0) {
+                continue;
+            }
+            let (x, y) = (i32::from(link.dx), i32::from(link.dy));
+            sum[0] += x;
+            sum[1] += y;
+            travel += x.abs() + y.abs();
+            moving += 1;
+        }
+        moving * 4 > self.links.len().div_ceil(step)
+            && 4 * (sum[0].abs() + sum[1].abs()) >= 3 * travel
+    }
+
     fn pan_exceeds(&self, percent: u8, pixels: u8) -> bool {
         // One preview sample spans four luma pixels. Ignore matches
         // which could not improve on predicting the local mean.
@@ -592,6 +882,7 @@ pub(super) struct Allocation {
     model: TemporalModel,
     thresholds: [u16; 3],
     long_window: bool,
+    pub(super) smooth_live: bool,
     noise: u32,
 }
 
@@ -608,6 +899,7 @@ impl Allocation {
             thresholds: policy.dependency_thresholds,
             long_window: policy.temporal_model != TemporalModel::Thresholds
                 && mode == super::EncodingMode::Recording,
+            smooth_live: false,
             noise: 0,
         }
     }
@@ -667,6 +959,7 @@ impl Allocation {
 pub(super) struct AnalysisOptions {
     pub(super) boundary: bool,
     pub(super) max_b: usize,
+    pub(super) defer_costs: bool,
     pub(super) allocation: Allocation,
 }
 
@@ -722,9 +1015,10 @@ impl PreparedFrame {
 }
 
 impl crate::H264Encoder {
-    /// Create a producer for buffered temporal AQ without multi-distance
-    /// group costs. Up to one B frame, motion groups and full-span groups
-    /// can all prepare the next input without borrowing the encoder.
+    /// Create a producer for buffered temporal AQ. Up to one B frame,
+    /// motion groups and full-span groups can all prepare the next input
+    /// without borrowing the encoder. The Recording preset prices longer
+    /// distances on the encoder from the accepted history when needed.
     /// Submit results in order with [Self::send_prepared].
     pub fn input_analyzer(&self) -> Option<InputAnalyzer> {
         let queue = self.lookahead.as_ref()?;
@@ -756,9 +1050,12 @@ impl InputAnalyzer {
             AnalysisOptions {
                 boundary,
                 max_b: 0,
+                defer_costs: false,
                 allocation: self.allocation,
             },
         );
+        // A separate producer can do this work off the encoding thread.
+        field.ensure_visibility(&frame, self.allocation);
         field.activity = crate::picture::Activity::measure(&frame);
         PreparedFrame {
             frame,
@@ -790,7 +1087,7 @@ impl Admission {
         options: &AnalysisOptions,
     ) -> Option<Field> {
         let allocation = options.allocation.with_noise(self.noise);
-        if options.max_b > 1 || pair.allocation != allocation {
+        if pair.allocation != allocation {
             return None;
         }
         if options.boundary {
@@ -805,8 +1102,10 @@ impl Admission {
             field.activity = pair.field.activity;
             return Some(field);
         }
-        self.previous = pair.current;
-        self.available = 0;
+        // A producer knows only its predecessor. Calculate the wider
+        // history from the actual accepted sequence, just as for send.
+        self.current = pair.current;
+        self.advance(&mut pair.field, *options);
         Some(pair.field)
     }
 
@@ -817,6 +1116,7 @@ impl Admission {
         newest.links.clear();
         newest.prediction_error = 0.;
         newest.costs = [0; 4];
+        newest.group_images.clear();
         self.available = self.available.min(1);
     }
 
@@ -831,17 +1131,18 @@ impl Admission {
             self.current = Arc::new(image);
         }
         let mut field = self.match_current(options);
-        if options.allocation.model == TemporalModel::Visibility {
-            field.visibility.analyze(frame, options.allocation.demand());
-        }
+        // A low residual often precedes an entire quiet Live window.
+        // Defer its contrast pass until the actual window is known.
+        // Active inputs and long Recording windows still pay at admission.
+        field.ensure_visibility(frame, options.allocation.adapt(field.prediction_error));
         field
     }
 
     fn match_current(&mut self, options: AnalysisOptions) -> Field {
         let AnalysisOptions {
             boundary,
-            max_b,
             allocation,
+            ..
         } = options;
         let allocation = allocation.with_noise(self.noise);
         let mut field = std::mem::take(&mut self.spare);
@@ -882,22 +1183,32 @@ impl Admission {
                 }
             }
         }
-        // A group of k B pictures needs distances 1..=k+1. Only the
-        // extra k grids are retained, independently of lookahead depth.
-        // Zero is reserved for unreachable predecessors across a boundary.
         field.prediction_error = error as f32 / (16 * links.len()).max(1) as f32;
+        self.advance(&mut field, options);
+        field
+    }
+
+    fn advance(&mut self, field: &mut Field, options: AnalysisOptions) {
+        // A group of k B pictures needs distances 1..=k+1. A zero
+        // cost marks an unreachable predecessor across a boundary.
+        let max_b = options.max_b;
         field.costs = [0; 4];
+        field.group_images.clear();
         if max_b > 1 {
-            if boundary {
+            if options.boundary {
                 self.available = 0;
             }
-            for (cost, r) in field
-                .costs
-                .iter_mut()
-                .zip(std::iter::once(&self.previous).chain(&self.history))
-                .take(self.available)
-            {
-                *cost = self.current.cost(r);
+            let references = std::iter::once(&self.previous)
+                .chain(&self.history)
+                .take(self.available);
+            if options.defer_costs && self.available > 0 {
+                field
+                    .group_images
+                    .extend(std::iter::once(&self.current).chain(references).cloned());
+            } else {
+                for (cost, r) in field.costs.iter_mut().zip(references) {
+                    *cost = self.current.cost(r);
+                }
             }
             std::mem::swap(&mut self.history[max_b - 1], &mut self.previous);
             self.history[..max_b].rotate_right(1);
@@ -906,7 +1217,6 @@ impl Admission {
             self.available = 0;
         }
         std::mem::swap(&mut self.previous, &mut self.current);
-        field
     }
 }
 
@@ -966,6 +1276,13 @@ impl Tree {
         allocation: Allocation,
         settled_cuts: bool,
     ) {
+        // Pictures before the anchor are coded as B pictures. Even a
+        // cached anchor may have new siblings needing a local map.
+        for entry in queue.iter_mut().take(start) {
+            if !entry.analysis.quiet {
+                entry.analysis.ensure_visibility(&entry.frame, allocation);
+            }
+        }
         if queue[start].analysis.offsets().is_some() {
             return;
         }
@@ -989,6 +1306,12 @@ impl Tree {
             })
             .count();
         if count == 0 {
+            // A lone anchor has no future credit. It falls back to its
+            // local offsets unless a previous window disabled them.
+            let entry = &mut queue[start];
+            if !entry.analysis.quiet {
+                entry.analysis.ensure_visibility(&entry.frame, allocation);
+            }
             return;
         }
         let error = queue
@@ -1002,6 +1325,10 @@ impl Tree {
         let quiet = adapted.model != allocation.model;
         let allocation = adapted;
         for entry in queue.iter_mut().skip(start).take(count + 1) {
+            // A moving successor can make an earlier quiet input count
+            // towards the new window. Materialise its weights before
+            // propagating dependencies, even if its own offsets are final.
+            entry.analysis.ensure_visibility(&entry.frame, allocation);
             // Finished maps keep the policy they were computed with.
             if entry.analysis.offsets.is_empty() {
                 entry.analysis.quiet = quiet;
@@ -1054,8 +1381,14 @@ impl Tree {
                         [visibility.weight(j), allocation.demand()],
                     );
                 }
-                if allocation.long_window {
-                    smooth_offsets(offsets, cols, &mut self.above);
+                // In Live, avoid spreading a local change into a nearly
+                // static background. Reuse the compensated window error.
+                if allocation.long_window
+                    || (allocation.smooth_live
+                        && allocation.model == TemporalModel::Visibility
+                        && error >= 0.5)
+                {
+                    smooth_offsets(offsets, cols, &mut self.above, allocation.long_window);
                 }
             }
         }
@@ -1065,7 +1398,7 @@ impl Tree {
 /// One pass over the raw temporal offsets. Use the four original
 /// neighbours of each block, replicating the edges. Retain
 /// just one row of input as the output overwrites it.
-fn smooth_offsets(values: &mut [i8], cols: usize, above: &mut Vec<i8>) {
+fn smooth_offsets(values: &mut [i8], cols: usize, above: &mut Vec<i8>, long_window: bool) {
     debug_assert!(cols > 0 && values.len().is_multiple_of(cols));
     above.clear();
     above.extend_from_slice(&values[..cols]);
@@ -1077,10 +1410,11 @@ fn smooth_offsets(values: &mut [i8], cols: usize, above: &mut Vec<i8>) {
             let centre = row[x];
             let right = row.get(x + 1).copied().unwrap_or(centre);
             let below = next.get(x).copied().unwrap_or(centre);
-            // Each raw offset is in −12..=0. Round halves away from
-            // zero and preserve a constant map, including at corners.
+            // Visibility offsets span −15..=3. Preserve both signs in
+            // Live and retain the existing rounding bias in Recording.
             let sum = 4 * centre + left + right + above[x] + below;
-            row[x] = (sum - 4) / 8;
+            let bias = if !long_window && sum > 0 { 4 } else { -4 };
+            row[x] = (sum + bias) / 8;
             above[x] = centre;
             left = centre;
         }
@@ -1119,7 +1453,7 @@ impl Scheduled {
         self.past.rows = 0;
         for band in bands {
             let (y, height) = band.anchor_luma();
-            self.past.append(y, width, height);
+            self.past.append(y, width, height, &[]);
         }
         let n = self.future.data.len() / 16;
         self.benefit.resize(n, 0);
@@ -1235,7 +1569,7 @@ fn credit(
     }
 }
 
-const HORIZON: usize = 12;
+pub(super) const HORIZON: usize = 12;
 
 // Four consecutive links must agree locally. A one-cell tolerance allows
 // the coarse search to alternate between neighbouring integer positions.
@@ -1388,6 +1722,98 @@ fn select(costs: &[[u32; 4]], max_b: usize, tuning: crate::tuning::GroupTuning) 
 mod tests {
     use super::*;
 
+    #[test]
+    fn preview_sad_preserves_every_byte_difference() {
+        for a in 0..=u8::MAX {
+            for b in (0..=u8::MAX).step_by(16) {
+                let row = std::array::from_fn(|i| b + i as u8);
+                let expected: u32 = row.iter().map(|&v| u32::from(a.abs_diff(v))).sum();
+                assert_eq!(sad([a; 16], row), expected);
+                assert_eq!(sad(row, [a; 16]), expected);
+            }
+        }
+        assert_eq!(sad([0; 16], [255; 16]), 4080);
+    }
+
+    #[test]
+    fn repeated_spatial_seeds_match_a_single_translation_at_preview_edges() {
+        let (stride, rows) = (23, 15);
+        let mut state = 43u32;
+        let data = (0..stride * rows)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect();
+        let image = Image { data, stride, rows };
+        let empty = Link::default();
+        let still = Link {
+            weight: 80,
+            ..empty
+        };
+        for y in 0..=rows - 4 {
+            for x in 0..=stride - 4 {
+                let block =
+                    |x, y| std::array::from_fn(|i| image.data[(y + i / 4) * stride + x + i % 4]);
+                assert_eq!(image.block(x, y), block(x, y));
+                let dx = if x < 5 { 5 } else { -5 };
+                let dy = if y < 3 { 3 } else { -3 };
+                let src = block(x.wrapping_add_signed(dx), y.wrapping_add_signed(dy));
+                let (dx, dy) = (dx as i8, dy as i8);
+                let seed = Link {
+                    dx,
+                    dy,
+                    weight: 120,
+                };
+                let inactive = Link { weight: 0, ..seed };
+                let estimate = |seeds, shift| {
+                    let (link, cost) = Link::estimate_with_translation(
+                        src,
+                        &image,
+                        [x, y],
+                        seeds,
+                        shift,
+                        Allocation::default(),
+                    );
+                    (link.dx, link.dy, link.weight, cost)
+                };
+                let expected = estimate([empty; 2], [dx, dy]);
+                assert_eq!(
+                    (expected.0, expected.1, expected.3),
+                    (dx, dy, MOTION_PENALTY)
+                );
+                for seeds in [[seed; 2], [inactive, seed], [still, seed], [seed, still]] {
+                    assert_eq!(estimate(seeds, [0; 2]), expected);
+                }
+                assert_eq!(estimate([still; 2], [0; 2]), estimate([empty; 2], [0; 2]));
+            }
+        }
+    }
+
+    #[test]
+    fn coherent_pan_requires_coverage_and_agreement() {
+        let right = Link {
+            dx: 4,
+            dy: 1,
+            weight: 1,
+        };
+        let left = Link {
+            dx: -4,
+            dy: -1,
+            weight: 1,
+        };
+        let mut field = Field::default();
+        assert!(!field.coherent_pan());
+        field.links.resize(256, right);
+        assert!(field.coherent_pan());
+        field.links[..128].fill(left);
+        assert!(!field.coherent_pan());
+        field.links[..192].fill(Link::default());
+        assert!(!field.coherent_pan());
+        field.links.fill(Link { weight: 0, ..left });
+        assert!(!field.coherent_pan());
+    }
+
     fn translated_preview(dx: i32, dy: i32) -> Image {
         let (stride, rows) = (288, 204);
         let data = (0..stride * rows)
@@ -1399,6 +1825,95 @@ mod tests {
             })
             .collect();
         Image { data, stride, rows }
+    }
+
+    #[test]
+    fn pan_preview_covers_every_reachable_cell() {
+        for (width, height) in [(80, 144), (82, 82), (510, 130), (1918, 1082)] {
+            let size = wmedia_core::Video {
+                width: width.try_into().unwrap(),
+                height: height.try_into().unwrap(),
+            };
+            let mut pool = wmedia_core::FramePool::<Yuv420p>::new(size, 1).unwrap();
+            let mut frame = pool.try_acquire().unwrap();
+            frame.plane_mut(0).unwrap().0.fill(255);
+            let mut pan = Pan::default();
+            assert_eq!(pan.prepare(&frame.freeze(), true), PanEstimate::default());
+            let image = &pan.current;
+            if width == 80 {
+                assert!(image.data.is_empty());
+                continue;
+            }
+            let reach = pan_reach(image.stride);
+            assert_eq!(pan.grid.len(), GRID_SAMPLES);
+            let points = sample_points(image.stride, image.rows, reach, PAN_MARGIN);
+            for (&(pos, _), [x, y]) in pan.grid.iter().zip(points) {
+                assert_eq!(pos, y * image.stride + x);
+                for row in y - PAN_MARGIN..=y + PAN_MARGIN {
+                    let pos = row * image.stride + x;
+                    assert!(
+                        image.data[pos - reach..=pos + reach]
+                            .iter()
+                            .all(|&v| v == 255)
+                    );
+                }
+            }
+            if width == 1918 {
+                assert!(image.data.contains(&0));
+            }
+        }
+    }
+
+    #[test]
+    fn sliced_pan_matches_serial_samples_and_preview() {
+        for (width, height) in [(80, 144), (82, 82), (254, 254), (1918, 1082)] {
+            let size = wmedia_core::Video {
+                width: width.try_into().unwrap(),
+                height: height.try_into().unwrap(),
+            };
+            let mut pool = wmedia_core::FramePool::<Yuv420p>::new(size, 1).unwrap();
+            let (mut serial, mut sliced) = (Pan::default(), Pan::default());
+            for (offset, idr) in [(0, true), (32, false), (28, false)] {
+                let mut frame = pool.try_acquire().unwrap();
+                let (data, stride) = frame.plane_mut(0).unwrap();
+                for (j, row) in data.chunks_mut(stride).enumerate() {
+                    for (i, value) in row.iter_mut().enumerate() {
+                        let x = (i + offset) as u32;
+                        let y = j as u32;
+                        let hash = x.wrapping_mul(0x9e37_79b9) ^ y.wrapping_mul(0x7f4a_7c15);
+                        *value = (hash.wrapping_mul(hash ^ 0x85eb_ca6b) >> 24) as u8;
+                    }
+                }
+                let frame = frame.freeze();
+                let expected = serial.prepare(&frame, idr);
+                let (estimate, rows) = sliced.prepare_sliced(&frame, idr);
+                assert_eq!(estimate, expected);
+                if width == 80 {
+                    assert!(rows.is_none());
+                    continue;
+                }
+                if offset == 32 {
+                    assert_eq!(estimate.shift, [128, 0]);
+                    // Some displaced samples fall on replicated edge pixels
+                    // when the rightmost macroblock is only two pixels wide.
+                    assert!((1..=1024).contains(&estimate.savings));
+                    if width == 82 {
+                        assert!(estimate.savings < 512);
+                    }
+                }
+                // Split the lower branch again, including the partial bottom
+                // macroblock in the last slice. Workers can finish out of order.
+                let (a, rest) = rows.unwrap().split_at(16);
+                let (b, c) = rest.split_at(64);
+                for part in [c, a, b] {
+                    part.fill(&frame.view());
+                }
+                assert_eq!(serial.grid, sliced.grid);
+                assert!(serial.current.data == sliced.current.data);
+                serial.commit();
+                sliced.commit();
+            }
+        }
     }
 
     #[test]
@@ -1420,16 +1935,22 @@ mod tests {
             f.freeze()
         };
         let mut pan = Pan::default();
-        assert_eq!(pan.prepare(&input(0), true), [0; 2]);
+        assert_eq!(pan.prepare(&input(0), true), PanEstimate::default());
         pan.commit();
         // Discard the first trial. The next one must still compare to shift 0.
-        assert_eq!(pan.prepare(&input(-24), false), [-384, 0]);
-        assert_eq!(pan.prepare(&input(32), false), [512, 0]);
+        assert_eq!(pan.prepare(&input(-24), false).shift, [-384, 0]);
+        assert_eq!(
+            pan.prepare(&input(32), false),
+            PanEstimate {
+                shift: [512, 0],
+                savings: 1024
+            }
+        );
         pan.commit();
-        assert_eq!(pan.prepare(&input(0), false), [-512, 0]);
-        assert_eq!(pan.prepare(&input(0), true), [0; 2]);
+        assert_eq!(pan.prepare(&input(0), false).shift, [-512, 0]);
+        assert_eq!(pan.prepare(&input(0), true), PanEstimate::default());
         pan.reset();
-        assert_eq!(pan.prepare(&input(0), false), [0; 2]);
+        assert_eq!(pan.prepare(&input(0), false), PanEstimate::default());
     }
 
     #[test]
@@ -1450,26 +1971,51 @@ mod tests {
     }
 
     #[test]
+    fn coarse_pan_keeps_the_first_four_ties_in_scan_order() {
+        // Every row has more than four perfect matches. Later rows
+        // contain smaller x offsets, but the first row filled the list.
+        let grating = |shift: usize| {
+            let (stride, rows) = (288, 96);
+            let data = (0..stride * rows)
+                .map(|i| ((i % stride + i / stride + shift) % 17 * 15) as u8)
+                .collect();
+            Image { data, stride, rows }
+        };
+        assert_eq!(
+            grating(8).axis_translation(&grating(0), false),
+            ([-88, -6], 1024)
+        );
+    }
+
+    #[test]
     fn a_nearly_equal_short_step_disqualifies_a_distant_copy() {
-        // Adjacent periods differ by one luma level. Moving by a
-        // whole period plus one cell has an exact long match.
-        let grating = |dx: usize| {
+        // Moving by a whole period plus one cell has an exact long match.
+        let grating = |dx: usize, step: usize| {
             let (stride, rows) = (180, 96);
             let data = (0..stride * rows)
                 .map(|i| {
                     let x = i % stride + dx;
                     let y = i / stride;
                     let texture = (x % 17 * 79 + y * 31 + (y / 5) * 29) % 208;
-                    (texture + x / 17) as u8
+                    (texture + step * (x / 17)) as u8
                 })
                 .collect();
             Image { data, stride, rows }
         };
-        let reference = grating(0);
-        let current = grating(18);
+        let reference = grating(0, 1);
+        let current = grating(18, 1);
         assert_eq!(current.block(20, 8), reference.block(38, 8));
         assert_ne!(current.block(20, 8), reference.block(21, 8));
         assert_eq!(current.translation(&reference), [0; 2]);
+        // At exactly two levels per sample the strict cutoff keeps the
+        // distant match, even for the largest short step tested early.
+        let reference = grating(0, 2);
+        for dx in [14, 16, 18, 20] {
+            assert_eq!(
+                grating(dx, 2).axis_translation(&reference, false),
+                ([dx as i8, 0], 1024)
+            );
+        }
     }
 
     #[test]
@@ -1564,7 +2110,43 @@ mod tests {
         changed.allocation.model = TemporalModel::Logarithmic;
         assert!(input.accept(prepare(false), &changed).is_none());
         let groups = AnalysisOptions { max_b: 2, ..next };
-        assert!(input.accept(prepare(false), &groups).is_none());
+        // Never reuse costs from a producer. The accepted history
+        // starts with the most recent boundary and grows on each call.
+        let group_start = AnalysisOptions {
+            boundary: true,
+            ..groups
+        };
+        assert_eq!(
+            input.accept(prepare(false), &group_start).unwrap().costs,
+            [0; 4]
+        );
+        assert_eq!(
+            input.accept(prepare(false), &groups).unwrap().costs,
+            [16, 0, 0, 0]
+        );
+        assert_eq!(
+            input.accept(prepare(false), &groups).unwrap().costs,
+            [16, 16, 0, 0]
+        );
+        let lazy = AnalysisOptions {
+            defer_costs: true,
+            ..groups
+        };
+        let mut saved = input.accept(prepare(false), &lazy).unwrap();
+        assert_eq!(saved.costs, [0; 4]);
+        assert_eq!(saved.group_images.len(), 4);
+        let mut newest = input.accept(prepare(true), &lazy).unwrap();
+        input.start_scene(&mut newest);
+        newest.price_group();
+        assert_eq!(newest.costs, [0; 4]);
+        assert!(newest.group_images.is_empty());
+        saved.price_group();
+        assert!(saved.group_images.is_empty());
+        saved.price_group();
+        assert_eq!(saved.costs, [16, 16, 16, 0]);
+        let mut after = input.accept(prepare(true), &lazy).unwrap();
+        after.price_group();
+        assert_eq!(after.costs, [16, 0, 0, 0]);
     }
 
     #[test]
@@ -1736,6 +2318,53 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn deferred_live_contrast_survives_window_changes_and_drain() {
+        let policy = Allocation {
+            model: TemporalModel::Visibility,
+            ..Default::default()
+        };
+        let setup = || {
+            let mut tree = Tree::default();
+            let mut queue = four_pictures();
+            for (i, entry) in queue.iter_mut().enumerate() {
+                entry.analysis = tree.input.analyze(
+                    &entry.frame,
+                    AnalysisOptions {
+                        boundary: i == 0,
+                        allocation: policy,
+                        ..Default::default()
+                    },
+                );
+            }
+            (tree, queue)
+        };
+        let (mut tree, mut queue) = setup();
+        tree.plan(&mut queue, 0, 2, true, policy, false);
+        assert!(
+            queue
+                .iter()
+                .all(|e| e.analysis.visibility.offsets().is_none())
+        );
+        // Shift a moving successor into the window. Weights are now
+        // needed even for the formerly quiet entries.
+        queue[3].analysis.prediction_error = 1.0;
+        tree.plan(&mut queue, 1, 2, false, policy, false);
+        assert!(queue[0].analysis.local_offsets().is_none());
+        assert!(
+            queue
+                .iter()
+                .skip(1)
+                .all(|e| e.analysis.local_offsets().is_some())
+        );
+
+        // At the tail there may be no successor at all, but the B
+        // pictures and the final anchor still use their local maps.
+        let (mut tree, mut queue) = setup();
+        tree.plan(&mut queue, 3, 0, false, policy, false);
+        assert!(queue.iter().all(|e| e.analysis.local_offsets().is_some()));
     }
 
     #[test]
@@ -1950,6 +2579,7 @@ mod tests {
                 },
                 width,
                 height,
+                &[],
             );
             for (i, &value) in preview.data.iter().enumerate() {
                 let x = 4 * (i % preview.stride);
@@ -2388,6 +3018,7 @@ fn live_visibility_follows_dependencies_while_the_window_repeats() {
                     AnalysisOptions {
                         boundary: i == 0,
                         max_b: 1,
+                        defer_costs: false,
                         allocation,
                     },
                 ),
@@ -2544,7 +3175,7 @@ fn smoothing_uses_unmodified_neighbours_and_replicates_edges() {
             let n = cols * rows;
             let raw: Vec<i8> = (0..n).map(|i| -((i * 5 % 13) as i8)).collect();
             let mut result = raw.clone();
-            smooth_offsets(&mut result, cols, &mut above);
+            smooth_offsets(&mut result, cols, &mut above, true);
             for (i, &v) in result.iter().enumerate() {
                 let (x, y) = (i % cols, i / cols);
                 let sample = |x, y| f64::from(raw[y * cols + x]);
@@ -2557,8 +3188,25 @@ fn smoothing_uses_unmodified_neighbours_and_replicates_edges() {
                 assert_eq!(v, avg.round() as i8);
             }
             result.fill(-12);
-            smooth_offsets(&mut result, cols, &mut above);
+            smooth_offsets(&mut result, cols, &mut above, true);
             assert_eq!(result, vec![-12; n]);
         }
+    }
+}
+
+#[test]
+fn live_smoothing_keeps_constant_offsets_and_rounds_halves_away_from_zero() {
+    let mut above = Vec::new();
+    for offset in -15..=3 {
+        let mut field = [offset; 6];
+        smooth_offsets(&mut field, 3, &mut above, false);
+        assert_eq!(field, [offset; 6]);
+    }
+    // The centre carries half the weight. Use opposite signs in
+    // successive maps to check both directions of a half-step.
+    for sign in [-1, 1] {
+        let mut field = [0, 0, 0, 0, sign, 0, 0, 0, 0];
+        smooth_offsets(&mut field, 3, &mut above, false);
+        assert_eq!(field, [0, 0, 0, 0, sign, 0, 0, 0, 0]);
     }
 }

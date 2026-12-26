@@ -298,6 +298,29 @@ fn fractional_rate_tracks_total_budget() {
 }
 
 #[test]
+fn fractional_cbr_fills_a_one_frame_buffer_to_the_last_whole_byte() {
+    let interval = TimeBase::new(1001, 60_000).unwrap();
+    // At 4 Mbit/s the refill is 66,733 1/3 bits. Rounding the packet
+    // up to 8,342 bytes would cost two bits more than a full buffer.
+    let rate = RateControl::Cbr {
+        bitrate: 4_000_000,
+        vbv_size: 66_734,
+    };
+    let mut enc = H264Encoder::new(basic(rate), size(), interval, interval).unwrap();
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let frame = pool.try_acquire().unwrap().freeze();
+    for _ in 0..6 {
+        enc.send(frame.clone()).unwrap();
+        let Output::Ready(p) = enc.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.data.len(), 8_341);
+        let filler = wmedia_h264::nal::annex_b_units(&p.data).last().unwrap();
+        assert!(matches!(filler, [0x0c, body @ .., 0x80] if body.iter().all(|&b| b == 0xff)));
+    }
+}
+
+#[test]
 fn simultaneous_idr_and_rate_cut_survive_backpressure() {
     let mut pool = FramePool::new(size(), 1).unwrap();
     let mut image = pool.try_acquire().unwrap();
@@ -544,6 +567,101 @@ fn pool_can_change_between_frames_without_changing_packets() {
             b.reconstruction().unwrap()[0].data
         );
     }
+}
+
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+#[test]
+fn pooled_pan_survives_retries_and_moving_slice_boundaries() {
+    use wmedia_h264::{
+        bits::BitReader,
+        nal::{split_annex_b, unescape},
+    };
+
+    let size = Video {
+        width: 254.try_into().unwrap(),
+        height: 254.try_into().unwrap(),
+    };
+    let tb = TimeBase::new(1, 30).unwrap();
+    let run = |pool, reject| {
+        let mut config = H264Config {
+            profile: Profile::High,
+            slices: 2,
+            ..basic(RateControl::Abr {
+                bitrate: 300_000,
+                vbv_size: 12_000,
+            })
+        };
+        config.search.balance_slices = true;
+        config.threads.pool = pool;
+        let mut enc = H264Encoder::new(config, size, tb, tb).unwrap();
+        let mut input = FramePool::new(size, 1).unwrap();
+        let mut packets = Vec::new();
+        for i in 0..4 {
+            if reject && i == 1 {
+                let mut noise = input.try_acquire().unwrap();
+                let mut rng = 42u32;
+                for v in noise.plane_mut(0).unwrap().0 {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *v = (rng >> 24) as u8;
+                }
+                assert!(matches!(
+                    enc.send(noise.freeze()),
+                    Err(SubmitError::Failed(_, Error::BufferExceeded))
+                ));
+            }
+            if i == 2 {
+                enc.request_idr();
+            }
+            // Pan the textured half, then move it across the slice boundary.
+            let mut frame = input.try_acquire().unwrap();
+            let (data, stride) = frame.plane_mut(0).unwrap();
+            for (y, row) in data.chunks_mut(stride).enumerate() {
+                for (x, v) in row.iter_mut().enumerate() {
+                    let q = (x + 64 * (i % 2)) / 4;
+                    *v = if (y < 128) == (i >= 2) {
+                        ((q * 31 + y / 4 * 17 + q / 7 * 53) % 192 + x % 4 * 16) as u8
+                    } else {
+                        128
+                    };
+                }
+            }
+            enc.send(frame.freeze()).unwrap();
+            let Output::Ready(p) = enc.receive().unwrap() else {
+                panic!()
+            };
+            #[cfg(feature = "residual-stats")]
+            if i == 0 {
+                assert!(enc.picture_stats().unwrap().retries > 0);
+            }
+            packets.push(p.data);
+        }
+        packets
+    };
+    let expected = run(None, false);
+    let boundary = |packet: &[u8]| {
+        let second = split_annex_b(packet)
+            .unwrap()
+            .into_iter()
+            .filter(|unit| matches!(unit[0] & 31, 1 | 5))
+            .nth(1)
+            .unwrap();
+        BitReader::new(&unescape(&second[1..]).unwrap())
+            .ue()
+            .unwrap()
+    };
+    assert_ne!(boundary(&expected[0]), boundary(&expected[2]));
+    let pool = std::sync::Arc::new(
+        rayon_core::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
+    std::thread::scope(|scope| {
+        let pooled = scope.spawn(|| run(Some(pool.clone()), true));
+        let nested = pool.install(|| run(Some(pool.clone()), false));
+        assert!(nested == expected);
+        assert!(pooled.join().unwrap() == expected);
+    });
 }
 
 #[test]

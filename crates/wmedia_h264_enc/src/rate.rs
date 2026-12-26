@@ -67,6 +67,17 @@ impl Peak {
         }
     }
 
+    // A group can include a future anchor and up to three B pictures.
+    // Cap the headroom check at half the bucket for short peak windows.
+    fn covers_group(self, interval: TimeBase, max_b: usize) -> bool {
+        // Both products fit in u64: at most 62.5 Mbit of credit or
+        // 4 × 50 Mbit/s, each multiplied by one u32 time-base term.
+        let (n, d) = interval.ratio();
+        self.credit * 2 >= u64::from(self.limit.buffer_bits)
+            || self.credit * u64::from(d)
+                >= u64::from(self.limit.bitrate) * u64::from(n) * (max_b as u64 + 1)
+    }
+
     // Debit an accepted packet and refill for one frame interval. Returns
     // the QP step that keeps the next pictures from running into the limit.
     fn commit(&mut self, bits: u64, interval: TimeBase) -> u8 {
@@ -280,6 +291,11 @@ impl Controller {
         matches!(self.mode, RateControl::Abr { .. })
     }
 
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    pub fn has_peak(&self) -> bool {
+        self.peak.is_some()
+    }
+
     // Recover credit on still pictures only after at least 35% of the
     // buffer has been spent. Keep the feedback QP and packet limit intact.
     pub fn needs_still_credit(&self) -> bool {
@@ -307,10 +323,23 @@ impl Controller {
 
     // A longer reference interval and signalling two motion lists both
     // need headroom. At coarse QPs the adjacent P predictor costs less.
-    pub fn pair_allowed(&self, ceiling: u8) -> bool {
+    // Below the skip policy's QP floor a B group can still save bits
+    // over separate P pictures, even with little peak credit left.
+    pub fn pair_allowed(
+        &self,
+        ceilings: [u8; 2],
+        adaptive: bool,
+        max_b: usize,
+        skip: Option<crate::tuning::VbvSkip>,
+    ) -> bool {
         match self.mode {
             RateControl::Abr { vbv_size, .. } | RateControl::Cbr { vbv_size, .. } => {
-                self.qp <= ceiling && self.credit * 2 >= u64::from(vbv_size)
+                self.qp <= ceilings[usize::from(adaptive)]
+                    && self.credit * 2 >= u64::from(vbv_size)
+                    && (self.qp <= ceilings[0]
+                        || self.peak.zip(skip).is_none_or(|(p, s)| {
+                            self.qp < s.first_qp || p.covers_group(self.interval, max_b)
+                        }))
             }
             _ => true,
         }
@@ -360,7 +389,7 @@ impl Controller {
         position: u32,
         interval: u32,
     ) -> u32 {
-        let RateControl::Abr { vbv_size, .. } = self.mode else {
+        let RateControl::Abr { bitrate, vbv_size } = self.mode else {
             return 0;
         };
         if qp < policy.first_qp {
@@ -370,11 +399,37 @@ impl Controller {
         // mode decision, never the limit on the actual packet.
         let refresh = self.refresh.unwrap_or_default();
         let reserve = refresh.bits * u64::from(position) / u64::from(interval);
-        let threshold = u64::from(vbv_size) * u64::from(policy.credit_percent);
-        let deficit = threshold.saturating_sub(self.credit.saturating_sub(reserve) * 100);
-        let peak = deficit * u64::from(policy.max_rmse) / threshold;
-        let rmse =
-            peak as u32 * u32::from(qp + 1 - policy.first_qp) / u32::from(52 - policy.first_qp);
+        // Either bucket can reject the picture. Measure the deficit
+        // against each bucket's own capacity. Only the average carries
+        // the soft GOP reserve.
+        let allowance = |credit: u64, capacity: u32| {
+            let threshold = u64::from(capacity) * u64::from(policy.credit_percent);
+            let deficit = threshold.saturating_sub(credit * 100);
+            (deficit * u64::from(policy.max_rmse) / threshold) as u32
+        };
+        let mut max_rmse = allowance(self.credit.saturating_sub(reserve), vbv_size);
+        if let Some(p) = self.peak {
+            // At QP 51 even an empty run of P pictures may leave too
+            // little average credit for the next periodic IDR. Only
+            // increase an active allowance, keeping the explicit CAVLC
+            // reserve independent. Round every future refill up.
+            if qp == 51
+                && max_rmse > 0
+                && self.refresh.is_none()
+                && self.credit < self.last_idr_bits
+            {
+                let (n, d) = self.interval.ratio();
+                // Each refill fits the validated buffer (at most 62.5 Mbit).
+                let refill = (u64::from(bitrate) * u64::from(n)).div_ceil(u64::from(d));
+                let remaining = u64::from(interval.saturating_sub(position));
+                let cost = self.last_idr_bits.min(u64::from(vbv_size) / 2);
+                if self.credit + remaining * refill < cost {
+                    max_rmse = u32::from(policy.max_rmse);
+                }
+            }
+            max_rmse = max_rmse.max(allowance(p.credit, p.limit.buffer_bits));
+        }
+        let rmse = max_rmse * u32::from(qp + 1 - policy.first_qp) / u32::from(52 - policy.first_qp);
         // One repeated picture is common in upsampled input. On longer
         // runs halve the extra MSE per picture to resume visible motion.
         (rmse * rmse) >> refresh.skipped.saturating_sub(1).min(16)
@@ -754,9 +809,11 @@ impl Controller {
             self.qp = (i32::from(qp) + step).clamp(14, 51) as u8;
             return true;
         }
-        // Filler data NAL. Carry sub-byte rounding through the buffer.
-        if excess != 0 && self.credit - target >= excess.div_ceil(8).max(6) * 8 {
-            let bytes = excess.div_ceil(8).max(6);
+        // Pay for filler before the refill. A one-frame buffer may be
+        // a few bits short of rounding up, so use the bytes that fit.
+        let room = (self.credit - target) / 8;
+        if excess != 0 && room >= 6 {
+            let bytes = excess.div_ceil(8).clamp(6, room);
             let data = data.expect("CBR filler destination");
             data.extend_from_slice(&[0, 0, 0, 1, 0x0c]);
             data.resize(data.len() + bytes as usize - 6, 0xff);
@@ -782,6 +839,28 @@ impl Controller {
         self.qp = (i32::from(qp) + step).clamp(0, 51) as u8;
         true
     }
+}
+
+#[test]
+fn cbr_never_spends_the_refill_on_a_minimum_size_filler() {
+    let mut rc = Controller::new(
+        RateControl::Cbr {
+            bitrate: 1_670,
+            vbv_size: 167,
+        },
+        TimeBase::new(1, 10).unwrap(),
+    )
+    .unwrap();
+    // Even a single bit over the limit rejects the picture. With 47 bits
+    // left, no NAL fits. With 55 bits left, exactly six bytes fit.
+    assert!(!rc.accept(&mut vec![0; 21], 26, false, false));
+    let mut data = vec![0; 15];
+    assert!(rc.accept(&mut data, 26, false, false));
+    assert_eq!(data.len(), 15);
+    data.pop();
+    assert!(rc.accept(&mut data, 26, false, false));
+    assert_eq!(&data[14..], &[0, 0, 0, 1, 0x0c, 0x80]);
+    assert_eq!(rc.credit, 167);
 }
 
 #[test]
@@ -1090,15 +1169,53 @@ fn live_pairing_still_requires_half_a_buffer() {
     )
     .unwrap();
     rc.qp = 40;
-    assert!(!rc.pair_allowed(32));
-    assert!(rc.pair_allowed(40));
+    let ceilings = [32, 40];
+    assert!(!rc.pair_allowed(ceilings, false, 3, None));
+    assert!(rc.pair_allowed(ceilings, true, 3, None));
     rc.qp = 41;
-    assert!(!rc.pair_allowed(40));
+    assert!(!rc.pair_allowed(ceilings, true, 3, None));
     rc.qp = 40;
     rc.credit = 299_999;
-    assert!(!rc.pair_allowed(40));
+    assert!(!rc.pair_allowed(ceilings, true, 3, None));
     rc.credit += 1;
-    assert!(rc.pair_allowed(40));
+    assert!(rc.pair_allowed(ceilings, true, 3, None));
+}
+
+#[test]
+fn extra_live_pairing_headroom_needs_one_group_or_half_the_peak_buffer() {
+    let mode = RateControl::Abr {
+        bitrate: 192_000,
+        vbv_size: 192_000,
+    };
+    for (buffer_bits, bytes, allowed) in [
+        (47_999, 4_000, false),
+        (48_000, 4_000, true),
+        (48_001, 4_000, true),
+        (71_999, 6_000, false),
+        (72_000, 6_000, true),
+        (72_001, 6_000, true),
+    ] {
+        let mut rc = Controller::new(mode, TimeBase::new(1, 30).unwrap()).unwrap();
+        rc.set_peak(Some(wmedia_h264::Vbv {
+            bitrate: 240_000,
+            buffer_bits,
+        }))
+        .unwrap();
+        // After the 8,000-bit refill, test both sides of half a small
+        // bucket or four intervals of peak credit in a larger bucket.
+        assert!(rc.accept(&mut vec![0; bytes], 40, false, false));
+        let skip = crate::tuning::VbvSkip::default();
+        rc.qp = skip.first_qp - 1;
+        assert!(rc.pair_allowed([32, 51], true, 3, Some(skip)));
+        rc.qp += 1;
+        assert_eq!(rc.pair_allowed([32, 51], true, 3, Some(skip)), allowed);
+        assert!(rc.pair_allowed([32, 51], true, 1, Some(skip)));
+        assert!(rc.pair_allowed([32, 51], true, 3, None));
+        assert!(rc.pair_allowed([rc.qp, 51], true, 3, Some(skip)));
+        assert!(rc.accept(&mut vec![0; 999], 40, false, false));
+        rc.qp = skip.first_qp;
+        assert!(rc.pair_allowed([32, 51], true, 3, Some(skip)));
+    }
 }
 
 #[test]
@@ -1128,6 +1245,79 @@ fn skip_budget_requires_both_low_credit_and_coarse_qp() {
     assert_eq!(rc.skip_mse(51, policy, 0, 1), 0);
     rc.mode = RateControl::Crf(51);
     assert_eq!(rc.skip_mse(51, policy, 0, 1), 0);
+}
+
+#[test]
+fn skip_budget_tracks_low_credit_in_either_bucket() {
+    let policy = crate::tuning::VbvSkip::default();
+    let interval = TimeBase::new(1, 30).unwrap();
+    let abr = |bitrate, vbv_size| {
+        Controller::new(RateControl::Abr { bitrate, vbv_size }, interval).unwrap()
+    };
+    // The same tight bucket, alone, as the peak or as the average. A
+    // packet spending all but four bits leaves just over one refill in it.
+    for (bitrate, rmse) in [(30_000, 44), (36_000, 34), (60_000, 0)] {
+        let mut single = abr(bitrate, 7_500);
+        let mut tight_peak = abr(30_000, 30_000);
+        tight_peak
+            .set_peak(Some(wmedia_h264::Vbv {
+                bitrate,
+                buffer_bits: 7_500,
+            }))
+            .unwrap();
+        let mut tight_average = single;
+        tight_average
+            .set_peak(Some(wmedia_h264::Vbv {
+                bitrate: 60_000,
+                buffer_bits: 30_000,
+            }))
+            .unwrap();
+        for rc in [&mut single, &mut tight_peak, &mut tight_average] {
+            assert!(rc.accept(&mut vec![0; 937], 51, false, false));
+            assert_eq!(rc.available(), 4 + u64::from(bitrate / 30));
+            let too_large = rc.payload_limit(0) + 1;
+            assert!(!rc.accept(&mut vec![0; too_large], 51, false, false));
+            assert_eq!(rc.skip_mse(45, policy, 0, 1), 0);
+            assert_eq!(rc.skip_mse(51, policy, 0, 1), rmse * rmse);
+            assert!(rc.accept(&mut vec![0; 10], 51, true, false));
+            assert_eq!(rc.skip_mse(51, policy, 0, 1), 0);
+        }
+    }
+}
+
+#[test]
+fn a_pending_idr_can_raise_an_active_dual_bucket_skip_allowance_at_qp_51() {
+    let policy = crate::tuning::VbvSkip::default();
+    let mut rc = Controller::new(
+        RateControl::Abr {
+            bitrate: 60_001,
+            vbv_size: 40_000,
+        },
+        TimeBase::new(1, 30).unwrap(),
+    )
+    .unwrap();
+    assert!(rc.accept(&mut vec![0; 2_250], 40, false, true));
+    // Five more refills of at most 2,001 bits each. Even with no
+    // intervening packets, the 18,000-bit refresh is one bit short.
+    rc.credit = 7_994;
+    let normal = rc.skip_mse(51, policy, 55, 60);
+    assert_eq!(normal, 19 * 19);
+    rc.set_peak(Some(wmedia_h264::Vbv {
+        bitrate: 90_000,
+        buffer_bits: 30_000,
+    }))
+    .unwrap();
+    assert_eq!(rc.skip_mse(51, policy, 55, 60), 96 * 96);
+    assert_eq!(rc.payload_limit(0), 7_994 / 8);
+    assert_eq!(rc.skip_mse(51, policy, 54, 60), normal);
+    assert_eq!(rc.skip_mse(50, policy, 55, 60), 15 * 15);
+    rc.credit += 1;
+    assert_eq!(rc.skip_mse(51, policy, 55, 60), normal);
+    rc.credit = 10_000;
+    assert_eq!(rc.skip_mse(51, policy, 59, 60), 0);
+    rc.credit = 7_994;
+    rc.set_bitrate(60_000).unwrap();
+    assert_eq!(rc.skip_mse(51, policy, 55, 60), normal);
 }
 
 #[test]

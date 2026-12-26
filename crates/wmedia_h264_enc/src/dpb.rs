@@ -9,8 +9,9 @@ use super::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PReferences {
-    /// Four for reordered Recording CRF with RDO and flat B groups,
-    /// two for other reordered Recording RDO, one elsewhere.
+    /// Four for reordered Recording CRF with RDO and flat B groups or
+    /// a GOP of recurring poses, two for other reordered Recording RDO,
+    /// one elsewhere.
     #[default]
     Auto,
     /// Restrict P prediction to the last anchor.

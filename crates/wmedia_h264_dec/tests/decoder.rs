@@ -105,13 +105,14 @@ fn configurations() -> Vec<H264Config> {
 fn send(
     decoder: &mut H264Decoder,
     mut packet: Packet<Video>,
-) -> Result<Vec<Frame<Yuv420p>>, Error> {
-    let mut frames = Vec::new();
+    frames: &mut Vec<Frame<Yuv420p>>,
+) -> Result<(), Error> {
     loop {
         let result = decoder.send(packet);
+        // Frames from earlier packets survive even if this submission fails.
         frames.extend(receive(decoder));
         match result {
-            Ok(()) => return Ok(frames),
+            Ok(()) => return Ok(()),
             Err(SubmitError::Full(rejected)) => packet = rejected,
             Err(SubmitError::Failed(_, error)) => return Err(error),
             Err(error) => panic!("{error:?}"),
@@ -153,7 +154,7 @@ fn decode_with(
 ) -> Vec<Frame<Yuv420p>> {
     let mut frames = Vec::new();
     for packet in packets {
-        frames.extend(send(&mut decoder, packet).unwrap());
+        send(&mut decoder, packet, &mut frames).unwrap();
     }
     frames.extend(finish(&mut decoder));
     assert!(matches!(decoder.receive(), Ok(Output::End)));
@@ -297,6 +298,27 @@ fn sessions_apply_backpressure_and_restart() {
     ));
     decoder.send(a).unwrap();
     assert_eq!(receive(&mut decoder).len(), 1);
+}
+
+#[test]
+fn a_rejected_packet_keeps_the_picture_drained_to_make_room() {
+    let clip = clip(config(EncodingMode::ZeroLatency), [64, 64], 2);
+    let [first, mut second] = <[_; 2]>::try_from(clip.packets).unwrap();
+    let mut decoder = H264Decoder::default();
+    decoder.send(first).unwrap();
+
+    // The first attempt meets a full queue. The retry has no AVC record.
+    let mut stream = StreamDesc::clone(&second.stream);
+    stream.codec.framing = LENGTH_PREFIXED;
+    stream.codec.init_data = Bytes::new();
+    second.stream = Arc::new(stream);
+    let mut frames = Vec::new();
+    assert_eq!(
+        send(&mut decoder, second, &mut frames),
+        Err(Error::InvalidConfiguration)
+    );
+    assert_eq!(frames.len(), 1);
+    assert!(decoded(&frames[0]) == clip.pictures[0]);
 }
 
 #[test]
@@ -467,7 +489,7 @@ mod threads {
                 let run = |mut decoder: H264Decoder| {
                     let mut frames = Vec::new();
                     for packet in &packets {
-                        frames.extend(send(&mut decoder, packet.clone()).unwrap_or_default());
+                        let _ = send(&mut decoder, packet.clone(), &mut frames);
                     }
                     frames.extend(finish(&mut decoder));
                     frames

@@ -3,6 +3,7 @@
 use crate::{
     CodingTools, Entropy, Error, Picture, References, Trial,
     headers::{AnchorGaps, Slice},
+    lookahead::{PanEstimate, PanRows},
     picture::PredictionWeight,
 };
 use std::borrow::Cow;
@@ -96,6 +97,8 @@ pub(super) struct Plan<'a> {
 /// and its preview. A frame worker can retain this part of a plan.
 #[derive(Clone, Copy)]
 pub(super) struct Job {
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    pub full_history: bool,
     pub paired_anchor: bool,
     pub weighted_p: bool,
     pub references: References,
@@ -107,7 +110,9 @@ pub(super) struct Job {
     pub tools: CodingTools,
     pub contrast_aq: bool,
     pub temporal_model: crate::tuning::TemporalModel,
+    pub retain_spatial: bool,
     pub rdo: Option<crate::EncodingMode>,
+    pub refine_live: bool,
     pub pan: Option<[i32; 2]>,
     pub stationary: bool,
     pub min_skip_mse: u32,
@@ -311,6 +316,131 @@ impl Band {
         self.work.current.high
     }
 
+    const SCROLL_COST_PERCENT: u8 = 40;
+
+    // Search in reverse. The current input is a continuous plane. The
+    // central strip of the last filtered anchor can be read as one band,
+    // even when independent slices have different heights.
+    fn vertical_shift(bands: &[Self], input: &FrameRef<'_, Yuv420p>) -> i32 {
+        let width = input.size().width.get() as usize;
+        let height = input.size().height.get() as usize;
+        if width < 96 || height < 160 {
+            return 0;
+        }
+        let current = input.plane(0).expect("I420 luma");
+        let band = &bands[bands.partition_point(|b| b.work.layout.top <= height / 2) - 1];
+        let (anchor, h) = band.anchor_luma();
+        let top = band.work.layout.top;
+        // Leave two thirds of the picture in common and keep both
+        // signs in bounds, even on an unpadded final source row.
+        let margin = (height / 3).min(256);
+        let first = top.max(margin);
+        let last = (top + h).min(height - margin);
+        let previous = Plane {
+            data: &anchor.data[(first - top) * anchor.stride..],
+            stride: anchor.stride,
+        };
+        let policy = crate::tuning::ScrollSearch {
+            distance: margin as u16,
+            min_change: 5,
+            max_cost_percent: Self::SCROLL_COST_PERCENT,
+            ..Default::default()
+        };
+        // Ignore small motion in reach of the ordinary strip search.
+        -policy.scroll_from(
+            current,
+            previous,
+            [width / 8, first],
+            [width * 3 / 4, last - first],
+            25,
+        )
+    }
+
+    // A diagonal pan can resemble a vertical shift within one narrow
+    // band. Before replacing a nonzero pan, check the winning shift
+    // across the full overlap. Read only visible, committed rows.
+    fn supports_scroll(bands: &[Self], input: &FrameRef<'_, Yuv420p>, delta: i32) -> bool {
+        let current = input.plane(0).expect("I420 luma");
+        let width = input.size().width.get() as usize;
+        let overlap = input.size().height.get() as usize - delta.unsigned_abs() as usize;
+        let first = delta.max(0) as usize;
+        let shifted = (-delta).max(0) as usize;
+        let mut still = 0u32;
+        let mut moved = 0u32;
+        for i in 0..16 {
+            let row = (2 * i + 1) * overlap / 32;
+            let y = first + row;
+            let band = &bands[bands.partition_point(|b| b.work.layout.top <= y) - 1];
+            let (anchor, _) = band.anchor_luma();
+            let offset = (y - band.work.layout.top) * anchor.stride;
+            let other = shifted + row;
+            for j in 0..8 {
+                let x = (j * 16 + (i * 7 + j * 3) % 16) * width / 128;
+                let sample = anchor.data[offset + x];
+                still += u32::from(sample.abs_diff(current.data[y * current.stride + x]));
+                moved += u32::from(sample.abs_diff(current.data[other * current.stride + x]));
+            }
+        }
+        moved * 100 < still * u32::from(Self::SCROLL_COST_PERCENT)
+    }
+
+    pub fn scroll(bands: &mut [Self], input: &FrameRef<'_, Yuv420p>, pan: PanEstimate) -> [i32; 2] {
+        // During a fast scroll a similar texture can win the short vertical
+        // range of the pan search. Keep a pan that halves the error. A
+        // weaker one yields only to a scroll saving more than 60%.
+        let mut delta = if pan.savings < 512 {
+            Self::vertical_shift(bands, input)
+        } else {
+            0
+        };
+        if delta != 0 && pan.shift != [0; 2] && !Self::supports_scroll(bands, input, delta) {
+            delta = 0;
+        }
+        // An earlier rejected attempt may have left extended margins on
+        // the same anchor. Rebuild them from the committed pixels only.
+        // Even a short shift can cross more than one thin band.
+        if delta != 0 || bands[0].reference.scroll_reach != 0 {
+            Self::extend_scroll(bands, delta);
+        }
+        if delta == 0 {
+            pan.shift
+        } else {
+            [0, 4 * delta]
+        }
+    }
+
+    fn extend_scroll(bands: &mut [Self], delta: i32) {
+        let end =
+            |layout: Layout| layout.top + (layout.size.height.get() as usize).next_multiple_of(16);
+        let height = end(bands.last().expect("at least one slice").work.layout);
+        for i in 0..bands.len() {
+            let (above, rest) = bands.split_at_mut(i);
+            let (band, below) = rest.split_first_mut().unwrap();
+            let layout = band.work.layout;
+            let rows = band.reference.scroll_margins(
+                &mut band.work.current,
+                layout.neighbours,
+                [layout.top, height - end(layout)],
+                delta,
+            );
+            let mut copy = |sources: &[Self], top: bool, count: usize| {
+                let mut filled = 0;
+                for j in 0..sources.len() {
+                    if filled == count {
+                        break;
+                    }
+                    let k = if top { sources.len() - j - 1 } else { j };
+                    filled += band
+                        .reference
+                        .borrow_rows(&sources[k].reference, top, filled);
+                }
+                debug_assert_eq!(filled, count);
+            };
+            copy(above, true, rows[0]);
+            copy(below, false, rows[1]);
+        }
+    }
+
     // Before the first use of two anchors, the older one still occupies
     // current. Move it out once, before any trial can overwrite it.
     // Subsequent rotation happens exclusively in commit.
@@ -404,7 +534,11 @@ impl Inputs<'_> {
                     current.prepare_aq(planes[0], job.contrast_aq);
                 }
                 if let Some(map) = plan.temporal {
-                    current.apply_temporal(&map[layout.first as usize..], job.temporal_model);
+                    current.apply_temporal(
+                        &map[layout.first as usize..],
+                        job.temporal_model,
+                        job.retain_spatial,
+                    );
                 }
             }
         }
@@ -524,22 +658,31 @@ impl<'a> Payload<'a> {
         job: Job,
         merge: bool,
     ) -> Result<Self, Error> {
-        let pack =
-            merge && job.split && matches!(job.kind, Slice::Predicted(_) | Slice::Disposable(_));
+        let b = matches!(job.kind, Slice::Bidirectional(_));
+        // A band may override temporal Direct with spatial Direct. If
+        // temporal is available at all, the bands can disagree and the
+        // original headers must survive.
+        let pack = merge
+            && job.split
+            && match job.kind {
+                Slice::Predicted(_) | Slice::Disposable(_) => true,
+                Slice::Bidirectional(_) => job.temporal_scale().is_none(),
+                Slice::Idr(_) => false,
+            };
         let mut payload = Self::new(bands.len());
         let mut pending = bands.peekable();
         while let Some(first) = pending.next() {
             let mut bytes = Cow::Borrowed(first.rbsp.as_slice());
             if pack && first.all_skip == Some(true) {
-                // Every P_Skip in such a run has reference zero and zero
-                // motion by induction from the top and left. Removing an
-                // edge changes neither prediction nor deblocking. B Direct
-                // does not have that property.
+                // The first spatial B_Skip infers both lists at reference
+                // zero with zero vectors. Each successor inherits zeros
+                // from the same run, just like P_Skip on its single list.
+                // The removed edge has zero filter strength.
                 let mut extra = 0;
-                // Explicit weights are per slice. A joined run must keep the
-                // same prediction on every row, including skipped blocks.
-                while let Some(next) = pending.next_if(|b| {
-                    b.all_skip == Some(true) && b.current.weights == first.current.weights
+                // Only P predictions can have explicit per-slice weights.
+                while let Some(next) = pending.next_if(|band| {
+                    band.all_skip == Some(true)
+                        && (b || band.current.weights == first.current.weights)
                 }) {
                     extra += next.layout.size.height.get().div_ceil(16);
                 }
@@ -552,7 +695,7 @@ impl<'a> Payload<'a> {
                     job.header(&mut w, sets, first.layout.first, qp, first.current.weights)?;
                     match job.tools.entropy {
                         Entropy::Cavlc => w.ue(count),
-                        Entropy::Cabac => crate::picture::write_skips(&mut w, qp, count),
+                        Entropy::Cabac => crate::picture::write_skips(&mut w, qp, count, b),
                     }
                     bytes = Cow::Owned(w.finish_rbsp());
                 }
@@ -789,12 +932,28 @@ pub(super) struct Executor {
 // Always entered through pool.install. The leftmost failure or over-budget
 // trial wins regardless of which worker finishes first.
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-fn split_work(bands: &mut [Band], job: Plan<'_>, peer: Option<Plan<'_>>) -> Result<Trial, Error> {
+fn split_work(
+    bands: &mut [Band],
+    job: Plan<'_>,
+    peer: Option<Plan<'_>>,
+    preview: Option<PanRows<'_>>,
+) -> Result<Trial, Error> {
     if let [band] = bands {
+        if let Some(rows) = preview {
+            rows.fill(job.frame);
+        }
         return band.encode(job, peer);
     }
     let (a, b) = bands.split_at_mut(bands.len() / 2);
-    let (left, right) = rayon_core::join(|| split_work(a, job, peer), || split_work(b, job, peer));
+    // A balanced IDR can move the cut away from the middle row.
+    let (upper, lower) = preview.map_or((None, None), |rows| {
+        let (upper, lower) = rows.split_at(b[0].work.layout.top);
+        (Some(upper), Some(lower))
+    });
+    let (left, right) = rayon_core::join(
+        || split_work(a, job, peer, upper),
+        || split_work(b, job, peer, lower),
+    );
     Ok(merge(left?, right?))
 }
 
@@ -825,13 +984,15 @@ impl Executor {
         bands: &mut [Band],
         job: Plan<'_>,
         peer: Option<Plan<'_>>,
+        preview: Option<PanRows<'_>>,
     ) -> Result<Trial, Error> {
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         if (bands.len() > 1 || peer.is_some() || job.following_b.is_some())
             && let Some(pool) = &self.pool
         {
-            return pool.install(|| split_work(bands, job, peer));
+            return pool.install(|| split_work(bands, job, peer, preview));
         }
+        debug_assert!(preview.is_none());
         debug_assert!(job.following_b.is_none());
         let (first, others) = bands.split_first_mut().ok_or(Error::Internal)?;
         if others.is_empty() {
@@ -944,6 +1105,89 @@ fn archive_rotates_the_oldest_buffer_back_to_work_space() {
             band.present_b(true);
         }
     }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn vertical_scroll_uses_committed_rows_and_checks_competing_pans() {
+    use crate::{EncodingMode, H264Config, H264Encoder, RateControl};
+    use wmedia_core::{Encoder, FramePool, Output, Session, TimeBase};
+
+    let size = Video {
+        width: 162.try_into().unwrap(),
+        height: 318.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 60).unwrap();
+    let mut config = H264Config::preset(EncodingMode::ZeroLatency, RateControl::Cqp(22));
+    config.slices = 8;
+    let mut enc = H264Encoder::new(config, size, time, time).unwrap();
+    assert!(enc.allow_scroll);
+    let mut pool = FramePool::<Yuv420p>::new(size, 2).unwrap();
+    let mut first = pool.try_acquire().unwrap();
+    let mut seed = 41u32;
+    for sample in first.plane_mut(0).unwrap().0 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *sample = (seed >> 24) as u8;
+    }
+    enc.send(first.freeze()).unwrap();
+    assert!(matches!(enc.receive(), Ok(Output::Ready(_))));
+    let luma = |bands: &[Band]| {
+        bands
+            .iter()
+            .flat_map(|b| b.anchor_luma().0.data.iter().copied())
+            .collect::<Vec<_>>()
+    };
+    let reference = luma(&enc.bands);
+    let pitch = enc.bands[0].anchor_luma().0.stride;
+    for delta in [79i32, -79, 31, -31, 0] {
+        let mut image = pool.try_acquire().unwrap();
+        let (data, stride) = image.plane_mut(0).unwrap();
+        for (y, row) in data.chunks_mut(stride).take(318).enumerate() {
+            let src = (y as i32 + delta).rem_euclid(318) as usize * pitch;
+            row[..162].copy_from_slice(&reference[src..src + 162]);
+        }
+        let frame = image.freeze();
+        for _ in 0..2 {
+            assert_eq!(
+                Band::scroll(&mut enc.bands, &frame.view(), PanEstimate::default()),
+                [0, 4 * delta]
+            );
+            assert_eq!(luma(&enc.bands), reference);
+        }
+        let shift = [480, 8];
+        let pan = |savings| PanEstimate { shift, savings };
+        assert_eq!(
+            Band::scroll(&mut enc.bands, &frame.view(), pan(511)),
+            if delta == 0 { shift } else { [0, 4 * delta] }
+        );
+        assert_eq!(Band::scroll(&mut enc.bands, &frame.view(), pan(512)), shift);
+        assert!(enc.bands.iter().all(|b| b.reference.scroll_reach == 0));
+        assert_eq!(luma(&enc.bands), reference);
+    }
+    // Only the central slice moved. The local match must not replace
+    // a competing pan when the rest of the image contradicts it.
+    let mut image = pool.try_acquire().unwrap();
+    let (data, stride) = image.plane_mut(0).unwrap();
+    let centre = &enc.bands[enc.bands.partition_point(|b| b.work.layout.top <= 159) - 1];
+    let top = centre.work.layout.top;
+    let rows = top..top + centre.anchor_luma().1;
+    for (y, row) in data.chunks_mut(stride).take(318).enumerate() {
+        let source = if rows.contains(&(y + 31)) { y + 31 } else { y };
+        row[..162].copy_from_slice(&reference[source * pitch..][..162]);
+    }
+    let frame = image.freeze();
+    assert_eq!(Band::vertical_shift(&enc.bands, &frame.view()), 31);
+    let pan = PanEstimate {
+        shift: [144, 32],
+        savings: 256,
+    };
+    assert_eq!(Band::scroll(&mut enc.bands, &frame.view(), pan), pan.shift);
+    assert!(enc.bands.iter().all(|b| b.reference.scroll_reach == 0));
+    assert_eq!(luma(&enc.bands), reference);
+    enc.reset().unwrap();
+    enc.change(|c| c.search.motion.scroll = Some(Default::default()))
+        .unwrap();
+    assert!(!enc.allow_scroll);
 }
 
 #[test]

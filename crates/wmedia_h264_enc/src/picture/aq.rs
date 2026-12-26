@@ -150,7 +150,12 @@ fn map_activity(
 }
 
 impl Picture {
-    pub(crate) fn apply_temporal(&mut self, offsets: &[i8], model: crate::tuning::TemporalModel) {
+    pub(crate) fn apply_temporal(
+        &mut self,
+        offsets: &[i8],
+        model: crate::tuning::TemporalModel,
+        retain_spatial: bool,
+    ) {
         use crate::tuning::TemporalModel;
         let floor = match model {
             TemporalModel::Thresholds => -5,
@@ -165,8 +170,10 @@ impl Picture {
             } else {
                 temporal
             };
-            if model == TemporalModel::Visibility {
+            if model == TemporalModel::Visibility && !retain_spatial {
                 // The frame-wide map already accounts for texture.
+                // In a nearly still GOP keep local contrast around
+                // sparse updates even when future use is uniform.
                 *spatial /= 2;
             }
             *spatial = (*spatial + temporal).clamp(floor, 4);
@@ -348,20 +355,28 @@ mod tests {
             assert!(picture.target_qp(0, base) <= base);
             assert!((base..=51).contains(&picture.target_qp(1, base)));
         }
-        picture.apply_temporal(&[-3, -1], Default::default());
+        picture.apply_temporal(&[-3, -1], Default::default(), false);
         assert_eq!(picture.offsets[0], -5);
         assert_eq!(picture.target_qp(0, 2), 0);
         assert_eq!(picture.target_qp(0, 50), 49);
         assert_eq!(picture.target_qp(0, 51), 51);
         picture.use_spatial(&[-5, 4]);
-        picture.apply_temporal(&[-12, -12], crate::tuning::TemporalModel::Logarithmic);
+        picture.apply_temporal(
+            &[-12, -12],
+            crate::tuning::TemporalModel::Logarithmic,
+            false,
+        );
         assert_eq!(picture.offsets, [-8, -8]);
         picture.game_detail = true;
         picture.use_spatial(&[1, -1]);
-        picture.apply_temporal(&[-4, -2], crate::tuning::TemporalModel::Logarithmic);
+        picture.apply_temporal(&[-4, -2], crate::tuning::TemporalModel::Logarithmic, false);
         assert_eq!(picture.offsets, [-4, -4]);
         picture.use_spatial(&[-5, 4]);
-        picture.apply_temporal(&[-12, -12], crate::tuning::TemporalModel::Logarithmic);
+        picture.apply_temporal(
+            &[-12, -12],
+            crate::tuning::TemporalModel::Logarithmic,
+            false,
+        );
         assert_eq!(picture.offsets, [-8, -8]);
         for i in 0..2 {
             assert_eq!(picture.target_qp(i, 2), 0);
@@ -369,7 +384,10 @@ mod tests {
             assert_eq!(picture.target_qp(i, 51), 51);
         }
         picture.use_spatial(&[0, 0]);
-        picture.apply_temporal(&[1, -2], crate::tuning::TemporalModel::Visibility);
+        picture.apply_temporal(&[1, -2], crate::tuning::TemporalModel::Visibility, false);
         assert_eq!(picture.offsets, [1, -3]);
+        picture.use_spatial(&[-3, 2]);
+        picture.apply_temporal(&[1, -2], crate::tuning::TemporalModel::Visibility, true);
+        assert_eq!(picture.offsets, [-2, -1]);
     }
 }
