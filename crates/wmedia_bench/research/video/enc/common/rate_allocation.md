@@ -43,6 +43,26 @@ A finer B offset only paid off together with the logarithmic scale. With the old
 
 ## Live rate control
 
+### Short buffers and frame reordering
+
+An ABR packet must fit the average budget and any independent peak budget. Previously the skip allowance only saw the average. At low credit either limit can now increase the P skip tolerance under the configured QP and error bounds. When committed credit permits more skips than a speculative picture used at QP 51, the pipeline retries it once. A relaxed P packet can badly underestimate the cost of a later ordinary P. With a peak limit the pipeline discards that sample for projection.
+
+The adaptive extension to the B grouping QP range also checks peak credit once the controller reaches the skip QP floor. It asks for the smaller of half the peak capacity and one full group's nominal peak bits. Below the floor, B pictures can still be cheaper than a sequence of P pictures. On Windows with a Core i5-13400F, applying a half-buffer rule at every QP cost 8.23 VMAF on a synthetic fade compared with the earlier Live policy. Starting the check above the ordinary pairing ceiling still cost 11.94 VMAF on a tight 320×180 case. We dropped both rules.
+
+At QP 51, even the largest possible remaining refills may fall short of the previous IDR size. With a peak limit we then raise an active average-buffer allowance to its configured maximum. The estimate caps the expected IDR at half the average capacity. The hard packet limits stay in place. Extending a credit gate to single-buffer grouping recovered one of 64 cases but cost 3.54 VMAF in another on the same Core i5 against the prior single-buffer policy. We kept that grouping policy unchanged.
+
+### A disposable B picture at the packet limit
+
+In a four-slice 640×360 Live run at 180 kbps and 30000/1001 fps, the fourth packet had just 821 whole bytes left in the 67,500-bit buffer. With the preset coupled search, raising QP to 51 still left too much chroma residual. We tried the existing Thorough search once on both lists, keeping the references and QP unchanged. On a Ryzen 7 6800H running Windows this reduced the packet to 641 bytes. All 42 pictures passed the budget and decode checks. The first three packets were unchanged.
+
+We kept the retry for disposable B pictures with the Live ABR preset's motion and B prediction settings, RDO and no time budget. It costs one extra search only after a picture would otherwise fail at QP 51. A failed retry leaves the picture at the head of the queue until reset. A reference B picture cannot use this shortcut because other pictures may already depend on it.
+
+### Filler at fractional frame budgets
+
+The existing CBR path adds one type 12 NAL when a refill would overflow the bucket. At 4 Mbps and 60000/1001 fps a 66,734-bit buffer can be a few bits short of the rounded-up byte count. The encoder used to omit the entire NAL. We now spend up to the whole bytes available before the refill, including at least six bytes for the complete NAL. On Windows with a Ryzen 7 6800H, a 60-frame static 320×180 run with the basic configuration went from 1,322 bytes to 500,460 against a target of 500,500. The shortfall is 0.008%. A packet with fewer than 48 spare bits still cannot carry filler.
+
+Filler consumes unused credit. The current encoder has no HRD parameters or transmission clock. Use a separate send queue to spread packets over time. A receiver that requires HRD signalling would also need a conformant buffer model and timing metadata. The existing Live preset and frame pipeline keep their CBR restrictions.
+
 ### Bits for the IDR
 
 - **Problem:** A Live IDR is coded before the encoder knows how much of the buffer the following pictures need.
