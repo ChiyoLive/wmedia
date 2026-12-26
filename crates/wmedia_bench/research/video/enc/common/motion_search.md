@@ -34,6 +34,10 @@ Instead, accumulate all the horizontal offsets for one sample and one vertical d
 
 On Windows with a Core i5-13400F and Rust 1.100.1 (release, thin LTO), we compared the two wmedia implementations in the same process. We alternated their order over five rounds of 64 calls on eight synthetic 720p frames in memory. For a 16-pixel step the median horizontal search time fell from 304 to 9.3 µs and the complete preview and pan check from 389 to 39 µs. On still frames the complete check fell from 36 to 24 µs. These times exclude the rest of the encoder. We kept both changes. The two implementations returned identical displacements and savings on both axes for 1,200 additional pairs including narrow previews and repeating textures.
 
+ZeroLatency High can also omit preview cells outside the reach of all 128 samples. Cache one span per row, rounded out to whole macroblocks. This covers 91.8% of the cells at 720p, 79.0% at 1080p and 55.7% at 2160p. The extra table takes 4,352 bytes at 1080p on a 64-bit target. The two preview allocations keep their original size. Buffered modes still need complete images for block matching.
+
+We kept the spans. Against the row search with complete previews on the same i5, two runs pinned to different cores reduced the complete still-frame check by 21–24% at 1080p and 19–35% at 2160p (median paired times, seven alternating rounds of 128 calls). At 720p the effect on preview time was small compared with timing variation. We also tried checking all 49 nearby offsets before the coarse search. That shortened an exact four-pixel step but added work on scene changes and longer moves, so we kept the original check after the shortlist.
+
 ### Game camera motion
 
 - **Problem:** Game footage covers very different camera paths. A vehicle can move quickly while the player and most of the background move little from side to side. The original 16 game and composite clips also include several windows and resolutions of the same work.

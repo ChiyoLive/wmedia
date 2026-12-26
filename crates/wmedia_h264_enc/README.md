@@ -47,7 +47,7 @@ Queued controls take effect on their designated input. A buffered encode error i
 
 ZeroLatency High estimates horizontal camera motion from the current input and the last accepted input at quarter resolution. Each P picture shares one extra candidate across slices and retries. The horizontal limit for proposed vectors is 512 luma pixels. The local search budget and vertical margin stay unchanged. An IDR starts a new history, reset clears it and a rejected picture cannot replace the reference. This uses two reusable luma previews and no future frames. Constrained Baseline keeps its original search.
 
-The preview averages the central 2×2 pixels of each 4×4 cell. The coarse search accumulates the errors for a whole row of horizontal offsets at once, then visits the scores in the original scan order. It keeps the same four candidates, including ties, for the full 128-sample comparison.
+The preview averages the central 2×2 pixels of each 4×4 cell. With fixed input dimensions the encoder caches the span of cells each preview row needs to cover all possible pan offsets. It skips the rest of the complete cells, even on still pictures. The coarse search accumulates the errors for a whole row of horizontal offsets at once, then visits the scores in the original scan order. It keeps the same four candidates, including ties, for the full 128-sample comparison.
 
 For [the Windows ZeroLatency measurements](../wmedia_bench/research/video/enc/windows/live_and_zero_latency.md#zero-realtime), set `config.search = SearchTuning::zero_realtime()`. Select ABR, independent CAVLC slices, subpixel motion and mode decision separately. The benchmark accepts `--tools zero-realtime` on the zero track. The preset is opt-in and adds no buffering.
 

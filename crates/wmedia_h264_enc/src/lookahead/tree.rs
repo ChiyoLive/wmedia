@@ -14,22 +14,68 @@ struct Image {
     rows: usize,
 }
 
+const PAN_REACH: usize = 96;
+const PAN_MARGIN: usize = 6;
+const GRID_SAMPLES: usize = 128;
+
+fn pan_reach(stride: usize) -> usize {
+    (stride / 3).min(PAN_REACH)
+}
+
+// Jitter a 16 by 8 grid inside the common area. The first two cycles
+// already visit every row for the coarse comparison.
+fn sample_points(
+    stride: usize,
+    rows: usize,
+    horizontal: usize,
+    vertical: usize,
+) -> impl Iterator<Item = [usize; 2]> {
+    (0..GRID_SAMPLES).map(move |i| {
+        let col = i % 16;
+        let row = (i % 8 * 3 + i / 16) % 8;
+        let x = horizontal + (col * 31 + i * 17 / 16 % 31) * (stride - 2 * horizontal) / (16 * 31);
+        let y = vertical + (row * 29 + i * 13 % 29) * (rows - 2 * vertical) / (8 * 29);
+        [x, y]
+    })
+}
+
 /// Source previews for immediate High. Only a successfully coded picture
 /// advances the reference, including when an IDR replaces the previous GOP.
 #[derive(Default)]
 pub(crate) struct Pan {
     previous: Image,
     current: Image,
+    spans: Vec<[usize; 2]>,
 }
 
 impl Pan {
     pub(crate) fn prepare(&mut self, frame: &Frame<Yuv420p>, idr: bool) -> [i32; 2] {
-        self.current.load(frame);
-        if idr
-            || self.previous.data.is_empty()
-            || self.current.stride < 24
-            || self.current.rows < 24
-        {
+        if self.spans.is_empty() {
+            let size = frame.view().size();
+            let stride = (size.width.get() as usize).div_ceil(16) * 4;
+            let rows = (size.height.get() as usize).div_ceil(16) * 4;
+            if stride < 24 || rows < 24 {
+                return [0; 2];
+            }
+            // The input geometry is fixed. Cache the span of each row
+            // reachable by any sample at any pan offset.
+            let reach = pan_reach(stride);
+            self.spans.resize(rows, [stride, 0]);
+            for [x, y] in sample_points(stride, rows, reach, PAN_MARGIN) {
+                for [lo, hi] in &mut self.spans[y - PAN_MARGIN..=y + PAN_MARGIN] {
+                    *lo = (*lo).min(x - reach);
+                    *hi = (*hi).max(x + reach + 1);
+                }
+            }
+            // Round out to complete macroblocks. Rows with no samples
+            // become empty ranges and the edge cells still clamp below.
+            for [lo, hi] in &mut self.spans {
+                *lo = (*lo).min(*hi) / 4 * 4;
+                *hi = hi.next_multiple_of(4).min(stride);
+            }
+        }
+        self.current.load_spans(frame, &self.spans);
+        if idr || self.previous.data.is_empty() {
             return [0; 2];
         }
         // One preview cell is four luma pixels, or sixteen quarter-pels.
@@ -48,17 +94,27 @@ impl Pan {
 
 impl Image {
     fn load(&mut self, input: &Frame<Yuv420p>) {
+        self.load_spans(input, &[]);
+    }
+
+    fn load_spans(&mut self, input: &Frame<Yuv420p>, spans: &[[usize; 2]]) {
         let frame = input.view();
         let y = frame.plane(0).expect("I420 luma");
         let width = frame.size().width.get() as usize;
         let height = frame.size().height.get() as usize;
-        // Every cell is overwritten. Keep the length so resize need not
-        // zero the previous preview on each frame.
+        // Keep the length so resize need not clear the previous preview.
+        // Every cell the caller can read is overwritten.
         self.rows = 0;
-        self.append(y, width, height);
+        self.append(y, width, height, spans);
     }
 
-    fn append(&mut self, y: wmedia_core::Plane<'_>, width: usize, height: usize) {
+    fn append(
+        &mut self,
+        y: wmedia_core::Plane<'_>,
+        width: usize,
+        height: usize,
+        spans: &[[usize; 2]],
+    ) {
         self.stride = width.div_ceil(16) * 4;
         let start = self.stride * self.rows;
         self.rows += height.div_ceil(16) * 4;
@@ -74,10 +130,11 @@ impl Image {
             // vectorize the horizontal reduction, including padded strides.
             let full = width / 4;
             let (cells, edge) = row.split_at_mut(full);
-            for ((v, a), b) in cells
+            let [lo, hi] = spans.get(j).copied().unwrap_or([0, full]);
+            for ((v, a), b) in cells[lo..hi.min(full)]
                 .iter_mut()
-                .zip(a.as_chunks::<4>().0)
-                .zip(b.as_chunks::<4>().0)
+                .zip(a[4 * lo..].as_chunks::<4>().0)
+                .zip(b[4 * lo..].as_chunks::<4>().0)
             {
                 // Load whole cells so adjacent pairs share a vector load.
                 let pair = |cell| {
@@ -135,27 +192,20 @@ impl Image {
     // Return a displacement and its savings relative to zero motion.
     // A merely plausible pan must not hide a much better scroll.
     fn axis_translation(&self, reference: &Self, vertical_only: bool) -> ([i8; 2], u32) {
-        const PAN_REACH: usize = 96;
         let horizontal = if vertical_only {
             6
         } else {
-            (self.stride / 3).min(PAN_REACH)
+            pan_reach(self.stride)
         };
         let vertical = if vertical_only {
             (self.rows / 3).min(64)
         } else {
-            6
+            PAN_MARGIN
         };
-        // Jitter a 16 by 8 grid inside the common area. The first two
-        // cycles already visit every row, for the coarse comparison.
-        let mut grid = [(0usize, 0u8); 128];
+        let mut grid = [(0usize, 0u8); GRID_SAMPLES];
         let mut still = 0u32;
-        for (i, sample) in grid.iter_mut().enumerate() {
-            let col = i % 16;
-            let row = (i % 8 * 3 + i / 16) % 8;
-            let x = horizontal
-                + (col * 31 + i * 17 / 16 % 31) * (self.stride - 2 * horizontal) / (16 * 31);
-            let y = vertical + (row * 29 + i * 13 % 29) * (self.rows - 2 * vertical) / (8 * 29);
+        let points = sample_points(self.stride, self.rows, horizontal, vertical);
+        for (sample, [x, y]) in grid.iter_mut().zip(points) {
             let pos = y * self.stride + x;
             *sample = (pos, self.data[pos]);
             still += u32::from(self.data[pos].abs_diff(reference.data[pos]).min(64));
@@ -1145,7 +1195,7 @@ impl Scheduled {
         self.past.rows = 0;
         for band in bands {
             let (y, height) = band.anchor_luma();
-            self.past.append(y, width, height);
+            self.past.append(y, width, height, &[]);
         }
         let n = self.future.data.len() / 16;
         self.benefit.resize(n, 0);
@@ -1425,6 +1475,40 @@ mod tests {
             })
             .collect();
         Image { data, stride, rows }
+    }
+
+    #[test]
+    fn pan_preview_covers_every_reachable_cell() {
+        for (width, height) in [(80, 144), (82, 82), (510, 130), (1918, 1082)] {
+            let size = wmedia_core::Video {
+                width: width.try_into().unwrap(),
+                height: height.try_into().unwrap(),
+            };
+            let mut pool = wmedia_core::FramePool::<Yuv420p>::new(size, 1).unwrap();
+            let mut frame = pool.try_acquire().unwrap();
+            frame.plane_mut(0).unwrap().0.fill(255);
+            let mut pan = Pan::default();
+            assert_eq!(pan.prepare(&frame.freeze(), true), [0; 2]);
+            let image = &pan.current;
+            if width == 80 {
+                assert!(image.data.is_empty());
+                continue;
+            }
+            let reach = pan_reach(image.stride);
+            for [x, y] in sample_points(image.stride, image.rows, reach, PAN_MARGIN) {
+                for row in y - PAN_MARGIN..=y + PAN_MARGIN {
+                    let pos = row * image.stride + x;
+                    assert!(
+                        image.data[pos - reach..=pos + reach]
+                            .iter()
+                            .all(|&v| v == 255)
+                    );
+                }
+            }
+            if width == 1918 {
+                assert!(image.data.contains(&0));
+            }
+        }
     }
 
     #[test]
@@ -1993,6 +2077,7 @@ mod tests {
                 },
                 width,
                 height,
+                &[],
             );
             for (i, &value) in preview.data.iter().enumerate() {
                 let x = 4 * (i % preview.stride);
