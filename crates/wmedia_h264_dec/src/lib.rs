@@ -64,9 +64,9 @@ impl From<wmedia_h264::Error> for Error {
 #[non_exhaustive]
 pub struct H264DecoderConfig {
     /// Without a pool every picture is decoded on the calling thread. With
-    /// one, up to `pictures` are decoded at once, by default one for each
-    /// thread and at most 16. Zero decodes them one after the other on the
-    /// calling thread.
+    /// one, `pictures` limits the number of pictures in progress. The default
+    /// is one per worker and one extra per four workers, up to 16 pictures.
+    /// Zero decodes them one after the other on the calling thread.
     pub threads: Threads,
 }
 
@@ -89,15 +89,33 @@ impl Default for H264Decoder {
     }
 }
 
+// Some pictures wait for rows of a reference. Let one more job per
+// four workers make progress then, within the usual memory bound.
+fn picture_depth(workers: usize, limit: Option<u8>) -> usize {
+    match limit {
+        _ if workers == 0 => 0,
+        Some(n) => usize::from(n),
+        None => (workers + workers / 4).min(16),
+    }
+}
+
+#[test]
+fn only_the_automatic_picture_limit_adds_spare_work() {
+    assert_eq!(picture_depth(0, Some(3)), 0);
+    assert_eq!(picture_depth(8, Some(0)), 0);
+    assert_eq!(picture_depth(8, Some(8)), 8);
+    assert_eq!(picture_depth(8, Some(17)), 17);
+    assert_eq!(
+        [1, 3, 4, 8, 12, 16, 64].map(|n| picture_depth(n, None)),
+        [1, 3, 5, 10, 15, 16, 16]
+    );
+}
+
 impl H264Decoder {
     /// Create a decoder. It learns everything else from the packets.
     pub fn new(config: H264DecoderConfig) -> Self {
         let workers = config.threads.workers();
-        let depth = match config.threads.pictures {
-            _ if workers == 0 => 0,
-            Some(pictures) => pictures.into(),
-            None => workers.min(16),
-        };
+        let depth = picture_depth(workers, config.threads.pictures);
         let runner = Runner {
             #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
             pool: config.threads.pool.filter(|_| depth > 0),

@@ -543,26 +543,71 @@ fn chroma_mb(r: Window<'_>) -> Chroma8 {
 
 #[target_feature(enable = "neon")]
 fn bilinear_mb(r: Window<'_>) -> Chroma8 {
-    let (x, y) = (r.dx, r.dy);
+    let mut result = [[0; 8]; 8];
+    bilinear_rows::<8>(
+        &r.plane.data[r.offset(0, 0)..],
+        r.plane.stride,
+        8,
+        [r.dx, r.dy],
+        |y, row| {
+            result[y] = row;
+        },
+    );
+    result
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn bilinear_rows<const W: usize>(
+    src: &[u8],
+    stride: usize,
+    height: usize,
+    [x, y]: [u8; 2],
+    mut store: impl FnMut(usize, [u8; 8]),
+) {
     let left = vdup_n_u8(8 - x);
     let right = vdup_n_u8(x);
     let horizontal = |j| {
-        let line = &r.plane.data[r.offset(0, j)..][..9];
+        let line = &src[j * stride..][..W + 1];
         vmlal_u8(
-            vmull_u8(load::<8>(line), left),
-            load::<8>(&line[1..]),
+            vmull_u8(load::<W>(line), left),
+            load::<W>(&line[1..]),
             right,
         )
     };
     // Keep the unrounded horizontal result for the following row.
     // The largest vertical sum is 64 * 255, which fits in u16.
     let mut top = horizontal(0);
-    std::array::from_fn(|j| {
+    for j in 0..height {
         let bottom = horizontal(j + 1);
         let sum = vmlaq_n_u16(vmulq_n_u16(top, u16::from(8 - y)), bottom, u16::from(y));
         top = bottom;
-        vget_lane_u64::<0>(vreinterpret_u64_u8(vrshrn_n_u16::<6>(sum))).to_le_bytes()
-    })
+        let pixels = vrshrn_n_u16::<6>(sum);
+        store(
+            j,
+            vget_lane_u64::<0>(vreinterpret_u64_u8(pixels)).to_le_bytes(),
+        );
+    }
+}
+
+#[target_feature(enable = "neon")]
+pub(in crate::h264) fn predict_chroma<const W: usize>(
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    stride: usize,
+    height: usize,
+    phase: [u8; 2],
+) {
+    if phase == [0, 0] {
+        for y in 0..height {
+            dst[y * dst_stride..][..W].copy_from_slice(&src[y * stride..][..W]);
+        }
+        return;
+    }
+    bilinear_rows::<W>(src, stride, height, phase, |y, row| {
+        dst[y * dst_stride..][..W].copy_from_slice(&row[..W]);
+    });
 }
 
 fn chroma(r: Window<'_>) -> Block {
@@ -679,7 +724,9 @@ fn sad(src: Plane8<'_>, r: Window<'_>, sampling: Sampling, limit: u32) -> u32 {
 #[inline]
 #[target_feature(enable = "neon")]
 fn load<const N: usize>(data: &[u8]) -> uint8x8_t {
-    let bits = if N == 4 {
+    let bits = if N == 2 {
+        u64::from(u16::from_le_bytes(*data.first_chunk().unwrap()))
+    } else if N == 4 {
         u64::from(u32::from_le_bytes(*data.first_chunk().unwrap()))
     } else {
         u64::from_le_bytes(*data.first_chunk().unwrap())
@@ -866,18 +913,58 @@ fn predict_rows(r: Window<'_>, dst: &mut super::Luma16) {
         dst[y][8..].copy_from_slice(&vgetq_lane_u64::<1>(pair).to_le_bytes());
         true
     };
+    luma_rows(r, 16, &mut store);
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn luma_rows(r: Window<'_>, height: usize, mut store: impl FnMut(usize, uint8x16_t) -> bool) {
     if r.dx != 0 && r.dy != 0 {
-        mixed_rows(r, 16, false, store);
+        mixed_rows(r, height, false, store);
     } else {
         let (phase, step) = if r.dx != 0 {
             (r.dx, 1)
         } else {
             (r.dy, r.plane.stride)
         };
-        for y in 0..16 {
+        for y in 0..height {
             store(y, axial_row(r, y, phase, step));
         }
     }
+}
+
+// Even narrow luma partitions come with the full 21 columns of taps.
+// Write only their own samples, including on the last row of the picture.
+#[target_feature(enable = "neon")]
+pub(in crate::h264) fn predict_luma<const W: usize>(
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    stride: usize,
+    height: usize,
+    [dx, dy]: [u8; 2],
+) {
+    assert!(height <= 16);
+    let plane = Plane8::new(wmedia_core::Plane { data: src, stride }, 21, height + 5).unwrap();
+    let r = Window {
+        plane,
+        col: 2,
+        row: 2,
+        dx,
+        dy,
+    };
+    luma_rows(r, height, |y, pixels| {
+        let row = &mut dst[y * dst_stride..][..W];
+        let bytes = vreinterpretq_u64_u8(pixels);
+        let low = vgetq_lane_u64::<0>(bytes).to_le_bytes();
+        if W == 16 {
+            row[..8].copy_from_slice(&low);
+            row[8..].copy_from_slice(&vgetq_lane_u64::<1>(bytes).to_le_bytes());
+        } else {
+            row.copy_from_slice(&low[..W]);
+        }
+        true
+    });
 }
 
 fn rms_mb(a: &super::Luma16, b: &super::Luma16) -> [u32; 4] {

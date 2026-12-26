@@ -1,6 +1,5 @@
 //! Prediction and residual kernels that write to a picture, as decoders need
-//! them. The code is portable. On x86-64 it is compiled a second time for
-//! AVX2, which the loops with fixed widths are laid out for.
+//! them. AVX2 and NEON share the motion filters with the encoder.
 use super::inverse8;
 
 // Destination and source with their strides, the size and the phase.
@@ -260,6 +259,28 @@ fn scale(dst: &mut [u8], stride: usize, [w, h]: [usize; 2], weight: i32, offset:
     by_width!(w, scale_width(dst, stride, h, weight, offset, shift));
 }
 
+// Implicit weights add to 64. Interpolate the difference in signed
+// 16-bit lanes: even 255 * 128 + 32 fits. Round only after multiplying.
+#[inline(always)]
+fn implicit_width<const W: usize>(
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    stride: usize,
+    h: usize,
+    weight: i16,
+) {
+    for y in 0..h {
+        let src = &src[y * stride..][..W];
+        let dst = &mut dst[y * dst_stride..][..W];
+        for i in 0..W {
+            let a = i16::from(dst[i]);
+            let diff = i16::from(src[i]) - a;
+            dst[i] = clip(a + ((diff * weight + 32) >> 6));
+        }
+    }
+}
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn combine_width<const W: usize>(
@@ -296,6 +317,11 @@ fn combine(
     shift: u32,
 ) {
     let shift = shift & 15;
+    let [a, b] = weights;
+    if shift == 6 && offset == 0 && (-64..=128).contains(&b) && a == 64 - b {
+        by_width!(w, implicit_width(dst, dst_stride, src, stride, h, b as i16));
+        return;
+    }
     by_width!(
         w,
         combine_width(dst, dst_stride, src, stride, h, weights, offset, shift)
@@ -387,10 +413,16 @@ static SCALAR: BlockFns = BlockFns {
     add_flat,
 };
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 #[allow(unsafe_code)]
-mod avx2 {
+mod simd {
+    #[cfg(target_arch = "x86_64")]
     use super::super::motion::avx2::{predict_chroma, predict_luma};
+    #[cfg(target_arch = "aarch64")]
+    use super::super::motion::neon::{predict_chroma, predict_luma};
     use super::BlockFns;
 
     fn luma(
@@ -401,7 +433,7 @@ mod avx2 {
         [w, h]: [usize; 2],
         phase: [u8; 2],
     ) {
-        // SAFETY: detect returns this table only after it found AVX2.
+        // SAFETY: detect checks the instruction set before returning this table.
         unsafe {
             match w {
                 16 => predict_luma::<16>(dst, dst_stride, src, stride, h, phase),
@@ -430,12 +462,13 @@ mod avx2 {
         }
     }
 
-    // The same functions, inlined into a copy that may use AVX2.
+    // The same functions, compiled with the detected instruction set.
     macro_rules! compile {
         ($($name:ident($($arg:ident: $kind:ty),*);)*) => {
             mod kernels {
                 $(
-                    #[target_feature(enable = "avx2")]
+                    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+                    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
                     #[allow(clippy::too_many_arguments)]
                     pub fn $name($($arg: $kind),*) {
                         super::super::$name($($arg),*);
@@ -446,7 +479,7 @@ mod avx2 {
                 luma,
                 chroma,
                 $(
-                    // SAFETY: detect returns this table only after it found AVX2.
+                    // SAFETY: detect checks the instruction set before returning this table.
                     $name: |$($arg),*| unsafe { kernels::$name($($arg),*) },
                 )*
             };
@@ -476,7 +509,11 @@ impl BlockFns {
     pub fn detect() -> &'static Self {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
-            return &avx2::TABLE;
+            return &simd::TABLE;
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return &simd::TABLE;
         }
         &SCALAR
     }
@@ -495,7 +532,9 @@ impl BlockFns {
         size: [usize; 2],
         phase: [u8; 2],
     ) {
-        (self.luma)(dst, dst_stride, src, stride, size, phase);
+        if size[1] != 0 {
+            (self.luma)(dst, dst_stride, src, stride, size, phase);
+        }
     }
 
     /// Predict a chroma block 8, 4 or 2 samples wide. `src` starts at the
@@ -510,7 +549,9 @@ impl BlockFns {
         size: [usize; 2],
         phase: [u8; 2],
     ) {
-        (self.chroma)(dst, dst_stride, src, stride, size, phase);
+        if size[1] != 0 {
+            (self.chroma)(dst, dst_stride, src, stride, size, phase);
+        }
     }
 
     /// Replace a block by its rounded average with `src`.
@@ -628,6 +669,14 @@ mod tests {
     }
 
     #[test]
+    fn empty_prediction_does_not_read_any_taps() {
+        for table in both() {
+            table.luma(&mut [], 16, &[], 21, [16, 0], [0, 2]);
+            table.chroma(&mut [], 8, &[], 9, [8, 0], [1, 1]);
+        }
+    }
+
+    #[test]
     fn chroma_matches_the_definition() {
         let mut random = Random(6);
         for size in [[8, 8], [8, 4], [4, 8], [4, 4], [4, 2], [2, 4], [2, 2]] {
@@ -644,6 +693,42 @@ mod tests {
                             assert_eq!(i32::from(dst[9 * y + x]), expected);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn implicit_weights_cover_the_signed_range() {
+        let mut random = Random(170);
+        for w in [2, 4, 8, 16] {
+            for weight in -64..=128 {
+                let mut first = random.samples(17 * 8);
+                let mut second = random.samples(19 * 8);
+                first[..2].copy_from_slice(&[0, 255]);
+                second[..2].copy_from_slice(&[255, 0]);
+                let mut expected = first.clone();
+                for y in 0..8 {
+                    for x in 0..w {
+                        let a = i32::from(first[y * 17 + x]);
+                        let b = i32::from(second[y * 19 + x]);
+                        let v = ((64 - weight) * a + weight * b + 32) >> 6;
+                        expected[y * 17 + x] = v.clamp(0, 255) as u8;
+                    }
+                }
+                for table in both() {
+                    let mut dst = first.clone();
+                    table.combine(
+                        &mut dst,
+                        17,
+                        &second,
+                        19,
+                        [w, 8],
+                        [64 - weight, weight],
+                        0,
+                        6,
+                    );
+                    assert_eq!(dst, expected);
                 }
             }
         }
