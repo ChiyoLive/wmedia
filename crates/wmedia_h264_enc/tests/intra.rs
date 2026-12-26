@@ -248,6 +248,109 @@ fn merged_skipped_slices_roundtrip() {
     }
 }
 
+// Two still regions around one changing row band. The two anchors
+// differ in the middle so that the intervening picture is coded as B.
+fn skipped_b_rows(slices: u8, merge: bool, temporal: bool) -> (Vec<u8>, Vec<u8>) {
+    let height = u32::from(slices) * 16 - 2;
+    let video = size(50, height);
+    let tb = TimeBase::new(1, 30).unwrap();
+    let mut cfg = H264Config {
+        profile: Profile::High,
+        mode: EncodingMode::Recording,
+        keyframe_interval: Some(60),
+        b_frames: 1,
+        slices,
+        tools: Tools {
+            mode_decision: true,
+            rdo: true,
+            ..Default::default()
+        },
+        ..basic(RateControl::Cqp(24))
+    };
+    cfg.search.merge_skipped_slices = merge;
+    cfg.search.groups.reuse_distance = 0;
+    cfg.search.groups.motion_floor = 0;
+    cfg.search.b_prediction.temporal_direct_min_qp = temporal.then_some(0);
+    cfg.search.b_prediction.deblock = true;
+    let mut enc = H264Encoder::new(cfg, video, tb, tb).unwrap();
+    let mut pool = FramePool::new(video, 3).unwrap();
+    for n in 0..3 {
+        let mut frame = pool.try_acquire().unwrap();
+        for p in 0..3 {
+            let (data, stride) = frame.plane_mut(p).unwrap();
+            data.fill(128);
+            if p == 0 {
+                let start = usize::from(slices / 2) * 16 * stride;
+                data[start..start + 16 * stride].fill([32, 176, 96][n]);
+            }
+        }
+        let mut f = frame.freeze();
+        f.pts = Some(Timestamp {
+            ticks: n as i64,
+            time_base: tb,
+        });
+        enc.send(f).unwrap();
+    }
+    enc.finish().unwrap();
+    let mut stream = vec![];
+    let mut pixels = [vec![], vec![], vec![]];
+    for n in [0, 2, 1] {
+        let Output::Ready(packet) = enc.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(packet.timing.pts, Some(n as i64));
+        if n == 1 {
+            let starts: Vec<_> = split_annex_b(&packet.data)
+                .unwrap()
+                .into_iter()
+                .filter(|unit| unit[0] & 31 == 1)
+                .map(|unit| BitReader::new(&unescape(&unit[1..]).unwrap()).ue().unwrap())
+                .collect();
+            if merge && !temporal {
+                let middle = u32::from(slices / 2) * 4;
+                assert_eq!(starts, [0, middle, middle + 4]);
+            } else {
+                assert_eq!(starts.len(), usize::from(slices));
+            }
+        }
+        stream.extend_from_slice(&packet.data);
+        for (plane, width) in enc.reconstruction().unwrap().iter().zip([50, 25, 25]) {
+            for row in plane.data.chunks_exact(plane.stride) {
+                pixels[n].extend_from_slice(&row[..width]);
+            }
+        }
+    }
+    assert!(matches!(enc.receive(), Ok(Output::End)));
+    (stream, pixels.concat())
+}
+
+#[test]
+fn only_spatial_direct_merges_skipped_b_rows() {
+    for slices in [8, 16] {
+        let (original, expected) = skipped_b_rows(slices, false, false);
+        let (merged, actual) = skipped_b_rows(slices, true, false);
+        assert!(merged.len() < original.len());
+        assert_eq!(actual, expected);
+        skipped_b_rows(slices, true, true);
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn merged_spatial_direct_roundtrip() {
+    for slices in [8, 16] {
+        let (stream, pixels) = skipped_b_rows(slices, true, false);
+        compare_decode(
+            stream,
+            &pixels,
+            50,
+            usize::from(slices) * 16 - 2,
+            &[24; 3],
+            3,
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires FFmpeg"]
 fn balanced_slice_boundaries_only_move_at_idr() {

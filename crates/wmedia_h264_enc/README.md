@@ -75,7 +75,7 @@ The first IDR after reset ignores the previous layout. A replacement layout beco
 
 ## Compact skipped P slices
 
-With `tuning.merge_skipped_slices = true`, consecutive row bands made entirely of P skips can share a slice header and an entropy stream. They must use identical weights for all three components. Each skipped block predicts from reference zero at the same coordinates. There is no filter change across the removed boundary. Other bands keep their original boundaries. This includes every IDR and B slice. The option works with CAVLC and CABAC.
+With `tuning.merge_skipped_slices = true`, consecutive row bands made entirely of skips can share a slice header and an entropy stream. P slices must use identical weights for all three components. B slices qualify only when the whole picture uses spatial Direct by construction. In both cases each skipped block predicts from reference zero at the same coordinates on each active list. The removed boundary has zero filter strength. IDR slices and pictures eligible for temporal Direct keep their original boundaries. The option works with CAVLC and CABAC.
 
 The configured slice count is then an upper bound on transmitted slices. The work partition and thread pool stay the same. Keep the default `false` for a fixed slice count. Rate control checks the actual packet size and can spend the savings on later frames.
 

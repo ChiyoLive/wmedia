@@ -614,22 +614,31 @@ impl<'a> Payload<'a> {
         job: Job,
         merge: bool,
     ) -> Result<Self, Error> {
-        let pack =
-            merge && job.split && matches!(job.kind, Slice::Predicted(_) | Slice::Disposable(_));
+        let b = matches!(job.kind, Slice::Bidirectional(_));
+        // A band may override temporal Direct with spatial Direct. If
+        // temporal is available at all, the bands can disagree and the
+        // original headers must survive.
+        let pack = merge
+            && job.split
+            && match job.kind {
+                Slice::Predicted(_) | Slice::Disposable(_) => true,
+                Slice::Bidirectional(_) => job.temporal_scale().is_none(),
+                Slice::Idr(_) => false,
+            };
         let mut payload = Self::new(bands.len());
         let mut pending = bands.peekable();
         while let Some(first) = pending.next() {
             let mut bytes = Cow::Borrowed(first.rbsp.as_slice());
             if pack && first.all_skip == Some(true) {
-                // Every P_Skip in such a run has reference zero and zero
-                // motion by induction from the top and left. Removing an
-                // edge changes neither prediction nor deblocking. B Direct
-                // does not have that property.
+                // The first spatial B_Skip infers both lists at reference
+                // zero with zero vectors. Each successor inherits zeros
+                // from the same run, just like P_Skip on its single list.
+                // The removed edge has zero filter strength.
                 let mut extra = 0;
-                // Explicit weights are per slice. A joined run must keep the
-                // same prediction on every row, including skipped blocks.
-                while let Some(next) = pending.next_if(|b| {
-                    b.all_skip == Some(true) && b.current.weights == first.current.weights
+                // Only P predictions can have explicit per-slice weights.
+                while let Some(next) = pending.next_if(|band| {
+                    band.all_skip == Some(true)
+                        && (b || band.current.weights == first.current.weights)
                 }) {
                     extra += next.layout.size.height.get().div_ceil(16);
                 }
@@ -642,7 +651,7 @@ impl<'a> Payload<'a> {
                     job.header(&mut w, sets, first.layout.first, qp, first.current.weights)?;
                     match job.tools.entropy {
                         Entropy::Cavlc => w.ue(count),
-                        Entropy::Cabac => crate::picture::write_skips(&mut w, qp, count),
+                        Entropy::Cabac => crate::picture::write_skips(&mut w, qp, count, b),
                     }
                     bytes = Cow::Owned(w.finish_rbsp());
                 }

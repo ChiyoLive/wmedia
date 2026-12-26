@@ -1192,8 +1192,9 @@ pub struct SearchTuning {
     /// Choose slice heights at each IDR from sampled luma texture.
     /// The number of parallel row bands stays fixed across the stream.
     pub balance_slices: bool,
-    /// Join consecutive all-skip P slices with matching luma and chroma
-    /// prediction weights at packet assembly. The configured
+    /// Join consecutive all-skip slices at packet assembly for P pictures
+    /// with matching prediction weights and B pictures restricted to
+    /// spatial Direct. The configured
     /// slice count remains the number of worker bands and bounds the number
     /// of emitted slices. Leave disabled for a fixed number of slice NALs.
     pub merge_skipped_slices: bool,
