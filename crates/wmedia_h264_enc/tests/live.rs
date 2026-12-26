@@ -298,6 +298,29 @@ fn fractional_rate_tracks_total_budget() {
 }
 
 #[test]
+fn fractional_cbr_fills_a_one_frame_buffer_to_the_last_whole_byte() {
+    let interval = TimeBase::new(1001, 60_000).unwrap();
+    // At 4 Mbit/s the refill is 66,733 1/3 bits. Rounding the packet
+    // up to 8,342 bytes would cost two bits more than a full buffer.
+    let rate = RateControl::Cbr {
+        bitrate: 4_000_000,
+        vbv_size: 66_734,
+    };
+    let mut enc = H264Encoder::new(basic(rate), size(), interval, interval).unwrap();
+    let mut pool = FramePool::new(size(), 1).unwrap();
+    let frame = pool.try_acquire().unwrap().freeze();
+    for _ in 0..6 {
+        enc.send(frame.clone()).unwrap();
+        let Output::Ready(p) = enc.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.data.len(), 8_341);
+        let filler = wmedia_h264::nal::annex_b_units(&p.data).last().unwrap();
+        assert!(matches!(filler, [0x0c, body @ .., 0x80] if body.iter().all(|&b| b == 0xff)));
+    }
+}
+
+#[test]
 fn simultaneous_idr_and_rate_cut_survive_backpressure() {
     let mut pool = FramePool::new(size(), 1).unwrap();
     let mut image = pool.try_acquire().unwrap();

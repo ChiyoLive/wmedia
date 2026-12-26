@@ -754,9 +754,11 @@ impl Controller {
             self.qp = (i32::from(qp) + step).clamp(14, 51) as u8;
             return true;
         }
-        // Filler data NAL. Carry sub-byte rounding through the buffer.
-        if excess != 0 && self.credit - target >= excess.div_ceil(8).max(6) * 8 {
-            let bytes = excess.div_ceil(8).max(6);
+        // Pay for filler before the refill. A one-frame buffer may be
+        // a few bits short of rounding up, so use the bytes that fit.
+        let room = (self.credit - target) / 8;
+        if excess != 0 && room >= 6 {
+            let bytes = excess.div_ceil(8).clamp(6, room);
             let data = data.expect("CBR filler destination");
             data.extend_from_slice(&[0, 0, 0, 1, 0x0c]);
             data.resize(data.len() + bytes as usize - 6, 0xff);
@@ -782,6 +784,28 @@ impl Controller {
         self.qp = (i32::from(qp) + step).clamp(0, 51) as u8;
         true
     }
+}
+
+#[test]
+fn cbr_never_spends_the_refill_on_a_minimum_size_filler() {
+    let mut rc = Controller::new(
+        RateControl::Cbr {
+            bitrate: 1_670,
+            vbv_size: 167,
+        },
+        TimeBase::new(1, 10).unwrap(),
+    )
+    .unwrap();
+    // Even a single bit over the limit rejects the picture. With 47 bits
+    // left, no NAL fits. With 55 bits left, exactly six bytes fit.
+    assert!(!rc.accept(&mut vec![0; 21], 26, false, false));
+    let mut data = vec![0; 15];
+    assert!(rc.accept(&mut data, 26, false, false));
+    assert_eq!(data.len(), 15);
+    data.pop();
+    assert!(rc.accept(&mut data, 26, false, false));
+    assert_eq!(&data[14..], &[0, 0, 0, 1, 0x0c, 0x80]);
+    assert_eq!(rc.credit, 167);
 }
 
 #[test]
