@@ -81,9 +81,8 @@ pub struct H264Encoder {
     allow_b_refinement: bool,
     allow_scroll: bool,
     recording_costs: bool,
-    recording_plan: lookahead::RecordingPlan,
+    gop_plan: lookahead::GopPlan,
     live_preset: bool,
-    steady_motion: bool,
     b_exhausted: bool,
     interval: u32,
     position: u32,
@@ -239,9 +238,8 @@ impl H264Encoder {
                 && config.search_budget.is_none()
                 && rate.is_crf()
                 && search == SearchTuning::preset(EncodingMode::Recording),
-            recording_plan: lookahead::RecordingPlan::default(),
+            gop_plan: lookahead::GopPlan::default(),
             live_preset: preset == Some(search),
-            steady_motion: false,
             b_exhausted: false,
             interval: resolved.keyframe_interval,
             position: 0,
@@ -479,7 +477,7 @@ impl H264Encoder {
         // every slot is available to a consecutive P or IDR anchor.
         let full_history = dual
             && self.p_references == PReferences::Auto
-            && (self.weighted_p || self.recording_plan == lookahead::RecordingPlan::Returning);
+            && (self.weighted_p || self.gop_plan == lookahead::GopPlan::Returning);
         let mut references = self.dpb.references(kind, picture, dual)?;
         if let References::Bidirectional([left, right]) = references {
             references = References::Bidirectional(match branch {
@@ -534,8 +532,18 @@ impl H264Encoder {
         // Stable motion can keep the same anchors over the full group.
         // Spend the extra search on the midrange where better predictors
         // still affect the reconstruction without slowing the finest QPs.
-        if refine_live && self.steady_motion && (26..=36).contains(&nominal) {
+        if refine_live
+            && self.gop_plan == lookahead::GopPlan::Steady
+            && matches!(kind, Slice::Bidirectional(_))
+            && (24..=36).contains(&nominal)
+        {
             search.strategy = tuning::MotionSearch::Thorough;
+        }
+        if self.recording_costs
+            && self.gop_plan == lookahead::GopPlan::Steady
+            && let Some(skip) = &mut search.skip_rdo
+        {
+            skip.rate = 8;
         }
         // A future P anchor is submitted ahead of its dependent B picture.
         // Use each picture's own nominal QP, before offsets or VBV retries.
@@ -635,6 +643,7 @@ impl H264Encoder {
                 tools: self.tools,
                 contrast_aq,
                 temporal_model,
+                retain_spatial: self.gop_plan == lookahead::GopPlan::Quiet,
                 rdo: self.rdo,
                 refine_live,
                 pan,
@@ -942,8 +951,7 @@ impl Session for H264Encoder {
         self.config.rate = self.rate.mode();
         self.feedback.reset();
         self.dpb = Default::default();
-        self.recording_plan = lookahead::RecordingPlan::default();
-        self.steady_motion = false;
+        self.gop_plan = lookahead::GopPlan::default();
         self.last_qp = None;
         Ok(())
     }
