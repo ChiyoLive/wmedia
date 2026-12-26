@@ -20,11 +20,11 @@ FIELDS = ("stream_id set codec needs provider source_id format_id license member
 # Measured by process.
 LOCK_FIELDS = [*FIELDS, "frames", "stream_sha256", "output_sha256"]
 SETS = ("conformance", "speed")
-# The filter that turns packets of a container into an elementary stream.
-CODECS = {"h264": "h264_mp4toannexb"}
+# What FFmpeg calls the elementary stream, and the filter that turns packets of a container into one.
+CODECS = {"h264": ("h264", "h264_mp4toannexb"), "h265": ("hevc", "hevc_mp4toannexb")}
 SHA = r"[0-9a-f]{64}"
 # Parts of a standard that a decoder may lack. It must then say so.
-NEEDS = ("", "interlaced", "chroma_format", "bit_depth", "slice_groups", "sp_si")
+NEEDS = ("", "interlaced", "chroma_format", "bit_depth", "picture_size", "slice_groups", "sp_si")
 
 
 def check(row):
@@ -119,13 +119,14 @@ def unpack(archive, names, folder):
 
 def cut(row, source, out):
     """Copy packets from the last keyframe at or before the start. Nothing is encoded again."""
+    name, bitstream_filter = CODECS[row["codec"]]
     subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-xerror", "-protocol_whitelist", "file",
                     "-ss", f"{row['start_time_ms']}ms", "-i", source, "-map", "0:v:0", "-c", "copy",
-                    "-frames:v", row["frame_count"], "-bsf:v", CODECS[row["codec"]], "-f", row["codec"], out], check=True)
+                    "-frames:v", row["frame_count"], "-bsf:v", bitstream_filter, "-f", name, out], check=True)
 
 
 def build(row, folder, root):
-    """Return the stream and, if the source has it, the right output."""
+    """Return the stream and, if the source has it, the right output or its MD5."""
     corpus.fetch(row, root)
     files = [corpus.source_path(row, root)]
     if row["members"]:
@@ -161,9 +162,27 @@ def sync(row, root):
     return "added"
 
 
+def in_order(stream, codec, folder):
+    """The stream with its first parameter sets sorted by type.
+
+    FFmpeg drops an H.265 picture parameter set that comes before its sequence parameter set.
+    """
+    if codec != "h265":
+        return stream
+
+    def kind(unit):
+        return unit[0] >> 1 & 63
+    units = [unit for unit in re.split(rb"\x00\x00\x00?\x01", stream.read_bytes()) if unit]
+    first = next((i for i, unit in enumerate(units) if kind(unit) not in range(32, 35)), 0)
+    units[:first] = sorted(units[:first], key=kind)
+    path = folder / "sorted"
+    path.write_bytes(b"".join(b"\0\0\0\1" + unit for unit in units))
+    return path
+
+
 def count(stream, codec):
     """The number of pictures, or nothing if FFmpeg cannot decode them either."""
-    text = subprocess.run(["ffprobe", "-v", "error", "-f", codec, "-count_frames", "-select_streams", "v:0",
+    text = subprocess.run(["ffprobe", "-v", "error", "-f", CODECS[codec][0], "-count_frames", "-select_streams", "v:0",
                            "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", stream],
                           check=True, stdout=subprocess.PIPE, text=True).stdout
     text = text.strip().strip(",")
@@ -171,13 +190,25 @@ def count(stream, codec):
 
 
 def decode(stream, codec):
-    """The SHA-256 of what FFmpeg decodes."""
-    cmd = ["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-f", codec, "-i", stream, "-fps_mode", "passthrough",
-           "-f", "rawvideo", "-"]
+    """The SHA-256 and the MD5 of what FFmpeg decodes."""
+    cmd = ["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-f", CODECS[codec][0], "-i", stream,
+           "-fps_mode", "passthrough", "-noautoscale", "-f", "rawvideo", "-"]
+    sha, md5 = hashlib.sha256(), hashlib.md5(usedforsecurity=False)
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
-        sha = hashlib.file_digest(proc.stdout, "sha256").hexdigest()
+        while data := proc.stdout.read(1 << 20):
+            sha.update(data)
+            md5.update(data)
     if proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, cmd)
+    return sha.hexdigest(), md5.hexdigest()
+
+
+def confirmed(stream, codec, file):
+    """The SHA-256 of what FFmpeg decodes, after its MD5 has shown that it is right."""
+    sha, md5 = decode(stream, codec)
+    text = file.read_text(encoding="utf-8", errors="replace")
+    if md5 not in re.findall(r"\b[0-9a-f]{32}\b", text.lower()):
+        raise ValueError(f"FFmpeg decodes other pictures than the suite: {md5}")
     return sha
 
 
@@ -185,14 +216,19 @@ def process(row, root):
     """Prepare the stream anew and measure it."""
     with workspace(root) as tmp:
         stream, *output = build(row, Path(tmp), root)
-        frames = count(stream, row["codec"])
+        # Only the suite has streams like that, and the others are large.
+        readable = in_order(stream, row["codec"], Path(tmp)) if output else stream
+        frames = count(readable, row["codec"])
         if row["frame_count"] not in ("", frames):
             raise ValueError(f"{row['stream_id']}: {frames} pictures instead of {row['frame_count']}")
-        if output:
+        if output and "md5" not in row["members"].lower():
             sha = corpus.digest(output[0])
+        elif output:
+            # Nothing can be compared if FFmpeg lacks the feature too.
+            sha = confirmed(readable, row["codec"], output[0]) if frames else ""
         else:
             # The suite leaves out the pictures of some streams. Another decoder is no proof for them.
-            sha = decode(stream, row["codec"]) if row["set"] == "speed" else ""
+            sha = decode(stream, row["codec"])[0] if row["set"] == "speed" else ""
         locked = {**row, "frames": frames, "stream_sha256": corpus.digest(stream), "output_sha256": sha}
         publish(stream, locked, root)
     return locked

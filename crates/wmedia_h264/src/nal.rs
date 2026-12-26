@@ -65,6 +65,12 @@ pub fn unescape_into(payload: &[u8], out: &mut Vec<u8>) {
 /// to [split_annex_b], bytes before the first start code and units without a
 /// valid header are skipped.
 pub fn annex_b_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    start_code_units(data).filter(|unit| valid_header(unit[0]))
+}
+
+/// What is between start codes, without the zeros at the end. H.265 has the
+/// same start codes, but another header.
+pub fn start_code_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = after_start_code(data);
     std::iter::from_fn(move || {
         loop {
@@ -73,7 +79,7 @@ pub fn annex_b_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
             rest = end.and_then(|i| after_start_code(&unit[i..]));
             let unit = &unit[..end.unwrap_or(unit.len())];
             let used = unit.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-            if used > 0 && valid_header(unit[0]) {
+            if used > 0 {
                 return Some(&unit[..used]);
             }
         }
@@ -82,20 +88,23 @@ pub fn annex_b_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// NAL units behind length fields of 1 to 4 bytes, as in MP4 samples. Stops
 /// at a length that exceeds the data.
-pub fn length_prefixed_units(mut data: &[u8], length_size: usize) -> impl Iterator<Item = &[u8]> {
+pub fn length_prefixed_units(data: &[u8], length_size: usize) -> impl Iterator<Item = &[u8]> {
+    units_behind_lengths(data, length_size)
+        .filter(|unit| unit.first().is_some_and(|&header| valid_header(header)))
+}
+
+/// What is behind length fields of 1 to 4 bytes, whatever its header is. Stops
+/// at a length that exceeds the data.
+pub fn units_behind_lengths(mut data: &[u8], length_size: usize) -> impl Iterator<Item = &[u8]> {
     std::iter::from_fn(move || {
-        loop {
-            if !(1..=4).contains(&length_size) {
-                return None;
-            }
-            let (length, rest) = data.split_at_checked(length_size)?;
-            let length = length.iter().fold(0, |n, &b| n << 8 | usize::from(b));
-            let (unit, rest) = rest.split_at_checked(length)?;
-            data = rest;
-            if unit.first().is_some_and(|&b| valid_header(b)) {
-                return Some(unit);
-            }
+        if !(1..=4).contains(&length_size) {
+            return None;
         }
+        let (length, rest) = data.split_at_checked(length_size)?;
+        let length = length.iter().fold(0, |n, &b| n << 8 | usize::from(b));
+        let (unit, rest) = rest.split_at_checked(length)?;
+        data = rest;
+        Some(unit)
     })
 }
 
@@ -103,8 +112,8 @@ fn valid_header(header: u8) -> bool {
     header & 0x80 == 0 && header & 31 != 0
 }
 
-// Position of the next 00 00 01.
-pub(crate) fn start_code(data: &[u8]) -> Option<usize> {
+/// Position of the next 00 00 01.
+pub fn start_code(data: &[u8]) -> Option<usize> {
     let mut i = 2;
     while i < data.len() {
         match data[i] {

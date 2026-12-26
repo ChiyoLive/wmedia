@@ -10,6 +10,7 @@ TOOLS = Path(__file__).resolve().parent
 COMPONENTS = {
     "video enc h264": ("video/enc", "encode"),
     "video dec h264": ("video/dec", "decode"),
+    "video dec h265": ("video/dec", "decode"),
     "audio enc aac": ("audio/enc", "aac"),
     "mux mp4": ("mux", "mux"),
     "mux fmp4": ("mux", "mux"),
@@ -36,7 +37,7 @@ def main(argv):
     prog = " ".join(("bench.py", *prefix))
     import cpu_load
     try:
-        if name == "mux":
+        if name in ("decode", "mux"):
             component.main(argv, prog, prefix[-1])
         else:
             component.main(argv, prog)

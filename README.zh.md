@@ -6,7 +6,7 @@ wmedia 是一套 Rust 原生的音视频处理生态，以 [Apache-2.0](LICENSE)
 
 部分功能已在我们的跨端云导播软件 [ChiyoCast](https://chiyocast.com) 中投入使用并得到验证，但本仓库整体仍处于早期阶段，API 随时可能发生不兼容的变化。
 
-[H.264 解码器](crates/wmedia_h264_dec/README.md)支持逐行 Baseline、Main 和 High 码流，在此范围内与 ITU 一致性码流的结果完全相同，也可以用应用提供的线程池同时解码多帧。
+[H.264 解码器](crates/wmedia_h264_dec/README.md)支持逐行 Baseline、Main 和 High 码流，在此范围内与 ITU 一致性码流的结果完全相同，也可以用应用提供的线程池同时解码多帧。在 Windows 上，显卡可以通过 Direct3D 12 或 11 [解码 H.264 和 HEVC](crates/wmedia_hw/README.md#decoding)，包括 10 位视频。
 
 P1 已提供[纯 Rust H.264 直播编码器](crates/wmedia_h264_enc/README.md)、[核心类型](crates/wmedia_core/README.md)和 [fMP4、MP4、FLV 录制](crates/wmedia_format/README.md)。[测试台](crates/wmedia_bench/README.md)分别测量全帧内和帧间编码。
 

@@ -2,10 +2,7 @@
 use super::run::{Log, Pictures, Run, Settings};
 use crate::{
     Result,
-    video::dec::{
-        Player,
-        h264::{Units, gpu::Hardware},
-    },
+    video::dec::{Player, gpu::Hardware, h264::Units},
 };
 use std::{
     path::Path,
@@ -14,6 +11,7 @@ use std::{
 use wmedia_core::{
     AnyFrame, ColorTags, Encoder as _, Output, PixelFormat, Session, SubmitError, Video,
 };
+use wmedia_h264::H264;
 use wmedia_hw::{
     d3d::{Device, Interface},
     nvenc::{Encoder, Gpu, Image, Nvenc, Picture, Preset, Profile, Qp, RateMode, Tuning, probe},
@@ -149,9 +147,9 @@ pub(super) fn run(run: &Run, interface: Interface) -> Result<()> {
 
 /// Pictures stay in the memory of the GPU between the decoder and the encoder.
 fn decoded(run: &Run, device: Device, input: &Path) -> Result<Recorder> {
-    let mut hardware = Hardware::on(device.clone())?;
+    let mut hardware = Hardware::<H264>::on(device.clone())?;
     hardware.frames = HELD;
-    let mut player = Player::<Hardware>::new(&hardware, 0)?;
+    let mut player = Player::<Hardware<H264>>::new(&hardware, 0)?;
     let limit = run.frames.map_or(usize::MAX, |n| n as usize);
     let packets = Units::open(input)?.take(limit).map(|data| Ok(data?));
     let mut recorder = None;

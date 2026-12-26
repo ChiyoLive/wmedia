@@ -2,6 +2,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 from io import StringIO
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ import decode
 import records
 from record_fixtures import archive, version
 
+CLI = Path(__file__).resolve().parents[2] / "bench.py"
 SHA = hashlib.sha256(b"pictures").hexdigest()
 ROW = {"stream_id": "a", "needs": "", "output_sha256": SHA, "stream_sha256": "1" * 64, "frames": "4", "codec": "h264"}
 OURS = {"fps": 80., "cpu": 9., "memory": 30., "delay": 5, "latency_p95": 20., "latency_p99": 25., "first_frame": 30.}
@@ -34,7 +36,7 @@ def record(date, fps, threads="1", **change):
 
 class DecodeTests(unittest.TestCase):
     def setUp(self):
-        self.args = SimpleNamespace(backend="software", threads=[1], rounds=3, damage=None, save=False, machine="cpu")
+        self.args = SimpleNamespace(codec="h264", backend="software", threads=[1], rounds=3, damage=None, save=False, machine="cpu")
         machine = patch.object(records.process, "machine", return_value="cpu")
         machine.start()
         self.addCleanup(machine.stop)
@@ -183,6 +185,35 @@ class DecodeTests(unittest.TestCase):
             self.assertTrue(ok)
             if "machine" not in change:
                 self.assertIn("0 of 1 points have an earlier record", text)
+
+    def test_formats_have_separate_reports(self):
+        self.args.backend, self.args.threads = None, None
+        for current in (False, True):
+            with TemporaryDirectory() as tmp:
+                self.args.results = Path(tmp) / "results.csv"
+                for name, codec in (("bunny-60", "h264"), ("jellyfish-h265-10m", "h265")):
+                    rows = record("1", 80, stream_id=name, backend="d3d12")
+                    if current:
+                        about = {k: v for k, v in version().items() if k in records.CONTEXT}
+                        rows = [row | about | {"schema": records.SCHEMA, "protocol": f"{codec}/decode/x5/60Hz"}
+                                for row in rows]
+                        decode.RECORDS.append(self.args.results, rows)
+                    else:
+                        archive(decode.RECORDS, self.args.results, rows)
+                for self.args.codec, name, other in (("h264", "bunny-60", "jellyfish-h265-10m"),
+                                                     ("h265", "jellyfish-h265-10m", "bunny-60")):
+                    with self.subTest(current=current, codec=self.args.codec), redirect_stdout(StringIO()) as out:
+                        self.assertTrue(decode.report(self.args, None))
+                    self.assertIn(name, out.getvalue())
+                    self.assertNotIn(other, out.getvalue())
+
+    def test_h265_needs_a_gpu(self):
+        for options, text in (([], "choose a --backend"), (["--backend", "software"], "invalid choice")):
+            command = [sys.executable, "-B", CLI, "video", "dec", "h265", "check", "--input", "jellyfish-h265-10m"]
+            done = subprocess.run([*command, *options], capture_output=True, text=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn(text, done.stderr)
+            self.assertNotIn("Traceback", done.stderr)
 
     def test_thread_counts(self):
         self.assertEqual(decode.thread_counts("1,4,all,4"), list(dict.fromkeys([1, 4, decode.process.available_cpus()])))

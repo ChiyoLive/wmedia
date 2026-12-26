@@ -34,3 +34,7 @@ assert!(pool.try_acquire().is_none());
 drop(second);
 assert!(pool.try_acquire().is_some());
 ```
+
+## Decoders with several pictures in work
+
+`decode::Queue` is the part of a decoder that does not depend on the format. It returns pictures in display order, lets go of what complete pictures refer to and passes damage on to the pictures that are predicted from a damaged one. The format decides what to decode, and a `decode::Backend` does it, on threads or on a GPU. The H.264 and H.265 decoders of this workspace use it. An application needs only `Decoder` and `Session`.

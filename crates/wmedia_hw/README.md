@@ -2,7 +2,7 @@
 
 Opt-in platform codec adapters. No global backend selection policy.
 
-Available now, on 64-bit Windows: H.264 encoding with NVENC, and H.264 decoding through Direct3D 12 and Direct3D 11. On other targets the crate is empty. Decoding of HEVC, VP9 and AV1, VideoToolbox and WebCodecs are planned.
+Available now, on 64-bit Windows: H.264 encoding with NVENC, and decoding of H.264 and H.265 (HEVC) through Direct3D 12 and Direct3D 11. On other targets the crate is empty. Decoding of VP9 and AV1, VideoToolbox and WebCodecs are planned.
 
 ## Direct3D
 
@@ -10,7 +10,7 @@ Available now, on 64-bit Windows: H.264 encoding with NVENC, and H.264 decoding 
 
 ## Decoding
 
-`dxva` decodes on the GPU of any vendor through the video interfaces of Windows. It takes the same packets as the [software decoder](../wmedia_h264_dec/README.md) and follows the same rules for starting, losses, output order and waiting, because both share [their code](../wmedia_h264/README.md) for all of it.
+`dxva` decodes on the GPU of any vendor through the video interfaces of Windows. `H264Decoder` takes the same packets as the [software decoder](../wmedia_h264_dec/README.md) and follows the same rules for starting, losses, output order and waiting, because both share [their code](../wmedia_h264/README.md) for all of it. `H265Decoder` is used in the same way with the same settings. Its syntax is in [`wmedia_h265`](../wmedia_h265/README.md).
 
 ```rust,no_run
 # #[cfg(all(windows, target_pointer_width = "64"))]
@@ -18,11 +18,11 @@ Available now, on 64-bit Windows: H.264 encoding with NVENC, and H.264 decoding 
 use std::time::Duration;
 use wmedia_core::{Decoder, Output, Packet, Session, Video};
 use wmedia_hw::d3d::Device;
-use wmedia_hw::dxva::{Error, H264Decoder, H264DecoderConfig};
+use wmedia_hw::dxva::{DecoderConfig, Error, H264Decoder};
 
 /// The device is the one that draws the frames.
 fn open(device: Device) -> Result<H264Decoder, Error> {
-    let mut config = H264DecoderConfig::default();
+    let mut config = DecoderConfig::default();
     config.frames = 3; // On screen, next, and one to spare.
     H264Decoder::new(device, config)
 }
@@ -41,12 +41,15 @@ fn show(decoder: &mut H264Decoder, packet: Packet<Video>) -> Result<(), Error> {
 # fn main() {}
 ```
 
-- **Choice.** `probe` lists what each adapter decodes through each interface. `check` tells whether a device decodes a stream whose parameter sets are known. The application picks the device. An unsupported stream is an error, and nothing switches to another interface or to software. Use Direct3D 12 if the application draws with it, because frames cannot move between the interfaces without a copy.
-- **Frames** are NV12 textures in GPU memory. The texture is larger than the picture if its size is not a multiple of 16, so draw only `size` from `crop` on. With Direct3D 11 it is one element of an array.
-- **Holding frames.** The texture is used again once the last clone of a frame is dropped. Keep one until the GPU has finished drawing it. `H264DecoderConfig::frames` says how many the application can hold, up to 64. Beyond that `send` returns `Full`. Direct3D 11 allocates all textures at the start, Direct3D 12 when they are needed.
-- **Errors.** `Frame::damaged` is set when slices or pictures are lost, and on what is predicted from them. Wrong data inside of a slice is found only with `H264DecoderConfig::detect_errors`, for example to hide broken frames or to ask the sender for a new IDR picture. It is off by default, because the question to the GPU takes about 7% of the speed. Only Direct3D 12 answers it. With Direct3D 11 the decoder then does not open. `Capabilities::error_reports` tells in advance.
+- **Choice.** `probe` lists what each adapter decodes through each interface, with H.264, H.265 with 8 bits and H.265 with 10 bits as separate entries. `check` tells whether a device decodes a stream whose parameter sets are known. The application picks the device. An unsupported stream is an error, and nothing switches to another interface or to software. Use Direct3D 12 if the application draws with it, because frames cannot move between the interfaces without a copy.
+- **Frames** are textures in GPU memory, NV12 with 8 bits and P010 with 10. The texture can be larger than the picture, so draw only `size` from `crop` on. With Direct3D 11 it is one element of an array.
+- **Holding frames.** The texture is used again once the last clone of a frame is dropped. Keep one until the GPU has finished drawing it. `DecoderConfig::frames` says how many the application can hold, up to 64. Beyond that `send` returns `Full`. Direct3D 11 allocates all textures at the start, Direct3D 12 when they are needed.
+- **Errors.** `Frame::damaged` is set when slices or pictures are lost, and on what is predicted from them. Wrong data inside of a slice is found only with `DecoderConfig::detect_errors`, for example to hide broken frames or to ask the sender for a new IDR picture. It is off by default, because the question to the GPU takes about 7% of the speed. Only Direct3D 12 answers it. With Direct3D 11 the decoder then does not open. `Capabilities::error_reports` tells in advance.
+- **HDR.** Nothing is converted. `Frame::color` has the color tags of the stream, and the application or a later step maps HDR to the screen.
 - **Encoding.** NVENC takes a frame as it is, without a copy, and keeps it as long as necessary.
 - **Host memory.** `d3d::Download` copies a frame and blocks until the GPU is done. Nothing else copies.
+
+### H.264
 
 It decodes progressive H.264 with 8 bits and 4:2:0 chroma, like the software decoder, with these differences:
 
@@ -60,7 +63,25 @@ It decodes progressive H.264 with 8 bits and 4:2:0 chroma, like the software dec
 
 The first two rows protect the application. NVIDIA's driver accepts such streams and then loses the whole Direct3D 12 device, together with everything that the application has on it.
 
-All 101 supported ITU-T streams match in every sample through both interfaces, and the other 103 are refused. Damaged copies of all streams leave the device alive. The [notes](../wmedia_bench/research/video/dec/h264.md#on-a-gpu) compare the speed with FFmpeg. Only an RTX 3060 with driver 610.88 has been tried. AMD and Intel GPUs have not.
+All 101 supported ITU-T streams match in every sample through both interfaces, and the other 103 are refused. Damaged copies of all streams leave the device alive. The [notes](../wmedia_bench/research/video/dec/h264.md#on-a-gpu) compare the speed with FFmpeg.
+
+### H.265
+
+It decodes the profiles Main and Main 10: progressive, 4:2:0 chroma, 8 or 10 bits. There is no decoder in software.
+
+| | |
+|---|---|
+| Size | 144 to 8192 pixels in both directions. Like H.264, NVIDIA's driver claims more for Direct3D 12 and then loses the device |
+| 4:2:2, 4:4:4, more than 10 bits, different bit depths for luma and chroma | Refused with `Error::Unsupported` |
+| Field-coded video | Refused with `Error::Unsupported` |
+| Scalable and multiview streams | Only the base layer is decoded |
+| Wrong data inside a slice | As for H.264 found on request with Direct3D 12 and never with Direct3D 11 |
+
+NVIDIA's driver keeps the status of a damaged H.265 picture in memory that later pictures use again, and would then report these too. The decoder replaces that memory after each damaged picture. It cannot clear what the driver itself hands out again. In our tests every wrong picture was marked, and in a few cases one to three right ones as well.
+
+Of the 147 official streams 140 match in every sample through both interfaces. Six have a size outside of the limits, and one has luma with 10 and chroma with 9 bits. These are refused. Damaged copies of all streams leave the device alive. The [notes](../wmedia_bench/research/video/dec/h265.md) compare the speed with FFmpeg.
+
+Only an RTX 3060 with driver 610.88 has been tried for both formats. AMD and Intel GPUs have not.
 
 ## NVENC
 

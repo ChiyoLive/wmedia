@@ -6,18 +6,21 @@
 //! falls back to another one.
 mod d3d11;
 mod d3d12;
+mod data;
 mod h264;
+mod h265;
 mod surface;
 
 use crate::d3d::{self, Adapter, Device, Interface};
-use h264::Hardware;
 use std::{fmt, sync::Arc, task::Waker, time::Duration};
 use surface::{Picture, Pool, Slot};
 use windows::{Win32::Graphics::Dxgi::Common::DXGI_FORMAT, core::GUID};
 use wmedia_core::{
-    Decoder, Listener, Output, Packet, PixelFormat, Session, StreamDesc, SubmitError, Video,
+    Codec as _, Decoder, Listener, Output, Packet, Session, StreamDesc, SubmitError, Video,
+    decode::Decoded,
 };
-use wmedia_h264::{Feature, decode::Pipeline};
+use wmedia_h264::H264;
+use wmedia_h265::H265;
 
 /// Pictures that the device works on at once.
 const DEPTH: usize = 4;
@@ -39,9 +42,9 @@ pub enum Error {
     /// The device can only decode into textures that nothing else can read.
     /// This library does not support that kind of Direct3D 12 decoder.
     NeedsCopy,
-    /// [H264DecoderConfig::frames] is more than 64.
+    /// [DecoderConfig::frames] is more than 64.
     TooManyFrames,
-    /// [H264DecoderConfig::detect_errors] is set, but this interface does not
+    /// [DecoderConfig::detect_errors] is set, but this interface does not
     /// tell about errors. Only Direct3D 12 does.
     NoErrorReports,
     /// The driver has no room for the data of a picture. Only Direct3D 11 has
@@ -55,6 +58,25 @@ pub enum Error {
     InvalidConfiguration,
     /// Problem with the adapter or device.
     Device(d3d::Error),
+}
+
+/// Part of a standard that the decoders lack.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Feature {
+    /// Part of H.264.
+    H264(wmedia_h264::Feature),
+    /// Part of H.265.
+    H265(wmedia_h265::Feature),
+}
+
+impl fmt::Display for Feature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::H264(feature) => feature.fmt(f),
+            Self::H265(feature) => feature.fmt(f),
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -90,11 +112,34 @@ impl From<d3d::Error> for Error {
 impl From<wmedia_h264::Error> for Error {
     fn from(error: wmedia_h264::Error) -> Self {
         match error {
-            wmedia_h264::Error::Unsupported(feature) => Self::Unsupported(feature),
+            wmedia_h264::Error::Unsupported(feature) => Self::Unsupported(Feature::H264(feature)),
             wmedia_h264::Error::MissingParameterSet => Self::MissingParameterSet,
             _ => Self::InvalidConfiguration,
         }
     }
+}
+
+impl From<wmedia_h265::Error> for Error {
+    fn from(error: wmedia_h265::Error) -> Self {
+        match error {
+            wmedia_h265::Error::Unsupported(feature) => Self::Unsupported(Feature::H265(feature)),
+            wmedia_h265::Error::MissingParameterSet => Self::MissingParameterSet,
+            _ => Self::InvalidConfiguration,
+        }
+    }
+}
+
+/// A kind of video that a GPU can have a decoder for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Format {
+    /// H.264 with 8 bits per sample and 4:2:0 chroma.
+    H264,
+    /// H.265 with 8 bits per sample and 4:2:0 chroma, as in the profile Main.
+    H265,
+    /// H.265 with 10 bits per sample and 4:2:0 chroma, as in the profile
+    /// Main 10.
+    H265TenBit,
 }
 
 /// An adapter with one version of Direct3D and what it decodes.
@@ -104,8 +149,12 @@ pub struct Gpu {
     pub adapter: Adapter,
     /// Version of Direct3D.
     pub interface: Interface,
-    /// H.264 with 8 bits per sample and 4:2:0 chroma.
+    /// See [Format::H264].
     pub h264: Result<Capabilities, Error>,
+    /// See [Format::H265].
+    pub h265: Result<Capabilities, Error>,
+    /// See [Format::H265TenBit].
+    pub h265_ten_bit: Result<Capabilities, Error>,
 }
 
 /// What a decoder can do.
@@ -115,7 +164,7 @@ pub struct Capabilities {
     /// Largest usual picture size that the driver accepts. The driver can
     /// still refuse such a stream, so ask [check] about a concrete one.
     pub largest: Video,
-    /// Whether [H264DecoderConfig::detect_errors] is available.
+    /// Whether [DecoderConfig::detect_errors] is available.
     pub error_reports: bool,
 }
 
@@ -125,20 +174,26 @@ pub fn probe() -> Result<Vec<Gpu>, Error> {
     let mut found = Vec::new();
     for adapter in d3d::adapters()? {
         for interface in [Interface::D3d12, Interface::D3d11] {
-            let device = Device::on_adapter(adapter.luid, interface);
+            let device = Device::on_adapter(adapter.luid, interface).map_err(Error::Device);
+            let ask = |format| capabilities(device.as_ref().map_err(Clone::clone)?, format);
             found.push(Gpu {
                 adapter: adapter.clone(),
                 interface,
-                h264: device.map_err(Error::Device).and_then(|d| capabilities(&d)),
+                h264: ask(Format::H264),
+                h265: ask(Format::H265),
+                h265_ten_bit: ask(Format::H265TenBit),
             });
         }
     }
     Ok(found)
 }
 
-/// What a device decodes.
-pub fn capabilities(device: &Device) -> Result<Capabilities, Error> {
-    const SIZES: [[u16; 2]; 5] = [
+/// What a device can do with a kind of video.
+pub fn capabilities(device: &Device, format: Format) -> Result<Capabilities, Error> {
+    const SIZES: [[u16; 2]; 8] = [
+        [8192, 8192],
+        [8192, 4352],
+        [7680, 4320],
         [4096, 4096],
         [4096, 2304],
         [3840, 2160],
@@ -147,7 +202,13 @@ pub fn capabilities(device: &Device) -> Result<Capabilities, Error> {
     ];
     let mut last = Error::NoDecoder;
     for [width, height] in SIZES {
-        match h264::supports(device, [width.into(), height.into()]) {
+        let size = [width.into(), height.into()];
+        let supported = match format {
+            Format::H264 => h264::supports(device, size),
+            Format::H265 => h265::supports(device, 8, size),
+            Format::H265TenBit => h265::supports(device, 10, size),
+        };
+        match supported {
             Ok(()) => {
                 let size =
                     |v: u16| std::num::NonZeroU32::from(std::num::NonZeroU16::new(v)?).into();
@@ -182,14 +243,25 @@ fn supports(
 /// Without parameter sets in the description, as in raw streams, this returns
 /// [MissingParameterSet](Error::MissingParameterSet).
 pub fn check(device: &Device, stream: &StreamDesc<Video>) -> Result<(), Error> {
-    let sets = wmedia_h264::decode::parameter_sets(stream)?;
     let mut any = false;
-    for pair in sets.pairs() {
-        let (sps, pps) = pair?;
-        sps.require_basic()?;
-        h264::require(pps)?;
-        h264::supports(device, h264::coded_size(sps))?;
-        any = true;
+    if stream.codec.codec == H264::ID {
+        for pair in wmedia_h264::decode::parameter_sets(stream)?.pairs() {
+            let (sps, pps) = pair?;
+            sps.require_basic()?;
+            h264::require(pps)?;
+            h264::supports(device, h264::coded_size(sps))?;
+            any = true;
+        }
+    } else if stream.codec.codec == H265::ID {
+        for pair in wmedia_h265::decode::parameter_sets(stream)?.pairs() {
+            let (sps, pps) = pair?;
+            sps.require_basic()?;
+            pps.require_basic()?;
+            h265::check(device, sps)?;
+            any = true;
+        }
+    } else {
+        return Err(Error::NoDecoder);
     }
     if any {
         Ok(())
@@ -300,10 +372,10 @@ impl Engine {
     }
 }
 
-/// Settings of an [H264Decoder].
+/// Settings of a decoder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
-pub struct H264DecoderConfig {
+pub struct DecoderConfig {
     /// Frames that the application can hold at once while decoding goes on.
     /// Holding more can make [send](Decoder::send) return
     /// [Full](SubmitError::Full) until one of them is dropped. At most 64.
@@ -318,7 +390,7 @@ pub struct H264DecoderConfig {
     pub detect_errors: bool,
 }
 
-impl Default for H264DecoderConfig {
+impl Default for DecoderConfig {
     fn default() -> Self {
         Self {
             frames: 4,
@@ -327,83 +399,124 @@ impl Default for H264DecoderConfig {
     }
 }
 
-/// H.264 decoder on a GPU for progressive video with 8 bits per sample and
-/// 4:2:0 chroma.
-///
-/// It takes the same packets as the decoder in software and follows the same
-/// rules, but its frames stay in GPU memory. No call blocks.
-/// [receive](Decoder::receive) returns [Pending](Output::Pending) while the
-/// GPU works on the next frame. Frames are complete when they are received.
-pub struct H264Decoder {
-    pipeline: Pipeline<Hardware>,
-}
-
-impl H264Decoder {
-    /// Create a decoder on the device where the frames are needed.
-    pub fn new(device: Device, config: H264DecoderConfig) -> Result<Self, Error> {
-        let capabilities = capabilities(&device)?;
-        if config.frames > MOST_FRAMES {
-            return Err(Error::TooManyFrames);
+// The decoders differ only in the syntax that they read.
+macro_rules! decoder {
+    ($(#[$text:meta])* $name:ident, $format:ident, $syntax:ident, [$($kind:ident),+]) => {
+        $(#[$text])*
+        ///
+        /// Its frames stay in GPU memory. No call blocks.
+        /// [receive](Decoder::receive) returns [Pending](Output::Pending)
+        /// while the GPU works on the next frame. Frames are complete when they
+        /// are received.
+        pub struct $name {
+            pipeline: $syntax::decode::Pipeline<$format::Hardware>,
         }
-        if config.detect_errors && !capabilities.error_reports {
-            return Err(Error::NoErrorReports);
-        }
-        let engine = Engine::new(device, config.detect_errors)?;
-        let hardware = Hardware::new(engine, config.frames.into());
-        Ok(Self {
-            pipeline: Pipeline::new(hardware, DEPTH),
-        })
-    }
-}
 
-impl Session for H264Decoder {
-    type Error = Error;
-    fn finish(&mut self) -> Result<(), Error> {
-        self.pipeline.finish()
-    }
-    fn reset(&mut self) -> Result<(), Error> {
-        self.pipeline.reset();
-        Ok(())
-    }
-    fn set_waker(&mut self, waker: &Waker) {
-        self.pipeline.backend().engine().listener.set(waker);
-    }
-    fn wait(&self, limit: Duration) -> bool {
-        self.pipeline.wait(limit)
-    }
-}
-
-impl Decoder for H264Decoder {
-    type Media = Video;
-    type Frame = d3d::Frame;
-    /// Decode one access unit. Returns [Full](SubmitError::Full) while the GPU
-    /// works on several pictures, frames wait to be received, or the
-    /// application holds too many of them.
-    fn send(&mut self, packet: Packet<Video>) -> Result<(), SubmitError<Packet<Video>, Error>> {
-        self.pipeline.send(packet)
-    }
-    fn receive(&mut self) -> Result<Output<d3d::Frame>, Error> {
-        Ok(match self.pipeline.receive()? {
-            Output::Ready(decoded) => {
-                if self.pipeline.backend().engine().device.lost() {
-                    return Err(Error::Device(d3d::Error::Lost));
-                }
-                Output::Ready(d3d::Frame {
-                    texture: decoded.picture.texture.clone(),
-                    format: PixelFormat::Nv12,
-                    size: decoded.info.size,
-                    crop: decoded.info.crop,
-                    lease: decoded.picture.lease(),
-                    pts: decoded.info.pts,
-                    color: decoded.info.color,
-                    damaged: decoded.damaged,
+        impl $name {
+            /// Create a decoder on the device where the frames are needed.
+            pub fn new(device: Device, config: DecoderConfig) -> Result<Self, Error> {
+                let engine = open(device, config, &[$(Format::$kind),+])?;
+                let hardware = $format::Hardware::new(engine, config.frames.into());
+                Ok(Self {
+                    pipeline: $syntax::decode::Pipeline::new(hardware, DEPTH),
                 })
             }
-            Output::NeedInput => Output::NeedInput,
-            Output::Pending => Output::Pending,
-            Output::End => Output::End,
-        })
+        }
+
+        impl Session for $name {
+            type Error = Error;
+            fn finish(&mut self) -> Result<(), Error> {
+                self.pipeline.finish()
+            }
+            fn reset(&mut self) -> Result<(), Error> {
+                self.pipeline.reset();
+                Ok(())
+            }
+            fn set_waker(&mut self, waker: &Waker) {
+                self.pipeline.backend().engine().listener.set(waker);
+            }
+            fn wait(&self, limit: Duration) -> bool {
+                self.pipeline.wait(limit)
+            }
+        }
+
+        impl Decoder for $name {
+            type Media = Video;
+            type Frame = d3d::Frame;
+            /// Decode one access unit. Returns [Full](SubmitError::Full) while
+            /// the GPU works on several pictures, frames wait to be received,
+            /// or the application holds too many of them.
+            fn send(
+                &mut self,
+                packet: Packet<Video>,
+            ) -> Result<(), SubmitError<Packet<Video>, Error>> {
+                self.pipeline.send(packet)
+            }
+            fn receive(&mut self) -> Result<Output<d3d::Frame>, Error> {
+                let output = self.pipeline.receive()?;
+                frame(output, &self.pipeline.backend().engine().device)
+            }
+        }
+    };
+}
+
+decoder! {
+    /// H.264 decoder on a GPU for progressive video with 8 bits per sample and
+    /// 4:2:0 chroma. The frames have the format [Nv12](wmedia_core::PixelFormat::Nv12).
+    ///
+    /// It takes the same packets as the decoder in software and follows the
+    /// same rules.
+    H264Decoder, h264, wmedia_h264, [H264]
+}
+
+decoder! {
+    /// H.265 decoder on a GPU for progressive video with 4:2:0 chroma.
+    ///
+    /// The frames of video with 8 bits per sample have the format
+    /// [Nv12](wmedia_core::PixelFormat::Nv12), those with 10 bits
+    /// [P010](wmedia_core::PixelFormat::P010). HDR is not converted. The
+    /// [color](d3d::Frame::color) of a frame tells how to show it.
+    H265Decoder, h265, wmedia_h265, [H265, H265TenBit]
+}
+
+fn open(device: Device, config: DecoderConfig, formats: &[Format]) -> Result<Engine, Error> {
+    let mut supported = Err(Error::NoDecoder);
+    for &format in formats {
+        supported = capabilities(&device, format);
+        if supported.is_ok() {
+            break;
+        }
     }
+    let error_reports = supported?.error_reports;
+    if config.frames > MOST_FRAMES {
+        return Err(Error::TooManyFrames);
+    }
+    if config.detect_errors && !error_reports {
+        return Err(Error::NoErrorReports);
+    }
+    Engine::new(device, config.detect_errors)
+}
+
+fn frame(
+    output: Output<Decoded<Arc<Picture>>>,
+    device: &Device,
+) -> Result<Output<d3d::Frame>, Error> {
+    Ok(match output {
+        Output::Ready(_) if device.lost() => return Err(Error::Device(d3d::Error::Lost)),
+        Output::Ready(decoded) => Output::Ready(d3d::Frame {
+            texture: decoded.picture.texture.clone(),
+            format: decoded.picture.format,
+            size: decoded.info.size,
+            crop: decoded.info.crop,
+            lease: decoded.picture.lease(),
+            pts: decoded.info.pts,
+            color: decoded.info.color,
+            damaged: decoded.damaged,
+        }),
+        Output::NeedInput => Output::NeedInput,
+        Output::Pending => Output::Pending,
+        Output::End => Output::End,
+    })
 }
 
 #[cfg(test)]

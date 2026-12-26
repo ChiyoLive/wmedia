@@ -19,6 +19,8 @@ Changes that break commands, file formats or measuring rules of this harness. It
 - Use `video enc h264 screen` for exploratory comparisons and `accept` for the entire [product protocol](research/video/enc/protocols/tracks_protocol.md). The existing four references, gates, extension policy and repeat rules still apply. Linux joins macOS and Windows for CPU load checks.
 - Raw video uses the locked frame count and exact rate. Configure the worker count and slice count separately. Repeating raw input in the Rust driver requires `--repeat-input`. The BD-rate driver prints full precision.
 - Version 2 records go into `history.csv` with a run ID, build, reference, executable hashes and protocol. Version 1 `results.csv` files remain readable and unchanged. Reports can combine independent files of the same schema with repeated `--results`. Start a new series when the settings differ.
+- New component `video dec h265` and new command `wmedia_bench dec h265` for the decoders on a GPU, and the codec `h265` in `av.dec.csv` with 150 streams. The protocol of a decoder record starts with the codec.
+- `streams.py` takes an MD5 file as the right output of a stream. New provider `itu-hevc` and new value `picture_size` of `needs`.
 
 ## 2026-12-26
 

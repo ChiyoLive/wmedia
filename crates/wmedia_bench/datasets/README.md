@@ -66,14 +66,17 @@ The 85 locked clips cover 62 distinct content IDs. There are 74 clips with pictu
 ```sh
 S=crates/wmedia_bench/tools/common/streams.py
 python3 "$S" check                            # compare both tables, works offline
-python3 "$S" sync                             # prepare all streams. Downloads 4.2 GB
+python3 "$S" sync                             # prepare all streams. Downloads 5 GB
 python3 "$S" sync --set conformance --stream AUD_MW_E
+python3 "$S" sync --codec h265                 # only one format, 0.8 GB
 ```
 
-| `set` | Contents | Right output |
+| `set`, `codec` | Contents | Right output |
 |---|---|---|
-| `conformance` | All 204 streams of the ITU-T H.264.1 suite | The pictures of the suite |
-| `speed` | Five 1080p streams, 480 pictures each: animation, camera at 10 and 40 Mbps, and two games | What FFmpeg decodes |
+| `conformance`, `h264` | All 204 streams of the ITU-T H.264.1 suite | The pictures of the suite |
+| `conformance`, `h265` | All 147 streams of the first version of the ITU-T H.265.1 suite, in the profiles Main and Main 10 | What FFmpeg decodes, confirmed by the MD5 of the suite |
+| `speed`, `h264` | Five 1080p streams, 480 pictures each: animation, camera at 10 and 40 Mbps, and two games | What FFmpeg decodes |
+| `speed`, `h265` | Three streams of the same camera clip, 480 pictures each: 1080p with 8 bits at 10 Mbps, 1080p with 10 bits at 40 Mbps, and 4K with 10 bits at 120 Mbps | What FFmpeg decodes |
 
 The fields of the recipe:
 
@@ -81,10 +84,10 @@ The fields of the recipe:
 |---|---|
 | `stream_id` | Unique name. The conformance streams keep the names of the suite |
 | `set` | `conformance` tests correctness. `speed` is also timed |
-| `codec` | Such as `h264`. It also tells pictures from sound |
-| `needs` | A feature that a decoder may lack. It must then refuse the stream. All other streams must decode exactly |
+| `codec` | `h264` or `h265`. It also tells pictures from sound |
+| `needs` | A feature that a decoder may lack, such as `picture_size` for sizes that GPUs do not take. It must then refuse the stream. All other streams must decode exactly |
 | `provider`, `source_id`, `format_id`, `license` | The source, as for the [clips](#maintain-the-recipe) |
-| `members` | Only for a zip archive. The file name of the stream inside, then after a vertical bar that of the right output, if there is one |
+| `members` | Only for a zip archive. The file name of the stream inside, then after a vertical bar that of the right output, if there is one. It has the pictures, or their MD5 as text |
 | `start_time_ms`, `frame_count` | Only to use a part of the source. The part starts at the last keyframe at or before this time and has this many pictures. Packets are copied, never encoded again |
 
 The size, profile and pixel format are not in the table, because the stream itself tells them. `process` measures the other fields of the lock:
@@ -93,7 +96,7 @@ The size, profile and pixel format are not in the table, because the stream itse
 |---|---|
 | `frames` | Pictures that ffprobe decodes. Blank if FFmpeg does not support the stream either |
 | `stream_sha256` | SHA-256 of the prepared stream |
-| `output_sha256` | SHA-256 of what a right decoder returns, for video the visible planes of all pictures in output order. It never comes from our own decoder. Blank where the suite has no pictures, which is allowed only together with `needs` |
+| `output_sha256` | SHA-256 of what a right decoder returns, for video the visible planes of all pictures in output order. It never comes from our own decoder. If the suite has only an MD5, FFmpeg decodes the stream, and `process` fails unless the MD5 of its pictures is that of the suite. Blank where the suite has no pictures, which is allowed only together with `needs` |
 
 To add a stream, write its row and run `process --stream NAME`. It needs FFmpeg and ffprobe and leaves the other rows of the lock as they are. New formats use the same tables with another `codec`.
 

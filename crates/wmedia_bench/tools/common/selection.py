@@ -84,13 +84,13 @@ def checked_path(row, root, media):
     return path
 
 
-def stream_filter(args):
+def stream_filter(args, *, codec="h264"):
     """Reports can also name archived streams that have left the current lock."""
-    return encoded(args) if args.set else args.input
+    return encoded(args, codec=codec) if args.set else args.input
 
 
-def checked_streams(args):
-    rows = encoded(args)
+def checked_streams(args, *, codec="h264"):
+    rows = encoded(args, codec=codec)
     for row in rows.values():
         checked_path(row, args.root, "stream")
     return rows
