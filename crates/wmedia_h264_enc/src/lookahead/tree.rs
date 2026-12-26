@@ -437,11 +437,16 @@ impl Image {
         (winner, (still - limit) * 1024 / still)
     }
 
+    #[inline]
     fn block(&self, x: usize, y: usize) -> [u8; 16] {
+        // Establish the complete footprint once for the four row loads.
+        let stride = self.stride;
+        let source = &self.data[y * stride + x..];
+        assert!(stride < usize::MAX / 4 && source.len() >= 3 * stride + 4);
         let mut block = [0; 16];
         for (j, row) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let offset = (y + j) * self.stride + x;
-            row.copy_from_slice(&self.data[offset..offset + 4]);
+            let offset = j * stride;
+            row.copy_from_slice(&source[offset..offset + 4]);
         }
         block
     }
@@ -573,10 +578,13 @@ impl Link {
                     *best = (cost, dx, dy);
                 }
             };
-            if left.weight > 0 {
+            // The colocated block is already priced without a motion
+            // penalty. Equal seeds can only reproduce the first cost.
+            let seeded = |v: Self| v.weight > 0 && (v.dx != 0 || v.dy != 0);
+            if seeded(left) {
                 probe(&mut best, left.dx, left.dy);
             }
-            if top.weight > 0 {
+            if seeded(top) && (!seeded(left) || (left.dx, left.dy) != (top.dx, top.dy)) {
                 probe(&mut best, top.dx, top.dy);
             }
             if translation != [0; 2] {
