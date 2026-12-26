@@ -9,7 +9,7 @@ use wmedia_core::{
     Audio, Bytes, ColorTags, Encoder, FramePool, Output, Packet, PacketFlags, PacketTiming,
     StreamDesc, TimeBase, Timestamp, Video,
 };
-use wmedia_format::{Container, MuxError, Recording};
+use wmedia_format::{AudioTrack, AudioWrite, Container, MuxError, Recording, TrackError, TrackId};
 use wmedia_h264_enc::{H264Config, H264Encoder, RateControl};
 
 const KINDS: [Container; 3] = [Container::FragmentedMp4, Container::Mp4, Container::Flv];
@@ -39,6 +39,13 @@ fn silence(desc: &Arc<StreamDesc<Audio>>, pts: i64) -> Packet<Audio> {
     }
 }
 
+/// A recording with one sound track.
+fn with_sound(kind: Container, stream: &Arc<StreamDesc<Audio>>) -> (Recording, TrackId) {
+    let mut mux = Recording::new(kind);
+    let track = mux.add_audio(AudioTrack::new(stream.clone())).unwrap();
+    (mux, track)
+}
+
 fn timeline(kind: Container, rate: RateControl) -> Vec<u8> {
     let size = Video {
         width: 66.try_into().unwrap(),
@@ -56,7 +63,7 @@ fn timeline(kind: Container, rate: RateControl) -> Vec<u8> {
     )
     .unwrap();
     let mut pool = FramePool::new(size, 1).unwrap();
-    let mut live = Recording::new(Container::Flv, None).unwrap();
+    let mut live = Recording::new(Container::Flv);
     let audio = audio();
     let mut recording = None;
     let mut bytes = Vec::new();
@@ -83,18 +90,19 @@ fn timeline(kind: Container, rate: RateControl) -> Vec<u8> {
         };
         assert_eq!(packet.flags.random_access, i == 0 || i == 3);
         if i == 2 {
-            let mut canceled = Recording::new(kind, None).unwrap();
+            let mut canceled = Recording::new(kind);
             assert!(canceled.video(&packet).unwrap().is_empty());
-            assert!(canceled.finish().unwrap().is_empty());
-            recording = Some(Recording::new(kind, Some(audio.clone())).unwrap());
+            assert_eq!(canceled.finish().unwrap_err(), MuxError::NotStarted);
+            recording = Some(with_sound(kind, &audio));
         }
-        if let Some(r) = &mut recording {
+        if let Some((r, track)) = &mut recording {
             let chunk = r.video(&packet).unwrap();
             assert_eq!(chunk.is_empty(), i == 2);
             bytes.extend_from_slice(&chunk);
             let origin = 23113 * 1600;
             if i <= 3 {
-                assert!(r.audio(&silence(&audio, origin - 544)).unwrap().is_empty());
+                let early = r.audio(*track, &silence(&audio, origin - 1024)).unwrap();
+                assert!(early.into_bytes().is_empty());
             }
             if i == 3 {
                 assert_eq!(r.video(&packet), Err(MuxError::Timestamp));
@@ -105,14 +113,16 @@ fn timeline(kind: Container, rate: RateControl) -> Vec<u8> {
             if i >= 3 {
                 while 480 + a * 1024 < (i as i64 - 2) * 1600 {
                     bytes.extend_from_slice(
-                        &r.audio(&silence(&audio, origin + 480 + a * 1024)).unwrap(),
+                        &r.audio(*track, &silence(&audio, origin + 480 + a * 1024))
+                            .unwrap()
+                            .into_bytes(),
                     );
                     a += 1;
                 }
             }
         }
         if i == 6 {
-            bytes.extend_from_slice(&recording.take().unwrap().finish().unwrap());
+            bytes.extend_from_slice(&recording.take().unwrap().0.finish().unwrap().data);
         }
         // The source epoch and live consumer must survive the stop.
         assert_eq!(packet.timing.pts, Some((23110 + i as i64) * 3000));
@@ -283,7 +293,7 @@ fn decode_epoch_and_rejection_preserve_pending_samples() {
     };
     let audio = audio();
     for kind in KINDS {
-        let mut mux = Recording::new(kind, Some(audio.clone())).unwrap();
+        let (mut mux, id) = with_sound(kind, &audio);
         pkt.timing.dts = Some(-1);
         pkt.timing.pts = Some(-2);
         assert_eq!(mux.video(&pkt), Err(MuxError::Timestamp));
@@ -291,8 +301,10 @@ fn decode_epoch_and_rejection_preserve_pending_samples() {
         assert_eq!(mux.video(&pkt), Err(MuxError::Timestamp));
         pkt.timing.pts = Some(0);
         assert!(!mux.video(&pkt).unwrap().is_empty());
-        assert!(mux.audio(&silence(&audio, -1)).unwrap().is_empty());
-        assert!(!mux.audio(&silence(&audio, 0)).unwrap().is_empty());
+        let early = mux.audio(id, &silence(&audio, -1024)).unwrap();
+        assert_eq!(early, AudioWrite::Trimmed);
+        let first = mux.audio(id, &silence(&audio, 0)).unwrap();
+        assert!(matches!(first, AudioWrite::Written(_)));
         pkt.timing.pts = Some(2);
         assert_eq!(mux.video(&pkt), Err(MuxError::Timestamp));
         pkt.timing.dts = Some(0);
@@ -300,7 +312,7 @@ fn decode_epoch_and_rejection_preserve_pending_samples() {
         pkt.timing.dts = Some(1);
         pkt.timing.pts = Some(1);
         assert!(!mux.video(&pkt).unwrap().is_empty());
-        let end = mux.finish().unwrap();
+        let end = mux.finish().unwrap().data;
         if kind == Container::Mp4 {
             assert!(end.windows(4).any(|w| w == b"ctts"));
         }
@@ -327,7 +339,7 @@ fn tagged_with_audio(kind: Container, color: Option<ColorTags>, times: &[i64]) -
     .unwrap();
     let mut pool = FramePool::new(size, 1).unwrap();
     let track = audio();
-    let mut mux = Recording::new(kind, Some(track.clone())).unwrap();
+    let (mut mux, id) = with_sound(kind, &track);
     let mut data = vec![];
     for i in 0..2 {
         let mut frame = pool.try_acquire().unwrap().freeze();
@@ -341,19 +353,35 @@ fn tagged_with_audio(kind: Container, color: Option<ColorTags>, times: &[i64]) -
         };
         data.extend_from_slice(&mux.video(&packet).unwrap());
         for &t in times.iter().filter(|&&t| t / 48000 == i) {
-            data.extend_from_slice(&mux.audio(&silence(&track, t)).unwrap());
+            data.extend_from_slice(&mux.audio(id, &silence(&track, t)).unwrap().into_bytes());
         }
     }
+    let last = *times.last().unwrap();
+    let reason = match kind {
+        Container::Mp4 => TrackError::Discontinuity {
+            expected: last + 1024,
+            actual: last,
+        },
+        _ => TrackError::Timestamp,
+    };
     assert_eq!(
-        mux.audio(&silence(&track, *times.last().unwrap())),
-        Err(MuxError::Timestamp)
+        mux.audio(id, &silence(&track, last)),
+        Err(MuxError::Track { track: id, reason })
     );
-    data.extend_from_slice(&mux.finish().unwrap());
+    data.extend_from_slice(&mux.finish().unwrap().data);
     data
 }
 
 // A split encoder leaves gaps, and a microsecond clock rounds by one sample.
+// Flat MP4 only takes the latter.
 const GAPS: [i64; 6] = [0, 1024, 2047, 3072, 5000, 60000];
+
+fn times(kind: Container) -> &'static [i64] {
+    match kind {
+        Container::Mp4 => &GAPS[..4],
+        _ => &GAPS,
+    }
+}
 
 #[test]
 fn color_tags_reach_both_mp4_layouts() {
@@ -363,11 +391,11 @@ fn color_tags_reach_both_mp4_layouts() {
     };
     for kind in [Container::Mp4, Container::FragmentedMp4] {
         for (color, range) in [(ColorTags::BT709, 0), (full, 0x80)] {
-            let data = tagged_with_audio(kind, Some(color), &GAPS);
+            let data = tagged_with_audio(kind, Some(color), times(kind));
             let colr = [b"\0\0\0\x13colrnclx\0\x01\0\x01\0\x01" as &[u8], &[range]].concat();
             assert_eq!(data.windows(colr.len()).filter(|w| *w == colr).count(), 1);
         }
-        let plain = tagged_with_audio(kind, None, &GAPS);
+        let plain = tagged_with_audio(kind, None, times(kind));
         assert!(!plain.windows(4).any(|w| w == b"colr"));
     }
 }
@@ -376,7 +404,7 @@ fn color_tags_reach_both_mp4_layouts() {
 #[ignore = "requires ffprobe and ffmpeg"]
 fn audio_gaps_keep_their_place() {
     for kind in KINDS {
-        let data = tagged_with_audio(kind, Some(ColorTags::BT709), &GAPS);
+        let data = tagged_with_audio(kind, Some(ColorTags::BT709), times(kind));
         run(
             "ffmpeg",
             &["-v", "error", "-xerror", "-i", "pipe:0", "-f", "null", "-"],
@@ -396,13 +424,13 @@ fn audio_gaps_keep_their_place() {
             ];
             run("ffprobe", &args, &data)
         };
-        let times = probe("packet=pts_time", "a");
-        let times: Vec<f64> = times
+        let found = probe("packet=pts_time", "a");
+        let found: Vec<f64> = found
             .lines()
             .map(|l| l.trim_end_matches(',').parse().unwrap())
             .collect();
-        assert_eq!(times.len(), GAPS.len());
-        for (t, want) in times.iter().zip(GAPS) {
+        assert_eq!(found.len(), times(kind).len());
+        for (t, &want) in found.iter().zip(times(kind)) {
             assert!((t - want as f64 / 48000.).abs() < 0.00051, "{kind:?}");
         }
         let color = probe("stream=color_range,color_space,color_transfer", "v");
@@ -450,15 +478,15 @@ fn verify_real_b_frames_and_audio_start() {
     assert_eq!(packets.len(), 5);
     for kind in KINDS {
         let track = audio();
-        let mut mux = Recording::new(kind, Some(track.clone())).unwrap();
+        let (mut mux, id) = with_sound(kind, &track);
         let mut data = vec![];
         for (i, p) in packets.iter().enumerate() {
             data.extend_from_slice(&mux.video(p).unwrap());
             if i == 0 {
-                data.extend_from_slice(&mux.audio(&silence(&track, 0)).unwrap());
+                data.extend_from_slice(&mux.audio(id, &silence(&track, 0)).unwrap().into_bytes());
             }
         }
-        data.extend_from_slice(&mux.finish().unwrap());
+        data.extend_from_slice(&mux.finish().unwrap().data);
         run(
             "ffmpeg",
             &["-v", "error", "-xerror", "-i", "pipe:0", "-f", "null", "-"],

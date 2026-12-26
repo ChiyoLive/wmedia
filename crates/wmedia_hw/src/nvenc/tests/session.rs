@@ -574,12 +574,12 @@ fn packets_fit_the_mp4_muxer() {
             .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
             .unwrap();
         let (packets, _) = run(&mut encoder, 30, |n| nv12(&mut pool, n));
-        let mut recording = Recording::new(Container::Mp4, None).unwrap();
+        let mut recording = Recording::new(Container::Mp4);
         let mut file = Vec::new();
         for packet in &packets {
             file.extend_from_slice(&recording.video(packet).unwrap());
         }
-        file.extend_from_slice(&recording.finish().unwrap());
+        file.extend_from_slice(&recording.finish().unwrap().data);
         let path =
             std::env::temp_dir().join(format!("wmedia_nvenc_{}_{index}.mp4", std::process::id()));
         std::fs::write(&path, file).unwrap();
@@ -661,4 +661,79 @@ fn an_idr_request_waits_for_an_accepted_picture() {
     drain(&mut encoder, &mut packets, &mut reports);
     let access: Vec<_> = packets.iter().map(|p| p.flags.random_access).collect();
     assert_eq!(access, [true, true, false]);
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and ffmpeg"]
+fn a_requested_idr_closes_the_gop_behind_the_lookahead() {
+    let mut pool = FramePool::new(size(SIZE.0, SIZE.1), 1).unwrap();
+    let count = 80;
+    for (lookahead, distance, adaptive) in [
+        (None, 1, false),
+        (None, 4, false),
+        (Some(8), 4, false),
+        (Some(20), 4, true),
+        (Some(28), 3, true),
+    ] {
+        let held = u64::from(lookahead.unwrap_or(0)) + distance as u64;
+        // Every place within a group of B pictures, also twice in a row.
+        for asked in [vec![17], vec![18], vec![19], vec![20], vec![30, 31]] {
+            let case = format!("{lookahead:?} {distance} {adaptive} {asked:?}");
+            let mut encoder = encoder(|c| {
+                c.structure.anchor_distance = distance;
+                if distance > 1 {
+                    c.structure.b_reference = BReference::Middle;
+                }
+                c.rate.lookahead = lookahead;
+                c.rate.adaptive_b = adaptive;
+            });
+            let (mut packets, mut reports) = (Vec::new(), Vec::new());
+            let mut waited = Vec::new();
+            for n in 0..count {
+                if asked.contains(&n) {
+                    encoder.request_idr();
+                }
+                encoder.send(nv12(&mut pool, n)).unwrap();
+                let from = packets.len();
+                drain(&mut encoder, &mut packets, &mut reports);
+                for p in &packets[from..] {
+                    let at = p.timing.pts.unwrap() as u64;
+                    if asked.contains(&at) {
+                        waited.push(n - at);
+                    }
+                }
+            }
+            encoder.finish().unwrap();
+            drain(&mut encoder, &mut packets, &mut reports);
+            assert_eq!(packets.len() as u64, count);
+            check_timing(&packets, false);
+            // Exactly the pictures sent next, whatever waited before them.
+            let keys: Vec<_> = packets
+                .iter()
+                .filter(|p| p.flags.random_access)
+                .map(|p| p.timing.pts.unwrap() as u64)
+                .collect();
+            assert_eq!(keys, [&[0], &asked[..]].concat(), "{case}");
+            for &key in &asked {
+                let at = |p: &Packet<Video>| p.timing.pts.unwrap() as u64;
+                let place = packets.iter().position(|p| at(p) == key).unwrap();
+                assert!(packets[..place].iter().all(|p| at(p) < key), "{case}");
+                assert!(packets[place..].iter().all(|p| at(p) >= key), "{case}");
+                // Both sides decode alone and completely.
+                for (part, first) in [(&packets[..place], 0), (&packets[place..], key)] {
+                    let sets = &part[0].stream.codec.init_data;
+                    let pixels = decode([sets, &stream(part)[..]].concat(), "nv12");
+                    let frame = (SIZE.0 * SIZE.1 * 3 / 2) as usize;
+                    assert_eq!(pixels.len(), frame * part.len(), "{case}");
+                    let want = sample(0, 0, first);
+                    assert!(pixels[0].abs_diff(want) < 40, "{case}");
+                }
+            }
+            assert_eq!(waited.len(), asked.len(), "{case}");
+            // A group that the next request cuts short delays it by one more.
+            let most = held + asked.len() as u64 - 1;
+            assert!(waited.iter().all(|&n| n <= most), "{case} {waited:?}");
+            println!("{case}: {waited:?} pictures later");
+        }
+    }
 }

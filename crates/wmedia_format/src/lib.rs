@@ -3,7 +3,8 @@
 
 use wmedia_core::{Bytes, StreamDesc, TimeBase};
 
-/// Identifies a track within a single output container.
+/// Identifies a track within a single recording. The picture has 1. Sound
+/// tracks count on from 2 as they are added, and MP4 stores these numbers.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TrackId(pub u32);
 
@@ -28,4 +29,7 @@ pub trait Mp4CodecMapping {
 pub mod flv;
 mod mp4;
 mod recording;
-pub use recording::{Container, MuxError, Recording};
+pub use recording::{
+    AudioTrack, AudioWrite, Capabilities, Container, Content, Finished, MuxError, Recording,
+    Started, TrackError, TrackReport,
+};

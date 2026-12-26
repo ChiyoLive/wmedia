@@ -1,5 +1,6 @@
 """Check the MP4 and FLV writers, time them next to FFmpeg and follow the results. See the bench README."""
 import argparse
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -18,9 +19,10 @@ import records
 import streams
 
 RESULTS = records.BENCH / "research/mux/results.csv"
-UNITS = {"fps": "1/s", "memory": "MiB", "overhead": "bytes/frame"}
-RECORDS = records.Records("muxer", ("muxer", "version", "container", "stream_id", "stream_sha256", "seconds"),
-                          ("container", "stream_id", "stream_sha256", "seconds"), UNITS)
+# `memory` is the peak of the whole run, `memory_recording` that before the end of the file is made.
+UNITS = {"fps": "1/s", "memory": "MiB", "memory_recording": "MiB", "finish": "ms", "overhead": "bytes/frame"}
+RECORDS = records.Records("muxer", ("muxer", "version", "container", "stream_id", "stream_sha256", "seconds", "tracks"),
+                          ("container", "stream_id", "stream_sha256", "seconds", "tracks"), UNITS, added=("tracks",))
 FPS = 60
 RATE = 48_000
 # What FFmpeg calls the same layout. Our fragmented MP4 also has a fragment for each packet.
@@ -59,39 +61,43 @@ def adts_packets(data):
 
 
 def packets(path):
-    """Seconds and keyframe flag of each packet as FFmpeg reads them, by kind."""
-    text = run("ffprobe", "-v", "error", "-show_entries", "packet=codec_type,pts_time,dts_time,flags", "-of", "csv=p=0",
+    """Seconds and keyframe flag of each packet as FFmpeg reads them, by track. The first is the video."""
+    text = run("ffprobe", "-v", "error", "-show_entries", "packet=stream_index,pts_time,dts_time,flags", "-of", "csv=p=0",
                path).stdout
-    found = {"video": [], "audio": []}
+    found = defaultdict(list)
     for line in text.splitlines():
-        kind, pts, dts, flags = line.split(",")[:4]
-        found[kind].append((float(pts), float(dts), "K" in flags))
+        track, pts, dts, flags = line.split(",")[:4]
+        found[int(track)].append((float(pts), float(dts), "K" in flags))
     return found
 
 
 def expected(log):
-    """The same from the log of our driver, and which packets of the sound are there."""
-    found, sound = {"video": [], "audio": []}, []
+    """The same from the log of our driver, and which packets of the sound are in each track."""
+    found, sound = defaultdict(list), defaultdict(list)
     for line in log.splitlines():
         kind, *numbers = line.split(",")
+        numbers = list(map(int, numbers))
         if kind == "video":
-            pts, dts, key = map(int, numbers)
-            found[kind].append((pts / FPS, dts / FPS, key == 1))
+            pts, dts, key = numbers
+            found[0].append((pts / FPS, dts / FPS, key == 1))
         else:
-            pts = int(numbers[0])
-            found[kind].append((pts / RATE, pts / RATE, True))
-            sound.append(pts // 1024)
+            pts, track = numbers
+            found[track + 1].append((pts / RATE, pts / RATE, True))
+            sound[track].append(pts // 1024)
     return found, sound
 
 
 def difference(wanted, found, tolerance):
     """The first packet that differs, in words."""
     # A container may start its clock anywhere, but at the same place for picture and sound.
-    offset = found["video"][0][1] - wanted["video"][0][1] if found["video"] else 0
-    for kind, packets_ in wanted.items():
-        if len(packets_) != len(found[kind]):
-            return f"{len(found[kind])} {kind} packets instead of {len(packets_)}"
-        for i, (a, b) in enumerate(zip(packets_, found[kind], strict=True)):
+    offset = found[0][0][1] - wanted[0][0][1] if found.get(0) else 0
+    if extra := found.keys() - wanted.keys():
+        return f"unexpected tracks {sorted(extra)}"
+    for track, packets_ in wanted.items():
+        kind, there = f"track {track}" if track else "video", found.get(track, [])
+        if len(packets_) != len(there):
+            return f"{len(there)} {kind} packets instead of {len(packets_)}"
+        for i, (a, b) in enumerate(zip(packets_, there, strict=True)):
             if any(abs(x + offset - y) > tolerance for x, y in zip(a[:2], b[:2], strict=True)) or a[2] != b[2]:
                 return f"{kind} packet {i} is {b} instead of {a}, {offset:.6f} s later"
     return ""
@@ -101,30 +107,33 @@ def problem(args, row, container, sound, folder):
     """Record once and read it back. Return what is wrong, or nothing."""
     source = streams.stream_path(row, args.root)
     base = folder / f"{row['stream_id']}.{container}"
-    path, log, video, audio = (base.with_name(base.name + end) for end in (".out", ".log", ".h264", ".aac"))
+    path, log, video = (base.with_name(base.name + end) for end in (".out", ".log", ".h264"))
+    audio = [base.with_name(f"{base.name}.{n}.aac") for n in range(args.tracks)]
     try:
-        result = process.values(run(args.bin, "mux", container, source, "--audio", sound, "--fps", FPS, "--output", path,
-                            "--log", log).stderr)
+        result = process.values(run(args.bin, "mux", container, source, "--audio", sound, "--tracks", args.tracks,
+                                    "--fps", FPS, "--output", path, "--log", log).stderr)
         if path.stat().st_size != int(result["bytes"]):
             return "the file has another size than reported"
         wanted, heard = expected(log.read_text())
-        if len(wanted["video"]) != int(row["frames"]) or not heard:
+        if len(wanted[0]) != int(row["frames"]) or len(heard) != args.tracks:
             return "packets are missing"
         if text := difference(wanted, packets(path), TOLERANCE[container]):
             return text
+        sounds = [a for n, file in enumerate(audio) for a in ("-map", f"0:a:{n}", "-c", "copy", "-f", "adts", file)]
         if errors := run("ffmpeg", "-v", "error", "-nostdin", "-y", "-i", path, "-map", "0:v", "-c", "copy", "-f", "h264",
-                         video, "-map", "0:a", "-c", "copy", "-f", "adts", audio).stderr:
+                         video, *sounds).stderr:
             return errors.strip()[-300:]
         if nal_units(video.read_bytes()) != nal_units(source.read_bytes()):
             return "the pictures changed"
         given = adts_packets(sound.read_bytes())
-        if adts_packets(audio.read_bytes()) != [given[i % len(given)] for i in heard]:
-            return "the sound changed"
+        for n, file in enumerate(audio):
+            if adts_packets(file.read_bytes()) != [given[i % len(given)] for i in heard[n]]:
+                return f"the sound of track {n + 1} changed"
         return ""
     except ValueError as e:
         return str(e)
     finally:
-        for file in (path, log, video, audio):
+        for file in (path, log, video, *audio):
             file.unlink(missing_ok=True)
 
 
@@ -147,13 +156,18 @@ def check(args, rows, sound, folder):
 
 
 def run_wmedia(args, row, container, sound, repeat):
-    cmd = [args.bin, "mux", container, streams.stream_path(row, args.root), "--audio", sound, "--fps", FPS, "--repeat", repeat]
+    cmd = [args.bin, "mux", container, streams.stream_path(row, args.root), "--audio", sound, "--tracks", args.tracks,
+           "--fps", FPS, "--repeat", repeat]
     with tempfile.TemporaryFile("w+", encoding="utf-8") as log:
+        _, _, recording = process.timed([*cmd, "--abandon"], log)
+        log.seek(0)
+        log.truncate()
         _, _, memory = process.timed(cmd, log)
         log.seek(0)
         result = process.values(log.read())
     frames = int(result["frames"])
-    return {"fps": frames / float(result["seconds"]), "memory": memory,
+    return {"fps": frames / float(result["seconds"]), "memory": memory, "memory_recording": recording,
+            "finish": float(result["finish"]) * 1000,
             "overhead": (int(result["bytes"]) - int(result["payload"])) / frames}
 
 
@@ -176,16 +190,18 @@ def measure(args, version, row, container, sound, folder):
     repeat = max(1, args.seconds * FPS // int(row["frames"]))
     source = folder / f"{row['stream_id']}.mp4"
     if not source.exists():
-        run(args.bin, "mux", "mp4", streams.stream_path(row, args.root), "--audio", sound, "--fps", FPS, "--output", source)
+        run(args.bin, "mux", "mp4", streams.stream_path(row, args.root), "--audio", sound, "--tracks", args.tracks,
+            "--fps", FPS, "--output", source)
     cpu, frames = cpu_load.host(), repeat * int(row["frames"])
-    protocol = f"mux/{FPS}Hz/frames={frames}/audio={corpus.digest(sound)}"
+    protocol = f"mux/{FPS}Hz/frames={frames}/audio={corpus.digest(sound)}/tracks={args.tracks}"
     sides = {records.OURS: lambda: run_wmedia(args, row, container, sound, repeat),
              "ffmpeg": lambda: run_ffmpeg(args, source, container, repeat, frames)}
     samples = records.alternate({name: lambda run=run: cpu_load.alone(cpu, run) for name, run in sides.items()}, args.rounds)
     rows = []
     for name, runs in samples.items():
         rows += RECORDS.rows(args, version, records.middle(runs), protocol=protocol, muxer=name, container=container,
-                             stream_id=row["stream_id"], stream_sha256=row["stream_sha256"], seconds=str(args.seconds))
+                             stream_id=row["stream_id"], stream_sha256=row["stream_sha256"], seconds=str(args.seconds),
+                             tracks=str(args.tracks))
     return rows
 
 
@@ -208,13 +224,16 @@ def speed(args, rows, sound, folder):
 
 def table(rows):
     """Markdown with our value and FFmpeg's."""
-    lines = ["| Container | Stream | Recording | Microseconds per frame, wmedia / FFmpeg | Peak memory MiB "
-             "| Bytes per frame beside the data |", "|---|---|---:|---:|---:|---:|"]
+    lines = ["| Container | Stream | Recording | Sound tracks | Microseconds per frame, wmedia / FFmpeg "
+             "| Peak memory MiB, recording / with finish / FFmpeg | Finish ms | Bytes per frame beside the data |",
+             "|---|---|---:|---:|---:|---:|---:|---:|"]
     for key, (ours, other) in RECORDS.points(rows).items():
         point = RECORDS.names(key)
+        # Archived records have one track and only the peak of the whole run.
+        recording, finish = (f"{ours[k]:.0f}" if k in ours else "–" for k in ("memory_recording", "finish"))
         lines.append(f"| {point['container']} | {point['stream_id']} | {int(point['seconds']) // 60} min "
-                     f"| {1e6 / ours['fps']:.1f} / {1e6 / other['fps']:.1f} | {ours['memory']:.0f} / {other['memory']:.0f} "
-                     f"| {ours['overhead']:.0f} |")
+                     f"| {point['tracks'] or 1} | {1e6 / ours['fps']:.1f} / {1e6 / other['fps']:.1f} "
+                     f"| {recording} / {ours['memory']:.0f} / {other['memory']:.0f} | {finish} | {ours['overhead']:.0f} |")
     return "\n".join(lines)
 
 
@@ -225,18 +244,24 @@ def worse(before, after, describe):
         new, name = after[key][0], describe(RECORDS.names(key))
         if new["fps"] < old["fps"] * SLOWER:
             yield f"{name}: {1e6 / new['fps']:.1f} instead of {1e6 / old['fps']:.1f} us per frame at {commit}"
-        for metric, limit in (("memory", MORE_MEMORY), ("overhead", MORE_BYTES)):
-            if new[metric] > old[metric] * limit:
+        for metric, limit in (("memory", MORE_MEMORY), ("memory_recording", MORE_MEMORY), ("overhead", MORE_BYTES)):
+            if metric in old and new[metric] > old[metric] * limit:
                 yield f"{name}: {metric} rose from {old[metric]} at {commit} to {new[metric]} {UNITS[metric]}"
+
+
+def describe(point):
+    tracks = int(point["tracks"] or 1)
+    return f"{point['stream_id']} in {point['container']}" + (f" with {tracks} sound tracks" if tracks > 1 else "")
 
 
 def report(args, rows):
     def wanted(row):
         return (row["container"] == args.container and (rows is None or row["stream_id"] in rows)
-                and (args.seconds is None or int(row["seconds"]) == args.seconds))
+                and (args.seconds is None or int(row["seconds"]) == args.seconds)
+                and (args.tracks is None or int(row.get("tracks") or 1) == args.tracks))
 
     return RECORDS.report(args.results, args.machine, wanted, table,
-                          "{stream_id} in {container}".format_map, worse,
+                          describe, worse,
                           "changes of over 10% in time, 5% in memory or 0.5% in size for the worse")
 
 
@@ -247,6 +272,10 @@ def perform(args):
         args.seconds = HOUR
     if args.seconds < 60:
         raise ValueError("--seconds must be at least 60")
+    if args.tracks is None:
+        args.tracks = 1
+    if args.tracks < 1 or (args.container == "flv" and args.tracks > 1):
+        raise ValueError("--tracks must be at least 1, and FLV has only one")
     rows = selection.checked_streams(args)
     with tempfile.TemporaryDirectory() as name:
         folder = Path(name)
@@ -258,4 +287,5 @@ def main(argv, prog, container):
     driver.options(parser, encoded=True)
     parser.set_defaults(container=container)
     parser.add_argument("--seconds", type=int, help="speed recording length in seconds, default 3600")
+    parser.add_argument("--tracks", type=int, help="sound tracks, default 1. report shows all")
     driver.run(parser, RESULTS, perform, argv)

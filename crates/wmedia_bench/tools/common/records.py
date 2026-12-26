@@ -109,13 +109,14 @@ class Records:
 
     `side` is the column that tells who worked, `fields` are the columns
     between the machine and the rounds, and `key` those that make a point.
-    `free` are the columns of the key in which the reference may differ.
+    `free` are the columns of the key in which the reference may differ and
+    `added` the fields that archived results lack.
     `speed` is the metric that tells how fast it is.
     """
 
-    def __init__(self, side, fields, key, units, free=(), speed="fps"):
+    def __init__(self, side, fields, key, units, free=(), speed="fps", added=()):
         self.side, self.units = side, units
-        self.archive = [*HEAD, *fields, *TAIL]
+        self.archive = [*HEAD, *(field for field in fields if field not in added), *TAIL]
         self.fields = [*HEAD, *CONTEXT, *fields, *TAIL]
         self.key = ("machine", *MATCH, *key)
         self.free, self.speed = free, speed

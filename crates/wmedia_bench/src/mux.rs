@@ -14,7 +14,7 @@ use wmedia_core::{
     Audio, Bytes, Codec, CodecParameters, Packet, PacketFlags, PacketTiming, StreamDesc, TimeBase,
     Video,
 };
-use wmedia_format::{Container, Recording};
+use wmedia_format::{AudioTrack, AudioWrite, Container, Recording};
 use wmedia_h264::{ANNEX_B, H264, ParameterStore, Pictures, SliceHeader, bits::BitReader, nal};
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -37,17 +37,23 @@ pub struct Run {
     /// AAC-LC at 48 kHz with ADTS headers. Starts again at its end
     #[arg(long)]
     audio: Option<PathBuf>,
+    /// Sound tracks, all with the same sound
+    #[arg(long, default_value = "1", requires = "audio")]
+    tracks: NonZeroU32,
     /// Pictures per second
     #[arg(long, default_value = "60")]
     fps: NonZeroU32,
     /// Record the video so often in a row
     #[arg(long, default_value = "1")]
     repeat: NonZeroU32,
+    /// Stop without finishing the file, to see what recording alone needs
+    #[arg(long, conflicts_with_all = ["output", "log"])]
+    abandon: bool,
     /// Write the recording to this file. Without it nothing is written
     #[arg(long)]
     output: Option<PathBuf>,
     /// Write the time of each recorded packet to this file, as
-    /// `video,PTS,DTS,KEY` in pictures and `audio,PTS` in samples
+    /// `video,PTS,DTS,KEY` in pictures and `audio,PTS,TRACK` in samples
     #[arg(long)]
     log: Option<PathBuf>,
 }
@@ -71,7 +77,6 @@ pub fn run(run: &Run) -> Result<()> {
     let payload: usize = units.iter().map(|u| sample_size(&u.data)).sum();
     let stream = Arc::new(describe(&units[0], run.fps)?);
     let sound = run.audio.as_deref().map(audio).transpose()?;
-    let track = sound.as_ref().map(|(stream, _)| stream.clone());
 
     let mut output = run.output.as_ref().map(File::create).transpose()?;
     let mut output = output.as_mut().map(BufWriter::new);
@@ -89,7 +94,17 @@ pub fn run(run: &Run) -> Result<()> {
     };
 
     let start = Instant::now();
-    let mut recording = Recording::new(kind, track)?;
+    let mut recording = Recording::new(kind);
+    // Units that the muxer keeps to prepare the decoder.
+    let exact = kind.capabilities().exact_range;
+    let mut tracks = Vec::new();
+    if let Some((stream, _)) = &sound {
+        for n in 1..=run.tracks.get() {
+            let mut track = AudioTrack::new(stream.clone());
+            track.name = format!("Track {n}");
+            tracks.push((recording.add_audio(track)?, None));
+        }
+    }
     let mut heard = 0;
     for n in 0..run.repeat.get() as usize {
         for (i, unit) in units.iter().enumerate() {
@@ -128,20 +143,28 @@ pub fn run(run: &Run) -> Result<()> {
                     },
                     flags: PacketFlags::default(),
                 };
-                let chunk = recording.audio(&packet)?;
-                // Units before the first picture are dropped.
-                if chunk.is_empty() {
-                    continue;
-                }
-                payload += data.len();
-                write(chunk)?;
-                if let Some(log) = &mut log {
-                    writeln!(log, "audio,{pts}")?;
+                for (n, (id, held)) in tracks.iter_mut().enumerate() {
+                    let AudioWrite::Written(chunk) = recording.audio(*id, &packet)? else {
+                        // It ends before the first picture.
+                        *held = exact.then_some((pts, data.len()));
+                        continue;
+                    };
+                    write(chunk)?;
+                    for (pts, size) in held.take().into_iter().chain([(pts, data.len())]) {
+                        payload += size;
+                        if let Some(log) = &mut log {
+                            writeln!(log, "audio,{pts},{n}")?;
+                        }
+                    }
                 }
             }
         }
     }
-    write(recording.finish()?)?;
+    let recorded = start.elapsed();
+    if run.abandon {
+        return Ok(());
+    }
+    write(recording.finish()?.data)?;
     let elapsed = start.elapsed();
     if let Some(output) = &mut output {
         output.flush()?;
@@ -153,6 +176,7 @@ pub fn run(run: &Run) -> Result<()> {
     eprintln!("bytes={written}");
     eprintln!("payload={payload}");
     eprintln!("seconds={:.6}", elapsed.as_secs_f64());
+    eprintln!("finish={:.6}", (elapsed - recorded).as_secs_f64());
     Ok(())
 }
 

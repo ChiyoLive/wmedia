@@ -22,6 +22,20 @@ FFmpeg's values contain reading the MP4 file that it copies, so they are only fo
 - **Memory.** Fragmented MP4 and FLV keep nothing, so an hour needs 16 to 20 MiB, including the input clip. Plain MP4 keeps its index and needs 40 to 44 MiB, about 21 to 28 MiB more for each hour.
 - **Size.** A fragment for each packet costs 192 to 195 bytes per picture with its sound, about 0.1 Mbit/s. Plain MP4 needs 50 to 58 and FLV 33.
 
+## Several sound tracks in MP4
+
+2026-12-26, before the commit that adds the tracks, same machine, median of three rounds, one hour at 60 pictures per second. All tracks have the same sound at 128 kbit/s. The history has no record of this yet.
+
+| Stream | Sound tracks | Microseconds per frame, wmedia / FFmpeg | Peak memory MiB, recording / with finish / FFmpeg | Finish ms | Bytes per frame beside the data |
+|---|---:|---:|---:|---:|---:|
+| bunny-60 | 1 | 14.6 / 14.3 | 22 / 28 / 67 | 5 | 52 |
+| openarena-30 | 1 | 20.4 / 14.2 | 26 / 30 / 65 | 4 | 44 |
+| bunny-60 | 33 | 19.7 / 120.7 | 65 / 87 / 440 | 34 | 552 |
+
+- **Index.** A unit of sound needs 8 bytes while recording and 12 in the file, a picture 24 and up to 32. An hour with 33 tracks has 5.6 million units. That gives 47 MiB while recording, and the measured rise over one track agrees with it. Before, each needed 40 bytes in one growing array, or 212 MiB for the sound alone, and more while the array moved. The old value for 33 tracks is calculated, because the old writer had only one track.
+- **Finish.** The final index of 33 tracks is 70 MiB for each hour. The table of a track is freed once it is written, so the peak rises by 22 MiB and not by 70.
+- **Limit.** The old limit of 100 million packets would end a recording with 33 tracks after 17.3 hours. The limit is now the 4 GiB of the index box, which is 58 hours, or 480 hours with one track.
+
 ## What this does not show
 
 - Only streams of ordinary bitrates. The writers search each picture for start codes and copy it, so the time grows with its size.
