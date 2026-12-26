@@ -8,7 +8,7 @@ mod tree;
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
 pub(crate) use tree::OwnedMotion;
 pub use tree::{InputAnalyzer, PreparedFrame};
-pub(crate) use tree::{MotionPath, Pan};
+pub(crate) use tree::{MotionPath, Pan, PanRows};
 
 /// Frame buffering policy, independent of profile and search effort.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

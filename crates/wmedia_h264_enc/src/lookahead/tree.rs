@@ -50,13 +50,13 @@ pub(crate) struct Pan {
 }
 
 impl Pan {
-    pub(crate) fn prepare(&mut self, frame: &Frame<Yuv420p>, idr: bool) -> [i32; 2] {
+    fn setup(&mut self, frame: &Frame<Yuv420p>) -> bool {
         if self.spans.is_empty() {
             let size = frame.view().size();
             let stride = (size.width.get() as usize).div_ceil(16) * 4;
             let rows = (size.height.get() as usize).div_ceil(16) * 4;
             if stride < 24 || rows < 24 {
-                return [0; 2];
+                return false;
             }
             // The input geometry is fixed. Cache each sample position and
             // the span of each row reachable at any pan offset.
@@ -77,6 +77,13 @@ impl Pan {
                 *hi = hi.next_multiple_of(4).min(stride);
             }
         }
+        true
+    }
+
+    pub(crate) fn prepare(&mut self, frame: &Frame<Yuv420p>, idr: bool) -> [i32; 2] {
+        if !self.setup(frame) {
+            return [0; 2];
+        }
         self.current.load_spans(frame, &self.spans);
         if idr || self.previous.data.is_empty() {
             return [0; 2];
@@ -91,12 +98,114 @@ impl Pan {
         shift.map(|v| i32::from(v) * 16)
     }
 
+    // Only the previous picture needs a complete search window. Read
+    // the current samples directly and let the slices build the next one.
+    pub(crate) fn prepare_sliced(
+        &mut self,
+        input: &Frame<Yuv420p>,
+        idr: bool,
+    ) -> ([i32; 2], Option<PanRows<'_>>) {
+        if !self.setup(input) {
+            return ([0; 2], None);
+        }
+        let frame = input.view();
+        let width = frame.size().width.get() as usize;
+        let height = frame.size().height.get() as usize;
+        self.current.rows = 0;
+        let rows = self.current.add_rows(width, height, &self.spans);
+        if idr || self.previous.data.is_empty() {
+            return ([0; 2], Some(rows));
+        }
+        let plane = frame.plane(0).expect("I420 luma");
+        let stride = self.previous.stride;
+        let (shift, _) =
+            self.previous
+                .search_samples(&mut self.grid, pan_reach(stride), PAN_MARGIN, |pos| {
+                    // The search margins keep this central 2x2 inside the
+                    // visible picture even at a partial macroblock.
+                    let (x, y) = (pos % stride, pos / stride);
+                    let start = (4 * y + 1) * plane.stride + 4 * x + 1;
+                    let pair = |i: usize| u16::from(plane.data[i]) + u16::from(plane.data[i + 1]);
+                    ((pair(start) + pair(start + plane.stride) + 2) >> 2) as u8
+                });
+        (shift.map(|v| i32::from(v) * 16), Some(rows))
+    }
+
     pub(crate) fn commit(&mut self) {
         std::mem::swap(&mut self.previous, &mut self.current);
     }
 
     pub(crate) fn reset(&mut self) {
         self.previous.data.clear();
+    }
+}
+
+/// Exclusive rows of a reusable quarter-resolution preview.
+pub(crate) struct PanRows<'a> {
+    data: &'a mut [u8],
+    spans: &'a [[usize; 2]],
+    stride: usize,
+    top: usize,
+}
+
+impl PanRows<'_> {
+    #[cfg(any(test, all(feature = "rayon", not(target_arch = "wasm32"))))]
+    pub(crate) fn split_at(self, luma_row: usize) -> (Self, Self) {
+        let top = luma_row / 4;
+        let (a, b) = self.data.split_at_mut((top - self.top) * self.stride);
+        (
+            Self { data: a, ..self },
+            Self {
+                data: b,
+                top,
+                ..self
+            },
+        )
+    }
+
+    #[cfg(any(test, all(feature = "rayon", not(target_arch = "wasm32"))))]
+    pub(crate) fn fill(self, frame: &wmedia_core::FrameRef<'_, Yuv420p>) {
+        self.write(
+            frame.plane(0).expect("I420 luma"),
+            frame.size().width.get() as usize,
+            frame.size().height.get() as usize,
+        );
+    }
+
+    fn write(self, y: wmedia_core::Plane<'_>, width: usize, height: usize) {
+        // Average the centre 2x2 of each 4x4 cell. Extend the visible
+        // edge for a partial macroblock, never sample stride padding.
+        for (i, row) in self.data.chunks_exact_mut(self.stride).enumerate() {
+            let j = self.top + i;
+            let top = (4 * j + 1).min(height - 1);
+            let bottom = (4 * j + 2).min(height - 1);
+            let a = &y.data[top * y.stride..][..width];
+            let b = &y.data[bottom * y.stride..][..width];
+            // Keep the full cells free of edge clamps so the compiler can
+            // vectorize the horizontal reduction, including padded strides.
+            let full = width / 4;
+            let (cells, edge) = row.split_at_mut(full);
+            let [lo, hi] = self.spans.get(j).copied().unwrap_or([0, full]);
+            for ((v, a), b) in cells[lo..hi.min(full)]
+                .iter_mut()
+                .zip(a[4 * lo..].as_chunks::<4>().0)
+                .zip(b[4 * lo..].as_chunks::<4>().0)
+            {
+                // Load whole cells so adjacent pairs share a vector load.
+                let pair = |cell| {
+                    let pixels = u32::from_le_bytes(cell);
+                    ((pixels >> 8) & 255) + ((pixels >> 16) & 255)
+                };
+                *v = ((pair(*a) + pair(*b) + 2) >> 2) as u8;
+            }
+            for (i, v) in edge.iter_mut().enumerate() {
+                let i = full + i;
+                let l = (4 * i + 1).min(width - 1);
+                let r = (4 * i + 2).min(width - 1);
+                *v = ((u16::from(a[l]) + u16::from(a[r]) + u16::from(b[l]) + u16::from(b[r]) + 2)
+                    >> 2) as u8;
+            }
+        }
     }
 }
 
@@ -123,41 +232,24 @@ impl Image {
         height: usize,
         spans: &[[usize; 2]],
     ) {
+        self.add_rows(width, height, spans).write(y, width, height);
+    }
+
+    fn add_rows<'a>(
+        &'a mut self,
+        width: usize,
+        height: usize,
+        spans: &'a [[usize; 2]],
+    ) -> PanRows<'a> {
         self.stride = width.div_ceil(16) * 4;
         let start = self.stride * self.rows;
         self.rows += height.div_ceil(16) * 4;
         self.data.resize(self.stride * self.rows, 0);
-        // Average the centre 2x2 of each 4x4 cell. Extend the visible
-        // edge for a partial macroblock, never sample stride padding.
-        for (j, row) in self.data[start..].chunks_exact_mut(self.stride).enumerate() {
-            let top = (4 * j + 1).min(height - 1);
-            let bottom = (4 * j + 2).min(height - 1);
-            let a = &y.data[top * y.stride..][..width];
-            let b = &y.data[bottom * y.stride..][..width];
-            // Keep the full cells free of edge clamps so the compiler can
-            // vectorize the horizontal reduction, including padded strides.
-            let full = width / 4;
-            let (cells, edge) = row.split_at_mut(full);
-            let [lo, hi] = spans.get(j).copied().unwrap_or([0, full]);
-            for ((v, a), b) in cells[lo..hi.min(full)]
-                .iter_mut()
-                .zip(a[4 * lo..].as_chunks::<4>().0)
-                .zip(b[4 * lo..].as_chunks::<4>().0)
-            {
-                // Load whole cells so adjacent pairs share a vector load.
-                let pair = |cell| {
-                    let pixels = u32::from_le_bytes(cell);
-                    ((pixels >> 8) & 255) + ((pixels >> 16) & 255)
-                };
-                *v = ((pair(*a) + pair(*b) + 2) >> 2) as u8;
-            }
-            for (i, v) in edge.iter_mut().enumerate() {
-                let i = full + i;
-                let l = (4 * i + 1).min(width - 1);
-                let r = (4 * i + 2).min(width - 1);
-                *v = ((u16::from(a[l]) + u16::from(a[r]) + u16::from(b[l]) + u16::from(b[r]) + 2)
-                    >> 2) as u8;
-            }
+        PanRows {
+            data: &mut self.data[start..],
+            spans,
+            stride: self.stride,
+            top: 0,
         }
     }
 
@@ -226,11 +318,31 @@ impl Image {
         reach: usize,
         vertical: usize,
     ) -> ([i8; 2], u32) {
+        reference.search_samples(grid, reach, vertical, |pos| self.data[pos])
+    }
+
+    fn search_samples(
+        &self,
+        grid: &mut [(usize, u8)],
+        reach: usize,
+        vertical: usize,
+        sample: impl Fn(usize) -> u8,
+    ) -> ([i8; 2], u32) {
         let mut still = 0u32;
         for (pos, value) in grid.iter_mut() {
-            *value = self.data[*pos];
-            still += u32::from(value.abs_diff(reference.data[*pos]).min(64));
+            *value = sample(*pos);
+            still += u32::from(value.abs_diff(self.data[*pos]).min(64));
         }
+        self.score_axis(grid, reach, vertical, still)
+    }
+
+    fn score_axis(
+        &self,
+        grid: &[(usize, u8)],
+        reach: usize,
+        vertical: usize,
+        still: u32,
+    ) -> ([i8; 2], u32) {
         let quiet = grid.len() as u32 * 5;
         if still < quiet {
             return ([0; 2], 0u32);
@@ -241,7 +353,7 @@ impl Image {
             for group in grid[..count].as_chunks::<4>().0 {
                 for &(pos, value) in group {
                     // Bound the effect of foreground objects and occlusion.
-                    let pixel = reference.data[pos.wrapping_add_signed(shift)];
+                    let pixel = self.data[pos.wrapping_add_signed(shift)];
                     sum += u32::from(value.abs_diff(pixel).min(64));
                 }
                 if sum >= limit {
@@ -280,7 +392,7 @@ impl Image {
                 let width = row.len();
                 let pixels = |pos: usize| {
                     let start = pos.wrapping_add_signed(shift);
-                    &reference.data[start..start + width]
+                    &self.data[start..start + width]
                 };
                 for &[(a, va), (b, vb)] in grid[..32].as_chunks::<2>().0 {
                     for ((score, &pa), &pb) in row.iter_mut().zip(pixels(a)).zip(pixels(b)) {
@@ -1543,6 +1655,52 @@ mod tests {
             }
             if width == 1918 {
                 assert!(image.data.contains(&0));
+            }
+        }
+    }
+
+    #[test]
+    fn sliced_pan_matches_serial_samples_and_preview() {
+        for (width, height) in [(80, 144), (82, 82), (254, 254), (1918, 1082)] {
+            let size = wmedia_core::Video {
+                width: width.try_into().unwrap(),
+                height: height.try_into().unwrap(),
+            };
+            let mut pool = wmedia_core::FramePool::<Yuv420p>::new(size, 1).unwrap();
+            let (mut serial, mut sliced) = (Pan::default(), Pan::default());
+            for (offset, idr) in [(0, true), (32, false), (28, false)] {
+                let mut frame = pool.try_acquire().unwrap();
+                let (data, stride) = frame.plane_mut(0).unwrap();
+                for (j, row) in data.chunks_mut(stride).enumerate() {
+                    for (i, value) in row.iter_mut().enumerate() {
+                        let x = (i + offset) as u32;
+                        let y = j as u32;
+                        let hash = x.wrapping_mul(0x9e37_79b9) ^ y.wrapping_mul(0x7f4a_7c15);
+                        *value = (hash.wrapping_mul(hash ^ 0x85eb_ca6b) >> 24) as u8;
+                    }
+                }
+                let frame = frame.freeze();
+                let expected = serial.prepare(&frame, idr);
+                let (shift, rows) = sliced.prepare_sliced(&frame, idr);
+                assert_eq!(shift, expected);
+                if width == 80 {
+                    assert!(rows.is_none());
+                    continue;
+                }
+                if offset == 32 {
+                    assert_eq!(shift, [128, 0]);
+                }
+                // Split the lower branch again, including the partial bottom
+                // macroblock in the last slice. Workers can finish out of order.
+                let (a, rest) = rows.unwrap().split_at(16);
+                let (b, c) = rest.split_at(64);
+                for part in [c, a, b] {
+                    part.fill(&frame.view());
+                }
+                assert_eq!(serial.grid, sliced.grid);
+                assert!(serial.current.data == sliced.current.data);
+                serial.commit();
+                sliced.commit();
             }
         }
     }

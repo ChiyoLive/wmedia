@@ -520,9 +520,20 @@ impl H264Encoder {
         } else {
             None
         };
-        // All slices and VBV retries use the same source pair.
-        let pan = self.pan.as_mut().map(|p| p.prepare(input, idr));
         let bands = replacement.as_mut().unwrap_or(&mut self.bands);
+        // All slices and VBV retries use the same source pair. Only the
+        // first trial builds the preview for the next picture.
+        let mut preview = None;
+        let pan = self.pan.as_mut().map(|p| {
+            if bands.len() > 1 && self.executor.supports_pair() {
+                debug_assert!(std::ptr::eq(coding_input, input));
+                let (shift, rows) = p.prepare_sliced(input, idr);
+                preview = rows;
+                shift
+            } else {
+                p.prepare(input, idr)
+            }
+        });
         let overhead = prefix.len() + 5 * bands.len();
         let limit = self.rate.payload_limit(overhead);
         let skip = self.tuning.vbv_skip.filter(|_| {
@@ -660,7 +671,7 @@ impl H264Encoder {
             };
             let trial = match prior {
                 Some(result) => result,
-                None => self.executor.encode(bands, plan, paired)?,
+                None => self.executor.encode(bands, plan, paired, preview.take())?,
             };
             prepare = false;
             // Escaping can only increase the payload. A complete set of

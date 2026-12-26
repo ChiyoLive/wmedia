@@ -3,6 +3,7 @@
 use crate::{
     CodingTools, Entropy, Error, Picture, References, Trial,
     headers::{AnchorGaps, Slice},
+    lookahead::PanRows,
     picture::PredictionWeight,
 };
 use std::borrow::Cow;
@@ -789,12 +790,28 @@ pub(super) struct Executor {
 // Always entered through pool.install. The leftmost failure or over-budget
 // trial wins regardless of which worker finishes first.
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-fn split_work(bands: &mut [Band], job: Plan<'_>, peer: Option<Plan<'_>>) -> Result<Trial, Error> {
+fn split_work(
+    bands: &mut [Band],
+    job: Plan<'_>,
+    peer: Option<Plan<'_>>,
+    preview: Option<PanRows<'_>>,
+) -> Result<Trial, Error> {
     if let [band] = bands {
+        if let Some(rows) = preview {
+            rows.fill(job.frame);
+        }
         return band.encode(job, peer);
     }
     let (a, b) = bands.split_at_mut(bands.len() / 2);
-    let (left, right) = rayon_core::join(|| split_work(a, job, peer), || split_work(b, job, peer));
+    // A balanced IDR can move the cut away from the middle row.
+    let (upper, lower) = preview.map_or((None, None), |rows| {
+        let (upper, lower) = rows.split_at(b[0].work.layout.top);
+        (Some(upper), Some(lower))
+    });
+    let (left, right) = rayon_core::join(
+        || split_work(a, job, peer, upper),
+        || split_work(b, job, peer, lower),
+    );
     Ok(merge(left?, right?))
 }
 
@@ -825,13 +842,15 @@ impl Executor {
         bands: &mut [Band],
         job: Plan<'_>,
         peer: Option<Plan<'_>>,
+        preview: Option<PanRows<'_>>,
     ) -> Result<Trial, Error> {
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         if (bands.len() > 1 || peer.is_some() || job.following_b.is_some())
             && let Some(pool) = &self.pool
         {
-            return pool.install(|| split_work(bands, job, peer));
+            return pool.install(|| split_work(bands, job, peer, preview));
         }
+        debug_assert!(preview.is_none());
         debug_assert!(job.following_b.is_none());
         let (first, others) = bands.split_first_mut().ok_or(Error::Internal)?;
         if others.is_empty() {
