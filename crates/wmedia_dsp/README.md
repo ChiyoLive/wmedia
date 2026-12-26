@@ -55,7 +55,11 @@ assert_eq!(dsp.luma_sad(block, block, [1, 2], Sampling::Full, 500), Some(0));
 
 ## Reconstruction in place
 
-`BlockFns` serves decoders, which predict and add residuals directly in the picture. `luma` and `chroma` interpolate a whole partition, `average`, `combine` and `scale` form bidirectional and weighted prediction, and `add_4x4`, `add_8x8` and `add_flat` add inverse transforms. `BlockFns::detect()` returns the AVX2 build where the CPU has it, and `BlockFns::scalar()` the portable one. For deblocking, use `luma_edge_offset` and `chroma_edge_offset` of `DspFns`, which take indexA and indexB separately.
+`BlockFns` serves decoders, which predict and add residuals directly in the picture. `luma` and `chroma` interpolate a whole partition, `average`, `combine` and `scale` form bidirectional and weighted prediction, and `add_4x4`, `add_8x8` and `add_flat` add inverse transforms.
+
+`BlockFns::detect()` selects AVX2 on x86-64 and NEON on little-endian AArch64 when available. Other processors use the portable kernels from `BlockFns::scalar()`. The SIMD prediction kernels share the encoder's interpolation filters. Even a 4-pixel luma partition takes a 21-column source window, with two rows above the block and three below. A chroma partition needs one extra source column and row. Only the chosen partition is written.
+
+For deblocking, use `luma_edge_offset` and `chroma_edge_offset` of `DspFns`, which take indexA and indexB separately. The AVX2 vertical filters transpose the validated columns and write the results back in groups, without assuming padding on the last row.
 
 For native differential tests and per-kernel benchmarks, run these commands from the workspace.
 

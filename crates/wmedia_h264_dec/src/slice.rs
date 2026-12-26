@@ -252,9 +252,19 @@ impl Slice {
         let weighting = match header.kind {
             _ if header.weights.is_some() => {
                 let weights = header.weights.clone().unwrap_or_default();
-                Weighting::Explicit {
-                    denominators: weights.denominators,
-                    lists: weights.lists,
+                let [luma, chroma] = weights.denominators.map(Weight::identity);
+                if weights
+                    .lists
+                    .iter()
+                    .flatten()
+                    .all(|&w| w == [luma, chroma, chroma])
+                {
+                    Weighting::Plain
+                } else {
+                    Weighting::Explicit {
+                        denominators: weights.denominators,
+                        lists: weights.lists,
+                    }
                 }
             }
             SliceKind::B if pps.weighted_b == WeightedB::Implicit => {

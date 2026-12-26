@@ -1,7 +1,7 @@
 //! Macroblock layer: turns the elements of a slice into motion, prediction
 //! modes and scaled coefficients. Nothing here touches samples.
 use crate::{
-    motion::{Field, Lists},
+    motion::{Field, Lists, Position},
     picture::MotionRows,
     slice::{Entropy, NO_SLOT, Slice, ZIGZAG_4X4, ZIGZAG_8X8, chroma_qp},
 };
@@ -132,7 +132,12 @@ pub(crate) struct Mb {
     /// Y, Cb and Cr.
     pub qp: [u8; 3],
     pub transform_8x8: bool,
-    /// Blocks with coefficients: 16 luma blocks in raster order, then 4 Cb
+    /// One rounded residual for a whole intra plane, folded into its predictor.
+    pub flat: [i16; 3],
+    /// The first coefficient array holds all sixteen rounded luma DC
+    /// residuals in raster order, with no other luma blocks following.
+    pub dc_grid: bool,
+    /// Blocks stored with coefficients: 16 luma blocks in raster order, then 4 Cb
     /// and 4 Cr. An 8×8 block sets all four bits.
     pub coded: u32,
     /// Those of them with more than the first coefficient.
@@ -175,15 +180,15 @@ pub(crate) struct Edge {
 
 /// The left and upper macroblock, if they belong to the slice.
 #[derive(Default)]
-pub(crate) struct Near {
-    pub left: Option<Edge>,
-    pub top: Option<Edge>,
+pub(crate) struct Near<'a> {
+    pub left: Option<&'a Edge>,
+    pub top: Option<&'a Edge>,
 }
 
-impl Near {
+impl Near<'_> {
     #[inline]
     pub fn edges(&self) -> [Option<&Edge>; 2] {
-        [self.left.as_ref(), self.top.as_ref()]
+        [self.left, self.top]
     }
 
     #[inline]
@@ -209,8 +214,13 @@ pub(crate) const RASTER: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 1
 pub(crate) struct Syntax {
     pub width: usize,
     pub height: usize,
+    /// Only two rows of syntax survive through the filter. References
+    /// to older rows use the motion and the pixels stored in the picture.
     pub mbs: Vec<Mb>,
+    pub lost: bool,
+    pub previous: Vec<Mb>,
     pub blocks: Vec<Coefficients>,
+    pub last_line: [Vec<u8>; 3],
     above: Vec<Edge>,
     left: Edge,
     field: Lists,
@@ -219,10 +229,30 @@ pub(crate) struct Syntax {
 impl Syntax {
     pub fn reset(&mut self, width: usize, height: usize) {
         (self.width, self.height) = (width, height);
-        self.mbs.clear();
-        self.mbs.resize(width * height, Mb::default());
+        for row in [&mut self.mbs, &mut self.previous] {
+            row.clear();
+            row.reserve(width);
+        }
         self.above.resize(width, Edge::default());
         self.blocks.clear();
+        self.lost = false;
+    }
+
+    pub fn next_row(&mut self) {
+        std::mem::swap(&mut self.previous, &mut self.mbs);
+        self.mbs.clear();
+        self.blocks.clear();
+        self.lost = false;
+    }
+
+    // Slices and macroblocks arrive in raster order. Only holes between
+    // them need initialising with the lost marker.
+    pub fn lost_until(&mut self, next: usize) {
+        debug_assert!(self.mbs.len() <= next);
+        if self.mbs.len() < next {
+            self.lost = true;
+            self.mbs.resize(next, Mb::default());
+        }
     }
 }
 
@@ -249,7 +279,7 @@ impl Cursor {
 struct Current<'a, E> {
     slice: &'a Slice,
     entropy: &'a mut E,
-    near: Near,
+    near: Near<'a>,
     mb: Mb,
     // Number of coefficients by block: luma in raster order, then Cb, Cr.
     counts: [u8; 24],
@@ -266,19 +296,17 @@ pub(crate) fn decode_row<E: Entropy>(
     syntax: &mut Syntax,
     motion: &mut MotionRows<'_>,
 ) -> Result<bool, Error> {
-    loop {
-        if cursor.mb >= syntax.mbs.len() {
-            return Err(Error::Range);
-        }
-        decode(slice, entropy, cursor, syntax, motion)?;
+    if cursor.mb >= syntax.width * syntax.height {
+        return Err(Error::Range);
+    }
+    for x in cursor.mb % syntax.width..syntax.width {
+        decode(slice, entropy, cursor, syntax, motion, x)?;
         cursor.mb += 1;
         if entropy.end()? {
             return Ok(true);
         }
-        if cursor.mb.is_multiple_of(syntax.width) {
-            return Ok(false);
-        }
     }
+    Ok(false)
 }
 
 fn decode<E: Entropy>(
@@ -287,37 +315,64 @@ fn decode<E: Entropy>(
     cursor: &mut Cursor,
     syntax: &mut Syntax,
     motion: &mut MotionRows<'_>,
+    x: usize,
 ) -> Result<(), Error> {
     let (at, width) = (cursor.mb, syntax.width);
-    let x = at % width;
     let mbs = &syntax.mbs;
-    let same =
-        |inside: bool, back: usize| inside && at >= back && mbs[at - back].slice == cursor.number;
-    // The order of the bits is that of the constants above.
+    // A slice is contiguous. Its start decides whether a neighbour
+    // is available, in the order left, top, top right, top left.
+    let before = at - slice.first_mb;
     let beside = [
-        same(x > 0, 1),
-        same(true, width),
-        same(x + 1 < width, width - 1),
-        same(x > 0, width + 1),
+        x > 0 && before > 0,
+        before >= width,
+        x + 1 < width && before >= width - 1,
+        x > 0 && before > width,
     ];
-    // Prediction from inter blocks can be forbidden to stop errors.
-    let usable = |inside: bool, back: usize| {
-        inside && (!slice.constrained_intra || mbs[at - back].kind.intra())
+    let near = Near {
+        left: beside[0].then_some(&syntax.left),
+        top: beside[1].then_some(&syntax.above[x]),
     };
-    let backs = [1, width, width.wrapping_sub(1), width + 1];
-    let available = (0..4).fold(0, |bits, i| {
-        bits | u8::from(usable(beside[i], backs[i])) << i
-    });
+    let position = Position { at, width, beside };
+    if slice.kind != SliceKind::I && entropy.skip(&near, slice.kind)? {
+        // P_Skip has a single reference. B_Skip derives its motion like
+        // B_Direct_16x16. Neither has a residual or coded differences.
+        let direct = slice.kind == SliceKind::B;
+        let qp = cursor.qp;
+        let [cb, cr] = slice.chroma_offsets.map(|o| chroma_qp(qp, o));
+        let mut mb = Mb {
+            kind: Kind::Inter,
+            slice: cursor.number,
+            qp: [qp, cb, cr],
+            ..Mb::default()
+        };
+        if direct {
+            mb.direct(slice, position, motion, &mut syntax.field)?;
+        } else {
+            let index = at - motion.first;
+            let v = position.predict(motion, 0, 0, true);
+            motion.references[index] = [[0; 4], [-1; 4]];
+            motion.slots[index] = [[slot(slice, 0, 0); 4], [NO_SLOT; 4]];
+            motion.vectors[0][index] = [v; 16];
+        }
+        let edge = Edge {
+            skip: true,
+            direct,
+            modes: [if slice.constrained_intra { -1 } else { 2 }; 4],
+            ..Edge::default()
+        };
+        syntax.above[x] = edge;
+        syntax.left = edge;
+        syntax.mbs.push(mb);
+        cursor.changed = false;
+        return Ok(());
+    }
+    let kind = entropy.mb_type(&near, slice.kind)?;
     let mut current = Current {
         slice,
         entropy,
-        near: Near {
-            left: beside[0].then_some(syntax.left),
-            top: beside[1].then_some(syntax.above[x]),
-        },
+        near,
         mb: Mb {
             slice: cursor.number,
-            available,
             blocks: syntax.blocks.len() as u32,
             ..Mb::default()
         },
@@ -327,60 +382,57 @@ fn decode<E: Entropy>(
     };
     let mut right = Edge::default();
     let mut bottom = Edge::default();
-    let skip = slice.kind != SliceKind::I && current.entropy.skip(&current.near, slice.kind)?;
-    let kind = if skip {
-        MbType::Inter(0)
-    } else {
-        current.entropy.mb_type(&current.near, slice.kind)?
-    };
     let mut changed = false;
     if let MbType::Inter(code) = kind {
         current.mb.kind = Kind::Inter;
-        let mut field = Field::new(
-            slice,
-            &mut syntax.field,
-            motion,
-            &current.near,
-            at,
-            width,
-            beside,
-        );
-        // Whether all blocks are large enough for the 8×8 transform.
-        let mut large = true;
-        let mut direct = false;
-        match (slice.kind, skip) {
-            (SliceKind::B, _) if code == 0 => {
-                current.mb.split = field.direct(at, None)?;
-                if current.mb.split == Split::Quarters && !slice.direct_8x8_inference {
-                    current.mb.quarters = [Split::Quarters; 4];
-                }
-                large = slice.direct_8x8_inference;
-                direct = true;
+        let b = slice.kind == SliceKind::B;
+        let direct = b && code == 0;
+        // Whether all partitions allow an 8×8 transform.
+        let large = if direct {
+            current
+                .mb
+                .direct(slice, position, motion, &mut syntax.field)?;
+            slice.direct_8x8_inference
+        } else if code == 0 || (b && code <= 3) {
+            let used = LISTS[usize::from(code.saturating_sub(1))];
+            current.whole(position, motion, used, &mut right, &mut bottom)?;
+            true
+        } else {
+            let mut field = Field::new(slice, &mut syntax.field, motion, &current.near, position);
+            let large = current.partitions(&mut field, code, at)?;
+            for list in 0..2 {
+                field.edges(list, &mut right, &mut bottom);
             }
-            (_, true) => field.skip(),
-            _ => large = current.partitions(&mut field, code, at)?,
-        }
-        for list in 0..2 {
-            field.edges(list, &mut right, &mut bottom);
-        }
-        field.store(motion, at);
-        if !skip {
-            current.pattern = current.entropy.pattern(&current.near, false)?;
-            if current.pattern & 15 != 0 && slice.transform_8x8 && large {
-                current.mb.transform_8x8 = current.entropy.transform_8x8(&current.near)?;
-            }
-            if current.pattern != 0 {
-                changed = current.quantizer(cursor)?;
-                current.scale_qp(cursor.qp);
-                current.residual(&mut syntax.blocks)?;
-            }
-        }
+            field.store(motion, at);
+            large
+        };
         for edge in [&mut right, &mut bottom] {
-            edge.skip = skip;
             edge.direct = direct;
+            edge.modes = [if slice.constrained_intra { -1 } else { 2 }; 4];
+        }
+        current.pattern = current.entropy.pattern(&current.near, false)?;
+        if current.pattern & 15 != 0 && slice.transform_8x8 && large {
+            current.mb.transform_8x8 = current.entropy.transform_8x8(&current.near)?;
+        }
+        if current.pattern != 0 {
+            changed = current.quantizer(cursor)?;
         }
         current.scale_qp(cursor.qp);
+        if current.pattern != 0 {
+            current.residual(&mut syntax.blocks)?;
+        }
     } else {
+        // Prediction from inter blocks can be forbidden to stop errors.
+        let intra = |i| match i {
+            0 => mbs[x - 1].kind.intra(),
+            1 => syntax.previous[x].kind.intra(),
+            2 => syntax.previous[x + 1].kind.intra(),
+            _ => syntax.previous[x - 1].kind.intra(),
+        };
+        current.mb.available = (0..4).fold(0, |bits, i| {
+            let usable = beside[i] && (!slice.constrained_intra || intra(i));
+            bits | u8::from(usable) << i
+        });
         motion.clear(at);
         changed = current.intra(kind, cursor, &mut syntax.blocks)?;
         for (edge, blocks) in [
@@ -397,24 +449,41 @@ fn decode<E: Entropy>(
         }
     }
     let c = &current;
-    for (edge, luma, chroma) in [
-        (&mut right, [3, 7, 11, 15], [1, 3]),
-        (&mut bottom, [12, 13, 14, 15], [2, 3]),
-    ] {
-        edge.transform_8x8 = c.mb.transform_8x8;
-        edge.pattern = c.pattern;
-        edge.dc = c.dc;
-        edge.luma = luma.map(|i| c.counts[i]);
-        edge.chroma = [16, 20].map(|first| chroma.map(|i| c.counts[first + i]));
-        if c.mb.kind == Kind::Inter {
-            edge.modes = [if slice.constrained_intra { -1 } else { 2 }; 4];
+    // Inter blocks without coefficients already have complete edges.
+    if c.mb.kind != Kind::Inter || c.pattern != 0 {
+        for (edge, luma, chroma) in [
+            (&mut right, [3, 7, 11, 15], [1, 3]),
+            (&mut bottom, [12, 13, 14, 15], [2, 3]),
+        ] {
+            edge.transform_8x8 = c.mb.transform_8x8;
+            edge.pattern = c.pattern;
+            edge.dc = c.dc;
+            edge.luma = luma.map(|i| c.counts[i]);
+            edge.chroma = [16, 20].map(|first| chroma.map(|i| c.counts[first + i]));
         }
     }
     cursor.changed = changed;
-    syntax.mbs[at] = current.mb;
+    debug_assert_eq!(x, syntax.mbs.len());
+    syntax.mbs.push(current.mb);
     syntax.left = right;
     syntax.above[x] = bottom;
     Ok(())
+}
+
+impl Mb {
+    fn direct(
+        &mut self,
+        slice: &Slice,
+        position: Position,
+        motion: &mut MotionRows<'_>,
+        field: &mut Lists,
+    ) -> Result<(), Error> {
+        self.split = field.direct.whole(slice, position, motion)?;
+        if self.split == Split::Quarters && !slice.direct_8x8_inference {
+            self.quarters = [Split::Quarters; 4];
+        }
+        Ok(())
+    }
 }
 
 impl<E: Entropy> Current<'_, E> {
@@ -501,16 +570,69 @@ impl<E: Entropy> Current<'_, E> {
         Ok(())
     }
 
+    // The reference indices of both lists precede either motion difference.
+    // Use the edges directly instead of expanding them to a field of blocks.
+    fn whole(
+        &mut self,
+        position: Position,
+        motion: &mut MotionRows<'_>,
+        used: [bool; 2],
+        right: &mut Edge,
+        bottom: &mut Edge,
+    ) -> Result<(), Error> {
+        let at = position.at - motion.first;
+        let mut references = [-1; 2];
+        for list in 0..2 {
+            if used[list] {
+                let active = self.slice.active[list];
+                let index = if active > 1 {
+                    let larger = self
+                        .near
+                        .edges()
+                        .map(|edge| edge.is_some_and(|e| e.larger[list][0]));
+                    self.read_reference(active, larger)?
+                } else {
+                    0
+                };
+                references[list] = index as i8;
+            }
+        }
+        for (list, index) in references.into_iter().enumerate() {
+            motion.references[at][list] = [index; 4];
+            motion.slots[at][list] = [slot(self.slice, list, index); 4];
+            if index < 0 {
+                continue;
+            }
+            let vector = position.predict(motion, list, index, false);
+            let [a, b] = self
+                .near
+                .edges()
+                .map(|e| e.map_or([0; 2], |e| e.differences[list][0]));
+            let delta = self.entropy.vector([a[0] + b[0], a[1] + b[1]])?;
+            let vector = [
+                vector[0].wrapping_add(delta[0]),
+                vector[1].wrapping_add(delta[1]),
+            ];
+            if E::CABAC {
+                let size = delta.map(|v| v.unsigned_abs().min(64) as u8);
+                for edge in [&mut *right, &mut *bottom] {
+                    edge.differences[list] = [size; 4];
+                    edge.larger[list] = [index > 0; 2];
+                }
+            }
+            motion.vectors[list][at] = [vector; 16];
+        }
+        Ok(())
+    }
+
     // Returns whether the 8×8 transform is possible.
     fn partitions(&mut self, field: &mut Field<'_>, code: u8, at: usize) -> Result<bool, Error> {
         let b = self.slice.kind == SliceKind::B;
         let (split, lists) = match (b, code) {
-            (false, 0) => (Split::Whole, [0; 2]),
             (false, 1) => (Split::Rows, [0; 2]),
             (false, 2) => (Split::Columns, [0; 2]),
             (false, 3) | (true, 22) => return self.quarters(field, at, true),
             (false, 4) => return self.quarters(field, at, false),
-            (true, 1..=3) => (Split::Whole, [usize::from(code - 1); 2]),
             (true, 4..=21) => {
                 let split = if code.is_multiple_of(2) {
                     Split::Rows
@@ -524,7 +646,6 @@ impl<E: Entropy> Current<'_, E> {
         self.mb.split = split;
         // Position and size in 4×4 blocks.
         let parts: &[[usize; 4]] = match split {
-            Split::Whole => &[[0, 0, 4, 4]],
             Split::Rows => &[[0, 0, 4, 2], [0, 2, 4, 2]],
             _ => &[[0, 0, 2, 4], [2, 0, 2, 4]],
         };
@@ -558,7 +679,11 @@ impl<E: Entropy> Current<'_, E> {
         if active <= 1 {
             return Ok(0);
         }
-        let index = self.entropy.reference(active, field.larger(list, at))?;
+        self.read_reference(active, field.larger(list, at))
+    }
+
+    fn read_reference(&mut self, active: u8, larger: [bool; 2]) -> Result<u8, Error> {
+        let index = self.entropy.reference(active, larger)?;
         if index >= active {
             return Err(Error::Range);
         }
@@ -601,7 +726,7 @@ impl<E: Entropy> Current<'_, E> {
         });
         let direct = types.map(|t| t.direct);
         if direct != [false; 4] {
-            field.direct(at, Some(direct))?;
+            field.direct(at, direct)?;
         }
         let origin = |i: usize| [i % 2, i / 2];
         let mut indices = [[-1i8; 4]; 2];
@@ -697,7 +822,7 @@ impl<E: Entropy> Current<'_, E> {
                 }
                 let at = usize::from(at);
                 let near = self.luma_near(at);
-                let mut block = [0; 16];
+                let block = blocks.push_mut([0; 16]);
                 let mut last = 0;
                 let count =
                     self.entropy
@@ -708,7 +833,9 @@ impl<E: Entropy> Current<'_, E> {
                         })?;
                 if count > 0 {
                     self.counts[at] = count;
-                    self.push(blocks, at, block, last > 0);
+                    self.coded(at, last > 0);
+                } else {
+                    blocks.pop();
                 }
             }
         }
@@ -719,10 +846,9 @@ impl<E: Entropy> Current<'_, E> {
     }
 
     #[inline]
-    fn push(&mut self, blocks: &mut Vec<Coefficients>, at: usize, block: [i16; 16], ac: bool) {
+    fn coded(&mut self, at: usize, ac: bool) {
         self.mb.coded |= 1 << at;
         self.mb.ac |= u32::from(ac) << at;
-        blocks.push(block);
     }
 
     fn block_8x8(
@@ -791,31 +917,47 @@ impl<E: Entropy> Current<'_, E> {
                 dc[usize::from(ZIGZAG_4X4[position & 15])] = level;
             })?;
         self.dc[0] = u8::from(count > 0);
+        if self.pattern & 15 == 0 && self.mb.luma_mode != 3 && count == u8::from(dc[0] != 0) {
+            // With only the first DC coefficient the Hadamard transform
+            // produces the same value in all sixteen 4×4 blocks.
+            let v = dc[0]
+                .wrapping_mul(scale[0].into())
+                .wrapping_shl(shift as u32);
+            self.mb.flat[0] = flat(v.wrapping_add(32) >> 6);
+            return Ok(());
+        }
         if count > 0 {
             dc = square_hadamard(dc).map(|v| {
                 let v = v.wrapping_mul(scale[0].into()).wrapping_shl(shift as u32);
                 v.wrapping_add(32) >> 6
             });
         }
+        if self.pattern & 15 == 0 {
+            // An Intra16x16 block without AC needs just one slot instead
+            // of one nearly empty array for each nonzero 4×4 block.
+            if count != 0 {
+                blocks.push(dc.map(flat));
+                self.mb.dc_grid = true;
+            }
+            return Ok(());
+        }
         for &at in &RASTER {
             let at = usize::from(at);
-            let mut block = [0; 16];
-            let mut ac = false;
-            if self.pattern & 15 != 0 {
-                let near = self.luma_near(at);
-                let count =
-                    self.entropy
-                        .block(BlockKind::Ac16, near, true, |position, level| {
-                            let position = (position + 1) & 15;
-                            block[usize::from(ZIGZAG_4X4[position])] =
-                                four(level, scale[position], shift);
-                        })?;
-                self.counts[at] = count;
-                ac = count > 0;
-            }
+            let block = blocks.push_mut([0; 16]);
+            let near = self.luma_near(at);
+            let count = self
+                .entropy
+                .block(BlockKind::Ac16, near, true, |position, level| {
+                    let position = (position + 1) & 15;
+                    block[usize::from(ZIGZAG_4X4[position])] = four(level, scale[position], shift);
+                })?;
+            self.counts[at] = count;
+            let ac = count > 0;
             if ac || dc[at] != 0 {
                 block[0] = dc[at] as i16;
-                self.push(blocks, at, block, ac);
+                self.coded(at, ac);
+            } else {
+                blocks.pop();
             }
         }
         Ok(())
@@ -843,11 +985,15 @@ impl<E: Entropy> Current<'_, E> {
             }
         }
         for (c, dc) in dc.into_iter().enumerate() {
+            if intra && self.pattern & 32 == 0 && self.mb.chroma_mode != 3 && dc == [dc[0]; 4] {
+                self.mb.flat[c + 1] = flat(dc[0]);
+                continue;
+            }
             let qp = usize::from(self.mb.qp[c + 1]);
             let scale = &scales[c][qp % 6];
             let first = 16 + 4 * c;
             for (i, dc) in dc.into_iter().enumerate() {
-                let mut block = [0; 16];
+                let block = blocks.push_mut([0; 16]);
                 let mut ac = false;
                 if self.pattern & 32 != 0 {
                     let [left, top] = self.near.edges();
@@ -878,12 +1024,19 @@ impl<E: Entropy> Current<'_, E> {
                 }
                 if ac || dc != 0 {
                     block[0] = dc as i16;
-                    self.push(blocks, first + i, block, ac);
+                    self.coded(first + i, ac);
+                } else {
+                    blocks.pop();
                 }
             }
         }
         Ok(())
     }
+}
+
+// As in BlockFns::add_flat, including wraparound for damaged input.
+fn flat(dc: i32) -> i16 {
+    (dc as i16).wrapping_add(32) >> 6
 }
 
 // Scaled coefficient of a 4×4 block.

@@ -247,8 +247,10 @@ impl Picture {
     pub fn has(&self, need: Need) -> bool {
         match need {
             Need::Lines(n) => {
+                // Even a window above the picture reads the first chroma
+                // line. Cr is published last, after Cb and luma.
                 self.plane(0).len() >= n * self.pool.layout.stride(0)
-                    && self.plane(2).len() >= n / 2 * self.pool.layout.stride(2)
+                    && self.plane(2).len() >= n.div_ceil(2) * self.pool.layout.stride(2)
             }
             Need::Motion(n) => self.motion.references.done().len() >= n,
         }
@@ -329,4 +331,26 @@ impl Picture {
         frame.damaged = damaged;
         Some(frame)
     }
+}
+
+#[test]
+fn prediction_above_the_picture_still_needs_the_first_chroma_line() {
+    let layout = Layout {
+        width: 1,
+        height: 2,
+    };
+    let pool = Pool::new(layout);
+    let (mut planes, motion) = pool.take();
+    let picture = Picture::new(&pool, &planes, &motion, vec![]);
+    // The writer publishes Y, Cb and Cr in order. A reader may run
+    // between any two of these stores.
+    assert!(picture.has(Need::Lines(0)));
+    planes[0].publish(12 * layout.stride(0));
+    assert!(!picture.has(Need::Lines(1)));
+    planes[1].publish(6 * layout.stride(1));
+    assert!(!picture.has(Need::Lines(1)));
+    planes[2].publish(6 * layout.stride(2));
+    assert!(picture.has(Need::Lines(1)));
+    assert!(picture.has(Need::Lines(12)));
+    assert!(!picture.has(Need::Lines(13)));
 }
