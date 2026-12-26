@@ -196,6 +196,8 @@ struct Read {
     scale: u32,
     /// In the movie, in microseconds.
     duration: u64,
+    /// In the track's own time base, including any preroll.
+    media_duration: u64,
     /// Duration and start in the media, u64::MAX for silence.
     edits: Vec<(u64, u64)>,
     /// Duration, offset and size.
@@ -238,6 +240,7 @@ fn index(moov: &[u8]) -> (u32, u64, Vec<Read>) {
             group: u16::from_be_bytes([tkhd[46], tkhd[47]]),
             scale: word(mdhd, 20),
             duration: long(tkhd, 28),
+            media_duration: long(mdhd, 24),
             edits,
             samples: (0..lengths.len())
                 .map(|i| (lengths[i], long(co64, 8 + 8 * i), word(stsz, 12 + 4 * i)))
@@ -304,9 +307,8 @@ impl Drop for Temp {
     }
 }
 
-/// What is heard are the samples `valid` of the source from `at` on, nothing
-/// before and nothing after. With silence before the track, FFmpeg 9.1 does
-/// not find the end within the last unit.
+/// Check silence before the start and the position and content of the sound.
+/// The tests for exact ends check FFmpeg's last unit separately.
 fn assert_heard(heard: &[f32], at: usize, source: &Sound, valid: std::ops::Range<i64>) {
     let wanted: Vec<f32> = (valid.start - source.first..valid.end - source.first)
         .map(|i| source.pcm[i as usize * source.channels])
