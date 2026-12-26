@@ -702,7 +702,7 @@ fn a_disposable_live_b_can_retry_at_qp_51_with_both_lists() {
         vbv_size: 24_000,
     };
     for pictures in [0, 2] {
-        for custom in [false, true] {
+        for (custom, extra_chroma_step) in [(false, 0), (true, 0), (false, 4)] {
             let mut config = H264Config::preset(EncodingMode::Live, rate);
             config.threads.pool = Some(threads(2));
             config.threads.pictures = Some(pictures);
@@ -715,14 +715,21 @@ fn a_disposable_live_b_can_retry_at_qp_51_with_both_lists() {
             let mut pool = FramePool::new(video, 9).unwrap();
             // A moving checkerboard in all three planes leaves a costly
             // chroma residual on the last disposable B at the highest QP.
-            for i in 0..9 {
+            let mut checkerboard = |i: usize| {
                 let mut f = pool.try_acquire().unwrap();
                 for k in 0..3 {
                     let (data, stride) = f.plane_mut(k).unwrap();
                     let shift = usize::from(k != 0);
+                    // Moving just the chroma farther on the last B makes
+                    // even the independent search fail to fit.
+                    let offset = if i == 7 && k != 0 {
+                        i + extra_chroma_step
+                    } else {
+                        i
+                    };
                     for (y, row) in data.chunks_mut(stride).take(96 >> shift).enumerate() {
                         for (x, sample) in row[..160 >> shift].iter_mut().enumerate() {
-                            *sample = if ((x + i) / 8 + y / 8) % 2 == 0 {
+                            *sample = if ((x + offset) / 8 + y / 8) % 2 == 0 {
                                 32
                             } else {
                                 224
@@ -735,14 +742,31 @@ fn a_disposable_live_b_can_retry_at_qp_51_with_both_lists() {
                     ticks: i as i64,
                     time_base: base(),
                 });
-                e.send(f).unwrap();
+                f
+            };
+            for i in 0..9 {
+                e.send(checkerboard(i)).unwrap();
             }
             e.finish().unwrap();
             let mut credit = 24_000;
             for i in 0..9 {
-                if custom && i == 8 {
-                    assert!(matches!(e.receive(), Err(Error::BufferExceeded)));
-                    assert_eq!(e.in_flight(), 1);
+                if (custom || extra_chroma_step != 0) && i == 8 {
+                    let qp = e.last_qp();
+                    for _ in 0..3 {
+                        assert!(matches!(e.receive(), Err(Error::BufferExceeded)));
+                        assert_eq!(e.in_flight(), 1);
+                        assert_eq!(e.last_qp(), qp);
+                    }
+                    e.reset().unwrap();
+                    assert_eq!(e.in_flight(), 0);
+                    assert!(e.last_qp().is_none());
+                    e.send(checkerboard(0)).unwrap();
+                    e.finish().unwrap();
+                    let Output::Ready(packet) = e.receive().unwrap() else {
+                        panic!()
+                    };
+                    assert!(packet.flags.random_access);
+                    assert!(matches!(e.receive(), Ok(Output::End)));
                     break;
                 }
                 let Output::Ready(packet) = e.receive().unwrap() else {
