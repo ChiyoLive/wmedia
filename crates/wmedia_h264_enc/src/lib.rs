@@ -588,18 +588,20 @@ impl H264Encoder {
         let pan = self.pan.as_mut().map(|p| {
             if bands.len() > 1 && self.executor.supports_pair() {
                 debug_assert!(std::ptr::eq(coding_input, input));
-                let (shift, rows) = p.prepare_sliced(input, idr);
+                let (estimate, rows) = p.prepare_sliced(input, idr);
                 preview = rows;
-                shift
+                estimate
             } else {
                 p.prepare(input, idr)
             }
         });
-        let pan = if self.allow_scroll && !idr && !dual {
-            pan.map(|shift| slices::Band::scroll(bands, &frame, shift))
-        } else {
-            pan
-        };
+        let pan = pan.map(|estimate| {
+            if self.allow_scroll && !idr && !dual {
+                slices::Band::scroll(bands, &frame, estimate)
+            } else {
+                estimate.shift
+            }
+        });
         let overhead = prefix.len() + 5 * bands.len();
         let limit = self.rate.payload_limit(overhead);
         let skip = self.tuning.vbv_skip.filter(|_| {

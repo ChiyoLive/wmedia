@@ -39,6 +39,24 @@ fn sample_points(
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PanEstimate {
+    /// Displacement from the current picture to its reference, in quarter-pels.
+    pub shift: [i32; 2],
+    /// Reduction in sampled error relative to zero motion, in units of 1/1024.
+    pub savings: u32,
+}
+
+impl PanEstimate {
+    fn from_preview((cells, savings): ([i8; 2], u32)) -> Self {
+        // One preview cell spans four luma pixels.
+        Self {
+            shift: cells.map(|v| i32::from(v) * 16),
+            savings,
+        }
+    }
+}
+
 /// Source previews for immediate High. Only a successfully coded picture
 /// advances the reference, including when an IDR replaces the previous GOP.
 #[derive(Default)]
@@ -80,22 +98,20 @@ impl Pan {
         true
     }
 
-    pub(crate) fn prepare(&mut self, frame: &Frame<Yuv420p>, idr: bool) -> [i32; 2] {
+    pub(crate) fn prepare(&mut self, frame: &Frame<Yuv420p>, idr: bool) -> PanEstimate {
         if !self.setup(frame) {
-            return [0; 2];
+            return PanEstimate::default();
         }
         self.current.load_spans(frame, &self.spans);
         if idr || self.previous.data.is_empty() {
-            return [0; 2];
+            return PanEstimate::default();
         }
-        // One preview cell is four luma pixels, or sixteen quarter-pels.
-        let (shift, _) = self.current.search_axis(
+        PanEstimate::from_preview(self.current.search_axis(
             &self.previous,
             &mut self.grid,
             pan_reach(self.current.stride),
             PAN_MARGIN,
-        );
-        shift.map(|v| i32::from(v) * 16)
+        ))
     }
 
     // Only the previous picture needs a complete search window. Read
@@ -104,9 +120,9 @@ impl Pan {
         &mut self,
         input: &Frame<Yuv420p>,
         idr: bool,
-    ) -> ([i32; 2], Option<PanRows<'_>>) {
+    ) -> (PanEstimate, Option<PanRows<'_>>) {
         if !self.setup(input) {
-            return ([0; 2], None);
+            return (PanEstimate::default(), None);
         }
         let frame = input.view();
         let width = frame.size().width.get() as usize;
@@ -114,11 +130,11 @@ impl Pan {
         self.current.rows = 0;
         let rows = self.current.add_rows(width, height, &self.spans);
         if idr || self.previous.data.is_empty() {
-            return ([0; 2], Some(rows));
+            return (PanEstimate::default(), Some(rows));
         }
         let plane = frame.plane(0).expect("I420 luma");
         let stride = self.previous.stride;
-        let (shift, _) =
+        let estimate =
             self.previous
                 .search_samples(&mut self.grid, pan_reach(stride), PAN_MARGIN, |pos| {
                     // The search margins keep this central 2x2 inside the
@@ -128,7 +144,7 @@ impl Pan {
                     let pair = |i: usize| u16::from(plane.data[i]) + u16::from(plane.data[i + 1]);
                     ((pair(start) + pair(start + plane.stride) + 2) >> 2) as u8
                 });
-        (shift.map(|v| i32::from(v) * 16), Some(rows))
+        (PanEstimate::from_preview(estimate), Some(rows))
     }
 
     pub(crate) fn commit(&mut self) {
@@ -1822,7 +1838,7 @@ mod tests {
             let mut frame = pool.try_acquire().unwrap();
             frame.plane_mut(0).unwrap().0.fill(255);
             let mut pan = Pan::default();
-            assert_eq!(pan.prepare(&frame.freeze(), true), [0; 2]);
+            assert_eq!(pan.prepare(&frame.freeze(), true), PanEstimate::default());
             let image = &pan.current;
             if width == 80 {
                 assert!(image.data.is_empty());
@@ -1870,14 +1886,20 @@ mod tests {
                 }
                 let frame = frame.freeze();
                 let expected = serial.prepare(&frame, idr);
-                let (shift, rows) = sliced.prepare_sliced(&frame, idr);
-                assert_eq!(shift, expected);
+                let (estimate, rows) = sliced.prepare_sliced(&frame, idr);
+                assert_eq!(estimate, expected);
                 if width == 80 {
                     assert!(rows.is_none());
                     continue;
                 }
                 if offset == 32 {
-                    assert_eq!(shift, [128, 0]);
+                    assert_eq!(estimate.shift, [128, 0]);
+                    // Some displaced samples fall on replicated edge pixels
+                    // when the rightmost macroblock is only two pixels wide.
+                    assert!((1..=1024).contains(&estimate.savings));
+                    if width == 82 {
+                        assert!(estimate.savings < 512);
+                    }
                 }
                 // Split the lower branch again, including the partial bottom
                 // macroblock in the last slice. Workers can finish out of order.
@@ -1913,16 +1935,22 @@ mod tests {
             f.freeze()
         };
         let mut pan = Pan::default();
-        assert_eq!(pan.prepare(&input(0), true), [0; 2]);
+        assert_eq!(pan.prepare(&input(0), true), PanEstimate::default());
         pan.commit();
         // Discard the first trial. The next one must still compare to shift 0.
-        assert_eq!(pan.prepare(&input(-24), false), [-384, 0]);
-        assert_eq!(pan.prepare(&input(32), false), [512, 0]);
+        assert_eq!(pan.prepare(&input(-24), false).shift, [-384, 0]);
+        assert_eq!(
+            pan.prepare(&input(32), false),
+            PanEstimate {
+                shift: [512, 0],
+                savings: 1024
+            }
+        );
         pan.commit();
-        assert_eq!(pan.prepare(&input(0), false), [-512, 0]);
-        assert_eq!(pan.prepare(&input(0), true), [0; 2]);
+        assert_eq!(pan.prepare(&input(0), false).shift, [-512, 0]);
+        assert_eq!(pan.prepare(&input(0), true), PanEstimate::default());
         pan.reset();
-        assert_eq!(pan.prepare(&input(0), false), [0; 2]);
+        assert_eq!(pan.prepare(&input(0), false), PanEstimate::default());
     }
 
     #[test]

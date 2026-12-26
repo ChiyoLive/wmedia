@@ -3,7 +3,7 @@
 use crate::{
     CodingTools, Entropy, Error, Picture, References, Trial,
     headers::{AnchorGaps, Slice},
-    lookahead::PanRows,
+    lookahead::{PanEstimate, PanRows},
     picture::PredictionWeight,
 };
 use std::borrow::Cow;
@@ -354,9 +354,11 @@ impl Band {
         )
     }
 
-    pub fn scroll(bands: &mut [Self], input: &FrameRef<'_, Yuv420p>, shift: [i32; 2]) -> [i32; 2] {
-        // Keep a supported horizontal pan, including its vertical component.
-        let delta = if shift == [0; 2] {
+    pub fn scroll(bands: &mut [Self], input: &FrameRef<'_, Yuv420p>, pan: PanEstimate) -> [i32; 2] {
+        // During a fast scroll a similar texture can win the short vertical
+        // range of the pan search. Keep a pan that halves the error. A
+        // weaker one yields only to a scroll saving more than 60%.
+        let delta = if pan.savings < 512 {
             Self::vertical_shift(bands, input)
         } else {
             0
@@ -367,7 +369,11 @@ impl Band {
         if delta != 0 || bands[0].reference.scroll_reach != 0 {
             Self::extend_scroll(bands, delta);
         }
-        if delta == 0 { shift } else { [0, 4 * delta] }
+        if delta == 0 {
+            pan.shift
+        } else {
+            [0, 4 * delta]
+        }
     }
 
     fn extend_scroll(bands: &mut [Self], delta: i32) {
@@ -1110,13 +1116,18 @@ fn vertical_scroll_uses_only_committed_rows_and_defers_to_an_existing_pan() {
         let frame = image.freeze();
         for _ in 0..2 {
             assert_eq!(
-                Band::scroll(&mut enc.bands, &frame.view(), [0; 2]),
+                Band::scroll(&mut enc.bands, &frame.view(), PanEstimate::default()),
                 [0, 4 * delta]
             );
             assert_eq!(luma(&enc.bands), reference);
         }
-        let pan = [480, 8];
-        assert_eq!(Band::scroll(&mut enc.bands, &frame.view(), pan), pan);
+        let shift = [480, 8];
+        let pan = |savings| PanEstimate { shift, savings };
+        assert_eq!(
+            Band::scroll(&mut enc.bands, &frame.view(), pan(511)),
+            if delta == 0 { shift } else { [0, 4 * delta] }
+        );
+        assert_eq!(Band::scroll(&mut enc.bands, &frame.view(), pan(512)), shift);
         assert!(enc.bands.iter().all(|b| b.reference.scroll_reach == 0));
         assert_eq!(luma(&enc.bands), reference);
     }
