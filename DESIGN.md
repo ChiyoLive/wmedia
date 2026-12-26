@@ -113,14 +113,16 @@ flowchart TD
 | `wmedia_h264_enc` | H.264 software encoder | core, dsp, h264 |
 | `wmedia_h264_dec` | H.264 software decoder for progressive 8-bit 4:2:0 | core, dsp, h264 |
 | `wmedia_h265` | H.265 bitstream reading: parameter sets, the part of slice headers that names references, `hvcC`, reference pictures and output order, and the decoding process without the part that decodes pictures | core, h264 |
+| `wmedia_vp9` | VP9 bitstream reading: superframes, uncompressed headers and what they inherit, reference pictures, and the decoding process without the part that decodes pictures | core, h264 |
+| `wmedia_av1` | AV1 bitstream reading: OBUs, `av1C`, sequence and picture headers, tiles, film grain parameters, reference pictures, and the decoding process without the part that decodes pictures | core, h264 |
 | `wmedia_vpx_dec` | VP8 and VP9 software decoders (planned) | core, dsp |
 | `wmedia_aac` | AAC stream description: AudioSpecificConfig, profiles, `esds` bytes and the codec type shared by encoders, decoders and containers | core |
 | `wmedia_format` | sans-IO containers and independent mappings for MP4, fMP4, FLV and later MKV and MPEG-TS | core, aac, h264 |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
 | `wmedia_audio` | AAC-LC encoder; later Opus, AAC decoding and resampling | core, aac |
-| `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265 |
+| `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | Feature-gated facade | core, other components optional |
-| `wmedia_bench` | Benchmark, quality and conformance harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc, h264_dec, h265, hw, aac, audio, format |
+| `wmedia_bench` | Benchmark, quality and conformance harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc, h264_dec, h265, vp9, av1, hw, aac, audio, format |
 
 The [downstream test crate](tests/external_codec) depends only on core. The [interoperability test](crates/wmedia_format/tests/interop.rs) writes synthetic samples to MP4 and fMP4 using an external mapping and checks retries, configuration changes and shared snapshots. The [recording test](crates/wmedia_format/tests/recording.rs) uses real H.264 and prepared AAC-LC for late joins, cancellation, audio offsets, configuration rejection and independent stopping (§11.2). It also checks playback of complete fragments after truncation.
 
@@ -489,11 +491,12 @@ Default to fMP4, emit the initialization segment early and commit complete fragm
 - Windows encoding: call NVENC directly. `probe` lists the adapters, driver version and supported limits so an application can build its UI. Opening an encoder checks again, because a probe cannot predict a full session limit. NVENC has its own configuration type and shares only packets, timing and color tags with the software encoder.
 - One NVENC binding serves interface versions 12.2, 13.0 and 13.1. The newest version that the driver has is used. A table records the first version of each setting, and an older session refuses the setting by name. Input is host memory, D3D11 textures, D3D12 resources or frames of the decoders, which stay in GPU memory. The [crate README](crates/wmedia_hw/README.md) lists the settings left out and why.
 - Windows decoding: H.264, HEVC, VP9 and AV1 through D3D12 or D3D11, with the same rules as NVENC. `probe` lists for each adapter and interface which codecs, bit depths and sizes it decodes. The application picks an interface, and an unsupported stream is an error. The library never tries the other one. D3D12 is the recommended choice, because it decodes on the device that renders, so a picture needs no copy, and a fence tells when it is ready.
-- H.264 and HEVC with 8 and 10 bits decode today, each with its own decoder type and the same settings. The others follow one by one. 10-bit frames are P010 textures, and HDR is not converted.
+- H.264 with 8 bits, and HEVC, VP9 and AV1 with 8 and 10 bits, all with 4:2:0 chroma. Each has its own decoder type and the same settings. 10-bit frames are P010 textures, and HDR is not converted.
 - `decode::Queue` in `wmedia_core` has what is the same for every format: pictures in work, display order, waiting and how damage spreads. A format crate adds syntax and reference management, and a backend decodes single pictures.
 - A decoded frame is a texture with the same time, size, color tags and damage flag as a frame in host memory. It returns to the decoder when the application drops it. The application sets how many it can hold, and beyond that `send` returns `Full`. Copying a frame to host memory is a separate call and never happens by itself.
 - Lost slices and pictures are always marked. Finding wrong data inside of a slice is an option that is off by default, because the driver's report costs speed and only Direct3D 12 has a useful one. Asking for it with Direct3D 11 is an error. The software decoder finds it at no cost and has no option.
-- Drivers cannot be trusted with everything they claim. NVIDIA's reports support for sizes up to 8192×8192 in D3D12, but the whole device is lost when such an H.264 decoder is opened, or an HEVC decoder below 144 or above 8192 pixels. Limits and stream features with this effect are refused before the driver sees them.
+- Drivers cannot be trusted with everything they claim. NVIDIA's reports support for sizes up to 8192×8192 in D3D12, but the whole device is lost when such an H.264 decoder is opened, an HEVC decoder below 144 or above 8192 pixels, or a VP9 or AV1 decoder below 128 or above 8192. Limits and stream features with this effect are refused before the driver sees them.
+- VP9 and AV1 can change the size with any picture. The textures then get the new size, and the decoder object stays, because NVIDIA's driver keeps the VP9 probabilities in it. AV1 frames always have their film grain, as the specification says. References have none, so Direct3D 12 needs a second texture for each of these frames.
 - Both interfaces take the same picture parameters, so parsing and reference management are shared and only submission and textures differ. VP8 stays in software, because NVIDIA's driver offers it in neither interface.
 - Never switch backends or change a setting silently. A missing driver, an old driver, an unsupported setting, a full session limit and a failure while encoding are distinct errors. The application decides what to do next.
 - wasm: WebCodecs (`VideoEncoder`/`VideoDecoder`/`AudioEncoder`).
@@ -523,7 +526,8 @@ Default to fMP4, emit the initialization segment early and commit complete fragm
 | libxaac (Ittiam) | Apache-2.0 | 2026-10 | AAC-LC tables, psychoacoustics, block switching, TNS |
 | libavc (Ittiam) | Apache-2.0 | 2026-12 | H.264 decoding with B pictures, CABAC and High profile |
 | libhevc (Ittiam) | Apache-2.0 | 2026-12 | HEVC headers and reference management for hardware decoding |
-| libvpx | BSD-3-Clause | 2026-12 | VP8 and VP9 decoding |
+| libvpx | BSD-3-Clause | 2026-12 | VP8 and VP9 decoding. Its test streams check the VP9 decoder |
+| libaom | BSD-2-Clause | 2026-12 | Its test streams check the AV1 decoder |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM demuxing |
 | nv-codec-headers | MIT (per header) | 13.1.15.0 / 2026-12 | NVENC API definitions, translated to Rust |
 | libopus (xiph/opus) | BSD-3-Clause | 2026-12 | Opus encoding and decoding. Its executable is the quality control |

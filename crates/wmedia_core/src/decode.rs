@@ -22,15 +22,16 @@ pub trait Backend {
     /// Failures of the backend and of the stream.
     type Error;
 
-    /// Whether there is memory for one more picture. A limit has to leave room
+    /// For how many more pictures there is memory. A limit has to leave room
     /// for all references, the pictures that wait for display and those in
     /// work, so that only the application can use it up.
-    fn has_room(&self) -> bool {
-        true
+    fn room(&self) -> usize {
+        usize::MAX
     }
 
-    /// Block until the application returns memory or the time is over.
-    fn wait_for_room(&self, _limit: Duration) -> bool {
+    /// Block until the application has returned enough memory for so many
+    /// pictures or the time is over.
+    fn wait_for_room(&self, _pictures: usize, _limit: Duration) -> bool {
         true
     }
 
@@ -92,8 +93,23 @@ pub struct Decoded<P> {
 struct Stored<P> {
     picture: P,
     info: Info,
-    // Set before the picture leaves the decoder.
-    damaged: AtomicBool,
+    damage: Damage,
+}
+
+/// Whether a picture is damaged, without its memory. It is known before the
+/// picture leaves the decoder.
+#[derive(Clone, Default)]
+pub struct Damage(Arc<AtomicBool>);
+
+impl Damage {
+    /// For state that came from no picture of the queue.
+    pub fn new(damaged: bool) -> Self {
+        Self(Arc::new(damaged.into()))
+    }
+
+    fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 /// A picture that a [Queue] knows. Clones refer to the same one.
@@ -111,8 +127,13 @@ impl<P> Handle<P> {
         &self.0.picture
     }
 
+    /// The damage of the picture, for later ones that continue its state.
+    pub fn damage(&self) -> Damage {
+        self.0.damage.clone()
+    }
+
     fn is_damaged(&self) -> bool {
-        self.0.damaged.load(Ordering::Relaxed)
+        self.0.damage.get()
     }
 }
 
@@ -122,6 +143,9 @@ pub struct Work<P> {
     pub info: Info,
     /// Pictures that the slices refer to, with their IDs.
     pub references: Vec<(u32, Handle<P>)>,
+    /// Damage of the pictures whose state this one continues, such as
+    /// probabilities. It needs the state even if it uses no samples of them.
+    pub history: Vec<Damage>,
     /// A slice was not usable.
     pub damaged: bool,
     /// The stream promises right pictures from a later one on, although this
@@ -135,6 +159,7 @@ pub struct Work<P> {
 struct Running<P> {
     picture: Handle<P>,
     references: Vec<(u32, Handle<P>)>,
+    history: Vec<Damage>,
     damaged: bool,
     recovers: bool,
     recovered: bool,
@@ -144,8 +169,11 @@ struct Running<P> {
 pub struct Queue<P> {
     // Pictures that may be incomplete at once.
     depth: usize,
+    // Pictures that a packet can have.
+    burst: usize,
     running: VecDeque<Running<P>>,
-    ready: VecDeque<Handle<P>>,
+    // With the time to show them.
+    ready: VecDeque<(Handle<P>, Option<Timestamp>)>,
     // The damage of older pictures will be repaired.
     recovering: bool,
     finished: bool,
@@ -155,8 +183,15 @@ impl<P: Clone> Queue<P> {
     /// Decode up to `depth` pictures at once. With zero each one is complete
     /// before the next.
     pub fn new(depth: usize) -> Self {
+        Self::with_burst(depth, 1)
+    }
+
+    /// As [new](Self::new), for formats with up to `burst` pictures in a
+    /// packet.
+    pub fn with_burst(depth: usize, burst: usize) -> Self {
         Self {
             depth,
+            burst,
             running: VecDeque::new(),
             ready: VecDeque::new(),
             recovering: false,
@@ -167,7 +202,12 @@ impl<P: Clone> Queue<P> {
     /// Whether the decoder can take another packet now.
     pub fn accepts(&mut self, backend: &impl Backend<Picture = P>) -> bool {
         self.settle(backend);
-        self.ready.len() <= self.depth && !self.busy(backend) && backend.has_room()
+        self.ready.len() <= self.depth && !self.busy(backend) && self.has_room(backend)
+    }
+
+    // Whether there is memory for a whole packet.
+    fn has_room(&self, backend: &impl Backend<Picture = P>) -> bool {
+        backend.room() >= self.burst
     }
 
     /// The next picture in display order.
@@ -176,10 +216,10 @@ impl<P: Clone> Queue<P> {
         if self.pending(backend).is_some() {
             return Output::Pending;
         }
-        let Some(next) = self.ready.pop_front() else {
+        let Some((next, pts)) = self.ready.pop_front() else {
             return if self.finished {
                 Output::End
-            } else if backend.has_room() {
+            } else if self.has_room(backend) {
                 Output::NeedInput
             } else {
                 Output::Pending
@@ -192,7 +232,7 @@ impl<P: Clone> Queue<P> {
         }
         Output::Ready(Decoded {
             picture: next.picture().clone(),
-            info: next.0.info,
+            info: Info { pts, ..next.0.info },
             damaged: next.is_damaged(),
         })
     }
@@ -205,7 +245,8 @@ impl<P: Clone> Queue<P> {
         work: Work<P>,
     ) -> Result<Option<Handle<P>>, B::Error> {
         // Only a damaged packet can have more pictures than there is room for.
-        while self.busy(backend) || !backend.has_room() {
+        let most = self.depth.max(1) + self.burst - 1;
+        while self.incomplete(backend) >= most || backend.room() == 0 {
             if self.running.is_empty() {
                 return Ok(None);
             }
@@ -214,11 +255,12 @@ impl<P: Clone> Queue<P> {
         let picture = Handle(Arc::new(Stored {
             picture: backend.submit()?,
             info: work.info,
-            damaged: AtomicBool::new(false),
+            damage: Damage::default(),
         }));
         self.running.push_back(Running {
             picture: picture.clone(),
             references: work.references,
+            history: work.history,
             damaged: work.damaged,
             recovers: work.recovers,
             recovered: work.recovered,
@@ -228,7 +270,13 @@ impl<P: Clone> Queue<P> {
 
     /// Add the next picture in display order.
     pub fn show(&mut self, picture: Handle<P>) {
-        self.ready.push_back(picture);
+        let pts = picture.0.info.pts;
+        self.show_at(picture, pts);
+    }
+
+    /// As [show](Self::show), for a picture from an earlier packet.
+    pub fn show_at(&mut self, picture: Handle<P>, pts: Option<Timestamp>) {
+        self.ready.push_back((picture, pts));
     }
 
     /// No more pictures follow.
@@ -266,11 +314,11 @@ impl<P: Clone> Queue<P> {
         if !self.ready.is_empty() {
             return true;
         }
-        if self.finished || backend.has_room() {
+        if self.finished || self.has_room(backend) {
             return false;
         }
         // Receiving lets go of what complete pictures refer to.
-        !self.running.is_empty() || backend.wait_for_room(left())
+        !self.running.is_empty() || backend.wait_for_room(self.burst, left())
     }
 
     // Let go of what complete pictures refer to.
@@ -303,19 +351,25 @@ impl<P: Clone> Queue<P> {
             // because decoding began in the middle of the stream.
             damaged |= outcome.missing
                 || outcome.unknown && self.recovering
+                || running.history.iter().any(Damage::get)
                 || running
                     .references
                     .iter()
                     .any(|(id, picture)| picture.is_damaged() && outcome.used.contains(id));
         }
-        running.picture.0.damaged.store(damaged, Ordering::Relaxed);
+        let known = &running.picture.0.damage.0;
+        known.store(damaged, Ordering::Relaxed);
     }
 
     // As many pictures are incomplete as there may be.
     fn busy(&self, backend: &impl Backend<Picture = P>) -> bool {
+        self.incomplete(backend) >= self.depth.max(1)
+    }
+
+    fn incomplete(&self, backend: &impl Backend<Picture = P>) -> usize {
         let running = self.running.iter();
         let incomplete = running.filter(|r| !backend.is_complete(r.picture.picture()));
-        incomplete.count() >= self.depth.max(1)
+        incomplete.count()
     }
 
     fn position(&self, picture: &Handle<P>) -> Option<usize> {
@@ -327,8 +381,8 @@ impl<P: Clone> Queue<P> {
     fn pending(&self, backend: &impl Backend<Picture = P>) -> Option<&P> {
         let blocking = match self.ready.front() {
             // Damage passes from picture to picture in decoding order.
-            Some(next) => self.position(next).map_or(0, |at| at + 1),
-            None if self.busy(backend) || !backend.has_room() => self.running.len(),
+            Some((next, _)) => self.position(next).map_or(0, |at| at + 1),
+            None if self.busy(backend) || !self.has_room(backend) => self.running.len(),
             None => 0,
         };
         let running = self.running.iter().take(blocking);

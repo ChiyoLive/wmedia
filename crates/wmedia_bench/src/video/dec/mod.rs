@@ -1,10 +1,14 @@
 //! Decoder driver for every format, and one module per format.
 //!
 //! `tools/bench.py video dec` runs these commands and measures the process.
+pub mod av1;
 #[cfg(all(windows, target_pointer_width = "64"))]
 pub(super) mod gpu;
 pub mod h264;
 pub mod h265;
+#[cfg(all(windows, target_pointer_width = "64"))]
+pub(crate) mod ivf;
+pub mod vp9;
 
 use super::percentile;
 use crate::Result;

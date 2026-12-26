@@ -1,0 +1,43 @@
+# VP9 decoder on a GPU
+
+The decoder of [`wmedia_hw`](../../../../wmedia_hw/README.md#vp9) for 4:2:0 chroma with 8 and 10 bits. There is none in software yet. Measured with [`bench.py video dec vp9`](../../../README.md#follow-the-decoders) on the [speed stream](../../../datasets/README.md#encoded-streams).
+
+## Latest record
+
+2026-12-26, commit 105dd99, RTX 3060 with driver 610.88, Ryzen 7 3700X, Windows 11, FFmpeg 9.1 with the same interface, median of five rounds for Direct3D 12 and nine for Direct3D 11. The first value is wmedia, the second FFmpeg. Pictures stay in GPU memory. Speed and CPU time are [without the time to start](../../../README.md#follow-the-decoders).
+
+| Stream | Backend | fps, wmedia / FFmpeg | Ratio | CPU ms per frame | Memory MiB | Delay in packets | Latency p95 / p99 ms | Live latency p50 / p95 / p99 ms | Copy to memory p50 / p95 ms | First frame ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| train-40m | d3d12 | 524 / 521 | 101% | 0.33 / 0.28 | 92 / 97 | 3 | 9.9 / 12.4 | 2.9 / 8.1 / 12.8 | 1.2 / 1.9 | 84 |
+| train-40m | d3d11 | 586 / 588 | 100% | 0.45 / 1.3 | 162 / 133 | 3 | 8.8 / 11.3 | 2.9 / 6.8 / 18.3 | 1.2 / 2.4 | 34 |
+
+- **Speed.** The same as FFmpeg through each interface. Both programs are about 12% faster with Direct3D 11.
+- **Three to five rounds can be too few for Direct3D 11.** With five the CPU time per picture came out negative, as for [AV1](av1.md#latest-record), and the measurement stopped. It worked with `--rounds 9`.
+- The only stream has 263 pictures of 1080p with 8 bits at 41 Mbps. 4K and 10 bits have not been timed, because no such stream with a clear license was found.
+
+## Correctness
+
+2026-12-26, RTX 3060 with driver 610.88. Of the 314 streams of libvpx 233 match in every sample through Direct3D 12 and Direct3D 11, and so does the speed stream. The other 81 are refused:
+
+| Streams | Reason |
+|---|---|
+| 71 | A side has fewer than 128 pixels. Five of them become that small only in the middle |
+| 9 | 4:2:2, 4:4:0 or 4:4:4 |
+| 1 | 12 bits |
+
+The only stream with 10 bits and 4:2:0 is too small for the GPU. Two others were made with FFmpeg and libvpx from a clip with 10 bits, 150 pictures of 1280×720 and 40 of 854×480 with two columns of tiles. Both match what libvpx decodes.
+
+Damaged copies of all streams with one seed neither crash nor hang, and the device stays alive.
+
+## What the driver does not tell
+
+- **The state is in the decoder.** VP9 passes probabilities, a map of segments and motion vectors from picture to picture. DXVA has no field for them. NVIDIA's driver keeps them in the decoder of Direct3D 11 and in the decoder heap of Direct3D 12. A new one after a change of the size begins with the default probabilities, and all following pictures are wrong.
+- **One heap for all pictures.** For Direct3D 12 the driver does not declare that the size may change without a keyframe. A call with references of different heaps then fails. With a single heap for the largest size it works, and all streams that change the size match.
+- **Memory.** A heap or decoder for 4096×4096 takes about 10 MiB more than one for 1080p, and for 8192×8192 about 42 MiB more. The library starts with the first and only takes the second if a side is longer.
+- **Order of the references.** DXVA lets the reference map have any order. The driver takes the coded sizes of the three references from the first three places of the map. If they are elsewhere and have different sizes, the prediction is scaled wrongly. The library puts the references first.
+- **Odd sizes.** Textures with chroma need even sizes, so a picture of 1079 rows has a texture with 1080.
+- **Limits.** As for H.265, Direct3D 12 claims all sizes. The library uses what Direct3D 11 reports, 128 to 8192 pixels.
+
+## For later
+
+- In a stream with spatial layers the size changes with every picture. Each time the textures are created anew, although the last sizes come back at once.

@@ -31,6 +31,8 @@ rayon-core = { version = "1.13", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 wmedia_h265.workspace = true
+wmedia_vp9.workspace = true
+wmedia_av1.workspace = true
 wmedia_hw.workspace = true
 
 [[example]]

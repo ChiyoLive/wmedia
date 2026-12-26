@@ -20,6 +20,7 @@ Changes that break commands, file formats or measuring rules of this harness. It
 - Raw video uses the locked frame count and exact rate. Configure the worker count and slice count separately. Repeating raw input in the Rust driver requires `--repeat-input`. The BD-rate driver prints full precision.
 - Version 2 records go into `history.csv` with a run ID, build, reference, executable hashes and protocol. Version 1 `results.csv` files remain readable and unchanged. Reports can combine independent files of the same schema with repeated `--results`. Start a new series when the settings differ.
 - New component `video dec h265` and new command `wmedia_bench dec h265` for the decoders on a GPU, and the codec `h265` in `av.dec.csv` with 150 streams. The protocol of a decoder record starts with the codec.
+- New components `video dec vp9` and `video dec av1` with the commands `wmedia_bench dec vp9` and `dec av1`, and the codecs `vp9` and `av1` in `av.dec.csv` with 315 and 245 streams. The prepared streams are IVF files. New providers `libvpx`, `libaom` and `jellyfin-test`.
 - `streams.py` takes an MD5 file as the right output of a stream. New provider `itu-hevc` and new value `picture_size` of `needs`.
 
 ## 2026-12-26

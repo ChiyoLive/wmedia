@@ -4,23 +4,27 @@
 //! Acceleration) and work with the GPUs of all vendors. [probe] tells what
 //! each adapter decodes. The application picks a device, and nothing here
 //! falls back to another one.
+mod av1;
 mod d3d11;
 mod d3d12;
 mod data;
 mod h264;
 mod h265;
 mod surface;
+mod vp9;
 
 use crate::d3d::{self, Adapter, Device, Interface};
 use std::{fmt, sync::Arc, task::Waker, time::Duration};
 use surface::{Picture, Pool, Slot};
 use windows::{Win32::Graphics::Dxgi::Common::DXGI_FORMAT, core::GUID};
+use wmedia_av1::{Av1, Av1Record};
 use wmedia_core::{
     Codec as _, Decoder, Listener, Output, Packet, Session, StreamDesc, SubmitError, Video,
     decode::Decoded,
 };
 use wmedia_h264::H264;
 use wmedia_h265::H265;
+use wmedia_vp9::Vp9;
 
 /// Pictures that the device works on at once.
 const DEPTH: usize = 4;
@@ -68,6 +72,10 @@ pub enum Feature {
     H264(wmedia_h264::Feature),
     /// Part of H.265.
     H265(wmedia_h265::Feature),
+    /// Part of VP9.
+    Vp9(wmedia_vp9::Feature),
+    /// Part of AV1.
+    Av1(wmedia_av1::Feature),
 }
 
 impl fmt::Display for Feature {
@@ -75,6 +83,8 @@ impl fmt::Display for Feature {
         match self {
             Self::H264(feature) => feature.fmt(f),
             Self::H265(feature) => feature.fmt(f),
+            Self::Vp9(feature) => feature.fmt(f),
+            Self::Av1(feature) => feature.fmt(f),
         }
     }
 }
@@ -129,6 +139,25 @@ impl From<wmedia_h265::Error> for Error {
     }
 }
 
+impl From<wmedia_vp9::Error> for Error {
+    fn from(error: wmedia_vp9::Error) -> Self {
+        match error {
+            wmedia_vp9::Error::Unsupported(feature) => Self::Unsupported(Feature::Vp9(feature)),
+            _ => Self::InvalidConfiguration,
+        }
+    }
+}
+
+impl From<wmedia_av1::Error> for Error {
+    fn from(error: wmedia_av1::Error) -> Self {
+        match error {
+            wmedia_av1::Error::Unsupported(feature) => Self::Unsupported(Feature::Av1(feature)),
+            wmedia_av1::Error::MissingSequence => Self::MissingParameterSet,
+            _ => Self::InvalidConfiguration,
+        }
+    }
+}
+
 /// A kind of video that a GPU can have a decoder for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -140,6 +169,16 @@ pub enum Format {
     /// H.265 with 10 bits per sample and 4:2:0 chroma, as in the profile
     /// Main 10.
     H265TenBit,
+    /// VP9 with 8 bits per sample and 4:2:0 chroma, as in profile 0.
+    Vp9,
+    /// VP9 with 10 bits per sample and 4:2:0 chroma, as in profile 2.
+    Vp9TenBit,
+    /// AV1 with 8 bits per sample and 4:2:0 chroma or none, as in the profile
+    /// Main.
+    Av1,
+    /// AV1 with 10 bits per sample and 4:2:0 chroma or none, as in the profile
+    /// Main.
+    Av1TenBit,
 }
 
 /// An adapter with one version of Direct3D and what it decodes.
@@ -155,6 +194,14 @@ pub struct Gpu {
     pub h265: Result<Capabilities, Error>,
     /// See [Format::H265TenBit].
     pub h265_ten_bit: Result<Capabilities, Error>,
+    /// See [Format::Vp9].
+    pub vp9: Result<Capabilities, Error>,
+    /// See [Format::Vp9TenBit].
+    pub vp9_ten_bit: Result<Capabilities, Error>,
+    /// See [Format::Av1].
+    pub av1: Result<Capabilities, Error>,
+    /// See [Format::Av1TenBit].
+    pub av1_ten_bit: Result<Capabilities, Error>,
 }
 
 /// What a decoder can do.
@@ -182,6 +229,10 @@ pub fn probe() -> Result<Vec<Gpu>, Error> {
                 h264: ask(Format::H264),
                 h265: ask(Format::H265),
                 h265_ten_bit: ask(Format::H265TenBit),
+                vp9: ask(Format::Vp9),
+                vp9_ten_bit: ask(Format::Vp9TenBit),
+                av1: ask(Format::Av1),
+                av1_ten_bit: ask(Format::Av1TenBit),
             });
         }
     }
@@ -207,6 +258,10 @@ pub fn capabilities(device: &Device, format: Format) -> Result<Capabilities, Err
             Format::H264 => h264::supports(device, size),
             Format::H265 => h265::supports(device, 8, size),
             Format::H265TenBit => h265::supports(device, 10, size),
+            Format::Vp9 => vp9::supports(device, 8, size),
+            Format::Vp9TenBit => vp9::supports(device, 10, size),
+            Format::Av1 => av1::supports(device, 8, size),
+            Format::Av1TenBit => av1::supports(device, 10, size),
         };
         match supported {
             Ok(()) => {
@@ -240,8 +295,8 @@ fn supports(
 
 /// Whether the device decodes this stream, as far as its description tells.
 ///
-/// Without parameter sets in the description, as in raw streams, this returns
-/// [MissingParameterSet](Error::MissingParameterSet).
+/// Without parameter sets in the description, as in raw streams and always in
+/// VP9, this returns [MissingParameterSet](Error::MissingParameterSet).
 pub fn check(device: &Device, stream: &StreamDesc<Video>) -> Result<(), Error> {
     let mut any = false;
     if stream.codec.codec == H264::ID {
@@ -260,7 +315,13 @@ pub fn check(device: &Device, stream: &StreamDesc<Video>) -> Result<(), Error> {
             h265::check(device, sps)?;
             any = true;
         }
-    } else {
+    } else if stream.codec.codec == Av1::ID {
+        let record = stream.codec.init_data.clone();
+        any = !record.is_empty();
+        if any {
+            av1::check(device, &Av1Record::read(record)?.sequence)?;
+        }
+    } else if stream.codec.codec != Vp9::ID {
         return Err(Error::NoDecoder);
     }
     if any {
@@ -278,6 +339,24 @@ struct Request<'a> {
     matrices: &'a [u8],
     slices: &'a [u8],
     bitstream: &'a [u8],
+    /// The output has film grain, which references must not have.
+    grain: bool,
+    /// Blocks can copy from the picture itself.
+    copies: bool,
+}
+
+/// The textures of a stream.
+#[derive(Clone, Copy)]
+struct Layout {
+    profile: GUID,
+    format: DXGI_FORMAT,
+    size: [u32; 2],
+    /// Most references of a picture.
+    references: usize,
+    slots: usize,
+    /// Pictures can have references of another size. The driver keeps state
+    /// between them, so the decoder is made for this size and stays.
+    largest: Option<[u32; 2]>,
 }
 
 /// Memory for the next picture.
@@ -316,21 +395,14 @@ impl Engine {
         })
     }
 
-    fn configure(
-        &mut self,
-        profile: GUID,
-        format: DXGI_FORMAT,
-        size: [u32; 2],
-        references: usize,
-        slots: usize,
-    ) -> Result<(), Error> {
+    fn configure(&mut self, layout: Layout) -> Result<(), Error> {
         let result = match &mut self.submission {
-            Submission::D3d11(engine) => engine.configure(profile, format, size, slots),
-            Submission::D3d12(engine) => engine.configure(profile, format, size, references, slots),
+            Submission::D3d11(engine) => engine.configure(layout),
+            Submission::D3d12(engine) => engine.configure(layout),
         };
         self.checked(result)?;
         // Frames that the application still holds belong to the old pool.
-        self.pool = Pool::new(slots, self.listener.clone());
+        self.pool = Pool::new(layout.slots, self.listener.clone());
         Ok(())
     }
 
@@ -339,8 +411,8 @@ impl Engine {
     fn target(&self, taken: impl Fn(&u8) -> bool) -> Result<Target, Error> {
         let slot = self.pool.take().ok_or(d3d::Error::Lost)?;
         let entry = match &self.submission {
-            Submission::D3d11(_) => slot.index as u8,
-            Submission::D3d12(_) => (0..=16).find(|e| !taken(e)).unwrap_or(16),
+            Submission::D3d11(engine) if engine.is_array() => slot.index as u8,
+            _ => (0..=16).find(|e| !taken(e)).unwrap_or(16),
         };
         Ok(Target { slot, entry })
     }
@@ -355,7 +427,9 @@ impl Engine {
 
     fn decode(&mut self, target: Target, request: &Request<'_>) -> Result<Picture, Error> {
         let result = match &mut self.submission {
-            Submission::D3d11(engine) => engine.decode(target.slot, request, &self.listener),
+            Submission::D3d11(engine) => {
+                engine.decode(target.slot, target.entry, request, &self.listener)
+            }
             Submission::D3d12(engine) => {
                 engine.decode(target.slot, target.entry, request, &self.listener)
             }
@@ -477,6 +551,26 @@ decoder! {
     /// [P010](wmedia_core::PixelFormat::P010). HDR is not converted. The
     /// [color](d3d::Frame::color) of a frame tells how to show it.
     H265Decoder, h265, wmedia_h265, [H265, H265TenBit]
+}
+
+decoder! {
+    /// VP9 decoder on a GPU for video with 4:2:0 chroma.
+    ///
+    /// The frames of video with 8 bits per sample have the format
+    /// [Nv12](wmedia_core::PixelFormat::Nv12), those with 10 bits
+    /// [P010](wmedia_core::PixelFormat::P010). The size can change with any
+    /// frame. A packet gives at most one frame.
+    Vp9Decoder, vp9, wmedia_vp9, [Vp9, Vp9TenBit]
+}
+
+decoder! {
+    /// AV1 decoder on a GPU for video with 4:2:0 chroma or without chroma.
+    ///
+    /// The frames of video with 8 bits per sample have the format
+    /// [Nv12](wmedia_core::PixelFormat::Nv12), those with 10 bits
+    /// [P010](wmedia_core::PixelFormat::P010). The size can change with any
+    /// frame. The GPU adds film grain if the video has it.
+    Av1Decoder, av1, wmedia_av1, [Av1, Av1TenBit]
 }
 
 fn open(device: Device, config: DecoderConfig, formats: &[Format]) -> Result<Engine, Error> {

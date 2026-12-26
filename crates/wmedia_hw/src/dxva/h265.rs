@@ -3,8 +3,8 @@
 //! Direct3D 11 and 12 take the same three structures of `dxva.h`. They have no
 //! padding, so they are written field by field.
 use super::{
-    DEPTH, Device, Engine, Error, Request,
-    data::{Fields, Slices},
+    DEPTH, Device, Engine, Error, Layout, Request,
+    data::{Fields, Slices, flags},
     surface::Picture,
 };
 use std::{sync::Arc, time::Duration};
@@ -154,6 +154,8 @@ impl Hardware {
                 matrices: &matrices,
                 slices: &self.slices.control,
                 bitstream: &self.slices.bitstream,
+                grain: false,
+                copies: false,
             },
         )?;
         picture.missing = self.missing;
@@ -176,8 +178,14 @@ impl Backend for Hardware {
         let slots = shape.buffered + 2 * DEPTH + 1 + self.frames;
         let references = (shape.buffered - 1).max(1);
         let (profile, format) = kind(shape.bit_depth);
-        self.engine
-            .configure(profile, format, shape.size, references, slots)?;
+        self.engine.configure(Layout {
+            profile,
+            format,
+            size: shape.size,
+            references,
+            slots,
+            largest: None,
+        })?;
         self.shape = Some(shape);
         Ok(())
     }
@@ -217,12 +225,15 @@ impl wmedia_core::decode::Backend for Hardware {
     type Picture = Arc<Picture>;
     type Error = Error;
 
-    fn has_room(&self) -> bool {
-        self.shape.is_none() || self.engine.pool.has_room()
+    fn room(&self) -> usize {
+        match self.shape {
+            Some(_) => self.engine.pool.room(),
+            None => usize::MAX,
+        }
     }
 
-    fn wait_for_room(&self, limit: Duration) -> bool {
-        self.engine.pool.wait(limit)
+    fn wait_for_room(&self, pictures: usize, limit: Duration) -> bool {
+        self.engine.pool.wait(pictures, limit)
     }
 
     fn submit(&mut self) -> Result<Arc<Picture>, Error> {
@@ -287,11 +298,6 @@ fn matrices(work: &Work) -> Vec<u8> {
 
 /// Size of DXVA_PicParams_HEVC.
 const PARAMETER_BYTES: usize = 232;
-
-fn flags<const N: usize>(bits: [bool; N]) -> u32 {
-    let set = bits.iter().enumerate().filter(|(_, bit)| **bit);
-    set.fold(0, |all, (at, _)| all | 1 << at)
-}
 
 /// DXVA_PicParams_HEVC.
 fn parameters(work: &Work, entries: &[u8], entry: u8, intra: bool) -> Vec<u8> {

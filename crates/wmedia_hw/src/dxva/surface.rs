@@ -8,7 +8,7 @@ use windows::Win32::{
     Foundation::HANDLE,
     Graphics::{
         Direct3D11::ID3D11Fence,
-        Direct3D12::ID3D12Fence,
+        Direct3D12::{ID3D12Fence, ID3D12Resource},
         Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_P010},
     },
 };
@@ -44,8 +44,8 @@ impl Pool {
         self.free.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn has_room(&self) -> bool {
-        !self.free().is_empty()
+    pub fn room(&self) -> usize {
+        self.free().len()
     }
 
     pub fn take(self: &Arc<Self>) -> Option<Slot> {
@@ -56,11 +56,12 @@ impl Pool {
         })
     }
 
-    pub fn wait(&self, limit: Duration) -> bool {
-        let empty = |free: &mut Vec<usize>| free.is_empty();
-        let result = self.returned.wait_timeout_while(self.free(), limit, empty);
+    /// Block until so many slots are free. Returns false when the time is over.
+    pub fn wait(&self, slots: usize, limit: Duration) -> bool {
+        let few = |free: &mut Vec<usize>| free.len() < slots;
+        let result = self.returned.wait_timeout_while(self.free(), limit, few);
         let (free, _) = result.unwrap_or_else(PoisonError::into_inner);
-        !free.is_empty()
+        free.len() >= slots
     }
 }
 
@@ -123,7 +124,11 @@ impl Fence {
 /// A picture that the device decodes or has decoded.
 pub(crate) struct Picture {
     pub texture: Texture,
+    /// The samples for later pictures, if the texture has film grain.
+    pub clean: Option<ID3D12Resource>,
     pub format: PixelFormat,
+    /// Size of the decoded picture, which can be smaller than the texture.
+    pub size: [u32; 2],
     pub slot: Arc<Slot>,
     /// Name of the picture in the parameters of later ones.
     pub entry: u8,
@@ -147,7 +152,9 @@ impl Picture {
     pub fn again(&self) -> Self {
         Self {
             texture: self.texture.clone(),
+            clean: self.clean.clone(),
             format: self.format,
+            size: self.size,
             slot: self.slot.clone(),
             entry: self.entry,
             fence: self.fence.clone(),
