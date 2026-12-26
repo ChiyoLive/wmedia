@@ -359,8 +359,17 @@ impl Entry {
 #[derive(Default)]
 pub(super) struct InputOptions {
     pub plan_groups: bool,
+    pub recording_costs: bool,
     pub live_transitions: bool,
     pub overlap: bool,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordingPlan {
+    #[default]
+    Regular,
+    Variable,
+    Holds,
 }
 
 pub(super) struct Lookahead {
@@ -368,6 +377,7 @@ pub(super) struct Lookahead {
     queue: VecDeque<Entry>,
     previous: Option<Preview>,
     moving_gop: bool,
+    recording_plan: RecordingPlan,
     pub next_rate: Option<u32>,
     last_pts: Option<i64>,
     earlier_pts: Option<i64>,
@@ -455,7 +465,9 @@ impl Lookahead {
                 }
             }
         }
-        let max_b = if input.plan_groups {
+        let max_b = if input.recording_costs {
+            self.max_b
+        } else if input.plan_groups {
             self.analysis_depth(tuning)
         } else {
             0
@@ -554,6 +566,7 @@ impl Lookahead {
             queue: VecDeque::with_capacity(mode.lookahead() + 1),
             previous: None,
             moving_gop: false,
+            recording_plan: RecordingPlan::Regular,
             next_rate: None,
             pending: None,
             target: temporal::Target::default(),
@@ -570,6 +583,7 @@ impl Lookahead {
         self.deferred = None;
         self.previous = None;
         self.moving_gop = false;
+        self.recording_plan = RecordingPlan::Regular;
         self.earlier_pts = None;
         self.last_pts = None;
         self.pending = None;
@@ -634,6 +648,44 @@ impl Lookahead {
             .take(remaining as usize)
             .take_while(|(a, b)| !b.force && b.rate.is_none() && !a.preview.cut(&b.preview))
             .map(|(a, b)| a.preview.distance(&b.preview))
+    }
+
+    // Inspect two planning horizons at random access. The newest input
+    // can still be under analysis when the queue is full. Stay inside
+    // the completed prefix and never cross a prediction boundary.
+    fn recording_plan(&self, remaining: u32) -> RecordingPlan {
+        let mut frames = 0;
+        let mut pans = 0;
+        let mut holds = 0;
+        let mut changes = 0;
+        let mut total = 0.;
+        let mut variation = 0.;
+        let mut last = None;
+        for (i, _) in self.changes(remaining).take(2 * tree::HORIZON).enumerate() {
+            let field = &self.queue[i + 1].analysis;
+            let error = field.prediction_error;
+            if let Some(old) = last.replace(error) {
+                variation += (error - old).abs();
+            }
+            total += error;
+            holds += usize::from(error < 0.05);
+            changes += usize::from(error >= 0.5);
+            frames += 1;
+            pans += usize::from(field.coherent_pan());
+        }
+        // Steady motion and pans benefit from a continuous anchor path.
+        // Only price alternative distances for uneven prediction errors.
+        if frames < 2 * self.max_b || 4 * pans >= frames || 4. * variation < total {
+            RecordingPlan::Regular
+        } else if total >= 0.5 * frames as f32 {
+            RecordingPlan::Variable
+        } else if 3 * holds >= frames && 4 * changes >= frames {
+            // Mixture of near-exact holds and distinct updates. A
+            // localized change here is not a reason to reorder a hold.
+            RecordingPlan::Holds
+        } else {
+            RecordingPlan::Regular
+        }
     }
 
     // A small moving object may be invisible to the 32×18 preview.
@@ -878,7 +930,19 @@ impl Lookahead {
 
     fn dispatch(&mut self, encoder: &mut H264Encoder) -> Result<crate::Dispatch, Error> {
         let head = self.queue.front().ok_or(Error::Internal)?;
-        let policy = encoder.tuning;
+        let mut policy = encoder.tuning;
+        if self.recording_plan == RecordingPlan::Variable {
+            // The group planner now prices all intermediate pictures.
+            // Avoid shortening it a second time and keep its P anchors
+            // at even quality when the chosen distance changes.
+            policy.groups.full_span = false;
+            policy.groups.adaptive_pyramid = false;
+            policy.groups.pan_limit = None;
+            policy.groups.step_limit = None;
+            policy.qp.paired_p = [0; 2];
+        } else if self.recording_plan == RecordingPlan::Holds {
+            policy.groups.sparse_groups = false;
+        }
         let mut allocation = tree::Allocation::new(&policy, self.mode);
         allocation.smooth_live = encoder.live_abr_headroom(head.rate);
         let origin = if self.tree.is_some() {
@@ -1022,6 +1086,11 @@ impl Lookahead {
         // next random access point or when the scene no longer resembles
         // this frame. Stop at queued rate changes and requested cuts.
         let remaining = encoder.interval - if idr { 1 } else { encoder.position + 1 };
+        let plan = if idr && encoder.recording_costs {
+            self.recording_plan(remaining)
+        } else {
+            RecordingPlan::Regular
+        };
         let reuse = self
             .queue
             .iter()
@@ -1045,6 +1114,8 @@ impl Lookahead {
         let offset = if moving && (live || recording) {
             if live {
                 policy.qp.live_idr
+            } else if plan == RecordingPlan::Variable {
+                -1
             } else {
                 policy.qp.recording_idr
             }
@@ -1387,6 +1458,11 @@ impl Lookahead {
         if recording && peak < 1.0 && !idr && !flash {
             offset = (offset + 2).min(51);
         }
+        // Keep the full dependency credit on future anchors. Spend less
+        // on standalone P pictures between them in a run of holds.
+        if self.recording_plan == RecordingPlan::Holds && !idr && !disposable {
+            offset += 4;
+        }
         let kind = if idr {
             Slice::Idr(encoder.id)
         } else if disposable {
@@ -1477,6 +1553,7 @@ impl Lookahead {
         }
         if idr {
             self.moving_gop = moving;
+            self.recording_plan = plan;
         }
         // Only a successfully dispatched anchor can start a pair. The
         // next entry owns the mask so neither a retry nor a control change
@@ -2039,6 +2116,52 @@ fn a_repeat_pair_cannot_cross_an_idr_or_rate_change() {
         assert!(matches!(enc.receive(), Ok(Output::End)));
         assert!(!enc.rate.expects_repeat());
     }
+}
+
+#[test]
+fn recording_plans_stop_at_control_boundaries_and_ignore_unfinished_inputs() {
+    use wmedia_core::FramePool;
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let mut look = Lookahead::new(EncodingMode::Recording, 3, None);
+    let mut pool = FramePool::<Yuv420p>::new(size, 1).unwrap();
+    let frame = pool.try_acquire().unwrap().freeze();
+    for _ in 0..=EncodingMode::Recording.lookahead() {
+        look.push(
+            frame.clone().into(),
+            false,
+            [None; 2],
+            &crate::SearchTuning::default(),
+            InputOptions::default(),
+        );
+    }
+    let plan = |look: &Lookahead| look.recording_plan(u32::MAX);
+    assert_eq!(plan(&look), RecordingPlan::Regular);
+    for entry in &mut look.queue {
+        entry.analysis.prediction_error = 2.;
+    }
+    look.queue.back_mut().unwrap().analysis.prediction_error = 100.;
+    assert_eq!(plan(&look), RecordingPlan::Regular);
+    for entry in look.queue.iter_mut().step_by(2) {
+        entry.analysis.prediction_error = 0.;
+    }
+    assert_eq!(plan(&look), RecordingPlan::Variable);
+    assert_eq!(look.recording_plan(5), RecordingPlan::Regular);
+    look.queue[5].force = true;
+    assert_eq!(plan(&look), RecordingPlan::Regular);
+    look.queue[5].force = false;
+    look.queue[1].rate = Some(100_000);
+    assert_eq!(plan(&look), RecordingPlan::Regular);
+    look.queue[1].rate = None;
+    for entry in look.queue.iter_mut().skip(1).step_by(2) {
+        entry.analysis.prediction_error = 0.75;
+    }
+    assert_eq!(plan(&look), RecordingPlan::Holds);
+    look.recording_plan = RecordingPlan::Holds;
+    look.clear();
+    assert_eq!(look.recording_plan, RecordingPlan::Regular);
 }
 
 #[test]

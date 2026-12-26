@@ -80,6 +80,7 @@ pub struct H264Encoder {
     prepared_b: Option<(u32, u8)>,
     allow_b_refinement: bool,
     allow_scroll: bool,
+    recording_costs: bool,
     live_preset: bool,
     b_exhausted: bool,
     interval: u32,
@@ -227,6 +228,15 @@ impl H264Encoder {
                 && config.tools.rdo
                 && config.search_budget.is_none()
                 && search.motion == SearchTuning::preset(EncodingMode::ZeroLatency).motion,
+            recording_costs: config.mode == EncodingMode::Recording
+                && config.b_frames == 3
+                && config.b_pyramid
+                && config.tools.temporal_aq
+                && config.tools.rdo
+                && config.p_references == PReferences::Auto
+                && config.search_budget.is_none()
+                && rate.is_crf()
+                && search == SearchTuning::preset(EncodingMode::Recording),
             live_preset: preset == Some(search),
             b_exhausted: false,
             interval: resolved.keyframe_interval,
@@ -991,6 +1001,7 @@ impl H264Encoder {
                     .as_ref()
                     .is_some_and(|pool| pool.current_num_threads() > 1);
             let options = lookahead::InputOptions {
+                recording_costs: self.recording_costs,
                 plan_groups: self.reordered
                     && self.rate.is_crf()
                     && self.rdo == Some(EncodingMode::Recording),

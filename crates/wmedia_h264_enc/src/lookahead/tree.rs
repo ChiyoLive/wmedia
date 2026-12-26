@@ -790,6 +790,27 @@ impl Field {
         }
     }
 
+    pub(super) fn coherent_pan(&self) -> bool {
+        // Sample the signed and absolute displacement. A camera move
+        // should cover the picture and agree in direction.
+        let mut sum = [0i32; 2];
+        let mut travel = 0;
+        let mut moving = 0;
+        let step = self.links.len().div_ceil(128).max(1);
+        for link in self.links.iter().step_by(step) {
+            if link.weight == 0 || (link.dx == 0 && link.dy == 0) {
+                continue;
+            }
+            let (x, y) = (i32::from(link.dx), i32::from(link.dy));
+            sum[0] += x;
+            sum[1] += y;
+            travel += x.abs() + y.abs();
+            moving += 1;
+        }
+        moving * 4 > self.links.len().div_ceil(step)
+            && 4 * (sum[0].abs() + sum[1].abs()) >= 3 * travel
+    }
+
     fn pan_exceeds(&self, percent: u8, pixels: u8) -> bool {
         // One preview sample spans four luma pixels. Ignore matches
         // which could not improve on predicting the local mean.
@@ -1023,7 +1044,7 @@ impl Admission {
         options: &AnalysisOptions,
     ) -> Option<Field> {
         let allocation = options.allocation.with_noise(self.noise);
-        if options.max_b > 1 || pair.allocation != allocation {
+        if pair.allocation != allocation {
             return None;
         }
         if options.boundary {
@@ -1038,8 +1059,10 @@ impl Admission {
             field.activity = pair.field.activity;
             return Some(field);
         }
-        self.previous = pair.current;
-        self.available = 0;
+        // A producer knows only its predecessor. Calculate the wider
+        // history from the actual accepted sequence, just as for send.
+        self.current = pair.current;
+        self.advance(&mut pair.field, options.max_b, options.boundary);
         Some(pair.field)
     }
 
@@ -1120,6 +1143,11 @@ impl Admission {
         // extra k grids are retained, independently of lookahead depth.
         // Zero is reserved for unreachable predecessors across a boundary.
         field.prediction_error = error as f32 / (16 * links.len()).max(1) as f32;
+        self.advance(&mut field, max_b, boundary);
+        field
+    }
+
+    fn advance(&mut self, field: &mut Field, max_b: usize, boundary: bool) {
         field.costs = [0; 4];
         if max_b > 1 {
             if boundary {
@@ -1140,7 +1168,6 @@ impl Admission {
             self.available = 0;
         }
         std::mem::swap(&mut self.previous, &mut self.current);
-        field
     }
 }
 
@@ -1493,7 +1520,7 @@ fn credit(
     }
 }
 
-const HORIZON: usize = 12;
+pub(super) const HORIZON: usize = 12;
 
 // Four consecutive links must agree locally. A one-cell tolerance allows
 // the coarse search to alternate between neighbouring integer positions.
@@ -1645,6 +1672,30 @@ fn select(costs: &[[u32; 4]], max_b: usize, tuning: crate::tuning::GroupTuning) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coherent_pan_requires_coverage_and_agreement() {
+        let right = Link {
+            dx: 4,
+            dy: 1,
+            weight: 1,
+        };
+        let left = Link {
+            dx: -4,
+            dy: -1,
+            weight: 1,
+        };
+        let mut field = Field::default();
+        assert!(!field.coherent_pan());
+        field.links.resize(256, right);
+        assert!(field.coherent_pan());
+        field.links[..128].fill(left);
+        assert!(!field.coherent_pan());
+        field.links[..192].fill(Link::default());
+        assert!(!field.coherent_pan());
+        field.links.fill(Link { weight: 0, ..left });
+        assert!(!field.coherent_pan());
+    }
 
     fn translated_preview(dx: i32, dy: i32) -> Image {
         let (stride, rows) = (288, 204);
@@ -1930,7 +1981,24 @@ mod tests {
         changed.allocation.model = TemporalModel::Logarithmic;
         assert!(input.accept(prepare(false), &changed).is_none());
         let groups = AnalysisOptions { max_b: 2, ..next };
-        assert!(input.accept(prepare(false), &groups).is_none());
+        // Never reuse costs from a producer. The accepted history
+        // starts with the most recent boundary and grows on each call.
+        let group_start = AnalysisOptions {
+            boundary: true,
+            ..groups
+        };
+        assert_eq!(
+            input.accept(prepare(false), &group_start).unwrap().costs,
+            [0; 4]
+        );
+        assert_eq!(
+            input.accept(prepare(false), &groups).unwrap().costs,
+            [16, 0, 0, 0]
+        );
+        assert_eq!(
+            input.accept(prepare(false), &groups).unwrap().costs,
+            [16, 16, 0, 0]
+        );
     }
 
     #[test]
