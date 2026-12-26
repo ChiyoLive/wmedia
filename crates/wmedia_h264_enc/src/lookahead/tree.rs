@@ -459,11 +459,28 @@ struct Link {
 const LOG_CEILING: u32 = 240;
 const MOTION_PENALTY: u32 = 4;
 
+#[inline]
 fn sad(a: [u8; 16], b: [u8; 16]) -> u32 {
-    a.into_iter()
-        .zip(b)
-        .map(|(l, r)| u32::from(l.abs_diff(r)))
-        .sum()
+    // Keep the 16 differences in byte lanes through the reduction.
+    // Widening each pair first prevents a packed SAD on x86-64.
+    let mut differences = [0u8; 16];
+    for i in 0..16 {
+        differences[i] = a[i].max(b[i]) - a[i].min(b[i]);
+    }
+    differences.into_iter().map(u32::from).sum()
+}
+
+#[test]
+fn preview_sad_preserves_every_byte_difference() {
+    for a in 0..=u8::MAX {
+        for b in (0..=u8::MAX).step_by(16) {
+            let row = std::array::from_fn(|i| b + i as u8);
+            let expected: u32 = row.iter().map(|&v| u32::from(a.abs_diff(v))).sum();
+            assert_eq!(sad([a; 16], row), expected);
+            assert_eq!(sad(row, [a; 16]), expected);
+        }
+    }
+    assert_eq!(sad([0; 16], [255; 16]), 4080);
 }
 
 impl Link {
