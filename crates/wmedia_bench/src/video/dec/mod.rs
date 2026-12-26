@@ -1,6 +1,6 @@
 //! Decoder driver for every format, and one module per format.
 //!
-//! `tools/video/dec/decode.py` runs these commands and measures the process.
+//! `tools/bench.py video dec h264` runs these commands and measures the process.
 pub mod h264;
 
 use super::percentile;

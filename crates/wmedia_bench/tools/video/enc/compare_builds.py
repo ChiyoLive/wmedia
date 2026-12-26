@@ -8,9 +8,8 @@ import sys
 import _common  # noqa: F401
 from cpu_load import LoadGuard
 import tracks
+import selection
 
-CLIPS = {f"{subject}{height}" for subject in ("camera", "game", "screen")
-         for height in (720, 1080)}
 FIELDS = ("kbps,wall_fps,cpu_s_per_s,rss_mib,encode_fps,p95_ms,p99_ms,execution,sha256").split(",")
 BUILDS = ("control", "candidate")
 
@@ -45,16 +44,13 @@ def describe(label, values):
     return " ".join([label, *(f"{k}={v:.3f}" for k, v in values.items())])
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument("control", type=Path)
     parser.add_argument("candidate", type=Path)
-    parser.add_argument("--root", type=Path, default=tracks.corpus.cache_root())
+    selection.add(parser, raw=True)
     parser.add_argument("--mode", choices=tracks.MODES, help="default is all three tracks")
     parser.add_argument("--preset", choices=tracks.PRESETS, default="mac-dev4")
-    parser.add_argument("--split", choices=("regression", "dev"), default="regression")
-    parser.add_argument("--clip", action="append",
-                        help="clip in the split, repeat for more (default: six regression inputs or all of dev)")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--all-points", action="store_true", help="time the full four-point ladder")
     parser.add_argument("--identical", action="store_true", help="fail if the two builds' streams differ")
@@ -63,8 +59,8 @@ def main():
     parser.add_argument("--x264-version", metavar='"VERSION REVISION"', help="require another x264 build")
     parser.add_argument("--workers", type=int)
     parser.add_argument("--slices", type=int)
-    parser.add_argument("--load-log", type=Path, help="check macOS background CPU and log attempts")
-    args = parser.parse_args()
+    parser.add_argument("--load-log", type=Path, help="check background CPU and log attempts")
+    args = parser.parse_args(argv)
     if args.control.samefile(args.candidate):
         parser.error("provide two encoder builds")
     if args.rounds < 1:
@@ -74,15 +70,14 @@ def main():
     args.no_bframes = args.flat_b = False
     args.side = "candidate" if args.no_reference else "both"
     try:
+        selection.require(args)
+        rows = selection.clips("video", args.manifest, args.split, args.input)
         tracks.resolve_execution(args, modes)
         settings = {mode: tracks.preset(args.preset, mode, profile=args.profile) for mode in modes}
         tracks.check_control_version(args, modes)
     except ValueError as exc:
         parser.error(str(exc))
-    wanted = set(args.clip or (CLIPS if args.split == "regression" else ())) or None
-    sources = list(tracks.locked_inputs(args.split, args.root.expanduser(), wanted))
-    if wanted and (missing := wanted - {src.stem for src, *_ in sources}):
-        parser.error(f"clips outside {args.split}: {', '.join(sorted(missing))}")
+    sources = tracks.selected_sources(rows, args.root, args.manifest).values()
     guard = LoadGuard(args.load_log) if args.load_log else None
     writer = csv.DictWriter(sys.stdout, ["mode", "clip", "point", "build", "pair", *FIELDS],
                             extrasaction="ignore", lineterminator="\n")
@@ -99,7 +94,7 @@ def main():
             clip, height = source[0].stem, source[2]
             grid = tracks.ladder(mode, height)
             if not args.all_points:
-                grid = [grid[1 if mode == "recording" else 2]]
+                grid = [tracks.screen_point(mode, height)]
             for point in grid:
                 def measurements():
                     return group(args, source, point, sides)
@@ -120,7 +115,3 @@ def main():
                                 {k: geometric_mean(t[k] for t in totals) for k in totals[0]}))
     # Encoder logs share stderr. Repeat all ratios after the last one.
     print("\nMedian throughput ratios", *summary, sep="\n", file=sys.stderr)
-
-
-if __name__ == "__main__":
-    main()

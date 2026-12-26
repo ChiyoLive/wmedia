@@ -27,7 +27,7 @@ Every input and resolution must pass. Keep all four original points and every ex
 
 A defined metric above +10% or a repeated or non-monotone wmedia curve is `FAIL_QUALITY`. Missing paired measurements or inconsistent stream data give `FAIL_CORRECTNESS`. Encoding, decoding, reconstruction, frame count, GOP and buffer checks must succeed before scoring. A rejected run cannot be certified. Unexplained missing integrals and incomplete point coverage remain `UNRESOLVED`. These cases stay in the denominator and cannot pass.
 
-[scorecard.py](../../../../tools/video/enc/scorecard.py) reports `quality_status`, the original curve diagnostic in `quality_issue`, and `pointwise_matches` as reference=candidate target pairs (bps or CRF). The overall `status` keeps the quality decision unless a quality pass fails timing (`FAIL_SPEED`) or Live delay (`FAIL_LATENCY`). Check the separate flags for simultaneous misses. For the matching control in the table above, only `PASS_BD_RATE` and `PASS_POINTWISE` count as passes. Report their counts separately and require zero unresolved clips. The lower-level `curve_ok` in report.py continues to describe only the three integrals.
+[The scorecard](../../../../tools/video/enc/scorecard.py) reports `quality_status`, the original curve diagnostic in `quality_issue`, and `pointwise_matches` as reference=candidate target pairs (bps or CRF). The overall `status` keeps the quality decision unless a quality pass fails timing (`FAIL_SPEED`) or Live delay (`FAIL_LATENCY`). Check the separate flags for simultaneous misses. For the matching control in the table above, only `PASS_BD_RATE` and `PASS_POINTWISE` count as passes. Report their counts separately and require zero unresolved clips. The lower-level `curve_ok` in `summary` continues to describe only the three integrals.
 
 ## Keyframe intervals
 
@@ -60,7 +60,7 @@ When `MERGE_SKIPPED_SLICES=1` is in the candidate preset, the configured slices 
 
 Keep `--execution fixed4` for the four-thread, 60-frame archive. ZeroLatency archive references require `--openh264 PATH` because these rows carry no encoder tag. The current driver passes `--legacy-gop` to the Rust track command for this replay. Matched I/P and CQP diagnostics retain their original intervals. Use `--workers N` and `--slices N` independently or `--x264-threads auto|N` for a separate sensitivity run under `machine`. Keep the same settings for quality, confirmation and delay. A change of slices affects prediction and the coded stream. Regenerate the entire candidate quality ladder when changing slices. Re-measure the control quality ladder when changing x264 threads, even if the preset name stays the same.
 
-To evaluate the [local CLI's configuration](../../../../../wmedia_cli/README.md) against the automatic controls, add `--workers 4 --slices 4` to every invocation of `tracks.py`, `live_delay.py` and `confirm.py` in a separate directory. Leave the execution policy at `machine`. The `fixed4` policy also changes the control. Verify CLI parity by passing the same I420 file, `--raw WIDTHxHEIGHT@FPS`, mode and operating point to `wmedia` and comparing the SHA-256 of its raw `.264` output with the candidate quality row. Measure both configurations through the same benchmark executable to avoid charging just one of them for container I/O or format detection.
+To evaluate the [local CLI's configuration](../../../../../wmedia_cli/README.md) against the automatic controls, add `--workers 4 --slices 4` to `screen` or `accept`, or to each of `sweep`, `delay` and `confirm` in a separate directory. Leave the execution policy at `machine`. The `fixed4` policy also changes the control. Verify CLI parity by passing the same I420 file, `--raw WIDTHxHEIGHT@FPS`, mode and operating point to `wmedia` and comparing the SHA-256 of its raw `.264` output with the candidate quality row. Measure both configurations through the same benchmark executable to avoid charging just one of them for container I/O or format detection.
 
 Machine rows carry an `execution` field before the stream SHA-256. For wmedia it records workers, slices and lookahead. On ZeroLatency the driver reads the SPS and appends the candidate profile, for example `wmedia/8/8/0/high/gop120` or `wmedia/8/8/0/baseline/gop120`. For OpenH264 it records the request, effective workers, slices and lookahead. For x264 it records the request, effective encoding threads (slice threads for ZeroLatency), lookahead threads, rate-control lookahead and the SHA-256 of the encoder's settings string in the SEI. Each field ends in `/gopN`, where N is the verified frame limit. Check the suffix against the manifest rate on join, confirmation, Live delay and scorecard export. Check each timed row against the corresponding quality row. A different control build or policy requires fresh measurements. Four-thread archive rows lack the execution field. Earlier automatic-thread rows lack the GOP suffix and cannot be reused with the new protocol. Keep build identities, load logs, detailed process records and unrounded results in the local experiment directory.
 
@@ -80,58 +80,79 @@ A pass covers every operating point of the clip, including extensions, and the [
 
 Finish builds, tests, corpus preparation and decode checks before timing. Run one comparison at a time. Avoid other CPU or I/O intensive tasks. Keep the entire AB, BA, AB sequence together. Repeat borderline points independently and disclose changes of outcome.
 
-On macOS and Windows, use `--load-log PATH` with `tracks.py` speed runs or `compare_builds.py`. Supply a fresh path for each invocation. The [load check](../../../../tools/common/cpu_load.py) samples the busy time of the processor outside the timed process, per core on macOS and in total on Windows. It subtracts driver and child CPU seconds from the busy CPU time and divides by elapsed seconds. The result estimates other work in logical cores. It cannot detect all sources of interference, including thermal throttling and I/O contention.
+On Linux, macOS and Windows, `screen` and `accept` apply a load check to every timing group. For manual `sweep` speed runs or `compare`, use `--load-log PATH`. Supply a fresh path for each invocation. The [load check](../../../../tools/common/cpu_load.py) samples the busy time of the processor outside the timed process, per core on macOS and in total on Windows. Linux uses the allowed CPUs from the affinity mask and counts steal time as lost capacity. It subtracts driver and child CPU seconds from the busy CPU time and divides by elapsed seconds. The result estimates other work in logical cores. It cannot detect all sources of interference, including thermal throttling and I/O contention.
 
-The driver waits for a one-second interval with at most 0.8 cores busy. It repeats the entire point if estimated background work exceeds 1.0 core over the group or 1.5 cores over any individual run. The log retains the preflight sample, number of checks, group mean, highest run mean and decision for each attempt. After 120 busy preflight checks or five rejected groups the command fails. Encoder and stream validation failures propagate immediately. This optional check requires complete timing groups and cannot be combined with `quality` or `--keep-going`.
+The driver waits for a one-second interval with at most 0.8 cores busy. It repeats the entire point if estimated background work exceeds 1.0 core over the group or 1.5 cores over any individual run. The log retains the preflight sample, number of checks, group mean, highest run mean and decision for each attempt. After 120 busy preflight checks or five rejected groups the command fails. Encoder and stream validation failures propagate immediately. The manual check requires complete timing groups and cannot be combined with `quality` or `--keep-going`.
 
-Pass the same log to `report.py` for external comparisons. The report requires exactly one accepted attempt per measured point and six consecutive rows in reference, wmedia, wmedia, reference, reference, wmedia order. Rejected attempts can remain in the log. The extra columns show the minimum and maximum paired throughput ratios, how many pairs met the relative speed requirement and whether to repeat the point. A split decision or a ratio of medians from 85% to 95% inclusive triggers a repeat recommendation. Keep the original measurements when repeating. Check previous changes of outcome separately. The speed flag still uses the two process medians.
+Pass the same log to `bench.py video enc h264 summary` for external comparisons. The report requires exactly one accepted attempt per measured point and six consecutive rows in reference, wmedia, wmedia, reference, reference, wmedia order. Rejected attempts can remain in the log. The extra columns show the minimum and maximum paired throughput ratios, how many pairs met the relative speed requirement and whether to repeat the point. A split decision or a ratio of medians from 85% to 95% inclusive triggers a repeat recommendation. Keep the original measurements when repeating. Check previous changes of outcome separately. The speed flag still uses the two process medians.
 
 For example, after preparing a matching Live `quality.csv`, rerun one point with `--point` and a fresh log. Use bitrate in bits per second or CRF for Recording. This option requires one input file and retains all three pairs.
 
 ```sh
-python3 "$B/tools/video/enc/tracks.py" live confirm "$D"/{game,camera,screen}{720,1080}.yuv --tools aq-tree-b-rdo-angles --load-log load.csv > timed.csv
-python3 "$B/tools/video/enc/report.py" quality.csv timed.csv --load-log load.csv > summary.csv
-python3 "$B/tools/video/enc/tracks.py" live confirm "$D/camera720.yuv" --point 8000000 --tools aq-tree-b-rdo-angles --load-log repeat-load.csv > repeat.csv
-python3 "$B/tools/video/enc/report.py" quality.csv repeat.csv --load-log repeat-load.csv > repeat-summary.csv
+python3 "$B/tools/bench.py" video enc h264 sweep live confirm "$D"/{game,camera,screen}{720,1080}.yuv --tools aq-tree-b-rdo-angles --load-log load.csv > timed.csv
+python3 "$B/tools/bench.py" video enc h264 summary quality.csv timed.csv --load-log load.csv > summary.csv
+python3 "$B/tools/bench.py" video enc h264 sweep live confirm "$D/camera720.yuv" --point 8000000 --tools aq-tree-b-rdo-angles --load-log repeat-load.csv > repeat.csv
+python3 "$B/tools/bench.py" video enc h264 summary quality.csv repeat.csv --load-log repeat-load.csv > repeat-summary.csv
 ```
 
 ### Time left at each operating point
 
-For each directory completed by [confirm.py](../../../../tools/video/enc/confirm.py), save the full-precision curves alongside the quality, timing, repeat and load tables. Run [headroom.py](../../../../tools/video/enc/headroom.py) once per set or pass disjoint directories together.
+For each directory completed by [confirmation](../../../../tools/video/enc/confirm.py), save the full-precision curves alongside the quality, timing, repeat and load tables. Run [headroom.py](../../../../tools/video/enc/headroom.py) once per set or pass disjoint directories together.
 
 ```sh
 target/release/examples/track_bd --full-precision "$RUN/quality.csv" > "$RUN/curves.csv"
-python3 crates/wmedia_bench/tools/video/enc/headroom.py "$RUN" > "$RUN/headroom.csv"
+python3 crates/wmedia_bench/tools/bench.py video enc h264 headroom "$RUN" > "$RUN/headroom.csv"
 ```
 
 With the measured control throughput held fixed, the maximum time per frame is `1000 / (0.90 × reference_fps)` milliseconds. Divide that limit by the current time per frame and subtract one. A margin of +20% allows 20% more wall time. A margin of −5% requires cutting current wall time by 5%. Compute each comparison within its own timing group and keep the lower margin when the point was repeated. A median across points gives a sense of typical cost. The minimum determines how much slower the whole track could run without a miss.
 
 ## Complete a development comparison
 
-Build the binaries as below. Set `R` to a fresh directory for one mode and one execution policy. For the locked regression and development sets, use the following sequence for Live. Quality and delay run outside timing. Generate paired extensions from each nominal table with the same binaries, preset, worker and slice settings. When no extra points are needed, the planner writes just the CSV header. Keep the two split tables separate. Stop on any failed command.
+Use a release build with the `rayon` feature and the `track_bd` example. Prepare the inputs separately. For example, from the workspace root run the following on a quiet machine.
+
+```sh
+B=crates/wmedia_bench
+cargo build --release --locked -p wmedia_bench --features rayon --bin wmedia_bench --example track_bd
+python3 "$B/tools/bench.py" video enc h264 screen --mode live --input camera720 --output target/live-screen
+python3 "$B/tools/bench.py" video enc h264 accept --mode live --input camera720 --output target/live-confirm \
+  --reference-run target/live-screen
+python3 "$B/tools/bench.py" video enc h264 accept --mode recording --split regression --split dev \
+  --output target/recording-development
+```
+
+Each run covers one mode and profile. Use `--mode zero` for High. Add `--profile baseline --openh264 PATH` for the WebRTC fallback. The default is `mac-dev4`. Use any repeated combination of development and regression groups or named inputs. Each name must be inside the chosen groups.
+
+- `run.json` pins the selected inputs, build, environment, control and preset before measurement. For an interrupted run, repeat the command with `--resume`. Keep the complete directory, including `.runs`, for this purpose. A new configuration needs a fresh directory.
+- `quality.csv`, `curves.csv` and `quality_status.csv` keep the verified points, full-precision integrals and decisions. With `--reference-run`, the nominal reference rows come from a completed run with compatible inputs, machine, protocol and control. All candidate points and paired extensions run again. The Live probe writes `delay.csv` outside timing.
+- `screen.csv` and `screen-load.csv` cover a single timing point per clip. `summary.txt` contains the CSV summary of the first timing groups. Read `quality_status.csv` for the quality verdict even when `curve_ok` is zero.
+- `accept` writes `timing.csv`, `repeat.csv`, both load logs and `scorecard.csv`. A nonzero exit with a completed `outcome.json` records an acceptance miss. A screen cannot certify a track. Without a completed outcome, investigate the failed stage before relying on any results.
+
+### Run individual stages or review archives
+
+The lower-level commands use the same measurement, planner, load guard and scoring functions. They also support historical tables and isolated diagnostics. Build the binaries as below. Set `R` to a fresh directory for one mode and one execution policy. For the locked regression and development sets, use the following sequence for Live. Quality and delay run outside timing. Generate paired extensions from each nominal table with the same binaries, preset, worker and slice settings. When no extra points are needed, the planner writes just the CSV header. Keep the two split tables separate. Stop on any failed command.
 
 ```sh
 B=crates/wmedia_bench
 for split in regression dev; do
-  python3 "$B/tools/video/enc/tracks.py" live quality --preset mac-dev4 --split "$split" \
+  python3 "$B/tools/bench.py" video enc h264 sweep live quality --preset mac-dev4 --split "$split" \
     > "$R/live-$split.csv" 2> "$R/live-$split.log" || exit 1
-  python3 "$B/tools/video/enc/tracks.py" live quality --preset mac-dev4 --split "$split" \
+  python3 "$B/tools/bench.py" video enc h264 sweep live quality --preset mac-dev4 --split "$split" \
     --extend-from "$R/live-$split.csv" > "$R/extension-$split.csv" 2> "$R/extension-$split.log" || exit 1
 done
-python3 "$B/tools/video/enc/join_quality.py" "$R" --mode live
-python3 "$B/tools/video/enc/live_delay.py" "$R" --preset mac-dev4 --split regression --split dev
-python3 "$B/tools/video/enc/confirm.py" "$R" --preset mac-dev4 --split regression --split dev
-python3 "$B/tools/video/enc/scorecard.py" "$R" --mode live --split regression --split dev > "$R/scorecard.csv"
-python3 "$B/tools/video/enc/headroom.py" "$R" > "$R/headroom.csv"
+python3 "$B/tools/bench.py" video enc h264 join "$R" --mode live
+python3 "$B/tools/bench.py" video enc h264 delay "$R" --preset mac-dev4 --split regression --split dev
+python3 "$B/tools/bench.py" video enc h264 confirm "$R" --preset mac-dev4 --split regression --split dev
+python3 "$B/tools/bench.py" video enc h264 score "$R" --mode live --split regression --split dev > "$R/scorecard.csv"
+python3 "$B/tools/bench.py" video enc h264 headroom "$R" > "$R/headroom.csv"
 ```
 
-To test only some clips, repeat `--clip NAME` in the quality driver, the join and the scorecard. Drop the splits you do not use. Delay and confirmation follow the joined quality table. Use one directory per selection, mode and execution policy. With a custom cache, pass `--root "$CACHE"` to the quality driver, delay and confirmation.
+To test only some clips, repeat `--input NAME` in the quality driver, the join and the scorecard. Drop the splits you do not use. Delay and confirmation follow the joined quality table. Use one directory per selection, mode and execution policy. With a custom cache, pass `--root "$CACHE"` to the quality driver, delay and confirmation.
 
 For Recording and ZeroLatency omit the Live delay probe. For ZeroLatency High use `zero` in place of `live` in commands and filenames. Use `--preset mac-dev4` throughout for the frozen baseline. The two quality stages and confirmation default to the same x264 control. The planner is restricted to machine-mode regression and development inputs. A partial run cannot certify a whole split. The join also accepts the historical single `extension.csv`. Never supply the same extension twice.
 
-Keep previously frozen points for like-for-like comparisons. Both Mini Metro Live baselines include 500 kbps. Only the continuous window needs that extension for overlap in the archived quality data. If the planner omits a frozen half-rate point, include it separately with `--clip mini-metro --half-rate` in `extension.csv` before joining. The historical ZeroLatency runs against OpenH264 added 16 Mbps for Mini Metro and 32 Mbps for Probably Stolen. Plan any extensions afresh for x264.
+Keep previously frozen points for like-for-like comparisons. Both Mini Metro Live baselines include 500 kbps. Only the continuous window needs that extension for overlap in the archived quality data. If the planner omits a frozen half-rate point, include it separately with `--input mini-metro --half-rate` in `extension.csv` before joining. The historical ZeroLatency runs against OpenH264 added 16 Mbps for Mini Metro and 32 Mbps for Probably Stolen. Plan any extensions afresh for x264.
 
-The manual `screen` command below takes three pairs at one point per clip. A guarded confirmation takes three pairs at each point. Repeat the weakest point per clip, all six regression ladders, previously sensitive points and all split or borderline decisions. Keep every original result.
+The manual `sweep zero screen` command below takes three pairs at one point per clip. A guarded confirmation takes three pairs at each point. Repeat the weakest point per clip, all six regression ladders, previously sensitive points and all split or borderline decisions. Keep every original result.
 
 ## Reproduction on Apple Silicon
 
@@ -140,10 +161,10 @@ Set D to the input directory. Run from the repository root with the pinned x264 
 ```sh
 B=crates/wmedia_bench
 cargo build --release --locked -p wmedia_bench --features rayon --bins --example track_bd
-python3 "$B/tools/video/enc/tracks.py" zero screen --preset mac-dev4 "$D"/{game,camera,screen}{720,1080}.yuv > screen.csv
-python3 "$B/tools/video/enc/tracks.py" zero quality --preset mac-dev4 "$D"/{game,camera,screen}{720,1080}.yuv > quality.csv
+python3 "$B/tools/bench.py" video enc h264 sweep zero screen --preset mac-dev4 "$D"/{game,camera,screen}{720,1080}.yuv > screen.csv
+python3 "$B/tools/bench.py" video enc h264 sweep zero quality --preset mac-dev4 "$D"/{game,camera,screen}{720,1080}.yuv > quality.csv
 target/release/examples/track_bd quality.csv
-python3 "$B/tools/video/enc/report.py" quality.csv screen.csv > summary.csv
+python3 "$B/tools/bench.py" video enc h264 summary quality.csv screen.csv > summary.csv
 ```
 
 The report checks the execution tag at each point, including the x264 settings digest, and checks wmedia and OpenH264 packet-stream hashes against the independently decoded runs. It rejects duplicate or incomplete timing pairs. Threaded x264 rate control can vary between invocations. On the six regression inputs, three runs of x264 zerolatency moved BD-rates by up to two percentage points. Compare builds against the same x264 run when judging small gains. The report calls `track_bd --full-precision` and compares each BD-rate to +10% before rounding for display. Rebuild the helper before running the report. The point and curve flags are independent. A single timing point cannot certify the ladder.
@@ -164,7 +185,7 @@ c++ -O3 -std=c++17 -I"$O/codec/api" "$B/tools/video/enc/openh264.cpp" "$O/libope
 Use a separate directory for each profile. Both use mode `zero` and filenames such as `zero-regression.csv`. Repeat the High commands with `--profile baseline --openh264 "$D/ohbench"` on both quality stages, speed screening and confirmation. The wrapper implies Baseline when the profile is omitted. The driver rejects an explicit High profile with OpenH264. The join, report and scorecard read the profile from the measurements. They reject mixed profiles or a mismatched reference. Archived ZeroLatency passes without an SPS-verified profile are marked `COMPARISON_ONLY` when rescored.
 
 ```sh
-python3 "$B/tools/video/enc/tracks.py" zero quality --split regression --preset mac-dev4 \
+python3 "$B/tools/bench.py" video enc h264 sweep zero quality --split regression --preset mac-dev4 \
   --profile baseline --openh264 "$D/ohbench" > "$R/zero-regression.csv" 2> "$R/zero-regression.log"
 ```
 
@@ -183,7 +204,7 @@ For Live and Recording, repeat only the x264 quality runs with `--bframes 0`. Th
 ```sh
 B=crates/wmedia_bench
 for mode in live recording; do
-  python3 "$B/tools/video/enc/tracks.py" "$mode" quality "$D"/{game,camera,screen}720.yuv --execution fixed4 --side reference --no-bframes > "ip-$mode.csv"
+  python3 "$B/tools/bench.py" video enc h264 sweep "$mode" quality "$D"/{game,camera,screen}720.yuv --execution fixed4 --side reference --no-bframes > "ip-$mode.csv"
 done
 awk -F, 'NR==1 || ($1!="zero" && $2~/720$/ && $4=="reference")' quality.csv > defaults.csv
 target/release/examples/track_bd defaults.csv ip-live.csv ip-recording.csv

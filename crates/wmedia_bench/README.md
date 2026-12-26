@@ -1,8 +1,48 @@
 # wmedia_bench
 
-Private harness that follows the speed, resource use and correctness of every codec in this workspace. Requires external `x264` and `ffmpeg` executables on PATH. VMAF is optional and detected from FFmpeg's filter list. No reference codec is linked into the Rust libraries.
+Use [bench.py](tools/bench.py) to check correctness, measure performance, compare revisions and evaluate H.264 product requirements. The harness is private. Reference encoders run as external programs. No reference codec is linked into the Rust libraries.
 
-This page explains how to run the benchmarks. For results and the ideas behind them see the [research notes](research/README.md). For the acceptance rules see the [track protocol](research/video/enc/protocols/tracks_protocol.md). To select, prepare and verify pictures and sound see [datasets](datasets/README.md) · [中文](datasets/README.zh.md).
+- [Datasets](datasets/README.md) · [中文](datasets/README.zh.md) covers preparing and locking video, audio and encoded streams.
+- [Research notes](research/README.md) · [中文](research/README.zh.md) records the experiments and the conclusions.
+- [Product protocol](research/video/enc/protocols/tracks_protocol.md) defines the four H.264 comparisons and the complete pass criteria.
+- [Changelog](CHANGELOG.md) records changes to commands, files and measurement rules.
+
+## Run a benchmark
+
+Use Python 3.14 from the workspace root. Run the Rust build once before measuring. Install only the external tools for the selected operation. Set `WMEDIA_CORPUS_DIR` or pass `--root DIR` to use a prepared cache elsewhere.
+
+```sh
+cargo build --release --locked -p wmedia_bench --features rayon \
+  --bin wmedia_bench --example audio_quality --example track_bd
+B=crates/wmedia_bench
+bench() { python3 "$B/tools/bench.py" "$@"; }
+bench --help
+bench video enc h264 --help
+bench video enc h264 accept --help
+```
+
+Use the `bench` function above for the examples below. The runner verifies the selected bytes against the lock **before** timing. It never prepares or downloads media. An empty selection starts no measurement. Repeated `--input ID` selects named inputs in lock order. Combining names with a group restricts the names to that group. Unknown or out-of-group inputs fail.
+
+| Component | Input | Actions |
+|---|---|---|
+| `video enc h264` | Video from `av.enc.csv`, or H.264 streams for NVENC | `check`, `speed`, `quality`, `report`, [product runs and diagnostics](#compare-against-the-reference-encoders) |
+| `video dec h264` | Streams from `av.dec.csv` | `check`, `speed`, `report` |
+| `audio enc aac` | Audio from `av.enc.csv`, `--input synthetic`, or an unsaved local file | `check`, `speed`, `quality`, `report` |
+| `mux mp4`, `mux fmp4`, `mux flv` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
+
+- For raw clips select `--split dev` or `--split regression`. Repeat the option to combine both. `--manifest PATH` requires a matching `.lock.csv`. Holdout media stay closed, including when a clip is named directly.
+- For encoded streams select `--set speed` or `--set conformance`. The latter exercises decoder support and rejection. Use the speed set for timing and muxing.
+- `speed` checks correctness, then takes the median of three alternating rounds by default. `--rounds 1` is useful for a smoke test. Run one job at a time. Linux, macOS and Windows monitor other CPU activity. On Linux the monitor respects affinity and counts stolen VM time.
+- `quality` measures fidelity and actual bitrate outside speed trials. H.264 product decisions use [separate, fully verified measurements](#compare-against-the-reference-encoders).
+- `report` reads measurements without a media cache. Use `--machine "CPU name"` for a different processor. H.264 curve reports need the Rust driver for BD-rate integration. A regression returns a nonzero status.
+
+## Keep a history
+
+Use `--save` on `speed` or `quality` from a clean checkout. Rebuild the binaries from that checkout first. Each component writes a version 2 `history.csv` next to its archived `results.csv` under [research](research/). Use `--results PATH` to select another file. Old results stay read-only. Without a history file, `report` reads the archive. To inspect an archive explicitly, run e.g. `bench video enc h264 report --results "$B/research/video/enc/results.csv" --machine "AMD Ryzen 7 3700X 8-Core Processor"`.
+
+After collecting independent runs on a remote host, use e.g. `bench video dec h264 report --results run1/history.csv --results run2/history.csv --machine "AMD EPYC 7B13"`. The report orders independent runs by time, rejects duplicate runs and keeps the files unchanged. Read each schema separately.
+
+Each metric has a row. The UTC run ID separates runs on the same date and commit. The platform records the OS, architecture, available CPU count and a digest of the host name. A comparison requires the same input hash, host, build settings, reference version and executable digest, protocol, round count and component settings. The candidate commit and executable digest identify the measured build and can change across runs. A point without a comparable predecessor is reported as new. A partial run covers only the points it contains. Filter by `--input` to inspect a particular series.
 
 ## Where things are
 
@@ -20,32 +60,31 @@ Code, scripts, presets and notes share one order: audio or video, then `enc` or 
 | `datasets` | [Clips and encoded streams](datasets/README.md) |
 | `research` | [Results and what we learned](research/README.md) |
 
-Every component gets its track here when it is added. Microbenchmarks of single functions stay in `wmedia_dsp`.
+## Add a component
+
+Register its command in [bench.py](tools/bench.py). Keep Rust work in `src` and external process orchestration in `tools`, organized by medium, direction and format. New Python drivers use [driver.py](tools/common/driver.py) for shared arguments, [selection.py](tools/common/selection.py) for locked inputs and [records.py](tools/common/records.py) for measurements. The component defines its correctness check, reference, point key, units and comparison rules. Include every setting that changes the work in the key or protocol. Tests should cover bad input, a failed check, timing order and an incompatible older record. Keep microbenchmarks of individual functions in `wmedia_dsp`.
 
 ## Follow the decoders
 
-`tools/video/dec/decode.py` checks the decoders and times them in turn with FFmpeg on the [same streams](datasets/README.md#encoded-streams). It needs `ffmpeg` on PATH and a release build with the `rayon` feature.
+Compare the [same streams](datasets/README.md#encoded-streams) against FFmpeg. The optional D3D11 and D3D12 backends require Windows.
 
 ```sh
-cargo build --release --locked -p wmedia_bench --features rayon
-python3 crates/wmedia_bench/tools/common/streams.py sync
-D=crates/wmedia_bench/tools/video/dec/decode.py
-python3 "$D" check                           # every sample of every stream, half a minute
-python3 "$D" check --damage 7                # damaged copies may not crash or hang
-python3 "$D" speed --threads 1,8 --rounds 1  # a quick look
-python3 "$D" speed --save                    # all points, 20 minutes on a quiet machine, append to the results
-python3 "$D" check --backend d3d12           # the same for a GPU, also d3d11. Windows only
-python3 "$D" speed --backend d3d12 --save    # next to FFmpeg with the same interface, six minutes
-python3 "$D" report                          # the last record of each backend and what became slower
+python3 "$B/tools/common/streams.py" sync --stream bunny-60
+bench video dec h264 check --input bunny-60
+bench video dec h264 check --input bunny-60 --damage 7
+bench video dec h264 speed --input bunny-60 --threads 1,8 --save
+bench video dec h264 report --threads 8
+# On a Windows machine with the appropriate device
+bench video dec h264 speed --input bunny-60 --backend d3d12 --save
 ```
 
 - **Correctness comes first.** `speed` starts with `check` and stops if a sample is wrong. A stream with a feature outside our decoder must be refused by name.
-- **Compare ratios, not frames per second.** Both programs run on the same machine, in alternating order, and each value is the median of the rounds. `report` fails when the speed relative to FFmpeg drops by more than 5% from the last record of the same point, which is a stream, backend and thread count on one processor. Repeat such a measurement, then explain or fix it.
+- **Compare ratios.** Both programs run on the same machine, in alternating order, and each value is the median of the rounds. `report` fails when the speed relative to FFmpeg drops by more than 5% from the last record of the same point, which is a stream, backend and thread count on one processor. Repeat such a measurement, then explain or fix it.
 - **The goal is 90% of FFmpeg's speed**, as for the encoders. It does not block a change yet.
 - **Starting does not count.** Each round decodes a stream once and five times in a row. `fps` and `cpu` come from the difference between the two. With many threads a stream takes half a second, so the start would move the ratio by up to ten points, and on a GPU creating a decoder takes as long as many pictures. Only one software thread decodes each stream just once. That takes seconds, so the start hardly matters.
-- **Other programs.** A run counts only while they use less than one core in eight. The tool waits for that, repeats a disturbed run without looking at its speed, and gives up after ten in a row. With `--save` each finished point is kept. Choose the missing ones with `--stream` and `--threads`.
+- **Other programs.** A run counts only while they use less than one core in eight. The tool waits for that, repeats a disturbed run without looking at its speed, and gives up after ten in a row. With `--save` each finished point is kept. Choose the missing ones with `--input` and `--threads`.
 - **On a GPU** the pictures of both programs stay in its memory. The goal is the same speed, because both wait for the same hardware.
-- **Records.** [results.csv](research/video/dec/results.csv) has one metric per row, so new metrics need no new column. `--save` wants a clean working tree. Take a record when the speed of a decoder changes or before a release, not for every pull request.
+- **Records.** The [decoder archive](research/video/dec/results.csv) retains earlier measurements. Use `--save` for a new measurement series.
 
 | Metric | Meaning |
 |---|---|
@@ -62,27 +101,20 @@ If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.
 
 ## Follow the encoders
 
-`tools/video/enc/encode.py` does the same for our software encoder and for NVENC. It needs `ffmpeg` with `libx264`, `libvmaf` and `h264_nvenc` on PATH and a release build with the `rayon` feature. NVENC also needs 64-bit Windows and an NVIDIA GPU. Without them, pass `--backend software`.
+The CPU backend uses the library's High presets with pictures supplied by a separate thread. It compares with FFmpeg's `libx264`. Quality also needs the `libvmaf` filter. If the FFmpeg on PATH has VMAF and a separate executable has libx264, use `--ffmpeg-encoder /path/to/ffmpeg`. The record identifies both executables. NVENC needs FFmpeg's `h264_nvenc`, 64-bit Windows and an NVIDIA GPU.
 
 ```sh
-cargo build --release --locked -p wmedia_bench --features rayon
-python3 crates/wmedia_bench/tools/common/streams.py sync --stream bunny-60 --stream minetest-60
-python3 crates/wmedia_bench/tools/common/corpus.py sync --clip freedoom-long --clip cdef-dance-long \
-  --clip shaka-apex-long --clip mini-metro-long       # 1.5 GB to download, 10 GB of pictures
-E=crates/wmedia_bench/tools/video/enc/encode.py
-python3 "$E" check                                    # all streams, two minutes
-python3 "$E" speed --backend software --input freedoom-long --settings live --rounds 1   # a quick look
-python3 "$E" speed --save                             # all points, half an hour, append to the results
-python3 "$E" quality --save                           # all curves, six minutes, with a new FFmpeg twelve
-python3 "$E" report                                   # the last records and what became worse
+python3 "$B/tools/common/corpus.py" sync --media video --clip csgo-turn --clip mini-metro
+bench video enc h264 check --input csgo-turn --mode zero
+bench video enc h264 speed --input csgo-turn --mode zero --rounds 1
+bench video enc h264 quality --input mini-metro --mode live --save
+bench video enc h264 report --input mini-metro
 ```
-
-`--backend`, `--input` and `--settings` choose a part. A record can miss some points, and each point is compared with its own last record.
 
 ### Software
 
-- **What runs.** `H264Config::preset` with eight slices and a pool of eight threads, as in an application. Pictures come from another thread. The reference is `libx264` in FFmpeg with eight threads.
-- **Inputs.** Four clips of 960 pictures: a game, a stage, a live program with a facecam and chat, and a game at 720p. Shorter clips would mostly measure the start and the end.
+- **Settings.** The default is `--backend software`. Repeat `--mode` to choose modes, or omit it for all three. With `--threads auto` the controls choose their own thread count and wmedia uses the available CPU count up to 255. A numeric value sets both. The candidate uses one slice per worker up to 16 unless `--slices N` overrides it.
+- **Inputs.** Each clip uses its locked dimensions, rational frame rate and full frame count once. The encoder refuses a short file. Use long clips for steady-state comparisons. Short clips include proportionally more startup and drain time.
 
 | Settings | x264 | Rate for `speed` | Rates for `quality` | Longest GOP |
 |---|---|---|---|---:|
@@ -91,27 +123,27 @@ python3 "$E" report                                   # the last records and wha
 | `recording` | medium | CRF 27 | CRF 22, 27, 32, 37 | 4 s |
 
 - **Correctness comes first.** FFmpeg must decode each picture to exactly the samples that our encoder has as its reference.
-- **Speed at the same CRF is not speed at the same quality.** The two scales differ. Use the ratio for `recording` to follow our speed over time, not to rank the encoders.
-- **Quality** is the extra bitrate for the same PSNR, SSIM or VMAF over the whole curve (BD-rate). Below zero is better. VMAF looks at every fifth picture, which takes a fifth of the time. Our encoder repeats its streams exactly. x264 does so only for `recording`, elsewhere its curve moves by about 0.2%. It is measured once for each version of FFmpeg and then stays fixed. See the [notes](research/video/enc/windows/h264.md).
+- **CRF.** The two scales differ. Use the ratio for `recording` to follow speed over time. Compare quality at measured bitrates.
+- **Quality** is the extra bitrate for the same PSNR, SSIM or VMAF over the whole curve (BD-rate). Below zero is better. VMAF samples every fifth picture by default. Set `--vmaf-step 1` to score every frame. Our encoder repeats its streams exactly. x264 does so only for `recording`, elsewhere its curve moves by about 0.2%. Each matching history series reuses its verified reference points. See the [notes](research/video/enc/windows/h264.md).
 - **What counts as worse.** `report` fails if the speed relative to x264 fell by more than 5%, or if a curve needs over 1% more bitrate than our last record for the same quality.
 
 This follows the encoder from commit to commit. The [full comparison](#compare-against-the-reference-encoders) with many more clips decides about a new preset.
 
 ### NVENC
 
-- **Inputs.** `bunny-60` and `minetest-60` are decoded on the same GPU, and the pictures stay in its memory. `freedoom-long` comes from CPU memory, which NVENC takes only through Direct3D 11.
+- **Inputs.** Encoded streams stay on the GPU from decoding through encoding. Select e.g. `bench video enc h264 speed --backend nvenc-d3d12 --input bunny-60 --mode live`. Raw clips in CPU memory require `--backend nvenc-d3d11`.
 - **Settings.** `live` is preset P4 tuned for low latency without B pictures, `recording` P4 tuned for quality with two. Both use QP 28 for all pictures and a keyframe every 120, so that both programs have the same work.
 - **Correctness comes first.** FFmpeg must decode all pictures of each stream. The stream may differ from FFmpeg's by at most 1% in size and 0.1 dB in PSNR. More means that the settings differ and a speed would say nothing.
 - **The reference is always FFmpeg with Direct3D 11**, because its `h264_nvenc` takes no pictures from Direct3D 12. With Direct3D 11 the goal is the same speed. Direct3D 12 is slower in the driver of NVIDIA, see the [notes](research/video/enc/windows/nvenc.md).
-- **Speed and CPU time** are measured as for decoders on a GPU, from 480 pictures and five times as many. For the first two inputs they include decoding.
-- **A new driver does not start a new point**, so `report` shows if it made us slower. The [results](research/video/enc/results.csv) name the GPU and its driver.
+- **Speed and CPU time** are measured as for decoders on a GPU, from one full input and five repetitions. Stream trials include decoding.
+- **Driver updates** share the same GPU series, so `report` shows if it made us slower. The [results](research/video/enc/results.csv) name the GPU and its driver.
 
 ### What is measured
 
 | Metric | Meaning |
 |---|---|
 | `fps`, `cpu`, `memory` | As for the [decoders](#follow-the-decoders). `cpu` contains the time to start for software |
-| `latency_p50`, `latency_p95`, `latency_p99` | From submitting a picture to receiving its packet when 480 pictures arrive at 60 per second, as in a live program. It includes the lookahead and waiting for a later reference. FFmpeg has no such number, so compare it with earlier records |
+| `latency_p50`, `latency_p95`, `latency_p99` | From submitting a picture to receiving its packet when pictures arrive at the locked rate. Encoded stream trials use 60 Hz. It includes the lookahead and waiting for a later reference. FFmpeg has no such number, so compare it with earlier records |
 | `first_packet` | From opening the encoder to receiving the first packet. A GPU is open before |
 | `kbps`, `psnr`, `ssim`, `vmaf` | One point of a quality curve. SSIM is in decibels |
 
@@ -128,56 +160,70 @@ The three modes have four acceptance tracks. Use the same profile in the [wmedia
 | `live` (default `high`) | x264 veryfast | 10 | 2 s |
 | `recording` (default `high`) | x264 medium | 40 | 4 s |
 
-Every point needs at least 90% of the reference throughput on the same machine. Every clip needs a BD-rate of at most +10% on PSNR, SSIM and VMAF separately. `tools/video/enc/scorecard.py` applies the [quality rules](research/video/enc/protocols/tracks_protocol.md#quality-decisions), including the comparison point by point when a reference curve is unusable. Follow the [complete development comparison](research/video/enc/protocols/tracks_protocol.md#complete-a-development-comparison) for the order of the commands.
+The product runs use the pinned native reference executable and the frozen Rust track driver. Keep one profile, mode and preset per directory. A screen measures all four nominal quality points, plans paired extensions, checks Live delay and times the third streaming rate or CRF 27. Acceptance times **every** point and runs every required independent repeat. Both write measured CSVs and an `outcome.json`. Only `accept` emits `scorecard.csv` and an acceptance verdict. A miss returns nonzero and keeps the evidence. The verdict covers exactly the selected inputs.
 
-* **Threads.** By default both sides may use the whole machine. `--workers N`, `--slices N` and `--x264-threads auto|N` change one setting at a time. The drivers pass the first two to the Rust driver as `WMEDIA_BENCH_WORKERS` and `WMEDIA_BENCH_SLICES`. `--execution fixed4` selects the older protocol with four workers and a 60-frame GOP.
+```sh
+python3 "$B/tools/common/corpus.py" sync --media video --clip camera720
+bench video enc h264 screen --mode zero --input camera720 --output target/zero-screen
+bench video enc h264 accept --mode zero --input camera720 --output target/zero-check \
+  --reference-run target/zero-screen
+bench video enc h264 accept --mode live --input camera720 --output target/live-check
+bench video enc h264 score target/live-check
+bench video enc h264 headroom target/live-check
+```
+
+Use `--resume` with the original arguments and an interrupted output directory. The run pins inputs, tools, control, preset, thread policy and candidate binary. A completed run cannot be overwritten. `--reference-run` can reuse nominal points from a completed compatible run. Extensions, delay and timing are evaluated separately for the new candidate.
+
+Use `score` to recompute the scorecard offline from a completed acceptance directory. It verifies the evidence digests and requires the same input selection and product mode. For older directories without `run.json`, specify `--mode` and `--split` explicitly. Use `--bd PATH` to locate the local `track_bd` executable. Only the CSVs and metadata are needed, no cached media.
+
+Every point needs at least 90% of the reference throughput on the same machine, including repeats. Each input needs BD-rate ≤ +10% separately for PSNR, SSIM and VMAF. The [quality rules](research/video/enc/protocols/tracks_protocol.md#quality-decisions) specify the only permitted pointwise fallback for unusable curves. Live delay must stay within the measured reference delay at each point. The protocol also requires correct reconstruction, queue depths, GOPs and rate control. See [complete development comparison](research/video/enc/protocols/tracks_protocol.md#complete-a-development-comparison) for audit commands.
+
+* **Threads.** By default both sides may use the whole machine. `--workers N`, `--slices N` and `--x264-threads auto|N` change one setting at a time. The drivers pass the first two to the Rust driver as `WMEDIA_BENCH_WORKERS` and `WMEDIA_BENCH_SLICES`. The diagnostic `sweep --execution fixed4` selects the older protocol with four workers and a 60-frame GOP.
 * **Presets.** `--preset NAME` loads a file from [presets](presets/video/enc/h264). The drivers reject other `WMEDIA_BENCH_*` settings while a preset is active. [mac-dev4](presets/video/enc/h264/mac-dev4.json) is the frozen default of the library and the CLI in all three modes. A test keeps the file equal to `SearchTuning::preset`.
-* **Inputs.** `--split dev` or `--split regression` selects locked clips. Repeat `--clip NAME` to [run only some of them](datasets/README.md#pick-clips-for-a-run). Keep the six final test clips sealed.
-* **Other formats.** `tracks.py --format WIDTHxHEIGHT@FPS` accepts exact rates such as `24000/1001`. The Rust driver takes them directly, for example `wmedia_bench enc h264 track live aq 8000000 1280x720@24000/1001 120 input.yuv`. Bare `720` and `1080` mean 60 Hz. Each run replaces the stream and timing files, so use a scratch directory.
+* **Inputs.** `--split dev` or `--split regression` selects locked clips. Repeat `--input NAME` to [run only some of them](datasets/README.md#pick-clips-for-a-run). Keep the six final test clips sealed.
+* **Other formats.** `bench video enc h264 sweep live quality FILE --format WIDTHxHEIGHT@FPS` accepts exact rates such as `24000/1001`. The Rust driver takes them directly, for example `wmedia_bench enc h264 track live aq 8000000 1280x720@24000/1001 120 input.yuv`. Bare `720` and `1080` mean 60 Hz. Each run replaces the stream and timing files, so use a scratch directory.
 
 The comparison with [rusty_h264](research/video/enc/protocols/single_slice.md#compare-all-three-tracks-to-rusty_h264) and the [single-slice test](research/video/enc/protocols/single_slice.md) are separate diagnostics.
 
 ## Follow the AAC encoder
 
-`tools/audio/enc/aac.py` encodes the same sound with `wmedia_audio` and with FFmpeg's own `aac`, decodes both with FFmpeg and measures the noise that remains. It needs `ffmpeg` on PATH, a release build and the [sound clips](datasets/README.md#pictures-and-sound), about 0.5 GB.
+Encode selected [sound clips](datasets/README.md#pictures-and-sound) with wmedia and FFmpeg's AAC encoder. Decode both with FFmpeg, check the priming and sample count, and measure noise.
 
 ```sh
-cargo build --release --locked -p wmedia_bench --features rayon --bin wmedia_bench --example audio_quality
-python3 crates/wmedia_bench/tools/common/corpus.py sync --media audio
-A=crates/wmedia_bench/tools/audio/enc/aac.py
-python3 "$A" check                           # FFmpeg decodes every stream and gets the right length, seconds
-python3 "$A" speed --save                    # one thread, three minutes on a quiet machine
-python3 "$A" quality --save                  # 96, 128 and 192 kbit/s, half a minute
-python3 "$A" report                          # the last records and what became worse
-python3 "$A" quality --file music.wav --encoder aac_mf --bitrate 128000  # any file and encoder, without a record
+python3 "$B/tools/common/corpus.py" sync --media audio --split dev --clip triangle-roll
+bench audio enc aac check --input triangle-roll
+bench audio enc aac speed --input triangle-roll --save
+bench audio enc aac quality --input triangle-roll --save
+bench audio enc aac quality --input synthetic --bitrate 128000
+bench audio enc aac quality --file sample.wav --encoder aac_mf --bitrate 128000
+bench audio enc aac report
 ```
 
-- **Speed.** All clips in a row, once and five times, at 128 kbit/s. As for the decoders, the difference leaves out the start and only a quiet machine counts. `realtime` is seconds of sound per second, `cpu` the CPU time in ms per second of sound. `report` fails when the speed relative to FFmpeg drops by more than 5%.
-- **Quality.** Every clip and a synthetic one with clicks and plucked strings. The [ear model](src/audio/ear.rs) reports noise-to-mask ratios in decibels. Lower is better. `typical` is the usual frame, `worst5` the level that 5% of the frames exceed, `disturbed` the percentage of frames with a clearly audible band, and the `transient` metrics use short windows to expose pre-echo. `report` fails when one of the ratios is more than 0.1 dB higher than in our last record.
-- **Limits.** The model follows parts of BS.1387 but is not PEAQ and was not checked against listeners. Use it to compare encoders and versions, then listen. The records use all clips, also those of `validation`, so choose other sound or `--input` with `dev` clips to tune.
+- **Speed.** Only the selected clips, concatenated in lock order, once and five times at 128 kbit/s by default. The combined input ID and byte hash identify the exact selection. As for the decoders, the difference leaves out the start and only a quiet machine counts. `realtime` is seconds of sound per second, `cpu` the CPU time in ms per second of sound. `report` fails when the speed relative to FFmpeg drops by more than 5%.
+- **Quality.** Each selected clip runs separately at 96, 128 and 192 kbit/s by default. `--input synthetic` generates clicks and plucked strings. The [ear model](src/audio/ear.rs) reports noise-to-mask ratios in decibels. Lower is better. `typical` is the usual frame, `worst5` the level that 5% of the frames exceed, `disturbed` the percentage of frames with a clearly audible band, and the `transient` metrics use short windows to expose pre-echo. `report` fails when one of the ratios is more than 0.1 dB higher than in our last record.
+- **Limits.** The model follows parts of BS.1387 but is not PEAQ and was not checked against listeners. Use it to compare encoders and versions, then listen. The version 1 archive includes validation audio. Use development inputs for new trials. Only the built-in FFmpeg AAC reference and reproducible inputs can be saved.
 
-The [AAC notes](research/audio/enc/aac.md) have the results, and [results.csv](research/audio/enc/results.csv) every record.
+The [AAC notes](research/audio/enc/aac.md) have the results, and [results.csv](research/audio/enc/results.csv) holds the original records.
 
 ## Follow the muxers
 
-`tools/mux/mux.py` records the [H.264 streams](datasets/README.md#encoded-streams) of the decoders with AAC sound into fragmented MP4, plain MP4 and FLV. Nothing is encoded or decoded while the clock runs. It needs `ffmpeg` and `ffprobe` on PATH and a release build.
+Record a selected H.264 stream and generated AAC into one container at a time. The clock covers muxing only. Install FFmpeg and FFprobe on PATH.
 
 ```sh
-cargo build --release --locked -p wmedia_bench --features rayon
-python3 crates/wmedia_bench/tools/common/streams.py sync
-M=crates/wmedia_bench/tools/mux/mux.py
-python3 "$M" check                           # all streams in all containers, seconds
-python3 "$M" speed --save                    # recordings of one hour, five minutes on a quiet machine
-python3 "$M" report                          # the last record and what became worse
+python3 "$B/tools/common/streams.py" sync --stream jellyfish-10m
+bench mux mp4 check --input jellyfish-10m
+bench mux fmp4 speed --input jellyfish-10m --seconds 60 --save
+bench mux flv speed --input jellyfish-10m --save
+bench mux fmp4 report
 ```
 
 - **Correctness.** FFmpeg reads each file back. All packets must be there with the same content, times and keyframes. FLV stores whole milliseconds, so there a time may be off by one.
-- **Speed.** Recordings of one hour at 60 pictures per second. `fps` is how many pictures with their sound we write per second. The output goes nowhere, so the disk does not matter.
+- **Speed.** The default is one hour at 60 pictures per second. Each trial uses whole repetitions of the stream. The record includes the actual frame count. `fps` is how many pictures with their sound we write per second. The output goes nowhere, so the disk does not matter.
 - **Memory.** `memory` is the peak of the process after that hour. Plain MP4 keeps its index in memory until the end, so it grows with the length.
 - **Size.** `overhead` is what the container adds to the packets, in bytes per picture. The parameter sets count as part of the container.
 - **FFmpeg is only for orientation.** It copies the same hour with `-c copy`, but it also has to read an MP4 file, and its values contain that. `report` therefore compares with our own last record and fails with 10% less speed, 5% more memory or 0.5% more overhead.
 
-The [notes](research/mux/mux.md) have the results, and [results.csv](research/mux/results.csv) every record.
+The [notes](research/mux/mux.md) have the results, and [results.csv](research/mux/results.csv) holds the original records.
 
 ## Choose the coding tools
 
@@ -196,17 +242,17 @@ For example, `aq-tree-b-rdo-angles` combines both quantization stages, one B pic
 
 ## Compare two builds
 
-`python3 tools/video/enc/compare_builds.py CONTROL CANDIDATE` times two release binaries on one machine. Build each with the `rayon` feature. Every point runs three rounds in forward, reverse and forward order, with the matching reference in the same rounds. Compare the ratios repeated at the end of stderr, not frame rates from different machines or sessions. For ZeroLatency High, x264 runs veryfast with `--tune zerolatency`, as in the [comparison below](#compare-zerolatency-with-x264). The driver writes each run to stdout as CSV.
+`bench video enc h264 compare CONTROL CANDIDATE --input csgo-turn --mode zero` times two release binaries on one machine. Build each with the `rayon` feature. Every point runs three rounds in forward, reverse and forward order, with the matching reference in the same rounds. Use the ratios repeated at the end of stderr to compare the two builds in one session. For ZeroLatency High, x264 runs veryfast with `--tune zerolatency`, as in the [comparison below](#compare-zerolatency-with-x264). The driver writes each run to stdout as CSV.
 
-It uses the `mac-dev4` preset file of the current checkout and the six [regression inputs](research/video/enc/protocols/regression_inputs.md) at the screening point. Change these with `--preset`, `--split dev`, `--clip`, `--mode` and `--all-points`. A build older than the preset can reject its options. Choose an earlier `--preset` that both builds accept. Each ratio line says whether the two builds wrote the same stream. Add `--identical` for a pure speedup so that any difference fails. When the streams differ, compare quality separately before reading the speed ratio as a gain. `--no-reference` skips the external encoder.
+It uses the `mac-dev4` preset file of the current checkout and the explicit inputs at the screening point. Change these with `--preset`, `--split dev`, `--input`, `--mode` and `--all-points`. A build older than the preset can reject its options. Choose an earlier `--preset` that both builds accept. Each ratio line says whether the two builds wrote the same stream. Add `--identical` for a pure speedup so that any difference fails. When the streams differ, compare quality separately before reading the speed ratio as a gain. `--no-reference` skips the external encoder.
 
 ## Compare ZeroLatency with x264
 
-From the workspace root, run `python3 crates/wmedia_bench/tools/video/enc/tracks.py zero quality --split regression --preset mac-dev4`. The default reference is x264 veryfast with `--tune zerolatency`, High profile, one second of VBV and the same bitrate ladder and maximum GOP as wmedia. The driver checks for zero B pictures, lookahead and MB-tree, and slice threading when multithreaded. The `mac-dev4` zero preset emits Constrained High with immediate output.
+From the workspace root, run `bench video enc h264 sweep zero quality --split regression --preset mac-dev4`. The default reference is x264 veryfast with `--tune zerolatency`, High profile, one second of VBV and the same bitrate ladder and maximum GOP as wmedia. The driver checks for zero B pictures, lookahead and MB-tree, and slice threading when multithreaded. The `mac-dev4` zero preset emits Constrained High with immediate output.
 
-For the WebRTC fallback, add `--profile baseline --openh264 PATH` to `tracks.py`, `confirm.py` and `compare_builds.py --mode zero`. Use the [OpenH264 wrapper](research/video/enc/protocols/tracks_protocol.md#openh264-comparison-for-zerolatency). This selects `zero_baseline` in `mac-dev4`. For candidate-only runs use `--profile baseline` alone. Use a separate directory per profile. Both profiles keep the mode name `zero`. The driver verifies the candidate SPS and the scorecard exports `profile` and `control`. Old ZeroLatency tables without a verified profile cannot certify either track.
+For the WebRTC fallback, add `--profile baseline --openh264 PATH` to `screen`, `accept`, `sweep`, `confirm` and `compare --mode zero`. Use the [OpenH264 wrapper](research/video/enc/protocols/tracks_protocol.md#openh264-comparison-for-zerolatency). This selects `zero_baseline` in `mac-dev4`. For candidate-only runs use `--profile baseline` alone. Use a separate directory per profile. Both profiles keep the mode name `zero`. The driver verifies the candidate SPS and the scorecard exports `profile` and `control`. Old ZeroLatency tables without a verified profile cannot certify either track.
 
-Use `tools/video/enc/tool_cost.py` to time two tool sets on the same binary. Use `tools/video/enc/picture_cost.py` to split the bytes by picture type, with `--mb-tree` and `--b-frames` where the streams used them. `tools/video/enc/report.py --point-deltas` adds the bitrate and score differences at each paired setting. The report checks execution settings for every encoder and stream hashes for wmedia and OpenH264. Threaded x264 can produce different bytes across runs.
+Use `tools/video/enc/tool_cost.py` to time two tool sets on the same binary. Use `tools/video/enc/picture_cost.py` to split the bytes by picture type, with `--mb-tree` and `--b-frames` where the streams used them. `bench video enc h264 summary --point-deltas` adds the bitrate and score differences at each paired setting. The report checks execution settings for every encoder and stream hashes for wmedia and OpenH264. Threaded x264 can produce different bytes across runs.
 
 The last column in `latency.csv` is `slice_qp`, the slice QP after any VBV retries and before macroblock offsets. Use `pts` to join packets to the source pictures.
 
@@ -346,12 +392,12 @@ For Recording, the same CRF can produce very different file sizes. Use `--rates`
 
 ```sh
 B=crates/wmedia_bench
-python3 "$B/tools/video/enc/quality_delta.py" live old/quality.csv new/quality.csv > target/delivery.csv
-python3 "$B/tools/video/enc/quality_delta.py" recording old-rec/quality.csv new-rec/quality.csv --rates > target/rates.csv
-python3 "$B/tools/video/enc/quality_delta.py" live old/quality.csv new/quality.csv --curves > target/paired.csv
+python3 "$B/tools/bench.py" video enc h264 delta live old/quality.csv new/quality.csv > target/delivery.csv
+python3 "$B/tools/bench.py" video enc h264 delta recording old-rec/quality.csv new-rec/quality.csv --rates > target/rates.csv
+python3 "$B/tools/bench.py" video enc h264 delta live old/quality.csv new/quality.csv --curves > target/paired.csv
 cargo run --release --locked -p wmedia_bench --example track_bd -- --quality-delta --full-precision target/paired.csv
-python3 "$B/tools/video/enc/quality_delta.py" live old/quality.csv new/quality.csv --by-content target/release/examples/track_bd
-python3 "$B/tools/video/enc/quality_delta.py" recording old-rec/quality.csv new-rec/quality.csv --shared-quality target/release/examples/track_bd
+python3 "$B/tools/bench.py" video enc h264 delta live old/quality.csv new/quality.csv --by-content target/release/examples/track_bd
+python3 "$B/tools/bench.py" video enc h264 delta recording old-rec/quality.csv new-rec/quality.csv --shared-quality target/release/examples/track_bd
 ```
 
 Use `--shared-quality` when the builds cover different parts of the control curve. It fits each curve on its original samples and integrates all three over the same quality interval for each clip and metric. The output includes the interval, the percentage of the control's quality span it covers, and the BD-rates for old versus control, new versus control and new versus old. For example, moving from 50% to 20% excess rate saves 20% of the old stream's bits on that interval. Missing overlap or an invalid curve yields `n/a`. Keep the original two-curve scores for the acceptance gate.
@@ -366,8 +412,8 @@ Threaded x264 can produce different Live streams at the same target. To check th
 
 ```sh
 B=crates/wmedia_bench
-python3 "$B/tools/video/enc/tracks.py" live quality --split dev --side reference > target/reference-replay.csv
-python3 "$B/tools/video/enc/quality_delta.py" live dev/quality.csv target/reference-replay.csv \
+python3 "$B/tools/bench.py" video enc h264 sweep live quality --split dev --side reference > target/reference-replay.csv
+python3 "$B/tools/bench.py" video enc h264 delta live dev/quality.csv target/reference-replay.csv \
   --control-replay target/release/examples/track_bd
 ```
 
@@ -379,9 +425,9 @@ Measure the reference against itself. For example, run the same locked developme
 
 ```sh
 B=crates/wmedia_bench
-python3 "$B/tools/video/enc/tracks.py" recording quality --split dev --side reference > target/medium.csv
-python3 "$B/tools/video/enc/tracks.py" recording quality --split dev --side reference --no-mbtree > target/medium-off.csv
-python3 "$B/tools/video/enc/quality_delta.py" recording target/medium.csv target/medium-off.csv \
+python3 "$B/tools/bench.py" video enc h264 sweep recording quality --split dev --side reference > target/medium.csv
+python3 "$B/tools/bench.py" video enc h264 sweep recording quality --split dev --side reference --no-mbtree > target/medium-off.csv
+python3 "$B/tools/bench.py" video enc h264 delta recording target/medium.csv target/medium-off.csv \
   --control-effect target/release/examples/track_bd
 ```
 
@@ -390,7 +436,7 @@ Positive BD-rate means disabling the tool cost bits at equal quality. The origin
 To compare the tool's effect in **both** encoders, integrate all four rate curves over one quality interval per metric. Use two paired tables with the same original control. The second supplies the changed wmedia observations. A third, reference-only sweep supplies the changed control.
 
 ```sh
-python3 "$B/tools/video/enc/quality_delta.py" recording original/quality.csv variant/quality.csv \
+python3 "$B/tools/bench.py" video enc h264 delta recording original/quality.csv variant/quality.csv \
   --tool-effect target/medium-off.csv target/release/examples/track_bd
 ```
 
@@ -402,11 +448,11 @@ For a separate development check, run each candidate at CRF 37, 42 and 47. Use t
 
 ```sh
 B=crates/wmedia_bench
-python3 "$B/tools/video/enc/tracks.py" recording quality --split dev --side candidate --crf-tail \
+python3 "$B/tools/bench.py" video enc h264 sweep recording quality --split dev --side candidate --crf-tail \
   --encoder "$OLD_BIN" --preset "$OLD_PRESET" > target/old-tail.csv
-python3 "$B/tools/video/enc/tracks.py" recording quality --split dev --side candidate --crf-tail \
+python3 "$B/tools/bench.py" video enc h264 sweep recording quality --split dev --side candidate --crf-tail \
   --encoder "$NEW_BIN" --preset "$NEW_PRESET" > target/new-tail.csv
-python3 "$B/tools/video/enc/quality_delta.py" recording old-rec/quality.csv new-rec/quality.csv \
+python3 "$B/tools/bench.py" video enc h264 delta recording old-rec/quality.csv new-rec/quality.csv \
   --shared-quality target/release/examples/track_bd \
   --crf-tail target/old-tail.csv target/new-tail.csv > target/ranges.csv
 ```

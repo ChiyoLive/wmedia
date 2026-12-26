@@ -1,5 +1,5 @@
 //! Runs the software encoder the way an application does: the presets of the
-//! library, a pool with one thread per slice, and pictures from another thread.
+//! library, a configurable worker pool, and pictures from another thread.
 use super::run::{Log, Pictures, Run, Settings};
 use crate::Result;
 use std::{
@@ -36,7 +36,7 @@ pub(super) fn run(run: &Run) -> Result<()> {
         expect(unused_mut)
     )]
     let mut config = H264Config {
-        slices: run.threads.get(),
+        slices: run.slices.unwrap_or(run.threads.get().min(16)),
         ..H264Config::preset(mode, rate)
     };
     #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]

@@ -1,7 +1,6 @@
 """Compare Live packet delay in input frames with the matching x264 CLI, outside timing."""
 import argparse
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -14,6 +13,7 @@ import confirm
 import corpus
 import report
 import tracks
+import process
 
 
 HEADER = ("mode,clip,point,frames,x264_threads,wmedia_sha256,reference_sha256,probe_sha256,"
@@ -119,19 +119,19 @@ def cached_reference(cache, source, point, threads, version, expected=None):
     return result
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, prog=None):
+    p = argparse.ArgumentParser(prog=prog, description=__doc__)
     p.add_argument("directory", type=Path, help="contains the matching quality.csv")
     p.add_argument("--manifest", type=Path, default=tracks.DEFAULT)
     p.add_argument("--root", type=Path, default=corpus.cache_root())
-    p.add_argument("--split", choices=("dev", "regression", "validation"), action="append", required=True)
-    p.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
+    p.add_argument("--split", choices=tracks.selection.DEVELOPMENT, action="append", required=True)
+    p.add_argument("--encoder", type=Path, default=process.binary())
     p.add_argument("--preset", choices=tracks.PRESETS, required=True)
     p.add_argument("--reference-cache", type=Path, help="reuse unchanged control probes across presets")
     tracks.add_execution_options(p)
-    args = p.parse_args()
-    if len(set(args.split)) != len(args.split) or ("validation" in args.split and len(args.split) != 1):
-        p.error("provide distinct splits and keep validation separate")
+    args = p.parse_args(argv)
+    if len(set(args.split)) != len(args.split):
+        p.error("provide distinct splits")
     args.mode, args.test, args.no_bframes, args.flat_b = "live", "screen", False, False
     args.tools, env = tracks.preset(args.preset, args.mode)
     try:
@@ -148,8 +148,16 @@ def main():
     keys = sorted({(c, int(pt)) for c, pt, _ in quality})
     if not keys or not {c for c, _ in keys} <= clips.keys():
         p.error("missing Live data or unexpected split")
+    probe(args, quality, clips)
+
+
+def probe(args, quality, clips):
+    """Measure complete pairs only, against the exact quality run."""
     cache = args.reference_cache or args.directory / ".delay"
-    version = [corpus.digest(Path(shutil.which("x264") or "x264")), os.cpu_count(),
+    keys = sorted({(c, int(pt)) for c, pt, _ in quality})
+    if not keys or any((c, str(pt), side) not in quality for c, pt in keys for side in ("wmedia", "reference")):
+        raise ValueError("missing Live quality pairs")
+    version = [corpus.digest(Path(shutil.which("x264") or "x264")), process.available_cpus(),
                corpus.digest(Path(__file__)), corpus.digest(Path(tracks.__file__)),
                corpus.digest(args.manifest.with_suffix(".lock.csv"))]
     results = []
@@ -167,7 +175,3 @@ def main():
                         quality[c, str(pt), "reference"]["sha256"], probe, age, delay, depth, pending])
         print("delay", idx, len(keys), c, pt, age, delay, flush=True)
     confirm.write(args.directory / "delay.csv", HEADER, results)
-
-
-if __name__ == "__main__":
-    main()

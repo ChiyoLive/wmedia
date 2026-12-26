@@ -8,6 +8,7 @@ import subprocess
 import report
 import scorecard
 import tracks
+import process
 
 KEY = ["mode", "clip", "point", "side"]
 FAILURE = KEY + ["reason", "rejected_input_pts"]
@@ -75,39 +76,38 @@ def collect(folder, manifest, modes, controls=None):
     return table, failed
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, help="contains MODE-SPLIT.csv and .log from tracks.py quality")
+def main(argv=None, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
+    parser.add_argument("directory", type=Path, help="contains MODE-SPLIT.csv and .log from the quality sweep")
     parser.add_argument("--mode", action="append", choices=tracks.MODES)
     parser.add_argument("--manifest", type=Path, default=tracks.DEFAULT,
                         help="locked input manifest used for these quality runs")
-    parser.add_argument("--clip", action="append", help="join only these clips, default the whole split")
+    parser.add_argument("--input", dest="clip", action="append", help="join only these clips, default the whole split")
     parser.add_argument("--validation", action="store_true", help="validation only, default regression plus dev")
-    parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
+    parser.add_argument("--bd", type=Path, default=process.binary("examples/track_bd"))
     parser.add_argument("--controls", type=Path, help="quality.csv for --side candidate runs")
     args = parser.parse_args(argv)
     splits = ("validation",) if args.validation else ("regression", "dev")
     manifest = scorecard.inputs(splits, args.manifest, args.clip)
     if not manifest:
         parser.error("no clips in the selected splits")
-    folder = args.directory
-    table, failed = collect(folder, manifest, args.mode or ("zero", "live"), args.controls)
+    assemble(args.directory, manifest, args.mode or ("zero", "live"), args.bd, args.controls)
+
+
+def assemble(folder, manifest, modes, integrator, controls=None):
+    table, failed = collect(folder, manifest, modes, controls)
     formats = {"execution" in r for r in table.values()}
     if len(formats) > 1:
-        parser.error("cannot mix automatic and historical rows, replay archives with --execution fixed4")
+        raise ValueError("cannot mix automatic and historical rows, replay archives with --execution fixed4")
     if True in formats:
         for row in table.values():
             tracks.execution_policy(row, tracks.rate(manifest[row["clip"]]["fps"]))
 
     def curves(path, output):
         with (folder / output).open("w") as out:
-            subprocess.run([args.bd, "--full-precision", path], stdout=out, check=True)
+            subprocess.run([integrator, "--full-precision", path], stdout=out, check=True)
 
     write(folder / "quality.csv", tracks.AUDITED_HEADER if True in formats else tracks.HEADER, table)
     write(folder / "failures.csv", FAILURE, failed)
     curves(folder / "quality.csv", "curves.csv")
     print(len(table), "verified rows,", len(failed), "recorded failures")
-
-
-if __name__ == "__main__":
-    main()

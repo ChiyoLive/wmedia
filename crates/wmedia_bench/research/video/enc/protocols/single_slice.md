@@ -55,7 +55,7 @@ Time separately on an idle Mac. The default timing run covers QP 34. Use `--rc a
 
 The [Apple M1 results](../mac/other_encoders.md) cover all 1,518 points across three presets, including the two Mini Metro Live extensions for each preset.
 
-Use [rusty_tracks.py](../../../../tools/video/enc/rusty_tracks.py) for a separate comparison of complete encoders. Use the [profile-specific controls](tracks_protocol.md) for acceptance. Build the external adapter [as above](#build) in the pinned [0.17.4 checkout](https://github.com/Remade-With-Rust/rusty_h264/tree/bc2f54e0f22ec516864c21c0177a8d426b225a89). The `base` and `high` argument values retain the single-slice I/P settings. The new track arguments exercise the [encoder API](https://docs.rs/rusty_h264-encoder/0.17.4/rusty_h264_encoder/) at each of Fast, Balanced and Quality.
+Use [`bench.py video enc h264 rusty`](../../../../tools/video/enc/rusty_tracks.py) for a separate comparison of complete encoders. Use the [profile-specific controls](tracks_protocol.md) for acceptance. Build the external adapter [as above](#build) in the pinned [0.17.4 checkout](https://github.com/Remade-With-Rust/rusty_h264/tree/bc2f54e0f22ec516864c21c0177a8d426b225a89). The `base` and `high` argument values retain the single-slice I/P settings. The new track arguments exercise the [encoder API](https://docs.rs/rusty_h264-encoder/0.17.4/rusty_h264_encoder/) at each of Fast, Balanced and Quality.
 
 | Track | wmedia | rusty_h264 |
 |---|---|---|
@@ -72,15 +72,15 @@ Prepare all three wmedia tables with the [whole-machine protocol](tracks_protoco
 ```sh
 for mode in zero live recording; do
   for preset in fast balanced quality; do
-    python3 "$B/tools/video/enc/rusty_tracks.py" "$OUT/$mode/$preset" "$Q/$mode/quality.csv" \
-      "$mode" "$preset" --control "$D/bin/rusty_control" --candidate mac-dev4
+    python3 "$B/tools/bench.py" video enc h264 rusty "$OUT/$mode/$preset" "$Q/$mode/quality.csv" \
+      "$mode" "$preset" --control "$D/bin/rusty_control" --candidate mac-dev4 --split regression --split dev
   done
 done
 ```
 
-* Repeat `--clip NAME` to compare only some clips. The quality table must cover the same ones. Quality runs may run concurrently in separate directories. The driver checks the parameter sets, packet sizes and picture counts and decodes each output with FFmpeg. See `control.csv` for B and IDR counts, the first unaffordable packet (zero-based) and the maximum debt against a one-second buffer. This diagnostic budget is imposed by wmedia. Include every encoded rate even when the budget is exceeded.
+* For a subset, replace the two split options with repeated `--input NAME` arguments. The quality table must cover the same ones. Quality runs may run concurrently in separate directories. The driver checks the parameter sets, packet sizes and picture counts and decodes each output with FFmpeg. See `control.csv` for B and IDR counts, the first unaffordable packet (zero-based) and the maximum debt against a one-second buffer. This diagnostic budget is imposed by wmedia. Include every encoded rate even when the budget is exceeded.
 * Inspect `curves.csv` for wmedia's BD-rate relative to each preset at equal PSNR, SSIM dB and VMAF. Use actual Annex B rates. A shared value of CRF and QP does not identify equal quality. Keep undefined curves, including repeated streams, non-increasing metrics and disjoint ranges, out of metric medians and report the denominators.
-* For timing run the same commands serially on an idle Mac with `--time screen` or `--time all`. The screen selects the third ABR rate and CRF/QP 27 on every clip. The full run can extend a screen in place. Every timed point uses the [load guard and three alternating pairs](tracks_protocol.md) with both hashes checked against the quality runs. Compare process medians in `pairs.csv`. Timings at different rate or quality are workload comparisons. Interpret the generic gate columns only as diagnostics.
+* For timing run the same commands serially on an idle machine with `--time screen` or `--time all`. The screen selects the third ABR rate and CRF/QP 27 on every clip. The full run can extend a screen in place. Every timed point uses the [load guard and three alternating pairs](tracks_protocol.md) with both hashes checked against the quality runs. Compare process medians in `pairs.csv`. Timings at different rate or quality are workload comparisons. Interpret the generic gate columns only as diagnostics.
 
 ## Trace the original four-slice tracks
 
@@ -117,10 +117,10 @@ Use a release build and the executable x264 control. Later candidate-only runs c
 B=crates/wmedia_bench
 R=$(mktemp -d)
 for split in regression dev; do
-  python3 "$B/tools/video/enc/tracks.py" recording quality --execution fixed4 --split "$split" --preset mac-v1 \
+  python3 "$B/tools/bench.py" video enc h264 sweep recording quality --execution fixed4 --split "$split" --preset mac-v1 \
     > "$R/recording-$split.csv" 2> "$R/recording-$split.log" || exit 1
 done
-python3 "$B/tools/video/enc/join_quality.py" "$R" --mode recording
-python3 "$B/tools/video/enc/confirm.py" "$R" --execution fixed4 --preset mac-v1 --split regression --split dev
-python3 "$B/tools/video/enc/scorecard.py" "$R" --mode recording --split regression --split dev
+python3 "$B/tools/bench.py" video enc h264 join "$R" --mode recording
+python3 "$B/tools/bench.py" video enc h264 confirm "$R" --execution fixed4 --preset mac-v1 --split regression --split dev
+python3 "$B/tools/bench.py" video enc h264 score "$R" --mode recording --split regression --split dev
 ```

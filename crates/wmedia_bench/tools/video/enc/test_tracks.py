@@ -278,8 +278,9 @@ class TrackTests(unittest.TestCase):
             "chosen": dict(split="dev", media="both", width="1920", height="1080", fps="30000/1001",
                            frame_count="600", clip_id="chosen", pixel_sha256="abcd"),
         }
-        with (patch.object(tracks, "load", return_value=rows),
+        with (patch.object(tracks.selection, "load", return_value=rows),
               patch.object(tracks.corpus, "check_pair") as check,
+              patch.object(Path, "is_file", return_value=True),
               patch.object(tracks.corpus, "pixels") as pixels):
             path = Path("cache/clips/abcd/chosen.yuv")
             self.assertEqual(list(tracks.locked_inputs("dev", Path("cache"))),
@@ -299,8 +300,9 @@ class TrackTests(unittest.TestCase):
             "chosen": dict(split="dev", media="video", width="1280", height="720", fps="50",
                            frame_count="120", clip_id="chosen", pixel_sha256="abcd"),
         }
-        with (patch.object(tracks, "load", return_value=rows) as load,
+        with (patch.object(tracks.selection, "load", return_value=rows) as load,
               patch.object(tracks.corpus, "check_pair"),
+              patch.object(Path, "is_file", return_value=True),
               patch.object(tracks.corpus, "pixels") as pixels):
             files = list(tracks.locked_inputs("dev", Path("audit"), manifest=manifest))
             self.assertEqual(files, [(Path("audit/clips/abcd/chosen.yuv"), 1280, 720, 50, 120)])
@@ -322,13 +324,13 @@ class TrackTests(unittest.TestCase):
             self.assertEqual(exc.exception.code, 2)
 
     def test_locked_extension_selection_is_development_only(self):
-        args = ["tracks", "live", "quality", "--clip", "mini-metro", "--split"]
+        args = ["tracks", "live", "quality", "--input", "mini-metro", "--split"]
         with (patch("sys.argv", [*args, "dev", "--half-rate"]), redirect_stdout(StringIO()),
               patch.object(tracks, "check_control_version"),
               patch.object(tracks, "locked_inputs", return_value=[]) as inputs):
             tracks.main()
         self.assertEqual(inputs.call_args.args[2], {"mini-metro"})
-        with (patch("sys.argv", [*args, "dev", "--clip", "typo"]), redirect_stderr(StringIO()) as err,
+        with (patch("sys.argv", [*args, "dev", "--input", "typo"]), redirect_stderr(StringIO()) as err,
               self.assertRaises(SystemExit)):
             tracks.main()
         self.assertIn("typo", err.getvalue())

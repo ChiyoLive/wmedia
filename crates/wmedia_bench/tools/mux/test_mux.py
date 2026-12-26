@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import unittest
 
 import mux
+from record_fixtures import archive
 
 LOG = "video,1,0,1\naudio,1024\nvideo,2,1,0\naudio,2048\n"
 
@@ -49,16 +50,16 @@ class MuxTests(unittest.TestCase):
     def test_report_compares_with_our_own_record(self):
         def record(commit, **change):
             base = {"schema": "1", "date": commit, "commit": commit, "machine": "cpu", "version": "v", "container": "mp4",
-                    "stream_id": "a", "stream_sha256": "1", "seconds": "3600", "rounds": "3", "unit": ""}
+                    "stream_id": "a", "stream_sha256": "1", "seconds": "3600", "rounds": "3"}
             sides = {"wmedia": {"fps": 1e5, "memory": 40, "overhead": 50} | change, "ffmpeg": {"fps": 2e5, "memory": 60}}
-            return [base | {"muxer": side, "metric": k, "value": str(v)} for side, values in sides.items()
+            return [base | {"muxer": side, "metric": k, "unit": mux.UNITS[k], "value": str(v)} for side, values in sides.items()
                     for k, v in values.items()]
 
         def report(*records):
             with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as out:
-                args = SimpleNamespace(results=Path(tmp) / "results.csv", machine="cpu")
+                args = SimpleNamespace(results=Path(tmp) / "results.csv", machine="cpu", container="mp4", seconds=None)
                 for rows in records:
-                    mux.RECORDS.append(args.results, rows)
+                    archive(mux.RECORDS, args.results, rows)
                 return mux.report(args, {"a": {}}), out.getvalue()
         ok, text = report(record("1"))
         self.assertTrue(ok)

@@ -9,7 +9,10 @@ import sys
 import tempfile
 
 import _common  # noqa: F401
+import corpus
 import cpu_load
+import driver
+import selection
 import process
 import records
 import streams
@@ -25,15 +28,9 @@ CONTAINERS = {"fmp4": ["-f", "mp4", "-movflags", "+frag_every_frame+empty_moov+d
               "mp4": ["-f", "mp4"], "flv": ["-f", "flv"]}
 # How far a time may be off. FLV has milliseconds and FFprobe prints microseconds.
 TOLERANCE = {"fmp4": 2e-6, "mp4": 2e-6, "flv": 0.00101}
-# Streams for `speed`, with and without B pictures.
-STREAMS = ("bunny-60", "openarena-30")
 HOUR = 3600
 # Worse than our last record. The speed depends on what else the machine does, the rest hardly.
 SLOWER, MORE_MEMORY, MORE_BYTES = 0.9, 1.05, 1.005
-
-
-def binary():
-    return Path("target/release/wmedia_bench" + (".exe" if os.name == "nt" else "")).resolve()
 
 
 def run(*args):
@@ -41,11 +38,6 @@ def run(*args):
     if done.returncode:
         raise ValueError(f"{Path(args[0]).name} failed: {done.stderr.strip()[-300:]}")
     return done
-
-
-def values(text):
-    """The key=value lines of the driver."""
-    return dict(line.split("=", 1) for line in text.splitlines() if re.match(r"[a-z0-9_]+=", line))
 
 
 def nal_units(data):
@@ -111,7 +103,7 @@ def problem(args, row, container, sound, folder):
     base = folder / f"{row['stream_id']}.{container}"
     path, log, video, audio = (base.with_name(base.name + end) for end in (".out", ".log", ".h264", ".aac"))
     try:
-        result = values(run(args.bin, "mux", container, source, "--audio", sound, "--fps", FPS, "--output", path,
+        result = process.values(run(args.bin, "mux", container, source, "--audio", sound, "--fps", FPS, "--output", path,
                             "--log", log).stderr)
         if path.stat().st_size != int(result["bytes"]):
             return "the file has another size than reported"
@@ -146,8 +138,8 @@ def make_sound(args, folder):
 
 
 def check(args, rows, sound, folder):
-    jobs = [(row, container) for row in rows.values() for container in CONTAINERS]
-    with ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 4)) as pool:
+    jobs = [(row, args.container) for row in rows.values()]
+    with ThreadPoolExecutor(max(1, process.available_cpus() // 4)) as pool:
         found = pool.map(lambda job: problem(args, *job, sound, folder), jobs)
         bad = [f"{row['stream_id']} in {container}: {text}" for (row, container), text in zip(jobs, found, strict=True) if text]
     print("\n".join([*bad, f"{len(bad)} of {len(jobs)} recordings are wrong"]), flush=True)
@@ -159,7 +151,7 @@ def run_wmedia(args, row, container, sound, repeat):
     with tempfile.TemporaryFile("w+", encoding="utf-8") as log:
         _, _, memory = process.timed(cmd, log)
         log.seek(0)
-        result = values(log.read())
+        result = process.values(log.read())
     frames = int(result["frames"])
     return {"fps": frames / float(result["seconds"]), "memory": memory,
             "overhead": (int(result["bytes"]) - int(result["payload"])) / frames}
@@ -181,34 +173,35 @@ def run_ffmpeg(args, source, container, repeat, frames):
 
 def measure(args, version, row, container, sound, folder):
     """The rows of one stream in one container."""
-    repeat = args.seconds * FPS // int(row["frames"])
+    repeat = max(1, args.seconds * FPS // int(row["frames"]))
     source = folder / f"{row['stream_id']}.mp4"
     if not source.exists():
         run(args.bin, "mux", "mp4", streams.stream_path(row, args.root), "--audio", sound, "--fps", FPS, "--output", source)
     cpu, frames = cpu_load.host(), repeat * int(row["frames"])
+    protocol = f"mux/{FPS}Hz/frames={frames}/audio={corpus.digest(sound)}"
     sides = {records.OURS: lambda: run_wmedia(args, row, container, sound, repeat),
              "ffmpeg": lambda: run_ffmpeg(args, source, container, repeat, frames)}
     samples = records.alternate({name: lambda run=run: cpu_load.alone(cpu, run) for name, run in sides.items()}, args.rounds)
     rows = []
     for name, runs in samples.items():
-        rows += RECORDS.rows(args, version, records.middle(runs), muxer=name, container=container,
+        rows += RECORDS.rows(args, version, records.middle(runs), protocol=protocol, muxer=name, container=container,
                              stream_id=row["stream_id"], stream_sha256=row["stream_sha256"], seconds=str(args.seconds))
     return rows
 
 
 def speed(args, rows, sound, folder):
-    version = records.versions(args.save)
+    version = records.versions(args)
     if not check(args, rows, sound, folder):
         raise ValueError("a wrong recording has no speed")
     measured = []
     for name, row in rows.items():
-        for container in CONTAINERS:
-            point = measure(args, version, row, container, sound, folder)
-            measured += point
-            print(f"{name} in {container}", file=sys.stderr, flush=True)
-            # What is done stays if another program disturbs the rest.
-            if args.save:
-                RECORDS.append(args.results, point)
+        container = args.container
+        point = measure(args, version, row, container, sound, folder)
+        measured += point
+        print(f"{name} in {container}", file=sys.stderr, flush=True)
+        # What is done stays if another program disturbs the rest.
+        if args.save:
+            RECORDS.append(args.results, point)
     print(table(measured))
     return True
 
@@ -238,43 +231,31 @@ def worse(before, after, describe):
 
 
 def report(args, rows):
-    return RECORDS.report(args.results, args.machine, lambda row: row["stream_id"] in rows, table,
+    def wanted(row):
+        return (row["container"] == args.container and (rows is None or row["stream_id"] in rows)
+                and (args.seconds is None or int(row["seconds"]) == args.seconds))
+
+    return RECORDS.report(args.results, args.machine, wanted, table,
                           "{stream_id} in {container}".format_map, worse,
                           "changes of over 10% in time, 5% in memory or 0.5% in size for the worse")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("check", "speed", "report"))
-    streams.add_selection(parser)
-    parser.add_argument("--bin", type=Path, default=binary(), help="release build")
-    parser.add_argument("--seconds", type=int, default=HOUR, help="speed: length of the recording")
-    parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--save", action="store_true", help="speed: append to the results")
-    parser.add_argument("--results", type=Path, default=RESULTS)
-    parser.add_argument("--machine", help="report: name of the processor if not this one")
-    args = parser.parse_args()
-    args.root = args.root.expanduser()
-    if args.action != "check" and not (args.stream or args.set):
-        args.stream = list(STREAMS)
-    args.set = args.set or (None if args.stream else "speed")
-    if args.rounds < 1 or args.seconds < 60:
-        parser.error("--rounds must be positive and --seconds at least 60")
-    try:
-        rows = streams.select(streams.pinned(), args)
-        if args.action == "report":
-            ok = report(args, rows)
-        else:
-            for name, row in rows.items():
-                if not streams.stream_path(row, args.root).exists():
-                    raise ValueError(f"{name} is missing. Run tools/common/streams.py sync")
-            with tempfile.TemporaryDirectory() as name:
-                folder = Path(name)
-                ok = {"check": check, "speed": speed}[args.action](args, rows, make_sound(args, folder), folder)
-    except (OSError, ValueError, cpu_load.BusyHost, subprocess.CalledProcessError) as e:
-        sys.exit(str(e))
-    sys.exit(not ok)
+def perform(args):
+    if args.action == "report":
+        return report(args, selection.stream_filter(args))
+    if args.seconds is None:
+        args.seconds = HOUR
+    if args.seconds < 60:
+        raise ValueError("--seconds must be at least 60")
+    rows = selection.checked_streams(args)
+    with tempfile.TemporaryDirectory() as name:
+        folder = Path(name)
+        return {"check": check, "speed": speed}[args.action](args, rows, make_sound(args, folder), folder)
 
 
-if __name__ == "__main__":
-    main()
+def main(argv, prog, container):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
+    driver.options(parser, encoded=True)
+    parser.set_defaults(container=container)
+    parser.add_argument("--seconds", type=int, help="speed recording length in seconds, default 3600")
+    driver.run(parser, RESULTS, perform, argv)

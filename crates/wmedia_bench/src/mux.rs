@@ -1,4 +1,4 @@
-//! Records packets into a container. `tools/mux/mux.py` measures the process.
+//! Records packets into a container. `tools/bench.py mux` measures the process.
 use crate::{Result, video::dec::h264::Units};
 use clap::{Args, ValueEnum};
 use std::{

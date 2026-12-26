@@ -1,7 +1,6 @@
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 from io import StringIO
-import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -11,6 +10,7 @@ from unittest.mock import patch
 
 import decode
 import records
+from record_fixtures import archive, version
 
 SHA = hashlib.sha256(b"pictures").hexdigest()
 ROW = {"stream_id": "a", "needs": "", "output_sha256": SHA, "stream_sha256": "1" * 64, "frames": "4", "codec": "h264"}
@@ -27,14 +27,17 @@ def child(out="pictures", err="frames=4\ndamaged=0\nseconds=0.5\n", code=0):
 
 def record(date, fps, threads="1", **change):
     base = {"schema": "1", "date": date, "commit": "c" + date, "machine": "cpu", "backend": "software", "version": "v",
-            "stream_id": "a", "stream_sha256": "1", "threads": threads, "rounds": "3", "unit": ""} | change
-    return [{**base, "decoder": name, "metric": metric, "value": str(value)}
+            "stream_id": "a", "stream_sha256": "1", "threads": threads, "rounds": "3"} | change
+    return [{**base, "decoder": name, "metric": metric, "unit": decode.UNITS[metric], "value": str(value)}
             for name, side in (("wmedia", OURS | {"fps": fps}), ("ffmpeg", OTHER)) for metric, value in side.items()]
 
 
 class DecodeTests(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(backend="software", threads=[1], rounds=3, damage=None, save=False, machine="cpu")
+        machine = patch.object(records.process, "machine", return_value="cpu")
+        machine.start()
+        self.addCleanup(machine.stop)
         for name, value in (("host", lambda: None), ("alone", lambda cpu, run: run())):
             patcher = patch.object(decode.cpu_load, name, value)
             patcher.start()
@@ -75,7 +78,7 @@ class DecodeTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             self.args.results, self.args.save = Path(tmp) / "dec/results.csv", True
             with (patch.object(decode, "DECODERS", {"wmedia": run("wmedia", OURS), "ffmpeg": run("ffmpeg", OTHER)}),
-                  patch.object(records, "output", lambda *c: "" if "status" in c else "a b c"),
+                  patch.object(records, "versions", return_value=version()),
                   patch.object(decode, "check", return_value=True) as check,
                   redirect_stdout(StringIO()) as out, redirect_stderr(StringIO())):
                 decode.speed(self.args, {"a": ROW})
@@ -107,7 +110,7 @@ class DecodeTests(unittest.TestCase):
             self.args.results, self.args.save = Path(tmp) / "results.csv", True
             with (patch.object(decode, "DECODERS", {"wmedia": run, "ffmpeg": lambda *_: OTHER}),
                   patch.object(decode, "live", return_value=LIVE),
-                  patch.object(records, "output", lambda *c: "" if "status" in c else "a b c"),
+                  patch.object(records, "versions", return_value=version()),
                   patch.object(decode, "check", return_value=True),
                   redirect_stdout(StringIO()), redirect_stderr(StringIO())):
                 decode.speed(self.args, {"a": row})
@@ -128,7 +131,7 @@ class DecodeTests(unittest.TestCase):
             with (patch.object(decode, "DECODERS", {"wmedia": lambda *_: OURS, "ffmpeg": lambda *_: OTHER}),
                   patch.object(decode, "repeated", lambda *_: ROW | {"frames": "20"}),
                   patch.object(decode, "live", return_value=LIVE) as live):
-                rows = decode.measure(self.args, {"wmedia": "a", "ffmpeg": "b"}, ROW, threads)
+                rows = decode.measure(self.args, version("a", "b"), ROW, threads)
             self.assertEqual(live.call_count, count)
             self.assertEqual("17.0 / 33.0 / 50.0" in decode.table(rows), bool(count))
 
@@ -142,7 +145,7 @@ class DecodeTests(unittest.TestCase):
                   patch.object(decode, "repeated", lambda *_: ROW | {"frames": "20"}),
                   patch.object(decode, "live", return_value=LIVE),
                   patch.object(decode, "download", return_value=copy) as download):
-                rows = decode.measure(self.args, {"wmedia": "a", "ffmpeg": "b"}, ROW, 1)
+                rows = decode.measure(self.args, version("a", "b"), ROW, 1)
             self.assertEqual(download.call_count, count)
             self.assertEqual("| 1.2 / 2.0 |" in decode.table(rows), bool(count))
 
@@ -152,11 +155,12 @@ class DecodeTests(unittest.TestCase):
             decode.speed(self.args, {"a": ROW})
 
     def test_report_compares_with_the_record_before(self):
+        self.args.backend, self.args.threads = None, None
         def report(*records):
             with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as out:
                 self.args.results = Path(tmp) / "results.csv"
                 for rows in records:
-                    decode.RECORDS.append(self.args.results, rows)
+                    archive(decode.RECORDS, self.args.results, rows)
                 return decode.report(self.args, {"a": ROW}), out.getvalue()
         self.assertTrue(report(record("1", 80))[0])
         self.assertTrue(report(record("1", 80), record("2", 77))[0])
@@ -181,7 +185,7 @@ class DecodeTests(unittest.TestCase):
                 self.assertIn("0 of 1 points have an earlier record", text)
 
     def test_thread_counts(self):
-        self.assertEqual(decode.thread_counts("1,4,all,4"), list(dict.fromkeys([1, 4, os.cpu_count()])))
+        self.assertEqual(decode.thread_counts("1,4,all,4"), list(dict.fromkeys([1, 4, decode.process.available_cpus()])))
         self.assertRaises(ValueError, decode.thread_counts, "x")
 
 

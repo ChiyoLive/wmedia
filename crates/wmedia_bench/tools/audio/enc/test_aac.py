@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import aac
+from record_fixtures import archive, version
 
 NOISE = dict(zip(aac.NOISE, (-1.5, -2., -3., 0.5, -4., -5.), strict=True))
 
@@ -20,7 +21,7 @@ class AacTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
         self.args = SimpleNamespace(bin="wmedia_bench", ear="audio_quality", encoder="aac", bitrate=[128_000], jobs=1,
-                                    rounds=3, save=False, machine="cpu", csv=None, results=self.folder / "results.csv")
+                                    rounds=3, save=False, input=None, split=None, machine="cpu", csv=None, results=self.folder / "results.csv")
 
     def fake(self, stderr="", more=1024, delay=1024):
         """Stand in for the encoder, FFmpeg and the ear model. `more` samples come out than went in."""
@@ -38,14 +39,25 @@ class AacTests(unittest.TestCase):
 
     def record(self, commit, clip="clip", bitrate="128000", **change):
         base = {"schema": "1", "date": commit, "commit": commit, "machine": "cpu", "version": "v", "input_id": clip,
-                "input_sha256": "1", "bitrate": bitrate, "rounds": "1", "unit": ""}
-        aac.RECORDS.append(self.args.results, [
-            base | {"encoder": side, "metric": metric, "value": str(value)} for side in aac.SIDES
+                "input_sha256": "1", "bitrate": bitrate, "rounds": "1"}
+        archive(aac.RECORDS, self.args.results, [
+            base | {"encoder": side, "metric": metric, "unit": aac.UNITS[metric], "value": str(value)} for side in aac.SIDES
             for metric, value in ({"kbps": 128} | NOISE | (change if side == "wmedia" else {})).items()])
 
     def report(self):
         with redirect_stdout(StringIO()) as out:
             return aac.report(self.args), out.getvalue()
+
+    def test_named_input_needs_no_other_audio_files(self):
+        self.args.file, self.args.manifest, self.args.root = None, aac.selection.DEFAULT, self.folder
+        self.args.input = ["bunny-sound"]
+        with patch.object(aac.selection, "checked_path", return_value=self.folder / "demo") as found:
+            self.assertEqual([i.name for i in aac.inputs(self.args, self.folder)], self.args.input)
+            found.assert_called_once()
+            self.assertEqual(found.call_args.args[0]["clip_id"], "bunny-sound")
+        self.args.input = ["tears-sound"]
+        with self.assertRaisesRegex(ValueError, "outside selected split"):
+            aac.inputs(self.args, self.folder)
 
     def test_synthetic_clip_is_repeatable_stereo_within_range(self):
         a, b = self.folder / "a.f32", self.folder / "b.f32"
@@ -77,17 +89,19 @@ class AacTests(unittest.TestCase):
         def run(_, __, seconds):
             # Two seconds to start, then 50 times real time.
             return {"realtime": seconds / (2 + seconds / 50), "cpu": (2000 + 20 * seconds) / seconds, "memory": 9}
-        with (patch.object(aac, "SIDES", {"wmedia": run, "ffmpeg": run}), patch.object(aac, "clips", lambda _: [self.clip()]),
+        with (patch.object(aac, "SIDES", {"wmedia": run, "ffmpeg": run}), patch.object(aac, "inputs", lambda *_: [self.clip()]),
               patch.object(aac, "check", return_value=True) as check,
-              patch.object(aac.records, "versions", lambda _: {"wmedia": "a", "ffmpeg": "b"}),
+              patch.object(aac.records, "versions", return_value=version("a", "b")),
+              patch.object(aac.process, "machine", return_value="cpu"),
               patch.object(aac.cpu_load, "host", lambda: None), patch.object(aac.cpu_load, "alone", lambda _, r: r()),
               redirect_stdout(StringIO()) as out):
             aac.speed(self.args, self.folder)
-            self.assertIn("| all-sound | 128 | 50 / 50 | 100% | 20.0 / 20.0 | 9 / 9 |", out.getvalue())
+            self.assertIn("| clip | 128 | 50 / 50 | 100% | 20.0 / 20.0 | 9 / 9 |", out.getvalue())
             check.return_value = False
             self.assertRaises(ValueError, aac.speed, self.args, self.folder)
 
     def test_report_notices_more_noise(self):
+        self.args.bitrate = None
         self.record("1")
         self.assertTrue(self.report()[0])
         self.record("2", typical=-1.9, disturbed=9)
@@ -108,10 +122,10 @@ class AacTests(unittest.TestCase):
         self.assertIn("| 96 | wmedia | 128.0 | -1.50 | -1.00 |", text)
         self.assertIn("| a | -1.0 / -2.0 | -4.0 / -2.0 |\n| b | – | -8.0 / -2.0 |", text)
 
-    @unittest.skipUnless(shutil.which("ffmpeg") and aac.executable("wmedia_bench").exists()
-                         and aac.executable("examples/audio_quality").exists(), "requires FFmpeg and a release build")
+    @unittest.skipUnless(shutil.which("ffmpeg") and aac.process.binary("wmedia_bench").exists()
+                         and aac.process.binary("examples/audio_quality").exists(), "requires FFmpeg and a release build")
     def test_more_bits_leave_less_noise(self):
-        self.args.bin, self.args.ear = aac.executable("wmedia_bench"), aac.executable("examples/audio_quality")
+        self.args.bin, self.args.ear = aac.process.binary("wmedia_bench"), aac.process.binary("examples/audio_quality")
         path = self.folder / "synthetic.f32"
         aac.synthetic(path)
         clip = aac.Input("synthetic", "1", path)

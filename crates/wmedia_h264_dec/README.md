@@ -76,7 +76,7 @@ The decoder is compared with 204 streams of the [ITU-T H.264.1](https://www.itu.
 
 ```sh
 python3 crates/wmedia_bench/tools/common/streams.py sync --set conformance
-python3 crates/wmedia_bench/tools/video/dec/decode.py check --set conformance
+python3 crates/wmedia_bench/tools/bench.py video dec h264 check --set conformance
 ```
 
 With `--damage SEED` the second command damages the streams at random and only checks that decoding goes on.
