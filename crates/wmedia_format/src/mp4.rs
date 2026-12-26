@@ -15,6 +15,10 @@ pub(crate) const PICTURE_INDEX: u64 = 32;
 pub(crate) const SOUND_INDEX: u64 = 12;
 /// Fixed boxes of a track, or of the movie, take less.
 const HEADERS: u64 = 1024;
+/// Type of the box with the session of a recording that has a journal.
+const SESSION: [u8; 16] = [
+    0x6b, 0x1f, 0x9e, 0x52, 0x0d, 0x3a, 0x4c, 0x87, 0x9b, 0x64, 0xe1, 0x35, 0x7a, 0xc8, 0x20, 0xdf,
+];
 
 pub(crate) struct Sample<'a> {
     pub time: u64,
@@ -63,19 +67,19 @@ impl<T> Table<T> {
     }
 }
 
-struct Picture {
-    offset: u64,
-    size: u32,
-    delay: u32,
-    duration: u32,
-    key: bool,
+pub(crate) struct Picture {
+    pub offset: u64,
+    pub size: u32,
+    pub delay: u32,
+    pub duration: u32,
+    pub key: bool,
 }
 
 enum Samples {
     Video {
         table: Table<Picture>,
-        // Decode time of the last picture.
-        last: u64,
+        /// Decode time and composition delay of the last picture.
+        last: (u64, u32),
     },
     /// All units have the same duration. The upper 48 bits are the offset in
     /// the file and the lower 16 the size.
@@ -114,7 +118,9 @@ pub(crate) struct Entry<'a> {
 /// copy that is dropped undoes a rejected write.
 #[derive(Clone, Copy)]
 pub(crate) struct Writer {
-    offset: u64,
+    /// Bytes of the file so far.
+    pub offset: u64,
+    pub session: Option<[u8; 16]>,
     index: u64,
     sequence: u32,
 }
@@ -189,9 +195,11 @@ pub(crate) fn avc_entry(
 }
 
 impl Writer {
-    pub fn new() -> Self {
+    /// A file with a session says so in a box after its type.
+    pub fn new(session: Option<[u8; 16]>) -> Self {
         Self {
             offset: 0,
+            session,
             index: HEADERS,
             sequence: 0,
         }
@@ -214,6 +222,12 @@ impl Writer {
             b.word(1);
             b.bytes(b"iso6isommp41");
         });
+        if let Some(session) = self.session {
+            out.atom(b"uuid", |b| {
+                b.bytes(&SESSION);
+                b.bytes(&session);
+            });
+        }
         if let Some(tracks) = fragmented {
             moov(&mut out, tracks, true);
         }
@@ -221,12 +235,18 @@ impl Writer {
         out.0
     }
 
+    /// The offset of a sample that comes next.
+    pub fn place(&mut self, len: u32) -> Option<u64> {
+        let offset = self.offset.checked_add(8)?;
+        self.offset = self.offset.checked_add(len.checked_add(8)?.into())?;
+        Some(offset)
+    }
+
     /// Append a sample and return its offset in the file.
     pub fn sample(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> Option<u64> {
-        let size = u32::try_from(bytes.len()).ok()?.checked_add(8)?;
-        let offset = self.offset.checked_add(8)?;
-        self.offset = self.offset.checked_add(size.into())?;
-        out.extend_from_slice(&size.to_be_bytes());
+        let len = u32::try_from(bytes.len()).ok()?;
+        let offset = self.place(len)?;
+        out.extend_from_slice(&(len + 8).to_be_bytes());
         out.extend_from_slice(b"mdat");
         out.extend_from_slice(bytes);
         Some(offset)
@@ -266,15 +286,17 @@ impl Writer {
 
     /// The final index. Frees the table of each track as soon as it is
     /// written, so both exist in full for one track only.
-    pub fn finish(self, tracks: &mut [Entry]) -> Vec<u8> {
+    ///
+    /// Also returns the duration of the movie.
+    pub fn finish(self, tracks: &mut [Entry]) -> (Vec<u8>, u64) {
         // Never moves, and untouched pages take no memory.
         let mut out = Boxes(Vec::with_capacity(self.index as usize));
-        moov(&mut out, tracks, false);
-        out.0
+        let duration = moov(&mut out, tracks, false);
+        (out.0, duration)
     }
 }
 
-fn moov(out: &mut Boxes, tracks: &mut [Entry], fragmented: bool) {
+fn moov(out: &mut Boxes, tracks: &mut [Entry], fragmented: bool) -> u64 {
     let duration = tracks.iter().map(Entry::end).max().unwrap_or(0);
     let next = tracks.iter().map(|t| t.track.id).max().unwrap_or(0) + 1;
     out.atom(b"moov", |b| {
@@ -298,6 +320,7 @@ fn moov(out: &mut Boxes, tracks: &mut [Entry], fragmented: bool) {
             });
         }
     });
+    duration
 }
 
 /// Pack the place of a sound unit, up to 256 TiB into the file.
@@ -306,19 +329,24 @@ pub(crate) fn unit(offset: u64, size: usize) -> Option<u64> {
     (offset < 1 << 48).then_some(offset << 16 | u64::from(size))
 }
 
+/// Offset and size of a sound unit from [unit].
+pub(crate) fn place_of(unit: u64) -> (u64, u32) {
+    (unit >> 16, unit as u32 & 0xffff)
+}
+
 impl Track {
-    pub fn video(id: u32, video: &StreamDesc<Video>, entry: &[u8]) -> Result<Self, MuxError> {
-        let width = u16::try_from(video.media.width.get()).map_err(|_| MuxError::Limit)?;
-        let height = u16::try_from(video.media.height.get()).map_err(|_| MuxError::Limit)?;
+    pub fn video(id: u32, size: Video, scale: u32, entry: &[u8]) -> Result<Self, MuxError> {
+        let width = u16::try_from(size.width.get()).map_err(|_| MuxError::Limit)?;
+        let height = u16::try_from(size.height.get()).map_err(|_| MuxError::Limit)?;
         Ok(Self {
             id,
-            scale: video.time_base.ratio().1,
+            scale,
             size: (width, height),
             description: entry.to_vec(),
             name: String::new(),
             samples: Samples::Video {
                 table: Table::default(),
-                last: 0,
+                last: (0, 0),
             },
         })
     }
@@ -357,42 +385,33 @@ impl Track {
         self.scale
     }
 
+    pub fn description(&self) -> &[u8] {
+        &self.description
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Index a picture at `offset`. It decides the duration of the one before.
-    /// Nothing changes on failure.
-    pub fn push_picture(&mut self, offset: u64, s: &Sample) -> Result<(), MuxError> {
+    /// Index a picture. It decides the duration of the one before. Without
+    /// `keep` this only checks its times. Nothing changes on failure.
+    pub fn push_picture(&mut self, time: u64, p: Picture, keep: bool) -> Result<(), MuxError> {
         let Samples::Video { table, last } = &mut self.samples else {
             unreachable!("a sound track has no pictures")
         };
-        let gap = u32::try_from(s.time - *last).map_err(|_| MuxError::Timestamp)?;
-        let before = table.last_mut();
+        let gap = u32::try_from(time - last.0).map_err(|_| MuxError::Timestamp)?;
         // The latest end that this picture gives itself and the one before.
-        let end = (s
-            .time
-            .checked_add(u64::from(s.duration) + u64::from(s.delay)))
-        .zip(
-            s.time
-                .checked_add(before.as_ref().map_or(0, |p| p.delay.into())),
-        )
-        .map(|(a, b)| a.max(b))
-        .ok_or(MuxError::Timestamp)?;
-        if movie_time(end, self.scale).is_none() {
-            return Err(MuxError::Timestamp);
+        let after = (u64::from(p.duration) + u64::from(p.delay)).max(last.1.into());
+        (time.checked_add(after))
+            .and_then(|end| movie_time(end, self.scale))
+            .ok_or(MuxError::Timestamp)?;
+        *last = (time, p.delay);
+        if keep {
+            if let Some(before) = table.last_mut() {
+                before.duration = gap;
+            }
+            table.push(p);
         }
-        if let Some(before) = before {
-            before.duration = gap;
-        }
-        table.push(Picture {
-            offset,
-            size: s.bytes.len() as u32,
-            delay: s.delay,
-            duration: s.duration,
-            key: s.key,
-        });
-        *last = s.time;
         Ok(())
     }
 
@@ -566,7 +585,7 @@ fn units(b: &mut Boxes, table: &Table<u64>, media: u64) {
         }
     });
     let units = table.iter().take(n as usize);
-    places(b, n, units.map(|&u| (u >> 16, u as u32 & 0xffff)));
+    places(b, n, units.map(|&u| place_of(u)));
 }
 
 /// Every sample is a chunk of its own.

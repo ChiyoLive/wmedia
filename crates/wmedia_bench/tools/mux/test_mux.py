@@ -58,13 +58,13 @@ class MuxTests(unittest.TestCase):
 
         def report(*records):
             with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as out:
-                args = SimpleNamespace(results=Path(tmp) / "results.csv", machine="cpu", container="mp4", seconds=None, tracks=None)
+                args = SimpleNamespace(results=Path(tmp) / "results.csv", machine="cpu", container="mp4", seconds=None, tracks=None, journal=None)
                 for rows in records:
                     archive(mux.RECORDS, args.results, rows)
                 return mux.report(args, {"a": {}}), out.getvalue()
         ok, text = report(record("1"))
         self.assertTrue(ok)
-        self.assertIn("| mp4 | a | 60 min | 1 | 10.0 / 5.0 | – / 40 / 60 | – | 50 |", text)
+        self.assertIn("| mp4 | a | 60 min | 1 | 10.0 / 5.0 | – / 40 / 60 | – | 50 | – | – |", text)
         self.assertTrue(report(record("1"), record("2", fps=9.1e4, memory=41, overhead=50.1))[0])
         for change, text in (({"fps": 8e4}, "a in mp4: 12.5 instead of 10.0 us per frame at 1"),
                              ({"memory": 43}, "a in mp4: memory rose from 40.0 at 1 to 43.0 MiB"),

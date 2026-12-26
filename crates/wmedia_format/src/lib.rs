@@ -27,9 +27,13 @@ pub trait Mp4CodecMapping {
 }
 
 pub mod flv;
+mod journal;
 mod mp4;
 mod recording;
+mod recovery;
+pub use journal::{Checkpoint, Journal};
 pub use recording::{
     AudioTrack, AudioWrite, Capabilities, Container, Content, Finished, MuxError, Recording,
     Started, TrackError, TrackReport,
 };
+pub use recovery::{RecoverError, Recovered, Recovery};

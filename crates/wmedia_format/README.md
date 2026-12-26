@@ -1,6 +1,6 @@
 # wmedia_format
 
-Append-only, sans-IO recording for fragmented MP4, flat MP4 and FLV. The caller owns IO, scheduling and backpressure. No demuxer, automatic file repair or network protocol is included.
+Append-only, sans-IO recording for fragmented MP4, flat MP4 and FLV. The caller owns IO, scheduling and backpressure. An interrupted flat MP4 can be [recovered](#recover-a-flat-mp4) from a journal. No demuxer or network protocol is included.
 
 ```rust
 use wmedia_core::{Audio, Packet, Video};
@@ -48,9 +48,10 @@ A rejected call changes nothing, and errors about sound name the track. The `Con
 | Start and end of the sound | on the sample | whole units | whole units |
 | Gap between units | error | keeps its place | keeps its place |
 | Track without sound | omitted | stays empty | stays empty |
+| Journal for a recovery | yes | not needed | no |
 
 - fMP4 writes an initialization segment followed by a complete moof/mdat pair per sample. Keep complete pairs on interrupted writes. Fragment decode times follow the source timestamps. Supply explicit video durations for irregular capture. Missing durations default to the SPS interval.
-- Flat MP4 writes one mdat per sample and keeps the index in memory until finish emits moov. Video deltas determine all but the final duration. An interrupted file has no index and cannot be played. This layout requires a seekable reader for large files.
+- Flat MP4 writes one mdat per sample and keeps the index in memory until finish emits moov. Video deltas determine all but the final duration. An interrupted file has no index and can only be played after a [recovery](#recover-a-flat-mp4). This layout requires a seekable reader for large files.
 - Both MP4 layouts repeat the color tags of the SPS in a `colr` box.
 - FLV carries millisecond timestamps, a nonnegative composition delay up to 8,388,607 ms and a 24-bit payload length limit. The `flv` module also exports message body builders for external transports. `flv::avc_payload` takes the composition delay, which streams with B pictures need.
 
@@ -75,6 +76,69 @@ FFmpeg 9.1 plays the start of each track on the exact sample. It finds the end o
 
 Other players and editors have not been tested.
 
+## Recover a flat MP4
+
+`Recording::with_journal` keeps what the index needs in a second file, the journal. After a crash, `Recovery` makes the index from it. The media is neither encoded again nor copied.
+
+```rust
+use std::{fs::File, io::{self, Read, Seek, SeekFrom, Write}};
+use wmedia_core::{Packet, Video};
+use wmedia_format::{Container, Journal, Recording, Recovery};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn record(pictures: &[Packet<Video>], session: [u8; 16], media: &mut File, journal: &mut File) -> Result<()> {
+    let settings = Journal { session, keep_index: true };
+    let mut mux = Recording::new(Container::Mp4).with_journal(settings)?;
+    for second in pictures.chunks(60) {
+        for p in second {
+            media.write_all(&mux.video(p)?)?;
+        }
+        let point = mux.checkpoint()?;
+        // The order counts.
+        media.sync_data()?;
+        journal.write_all(&point.journal)?;
+        journal.sync_data()?;
+    }
+    media.write_all(&mux.finish()?.data)?;
+    Ok(())
+}
+
+fn recover(media: &mut File, journal: &mut File) -> Result<()> {
+    let mut bytes = Vec::new();
+    journal.read_to_end(&mut bytes)?;
+    let mut recovery = Recovery::new(&bytes, media.metadata()?.len())?;
+    while let Some(range) = recovery.next_read() {
+        let mut part = vec![0; (range.end - range.start) as usize];
+        media.seek(SeekFrom::Start(range.start))?;
+        media.read_exact(&mut part)?;
+        recovery.check(&part)?;
+    }
+    let recovered = recovery.finish()?;
+    media.set_len(recovered.media)?;
+    media.seek(SeekFrom::Start(recovered.media))?;
+    media.write_all(&recovered.data)?;
+    media.sync_all()?;
+    Ok(())
+}
+```
+
+- **Checkpoint.** It covers everything written until then. First make the first `media` bytes of the media file durable, then append `journal` and make it durable too. A crash loses what came after the last checkpoint, so its interval is the most that can be lost. One or two seconds is a good choice. If writing fails, stop the recording and recover it. Store a last checkpoint before `finish`, then nothing is lost if the index does not reach the disk.
+- **Session.** Choose 16 random bytes for each recording. Both files start with them, in the MP4 as a `uuid` box that players skip, and `RecoverError::Session` refuses files that do not belong together. Without a journal the output has no such box.
+- **What is checked.** All of the journal, the start of the media file and the media since the last checkpoint. If that media is missing or damaged, the checkpoint before is tried, and so on. Damage in older media is not looked for.
+- **Result.** `Recovery` only plans. It returns where to cut the file, what to append, the sound tracks, the playing time and what was lost. For the same steps the file is the same as after a normal `finish`. A recovery can be repeated, also if it was interrupted itself. Tracks without an end then end with their last unit.
+- **Memory.** With `keep_index: false` the index is only in the journal, and memory does not grow while recording. Such a recording always ends like a recovery: store a last checkpoint, drop the `Recording` and use `Recovery`. `finish` returns `MuxError::Journal`. `Recovery` needs the whole journal and index in memory.
+- **What cannot be recovered.** A recording without a checkpoint that has a picture returns `RecoverError::Nothing`. With B pictures the last few pictures can lack one that is shown between them. A recovered recording cannot go on.
+
+The journal is a private binary format, and only this crate reads it. All of it is append-only:
+
+| Part | Bytes | Content |
+|---|---:|---|
+| File header | 32 | `wmjournl`, version 1, session, CRC-32 |
+| Block for each checkpoint | 28 and events | Sequence, length of the media, CRC-32 of the media since the block before, length of the events, events, CRC-32 |
+
+The events are tracks, the start with the sample entry, each packet with its size and the ends of tracks. A unit of sound takes 3 bytes, or 4 from track 128 on, and a picture about 7. Offsets follow from the sizes. An unknown version returns `RecoverError::Version`.
+
 ## Limits
 
 The final index of flat MP4 is one box of at most 4 GiB. It takes 32 bytes for each picture and 12 for each unit of sound. At 60 pictures per second that is 480 hours with one track of 48 kHz and 58 hours with 33 tracks. Media offsets are 64-bit, for sound up to 256 TiB. A packet beyond a limit returns `Limit`, and the recording can still be finished.
@@ -85,4 +149,4 @@ The index needs 24 bytes of memory for each picture and 8 for each unit of sound
 
 For an external video codec, supply a local `Mp4CodecMapping` to `Recording::mapped_video`. The adapter supplies a complete sample entry and the application supplies ready-to-write MP4 samples with explicit durations. The writer checks entry framing and limits the entry to 16 MiB. The mapping owns codec-specific validation. See the [downstream test](tests/interop.rs).
 
-Run `cargo test --release --locked -p wmedia_format -- --include-ignored` with external ffprobe and FFmpeg installed to check playback and packet times. The [recording tests](tests/recording.rs) cover all containers, the [multi-track tests](tests/multitrack.rs) read the index independently and compare decoded sound with its source.
+Run `cargo test --release --locked -p wmedia_format -- --include-ignored` with external ffprobe and FFmpeg installed to check playback and packet times. The [recording tests](tests/recording.rs) cover all containers, the [multi-track tests](tests/mp4/multitrack.rs) read the index independently and compare decoded sound with its source. The [recovery tests](tests/mp4/recovery.rs) cut and damage both files at every kind of place and kill a process that records.

@@ -14,7 +14,7 @@ use wmedia_core::{
     Audio, Bytes, Codec, CodecParameters, Packet, PacketFlags, PacketTiming, StreamDesc, TimeBase,
     Video,
 };
-use wmedia_format::{AudioTrack, AudioWrite, Container, Recording};
+use wmedia_format::{AudioTrack, AudioWrite, Container, Journal, Recording, Recovery};
 use wmedia_h264::{ANNEX_B, H264, ParameterStore, Pictures, SliceHeader, bits::BitReader, nal};
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -24,6 +24,14 @@ enum Kind {
     /// MP4 with one index at the end
     Mp4,
     Flv,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Index {
+    /// In memory and in the journal
+    Keep,
+    /// Only in the journal, from which the recording is then completed
+    Release,
 }
 
 /// Record a video, and sound if there is one, and print what it took. Nothing
@@ -46,6 +54,13 @@ pub struct Run {
     /// Record the video so often in a row
     #[arg(long, default_value = "1")]
     repeat: NonZeroU32,
+    /// Write a journal to this file, with a checkpoint for each second of
+    /// video. Flat MP4 only
+    #[arg(long)]
+    journal: Option<PathBuf>,
+    /// Where the index is with a journal
+    #[arg(long, value_enum, default_value = "keep", requires = "journal")]
+    index: Index,
     /// Stop without finishing the file, to see what recording alone needs
     #[arg(long, conflicts_with_all = ["output", "log"])]
     abandon: bool,
@@ -78,8 +93,13 @@ pub fn run(run: &Run) -> Result<()> {
     let stream = Arc::new(describe(&units[0], run.fps)?);
     let sound = run.audio.as_deref().map(audio).transpose()?;
 
-    let mut output = run.output.as_ref().map(File::create).transpose()?;
-    let mut output = output.as_mut().map(BufWriter::new);
+    let output = run.output.as_ref().map(File::create).transpose()?;
+    let mut media = Media {
+        output: output.map(BufWriter::new),
+        keep: run.index == Index::Release,
+        ..Media::default()
+    };
+    let mut journal = run.journal.as_ref().map(File::create).transpose()?;
     let mut log = run.log.as_ref().map(File::create).transpose()?;
     let mut log = log.as_mut().map(BufWriter::new);
     let kind = match run.container {
@@ -87,14 +107,16 @@ pub fn run(run: &Run) -> Result<()> {
         Kind::Mp4 => Container::Mp4,
         Kind::Flv => Container::Flv,
     };
-    let (mut written, mut payload) = (0, payload * run.repeat.get() as usize);
-    let mut write = |data: Bytes| {
-        written += data.len();
-        output.as_mut().map_or(Ok(()), |f| f.write_all(&data))
-    };
+    let (mut logged, mut payload) = (0, payload * run.repeat.get() as usize);
 
     let start = Instant::now();
     let mut recording = Recording::new(kind);
+    if run.journal.is_some() {
+        recording = recording.with_journal(Journal {
+            session: [1; 16],
+            keep_index: run.index == Index::Keep,
+        })?;
+    }
     // Units that the muxer keeps to prepare the decoder.
     let exact = kind.capabilities().exact_range;
     let mut tracks = Vec::new();
@@ -122,15 +144,14 @@ pub fn run(run: &Run) -> Result<()> {
                     random_access: unit.key,
                 },
             };
-            write(recording.video(&packet)?)?;
+            media.write(recording.video(&packet)?)?;
             if let Some(log) = &mut log {
                 writeln!(log, "video,{pts},{dts},{}", u8::from(unit.key))?;
             }
             // Sound up to the time of the next picture.
-            let Some((stream, packets)) = &sound else {
-                continue;
-            };
-            while heard as u64 * 1024 * u64::from(run.fps.get()) < (dts as u64 + 1) * 48_000 {
+            while let Some((stream, packets)) = &sound
+                && heard as u64 * 1024 * u64::from(run.fps.get()) < (dts as u64 + 1) * 48_000
+            {
                 let data = &packets[heard % packets.len()];
                 let pts = heard as i64 * 1024;
                 heard += 1;
@@ -149,7 +170,7 @@ pub fn run(run: &Run) -> Result<()> {
                         *held = exact.then_some((pts, data.len()));
                         continue;
                     };
-                    write(chunk)?;
+                    media.write(chunk)?;
                     for (pts, size) in held.take().into_iter().chain([(pts, data.len())]) {
                         payload += size;
                         if let Some(log) = &mut log {
@@ -158,26 +179,97 @@ pub fn run(run: &Run) -> Result<()> {
                     }
                 }
             }
+            let last = first + i + 1 == units.len() * run.repeat.get() as usize;
+            if let Some(journal) = &mut journal
+                && (last || (first + i + 1).is_multiple_of(run.fps.get() as usize))
+            {
+                let point = recording.checkpoint()?;
+                journal.write_all(&point.journal)?;
+                logged += point.journal.len();
+                media.stored = true;
+            }
         }
     }
     let recorded = start.elapsed();
     if run.abandon {
         return Ok(());
     }
-    write(recording.finish()?.data)?;
+    let index = if let (Some(path), Index::Release) = (&run.journal, run.index) {
+        drop(recording);
+        let index = media.recover(&fs::read(path)?)?;
+        media.keep = false;
+        index
+    } else {
+        recording.finish()?.data
+    };
+    media.write(index)?;
     let elapsed = start.elapsed();
-    if let Some(output) = &mut output {
+    if let Some(output) = &mut media.output {
         output.flush()?;
     }
     if let Some(log) = &mut log {
         log.flush()?;
     }
     eprintln!("frames={}", units.len() * run.repeat.get() as usize);
-    eprintln!("bytes={written}");
+    eprintln!("bytes={}", media.written);
     eprintln!("payload={payload}");
     eprintln!("seconds={:.6}", elapsed.as_secs_f64());
     eprintln!("finish={:.6}", (elapsed - recorded).as_secs_f64());
+    if journal.is_some() {
+        eprintln!("journal={logged}");
+    }
     Ok(())
+}
+
+/// The recording, of which only the parts stay in memory that a recovery
+/// reads again.
+#[derive(Default)]
+struct Media {
+    output: Option<BufWriter<File>>,
+    written: u64,
+    /// There will be a recovery. Otherwise nothing stays in memory.
+    keep: bool,
+    /// The first bytes, with the session.
+    head: Vec<u8>,
+    /// What came with the last checkpoint, or since then.
+    last: Vec<u8>,
+    /// `last` belongs to a checkpoint.
+    stored: bool,
+}
+
+impl Media {
+    fn write(&mut self, data: Bytes) -> std::io::Result<()> {
+        if self.keep {
+            if std::mem::take(&mut self.stored) {
+                self.last.clear();
+            }
+            let missing = 100_usize.saturating_sub(self.head.len()).min(data.len());
+            self.head.extend_from_slice(&data[..missing]);
+            self.last.extend_from_slice(&data);
+        }
+        self.written += data.len() as u64;
+        (self.output.as_mut()).map_or(Ok(()), |f| f.write_all(&data))
+    }
+
+    /// The index that completes this file.
+    fn recover(&self, journal: &[u8]) -> Result<Bytes> {
+        let mut recovery = Recovery::new(journal, self.written)?;
+        let first = self.written - self.last.len() as u64;
+        while let Some(range) = recovery.next_read() {
+            let (part, at) = match range.start.checked_sub(first) {
+                Some(at) => (&self.last, at),
+                None => (&self.head, range.start),
+            };
+            let end = at + range.end - range.start;
+            let bytes = part.get(at as usize..end as usize);
+            recovery.check(bytes.ok_or("the last checkpoint is damaged")?)?;
+        }
+        let recovered = recovery.finish()?;
+        if recovered.media != self.written {
+            return Err("the recovery lost something".into());
+        }
+        Ok(recovered.data)
+    }
 }
 
 /// All access units with their position in display order.

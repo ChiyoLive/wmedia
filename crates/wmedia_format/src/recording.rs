@@ -1,11 +1,13 @@
 use crate::{
-    TrackId, flv,
+    Checkpoint, Journal, TrackId, flv,
+    journal::{Event, Log},
     mp4::{self, SOUND_INDEX, UNIT_SAMPLES},
 };
-use std::{ops::Range, sync::Arc};
+use std::{num::NonZeroU32, ops::Range, sync::Arc, time::Duration};
 use wmedia_aac::{Aac, AudioSpecificConfig};
 use wmedia_core::{
-    Audio, Bytes, CodecId, FramingId, Packet, Rounding, StreamDesc, TimeBase, Timestamp, Video,
+    Audio, Bytes, CodecId, CodecParameters, FramingId, Packet, Rounding, StreamDesc, TimeBase,
+    Timestamp, Video,
 };
 use wmedia_h264::avc::AvcConfig;
 
@@ -37,6 +39,8 @@ pub struct Capabilities {
     pub exact_range: bool,
     /// Tracks have names and one of them is the default.
     pub names: bool,
+    /// [Recording::with_journal] makes an interrupted file recoverable.
+    pub journal: bool,
 }
 
 impl Container {
@@ -47,6 +51,7 @@ impl Container {
             add_while_recording: self == Self::Mp4,
             exact_range: self == Self::Mp4,
             names: self != Self::Flv,
+            journal: self == Self::Mp4,
         }
     }
 }
@@ -69,6 +74,9 @@ pub enum MuxError {
     Limit,
     /// No picture has started the recording yet.
     NotStarted,
+    /// A journal must begin before the first picture, [Recording::checkpoint]
+    /// needs one, and [Recording::finish] needs an index in memory.
+    Journal,
     /// Something about one sound track.
     Track {
         /// The track.
@@ -124,6 +132,7 @@ impl std::fmt::Display for MuxError {
             Self::Timestamp => "invalid recording timestamp",
             Self::Limit => "container field limit exceeded",
             Self::NotStarted => "the recording has no picture yet",
+            Self::Journal => "not possible with or without this journal",
             Self::Track { track, reason } => return write!(f, "sound track {}: {reason}", track.0),
         })
     }
@@ -321,6 +330,7 @@ pub struct Recording {
     sounds: Vec<Sound>,
     picture: Option<Picture>,
     mapped: Option<(Arc<StreamDesc<Video>>, Bytes)>,
+    log: Option<Log>,
 }
 
 fn stamp<M>(pkt: &Packet<M>) -> Option<i64> {
@@ -334,11 +344,46 @@ impl Recording {
     pub fn new(kind: Container) -> Self {
         Self {
             kind,
-            writer: mp4::Writer::new(),
+            writer: mp4::Writer::new(None),
             sounds: Vec::new(),
             picture: None,
             mapped: None,
+            log: None,
         }
+    }
+
+    /// Prepare a flat MP4 for a crash. Call [Self::checkpoint] regularly from
+    /// now on. [Recovery](crate::Recovery) makes a file that can be played
+    /// from what is stored.
+    pub fn with_journal(mut self, journal: Journal) -> Result<Self, MuxError> {
+        if !self.kind.capabilities().journal {
+            return Err(MuxError::Container);
+        }
+        if self.picture.is_some() || self.log.is_some() {
+            return Err(MuxError::Journal);
+        }
+        self.writer.session = Some(journal.session);
+        let mut log = Log::new(journal);
+        for s in &self.sounds {
+            log.event(s.event());
+        }
+        self.log = Some(log);
+        Ok(self)
+    }
+
+    /// What must be stored so that everything written until now can be
+    /// recovered. The order counts: first the media, then the journal. If
+    /// storing fails, stop this recording and recover it, because later
+    /// checkpoints build on this one.
+    pub fn checkpoint(&mut self) -> Result<Checkpoint, MuxError> {
+        let log = self.log.as_mut().ok_or(MuxError::Journal)?;
+        let media = self.writer.offset;
+        let journal = log.checkpoint(media);
+        Ok(Checkpoint { media, journal })
+    }
+
+    fn keeps_index(&self) -> bool {
+        self.log.as_ref().is_none_or(|log| log.keep_index)
     }
 
     /// Record an externally mapped MP4 video track. The adapter supplies a
@@ -392,7 +437,7 @@ impl Recording {
         let mut writer = self.writer;
         writer.reserve_track(&entry).ok_or(MuxError::Limit)?;
         self.writer = writer;
-        self.sounds.push(Sound {
+        let sound = Sound {
             stream: track.stream,
             track: entry,
             default: track.default,
@@ -401,7 +446,11 @@ impl Recording {
             written: None,
             trimmed: false,
             ended: false,
-        });
+        };
+        if let Some(log) = &mut self.log {
+            log.event(sound.event());
+        }
+        self.sounds.push(sound);
         Ok(id)
     }
 
@@ -424,6 +473,7 @@ impl Recording {
             .map_err(|_| MuxError::Timestamp)?;
 
         let stream = &pkt.stream;
+        let keep = self.keeps_index();
         let mut writer = self.writer;
         let mut out = Vec::new();
         let mut initial = None;
@@ -456,7 +506,7 @@ impl Recording {
                 let entry = mp4::avc_entry(stream.media, &config, avc.sps().color())?;
                 (Some(avc), entry)
             };
-            let mut track = mp4::Track::video(VIDEO.0, stream, &entry)?;
+            let mut track = mp4::Track::video(VIDEO.0, stream.media, d, &entry)?;
             writer.reserve_track(&track).ok_or(MuxError::Limit)?;
             if self.kind != Container::Flv {
                 let chosen = chosen(self.kind, &self.sounds);
@@ -543,11 +593,38 @@ impl Recording {
                 let offset = writer
                     .sample(sample.bytes, &mut out)
                     .ok_or(MuxError::Limit)?;
-                picture.track.push_picture(offset, &sample)?;
+                let place = mp4::Picture {
+                    offset,
+                    size: bytes.len() as u32,
+                    delay,
+                    duration,
+                    key,
+                };
+                picture.track.push_picture(time, place, keep)?;
             }
         }
+        let step = time - picture.last.unwrap_or(0);
         picture.last = Some(time);
         self.writer = writer;
+        if let Some(log) = &mut self.log {
+            if let Some(p) = &initial {
+                log.event(Event::Start {
+                    time_base: (n, d),
+                    size: (stream.media.width.get(), stream.media.height.get()),
+                    origin: dts,
+                    shown: pts,
+                    entry: p.track.description(),
+                });
+            }
+            log.event(Event::Picture {
+                key,
+                size: bytes.len() as u32,
+                step,
+                delay,
+                duration,
+            });
+            log.media(&out);
+        }
         if let Some(p) = initial {
             self.picture = Some(p);
         }
@@ -562,6 +639,7 @@ impl Recording {
     /// sample off its place as counted from the first, which allows for
     /// rounding and never adds up.
     pub fn audio(&mut self, id: TrackId, pkt: &Packet<Audio>) -> Result<AudioWrite, MuxError> {
+        let keep = self.keeps_index();
         let sound = track(&mut self.sounds, id)?;
         let fail = |reason| MuxError::Track { track: id, reason };
         if sound.ended {
@@ -644,6 +722,9 @@ impl Recording {
             Some(w) => w,
             None if after <= from => {
                 sound.held = Some((pts, pkt.data.clone()));
+                if let Some(log) = self.log.as_mut().filter(|_| !sound.trimmed) {
+                    log.event(Event::Trimmed { id: id.0 });
+                }
                 sound.trimmed = true;
                 return Ok(AudioWrite::Trimmed);
             }
@@ -682,7 +763,19 @@ impl Recording {
         }
         movie_position(&started.origin, time_base, written.next)
             .ok_or(fail(TrackError::Timestamp))?;
-        for &unit in &index[..count] {
+        if let Some(log) = &mut self.log {
+            if sound.written.is_none() {
+                let Written { anchor, start, .. } = written;
+                let id = id.0;
+                log.event(Event::Sound { id, anchor, start });
+            }
+            for &unit in &index[..count] {
+                let size = mp4::place_of(unit).1 as u16;
+                log.event(Event::Unit { id: id.0, size });
+            }
+            log.media(&out);
+        }
+        for &unit in index[..count].iter().filter(|_| keep) {
             sound.track.push_unit(unit);
         }
         sound.held = None;
@@ -726,6 +819,10 @@ impl Recording {
         }
         sound.held = None;
         sound.ended = true;
+        if let Some(log) = &mut self.log {
+            let end = sound.written.and_then(|w| w.end);
+            log.event(Event::End { id: id.0, end });
+        }
         Ok(())
     }
 
@@ -754,12 +851,24 @@ impl Recording {
 
     /// End the recording. Flat MP4 gets its index here. Without a picture
     /// there is no file, and the error is [MuxError::NotStarted].
-    pub fn finish(mut self) -> Result<Finished, MuxError> {
+    ///
+    /// With a journal, store a last [checkpoint](Self::checkpoint) before, so
+    /// that nothing is lost if the index does not reach the disk.
+    pub fn finish(self) -> Result<Finished, MuxError> {
+        Ok(self.end()?.0)
+    }
+
+    /// Also returns how long a flat MP4 plays.
+    pub(crate) fn end(mut self) -> Result<(Finished, Duration), MuxError> {
         let tracks = self.tracks();
+        let keep = self.keeps_index();
         let Some(picture) = &mut self.picture else {
             return Err(MuxError::NotStarted);
         };
-        let mut data = Bytes::new();
+        if !keep {
+            return Err(MuxError::Journal);
+        }
+        let (mut data, mut duration) = (Bytes::new(), 0);
         if self.kind == Container::Mp4 {
             let chosen = chosen(self.kind, &self.sounds);
             let mut entries = vec![mp4::Entry {
@@ -789,9 +898,144 @@ impl Recording {
             if let [_, only] = &mut entries[..] {
                 only.group = 0;
             }
-            data = self.writer.finish(&mut entries).into();
+            let (index, end) = self.writer.finish(&mut entries);
+            (data, duration) = (index.into(), end);
         }
-        Ok(Finished { data, tracks })
+        let duration = Duration::from_micros(duration);
+        Ok((Finished { data, tracks }, duration))
+    }
+
+    /// An empty flat MP4 for [Self::replay].
+    pub(crate) fn replayed(session: [u8; 16]) -> Self {
+        let mut mux = Self::new(Container::Mp4);
+        mux.writer = mp4::Writer::new(Some(session));
+        mux
+    }
+
+    /// Length of the output.
+    pub(crate) fn media(&self) -> u64 {
+        self.writer.offset
+    }
+
+    /// Repeat a step without its media. None if it cannot have happened, and
+    /// the recording is of no use then.
+    pub(crate) fn replay(&mut self, event: Event) -> Option<()> {
+        match event {
+            Event::Track {
+                rate,
+                channels,
+                default,
+                first_valid,
+                name,
+            } => {
+                let media = Audio {
+                    sample_rate: NonZeroU32::new(rate)?,
+                    channels: NonZeroU32::new(channels)?,
+                };
+                let config = AudioSpecificConfig::lc(media).ok()?;
+                let time_base = TimeBase::from_sample_rate(media.sample_rate);
+                let track = AudioTrack {
+                    stream: StreamDesc::for_codec::<Aac>(&config, time_base),
+                    name: name.to_owned(),
+                    default,
+                    first_valid_sample: first_valid,
+                };
+                self.add_audio(track).ok()?;
+            }
+            Event::Start {
+                time_base: (n, d),
+                size: (width, height),
+                origin,
+                shown,
+                entry,
+            } => {
+                if self.picture.is_some() {
+                    return None;
+                }
+                let (media, time_base) = (Video::new(width, height)?, TimeBase::new(n, d)?);
+                let track = mp4::Track::video(VIDEO.0, media, d, entry).ok()?;
+                self.writer.reserve_track(&track)?;
+                self.writer.header(None);
+                let at = |ticks| Timestamp { ticks, time_base };
+                self.picture = Some(Picture {
+                    started: Started {
+                        origin: at(origin),
+                        first_presentation: at(shown),
+                    },
+                    // No packet is compared with it.
+                    stream: Arc::new(StreamDesc {
+                        media,
+                        codec: CodecParameters {
+                            codec: CodecId(""),
+                            framing: FramingId(""),
+                            init_data: Bytes::new(),
+                        },
+                        time_base,
+                    }),
+                    avc: None,
+                    track,
+                    last: None,
+                });
+            }
+            Event::Picture {
+                key,
+                size,
+                step,
+                delay,
+                duration,
+            } => {
+                let picture = self.picture.as_mut()?;
+                let time = picture.last.unwrap_or(0).checked_add(step)?;
+                if duration == 0 || (step == 0) != picture.last.is_none() {
+                    return None;
+                }
+                self.writer.reserve(mp4::PICTURE_INDEX)?;
+                let place = mp4::Picture {
+                    offset: self.writer.place(size)?,
+                    size,
+                    delay,
+                    duration,
+                    key,
+                };
+                picture.track.push_picture(time, place, true).ok()?;
+                picture.last = Some(time);
+            }
+            Event::Sound { id, anchor, start } => {
+                self.picture.as_ref()?;
+                let sound = track(&mut self.sounds, TrackId(id)).ok()?;
+                let preroll = start.checked_sub(anchor)?;
+                // At most the unit before the first valid one and that one.
+                if sound.written.is_some() || !(0..2 * UNIT + 2).contains(&preroll) {
+                    return None;
+                }
+                sound.written = Some(Written {
+                    anchor,
+                    start,
+                    next: anchor,
+                    packets: 0,
+                    end: None,
+                });
+            }
+            Event::Unit { id, size } => {
+                let sound = track(&mut self.sounds, TrackId(id)).ok()?;
+                let written = sound.written.as_mut().filter(|_| !sound.ended)?;
+                self.writer.reserve(SOUND_INDEX)?;
+                let offset = self.writer.place(size.into())?;
+                (sound.track).push_unit(mp4::unit(offset, size.into())?);
+                written.next = written.next.checked_add(UNIT)?;
+                written.packets += 1;
+            }
+            Event::Trimmed { id } => track(&mut self.sounds, TrackId(id)).ok()?.trimmed = true,
+            Event::End { id, end } => {
+                let sound = track(&mut self.sounds, TrackId(id)).ok()?;
+                if let Some(end) = end {
+                    let written = sound.written.as_mut().filter(|w| end <= w.next)?;
+                    written.end = Some(end);
+                }
+                sound.ended = true;
+            }
+        }
+        Some(())
     }
 }
 
@@ -811,6 +1055,17 @@ fn track(sounds: &mut [Sound], id: TrackId) -> Result<&mut Sound, MuxError> {
 }
 
 impl Sound {
+    /// How the track was added.
+    fn event(&self) -> Event<'_> {
+        Event::Track {
+            rate: self.stream.media.sample_rate.get(),
+            channels: self.stream.media.channels.get(),
+            default: self.default,
+            first_valid: self.first_valid,
+            name: self.track.name(),
+        }
+    }
+
     /// Nothing is valid before this sample.
     fn valid_from(&self, started: &Started) -> Option<i64> {
         let shown = started

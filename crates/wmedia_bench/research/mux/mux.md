@@ -36,8 +36,27 @@ FFmpeg's values contain reading the MP4 file that it copies, so they are only fo
 - **Finish.** The final index of 33 tracks is 70 MiB for each hour. The table of a track is freed once it is written, so the peak rises by 22 MiB and not by 70.
 - **Limit.** The old limit of 100 million packets would end a recording with 33 tracks after 17.3 hours. The limit is now the 4 GiB of the index box, which is 58 hours, or 480 hours with one track.
 
+## Journal for a recovery
+
+2026-12-26, before the commit that adds the journal, same machine and stream bunny-60, median of three rounds, one hour with a checkpoint for each second. These runs were without FFmpeg, and the history has no record of them yet.
+
+| Sound tracks | Journal | Microseconds per frame | Peak memory MiB, recording / with finish | Finish ms | Journal bytes per frame |
+|---:|---|---:|---:|---:|---:|
+| 1 | none | 17.3 | 23 / 28 | 5 | – |
+| 1 | index also in memory | 24.7 | 23 / 28 | 5 | 9.0 |
+| 1 | index only there | 25.7 | 18 / 31 | 22 | 9.0 |
+| 33 | none | 22.6 | 65 / 87 | 34 | – |
+| 33 | index also in memory | 32.4 | 65 / 87 | 34 | 79.4 |
+| 33 | index only there | 33.7 | 18 / 105 | 149 | 79.4 |
+
+- **Time.** 7 to 11 microseconds more per picture, still 0.2% of one core at 60 pictures per second. How it divides between the checksum of the media, the events and writing the file has not been profiled.
+- **Memory.** With the index only in the journal, an hour takes 18 MiB for any number of tracks, which is mostly the input clip. The end needs it all at once, with the journal on top. This is 18 MiB more than without a journal for 33 tracks.
+- **Size.** 2 MB for each hour with one track and 17 MB with 33.
+- **Recovery.** Finish is the time of a recovery in the rows with the index only in the journal, 0.15 seconds for an hour with 33 tracks. It contains reading the journal from the cache of the system, but not the disk.
+- **Next to the table above.** The machine was slower than in the runs above. The build from before the journal took 17.1 microseconds right after these runs, and this one 17.5 without a journal.
+
 ## What this does not show
 
 - Only streams of ordinary bitrates. The writers search each picture for start codes and copy it, so the time grows with its size.
-- Nothing about slow disks or networks. The library returns the bytes, and the application writes them.
+- Nothing about slow disks or networks, or how long a checkpoint waits until the disk has it. The library returns the bytes, and the application writes them.
 - Not measured on macOS yet.

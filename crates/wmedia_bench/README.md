@@ -217,6 +217,7 @@ Record a selected H.264 stream and generated AAC into one container at a time. T
 python3 "$B/tools/common/streams.py" sync --stream jellyfish-10m
 bench mux mp4 check --input jellyfish-10m
 bench mux mp4 speed --input jellyfish-10m --tracks 33 --save
+bench mux mp4 speed --input jellyfish-10m --journal release --save
 bench mux fmp4 speed --input jellyfish-10m --seconds 60 --save
 bench mux flv speed --input jellyfish-10m --save
 bench mux fmp4 report
@@ -225,8 +226,9 @@ bench mux fmp4 report
 - **Correctness.** FFmpeg reads each file back. All packets must be there with the same content, times and keyframes. FLV stores whole milliseconds, so there a time may be off by one.
 - **Speed.** The default is one hour at 60 pictures per second. Each trial uses whole repetitions of the stream. The record includes the actual frame count. `fps` is how many pictures with the sound of all tracks we write per second, and `finish` how many milliseconds the end of the file takes. `--tracks` sets the number of sound tracks, 1 by default. All get the same sound. The output goes nowhere, so the disk does not matter.
 - **Memory.** `memory` is the peak of the process over that hour and the end of the file. `memory_recording` is the peak of a second run that stops before the end. Plain MP4 keeps its index in memory until the end, so it grows with the length.
+- **Journal.** `--journal keep` also writes a journal with a checkpoint for each second of video, and `--journal release` keeps the index only there. Then `finish` is the time of a recovery, with reading the journal. `journal` is its size in bytes per picture. The clock contains writing it to a file, but not waiting for the disk.
 - **Size.** `overhead` is what the container adds to the packets, in bytes per picture. The parameter sets count as part of the container.
-- **FFmpeg is only for orientation.** It copies the same hour with `-c copy`, but it also has to read an MP4 file, and its values contain that. `report` therefore compares with our own last record and fails with 10% less speed, 5% more memory or 0.5% more overhead.
+- **FFmpeg is only for orientation.** It copies the same hour with `-c copy`, but it also has to read an MP4 file, and its values contain that. `report` therefore compares with our own last record and fails with 10% less speed, 5% more memory or 0.5% more overhead or journal.
 
 The [notes](research/mux/mux.md) have the results, and [results.csv](research/mux/results.csv) holds the original records.
 
