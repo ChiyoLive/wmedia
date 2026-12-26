@@ -83,6 +83,7 @@ pub struct H264Encoder {
     recording_costs: bool,
     recording_plan: lookahead::RecordingPlan,
     live_preset: bool,
+    steady_motion: bool,
     b_exhausted: bool,
     interval: u32,
     position: u32,
@@ -240,6 +241,7 @@ impl H264Encoder {
                 && search == SearchTuning::preset(EncodingMode::Recording),
             recording_plan: lookahead::RecordingPlan::default(),
             live_preset: preset == Some(search),
+            steady_motion: false,
             b_exhausted: false,
             interval: resolved.keyframe_interval,
             position: 0,
@@ -529,6 +531,12 @@ impl H264Encoder {
             .saturating_add(feedback_delta)
             .saturating_add(motion_delta)
             .min(51);
+        // Stable motion can keep the same anchors over the full group.
+        // Spend the extra search on the midrange where better predictors
+        // still affect the reconstruction without slowing the finest QPs.
+        if refine_live && self.steady_motion && (26..=36).contains(&nominal) {
+            search.strategy = tuning::MotionSearch::Thorough;
+        }
         // A future P anchor is submitted ahead of its dependent B picture.
         // Use each picture's own nominal QP, before offsets or VBV retries.
         let mut b_prediction = self.tuning.b_prediction;
@@ -935,6 +943,7 @@ impl Session for H264Encoder {
         self.feedback.reset();
         self.dpb = Default::default();
         self.recording_plan = lookahead::RecordingPlan::default();
+        self.steady_motion = false;
         self.last_qp = None;
         Ok(())
     }

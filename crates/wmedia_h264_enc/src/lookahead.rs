@@ -649,6 +649,32 @@ impl Lookahead {
             .map(|(a, b)| a.preview.distance(&b.preview))
     }
 
+    // Compare the first two complete four-picture groups. A repeated
+    // background, an abrupt change or a fast pan still needs the usual
+    // local tests. Leave the last Live input free for overlapped analysis.
+    fn steady_motion(&self, remaining: u32) -> bool {
+        const WINDOW: usize = 8;
+        let mut total = 0.;
+        let mut variation = 0.;
+        let mut travel = 0;
+        let mut last = None;
+        let mut changes = self.changes(remaining);
+        for i in 1..=WINDOW {
+            let Some(distance) = changes.next() else {
+                return false;
+            };
+            travel += distance;
+            let error = self.queue[i].analysis.prediction_error;
+            if let Some(old) = last.replace(error) {
+                variation += (error - old).abs();
+            }
+            total += error;
+        }
+        total >= 0.5 * WINDOW as f32
+            && 4. * variation < total
+            && travel < (LARGE_CHANGE / 2) * WINDOW as u32
+    }
+
     // Inspect two planning horizons at random access. The newest input
     // can still be under analysis when the queue is full. Stay inside
     // the completed prefix and never cross a prediction boundary.
@@ -977,8 +1003,14 @@ impl Lookahead {
         } else if encoder.recording_plan == RecordingPlan::Holds {
             policy.groups.sparse_groups = false;
         }
+        let refine_live = encoder.live_abr_headroom(head.rate);
+        if refine_live && encoder.steady_motion {
+            policy.groups.pan_limit = None;
+            policy.groups.step_limit = None;
+            policy.groups.adaptive_pyramid = false;
+        }
         let mut allocation = tree::Allocation::new(&policy, self.mode);
-        allocation.smooth_live = encoder.live_abr_headroom(head.rate);
+        allocation.smooth_live = refine_live;
         let origin = if self.tree.is_some() {
             allocation.origin(encoder.rate.is_crf())
         } else {
@@ -1120,6 +1152,12 @@ impl Lookahead {
         // next random access point or when the scene no longer resembles
         // this frame. Stop at queued rate changes and requested cuts.
         let remaining = encoder.interval - if idr { 1 } else { encoder.position + 1 };
+        let steady = idr
+            && refine_live
+            && encoder.pyramid
+            && self.max_b == 3
+            && self.tree.is_some()
+            && self.steady_motion(remaining);
         let plan = if idr && encoder.recording_costs {
             self.recording_plan(remaining)
         } else {
@@ -1600,6 +1638,7 @@ impl Lookahead {
         if idr {
             self.moving_gop = moving;
             encoder.recording_plan = plan;
+            encoder.steady_motion = steady;
         }
         // Only a successfully dispatched anchor can start a pair. The
         // next entry owns the mask so neither a retry nor a control change
@@ -2165,6 +2204,49 @@ fn a_repeat_pair_cannot_cross_an_idr_or_rate_change() {
 }
 
 #[test]
+fn steady_motion_needs_two_complete_groups_in_the_same_scene() {
+    use wmedia_core::FramePool;
+    let size = Video {
+        width: 32.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let mut pool = FramePool::<Yuv420p>::new(size, 1).unwrap();
+    let frame = pool.try_acquire().unwrap().freeze();
+    let mut look = Lookahead::new(EncodingMode::Live, 3, None);
+    for _ in 0..=EncodingMode::Live.lookahead() {
+        look.push(
+            frame.clone().into(),
+            false,
+            [None; 2],
+            &crate::SearchTuning::default(),
+            InputOptions::default(),
+        );
+    }
+    assert!(!look.steady_motion(8));
+    for entry in look.queue.iter_mut().skip(1).take(8) {
+        entry.analysis.prediction_error = 2.;
+    }
+    assert!(look.steady_motion(u32::MAX));
+    assert!(!look.steady_motion(7));
+    look.queue[8].force = true;
+    assert!(!look.steady_motion(8));
+    look.queue[8].force = false;
+    look.queue[3].rate = Some(500_000);
+    assert!(!look.steady_motion(8));
+    look.queue[3].rate = None;
+    look.queue[3].analysis.prediction_error = 6.;
+    assert!(!look.steady_motion(8));
+    look.queue[3].analysis.prediction_error = 2.;
+    for entry in look.queue.iter_mut().step_by(2) {
+        entry.preview.luma.fill(24);
+    }
+    for entry in look.queue.iter_mut().skip(1).step_by(2) {
+        entry.preview.luma.fill(0);
+    }
+    assert!(!look.steady_motion(8));
+}
+
+#[test]
 fn recording_plans_stop_at_control_boundaries_and_ignore_unfinished_inputs() {
     use wmedia_core::FramePool;
     let size = Video {
@@ -2228,8 +2310,10 @@ fn recording_anchor_policy_resets_and_respects_explicit_references() {
     let mut enc = H264Encoder::new(config.clone(), size, clock, clock).unwrap();
     assert!(enc.recording_costs);
     enc.recording_plan = RecordingPlan::Returning;
+    enc.steady_motion = true;
     enc.reset().unwrap();
     assert_eq!(enc.recording_plan, RecordingPlan::Regular);
+    assert!(!enc.steady_motion);
     for depth in [PReferences::One, PReferences::Two] {
         config.p_references = depth;
         enc.reconfigure(config.clone()).unwrap();
