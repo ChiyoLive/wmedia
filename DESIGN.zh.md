@@ -113,14 +113,16 @@ flowchart TD
 | `wmedia_h264_enc` | H.264 软件编码器 | core, dsp, h264 |
 | `wmedia_h264_dec` | H.264 软件解码器，支持逐行 8 位 4:2:0 | core, dsp, h264 |
 | `wmedia_h265` | H.265 码流读取：参数集、slice header 中指明参考帧的部分、`hvcC`、参考帧管理和输出顺序，以及除真正解码图像之外的整个解码流程 | core, h264 |
+| `wmedia_vp9` | VP9 码流读取：superframe、未压缩头及其继承的状态、参考帧管理，以及除真正解码图像之外的整个解码流程 | core, h264 |
+| `wmedia_av1` | AV1 码流读取：OBU、`av1C`、序列头和图像头、tile、胶片颗粒参数、参考帧管理，以及除真正解码图像之外的整个解码流程 | core, h264 |
 | `wmedia_vpx_dec` | VP8 和 VP9 软件解码器（计划中） | core, dsp |
 | `wmedia_aac` | AAC 流描述：AudioSpecificConfig、profile、`esds` 字节，以及编码、解码和容器共用的 codec 类型 | core |
 | `wmedia_format` | sans-IO 容器和独立格式映射，MP4、fMP4、FLV，之后 MKV 和 MPEG-TS | core, aac, h264 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
 | `wmedia_audio` | AAC-LC 编码器；之后加入 Opus、AAC 解码和重采样 | core, aac |
-| `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265 |
+| `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
-| `wmedia_bench` | 对比 OpenH264、x264 和 FFmpeg 的 benchmark、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, hw, aac, audio, format |
+| `wmedia_bench` | 对比 OpenH264、x264 和 FFmpeg 的 benchmark、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, av1, hw, aac, audio, format |
 
 [第三方测试 crate](tests/external_codec) 只依赖 core。[互操作测试](crates/wmedia_format/tests/interop.rs) 在外部实现映射，把合成样本写入 MP4 与 fMP4，另测重试、配置切换与快照共享。[录制测试](crates/wmedia_format/tests/recording.rs) 用真实 H.264 与预制 AAC-LC 验证 §11.2 的中途起录、取消、音频偏移、配置拒绝与停止，覆盖 fMP4 尾部截断后仅保留完整分片的场景。
 
@@ -489,11 +491,12 @@ enc.request_idr();
 - Windows 编码：直接调用 NVENC。`probe` 返回显卡、驱动版本和支持的上限，供应用决定界面选项。打开编码器时会再次检查，因为探测无法预知会话数是否已满。NVENC 使用独立的配置类型，只与软件编码器共用数据包、时间戳和色彩标记。
 - 一套 NVENC 绑定支持 12.2、13.0 和 13.1 三个接口版本，自动使用驱动支持的最高版本。每项设置从哪个版本开始可用记录在一张表里，版本不够时报错并指出是哪项设置。输入支持内存、D3D11 纹理、D3D12 资源，以及解码器输出的帧，这些帧始终留在显存中。没有开放的设置及原因见 [crate README](crates/wmedia_hw/README.md)。
 - Windows 解码：H.264、HEVC、VP9 和 AV1 可以走 D3D12 或 D3D11，规则与 NVENC 相同。`probe` 列出每张显卡在每套接口下能解码的格式、位深和尺寸。由应用选择接口，码流不受支持时报错，库不会改用另一套。推荐 D3D12，因为它直接在渲染所用的设备上解码，画面不需要拷贝，并用 fence 标明何时可用。
-- 目前已支持 H.264，以及 8 位和 10 位的 HEVC。每种格式有自己的解码器类型，设置相同。其余格式逐个添加。10 位的帧是 P010 纹理，HDR 不做转换。
+- 已支持 8 位的 H.264，以及 8 位和 10 位的 HEVC、VP9、AV1，色度均为 4:2:0。每种格式有自己的解码器类型，设置相同。10 位的帧是 P010 纹理，HDR 不做转换。
 - 各种格式相同的部分放在 `wmedia_core` 的 `decode::Queue`：正在解码的帧、显示顺序、等待，以及损坏如何传播。格式 crate 负责语法和参考帧管理，后端只解码单个图像。
 - 解码出的帧是一张纹理，时间、尺寸、色彩标记和损坏标志与内存帧相同。应用释放后，纹理归还给解码器。应用设置最多同时持有多少帧，超出后 `send` 返回 `Full`。复制到内存是一个单独的调用，不会自动发生。
 - 丢失的片和帧始终会标记。发现片内部的错误数据是一个选项，默认关闭，因为向驱动查询会降低速度，而且只有 D3D12 的报告可用。在 D3D11 上打开这个选项会报错。软件解码器不需要额外开销就能发现，因此没有这个选项。
-- 驱动声称支持的能力不能全信。NVIDIA 驱动在 D3D12 中报告支持到 8192×8192，但打开这样的 H.264 解码器，或者小于 144、大于 8192 像素的 HEVC 解码器，会让整个设备丢失。会造成这种后果的尺寸和码流特性，在交给驱动之前就会被拒绝。
+- 驱动声称支持的能力不能全信。NVIDIA 驱动在 D3D12 中报告支持到 8192×8192，但打开这样的 H.264 解码器，小于 144 或大于 8192 像素的 HEVC 解码器，或者小于 128 或大于 8192 像素的 VP9、AV1 解码器，会让整个设备丢失。会造成这种后果的尺寸和码流特性，在交给驱动之前就会被拒绝。
+- VP9 和 AV1 的任何一帧都可以改变尺寸。这时纹理换成新尺寸，解码器对象保留，因为 NVIDIA 驱动把 VP9 的概率存在里面。AV1 的帧按规范始终带胶片颗粒，参考帧则不带，所以在 Direct3D 12 上这样的每一帧需要两张纹理。
 - 两套接口使用相同的图像参数，因此码流解析和参考帧管理共用，只有提交和纹理部分不同。NVIDIA 驱动在两套接口里都不提供 VP8，所以 VP8 用软件解码。
 - 不静默切换后端，也不静默修改设置。没有驱动、驱动过旧、设置不受支持、会话数已满、编码中途失败分别报告不同的错误，由应用决定如何处理。
 - wasm：WebCodecs（`VideoEncoder`/`VideoDecoder`/`AudioEncoder`）。
@@ -523,7 +526,8 @@ enc.request_idr();
 | libxaac（Ittiam） | Apache-2.0 | 2026-10 | AAC-LC 数值表、心理声学、长短块切换、TNS |
 | libavc（Ittiam） | Apache-2.0 | 2026-12 | H.264 解码，含 B 帧、CABAC 和 High Profile |
 | libhevc（Ittiam） | Apache-2.0 | 2026-12 | 硬件解码所需的 HEVC 头解析和参考帧管理 |
-| libvpx | BSD-3-Clause | 2026-12 | VP8 和 VP9 解码 |
+| libvpx | BSD-3-Clause | 2026-12 | VP8 和 VP9 解码。用它的测试码流检查 VP9 解码器 |
+| libaom | BSD-2-Clause | 2026-12 | 用它的测试码流检查 AV1 解码器 |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM 解封装 |
 | nv-codec-headers | MIT（见各头文件） | 13.1.15.0 / 2026-12 | NVENC 接口定义，翻译成 Rust |
 | libopus（xiph/opus） | BSD-3-Clause | 2026-12 | Opus 编解码。其可执行程序用作音质对照 |

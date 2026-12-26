@@ -66,7 +66,7 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 ```sh
 S=crates/wmedia_bench/tools/common/streams.py
 python3 "$S" check                            # 核对两张表，可离线运行
-python3 "$S" sync                             # 制备全部码流，需下载 5 GB
+python3 "$S" sync                             # 制备全部码流，需下载 5.2 GB
 python3 "$S" sync --set conformance --stream AUD_MW_E
 python3 "$S" sync --codec h265                 # 只要一种格式，0.8 GB
 ```
@@ -75,8 +75,11 @@ python3 "$S" sync --codec h265                 # 只要一种格式，0.8 GB
 |---|---|---|
 | `conformance`、`h264` | ITU-T H.264.1 的全部 204 条码流 | 官方附带的画面 |
 | `conformance`、`h265` | ITU-T H.265.1 第一版的全部 147 条码流，profile 为 Main 和 Main 10 | FFmpeg 的解码结果，并用官方 MD5 核对 |
+| `conformance`、`vp9` | libvpx 测试数据中的 314 条码流，包含所有 profile | FFmpeg 的解码结果，并用每帧的 MD5 核对 |
+| `conformance`、`av1` | libaom 测试数据中的 242 条码流，profile 为 Main | 同上 |
 | `speed`、`h264` | 五条 1080p 码流，各 480 帧：动画、10 和 40 Mbps 的实拍、两种游戏 | FFmpeg 的解码结果 |
 | `speed`、`h265` | 同一段实拍的三条码流，各 480 帧：1080p 8 位 10 Mbps、1080p 10 位 40 Mbps、4K 10 位 120 Mbps | FFmpeg 的解码结果 |
+| `speed`、`av1` | 同一段素材的两条 10 位码流，各 480 帧：1080p 10 Mbps、4K 40 Mbps | FFmpeg 的解码结果 |
 
 原始清单的各列：
 
@@ -84,7 +87,7 @@ python3 "$S" sync --codec h265                 # 只要一种格式，0.8 GB
 |---|---|
 | `stream_id` | 唯一名称。一致性码流沿用官方名称 |
 | `set` | `conformance` 检查正确性，`speed` 还用于测速 |
-| `codec` | `h264` 或 `h265`，也用来区分画面和声音 |
+| `codec` | `h264`、`h265`、`vp9` 或 `av1`，后两种保存为 IVF 文件。也用来区分画面和声音 |
 | `needs` | 解码器可以不支持的特性，例如 `picture_size` 表示显卡不接受的尺寸，这时必须明确拒绝。其他码流都必须逐位一致 |
 | `provider`、`source_id`、`format_id`、`license` | 来源，写法和[素材](#维护原始清单)相同 |
 | `members` | 只用于 zip 压缩包。先写其中码流的文件名，如果附带正确输出，再用竖线隔开写它的文件名。这个文件可以是画面，也可以是写有画面 MD5 的文本 |
@@ -228,6 +231,8 @@ python3 "$B/tools/bench.py" audio enc aac check --input synthetic
 | vcsl | [Versilian Community Sample Library](https://github.com/sgossner/VCSL) 中的 WAV 路径，固定到一个提交 |
 | itu | [H.264.1 测试集](https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/)中的压缩包，如 `AVCv1/AUD_MW_E.zip`。用于码流 |
 | blender | [download.blender.org](https://download.blender.org/) 上 `demo/movies/` 下的路径。用于码流 |
+| libvpx、libaom | 该项目测试数据中的文件，同时下载旁边的 MD5 列表。用于码流 |
+| jellyfin-test | [Jellyfin 测试视频](https://repo.jellyfin.org/test-videos/)中的文件。用于码流 |
 | jellyfin | [Jellyfish 镜像](https://repo.jellyfin.org/archive/jellyfish/media/)中的文件，如 `jellyfish-40-mbps-hd-h264.mkv`。用于码流 |
 
 Commons 标题也可以用 `.flac` 或 `.wav` 结尾。

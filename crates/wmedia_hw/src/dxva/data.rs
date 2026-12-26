@@ -22,6 +22,21 @@ impl Fields {
     }
 }
 
+/// A bit field, from the lowest bit.
+pub(super) fn flags<const N: usize>(bits: [bool; N]) -> u32 {
+    let set = bits.iter().enumerate().filter(|(_, bit)| **bit);
+    set.fold(0, |all, (at, _)| all | 1 << at)
+}
+
+/// Drivers read the bitstream in blocks of this size.
+const BLOCK: usize = 128;
+
+/// The data with zeros at the end.
+pub(super) fn padded(mut data: Vec<u8>) -> Vec<u8> {
+    data.resize(data.len().next_multiple_of(BLOCK), 0);
+    data
+}
+
 /// Size of DXVA_Slice_H264_Short and DXVA_Slice_HEVC_Short, which have the
 /// same fields.
 const SLICE_BYTES: usize = 10;
@@ -60,7 +75,7 @@ impl Slices {
     /// Fill the end with zeros. They count as part of the last slice.
     pub fn pad(&mut self) {
         let length = self.bitstream.len();
-        let padded = length.next_multiple_of(128);
+        let padded = length.next_multiple_of(BLOCK);
         self.bitstream.resize(padded, 0);
         let Some(last) = self.control.len().checked_sub(SLICE_BYTES) else {
             return;

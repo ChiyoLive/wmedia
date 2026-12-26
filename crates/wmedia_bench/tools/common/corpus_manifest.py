@@ -42,6 +42,9 @@ SOURCES = {
     "itu-hevc": r"[A-Za-z0-9_.-]+\.zip",
     "blender": r"demo/movies/(?:[A-Za-z0-9_-]+/)+[A-Za-z0-9_.-]+\.(?:zip|mp4|mkv|mov)",
     "jellyfin": r"[a-z0-9-]+\.mkv",
+    "jellyfin-test": r"(?:SDR|HDR/HDR10)/[A-Z0-9]+/[A-Za-z0-9 ]+\.mp4",
+    "libvpx": r"vp9[0-3]-2-[A-Za-z0-9_-]+\.(?:webm|ivf)(?:\.md5)?",
+    "libaom": r"av1-1-[A-Za-z0-9_-]+\.(?:ivf|mkv)(?:\.md5)?",
 }
 FOLDERS = {
     "aom": "https://media.xiph.org/video/aomctc/test_set/",
@@ -50,6 +53,9 @@ FOLDERS = {
     "itu-hevc": "https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/",
     "blender": "https://download.blender.org/",
     "jellyfin": "https://repo.jellyfin.org/archive/jellyfish/media/",
+    "jellyfin-test": "https://repo.jellyfin.org/test-videos/",
+    "libvpx": "https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/",
+    "libaom": "https://storage.googleapis.com/aom-test-data/",
 }
 VCSL_COMMIT = "c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e"
 
@@ -74,7 +80,7 @@ def source_url(row):
     if row["format_id"]:
         raise ValueError("format_id is only for YouTube")
     if provider in FOLDERS:
-        return FOLDERS[provider] + source
+        return FOLDERS[provider] + quote(source)
     if provider == "xiph":
         folder, sep, name = source.rpartition("/")
         return f"https://media.xiph.org/video/derf/{folder}{sep}y4m/{name}"

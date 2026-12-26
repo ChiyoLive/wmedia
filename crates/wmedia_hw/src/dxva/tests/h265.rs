@@ -317,7 +317,7 @@ fn decoder(device: &Device) -> H265Decoder {
 }
 
 /// Samples of 10 bits are at the upper end of 16.
-fn visible(frame: &AnyFrame) -> Vec<u8> {
+pub(super) fn visible(frame: &AnyFrame) -> Vec<u8> {
     let wide = frame.format() == PixelFormat::P010;
     let bytes = if wide { 2 } else { 1 };
     let mut all = Vec::new();

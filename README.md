@@ -6,7 +6,7 @@ wmedia is a Rust-native audio and video processing ecosystem, released under the
 
 Parts of it are already in use, and proven, in our cross-platform cloud live production software [ChiyoCast](https://chiyocast.com). The repository as a whole, however, is still at an early stage, and its APIs may change incompatibly at any time.
 
-The [H.264 decoder](crates/wmedia_h264_dec/README.md) covers progressive Baseline, Main and High streams, matches the ITU conformance streams in that range and can decode several pictures at once on an application thread pool. On Windows a GPU [decodes H.264 and HEVC](crates/wmedia_hw/README.md#decoding), including 10-bit video, through Direct3D 12 or 11.
+The [H.264 decoder](crates/wmedia_h264_dec/README.md) covers progressive Baseline, Main and High streams, matches the ITU conformance streams in that range and can decode several pictures at once on an application thread pool. On Windows a GPU [decodes H.264, HEVC, VP9 and AV1](crates/wmedia_hw/README.md#decoding), including 10-bit video, through Direct3D 12 or 11.
 
 P1 provides a [pure Rust H.264 live encoder](crates/wmedia_h264_enc/README.md), [core types](crates/wmedia_core/README.md) and [fMP4, MP4 and FLV recording](crates/wmedia_format/README.md). The [benchmark harness](crates/wmedia_bench/README.md) measures intra and inter modes separately.
 

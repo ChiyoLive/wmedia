@@ -20,8 +20,14 @@ FIELDS = ("stream_id set codec needs provider source_id format_id license member
 # Measured by process.
 LOCK_FIELDS = [*FIELDS, "frames", "stream_sha256", "output_sha256"]
 SETS = ("conformance", "speed")
-# What FFmpeg calls the elementary stream, and the filter that turns packets of a container into one.
-CODECS = {"h264": ("h264", "h264_mp4toannexb"), "h265": ("hevc", "hevc_mp4toannexb")}
+# What FFmpeg calls the form that we store, and the filter that turns packets of a container into it.
+CODECS = {"h264": ("h264", "h264_mp4toannexb"), "h265": ("hevc", "hevc_mp4toannexb"),
+          # The time of a packet is its number, because some streams have a time twice.
+          "vp9": ("ivf", "setts=ts=N"), "av1": ("ivf", "setts=ts=N")}
+# FFmpeg's own decoder for VP9 also returns the lower spatial layers, and that for AV1 needs a GPU.
+REFERENCE = {"vp9": ["-c:v", "libvpx-vp9"], "av1": ["-c:v", "libdav1d"]}
+# These have the MD5 of each picture in a file next to the stream.
+WITH_MD5 = ("libvpx", "libaom")
 SHA = r"[0-9a-f]{64}"
 # Parts of a standard that a decoder may lack. It must then say so.
 NEEDS = ("", "interlaced", "chroma_format", "bit_depth", "picture_size", "slice_groups", "sp_si")
@@ -38,6 +44,8 @@ def check(row):
             raise ValueError(f"unknown {field} {row[field]!r}")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", row["license"]):
         raise ValueError("expected license identifier or unknown")
+    if source_url(row).endswith(".md5"):
+        raise ValueError("checksums belong to their stream")
     if source_url(row).endswith(".zip") != bool(row["members"]):
         raise ValueError("members name the files in a zip archive")
     if bool(row["start_time_ms"]) != bool(row["frame_count"]):
@@ -119,14 +127,18 @@ def unpack(archive, names, folder):
 
 def cut(row, source, out):
     """Copy packets from the last keyframe at or before the start. Nothing is encoded again."""
-    name, bitstream_filter = CODECS[row["codec"]]
+    remux(row["codec"], source, out, ["-ss", f"{row['start_time_ms']}ms"], ["-frames:v", row["frame_count"]])
+
+
+def remux(codec, source, out, seek=(), limit=()):
+    name, bitstream_filter = CODECS[codec]
     subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-xerror", "-protocol_whitelist", "file",
-                    "-ss", f"{row['start_time_ms']}ms", "-i", source, "-map", "0:v:0", "-c", "copy",
-                    "-frames:v", row["frame_count"], "-bsf:v", bitstream_filter, "-f", name, out], check=True)
+                    *seek, "-i", source, "-map", "0:v:0", "-c", "copy",
+                    *limit, "-bsf:v", bitstream_filter, "-f", name, out], check=True)
 
 
 def build(row, folder, root):
-    """Return the stream and, if the source has it, the right output or its MD5."""
+    """Return the stream and, if the source has it, the right output or its MD5 or that of each picture."""
     corpus.fetch(row, root)
     files = [corpus.source_path(row, root)]
     if row["members"]:
@@ -134,8 +146,15 @@ def build(row, folder, root):
     stream = folder / "stream"
     if row["frame_count"]:
         cut(row, files[0], stream)
+    elif row["source_id"].endswith((".webm", ".mkv")):
+        # Some streams begin without a keyframe.
+        remux(row["codec"], files[0], stream, limit=["-copyinkf"])
     else:
         shutil.copyfile(files[0], stream)
+    if row["provider"] in WITH_MD5:
+        md5 = row | {"source_id": row["source_id"] + ".md5"}
+        corpus.fetch(md5, root)
+        files.append(corpus.source_path(md5, root))
     return stream, *files[1:2]
 
 
@@ -180,19 +199,28 @@ def in_order(stream, codec, folder):
     return path
 
 
+def source(stream, codec):
+    """How FFmpeg reads the stream."""
+    return [*REFERENCE.get(codec, []), "-f", CODECS[codec][0], "-i", stream]
+
+
 def count(stream, codec):
     """The number of pictures, or nothing if FFmpeg cannot decode them either."""
-    text = subprocess.run(["ffprobe", "-v", "error", "-f", CODECS[codec][0], "-count_frames", "-select_streams", "v:0",
-                           "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", stream],
+    text = subprocess.run(["ffprobe", "-v", "error", *source(stream, codec), "-count_frames", "-select_streams", "v:0",
+                           "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"],
                           check=True, stdout=subprocess.PIPE, text=True).stdout
     text = text.strip().strip(",")
     return "" if text == "N/A" else text
 
 
+def decoding(stream, codec, output):
+    return ["ffmpeg", "-v", "error", "-xerror", "-nostdin", *source(stream, codec),
+            "-fps_mode", "passthrough", "-noautoscale", "-c:v", "rawvideo", "-f", output, "-"]
+
+
 def decode(stream, codec):
     """The SHA-256 and the MD5 of what FFmpeg decodes."""
-    cmd = ["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-f", CODECS[codec][0], "-i", stream,
-           "-fps_mode", "passthrough", "-noautoscale", "-f", "rawvideo", "-"]
+    cmd = decoding(stream, codec, "rawvideo")
     sha, md5 = hashlib.sha256(), hashlib.md5(usedforsecurity=False)
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
         while data := proc.stdout.read(1 << 20):
@@ -212,6 +240,37 @@ def confirmed(stream, codec, file):
     return sha
 
 
+def neutral_chroma(stream, codec):
+    """What FFmpeg leaves out of pictures without color, but the checksums cover."""
+    text = subprocess.run(["ffprobe", "-v", "error", *source(stream, codec), "-select_streams", "v:0", "-show_entries",
+                           "stream=width,height,pix_fmt", "-of", "csv=p=0"],
+                          check=True, stdout=subprocess.PIPE, text=True).stdout
+    width, height, pixel_format = text.strip().split(",")[:3]
+    gray = {"gray": b"\x80", "gray10le": (512).to_bytes(2, "little")}.get(pixel_format, b"")
+    return gray * (2 * ((int(width) + 1) // 2) * ((int(height) + 1) // 2))
+
+
+def confirmed_each(stream, codec, file):
+    """The same, but the file has one MD5 for each picture."""
+    expected = [line.split()[0].lower() for line in file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    # The size of a picture can change in the middle of a stream.
+    listed = subprocess.run(decoding(stream, codec, "framemd5"), check=True, stdout=subprocess.PIPE, text=True).stdout
+    sizes = [int(line.split(",")[4]) for line in listed.splitlines() if not line.startswith("#")]
+    chroma = neutral_chroma(stream, codec)
+    sha, found = hashlib.sha256(), []
+    cmd = decoding(stream, codec, "rawvideo")
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+        for size in sizes:
+            picture = proc.stdout.read(size) + chroma
+            sha.update(picture)
+            found.append(hashlib.md5(picture, usedforsecurity=False).hexdigest())
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+    if found != expected:
+        raise ValueError("FFmpeg decodes other pictures than the suite")
+    return sha.hexdigest()
+
+
 def process(row, root):
     """Prepare the stream anew and measure it."""
     with workspace(root) as tmp:
@@ -221,7 +280,9 @@ def process(row, root):
         frames = count(readable, row["codec"])
         if row["frame_count"] not in ("", frames):
             raise ValueError(f"{row['stream_id']}: {frames} pictures instead of {row['frame_count']}")
-        if output and "md5" not in row["members"].lower():
+        if row["provider"] in WITH_MD5:
+            sha = confirmed_each(stream, row["codec"], output[0])
+        elif output and "md5" not in row["members"].lower():
             sha = corpus.digest(output[0])
         elif output:
             # Nothing can be compared if FFmpeg lacks the feature too.

@@ -66,7 +66,7 @@ The 85 locked clips cover 62 distinct content IDs. There are 74 clips with pictu
 ```sh
 S=crates/wmedia_bench/tools/common/streams.py
 python3 "$S" check                            # compare both tables, works offline
-python3 "$S" sync                             # prepare all streams. Downloads 5 GB
+python3 "$S" sync                             # prepare all streams. Downloads 5.2 GB
 python3 "$S" sync --set conformance --stream AUD_MW_E
 python3 "$S" sync --codec h265                 # only one format, 0.8 GB
 ```
@@ -75,8 +75,11 @@ python3 "$S" sync --codec h265                 # only one format, 0.8 GB
 |---|---|---|
 | `conformance`, `h264` | All 204 streams of the ITU-T H.264.1 suite | The pictures of the suite |
 | `conformance`, `h265` | All 147 streams of the first version of the ITU-T H.265.1 suite, in the profiles Main and Main 10 | What FFmpeg decodes, confirmed by the MD5 of the suite |
+| `conformance`, `vp9` | 314 streams from the test data of libvpx, in all profiles | What FFmpeg decodes, confirmed by the MD5 of each picture |
+| `conformance`, `av1` | 242 streams from the test data of libaom, in the profile Main | The same |
 | `speed`, `h264` | Five 1080p streams, 480 pictures each: animation, camera at 10 and 40 Mbps, and two games | What FFmpeg decodes |
 | `speed`, `h265` | Three streams of the same camera clip, 480 pictures each: 1080p with 8 bits at 10 Mbps, 1080p with 10 bits at 40 Mbps, and 4K with 10 bits at 120 Mbps | What FFmpeg decodes |
+| `speed`, `av1` | Two streams of the same clip with 10 bits, 480 pictures each: 1080p at 10 Mbps and 4K at 40 Mbps | What FFmpeg decodes |
 
 The fields of the recipe:
 
@@ -84,7 +87,7 @@ The fields of the recipe:
 |---|---|
 | `stream_id` | Unique name. The conformance streams keep the names of the suite |
 | `set` | `conformance` tests correctness. `speed` is also timed |
-| `codec` | `h264` or `h265`. It also tells pictures from sound |
+| `codec` | `h264`, `h265`, `vp9` or `av1`. The last two are stored as IVF files. It also tells pictures from sound |
 | `needs` | A feature that a decoder may lack, such as `picture_size` for sizes that GPUs do not take. It must then refuse the stream. All other streams must decode exactly |
 | `provider`, `source_id`, `format_id`, `license` | The source, as for the [clips](#maintain-the-recipe) |
 | `members` | Only for a zip archive. The file name of the stream inside, then after a vertical bar that of the right output, if there is one. It has the pictures, or their MD5 as text |
@@ -228,6 +231,8 @@ Choose `original` for confirmed uncompressed originals, `lossless` for verified 
 | vcsl | WAV path in the [Versilian Community Sample Library](https://github.com/sgossner/VCSL), pinned to one commit |
 | itu | Archive of the [H.264.1 suite](https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/) such as `AVCv1/AUD_MW_E.zip`. For streams |
 | blender | Path on [download.blender.org](https://download.blender.org/) below `demo/movies/`. For streams |
+| libvpx, libaom | File in the test data of the project. The list of MD5 values next to it is downloaded too. For streams |
+| jellyfin-test | File in the [Jellyfin test videos](https://repo.jellyfin.org/test-videos/). For streams |
 | jellyfin | File in the [Jellyfish mirror](https://repo.jellyfin.org/archive/jellyfish/media/) such as `jellyfish-40-mbps-hd-h264.mkv`. For streams |
 
 Commons titles may also end in `.flac` or `.wav`.

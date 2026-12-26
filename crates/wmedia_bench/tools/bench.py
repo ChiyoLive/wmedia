@@ -11,6 +11,8 @@ COMPONENTS = {
     "video enc h264": ("video/enc", "encode"),
     "video dec h264": ("video/dec", "decode"),
     "video dec h265": ("video/dec", "decode"),
+    "video dec vp9": ("video/dec", "decode"),
+    "video dec av1": ("video/dec", "decode"),
     "audio enc aac": ("audio/enc", "aac"),
     "mux mp4": ("mux", "mux"),
     "mux fmp4": ("mux", "mux"),

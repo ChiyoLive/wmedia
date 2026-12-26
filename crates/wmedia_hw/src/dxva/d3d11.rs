@@ -1,6 +1,6 @@
 //! Submission of pictures through Direct3D 11.
 use super::{
-    Error, Request,
+    Error, Layout, Request,
     surface::{Fence, Picture, Report, Slot, pixel_format},
 };
 use crate::d3d::{self, Event, Texture, failed};
@@ -26,7 +26,7 @@ use windows::{
     Win32::Media::MediaFoundation::D3D12_VIDEO_DECODE_PROFILE_H264,
     core::{GUID, HRESULT, Interface as _},
 };
-use wmedia_core::{Listener, PixelFormat};
+use wmedia_core::Listener;
 
 /// DXVA_NoEncrypt.
 const CLEAR: GUID = GUID::from_u128(0x1b81bed0_a0c7_11d3_b984_00c04f2e73c5);
@@ -79,12 +79,22 @@ pub(crate) fn support(
     Err(Error::NoDecoder)
 }
 
+/// A texture that the decoder writes to.
+#[derive(Clone)]
+struct Surface {
+    texture: ID3D11Texture2D,
+    subresource: u32,
+    view: ID3D11VideoDecoderOutputView,
+}
+
 /// Everything that depends on the size of the pictures.
 struct Stage {
     decoder: ID3D11VideoDecoder,
-    textures: ID3D11Texture2D,
-    format: PixelFormat,
-    views: Vec<ID3D11VideoDecoderOutputView>,
+    layout: Layout,
+    // One texture for all slots, or one for each that is created when it is
+    // needed first.
+    array: Option<ID3D11Texture2D>,
+    surfaces: Vec<Option<Surface>>,
 }
 
 pub(crate) struct Engine {
@@ -128,20 +138,53 @@ impl Engine {
         }
     }
 
-    pub fn configure(
-        &mut self,
-        profile: GUID,
-        format: DXGI_FORMAT,
-        size: [u32; 2],
-        slots: usize,
-    ) -> Result<(), Error> {
+    pub fn configure(&mut self, layout: Layout) -> Result<(), Error> {
+        let Layout {
+            profile,
+            format,
+            size,
+            slots,
+            largest,
+            ..
+        } = layout;
         let config = support(&self.device, profile, format, size)?;
+        // The decoder has the state that VP9 passes from picture to picture.
+        let last = self.stage.as_ref().filter(|stage| {
+            let old = &stage.layout;
+            let same = old.profile == profile && old.format == format;
+            largest.is_some() && same && old.largest == largest
+        });
+        let decoder = match last {
+            Some(stage) => stage.decoder.clone(),
+            None => {
+                let desc = description(profile, format, largest.unwrap_or(size));
+                // SAFETY: the device is live and the description is complete.
+                unsafe { self.video.CreateVideoDecoder(&desc, &config) }
+                    .map_err(failed("CreateVideoDecoder"))?
+            }
+        };
+        let array = match largest {
+            Some(_) => None,
+            None => Some(self.textures(&layout, slots)?),
+        };
+        self.stage = Some(Stage {
+            decoder,
+            layout,
+            array,
+            surfaces: vec![None; slots],
+        });
+        Ok(())
+    }
+
+    fn textures(&self, layout: &Layout, count: usize) -> Result<ID3D11Texture2D, Error> {
+        // VP9 has pictures with odd sizes, but textures with chroma have not.
+        let [width, height] = layout.size.map(|side| side.next_multiple_of(2));
         let desc = D3D11_TEXTURE2D_DESC {
-            Width: size[0],
-            Height: size[1],
+            Width: width,
+            Height: height,
             MipLevels: 1,
-            ArraySize: slots as u32,
-            Format: format,
+            ArraySize: count as u32,
+            Format: layout.format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -151,57 +194,82 @@ impl Engine {
             ..Default::default()
         };
         let mut textures = None;
-        // SAFETY: the device is live, the descriptions are complete and the
-        // outputs are valid.
+        // SAFETY: the device is live, the description is complete and the
+        // output is valid.
         unsafe {
-            let decoder = self
-                .video
-                .CreateVideoDecoder(&description(profile, format, size), &config)
-                .map_err(failed("CreateVideoDecoder"))?;
             self.device
                 .CreateTexture2D(&desc, None, Some(&mut textures))
-                .map_err(failed("CreateTexture2D"))?;
-            let textures = textures.ok_or(d3d::Error::Lost)?;
-            let mut views = Vec::with_capacity(slots);
-            for slot in 0..slots as u32 {
-                let desc = D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC {
-                    DecodeProfile: profile,
-                    ViewDimension: D3D11_VDOV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_VDOV { ArraySlice: slot },
-                    },
-                };
-                let mut view = None;
-                self.video
-                    .CreateVideoDecoderOutputView(&textures, &desc, Some(&mut view))
-                    .map_err(failed("CreateVideoDecoderOutputView"))?;
-                views.push(view.ok_or(d3d::Error::Lost)?);
-            }
-            self.stage = Some(Stage {
-                decoder,
-                textures,
-                format: pixel_format(format),
-                views,
-            });
         }
-        Ok(())
+        .map_err(failed("CreateTexture2D"))?;
+        Ok(textures.ok_or(d3d::Error::Lost)?)
+    }
+
+    /// Whether the slots are the names of the pictures.
+    pub fn is_array(&self) -> bool {
+        self.stage.as_ref().is_none_or(|s| s.array.is_some())
+    }
+
+    fn surface(&mut self, slot: usize) -> Result<Surface, Error> {
+        let stage = self.stage.as_ref().ok_or(Error::NoDecoder)?;
+        if let Some(Some(surface)) = stage.surfaces.get(slot) {
+            return Ok(surface.clone());
+        }
+        let (texture, subresource) = match &stage.array {
+            Some(array) => (array.clone(), slot as u32),
+            None => (self.textures(&stage.layout, 1)?, 0),
+        };
+        let desc = D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC {
+            DecodeProfile: stage.layout.profile,
+            ViewDimension: D3D11_VDOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VDOV {
+                    ArraySlice: subresource,
+                },
+            },
+        };
+        let mut view = None;
+        // SAFETY: the texture is live, the description is complete and the
+        // output is valid.
+        unsafe {
+            self.video
+                .CreateVideoDecoderOutputView(&texture, &desc, Some(&mut view))
+        }
+        .map_err(failed("CreateVideoDecoderOutputView"))?;
+        let surface = Surface {
+            texture,
+            subresource,
+            view: view.ok_or(d3d::Error::Lost)?,
+        };
+        if let Some(stage) = &mut self.stage {
+            stage.surfaces[slot] = Some(surface.clone());
+        }
+        Ok(surface)
     }
 
     /// A picture that was not decoded.
-    pub fn empty(&self, slot: Slot) -> Result<Picture, Error> {
-        self.picture(slot, 0)
+    pub fn empty(&mut self, slot: Slot) -> Result<Picture, Error> {
+        let entry = slot.index as u8;
+        let surface = self.surface(slot.index)?;
+        self.picture(slot, surface, entry, 0)
     }
 
-    fn picture(&self, slot: Slot, value: u64) -> Result<Picture, Error> {
-        let stage = self.stage.as_ref().ok_or(Error::NoDecoder)?;
+    fn picture(
+        &self,
+        slot: Slot,
+        surface: Surface,
+        entry: u8,
+        value: u64,
+    ) -> Result<Picture, Error> {
+        let layout = &self.stage.as_ref().ok_or(Error::NoDecoder)?.layout;
         Ok(Picture {
             texture: Texture::D3d11 {
-                texture: stage.textures.clone(),
-                subresource: slot.index as u32,
+                texture: surface.texture,
+                subresource: surface.subresource,
             },
-            format: stage.format,
-            // References are named after their place in the array.
-            entry: slot.index as u8,
+            clean: None,
+            format: pixel_format(layout.format),
+            size: layout.size,
+            entry,
             slot: Arc::new(slot),
             fence: Fence::D3d11(self.fence.clone()),
             value,
@@ -216,11 +284,14 @@ impl Engine {
     pub fn decode(
         &mut self,
         slot: Slot,
+        entry: u8,
         request: &Request<'_>,
         listener: &Arc<Listener>,
     ) -> Result<Picture, Error> {
+        let surface = self.surface(slot.index)?;
+        let view = &surface.view;
         let stage = self.stage.as_ref().ok_or(Error::NoDecoder)?;
-        let (decoder, view) = (&stage.decoder, &stage.views[slot.index]);
+        let decoder = &stage.decoder;
         // The driver can be busy for a moment.
         let mut tries = 50;
         // SAFETY: the decoder and the view belong to this device.
@@ -254,7 +325,7 @@ impl Engine {
         fence.signal(self.value, event.raw())?;
         event.notify(listener)?;
         self.events.push((self.value, event));
-        self.picture(slot, self.value)
+        self.picture(slot, surface, entry, self.value)
     }
 
     fn completed(&self) -> u64 {

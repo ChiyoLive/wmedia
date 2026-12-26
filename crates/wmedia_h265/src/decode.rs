@@ -473,6 +473,7 @@ impl<B: Backend> Pipeline<B> {
         let work = Work {
             info: current.info,
             references: current.references,
+            history: Vec::new(),
             damaged: current.damaged,
             recovers: current.recovers,
             recovered: current.recovered,

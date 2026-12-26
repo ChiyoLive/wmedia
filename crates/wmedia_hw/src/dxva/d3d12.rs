@@ -1,6 +1,6 @@
 //! Submission of pictures through Direct3D 12.
 use super::{
-    Error, Request,
+    Error, Layout, Request,
     surface::{Fence, Picture, Report as AnyReport, Slot, pixel_format},
 };
 use crate::d3d::{self, Event, Texture, failed};
@@ -23,7 +23,10 @@ use windows::{
                 D3D12_RESOURCE_TRANSITION_BARRIER, ID3D12CommandAllocator, ID3D12CommandList,
                 ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12QueryHeap, ID3D12Resource,
             },
-            Dxgi::Common::{DXGI_FORMAT, DXGI_RATIONAL, DXGI_SAMPLE_DESC},
+            Dxgi::Common::{
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT, DXGI_RATIONAL,
+                DXGI_SAMPLE_DESC,
+            },
         },
         Media::MediaFoundation::{
             D3D12_BITSTREAM_ENCRYPTION_TYPE_NONE, D3D12_FEATURE_DATA_VIDEO_DECODE_SUPPORT,
@@ -34,10 +37,10 @@ use windows::{
             D3D12_VIDEO_DECODE_COMPRESSED_BITSTREAM, D3D12_VIDEO_DECODE_CONFIGURATION,
             D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_HEIGHT_ALIGNMENT_MULTIPLE_32_REQUIRED,
             D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_REFERENCE_ONLY_ALLOCATIONS_REQUIRED,
-            D3D12_VIDEO_DECODE_FRAME_ARGUMENT, D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS,
-            D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS, D3D12_VIDEO_DECODE_REFERENCE_FRAMES,
-            D3D12_VIDEO_DECODE_SUPPORT_FLAG_SUPPORTED, D3D12_VIDEO_DECODE_TIER_2,
-            D3D12_VIDEO_DECODER_DESC, D3D12_VIDEO_DECODER_HEAP_DESC,
+            D3D12_VIDEO_DECODE_CONVERSION_ARGUMENTS, D3D12_VIDEO_DECODE_FRAME_ARGUMENT,
+            D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS, D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS,
+            D3D12_VIDEO_DECODE_REFERENCE_FRAMES, D3D12_VIDEO_DECODE_SUPPORT_FLAG_SUPPORTED,
+            D3D12_VIDEO_DECODE_TIER_2, D3D12_VIDEO_DECODER_DESC, D3D12_VIDEO_DECODER_HEAP_DESC,
             D3D12_VIDEO_FRAME_CODED_INTERLACE_TYPE_NONE, ID3D12VideoDecodeCommandList,
             ID3D12VideoDecoder, ID3D12VideoDecoderHeap, ID3D12VideoDevice,
         },
@@ -174,6 +177,10 @@ unsafe impl Sync for Upload {}
 
 /// Everything that depends on the size of the pictures.
 struct Stage {
+    profile: GUID,
+    format: DXGI_FORMAT,
+    size: [u32; 2],
+    largest: Option<[u32; 2]>,
     decoder: ID3D12VideoDecoder,
     heap: ID3D12VideoDecoderHeap,
     // Only if the application wants to know about errors.
@@ -193,6 +200,7 @@ pub(crate) struct Engine {
     detect_errors: bool,
     stage: Option<Arc<Stage>>,
     texture: D3D12_RESOURCE_DESC,
+    // Two for each slot. The second one is for references without film grain.
     textures: Vec<Option<ID3D12Resource>>,
 }
 
@@ -237,53 +245,71 @@ impl Engine {
         }
     }
 
-    pub fn configure(
-        &mut self,
-        profile: GUID,
-        format: DXGI_FORMAT,
-        size: [u32; 2],
-        references: usize,
-        slots: usize,
-    ) -> Result<(), Error> {
+    pub fn configure(&mut self, layout: Layout) -> Result<(), Error> {
+        let Layout {
+            profile,
+            format,
+            size,
+            references,
+            slots,
+            largest,
+        } = layout;
         let support = support(&self.device, profile, format, size)?;
         let height = size[1].next_multiple_of(support.rows);
         let config = configuration(profile);
-        // SAFETY: the device is live and all descriptions are complete.
-        let (decoder, heap) = unsafe {
-            let decoder = self
-                .video
-                .CreateVideoDecoder(&D3D12_VIDEO_DECODER_DESC {
-                    NodeMask: 0,
-                    Configuration: config,
-                })
-                .map_err(failed("CreateVideoDecoder"))?;
-            let heap = self
-                .video
-                .CreateVideoDecoderHeap(&D3D12_VIDEO_DECODER_HEAP_DESC {
-                    NodeMask: 0,
-                    Configuration: config,
-                    DecodeWidth: size[0],
-                    DecodeHeight: height,
-                    Format: format,
-                    FrameRate: DXGI_RATIONAL::default(),
-                    BitRate: 0,
-                    MaxDecodePictureBufferCount: references as u32 + 1,
-                })
-                .map_err(failed("CreateVideoDecoderHeap"))?;
-            (decoder, heap)
+        // Not all drivers allow references of another heap. The heap also has
+        // the state that VP9 passes from picture to picture.
+        let last = self.stage.as_ref().filter(|stage| {
+            let same = stage.profile == profile && stage.format == format;
+            largest.is_some() && same && stage.largest == largest
+        });
+        let (decoder, heap) = match last {
+            Some(stage) => (stage.decoder.clone(), stage.heap.clone()),
+            None => {
+                let [width, height] = largest.unwrap_or([size[0], height]);
+                // SAFETY: the device is live and all descriptions are complete.
+                unsafe {
+                    let decoder = self
+                        .video
+                        .CreateVideoDecoder(&D3D12_VIDEO_DECODER_DESC {
+                            NodeMask: 0,
+                            Configuration: config,
+                        })
+                        .map_err(failed("CreateVideoDecoder"))?;
+                    let heap = self
+                        .video
+                        .CreateVideoDecoderHeap(&D3D12_VIDEO_DECODER_HEAP_DESC {
+                            NodeMask: 0,
+                            Configuration: config,
+                            DecodeWidth: width,
+                            DecodeHeight: height,
+                            Format: format,
+                            FrameRate: DXGI_RATIONAL::default(),
+                            BitRate: 0,
+                            MaxDecodePictureBufferCount: references as u32 + 1,
+                        })
+                        .map_err(failed("CreateVideoDecoderHeap"))?;
+                    (decoder, heap)
+                }
+            }
         };
         let statistics = match self.detect_errors {
             true => Some(Arc::new(self.statistics(slots)?)),
             false => None,
         };
         self.stage = Some(Arc::new(Stage {
+            profile,
+            format,
+            size,
+            largest,
             decoder,
             heap,
             statistics,
         }));
         self.texture = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: size[0].into(),
+            // VP9 has pictures with odd sizes, but textures with chroma have not.
+            Width: size[0].next_multiple_of(2).into(),
             Height: height,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -298,7 +324,7 @@ impl Engine {
             ..Default::default()
         };
         self.textures.clear();
-        self.textures.resize(slots, None);
+        self.textures.resize(2 * slots, None);
         Ok(())
     }
 
@@ -333,9 +359,10 @@ impl Engine {
         })
     }
 
-    /// The texture of a slot. It is created when it is needed first.
-    fn target(&mut self, slot: usize) -> Result<ID3D12Resource, Error> {
-        if let Some(Some(texture)) = self.textures.get(slot) {
+    /// A texture of a slot. It is created when it is needed first.
+    fn target(&mut self, slot: usize, clean: bool) -> Result<ID3D12Resource, Error> {
+        let at = 2 * slot + usize::from(clean);
+        if let Some(Some(texture)) = self.textures.get(at) {
             return Ok(texture.clone());
         }
         let heap = D3D12_HEAP_PROPERTIES {
@@ -356,7 +383,7 @@ impl Engine {
         }
         .map_err(failed("CreateCommittedResource"))?;
         let texture: ID3D12Resource = texture.ok_or(d3d::Error::Lost)?;
-        self.textures[slot] = Some(texture.clone());
+        self.textures[at] = Some(texture.clone());
         Ok(texture)
     }
 
@@ -370,12 +397,14 @@ impl Engine {
 
     /// A picture that was not decoded.
     pub fn empty(&mut self, slot: Slot) -> Result<Picture, Error> {
-        let texture = self.target(slot.index)?;
-        Ok(self.picture(slot, texture, 0, 0, AnyReport::None))
+        let stage = self.stage.clone().ok_or(Error::NoDecoder)?;
+        let texture = self.target(slot.index, false)?;
+        Ok(self.picture(&stage, slot, texture, 0, 0, AnyReport::None))
     }
 
     fn picture(
         &self,
+        stage: &Stage,
         slot: Slot,
         texture: ID3D12Resource,
         entry: u8,
@@ -384,7 +413,9 @@ impl Engine {
     ) -> Picture {
         Picture {
             texture: self.texture(texture, value),
+            clean: None,
             format: pixel_format(self.texture.Format),
+            size: stage.size,
             slot: Arc::new(slot),
             entry,
             fence: Fence::D3d12(self.fence.clone()),
@@ -405,20 +436,24 @@ impl Engine {
         listener: &Arc<Listener>,
     ) -> Result<Picture, Error> {
         let stage = self.stage.clone().ok_or(Error::NoDecoder)?;
-        let output = self.target(slot.index)?;
+        let output = self.target(slot.index, false)?;
+        let clean = match request.grain {
+            true => Some(self.target(slot.index, true)?),
+            false => None,
+        };
         let mut job = self.job()?;
         job.event.reset()?;
         let bitstream = upload(&self.device, &mut job.bitstream, request.bitstream)?;
         // Entries that nothing refers to stay empty.
         let count = request.references.iter().map(|(entry, _)| entry + 1).max();
         let mut textures = vec![None; count.unwrap_or(0).into()];
+        let mut heaps = vec![Some(stage.heap.clone()); textures.len()];
         for (entry, picture) in request.references {
             if let Texture::D3d12 { texture, .. } = &picture.texture {
+                let texture = picture.clean.as_ref().unwrap_or(texture);
                 textures[usize::from(*entry)] = Some(texture.clone());
             }
         }
-        let mut subresources = vec![0u32; textures.len()];
-        let mut heaps = vec![Some(stage.heap.clone()); textures.len()];
         let mut used: Vec<_> = textures.iter().flatten().cloned().collect();
         used.sort_by_key(|t| t.as_raw());
         used.dedup_by_key(|t| t.as_raw());
@@ -428,7 +463,16 @@ impl Engine {
         );
         let write = D3D12_RESOURCE_STATE_VIDEO_DECODE_WRITE;
         let mut states: Vec<_> = used.iter().map(|t| (t, common, read)).collect();
-        states.push((&output, common, write));
+        states.extend(clean.iter().chain([&output]).map(|t| (t, common, write)));
+        if request.copies {
+            // NVIDIA's driver loses the device if it does not find it here.
+            let entry = usize::from(entry);
+            let count = textures.len().max(entry + 1);
+            textures.resize(count, None);
+            heaps.resize(count, Some(stage.heap.clone()));
+            textures[entry] = Some(clean.as_ref().unwrap_or(&output).clone());
+        }
+        let mut subresources = vec![0u32; textures.len()];
         let mut input = D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS {
             ReferenceFrames: D3D12_VIDEO_DECODE_REFERENCE_FRAMES {
                 NumTexture2Ds: textures.len() as u32,
@@ -467,9 +511,18 @@ impl Engine {
                 };
             input.NumFrameArguments += 1;
         }
+        // Both textures have the same colors. Only their equality matters.
+        let space = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
         let mut target = D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS {
             pOutputTexture2D: ManuallyDrop::new(Some(output.clone())),
-            ..Default::default()
+            OutputSubresource: 0,
+            ConversionArguments: D3D12_VIDEO_DECODE_CONVERSION_ARGUMENTS {
+                Enable: clean.is_some().into(),
+                pReferenceTexture2D: ManuallyDrop::new(clean.clone()),
+                ReferenceSubresource: 0,
+                OutputColorSpace: space,
+                DecodeColorSpace: space,
+            },
         };
         let index = slot.index as u32;
         let query = D3D12_QUERY_TYPE_VIDEO_DECODE_STATISTICS;
@@ -503,6 +556,7 @@ impl Engine {
             ManuallyDrop::drop(&mut input.CompressedBitstream.pBuffer);
             ManuallyDrop::drop(&mut input.pHeap);
             ManuallyDrop::drop(&mut target.pOutputTexture2D);
+            ManuallyDrop::drop(&mut target.ConversionArguments.pReferenceTexture2D);
         }
         drop(states);
         let list = recorded?;
@@ -517,15 +571,17 @@ impl Engine {
         Fence::D3d12(self.fence.clone()).signal(self.value, job.event.raw())?;
         job.event.notify(listener)?;
         job.value = self.value;
-        used.push(output.clone());
+        used.extend(clean.iter().chain([&output]).cloned());
         job.report = stage.statistics.as_ref().map(|buffer| Report {
             buffer: buffer.clone(),
             index: slot.index,
         });
         let report = job.report.clone().map_or(AnyReport::None, AnyReport::D3d12);
+        let mut picture = self.picture(&stage, slot, output, entry, self.value, report);
+        picture.clean = clean;
         job._used = Some((stage, used));
         self.jobs.push(job);
-        Ok(self.picture(slot, output, entry, self.value, report))
+        Ok(picture)
     }
 
     /// Take a job that the device has finished, or a new one.

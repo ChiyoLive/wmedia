@@ -1,0 +1,13 @@
+[package]
+name = "wmedia_av1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AV1 bitstream syntax, units and reference pictures. Decoding lives in separate crates."
+
+[lints]
+workspace = true
+
+[dependencies]
+wmedia_core.workspace = true
+wmedia_h264.workspace = true
