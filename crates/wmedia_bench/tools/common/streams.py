@@ -19,13 +19,14 @@ DEFAULT = Path(__file__).resolve().parents[2] / "datasets/av.dec.csv"
 FIELDS = ("stream_id set codec needs provider source_id format_id license members "
           "start_time_ms frame_count").split()
 # Measured by process.
-LOCK_FIELDS = [*FIELDS, "frames", "stream_sha256", "output_sha256"]
+LOCK_FIELDS = [*FIELDS, "frames", "stream_sha256", "output_sha256", "mono_sha256"]
 SETS = ("conformance", "speed")
 # What FFmpeg calls the form that we store, and the filter that turns packets of a container into it.
 CODECS = {"h264": ("h264", "h264_mp4toannexb"), "h265": ("hevc", "hevc_mp4toannexb"),
           # The time of a packet is its number, because some streams have a time twice.
           "vp9": ("ivf", "setts=ts=N"), "av1": ("ivf", "setts=ts=N")}
-# Sound decoders may round differently, so the right output is kept too: stereo with 16 bits.
+# Sound decoders may round differently, so the right output is kept too, for a stereo and for a mono decoder.
+# Both have two channels with 16 bits. The average counts for mono.
 SOUND = ("opus",)
 SOUND_FRAME = 4
 ARCHIVES = (".zip", ".tar.gz")
@@ -53,8 +54,8 @@ def check(row):
         raise ValueError("checksums belong to their stream")
     if source_url(row).endswith(ARCHIVES) != bool(row["members"]):
         raise ValueError("members name the files in an archive")
-    if row["codec"] in SOUND and (row["members"].count("|") != 1 or row["frame_count"]):
-        raise ValueError("sound needs a whole stream and its right output")
+    if row["codec"] in SOUND and (row["members"].count("|") != 2 or row["frame_count"]):
+        raise ValueError("sound needs a whole stream and its right outputs for stereo and mono")
     if bool(row["start_time_ms"]) != bool(row["frame_count"]):
         raise ValueError("a cut has both start_time_ms and frame_count")
     if row["frame_count"] and not (row["start_time_ms"].isdecimal() and re.fullmatch(r"[1-9][0-9]*", row["frame_count"])):
@@ -68,6 +69,8 @@ def check_lock(row):
             continue
         if not re.fullmatch(pattern, row[field]):
             raise ValueError(f"invalid {field}")
+    if not re.fullmatch(SHA if row["codec"] in SOUND else "", row["mono_sha256"]):
+        raise ValueError("invalid mono_sha256")
 
 
 def load(path, *, locked=False):
@@ -118,9 +121,10 @@ def stream_path(row, root):
     return root / "streams" / f"{row['stream_sha256']}.{row['codec']}"
 
 
-def output_path(row, root):
-    """The right output of a sound stream."""
-    return root / "streams" / f"{row['output_sha256']}.s16"
+def output_paths(row, root):
+    """The right outputs of a sound stream with their SHA-256 by the channels of the decoder."""
+    hashes = {2: row["output_sha256"], 1: row["mono_sha256"]} if row["codec"] in SOUND else {}
+    return {channels: (root / "streams" / f"{sha}.s16", sha) for channels, sha in hashes.items()}
 
 
 def unpack(archive, names, folder):
@@ -156,7 +160,7 @@ def remux(codec, source, out, seek=(), limit=()):
 
 
 def build(row, folder, root):
-    """Return the stream and, if the source has it, the right output or its MD5 or that of each picture."""
+    """Return the stream and, if the source has them, the right outputs or the MD5 of one or of each picture."""
     corpus.fetch(row, root)
     files = [corpus.source_path(row, root)]
     if row["members"]:
@@ -173,14 +177,15 @@ def build(row, folder, root):
         md5 = row | {"source_id": row["source_id"] + ".md5"}
         corpus.fetch(md5, root)
         files.append(corpus.source_path(md5, root))
-    return stream, *files[1:2]
+    return stream, *files[1:]
 
 
 def publish(stream, row, root, output=()):
     path = stream_path(row, root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if row["codec"] in SOUND:
-        output[0].replace(output_path(row, root))
+    # Both outputs can be the same file.
+    for file, (target, _) in zip(output, output_paths(row, root).values(), strict=True):
+        file.replace(target)
     stream.replace(path)
 
 
@@ -191,17 +196,18 @@ def workspace(root):
 
 def sync(row, root):
     path = stream_path(row, root)
-    sound = row["codec"] in SOUND
-    if path.exists() and (not sound or output_path(row, root).exists()):
+    outputs = output_paths(row, root).values()
+    if all(p.exists() for p in (path, *(p for p, _ in outputs))):
         corpus.digest(path, row["stream_sha256"])
-        if sound:
-            corpus.digest(output_path(row, root), row["output_sha256"])
+        for file, sha in outputs:
+            corpus.digest(file, sha)
         return "ready"
     with workspace(root) as tmp:
         stream, *output = build(row, Path(tmp), root)
         corpus.digest(stream, row["stream_sha256"])
-        if sound:
-            corpus.digest(output[0], row["output_sha256"])
+        output = output[:len(outputs)]
+        for file, (_, sha) in zip(output, outputs, strict=True):
+            corpus.digest(file, sha)
         publish(stream, row, root, output)
     return "added"
 
@@ -301,11 +307,11 @@ def process(row, root):
     with workspace(root) as tmp:
         stream, *output = build(row, Path(tmp), root)
         if row["codec"] in SOUND:
-            size = output[0].stat().st_size
-            if not size or size % SOUND_FRAME:
-                raise ValueError(f"{row['stream_id']}: the right output is not stereo with 16 bits")
+            size, *other = {file.stat().st_size for file in output}
+            if other or not size or size % SOUND_FRAME:
+                raise ValueError(f"{row['stream_id']}: the right outputs are not equally long with two channels of 16 bits")
             locked = {**row, "frames": str(size // SOUND_FRAME), "stream_sha256": corpus.digest(stream),
-                      "output_sha256": corpus.digest(output[0])}
+                      "output_sha256": corpus.digest(output[0]), "mono_sha256": corpus.digest(output[1])}
             publish(stream, locked, root, output)
             return locked
         # Only the suite has streams like that, and the others are large.
@@ -323,7 +329,8 @@ def process(row, root):
         else:
             # The suite leaves out the pictures of some streams. Another decoder is no proof for them.
             sha = decode(stream, row["codec"])[0] if row["set"] == "speed" else ""
-        locked = {**row, "frames": frames, "stream_sha256": corpus.digest(stream), "output_sha256": sha}
+        locked = {**row, "frames": frames, "stream_sha256": corpus.digest(stream), "output_sha256": sha,
+                  "mono_sha256": ""}
         publish(stream, locked, root)
     return locked
 

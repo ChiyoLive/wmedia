@@ -1,5 +1,7 @@
 //! Session contract, positions, lost packets and hostile input.
-use rusty_opus::{Application, OpusEncoder as Raw, SignalType};
+use rusty_opus::{
+    Application, Bandwidth, OpusEncoder as Raw, SignalType, repacketizer::Repacketizer,
+};
 use std::sync::Arc;
 use wmedia_core::{
     Audio, CodecId, Decoder, Encoder, Output, Packet, PacketFlags, PacketTiming, PcmBlock, Session,
@@ -27,6 +29,23 @@ fn music(channels: usize, frames: usize) -> Vec<f32> {
             0.2 * swell * (tone(220.) + 0.6 * tone(277.2) + 0.3 * tone(1320. + 110. * c as f32))
         })
         .collect()
+}
+
+// Harmonics of a gliding pitch in syllables, about like a voice. The right side
+// is quieter.
+fn speech(channels: usize, frames: usize) -> Vec<f32> {
+    let one = |i: usize| {
+        let turns = (i / channels) as f32 / 48_000. * std::f32::consts::TAU;
+        let pitch = 140. * turns + 19. * (1.3 * turns).sin();
+        let voice: f32 = (1..20).map(|h| (pitch * h as f32).sin() / h as f32).sum();
+        let side = if i.is_multiple_of(channels) {
+            0.15
+        } else {
+            0.09
+        };
+        side * voice * (0.55 - 0.45 * (3. * turns).cos())
+    };
+    (0..frames * channels).map(one).collect()
 }
 
 fn encode(e: &mut OpusEncoder, pcm: &[f32], block: usize) -> Vec<Packet<Audio>> {
@@ -92,8 +111,14 @@ fn raw(channels: usize, bitrate: i32, frame: usize, voice: bool, copies: bool) -
     }
     if copies {
         (e.use_inband_fec, e.packet_loss_perc) = (true, 20);
+        // Without this 60 ms can become a packet of three frames.
+        e.force_bandwidth = Some(Bandwidth::Wideband);
     }
-    let pcm = music(channels, frame * 50);
+    let pcm = if copies {
+        speech(channels, frame * 200)
+    } else {
+        music(channels, frame * 50)
+    };
     let mut data = [0; 4000];
     pcm.chunks(frame * channels)
         .map(|x| {
@@ -384,7 +409,10 @@ fn mono_output_survives_alternating_channels() {
             .zip(channel(&stereo, 1))
             .map(|(l, r)| (l + r) / 2.)
             .collect();
-        assert!(snr(&average, &channel(&one, 0)) > 100.);
+        // Speech is mixed in whole numbers, so the last bits differ.
+        let limit = if voice { 60. } else { 100. };
+        let same = snr(&average, &channel(&one, 0));
+        assert!(same > limit, "{bitrate} bit/s: {same:.1} dB");
     }
 }
 
@@ -444,28 +472,75 @@ fn lost_packets_are_concealed_in_time() {
 
 #[test]
 fn the_next_packet_repairs_lost_speech() {
-    let stream = described(OpusHead::new(1).unwrap(), samples());
-    let run = |copies: bool, lost: usize| {
-        let data = raw(1, 24_000, FRAME, true, copies);
-        assert!(data[10..].iter().all(|p| {
-            let info = PacketInfo::read(p).unwrap();
-            info.mode != Mode::Celt && !info.stereo
-        }));
-        let packets: Vec<_> = data.iter().map(|p| packet(&stream, p, None)).collect();
-        let mut d = OpusDecoder::new(media(48_000, 1)).unwrap();
-        let clean = decode(&mut d, &packets);
-        d.reset().unwrap();
-        let mut out = decode(&mut d, &packets[..30 - lost]);
-        d.lost(960 * lost as u32).unwrap();
-        out.extend(decode(&mut d, &packets[30..]));
-        assert_eq!(channel(&out, 0).len(), channel(&clean, 0).len());
-        let last = 29 * 960..30 * 960;
-        snr(&channel(&clean, 0)[last.clone()], &channel(&out, 0)[last])
-    };
-    let (with, without) = (run(true, 1), run(false, 1));
-    assert!(with > without + 2., "{with:.1} and {without:.1} dB");
-    // Only the last one has a copy. The others keep their time.
-    run(true, 3);
+    let stream = described(OpusHead::new(2).unwrap(), samples());
+    // Channels, samples of a frame and frames of a packet.
+    for (channels, frame, frames) in [
+        (1, 480, 1),
+        (1, 960, 1),
+        (1, 1920, 1),
+        (1, 2880, 1),
+        (2, 960, 1),
+        (2, 2880, 1),
+        (1, 960, 2),
+        (2, 960, 2),
+    ] {
+        let length = frame * frames;
+        let data = raw(channels, 16_000 * channels as i32, frame, true, true);
+        let packets: Vec<_> = data
+            .chunks_exact(frames)
+            .map(|parts| {
+                let mut join = Repacketizer::new();
+                parts.iter().for_each(|p| join.cat(p).unwrap());
+                packet(&stream, &join.out().unwrap(), None)
+            })
+            .collect();
+        for p in &packets {
+            let info = PacketInfo::read(&p.data).unwrap();
+            assert_ne!(info.mode, Mode::Celt);
+            assert_eq!(
+                (info.stereo, info.frames, usize::from(info.frame_samples)),
+                (channels == 2, frames as u8, frame)
+            );
+        }
+        let mut d = OpusDecoder::new(media(48_000, channels as u32)).unwrap();
+        let clean = channel(&decode(&mut d, &packets), 0);
+        // Lose some packets before every fifth one. The copy is that of the last
+        // lost frame. If nothing else has arrived yet, there is no copy.
+        let mut run = |lost: usize, early: bool| {
+            d.reset().unwrap();
+            let (mut out, mut ends) = (Vec::new(), Vec::new());
+            for (i, p) in packets.iter().enumerate() {
+                if i >= 5 && i % 5 >= 5 - lost {
+                    d.lost(length as u32).unwrap();
+                    if early {
+                        out.extend(blocks(&mut d));
+                    }
+                } else {
+                    if i >= 5 && i % 5 == 0 {
+                        ends.push(i * length);
+                    }
+                    out.extend(decode(&mut d, std::slice::from_ref(p)));
+                }
+            }
+            out.extend(blocks(&mut d));
+            let out = channel(&out, 0);
+            assert_eq!(out.len(), clean.len());
+            let copies = |x: &[f32]| -> Vec<f32> {
+                let parts = ends.iter().skip(1).map(|&end| &x[end - frame..end]);
+                parts.collect::<Vec<_>>().concat()
+            };
+            snr(&copies(&clean), &copies(&out))
+        };
+        for lost in [1, 3] {
+            let (with, without) = (run(lost, false), run(lost, true));
+            // Behind a longer concealment the phase is off, so the gain is small.
+            let gain = if lost * frames == 1 { 2. } else { 0. };
+            assert!(
+                with > without + gain,
+                "{channels} channels, {frames} x {frame}, {lost} lost: {with:.1} and {without:.1} dB"
+            );
+        }
+    }
 }
 
 #[test]
@@ -481,7 +556,7 @@ fn damaged_packets_never_stop_the_session() {
     let good = [
         raw(2, 96_000, 960, false, false),
         raw(1, 24_000, 960, true, true),
-        raw(2, 16_000, 2880, true, false),
+        raw(2, 24_000, 2880, true, true),
         raw(1, 64_000, 120, false, false),
     ];
     let (mut refused, mut accepted) = (0, 0);

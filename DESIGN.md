@@ -571,7 +571,7 @@ The index is written at the end, so an interrupted recording has none. For a rec
 | libaom | BSD-2-Clause | 2026-12 | Its test streams check the AV1 decoder |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM demuxing |
 | nv-codec-headers | MIT (per header) | 13.1.15.0 / 2026-12 | NVENC API definitions, translated to Rust |
-| rusty-opus | BSD-3-Clause | 1.2.2 / 2026-12 | Opus encoding and decoding, as a dependency |
+| rusty-opus | BSD-3-Clause | 1.2.2 with decoder fixes, from [our fork](crates/wmedia_opus/README.md#the-library-behind-it) / 2026-12 | Opus encoding and decoding, as a dependency |
 | libopus (xiph/opus) | BSD-3-Clause | 2026-12 | Control for the speed and quality of Opus, through FFmpeg. Its test vectors check the decoder |
 | `openh264` crate (openh264 binding) | BSD-2-Clause | 0.9.10 / 2026-11 | Optional benchmark baseline |
 | bytes | MIT | 1.12.2 / 2026-11 | Data carrier for `Packet` |

@@ -27,8 +27,9 @@ RATE = 48_000
 REFERENCE = {"opus": "libopus"}
 # Seconds of sound. The decoder runs for about a second.
 LONG = 300
-# Steps of 16 bits by which a sample may differ from the right one.
-LIMIT = 1
+# Steps of 16 bits by which a sample may differ from the right one, by channels. The right output for mono is
+# the average of two rounded sides.
+LIMITS = {1: 2, 2: 1}
 
 
 def wmedia(args, command, *rest):
@@ -38,14 +39,14 @@ def wmedia(args, command, *rest):
 def problem(args, row, channels):
     """Decode once and compare all samples. Return what is wrong, or nothing."""
     done = subprocess.run(wmedia(args, "compare", streams.stream_path(row, args.root),
-                                 streams.output_path(row, args.root), "--channels", channels),
+                                 streams.output_paths(row, args.root)[channels][0], "--channels", channels),
                           capture_output=True, text=True)
     if done.returncode:
         return f"failed: {done.stderr.strip()[-300:]}"
     result = process.values(done.stderr)
     if result["samples"] != row["frames"]:
         return f"gives {result['samples']} samples instead of {row['frames']}"
-    if not float(result["largest"]) <= LIMIT:
+    if not float(result["largest"]) <= LIMITS[channels]:
         return f"differs by up to {result['largest']} steps of 16 bits, SNR {result['snr_db']} dB"
     return ""
 

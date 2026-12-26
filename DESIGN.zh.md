@@ -571,7 +571,7 @@ enc.request_idr();
 | libaom | BSD-2-Clause | 2026-12 | 用它的测试码流检查 AV1 解码器 |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM 解封装 |
 | nv-codec-headers | MIT（见各头文件） | 13.1.15.0 / 2026-12 | NVENC 接口定义，翻译成 Rust |
-| rusty-opus | BSD-3-Clause | 1.2.2 / 2026-12 | Opus 编解码，作为依赖 |
+| rusty-opus | BSD-3-Clause | 1.2.2 加解码器修复，来自[我们的 fork](crates/wmedia_opus/README.md#the-library-behind-it) / 2026-12 | Opus 编解码，作为依赖 |
 | libopus（xiph/opus） | BSD-3-Clause | 2026-12 | 通过 FFmpeg 作为 Opus 速度和音质的对照。用它的测试向量检查解码器 |
 | `openh264` crate（openh264 绑定） | BSD-2-Clause | 0.9.10 / 2026-11 | 可选 benchmark 对照 |
 | bytes | MIT | 1.12.2 / 2026-11 | `Packet` 的数据载体 |

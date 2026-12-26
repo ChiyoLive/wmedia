@@ -25,6 +25,7 @@ Changes that break commands, file formats or measuring rules of this harness. It
 - New metrics `memory_recording` and `finish` for the muxers, and the option `--abandon` of `wmedia_bench mux`. `memory` is still the peak of the whole run.
 - New option `--journal keep|release` of `mux mp4` with the column `index` and the metric `journal`, and the options `--journal FILE` and `--index` of `wmedia_bench mux`.
 - New components `audio enc opus` and `audio dec opus` with the commands `wmedia_bench enc opus` and `dec opus`, and the codec `opus` in `av.dec.csv` with 12 streams. `streams.py` reads tar.gz archives and keeps the right output of sound streams. New provider `opus`. The speed of Opus counts only the codec, which FFmpeg's side shows by the CPU time of its thread, so it needs Windows or Linux.
+- `av.dec.lock.csv` has the new column `mono_sha256`, and `members` of a sound stream names a third file, the right output for a mono decoder. `audio dec opus check` compares mono with it. Run `streams.py sync --codec opus` again.
 - `tools/audio/enc/aac.py` is now `encode.py` for all sound encoders. The rules and records of AAC stay the same. `wmedia_bench enc aac run` also prints `codec_seconds`.
 - `streams.py` takes an MD5 file as the right output of a stream. New provider `itu-hevc` and new value `picture_size` of `needs`.
 

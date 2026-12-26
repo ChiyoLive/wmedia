@@ -225,7 +225,7 @@ bench audio dec opus speed --set conformance --save
 bench audio dec opus report
 ```
 
-- **Correctness comes first.** The decoder must return every sample of the 12 test vectors, within one step of 16 bits, for stereo and for mono. Mono counts next to the average of both sides. Streams of the encoder must decode with libopus to the right length and position.
+- **Correctness comes first.** The decoder must return every sample of the 12 test vectors, within one step of 16 bits for stereo and two for mono. The suite has a right output for each. That for mono has two sides, which are rounded before we average them. Streams of the encoder must decode with libopus to the right length and position.
 - **The goal is 90% of the speed of libopus.**
 - **Speed counts only the codec.** Both sides run hundreds of times faster than real time, so reading and converting samples in FFmpeg would flatter us. For libopus we take the CPU time of its thread in FFmpeg. For ours we take the time inside the calls of our session, including the copies of samples and packets. The input repeats until it has at least 300 seconds. `cpu` and `memory` still count the whole process.
 - **Platforms.** Only Windows and Linux tell the CPU time of a thread in another program, so `speed` does not run on macOS. `check` and `quality` do.

@@ -44,17 +44,21 @@ Lower bitrates would switch to the speech part of the codec, which has a differe
 - **Streams.** All modes, bandwidths and frame lengths from 2.5 to 120 ms, with one or two channels. Surround streams are not supported. The stereo output matches the [RFC 8251 test vectors](../wmedia_bench/README.md#follow-the-opus-codec).
 - **Output.** You choose mono or stereo at 48 kHz, whatever the stream has. A block has the position of its packet, rounded to a sample. The first `pre_skip` samples of a stream are not removed. The gain of the description is applied.
 - **Without a header.** In RTP nothing describes the stream. Create the description with `OpusHead::new(2)`. Packets with one channel also work.
-- **Missing packets.** Call `lost` with the missing samples, then send the next packet if you already have it. If that one is mono speech with a copy of the lost packet, the copy is used. Otherwise the sound continues and fades to a soft noise, which does not stop by itself. After a loss of more than about 100 ms, play silence instead. If the next packet is not there yet, `receive` fills the gap at once.
+- **Missing packets.** Call `lost` with the missing samples, then send the next packet if you already have it. If that one is speech with a copy of the lost sound, the copy is used. It covers one frame, and what was lost before it is concealed. Otherwise the sound continues and fades to a soft noise, which does not stop by itself. After a loss of more than about 100 ms, play silence instead. If the next packet is not there yet, `receive` fills the gap at once.
 - **Damaged packets.** `send` hands back what cannot be decoded with `Error::Damaged`. Report it with `lost` and continue. Opus has no checksum, so most damage goes unnoticed and can be loud. Rely on that of the transport.
 
 `PacketInfo` reads the mode, channels and length of a packet without decoding it.
 
 ## The library behind it
 
-We use exactly version 1.2.2, because the tests and [measurements](../wmedia_bench/research/audio/enc/opus.md) belong to it. Before changing it, run `check` and `speed` of the [Opus benchmarks](../wmedia_bench/README.md#follow-the-opus-codec). These properties are worked around here:
+We use one commit of [our fork](https://github.com/March-mitsuki/rusty-opus/tree/fix-mono-channel-switch). It is version 1.2.2 with two fixes to the decoder, which are proposed in [Remade-With-Rust/rusty-opus#51](https://github.com/Remade-With-Rust/rusty-opus/pull/51):
 
-- Its mono decoder loses its state when mono and stereo packets alternate and fails six of the twelve test vectors. We always decode to stereo and average the sides.
+- Mono output is right when mono and stereo packets alternate. The released version fails six of the twelve test vectors.
+- The copy of a lost packet is found in stereo packets, in frames of 40 and 60 ms and in packets with several frames.
+
+Go back to a release once it has both fixes. Keep the commit reachable in the fork until then. The commit is exact, because the tests and [measurements](../wmedia_bench/research/audio/dec/opus.md) belong to it. Before changing it, run `check` and `speed` of the [Opus benchmarks](../wmedia_bench/README.md#follow-the-opus-codec). These properties matter here:
+
+- Mono output of a stereo stream is not always the average of both sides. Like libopus the decoder ignores the inverted phase of a side, so that its sound does not cancel out.
 - Its encoder has a delay of 120 samples at these bitrates. The reference encoder has 312.
-- It finds the copy of a lost packet only in mono packets of up to 20 ms. For all others we conceal the loss.
 
 rusty-opus is under BSD-3-Clause. Keep its `LICENSE` and `NOTICE` with binary distributions. The NOTICE also names the royalty-free patent licenses for Opus.

@@ -22,7 +22,8 @@ class DecodeTests(unittest.TestCase):
         self.root = Path(folder.name)
         self.args = SimpleNamespace(bin="wmedia_bench", format="opus", root=self.root, rounds=1, save=False,
                                     machine="cpu", results=self.root / "history.csv")
-        self.row = {"stream_id": "a", "codec": "opus", "frames": "1920", "stream_sha256": "1", "output_sha256": "2"}
+        self.row = {"stream_id": "a", "codec": "opus", "frames": "1920", "stream_sha256": "1", "output_sha256": "2",
+                    "mono_sha256": "3"}
         path = decode.streams.stream_path(self.row, self.root)
         path.parent.mkdir()
         path.write_bytes(VECTOR)
@@ -38,7 +39,15 @@ class DecodeTests(unittest.TestCase):
                   redirect_stdout(StringIO()) as out):
                 self.assertEqual(decode.check(self.args, {"a": self.row}), not text)
                 self.assertIn(text, out.getvalue())
-                self.assertEqual({call.args[0][-1] for call in run.call_args_list}, {"1", "2"})
+                # Each has its own right output.
+                self.assertEqual({(call.args[0][-1], Path(call.args[0][-3]).name) for call in run.call_args_list},
+                                 {("1", "3.s16"), ("2", "2.s16")})
+
+    def test_mono_may_differ_by_two_steps(self):
+        for largest, wrong in (("1.99", [2]), ("2.01", [1, 2])):
+            done = subprocess.CompletedProcess([], 0, "", f"samples=1920\nsnr_db=70\nlargest={largest}")
+            with patch.object(decode.subprocess, "run", return_value=done):
+                self.assertEqual([c for c in (1, 2) if decode.problem(self.args, self.row, c)], wrong)
 
     def test_speed_repeats_the_stream_and_refuses_wrong_decoders(self):
         seen = []

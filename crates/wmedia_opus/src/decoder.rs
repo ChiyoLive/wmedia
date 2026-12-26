@@ -17,7 +17,7 @@ pub struct OpusDecoder {
     codec: rusty_opus::OpusDecoder,
     // The description of the last packet and its gain as a factor.
     stream: Option<(Arc<StreamDesc<Audio>>, f32)>,
-    // Interleaved stereo of the longest packet.
+    // Interleaved samples of the longest packet.
     pcm: Vec<f32>,
     output: VecDeque<PcmBlock>,
     // Samples of lost packets that nothing replaces yet.
@@ -37,8 +37,9 @@ enum Source<'a> {
 
 impl OpusDecoder {
     /// Create a decoder that returns 48 kHz with one or two channels. The
-    /// streams can have either, also changing from packet to packet. Mono is
-    /// the average of both sides.
+    /// streams can have either, also changing from packet to packet. Mono has
+    /// the sound of both sides. It is not always their average, because sides
+    /// with inverted phases do not cancel out.
     pub fn new(media: Audio) -> Result<Self, Error> {
         if media.sample_rate != RATE {
             return Err(Error::Unsupported {
@@ -48,9 +49,9 @@ impl OpusDecoder {
         stereo(media.channels.get())?;
         Ok(Self {
             media,
-            codec: open()?,
+            codec: open(media)?,
             stream: None,
-            pcm: vec![0.; 2 * MAX_SAMPLES],
+            pcm: vec![0.; media.channels.get() as usize * MAX_SAMPLES],
             output: VecDeque::new(),
             gap: 0,
             next: None,
@@ -110,14 +111,16 @@ impl OpusDecoder {
         };
         let info = PacketInfo::read(&packet.data).map_err(|_| Error::Damaged)?;
         self.describe(&packet.stream)?;
-        // The library finds the copy only in short mono packets of speech.
-        let copy = !info.stereo && info.mode != Mode::Celt && info.samples() <= 960;
-        if copy && info.frames == 1 && self.gap >= info.samples() {
-            while self.gap > info.samples() {
-                self.conceal(self.gap - info.samples())?;
+        // The first frame of a speech packet can have a copy of the frame before
+        // it, which has the same length.
+        let copy = u32::from(info.frame_samples);
+        if info.mode != Mode::Celt && self.gap >= copy {
+            while self.gap > copy {
+                self.conceal(self.gap - copy)?;
             }
+            // The gap stays if the packet turns out to be damaged.
+            self.run(Source::Following(&packet.data), copy)?;
             self.gap = 0;
-            self.run(Source::Following(&packet.data), info.samples())?;
         }
         while self.gap > 0 {
             self.conceal(self.gap)?;
@@ -138,7 +141,7 @@ impl OpusDecoder {
     /// Append one block.
     fn run(&mut self, source: Source, samples: u32) -> Result<(), Error> {
         let n = samples as usize;
-        let pcm = &mut self.pcm[..2 * n];
+        let pcm = &mut self.pcm[..self.media.channels.get() as usize * n];
         let done = match source {
             Source::Packet(data) => self.codec.decode(data, n, pcm),
             Source::Following(data) => self.codec.decode_fec(data, n, pcm),
@@ -148,18 +151,9 @@ impl OpusDecoder {
             return Err(Error::Damaged);
         }
         let gain = self.stream.as_ref().map_or(1., |(_, gain)| *gain);
-        let mut block = if self.media.channels.get() == 2 {
-            pcm.iter_mut().for_each(|v| *v *= gain);
-            PcmBlock::from_interleaved(self.media, pcm)
-        } else {
-            // The library loses its state when a mono decoder gets both mono
-            // and stereo packets, so it always decodes to stereo.
-            for i in 0..n {
-                pcm[i] = (pcm[2 * i] + pcm[2 * i + 1]) * 0.5 * gain;
-            }
-            PcmBlock::from_interleaved(self.media, &pcm[..n])
-        }
-        .ok_or(Error::Codec("unexpected length"))?;
+        pcm.iter_mut().for_each(|v| *v *= gain);
+        let mut block =
+            PcmBlock::from_interleaved(self.media, pcm).ok_or(Error::Codec("unexpected length"))?;
         if let Some(next) = &mut self.next {
             block.pts = Some(Timestamp {
                 ticks: *next,
@@ -172,8 +166,8 @@ impl OpusDecoder {
     }
 }
 
-fn open() -> Result<rusty_opus::OpusDecoder, Error> {
-    rusty_opus::OpusDecoder::new(RATE.get() as i32, 2)
+fn open(media: Audio) -> Result<rusty_opus::OpusDecoder, Error> {
+    rusty_opus::OpusDecoder::new(RATE.get() as i32, media.channels.get() as usize)
         .map_err(|_| Error::Codec("cannot open the decoder"))
 }
 
@@ -186,7 +180,7 @@ impl Session for OpusDecoder {
     }
 
     fn reset(&mut self) -> Result<(), Error> {
-        self.codec = open()?;
+        self.codec = open(self.media)?;
         self.stream = None;
         self.output.clear();
         self.gap = 0;
