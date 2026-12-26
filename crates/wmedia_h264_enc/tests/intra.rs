@@ -764,6 +764,62 @@ fn scroll_reconstruction() {
     screen_sequence(true);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "requires external ffmpeg"]
+fn zero_scroll_reconstruction_across_thin_slices() {
+    const W: usize = 162;
+    const H: usize = 318;
+    const ROWS: [usize; 9] = [0, 79, 158, 79, 0, 31, 62, 62, 31];
+    let size = size(W as u32, H as u32);
+    let tb = TimeBase::new(1, 60).unwrap();
+    let mut pool = FramePool::new(size, 1).unwrap();
+    let mut seed = 37u32;
+    let page: Vec<_> = (0..W * (H + 160))
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    for slices in [1, 8, 16] {
+        let mut config = H264Config::preset(EncodingMode::ZeroLatency, RateControl::Cqp(24));
+        config.slices = slices;
+        let mut enc = H264Encoder::new(config, size, tb, tb).unwrap();
+        let mut stream = Vec::new();
+        let mut expected = Vec::new();
+        let mut first = 0;
+        for (n, top) in ROWS.into_iter().enumerate() {
+            let mut image = pool.try_acquire().unwrap();
+            for k in 0..3 {
+                let (data, pitch) = image.plane_mut(k).unwrap();
+                let step = if k == 0 { 1 } else { 2 };
+                for (y, row) in data.chunks_mut(pitch).take(H / step).enumerate() {
+                    let start = (top / step + y) * W + k * 17;
+                    row[..W / step].copy_from_slice(&page[start..start + W / step]);
+                }
+            }
+            enc.send(image.freeze()).unwrap();
+            let Output::Ready(packet) = enc.receive().unwrap() else {
+                panic!("immediate picture was delayed")
+            };
+            if n == 0 {
+                first = packet.data.len();
+            } else if n == 1 {
+                assert!(packet.data.len() * 4 < first * 3, "lost the long scroll");
+            }
+            stream.extend_from_slice(&packet.data);
+            for (p, width) in enc.reconstruction().unwrap().iter().zip([W, W / 2, W / 2]) {
+                for row in p.data.chunks_exact(p.stride) {
+                    expected.extend_from_slice(&row[..width]);
+                }
+            }
+        }
+        enc.finish().unwrap();
+        assert!(matches!(enc.receive().unwrap(), Output::End));
+        compare_decode(stream, &expected, W, H, &[24], ROWS.len());
+    }
+}
+
 #[test]
 fn equal_luma_does_not_hide_chroma_changes() {
     let size = size(48, 32);
