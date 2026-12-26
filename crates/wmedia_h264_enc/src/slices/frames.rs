@@ -376,6 +376,7 @@ impl Task {
 /// Recompute decisions that depend on the quantizer for a VBV retry.
 pub(crate) struct Retry {
     pub recheck_idr: bool,
+    pub refine_b: bool,
     pub merge: bool,
     pub prediction: BPrediction,
     pub skip: Option<VbvSkip>,
@@ -438,6 +439,7 @@ struct Pending {
     input: Arc<Input>,
     qp: u8,
     min_skip_mse: u32,
+    refined_b: bool,
     node: Arc<Node>,
     retries: u32,
 }
@@ -635,6 +637,7 @@ impl Pipeline {
             timing,
             qp: job.qp,
             min_skip_mse: job.min_skip_mse,
+            refined_b: false,
             node,
             retries,
         });
@@ -642,13 +645,19 @@ impl Pipeline {
 
     fn retry(&mut self, rate: &Controller, qp: u8) -> Result<(), Error> {
         let first = self.waiting.front().unwrap();
-        let job = first.input.reprice(qp, rate);
+        let mut job = first.input.reprice(qp, rate);
         // A speculative job can already be at QP 51 when the preceding
         // pictures spend more credit than predicted. Retry once if the
         // committed credit allows more skips. It cannot change again
         // while this picture is at the head of the queue.
-        if first.qp == 51 && job.min_skip_mse <= first.min_skip_mse {
-            return Err(Error::BufferExceeded);
+        let refined_b = first.qp == 51 && job.min_skip_mse <= first.min_skip_mse;
+        if refined_b {
+            // Only a disposable B may try an independent search here.
+            // Its references and every later job are still valid.
+            if first.refined_b || !first.input.retry.refine_b {
+                return Err(Error::BufferExceeded);
+            }
+            job.search.strategy = crate::tuning::MotionSearch::Thorough;
         }
         // Retry only the head until we know its actual size. A failed
         // disposable picture never invalidates work already in progress.
@@ -657,6 +666,7 @@ impl Pipeline {
         pending.node = node;
         pending.qp = job.qp;
         pending.min_skip_mse = job.min_skip_mse;
+        pending.refined_b = refined_b;
         pending.retries += 1;
         Ok(())
     }

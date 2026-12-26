@@ -78,6 +78,8 @@ pub struct H264Encoder {
     parallel_lookahead: bool,
     parallel_b: bool,
     prepared_b: Option<(u32, u8)>,
+    allow_b_refinement: bool,
+    b_exhausted: bool,
     interval: u32,
     position: u32,
     next_reference: u8,
@@ -174,6 +176,17 @@ impl H264Encoder {
         rate.abr = search.abr;
         rate.reserve_idr(search.vbv_skip.is_some_and(|v| v.reserve_idr));
         let tools = config.coding_tools();
+        // Save the caller's policy before picture offsets and motion feedback.
+        // Never expand a custom search or a time-budgeted one.
+        let allow_b_refinement = config.mode == EncodingMode::Live
+            && config.tools.rdo
+            && rate.is_abr()
+            && config.search_budget.is_none()
+            && search.motion.strategy == tuning::MotionSearch::Coupled
+            && {
+                let preset = SearchTuning::preset(EncodingMode::Live);
+                search.motion == preset.motion && search.b_prediction == preset.b_prediction
+            };
         // Adaptive slices choose their own rows at each IDR.
         let leading =
             search.leading_rows && !search.balance_slices && tools.entropy == Entropy::Cavlc;
@@ -208,6 +221,8 @@ impl H264Encoder {
             parallel_lookahead: config.parallel_lookahead,
             parallel_b: config.parallel_b_frames,
             prepared_b: None,
+            allow_b_refinement,
+            b_exhausted: false,
             interval: resolved.keyframe_interval,
             position: 0,
             next_reference: 1,
@@ -541,6 +556,10 @@ impl H264Encoder {
         });
         let mut recovering = self.rate.skip_recovery;
         let mut peak_retry = false;
+        let refine_b = self.allow_b_refinement
+            && branch != Branch::Middle
+            && matches!(kind, Slice::Bidirectional(_));
+        let mut refined_b = false;
         let cached = self.prepared_b.take() == Some((display, qp));
         let peer_frame = peer.map(|p| p.frame.view());
         let mut next = None;
@@ -594,7 +613,8 @@ impl H264Encoder {
                 qp,
                 limit,
                 filter: self.filter && !matches!(kind, Slice::Bidirectional(_)),
-                prepare,
+                // Rebuild both search guides without recoding a paired sibling.
+                prepare: prepare || refined_b,
                 split,
             };
             let plan = slices::Plan {
@@ -611,6 +631,7 @@ impl H264Encoder {
             if let Some(frames) = &mut self.frames {
                 let retry = slices::frames::Retry {
                     recheck_idr,
+                    refine_b,
                     merge: self.tuning.merge_skipped_slices,
                     prediction: b_prediction,
                     skip,
@@ -756,6 +777,15 @@ impl H264Encoder {
                     recovering = true;
                     continue;
                 }
+                // At QP 51, searching both lists independently can cost
+                // fewer bits than the coupled search's chroma residuals.
+                if refine_b && !refined_b {
+                    search.strategy = tuning::MotionSearch::Thorough;
+                    refined_b = true;
+                    continue;
+                }
+                // The same head retains both its references and credit until reset.
+                self.b_exhausted = refined_b;
                 return Err(Error::BufferExceeded);
             }
             // Use larger retries only at low QPs with a substantial overshoot.
@@ -844,6 +874,7 @@ impl Session for H264Encoder {
         }
         self.ready = None;
         self.prepared_b = None;
+        self.b_exhausted = false;
         if let Some(pan) = &mut self.pan {
             pan.reset();
         }
@@ -1002,6 +1033,9 @@ impl Encoder for H264Encoder {
         self.send_prepared(frame.into())
     }
     fn receive(&mut self) -> Result<Output<Packet<Video>>, Error> {
+        if self.b_exhausted {
+            return Err(Error::BufferExceeded);
+        }
         if let Some(mut queue) = self.lookahead.take() {
             let start = self.feedback.target.map(|_| std::time::Instant::now());
             let output = queue.receive(self);

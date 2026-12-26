@@ -695,6 +695,81 @@ fn a_speculative_qp_51_picture_can_retry_with_committed_credit() {
 }
 
 #[test]
+fn a_disposable_live_b_can_retry_at_qp_51_with_both_lists() {
+    let video = size(160, 96);
+    let rate = RateControl::Abr {
+        bitrate: 25_000,
+        vbv_size: 24_000,
+    };
+    for pictures in [0, 2] {
+        for custom in [false, true] {
+            let mut config = H264Config::preset(EncodingMode::Live, rate);
+            config.threads.pool = Some(threads(2));
+            config.threads.pictures = Some(pictures);
+            if custom {
+                // This setting has no effect without a timing target, but
+                // still marks a motion policy chosen by the caller.
+                config.search.motion.live_iteration_floor = 1;
+            }
+            let mut e = H264Encoder::new(config, video, base(), base()).unwrap();
+            let mut pool = FramePool::new(video, 9).unwrap();
+            // A moving checkerboard in all three planes leaves a costly
+            // chroma residual on the last disposable B at the highest QP.
+            for i in 0..9 {
+                let mut f = pool.try_acquire().unwrap();
+                for k in 0..3 {
+                    let (data, stride) = f.plane_mut(k).unwrap();
+                    let shift = usize::from(k != 0);
+                    for (y, row) in data.chunks_mut(stride).take(96 >> shift).enumerate() {
+                        for (x, sample) in row[..160 >> shift].iter_mut().enumerate() {
+                            *sample = if ((x + i) / 8 + y / 8) % 2 == 0 {
+                                32
+                            } else {
+                                224
+                            };
+                        }
+                    }
+                }
+                let mut f = f.freeze();
+                f.pts = Some(Timestamp {
+                    ticks: i as i64,
+                    time_base: base(),
+                });
+                e.send(f).unwrap();
+            }
+            e.finish().unwrap();
+            let mut credit = 24_000;
+            for i in 0..9 {
+                if custom && i == 8 {
+                    assert!(matches!(e.receive(), Err(Error::BufferExceeded)));
+                    assert_eq!(e.in_flight(), 1);
+                    break;
+                }
+                let Output::Ready(packet) = e.receive().unwrap() else {
+                    panic!()
+                };
+                let bits = packet.data.len() * 8;
+                assert!(bits <= credit);
+                let refill = (i + 1) * 25_000 / 30 - i * 25_000 / 30;
+                credit = (credit - bits + refill).min(24_000);
+                if i == 8 {
+                    assert_eq!(packet.timing.pts, Some(7));
+                    assert_eq!(e.last_qp(), Some(51));
+                    #[cfg(feature = "residual-stats")]
+                    {
+                        let stats = e.picture_stats().unwrap();
+                        assert!(stats.bidirectional && !stats.reference);
+                        assert_eq!((stats.initial_qp, stats.retries), (51, 1));
+                        assert!(stats.coded > 0);
+                    }
+                    assert!(matches!(e.receive(), Ok(Output::End)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn failed_head_stays_queued_until_reset() {
     let mut e = open(
         RateControl::Abr {

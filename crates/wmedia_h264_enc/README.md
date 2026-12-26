@@ -225,6 +225,8 @@ For CAVLC ABR with mode decision, `VbvSkip::reserve_idr` is an alternative to `a
 
 Either policy can save credit for upcoming IDRs during sustained motion at low bitrate. It can also hide movement and fine detail. `max_rmse` bounds the extra skip allowance, and does not guarantee a decoded quality level. The option defaults to `None`. It leaves the bucket size, frame cadence and IDR policy unchanged. A packet that cannot fit still returns `BufferExceeded`.
 
+With the Live ABR preset, a disposable B picture that still exceeds its budget at QP 51 can make one final attempt using the Thorough search on both reference lists. The extra work can save chroma residual bits when the coupled search misses a useful predictor. This retry requires the preset's motion and B prediction settings with no search time budget. It keeps the same references, quantizer and packet limits. If it also fails, the picture stays queued and `BufferExceeded` persists until reset.
+
 ## Inter-picture rate feedback
 
 With ABR, `AbrTuning::response` defaults to `AbrResponse::Steps`. The optional `Overshoot` policy increases the next trial QP by roughly six steps per doubling above twice the inter bit goal, bounded to 3–9 steps for that case. Smaller inter packets retain the normal step rule. An IDR gets eight nominal frame budgets before the extra charge of up to eight steps on top of its usual two-step increase. These responses apply only after acceptance. They leave the hard packet limit intact.
