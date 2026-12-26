@@ -1,14 +1,23 @@
 # VP9 decoder on a GPU
 
-The decoder of [`wmedia_hw`](../../../../wmedia_hw/README.md#vp9) for 4:2:0 chroma with 8 and 10 bits. There is none in software yet. Check it with [`bench.py video dec vp9`](../../../README.md#follow-the-decoders).
+The decoder of [`wmedia_hw`](../../../../wmedia_hw/README.md#vp9) for 4:2:0 chroma with 8 and 10 bits. There is none in software yet. Measured with [`bench.py video dec vp9`](../../../README.md#follow-the-decoders) on the [speed stream](../../../datasets/README.md#encoded-streams).
 
-## Speed
+## Latest record
 
-Not measured yet. The [streams](../../../datasets/README.md#encoded-streams) of libvpx are small and short, so they only test correctness.
+2026-12-26, commit 105dd99, RTX 3060 with driver 610.88, Ryzen 7 3700X, Windows 11, FFmpeg 9.1 with the same interface, median of five rounds for Direct3D 12 and nine for Direct3D 11. The first value is wmedia, the second FFmpeg. Pictures stay in GPU memory. Speed and CPU time are [without the time to start](../../../README.md#follow-the-decoders).
+
+| Stream | Backend | fps, wmedia / FFmpeg | Ratio | CPU ms per frame | Memory MiB | Delay in packets | Latency p95 / p99 ms | Live latency p50 / p95 / p99 ms | Copy to memory p50 / p95 ms | First frame ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| train-40m | d3d12 | 524 / 521 | 101% | 0.33 / 0.28 | 92 / 97 | 3 | 9.9 / 12.4 | 2.9 / 8.1 / 12.8 | 1.2 / 1.9 | 84 |
+| train-40m | d3d11 | 586 / 588 | 100% | 0.45 / 1.3 | 162 / 133 | 3 | 8.8 / 11.3 | 2.9 / 6.8 / 18.3 | 1.2 / 2.4 | 34 |
+
+- **Speed.** The same as FFmpeg through each interface. Both programs are about 12% faster with Direct3D 11.
+- **Three to five rounds can be too few for Direct3D 11.** With five the CPU time per picture came out negative, as for [AV1](av1.md#latest-record), and the measurement stopped. It worked with `--rounds 9`.
+- The only stream has 263 pictures of 1080p with 8 bits at 41 Mbps. 4K and 10 bits have not been timed, because no such stream with a clear license was found.
 
 ## Correctness
 
-2026-12-26, RTX 3060 with driver 610.88. Of the 314 streams of libvpx 233 match in every sample through Direct3D 12 and Direct3D 11. The other 81 are refused:
+2026-12-26, RTX 3060 with driver 610.88. Of the 314 streams of libvpx 233 match in every sample through Direct3D 12 and Direct3D 11, and so does the speed stream. The other 81 are refused:
 
 | Streams | Reason |
 |---|---|

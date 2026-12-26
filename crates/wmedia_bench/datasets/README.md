@@ -79,7 +79,10 @@ python3 "$S" sync --codec h265                 # only one format, 0.8 GB
 | `conformance`, `av1` | 242 streams from the test data of libaom, in the profile Main | The same |
 | `speed`, `h264` | Five 1080p streams, 480 pictures each: animation, camera at 10 and 40 Mbps, and two games | What FFmpeg decodes |
 | `speed`, `h265` | Three streams of the same camera clip, 480 pictures each: 1080p with 8 bits at 10 Mbps, 1080p with 10 bits at 40 Mbps, and 4K with 10 bits at 120 Mbps | What FFmpeg decodes |
-| `speed`, `av1` | Two streams of the same clip with 10 bits, 480 pictures each: 1080p at 10 Mbps and 4K at 40 Mbps | What FFmpeg decodes |
+| `speed`, `vp9` | One camera stream, 263 pictures: 1080p with 8 bits at 41 Mbps | What FFmpeg decodes |
+| `speed`, `av1` | Three streams, 480 pictures each: the same clip with 10 bits in 1080p at 10 Mbps and 4K at 40 Mbps, and a camera clip in 1080p with 8 bits at 4 Mbps | What FFmpeg decodes |
+
+`train-40m` is [RN5004](https://commons.wikimedia.org/wiki/File:RN5004.webm) by よこくさ, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). `manuscript-4m` is [A Rare Glimpse At The NYPL's Sylvia Plath Treasures](https://commons.wikimedia.org/wiki/File:A_Rare_Glimpse_At_The_NYPL%27s_Sylvia_Plath_Treasures.webm) by Gothamist, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
 
 The fields of the recipe:
 

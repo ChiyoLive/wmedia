@@ -79,7 +79,10 @@ python3 "$S" sync --codec h265                 # 只要一种格式，0.8 GB
 | `conformance`、`av1` | libaom 测试数据中的 242 条码流，profile 为 Main | 同上 |
 | `speed`、`h264` | 五条 1080p 码流，各 480 帧：动画、10 和 40 Mbps 的实拍、两种游戏 | FFmpeg 的解码结果 |
 | `speed`、`h265` | 同一段实拍的三条码流，各 480 帧：1080p 8 位 10 Mbps、1080p 10 位 40 Mbps、4K 10 位 120 Mbps | FFmpeg 的解码结果 |
-| `speed`、`av1` | 同一段素材的两条 10 位码流，各 480 帧：1080p 10 Mbps、4K 40 Mbps | FFmpeg 的解码结果 |
+| `speed`、`vp9` | 一条实拍码流，263 帧：1080p 8 位 41 Mbps | FFmpeg 的解码结果 |
+| `speed`、`av1` | 三条码流，各 480 帧：同一段素材的 10 位 1080p 10 Mbps 和 4K 40 Mbps，以及一段实拍的 1080p 8 位 4 Mbps | FFmpeg 的解码结果 |
+
+`train-40m` 取自 [RN5004](https://commons.wikimedia.org/wiki/File:RN5004.webm)，作者 よこくさ，[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。`manuscript-4m` 取自 [A Rare Glimpse At The NYPL's Sylvia Plath Treasures](https://commons.wikimedia.org/wiki/File:A_Rare_Glimpse_At_The_NYPL%27s_Sylvia_Plath_Treasures.webm)，作者 Gothamist，[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。
 
 原始清单的各列：
 
