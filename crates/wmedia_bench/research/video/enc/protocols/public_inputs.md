@@ -28,15 +28,15 @@ Prefer progressive 1920×1080 at 60 fps in SDR. Preserve native rates such as 60
 
 ## Measuring supplemental inputs
 
-`tools/video/enc/tracks.py` accepts `--format WIDTHxHEIGHT@FPS` for all modes. ZeroLatency Baseline needs the standalone OpenH264 wrapper. Use an integer or an exact fraction for FPS. For example, `30000/1001` sets one picture tick to 1001/30000 seconds. Both encoders receive the same visible I420 geometry, playback rate and [maximum IDR interval](tracks_protocol.md#keyframe-intervals). Streaming allows two seconds and recording allows four, rounded down to whole frames. The frame period also controls the Live buffer refill and late-frame count. The rate ladder follows the height (through 720 lines or above). Use `--frames N` for continuous runs of at least 41 pictures. File length must match exactly. Without these options the driver reads 120 pictures at 720p60 or 1080p60. Keep different formats, frame counts and experiments in separate reports with distinct input names. Apply the same relative throughput gate to regression and native inputs. The [long windows](../../../../datasets/README.md#long-windows) supplement the original short clips.
+`bench.py video enc h264 sweep` accepts `--format WIDTHxHEIGHT@FPS` for all modes. ZeroLatency Baseline needs the standalone OpenH264 wrapper. Use an integer or an exact fraction for FPS. For example, `30000/1001` sets one picture tick to 1001/30000 seconds. Both encoders receive the same visible I420 geometry, playback rate and [maximum IDR interval](tracks_protocol.md#keyframe-intervals). Streaming allows two seconds and recording allows four, rounded down to whole frames. The frame period also controls the Live buffer refill and late-frame count. The rate ladder follows the height (through 720 lines or above). Use `--frames N` for continuous runs of at least 41 pictures. File length must match exactly. Without these options the driver reads 120 pictures at 720p60 or 1080p60. Keep different formats, frame counts and experiments in separate reports with distinct input names. Apply the same relative throughput gate to regression and native inputs. The [long windows](../../../../datasets/README.md#long-windows) supplement the original short clips.
 
 For example, from the workspace root, set D to a local directory of prepared I420 files.
 
 ```sh
 B=crates/wmedia_bench
 cargo build --release --locked -p wmedia_bench --features rayon --bins --example track_bd
-python3 "$B/tools/video/enc/tracks.py" recording quality "$D/wide.yuv" --format 2340x1080@30 --tools aq-tree-b-rdo-angles > wide.csv
-python3 "$B/tools/video/enc/tracks.py" live quality "$D/continuous1080.yuv" --frames 600 --tools aq-tree-b-rdo-angles > continuous.csv
+python3 "$B/tools/bench.py" video enc h264 sweep recording quality "$D/wide.yuv" --format 2340x1080@30 --tools aq-tree-b-rdo-angles > wide.csv
+python3 "$B/tools/bench.py" video enc h264 sweep live quality "$D/continuous1080.yuv" --frames 600 --tools aq-tree-b-rdo-angles > continuous.csv
 target/release/examples/track_bd wide.csv
 ```
 
@@ -55,11 +55,11 @@ Positive values mean more bits than x264 at matched quality over the shared rang
 Use the prepared clips from the [locked corpus](../../../../datasets/README.md) and the release build above. Set D to a directory containing the three verified I420 files. If your cache contains older versions, use the paths printed by `corpus.py verify` for this lock.
 
 ```sh
-T=crates/wmedia_bench/tools/video/enc/tracks.py
-python3 "$T" recording quality "$D/omuomu.yuv" --format 1280x720@25 --tools aq-tree-b-rdo-angles > omuomu.csv
-python3 "$T" live quality "$D/quizknock.yuv" --format 1920x1080@30000/1001 --tools aq-tree-b-rdo-angles > quizknock.csv
-python3 "$T" recording quality "$D/ikiru.yuv" --format 1920x1080@30000/1001 --tools aq-tree-b-rdo-angles > ikiru.csv
-python3 "$T" live screen "$D/quizknock.yuv" --format 1920x1080@30000/1001 --tools aq-tree-b-rdo-angles > screen.csv
+T=crates/wmedia_bench/tools/bench.py
+python3 "$T" video enc h264 sweep recording quality "$D/omuomu.yuv" --format 1280x720@25 --tools aq-tree-b-rdo-angles > omuomu.csv
+python3 "$T" video enc h264 sweep live quality "$D/quizknock.yuv" --format 1920x1080@30000/1001 --tools aq-tree-b-rdo-angles > quizknock.csv
+python3 "$T" video enc h264 sweep recording quality "$D/ikiru.yuv" --format 1920x1080@30000/1001 --tools aq-tree-b-rdo-angles > ikiru.csv
+python3 "$T" video enc h264 sweep live screen "$D/quizknock.yuv" --format 1920x1080@30000/1001 --tools aq-tree-b-rdo-angles > screen.csv
 target/release/examples/track_bd omuomu.csv quizknock.csv ikiru.csv
 ```
 

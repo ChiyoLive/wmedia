@@ -1,4 +1,4 @@
-"""Keep other programs out of timings, on macOS and Windows."""
+"""Keep other programs out of timings on macOS, Windows and Linux."""
 import csv
 import ctypes
 import os
@@ -61,7 +61,52 @@ class MacCpu:
         return max(0, busy - (end[2] - start[2]) / wall)
 
 
-class WindowsCpu:
+class BusyTime:
+    """Cumulative busy and own CPU seconds over a wall-clock interval."""
+
+    def background(self, start, end):
+        wall, busy, own = (b - a for a, b in zip(start, end, strict=True))
+        if wall <= 0 or busy < 0 or own < 0:
+            raise RuntimeError("invalid CPU sampling interval")
+        return max(0, (busy - own) / wall)
+
+
+class LinuxCpu(BusyTime):
+    def __init__(self):
+        import resource
+        self.resource = resource
+        self.ticks = os.sysconf("SC_CLK_TCK")
+        self.cpus = os.sched_getaffinity(0)
+        self.cores = len(self.cpus)
+
+    def busy(self, lines):
+        # Count only CPUs on which this job can run. Linux includes guest
+        # time in user/nice. Steal is lost VM capacity, not idle time.
+        found = set()
+        total = 0
+        for line in lines:
+            if not line.startswith("cpu"):
+                break
+            label, *fields = line.split()
+            if label == "cpu" or int(label[3:]) not in self.cpus:
+                continue
+            found.add(int(label[3:]))
+            user, nice, system, _, _, irq, softirq, steal = map(int, fields[:8])
+            total += user + nice + system + irq + softirq + steal
+        if found != self.cpus:
+            raise RuntimeError("missing CPU counters in /proc/stat")
+        return total / self.ticks
+
+    def read(self):
+        if os.sched_getaffinity(0) != self.cpus:
+            raise RuntimeError("CPU affinity changed during measurement")
+        with open("/proc/stat", encoding="ascii") as counters:
+            busy = self.busy(counters)
+        usage = self.resource.getrusage(self.resource.RUSAGE_CHILDREN)
+        return time.monotonic(), busy, usage.ru_utime + usage.ru_stime + time.process_time()
+
+
+class WindowsCpu(BusyTime):
     def __init__(self):
         self.cores = os.cpu_count()
 
@@ -73,15 +118,11 @@ class WindowsCpu:
         busy = (kernel.value + user.value - idle.value) / 1e7
         return time.monotonic(), busy, process.children + time.process_time()
 
-    def background(self, start, end):
-        wall, busy, own = (b - a for a, b in zip(start, end, strict=True))
-        if wall <= 0:
-            raise RuntimeError("empty CPU sampling interval")
-        return max(0, (busy - own) / wall)
-
 
 def host():
     """Reads how many cores other programs use."""
+    if sys.platform == "linux":
+        return LinuxCpu()
     return WindowsCpu() if os.name == "nt" else MacCpu()
 
 

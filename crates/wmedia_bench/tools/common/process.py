@@ -1,11 +1,30 @@
 """Wall time, CPU time and peak memory of one child process on every platform."""
+from functools import cache
 import os
+from pathlib import Path
+import re
 import subprocess
 import sys
 import time
 
 # CPU seconds of all children so far. Only Unix counts them for us.
 children = 0.
+
+
+def binary(name="wmedia_bench"):
+    root = Path(__file__).resolve().parents[4]
+    return root / "target/release" / (name + (".exe" if os.name == "nt" else ""))
+
+
+def values(text):
+    """Read the key=value lines that the Rust driver prints."""
+    return dict(line.split("=", 1) for line in text.splitlines() if re.match(r"[a-z0-9_]+=", line))
+
+
+def available_cpus():
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return getattr(os, "process_cpu_count", os.cpu_count)() or 1
 
 
 def windows_usage(proc):
@@ -50,6 +69,7 @@ def timed(cmd, log, *, cwd=None, env=None):
     return elapsed, cpu, mem
 
 
+@cache
 def machine():
     """Name of the processor, which is what the speed depends on."""
     if os.name == "nt":
@@ -62,5 +82,8 @@ def machine():
                               capture_output=True, text=True).stdout
     else:
         with open("/proc/cpuinfo", encoding="utf-8") as file:
-            name = next((line.split(":", 1)[1] for line in file if line.startswith("model name")), "unknown")
+            lines = [line.split(":", 1) for line in file if ":" in line]
+        cpu = {key.strip(): value.strip() for key, value in lines}
+        name = cpu.get("model name") or " ".join([os.uname().machine, cpu.get("CPU implementer", ""),
+                                                   cpu.get("CPU part", "")])
     return " ".join(name.split())

@@ -2,8 +2,9 @@
 import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-import os
+from dataclasses import dataclass, replace
+from fractions import Fraction
+from importlib import import_module
 from pathlib import Path
 import re
 from statistics import geometric_mean, mean
@@ -12,8 +13,10 @@ import sys
 import tempfile
 
 import _common  # noqa: F401
-import corpus
-from corpus_manifest import DEFAULT, load
+from corpus_manifest import rate
+import driver
+import selection
+import tracks
 import cpu_load
 import process
 import records
@@ -31,15 +34,13 @@ RECORDS = records.Records("encoder", ("gpu", "driver", "encoder", "backend", "ve
                           free=("backend",))
 SOFTWARE = "software"
 BACKENDS = (SOFTWARE, "nvenc-d3d12", "nvenc-d3d11")
-SETTINGS = ("zero", "live", "recording")
-FPS = 60
-FRAMES = 480
+SETTINGS = tracks.MODES
+# Stream locks carry frame counts, but no playback rate. The GPU, mux and decode trials use 60 Hz.
+STREAM_FPS = Fraction(60)
 # Same quality, more bits: how many percent count as worse.
 WORSE = 1
 
 # NVENC. Encoded pictures stay on the GPU between the decoder and the encoder. The clip starts in CPU memory.
-STREAMS = ("bunny-60", "minetest-60")
-GPU_CLIPS = ("freedoom-long",)
 REFERENCE = "nvenc-d3d11"
 QP = "qp=28"
 # What the settings of our driver mean to FFmpeg. It would give each picture type its own QP.
@@ -52,18 +53,8 @@ REPEAT = 5
 SIZE = 0.01
 PSNR = 0.1
 
-# The software encoder with the presets of the library. A game, a stage, a composed live program and a 720p game.
-CLIPS = ("freedoom-long", "cdef-dance-long", "shaka-apex-long", "mini-metro-long")
-CLIP_FRAMES = 960
-THREADS = 8
-X264 = {"zero": ["-preset", "veryfast", "-tune", "zerolatency", "-g", 2 * FPS],
-        "live": ["-preset", "veryfast", "-g", 2 * FPS],
-        "recording": ["-preset", "medium", "-g", 4 * FPS]}
-# Mbit/s at 720p. Larger pictures get twice as much.
-RATES = (1, 2, 4, 8)
-CRFS = (22, 27, 32, 37)
-# Every fourth picture could always be the same type, because both encoders use up to three B pictures.
-VMAF = "libvmaf=n_threads=4:n_subsample=5"
+X264 = {"zero": ["-preset", "veryfast", "-tune", "zerolatency"],
+        "live": ["-preset", "veryfast"], "recording": ["-preset", "medium"]}
 
 
 @dataclass(frozen=True)
@@ -71,20 +62,19 @@ class Input:
     name: str
     sha: str
     path: Path
-    size: str = ""  # Of raw pictures, blank for a stream
+    frames: int
+    fps: Fraction
+    size: str = ""  # Blank for a stream.
 
-    def source(self):
-        """Input options of FFmpeg."""
+    def source(self, repeat=False):
         if not self.size:
             return ["-i", self.path]
-        return ["-stream_loop", -1, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", self.size, "-r", FPS, "-i", self.path]
+        loop = ["-stream_loop", -1] if repeat else []
+        return [*loop, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", self.size, "-r", str(self.fps), "-i", self.path]
 
     def points(self, settings):
-        """Rates of the software encoder from the lowest quality to the highest, or the other way round."""
-        if settings == "recording":
-            return [f"crf={crf}" for crf in CRFS]
-        scale = 1 if int(self.size.split("x")[1]) <= 720 else 2
-        return [f"bitrate={rate * scale * 1_000_000}" for rate in RATES]
+        kind = "crf" if settings == "recording" else "bitrate"
+        return [f"{kind}={v}" for v in tracks.ladder(settings, int(self.size.split("x")[1]))]
 
 
 @dataclass(frozen=True)
@@ -93,79 +83,106 @@ class Case:
     source: Input
     settings: str
     point: str
-    backends: tuple  # Of ours
+    backends: tuple
+    threads: int | None = None
+    slices: int | None = None
+    reference_threads: int = 0
 
     @property
     def software(self):
         return self.backends == (SOFTWARE,)
 
-    @property
-    def threads(self):
-        return THREADS if self.software else ""
+    def repeat_raw(self, frames):
+        if frames <= self.source.frames:
+            return False
+        if self.software or not self.source.size or frames != self.source.frames * REPEAT:
+            raise ValueError(f"{self}: only the longer NVENC raw trial can repeat its input")
+        return True
 
     def about(self):
         return {"input_id": self.source.name, "input_sha256": self.source.sha, "settings": self.settings,
-                "point": self.point, "threads": str(self.threads)}
+                "point": self.point, "threads": str(self.threads or "")}
+
+    def protocol(self, args):
+        source = self.source
+        prefix = f"h264/{source.size or 'stream'}/{source.fps}Hz/{source.frames}frames"
+        if not self.software:
+            return f"{prefix}/nvenc-p4-g120/x{REPEAT}"
+        policy = f"high/g{tracks.keyint(self.settings, source.fps)}/slices={self.slices}/x264={self.reference_threads or 'auto'}"
+        return f"{prefix}/{policy}/vmaf-step={args.vmaf_step}" if args.action == "quality" else f"{prefix}/{policy}"
 
     def __str__(self):
         return f"{self.source.name} for {self.settings} at {self.point}"
 
 
 def inputs(args):
-    """The inputs by name, from the locked tables."""
-    locked = streams.pinned()
-    found = {name: Input(name, locked[name]["stream_sha256"], streams.stream_path(locked[name], args.root))
-             for name in STREAMS}
-    clips = load(DEFAULT.with_suffix(".lock.csv"), locked=True)
-    corpus.check_pair(load(DEFAULT), clips)
-    return found | {name: Input(name, clips[name]["pixel_sha256"], corpus.clip_path(clips[name], args.root),
-                                "{width}x{height}".format(**clips[name])) for name in CLIPS}
+    """Choose raw clips and/or GPU streams before reading or hashing any files."""
+    names = args.input or []
+    locked = streams.pinned() if names and not args.split and not args.set else {}
+    stream_names = [n for n in names if n in locked]
+    raw_names = [n for n in names if n not in stream_names]
+    raw, encoded = {}, {}
+    if args.set:
+        encoded = selection.encoded(args)
+    else:
+        if args.split or raw_names:
+            raw = selection.clips("video", args.manifest, args.split, raw_names)
+        if stream_names:
+            encoded = selection.encoded(args, names=stream_names, locked=locked)
+    if encoded and not any(b != SOFTWARE for b in args.backend):
+        raise ValueError("encoded input requires an NVENC backend")
+    if any(r["needs"] or not int(r["frames"]) for r in encoded.values()):
+        raise ValueError("NVENC requires decodable, non-empty video")
+    found = {name: Input(name, r["pixel_sha256"], selection.checked_path(r, args.root, "video"),
+                         int(r["frame_count"]), rate(r["fps"]), "{width}x{height}".format(**r))
+             for name, r in raw.items()}
+    return found | {name: Input(name, r["stream_sha256"], selection.checked_path(r, args.root, "stream"),
+                                int(r["frames"]), STREAM_FPS) for name, r in encoded.items()}
 
 
 def cases(args):
-    """What the options select. The software encoder has one case per input and settings here, NVENC too."""
+    """Each selected input must have a usable backend and mode."""
     found, sources = [], inputs(args)
+    auto = args.threads in (None, "auto")
+    threads = min(255, process.available_cpus()) if auto else int(args.threads)
+    slices = min(threads, 16) if args.slices is None else args.slices
     for name, source in sources.items():
         if args.input and name not in args.input:
             continue
-        gpus = tuple(b for b in args.backend if b != SOFTWARE
-                     # NVENC takes pictures in CPU memory only through Direct3D 11.
-                     and (not source.size or b == "nvenc-d3d11"))
+        previous = len(found)
+        gpus = tuple(b for b in args.backend if b != SOFTWARE and (not source.size or b == "nvenc-d3d11"))
         for settings in args.settings:
-            if name in CLIPS and SOFTWARE in args.backend:
-                # Third of the bitrates, second of the qualities: both are usual.
+            if source.size and SOFTWARE in args.backend:
                 point = source.points(settings)[1 if settings == "recording" else 2]
-                found.append(Case(source, settings, point, (SOFTWARE,)))
-            if name in (*STREAMS, *GPU_CLIPS) and gpus and settings in GPU_SETTINGS:
+                found.append(Case(source, settings, point, (SOFTWARE,), threads, slices, 0 if auto else threads))
+            if gpus and settings in GPU_SETTINGS:
                 found.append(Case(source, settings, QP, gpus))
+        if len(found) == previous:
+            raise ValueError(f"no input fits these options for {name}")
     if not found:
         raise ValueError("no input fits these options")
     return found
 
 
-def ready(source):
-    if not source.path.exists():
-        tool = "corpus.py sync --clip" if source.size else "streams.py sync --stream"
-        raise ValueError(f"{source.name} is missing. Run tools/common/{tool} {source.name}")
-
-
 def wmedia(args, case, backend, *rest):
     source, (kind, value) = case.source, case.point.split("=")
     size = ["--size", source.size] if source.size else []
-    threads = ["--threads", case.threads] if case.software else []
+    threads = ["--threads", case.threads, "--slices", case.slices] if case.software else []
     return [args.bin, "enc", "h264", "run", source.path, *size, "--backend", backend, "--settings", case.settings,
-            f"--{kind}", value, *threads, "--fps", FPS, *rest]
+            f"--{kind}", value, *threads, "--fps", str(source.fps), *rest]
 
 
-def ffmpeg(case, frames, *output):
+def ffmpeg(case, frames, *output, executable="ffmpeg"):
     if case.software:
         hardware, (kind, value) = [], case.point.split("=")
         rate = ["-crf", value] if kind == "crf" else ["-b:v", value, "-maxrate", value, "-bufsize", value]
-        codec = ["-c:v", "libx264", "-profile:v", "high", "-threads:v", case.threads, *X264[case.settings], *rate]
+        codec = ["-c:v", "libx264", "-profile:v", "high", "-threads:v", case.reference_threads,
+                 *X264[case.settings], "-g", tracks.keyint(case.settings, case.source.fps), *rate]
     else:
         hardware = [] if case.source.size else ["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"]
         codec = [*NVENC, *GPU_SETTINGS[case.settings]]
-    return ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-y", "-benchmark", *hardware, *case.source.source(),
+    return [executable, "-hide_banner", "-nostdin", "-nostats", "-y", "-benchmark", *hardware,
+            *case.source.source(repeat=case.repeat_raw(frames)),
             "-fps_mode", "passthrough", "-frames:v", frames, *codec, *output]
 
 
@@ -181,11 +198,6 @@ def execute(cmd):
         return log.read(), cpu, memory
 
 
-def values(text):
-    """The key=value lines of the driver."""
-    return dict(line.split("=", 1) for line in text.splitlines() if re.match(r"[a-z0-9_]+=", line))
-
-
 def counted(text, frames, what):
     """Fail unless FFmpeg reports all pictures."""
     found = re.findall(r"\bframe=\s*(\d+)", text)
@@ -193,13 +205,14 @@ def counted(text, frames, what):
         raise ValueError(f"FFmpeg {what} {found[-1] if found else 'no'} pictures instead of {frames}")
 
 
-def quality(source, stream, frames, metrics=("psnr",), checksums=None):
+def quality(source, stream, frames, metrics=("psnr",), checksums=None, step=5):
     """Quality of the coded pictures. Fails if FFmpeg cannot decode all of them, or not to what our encoder has."""
     # Raw streams have no times. The number of the picture takes their place.
-    filters = {"psnr": "psnr", "ssim": "ssim", "vmaf": VMAF}
+    filters = {"psnr": "psnr", "ssim": "ssim", "vmaf": f"libvmaf=n_threads=4:n_subsample={step}"}
+    clock = f"settb={source.fps.denominator}/{source.fps.numerator},setpts=N"
     count, n = len(metrics) + bool(checksums), range(len(metrics))
-    graph = [f"[0:v]setpts=N/{FPS}/TB,split={count}{''.join(f'[a{i}]' for i in range(count))}",
-             f"[1:v]trim=end_frame={frames},setpts=N/{FPS}/TB,split={len(metrics)}{''.join(f'[b{i}]' for i in n)}",
+    graph = [f"[0:v]{clock},split={count}{''.join(f'[a{i}]' for i in range(count))}",
+             f"[1:v]trim=end_frame={frames},{clock},split={len(metrics)}{''.join(f'[b{i}]' for i in n)}",
              *(f"[a{i}][b{i}]{filters[metrics[i]]}[o{i}]" for i in n)]
     outputs = [v for i in n for v in ("-map", f"[o{i}]", "-fps_mode", "passthrough", "-f", "null", "-")]
     with tempfile.TemporaryDirectory() as folder:
@@ -229,7 +242,7 @@ def encoded(args, case, backend, frames, metrics=("psnr",)):
     with tempfile.TemporaryDirectory() as folder:
         stream, sums = Path(folder) / "stream.h264", None
         if backend is None:
-            text, *_ = execute(ffmpeg(case, frames, "-f", "h264", stream))
+            text, *_ = execute(ffmpeg(case, frames, "-f", "h264", stream, executable=args.ffmpeg_encoder))
             counted(text, frames, "encodes")
         else:
             rest = ["--frames", frames, "--output", stream]
@@ -238,8 +251,8 @@ def encoded(args, case, backend, frames, metrics=("psnr",)):
                 rest += ["--checksums", sums]
             # The driver checks the times and the number of the packets.
             execute(wmedia(args, case, backend, *rest))
-        return {"kbps": stream.stat().st_size * 8 * FPS / frames / 1000,
-                **quality(case.source, stream, frames, metrics, sums)}
+        return {"kbps": stream.stat().st_size * 8 * float(case.source.fps) / frames / 1000,
+                **quality(case.source, stream, frames, metrics, sums, args.vmaf_step)}
 
 
 def compare(ours, other):
@@ -253,10 +266,10 @@ def compare(ours, other):
 def verify(args, case):
     """Encode one input with everybody and yield what is wrong."""
     # x264 is another encoder with other results. NVENC is the same one for both.
-    other = None if case.software else encoded(args, case, None, FRAMES)
+    other = None if case.software else encoded(args, case, None, case.source.frames)
     for backend in case.backends:
         try:
-            ours = encoded(args, case, backend, FRAMES)
+            ours = encoded(args, case, backend, case.source.frames)
             text = compare(ours, other) if other else ""
         except ValueError as error:
             text = str(error)
@@ -273,8 +286,9 @@ def check(args, found):
 
 
 def run_wmedia(args, case, backend, frames, about):
-    text, cpu, memory = execute(wmedia(args, case, backend, "--frames", frames))
-    result = values(text)
+    repeat = ["--repeat-input"] if case.repeat_raw(frames) else []
+    text, cpu, memory = execute(wmedia(args, case, backend, "--frames", frames, *repeat))
+    result = process.values(text)
     if int(result["frames"]) != frames:
         raise ValueError(f"{case}: wmedia returned {result['frames']} pictures")
     about.update({k: result.get(k, "") for k in ("gpu", "driver")})
@@ -282,8 +296,8 @@ def run_wmedia(args, case, backend, frames, about):
             "first_packet": float(result["first_packet_ms"])}
 
 
-def run_ffmpeg(case, frames):
-    text, cpu, memory = execute(ffmpeg(case, frames, "-f", "null", "-"))
+def run_ffmpeg(args, case, frames):
+    text, cpu, memory = execute(ffmpeg(case, frames, "-f", "null", "-", executable=args.ffmpeg_encoder))
     counted(text, frames, "encodes")
     # Like the time of our driver, this leaves out starting the process.
     seconds = re.search(r"\brtime=([0-9.]+)", text)
@@ -292,7 +306,7 @@ def run_ffmpeg(case, frames):
 
 def latency(args, case, backend):
     """From submitting a picture to its packet when pictures come at the frame rate, as in a live program."""
-    result = values(execute(wmedia(args, case, backend, "--frames", FRAMES, "--paced"))[0])
+    result = process.values(execute(wmedia(args, case, backend, "--frames", case.source.frames, "--paced"))[0])
     return {f"latency_p{p}": float(result[f"latency_p{p}_ms"]) for p in (50, 95, 99)}
 
 
@@ -306,7 +320,7 @@ def longer(case, folder):
     with path.open("wb") as file:
         for _ in range(REPEAT):
             file.write(data)
-    return Case(Input(source.name, source.sha, path), case.settings, case.point, case.backends)
+    return replace(case, source=replace(source, path=path, frames=source.frames * REPEAT))
 
 
 def measure(args, version, case):
@@ -314,15 +328,16 @@ def measure(args, version, case):
     cpu, about = cpu_load.host(), {}
     with tempfile.TemporaryDirectory() as folder:
         # Opening a GPU takes as long as many pictures. The difference of two lengths leaves it out.
-        runs = ([(case, CLIP_FRAMES)] if case.software
-                else [(case, FRAMES), (longer(case, folder), FRAMES * REPEAT)])
+        runs = [(case, case.source.frames)]
+        if not case.software:
+            runs.append((longer(case, folder), case.source.frames * REPEAT))
 
         def side(run):
             return lambda: [cpu_load.alone(cpu, lambda r=r: run(*r)) for r in runs]
 
         def ours(backend):
             return side(lambda c, n: run_wmedia(args, c, backend, n, about))
-        sides = {None: side(run_ffmpeg), **{b: ours(b) for b in case.backends}}
+        sides = {None: side(lambda c, n: run_ffmpeg(args, c, n)), **{b: ours(b) for b in case.backends}}
         samples = records.alternate(sides, args.rounds)
     rows = []
     for backend, taken in samples.items():
@@ -333,13 +348,13 @@ def measure(args, version, case):
         encoder = records.OURS if backend else "ffmpeg"
         if backend:
             result |= cpu_load.alone(cpu, lambda b=backend: latency(args, case, b))
-        rows += RECORDS.rows(args, version, result, **about, encoder=encoder, **case.about(),
+        rows += RECORDS.rows(args, version, result, protocol=case.protocol(args), **about, encoder=encoder, **case.about(),
                              backend=backend or (SOFTWARE if case.software else REFERENCE))
     return rows
 
 
 def speed(args, found):
-    version = records.versions(args.save)
+    version = records.versions(args)
     if not check(args, found):
         raise ValueError("a wrong encoder has no speed")
     measured = []
@@ -374,7 +389,7 @@ def table(rows):
 
 def curve(row):
     """The rows with the same values are points of one curve."""
-    return row["input_id"], row["input_sha256"], row["settings"], row["threads"]
+    return row["input_id"], row["input_sha256"], row["settings"], row["threads"], records.context(row)
 
 
 def measure_quality(args, found):
@@ -382,25 +397,30 @@ def measure_quality(args, found):
     found = [case for case in found if case.software]
     if not found:
         raise ValueError("only the software encoder has a quality of its own")
-    version = records.versions(args.save)
+    version = records.versions(args)
     old = RECORDS.read(args.results) if args.results.exists() else []
     # With a bitrate, the streams of x264 differ a little each time. One record keeps the reference fixed
     # until its version changes.
-    known = {(curve(r), r["point"]) for r in old
-             if r["encoder"] == "ffmpeg" and r["metric"] == "vmaf" and r["version"] == version["ffmpeg"]
-             and r["machine"] == process.machine()}
+    machine = process.machine()
+    known = defaultdict(set)
+    for row in old:
+        if row["encoder"] == "ffmpeg" and row["machine"] == machine:
+            known[curve(row), row["point"]].add(row["metric"])
     jobs = []
-    for case in found:
-        for point in case.source.points(case.settings):
-            case = Case(case.source, case.settings, point, case.backends)
-            jobs += [(case, SOFTWARE)] + [(case, None)] * ((curve(case.about()), point) not in known)
     args.rounds = 1
+    for case in found:
+        key = curve(case.about() | version | {"protocol": case.protocol(args), "schema": records.SCHEMA, "rounds": "1"})
+        for point in case.source.points(case.settings):
+            trial = replace(case, point=point)
+            jobs.append((trial, SOFTWARE))
+            if not {"kbps", *QUALITY} <= known[key, point]:
+                jobs.append((trial, None))
 
     def rows(job):
         case, backend = job
-        result = encoded(args, case, backend, CLIP_FRAMES, QUALITY)
+        result = encoded(args, case, backend, case.source.frames, QUALITY)
         print(case, "by", "wmedia" if backend else "x264", file=sys.stderr, flush=True)
-        return RECORDS.rows(args, version, result, gpu="", driver="", encoder=records.OURS if backend else "ffmpeg",
+        return RECORDS.rows(args, version, result, protocol=case.protocol(args), gpu="", driver="", encoder=records.OURS if backend else "ffmpeg",
                             backend=SOFTWARE, **case.about())
     # The results do not depend on the load. Each job uses most of the processor for part of its time.
     with ThreadPoolExecutor(3) as pool:
@@ -422,17 +442,20 @@ def bd_rates(args, pairs):
 def report_quality(args, rows):
     """Print the last curves next to x264 and our record before. Return whether none became worse."""
     ours, x264, versions = {}, defaultdict(dict), {}
+    machine = args.machine or process.machine()
     for row in rows:
-        if row["metric"] not in ("kbps", *QUALITY) or row["machine"] != (args.machine or process.machine()):
+        if row["metric"] not in ("kbps", *QUALITY) or row["machine"] != machine:
             continue
         case = curve(row)
         if row["encoder"] == "ffmpeg":
             versions[case] = row["version"]
             points = x264[case, row["version"]]
         else:
-            record = tuple(row[k] for k in records.RECORD)
+            record = records.record(row)
             points = ours.setdefault(record, {}).setdefault(case, {})
         points.setdefault(row["point"], {})[row["metric"]] = float(row["value"])
+    if not ours:
+        raise ValueError("no quality measurements for this machine")
     *earlier, last = ours
     before = {case: (record[1], points) for record in earlier for case, points in ours[record].items()}
 
@@ -440,10 +463,19 @@ def report_quality(args, rows):
         return [(p["kbps"], p[metric]) for p in points.values()]
     pairs = {}
     for i, (case, points) in enumerate(ours[last].items()):
+        reference = x264.get((case, versions.get(case)))
+        if not reference or reference.keys() != points.keys() or len(points) != 4:
+            raise ValueError(f"{case[0]}: a four-point candidate and matching reference are required")
+        previous = before[case][1] if case in before else {}
+        if previous and previous.keys() != points.keys():
+            raise ValueError(f"{case[0]}: incomplete previous quality curve")
+        if any(not {"kbps", *QUALITY} <= p.keys()
+               for curve_points in (points, reference, previous) for p in curve_points.values()):
+            raise ValueError(f"{case[0]}: missing quality measurements")
         for metric in QUALITY:
-            pairs[f"x264 {i} {metric}"] = lines(x264[case, versions[case]], metric), lines(points, metric)
+            pairs[f"x264 {i} {metric}"] = lines(reference, metric), lines(points, metric)
             if case in before:
-                pairs[f"old {i} {metric}"] = lines(before[case][1], metric), lines(points, metric)
+                pairs[f"old {i} {metric}"] = lines(previous, metric), lines(points, metric)
     rates = bd_rates(args, pairs)
 
     def cells(name, i):
@@ -469,64 +501,84 @@ def report_quality(args, rows):
     return not worse
 
 
-def report(args, found):
-    rows = RECORDS.read(args.results)
-    names = {(case.source.name, case.settings) for case in found}
+def report(args):
+    names = args.input
+    if args.split:
+        names = selection.clips("video", args.manifest, args.split, args.input)
+    if args.set:
+        names = selection.stream_filter(args)
     machine = args.machine or process.machine()
 
+    def selected(row):
+        return (row["machine"] == machine and (not names or row["input_id"] in names)
+                and row["settings"] in args.settings
+                and (args.threads in (None, "auto") or row["threads"] == args.threads)
+                and (args.slices is None or f"slices={args.slices}" in row.get("protocol", "").split("/")))
+
+    rows = [r for r in RECORDS.read(args.results) if selected(r)]
+
     def wanted(software):
-        return lambda row: ((row["input_id"], row["settings"]) in names
-                            and row["metric"] not in ("kbps", *QUALITY) and bool(row["gpu"]) != software
+        return lambda row: (selected(row) and row["metric"] not in ("kbps", *QUALITY)
+                            and bool(row["gpu"]) != software
                             and (row["encoder"] == "ffmpeg" or row["backend"] in args.backend))
     ok, printed = True, False
     for software in (True, False):
-        if any(wanted(software)(row) and row["machine"] == machine and row["encoder"] == records.OURS for row in rows):
+        if any(wanted(software)(row) and row["encoder"] == records.OURS for row in rows):
             print(f"## Speed of {'the software encoder' if software else 'NVENC'}\n")
-            ok &= RECORDS.report(args.results, args.machine, wanted(software), table, "{input_id} for {settings} on {backend}"
-                                 .format_map)
+            ok &= RECORDS.report(args.results, machine, wanted(software), table,
+                                 "{input_id} for {settings} on {backend}".format_map)
             printed = True
-    curves = [row for row in rows if row["metric"] in ("kbps", *QUALITY) and row["machine"] == machine
-              and (row["input_id"], row["settings"]) in names]
+    curves = [row for row in rows if row["metric"] in ("kbps", *QUALITY)]
     if SOFTWARE in args.backend and any(row["encoder"] == records.OURS for row in curves):
         print("## Quality of the software encoder\n")
         ok &= report_quality(args, curves)
         printed = True
     if not printed:
-        raise ValueError("no records of this machine")
+        raise ValueError("no matching records on this machine")
     return ok
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("check", "speed", "quality", "report"))
-    parser.add_argument("--root", type=Path, default=corpus.cache_root(),
-                        help="cache directory (default: WMEDIA_CORPUS_DIR or ~/.cache/wmedia/corpus)")
-    parser.add_argument("--bin", type=Path, default=Path("target/release/wmedia_bench" + (".exe" if os.name == "nt" else "")),
-                        help="release build with the rayon feature")
-    parser.add_argument("--input", action="append", choices=(*STREAMS, *CLIPS), help="only these inputs")
-    parser.add_argument("--backend", action="append", choices=BACKENDS,
-                        help="who encodes, by default all that this system has")
-    parser.add_argument("--settings", action="append", choices=SETTINGS, help="how to encode, by default all")
-    parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--save", action="store_true", help="speed and quality: append to the results")
-    parser.add_argument("--results", type=Path, default=RESULTS)
-    parser.add_argument("--machine", help="report: name of the processor if not this one")
-    args = parser.parse_args()
-    args.root, args.bin = args.root.expanduser(), args.bin.resolve()
-    args.backend = args.backend or list(BACKENDS if os.name == "nt" or args.action == "report" else BACKENDS[:1])
+def perform(args):
+    args.backend = args.backend or list(BACKENDS if args.action == "report" else (SOFTWARE,))
     args.settings = args.settings or list(SETTINGS)
-    if args.rounds < 1:
-        parser.error("--rounds must be positive")
-    try:
-        found = cases(args)
-        if args.action != "report":
-            for case in found:
-                ready(case.source)
-        ok = {"check": check, "speed": speed, "quality": measure_quality, "report": report}[args.action](args, found)
-    except (OSError, ValueError, cpu_load.BusyHost, subprocess.CalledProcessError) as e:
-        sys.exit(str(e))
-    sys.exit(not ok)
+    if len(set(args.backend)) != len(args.backend) or len(set(args.settings)) != len(args.settings):
+        raise ValueError("duplicate backend or mode")
+    if args.slices is not None and not 1 <= args.slices <= 16:
+        raise ValueError("--slices must be in 1..16")
+    if args.vmaf_step < 1:
+        raise ValueError("--vmaf-step must be positive")
+    if args.action == "report":
+        return report(args)
+    if SOFTWARE not in args.backend and (args.slices is not None or args.threads is not None):
+        raise ValueError("only the software encoder accepts threads and slices")
+    if args.action == "quality" and args.backend != [SOFTWARE]:
+        raise ValueError("only the software encoder has a quality curve")
+    return {"check": check, "speed": speed, "quality": measure_quality}[args.action](args, cases(args))
 
 
-if __name__ == "__main__":
-    main()
+# The same CLI owns product checks, benchmark records and historical evidence.
+ACTIONS = {"screen": "acceptance", "accept": "acceptance", "compare": "compare_builds",
+           "sweep": "tracks", "join": "join_quality", "delay": "live_delay",
+           "confirm": "confirm", "score": "scorecard", "summary": "report",
+           "headroom": "headroom", "delta": "quality_delta", "rusty": "rusty_tracks"}
+
+
+def main(argv, prog):
+    if argv and argv[0] in ACTIONS:
+        action, *rest = argv
+        module = import_module(ACTIONS[action])
+        if action in ("screen", "accept"):
+            return module.main(rest, f"{prog} {action}", action=action)
+        return module.main(rest, f"{prog} {action}")
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__, epilog=(
+        "H.264 product runs: screen, accept. Diagnostics: compare, sweep, rusty. "
+        "Stages and archive analysis: join, delay, confirm, score, summary, headroom, delta. "
+        "Use ACTION --help for each command."))
+    driver.options(parser, quality=True, raw=True, encoded=True)
+    parser.add_argument("--backend", action="append", choices=BACKENDS, help="default software")
+    parser.add_argument("--mode", dest="settings", action="append", choices=SETTINGS, help="repeatable, default all")
+    parser.add_argument("--threads", type=tracks.thread_count, help="workers, default auto on both sides")
+    parser.add_argument("--slices", type=int, help="default one per worker up to 16")
+    parser.add_argument("--ffmpeg-encoder", default="ffmpeg", help="optional separate FFmpeg with libx264")
+    parser.add_argument("--vmaf-step", type=int, default=5, help="quality sampling interval, default 5")
+    driver.run(parser, RESULTS, perform, argv)

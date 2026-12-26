@@ -19,7 +19,16 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(cpu.background((1, 10, 2), (3, 20, 9)), 1.5)
         self.assertEqual(cpu.background((1, 10, 2), (3, 20, 13)), 0)
 
-    @unittest.skipUnless(sys.platform in ("darwin", "win32"), "reads the processor")
+    def test_linux_counts_steal_once_and_respects_affinity(self):
+        cpu = object.__new__(cpu_load.LinuxCpu)
+        cpu.cpus, cpu.ticks = {0, 2}, 100
+        lines = ["cpu  500 20 0 10 60 0 0 0", "cpu0 100 4 20 800 4 6 7 8 30 1",
+                 "cpu1 999 0 0 7 1 8 9 11 0 0", "cpu2 5 0 0 90 1000 0 0 0 0 0", "intr 0"]
+        self.assertEqual(cpu.busy(lines), 1.5)
+        self.assertRaisesRegex(RuntimeError, "missing CPU", cpu.busy, lines[:3])
+        self.assertEqual(cpu.background((0, 1, 0), (2, 4, 2)), .5)
+
+    @unittest.skipUnless(sys.platform in ("darwin", "win32", "linux"), "reads the processor")
     def test_our_own_work_does_not_count(self):
         cpu = cpu_load.host()
         start = cpu.read()

@@ -1,4 +1,4 @@
-//! Drives the AAC encoder. `tools/audio/enc/aac.py` measures the process.
+//! Drives the AAC encoder. `tools/bench.py audio enc aac` measures the process.
 use crate::Result;
 use clap::{Args, Subcommand};
 use std::{

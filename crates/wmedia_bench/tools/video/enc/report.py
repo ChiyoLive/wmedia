@@ -1,6 +1,7 @@
 """Join verified curves and timed repeats. Output one row per measured speed point."""
 import argparse
 import csv
+import json
 import math
 import re
 from collections import defaultdict
@@ -12,6 +13,8 @@ import subprocess
 import sys
 
 import _common  # noqa: F401
+import corpus
+import process
 from cpu_load import GROUP_LIMIT, PREFLIGHT_LIMIT, RUN_LIMIT
 
 MIN_RELATIVE_PERCENT = 90
@@ -21,6 +24,37 @@ HEADER = ("mode,clip,point,fps,ref_fps,relative_percent,psnr_percent,ssim_percen
           "vmaf_percent,cpu_s_per_s,ref_cpu_s_per_s,rss_mib,ref_rss_mib,p95_ms,p99_ms,"
           "speed_point_ok,curve_ok").split(",")
 GUARDED_HEADER = HEADER + ["min_pair_percent", "max_pair_percent", "pairs_ok", "repeat_recommended"]
+
+
+def evidence_files(action, mode):
+    files = ["curves.csv", "quality_status.csv", "summary.txt"]
+    if mode == "live":
+        files.append("delay.csv")
+    if action == "accept":
+        files.append("scorecard.csv")
+    for stage in (["screen"] if action == "screen" else ["timing", "repeat"]):
+        files.extend((f"{stage}.csv", f"{stage}-load.csv"))
+    return files
+
+
+def completed(folder):
+    """Check the evidence before replaying a product run or borrowing a control."""
+    if not (folder / "outcome.json").is_file():
+        raise ValueError(f"{folder}: incomplete run")
+    outcome = json.loads((folder / "outcome.json").read_text())
+    run = json.loads((folder / "run.json").read_text())
+    evidence = outcome.get("evidence", {})
+    if (run.get("schema", 1) >= 2 or evidence) and set(evidence) != set(evidence_files(outcome["action"], outcome["mode"])):
+        raise ValueError("incomplete run evidence")
+    for filename, digest in (("run.json", outcome["run_sha256"]), ("quality.csv", outcome["quality_sha256"]),
+                             *evidence.items()):
+        if not re.fullmatch("[a-f0-9]{64}", digest):
+            raise ValueError("invalid run evidence")
+        corpus.digest(folder / filename, digest)
+    if (run["action"] != outcome["action"] or run["control"]["mode"] != outcome["mode"]
+            or len(run["control"]["inputs"]) != outcome["inputs"]):
+        raise ValueError("run and outcome disagree")
+    return run, outcome
 
 
 def rows(path):
@@ -173,15 +207,15 @@ def summarize(quality, timed, bd, load=None, *, deltas=False):
                int(curve_ok), *diagnostics, *extra]
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument("quality", type=Path)
     parser.add_argument("timed", type=Path)
-    parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
+    parser.add_argument("--bd", type=Path, default=process.binary("examples/track_bd"))
     parser.add_argument("--point-deltas", action="store_true",
                         help="append measured rates and score differences at each paired setting")
     parser.add_argument("--load-log", type=Path, help="check CPU limits and pair order, flag repeats")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     bd = subprocess.check_output([args.bd, "--full-precision", args.quality], text=True)
     output = list(summarize(list(rows(args.quality)), list(rows(args.timed)),
                             csv.DictReader(bd.splitlines()),
@@ -198,7 +232,3 @@ def main():
         # Preserve small SSIM differences without changing the legacy columns.
         writer.writerow(round(x, 6 if field.endswith("_delta") else 3) if isinstance(x, float) else x
                         for field, x in zip(fields, row, strict=True))
-
-
-if __name__ == "__main__":
-    main()

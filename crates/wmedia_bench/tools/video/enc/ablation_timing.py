@@ -11,7 +11,7 @@ import sys
 
 import _common  # noqa: F401
 import ablate
-from compare_builds import CLIPS
+from scorecard import REPEAT_ALL
 import confirm
 import cpu_load
 import report
@@ -19,8 +19,8 @@ import scorecard
 import tracks
 
 
-SAMPLES = CLIPS | {"cdef-dance", "circus-720", "shaka-apex", "zero-ad"}
-TOP = CLIPS | {"cdef-dance"}
+SAMPLES = REPEAT_ALL | {"cdef-dance", "circus-720", "shaka-apex", "zero-ad"}
+TOP = REPEAT_ALL | {"cdef-dance"}
 HEADER = ("mode,variant,clip,point,base_fps,omit_fps,fps_change_percent,"
           "base_cpu_s_per_s,omit_cpu_s_per_s,cpu_change_percent,"
           "base_p99_ms,omit_p99_ms,p99_change_percent,"

@@ -3,7 +3,6 @@ import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
-import os
 from pathlib import Path
 import re
 from statistics import geometric_mean
@@ -13,6 +12,8 @@ import tempfile
 
 import _common  # noqa: F401
 import cpu_load
+import driver
+import selection
 import process
 import records
 import streams
@@ -33,10 +34,6 @@ LIVE_FPS = 60
 LIVE_THREADS = 8
 
 
-def binary():
-    return Path("target/release/wmedia_bench" + (".exe" if os.name == "nt" else "")).resolve()
-
-
 def path_of(args, row):
     if "path" in row:
         return row["path"]
@@ -52,11 +49,6 @@ def wmedia(args, row, command, *rest, threads):
             "--backend", args.backend, "--threads", 0 if threads == 1 else threads]
 
 
-def values(text):
-    """The key=value lines of the driver."""
-    return dict(line.split("=", 1) for line in text.splitlines() if re.match(r"[a-z0-9_]+=", line))
-
-
 def problem(args, row, threads):
     """Decode once and compare all samples. Return what is wrong, or nothing."""
     with tempfile.TemporaryFile("w+", encoding="utf-8") as log:
@@ -67,7 +59,7 @@ def problem(args, row, threads):
         text = log.read()
     if proc.returncode:
         return f"failed: {text.strip()[-300:]}"
-    result = values(text)
+    result = process.values(text)
     if "unsupported" in result:
         return "" if row["needs"] else f"rejected: {result['unsupported']}"
     if result["damaged"] != "0":
@@ -96,7 +88,7 @@ def check(args, rows):
 
     bad = 0
     # A GPU has one or two decoders, whatever the processor can do.
-    workers = max(1, (os.cpu_count() or 2) // 2) if args.backend == "software" else 3
+    workers = max(1, process.available_cpus() // 2) if args.backend == "software" else 3
     with ThreadPoolExecutor(workers) as pool:
         for (row, threads), text in zip(jobs, pool.map(run, jobs), strict=True):
             if text:
@@ -111,7 +103,7 @@ def run_wmedia(args, row, threads):
     with tempfile.TemporaryFile("w+", encoding="utf-8") as log:
         _, cpu, memory = process.timed(wmedia(args, row, "run", threads=threads), log)
         log.seek(0)
-        result = values(log.read())
+        result = process.values(log.read())
     frames = int(result["frames"])
     if frames != int(row["frames"]) or "unsupported" in result:
         raise ValueError(f"{row['stream_id']}: wmedia returned {frames} pictures")
@@ -143,7 +135,7 @@ def paced(args, row, threads, *rest):
     """What the driver prints when packets come at a fixed rate."""
     done = subprocess.run(list(map(str, wmedia(args, row, "run", "--pace", LIVE_FPS, *rest, threads=threads))),
                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    result = values(done.stderr)
+    result = process.values(done.stderr)
     if done.returncode or result.get("frames") != row["frames"]:
         raise ValueError(f"{row['stream_id']}: failed with packets in real time: {done.stderr.strip()[-300:]}")
     return result
@@ -194,12 +186,13 @@ def measure(args, version, row, threads):
         if decoder == records.OURS and args.backend != "software":
             result |= cpu_load.alone(cpu, lambda: download(args, row, threads))
         rows += RECORDS.rows(args, version, result, decoder=decoder, backend=args.backend, stream_id=row["stream_id"],
-                             stream_sha256=row["stream_sha256"], threads=str(threads))
+                             stream_sha256=row["stream_sha256"], threads=str(threads),
+                             protocol=f"h264/decode/x{1 if single else REPEAT}/{LIVE_FPS}Hz")
     return rows
 
 
 def speed(args, rows):
-    version = records.versions(args.save)
+    version = records.versions(args)
     lacking = [name for name, row in rows.items() if row["needs"]]
     if lacking:
         raise ValueError(f"cannot time streams that a decoder may reject: {', '.join(lacking)}")
@@ -254,54 +247,48 @@ def describe(point):
 def report(args, rows):
     """Each backend next to its own last record."""
     machine = args.machine or process.machine()
+    def wanted(row):
+        return ((rows is None or row["stream_id"] in rows)
+                and (not args.backend or row["backend"] == args.backend)
+                and (not args.threads or int(row["threads"]) in args.threads))
+
     recorded = {row["backend"] for row in RECORDS.read(args.results)
-                if row["machine"] == machine and row["stream_id"] in rows}
+                if row["machine"] == machine and wanted(row)}
     if not recorded:
         raise ValueError("no records of this machine")
     ok = True
     for backend in filter(recorded.__contains__, FFMPEG):
         print(f"## {backend}\n")
         ok &= RECORDS.report(args.results, args.machine,
-                             lambda row, b=backend: row["stream_id"] in rows and row["backend"] == b, table, describe)
+                             lambda row, b=backend: wanted(row) and row["backend"] == b, table, describe)
         print()
     return ok
 
 
 def thread_counts(text):
-    counts = [os.cpu_count() if t == "all" else int(t) for t in text.split(",")]
+    counts = [process.available_cpus() if t == "all" else int(t) for t in text.split(",")]
     if min(counts) < 1:
         raise argparse.ArgumentTypeError("expected positive numbers or all")
     return list(dict.fromkeys(counts))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("check", "speed", "report"))
-    streams.add_selection(parser)
-    parser.add_argument("--bin", type=Path, default=binary(), help="release build with the rayon feature")
-    parser.add_argument("--backend", choices=FFMPEG, default="software", help="check and speed: who decodes")
-    parser.add_argument("--threads", type=thread_counts, help="for example 1,4,8,all. Only for software")
-    parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--damage", type=int, metavar="SEED", help="check: damage the streams with this seed")
-    parser.add_argument("--save", action="store_true", help="speed: append to the results")
-    parser.add_argument("--results", type=Path, default=RESULTS)
-    parser.add_argument("--machine", help="report: name of the processor if not this one")
-    args = parser.parse_args()
-    args.root = args.root.expanduser()
-    timing = args.action != "check"
-    args.set = args.set or ("speed" if timing and not args.stream else None)
-    default = "1" if args.backend != "software" else "1,4,8,all" if timing else "1,4"
+def perform(args):
+    if args.damage is not None and args.action != "check":
+        raise ValueError("damage injection is only for check")
+    if args.action == "report":
+        return report(args, selection.stream_filter(args))
+    args.backend = args.backend or "software"
+    default = "1" if args.backend != "software" else "1,4,8,all" if args.action == "speed" else "1,4"
     args.threads = args.threads or thread_counts(default)
     if args.backend != "software" and args.threads != [1]:
-        parser.error("a GPU decodes without threads")
-    if args.rounds < 1:
-        parser.error("--rounds must be positive")
-    try:
-        ok = {"check": check, "speed": speed, "report": report}[args.action](args, streams.select(streams.pinned(), args))
-    except (OSError, ValueError, cpu_load.BusyHost, subprocess.CalledProcessError) as e:
-        sys.exit(str(e))
-    sys.exit(not ok)
+        raise ValueError("a GPU decodes without threads")
+    return {"check": check, "speed": speed}[args.action](args, selection.checked_streams(args))
 
 
-if __name__ == "__main__":
-    main()
+def main(argv, prog):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
+    driver.options(parser, encoded=True)
+    parser.add_argument("--backend", choices=FFMPEG, help="default software, reports include all backends")
+    parser.add_argument("--threads", type=thread_counts, help="for example 1,4,8,all. Only for software")
+    parser.add_argument("--damage", type=int, metavar="SEED", help="check damaged streams with this seed")
+    driver.run(parser, RESULTS, perform, argv)

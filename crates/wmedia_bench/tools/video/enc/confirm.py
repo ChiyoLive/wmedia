@@ -1,4 +1,4 @@
-"""Run resumable, load-guarded macOS comparisons for a frozen quality table."""
+"""Run resumable, load-guarded comparisons for a frozen quality table."""
 import argparse
 import csv
 import json
@@ -15,6 +15,7 @@ import quality_gate
 import report
 import scorecard
 import tracks
+import process
 
 
 def measurements(args, source, point, hashes):
@@ -88,26 +89,7 @@ def sweep(folder, stage, keys, sources, configs, verified, quality, curves, retr
     return summary
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, help="separate directory per preset containing quality.csv")
-    parser.add_argument("--split", action="append", required=True, choices=("regression", "dev", "validation"))
-    parser.add_argument("--preset", choices=tracks.PRESETS, required=True)
-    parser.add_argument("--manifest", type=Path, default=tracks.DEFAULT)
-    parser.add_argument("--root", type=Path, default=tracks.corpus.cache_root())
-    parser.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
-    parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
-    tracks.add_profile_options(parser)
-    tracks.add_execution_options(parser)
-    parser.add_argument("--busy-retries", type=int, default=0, help="retry only after load-guard timeouts")
-    args = parser.parse_args()
-    if args.busy_retries < 0 or len(args.split) != len(set(args.split)):
-        parser.error("need distinct splits and a nonnegative retry count")
-    if "validation" in args.split and len(args.split) != 1:
-        parser.error("keep validation separate")
-    folder = args.directory
-    table = folder / "quality.csv"
-    quality = list(report.rows(table))
+def quality_hashes(quality):
     verified = {}
     for row in quality:
         mode, clip, point, side = row["mode"], row["clip"], int(row["point"]), row["side"]
@@ -117,6 +99,46 @@ def main():
         if side in entry:
             raise ValueError(f"duplicate quality record {mode} {clip} {point} {side}")
         entry[side] = row["sha256"]
+    return verified
+
+
+def time_points(folder, sources, configs, quality, curves, retries, *, screen=False):
+    """All six trials stay together. A screen can never produce an acceptance scorecard."""
+    verified = quality_hashes(quality)
+    keys = [k for k, sides in verified.items() if len(sides) == 2]
+    if not keys:
+        raise ValueError("no verified pairs")
+    common = (sources, configs, verified, quality, curves, retries)
+    if screen:
+        chosen = [(mode, clip, tracks.screen_point(mode, source[2]))
+                  for mode in configs for clip, source in sources.items()]
+        if not set(chosen) <= set(keys):
+            raise ValueError("missing quality measurements for a speed screen")
+        return sweep(folder, "screen", chosen, *common)
+    first = sweep(folder, "timing", keys, *common)
+    sweep(folder, "repeat", scorecard.repeat_points(first), *common)
+    return first
+
+
+def main(argv=None, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
+    parser.add_argument("directory", type=Path, help="separate directory per preset containing quality.csv")
+    parser.add_argument("--split", action="append", required=True, choices=tracks.selection.DEVELOPMENT)
+    parser.add_argument("--preset", choices=tracks.PRESETS, required=True)
+    parser.add_argument("--manifest", type=Path, default=tracks.DEFAULT)
+    parser.add_argument("--root", type=Path, default=tracks.corpus.cache_root())
+    parser.add_argument("--encoder", type=Path, default=process.binary())
+    parser.add_argument("--bd", type=Path, default=process.binary("examples/track_bd"))
+    tracks.add_profile_options(parser)
+    tracks.add_execution_options(parser)
+    parser.add_argument("--busy-retries", type=int, default=0, help="retry only after load-guard timeouts")
+    args = parser.parse_args(argv)
+    if args.busy_retries < 0 or len(args.split) != len(set(args.split)):
+        parser.error("need distinct splits and a nonnegative retry count")
+    folder = args.directory
+    table = folder / "quality.csv"
+    quality = list(report.rows(table))
+    verified = quality_hashes(quality)
     configs = {}
     files = [args.encoder, args.bd, table, tracks.PRESETS[args.preset], args.manifest,
              args.manifest.with_suffix(".lock.csv")]
@@ -156,13 +178,4 @@ def main():
     bd = subprocess.check_output([args.bd, "--full-precision", table], text=True)
     curves = list(csv.DictReader(bd.splitlines()))
     # The scorecard retains all missing points as failures. Time only verified pairs.
-    keys = [k for k, sides in verified.items() if len(sides) == 2]
-    if not keys:
-        parser.error("no verified pairs")
-    common = (sources, configs, verified, quality, curves, args.busy_retries)
-    first = sweep(folder, "timing", keys, *common)
-    sweep(folder, "repeat", scorecard.repeat_points(first), *common)
-
-
-if __name__ == "__main__":
-    main()
+    time_points(folder, sources, configs, quality, curves, args.busy_retries)

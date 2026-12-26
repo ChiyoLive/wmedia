@@ -4,17 +4,19 @@ English | [简体中文](README.zh.md)
 
 What we tried in order to make the codecs faster or their output better, what worked and what did not. To run the benchmarks see the [bench README](../README.md).
 
+The linked `results.csv` archives preserve the original measurements and their rules. New measurements go to a separate `history.csv` in each directory. Use the component’s `report --results PATH` with either version. H.264 acceptance keeps its own per-point evidence and scorecard.
+
 ## Where things are
 
 | Folder | Contents | Language |
 |---|---|---|
-| [audio/enc](audio/enc/) | Audio encoders, one note per format, and [every record](audio/enc/results.csv) | English |
-| [mux](mux/) | MP4 and FLV writers, and [every record](mux/results.csv) | English |
-| [video/dec](video/dec/) | Video decoders, one note per format, and [every record](video/dec/results.csv) | English |
+| [audio/enc](audio/enc/) | Audio encoders, one note per format, and [the original measurements](audio/enc/results.csv) | English |
+| [mux](mux/) | MP4 and FLV writers, and [the original measurements](mux/results.csv) | English |
+| [video/dec](video/dec/) | Video decoders, one note per format, and [the original measurements](video/dec/results.csv) | English |
 | [video/enc/protocols](video/enc/protocols/) | How to measure and what counts as a pass | English |
 | [video/enc/common](video/enc/common/) | Encoding ideas that apply to every platform | English |
 | [video/enc/mac](video/enc/mac/) | NEON kernels, threads and results on Apple Silicon | English |
-| [video/enc/windows](video/enc/windows/) | AVX2 kernels, CPU scheduling, PGO, NVENC and results on Windows. [Every record](video/enc/results.csv) of the encoders | Chinese |
+| [video/enc/windows](video/enc/windows/) | AVX2 kernels, CPU scheduling, PGO, NVENC and results on Windows. [Original records](video/enc/results.csv) of the encoders | Chinese |
 | [video/enc/gte](video/enc/gte/) | The Geometric Tensor Encoder research line | English |
 
 ### Audio

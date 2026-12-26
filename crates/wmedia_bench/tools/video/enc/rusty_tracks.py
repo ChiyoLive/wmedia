@@ -1,6 +1,5 @@
 """Verified full-track rusty_h264 comparisons on locked development inputs only."""
 import argparse
-import csv
 import json
 import math
 import os
@@ -8,7 +7,6 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 from types import SimpleNamespace
 
@@ -19,6 +17,7 @@ import corpus
 import report
 import scorecard
 import tracks
+import process
 
 PRESETS = ("fast", "balanced", "quality")
 KEY = ("mode", "clip", "point")
@@ -198,40 +197,33 @@ def time_pairs(args, sources, candidates, keys, verified):
     confirm.write(out / "pairs.csv", report.GUARDED_HEADER, (r.values() for r in summary.values()))
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, prog=None):
+    p = argparse.ArgumentParser(prog=prog, description=__doc__)
     p.add_argument("directory", type=Path)
     p.add_argument("baseline", type=Path, help="verified quality.csv from the wmedia track")
     p.add_argument("mode", choices=tracks.MODES)
     p.add_argument("preset", choices=PRESETS)
     p.add_argument("--control", type=Path, required=True)
-    p.add_argument("--manifest", type=Path, default=tracks.DEFAULT)
-    p.add_argument("--clip", action="append", help="compare only these clips, default all development inputs")
-    p.add_argument("--root", type=Path, default=corpus.cache_root())
-    p.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
-    p.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
-    p.add_argument("--candidate", choices=tracks.PRESETS, default="mac-dev3")
+    tracks.selection.add(p, raw=True)
+    p.add_argument("--bd", type=Path, default=process.binary("examples/track_bd"))
+    p.add_argument("--encoder", type=Path, default=process.binary())
+    p.add_argument("--candidate", choices=tracks.PRESETS, default="mac-dev4")
     p.add_argument("--time", choices=("screen", "all"))
     p.add_argument("--busy-retries", type=int, default=0)
-    args = p.parse_args()
-    splits = ("regression", "dev")
-    manifest = scorecard.inputs(splits, args.manifest, args.clip)
+    args = p.parse_args(argv)
+    tracks.selection.require(args)
+    manifest = tracks.selection.clips("video", args.manifest, args.split, args.input)
     if not manifest or args.busy_retries < 0:
         p.error("need development inputs and non-negative retries")
     candidates = baseline(args.baseline, args.mode, manifest)
     files = [args.control, args.baseline, args.bd, args.manifest, args.manifest.with_suffix(".lock.csv"),
              Path(__file__), Path(tracks.__file__), Path(shutil.which("ffmpeg") or "ffmpeg")]
     pin(args.directory / "points", [args.mode, args.preset], files)
-    sources = {s[0].stem: s for split in splits if any(r["split"] == split for r in manifest.values())
-               for s in tracks.locked_inputs(split, args.root.expanduser(), manifest.keys(), manifest=args.manifest)}
+    sources = tracks.selected_sources(manifest, args.root, args.manifest)
     keys = sorted(candidates, key=lambda k: (k[1], -k[2]))
     verified = verify(args, sources, candidates, keys)
     if args.time:
         if args.time == "screen":
-            keys = [(args.mode, c, tracks.ladder(args.mode, sources[c][2])[1 if args.mode == "recording" else 2])
+            keys = [(args.mode, c, tracks.screen_point(args.mode, sources[c][2]))
                     for c in sorted(sources)]
         time_pairs(args, sources, candidates, keys, verified)
-
-
-if __name__ == "__main__":
-    main()

@@ -253,8 +253,8 @@ def content_summary(paired, mode, manifest, bd):
     return by_content(csv.DictReader(text.splitlines()), mode, clips, tracks.locked_rows(manifest))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument("mode", choices=("zero", "live", "recording"))
     parser.add_argument("old", type=Path)
     parser.add_argument("new", type=Path)
@@ -275,7 +275,7 @@ def main():
     parser.add_argument("--manifest", type=Path, help="locked dataset recipe for --by-content")
     parser.add_argument("--crf-tail", type=Path, nargs=2, metavar=("OLD", "NEW"),
                         help="repeat --shared-quality for the clips in both Recording tail CSVs")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.manifest and not args.by_content:
         parser.error("--manifest requires --by-content")
     if args.crf_tail and (args.mode != "recording" or not args.shared_quality):
@@ -317,7 +317,3 @@ def main():
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(header)
     writer.writerows(rows)
-
-
-if __name__ == "__main__":
-    main()

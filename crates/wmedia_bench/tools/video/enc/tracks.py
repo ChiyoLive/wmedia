@@ -15,7 +15,9 @@ import _common  # noqa: F401
 import corpus
 import quality_gate
 from cpu_load import LoadGuard
-from corpus_manifest import DEFAULT, SPLITS, load, only, rate
+from corpus_manifest import DEFAULT, rate
+from process import available_cpus
+import selection
 import process
 
 PRESETS = {name: Path(__file__).resolve().parents[3] / "presets/video/enc/h264" / f"{name}.json"
@@ -121,12 +123,6 @@ def thread_count(value):
     if value.isascii() and value.isdecimal() and 1 <= int(value) <= 255:
         return str(int(value))
     raise argparse.ArgumentTypeError("expected auto or a thread count in 1..255")
-
-
-def available_cpus():
-    if hasattr(os, "sched_getaffinity"):
-        return len(os.sched_getaffinity(0))
-    return getattr(os, "process_cpu_count", os.cpu_count)() or 1
 
 
 def resolve_execution(args, modes):
@@ -262,24 +258,32 @@ def preset(name, mode, *, profile=None, omit=()):
 
 def locked_rows(manifest):
     """Every clip with a picture. Sound is measured by tools/audio/enc."""
-    pinned = load(manifest.with_suffix(".lock.csv"), locked=True)
-    corpus.check_pair(load(manifest), pinned)
-    return only(pinned, "video")
+    return selection.pinned(manifest, "video")
 
 
 def locked_inputs(split, root, clips=None, *, manifest=DEFAULT):
-    pinned = locked_rows(manifest)
+    pinned = selection.clips("video", manifest, [split])
     found = False
     for row in pinned.values():
         if row["split"] != split or (clips is not None and row["clip_id"] not in clips):
             continue
-        path = corpus.clip_path(row, root)
-        corpus.pixels(row, path)
+        path = selection.checked_path(row, root, "video")
         geometry = parse_format("{width}x{height}@{fps}".format(**row))
         found = True
         yield path, *geometry, int(row["frame_count"])
     if not found:
         raise ValueError(f"no locked inputs for {split}")
+
+
+def selected_sources(rows, root, manifest):
+    """Load the requested clips once, in lock order, even across splits."""
+    by_name = {}
+    for split in dict.fromkeys(row["split"] for row in rows.values()):
+        wanted = {name for name, row in rows.items() if row["split"] == split}
+        by_name.update((x[0].stem, x) for x in locked_inputs(split, root.expanduser(), wanted, manifest=manifest))
+    if rows.keys() != by_name.keys():
+        raise ValueError("selection and locked inputs differ")
+    return {name: by_name[name] for name in rows}
 
 
 def file_inputs(paths, geometry, frames):
@@ -495,13 +499,17 @@ def ladder(mode, height, *, half_rate=False):
     return [rate * unit for rate in (1, 2, 4, 8)]
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def screen_point(mode, height):
+    return ladder(mode, height)[1 if mode == "recording" else 2]
+
+
+def main(argv=None, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument("mode", choices=MODES)
     parser.add_argument("test", choices=["screen", "quality", "confirm"])
     parser.add_argument("inputs", type=Path, nargs="*")
-    parser.add_argument("--split", choices=SPLITS, help="use the locked corpus at native rates")
-    parser.add_argument("--clip", action="append", help="locked development or regression clip, repeat for more")
+    parser.add_argument("--split", choices=selection.DEVELOPMENT, help="use the locked corpus at native rates")
+    parser.add_argument("--input", dest="clip", action="append", help="locked development or regression clip, repeat for more")
     parser.add_argument("--manifest", type=Path, help="recipe with a matching .lock.csv for --split")
     parser.add_argument("--root", type=Path, help="prepared corpus cache for --split")
     parser.add_argument("--keep-going", action="store_true",
@@ -509,7 +517,7 @@ def main():
     parser.add_argument("--format", metavar="WIDTHxHEIGHT@FPS", type=parse_format,
                         help="I420 geometry and integer or rational FPS, e.g. 1920x1080@30000/1001")
     parser.add_argument("--frames", type=int, help="consecutive frames per file (default 120)")
-    parser.add_argument("--encoder", type=Path, default=Path("target/release/wmedia_bench"))
+    parser.add_argument("--encoder", type=Path, default=process.binary())
     add_profile_options(parser)
     parser.add_argument("--ffmpeg-x264", action="store_true",
                         help="use FFmpeg libx264 veryfast for the Live reference")
@@ -531,9 +539,20 @@ def main():
                             help="diagnostic x264 sweep with --ref 1 --bframes 1 --b-pyramid none")
     parser.add_argument("--no-mbtree", action="store_true",
                         help="measure x264 without MB-tree on development quality runs")
-    parser.add_argument("--load-log", type=Path, help="check background CPU on macOS or Windows and log attempts")
+    parser.add_argument("--load-log", type=Path, help="check background CPU and log attempts")
     parser.add_argument("--point", type=int, help="repeat one confirm group at this bitrate (bps) or CRF")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.clip and not args.split:
+        try:
+            selected = selection.clips("video", args.manifest or DEFAULT, None, args.clip)
+        except ValueError as exc:
+            parser.error(str(exc))
+        splits = {r["split"] for r in selected.values()}
+        if len(splits) != 1:
+            parser.error("run each diagnostic sweep on one split at a time")
+        args.split, = splits
+    if args.clip and len(set(args.clip)) != len(args.clip):
+        parser.error("duplicate --input")
     if args.ffmpeg_x264 and (args.mode != "live" or args.no_bframes or args.flat_b or args.execution == "machine" or args.no_mbtree):
         parser.error("--ffmpeg-x264 requires Live with --execution fixed4 and no B-frame or MB-tree diagnostics")
     if args.extend_from and (args.test != "quality" or args.split not in ("regression", "dev")
@@ -551,7 +570,7 @@ def main():
         parser.error("--crf-tail requires Recording development quality with --side candidate")
     try:
         resolve_execution(args, [args.mode])
-        if args.mode == "zero" and not args.tools and not args.preset:
+        if (args.mode == "zero" or args.execution == "machine") and not args.tools and not args.preset:
             args.preset = "mac-dev4"
         if args.preset:
             args.tools, args.encoder_env = preset(args.preset, args.mode, profile=args.profile)
@@ -565,12 +584,11 @@ def main():
         parser.error("--point requires confirm with one file, both sides and no --keep-going")
     if args.load_log and (args.test == "quality" or args.keep_going):
         parser.error("--load-log requires timing groups without --keep-going")
-    if args.clip and args.split not in ("regression", "dev"):
-        parser.error("--clip requires --split regression or --split dev")
     if args.clip:
-        rows = locked_rows(args.manifest or DEFAULT)
-        if missing := {c for c in args.clip if c not in rows or rows[c]["split"] != args.split}:
-            parser.error(f"clips outside {args.split}: {', '.join(sorted(missing))}")
+        try:
+            selection.clips("video", args.manifest or DEFAULT, [args.split], args.clip)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.split:
         if args.inputs or args.format or args.frames is not None:
             parser.error("--split excludes files, --format and --frames")
@@ -617,7 +635,7 @@ def main():
                 parser.error(f"--point must be one of {grid}")
             grid = [args.point]
         elif args.test == "screen":
-            grid = [grid[1 if args.mode == "recording" else 2]]
+            grid = [screen_point(args.mode, height)]
         for point in grid:
             def measurements():
                 nonlocal failures
@@ -644,7 +662,3 @@ def main():
                 sys.stdout.flush()
     if failures:
         raise SystemExit(f"{failures} measurements failed")
-
-
-if __name__ == "__main__":
-    main()

@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
+from fractions import Fraction
 from io import StringIO
 from pathlib import Path
 import sys
@@ -9,10 +10,11 @@ from unittest.mock import patch
 
 import encode
 import records
+from record_fixtures import version
 
-STREAM = encode.Input("bunny-60", "1" * 64, Path("a.h264"))
-CLIP = encode.Input("freedoom-long", "2" * 64, Path("b.yuv"), "1920x1080")
-SMALL = encode.Input("mini-metro-long", "3" * 64, Path("c.yuv"), "1280x716")
+STREAM = encode.Input("bunny-60", "1" * 64, Path("a.h264"), 480, Fraction(60))
+CLIP = encode.Input("freedoom-long", "2" * 64, Path("b.yuv"), 960, Fraction(60), "1920x1080")
+SMALL = encode.Input("mini-metro-long", "3" * 64, Path("c.yuv"), 960, Fraction(60), "1280x716")
 INPUTS = {i.name: i for i in (STREAM, CLIP, SMALL)}
 GPUS = encode.BACKENDS[1:]
 DRIVER = "frames={0}\nseconds={1}\nfirst_packet_ms=20\nlatency_p50_ms=3\nlatency_p95_ms=5\nlatency_p99_ms=6\n"
@@ -33,12 +35,14 @@ def execute(cmd):
 class EncodeTests(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(bin="bin", rounds=2, save=True, machine=None, settings=["live"], input=None,
-                                    backend=list(encode.BACKENDS))
+                                    backend=list(encode.BACKENDS), action="speed", threads="8", slices=None,
+                                    ffmpeg_encoder="ffmpeg", vmaf_step=5, split=None, set=None)
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.args.results = Path(self.tmp.name) / "results.csv"
         self.patch(encode, "inputs", lambda args: INPUTS)
-        self.patch(records, "output", lambda *c: "" if "status" in c else "a b c")
+        self.patch(records, "versions", lambda _: version())
+        self.patch(records.process, "machine", lambda: "cpu")
         self.patch(encode.cpu_load, "alone", lambda cpu, run: run())
         self.patch(encode.cpu_load, "host", lambda: None)
 
@@ -56,7 +60,7 @@ class EncodeTests(unittest.TestCase):
         # NVENC has no zero, and takes pictures in CPU memory only through Direct3D 11.
         self.assertEqual({f for f in found if f[3] != ("software",)}, {
             (name, settings, "qp=28", backends) for settings in ("live", "recording")
-            for name, backends in ((STREAM.name, GPUS), (CLIP.name, ("nvenc-d3d11",)))})
+            for name, backends in ((STREAM.name, GPUS), (CLIP.name, ("nvenc-d3d11",)), (SMALL.name, ("nvenc-d3d11",)))})
         self.assertEqual({f[:3] for f in found if f[3] == ("software",)}, {
             (name, settings, point) for name, rate in ((CLIP.name, 8), (SMALL.name, 4))
             for settings, point in (("zero", f"bitrate={rate}000000"), ("live", f"bitrate={rate}000000"),
@@ -73,6 +77,25 @@ class EncodeTests(unittest.TestCase):
         self.assertIn("--bitrate 8000000 --threads 8", " ".join(map(str, encode.wmedia(self.args, software, "software"))))
         self.assertIn("-g 120 -b:v 8000000 -maxrate 8000000 -bufsize 8000000",
                       " ".join(map(str, encode.ffmpeg(software, 5))))
+
+    def test_native_cadence_frames_and_independent_slices(self):
+        source = encode.replace(SMALL, fps=Fraction(30_000, 1001), frames=123)
+        with patch.dict(INPUTS, {SMALL.name: source}):
+            case, = self.cases(input=[SMALL.name], backend=["software"], threads="20", slices=6)
+        ours = " ".join(map(str, encode.wmedia(self.args, case, "software")))
+        theirs = " ".join(map(str, encode.ffmpeg(case, case.source.frames)))
+        self.assertIn("--threads 20 --slices 6 --fps 30000/1001", ours)
+        self.assertIn("-r 30000/1001", theirs)
+        self.assertIn("-frames:v 123", theirs)
+        self.assertIn("-g 59", theirs)
+        self.assertNotIn("-stream_loop", theirs)
+        self.assertIn("/123frames/high/g59/slices=6", case.protocol(self.args))
+        with self.assertRaisesRegex(ValueError, "only the longer NVENC"):
+            encode.ffmpeg(case, 124)
+        with self.assertRaisesRegex(ValueError, "only the longer NVENC"):
+            encode.run_wmedia(self.args, case, "software", 124, {})
+        gpu = encode.replace(case, backends=("nvenc-d3d11",), settings="live", point=encode.QP)
+        self.assertIn("-stream_loop", encode.ffmpeg(gpu, source.frames * encode.REPEAT))
 
     def test_other_settings_show_in_size_or_quality(self):
         def stream(kbps, psnr):
@@ -112,10 +135,12 @@ class EncodeTests(unittest.TestCase):
                 raise ValueError("bin failed: no driver")
             # Another bitrate than x264 is no error, another than NVENC of FFmpeg is one.
             return {"kbps": 1000 if backend != "software" else 500, "psnr": 40}
+        self.args.backend = ["software", "nvenc-d3d12", "nvenc-d3d11"]
         with patch.object(encode, "encoded", run), redirect_stdout(StringIO()) as out:
             self.assertFalse(encode.check(self.args, self.cases(input=[STREAM.name, SMALL.name])))
         self.assertEqual(out.getvalue(), "bunny-60 for live at qp=28 on nvenc-d3d11 bin failed: no driver\n"
-                                         "1 of 3 streams are wrong\n")
+                                         "mini-metro-long for live at qp=28 on nvenc-d3d11 bin failed: no driver\n"
+                                         "2 of 4 streams are wrong\n")
 
     def test_failures_show_the_log(self):
         with self.assertRaisesRegex(ValueError, "failed: broken"):
@@ -125,11 +150,12 @@ class EncodeTests(unittest.TestCase):
         stream = Path(self.tmp.name) / "a.h264"
         stream.write_bytes(b"abc")
         with (patch.object(encode, "execute", execute), patch.object(encode, "check", return_value=True) as check,
-              patch.dict(INPUTS, {STREAM.name: encode.Input(STREAM.name, STREAM.sha, stream)}),
+              patch.dict(INPUTS, {STREAM.name: encode.replace(STREAM, path=stream)}),
               redirect_stdout(StringIO()) as out, redirect_stderr(StringIO())):
             found = self.cases(input=[STREAM.name, CLIP.name])
             self.assertTrue(encode.speed(self.args, found))
-            self.assertTrue(encode.report(self.args, found))
+            self.args.threads = None
+            self.assertTrue(encode.report(self.args))
             check.return_value = False
             self.assertRaises(ValueError, encode.speed, self.args, found)
         rows, text = encode.RECORDS.read(self.args.results), out.getvalue()
@@ -146,18 +172,19 @@ class EncodeTests(unittest.TestCase):
                           ("wmedia", "software", "", "8")})
 
     def test_quality_curves(self):
+        self.args.action = "quality"
         bits, asked = {"wmedia": 1000, "x264": 1000}, []
 
         def run(args, case, backend, frames, metrics):
             asked.append(backend)
-            step = encode.CLIP_FRAMES and int(case.point.split("=")[1]) // 1_000_000
+            step = int(case.point.split("=")[1]) // 1_000_000
             return {"kbps": step * bits["wmedia" if backend else "x264"], "psnr": step, "ssim": step, "vmaf": step}
 
         def rates(args, pairs):
             # All points of a curve are off by the same factor.
             return {name: 100 * (new[0][0] / old[0][0] - 1) for name, (old, new) in pairs.items()}
         commit = iter(("one", "two", "three"))
-        self.patch(records, "versions", lambda save: {"wmedia": next(commit), "ffmpeg": "9"})
+        self.patch(records, "versions", lambda _: version(next(commit)))
         with (patch.object(encode, "encoded", run), patch.object(encode, "bd_rates", rates),
               redirect_stdout(StringIO()) as out, redirect_stderr(StringIO())):
             found = self.cases(input=[SMALL.name])
@@ -169,7 +196,14 @@ class EncodeTests(unittest.TestCase):
             self.assertEqual(asked[8:], ["software"] * 4)
             bits["wmedia"] = 1020
             self.assertFalse(encode.measure_quality(self.args, found))
-            self.assertFalse(encode.report(self.args, found))
+            self.assertFalse(encode.report(self.args))
+            rows = encode.RECORDS.read(self.args.results)
+            partial = [r for r in rows if not (r["commit"] == "two" and r["metric"] == "vmaf")]
+            with self.assertRaisesRegex(ValueError, "missing quality"):
+                encode.report_quality(self.args, partial)
+            partial = [r for r in rows if not (r["commit"] == "two" and r["point"] == rows[0]["point"])]
+            with self.assertRaisesRegex(ValueError, "incomplete previous"):
+                encode.report_quality(self.args, partial)
             self.assertRaisesRegex(ValueError, "only the software", encode.measure_quality, self.args,
                                    self.cases(input=[STREAM.name]))
         text = out.getvalue()

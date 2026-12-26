@@ -10,12 +10,14 @@ from statistics import median
 import subprocess
 import sys
 
-from compare_builds import CLIPS
 import quality_gate
 import report
 import tracks
+import process
 
 
+# A historical repeat rule only. This list never selects inputs for a measurement.
+REPEAT_ALL = {f"{subject}{height}" for subject in ("camera", "game", "screen") for height in (720, 1080)}
 METRICS = tuple(f"{m}_percent" for m in quality_gate.METRICS)
 FIELDS = ("mode,group,clip,content_id,category,width,height,fps,frames,points,verified,"
           "psnr_percent,ssim_percent,vmaf_percent,quality_ok,quality_issue,timed,repeated,missing_repeats,"
@@ -38,7 +40,7 @@ def inputs(splits, manifest=tracks.DEFAULT, clips=None):
 
 def group(row):
     if row["split"] == "regression":
-        return "fixed" if row["clip_id"] in CLIPS else "platform"
+        return "fixed" if row["clip_id"] in REPEAT_ALL else "platform"
     return row["split"]
 
 
@@ -57,7 +59,7 @@ def repeat_points(first):
     for key, r in first.items():
         mode, clip, point = key
         by_clip[mode, clip].append(key)
-        if (r["repeat_recommended"] or clip in CLIPS or
+        if (r["repeat_recommended"] or clip in REPEAT_ALL or
                 (mode == "live" and (clip == "cdef-dance" or (clip == "zero-ad" and point == 2_000_000)))):
             required.add(key)
     for keys in by_clip.values():
@@ -233,36 +235,56 @@ def score(modes, manifest, quality, curves, first, repeat, processes, delays=Non
                *thread_settings(m, sides, tracks.rate(source["fps"]))]
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument("directory", type=Path, help="quality.csv plus timing and repeat CSVs and load logs")
-    parser.add_argument("--bd", type=Path, default=Path("target/release/examples/track_bd"))
+    parser.add_argument("--bd", type=Path, default=process.binary("examples/track_bd"))
     parser.add_argument("--mode", action="append", choices=tracks.MODES)
     parser.add_argument("--manifest", type=Path, default=tracks.DEFAULT)
-    parser.add_argument("--clip", action="append", help="score only these clips, default the whole split")
-    parser.add_argument("--split", action="append", required=True, choices=("regression", "dev", "validation"))
-    args = parser.parse_args()
-    folder = args.directory
+    parser.add_argument("--input", dest="clip", action="append", help="score only these clips, default the whole split")
+    parser.add_argument("--split", action="append", choices=("regression", "dev", "validation"))
+    args = parser.parse_args(argv)
+    if (args.directory / "run.json").is_file():
+        run, _ = report.completed(args.directory)
+        if run["action"] != "accept":
+            parser.error("a screen cannot certify a product")
+        control = run["control"]
+        named = control["inputs"]
+        splits = {row["split"] for row in named.values()}
+        if ((args.split and set(args.split) != splits) or (args.clip and set(args.clip) != set(named))
+                or (args.mode and args.mode != [control["mode"]])):
+            parser.error("the scorecard must cover exactly the original selection")
+        args.mode = [control["mode"]]
+        manifest = inputs(splits, args.manifest, named)
+        if any(any(manifest[n][k] != v for k, v in row.items()) for n, row in named.items()):
+            parser.error("selected input metadata differs from the original lock")
+    else:
+        if not args.split:
+            parser.error("archived runs without run.json require --split")
+        manifest = inputs(args.split, args.manifest, args.clip)
+    if not manifest:
+        parser.error("no matching clips")
+    result = list(evaluate(args.directory, args.mode or ("zero", "live"), manifest, args.bd))
+    out = csv.writer(sys.stdout, lineterminator="\n")
+    out.writerow(FIELDS)
+    out.writerows(result)
+
+
+def evaluate(folder, modes, manifest, integrator):
+    """Recalculate every gate from the measurement CSVs, including on a media-free host."""
     quality = list(report.rows(folder / "quality.csv"))
-    bd = subprocess.check_output([args.bd, "--full-precision", folder / "quality.csv"], text=True)
+    bd = subprocess.check_output([integrator, "--full-precision", folder / "quality.csv"], text=True)
     curves = list(csv.DictReader(bd.splitlines()))
     processes, summaries = [], []
     for name in ("timing", "repeat"):
         records = list(report.rows(folder / f"{name}.csv"))
         processes.append(records)
         summaries.append(speed_rows(quality, curves, records, report.rows(folder / f"{name}-load.csv")))
-    out = csv.writer(sys.stdout, lineterminator="\n")
-    out.writerow(FIELDS)
-    manifest = inputs(args.split, args.manifest, args.clip)
     path = folder / "delay.csv"
     delays = {}
     if path.exists():
         stamp = folder / ".runs" / "inputs.json"
         policy = json.loads(stamp.read_text())[1] if stamp.exists() else {}
         delays = delay_points(report.rows(path), quality, manifest, delay_policy(quality, policy))
-    for row in score(args.mode or ("zero", "live"), manifest, quality, curves, *summaries, processes, delays):
-        out.writerow(round(v, 3) if isinstance(v, float) else v for v in row)
-
-
-if __name__ == "__main__":
-    main()
+    for row in score(modes, manifest, quality, curves, *summaries, processes, delays):
+        yield [round(v, 3) if isinstance(v, float) else v for v in row]

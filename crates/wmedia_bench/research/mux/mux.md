@@ -1,6 +1,6 @@
 # MP4 and FLV writers
 
-Measured with [`mux.py`](../../README.md#follow-the-muxers). [results.csv](results.csv) has every record. Correctness is a condition for a measurement: FFmpeg reads all five speed streams back from all three containers with the same packets, times and keyframes.
+Measured with the earlier `mux.py` driver. Use [`bench.py mux`](../../README.md#follow-the-muxers). [results.csv](results.csv) preserves the measurements below. Correctness is a condition for a measurement: FFmpeg reads all five speed streams back from all three containers with the same packets, times and keyframes.
 
 ## Latest record
 

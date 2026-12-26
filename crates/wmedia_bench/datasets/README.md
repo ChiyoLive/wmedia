@@ -99,15 +99,14 @@ To add a stream, write its row and run `process --stream NAME`. It needs FFmpeg 
 
 ## Pick clips for a run
 
-The corpus is meant to grow, so a full split takes longer over time. Name the clips you need for a quick test. `--clip` can be repeated and works in `tracks.py`, `join_quality.py`, `scorecard.py` and `rusty_tracks.py`. `live_delay.py` and `confirm.py` follow the clips in the joined quality table.
+Preparation uses `corpus.py --clip` and `streams.py --stream`. Every [benchmark](../tools/bench.py) uses repeatable `--input ID`. Raw clips can also be selected with `--split dev` or `--split regression`. Encoded streams use `--set speed` or `--set conformance`. If you specify both names and a group, every name must belong to the group. The runner verifies only the selected inputs and refuses an empty selection. Routine measurements exclude holdouts. Historical reports need no media cache.
 
 ```sh
 B=crates/wmedia_bench
-R=$(mktemp -d)
 uv run --no-sync python "$B/tools/common/corpus.py" sync --clip shields --clip ducks
-python3 "$B/tools/video/enc/tracks.py" live quality --preset mac-dev4 --split dev --clip shields --clip ducks \
-  > "$R/live-dev.csv" 2> "$R/live-dev.log"
-python3 "$B/tools/video/enc/join_quality.py" "$R" --mode live --clip shields --clip ducks
+python3 "$B/tools/bench.py" video enc h264 quality --mode live --input shields --input ducks
+python3 "$B/tools/bench.py" video enc h264 screen --mode live --input shields --input ducks --output target/live-pair
+python3 "$B/tools/bench.py" audio enc aac check --input synthetic
 ```
 
 To choose by content, list the candidates with `corpus.py report` and its filters, such as `--category camera`. State which clips a result covers. Two pass counts are comparable only if they use the same clips. A partial run cannot certify a whole split.
@@ -260,10 +259,10 @@ Fields for a missing picture or missing sound stay blank.
 
 Analyze the final encoder input using unexpanded luma code values. SI/TI follow the [FFmpeg filter](https://ffmpeg.org/ffmpeg-filters.html#siti) implementation, informed by [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications). Use these descriptors for selection and interpret different resolutions and frame rates separately.
 
-[tracks.py](../research/video/enc/protocols/public_inputs.md#measuring-supplemental-inputs) requires at least 41 frames. All three modes support `--format WIDTHxHEIGHT@FPS` with an integer or exact fraction and the locked `--frames` count. Use the OpenH264 wrapper for ZeroLatency Baseline. Bare heights retain the original six-input protocol.
+[`bench.py video enc h264 sweep`](../research/video/enc/protocols/public_inputs.md#measuring-supplemental-inputs) requires at least 41 frames. All three modes support `--format WIDTHxHEIGHT@FPS` with an integer or exact fraction and the locked `--frames` count. Use the OpenH264 wrapper for ZeroLatency Baseline. Bare heights retain the original six-input protocol.
 
 For a [full development sweep](../research/video/enc/mac/acceptance.md#history), use `--split dev` in place of filenames, geometry and frame counts. The driver reads the lock, checks each prepared pixel hash and uses the exact rate and length. It never downloads media. Set `--root` or `WMEDIA_CORPUS_DIR` to use a custom cache. With `--keep-going`, point failures are written to stderr and the command returns a nonzero status after the sweep.
 
 ```sh
-uv run python crates/wmedia_bench/tools/video/enc/tracks.py live quality --split dev --tools aq-tree-b-rdo-angles --keep-going > live.csv 2> live.log
+uv run python crates/wmedia_bench/tools/bench.py video enc h264 sweep live quality --split dev --tools aq-tree-b-rdo-angles --keep-going > live.csv 2> live.log
 ```
