@@ -238,7 +238,9 @@ fn maximum_bitrate_bounds_every_burst() {
         );
         e.reset().unwrap();
         e.change(|c| c.max_bitrate = Some(limit)).unwrap();
-        let mut runs = vec![packets(&mut e)];
+        let runs = vec![packets(&mut e)];
+        #[cfg(feature = "rayon")]
+        let mut runs = runs;
         #[cfg(feature = "rayon")]
         for threads in [1, 4] {
             let pool = rayon_core::ThreadPoolBuilder::new()

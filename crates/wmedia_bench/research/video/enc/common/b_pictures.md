@@ -8,6 +8,20 @@ Live and Recording use up to three B pictures between anchors, with a reference 
 
 ## Placing the pictures
 
+### Selecting a policy at an IDR
+
+One group length rule gave up too much detail on uneven motion and spent too much on nearly identical pictures. The buffered presets can use completed prediction errors, their variation and motion across the whole group. The decision stops at an input control or cut. It commits with the IDR and needs no extra pictures.
+
+- Live ABR with at least a second of buffer, no extra peak limit and no time budget checks eight transitions. Steady motion can use a full group, unless the projected change reaches the large-step limit. Searching all B pictures more thoroughly was too slow. Restricting that search to nominal QP 24 through 36 kept the quality gain on the camera clips.
+- Recording CRF checks up to 24 transitions. For variable motion, compare the feasible distances on a common horizon. Defer the longer-distance costs until that comparison actually runs. Applying it to every picture hurt both games and one camera clip.
+- In a sequence of holds and small updates, spend less on intervening P pictures. When earlier poses recur, automatic references can retain four P anchors and use disposable repeats. A long hold refreshes the reference before picture order count can become ambiguous. Explicit dual references keep their limit and can still use the other decisions.
+
+### Combining skipped B slices
+
+Independent slice headers are costly on almost unchanged desktop pictures. In a fully skipped spatial direct B slice, the first block infers the first reference and zero motion in both lists. The same predictor follows inductively for the remaining blocks. Neighbouring slices with this property can share one header and a newly coded run of skip flags. Keep the boundary whenever temporal direct prediction is available. The encoder still reconstructs each band independently.
+
+In the 16-slice Recording test this reduced the 720p screen SSIM BD-rate from +18.49% to +10.45%. Preserving local contrast in qualifying quiet scenes brought it to +8.94%. Decoding cropped 8- and 16-slice streams in FFmpeg confirmed the reconstruction.
+
 ### One disposable B picture
 
 - **Problem:** The IDR/P encoder missed SSIM by 45% to 120% on games.

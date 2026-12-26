@@ -63,6 +63,16 @@ On Windows with a Ryzen 7 6800H and eight workers, moving the next preview to a 
 - **Result:** On that capture SSIM BD-rate went from +118% to −22%. All four speed points passed.
 - **Status:** Adopted in Live (`SCROLL`).
 
+### Long vertical scrolls with immediate output
+
+A horizontal search can find a plausible patch of texture during a fast vertical scroll. Restricting the scroll search to pictures without a pan left four of nine synthetic scrolls above the 10% BD-rate limit in at least one metric. Testing only the vertical edge of the pan search still missed many displacements.
+
+ZeroLatency High now keeps a pan that halves the sampled error. For weaker evidence it searches the current luma plane in reverse from 128 samples of the last filtered centre slice. It tries both signs, from 25 rows up to the smaller of 256 rows and one third of the height. The winner must cost less than 40% of the unshifted error. Before replacing a nonzero pan, the same comparison must succeed on 128 samples over the full overlap. A diagonal motion test exposed the need for that second check. Tightening the centre threshold alone lost real scrolls on a low-rate screen capture.
+
+Only a confirmed scroll extends the filtered reference margins across slices. A retry starts from committed rows. The normal block search still prices the vector. This uses the existing picture slots and keeps immediate output. It applies to the preset motion policy with one active reference, RDO and no time budget.
+
+For the diagnostic, move a 1280×720 crop back and forth vertically over frame 59 (zero based) of each fixed 1080p input for 120 frames at 60 Hz. Use steps of 64, 128 and 192 rows and targets of 1, 2, 4 and 8 Mbps. With eight workers and eight slices, all nine curves passed against x264 veryfast with the zerolatency tune. The least favourable result across the three metrics was −37.69% for SSIM. These repeated crops favour a single exact translation. They are separate from the regression inputs.
+
 ### Unrounded predictors at coarse QP
 
 - **Problem:** At low rates coefficients take only about 10% of the bytes. The rest is motion, flags and headers. A zero neighbour can also force P_Skip to zero when the real motion is fractional.

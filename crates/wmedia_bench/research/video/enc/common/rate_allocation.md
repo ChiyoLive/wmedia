@@ -53,6 +53,14 @@ Both screen streams stayed byte-identical at all four rates. The lowest game720 
 
 With a 375 ms buffer at 180 kbps, smoothing increased retries from 5 to 16 on 42 frames of 640×360 `testsrc2` at 30000/1001 fps. Limit the pass to Live ABR with RDO, at least one second of VBV capacity, no separate peak limit and no search deadline. All 18 short-buffer and peak-limited controls then matched the original bytes and retry counts.
 
+### Defer local contrast on quiet Live pictures
+
+A quiet window uses the logarithmic model, so calculating four contrast measurements per block at admission often produced a map that nobody read. Delay the map when the reduced prediction error is below 0.3 luma levels in short windows. If a moving successor changes the choice of model, build all missing maps from the queued sources before propagation. A lone picture still gets its local offsets. This preserves the earlier streams, including at a change from quiet to active input. On the two fixed screen captures the Windows comparison measured about 23% higher throughput.
+
+### Contrast and anchor credit in Recording
+
+Long windows still measure contrast on admission. In steady directional motion, protect the IDR by two QP steps and the next P anchor by one. If the projected change over the group is large, keep the motion path checks. In quiet scenes with a small nonzero residual, preserve the full local spatial offset when the residual is stable or at least half the transitions are holds.
+
 ### What the lookahead contributes
 
 Removing one part at a time from Recording showed that the motion hints matter as much as the QP map. Without the QP map SSIM got 5.3% worse, without the whole path 7.6%. The gain varies widely: CDEF Dance lost 18%, while Camera 1080 gained 0.7% without the map.
