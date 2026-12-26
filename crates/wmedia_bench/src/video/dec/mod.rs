@@ -1,6 +1,6 @@
 //! Decoder driver for every format, and one module per format.
 //!
-//! `tools/video/dec/decode.py` runs these commands and measures the process.
+//! `tools/bench.py video dec` runs these commands and measures the process.
 #[cfg(all(windows, target_pointer_width = "64"))]
 pub(super) mod gpu;
 pub mod h264;

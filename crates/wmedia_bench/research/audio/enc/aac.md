@@ -2,7 +2,7 @@
 
 ## Latest record
 
-2026-12-26, commit 7823a549ac, Ryzen 7 3700X, Windows 11, next to FFmpeg 9.1's own `aac`. Measured with [`aac.py`](../../../README.md#follow-the-aac-encoder). [results.csv](results.csv) has every record. The noise values are means over all eleven [sound clips](../../../datasets/README.md#sound-clips) and the synthetic one, in decibels, and lower is better. All 36 streams decode without a warning and to the right length.
+2026-12-26, commit 7823a549ac, Ryzen 7 3700X, Windows 11, next to FFmpeg 9.1's own `aac`. Measured with the earlier `aac.py` driver. Use [`bench.py audio enc aac`](../../../README.md#follow-the-aac-encoder). [results.csv](results.csv) preserves the measurements below. The noise values are means over all eleven [sound clips](../../../datasets/README.md#sound-clips) and the synthetic one, in decibels, and lower is better. All 36 streams decode without a warning and to the right length.
 
 | Target | Encoder | Actual kbit/s | Total | Typical frame | Worst 5% | Disturbed frames | Transients |
 |---:|---|---:|---:|---:|---:|---:|---:|

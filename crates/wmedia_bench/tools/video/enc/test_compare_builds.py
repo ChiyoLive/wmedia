@@ -11,12 +11,15 @@ from unittest.mock import patch
 
 import compare_builds as compare
 
+FIXTURE = {f"{s}{h}" for s in ("camera", "game", "screen") for h in (720, 1080)}
 SPEED = {"openh264": 100.0, "x264": 200.0, "old": 100.0, "new": 110.0}
 
 
 class CompareBuildsTests(unittest.TestCase):
-    def run_main(self, *options, stream=lambda build, call: build, clips=compare.CLIPS):
+    def run_main(self, *options, stream=lambda build, call: build, clips=FIXTURE):
         """Replace the encoders. `stream` maps a build and call number to a stream hash."""
+        if "--input" not in options and "--split" not in options:
+            options += tuple(item for c in sorted(clips) for item in ("--input", c))
         self.calls = []
         self.envs = []
 
@@ -53,7 +56,7 @@ class CompareBuildsTests(unittest.TestCase):
         order = ["x264", "old", "new", "new", "old", "x264", "x264", "old", "new"]
         self.assertEqual([b for _, b in self.calls], order * 6)
         self.assertEqual([r["build"] for r in rows[:3]], ["x264", "control", "candidate"])
-        self.assertEqual(self.inputs.call_args.args[2], compare.CLIPS)
+        self.assertEqual(self.inputs.call_args.args[2], FIXTURE)
         with patch.dict(os.environ, {}, clear=True):
             _, preset = compare.tracks.preset("mac-dev4", "live")
         for env in self.envs:
@@ -66,7 +69,7 @@ class CompareBuildsTests(unittest.TestCase):
         self.assertNotIn("x264", {b for _, b in self.calls})
 
     def test_zero_latency_alternates_with_x264_like_the_other_modes(self):
-        self.run_main("--mode", "zero", "--clip", "camera720", clips={"camera720"})
+        self.run_main("--mode", "zero", "--input", "camera720", clips={"camera720"})
         self.assertEqual([b for _, b in self.calls[:6]], ["x264", "old", "new", "new", "old", "x264"])
         self.assertIn("candidate/x264=0.550", self.err)
 
@@ -78,7 +81,7 @@ class CompareBuildsTests(unittest.TestCase):
             self.run_main("--mode", "zero", "--profile", "baseline")
 
     def test_reports_ratios_of_medians(self):
-        self.run_main("--mode", "recording", "--clip", "camera720", clips={"camera720"})
+        self.run_main("--mode", "recording", "--input", "camera720", clips={"camera720"})
         last = self.err.splitlines()[-1]
         self.assertEqual(last, "recording geomean of 1 candidate/control=1.100 "
                                "control/x264=0.500 candidate/x264=0.550")
@@ -99,7 +102,7 @@ class CompareBuildsTests(unittest.TestCase):
 
     def test_rejects_missing_clips_and_the_same_build_twice(self):
         with self.assertRaises(SystemExit):
-            self.run_main("--clip", "camera720", "--clip", "absent", clips={"camera720"})
+            self.run_main("--input", "camera720", "--input", "absent", clips={"camera720"})
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "build"
             path.touch()

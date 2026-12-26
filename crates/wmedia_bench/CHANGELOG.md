@@ -2,6 +2,26 @@
 
 Changes that break commands, file formats or measuring rules of this harness. It is a private tool without compatibility code, so everybody uses the latest version. Rebuild an older encoder with the current harness when you compare against it.
 
+## Unreleased
+
+- [`tools/bench.py`](tools/bench.py) is the command for ongoing measurements and H.264 product runs. Choose inputs on every run. Historical reports require no cache. Corpus preparation stays in `tools/common/corpus.py` and `tools/common/streams.py`.
+
+  | Previous entry under `tools/` | Arguments after `bench.py` |
+  |---|---|
+  | `video/enc/encode.py` | `video enc h264 check`, `speed`, `quality` or `report`. Use `--mode` for settings |
+  | `video/dec/decode.py` | `video dec h264 ACTION --input ID` or `--set NAME` |
+  | `audio/enc/aac.py` | `audio enc aac ACTION` with explicit clips or `--input synthetic` |
+  | `mux/mux.py` | `mux mp4 ACTION`, `mux fmp4 ACTION` or `mux flv ACTION` |
+  | `video/enc/tracks.py`, `compare_builds.py`, `rusty_tracks.py` | `video enc h264 sweep`, `compare`, `rusty`. Replace `--clip` with `--input` |
+  | `join_quality.py`, `live_delay.py`, `confirm.py`, `scorecard.py` | `video enc h264 join`, `delay`, `confirm`, `score` |
+  | `report.py`, `quality_delta.py`, `headroom.py` | `video enc h264 summary`, `delta`, `headroom` |
+
+- Use `video enc h264 screen` for exploratory comparisons and `accept` for the entire [product protocol](research/video/enc/protocols/tracks_protocol.md). The existing four references, gates, extension policy and repeat rules still apply. Linux joins macOS and Windows for CPU load checks.
+- Raw video uses the locked frame count and exact rate. Configure the worker count and slice count separately. Repeating raw input in the Rust driver requires `--repeat-input`. The BD-rate driver prints full precision.
+- Version 2 records go into `history.csv` with a run ID, build, reference, executable hashes and protocol. Version 1 `results.csv` files remain readable and unchanged. Reports can combine independent files of the same schema with repeated `--results`. Start a new series when the settings differ.
+- New component `video dec h265` and new command `wmedia_bench dec h265` for the decoders on a GPU, and the codec `h265` in `av.dec.csv` with 150 streams. The protocol of a decoder record starts with the codec.
+- `streams.py` takes an MD5 file as the right output of a stream. New provider `itu-hevc` and new value `picture_size` of `needs`.
+
 ## 2026-12-26
 
 - `tools/audio/enc/aac.py` has the actions `check`, `speed`, `quality` and `report` and keeps its results. It needs a release build and no longer calls cargo. FFmpeg's `aac` is the only reference with records.
@@ -13,8 +33,6 @@ Changes that break commands, file formats or measuring rules of this harness. It
   | `--encoder aac --encoder aac_mf` | `--encoder NAME`, one for each run |
   | `cargo run -p wmedia_audio --example encode_aac` | `wmedia_bench enc aac run` |
 
-- New command `wmedia_bench dec h265` for the decoders on a GPU, and the codec `h265` in `av.dec.csv` with 150 streams. `decode.py --backend d3d12` and `d3d11` now run both formats. Choose one with `--codec`.
-- `streams.py` takes an MD5 file as the right output of a stream. New provider `itu-hevc` and new value `picture_size` of `needs`.
 - New command `wmedia_bench mux` and new tool `tools/mux/mux.py` for fragmented MP4, plain MP4 and FLV.
 - New metrics `download_p50` and `download_p95` for decoders on a GPU, and the option `--download` of `wmedia_bench dec h264 run`.
 - `decode.py speed` measures software with several threads as it does a GPU, from two lengths of each stream. The software records of the old rule are gone, because the time to start made us look up to nine points faster next to FFmpeg.

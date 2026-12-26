@@ -102,15 +102,14 @@ python3 "$S" sync --codec h265                 # 只要一种格式，0.8 GB
 
 ## 运行时挑选片段
 
-测试集会越加越多，整组跑一遍也会越来越久。想快速测试时，直接写出要用的片段。`tracks.py`、`join_quality.py`、`scorecard.py` 和 `rusty_tracks.py` 都支持 `--clip`，可以重复写多个。`live_delay.py` 和 `confirm.py` 会按汇总后的画质表自动选用同样的片段。
+准备素材时，`corpus.py` 用 `--clip`，`streams.py` 用 `--stream`。运行 [bench.py](../tools/bench.py) 时，各组件统一用 `--input ID`，可重复传入。原始素材可以选 `--split dev` 或 `--split regression`，编码码流可以选 `--set speed` 或 `--set conformance`。同时给出组和名称时，所有名称都必须属于该组。测量前只校验选中素材的哈希，未指定素材时不会开始测量。日常评测不读取留出集，历史报告无需本地素材。
 
 ```sh
 B=crates/wmedia_bench
-R=$(mktemp -d)
 uv run --no-sync python "$B/tools/common/corpus.py" sync --clip shields --clip ducks
-python3 "$B/tools/video/enc/tracks.py" live quality --preset mac-dev4 --split dev --clip shields --clip ducks \
-  > "$R/live-dev.csv" 2> "$R/live-dev.log"
-python3 "$B/tools/video/enc/join_quality.py" "$R" --mode live --clip shields --clip ducks
+python3 "$B/tools/bench.py" video enc h264 quality --mode live --input shields --input ducks
+python3 "$B/tools/bench.py" video enc h264 screen --mode live --input shields --input ducks --output target/live-pair
+python3 "$B/tools/bench.py" audio enc aac check --input synthetic
 ```
 
 想按内容挑选，可以先用 `corpus.py report` 加筛选条件列出候选，例如 `--category camera`。写结论时注明测了哪些片段。只有片段相同，两次的通过数才能直接比较。只测一部分不能代表整组通过。
@@ -261,10 +260,10 @@ uv run --no-sync python "$C" check
 
 内容特征均针对最终编码输入，按原始亮度码值分析，不扩展范围。SI/TI 参考 [ITU-T P.910](https://www.itu.int/epublications/publication/itu-t-p-910-2023-10-subjective-video-quality-assessment-methods-for-multimedia-applications)，采用 [FFmpeg 滤镜](https://ffmpeg.org/ffmpeg-filters.html#siti)的实现，仅用于选片，跨尺寸或帧率应分开解读。
 
-[tracks.py](../research/video/enc/protocols/public_inputs.md#measuring-supplemental-inputs) 要求至少 41 帧。三个模式均支持 `--format 宽x高@帧率`，帧率传整数或精确分数，`--frames` 传锁定的帧数。ZeroLatency 的原六个回归输入仍可省略 `--format`。ZeroLatency Baseline 使用 OpenH264 对照程序。
+[`bench.py video enc h264 sweep`](../research/video/enc/protocols/public_inputs.md#measuring-supplemental-inputs) 要求至少 41 帧。三个模式均支持 `--format 宽x高@帧率`，帧率传整数或精确分数，`--frames` 传锁定的帧数。ZeroLatency 的原六个回归输入仍可省略 `--format`。ZeroLatency Baseline 使用 OpenH264 对照程序。
 
 [整组开发集复测](../research/video/enc/mac/acceptance.md#history)可直接传 `--split dev`，省去逐条指定文件、尺寸、帧率和帧数。驱动会核对清单和锁文件，逐条校验已制备像素的哈希，再使用锁定的帧率和帧数。这个命令不会下载素材。自定义缓存目录沿用 `--root` 或 `WMEDIA_CORPUS_DIR`。加上 `--keep-going` 可在单个测量点失败后继续，错误记录在标准错误流中，整组结束时返回非零退出码。
 
 ```sh
-uv run python crates/wmedia_bench/tools/video/enc/tracks.py live quality --split dev --tools aq-tree-b-rdo-angles --keep-going > live.csv 2> live.log
+uv run python crates/wmedia_bench/tools/bench.py video enc h264 sweep live quality --split dev --tools aq-tree-b-rdo-angles --keep-going > live.csv 2> live.log
 ```

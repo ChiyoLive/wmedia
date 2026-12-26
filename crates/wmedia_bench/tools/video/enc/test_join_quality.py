@@ -99,7 +99,7 @@ class JoinTests(unittest.TestCase):
         names = ("blue-sky", "shields")
         clips = join.scorecard.inputs(("dev",), clips=names)
         self.assertEqual(clips.keys(), set(names))
-        args = [str(self.folder), *(a for n in names for a in ("--clip", n)), "--mode", "live"]
+        args = [str(self.folder), *(a for n in names for a in ("--input", n)), "--mode", "live"]
         with redirect_stdout(StringIO()), patch.object(join.subprocess, "run") as bd:
             join.write(self.csv, tracks.HEADER, self.data)
             with self.assertRaisesRegex(ValueError, "wrong quality"):

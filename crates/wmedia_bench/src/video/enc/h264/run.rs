@@ -1,6 +1,6 @@
 //! Encodes one input once and prints what it took.
 //!
-//! `tools/video/enc/encode.py` runs this command and measures the process.
+//! `tools/bench.py video enc h264` runs this command and measures the process.
 #[cfg(all(windows, target_pointer_width = "64"))]
 use super::nvenc;
 use super::{frame_interval, read_plane, software};
@@ -53,18 +53,24 @@ pub struct Run {
     pub(super) settings: Settings,
     #[command(flatten)]
     pub(super) rate: Rate,
-    /// Slices and threads of the software encoder
-    #[arg(long, default_value = "1", value_parser = threads)]
+    /// CPU workers for the software encoder
+    #[arg(long, default_value = "1")]
     pub(super) threads: NonZeroU8,
+    /// Horizontal slices, defaults to the worker count up to 16
+    #[arg(long, value_parser = value_parser!(u8).range(1..=16))]
+    pub(super) slices: Option<u8>,
     /// Size of raw pictures, such as 1920x1080
     #[arg(long, value_parser = raw_size)]
     pub(super) size: Option<Video>,
     /// Integer or ratio such as 30000/1001
     #[arg(long, default_value = "60", value_parser = frame_interval)]
     pub(super) fps: TimeBase,
-    /// Stop after so many pictures. Raw input starts again at its end
+    /// Stop after so many pictures
     #[arg(long, value_parser = value_parser!(u32).range(1..))]
     pub(super) frames: Option<u32>,
+    /// Explicitly repeat raw input for steady-state GPU timing
+    #[arg(long, requires_all = ["frames", "size"])]
+    repeat_input: bool,
     /// Send the pictures at the frame rate instead of as fast as possible
     #[arg(long)]
     paced: bool,
@@ -90,14 +96,6 @@ pub(super) struct Rate {
     /// Bit/s on average, with a buffer of one second
     #[arg(long, value_parser = value_parser!(u32).range(1..))]
     pub bitrate: Option<u32>,
-}
-
-fn threads(value: &str) -> std::result::Result<NonZeroU8, String> {
-    value
-        .parse()
-        .ok()
-        .filter(|n: &NonZeroU8| n.get() <= 16)
-        .ok_or_else(|| "expected 1 to 16".into())
 }
 
 fn raw_size(value: &str) -> std::result::Result<Video, String> {
@@ -148,13 +146,17 @@ impl Pictures {
             return Err("the file has no whole number of pictures".into());
         }
         let held = length / picture;
+        let end = run.frames.map_or(held, u64::from);
+        if end > held && !run.repeat_input {
+            return Err("requested more pictures than the file holds".into());
+        }
         Ok(Self {
             input,
             pool: FramePool::new(size, kept).ok_or("frame pool")?,
             width,
             held,
             next: 0,
-            end: run.frames.map_or(held, u64::from),
+            end,
         })
     }
 

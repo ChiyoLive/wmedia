@@ -16,6 +16,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Direction {
+    /// Print the compiler, target, build profile and benchmark features
+    BuildInfo,
     /// Drive an encoder
     #[command(subcommand)]
     Enc(Encoder),
@@ -52,6 +54,15 @@ enum Decoder {
 
 fn main() -> Result<()> {
     match Cli::parse().direction {
+        Direction::BuildInfo => {
+            println!(
+                "{} rayon={} residual-stats={}",
+                env!("WMEDIA_BUILD"),
+                cfg!(feature = "rayon"),
+                cfg!(feature = "residual-stats")
+            );
+            Ok(())
+        }
         Direction::Enc(Encoder::H264(command)) => enc::h264::run(command),
         Direction::Enc(Encoder::Aac(command)) => audio::enc::aac::run(&command),
         Direction::Dec(Decoder::H264(command)) => dec::h264::run(command),
@@ -81,7 +92,7 @@ fn bd_rates() -> Result<()> {
     }
     for (name, [reference, candidate]) in curves {
         match bd_rate(&reference, &candidate) {
-            Some(percent) => println!("{name},{percent:.3}"),
+            Some(percent) => println!("{name},{percent}"),
             None => println!("{name},n/a"),
         }
     }

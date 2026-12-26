@@ -1,4 +1,4 @@
-//! Integrate track sweeps or comparisons assembled by tools/video/enc/quality_delta.py.
+//! Integrate track sweeps or comparisons assembled by tools/bench.py video enc h264 delta.
 #![forbid(unsafe_code)]
 use clap::Parser;
 use std::{collections::BTreeMap, fs, path::PathBuf};

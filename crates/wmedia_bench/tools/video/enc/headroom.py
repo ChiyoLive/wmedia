@@ -33,6 +33,10 @@ def points(first, repeat):
 
 
 def read(folder):
+    if (folder / "run.json").is_file():
+        run, _ = report.completed(folder)
+        if run["action"] != "accept":
+            raise ValueError("headroom needs a full acceptance run")
     quality = list(report.rows(folder / "quality.csv"))
     curves = list(report.rows(folder / "curves.csv"))
     def summary(name):
@@ -45,20 +49,17 @@ def read(folder):
     yield from points(first, summary("repeat"))
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("folder", nargs="+", type=Path, help="complete confirm.py outputs plus curves.csv")
+def main(argv=None, prog=None):
+    p = argparse.ArgumentParser(prog=prog, description=__doc__)
+    p.add_argument("folder", nargs="+", type=Path, help="complete confirmation outputs plus curves.csv")
+    args = p.parse_args(argv)
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(FIELDS)
     seen = set()
-    for folder in p.parse_args().folder:
+    for folder in args.folder:
         for row in read(folder):
             key = tuple(row[:3])
             if key in seen:
                 raise ValueError(f"overlapping measurements {key}")
             seen.add(key)
             out.writerow(row)
-
-
-if __name__ == "__main__":
-    main()

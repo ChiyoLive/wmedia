@@ -4,17 +4,19 @@
 
 这里记录为了让编解码器更快、效果更好试过哪些办法，哪些有用，哪些没用。怎么运行测试见 [bench 说明](../README.md)。
 
+以下 `results.csv` 保留原始实验数据和当时的测量口径。新工具把持续跟踪数据写到同目录的 `history.csv`。用 `bench.py` 的 `report --results 路径` 可以离线查看任一版本。H.264 正式验收保留独立的逐点证据和记分表。
+
 ## 内容放在哪里
 
 | 目录 | 内容 | 语言 |
 |---|---|---|
-| [audio/enc](audio/enc/) | 音频编码器，每种格式一篇笔记，以及[全部测量记录](audio/enc/results.csv) | 英文 |
-| [mux](mux/) | MP4 和 FLV 封装器，以及[全部测量记录](mux/results.csv) | 英文 |
-| [video/dec](video/dec/) | 视频解码器，每种格式一篇笔记，以及[全部测量记录](video/dec/results.csv) | 英文 |
+| [audio/enc](audio/enc/) | 音频编码器，每种格式一篇笔记，以及[原始测量记录](audio/enc/results.csv) | 英文 |
+| [mux](mux/) | MP4 和 FLV 封装器，以及[原始测量记录](mux/results.csv) | 英文 |
+| [video/dec](video/dec/) | 视频解码器，每种格式一篇笔记，以及[原始测量记录](video/dec/results.csv) | 英文 |
 | [video/enc/protocols](video/enc/protocols/) | 怎么测、怎样算通过 | 英文 |
 | [video/enc/common](video/enc/common/) | 所有平台通用的编码思路 | 英文 |
 | [video/enc/mac](video/enc/mac/) | NEON、线程和 Apple Silicon 上的结果 | 英文 |
-| [video/enc/windows](video/enc/windows/) | AVX2、CPU 调度、PGO、NVENC 和 Windows 上的结果，以及编码器的[全部测量记录](video/enc/results.csv) | 中文 |
+| [video/enc/windows](video/enc/windows/) | AVX2、CPU 调度、PGO、NVENC 和 Windows 上的结果，以及编码器的[原始测量记录](video/enc/results.csv) | 中文 |
 | [video/enc/gte](video/enc/gte/) | 几何张量编码器研究线 | 英文 |
 
 ### 音频
