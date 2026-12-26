@@ -313,6 +313,92 @@ impl Band {
         self.work.current.high
     }
 
+    // Search in reverse. The current input is a continuous plane. The
+    // central strip of the last filtered anchor can be read as one band,
+    // even when independent slices have different heights.
+    fn vertical_shift(bands: &[Self], input: &FrameRef<'_, Yuv420p>) -> i32 {
+        let width = input.size().width.get() as usize;
+        let height = input.size().height.get() as usize;
+        if width < 96 || height < 160 {
+            return 0;
+        }
+        let current = input.plane(0).expect("I420 luma");
+        let band = &bands[bands.partition_point(|b| b.work.layout.top <= height / 2) - 1];
+        let (anchor, h) = band.anchor_luma();
+        let top = band.work.layout.top;
+        // Leave two thirds of the picture in common and keep both
+        // signs in bounds, even on an unpadded final source row.
+        let margin = (height / 3).min(256);
+        let first = top.max(margin);
+        let last = (top + h).min(height - margin);
+        let previous = Plane {
+            data: &anchor.data[(first - top) * anchor.stride..],
+            stride: anchor.stride,
+        };
+        let policy = crate::tuning::ScrollSearch {
+            distance: margin as u16,
+            min_change: 5,
+            max_cost_percent: 40,
+            ..Default::default()
+        };
+        // Ignore small motion in reach of the ordinary strip search.
+        -policy.scroll_from(
+            current,
+            previous,
+            [width / 8, first],
+            [width * 3 / 4, last - first],
+            25,
+        )
+    }
+
+    pub fn scroll(bands: &mut [Self], input: &FrameRef<'_, Yuv420p>, shift: [i32; 2]) -> [i32; 2] {
+        // Keep a supported horizontal pan, including its vertical component.
+        let delta = if shift == [0; 2] {
+            Self::vertical_shift(bands, input)
+        } else {
+            0
+        };
+        // An earlier rejected attempt may have left extended margins on
+        // the same anchor. Rebuild them from the committed pixels only.
+        // Even a short shift can cross more than one thin band.
+        if delta != 0 || bands[0].reference.scroll_reach != 0 {
+            Self::extend_scroll(bands, delta);
+        }
+        if delta == 0 { shift } else { [0, 4 * delta] }
+    }
+
+    fn extend_scroll(bands: &mut [Self], delta: i32) {
+        let end =
+            |layout: Layout| layout.top + (layout.size.height.get() as usize).next_multiple_of(16);
+        let height = end(bands.last().expect("at least one slice").work.layout);
+        for i in 0..bands.len() {
+            let (above, rest) = bands.split_at_mut(i);
+            let (band, below) = rest.split_first_mut().unwrap();
+            let layout = band.work.layout;
+            let rows = band.reference.scroll_margins(
+                &mut band.work.current,
+                layout.neighbours,
+                [layout.top, height - end(layout)],
+                delta,
+            );
+            let mut copy = |sources: &[Self], top: bool, count: usize| {
+                let mut filled = 0;
+                for j in 0..sources.len() {
+                    if filled == count {
+                        break;
+                    }
+                    let k = if top { sources.len() - j - 1 } else { j };
+                    filled += band
+                        .reference
+                        .borrow_rows(&sources[k].reference, top, filled);
+                }
+                debug_assert_eq!(filled, count);
+            };
+            copy(above, true, rows[0]);
+            copy(below, false, rows[1]);
+        }
+    }
+
     // Before the first use of two anchors, the older one still occupies
     // current. Move it out once, before any trial can overwrite it.
     // Subsequent rotation happens exclusively in commit.
@@ -964,6 +1050,64 @@ fn archive_rotates_the_oldest_buffer_back_to_work_space() {
             band.present_b(true);
         }
     }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn vertical_scroll_uses_only_committed_rows_and_defers_to_an_existing_pan() {
+    use crate::{EncodingMode, H264Config, H264Encoder, RateControl};
+    use wmedia_core::{Encoder, FramePool, Output, Session, TimeBase};
+
+    let size = Video {
+        width: 162.try_into().unwrap(),
+        height: 318.try_into().unwrap(),
+    };
+    let time = TimeBase::new(1, 60).unwrap();
+    let mut config = H264Config::preset(EncodingMode::ZeroLatency, RateControl::Cqp(22));
+    config.slices = 8;
+    let mut enc = H264Encoder::new(config, size, time, time).unwrap();
+    assert!(enc.allow_scroll);
+    let mut pool = FramePool::<Yuv420p>::new(size, 2).unwrap();
+    let mut first = pool.try_acquire().unwrap();
+    let mut seed = 41u32;
+    for sample in first.plane_mut(0).unwrap().0 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *sample = (seed >> 24) as u8;
+    }
+    enc.send(first.freeze()).unwrap();
+    assert!(matches!(enc.receive(), Ok(Output::Ready(_))));
+    let luma = |bands: &[Band]| {
+        bands
+            .iter()
+            .flat_map(|b| b.anchor_luma().0.data.iter().copied())
+            .collect::<Vec<_>>()
+    };
+    let reference = luma(&enc.bands);
+    let pitch = enc.bands[0].anchor_luma().0.stride;
+    for delta in [79i32, -79, 31, -31, 0] {
+        let mut image = pool.try_acquire().unwrap();
+        let (data, stride) = image.plane_mut(0).unwrap();
+        for (y, row) in data.chunks_mut(stride).take(318).enumerate() {
+            let src = (y as i32 + delta).rem_euclid(318) as usize * pitch;
+            row[..162].copy_from_slice(&reference[src..src + 162]);
+        }
+        let frame = image.freeze();
+        for _ in 0..2 {
+            assert_eq!(
+                Band::scroll(&mut enc.bands, &frame.view(), [0; 2]),
+                [0, 4 * delta]
+            );
+            assert_eq!(luma(&enc.bands), reference);
+        }
+        let pan = [480, 8];
+        assert_eq!(Band::scroll(&mut enc.bands, &frame.view(), pan), pan);
+        assert!(enc.bands.iter().all(|b| b.reference.scroll_reach == 0));
+        assert_eq!(luma(&enc.bands), reference);
+    }
+    enc.reset().unwrap();
+    enc.change(|c| c.search.motion.scroll = Some(Default::default()))
+        .unwrap();
+    assert!(!enc.allow_scroll);
 }
 
 #[test]

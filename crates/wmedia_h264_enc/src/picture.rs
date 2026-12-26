@@ -236,6 +236,7 @@ pub(super) struct Picture {
     pub(crate) recording_rdo: bool,
     // Some enables long horizontal vectors even if the IDR has no hint.
     pub(crate) pan: Option<[i32; 2]>,
+    pub(super) scroll_reach: u16,
     pub(crate) weights: [PredictionWeight; 3],
     pub(crate) intra_trellis: bool,
     pub(crate) structural_rdo: u8,
@@ -309,6 +310,7 @@ impl Picture {
         neighbours: [usize; 2],
         search: crate::tuning::MotionTuning,
     ) {
+        self.scroll_reach = 0;
         let radius = search.scroll.map_or(search.reach(), |s| {
             usize::from(s.distance).max(search.reach())
         });
@@ -325,6 +327,39 @@ impl Picture {
         for (a, b) in above.uv.iter_mut().zip(&mut below.uv) {
             Component::link_rows(a, b);
         }
+    }
+
+    pub(super) fn scroll_margins(
+        &mut self,
+        spare: &mut Self,
+        neighbours: [usize; 2],
+        available: [usize; 2],
+        delta: i32,
+    ) -> [usize; 2] {
+        let reach = delta.unsigned_abs() as u16;
+        let mut rows =
+            neighbours.map(|n| n.min(self.search_policy.reach().next_multiple_of(2) + 4));
+        let side = usize::from(delta > 0);
+        let need = usize::from(reach).next_multiple_of(2) + 4;
+        rows[side] = rows[side].max(need.min(available[side]));
+        self.scroll_reach = reach;
+        // The usual anchor links often already cover the entire shift.
+        // In particular a single band never needs to borrow rows.
+        if self.y.origin == rows[0] && self.y.rows == rows[0] + self.y.coded_height + rows[1] {
+            return [0; 2];
+        }
+        self.y.extend_rows(&mut spare.y, rows);
+        for (c, s) in self.uv.iter_mut().zip(&mut spare.uv) {
+            c.extend_rows(s, rows.map(|n| n / 2));
+        }
+        rows
+    }
+
+    pub(super) fn borrow_rows(&mut self, other: &Self, above: bool, offset: usize) -> usize {
+        for (c, r) in self.uv.iter_mut().zip(&other.uv) {
+            c.borrow_rows(r, above, offset / 2);
+        }
+        self.y.borrow_rows(&other.y, above, offset)
     }
 }
 
@@ -384,6 +419,56 @@ impl Component {
         self.rows = top + self.coded_height + bottom;
         self.pixels.start = top * self.stride;
         self.pixels.data.resize(self.rows * self.stride, 0);
+    }
+
+    // Preserve the filtered samples when the reference needs a longer
+    // margin. Only the side facing the translation has to grow.
+    fn extend_rows(&mut self, spare: &mut Self, [top, bottom]: [usize; 2]) {
+        let len = (top + self.coded_height + bottom) * self.stride;
+        let pixels = &mut self.pixels;
+        // Only one of the two rotating pictures needs the large allocation.
+        // The spare has no live samples before this immediate P picture.
+        if spare.pixels.data.capacity() > pixels.data.capacity() {
+            let buf = &mut spare.pixels.data;
+            buf.clear();
+            buf.reserve_exact(len);
+            buf.resize(top * self.stride, 0);
+            buf.extend_from_slice(pixels);
+            std::mem::swap(buf, &mut pixels.data);
+            // The shorter buffer also takes its old row layout. Keep
+            // the spare valid if a trial is abandoned before prepare.
+            spare.set_margins([self.origin, self.rows - self.origin - self.coded_height]);
+        } else {
+            if len > pixels.data.len() {
+                pixels.data.reserve_exact(len - pixels.data.len());
+                pixels.data.resize(len, 0);
+            }
+            if top != self.origin {
+                pixels
+                    .data
+                    .copy_within(pixels.start..pixels.start + pixels.len, top * self.stride);
+            }
+        }
+        self.set_margins([top, bottom]);
+    }
+
+    fn borrow_rows(&mut self, other: &Self, above: bool, offset: usize) -> usize {
+        debug_assert_eq!(self.stride, other.stride);
+        let capacity = if above {
+            self.origin
+        } else {
+            self.rows - self.origin - self.coded_height
+        };
+        let count = (capacity - offset).min(other.coded_height);
+        let (start, dst) = if above {
+            (other.coded_height - count, self.origin - offset - count)
+        } else {
+            (0, self.origin + self.coded_height + offset)
+        };
+        let stride = self.stride;
+        self.pixels.data[dst * stride..(dst + count) * stride]
+            .copy_from_slice(&other.pixels[start * stride..(start + count) * stride]);
+        count
     }
 
     // Both reconstructed bands have finished filtering. The frame
@@ -1013,6 +1098,7 @@ impl Picture {
             game_detail: false,
             recording_rdo: false,
             pan: None,
+            scroll_reach: 0,
             weights: [PredictionWeight::IDENTITY; 3],
             intra_trellis: false,
             structural_rdo: 0,

@@ -149,9 +149,10 @@ impl Picture {
     // Allow large translations in the shared strip search without growing
     // the quadratic local search window on every difficult tile.
     fn vertical_range(&self) -> i32 {
-        self.search_policy
-            .scroll
-            .map_or_else(|| self.range(), |s| i32::from(s.distance))
+        self.search_policy.scroll.map_or_else(
+            || self.range().max(i32::from(self.scroll_reach)),
+            |s| i32::from(s.distance),
+        )
     }
 
     // Full rows are already available. Accept long, independently
@@ -313,8 +314,19 @@ impl crate::tuning::ScrollSearch {
         self,
         reference: Plane<'_>,
         plane: Plane<'_>,
+        origin: [usize; 2],
+        size: [usize; 2],
+    ) -> i32 {
+        self.scroll_from(reference, plane, origin, size, PAN + 1)
+    }
+
+    pub(crate) fn scroll_from(
+        self,
+        reference: Plane<'_>,
+        plane: Plane<'_>,
         [left, origin]: [usize; 2],
         [width, height]: [usize; 2],
+        first: usize,
     ) -> i32 {
         const N: usize = 128;
         let data = reference.data;
@@ -337,7 +349,7 @@ impl crate::tuning::ScrollSearch {
         let reach = usize::from(self.distance).min((data.len() - 1) / reference.stride);
         for sign in [1isize, -1] {
             let (mut start, mut end) = (0, samples.len());
-            'step: for step in PAN + 1..=reach {
+            'step: for step in first..=reach {
                 let delta = step * reference.stride;
                 if sign > 0 {
                     while end > 0 && samples[end - 1].0 >= data.len() - delta {
@@ -2241,6 +2253,61 @@ fn zero_motion_penalty_is_signed_and_scaled_with_sampling() {
     assert_eq!(vector_cost(step, step, 8, -3, false), 24);
     assert_eq!(vector_cost(step, step, 8, 3, false), 0);
     assert_eq!(vector_cost(zero, zero, 8, i8::MIN, false), 0);
+}
+
+#[test]
+fn scroll_relinks_multiple_filtered_bands_without_displacing_chroma() {
+    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let size = wmedia_core::Video {
+        width: 34.try_into().unwrap(),
+        height: 32.try_into().unwrap(),
+    };
+    let mut bands = std::array::from_fn::<_, 7, _>(|i| {
+        let mut p = Picture::new(size, dsp);
+        for (channel, c) in std::iter::once(&mut p.y).chain(&mut p.uv).enumerate() {
+            for (j, row) in c.pixels.chunks_mut(c.stride).enumerate() {
+                row.fill((channel * 117 + i * c.coded_height + j) as u8);
+            }
+        }
+        p
+    });
+    let mut spare = Picture::new(size, dsp);
+    spare.prepare_anchor([96; 2], Default::default());
+    let (above, rest) = bands.split_at_mut(3);
+    let (middle, below) = rest.split_first_mut().unwrap();
+    for delta in [75, -75, 0, -75] {
+        let rows = middle.scroll_margins(&mut spare, [32; 2], [96; 2], delta);
+        assert_eq!(
+            rows,
+            match delta {
+                75 => [32, 80],
+                -75 => [80, 32],
+                _ => [32, 32],
+            }
+        );
+        let mut fill = |src: &[Picture], top: bool, required: usize| {
+            let mut done = 0;
+            for i in 0..src.len() {
+                if done == required {
+                    break;
+                }
+                let index = if top { src.len() - 1 - i } else { i };
+                done += middle.borrow_rows(&src[index], top, done);
+            }
+            assert_eq!(done, required);
+        };
+        fill(above, true, rows[0]);
+        fill(below, false, rows[1]);
+        for (channel, c) in std::iter::once(&middle.y).chain(&middle.uv).enumerate() {
+            let start = channel * 117 + 3 * c.coded_height - c.origin;
+            for (j, row) in c.pixels.data.chunks(c.stride).enumerate() {
+                assert!(row.iter().all(|&v| v == (start + j) as u8));
+            }
+        }
+        for plane in spare.planes() {
+            assert!(!plane.data.is_empty());
+        }
+    }
 }
 
 #[test]

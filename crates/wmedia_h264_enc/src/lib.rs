@@ -79,6 +79,7 @@ pub struct H264Encoder {
     parallel_b: bool,
     prepared_b: Option<(u32, u8)>,
     allow_b_refinement: bool,
+    allow_scroll: bool,
     live_preset: bool,
     b_exhausted: bool,
     interval: u32,
@@ -221,6 +222,11 @@ impl H264Encoder {
             parallel_b: config.parallel_b_frames,
             prepared_b: None,
             allow_b_refinement,
+            allow_scroll: config.mode == EncodingMode::ZeroLatency
+                && config.high()
+                && config.tools.rdo
+                && config.search_budget.is_none()
+                && search.motion == SearchTuning::preset(EncodingMode::ZeroLatency).motion,
             live_preset: preset == Some(search),
             b_exhausted: false,
             interval: resolved.keyframe_interval,
@@ -555,6 +561,11 @@ impl H264Encoder {
                 p.prepare(input, idr)
             }
         });
+        let pan = if self.allow_scroll && !idr && !dual {
+            pan.map(|shift| slices::Band::scroll(bands, &frame, shift))
+        } else {
+            pan
+        };
         let overhead = prefix.len() + 5 * bands.len();
         let limit = self.rate.payload_limit(overhead);
         let skip = self.tuning.vbv_skip.filter(|_| {
