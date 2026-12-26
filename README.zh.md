@@ -138,6 +138,7 @@ wmedia 的部分实现参考了以下开源项目。感谢所有作者。
 | [libavc](https://android.googlesource.com/platform/external/libavc)（Ittiam、Android 开源项目） | [Apache-2.0](crates/wmedia_h264/LICENSE-libavc) | P 和 B 切片的 CABAC 初始状态 |
 | [libxaac](https://github.com/ittiam-systems/libxaac)（Ittiam、Android 开源项目） | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC-LC 数值表；用 Rust 改写的心理声学模型 |
 | [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers)（NVIDIA、FFmpeg） | [MIT](crates/wmedia_hw/LICENSE-nv-codec-headers) | 翻译成 Rust 的 NVENC 接口声明 |
+| [rusty-opus](https://github.com/Remade-With-Rust/rusty-opus) | BSD-3-Clause | Opus 编解码，作为依赖使用 |
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | 编码器优化的验证方法和屏幕滚动测试的思路 |
 | [rav1e](https://github.com/xiph/rav1e) | BSD-2-Clause | DSP 分发和前视组织方式的思路 |
 
@@ -155,6 +156,7 @@ wmedia 以 [Apache-2.0](LICENSE) 许可证发布。除非你另有明确声明�
 - 另一部分 CABAC 初始状态来自 libavc。请同样保留[它的 Apache-2.0 声明](crates/wmedia_h264/LICENSE-libavc)。
 - AAC 编码器包含 libxaac 的数值表和以 Rust 改写的算法。请同样保留[它的 Apache-2.0 声明](crates/wmedia_audio/LICENSE-libxaac)。
 - NVENC 适配层包含由 nv-codec-headers 翻译的声明。请同样保留[它的 MIT 声明](crates/wmedia_hw/LICENSE-nv-codec-headers)。
+- Opus 编解码来自依赖 rusty-opus，它衍生自 libopus。分发包含 `wmedia_opus` 的二进制文件时，请附上它的 BSD-3-Clause `LICENSE` 和 `NOTICE`。
 - 所有依赖都必须使用与 Apache-2.0 兼容的许可证，并由 `cargo-deny` 在 CI 中检查。
 
 **关于专利**：H.264、AAC、HEVC 等编码标准可能受专利保护。wmedia 的许可证只涵盖代码的著作权，不授予任何第三方专利的许可。请在发布使用 wmedia 的产品之前，自行评估所在地区的专利风险。

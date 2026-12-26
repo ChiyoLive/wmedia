@@ -5,7 +5,7 @@ edition.workspace = true
 # The AAC encoder adapts parts of libxaac, which uses the same license. See
 # LICENSE-libxaac for the notice to keep.
 license.workspace = true
-description = "AAC-LC encoding. Resampling and further audio codecs are planned. No device management or mixing policy."
+description = "AAC-LC encoding. Resampling and AAC decoding are planned. No device management or mixing policy."
 
 [lints]
 workspace = true

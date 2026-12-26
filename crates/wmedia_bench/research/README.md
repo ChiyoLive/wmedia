@@ -11,6 +11,7 @@ The linked `results.csv` archives preserve the original measurements and their r
 | Folder | Contents | Language |
 |---|---|---|
 | [audio/enc](audio/enc/) | Audio encoders, one note per format, and [the original measurements](audio/enc/results.csv) | English |
+| [audio/dec](audio/dec/) | Audio decoders, one note per format | English |
 | [mux](mux/) | MP4 and FLV writers, and [the original measurements](mux/results.csv) | English |
 | [video/dec](video/dec/) | Video decoders, one note per format, and [the original measurements](video/dec/results.csv) | English |
 | [video/enc/protocols](video/enc/protocols/) | How to measure and what counts as a pass | English |
@@ -22,6 +23,8 @@ The linked `results.csv` archives preserve the original measurements and their r
 ### Audio
 
 - [AAC](audio/enc/aac.md): noise and speed against other encoders, what helped
+- [Opus encoder](audio/enc/opus.md): noise and speed next to libopus, and where the bitrate matters
+- [Opus decoder](audio/dec/opus.md): speed next to libopus, test vectors, lost packets and damage
 
 ### Muxers
 

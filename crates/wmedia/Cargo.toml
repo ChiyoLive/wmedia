@@ -23,6 +23,7 @@ format = ["dep:wmedia_format"]
 scale = ["dep:wmedia_scale"]
 aac = ["dep:wmedia_aac"]
 audio = ["dep:wmedia_audio"]
+opus = ["dep:wmedia_opus"]
 hw = ["dep:wmedia_hw"]
 
 [dependencies]
@@ -38,4 +39,5 @@ wmedia_format = { workspace = true, optional = true }
 wmedia_scale = { workspace = true, optional = true }
 wmedia_aac = { workspace = true, optional = true }
 wmedia_audio = { workspace = true, optional = true }
+wmedia_opus = { workspace = true, optional = true }
 wmedia_hw = { workspace = true, optional = true }

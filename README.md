@@ -138,6 +138,7 @@ Parts of wmedia are based on or inspired by these open-source projects. Thank yo
 | [libavc](https://android.googlesource.com/platform/external/libavc) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_h264/LICENSE-libavc) | Initial CABAC states of P and B slices |
 | [libxaac](https://github.com/ittiam-systems/libxaac) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC-LC tables and the psychoacoustic model, rewritten in Rust |
 | [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) (NVIDIA, FFmpeg) | [MIT](crates/wmedia_hw/LICENSE-nv-codec-headers) | Declarations of the NVENC interface, translated to Rust |
+| [rusty-opus](https://github.com/Remade-With-Rust/rusty-opus) | BSD-3-Clause | The Opus codec, as a dependency |
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | Ideas for verifying encoder optimizations and testing screen scrolling |
 | [rav1e](https://github.com/xiph/rav1e) | BSD-2-Clause | Ideas for organizing DSP dispatch and lookahead |
 
@@ -155,6 +156,7 @@ To keep its licensing clean, wmedia follows a **clean-room** policy:
 - Other CABAC states come from libavc. Include [its Apache-2.0 notice](crates/wmedia_h264/LICENSE-libavc) as well.
 - The AAC encoder includes numeric tables and Rust adaptations from libxaac. Include [its Apache-2.0 notice](crates/wmedia_audio/LICENSE-libxaac) as well.
 - The NVENC adapter includes declarations translated from nv-codec-headers. Include [its MIT notice](crates/wmedia_hw/LICENSE-nv-codec-headers) as well.
+- The Opus codec is the dependency rusty-opus, which derives from libopus. Include its BSD-3-Clause `LICENSE` and `NOTICE` in binary distributions with `wmedia_opus`.
 - Every dependency must use a license compatible with Apache-2.0, enforced in CI by `cargo-deny`.
 
 **On patents**: media coding standards such as H.264, AAC and HEVC may be covered by patents. wmedia's license covers the copyright in its code only and grants no license to any third-party patent. Assess the patent risk in your jurisdiction before shipping a product that uses wmedia.

@@ -119,12 +119,34 @@ flowchart TD
 | `wmedia_aac` | AAC stream description: AudioSpecificConfig, profiles, `esds` bytes and the codec type shared by encoders, decoders and containers | core |
 | `wmedia_format` | sans-IO containers and independent mappings for MP4, fMP4, FLV and later MKV and MPEG-TS | core, aac, h264 |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
-| `wmedia_audio` | AAC-LC encoder; later Opus, AAC decoding and resampling | core, aac |
+| `wmedia_audio` | AAC-LC encoder; later AAC decoding and resampling | core, aac |
+| `wmedia_opus` | Opus: `OpusHead`, packet headers, encoder and decoder. The codec inside is rusty-opus | core, `rusty-opus` |
 | `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | Feature-gated facade | core, other components optional |
-| `wmedia_bench` | Benchmark, quality and conformance harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc, h264_dec, h265, vp9, av1, hw, aac, audio, format |
+| `wmedia_bench` | Benchmark, quality and conformance harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc, h264_dec, h265, vp9, av1, hw, aac, audio, opus, format |
 
 The [downstream test crate](tests/external_codec) depends only on core. The [interoperability test](crates/wmedia_format/tests/interop.rs) writes synthetic samples to MP4 and fMP4 using an external mapping and checks retries, configuration changes and shared snapshots. The [recording test](crates/wmedia_format/tests/recording.rs) uses real H.264 and prepared AAC-LC for late joins, cancellation, audio offsets, configuration rejection and independent stopping (§11.2). It also checks playback of complete fragments after truncation.
+
+### 3.2 Existing Rust libraries come first
+
+Do not reinvent the wheel. Depend on an existing library instead of writing our own if it meets all of these conditions:
+
+- It is pure Rust and links to no C library.
+- It reaches at least 90% of the speed of the industry standard, for example libopus for Opus, measured with `wmedia_bench`.
+- It passes our correctness checks for the format.
+- Its license and origin meet §2.
+
+Write our own only when there is no such library.
+
+A bridge connects the library to the interfaces of `wmedia_core`, so that it works like a component of our own:
+
+- The bridge is a wmedia crate. It implements the sessions of core and takes and returns only types of core.
+- No type of the library is public. We can replace the library or write our own later without changing applications.
+- The library's own threading stays unused. The threading model of §5.4 applies.
+- The bridge works around known problems of the library and lists them in its README.
+- A codec library is pinned to the version we measured. Repeat the correctness checks and speed measurements of the benchmark before an upgrade.
+
+The first example is [`wmedia_opus`](crates/wmedia_opus/README.md) on top of rusty-opus.
 
 ## 4. H.264 software encoder (`wmedia_h264_enc`)
 
@@ -286,6 +308,7 @@ Start with intrinsics everywhere. Use `asm!` for individual kernels only when pr
 
 - Safe entry points validate extents, strides, overflow and vector reads or require validated views. Prove bounds for `get_unchecked` in every build. Use `debug_assert!` only as a diagnostic.
 - `unsafe` is concentrated in `wmedia_dsp` and a few internal codec modules; every `unsafe` block must carry a `// SAFETY:` comment.
+- SIMD and `unsafe` inside a library we depend on (§3.2) are exempt from the previous rule. Conformance tests and tests with damaged data cover them.
 - CI runs the scalar paths under Miri, and fuzzes decoders and demuxers with cargo-fuzz.
 
 ### 5.4 Threading model
@@ -498,9 +521,10 @@ The index is written at the end, so an interrupted recording has none. For a rec
 ### 8.2 `wmedia_audio`
 
 - Resampling: reference or depend on `rubato`.
-- Opus: write the codec in Rust with libopus as the reference. The encoder starts with CELT at 48 kHz in 20 ms frames, which covers music and voice at 96 kbps. The decoder supports CELT, SILK, hybrid frames and packet loss, and must pass the RFC 8251 test vectors.
+- Opus has a crate of its own, `wmedia_opus`, with the session interface of every other codec. The codec inside is [rusty-opus](https://github.com/Remade-With-Rust/rusty-opus) in pure Rust, chosen by the rules of §3.2. It decodes the RFC 8251 test vectors to the right samples and is faster than libopus.
+- The Opus encoder makes CELT packets of 20 ms at 48 kHz from 64 kbit/s. The decoder supports CELT, SILK, hybrid frames and lost packets.
 - AAC: a pure Rust AAC-LC encoder for 44.1 and 48 kHz, mono and stereo, is the same encoder on every platform. libxaac is the reference for tables and the psychoacoustic model. Evaluate Symphonia for decoding.
-- Track the speed and sound quality of both encoders in the benchmarks. External FFmpeg and libopus executables serve as controls.
+- Track the speed and sound quality of both encoders and the speed of the Opus decoder in the benchmarks. FFmpeg with its own AAC encoder and with libopus serves as the control.
 
 ### 8.3 `wmedia_hw`
 
@@ -547,7 +571,8 @@ The index is written at the end, so an interrupted recording has none. For a rec
 | libaom | BSD-2-Clause | 2026-12 | Its test streams check the AV1 decoder |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM demuxing |
 | nv-codec-headers | MIT (per header) | 13.1.15.0 / 2026-12 | NVENC API definitions, translated to Rust |
-| libopus (xiph/opus) | BSD-3-Clause | 2026-12 | Opus encoding and decoding. Its executable is the quality control |
+| rusty-opus | BSD-3-Clause | 1.2.2 / 2026-12 | Opus encoding and decoding, as a dependency |
+| libopus (xiph/opus) | BSD-3-Clause | 2026-12 | Control for the speed and quality of Opus, through FFmpeg. Its test vectors check the decoder |
 | `openh264` crate (openh264 binding) | BSD-2-Clause | 0.9.10 / 2026-11 | Optional benchmark baseline |
 | bytes | MIT | 1.12.2 / 2026-11 | Data carrier for `Packet` |
 

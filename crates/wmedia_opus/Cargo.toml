@@ -1,0 +1,15 @@
+[package]
+name = "wmedia_opus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Opus stream descriptions, encoder and decoder."
+
+[lints]
+workspace = true
+
+[dependencies]
+# The codec itself, in pure Rust. The version is exact, because we measured
+# and tested this one. See the README before changing it.
+rusty-opus = "=1.2.2"
+wmedia_core.workspace = true

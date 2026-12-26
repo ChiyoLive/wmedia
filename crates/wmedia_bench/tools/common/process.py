@@ -48,11 +48,16 @@ def windows_usage(proc):
     return (kernel.value + user.value) / 1e7, mem.peak / 1048576
 
 
-def timed(cmd, log, *, cwd=None, env=None):
-    """Return wall seconds, CPU seconds and peak memory in MiB. All output goes to the file `log`."""
+def timed(cmd, log, *, cwd=None, env=None, watch=None):
+    """Return wall seconds, CPU seconds and peak memory in MiB. All output goes to the file `log`.
+
+    `watch` gets the running process and returns when it has ended.
+    """
     global children
     start = time.monotonic()
     with subprocess.Popen(list(map(str, cmd)), cwd=cwd, stdout=log, stderr=log, env=env) as proc:
+        if watch:
+            watch(proc)
         if os.name == "nt":
             proc.wait()
             elapsed = time.monotonic() - start

@@ -1,6 +1,6 @@
 # wmedia_audio
 
-Audio codecs. The first one is an AAC-LC encoder written in Rust. Resampling, Opus and AAC decoding are planned. Device management and mixing belong to the application.
+Audio codecs. The first one is an AAC-LC encoder written in Rust. Resampling and AAC decoding are planned. Opus is in [wmedia_opus](../wmedia_opus/README.md). Device management and mixing belong to the application.
 
 ## Encode AAC-LC
 

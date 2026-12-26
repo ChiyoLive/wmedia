@@ -1,4 +1,4 @@
-"""Check the AAC-LC encoder, time it against FFmpeg and follow the results. See the bench README."""
+"""Check sound encoders, time them against FFmpeg and follow the results. See the bench README."""
 import argparse
 import array
 from collections import defaultdict
@@ -20,27 +20,43 @@ from corpus_manifest import SAMPLE_RATE
 import driver
 import selection
 import cpu_load
+import ogg
 import process
 import records
+import threads
 
 RESULTS = records.BENCH / "research/audio/enc/results.csv"
 RATE = SAMPLE_RATE
 # Bytes of a stereo sample as f32.
 FRAME = 8
-# A decoder returns these samples before the input.
-PRIMING = 1024
 # Noise-to-mask ratios in dB from the ear model, and the percentage of disturbed frames.
 NOISE = {"total": "dB", "typical": "dB", "worst5": "dB", "disturbed": "%", "transient_total": "dB",
          "transient_worst5": "dB"}
 UNITS = {"realtime": "s/s", "cpu": "ms/s", "memory": "MiB", "kbps": "kbit/s", **NOISE}
 RECORDS = records.Records("encoder", ("encoder", "version", "input_id", "input_sha256", "bitrate"),
                           ("input_id", "input_sha256", "bitrate"), UNITS, speed="realtime")
-BITRATES = (96_000, 128_000, 192_000)
-# Repeat the selected clips to measure steady-state throughput.
-SPEED_BITRATE = 128_000
+# How often the longer of two runs encodes the same sound.
 REPEAT = 5
+# Seconds of sound for a codec that is timed alone. Its thread runs for about a second.
+LONG = 300
 # More noise than this in dB at the same target is worse. Our streams repeat exactly.
 WORSE = 0.1
+
+
+class Format(NamedTuple):
+    # FFmpeg's encoder that we compare with.
+    reference: str
+    # Samples of a packet, and those that a decoder returns before the input.
+    frame: int
+    priming: int
+    bitrates: tuple
+    speed_bitrate: int
+
+
+FORMATS = {
+    "aac": Format("aac", 1024, 1024, (96_000, 128_000, 192_000), 128_000),
+    "opus": Format("libopus", 960, 120, (64_000, 96_000, 128_000), 96_000),
+}
 
 
 class Input(NamedTuple):
@@ -108,7 +124,7 @@ def inputs(args, folder):
 
 
 def ours(args, source, bitrate, *rest):
-    return [args.bin, "enc", "aac", "run", source, "--bitrate", bitrate, *rest]
+    return [args.bin, "enc", args.format, "run", source, "--bitrate", bitrate, *rest]
 
 
 def theirs(args, source, bitrate, *rest):
@@ -117,29 +133,41 @@ def theirs(args, source, bitrate, *rest):
 
 
 def coded(args, side, source, bitrate, folder):
-    """Encode a clip and decode it with FFmpeg. Return the stream and its samples."""
-    stream = folder / f"{source.name}.{side}.{bitrate}.aac"
+    """Encode a clip and decode it with FFmpeg. Return the size of the stream in bytes and its samples."""
+    stream = folder / f"{source.name}.{side}.{bitrate}.{args.format}"
     decoded = stream.with_suffix(".f32")
+    opus = args.format == "opus"
     if side == records.OURS:
         run(*ours(args, source.path, bitrate, "--output", stream))
     else:
-        run(*theirs(args, source.path, bitrate, "-f", "adts", stream))
-    if errors := run("ffmpeg", "-v", "error", "-y", "-f", "aac", "-i", stream, "-f", "f32le", decoded).stderr:
+        run(*theirs(args, source.path, bitrate, "-f", "ogg" if opus else "adts", stream))
+    size = stream.stat().st_size
+    if opus:
+        # The files differ, so only the packets count.
+        data = stream.read_bytes()
+        packets = ogg.read_vector(data) if side == records.OURS else ogg.read(data)
+        size = sum(map(len, packets))
+        if side == records.OURS:
+            stream.write_bytes(ogg.write(packets))
+    decoder = ["-c:a", "libopus", "-f", "ogg"] if opus else ["-f", "aac"]
+    errors = run("ffmpeg", "-v", "error", "-y", *decoder, "-i", stream, "-f", "f32le", decoded).stderr
+    stream.unlink()
+    if errors:
         raise ValueError(f"{source.name} at {bitrate} by {side} does not decode cleanly: {errors.strip()[-300:]}")
-    return stream, decoded
+    return size, decoded
 
 
 def problem(args, source, bitrate, folder):
     """Return what is wrong with our stream, or nothing."""
+    form = FORMATS[args.format]
     try:
-        stream, decoded = coded(args, records.OURS, source, bitrate, folder)
+        _, decoded = coded(args, records.OURS, source, bitrate, folder)
     except ValueError as e:
         return str(e)
-    more = (decoded.stat().st_size - source.path.stat().st_size) // FRAME - PRIMING
-    stream.unlink()
+    more = (decoded.stat().st_size - source.path.stat().st_size) // FRAME - form.priming
     decoded.unlink()
     # The last packet is filled up with silence.
-    return "" if 0 <= more < 1024 else f"{source.name} at {bitrate} decodes to {more} samples more than the input"
+    return "" if 0 <= more < form.frame else f"{source.name} at {bitrate} decodes to {more} samples more than the input"
 
 
 def check(args, found, folder):
@@ -154,20 +182,34 @@ def run_wmedia(args, source, seconds):
     with tempfile.TemporaryFile("w+", encoding="utf-8") as log:
         _, cpu, memory = process.timed(ours(args, source, args.bitrate[0]), log)
         log.seek(0)
-        spent = re.search(r"^seconds=(\S+)", log.read(), re.M)
-    return {"realtime": seconds / float(spent[1]), "cpu": cpu * 1000 / seconds, "memory": memory}
+        result = process.values(log.read())
+    # Next to a fast codec, reading the file would count too much.
+    spent = float(result["codec_seconds" if args.format == "opus" else "seconds"])
+    return {"realtime": seconds / spent, "cpu": cpu * 1000 / seconds, "memory": memory}
 
 
 def run_ffmpeg(args, source, seconds):
+    cmd = theirs(args, source, args.bitrate[0], "-benchmark", "-f", "null", "-")
     with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
-        _, cpu, memory = process.timed(theirs(args, source, args.bitrate[0], "-benchmark", "-f", "null", "-"), log)
-        log.seek(0)
-        # Like the time of our driver, this leaves out starting the process.
-        spent = re.search(r"\brtime=([0-9.]+)", log.read())
-    return {"realtime": seconds / float(spent[1]), "cpu": cpu * 1000 / seconds, "memory": memory}
+        if args.format == "opus":
+            spent, cpu, memory = threads.timed(cmd, log, f"enc0:0:{args.encoder}")
+        else:
+            _, cpu, memory = process.timed(cmd, log)
+            log.seek(0)
+            # Like the time of our driver, this leaves out starting the process.
+            spent = float(re.search(r"\brtime=([0-9.]+)", log.read())[1])
+    return {"realtime": seconds / spent, "cpu": cpu * 1000 / seconds, "memory": memory}
 
 
 SIDES = {records.OURS: run_wmedia, "ffmpeg": run_ffmpeg}
+
+
+def lengths(args, seconds):
+    """How often each run repeats the sound."""
+    if args.format == "opus":
+        return [math.ceil(LONG / seconds)]
+    # The difference of two lengths leaves out the time to start.
+    return [1, REPEAT]
 
 
 def speed(args, folder):
@@ -179,7 +221,7 @@ def speed(args, folder):
     data = b"".join(source.path.read_bytes() for source in found)
     sha = hashlib.sha256(data).hexdigest()
     runs = []
-    for count in (1, REPEAT):
+    for count in lengths(args, len(data) / FRAME / RATE):
         path = folder / f"{count}.f32"
         with path.open("wb") as file:
             for _ in range(count):
@@ -192,11 +234,13 @@ def speed(args, folder):
     samples = records.alternate({name: side(measure) for name, measure in SIDES.items()}, args.rounds)
     rows = []
     for name, taken in samples.items():
-        short, long = map(records.middle, zip(*taken, strict=True))
-        # The time to start weighs more for the faster program.
-        result = records.difference(short, long, [seconds for _, seconds in runs], speed="realtime")
+        result, *longer = map(records.middle, zip(*taken, strict=True))
+        if longer:
+            # The time to start weighs more for the faster program.
+            result = records.difference(result, *longer, [seconds for _, seconds in runs], speed="realtime")
         rows += RECORDS.rows(args, version, result, encoder=name, input_id=name_list, input_sha256=sha,
-                             bitrate=str(args.bitrate[0]), protocol=f"aac/{args.encoder}/stereo/{RATE}/x{REPEAT}")
+                             bitrate=str(args.bitrate[0]),
+                             protocol=f"{args.format}/{args.encoder}/stereo/{RATE}/x{count}")
     if args.save:
         RECORDS.append(args.results, rows)
     print(speed_table(rows))
@@ -216,14 +260,14 @@ def speed_table(rows):
 
 def noise(args, side, source, bitrate, folder):
     """What the ear model hears of the coding noise."""
-    stream, decoded = coded(args, side, source, bitrate, folder)
+    size, decoded = coded(args, side, source, bitrate, folder)
     line = run(args.ear, source.path, RATE, 2, decoded).stdout.splitlines()[1]
     # The path can contain commas.
     delay, *values = line.rsplit(",", len(NOISE) + 1)[1:]
-    if side == records.OURS and int(delay) != PRIMING:
-        raise ValueError(f"{source.name} at {bitrate} comes {delay} samples late instead of {PRIMING}")
-    kbps = stream.stat().st_size * 8 / source.seconds / 1000
-    stream.unlink()
+    priming = FORMATS[args.format].priming
+    if side == records.OURS and int(delay) != priming:
+        raise ValueError(f"{source.name} at {bitrate} comes {delay} samples late instead of {priming}")
+    kbps = size * 8 / source.seconds / 1000
     decoded.unlink()
     return {"kbps": kbps, **dict(zip(NOISE, map(float, values), strict=True))}
 
@@ -232,7 +276,7 @@ def quality(args, found, folder):
     version = records.versions(args)
     if not check(args, found, folder):
         raise ValueError("a wrong encoder cannot be scored")
-    protocol = f"aac/{args.encoder}/stereo/{RATE}/ear={corpus.digest(args.ear)}"
+    protocol = f"{args.format}/{args.encoder}/stereo/{RATE}/ear={corpus.digest(args.ear)}"
     jobs = [(side, source, bitrate) for bitrate in args.bitrate for source in found for side in SIDES]
     rows = []
     args.rounds = 1
@@ -293,7 +337,8 @@ def report(args):
         names = list(selection.clips("audio", args.manifest, args.split, names))
 
     def selected(row):
-        return (row["machine"] == machine
+        # The archive has only AAC and does not name it.
+        return (row["machine"] == machine and row.get("protocol", "aac").split("/")[0] == args.format
                 and (not names or row["input_id"] in names or set(row["input_id"].split("+")) == set(names))
                 and (not args.bitrate or int(row["bitrate"]) in args.bitrate))
 
@@ -319,8 +364,10 @@ def perform(args):
         raise ValueError("--file is for standalone local trials only")
     if "synthetic" in (args.input or ()) and (args.split or len(args.input) != 1):
         raise ValueError("use --input synthetic by itself")
-    if args.save and args.encoder != "aac":
-        raise ValueError("use FFmpeg's own AAC encoder to save records")
+    reference = FORMATS[args.format].reference
+    args.encoder = args.encoder or reference
+    if args.save and args.encoder != reference:
+        raise ValueError(f"use {reference} of FFmpeg to save records")
     if args.csv and args.action != "quality":
         raise ValueError("--csv applies to quality only")
     if args.csv and (args.csv.exists() or (args.save and args.csv.resolve() == args.results.resolve())):
@@ -334,20 +381,21 @@ def perform(args):
     with tempfile.TemporaryDirectory() as name:
         folder = Path(name)
         if args.action == "speed":
-            args.bitrate = args.bitrate or [SPEED_BITRATE]
+            args.bitrate = args.bitrate or [FORMATS[args.format].speed_bitrate]
             if len(args.bitrate) != 1:
                 raise ValueError("select one bitrate per speed run")
             return speed(args, folder)
-        args.bitrate = args.bitrate or list(BITRATES)
+        args.bitrate = args.bitrate or list(FORMATS[args.format].bitrates)
         return {"check": check, "quality": quality}[args.action](args, inputs(args, folder), folder)
 
 
-def main(argv, prog):
+def main(argv, prog, form):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     driver.options(parser, quality=True, raw=True)
+    parser.set_defaults(format=form)
     parser.add_argument("--file", type=Path, action="append", help="first 30 seconds of a local file, repeatable")
     parser.add_argument("--bitrate", type=int, action="append", help="bits/s, repeatable except for speed")
-    parser.add_argument("--encoder", default="aac", help="FFmpeg's AAC encoder")
+    parser.add_argument("--encoder", help=f"encoder of FFmpeg, by default {FORMATS[form].reference}")
     parser.add_argument("--ear", type=Path, default=process.binary("examples/audio_quality"))
     parser.add_argument("--jobs", type=int, default=max(1, process.available_cpus() // 2))
     parser.add_argument("--csv", type=Path, help="write the quality measurements here")

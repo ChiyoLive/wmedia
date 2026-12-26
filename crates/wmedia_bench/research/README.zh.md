@@ -11,6 +11,7 @@
 | 目录 | 内容 | 语言 |
 |---|---|---|
 | [audio/enc](audio/enc/) | 音频编码器，每种格式一篇笔记，以及[原始测量记录](audio/enc/results.csv) | 英文 |
+| [audio/dec](audio/dec/) | 音频解码器，每种格式一篇笔记 | 英文 |
 | [mux](mux/) | MP4 和 FLV 封装器，以及[原始测量记录](mux/results.csv) | 英文 |
 | [video/dec](video/dec/) | 视频解码器，每种格式一篇笔记，以及[原始测量记录](video/dec/results.csv) | 英文 |
 | [video/enc/protocols](video/enc/protocols/) | 怎么测、怎样算通过 | 英文 |
@@ -22,6 +23,8 @@
 ### 音频
 
 - [AAC](audio/enc/aac.md)：和其他编码器比较噪声与速度，以及哪些做法有效
+- [Opus 编码器](audio/enc/opus.md)：和 libopus 比较噪声与速度，以及码率分配的影响
+- [Opus 解码器](audio/dec/opus.md)：和 libopus 比较速度，以及测试向量、丢包和损坏数据
 
 ### 封装器
 

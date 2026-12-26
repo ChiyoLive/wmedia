@@ -13,7 +13,9 @@ COMPONENTS = {
     "video dec h265": ("video/dec", "decode"),
     "video dec vp9": ("video/dec", "decode"),
     "video dec av1": ("video/dec", "decode"),
-    "audio enc aac": ("audio/enc", "aac"),
+    "audio enc aac": ("audio/enc", "encode"),
+    "audio enc opus": ("audio/enc", "encode"),
+    "audio dec opus": ("audio/dec", "decode"),
     "mux mp4": ("mux", "mux"),
     "mux fmp4": ("mux", "mux"),
     "mux flv": ("mux", "mux"),
@@ -39,7 +41,8 @@ def main(argv):
     prog = " ".join(("bench.py", *prefix))
     import cpu_load
     try:
-        if name in ("decode", "mux"):
+        # One driver for several formats has to know which.
+        if directory != "video/enc":
             component.main(argv, prog, prefix[-1])
         else:
             component.main(argv, prog)

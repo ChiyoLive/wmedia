@@ -24,6 +24,8 @@ Changes that break commands, file formats or measuring rules of this harness. It
 - New option `--tracks N` of `mux mp4`, `mux fmp4` and `wmedia_bench mux` for several sound tracks, and the column `tracks` in the results of the muxers. Archived results count as one track. A log line of the driver is `audio,PTS,TRACK`.
 - New metrics `memory_recording` and `finish` for the muxers, and the option `--abandon` of `wmedia_bench mux`. `memory` is still the peak of the whole run.
 - New option `--journal keep|release` of `mux mp4` with the column `index` and the metric `journal`, and the options `--journal FILE` and `--index` of `wmedia_bench mux`.
+- New components `audio enc opus` and `audio dec opus` with the commands `wmedia_bench enc opus` and `dec opus`, and the codec `opus` in `av.dec.csv` with 12 streams. `streams.py` reads tar.gz archives and keeps the right output of sound streams. New provider `opus`. The speed of Opus counts only the codec, which FFmpeg's side shows by the CPU time of its thread, so it needs Windows or Linux.
+- `tools/audio/enc/aac.py` is now `encode.py` for all sound encoders. The rules and records of AAC stay the same. `wmedia_bench enc aac run` also prints `codec_seconds`.
 - `streams.py` takes an MD5 file as the right output of a stream. New provider `itu-hevc` and new value `picture_size` of `needs`.
 
 ## 2026-12-26

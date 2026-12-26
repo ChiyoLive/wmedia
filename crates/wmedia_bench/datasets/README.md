@@ -61,12 +61,12 @@ The 85 locked clips cover 62 distinct content IDs. There are 74 clips with pictu
 
 ## Encoded streams
 
-[`av.dec.csv`](av.dec.csv) lists the inputs of decoder tests, so far only video. [`av.dec.lock.csv`](av.dec.lock.csv) is its lock. The downloads are in `sources/` of the same cache, the prepared streams in `streams/<stream_sha256>.<codec>`.
+[`av.dec.csv`](av.dec.csv) lists the inputs of decoder tests. [`av.dec.lock.csv`](av.dec.lock.csv) is its lock. The downloads are in `sources/` of the same cache, the prepared streams in `streams/<stream_sha256>.<codec>`. For sound the right output is there too, as `<output_sha256>.s16`.
 
 ```sh
 S=crates/wmedia_bench/tools/common/streams.py
 python3 "$S" check                            # compare both tables, works offline
-python3 "$S" sync                             # prepare all streams. Downloads 5.2 GB
+python3 "$S" sync                             # prepare all streams. Downloads 5.3 GB
 python3 "$S" sync --set conformance --stream AUD_MW_E
 python3 "$S" sync --codec h265                 # only one format, 0.8 GB
 ```
@@ -77,6 +77,7 @@ python3 "$S" sync --codec h265                 # only one format, 0.8 GB
 | `conformance`, `h265` | All 147 streams of the first version of the ITU-T H.265.1 suite, in the profiles Main and Main 10 | What FFmpeg decodes, confirmed by the MD5 of the suite |
 | `conformance`, `vp9` | 314 streams from the test data of libvpx, in all profiles | What FFmpeg decodes, confirmed by the MD5 of each picture |
 | `conformance`, `av1` | 242 streams from the test data of libaom, in the profile Main | The same |
+| `conformance`, `opus` | The 12 [test vectors](https://opus-codec.org/testvectors/) of RFC 8251, 330 seconds in total. They cover all modes, bandwidths and frame lengths, and are also timed | The samples of the suite. A sample may differ by one step of 16 bits, because decoders calculate with floating-point numbers |
 | `speed`, `h264` | Five 1080p streams, 480 pictures each: animation, camera at 10 and 40 Mbps, and two games | What FFmpeg decodes |
 | `speed`, `h265` | Three streams of the same camera clip, 480 pictures each: 1080p with 8 bits at 10 Mbps, 1080p with 10 bits at 40 Mbps, and 4K with 10 bits at 120 Mbps | What FFmpeg decodes |
 | `speed`, `vp9` | One camera stream, 263 pictures: 1080p with 8 bits at 41 Mbps | What FFmpeg decodes |
@@ -90,19 +91,19 @@ The fields of the recipe:
 |---|---|
 | `stream_id` | Unique name. The conformance streams keep the names of the suite |
 | `set` | `conformance` tests correctness. `speed` is also timed |
-| `codec` | `h264`, `h265`, `vp9` or `av1`. The last two are stored as IVF files. It also tells pictures from sound |
+| `codec` | `h264`, `h265`, `vp9`, `av1` or `opus`. VP9 and AV1 are stored as IVF files, and Opus in the form of its suite, with the length and the final range coder state before each packet. It also tells pictures from sound |
 | `needs` | A feature that a decoder may lack, such as `picture_size` for sizes that GPUs do not take. It must then refuse the stream. All other streams must decode exactly |
 | `provider`, `source_id`, `format_id`, `license` | The source, as for the [clips](#maintain-the-recipe) |
-| `members` | Only for a zip archive. The file name of the stream inside, then after a vertical bar that of the right output, if there is one. It has the pictures, or their MD5 as text |
+| `members` | Only for a zip or tar.gz archive. The file name of the stream inside, then after a vertical bar that of the right output, if there is one. It has the pictures, or their MD5 as text |
 | `start_time_ms`, `frame_count` | Only to use a part of the source. The part starts at the last keyframe at or before this time and has this many pictures. Packets are copied, never encoded again |
 
 The size, profile and pixel format are not in the table, because the stream itself tells them. `process` measures the other fields of the lock:
 
 | Generated fields | Calculation |
 |---|---|
-| `frames` | Pictures that ffprobe decodes. Blank if FFmpeg does not support the stream either |
+| `frames` | Pictures that ffprobe decodes, for sound the samples per channel of the right output. Blank if FFmpeg does not support the stream either |
 | `stream_sha256` | SHA-256 of the prepared stream |
-| `output_sha256` | SHA-256 of what a right decoder returns, for video the visible planes of all pictures in output order. It never comes from our own decoder. If the suite has only an MD5, FFmpeg decodes the stream, and `process` fails unless the MD5 of its pictures is that of the suite. Blank where the suite has no pictures, which is allowed only together with `needs` |
+| `output_sha256` | SHA-256 of what a right decoder returns, for video the visible planes of all pictures in output order, for sound stereo with 16 bits. It never comes from our own decoder. If the suite has only an MD5, FFmpeg decodes the stream, and `process` fails unless the MD5 of its pictures is that of the suite. Blank where the suite has no pictures, which is allowed only together with `needs` |
 
 To add a stream, write its row and run `process --stream NAME`. It needs FFmpeg and ffprobe and leaves the other rows of the lock as they are. New formats use the same tables with another `codec`.
 
@@ -235,6 +236,7 @@ Choose `original` for confirmed uncompressed originals, `lossless` for verified 
 | itu | Archive of the [H.264.1 suite](https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/) such as `AVCv1/AUD_MW_E.zip`. For streams |
 | blender | Path on [download.blender.org](https://download.blender.org/) below `demo/movies/`. For streams |
 | libvpx, libaom | File in the test data of the project. The list of MD5 values next to it is downloaded too. For streams |
+| opus | Archive with the [Opus test vectors](https://opus-codec.org/testvectors/), `opus_testvectors-rfc8251.tar.gz`. For streams |
 | jellyfin-test | File in the [Jellyfin test videos](https://repo.jellyfin.org/test-videos/). For streams |
 | jellyfin | File in the [Jellyfish mirror](https://repo.jellyfin.org/archive/jellyfish/media/) such as `jellyfish-40-mbps-hd-h264.mkv`. For streams |
 

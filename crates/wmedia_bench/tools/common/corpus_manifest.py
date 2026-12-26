@@ -45,6 +45,7 @@ SOURCES = {
     "jellyfin-test": r"(?:SDR|HDR/HDR10)/[A-Z0-9]+/[A-Za-z0-9 ]+\.mp4",
     "libvpx": r"vp9[0-3]-2-[A-Za-z0-9_-]+\.(?:webm|ivf)(?:\.md5)?",
     "libaom": r"av1-1-[A-Za-z0-9_-]+\.(?:ivf|mkv)(?:\.md5)?",
+    "opus": r"[a-z0-9_-]+\.tar\.gz",
 }
 FOLDERS = {
     "aom": "https://media.xiph.org/video/aomctc/test_set/",
@@ -56,6 +57,7 @@ FOLDERS = {
     "jellyfin-test": "https://repo.jellyfin.org/test-videos/",
     "libvpx": "https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/",
     "libaom": "https://storage.googleapis.com/aom-test-data/",
+    "opus": "https://opus-codec.org/static/testvectors/",
 }
 VCSL_COMMIT = "c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e"
 
