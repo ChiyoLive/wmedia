@@ -1,7 +1,7 @@
 //! Submission of pictures through Direct3D 11.
 use super::{
     Error, Request,
-    surface::{Fence, Picture, Report, Slot},
+    surface::{Fence, Picture, Report, Slot, pixel_format},
 };
 use crate::d3d::{self, Event, Texture, failed};
 use std::{sync::Arc, time::Duration};
@@ -23,9 +23,10 @@ use windows::{
         },
         Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC},
     },
+    Win32::Media::MediaFoundation::D3D12_VIDEO_DECODE_PROFILE_H264,
     core::{GUID, HRESULT, Interface as _},
 };
-use wmedia_core::Listener;
+use wmedia_core::{Listener, PixelFormat};
 
 /// DXVA_NoEncrypt.
 const CLEAR: GUID = GUID::from_u128(0x1b81bed0_a0c7_11d3_b984_00c04f2e73c5);
@@ -51,6 +52,13 @@ pub(crate) fn support(
 ) -> Result<D3D11_VIDEO_DECODER_CONFIG, Error> {
     let video: ID3D11VideoDevice = device.cast().map_err(|_| Error::NoDecoder)?;
     let desc = description(profile, format, size);
+    // The driver reads the slice headers itself. H.264 has another number for
+    // this, because it also has a form where the application reads them.
+    let raw = if profile == D3D12_VIDEO_DECODE_PROFILE_H264 {
+        2
+    } else {
+        1
+    };
     // SAFETY: the device is live, and all inputs and outputs are valid.
     unsafe {
         let known = video.CheckVideoDecoderFormat(&profile, format);
@@ -63,8 +71,7 @@ pub(crate) fn support(
             video
                 .GetVideoDecoderConfig(&desc, index, &mut config)
                 .map_err(failed("GetVideoDecoderConfig"))?;
-            // The driver reads the slice headers itself.
-            if config.ConfigBitstreamRaw == 2 && config.guidConfigBitstreamEncryption == CLEAR {
+            if config.ConfigBitstreamRaw == raw && config.guidConfigBitstreamEncryption == CLEAR {
                 return Ok(config);
             }
         }
@@ -76,6 +83,7 @@ pub(crate) fn support(
 struct Stage {
     decoder: ID3D11VideoDecoder,
     textures: ID3D11Texture2D,
+    format: PixelFormat,
     views: Vec<ID3D11VideoDecoderOutputView>,
 }
 
@@ -172,6 +180,7 @@ impl Engine {
             self.stage = Some(Stage {
                 decoder,
                 textures,
+                format: pixel_format(format),
                 views,
             });
         }
@@ -190,6 +199,7 @@ impl Engine {
                 texture: stage.textures.clone(),
                 subresource: slot.index as u32,
             },
+            format: stage.format,
             // References are named after their place in the array.
             entry: slot.index as u8,
             slot: Arc::new(slot),

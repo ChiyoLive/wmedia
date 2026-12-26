@@ -6,9 +6,22 @@ use std::{
 };
 use windows::Win32::{
     Foundation::HANDLE,
-    Graphics::{Direct3D11::ID3D11Fence, Direct3D12::ID3D12Fence},
+    Graphics::{
+        Direct3D11::ID3D11Fence,
+        Direct3D12::ID3D12Fence,
+        Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_P010},
+    },
 };
-use wmedia_core::Listener;
+use wmedia_core::{Listener, PixelFormat};
+
+/// What the application calls the format of a texture.
+pub(crate) fn pixel_format(format: DXGI_FORMAT) -> PixelFormat {
+    if format == DXGI_FORMAT_P010 {
+        PixelFormat::P010
+    } else {
+        PixelFormat::Nv12
+    }
+}
 
 /// Slots for textures that nothing uses.
 pub(crate) struct Pool {
@@ -110,6 +123,7 @@ impl Fence {
 /// A picture that the device decodes or has decoded.
 pub(crate) struct Picture {
     pub texture: Texture,
+    pub format: PixelFormat,
     pub slot: Arc<Slot>,
     /// Name of the picture in the parameters of later ones.
     pub entry: u8,
@@ -133,6 +147,7 @@ impl Picture {
     pub fn again(&self) -> Self {
         Self {
             texture: self.texture.clone(),
+            format: self.format,
             slot: self.slot.clone(),
             entry: self.entry,
             fence: self.fence.clone(),

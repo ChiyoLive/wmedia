@@ -14,7 +14,7 @@ CLI = Path(__file__).resolve().parents[1] / "bench.py"
 
 class SelectionTests(unittest.TestCase):
     def test_all_measurements_require_a_selection(self):
-        for command in ("video enc h264 speed", "video dec h264 check", "audio enc aac speed", "mux mp4 speed",
+        for command in ("video enc h264 speed", "video dec h264 check", "video dec h265 check", "audio enc aac speed", "mux mp4 speed",
                         "mux fmp4 check", "mux flv speed", "video enc h264 quality", "audio enc aac quality",
                         "video enc h264 screen --mode zero --output nowhere",
                         "video enc h264 accept --mode recording --output nowhere"):
@@ -45,6 +45,11 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(list(selection.encoded(Namespace(input=["bunny-60"], set="speed"))), ["bunny-60"])
         with self.assertRaisesRegex(ValueError, "unmatched"):
             selection.encoded(Namespace(input=["bunny-60"], set="conformance"))
+        # Each component takes only its own format.
+        h265 = Namespace(input=["jellyfish-h265-10m"], set=None)
+        self.assertEqual(list(selection.encoded(h265, codec="h265")), h265.input)
+        with self.assertRaisesRegex(ValueError, "unmatched"):
+            selection.encoded(h265)
 
     def test_only_selected_stream_is_checked_before_timing(self):
         with TemporaryDirectory() as tmp:

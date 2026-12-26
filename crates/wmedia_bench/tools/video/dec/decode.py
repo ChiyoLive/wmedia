@@ -27,6 +27,8 @@ RECORDS = records.Records("decoder", ("decoder", "backend", "version", "stream_i
 # What FFmpeg calls the same way to decode. Its pictures stay on the GPU like ours.
 FFMPEG = {"software": [], **{name: ["-hwaccel", name + "va", "-hwaccel_output_format", name]
                              for name in ("d3d12", "d3d11")}}
+# What we have no software decoder for.
+GPU_ONLY = ("h265",)
 # How often the longer of two runs decodes the same stream in a row.
 REPEAT = 5
 # Packets per second of a live source, and the threads that software has for it.
@@ -187,7 +189,7 @@ def measure(args, version, row, threads):
             result |= cpu_load.alone(cpu, lambda: download(args, row, threads))
         rows += RECORDS.rows(args, version, result, decoder=decoder, backend=args.backend, stream_id=row["stream_id"],
                              stream_sha256=row["stream_sha256"], threads=str(threads),
-                             protocol=f"h264/decode/x{1 if single else REPEAT}/{LIVE_FPS}Hz")
+                             protocol=f"{row['codec']}/decode/x{1 if single else REPEAT}/{LIVE_FPS}Hz")
     return rows
 
 
@@ -247,8 +249,16 @@ def describe(point):
 def report(args, rows):
     """Each backend next to its own last record."""
     machine = args.machine or process.machine()
+    locked = streams.pinned()
+
+    def codec(row):
+        # The archive does not name it. Streams that have left the lock were all H.264.
+        if "protocol" in row:
+            return row["protocol"].split("/")[0]
+        return locked.get(row["stream_id"], {"codec": "h264"})["codec"]
+
     def wanted(row):
-        return ((rows is None or row["stream_id"] in rows)
+        return (codec(row) == args.codec and (rows is None or row["stream_id"] in rows)
                 and (not args.backend or row["backend"] == args.backend)
                 and (not args.threads or int(row["threads"]) in args.threads))
 
@@ -276,19 +286,24 @@ def perform(args):
     if args.damage is not None and args.action != "check":
         raise ValueError("damage injection is only for check")
     if args.action == "report":
-        return report(args, selection.stream_filter(args))
+        return report(args, selection.stream_filter(args, codec=args.codec))
+    if not args.backend and args.codec in GPU_ONLY:
+        raise ValueError(f"only GPUs decode {args.codec}, so choose a --backend")
     args.backend = args.backend or "software"
     default = "1" if args.backend != "software" else "1,4,8,all" if args.action == "speed" else "1,4"
     args.threads = args.threads or thread_counts(default)
     if args.backend != "software" and args.threads != [1]:
         raise ValueError("a GPU decodes without threads")
-    return {"check": check, "speed": speed}[args.action](args, selection.checked_streams(args))
+    return {"check": check, "speed": speed}[args.action](args, selection.checked_streams(args, codec=args.codec))
 
 
-def main(argv, prog):
+def main(argv, prog, codec):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     driver.options(parser, encoded=True)
-    parser.add_argument("--backend", choices=FFMPEG, help="default software, reports include all backends")
+    parser.set_defaults(codec=codec)
+    backends = [name for name in FFMPEG if name != "software" or codec not in GPU_ONLY]
+    default = "default software" if "software" in backends else "required to measure"
+    parser.add_argument("--backend", choices=backends, help=f"{default}, reports include all backends")
     parser.add_argument("--threads", type=thread_counts, help="for example 1,4,8,all. Only for software")
     parser.add_argument("--damage", type=int, metavar="SEED", help="check damaged streams with this seed")
     driver.run(parser, RESULTS, perform, argv)

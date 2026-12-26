@@ -9,8 +9,8 @@ use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
+use wmedia_core::decode::Decoded;
 use wmedia_core::{AnyFrame, Bytes, Frame, PixelFormat, SharedPlane, Yuv420p};
-use wmedia_h264::decode::Decoded;
 
 /// Size of a picture in macroblocks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

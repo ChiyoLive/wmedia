@@ -15,6 +15,8 @@ pub use wmedia_h264 as h264;
 pub use wmedia_h264_dec as h264_dec;
 #[cfg(feature = "h264_enc")]
 pub use wmedia_h264_enc as h264_enc;
+#[cfg(feature = "h265")]
+pub use wmedia_h265 as h265;
 #[cfg(feature = "hw")]
 pub use wmedia_hw as hw;
 #[cfg(feature = "scale")]

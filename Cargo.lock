@@ -682,6 +682,7 @@ dependencies = [
  "wmedia_h264",
  "wmedia_h264_dec",
  "wmedia_h264_enc",
+ "wmedia_h265",
  "wmedia_hw",
  "wmedia_scale",
 ]
@@ -717,6 +718,7 @@ dependencies = [
  "wmedia_h264",
  "wmedia_h264_dec",
  "wmedia_h264_enc",
+ "wmedia_h265",
  "wmedia_hw",
 ]
 
@@ -786,6 +788,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wmedia_h265"
+version = "0.1.0"
+dependencies = [
+ "wmedia_core",
+ "wmedia_h264",
+]
+
+[[package]]
 name = "wmedia_hw"
 version = "0.1.0"
 dependencies = [
@@ -795,6 +805,7 @@ dependencies = [
  "wmedia_h264",
  "wmedia_h264_dec",
  "wmedia_h264_enc",
+ "wmedia_h265",
 ]
 
 [[package]]

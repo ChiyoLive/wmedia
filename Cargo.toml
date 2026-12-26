@@ -15,6 +15,7 @@ wmedia_dsp = { version = "0.1.0", path = "crates/wmedia_dsp" }
 wmedia_h264 = { version = "0.1.0", path = "crates/wmedia_h264" }
 wmedia_h264_enc = { version = "0.1.0", path = "crates/wmedia_h264_enc" }
 wmedia_h264_dec = { version = "0.1.0", path = "crates/wmedia_h264_dec" }
+wmedia_h265 = { version = "0.1.0", path = "crates/wmedia_h265" }
 wmedia_format = { version = "0.1.0", path = "crates/wmedia_format" }
 wmedia_scale = { version = "0.1.0", path = "crates/wmedia_scale" }
 wmedia_aac = { version = "0.1.0", path = "crates/wmedia_aac" }

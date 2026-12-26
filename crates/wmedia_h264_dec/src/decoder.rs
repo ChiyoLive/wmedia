@@ -6,10 +6,11 @@ use crate::{
     slice::{Scales, Slice},
 };
 use std::{sync::Arc, time::Duration};
+use wmedia_core::decode::{Backend as _, Outcome};
 use wmedia_dsp::h264::{BlockFns, DspFns};
 use wmedia_h264::{
     Pps, Sps,
-    decode::{self, Backend, Outcome},
+    decode::{self, Backend},
 };
 
 pub(crate) struct Software {
@@ -64,9 +65,6 @@ fn layout(sps: &Sps) -> Layout {
 }
 
 impl Backend for Software {
-    type Picture = Arc<Picture>;
-    type Error = Error;
-
     fn fits(&self, sps: &Sps) -> bool {
         layout(sps) == self.pool.layout()
     }
@@ -90,6 +88,11 @@ impl Backend for Software {
         self.data.push(data);
         Ok(true)
     }
+}
+
+impl wmedia_core::decode::Backend for Software {
+    type Picture = Arc<Picture>;
+    type Error = Error;
 
     fn submit(&mut self) -> Result<Arc<Picture>, Error> {
         let (planes, motion) = self.pool.take();

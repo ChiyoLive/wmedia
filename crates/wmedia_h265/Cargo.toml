@@ -1,0 +1,13 @@
+[package]
+name = "wmedia_h265"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "H.265 bitstream syntax, parameter sets, framing and reference pictures. Decoding lives in separate crates."
+
+[lints]
+workspace = true
+
+[dependencies]
+wmedia_core.workspace = true
+wmedia_h264.workspace = true

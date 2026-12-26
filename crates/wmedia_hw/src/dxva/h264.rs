@@ -2,7 +2,11 @@
 //!
 //! Direct3D 11 and 12 take the same three structures of `dxva.h`. They have no
 //! padding, so they are written field by field.
-use super::{DEPTH, Device, Engine, Error, Request, surface::Picture};
+use super::{
+    DEPTH, Device, Engine, Error, Request,
+    data::{Fields, Slices},
+    surface::Picture,
+};
 use std::{sync::Arc, time::Duration};
 use windows::{
     Win32::{
@@ -11,9 +15,10 @@ use windows::{
     },
     core::GUID,
 };
+use wmedia_core::decode::{Backend as _, Outcome};
 use wmedia_h264::{
     Feature, Kept, PictureOrder, Pps, ScalingMatrices, SliceHeader, SliceKind, Sps, WeightedB,
-    decode::{Backend, Outcome, Slice, Start},
+    decode::{Backend, Slice, Start},
 };
 
 pub(crate) const PROFILE: GUID = D3D12_VIDEO_DECODE_PROFILE_H264;
@@ -77,9 +82,7 @@ pub(crate) struct Hardware {
     frames: usize,
     shape: Option<Shape>,
     current: Option<Current>,
-    // Slices of the current picture, as DXVA_Slice_H264_Short.
-    slices: Vec<u8>,
-    bitstream: Vec<u8>,
+    slices: Slices,
     intra: bool,
     complete: bool,
     missing: bool,
@@ -96,8 +99,7 @@ impl Hardware {
             frames,
             shape: None,
             current: None,
-            slices: Vec::new(),
-            bitstream: Vec::new(),
+            slices: Slices::default(),
             intra: true,
             complete: true,
             missing: false,
@@ -114,7 +116,6 @@ impl Hardware {
     fn clear(&mut self) {
         self.current = None;
         self.slices.clear();
-        self.bitstream.clear();
         self.used.clear();
         (self.intra, self.complete) = (true, true);
         (self.missing, self.unknown) = (false, false);
@@ -138,14 +139,7 @@ impl Hardware {
         let matrices = ScalingMatrices::new(&current.sps, &current.pps);
         let mut lists = matrices.four.concat();
         lists.extend(matrices.eight.concat());
-        // The end is padded with zeros, which count as part of the last slice.
-        let padding = self.bitstream.len().next_multiple_of(128) - self.bitstream.len();
-        self.bitstream.resize(self.bitstream.len() + padding, 0);
-        let at = self.slices.len() - SLICE_BYTES + 4;
-        let mut size = [0; 4];
-        size.copy_from_slice(&self.slices[at..at + 4]);
-        let size = u32::from_le_bytes(size) + padding as u32;
-        self.slices[at..at + 4].copy_from_slice(&size.to_le_bytes());
+        self.slices.pad();
         let references: Vec<_> = references
             .iter()
             .map(|r| (r.picture.entry, &*r.picture))
@@ -156,8 +150,8 @@ impl Hardware {
                 references: &references,
                 parameters: &parameters,
                 matrices: &lists,
-                slices: &self.slices,
-                bitstream: &self.bitstream,
+                slices: &self.slices.control,
+                bitstream: &self.slices.bitstream,
             },
         )?;
         picture.lost = !self.complete;
@@ -169,9 +163,6 @@ impl Hardware {
 }
 
 impl Backend for Hardware {
-    type Picture = Arc<Picture>;
-    type Error = Error;
-
     fn fits(&self, sps: &Sps) -> bool {
         self.shape == Some(Shape::new(sps))
     }
@@ -190,14 +181,6 @@ impl Backend for Hardware {
         Ok(())
     }
 
-    fn has_room(&self) -> bool {
-        self.shape.is_none() || self.engine.pool.has_room()
-    }
-
-    fn wait_for_room(&self, limit: Duration) -> bool {
-        self.engine.pool.wait(limit)
-    }
-
     fn start(&mut self, start: Start<'_, Arc<Picture>>) -> Result<(), Error> {
         self.clear();
         require(start.pps)?;
@@ -212,18 +195,10 @@ impl Backend for Hardware {
     }
 
     fn slice(&mut self, slice: Slice<'_, Arc<Picture>>) -> Result<bool, Error> {
-        const START_CODE: [u8; 3] = [0, 0, 1];
         if self.slices.is_empty() {
             self.complete = slice.header.first_mb == 0;
         }
-        let first = self.bitstream.len() as u32;
-        let size = (START_CODE.len() + slice.unit.len()) as u32;
-        self.slices.extend(first.to_le_bytes());
-        self.slices.extend(size.to_le_bytes());
-        // The buffer has the whole slice.
-        self.slices.extend(0u16.to_le_bytes());
-        self.bitstream.extend(START_CODE);
-        self.bitstream.extend(slice.unit);
+        self.slices.push(slice.unit);
         self.intra &= slice.header.kind == SliceKind::I;
         // Streams that leave out numbers on purpose do not use the gaps.
         let kept = match &self.current {
@@ -238,6 +213,19 @@ impl Backend for Hardware {
             }
         }
         Ok(true)
+    }
+}
+
+impl wmedia_core::decode::Backend for Hardware {
+    type Picture = Arc<Picture>;
+    type Error = Error;
+
+    fn has_room(&self) -> bool {
+        self.shape.is_none() || self.engine.pool.has_room()
+    }
+
+    fn wait_for_room(&self, limit: Duration) -> bool {
+        self.engine.pool.wait(limit)
     }
 
     fn submit(&mut self) -> Result<Arc<Picture>, Error> {
@@ -271,31 +259,6 @@ impl Backend for Hardware {
             unknown: picture.unknown,
             used: picture.used.clone(),
         }
-    }
-}
-
-/// Size of DXVA_Slice_H264_Short.
-const SLICE_BYTES: usize = 10;
-
-/// Little-endian fields without padding.
-#[derive(Default)]
-struct Fields(Vec<u8>);
-
-impl Fields {
-    fn u8(&mut self, value: u8) {
-        self.0.push(value);
-    }
-    fn i8(&mut self, value: i8) {
-        self.0.push(value as u8);
-    }
-    fn u16(&mut self, value: u16) {
-        self.0.extend(value.to_le_bytes());
-    }
-    fn u32(&mut self, value: u32) {
-        self.0.extend(value.to_le_bytes());
-    }
-    fn i32(&mut self, value: i32) {
-        self.0.extend(value.to_le_bytes());
     }
 }
 

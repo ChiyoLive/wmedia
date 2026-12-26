@@ -26,7 +26,8 @@ Use the `bench` function above for the examples below. The runner verifies the s
 | Component | Input | Actions |
 |---|---|---|
 | `video enc h264` | Video from `av.enc.csv`, or H.264 streams for NVENC | `check`, `speed`, `quality`, `report`, [product runs and diagnostics](#compare-against-the-reference-encoders) |
-| `video dec h264` | Streams from `av.dec.csv` | `check`, `speed`, `report` |
+| `video dec h264` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
+| `video dec h265` | H.265 streams from `av.dec.csv`, only with `--backend d3d12` or `d3d11` | `check`, `speed`, `report` |
 | `audio enc aac` | Audio from `av.enc.csv`, `--input synthetic`, or an unsaved local file | `check`, `speed`, `quality`, `report` |
 | `mux mp4`, `mux fmp4`, `mux flv` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
 
@@ -76,6 +77,8 @@ bench video dec h264 speed --input bunny-60 --threads 1,8 --save
 bench video dec h264 report --threads 8
 # On a Windows machine with the appropriate device
 bench video dec h264 speed --input bunny-60 --backend d3d12 --save
+bench video dec h265 check --set conformance --backend d3d12
+bench video dec h265 speed --set speed --backend d3d12 --save
 ```
 
 - **Correctness comes first.** `speed` starts with `check` and stops if a sample is wrong. A stream with a feature outside our decoder must be refused by name.
@@ -83,6 +86,7 @@ bench video dec h264 speed --input bunny-60 --backend d3d12 --save
 - **The goal is 90% of FFmpeg's speed**, as for the encoders. It does not block a change yet.
 - **Starting does not count.** Each round decodes a stream once and five times in a row. `fps` and `cpu` come from the difference between the two. With many threads a stream takes half a second, so the start would move the ratio by up to ten points, and on a GPU creating a decoder takes as long as many pictures. Only one software thread decodes each stream just once. That takes seconds, so the start hardly matters.
 - **Other programs.** A run counts only while they use less than one core in eight. The tool waits for that, repeats a disturbed run without looking at its speed, and gives up after ten in a row. With `--save` each finished point is kept. Choose the missing ones with `--input` and `--threads`.
+- **Formats.** Each format is a component of its own with its own reports. H.265 has no decoder in software, so `check` and `speed` require a `--backend`.
 - **On a GPU** the pictures of both programs stay in its memory. The goal is the same speed, because both wait for the same hardware.
 - **Records.** The [decoder archive](research/video/dec/results.csv) retains earlier measurements. Use `--save` for a new measurement series.
 
@@ -97,7 +101,7 @@ bench video dec h264 speed --input bunny-60 --backend d3d12 --save
 | `download_p50`, `download_p95` | Only on a GPU: time to copy a picture to memory, for a program that needs it there. Measured in a run of its own with 60 packets per second. Compare it with earlier records |
 | `first_frame` | From opening our decoder to receiving the first picture. The device is there before. FFmpeg has no such number, so compare it with earlier records |
 
-If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.yuv` names the first wrong sample.
+If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.yuv` names the first wrong sample. `dec h265` does it for the other format. Pictures with 10 bits are `yuv420p10le`.
 
 ## Follow the encoders
 
