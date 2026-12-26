@@ -316,6 +316,8 @@ impl Band {
         self.work.current.high
     }
 
+    const SCROLL_COST_PERCENT: u8 = 40;
+
     // Search in reverse. The current input is a continuous plane. The
     // central strip of the last filtered anchor can be read as one band,
     // even when independent slices have different heights.
@@ -341,7 +343,7 @@ impl Band {
         let policy = crate::tuning::ScrollSearch {
             distance: margin as u16,
             min_change: 5,
-            max_cost_percent: 40,
+            max_cost_percent: Self::SCROLL_COST_PERCENT,
             ..Default::default()
         };
         // Ignore small motion in reach of the ordinary strip search.
@@ -354,15 +356,46 @@ impl Band {
         )
     }
 
+    // A diagonal pan can resemble a vertical shift within one narrow
+    // band. Before replacing a nonzero pan, check the winning shift
+    // across the full overlap. Read only visible, committed rows.
+    fn supports_scroll(bands: &[Self], input: &FrameRef<'_, Yuv420p>, delta: i32) -> bool {
+        let current = input.plane(0).expect("I420 luma");
+        let width = input.size().width.get() as usize;
+        let overlap = input.size().height.get() as usize - delta.unsigned_abs() as usize;
+        let first = delta.max(0) as usize;
+        let shifted = (-delta).max(0) as usize;
+        let mut still = 0u32;
+        let mut moved = 0u32;
+        for i in 0..16 {
+            let row = (2 * i + 1) * overlap / 32;
+            let y = first + row;
+            let band = &bands[bands.partition_point(|b| b.work.layout.top <= y) - 1];
+            let (anchor, _) = band.anchor_luma();
+            let offset = (y - band.work.layout.top) * anchor.stride;
+            let other = shifted + row;
+            for j in 0..8 {
+                let x = (j * 16 + (i * 7 + j * 3) % 16) * width / 128;
+                let sample = anchor.data[offset + x];
+                still += u32::from(sample.abs_diff(current.data[y * current.stride + x]));
+                moved += u32::from(sample.abs_diff(current.data[other * current.stride + x]));
+            }
+        }
+        moved * 100 < still * u32::from(Self::SCROLL_COST_PERCENT)
+    }
+
     pub fn scroll(bands: &mut [Self], input: &FrameRef<'_, Yuv420p>, pan: PanEstimate) -> [i32; 2] {
         // During a fast scroll a similar texture can win the short vertical
         // range of the pan search. Keep a pan that halves the error. A
         // weaker one yields only to a scroll saving more than 60%.
-        let delta = if pan.savings < 512 {
+        let mut delta = if pan.savings < 512 {
             Self::vertical_shift(bands, input)
         } else {
             0
         };
+        if delta != 0 && pan.shift != [0; 2] && !Self::supports_scroll(bands, input, delta) {
+            delta = 0;
+        }
         // An earlier rejected attempt may have left extended margins on
         // the same anchor. Rebuild them from the committed pixels only.
         // Even a short shift can cross more than one thin band.
@@ -1076,7 +1109,7 @@ fn archive_rotates_the_oldest_buffer_back_to_work_space() {
 
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
-fn vertical_scroll_uses_only_committed_rows_and_defers_to_an_existing_pan() {
+fn vertical_scroll_uses_committed_rows_and_checks_competing_pans() {
     use crate::{EncodingMode, H264Config, H264Encoder, RateControl};
     use wmedia_core::{Encoder, FramePool, Output, Session, TimeBase};
 
@@ -1131,6 +1164,26 @@ fn vertical_scroll_uses_only_committed_rows_and_defers_to_an_existing_pan() {
         assert!(enc.bands.iter().all(|b| b.reference.scroll_reach == 0));
         assert_eq!(luma(&enc.bands), reference);
     }
+    // Only the central slice moved. The local match must not replace
+    // a competing pan when the rest of the image contradicts it.
+    let mut image = pool.try_acquire().unwrap();
+    let (data, stride) = image.plane_mut(0).unwrap();
+    let centre = &enc.bands[enc.bands.partition_point(|b| b.work.layout.top <= 159) - 1];
+    let top = centre.work.layout.top;
+    let rows = top..top + centre.anchor_luma().1;
+    for (y, row) in data.chunks_mut(stride).take(318).enumerate() {
+        let source = if rows.contains(&(y + 31)) { y + 31 } else { y };
+        row[..162].copy_from_slice(&reference[source * pitch..][..162]);
+    }
+    let frame = image.freeze();
+    assert_eq!(Band::vertical_shift(&enc.bands, &frame.view()), 31);
+    let pan = PanEstimate {
+        shift: [144, 32],
+        savings: 256,
+    };
+    assert_eq!(Band::scroll(&mut enc.bands, &frame.view(), pan), pan.shift);
+    assert!(enc.bands.iter().all(|b| b.reference.scroll_reach == 0));
+    assert_eq!(luma(&enc.bands), reference);
     enc.reset().unwrap();
     enc.change(|c| c.search.motion.scroll = Some(Default::default()))
         .unwrap();
