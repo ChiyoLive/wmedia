@@ -658,19 +658,18 @@ impl Lookahead {
         let mut variation = 0.;
         let mut travel = 0;
         let mut last = None;
-        let mut changes = self.changes(remaining);
-        for i in 1..=WINDOW {
-            let Some(distance) = changes.next() else {
-                return false;
-            };
+        let mut samples = 0;
+        for (i, distance) in self.changes(remaining).take(WINDOW).enumerate() {
+            samples += 1;
             travel += distance;
-            let error = self.queue[i].analysis.prediction_error;
+            let error = self.queue[i + 1].analysis.prediction_error;
             if let Some(old) = last.replace(error) {
                 variation += (error - old).abs();
             }
             total += error;
         }
-        total >= 0.5 * WINDOW as f32
+        samples == WINDOW
+            && total >= 0.5 * WINDOW as f32
             && 4. * variation < total
             && travel < (LARGE_CHANGE / 2) * WINDOW as u32
     }
