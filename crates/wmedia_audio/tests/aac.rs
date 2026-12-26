@@ -10,7 +10,7 @@ use wmedia_core::{
     Audio, Encoder, FramePool, Output, Packet, PcmBlock, Session, SubmitError, TimeBase, Timestamp,
     Video,
 };
-use wmedia_format::{Container, Recording};
+use wmedia_format::{AudioTrack, Container, Recording};
 use wmedia_h264_enc::{H264Config, H264Encoder, RateControl};
 
 fn media(rate: u32, channels: u32) -> Audio {
@@ -383,7 +383,10 @@ fn sound_stays_in_sync_inside_a_recording() {
     ] {
         video.reset().unwrap();
         let mut file = Vec::new();
-        let mut r = Recording::new(kind, Some(e.stream().clone())).unwrap();
+        let mut r = Recording::new(kind);
+        let mut track = AudioTrack::new(e.stream().clone());
+        track.first_valid_sample = Some(start);
+        let track = r.add_audio(track).unwrap();
         for i in 0..30 {
             let mut frame = pool.try_acquire().unwrap().freeze();
             frame.pts = Some(Timestamp {
@@ -397,9 +400,9 @@ fn sound_stays_in_sync_inside_a_recording() {
             file.extend_from_slice(&r.video(&p).unwrap());
         }
         for p in &sound {
-            file.extend_from_slice(&r.audio(p).unwrap());
+            file.extend_from_slice(&r.audio(track, p).unwrap().into_bytes());
         }
-        file.extend_from_slice(&r.finish().unwrap());
+        file.extend_from_slice(&r.finish().unwrap().data);
         // Silence fills any distance between the file start and the sound.
         let out = decode(name, file, &["-af", "aresample=async=1:first_pts=0"]);
         let at = out.chunks(2).position(|v| v[0].abs() > 0.4).unwrap();

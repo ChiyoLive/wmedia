@@ -164,7 +164,7 @@ fn drain(
         }
     }
     if let Some(mux) = mux {
-        out.write_all(&mux.finish()?)?;
+        out.write_all(&mux.finish()?.data)?;
     }
     out.flush()?;
     Ok(Stats {
@@ -180,7 +180,7 @@ fn run() -> Result<()> {
     };
     let output = args.output();
     let mux = match extension(output).as_str() {
-        "mp4" => Some(Recording::new(Container::Mp4, None)?),
+        "mp4" => Some(Recording::new(Container::Mp4)),
         "264" | "h264" => None,
         _ => return Err("output must end in .mp4, .264 or .h264".into()),
     };

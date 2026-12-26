@@ -154,7 +154,7 @@ encoder.finish()?;
 
 ### Control while encoding
 
-`request_idr` and `set_bitrate` mean the same as in the software encoder: they take effect at the next accepted picture, and a bitrate above the configured maximum is an error. `reconfigure` changes several settings, the picture size or the frame rate at once. `PictureOptions` holds everything that applies to a single picture.
+`request_idr` and `set_bitrate` mean the same as in the software encoder: they take effect at the next accepted picture, and a bitrate above the configured maximum is an error. Pictures that wait for B pictures or the lookahead come out before a requested IDR and do not depend on it. With lookahead its packet came up to `lookahead + anchor_distance + 1` pictures later in our tests. `reconfigure` changes several settings, the picture size or the frame rate at once. `PictureOptions` holds everything that applies to a single picture.
 
 ### No fallback
 

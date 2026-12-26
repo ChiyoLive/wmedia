@@ -41,6 +41,8 @@ Buffered modes compare 32×18 luma previews, histograms and adjacent pictures to
 
 `H264Config::basic` codes display-order IDR/P pictures with PTS equal to DTS. The [default presets](#default-presets) for Live and Recording enable reordering, RDO, temporal AQ and adaptive groups of up to three B pictures. Lookahead limits count future inputs independently of encoding time.
 
+`request_idr` applies to the next accepted picture. Pictures that already wait are coded and delivered first, and no B picture refers across the IDR. Its packet comes zero, 10 or 40 pictures after the picture in ZeroLatency, Live and Recording, or earlier on `finish`. A new consumer that needs this IDR must wait that long.
+
 Queued controls take effect on their designated input. A buffered encode error is reported on receive and blocks further output until reset. Reset discards queued pictures and unapplied controls. The immediate mode returns a rejected input to the caller on encode failure.
 
 ## ZeroLatency motion search
