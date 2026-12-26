@@ -254,7 +254,7 @@ impl Image {
     }
 
     // Sample whole 4x4 cells across the quarter-size image. Search each
-    // pair only once at admission. The planning window reuses scalar costs.
+    // pair at most once. The planning window reuses the resulting costs.
     fn cost(&self, reference: &Self) -> u32 {
         let cols = self.stride / 4;
         let n = self.data.len() / 16;
@@ -774,6 +774,9 @@ pub(super) struct Field {
     pub(super) prediction_error: f32,
     links: Vec<Link>,
     costs: [u32; 4],
+    // The accepted current image followed by its reachable predecessors.
+    // Entries share the same reduced grids throughout the lookahead.
+    group_images: Vec<Arc<Image>>,
     offsets: Vec<i8>,
     visibility: visibility::Map,
     // The window around this picture has too little residual for a
@@ -787,6 +790,15 @@ impl Field {
     fn ensure_visibility(&mut self, frame: &Frame<Yuv420p>, allocation: Allocation) {
         if allocation.model == TemporalModel::Visibility && self.visibility.offsets().is_none() {
             self.visibility.analyze(frame, allocation.demand());
+        }
+    }
+
+    pub(super) fn price_group(&mut self) {
+        if let Some((current, previous)) = self.group_images.split_first() {
+            for (cost, reference) in self.costs.iter_mut().zip(previous) {
+                *cost = current.cost(reference);
+            }
+            self.group_images.clear();
         }
     }
 
@@ -919,6 +931,7 @@ impl Allocation {
 pub(super) struct AnalysisOptions {
     pub(super) boundary: bool,
     pub(super) max_b: usize,
+    pub(super) defer_costs: bool,
     pub(super) allocation: Allocation,
 }
 
@@ -974,9 +987,10 @@ impl PreparedFrame {
 }
 
 impl crate::H264Encoder {
-    /// Create a producer for buffered temporal AQ without multi-distance
-    /// group costs. Up to one B frame, motion groups and full-span groups
-    /// can all prepare the next input without borrowing the encoder.
+    /// Create a producer for buffered temporal AQ. Up to one B frame,
+    /// motion groups and full-span groups can all prepare the next input
+    /// without borrowing the encoder. The Recording preset prices longer
+    /// distances on the encoder from the accepted history when needed.
     /// Submit results in order with [Self::send_prepared].
     pub fn input_analyzer(&self) -> Option<InputAnalyzer> {
         let queue = self.lookahead.as_ref()?;
@@ -1008,6 +1022,7 @@ impl InputAnalyzer {
             AnalysisOptions {
                 boundary,
                 max_b: 0,
+                defer_costs: false,
                 allocation: self.allocation,
             },
         );
@@ -1062,7 +1077,7 @@ impl Admission {
         // A producer knows only its predecessor. Calculate the wider
         // history from the actual accepted sequence, just as for send.
         self.current = pair.current;
-        self.advance(&mut pair.field, options.max_b, options.boundary);
+        self.advance(&mut pair.field, *options);
         Some(pair.field)
     }
 
@@ -1073,6 +1088,7 @@ impl Admission {
         newest.links.clear();
         newest.prediction_error = 0.;
         newest.costs = [0; 4];
+        newest.group_images.clear();
         self.available = self.available.min(1);
     }
 
@@ -1097,8 +1113,8 @@ impl Admission {
     fn match_current(&mut self, options: AnalysisOptions) -> Field {
         let AnalysisOptions {
             boundary,
-            max_b,
             allocation,
+            ..
         } = options;
         let allocation = allocation.with_noise(self.noise);
         let mut field = std::mem::take(&mut self.spare);
@@ -1139,27 +1155,32 @@ impl Admission {
                 }
             }
         }
-        // A group of k B pictures needs distances 1..=k+1. Only the
-        // extra k grids are retained, independently of lookahead depth.
-        // Zero is reserved for unreachable predecessors across a boundary.
         field.prediction_error = error as f32 / (16 * links.len()).max(1) as f32;
-        self.advance(&mut field, max_b, boundary);
+        self.advance(&mut field, options);
         field
     }
 
-    fn advance(&mut self, field: &mut Field, max_b: usize, boundary: bool) {
+    fn advance(&mut self, field: &mut Field, options: AnalysisOptions) {
+        // A group of k B pictures needs distances 1..=k+1. A zero
+        // cost marks an unreachable predecessor across a boundary.
+        let max_b = options.max_b;
         field.costs = [0; 4];
+        field.group_images.clear();
         if max_b > 1 {
-            if boundary {
+            if options.boundary {
                 self.available = 0;
             }
-            for (cost, r) in field
-                .costs
-                .iter_mut()
-                .zip(std::iter::once(&self.previous).chain(&self.history))
-                .take(self.available)
-            {
-                *cost = self.current.cost(r);
+            let references = std::iter::once(&self.previous)
+                .chain(&self.history)
+                .take(self.available);
+            if options.defer_costs && self.available > 0 {
+                field
+                    .group_images
+                    .extend(std::iter::once(&self.current).chain(references).cloned());
+            } else {
+                for (cost, r) in field.costs.iter_mut().zip(references) {
+                    *cost = self.current.cost(r);
+                }
             }
             std::mem::swap(&mut self.history[max_b - 1], &mut self.previous);
             self.history[..max_b].rotate_right(1);
@@ -1999,6 +2020,25 @@ mod tests {
             input.accept(prepare(false), &groups).unwrap().costs,
             [16, 16, 0, 0]
         );
+        let lazy = AnalysisOptions {
+            defer_costs: true,
+            ..groups
+        };
+        let mut saved = input.accept(prepare(false), &lazy).unwrap();
+        assert_eq!(saved.costs, [0; 4]);
+        assert_eq!(saved.group_images.len(), 4);
+        let mut newest = input.accept(prepare(true), &lazy).unwrap();
+        input.start_scene(&mut newest);
+        newest.price_group();
+        assert_eq!(newest.costs, [0; 4]);
+        assert!(newest.group_images.is_empty());
+        saved.price_group();
+        assert!(saved.group_images.is_empty());
+        saved.price_group();
+        assert_eq!(saved.costs, [16, 16, 16, 0]);
+        let mut after = input.accept(prepare(true), &lazy).unwrap();
+        after.price_group();
+        assert_eq!(after.costs, [16, 0, 0, 0]);
     }
 
     #[test]
@@ -2870,6 +2910,7 @@ fn live_visibility_follows_dependencies_while_the_window_repeats() {
                     AnalysisOptions {
                         boundary: i == 0,
                         max_b: 1,
+                        defer_costs: false,
                         allocation,
                     },
                 ),

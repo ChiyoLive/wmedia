@@ -189,6 +189,8 @@ The CLI combines `motion_groups` and `full_span` for Recording CRF with up to th
 
 The Recording CRF preset with a three-B pyramid chooses a group policy at each IDR. It inspects at most 24 completed motion fields without crossing a cut or a control change. A steady or directional move keeps the path limits. When prediction error varies substantially, it compares anchor distances over a common horizon and avoids alternating the quality of the P anchors. A sequence alternating between holds and small updates instead preserves the normal reference anchors and spends less on intervening P pictures. The choice does not change queue depth or the keyframe schedule.
 
+For this choice the encoder shares the reduced luma grids across the queue. A 1920×1080 input uses 480×272 bytes per grid. The lookahead can hold 41 grids plus up to four preceding images. Only the variable-distance policy searches these images. It computes each cost once, when the image enters the 12-picture planning horizon.
+
 ## Motion changes inside a Live GOP
 
 For Live ABR with reordered RDO, set `tuning.groups.live_motion_run` to a nonzero number of future transitions, up to the ten-frame lookahead depth. In a GOP that began quietly, a consecutive run above `motion_floor` makes the moving-scene thresholds available at the current decision. A scene cut, forced IDR, scheduled bitrate change or GOP limit ends the run. The decision does not persist into subsequent groups. The B-picture checks still apply on both sides of the input. The default is `None`.

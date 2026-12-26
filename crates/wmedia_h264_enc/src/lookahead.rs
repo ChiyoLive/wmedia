@@ -485,6 +485,7 @@ impl Lookahead {
                 let options = tree::AnalysisOptions {
                     boundary,
                     max_b,
+                    defer_costs: input.recording_costs,
                     allocation: tree::Allocation::new(tuning, self.mode),
                 };
                 if let Some(field) = pair.and_then(|p| tree.input.accept(p, &options)) {
@@ -929,6 +930,14 @@ impl Lookahead {
     }
 
     fn dispatch(&mut self, encoder: &mut H264Encoder) -> Result<crate::Dispatch, Error> {
+        // A group already in progress consumes its B pictures in decode
+        // order. Wait for the next anchor decision before pricing its
+        // display-order horizon. The other plans never need these costs.
+        if self.recording_plan == RecordingPlan::Variable && self.pending.is_none() {
+            for entry in self.queue.iter_mut().take(tree::HORIZON) {
+                entry.analysis.price_group();
+            }
+        }
         let head = self.queue.front().ok_or(Error::Internal)?;
         let mut policy = encoder.tuning;
         if self.recording_plan == RecordingPlan::Variable {
