@@ -64,6 +64,9 @@ RATES = (1, 2, 4, 8)
 CRFS = (22, 27, 32, 37)
 # Every fourth picture could always be the same type, because both encoders use up to three B pictures.
 VMAF = "libvmaf=n_threads=4:n_subsample=5"
+# Old quality records can pair different pictures at a rounded timestamp.
+# Keep them in the log, but never use one as a reference or a previous run.
+QUALITY_VERSION = "+frame-index"
 
 
 @dataclass(frozen=True)
@@ -195,11 +198,13 @@ def counted(text, frames, what):
 
 def quality(source, stream, frames, metrics=("psnr",), checksums=None):
     """Quality of the coded pictures. Fails if FFmpeg cannot decode all of them, or not to what our encoder has."""
-    # Raw streams have no times. The number of the picture takes their place.
+    # Raw H.264 and I420 can start with different time bases. Dividing
+    # by FPS and TB can truncate one side a tick early (e.g. picture 23).
+    timeline = f"settb=1/{FPS},setpts=N"
     filters = {"psnr": "psnr", "ssim": "ssim", "vmaf": VMAF}
     count, n = len(metrics) + bool(checksums), range(len(metrics))
-    graph = [f"[0:v]setpts=N/{FPS}/TB,split={count}{''.join(f'[a{i}]' for i in range(count))}",
-             f"[1:v]trim=end_frame={frames},setpts=N/{FPS}/TB,split={len(metrics)}{''.join(f'[b{i}]' for i in n)}",
+    graph = [f"[0:v]{timeline},split={count}{''.join(f'[a{i}]' for i in range(count))}",
+             f"[1:v]trim=end_frame={frames},{timeline},split={len(metrics)}{''.join(f'[b{i}]' for i in n)}",
              *(f"[a{i}][b{i}]{filters[metrics[i]]}[o{i}]" for i in n)]
     outputs = [v for i in n for v in ("-map", f"[o{i}]", "-fps_mode", "passthrough", "-f", "null", "-")]
     with tempfile.TemporaryDirectory() as folder:
@@ -377,18 +382,23 @@ def curve(row):
     return row["input_id"], row["input_sha256"], row["settings"], row["threads"]
 
 
+def quality_rows(rows):
+    """Keep only curves measured on the same picture timeline."""
+    return [r for r in rows if r["metric"] in ("kbps", *QUALITY) and r["version"].endswith(QUALITY_VERSION)]
+
+
 def measure_quality(args, found):
     """Encode the software cases at all rates and compare the curves."""
     found = [case for case in found if case.software]
     if not found:
         raise ValueError("only the software encoder has a quality of its own")
     version = records.versions(args.save)
-    old = RECORDS.read(args.results) if args.results.exists() else []
+    old = quality_rows(RECORDS.read(args.results)) if args.results.exists() else []
     # With a bitrate, the streams of x264 differ a little each time. One record keeps the reference fixed
     # until its version changes.
     known = {(curve(r), r["point"]) for r in old
-             if r["encoder"] == "ffmpeg" and r["metric"] == "vmaf" and r["version"] == version["ffmpeg"]
-             and r["machine"] == process.machine()}
+             if r["encoder"] == "ffmpeg" and r["metric"] == "vmaf"
+             and r["version"] == version["ffmpeg"] + QUALITY_VERSION and r["machine"] == process.machine()}
     jobs = []
     for case in found:
         for point in case.source.points(case.settings):
@@ -400,8 +410,11 @@ def measure_quality(args, found):
         case, backend = job
         result = encoded(args, case, backend, CLIP_FRAMES, QUALITY)
         print(case, "by", "wmedia" if backend else "x264", file=sys.stderr, flush=True)
-        return RECORDS.rows(args, version, result, gpu="", driver="", encoder=records.OURS if backend else "ffmpeg",
-                            backend=SOFTWARE, **case.about())
+        measured = RECORDS.rows(args, version, result, gpu="", driver="", encoder=records.OURS if backend else "ffmpeg",
+                                backend=SOFTWARE, **case.about())
+        for row in measured:
+            row["version"] += QUALITY_VERSION
+        return measured
     # The results do not depend on the load. Each job uses most of the processor for part of its time.
     with ThreadPoolExecutor(3) as pool:
         measured = [row for part in pool.map(rows, jobs) for row in part]
@@ -423,7 +436,7 @@ def report_quality(args, rows):
     """Print the last curves next to x264 and our record before. Return whether none became worse."""
     ours, x264, versions = {}, defaultdict(dict), {}
     for row in rows:
-        if row["metric"] not in ("kbps", *QUALITY) or row["machine"] != (args.machine or process.machine()):
+        if row["machine"] != (args.machine or process.machine()):
             continue
         case = curve(row)
         if row["encoder"] == "ffmpeg":
@@ -485,12 +498,18 @@ def report(args, found):
             ok &= RECORDS.report(args.results, args.machine, wanted(software), table, "{input_id} for {settings} on {backend}"
                                  .format_map)
             printed = True
-    curves = [row for row in rows if row["metric"] in ("kbps", *QUALITY) and row["machine"] == machine
-              and (row["input_id"], row["settings"]) in names]
-    if SOFTWARE in args.backend and any(row["encoder"] == records.OURS for row in curves):
-        print("## Quality of the software encoder\n")
-        ok &= report_quality(args, curves)
-        printed = True
+    if SOFTWARE in args.backend:
+        selected = [row for row in rows if row["machine"] == machine and (row["input_id"], row["settings"]) in names]
+        curves = quality_rows(selected)
+        if any(row["encoder"] == records.OURS for row in curves):
+            print("## Quality of the software encoder\n")
+            ok &= report_quality(args, curves)
+            printed = True
+        elif any(row["metric"] in QUALITY for row in selected):
+            message = "Old quality records can compare different pictures. Run encode.py quality --save again."
+            if not printed:
+                raise ValueError(message)
+            print(message)
     if not printed:
         raise ValueError("no records of this machine")
     return ok

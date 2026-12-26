@@ -92,7 +92,8 @@ python3 "$E" report                                   # the last records and wha
 
 - **Correctness comes first.** FFmpeg must decode each picture to exactly the samples that our encoder has as its reference.
 - **Speed at the same CRF is not speed at the same quality.** The two scales differ. Use the ratio for `recording` to follow our speed over time, not to rank the encoders.
-- **Quality** is the extra bitrate for the same PSNR, SSIM or VMAF over the whole curve (BD-rate). Below zero is better. VMAF looks at every fifth picture, which takes a fifth of the time. Our encoder repeats its streams exactly. x264 does so only for `recording`, elsewhere its curve moves by about 0.2%. It is measured once for each version of FFmpeg and then stays fixed. See the [notes](research/video/enc/windows/h264.md).
+- **Quality** is the extra bitrate for the same PSNR, SSIM or VMAF over the whole curve (BD-rate). Below zero is better. Both streams use the picture number at a time base of 1/60. VMAF looks at every fifth picture. Our encoder repeats its streams exactly. x264 does so only for `recording`, elsewhere its curve moves by about 0.2%. It is measured once for each version of FFmpeg and then stays fixed. See the [notes](research/video/enc/windows/h264.md).
+- **Earlier records.** Quality rows with `+frame-index` in the version field use this timing rule. Run `quality --save` to replace an older reference. The log retains the original rows, but comparisons use only the new measurements.
 - **What counts as worse.** `report` fails if the speed relative to x264 fell by more than 5%, or if a curve needs over 1% more bitrate than our last record for the same quality.
 
 This follows the encoder from commit to commit. The [full comparison](#compare-against-the-reference-encoders) with many more clips decides about a new preset.

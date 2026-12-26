@@ -4,6 +4,8 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## 2026-12-26
 
+- `tools/video/enc/encode.py` pairs decoded and source pictures by integer frame number. Old timestamps could round to different pictures. Run `quality --save` again. New quality rows carry `+frame-index` in the version field. Previous quality rows stay in the CSV but no longer supply a reference or a comparison. Speed records are unchanged.
+
 - `tools/audio/enc/aac.py` has the actions `check`, `speed`, `quality` and `report` and keeps its results. It needs a release build and no longer calls cargo. FFmpeg's `aac` is the only reference with records.
 
   | Before | Now |

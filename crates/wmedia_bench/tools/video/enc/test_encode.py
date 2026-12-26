@@ -86,12 +86,16 @@ class EncodeTests(unittest.TestCase):
                 "[x] SSIM Y:0.9 (10.0) U:0.9 (10.0) V:0.9 (10.0) All:0.98 (17.5)\n[x] VMAF score: 93.25\n")
         for log, problem in ((text, None), (text.replace("480", "479"), "479 pictures"), ("", "no pictures"),
                              (text.replace("VMAF", ""), "no vmaf")):
-            with patch.object(encode, "execute", return_value=(log, 0, 0)):
+            with patch.object(encode, "execute", return_value=(log, 0, 0)) as run:
                 if problem:
                     self.assertRaisesRegex(ValueError, problem, encode.quality, STREAM, "x", 480, encode.QUALITY)
                 else:
                     self.assertEqual(encode.quality(STREAM, "x", 480, encode.QUALITY),
                                      {"psnr": 40.5, "ssim": 17.5, "vmaf": 93.25})
+                    cmd = run.call_args.args[0]
+                    graph = cmd[cmd.index("-filter_complex") + 1]
+                    self.assertIn("[0:v]settb=1/60,setpts=N,split=3", graph)
+                    self.assertIn("[1:v]trim=end_frame=480,settb=1/60,setpts=N,split=3", graph)
 
     def test_decoded_pictures_are_our_reconstruction(self):
         sums = Path(self.tmp.name) / "sums"
@@ -144,6 +148,28 @@ class EncodeTests(unittest.TestCase):
                          {("ffmpeg", "nvenc-d3d11", "Card", ""), ("wmedia", "nvenc-d3d11", "Card", ""),
                           ("wmedia", "nvenc-d3d12", "Card", ""), ("ffmpeg", "software", "", "8"),
                           ("wmedia", "software", "", "8")})
+
+    def test_quality_replaces_rounded_timestamps(self):
+        found = self.cases(input=[SMALL.name])
+        old = {"wmedia": "old", "ffmpeg": "9"}
+        values = {"kbps": 500, "psnr": 30, "ssim": 14, "vmaf": 86}
+        for encoder in old:
+            rows = encode.RECORDS.rows(self.args, old, values, gpu="", driver="", encoder=encoder,
+                                       backend="software", **found[0].about())
+            encode.RECORDS.append(self.args.results, rows)
+        self.assertRaisesRegex(ValueError, "quality --save", encode.report, self.args, found)
+        self.patch(records, "versions", lambda save: {"wmedia": "new", "ffmpeg": "9"})
+        with (patch.object(encode, "encoded", return_value=values) as run,
+              patch.object(encode, "bd_rates", return_value={}),
+              redirect_stdout(StringIO()) as out, redirect_stderr(StringIO())):
+            self.assertTrue(encode.measure_quality(self.args, found))
+            self.assertTrue(encode.report(self.args, found))
+        self.assertEqual(run.call_count, 8)
+        self.assertNotIn("old", out.getvalue())
+        rows = encode.RECORDS.read(self.args.results)
+        self.assertEqual(len(rows), 8 + 8 * 4)
+        self.assertEqual({r["commit"] for r in encode.quality_rows(rows)}, {"new"})
+        self.assertEqual({r["version"] for r in encode.quality_rows(rows)}, {"new+frame-index", "9+frame-index"})
 
     def test_quality_curves(self):
         bits, asked = {"wmedia": 1000, "x264": 1000}, []
