@@ -1009,6 +1009,8 @@ pub struct VbvSkip {
     pub first_qp: u8,
     /// Additional skip tolerance at QP 51 with an empty buffer, in
     /// root-mean-square sample units. Each plane is checked independently.
+    /// With a peak limit, a shortage before the periodic IDR can raise
+    /// an active average-buffer allowance to this bound at QP 51.
     pub max_rmse: u8,
 }
 

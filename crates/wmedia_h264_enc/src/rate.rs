@@ -70,6 +70,8 @@ impl Peak {
     // A group can include a future anchor and up to three B pictures.
     // Cap the headroom check at half the bucket for short peak windows.
     fn covers_group(self, interval: TimeBase, max_b: usize) -> bool {
+        // Both products fit in u64: at most 62.5 Mbit of credit or
+        // 4 × 50 Mbit/s, each multiplied by one u32 time-base term.
         let (n, d) = interval.ratio();
         self.credit * 2 >= u64::from(self.limit.buffer_bits)
             || self.credit * u64::from(d)
@@ -387,7 +389,7 @@ impl Controller {
         position: u32,
         interval: u32,
     ) -> u32 {
-        let RateControl::Abr { vbv_size, .. } = self.mode else {
+        let RateControl::Abr { bitrate, vbv_size } = self.mode else {
             return 0;
         };
         if qp < policy.first_qp {
@@ -407,6 +409,24 @@ impl Controller {
         };
         let mut max_rmse = allowance(self.credit.saturating_sub(reserve), vbv_size);
         if let Some(p) = self.peak {
+            // At QP 51 even an empty run of P pictures may leave too
+            // little average credit for the next periodic IDR. Only
+            // increase an active allowance, keeping the explicit CAVLC
+            // reserve independent. Round every future refill up.
+            if qp == 51
+                && max_rmse > 0
+                && self.refresh.is_none()
+                && self.credit < self.last_idr_bits
+            {
+                let (n, d) = self.interval.ratio();
+                // Each refill fits the validated buffer (at most 62.5 Mbit).
+                let refill = (u64::from(bitrate) * u64::from(n)).div_ceil(u64::from(d));
+                let remaining = u64::from(interval.saturating_sub(position));
+                let cost = self.last_idr_bits.min(u64::from(vbv_size) / 2);
+                if self.credit + remaining * refill < cost {
+                    max_rmse = u32::from(policy.max_rmse);
+                }
+            }
             max_rmse = max_rmse.max(allowance(p.credit, p.limit.buffer_bits));
         }
         let rmse = max_rmse * u32::from(qp + 1 - policy.first_qp) / u32::from(52 - policy.first_qp);
@@ -1263,6 +1283,41 @@ fn skip_budget_tracks_low_credit_in_either_bucket() {
             assert_eq!(rc.skip_mse(51, policy, 0, 1), 0);
         }
     }
+}
+
+#[test]
+fn a_pending_idr_can_raise_an_active_dual_bucket_skip_allowance_at_qp_51() {
+    let policy = crate::tuning::VbvSkip::default();
+    let mut rc = Controller::new(
+        RateControl::Abr {
+            bitrate: 60_001,
+            vbv_size: 40_000,
+        },
+        TimeBase::new(1, 30).unwrap(),
+    )
+    .unwrap();
+    assert!(rc.accept(&mut vec![0; 2_250], 40, false, true));
+    // Five more refills of at most 2,001 bits each. Even with no
+    // intervening packets, the 18,000-bit refresh is one bit short.
+    rc.credit = 7_994;
+    let normal = rc.skip_mse(51, policy, 55, 60);
+    assert_eq!(normal, 19 * 19);
+    rc.set_peak(Some(wmedia_h264::Vbv {
+        bitrate: 90_000,
+        buffer_bits: 30_000,
+    }))
+    .unwrap();
+    assert_eq!(rc.skip_mse(51, policy, 55, 60), 96 * 96);
+    assert_eq!(rc.payload_limit(0), 7_994 / 8);
+    assert_eq!(rc.skip_mse(51, policy, 54, 60), normal);
+    assert_eq!(rc.skip_mse(50, policy, 55, 60), 15 * 15);
+    rc.credit += 1;
+    assert_eq!(rc.skip_mse(51, policy, 55, 60), normal);
+    rc.credit = 10_000;
+    assert_eq!(rc.skip_mse(51, policy, 59, 60), 0);
+    rc.credit = 7_994;
+    rc.set_bitrate(60_000).unwrap();
+    assert_eq!(rc.skip_mse(51, policy, 55, 60), normal);
 }
 
 #[test]
