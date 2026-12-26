@@ -782,6 +782,14 @@ pub(super) struct Field {
 }
 
 impl Field {
+    // The source stays in the queue until this picture is dispatched.
+    // Normalised weights do not depend on the prediction window.
+    fn ensure_visibility(&mut self, frame: &Frame<Yuv420p>, allocation: Allocation) {
+        if allocation.model == TemporalModel::Visibility && self.visibility.offsets().is_none() {
+            self.visibility.analyze(frame, allocation.demand());
+        }
+    }
+
     fn pan_exceeds(&self, percent: u8, pixels: u8) -> bool {
         // One preview sample spans four luma pixels. Ignore matches
         // which could not improve on predicting the local mean.
@@ -982,6 +990,8 @@ impl InputAnalyzer {
                 allocation: self.allocation,
             },
         );
+        // A separate producer can do this work off the encoding thread.
+        field.ensure_visibility(&frame, self.allocation);
         field.activity = crate::picture::Activity::measure(&frame);
         PreparedFrame {
             frame,
@@ -1054,9 +1064,10 @@ impl Admission {
             self.current = Arc::new(image);
         }
         let mut field = self.match_current(options);
-        if options.allocation.model == TemporalModel::Visibility {
-            field.visibility.analyze(frame, options.allocation.demand());
-        }
+        // A low residual often precedes an entire quiet Live window.
+        // Defer its contrast pass until the actual window is known.
+        // Active inputs and long Recording windows still pay at admission.
+        field.ensure_visibility(frame, options.allocation.adapt(field.prediction_error));
         field
     }
 
@@ -1189,6 +1200,13 @@ impl Tree {
         allocation: Allocation,
         settled_cuts: bool,
     ) {
+        // Pictures before the anchor are coded as B pictures. Even a
+        // cached anchor may have new siblings needing a local map.
+        for entry in queue.iter_mut().take(start) {
+            if !entry.analysis.quiet {
+                entry.analysis.ensure_visibility(&entry.frame, allocation);
+            }
+        }
         if queue[start].analysis.offsets().is_some() {
             return;
         }
@@ -1212,6 +1230,12 @@ impl Tree {
             })
             .count();
         if count == 0 {
+            // A lone anchor has no future credit. It falls back to its
+            // local offsets unless a previous window disabled them.
+            let entry = &mut queue[start];
+            if !entry.analysis.quiet {
+                entry.analysis.ensure_visibility(&entry.frame, allocation);
+            }
             return;
         }
         let error = queue
@@ -1225,6 +1249,10 @@ impl Tree {
         let quiet = adapted.model != allocation.model;
         let allocation = adapted;
         for entry in queue.iter_mut().skip(start).take(count + 1) {
+            // A moving successor can make an earlier quiet input count
+            // towards the new window. Materialise its weights before
+            // propagating dependencies, even if its own offsets are final.
+            entry.analysis.ensure_visibility(&entry.frame, allocation);
             // Finished maps keep the policy they were computed with.
             if entry.analysis.offsets.is_empty() {
                 entry.analysis.quiet = quiet;
@@ -2074,6 +2102,53 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn deferred_live_contrast_survives_window_changes_and_drain() {
+        let policy = Allocation {
+            model: TemporalModel::Visibility,
+            ..Default::default()
+        };
+        let setup = || {
+            let mut tree = Tree::default();
+            let mut queue = four_pictures();
+            for (i, entry) in queue.iter_mut().enumerate() {
+                entry.analysis = tree.input.analyze(
+                    &entry.frame,
+                    AnalysisOptions {
+                        boundary: i == 0,
+                        allocation: policy,
+                        ..Default::default()
+                    },
+                );
+            }
+            (tree, queue)
+        };
+        let (mut tree, mut queue) = setup();
+        tree.plan(&mut queue, 0, 2, true, policy, false);
+        assert!(
+            queue
+                .iter()
+                .all(|e| e.analysis.visibility.offsets().is_none())
+        );
+        // Shift a moving successor into the window. Weights are now
+        // needed even for the formerly quiet entries.
+        queue[3].analysis.prediction_error = 1.0;
+        tree.plan(&mut queue, 1, 2, false, policy, false);
+        assert!(queue[0].analysis.local_offsets().is_none());
+        assert!(
+            queue
+                .iter()
+                .skip(1)
+                .all(|e| e.analysis.local_offsets().is_some())
+        );
+
+        // At the tail there may be no successor at all, but the B
+        // pictures and the final anchor still use their local maps.
+        let (mut tree, mut queue) = setup();
+        tree.plan(&mut queue, 3, 0, false, policy, false);
+        assert!(queue.iter().all(|e| e.analysis.local_offsets().is_some()));
     }
 
     #[test]
