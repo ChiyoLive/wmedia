@@ -8,7 +8,7 @@ mod tree;
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
 pub(crate) use tree::OwnedMotion;
 pub use tree::{InputAnalyzer, PreparedFrame};
-pub(crate) use tree::{MotionPath, Pan};
+pub(crate) use tree::{MotionPath, Pan, PanRows};
 
 /// Frame buffering policy, independent of profile and search effort.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -879,7 +879,8 @@ impl Lookahead {
     fn dispatch(&mut self, encoder: &mut H264Encoder) -> Result<crate::Dispatch, Error> {
         let head = self.queue.front().ok_or(Error::Internal)?;
         let policy = encoder.tuning;
-        let allocation = tree::Allocation::new(&policy, self.mode);
+        let mut allocation = tree::Allocation::new(&policy, self.mode);
+        allocation.smooth_live = encoder.live_abr_headroom(head.rate);
         let origin = if self.tree.is_some() {
             allocation.origin(encoder.rate.is_crf())
         } else {
@@ -1108,9 +1109,12 @@ impl Lookahead {
         // Never exchange pictures across an IDR, flash, cut or rate step.
         if encoder.reordered
             && !encoder.rate.expects_repeat()
-            && encoder
-                .rate
-                .pair_allowed(policy.groups.pair_qp[usize::from(adaptive)])
+            && encoder.rate.pair_allowed(
+                policy.groups.pair_qp,
+                adaptive,
+                self.max_b,
+                policy.vbv_skip,
+            )
             && !idr
             && !flash
             && remaining > 0
@@ -1673,6 +1677,45 @@ fn recording_checks_dim_cuts_and_rejects_preview_aliasing() {
     let grid = Preview::new(&c);
     assert!(old.layout_cut(Some(&old), &grid, &grid, None));
     assert!(!old.layout_cut(Some(&old), &grid, &grid, Some((&a, &c))));
+}
+
+#[test]
+fn live_headroom_uses_the_queued_rate_and_respects_a_second_bucket() {
+    let size = Video {
+        width: 320.try_into().unwrap(),
+        height: 180.try_into().unwrap(),
+    };
+    let time = wmedia_core::TimeBase::new(1, 60).unwrap();
+    let mut config = crate::H264Config::preset(
+        EncodingMode::Live,
+        crate::RateControl::Abr {
+            bitrate: 200_000,
+            vbv_size: 200_000,
+        },
+    );
+    let encoder = H264Encoder::new(config.clone(), size, time, time).unwrap();
+    assert!(encoder.live_abr_headroom(None));
+    assert!(encoder.live_abr_headroom(Some(100_000)));
+    assert!(!encoder.live_abr_headroom(Some(200_001)));
+    // Individual overrides must not silently pick up a longer search,
+    // even if the motion policy itself still matches the preset.
+    let mut custom = config.clone();
+    custom.search.inter8_rate = 12;
+    let encoder = H264Encoder::new(custom, size, time, time).unwrap();
+    assert!(!encoder.live_abr_headroom(None));
+    assert!(encoder.allow_b_refinement);
+    let mut limited = config.clone();
+    limited.search_budget = Some(std::time::Duration::from_millis(8));
+    let encoder = H264Encoder::new(limited, size, time, time).unwrap();
+    assert!(!encoder.live_abr_headroom(None));
+    assert!(!encoder.allow_b_refinement);
+    config.max_bitrate = Some(crate::Vbv {
+        bitrate: 300_000,
+        buffer_bits: 100_000,
+    });
+    let encoder = H264Encoder::new(config, size, time, time).unwrap();
+    assert!(!encoder.live_abr_headroom(None));
+    assert!(!encoder.live_abr_headroom(Some(100_000)));
 }
 
 #[test]

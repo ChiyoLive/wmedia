@@ -35,6 +35,24 @@ Live and Recording trace how much each block is reused by later pictures and low
 - **Idea:** Weight local and inherited demand by 8×8 contrast and use 2.5 steps per doubling. Live counts 87% of the demand.
 - **Status:** Adopted in both modes. Live falls back to the plain logarithmic scale while the lookahead window hardly changes (mean compensated error below 0.3). Without that exception, near-static clips such as RWBY and the screen captures lost 2% to 4%.
 
+### Smooth the Live anchor map on active material
+
+The short visibility window can give adjacent 16×16 blocks sharply different offsets. Average the raw map once using half the centre and one eighth from each direct neighbour. Round both signs symmetrically and replicate edges. The pass stores one row and uses the existing motion error. Skip it below a mean error of 0.5 per reduced luma sample to keep a small update from affecting static neighbours. Giving flat blocks extra colocated credit as well raised the screen VMAF BD-rate by 2% to 3% in the initial subsampled check.
+
+On Windows against `94e1b70`, four-point Live ABR tests used eight workers, eight slices and a one-second buffer. Each locked 120-frame input ran at 60 fps. Targets were 1, 2, 4 and 8 Mbps at 720p and twice those rates at 1080p. The curves use measured Annex B bytes and every reconstructed frame.
+
+| Input | VMAF BD-rate | SSIM dB BD-rate | PSNR BD-rate |
+|---|---:|---:|---:|
+| camera720 | −0.84% | −0.64% | −0.70% |
+| camera1080 | −1.37% | −1.01% | −1.04% |
+| game720 | −0.38% | −0.29% | −0.51% |
+| game1080 | −1.37% | −0.36% | −0.94% |
+| screen720 and screen1080 | 0% | 0% | 0% |
+
+Both screen streams stayed byte-identical at all four rates. The lowest game720 point lost 0.50 VMAF while spending 0.69% fewer bits. The FFmpeg decode of camera720 at 2 Mbps matched the encoder reconstruction on every plane.
+
+With a 375 ms buffer at 180 kbps, smoothing increased retries from 5 to 16 on 42 frames of 640×360 `testsrc2` at 30000/1001 fps. Limit the pass to Live ABR with RDO, at least one second of VBV capacity, no separate peak limit and no search deadline. All 18 short-buffer and peak-limited controls then matched the original bytes and retry counts.
+
 ### What the lookahead contributes
 
 Removing one part at a time from Recording showed that the motion hints matter as much as the QP map. Without the QP map SSIM got 5.3% worse, without the whole path 7.6%. The gain varies widely: CDEF Dance lost 18%, while Camera 1080 gained 0.7% without the map.
@@ -42,6 +60,26 @@ Removing one part at a time from Recording showed that the motion hints matter a
 A finer B offset only paid off together with the logarithmic scale. With the old thresholds it made most clips worse. **Test such pairs together.**
 
 ## Live rate control
+
+### Short buffers and frame reordering
+
+An ABR packet must fit the average budget and any independent peak budget. Previously the skip allowance only saw the average. At low credit either limit can now increase the P skip tolerance under the configured QP and error bounds. When committed credit permits more skips than a speculative picture used at QP 51, the pipeline retries it once. A relaxed P packet can badly underestimate the cost of a later ordinary P. With a peak limit the pipeline discards that sample for projection.
+
+The adaptive extension to the B grouping QP range also checks peak credit once the controller reaches the skip QP floor. It asks for the smaller of half the peak capacity and one full group's nominal peak bits. Below the floor, B pictures can still be cheaper than a sequence of P pictures. On Windows with a Core i5-13400F, applying a half-buffer rule at every QP cost 8.23 VMAF on a synthetic fade compared with the earlier Live policy. Starting the check above the ordinary pairing ceiling still cost 11.94 VMAF on a tight 320×180 case. We dropped both rules.
+
+At QP 51, even the largest possible remaining refills may fall short of the previous IDR size. With a peak limit we then raise an active average-buffer allowance to its configured maximum. The estimate caps the expected IDR at half the average capacity. The hard packet limits stay in place. Extending a credit gate to single-buffer grouping recovered one of 64 cases but cost 3.54 VMAF in another on the same Core i5 against the prior single-buffer policy. We kept that grouping policy unchanged.
+
+### A disposable B picture at the packet limit
+
+In a four-slice 640×360 Live run at 180 kbps and 30000/1001 fps, the fourth packet had just 821 whole bytes left in the 67,500-bit buffer. With the preset coupled search, raising QP to 51 still left too much chroma residual. We tried the existing Thorough search once on both lists, keeping the references and QP unchanged. On a Ryzen 7 6800H running Windows this reduced the packet to 641 bytes. All 42 pictures passed the budget and decode checks. The first three packets were unchanged.
+
+We kept the retry for disposable B pictures with the Live ABR preset's motion and B prediction settings, RDO and no time budget. It costs one extra search only after a picture would otherwise fail at QP 51. A failed retry leaves the picture at the head of the queue until reset. A reference B picture cannot use this shortcut because other pictures may already depend on it.
+
+### Filler at fractional frame budgets
+
+The existing CBR path adds one type 12 NAL when a refill would overflow the bucket. At 4 Mbps and 60000/1001 fps a 66,734-bit buffer can be a few bits short of the rounded-up byte count. The encoder used to omit the entire NAL. We now spend up to the whole bytes available before the refill, including at least six bytes for the complete NAL. On Windows with a Ryzen 7 6800H, a 60-frame static 320×180 run with the basic configuration went from 1,322 bytes to 500,460 against a target of 500,500. The shortfall is 0.008%. A packet with fewer than 48 spare bits still cannot carry filler.
+
+Filler consumes unused credit. The current encoder has no HRD parameters or transmission clock. Use a separate send queue to spread packets over time. A receiver that requires HRD signalling would also need a conformant buffer model and timing metadata. The existing Live preset and frame pipeline keep their CBR restrictions.
 
 ### Bits for the IDR
 

@@ -376,6 +376,7 @@ impl Task {
 /// Recompute decisions that depend on the quantizer for a VBV retry.
 pub(crate) struct Retry {
     pub recheck_idr: bool,
+    pub refine_b: bool,
     pub merge: bool,
     pub prediction: BPrediction,
     pub skip: Option<VbvSkip>,
@@ -437,6 +438,8 @@ struct Pending {
     timing: PacketTiming,
     input: Arc<Input>,
     qp: u8,
+    min_skip_mse: u32,
+    refined_b: bool,
     node: Arc<Node>,
     retries: u32,
 }
@@ -483,13 +486,20 @@ impl Costs {
         [4096, 4871, 5793, 6889][usize::from(qp % 4)] << (qp / 4)
     }
 
-    fn observe(&mut self, p: &Pending, bytes: usize, skipped: bool) {
+    fn observe(&mut self, p: &Pending, bytes: usize, skipped: bool, peak: bool) {
         let Some(i) = p.input.job.cost_class() else {
             *self = Self::default();
             return;
         };
         for a in &mut self.age {
             *a = a.saturating_add(1);
+        }
+        // A relaxed P_Skip threshold can make this packet much smaller
+        // than an ordinary P at the same QP. With a peak limit, wait for
+        // a fresh sample before projecting credit past this class again.
+        if peak && p.min_skip_mse != 0 {
+            self.scaled[i] = 0;
+            return;
         }
         let sample = bytes as u64 * Self::scale(p.qp);
         self.scaled[i] = if self.scaled[i] == 0 {
@@ -626,6 +636,8 @@ impl Pipeline {
             input,
             timing,
             qp: job.qp,
+            min_skip_mse: job.min_skip_mse,
+            refined_b: false,
             node,
             retries,
         });
@@ -633,16 +645,28 @@ impl Pipeline {
 
     fn retry(&mut self, rate: &Controller, qp: u8) -> Result<(), Error> {
         let first = self.waiting.front().unwrap();
-        if first.qp == 51 {
-            return Err(Error::BufferExceeded);
+        let mut job = first.input.reprice(qp, rate);
+        // A speculative job can already be at QP 51 when the preceding
+        // pictures spend more credit than predicted. Retry once if the
+        // committed credit allows more skips. It cannot change again
+        // while this picture is at the head of the queue.
+        let refined_b = first.qp == 51 && job.min_skip_mse <= first.min_skip_mse;
+        if refined_b {
+            // Only a disposable B may try an independent search here.
+            // Its references and every later job are still valid.
+            if first.refined_b || !first.input.retry.refine_b {
+                return Err(Error::BufferExceeded);
+            }
+            job.search.strategy = crate::tuning::MotionSearch::Thorough;
         }
         // Retry only the head until we know its actual size. A failed
         // disposable picture never invalidates work already in progress.
-        let job = first.input.reprice(qp, rate);
         let node = self.spawn(self.committed.inputs(job), &first.input, job);
         let pending = self.waiting.front_mut().unwrap();
         pending.node = node;
         pending.qp = job.qp;
+        pending.min_skip_mse = job.min_skip_mse;
+        pending.refined_b = refined_b;
         pending.retries += 1;
         Ok(())
     }
@@ -693,7 +717,7 @@ impl Pipeline {
                     self.retry(rate, (p.qp + 4).min(51))?;
                     continue;
                 }
-                self.costs.observe(p, data.len(), skip);
+                self.costs.observe(p, data.len(), skip, rate.has_peak());
             }
             #[cfg(feature = "residual-stats")]
             {

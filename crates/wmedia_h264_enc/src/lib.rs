@@ -78,6 +78,9 @@ pub struct H264Encoder {
     parallel_lookahead: bool,
     parallel_b: bool,
     prepared_b: Option<(u32, u8)>,
+    allow_b_refinement: bool,
+    live_preset: bool,
+    b_exhausted: bool,
     interval: u32,
     position: u32,
     next_reference: u8,
@@ -174,6 +177,15 @@ impl H264Encoder {
         rate.abr = search.abr;
         rate.reserve_idr(search.vbv_skip.is_some_and(|v| v.reserve_idr));
         let tools = config.coding_tools();
+        // Save the caller's policy before picture offsets and motion feedback.
+        // Never expand a custom search or a time-budgeted one.
+        let live = config.mode == EncodingMode::Live
+            && config.tools.rdo
+            && rate.is_abr()
+            && config.search_budget.is_none();
+        let preset = live.then(|| SearchTuning::preset(EncodingMode::Live));
+        let allow_b_refinement = preset
+            .is_some_and(|p| search.motion == p.motion && search.b_prediction == p.b_prediction);
         // Adaptive slices choose their own rows at each IDR.
         let leading =
             search.leading_rows && !search.balance_slices && tools.entropy == Entropy::Cavlc;
@@ -208,6 +220,9 @@ impl H264Encoder {
             parallel_lookahead: config.parallel_lookahead,
             parallel_b: config.parallel_b_frames,
             prepared_b: None,
+            allow_b_refinement,
+            live_preset: preset == Some(search),
+            b_exhausted: false,
             interval: resolved.keyframe_interval,
             position: 0,
             next_reference: 1,
@@ -478,6 +493,12 @@ impl H264Encoder {
         } else {
             rate.motion_delta(&frame, &self.bands)?
         };
+        let refine_live = self.live_abr_headroom(None);
+        if refine_live {
+            // Preserve the caller's tuning and the lookahead's per-picture
+            // decisions. Refine the integer partition winners in this job only.
+            search.partition_flow = Some(Default::default());
+        }
         // Seed the feedback QP before applying temporary picture offsets.
         let nominal = rate
             .start(&frame, idr)
@@ -520,9 +541,20 @@ impl H264Encoder {
         } else {
             None
         };
-        // All slices and VBV retries use the same source pair.
-        let pan = self.pan.as_mut().map(|p| p.prepare(input, idr));
         let bands = replacement.as_mut().unwrap_or(&mut self.bands);
+        // All slices and VBV retries use the same source pair. Only the
+        // first trial builds the preview for the next picture.
+        let mut preview = None;
+        let pan = self.pan.as_mut().map(|p| {
+            if bands.len() > 1 && self.executor.supports_pair() {
+                debug_assert!(std::ptr::eq(coding_input, input));
+                let (shift, rows) = p.prepare_sliced(input, idr);
+                preview = rows;
+                shift
+            } else {
+                p.prepare(input, idr)
+            }
+        });
         let overhead = prefix.len() + 5 * bands.len();
         let limit = self.rate.payload_limit(overhead);
         let skip = self.tuning.vbv_skip.filter(|_| {
@@ -530,6 +562,10 @@ impl H264Encoder {
         });
         let mut recovering = self.rate.skip_recovery;
         let mut peak_retry = false;
+        let refine_b = self.allow_b_refinement
+            && branch != Branch::Middle
+            && matches!(kind, Slice::Bidirectional(_));
+        let mut refined_b = false;
         let cached = self.prepared_b.take() == Some((display, qp));
         let peer_frame = peer.map(|p| p.frame.view());
         let mut next = None;
@@ -561,6 +597,7 @@ impl H264Encoder {
                 contrast_aq,
                 temporal_model,
                 rdo: self.rdo,
+                refine_live,
                 pan,
                 stationary,
                 search,
@@ -570,9 +607,13 @@ impl H264Encoder {
                 } else {
                     tuning::Inter4Rdo::Off
                 },
-                inter8_rate: self.tuning.inter8_rate,
-                inter4_trellis: self.tuning.inter4_trellis,
-                local_trellis: self.tuning.local_trellis,
+                inter8_rate: if refine_live {
+                    16
+                } else {
+                    self.tuning.inter8_rate
+                },
+                inter4_trellis: refine_live || self.tuning.inter4_trellis,
+                local_trellis: refine_live || self.tuning.local_trellis,
                 chroma_discount,
                 game_detail: self.tuning.game_detail && self.rdo == Some(EncodingMode::Recording),
                 intra_trellis: self.tuning.intra_trellis && self.rdo.is_some(),
@@ -583,7 +624,8 @@ impl H264Encoder {
                 qp,
                 limit,
                 filter: self.filter && !matches!(kind, Slice::Bidirectional(_)),
-                prepare,
+                // Rebuild both search guides without recoding a paired sibling.
+                prepare: prepare || refined_b,
                 split,
             };
             let plan = slices::Plan {
@@ -600,6 +642,7 @@ impl H264Encoder {
             if let Some(frames) = &mut self.frames {
                 let retry = slices::frames::Retry {
                     recheck_idr,
+                    refine_b,
                     merge: self.tuning.merge_skipped_slices,
                     prediction: b_prediction,
                     skip,
@@ -660,7 +703,7 @@ impl H264Encoder {
             };
             let trial = match prior {
                 Some(result) => result,
-                None => self.executor.encode(bands, plan, paired)?,
+                None => self.executor.encode(bands, plan, paired, preview.take())?,
             };
             prepare = false;
             // Escaping can only increase the payload. A complete set of
@@ -745,6 +788,15 @@ impl H264Encoder {
                     recovering = true;
                     continue;
                 }
+                // At QP 51, searching both lists independently can cost
+                // fewer bits than the coupled search's chroma residuals.
+                if refine_b && !refined_b {
+                    search.strategy = tuning::MotionSearch::Thorough;
+                    refined_b = true;
+                    continue;
+                }
+                // The same head retains both its references and credit until reset.
+                self.b_exhausted = refined_b;
                 return Err(Error::BufferExceeded);
             }
             // Use larger retries only at low QPs with a substantial overshoot.
@@ -833,6 +885,7 @@ impl Session for H264Encoder {
         }
         self.ready = None;
         self.prepared_b = None;
+        self.b_exhausted = false;
         if let Some(pan) = &mut self.pan {
             pan.reset();
         }
@@ -858,6 +911,16 @@ impl Session for H264Encoder {
 impl H264Encoder {
     fn live_abr_rdo(&self) -> bool {
         self.rdo == Some(EncodingMode::Live) && self.rate.is_abr()
+    }
+
+    // Changes to reference quality can raise the retry cost under
+    // a tight VBV. Require room for one second at the applicable rate,
+    // including an update queued on the input about to be dispatched.
+    fn live_abr_headroom(&self, pending: Option<u32>) -> bool {
+        self.live_preset
+            && self.config.max_bitrate.is_none()
+            && matches!(self.rate.mode(), RateControl::Abr { bitrate, vbv_size }
+                if vbv_size >= pending.unwrap_or(bitrate))
     }
 
     /// Submit a prepared input with the same ownership and backpressure
@@ -991,6 +1054,9 @@ impl Encoder for H264Encoder {
         self.send_prepared(frame.into())
     }
     fn receive(&mut self) -> Result<Output<Packet<Video>>, Error> {
+        if self.b_exhausted {
+            return Err(Error::BufferExceeded);
+        }
         if let Some(mut queue) = self.lookahead.take() {
             let start = self.feedback.target.map(|_| std::time::Instant::now());
             let output = queue.receive(self);

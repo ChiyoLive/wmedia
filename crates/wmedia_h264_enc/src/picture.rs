@@ -1369,7 +1369,10 @@ impl Picture {
             };
             // Only screen a two-way intra/inter choice. Preserve all
             // inter contests between references, partitions and transforms.
-            if self.search_policy.strategy.projected()
+            // With Live ABR headroom, retain both candidates for the
+            // full rate-distortion trial at the same CABAC checkpoint.
+            if !job.refine_live
+                && self.search_policy.strategy.projected()
                 && !mixed
                 && qp >= 12
                 && rdo.is_some()
