@@ -1179,6 +1179,137 @@ fn weighted_anchors_and_long_groups_across_exposure_changes() {
 
 #[test]
 #[ignore = "requires external ffmpeg"]
+fn recording_preserves_returning_anchors_across_wrap_and_long_holds() {
+    let (w, h) = (126, 98);
+    let base = TimeBase::new(1, 60).unwrap();
+    let mode = EncodingMode::Recording;
+    let depth = mode.lookahead();
+    let frames = 240;
+    for parallel in [false, true] {
+        let mut config = H264Config::preset(mode, RateControl::Crf(28));
+        config.slices = 3;
+        config.keyframe_interval = Some(240);
+        if parallel {
+            #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+            {
+                config.threads.pool = Some(std::sync::Arc::new(
+                    rayon_core::ThreadPoolBuilder::new()
+                        .num_threads(4)
+                        .build()
+                        .unwrap(),
+                ));
+                config.threads.pictures = Some(8);
+            }
+            #[cfg(any(not(feature = "rayon"), target_arch = "wasm32"))]
+            continue;
+        }
+        let mut enc = H264Encoder::new(config, size(w, h), base, base).unwrap();
+        let mut analyzer = enc.input_analyzer().unwrap();
+        let mut pool = FramePool::new(size(w, h), depth + 2).unwrap();
+        let mut stream = Vec::new();
+        let mut pictures = vec![Vec::new(); frames];
+        let mut four = [false; 2];
+        let mut skipped = 0;
+        let mut last_ref = 0;
+        for n in 0..frames + depth {
+            if n < frames {
+                if matches!(n, 164 | 204) {
+                    enc.request_idr();
+                }
+                let mut frame = pool.try_acquire().unwrap();
+                // Four distinct poses on a fixed background, then a hold
+                // longer than half the POC range. Change the cadence at
+                // forced IDRs to exercise both reference layouts.
+                let pose = match n {
+                    92..164 => 3,
+                    164..204 => n,
+                    _ => n / 4 % 4,
+                };
+                for channel in 0..3 {
+                    let (data, stride) = frame.plane_mut(channel).unwrap();
+                    for (y, row) in data.chunks_mut(stride).enumerate() {
+                        for (x, v) in row.iter_mut().enumerate() {
+                            let phase = if (16..62).contains(&x) { pose } else { 0 };
+                            *v = (24
+                                + ((x + phase * 3) * 17
+                                    + (y + phase * 7) * 13
+                                    + x * y * 3
+                                    + channel * 5)
+                                    % 200) as u8;
+                        }
+                    }
+                }
+                let mut f = frame.freeze();
+                f.pts = Some(Timestamp {
+                    ticks: n as i64,
+                    time_base: base,
+                });
+                if parallel {
+                    enc.send_prepared(analyzer.prepare(f)).unwrap();
+                } else {
+                    enc.send(f).unwrap();
+                }
+            } else {
+                enc.finish().unwrap();
+            }
+            let Output::Ready(packet) = enc.receive().unwrap() else {
+                assert!(n < depth);
+                continue;
+            };
+            let i = packet.timing.pts.unwrap() as usize;
+            assert_eq!(packet.flags.random_access, matches!(i, 0 | 164 | 204));
+            if !(164..204).contains(&i) {
+                assert_eq!(i, n - depth);
+                for nal in split_annex_b(&packet.data).unwrap() {
+                    if nal[0] & 31 != 1 {
+                        continue;
+                    }
+                    let raw = unescape(&nal[1..]).unwrap();
+                    let mut bits = BitReader::new(&raw);
+                    if bits.ue().unwrap() != 0 {
+                        continue;
+                    }
+                    assert_eq!(bits.ue(), Ok(0));
+                    assert_eq!(bits.ue(), Ok(0));
+                    bits.bits(12).unwrap();
+                    if bits.flag().unwrap() {
+                        four[usize::from(i >= 204)] |= bits.ue().unwrap() == 3;
+                    }
+                    assert!(!bits.flag().unwrap());
+                    if nal[0] >> 5 == 0 {
+                        skipped += 1;
+                    } else {
+                        last_ref = i;
+                    }
+                    if (92..164).contains(&i) {
+                        assert!(i - last_ref < 32);
+                    }
+                }
+            }
+            stream.extend_from_slice(&packet.data);
+            assert!(pictures[i].is_empty());
+            for (plane, width) in enc.reconstruction().unwrap().iter().zip([126, 63, 63]) {
+                for row in plane.data.chunks_exact(plane.stride) {
+                    pictures[i].extend_from_slice(&row[..width]);
+                }
+            }
+        }
+        assert_eq!(four, [true; 2]);
+        assert!(skipped > 100);
+        assert!(matches!(enc.receive(), Ok(Output::End)));
+        compare_decode(
+            stream,
+            &pictures.concat(),
+            w as usize,
+            h as usize,
+            &[28],
+            frames,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires external ffmpeg"]
 fn bidirectional_wrap_crop_and_forced_cut() {
     let (w, h) = (82, 66);
     let base = TimeBase::new(1, 60).unwrap();

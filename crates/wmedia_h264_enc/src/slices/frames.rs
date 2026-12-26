@@ -329,7 +329,7 @@ impl Pictures {
                 }
             }
             Slice::Predicted(_) => {
-                if job.weighted_p {
+                if job.full_history {
                     self.history.rotate_right(1);
                 }
                 self.history[0] = self.latest.replace(node.clone());

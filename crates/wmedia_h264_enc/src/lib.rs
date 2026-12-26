@@ -81,6 +81,7 @@ pub struct H264Encoder {
     allow_b_refinement: bool,
     allow_scroll: bool,
     recording_costs: bool,
+    recording_plan: lookahead::RecordingPlan,
     live_preset: bool,
     b_exhausted: bool,
     interval: u32,
@@ -237,6 +238,7 @@ impl H264Encoder {
                 && config.search_budget.is_none()
                 && rate.is_crf()
                 && search == SearchTuning::preset(EncodingMode::Recording),
+            recording_plan: lookahead::RecordingPlan::default(),
             live_preset: preset == Some(search),
             b_exhausted: false,
             interval: resolved.keyframe_interval,
@@ -470,6 +472,12 @@ impl H264Encoder {
         let coding_view = coding_input.view();
         let picture = PictureId(display);
         let dual = self.dual_search();
+        // Both layouts advertise four reference slots. A returning
+        // sequence has no reference B picture in this entire GOP, so
+        // every slot is available to a consecutive P or IDR anchor.
+        let full_history = dual
+            && self.p_references == PReferences::Auto
+            && (self.weighted_p || self.recording_plan == lookahead::RecordingPlan::Returning);
         let mut references = self.dpb.references(kind, picture, dual)?;
         if let References::Bidirectional([left, right]) = references {
             references = References::Bidirectional(match branch {
@@ -607,6 +615,8 @@ impl H264Encoder {
             let job = slices::Job {
                 // A future anchor is submitted ahead of its B pictures.
                 paired_anchor: matches!(kind, Slice::Predicted(_)) && display > self.position,
+                #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+                full_history,
                 weighted_p: self.weighted_p,
                 references,
                 branch,
@@ -859,7 +869,7 @@ impl H264Encoder {
         } else {
             let depth = if idr {
                 0
-            } else if self.weighted_p && dual && self.p_references == PReferences::Auto {
+            } else if full_history {
                 3
             } else {
                 usize::from(dual || display > self.position)
@@ -924,6 +934,7 @@ impl Session for H264Encoder {
         self.config.rate = self.rate.mode();
         self.feedback.reset();
         self.dpb = Default::default();
+        self.recording_plan = lookahead::RecordingPlan::default();
         self.last_qp = None;
         Ok(())
     }

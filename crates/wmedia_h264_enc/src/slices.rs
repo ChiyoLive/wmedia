@@ -97,6 +97,8 @@ pub(super) struct Plan<'a> {
 /// and its preview. A frame worker can retain this part of a plan.
 #[derive(Clone, Copy)]
 pub(super) struct Job {
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    pub full_history: bool,
     pub paired_anchor: bool,
     pub weighted_p: bool,
     pub references: References,
