@@ -234,7 +234,7 @@ impl H264Encoder {
                 && config.b_pyramid
                 && config.tools.temporal_aq
                 && config.tools.rdo
-                && config.p_references == PReferences::Auto
+                && config.p_references != PReferences::One
                 && config.search_budget.is_none()
                 && rate.is_crf()
                 && search == SearchTuning::preset(EncodingMode::Recording),

@@ -376,6 +376,18 @@ pub(super) enum GopPlan {
     Returning,
 }
 
+impl GopPlan {
+    // Recurring poses need four distinct P references. Ordinary groups
+    // use only the two anchors available in both reordered layouts.
+    fn with_references(self, depth: crate::PReferences) -> Self {
+        if self == Self::Returning && depth != crate::PReferences::Auto {
+            Self::Regular
+        } else {
+            self
+        }
+    }
+}
+
 pub(super) struct Lookahead {
     mode: EncodingMode,
     queue: VecDeque<Entry>,
@@ -709,7 +721,14 @@ impl Lookahead {
             // Mixture of near-exact holds and distinct updates. A
             // localized change here is not a reason to reorder a hold.
             GopPlan::Holds
-        } else if !moving && total > 0. && travel < frames as u32 {
+        } else if !moving
+            && total >= 0.05 * frames as f32
+            && travel < frames as u32
+            && (steady || 2 * holds >= frames)
+        {
+            // Keep local contrast on stable residuals and isolated
+            // updates. On continuously changing texture keep the
+            // frame-wide map's attenuation of spatial AQ.
             GopPlan::Quiet
         } else {
             GopPlan::Regular
@@ -1159,6 +1178,7 @@ impl Lookahead {
                 || (refine_live && encoder.pyramid && self.max_b == 3 && self.tree.is_some())
             {
                 self.gop_plan(remaining)
+                    .with_references(encoder.p_references)
             } else {
                 GopPlan::Regular
             }
@@ -2292,6 +2312,14 @@ fn gop_plans_stop_at_control_boundaries_and_ignore_unfinished_inputs() {
     }
     assert_eq!(plan(&look), GopPlan::Quiet);
     for entry in &mut look.queue {
+        entry.analysis.prediction_error = 0.01;
+    }
+    assert_eq!(plan(&look), GopPlan::Regular);
+    for (i, entry) in look.queue.iter_mut().enumerate() {
+        entry.analysis.prediction_error = if i % 2 == 0 { 0.1 } else { 0.4 };
+    }
+    assert_eq!(plan(&look), GopPlan::Regular);
+    for entry in &mut look.queue {
         entry.analysis.prediction_error = 2.;
     }
     for entry in look.queue.iter_mut().step_by(2) {
@@ -2337,8 +2365,17 @@ fn recording_anchor_policy_resets_and_respects_explicit_references() {
     for depth in [PReferences::One, PReferences::Two] {
         config.p_references = depth;
         enc.reconfigure(config.clone()).unwrap();
-        assert!(!enc.recording_costs);
+        assert_eq!(enc.recording_costs, depth == PReferences::Two);
+        assert_eq!(GopPlan::Returning.with_references(depth), GopPlan::Regular);
     }
+    assert_eq!(
+        GopPlan::Returning.with_references(PReferences::Auto),
+        GopPlan::Returning
+    );
+    assert_eq!(
+        GopPlan::Steady.with_references(PReferences::Two),
+        GopPlan::Steady
+    );
 }
 
 #[test]
