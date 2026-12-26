@@ -26,6 +26,14 @@ How P and B pictures find their vectors, and how much time each block may spend.
 - **Diagnostic:** Move a 720p crop back and forth across one 1080p frame of Freedoom or Motorcycle for 60 frames. At 128 pixels per frame and a 4 Mbps target, throughput rose from 175 to 412 fps and from 158 to 298 fps on EPYC. At 16 pixels per frame all eight streams were unchanged and throughput fell by 4% to 7% at the same target. These synthetic sequences are outside the 48-clip count.
 - **Status:** Enabled for ZeroLatency High in the candidate. In nine alternating rounds on the five new speed misses, Glass Half, Shields and Circus 720 still fell below 0.90 times x264 on EPYC. Ananta and Not Broken cleared the limit. The remaining question is how to avoid the search cost on pictures with little horizontal motion.
 
+### Cost of checking for a pan
+
+ZeroLatency High pays for a preview on every input. Once the stillness check fails, a 720p picture can require 193 × 13 horizontal candidates, each visiting up to 32 scattered samples. The previous search stopped a candidate as soon as it could no longer enter the shortlist.
+
+Instead, accumulate all the horizontal offsets for one sample and one vertical displacement at a time. This reads consecutive pixels and uses at most 386 bytes of row scores. Visit the completed scores in scan order, with the original strict cutoff for ties. Keep the early exit on the vertical search, which has just one candidate per row. The preview reuses its allocation without clearing it and loads each four-pixel cell as a unit before averaging the central pixels.
+
+On Windows with a Core i5-13400F and Rust 1.100.1 (release, thin LTO), we compared the two wmedia implementations in the same process. We alternated their order over five rounds of 64 calls on eight synthetic 720p frames in memory. For a 16-pixel step the median horizontal search time fell from 304 to 9.3 µs and the complete preview and pan check from 389 to 39 µs. On still frames the complete check fell from 36 to 24 µs. These times exclude the rest of the encoder. We kept both changes. The two implementations returned identical displacements and savings on both axes for 1,200 additional pairs including narrow previews and repeating textures.
+
 ### Game camera motion
 
 - **Problem:** Game footage covers very different camera paths. A vehicle can move quickly while the player and most of the background move little from side to side. The original 16 game and composite clips also include several windows and resolutions of the same work.

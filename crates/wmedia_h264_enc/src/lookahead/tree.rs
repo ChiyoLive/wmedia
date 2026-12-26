@@ -52,14 +52,15 @@ impl Image {
         let y = frame.plane(0).expect("I420 luma");
         let width = frame.size().width.get() as usize;
         let height = frame.size().height.get() as usize;
-        self.data.clear();
+        // Every cell is overwritten. Keep the length so resize need not
+        // zero the previous preview on each frame.
         self.rows = 0;
         self.append(y, width, height);
     }
 
     fn append(&mut self, y: wmedia_core::Plane<'_>, width: usize, height: usize) {
         self.stride = width.div_ceil(16) * 4;
-        let start = self.data.len();
+        let start = self.stride * self.rows;
         self.rows += height.div_ceil(16) * 4;
         self.data.resize(self.stride * self.rows, 0);
         // Average the centre 2x2 of each 4x4 cell. Extend the visible
@@ -78,8 +79,12 @@ impl Image {
                 .zip(a.as_chunks::<4>().0)
                 .zip(b.as_chunks::<4>().0)
             {
-                *v = ((u16::from(a[1]) + u16::from(a[2]) + u16::from(b[1]) + u16::from(b[2]) + 2)
-                    >> 2) as u8;
+                // Load whole cells so adjacent pairs share a vector load.
+                let pair = |cell| {
+                    let pixels = u32::from_le_bytes(cell);
+                    ((pixels >> 8) & 255) + ((pixels >> 16) & 255)
+                };
+                *v = ((pair(*a) + pair(*b) + 2) >> 2) as u8;
             }
             for (i, v) in edge.iter_mut().enumerate() {
                 let i = full + i;
@@ -130,17 +135,17 @@ impl Image {
     // Return a displacement and its savings relative to zero motion.
     // A merely plausible pan must not hide a much better scroll.
     fn axis_translation(&self, reference: &Self, vertical_only: bool) -> ([i8; 2], u32) {
+        const PAN_REACH: usize = 96;
         let horizontal = if vertical_only {
             6
         } else {
-            (self.stride / 3).min(96)
+            (self.stride / 3).min(PAN_REACH)
         };
         let vertical = if vertical_only {
             (self.rows / 3).min(64)
         } else {
             6
         };
-        let reach = if vertical_only { 0 } else { horizontal as i32 };
         // Jitter a 16 by 8 grid inside the common area. The first two
         // cycles already visit every row, for the coarse comparison.
         let mut grid = [(0usize, 0u8); 128];
@@ -179,11 +184,32 @@ impl Image {
         // over the colocated samples on the complete grid. The normal
         // per-block cost still decides whether a link receives credit.
         let mut shortlist = [(u32::MAX, 0, 0); 4];
+        let reach = if vertical_only { 0 } else { horizontal };
+        // Each coarse score is at most 32 * 64.
+        let mut scores = [0u16; 2 * PAN_REACH + 1];
+        let row = &mut scores[..2 * reach + 1];
         for y in -(vertical as i32)..=vertical as i32 {
-            for x in -reach..=reach {
-                let score = cost(x, y, shortlist[3].0, 32);
+            if vertical_only {
+                row[0] = cost(0, y, shortlist[3].0, 32) as u16;
+            } else {
+                // Accumulate across horizontal offsets for one sample at
+                // a time. The reference loads are contiguous and vectorize.
+                row.fill(0);
+                let shift = y as isize * self.stride as isize - reach as isize;
+                for &(pos, value) in &grid[..32] {
+                    let start = pos.wrapping_add_signed(shift);
+                    let pixels = &reference.data[start..start + row.len()];
+                    for (score, &pixel) in row.iter_mut().zip(pixels) {
+                        *score += u16::from(value.abs_diff(pixel).min(64));
+                    }
+                }
+            }
+            // Visit in scan order. Equal scores at the cutoff keep the
+            // earlier candidate even if the later tuple would sort first.
+            for (i, &score) in row.iter().enumerate() {
+                let score = u32::from(score);
                 if score < shortlist[3].0 {
-                    shortlist[3] = (score, x, y);
+                    shortlist[3] = (score, i as i32 - reach as i32, y);
                     shortlist.sort_unstable();
                 }
             }
@@ -1447,6 +1473,23 @@ mod tests {
             data: vec![0; 96],
         };
         assert_eq!(tiny.translation(&tiny), [0; 2]);
+    }
+
+    #[test]
+    fn coarse_pan_keeps_the_first_four_ties_in_scan_order() {
+        // Every row has more than four perfect matches. Later rows
+        // contain smaller x offsets, but the first row filled the list.
+        let grating = |shift: usize| {
+            let (stride, rows) = (288, 96);
+            let data = (0..stride * rows)
+                .map(|i| ((i % stride + i / stride + shift) % 17 * 15) as u8)
+                .collect();
+            Image { data, stride, rows }
+        };
+        assert_eq!(
+            grating(8).axis_translation(&grating(0), false),
+            ([-88, -6], 1024)
+        );
     }
 
     #[test]
