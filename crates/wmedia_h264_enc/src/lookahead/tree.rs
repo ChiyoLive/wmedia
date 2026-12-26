@@ -475,19 +475,6 @@ fn sad(a: [u8; 16], b: [u8; 16]) -> u32 {
     differences.into_iter().map(u32::from).sum()
 }
 
-#[test]
-fn preview_sad_preserves_every_byte_difference() {
-    for a in 0..=u8::MAX {
-        for b in (0..=u8::MAX).step_by(16) {
-            let row = std::array::from_fn(|i| b + i as u8);
-            let expected: u32 = row.iter().map(|&v| u32::from(a.abs_diff(v))).sum();
-            assert_eq!(sad([a; 16], row), expected);
-            assert_eq!(sad(row, [a; 16]), expected);
-        }
-    }
-    assert_eq!(sad([0; 16], [255; 16]), 4080);
-}
-
 impl Link {
     // Group planning and the optional B credit use one running seed
     // and a fixed matching scale, independent of the display-order map.
@@ -1718,6 +1705,74 @@ fn select(costs: &[[u32; 4]], max_b: usize, tuning: crate::tuning::GroupTuning) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_sad_preserves_every_byte_difference() {
+        for a in 0..=u8::MAX {
+            for b in (0..=u8::MAX).step_by(16) {
+                let row = std::array::from_fn(|i| b + i as u8);
+                let expected: u32 = row.iter().map(|&v| u32::from(a.abs_diff(v))).sum();
+                assert_eq!(sad([a; 16], row), expected);
+                assert_eq!(sad(row, [a; 16]), expected);
+            }
+        }
+        assert_eq!(sad([0; 16], [255; 16]), 4080);
+    }
+
+    #[test]
+    fn repeated_spatial_seeds_match_a_single_translation_at_preview_edges() {
+        let (stride, rows) = (23, 15);
+        let mut state = 43u32;
+        let data = (0..stride * rows)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect();
+        let image = Image { data, stride, rows };
+        let empty = Link::default();
+        let still = Link {
+            weight: 80,
+            ..empty
+        };
+        for y in 0..=rows - 4 {
+            for x in 0..=stride - 4 {
+                let block =
+                    |x, y| std::array::from_fn(|i| image.data[(y + i / 4) * stride + x + i % 4]);
+                assert_eq!(image.block(x, y), block(x, y));
+                let dx = if x < 5 { 5 } else { -5 };
+                let dy = if y < 3 { 3 } else { -3 };
+                let src = block(x.wrapping_add_signed(dx), y.wrapping_add_signed(dy));
+                let (dx, dy) = (dx as i8, dy as i8);
+                let seed = Link {
+                    dx,
+                    dy,
+                    weight: 120,
+                };
+                let inactive = Link { weight: 0, ..seed };
+                let estimate = |seeds, shift| {
+                    let (link, cost) = Link::estimate_with_translation(
+                        src,
+                        &image,
+                        [x, y],
+                        seeds,
+                        shift,
+                        Allocation::default(),
+                    );
+                    (link.dx, link.dy, link.weight, cost)
+                };
+                let expected = estimate([empty; 2], [dx, dy]);
+                assert_eq!(
+                    (expected.0, expected.1, expected.3),
+                    (dx, dy, MOTION_PENALTY)
+                );
+                for seeds in [[seed; 2], [inactive, seed], [still, seed], [seed, still]] {
+                    assert_eq!(estimate(seeds, [0; 2]), expected);
+                }
+                assert_eq!(estimate([still; 2], [0; 2]), estimate([empty; 2], [0; 2]));
+            }
+        }
+    }
 
     #[test]
     fn coherent_pan_requires_coverage_and_agreement() {
