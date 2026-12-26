@@ -422,6 +422,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "rusty-opus"
+version = "1.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17c21419cfe99ac0af2f70e7b766530676e82a483240d112d2bf2062e7c4d298"
+
+[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -685,6 +691,7 @@ dependencies = [
  "wmedia_h264_enc",
  "wmedia_h265",
  "wmedia_hw",
+ "wmedia_opus",
  "wmedia_scale",
  "wmedia_vp9",
 ]
@@ -731,6 +738,7 @@ dependencies = [
  "wmedia_h264_enc",
  "wmedia_h265",
  "wmedia_hw",
+ "wmedia_opus",
  "wmedia_vp9",
 ]
 
@@ -821,6 +829,14 @@ dependencies = [
  "wmedia_h264_enc",
  "wmedia_h265",
  "wmedia_vp9",
+]
+
+[[package]]
+name = "wmedia_opus"
+version = "0.1.0"
+dependencies = [
+ "rusty-opus",
+ "wmedia_core",
 ]
 
 [[package]]

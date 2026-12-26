@@ -40,6 +40,9 @@ enum Encoder {
     /// Our encoder for AAC-LC
     #[command(subcommand)]
     Aac(audio::enc::aac::Command),
+    /// Our encoder for Opus
+    #[command(subcommand)]
+    Opus(audio::enc::opus::Command),
 }
 
 #[derive(Subcommand)]
@@ -56,6 +59,9 @@ enum Decoder {
     /// Decoders for AV1
     #[command(subcommand)]
     Av1(dec::Command),
+    /// Our decoder for Opus
+    #[command(subcommand)]
+    Opus(audio::dec::opus::Command),
 }
 
 fn main() -> Result<()> {
@@ -71,10 +77,12 @@ fn main() -> Result<()> {
         }
         Direction::Enc(Encoder::H264(command)) => enc::h264::run(command),
         Direction::Enc(Encoder::Aac(command)) => audio::enc::aac::run(&command),
+        Direction::Enc(Encoder::Opus(command)) => audio::enc::opus::run(&command),
         Direction::Dec(Decoder::H264(command)) => dec::h264::run(command),
         Direction::Dec(Decoder::H265(command)) => dec::h265::run(command),
         Direction::Dec(Decoder::Vp9(command)) => dec::vp9::run(command),
         Direction::Dec(Decoder::Av1(command)) => dec::av1::run(command),
+        Direction::Dec(Decoder::Opus(command)) => audio::dec::opus::run(&command),
         Direction::Mux(run) => mux::run(&run),
         Direction::BdRate => bd_rates(),
     }

@@ -21,6 +21,8 @@ pub use wmedia_h264_enc as h264_enc;
 pub use wmedia_h265 as h265;
 #[cfg(feature = "hw")]
 pub use wmedia_hw as hw;
+#[cfg(feature = "opus")]
+pub use wmedia_opus as opus;
 #[cfg(feature = "scale")]
 pub use wmedia_scale as scale;
 #[cfg(feature = "vp9")]

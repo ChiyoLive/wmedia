@@ -1,9 +1,11 @@
 import hashlib
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import shutil
 import subprocess
+import tarfile
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -85,6 +87,32 @@ class StreamTests(unittest.TestCase):
             self.assertRaises(ValueError, streams.pinned, recipe)
             self.assertRaises(ValueError, streams.update, lock, rows, {"c": other}, self.root)
         self.assertEqual({p.name for p in self.root.iterdir()}, {"a.csv", "a.lock.csv", "sources", "streams"})
+
+    def test_sound_keeps_its_right_output(self):
+        row = ROW | {"codec": "opus", "provider": "opus", "source_id": "vectors.tar.gz", "members": "a.bit|a.dec"}
+
+        def fetch(row, root):
+            path = corpus.source_path(row, root)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(path, "w:gz") as file:
+                for name, data in (("a.bit", b"stream"), ("a.dec", bytes(40))):
+                    info = tarfile.TarInfo("folder/" + name)
+                    info.size = len(data)
+                    file.addfile(info, BytesIO(data))
+        streams.check(row)
+        for wrong in ({"members": "a.bit"}, {"members": ""}, {"start_time_ms": "0", "frame_count": "5"}):
+            self.assertRaises(ValueError, streams.check, row | wrong)
+        with patch.object(corpus, "fetch", side_effect=fetch):
+            locked = streams.process(row, self.root)
+            self.assertEqual(locked["frames"], "10")
+            output = streams.output_path(locked, self.root)
+            self.assertEqual(output.read_bytes(), bytes(40))
+            self.assertEqual(streams.sync(locked, self.root), "ready")
+            output.write_bytes(b"other")
+            self.assertRaises(ValueError, streams.sync, locked, self.root)
+            output.unlink()
+            self.assertEqual(streams.sync(locked, self.root), "added")
+            self.assertEqual(output.read_bytes(), bytes(40))
 
     def test_an_md5_confirms_what_ffmpeg_decodes(self):
         file = self.root / "a.md5"

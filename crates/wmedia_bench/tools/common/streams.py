@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 
@@ -24,6 +25,10 @@ SETS = ("conformance", "speed")
 CODECS = {"h264": ("h264", "h264_mp4toannexb"), "h265": ("hevc", "hevc_mp4toannexb"),
           # The time of a packet is its number, because some streams have a time twice.
           "vp9": ("ivf", "setts=ts=N"), "av1": ("ivf", "setts=ts=N")}
+# Sound decoders may round differently, so the right output is kept too: stereo with 16 bits.
+SOUND = ("opus",)
+SOUND_FRAME = 4
+ARCHIVES = (".zip", ".tar.gz")
 # FFmpeg's own decoder for VP9 also returns the lower spatial layers, and that for AV1 needs a GPU.
 REFERENCE = {"vp9": ["-c:v", "libvpx-vp9"], "av1": ["-c:v", "libdav1d"]}
 # These have the MD5 of each picture in a file next to the stream.
@@ -39,15 +44,17 @@ def check(row):
         raise ValueError("wrong column count")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", row["stream_id"]):
         raise ValueError("invalid stream_id")
-    for field, allowed in (("set", SETS), ("codec", CODECS), ("needs", NEEDS)):
+    for field, allowed in (("set", SETS), ("codec", (*CODECS, *SOUND)), ("needs", NEEDS)):
         if row[field] not in allowed:
             raise ValueError(f"unknown {field} {row[field]!r}")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", row["license"]):
         raise ValueError("expected license identifier or unknown")
     if source_url(row).endswith(".md5"):
         raise ValueError("checksums belong to their stream")
-    if source_url(row).endswith(".zip") != bool(row["members"]):
-        raise ValueError("members name the files in a zip archive")
+    if source_url(row).endswith(ARCHIVES) != bool(row["members"]):
+        raise ValueError("members name the files in an archive")
+    if row["codec"] in SOUND and (row["members"].count("|") != 1 or row["frame_count"]):
+        raise ValueError("sound needs a whole stream and its right output")
     if bool(row["start_time_ms"]) != bool(row["frame_count"]):
         raise ValueError("a cut has both start_time_ms and frame_count")
     if row["frame_count"] and not (row["start_time_ms"].isdecimal() and re.fullmatch(r"[1-9][0-9]*", row["frame_count"])):
@@ -104,23 +111,34 @@ def add_selection(parser):
                         help="cache directory (default: WMEDIA_CORPUS_DIR or ~/.cache/wmedia/corpus)")
     parser.add_argument("--stream", action="append", help="only these streams")
     parser.add_argument("--set", choices=SETS)
-    parser.add_argument("--codec", choices=CODECS)
+    parser.add_argument("--codec", choices=(*CODECS, *SOUND))
 
 
 def stream_path(row, root):
     return root / "streams" / f"{row['stream_sha256']}.{row['codec']}"
 
 
+def output_path(row, root):
+    """The right output of a sound stream."""
+    return root / "streams" / f"{row['output_sha256']}.s16"
+
+
 def unpack(archive, names, folder):
     """Extract files by their base name."""
     found = []
-    with zipfile.ZipFile(archive) as file:
-        members = {PurePosixPath(i.filename.replace("\\", "/")).name: i for i in file.infolist() if not i.is_dir()}
+    packed = zipfile.is_zipfile(archive)
+    with zipfile.ZipFile(archive) if packed else tarfile.open(archive) as file:
+        if packed:
+            members = {i.filename.replace("\\", "/"): i for i in file.infolist() if not i.is_dir()}
+        else:
+            members = {i.name: i for i in file if i.isfile()}
+        members = {PurePosixPath(name).name: i for name, i in members.items()}
         for n, name in enumerate(names):
             if name not in members:
                 raise ValueError(f"no {name} in the archive")
             found.append(folder / f"member{n}")
-            with file.open(members[name]) as source, found[-1].open("wb") as out:
+            with file.open(members[name]) if packed else file.extractfile(members[name]) as source, \
+                    found[-1].open("wb") as out:
                 shutil.copyfileobj(source, out, 1 << 20)
     return found
 
@@ -158,9 +176,11 @@ def build(row, folder, root):
     return stream, *files[1:2]
 
 
-def publish(stream, row, root):
+def publish(stream, row, root, output=()):
     path = stream_path(row, root)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if row["codec"] in SOUND:
+        output[0].replace(output_path(row, root))
     stream.replace(path)
 
 
@@ -171,13 +191,18 @@ def workspace(root):
 
 def sync(row, root):
     path = stream_path(row, root)
-    if path.exists():
+    sound = row["codec"] in SOUND
+    if path.exists() and (not sound or output_path(row, root).exists()):
         corpus.digest(path, row["stream_sha256"])
+        if sound:
+            corpus.digest(output_path(row, root), row["output_sha256"])
         return "ready"
     with workspace(root) as tmp:
-        stream, *_ = build(row, Path(tmp), root)
+        stream, *output = build(row, Path(tmp), root)
         corpus.digest(stream, row["stream_sha256"])
-        publish(stream, row, root)
+        if sound:
+            corpus.digest(output[0], row["output_sha256"])
+        publish(stream, row, root, output)
     return "added"
 
 
@@ -275,6 +300,14 @@ def process(row, root):
     """Prepare the stream anew and measure it."""
     with workspace(root) as tmp:
         stream, *output = build(row, Path(tmp), root)
+        if row["codec"] in SOUND:
+            size = output[0].stat().st_size
+            if not size or size % SOUND_FRAME:
+                raise ValueError(f"{row['stream_id']}: the right output is not stereo with 16 bits")
+            locked = {**row, "frames": str(size // SOUND_FRAME), "stream_sha256": corpus.digest(stream),
+                      "output_sha256": corpus.digest(output[0])}
+            publish(stream, locked, root, output)
+            return locked
         # Only the suite has streams like that, and the others are large.
         readable = in_order(stream, row["codec"], Path(tmp)) if output else stream
         frames = count(readable, row["codec"])
@@ -344,10 +377,10 @@ def main():
         for name, row in chosen.items():
             try:
                 print(name, sync(row, root), flush=True)
-            except (OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as e:
+            except (OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile, tarfile.TarError) as e:
                 print(f"{name}: {e}", file=sys.stderr, flush=True)
                 failed += 1
-    except (OSError, ValueError, csv.Error, subprocess.CalledProcessError, zipfile.BadZipFile) as e:
+    except (OSError, ValueError, csv.Error, subprocess.CalledProcessError, zipfile.BadZipFile, tarfile.TarError) as e:
         sys.exit(str(e))
     if failed:
         sys.exit(f"{failed} of {len(chosen)} streams failed")

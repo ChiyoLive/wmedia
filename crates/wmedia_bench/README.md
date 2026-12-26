@@ -28,11 +28,12 @@ Use the `bench` function above for the examples below. The runner verifies the s
 | `video enc h264` | Video from `av.enc.csv`, or H.264 streams for NVENC | `check`, `speed`, `quality`, `report`, [product runs and diagnostics](#compare-against-the-reference-encoders) |
 | `video dec h264` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
 | `video dec h265`, `video dec vp9`, `video dec av1` | Streams of the format from `av.dec.csv`, only with `--backend d3d12` or `d3d11` | `check`, `speed`, `report` |
-| `audio enc aac` | Audio from `av.enc.csv`, `--input synthetic`, or an unsaved local file | `check`, `speed`, `quality`, `report` |
+| `audio enc aac`, `audio enc opus` | Audio from `av.enc.csv`, `--input synthetic`, or an unsaved local file | `check`, `speed`, `quality`, `report` |
+| `audio dec opus` | Opus streams from `av.dec.csv` | `check`, `speed`, `report` |
 | `mux mp4`, `mux fmp4`, `mux flv` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
 
 - For raw clips select `--split dev` or `--split regression`. Repeat the option to combine both. `--manifest PATH` requires a matching `.lock.csv`. Holdout media stay closed, including when a clip is named directly.
-- For encoded streams select `--set speed` or `--set conformance`. The latter exercises decoder support and rejection. Use the speed set for timing and muxing.
+- For encoded streams select `--set speed` or `--set conformance`. The latter exercises decoder support and rejection. Use the speed set for timing and muxing. Opus has only the conformance set, for both.
 - `speed` checks correctness, then takes the median of three alternating rounds by default. `--rounds 1` is useful for a smoke test. Run one job at a time. Linux, macOS and Windows monitor other CPU activity. On Linux the monitor respects affinity and counts stolen VM time.
 - `quality` measures fidelity and actual bitrate outside speed trials. H.264 product decisions use [separate, fully verified measurements](#compare-against-the-reference-encoders).
 - `report` reads measurements without a media cache. Use `--machine "CPU name"` for a different processor. H.264 curve reports need the Rust driver for BD-rate integration. A regression returns a nonzero status.
@@ -53,10 +54,10 @@ Code, scripts, presets and notes share one order: audio or video, then `enc` or 
 |---|---|
 | `src/video/enc/h264` | `wmedia_bench enc h264 track` and `compare` to tune the software encoder, `run` for the presets and a GPU |
 | `src/video/dec` | `wmedia_bench dec FORMAT run`, `compare` and `damage`. A format or backend adds only its packets and settings |
-| `src/audio` | `wmedia_bench enc aac run`, and the ear model |
+| `src/audio` | `wmedia_bench enc aac run`, `enc opus run`, `dec opus run` and `compare`, and the ear model |
 | `src/mux.rs` | `wmedia_bench mux`, which records a raw stream into a container |
 | `tools/common` | Corpus, streams, process measurement and the records of results |
-| `tools/video/enc`, `tools/video/dec`, `tools/audio/enc` | Comparisons with other codecs |
+| `tools/video/enc`, `tools/video/dec`, `tools/audio/enc`, `tools/audio/dec` | Comparisons with other codecs |
 | `tools/mux` | Check and timing of the MP4 and FLV writers |
 | `datasets` | [Clips and encoded streams](datasets/README.md) |
 | `research` | [Results and what we learned](research/README.md) |
@@ -208,6 +209,29 @@ bench audio enc aac report
 - **Limits.** The model follows parts of BS.1387 but is not PEAQ and was not checked against listeners. Use it to compare encoders and versions, then listen. The version 1 archive includes validation audio. Use development inputs for new trials. Only the built-in FFmpeg AAC reference and reproducible inputs can be saved.
 
 The [AAC notes](research/audio/enc/aac.md) have the results, and [results.csv](research/audio/enc/results.csv) holds the original records.
+
+## Follow the Opus codec
+
+Compare encoder and decoder with libopus, which FFmpeg calls. FFmpeg needs `libopus` for that.
+
+```sh
+python3 "$B/tools/common/corpus.py" sync --media audio --split dev
+python3 "$B/tools/common/streams.py" sync --codec opus
+bench audio enc opus check --split dev
+bench audio enc opus speed --split dev --save
+bench audio enc opus quality --split dev --save
+bench audio dec opus check --set conformance
+bench audio dec opus speed --set conformance --save
+bench audio dec opus report
+```
+
+- **Correctness comes first.** The decoder must return every sample of the 12 test vectors, within one step of 16 bits, for stereo and for mono. Mono counts next to the average of both sides. Streams of the encoder must decode with libopus to the right length and position.
+- **The goal is 90% of the speed of libopus.**
+- **Speed counts only the codec.** Both sides run hundreds of times faster than real time, so reading and converting samples in FFmpeg would flatter us. For libopus we take the CPU time of its thread in FFmpeg. For ours we take the time inside the calls of our session, including the copies of samples and packets. The input repeats until it has at least 300 seconds. `cpu` and `memory` still count the whole process.
+- **Platforms.** Only Windows and Linux tell the CPU time of a thread in another program, so `speed` does not run on macOS. `check` and `quality` do.
+- **Quality** works [as for AAC](#follow-the-aac-encoder), at 64, 96 and 128 kbit/s. libopus uses a different rate for the same target, so read the ratios next to the actual bitrate. Only the packets count for it, without a container.
+
+See the notes on the [encoder](research/audio/enc/opus.md) and the [decoder](research/audio/dec/opus.md).
 
 ## Follow the muxers
 
