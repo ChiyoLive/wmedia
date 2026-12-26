@@ -46,6 +46,7 @@ pub(crate) struct Pan {
     previous: Image,
     current: Image,
     spans: Vec<[usize; 2]>,
+    grid: Vec<(usize, u8)>,
 }
 
 impl Pan {
@@ -57,11 +58,13 @@ impl Pan {
             if stride < 24 || rows < 24 {
                 return [0; 2];
             }
-            // The input geometry is fixed. Cache the span of each row
-            // reachable by any sample at any pan offset.
+            // The input geometry is fixed. Cache each sample position and
+            // the span of each row reachable at any pan offset.
             let reach = pan_reach(stride);
             self.spans.resize(rows, [stride, 0]);
+            self.grid.reserve_exact(GRID_SAMPLES);
             for [x, y] in sample_points(stride, rows, reach, PAN_MARGIN) {
+                self.grid.push((y * stride + x, 0));
                 for [lo, hi] in &mut self.spans[y - PAN_MARGIN..=y + PAN_MARGIN] {
                     *lo = (*lo).min(x - reach);
                     *hi = (*hi).max(x + reach + 1);
@@ -79,7 +82,12 @@ impl Pan {
             return [0; 2];
         }
         // One preview cell is four luma pixels, or sixteen quarter-pels.
-        let (shift, _) = self.current.axis_translation(&self.previous, false);
+        let (shift, _) = self.current.search_axis(
+            &self.previous,
+            &mut self.grid,
+            pan_reach(self.current.stride),
+            PAN_MARGIN,
+        );
         shift.map(|v| i32::from(v) * 16)
     }
 
@@ -203,12 +211,25 @@ impl Image {
             PAN_MARGIN
         };
         let mut grid = [(0usize, 0u8); GRID_SAMPLES];
-        let mut still = 0u32;
         let points = sample_points(self.stride, self.rows, horizontal, vertical);
-        for (sample, [x, y]) in grid.iter_mut().zip(points) {
-            let pos = y * self.stride + x;
-            *sample = (pos, self.data[pos]);
-            still += u32::from(self.data[pos].abs_diff(reference.data[pos]).min(64));
+        for ((pos, _), [x, y]) in grid.iter_mut().zip(points) {
+            *pos = y * self.stride + x;
+        }
+        let reach = if vertical_only { 0 } else { horizontal };
+        self.search_axis(reference, &mut grid, reach, vertical)
+    }
+
+    fn search_axis(
+        &self,
+        reference: &Self,
+        grid: &mut [(usize, u8)],
+        reach: usize,
+        vertical: usize,
+    ) -> ([i8; 2], u32) {
+        let mut still = 0u32;
+        for (pos, value) in grid.iter_mut() {
+            *value = self.data[*pos];
+            still += u32::from(value.abs_diff(reference.data[*pos]).min(64));
         }
         let quiet = grid.len() as u32 * 5;
         if still < quiet {
@@ -230,27 +251,40 @@ impl Image {
             sum
         };
 
+        // The final nearby-match threshold is always at least tolerance.
+        // A short horizontal step below it rules out every distant winner.
+        let tolerance = 2 * grid.len() as u32;
+        if reach != 0 {
+            for x in [-1, 1, -2, 2, -3, 3] {
+                if cost(x, 0, tolerance, grid.len()) < tolerance {
+                    return ([0; 2], 0);
+                }
+            }
+        }
+
         // Keep a short list on a subset, then require a clear improvement
         // over the colocated samples on the complete grid. The normal
         // per-block cost still decides whether a link receives credit.
         let mut shortlist = [(u32::MAX, 0, 0); 4];
-        let reach = if vertical_only { 0 } else { horizontal };
         // Each coarse score is at most 32 * 64.
         let mut scores = [0u16; 2 * PAN_REACH + 1];
         let row = &mut scores[..2 * reach + 1];
         for y in -(vertical as i32)..=vertical as i32 {
-            if vertical_only {
+            if reach == 0 {
                 row[0] = cost(0, y, shortlist[3].0, 32) as u16;
             } else {
-                // Accumulate across horizontal offsets for one sample at
-                // a time. The reference loads are contiguous and vectorize.
+                // Consecutive offsets vectorize. Two clipped errors fit
+                // in one byte, so each pair needs just one widening add.
                 row.fill(0);
                 let shift = y as isize * self.stride as isize - reach as isize;
-                for &(pos, value) in &grid[..32] {
+                let width = row.len();
+                let pixels = |pos: usize| {
                     let start = pos.wrapping_add_signed(shift);
-                    let pixels = &reference.data[start..start + row.len()];
-                    for (score, &pixel) in row.iter_mut().zip(pixels) {
-                        *score += u16::from(value.abs_diff(pixel).min(64));
+                    &reference.data[start..start + width]
+                };
+                for &[(a, va), (b, vb)] in grid[..32].as_chunks::<2>().0 {
+                    for ((score, &pa), &pb) in row.iter_mut().zip(pixels(a)).zip(pixels(b)) {
+                        *score += u16::from(va.abs_diff(pa).min(64) + vb.abs_diff(pb).min(64));
                     }
                 }
             }
@@ -280,7 +314,6 @@ impl Image {
         // better match than the actual motion. Such a link can rule
         // out a useful B group. Prefer a nearby match if it is better
         // or has nearly the same small error on the complete grid.
-        let tolerance = 2 * grid.len() as u32;
         let threshold = limit.max((limit + tolerance).min(quiet));
         for y in -3..=3 {
             for x in -3..=3 {
@@ -1495,7 +1528,10 @@ mod tests {
                 continue;
             }
             let reach = pan_reach(image.stride);
-            for [x, y] in sample_points(image.stride, image.rows, reach, PAN_MARGIN) {
+            assert_eq!(pan.grid.len(), GRID_SAMPLES);
+            let points = sample_points(image.stride, image.rows, reach, PAN_MARGIN);
+            for (&(pos, _), [x, y]) in pan.grid.iter().zip(points) {
+                assert_eq!(pos, y * image.stride + x);
                 for row in y - PAN_MARGIN..=y + PAN_MARGIN {
                     let pos = row * image.stride + x;
                     assert!(
@@ -1578,25 +1614,33 @@ mod tests {
 
     #[test]
     fn a_nearly_equal_short_step_disqualifies_a_distant_copy() {
-        // Adjacent periods differ by one luma level. Moving by a
-        // whole period plus one cell has an exact long match.
-        let grating = |dx: usize| {
+        // Moving by a whole period plus one cell has an exact long match.
+        let grating = |dx: usize, step: usize| {
             let (stride, rows) = (180, 96);
             let data = (0..stride * rows)
                 .map(|i| {
                     let x = i % stride + dx;
                     let y = i / stride;
                     let texture = (x % 17 * 79 + y * 31 + (y / 5) * 29) % 208;
-                    (texture + x / 17) as u8
+                    (texture + step * (x / 17)) as u8
                 })
                 .collect();
             Image { data, stride, rows }
         };
-        let reference = grating(0);
-        let current = grating(18);
+        let reference = grating(0, 1);
+        let current = grating(18, 1);
         assert_eq!(current.block(20, 8), reference.block(38, 8));
         assert_ne!(current.block(20, 8), reference.block(21, 8));
         assert_eq!(current.translation(&reference), [0; 2]);
+        // At exactly two levels per sample the strict cutoff keeps the
+        // distant match, even for the largest short step tested early.
+        let reference = grating(0, 2);
+        for dx in [14, 16, 18, 20] {
+            assert_eq!(
+                grating(dx, 2).axis_translation(&reference, false),
+                ([dx as i8, 0], 1024)
+            );
+        }
     }
 
     #[test]

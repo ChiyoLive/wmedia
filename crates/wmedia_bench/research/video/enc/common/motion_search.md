@@ -38,6 +38,10 @@ ZeroLatency High can also omit preview cells outside the reach of all 128 sample
 
 We kept the spans. Against the row search with complete previews on the same i5, two runs pinned to different cores reduced the complete still-frame check by 21–24% at 1080p and 19–35% at 2160p (median paired times, seven alternating rounds of 128 calls). At 720p the effect on preview time was small compared with timing variation. We also tried checking all 49 nearby offsets before the coarse search. That shortened an exact four-pixel step but added work on scene changes and longer moves, so we kept the original check after the shortlist.
 
+The narrower early check tests only the six horizontal steps of ±4, ±8 and ±12 pixels. The final nearby-match threshold is at least 256, even when the distant match has zero error. If one of these steps costs strictly less than 256 over all 128 samples, the final test would reject every distant match. At equality the full search still runs. Each probe stops as soon as the sum reaches 256. The 49-offset check remains in place after the shortlist.
+
+ZeroLatency High reuses a 128-entry grid of positions and sample values, costing 2,048 bytes on a 64-bit target plus the vector header. Each P picture refreshes the values at those positions. In the coarse horizontal search each pair of errors sums to at most 128 after clipping, so two samples can share a widening addition without changing any score.
+
 ### Game camera motion
 
 - **Problem:** Game footage covers very different camera paths. A vehicle can move quickly while the player and most of the background move little from side to side. The original 16 game and composite clips also include several windows and resolutions of the same work.
