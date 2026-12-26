@@ -392,8 +392,43 @@ mod threads {
     }
 
     #[test]
+    fn sessions_sharing_a_pool_keep_their_own_picture_limits() {
+        let packets = clip(config(EncodingMode::ZeroLatency), [64, 64], 8).packets;
+        let expected = decode(packets.iter().cloned());
+        let pool = pool(4);
+        // Keep every worker busy so neither session can complete a
+        // picture while we check backpressure. Dropping the senders
+        // releases the workers even if an assertion fails.
+        let gates = [(); 4].map(|_| {
+            let (ready, started) = mpsc::channel();
+            let (go, gate) = mpsc::channel::<()>();
+            pool.spawn(move || {
+                let _ = ready.send(());
+                let _ = gate.recv();
+            });
+            started.recv_timeout(Duration::from_secs(20)).unwrap();
+            go
+        });
+        let mut sessions = [(decoder(&pool, None), 5), (decoder(&pool, Some(4)), 4)];
+        for (session, limit) in &mut sessions {
+            for packet in &packets[..*limit] {
+                session.send(packet.clone()).unwrap();
+            }
+            assert!(matches!(
+                session.send(packets[*limit].clone()),
+                Err(SubmitError::Full(_))
+            ));
+        }
+        drop(gates);
+        for (session, limit) in sessions {
+            let frames = decode_with(session, packets[limit..].iter().cloned());
+            assert!(same(&frames, &expected));
+        }
+    }
+
+    #[test]
     fn threads_do_not_change_the_frames() {
-        let pools = [1, 3].map(pool);
+        let pools = [1, 3, 8].map(pool);
         for config in configurations() {
             let packets = clip(config, [178, 98], 24).packets;
             let expected = decode(packets.iter().cloned());

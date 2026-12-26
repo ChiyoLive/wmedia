@@ -139,9 +139,9 @@ fn downstream_codec_reaches_real_mp4_tables() {
     let entry = mapping.sample_entry(&packet.stream).unwrap();
     packet.timing.duration = Some(3000);
     for kind in [Container::Mp4, Container::FragmentedMp4] {
-        let mut mux = Recording::mapped_video(kind, None, packet.stream.clone(), &mapping).unwrap();
+        let mut mux = Recording::mapped_video(kind, packet.stream.clone(), &mapping).unwrap();
         let mut bytes = mux.video(&packet).unwrap().to_vec();
-        bytes.extend_from_slice(&mux.finish().unwrap());
+        bytes.extend_from_slice(&mux.finish().unwrap().data);
         assert!(bytes.windows(entry.len()).any(|s| s == entry.as_ref()));
         assert!(bytes.windows(10).any(|s| s == b"mdatsample"));
     }

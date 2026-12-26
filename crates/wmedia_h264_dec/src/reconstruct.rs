@@ -2,7 +2,7 @@
 use crate::{
     macroblock::{Coefficients, Kind, LEFT, Mb, RASTER, Split, Syntax, TOP, TOP_LEFT, TOP_RIGHT},
     picture::{Layout, MotionRows, Outcome, Picture},
-    slice::{Scale, Slice},
+    slice::{Scale, Slice, Weighting},
 };
 use wmedia_dsp::h264::BlockFns;
 
@@ -10,6 +10,7 @@ use wmedia_dsp::h264::BlockFns;
 pub(crate) struct Target<'a> {
     /// The samples that still change.
     pub planes: [&'a mut [u8]; 3],
+    pub sources: &'a [[&'a [u8]; 3]],
     /// Position of the first of them in the whole plane.
     pub first: [usize; 3],
     pub layout: Layout,
@@ -29,9 +30,9 @@ pub(crate) fn conceal_row(
     row: usize,
 ) {
     let width = target.layout.width;
-    for x in 0..width {
+    for (x, mb) in syntax.mbs.iter().enumerate() {
         let at = row * width + x;
-        if syntax.mbs[at].kind != Kind::Lost {
+        if mb.kind != Kind::Lost {
             continue;
         }
         target.outcome.lost = true;
@@ -60,9 +61,8 @@ pub(crate) fn reconstruct_row(
     row: usize,
 ) {
     let width = target.layout.width;
-    for x in 0..width {
+    for (x, mb) in syntax.mbs.iter().enumerate() {
         let at = row * width + x;
-        let mb = &syntax.mbs[at];
         let Some(slice) = usize::from(mb.slice)
             .checked_sub(1)
             .and_then(|i| slices.get(i))
@@ -79,12 +79,22 @@ pub(crate) fn reconstruct_row(
                 target.chroma_residual(mb, blocks, x, row);
             }
             _ => {
-                target.intra_luma(mb, blocks, x, row);
-                target.intra_chroma(mb, x, row);
+                target.intra_luma(mb, blocks, x, row, &syntax.last_line[0]);
+                target.intra_chroma(mb, x, row, &syntax.last_line);
                 target.chroma_residual(mb, blocks, x, row);
             }
         }
     }
+}
+
+type Source<'a> = (&'a [&'a [u8]; 3], [i32; 2]);
+
+/// Position and size in whole luma samples, reference origins in quarters.
+struct Partition<'a> {
+    position: [usize; 2],
+    size: [usize; 2],
+    first: Source<'a>,
+    second: Option<Source<'a>>,
 }
 
 // Side of the largest window of reference samples, and its row length here.
@@ -111,8 +121,19 @@ impl Reference<'_> {
         {
             return f(&self.data[top * self.stride + left..], self.stride);
         }
+        self.border([x, y], [w, h], f);
+    }
+
+    #[inline(never)]
+    fn border(&self, [x, y]: [i32; 2], [w, h]: [usize; 2], f: impl FnOnce(&[u8], usize)) {
+        let [width, height] = self.size;
         let mut copy = [0; WINDOW * WINDOW_STRIDE];
-        let (right, bottom) = (width as i32 - 1, height as i32 - 1);
+        // The same interval of every source row is inside the picture.
+        // Copy it as a span and extend the two ends independently. A window
+        // may lie entirely to either side.
+        let left = (-x).clamp(0, w as i32) as usize;
+        let start = x.clamp(0, width as i32) as usize;
+        let count = (width - start).min(w - left);
         for (row, y) in copy
             .as_chunks_mut::<WINDOW_STRIDE>()
             .0
@@ -120,10 +141,10 @@ impl Reference<'_> {
             .zip(y..)
             .take(h)
         {
-            let line = &self.data[y.clamp(0, bottom) as usize * self.stride..][..width];
-            for (v, x) in row[..w].iter_mut().zip(x..) {
-                *v = line[x.clamp(0, right) as usize];
-            }
+            let line = &self.data[y.clamp(0, height as i32 - 1) as usize * self.stride..][..width];
+            row[..left].fill(line[0]);
+            row[left..left + count].copy_from_slice(&line[start..start + count]);
+            row[left + count..w].fill(line[width - 1]);
         }
         f(&copy, WINDOW_STRIDE);
     }
@@ -154,10 +175,10 @@ impl Target<'_> {
         place: [usize; 2],
     ) {
         let mut part = |x: usize, y: usize, w: usize, h: usize| {
-            self.predict(slice, motion, at, place, [x, y, w, h]);
+            self.predict::<false>(slice, motion, at, place, [x, y, w, h]);
         };
         match mb.split {
-            Split::Whole => part(0, 0, 4, 4),
+            Split::Whole => self.predict::<true>(slice, motion, at, place, [0, 0, 4, 4]),
             Split::Rows => {
                 part(0, 0, 4, 2);
                 part(0, 2, 4, 2);
@@ -190,15 +211,63 @@ impl Target<'_> {
         }
     }
 
+    // A stationary macroblock can use the reference planes directly.
+    // There is no interpolation window to extend, even at the border.
+    fn stationary(
+        &mut self,
+        [x, y]: [usize; 2],
+        first: &[&[u8]; 3],
+        second: Option<&[&[u8]; 3]>,
+        scale: Option<Scale>,
+    ) {
+        let mut plane = |i: usize, size: usize| {
+            let stride = self.layout.stride(i);
+            let at = (y * stride + x) * size;
+            let a = &first[i][at..];
+            let dst = &mut self.planes[i][at - self.first[i]..];
+            let copy = |dst: &mut [u8], n: usize| {
+                for j in 0..n {
+                    dst[j * stride..][..n].copy_from_slice(&a[j * stride..][..n]);
+                }
+            };
+            if size == 16 {
+                copy(dst, 16)
+            } else {
+                copy(dst, 8)
+            }
+            if let Some(b) = second {
+                let b = &b[i][at..];
+                if let Some(s) = scale {
+                    self.kernels.combine(
+                        dst,
+                        stride,
+                        b,
+                        stride,
+                        [size, size],
+                        s.weights,
+                        s.offset,
+                        s.shift,
+                    );
+                } else {
+                    self.kernels.average(dst, stride, b, stride, [size, size]);
+                }
+            }
+        };
+        plane(0, 16);
+        plane(1, 8);
+        plane(2, 8);
+    }
+
     // `part` is in 4×4 blocks.
-    fn predict(
+    fn predict<const WHOLE: bool>(
         &mut self,
         slice: &Slice,
         motion: &MotionRows<'_>,
         at: usize,
         place: [usize; 2],
-        [bx, by, w, h]: [usize; 4],
+        part: [usize; 4],
     ) {
+        let [bx, by, w, h] = if WHOLE { [0, 0, 4, 4] } else { part };
         let at = at - motion.first;
         let quarter = bx / 2 + by / 2 * 2;
         let indices = [0, 1].map(|l| usize::try_from(motion.references[at][l][quarter]).ok());
@@ -211,73 +280,104 @@ impl Target<'_> {
             if let Some(used) = self.outcome.used.get_mut(slot) {
                 *used = true;
             }
-            Some((&*entry.picture, motion.vectors[list][at][4 * by + bx]))
+            let mv = motion.vectors[list][at][4 * by + bx];
+            let origin: [i32; 2] =
+                std::array::from_fn(|i| (position[i] * 4) as i32 + i32::from(mv[i]));
+            Some((self.sources.get(slot)?, origin))
         });
-        for component in 0..3 {
-            let shift = usize::from(component > 0);
-            let stride = self.layout.stride(component);
-            let size = [(w * 4) >> shift, (h * 4) >> shift];
-            let start = (position[1] >> shift) * stride + (position[0] >> shift);
-            let start = start - self.first[component];
-            let mut filled = false;
-            for (picture, vector) in entries.into_iter().flatten() {
-                let reference = Reference {
-                    data: picture.plane(component),
-                    stride,
-                    size: [
-                        (self.layout.width * 16) >> shift,
-                        (self.layout.height * 16) >> shift,
-                    ],
-                };
-                let (dst, dst_stride) = if filled {
-                    (&mut self.second[..], 16)
-                } else {
-                    (&mut self.planes[component][start..], stride)
-                };
-                filled = true;
-                // Quarter samples of luma are eighths of chroma.
-                let units = 2 + shift as u32;
-                let position = [0, 1]
-                    .map(|i| ((position[i] >> shift) as i32) + (i32::from(vector[i]) >> units));
-                let phase = vector.map(|v| (v & ((1 << units) - 1)) as u8);
-                if component == 0 {
-                    let position = position.map(|v| v - 2);
-                    reference.window(position, [WINDOW, size[1] + 5], |src, stride| {
-                        self.kernels.luma(dst, dst_stride, src, stride, size, phase);
-                    });
-                } else {
-                    reference.window(position, [size[0] + 1, size[1] + 1], |src, stride| {
-                        self.kernels
-                            .chroma(dst, dst_stride, src, stride, size, phase);
-                    });
-                }
-            }
-            let dst = &mut self.planes[component][start..];
-            let both = entries[0].is_some() && entries[1].is_some();
-            match slice.scale(component, indices) {
-                None if both => self.kernels.average(dst, stride, &self.second, 16, size),
-                None => {}
-                Some(Scale {
-                    weights,
-                    offset,
-                    shift,
-                }) if both => {
-                    self.kernels.combine(
-                        dst,
-                        stride,
-                        &self.second,
-                        16,
-                        size,
-                        weights,
-                        offset,
-                        shift,
-                    );
-                }
-                Some(s) => {
+        let (first, second) = match entries {
+            [Some(a), b] => (a, b),
+            [None, Some(b)] => (b, None),
+            [None, None] => return,
+        };
+        // Implicit weights depend only on the two reference pictures.
+        let scale = slice.scale(0, indices);
+        let here = position.map(|v| (4 * v) as i32);
+        if WHOLE
+            && first.1 == here
+            && second.is_none_or(|s| s.1 == here)
+            && !matches!(slice.weighting, Weighting::Explicit { .. })
+        {
+            return self.stationary(place, first.0, second.map(|s| s.0), scale);
+        }
+        let part = Partition {
+            position,
+            size: [4 * w, 4 * h],
+            first,
+            second,
+        };
+        self.plane::<false>(&part, 0, scale);
+        for component in 1..3 {
+            let weights = if matches!(slice.weighting, Weighting::Explicit { .. }) {
+                slice.scale(component, indices)
+            } else {
+                scale
+            };
+            self.plane::<true>(&part, component, weights);
+        }
+    }
+
+    #[inline(always)]
+    fn plane<const CHROMA: bool>(
+        &mut self,
+        part: &Partition<'_>,
+        component: usize,
+        weights: Option<Scale>,
+    ) {
+        let Partition {
+            position,
+            size: [w, h],
+            first,
+            second,
+        } = *part;
+        let shift = usize::from(CHROMA);
+        let stride = self.layout.stride(component);
+        let size = [w >> shift, h >> shift];
+        let start = (position[1] >> shift) * stride + (position[0] >> shift);
+        let start = start - self.first[component];
+        let dst = &mut self.planes[component][start..];
+        let predict = |(picture, origin): Source<'_>, dst: &mut [u8], dst_stride: usize| {
+            let reference = Reference {
+                data: picture[component],
+                stride,
+                size: [
+                    (self.layout.width * 16) >> shift,
+                    (self.layout.height * 16) >> shift,
+                ],
+            };
+            // The same origin is in quarters of luma and eighths of chroma.
+            let units = 2 + shift as u32;
+            let position = origin.map(|v| v >> units);
+            let phase = origin.map(|v| (v & ((1 << units) - 1)) as u8);
+            if !CHROMA {
+                let position = position.map(|v| v - 2);
+                reference.window(position, [WINDOW, size[1] + 5], |src, stride| {
+                    self.kernels.luma(dst, dst_stride, src, stride, size, phase);
+                });
+            } else {
+                reference.window(position, [size[0] + 1, size[1] + 1], |src, stride| {
                     self.kernels
-                        .scale(dst, stride, size, s.weights[0], s.offset, s.shift);
-                }
+                        .chroma(dst, dst_stride, src, stride, size, phase);
+                });
             }
+        };
+        predict(first, dst, stride);
+        if let Some(second) = second {
+            predict(second, &mut self.second, 16);
+            if let Some(Scale {
+                weights,
+                offset,
+                shift,
+            }) = weights
+            {
+                self.kernels
+                    .combine(dst, stride, &self.second, 16, size, weights, offset, shift);
+            } else {
+                self.kernels.average(dst, stride, &self.second, 16, size);
+            }
+        } else if let Some(s) = weights {
+            self.kernels
+                .scale(dst, stride, size, s.weights[0], s.offset, s.shift);
         }
     }
 
@@ -309,8 +409,12 @@ impl Target<'_> {
         if mb.coded >> 16 == 0 {
             return;
         }
-        // The blocks behind those of luma, which has one for each bit.
-        let mut blocks = &blocks[(mb.coded & 0xffff).count_ones() as usize..];
+        let luma = if mb.dc_grid {
+            1
+        } else {
+            (mb.coded & 0xffff).count_ones() as usize
+        };
+        let mut blocks = &blocks[luma..];
         for i in 0..8 {
             if mb.coded >> (16 + i) & 1 != 0 {
                 let component = 1 + i / 4;
@@ -324,20 +428,35 @@ impl Target<'_> {
         }
     }
 
-    fn intra_luma(&mut self, mb: &Mb, blocks: &[Coefficients], x: usize, y: usize) {
+    fn intra_luma(&mut self, mb: &Mb, blocks: &[Coefficients], x: usize, y: usize, top: &[u8]) {
         let stride = self.layout.stride(0);
         let start = 16 * (y * stride + x) - self.first[0];
         if mb.kind == Kind::Intra16 {
-            let edges = Edges::<16>::new(self.planes[0], stride, start, mb.available);
+            let edges = Edges::<16>::new(self.planes[0], stride, start, mb.available, top, 16 * x);
             let dst = &mut self.planes[0][start..];
+            let adjust = |p| (i16::from(p) + mb.flat[0]).clamp(0, 255) as u8;
             match mb.luma_mode {
-                0 => fill::<16>(dst, stride, |x, _| edges.top[x]),
-                1 => fill::<16>(dst, stride, |_, y| edges.left[y]),
+                0 => {
+                    let top = edges.top.map(adjust);
+                    fill::<16>(dst, stride, |x, _| top[x]);
+                }
+                1 => fill::<16>(dst, stride, |_, y| adjust(edges.left[y])),
                 2 => {
-                    let dc = edges.dc();
+                    let dc = adjust(edges.dc());
                     fill::<16>(dst, stride, |_, _| dc);
                 }
                 _ => edges.plane(dst, stride, 5, 6),
+            }
+            if mb.dc_grid {
+                for (by, dc) in blocks[0].as_chunks::<4>().0.iter().enumerate() {
+                    for row in 4 * by..4 * by + 4 {
+                        let line = &mut dst[row * stride..][..16];
+                        for (x, v) in line.iter_mut().enumerate() {
+                            *v = (i16::from(*v) + dc[x / 4]).clamp(0, 255) as u8;
+                        }
+                    }
+                }
+                return;
             }
             return self.luma_residual(mb, blocks, x, y);
         }
@@ -372,10 +491,11 @@ impl Target<'_> {
                 available |= TOP_RIGHT;
             }
             let plane = &mut *self.planes[0];
+            let above = (by == 0).then_some((top, 16 * x + 4 * bx));
             if eight {
-                predict_8x8(plane, stride, start, available, mb.modes[at]);
+                predict_8x8(plane, stride, start, available, mb.modes[at], above);
             } else {
-                predict_4x4(plane, stride, start, available, mb.modes[at]);
+                predict_4x4(plane, stride, start, available, mb.modes[at], above);
             }
             if mb.coded >> at & 1 != 0 {
                 let ac = mb.ac >> at & 1 != 0;
@@ -385,20 +505,24 @@ impl Target<'_> {
         }
     }
 
-    fn intra_chroma(&mut self, mb: &Mb, x: usize, y: usize) {
-        for component in 1..3 {
+    fn intra_chroma(&mut self, mb: &Mb, x: usize, y: usize, lines: &[Vec<u8>; 3]) {
+        for (component, top) in lines.iter().enumerate().skip(1) {
             let stride = self.layout.stride(component);
             let start = 8 * (y * stride + x) - self.first[component];
             let plane = &mut *self.planes[component];
-            let edges = Edges::<8>::new(plane, stride, start, mb.available);
+            let edges = Edges::<8>::new(plane, stride, start, mb.available, top, 8 * x);
             let dst = &mut plane[start..];
+            let adjust = |p| (i16::from(p) + mb.flat[component]).clamp(0, 255) as u8;
             match mb.chroma_mode {
                 0 => {
-                    let dc = edges.chroma_dc();
+                    let dc = edges.chroma_dc().map(adjust);
                     fill::<8>(dst, stride, |x, y| dc[x / 4 + y / 4 * 2]);
                 }
-                1 => fill::<8>(dst, stride, |_, y| edges.left[y]),
-                2 => fill::<8>(dst, stride, |x, _| edges.top[x]),
+                1 => fill::<8>(dst, stride, |_, y| adjust(edges.left[y])),
+                2 => {
+                    let top = edges.top.map(adjust);
+                    fill::<8>(dst, stride, |x, _| top[x]);
+                }
                 _ => edges.plane(dst, stride, 34, 6),
             }
         }
@@ -446,7 +570,7 @@ struct Edges<const N: usize> {
 }
 
 impl<const N: usize> Edges<N> {
-    fn new(plane: &[u8], stride: usize, start: usize, available: u8) -> Self {
+    fn new(plane: &[u8], stride: usize, start: usize, available: u8, top: &[u8], x: usize) -> Self {
         let mut edges = Self {
             top: [128; N],
             left: [128; N],
@@ -454,7 +578,7 @@ impl<const N: usize> Edges<N> {
             available,
         };
         if available & TOP != 0 {
-            edges.top.copy_from_slice(&plane[start - stride..][..N]);
+            edges.top.copy_from_slice(&top[x..][..N]);
         }
         if available & LEFT != 0 {
             for (y, v) in edges.left.iter_mut().enumerate() {
@@ -462,7 +586,7 @@ impl<const N: usize> Edges<N> {
             }
         }
         if available & TOP_LEFT != 0 {
-            edges.corner = plane[start - stride - 1];
+            edges.corner = top[x - 1];
         }
         edges
     }
@@ -608,7 +732,14 @@ fn directional<const N: usize>(dst: &mut [u8], stride: usize, mode: u8, edge: &[
 
 // Samples around a block of N in the order that `directional` expects.
 #[inline(always)]
-fn collect<const N: usize>(plane: &[u8], stride: usize, start: usize, available: u8) -> [u8; 32] {
+fn collect<const N: usize>(
+    plane: &[u8],
+    stride: usize,
+    start: usize,
+    available: u8,
+    above: Option<(&[u8], usize)>,
+) -> [u8; 32] {
+    let (top, x) = above.unwrap_or_else(|| (plane, start - stride));
     let mut edge = [128; 32];
     if available & LEFT != 0 {
         for y in 0..N {
@@ -616,11 +747,11 @@ fn collect<const N: usize>(plane: &[u8], stride: usize, start: usize, available:
         }
     }
     if available & TOP_LEFT != 0 {
-        edge[N] = plane[start - stride - 1];
+        edge[N] = top[x - 1];
     }
     if available & TOP != 0 {
         let n = if available & TOP_RIGHT != 0 { 2 * N } else { N };
-        edge[N + 1..][..n].copy_from_slice(&plane[start - stride..][..n]);
+        edge[N + 1..][..n].copy_from_slice(&top[x..][..n]);
         let last = edge[2 * N];
         edge[N + 1 + n..][..2 * N - n].fill(last);
     }
@@ -638,8 +769,15 @@ fn edge_dc<const N: usize>(edge: &[u8; 32], available: u8) -> u8 {
     .dc()
 }
 
-fn predict_4x4(plane: &mut [u8], stride: usize, start: usize, available: u8, mode: u8) {
-    let edge = collect::<4>(plane, stride, start, available);
+fn predict_4x4(
+    plane: &mut [u8],
+    stride: usize,
+    start: usize,
+    available: u8,
+    mode: u8,
+    above: Option<(&[u8], usize)>,
+) {
+    let edge = collect::<4>(plane, stride, start, available, above);
     let dst = &mut plane[start..];
     if mode == 2 {
         let dc = edge_dc::<4>(&edge, available);
@@ -650,8 +788,15 @@ fn predict_4x4(plane: &mut [u8], stride: usize, start: usize, available: u8, mod
 }
 
 // The neighbours of 8×8 blocks are smoothed first (clause 8.3.2.2.1).
-fn predict_8x8(plane: &mut [u8], stride: usize, start: usize, available: u8, mode: u8) {
-    let raw = collect::<8>(plane, stride, start, available);
+fn predict_8x8(
+    plane: &mut [u8],
+    stride: usize,
+    start: usize,
+    available: u8,
+    mode: u8,
+    above: Option<(&[u8], usize)>,
+) {
+    let raw = collect::<8>(plane, stride, start, available, above);
     let mut edge = raw;
     let [left, top, corner] = [LEFT, TOP, TOP_LEFT].map(|bit| available & bit != 0);
     if left {
@@ -678,5 +823,78 @@ fn predict_8x8(plane: &mut [u8], stride: usize, start: usize, available: u8, mod
         fill::<8>(dst, stride, |_, _| dc);
     } else {
         directional::<8>(dst, stride, mode, &edge);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_extend_each_border_without_using_padding() {
+        let data: Vec<_> = (0..19 * 15 + 16).map(|i| (i * 17) as u8).collect();
+        let reference = Reference {
+            data: &data,
+            stride: 19,
+            size: [16, 16],
+        };
+        for [w, h] in [[21, 21], [21, 9], [9, 9], [3, 5]] {
+            for x in [-8192, -21, -1, 0, 6, 15, 16, 8192] {
+                for y in [-8192, -1, 0, 7, 15, 16, 8192] {
+                    reference.window([x, y], [w, h], |pixels, stride| {
+                        for j in 0..h {
+                            for i in 0..w {
+                                let sx = (x + i as i32).clamp(0, 15) as usize;
+                                let sy = (y + j as i32).clamp(0, 15) as usize;
+                                assert_eq!(pixels[j * stride + i], data[sy * 19 + sx]);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dc_grid_matches_sixteen_separate_blocks() {
+        let layout = Layout {
+            width: 2,
+            height: 2,
+        };
+        let stride = layout.stride(0);
+        let grid: [i16; 16] = std::array::from_fn(|i| (i as i16 - 8) * 3400);
+        let mut separate = [[0; 16]; 16];
+        for (&i, block) in RASTER.iter().zip(&mut separate) {
+            block[0] = grid[usize::from(i)];
+        }
+        for mode in 0..4 {
+            let plane = |packed: bool| {
+                let mut y: Vec<_> = (0..stride * 32)
+                    .map(|i| (i * 37 + i / stride) as u8)
+                    .collect();
+                let top = y[stride * 15..stride * 16].to_vec();
+                let mut target = Target {
+                    sources: &[],
+                    planes: [&mut y, &mut [], &mut []],
+                    first: [0; 3],
+                    layout,
+                    kernels: BlockFns::detect(),
+                    outcome: &mut Outcome::default(),
+                    second: [0; 256],
+                };
+                let mb = Mb {
+                    kind: Kind::Intra16,
+                    available: TOP | LEFT | TOP_LEFT,
+                    luma_mode: mode,
+                    coded: if packed { 0 } else { 65535 },
+                    dc_grid: packed,
+                    ..Mb::default()
+                };
+                let dc = [grid.map(|v| v.wrapping_add(32) >> 6)];
+                target.intra_luma(&mb, if packed { &dc } else { &separate }, 1, 1, &top);
+                y
+            };
+            assert_eq!(plane(true), plane(false));
+        }
     }
 }

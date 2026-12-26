@@ -8,7 +8,7 @@ pub(super) mod avx2;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[allow(unsafe_code)]
-mod neon;
+pub(super) mod neon;
 
 /// Read-only sample extent. Stride padding is never part of the picture.
 /// Supply coded dimensions for a reconstructed reference and the visible

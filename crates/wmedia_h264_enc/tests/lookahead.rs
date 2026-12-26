@@ -2328,3 +2328,57 @@ fn live_layout_change_stops_reordering_and_requires_a_stable_successor() {
         );
     }
 }
+
+#[test]
+fn a_requested_idr_closes_the_gop_in_every_preset() {
+    let count = 90;
+    for (mode, held) in [
+        (EncodingMode::ZeroLatency, 0),
+        (EncodingMode::Live, 10),
+        (EncodingMode::Recording, 40),
+    ] {
+        // Every place within a group of B pictures, also twice in a row.
+        for asked in [vec![17], vec![18], vec![19], vec![20], vec![30, 31]] {
+            let case = format!("{mode:?} {asked:?}");
+            let rate = RateControl::Abr {
+                bitrate: 400_000,
+                vbv_size: 400_000,
+            };
+            let mut config = H264Config::preset(mode, rate);
+            config.keyframe_interval = Some(600);
+            let mut e = H264Encoder::new(config, size(), time(), time()).unwrap();
+            let mut pool = FramePool::new(size(), 64).unwrap();
+            let mut packets = Vec::new();
+            let mut last = 0;
+            for n in 0..count {
+                if asked.contains(&n) {
+                    e.request_idr();
+                }
+                e.send(input(&mut pool, n, 60 + n as u8)).unwrap();
+                while let Output::Ready(p) = e.receive().unwrap() {
+                    let at = p.timing.pts.unwrap();
+                    if asked.contains(&at) {
+                        assert!(n - at <= held, "{case}: {} later", n - at);
+                        last = n - at;
+                    }
+                    packets.push((at, p.timing.dts, p.flags.random_access));
+                }
+            }
+            e.finish().unwrap();
+            while let Output::Ready(p) = e.receive().unwrap() {
+                packets.push((p.timing.pts.unwrap(), p.timing.dts, p.flags.random_access));
+            }
+            // The next queued pictures decide, so the wait is always the same.
+            assert_eq!(last, held, "{case}");
+            assert_eq!(packets.len() as i64, count);
+            assert!(packets.is_sorted_by(|a, b| a.1 < b.1));
+            let keys: Vec<_> = packets.iter().filter(|p| p.2).map(|p| p.0).collect();
+            assert_eq!(keys, [&[0], &asked[..]].concat(), "{case}");
+            for &key in &asked {
+                let place = packets.iter().position(|p| p.0 == key).unwrap();
+                assert!(packets[..place].iter().all(|p| p.0 < key), "{case}");
+                assert!(packets[place..].iter().all(|p| p.0 >= key), "{case}");
+            }
+        }
+    }
+}

@@ -21,6 +21,9 @@ Changes that break commands, file formats or measuring rules of this harness. It
 - Version 2 records go into `history.csv` with a run ID, build, reference, executable hashes and protocol. Version 1 `results.csv` files remain readable and unchanged. Reports can combine independent files of the same schema with repeated `--results`. Start a new series when the settings differ.
 - New component `video dec h265` and new command `wmedia_bench dec h265` for the decoders on a GPU, and the codec `h265` in `av.dec.csv` with 150 streams. The protocol of a decoder record starts with the codec.
 - New components `video dec vp9` and `video dec av1` with the commands `wmedia_bench dec vp9` and `dec av1`, and the codecs `vp9` and `av1` in `av.dec.csv` with 315 and 245 streams. The prepared streams are IVF files. New providers `libvpx`, `libaom` and `jellyfin-test`.
+- New option `--tracks N` of `mux mp4`, `mux fmp4` and `wmedia_bench mux` for several sound tracks, and the column `tracks` in the results of the muxers. Archived results count as one track. A log line of the driver is `audio,PTS,TRACK`.
+- New metrics `memory_recording` and `finish` for the muxers, and the option `--abandon` of `wmedia_bench mux`. `memory` is still the peak of the whole run.
+- New option `--journal keep|release` of `mux mp4` with the column `index` and the metric `journal`, and the options `--journal FILE` and `--index` of `wmedia_bench mux`.
 - `streams.py` takes an MD5 file as the right output of a stream. New provider `itu-hevc` and new value `picture_size` of `needs`.
 
 ## 2026-12-26

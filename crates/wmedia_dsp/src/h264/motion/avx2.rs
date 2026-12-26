@@ -59,21 +59,14 @@ pub(super) static TABLE: DspFns = DspFns {
     luma_edge: |pixels, stride, vertical, at, bs| {
         if bs == [4; 4] {
             // SAFETY: AVX2 dispatch and a validated p3..q3 footprint.
-            unsafe { strong_edge::<false>(pixels, stride, vertical, at) }
+            unsafe { strong_edge(pixels, stride, vertical, at) }
         } else {
             // SAFETY: TABLE requires AVX2 and luma_edge validates the whole p3..q3 footprint.
-            unsafe { edge::<false>(pixels, stride, vertical, at, bs) }
+            unsafe { edge(pixels, stride, vertical, at, bs) }
         }
     },
-    chroma_edge: |pixels, stride, vertical, at, bs| {
-        if bs == [4; 4] {
-            // SAFETY: AVX2 dispatch and a validated p1..q1 footprint.
-            unsafe { strong_edge::<true>(pixels, stride, vertical, at) }
-        } else {
-            // SAFETY: AVX2 dispatch, with a validated p1..q1 footprint.
-            unsafe { edge::<true>(pixels, stride, vertical, at, bs) }
-        }
-    },
+    // SAFETY: AVX2 dispatch, with a validated p1..q1 footprint.
+    chroma_edge: |p, s, v, at, bs| unsafe { chroma_edge(p, s, v, at, bs) },
     chroma,
     intra16_levels: |src, pred, q, out| {
         let mut dc = [0; 16];
@@ -114,9 +107,9 @@ pub(super) static TABLE: DspFns = DspFns {
             if chroma {
                 // The legacy weak_edge API starts at p3 for both planes.
                 let start = if vertical { 2 } else { 2 * stride };
-                edge::<true>(&mut pixels[start..], stride, vertical, [qp; 2], bs);
+                chroma_edge(&mut pixels[start..], stride, vertical, [qp; 2], bs);
             } else {
-                edge::<false>(pixels, stride, vertical, [qp; 2], bs);
+                edge(pixels, stride, vertical, [qp; 2], bs);
             }
         }
     },
@@ -377,14 +370,25 @@ fn inverse8_add(pred: &mut Luma16, q: usize, scaled: &[i32; 64]) {
 }
 
 // Transpose eight rows of four chroma or eight luma samples. Each result holds two adjacent columns.
+#[inline]
 #[target_feature(enable = "avx2")]
 fn columns<const CHROMA: bool>(pixels: &[u8], stride: usize) -> [__m128i; 4] {
+    let width = if CHROMA { 4 } else { 8 };
+    let len = stride
+        .checked_mul(7)
+        .and_then(|n| n.checked_add(width))
+        .unwrap();
+    let ptr = pixels[..len].as_ptr();
     let row = |j: usize| {
-        let row = &pixels[j * stride..];
-        if CHROMA {
-            _mm_cvtsi32_si128(i32::from_le_bytes(*row.first_chunk().unwrap()))
-        } else {
-            _mm_cvtsi64_si128(i64::from_le_bytes(*row.first_chunk().unwrap()))
+        // SAFETY: the four pairs below read rows 0..=7. The slice includes
+        // four chroma bytes or eight luma bytes on the last row too.
+        unsafe {
+            let p = ptr.add(j * stride);
+            if CHROMA {
+                _mm_cvtsi32_si128(p.cast::<i32>().read_unaligned())
+            } else {
+                _mm_cvtsi64_si128(p.cast::<i64>().read_unaligned())
+            }
         }
     };
     let pair = |j| _mm_unpacklo_epi8(row(j), row(j + 1));
@@ -401,21 +405,18 @@ fn columns<const CHROMA: bool>(pixels: &[u8], stride: usize) -> [__m128i; 4] {
     ]
 }
 
+#[inline]
 #[target_feature(enable = "avx2")]
-fn edge_samples<const CHROMA: bool>(pixels: &[u8], stride: usize, vertical: bool) -> [__m256i; 8] {
-    // One i16 lane per line. For chroma duplicate the outer taps so
-    // that only p1..q1 are read, even on the last row.
-    let tap = |i: usize| if CHROMA { i.clamp(2, 5) - 2 } else { i };
+fn edge_samples<const N: usize>(pixels: &[u8], stride: usize, vertical: bool) -> [__m256i; N] {
+    // Weak edges need only p2..q2. A strong edge also uses p3 and q3.
+    let first = (8 - N) / 2;
     if vertical {
-        let top = columns::<CHROMA>(pixels, stride);
-        let bottom = if CHROMA {
-            [_mm_setzero_si128(); 4]
-        } else {
-            columns::<false>(&pixels[8 * stride..], stride)
-        };
+        let top = columns::<false>(pixels, stride);
+        let bottom = columns::<false>(&pixels[8 * stride..], stride);
         std::array::from_fn(|i| {
-            let j = tap(i) / 2;
-            let join = if tap(i) % 2 == 1 {
+            let i = i + first;
+            let j = i / 2;
+            let join = if i % 2 == 1 {
                 _mm_unpackhi_epi64(top[j], bottom[j])
             } else {
                 _mm_unpacklo_epi64(top[j], bottom[j])
@@ -423,26 +424,30 @@ fn edge_samples<const CHROMA: bool>(pixels: &[u8], stride: usize, vertical: bool
             _mm256_cvtepu8_epi16(join)
         })
     } else {
-        std::array::from_fn(|i| {
-            let row = &pixels[tap(i) * stride..];
-            let v = if CHROMA {
-                _mm_cvtsi64_si128(i64::from_le_bytes(*row.first_chunk().unwrap()))
-            } else {
-                load(row)
-            };
-            _mm256_cvtepu8_epi16(v)
-        })
+        std::array::from_fn(|i| _mm256_cvtepu8_epi16(load(&pixels[(first + i) * stride..])))
     }
 }
 
+#[inline]
 #[target_feature(enable = "avx2")]
 fn store_columns<const CHROMA: bool>(pixels: &mut [u8], stride: usize, [a, b, c, d]: [__m128i; 4]) {
     // Four adjacent output bytes per row, including unchanged p1/q1
     // for chroma. Never read or write across the validated footprint.
-    let mut store = |j: usize, v: __m128i| {
-        let mut put = |k: usize, bits: i32| {
-            let off = (j + k) * stride;
-            pixels[off..off + 4].copy_from_slice(&bits.to_le_bytes());
+    let last = if CHROMA { 7 } else { 15 };
+    let len = stride
+        .checked_mul(last)
+        .and_then(|n| n.checked_add(4))
+        .unwrap();
+    let ptr = pixels[..len].as_mut_ptr();
+    let store = |j: usize, v: __m128i| {
+        let put = |k: usize, bits: i32| {
+            // SAFETY: k <= 3, j <= last - 3. All four output bytes on
+            // every row are in the validated exclusive slice.
+            unsafe {
+                ptr.add((j + k) * stride)
+                    .cast::<i32>()
+                    .write_unaligned(bits)
+            };
         };
         put(0, _mm_cvtsi128_si32(v));
         put(1, _mm_extract_epi32::<1>(v));
@@ -461,11 +466,90 @@ fn store_columns<const CHROMA: bool>(pixels: &mut [u8], stride: usize, [a, b, c,
     }
 }
 
+// Index limits by indexA and strength, with -1 for an unfiltered segment.
+const TC: [[u8; 4]; 36] = {
+    let mut rows = [[0; 4]; 36];
+    let mut i = 0;
+    while i < rows.len() {
+        let limits = &super::super::LIMITS;
+        rows[i] = [
+            255,
+            limits[2][i] as u8,
+            limits[3][i] as u8,
+            limits[4][i] as u8,
+        ];
+        i += 1;
+    }
+    rows
+};
+
+// Eight 4:2:0 lines occupy exactly one 128-bit register. Strength zero
+// has a zero correction limit, including when its neighbours are enabled.
+#[target_feature(enable = "avx2")]
+fn chroma_edge(pixels: &mut [u8], stride: usize, vertical: bool, at: [u8; 2], bs: [u8; 4]) {
+    let taps = if vertical {
+        let [a, b, _, _] = columns::<true>(pixels, stride);
+        [a, _mm_srli_si128::<8>(a), b, _mm_srli_si128::<8>(b)]
+    } else {
+        [0, 1, 2, 3].map(|i| {
+            _mm_cvtsi64_si128(i64::from_le_bytes(
+                *pixels[i * stride..].first_chunk().unwrap(),
+            ))
+        })
+    };
+    let [p1, p, q, q1] = taps.map(|a| _mm_cvtepu8_epi16(a));
+    let [alpha, beta] = super::super::thresholds(at).map(|v| _mm_set1_epi16(v as i16));
+    let diff = |a, b| _mm_abs_epi16(_mm_sub_epi16(a, b));
+    let enable = _mm_and_si128(
+        _mm_cmpgt_epi16(alpha, diff(p, q)),
+        _mm_cmpgt_epi16(beta, _mm_max_epi16(diff(p1, p), diff(q1, q))),
+    );
+    let add = _mm_add_epi16;
+    let sub = _mm_sub_epi16;
+    let (left, right) = if bs == [4; 4] {
+        let side = |a1, a, b1| {
+            let sum = add(add(a1, a1), add(a, b1));
+            let v = _mm_srli_epi16::<2>(add(sum, _mm_set1_epi16(2)));
+            _mm_blendv_epi8(a, v, enable)
+        };
+        (side(p1, p, q1), side(q1, q, p1))
+    } else {
+        let table = _mm_cvtsi32_si128(i32::from_le_bytes(TC[usize::from(at[0] - 16)]));
+        let strength = _mm_cvtsi32_si128(i32::from_le_bytes(bs));
+        let v = _mm_shuffle_epi8(table, strength);
+        let tc = add(
+            _mm_cvtepi8_epi16(_mm_unpacklo_epi8(v, v)),
+            _mm_set1_epi16(1),
+        );
+        let tc = _mm_and_si128(enable, tc);
+        let d = add(
+            _mm_slli_epi16::<2>(sub(q, p)),
+            add(sub(p1, q1), _mm_set1_epi16(4)),
+        );
+        let delta = _mm_max_epi16(
+            sub(_mm_setzero_si128(), tc),
+            _mm_min_epi16(_mm_srai_epi16::<3>(d), tc),
+        );
+        (add(p, delta), sub(q, delta))
+    };
+    let pair = _mm_packus_epi16(left, right);
+    if vertical {
+        store_columns::<true>(
+            pixels,
+            stride,
+            [taps[0], pair, _mm_srli_si128::<8>(pair), taps[3]],
+        );
+    } else {
+        pixels[stride..][..8].copy_from_slice(&_mm_cvtsi128_si64(pair).to_le_bytes());
+        pixels[2 * stride..][..8].copy_from_slice(&_mm_extract_epi64::<1>(pair).to_le_bytes());
+    }
+}
+
 // Strength four may update three samples on either side independently.
 // Test both sides against the original pixels before writing either one.
 #[target_feature(enable = "avx2")]
-fn strong_edge<const CHROMA: bool>(pixels: &mut [u8], stride: usize, vertical: bool, at: [u8; 2]) {
-    let [p3, p2, p1, p, q, q1, q2, q3] = edge_samples::<CHROMA>(pixels, stride, vertical);
+fn strong_edge(pixels: &mut [u8], stride: usize, vertical: bool, at: [u8; 2]) {
+    let [p3, p2, p1, p, q, q1, q2, q3] = edge_samples(pixels, stride, vertical);
     let [alpha, beta] = super::super::thresholds(at).map(|v| v as i16);
     let beta = _mm256_set1_epi16(beta);
     let diff = |a, b| _mm256_abs_epi16(_mm256_sub_epi16(a, b));
@@ -484,13 +568,6 @@ fn strong_edge<const CHROMA: bool>(pixels: &mut [u8], stride: usize, vertical: b
     let eighth = |a| _mm256_srli_epi16::<3>(add(a, _mm256_set1_epi16(4)));
     let side = |a3, a2, a1, a, b1| {
         let narrow = quarter(add(twice(a1), add(a, b1)));
-        if CHROMA {
-            return [
-                bytes(a2),
-                bytes(a1),
-                bytes(_mm256_blendv_epi8(a, narrow, enable)),
-            ];
-        }
         let wide = _mm256_and_si256(close, _mm256_cmpgt_epi16(beta, diff(a2, a)));
         let inner = add(a1, add(p, q));
         let centre = eighth(add(add(a2, b1), twice(inner)));
@@ -509,16 +586,8 @@ fn strong_edge<const CHROMA: bool>(pixels: &mut [u8], stride: usize, vertical: b
     };
     let ([p2, p1, p], [q2, q1, q]) = (side(p3, p2, p1, p, q1), side(q3, q2, q1, q, p1));
     if vertical {
-        if CHROMA {
-            store_columns::<true>(pixels, stride, [p1, p, q, q1]);
-        } else {
-            store_columns::<false>(pixels, stride, [bytes(p3), p2, p1, p]);
-            store_columns::<false>(&mut pixels[4..], stride, [q, q1, q2, bytes(q3)]);
-        }
-    } else if CHROMA {
-        for (i, v) in [(1, p), (2, q)] {
-            pixels[i * stride..][..8].copy_from_slice(&_mm_cvtsi128_si64(v).to_le_bytes());
-        }
+        store_columns::<false>(pixels, stride, [bytes(p3), p2, p1, p]);
+        store_columns::<false>(&mut pixels[4..], stride, [q, q1, q2, bytes(q3)]);
     } else {
         for (i, v) in [p2, p1, p, q, q1, q2].into_iter().enumerate() {
             // SAFETY: a packed row holds exactly 16 bytes.
@@ -529,30 +598,14 @@ fn strong_edge<const CHROMA: bool>(pixels: &mut [u8], stride: usize, vertical: b
 }
 
 #[target_feature(enable = "avx2")]
-fn edge<const CHROMA: bool>(
-    pixels: &mut [u8],
-    stride: usize,
-    vertical: bool,
-    at: [u8; 2],
-    bs: [u8; 4],
-) {
-    let [_, p2, p1, p, q, q1, q2, _] = edge_samples::<CHROMA>(pixels, stride, vertical);
+fn edge(pixels: &mut [u8], stride: usize, vertical: bool, at: [u8; 2], bs: [u8; 4]) {
+    let [p2, p1, p, q, q1, q2] = edge_samples(pixels, stride, vertical);
     let [alpha, beta] = super::super::thresholds(at).map(|v| v as i16);
     let index = usize::from(at[0] - 16);
-    let limit = |i: usize| super::super::LIMITS[i][index] as i16;
-    // A disabled segment has a negative clip limit, distinct from tc0=0.
-    let [a, b, c, d] = bs.map(|s| {
-        if s == 0 {
-            -1
-        } else {
-            limit(1 + usize::from(s))
-        }
-    });
-    let tc0 = if CHROMA {
-        _mm256_setr_epi16(a, a, b, b, c, c, d, d, -1, -1, -1, -1, -1, -1, -1, -1)
-    } else {
-        _mm256_setr_epi16(a, a, a, a, b, b, b, b, c, c, c, c, d, d, d, d)
-    };
+    let table = _mm_cvtsi32_si128(i32::from_le_bytes(TC[index]));
+    let strengths = _mm_cvtsi32_si128(i32::from_le_bytes(bs));
+    let repeat = _mm_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    let tc0 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(table, _mm_shuffle_epi8(strengths, repeat)));
     let beta = _mm256_set1_epi16(beta);
     let zero = _mm256_setzero_si256();
     let diff = |a, b| _mm256_abs_epi16(_mm256_sub_epi16(a, b));
@@ -568,11 +621,7 @@ fn edge<const CHROMA: bool>(
     }
     let ap = _mm256_cmpgt_epi16(beta, diff(p2, p));
     let aq = _mm256_cmpgt_epi16(beta, diff(q2, q));
-    let tc = if CHROMA {
-        _mm256_add_epi16(tc0, _mm256_set1_epi16(1))
-    } else {
-        _mm256_sub_epi16(tc0, _mm256_add_epi16(ap, aq))
-    };
+    let tc = _mm256_sub_epi16(tc0, _mm256_add_epi16(ap, aq));
     let clip = |v, t| {
         _mm256_and_si256(
             enable,
@@ -586,9 +635,6 @@ fn edge<const CHROMA: bool>(
     let delta = clip(_mm256_srai_epi16::<3>(delta), tc);
     let avg = _mm256_avg_epu16(p, q);
     let outer = |a, b, mask| {
-        if CHROMA {
-            return bytes(b);
-        }
         let d = _mm256_sub_epi16(_mm256_srli_epi16::<1>(_mm256_add_epi16(a, avg)), b);
         bytes(_mm256_add_epi16(b, _mm256_and_si256(mask, clip(d, tc0))))
     };
@@ -597,12 +643,7 @@ fn edge<const CHROMA: bool>(
     let c = bytes(_mm256_sub_epi16(q, delta));
     let d = outer(q2, q1, aq);
     if vertical {
-        let offset = if CHROMA { 0 } else { 2 };
-        store_columns::<CHROMA>(&mut pixels[offset..], stride, [a, b, c, d]);
-    } else if CHROMA {
-        for (j, v) in [(1, b), (2, c)] {
-            pixels[j * stride..j * stride + 8].copy_from_slice(&_mm_cvtsi128_si64(v).to_le_bytes());
-        }
+        store_columns::<false>(&mut pixels[2..], stride, [a, b, c, d]);
     } else {
         for (j, v) in [a, b, c, d].into_iter().enumerate() {
             let dst = pixels[(j + 2) * stride..].first_chunk_mut::<16>().unwrap();
@@ -1689,6 +1730,7 @@ fn six([a, b, c, d, e, f]: [__m256i; 6]) -> __m256i {
     _mm256_add_epi16(outer, _mm256_mullo_epi16(t, _mm256_set1_epi16(5)))
 }
 
+#[inline]
 #[target_feature(enable = "avx2")]
 fn bytes(v: __m256i) -> __m128i {
     _mm_packus_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v))
@@ -1852,6 +1894,38 @@ fn store_row<const W: usize>(row: &mut [u8], v: __m128i) {
     }
 }
 
+// The common square blocks have a fixed number of rows. Use one
+// bounds check per plane, including the last row without any padding.
+#[inline]
+fn copy_block<const W: usize>(
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    stride: usize,
+    height: usize,
+) {
+    if height == 0 {
+        return;
+    }
+    let extent = |step: usize| {
+        step.checked_mul(height - 1)
+            .and_then(|n| n.checked_add(W))
+            .unwrap()
+    };
+    let dst = dst[..extent(dst_stride)].as_mut_ptr();
+    let src = src[..extent(stride)].as_ptr();
+    let copy = |h: usize| {
+        for y in 0..h {
+            // SAFETY: h is height. Both ranges include W bytes on the
+            // last row. The source and destination slices do not overlap.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.add(y * stride), dst.add(y * dst_stride), W);
+            }
+        }
+    };
+    if height == W { copy(W) } else { copy(height) }
+}
+
 // Luma prediction for decoders. `src` starts two rows above and two columns
 // before the block and has 21 columns.
 #[target_feature(enable = "avx2")]
@@ -1864,17 +1938,50 @@ pub(in crate::h264) fn predict_luma<const W: usize>(
     phase: [u8; 2],
 ) {
     // The rows below are read without further checks.
-    assert!(stride >= 21 && height <= 16 && src.len() >= (height + 4) * stride + 21);
+    assert!((1..=16).contains(&height));
+    let plane = Plane8::new(wmedia_core::Plane { data: src, stride }, 21, height + 5).unwrap();
+    let src = plane.data;
     if phase == [0, 0] {
-        for y in 0..height {
-            dst[y * dst_stride..][..W].copy_from_slice(&src[(y + 2) * stride + 2..][..W]);
-        }
-        return;
+        return copy_block::<W>(dst, dst_stride, &src[2 * stride + 2..], stride, height);
     }
     rows(src, stride, phase, height, 1, |y, v| {
         store_row::<W>(&mut dst[y * dst_stride..], v);
         true
     });
+}
+
+// One 8x8 partition. Validate the two footprints once, including
+// when the last row has no padding.
+#[target_feature(enable = "avx2")]
+fn chroma8(dst: &mut [u8], dst_stride: usize, src: &[u8], stride: usize, [x, y]: [u8; 2]) {
+    let plane = Plane8::new(wmedia_core::Plane { data: src, stride }, 9, 9).unwrap();
+    let last = dst_stride
+        .checked_mul(7)
+        .and_then(|n| n.checked_add(8))
+        .unwrap();
+    let ptr = dst[..last].as_mut_ptr();
+    let row = |j: usize| {
+        // SAFETY: j is 0..=8. Both unaligned 8-byte loads are in the
+        // nine columns of the validated row.
+        unsafe {
+            let p = plane.data.as_ptr().add(j * stride);
+            _mm_unpacklo_epi8(_mm_loadl_epi64(p.cast()), _mm_loadl_epi64(p.add(1).cast()))
+        }
+    };
+    let [above, below] =
+        [8 - y, y].map(|k| _mm_set1_epi16(i16::from_le_bytes([k * (8 - x), k * x])));
+    let mut top = row(0);
+    for j in 0..8 {
+        let bottom = row(j + 1);
+        let sum = _mm_add_epi16(
+            _mm_maddubs_epi16(top, above),
+            _mm_maddubs_epi16(bottom, below),
+        );
+        let v = _mm_srli_epi16::<6>(_mm_add_epi16(sum, _mm_set1_epi16(32)));
+        // SAFETY: all eight bytes of rows 0..=7 fit the destination.
+        unsafe { _mm_storel_epi64(ptr.add(j * dst_stride).cast(), _mm_packus_epi16(v, v)) };
+        top = bottom;
+    }
 }
 
 // Chroma prediction for blocks 8, 4 or 2 wide with one more row and column.
@@ -1888,10 +1995,10 @@ pub(in crate::h264) fn predict_chroma<const W: usize>(
     [dx, dy]: [u8; 2],
 ) {
     if [dx, dy] == [0, 0] {
-        for y in 0..height {
-            dst[y * dst_stride..][..W].copy_from_slice(&src[y * stride..][..W]);
-        }
-        return;
+        return copy_block::<W>(dst, dst_stride, src, stride, height);
+    }
+    if W == 8 && height == 8 {
+        return chroma8(dst, dst_stride, src, stride, [dx, dy]);
     }
     let load = |row: &[u8]| {
         let mut bytes = [0; 8];
@@ -1903,6 +2010,25 @@ pub(in crate::h264) fn predict_chroma<const W: usize>(
         let row = &src[y * stride..][..W + 1];
         _mm_maddubs_epi16(_mm_unpacklo_epi8(load(row), load(&row[1..])), across)
     };
+    if dy == 0 {
+        for y in 0..height {
+            let v = _mm_srli_epi16::<3>(_mm_add_epi16(line(y), _mm_set1_epi16(4)));
+            store_row::<W>(&mut dst[y * dst_stride..], _mm_packus_epi16(v, v));
+        }
+        return;
+    }
+    if dx == 0 {
+        let vertical = _mm_set1_epi16(i16::from_le_bytes([8 - dy, dy]));
+        let mut top = load(src);
+        for y in 0..height {
+            let bottom = load(&src[(y + 1) * stride..]);
+            let sum = _mm_maddubs_epi16(_mm_unpacklo_epi8(top, bottom), vertical);
+            let v = _mm_srli_epi16::<3>(_mm_add_epi16(sum, _mm_set1_epi16(4)));
+            store_row::<W>(&mut dst[y * dst_stride..], _mm_packus_epi16(v, v));
+            top = bottom;
+        }
+        return;
+    }
     let [above, below] = [8 - dy, dy].map(|w| _mm_set1_epi16(w.into()));
     let mut top = line(0);
     for y in 0..height {

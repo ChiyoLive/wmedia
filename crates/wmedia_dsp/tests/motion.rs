@@ -3,7 +3,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 use proptest::prelude::*;
 use wmedia_core::Plane;
-use wmedia_dsp::h264::{DspFns, Plane8, Sampling};
+use wmedia_dsp::h264::{BlockFns, DspFns, Plane8, Sampling};
 
 const SIDE: usize = 23;
 const STRIDE: usize = 29;
@@ -1226,6 +1226,66 @@ fn variance_handles_maximum_sum_and_rejects_an_oversized_side() {
         for (w, h) in [(17, 1), (1, 17)] {
             assert_eq!(dsp.variance_16x16(view(&data, STRIDE, w, h)), None);
             assert_eq!(dsp.quadrant_variance_q12(view(&data, STRIDE, w, h)), None);
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn decoder_prediction_on_unpadded_rows(
+        samples in prop::collection::vec(any::<u8>(), 40 * 21),
+        gap in 0usize..19,
+        extra in 0usize..17,
+        phase in 0u8..64,
+        index in 0usize..7,
+    ) {
+        let [w, h] = [[16, 16], [16, 8], [8, 16], [8, 8], [8, 4], [4, 8], [4, 4]][index];
+        for chroma in [false, true] {
+            let (w, h, cols, rows, dx, dy) = if chroma {
+                (w / 2, h / 2, w / 2 + 1, h / 2 + 1, phase % 8, phase / 8)
+            } else {
+                (w, h, 21, h + 5, phase % 4, phase / 4 % 4)
+            };
+            let stride = cols + gap;
+            let src = &samples[1..][..stride * (rows - 1) + cols];
+            let out = w + extra;
+            let run = |table: &BlockFns| {
+                let mut dst = vec![173; 1 + out * (h - 1) + w];
+                if chroma {
+                    table.chroma(&mut dst[1..], out, src, stride, [w, h], [dx, dy]);
+                } else {
+                    table.luma(&mut dst[1..], out, src, stride, [w, h], [dx, dy]);
+                }
+                dst
+            };
+            prop_assert_eq!(run(BlockFns::scalar()), run(BlockFns::detect()));
+        }
+    }
+
+    #[test]
+    fn decoder_edges_on_unpadded_rows(
+        samples in prop::collection::vec(88u8..128, 36 * 16),
+        gap in 0usize..19,
+        strengths in prop_oneof![Just([4u8; 4]), prop::array::uniform4(0u8..=3)],
+        offsets in prop::array::uniform2(16u8..=51),
+    ) {
+        for vertical in [true, false] {
+            for chroma in [true, false] {
+                let side = if chroma { 8 } else { 16 };
+                let (w, h) = if vertical { (side / 2, side) } else { (side, side / 2) };
+                let stride = w + gap;
+                let run = |table: &DspFns| {
+                    let mut data = samples[..1 + stride * (h - 1) + w].to_vec();
+                    let dst = &mut data[1..];
+                    if chroma {
+                        table.chroma_edge_offset(dst, stride, vertical, offsets, strengths).unwrap();
+                    } else {
+                        table.luma_edge_offset(dst, stride, vertical, offsets, strengths).unwrap();
+                    }
+                    data
+                };
+                prop_assert_eq!(run(DspFns::scalar()), run(DspFns::detect()));
+            }
         }
     }
 }

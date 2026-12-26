@@ -461,7 +461,7 @@ Expose a public mapping interface per container. [`Mp4CodecMapping`](crates/wmed
 | Format | mux | demux | Purpose |
 |---|---|---|---|
 | fMP4 | ✅ | ✅ | **Default recording format** |
-| MP4 / MOV | ✅ | ✅ | Recording, importing user videos |
+| MP4 / MOV | ✅ | ✅ | Recording with several sound tracks, importing user videos |
 | FLV | ✅ | — | RTMP streaming |
 | Raw H.264 Annex B | ✅ | ✅ | Debugging, testing |
 | MKV / WebM | — | ✅ | Importing video, including the alpha channel of WebM |
@@ -470,6 +470,23 @@ Expose a public mapping interface per container. [`Mp4CodecMapping`](crates/wmed
 ### 7.3 Recording defaults to fMP4
 
 Default to fMP4, emit the initialization segment early and commit complete fragments incrementally. Recovery depends on what reached storage. Test truncated tails and cancellation before the first decodable picture. Optionally remux to faststart MP4 after recording.
+
+### 7.4 MP4 with several sound tracks
+
+All containers share `Recording`. What a container cannot do is an error, and applications can ask `Container::capabilities`. Flat MP4 can add and end sound tracks while recording, without any effect on the picture or on other tracks.
+
+- The valid range of a track is `[start, end)` in absolute sample positions on the source timeline, at the sample rate of the track. The muxer only converts the origin of the recording and never subtracts preroll on its own.
+- The AAC packet before the start stays for the decoder, hidden by an edit list. Without it the position stays the same and the length of the preroll is reported. An end inside a packet is cut on the sample.
+- Packets follow one another. Positions count from the first packet with a tolerance of one sample, so rounding never adds up. A gap returns the expected and the actual position. The application encodes silence.
+- If the chosen default track has no sound, the first track with sound becomes the default. Tracks without sound are left out, and `finish` returns the actual list.
+
+The index is written at the end, so an interrupted recording has none. For a recovery, the recording also keeps a journal:
+
+- The application makes the media durable first and then the journal of a checkpoint. What came after the last checkpoint is lost.
+- Both files carry the session, and checksums cover the journal and the media of each checkpoint. A recovery takes the last checkpoint that agrees with the media, and never mixes two recordings.
+- Replaying the journal drives the same code as a normal end, so both give the same file. A recovery only plans, and it can be repeated.
+- The index can stay in the journal alone, so memory does not grow while recording.
+- The journal is a binary format with a version, now 1. Unknown versions are refused.
 
 ## 8. Other components
 

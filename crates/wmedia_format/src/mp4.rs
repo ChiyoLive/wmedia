@@ -3,37 +3,125 @@
 use crate::MuxError;
 use wmedia_core::{Audio, Bytes, ColorTags, StreamDesc, Video};
 
-const MOVIE_SCALE: u32 = 1_000_000;
+pub(crate) const MOVIE_SCALE: u32 = 1_000_000;
 const UNIT: [u32; 9] = [65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30];
 
-pub(crate) struct Sample {
-    pub audio: bool,
+/// Samples in one AAC-LC access unit.
+pub(crate) const UNIT_SAMPLES: u32 = 1024;
+/// Bytes in the final index for each picture at most: size, offset, keyframe
+/// number and a run each for duration and composition delay.
+pub(crate) const PICTURE_INDEX: u64 = 32;
+/// The same for each unit of sound: size and offset.
+pub(crate) const SOUND_INDEX: u64 = 12;
+/// Fixed boxes of a track, or of the movie, take less.
+const HEADERS: u64 = 1024;
+/// Type of the box with the session of a recording that has a journal.
+const SESSION: [u8; 16] = [
+    0x6b, 0x1f, 0x9e, 0x52, 0x0d, 0x3a, 0x4c, 0x87, 0x9b, 0x64, 0xe1, 0x35, 0x7a, 0xc8, 0x20, 0xdf,
+];
+
+pub(crate) struct Sample<'a> {
     pub time: u64,
     pub delay: u32,
     pub duration: u32,
     pub key: bool,
-    pub bytes: Bytes,
-}
-struct Entry {
-    offset: u64,
-    size: u32,
-    time: u64,
-    delay: u32,
-    duration: u32,
-    key: bool,
+    pub bytes: &'a [u8],
 }
 
-struct Track {
+/// Grows without moving what is there. A vector that doubles needs three
+/// times the memory for a moment and copies hours of index at once.
+struct Table<T>(Vec<Vec<T>>);
+
+impl<T> Default for Table<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> Table<T> {
+    const PART: usize = 4096;
+
+    fn push(&mut self, value: T) {
+        match self.0.last_mut() {
+            Some(part) if part.len() < Self::PART => part.push(value),
+            _ => {
+                let mut part = Vec::with_capacity(Self::PART);
+                part.push(value);
+                self.0.push(part);
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &T> + Clone {
+        self.0.iter().flatten()
+    }
+
+    fn last_mut(&mut self) -> Option<&mut T> {
+        self.0.last_mut()?.last_mut()
+    }
+
+    fn len(&self) -> usize {
+        self.0
+            .last()
+            .map_or(0, |last| (self.0.len() - 1) * Self::PART + last.len())
+    }
+}
+
+pub(crate) struct Picture {
+    pub offset: u64,
+    pub size: u32,
+    pub delay: u32,
+    pub duration: u32,
+    pub key: bool,
+}
+
+enum Samples {
+    Video {
+        table: Table<Picture>,
+        /// Decode time and composition delay of the last picture.
+        last: (u64, u32),
+    },
+    /// All units have the same duration. The upper 48 bits are the offset in
+    /// the file and the lower 16 the size.
+    Audio(Table<u64>),
+}
+
+pub(crate) struct Track {
     id: u32,
     scale: u32,
     size: (u16, u16),
     description: Vec<u8>,
-    index: Vec<Entry>,
+    name: String,
+    samples: Samples,
 }
 
-pub(crate) struct Movie {
-    tracks: Vec<Track>,
-    offset: u64,
+/// Where valid sound lies in a track of a flat file.
+pub(crate) struct Edit {
+    /// Start in the movie, in its clock.
+    pub delay: u64,
+    /// Samples in the first units that are only there for the decoder.
+    pub skip: u64,
+    /// Valid samples.
+    pub length: u64,
+}
+
+/// One track of the index.
+pub(crate) struct Entry<'a> {
+    pub track: &'a mut Track,
+    pub enabled: bool,
+    /// Players choose one track of the same nonzero group.
+    pub group: u16,
+    pub edit: Option<Edit>,
+}
+
+/// Position in the output and what the fields of the file still allow. A
+/// copy that is dropped undoes a rejected write.
+#[derive(Clone, Copy)]
+pub(crate) struct Writer {
+    /// Bytes of the file so far.
+    pub offset: u64,
+    pub session: Option<[u8; 16]>,
+    index: u64,
     sequence: u32,
 }
 
@@ -106,236 +194,318 @@ pub(crate) fn avc_entry(
     Ok(entry.0.into())
 }
 
-impl Movie {
-    pub fn new(
-        video: &StreamDesc<Video>,
-        video_entry: &[u8],
-        audio: Option<&StreamDesc<Audio>>,
-    ) -> Result<Self, MuxError> {
-        let width = u16::try_from(video.media.width.get()).map_err(|_| MuxError::Limit)?;
-        let height = u16::try_from(video.media.height.get()).map_err(|_| MuxError::Limit)?;
-        let mut tracks = vec![Track {
-            id: 1,
-            scale: video.time_base.ratio().1,
-            size: (width, height),
-            description: video_entry.to_vec(),
-            index: vec![],
-        }];
-        if let Some(a) = audio {
-            let rate = a.media.sample_rate.get();
-            let mut entry = Boxes::default();
-            entry.atom(b"mp4a", |b| {
-                b.words(&[0, 1, 0, 0]);
-                b.short(a.media.channels.get() as u16);
-                b.short(16);
-                b.words(&[0, rate << 16]);
-                b.full(b"esds", 0, |b| {
-                    // ES 2, MPEG-4 Audio decoder config, two-byte ASC, SL predefined 2.
-                    b.bytes(&[3, 25, 0, 2, 0, 4, 17, 0x40, 0x15]);
-                    b.bytes(&[0; 11]);
-                    b.bytes(&[5, 2]);
-                    b.bytes(&a.codec.init_data);
-                    b.bytes(&[6, 1, 2]);
-                });
-            });
-            tracks.push(Track {
-                id: 2,
-                scale: rate,
-                size: (0, 0),
-                description: entry.0,
-                index: vec![],
-            });
-        }
-        Ok(Self {
-            tracks,
+impl Writer {
+    /// A file with a session says so in a box after its type.
+    pub fn new(session: Option<[u8; 16]>) -> Self {
+        Self {
             offset: 0,
+            session,
+            index: HEADERS,
             sequence: 0,
-        })
+        }
     }
 
-    pub fn scale(&self, audio: bool) -> u32 {
-        self.tracks[usize::from(audio)].scale
+    /// Set aside space in the final index, which has 32-bit box sizes.
+    pub fn reserve(&mut self, bytes: u64) -> Option<()> {
+        self.index = self.index.checked_add(bytes)?;
+        (self.index <= u64::from(u32::MAX)).then_some(())
     }
 
-    pub fn header(&self, fragmented: bool) -> Vec<u8> {
+    pub fn reserve_track(&mut self, track: &Track) -> Option<()> {
+        self.reserve(HEADERS + track.description.len() as u64 + 2 * track.name.len() as u64)
+    }
+
+    pub fn header(&mut self, fragmented: Option<&mut [Entry]>) -> Vec<u8> {
         let mut out = Boxes::default();
         out.atom(b"ftyp", |b| {
             b.bytes(b"iso6");
             b.word(1);
             b.bytes(b"iso6isommp41");
         });
-        if fragmented {
-            self.moov(&mut out, true);
+        if let Some(session) = self.session {
+            out.atom(b"uuid", |b| {
+                b.bytes(&SESSION);
+                b.bytes(&session);
+            });
         }
+        if let Some(tracks) = fragmented {
+            moov(&mut out, tracks, true);
+        }
+        self.offset += out.0.len() as u64;
         out.0
     }
 
-    pub fn push(
-        &mut self,
-        s: &Sample,
-        fragmented: bool,
-        out: &mut Vec<u8>,
-    ) -> Result<(), MuxError> {
-        let track = &mut self.tracks[usize::from(s.audio)];
-        let len = u32::try_from(s.bytes.len()).map_err(|_| MuxError::Limit)?;
-        let mdat = len.checked_add(8).ok_or(MuxError::Limit)?;
-        let sequence = self.sequence.checked_add(1).ok_or(MuxError::Limit)?;
-        if fragmented {
-            let mut frag = Boxes::default();
-            let mut patch = 0;
-            frag.atom(b"moof", |b| {
-                b.full(b"mfhd", 0, |b| b.word(sequence));
-                b.atom(b"traf", |b| {
-                    b.full(b"tfhd", 0x020000, |b| b.word(track.id));
-                    b.full(b"tfdt", 1 << 24, |b| b.long(s.time));
-                    b.full(b"trun", if s.delay == 0 { 0x701 } else { 0xf01 }, |b| {
-                        b.word(1);
-                        patch = b.0.len();
-                        b.words(&[
-                            0,
-                            s.duration,
-                            len,
-                            if s.key { 0x02000000 } else { 0x01010000 },
-                        ]);
-                        if s.delay != 0 {
-                            b.word(s.delay);
-                        }
-                    });
-                });
-            });
-            let offset = frag.0.len() as u32 + 8;
-            frag.0[patch..patch + 4].copy_from_slice(&offset.to_be_bytes());
-            out.extend_from_slice(&frag.0);
-        } else {
-            // At most 32 bytes of table data per sample plus fixed headers.
-            if sequence > 100_000_000 {
-                return Err(MuxError::Limit);
-            }
-            let end = s.time + u64::from(s.duration) + u64::from(s.delay);
-            if u128::from(end) * u128::from(MOVIE_SCALE)
-                > u128::from(u64::MAX) * u128::from(track.scale)
-            {
-                return Err(MuxError::Timestamp);
-            }
-            let offset = self
-                .offset
-                .checked_add(out.len() as u64 + 8)
-                .ok_or(MuxError::Limit)?;
-            let next = offset.checked_add(u64::from(len)).ok_or(MuxError::Limit)?;
-            if let Some(prev) = track.index.last_mut() {
-                let delta = u32::try_from(s.time - prev.time).map_err(|_| MuxError::Timestamp)?;
-                let prev_end = s
-                    .time
-                    .checked_add(u64::from(prev.delay))
-                    .ok_or(MuxError::Timestamp)?;
-                if u128::from(prev_end) * u128::from(MOVIE_SCALE)
-                    > u128::from(u64::MAX) * u128::from(track.scale)
-                {
-                    return Err(MuxError::Timestamp);
-                }
-                prev.duration = delta;
-            }
-            track.index.push(Entry {
-                offset,
-                size: len,
-                time: s.time,
-                delay: s.delay,
-                duration: s.duration,
-                key: s.key,
-            });
-            self.offset = next;
-        }
-        out.extend_from_slice(&mdat.to_be_bytes());
+    /// The offset of a sample that comes next.
+    pub fn place(&mut self, len: u32) -> Option<u64> {
+        let offset = self.offset.checked_add(8)?;
+        self.offset = self.offset.checked_add(len.checked_add(8)?.into())?;
+        Some(offset)
+    }
+
+    /// Append a sample and return its offset in the file.
+    pub fn sample(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> Option<u64> {
+        let len = u32::try_from(bytes.len()).ok()?;
+        let offset = self.place(len)?;
+        out.extend_from_slice(&(len + 8).to_be_bytes());
         out.extend_from_slice(b"mdat");
-        out.extend_from_slice(&s.bytes);
-        self.sequence = sequence;
-        Ok(())
+        out.extend_from_slice(bytes);
+        Some(offset)
     }
 
-    pub fn finish(self) -> Vec<u8> {
-        let mut out = Boxes::default();
-        self.moov(&mut out, false);
-        out.0
-    }
-
-    fn moov(&self, out: &mut Boxes, fragmented: bool) {
-        let duration = self
-            .tracks
-            .iter()
-            .map(|t| t.movie_time(t.end()))
-            .max()
-            .unwrap_or(0);
-        out.atom(b"moov", |b| {
-            b.full(b"mvhd", 1 << 24, |b| {
-                b.words(&[0, 0, 0, 0, MOVIE_SCALE]);
-                b.long(duration);
-                b.words(&[65536, 0x01000000, 0, 0]);
-                b.words(&UNIT);
-                b.words(&[0; 6]);
-                b.word(3);
-            });
-            for t in &self.tracks {
-                t.write(b);
-            }
-            if fragmented {
-                b.atom(b"mvex", |b| {
-                    for t in &self.tracks {
-                        b.full(b"trex", 0, |b| b.words(&[t.id, 1, 0, 0, 0]));
+    pub fn fragment(&mut self, track: &Track, s: &Sample, out: &mut Vec<u8>) -> Option<()> {
+        let len = u32::try_from(s.bytes.len()).ok()?;
+        self.sequence = self.sequence.checked_add(1)?;
+        let mut frag = Boxes::default();
+        let mut patch = 0;
+        frag.atom(b"moof", |b| {
+            b.full(b"mfhd", 0, |b| b.word(self.sequence));
+            b.atom(b"traf", |b| {
+                b.full(b"tfhd", 0x020000, |b| b.word(track.id));
+                b.full(b"tfdt", 1 << 24, |b| b.long(s.time));
+                b.full(b"trun", if s.delay == 0 { 0x701 } else { 0xf01 }, |b| {
+                    b.word(1);
+                    patch = b.0.len();
+                    b.words(&[
+                        0,
+                        s.duration,
+                        len,
+                        if s.key { 0x02000000 } else { 0x01010000 },
+                    ]);
+                    if s.delay != 0 {
+                        b.word(s.delay);
                     }
                 });
-            }
+            });
         });
+        let offset = frag.0.len() as u32 + 8;
+        frag.0[patch..patch + 4].copy_from_slice(&offset.to_be_bytes());
+        out.extend_from_slice(&frag.0);
+        self.offset = self.offset.checked_add(frag.0.len() as u64)?;
+        self.sample(s.bytes, out).map(|_| ())
+    }
+
+    /// The final index. Frees the table of each track as soon as it is
+    /// written, so both exist in full for one track only.
+    ///
+    /// Also returns the duration of the movie.
+    pub fn finish(self, tracks: &mut [Entry]) -> (Vec<u8>, u64) {
+        // Never moves, and untouched pages take no memory.
+        let mut out = Boxes(Vec::with_capacity(self.index as usize));
+        let duration = moov(&mut out, tracks, false);
+        (out.0, duration)
     }
 }
 
-impl Track {
-    fn end(&self) -> u64 {
-        self.index
-            .iter()
-            .map(|e| e.time + u64::from(e.duration) + u64::from(e.delay))
-            .max()
-            .unwrap_or(0)
-    }
-    fn movie_time(&self, t: u64) -> u64 {
-        ((u128::from(t) * u128::from(MOVIE_SCALE) + u128::from(self.scale) / 2)
-            / u128::from(self.scale)) as u64
-    }
-    fn write(&self, b: &mut Boxes) {
-        let audio = self.id == 2;
-        let start = self.index.first().map_or(0, |e| e.time);
-        let duration = self.movie_time(self.end());
-        b.atom(b"trak", |b| {
-            b.full(b"tkhd", 0x01000007, |b| {
-                b.words(&[0, 0, 0, 0, self.id, 0]);
-                b.long(duration);
-                b.words(&[0, 0, 0, if audio { 0x01000000 } else { 0 }]);
-                b.words(&UNIT);
-                b.words(&[u32::from(self.size.0) << 16, u32::from(self.size.1) << 16]);
+fn moov(out: &mut Boxes, tracks: &mut [Entry], fragmented: bool) -> u64 {
+    let duration = tracks.iter().map(Entry::end).max().unwrap_or(0);
+    let next = tracks.iter().map(|t| t.track.id).max().unwrap_or(0) + 1;
+    out.atom(b"moov", |b| {
+        b.full(b"mvhd", 1 << 24, |b| {
+            b.words(&[0, 0, 0, 0, MOVIE_SCALE]);
+            b.long(duration);
+            b.words(&[65536, 0x01000000, 0, 0]);
+            b.words(&UNIT);
+            b.words(&[0; 6]);
+            b.word(next);
+        });
+        for t in &mut *tracks {
+            t.write(b);
+            t.track.samples = Samples::Audio(Table::default());
+        }
+        if fragmented {
+            b.atom(b"mvex", |b| {
+                for t in tracks {
+                    b.full(b"trex", 0, |b| b.words(&[t.track.id, 1, 0, 0, 0]));
+                }
             });
-            if start != 0 {
+        }
+    });
+    duration
+}
+
+/// Pack the place of a sound unit, up to 256 TiB into the file.
+pub(crate) fn unit(offset: u64, size: usize) -> Option<u64> {
+    let size = u16::try_from(size).ok()?;
+    (offset < 1 << 48).then_some(offset << 16 | u64::from(size))
+}
+
+/// Offset and size of a sound unit from [unit].
+pub(crate) fn place_of(unit: u64) -> (u64, u32) {
+    (unit >> 16, unit as u32 & 0xffff)
+}
+
+impl Track {
+    pub fn video(id: u32, size: Video, scale: u32, entry: &[u8]) -> Result<Self, MuxError> {
+        let width = u16::try_from(size.width.get()).map_err(|_| MuxError::Limit)?;
+        let height = u16::try_from(size.height.get()).map_err(|_| MuxError::Limit)?;
+        Ok(Self {
+            id,
+            scale,
+            size: (width, height),
+            description: entry.to_vec(),
+            name: String::new(),
+            samples: Samples::Video {
+                table: Table::default(),
+                last: (0, 0),
+            },
+        })
+    }
+
+    /// The stream must be AAC-LC that the recording has checked.
+    pub fn audio(id: u32, a: &StreamDesc<Audio>, name: String) -> Self {
+        let rate = a.media.sample_rate.get();
+        let mut entry = Boxes::default();
+        entry.atom(b"mp4a", |b| {
+            b.words(&[0, 1, 0, 0]);
+            b.short(a.media.channels.get() as u16);
+            b.short(16);
+            b.words(&[0, rate << 16]);
+            b.full(b"esds", 0, |b| {
+                // ES, MPEG-4 Audio decoder config, two-byte ASC, SL predefined 2.
+                b.bytes(&[3, 25]);
+                b.short(id as u16);
+                b.bytes(&[0, 4, 17, 0x40, 0x15]);
+                b.bytes(&[0; 11]);
+                b.bytes(&[5, 2]);
+                b.bytes(&a.codec.init_data);
+                b.bytes(&[6, 1, 2]);
+            });
+        });
+        Self {
+            id,
+            scale: rate,
+            size: (0, 0),
+            description: entry.0,
+            name,
+            samples: Samples::Audio(Table::default()),
+        }
+    }
+
+    pub fn scale(&self) -> u32 {
+        self.scale
+    }
+
+    pub fn description(&self) -> &[u8] {
+        &self.description
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Index a picture. It decides the duration of the one before. Without
+    /// `keep` this only checks its times. Nothing changes on failure.
+    pub fn push_picture(&mut self, time: u64, p: Picture, keep: bool) -> Result<(), MuxError> {
+        let Samples::Video { table, last } = &mut self.samples else {
+            unreachable!("a sound track has no pictures")
+        };
+        let gap = u32::try_from(time - last.0).map_err(|_| MuxError::Timestamp)?;
+        // The latest end that this picture gives itself and the one before.
+        let after = (u64::from(p.duration) + u64::from(p.delay)).max(last.1.into());
+        (time.checked_add(after))
+            .and_then(|end| movie_time(end, self.scale))
+            .ok_or(MuxError::Timestamp)?;
+        *last = (time, p.delay);
+        if keep {
+            if let Some(before) = table.last_mut() {
+                before.duration = gap;
+            }
+            table.push(p);
+        }
+        Ok(())
+    }
+
+    /// Index a unit from [unit].
+    pub fn push_unit(&mut self, unit: u64) {
+        let Samples::Audio(table) = &mut self.samples else {
+            unreachable!("a video track has no sound")
+        };
+        table.push(unit);
+    }
+}
+
+fn movie_time(t: u64, scale: u32) -> Option<u64> {
+    let scale = u128::from(scale);
+    u64::try_from((u128::from(t) * u128::from(MOVIE_SCALE) + scale / 2) / scale).ok()
+}
+
+impl Entry<'_> {
+    /// Duration of the samples in the clock of the track.
+    fn media(&self) -> u64 {
+        match (&self.edit, &self.track.samples) {
+            (Some(e), _) => e.skip + e.length,
+            (None, Samples::Audio(table)) => table.len() as u64 * u64::from(UNIT_SAMPLES),
+            (None, Samples::Video { table, .. }) => {
+                let (mut time, mut end) = (0, 0);
+                for p in table.iter() {
+                    time += u64::from(p.duration);
+                    end = end.max(time + u64::from(p.delay));
+                }
+                end
+            }
+        }
+    }
+
+    fn movie(&self, t: u64) -> u64 {
+        // Checked for each sample when it came.
+        movie_time(t, self.track.scale).unwrap_or(u64::MAX)
+    }
+
+    /// End in the movie.
+    fn end(&self) -> u64 {
+        match &self.edit {
+            Some(e) => e.delay.saturating_add(self.movie(e.length)),
+            None => self.movie(self.media()),
+        }
+    }
+
+    fn write(&self, b: &mut Boxes) {
+        let track = &*self.track;
+        let audio = matches!(track.samples, Samples::Audio(_));
+        let media = self.media();
+        let end = self.end();
+        b.atom(b"trak", |b| {
+            // In the movie and its preview. Players start with the enabled ones.
+            let flags = if self.enabled { 7 } else { 6 };
+            b.full(b"tkhd", 1 << 24 | flags, |b| {
+                b.words(&[0, 0, 0, 0, track.id, 0]);
+                b.long(end);
+                b.words(&[0, 0]);
+                b.short(0);
+                b.short(self.group);
+                b.word(if audio { 0x01000000 } else { 0 });
+                b.words(&UNIT);
+                b.words(&[u32::from(track.size.0) << 16, u32::from(track.size.1) << 16]);
+            });
+            if let Some(e) = &self.edit
+                && (e.delay != 0 || e.skip != 0 || !media.is_multiple_of(UNIT_SAMPLES.into()))
+            {
                 b.atom(b"edts", |b| {
                     b.full(b"elst", 1 << 24, |b| {
-                        let delay = self.movie_time(start);
-                        b.word(2);
-                        b.long(delay);
-                        b.long(u64::MAX);
-                        b.word(65536);
-                        b.long(duration - delay);
-                        b.long(0);
+                        b.word(1 + u32::from(e.delay != 0));
+                        if e.delay != 0 {
+                            b.long(e.delay);
+                            b.long(u64::MAX);
+                            b.word(65536);
+                        }
+                        b.long(end - e.delay);
+                        b.long(e.skip);
                         b.word(65536);
                     })
                 });
             }
             b.atom(b"mdia", |b| {
                 b.full(b"mdhd", 1 << 24, |b| {
-                    b.words(&[0, 0, 0, 0, self.scale]);
-                    b.long(self.end() - start);
+                    b.words(&[0, 0, 0, 0, track.scale]);
+                    b.long(media);
                     b.word(0x55c40000);
                 });
                 b.full(b"hdlr", 0, |b| {
                     b.word(0);
                     b.bytes(if audio { b"soun" } else { b"vide" });
-                    b.bytes(&[0; 13]);
+                    b.words(&[0; 3]);
+                    b.bytes(track.name.as_bytes());
+                    b.bytes(&[0]);
                 });
                 b.atom(b"minf", |b| {
                     if audio {
@@ -349,62 +519,94 @@ impl Track {
                             b.full(b"url ", 1, |_| {});
                         })
                     });
-                    self.tables(b);
-                });
-            });
-        });
-    }
-
-    fn tables(&self, b: &mut Boxes) {
-        let n = self.index.len() as u32;
-        b.atom(b"stbl", |b| {
-            b.full(b"stsd", 0, |b| {
-                b.word(1);
-                b.bytes(&self.description);
-            });
-            b.full(b"stts", 0, |b| {
-                b.word(n);
-                for e in &self.index {
-                    b.words(&[1, e.duration]);
-                }
-            });
-            if self.index.iter().any(|e| e.delay != 0) {
-                b.full(b"ctts", 0, |b| {
-                    b.word(n);
-                    for e in &self.index {
-                        b.words(&[1, e.delay]);
-                    }
-                });
-            }
-            if self.id == 1 && n > 0 {
-                b.full(b"stss", 0, |b| {
-                    b.word(self.index.iter().filter(|e| e.key).count() as u32);
-                    for (i, e) in self.index.iter().enumerate() {
-                        if e.key {
-                            b.word(i as u32 + 1);
+                    b.atom(b"stbl", |b| {
+                        b.full(b"stsd", 0, |b| {
+                            b.word(1);
+                            b.bytes(&track.description);
+                        });
+                        match &track.samples {
+                            Samples::Video { table, .. } => pictures(b, table),
+                            Samples::Audio(table) => units(b, table, media),
                         }
-                    }
+                    });
+                });
+            });
+            // The handler name is for FFmpeg and most editors, this one for
+            // QuickTime.
+            if !track.name.is_empty() {
+                b.atom(b"udta", |b| {
+                    b.atom(b"name", |b| b.bytes(track.name.as_bytes()));
                 });
             }
-            b.full(b"stsc", 0, |b| {
-                if n > 0 {
-                    b.words(&[1, 1, 1, 1]);
-                } else {
-                    b.word(0);
-                }
-            });
-            b.full(b"stsz", 0, |b| {
-                b.words(&[0, n]);
-                for e in &self.index {
-                    b.word(e.size);
-                }
-            });
-            b.full(b"co64", 0, |b| {
-                b.word(n);
-                for e in &self.index {
-                    b.long(e.offset);
-                }
-            });
         });
     }
+}
+
+fn pictures(b: &mut Boxes, table: &Table<Picture>) {
+    let n = table.len() as u32;
+    b.full(b"stts", 0, |b| {
+        b.word(n);
+        for p in table.iter() {
+            b.words(&[1, p.duration]);
+        }
+    });
+    if table.iter().any(|p| p.delay != 0) {
+        b.full(b"ctts", 0, |b| {
+            b.word(n);
+            for p in table.iter() {
+                b.words(&[1, p.delay]);
+            }
+        });
+    }
+    if n > 0 {
+        b.full(b"stss", 0, |b| {
+            b.word(table.iter().filter(|p| p.key).count() as u32);
+            for (i, p) in table.iter().enumerate() {
+                if p.key {
+                    b.word(i as u32 + 1);
+                }
+            }
+        });
+    }
+    places(b, n, table.iter().map(|p| (p.offset, p.size)));
+}
+
+/// `media` ends the last unit. Units after it stay in the file unused.
+fn units(b: &mut Boxes, table: &Table<u64>, media: u64) {
+    let n = media.div_ceil(UNIT_SAMPLES.into()) as u32;
+    let tail = (media % u64::from(UNIT_SAMPLES)) as u32;
+    b.full(b"stts", 0, |b| {
+        let full = n - u32::from(tail != 0);
+        b.word(u32::from(full != 0) + u32::from(tail != 0));
+        for run in [[full, UNIT_SAMPLES], [1, tail]] {
+            if run[0] != 0 && run[1] != 0 {
+                b.words(&run);
+            }
+        }
+    });
+    let units = table.iter().take(n as usize);
+    places(b, n, units.map(|&u| place_of(u)));
+}
+
+/// Every sample is a chunk of its own.
+fn places(b: &mut Boxes, n: u32, samples: impl Iterator<Item = (u64, u32)> + Clone) {
+    b.full(b"stsc", 0, |b| {
+        if n > 0 {
+            b.words(&[1, 1, 1, 1]);
+        } else {
+            b.word(0);
+        }
+    });
+    b.full(b"stsz", 0, |b| {
+        b.words(&[0, n]);
+        for (_, size) in samples.clone() {
+            b.word(size);
+        }
+    });
+    b.full(b"co64", 0, |b| {
+        b.word(n);
+        for (offset, _) in samples {
+            b.long(offset);
+        }
+    });
 }
