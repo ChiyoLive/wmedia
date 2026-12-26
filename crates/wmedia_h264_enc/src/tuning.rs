@@ -996,7 +996,8 @@ pub struct VbvSkip {
     /// motion surges and allow a bounded P retry after QP 51 fails.
     /// Requires CAVLC ABR, mode decision and immediate relaxation.
     pub reserve_idr: bool,
-    /// Start relaxing below this percentage of capacity (1..=100).
+    /// Start relaxing below this percentage of capacity (1..=100)
+    /// in either the average bucket or the optional peak bucket.
     pub credit_percent: u8,
     /// Lowest slice QP eligible for relaxation (0..=51).
     pub first_qp: u8,

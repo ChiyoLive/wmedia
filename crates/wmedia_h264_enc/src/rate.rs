@@ -370,11 +370,19 @@ impl Controller {
         // mode decision, never the limit on the actual packet.
         let refresh = self.refresh.unwrap_or_default();
         let reserve = refresh.bits * u64::from(position) / u64::from(interval);
-        let threshold = u64::from(vbv_size) * u64::from(policy.credit_percent);
-        let deficit = threshold.saturating_sub(self.credit.saturating_sub(reserve) * 100);
-        let peak = deficit * u64::from(policy.max_rmse) / threshold;
-        let rmse =
-            peak as u32 * u32::from(qp + 1 - policy.first_qp) / u32::from(52 - policy.first_qp);
+        // Either bucket can reject the picture. Measure the deficit
+        // against each bucket's own capacity. Only the average carries
+        // the soft GOP reserve.
+        let allowance = |credit: u64, capacity: u32| {
+            let threshold = u64::from(capacity) * u64::from(policy.credit_percent);
+            let deficit = threshold.saturating_sub(credit * 100);
+            (deficit * u64::from(policy.max_rmse) / threshold) as u32
+        };
+        let mut max_rmse = allowance(self.credit.saturating_sub(reserve), vbv_size);
+        if let Some(p) = self.peak {
+            max_rmse = max_rmse.max(allowance(p.credit, p.limit.buffer_bits));
+        }
+        let rmse = max_rmse * u32::from(qp + 1 - policy.first_qp) / u32::from(52 - policy.first_qp);
         // One repeated picture is common in upsampled input. On longer
         // runs halve the extra MSE per picture to resume visible motion.
         (rmse * rmse) >> refresh.skipped.saturating_sub(1).min(16)
@@ -1152,6 +1160,44 @@ fn skip_budget_requires_both_low_credit_and_coarse_qp() {
     assert_eq!(rc.skip_mse(51, policy, 0, 1), 0);
     rc.mode = RateControl::Crf(51);
     assert_eq!(rc.skip_mse(51, policy, 0, 1), 0);
+}
+
+#[test]
+fn skip_budget_tracks_low_credit_in_either_bucket() {
+    let policy = crate::tuning::VbvSkip::default();
+    let interval = TimeBase::new(1, 30).unwrap();
+    let abr = |bitrate, vbv_size| {
+        Controller::new(RateControl::Abr { bitrate, vbv_size }, interval).unwrap()
+    };
+    // The same tight bucket, alone, as the peak or as the average. A
+    // packet spending all but four bits leaves just over one refill in it.
+    for (bitrate, rmse) in [(30_000, 44), (36_000, 34), (60_000, 0)] {
+        let mut single = abr(bitrate, 7_500);
+        let mut tight_peak = abr(30_000, 30_000);
+        tight_peak
+            .set_peak(Some(wmedia_h264::Vbv {
+                bitrate,
+                buffer_bits: 7_500,
+            }))
+            .unwrap();
+        let mut tight_average = single;
+        tight_average
+            .set_peak(Some(wmedia_h264::Vbv {
+                bitrate: 60_000,
+                buffer_bits: 30_000,
+            }))
+            .unwrap();
+        for rc in [&mut single, &mut tight_peak, &mut tight_average] {
+            assert!(rc.accept(&mut vec![0; 937], 51, false, false));
+            assert_eq!(rc.available(), 4 + u64::from(bitrate / 30));
+            let too_large = rc.payload_limit(0) + 1;
+            assert!(!rc.accept(&mut vec![0; too_large], 51, false, false));
+            assert_eq!(rc.skip_mse(45, policy, 0, 1), 0);
+            assert_eq!(rc.skip_mse(51, policy, 0, 1), rmse * rmse);
+            assert!(rc.accept(&mut vec![0; 10], 51, true, false));
+            assert_eq!(rc.skip_mse(51, policy, 0, 1), 0);
+        }
+    }
 }
 
 #[test]
