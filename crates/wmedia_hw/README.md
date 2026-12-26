@@ -2,7 +2,7 @@
 
 Opt-in platform codec adapters. No global backend selection policy.
 
-Available now, on 64-bit Windows: H.264 encoding with NVENC, and decoding of H.264 and H.265 (HEVC) through Direct3D 12 and Direct3D 11. On other targets the crate is empty. Decoding of VP9 and AV1, VideoToolbox and WebCodecs are planned.
+Available now, on 64-bit Windows: H.264 encoding with NVENC, and decoding of H.264, H.265 (HEVC), VP9 and AV1 through Direct3D 12 and Direct3D 11. On other targets the crate is empty. VideoToolbox and WebCodecs are planned.
 
 ## Direct3D
 
@@ -10,7 +10,7 @@ Available now, on 64-bit Windows: H.264 encoding with NVENC, and decoding of H.2
 
 ## Decoding
 
-`dxva` decodes on the GPU of any vendor through the video interfaces of Windows. `H264Decoder` takes the same packets as the [software decoder](../wmedia_h264_dec/README.md) and follows the same rules for starting, losses, output order and waiting, because both share [their code](../wmedia_h264/README.md) for all of it. `H265Decoder` is used in the same way with the same settings. Its syntax is in [`wmedia_h265`](../wmedia_h265/README.md).
+`dxva` decodes on the GPU of any vendor through the video interfaces of Windows. `H264Decoder` takes the same packets as the [software decoder](../wmedia_h264_dec/README.md) and follows the same rules for starting, losses, output order and waiting, because both share [their code](../wmedia_h264/README.md) for all of it. `H265Decoder`, `Vp9Decoder` and `Av1Decoder` are used in the same way with the same settings. Their syntax is in [`wmedia_h265`](../wmedia_h265/README.md), [`wmedia_vp9`](../wmedia_vp9/README.md) and [`wmedia_av1`](../wmedia_av1/README.md).
 
 ```rust,no_run
 # #[cfg(all(windows, target_pointer_width = "64"))]
@@ -41,9 +41,9 @@ fn show(decoder: &mut H264Decoder, packet: Packet<Video>) -> Result<(), Error> {
 # fn main() {}
 ```
 
-- **Choice.** `probe` lists what each adapter decodes through each interface, with H.264, H.265 with 8 bits and H.265 with 10 bits as separate entries. `check` tells whether a device decodes a stream whose parameter sets are known. The application picks the device. An unsupported stream is an error, and nothing switches to another interface or to software. Use Direct3D 12 if the application draws with it, because frames cannot move between the interfaces without a copy.
-- **Frames** are textures in GPU memory, NV12 with 8 bits and P010 with 10. The texture can be larger than the picture, so draw only `size` from `crop` on. With Direct3D 11 it is one element of an array.
-- **Holding frames.** The texture is used again once the last clone of a frame is dropped. Keep one until the GPU has finished drawing it. `DecoderConfig::frames` says how many the application can hold, up to 64. Beyond that `send` returns `Full`. Direct3D 11 allocates all textures at the start, Direct3D 12 when they are needed.
+- **Choice.** `probe` lists what each adapter decodes through each interface, with separate entries for each format and for 8 and 10 bits. `check` tells whether a device decodes a stream whose parameter sets are known. For VP9 it always returns `Error::MissingParameterSet`, because only the pictures tell their format. The application picks the device. An unsupported stream is an error, and nothing switches to another interface or to software. Use Direct3D 12 if the application draws with it, because frames cannot move between the interfaces without a copy.
+- **Frames** are textures in GPU memory, NV12 with 8 bits and P010 with 10. The texture can be larger than the picture, so draw only `size` from `crop` on. With Direct3D 11 those of H.264 and H.265 are elements of an array.
+- **Holding frames.** The texture is used again once the last clone of a frame is dropped. Keep one until the GPU has finished drawing it. `DecoderConfig::frames` says how many the application can hold, up to 64. Beyond that `send` returns `Full`. Textures are allocated when they are needed, except for H.264 and H.265 with Direct3D 11, where all are allocated at the start.
 - **Errors.** `Frame::damaged` is set when slices or pictures are lost, and on what is predicted from them. Wrong data inside of a slice is found only with `DecoderConfig::detect_errors`, for example to hide broken frames or to ask the sender for a new IDR picture. It is off by default, because the question to the GPU takes about 7% of the speed. Only Direct3D 12 answers it. With Direct3D 11 the decoder then does not open. `Capabilities::error_reports` tells in advance.
 - **HDR.** Nothing is converted. `Frame::color` has the color tags of the stream, and the application or a later step maps HDR to the screen.
 - **Encoding.** NVENC takes a frame as it is, without a copy, and keeps it as long as necessary.
@@ -81,7 +81,36 @@ NVIDIA's driver keeps the status of a damaged H.265 picture in memory that later
 
 Of the 147 official streams 140 match in every sample through both interfaces. Six have a size outside of the limits, and one has luma with 10 and chroma with 9 bits. These are refused. Damaged copies of all streams leave the device alive. The [notes](../wmedia_bench/research/video/dec/h265.md) compare the speed with FFmpeg.
 
-Only an RTX 3060 with driver 610.88 has been tried for both formats. AMD and Intel GPUs have not.
+### VP9
+
+It decodes the profiles 0 and 2 with 4:2:0 chroma and 8 or 10 bits. There is no decoder in software yet.
+
+| | |
+|---|---|
+| Size | 128 to 8192 pixels in both directions. A stream that leaves this range in the middle fails there |
+| Other chroma formats, 12 bits | Refused with `Error::Unsupported` |
+| Change of the size | With any picture. Nothing has to be opened again |
+| Wrong data inside a picture | VP9 has no invalid codes, so mostly nobody can find it. Direct3D 12 passes on what the driver reports |
+
+NVIDIA's driver keeps the probabilities that pictures pass on in the decoder. So the decoder is made for 4096×4096 pixels at once and is only replaced by one for 8192×8192 if a side is longer. If that happens in the middle and the picture continues the old probabilities, it is marked as damaged. The larger decoder needs about 10 MiB more GPU memory than one that fits 1080p, and that for 8192×8192 about 42 MiB more.
+
+Of the 314 test streams of libvpx 233 match in every sample through both interfaces. The other 81 are refused: 71 for their size, nine for their chroma format and one for 12 bits. Two streams with 10 bits, which we encoded with libvpx, match as well.
+
+### AV1
+
+It decodes the profile Main: 4:2:0 chroma or none, 8 or 10 bits. There is no decoder in software.
+
+| | |
+|---|---|
+| Size | 128 to 8192 pixels in both directions, for the pictures and for the largest size that the stream announces |
+| Other profiles | Refused with `Error::Unsupported` |
+| Film grain | Always added by the GPU, as the specification says. Direct3D 12 then needs a second texture for each frame |
+| Video without chroma | The frames have neutral chroma |
+| Wrong data inside a picture | As for VP9 |
+
+Of the 242 test streams of libaom 206 match in every sample through both interfaces, including those with film grain. The other 36 are smaller than 128 pixels and are refused. Damaged copies of all VP9 and AV1 streams leave the device alive. The notes on [VP9](../wmedia_bench/research/video/dec/vp9.md) and [AV1](../wmedia_bench/research/video/dec/av1.md) tell what the driver does not.
+
+Only an RTX 3060 with driver 610.88 has been tried for all formats. AMD and Intel GPUs have not.
 
 ## NVENC
 

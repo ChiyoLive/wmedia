@@ -1,6 +1,7 @@
 //! Tests on the local GPUs. CI has none, so they are ignored there. The
 //! software decoder tells what the pictures should be.
 pub(super) mod h265;
+pub(super) mod open;
 
 use super::*;
 use crate::{

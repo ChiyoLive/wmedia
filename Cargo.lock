@@ -676,6 +676,7 @@ version = "0.1.0"
 dependencies = [
  "wmedia_aac",
  "wmedia_audio",
+ "wmedia_av1",
  "wmedia_core",
  "wmedia_dsp",
  "wmedia_format",
@@ -685,6 +686,7 @@ dependencies = [
  "wmedia_h265",
  "wmedia_hw",
  "wmedia_scale",
+ "wmedia_vp9",
 ]
 
 [[package]]
@@ -705,6 +707,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wmedia_av1"
+version = "0.1.0"
+dependencies = [
+ "wmedia_core",
+ "wmedia_h264",
+]
+
+[[package]]
 name = "wmedia_bench"
 version = "0.1.0"
 dependencies = [
@@ -713,6 +723,7 @@ dependencies = [
  "rayon-core",
  "wmedia_aac",
  "wmedia_audio",
+ "wmedia_av1",
  "wmedia_core",
  "wmedia_format",
  "wmedia_h264",
@@ -720,6 +731,7 @@ dependencies = [
  "wmedia_h264_enc",
  "wmedia_h265",
  "wmedia_hw",
+ "wmedia_vp9",
 ]
 
 [[package]]
@@ -800,17 +812,27 @@ name = "wmedia_hw"
 version = "0.1.0"
 dependencies = [
  "windows",
+ "wmedia_av1",
  "wmedia_core",
  "wmedia_format",
  "wmedia_h264",
  "wmedia_h264_dec",
  "wmedia_h264_enc",
  "wmedia_h265",
+ "wmedia_vp9",
 ]
 
 [[package]]
 name = "wmedia_scale"
 version = "0.1.0"
+
+[[package]]
+name = "wmedia_vp9"
+version = "0.1.0"
+dependencies = [
+ "wmedia_core",
+ "wmedia_h264",
+]
 
 [[package]]
 name = "zerocopy"

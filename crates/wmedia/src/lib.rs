@@ -4,6 +4,8 @@
 pub use wmedia_aac as aac;
 #[cfg(feature = "audio")]
 pub use wmedia_audio as audio;
+#[cfg(feature = "av1")]
+pub use wmedia_av1 as av1;
 pub use wmedia_core as core;
 #[cfg(feature = "dsp")]
 pub use wmedia_dsp as dsp;
@@ -21,3 +23,5 @@ pub use wmedia_h265 as h265;
 pub use wmedia_hw as hw;
 #[cfg(feature = "scale")]
 pub use wmedia_scale as scale;
+#[cfg(feature = "vp9")]
+pub use wmedia_vp9 as vp9;

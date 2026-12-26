@@ -3,7 +3,7 @@
 //! Direct3D 11 and 12 take the same three structures of `dxva.h`. They have no
 //! padding, so they are written field by field.
 use super::{
-    DEPTH, Device, Engine, Error, Request,
+    DEPTH, Device, Engine, Error, Layout, Request,
     data::{Fields, Slices},
     surface::Picture,
 };
@@ -152,6 +152,8 @@ impl Hardware {
                 matrices: &lists,
                 slices: &self.slices.control,
                 bitstream: &self.slices.bitstream,
+                grain: false,
+                copies: false,
             },
         )?;
         picture.lost = !self.complete;
@@ -175,8 +177,14 @@ impl Backend for Hardware {
         // The last decoded picture and those in work or ready for display.
         let slots = shape.buffered + 2 * DEPTH + 1 + self.frames;
         let references = usize::from(sps.reference_frames).max(1);
-        self.engine
-            .configure(PROFILE, FORMAT, shape.size, references, slots)?;
+        self.engine.configure(Layout {
+            profile: PROFILE,
+            format: FORMAT,
+            size: shape.size,
+            references,
+            slots,
+            largest: None,
+        })?;
         self.shape = Some(shape);
         Ok(())
     }
@@ -220,12 +228,15 @@ impl wmedia_core::decode::Backend for Hardware {
     type Picture = Arc<Picture>;
     type Error = Error;
 
-    fn has_room(&self) -> bool {
-        self.shape.is_none() || self.engine.pool.has_room()
+    fn room(&self) -> usize {
+        match self.shape {
+            Some(_) => self.engine.pool.room(),
+            None => usize::MAX,
+        }
     }
 
-    fn wait_for_room(&self, limit: Duration) -> bool {
-        self.engine.pool.wait(limit)
+    fn wait_for_room(&self, pictures: usize, limit: Duration) -> bool {
+        self.engine.pool.wait(pictures, limit)
     }
 
     fn submit(&mut self) -> Result<Arc<Picture>, Error> {

@@ -63,6 +63,17 @@ class DecodeTests(unittest.TestCase):
             with patch.object(decode, "wmedia", child(code=code)):
                 self.assertEqual(decode.survives(self.args, ROW, 1, 7)[:6], text)
 
+    def test_repeated_streams_keep_one_file_header(self):
+        header = b"DKIF" + bytes(28)
+        with TemporaryDirectory() as tmp:
+            for data, more in ((b"\0\0\1packets", b"\0\0\1packets"), (header + b"packets", b"packets")):
+                path = Path(tmp) / "source"
+                path.write_bytes(data)
+                with patch.object(decode, "path_of", return_value=path):
+                    row = decode.repeated(self.args, ROW, tmp)
+                self.assertEqual(row["path"].read_bytes(), data + more * (decode.REPEAT - 1))
+                self.assertEqual(row["frames"], str(4 * decode.REPEAT))
+
     def test_one_thread_uses_no_pool(self):
         args = SimpleNamespace(bin="bin", root=Path(), backend="software")
         with patch.object(decode, "path_of", return_value="a.264"):

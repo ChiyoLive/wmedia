@@ -31,6 +31,8 @@
 
 - [H.264](video/dec/h264.md)：与 FFmpeg 对比速度、内存和延迟，以及还要改进什么
 - [H.265](video/dec/h265.md)：显卡解码与 FFmpeg 对比，以及驱动没有说明的问题
+- [VP9](video/dec/vp9.md)：显卡解码、中途改变尺寸，以及驱动没有说明的问题
+- [AV1](video/dec/av1.md)：显卡解码与 FFmpeg 对比，以及驱动没有说明的问题
 
 ### 视频：通用思路
 

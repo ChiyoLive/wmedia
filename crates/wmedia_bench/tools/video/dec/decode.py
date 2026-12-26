@@ -28,7 +28,7 @@ RECORDS = records.Records("decoder", ("decoder", "backend", "version", "stream_i
 FFMPEG = {"software": [], **{name: ["-hwaccel", name + "va", "-hwaccel_output_format", name]
                              for name in ("d3d12", "d3d11")}}
 # What we have no software decoder for.
-GPU_ONLY = ("h265",)
+GPU_ONLY = ("h265", "vp9", "av1")
 # How often the longer of two runs decodes the same stream in a row.
 REPEAT = 5
 # Packets per second of a live source, and the threads that software has for it.
@@ -156,12 +156,15 @@ def download(args, row, threads):
 
 
 def repeated(args, row, folder):
-    """The same stream several times in a row. Each begins with an IDR picture and its parameter sets."""
+    """The same stream several times in a row. Each begins with a keyframe and its parameter sets."""
     path = Path(folder) / f"{row['stream_id']}.{row['codec']}"
     data = path_of(args, row).read_bytes()
     with path.open("wb") as file:
-        for _ in range(REPEAT):
-            file.write(data)
+        file.write(data)
+        # An IVF file has one header of 32 bytes.
+        again = data[32:] if data.startswith(b"DKIF") else data
+        for _ in range(1, REPEAT):
+            file.write(again)
     return row | {"path": path, "frames": str(int(row["frames"]) * REPEAT)}
 
 

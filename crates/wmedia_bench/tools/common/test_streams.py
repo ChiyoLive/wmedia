@@ -95,6 +95,34 @@ class StreamTests(unittest.TestCase):
             file.write_text("f" * 32)
             self.assertRaises(ValueError, streams.confirmed, "stream", "h265", file)
 
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    def test_a_list_confirms_each_picture(self):
+        row = ROW | {"codec": "vp9", "provider": "libvpx", "source_id": "vp90-2-a.webm", "members": ""}
+        for pixel_format, chroma in (("yuv420p", b""), ("gray", b"\x80" * (2 * 32 * 24))):
+            source = corpus.source_path(row, self.root)
+            source.parent.mkdir(parents=True, exist_ok=True)
+            # Pictures without color exist only in AV1.
+            codec, encoder = ("vp9", ["libvpx-vp9", "-lossless", "1"]) if not chroma else ("av1", ["libaom-av1"])
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10",
+                            "-frames:v", "3", "-c:v", *encoder, "-pix_fmt", pixel_format, "-f", "webm", source], check=True)
+            raw = subprocess.run(["ffmpeg", "-v", "error", "-i", source, "-f", "rawvideo", "-"],
+                                 check=True, stdout=subprocess.PIPE).stdout
+            size = len(raw) // 3
+            pictures = [raw[i * size:(i + 1) * size] + chroma for i in range(3)]
+            listed = [f"{hashlib.md5(p).hexdigest()}  a-{i}.i420\n" for i, p in enumerate(pictures)]
+            other = row | {"codec": codec}
+            md5 = corpus.source_path(other | {"source_id": "vp90-2-a.webm.md5"}, self.root)
+            md5.parent.mkdir(parents=True, exist_ok=True)
+            with self.subTest(pixel_format), patch.object(corpus, "fetch"):
+                md5.write_text("".join(listed))
+                locked = streams.process(other, self.root)
+                self.assertEqual(locked["frames"], "3")
+                self.assertEqual(locked["output_sha256"], hashlib.sha256(b"".join(pictures)).hexdigest())
+                self.assertEqual(streams.stream_path(locked, self.root).read_bytes()[:4], b"DKIF")
+                for wrong in (listed[:2], [*listed[:2], "f" * 32]):
+                    md5.write_text("".join(wrong))
+                    self.assertRaises(ValueError, streams.process, other, self.root)
+
     def test_parameter_sets_are_sorted_for_ffmpeg(self):
         def unit(kind, start=b"\0\0\1"):
             return start + bytes([kind << 1, 1, 7])
