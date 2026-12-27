@@ -92,7 +92,8 @@ struct Packet {
     key: bool,
     data: Bytes,
     alpha: Option<Bytes>,
-    padding_ns: i64,
+    // Samples to drop from the end of the decoded packet.
+    padding: i64,
 }
 
 fn movie_ranges(data: &Bytes, mut emit: impl FnMut(Event)) {
@@ -173,6 +174,15 @@ fn demux(data: &Bytes, name: &str, codec: &str, split: bool) -> Vec<Packet> {
             if let Some(alpha) = &sample.alpha {
                 assert!(!alpha.is_empty());
             }
+            // Matroska tells it for the packet, MP4 with the end of the track.
+            let padding = match &track.presentation {
+                Some(range) => {
+                    assert_eq!(sample.discard_padding_ns, 0);
+                    let duration = timing.duration.unwrap() as i64;
+                    (timing.pts.unwrap() + duration - range.end).max(0)
+                }
+                None => sample.discard_padding_ns * 48_000 / 1_000_000_000,
+            };
             packets.push(Packet {
                 video,
                 id: sample.track,
@@ -181,7 +191,7 @@ fn demux(data: &Bytes, name: &str, codec: &str, split: bool) -> Vec<Packet> {
                 key: flags.random_access,
                 data,
                 alpha: sample.alpha,
-                padding_ns: sample.discard_padding_ns,
+                padding,
             });
         }
         other => panic!("{name}: unexpected event {other:?}"),
@@ -334,10 +344,7 @@ fn check(name: &str, codec: &str, options: &[&str]) {
             compare("duration_time=", seconds(p.timing.duration.unwrap() as i64));
         }
         if let Some(padding) = field("discard_padding=") {
-            assert_eq!(
-                p.padding_ns * 48_000 / 1_000_000_000,
-                padding.parse::<i64>().unwrap()
-            );
+            assert_eq!(p.padding, padding.parse::<i64>().unwrap(), "{name}");
         }
         frame += i32::from(p.video);
     }

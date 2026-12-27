@@ -47,7 +47,8 @@ pub struct Sample {
     /// WebM BlockAdditional with BlockAddID 1, when present on an alpha track.
     pub alpha: Option<Bytes>,
     /// Matroska DiscardPadding. Trim positive values at the end and
-    /// negative values at the beginning of the decoded block.
+    /// negative values at the beginning of the decoded block. Zero for other
+    /// containers. MP4 tells what to trim with [Track::presentation].
     pub discard_padding_ns: i64,
 }
 

@@ -1,4 +1,4 @@
-//! Streams in IVF files, the usual form of raw VP9 and AV1.
+//! Streams in IVF files, the usual form of raw VP8, VP9 and AV1.
 use std::{
     fs::File,
     io::{self, BufReader, Read},

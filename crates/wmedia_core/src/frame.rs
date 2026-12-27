@@ -10,6 +10,8 @@ pub trait PixelLayout {
 
 /// Planar 8-bit 4:2:0.
 pub struct Yuv420p;
+/// Planar 8-bit 4:2:0 with alpha.
+pub struct Yuva420p;
 /// 8-bit 4:2:0 with interleaved chroma.
 pub struct Nv12;
 /// Packed blue, green, red and alpha.
@@ -24,7 +26,7 @@ macro_rules! layouts {
         }
     )+};
 }
-layouts!(Yuv420p, Nv12, Bgra, Rgba);
+layouts!(Yuv420p, Yuva420p, Nv12, Bgra, Rgba);
 
 /// A plane starting at the first visible pixel. The last row may omit padding.
 #[derive(Clone, Copy)]
@@ -42,6 +44,15 @@ pub struct SharedPlane {
     pub data: Bytes,
     /// Distance between consecutive rows in bytes.
     pub stride: usize,
+}
+
+// One plane of a pooled picture. It keeps the slot in use.
+struct Slot(Arc<Vec<Buffer>>, usize);
+
+impl AsRef<[u8]> for Slot {
+    fn as_ref(&self) -> &[u8] {
+        &self.0[self.1].data
+    }
 }
 
 struct Buffer {
@@ -305,6 +316,19 @@ impl AnyFrame {
         self.planes.planes().get(index)
     }
 
+    /// All planes, to build another picture from them without a copy.
+    pub fn shared_planes(&self) -> Vec<SharedPlane> {
+        match &self.planes {
+            Storage::Shared(planes) => planes.to_vec(),
+            Storage::Pooled(planes) => (0..planes.len())
+                .map(|i| SharedPlane {
+                    data: Bytes::from_owner(Slot(planes.clone(), i)),
+                    stride: planes[i].stride,
+                })
+                .collect(),
+        }
+    }
+
     /// Select the layout at compile time. Returns the frame when it has
     /// another layout.
     pub fn into_layout<P: PixelLayout>(self) -> Result<Frame<P>, Self> {
@@ -434,6 +458,7 @@ mod tests {
         let at = frame.view().plane(2).unwrap().data.as_ptr();
         let any = AnyFrame::from(frame);
         assert_eq!((any.format(), any.size()), (PixelFormat::Yuv420p, size()));
+        assert_eq!(any.shared_planes()[2].data.as_ptr(), at);
         let any = any.into_layout::<Nv12>().map(drop).unwrap_err();
         let frame = any.into_layout::<Yuv420p>().unwrap();
         assert_eq!(frame.view().plane(2).unwrap().data.as_ptr(), at);

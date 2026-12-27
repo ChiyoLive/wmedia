@@ -6,3 +6,10 @@ pub mod h264;
 
 /// Rotations before and after the complex FFT of a DCT-IV.
 pub mod dct4;
+
+/// VP8 prediction, transform and filtering kernels.
+pub mod vp8;
+#[allow(clippy::too_many_arguments)]
+pub mod vp9;
+
+mod simd;

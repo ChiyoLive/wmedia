@@ -75,6 +75,7 @@ python3 "$S" sync --codec h265                 # 只要一种格式，0.8 GB
 |---|---|---|
 | `conformance`、`h264` | ITU-T H.264.1 的全部 204 条码流 | 官方附带的画面 |
 | `conformance`、`h265` | ITU-T H.265.1 第一版的全部 147 条码流，profile 为 Main 和 Main 10 | FFmpeg 的解码结果，并用官方 MD5 核对 |
+| `conformance`、`vp8` | libvpx 测试数据中的 62 条码流 | FFmpeg 用 libvpx 解码的结果，并用每帧的 MD5 核对 |
 | `conformance`、`vp9` | libvpx 测试数据中的 314 条码流，包含所有 profile | FFmpeg 的解码结果，并用每帧的 MD5 核对 |
 | `conformance`、`av1` | libaom 测试数据中的 242 条码流，profile 为 Main | 同上 |
 | `conformance`、`opus` | RFC 8251 的 12 条[测试向量](https://opus-codec.org/testvectors/)，共 330 秒，覆盖所有模式、带宽和帧长，也用来测速 | 测试集附带的采样。立体声和单声道解码器各有一份。各解码器的舍入不同，每个采样允许的误差按 16 位精度计，立体声一级，单声道两级 |
@@ -93,8 +94,8 @@ python3 "$S" sync --codec h265                 # 只要一种格式，0.8 GB
 |---|---|
 | `stream_id` | 唯一名称。一致性码流沿用官方名称 |
 | `set` | `conformance` 检查正确性，`speed` 还用于测速 |
-| `codec` | `h264`、`h265`、`vp9`、`av1`、`aac` 或 `opus`。VP9 和 AV1 保存为 IVF 文件，Opus 保持测试集的格式，每个包前面有长度和区间编码器的最终状态。AAC 依次保存 AudioSpecificConfig 和各个包，每项前面有 32 位大端序的长度。也用来区分画面和声音 |
-| `needs` | 解码器可以不支持的特性，例如 `picture_size` 表示显卡不接受的尺寸，这时必须明确拒绝。其他码流都必须逐位一致 |
+| `codec` | `h264`、`h265`、`vp8`、`vp9`、`av1`、`aac` 或 `opus`。VP8、VP9 和 AV1 保存为 IVF 文件，Opus 保持测试集的格式，每个包前面有长度和区间编码器的最终状态。AAC 依次保存 AudioSpecificConfig 和各个包，每项前面有 32 位大端序的长度。也用来区分画面和声音 |
+| `needs` | 解码器可以不支持的特性，例如 `picture_size` 表示显卡不接受、但软件可以解码的尺寸，这时必须明确拒绝。其他码流都必须逐位一致 |
 | `provider`、`source_id`、`format_id`、`license` | 来源，写法和[素材](#维护原始清单)相同 |
 | `members` | 只用于 zip 或 tar.gz 压缩包。先写其中码流的文件名，如果附带正确输出，再用竖线隔开写它的文件名。这个文件可以是画面，也可以是写有画面 MD5 的文本。Opus 需要两个，分别对应立体声和单声道解码器。AAC 按我们解码器的声道顺序写出各声道的波形文件，ISO 测试集的波形在另一个压缩包 `referencesWav.zip` 中 |
 | `start_time_ms`、`frame_count` | 只在取来源的一段时填写。从这个时间或之前最近的关键帧开始，取这么多帧，声音则是这么多个包。直接复制数据包，不重新编码 |

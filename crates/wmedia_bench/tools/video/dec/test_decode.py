@@ -58,6 +58,13 @@ class DecodeTests(unittest.TestCase):
                 result = decode.problem(self.args, row, 1)
                 self.assertTrue(result.startswith(text) and bool(result) == bool(text), result)
 
+    def test_only_a_gpu_may_refuse_a_size(self):
+        row = ROW | {"needs": "picture_size"}
+        with patch.object(decode, "wmedia", child(err="frames=0\ndamaged=0\nunsupported=x\n")):
+            self.assertEqual(decode.problem(self.args, row, 1), "rejected: x")
+            self.args.backend = "d3d12"
+            self.assertEqual(decode.problem(self.args, row, 1), "")
+
     def test_damage_only_reports_crashes(self):
         for code, text in ((0, ""), (3, "failed")):
             with patch.object(decode, "wmedia", child(code=code)):
@@ -218,9 +225,11 @@ class DecodeTests(unittest.TestCase):
                     self.assertIn(name, out.getvalue())
                     self.assertNotIn(other, out.getvalue())
 
-    def test_h265_needs_a_gpu(self):
-        for options, text in (([], "choose a --backend"), (["--backend", "software"], "invalid choice")):
-            command = [sys.executable, "-B", CLI, "video", "dec", "h265", "check", "--input", "jellyfish-h265-10m"]
+    def test_formats_without_a_backend(self):
+        for codec, options, text in (("h265", [], "choose a --backend"),
+                                     ("h265", ["--backend", "software"], "invalid choice"),
+                                     ("vp8", ["--backend", "d3d12"], "invalid choice")):
+            command = [sys.executable, "-B", CLI, "video", "dec", codec, "check", "--input", "a"]
             done = subprocess.run([*command, *options], capture_output=True, text=True)
             self.assertNotEqual(done.returncode, 0)
             self.assertIn(text, done.stderr)

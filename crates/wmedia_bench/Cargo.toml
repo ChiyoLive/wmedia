@@ -19,6 +19,8 @@ wmedia_h264.workspace = true
 wmedia_h264_dec.workspace = true
 wmedia_h264_enc.workspace = true
 wmedia_opus.workspace = true
+wmedia_vp9.workspace = true
+wmedia_vpx_dec.workspace = true
 
 [dev-dependencies]
 allocation-counter = "0.8.1"
@@ -26,14 +28,13 @@ allocation-counter = "0.8.1"
 [features]
 he-aac = ["wmedia_audio/he-aac"]
 residual-stats = ["wmedia_h264_enc/residual-stats"]
-rayon = ["wmedia_h264_dec/rayon", "wmedia_h264_enc/rayon", "dep:rayon-core"]
+rayon = ["wmedia_h264_dec/rayon", "wmedia_h264_enc/rayon", "wmedia_vpx_dec/rayon", "dep:rayon-core"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon-core = { version = "1.13", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 wmedia_h265.workspace = true
-wmedia_vp9.workspace = true
 wmedia_av1.workspace = true
 wmedia_hw.workspace = true
 

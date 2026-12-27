@@ -119,7 +119,7 @@ flowchart TD
 | `wmedia_h265` | H.265 bitstream reading: parameter sets, the part of slice headers that names references, `hvcC`, reference pictures and output order, and the decoding process without the part that decodes pictures | core, h264 |
 | `wmedia_vp9` | VP9 bitstream reading: superframes, uncompressed headers and what they inherit, reference pictures, and the decoding process without the part that decodes pictures | core, h264 |
 | `wmedia_av1` | AV1 bitstream reading: OBUs, `av1C`, sequence and picture headers, tiles, film grain parameters, reference pictures, and the decoding process without the part that decodes pictures | core, h264 |
-| `wmedia_vpx_dec` | VP8 and VP9 software decoders (planned) | core, dsp |
+| `wmedia_vpx_dec` | VP8 and VP9 software decoders with 4:2:0 chroma, VP9 also with 10 bits, and transparency from a second stream | core, dsp, vp9 |
 | `wmedia_aac` | AAC stream description: AudioSpecificConfig, profiles, channel layouts, `esds` bytes and the codec type shared by encoders, decoders and containers | core |
 | `wmedia_format` | sans-IO containers and per-reader mappings. See [supported inputs and outputs](#72-formats-in-the-first-release) | core, aac, av1, h264, h265, vp9, opus headers |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
@@ -127,7 +127,7 @@ flowchart TD
 | `wmedia_opus` | Opus stream descriptions, packet framing and optional SILK, Hybrid and CELT sessions | core |
 | `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | Feature-gated facade | core, other components optional |
-| `wmedia_bench` | Benchmark, quality and conformance harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc, h264_dec, h265, vp9, av1, hw, aac, audio, opus, format |
+| `wmedia_bench` | Benchmark, quality and conformance harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, opus, format |
 
 The [downstream test crate](tests/external_codec) depends only on core. The [interoperability test](crates/wmedia_format/tests/interop.rs) uses the same external mapping to write and read MP4 and fMP4 samples and checks retries, configuration changes and shared snapshots. The [recording test](crates/wmedia_format/tests/recording.rs) uses real H.264 and prepared AAC-LC for late joins, cancellation, audio offsets, configuration rejection and independent stopping (§11.2). It also checks playback of complete fragments after truncation.
 
@@ -135,12 +135,15 @@ The [downstream test crate](tests/external_codec) depends only on core. The [int
 
 Do not reinvent the wheel. Depend on an existing library instead of writing our own if it meets all of these conditions:
 
-- It is pure Rust and links to no C library.
-- It reaches at least 90% of the speed of the industry standard, for example libopus for Opus, measured with `wmedia_bench`.
-- It passes our correctness checks for the format.
-- Its license and origin meet §2.
+- **Pure Rust.** It links to no C library.
+- **License.** Its license and origin meet §2.
+- **Correctness.** It passes our checks for the format.
+- **Speed.** It reaches at least 90% of the speed of the industry standard, for example libopus for Opus, measured with `wmedia_bench`.
+- **Platforms.** Its hot code has SIMD for x86-64, for AArch64, above all the M series of Apple, and for wasm32. SIMD on one platform with only scalar code on another is not enough.
+- **Maintenance.** The maintainers accept fixes from outside, and soon. Check how long such pull requests take to be merged, whether issues and pull requests came in recently and were answered, and the number of stars.
+- **Design.** It fits the design of wmedia, above all the memory layout (§5.2), the threading model (§5.4) and the sessions (§6). A bridge should not have to work against the library.
 
-Write our own only when there is no such library, with the Opus exception below. For container input we maintain [selected Rust code under MIT](crates/wmedia_format/README.md#source-and-notices) in this repository. This lets us control range requests, streaming state, memory limits and configuration lifetimes. These readers follow wmedia's release cycle. Review any further ports against §2.
+If one condition fails, the library is only a reference within the limits of §2, and we write our own. Check the conditions that need no measurement first. For container input we maintain [selected Rust code under MIT](crates/wmedia_format/README.md#source-and-notices) in this repository. This lets us control range requests, streaming state, memory limits and configuration lifetimes. These readers follow wmedia's release cycle. Review any further ports against §2.
 
 A bridge connects the library to the interfaces of `wmedia_core`, so that it works like a component of our own:
 
@@ -150,7 +153,7 @@ A bridge connects the library to the interfaces of `wmedia_core`, so that it wor
 - The bridge works around known problems of the library and lists them in its README.
 - A codec library is pinned to the version we measured. Repeat the correctness checks and speed measurements of the benchmark before an upgrade.
 
-For [Opus](crates/wmedia_opus/README.md), wmedia maintains the implementation in-tree. This lets us fix channel transitions, tune speech rate control and test loss recovery together with the session contract on our own schedule. The same correctness, performance and licensing requirements apply.
+[Opus](crates/wmedia_opus/README.md) shows why the platforms count. We first depended on rusty-opus, which was fast enough on x86-64 but did not support ARM and the web well enough. Now wmedia maintains the implementation in-tree. This also lets us fix channel transitions, tune speech rate control and test loss recovery together with the session contract on our own schedule. The same correctness, performance and licensing requirements apply.
 
 ## 4. H.264 software encoder (`wmedia_h264_enc`)
 
@@ -580,7 +583,7 @@ The index is written at the end, so an interrupted recording has none. For a rec
 | libxaac (Ittiam) | Apache-2.0 | 2026-10 | AAC-LC tables, psychoacoustics, block switching, TNS; SBR and parametric stereo for decoding |
 | libavc (Ittiam) | Apache-2.0 | 2026-12 | H.264 decoding with B pictures, CABAC and High profile |
 | libhevc (Ittiam) | Apache-2.0 | 2026-12 | HEVC headers and reference management for hardware decoding |
-| libvpx | BSD-3-Clause | 2026-12 | VP8 and VP9 decoding. Its test streams check the VP9 decoder |
+| libvpx | BSD-3-Clause | 2026-12 | VP8 and VP9 decoding, ported in part. Its test streams check the decoders |
 | libaom | BSD-2-Clause | 2026-12 | Its test streams check the AV1 decoder |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM demuxing |
 | nv-codec-headers | MIT (per header) | 13.1.15.0 / 2026-12 | NVENC API definitions, translated to Rust |

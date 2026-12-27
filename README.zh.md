@@ -6,7 +6,7 @@ wmedia 是一套 Rust 原生的音视频处理生态，以 [Apache-2.0](LICENSE)
 
 部分功能已在我们的跨端云导播软件 [ChiyoCast](https://chiyocast.com) 中投入使用并得到验证，但本仓库整体仍处于早期阶段，API 随时可能发生不兼容的变化。
 
-[H.264 解码器](crates/wmedia_h264_dec/README.md)支持逐行 Baseline、Main 和 High 码流，在此范围内与 ITU 一致性码流的结果完全相同，也可以用应用提供的线程池同时解码多帧。在 Windows 上，显卡可以通过 Direct3D 12 或 11 [解码 H.264、HEVC、VP9 和 AV1](crates/wmedia_hw/README.md#decoding)，包括 10 位视频。
+[H.264 解码器](crates/wmedia_h264_dec/README.md)支持逐行 Baseline、Main 和 High 码流，在此范围内与 ITU 一致性码流的结果完全相同，也可以用应用提供的线程池同时解码多帧。[VP8 和 VP9 解码器](crates/wmedia_vpx_dec/README.md)在 libvpx 的测试码流上与 libvpx 的结果完全相同，也能解码带透明通道的 WebM 视频。在 Windows 上，显卡可以通过 Direct3D 12 或 11 [解码 H.264、HEVC、VP9 和 AV1](crates/wmedia_hw/README.md#decoding)，包括 10 位视频。
 
 [容器读取](crates/wmedia_format/README.md#read-a-container)已支持 MP4、fMP4、QuickTime MOV、MKV、带透明通道的 WebM、MPEG-TS 和 FLV。应用提供指定范围的字节或连续数据块，解封装器返回带时间戳和流描述的压缩包。启用 `format` 特性即可使用 `wmedia::format::demux`。
 
@@ -139,6 +139,7 @@ wmedia 的部分实现参考了以下开源项目。感谢所有作者。
 | [OpenH264](https://github.com/cisco/openh264)（Cisco） | [BSD-2-Clause](crates/wmedia_h264_enc/LICENSE-OpenH264) | [CABAC 数值表](crates/wmedia_h264/LICENSE-OpenH264)；用 Rust 改写的运动搜索候选和分区筛选 |
 | [libavc](https://android.googlesource.com/platform/external/libavc)（Ittiam、Android 开源项目） | [Apache-2.0](crates/wmedia_h264/LICENSE-libavc) | P 和 B 切片的 CABAC 初始状态 |
 | [libxaac](https://github.com/ittiam-systems/libxaac)（Ittiam、Android 开源项目） | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC 数值表；用 Rust 改写的心理声学模型和 HE-AAC 工具 |
+| [libvpx](https://chromium.googlesource.com/webm/libvpx) (WebM Project) | [BSD-3-Clause](crates/wmedia_vpx_dec/LICENSE-libvpx) | VP8 和 VP9 的表、变换、环路滤波和解码流程，用 Rust 重写 |
 | [mp4-rust](https://github.com/alfg/mp4-rust) | [MIT](crates/wmedia_format/LICENSE-mp4-rust) | MP4 box、样本表和分片解析 |
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | [MIT](crates/wmedia_format/LICENSE-matroska-demuxer) | Matroska 和 WebM 元素、数据块与分帧 |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | [MIT](crates/wmedia_format/LICENSE-mpeg2) | MPEG-TS 同步、节目表、PES 与时间戳 |

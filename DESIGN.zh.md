@@ -119,7 +119,7 @@ flowchart TD
 | `wmedia_h265` | H.265 码流读取：参数集、slice header 中指明参考帧的部分、`hvcC`、参考帧管理和输出顺序，以及除真正解码图像之外的整个解码流程 | core, h264 |
 | `wmedia_vp9` | VP9 码流读取：superframe、未压缩头及其继承的状态、参考帧管理，以及除真正解码图像之外的整个解码流程 | core, h264 |
 | `wmedia_av1` | AV1 码流读取：OBU、`av1C`、序列头和图像头、tile、胶片颗粒参数、参考帧管理，以及除真正解码图像之外的整个解码流程 | core, h264 |
-| `wmedia_vpx_dec` | VP8 和 VP9 软件解码器（计划中） | core, dsp |
+| `wmedia_vpx_dec` | VP8 和 VP9 软件解码器，支持 4:2:0，VP9 另支持 10 位，并用第二条码流解出透明度 | core, dsp, vp9 |
 | `wmedia_aac` | AAC 流描述：AudioSpecificConfig、profile、声道布局、`esds` 字节，以及编码、解码和容器共用的 codec 类型 | core |
 | `wmedia_format` | sans-IO 容器和各实例独立的格式映射，支持范围见 §7.2 | core、aac、av1、h264、h265、vp9、opus 头部 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
@@ -127,7 +127,7 @@ flowchart TD
 | `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core |
 | `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
-| `wmedia_bench` | 对比 OpenH264、x264 和 FFmpeg 的 benchmark、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, av1, hw, aac, audio, opus, format |
+| `wmedia_bench` | 对比 OpenH264、x264 和 FFmpeg 的 benchmark、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, opus, format |
 
 [第三方测试 crate](tests/external_codec) 只依赖 core。[互操作测试](crates/wmedia_format/tests/interop.rs) 用同一个第三方映射写入并读回 MP4 与 fMP4 样本，另测重试、配置切换与快照共享。[录制测试](crates/wmedia_format/tests/recording.rs) 用真实 H.264 与预制 AAC-LC 验证 §11.2 的中途起录、取消、音频偏移、配置拒绝与停止，覆盖 fMP4 尾部截断后仅保留完整分片的场景。
 
@@ -135,12 +135,15 @@ flowchart TD
 
 不重复造轮子。如果现成的库满足以下全部条件，就依赖它，不再自研：
 
-- 纯 Rust 实现，不链接任何 C 库。
-- 速度至少达到业界标准实现的 90%，例如 Opus 对比 libopus。用 `wmedia_bench` 实测。
-- 能通过我们对该格式的正确性检查。
-- 许可证和代码来源符合 §2。
+- **纯 Rust**：不链接任何 C 库。
+- **许可证**：许可证和代码来源符合 §2。
+- **正确性**：能通过我们对该格式的检查。
+- **速度**：至少达到业界标准实现的 90%，例如 Opus 对比 libopus。用 `wmedia_bench` 实测。
+- **平台**：热点代码在 x86-64、AArch64（主要是 Apple M 系列芯片）和 wasm32 上都有 SIMD 优化。只优化一个平台、其他平台只有标量实现的不算。
+- **维护**：维护者愿意接受外部的修复，而且处理得快。看外部 PR 多久被合并、最近有没有人提 issue 和 PR 并得到回应，以及 star 数。
+- **设计**：符合 wmedia 的设计，尤其是内存布局（§5.2）、线程模型（§5.4）和会话接口（§6）。桥接层不应该需要绕开底层库的设计。
 
-除下文的 Opus 外，没有这样的库时才自研。解封装器采用[按 MIT 许可移植的 Rust 代码](crates/wmedia_format/README.md#source-and-notices)，由本仓库独立维护，以便控制范围请求、流式状态、内存上限和配置生命周期。解封装器按 wmedia 的节奏发布。后续移植仍按 §2 审核。
+只要有一条不满足，就只在 §2 允许的范围内拿来参考，由我们自己实现。先检查不需要实测的条件。解封装器采用[按 MIT 许可移植的 Rust 代码](crates/wmedia_format/README.md#source-and-notices)，由本仓库独立维护，以便控制范围请求、流式状态、内存上限和配置生命周期。解封装器按 wmedia 的节奏发布。后续移植仍按 §2 审核。
 
 依赖的库通过 `wmedia_core` 的接口桥接，用起来和自研的组件一样：
 
@@ -150,7 +153,7 @@ flowchart TD
 - 底层库的已知问题在桥接层处理，并写进该 crate 的 README。
 - 编解码库固定到实测过的版本，升级前重新运行 benchmark 的正确性检查和测速。
 
-[Opus](crates/wmedia_opus/README.md) 由 wmedia 在仓内维护，便于按项目需求修复声道切换、调整语音码率控制，结合会话接口验证丢包恢复。正确性、性能和许可要求保持不变。
+[Opus](crates/wmedia_opus/README.md) 说明了平台这一条为什么重要。我们最初依赖 rusty-opus，它在 x86-64 上够快，但对 ARM 和 Web 的支持不到位，所以改为由 wmedia 在仓内维护。这样也便于按项目需求修复声道切换、调整语音码率控制，结合会话接口验证丢包恢复。正确性、性能和许可要求保持不变。
 
 ## 4. H.264 软件编码器（`wmedia_h264_enc`）
 
@@ -580,7 +583,7 @@ enc.request_idr();
 | libxaac（Ittiam） | Apache-2.0 | 2026-10 | AAC-LC 数值表、心理声学、长短块切换、TNS；解码用的 SBR 和参数立体声 |
 | libavc（Ittiam） | Apache-2.0 | 2026-12 | H.264 解码，含 B 帧、CABAC 和 High Profile |
 | libhevc（Ittiam） | Apache-2.0 | 2026-12 | 硬件解码所需的 HEVC 头解析和参考帧管理 |
-| libvpx | BSD-3-Clause | 2026-12 | VP8 和 VP9 解码。用它的测试码流检查 VP9 解码器 |
+| libvpx | BSD-3-Clause | 2026-12 | VP8 和 VP9 解码，部分代码由此移植。用它的测试码流检查解码器 |
 | libaom | BSD-2-Clause | 2026-12 | 用它的测试码流检查 AV1 解码器 |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM 解封装 |
 | nv-codec-headers | MIT（见各头文件） | 13.1.15.0 / 2026-12 | NVENC 接口定义，翻译成 Rust |

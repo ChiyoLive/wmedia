@@ -53,6 +53,9 @@ enum Decoder {
     /// Decoders for H.265
     #[command(subcommand)]
     H265(dec::Command),
+    /// Our decoder for VP8
+    #[command(subcommand)]
+    Vp8(dec::Command),
     /// Decoders for VP9
     #[command(subcommand)]
     Vp9(dec::Command),
@@ -83,6 +86,7 @@ fn main() -> Result<()> {
         Direction::Enc(Encoder::Opus(command)) => audio::enc::opus::run(&command),
         Direction::Dec(Decoder::H264(command)) => dec::h264::run(command),
         Direction::Dec(Decoder::H265(command)) => dec::h265::run(command),
+        Direction::Dec(Decoder::Vp8(command)) => dec::vp8::run(command),
         Direction::Dec(Decoder::Vp9(command)) => dec::vp9::run(command),
         Direction::Dec(Decoder::Av1(command)) => dec::av1::run(command),
         Direction::Dec(Decoder::Aac(command)) => audio::dec::aac::run(&command),

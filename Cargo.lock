@@ -688,6 +688,7 @@ dependencies = [
  "wmedia_opus",
  "wmedia_scale",
  "wmedia_vp9",
+ "wmedia_vpx_dec",
 ]
 
 [[package]]
@@ -735,6 +736,7 @@ dependencies = [
  "wmedia_hw",
  "wmedia_opus",
  "wmedia_vp9",
+ "wmedia_vpx_dec",
 ]
 
 [[package]]
@@ -847,6 +849,17 @@ version = "0.1.0"
 dependencies = [
  "wmedia_core",
  "wmedia_h264",
+]
+
+[[package]]
+name = "wmedia_vpx_dec"
+version = "0.1.0"
+dependencies = [
+ "rayon-core",
+ "wmedia_core",
+ "wmedia_dsp",
+ "wmedia_format",
+ "wmedia_vp9",
 ]
 
 [[package]]

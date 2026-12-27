@@ -8,6 +8,9 @@ use crate::Video;
 pub enum PixelFormat {
     /// 8-bit 4:2:0 in three planes.
     Yuv420p,
+    /// 8-bit 4:2:0 in three planes and a fourth one with full-size alpha. Zero
+    /// is transparent, and the colors are not multiplied with it.
+    Yuva420p,
     /// 8-bit 4:2:0, luma and interleaved chroma.
     Nv12,
     /// 10-bit 4:2:0, luma and interleaved chroma.
@@ -34,8 +37,9 @@ pub enum PixelFormat {
 
 impl PixelFormat {
     /// Every format.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Yuv420p,
+        Self::Yuva420p,
         Self::Nv12,
         Self::P010,
         Self::Nv16,
@@ -52,7 +56,7 @@ impl PixelFormat {
     /// Chroma resolution, or `None` for RGB.
     pub const fn chroma(self) -> Option<Chroma> {
         match self {
-            Self::Yuv420p | Self::Nv12 | Self::P010 => Some(Chroma::Yuv420),
+            Self::Yuv420p | Self::Yuva420p | Self::Nv12 | Self::P010 => Some(Chroma::Yuv420),
             Self::Nv16 | Self::P210 => Some(Chroma::Yuv422),
             Self::Yuv444p | Self::Yuv444p10 | Self::Ayuv => Some(Chroma::Yuv444),
             Self::Bgra | Self::Rgba | Self::Bgr10A2 | Self::Rgb10A2 => None,
@@ -72,6 +76,7 @@ impl PixelFormat {
     /// Number of planes.
     pub const fn planes(self) -> usize {
         match self {
+            Self::Yuva420p => 4,
             Self::Yuv420p | Self::Yuv444p | Self::Yuv444p10 => 3,
             Self::Nv12 | Self::P010 | Self::Nv16 | Self::P210 => 2,
             Self::Ayuv | Self::Bgra | Self::Rgba | Self::Bgr10A2 | Self::Rgb10A2 => 1,
@@ -90,7 +95,7 @@ impl PixelFormat {
             BitDepth::Eight => 1,
             BitDepth::Ten => 2,
         };
-        if plane == 0 {
+        if plane == 0 || plane == 3 {
             return Some((w.checked_mul(bytes)?, h));
         }
         let (columns, rows) = match self.chroma()? {
@@ -168,8 +173,9 @@ mod tests {
             width: 5.try_into().unwrap(),
             height: 3.try_into().unwrap(),
         };
-        let expected: [&[(usize, usize)]; 12] = [
+        let expected: [&[(usize, usize)]; 13] = [
             &[(5, 3), (3, 2), (3, 2)],
+            &[(5, 3), (3, 2), (3, 2), (5, 3)],
             &[(5, 3), (6, 2)],
             &[(10, 3), (12, 2)],
             &[(5, 3), (6, 3)],

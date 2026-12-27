@@ -75,6 +75,7 @@ python3 "$S" sync --codec h265                 # only one format, 0.8 GB
 |---|---|---|
 | `conformance`, `h264` | All 204 streams of the ITU-T H.264.1 suite | The pictures of the suite |
 | `conformance`, `h265` | All 147 streams of the first version of the ITU-T H.265.1 suite, in the profiles Main and Main 10 | What FFmpeg decodes, confirmed by the MD5 of the suite |
+| `conformance`, `vp8` | 62 streams from the test data of libvpx | What FFmpeg decodes with libvpx, confirmed by the MD5 of each picture |
 | `conformance`, `vp9` | 314 streams from the test data of libvpx, in all profiles | What FFmpeg decodes, confirmed by the MD5 of each picture |
 | `conformance`, `av1` | 242 streams from the test data of libaom, in the profile Main | The same |
 | `conformance`, `opus` | The 12 [test vectors](https://opus-codec.org/testvectors/) of RFC 8251, 330 seconds in total. They cover all modes, bandwidths and frame lengths, and are also timed | The samples of the suite, which has them for a stereo and for a mono decoder. A sample may differ by one step of 16 bits for stereo and two for mono, because decoders round differently |
@@ -93,8 +94,8 @@ The fields of the recipe:
 |---|---|
 | `stream_id` | Unique name. The conformance streams keep the names of the suite |
 | `set` | `conformance` tests correctness. `speed` is also timed |
-| `codec` | `h264`, `h265`, `vp9`, `av1`, `aac` or `opus`. VP9 and AV1 are stored as IVF files, and Opus in the form of its suite, with the length and the final range coder state before each packet. AAC is stored as the AudioSpecificConfig and the packets, each with its length before it as 32 bits, big-endian. It also tells pictures from sound |
-| `needs` | A feature that a decoder may lack, such as `picture_size` for sizes that GPUs do not take. It must then refuse the stream. All other streams must decode exactly |
+| `codec` | `h264`, `h265`, `vp8`, `vp9`, `av1`, `aac` or `opus`. VP8, VP9 and AV1 are stored as IVF files, and Opus in the form of its suite, with the length and the final range coder state before each packet. AAC is stored as the AudioSpecificConfig and the packets, each with its length before it as 32 bits, big-endian. It also tells pictures from sound |
+| `needs` | A feature that a decoder may lack, such as `picture_size` for sizes that GPUs do not take but software does. It must then refuse the stream. All other streams must decode exactly |
 | `provider`, `source_id`, `format_id`, `license` | The source, as for the [clips](#maintain-the-recipe) |
 | `members` | Only for a zip or tar.gz archive. The file name of the stream inside, then after a vertical bar that of the right output, if there is one. It has the pictures, or their MD5 as text. Opus needs two, for a stereo and for a mono decoder. AAC has the waves of all channels in the order of our decoder, and for the ISO suite they come from the second archive `referencesWav.zip` |
 | `start_time_ms`, `frame_count` | Only to use a part of the source. The part starts at the last keyframe at or before this time and has this many pictures, or packets for sound. Packets are copied, never encoded again |

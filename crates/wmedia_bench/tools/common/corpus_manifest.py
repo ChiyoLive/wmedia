@@ -43,7 +43,7 @@ SOURCES = {
     "blender": r"demo/movies/(?:[A-Za-z0-9_-]+/)+[A-Za-z0-9_.-]+\.(?:zip|mp4|mkv|mov)",
     "jellyfin": r"[a-z0-9-]+\.mkv",
     "jellyfin-test": r"(?:SDR|HDR/HDR10)/[A-Z0-9]+/[A-Za-z0-9 ]+\.mp4",
-    "libvpx": r"vp9[0-3]-2-[A-Za-z0-9_-]+\.(?:webm|ivf)(?:\.md5)?",
+    "libvpx": r"vp(?:80|9[0-3]-2)-[A-Za-z0-9_-]+\.(?:webm|ivf)(?:\.md5)?",
     "libaom": r"av1-1-[A-Za-z0-9_-]+\.(?:ivf|mkv)(?:\.md5)?",
     "opus": r"[a-z0-9_-]+\.tar\.gz",
     "iso": r"compressedMp4\.zip",

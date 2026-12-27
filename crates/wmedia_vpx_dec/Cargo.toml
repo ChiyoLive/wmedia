@@ -1,0 +1,26 @@
+[package]
+name = "wmedia_vpx_dec"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0 AND BSD-3-Clause"
+description = "Software VP8 and VP9 decoding. No demuxing or playback scheduling."
+
+[lints]
+workspace = true
+
+[dependencies]
+wmedia_core.workspace = true
+wmedia_dsp.workspace = true
+wmedia_vp9.workspace = true
+
+[features]
+rayon = ["dep:rayon-core", "wmedia_core/rayon"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon-core = { version = "1.13", optional = true }
+
+[dev-dependencies]
+wmedia_format.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rayon-core = "1.13"
