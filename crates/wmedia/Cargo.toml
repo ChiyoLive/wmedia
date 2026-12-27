@@ -24,7 +24,8 @@ format = ["dep:wmedia_format"]
 scale = ["dep:wmedia_scale"]
 aac = ["dep:wmedia_aac"]
 audio = ["dep:wmedia_audio"]
-he-aac = ["audio", "wmedia_audio/he-aac"]
+audio_file = ["format", "dep:wmedia_audio_file"]
+he-aac = ["audio", "wmedia_audio/he-aac", "wmedia_audio_file?/he-aac"]
 opus = ["dep:wmedia_opus"]
 hw = ["dep:wmedia_hw"]
 
@@ -42,6 +43,7 @@ wmedia_format = { workspace = true, optional = true }
 wmedia_scale = { workspace = true, optional = true }
 wmedia_aac = { workspace = true, optional = true }
 wmedia_audio = { workspace = true, optional = true }
+wmedia_audio_file = { workspace = true, optional = true }
 wmedia_opus = { workspace = true, optional = true }
 wmedia_hw = { workspace = true, optional = true }
 
@@ -52,3 +54,7 @@ required-features = ["scale"]
 [[example]]
 name = "scale_encode"
 required-features = ["scale", "h264_enc"]
+
+[[example]]
+name = "audio_file"
+required-features = ["audio_file"]

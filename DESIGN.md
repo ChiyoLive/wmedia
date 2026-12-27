@@ -86,6 +86,12 @@ flowchart TD
     facade --> scale["wmedia_scale"]
     facade --> fmt["wmedia_format"]
     facade --> audio["wmedia_audio"]
+    facade --> audiofile["wmedia_audio_file"]
+    audiofile --> fmt
+    audiofile --> audio
+    audiofile --> opus["wmedia_opus"]
+    audiofile --> aac
+    audiofile --> core
     facade --> back["wmedia_hw"]
     enc --> syntax["wmedia_h264"]
     enc --> dsp["wmedia_dsp"]
@@ -123,6 +129,7 @@ flowchart TD
 | `wmedia_aac` | AAC stream description: AudioSpecificConfig, profiles, channel layouts, `esds` bytes and the codec type shared by encoders, decoders and containers | core |
 | `wmedia_format` | sans-IO containers and per-reader mappings. See [supported inputs and outputs](#72-formats-in-the-first-release) | core, aac, av1, h264, h265, vp9, opus headers |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
+| `wmedia_audio_file` | Selected file track decoding and sample trimming | core, format, audio, aac, opus |
 | `wmedia_audio` | AAC-LC encoder and decoder, optional HE-AAC decoder, stereo downmix; later resampling | core, aac, dsp |
 | `wmedia_opus` | Opus stream descriptions, packet framing and optional SILK, Hybrid and CELT sessions | core |
 | `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |
@@ -487,7 +494,7 @@ Muxers and demuxers never read or write files or sockets:
 
 The application owns storage and transport. It can use a file, a network stream or browser range requests with the same [reader interfaces](crates/wmedia_format/README.md#read-a-container).
 
-- `MediaReader` is the interface for files. It recognizes all five containers, tells what they contain and seeks in all of them the same way. The caller answers requests for byte ranges, so nothing is read that is not needed.
+- `MediaReader` is the interface for files. It recognizes video containers and standalone audio by content, tells what they contain and seeks in all of them the same way. The caller answers requests for byte ranges, so nothing is read that is not needed.
 - The readers of each container also work alone, for live input such as SRT that has no size and no end.
 - `Mp4Demuxer::poll` requests absolute byte ranges. A caller can skip media to find the index, keep a window for read-ahead and seek in a flat movie. `read` accepts a complete in-memory file.
 - `MatroskaDemuxer`, `MpegTsDemuxer` and `FlvDemuxer` accept successive chunks with `push` and drain on `finish`. Received Cues let Matroska request a new starting position. TS reports program changes and packet loss. FLV validates each tag before delivery and keeps both tracks on a shared millisecond clock.
@@ -542,6 +549,8 @@ At the end the patch turns the many small media boxes into one, so that players 
 - Kernels live in `wmedia_dsp`. `yuvutils-rs` (BSD-3-Clause OR Apache-2.0) and `fast_image_resize` (MIT OR Apache-2.0) may be referenced or depended on.
 
 ### 8.2 `wmedia_audio`
+
+For file playback, [`wmedia_audio_file`](crates/wmedia_audio_file/README.md) accepts samples for one selected track and applies preroll, codec delay, edits and seek trimming in the actual output clock. The host receives valid PCM and owns resampling and looping.
 
 - Resampling: reference or depend on `rubato`.
 - `wmedia_opus` implements the core sessions in safe Rust. Its default `codec` feature adds the encoder and decoder. Header parsing and packet reframing also build without it.

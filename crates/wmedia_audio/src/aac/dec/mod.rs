@@ -42,8 +42,8 @@ const SCALE: f32 = 1. / 32768.;
 /// the data, which is normally the first one. So look at
 /// [`PcmBlock::media`] and not only at the description.
 ///
-/// The bandwidth extension delays the sound by 962 samples of its output
-/// rate. The blocks do not account for that, as with other decoders.
+/// See [Self::extension_delay] for the extra processing delay. Raw blocks
+/// retain their packet timestamps even when the extension is active.
 #[derive(Default)]
 pub struct AacDecoder {
     stream: Option<(Arc<StreamDesc<Audio>>, State)>,
@@ -399,6 +399,48 @@ impl AacDecoder {
     /// Create a decoder. The packets bring the description of the stream.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Filter-bank delay in samples at the current output rate. Zero before
+    /// decoding, for a plain LC stream and when HE-AAC support is disabled.
+    pub fn extension_delay(&self) -> usize {
+        #[cfg(feature = "he-aac")]
+        if let Some((_, state)) = &self.stream
+            && state.parts.first().is_some_and(|p| p.extension.is_some())
+        {
+            // QMF delay plus the six slots used to generate the high band.
+            let factor = state.media.sample_rate.get() / state.core_rate;
+            return (289 + 6 * 32) * factor as usize;
+        }
+        0
+    }
+
+    /// Close input and drain delayed SBR samples as a final short block.
+    /// Call this instead of ordinary finish when compensating the delay.
+    /// Like regular output it is timestamped before delay compensation.
+    pub fn finish_with_tail(&mut self) -> Result<(), Error> {
+        #[cfg(feature = "he-aac")]
+        if !self.finished && self.extension_delay() > 0 {
+            let count = self.extension_delay();
+            let (_, state) = self.stream.as_mut().ok_or(Error::Damaged)?;
+            for part in &mut state.parts {
+                for core in &mut part.pcm {
+                    core.fill(0.);
+                }
+                let ext = part.extension.as_mut().ok_or(Error::Damaged)?;
+                ext.skip();
+                ext.run(&part.pcm);
+            }
+            let mut planes = Vec::with_capacity(state.order.len());
+            for &(p, c) in &state.order {
+                let ext = state.parts[p].extension.as_ref().ok_or(Error::Damaged)?;
+                planes.push(&ext.output(c)[..count]);
+            }
+            let mut block = PcmBlock::from_planar(state.media, &planes).ok_or(Error::Damaged)?;
+            block.pts = self.next;
+            self.output.push_back(block);
+        }
+        self.finish()
     }
 
     fn decode(&mut self, packet: &Packet<Audio>) -> Result<(), Error> {

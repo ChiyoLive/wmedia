@@ -1,0 +1,20 @@
+[package]
+name = "wmedia_audio_file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Decode a selected file track to presentation-ready audio without IO."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+he-aac = ["wmedia_audio/he-aac"]
+
+[dependencies]
+wmedia_aac.workspace = true
+wmedia_audio.workspace = true
+wmedia_core.workspace = true
+wmedia_format.workspace = true
+wmedia_opus.workspace = true

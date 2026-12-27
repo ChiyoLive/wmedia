@@ -75,6 +75,7 @@ pub(super) struct Index {
     pending: Option<SampleRef>,
     pub selected: u8,
     pub descriptions: Vec<Description>,
+    pub first_entry: Option<[u8; 4]>,
     pub enabled: bool,
     pub video: bool,
     pub base: TimeBase,
@@ -235,6 +236,7 @@ impl Index {
             pending: None,
             selected: 0,
             descriptions: Vec::new(),
+            first_entry: None,
             enabled: false,
             video: false,
             base: movie,
@@ -285,6 +287,7 @@ impl Index {
         let mut entries = atoms(stsd.0);
         for _ in 0..count {
             let entry = entries.next().ok_or(Error::Truncated)??;
+            self.first_entry.get_or_insert(entry.kind);
             if let Some(references) = references.as_deref() {
                 let mut fields = Cursor(entry.body);
                 fields.bytes(6)?;

@@ -86,6 +86,12 @@ flowchart TD
     facade --> scale["wmedia_scale"]
     facade --> fmt["wmedia_format"]
     facade --> audio["wmedia_audio"]
+    facade --> audiofile["wmedia_audio_file"]
+    audiofile --> fmt
+    audiofile --> audio
+    audiofile --> opus["wmedia_opus"]
+    audiofile --> aac
+    audiofile --> core
     facade --> back["wmedia_hw"]
     enc --> syntax["wmedia_h264"]
     enc --> dsp["wmedia_dsp"]
@@ -123,6 +129,7 @@ flowchart TD
 | `wmedia_aac` | AAC 流描述：AudioSpecificConfig、profile、声道布局、`esds` 字节，以及编码、解码和容器共用的 codec 类型 | core |
 | `wmedia_format` | sans-IO 容器和各实例独立的格式映射，支持范围见 §7.2 | core、aac、av1、h264、h265、vp9、opus 头部 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
+| `wmedia_audio_file` | 文件音轨解码与有效采样裁剪 | core, format, audio, aac, opus |
 | `wmedia_audio` | AAC-LC 编解码、可选的 HE-AAC 解码、混成立体声；之后加入重采样 | core, aac, dsp |
 | `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core |
 | `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |
@@ -487,7 +494,7 @@ enc.request_idr();
 
 存储和传输由应用负责。本地文件、网络流与浏览器范围请求可复用同一套[读取接口](crates/wmedia_format/README.md#read-a-container)。
 
-- `MediaReader` 是读取文件的接口。它识别全部五种容器，报告文件内容，并用同一种方式跳转。调用方按请求提供字节范围，不会读取不需要的数据。
+- `MediaReader` 是读取文件的接口。它按内容识别视频容器和独立音频文件，报告文件内容，并用同一种方式跳转。调用方按请求提供字节范围，不会读取不需要的数据。
 - 各容器的读取器也可以单独使用，用于 SRT 这类没有大小、没有结尾的直播输入。
 - `Mp4Demuxer::poll` 请求绝对字节范围。应用可以跳过媒体数据寻找索引，预读并复用窗口，也可以在普通 MP4 和 MOV 中定位。`read` 接收完整的内存文件。
 - `MatroskaDemuxer`、`MpegTsDemuxer` 和 `FlvDemuxer` 用 `push` 接收连续数据块，用 `finish` 排空。Matroska 可根据已收到的 Cues 返回新的起读位置，TS 会报告节目变化和丢包。FLV 交付前校验每个标签，音视频共用毫秒时钟。
@@ -542,6 +549,8 @@ enc.request_idr();
 - kernel 放在 `wmedia_dsp`。可以参考或依赖 `yuvutils-rs`（BSD-3-Clause OR Apache-2.0）、`fast_image_resize`（MIT OR Apache-2.0）。
 
 ### 8.2 `wmedia_audio`
+
+文件播放另由 [`wmedia_audio_file`](crates/wmedia_audio_file/README.md) 接收单条选定音轨的样本，在实际输出时钟上统一处理预卷、编解码延迟、编辑区间和跳转裁剪。返回的 PCM 可直接交给宿主，宿主管理重采样和循环。
 
 - 重采样：参考或依赖 `rubato`。
 - `wmedia_opus` 使用安全 Rust 实现 core 的会话接口。默认的 `codec` 特性开启编解码器。关闭后仍可解析包头和拆组包。

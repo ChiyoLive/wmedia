@@ -53,6 +53,8 @@ The default build decodes AAC-LC. Enable the `he-aac` Cargo feature on `wmedia_a
 
 Without `he-aac`, the first packet whose AudioSpecificConfig announces HE-AAC returns `Error::Unsupported`. For streams described as AAC-LC the decoder skips fill elements and plays the LC core at its own sample rate and channel count. Stream descriptions remain readable with [wmedia_aac](../wmedia_aac/README.md).
 
+For [file playback](../wmedia_audio_file/README.md), `AacDecoder::extension_delay()` reports the additional SBR delay in actual output samples. `finish_with_tail()` drains that delay so the file layer can compensate it. Ordinary `Session::finish()` keeps the existing access-unit count. Use one finishing method per session.
+
 Cargo combines features requested by dependencies. `--all-features` also enables HE-AAC. Check the application build with `cargo tree -e features -i wmedia_audio`. Review the [patent notice](../../README.md#license-and-intellectual-property) before distribution.
 
 ```rust

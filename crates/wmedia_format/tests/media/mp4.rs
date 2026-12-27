@@ -333,6 +333,10 @@ fn an_unknown_track_is_listed_and_the_others_work() {
         let track = &info.tracks[1];
         assert!(matches!(track.description, Description::Unsupported(_)));
         assert_eq!((track.id, track.kind), (2, TrackKind::Audio));
+        assert_eq!(
+            track.codec_tag,
+            Some(wmedia_format::demux::CodecTag::Mp4(*b"abcd"))
+        );
         assert_eq!(track.name.as_deref(), Some("声音"));
         assert!(units.keys().copied().eq([1, 3]));
     }
@@ -342,7 +346,7 @@ fn an_unknown_track_is_listed_and_the_others_work() {
 fn what_is_no_media_file_is_an_error() {
     for (data, error) in [
         (&b""[..], Error::Unsupported("file format")),
-        (b"RIFF\0\0\0\0WAVEfmt ", Error::Unsupported("file format")),
+        (b"RIFF\0\0\0\0WAVEfmt ", Error::Invalid("RIFF size")),
         (b"\0\0\0\x08free", Error::Invalid("missing moov")),
         (b"\0\0\0\x10ftypiso6", Error::Truncated),
     ] {

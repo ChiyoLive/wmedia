@@ -17,6 +17,8 @@ pub(super) const CHUNK: u64 = 64 << 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Format {
+    /// RIFF/WAVE.
+    Wave,
     /// MP4 or QuickTime MOV with one index for the whole file.
     Mp4,
     /// MP4 in fragments that have an index each.
@@ -89,6 +91,16 @@ pub struct MediaInfo {
     pub tracks: Vec<TrackInfo>,
 }
 
+/// A container's codec identifier, including those without a decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CodecTag {
+    /// First MP4 sample entry type.
+    Mp4([u8; 4]),
+    /// WAVE format tag or the tag inside an extensible format.
+    Wave(u16),
+}
+
 /// What a track carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackKind {
@@ -122,6 +134,8 @@ pub struct TrackInfo {
     pub kind: TrackKind,
     /// Codec, size, sample rate, channels, time base and valid range.
     pub description: Description,
+    /// Original file identifier, when available, even for unsupported codecs.
+    pub codec_tag: Option<CodecTag>,
     /// Name as it is in the file. FFmpeg writes names such as `SoundHandler`
     /// if there is none.
     pub name: Option<String>,
@@ -152,6 +166,7 @@ impl TrackInfo {
             id,
             kind,
             description,
+            codec_tag: None,
             name: None,
             language: None,
             enabled: None,
@@ -348,7 +363,11 @@ pub(super) fn sound_before(track: &Track) -> i64 {
         "aac" => wmedia_aac::AudioSpecificConfig::read(&stream.codec.init_data).map(|c| {
             // The packet at that time and the one before. With SBR its delay
             // reaches into one more.
-            let count = if c.sbr().is_some() { 3 } else { 2 };
+            let count = if c.sbr().is_some() || c.core_rate().get() <= 24_000 {
+                3
+            } else {
+                2
+            };
             let samples = i64::from(c.frame_samples()) * count;
             samples * 1000 * MS / i64::from(c.core_rate().get())
         }),
@@ -387,8 +406,8 @@ enum Phase {
     Scan,
 }
 
-#[derive(Clone, Copy)]
 enum Demuxer {
+    Audio(Box<dyn Container + Send + Sync>),
     Mp4,
     Matroska,
     Flv,
@@ -439,7 +458,8 @@ impl MediaReader {
         if self.demuxer.is_none() {
             self.demuxer = Some(recognize(input)?);
         }
-        Ok(match self.demuxer {
+        Ok(match self.demuxer.as_mut() {
+            Some(Demuxer::Audio(reader)) => reader.as_mut(),
             Some(Demuxer::Mp4) | None => &mut self.mp4,
             Some(Demuxer::Matroska) => &mut self.matroska,
             Some(Demuxer::Flv) => &mut self.flv,
@@ -588,6 +608,9 @@ impl MediaReader {
 /// Prefer the content to the name of a file.
 fn recognize(input: Input<'_>) -> Reads<Demuxer> {
     let data = input.ahead(0, input.size.min(1024))?;
+    if let Some(reader) = super::audio::recognize(&data)? {
+        return Ok(Demuxer::Audio(reader));
+    }
     if matches!(
         data.get(4..8),
         Some(b"ftyp" | b"styp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")

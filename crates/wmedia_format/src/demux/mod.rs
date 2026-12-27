@@ -8,6 +8,7 @@
 //! Route by the input track number. It is independent of the [crate::TrackId]
 //! that each recording assigns on output.
 
+mod audio;
 mod feed;
 mod flv;
 mod mapping;
@@ -19,7 +20,8 @@ mod mpeg_ts;
 pub use flv::{FlvCodec, FlvCodecMapping, FlvDemuxer};
 pub use matroska::{MatroskaCodecMapping, MatroskaDemuxer};
 pub use media::{
-    Description, Format, Length, MediaInfo, MediaReader, Precision, SeekState, TrackInfo, TrackKind,
+    CodecTag, Description, Format, Length, MediaInfo, MediaReader, Precision, SeekState, TrackInfo,
+    TrackKind,
 };
 pub use mp4::{Mp4Demuxer, Step};
 pub use mpeg_ts::{MpegTsCodecMapping, MpegTsDemuxer, PesInput};
@@ -35,7 +37,7 @@ pub struct Track {
     pub id: u32,
     /// The same snapshot that the following packets carry.
     pub stream: AnyStream,
-    /// Presentation range in track ticks for an MP4 edit. Keep packets
+    /// Presentation range in track ticks, for example an MP4 edit. Keep packets
     /// outside it for decoding, but trim presentation to this range.
     pub presentation: Option<Range<i64>>,
     /// The WebM track declares a separate alpha bitstream.
