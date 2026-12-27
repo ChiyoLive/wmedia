@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+mod flac;
 mod pcm;
 
 use std::{ops::Range, sync::Arc};
@@ -62,6 +63,7 @@ pub struct Trim {
 }
 
 enum Engine {
+    Flac,
     Pcm(pcm::Pcm),
     Aac(Box<AacDecoder>, Vec<Speaker>),
     Opus(Box<OpusDecoder>),
@@ -71,6 +73,7 @@ impl Engine {
     fn new(stream: &StreamDesc<Audio>) -> Result<Self> {
         let c = &stream.codec;
         match (c.codec.0, c.framing.0) {
+            ("flac", "flac/frame") if c.init_data.len() == 34 => Ok(Self::Flac),
             ("pcm", _) => Ok(Self::Pcm(pcm::Pcm::new(stream)?)),
             ("aac", "aac/raw") => {
                 let config = AudioSpecificConfig::read(&c.init_data)
@@ -94,6 +97,7 @@ impl Engine {
 
     fn decode(&mut self, packet: &Packet<Audio>) -> Result<Option<PcmBlock>> {
         match self {
+            Self::Flac => flac::decode(packet).map(Some),
             Self::Pcm(pcm) => pcm.decode(packet).map(Some),
             Self::Aac(d, _) => one(d.as_mut(), packet, "AAC access unit").map(Some),
             Self::Opus(d) => one(d.as_mut(), packet, "Opus packet").map(Some),
@@ -374,7 +378,7 @@ impl Session for FileDecoder {
                 done.map_err(|_| Error::Damaged("AAC drain"))?;
             }
             Engine::Opus(d) => d.finish().map_err(|_| Error::Damaged("Opus drain"))?,
-            Engine::Pcm(_) => {}
+            Engine::Pcm(_) | Engine::Flac => {}
         }
         self.finished = true;
         Ok(())

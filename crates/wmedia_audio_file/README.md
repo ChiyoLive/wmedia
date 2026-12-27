@@ -5,7 +5,7 @@ Decode one audio track from [MediaReader](../wmedia_format/README.md#open-a-file
 | Features on `wmedia` | Available to the application |
 |---|---|
 | `format` | Probe, list tracks, seek and read encoded packets |
-| `audio_file` | All of the above plus `audio_file::FileDecoder`, PCM, AAC-LC and Opus |
+| `audio_file` | All of the above plus `audio_file::FileDecoder`, PCM, FLAC, AAC-LC and Opus |
 | `audio_file,he-aac` | Also decode SBR and parametric stereo (HE-AAC v1 and v2) |
 
 ```sh
@@ -28,6 +28,7 @@ Arguments after the path are an optional sample position relative to file start 
 `last_trim()` describes the most recent decoded block including any empty intersection. At the actual sample rate its range is the packet PTS minus `delay`, followed by the decoded sample count. The kept range intersects this with the file's presentation bounds, the seek target and any packet padding. Empty intersections produce no PCM. **Consume the entire returned block once.** Never apply edits, padding or a codec delay again.
 
 - RIFF/WAVE supports unsigned 8-bit, signed little-endian 16/24/32-bit integer PCM and IEEE Float32, up to eight channels. Integer full scale is a power of two. Float values must be finite. A mask supplies the channel order in extensible WAVE. On a 1,003-frame mono WAV, 40 passes yield 40,120 frames, including each short last block.
+- Native FLAC reconstructs constant, verbatim, fixed and linear-predictor subframes, including stereo decorrelation and wasted bits. The file reader verifies per-frame checksums. It does not verify the optional whole-stream MD5. Up to eight channels stay in file order. Beyond stereo the speaker mapping is unknown (a comment can override the default assignment). A [0,4096) block sought to sample 4090 contributes just six frames. The STREAMINFO count is checked against the packets.
 - MP4/M4A uses the edit list as mapped onto packet timestamps by the reader. An empty edit can place the first sound after file start. The duration of an AAC unit can shorten its last block even without an edit. A movie edit extending beyond the samples does not add PCM. An LC unit starting at −100 in a 48 kHz track valid from zero delivers 924 of its 1,024 frames.
 - With `he-aac`, use the PCM rate and channels, which may differ from the core. The file decoder subtracts only the extra SBR filter delay (962 output frames at double rate, 481 at core rate) and drains that delay at EOF. For a first doubled unit at zero it keeps [0,1086) of [−962,1086). The next starts at 1086. Encoder priming and file edits still apply. For a known producer whose edit already includes this whole filter delay, choose `with_sbr_delay_in_edit()`. The edit duration alone cannot identify such a producer. Without the feature explicit HE configurations return `Unsupported`, while implicit extensions in LC packets leave only the LC core.
 - Raw codec and transport sessions retain their original timing. In particular, decoding a packet alone does not apply file edits, and the ordinary AAC `finish()` adds no tail.

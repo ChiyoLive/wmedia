@@ -17,6 +17,8 @@ pub(super) const CHUNK: u64 = 64 << 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Format {
+    /// Native FLAC.
+    Flac,
     /// RIFF/WAVE.
     Wave,
     /// MP4 or QuickTime MOV with one index for the whole file.
@@ -322,7 +324,7 @@ impl Input<'_> {
 
     /// All bytes at hand from `at` on, but at least `least` of them.
     pub fn ahead(&self, at: u64, least: u64) -> Reads<Bytes> {
-        let needed = at..at.saturating_add(least);
+        let needed = at..at.checked_add(least).ok_or(Error::Truncated)?;
         if needed.end > self.size {
             return Err(Error::Truncated.into());
         }

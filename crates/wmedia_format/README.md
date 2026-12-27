@@ -60,6 +60,7 @@ fn play(
 
 | File | Duration | Index |
 |---|---|---|
+| Native FLAC | `Declared` in STREAMINFO or unknown, `Exact` after scan | SEEKTABLE if available, otherwise explicit frame scan |
 | RIFF/WAVE | `Exact` for PCM | Direct sample offsets from `fmt ` and `data` |
 | MP4, MOV, M4A | `Exact` | The movie index at the start or the end |
 | fMP4 | `Declared` with `mehd` or `sidx`, otherwise `Exact` | `mfra` at the end, otherwise a `sidx` for the whole file, otherwise a scan that reads the header of each fragment |
@@ -68,6 +69,8 @@ fn play(
 | MPEG-TS | Always `Estimated` from the times at both ends | None. A seek halves the file until it is near the time, and then goes back to a key picture |
 
 For [audio playback](../wmedia_audio_file/README.md) select one ID. `TrackInfo::codec_tag` preserves the MP4 sample entry FourCC or WAVE format tag even for an unsupported codec. In flat MP4 the audio span intersects the edit with the sample table. The original mapped edit stays on `Track`. WAVE reads one PCM track in blocks of up to 1,024 frames, skipping unknown chunks and their pad bytes by offset (65,536 chunks maximum). WAVE is available through `MediaReader` only. RF64, AIFF and Monkey's Audio return `Unsupported`.
+
+Native FLAC uses [RFC 9639](https://www.rfc-editor.org/rfc/rfc9639.html). The reader skips pictures by byte offset, accepts at most 65,536 metadata blocks and seek points each and checks sample positions, header CRC-8 and frame CRC-16. Each packet contains a full frame (limit 4 MiB), with the 34-byte STREAMINFO body as initialization. `FlacHeader::read` exposes its subframe offset and coding. A scan stores roughly one point per second, thinning the index at 65,536 points (1 MiB). It reads compressed bytes without allocating decoded samples. A malformed seek table or inconsistent offset is an error.
 
 An index that cannot be read counts as none. One that names wrong places gives an error after the seek, and the file can still be read from its start. A scan of a recording that was interrupted ends with the last complete part, and reading that file ends with `Error::Truncated` after the last packet. In Matroska a track without a language is English by definition and gives `eng`, and `und` gives `None`. FLV has no durations, so the last packet counts as long as the one before. A new sequence header in the part that a seek leaves out is only known after a scan.
 

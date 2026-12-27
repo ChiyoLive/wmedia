@@ -1,5 +1,9 @@
 //! Whole audio files with one independently timed track. The host owns all IO.
+mod flac;
+mod frames;
 mod wave;
+
+pub use flac::FlacHeader;
 
 use super::{Error, Result, Track, media::Container};
 use std::sync::Arc;
@@ -9,6 +13,9 @@ use wmedia_core::{
 };
 
 pub(super) fn recognize(data: &[u8]) -> Result<Option<Box<dyn Container + Send + Sync>>> {
+    if data.starts_with(b"fLaC") {
+        return Ok(Some(Box::<frames::Framed<flac::Flac>>::default()));
+    }
     if data.starts_with(b"RIFF") {
         match data.get(8..12) {
             Some(b"WAVE") => return Ok(Some(Box::<wave::Wave>::default())),

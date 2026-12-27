@@ -17,6 +17,7 @@ mod media;
 mod mp4;
 mod mpeg_ts;
 
+pub use audio::FlacHeader;
 pub use flv::{FlvCodec, FlvCodecMapping, FlvDemuxer};
 pub use matroska::{MatroskaCodecMapping, MatroskaDemuxer};
 pub use media::{
