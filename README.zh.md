@@ -8,7 +8,7 @@ wmedia 是一套 Rust 原生的音视频处理生态，以 [Apache-2.0](LICENSE)
 
 [H.264 解码器](crates/wmedia_h264_dec/README.md)支持逐行 Baseline、Main 和 High 码流，在此范围内与 ITU 一致性码流的结果完全相同，也可以用应用提供的线程池同时解码多帧。[VP8 和 VP9 解码器](crates/wmedia_vpx_dec/README.md)在 libvpx 的测试码流上与 libvpx 的结果完全相同，也能解码带透明通道的 WebM 视频。在 Windows 上，显卡可以通过 Direct3D 12 或 11 [解码 H.264、HEVC、VP9 和 AV1](crates/wmedia_hw/README.md#decoding)，包括 10 位视频。
 
-[容器读取](crates/wmedia_format/README.md#read-a-container)已支持 MP4、fMP4、QuickTime MOV、MKV、带透明通道的 WebM、MPEG-TS 和 FLV。应用提供指定范围的字节或连续数据块，解封装器返回带时间戳和流描述的压缩包。启用 `format` 特性即可使用 `wmedia::format::demux`。
+[容器读取](crates/wmedia_format/README.md#read-a-container)已支持 MP4、fMP4、QuickTime MOV、MKV、带透明通道的 WebM、MPEG-TS 和 FLV。[`MediaReader`](crates/wmedia_format/README.md#open-a-file) 可打开其中任何一种文件，报告时长和轨道，并支持跳转。应用提供指定范围的字节或连续数据块，解封装器返回带时间戳和流描述的压缩包。启用 `format` 特性即可使用 `wmedia::format::demux`。
 
 P1 已提供[纯 Rust H.264 直播编码器](crates/wmedia_h264_enc/README.md)、[核心类型](crates/wmedia_core/README.md)和 [fMP4、MP4、FLV 录制](crates/wmedia_format/README.md)。[测试台](crates/wmedia_bench/README.md)分别测量全帧内和帧间编码。
 

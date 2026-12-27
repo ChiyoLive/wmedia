@@ -485,9 +485,18 @@ Muxers and demuxers never read or write files or sockets:
 
 The application owns storage and transport. It can use a file, a network stream or browser range requests with the same [reader interfaces](crates/wmedia_format/README.md#read-a-container).
 
+- `MediaReader` is the interface for files. It recognizes all five containers, tells what they contain and seeks in all of them the same way. The caller answers requests for byte ranges, so nothing is read that is not needed.
+- The readers of each container also work alone, for live input such as SRT that has no size and no end.
 - `Mp4Demuxer::poll` requests absolute byte ranges. A caller can skip media to find the index, keep a window for read-ahead and seek in a flat movie. `read` accepts a complete in-memory file.
 - `MatroskaDemuxer`, `MpegTsDemuxer` and `FlvDemuxer` accept successive chunks with `push` and drain on `finish`. Received Cues let Matroska request a new starting position. TS reports program changes and packet loss. FLV validates each tag before delivery and keeps both tracks on a shared millisecond clock.
 - An input track ID comes from the container. A track event announces a description before the first packet that uses it. Packets retain that snapshot. `AnyStream` and `AnyPacket` belong at discovery and routing boundaries. The selected codec still receives typed packets.
+
+`MediaReader` follows these rules:
+
+- What a file does not tell is unknown and never guessed. A duration says whether it comes from the samples, from a field of the file or from an estimate. A track that cannot be read is listed with the reason, and the others stay usable.
+- Seeking is ready, needs a scan or is impossible. A scan reads through the file and never starts by itself. The start can always be reached, so any file can be looped.
+- After a seek, each picture track starts with a keyframe at or before the time, and sound with what its decoder needs before that. The application resets the decoders, decodes everything and leaves out what comes before the time.
+- A step that needs several places of the file sees all of them until it is done. Each request is answered once, also if the caller keeps only one range.
 
 Expose a public mapping interface per container. [`Mp4CodecMapping`](crates/wmedia_format/src/lib.rs) converts between a track's sample entry and `StreamDesc<M>`. `MatroskaCodecMapping` reads a TrackEntry. `MpegTsCodecMapping` splits PES data into typed packets. `FlvCodecMapping` accepts a legacy codec number or an enhanced FourCC and interprets a tag body. Applications register their own adapters on individual readers. Sample payload conversion is separate from sample entries. Adapters specify supported representations and rejection conditions. Expose sequence headers and individual FLV audio and video payloads for RTMP applications.
 
@@ -504,7 +513,7 @@ Expose a public mapping interface per container. [`Mp4CodecMapping`](crates/wmed
 
 ### 7.3 Recording defaults to fMP4
 
-Default to fMP4, emit the initialization segment early and commit complete fragments incrementally. Recovery depends on what reached storage. Test truncated tails and cancellation before the first decodable picture. Optionally remux to faststart MP4 after recording.
+Default to fMP4, emit the initialization segment early and commit complete fragments incrementally. `finish` appends an index of keyframes and returns a patch, a few bytes to write over the start of the file, with the duration. Both are optional for playback. An interrupted file has neither, and `MediaReader` makes the index with a scan. Recovery depends on what reached storage. Test truncated tails and cancellation before the first decodable picture. Optionally remux to faststart MP4 after recording.
 
 ### 7.4 MP4 with several sound tracks
 
@@ -515,7 +524,7 @@ All containers share `Recording`. What a container cannot do is an error, and ap
 - Packets follow one another. Positions count from the first packet with a tolerance of one sample, so rounding never adds up. A gap returns the expected and the actual position. The application encodes silence.
 - If the chosen default track has no sound, the first track with sound becomes the default. Tracks without sound are left out, and `finish` returns the actual list.
 
-The index is written at the end, so an interrupted recording has none. For a recovery, the recording also keeps a journal:
+At the end the patch turns the many small media boxes into one, so that players open long files quickly. The index is written at the end, so an interrupted recording has none. For a recovery, the recording also keeps a journal:
 
 - The application makes the media durable first and then the journal of a checkpoint. What came after the last checkpoint is lost.
 - Both files carry the session, and checksums cover the journal and the media of each checkpoint. A recovery takes the last checkpoint that agrees with the media, and never mixes two recordings.
