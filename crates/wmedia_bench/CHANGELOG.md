@@ -4,6 +4,7 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## Unreleased
 
+- `tools/file/interop.py` checks generated audio files and ISO extensions in both feature configurations.
 - `file check`, `file speed` and `file report` use the complete-file lock. Build the `file_audio` example with `he-aac` to include the extension vectors. `file/v1/process-audio` measures whole invocations separately from codec-only throughput.
 
 - `video scale` measures generated conversions against the portable kernels, including setup, workspace, warm allocations and frame time. Build the `scale_cpu` example first.

@@ -61,6 +61,23 @@ bench file report --codec flac
 - `file/v1/process-audio` compares one complete application invocation per track with a single-thread FFmpeg invocation selecting the same stream ordinal and producing float PCM to the null muxer. Both include launch, discovery, file IO and shutdown. The wmedia sink consumes planar blocks. Neither side writes PCM to disk. The speed multiplier divides the same valid presentation duration by each wall time. For short clips launch can dominate. This end-to-end protocol has no codec throughput gate. The separate Opus and AAC decoder tracks still measure the codecs. Timing uses the shared quiet-host checks and alternating order. A report reads history offline.
 - Repeat `--input` or select an explicit development split. Filters include `--provider`, `--content-id`, `--container`, `--media`, `--codec` and `--tag`. The input SHA-256, stream ordinal, window size and build including HE-AAC support distinguish speed records. No measurement opens a holdout or downloads a missing file.
 
+### Generated file checks
+
+Run both feature configurations on the same revision. Use a fresh evidence directory. The two ISO development vectors need the complete-file cache. The generator uses the FFmpeg executables with libmp3lame, libopus and libvorbis enabled, and writes only temporary fixtures. The library itself needs none of those tools.
+
+```sh
+cargo build --release --locked -p wmedia_bench --example file_audio
+cp target/release/examples/file_audio target/file_audio_lc
+cargo build --release --locked -p wmedia_bench --example file_audio --features he-aac
+python3 "$B/tools/common/files.py" sync --file iso-ps --file iso-sbr
+python3 "$B/tools/file/interop.py" --lc-bin target/file_audio_lc --evidence target/file-interop
+```
+
+- The expected WAVE and FLAC samples come from integer extrema and a fixed sequence converted separately to f32. Forty 1,003-frame passes must deliver 40,120 frames. The 48,013-frame Opus case checks the input-rate hint, one application of gain, pre-skip, end granule and a seek at 24,007.
+- For CBR and VBR MP3, Vorbis, Opus and AAC-LC, independent noise bursts on each channel must peak at lag zero in a ±64-sample search with correlation at least 0.80. Check every valid frame against the source length. An external decode can differ by up to one 1,024-frame block in length. On the common span require relative RMS below 0.001 (Opus 0.02). Compare packet hashes and PCM across an M4A, an MP4 with unsupported video, a cover and an empty edit. Try selecting a second audio track next to ALAC.
+- For the two ISO vectors, remove the SBR sync extension from a temporary copy without changing any packet and check both builds. Compare positions one output sample either side of the expected 962-frame delay. The sampled relative RMS limit is 0.001 before parametric stereo and 0.10 during it. The existing baseline PS decoder ignores phase differences. Report this separately from seek precision. All generated or ISO test seeks require RMS below 0.00001 against sequential PCM, including at the PS format change. These tolerances apply to these inputs only.
+- Three-minute MP3 inputs isolate direct access and an explicit scan. The damage cases check the error class and whether a valid prefix has been delivered. CSV traces and JSON contain no PCM.
+
 ## CPU pixel conversion
 
 ```sh

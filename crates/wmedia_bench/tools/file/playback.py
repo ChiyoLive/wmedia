@@ -118,7 +118,8 @@ def split_replay(path, expected):
             raise ValueError("extra replay PCM")
 
 
-def check_track(binary, path, track, reference, folder, *, window=0, evidence=None, label="audio"):
+def check_track(binary, path, track, reference, folder, *, window=0, evidence=None, label="audio",
+                keep=False, positions=()):
     """A sequential run is a local seek oracle only. A lossless lock is independent."""
     full, other = folder / "full.pcm", folder / "replay.pcm"
 
@@ -151,7 +152,7 @@ def check_track(binary, path, track, reference, folder, *, window=0, evidence=No
     if int(seek["first_pts"]) != first + at or int(seek["blocks"]) != 1:
         raise ValueError("first PCM after seek is displaced")
     checks = []
-    for q in sorted({0, at, frames // 2 + 1, frames - 1, frames, frames + 1}):
+    for q in sorted({0, at, frames // 2 + 1, frames - 1, frames, frames + 1, *positions}):
         other = folder / f"seek-{q}.pcm"
         row = read("seek", f"seek-{q}", seek=(first + q, rate), pcm=other, window=window)
         if (int(row["frames"]) != max(0, frames - q) or int(row["gaps"])
@@ -161,7 +162,8 @@ def check_track(binary, path, track, reference, folder, *, window=0, evidence=No
         diff = compare(full, other, offset(layout, min(q, frames)), exact=bool(reference))
         checks.append(dict(target=q, frames=int(row["frames"]), **diff))
         other.unlink()
-    full.unlink()
+    if not keep:
+        full.unlink()
     return dict(sequence=seq, first=initial, scan=scan, seek_first=seek, seeks=checks, replay=replay,
                 independent="locked PCM" if reference else "no lossless oracle")
 
