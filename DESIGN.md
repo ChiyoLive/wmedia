@@ -46,7 +46,7 @@ The following are explicitly out of scope for the first release; they are writte
 
 - Do not replicate FFmpeg's API and design (no `AVCodecContext`-style god structs, no string-typed options).
 - No filter graph. Users compose components themselves.
-- No supported command-line product. The unpublished [test CLI](crates/wmedia_cli/README.md) is a local consumer of the public API.
+- No supported command-line product. The unpublished [test CLI](crates/wmedia_cli/README.md) reads local files through the public demux and decoder APIs first. External decoding is optional.
 - No network protocols (RTMP, SRT, WebRTC, HLS, etc.); they can become independent crates in the future.
 - No video encoders other than H.264; no interlaced video, 10-bit, or 4:2:2/4:4:4.
 - No software decoding of HEVC or AV1. A computer without a hardware decoder for them gets a clear error. The first release imports MP4, MOV, MKV and WebM video, plus MP3, WAV, FLAC and OGG audio.
