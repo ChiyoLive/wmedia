@@ -322,6 +322,22 @@ impl Index {
         Ok(())
     }
 
+    /// A sync sample in MP4 does not promise fresh SBR or PS state. A
+    /// stream can update those headers only once. The AAC decoder can also
+    /// discover implicit SBR at core rates up to 24 kHz. In an HE build
+    /// start such tracks from the beginning until we have a state snapshot.
+    pub(super) fn needs_history(&self) -> bool {
+        cfg!(feature = "he-aac")
+            && self.descriptions.iter().flatten().any(|track| {
+                let wmedia_core::AnyStream::Audio(s) = &track.stream else {
+                    return false;
+                };
+                s.codec.codec.0 == "aac"
+                    && wmedia_aac::AudioSpecificConfig::read(&s.codec.init_data)
+                        .is_ok_and(|c| c.sbr().is_some() || c.core_rate().get() <= 24_000)
+            })
+    }
+
     /// The first sample of sound that starts after a time.
     fn after(&self, tables: &Tables, time: Timestamp) -> Result<usize> {
         let time = time.rescale(self.base, Rounding::Floor).ok_or(TIME)?.ticks;
@@ -451,6 +467,10 @@ impl Movie {
             if !track.video
                 && let Some(tables) = &track.tables
             {
+                if track.needs_history() {
+                    *at = Some(tables.at(0)?);
+                    continue;
+                }
                 // The packets are at least that long together.
                 let before = (track.descriptions.iter().flatten())
                     .map(sound_before)

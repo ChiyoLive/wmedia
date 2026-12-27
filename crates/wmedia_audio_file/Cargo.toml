@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 default = []
-he-aac = ["wmedia_audio/he-aac"]
+he-aac = ["wmedia_audio/he-aac", "wmedia_format/he-aac"]
 
 [dependencies]
 wmedia_aac.workspace = true

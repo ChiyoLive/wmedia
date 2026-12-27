@@ -450,6 +450,10 @@ impl Mp4Demuxer {
             if !track.enabled || track.video {
                 continue;
             }
+            if track.needs_history() {
+                start = 0;
+                continue;
+            }
             let before = (track.descriptions.iter().flatten())
                 .map(sound_before)
                 .max()

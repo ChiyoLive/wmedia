@@ -10,4 +10,4 @@ Enable `audio` for [AAC-LC encoding and decoding](../wmedia_audio/README.md). Th
 
 Enable `format` for [recording and container input](../wmedia_format/README.md). `wmedia::format::demux` reads MP4, fMP4, MOV, MKV, WebM, MPEG-TS, FLV, WAVE, native FLAC, MP3 and single-stream Ogg and delivers packets from `wmedia::core`. Enable a decoder separately when you need decoded frames or sound.
 
-Enable `audio_file` for [file playback](../wmedia_audio_file/README.md). This includes `format` and adds a synchronous decoder for selected audio samples. The [example](examples/audio_file.rs) lists tracks, seeks and replays audio. Add `he-aac` to decode SBR and parametric stereo.
+Enable `audio_file` for [file playback](../wmedia_audio_file/README.md). This includes `format` and adds a synchronous decoder for selected audio samples. The [example](examples/audio_file.rs) lists tracks, seeks and replays audio. Add `he-aac` to decode SBR and parametric stereo. It also enables full history when seeking MP4 tracks which may use those tools.

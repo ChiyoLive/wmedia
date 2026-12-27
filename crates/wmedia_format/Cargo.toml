@@ -8,6 +8,10 @@ description = "Byte-oriented container interfaces and independent codec mappings
 [lints]
 workspace = true
 
+[features]
+# HE-AAC extension headers can be arbitrarily far apart in MP4.
+he-aac = []
+
 [dependencies]
 wmedia_aac.workspace = true
 wmedia_av1.workspace = true
