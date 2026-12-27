@@ -1,11 +1,14 @@
 //! One reader for all file formats. It finds out what a file contains and
 //! where to continue after a seek. The demuxers do the actual reading.
-use super::{Error, Event, Mp4Demuxer, Result, Step, Track, mp4::window};
+use super::{
+    Error, Event, MatroskaDemuxer, Mp4Demuxer, Result, Step, Track, matroska::MatroskaFile,
+    mp4::window,
+};
 use std::ops::Range;
 use wmedia_core::{AnyStream, Bytes, Rounding, TimeBase, Timestamp};
 
 /// Bytes to ask for while looking through a file.
-const CHUNK: u64 = 64 << 10;
+pub(super) const CHUNK: u64 = 64 << 10;
 
 /// The format of a file, recognized by its content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,6 +342,7 @@ pub struct MediaReader {
     info: Option<MediaInfo>,
     demuxer: Option<Demuxer>,
     mp4: Mp4Demuxer,
+    matroska: MatroskaFile,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -351,6 +355,7 @@ enum Phase {
 #[derive(Clone, Copy)]
 enum Demuxer {
     Mp4,
+    Matroska,
 }
 
 impl MediaReader {
@@ -362,6 +367,7 @@ impl MediaReader {
             info: None,
             demuxer: None,
             mp4: Mp4Demuxer::new(size),
+            matroska: MatroskaFile::default(),
         }
     }
 
@@ -371,12 +377,19 @@ impl MediaReader {
         self
     }
 
+    /// Change the settings for Matroska and WebM.
+    pub fn with_matroska(mut self, set: impl FnOnce(MatroskaDemuxer) -> MatroskaDemuxer) -> Self {
+        self.matroska.demuxer = set(self.matroska.demuxer);
+        self
+    }
+
     fn container(&mut self, input: Input<'_>) -> Reads<&mut dyn Container> {
         if self.demuxer.is_none() {
             self.demuxer = Some(recognize(input)?);
         }
         Ok(match self.demuxer {
             Some(Demuxer::Mp4) | None => &mut self.mp4,
+            Some(Demuxer::Matroska) => &mut self.matroska,
         })
     }
 
@@ -456,7 +469,11 @@ impl MediaReader {
     /// before the time, or with the first one. Sound starts early enough for
     /// the decoder to be ready at that picture, or at the time itself without
     /// a picture. Reset the decoders, feed them everything and leave out what
-    /// comes before the time. All tracks are announced again.
+    /// comes before the time. All tracks that can be read are announced again.
+    ///
+    /// The index of the file decides where pictures start. H.264 with open
+    /// GOPs can have places in it that are no IDR picture. Such a packet is
+    /// delivered without its `random_access` flag.
     pub fn seek(&mut self, time: Timestamp) -> Result<()> {
         let info = (self.info.as_ref()).ok_or(Error::Unsupported("seek before the media info"))?;
         let at = ns_of(time).ok_or(super::TIME)?;
@@ -491,7 +508,9 @@ impl MediaReader {
     /// [Self::seek], which also ends an unfinished scan.
     ///
     /// Large samples are left out, but formats without an index for each
-    /// fragment have to be read almost completely.
+    /// fragment have to be read almost completely. A recording that was
+    /// interrupted is indexed up to its last complete part. Reading it still
+    /// ends with [Error::Truncated].
     pub fn scan(&mut self) -> Result<()> {
         match self.info.as_ref().map(|info| info.seek) {
             Some(SeekState::NeedsScan) => self.phase = Phase::Scan,
@@ -510,6 +529,9 @@ fn recognize(input: Input<'_>) -> Reads<Demuxer> {
         Some(b"ftyp" | b"styp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")
     ) {
         return Ok(Demuxer::Mp4);
+    }
+    if data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return Ok(Demuxer::Matroska);
     }
     Err(Error::Unsupported("file format").into())
 }

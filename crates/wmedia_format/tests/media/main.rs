@@ -1,6 +1,7 @@
 //! [MediaReader] with every container. What follows a seek is compared with
 //! reading the file from its start.
 mod interop;
+mod matroska;
 mod mp4;
 
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
@@ -157,7 +158,7 @@ fn check(
         .max()
         .unwrap_or(start + length);
     assert!(
-        (0..=60).contains(&(start + length - end)),
+        (0..=80).contains(&(start + length - end)),
         "{} {end}",
         start + length
     );

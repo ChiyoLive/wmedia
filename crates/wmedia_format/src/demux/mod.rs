@@ -8,6 +8,7 @@
 //! Route by the input track number. It is independent of the [crate::TrackId]
 //! that each recording assigns on output.
 
+mod feed;
 mod flv;
 mod mapping;
 mod matroska;

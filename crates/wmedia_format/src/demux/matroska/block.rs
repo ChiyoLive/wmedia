@@ -108,10 +108,10 @@ fn alpha_addition(input: &[u8]) -> Result<Option<&[u8]>> {
 pub(super) struct Block<'a> {
     pub track: u32,
     codec_state: bool,
-    relative: i16,
-    key: bool,
-    flags: u8,
-    frames: &'a [u8],
+    pub relative: i16,
+    pub key: bool,
+    pub flags: u8,
+    pub frames: &'a [u8],
     duration: Option<u64>,
     padding: i64,
     additions: &'a [u8],
@@ -246,7 +246,7 @@ impl<'a> Block<'a> {
 
 // In the absence of both kinds of Matroska duration use the codec clock.
 // Accumulate samples within a lace before converting them to nanoseconds.
-fn inferred_duration(clock: &Clock, data: &[u8], samples: &mut u64) -> Option<u64> {
+pub(super) fn inferred_duration(clock: &Clock, data: &[u8], samples: &mut u64) -> Option<u64> {
     let (count, rate) = match *clock {
         Clock::Unknown => return None,
         Clock::Aac { samples, rate } => (samples, rate),

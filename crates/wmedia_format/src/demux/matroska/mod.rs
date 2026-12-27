@@ -5,6 +5,7 @@
 //! The byte-stream interface, seek state and mappings belong to wmedia.
 mod block;
 mod ebml;
+mod media;
 mod reader;
 mod track;
 
@@ -14,10 +15,13 @@ mod tests;
 use super::{Error, Event, MAX_CONFIG, MAX_SAMPLE, MAX_TRACKS, Result, TIME, Track, mapping};
 use block::Block;
 use ebml::{children, number, unsigned};
-use reader::{BLOCK_GROUP, CUE_POINT, EBML, INFO, Reader, SIMPLE_BLOCK, TIMESTAMP, TRACK_ENTRY};
+pub(super) use media::MatroskaFile;
+use reader::{
+    BLOCK_GROUP, CUE_POINT, EBML, INFO, Reader, SEEK_HEAD, SIMPLE_BLOCK, TIMESTAMP, TRACK_ENTRY,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use track::{Entry, Fields, Mappings};
+use track::{Details, Entry, Fields, Mappings};
 use wmedia_core::{AnyStream, Audio, Bytes, Rounding, TimeBase, Timestamp, Video};
 
 fn base() -> TimeBase {
@@ -57,7 +61,21 @@ pub struct MatroskaDemuxer {
     scale: Option<u64>,
     tracks: BTreeMap<u32, Option<Entry>>,
     cues: BTreeMap<(u32, u64), u64>,
+    details: BTreeMap<u32, Details>,
+    places: Places,
+    /// Duration in units of the scale.
+    length: Option<f64>,
     finished: bool,
+}
+
+/// Where the index is, from the SeekHead.
+#[derive(Default)]
+struct Places {
+    cues: Option<u64>,
+    /// Another SeekHead.
+    more: Option<u64>,
+    /// The index has been read or does not exist. Ignore it on the way.
+    known: bool,
 }
 
 impl MatroskaDemuxer {
@@ -120,16 +138,24 @@ impl MatroskaDemuxer {
                 EBML => check_header(&payload)?,
                 INFO => {
                     for child in children(&payload) {
-                        if let (0x2ad7b1, bytes) = child? {
-                            let scale = unsigned(bytes)?;
-                            if scale == 0 {
-                                return Err(Error::Invalid("TimestampScale"));
+                        match child? {
+                            (0x2ad7b1, bytes) => {
+                                let scale = unsigned(bytes)?;
+                                if scale == 0 {
+                                    return Err(Error::Invalid("TimestampScale"));
+                                }
+                                self.scale = Some(scale);
                             }
-                            self.scale = Some(scale);
+                            (0x4489, bytes) => {
+                                self.length = track::float(bytes).filter(|&t| t > 0.0);
+                            }
+                            _ => {}
                         }
                     }
                 }
                 TRACK_ENTRY => self.track(&payload, &mut emit)?,
+                SEEK_HEAD => self.seek_head(&payload, true),
+                CUE_POINT if self.places.known => {}
                 CUE_POINT => self.cue(&payload)?,
                 TIMESTAMP => {
                     if self.reader.timestamp.replace(unsigned(&payload)?).is_some() {
@@ -156,6 +182,9 @@ impl MatroskaDemuxer {
                     ) {
                         Err(Error::Unsupported(reason)) => {
                             *track = None;
+                            if let Some(details) = self.details.get_mut(&block.track) {
+                                details.reason = Some(reason);
+                            }
                             emit(Event::Unsupported {
                                 track: block.track,
                                 reason,
@@ -226,6 +255,7 @@ impl MatroskaDemuxer {
         if self.tracks.contains_key(&id) {
             return Err(Error::Invalid("duplicate TrackNumber"));
         }
+        let mut details = fields.details.clone();
         let entry = match fields.map(&self.mappings, input) {
             Ok(entry) => {
                 emit(Event::Track(entry.track.clone()));
@@ -233,12 +263,39 @@ impl MatroskaDemuxer {
             }
             Err(Error::Unsupported(reason)) => {
                 emit(Event::Unsupported { track: id, reason });
+                details.reason = Some(reason);
                 None
             }
             Err(e) => return Err(e),
         };
         self.tracks.insert(id, entry);
+        self.details.insert(id, details);
         Ok(())
+    }
+
+    /// It only helps to find the index, so errors do not matter.
+    fn seek_head(&mut self, input: &[u8], first: bool) {
+        let Some(segment) = self.reader.segment else {
+            return;
+        };
+        for (_, seek) in children(input)
+            .map_while(Result::ok)
+            .filter(|c| c.0 == 0x4dbb)
+        {
+            let (mut id, mut at) = (0, None);
+            for (field, data) in children(seek).map_while(Result::ok) {
+                match field {
+                    0x53ab => id = unsigned(data).unwrap_or(0),
+                    0x53ac => at = unsigned(data).ok().and_then(|n| n.checked_add(segment)),
+                    _ => {}
+                }
+            }
+            match u32::try_from(id) {
+                Ok(reader::CUES) => self.places.cues = at,
+                Ok(SEEK_HEAD) if first => self.places.more = at,
+                _ => {}
+            }
+        }
     }
 
     fn cue(&mut self, input: &[u8]) -> Result<()> {
@@ -274,12 +331,17 @@ impl MatroskaDemuxer {
             if self.reader.segment_end.is_some_and(|end| position >= end) {
                 return Err(Error::Invalid("CueClusterPosition"));
             }
-            const MAX_CUES: usize = 1 << 20;
-            if self.cues.len() == MAX_CUES && !self.cues.contains_key(&(id, time)) {
-                return Err(Error::Limit("Matroska cues"));
-            }
-            self.cues.insert((id, time), position);
+            self.add_cue(id, time, position)?;
         }
+        Ok(())
+    }
+
+    fn add_cue(&mut self, track: u32, time: u64, position: u64) -> Result<()> {
+        const MAX_CUES: usize = 1 << 20;
+        if self.cues.len() == MAX_CUES && !self.cues.contains_key(&(track, time)) {
+            return Err(Error::Limit("Matroska cues"));
+        }
+        self.cues.insert((track, time), position);
         Ok(())
     }
 }

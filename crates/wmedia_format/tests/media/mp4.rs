@@ -76,6 +76,38 @@ fn record(kind: Container, dts: i64, guest: Range<i64>) -> File {
 
 const GUEST: Range<i64> = 100_000..220_300;
 
+/// A recording that stopped at any byte plays and seeks up to there.
+#[test]
+fn an_interrupted_recording_is_scanned_up_to_its_end() {
+    let whole = record(Container::FragmentedMp4, 0, GUEST).without_end();
+    let step = whole.len() / 40;
+    for len in (step..whole.len()).step_by(step) {
+        let data = whole.slice(..len);
+        let mut source = Source::new(&data);
+        let mut reader = MediaReader::new(len as u64);
+        if source.open(&mut reader).seek == SeekState::NeedsScan {
+            reader.scan().unwrap();
+            source.open(&mut reader);
+        }
+        let info = reader.info().unwrap();
+        assert_eq!(info.seek, SeekState::Ready);
+        let length = info.duration.unwrap().duration().as_millis() as i64;
+        let part = 10_000 * len as i64 / whole.len() as i64;
+        assert!((length - part).abs() < 700, "{length} {part}");
+        reader.seek(at_ms(length - 100)).unwrap();
+        let mut pictures = 0;
+        let end = loop {
+            match source.next(&mut reader) {
+                Ok(Some(Event::Packet(s))) => pictures += u32::from(s.track == 1),
+                Ok(Some(_)) => {}
+                end => break end,
+            }
+        };
+        assert!((1..=240).contains(&pictures), "{pictures}");
+        assert!(matches!(end, Ok(None) | Err(Error::Truncated)), "{end:?}");
+    }
+}
+
 /// Everything that [Recording] knows is in the file.
 fn compare(info: &MediaInfo, reports: &[TrackReport], origin: i64) {
     assert_eq!(info.tracks[0].kind, TrackKind::Video);

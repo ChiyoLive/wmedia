@@ -118,11 +118,64 @@ fn mp4() {
 }
 
 #[test]
+#[ignore = "requires ffmpeg with libx264, libvpx and libopus, and ffprobe"]
+fn matroska() {
+    let tags = "-metadata:s:a:0 language=jpn -metadata:s:a:0 title=配音 -disposition:v:0 default -disposition:a:0 0";
+    let opus = 201_000_000;
+    let vp9 = "-c:v libvpx-vp9 -deadline realtime -cpu-used 8 -c:a libopus";
+    for (name, options, preroll, seek) in [
+        ("tail.mkv", "", AAC, SeekState::Ready),
+        ("front.mkv", "-cues_to_front 1", AAC, SeekState::Ready),
+        (
+            "space.mkv",
+            "-reserve_index_space 5000",
+            AAC,
+            SeekState::Ready,
+        ),
+        ("live.mkv", "-live 1", AAC, SeekState::NeedsScan),
+        (
+            "small.mkv",
+            "-cluster_time_limit 100",
+            AAC,
+            SeekState::Ready,
+        ),
+        ("vp9.webm", vp9, opus, SeekState::Ready),
+    ] {
+        let options = format!("{tags} {options}");
+        let (_, data) = generate(name, &options);
+        let info = Source::new(&data).open(&mut MediaReader::new(data.len() as u64));
+        assert_eq!(info.seek, seek, "{name}");
+        let wanted = match seek {
+            SeekState::Ready => Some(Precision::Declared),
+            _ => None,
+        };
+        assert_eq!(info.duration.map(|d| d.precision), wanted, "{name}");
+        if name == "live.mkv" {
+            // FFmpeg does not tell the duration of such a file either.
+            let (info, _) = check(&data, MediaReader::new, preroll);
+            let end = info.duration.unwrap().duration().as_secs_f64();
+            assert!((8.0..8.1).contains(&end), "{end}");
+            continue;
+        }
+        let info = compare(name, &options, preroll, 0.002);
+        assert_eq!(info.format, Format::Matroska);
+        let track = &info.tracks[1];
+        assert_eq!(track.language.as_deref(), Some("jpn"), "{name}");
+        assert_eq!(track.name.as_deref(), Some("配音"), "{name}");
+        assert_eq!((track.enabled, track.default), (Some(true), Some(false)));
+        assert_eq!(info.tracks[0].default, Some(true));
+        assert_eq!(info.tracks[0].frame_rate, Some((25, 1)), "{name}");
+    }
+}
+
+#[test]
 #[ignore = "requires ffmpeg with libx264"]
 fn rotation_of_a_phone() {
     let (file, _) = generate("upright.mp4", "");
-    for (degrees, wanted) in [("90", 270), ("-90", 90), ("180", 180)] {
-        let path = file.0.with_extension(format!("{degrees}.mp4"));
+    let all = [("90", 270), ("-90", 90), ("180", 180)];
+    let all = all.map(|(degrees, wanted)| ["mp4", "mkv"].map(|kind| (kind, degrees, wanted)));
+    for (kind, degrees, wanted) in all.into_iter().flatten() {
+        let path = file.0.with_extension(format!("{degrees}.{kind}"));
         run(Command::new("ffmpeg")
             .args(["-y", "-v", "error", "-display_rotation", degrees, "-i"])
             .arg(&file.0)
@@ -131,6 +184,6 @@ fn rotation_of_a_phone() {
         let turned = Fixture(path);
         let data: Bytes = fs::read(&turned.0).unwrap().into();
         let info = Source::new(&data).open(&mut MediaReader::new(data.len() as u64));
-        assert_eq!(info.tracks[0].rotation, Some(wanted));
+        assert_eq!(info.tracks[0].rotation, Some(wanted), "{kind}");
     }
 }

@@ -61,8 +61,9 @@ fn play(
 |---|---|---|
 | MP4, MOV | `Exact` | The movie index at the start or the end |
 | fMP4 | `Declared` with `mehd` or `sidx`, otherwise `Exact` | `mfra` at the end, otherwise a `sidx` for the whole file, otherwise a scan that reads the header of each fragment |
+| MKV, WebM | `Declared` with the `Duration` element, otherwise unknown until a scan | Cues before the media or where a SeekHead names them, otherwise a scan that reads the header of each block |
 
-An index that does not fit the file counts as none. An fMP4 whose fragments do not say when they start can only be read from its start.
+An index that cannot be read counts as none. One that names wrong places gives an error after the seek, and the file can still be read from its start. A scan of a recording that was interrupted ends with the last complete part, and reading that file ends with `Error::Truncated` after the last packet. In Matroska a track without a language is English by definition and gives `eng`, and `und` gives `None`. An fMP4 whose fragments do not say when they start can only be read from its start.
 
 ## Read a container
 

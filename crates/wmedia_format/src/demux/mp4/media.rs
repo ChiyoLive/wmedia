@@ -95,7 +95,14 @@ impl Fragments {
         while self.at < input.size && !done(self) {
             let left = input.size - self.at;
             let head = input.ahead(self.at, left.min(16))?;
-            let header = Header::read(&head, left)?;
+            let header = match Header::read(&head, left) {
+                // An interrupted recording ends in the middle of a box.
+                Err(Error::Truncated) => {
+                    self.at = input.size;
+                    break;
+                }
+                header => header?,
+            };
             let body = self.at + header.width..self.at + header.size;
             match &header.kind {
                 b"moof" => {
