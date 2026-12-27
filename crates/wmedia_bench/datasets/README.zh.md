@@ -161,6 +161,18 @@ file_id,group_id,content_id,split,provider,source_id,format_id,member,license,ta
 
 只在显式制备时下载，使用现有[缓存](#使用已有锁文件)，复用编码或解码测试已下载的源文件。计时前核对每个入选文件的大小和哈希。离线查表无需媒体。
 
+首批开发集有 20 个纯音频、2 个含音轨的 MP4（其中一个音轨延迟开始）和 1 个纯视频 WebM，共 23 个文件、33,664,661 字节。4 个文件含附图。素材来自 [Mozilla](https://github.com/mozilla/gecko-dev/tree/5836a062726f715fda621338a17b51aff30d0a8c/dom/media/test)、[Web Platform Tests](https://github.com/web-platform-tests/wpt/tree/4ad746aa56904f76f7ae069c404c66de1e30564d/media)、[三段音效和署名](https://github.com/ArtskydJ/test-audio#credits)、[Martijn van Beurden 的 FLAC 测试集](https://github.com/ietf-wg-cellar/flac-test-files)、VCSL 和 ISO AAC 测试向量。仓库只收录元数据，分发素材前请逐项核对授权。
+
+```sh
+F=crates/wmedia_bench/tools/common/files.py
+uv run --no-sync python "$F" check
+uv run --no-sync python "$F" report --media both
+uv run --no-sync python "$F" sync --split dev --media audio
+uv run --no-sync python "$F" verify --file speech-wav --file bipbop-late
+```
+
+访问媒体时至少指定一个文件或集合。`--media audio` 和 `--media video` 都包含混合文件，搭配 `--codec` 时要求对应类型的轨道采用该编码。`--media both` 只选混合文件。同一筛选项可重复传入，匹配任一值即可。`sync` 把验证过的源文件硬链接到 `files/<file_sha256>`，无法硬链接时复制。维护者用 `process --file ID` 更新单条记录，用 `process --split dev` 重新生成本组锁文件（FFmpeg 和 ffprobe n9.1-63-g97bfcd7fe3）。无损参考按小端交错 f32 取哈希。按元数据块识别 FLAC 定位表，未知索引留空。
+
 ## 运行时挑选片段
 
 准备素材时，`corpus.py` 用 `--clip`，`streams.py` 用 `--stream`。运行 [bench.py](../tools/bench.py) 时，各组件统一用 `--input ID`，可重复传入。原始素材可以选 `--split dev` 或 `--split regression`，编码码流可以选 `--set speed` 或 `--set conformance`。同时给出组和名称时，所有名称都必须属于该组。测量前只校验选中素材的哈希，未指定素材时不会开始测量。日常评测不读取留出集，历史报告无需本地素材。

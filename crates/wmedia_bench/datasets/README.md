@@ -161,6 +161,18 @@ Repeat the recipe columns and append the following fields in order. The analysis
 
 Only explicit preparation may download media. Share the existing [cache](#use-the-checked-in-lock), including sources already fetched for encoding or decoding. Check the size and hash of every selected file before measuring. Offline inspection of the tables needs no media.
 
+The first dev set has 20 sound files, two MP4 files with both tracks (including a late audio start) and one video-only WebM. The 23 files occupy 33,664,661 bytes. Four have attached pictures. Sources include [Mozilla](https://github.com/mozilla/gecko-dev/tree/5836a062726f715fda621338a17b51aff30d0a8c/dom/media/test), [Web Platform Tests](https://github.com/web-platform-tests/wpt/tree/4ad746aa56904f76f7ae069c404c66de1e30564d/media), [three sound effects and their credits](https://github.com/ArtskydJ/test-audio#credits), [Martijn van Beurden's FLAC test files](https://github.com/ietf-wg-cellar/flac-test-files), VCSL and the ISO AAC suite. The repository contains only metadata. Check the individual terms before redistribution.
+
+```sh
+F=crates/wmedia_bench/tools/common/files.py
+uv run --no-sync python "$F" check
+uv run --no-sync python "$F" report --media both
+uv run --no-sync python "$F" sync --split dev --media audio
+uv run --no-sync python "$F" verify --file speech-wav --file bipbop-late
+```
+
+Select at least one file or split for media access. `--media audio` and `--media video` include mixed files. Combine with `--codec` to require that codec on the matching track. Use `--media both` for mixed files only. Repeat filters to include alternatives. `sync` hard-links each verified source into `files/<file_sha256>`, copying when necessary. For maintainers, `process --file ID` updates one record and `process --split dev` rebuilds this set (FFmpeg and ffprobe n9.1-63-g97bfcd7fe3). It hashes lossless interleaved little-endian f32 and identifies FLAC seek tables by metadata block. Unknown indexes stay blank.
+
 ## Pick clips for a run
 
 Preparation uses `corpus.py --clip` and `streams.py --stream`. Every [benchmark](../tools/bench.py) uses repeatable `--input ID`. Raw clips can also be selected with `--split dev` or `--split regression`. Encoded streams use `--set speed` or `--set conformance`. If you specify both names and a group, every name must belong to the group. The runner verifies only the selected inputs and refuses an empty selection. Routine measurements exclude holdouts. Historical reports need no media cache.
