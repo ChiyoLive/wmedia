@@ -67,7 +67,7 @@ Windows x64 上，程序从 Windows CPU Sets 读取核心拓扑和进程允许�
 
 可选的 [PGO 构建](../wmedia_bench/research/video/enc/windows/pgo.md#构建方法)支持直接训练命令行程序。普通构建也包含线程调度优化。[i5-13400F 实测](../wmedia_bench/research/video/enc/windows/scheduling.md#大小核)分别列出了调度收益和增加切片对吞吐、码率及 VMAF 的影响。
 
-原生多切片 Live 和 Recording 转码普通文件时，主线程在编码当前帧的同时读取下一帧、估计相邻帧运动并统计宏块亮度方差。编码和写出复用原有切片线程池。直接读取 I420、Y4M 和通过 FFmpeg 解码视频均支持。预读最多多占一帧 I420 内存，1920×804 时约 2.21 MiB，另需缩小的亮度图和每帧的宏块统计。编码器的前视深度不变。
+原生多切片 Live 和 Recording 转码普通文件时，主线程在编码当前帧的同时读取下一帧、估计相邻帧运动并统计宏块亮度方差。编码和写出复用原有切片线程池。直接读取 I420、Y4M、原生视频解码和外部解码均支持。预读最多多占一帧 I420 内存，1920×804 时约 2.21 MiB，另需缩小的亮度图和每帧的宏块统计。编码器的前视深度不变。
 
 ZeroLatency、单切片、标准输入和直接读取的命名管道继续同步读帧。预读与 Windows 亲和性独立，使用 `--system-scheduling` 也会预读。参见 [SER6 Pro 的分步对照](../wmedia_bench/research/video/enc/windows/scheduling.md#读取线程顺便做分析)。
 
@@ -100,12 +100,30 @@ ffprobe -v error -select_streams v:0 -show_entries stream=profile,level target/p
 
 ## 输入和输出
 
-- 本地 MOV、MP4 等视频由 PATH 中的 `ffmpeg` 子进程读取第一条视频轨，转换为恒定帧率的 8-bit 4:2:0。H.264 编码和 MP4 封装均由 wmedia 完成。只输出视频。
-- 建议使用偶数宽高、逐行、方形像素的 SDR 素材。变帧率转为恒定帧率时可能增减帧。不保留 HDR、色彩或像素宽高比元数据。
-- 目视播放建议用 `.mp4`。要检查 Annex B 裸码流，输出用 `.h264` 或 `.264`，播放器可能需要手动指定帧率。
-- Y4M 和紧密排列的 I420 可直接读取，无需 FFmpeg。输入为 `-` 时从标准输入读 Y4M，带 `--raw` 时读 I420。直接读取时不支持 `--start` 和 `--duration`。
+默认用 wmedia 打开本地视频。只取第一条能识别的视频轨，忽略音频和透明通道。编码和 MP4 封装始终由 wmedia 完成。
+
+| `--input-backend` | 压缩视频文件的读取方式 |
+|---|---|
+| `auto`（默认） | 先用 wmedia 解封装和解码。开始编码前遇到不支持的封装、编码或设备，会打印原因，再调用 PATH 中的 `ffmpeg`。 |
+| `wmedia` | 只用 wmedia。缺少支持时报错，无需安装 FFmpeg。 |
+| `ffmpeg` | 强制用外部程序读取第一条视频轨并转换为恒定帧率的 8-bit 4:2:0，便于对照。 |
 
 ```sh
+wmedia input.flv --input-backend wmedia -o target/flv-preview.mp4
+wmedia input.ts --start 12 --duration 5 -o target/ts-preview.mp4
+```
+
+- 原生读取 MP4、fMP4、MOV、MKV、WebM、MPEG-TS（含 M2TS）及 FLV，也支持裸 H.264 Annex B。优先按文件内容识别封装。
+- H.264 用自带的软件解码器，支持逐行 8 位 4:2:0。在 64 位 Windows 上，HEVC（含裸 Annex B）、VP9 和 AV1 可使用 wmedia 的 DXVA 解码器，具体取决于设备、尺寸和编码配置。NV12 拆成 I420，P010 取每个样本的高 8 位，不做 HDR 色调映射。
+- 原生路径按显示顺序转换为恒定帧率，再在这条时间轴上截取画面。相邻画面间有空档时，保留上一帧直到下一张画面。`--start` 从视频首个可见画面算起，`--duration` 的结束时刻不包含在片段内。普通 MP4/MOV 可用索引定位，其他输入可从头解码并丢弃前面的画面。帧率根据码流时序和开头一段视频包的时间戳确定，缺失时提示并按 25 fps 处理。
+- 读取错误、损坏的文件结构或编码开始后的失败会终止处理，清理本次新建的文件。不会改用其他后端重试，也不会覆盖已有文件。
+- 建议使用偶数宽高、逐行、方形像素的 SDR 素材。变帧率转为恒定帧率时可能增减帧。不保留 HDR、色彩或像素宽高比元数据。
+- 目视播放建议用 `.mp4`。要检查 Annex B 裸码流，输出用 `.h264` 或 `.264`，播放器可能需要手动指定帧率。
+- 输入为 `-` 时从标准输入读取。原生支持 FLV、TS、MKV/WebM、Annex B、Y4M 和指定 `--raw` 的 I420。MP4/MOV 需要可以定位的文件。管道无法回到开头，`auto` 不会尝试外部解码。需要外部程序处理管道时，显式选择 `--input-backend ffmpeg`。
+- Y4M 和紧密排列的 I420 可直接读取，无需 FFmpeg。`--raw` 指定 I420 的尺寸和帧率。直接读取这两种格式时不支持 `--start` 和 `--duration`。
+
+```sh
+wmedia - --input-backend wmedia -o target/pipe.mp4 < input.flv
 wmedia clip.y4m -o target/clip.mp4
 wmedia clip.yuv --raw 1920x1080@30000/1001 -o target/clip.h264
 ```

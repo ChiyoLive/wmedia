@@ -15,7 +15,10 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-wmedia = { path = "../wmedia", features = ["h264_enc", "rayon", "format"] }
+wmedia = { path = "../wmedia", features = ["h264", "h264_dec", "h264_enc", "rayon", "format"] }
+
+[target.'cfg(all(windows, target_pointer_width = "64"))'.dependencies]
+wmedia = { path = "../wmedia", features = ["hw", "h265", "vp9", "av1"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon-core = "1.13"

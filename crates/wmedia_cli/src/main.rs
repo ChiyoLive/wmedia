@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use wmedia::{
-    core::{Encoder, FramePool, Output, Session, TimeBase, Timestamp},
+    core::{Encoder, Output, Session, TimeBase, Timestamp},
     format::{Container, Recording},
     h264_enc::PreparedFrame,
 };
@@ -64,7 +64,6 @@ fn encode(
         size.width, size.height, mode, rate
     );
     let session = preset::open(size, interval, mode, rate, keyint, args)?;
-    let capacity = mode.lookahead() + 1;
     #[cfg(not(target_arch = "wasm32"))]
     if src.prefetch
         && mode.lookahead() > 0
@@ -72,7 +71,6 @@ fn encode(
     {
         // Keep the caller reading and the encoder on its own slice pool.
         // A rendezvous bounds read-ahead to one additional pooled frame.
-        let mut pool = FramePool::new(size, capacity + 1).ok_or("invalid frame pool")?;
         let decoder = src.decoder.take();
         let mut analyzer = session.encoder.input_analyzer();
         let mut result = None;
@@ -90,7 +88,7 @@ fn encode(
                 *slot = Some(encoded);
             });
             loop {
-                let frame = src.next(&mut pool).map(|input| {
+                let frame = src.next().map(|input| {
                     input.map(|frame| match &mut analyzer {
                         Some(a) => a.prepare(frame),
                         None => frame.into(),
@@ -104,9 +102,8 @@ fn encode(
         });
         return result.expect("encoder task completed");
     }
-    let mut pool = FramePool::new(size, capacity).ok_or("invalid frame pool")?;
     drain(session.encoder, interval, mux, out, || {
-        Ok(src.next(&mut pool)?.map(Into::into))
+        Ok(src.next()?.map(Into::into))
     })
 }
 

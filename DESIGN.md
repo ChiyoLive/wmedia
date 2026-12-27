@@ -26,7 +26,7 @@ Use an end-to-end media workflow to test how the components compose.
 
 - H.264 decoding (WebRTC/SRT subscriptions, imported videos)
 - Importing WebM with VP8 or VP9, including transparency, and HEVC and AV1 through hardware decoding
-- MP4 / fMP4 / FLV muxing, MP4/MOV demuxing
+- MP4, fMP4 and FLV muxing plus MP4, fMP4, MOV, MKV, WebM, MPEG-TS and FLV demuxing
 - Pixel format conversion and scaling (yuv420p / nv12 / bgra / rgba)
 - Audio resampling, Opus encoding and decoding, a pure Rust AAC-LC encoder and AAC decoder (§8.2)
 - Platform hardware codec backends (NVENC, D3D12, D3D11, VideoToolbox, WebCodecs)
@@ -46,7 +46,7 @@ The following are explicitly out of scope for the first release; they are writte
 
 - Do not replicate FFmpeg's API and design (no `AVCodecContext`-style god structs, no string-typed options).
 - No filter graph. Users compose components themselves.
-- No supported command-line product. The unpublished [test CLI](crates/wmedia_cli/README.md) is a local consumer of the public API.
+- No supported command-line product. The unpublished [test CLI](crates/wmedia_cli/README.md) reads local files through the public demux and decoder APIs first. External decoding is optional.
 - No network protocols (RTMP, SRT, WebRTC, HLS, etc.); they can become independent crates in the future.
 - No video encoders other than H.264; no interlaced video, 10-bit, or 4:2:2/4:4:4.
 - No software decoding of HEVC or AV1. A computer without a hardware decoder for them gets a clear error. The first release imports MP4, MOV, MKV and WebM video, plus MP3, WAV, FLAC and OGG audio.
@@ -73,7 +73,7 @@ Rules:
 
 The Rust 2024 Cargo workspace exposes `wmedia_core` by default through the `wmedia` facade. Enable other modules by feature, for example `format` or `h264_enc`. Default software implementations stay pure Rust. Platform APIs and native third-party libraries require separate opt-ins. No path links or bundles FFmpeg or x264.
 
-Core contracts, CPU pools, time conversion, H.264 encoding with scalar and NEON kernels, [muxing](crates/wmedia_format/README.md) and the [benchmark harness](crates/wmedia_bench/README.md) are implemented. The P0 intra-only constructor remains available. P1 live encoding uses Constrained Baseline, one CAVLC slice, one short-term reference, 16×16 full-pel search, P_Skip and in-loop deblocking. Rate control includes fixed QP, an initial spatial-activity CRF heuristic and CBR/VBV refilled at the nominal frame interval. Retry over-budget pictures at higher QP and return the input if they still cannot fit. No HRD signalling or wall-clock rate guarantee is provided.
+Core contracts, CPU pools, time conversion, H.264 encoding with scalar and NEON kernels, [muxing and demuxing](crates/wmedia_format/README.md) and the [benchmark harness](crates/wmedia_bench/README.md) are implemented. The P0 intra-only constructor remains available. P1 live encoding uses Constrained Baseline, one CAVLC slice, one short-term reference, 16×16 full-pel search, P_Skip and in-loop deblocking. Rate control includes fixed QP, an initial spatial-activity CRF heuristic and CBR/VBV refilled at the nominal frame interval. Retry over-budget pictures at higher QP and return the input if they still cannot fit. No HRD signalling or wall-clock rate guarantee is provided.
 
 P2.2 exposes the profile and `Tools` in `H264Config`. `H264Config::basic` keeps the integer-motion CAVLC control. Main and High use CABAC. Subpixel search, mode decisions and spatial AQ are independently selectable. The [single-threaded scalar measurements](crates/wmedia_bench/research/video/enc/mac/acceptance.md#before-the-presets) track bitrate, quality and compute cost. The [Apple Silicon comparison](crates/wmedia_bench/research/video/enc/mac/kernels.md) uses High with CABAC, adaptive 4×4 and 8×8 luma transforms and independent row slices. Each frame commits only after all slices fit the VBV budget. There is no inter-frame queue. Frame parallelism and real-time acceptance remain open.
 
@@ -117,7 +117,7 @@ flowchart TD
 | `wmedia_av1` | AV1 bitstream reading: OBUs, `av1C`, sequence and picture headers, tiles, film grain parameters, reference pictures, and the decoding process without the part that decodes pictures | core, h264 |
 | `wmedia_vpx_dec` | VP8 and VP9 software decoders (planned) | core, dsp |
 | `wmedia_aac` | AAC stream description: AudioSpecificConfig, profiles, channel layouts, `esds` bytes and the codec type shared by encoders, decoders and containers | core |
-| `wmedia_format` | sans-IO containers and independent mappings for MP4, fMP4, FLV and later MKV and MPEG-TS | core, aac, h264 |
+| `wmedia_format` | sans-IO containers and per-reader mappings. See [supported inputs and outputs](#72-formats-in-the-first-release) | core, aac, av1, h264, h265, vp9, opus headers |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
 | `wmedia_audio` | AAC-LC encoder, AAC-LC and HE-AAC decoder, stereo downmix; later resampling | core, aac |
 | `wmedia_opus` | Opus: `OpusHead`, packet headers, encoder and decoder. The codec inside is rusty-opus | core, `rusty-opus` |
@@ -125,7 +125,7 @@ flowchart TD
 | `wmedia` | Feature-gated facade | core, other components optional |
 | `wmedia_bench` | Benchmark, quality and conformance harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc, h264_dec, h265, vp9, av1, hw, aac, audio, opus, format |
 
-The [downstream test crate](tests/external_codec) depends only on core. The [interoperability test](crates/wmedia_format/tests/interop.rs) writes synthetic samples to MP4 and fMP4 using an external mapping and checks retries, configuration changes and shared snapshots. The [recording test](crates/wmedia_format/tests/recording.rs) uses real H.264 and prepared AAC-LC for late joins, cancellation, audio offsets, configuration rejection and independent stopping (§11.2). It also checks playback of complete fragments after truncation.
+The [downstream test crate](tests/external_codec) depends only on core. The [interoperability test](crates/wmedia_format/tests/interop.rs) uses the same external mapping to write and read MP4 and fMP4 samples and checks retries, configuration changes and shared snapshots. The [recording test](crates/wmedia_format/tests/recording.rs) uses real H.264 and prepared AAC-LC for late joins, cancellation, audio offsets, configuration rejection and independent stopping (§11.2). It also checks playback of complete fragments after truncation.
 
 ### 3.2 Existing Rust libraries come first
 
@@ -136,7 +136,7 @@ Do not reinvent the wheel. Depend on an existing library instead of writing our 
 - It passes our correctness checks for the format.
 - Its license and origin meet §2.
 
-Write our own only when there is no such library.
+Write our own only when there is no such library. For container input we maintain [selected Rust code under MIT](crates/wmedia_format/README.md#source-and-notices) in this repository. This lets us control range requests, streaming state, memory limits and configuration lifetimes. These readers follow wmedia's release cycle. Review any further ports against §2.
 
 A bridge connects the library to the interfaces of `wmedia_core`, so that it works like a component of our own:
 
@@ -475,17 +475,21 @@ Muxers and demuxers never read or write files or sockets:
 - **demuxer**: bytes in → packets / events out (new stream, a request to seek to an offset, etc.).
 - **muxer**: packets in → byte chunks out (plus positions that need rewriting, such as mp4's `moov`).
 
-The same code thus works for local files, SRT/RTMP network streams and `fetch` in wasm, and fits both synchronous and async code without binding to a runtime. Convenience adapters for `std::io::Read/Write/Seek` are provided.
+The application owns storage and transport. It can use a file, a network stream or browser range requests with the same [reader interfaces](crates/wmedia_format/README.md#read-a-container).
 
-Expose a public mapping interface per container. [`Mp4CodecMapping`](crates/wmedia_format/src/lib.rs) converts between a track's sample entry and `StreamDesc<M>`. Third parties implement it on their own adapter type and applications supply mappings explicitly. Sample payload conversion is separate from sample entries. Adapters specify supported representations and rejection conditions. Expose sequence headers and individual FLV audio and video payloads for RTMP applications.
+- `Mp4Demuxer::poll` requests absolute byte ranges. A caller can skip media to find the index, keep a window for read-ahead and seek in a flat movie. `read` accepts a complete in-memory file.
+- `MatroskaDemuxer`, `MpegTsDemuxer` and `FlvDemuxer` accept successive chunks with `push` and drain on `finish`. Received Cues let Matroska request a new starting position. TS reports program changes and packet loss. FLV validates each tag before delivery and keeps both tracks on a shared millisecond clock.
+- An input track ID comes from the container. A track event announces a description before the first packet that uses it. Packets retain that snapshot. `AnyStream` and `AnyPacket` belong at discovery and routing boundaries. The selected codec still receives typed packets.
+
+Expose a public mapping interface per container. [`Mp4CodecMapping`](crates/wmedia_format/src/lib.rs) converts between a track's sample entry and `StreamDesc<M>`. `MatroskaCodecMapping` reads a TrackEntry. `MpegTsCodecMapping` splits PES data into typed packets. `FlvCodecMapping` accepts a legacy codec number or an enhanced FourCC and interprets a tag body. Applications register their own adapters on individual readers. Sample payload conversion is separate from sample entries. Adapters specify supported representations and rejection conditions. Expose sequence headers and individual FLV audio and video payloads for RTMP applications.
 
 ### 7.2 Formats in the first release
 
 | Format | mux | demux | Purpose |
 |---|---|---|---|
 | fMP4 | ✅ | ✅ | **Default recording format** |
-| MP4 / MOV | ✅ | ✅ | Recording with several sound tracks, importing user videos |
-| FLV | ✅ | — | RTMP streaming |
+| MP4 / MOV | MP4 | ✅ | Multi-track MP4 recording and MP4/MOV import |
+| FLV | ✅ | ✅ | File import and RTMP streaming |
 | Raw H.264 Annex B | ✅ | ✅ | Debugging, testing |
 | MKV / WebM | — | ✅ | Importing video, including the alpha channel of WebM |
 | MPEG-TS | — | ✅ | SRT input |
@@ -555,6 +559,9 @@ The index is written at the end, so an interrupted recording has none. For a rec
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | [0.17.4](https://github.com/remade-with-rust/rusty_h264/pull/40) | [Encoder optimization methodology](https://github.com/remade-with-rust/rusty_h264/blob/main/CHANGELOG.md) and [scroll regression tests](https://github.com/remade-with-rust/rusty_h264/commit/48405e5220eb988397bb1a3ec60c0d8c82583a58) |
 | less-avc | MIT OR Apache-2.0 | 0.1.6 / 2026-12 | Introductory reference for writing H.264 bitstreams in pure Rust |
 | h264-reader | MIT OR Apache-2.0 | 0.10.0 / 2026-12 | API design of a push-based NAL / SPS / PPS parser |
+| [mp4-rust](https://github.com/alfg/mp4-rust) | MIT | Ported 0.14.0 | MP4 boxes, sample tables and fragment parsing (MIT) |
+| [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | Zlib OR MIT OR Apache-2.0 | Ported 0.8.3 | Matroska and WebM elements, blocks and lacing (MIT) |
+| [mpeg2](https://github.com/Streetblock/mpeg2-rs) | MIT OR Apache-2.0 | Ported 0.1.0 | MPEG-TS synchronization, tables, PES and timestamps (MIT) |
 | scuffle (`scuffle-h264`/`-flv`/`-mp4`/`-amf0`/`-rtmp`) | Libraries: MIT OR Apache-2.0; **executables in the repo: AGPL-3.0** | 0.1–0.2 / 2025-05~06 | Zero-copy mux/demux on `bytes`, live streaming scenarios. Only reference or depend on the library crates; stay away from the executables' code |
 | mp4parse (Mozilla) | MPL-2.0 | 0.17.0 / 2023-05 | Robustness and fuzzing experience in MP4 parsing (design only). No longer actively updated |
 | Symphonia | MPL-2.0 | 0.6.1 / 2026-08 | Trait design of `FormatReader`/`Decoder`; decoding of further audio formats may be a dependency |
@@ -589,7 +596,7 @@ The index is written at the end, so an interrupted recording has none. For a rec
 
 Licenses were checked on 2026-12-15 against the crates.io API (each crate's `license` field) and each repository's LICENSE file. Re-check with `cargo-deny` when adding a dependency, since a new version can change its license.
 
-Reference priorities: rav1e for the encoder core; scuffle + h264-reader for the container layer; Symphonia for trait design.
+See rav1e for encoder design, [the reader source notes](crates/wmedia_format/README.md#source-and-notices) for demuxing, scuffle and h264-reader for other container work and Symphonia for trait design.
 
 ## 10. Milestones
 
@@ -598,8 +605,8 @@ Reference priorities: rav1e for the encoder core; scuffle + h264-reader for the 
 | **P0** | Core contracts, H.264 bitstream writing, benchmarks and I-only CAVLC encoder | Independent crate interop, pool, time and lifecycle tests pass. External FFmpeg decodes the stream, reconstruction matches byte for byte and the harness reports fps and comparable BD-rate |
 | **P1** | Scalar P-frames, motion estimation, deblocking, CBR/VBV/CRF and fMP4/MP4/FLV mux | Real H.264 and prepared AAC samples pass late recording, stopping and timestamp offset tests (§11) |
 | **P2** | Scalar algorithms, coding tools, profiling, SIMD and parallelism (§10.1) | Validate each mode under §4.1 |
-| **P3** | Validate software encoding with Universal, H.264 decoding, MP4/MOV demux and pixel processing | Verify 1080p60 live output, import, seek, scale and re-encode. Document supported input reordering |
-| **P4** | Hardware backends, audio, MKV/WebM and MPEG-TS demuxing, VP8/VP9 decoding, decoder performance | Validate live, recording and file import on supported platforms. Publish pure Rust, platform and optional native coverage separately |
+| **P3** | Validate software encoding with Universal, H.264 decoding, MP4/MOV import and pixel processing | Verify 1080p60 live output, import, seek, scale and re-encode. Document supported input reordering |
+| **P4** | Hardware backends, audio, MKV/WebM and MPEG-TS integration, VP8/VP9 decoding, decoder performance | Validate live, recording and file import on supported platforms. Publish pure Rust, platform and optional native coverage separately |
 | **P5** | Recording refinements and psy-rd | Matches x264 `medium`, for recording |
 
 ### 10.1 P2 implementation order and verification

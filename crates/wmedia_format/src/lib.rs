@@ -26,6 +26,7 @@ pub trait Mp4CodecMapping {
     ) -> Result<StreamDesc<Self::Media>, Self::Error>;
 }
 
+pub mod demux;
 pub mod flv;
 mod journal;
 mod mp4;

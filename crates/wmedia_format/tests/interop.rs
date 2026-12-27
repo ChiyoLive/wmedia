@@ -2,9 +2,10 @@
 use external_codec::{Config, DemoEncoder};
 use std::sync::Arc;
 use wmedia_core::{
-    Bytes, CodecId, CodecParameters, Encoder, Frame, FramePool, FramingId, Output, Packet, Session,
-    StreamDesc, SubmitError, TimeBase, Timestamp, Video, Yuv420p,
+    AnyPacket, AnyStream, Bytes, CodecId, CodecParameters, Encoder, Frame, FramePool, FramingId,
+    Output, Packet, Session, StreamDesc, SubmitError, TimeBase, Timestamp, Video, Yuv420p,
 };
+use wmedia_format::demux::{Event, Mp4Demuxer, Step};
 use wmedia_format::{Container, Mp4CodecMapping, Recording};
 
 // Synthetic visual entry with a private revision byte.
@@ -144,5 +145,31 @@ fn downstream_codec_reaches_real_mp4_tables() {
         bytes.extend_from_slice(&mux.finish().unwrap().data);
         assert!(bytes.windows(entry.len()).any(|s| s == entry.as_ref()));
         assert!(bytes.windows(10).any(|s| s == b"mdatsample"));
+
+        let bytes = Bytes::from(bytes);
+        let mut reader =
+            Mp4Demuxer::new(bytes.len() as u64).with_video_mapping(*b"demo", Mapping(config.size));
+        let Step::Event(Event::Track(track)) = reader.poll(0, &bytes).unwrap() else {
+            panic!("missing private track")
+        };
+        let AnyStream::Video(desc) = track.stream else {
+            panic!("expected video")
+        };
+        assert_eq!(desc, packet.stream);
+        let Step::Event(Event::Packet(sample)) = reader.poll(0, &bytes).unwrap() else {
+            panic!("missing private sample")
+        };
+        assert_eq!(sample.track, track.id);
+        let AnyPacket::Video(read) = sample.packet else {
+            panic!("expected video")
+        };
+        assert!(Arc::ptr_eq(&read.stream, &desc));
+        assert_eq!(read.data, packet.data);
+        assert_eq!(read.flags, packet.flags);
+        // Recording rebases decode time to the first sample.
+        assert_eq!(read.timing.dts, Some(0));
+        assert_eq!(read.timing.pts, Some(0));
+        assert_eq!(read.timing.duration, packet.timing.duration);
+        assert!(matches!(reader.poll(0, &bytes).unwrap(), Step::End));
     }
 }
