@@ -60,6 +60,7 @@ fn play(
 
 | File | Duration | Index |
 |---|---|---|
+| Ogg Opus | `Exact` from granules and pre-skip | Explicit scan for page anchors |
 | MP3 | `Declared` by Xing/Info, otherwise unknown, `Exact` after scan | Integral constant frame sizes from Info, otherwise explicit scan |
 | Native FLAC | `Declared` in STREAMINFO or unknown, `Exact` after scan | SEEKTABLE if available, otherwise explicit frame scan |
 | RIFF/WAVE | `Exact` for PCM | Direct sample offsets from `fmt ` and `data` |
@@ -70,6 +71,8 @@ fn play(
 | MPEG-TS | Always `Estimated` from the times at both ends | None. A seek halves the file until it is near the time, and then goes back to a key picture |
 
 For [audio playback](../wmedia_audio_file/README.md) select one ID. `TrackInfo::codec_tag` preserves the MP4 sample entry FourCC or WAVE format tag even for an unsupported codec. In flat MP4 the audio span intersects the edit with the sample table. The original mapped edit stays on `Track`. WAVE reads one PCM track in blocks of up to 1,024 frames, skipping unknown chunks and their pad bytes by offset (65,536 chunks maximum). WAVE is available through `MediaReader` only. RF64, AIFF and Monkey's Audio return `Unsupported`.
+
+Single-stream Ogg checks page sequence, continuation flags, serial and CRC before delivery. [RFC 3533](https://www.rfc-editor.org/rfc/rfc3533.html) pages are bounded by 65,307 bytes. The probe reads headers and the first completed audio page plus at most that much at the end for the final granule. A compressed packet may span pages (1 MiB maximum). Comment bodies are discarded while reading their pages (16 MiB packet limit). An explicit scan reads the stream, keeping up to 65,536 page anchors. Multiplexed or chained streams are unsupported. For [Opus](https://www.rfc-editor.org/rfc/rfc7845.html) use 48 kHz timestamps and the supplied presentation bounds.
 
 MP3 reads MPEG-1, 2 and 2.5 Layer III with constant or changing bit rates. It skips up to 64 leading [ID3v2 tags](https://id3.org/id3v2.4.0-structure) and a trailing ID3v1 tag by length, checks protected side information and rejects free format or changes of rate or channel count. The 100 entries of a Xing table are approximate byte positions. For those files use `scan()` to get exact sample addresses. The scan has the same memory bound as FLAC. The reader starts sufficiently early for the bit reservoir and synthesis history. [FileDecoder](../wmedia_audio_file/README.md#time-and-trimming) applies the gapless edit.
 

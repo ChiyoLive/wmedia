@@ -17,6 +17,8 @@ pub(super) const CHUNK: u64 = 64 << 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Format {
+    /// Ogg with a single logical stream.
+    Ogg,
     /// MPEG Audio Layer III.
     Mp3,
     /// Native FLAC.
