@@ -2,20 +2,21 @@
 
 [中文](README.zh.md) · [Recipe](av.enc.csv) · [Generated lock](av.enc.lock.csv) · [Encoded streams](#encoded-streams) · [Acceptance protocol](../research/video/enc/protocols/tracks_protocol.md)
 
-There is one table for each side of a codec. Both hold pictures and sound, but each has only the columns that its tools need:
+Choose a table by what the program under test receives. All three cover pictures and sound.
 
 | File | Contents | Tool |
 |---|---|---|
 | `av.enc.csv`, `av.enc.lock.csv` | Clips, the input of encoders | `tools/common/corpus.py` |
 | `av.dec.csv`, `av.dec.lock.csv` | Encoded streams, the input of decoders | `tools/common/streams.py` |
+| `av.file.csv`, `av.file.lock.csv` | [Complete files](#complete-files) for discovery, seeking and playback | `tools/common/files.py` |
 
-Both pairs follow the same rules:
+The three pairs follow the same rules.
 
 - **A person writes the recipe `*.csv`.** It says where the data comes from and labels it, and nothing else.
 - **A script writes the lock `*.lock.csv`.** Everything that can be calculated belongs there, such as hashes and frame counts. Never edit it by hand. `process` generates it, and both files are reviewed and committed together.
 - **Anybody can prepare the data with only the recipe and the scripts.** Each row names its own source, and everybody can download that source from the internet. Do not point to a local file or to a row of another table, and do not add data that only you can make, such as a stream from your own encoder.
 - **A provider and an ID name the source, not a URL.** The scripts build the URL from them. To use another website, add it to the providers in `tools/common/corpus_manifest.py`.
-- **There is one pair for each side of a codec.** Add every new clip to `av.enc.csv` and every encoded stream to `av.dec.csv`. Do not create another CSV for a topic, platform or experiment.
+- **Keep one pair per input type.** Use `av.enc.csv` for clips, `av.dec.csv` for packets and `av.file.csv` for whole files. Do not create another CSV for a topic, platform or experiment.
 
 Git versions the tables. Keep media, private recordings and local paths out of the repository.
 
@@ -119,6 +120,46 @@ The size, profile and pixel format are not in the table, because the stream itse
 | `mono_sha256` | Only for Opus. SHA-256 of what a mono decoder should return. It has two sides as well, and their average counts. It is not the average of the stereo output if a side has an inverted phase |
 
 To add a stream, write its row and run `process --stream NAME`. It needs FFmpeg and ffprobe and leaves the other rows of the lock as they are. New formats use the same tables with another `codec`.
+
+## Complete files
+
+The file reader gets **exactly the bytes of the original file**, including tags, covers, padding, edits, indexes and all tracks. One row identifies one file. Extracting one member of a public archive is allowed. Never concatenate, trim, normalize, resample, transcode or remux it. A different extension or a new seek target is another test of the same row. Generate short boundary cases, pairs of containers with identical packets and damaged inputs in tests. Keep their construction and expected results with the test code.
+
+### File recipe, version 1
+
+Use UTF-8 CSV with this exact header.
+
+```csv
+file_id,group_id,content_id,split,provider,source_id,format_id,member,license,tags
+```
+
+| Fields | Meaning |
+|---|---|
+| `file_id` | Unique stable ID. Use lower-case letters, numbers, underscores and hyphens for IDs and tags. Start with a letter or number. |
+| `group_id`, `content_id` | Recording including all its versions, then underlying work. Reuse the IDs and split of the [clip recipe](#maintain-the-recipe) when the source is shared. |
+| `split` | `dev` for development or `regression` for known problems. Keep `validation` and `test` closed to routine runs, even when named directly. |
+| `provider`, `source_id`, `format_id`, `member` | Use the provider registry. Leave unused fields empty. One archive member identifies one complete file. Use an unambiguous member name. |
+| `license`, `tags` | License identifier or `unknown`, then optional distinct labels separated by semicolons. A tag such as `cover` helps select cases. It never decides the expected result. |
+
+Check the complete pair before selection. One recording belongs to one work, one work to one split. Check source keys and full file hashes against the clip lock. For archives distinguish members, even if they share a URL. Reject duplicates in the file table. The decoder table has no work IDs or splits. Check shared sources and hashes where possible and review related encodes by hand. Reusing a public vector or recording gives no independent holdout evidence.
+
+### File lock, version 1
+
+Repeat the recipe columns and append the following fields in order. The analysis version changes when a measurement changes meaning. Keep integer ticks or reduced rational seconds. Never fill in unknown values with zero. Use empty CSV fields and JSON `null` for unknowns.
+
+| Fields | Meaning |
+|---|---|
+| `file_sha256`, `file_bytes` | SHA-256 and size of the complete input, after archive extraction. |
+| `container`, `media` | Recognize by bytes. For example, M4A is MP4. Use `audio`, `video` or `both` based on timed tracks. |
+| `audio_tracks`, `video_tracks`, `other_tracks`, `attachments` | Count each stream once, including formats wmedia cannot play. Attached pictures and attachment streams go in the last column. |
+| `start`, `duration`, `index` | Probe observations in seconds and independently confirmed index type if known. Neither the presence of an index nor a probe's reported length proves accurate seeking or sample counts. |
+| `tracks_json` | Ordered array of streams, each with kind, codec, stream ordinal, container ID where available, profile, time base, start and duration in ticks, language and disposition. For sound keep rate, channels, layout and known bit depth. Probe observations can differ from the codec core and PCM output. |
+| `reference_json` | Independent checks keyed by stream ordinal. For lossless audio store the sample frame count, representation and hash of interleaved samples in source channel order at the source rate. Leave checks without a reliable reference out. |
+| `analysis_version` | `1` for these rules. JSON fields use sorted keys, compact separators and no non-finite values. |
+
+**Acceptance.** Keep capability, errors, read ranges, first valid PCM, scan, seek, memory and speed in results. Check each track independently. Compare lossless samples after conversion to planar f32. Use official vectors or known marker positions and per-codec tolerances for lossy sound. Never make the output of the decoder under test a permanent reference. Use its sequential output to check random access, replay and window boundaries separately. Count sample frames per channel. Intersect the decoded block, the valid range and the seek target as half-open intervals in the output clock. Never trim from an estimated duration. Report unavailable checks separately from passes.
+
+Only explicit preparation may download media. Share the existing [cache](#use-the-checked-in-lock), including sources already fetched for encoding or decoding. Check the size and hash of every selected file before measuring. Offline inspection of the tables needs no media.
 
 ## Pick clips for a run
 

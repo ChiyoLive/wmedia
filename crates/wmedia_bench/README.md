@@ -2,7 +2,7 @@
 
 Use [bench.py](tools/bench.py) to check correctness, measure performance, compare revisions and evaluate H.264 product requirements. The harness is private. Reference encoders run as external programs. No reference codec is linked into the Rust libraries.
 
-- [Datasets](datasets/README.md) · [中文](datasets/README.zh.md) covers preparing and locking video, audio and encoded streams.
+- [Datasets](datasets/README.md) · [中文](datasets/README.zh.md) covers preparing and locking clips, encoded streams and [complete files](datasets/README.md#complete-files).
 - [Research notes](research/README.md) · [中文](research/README.zh.md) records the experiments and the conclusions.
 - [Product protocol](research/video/enc/protocols/tracks_protocol.md) defines the four H.264 comparisons and the complete pass criteria.
 - [Changelog](CHANGELOG.md) records changes to commands, files and measurement rules.
