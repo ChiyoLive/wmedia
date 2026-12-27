@@ -73,6 +73,7 @@ fn mp4() {
     for (name, options, format) in [
         ("tail.mp4", "", Format::Mp4),
         ("fast.mp4", "-movflags +faststart", Format::Mp4),
+        ("no-edits.mp4", "-use_editlist 0", Format::Mp4),
         ("clip.mov", "", Format::Mp4),
         (
             "empty.mp4",

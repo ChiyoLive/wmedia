@@ -775,6 +775,7 @@ dependencies = [
  "wmedia_av1",
  "wmedia_core",
  "wmedia_h264",
+ "wmedia_h264_dec",
  "wmedia_h264_enc",
  "wmedia_h265",
  "wmedia_opus",
