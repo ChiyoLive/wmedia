@@ -7,15 +7,15 @@ use super::{
     boxes::{Cursor, atoms, find, require},
     entry::Mappings,
     fragment::Defaults,
-    tables,
+    tables::{Tables, Walk},
 };
 use std::ops::Range;
-use wmedia_core::{Rounding, TimeBase, Timestamp};
+use wmedia_core::{Bytes, Rounding, TimeBase, Timestamp};
 
 const MAX_DESCRIPTIONS: usize = u8::MAX as usize + 1;
 
 // Position and timing are in decode order. No sample payload is retained.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct SampleRef {
     pub offset: u64,
     pub dts: i64,
@@ -44,14 +44,18 @@ pub(super) struct Index {
     pub shift: i64,
     pub next_dts: i64,
     pub defaults: Option<Defaults>,
+    /// Index in the moov, and the position there unless a fragment is read.
+    tables: Option<Tables>,
+    walk: Option<Walk>,
+    /// Samples of the current fragment and the next of them.
     pub samples: Vec<SampleRef>,
     pub at: usize,
+    pending: Option<SampleRef>,
     pub selected: u8,
     pub descriptions: Vec<Description>,
     pub enabled: bool,
     video: bool,
     base: TimeBase,
-    sync_points: Option<Vec<u32>>,
 }
 
 impl Index {
@@ -67,6 +71,29 @@ impl Index {
         }
     }
 
+    /// The next sample, until [Self::advance].
+    pub fn peek(&mut self) -> Result<Option<SampleRef>> {
+        if self.pending.is_none() {
+            self.pending = if let (Some(walk), Some(tables)) = (&mut self.walk, &self.tables) {
+                walk.next(tables, self.shift)?
+            } else {
+                let sample = self.samples.get(self.at).copied();
+                self.at += usize::from(sample.is_some());
+                sample
+            };
+        }
+        Ok(self.pending)
+    }
+
+    pub fn advance(&mut self) {
+        self.pending = None;
+    }
+
+    /// Go on with the samples of a fragment.
+    pub fn leave_tables(&mut self) {
+        (self.walk, self.pending, self.at) = (None, None, 0);
+    }
+
     pub fn description(&self, number: u32) -> Result<u8> {
         if number == 0 || number as usize > self.descriptions.len() {
             return Err(Error::Invalid("MP4 description index"));
@@ -74,7 +101,7 @@ impl Index {
         Ok((number - 1) as u8)
     }
 
-    fn read(data: &[u8], movie: TimeBase, mappings: &Mappings, left: &mut usize) -> Result<Self> {
+    fn read(whole: &Bytes, data: &[u8], movie: TimeBase, mappings: &Mappings) -> Result<Self> {
         let id = after_dates(require(data, b"tkhd")?)?;
         if id == 0 {
             return Err(Error::Invalid("MP4 track ID"));
@@ -84,20 +111,22 @@ impl Index {
             shift: 0,
             next_dts: 0,
             defaults: None,
+            tables: None,
+            walk: None,
             samples: Vec::new(),
             at: 0,
+            pending: None,
             selected: 0,
             descriptions: Vec::new(),
             enabled: false,
             video: false,
             base: movie,
-            sync_points: None,
         };
-        match track.media(data, movie, mappings, left) {
+        match track.media(whole, data, movie, mappings) {
             Ok(()) => {}
             Err(Error::Unsupported(reason)) => {
                 track.enabled = false;
-                track.samples = Vec::new();
+                (track.tables, track.walk) = (None, None);
                 track.descriptions = vec![Err(reason)];
             }
             Err(error) => return Err(error),
@@ -107,10 +136,10 @@ impl Index {
 
     fn media(
         &mut self,
+        whole: &Bytes,
         data: &[u8],
         movie: TimeBase,
         mappings: &Mappings,
-        left: &mut usize,
     ) -> Result<()> {
         let media = require(data, b"mdia")?;
         let mut handler = Cursor(require(media, b"hdlr")?);
@@ -161,15 +190,19 @@ impl Index {
             return Err(Error::Unsupported("missing MP4 sample description"));
         }
         self.enabled = self.descriptions.iter().any(Description::is_ok);
-        if self.enabled {
-            tables::read(self, table, left)?;
+        if self.enabled
+            && let Some(tables) = Tables::read(whole, table, self.descriptions.len())?
+        {
+            self.next_dts = shift.checked_add(tables.length).ok_or(TIME)?;
+            self.walk = Some(tables.at(0)?);
+            self.tables = Some(tables);
         }
         Ok(())
     }
 
-    // Only seekers need this secondary index. Sync points may be out of
-    // presentation order, even when the decode timestamps are monotonic.
-    fn previous(&mut self, time: Timestamp) -> Result<usize> {
+    // Sync points may be out of presentation order, even when the decode
+    // timestamps are monotonic, so look at all of them.
+    fn previous(&self, tables: &Tables, time: Timestamp) -> Result<usize> {
         let target = time.rescale(self.base, Rounding::Floor).ok_or(TIME)?.ticks;
         // At the leading edge of an edit include all encoder preroll.
         // A decoder starting on the first audible AAC unit would lack the
@@ -182,24 +215,38 @@ impl Index {
                 return Ok(0);
             }
             if target >= range.end {
-                return Ok(self.samples.len());
+                return Ok(tables.count);
             }
         }
-        let samples = &self.samples;
-        let points = self.sync_points.get_or_insert_with(|| {
-            let mut points = Vec::new();
-            for (i, sample) in samples.iter().enumerate() {
-                if sample.sync && self.descriptions[sample.description as usize].is_ok() {
-                    points.push(i as u32);
+        let target = i128::from(target);
+        // The last one shown at or before the target, else the first one.
+        let (mut best, mut first) = (None, None);
+        let mut next = 0;
+        for s in tables.segments() {
+            let usable = self.descriptions[s.description as usize].is_ok();
+            let start = i128::from(self.shift) + i128::from(s.dts) + i128::from(s.delay);
+            let duration = i128::from(s.duration);
+            let mut consider = |i: usize| {
+                let point = (start + (i - s.first) as i128 * duration, i);
+                if point.0 <= target {
+                    best = best.max(Some(point));
+                } else if first.is_none_or(|p| point < p) {
+                    first = Some(point);
                 }
+            };
+            match tables.sync_in(&s, &mut next) {
+                Some(points) => points.filter(|_| usable).for_each(&mut consider),
+                None if usable && start > target => consider(s.first),
+                None if usable => {
+                    let last = (target - start).checked_div(duration);
+                    let last = last.unwrap_or(i128::MAX).min(s.len as i128 - 1);
+                    consider(s.first + last as usize);
+                }
+                None => {}
             }
-            points.sort_unstable_by_key(|&i| (samples[i as usize].pts, i));
-            points
-        });
-        let after = points.partition_point(|&i| samples[i as usize].pts <= target);
-        points
-            .get(after.saturating_sub(1))
-            .map(|&i| i as usize)
+        }
+        best.or(first)
+            .map(|(_, i)| i)
             .ok_or(Error::Unsupported("MP4 track without sync samples"))
     }
 }
@@ -211,7 +258,7 @@ pub(super) struct Movie {
 }
 
 impl Movie {
-    pub fn read(data: &[u8], mappings: &Mappings, mut left: usize) -> Result<Self> {
+    pub fn read(data: &Bytes, mappings: &Mappings) -> Result<Self> {
         let base = clock(require(data, b"mvhd")?)?;
         let mut tracks: Vec<Index> = Vec::new();
         for atom in atoms(data) {
@@ -222,7 +269,7 @@ impl Movie {
             if tracks.len() == MAX_TRACKS {
                 return Err(Error::Limit("MP4 tracks"));
             }
-            let track = Index::read(atom.body, base, mappings, &mut left)?;
+            let track = Index::read(data, atom.body, base, mappings)?;
             if tracks.iter().any(|t| t.id == track.id) {
                 return Err(Error::Invalid("duplicate MP4 track ID"));
             }
@@ -247,11 +294,16 @@ impl Movie {
             return Err(Error::Unsupported("fragmented MP4 seek"));
         }
         let mut audio_start = time;
-        let mut positions = vec![0; self.tracks.len()];
-        for (track, at) in self.tracks.iter_mut().zip(&mut positions) {
-            if track.video && !track.samples.is_empty() {
-                *at = track.previous(time)?;
-                let ticks = track.samples[*at].pts;
+        let mut positions = vec![None; self.tracks.len()];
+        for (track, at) in self.tracks.iter().zip(&mut positions) {
+            if track.video
+                && let Some(tables) = &track.tables
+            {
+                let mut walk = tables.at(track.previous(tables, time)?)?;
+                *at = Some(walk.clone());
+                let Some(SampleRef { pts: ticks, .. }) = walk.next(tables, track.shift)? else {
+                    continue;
+                };
                 if ticks
                     < audio_start
                         .rescale(track.base, Rounding::Ceil)
@@ -265,13 +317,15 @@ impl Movie {
                 }
             }
         }
-        for (track, at) in self.tracks.iter_mut().zip(&mut positions) {
-            if !track.video && !track.samples.is_empty() {
-                *at = track.previous(audio_start)?;
+        for (track, at) in self.tracks.iter().zip(&mut positions) {
+            if !track.video
+                && let Some(tables) = &track.tables
+            {
+                *at = Some(tables.at(track.previous(tables, audio_start)?)?);
             }
         }
         for (track, at) in self.tracks.iter_mut().zip(positions) {
-            track.at = at;
+            (track.walk, track.pending) = (at, None);
         }
         self.announcing = 0;
         Ok(())

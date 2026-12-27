@@ -14,14 +14,18 @@ use super::{Error, Event, MAX_CONFIG, MAX_SAMPLE, MAX_TRACKS, Result, TIME, Trac
 use crate::Mp4CodecMapping;
 use boxes::Header;
 use entry::Mappings;
-use movie::Movie;
+use movie::{Movie, SampleRef};
 use std::{ops::Range, sync::Arc};
 use wmedia_core::{AnyStream, Audio, Bytes, PacketTiming, Timestamp, Video};
 
-// Limit the index independently of encoded byte sizes. A small fixed-size
-// stsz or default-only trun can describe billions of samples.
+// Limits of one fragment. A small default-only trun can describe billions of
+// samples, and each takes memory here. The tables of a flat file do not.
 const MAX_SAMPLES: usize = 4 << 20;
-const MAX_METADATA: u64 = 64 << 20;
+const MAX_FRAGMENT: u64 = 64 << 20;
+const MAX_INDEX: u64 = 1 << 30;
+// Separate runs of mdat boxes. A fragment needs only those around it.
+const MAX_RUNS: usize = 4 << 20;
+const RECENT_RUNS: usize = 4096;
 
 /// Next action on a seekable movie.
 #[derive(Debug)]
@@ -39,8 +43,9 @@ pub enum Step {
 /// The caller owns storage. Begin with an empty window or the whole input.
 /// On [Step::Read] supply at least the requested bytes. On [Step::Event]
 /// the same window can be reused. Packet data shares the supplied [Bytes].
-/// The movie index or a single fragment index is held until it is consumed.
-/// Each moov or moof may have up to 64 MiB of metadata and 4,194,304 samples.
+/// The movie index of a flat file is held as it is in the file, up to 1 GiB or
+/// [Self::with_index_limit]. Of a fragmented file one fragment index is held,
+/// with up to 64 MiB and 4,194,304 samples.
 pub struct Mp4Demuxer {
     size: u64,
     scan: u64,
@@ -48,6 +53,7 @@ pub struct Mp4Demuxer {
     media: Vec<Range<u64>>,
     movie: Option<Movie>,
     mappings: Mappings,
+    index_limit: u64,
 }
 
 impl Mp4Demuxer {
@@ -60,7 +66,16 @@ impl Mp4Demuxer {
             media: Vec::new(),
             movie: None,
             mappings: Mappings::default(),
+            index_limit: MAX_INDEX,
         }
+    }
+
+    /// Accept a movie index of up to so many bytes. A larger one gives
+    /// [Error::Limit] before it is requested. An hour of a flat recording
+    /// takes about 9 MiB with one sound track and 70 MiB with 33.
+    pub fn with_index_limit(mut self, bytes: u64) -> Self {
+        self.index_limit = bytes;
+        self
     }
 
     /// Register or replace a video sample entry mapping by FourCC before
@@ -117,25 +132,26 @@ impl Mp4Demuxer {
             if let Some(movie) = &mut self.movie {
                 if let Some(track) = movie.tracks.get_mut(movie.announcing) {
                     movie.announcing += 1;
-                    let description = track.samples.get(track.at).map_or(0, |s| s.description);
+                    let description = track.peek()?.map_or(0, |s| s.description);
                     return Ok(Step::Event(track.announce(description)?));
                 }
 
                 // Minimize range changes while keeping decode order per track.
-                let next = movie
-                    .tracks
-                    .iter_mut()
-                    .filter_map(|track| {
-                        let sample = *track.samples.get(track.at)?;
-                        Some((track, sample))
-                    })
-                    .min_by_key(|(_, sample)| sample.offset);
-                if let Some((track, sample)) = next {
+                let mut next = None;
+                for (i, track) in movie.tracks.iter_mut().enumerate() {
+                    if let Some(sample) = track.peek()?
+                        && next.is_none_or(|(_, s): (_, SampleRef)| sample.offset < s.offset)
+                    {
+                        next = Some((i, sample));
+                    }
+                }
+                if let Some((i, sample)) = next {
+                    let track = &mut movie.tracks[i];
                     if sample.description != track.selected {
                         return Ok(Step::Event(track.announce(sample.description)?));
                     }
                     let Ok(description) = &track.descriptions[track.selected as usize] else {
-                        track.at += 1;
+                        track.advance();
                         continue;
                     };
                     let range = sample.offset..sample.end()?;
@@ -160,7 +176,7 @@ impl Mp4Demuxer {
                             duration: Some(sample.duration.into()),
                         };
                         let packet = description.sample(bytes, timing, sample.sync);
-                        track.at += 1;
+                        track.advance();
                         return Ok(Step::Event(Event::Packet(packet)));
                     }
                     waiting = true;
@@ -204,8 +220,13 @@ impl Mp4Demuxer {
             let body = self.scan + header.width..self.scan + header.size;
             match &header.kind {
                 b"moov" | b"moof" => {
-                    if body.end - body.start > MAX_METADATA {
-                        return Err(Error::Limit("MP4 metadata"));
+                    let (limit, what) = if &header.kind == b"moov" {
+                        (self.index_limit, "MP4 movie index")
+                    } else {
+                        (MAX_FRAGMENT, "MP4 fragment index")
+                    };
+                    if body.end - body.start > limit {
+                        return Err(Error::Limit(what));
                     }
                     if waiting {
                         return Err(Error::Invalid("MP4 sample past next movie fragment"));
@@ -214,25 +235,36 @@ impl Mp4Demuxer {
                         self.pending = Some(header);
                         return Ok(Step::Read(body));
                     };
-                    let budget = self.size.min(MAX_SAMPLES as u64) as usize;
                     if &header.kind == b"moov" {
                         if self.movie.is_some() {
                             return Err(Error::Invalid("duplicate moov"));
                         }
-                        self.movie = Some(Movie::read(&bytes, &self.mappings, budget)?);
+                        self.movie = Some(Movie::read(&bytes, &self.mappings)?);
                     } else {
                         let movie = self
                             .movie
                             .as_mut()
                             .ok_or(Error::Invalid("moof before moov"))?;
+                        let budget = self.size.min(MAX_SAMPLES as u64) as usize;
                         fragment::read(movie, &bytes, self.scan, budget)?;
                     }
                 }
                 b"mdat" => {
-                    if self.media.len() == MAX_SAMPLES {
-                        return Err(Error::Limit("MP4 media boxes"));
+                    // Our recordings have a box for each packet. Boxes that
+                    // follow each other make one run, headers included.
+                    let fragmented = self.movie.as_ref().is_some_and(|m| m.fragmented);
+                    if let Some(last) = self.media.last_mut()
+                        && last.end == self.scan
+                    {
+                        last.end = body.end;
+                    } else {
+                        if fragmented && self.media.len() == RECENT_RUNS {
+                            self.media.drain(..RECENT_RUNS / 2);
+                        } else if self.media.len() == MAX_RUNS {
+                            return Err(Error::Limit("MP4 media boxes"));
+                        }
+                        self.media.push(body);
                     }
-                    self.media.push(body);
                 }
                 _ => {}
             }

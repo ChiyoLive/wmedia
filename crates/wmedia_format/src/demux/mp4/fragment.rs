@@ -51,7 +51,7 @@ pub(super) fn read(movie: &mut Movie, data: &[u8], start: u64, mut left: usize) 
     mfhd.word()?;
     movie.fragmented = true;
     for track in &mut movie.tracks {
-        track.at = 0;
+        track.leave_tables();
         // Reuse common small runs. Do not retain a peak-sized allocation
         // on every track if large fragments alternate between them.
         if track.samples.capacity() > 1024 {
