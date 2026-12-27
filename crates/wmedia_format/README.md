@@ -1,6 +1,6 @@
 # wmedia_format
 
-Read MP4, fragmented MP4, QuickTime MOV, Matroska, WebM and MPEG-TS. Record fragmented MP4, flat MP4 and FLV. The caller owns IO, scheduling and backpressure. An interrupted flat MP4 can be [recovered](#recover-a-flat-mp4) from a journal.
+Read MP4, fragmented MP4, QuickTime MOV, Matroska, WebM, MPEG-TS and FLV. Record fragmented MP4, flat MP4 and FLV. The caller owns IO, scheduling and backpressure. An interrupted flat MP4 can be [recovered](#recover-a-flat-mp4) from a journal.
 
 ## Read a container
 
@@ -8,7 +8,7 @@ Choose a reader for the container and route `Event::Packet` by `sample.track`. E
 
 ```rust
 use wmedia_core::{AnyPacket, Bytes};
-use wmedia_format::demux::{Error, Event, MatroskaDemuxer, Mp4Demuxer, MpegTsDemuxer};
+use wmedia_format::demux::{Error, Event, FlvDemuxer, MatroskaDemuxer, Mp4Demuxer, MpegTsDemuxer};
 
 fn route(event: Event) {
     if let Event::Packet(sample) = event {
@@ -31,6 +31,14 @@ fn mkv_or_webm(chunks: impl IntoIterator<Item = Bytes>) -> Result<(), Error> {
     reader.finish(route)
 }
 
+fn flv(chunks: impl IntoIterator<Item = Bytes>) -> Result<(), Error> {
+    let mut reader = FlvDemuxer::new();
+    for bytes in chunks {
+        reader.push(bytes, route)?;
+    }
+    reader.finish(route)
+}
+
 fn transport(chunks: impl IntoIterator<Item = Bytes>) -> Result<(), Error> {
     let mut reader = MpegTsDemuxer::new();
     for bytes in chunks {
@@ -47,8 +55,9 @@ All timestamps and durations are integer ticks in the packet's `stream.time_base
 | MP4, MOV, fMP4 | H.264, HEVC, VP8, VP9, AV1, AAC, Opus | Track timescales, signed composition offsets and simple edits. `seek` uses sync samples in flat files once the movie index is available. |
 | MKV, WebM | H.264, HEVC, VP8, VP9, AV1, AAC, Opus | Nanoseconds with `CodecDelay` applied. Video DTS is unknown. `seek` returns an absolute byte offset using Cues already received, or `None`. |
 | MPEG-TS | H.264 and HEVC in Annex B, AAC in ADTS | 188, 192 and 204 byte packets. Video uses the unwrapped 90 kHz program clock. Each raw AAC packet uses the core sample clock. |
+| FLV | H.264 and AAC. Enhanced tags also support HEVC, VP8, VP9, AV1 and Opus | Milliseconds, signed composition offsets and 32-bit timestamp rollover. No per-packet duration. |
 
-H.264 and HEVC packets from MP4 and Matroska use length prefixes with the original `avcC` or `hvcC` record. The TS reader splits pictures across PES boundaries and publishes the active parameter sets. An ADTS header becomes an `AudioSpecificConfig` shared by successive raw AAC units. A mapping describes compressed data. Decoding depends on the decoder you choose.
+H.264 and HEVC packets from MP4, Matroska and FLV use length prefixes with the original `avcC` or `hvcC` record. The TS reader splits pictures across PES boundaries and publishes the active parameter sets. An ADTS header becomes an `AudioSpecificConfig` shared by successive raw AAC units. A mapping describes compressed data. Decoding depends on the decoder you choose.
 
 ### Range reads and streaming
 
@@ -82,6 +91,7 @@ fn read_movie(
 - **MP4** keeps the flat index or one fragment index. Each `moov` or `moof` is limited to 64 MiB of metadata and 4,194,304 samples. An edit may include leading silence and one span at normal speed. Decode preroll, then trim to `Track::presentation` in track ticks. Fragmented input supports sequential playback. External data references, encrypted entries and complex edits are unsupported.
 - **Matroska** accepts arbitrary chunks of one segment, including live input of unknown length. It splits Xiph, fixed and EBML lacing and restores stripped headers. A SimpleBlock or BlockGroup may be up to 64 MiB. After seeking, resume at the returned offset and decode preroll. Keep `Sample::alpha` alongside the color packet when present. Apply `discard_padding_ns` to the decoded output. Laced alpha, dynamic `CodecState` and encrypted tracks are unsupported.
 - **MPEG-TS** selects the first program by default. `with_program` chooses a program number, `programs` lists the PAT and `select_program` switches at the next PMT. `Event::Discontinuity` reports transport loss and program changes. Drop affected decoder state and wait for a random access point. Input may come from a file, a TS segment or a transport supplied by the application. The reader handles up to 64 elementary streams per program. It does not parse playlists or open network connections. ADTS with in-band channel layout or several raw data blocks per frame is unsupported.
+- **FLV** accepts one video track (1) and one audio track (2). The reader checks the file header and each trailing `PreviousTagSize`, skips metadata, and buffers at most one incomplete tag body (up to 16 MiB minus one byte). A new sequence header can change the description. If the dimensions are in the bitstream, the reader waits for the first key frame. Filtered tags and enhanced multitrack packets report `Event::Unsupported` on the affected track. Pass a complete FLV byte stream, including the file header. The reader does not run an RTMP session.
 
 ### Add a mapping
 
@@ -90,10 +100,11 @@ Call `with_video_mapping` or `with_audio_mapping` on a reader before feeding inp
 - MP4 uses `Mp4CodecMapping` with a four-byte sample entry type. The same adapter can record and read a private codec. See the [round trip](tests/interop.rs).
 - Matroska uses `MatroskaCodecMapping` with a CodecID. The adapter receives the entire TrackEntry payload and supplies the stream description for an unlaced frame.
 - TS uses `MpegTsCodecMapping` with a PMT stream type. A factory receives the descriptor loop and time base for each PID. If the PMT marks a known PID as private PES, use `with_private_stream_type` to select a parser. For example, `with_private_stream_type(0x1100, 0x0f)` selects ADTS AAC for that PID only. The parser consumes `PesInput` fragments and emits typed packets. See the [private PES test](tests/demux_ts.rs).
+- FLV uses `FlvCodecMapping` with a four-bit codec number or a four-byte FourCC. The adapter receives the complete sequence-start tag body. For a legacy codec without a sequence header it receives the first coded tag body. See the [mapping tests](tests/demux_flv.rs).
 
 ### Source and notices
 
-The readers are maintained in this crate. The following Rust sources were adapted under MIT. Retain the three notices in distributions.
+The readers are maintained in this crate. The FLV reader follows Adobe's FLV file format and [Enhanced RTMP v2](https://github.com/veovera/enhanced-rtmp/blob/main/docs/enhanced/enhanced-rtmp-v2.md). The following Rust sources were adapted under MIT. Retain the three notices in distributions.
 
 | Source revision | Adapted parts | Notice |
 |---|---|---|

@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 use wmedia_core::{AnyPacket, AnyStream, Bytes, PacketTiming, TimeBase, Video};
-use wmedia_format::demux::{Event, MatroskaDemuxer, Mp4Demuxer, MpegTsDemuxer, Step};
+use wmedia_format::demux::{Event, FlvDemuxer, MatroskaDemuxer, Mp4Demuxer, MpegTsDemuxer, Step};
 
 struct Fixture(PathBuf);
 
@@ -28,7 +28,7 @@ fn run(command: &mut Command) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-// A reduced FFmpeg build can still exercise all three containers with
+// A reduced FFmpeg build can still exercise all four containers with
 // H.264 and AAC. Skip only optional encoders missing from this build.
 fn has_encoder(name: &str) -> bool {
     static ENCODERS: LazyLock<String> =
@@ -42,7 +42,7 @@ fn has_encoder(name: &str) -> bool {
     found
 }
 
-fn generate(name: &str, codec: &str, options: &[&str]) -> Fixture {
+fn generate(name: &str, codec: &str, options: &[&str]) -> Option<Fixture> {
     let path = std::env::temp_dir().join(format!("wmedia_demux_{}_{name}", std::process::id()));
     let encoder = match codec {
         "h264" => "-c:v libx264 -bf 2 -sc_threshold 0 -x264-params b-adapt=0 -c:a aac",
@@ -54,7 +54,7 @@ fn generate(name: &str, codec: &str, options: &[&str]) -> Fixture {
         "vp9" => "-c:v libvpx-vp9 -auto-alt-ref 0 -c:a libopus",
         _ => unreachable!(),
     };
-    run(Command::new("ffmpeg")
+    let result = Command::new("ffmpeg")
         .args(["-n", "-nostdin", "-v", "error", "-filter_threads", "1"])
         .args(["-f", "lavfi", "-i"])
         .arg("testsrc2=size=96x64:rate=25:duration=0.64")
@@ -63,8 +63,24 @@ fn generate(name: &str, codec: &str, options: &[&str]) -> Fixture {
         .args(["-threads:v", "1", "-g", "8"])
         .args(encoder.split_ascii_whitespace())
         .args(options)
-        .arg(&path));
-    Fixture(path)
+        .arg(&path)
+        .output()
+        .unwrap();
+    let fixture = Fixture(path);
+    if !result.status.success() {
+        let error = String::from_utf8_lossy(&result.stderr);
+        // Older builds may have these encoders but only the legacy FLV muxer.
+        if name.ends_with(".flv")
+            && codec != "h264"
+            && (error.contains("not compatible with flv")
+                || error.contains("not currently supported in container"))
+        {
+            eprintln!("Skipping {name}, FFmpeg lacks enhanced FLV support");
+            return None;
+        }
+        panic!("failed to generate {name}: {error}");
+    }
+    Some(fixture)
 }
 
 #[derive(PartialEq)]
@@ -181,6 +197,13 @@ fn demux(data: &Bytes, name: &str, codec: &str, split: bool) -> Vec<Packet> {
             reader.push(bytes, &mut emit).unwrap();
         }
         reader.finish(&mut emit).unwrap();
+    } else if name.ends_with(".flv") {
+        let mut reader = FlvDemuxer::new();
+        for start in (0..data.len()).step_by(chunk) {
+            let bytes = data.slice(start..(start + chunk).min(data.len()));
+            reader.push(bytes, &mut emit).unwrap();
+        }
+        reader.finish(&mut emit).unwrap();
     } else if name.ends_with(".webm") || name.ends_with(".mkv") {
         let mut reader = MatroskaDemuxer::new();
         for start in (0..data.len()).step_by(chunk) {
@@ -209,7 +232,9 @@ fn payload(packet: &str) -> Vec<u8> {
 }
 
 fn check(name: &str, codec: &str, options: &[&str]) {
-    let file = generate(name, codec, options);
+    let Some(file) = generate(name, codec, options) else {
+        return;
+    };
     let data = Bytes::from(fs::read(&file.0).unwrap());
     let packets = demux(&data, name, codec, false);
     assert!(
@@ -219,7 +244,7 @@ fn check(name: &str, codec: &str, options: &[&str]) {
 
     let probe = run(Command::new("ffprobe")
         .args(["-v", "error", "-show_data", "-show_entries"])
-        .arg("packet=stream_index,pts_time,dts_time,duration_time,flags,size,data:packet_side_data=discard_padding")
+        .arg("packet=codec_type,pts_time,dts_time,duration_time,flags,size,data:packet_side_data=discard_padding")
         .arg(&file.0));
     let mut video = packets.iter().filter(|p| p.video);
     let mut audio = packets.iter().filter(|p| !p.video).peekable();
@@ -237,9 +262,10 @@ fn check(name: &str, codec: &str, options: &[&str]) {
     let mut frame = 0;
     for (index, packet) in probe.split("[PACKET]").skip(1).enumerate() {
         let field = |key: &str| packet.lines().find_map(|line| line.strip_prefix(key));
-        let p = match field("stream_index=").unwrap() {
-            "0" => video.next(),
-            "1" => audio.next(),
+        // Enhanced FLV can announce audio before the video configuration.
+        let p = match field("codec_type=").unwrap() {
+            "video" => video.next(),
+            "audio" => audio.next(),
             _ => panic!("unexpected stream"),
         }
         .unwrap_or_else(|| panic!("{name}: missing packet {index}"));
@@ -285,7 +311,11 @@ fn check(name: &str, codec: &str, options: &[&str]) {
         } else {
             compare("dts_time=", seconds(p.timing.dts.unwrap()));
         }
-        if name.ends_with(".mkv") && !p.video {
+        if name.ends_with(".flv") {
+            // FLV tags carry a millisecond timestamp but no duration.
+            assert_eq!(p.base, TimeBase::new(1, 1000).unwrap());
+            assert_eq!(p.timing.duration, None);
+        } else if name.ends_with(".mkv") && !p.video {
             // FFprobe may report N/A for the first Matroska AAC packet.
             // AAC-LC contributes 1024 samples, even when the container
             // stores timestamps at millisecond resolution.
@@ -334,6 +364,26 @@ fn mp4_mov_and_fragments() {
         "h264",
         &["-movflags", "+frag_keyframe+empty_moov+default_base_moof"],
     );
+}
+
+#[test]
+#[ignore = "requires ffmpeg with libx264 and ffprobe"]
+fn flv_with_b_frames_and_aac() {
+    check("clip.flv", "h264", &[]);
+}
+
+#[test]
+#[ignore = "requires ffmpeg with enhanced FLV output and ffprobe"]
+fn enhanced_flv() {
+    if has_encoder("libx265") {
+        check("hevc.flv", "h265", &[]);
+    }
+    if has_encoder("libaom-av1") {
+        check("av1.flv", "av1", &[]);
+    }
+    if has_encoder("libvpx-vp9") && has_encoder("libopus") {
+        check("vp9.flv", "vp9", &[]);
+    }
 }
 
 #[test]

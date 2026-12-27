@@ -1,15 +1,17 @@
 //! Container input. The caller supplies bytes and handles all IO.
 //!
 //! [Mp4Demuxer] requests ranges, including for a movie index at the end.
-//! [MatroskaDemuxer] and [MpegTsDemuxer] consume successive chunks.
+//! [MatroskaDemuxer], [MpegTsDemuxer] and [FlvDemuxer] consume successive chunks.
 //! Route by the input track number. It is independent of the [crate::TrackId]
 //! that each recording assigns on output.
 
+mod flv;
 mod mapping;
 mod matroska;
 mod mp4;
 mod mpeg_ts;
 
+pub use flv::{FlvCodec, FlvCodecMapping, FlvDemuxer};
 pub use matroska::{MatroskaCodecMapping, MatroskaDemuxer};
 pub use mp4::{Mp4Demuxer, Step};
 pub use mpeg_ts::{MpegTsCodecMapping, MpegTsDemuxer, PesInput};
@@ -20,7 +22,8 @@ use wmedia_core::{AnyPacket, AnyStream, Bytes, Packet, PacketFlags, PacketTiming
 /// The input track number and the description in effect until the next change.
 #[derive(Debug, Clone)]
 pub struct Track {
-    /// MP4 track ID, Matroska TrackNumber or MPEG-TS elementary PID.
+    /// MP4 track ID, Matroska TrackNumber, MPEG-TS elementary PID
+    /// or FLV track number (1 for video, 2 for audio).
     pub id: u32,
     /// The same snapshot that the following packets carry.
     pub stream: AnyStream,

@@ -26,7 +26,7 @@ wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据，�
 
 - H.264 解码（WebRTC/SRT 订阅、导入视频）
 - 导入 VP8、VP9 编码的 WebM（含透明通道），通过硬件解码导入 HEVC 和 AV1
-- MP4、fMP4、FLV 封装和 MP4、fMP4、MOV、MKV、WebM、MPEG-TS 解封装
+- MP4、fMP4、FLV 封装和 MP4、fMP4、MOV、MKV、WebM、MPEG-TS、FLV 解封装
 - 像素格式转换与缩放（yuv420p / nv12 / bgra / rgba）
 - 音频重采样、Opus 编解码、纯 Rust 的 AAC-LC 编码器与 AAC 解码器（§8.2）
 - 平台硬件编解码后端（NVENC、D3D12、D3D11、VideoToolbox、WebCodecs）
@@ -478,10 +478,10 @@ enc.request_idr();
 存储和传输由应用负责。本地文件、网络流与浏览器范围请求可复用同一套[读取接口](crates/wmedia_format/README.md#read-a-container)。
 
 - `Mp4Demuxer::poll` 请求绝对字节范围。应用可以跳过媒体数据寻找索引，预读并复用窗口，也可以在普通 MP4 和 MOV 中定位。`read` 接收完整的内存文件。
-- `MatroskaDemuxer` 和 `MpegTsDemuxer` 用 `push` 接收连续数据块，用 `finish` 排空。Matroska 可根据已收到的 Cues 返回新的起读位置，TS 会报告节目变化和丢包。
+- `MatroskaDemuxer`、`MpegTsDemuxer` 和 `FlvDemuxer` 用 `push` 接收连续数据块，用 `finish` 排空。Matroska 可根据已收到的 Cues 返回新的起读位置，TS 会报告节目变化和丢包。FLV 交付前校验每个标签，音视频共用毫秒时钟。
 - 输入轨道号来自容器。新描述生效前先发轨道事件，每个压缩包持有自己的描述快照。`AnyStream` 和 `AnyPacket` 用于发现和路由，选定的编解码器接收有具体媒体类型的包。
 
-为每个容器提供公开映射接口。[`Mp4CodecMapping`](crates/wmedia_format/src/lib.rs) 在轨道的 sample entry 和 `StreamDesc<M>` 之间双向转换。`MatroskaCodecMapping` 读取 TrackEntry，`MpegTsCodecMapping` 把 PES 数据分成有具体媒体类型的包。应用在解封装器实例上显式注册自己的适配器。码流负载转换独立于 sample entry，适配器需明确支持的表示和拒绝条件。FLV 同时开放序列头和单个音视频负载构造，供 RTMP 应用复用。
+为每个容器提供公开映射接口。[`Mp4CodecMapping`](crates/wmedia_format/src/lib.rs) 在轨道的 sample entry 和 `StreamDesc<M>` 之间双向转换。`MatroskaCodecMapping` 读取 TrackEntry，`MpegTsCodecMapping` 把 PES 数据分成有具体媒体类型的包，`FlvCodecMapping` 按旧版编码编号或增强型 FourCC 解析标签体。应用在解封装器实例上显式注册自己的适配器。码流负载转换独立于 sample entry，适配器需明确支持的表示和拒绝条件。FLV 同时开放序列头和单个音视频负载构造，供 RTMP 应用复用。
 
 ### 7.2 第一版支持的格式
 
@@ -489,7 +489,7 @@ enc.request_idr();
 |---|---|---|---|
 | fMP4 | ✅ | ✅ | **录制默认格式** |
 | MP4 / MOV | 仅 MP4 | ✅ | MP4 多音轨录制、MP4 和 MOV 导入 |
-| FLV | ✅ | — | RTMP 推流 |
+| FLV | ✅ | ✅ | 文件导入和 RTMP 推流 |
 | H.264 Annex B 裸流 | ✅ | ✅ | 调试、测试 |
 | MKV / WebM | — | ✅ | 导入视频，含 WebM 的透明通道 |
 | MPEG-TS | — | ✅ | SRT 输入 |

@@ -26,7 +26,7 @@ Use an end-to-end media workflow to test how the components compose.
 
 - H.264 decoding (WebRTC/SRT subscriptions, imported videos)
 - Importing WebM with VP8 or VP9, including transparency, and HEVC and AV1 through hardware decoding
-- MP4, fMP4 and FLV muxing plus MP4, fMP4, MOV, MKV, WebM and MPEG-TS demuxing
+- MP4, fMP4 and FLV muxing plus MP4, fMP4, MOV, MKV, WebM, MPEG-TS and FLV demuxing
 - Pixel format conversion and scaling (yuv420p / nv12 / bgra / rgba)
 - Audio resampling, Opus encoding and decoding, a pure Rust AAC-LC encoder and AAC decoder (§8.2)
 - Platform hardware codec backends (NVENC, D3D12, D3D11, VideoToolbox, WebCodecs)
@@ -478,10 +478,10 @@ Muxers and demuxers never read or write files or sockets:
 The application owns storage and transport. It can use a file, a network stream or browser range requests with the same [reader interfaces](crates/wmedia_format/README.md#read-a-container).
 
 - `Mp4Demuxer::poll` requests absolute byte ranges. A caller can skip media to find the index, keep a window for read-ahead and seek in a flat movie. `read` accepts a complete in-memory file.
-- `MatroskaDemuxer` and `MpegTsDemuxer` accept successive chunks with `push` and drain on `finish`. Received Cues let Matroska request a new starting position. TS reports program changes and packet loss.
+- `MatroskaDemuxer`, `MpegTsDemuxer` and `FlvDemuxer` accept successive chunks with `push` and drain on `finish`. Received Cues let Matroska request a new starting position. TS reports program changes and packet loss. FLV validates each tag before delivery and keeps both tracks on a shared millisecond clock.
 - An input track ID comes from the container. A track event announces a description before the first packet that uses it. Packets retain that snapshot. `AnyStream` and `AnyPacket` belong at discovery and routing boundaries. The selected codec still receives typed packets.
 
-Expose a public mapping interface per container. [`Mp4CodecMapping`](crates/wmedia_format/src/lib.rs) converts between a track's sample entry and `StreamDesc<M>`. `MatroskaCodecMapping` reads a TrackEntry. `MpegTsCodecMapping` splits PES data into typed packets. Applications register their own adapters on individual readers. Sample payload conversion is separate from sample entries. Adapters specify supported representations and rejection conditions. Expose sequence headers and individual FLV audio and video payloads for RTMP applications.
+Expose a public mapping interface per container. [`Mp4CodecMapping`](crates/wmedia_format/src/lib.rs) converts between a track's sample entry and `StreamDesc<M>`. `MatroskaCodecMapping` reads a TrackEntry. `MpegTsCodecMapping` splits PES data into typed packets. `FlvCodecMapping` accepts a legacy codec number or an enhanced FourCC and interprets a tag body. Applications register their own adapters on individual readers. Sample payload conversion is separate from sample entries. Adapters specify supported representations and rejection conditions. Expose sequence headers and individual FLV audio and video payloads for RTMP applications.
 
 ### 7.2 Formats in the first release
 
@@ -489,7 +489,7 @@ Expose a public mapping interface per container. [`Mp4CodecMapping`](crates/wmed
 |---|---|---|---|
 | fMP4 | ✅ | ✅ | **Default recording format** |
 | MP4 / MOV | MP4 | ✅ | Multi-track MP4 recording and MP4/MOV import |
-| FLV | ✅ | — | RTMP streaming |
+| FLV | ✅ | ✅ | File import and RTMP streaming |
 | Raw H.264 Annex B | ✅ | ✅ | Debugging, testing |
 | MKV / WebM | — | ✅ | Importing video, including the alpha channel of WebM |
 | MPEG-TS | — | ✅ | SRT input |

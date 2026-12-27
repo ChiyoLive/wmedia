@@ -8,7 +8,7 @@ Parts of it are already in use, and proven, in our cross-platform cloud live pro
 
 The [H.264 decoder](crates/wmedia_h264_dec/README.md) covers progressive Baseline, Main and High streams, matches the ITU conformance streams in that range and can decode several pictures at once on an application thread pool. On Windows a GPU [decodes H.264, HEVC, VP9 and AV1](crates/wmedia_hw/README.md#decoding), including 10-bit video, through Direct3D 12 or 11.
 
-[Container input](crates/wmedia_format/README.md#read-a-container) reads MP4, fMP4, QuickTime MOV, MKV, WebM with alpha and MPEG-TS. Supply byte ranges or successive chunks and receive packets with their timestamps and stream descriptions. Enable the `format` feature for `wmedia::format::demux`.
+[Container input](crates/wmedia_format/README.md#read-a-container) reads MP4, fMP4, QuickTime MOV, MKV, WebM with alpha, MPEG-TS and FLV. Supply byte ranges or successive chunks and receive packets with their timestamps and stream descriptions. Enable the `format` feature for `wmedia::format::demux`.
 
 P1 provides a [pure Rust H.264 live encoder](crates/wmedia_h264_enc/README.md), [core types](crates/wmedia_core/README.md) and [fMP4, MP4 and FLV recording](crates/wmedia_format/README.md). The [benchmark harness](crates/wmedia_bench/README.md) measures intra and inter modes separately.
 
@@ -81,7 +81,7 @@ Around the encoder, the first release also provides what a complete application 
 | Capability | Scope |
 |---|---|
 | Video decoding | Pure Rust software decoders for H.264, which shares its SIMD kernels with the encoder, and for VP8 and VP9 with transparency |
-| Muxing / demuxing | Write MP4, fMP4 and FLV. Read MP4, fMP4, MOV, MKV, WebM and MPEG-TS. The application handles IO. |
+| Muxing / demuxing | Write MP4, fMP4 and FLV. Read MP4, fMP4, MOV, MKV, WebM, MPEG-TS and FLV. The application handles IO. |
 | Pixel processing | Conversion and scaling between yuv420p / nv12 / bgra / rgba |
 | Audio | Resampling; Opus encoding and decoding; a pure Rust AAC-LC encoder; AAC-LC and HE-AAC decoding |
 | Hardware acceleration | NVENC encoding, D3D12 and D3D11 decoding of H.264, HEVC, VP9 and AV1 (Windows), VideoToolbox (macOS), WebCodecs (browsers) |

@@ -1,4 +1,4 @@
-//! Packet representations shared by the file formats. MP4 and Matroska
+//! Packet representations shared by the file formats. MP4, Matroska and FLV
 //! carry the same AVC/HEVC configuration records and length prefixes.
 use super::{Error, MAX_CONFIG, Result};
 use std::sync::Arc;
