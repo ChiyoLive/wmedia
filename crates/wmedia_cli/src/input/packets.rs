@@ -13,19 +13,55 @@ use wmedia::{
         AnyPacket, AnyStream, Bytes, Codec, CodecParameters, Packet, StreamDesc, TimeBase,
         Timestamp, Video,
     },
-    format::demux::{Error, Event, FlvDemuxer, MatroskaDemuxer, Mp4Demuxer, MpegTsDemuxer, Step},
+    format::demux::{
+        Error, Event, FlvDemuxer, MatroskaDemuxer, MediaReader, MpegTsDemuxer, SeekState, Step,
+    },
     h264,
 };
 
 const CHUNK: usize = 64 * 1024;
 
+/// A file that can be positioned.
+struct Media {
+    reader: MediaReader,
+    offset: u64,
+    window: Bytes,
+    size: u64,
+}
+
+impl Media {
+    fn next(&mut self, data: &mut Data) -> Result<Option<Event>> {
+        loop {
+            match self.reader.poll(self.offset, &self.window)? {
+                Step::Event(event) => return Ok(Some(event)),
+                Step::End => return Ok(None),
+                Step::Read(range) => {
+                    let len = (range.end - range.start)
+                        .max(CHUNK as u64)
+                        .min(self.size - range.start);
+                    let Data::File(file, _) = data else {
+                        unreachable!()
+                    };
+                    file.seek(SeekFrom::Start(range.start))?;
+                    let mut bytes = vec![0; usize::try_from(len)?];
+                    file.read_exact(&mut bytes)?;
+                    (self.offset, self.window) = (range.start, bytes.into());
+                }
+            }
+        }
+    }
+
+    /// Read until the media information is there.
+    fn info(&mut self, data: &mut Data) -> Result<SeekState> {
+        while !matches!(self.next(data)?, Some(Event::Info) | None) {}
+        let info = self.reader.info().ok_or(Error::Truncated)?;
+        Ok(info.seek)
+    }
+}
+
 enum Input {
-    Movie {
-        reader: Mp4Demuxer,
-        offset: u64,
-        window: Bytes,
-        size: u64,
-    },
+    Media(Box<Media>),
+    // Pipes, which are read from start to end.
     Matroska(MatroskaDemuxer),
     Transport(Box<MpegTsDemuxer>),
     Flv(FlvDemuxer),
@@ -33,7 +69,7 @@ enum Input {
 }
 
 impl Input {
-    fn probe(data: &[u8], extension: &str, size: u64) -> Result<Self> {
+    fn probe(data: &[u8], extension: &str) -> Result<Self> {
         // Prefer signatures over filename hints, including for renamed files.
         if data.starts_with(b"FLV") {
             return Ok(Self::Flv(FlvDemuxer::new()));
@@ -45,7 +81,7 @@ impl Input {
             data.get(4..8),
             Some(b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")
         ) {
-            return Ok(Self::movie(size));
+            return Err("MP4 and MOV input require a seekable file".into());
         }
         if [(0, 188), (4, 192), (0, 204)]
             .into_iter()
@@ -53,6 +89,15 @@ impl Input {
         {
             return Ok(Self::Transport(Box::default()));
         }
+        match extension {
+            "mkv" | "webm" | "mk3d" => Ok(Self::Matroska(MatroskaDemuxer::new())),
+            "ts" | "mts" | "m2ts" | "m2t" => Ok(Self::Transport(Box::default())),
+            "flv" => Ok(Self::Flv(FlvDemuxer::new())),
+            _ => Self::annex_b(data, extension),
+        }
+    }
+
+    fn annex_b(data: &[u8], extension: &str) -> Result<Self> {
         let first = h264::nal::start_code_units(data).next();
         if matches!(extension, "264" | "h264" | "avc")
             || first.is_some_and(|unit| matches!(unit[0], 0x67 | 0x27 | 0x47 | 0x09))
@@ -67,22 +112,7 @@ impl Input {
         {
             return Ok(Self::AnnexB(AnnexB::new(Split::Hevc(Default::default()))));
         }
-        match extension {
-            "mp4" | "mov" | "m4v" | "3gp" | "3g2" | "qt" => Ok(Self::movie(size)),
-            "mkv" | "webm" | "mk3d" => Ok(Self::Matroska(MatroskaDemuxer::new())),
-            "ts" | "mts" | "m2ts" | "m2t" => Ok(Self::Transport(Box::default())),
-            "flv" => Ok(Self::Flv(FlvDemuxer::new())),
-            _ => Err(Error::Unsupported("input container").into()),
-        }
-    }
-
-    fn movie(size: u64) -> Self {
-        Self::Movie {
-            reader: Mp4Demuxer::new(size),
-            offset: 0,
-            window: Bytes::new(),
-            size,
-        }
+        Err(Error::Unsupported("input container").into())
     }
 }
 
@@ -131,15 +161,30 @@ pub(super) struct Packets {
 }
 
 impl Packets {
-    pub fn open(data: Data, prefix: &[u8], extension: &str) -> Result<Self> {
-        let size = match data {
-            Data::File(_, size) => size,
-            Data::Pipe(_) => 0,
+    pub fn open(mut data: Data, prefix: &[u8], extension: &str) -> Result<Self> {
+        let input = match data {
+            Data::Pipe(_) => Input::probe(prefix, extension)?,
+            Data::File(_, size) => {
+                let mut media = Media {
+                    reader: MediaReader::new(size),
+                    offset: 0,
+                    window: Bytes::new(),
+                    size,
+                };
+                match media.info(&mut data) {
+                    Ok(_) => Input::Media(Box::new(media)),
+                    Err(error) => match error.downcast_ref() {
+                        Some(Error::Unsupported("file format")) => {
+                            if let Data::File(file, _) = &mut data {
+                                file.rewind()?;
+                            }
+                            Input::annex_b(prefix, extension)?
+                        }
+                        _ => return Err(error),
+                    },
+                }
+            }
         };
-        let input = Input::probe(prefix, extension, size)?;
-        if matches!(data, Data::Pipe(_)) && matches!(input, Input::Movie { .. }) {
-            return Err("MP4 and MOV input require a seekable file".into());
-        }
         let mut packets = Self {
             data,
             input,
@@ -179,26 +224,19 @@ impl Packets {
     }
 
     pub fn seek(&mut self, at: Timestamp) -> Result<()> {
-        match &mut self.input {
-            Input::Movie { reader, .. } => match reader.seek(at) {
-                Ok(()) => {}
-                Err(Error::Unsupported(_)) => return Ok(()), // fragmented
-                Err(error) => return Err(error.into()),
-            },
-            Input::Matroska(reader) => {
-                let Data::File(file, _) = &mut self.data else {
-                    return Ok(());
-                };
-                let Some(id) = self.video.id else {
-                    return Ok(());
-                };
-                let Some(offset) = reader.seek(id, at)? else {
-                    return Ok(());
-                };
-                file.seek(SeekFrom::Start(offset))?;
-            }
-            _ => return Ok(()),
+        let Input::Media(media) = &mut self.input else {
+            return Ok(());
+        };
+        let mut state = media.reader.info().map(|info| info.seek);
+        if state == Some(SeekState::NeedsScan) {
+            // Faster than decoding everything before the time.
+            media.reader.scan()?;
+            state = Some(media.info(&mut self.data)?);
         }
+        if state != Some(SeekState::Ready) {
+            return Ok(());
+        }
+        media.reader.seek(at)?;
         self.video.ready.clear();
         self.ended = false;
         Ok(())
@@ -213,29 +251,10 @@ impl Packets {
 
     fn feed(&mut self) -> Result<()> {
         let video = &mut self.video;
-        if let Input::Movie {
-            reader,
-            offset,
-            window,
-            size,
-        } = &mut self.input
-        {
-            match reader.poll(*offset, window)? {
-                Step::Read(range) => {
-                    *offset = range.start;
-                    let len = (range.end - range.start)
-                        .max(CHUNK as u64)
-                        .min(*size - *offset);
-                    let Data::File(file, _) = &mut self.data else {
-                        unreachable!()
-                    };
-                    file.seek(SeekFrom::Start(*offset))?;
-                    let mut bytes = vec![0; usize::try_from(len)?];
-                    file.read_exact(&mut bytes)?;
-                    *window = bytes.into();
-                }
-                Step::Event(event) => video.accept(event),
-                Step::End => self.ended = true,
+        if let Input::Media(media) = &mut self.input {
+            match media.next(&mut self.data)? {
+                Some(event) => video.accept(event),
+                None => self.ended = true,
             }
         } else {
             let mut bytes = vec![0; CHUNK];
@@ -251,7 +270,7 @@ impl Packets {
                 Input::Flv(reader) if self.ended => reader.finish(emit)?,
                 Input::Flv(reader) => reader.push(bytes.into(), emit)?,
                 Input::AnnexB(reader) => reader.push(&bytes, &mut video.ready)?,
-                Input::Movie { .. } => unreachable!(),
+                Input::Media(_) => unreachable!(),
             }
         }
         if let Some(error) = video.error {
