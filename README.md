@@ -142,6 +142,7 @@ Parts of wmedia are based on or inspired by these open-source projects. Thank yo
 | [libavc](https://android.googlesource.com/platform/external/libavc) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_h264/LICENSE-libavc) | Initial CABAC states of P and B slices |
 | [libxaac](https://github.com/ittiam-systems/libxaac) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC tables, the psychoacoustic model and the HE-AAC tools, rewritten in Rust |
 | [libvpx](https://chromium.googlesource.com/webm/libvpx) (WebM Project) | [BSD-3-Clause](crates/wmedia_vpx_dec/LICENSE-libvpx) | VP8 and VP9 tables, transforms, loop filters and the decoding process, rewritten in Rust |
+| [mp3dec](https://github.com/raphlinus/mp3dec) | [MIT](crates/wmedia_audio_file/LICENSE-mp3dec) | MP3 tables, bit reader, transforms and synthesis |
 | [mp4-rust](https://github.com/alfg/mp4-rust) | [MIT](crates/wmedia_format/LICENSE-mp4-rust) | MP4 boxes, sample tables and fragment parsing |
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | [MIT](crates/wmedia_format/LICENSE-matroska-demuxer) | Matroska and WebM elements, blocks and lacing |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | [MIT](crates/wmedia_format/LICENSE-mpeg2) | MPEG-TS synchronization, tables, PES and timestamps |
@@ -163,6 +164,7 @@ To keep its licensing clean, wmedia follows a **clean-room** policy:
 - The H.264 crates include CABAC tables from OpenH264, and the encoder also Rust adaptations of its motion search. Include [Cisco’s BSD-2-Clause notices, terms and disclaimers](crates/wmedia_h264/LICENSE-OpenH264) in source and binary distributions.
 - Other CABAC states come from libavc. Include [its Apache-2.0 notice](crates/wmedia_h264/LICENSE-libavc) as well.
 - The AAC encoder and decoder include numeric tables and Rust adaptations from libxaac. Include [its Apache-2.0 notice](crates/wmedia_audio/LICENSE-libxaac) as well.
+- For audio file decoding, include the [mp3dec MIT notice](crates/wmedia_audio_file/LICENSE-mp3dec).
 - For the container readers, include the MIT notices for [mp4-rust](crates/wmedia_format/LICENSE-mp4-rust), [matroska-demuxer](crates/wmedia_format/LICENSE-matroska-demuxer) and [mpeg2](crates/wmedia_format/LICENSE-mpeg2).
 - The NVENC adapter includes declarations translated from nv-codec-headers. Include [its MIT notice](crates/wmedia_hw/LICENSE-nv-codec-headers) as well.
 - For binaries that include the Opus codec, distribute the [BSD-3-Clause terms](crates/wmedia_opus/LICENSE-Opus) and [notices](crates/wmedia_opus/NOTICE) with them.

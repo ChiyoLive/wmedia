@@ -60,6 +60,7 @@ fn play(
 
 | File | Duration | Index |
 |---|---|---|
+| MP3 | `Declared` by Xing/Info, otherwise unknown, `Exact` after scan | Integral constant frame sizes from Info, otherwise explicit scan |
 | Native FLAC | `Declared` in STREAMINFO or unknown, `Exact` after scan | SEEKTABLE if available, otherwise explicit frame scan |
 | RIFF/WAVE | `Exact` for PCM | Direct sample offsets from `fmt ` and `data` |
 | MP4, MOV, M4A | `Exact` | The movie index at the start or the end |
@@ -69,6 +70,8 @@ fn play(
 | MPEG-TS | Always `Estimated` from the times at both ends | None. A seek halves the file until it is near the time, and then goes back to a key picture |
 
 For [audio playback](../wmedia_audio_file/README.md) select one ID. `TrackInfo::codec_tag` preserves the MP4 sample entry FourCC or WAVE format tag even for an unsupported codec. In flat MP4 the audio span intersects the edit with the sample table. The original mapped edit stays on `Track`. WAVE reads one PCM track in blocks of up to 1,024 frames, skipping unknown chunks and their pad bytes by offset (65,536 chunks maximum). WAVE is available through `MediaReader` only. RF64, AIFF and Monkey's Audio return `Unsupported`.
+
+MP3 reads MPEG-1, 2 and 2.5 Layer III with constant or changing bit rates. It skips up to 64 leading [ID3v2 tags](https://id3.org/id3v2.4.0-structure) and a trailing ID3v1 tag by length, checks protected side information and rejects free format or changes of rate or channel count. The 100 entries of a Xing table are approximate byte positions. For those files use `scan()` to get exact sample addresses. The scan has the same memory bound as FLAC. The reader starts sufficiently early for the bit reservoir and synthesis history. [FileDecoder](../wmedia_audio_file/README.md#time-and-trimming) applies the gapless edit.
 
 Native FLAC uses [RFC 9639](https://www.rfc-editor.org/rfc/rfc9639.html). The reader skips pictures by byte offset, accepts at most 65,536 metadata blocks and seek points each and checks sample positions, header CRC-8 and frame CRC-16. Each packet contains a full frame (limit 4 MiB), with the 34-byte STREAMINFO body as initialization. `FlacHeader::read` exposes its subframe offset and coding. A scan stores roughly one point per second, thinning the index at 65,536 points (1 MiB). It reads compressed bytes without allocating decoded samples. A malformed seek table or inconsistent offset is an error.
 

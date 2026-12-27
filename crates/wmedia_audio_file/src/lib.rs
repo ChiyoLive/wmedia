@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod flac;
+mod mp3;
 mod pcm;
 
 use std::{ops::Range, sync::Arc};
@@ -64,6 +65,7 @@ pub struct Trim {
 
 enum Engine {
     Flac,
+    Mp3(Box<mp3::Decoder>),
     Pcm(pcm::Pcm),
     Aac(Box<AacDecoder>, Vec<Speaker>),
     Opus(Box<OpusDecoder>),
@@ -73,6 +75,7 @@ impl Engine {
     fn new(stream: &StreamDesc<Audio>) -> Result<Self> {
         let c = &stream.codec;
         match (c.codec.0, c.framing.0) {
+            ("mp3", "mp3/frame") => Ok(Self::Mp3(Box::default())),
             ("flac", "flac/frame") if c.init_data.len() == 34 => Ok(Self::Flac),
             ("pcm", _) => Ok(Self::Pcm(pcm::Pcm::new(stream)?)),
             ("aac", "aac/raw") => {
@@ -95,8 +98,9 @@ impl Engine {
         }
     }
 
-    fn decode(&mut self, packet: &Packet<Audio>) -> Result<Option<PcmBlock>> {
+    fn decode(&mut self, packet: &Packet<Audio>, preroll: bool) -> Result<Option<PcmBlock>> {
         match self {
+            Self::Mp3(decoder) => decoder.decode(packet, preroll),
             Self::Flac => flac::decode(packet).map(Some),
             Self::Pcm(pcm) => pcm.decode(packet).map(Some),
             Self::Aac(d, _) => one(d.as_mut(), packet, "AAC access unit").map(Some),
@@ -236,7 +240,18 @@ impl FileDecoder {
             .map(|ticks| Timestamp { ticks, time_base })
             .or(self.next)
             .ok_or(Error::Timestamp)?;
-        let block = self.engine.decode(packet)?;
+        let preroll = matches!(self.engine, Engine::Mp3(_))
+            && at.ticks > 0
+            && self
+                .target
+                .and_then(|t| t.rescale(time_base, Rounding::Floor))
+                .is_some_and(|t| {
+                    packet
+                        .timing
+                        .duration
+                        .is_some_and(|n| t.ticks >= at.ticks && t.ticks.abs_diff(at.ticks) >= n)
+                });
+        let block = self.engine.decode(packet, preroll)?;
         self.first.get_or_insert(at);
         self.trim = None;
         if let Some(block) = block {
@@ -378,7 +393,7 @@ impl Session for FileDecoder {
                 done.map_err(|_| Error::Damaged("AAC drain"))?;
             }
             Engine::Opus(d) => d.finish().map_err(|_| Error::Damaged("Opus drain"))?,
-            Engine::Pcm(_) | Engine::Flac => {}
+            Engine::Pcm(_) | Engine::Flac | Engine::Mp3(_) => {}
         }
         self.finished = true;
         Ok(())

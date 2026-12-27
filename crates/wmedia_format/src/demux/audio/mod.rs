@@ -1,6 +1,7 @@
 //! Whole audio files with one independently timed track. The host owns all IO.
 mod flac;
 mod frames;
+mod mp3;
 mod wave;
 
 pub use flac::FlacHeader;
@@ -13,6 +14,9 @@ use wmedia_core::{
 };
 
 pub(super) fn recognize(data: &[u8]) -> Result<Option<Box<dyn Container + Send + Sync>>> {
+    if data.starts_with(b"ID3") || mp3::looks_like_layer3(data) {
+        return Ok(Some(Box::<frames::Framed<mp3::Mp3>>::default()));
+    }
     if data.starts_with(b"fLaC") {
         return Ok(Some(Box::<frames::Framed<flac::Flac>>::default()));
     }
