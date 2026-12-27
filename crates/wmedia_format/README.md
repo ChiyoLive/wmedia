@@ -142,7 +142,11 @@ fn record(pictures: &[Packet<Video>], sound: &[Packet<Audio>]) -> Result<Vec<u8>
     for s in sound {
         output.extend_from_slice(&mux.audio(master, s)?.into_bytes());
     }
-    output.extend_from_slice(&mux.finish()?.data);
+    let end = mux.finish()?;
+    output.extend_from_slice(&end.data);
+    if let Some(patch) = end.patch {
+        output[patch.offset as usize..][..patch.data.len()].copy_from_slice(&patch.data);
+    }
     Ok(output)
 }
 ```
@@ -150,6 +154,14 @@ fn record(pictures: &[Packet<Video>], sound: &[Packet<Audio>]) -> Result<Vec<u8>
 Append chunks in call order. Send packets from the same source epoch with strictly increasing DTS per track. Missing DTS defaults to PTS. Video PTS may reorder but must be at or after DTS and the first IDR presentation time. The built-in video adapter expects progressive Baseline, Main or High AVC in Annex B with SPS and PPS in the stream description. Sound tracks take raw AAC-LC access units of 1024 samples at 44.1 or 48 kHz, mono or stereo, with equal PTS and DTS. Within a track the order is required. Across tracks it is a recommendation: interleave the calls roughly by timestamp, so that players of a file need not jump around and an interrupted file has all tracks up to about the same time. The muxer accepts any order.
 
 The mux waits for a random access picture. `started` then returns its decode time, which becomes zero in the file, and its presentation time, before which no sound is heard. Later configuration changes are rejected, so the application can start a new recording. Stopping the mux leaves all other consumers and the encoder running. `finish` without a picture returns `MuxError::NotStarted`.
+
+`finish` returns up to two things. First append `data`, and make the file durable. Then write `patch` over the bytes at its position, which keeps the length of the file. If the patch is lost, the file is still complete.
+
+| | `data` | `patch` | Without the patch |
+|---|---|---|---|
+| Flat MP4 | `moov` with the index of all samples | 16 bytes that put all samples into one `mdat` | Players read each of the small `mdat` boxes first. FFmpeg took 3.3 s instead of 0.5 s to open two hours with 33 sound tracks. |
+| Fragmented MP4 | `mfra` with places to seek to | 20 bytes, `mehd` with the duration | The duration is unknown until all fragments have been read. |
+| FLV | nothing | nothing | |
 
 A rejected call changes nothing, and errors about sound name the track. The `Container` decides what is possible, see `Container::capabilities`:
 
@@ -162,8 +174,8 @@ A rejected call changes nothing, and errors about sound name the track. The `Con
 | Track without sound | omitted | stays empty | stays empty |
 | Journal for a recovery | yes | not needed | no |
 
-- fMP4 writes an initialization segment followed by a complete moof/mdat pair per sample. Keep complete pairs on interrupted writes. Fragment decode times follow the source timestamps. Supply explicit video durations for irregular capture. Missing durations default to the SPS interval.
-- Flat MP4 writes one mdat per sample and keeps the index in memory until finish emits moov. Video deltas determine all but the final duration. An interrupted file has no index and can only be played after a [recovery](#recover-a-flat-mp4). This layout requires a seekable reader for large files.
+- fMP4 writes an initialization segment followed by a complete moof/mdat pair per sample. Keep complete pairs on interrupted writes. The index at the end has each keyframe and about one unit per second of every sound track, with 19 bytes in the file and 16 in memory for each entry. An hour with 33 sound tracks takes about 2.3 MB. Fragment decode times follow the source timestamps. Supply explicit video durations for irregular capture. Missing durations default to the SPS interval.
+- Flat MP4 writes one mdat per sample and a `free` box of 16 bytes before them, which the patch replaces. It keeps the index in memory until finish emits moov. Video deltas determine all but the final duration. An interrupted file has no index and can only be played after a [recovery](#recover-a-flat-mp4). This layout requires a seekable reader for large files.
 - Both MP4 layouts repeat the color tags of the SPS in a `colr` box.
 - FLV carries millisecond timestamps, a nonnegative composition delay up to 8,388,607 ms and a 24-bit payload length limit. The `flv` module also exports message body builders for external transports. `flv::avc_payload` takes the composition delay, which streams with B pictures need.
 
@@ -214,7 +226,14 @@ fn record(pictures: &[Packet<Video>], session: [u8; 16], media: &mut File, journ
         journal.write_all(&point.journal)?;
         journal.sync_data()?;
     }
-    media.write_all(&mux.finish()?.data)?;
+    let end = mux.finish()?;
+    media.write_all(&end.data)?;
+    media.sync_all()?;
+    if let Some(patch) = end.patch {
+        media.seek(SeekFrom::Start(patch.offset))?;
+        media.write_all(&patch.data)?;
+        media.sync_all()?;
+    }
     Ok(())
 }
 
@@ -233,6 +252,9 @@ fn recover(media: &mut File, journal: &mut File) -> Result<()> {
     media.seek(SeekFrom::Start(recovered.media))?;
     media.write_all(&recovered.data)?;
     media.sync_all()?;
+    media.seek(SeekFrom::Start(recovered.patch.offset))?;
+    media.write_all(&recovered.patch.data)?;
+    media.sync_all()?;
     Ok(())
 }
 ```
@@ -240,7 +262,7 @@ fn recover(media: &mut File, journal: &mut File) -> Result<()> {
 - **Checkpoint.** It covers everything written until then. First make the first `media` bytes of the media file durable, then append `journal` and make it durable too. A crash loses what came after the last checkpoint, so its interval is the most that can be lost. One or two seconds is a good choice. If writing fails, stop the recording and recover it. Store a last checkpoint before `finish`, then nothing is lost if the index does not reach the disk.
 - **Session.** Choose 16 random bytes for each recording. Both files start with them, in the MP4 as a `uuid` box that players skip, and `RecoverError::Session` refuses files that do not belong together. Without a journal the output has no such box.
 - **What is checked.** All of the journal, the start of the media file and the media since the last checkpoint. If that media is missing or damaged, the checkpoint before is tried, and so on. Damage in older media is not looked for.
-- **Result.** `Recovery` only plans. It returns where to cut the file, what to append, the sound tracks, the playing time and what was lost. For the same steps the file is the same as after a normal `finish`. A recovery can be repeated, also if it was interrupted itself. Tracks without an end then end with their last unit.
+- **Result.** `Recovery` only plans. It returns where to cut the file, what to append, the patch, the sound tracks, the playing time and what was lost. For the same steps the file is the same as after a normal `finish`. A recovery can be repeated, also if it was interrupted itself, and it accepts a file whose patch is already written, in full or in part. In that case the new patch is not optional, because the old one still describes the file before it was cut. Tracks without an end then end with their last unit.
 - **Memory.** With `keep_index: false` the index is only in the journal, and memory does not grow while recording. Such a recording always ends like a recovery: store a last checkpoint, drop the `Recording` and use `Recovery`. `finish` returns `MuxError::Journal`. `Recovery` needs the whole journal and index in memory.
 - **What cannot be recovered.** A recording without a checkpoint that has a picture returns `RecoverError::Nothing`. With B pictures the last few pictures can lack one that is shown between them. A recovered recording cannot go on.
 

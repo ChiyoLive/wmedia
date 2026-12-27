@@ -1,5 +1,5 @@
 use crate::{
-    Recording, TrackReport,
+    Patch, Recording, TrackReport,
     journal::{self, Block, Events, HeaderError, crc32},
     mp4,
 };
@@ -49,8 +49,11 @@ impl std::error::Error for RecoverError {}
 pub struct Recovered {
     /// Cut the media file to this length.
     pub media: u64,
-    /// Then append these bytes, and the file is complete.
+    /// Then append these bytes.
     pub data: Bytes,
+    /// Then make the file durable and write this, and the file is complete.
+    /// It is needed if a finish or an earlier recovery has written its own.
+    pub patch: Patch,
     /// All sound tracks that were added, also those that are omitted.
     pub tracks: Vec<TrackReport>,
     /// Playing time of the file.
@@ -70,8 +73,12 @@ pub struct Recovered {
 /// on the last good checkpoint, so all of this can be repeated.
 pub struct Recovery<'a> {
     session: [u8; 16],
-    /// Start of the media file. Empty once it is checked.
+    /// Start of the media file as it was written first, and whether the file
+    /// agrees with it.
     header: Vec<u8>,
+    checked: bool,
+    /// Bytes in it that a finish or a recovery replaces.
+    reserved: Range<usize>,
     file: u64,
     /// Checkpoints that may be good, and all intact ones.
     blocks: Vec<Block<'a>>,
@@ -89,12 +96,16 @@ impl<'a> Recovery<'a> {
         })?;
         let mut blocks: Vec<_> = blocks.collect();
         let intact = blocks.len();
-        let header = mp4::Writer::new(Some(session)).header(None);
+        let mut writer = mp4::Writer::new(Some(session));
+        let header = writer.header(None);
+        let reserved = writer.reserved as usize..header.len();
         let good = |b: &Block| b.media <= file && (b.media == 0 || b.media > header.len() as u64);
         blocks.truncate(blocks.iter().take_while(|b| good(b)).count());
         let mut recovery = Self {
             session,
             header,
+            checked: false,
+            reserved,
             file,
             blocks,
             intact,
@@ -127,7 +138,7 @@ impl<'a> Recovery<'a> {
     /// the start of the file, then what came with the last checkpoint. Only
     /// if that is damaged, the checkpoint before follows.
     pub fn next_read(&self) -> Option<Range<u64>> {
-        if !self.header.is_empty() {
+        if !self.checked {
             return Some(0..self.header.len() as u64);
         }
         let (block, at, _) = self.test?;
@@ -140,15 +151,25 @@ impl<'a> Recovery<'a> {
         if bytes.len() as u64 != wanted.end - wanted.start {
             return Err(RecoverError::Length);
         }
-        if !self.header.is_empty() {
-            if bytes != self.header {
+        if !self.checked {
+            // The patch of a finish can be there, or a part of it.
+            let mut start = bytes.to_vec();
+            start[self.reserved.clone()].copy_from_slice(&self.header[self.reserved.clone()]);
+            if start != self.header {
                 return Err(RecoverError::Session);
             }
-            self.header.clear();
+            self.checked = true;
             return Ok(());
         }
         if let Some((block, at, sum)) = &mut self.test {
             *at = wanted.end;
+            let mut bytes = bytes;
+            if wanted.start == 0 {
+                // The journal knows the start without the patch. A block with
+                // media is longer than that.
+                *sum = crc32(*sum, &self.header);
+                bytes = &bytes[self.header.len()..];
+            }
             *sum = crc32(*sum, bytes);
             let Block {
                 media, sum: all, ..
@@ -188,6 +209,7 @@ impl<'a> Recovery<'a> {
         Ok(Recovered {
             media,
             data: end.data,
+            patch: end.patch.ok_or(RecoverError::Malformed)?,
             tracks: end.tracks,
             duration,
             lost_media: self.file - media,

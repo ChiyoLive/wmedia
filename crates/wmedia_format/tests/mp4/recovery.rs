@@ -174,6 +174,7 @@ fn b2_recovery_gives_the_same_file_as_a_normal_end() {
             let (file, end) = normal(&steps[..mark.steps]);
             assert!(complete(media, &recovered) == file, "{mark:?}");
             assert_eq!(recovered.tracks, end.tracks);
+            assert_eq!(Some(&recovered.patch), end.patch.as_ref());
             assert_eq!((recovered.lost_media, recovered.lost_checkpoints), (0, 0));
             let (_, duration, _) = index(&end.data);
             assert_eq!(recovered.duration.as_micros(), duration.into());
@@ -366,7 +367,9 @@ fn b1_recovery_can_be_repeated_and_interrupted() {
     let session = Session::new();
     let steps = session.steps();
     let d = record(&steps, journal(true), 40);
-    let index = d.mux.finish().unwrap().data;
+    let Finished {
+        data: index, patch, ..
+    } = d.mux.finish().unwrap();
     let wanted = [&d.media[..], &index].concat();
     // The final index only got so far, or arrived as zeros. An earlier
     // recovery looks the same.
@@ -379,6 +382,36 @@ fn b1_recovery_can_be_repeated_and_interrupted() {
             assert!(complete(media, &recovered) == wanted);
         }
     }
+
+    // The finish wrote its patch too, all of it or a part, and then the end of
+    // the file got lost. Everything that has been stored is still good.
+    let patch = patch.unwrap();
+    let at = patch.offset as usize;
+    for mark in d.checkpoints.iter().filter(|m| m.media > 0) {
+        for bytes in [0, 5, 16] {
+            let mut media = wanted[..mark.media].to_vec();
+            media[at..at + bytes].copy_from_slice(&patch.data[..bytes]);
+            let recovered = recover(&d.journal, &media).unwrap();
+            assert_eq!(recovered.media, mark.media as u64);
+            let mut file = complete(&media, &recovered);
+            file[at..at + 16].copy_from_slice(&recovered.patch.data);
+            let names: Vec<_> = boxes(&file[..at]).iter().map(|b| b.0.to_vec()).collect();
+            assert_eq!(names, [b"ftyp", b"uuid"]);
+            let covered = u64::from_be_bytes(file[at + 8..at + 16].try_into().unwrap());
+            let moov = at + covered as usize;
+            assert_eq!(
+                (moov, &file[moov + 4..moov + 8]),
+                (mark.media, &b"moov"[..])
+            );
+        }
+    }
+    // Before it each byte counts.
+    let mut media = wanted.clone();
+    media[at - 1] ^= 1;
+    assert_eq!(
+        recover(&d.journal, &media).unwrap_err(),
+        RecoverError::Session
+    );
 
     // Misuse is an error and never a wrong file.
     let mut recovery = Recovery::new(&d.journal, d.media.len() as u64).unwrap();
