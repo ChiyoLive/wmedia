@@ -138,7 +138,7 @@ flowchart TD
 | `wmedia_opus` | Opus stream descriptions, packet framing and optional SILK, Hybrid and CELT sessions | core |
 | `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | Feature-gated facade | core, other components optional |
-| `wmedia_bench` | Private benchmark, quality and conformance harness against OpenH264, x264, FFmpeg, libopus and libvpx | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, opus, format |
+| `wmedia_bench` | Private benchmark, quality and conformance harness against OpenH264, x264, FFmpeg, libopus and libvpx | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, audio_file, opus, format, scale |
 
 For Opus encoding and decoding and software VP8 and VP9 decoding, the [speed target](crates/wmedia_bench/README.md#dual-speed-comparisons) applies to two controls on the same machine. Each input and setting must reach at least 90% of both the native library's median throughput and FFmpeg's. A missing control leaves the point incomplete. The harness builds pinned native libraries in a private cache and invokes separate programs. Product crates have no dependency on these controls.
 

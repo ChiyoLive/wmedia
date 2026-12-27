@@ -4,6 +4,8 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## Unreleased
 
+- `file check`, `file speed` and `file report` use the complete-file lock. Build the `file_audio` example with `he-aac` to include the extension vectors. `file/v1/process-audio` measures whole invocations separately from codec-only throughput.
+
 - `video scale` measures generated conversions against the portable kernels, including setup, workspace, warm allocations and frame time. Build the `scale_cpu` example first.
 - [Complete files](datasets/README.md#complete-files) use a third recipe and lock pair, `av.file.csv` and `av.file.lock.csv`. Each input keeps all original bytes. Clip and elementary stream protocols stay unchanged.
 

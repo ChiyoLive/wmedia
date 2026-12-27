@@ -739,6 +739,7 @@ dependencies = [
  "rayon-core",
  "wmedia_aac",
  "wmedia_audio",
+ "wmedia_audio_file",
  "wmedia_av1",
  "wmedia_core",
  "wmedia_format",

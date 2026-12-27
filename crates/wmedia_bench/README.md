@@ -26,6 +26,7 @@ Use the `bench` function above for the examples below. The runner verifies the s
 | Component | Input | Actions |
 |---|---|---|
 | `references` | `libopus`, `libvpx` or both by default | [`sync`, `status`](#manage-native-references) |
+| `file` | [Original files](#file-playback) from `av.file.csv` | `check`, `speed`, `report` |
 | `video scale` | [Generated 1080p patterns](#cpu-pixel-conversion) | `check`, `speed`, `report` |
 | `video enc h264` | Video from `av.enc.csv`, or H.264 streams for NVENC | `check`, `speed`, `quality`, `report`, [product runs and diagnostics](#compare-against-the-reference-encoders) |
 | `video dec h264` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
@@ -41,6 +42,24 @@ Use the `bench` function above for the examples below. The runner verifies the s
 - `speed` checks correctness, then takes the median of three rounds by default. A single control allows `--rounds 1` for a smoke test. [Dual speed comparisons](#dual-speed-comparisons) require complete rotations. Run one job at a time. Linux, macOS and Windows monitor other CPU activity. Linux respects affinity and counts stolen VM time.
 - `quality` measures fidelity and actual bitrate outside speed trials. H.264 product decisions use [separate, fully verified measurements](#compare-against-the-reference-encoders).
 - `report` reads measurements without a media cache. Use `--machine "CPU name"` for a different processor. H.264 curve reports need the Rust driver for BD-rate integration. A regression returns a nonzero status.
+
+## File playback
+
+Use the [complete-file lock](datasets/README.md#complete-files) for content recognition, range reads and individual audio tracks. The `file_audio` example hosts the public reader and file decoder. Prepare inputs explicitly before a run.
+
+```sh
+cargo build --release --locked -p wmedia_bench --example file_audio --features he-aac
+python3 "$B/tools/common/files.py" sync --split dev
+bench file check --split dev --evidence target/file-check
+bench file check --media audio --codec flac --input hires-flac --window 262144
+bench file speed --split dev --media audio --rounds 3 --save
+bench file report --codec flac
+```
+
+- A check validates the selected files, the container, track identity and codec. It checks every selected sound track independently. A video-only input is probe only. It compares the frame count and all f32 bytes of lossless tracks with the locked reference, then replays twice with a larger read window. Lossy sound without a locked reference is identified separately. The sequential output of that run is the local reference for seek structure, positions, format changes, peak and RMS errors. Checks include the first sample, a mid-block position, the last sample, the end and past the end. The generated marker suite covers absolute lossy alignment.
+- Supply an empty directory to `--evidence` to save JSON results and per-phase CSV range traces. The end offsets are exclusive. Supplied bytes include read-ahead and repeated reads. Probe, first PCM, scan and seek phases have separate counters. A zero-byte increment means the last window sufficed. Each isolated operation also reports process peak RSS in MiB and the maximum live heap in bytes on the Rust host thread since startup of that operation, including its prerequisite phases and buffers. Process RSS can include launcher memory.
+- `file/v1/process-audio` compares one complete application invocation per track with a single-thread FFmpeg invocation selecting the same stream ordinal and producing float PCM to the null muxer. Both include launch, discovery, file IO and shutdown. The wmedia sink consumes planar blocks. Neither side writes PCM to disk. The speed multiplier divides the same valid presentation duration by each wall time. For short clips launch can dominate. This end-to-end protocol has no codec throughput gate. The separate Opus and AAC decoder tracks still measure the codecs. Timing uses the shared quiet-host checks and alternating order. A report reads history offline.
+- Repeat `--input` or select an explicit development split. Filters include `--provider`, `--content-id`, `--container`, `--media`, `--codec` and `--tag`. The input SHA-256, stream ordinal, window size and build including HE-AAC support distinguish speed records. No measurement opens a holdout or downloads a missing file.
 
 ## CPU pixel conversion
 

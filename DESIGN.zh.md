@@ -138,7 +138,7 @@ flowchart TD
 | `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core |
 | `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
-| `wmedia_bench` | 对比 OpenH264、x264、FFmpeg、libopus 和 libvpx 的性能、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, opus, format |
+| `wmedia_bench` | 对比 OpenH264、x264、FFmpeg、libopus 和 libvpx 的性能、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, audio_file, opus, format, scale |
 
 Opus 编解码和 VP8、VP9 软件解码采用[双基准测速](crates/wmedia_bench/README.md#dual-speed-comparisons)。同一台机器上，每个输入和配置的吞吐量中位数都要分别达到原生库和 FFmpeg 的 90%。少一侧对照就记为不完整。测试台在独立缓存中构建锁定版本的原生库，通过独立进程运行对照。产品 crate 不依赖这些对照实现。
 

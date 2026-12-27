@@ -6,12 +6,17 @@ import records
 import selection
 
 
-def options(parser, *, quality=False, raw=False, encoded=False):
+def options(parser, *, quality=False, raw=False, encoded=False, whole=False):
     actions = ["check", "speed", "report"]
     if quality:
         actions.insert(2, "quality")
     parser.add_argument("action", choices=actions)
-    selection.add(parser, raw=raw, encoded=encoded)
+    if whole:
+        import files
+        files.filters(parser)
+        parser.add_argument("--manifest", type=Path, default=files.DEFAULT, help="complete-file recipe")
+    else:
+        selection.add(parser, raw=raw, encoded=encoded)
     parser.add_argument("--bin", type=Path, default=process.binary(), help="release build of wmedia_bench")
     parser.add_argument("--rounds", type=int, default=3, help="speed trials per side")
     parser.add_argument("--save", action="store_true", help="append the measurements to history")
