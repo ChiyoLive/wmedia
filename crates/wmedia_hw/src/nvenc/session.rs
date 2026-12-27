@@ -3,7 +3,6 @@ use super::{
     ApiVersion, AreaStatistics, Capabilities, Error, H264Config, Image, Nvenc, Payload, Picture,
     PictureKind, QpMap, RateMode, Report, Slices, Statistics, Status,
     api::{Handle, call},
-    config::raw_format,
     surface::{HostBuffer, OutputSlot, Target, Textures, fence, with_event},
     sys,
 };
@@ -233,11 +232,7 @@ fn initialize(
         maxEncodeWidth: max_width,
         maxEncodeHeight: max_height,
         tuningInfo: config.tuning().raw(),
-        bufferFormat: if direct3d12 {
-            raw_format(config.input)
-        } else {
-            0
-        },
+        bufferFormat: if direct3d12 { config.raw_input() } else { 0 },
         outputStatsLevel: config.statistics.raw(),
         ..Default::default()
     };
@@ -344,6 +339,7 @@ impl Encoder {
             ("preset", old.preset() != new.preset()),
             ("tuning", old.tuning() != new.tuning()),
             ("input format", old.input != new.input),
+            ("plane order", old.plane_order != new.plane_order),
             ("maximum size", old.max_size != new.max_size),
             ("queue", old.queue != new.queue),
             ("statistics", old.statistics != new.statistics),
@@ -607,6 +603,7 @@ impl Encoder {
         raw: &mut sys::NV_ENC_PIC_PARAMS,
     ) -> Result<(Input, Option<Box<sys::NV_ENC_INPUT_RESOURCE_D3D12>>), Error> {
         let (size, format) = (self.dimensions(), self.config.input);
+        let raw_format = self.config.raw_input();
         let keep = self.capacity() * 2;
         let texture = match image {
             Image::Frame(frame) => {
@@ -614,7 +611,7 @@ impl Encoder {
                     match self.hosts.pop() {
                         Some(buffer) if buffer.size == size => break buffer,
                         Some(buffer) => buffer.destroy(&self.handle),
-                        None => break HostBuffer::new(&self.handle, size, format)?,
+                        None => break HostBuffer::new(&self.handle, size, raw_format)?,
                     }
                 };
                 return match buffer.fill(&self.handle, frame) {
@@ -1021,7 +1018,7 @@ impl wmedia_core::Encoder for Encoder {
             frameIdx: (self.count - self.base) as u32,
             inputTimeStamp: self.count,
             inputDuration: 1,
-            bufferFmt: raw_format(self.config.input),
+            bufferFmt: self.config.raw_input(),
             pictureStruct: sys::NV_ENC_PIC_STRUCT_FRAME,
             ..Default::default()
         });

@@ -1,6 +1,6 @@
 //! Adapters, devices and driver sessions before encoding starts.
 use super::{
-    ApiVersion, Error, H264Config, Preset, Profile, Tuning, api::Handle, api::call,
+    ApiVersion, Error, H264Config, PlaneOrder, Preset, Profile, Tuning, api::Handle, api::call,
     config::raw_format, sys,
 };
 use crate::d3d::{self, Adapter, Device, Interface};
@@ -159,6 +159,8 @@ macro_rules! capabilities {
             pub api: ApiVersion,
             /// Input formats for H.264.
             pub formats: Vec<PixelFormat>,
+            /// Ways to pass on yuv420p frames.
+            pub plane_orders: Vec<PlaneOrder>,
             /// Selectable profiles.
             pub profiles: Vec<Profile>,
             $($(#[$doc])* pub $name: $kind,)+
@@ -166,9 +168,11 @@ macro_rules! capabilities {
 
         impl Capabilities {
             fn read(handle: &Handle) -> Result<Self, Error> {
+                let (formats, plane_orders) = formats(handle)?;
                 Ok(Self {
                     api: handle.api,
-                    formats: formats(handle)?,
+                    formats,
+                    plane_orders,
                     profiles: profiles(handle)?,
                     $($name: {
                         let asked = [$(ApiVersion::$since)?].into_iter().all(|v: ApiVersion| handle.api >= v);
@@ -310,7 +314,7 @@ fn capability(handle: &Handle, cap: sys::NV_ENC_CAPS) -> Result<i32, Error> {
     Ok(value)
 }
 
-fn formats(handle: &Handle) -> Result<Vec<PixelFormat>, Error> {
+fn formats(handle: &Handle) -> Result<(Vec<PixelFormat>, Vec<PlaneOrder>), Error> {
     let codec = sys::NV_ENC_CODEC_H264_GUID;
     let mut count = 0;
     call!(handle, nvEncGetInputFormatCount, codec, &mut count)?;
@@ -324,11 +328,15 @@ fn formats(handle: &Handle) -> Result<Vec<PixelFormat>, Error> {
         &mut count
     )?;
     raw.truncate(count as usize);
+    let mut orders = vec![PlaneOrder::Yv12, PlaneOrder::Iyuv];
+    orders.retain(|o| raw.contains(&o.raw()));
     // Formats without a safe name are left out.
-    Ok(PixelFormat::ALL
-        .into_iter()
-        .filter(|&f| raw.contains(&raw_format(f)))
-        .collect())
+    let listed = |f: &PixelFormat| match f {
+        PixelFormat::Yuv420p => !orders.is_empty(),
+        _ => raw.contains(&raw_format(*f)),
+    };
+    let formats = PixelFormat::ALL.into_iter().filter(listed).collect();
+    Ok((formats, orders))
 }
 
 fn profiles(handle: &Handle) -> Result<Vec<Profile>, Error> {

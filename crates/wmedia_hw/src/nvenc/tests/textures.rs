@@ -1,4 +1,5 @@
 //! Direct3D 11 and Direct3D 12 textures.
+use super::session::{SMALL, small_encoder};
 use super::*;
 use ::windows::{
     Win32::Graphics::{Direct3D11::*, Direct3D12::*, Dxgi::Common::*},
@@ -17,9 +18,19 @@ fn texture11(device: &ID3D11Device, n: u64) -> Texture {
 }
 
 fn filled11(device: &ID3D11Device, format: DXGI_FORMAT, pixels: &[u8], pitch: u32) -> Texture {
+    sized11(device, format, SIZE, pixels, pitch)
+}
+
+fn sized11(
+    device: &ID3D11Device,
+    format: DXGI_FORMAT,
+    size: (u32, u32),
+    pixels: &[u8],
+    pitch: u32,
+) -> Texture {
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: SIZE.0,
-        Height: SIZE.1,
+        Width: size.0,
+        Height: size.1,
         MipLevels: 1,
         ArraySize: 1,
         Format: format,
@@ -200,14 +211,18 @@ impl Direct3d12 {
 
     /// Start copying `pixels` into a new texture and return without waiting.
     fn texture(&mut self, format: DXGI_FORMAT, pixels: &[u8]) -> Texture {
+        self.sized(format, SIZE, pixels)
+    }
+
+    fn sized(&mut self, format: DXGI_FORMAT, size: (u32, u32), pixels: &[u8]) -> Texture {
         let sample = DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
         };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: SIZE.0.into(),
-            Height: SIZE.1,
+            Width: size.0.into(),
+            Height: size.1,
             DepthOrArraySize: 1,
             MipLevels: 1,
             Format: format,
@@ -331,6 +346,41 @@ fn direct3d12_textures_wait_for_their_fence() {
             let error = luma_error(&decode(stream(&packets), "nv12"), 12);
             assert!(error < 30.0, "{api} {tuning:?} {error}");
         }
+    }
+}
+
+/// Like the test of the same name for host memory.
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn small_textures_work_with_lookahead() {
+    let mut gpu = Direct3d12::new();
+    for small in SMALL {
+        let (width, height) = small;
+        let nv12 = |n: u64| {
+            let luma = (0..height).flat_map(|y| (0..width).map(move |x| sample(x, y, n)));
+            let chroma = std::iter::repeat_n(128, (width * height / 2) as usize);
+            luma.chain(chroma).collect::<Vec<_>>()
+        };
+        let device = device();
+        let Device::D3d11(d3d) = &device else {
+            unreachable!()
+        };
+        run(
+            &mut small_encoder(&device, PixelFormat::Nv12, small),
+            24,
+            |n| {
+                Picture::new(
+                    sized11(d3d, DXGI_FORMAT_NV12, small, &nv12(n), width),
+                    at(n),
+                )
+            },
+        );
+        let device = Device::D3d12(gpu.device.clone());
+        run(
+            &mut small_encoder(&device, PixelFormat::Nv12, small),
+            24,
+            |n| Picture::new(gpu.sized(DXGI_FORMAT_NV12, small, &nv12(n)), at(n)),
+        );
     }
 }
 

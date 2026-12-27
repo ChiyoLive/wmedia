@@ -20,8 +20,11 @@ pub(super) fn quarter(x: u32, y: u32) -> usize {
 
 /// An image whose quarters hold these samples, as Y, U, V or R, G, B.
 fn quarters(format: PixelFormat, colors: &[[u8; 3]; 4]) -> Image {
-    let (width, height) = SIZE;
-    let at = |x, y| colors[quarter(x, y)];
+    painted(format, SIZE, |x, y| colors[quarter(x, y)])
+}
+
+fn painted(format: PixelFormat, whole: (u32, u32), at: impl Fn(u32, u32) -> [u8; 3]) -> Image {
+    let (width, height) = whole;
     let mut planes = vec![Vec::new(); format.planes()];
     for y in 0..height {
         for x in 0..width {
@@ -172,6 +175,75 @@ fn every_input_format_keeps_its_colors() {
                 );
                 assert!(best[0].0 < 1.5, "{best:?}");
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and ffmpeg"]
+fn both_plane_orders_keep_the_colors() {
+    let offered = probe().unwrap()[0].h264.clone().unwrap().plane_orders;
+    for order in [PlaneOrder::Yv12, PlaneOrder::Iyuv] {
+        assert!(offered.contains(&order));
+        // Without lookahead, see PlaneOrder::Iyuv.
+        let seen = encode_quarters(PixelFormat::Yuv420p, &COLORS, |c| c.plane_order = order);
+        for (seen, want) in seen.iter().flatten().zip(COLORS.iter().flatten()) {
+            assert!(seen.abs_diff(*want) <= 2, "{order:?} {seen} {want}");
+        }
+    }
+    let nvenc = Nvenc::open(device()).unwrap();
+    let mut config = nvenc
+        .preset(Preset::P4, Tuning::LowLatency, PixelFormat::Yuv420p)
+        .unwrap();
+    assert_eq!(config.plane_order, PlaneOrder::Yv12);
+    let mut encoder = nvenc
+        .encoder(config.clone(), size(SIZE.0, SIZE.1), rate(60), rate(60))
+        .unwrap();
+    config.plane_order = PlaneOrder::Iyuv;
+    let changed = encoder.reconfigure(config, size(SIZE.0, SIZE.1), rate(60), false);
+    assert!(matches!(changed, Err(Error::Invalid { setting, .. }) if setting == "plane order"));
+}
+
+/// Universal lost the device with 320x180, yuv420p and lookahead. Which sizes
+/// fail depends on the layout in memory, so try several.
+pub(super) const SMALL: [(u32, u32); 8] = [
+    (160, 180),
+    (192, 180),
+    (320, 180),
+    (320, 192),
+    (176, 144),
+    (224, 144),
+    (208, 96),
+    (400, 240),
+];
+
+pub(super) fn small_encoder(device: &Device, format: PixelFormat, whole: (u32, u32)) -> Encoder {
+    let nvenc = Nvenc::open(device.clone()).unwrap();
+    let mut config = nvenc
+        .preset(Preset::P4, Tuning::LowLatency, format)
+        .unwrap();
+    config.rate.mode = RateMode::Variable;
+    config.rate.bitrate = 1_000_000;
+    config.rate.max_bitrate = 2_000_000;
+    config.rate.spatial_aq = true;
+    config.rate.lookahead = Some(8);
+    config.coding.depth = BitDepth::Eight;
+    nvenc
+        .encoder(config, size(whole.0, whole.1), rate(60), rate(60))
+        .unwrap()
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn small_pictures_work_with_lookahead() {
+    let formats = probe().unwrap()[0].h264.clone().unwrap().formats;
+    for format in formats {
+        for small in SMALL {
+            // A new device each time, so that nothing hides a lost one.
+            run(&mut small_encoder(&device(), format, small), 24, |n| {
+                let image = painted(format, small, |x, y| [sample(x, y, n), 110, 140]);
+                Picture::new(image, at(n))
+            });
         }
     }
 }

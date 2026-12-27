@@ -123,6 +123,18 @@ choices! {
 }
 
 choices! {
+    /// Order in which the driver gets the planes of yuv420p frames in host
+    /// memory. The frames themselves and the coded colors are the same.
+    PlaneOrder, "plane order" {
+        /// Y, V, U.
+        Yv12 = NV_ENC_BUFFER_FORMAT_YV12,
+        /// Y, U, V. With lookahead an RTX 3060 with driver 610.88 lost the
+        /// Direct3D device.
+        Iyuv = NV_ENC_BUFFER_FORMAT_IYUV,
+    }
+}
+
+choices! {
     /// Meaning of [PictureOptions::qp_map](super::PictureOptions::qp_map).
     QpMap, "QP map" {
         /// No map.
@@ -272,11 +284,11 @@ choices! {
     }
 }
 
-/// Value of the driver interface, or undefined for a layout it lacks.
+/// Value of the driver interface, or undefined for a layout it lacks. For
+/// yuv420p there are two, see [PlaneOrder].
 pub(crate) const fn raw_format(format: PixelFormat) -> sys::NV_ENC_BUFFER_FORMAT {
     match format {
         PixelFormat::Nv12 => sys::NV_ENC_BUFFER_FORMAT_NV12,
-        PixelFormat::Yuv420p => sys::NV_ENC_BUFFER_FORMAT_IYUV,
         PixelFormat::P010 => sys::NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
         PixelFormat::Nv16 => sys::NV_ENC_BUFFER_FORMAT_NV16,
         PixelFormat::P210 => sys::NV_ENC_BUFFER_FORMAT_P210,
@@ -687,6 +699,8 @@ pub struct H264Config {
     base: Box<sys::NV_ENC_CONFIG>,
     /// Layout of the input pictures. See [Self::set_input].
     pub input: PixelFormat,
+    /// How yuv420p frames reach the driver. Other formats have one way only.
+    pub plane_order: PlaneOrder,
     /// Profile.
     pub profile: Profile,
     /// level_idc, with 9 for level 1b. `None` selects the lowest level that fits.
@@ -750,6 +764,14 @@ impl H264Config {
         self.coding.depth = input.depth();
     }
 
+    /// Value of the driver interface for the input.
+    pub(crate) const fn raw_input(&self) -> sys::NV_ENC_BUFFER_FORMAT {
+        match self.input {
+            PixelFormat::Yuv420p => self.plane_order.raw(),
+            other => raw_format(other),
+        }
+    }
+
     /// Set the distance between IDR pictures, or [INFINITE].
     pub fn set_keyframe_interval(&mut self, pictures: u32) {
         self.structure.gop_length = pictures;
@@ -769,6 +791,7 @@ impl H264Config {
         Ok(Self {
             preset,
             tuning,
+            plane_order: PlaneOrder::Yv12,
             input: PixelFormat::Nv12,
             profile: if raw.profileGUID == sys::GUID::default() {
                 // Presets leave the choice open.
@@ -1177,6 +1200,9 @@ const SINCE: &[(&str, ApiVersion, Used)] = &[
 /// Settings that not every GPU has.
 const GPU: &[(&str, Supported)] = &[
     ("this input format", |c, g| g.formats.contains(&c.input)),
+    ("this plane order", |c, g| {
+        c.input != PixelFormat::Yuv420p || g.plane_orders.contains(&c.plane_order)
+    }),
     ("this profile", |c, g| {
         c.profile == Profile::Auto || g.profiles.contains(&c.profile)
     }),
