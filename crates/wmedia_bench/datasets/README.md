@@ -66,7 +66,7 @@ The 115 locked clips cover 90 distinct content IDs. There are 104 clips with pic
 ```sh
 S=crates/wmedia_bench/tools/common/streams.py
 python3 "$S" check                            # compare both tables, works offline
-python3 "$S" sync                             # prepare all streams. Downloads 6.0 GB
+python3 "$S" sync                             # prepare all streams. Downloads about 6.2 GB
 python3 "$S" sync --set conformance --stream AUD_MW_E
 python3 "$S" sync --codec h265                 # only one format, 0.8 GB
 ```
@@ -82,13 +82,22 @@ python3 "$S" sync --codec h265                 # only one format, 0.8 GB
 | `conformance`, `aac` | 228 streams of the ISO/IEC 14496-26 suite: AAC-LC from 8 to 96 kHz with up to 7.1 channels, HE-AAC v1 and v2 | The waves of the suite, within the limits of the standard. Streams with substituted noise (`al18`, `al19`) are compared by their energy |
 | `speed`, `h264` | Five 1080p streams, 480 pictures each: animation, camera at 10 and 40 Mbps, and two games | What FFmpeg decodes |
 | `speed`, `h265` | Three streams of the same camera clip, 480 pictures each: 1080p with 8 bits at 10 Mbps, 1080p with 10 bits at 40 Mbps, and 4K with 10 bits at 120 Mbps | What FFmpeg decodes |
-| `speed`, `vp9` | One camera stream, 263 pictures: 1080p with 8 bits at 41 Mbps | What FFmpeg decodes |
+| `speed`, `vp8` | Two 8-bit games, 480 pictures each, 1920×1080 and 1280×716 | FFmpeg with libvpx |
+| `speed`, `vp9` | 1080p with 8 bits. One 480-picture game and one 263-picture camera stream at 41 Mbps | FFmpeg with libvpx |
 | `speed`, `av1` | Three streams, 480 pictures each: the same clip with 10 bits in 1080p at 10 Mbps and 4K at 40 Mbps, and a camera clip in 1080p with 8 bits at 4 Mbps | What FFmpeg decodes |
 | `speed`, `aac` | Four more streams of the ISO suite, AAC-LC 5.1 and HE-AAC in stereo, 5.1 and v2, and 60 seconds of sound from each of two game recordings | The waves of the suite. For the recordings what FFmpeg decodes at each check, for `minetest-aac-44k` by its energy |
 
 `train-40m` is [RN5004](https://commons.wikimedia.org/wiki/File:RN5004.webm) by よこくさ, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). `manuscript-4m` is [A Rare Glimpse At The NYPL's Sylvia Plath Treasures](https://commons.wikimedia.org/wiki/File:A_Rare_Glimpse_At_The_NYPL%27s_Sylvia_Plath_Treasures.webm) by Gothamist, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
 
-The fields of the recipe:
+The three game streams reuse development sources. Copy video packets from the preceding keyframe into IVF and keep the original dimensions. The start in the recipe is a seek target, so these windows can overlap the encoder clips. They give no independent validation evidence.
+
+| ID | Source | Seek | License |
+|---|---|---:|---|
+| `freedoom-vp8` | [Freedoom by CapoFantasma97](https://commons.wikimedia.org/wiki/File:Freedoom_-_Short_gameplay.webm) | 19 s | CC BY-SA 4.0 |
+| `mini-metro-vp8` | [Mini Metro by Dinosaur Polo Club](https://commons.wikimedia.org/wiki/File:Mini_Metro-_Three_minutes_on_Hong_Kong.webm) | 83 s | CC BY 3.0 |
+| `zero-ad-vp9` | [0 A.D. by PantheraLeo1359531](https://commons.wikimedia.org/wiki/File:0_A.D._-_Gameplay-Test_15052019_Full-HD.webm) | 30 s | CC BY-SA 4.0 |
+
+The following fields describe each recipe.
 
 | Fields | Meaning |
 |---|---|
@@ -104,7 +113,7 @@ The size, profile and pixel format are not in the table, because the stream itse
 
 | Generated fields | Calculation |
 |---|---|
-| `frames` | Pictures that ffprobe decodes, for sound the samples per channel of the right output, or 1024 for each packet of a part of an AAC file. Blank if FFmpeg does not support the stream either |
+| `frames` | Pictures decoded by ffprobe, or by the selected FFmpeg decoder for IVF so hidden frames and extra spatial layers count correctly. For sound, samples per channel of the right output, or 1024 for each packet of an AAC excerpt. Blank if FFmpeg does not support the stream either |
 | `stream_sha256` | SHA-256 of the prepared stream |
 | `output_sha256` | SHA-256 of what a right decoder returns, for video the visible planes of all pictures in output order, for Opus stereo with 16 bits, for AAC all channels interleaved with 24 bits. It never comes from our own decoder. If the suite has only an MD5, FFmpeg decodes the stream, and `process` fails unless the MD5 of its pictures is that of the suite. Blank where the suite has no pictures, which is allowed only together with `needs`, and for a part of an AAC file. FFmpeg decodes that at each check, because its floating-point output differs between machines |
 | `mono_sha256` | Only for Opus. SHA-256 of what a mono decoder should return. It has two sides as well, and their average counts. It is not the average of the stereo output if a side has an inverted phase |

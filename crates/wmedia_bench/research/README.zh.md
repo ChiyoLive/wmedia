@@ -6,6 +6,41 @@
 
 以下 `results.csv` 保留原始实验数据和当时的测量口径。新工具把持续跟踪数据写到同目录的 `history.csv`。用 `bench.py` 的 `report --results 路径` 可以离线查看任一版本。H.264 正式验收保留独立的逐点证据和记分表。
 
+## 双基准速度基线
+
+**120 个点中有 44 个同时达标。** 只看 FFmpeg 会有 101 个达标，只看原生库会有 51 个达标。下表按配置逐点计数。每台机器的 40 个点里有 24 个是 Opus 解码，合计数不能用来给 CPU 排名。
+
+| CPU | Opus 编码 | Opus 单声道解码 | Opus 双声道解码 | VP8 解码 | VP9 解码 | 合计 |
+|---|---:|---:|---:|---:|---:|---:|
+| EPYC | 3/4 | 10/12 | 4/12 | 1/6 | 3/6 | 21/40 |
+| Axion | 4/4 | 3/12 | 0/12 | 3/6 | 4/6 | 14/40 |
+| M1 | 4/4 | 1/12 | 0/12 | 1/6 | 3/6 | 9/40 |
+| 合计 | 11/12 | 14/36 | 4/36 | 5/18 | 10/18 | 44/120 |
+
+两侧对照揭示了不同的问题。Opus 解码的 72 个点全部达到 FFmpeg 的 90%，只有 18 个达到 libopus 的 90%。VP8 有 12/18 达到 libvpx 的 90%，只有 5/18 达到 FFmpeg 的 90%。VP9 的 6 个八线程点均达标，6 个单线程点均未达标。本轮只覆盖 Linux 和 macOS，Windows 和 Web 需要单独实测。
+
+本轮于 2026-12-27（UTC）使用同一份工作区快照，rustc 1.100.1，release 构建，开启 `rayon`。测量时双基准工具尚未提交，[本地测量记录](../README.md#dual-speed-comparisons)与干净提交的历史分开保存。
+
+| 主机 | CPU 配置 | 原生库编译器 | 外部 FFmpeg |
+|---|---|---|---|
+| EPYC | AMD EPYC 7B13，Ubuntu 24.04，4 核 8 线程 | GCC 13.3 | 9.1，Linux x86-64 |
+| Axion | Google Axion Neoverse V2，Ubuntu 24.04，8 核 | GCC 13.3 | 9.1，Linux Arm64 |
+| M1 | Apple M1，macOS 27.2.1，4 性能核和 4 能效核 | Apple Clang 21 | 7.1.1，链接 libopus 1.5.2 |
+
+FFmpeg 的 Opus 线程还要处理包和采样缓冲区。它内置的 VP8、VP9 解码器与 libvpx 谁更快，取决于素材和线程数。采用[双基准](../README.md#dual-speed-comparisons)可以同时看出两边的差距。同机逐点比较，wmedia 的吞吐量必须分别达到**两个对照各自的 90%**，按舍入前的数值判定。
+
+每台机器共 40 个点。包括 4 段 [Opus 低延迟编码输入](audio/enc/opus.md#dual-speed-baseline)、全部 12 条 [Opus 解码向量](audio/dec/opus.md#dual-speed-baseline)的单声道与双声道输出，以及 [VP8](video/dec/vp8.md#speed) 和 [VP9](video/dec/vp9.md#software) 各两段测速码流的 1、4、8 线程软解。4 段编码输入里有两段本地游戏音频，音频开发集仅覆盖一部分。没有使用留出集，也没有把 GPU 数据混进来。
+
+wmedia、原生库和 FFmpeg 在同一台机器上串行轮换，三个程序各测三轮，分别取中位数。表中每个点只计一次。两个比值中较小的一个落在 89% 至 91% 之间时，含两个端点，再独立测六轮。复测单列，保留主结果。若两次判定不同，下一轮优化前应先复核该点的余量。
+
+**16 个复测点里有 2 个从达标变为未达标。** EPYC 复测了 8 个点，Axion 复测了 5 个，M1 复测了 3 个。Axion 的 [Opus 单声道解码 opus-02](audio/dec/opus.md#dual-speed-baseline) 从 libopus 的 90.066% 降到 89.978%。M1 的 [VP8 四线程解码 Freedoom](video/dec/vp8.md#speed) 从 FFmpeg 的 90.57% 降到 87.97%。其余 14 个点的判定不变。测量期间 Mac 仍在使用，工具因后台负载超限丢弃并重测了主测中的 22 次计时和复测中的 6 次计时。
+
+三台机器都在本机从源码构建 libopus 1.6.1 和 libvpx 1.17.0，启用 AVX2 或 NEON。两台 Linux 测试机均使用[同系列构建](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)的独立 FFmpeg 程序 `n9.1-63-g97bfcd7fe3-20261227`，并分别重建两套原生库，同机的配置及产物哈希完全一致。云端每个点还单独保留一次独立测量，用于观察波动。另有一轮视频试跑在计时前整段读入 IVF，已排除。[当前方法](../README.md#follow-the-decoders)把逐包读取计入耗时。
+
+## 2026-12-27 软件编解码测速
+
+本轮测试的版本已合入 AAC-LC 优化，当时还没有 VP8 和 VP9 软件解码器。[M1 上的 H.264 软解结果](video/dec/h264.md#software-on-apple-m1)补充了之前的 Linux 测量。三种 CPU 都测了 [AAC-LC 编码](audio/enc/aac.md#stereo-speed-on-three-cpus)、[AAC-LC 解码](audio/dec/aac.md#aac-lc-on-three-cpus)、[Opus 低延迟编码](audio/enc/opus.md#low-delay-stereo-on-three-cpus)和 [Opus 解码](audio/dec/opus.md#official-vectors-on-three-cpus)。Mac 上通过 FFmpeg 对照音频解码速度时使用了实验性计时方法。
+
 ## 内容放在哪里
 
 | 目录 | 内容 | 语言 |
@@ -96,6 +131,9 @@
 
 ## 待办
 
+- 分别分析 [Opus 单声道和双声道解码](audio/dec/opus.md#dual-speed-baseline)。两台 Arm 机器先看 `opus-04` 的 SILK，EPYC 先看 `opus-11` 的双声道 CELT。EPYC 还需要复核 [Minetest 编码](audio/enc/opus.md#dual-speed-baseline)。
+- 用 Mini Metro 分析 [VP8](video/dec/vp8.md#speed) 单线程耗时。在 EPYC 和 M1 上检查增加线程能分摊多少工作，这两台机器的两段码流在 8 线程下均落后于 FFmpeg。
+- 在 Windows 上复测优化后的 [H.264](video/dec/h264.md#software-on-apple-m1) 和 [AAC-LC](audio/dec/aac.md#aac-lc-on-three-cpus) 软件解码器。GCP 的 x86-64 测试使用的是 Linux。
 - 在 Windows 上用 22 段素材完整验收加入 `mac-dev4` 之后的 Recording。四段素材的[初测](video/enc/windows/recording.md#验收-mac-dev4-之后的版本)已经完成。
 - 解决 `mac-dev4` 在 Windows 桌面内容上的两个问题：Live [变慢](video/enc/windows/live_and_zero_latency.md#在-windows-上打开-mac-dev4)，Recording [多用码率](video/enc/windows/recording.md#在-windows-上打开-mac-dev4)。因为优先保证游戏直播，它已经是 Windows 的默认预设。
 - 缩小 ZeroLatency 在高动态游戏上[与 x264 zerolatency 的差距](video/enc/windows/live_and_zero_latency.md#mac-dev4-的-zerolatency)。

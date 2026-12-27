@@ -2,6 +2,23 @@
 
 The decoder of [`wmedia_audio`](../../../../wmedia_audio/README.md#decode-aac) for AAC-LC and optional HE-AAC. The control is FFmpeg's own `aac`. Repeat this with [`bench.py audio dec aac`](../../../README.md#follow-the-aac-decoder) on the [ISO streams](../../../datasets/README.md#encoded-streams).
 
+## AAC-LC on three CPUs
+
+After the surround changes, all **12 of 12** points reached 90% of FFmpeg 7.1.1's native `aac` decoder. We tested the release build with HE-AAC off on 2026-12-27 (UTC), with one thread and rustc 1.100.1. Each cell gives wmedia / FFmpeg in multiples of real time and the relative speed. We took the median of three alternating rounds of at least 300 seconds after checking the output.
+
+| Locked input | Layout | AMD EPYC 7B13, Linux | Google Axion, Linux | Apple M1, macOS (experimental) |
+|---|---|---:|---:|---:|
+| openarena-aac-48k | Stereo, 48 kHz | 1815 / 1345 (135.0%) | 1886 / 1228 (153.5%) | 1749 / 1517 (115.3%) |
+| minetest-aac-44k | Stereo, 44.1 kHz | 2130 / 1612 (132.1%) | 2187 / 1386 (157.8%) | 1937 / 1887 (102.6%) |
+| al07_48 | 5.1, 48 kHz | 728 / 611 (119.0%) | 771 / 611 (126.2%) | 758 / 713 (106.3%) |
+| al21_48 | 7.1, 48 kHz | 621 / 625 (99.4%) | 642 / 535 (119.9%) | 648 / 673 (96.4%) |
+
+The speed set supplies the first three streams. We added the short 7.1 conformance stream because repeated resets exposed a bottleneck in the original decoder. It still has the smallest margin on all three CPUs. Keep it in future comparisons and repeat the Windows measurement before drawing conclusions there.
+
+### Audio timing on macOS
+
+Linux used the standard harness. On M1 a separate experiment sampled the user and system CPU time of FFmpeg's named decoder thread every millisecond with `proc_pidinfo`. We used the last sample before the thread exited, which can miss its last fraction of work. The wmedia driver timed its session calls as usual. A rolling one-second load check kept the 0.8-core start and 1.0-core trial limits. The same method applies to the [Opus comparison through FFmpeg](opus.md#official-vectors-on-three-cpus). The [thread timer](../../../tools/common/threads.py) now includes this method. The figures above remain the original experiment.
+
 ## AAC-LC surround on x86-64
 
 The 39-packet `al21_48` reached only 74% of FFmpeg after the portable changes below. On a fresh GCP run the same build reached 76%. Sampling that build on the AMD EPYC 7B13 attributed 42% of the 5.1 time and 47% of the 7.1 time to the transform.
@@ -10,7 +27,7 @@ We kept two changes. First, a decoder reuses windows, FFT tables and scratch spa
 
 Second, [DCT-IV rotations](../../../../wmedia_dsp/README.md#dct-iv-rotations) process eight complex samples at a time with AVX2. The first version raised 7.1 from 535 to 622 and 5.1 from 643 to 726 in alternating runs. Processing both ends together cut the long block's final rotation from 211 ns to 166 ns and added about 1% to decoder speed. Randomized tests compare both rotations bit for bit against the scalar formulas, including unaligned inputs and signed zeros.
 
-### Current x86 results
+### Seven rounds on x86
 
 Linux, AMD EPYC 7B13, single thread, release build with default features, FFmpeg 7.1.1. The table gives multiples of real time. We checked the ISO outputs first, then alternated seven rounds of at least 300 seconds. Only `al07_48` belongs to the speed set. The other three are extra checks from the conformance set.
 

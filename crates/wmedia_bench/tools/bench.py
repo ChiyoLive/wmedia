@@ -8,6 +8,7 @@ import subprocess
 TOOLS = Path(__file__).resolve().parent
 # Import one component only. Its local helpers can keep their short module names.
 COMPONENTS = {
+    "references": ("common", "references"),
     "video enc h264": ("video/enc", "encode"),
     "video dec h264": ("video/dec", "decode"),
     "video dec h265": ("video/dec", "decode"),

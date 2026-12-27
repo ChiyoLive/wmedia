@@ -1,6 +1,19 @@
 # AAC-LC against other encoders
 
-## Latest record
+## Stereo speed on three CPUs
+
+On 2026-12-27 (UTC) both inputs reached 90% of FFmpeg 7.1.1's own `aac` encoder on each CPU. The closest result was 98.2% on EPYC with the instruments. We used a single thread, rustc 1.100.1 in release mode, 48 kHz stereo and 128 kbit/s. Each cell gives wmedia / FFmpeg in multiples of real time and the ratio calculated before rounding.
+
+| Combined input | AMD EPYC 7B13, Linux | Google Axion, Linux | Apple M1, macOS |
+|---|---:|---:|---:|
+| Instruments | 70.81 / 72.12 (98.2%) | 87.23 / 67.87 (128.5%) | 93.73 / 88.11 (106.4%) |
+| Games | 70 / 39 (180%) | 85 / 41 (209%) | 91 / 46 (196%) |
+
+We concatenated the two development clips `triangle-roll` and `harpsichord` and ran five alternating rounds. For the second input we decoded `openarena-aac-48k` and `minetest-aac-44k` to 48 kHz stereo, took the first 30 seconds of each and ran three alternating rounds. The [harness](../../../README.md#follow-the-aac-encoder) subtracts the median time for one copy from that for five. The local game runs retained only the rounded report values.
+
+Keep the inputs separate. FFmpeg's speed varied considerably between them. The game audio had already been compressed, so we used it only for speed. The quality results below still refer to the earlier Windows test.
+
+## Windows speed and quality
 
 2026-12-26, commit 7823a549ac, Ryzen 7 3700X, Windows 11, next to FFmpeg 9.1's own `aac`. Measured with the earlier `aac.py` driver. Use [`bench.py audio enc aac`](../../../README.md#follow-the-aac-encoder). [results.csv](results.csv) preserves the measurements below. The noise values are means over all eleven [sound clips](../../../datasets/README.md#sound-clips) and the synthetic one, in decibels, and lower is better. All 36 streams decode without a warning and to the right length.
 

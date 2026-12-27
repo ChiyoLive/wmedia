@@ -53,22 +53,25 @@ def build_info(binary):
     return output(str(Path(binary).resolve()), "build-info").strip()
 
 
-def versions(args):
+def versions(args, *, ffmpeg=True):
     """What is compared. A record must name the commit that was measured."""
     # A record that was just saved changes nothing that is measured.
     changed = bool(output("git", "status", "--porcelain", "--untracked-files=normal", "--", ":/",
                           ":(top,exclude)crates/wmedia_bench/research/**/history.csv").strip())
     if args.save and changed:
         raise ValueError("commit first, so that the record names what was measured")
-    scorer = Path(shutil.which("ffmpeg") or "ffmpeg").resolve()
-    name = getattr(args, "ffmpeg_encoder", "ffmpeg")
-    encoder = Path(shutil.which(name) or name).resolve()
     host = hashlib.sha256(platform.node().encode()).hexdigest()[:16]
     version = {OURS: output("git", "rev-parse", "HEAD").strip() + ("-dirty" if changed else ""),
                "run_id": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
                "platform": f"{platform.system()} {platform.release()} {platform.machine()} cpus={process.available_cpus()} host={host}",
                "build": build_info(args.bin), "binary_sha256": corpus.digest(args.bin),
-               "ffmpeg": output(encoder, "-version").split()[2], "ffmpeg_sha256": corpus.digest(encoder)}
+               "ffmpeg": "unused", "ffmpeg_sha256": "unused"}
+    if not ffmpeg:
+        return version
+    scorer = Path(shutil.which("ffmpeg") or "ffmpeg").resolve()
+    name = getattr(args, "ffmpeg_encoder", "ffmpeg")
+    encoder = Path(shutil.which(name) or name).resolve()
+    version.update(ffmpeg=output(encoder, "-version").split()[2], ffmpeg_sha256=corpus.digest(encoder))
     if scorer != encoder:
         version["ffmpeg"] += f" scorer={output(scorer, '-version').split()[2]}@{corpus.digest(scorer)}"
     return version
@@ -188,6 +191,8 @@ class Records:
         """Our values and those of the reference for each point of one record."""
         ours, other = defaultdict(dict), defaultdict(dict)
         for row in rows:
+            if row.get("protocol", "").split("/")[1:2] == ["both"]:
+                raise ValueError("a dual run must be compared against both references")
             shared = tuple(row.get(k, "") for k in self.key if k not in self.free)
             if row[self.side] == OURS:
                 ours[tuple(row.get(k, "") for k in self.key), shared][row["metric"]] = float(row["value"])

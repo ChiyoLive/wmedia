@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import decode
-from record_fixtures import version
+from record_fixtures import native_identity, version
 
 PACKET = b"\xfc" + bytes(9)
 # Two packets of 20 ms.
@@ -21,6 +21,7 @@ class DecodeTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         self.args = SimpleNamespace(bin="wmedia_bench", format="opus", root=self.root, rounds=1, save=False,
+                                    reference="ffmpeg", channels=2,
                                     machine="cpu", results=self.root / "history.csv")
         self.row = {"stream_id": "a", "codec": "opus", "frames": "1920", "stream_sha256": "1", "output_sha256": "2",
                     "mono_sha256": "3"}
@@ -76,9 +77,69 @@ class DecodeTests(unittest.TestCase):
               patch.object(decode.cpu_load, "alone", lambda _, run: run()), redirect_stdout(StringIO()) as out):
             decode.speed(self.args, {"a": self.row})
             self.assertEqual(seen, [(50, 1), (50, 1)])
-            self.assertIn("| a | 300 / 200 | 150% |", out.getvalue())
+            self.assertIn("| a | 300 / 200 | 150.0% |", out.getvalue())
             check.return_value = False
             self.assertRaises(ValueError, decode.speed, self.args, {"a": self.row})
+
+    def test_direct_uses_raw_packets_and_distinguishes_layouts_and_libraries(self):
+        args = self.args
+        args.reference, args.save = "libopus", True
+        values = {"realtime": 200, "cpu": 5, "memory": 9}
+        seen = []
+
+        def side(args, path, count, seconds):
+            seen.append((path.read_bytes(), count, seconds, args.channels))
+            return values
+
+        with (patch.object(decode, "SIDES", {"wmedia": side, "libopus": side}),
+              patch.object(decode, "LONG", 1), patch.object(decode, "check", return_value=True),
+              patch.object(decode.threads, "clock", side_effect=AssertionError),
+              patch.object(decode, "sound", side_effect=lambda a, _: (1920, 48_000, a.channels)),
+              patch.object(decode.opus_reference, "prepare", side_effect=[
+                  version(str(i)) | {"libopus": "libopus 1"} for i in range(3)]),
+              patch.object(decode.process, "machine", return_value="cpu"),
+              patch.object(decode.cpu_load, "host"), patch.object(decode.cpu_load, "alone", lambda _, run: run()),
+              redirect_stdout(StringIO())):
+            for args.channels, args.identity in [(1, "A"), (2, "A"), (1, "B")]:
+                decode.speed(args, {"a": self.row})
+        self.assertEqual(seen, [(VECTOR, 25, 1, ch) for ch in (1, 1, 2, 2, 1, 1)])
+        with redirect_stdout(StringIO()) as out:
+            self.assertTrue(decode.report(args, None))
+        self.assertIn("a (mono)", out.getvalue())
+        self.assertIn("0 of 1 points", out.getvalue())
+        args.reference = "ffmpeg"
+        with self.assertRaisesRegex(ValueError, "no matching records"):
+            decode.report(args, None)
+
+    def test_dual_mono_gets_the_same_packets_and_the_right_channel_header(self):
+        args = self.args
+        args.channels, args.reference, args.identity = 1, "both", native_identity("libopus 1")
+        args.rounds, args.require_target, args.csv, args.save = 3, True, None, True
+        seen = []
+
+        def sample(name):
+            def run(_, path, count, seconds):
+                data = path.read_bytes()
+                if name == "ffmpeg":
+                    self.assertEqual(data[data.index(b"OpusHead") + 9], 1)
+                    self.assertEqual(decode.ogg.read(data), decode.ogg.read_vector(VECTOR) * count)
+                else:
+                    self.assertEqual(data, VECTOR)
+                seen.append(name)
+                return {"realtime": 200, "cpu": 5, "memory": 9}
+            return run
+        sides = ["wmedia", "libopus", "ffmpeg"]
+        with (patch.object(decode, "SIDES", {name: sample(name) for name in sides}),
+              patch.object(decode, "LONG", 1), patch.object(decode, "check", return_value=True),
+              patch.object(decode.threads, "clock"), patch.object(decode, "sound", return_value=(1920, 48000, 1)),
+              patch.object(decode.opus_reference, "prepare", return_value=version() | {"libopus": "libopus 1"}),
+              patch.object(decode.process, "machine", return_value="cpu"), patch.object(decode.cpu_load, "host"),
+              patch.object(decode.cpu_load, "alone", lambda _, run: run()), redirect_stdout(StringIO())):
+            self.assertTrue(decode.speed(args, {"a": self.row}))
+            self.assertTrue(decode.report(args, None))
+        self.assertEqual(seen, sides + sides[1:] + sides[:1] + sides[2:] + sides[:2])
+        args.channels = 2
+        self.assertRaisesRegex(ValueError, "no matching dual", decode.report, args, None)
 
     def test_aac_has_limits_for_each_kind_of_stream(self):
         self.args.format = "aac"

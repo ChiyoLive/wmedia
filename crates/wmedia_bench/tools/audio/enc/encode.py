@@ -1,4 +1,4 @@
-"""Check sound encoders, time them against FFmpeg and follow the results. See the bench README."""
+"""Check sound encoders and track their speed against libopus or FFmpeg."""
 import argparse
 import array
 from collections import defaultdict
@@ -18,9 +18,11 @@ import _common  # noqa: F401
 import corpus
 from corpus_manifest import SAMPLE_RATE
 import driver
+import dual
 import selection
 import cpu_load
 import ogg
+import opus_reference
 import process
 import records
 import threads
@@ -124,12 +126,16 @@ def inputs(args, folder):
 
 
 def ours(args, source, bitrate, *rest):
-    return [args.bin, "enc", args.format, "run", source, "--bitrate", bitrate, *rest]
+    options = (["--application", "low-delay", "--channels", 2, "--frame-ms", 20,
+                "--rate-control", "constrained", "--complexity", 10] if getattr(args, "control", None) else [])
+    return [args.bin, "enc", args.format, "run", source, "--bitrate", bitrate, *options, *rest]
 
 
 def theirs(args, source, bitrate, *rest):
+    options = (["-application", "lowdelay", "-frame_duration", 20, "-vbr", "constrained", "-compression_level", 10]
+               if args.reference == "both" else [])
     return ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-y", "-threads", 1, "-f", "f32le", "-ar", RATE, "-ac", 2,
-            "-i", source, "-c:a", args.encoder, "-b:a", bitrate, "-threads", 1, *rest]
+            "-i", source, "-c:a", args.encoder, "-b:a", bitrate, "-threads", 1, *options, *rest]
 
 
 def coded(args, side, source, bitrate, folder):
@@ -161,11 +167,20 @@ def problem(args, source, bitrate, folder):
     """Return what is wrong with our stream, or nothing."""
     form = FORMATS[args.format]
     try:
-        _, decoded = coded(args, records.OURS, source, bitrate, folder)
+        if getattr(args, "control", None):
+            # For the native speed comparison check the raw packets and final ranges directly.
+            stream = folder / f"{source.name}.{bitrate}.opus"
+            run(*ours(args, source.path, bitrate, "--output", stream))
+            result = process.values(run(*args.control, "dec", stream, 2, 1).stdout)
+            samples = int(result["samples"])
+            stream.unlink()
+        else:
+            _, decoded = coded(args, records.OURS, source, bitrate, folder)
+            samples = decoded.stat().st_size // FRAME
+            decoded.unlink()
     except ValueError as e:
         return str(e)
-    more = (decoded.stat().st_size - source.path.stat().st_size) // FRAME - form.priming
-    decoded.unlink()
+    more = samples - source.path.stat().st_size // FRAME - form.priming
     # The last packet is filled up with silence.
     return "" if 0 <= more < form.frame else f"{source.name} at {bitrate} decodes to {more} samples more than the input"
 
@@ -183,13 +198,21 @@ def run_wmedia(args, source, seconds):
         _, cpu, memory = process.timed(ours(args, source, args.bitrate[0]), log)
         log.seek(0)
         result = process.values(log.read())
+    if args.reference != "ffmpeg":
+        if int(result["lookahead"]) != 120:
+            raise ValueError("unexpected Opus lookahead")
+        return opus_reference.metrics(result | {"samples": source.stat().st_size // FRAME}, seconds, cpu, memory,
+                                      encode=True)
     # Next to a fast codec, reading the file would count too much.
     spent = float(result["codec_seconds" if args.format == "opus" else "seconds"])
     return {"realtime": seconds / spent, "cpu": cpu * 1000 / seconds, "memory": memory}
 
 
 def run_ffmpeg(args, source, seconds):
-    cmd = theirs(args, source, args.bitrate[0], "-benchmark", "-f", "null", "-")
+    # The named thread excludes muxing. Keep the packets for a count and actual payload rate.
+    output = source.with_suffix(".ogg")
+    container = ["ogg", output] if args.reference == "both" else ["null", "-"]
+    cmd = theirs(args, source, args.bitrate[0], "-benchmark", "-f", *container)
     with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
         if args.format == "opus":
             spent, cpu, memory = threads.timed(cmd, log, f"enc0:0:{args.encoder}")
@@ -198,6 +221,14 @@ def run_ffmpeg(args, source, seconds):
             log.seek(0)
             # Like the time of our driver, this leaves out starting the process.
             spent = float(re.search(r"\brtime=([0-9.]+)", log.read())[1])
+    if args.reference == "both":
+        packets = ogg.read(output.read_bytes())
+        output.unlink()
+        if any(ogg.samples(packet) != 960 for packet in packets):
+            raise ValueError("FFmpeg used a different Opus packet duration")
+        return opus_reference.metrics(dict(samples=round(seconds * RATE), packets=len(packets),
+                                           bytes=sum(map(len, packets)), codec_seconds=spent),
+                                      seconds, cpu, memory, encode=True)
     return {"realtime": seconds / spent, "cpu": cpu * 1000 / seconds, "memory": memory}
 
 
@@ -213,11 +244,27 @@ def lengths(args, seconds):
 
 
 def speed(args, folder):
-    version = records.versions(args)
+    version = opus_reference.prepare(args)
+    if args.format == "opus" and args.reference != "libopus":
+        threads.clock()
     found = inputs(args, folder)
-    name_list = "+".join(source.name for source in found)
     if not check(args, found, folder):
         raise ValueError("a wrong encoder has no speed")
+    if args.reference == "both":
+        rows = []
+        for source in found:
+            rows.extend(speed_point(args, folder, [source], version))
+            print(f"{source.name} complete", flush=True)
+        return dual.finish(args, RECORDS, rows, "libopus")
+    rows = speed_point(args, folder, found, version)
+    if args.save:
+        RECORDS.append(args.results, rows)
+    print(speed_table(rows))
+    return True
+
+
+def speed_point(args, folder, found, version):
+    name_list = "+".join(source.name for source in found)
     data = b"".join(source.path.read_bytes() for source in found)
     sha = hashlib.sha256(data).hexdigest()
     runs = []
@@ -231,7 +278,12 @@ def speed(args, folder):
 
     def side(measure):
         return lambda: [cpu_load.alone(cpu, lambda r=r: measure(args, *r)) for r in runs]
-    samples = records.alternate({name: side(measure) for name, measure in SIDES.items()}, args.rounds)
+    controls = {records.OURS: SIDES[records.OURS] if args.reference == "ffmpeg" else run_wmedia}
+    if args.reference != "ffmpeg":
+        controls["libopus"] = opus_reference.encode
+    if args.reference != "libopus":
+        controls["ffmpeg"] = SIDES["ffmpeg"]
+    samples = dual.trials({name: side(measure) for name, measure in controls.items()}, args.rounds)
     rows = []
     for name, taken in samples.items():
         result, *longer = map(records.middle, zip(*taken, strict=True))
@@ -240,21 +292,23 @@ def speed(args, folder):
             result = records.difference(result, *longer, [seconds for _, seconds in runs], speed="realtime")
         rows += RECORDS.rows(args, version, result, encoder=name, input_id=name_list, input_sha256=sha,
                              bitrate=str(args.bitrate[0]),
-                             protocol=f"{args.format}/{args.encoder}/stereo/{RATE}/x{count}")
-    if args.save:
-        RECORDS.append(args.results, rows)
-    print(speed_table(rows))
-    return True
+                             protocol=opus_reference.protocol(args, args.encoder, "stereo", RATE, count))
+    return rows
 
 
 def speed_table(rows):
-    lines = ["| Input | Target | Times real time, wmedia / FFmpeg | Ratio | CPU ms per second of sound | Memory MiB |",
-             "|---|---:|---:|---:|---:|---:|"]
+    reference = opus_reference.label(rows)
+    direct = opus_reference.direct(rows)
+    lines = [f"| Input | Target | Times real time, wmedia / {reference} | Ratio | CPU ms per second of sound | Memory MiB |"
+             + (" Payload kbit/s |" if direct else ""), "|---|---:|---:|---:|---:|---:|" + ("---:|" if direct else "")]
     for key, (own, other) in RECORDS.points(rows).items():
         point = RECORDS.names(key)
+        ratio = own["realtime"] / other["realtime"]
+        relative = f"{ratio:.1%}" if direct else f"{ratio:.0%}"
         lines.append(f"| {point['input_id']} | {int(point['bitrate']) // 1000} "
-                     f"| {own['realtime']:.0f} / {other['realtime']:.0f} | {own['realtime'] / other['realtime']:.0%} "
-                     f"| {own['cpu']:.1f} / {other['cpu']:.1f} | {own['memory']:.0f} / {other['memory']:.0f} |")
+                     f"| {own['realtime']:.0f} / {other['realtime']:.0f} | {relative} "
+                     f"| {own['cpu']:.1f} / {other['cpu']:.1f} | {own['memory']:.0f} / {other['memory']:.0f} |"
+                     + (f" {own['kbps']:.2f} / {other['kbps']:.2f} |" if direct else ""))
     return "\n".join(lines)
 
 
@@ -345,21 +399,38 @@ def report(args):
     rows = [row for row in RECORDS.read(args.results) if selected(row)]
     if not rows:
         raise ValueError("no matching records on this machine")
-    ok = True
+    dual_speed = args.reference == "both" and any(opus_reference.matches(args, row) for row in rows)
+    if args.reference == "both" and not dual_speed and args.require_target:
+        raise ValueError("no matching dual records on this machine")
+    ok, shown = True, False
+    if dual_speed:
+        print("## Speed\n")
+        ok = dual.report(args, RECORDS, "libopus", lambda r: selected(r) and opus_reference.matches(args, r), names)
+        shown = True
     for title, table, speed_only, rest in (
-            ("Speed", speed_table, True, {}),
+            ("Speed", speed_table, True, {"limit": opus_reference.limit(args)}),
             ("Noise-to-mask ratios in dB, lower is better", noise_table, False,
              {"changes": noisier, "limit": f"increases of more than {WORSE} dB"})):
+        if speed_only and args.reference == "both":
+            continue
         def wanted(row, speed=speed_only):
-            return selected(row) and (row["metric"] in ("realtime", "cpu", "memory")) == speed
+            is_speed = (row["metric"] in ("realtime", "cpu", "memory")
+                        or row.get("protocol", "").startswith(("opus/direct/", "opus/both/")))
+            return selected(row) and is_speed == speed and (not speed or opus_reference.matches(args, row))
         if any(map(wanted, rows)):
+            shown = True
             print(f"## {title}\n")
             ok &= RECORDS.report(args.results, machine, wanted, table, "{input_id} at {bitrate}".format_map, **rest)
             print()
+    if not shown:
+        raise ValueError(f"no matching records for {args.reference} on this machine")
     return ok
 
 
 def perform(args):
+    opus_reference.validate(args)
+    if args.action == "speed" and args.reference != "ffmpeg" and args.encoder:
+        raise ValueError("--encoder selects an FFmpeg encoder. Use --reference ffmpeg")
     if args.file and (args.input or args.split or args.save or args.action == "report"):
         raise ValueError("--file is for standalone local trials only")
     if "synthetic" in (args.input or ()) and (args.split or len(args.input) != 1):
@@ -368,8 +439,8 @@ def perform(args):
     args.encoder = args.encoder or reference
     if args.save and args.encoder != reference:
         raise ValueError(f"use {reference} of FFmpeg to save records")
-    if args.csv and args.action != "quality":
-        raise ValueError("--csv applies to quality only")
+    if args.csv and args.action != "quality" and args.reference != "both":
+        raise ValueError("--csv applies to quality and dual speed only")
     if args.csv and (args.csv.exists() or (args.save and args.csv.resolve() == args.results.resolve())):
         raise ValueError("choose a new --csv path separate from the history")
     if args.jobs < 1 or (args.bitrate and min(args.bitrate) < 1):
@@ -392,11 +463,12 @@ def perform(args):
 def main(argv, prog, form):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     driver.options(parser, quality=True, raw=True)
+    opus_reference.options(parser, form)
     parser.set_defaults(format=form)
     parser.add_argument("--file", type=Path, action="append", help="first 30 seconds of a local file, repeatable")
     parser.add_argument("--bitrate", type=int, action="append", help="bits/s, repeatable except for speed")
     parser.add_argument("--encoder", help=f"encoder of FFmpeg, by default {FORMATS[form].reference}")
     parser.add_argument("--ear", type=Path, default=process.binary("examples/audio_quality"))
     parser.add_argument("--jobs", type=int, default=max(1, process.available_cpus() // 2))
-    parser.add_argument("--csv", type=Path, help="write the quality measurements here")
+    parser.add_argument("--csv", type=Path, help="write a new local CSV for quality or dual speed")
     driver.run(parser, RESULTS, perform, argv)

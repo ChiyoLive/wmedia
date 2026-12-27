@@ -91,7 +91,7 @@ python3 crates/wmedia_bench/tools/bench.py video dec vp9 check --set conformance
 
 ## Speed
 
-On a Ryzen 7 3700X the decoders reach 68% to 77% of the speed of FFmpeg's own decoders with one thread. With eight threads it is about 80% for VP8 and 90% to 145% for VP9. The goal is 90%. The notes on [VP8](../wmedia_bench/research/video/dec/vp8.md) and [VP9](../wmedia_bench/research/video/dec/vp9.md#software) have the numbers and tell where the time goes. VP9 with 10 bits has not been measured.
+For each stream and thread count the [speed target](../wmedia_bench/README.md#dual-speed-comparisons) is at least 90% of both libvpx and FFmpeg's built-in decoder on the same host. The notes on [VP8](../wmedia_bench/research/video/dec/vp8.md#speed) and [VP9](../wmedia_bench/research/video/dec/vp9.md#software) compare 1, 4 and 8 threads on x86-64 and Arm and keep the earlier Windows estimates. The speed streams are 8-bit. VP9 with 10 bits has correctness tests only.
 
 ## Source
 

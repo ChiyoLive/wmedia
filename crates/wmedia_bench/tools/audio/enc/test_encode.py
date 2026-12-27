@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import encode
 import ogg
-from record_fixtures import archive, version
+from record_fixtures import archive, native_identity, version
 
 NOISE = dict(zip(encode.NOISE, (-1.5, -2., -3., 0.5, -4., -5.), strict=True))
 
@@ -22,6 +22,7 @@ class EncodeTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
         self.args = SimpleNamespace(bin="wmedia_bench", ear="audio_quality", encoder="aac", format="aac", bitrate=[128_000], jobs=1,
+                                    reference="ffmpeg", channels=2,
                                     rounds=3, save=False, input=None, split=None, machine="cpu", csv=None, results=self.folder / "results.csv")
 
     def fake(self, stderr="", more=1024, delay=1024):
@@ -138,6 +139,58 @@ class EncodeTests(unittest.TestCase):
         self.assertIn("clip at 128000: typical rose from -1.9 dB at 2 to -1.79 dB", text)
         self.record("4", bitrate="96000", typical=9)
         self.assertTrue(self.report()[0], "another target says nothing")
+
+    def test_direct_speed_keeps_payload_separate_from_quality_and_ffmpeg(self):
+        args = self.args
+        args.format, args.encoder, args.reference = "opus", "libopus", "libopus"
+        args.identity, args.save = "libopus 1@hash/helper=test", True
+        values = {"realtime": 100., "cpu": 10., "memory": 20., "kbps": 96.4}
+        with (patch.object(encode, "inputs", lambda *_: [self.clip()]),
+              patch.object(encode, "check", return_value=True),
+              patch.object(encode.opus_reference, "prepare", return_value=version() | {"libopus": "libopus 1"}),
+              patch.object(encode.opus_reference, "encode", return_value=values) as control,
+              patch.object(encode, "run_wmedia", return_value=values),
+              patch.object(encode, "LONG", 1), patch.object(encode.process, "machine", return_value="cpu"),
+              patch.object(encode.cpu_load, "host"), patch.object(encode.cpu_load, "alone", lambda _, r: r()),
+              redirect_stdout(StringIO())):
+            encode.speed(args, self.folder)
+            self.assertEqual(control.call_count, args.rounds)
+        ok, text = self.report()
+        self.assertTrue(ok)
+        self.assertIn("direct libopus", text)
+        self.assertIn("96.40 / 96.40", text)
+        self.assertNotIn("Noise-to-mask", text)
+        args.reference = "ffmpeg"
+        with self.assertRaisesRegex(ValueError, "no matching records"):
+            self.report()
+
+    def test_dual_speed_separates_inputs_and_does_not_treat_payload_as_quality(self):
+        args = self.args
+        args.format, args.encoder, args.reference = "opus", "libopus", "both"
+        args.identity, args.save, args.require_target = native_identity("libopus 1"), True, True
+        args.bitrate = [96000]
+        command = encode.theirs(args, Path("audio"), 96000)
+        for key, value in (("-application", "lowdelay"), ("-vbr", "constrained"), ("-frame_duration", 20),
+                           ("-compression_level", 10)):
+            self.assertEqual(command[command.index(key) + 1], value)
+        values = {"realtime": 100., "cpu": 10., "memory": 20., "kbps": 96.4}
+        with (patch.object(encode, "inputs", return_value=[self.clip("one"), self.clip("two")]),
+              patch.object(encode, "check", return_value=True),
+              patch.object(encode.opus_reference, "prepare", return_value=version() | {"libopus": "libopus 1"}),
+              patch.object(encode.opus_reference, "encode", return_value=values),
+              patch.object(encode, "SIDES", {"ffmpeg": lambda *_: values}),
+              patch.object(encode, "run_wmedia", return_value=values) as candidate,
+              patch.object(encode, "LONG", 1), patch.object(encode.process, "machine", return_value="cpu"),
+              patch.object(encode.cpu_load, "host"), patch.object(encode.cpu_load, "alone", lambda _, r: r()),
+              redirect_stdout(StringIO())):
+            self.assertTrue(encode.speed(args, self.folder))
+            self.assertEqual(candidate.call_count, 2 * args.rounds)
+        ok, text = self.report()
+        self.assertTrue(ok)
+        self.assertIn("2 of 2 points reached", text)
+        self.assertNotIn("Noise-to-mask", text)
+        self.assertNotIn("one+two", text)
+        self.assertIn("96.40 / 96.40 / 96.40", text)
 
     def test_table_keeps_encoders_and_targets_apart(self):
         self.record("1", "a", typical=-4)

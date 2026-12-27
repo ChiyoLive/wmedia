@@ -1,4 +1,4 @@
-"""Check sound decoders, time them against FFmpeg and follow the results. See the bench README."""
+"""Check sound decoders and track their speed against libopus or FFmpeg."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import math
@@ -12,7 +12,9 @@ import _common  # noqa: F401
 import aac
 import cpu_load
 import driver
+import dual
 import ogg
+import opus_reference
 import process
 import records
 import selection
@@ -104,17 +106,22 @@ def check(args, rows):
     return not bad
 
 
-def container(form, data, count, path):
+def container(form, data, count, path, channels=2):
     """Write a file that FFmpeg reads, with the stream so many times."""
     if form == "opus":
-        path.write_bytes(ogg.write(ogg.read_vector(data) * count))
+        path.write_bytes(ogg.write(ogg.read_vector(data) * count, channels))
     else:
         path.write_bytes(aac.matroska(aac.unpack(data), count))
 
 
+def trial(args, stream, count):
+    channels = ["--channels", args.channels] if args.format == "opus" else []
+    return wmedia(args, "run", stream, "--times", count, *channels)
+
+
 def sound(args, row):
     """Samples per channel, sample rate and channels. The stream does not tell before all of it is decoded."""
-    done = subprocess.run(wmedia(args, "run", streams.stream_path(row, args.root)), check=True, capture_output=True,
+    done = subprocess.run(trial(args, streams.stream_path(row, args.root), 1), check=True, capture_output=True,
                           text=True)
     result = process.values(done.stderr)
     return tuple(int(result[key]) for key in ("samples", "sample_rate", "channels"))
@@ -122,7 +129,7 @@ def sound(args, row):
 
 def run_wmedia(args, stream, count, seconds):
     with tempfile.TemporaryFile("w+", encoding="utf-8") as log:
-        _, cpu, memory = process.timed(wmedia(args, "run", stream, "--times", count), log)
+        _, cpu, memory = process.timed(trial(args, stream, count), log)
         log.seek(0)
         result = process.values(log.read())
     if int(result["samples"]) != round(seconds * int(result["sample_rate"])):
@@ -132,73 +139,99 @@ def run_wmedia(args, stream, count, seconds):
 
 def run_ffmpeg(args, stream, _, seconds):
     codec = REFERENCE[args.format]
-    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-stats", "-threads", 1, "-c:a", codec, "-i", stream,
+    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-stats", "-xerror", "-threads", 1, "-c:a", codec, "-i", stream,
            "-c:a", "pcm_f32le", "-f", "null", "-"]
     with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
         spent, cpu, memory = threads.timed(cmd, log, f"dec0:0:{codec}")
         log.seek(0)
-        times = re.findall(r"\btime=(\d+):(\d+):([0-9.]+)", log.read())
+        text = log.read()
+        times = re.findall(r"\btime=(\d+):(\d+):([0-9.]+)", text)
+    if args.reference == "both":
+        layout = "mono" if args.channels == 1 else "stereo"
+        if not re.search(rf"Audio: pcm_f32le, 48000 Hz, {layout}\b", text):
+            raise ValueError(f"FFmpeg did not return {layout} samples")
     hours, minutes, rest = map(float, times[-1]) if times else (0, 0, 0)
     if abs(hours * 3600 + minutes * 60 + rest - seconds) > 0.1:
         raise ValueError(f"FFmpeg did not decode {seconds:.1f} seconds")
     return {"realtime": seconds / spent, "cpu": cpu * 1000 / seconds, "memory": memory}
 
 
-SIDES = {records.OURS: run_wmedia, "ffmpeg": run_ffmpeg}
+SIDES = {records.OURS: run_wmedia, "ffmpeg": run_ffmpeg, "libopus": opus_reference.decode}
 
 
 def speed(args, rows):
-    version = records.versions(args)
-    threads.clock()  # Fails early where a thread cannot be timed.
+    version = opus_reference.prepare(args)
+    if args.reference != "libopus":
+        threads.clock()  # Fails early where a thread cannot be timed.
     if not check(args, rows):
         raise ValueError("a wrong decoder has no speed")
     cpu = cpu_load.host()
     measured = []
     for name, row in rows.items():
         samples, rate, channels = sound(args, row)
+        if args.format == "opus" and (samples, rate, channels) != (int(row["frames"]), 48_000, args.channels):
+            raise ValueError(f"{name}: unexpected Opus sample count, rate or channels")
         count = math.ceil(LONG * rate / samples)
         seconds = samples * count / rate
         with tempfile.TemporaryDirectory() as folder:
-            ours, other = streams.stream_path(row, args.root), Path(folder) / "stream"
-            container(args.format, ours.read_bytes(), count, other)
-            sides = {side: lambda run=run, stream=stream, count=count, seconds=seconds:
+            ours = streams.stream_path(row, args.root)
+            paths = {records.OURS: ours}
+            if args.reference != "ffmpeg":
+                paths["libopus"] = ours
+            if args.reference != "libopus":
+                other = Path(folder) / "stream"
+                container(args.format, ours.read_bytes(), count, other, args.channels)
+                paths["ffmpeg"] = other
+            sides = {side: lambda run=SIDES[side], stream=stream, count=count, seconds=seconds:
                      cpu_load.alone(cpu, lambda: run(args, stream, count, seconds))
-                     for side, run, stream in ((records.OURS, SIDES[records.OURS], ours), ("ffmpeg", SIDES["ffmpeg"], other))}
-            measured_sides = records.alternate(sides, args.rounds)
+                     for side, stream in paths.items()}
+            measured_sides = dual.trials(sides, args.rounds)
         point = []
         layout = {1: "mono", 2: "stereo"}.get(channels, f"{channels}ch")
         for side, runs in measured_sides.items():
             point += RECORDS.rows(args, version, records.middle(runs), decoder=side, stream_id=name,
                                   stream_sha256=row["stream_sha256"],
-                                  protocol=f"{args.format}/{REFERENCE[args.format]}/{layout}/{rate}/x{count}")
+                                  protocol=opus_reference.protocol(args, REFERENCE[args.format], layout, rate, count))
         # What is done stays if another program disturbs the rest.
-        if args.save:
+        if args.save and args.reference != "both":
             RECORDS.append(args.results, point)
         measured += point
+        print(f"{name} ({layout}) complete", flush=True)
+    if args.reference == "both":
+        return dual.finish(args, RECORDS, measured, "libopus")
     print(table(measured))
     return True
 
 
 def table(rows):
-    """Markdown with our value, FFmpeg's and the ratio of the speeds."""
-    lines = ["| Stream | Times real time, wmedia / FFmpeg | Ratio | CPU ms per second of sound | Memory MiB |",
+    """Markdown with both speeds and their ratio."""
+    reference = opus_reference.label(rows)
+    lines = [f"| Stream | Times real time, wmedia / {reference} | Ratio | CPU ms per second of sound | Memory MiB |",
              "|---|---:|---:|---:|---:|"]
     ratios = []
     for key, (own, other) in RECORDS.points(rows).items():
         ratios.append(own["realtime"] / other["realtime"])
-        lines.append(f"| {RECORDS.names(key)['stream_id']} | {own['realtime']:.0f} / {other['realtime']:.0f} "
-                     f"| {ratios[-1]:.0%} | {own['cpu']:.1f} / {other['cpu']:.1f} "
+        point = RECORDS.names(key)
+        layout = f" ({point['protocol'].split('/')[2]})" if opus_reference.direct(rows) else ""
+        lines.append(f"| {point['stream_id']}{layout} | {own['realtime']:.0f} / {other['realtime']:.0f} "
+                     f"| {ratios[-1]:.1%} | {own['cpu']:.1f} / {other['cpu']:.1f} "
                      f"| {own['memory']:.0f} / {other['memory']:.0f} |")
-    return "\n".join(lines) + f"\n\nMean speed relative to FFmpeg: {geometric_mean(ratios):.0%}."
+    return ("\n".join(lines) + f"\n\nGeometric mean relative to {reference}: {geometric_mean(ratios):.1%}. "
+            f"{sum(r >= 0.9 for r in ratios)} of {len(ratios)} reached 90%.")
 
 
 def report(args, rows):
     def wanted(row):
-        return row["protocol"].split("/")[0] == args.format and (rows is None or row["stream_id"] in rows)
-    return RECORDS.report(args.results, args.machine, wanted, table, "{stream_id}".format_map)
+        return (row["protocol"].split("/")[0] == args.format and opus_reference.matches(args, row)
+                and (rows is None or row["stream_id"] in rows))
+    if args.reference == "both":
+        return dual.report(args, RECORDS, "libopus", wanted, rows)
+    return RECORDS.report(args.results, args.machine, wanted, table, "{stream_id}".format_map,
+                          limit=opus_reference.limit(args))
 
 
 def perform(args):
+    opus_reference.validate(args)
     if args.action == "report":
         return report(args, selection.stream_filter(args, codec=args.format))
     return {"check": check, "speed": speed}[args.action](args, selection.checked_streams(args, codec=args.format))
@@ -207,5 +240,6 @@ def perform(args):
 def main(argv, prog, form):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     driver.options(parser, encoded=True)
+    opus_reference.options(parser, form, decode=True)
     parser.set_defaults(format=form)
     driver.run(parser, RESULTS, perform, argv)

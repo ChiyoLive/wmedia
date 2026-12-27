@@ -127,7 +127,9 @@ flowchart TD
 | `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core |
 | `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
-| `wmedia_bench` | 对比 OpenH264、x264 和 FFmpeg 的 benchmark、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, opus, format |
+| `wmedia_bench` | 对比 OpenH264、x264、FFmpeg、libopus 和 libvpx 的性能、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, opus, format |
+
+Opus 编解码和 VP8、VP9 软件解码采用[双基准测速](crates/wmedia_bench/README.md#dual-speed-comparisons)。同一台机器上，每个输入和配置的吞吐量中位数都要分别达到原生库和 FFmpeg 的 90%。少一侧对照就记为不完整。测试台在独立缓存中构建锁定版本的原生库，通过独立进程运行对照。产品 crate 不依赖这些对照实现。
 
 [第三方测试 crate](tests/external_codec) 只依赖 core。[互操作测试](crates/wmedia_format/tests/interop.rs) 用同一个第三方映射写入并读回 MP4 与 fMP4 样本，另测重试、配置切换与快照共享。[录制测试](crates/wmedia_format/tests/recording.rs) 用真实 H.264 与预制 AAC-LC 验证 §11.2 的中途起录、取消、音频偏移、配置拒绝与停止，覆盖 fMP4 尾部截断后仅保留完整分片的场景。
 
@@ -537,7 +539,7 @@ enc.request_idr();
 - 编解码均采用 48 kHz，支持单、双声道。原构造函数保留 20 ms 的 CELT 包和 120 个采样的延迟。语音和通用音频配置的延迟为 312 个采样，支持 SILK、Hybrid 和 CELT。会话可调整包时长、码率、预计丢包率、带内纠错和静音抑制。调用方控制播放时机，按采样数报告丢包。
 - AAC：自研纯 Rust 的 AAC-LC 编码器，支持 44.1 和 48 kHz、单声道和立体声，各平台使用同一个编码器。数值表和心理声学模型参考 libxaac。
 - AAC 解码器同样自研，因为 Symphonia 不支持 HE-AAC。支持最多八个声道的 AAC-LC。默认不编译 SBR 和参数立体声解码器，可通过 `he-aac` 启用 HE-AAC v1、v2。两种构建都能读取流描述，测试按 ISO 一致性码流的误差上限检查解码结果。HE-AAC 的工具参考 libxaac。另有一个函数把多声道混成立体声。
-- 两个编码器的速度和音质，以及两个解码器的速度，都在 benchmark 中持续跟踪。对照是 FFmpeg 自带的 AAC 编解码器和 FFmpeg 调用的 libopus。
+- 持续跟踪两个编码器的速度和音质，以及两个解码器的速度。AAC 对照 FFmpeg 自带的编解码器。Opus 测速同时对照直接调用的锁定版 libopus 和 FFmpeg 的 libopus 编解码线程。互通检查和编码音质评测继续使用 FFmpeg。
 
 ### 8.3 `wmedia_hw`
 
@@ -583,7 +585,7 @@ enc.request_idr();
 | libxaac（Ittiam） | Apache-2.0 | 2026-10 | AAC-LC 数值表、心理声学、长短块切换、TNS；解码用的 SBR 和参数立体声 |
 | libavc（Ittiam） | Apache-2.0 | 2026-12 | H.264 解码，含 B 帧、CABAC 和 High Profile |
 | libhevc（Ittiam） | Apache-2.0 | 2026-12 | 硬件解码所需的 HEVC 头解析和参考帧管理 |
-| libvpx | BSD-3-Clause | 2026-12 | VP8 和 VP9 解码，部分代码由此移植。用它的测试码流检查解码器 |
+| libvpx | BSD-3-Clause | 1.17.0 | VP8 和 VP9 解码，部分代码由此移植。使用它的测试码流检查解码器，并直接调用原生解码器做速度对照 |
 | libaom | BSD-2-Clause | 2026-12 | 用它的测试码流检查 AV1 解码器 |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM 解封装 |
 | nv-codec-headers | MIT（见各头文件） | 13.1.15.0 / 2026-12 | NVENC 接口定义，翻译成 Rust |

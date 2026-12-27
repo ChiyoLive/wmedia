@@ -81,6 +81,33 @@ class DecodeTests(unittest.TestCase):
                 self.assertEqual(row["path"].read_bytes(), data + more * (decode.REPEAT - 1))
                 self.assertEqual(row["frames"], str(4 * decode.REPEAT))
 
+    def test_dual_ivf_repetition_preserves_packets_and_rewrites_timestamps(self):
+        self.args.reference = "both"
+        header = b"DKIF\0\0\x20\0VP90" + bytes(20)
+        packet = (3).to_bytes(4, "little") + bytes(8) + b"abc"
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "stream"
+            path.write_bytes(header + packet * 2)
+            row = ROW | {"codec": "vp9", "path": path, "frames": "1"}
+            result = decode.repeated(self.args, row, tmp)
+            data = result["path"].read_bytes()
+            self.assertEqual(int.from_bytes(data[24:28], "little"), 2 * decode.REPEAT)
+            self.assertEqual(int(result["frames"]), decode.REPEAT)
+            for index in range(2 * decode.REPEAT):
+                offset = 32 + 15 * index
+                self.assertEqual(data[offset + 4:offset + 12], index.to_bytes(8, "little"))
+                self.assertEqual(data[offset + 12:offset + 15], b"abc")
+            path.write_bytes(header + packet[:-1])
+            self.assertRaisesRegex(ValueError, "invalid IVF", decode.repeated, self.args, row, tmp)
+
+    def test_native_must_return_the_locked_samples_before_timing(self):
+        self.args.reference, self.args.identity = "both", "libvpx v1@digest"
+        row = ROW | {"codec": "vp8", "path": "input"}
+        with (patch.object(decode.vpx_reference, "command", child(out="bad")),
+              patch.object(decode, "run_wmedia", side_effect=AssertionError)):
+            self.assertRaisesRegex(ValueError, "wrong pictures from libvpx", decode.measure,
+                                   self.args, version(), row, 1)
+
     def test_one_thread_uses_no_pool(self):
         args = SimpleNamespace(bin="bin", root=Path(), backend="software")
         with patch.object(decode, "path_of", return_value="a.264"):

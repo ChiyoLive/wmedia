@@ -978,6 +978,9 @@ av1-1-b8-23-film_grain-50,conformance,av1,,libaom,av1-1-b8-23-film_grain-50.ivf,
 av1-1-b8-24-monochrome,conformance,av1,,libaom,av1-1-b8-24-monochrome.ivf,,BSD-2-Clause,,,
 jellyfin-av1-10m-10bit,speed,av1,,jellyfin-test,SDR/AV1/Test Jellyfin 1080p AV1 10bit 10M.mp4,,CC-BY-SA-4.0,,0,480
 jellyfin-av1-40m-4k-10bit,speed,av1,,jellyfin-test,SDR/AV1/Test Jellyfin 4K AV1 10bit 40M.mp4,,CC-BY-SA-4.0,,0,480
+freedoom-vp8,speed,vp8,,wikimedia,Freedoom_-_Short_gameplay.webm,,CC-BY-SA-4.0,,19000,480
+mini-metro-vp8,speed,vp8,,wikimedia,Mini_Metro-_Three_minutes_on_Hong_Kong.webm,,CC-BY-3.0,,83000,480
+zero-ad-vp9,speed,vp9,,wikimedia,0_A.D._-_Gameplay-Test_15052019_Full-HD.webm,,CC-BY-SA-4.0,,30000,480
 train-40m,speed,vp9,,wikimedia,RN5004.webm,,CC-BY-SA-4.0,,0,263
 manuscript-4m,speed,av1,,wikimedia,A_Rare_Glimpse_At_The_NYPL's_Sylvia_Plath_Treasures.webm,,CC-BY-3.0,,104000,480
 opus-01,conformance,opus,,opus,opus_testvectors-rfc8251.tar.gz,,unknown,testvector01.bit|testvector01.dec|testvector01m.dec,,

@@ -1,4 +1,5 @@
 """Keep other programs out of timings on macOS, Windows and Linux."""
+from collections import deque
 import csv
 import ctypes
 import os
@@ -126,19 +127,35 @@ def host():
     return WindowsCpu() if os.name == "nt" else MacCpu()
 
 
+def idle(cpu, limit, retry):
+    """A desktop may have frequent short bursts. Look for a full quiet second between them."""
+    if isinstance(cpu, MacCpu):
+        if retry:
+            time.sleep(10)
+        samples = deque([cpu.read()], maxlen=11)
+        for sample in range(1, 6001):
+            time.sleep(.1)
+            samples.append(cpu.read())
+            if len(samples) == 11 and cpu.background(samples[0], samples[-1]) <= limit:
+                return
+            if sample % 600 == 0:
+                print(f"Waiting for a quiet second (at most {limit:.2f} other cores)", file=sys.stderr, flush=True)
+    else:
+        for _ in range(600):
+            start = cpu.read()
+            # A build has short breaks. After a disturbed run, wait for its end.
+            time.sleep(10 if retry else 1)
+            if cpu.background(start, cpu.read()) <= limit:
+                return
+    raise BusyHost("other programs keep the processor busy, so no speed is reliable")
+
+
 def alone(cpu, run):
     """The result of `run` while other programs are quiet. Repeats it without looking at the result."""
     # The limits are for eight cores.
     scale = cpu.cores / 8
     for attempt in range(10):
-        for _ in range(600):
-            start = cpu.read()
-            # A build has short breaks. After a disturbed run, wait for its end.
-            time.sleep(10 if attempt else 1)
-            if cpu.background(start, cpu.read()) <= PREFLIGHT_LIMIT * scale:
-                break
-        else:
-            raise BusyHost("other programs keep the processor busy, so no speed is reliable")
+        idle(cpu, PREFLIGHT_LIMIT * scale, attempt > 0)
         start = cpu.read()
         result = run()
         used = cpu.background(start, cpu.read())

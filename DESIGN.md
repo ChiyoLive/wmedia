@@ -127,7 +127,9 @@ flowchart TD
 | `wmedia_opus` | Opus stream descriptions, packet framing and optional SILK, Hybrid and CELT sessions | core |
 | `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | Feature-gated facade | core, other components optional |
-| `wmedia_bench` | Benchmark, quality and conformance harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, opus, format |
+| `wmedia_bench` | Private benchmark, quality and conformance harness against OpenH264, x264, FFmpeg, libopus and libvpx | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, opus, format |
+
+For Opus encoding and decoding and software VP8 and VP9 decoding, the [speed target](crates/wmedia_bench/README.md#dual-speed-comparisons) applies to two controls on the same machine. Each input and setting must reach at least 90% of both the native library's median throughput and FFmpeg's. A missing control leaves the point incomplete. The harness builds pinned native libraries in a private cache and invokes separate programs. Product crates have no dependency on these controls.
 
 The [downstream test crate](tests/external_codec) depends only on core. The [interoperability test](crates/wmedia_format/tests/interop.rs) uses the same external mapping to write and read MP4 and fMP4 samples and checks retries, configuration changes and shared snapshots. The [recording test](crates/wmedia_format/tests/recording.rs) uses real H.264 and prepared AAC-LC for late joins, cancellation, audio offsets, configuration rejection and independent stopping (§11.2). It also checks playback of complete fragments after truncation.
 
@@ -537,7 +539,7 @@ The index is written at the end, so an interrupted recording has none. For a rec
 - Both directions use mono or stereo at 48 kHz. The existing constructor keeps 20 ms CELT packets and 120 samples of delay. Configurable speech and audio use 312 samples of delay and support SILK, Hybrid and CELT. Packet duration, bitrate, loss estimates, in-band FEC and DTX are session settings. The caller controls playout and reports gaps in samples.
 - AAC: a pure Rust AAC-LC encoder for 44.1 and 48 kHz, mono and stereo, is the same encoder on every platform. libxaac is the reference for tables and the psychoacoustic model.
 - The AAC decoder is our own as well, because Symphonia has no HE-AAC. It decodes AAC-LC with up to eight channels. The optional `he-aac` feature adds HE-AAC v1 and v2. The default build omits the SBR and parametric stereo decoder. Both builds read stream descriptions and check decoded audio against the ISO conformance limits in tests. libxaac is the reference for the HE-AAC tools. A separate function mixes surround sound to stereo.
-- Track the speed and sound quality of both encoders and the speed of both decoders in the benchmarks. FFmpeg with its own AAC codec and with libopus serves as the control.
+- Track the speed and sound quality of both encoders and the speed of both decoders. Use FFmpeg's native AAC codec for AAC. For Opus speed, compare direct calls to the pinned libopus and FFmpeg's libopus codec thread. Keep FFmpeg for interoperability checks and encoder quality.
 
 ### 8.3 `wmedia_hw`
 
@@ -583,7 +585,7 @@ The index is written at the end, so an interrupted recording has none. For a rec
 | libxaac (Ittiam) | Apache-2.0 | 2026-10 | AAC-LC tables, psychoacoustics, block switching, TNS; SBR and parametric stereo for decoding |
 | libavc (Ittiam) | Apache-2.0 | 2026-12 | H.264 decoding with B pictures, CABAC and High profile |
 | libhevc (Ittiam) | Apache-2.0 | 2026-12 | HEVC headers and reference management for hardware decoding |
-| libvpx | BSD-3-Clause | 2026-12 | VP8 and VP9 decoding, ported in part. Its test streams check the decoders |
+| libvpx | BSD-3-Clause | 1.17.0 | VP8 and VP9 decoding, ported in part. Its streams check the decoders. The benchmark also times its native decoders |
 | libaom | BSD-2-Clause | 2026-12 | Its test streams check the AV1 decoder |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM demuxing |
 | nv-codec-headers | MIT (per header) | 13.1.15.0 / 2026-12 | NVENC API definitions, translated to Rust |
