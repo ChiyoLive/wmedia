@@ -719,6 +719,7 @@ dependencies = [
  "wmedia_core",
  "wmedia_format",
  "wmedia_opus",
+ "wmedia_vorbis",
 ]
 
 [[package]]
@@ -792,6 +793,7 @@ dependencies = [
  "wmedia_h264_enc",
  "wmedia_h265",
  "wmedia_opus",
+ "wmedia_vorbis",
  "wmedia_vp9",
 ]
 
@@ -855,6 +857,14 @@ dependencies = [
 
 [[package]]
 name = "wmedia_scale"
+version = "0.1.0"
+dependencies = [
+ "wmedia_core",
+ "wmedia_dsp",
+]
+
+[[package]]
+name = "wmedia_vorbis"
 version = "0.1.0"
 dependencies = [
  "wmedia_core",

@@ -90,6 +90,9 @@ flowchart TD
     audiofile --> fmt
     audiofile --> audio
     audiofile --> opus["wmedia_opus"]
+    audiofile --> vorbis["wmedia_vorbis"]
+    vorbis --> dsp
+    fmt --> vorbis
     audiofile --> aac
     audiofile --> core
     facade --> back["wmedia_hw"]
@@ -127,9 +130,10 @@ flowchart TD
 | `wmedia_av1` | AV1 bitstream reading: OBUs, `av1C`, sequence and picture headers, tiles, film grain parameters, reference pictures, and the decoding process without the part that decodes pictures | core, h264 |
 | `wmedia_vpx_dec` | VP8 and VP9 software decoders with 4:2:0 chroma, VP9 also with 10 bits, and transparency from a second stream | core, dsp, vp9 |
 | `wmedia_aac` | AAC stream description: AudioSpecificConfig, profiles, channel layouts, `esds` bytes and the codec type shared by encoders, decoders and containers | core |
-| `wmedia_format` | sans-IO containers and per-reader mappings. See [supported inputs and outputs](#72-formats-in-the-first-release) | core, aac, av1, h264, h265, vp9, opus headers |
+| `wmedia_format` | sans-IO containers and per-reader mappings. See [supported inputs and outputs](#72-formats-in-the-first-release) | core, aac, av1, h264, h265, vp9, opus and vorbis headers |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
-| `wmedia_audio_file` | Selected file track decoding and sample trimming | core, format, audio, aac, opus |
+| `wmedia_vorbis` | Vorbis I modes, packet timing and optional mono and stereo synthesis | core, dsp |
+| `wmedia_audio_file` | Selected file track decoding and sample trimming | core, format, audio, aac, opus, vorbis |
 | `wmedia_audio` | AAC-LC encoder and decoder, optional HE-AAC decoder, stereo downmix; later resampling | core, aac, dsp |
 | `wmedia_opus` | Opus stream descriptions, packet framing and optional SILK, Hybrid and CELT sessions | core |
 | `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |

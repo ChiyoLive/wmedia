@@ -90,6 +90,9 @@ flowchart TD
     audiofile --> fmt
     audiofile --> audio
     audiofile --> opus["wmedia_opus"]
+    audiofile --> vorbis["wmedia_vorbis"]
+    vorbis --> dsp
+    fmt --> vorbis
     audiofile --> aac
     audiofile --> core
     facade --> back["wmedia_hw"]
@@ -127,9 +130,10 @@ flowchart TD
 | `wmedia_av1` | AV1 码流读取：OBU、`av1C`、序列头和图像头、tile、胶片颗粒参数、参考帧管理，以及除真正解码图像之外的整个解码流程 | core, h264 |
 | `wmedia_vpx_dec` | VP8 和 VP9 软件解码器，支持 4:2:0，VP9 另支持 10 位，并用第二条码流解出透明度 | core, dsp, vp9 |
 | `wmedia_aac` | AAC 流描述：AudioSpecificConfig、profile、声道布局、`esds` 字节，以及编码、解码和容器共用的 codec 类型 | core |
-| `wmedia_format` | sans-IO 容器和各实例独立的格式映射，支持范围见 §7.2 | core、aac、av1、h264、h265、vp9、opus 头部 |
+| `wmedia_format` | sans-IO 容器和各实例独立的格式映射，支持范围见 §7.2 | core、aac、av1、h264、h265、vp9、opus 和 vorbis 头部 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
-| `wmedia_audio_file` | 文件音轨解码与有效采样裁剪 | core, format, audio, aac, opus |
+| `wmedia_vorbis` | Vorbis I 包时长、模式、可选的单声道和立体声解码 | core, dsp |
+| `wmedia_audio_file` | 文件音轨解码与有效采样裁剪 | core, format, audio, aac, opus, vorbis |
 | `wmedia_audio` | AAC-LC 编解码、可选的 HE-AAC 解码、混成立体声；之后加入重采样 | core, aac, dsp |
 | `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core |
 | `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |

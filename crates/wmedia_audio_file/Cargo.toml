@@ -18,3 +18,4 @@ wmedia_audio.workspace = true
 wmedia_core.workspace = true
 wmedia_format.workspace = true
 wmedia_opus.workspace = true
+wmedia_vorbis.workspace = true

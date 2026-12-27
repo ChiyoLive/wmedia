@@ -65,16 +65,28 @@ pub struct Trim {
 
 enum Engine {
     Flac,
+    Vorbis(Box<wmedia_vorbis::Decoder>),
     Mp3(Box<mp3::Decoder>),
     Pcm(pcm::Pcm),
     Aac(Box<AacDecoder>, Vec<Speaker>),
     Opus(Box<OpusDecoder>),
 }
 
+fn vorbis_error(e: wmedia_vorbis::Error) -> Error {
+    match e {
+        wmedia_vorbis::Error::Limit(s) => Error::Limit(s),
+        wmedia_vorbis::Error::Unsupported(s) => Error::Unsupported(s),
+        _ => Error::Damaged("Vorbis packet or header"),
+    }
+}
+
 impl Engine {
     fn new(stream: &StreamDesc<Audio>) -> Result<Self> {
         let c = &stream.codec;
         match (c.codec.0, c.framing.0) {
+            ("vorbis", "vorbis/packet") => Ok(Self::Vorbis(Box::new(
+                wmedia_vorbis::Decoder::new(&c.init_data).map_err(vorbis_error)?,
+            ))),
             ("mp3", "mp3/frame") => Ok(Self::Mp3(Box::default())),
             ("flac", "flac/frame") if c.init_data.len() == 34 => Ok(Self::Flac),
             ("pcm", _) => Ok(Self::Pcm(pcm::Pcm::new(stream)?)),
@@ -100,6 +112,7 @@ impl Engine {
 
     fn decode(&mut self, packet: &Packet<Audio>, preroll: bool) -> Result<Option<PcmBlock>> {
         match self {
+            Self::Vorbis(decoder) => decoder.decode(&packet.data).map_err(vorbis_error),
             Self::Mp3(decoder) => decoder.decode(packet, preroll),
             Self::Flac => flac::decode(packet).map(Some),
             Self::Pcm(pcm) => pcm.decode(packet).map(Some),
@@ -393,7 +406,7 @@ impl Session for FileDecoder {
                 done.map_err(|_| Error::Damaged("AAC drain"))?;
             }
             Engine::Opus(d) => d.finish().map_err(|_| Error::Damaged("Opus drain"))?,
-            Engine::Pcm(_) | Engine::Flac | Engine::Mp3(_) => {}
+            Engine::Pcm(_) | Engine::Flac | Engine::Mp3(_) | Engine::Vorbis(_) => {}
         }
         self.finished = true;
         Ok(())

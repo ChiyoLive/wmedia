@@ -16,6 +16,7 @@ wmedia_h264.workspace = true
 wmedia_h265.workspace = true
 # Read OpusHead and packet lengths without linking an encoder or decoder.
 wmedia_opus = { version = "0.1.0", path = "../wmedia_opus", default-features = false }
+wmedia_vorbis = { version = "0.1.0", path = "../wmedia_vorbis", default-features = false }
 wmedia_vp9.workspace = true
 
 [dev-dependencies]

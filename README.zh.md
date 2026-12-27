@@ -10,7 +10,7 @@ wmedia 是一套 Rust 原生的音视频处理生态，以 [Apache-2.0](LICENSE)
 
 [容器读取](crates/wmedia_format/README.md#read-a-container)已支持 MP4、fMP4、QuickTime MOV、MKV、带透明通道的 WebM、MPEG-TS 和 FLV。[`MediaReader`](crates/wmedia_format/README.md#open-a-file) 可打开其中任何一种文件，报告时长和轨道，并支持跳转。应用提供指定范围的字节或连续数据块，解封装器返回带时间戳和流描述的压缩包。启用 `format` 特性即可使用 `wmedia::format::demux`。
 
-[音频文件导入](crates/wmedia_audio_file/README.md)通过 `audio_file` 特性提供。独立音频和视频文件内的音轨共用探测、选轨、定位和解码接口，返回已裁剪的分平面 PCM。
+[音频文件导入](crates/wmedia_audio_file/README.md)通过 `audio_file` 特性提供。独立音频和视频文件内的音轨共用探测、选轨、定位和解码接口，返回已裁剪的分平面 PCM。支持 WAV、FLAC、MP3、Ogg Opus、Ogg Vorbis 和 M4A/MP4 内的 AAC。
 
 P1 已提供[纯 Rust H.264 直播编码器](crates/wmedia_h264_enc/README.md)、[核心类型](crates/wmedia_core/README.md)和 [fMP4、MP4、FLV 录制](crates/wmedia_format/README.md)。[测试台](crates/wmedia_bench/README.md)分别测量全帧内和帧间编码。
 

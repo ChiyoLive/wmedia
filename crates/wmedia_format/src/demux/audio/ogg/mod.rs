@@ -20,6 +20,7 @@ struct Position {
     at: u64,
     seq: u32,
     sample: i64,
+    prev: u16,
 }
 
 struct Packet {
@@ -32,6 +33,16 @@ struct AudioStream {
     track: Track,
     clock: TimeBase,
     pre_skip: i64,
+    ident: Option<Bytes>,
+    modes: Option<wmedia_vorbis::Modes>,
+}
+
+fn vorbis_error(e: wmedia_vorbis::Error) -> Error {
+    match e {
+        wmedia_vorbis::Error::Limit(s) => Error::Limit(s),
+        wmedia_vorbis::Error::Unsupported(s) => Error::Unsupported(s),
+        _ => Error::Invalid("Vorbis packet or header"),
+    }
 }
 
 impl AudioStream {
@@ -44,6 +55,17 @@ impl AudioStream {
                 track: Track::new(1, stream),
                 clock,
                 pre_skip: head.pre_skip.into(),
+                ident: None,
+                modes: None,
+            })
+        } else if b.starts_with(b"\x01vorbis") {
+            let id = wmedia_vorbis::Identification::read(b).map_err(vorbis_error)?;
+            Ok(Self {
+                clock: TimeBase::from_sample_rate(id.media.sample_rate),
+                pre_skip: 0,
+                track: super::stream(id.media, "vorbis", "vorbis/packet", Bytes::new()),
+                ident: Some(Bytes::copy_from_slice(b)),
+                modes: None,
             })
         } else if b.starts_with(b"\x7fFLAC") {
             Err(Error::Unsupported("Ogg FLAC"))
@@ -53,7 +75,29 @@ impl AudioStream {
             Err(Error::Unsupported("Ogg codec"))
         }
     }
-    fn samples(&self, packet: &[u8]) -> Result<u32> {
+    fn setup(&mut self, setup: &[u8]) -> Result<()> {
+        let mut init = self
+            .ident
+            .take()
+            .ok_or(Error::Invalid("missing Vorbis identification"))?
+            .to_vec();
+        init.extend_from_slice(setup);
+        let id = wmedia_vorbis::Identification::read(&init[..30]).map_err(vorbis_error)?;
+        self.modes = Some(wmedia_vorbis::Modes::read(&init).map_err(vorbis_error)?);
+        self.track = super::stream(id.media, "vorbis", "vorbis/packet", init.into());
+        Ok(())
+    }
+
+    fn samples(&self, packet: &[u8], prev: &mut u16) -> Result<u32> {
+        if let Some(modes) = &self.modes {
+            let n = modes.block_size(packet).map_err(vorbis_error)?;
+            let last = std::mem::replace(prev, n);
+            return Ok(if last == 0 {
+                0
+            } else {
+                u32::from(last + n) / 4
+            });
+        }
         PacketInfo::read(packet)
             .map(|p| p.samples())
             .map_err(|_| Error::Invalid("Ogg Opus packet"))
@@ -67,6 +111,7 @@ pub(super) struct Ogg {
     end: i64,
     start: Option<Position>,
     first_audio: Option<Position>,
+    comment_done: bool,
     pos: Position,
     fragment: Vec<u8>,
     fragment_bytes: usize,
@@ -166,9 +211,23 @@ impl Ogg {
                 let end = offset + usize::from(n);
                 let b = p.data.slice(offset..end);
                 offset = end;
-                if let Some(tag) = self.part(b, n < 255, true)? {
-                    if !tag.starts_with(b"OpusTags") || i + 1 != p.laces().len() || p.granule != 0 {
-                        return Err(Error::Invalid("OpusTags").into());
+                if let Some(tag) = self.part(b, n < 255, !self.comment_done)? {
+                    if !self.comment_done {
+                        self.comment_done = true;
+                        if self.stream().ident.is_some() {
+                            if !tag.starts_with(b"\x03vorbis") {
+                                return Err(Error::Invalid("Vorbis comment").into());
+                            }
+                            continue;
+                        }
+                        if !tag.starts_with(b"OpusTags") {
+                            return Err(Error::Invalid("OpusTags").into());
+                        }
+                    } else {
+                        self.stream.as_mut().unwrap().setup(&tag)?;
+                    }
+                    if i + 1 != p.laces().len() || p.granule != 0 {
+                        return Err(Error::Invalid("Ogg last header").into());
                     }
                     self.first_audio = Some(self.pos);
                 }
@@ -186,7 +245,11 @@ impl Ogg {
             let b = p.data.slice(offset..end);
             offset = end;
             if let Some(data) = self.part(b, n < 255, false)? {
-                let count = self.stream().samples(&data)?;
+                let count = self
+                    .stream
+                    .as_ref()
+                    .unwrap()
+                    .samples(&data, &mut self.pos.prev)?;
                 self.queue.push_back(Packet {
                     data,
                     start: samples,
@@ -209,11 +272,24 @@ impl Ogg {
         }
         if self.start.is_none() {
             let mut start = self.first_audio.unwrap();
-            start.sample = (p.granule - samples).max(0);
+            start.sample = if self.stream().modes.is_some() && !p.last {
+                // A negative first Vorbis position edits the head of the first overlap.
+                let first = p.granule - samples;
+                if first < -i64::from(self.queue.get(1).map_or(0, |p| p.count)) {
+                    return Err(Error::Invalid("Vorbis initial granule").into());
+                }
+                first
+            } else {
+                (p.granule - samples).max(0)
+            };
             self.start = Some(start);
             self.pos.sample = start.sample;
             let stream = self.stream.as_mut().unwrap();
-            let valid = start.sample.checked_add(stream.pre_skip).ok_or(TIME)?;
+            let valid = start
+                .sample
+                .max(0)
+                .checked_add(stream.pre_skip)
+                .ok_or(TIME)?;
             if valid > self.end {
                 return Err(Error::Invalid("Ogg pre-skip").into());
             }
@@ -309,7 +385,12 @@ impl Container for Ogg {
             .ok_or(TIME)?
             .ticks;
         // RFC 7845 §4.6 requires at least 3840 decoded samples before q.
-        let t = q.saturating_sub(3840);
+        // A Vorbis seek must include at least one complete preceding block.
+        let t = q.saturating_sub(if self.stream().modes.is_some() {
+            8192
+        } else {
+            3840
+        });
         let i = self.index.partition_point(|p| p.sample <= t);
         let pos = if i > 0 {
             self.index[i - 1]
