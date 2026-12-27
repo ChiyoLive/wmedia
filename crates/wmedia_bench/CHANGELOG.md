@@ -4,6 +4,8 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## Unreleased
 
+- AAC decoding defaults to LC. Build `wmedia_bench` with `--features he-aac` for the full AAC speed and conformance sets, or select LC streams with `--input`.
+
 - `video enc h264 study` compares wmedia, x264, OpenH264 and rusty_h264. It accepts a dedicated `comparison` split and the existing development inputs. It counts decoded pictures independently of the quality filters. `study-report` audits saved groups and exports point and curve tables offline. An optional `--memory-bin` replay measures peak RSS on Linux. The [public comparison](research/video/enc/protocols/encoder_comparison.md) leaves the product controls, acceptance rules and historical measurements unchanged.
 
 - The shared AAC and Opus `enc ... run --output` writer requires a new destination so it cannot truncate an input file. Opus comparisons report the full maximum sample error before applying the tolerance.

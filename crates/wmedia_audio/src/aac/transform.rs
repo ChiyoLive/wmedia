@@ -1,5 +1,6 @@
 //! Transforms and windows that the encoder and the decoder share.
 use std::f64::consts::PI;
+use wmedia_dsp::dct4::Rotations;
 
 pub const FRAME: usize = 1024;
 pub const SHORT: usize = 128;
@@ -26,6 +27,9 @@ type Rows<const N: usize> = [[f32; N]; 4];
 // all of them in a row, are like the later steps of a long one.
 #[derive(Clone)]
 struct Fft {
+    // The first pass of a single transform uses four different angles
+    // per butterfly. Store the sine and cosine vectors in processing order.
+    first: Vec<[[[f32; WIDTH]; 2]; 3]>,
     // Three factors for each group of four points, for each step.
     twiddles: Vec<Vec<[(f32, f32); 3]>>,
     // A last step with two points.
@@ -60,18 +64,11 @@ fn butterfly<const N: usize>(
     out
 }
 
-fn load<const N: usize>(x: &[f32], at: usize, step: usize) -> Rows<N> {
-    std::array::from_fn(|q| {
-        *x[at + q * step..]
-            .first_chunk()
-            .expect("within the transform")
-    })
-}
-
 impl Fft {
     fn new(n: usize, lanes: usize) -> Self {
         assert!(n.is_power_of_two() && (lanes == 1 || lanes.is_multiple_of(WIDTH)));
         let mut twiddles = Vec::new();
+        let mut first = Vec::new();
         let mut left = n;
         while left >= 4 {
             let factor = |p: usize| {
@@ -79,10 +76,21 @@ impl Fft {
                 (a.cos() as f32, a.sin() as f32)
             };
             let factors = |p| [factor(p), factor(2 * p), factor(3 * p)];
-            twiddles.push((0..left / 4).map(factors).collect());
+            if lanes == 1 && left == n {
+                assert!(n.is_multiple_of(4 * WIDTH));
+                for p in (0..left / 4).step_by(WIDTH) {
+                    let w: [_; WIDTH] = std::array::from_fn(|i| factors(p + i));
+                    first.push(std::array::from_fn(|k| {
+                        [w.map(|t| t[k].0), w.map(|t| t[k].1)]
+                    }));
+                }
+            } else {
+                twiddles.push((0..left / 4).map(factors).collect());
+            }
             left /= 4;
         }
         Self {
+            first,
             twiddles,
             odd: left == 2,
             re: vec![0.; n * lanes],
@@ -93,48 +101,52 @@ impl Fft {
     // The first step of a single transform, where the results of a group are
     // next to each other.
     fn first_step(&mut self, re: &[f32], im: &[f32]) {
+        let re = re.as_chunks::<WIDTH>().0;
+        let im = im.as_chunks::<WIDTH>().0;
         let quarter = re.len() / 4;
-        let mut p = 0;
-        let twiddles = &self.twiddles[0];
-        let (groups, rest) = twiddles.as_chunks::<WIDTH>();
-        let mut store = |at: usize, [re, im]: [&[f32; 4]; 2]| {
-            self.re[at..at + 4].copy_from_slice(re);
-            self.im[at..at + 4].copy_from_slice(im);
-        };
-        for w in groups {
-            let w = std::array::from_fn(|n| [w.map(|w| w[n].0), w.map(|w| w[n].1)]);
-            let out = butterfly::<WIDTH>(load(re, p, quarter), load(im, p, quarter), w);
-            let [re, im] = out.map(|x| -> [[f32; 4]; WIDTH] {
-                std::array::from_fn(|i| std::array::from_fn(|q| x[q][i]))
-            });
+        let out_re = self.re.as_chunks_mut::<{ 4 * WIDTH }>().0;
+        let out_im = self.im.as_chunks_mut::<{ 4 * WIDTH }>().0;
+        for (p, ((r, j), &w)) in out_re.iter_mut().zip(out_im).zip(&self.first).enumerate() {
+            let [real, imag] = butterfly(
+                std::array::from_fn(|q| re[p + q * quarter]),
+                std::array::from_fn(|q| im[p + q * quarter]),
+                w,
+            );
             for i in 0..WIDTH {
-                store(4 * (p + i), [&re[i], &im[i]]);
+                for q in 0..4 {
+                    r[4 * i + q] = real[q][i];
+                    j[4 * i + q] = imag[q][i];
+                }
             }
-            p += WIDTH;
-        }
-        for w in rest {
-            let w = w.map(|w| [[w.0], [w.1]]);
-            let out = butterfly::<1>(load(re, p, quarter), load(im, p, quarter), w);
-            let [re, im] = out.map(|x| x.map(|v| v[0]));
-            store(4 * p, [&re, &im]);
-            p += 1;
         }
     }
 
-    fn step(&mut self, step: usize, stride: usize, re: &[f32], im: &[f32]) {
+    // One row of a group holds STRIDE vectors. Give the compiler the
+    // exact row width so every butterfly can read and write whole vectors.
+    fn step<const STRIDE: usize>(&mut self, step: usize, re: &[f32], im: &[f32]) {
+        let re = re.as_chunks::<WIDTH>().0.as_chunks::<STRIDE>().0;
+        let im = im.as_chunks::<WIDTH>().0.as_chunks::<STRIDE>().0;
         let quarter = re.len() / 4;
-        let outs = self
-            .re
-            .chunks_exact_mut(4 * stride)
-            .zip(self.im.chunks_exact_mut(4 * stride));
+        fn groups<const N: usize>(x: &mut [f32]) -> &mut [[[[f32; WIDTH]; N]; 4]] {
+            x.as_chunks_mut::<WIDTH>()
+                .0
+                .as_chunks_mut::<N>()
+                .0
+                .as_chunks_mut::<4>()
+                .0
+        }
+        let outs = groups::<STRIDE>(&mut self.re)
+            .iter_mut()
+            .zip(groups::<STRIDE>(&mut self.im));
         for ((p, w), (out_re, out_im)) in self.twiddles[step].iter().enumerate().zip(outs) {
             let w = w.map(|w| [[w.0; WIDTH], [w.1; WIDTH]]);
-            for i in (0..stride).step_by(WIDTH) {
-                let at = p * stride + i;
-                let [re, im] = butterfly::<WIDTH>(load(re, at, quarter), load(im, at, quarter), w);
-                for (q, (re, im)) in re.iter().zip(&im).enumerate() {
-                    out_re[q * stride + i..][..WIDTH].copy_from_slice(re);
-                    out_im[q * stride + i..][..WIDTH].copy_from_slice(im);
+            let r = [0, 1, 2, 3].map(|q| &re[p + q * quarter]);
+            let j = [0, 1, 2, 3].map(|q| &im[p + q * quarter]);
+            for i in 0..STRIDE {
+                let [real, imag] = butterfly(r.map(|row| row[i]), j.map(|row| row[i]), w);
+                for q in 0..4 {
+                    out_re[q][i] = real[q];
+                    out_im[q][i] = imag[q];
                 }
             }
         }
@@ -143,11 +155,21 @@ impl Fft {
     fn run(&mut self, re: &mut Vec<f32>, im: &mut Vec<f32>) {
         let n = re.len();
         let mut stride = n >> (2 * self.twiddles.len() + usize::from(self.odd));
+        if !self.first.is_empty() {
+            self.first_step(re, im);
+            std::mem::swap(re, &mut self.re);
+            std::mem::swap(im, &mut self.im);
+        }
         for step in 0..self.twiddles.len() {
-            if stride == 1 {
-                self.first_step(re, im);
-            } else {
-                self.step(step, stride, re, im);
+            match stride / WIDTH {
+                1 => self.step::<1>(step, re, im),
+                4 => self.step::<4>(step, re, im),
+                16 => self.step::<16>(step, re, im),
+                #[cfg(feature = "he-aac")]
+                2 => self.step::<2>(step, re, im),
+                #[cfg(feature = "he-aac")]
+                8 => self.step::<8>(step, re, im),
+                _ => unreachable!("AAC transform stride"),
             }
             std::mem::swap(re, &mut self.re);
             std::mem::swap(im, &mut self.im);
@@ -165,6 +187,7 @@ impl Fft {
 }
 
 // Complex numbers times another one. Separate results help the compiler.
+#[cfg(feature = "he-aac")]
 #[inline(always)]
 fn rotate<const N: usize>(re: &[f32; N], im: &[f32; N], c: f32, s: f32) -> [[f32; N]; 2] {
     let mut out = [[0.; N]; 2];
@@ -177,13 +200,14 @@ fn rotate<const N: usize>(re: &[f32; N], im: &[f32; N], c: f32, s: f32) -> [[f32
     out
 }
 
-/// DCT-IV of a power of two, at least four points.
+/// DCT-IV for AAC long and short blocks or parallel SBR slots.
 #[derive(Clone)]
 pub struct Dct4 {
     fft: Fft,
+    rotations: Rotations,
     // Rotation before and after the FFT.
-    pre: Vec<(f32, f32)>,
-    post: Vec<(f32, f32)>,
+    pre: Vec<[f32; 2]>,
+    post: Vec<[f32; 2]>,
     re: Vec<f32>,
     im: Vec<f32>,
 }
@@ -194,15 +218,16 @@ impl Dct4 {
         Self::side_by_side(m, scale, 1)
     }
 
-    /// For [`run_lanes`](Self::run_lanes) with so many lanes.
+    /// Number of transforms to process side by side.
     pub fn side_by_side(m: usize, scale: f64, lanes: usize) -> Self {
         let rotation = |k: usize| {
             let a = -PI * (8 * k + 1) as f64 / (8 * m) as f64;
             (a.cos(), a.sin())
         };
-        let single = |(c, s): (f64, f64)| (c as f32, s as f32);
+        let single = |(c, s): (f64, f64)| [c as f32, s as f32];
         Self {
             fft: Fft::new(m / 2, lanes),
+            rotations: Rotations::detect(),
             pre: (0..m / 2)
                 .map(|k| single((scale * rotation(k).0, scale * rotation(k).1)))
                 .collect(),
@@ -213,17 +238,18 @@ impl Dct4 {
     }
 
     /// Several transforms in place, one for each lane.
+    #[cfg(feature = "he-aac")]
     pub fn run_lanes<const N: usize>(&mut self, x: &mut [[f32; N]]) {
         let m = x.len();
         let rows = self.re.as_chunks_mut::<N>().0.iter_mut();
         let rows = rows.zip(self.im.as_chunks_mut::<N>().0);
-        for ((n, &(c, s)), (re, im)) in self.pre.iter().enumerate().zip(rows) {
+        for ((n, &[c, s]), (re, im)) in self.pre.iter().enumerate().zip(rows) {
             [*re, *im] = rotate(&x[2 * n], &x[m - 1 - 2 * n], c, s);
         }
         self.fft.run(&mut self.re, &mut self.im);
         let rows = self.re.as_chunks::<N>().0.iter();
         let rows = rows.zip(self.im.as_chunks::<N>().0);
-        for ((k, &(c, s)), (a, b)) in self.post.iter().enumerate().zip(rows) {
+        for ((k, &[c, s]), (a, b)) in self.post.iter().enumerate().zip(rows) {
             let [a, b] = rotate(a, b, c, s);
             x[2 * k] = a;
             x[m - 1 - 2 * k] = b.map(|v| -v);
@@ -232,18 +258,9 @@ impl Dct4 {
 
     /// Transform in place.
     pub fn run(&mut self, x: &mut [f32]) {
-        let m = x.len();
-        for (n, &(c, s)) in self.pre.iter().enumerate() {
-            let (a, b) = (x[2 * n], x[m - 1 - 2 * n]);
-            self.re[n] = a * c - b * s;
-            self.im[n] = a * s + b * c;
-        }
+        self.rotations.pre(x, &self.pre, &mut self.re, &mut self.im);
         self.fft.run(&mut self.re, &mut self.im);
-        for (k, &(c, s)) in self.post.iter().enumerate() {
-            let (a, b) = (self.re[k], self.im[k]);
-            x[2 * k] = a * c - b * s;
-            x[m - 1 - 2 * k] = -(a * s + b * c);
-        }
+        self.rotations.post(&self.re, &self.im, &self.post, x);
     }
 }
 

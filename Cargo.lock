@@ -703,6 +703,7 @@ version = "0.1.0"
 dependencies = [
  "wmedia_aac",
  "wmedia_core",
+ "wmedia_dsp",
  "wmedia_format",
  "wmedia_h264_enc",
 ]

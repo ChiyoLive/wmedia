@@ -61,6 +61,7 @@ impl<'a> Bits<'a> {
     }
 
     /// Bits before the end, or `None` beyond it.
+    #[cfg(any(feature = "he-aac", test))]
     pub fn left(&self) -> Option<usize> {
         self.end.checked_sub(self.at)
     }
@@ -70,6 +71,7 @@ impl<'a> Bits<'a> {
     }
 
     /// Take the next `n` bits as a reader of their own.
+    #[cfg(feature = "he-aac")]
     pub fn split(&mut self, n: usize) -> Self {
         let part = Self {
             end: (self.at + n).min(self.end),
@@ -81,6 +83,7 @@ impl<'a> Bits<'a> {
 
     /// Walk a binary code tree. Negative entries are the complement of a
     /// symbol.
+    #[cfg(feature = "he-aac")]
     pub fn tree(&mut self, tree: &[[i16; 2]]) -> i32 {
         let mut node = 0;
         while node >= 0 {
@@ -182,6 +185,12 @@ fn power(q: i32) -> f32 {
 }
 
 impl Spectral {
+    // The 11 bits above the length hold a symbol and a sign count.
+    // Pairs have up to 289 symbols and two signs, quads 81 and four.
+    const fn symbol_bits(tuple: usize) -> u32 {
+        if tuple == 4 { 8 } else { 9 }
+    }
+
     fn new(book: &Book) -> Self {
         let offset = if book.signed { book.max } else { 0 };
         let radix = book.max + 1 + offset;
@@ -194,13 +203,49 @@ impl Spectral {
             pairs.extend(all.map(|i| [1, 0].map(|p| power(digit(i, p)))));
         }
         let codes = book.bits.iter().zip(book.codes);
+        let mut code = Code::new(codes.map(|(&bits, &code)| (bits.into(), code.into())));
+        if !book.signed {
+            // Include sign bits in the length so the next lookup can start
+            // before we fetch the tuple. Leave second-table links intact.
+            let shift = Self::symbol_bits(book.tuple);
+            for entry in &mut code.lookup.entries {
+                let len = *entry & LONG;
+                if len == LONG {
+                    continue;
+                }
+                let symbol = *entry >> LENGTH;
+                let values: &[f32] = if book.tuple == 4 {
+                    &quads[usize::from(symbol)]
+                } else {
+                    &pairs[usize::from(symbol)]
+                };
+                let signs = values.iter().filter(|&&v| v != 0.).count() as u16;
+                debug_assert!(symbol < 1 << shift && len + signs < LONG);
+                *entry = ((symbol | signs << shift) << LENGTH) | (len + signs);
+            }
+        }
         Self {
-            code: Code::new(codes.map(|(&bits, &code)| (bits.into(), code.into()))),
+            code,
             quads,
             pairs,
             signed: book.signed,
             escapes: book.max == 16,
         }
+    }
+
+    #[inline(always)]
+    fn tuple<const N: usize>(&self, bits: &mut Bits, table: &[[f32; N]]) -> (usize, [f32; N]) {
+        let window = bits.window();
+        let (entry, length) = self.code.decode(window);
+        bits.at += length as usize;
+        let shift = Self::symbol_bits(N);
+        let symbol = entry & ((1 << shift) - 1);
+        let values = table[symbol];
+        if self.signed {
+            return (symbol, values);
+        }
+        let code = length - (entry >> shift) as u32;
+        (symbol, signs(values, window << code))
     }
 }
 
@@ -215,16 +260,13 @@ static CODEBOOKS: LazyLock<Codebooks> = LazyLock::new(|| {
 
 // Give each value that is not zero the sign of the next bit.
 #[inline(always)]
-fn signs<const N: usize>(values: [f32; N], mut window: u64) -> ([f32; N], u32) {
-    let mut used = 0;
-    let out = values.map(|v| {
+fn signs<const N: usize>(values: [f32; N], mut window: u64) -> [f32; N] {
+    values.map(|v| {
         let coded = u32::from(v != 0.);
         let sign = (window >> 63) as u32 & coded;
         window <<= coded;
-        used += coded;
         f32::from_bits(v.to_bits() ^ sign << 31)
-    });
-    (out, used)
+    })
 }
 
 /// The codebooks, looked up once for each channel.
@@ -248,40 +290,21 @@ impl Coder {
         let book = &self.0.spectral[usize::from(book) - 1];
         if !book.quads.is_empty() {
             for out in out.as_chunks_mut::<4>().0 {
-                let window = bits.window();
-                let (symbol, length) = book.code.decode(window);
-                let mut values = book.quads[symbol];
-                bits.at += length as usize;
-                if !book.signed {
-                    let used;
-                    (values, used) = signs(values, window << length);
-                    bits.at += used as usize;
-                }
+                let (_, values) = book.tuple(bits, &book.quads);
                 *out = values.map(|v| v * gain);
             }
             return true;
         }
         if !book.escapes {
             for out in out.as_chunks_mut::<2>().0 {
-                let window = bits.window();
-                let (symbol, length) = book.code.decode(window);
-                let mut values = book.pairs[symbol];
-                bits.at += length as usize;
-                if !book.signed {
-                    let used;
-                    (values, used) = signs(values, window << length);
-                    bits.at += used as usize;
-                }
+                let (_, values) = book.tuple(bits, &book.pairs);
                 *out = values.map(|v| v * gain);
             }
             return true;
         }
         let mut good = true;
         for out in out.as_chunks_mut::<2>().0 {
-            let window = bits.window();
-            let (symbol, length) = book.code.decode(window);
-            let (mut values, used) = signs(book.pairs[symbol], window << length);
-            bits.at += (length + used) as usize;
+            let (symbol, mut values) = book.tuple(bits, &book.pairs);
             // The tuple is a number with two digits from 0 to 16.
             if symbol >= 16 * 17 {
                 good &= self.escape(bits, &mut values[0]);

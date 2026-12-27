@@ -1,8 +1,9 @@
-//! Decoder for AAC-LC and HE-AAC with up to eight channels.
+//! Decoder for AAC-LC and optionally HE-AAC with up to eight channels.
 mod bits;
 mod channel;
 mod coupling;
 mod filterbank;
+#[cfg(feature = "he-aac")]
 mod sbr;
 
 use super::{Error, transform::FRAME};
@@ -10,6 +11,7 @@ use bits::{Bits, Coder};
 use channel::{Bands, Channel, Random};
 use coupling::Couplings;
 use filterbank::Filterbank;
+#[cfg(feature = "he-aac")]
 use sbr::{Evidence, Extension};
 use std::{collections::VecDeque, num::NonZeroU32, sync::Arc};
 use wmedia_aac::{Aac, AudioSpecificConfig, Channels, Element, Profile};
@@ -22,8 +24,9 @@ const FRAMING: FramingId = FramingId("aac/raw");
 // The standard calculates with the range of 16 bits.
 const SCALE: f32 = 1. / 32768.;
 
-/// Decoder for AAC-LC and for HE-AAC with bandwidth extension (SBR) and
-/// parametric stereo (PS).
+/// Decoder for AAC-LC. The `he-aac` feature adds bandwidth extension (SBR)
+/// and parametric stereo (PS). Without it an explicit HE-AAC description
+/// returns [`Error::Unsupported`] and an LC description plays only the LC core.
 ///
 /// Each packet becomes one block with the position of the packet. That
 /// includes the packets at the start that only prepare the decoder, which the
@@ -34,7 +37,7 @@ const SCALE: f32 = 1. / 32768.;
 /// [`Speaker`](wmedia_core::Speaker).
 /// [`AudioSpecificConfig::speakers`] says which ones are present.
 ///
-/// Not every HE-AAC stream announces the extension. The blocks then change
+/// With `he-aac`, streams that do not announce the extension can change
 /// to the doubled sample rate, and to stereo, with the first packet that has
 /// the data, which is normally the first one. So look at
 /// [`PcmBlock::media`] and not only at the description.
@@ -44,6 +47,9 @@ const SCALE: f32 = 1. / 32768.;
 #[derive(Default)]
 pub struct AacDecoder {
     stream: Option<(Arc<StreamDesc<Audio>>, State)>,
+    // Windows, transform tables and scratch buffers depend on neither
+    // the stream nor its history. Overlap and window shapes live in Part.
+    bank: Option<Filterbank>,
     output: VecDeque<PcmBlock>,
     // Position after the last block, in seconds as ticks of its rate.
     next: Option<Timestamp>,
@@ -58,6 +64,7 @@ struct Part {
     overlap: [Box<[f32; FRAME]>; 2],
     shapes: [usize; 2],
     pcm: [Box<[f32; FRAME]>; 2],
+    #[cfg(feature = "he-aac")]
     extension: Option<Box<Extension>>,
     // The current access unit has this element, with this tag.
     present: bool,
@@ -73,6 +80,7 @@ impl Part {
             overlap: [silence(), silence()],
             shapes: [0; 2],
             pcm: [silence(), silence()],
+            #[cfg(feature = "he-aac")]
             extension: None,
             present: false,
             tag: 0,
@@ -92,13 +100,11 @@ struct State {
     core_rate: NonZeroU32,
     // Format of the next block.
     media: Audio,
-    // The description says that the stream has the extension.
-    signalled: bool,
     // There was a valid access unit.
+    #[cfg(feature = "he-aac")]
     started: bool,
     bands: Bands,
     coder: Coder,
-    bank: Filterbank,
     random: Random,
     parts: Vec<Part>,
     couplings: Couplings,
@@ -109,20 +115,18 @@ struct State {
 impl State {
     fn new(config: &AudioSpecificConfig) -> Result<Self, Error> {
         let core_rate = config.core_rate();
-        let output_rate = config.sbr().map_or(core_rate, |sbr| sbr.sample_rate);
-        let ratio = output_rate.get() / core_rate;
+        #[cfg(not(feature = "he-aac"))]
+        if config.sbr().is_some() {
+            return Err(Error::Unsupported {
+                setting: "HE-AAC (enable the he-aac feature)",
+            });
+        }
         for (supported, setting) in [
             (config.profile() == Profile::Lc, "this AAC object type"),
             (config.frame_samples() == 1024, "frames of 960 samples"),
             (
                 (7_350..=96_000).contains(&core_rate.get()),
                 "this sample rate",
-            ),
-            (
-                matches!(ratio, 1 | 2)
-                    && output_rate.get() == ratio * core_rate.get()
-                    && output_rate.get() <= 96_000,
-                "this sample rate of the bandwidth extension",
             ),
         ] {
             if !supported {
@@ -137,29 +141,40 @@ impl State {
             }
         }
         order.sort_unstable();
-        let mut state = Self {
+        let state = Self {
             core_rate,
             media: Audio {
                 sample_rate: core_rate,
                 ..config.media()
             },
-            signalled: config.sbr().is_some(),
+            #[cfg(feature = "he-aac")]
             started: false,
             bands: Bands::new(core_rate.get()),
             coder: Coder::new(),
-            bank: Filterbank::new(),
             random: Random::default(),
             parts,
             couplings: Couplings::default(),
             order: order.into_iter().map(|(_, place)| place).collect(),
         };
-        if state.signalled {
+        #[cfg(feature = "he-aac")]
+        if let Some(sbr) = config.sbr() {
+            let output_rate = sbr.sample_rate;
+            if output_rate.get() > 96_000
+                || (output_rate != core_rate && output_rate.get() != 2 * core_rate.get())
+            {
+                return Err(Error::Unsupported {
+                    setting: "this sample rate of the bandwidth extension",
+                });
+            }
+            let mut state = state;
             state.extend(output_rate);
+            return Ok(state);
         }
         Ok(state)
     }
 
     /// Give all parts the filter banks of the extension.
+    #[cfg(feature = "he-aac")]
     fn extend(&mut self, output_rate: NonZeroU32) {
         for part in &mut self.parts {
             part.extension = Some(Box::new(Extension::new(
@@ -217,9 +232,11 @@ impl State {
                     if count == 15 {
                         count = 14 + bits.get(8) as usize;
                     }
-                    let mut fill = bits.split(8 * count);
+                    #[cfg(not(feature = "he-aac"))]
+                    bits.skip(8 * count);
+                    #[cfg(feature = "he-aac")]
                     if count > 0 {
-                        self.fill(&mut fill, last)?;
+                        self.fill(&mut bits.split(8 * count), last)?;
                     }
                 }
                 _ => break,
@@ -234,7 +251,10 @@ impl State {
         for part in self.parts.iter_mut().filter(|p| !p.present) {
             part.channels.iter_mut().for_each(Channel::silence);
         }
-        self.started = true;
+        #[cfg(feature = "he-aac")]
+        {
+            self.started = true;
+        }
         Ok(())
     }
 
@@ -253,6 +273,7 @@ impl State {
     }
 
     /// Fill elements have the bandwidth extension of the element before.
+    #[cfg(feature = "he-aac")]
     fn fill(&mut self, fill: &mut Bits, last: Option<usize>) -> Result<(), Error> {
         const SBR: u32 = 13;
         const SBR_WITH_CRC: u32 = 14;
@@ -284,7 +305,7 @@ impl State {
     }
 
     /// Make the samples of the access unit.
-    fn synthesize(&mut self) -> Option<PcmBlock> {
+    fn synthesize(&mut self, bank: &mut Filterbank) -> Option<PcmBlock> {
         self.couplings.add_coded(&mut self.parts, &self.bands);
         for part in &mut self.parts {
             for channel in &mut part.channels {
@@ -296,7 +317,7 @@ impl State {
             for c in 0..part.count() {
                 let channel = &mut part.channels[c];
                 let windows = channel.windows;
-                self.bank.run(
+                bank.run(
                     &mut channel.spectrum,
                     windows.sequence,
                     [part.shapes[c], windows.shape],
@@ -306,17 +327,20 @@ impl State {
                 part.shapes[c] = windows.shape;
             }
         }
-        self.couplings.add_time(&mut self.parts, &mut self.bank);
+        self.couplings.add_time(&mut self.parts, bank);
         for part in &mut self.parts {
+            #[cfg(feature = "he-aac")]
             if let Some(extension) = &mut part.extension {
                 extension.run(&part.pcm);
-            } else {
-                for pcm in &mut part.pcm {
-                    pcm.iter_mut().for_each(|v| *v *= SCALE);
-                }
+                continue;
+            }
+            let count = part.count();
+            for pcm in &mut part.pcm[..count] {
+                pcm.iter_mut().for_each(|v| *v *= SCALE);
             }
         }
         // Parametric stereo makes a second channel out of the only one.
+        #[cfg(feature = "he-aac")]
         if let [part] = &self.parts[..]
             && part.count() == 1
             && part.extension.as_ref().is_some_and(|e| e.is_stereo())
@@ -332,10 +356,11 @@ impl State {
             .iter()
             .map(|&(p, c)| {
                 let part = &self.parts[p];
-                match &part.extension {
-                    Some(extension) => extension.output(c),
-                    None => &part.pcm[c][..],
+                #[cfg(feature = "he-aac")]
+                if let Some(extension) = &part.extension {
+                    return extension.output(c);
                 }
+                &part.pcm[c][..]
             })
             .collect();
         PcmBlock::from_planar(self.media, &channels)
@@ -345,6 +370,7 @@ impl State {
     fn interrupt(&mut self) {
         for part in &mut self.parts {
             part.overlap.iter_mut().for_each(|o| o.fill(0.));
+            #[cfg(feature = "he-aac")]
             if let Some(extension) = &mut part.extension {
                 extension.skip();
             }
@@ -411,7 +437,8 @@ impl AacDecoder {
             }
             return Err(e);
         }
-        let mut block = state.synthesize().ok_or(Error::Damaged)?;
+        let bank = self.bank.get_or_insert_with(Filterbank::new);
+        let mut block = state.synthesize(bank).ok_or(Error::Damaged)?;
         let clock = TimeBase::from_sample_rate(block.media().sample_rate);
         block.pts = start.and_then(|at| at.rescale(clock, Rounding::Nearest));
         self.next = block.pts.map(|at| Timestamp {
@@ -425,6 +452,27 @@ impl AacDecoder {
 
 const FINEST: NonZeroU32 = NonZeroU32::new(96_000).unwrap();
 
+#[test]
+fn in_band_extension_respects_feature() {
+    use crate::aac::enc::bits::Writer;
+    let config = AudioSpecificConfig::read(&[0x13, 0x08]).unwrap();
+    assert_eq!(config.core_rate().get(), 24_000);
+    assert!(config.sbr().is_none());
+    let mut bits = Writer::default();
+    bits.put(0, 7); // Single channel, tag 0.
+    bits.put(0, 8 + 11 + 3); // Gain, long window with no bands, no tools.
+    bits.put(6, 3); // Fill element.
+    bits.put(1, 4);
+    bits.put(0xd0, 8); // SBR without a new header.
+    bits.put(7, 3);
+    let mut state = State::new(&config).unwrap();
+    state.read(&bits.finish()).unwrap();
+    let block = state.synthesize(&mut Filterbank::new()).unwrap();
+    let factor = if cfg!(feature = "he-aac") { 2 } else { 1 };
+    assert_eq!(block.media().sample_rate.get(), 24_000 * factor);
+    assert_eq!(block.frames(), FRAME * factor as usize);
+}
+
 impl Session for AacDecoder {
     type Error = Error;
 
@@ -434,7 +482,10 @@ impl Session for AacDecoder {
     }
 
     fn reset(&mut self) -> Result<(), Error> {
-        *self = Self::default();
+        self.stream = None;
+        self.output.clear();
+        self.next = None;
+        self.finished = false;
         Ok(())
     }
 }

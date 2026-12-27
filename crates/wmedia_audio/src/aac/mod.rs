@@ -1,5 +1,5 @@
 //! AAC-LC encoder for 44.1 and 48 kHz, mono and stereo, and a decoder for
-//! AAC-LC and HE-AAC with up to eight channels.
+//! AAC-LC with up to eight channels. Enable `he-aac` for HE-AAC v1 and v2 decoding.
 //!
 //! Bitstream syntax and transforms follow ISO/IEC 14496-3. The code was
 //! written for wmedia. These parts adapt libxaac at revision 2fbadd57,

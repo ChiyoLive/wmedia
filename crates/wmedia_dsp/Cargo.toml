@@ -18,3 +18,7 @@ proptest = { version = "=1.9.0", default-features = false, features = ["std"] }
 [[bench]]
 name = "h264"
 harness = false
+
+[[bench]]
+name = "dct4"
+harness = false

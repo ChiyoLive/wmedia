@@ -85,9 +85,13 @@ flowchart TD
     facade --> enc["wmedia_h264_enc / wmedia_h264_dec"]
     facade --> scale["wmedia_scale"]
     facade --> fmt["wmedia_format"]
-    facade --> back["wmedia_audio / wmedia_hw"]
+    facade --> audio["wmedia_audio"]
+    facade --> back["wmedia_hw"]
     enc --> syntax["wmedia_h264"]
     enc --> dsp["wmedia_dsp"]
+    audio --> dsp
+    audio --> core
+    audio --> aac["wmedia_aac"]
     scale --> dsp
     scale --> core["wmedia_core"]
     enc --> core
@@ -119,7 +123,7 @@ flowchart TD
 | `wmedia_aac` | AAC 流描述：AudioSpecificConfig、profile、声道布局、`esds` 字节，以及编码、解码和容器共用的 codec 类型 | core |
 | `wmedia_format` | sans-IO 容器和各实例独立的格式映射，支持范围见 §7.2 | core、aac、av1、h264、h265、vp9、opus 头部 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
-| `wmedia_audio` | AAC-LC 编码器、AAC-LC 和 HE-AAC 解码器、混成立体声；之后加入重采样 | core, aac |
+| `wmedia_audio` | AAC-LC 编解码、可选的 HE-AAC 解码、混成立体声；之后加入重采样 | core, aac, dsp |
 | `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core |
 | `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
@@ -288,6 +292,7 @@ kernel 清单（第一版）：
 - 帧内预测（各方向）
 - 方差计算（AQ）
 - 像素格式转换（供 `wmedia_scale` 使用）
+- AAC 编解码共用的 DCT-IV 前后旋转。x86-64 上的 AVX2 每次处理八个复数采样，其他 CPU 使用可移植实现。
 
 每个 kernel 必须满足：
 
@@ -528,7 +533,7 @@ enc.request_idr();
 - `wmedia_opus` 使用安全 Rust 实现 core 的会话接口。默认的 `codec` 特性开启编解码器。关闭后仍可解析包头和拆组包。
 - 编解码均采用 48 kHz，支持单、双声道。原构造函数保留 20 ms 的 CELT 包和 120 个采样的延迟。语音和通用音频配置的延迟为 312 个采样，支持 SILK、Hybrid 和 CELT。会话可调整包时长、码率、预计丢包率、带内纠错和静音抑制。调用方控制播放时机，按采样数报告丢包。
 - AAC：自研纯 Rust 的 AAC-LC 编码器，支持 44.1 和 48 kHz、单声道和立体声，各平台使用同一个编码器。数值表和心理声学模型参考 libxaac。
-- AAC 解码器同样自研，因为 Symphonia 不支持 HE-AAC。支持 AAC-LC 与 HE-AAC v1、v2，最多八个声道，误差在 ISO 一致性码流规定的范围内。HE-AAC 的工具参考 libxaac。另有一个函数把多声道混成立体声。
+- AAC 解码器同样自研，因为 Symphonia 不支持 HE-AAC。支持最多八个声道的 AAC-LC。默认不编译 SBR 和参数立体声解码器，可通过 `he-aac` 启用 HE-AAC v1、v2。两种构建都能读取流描述，测试按 ISO 一致性码流的误差上限检查解码结果。HE-AAC 的工具参考 libxaac。另有一个函数把多声道混成立体声。
 - 两个编码器的速度和音质，以及两个解码器的速度，都在 benchmark 中持续跟踪。对照是 FFmpeg 自带的 AAC 编解码器和 FFmpeg 调用的 libopus。
 
 ### 8.3 `wmedia_hw`

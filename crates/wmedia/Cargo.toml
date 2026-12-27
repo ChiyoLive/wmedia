@@ -23,6 +23,7 @@ format = ["dep:wmedia_format"]
 scale = ["dep:wmedia_scale"]
 aac = ["dep:wmedia_aac"]
 audio = ["dep:wmedia_audio"]
+he-aac = ["audio", "wmedia_audio/he-aac"]
 opus = ["dep:wmedia_opus"]
 hw = ["dep:wmedia_hw"]
 
