@@ -3,6 +3,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <cstdint>
 #include <fstream>
@@ -19,8 +20,10 @@ static int positive(std::string_view text) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 5 && argc != 8 && argc != 9) {
-        std::cerr << "usage: ohbench INPUT.yuv HEIGHT BPS_OR_QP FRAMES [WIDTH FPS_NUM FPS_DEN [auto|WORKERS|ip-abr|ip-qp]]\n";
+    const bool study = argc == 14 && std::string_view(argv[8]) == "study";
+    if (argc != 5 && argc != 8 && argc != 9 && !study) {
+        std::cerr << "usage: ohbench INPUT.yuv HEIGHT BPS_OR_QP FRAMES [WIDTH FPS_NUM FPS_DEN "
+                     "[auto|WORKERS|ip-abr|ip-qp|study PROFILE RC COMPLEXITY SLICES KEYINT]]\n";
         return 1;
     }
     const auto version = WelsGetCodecVersion();
@@ -32,17 +35,29 @@ int main(int argc, char **argv) {
     int num = argc >= 8 ? positive(argv[6]) : 60;
     int den = argc >= 8 ? positive(argv[7]) : 1;
     const auto option = argc == 9 ? std::string_view(argv[8]) : std::string_view();
-    const bool cqp = option == "ip-qp";
+    // Keep the acceptance control fixed. Only the public comparison requests
+    // other profiles, slice counts and complexity levels.
+    const auto profile = study ? std::string_view(argv[9]) : "baseline";
+    const auto rc_name = study ? std::string_view(argv[10]) : "abr";
+    const auto complexity = study ? std::string_view(argv[11]) : "medium";
+    if ((profile != "baseline" && profile != "high") ||
+        (rc_name != "abr" && rc_name != "qp") ||
+        (complexity != "low" && complexity != "medium" && complexity != "high")) return 3;
+    const auto level = complexity == "low" ? LOW_COMPLEXITY :
+                       complexity == "high" ? HIGH_COMPLEXITY : MEDIUM_COMPLEXITY;
+    const auto profile_id = profile == "high" ? PRO_HIGH : PRO_BASELINE;
+    const bool cqp = option == "ip-qp" || rc_name == "qp";
     const bool ip = cqp || option == "ip-abr";
-    const bool automatic = option == "auto";
+    const bool automatic = option == "auto" || (study && positive(argv[12]) > 1);
     if (cqp && rate > 51) return 3;
-    const int count = ip ? 1 : (automatic || argc != 9 ? 4 : positive(option));
+    const int count = study ? positive(argv[12]) : ip ? 1 : (automatic || argc != 9 ? 4 : positive(option));
     if (count < 1 || count > 16 || count > (h + 15) / 16) return 3;
     const auto rc = cqp ? RC_OFF_MODE : RC_BITRATE_MODE;
     const auto slices = count == 1 ? SM_SINGLE_SLICE : SM_FIXEDSLCNUM_SLICE;
     if (!w || w > 4096 || w % 2 || !den || num < den || num > 60LL * den) return 3;
     // Keep the fixed-thread archive and matched I/P diagnostics reproducible.
-    const unsigned keyint = automatic ? static_cast<unsigned>(2LL * num / den) : 60;
+    const unsigned keyint = study ? positive(argv[13]) : automatic ? static_cast<unsigned>(2LL * num / den) : 60;
+    if (!keyint) return 3;
     float fps = static_cast<float>(static_cast<double>(num) / den);
     ISVCEncoder *raw = nullptr;
     if (WelsCreateSVCEncoder(&raw)) return 4;
@@ -51,7 +66,7 @@ int main(int argc, char **argv) {
     if (enc->GetDefaultParams(&p)) return 5;
     auto &l = p.sSpatialLayers[0];
     p.iUsageType = CAMERA_VIDEO_REAL_TIME;
-    p.iComplexityMode = MEDIUM_COMPLEXITY;
+    p.iComplexityMode = level;
     p.iPicWidth = l.iVideoWidth = w;
     p.iPicHeight = l.iVideoHeight = h;
     p.fMaxFrameRate = l.fFrameRate = fps;
@@ -61,11 +76,11 @@ int main(int argc, char **argv) {
     p.uiIntraPeriod = keyint;
     p.iTemporalLayerNum = p.iSpatialLayerNum = p.iNumRefFrame = 1;
     p.iMultipleThreadIdc = automatic ? 0 : count;
-    p.iEntropyCodingModeFlag = 0;
+    p.iEntropyCodingModeFlag = profile_id == PRO_HIGH;
     p.bEnableFrameSkip = p.bUseLoadBalancing = p.bEnableSceneChangeDetect = false;
     p.bEnableDenoise = p.bEnableLongTermReference = false;
     p.bEnableAdaptiveQuant = false;
-    l.uiProfileIdc = PRO_BASELINE;
+    l.uiProfileIdc = profile_id;
     l.sSliceArgument.uiSliceMode = slices;
     l.sSliceArgument.uiSliceNum = count;
     if (enc->InitializeExt(&p)) return 6;
@@ -80,8 +95,9 @@ int main(int argc, char **argv) {
         layer.sSliceArgument.uiSliceNum != static_cast<unsigned>(count) ||
         layer.sSliceArgument.uiSliceMode != slices || e.iNumRefFrame != 1 ||
         e.iTemporalLayerNum != 1 || e.iSpatialLayerNum != 1 || e.bEnableFrameSkip ||
-        e.iRCMode != rc || e.iComplexityMode != MEDIUM_COMPLEXITY ||
-        e.iEntropyCodingModeFlag || layer.uiProfileIdc != PRO_BASELINE || e.uiIntraPeriod != keyint ||
+        e.iRCMode != rc || e.iComplexityMode != level ||
+        e.iEntropyCodingModeFlag != (profile_id == PRO_HIGH) ||
+        layer.uiProfileIdc != profile_id || e.uiIntraPeriod != keyint ||
         (cqp ? layer.iDLayerQp != rate : e.iTargetBitrate != rate) ||
         e.fMaxFrameRate != fps || layer.fFrameRate != fps ||
         e.iPicWidth != w || e.iPicHeight != h || e.bEnableAdaptiveQuant ||
@@ -102,6 +118,7 @@ int main(int argc, char **argv) {
     pic.pData[1] = buf.data() + w*h;
     pic.pData[2] = pic.pData[1] + w*h/4;
     using namespace std::chrono;
+    const bool events = std::getenv("WMEDIA_PACKET_EVENTS") != nullptr;
     for (int i = 0; i < frames; ++i) {
         if (std::fread(buf.data(), 1, buf.size(), src.get()) != buf.size()) return 9;
         // Compute milliseconds from the original frame index. Rounding an
@@ -112,6 +129,7 @@ int main(int argc, char **argv) {
         auto start = steady_clock::now();
         if (enc->EncodeFrame(&pic, &out)) return 10;
         auto ns = duration_cast<nanoseconds>(steady_clock::now()-start).count();
+        if (events) std::fprintf(stderr, "packet %d\n", i);
         bool idr = out.eFrameType == videoFrameTypeIDR;
         if (out.eFrameType == videoFrameTypeSkip || idr != (i % keyint == 0) ||
             out.uiTimeStamp != pic.uiTimeStamp || out.iFrameSizeInBytes <= 0) return 11;

@@ -9,6 +9,10 @@ use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["--version"] {
+        println!("rusty_h264-cli {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let [
         input,
         w,
@@ -24,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "INPUT WIDTH HEIGHT FPS_NUM FPS_DEN FRAMES base|high|zero|live|recording fast|balanced|quality abr|qp POINT [KEYINT]".into(),
+            "INPUT WIDTH HEIGHT FPS_NUM FPS_DEN FRAMES base|high|zero|live|recording|gop fast|balanced|quality abr|qp POINT [KEYINT]".into(),
         );
     };
     let (w, h, n) = (
@@ -45,7 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut cfg = match profile.as_str() {
         "base" | "zero" => EncoderConfig::baseline(w, h),
-        "high" | "live" | "recording" => EncoderConfig::new(w, h),
+        "high" | "live" | "recording" | "gop" => EncoderConfig::new(w, h),
         _ => return Err("invalid profile".into()),
     };
     cfg.preset = match preset.as_str() {
@@ -87,6 +91,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg.bframes = 3;
             cfg.bframes_adaptive = true;
         }
+        "gop" if mode == "qp" => {
+            // Separate offline throughput point. In 1.0.0 constant QP with
+            // no B pictures allows encode_all to distribute complete GOPs.
+            cfg.bframes = 0;
+            cfg.bframes_adaptive = false;
+        }
         _ => return Err("expected streaming abr or batch qp".into()),
     }
     match mode.as_str() {
@@ -109,7 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         u: vec![0; w * h / 4],
         v: vec![0; w * h / 4],
     };
-    if profile == "recording" {
+    if matches!(profile.as_str(), "recording" | "gop") {
         let mut frames = Vec::with_capacity(n);
         for _ in 0..n {
             let mut frame = new_frame();
@@ -131,12 +141,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut times = BufWriter::new(File::create("latency.csv")?);
     writeln!(times, "frame,encode_ns,packet_bytes")?;
+    let events = std::env::var_os("WMEDIA_PACKET_EVENTS").is_some();
     let mut frame = new_frame();
     for i in 0..n {
         read_frame(&mut frame)?;
         let start = Instant::now();
         let bytes = enc.try_encode(&frame)?;
         let ns = start.elapsed().as_nanos();
+        if events {
+            eprintln!("packet {i}");
+        }
         if bytes.is_empty() {
             return Err("delayed picture".into());
         }

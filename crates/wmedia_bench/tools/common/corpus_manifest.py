@@ -25,7 +25,7 @@ MEDIA = ("video", "audio", "both")
 # Prepared sound is always interleaved stereo f32 at this rate.
 SAMPLE_RATE = 48_000
 QUALITIES = ("original", "lossless", "lossy", "platform", "unknown")
-SPLITS = ("regression", "dev", "validation", "test")
+SPLITS = ("regression", "dev", "comparison", "validation", "test")
 VIDEO_CATEGORIES = ("game", "camera", "screen", "animation", "cgi", "avatar", "composite", "synthetic")
 AUDIO_CATEGORIES = ("music", "speech", "percussion", "game", "composite", "synthetic")
 CATEGORIES = tuple(dict.fromkeys(VIDEO_CATEGORIES + AUDIO_CATEGORIES))

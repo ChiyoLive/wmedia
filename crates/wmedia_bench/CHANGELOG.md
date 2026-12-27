@@ -4,6 +4,8 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## Unreleased
 
+- `video enc h264 study` compares wmedia, x264, OpenH264 and rusty_h264. It accepts a dedicated `comparison` split and the existing development inputs. It counts decoded pictures independently of the quality filters. `study-report` audits saved groups and exports point and curve tables offline. An optional `--memory-bin` replay measures peak RSS on Linux. The [public comparison](research/video/enc/protocols/encoder_comparison.md) leaves the product controls, acceptance rules and historical measurements unchanged.
+
 - [`tools/bench.py`](tools/bench.py) is the command for ongoing measurements and H.264 product runs. Choose inputs on every run. Historical reports require no cache. Corpus preparation stays in `tools/common/corpus.py` and `tools/common/streams.py`.
 
   | Previous entry under `tools/` | Arguments after `bench.py` |

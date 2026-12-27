@@ -190,6 +190,20 @@ Every point needs at least 90% of the reference throughput on the same machine, 
 
 The comparison with [rusty_h264](research/video/enc/protocols/single_slice.md#compare-all-three-tracks-to-rusty_h264) and the [single-slice test](research/video/enc/protocols/single_slice.md) are separate diagnostics.
 
+### Compare four software encoders
+
+Use [the public comparison protocol](research/video/enc/protocols/encoder_comparison.md) to build the three drivers in `target/study-bin`, put the pinned x264 executable on `PATH` and prepare the selected clips. The example measures one input with the full CPU budget, including a separate paced output probe.
+
+```sh
+bench video enc h264 study --bin target/study-bin --output target/study-zero \
+  --split comparison --input deadcore --mode zero --latency
+bench video enc h264 study-report target/study-zero --output target/study-tables
+```
+
+Choose `baseline`, `zero`, `live` or `recording` for a product configuration. Use `ip-base-qp`, `ip-high-qp`, `ip-base-abr` or `ip-high-abr` for single-worker controls. The study keeps actual rates, near-equal-quality runs, preset sweeps and multi-stream results separate. It does not write history or issue acceptance decisions. Among the measurement commands in `bench.py`, only `study` accepts `--split comparison`. Neither it nor routine benchmarks can select validation or final test clips.
+
+`study-report` normally works offline from the checkpoints. On the same Linux host, add `--memory-bin target/study-bin` to replay verified single-session timing points under GNU time. This needs the original inputs and binaries. Set `--root` for a custom media cache. The extra pass records `isolated_rss_mib` without changing any throughput or quality result.
+
 ## Follow the AAC encoder
 
 Encode selected [sound clips](datasets/README.md#pictures-and-sound) with wmedia and FFmpeg's AAC encoder. Decode both with FFmpeg, check the priming and sample count, and measure noise.
