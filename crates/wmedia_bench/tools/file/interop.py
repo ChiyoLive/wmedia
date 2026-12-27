@@ -19,6 +19,9 @@ import process
 
 RATE = 48000
 LONG = 3 * RATE + 13
+# 125 full Layer III frames and a partial frame. Leave enough room for
+# a 1,105-sample start edit without needing a second end trim packet.
+MP3_FRAMES = 3 * RATE + 113
 SHORT = RATE + 13
 BURST = 512
 
@@ -206,6 +209,31 @@ class Suite:
                 ffmpeg("-i", path, "-c:a", "flac", flac)
                 self.play(f"flac-{n}", flac, expected=expected)
 
+    def mp3_boundary(self, name, options, source):
+        """A 13-sample tail can need padding across two compressed packets."""
+        raw = self.tmp / f"{name}.f32"
+        raw.write_bytes(source.tobytes())
+        path = self.tmp / f"{name}.mp3"
+        ffmpeg("-f", "f32le", "-ar", RATE, "-ac", 2, "-i", raw, *options.split(), path)
+        probe = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "a:0",
+                                         "-show_packets", "-of", "json", path], timeout=20)
+        packets = json.loads(probe)["packets"]
+        skips = [s for packet in packets for s in packet.get("side_data_list", [])
+                 if s["side_data_type"] == "Skip Samples"]
+        start = sum(int(s["skip_samples"]) for s in skips)
+        end = sum(int(s["discard_padding"]) for s in skips)
+        # FFmpeg 7.1 can restrict the end edit to the last packet. Honor the
+        # actual range in this file, even when it differs from the input.
+        frames = len(packets) * 1152 - start - end
+        require(start == 1105 and frames in (LONG, 3 * RATE + 1152 - start),
+                f"unexpected {name} edits ({start}, {end})")
+        _, pcm = self.play(name, path)
+        other = ffmpeg("-i", path, "-map", "0:a:0", "-f", "f32le", "-")
+        require(len(pcm) == len(other) == frames * 8 and relative(floats(pcm), floats(other)) < 0.001,
+                f"{name} disagrees with the file edits")
+        self.save(name + "-edits", dict(input_frames=len(source) // 2, valid_frames=frames,
+                                         packets=len(packets), start=start, end=end))
+
     def lossy(self):
         require(sys.byteorder == "little", "generated f32 input requires a little-endian host")
         self.cover = self.tmp / "cover.png"
@@ -220,6 +248,9 @@ class Suite:
             ("lc", "m4a", "-c:a aac -b:a 192k -movie_timescale 48000"),
         ):
             source = short if name == "opus-short" else full
+            if fmt == "mp3":
+                self.mp3_boundary(name + "-boundary", options, full)
+                source = markers(MP3_FRAMES)
             raw = self.tmp / f"{name}.f32"
             raw.write_bytes(source.tobytes())  # All three native validation targets are little endian.
             path = self.tmp / f"{name}.{fmt}"
