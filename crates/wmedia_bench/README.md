@@ -26,6 +26,7 @@ Use the `bench` function above for the examples below. The runner verifies the s
 | Component | Input | Actions |
 |---|---|---|
 | `references` | `libopus`, `libvpx` or both by default | [`sync`, `status`](#manage-native-references) |
+| `video scale` | [Generated 1080p patterns](#cpu-pixel-conversion) | `check`, `speed`, `report` |
 | `video enc h264` | Video from `av.enc.csv`, or H.264 streams for NVENC | `check`, `speed`, `quality`, `report`, [product runs and diagnostics](#compare-against-the-reference-encoders) |
 | `video dec h264` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
 | `video dec vp8`, `video dec vp9` | Streams of the format from `av.dec.csv` | `check`, `speed`, `report` |
@@ -40,6 +41,18 @@ Use the `bench` function above for the examples below. The runner verifies the s
 - `speed` checks correctness, then takes the median of three rounds by default. A single control allows `--rounds 1` for a smoke test. [Dual speed comparisons](#dual-speed-comparisons) require complete rotations. Run one job at a time. Linux, macOS and Windows monitor other CPU activity. Linux respects affinity and counts stolen VM time.
 - `quality` measures fidelity and actual bitrate outside speed trials. H.264 product decisions use [separate, fully verified measurements](#compare-against-the-reference-encoders).
 - `report` reads measurements without a media cache. Use `--machine "CPU name"` for a different processor. H.264 curve reports need the Rust driver for BD-rate integration. A regression returns a nonzero status.
+
+## CPU pixel conversion
+
+```sh
+cargo build --release --locked -p wmedia_bench --example scale_cpu
+bench video scale check --input rgba-i420 --input nv12-rgba --input i420-nv12 --input nv12-i420
+bench video scale speed --input rgba-i420 --input nv12-rgba --input i420-nv12 --input nv12-i420
+```
+
+Each input is one operation. The [generator](examples/scale_cpu.rs) fills visible rows with a fixed pattern and poisons padding. Use 1920×1080 BT.709 limited YUV and full-range RGBA. NV12 uses 2048-byte strides. Only `nv12-rgba` resizes, to 640×360. All paths write directly into independent buffers with zero intermediate image copies. Compare every output byte against the portable implementation and fail on any warm allocation. For independent color and filtering checks run the [public API tests](../wmedia_scale/tests/conversion.rs).
+
+One worker measures plan construction separately, warms the converter, counts allocations over three calls and times `--frames 30` conversions with reused buffers. The transient allocation count must stay zero. Workspace is the peak bytes allocated for plan tables, excluding input and output. Layout width reports available chroma pairs per instruction group. The two color paths use identical portable arithmetic on both sides. `speed` alternates the detected backend and scalar reference with the normal load check. Use `--save` on a clean commit and `bench video scale report` to compare histories, with no absolute fps requirement.
 
 ## Keep a history
 

@@ -735,6 +735,7 @@ dependencies = [
  "wmedia_h265",
  "wmedia_hw",
  "wmedia_opus",
+ "wmedia_scale",
  "wmedia_vp9",
  "wmedia_vpx_dec",
 ]
@@ -843,6 +844,10 @@ dependencies = [
 [[package]]
 name = "wmedia_scale"
 version = "0.1.0"
+dependencies = [
+ "wmedia_core",
+ "wmedia_dsp",
+]
 
 [[package]]
 name = "wmedia_vp9"

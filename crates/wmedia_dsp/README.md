@@ -2,6 +2,10 @@
 
 Kernels for media processing, each with a portable reference. There are modules for H.264 and for [VP8 and VP9](#vp8-and-vp9). The H.264 module provides 4×4 forward and inverse integer transforms, SATD, a 2×2 Hadamard transform for 4:2:0 chroma DC and strong and weak deblocking for a single edge line. Quantization policy belongs to the encoder.
 
+## CPU pixel conversion
+
+`pixel::Layout::detect()` packs and splits chroma rows in groups of 32 pairs on AVX2 or 16 on little-endian NEON. The remainder uses `Layout::scalar()`. Pass only visible bytes. Length mismatches return false before touching either output. The portable matrix and interpolation kernels use continuous byte values, with one quantization at the end. The [converter](../wmedia_scale/README.md) owns the geometry, border policy and sampling tables.
+
 ## DCT-IV rotations
 
 `dct4::Rotations::detect()` selects AVX2 on x86-64 when available. `Rotations::scalar()` selects the portable reference. AAC uses both rotations for blocks of 128 and 1024 real samples. For a block of 2N samples, pass N pairs of cosine and sine weights and N samples each of the real and imaginary parts. N must be divisible by eight. Unaligned buffers need no padding.

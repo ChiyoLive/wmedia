@@ -4,6 +4,7 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## Unreleased
 
+- `video scale` measures generated conversions against the portable kernels, including setup, workspace, warm allocations and frame time. Build the `scale_cpu` example first.
 - [Complete files](datasets/README.md#complete-files) use a third recipe and lock pair, `av.file.csv` and `av.file.lock.csv`. Each input keeps all original bytes. Clip and elementary stream protocols stay unchanged.
 
 - Opus encoding and decoding and software VP8/VP9 decoding now default to [two speed controls](README.md#dual-speed-comparisons). Use `bench.py references sync` first. This builds libopus 1.6.1 and libvpx 1.17.0 from checked archives. Build the Rust example `opus_reference` for Opus. Three programs run in rotating order for a multiple of three rounds. Each input must reach 90% of each control. Use `--require-target` for a failing exit status on a miss. Opus encoding measures each input separately. Use `--channels 1` for mono decoding. `--reference ffmpeg` reads earlier speed comparisons. Direct and dual measurements have separate protocols in schema 2. AAC, GPUs, encoder quality and H.264 keep their existing controls.

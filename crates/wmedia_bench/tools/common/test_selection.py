@@ -17,6 +17,7 @@ class SelectionTests(unittest.TestCase):
         for command in ("video enc h264 speed", "video dec h264 check", "video dec h265 check", "audio enc aac speed", "mux mp4 speed",
                         "audio dec opus speed", "audio enc opus speed", "video dec vp8 speed", "video dec vp9 speed",
                         "mux fmp4 check", "mux flv speed", "video enc h264 quality", "audio enc aac quality",
+                        "video scale check",
                         "video enc h264 screen --mode zero --output nowhere",
                         "video enc h264 accept --mode recording --output nowhere"):
             with self.subTest(command=command):

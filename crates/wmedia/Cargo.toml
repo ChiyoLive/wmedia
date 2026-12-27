@@ -44,3 +44,11 @@ wmedia_aac = { workspace = true, optional = true }
 wmedia_audio = { workspace = true, optional = true }
 wmedia_opus = { workspace = true, optional = true }
 wmedia_hw = { workspace = true, optional = true }
+
+[[example]]
+name = "scale"
+required-features = ["scale"]
+
+[[example]]
+name = "scale_encode"
+required-features = ["scale", "h264_enc"]

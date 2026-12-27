@@ -82,7 +82,7 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 |---|---|
 | 视频解码 | 纯 Rust 软件解码器：H.264（与编码器共享 SIMD kernel）、VP8 和 VP9（含透明通道） |
 | 封装 / 解封装 | 写入 MP4、fMP4 和 FLV，读取 MP4、fMP4、MOV、MKV、WebM、MPEG-TS 和 FLV。IO 由应用负责。 |
-| 像素处理 | yuv420p / nv12 / bgra / rgba 之间的转换与缩放 |
+| 像素处理 | 在调用方缓冲区或帧池中完成 YUV420P、NV12、BGRA、RGBA 之间的 [CPU 转换和缩放](crates/wmedia_scale/README.md) |
 | 音频 | 重采样；Opus 编解码；纯 Rust 的 AAC-LC 编解码；通过 `he-aac` 可选启用 [HE-AAC 解码](crates/wmedia_audio/README.md#decode-aac) |
 | 硬件加速 | NVENC 编码，D3D12 和 D3D11 解码 H.264、HEVC、VP9、AV1（Windows）、VideoToolbox（macOS）、WebCodecs（浏览器） |
 
