@@ -4,6 +4,7 @@ mod flv;
 mod interop;
 mod matroska;
 mod mp4;
+mod mpeg_ts;
 
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use wmedia_aac::{Aac, AudioSpecificConfig};

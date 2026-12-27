@@ -333,6 +333,16 @@ fn search(
     None
 }
 
+/// Position and size of the first of several packets, or of one at the end.
+/// The position is that of the frame, whose size tells the format.
+pub fn find_packet(bytes: &[u8]) -> Option<(usize, usize)> {
+    let format = |(at, format): (usize, FrameFormat)| (at, format.frame_len());
+    // Mostly the next one is right here.
+    let near = search(bytes, bytes.len().min(1), None, 3);
+    let found = near.or_else(|| search(bytes, bytes.len().saturating_sub(PROBE - 1), None, 3));
+    found.or_else(|| tail_format(bytes, None)).map(format)
+}
+
 fn tail_format(bytes: &[u8], fixed: Option<FrameFormat>) -> Option<(usize, FrameFormat)> {
     let starts = bytes.len().saturating_sub(187);
     [3, 2, 1]

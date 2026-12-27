@@ -1,12 +1,15 @@
 //! ITU-T H.222.0 transport and elementary streams.
 mod adts;
 mod custom;
+mod media;
 mod transport;
 mod video;
 
 use super::{Error, Event, MAX_CONFIG, MAX_SAMPLE, Result, TIME, Track};
 pub use custom::{MpegTsCodecMapping, PesInput};
+pub(super) use media::MpegTsFile;
 use std::collections::{BTreeMap, VecDeque};
+pub(super) use transport::find_packet;
 use transport::{
     Synchronizer,
     demux::{Demuxer, Event as Ts, Issue, Stream},
@@ -25,10 +28,22 @@ pub struct MpegTsDemuxer {
     finished: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Mappings {
     codecs: BTreeMap<u8, custom::Factory>,
     private: BTreeMap<u16, u8>,
+}
+
+impl Mappings {
+    /// The parser for a stream and the type that selects it.
+    fn find(&self, info: &Stream) -> (u8, Option<&custom::Factory>) {
+        let kind = if info.stream_type == 0x06 {
+            self.private.get(&info.pid).copied().unwrap_or(0x06)
+        } else {
+            info.stream_type
+        };
+        (kind, self.codecs.get(&kind))
+    }
 }
 
 impl MpegTsDemuxer {
@@ -128,6 +143,24 @@ impl MpegTsDemuxer {
         Ok(())
     }
 
+    /// Another reader that continues elsewhere in the same input, near this
+    /// time in ticks of 90 kHz. It knows the program and the descriptions.
+    fn branch(&self, ticks: i64) -> Self {
+        let streams = self.program.streams.iter();
+        Self {
+            sync: Synchronizer::new(),
+            demux: self.demux.branch(ticks),
+            program: Program {
+                streams: streams.map(|s| s.branch(&self.mappings)).collect(),
+                have_map: self.program.have_map,
+                buffered: 0,
+                joining: true,
+            },
+            mappings: self.mappings.clone(),
+            finished: false,
+        }
+    }
+
     /// Forget partial packets, clocks and descriptions. Keep the program choice and mappings.
     pub fn reset(&mut self) {
         self.demux.reset();
@@ -142,6 +175,8 @@ struct Program {
     streams: Vec<Elementary>,
     have_map: bool,
     buffered: usize,
+    /// Nothing has been read after a jump. It can lead into a packet.
+    joining: bool,
 }
 
 impl Program {
@@ -158,6 +193,7 @@ impl Program {
         mappings: &Mappings,
         emit: &mut impl FnMut(Event),
     ) -> Result<()> {
+        let joining = std::mem::take(&mut self.joining);
         let (pid, input) = match event {
             Ts::Selection(_) => {
                 self.retire(emit);
@@ -167,12 +203,7 @@ impl Program {
                 // A PMT version change can leave most PIDs untouched.
                 let mut previous = std::mem::take(&mut self.streams);
                 for info in streams {
-                    let kind = if info.stream_type == 0x06 {
-                        mappings.private.get(&info.pid).copied().unwrap_or(0x06)
-                    } else {
-                        info.stream_type
-                    };
-                    let factory = mappings.codecs.get(&kind);
+                    let (kind, factory) = mappings.find(info);
                     if let Some(i) = previous.iter().position(|s| {
                         s.info.same_track(info)
                             && (factory.is_none() || s.info.descriptors == info.descriptors)
@@ -211,6 +242,7 @@ impl Program {
             ),
             Ts::Data { pid, bytes } => (pid, PesInput::Data(bytes)),
             Ts::PesEnd { pid } => (pid, PesInput::End),
+            Ts::Skipped { .. } if joining => return Ok(()),
             Ts::Skipped { .. } => {
                 // Packet continuity identifies affected PIDs. Keep unrelated
                 // frames, including the final picture before a short tail.
@@ -299,6 +331,29 @@ impl Elementary {
             clock: Clock::default(),
             in_pes: false,
         })
+    }
+
+    /// The same stream elsewhere, without any partial data.
+    fn branch(&self, mappings: &Mappings) -> Self {
+        let codec = match &self.codec {
+            Codec::Video(v) => Codec::Video(v.branch()),
+            Codec::Aac(a) => Codec::Aac(a.branch()),
+            Codec::Mapped(_) => {
+                let open = mappings.find(&self.info).1;
+                let handler = open.map(|f| f(self.info.pid.into(), &self.info.descriptors));
+                match handler {
+                    Some(Ok(handler)) => Codec::Mapped(handler),
+                    _ => Codec::Unsupported,
+                }
+            }
+            Codec::Unsupported => Codec::Unsupported,
+        };
+        Self {
+            info: self.info.clone(),
+            clock: Clock::default(),
+            codec,
+            in_pes: false,
+        }
     }
 
     fn unsupported(&mut self, reason: &'static str, emit: &mut impl FnMut(Event)) {

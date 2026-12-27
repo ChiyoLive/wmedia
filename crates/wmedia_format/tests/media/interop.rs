@@ -139,6 +139,35 @@ fn flv() {
 }
 
 #[test]
+#[ignore = "requires ffmpeg with libx264 and ffprobe"]
+fn mpeg_ts() {
+    for (name, options) in [
+        ("plain.ts", ""),
+        ("blu-ray.m2ts", "-mpegts_m2ts_mode 1"),
+        ("late.ts", "-muxdelay 0 -output_ts_offset 95440"),
+        (
+            "large.ts",
+            "-b:v 20M -minrate 20M -maxrate 20M -bufsize 40M -g 100 -x264opts nal-hrd=cbr",
+        ),
+    ] {
+        let options = format!("{options} -metadata:s:a:0 language=jpn");
+        // Its clock overflows, which FFmpeg shows in another way.
+        if name == "late.ts" {
+            let (_, data) = generate(name, &options);
+            let (info, _) = check(&data, MediaReader::new, AAC);
+            let length = info.duration.unwrap().duration().as_secs_f64();
+            assert!((8.0..8.1).contains(&length), "{length}");
+            continue;
+        }
+        let info = compare(name, &options, AAC, 0.045);
+        assert_eq!(info.format, Format::MpegTs);
+        assert_eq!(info.seek, SeekState::Ready);
+        assert_eq!(info.duration.unwrap().precision, Precision::Estimated);
+        assert_eq!(info.tracks[1].language.as_deref(), Some("jpn"), "{name}");
+    }
+}
+
+#[test]
 #[ignore = "requires ffmpeg with libx264, libvpx and libopus, and ffprobe"]
 fn matroska() {
     let tags = "-metadata:s:a:0 language=jpn -metadata:s:a:0 title=配音 -disposition:v:0 default -disposition:a:0 0";

@@ -75,6 +75,11 @@ impl Feed {
         (self.at, self.skip, self.end) = (at, skip, None);
     }
 
+    /// What is waiting to be delivered.
+    pub fn events(&self) -> impl Iterator<Item = &Event> {
+        self.queue.iter()
+    }
+
     /// Push the next part.
     fn fill(&mut self, input: Input<'_>, demuxer: &mut impl Chunks) -> Reads<()> {
         let queue = &mut self.queue;

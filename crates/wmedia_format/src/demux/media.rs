@@ -1,8 +1,11 @@
 //! One reader for all file formats. It finds out what a file contains and
 //! where to continue after a seek. The demuxers do the actual reading.
 use super::{
-    Error, Event, FlvDemuxer, MatroskaDemuxer, Mp4Demuxer, Result, Step, Track, flv::FlvFile,
-    matroska::MatroskaFile, mp4::window,
+    Error, Event, FlvDemuxer, MatroskaDemuxer, Mp4Demuxer, MpegTsDemuxer, Result, Step, Track,
+    flv::FlvFile,
+    matroska::MatroskaFile,
+    mp4::window,
+    mpeg_ts::{self, MpegTsFile},
 };
 use std::ops::Range;
 use wmedia_core::{AnyStream, Bytes, Rounding, TimeBase, Timestamp};
@@ -344,6 +347,7 @@ pub struct MediaReader {
     mp4: Mp4Demuxer,
     matroska: MatroskaFile,
     flv: FlvFile,
+    ts: MpegTsFile,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -358,6 +362,7 @@ enum Demuxer {
     Mp4,
     Matroska,
     Flv,
+    MpegTs,
 }
 
 impl MediaReader {
@@ -371,6 +376,7 @@ impl MediaReader {
             mp4: Mp4Demuxer::new(size),
             matroska: MatroskaFile::default(),
             flv: FlvFile::default(),
+            ts: MpegTsFile::default(),
         }
     }
 
@@ -392,6 +398,12 @@ impl MediaReader {
         self
     }
 
+    /// Change the settings for MPEG-TS, for example the program.
+    pub fn with_mpeg_ts(mut self, set: impl FnOnce(MpegTsDemuxer) -> MpegTsDemuxer) -> Self {
+        self.ts.demuxer = set(std::mem::take(&mut self.ts.demuxer));
+        self
+    }
+
     fn container(&mut self, input: Input<'_>) -> Reads<&mut dyn Container> {
         if self.demuxer.is_none() {
             self.demuxer = Some(recognize(input)?);
@@ -400,6 +412,7 @@ impl MediaReader {
             Some(Demuxer::Mp4) | None => &mut self.mp4,
             Some(Demuxer::Matroska) => &mut self.matroska,
             Some(Demuxer::Flv) => &mut self.flv,
+            Some(Demuxer::MpegTs) => &mut self.ts,
         })
     }
 
@@ -545,6 +558,10 @@ fn recognize(input: Input<'_>) -> Reads<Demuxer> {
     }
     if data.starts_with(b"FLV") {
         return Ok(Demuxer::Flv);
+    }
+    // It can begin in the middle of a packet.
+    if mpeg_ts::find_packet(&data).is_some_and(|(at, size)| at < size) {
+        return Ok(Demuxer::MpegTs);
     }
     Err(Error::Unsupported("file format").into())
 }

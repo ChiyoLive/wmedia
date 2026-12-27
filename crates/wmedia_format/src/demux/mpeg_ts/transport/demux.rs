@@ -672,6 +672,23 @@ impl Demuxer {
         }
     }
 
+    /// Another reader of the same stream that continues elsewhere, near this
+    /// time in ticks of 90 kHz. It knows the tables that are valid here.
+    pub fn branch(&self, ticks: i64) -> Self {
+        Self {
+            transport_id: self.transport_id,
+            programs: self.programs.clone(),
+            requested: self.requested,
+            selected: self.selected,
+            pmt: self.selected.map(|p| Psi::pmt(p.number, p.pmt_pid)),
+            pcr_pid: self.pcr_pid,
+            timeline: Timeline::near(ticks),
+            streams: self.streams.clone(),
+            tracks: self.streams.iter().map(|_| Track::default()).collect(),
+            ..Self::new()
+        }
+    }
+
     /// Discards all data and tables without events, preserving the requested
     /// program number. Also reset the synchronizer when seeking.
     pub fn reset(&mut self) {

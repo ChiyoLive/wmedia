@@ -77,7 +77,7 @@ impl<'a> Packet<'a> {
 
     // Let the demuxer read PCR and payload without parsing the field twice.
     #[inline]
-    pub(super) fn payload_after(&self, field: Option<&AdaptationField<'a>>) -> Option<&'a [u8]> {
+    pub fn payload_after(&self, field: Option<&AdaptationField<'a>>) -> Option<&'a [u8]> {
         let start = match field {
             Some(field) => 5 + field.as_bytes().len(),
             None => 4,

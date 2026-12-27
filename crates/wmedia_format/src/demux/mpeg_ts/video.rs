@@ -32,6 +32,13 @@ impl Pictures {
         }
     }
 
+    pub(super) fn branch(&self) -> Self {
+        Self {
+            sets: self.sets.clone(),
+            ..Self::new(self.sets.id, self.sets.hevc)
+        }
+    }
+
     pub(super) fn discard(&mut self) {
         match &mut self.splitter {
             Splitter::Avc(v) => **v = Default::default(),
@@ -76,7 +83,7 @@ impl Pictures {
 
 // Keep the original parameter set bytes. Re-encoding a parsed SPS can
 // change optional fields. Only the pair named by the slice is active.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Sets {
     id: u32,
     hevc: bool,
