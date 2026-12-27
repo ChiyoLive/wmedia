@@ -1,8 +1,8 @@
-# VP9 decoder on a GPU
+# VP9 decoders
 
-The decoder of [`wmedia_hw`](../../../../wmedia_hw/README.md#vp9) for 4:2:0 chroma with 8 and 10 bits. There is none in software yet. Measured with [`bench.py video dec vp9`](../../../README.md#follow-the-decoders) on the [speed stream](../../../datasets/README.md#encoded-streams).
+The decoders of [`wmedia_hw`](../../../../wmedia_hw/README.md#vp9) on a GPU and of [`wmedia_vpx_dec`](../../../../wmedia_vpx_dec/README.md) in [software](#software), both for 4:2:0 chroma with 8 and 10 bits. Measured with [`bench.py video dec vp9`](../../../README.md#follow-the-decoders) on the [speed stream](../../../datasets/README.md#encoded-streams).
 
-## Latest record
+## Latest record on a GPU
 
 2026-12-26, commit 105dd99, RTX 3060 with driver 610.88, Ryzen 7 3700X, Windows 11, FFmpeg 9.1 with the same interface, median of five rounds for Direct3D 12 and nine for Direct3D 11. The first value is wmedia, the second FFmpeg. Pictures stay in GPU memory. Speed and CPU time are [without the time to start](../../../README.md#follow-the-decoders).
 
@@ -15,7 +15,7 @@ The decoder of [`wmedia_hw`](../../../../wmedia_hw/README.md#vp9) for 4:2:0 chro
 - **Three to five rounds can be too few for Direct3D 11.** With five the CPU time per picture came out negative, as for [AV1](av1.md#latest-record), and the measurement stopped. It worked with `--rounds 9`.
 - The only stream has 263 pictures of 1080p with 8 bits at 41 Mbps. 4K and 10 bits have not been timed, because no such stream with a clear license was found.
 
-## Correctness
+## Correctness on a GPU
 
 2026-12-26, RTX 3060 with driver 610.88. Of the 314 streams of libvpx 233 match in every sample through Direct3D 12 and Direct3D 11, and so does the speed stream. The other 81 are refused:
 
@@ -37,6 +37,35 @@ Damaged copies of all streams with one seed neither crash nor hang, and the devi
 - **Order of the references.** DXVA lets the reference map have any order. The driver takes the coded sizes of the three references from the first three places of the map. If they are elsewhere and have different sizes, the prediction is scaled wrongly. The library puts the references first.
 - **Odd sizes.** Textures with chroma need even sizes, so a picture of 1079 rows has a texture with 1080.
 - **Limits.** As for H.265, Direct3D 12 claims all sizes. The library uses what Direct3D 11 reports, 128 to 8192 pixels.
+
+## Software
+
+**Correctness.** 2026-12-28. Of the 314 streams of libvpx, 304 match in every sample with 1, 2 and 8 threads. The other ten are refused, nine for their chroma format and one for 12 bits. Copies of all streams damaged with three seeds neither crash nor hang.
+
+**Speed.** Not records yet, because other programs used about a quarter of the processor. Only the ratios mean something. 2026-12-28, Ryzen 7 3700X, Windows 11, FFmpeg 9.1 with its own decoder, release build, best of three runs in turns. The game and the animation are 1080p clips encoded with libvpx at 8 Mbps.
+
+| Stream | Threads | fps, wmedia / FFmpeg | Ratio |
+|---|---:|---:|---:|
+| Game | 1 | 99 / 131 | 76% |
+| Animation | 1 | 145 / 189 | 77% |
+| train-40m | 1 | 29 / 38 | 76% |
+| Game | 8 | 469 / 521 | 90% |
+| Animation | 8 | 814 / 561 | 145% |
+| train-40m | 8 | 179 / 154 | 116% |
+
+With eight threads the goal of 90% is reached, with one it is not. One picture can start before the last one is done, and within a picture the columns of tiles are read at the same time.
+
+**Where the time goes** with one thread, from samples of the running decoder:
+
+| Part | Share |
+|---|---:|
+| Reading blocks and coefficients | 15–26% |
+| Prediction | about 22% |
+| Loop filter | about 18% |
+| Finding the motion vectors of neighbors | about 5% |
+
+- **10 bits have no vector code of their own.** The portable kernels are compiled for AVX2 there. In the microbenchmark this makes prediction up to three times as fast, but transforms and the loop filter hardly change. The same filter with 8 bits runs in 180 to 330 ns instead of 5.5 µs. The directional intra predictors use the same approach for 8 bits.
+- Fetching the reference blocks ahead of time gave nothing and was removed.
 
 ## For later
 

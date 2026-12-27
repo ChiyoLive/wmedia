@@ -181,6 +181,12 @@ class StreamTests(unittest.TestCase):
             file.write_text("f" * 32)
             self.assertRaises(ValueError, streams.confirmed, "stream", "h265", file)
 
+    def test_a_file_gets_the_name_of_its_codec(self):
+        file = self.root / "a.ivf"
+        file.write_bytes(b"DKIF\0\0 \0I420rest")
+        streams.name_codec(file, b"VP80")
+        self.assertEqual(file.read_bytes(), b"DKIF\0\0 \0VP80rest")
+
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
     def test_a_list_confirms_each_picture(self):
         row = ROW | {"codec": "vp9", "provider": "libvpx", "source_id": "vp90-2-a.webm", "members": ""}

@@ -26,7 +26,7 @@ SETS = ("conformance", "speed")
 # What FFmpeg calls the form that we store, and the filter that turns packets of a container into it.
 CODECS = {"h264": ("h264", "h264_mp4toannexb"), "h265": ("hevc", "hevc_mp4toannexb"),
           # The time of a packet is its number, because some streams have a time twice.
-          "vp9": ("ivf", "setts=ts=N"), "av1": ("ivf", "setts=ts=N")}
+          "vp8": ("ivf", "setts=ts=N"), "vp9": ("ivf", "setts=ts=N"), "av1": ("ivf", "setts=ts=N")}
 # Sound decoders may round differently, so the right output is kept too. For Opus there is one for a stereo and one
 # for a mono decoder. Both have two channels with 16 bits. The average counts for mono. AAC has one output with all
 # channels of the stream and 24 bits.
@@ -35,8 +35,8 @@ OPUS_FRAME = 4
 ARCHIVES = (".zip", ".tar.gz")
 # Far too large to download as a whole, so only the members are. The right outputs are in an archive of their own.
 OUTPUTS = {"compressedMp4.zip": "referencesWav.zip"}
-# FFmpeg's own decoder for VP9 also returns the lower spatial layers, and that for AV1 needs a GPU.
-REFERENCE = {"vp9": ["-c:v", "libvpx-vp9"], "av1": ["-c:v", "libdav1d"]}
+# These make the right output. FFmpeg's own decoder for VP9 also returns the lower spatial layers, and that for AV1 needs a GPU.
+REFERENCE = {"vp8": ["-c:v", "libvpx"], "vp9": ["-c:v", "libvpx-vp9"], "av1": ["-c:v", "libdav1d"]}
 # These have the MD5 of each picture in a file next to the stream.
 WITH_MD5 = ("libvpx", "libaom")
 SHA = r"[0-9a-f]{64}"
@@ -210,6 +210,13 @@ def build_aac(row, folder, root):
     return stream, output
 
 
+def name_codec(stream, name):
+    """Some IVF files of libvpx name the format of the pictures instead, and FFmpeg refuses them."""
+    with stream.open("r+b") as file:
+        file.seek(8)
+        file.write(name)
+
+
 def build(row, folder, root):
     """Return the stream and, if the source has them, the right outputs or the MD5 of one or of each picture."""
     if row["codec"] == "aac":
@@ -226,6 +233,8 @@ def build(row, folder, root):
         remux(row["codec"], files[0], stream, limit=["-copyinkf"])
     else:
         shutil.copyfile(files[0], stream)
+        if row["codec"] == "vp8":
+            name_codec(stream, b"VP80")
     if row["provider"] in WITH_MD5:
         md5 = row | {"source_id": row["source_id"] + ".md5"}
         corpus.fetch(md5, root)

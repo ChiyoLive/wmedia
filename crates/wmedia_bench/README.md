@@ -27,13 +27,14 @@ Use the `bench` function above for the examples below. The runner verifies the s
 |---|---|---|
 | `video enc h264` | Video from `av.enc.csv`, or H.264 streams for NVENC | `check`, `speed`, `quality`, `report`, [product runs and diagnostics](#compare-against-the-reference-encoders) |
 | `video dec h264` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
-| `video dec h265`, `video dec vp9`, `video dec av1` | Streams of the format from `av.dec.csv`, only with `--backend d3d12` or `d3d11` | `check`, `speed`, `report` |
+| `video dec vp8`, `video dec vp9` | Streams of the format from `av.dec.csv` | `check`, `speed`, `report` |
+| `video dec h265`, `video dec av1` | Streams of the format from `av.dec.csv`, only with `--backend d3d12` or `d3d11` | `check`, `speed`, `report` |
 | `audio enc aac`, `audio enc opus` | Audio from `av.enc.csv`, `--input synthetic`, or an unsaved local file | `check`, `speed`, `quality`, `report` |
 | `audio dec aac`, `audio dec opus` | Streams of the format from `av.dec.csv` | `check`, `speed`, `report` |
 | `mux mp4`, `mux fmp4`, `mux flv` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
 
 - For raw clips select `--split dev` or `--split regression`. Repeat the option to combine both. `--manifest PATH` requires a matching `.lock.csv`. Holdout media stay closed, including when a clip is named directly.
-- For encoded streams select `--set speed` or `--set conformance`. The latter exercises decoder support and rejection. Use the speed set for timing and muxing. Opus has only the conformance set, for both.
+- For encoded streams select `--set speed` or `--set conformance`. The latter exercises decoder support and rejection. Use the speed set for timing and muxing. Opus has only the conformance set, for both. VP8 has no speed stream yet.
 - `speed` checks correctness, then takes the median of three alternating rounds by default. `--rounds 1` is useful for a smoke test. Run one job at a time. Linux, macOS and Windows monitor other CPU activity. On Linux the monitor respects affinity and counts stolen VM time.
 - `quality` measures fidelity and actual bitrate outside speed trials. H.264 product decisions use [separate, fully verified measurements](#compare-against-the-reference-encoders).
 - `report` reads measurements without a media cache. Use `--machine "CPU name"` for a different processor. H.264 curve reports need the Rust driver for BD-rate integration. A regression returns a nonzero status.
@@ -87,7 +88,7 @@ bench video dec h265 speed --set speed --backend d3d12 --save
 - **The goal is 90% of FFmpeg's speed**, as for the encoders. It does not block a change yet.
 - **Starting does not count.** Each round decodes a stream once and five times in a row. `fps` and `cpu` come from the difference between the two. With many threads a stream takes half a second, so the start would move the ratio by up to ten points, and on a GPU creating a decoder takes as long as many pictures. Only one software thread decodes each stream just once. That takes seconds, so the start hardly matters.
 - **Other programs.** A run counts only while they use less than one core in eight. The tool waits for that, repeats a disturbed run without looking at its speed, and gives up after ten in a row. With `--save` each finished point is kept. Choose the missing ones with `--input` and `--threads`.
-- **Formats.** Each format is a component of its own with its own reports. H.265, VP9 and AV1 have no decoder in software, so `check` and `speed` require a `--backend`.
+- **Formats.** Each format is a component of its own with its own reports. H.265 and AV1 have no decoder in software, so `check` and `speed` require a `--backend`. VP8 has only one in software.
 - **On a GPU** the pictures of both programs stay in its memory. The goal is the same speed, because both wait for the same hardware.
 - **Records.** The [decoder archive](research/video/dec/results.csv) retains earlier measurements. Use `--save` for a new measurement series.
 
@@ -102,7 +103,7 @@ bench video dec h265 speed --set speed --backend d3d12 --save
 | `download_p50`, `download_p95` | Only on a GPU: time to copy a picture to memory, for a program that needs it there. Measured in a run of its own with 60 packets per second. Compare it with earlier records |
 | `first_frame` | From opening our decoder to receiving the first picture. The device is there before. FFmpeg has no such number, so compare it with earlier records |
 
-If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.yuv` names the first wrong sample. `dec h265`, `dec vp9` and `dec av1` do it for the other formats. Pictures with 10 bits are `yuv420p10le`.
+If `check` finds wrong pictures, `wmedia_bench dec h264 compare STREAM PICTURES.yuv` names the first wrong sample. `dec h265`, `dec vp8`, `dec vp9` and `dec av1` do it for the other formats. Pictures with 10 bits are `yuv420p10le`.
 
 ## Follow the encoders
 

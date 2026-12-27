@@ -28,7 +28,9 @@ RECORDS = records.Records("decoder", ("decoder", "backend", "version", "stream_i
 FFMPEG = {"software": [], **{name: ["-hwaccel", name + "va", "-hwaccel_output_format", name]
                              for name in ("d3d12", "d3d11")}}
 # What we have no software decoder for.
-GPU_ONLY = ("h265", "vp9", "av1")
+GPU_ONLY = ("h265", "av1")
+# What no GPU backend decodes.
+SOFTWARE_ONLY = ("vp8",)
 # How often the longer of two runs decodes the same stream in a row.
 REPEAT = 5
 # Packets per second of a live source, and the threads that software has for it.
@@ -51,6 +53,11 @@ def wmedia(args, row, command, *rest, threads):
             "--backend", args.backend, "--threads", 0 if threads == 1 else threads]
 
 
+def may_reject(args, row):
+    """Only GPUs have limits for the size."""
+    return bool(row["needs"]) and (args.backend != "software" or row["needs"] != "picture_size")
+
+
 def problem(args, row, threads):
     """Decode once and compare all samples. Return what is wrong, or nothing."""
     with tempfile.TemporaryFile("w+", encoding="utf-8") as log:
@@ -63,7 +70,7 @@ def problem(args, row, threads):
         return f"failed: {text.strip()[-300:]}"
     result = process.values(text)
     if "unsupported" in result:
-        return "" if row["needs"] else f"rejected: {result['unsupported']}"
+        return "" if may_reject(args, row) else f"rejected: {result['unsupported']}"
     if result["damaged"] != "0":
         return f"{result['damaged']} pictures of an intact stream are marked as damaged"
     return "" if sha == row["output_sha256"] else "wrong pictures. Find the first with the compare command"
@@ -96,7 +103,7 @@ def check(args, rows):
             if text:
                 bad += 1
                 print(f"{row['stream_id']} with {threads} threads {text}", flush=True)
-    lacking = sum(bool(row["needs"]) for row in rows.values())
+    lacking = sum(may_reject(args, row) for row in rows.values())
     print(f"{len(rows)} streams, {lacking} with features that a decoder may reject, {bad} of {len(jobs)} runs failed")
     return not bad
 
@@ -198,7 +205,7 @@ def measure(args, version, row, threads):
 
 def speed(args, rows):
     version = records.versions(args)
-    lacking = [name for name, row in rows.items() if row["needs"]]
+    lacking = [name for name, row in rows.items() if may_reject(args, row)]
     if lacking:
         raise ValueError(f"cannot time streams that a decoder may reject: {', '.join(lacking)}")
     if not check(args, rows):
@@ -304,7 +311,7 @@ def main(argv, prog, codec):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     driver.options(parser, encoded=True)
     parser.set_defaults(codec=codec)
-    backends = [name for name in FFMPEG if name != "software" or codec not in GPU_ONLY]
+    backends = [name for name in FFMPEG if codec not in (GPU_ONLY if name == "software" else SOFTWARE_ONLY)]
     default = "default software" if "software" in backends else "required to measure"
     parser.add_argument("--backend", choices=backends, help=f"{default}, reports include all backends")
     parser.add_argument("--threads", type=thread_counts, help="for example 1,4,8,all. Only for software")

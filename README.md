@@ -6,7 +6,7 @@ wmedia is a Rust-native audio and video processing ecosystem, released under the
 
 Parts of it are already in use, and proven, in our cross-platform cloud live production software [ChiyoCast](https://chiyocast.com). The repository as a whole, however, is still at an early stage, and its APIs may change incompatibly at any time.
 
-The [H.264 decoder](crates/wmedia_h264_dec/README.md) covers progressive Baseline, Main and High streams, matches the ITU conformance streams in that range and can decode several pictures at once on an application thread pool. On Windows a GPU [decodes H.264, HEVC, VP9 and AV1](crates/wmedia_hw/README.md#decoding), including 10-bit video, through Direct3D 12 or 11.
+The [H.264 decoder](crates/wmedia_h264_dec/README.md) covers progressive Baseline, Main and High streams, matches the ITU conformance streams in that range and can decode several pictures at once on an application thread pool. The [VP8 and VP9 decoder](crates/wmedia_vpx_dec/README.md) matches libvpx on its test streams and also decodes WebM video with transparency. On Windows a GPU [decodes H.264, HEVC, VP9 and AV1](crates/wmedia_hw/README.md#decoding), including 10-bit video, through Direct3D 12 or 11.
 
 [Container input](crates/wmedia_format/README.md#read-a-container) reads MP4, fMP4, QuickTime MOV, MKV, WebM with alpha, MPEG-TS and FLV. Supply byte ranges or successive chunks and receive packets with their timestamps and stream descriptions. Enable the `format` feature for `wmedia::format::demux`.
 
@@ -139,6 +139,7 @@ Parts of wmedia are based on or inspired by these open-source projects. Thank yo
 | [OpenH264](https://github.com/cisco/openh264) (Cisco) | [BSD-2-Clause](crates/wmedia_h264_enc/LICENSE-OpenH264) | [CABAC tables](crates/wmedia_h264/LICENSE-OpenH264); motion search candidates and partition screening, rewritten in Rust |
 | [libavc](https://android.googlesource.com/platform/external/libavc) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_h264/LICENSE-libavc) | Initial CABAC states of P and B slices |
 | [libxaac](https://github.com/ittiam-systems/libxaac) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC tables, the psychoacoustic model and the HE-AAC tools, rewritten in Rust |
+| [libvpx](https://chromium.googlesource.com/webm/libvpx) (WebM Project) | [BSD-3-Clause](crates/wmedia_vpx_dec/LICENSE-libvpx) | VP8 and VP9 tables, transforms, loop filters and the decoding process, rewritten in Rust |
 | [mp4-rust](https://github.com/alfg/mp4-rust) | [MIT](crates/wmedia_format/LICENSE-mp4-rust) | MP4 boxes, sample tables and fragment parsing |
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | [MIT](crates/wmedia_format/LICENSE-matroska-demuxer) | Matroska and WebM elements, blocks and lacing |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | [MIT](crates/wmedia_format/LICENSE-mpeg2) | MPEG-TS synchronization, tables, PES and timestamps |

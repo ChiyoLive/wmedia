@@ -33,7 +33,7 @@ For codec changes, install the external FFmpeg and x264 executables and run the 
 
 ```sh
 cargo test --locked --release --all-features -p wmedia_h264_enc -p wmedia_format -p wmedia_audio -- --include-ignored
-cargo bench --locked -p wmedia_dsp --bench h264 -- --test
+cargo bench --locked -p wmedia_dsp --bench h264 --bench vpx -- --test
 ```
 
 - Upgrade Rust in its own pull request, when we need a new feature or a fix, or before a release. Change the version only in `rust-toolchain.toml` and fix what the new Clippy finds. Repeat all checks and take new speed records, because the compiler changes the speed.

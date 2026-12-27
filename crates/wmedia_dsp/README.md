@@ -1,6 +1,6 @@
 # wmedia_dsp
 
-Portable reference kernels for media processing. The H.264 module provides 4×4 forward and inverse integer transforms, SATD, a 2×2 Hadamard transform for 4:2:0 chroma DC and strong and weak deblocking for a single edge line. Quantization policy belongs to the encoder.
+Kernels for media processing, each with a portable reference. There are modules for H.264 and for [VP8 and VP9](#vp8-and-vp9). The H.264 module provides 4×4 forward and inverse integer transforms, SATD, a 2×2 Hadamard transform for 4:2:0 chroma DC and strong and weak deblocking for a single edge line. Quantization policy belongs to the encoder.
 
 ## DCT-IV rotations
 
@@ -74,9 +74,20 @@ assert_eq!(dsp.luma_sad(block, block, [1, 2], Sampling::Full, 500), Some(0));
 
 For deblocking, use `luma_edge_offset` and `chroma_edge_offset` of `DspFns`, which take indexA and indexB separately. The AVX2 vertical filters transpose the validated columns and write the results back in groups, without assuming padding on the last row.
 
+## VP8 and VP9
+
+`vp8::Vp8Fns` and `vp9::Vp9Fns` hold the kernels of the [decoder](../wmedia_vpx_dec/README.md): prediction, inverse transforms and the loop filter, for VP9 also scaled and intra prediction. `Vp9Fns` is generic over the sample, `u8` for 8 bits and `u16` for 10. Choose a table once with `Vp8Fns::detect()` or `Sample::kernels()`.
+
+The vector kernels are written once over a small set of vector types with an implementation each for AVX2, NEON and the simd128 of WebAssembly. A browser cannot tell a module what it supports, so simd128 needs a build with `-C target-feature=+simd128`. Without vectors the portable kernels run. Intra prediction and everything with 10 bits have no vector code of their own. There the portable kernels are compiled for the instruction set.
+
+Both slices of a call have to contain the whole footprint of the kernel, or it panics. For prediction with a fraction this includes the samples around the block that the filter reads.
+
+The kernels are ported in part from libvpx. See [LICENSE-libvpx](LICENSE-libvpx).
+
 For native differential tests and per-kernel benchmarks, run these commands from the workspace.
 
 ```sh
 cargo test --locked -p wmedia_dsp
 cargo bench --locked -p wmedia_dsp --bench h264
+cargo bench --locked -p wmedia_dsp --bench vpx
 ```

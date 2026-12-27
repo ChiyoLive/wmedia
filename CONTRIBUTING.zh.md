@@ -33,7 +33,7 @@ cargo test --workspace --all-features --locked --release
 
 ```sh
 cargo test --locked --release --all-features -p wmedia_h264_enc -p wmedia_format -p wmedia_audio -- --include-ignored
-cargo bench --locked -p wmedia_dsp --bench h264 -- --test
+cargo bench --locked -p wmedia_dsp --bench h264 --bench vpx -- --test
 ```
 
 - 升级 Rust 要单独开 PR，只在需要新功能或修复，或者准备发版时进行。版本只在 `rust-toolchain.toml` 里改，新版 Clippy 报的问题一并修好。编译器会影响速度，所以要重跑全部检查，并重新记录速度。

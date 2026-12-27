@@ -1,11 +1,11 @@
 # wmedia_vp9
 
-VP9 bitstream syntax without a decoder for the samples:
+VP9 bitstream syntax and the decoding process around the part that decodes the samples:
 
 - Superframes, which pack several pictures into one packet
 - The uncompressed header of each picture, with everything that it inherits from earlier ones
 - The eight reference pictures, and which state of the decoder a picture continues
-- `decode::Pipeline` turns packets into pictures. A backend decodes the single pictures. The one in [`wmedia_hw`](../wmedia_hw/README.md) uses the GPU
+- `decode::Pipeline` turns packets into pictures. A backend decodes the single pictures. The one in [`wmedia_hw`](../wmedia_hw/README.md) uses the GPU, the one in [`wmedia_vpx_dec`](../wmedia_vpx_dec/README.md) is software
 
 The supported video has 4:2:0 chroma and 8 or 10 bits per sample, as in the profiles 0 and 2. Other streams are refused with an `Unsupported` error that names the feature.
 
