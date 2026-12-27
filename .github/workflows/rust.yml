@@ -24,6 +24,8 @@ jobs:
       - run: rustup toolchain install --no-self-update # the version in rust-toolchain.toml
       - run: cargo fmt --all --check
       - run: cargo check -p wmedia --no-default-features --locked
+      - name: Test the default AAC-LC decoder without HE-AAC
+        run: cargo test --locked -p wmedia_audio --lib --test aac_decoder
       - run: cargo check --workspace --all-features --locked --target wasm32-unknown-unknown
       - run: cargo doc --workspace --all-features --no-deps --locked
         env:

@@ -2,6 +2,17 @@
 
 Portable reference kernels for media processing. The H.264 module provides 4×4 forward and inverse integer transforms, SATD, a 2×2 Hadamard transform for 4:2:0 chroma DC and strong and weak deblocking for a single edge line. Quantization policy belongs to the encoder.
 
+## DCT-IV rotations
+
+`dct4::Rotations::detect()` selects AVX2 on x86-64 when available. `Rotations::scalar()` selects the portable reference. AAC uses both rotations for blocks of 128 and 1024 real samples. For a block of 2N samples, pass N pairs of cosine and sine weights and N samples each of the real and imaginary parts. N must be divisible by eight. Unaligned buffers need no padding.
+
+`pre` pairs even and reversed odd samples and rotates them into split arrays for the FFT. `post` rotates the FFT output, negates and reverses the imaginary part, and interleaves it with the real part. Both backends keep the order of the floating-point operations and avoid fused multiply-add.
+
+```sh
+cargo test --locked -p wmedia_dsp --test dct4
+cargo bench --locked -p wmedia_dsp --bench dct4
+```
+
 ## Motion prediction and search
 
 For variance AQ, `luma_variance` returns the population variance rounded down over the visible pixels of a full or cropped macroblock. It computes the sum and squared norm before dividing, preserving the fractional part of the mean. Full 16×16 blocks use AVX2 where available.

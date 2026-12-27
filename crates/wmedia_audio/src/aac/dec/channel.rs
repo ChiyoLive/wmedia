@@ -158,7 +158,11 @@ impl Random {
 // A quarter of the exponent is the unit of all gains.
 fn gain(quarters: i32) -> f32 {
     const ROOTS: [f32; 4] = [1., 1.189_207_1, std::f32::consts::SQRT_2, 1.681_792_9];
-    ROOTS[(quarters & 3) as usize] * 2f32.powi(quarters >> 2)
+    // The clamped exponents (-100..=100) stay in the normal f32 range.
+    // Scaling by an integral power of two only changes the exponent.
+    debug_assert!((-400..=400).contains(&quarters));
+    let root = ROOTS[(quarters & 3) as usize].to_bits();
+    f32::from_bits(root.wrapping_add(((quarters >> 2) as u32) << 23))
 }
 
 impl Channel {
@@ -415,16 +419,35 @@ impl Channel {
 
 // Add the prediction from earlier results.
 fn predict<'a>(lines: impl Iterator<Item = &'a mut f32>, coefficients: &[f32]) {
-    let order = coefficients.len();
-    let mut state = [0f32; 12];
-    for v in lines {
-        let mut sum = *v;
-        for (s, c) in state[..order].iter().zip(coefficients) {
-            sum -= s * c;
+    // A fixed order lets the compiler keep the history in registers
+    // without changing the order of the floating-point operations.
+    fn filter<'a, const N: usize>(lines: impl Iterator<Item = &'a mut f32>, c: &[f32]) {
+        let c = &c[..N];
+        let mut state = [0f32; N];
+        for v in lines {
+            let mut sum = *v;
+            for i in 0..N {
+                sum -= state[i] * c[i];
+            }
+            state.copy_within(..N - 1, 1);
+            state[0] = sum;
+            *v = sum;
         }
-        state.copy_within(..order - 1, 1);
-        state[0] = sum;
-        *v = sum;
+    }
+    match coefficients.len() {
+        1 => filter::<1>(lines, coefficients),
+        2 => filter::<2>(lines, coefficients),
+        3 => filter::<3>(lines, coefficients),
+        4 => filter::<4>(lines, coefficients),
+        5 => filter::<5>(lines, coefficients),
+        6 => filter::<6>(lines, coefficients),
+        7 => filter::<7>(lines, coefficients),
+        8 => filter::<8>(lines, coefficients),
+        9 => filter::<9>(lines, coefficients),
+        10 => filter::<10>(lines, coefficients),
+        11 => filter::<11>(lines, coefficients),
+        12 => filter::<12>(lines, coefficients),
+        _ => unreachable!("validated TNS order"),
     }
 }
 
@@ -577,9 +600,38 @@ mod tests {
     }
 
     #[test]
+    fn every_tns_order_matches_the_recurrence_in_both_directions() {
+        let coefs: [f32; 12] = std::array::from_fn(|k| (k as f32 - 6.) / 64.);
+        let input: [f32; 64] = std::array::from_fn(|i| (i * 17 % 23) as f32 - 11.);
+        for order in 1..=12 {
+            let c = &coefs[..order];
+            for down in [false, true] {
+                let mut expected = input;
+                let mut actual = input;
+                if down {
+                    expected.reverse();
+                    predict(actual.iter_mut().rev(), c);
+                } else {
+                    predict(actual.iter_mut(), c);
+                }
+                for i in 0..expected.len() {
+                    for k in 0..order.min(i) {
+                        expected[i] -= expected[i - 1 - k] * c[k];
+                    }
+                }
+                if down {
+                    expected.reverse();
+                }
+                assert_eq!(actual, expected, "order {order} down {down}");
+            }
+        }
+    }
+
+    #[test]
     fn gains_are_quarter_powers_of_two() {
-        for q in -400..200 {
+        for q in -400..=400 {
             let wanted = 2f64.powf(f64::from(q) / 4.);
+            assert_eq!(gain(q), wanted as f32, "{q}");
             assert!((f64::from(gain(q)) / wanted - 1.).abs() < 1e-6, "{q}");
         }
     }

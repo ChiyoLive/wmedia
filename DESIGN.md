@@ -85,9 +85,13 @@ flowchart TD
     facade --> enc["wmedia_h264_enc / wmedia_h264_dec"]
     facade --> scale["wmedia_scale"]
     facade --> fmt["wmedia_format"]
-    facade --> back["wmedia_audio / wmedia_hw"]
+    facade --> audio["wmedia_audio"]
+    facade --> back["wmedia_hw"]
     enc --> syntax["wmedia_h264"]
     enc --> dsp["wmedia_dsp"]
+    audio --> dsp
+    audio --> core
+    audio --> aac["wmedia_aac"]
     scale --> dsp
     scale --> core["wmedia_core"]
     enc --> core
@@ -119,7 +123,7 @@ flowchart TD
 | `wmedia_aac` | AAC stream description: AudioSpecificConfig, profiles, channel layouts, `esds` bytes and the codec type shared by encoders, decoders and containers | core |
 | `wmedia_format` | sans-IO containers and per-reader mappings. See [supported inputs and outputs](#72-formats-in-the-first-release) | core, aac, av1, h264, h265, vp9, opus headers |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
-| `wmedia_audio` | AAC-LC encoder, AAC-LC and HE-AAC decoder, stereo downmix; later resampling | core, aac |
+| `wmedia_audio` | AAC-LC encoder and decoder, optional HE-AAC decoder, stereo downmix; later resampling | core, aac, dsp |
 | `wmedia_opus` | Opus stream descriptions, packet framing and optional SILK, Hybrid and CELT sessions | core |
 | `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | Feature-gated facade | core, other components optional |
@@ -288,6 +292,7 @@ Kernels in the first release:
 - Intra prediction (all directions)
 - Variance (for AQ)
 - Pixel format conversion (used by `wmedia_scale`)
+- DCT-IV rotations shared by AAC encoding and decoding. AVX2 handles eight complex samples at a time on x86-64. Other CPUs use the portable implementation.
 
 Every kernel must have:
 
@@ -528,7 +533,7 @@ The index is written at the end, so an interrupted recording has none. For a rec
 - `wmedia_opus` implements the core sessions in safe Rust. Its default `codec` feature adds the encoder and decoder. Header parsing and packet reframing also build without it.
 - Both directions use mono or stereo at 48 kHz. The existing constructor keeps 20 ms CELT packets and 120 samples of delay. Configurable speech and audio use 312 samples of delay and support SILK, Hybrid and CELT. Packet duration, bitrate, loss estimates, in-band FEC and DTX are session settings. The caller controls playout and reports gaps in samples.
 - AAC: a pure Rust AAC-LC encoder for 44.1 and 48 kHz, mono and stereo, is the same encoder on every platform. libxaac is the reference for tables and the psychoacoustic model.
-- The AAC decoder is our own as well, because Symphonia has no HE-AAC. It decodes AAC-LC and HE-AAC v1 and v2 with up to eight channels within the limits of the ISO conformance streams. libxaac is the reference for the HE-AAC tools. A separate function mixes surround sound to stereo.
+- The AAC decoder is our own as well, because Symphonia has no HE-AAC. It decodes AAC-LC with up to eight channels. The optional `he-aac` feature adds HE-AAC v1 and v2. The default build omits the SBR and parametric stereo decoder. Both builds read stream descriptions and check decoded audio against the ISO conformance limits in tests. libxaac is the reference for the HE-AAC tools. A separate function mixes surround sound to stereo.
 - Track the speed and sound quality of both encoders and the speed of both decoders in the benchmarks. FFmpeg with its own AAC codec and with libopus serves as the control.
 
 ### 8.3 `wmedia_hw`

@@ -94,6 +94,30 @@ fn our_encoder_comes_back_at_the_same_position() {
 }
 
 #[test]
+fn reset_keeps_no_samples_or_positions_across_streams() {
+    let mut decoder = AacDecoder::new();
+    for (rate, channels) in [(48_000, 2), (44_100, 1), (48_000, 2)] {
+        let packets = encode(media(rate, channels), &music(rate, channels as usize, 6000));
+        let mut fresh = AacDecoder::new();
+        decoder.reset().unwrap();
+        let pending = packets[1].clone();
+        for mut packet in packets {
+            packet.timing.pts = None;
+            let wanted = decode(&mut fresh, packet.clone()).unwrap();
+            let actual = decode(&mut decoder, packet).unwrap();
+            assert_eq!(actual.media(), wanted.media());
+            assert_eq!(actual.pts, wanted.pts);
+            for c in 0..channels as usize {
+                assert_eq!(actual.channel(c), wanted.channel(c));
+            }
+        }
+        // Leave a queued block and a position for reset to discard.
+        decoder.send(pending).unwrap();
+        decoder.finish().unwrap();
+    }
+}
+
+#[test]
 fn session_contract() {
     let packets = encode(media(48_000, 2), &music(48_000, 2, 5000));
     let mut decoder = AacDecoder::new();
@@ -165,6 +189,28 @@ fn other_kinds_of_aac_are_refused() {
 }
 
 #[test]
+fn he_aac_descriptions_require_the_feature() {
+    // Sync extension, hierarchical SBR, and hierarchical parametric stereo.
+    for init in [
+        &[0x13, 0x10, 0x56, 0xe5, 0x98][..],
+        &[0x2b, 0x11, 0x88, 0],
+        &[0xeb, 0x09, 0x88, 0],
+    ] {
+        let packet = Packet {
+            stream: stream(init),
+            data: Bytes::new(),
+            timing: Default::default(),
+            flags: Default::default(),
+        };
+        let error = decode(&mut AacDecoder::new(), packet).unwrap_err();
+        #[cfg(not(feature = "he-aac"))]
+        assert!(matches!(error, Error::Unsupported { .. }), "{error}");
+        #[cfg(feature = "he-aac")]
+        assert_eq!(error, Error::Damaged); // The description was accepted.
+    }
+}
+
+#[test]
 fn damaged_data_never_panics_and_stays_finite() {
     let mut random = Random(0x2545_f491);
     let packets = encode(media(48_000, 2), &music(48_000, 2, 60_000));
@@ -174,7 +220,9 @@ fn damaged_data_never_panics_and_stays_finite() {
         &[0x11, 0x90],
         &[0x11, 0xb0],
         &[0x11, 0xb8],
+        #[cfg(feature = "he-aac")]
         &[0x13, 0x10, 0x56, 0xe5, 0x98],
+        #[cfg(feature = "he-aac")]
         &[0xeb, 0x09, 0x88, 0x00],
     ]
     .map(stream);

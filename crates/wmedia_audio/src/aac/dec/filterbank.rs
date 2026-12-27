@@ -30,6 +30,17 @@ fn kaiser_slope(n: usize, alpha: f64) -> Vec<f32> {
         .collect()
 }
 
+// Most non-silent blocks have energy in the first few lines. Compare
+// complete groups so silent channels need only one branch per group.
+fn silent<const N: usize>(spectrum: &[f32; N]) -> bool {
+    const { assert!(N.is_multiple_of(16)) };
+    spectrum
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .all(|chunk| *chunk == [0.; 16])
+}
+
 /// Turns spectra into samples. The windows have two shapes, sine and
 /// Kaiser-Bessel derived.
 pub struct Filterbank {
@@ -68,6 +79,12 @@ impl Filterbank {
         overlap: &mut [f32; FRAME],
         out: &mut [f32; FRAME],
     ) {
+        // A silent spectrum still has the previous window to emit.
+        if silent(spectrum) {
+            out.copy_from_slice(overlap);
+            overlap.fill(0.);
+            return;
+        }
         if sequence == Sequence::Short {
             return self.run_short(spectrum, shapes, overlap, out);
         }
@@ -111,6 +128,9 @@ impl Filterbank {
     ) {
         let mut sum = [0f32; SHORT_SPAN];
         for (n, spectrum) in spectrum.as_chunks_mut::<SHORT>().0.iter_mut().enumerate() {
+            if silent(spectrum) {
+                continue;
+            }
             self.short.run(spectrum);
             let rise = &self.short_slopes[shapes[usize::from(n > 0)]];
             let fall = &self.short_slopes[shapes[1]];
@@ -164,6 +184,30 @@ mod tests {
                 s as i32 as f32 / 65536.
             })
             .collect()
+    }
+
+    #[test]
+    fn silent_blocks_emit_the_previous_tail_once() {
+        let mut bank = Filterbank::new();
+        for sequence in [
+            Sequence::Long,
+            Sequence::Start,
+            Sequence::Short,
+            Sequence::Stop,
+        ] {
+            let mut spectrum = [0.; FRAME];
+            let mut overlap = [0.; FRAME];
+            let mut out = [0.; FRAME];
+            spectrum[FRAME - 1] = 1.;
+            bank.run(&mut spectrum, sequence, [0, 1], &mut overlap, &mut out);
+            let tail = overlap;
+            assert!(tail.iter().any(|&v| v != 0.));
+            spectrum.fill(-0.);
+            bank.run(&mut spectrum, sequence, [1, 0], &mut overlap, &mut out);
+            assert_eq!(out, tail);
+            bank.run(&mut spectrum, sequence, [0, 0], &mut overlap, &mut out);
+            assert_eq!(out, [0.; FRAME]);
+        }
     }
 
     #[test]

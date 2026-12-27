@@ -226,9 +226,18 @@ The [AAC notes](research/audio/enc/aac.md) have the results, and [results.csv](r
 
 ## Follow the AAC decoder
 
-Compare the decoder for AAC-LC and HE-AAC with the one of FFmpeg.
+The standard build measures AAC-LC against FFmpeg. Use explicit LC inputs, for example the 5.1 stream below. Decoder speed measurements need Linux or Windows.
 
 ```sh
+python3 "$B/tools/common/streams.py" sync --stream al07_48
+bench audio dec aac check --input al07_48
+bench audio dec aac speed --input al07_48
+```
+
+Both full sets also include HE-AAC. Build with `he-aac` for these commands. The driver checks every selected input, including extensions.
+
+```sh
+cargo build --release --locked -p wmedia_bench --features rayon,he-aac --bin wmedia_bench
 python3 "$B/tools/common/streams.py" sync --codec aac
 bench audio dec aac check --set conformance
 bench audio dec aac speed --set speed --save

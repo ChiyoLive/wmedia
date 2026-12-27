@@ -1,6 +1,8 @@
 # wmedia_audio
 
-AAC written in Rust: an encoder for AAC-LC, and a decoder for AAC-LC and HE-AAC with up to eight channels. It also mixes surround sound to stereo. Resampling is planned. Opus is in [wmedia_opus](../wmedia_opus/README.md). Device management and mixing belong to the application.
+AAC written in Rust: an encoder for AAC-LC, and a decoder for AAC-LC and optionally HE-AAC with up to eight channels. It also mixes surround sound to stereo. Resampling is planned. Opus is in [wmedia_opus](../wmedia_opus/README.md). Device management and mixing belong to the application.
+
+The encoder and decoder use the same [DCT-IV rotations](../wmedia_dsp/README.md#dct-iv-rotations). They select AVX2 on x86-64 when available. Other CPUs use the portable implementation.
 
 ## Encode AAC-LC
 
@@ -47,6 +49,12 @@ See the [benchmark](../wmedia_bench/README.md#follow-the-aac-encoder) for speed 
 
 ## Decode AAC
 
+The default build decodes AAC-LC. Enable the `he-aac` Cargo feature on `wmedia_audio` or the `wmedia` facade to compile SBR and parametric stereo for HE-AAC v1 and v2. The encoder always produces AAC-LC.
+
+Without `he-aac`, the first packet whose AudioSpecificConfig announces HE-AAC returns `Error::Unsupported`. For streams described as AAC-LC the decoder skips fill elements and plays the LC core at its own sample rate and channel count. Stream descriptions remain readable with [wmedia_aac](../wmedia_aac/README.md).
+
+Cargo combines features requested by dependencies. `--all-features` also enables HE-AAC. Check the application build with `cargo tree -e features -i wmedia_audio`. Review the [patent notice](../../README.md#license-and-intellectual-property) before distribution.
+
 ```rust
 use wmedia_aac::AudioSpecificConfig;
 use wmedia_audio::{aac::{AacDecoder, Error}, downmix_to_stereo};
@@ -77,7 +85,8 @@ fn decode(packets: Vec<Packet<Audio>>) -> Result<Vec<PcmBlock>, Error> {
 - **Not supported.** AAC Main, SSR, LTP, the low delay and error resilient types, xHE-AAC, height speakers and frames of 960 samples. The first packet returns `Error::Unsupported`, or `Error::Description` if the description already cannot be read.
 - **Output.** One block of 1024 samples for each packet, or 2048 with SBR, with the position of the packet. Channels have the order of WAV files. `AudioSpecificConfig::speakers` tells which ones are present.
 - **Start and end.** The decoder does not remove samples that only prepare it, or those beyond the end. The container knows how many there are. SBR delays the sound by another 962 samples of its output rate, and the blocks do not account for that either.
-- **HE-AAC without an announcement.** Some streams describe only AAC-LC and have the extension in the packets. The blocks then have twice the sample rate, and stereo for v2, from the first packet with the data. Read the format from `PcmBlock::media`. This works for a core rate of up to 24 kHz. Above that the extension must be announced, or only the AAC-LC part plays.
+- **HE-AAC without an announcement (with `he-aac`).** Some streams describe only AAC-LC and have the extension in the packets. The blocks then have twice the sample rate, and stereo for v2, from the first packet with the data. Read the format from `PcmBlock::media`. This works for a core rate of up to 24 kHz. Above that the extension must be announced, or only the AAC-LC part plays.
+- **Reset.** A decoder can reuse its transform tables, windows and scratch buffers across streams. Reset clears pending output, timestamps, overlap and all other stream state.
 - **Damaged packets.** `send` hands them back with `Error::Damaged`, and the next one can follow. The gap is not filled. AAC has no checksum by itself, so some damage goes unnoticed.
 - **Accuracy.** The decoder uses floating point and stays within the limits of the ISO conformance streams. Parametric stereo is the baseline version, which ignores phase differences.
 

@@ -5,14 +5,19 @@ edition.workspace = true
 # The AAC codec adapts parts of libxaac, which uses the same license. See
 # LICENSE-libxaac for the notice to keep.
 license.workspace = true
-description = "AAC-LC encoding, AAC-LC and HE-AAC decoding, stereo downmix. Resampling is planned. No device management or mixing policy."
+description = "AAC-LC encoding and decoding, optional HE-AAC decoding, stereo downmix."
 
 [lints]
 workspace = true
 
+[features]
+default = []
+he-aac = []
+
 [dependencies]
 wmedia_aac.workspace = true
 wmedia_core.workspace = true
+wmedia_dsp.workspace = true
 
 [dev-dependencies]
 wmedia_format.workspace = true
