@@ -1,10 +1,10 @@
 # Opus encoder next to libopus
 
-The encoder of [`wmedia_opus`](../../../../wmedia_opus/README.md), which is rusty-opus 1.2.2 at complexity 10. The control is libopus in FFmpeg 9.1 with its defaults, also complexity 10. Repeat this with [`bench.py audio enc opus`](../../../README.md#follow-the-opus-codec).
+The encoder of [`wmedia_opus`](../../../../wmedia_opus/README.md), which is rusty-opus 1.2.3 at complexity 10. The control is libopus in FFmpeg 9.1 with its defaults, also complexity 10. Repeat this with [`bench.py audio enc opus`](../../../README.md#follow-the-opus-codec).
 
 ## Latest measurement
 
-2026-12-26, Ryzen 7 3700X, Windows 11, the six development [sound clips](../../../datasets/README.md#sound-clips), 110 seconds. Measured before the first commit, so there is no record in a history file yet.
+2026-12-26, Ryzen 7 3700X, Windows 11, the six development [sound clips](../../../datasets/README.md#sound-clips), 110 seconds. Measured with version 1.2.2 before the first commit, so there is no record in a history file yet. The encoder is the same in 1.2.3, and the speed was 146% there on 2026-12-27.
 
 **Speed** at 96 kbit/s, stereo, 20 ms, one thread, median of three rounds: 215 times real time next to 147, which is 147%. The whole process takes 9 MiB, FFmpeg 23.
 

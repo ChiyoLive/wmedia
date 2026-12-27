@@ -1,27 +1,27 @@
 # Opus decoder next to libopus
 
-The decoder of [`wmedia_opus`](../../../../wmedia_opus/README.md), which is rusty-opus 1.2.2 with [two fixes](../../../../wmedia_opus/README.md#the-library-behind-it). The control is libopus in FFmpeg 9.1. Repeat this with [`bench.py audio dec opus`](../../../README.md#follow-the-opus-codec) on the [test vectors](../../../datasets/README.md#encoded-streams).
+The decoder of [`wmedia_opus`](../../../../wmedia_opus/README.md), which is [rusty-opus 1.2.3](../../../../wmedia_opus/README.md#the-library-behind-it). The control is libopus in FFmpeg 9.1. Repeat this with [`bench.py audio dec opus`](../../../README.md#follow-the-opus-codec) on the [test vectors](../../../datasets/README.md#encoded-streams).
 
 ## Latest measurement
 
-2026-12-26, Ryzen 7 3700X, Windows 11, one thread, stereo output, median of three rounds. Each stream repeats to at least 300 seconds. Measured before the change was committed, so there is no record in a history file yet.
+2026-12-27, Ryzen 7 3700X, Windows 11, one thread, stereo output, median of three rounds. Each stream repeats to at least 300 seconds. Measured before the change was committed, so there is no record in a history file yet.
 
 | Stream | Times real time, wmedia / libopus | Ratio |
 |---|---:|---:|
-| opus-01 | 308 / 247 | 125% |
-| opus-02 | 1064 / 575 | 185% |
-| opus-03 | 886 / 535 | 166% |
-| opus-04 | 838 / 491 | 171% |
-| opus-05 | 458 / 290 | 158% |
-| opus-06 | 437 / 271 | 161% |
-| opus-07 | 452 / 240 | 189% |
-| opus-08 | 571 / 424 | 134% |
-| opus-09 | 323 / 287 | 112% |
-| opus-10 | 321 / 262 | 123% |
-| opus-11 | 437 / 420 | 104% |
-| opus-12 | 939 / 581 | 162% |
+| opus-01 | 339 / 266 | 127% |
+| opus-02 | 1168 / 619 | 189% |
+| opus-03 | 941 / 566 | 166% |
+| opus-04 | 890 / 533 | 167% |
+| opus-05 | 489 / 308 | 159% |
+| opus-06 | 450 / 290 | 155% |
+| opus-07 | 487 / 252 | 194% |
+| opus-08 | 603 / 465 | 130% |
+| opus-09 | 350 / 312 | 112% |
+| opus-10 | 345 / 278 | 124% |
+| opus-11 | 468 / 450 | 104% |
+| opus-12 | 985 / 615 | 160% |
 
-- **Speed.** 147% of libopus on average and never slower. Before the two fixes it was 149%, which is within the noise between two runs. The goal is 90%.
+- **Speed.** 146% of libopus on average and never slower. It was 149% with version 1.2.2 and 147% with the two fixes that became 1.2.3, which is within the noise between runs. The goal is 90%.
 - **Short frames flatter us.** The thread of FFmpeg also passes on each packet and each block of samples, which counts more when there are many. `opus-07` has 190 packets per second. `opus-11`, with 18, shows the codec best.
 - **Mono output** takes less time than stereo. It is 33% faster on average over the vectors, from 16% (`opus-09`) to 49% (`opus-12`), median of 15 runs of our own decoder. `speed` measures stereo only.
 - **Memory.** 9 to 10 MiB for the whole process, FFmpeg 24 to 25.
@@ -30,7 +30,7 @@ The decoder of [`wmedia_opus`](../../../../wmedia_opus/README.md), which is rust
 
 All 12 vectors decode to the right samples. For stereo no sample is more than half a step of 16 bits away, and three of the vectors contain only SILK and match exactly. For mono the largest difference is 1.99 steps, and at most half a step in four vectors. SILK mixes both sides in whole numbers before it changes the sample rate, while the right output is the average of two rounded sides. `check` allows two steps.
 
-**Mono is not the average of the stereo output.** Some streams invert the phase of one side, which cancels out in an average. A mono decoder ignores the inversion, like libopus. Up to 4508 steps lie between the two in `opus-07`. The suite has separate right outputs for mono, and `check` compares with them. The mono decoder of the released 1.2.2 fails 6 of the 12 vectors in the official comparison (02, 04 and 07 to 10), so we decoded to stereo and averaged the sides until the fix.
+**Mono is not the average of the stereo output.** Some streams invert the phase of one side, which cancels out in an average. A mono decoder ignores the inversion, like libopus. Up to 4508 steps lie between the two in `opus-07`. The suite has separate right outputs for mono, and `check` compares with them. The mono decoder of version 1.2.2 fails 6 of the 12 vectors in the official comparison (02, 04 and 07 to 10), so we decoded to stereo and averaged the sides until the fix.
 
 ## Lost packets and damage
 

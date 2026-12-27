@@ -51,12 +51,12 @@ Lower bitrates would switch to the speech part of the codec, which has a differe
 
 ## The library behind it
 
-We use one commit of [our fork](https://github.com/March-mitsuki/rusty-opus/tree/fix-mono-channel-switch). It is version 1.2.2 with two fixes to the decoder, which are proposed in [Remade-With-Rust/rusty-opus#51](https://github.com/Remade-With-Rust/rusty-opus/pull/51):
+We use version 1.2.3. Do not go below it. It has [two fixes](https://github.com/Remade-With-Rust/rusty-opus/pull/51) to the decoder that came from this project:
 
-- Mono output is right when mono and stereo packets alternate. The released version fails six of the twelve test vectors.
+- Mono output is right when mono and stereo packets alternate. Version 1.2.2 fails six of the twelve test vectors.
 - The copy of a lost packet is found in stereo packets, in frames of 40 and 60 ms and in packets with several frames.
 
-Go back to a release once it has both fixes. Keep the commit reachable in the fork until then. The commit is exact, because the tests and [measurements](../wmedia_bench/research/audio/dec/opus.md) belong to it. Before changing it, run `check` and `speed` of the [Opus benchmarks](../wmedia_bench/README.md#follow-the-opus-codec). These properties matter here:
+The version is exact, because the tests and [measurements](../wmedia_bench/research/audio/dec/opus.md) belong to it. Before changing it, run `check` and `speed` of the [Opus benchmarks](../wmedia_bench/README.md#follow-the-opus-codec). These properties matter here:
 
 - Mono output of a stereo stream is not always the average of both sides. Like libopus the decoder ignores the inverted phase of a side, so that its sound does not cancel out.
 - Its encoder has a delay of 120 samples at these bitrates. The reference encoder has 312.

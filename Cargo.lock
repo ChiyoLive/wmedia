@@ -423,8 +423,9 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rusty-opus"
-version = "1.2.2"
-source = "git+https://github.com/March-mitsuki/rusty-opus?rev=c89487a628e4df8a2a72668510939e94da14f306#c89487a628e4df8a2a72668510939e94da14f306"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9493e64f84637ebf0a0a3e5a5fd72de8b0235e40dec3b10ffbdcdf14a64e0bd3"
 
 [[package]]
 name = "same-file"
