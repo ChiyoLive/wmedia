@@ -376,3 +376,83 @@ fn bgra_textures_are_converted_as_tagged() {
         }
     }
 }
+
+fn on_new_thread<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| scope.spawn(work).join().unwrap())
+}
+
+/// Each step runs on a thread of its own, which ends before the next begins.
+#[test]
+#[ignore = "requires an NVIDIA GPU and ffmpeg"]
+fn an_encoder_moves_between_threads() {
+    #[derive(Clone, Copy, Debug)]
+    enum Source {
+        Host,
+        D3d11,
+        D3d12,
+    }
+    let device11 = device();
+    let Device::D3d11(d3d) = &device11 else {
+        unreachable!()
+    };
+    let mut gpu = Direct3d12::new();
+    let device12 = Device::D3d12(gpu.device.clone());
+    let mut pool = FramePool::new(size(SIZE.0, SIZE.1), 1).unwrap();
+    for (api, tuning, source) in ApiVersion::ALL.into_iter().flat_map(|api| {
+        [Tuning::LowLatency, Tuning::HighQuality]
+            .into_iter()
+            .flat_map(move |tuning| {
+                [Source::Host, Source::D3d11, Source::D3d12].map(|source| (api, tuning, source))
+            })
+    }) {
+        let mut picture = |n| match source {
+            Source::Host => nv12(&mut pool, n),
+            Source::D3d11 => Picture::new(texture11(d3d, n), at(n)),
+            Source::D3d12 => Picture::new(gpu.texture(DXGI_FORMAT_NV12, &pixels(n)), at(n)),
+        };
+        let open = || {
+            let device = match source {
+                Source::D3d12 => &device12,
+                _ => &device11,
+            };
+            let nvenc = Nvenc::open_with(device.clone(), api).unwrap();
+            let mut config = nvenc.preset(Preset::P4, tuning, PixelFormat::Nv12).unwrap();
+            config.queue = 8;
+            nvenc
+                .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
+                .unwrap()
+        };
+
+        let mut encoder = on_new_thread(open);
+        let mut encoder = on_new_thread(|| {
+            for n in 0..6 {
+                encoder.send(picture(n)).unwrap();
+            }
+            encoder
+        });
+        let (encoder, packets) = on_new_thread(|| {
+            let (mut packets, mut reports) = (Vec::new(), Vec::new());
+            drain(&mut encoder, &mut packets, &mut reports);
+            for n in 6..12 {
+                encoder.send(picture(n)).unwrap();
+                drain(&mut encoder, &mut packets, &mut reports);
+            }
+            encoder.finish().unwrap();
+            drain(&mut encoder, &mut packets, &mut reports);
+            assert!(matches!(encoder.receive(), Ok(Output::End)));
+            (encoder, packets)
+        });
+        on_new_thread(|| drop(encoder));
+        assert_eq!(packets.len(), 12, "{api} {tuning:?} {source:?}");
+        check_timing(&packets, tuning == Tuning::LowLatency);
+        let error = luma_error(&decode(stream(&packets), "nv12"), 12);
+        assert!(error < 30.0, "{api} {tuning:?} {source:?} {error}");
+
+        // Release with pictures in flight.
+        let mut encoder = on_new_thread(open);
+        for n in 0..4 {
+            encoder.send(picture(n)).unwrap();
+        }
+        on_new_thread(|| drop(encoder));
+    }
+}
