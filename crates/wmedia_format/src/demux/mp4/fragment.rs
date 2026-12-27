@@ -102,6 +102,8 @@ pub(super) fn read(movie: &mut Movie, data: &[u8], start: u64, mut left: usize) 
             let (version, _) = r.full(1)?;
             let time = i128::from(r.time(version)?) + i128::from(track.shift);
             track.next_dts = i64::try_from(time).map_err(|_| TIME)?;
+        } else if track.enabled {
+            movie.untimed = true;
         }
         implicit = base;
         for child in atoms(atom.body) {
@@ -110,6 +112,9 @@ pub(super) fn read(movie: &mut Movie, data: &[u8], start: u64, mut left: usize) 
                 implicit = run(track, child.body, defaults, base, implicit, &mut left)?;
             }
         }
+    }
+    for track in &mut movie.tracks {
+        track.select(start);
     }
     Ok(())
 }

@@ -346,12 +346,17 @@ fn all_layouts_of_the_tables_agree_with_a_simple_reader() {
                 .filter(|(_, s)| s.key && s.description == 1);
             let points: Vec<_> = points.map(|(i, s)| (s.pts, i)).collect();
             let best = points.iter().filter(|p| p.0 <= target).max();
-            let start = best.or(points.iter().min());
+            let mut start = best.or(points.iter().min()).map(|p| p.1);
+            if !track.video {
+                // Opus gets 200 ms before the target, and one for rounding.
+                let first = all.iter().position(|s| s.pts > target - 201);
+                start = Some(first.unwrap_or(all.len()));
+            }
             let time = Timestamp {
                 ticks: target,
                 time_base: TimeBase::new(1, 1000).unwrap(),
             };
-            let Some(&(_, first)) = start else {
+            let Some(first) = start else {
                 assert!(matches!(reader.seek(time), Err(Error::Unsupported(_))));
                 continue;
             };
@@ -486,7 +491,9 @@ fn two_hours_with_33_sound_tracks_open_and_seek_without_reading_the_media() {
             (key, key + 1, true)
         );
         let start = picture.pts * 800;
-        assert!(sound.pts <= start && start < sound.pts + 1024, "{second}");
+        // The first one less than 201 ms before the picture.
+        let from = (start - 201 * 48).max(-1);
+        assert!(sound.pts > from && sound.pts <= from + 1024, "{second}");
         // Nothing but the packets.
         assert!(
             source
@@ -494,7 +501,8 @@ fn two_hours_with_33_sound_tracks_open_and_seek_without_reading_the_media() {
                 .iter()
                 .all(|r| r.end - r.start <= u64::from(PICTURE))
         );
-        assert!(source.reads.len() < 200);
+        // Ten packets of each track that prepare Opus, and some headers.
+        assert!(source.reads.len() < 400);
     }
     reader.seek(seconds(7199)).unwrap();
     let mut ends = vec![0; 34];
@@ -524,7 +532,8 @@ fn many_samples_and_a_large_index_are_separate_limits() {
     let mut reader = open(&source);
     source.packet(&mut reader).unwrap();
     reader.seek(seconds(100_000)).unwrap();
-    let n = 100_000 * 48_000 / 1024;
+    // The first packet that starts less than 201 ms before.
+    let n = (100_000 * 48_000 - 201 * 48) / 1024 + 1;
     let (_, sample) = source.packet(&mut reader).unwrap();
     assert_eq!(sample.pts, n * 1024);
     let (chunk, within) = (n as u64 / 6000, n as u64 % 6000);

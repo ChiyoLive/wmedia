@@ -59,6 +59,7 @@ impl Sizes {
 }
 
 /// The index of one track in a flat file.
+#[derive(Clone)]
 pub(super) struct Tables {
     pub count: usize,
     sizes: Sizes,

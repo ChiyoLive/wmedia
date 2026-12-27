@@ -7,13 +7,16 @@
 mod boxes;
 mod entry;
 mod fragment;
+mod media;
 mod movie;
 mod tables;
 
+use super::media::{Input, Reads, Stop};
 use super::{Error, Event, MAX_CONFIG, MAX_SAMPLE, MAX_TRACKS, Result, TIME, Track, mapping};
 use crate::Mp4CodecMapping;
 use boxes::Header;
 use entry::Mappings;
+use media::Fragments;
 use movie::{Movie, SampleRef};
 use std::{ops::Range, sync::Arc};
 use wmedia_core::{AnyStream, Audio, Bytes, PacketTiming, Timestamp, Video};
@@ -54,6 +57,9 @@ pub struct Mp4Demuxer {
     movie: Option<Movie>,
     mappings: Mappings,
     index_limit: u64,
+    moov: u64,
+    moov_end: u64,
+    fragments: Fragments,
 }
 
 impl Mp4Demuxer {
@@ -67,6 +73,9 @@ impl Mp4Demuxer {
             movie: None,
             mappings: Mappings::default(),
             index_limit: MAX_INDEX,
+            moov: 0,
+            moov_end: 0,
+            fragments: Fragments::default(),
         }
     }
 
@@ -127,13 +136,29 @@ impl Mp4Demuxer {
     /// the caller's window. Calling again after [Step::End] returns the same
     /// result until [Self::seek] moves the cursor.
     pub fn poll(&mut self, offset: u64, data: &Bytes) -> Result<Step> {
+        let input = Input {
+            offset,
+            data,
+            size: self.size,
+            chunk: 0,
+        };
+        match self.step(input) {
+            Ok(Some(event)) => Ok(Step::Event(event)),
+            Ok(None) => Ok(Step::End),
+            Err(Stop::Read(range)) => Ok(Step::Read(range)),
+            Err(Stop::Fail(error)) => Err(error),
+        }
+    }
+
+    fn step(&mut self, input: Input<'_>) -> Reads<Option<Event>> {
+        self.resolve(input)?;
         loop {
             let mut waiting = false;
             if let Some(movie) = &mut self.movie {
                 if let Some(track) = movie.tracks.get_mut(movie.announcing) {
-                    movie.announcing += 1;
                     let description = track.peek()?.map_or(0, |s| s.description);
-                    return Ok(Step::Event(track.announce(description)?));
+                    movie.announcing += 1;
+                    return Ok(Some(track.announce(description)?));
                 }
 
                 // Minimize range changes while keeping decode order per track.
@@ -148,7 +173,7 @@ impl Mp4Demuxer {
                 if let Some((i, sample)) = next {
                     let track = &mut movie.tracks[i];
                     if sample.description != track.selected {
-                        return Ok(Step::Event(track.announce(sample.description)?));
+                        return Ok(Some(track.announce(sample.description)?));
                     }
                     let Ok(description) = &track.descriptions[track.selected as usize] else {
                         track.advance();
@@ -156,7 +181,7 @@ impl Mp4Demuxer {
                     };
                     let range = sample.offset..sample.end()?;
                     if range.end > self.size {
-                        return Err(Error::Truncated);
+                        return Err(Error::Truncated.into());
                     }
                     if range.start < self.scan {
                         let i = self.media.partition_point(|r| r.end <= range.start);
@@ -165,11 +190,9 @@ impl Mp4Demuxer {
                             .get(i)
                             .is_none_or(|r| range.start < r.start || range.end > r.end)
                         {
-                            return Err(Error::Invalid("MP4 sample outside mdat"));
+                            return Err(Error::Invalid("MP4 sample outside mdat").into());
                         }
-                        let Some(bytes) = window(offset, data, &range) else {
-                            return Ok(Step::Read(range));
-                        };
+                        let bytes = input.get(range)?;
                         let timing = PacketTiming {
                             dts: Some(sample.dts),
                             pts: Some(sample.pts),
@@ -177,100 +200,94 @@ impl Mp4Demuxer {
                         };
                         let packet = description.sample(bytes, timing, sample.sync);
                         track.advance();
-                        return Ok(Step::Event(Event::Packet(packet)));
+                        return Ok(Some(Event::Packet(packet)));
                     }
                     waiting = true;
                 }
             }
             if self.scan == self.size {
                 return if waiting {
-                    Err(Error::Truncated)
+                    Err(Error::Truncated.into())
                 } else if self.movie.is_none() {
-                    Err(Error::Invalid("missing moov"))
+                    Err(Error::Invalid("missing moov").into())
                 } else {
-                    Ok(Step::End)
+                    Ok(None)
                 };
             }
-
-            // Keep a header across range requests. A caller need never
-            // resupply it along with a large moov or moof payload.
-            let left = self.size - self.scan;
-            let header = if let Some(header) = self.pending {
-                header
-            } else {
-                if left < 8 {
-                    return Err(Error::Truncated);
-                }
-                let range = self.scan..self.scan + 8;
-                let Some(mut bytes) = window(offset, data, &range) else {
-                    return Ok(Step::Read(range));
-                };
-                if bytes.starts_with(&1u32.to_be_bytes()) {
-                    if left < 16 {
-                        return Err(Error::Truncated);
-                    }
-                    let range = self.scan..self.scan + 16;
-                    let Some(extended) = window(offset, data, &range) else {
-                        return Ok(Step::Read(range));
-                    };
-                    bytes = extended;
-                }
-                Header::read(&bytes, left)?
-            };
-            let body = self.scan + header.width..self.scan + header.size;
-            match &header.kind {
-                b"moov" | b"moof" => {
-                    let (limit, what) = if &header.kind == b"moov" {
-                        (self.index_limit, "MP4 movie index")
-                    } else {
-                        (MAX_FRAGMENT, "MP4 fragment index")
-                    };
-                    if body.end - body.start > limit {
-                        return Err(Error::Limit(what));
-                    }
-                    if waiting {
-                        return Err(Error::Invalid("MP4 sample past next movie fragment"));
-                    }
-                    let Some(bytes) = window(offset, data, &body) else {
-                        self.pending = Some(header);
-                        return Ok(Step::Read(body));
-                    };
-                    if &header.kind == b"moov" {
-                        if self.movie.is_some() {
-                            return Err(Error::Invalid("duplicate moov"));
-                        }
-                        self.movie = Some(Movie::read(&bytes, &self.mappings)?);
-                    } else {
-                        let movie = self
-                            .movie
-                            .as_mut()
-                            .ok_or(Error::Invalid("moof before moov"))?;
-                        let budget = self.size.min(MAX_SAMPLES as u64) as usize;
-                        fragment::read(movie, &bytes, self.scan, budget)?;
-                    }
-                }
-                b"mdat" => {
-                    // Our recordings have a box for each packet. Boxes that
-                    // follow each other make one run, headers included.
-                    let fragmented = self.movie.as_ref().is_some_and(|m| m.fragmented);
-                    if let Some(last) = self.media.last_mut()
-                        && last.end == self.scan
-                    {
-                        last.end = body.end;
-                    } else {
-                        if fragmented && self.media.len() == RECENT_RUNS {
-                            self.media.drain(..RECENT_RUNS / 2);
-                        } else if self.media.len() == MAX_RUNS {
-                            return Err(Error::Limit("MP4 media boxes"));
-                        }
-                        self.media.push(body);
-                    }
-                }
-                _ => {}
-            }
-            self.scan += header.size;
-            self.pending = None;
+            self.next_box(input, waiting)?;
         }
+    }
+
+    /// Read the next box of the file. `waiting` says that a known sample
+    /// follows.
+    fn next_box(&mut self, input: Input<'_>, waiting: bool) -> Reads<()> {
+        // Keep a header across range requests. A caller need never
+        // resupply it along with a large moov or moof payload.
+        let left = self.size - self.scan;
+        let header = if let Some(header) = self.pending {
+            header
+        } else {
+            let mut bytes = input.ahead(self.scan, 8)?;
+            if bytes.starts_with(&1u32.to_be_bytes()) {
+                bytes = input.ahead(self.scan, 16)?;
+            }
+            Header::read(&bytes, left)?
+        };
+        let body = self.scan + header.width..self.scan + header.size;
+        match &header.kind {
+            // Back at the start of the file.
+            b"moov" if self.movie.is_some() && self.scan == self.moov => {}
+            b"moov" | b"moof" => {
+                let (limit, what) = if &header.kind == b"moov" {
+                    (self.index_limit, "MP4 movie index")
+                } else {
+                    (MAX_FRAGMENT, "MP4 fragment index")
+                };
+                if body.end - body.start > limit {
+                    return Err(Error::Limit(what).into());
+                }
+                if waiting {
+                    return Err(Error::Invalid("MP4 sample past next movie fragment").into());
+                }
+                self.pending = Some(header);
+                let bytes = input.get(body.clone())?;
+                self.pending = None;
+                if &header.kind == b"moov" {
+                    if self.movie.is_some() {
+                        return Err(Error::Invalid("duplicate moov").into());
+                    }
+                    self.movie = Some(Movie::read(&bytes, &self.mappings)?);
+                    (self.moov, self.moov_end) = (self.scan, body.end);
+                } else {
+                    let movie = self
+                        .movie
+                        .as_mut()
+                        .ok_or(Error::Invalid("moof before moov"))?;
+                    let budget = self.size.min(MAX_SAMPLES as u64) as usize;
+                    fragment::read(movie, &bytes, self.scan, budget)?;
+                }
+            }
+            b"mdat" => {
+                // Our recordings have a box for each packet. Boxes that
+                // follow each other make one run, headers included.
+                let fragmented = self.movie.as_ref().is_some_and(|m| m.fragmented);
+                if let Some(last) = self.media.last_mut()
+                    && last.end == self.scan
+                {
+                    last.end = body.end;
+                } else {
+                    if fragmented && self.media.len() == RECENT_RUNS {
+                        self.media.drain(..RECENT_RUNS / 2);
+                    } else if self.media.len() == MAX_RUNS {
+                        return Err(Error::Limit("MP4 media boxes").into());
+                    }
+                    self.media.push(body);
+                }
+            }
+            _ => {}
+        }
+        self.scan += header.size;
+        Ok(())
     }
 
     /// Demultiplex an entire in-memory file with the built-in mappings.
@@ -287,7 +304,9 @@ impl Mp4Demuxer {
 
     /// Seek in a flat file once the movie index is available. Start from
     /// the preceding sync sample in presentation time (or the first if
-    /// earlier), align audio to it, and announce the selected tracks again.
+    /// earlier), start sound early enough to prepare its decoder, and
+    /// announce the selected tracks again. For a fragmented file use
+    /// [MediaReader](super::MediaReader).
     pub fn seek(&mut self, time: Timestamp) -> Result<()> {
         self.movie
             .as_mut()
@@ -296,7 +315,7 @@ impl Mp4Demuxer {
     }
 }
 
-fn window(offset: u64, data: &Bytes, range: &Range<u64>) -> Option<Bytes> {
+pub(super) fn window(offset: u64, data: &Bytes, range: &Range<u64>) -> Option<Bytes> {
     if range.is_empty() {
         return Some(Bytes::new());
     }

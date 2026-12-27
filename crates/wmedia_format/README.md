@@ -2,9 +2,71 @@
 
 Read MP4, fragmented MP4, QuickTime MOV, Matroska, WebM, MPEG-TS and FLV. Record fragmented MP4, flat MP4 and FLV. The caller owns IO, scheduling and backpressure. An interrupted flat MP4 can be [recovered](#recover-a-flat-mp4) from a journal.
 
+## Open a file
+
+`MediaReader` recognizes a file by its content, tells what is in it, and seeks. It needs the size of the file and asks for the ranges it wants, so nothing is loaded that is not used.
+
+```rust
+use std::{ops::Range, time::Duration};
+use wmedia_core::{Bytes, Timestamp};
+use wmedia_format::demux::{Event, MediaReader, SeekState, Step};
+
+type Failure = Box<dyn std::error::Error>;
+
+/// Show what a file contains and read it from a time on.
+fn play(
+    size: u64,
+    from: Timestamp,
+    mut read: impl FnMut(Range<u64>) -> std::io::Result<Bytes>,
+    mut emit: impl FnMut(Event),
+) -> Result<Option<Duration>, Failure> {
+    let mut file = MediaReader::new(size);
+    let (mut offset, mut window) = (0, Bytes::new());
+    let mut length = None;
+    let mut started = false;
+    loop {
+        match file.poll(offset, &window)? {
+            Step::Read(range) => {
+                offset = range.start;
+                window = read(range)?;
+            }
+            Step::Event(Event::Info) => {
+                let info = file.info().unwrap();
+                length = info.duration.map(|d| d.duration());
+                for track in &info.tracks {
+                    println!("{} {:?} {:?}", track.id, track.kind, track.name);
+                }
+                // Only to learn about the file, return here.
+                if info.seek == SeekState::NeedsScan {
+                    // Reads the whole file, so ask the user first.
+                    file.scan()?;
+                } else if !started {
+                    file.seek(from)?;
+                    started = true;
+                }
+            }
+            Step::Event(event) => emit(event),
+            Step::End => return Ok(length),
+        }
+    }
+}
+```
+
+- **Tracks.** `MediaInfo::tracks` lists all of them. One that cannot be read has `Description::Unsupported` with the reason, and the others stay usable. Name, language, enabled and default flag, group, first time, duration, rotation and frame rate are `None` where the file does not tell them. `TrackInfo::track` has the codec, size, sample rate, channels and `presentation`, the valid range in ticks of the track.
+- **Duration.** `Length::precision` says whether it comes from the samples (`Exact`), from a field of the file (`Declared`), or was calculated (`Estimated`). It counts from `MediaInfo::start`, the first valid time on the clock of the packets.
+- **Seek.** `seek` works while `MediaInfo::seek` is `Ready`. Going to the start always works, so any file can be looped. With `NeedsScan` the file has no index, and `scan` makes one if the application asks for it. The new `Event::Info` also brings the exact duration.
+- **After a seek** all tracks are announced again. A picture track starts with the last random access picture at or before the time, and sound with what its decoder needs before that picture: one unit of AAC more, two with SBR, 200 ms of Opus. Reset the decoders, decode everything, and leave out what ends before the wanted time. A track that has ended by then delivers nothing. `presentation` and `discard_padding_ns` stay in force, also in a loop.
+
+| File | Duration | Index |
+|---|---|---|
+| MP4, MOV | `Exact` | The movie index at the start or the end |
+| fMP4 | `Declared` with `mehd` or `sidx`, otherwise `Exact` | `mfra` at the end, otherwise a `sidx` for the whole file, otherwise a scan that reads the header of each fragment |
+
+An index that does not fit the file counts as none. An fMP4 whose fragments do not say when they start can only be read from its start.
+
 ## Read a container
 
-Choose a reader for the container and route `Event::Packet` by `sample.track`. Each `Event::Track` announces an input track or a new configuration. Its `AnyStream` and the following `AnyPacket` values share the same `Arc<StreamDesc<_>>`. Keep a packet as long as needed, including across later configuration changes. The track number is local to the input. A recording assigns its own `TrackId`.
+The reader of each format also works alone, for live input and for its own settings. Choose a reader for the container and route `Event::Packet` by `sample.track`. Each `Event::Track` announces an input track or a new configuration. Its `AnyStream` and the following `AnyPacket` values share the same `Arc<StreamDesc<_>>`. Keep a packet as long as needed, including across later configuration changes. The track number is local to the input. A recording assigns its own `TrackId`.
 
 ```rust
 use wmedia_core::{AnyPacket, Bytes};
@@ -52,7 +114,7 @@ All timestamps and durations are integer ticks in the packet's `stream.time_base
 
 | Input | Built-in mappings | Timing and positioning |
 |---|---|---|
-| MP4, MOV, fMP4 | H.264, HEVC, VP8, VP9, AV1, AAC, Opus | Track timescales, signed composition offsets and simple edits. `seek` uses sync samples in flat files once the movie index is available. |
+| MP4, MOV, fMP4 | H.264, HEVC, VP8, VP9, AV1, AAC, Opus | Track timescales, signed composition offsets and simple edits. `seek` works in flat files once the movie index is available. |
 | MKV, WebM | H.264, HEVC, VP8, VP9, AV1, AAC, Opus | Nanoseconds with `CodecDelay` applied. Video DTS is unknown. `seek` returns an absolute byte offset using Cues already received, or `None`. |
 | MPEG-TS | H.264 and HEVC in Annex B, AAC in ADTS | 188, 192 and 204 byte packets. Video uses the unwrapped 90 kHz program clock. Each raw AAC packet uses the core sample clock. |
 | FLV | H.264 and AAC. Enhanced tags also support HEVC, VP8, VP9, AV1 and Opus | Milliseconds, signed composition offsets and 32-bit timestamp rollover. No per-packet duration. |
@@ -88,7 +150,7 @@ fn read_movie(
 }
 ```
 
-- **MP4** keeps the index of a flat file as it is in the file and decodes one sample at a time, so the memory is the size of the index: about 9 MiB for each hour of our recordings with one sound track and 70 MiB with 33. The number of samples has no limit of its own. An index above 1 GiB, or what `with_index_limit` says, returns `Error::Limit` before it is requested. A fragment is limited to 64 MiB of metadata and 4,194,304 samples. `Error::Unsupported` means a representation that the reader does not know, and `Invalid` or `Truncated` a damaged file. An edit may include leading silence and one span at normal speed. Decode preroll, then trim to `Track::presentation` in track ticks. Fragmented input supports sequential playback. External data references, encrypted entries and complex edits are unsupported.
+- **MP4** keeps the index of a flat file as it is in the file and decodes one sample at a time, so the memory is the size of the index: about 9 MiB for each hour of our recordings with one sound track and 70 MiB with 33. The number of samples has no limit of its own. An index above 1 GiB, or what `with_index_limit` says, returns `Error::Limit` before it is requested. A fragment is limited to 64 MiB of metadata and 4,194,304 samples. `Error::Unsupported` means a representation that the reader does not know, and `Invalid` or `Truncated` a damaged file. An edit may include leading silence and one span at normal speed. Decode preroll, then trim to `Track::presentation` in track ticks. `Mp4Demuxer` alone reads fragmented input from start to end, and `MediaReader` also seeks. External data references, encrypted entries and complex edits are unsupported.
 - **Matroska** accepts arbitrary chunks of one segment, including live input of unknown length. It splits Xiph, fixed and EBML lacing and restores stripped headers. A SimpleBlock or BlockGroup may be up to 64 MiB. After seeking, resume at the returned offset and decode preroll. Keep `Sample::alpha` alongside the color packet when present. [`AlphaDecoder`](../wmedia_vpx_dec/README.md#transparency) takes both. Apply `discard_padding_ns` to the decoded output. Laced alpha, dynamic `CodecState` and encrypted tracks are unsupported.
 - **MPEG-TS** selects the first program by default. `with_program` chooses a program number, `programs` lists the PAT and `select_program` switches at the next PMT. `Event::Discontinuity` reports transport loss and program changes. Drop affected decoder state and wait for a random access point. Input may come from a file, a TS segment or a transport supplied by the application. The reader handles up to 64 elementary streams per program. It does not parse playlists or open network connections. ADTS with in-band channel layout or several raw data blocks per frame is unsupported.
 - **FLV** accepts one video track (1) and one audio track (2). The reader checks the file header and each trailing `PreviousTagSize`, skips metadata, and buffers at most one incomplete tag body (up to 16 MiB minus one byte). A new sequence header can change the description. If the dimensions are in the bitstream, the reader waits for the first key frame. Filtered tags and enhanced multitrack packets report `Event::Unsupported` on the affected track. Pass a complete FLV byte stream, including the file header. The reader does not run an RTMP session.
@@ -285,7 +347,7 @@ The index needs 24 bytes of memory for each picture and 8 for each unit of sound
 
 For an external video codec, supply a local `Mp4CodecMapping` to `Recording::mapped_video`. The adapter supplies a complete sample entry and the application supplies ready-to-write MP4 samples with explicit durations. The writer checks entry framing and limits the entry to 16 MiB. The mapping owns codec-specific validation. See the [downstream test](tests/interop.rs).
 
-Run `cargo test --release --locked -p wmedia_format -- --include-ignored` with external ffprobe and FFmpeg installed to check playback and packet times. The [demuxer tests](tests/demux_interop.rs) generate short synthetic streams and compare packets, timestamps and flags with ffprobe. The [recording tests](tests/recording.rs) cover all containers, the [multi-track tests](tests/mp4/multitrack.rs) read the index independently and compare decoded sound with its source. The [recovery tests](tests/mp4/recovery.rs) cut and damage both files at every kind of place and kill a process that records.
+Run `cargo test --release --locked -p wmedia_format -- --include-ignored` with external ffprobe and FFmpeg installed to check playback and packet times. The [demuxer tests](tests/demux_interop.rs) generate short synthetic streams and compare packets, timestamps and flags with ffprobe. The [reader tests](tests/media/main.rs) seek to many places of each kind of file and compare what follows with reading from the start. The [recording tests](tests/recording.rs) cover all containers, the [multi-track tests](tests/mp4/multitrack.rs) read the index independently and compare decoded sound with its source. The [recovery tests](tests/mp4/recovery.rs) cut and damage both files at every kind of place and kill a process that records.
 
 The AAC end tests check the edit list, track and media durations, each unit's duration and the indexed bytes against the input. These checks are exact. For playback the tests accept an exact cut or one of the [observed last-unit boundaries](#playback-at-the-end-of-an-aac-track). They check the decoded sample count before comparing the audible part with the source. To see each difference in samples, run
 

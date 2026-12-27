@@ -179,7 +179,8 @@ fn seek_uses_sync_presentation_time_even_after_end() {
         if dts == 0 {
             assert_eq!(first, [Some(-1024), Some(4800)]);
         } else {
-            assert_eq!(first, [None, Some(6848)]);
+            // The unit at 7680 and the one before for the decoder.
+            assert_eq!(first, [None, Some(5824)]);
         }
     }
 
