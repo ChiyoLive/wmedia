@@ -21,4 +21,5 @@ wmedia_vp9.workspace = true
 [dev-dependencies]
 external_codec = { path = "../../tests/external_codec" }
 wmedia_audio.workspace = true
+wmedia_h264_dec.workspace = true
 wmedia_h264_enc.workspace = true

@@ -34,7 +34,7 @@ mod recording;
 mod recovery;
 pub use journal::{Checkpoint, Journal};
 pub use recording::{
-    AudioTrack, AudioWrite, Capabilities, Container, Content, Finished, MuxError, Recording,
+    AudioTrack, AudioWrite, Capabilities, Container, Content, Finished, MuxError, Patch, Recording,
     Started, TrackError, TrackReport,
 };
 pub use recovery::{RecoverError, Recovered, Recovery};

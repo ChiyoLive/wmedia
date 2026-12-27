@@ -1,10 +1,13 @@
 //! Flash Video input. The file framing follows the Adobe FLV specification.
 //! Enhanced audio and video tags use Veovera Enhanced RTMP v2.
 mod config;
+mod media;
 mod reader;
+mod script;
 mod tag;
 
 use super::{Error, Event, MAX_CONFIG, Result, TIME, Track, mapping};
+pub(super) use media::FlvFile;
 use reader::{Reader, Tag};
 use std::{collections::BTreeMap, sync::Arc};
 use tag::{Header, Kind};
@@ -60,15 +63,24 @@ type Mappings = BTreeMap<FlvCodec, Box<dyn Fn(Bytes) -> Result<AnyStream> + Send
 struct Channel {
     mappings: Mappings,
     state: State,
+    /// Why the track cannot be read.
+    reason: Option<&'static str>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 enum State {
     #[default]
     Empty,
     Unsupported,
     Waiting(FlvCodec),
     Active(FlvCodec, Track),
+}
+
+impl State {
+    /// Whether nothing of the track can be delivered so far.
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty | Self::Unsupported)
+    }
 }
 
 /// Reads one FLV file from successive chunks.
@@ -139,25 +151,31 @@ impl FlvDemuxer {
             return Err(Error::Finished);
         }
         while let Some(tag) = self.reader.next(&mut data)? {
-            let channel = if tag.video {
-                &mut self.video
-            } else {
-                &mut self.audio
-            };
-            match channel.handle(&tag, &mut self.clock, &mut emit) {
-                Err(Error::Unsupported(reason)) => {
-                    if !matches!(channel.state, State::Unsupported) {
-                        emit(Event::Unsupported {
-                            track: tag.track(),
-                            reason,
-                        });
-                    }
-                    channel.state = State::Unsupported;
-                }
-                other => other?,
-            }
+            self.tag(&tag, &mut emit)?;
         }
         Ok(())
+    }
+
+    fn tag(&mut self, tag: &Tag, emit: &mut impl FnMut(Event)) -> Result<()> {
+        let channel = if tag.video {
+            &mut self.video
+        } else {
+            &mut self.audio
+        };
+        match channel.handle(tag, &mut self.clock, emit) {
+            Err(Error::Unsupported(reason)) => {
+                if !matches!(channel.state, State::Unsupported) {
+                    emit(Event::Unsupported {
+                        track: tag.track(),
+                        reason,
+                    });
+                }
+                channel.state = State::Unsupported;
+                channel.reason = Some(reason);
+                Ok(())
+            }
+            other => other,
+        }
     }
 
     /// Check that the file ends on a complete tag boundary. Idempotent.

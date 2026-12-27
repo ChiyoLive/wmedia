@@ -1,6 +1,7 @@
-//! Append-only ISO BMFF. Each sample has its own mdat. Only flat files
-//! retain a sample table. Fragment offsets are relative to the current moof.
-use crate::MuxError;
+//! Append-only ISO BMFF. Each sample has its own mdat. Flat files retain a
+//! sample table and fragmented ones an entry for about each second. Fragment
+//! offsets are relative to the current moof.
+use crate::{MuxError, Patch};
 use wmedia_core::{Audio, Bytes, ColorTags, StreamDesc, Video};
 
 pub(crate) const MOVIE_SCALE: u32 = 1_000_000;
@@ -13,6 +14,8 @@ pub(crate) const UNIT_SAMPLES: u32 = 1024;
 pub(crate) const PICTURE_INDEX: u64 = 32;
 /// The same for each unit of sound: size and offset.
 pub(crate) const SOUND_INDEX: u64 = 12;
+/// Bytes in the index of a fragmented file for each place to seek to.
+const SEEK_ENTRY: u64 = 19;
 /// Fixed boxes of a track, or of the movie, take less.
 const HEADERS: u64 = 1024;
 /// Type of the box with the session of a recording that has a journal.
@@ -93,6 +96,15 @@ pub(crate) struct Track {
     description: Vec<u8>,
     name: String,
     samples: Samples,
+    seek: Seek,
+}
+
+/// What a fragmented file says about a track at its end.
+#[derive(Default)]
+struct Seek {
+    /// Presentation time and place of the fragment.
+    table: Table<(u64, u64)>,
+    end: u64,
 }
 
 /// Where valid sound lies in a track of a flat file.
@@ -121,6 +133,8 @@ pub(crate) struct Writer {
     /// Bytes of the file so far.
     pub offset: u64,
     pub session: Option<[u8; 16]>,
+    /// Place of the box that [Patch] replaces.
+    pub reserved: u64,
     index: u64,
     sequence: u32,
 }
@@ -200,6 +214,7 @@ impl Writer {
         Self {
             offset: 0,
             session,
+            reserved: 0,
             index: HEADERS,
             sequence: 0,
         }
@@ -229,7 +244,10 @@ impl Writer {
             });
         }
         if let Some(tracks) = fragmented {
-            moov(&mut out, tracks, true);
+            moov(&mut out, tracks, Some(&mut self.reserved));
+        } else {
+            self.reserved = out.0.len() as u64;
+            out.atom(b"free", |b| b.long(0));
         }
         self.offset += out.0.len() as u64;
         out.0
@@ -252,7 +270,9 @@ impl Writer {
         Some(offset)
     }
 
-    pub fn fragment(&mut self, track: &Track, s: &Sample, out: &mut Vec<u8>) -> Option<()> {
+    /// Changes the track only if it succeeds.
+    pub fn fragment(&mut self, track: &mut Track, s: &Sample, out: &mut Vec<u8>) -> Option<()> {
+        let start = self.offset;
         let len = u32::try_from(s.bytes.len()).ok()?;
         self.sequence = self.sequence.checked_add(1)?;
         let mut frag = Boxes::default();
@@ -281,7 +301,66 @@ impl Writer {
         frag.0[patch..patch + 4].copy_from_slice(&offset.to_be_bytes());
         out.extend_from_slice(&frag.0);
         self.offset = self.offset.checked_add(frag.0.len() as u64)?;
-        self.sample(s.bytes, out).map(|_| ())
+        self.sample(s.bytes, out)?;
+        let time = s.time.saturating_add(s.delay.into());
+        let seek = &mut track.seek;
+        seek.end = seek.end.max(time.saturating_add(s.duration.into()));
+        // Each unit of sound is a place to start. One for each second will do.
+        let wanted = match (&track.samples, seek.table.last_mut()) {
+            (Samples::Audio(_), Some((last, _))) => time - *last >= track.scale.into(),
+            _ => s.key,
+        };
+        // After its limit the file goes on without further entries.
+        let mut writer = *self;
+        if wanted && writer.reserve(SEEK_ENTRY).is_some() {
+            *self = writer;
+            seek.table.push((time, start));
+        }
+        Some(())
+    }
+
+    /// The index of a fragmented file, and its duration.
+    pub fn seek_index(self, tracks: &[&Track]) -> (Vec<u8>, Option<Patch>) {
+        let mut out = Boxes::default();
+        out.atom(b"mfra", |b| {
+            for t in tracks.iter().filter(|t| t.seek.table.len() > 0) {
+                b.full(b"tfra", 1 << 24, |b| {
+                    b.words(&[t.id, 0, t.seek.table.len() as u32]);
+                    for &(time, place) in t.seek.table.iter() {
+                        b.long(time);
+                        b.long(place);
+                        // The only sample of the fragment.
+                        b.bytes(&[1; 3]);
+                    }
+                });
+            }
+            // Its own size is 16 bytes.
+            let size = b.0.len() as u32 + 16;
+            b.full(b"mfro", 0, |b| b.word(size));
+        });
+        let end = |t: &&Track| movie_time(t.seek.end, t.scale);
+        let duration: Option<Vec<u64>> = tracks.iter().map(end).collect();
+        let patch = duration.and_then(|ends| ends.into_iter().max()).map(|end| {
+            let mut data = Boxes::default();
+            data.full(b"mehd", 1 << 24, |b| b.long(end));
+            Patch {
+                offset: self.reserved,
+                data: data.0.into(),
+            }
+        });
+        (out.0, patch)
+    }
+
+    /// One box around all samples of a flat file.
+    pub fn patch(&self) -> Patch {
+        let mut data = Boxes::default();
+        data.word(1);
+        data.bytes(b"mdat");
+        data.long(self.offset - self.reserved);
+        Patch {
+            offset: self.reserved,
+            data: data.0.into(),
+        }
     }
 
     /// The final index. Frees the table of each track as soon as it is
@@ -291,12 +370,13 @@ impl Writer {
     pub fn finish(self, tracks: &mut [Entry]) -> (Vec<u8>, u64) {
         // Never moves, and untouched pages take no memory.
         let mut out = Boxes(Vec::with_capacity(self.index as usize));
-        let duration = moov(&mut out, tracks, false);
+        let duration = moov(&mut out, tracks, None);
         (out.0, duration)
     }
 }
 
-fn moov(out: &mut Boxes, tracks: &mut [Entry], fragmented: bool) -> u64 {
+/// The index. For a fragmented file it has a place for the duration.
+fn moov(out: &mut Boxes, tracks: &mut [Entry], fragmented: Option<&mut u64>) -> u64 {
     let duration = tracks.iter().map(Entry::end).max().unwrap_or(0);
     let next = tracks.iter().map(|t| t.track.id).max().unwrap_or(0) + 1;
     out.atom(b"moov", |b| {
@@ -310,10 +390,14 @@ fn moov(out: &mut Boxes, tracks: &mut [Entry], fragmented: bool) -> u64 {
         });
         for t in &mut *tracks {
             t.write(b);
-            t.track.samples = Samples::Audio(Table::default());
+            if fragmented.is_none() {
+                t.track.samples = Samples::Audio(Table::default());
+            }
         }
-        if fragmented {
+        if let Some(reserved) = fragmented {
             b.atom(b"mvex", |b| {
+                *reserved = b.0.len() as u64;
+                b.atom(b"free", |b| b.bytes(&[0; 12]));
                 for t in tracks {
                     b.full(b"trex", 0, |b| b.words(&[t.track.id, 1, 0, 0, 0]));
                 }
@@ -348,6 +432,7 @@ impl Track {
                 table: Table::default(),
                 last: (0, 0),
             },
+            seek: Seek::default(),
         })
     }
 
@@ -378,6 +463,7 @@ impl Track {
             description: entry.0,
             name,
             samples: Samples::Audio(Table::default()),
+            seek: Seek::default(),
         }
     }
 

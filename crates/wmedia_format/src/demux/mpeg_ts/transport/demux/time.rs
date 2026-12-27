@@ -24,6 +24,14 @@ pub(super) struct Timeline {
 }
 
 impl Timeline {
+    /// Continue near this time, in ticks since the first one.
+    pub(super) fn near(ticks: i64) -> Self {
+        Self {
+            fallback: Some(ticks),
+            ..Self::default()
+        }
+    }
+
     // Keep an epoch hint but stop using the old PID's PCR as an ongoing
     // reference, particularly if the new map signals no clock at all.
     pub(super) fn change_source(&mut self) {

@@ -9,21 +9,22 @@ const SEGMENT: u32 = 0x18538067;
 pub(super) const INFO: u32 = 0x1549a966;
 const TRACKS: u32 = 0x1654ae6b;
 pub(super) const TRACK_ENTRY: u32 = 0xae;
-const CLUSTER: u32 = 0x1f43b675;
+pub(super) const CLUSTER: u32 = 0x1f43b675;
 pub(super) const TIMESTAMP: u32 = 0xe7;
 pub(super) const SIMPLE_BLOCK: u32 = 0xa3;
 pub(super) const BLOCK_GROUP: u32 = 0xa0;
-const CUES: u32 = 0x1c53bb6b;
+pub(super) const CUES: u32 = 0x1c53bb6b;
 pub(super) const CUE_POINT: u32 = 0xbb;
+pub(super) const SEEK_HEAD: u32 = 0x114d9b74;
 const VOID: u32 = 0xec;
 const CRC32: u32 = 0xbf;
 
 fn segment_child(id: u32) -> bool {
-    // Includes SeekHead, Attachments, Chapters and Tags. A global Void
+    // Includes Attachments, Chapters and Tags. A global Void
     // or CRC-32 does not terminate an unknown-sized Cluster.
     matches!(
         id,
-        INFO | TRACKS | CLUSTER | CUES | 0x114d9b74 | 0x1941a469 | 0x1043a770 | 0x1254c367
+        INFO | TRACKS | CLUSTER | CUES | SEEK_HEAD | 0x1941a469 | 0x1043a770 | 0x1254c367
     )
 }
 
@@ -76,6 +77,7 @@ pub(super) struct Reader {
     seen_ebml: bool,
     pub segment: Option<u64>,
     pub segment_end: Option<u64>,
+    pub first_cluster: Option<u64>,
     // Only Tracks, Cues and Cluster are streamed inside a Segment.
     master: Option<u32>,
     end: Option<u64>,
@@ -91,6 +93,7 @@ impl Reader {
             seen_ebml: true,
             segment: self.segment,
             segment_end: self.segment_end,
+            first_cluster: self.first_cluster,
             ..Self::default()
         };
     }
@@ -176,6 +179,9 @@ impl Reader {
         {
             return Err(Error::Invalid("Matroska element boundary"));
         }
+        if id == CLUSTER {
+            self.first_cluster.get_or_insert(self.position);
+        }
         self.position = start;
 
         let limit = if self.segment.is_none() {
@@ -202,6 +208,10 @@ impl Reader {
                     self.end = end;
                     self.timestamp = None;
                     return Ok(());
+                }
+                // It is only an aid, so a large one is no error.
+                (None, SEEK_HEAD) if header.size.is_some_and(|n| n <= MAX_CONFIG as u64) => {
+                    Some(MAX_CONFIG)
                 }
                 (None, INFO) | (Some(CUES), CUE_POINT) => Some(MAX_CONFIG),
                 (Some(TRACKS), TRACK_ENTRY) => Some(2 * MAX_CONFIG),

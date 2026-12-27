@@ -21,6 +21,11 @@ COMPONENTS = {
     "mux mp4": ("mux", "mux"),
     "mux fmp4": ("mux", "mux"),
     "mux flv": ("mux", "mux"),
+    "demux mp4": ("mux", "demux"),
+    "demux fmp4": ("mux", "demux"),
+    "demux flv": ("mux", "demux"),
+    "demux mkv": ("mux", "demux"),
+    "demux ts": ("mux", "demux"),
 }
 
 

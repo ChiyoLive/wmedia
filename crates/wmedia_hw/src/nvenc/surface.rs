@@ -292,24 +292,30 @@ pub(crate) fn fence(device: &Device) -> Result<Option<ID3D12Fence>, Error> {
 pub(crate) struct HostBuffer {
     pub raw: sys::NV_ENC_INPUT_PTR,
     pub size: (u32, u32),
+    format: sys::NV_ENC_BUFFER_FORMAT,
 }
 
 // SAFETY: the pointer is only used with the encoder that owns it.
 unsafe impl Send for HostBuffer {}
 
 impl HostBuffer {
-    pub fn new(handle: &Handle, size: (u32, u32), format: PixelFormat) -> Result<Self, Error> {
+    pub fn new(
+        handle: &Handle,
+        size: (u32, u32),
+        format: sys::NV_ENC_BUFFER_FORMAT,
+    ) -> Result<Self, Error> {
         let mut raw = sys::NV_ENC_CREATE_INPUT_BUFFER {
             version: sys::NV_ENC_CREATE_INPUT_BUFFER_VER.of(handle.api),
             width: size.0,
             height: size.1,
-            bufferFmt: raw_format(format),
+            bufferFmt: format,
             ..Default::default()
         };
         call!(handle, nvEncCreateInputBuffer, &mut raw)?;
         Ok(Self {
             raw: raw.inputBuffer,
             size,
+            format,
         })
     }
 
@@ -324,7 +330,11 @@ impl HostBuffer {
         let pitch = lock.pitch as usize;
         let mut target = lock.bufferDataPtr.cast::<u8>();
         let format = frame.format();
-        for index in 0..format.planes() {
+        let order = match self.format {
+            sys::NV_ENC_BUFFER_FORMAT_YV12 => [0, 2, 1],
+            _ => [0, 1, 2],
+        };
+        for index in order.into_iter().take(format.planes()) {
             let (Some(Plane { data, stride }), Some((bytes, rows))) =
                 (frame.plane(index), format.shape(frame.size(), index))
             else {

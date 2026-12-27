@@ -8,7 +8,7 @@ Parts of it are already in use, and proven, in our cross-platform cloud live pro
 
 The [H.264 decoder](crates/wmedia_h264_dec/README.md) covers progressive Baseline, Main and High streams, matches the ITU conformance streams in that range and can decode several pictures at once on an application thread pool. The [VP8 and VP9 decoder](crates/wmedia_vpx_dec/README.md) matches libvpx on its test streams and also decodes WebM video with transparency. On Windows a GPU [decodes H.264, HEVC, VP9 and AV1](crates/wmedia_hw/README.md#decoding), including 10-bit video, through Direct3D 12 or 11.
 
-[Container input](crates/wmedia_format/README.md#read-a-container) reads MP4, fMP4, QuickTime MOV, MKV, WebM with alpha, MPEG-TS and FLV. Supply byte ranges or successive chunks and receive packets with their timestamps and stream descriptions. Enable the `format` feature for `wmedia::format::demux`.
+[Container input](crates/wmedia_format/README.md#read-a-container) reads MP4, fMP4, QuickTime MOV, MKV, WebM with alpha, MPEG-TS and FLV. [`MediaReader`](crates/wmedia_format/README.md#open-a-file) opens any of these files, tells its duration and tracks, and seeks. Supply byte ranges or successive chunks and receive packets with their timestamps and stream descriptions. Enable the `format` feature for `wmedia::format::demux`.
 
 P1 provides a [pure Rust H.264 live encoder](crates/wmedia_h264_enc/README.md), [core types](crates/wmedia_core/README.md) and [fMP4, MP4 and FLV recording](crates/wmedia_format/README.md). The [benchmark harness](crates/wmedia_bench/README.md) measures intra and inter modes separately.
 

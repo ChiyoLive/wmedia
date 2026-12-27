@@ -160,7 +160,7 @@ encoder.finish()?;
 
 An `Encoder` can move to another thread at any time, also with pictures in flight, and end there. So can `Nvenc`, the settings, pictures and the decoders. Only one thread can use an encoder at a time: it is `Send`, and sharing it between threads is not supported.
 
-With Direct3D 11 the driver may use the application's device while it reads a packet. `Nvenc::open` therefore switches the multithread protection of the device on. NVIDIA warns that calling DXGI functions such as `AcquireNextFrame` for desktop capture on one thread and reading packets on another can still be slow or undefined, and recommends three settings against it, which this encoder uses. Capture and encoding at the same time have not been tested here.
+With Direct3D 11 the driver may use the application's device while it reads a packet. `Nvenc::open` therefore switches the multithread protection of the device on. NVIDIA warns that calling DXGI functions such as `AcquireNextFrame` for desktop capture on one thread and reading packets on another can still be slow or undefined, and recommends three settings against it, which this encoder uses. In a short test at 1280×720 on one device, encoding was three to four times slower while `AcquireNextFrame` waited with a timeout of 16 ms. With a timeout of 0, or a device of its own for the capture, it was as fast as without capture.
 
 ### No fallback
 
@@ -183,6 +183,7 @@ A setting that is newer than the open version returns `Error::NeedsNewerApi` wit
 ### Input
 
 - Host memory in all formats the GPU lists, as `wmedia_core` frames. `AnyFrame::from_planes` wraps existing memory.
+- `plane_order` of `H264Config` says how yuv420p frames reach the driver, as Y, V, U (`Yv12`, the default) or Y, U, V (`Iyuv`). The frames and the coded colors are the same, and both copy the same amount of memory. Choose `Iyuv` only without lookahead: on an RTX 3060 with driver 610.88 the combination lost the Direct3D device with `0x887A0006`, mostly at small sizes. NVIDIA's documentation names no such limit, and no other GPU has been tried. `Yv12` and the other formats did not show it.
 - Direct3D 11 textures without a copy.
 - Direct3D 12 textures without a copy. The caller passes the fence and the value that signal the end of its drawing.
 - [Decoded frames](#decoding) of the same device without a copy.
@@ -205,7 +206,6 @@ For RGB input the GPU converts to YUV as `config.vui.color` says, in matrix and 
 | Output in video memory, reconstructed pictures | Packets are host memory |
 | Motion estimation without encoding | Not an encoder |
 | Saved encoder states, repeated encoding of a picture, external lookahead | They need another call sequence than one picture in, one packet out |
-| YV12 input | The same as yuv420p with two planes exchanged |
 | Deprecated and reserved fields | They have no effect |
 
 ### Tests

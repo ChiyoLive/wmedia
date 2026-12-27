@@ -29,6 +29,20 @@ pub(super) enum Clock {
     Opus,
 }
 
+/// Fields for the user.
+#[derive(Clone, Default)]
+pub(super) struct Details {
+    pub kind: u64,
+    pub name: Option<String>,
+    pub language: Option<String>,
+    pub enabled: bool,
+    pub default: bool,
+    pub rotation: Option<u16>,
+    pub duration: Option<u64>,
+    /// Why the track cannot be read.
+    pub reason: Option<&'static str>,
+}
+
 #[derive(Default)]
 pub(super) struct Fields<'a> {
     pub number: u32,
@@ -42,6 +56,7 @@ pub(super) struct Fields<'a> {
     preroll: u64,
     lacing: bool,
     scaled: bool,
+    pub details: Details,
 }
 
 impl<'a> Fields<'a> {
@@ -50,6 +65,10 @@ impl<'a> Fields<'a> {
             lacing: true,
             ..Self::default()
         };
+        let mut old_language = Some("eng".to_owned());
+        entry.details.enabled = true;
+        entry.details.default = true;
+        entry.details.rotation = Some(0);
         for child in children(payload) {
             let (id, data) = child?;
             match id {
@@ -61,7 +80,15 @@ impl<'a> Fields<'a> {
                         .trim_end_matches('\0')
                 }
                 0x63a2 => entry.private = data,
-                0xe0 => entry.video = data,
+                0xe0 => {
+                    entry.video = data;
+                    entry.details.rotation = rotation(data);
+                }
+                0x536e => entry.details.name = text(data),
+                0x22b59c => old_language = text(data),
+                0x22b59d => entry.details.language = text(data),
+                0xb9 => entry.details.enabled = unsigned(data)? != 0,
+                0x88 => entry.details.default = unsigned(data)? != 0,
                 0x6d80 => entry.encodings = Some(data),
                 0x23e383 => {
                     let duration = unsigned(data)?;
@@ -85,6 +112,10 @@ impl<'a> Fields<'a> {
         if entry.private.len() > MAX_CONFIG {
             return Err(Error::Limit("CodecPrivate"));
         }
+        // The newer element replaces the older one.
+        let details = &mut entry.details;
+        details.language = (details.language.take().or(old_language)).filter(|l| l != "und");
+        (details.kind, details.duration) = (entry.kind, entry.duration);
         Ok(entry)
     }
 
@@ -150,6 +181,43 @@ impl<'a> Fields<'a> {
             prefix,
             clock,
         })
+    }
+}
+
+fn text(data: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(data);
+    let text = text.trim_end_matches('\0').trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+pub(super) fn float(data: &[u8]) -> Option<f64> {
+    match data.len() {
+        4 => Some(f32::from_be_bytes(data.try_into().ok()?).into()),
+        8 => Some(f64::from_be_bytes(data.try_into().ok()?)),
+        _ => None,
+    }
+}
+
+/// From the Projection of the Video element. Its roll is counterclockwise.
+fn rotation(video: &[u8]) -> Option<u16> {
+    let find = |data, wanted| {
+        let mut all = children(data).map_while(Result::ok);
+        all.find(|(id, _)| *id == wanted).map(|(_, data)| data)
+    };
+    let Some(projection) = find(video, 0x7670) else {
+        return Some(0);
+    };
+    let angle = |id| find(projection, id).map_or(Some(0.0), float);
+    let flat = find(projection, 0x7671).is_none_or(|kind| kind.iter().all(|&b| b == 0));
+    if !flat || angle(0x7673)? != 0.0 || angle(0x7674)? != 0.0 {
+        return None;
+    }
+    match angle(0x7675)? {
+        0.0 => Some(0),
+        90.0 | -270.0 => Some(270),
+        180.0 | -180.0 => Some(180),
+        -90.0 | 270.0 => Some(90),
+        _ => None,
     }
 }
 

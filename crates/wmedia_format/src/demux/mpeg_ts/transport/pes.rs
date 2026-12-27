@@ -214,6 +214,18 @@ enum Progress {
     Ready(PesHeader),
 }
 
+/// Raw decoding time, or that of presentation without one, if a header is at
+/// the start of this payload.
+pub fn time(payload: &[u8]) -> Option<u64> {
+    if payload.len() < 9 {
+        return None;
+    }
+    match parse(payload, true) {
+        Ok(Progress::Ready(header)) => header.dts.or(header.pts),
+        _ => None,
+    }
+}
+
 // Only called with a complete prefix, fixed header or extended header.
 // H.222.0 §2.4.3.6, PES_packet() and the stream_id assignments in §2.4.3.7.
 fn parse(bytes: &[u8], allow_unbounded: bool) -> Result<Progress, PesError> {

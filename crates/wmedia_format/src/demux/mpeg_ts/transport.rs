@@ -8,7 +8,7 @@ mod fields;
 pub mod pes;
 mod sync;
 pub use fields::*;
-pub use sync::{SyncEvent, Synchronizer};
+pub use sync::{SyncEvent, Synchronizer, find_packet};
 
 /// A 188-byte transport packet borrowed from a single input frame.
 ///

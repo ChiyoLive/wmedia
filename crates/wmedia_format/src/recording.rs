@@ -257,11 +257,25 @@ pub enum Content {
     NoValidSamples,
 }
 
+/// Bytes that replace those at a position of the file. Its length stays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Patch {
+    /// Position in the file.
+    pub offset: u64,
+    /// The new bytes.
+    pub data: Bytes,
+}
+
 /// The end of a recording.
 #[derive(Clone, Debug)]
 pub struct Finished {
     /// Append these bytes.
     pub data: Bytes,
+    /// Then make the file durable and write this. In flat MP4 it puts all
+    /// samples into one box, and in fMP4 it sets the duration. Without it the
+    /// file is complete too, but players open a flat MP4 more slowly and do
+    /// not know the duration of an fMP4. FLV has none.
+    pub patch: Option<Patch>,
     /// All sound tracks that were added, also those that are omitted.
     pub tracks: Vec<TrackReport>,
 }
@@ -586,7 +600,7 @@ impl Recording {
         match self.kind {
             Container::Flv => flv_tag(&sample, false, picture.track.scale(), &mut out)?,
             Container::FragmentedMp4 => writer
-                .fragment(&picture.track, &sample, &mut out)
+                .fragment(&mut picture.track, &sample, &mut out)
                 .ok_or(MuxError::Limit)?,
             Container::Mp4 => {
                 writer.reserve(mp4::PICTURE_INDEX).ok_or(MuxError::Limit)?;
@@ -695,7 +709,7 @@ impl Recording {
                 })?;
             } else {
                 writer
-                    .fragment(&sound.track, &sample, &mut out)
+                    .fragment(&mut sound.track, &sample, &mut out)
                     .ok_or(fail(TrackError::Limit))?;
             }
             let written = sound.written.get_or_insert(Written {
@@ -849,7 +863,7 @@ impl Recording {
         self.sounds.iter().enumerate().map(report).collect()
     }
 
-    /// End the recording. Flat MP4 gets its index here. Without a picture
+    /// End the recording. Both MP4 layouts get their index here. Without a picture
     /// there is no file, and the error is [MuxError::NotStarted].
     ///
     /// With a journal, store a last [checkpoint](Self::checkpoint) before, so
@@ -868,7 +882,7 @@ impl Recording {
         if !keep {
             return Err(MuxError::Journal);
         }
-        let (mut data, mut duration) = (Bytes::new(), 0);
+        let (mut data, mut patch, mut duration) = (Bytes::new(), None, 0);
         if self.kind == Container::Mp4 {
             let chosen = chosen(self.kind, &self.sounds);
             let mut entries = vec![mp4::Entry {
@@ -898,11 +912,23 @@ impl Recording {
             if let [_, only] = &mut entries[..] {
                 only.group = 0;
             }
+            patch = Some(self.writer.patch());
             let (index, end) = self.writer.finish(&mut entries);
             (data, duration) = (index.into(), end);
         }
+        if self.kind == Container::FragmentedMp4 {
+            let mut tracks = vec![&picture.track];
+            tracks.extend(self.sounds.iter().map(|s| &s.track));
+            let (index, end) = self.writer.seek_index(&tracks);
+            (data, patch) = (index.into(), end);
+        }
         let duration = Duration::from_micros(duration);
-        Ok((Finished { data, tracks }, duration))
+        let end = Finished {
+            data,
+            patch,
+            tracks,
+        };
+        Ok((end, duration))
     }
 
     /// An empty flat MP4 for [Self::replay].

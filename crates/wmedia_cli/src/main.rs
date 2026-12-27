@@ -14,7 +14,7 @@ mod preset;
 use cli::Args;
 use std::{
     fs::{self, File},
-    io::{BufWriter, Write},
+    io::{BufWriter, Seek, SeekFrom, Write},
     path::Path,
     process::ExitCode,
     time::{Duration, Instant},
@@ -44,7 +44,7 @@ fn encode(
     args: &Args,
     mut src: input::Source<'_>,
     mux: Option<Recording>,
-    out: &mut (impl Write + Send),
+    out: &mut (impl Write + Seek + Send),
 ) -> Result<Stats> {
     let (mode, rate) = args.encoding();
     let input::Format { size, interval } = src.format;
@@ -111,7 +111,7 @@ fn drain(
     mut enc: wmedia::h264_enc::H264Encoder,
     interval: TimeBase,
     mut mux: Option<Recording>,
-    out: &mut impl Write,
+    out: &mut (impl Write + Seek),
     mut next: impl FnMut() -> Result<Option<PreparedFrame>>,
 ) -> Result<Stats> {
     let (den, num) = interval.ratio();
@@ -161,7 +161,12 @@ fn drain(
         }
     }
     if let Some(mux) = mux {
-        out.write_all(&mux.finish()?.data)?;
+        let end = mux.finish()?;
+        out.write_all(&end.data)?;
+        if let Some(patch) = end.patch {
+            out.seek(SeekFrom::Start(patch.offset))?;
+            out.write_all(&patch.data)?;
+        }
     }
     out.flush()?;
     Ok(Stats {

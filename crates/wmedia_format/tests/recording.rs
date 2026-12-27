@@ -155,17 +155,18 @@ fn late_join_and_stop() {
             Container::Mp4 => {
                 let boxes = atoms(&data);
                 assert_eq!(boxes.last().unwrap().0, b"moov");
-                assert_eq!(boxes.len(), 12);
+                assert_eq!(boxes.len(), 13);
             }
             Container::FragmentedMp4 => {
                 let boxes = atoms(&data);
                 assert_eq!(boxes[1].0, b"moov");
-                assert_eq!(boxes.len(), 22);
-                for pair in boxes[2..].as_chunks::<2>().0 {
+                assert_eq!(boxes.len(), 23);
+                assert_eq!(boxes[22].0, b"mfra");
+                for pair in boxes[2..22].as_chunks::<2>().0 {
                     assert_eq!(pair[0].0, b"moof");
                     assert_eq!(pair[1].0, b"mdat");
                 }
-                assert_eq!(atoms(&data[..data.len() - 1]).len(), 21);
+                assert_eq!(atoms(&data[..data.len() - 1]).len(), 22);
             }
         }
     }
@@ -242,7 +243,8 @@ fn independent_playback() {
         verify(&data, 6);
         if kind == Container::FragmentedMp4 {
             // Simulate a torn last mdat. Discard the matching incomplete fragment.
-            let torn = atoms(&data[..data.len() - 1]);
+            let index = atoms(&data).last().unwrap().1.len();
+            let torn = atoms(&data[..data.len() - index - 1]);
             let valid = torn[..torn.len() - 1]
                 .iter()
                 .map(|(_, b)| b.len())

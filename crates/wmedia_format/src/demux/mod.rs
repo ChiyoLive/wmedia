@@ -1,18 +1,26 @@
 //! Container input. The caller supplies bytes and handles all IO.
 //!
+//! [MediaReader] reads files of all formats, tells what they contain and
+//! seeks. The demuxers below it are also for live input and special cases.
+//!
 //! [Mp4Demuxer] requests ranges, including for a movie index at the end.
 //! [MatroskaDemuxer], [MpegTsDemuxer] and [FlvDemuxer] consume successive chunks.
 //! Route by the input track number. It is independent of the [crate::TrackId]
 //! that each recording assigns on output.
 
+mod feed;
 mod flv;
 mod mapping;
 mod matroska;
+mod media;
 mod mp4;
 mod mpeg_ts;
 
 pub use flv::{FlvCodec, FlvCodecMapping, FlvDemuxer};
 pub use matroska::{MatroskaCodecMapping, MatroskaDemuxer};
+pub use media::{
+    Description, Format, Length, MediaInfo, MediaReader, Precision, SeekState, TrackInfo, TrackKind,
+};
 pub use mp4::{Mp4Demuxer, Step};
 pub use mpeg_ts::{MpegTsCodecMapping, MpegTsDemuxer, PesInput};
 
@@ -56,6 +64,8 @@ pub struct Sample {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Event {
+    /// [MediaReader::info] is there or has changed. Only from that reader.
+    Info,
     /// A new track or a change of configuration, before its first sample.
     Track(Track),
     /// An access unit for one of the announced tracks.
@@ -89,6 +99,8 @@ pub enum Error {
     Limit(&'static str),
     /// Data submitted after a successful finish.
     Finished,
+    /// [MediaReader::scan] must make an index before this seek.
+    NeedsScan,
 }
 
 impl fmt::Display for Error {
@@ -99,6 +111,7 @@ impl fmt::Display for Error {
             Self::Unsupported(field) => write!(f, "unsupported {field}"),
             Self::Limit(field) => write!(f, "{field} exceeds the demuxer limit"),
             Self::Finished => f.write_str("input already finished"),
+            Self::NeedsScan => f.write_str("seeking needs a scan of the file"),
         }
     }
 }

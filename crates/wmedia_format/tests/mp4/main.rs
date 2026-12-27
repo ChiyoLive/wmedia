@@ -1,6 +1,8 @@
 //! Flat MP4 with sound tracks that come and go, and its recovery after a
 //! crash. A small reader checks the tables, and FFmpeg what is heard.
 mod multitrack;
+mod patch;
+mod playback;
 mod recovery;
 
 use std::{path::PathBuf, process::Command, sync::Arc};

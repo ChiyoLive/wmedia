@@ -11,6 +11,7 @@ pub(super) struct Adts {
     next_pts: Option<i64>,
 }
 
+#[derive(Clone)]
 struct Config {
     asc: [u8; 2],
     base: TimeBase,
@@ -25,6 +26,13 @@ impl Adts {
             buffer: Vec::new(),
             config: None,
             next_pts: None,
+        }
+    }
+
+    pub(super) fn branch(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            ..Self::new(self.id)
         }
     }
 

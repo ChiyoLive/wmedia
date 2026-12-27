@@ -48,7 +48,7 @@ pub trait MpegTsCodecMapping {
 
 pub(super) type Handler =
     Box<dyn FnMut(PesInput<'_>, &mut dyn FnMut(Event)) -> Result<()> + Send + Sync>;
-pub(super) type Factory = Box<dyn Fn(u32, &[u8]) -> Result<Handler> + Send + Sync>;
+pub(super) type Factory = Arc<dyn Fn(u32, &[u8]) -> Result<Handler> + Send + Sync>;
 
 impl MpegTsDemuxer {
     /// Register a video parser for a PMT stream type that carries PES data.
@@ -86,7 +86,7 @@ fn factory<T: Send + Sync + 'static, M: MpegTsCodecMapping<Media = T> + Send + S
     stream: fn(Arc<StreamDesc<T>>) -> AnyStream,
     packet: fn(Packet<T>) -> AnyPacket,
 ) -> Factory {
-    Box::new(move |id, descriptors| {
+    Arc::new(move |id, descriptors| {
         let mut parser = open(descriptors, clock_base())?;
         let mut desc = None;
         Ok(Box::new(move |input, emit| {
