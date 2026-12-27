@@ -2,6 +2,9 @@
 //! rotation table has N entries of [cosine, sine], including any scale.
 #![allow(unsafe_code)]
 
+mod plan;
+pub use plan::Dct4;
+
 /// Backend selected once when preparing the transform.
 #[derive(Clone, Copy)]
 pub struct Rotations {

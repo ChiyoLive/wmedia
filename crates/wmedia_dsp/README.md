@@ -10,6 +10,8 @@ Kernels for media processing, each with a portable reference. There are modules 
 
 ## DCT-IV rotations
 
+`dct4::Dct4` prepares a scaled cosine transform of length 32 through 4096 (powers of two). AAC and Vorbis can share it. `run` reuses all storage, including FFT scratch. For 32 or 64 samples, `side_by_side` also supports eight transforms in parallel.
+
 `dct4::Rotations::detect()` selects AVX2 on x86-64 when available. `Rotations::scalar()` selects the portable reference. AAC uses both rotations for blocks of 128 and 1024 real samples. For a block of 2N samples, pass N pairs of cosine and sine weights and N samples each of the real and imaginary parts. N must be divisible by eight. Unaligned buffers need no padding.
 
 `pre` pairs even and reversed odd samples and rotates them into split arrays for the FFT. `post` rotates the FFT output, negates and reverses the imaginary part, and interleaves it with the real part. Both backends keep the order of the floating-point operations and avoid fused multiply-add.

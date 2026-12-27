@@ -47,6 +47,8 @@ The encoder uses block switching, temporal noise shaping, mid/side stereo and a 
 
 See the [benchmark](../wmedia_bench/README.md#follow-the-aac-encoder) for speed and measured noise against other encoders.
 
+The AAC filter banks share the reusable [DCT-IV plan](../wmedia_dsp/README.md#dct-iv-rotations) with other audio transforms. SBR and PS remain behind `he-aac`.
+
 ## Decode AAC
 
 The default build decodes AAC-LC. Enable the `he-aac` Cargo feature on `wmedia_audio` or the `wmedia` facade to compile SBR and parametric stereo for HE-AAC v1 and v2. The encoder always produces AAC-LC.
