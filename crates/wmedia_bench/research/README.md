@@ -24,6 +24,7 @@ The linked `results.csv` archives preserve the original measurements and their r
 
 - [AAC](audio/enc/aac.md): noise and speed against other encoders, what helped
 - [Opus encoder](audio/enc/opus.md): noise and speed next to libopus, and where the bitrate matters
+- [AAC decoder](audio/dec/aac.md): speed next to FFmpeg, the ISO streams, and where the time goes
 - [Opus decoder](audio/dec/opus.md): speed next to libopus, test vectors, lost packets and damage
 
 ### Muxers

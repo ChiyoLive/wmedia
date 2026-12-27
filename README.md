@@ -81,7 +81,7 @@ Around the encoder, the first release also provides what a complete application 
 | Video decoding | Pure Rust software decoders for H.264, which shares its SIMD kernels with the encoder, and for VP8 and VP9 with transparency |
 | Muxing / demuxing | MP4, fMP4 and FLV muxing; MP4/MOV, MKV/WebM and MPEG-TS demuxing; sans-IO design |
 | Pixel processing | Conversion and scaling between yuv420p / nv12 / bgra / rgba |
-| Audio | Resampling; Opus encoding and decoding; a pure Rust AAC-LC encoder; AAC decoding |
+| Audio | Resampling; Opus encoding and decoding; a pure Rust AAC-LC encoder; AAC-LC and HE-AAC decoding |
 | Hardware acceleration | NVENC encoding, D3D12 and D3D11 decoding of H.264, HEVC, VP9 and AV1 (Windows), VideoToolbox (macOS), WebCodecs (browsers) |
 
 ### Supported platforms
@@ -136,7 +136,7 @@ Parts of wmedia are based on or inspired by these open-source projects. Thank yo
 |---|---|---|
 | [OpenH264](https://github.com/cisco/openh264) (Cisco) | [BSD-2-Clause](crates/wmedia_h264_enc/LICENSE-OpenH264) | [CABAC tables](crates/wmedia_h264/LICENSE-OpenH264); motion search candidates and partition screening, rewritten in Rust |
 | [libavc](https://android.googlesource.com/platform/external/libavc) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_h264/LICENSE-libavc) | Initial CABAC states of P and B slices |
-| [libxaac](https://github.com/ittiam-systems/libxaac) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC-LC tables and the psychoacoustic model, rewritten in Rust |
+| [libxaac](https://github.com/ittiam-systems/libxaac) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC tables, the psychoacoustic model and the HE-AAC tools, rewritten in Rust |
 | [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) (NVIDIA, FFmpeg) | [MIT](crates/wmedia_hw/LICENSE-nv-codec-headers) | Declarations of the NVENC interface, translated to Rust |
 | [rusty-opus](https://github.com/Remade-With-Rust/rusty-opus) | BSD-3-Clause | The Opus codec, as a dependency |
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | Ideas for verifying encoder optimizations and testing screen scrolling |
@@ -154,7 +154,7 @@ To keep its licensing clean, wmedia follows a **clean-room** policy:
 - x264 and FFmpeg appear only as external programs in tests and benchmarks, for comparison. They are never linked or distributed.
 - The H.264 crates include CABAC tables from OpenH264, and the encoder also Rust adaptations of its motion search. Include [Cisco’s BSD-2-Clause notices, terms and disclaimers](crates/wmedia_h264/LICENSE-OpenH264) in source and binary distributions.
 - Other CABAC states come from libavc. Include [its Apache-2.0 notice](crates/wmedia_h264/LICENSE-libavc) as well.
-- The AAC encoder includes numeric tables and Rust adaptations from libxaac. Include [its Apache-2.0 notice](crates/wmedia_audio/LICENSE-libxaac) as well.
+- The AAC encoder and decoder include numeric tables and Rust adaptations from libxaac. Include [its Apache-2.0 notice](crates/wmedia_audio/LICENSE-libxaac) as well.
 - The NVENC adapter includes declarations translated from nv-codec-headers. Include [its MIT notice](crates/wmedia_hw/LICENSE-nv-codec-headers) as well.
 - The Opus codec is the dependency rusty-opus, which derives from libopus. Include its BSD-3-Clause `LICENSE` and `NOTICE` in binary distributions with `wmedia_opus`.
 - Every dependency must use a license compatible with Apache-2.0, enforced in CI by `cargo-deny`.

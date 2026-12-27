@@ -8,10 +8,13 @@ import subprocess
 import tarfile
 import unittest
 from unittest.mock import patch
+import wave
 import zipfile
 
+import aac
 import corpus
 import streams
+from test_aac import CONFIG, movie
 
 ROW = dict.fromkeys(streams.FIELDS, "") | {
     "stream_id": "a", "set": "conformance", "codec": "h264", "provider": "itu", "source_id": "FRExt/a.zip",
@@ -42,7 +45,9 @@ class StreamTests(unittest.TestCase):
         for row in rows.values():
             if row["set"] == "speed":
                 self.assertFalse(row["needs"])
-                self.assertEqual(row["frames"], row["frame_count"])
+                if row["frame_count"]:
+                    samples = 1 if row["codec"] in streams.CODECS else aac.FRAME
+                    self.assertEqual(int(row["frames"]), samples * int(row["frame_count"]))
 
     def test_invalid_rows(self):
         streams.check(ROW)
@@ -121,6 +126,51 @@ class StreamTests(unittest.TestCase):
             self.assertEqual(len(streams.output_paths(streams.process(row, self.root), self.root)), 2)
             mono = bytes(44)
             self.assertRaises(ValueError, streams.process, row, self.root)
+
+    def test_aac_has_one_right_output_or_is_a_cut(self):
+        units = [bytes([i]) * 5 for i in range(8)]
+        sound = BytesIO()
+        with wave.open(sound, "wb") as file:
+            file.setnchannels(1)
+            file.setsampwidth(3)
+            file.setframerate(48_000)
+            file.writeframes(bytes(range(9)))
+        files = {"a.mp4": movie(units, [8]), "a.wav": sound.getvalue()}
+        whole = ROW | {"codec": "aac", "provider": "iso", "source_id": "compressedMp4.zip",
+                       "members": "a.mp4|a.wav|a.wav"}
+        part = CLIP | {"codec": "aac", "provider": "archive", "source_id": "a/b.mp4", "frame_count": "3"}
+        for row in (whole, part):
+            streams.check(row)
+        for wrong in (whole | {"members": "a.mp4"}, whole | {"start_time_ms": "0", "frame_count": "5"},
+                      part | {"start_time_ms": "", "frame_count": ""}):
+            self.assertRaises(ValueError, streams.check, wrong)
+
+        def extract(url, name, out):
+            self.assertIn("referencesWav" if name.endswith("wav") else "compressedMp4", url)
+            out.write_bytes(files[name])
+        with patch.object(streams.remote_zip, "extract", side_effect=extract) as remote:
+            locked = streams.process(whole, self.root)
+            streams.check_lock(locked)
+            self.assertRaises(ValueError, streams.check_lock, locked | {"output_sha256": ""})
+            self.assertEqual(locked["frames"], "3")
+            stream = streams.stream_path(locked, self.root)
+            self.assertEqual(aac.unpack(stream.read_bytes()), [CONFIG, *units])
+            (output, _), = streams.output_paths(locked, self.root).values()
+            self.assertEqual(output.read_bytes(), bytes(b for i in range(0, 9, 3) for b in [i, i + 1, i + 2] * 2))
+            output.unlink()
+            self.assertEqual(streams.sync(locked, self.root), "added")
+            self.assertTrue(output.exists())
+            # Each file is downloaded once.
+            self.assertEqual(remote.call_count, 2)
+        source = corpus.source_path(part, self.root)
+        source.parent.mkdir(parents=True)
+        source.write_bytes(files["a.mp4"])
+        locked = streams.process(part | {"start_time_ms": "50"}, self.root)
+        streams.check_lock(locked)
+        self.assertEqual((locked["frames"], locked["output_sha256"]), ("3072", ""))
+        self.assertEqual(streams.output_paths(locked, self.root), {})
+        self.assertEqual(aac.unpack(streams.stream_path(locked, self.root).read_bytes()), [CONFIG, *units[2:5]])
+        self.assertEqual(streams.sync(locked, self.root), "ready")
 
     def test_an_md5_confirms_what_ffmpeg_decodes(self):
         file = self.root / "a.md5"

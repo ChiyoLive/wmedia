@@ -1,0 +1,473 @@
+//! Decoder for AAC-LC and HE-AAC with up to eight channels.
+mod bits;
+mod channel;
+mod coupling;
+mod filterbank;
+mod sbr;
+
+use super::{Error, transform::FRAME};
+use bits::{Bits, Coder};
+use channel::{Bands, Channel, Random};
+use coupling::Couplings;
+use filterbank::Filterbank;
+use sbr::{Evidence, Extension};
+use std::{collections::VecDeque, num::NonZeroU32, sync::Arc};
+use wmedia_aac::{Aac, AudioSpecificConfig, Channels, Element, Profile};
+use wmedia_core::{
+    Audio, Codec, Decoder, FramingId, Output, Packet, PcmBlock, Rounding, Session, StreamDesc,
+    SubmitError, TimeBase, Timestamp,
+};
+
+const FRAMING: FramingId = FramingId("aac/raw");
+// The standard calculates with the range of 16 bits.
+const SCALE: f32 = 1. / 32768.;
+
+/// Decoder for AAC-LC and for HE-AAC with bandwidth extension (SBR) and
+/// parametric stereo (PS).
+///
+/// Each packet becomes one block with the position of the packet. That
+/// includes the packets at the start that only prepare the decoder, which the
+/// caller drops, as with the first [`PRIMING`](super::PRIMING) samples of the
+/// encoder here.
+///
+/// More than two channels follow the order of
+/// [`Speaker`](wmedia_core::Speaker).
+/// [`AudioSpecificConfig::speakers`] says which ones are present.
+///
+/// Not every HE-AAC stream announces the extension. The blocks then change
+/// to the doubled sample rate, and to stereo, with the first packet that has
+/// the data, which is normally the first one. So look at
+/// [`PcmBlock::media`] and not only at the description.
+///
+/// The bandwidth extension delays the sound by 962 samples of its output
+/// rate. The blocks do not account for that, as with other decoders.
+#[derive(Default)]
+pub struct AacDecoder {
+    stream: Option<(Arc<StreamDesc<Audio>>, State)>,
+    output: VecDeque<PcmBlock>,
+    // Position after the last block, in seconds as ticks of its rate.
+    next: Option<Timestamp>,
+    finished: bool,
+}
+
+/// One element of the access units with its channels.
+struct Part {
+    element: Element,
+    channels: [Channel; 2],
+    // End of the last frame and its window shape.
+    overlap: [Box<[f32; FRAME]>; 2],
+    shapes: [usize; 2],
+    pcm: [Box<[f32; FRAME]>; 2],
+    extension: Option<Box<Extension>>,
+    // The current access unit has this element, with this tag.
+    present: bool,
+    tag: u8,
+}
+
+impl Part {
+    fn new(element: Element) -> Self {
+        let silence = || Box::new([0.; FRAME]);
+        Self {
+            element,
+            channels: [Channel::new(), Channel::new()],
+            overlap: [silence(), silence()],
+            shapes: [0; 2],
+            pcm: [silence(), silence()],
+            extension: None,
+            present: false,
+            tag: 0,
+        }
+    }
+
+    fn count(&self) -> usize {
+        match self.element.channels {
+            Channels::Pair(..) => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// Everything that belongs to one stream.
+struct State {
+    core_rate: NonZeroU32,
+    // Format of the next block.
+    media: Audio,
+    // The description says that the stream has the extension.
+    signalled: bool,
+    // There was a valid access unit.
+    started: bool,
+    bands: Bands,
+    coder: Coder,
+    bank: Filterbank,
+    random: Random,
+    parts: Vec<Part>,
+    couplings: Couplings,
+    // Part and channel of each output channel.
+    order: Vec<(usize, usize)>,
+}
+
+impl State {
+    fn new(config: &AudioSpecificConfig) -> Result<Self, Error> {
+        let core_rate = config.core_rate();
+        let output_rate = config.sbr().map_or(core_rate, |sbr| sbr.sample_rate);
+        let ratio = output_rate.get() / core_rate;
+        for (supported, setting) in [
+            (config.profile() == Profile::Lc, "this AAC object type"),
+            (config.frame_samples() == 1024, "frames of 960 samples"),
+            (
+                (7_350..=96_000).contains(&core_rate.get()),
+                "this sample rate",
+            ),
+            (
+                matches!(ratio, 1 | 2)
+                    && output_rate.get() == ratio * core_rate.get()
+                    && output_rate.get() <= 96_000,
+                "this sample rate of the bandwidth extension",
+            ),
+        ] {
+            if !supported {
+                return Err(Error::Unsupported { setting });
+            }
+        }
+        let parts: Vec<_> = config.elements().into_iter().map(Part::new).collect();
+        let mut order = Vec::new();
+        for (p, part) in parts.iter().enumerate() {
+            for (c, speaker) in part.element.channels.speakers().enumerate() {
+                order.push((speaker, (p, c)));
+            }
+        }
+        order.sort_unstable();
+        let mut state = Self {
+            core_rate,
+            media: Audio {
+                sample_rate: core_rate,
+                ..config.media()
+            },
+            signalled: config.sbr().is_some(),
+            started: false,
+            bands: Bands::new(core_rate.get()),
+            coder: Coder::new(),
+            bank: Filterbank::new(),
+            random: Random::default(),
+            parts,
+            couplings: Couplings::default(),
+            order: order.into_iter().map(|(_, place)| place).collect(),
+        };
+        if state.signalled {
+            state.extend(output_rate);
+        }
+        Ok(state)
+    }
+
+    /// Give all parts the filter banks of the extension.
+    fn extend(&mut self, output_rate: NonZeroU32) {
+        for part in &mut self.parts {
+            part.extension = Some(Box::new(Extension::new(
+                self.core_rate.get(),
+                part.count(),
+                output_rate == self.core_rate,
+            )));
+        }
+        self.media.sample_rate = output_rate;
+    }
+
+    /// Read an access unit. This does not change what earlier ones left for
+    /// the synthesis.
+    fn read(&mut self, data: &[u8]) -> Result<(), Error> {
+        let mut bits = Bits::new(data);
+        for part in &mut self.parts {
+            part.present = false;
+        }
+        self.couplings.begin();
+        let mut last = None;
+        loop {
+            match bits.get(3) {
+                kind @ (0 | 1 | 3) => {
+                    let tag = bits.get(4) as u8;
+                    let index = self.find(kind, tag).ok_or(Error::Damaged)?;
+                    let part = &mut self.parts[index];
+                    (part.present, part.tag) = (true, tag);
+                    let (bands, coder, random) = (&self.bands, &self.coder, &mut self.random);
+                    if kind == 1 {
+                        channel::read_pair(&mut part.channels, &mut bits, bands, coder, random)?;
+                    } else {
+                        part.channels[0].read(&mut bits, bands, coder, random, None)?;
+                    }
+                    last = Some(index);
+                }
+                2 => {
+                    let (bands, coder, random) = (&self.bands, &self.coder, &mut self.random);
+                    self.couplings.read(&mut bits, bands, coder, random)?;
+                }
+                4 => {
+                    bits.skip(4);
+                    let align = bits.flag();
+                    let mut count = bits.get(8) as usize;
+                    if count == 255 {
+                        count += bits.get(8) as usize;
+                    }
+                    if align {
+                        bits.align();
+                    }
+                    bits.skip(8 * count);
+                }
+                5 => skip_program(&mut bits),
+                6 => {
+                    let mut count = bits.get(4) as usize;
+                    if count == 15 {
+                        count = 14 + bits.get(8) as usize;
+                    }
+                    let mut fill = bits.split(8 * count);
+                    if count > 0 {
+                        self.fill(&mut fill, last)?;
+                    }
+                }
+                _ => break,
+            }
+            if bits.over() {
+                return Err(Error::Damaged);
+            }
+        }
+        if bits.over() || last.is_none() {
+            return Err(Error::Damaged);
+        }
+        for part in self.parts.iter_mut().filter(|p| !p.present) {
+            part.channels.iter_mut().for_each(Channel::silence);
+        }
+        self.started = true;
+        Ok(())
+    }
+
+    /// Part for an element with this tag that the unit did not have yet.
+    /// Encoders do not agree on the tags, so the order counts where the
+    /// description does not list them.
+    fn find(&self, kind: u32, tag: u8) -> Option<usize> {
+        self.parts.iter().position(|p| {
+            let expected = match p.element.channels {
+                Channels::Single(_) => 0,
+                Channels::Pair(..) => 1,
+                Channels::Low => 3,
+            };
+            kind == expected && !p.present && p.element.tag.is_none_or(|t| t == tag)
+        })
+    }
+
+    /// Fill elements have the bandwidth extension of the element before.
+    fn fill(&mut self, fill: &mut Bits, last: Option<usize>) -> Result<(), Error> {
+        const SBR: u32 = 13;
+        const SBR_WITH_CRC: u32 = 14;
+        let kind = fill.get(4);
+        let (SBR | SBR_WITH_CRC, Some(index)) = (kind, last) else {
+            return Ok(());
+        };
+        if self.parts[index].element.channels == Channels::Low {
+            return Ok(());
+        }
+        if self.parts[index].extension.is_none() {
+            let count = self.parts[index].count();
+            let core_rate = self.core_rate.get();
+            let extension = Extension::examine(*fill, kind == SBR_WITH_CRC, core_rate, count);
+            let accepted = match extension {
+                Evidence::Complete => true,
+                Evidence::Partial => !self.started,
+                Evidence::None => false,
+            };
+            if core_rate > 24_000 || !accepted {
+                return Ok(());
+            }
+            self.extend(self.core_rate.saturating_add(core_rate));
+        }
+        if let Some(extension) = &mut self.parts[index].extension {
+            extension.read(fill, kind == SBR_WITH_CRC)?;
+        }
+        Ok(())
+    }
+
+    /// Make the samples of the access unit.
+    fn synthesize(&mut self) -> Option<PcmBlock> {
+        self.couplings.add_coded(&mut self.parts, &self.bands);
+        for part in &mut self.parts {
+            for channel in &mut part.channels {
+                channel.shape_noise(&self.bands);
+            }
+        }
+        self.couplings.add_shaped(&mut self.parts, &self.bands);
+        for part in &mut self.parts {
+            for c in 0..part.count() {
+                let channel = &mut part.channels[c];
+                let windows = channel.windows;
+                self.bank.run(
+                    &mut channel.spectrum,
+                    windows.sequence,
+                    [part.shapes[c], windows.shape],
+                    &mut part.overlap[c],
+                    &mut part.pcm[c],
+                );
+                part.shapes[c] = windows.shape;
+            }
+        }
+        self.couplings.add_time(&mut self.parts, &mut self.bank);
+        for part in &mut self.parts {
+            if let Some(extension) = &mut part.extension {
+                extension.run(&part.pcm);
+            } else {
+                for pcm in &mut part.pcm {
+                    pcm.iter_mut().for_each(|v| *v *= SCALE);
+                }
+            }
+        }
+        // Parametric stereo makes a second channel out of the only one.
+        if let [part] = &self.parts[..]
+            && part.count() == 1
+            && part.extension.as_ref().is_some_and(|e| e.is_stereo())
+        {
+            self.media.channels = NonZeroU32::MIN.saturating_add(1);
+            self.order = vec![(0, 0), (0, 1)];
+        } else if self.media.channels.get() as usize > self.order.len() {
+            // Announced, but the data is not there yet.
+            self.order = vec![(0, 0); 2];
+        }
+        let channels: Vec<&[f32]> = self
+            .order
+            .iter()
+            .map(|&(p, c)| {
+                let part = &self.parts[p];
+                match &part.extension {
+                    Some(extension) => extension.output(c),
+                    None => &part.pcm[c][..],
+                }
+            })
+            .collect();
+        PcmBlock::from_planar(self.media, &channels)
+    }
+
+    /// Forget the end of the last frame.
+    fn interrupt(&mut self) {
+        for part in &mut self.parts {
+            part.overlap.iter_mut().for_each(|o| o.fill(0.));
+            if let Some(extension) = &mut part.extension {
+                extension.skip();
+            }
+        }
+        self.couplings.interrupt();
+    }
+}
+
+/// The description of the stream has the program already.
+fn skip_program(bits: &mut Bits) {
+    bits.skip(4 + 2 + 4);
+    let places = bits.get(4) + bits.get(4) + bits.get(4);
+    let (low, data, coupling) = (bits.get(2), bits.get(3), bits.get(4));
+    for size in [4, 4, 3] {
+        if bits.flag() {
+            bits.skip(size);
+        }
+    }
+    bits.skip((5 * places + 4 * low + 4 * data + 5 * coupling) as usize);
+    bits.align();
+    let comment = bits.get(8) as usize;
+    bits.skip(8 * comment);
+}
+
+impl AacDecoder {
+    /// Create a decoder. The packets bring the description of the stream.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn decode(&mut self, packet: &Packet<Audio>) -> Result<(), Error> {
+        let known = matches!(&self.stream, Some((known, _))
+            if Arc::ptr_eq(known, &packet.stream) || *known == packet.stream);
+        if !known {
+            let config = AudioSpecificConfig::read(&packet.stream.codec.init_data)
+                .map_err(Error::Description)?;
+            self.stream = Some((packet.stream.clone(), State::new(&config)?));
+        }
+        let Some((_, state)) = &mut self.stream else {
+            return Err(Error::Damaged);
+        };
+        // The output clock depends on the access unit, so check the range
+        // with the finest one.
+        let start = match packet.timing.pts {
+            Some(ticks) => {
+                let from = packet.stream.time_base;
+                from.rescale(ticks, TimeBase::from_sample_rate(FINEST), Rounding::Nearest)
+                    .filter(|at| at.unsigned_abs() <= 1 << 62)
+                    .ok_or(Error::Timestamp)?;
+                Some(Timestamp {
+                    ticks,
+                    time_base: from,
+                })
+            }
+            None => self.next,
+        };
+        if let Err(e) = state.read(&packet.data) {
+            state.interrupt();
+            // The next packet starts where this one would have ended.
+            let clock = TimeBase::from_sample_rate(state.core_rate);
+            self.next = start.and_then(|at| at.rescale(clock, Rounding::Nearest));
+            if let Some(next) = &mut self.next {
+                next.ticks += FRAME as i64;
+            }
+            return Err(e);
+        }
+        let mut block = state.synthesize().ok_or(Error::Damaged)?;
+        let clock = TimeBase::from_sample_rate(block.media().sample_rate);
+        block.pts = start.and_then(|at| at.rescale(clock, Rounding::Nearest));
+        self.next = block.pts.map(|at| Timestamp {
+            ticks: at.ticks + block.frames() as i64,
+            ..at
+        });
+        self.output.push_back(block);
+        Ok(())
+    }
+}
+
+const FINEST: NonZeroU32 = NonZeroU32::new(96_000).unwrap();
+
+impl Session for AacDecoder {
+    type Error = Error;
+
+    fn finish(&mut self) -> Result<(), Error> {
+        self.finished = true;
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), Error> {
+        *self = Self::default();
+        Ok(())
+    }
+}
+
+impl Decoder for AacDecoder {
+    type Media = Audio;
+    type Frame = PcmBlock;
+
+    /// Decode one access unit. One that cannot be decoded comes back with
+    /// [`Error::Damaged`]. Go on with the next one. The block after it
+    /// starts softly, because it needs the end of the missing one.
+    fn send(&mut self, packet: Packet<Audio>) -> Result<(), SubmitError<Packet<Audio>, Error>> {
+        if self.finished {
+            return Err(SubmitError::Finished(packet));
+        }
+        let codec = &packet.stream.codec;
+        if codec.codec != Aac::ID || codec.framing != FRAMING {
+            return Err(SubmitError::Unsupported(packet));
+        }
+        if !self.output.is_empty() {
+            return Err(SubmitError::Full(packet));
+        }
+        match self.decode(&packet) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(SubmitError::Failed(packet, e)),
+        }
+    }
+
+    fn receive(&mut self) -> Result<Output<PcmBlock>, Error> {
+        Ok(match self.output.pop_front() {
+            Some(block) => Output::Ready(block),
+            None if self.finished => Output::End,
+            None => Output::NeedInput,
+        })
+    }
+}

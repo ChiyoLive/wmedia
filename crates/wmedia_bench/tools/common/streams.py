@@ -11,8 +11,10 @@ import tarfile
 import tempfile
 import zipfile
 
+import aac
 import corpus
 from corpus_manifest import source_url
+import remote_zip
 
 DEFAULT = Path(__file__).resolve().parents[2] / "datasets/av.dec.csv"
 # Written by hand: what a stream is and how anybody gets it.
@@ -25,11 +27,14 @@ SETS = ("conformance", "speed")
 CODECS = {"h264": ("h264", "h264_mp4toannexb"), "h265": ("hevc", "hevc_mp4toannexb"),
           # The time of a packet is its number, because some streams have a time twice.
           "vp9": ("ivf", "setts=ts=N"), "av1": ("ivf", "setts=ts=N")}
-# Sound decoders may round differently, so the right output is kept too, for a stereo and for a mono decoder.
-# Both have two channels with 16 bits. The average counts for mono.
-SOUND = ("opus",)
-SOUND_FRAME = 4
+# Sound decoders may round differently, so the right output is kept too. For Opus there is one for a stereo and one
+# for a mono decoder. Both have two channels with 16 bits. The average counts for mono. AAC has one output with all
+# channels of the stream and 24 bits.
+SOUND = ("opus", "aac")
+OPUS_FRAME = 4
 ARCHIVES = (".zip", ".tar.gz")
+# Far too large to download as a whole, so only the members are. The right outputs are in an archive of their own.
+OUTPUTS = {"compressedMp4.zip": "referencesWav.zip"}
 # FFmpeg's own decoder for VP9 also returns the lower spatial layers, and that for AV1 needs a GPU.
 REFERENCE = {"vp9": ["-c:v", "libvpx-vp9"], "av1": ["-c:v", "libdav1d"]}
 # These have the MD5 of each picture in a file next to the stream.
@@ -54,8 +59,10 @@ def check(row):
         raise ValueError("checksums belong to their stream")
     if source_url(row).endswith(ARCHIVES) != bool(row["members"]):
         raise ValueError("members name the files in an archive")
-    if row["codec"] in SOUND and (row["members"].count("|") != 2 or row["frame_count"]):
-        raise ValueError("sound needs a whole stream and its right outputs for stereo and mono")
+    if row["codec"] == "opus" and (row["members"].count("|") != 2 or row["frame_count"]):
+        raise ValueError("Opus needs a whole stream and its right outputs for stereo and mono")
+    if row["codec"] == "aac" and ("|" in row["members"]) == bool(row["frame_count"]):
+        raise ValueError("AAC needs a whole stream and its right output, or a cut")
     if bool(row["start_time_ms"]) != bool(row["frame_count"]):
         raise ValueError("a cut has both start_time_ms and frame_count")
     if row["frame_count"] and not (row["start_time_ms"].isdecimal() and re.fullmatch(r"[1-9][0-9]*", row["frame_count"])):
@@ -67,9 +74,12 @@ def check_lock(row):
         # Without a known output a stream can only show that a decoder rejects it.
         if not row[field] and row["needs"] and field != "stream_sha256":
             continue
+        # FFmpeg's output is not the same on every computer, so it is made when it is needed.
+        if not row[field] and row["codec"] == "aac" and not row["members"] and field == "output_sha256":
+            continue
         if not re.fullmatch(pattern, row[field]):
             raise ValueError(f"invalid {field}")
-    if not re.fullmatch(SHA if row["codec"] in SOUND else "", row["mono_sha256"]):
+    if not re.fullmatch(SHA if row["codec"] == "opus" else "", row["mono_sha256"]):
         raise ValueError("invalid mono_sha256")
 
 
@@ -122,9 +132,16 @@ def stream_path(row, root):
 
 
 def output_paths(row, root):
-    """The right outputs of a sound stream with their SHA-256 by the channels of the decoder."""
-    hashes = {2: row["output_sha256"], 1: row["mono_sha256"]} if row["codec"] in SOUND else {}
-    return {channels: (root / "streams" / f"{sha}.s16", sha) for channels, sha in hashes.items()}
+    """The right outputs of a sound stream with their SHA-256 by the channels of the decoder.
+
+    An AAC decoder always returns the channels of the stream, which has the key 0.
+    """
+    hashes, form = {}, "s24"
+    if row["codec"] == "opus":
+        hashes, form = {2: row["output_sha256"], 1: row["mono_sha256"]}, "s16"
+    elif row["codec"] == "aac" and row["output_sha256"]:
+        hashes = {0: row["output_sha256"]}
+    return {channels: (root / "streams" / f"{sha}.{form}", sha) for channels, sha in hashes.items()}
 
 
 def unpack(archive, names, folder):
@@ -159,8 +176,44 @@ def remux(codec, source, out, seek=(), limit=()):
                     *limit, "-bsf:v", bitstream_filter, "-f", name, out], check=True)
 
 
+def fetch_members(row, root):
+    """Download single files of an archive, first the stream."""
+    url, found = source_url(row), []
+    for name in row["members"].split("|"):
+        path = root / "sources" / hashlib.sha256(f"{url}#{name}".encode()).hexdigest() / "source"
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+                remote_zip.extract(url, name, Path(tmp) / "source")
+                (Path(tmp) / "source").replace(path)
+        found.append(path)
+        # All others are right outputs.
+        url = source_url(row).replace(row["source_id"], OUTPUTS[row["source_id"]])
+    return found
+
+
+def build_aac(row, folder, root):
+    """The access units and, if the source has it, the right output."""
+    if row["members"]:
+        source, *right = fetch_members(row, root)
+    else:
+        corpus.fetch(row, root)
+        source, right = corpus.source_path(row, root), []
+    cut = (int(row["start_time_ms"]), int(row["frame_count"])) if row["frame_count"] else ()
+    with source.open("rb") as file:
+        parts = aac.read_mp4(file, *cut)
+    stream, output = folder / "stream", folder / "output"
+    stream.write_bytes(aac.pack(parts))
+    if not right:
+        return stream,
+    aac.join(right, output)
+    return stream, output
+
+
 def build(row, folder, root):
     """Return the stream and, if the source has them, the right outputs or the MD5 of one or of each picture."""
+    if row["codec"] == "aac":
+        return build_aac(row, folder, root)
     corpus.fetch(row, root)
     files = [corpus.source_path(row, root)]
     if row["members"]:
@@ -306,11 +359,20 @@ def process(row, root):
     """Prepare the stream anew and measure it."""
     with workspace(root) as tmp:
         stream, *output = build(row, Path(tmp), root)
-        if row["codec"] in SOUND:
+        if row["codec"] == "aac":
+            if output:
+                samples = aac.length(fetch_members(row, root)[1])
+            else:
+                samples = (len(aac.unpack(stream.read_bytes())) - 1) * aac.FRAME
+            locked = {**row, "frames": str(samples), "stream_sha256": corpus.digest(stream),
+                      "output_sha256": corpus.digest(output[0]) if output else "", "mono_sha256": ""}
+            publish(stream, locked, root, output)
+            return locked
+        if row["codec"] == "opus":
             size, *other = {file.stat().st_size for file in output}
-            if other or not size or size % SOUND_FRAME:
+            if other or not size or size % OPUS_FRAME:
                 raise ValueError(f"{row['stream_id']}: the right outputs are not equally long with two channels of 16 bits")
-            locked = {**row, "frames": str(size // SOUND_FRAME), "stream_sha256": corpus.digest(stream),
+            locked = {**row, "frames": str(size // OPUS_FRAME), "stream_sha256": corpus.digest(stream),
                       "output_sha256": corpus.digest(output[0]), "mono_sha256": corpus.digest(output[1])}
             publish(stream, locked, root, output)
             return locked

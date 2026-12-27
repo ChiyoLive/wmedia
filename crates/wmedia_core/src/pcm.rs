@@ -1,11 +1,30 @@
 use crate::{Audio, Timestamp};
 use std::sync::Arc;
 
+/// Place of a channel, in the order that WAV files store channels.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[non_exhaustive]
+#[allow(missing_docs)]
+pub enum Speaker {
+    FrontLeft,
+    FrontRight,
+    FrontCenter,
+    LowFrequency,
+    BackLeft,
+    BackRight,
+    FrontLeftOfCenter,
+    FrontRightOfCenter,
+    BackCenter,
+    SideLeft,
+    SideRight,
+}
+
 /// Immutable 32-bit float PCM, stored one channel after another. A clone
 /// shares the samples but owns its position.
 ///
 /// Full scale is ±1.0. Mono has one channel, stereo is left then right.
-/// Other layouts need an explicit description from the producer.
+/// Other layouts follow the order of [`Speaker`]. The producer says which
+/// speakers are present.
 #[derive(Clone, Debug)]
 pub struct PcmBlock {
     media: Audio,

@@ -1,17 +1,79 @@
-//! Constant tables of ISO/IEC 14496-3 for AAC-LC at 44.1 and 48 kHz.
+//! Constant tables of ISO/IEC 14496-3 for AAC-LC.
 //!
-//! The Huffman codebooks and band widths were converted by script from
-//! libxaac `encoder/ixheaace_rom.c`, revision 2fbadd57, Copyright (C) 2023
-//! The Android Open Source Project, Apache-2.0. The arrays were reordered
+//! The Huffman codebooks were converted by script from libxaac
+//! `encoder/ixheaace_rom.c`, the band widths and the limits of noise shaping
+//! from `decoder/ixheaacd_aac_rom.c`, revision 2fbadd57, Copyright (C) 2018,
+//! 2023 The Android Open Source Project, Apache-2.0. The arrays were reordered
 //! and split into one table per codebook. See LICENSE-libxaac.
 
-/// Widths of the long-window scalefactor bands. Identical at both rates.
-pub const LONG_WIDTHS: [u16; 49] = [
+/// Widths of the long-window scalefactor bands at 44.1 and 48 kHz.
+pub const LONG_WIDTHS: [u16; 49] = WIDTHS_48;
+/// Widths of the short-window bands at 44.1 and 48 kHz.
+pub const SHORT_WIDTHS: [u16; 14] = SHORT_48;
+
+const WIDTHS_96: [u16; 41] = [
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 8, 12, 12, 12, 12, 12, 16, 16, 24, 28,
+    36, 44, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+];
+const WIDTHS_64: [u16; 47] = [
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 16, 16, 16, 20, 24, 24, 28,
+    36, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+];
+const WIDTHS_48: [u16; 49] = [
     4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 8, 8, 8, 12, 12, 12, 12, 16, 16, 20, 20, 24, 24, 28,
     28, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 96,
 ];
-/// Widths of the short-window bands.
-pub const SHORT_WIDTHS: [u16; 14] = [4, 4, 4, 4, 4, 8, 8, 8, 12, 12, 12, 16, 16, 16];
+const WIDTHS_32: [u16; 51] = [
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 8, 8, 8, 12, 12, 12, 12, 16, 16, 20, 20, 24, 24, 28,
+    28, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+];
+const WIDTHS_24: [u16; 47] = [
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 12, 12, 12, 12, 16, 16, 16, 20,
+    20, 24, 24, 28, 28, 32, 36, 36, 40, 44, 48, 52, 52, 64, 64, 64, 64, 64,
+];
+const WIDTHS_16: [u16; 43] = [
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 12, 12, 12, 12, 12, 12, 12, 12, 12, 16, 16, 16, 16, 20, 20,
+    20, 24, 24, 28, 28, 32, 36, 40, 40, 44, 48, 52, 56, 60, 64, 64, 64,
+];
+const WIDTHS_8: [u16; 40] = [
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 16, 16, 16, 16, 16, 16, 16, 20, 20, 20, 20,
+    24, 24, 24, 28, 28, 32, 36, 36, 40, 44, 48, 52, 56, 60, 64, 80,
+];
+const SHORT_96: [u16; 12] = [4, 4, 4, 4, 4, 4, 8, 8, 8, 16, 28, 36];
+const SHORT_48: [u16; 14] = [4, 4, 4, 4, 4, 8, 8, 8, 12, 12, 12, 16, 16, 16];
+const SHORT_24: [u16; 15] = [4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 12, 12, 16, 16, 20];
+const SHORT_16: [u16; 15] = [4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 12, 12, 16, 20, 20];
+const SHORT_8: [u16; 15] = [4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 12, 16, 20, 20];
+
+/// Band widths of long and short windows for a sampling frequency index.
+pub fn widths(index: usize) -> [&'static [u16]; 2] {
+    match index {
+        0 | 1 => [&WIDTHS_96, &SHORT_96],
+        2 => [&WIDTHS_64, &SHORT_96],
+        3 | 4 => [&WIDTHS_48, &SHORT_48],
+        5 => [&WIDTHS_32, &SHORT_48],
+        6 | 7 => [&WIDTHS_24, &SHORT_24],
+        8..=10 => [&WIDTHS_16, &SHORT_16],
+        _ => [&WIDTHS_8, &SHORT_8],
+    }
+}
+
+/// Bands that noise shaping can reach in long and short windows, by
+/// sampling frequency index.
+pub const TNS_BANDS: [[u8; 2]; 12] = [
+    [31, 9],
+    [31, 9],
+    [34, 10],
+    [40, 14],
+    [42, 14],
+    [51, 14],
+    [46, 14],
+    [46, 14],
+    [42, 14],
+    [42, 14],
+    [42, 14],
+    [39, 14],
+];
 
 /// One spectral codebook. Entries are indexed by the tuple in mixed radix,
 /// most significant coefficient first.
