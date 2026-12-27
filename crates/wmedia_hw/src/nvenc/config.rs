@@ -716,6 +716,10 @@ pub struct H264Config {
     pub queue: u32,
 }
 
+// SAFETY: only `base` has raw pointers. They are AV1 settings and reserved
+// fields, which nothing here sets or reads and the driver ignores for H.264.
+unsafe impl Send for H264Config {}
+
 fn unknown(setting: &'static str) -> Error {
     Error::Invalid {
         setting,

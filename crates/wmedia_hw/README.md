@@ -83,7 +83,7 @@ Of the 147 official streams 140 match in every sample through both interfaces. S
 
 ### VP9
 
-It decodes the profiles 0 and 2 with 4:2:0 chroma and 8 or 10 bits. There is no decoder in software yet.
+It decodes the profiles 0 and 2 with 4:2:0 chroma and 8 or 10 bits. The [software decoder](../wmedia_vpx_dec/README.md) also takes smaller pictures.
 
 | | |
 |---|---|
@@ -155,6 +155,12 @@ encoder.finish()?;
 ### Control while encoding
 
 `request_idr` and `set_bitrate` mean the same as in the software encoder: they take effect at the next accepted picture, and a bitrate above the configured maximum is an error. Pictures that wait for B pictures or the lookahead come out before a requested IDR and do not depend on it. With lookahead its packet came up to `lookahead + anchor_distance + 1` pictures later in our tests. `reconfigure` changes several settings, the picture size or the frame rate at once. `PictureOptions` holds everything that applies to a single picture.
+
+### Threads
+
+An `Encoder` can move to another thread at any time, also with pictures in flight, and end there. So can `Nvenc`, the settings, pictures and the decoders. Only one thread can use an encoder at a time: it is `Send`, and sharing it between threads is not supported.
+
+With Direct3D 11 the driver may use the application's device while it reads a packet. `Nvenc::open` therefore switches the multithread protection of the device on. NVIDIA warns that calling DXGI functions such as `AcquireNextFrame` for desktop capture on one thread and reading packets on another can still be slow or undefined, and recommends three settings against it, which this encoder uses. Capture and encoding at the same time have not been tested here.
 
 ### No fallback
 
