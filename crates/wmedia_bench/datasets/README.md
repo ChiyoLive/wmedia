@@ -61,12 +61,12 @@ The 85 locked clips cover 62 distinct content IDs. There are 74 clips with pictu
 
 ## Encoded streams
 
-[`av.dec.csv`](av.dec.csv) lists the inputs of decoder tests. [`av.dec.lock.csv`](av.dec.lock.csv) is its lock. The downloads are in `sources/` of the same cache, the prepared streams in `streams/<stream_sha256>.<codec>`. For sound the right outputs are there too, as `<output_sha256>.s16` and `<mono_sha256>.s16`.
+[`av.dec.csv`](av.dec.csv) lists the inputs of decoder tests. [`av.dec.lock.csv`](av.dec.lock.csv) is its lock. The downloads are in `sources/` of the same cache, the prepared streams in `streams/<stream_sha256>.<codec>`. For sound the right outputs are there too, as `<output_sha256>.s16` and `<mono_sha256>.s16`, for AAC as `<output_sha256>.s24`.
 
 ```sh
 S=crates/wmedia_bench/tools/common/streams.py
 python3 "$S" check                            # compare both tables, works offline
-python3 "$S" sync                             # prepare all streams. Downloads 5.3 GB
+python3 "$S" sync                             # prepare all streams. Downloads 6.0 GB
 python3 "$S" sync --set conformance --stream AUD_MW_E
 python3 "$S" sync --codec h265                 # only one format, 0.8 GB
 ```
@@ -78,10 +78,12 @@ python3 "$S" sync --codec h265                 # only one format, 0.8 GB
 | `conformance`, `vp9` | 314 streams from the test data of libvpx, in all profiles | What FFmpeg decodes, confirmed by the MD5 of each picture |
 | `conformance`, `av1` | 242 streams from the test data of libaom, in the profile Main | The same |
 | `conformance`, `opus` | The 12 [test vectors](https://opus-codec.org/testvectors/) of RFC 8251, 330 seconds in total. They cover all modes, bandwidths and frame lengths, and are also timed | The samples of the suite, which has them for a stereo and for a mono decoder. A sample may differ by one step of 16 bits for stereo and two for mono, because decoders round differently |
+| `conformance`, `aac` | 228 streams of the ISO/IEC 14496-26 suite: AAC-LC from 8 to 96 kHz with up to 7.1 channels, HE-AAC v1 and v2 | The waves of the suite, within the limits of the standard. Streams with substituted noise (`al18`, `al19`) are compared by their energy |
 | `speed`, `h264` | Five 1080p streams, 480 pictures each: animation, camera at 10 and 40 Mbps, and two games | What FFmpeg decodes |
 | `speed`, `h265` | Three streams of the same camera clip, 480 pictures each: 1080p with 8 bits at 10 Mbps, 1080p with 10 bits at 40 Mbps, and 4K with 10 bits at 120 Mbps | What FFmpeg decodes |
 | `speed`, `vp9` | One camera stream, 263 pictures: 1080p with 8 bits at 41 Mbps | What FFmpeg decodes |
 | `speed`, `av1` | Three streams, 480 pictures each: the same clip with 10 bits in 1080p at 10 Mbps and 4K at 40 Mbps, and a camera clip in 1080p with 8 bits at 4 Mbps | What FFmpeg decodes |
+| `speed`, `aac` | Four more streams of the ISO suite, AAC-LC 5.1 and HE-AAC in stereo, 5.1 and v2, and 60 seconds of sound from each of two game recordings | The waves of the suite. For the recordings what FFmpeg decodes at each check, for `minetest-aac-44k` by its energy |
 
 `train-40m` is [RN5004](https://commons.wikimedia.org/wiki/File:RN5004.webm) by よこくさ, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). `manuscript-4m` is [A Rare Glimpse At The NYPL's Sylvia Plath Treasures](https://commons.wikimedia.org/wiki/File:A_Rare_Glimpse_At_The_NYPL%27s_Sylvia_Plath_Treasures.webm) by Gothamist, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
 
@@ -91,20 +93,20 @@ The fields of the recipe:
 |---|---|
 | `stream_id` | Unique name. The conformance streams keep the names of the suite |
 | `set` | `conformance` tests correctness. `speed` is also timed |
-| `codec` | `h264`, `h265`, `vp9`, `av1` or `opus`. VP9 and AV1 are stored as IVF files, and Opus in the form of its suite, with the length and the final range coder state before each packet. It also tells pictures from sound |
+| `codec` | `h264`, `h265`, `vp9`, `av1`, `aac` or `opus`. VP9 and AV1 are stored as IVF files, and Opus in the form of its suite, with the length and the final range coder state before each packet. AAC is stored as the AudioSpecificConfig and the packets, each with its length before it as 32 bits, big-endian. It also tells pictures from sound |
 | `needs` | A feature that a decoder may lack, such as `picture_size` for sizes that GPUs do not take. It must then refuse the stream. All other streams must decode exactly |
 | `provider`, `source_id`, `format_id`, `license` | The source, as for the [clips](#maintain-the-recipe) |
-| `members` | Only for a zip or tar.gz archive. The file name of the stream inside, then after a vertical bar that of the right output, if there is one. It has the pictures, or their MD5 as text. Sound needs two, for a stereo and for a mono decoder |
-| `start_time_ms`, `frame_count` | Only to use a part of the source. The part starts at the last keyframe at or before this time and has this many pictures. Packets are copied, never encoded again |
+| `members` | Only for a zip or tar.gz archive. The file name of the stream inside, then after a vertical bar that of the right output, if there is one. It has the pictures, or their MD5 as text. Opus needs two, for a stereo and for a mono decoder. AAC has the waves of all channels in the order of our decoder, and for the ISO suite they come from the second archive `referencesWav.zip` |
+| `start_time_ms`, `frame_count` | Only to use a part of the source. The part starts at the last keyframe at or before this time and has this many pictures, or packets for sound. Packets are copied, never encoded again |
 
 The size, profile and pixel format are not in the table, because the stream itself tells them. `process` measures the other fields of the lock:
 
 | Generated fields | Calculation |
 |---|---|
-| `frames` | Pictures that ffprobe decodes, for sound the samples per channel of the right output. Blank if FFmpeg does not support the stream either |
+| `frames` | Pictures that ffprobe decodes, for sound the samples per channel of the right output, or 1024 for each packet of a part of an AAC file. Blank if FFmpeg does not support the stream either |
 | `stream_sha256` | SHA-256 of the prepared stream |
-| `output_sha256` | SHA-256 of what a right decoder returns, for video the visible planes of all pictures in output order, for sound stereo with 16 bits. It never comes from our own decoder. If the suite has only an MD5, FFmpeg decodes the stream, and `process` fails unless the MD5 of its pictures is that of the suite. Blank where the suite has no pictures, which is allowed only together with `needs` |
-| `mono_sha256` | Only for sound. SHA-256 of what a mono decoder should return. It has two sides as well, and their average counts. It is not the average of the stereo output if a side has an inverted phase |
+| `output_sha256` | SHA-256 of what a right decoder returns, for video the visible planes of all pictures in output order, for Opus stereo with 16 bits, for AAC all channels interleaved with 24 bits. It never comes from our own decoder. If the suite has only an MD5, FFmpeg decodes the stream, and `process` fails unless the MD5 of its pictures is that of the suite. Blank where the suite has no pictures, which is allowed only together with `needs`, and for a part of an AAC file. FFmpeg decodes that at each check, because its floating-point output differs between machines |
+| `mono_sha256` | Only for Opus. SHA-256 of what a mono decoder should return. It has two sides as well, and their average counts. It is not the average of the stereo output if a side has an inverted phase |
 
 To add a stream, write its row and run `process --stream NAME`. It needs FFmpeg and ffprobe and leaves the other rows of the lock as they are. New formats use the same tables with another `codec`.
 
@@ -238,6 +240,7 @@ Choose `original` for confirmed uncompressed originals, `lossless` for verified 
 | blender | Path on [download.blender.org](https://download.blender.org/) below `demo/movies/`. For streams |
 | libvpx, libaom | File in the test data of the project. The list of MD5 values next to it is downloaded too. For streams |
 | opus | Archive with the [Opus test vectors](https://opus-codec.org/testvectors/), `opus_testvectors-rfc8251.tar.gz`. For streams |
+| iso | The archive `compressedMp4.zip` of the [AAC conformance streams](https://standards.iso.org/iso-iec/14496/-26/ed-2/en/). Only the files in `members` are downloaded, not the whole archive. For streams |
 | jellyfin-test | File in the [Jellyfin test videos](https://repo.jellyfin.org/test-videos/). For streams |
 | jellyfin | File in the [Jellyfish mirror](https://repo.jellyfin.org/archive/jellyfish/media/) such as `jellyfish-40-mbps-hd-h264.mkv`. For streams |
 

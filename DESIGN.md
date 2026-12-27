@@ -28,7 +28,7 @@ Use an end-to-end media workflow to test how the components compose.
 - Importing WebM with VP8 or VP9, including transparency, and HEVC and AV1 through hardware decoding
 - MP4 / fMP4 / FLV muxing, MP4/MOV demuxing
 - Pixel format conversion and scaling (yuv420p / nv12 / bgra / rgba)
-- Audio resampling, Opus encoding and decoding, a pure Rust AAC-LC encoder and AAC decoder integration (§8.2)
+- Audio resampling, Opus encoding and decoding, a pure Rust AAC-LC encoder and AAC decoder (§8.2)
 - Platform hardware codec backends (NVENC, D3D12, D3D11, VideoToolbox, WebCodecs)
 
 ### 1.3 Supported platforms
@@ -67,7 +67,7 @@ Rules:
 1. **Do not read or port x264 / FFmpeg source code** to implement codecs. Implementations are based on the ITU-T H.264 specification, published papers, and permissively licensed projects from §9 such as openh264. Follow their algorithms and tables where useful, but design the API, errors, memory, threading and SIMD for Rust. Name the source file and version next to adapted code and ship the original notice in a `LICENSE-<project>` file of the crate.
 2. x264 and FFmpeg appear only in **benchmarks and tests**, invoked as external executables; never linked or distributed.
 3. Check the LICENSE file of every dependency before adding it, and enforce a license allowlist in `deny.toml` (cargo-deny). Use the same allowlist in `deny-dev.toml` to audit the graph including tests and benchmarks.
-4. **Codec patents**: a copyright license does not grant patents. Patent liability for self-developed H.264, AAC and later HEVC codecs must be assessed specifically before the first public release (some patents have expired, some are still in force). This document is not legal advice.
+4. **Codec patents**: a copyright license does not grant patents. Patent liability for self-developed H.264, AAC (including HE-AAC decoding) and later HEVC codecs must be assessed specifically before the first public release (some patents have expired, some are still in force). This document is not legal advice.
 
 ## 3. Overall architecture
 
@@ -116,10 +116,10 @@ flowchart TD
 | `wmedia_vp9` | VP9 bitstream reading: superframes, uncompressed headers and what they inherit, reference pictures, and the decoding process without the part that decodes pictures | core, h264 |
 | `wmedia_av1` | AV1 bitstream reading: OBUs, `av1C`, sequence and picture headers, tiles, film grain parameters, reference pictures, and the decoding process without the part that decodes pictures | core, h264 |
 | `wmedia_vpx_dec` | VP8 and VP9 software decoders (planned) | core, dsp |
-| `wmedia_aac` | AAC stream description: AudioSpecificConfig, profiles, `esds` bytes and the codec type shared by encoders, decoders and containers | core |
+| `wmedia_aac` | AAC stream description: AudioSpecificConfig, profiles, channel layouts, `esds` bytes and the codec type shared by encoders, decoders and containers | core |
 | `wmedia_format` | sans-IO containers and independent mappings for MP4, fMP4, FLV and later MKV and MPEG-TS | core, aac, h264 |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
-| `wmedia_audio` | AAC-LC encoder; later AAC decoding and resampling | core, aac |
+| `wmedia_audio` | AAC-LC encoder, AAC-LC and HE-AAC decoder, stereo downmix; later resampling | core, aac |
 | `wmedia_opus` | Opus: `OpusHead`, packet headers, encoder and decoder. The codec inside is rusty-opus | core, `rusty-opus` |
 | `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | Feature-gated facade | core, other components optional |
@@ -391,7 +391,7 @@ Pixel layout and CPU access are independent. Platform adapters handle import, sy
 [Time types](crates/wmedia_core/src/time.rs) preserve integer positions in their original units. `TimeBase` is a reduced positive ratio in seconds per tick. A `Timestamp` may be negative. Packet PTS, DTS and nonnegative duration share the descriptor's time base. `None` means unknown and zero is valid. Nominal frame rate is a configuration hint. Preserve gaps in capture time.
 
 - Rescale directly with `i128` intermediates. Choose floor, ceil or nearest with ties away from zero. Overflow returns `None`. Changing the origin is separate from changing the unit. The application establishes mappings across origins.
-- [`PcmBlock`](crates/wmedia_core/src/pcm.rs) holds immutable planar 32-bit float samples with the format, frames per channel and an optional start position. It accepts planar and interleaved input. Other sample formats and explicit channel layouts can follow when a codec needs them. Use accumulated sample positions with `1/sample_rate`. Subtract adjacent rescaled endpoints to avoid accumulating rounding error. Report resampler and codec delays, tail draining and trim counts.
+- [`PcmBlock`](crates/wmedia_core/src/pcm.rs) holds immutable planar 32-bit float samples with the format, frames per channel and an optional start position. It accepts planar and interleaved input. More than two channels follow the order of WAV files, listed by `Speaker`. The producer says which speakers are present. Other sample formats can follow when a codec needs them. Use accumulated sample positions with `1/sample_rate`. Subtract adjacent rescaled endpoints to avoid accumulating rounding error. Report resampler and codec delays, tail draining and trim counts.
 - Regression cases include converting PTS 23110 at 30 fps directly to 69330000 at 90 kHz and preserving exactly one hour across 168750 blocks of 1024 sample frames at 48 kHz. See §11 for application clocks.
 
 ### 6.5 Synchronous send / receive and ownership
@@ -523,8 +523,9 @@ The index is written at the end, so an interrupted recording has none. For a rec
 - Resampling: reference or depend on `rubato`.
 - Opus has a crate of its own, `wmedia_opus`, with the session interface of every other codec. The codec inside is [rusty-opus](https://github.com/Remade-With-Rust/rusty-opus) in pure Rust, chosen by the rules of §3.2. It decodes the RFC 8251 test vectors to the right samples and is faster than libopus.
 - The Opus encoder makes CELT packets of 20 ms at 48 kHz from 64 kbit/s. The decoder supports CELT, SILK, hybrid frames and lost packets.
-- AAC: a pure Rust AAC-LC encoder for 44.1 and 48 kHz, mono and stereo, is the same encoder on every platform. libxaac is the reference for tables and the psychoacoustic model. Evaluate Symphonia for decoding.
-- Track the speed and sound quality of both encoders and the speed of the Opus decoder in the benchmarks. FFmpeg with its own AAC encoder and with libopus serves as the control.
+- AAC: a pure Rust AAC-LC encoder for 44.1 and 48 kHz, mono and stereo, is the same encoder on every platform. libxaac is the reference for tables and the psychoacoustic model.
+- The AAC decoder is our own as well, because Symphonia has no HE-AAC. It decodes AAC-LC and HE-AAC v1 and v2 with up to eight channels within the limits of the ISO conformance streams. libxaac is the reference for the HE-AAC tools. A separate function mixes surround sound to stereo.
+- Track the speed and sound quality of both encoders and the speed of both decoders in the benchmarks. FFmpeg with its own AAC codec and with libopus serves as the control.
 
 ### 8.3 `wmedia_hw`
 
@@ -556,7 +557,7 @@ The index is written at the end, so an interrupted recording has none. For a rec
 | h264-reader | MIT OR Apache-2.0 | 0.10.0 / 2026-12 | API design of a push-based NAL / SPS / PPS parser |
 | scuffle (`scuffle-h264`/`-flv`/`-mp4`/`-amf0`/`-rtmp`) | Libraries: MIT OR Apache-2.0; **executables in the repo: AGPL-3.0** | 0.1–0.2 / 2025-05~06 | Zero-copy mux/demux on `bytes`, live streaming scenarios. Only reference or depend on the library crates; stay away from the executables' code |
 | mp4parse (Mozilla) | MPL-2.0 | 0.17.0 / 2023-05 | Robustness and fuzzing experience in MP4 parsing (design only). No longer actively updated |
-| Symphonia | MPL-2.0 | 0.6.1 / 2026-08 | Trait design of `FormatReader`/`Decoder`; audio decoding (including AAC) may be a dependency |
+| Symphonia | MPL-2.0 | 0.6.1 / 2026-08 | Trait design of `FormatReader`/`Decoder`; decoding of further audio formats may be a dependency |
 | rust-av (`av-data`/`av-format`/`av-codec`) | MIT | 2024-11 | Data type design of an early Rust-native media framework (lessons both ways). No longer actively updated |
 | GStreamer core | LGPL-2.1-or-later | — | **Design only**: caps negotiation, buffer pools, GPU memory abstraction |
 | gst-plugins-rs / gstreamer-rs bindings | MPL-2.0 OR Apache-2.0 OR MIT (choice of one) | 0.25.4 / 2026-09 | How plugins are written on the Rust side; usable under Apache-2.0 |
@@ -564,7 +565,7 @@ The index is written at the end, so an interrupted recording has none. For a rec
 | yuvutils-rs | BSD-3-Clause OR Apache-2.0 | 0.8.3 / 2025-04 | SIMD YUV ↔ RGB conversion |
 | fast_image_resize | MIT OR Apache-2.0 | 6.2.0 / 2026-11 | SIMD scaling |
 | rubato | MIT OR Apache-2.0 | 5.1.1 / 2026-12 | Audio resampling |
-| libxaac (Ittiam) | Apache-2.0 | 2026-10 | AAC-LC tables, psychoacoustics, block switching, TNS |
+| libxaac (Ittiam) | Apache-2.0 | 2026-10 | AAC-LC tables, psychoacoustics, block switching, TNS; SBR and parametric stereo for decoding |
 | libavc (Ittiam) | Apache-2.0 | 2026-12 | H.264 decoding with B pictures, CABAC and High profile |
 | libhevc (Ittiam) | Apache-2.0 | 2026-12 | HEVC headers and reference management for hardware decoding |
 | libvpx | BSD-3-Clause | 2026-12 | VP8 and VP9 decoding. Its test streams check the VP9 decoder |

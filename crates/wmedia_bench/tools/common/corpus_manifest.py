@@ -46,6 +46,7 @@ SOURCES = {
     "libvpx": r"vp9[0-3]-2-[A-Za-z0-9_-]+\.(?:webm|ivf)(?:\.md5)?",
     "libaom": r"av1-1-[A-Za-z0-9_-]+\.(?:ivf|mkv)(?:\.md5)?",
     "opus": r"[a-z0-9_-]+\.tar\.gz",
+    "iso": r"compressedMp4\.zip",
 }
 FOLDERS = {
     "aom": "https://media.xiph.org/video/aomctc/test_set/",
@@ -58,6 +59,7 @@ FOLDERS = {
     "libvpx": "https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/",
     "libaom": "https://storage.googleapis.com/aom-test-data/",
     "opus": "https://opus-codec.org/static/testvectors/",
+    "iso": "https://standards.iso.org/iso-iec/14496/-26/ed-2/en/",
 }
 VCSL_COMMIT = "c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e"
 

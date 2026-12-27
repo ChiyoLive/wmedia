@@ -28,7 +28,7 @@ wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据，�
 - 导入 VP8、VP9 编码的 WebM（含透明通道），通过硬件解码导入 HEVC 和 AV1
 - MP4 / fMP4 / FLV 封装，MP4/MOV 解封装
 - 像素格式转换与缩放（yuv420p / nv12 / bgra / rgba）
-- 音频重采样、Opus 编解码、纯 Rust 的 AAC-LC 编码器与 AAC 解码适配（§8.2）
+- 音频重采样、Opus 编解码、纯 Rust 的 AAC-LC 编码器与 AAC 解码器（§8.2）
 - 平台硬件编解码后端（NVENC、D3D12、D3D11、VideoToolbox、WebCodecs）
 
 ### 1.3 支持平台
@@ -67,7 +67,7 @@ wmedia 以 **Apache-2.0** 发布，因此：
 1. **不阅读、不移植 x264 / FFmpeg 的源码**来实现编解码器。实现依据为 ITU-T H.264 规范、公开论文，以及 §9 中 openh264 等许可宽松的项目。算法和数值表可以参考，API、错误、内存、线程和 SIMD 按 Rust 的方式设计。改写的代码旁注明来源文件和版本，并在所属 crate 中附上原始声明 `LICENSE-<项目名>`。
 2. x264 与 FFmpeg 只出现在 **benchmark 与测试**中，作为外部可执行程序调用，不链接、不分发。
 3. 引入任何依赖前核对其 LICENSE 文件，并在 `deny.toml`（cargo-deny）中强制许可证白名单。`deny-dev.toml` 使用相同的白名单检查含测试和基准工具的依赖图。
-4. **编解码专利**：著作权许可不等于专利授权。自研 H.264、AAC 以及之后 HEVC 编解码器的专利责任需要在首次公开发布前专门评估（部分专利已过期，仍有部分有效）。本文档不构成法律意见。
+4. **编解码专利**：著作权许可不等于专利授权。自研 H.264、AAC（含 HE-AAC 解码）以及之后 HEVC 编解码器的专利责任需要在首次公开发布前专门评估（部分专利已过期，仍有部分有效）。本文档不构成法律意见。
 
 ## 3. 整体架构
 
@@ -116,10 +116,10 @@ flowchart TD
 | `wmedia_vp9` | VP9 码流读取：superframe、未压缩头及其继承的状态、参考帧管理，以及除真正解码图像之外的整个解码流程 | core, h264 |
 | `wmedia_av1` | AV1 码流读取：OBU、`av1C`、序列头和图像头、tile、胶片颗粒参数、参考帧管理，以及除真正解码图像之外的整个解码流程 | core, h264 |
 | `wmedia_vpx_dec` | VP8 和 VP9 软件解码器（计划中） | core, dsp |
-| `wmedia_aac` | AAC 流描述：AudioSpecificConfig、profile、`esds` 字节，以及编码、解码和容器共用的 codec 类型 | core |
+| `wmedia_aac` | AAC 流描述：AudioSpecificConfig、profile、声道布局、`esds` 字节，以及编码、解码和容器共用的 codec 类型 | core |
 | `wmedia_format` | sans-IO 容器和独立格式映射，MP4、fMP4、FLV，之后 MKV 和 MPEG-TS | core, aac, h264 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
-| `wmedia_audio` | AAC-LC 编码器；之后加入 AAC 解码和重采样 | core, aac |
+| `wmedia_audio` | AAC-LC 编码器、AAC-LC 和 HE-AAC 解码器、混成立体声；之后加入重采样 | core, aac |
 | `wmedia_opus` | Opus：`OpusHead`、包头、编码器和解码器，底层编解码由 rusty-opus 完成 | core, `rusty-opus` |
 | `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
@@ -391,7 +391,7 @@ pub struct PacketTiming {
 [时间类型](crates/wmedia_core/src/time.rs)对每个位置保留原始整数精度。`TimeBase` 是每 tick 的秒数，分子分母均为正并约分。`Timestamp` 允许负起点。包内 PTS、DTS 和非负时长共用描述中的时间基，`None` 表示未知，零是有效值。帧率仅供配置，保留实际采集间隔。
 
 - 时间基换算用 `i128` 中间值一次完成，显式选择向下、向上或最近舍入（正好一半时远离零），结果溢出返回 `None`。时间原点变换与单位换算分开。涉及不同原点时由应用先建立映射。
-- [`PcmBlock`](crates/wmedia_core/src/pcm.rs) 保存不可变的平面 32 位浮点样本，附带格式、每声道样本数和可选的起始位置，可由平面或交错数据构造。其他采样格式和显式声道布局等编解码器需要时再加。以累计样本位置和 `1/sample_rate` 为准，换算相邻端点后取差，避免逐块累计舍入误差。报告重采样或编解码延迟、尾部排空及首尾裁剪量。
+- [`PcmBlock`](crates/wmedia_core/src/pcm.rs) 保存不可变的平面 32 位浮点样本，附带格式、每声道样本数和可选的起始位置，可由平面或交错数据构造。超过两个声道时按 WAV 的顺序排列，见 `Speaker`，由产生数据的一方说明有哪些声道。其他采样格式等编解码器需要时再加。以累计样本位置和 `1/sample_rate` 为准，换算相邻端点后取差，避免逐块累计舍入误差。报告重采样或编解码延迟、尾部排空及首尾裁剪量。
 - 验收包含 30 fps 的 PTS 23110 直接换算到 90 kHz 得到 69330000，以及 48 kHz 的 168750 个 1024 样本块恰好覆盖一小时。应用时钟与媒体时间的分工见 §11。
 
 ### 6.5 同步 send / receive 与所有权
@@ -523,8 +523,9 @@ enc.request_idr();
 - 重采样：参考或依赖 `rubato`。
 - Opus 单独放在 `wmedia_opus`，会话接口与其他编解码器一致。底层是纯 Rust 的 [rusty-opus](https://github.com/Remade-With-Rust/rusty-opus)，按 §3.2 的规则选用。它解码 RFC 8251 测试向量得到正确的采样，速度超过 libopus。
 - Opus 编码器输出 48 kHz、20 ms 一包的 CELT，码率从 64 kbit/s 起。解码器支持 CELT、SILK、混合帧和丢包处理。
-- AAC：自研纯 Rust 的 AAC-LC 编码器，支持 44.1 和 48 kHz、单声道和立体声，各平台使用同一个编码器。数值表和心理声学模型参考 libxaac。解码可评估 Symphonia。
-- 两个编码器的速度和音质，以及 Opus 解码器的速度，都在 benchmark 中持续跟踪。对照是 FFmpeg 自带的 AAC 编码器和 FFmpeg 调用的 libopus。
+- AAC：自研纯 Rust 的 AAC-LC 编码器，支持 44.1 和 48 kHz、单声道和立体声，各平台使用同一个编码器。数值表和心理声学模型参考 libxaac。
+- AAC 解码器同样自研，因为 Symphonia 不支持 HE-AAC。支持 AAC-LC 与 HE-AAC v1、v2，最多八个声道，误差在 ISO 一致性码流规定的范围内。HE-AAC 的工具参考 libxaac。另有一个函数把多声道混成立体声。
+- 两个编码器的速度和音质，以及两个解码器的速度，都在 benchmark 中持续跟踪。对照是 FFmpeg 自带的 AAC 编解码器和 FFmpeg 调用的 libopus。
 
 ### 8.3 `wmedia_hw`
 
@@ -556,7 +557,7 @@ enc.request_idr();
 | h264-reader | MIT OR Apache-2.0 | 0.10.0 / 2026-12 | 推送式 NAL / SPS / PPS 解析器的 API 设计 |
 | scuffle（`scuffle-h264`/`-flv`/`-mp4`/`-amf0`/`-rtmp`） | 库：MIT OR Apache-2.0；**仓库中的可执行程序：AGPL-3.0** | 0.1–0.2 / 2025-05~06 | 基于 `bytes` 的零拷贝 mux/demux，直播场景。只能参考/依赖库 crate，不要碰其可执行程序代码 |
 | mp4parse（Mozilla） | MPL-2.0 | 0.17.0 / 2023-05 | MP4 解析的健壮性与 fuzz 经验（仅借鉴设计）。更新已不活跃 |
-| Symphonia | MPL-2.0 | 0.6.1 / 2026-08 | `FormatReader`/`Decoder` 的 trait 设计；音频解码（含 AAC）可作为依赖 |
+| Symphonia | MPL-2.0 | 0.6.1 / 2026-08 | `FormatReader`/`Decoder` 的 trait 设计；其他音频格式的解码可作为依赖 |
 | rust-av（`av-data`/`av-format`/`av-codec`） | MIT | 2024-11 | 早期 Rust 原生多媒体框架的数据类型设计（正反两面）。更新已不活跃 |
 | GStreamer 核心 | LGPL-2.1-or-later | — | **仅设计**：caps 协商、buffer pool、GPU 内存抽象 |
 | gst-plugins-rs / gstreamer-rs 绑定 | MPL-2.0 OR Apache-2.0 OR MIT（三选一） | 0.25.4 / 2026-09 | Rust 侧插件的写法；可选 Apache-2.0 授权使用 |
@@ -564,7 +565,7 @@ enc.request_idr();
 | yuvutils-rs | BSD-3-Clause OR Apache-2.0 | 0.8.3 / 2025-04 | SIMD YUV ↔ RGB 转换 |
 | fast_image_resize | MIT OR Apache-2.0 | 6.2.0 / 2026-11 | SIMD 缩放 |
 | rubato | MIT OR Apache-2.0 | 5.1.1 / 2026-12 | 音频重采样 |
-| libxaac（Ittiam） | Apache-2.0 | 2026-10 | AAC-LC 数值表、心理声学、长短块切换、TNS |
+| libxaac（Ittiam） | Apache-2.0 | 2026-10 | AAC-LC 数值表、心理声学、长短块切换、TNS；解码用的 SBR 和参数立体声 |
 | libavc（Ittiam） | Apache-2.0 | 2026-12 | H.264 解码，含 B 帧、CABAC 和 High Profile |
 | libhevc（Ittiam） | Apache-2.0 | 2026-12 | 硬件解码所需的 HEVC 头解析和参考帧管理 |
 | libvpx | BSD-3-Clause | 2026-12 | VP8 和 VP9 解码。用它的测试码流检查 VP9 解码器 |

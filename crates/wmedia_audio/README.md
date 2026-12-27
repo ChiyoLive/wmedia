@@ -1,6 +1,6 @@
 # wmedia_audio
 
-Audio codecs. The first one is an AAC-LC encoder written in Rust. Resampling and AAC decoding are planned. Opus is in [wmedia_opus](../wmedia_opus/README.md). Device management and mixing belong to the application.
+AAC written in Rust: an encoder for AAC-LC, and a decoder for AAC-LC and HE-AAC with up to eight channels. It also mixes surround sound to stereo. Resampling is planned. Opus is in [wmedia_opus](../wmedia_opus/README.md). Device management and mixing belong to the application.
 
 ## Encode AAC-LC
 
@@ -45,6 +45,48 @@ The encoder uses block switching, temporal noise shaping, mid/side stereo and a 
 
 See the [benchmark](../wmedia_bench/README.md#follow-the-aac-encoder) for speed and measured noise against other encoders.
 
+## Decode AAC
+
+```rust
+use wmedia_aac::AudioSpecificConfig;
+use wmedia_audio::{aac::{AacDecoder, Error}, downmix_to_stereo};
+use wmedia_core::{Audio, Decoder, Output, Packet, PcmBlock, Session, SubmitError};
+
+/// Decode packets of one stream to stereo.
+fn decode(packets: Vec<Packet<Audio>>) -> Result<Vec<PcmBlock>, Error> {
+    let mut decoder = AacDecoder::new();
+    let mut sound = Vec::new();
+    for packet in packets {
+        let config = AudioSpecificConfig::read(&packet.stream.codec.init_data)
+            .map_err(Error::Description)?;
+        match decoder.send(packet) {
+            // Leave damaged packets out and continue.
+            Err(SubmitError::Failed(_, Error::Damaged)) => continue,
+            Err(SubmitError::Failed(_, e)) => return Err(e),
+            result => assert!(result.is_ok(), "each block is taken at once"),
+        }
+        while let Output::Ready(block) = decoder.receive()? {
+            sound.push(downmix_to_stereo(&block, &config.speakers()).unwrap_or(block));
+        }
+    }
+    Ok(sound)
+}
+```
+
+- **Streams.** AAC-LC from 7.35 to 96 kHz and HE-AAC with an output of up to 96 kHz, mono to 7.1, also with a program config element. HE-AAC v1 adds the high frequencies (SBR), and v2 also makes stereo out of one channel (parametric stereo). Packets are raw access units with an AudioSpecificConfig in the stream description, as in MP4. Remove ADTS headers first.
+- **Not supported.** AAC Main, SSR, LTP, the low delay and error resilient types, xHE-AAC, height speakers and frames of 960 samples. The first packet returns `Error::Unsupported`, or `Error::Description` if the description already cannot be read.
+- **Output.** One block of 1024 samples for each packet, or 2048 with SBR, with the position of the packet. Channels have the order of WAV files. `AudioSpecificConfig::speakers` tells which ones are present.
+- **Start and end.** The decoder does not remove samples that only prepare it, or those beyond the end. The container knows how many there are. SBR delays the sound by another 962 samples of its output rate, and the blocks do not account for that either.
+- **HE-AAC without an announcement.** Some streams describe only AAC-LC and have the extension in the packets. The blocks then have twice the sample rate, and stereo for v2, from the first packet with the data. Read the format from `PcmBlock::media`. This works for a core rate of up to 24 kHz. Above that the extension must be announced, or only the AAC-LC part plays.
+- **Damaged packets.** `send` hands them back with `Error::Damaged`, and the next one can follow. The gap is not filled. AAC has no checksum by itself, so some damage goes unnoticed.
+- **Accuracy.** The decoder uses floating point and stays within the limits of the ISO conformance streams. Parametric stereo is the baseline version, which ignores phase differences.
+
+See the [benchmark](../wmedia_bench/README.md#follow-the-aac-decoder) for the speed next to FFmpeg.
+
+## Mix surround sound to stereo
+
+`downmix_to_stereo` takes a block and its speakers. The center and the surround channels are added 3 dB quieter, as in ITU-R BS.775, and the low-frequency channel is left out. **The level is not reduced**, so that dialogue stays as loud as in the original. If all channels of a 5.1 block are loud, samples can reach 2.4 times full scale. Turn them down or use a limiter before you convert to integers.
+
 ## Third-party code
 
-The tables, block switching, thresholds and noise shaping adapt parts of libxaac under Apache-2.0. The [module documentation](src/aac/mod.rs) lists the files. Keep [LICENSE-libxaac](LICENSE-libxaac) with source and binary distributions. A copyright license does not grant patent rights, see the [project README](../../README.md).
+The tables, block switching, thresholds and noise shaping of the encoder and the SBR and parametric stereo tools of the decoder adapt parts of libxaac under Apache-2.0. The [module documentation](src/aac/mod.rs) lists the files. Keep [LICENSE-libxaac](LICENSE-libxaac) with source and binary distributions. A copyright license does not grant patent rights, see the [project README](../../README.md).

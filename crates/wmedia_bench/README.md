@@ -29,7 +29,7 @@ Use the `bench` function above for the examples below. The runner verifies the s
 | `video dec h264` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
 | `video dec h265`, `video dec vp9`, `video dec av1` | Streams of the format from `av.dec.csv`, only with `--backend d3d12` or `d3d11` | `check`, `speed`, `report` |
 | `audio enc aac`, `audio enc opus` | Audio from `av.enc.csv`, `--input synthetic`, or an unsaved local file | `check`, `speed`, `quality`, `report` |
-| `audio dec opus` | Opus streams from `av.dec.csv` | `check`, `speed`, `report` |
+| `audio dec aac`, `audio dec opus` | Streams of the format from `av.dec.csv` | `check`, `speed`, `report` |
 | `mux mp4`, `mux fmp4`, `mux flv` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
 
 - For raw clips select `--split dev` or `--split regression`. Repeat the option to combine both. `--manifest PATH` requires a matching `.lock.csv`. Holdout media stay closed, including when a clip is named directly.
@@ -54,7 +54,7 @@ Code, scripts, presets and notes share one order: audio or video, then `enc` or 
 |---|---|
 | `src/video/enc/h264` | `wmedia_bench enc h264 track` and `compare` to tune the software encoder, `run` for the presets and a GPU |
 | `src/video/dec` | `wmedia_bench dec FORMAT run`, `compare` and `damage`. A format or backend adds only its packets and settings |
-| `src/audio` | `wmedia_bench enc aac run`, `enc opus run`, `dec opus run` and `compare`, and the ear model |
+| `src/audio` | `wmedia_bench enc aac run`, `enc opus run`, `dec aac` and `dec opus` with `run` and `compare`, and the ear model |
 | `src/mux.rs` | `wmedia_bench mux`, which records a raw stream into a container |
 | `tools/common` | Corpus, streams, process measurement and the records of results |
 | `tools/video/enc`, `tools/video/dec`, `tools/audio/enc`, `tools/audio/dec` | Comparisons with other codecs |
@@ -209,6 +209,24 @@ bench audio enc aac report
 - **Limits.** The model follows parts of BS.1387 but is not PEAQ and was not checked against listeners. Use it to compare encoders and versions, then listen. The version 1 archive includes validation audio. Use development inputs for new trials. Only the built-in FFmpeg AAC reference and reproducible inputs can be saved.
 
 The [AAC notes](research/audio/enc/aac.md) have the results, and [results.csv](research/audio/enc/results.csv) holds the original records.
+
+## Follow the AAC decoder
+
+Compare the decoder for AAC-LC and HE-AAC with the one of FFmpeg.
+
+```sh
+python3 "$B/tools/common/streams.py" sync --codec aac
+bench audio dec aac check --set conformance
+bench audio dec aac speed --set speed --save
+bench audio dec aac report
+```
+
+- **Correctness comes first.** 232 ISO streams must match the waves of the suite within the limits of the standard: noise of at most 2^-15/√12 of full scale and no sample further away than 2^-14. Our output may start with up to 2048 samples more, because the waves leave out the delay of the decoder. The two recordings in the speed set are compared with what FFmpeg decodes, with the same limits.
+- **Streams with substituted noise** cannot match sample by sample, because every decoder makes up its own noise. For those, `check` compares the energy in each octave and allows 0.1 dB.
+- **The goal is 90% of the speed of FFmpeg.**
+- **Speed** works [as for Opus](#follow-the-opus-codec) and counts only the codec. Our driver resets the session between repetitions, because HE-AAC data does not continue from the end of a stream to its start. FFmpeg gets one long Matroska file.
+
+See the [notes](research/audio/dec/aac.md).
 
 ## Follow the Opus codec
 

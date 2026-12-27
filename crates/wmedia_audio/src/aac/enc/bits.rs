@@ -1,5 +1,5 @@
 //! Huffman coding, sectioning and the bit writer.
-use super::tables::{BOOKS, SCALE_BITS, SCALE_CODE};
+use crate::aac::tables::{BOOKS, SCALE_BITS, SCALE_CODE};
 
 /// Largest magnitude the escape code can carry.
 pub const MAX_LEVEL: i32 = 8191;
