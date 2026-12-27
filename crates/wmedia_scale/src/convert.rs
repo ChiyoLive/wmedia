@@ -1,5 +1,5 @@
 use super::{Grid, PixelFormat, Plan, Plane, PlaneMut, dimensions};
-use wmedia_dsp::pixel::{Matrix, quantize, sample};
+use wmedia_dsp::pixel::{Matrix, quantize};
 
 #[inline]
 fn row(p: Plane<'_>, y: usize, len: usize) -> &[u8] {
@@ -8,7 +8,7 @@ fn row(p: Plane<'_>, y: usize, len: usize) -> &[u8] {
 }
 
 #[inline]
-fn output<'a>(p: &'a mut PlaneMut<'_>, y: usize, len: usize) -> &'a mut [u8] {
+pub(super) fn output<'a>(p: &'a mut PlaneMut<'_>, y: usize, len: usize) -> &'a mut [u8] {
     let start = y * p.stride;
     &mut p.data[start..start + len]
 }
@@ -28,7 +28,7 @@ fn rgb(p: Plane<'_>, x: usize, y: usize, bgr: bool) -> [f32; 4] {
 }
 
 #[inline]
-fn store(dst: &mut [u8], [r, g, b, a]: [f32; 4], bgr: bool) {
+pub(super) fn store(dst: &mut [u8], [r, g, b, a]: [f32; 4], bgr: bool) {
     let bytes = if bgr { [b, g, r, a] } else { [r, g, b, a] };
     dst.copy_from_slice(&bytes.map(quantize));
 }
@@ -37,7 +37,7 @@ fn store(dst: &mut [u8], [r, g, b, a]: [f32; 4], bgr: bool) {
 fn luma(p: Plane<'_>, grid: Option<&Grid>, x: usize, y: usize) -> f32 {
     let get = |x: usize, y: usize| [p.data[y * p.stride + x] as f32];
     match grid {
-        Some(g) => sample(g.x[x], g.y[y], get)[0],
+        Some(g) => g.sample(x, y, get)[0],
         None => get(x, y)[0],
     }
 }
@@ -46,13 +46,13 @@ fn luma(p: Plane<'_>, grid: Option<&Grid>, x: usize, y: usize) -> f32 {
 fn chroma(src: &[Plane<'_>], g: &Grid, x: usize, y: usize) -> [f32; 2] {
     let p = src[1];
     if src.len() == 2 {
-        sample(g.x[x], g.y[y], |x, y| {
+        g.sample(x, y, |x, y| {
             let at = y * p.stride + 2 * x;
             [p.data[at] as f32, p.data[at + 1] as f32]
         })
     } else {
         let q = src[2];
-        sample(g.x[x], g.y[y], |x, y| {
+        g.sample(x, y, |x, y| {
             [
                 p.data[y * p.stride + x] as f32,
                 q.data[y * q.stride + x] as f32,
@@ -69,6 +69,15 @@ fn put_uv(dst: &mut [PlaneMut<'_>], x: usize, y: usize, [u, v]: [f32; 2]) {
     } else {
         dst[1].data[y * dst[1].stride + x] = quantize(u);
         dst[2].data[y * dst[2].stride + x] = quantize(v);
+    }
+}
+
+#[inline]
+fn filtered(dst: &mut [u8], [r, g, b, a]: [f32; 4], bgr: bool) {
+    if quantize(a) == 0 {
+        dst.fill(0);
+    } else {
+        store(dst, [r / a, g / a, b / a, a], bgr);
     }
 }
 
@@ -147,15 +156,11 @@ impl Plan {
                 .iter_mut()
                 .enumerate()
             {
-                let [r, g, b, a] = sample(g.x[x], g.y[y], |x, y| {
+                let value = g.sample(x, y, |x, y| {
                     let [r, g, b, a] = rgb(src, x, y, false);
                     [r * a, g * a, b * a, a]
                 });
-                if quantize(a) == 0 {
-                    d.fill(0);
-                } else {
-                    store(d, [r / a, g / a, b / a, a], swap);
-                }
+                filtered(d, value, swap);
             }
         }
     }
@@ -164,6 +169,33 @@ impl Plan {
         let (w, h) = dimensions(self.dst.size);
         let bgr = self.dst.format == PixelFormat::Bgra;
         let grid = self.chroma.as_ref().expect("YUV to RGB has a chroma grid");
+        if let [_, _, _, alpha] = src {
+            let straight = |x: usize, y: usize| {
+                let l = luma(src[0], None, x, y);
+                let [u, v] = chroma(src, grid, x, y);
+                let [r, g, b] = matrix.rgb([l, u, v]).map(|n| n.clamp(0., 255.));
+                [r, g, b, alpha.data[y * alpha.stride + x] as f32]
+            };
+            for y in 0..h {
+                for (x, d) in output(dst, y, 4 * w)
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                {
+                    if let Some(full) = &self.full {
+                        let value = full.sample(x, y, |x, y| {
+                            let [r, g, b, a] = straight(x, y);
+                            [r * a, g * a, b * a, a]
+                        });
+                        filtered(d, value, bgr);
+                    } else {
+                        store(d, straight(x, y), bgr);
+                    }
+                }
+            }
+            return;
+        }
         for y in 0..h {
             for (x, d) in output(dst, y, 4 * w)
                 .as_chunks_mut::<4>()
@@ -191,7 +223,7 @@ impl Plan {
         let pixel = |x: usize, y: usize| {
             matrix.yuv(match &self.full {
                 None => get(x, y),
-                Some(g) => sample(g.x[x], g.y[y], get),
+                Some(g) => g.sample(x, y, get),
             })
         };
         for y in (0..h).step_by(2) {

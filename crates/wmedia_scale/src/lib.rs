@@ -3,10 +3,15 @@
 
 mod color;
 mod convert;
+mod grid;
 mod view;
+mod yuy2;
+
+use grid::Grid;
+pub use yuy2::Yuy2Plan;
 
 use wmedia_core::{ColorTags, Frame, FrameMut, PixelFormat, PixelLayout, Plane, PlaneMut, Video};
-use wmedia_dsp::pixel::{Layout, Matrix, Tap};
+use wmedia_dsp::pixel::{Layout, Matrix};
 
 pub use view::Source;
 
@@ -44,7 +49,11 @@ impl Image {
     fn validate(self) -> Result<(), Error> {
         if !matches!(
             self.format,
-            PixelFormat::Yuv420p | PixelFormat::Nv12 | PixelFormat::Bgra | PixelFormat::Rgba
+            PixelFormat::Yuv420p
+                | PixelFormat::Yuva420p
+                | PixelFormat::Nv12
+                | PixelFormat::Bgra
+                | PixelFormat::Rgba
         ) {
             return Err(Error::Unsupported(self.format));
         }
@@ -81,6 +90,8 @@ pub enum Filter {
     /// Interpolate the two adjacent samples on each axis.
     #[default]
     Bilinear,
+    /// Catmull-Rom cubic convolution with parameter -0.5.
+    Bicubic,
 }
 
 /// Options shared by all frames. Defaults preserve alpha and detect SIMD once.
@@ -109,6 +120,8 @@ pub enum Side {
 pub enum Error {
     /// A dimension exceeds the supported limit or the image cannot be addressed.
     Dimensions(Video),
+    /// A YUY2 row must contain complete pairs.
+    OddWidth(Video),
     /// Cannot convert this layout.
     Unsupported(PixelFormat),
     /// Conversion needs an explicit YUV matrix and range.
@@ -145,40 +158,6 @@ fn dimensions(size: Video) -> (usize, usize) {
     (size.width.get() as usize, size.height.get() as usize)
 }
 
-struct Grid {
-    x: Vec<Tap>,
-    y: Vec<Tap>,
-}
-
-impl Grid {
-    fn new(src: Video, dst: Video, src_step: usize, dst_step: usize) -> Result<Self, Error> {
-        let axis = |s: usize, d: usize| {
-            let count = d.div_ceil(dst_step);
-            let mut taps = Vec::new();
-            taps.try_reserve_exact(count)
-                .map_err(|_| Error::Allocation)?;
-            let ratio = (s * dst_step) as f64 / (d * src_step) as f64;
-            for n in 0..count {
-                taps.push(Tap::linear(
-                    (n as f64 + 0.5) * ratio - 0.5,
-                    s.div_ceil(src_step),
-                ));
-            }
-            Ok(taps)
-        };
-        let (sw, sh) = dimensions(src);
-        let (dw, dh) = dimensions(dst);
-        Ok(Self {
-            x: axis(sw, dw)?,
-            y: axis(sh, dh)?,
-        })
-    }
-
-    fn bytes(&self) -> usize {
-        (self.x.capacity() + self.y.capacity()) * size_of::<Tap>()
-    }
-}
-
 /// An immutable, reusable CPU conversion. Takes no ownership of either image.
 pub struct Plan {
     src: Image,
@@ -194,6 +173,10 @@ impl Plan {
     pub fn new(src: Image, mut dst: Image, options: Options) -> Result<Self, Error> {
         src.validate()?;
         dst.validate()?;
+        let transparent = src.format == PixelFormat::Yuva420p;
+        if dst.format == PixelFormat::Yuva420p || (transparent && !dst.rgb()) {
+            return Err(Error::Unsupported(dst.format));
+        }
         if options.alpha == Alpha::Premultiplied
             || (src.rgb() && !dst.rgb() && options.alpha != Alpha::Discard)
         {
@@ -202,10 +185,18 @@ impl Plan {
         let matrix = color::resolve(src, &mut dst)?;
         let resize = src.size != dst.size;
         let full = resize
-            .then(|| Grid::new(src.size, dst.size, 1, 1))
+            .then(|| Grid::full(src.size, dst.size, options.filter))
             .transpose()?;
         let chroma = (!src.rgb() && (resize || dst.rgb()))
-            .then(|| Grid::new(src.size, dst.size, 2, if dst.rgb() { 1 } else { 2 }))
+            .then(|| {
+                Grid::new(
+                    src.size,
+                    if transparent { src.size } else { dst.size },
+                    [2, 2],
+                    if dst.rgb() { 1 } else { 2 },
+                    options.filter,
+                )
+            })
             .transpose()?;
         Ok(Self {
             src,

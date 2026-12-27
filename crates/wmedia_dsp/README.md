@@ -4,6 +4,8 @@ Kernels for media processing, each with a portable reference. There are modules 
 
 ## CPU pixel conversion
 
+`Tap::linear` and `Cubic::new` prepare two or four taps at each sample position. The cubic kernel uses Catmull-Rom weights and repeats edge samples. `Matrix` supports BT.601, BT.709 and BT.2020 non-constant luminance.
+
 `pixel::Layout::detect()` packs and splits chroma rows in groups of 32 pairs on AVX2 or 16 on little-endian NEON. The remainder uses `Layout::scalar()`. Pass only visible bytes. Length mismatches return false before touching either output. The portable matrix and interpolation kernels use continuous byte values, with one quantization at the end. The [converter](../wmedia_scale/README.md) owns the geometry, border policy and sampling tables.
 
 ## DCT-IV rotations

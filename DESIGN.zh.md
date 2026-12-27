@@ -538,7 +538,7 @@ enc.request_idr();
 
 ### 8.1 `wmedia_scale`
 
-- 第一版：yuv420p / nv12 / bgra / rgba 之间的转换，BT.601 / BT.709，full / limited range；双线性和 bicubic 缩放。
+- [CPU 转换](crates/wmedia_scale/README.md)覆盖 YUV420P、NV12、BGRA、RGBA 互转，也能将 YUY2 和 YUVA420P 转为打包 RGB。支持 BT.601、BT.709 和 BT.2020 非恒定亮度矩阵，全范围和有限范围。双线性和双三次缩放均可借用平面并复用转换计划。摄像头的 YUY2 布局不进入硬件能力列表。
 - kernel 放在 `wmedia_dsp`。可以参考或依赖 `yuvutils-rs`（BSD-3-Clause OR Apache-2.0）、`fast_image_resize`（MIT OR Apache-2.0）。
 
 ### 8.2 `wmedia_audio`

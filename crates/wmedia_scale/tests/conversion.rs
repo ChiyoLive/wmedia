@@ -434,3 +434,213 @@ fn s5_reject_invalid_plans() {
         Error::Color(HD)
     );
 }
+
+#[test]
+fn s7_yuy2_pairs_odd_rejection_and_guard_bytes() {
+    use wmedia_scale::Yuy2Plan;
+    let dst = Image::new(size(4, 2), R);
+    assert!(matches!(
+        Yuy2Plan::new(size(3, 2), HD, dst, Options::default()),
+        Err(Error::OddWidth(_))
+    ));
+    let plan = Yuy2Plan::new(
+        dst.size,
+        ColorTags {
+            full_range: true,
+            ..HD
+        },
+        dst,
+        Options::default(),
+    )
+    .unwrap();
+    assert_eq!(plan.output().color, Some(RGB));
+    let src = [
+        70, 112, 90, 136, 110, 144, 130, 120, 249, 17, 0, 128, 127, 128, 190, 128, 255, 128,
+    ];
+    let mut out = [51; 35];
+    assert_eq!(
+        plan.convert(p(&src[..17], 10), q(&mut out, 19)),
+        Err(Error::Length(Side::Input, 0))
+    );
+    assert_eq!(out, [51; 35]);
+    plan.convert(p(&src, 10), q(&mut out, 19)).unwrap();
+    assert_eq!(out[16..19], [51; 3]);
+    let mut errors = Vec::new();
+    for (x, (l, u, v)) in [
+        (70., -16., 8.),
+        (90., -8., 4.),
+        (110., 8., -4.),
+        (130., 16., -8.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let red = l + 1.5748 * v;
+        let blue = l + 1.8556 * u;
+        let green = (l - 0.2126 * red - 0.0722 * blue) / 0.7152;
+        for (c, n) in [red, green, blue, 255.0_f64].into_iter().enumerate() {
+            errors.push(out[4 * x + c].abs_diff(n.round() as u8));
+        }
+    }
+    for (x, n) in [0, 127, 190, 255].into_iter().enumerate() {
+        assert_eq!(out[19 + 4 * x..23 + 4 * x], [n, n, n, 255]);
+    }
+    report("YUY2", &errors);
+}
+
+fn report(case: &str, errors: &[u8]) {
+    let peak = *errors.iter().max().unwrap();
+    let mean = errors.iter().map(|&v| v as usize).sum::<usize>() as f64 / errors.len() as f64;
+    println!("{case} max {peak}, mean {mean:.7}");
+    assert!(peak <= 1);
+}
+
+#[test]
+fn s7_straight_yuva_preserves_hidden_colors_and_prevents_bleeding() {
+    use wmedia_scale::Filter;
+    let src = Image::new(size(3, 1), PixelFormat::Yuva420p).with_color(ColorTags {
+        full_range: true,
+        ..HD
+    });
+    let dst = Image::new(src.size, R);
+    let planes = [
+        p(&[255, 64, 64], 3),
+        p(&[128; 2], 2),
+        p(&[128; 2], 2),
+        p(&[0, 128, 255], 3),
+    ];
+    let plan = Plan::new(src, dst, Options::default()).unwrap();
+    assert_eq!(
+        apply(&plan, &planes)[0],
+        [255, 255, 255, 0, 64, 64, 64, 128, 64, 64, 64, 255]
+    );
+    for filter in [Filter::Bilinear, Filter::Bicubic] {
+        let enlarged = Image::new(size(7, 3), Bgra);
+        let plan = Plan::new(
+            src,
+            enlarged,
+            Options {
+                filter,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let out = apply(&plan, &planes);
+        assert_eq!(out[0][..4], [0; 4]);
+        assert_eq!(out[0][12..16], [64, 64, 64, 128]);
+        for c in out[0].as_chunks::<4>().0 {
+            assert_eq!(c[..3], [if c[3] == 0 { 0 } else { 64 }; 3]);
+        }
+    }
+    let mut a = [1; 12];
+    assert_eq!(
+        plan.convert(&planes[..3], &mut [q(&mut a, 12)]),
+        Err(Error::Planes(Side::Input, PixelFormat::Yuva420p, 3))
+    );
+    assert_eq!(a, [1; 12]);
+    assert!(matches!(
+        Plan::new(dst, src, discard()),
+        Err(Error::Unsupported(PixelFormat::Yuva420p))
+    ));
+}
+
+#[test]
+fn s7_bt2020_color_bars() {
+    let s = size(12, 2);
+    let mut errors = Vec::new();
+    let bars = [
+        [255, 0, 0],
+        [0, 255, 0],
+        [0, 0, 255],
+        [0, 255, 255],
+        [255, 0, 255],
+        [255, 255, 0],
+    ];
+    let line: Vec<_> = bars
+        .into_iter()
+        .flat_map(|[r, g, b]| [r, g, b, 255].repeat(2))
+        .collect();
+    for full_range in [true, false] {
+        let tags = ColorTags {
+            full_range,
+            ..ColorTags::BT2020
+        };
+        let src = Image::new(s, R);
+        let dst = Image::new(s, N).with_color(tags);
+        let plan = Plan::new(src, dst, discard()).unwrap();
+        let yuv = apply(&plan, &[p(&line.repeat(2), 48)]);
+        for (x, rgb) in bars.into_iter().enumerate() {
+            let [r, g, b] = rgb.map(|n| n as f64 / 255.);
+            let l = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+            let y = if full_range { 255. * l } else { 16. + 219. * l };
+            let span = if full_range { 255. } else { 224. };
+            let u = 128. + span * (b - l) / 1.8814;
+            let v = 128. + span * (r - l) / 1.4746;
+            for (got, want) in [yuv[0][2 * x], yuv[1][2 * x], yuv[1][2 * x + 1]]
+                .into_iter()
+                .zip([y, u, v])
+            {
+                errors.push(got.abs_diff(want.round() as u8));
+            }
+        }
+        let inverse = Plan::new(dst, src, Options::default()).unwrap();
+        assert_eq!(
+            inverse.output().color,
+            Some(ColorTags {
+                matrix: 0,
+                full_range: true,
+                ..tags
+            })
+        );
+    }
+    report("BT.2020", &errors);
+}
+
+#[test]
+fn s7_bicubic_matches_double_precision_piecewise_kernel() {
+    use wmedia_scale::Filter;
+    fn kernel(x: f64) -> f64 {
+        let x = x.abs();
+        if x <= 1. {
+            1.5 * x.powi(3) - 2.5 * x * x + 1.
+        } else if x < 2. {
+            -0.5 * x.powi(3) + 2.5 * x * x - 4. * x + 2.
+        } else {
+            0.
+        }
+    }
+    let mut errors = Vec::new();
+    let ramp = [7, 156, 43, 90, 123, 209, 39, 0, 255, 78, 33, 129];
+    let data: Vec<_> = ramp.into_iter().flat_map(|v| [v, v, v, 255]).collect();
+    for (w, h) in [(17, 9), (2, 2), (3, 5)] {
+        let src = Image::new(size(4, 3), R);
+        let dst = Image::new(size(w, h), Bgra);
+        let plan = Plan::new(
+            src,
+            dst,
+            Options {
+                filter: Filter::Bicubic,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let out = apply(&plan, &[p(&data, 16)]);
+        for y in 0..h {
+            for x in 0..w {
+                let px = (x as f64 + 0.5) * 4. / w as f64 - 0.5;
+                let py = (y as f64 + 0.5) * 3. / h as f64 - 0.5;
+                let mut value = 0.;
+                for j in -2isize..=4 {
+                    for i in -2isize..=5 {
+                        let k = (4 * j.clamp(0, 2) + i.clamp(0, 3)) as usize;
+                        value += ramp[k] as f64 * kernel(px - i as f64) * kernel(py - j as f64);
+                    }
+                }
+                let at = ((y * w + x) * 4) as usize;
+                errors.push(out[0][at].abs_diff(value.round() as u8));
+                assert_eq!(out[0][at + 3], 255);
+            }
+        }
+    }
+    report("bicubic", &errors);
+}

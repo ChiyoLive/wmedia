@@ -538,7 +538,7 @@ At the end the patch turns the many small media boxes into one, so that players 
 
 ### 8.1 `wmedia_scale`
 
-- First release: conversion between yuv420p / nv12 / bgra / rgba, BT.601 / BT.709, full / limited range; bilinear and bicubic scaling.
+- [CPU conversion](crates/wmedia_scale/README.md) between YUV420P, NV12, BGRA and RGBA, plus YUY2 and YUVA420P input to packed RGB. Support BT.601, BT.709 and BT.2020 non-constant luminance in full and limited range. Both bilinear and bicubic resizing work with borrowed planes and reusable plans. The camera layout stays outside hardware capability lists.
 - Kernels live in `wmedia_dsp`. `yuvutils-rs` (BSD-3-Clause OR Apache-2.0) and `fast_image_resize` (MIT OR Apache-2.0) may be referenced or depended on.
 
 ### 8.2 `wmedia_audio`
