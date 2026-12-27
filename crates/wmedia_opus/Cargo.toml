@@ -10,15 +10,11 @@ workspace = true
 
 [features]
 default = ["codec"]
-codec = ["dep:rusty-opus"]
+codec = []
 
 [[test]]
 name = "opus"
 required-features = ["codec"]
 
 [dependencies]
-# The codec itself, in pure Rust: 1.2.2 with fixes to the decoder that are not
-# released yet. The commit is exact, because we measured and tested this one.
-# See the README before changing it.
-rusty-opus = { optional = true, git = "https://github.com/March-mitsuki/rusty-opus", rev = "c89487a628e4df8a2a72668510939e94da14f306" }
 wmedia_core.workspace = true

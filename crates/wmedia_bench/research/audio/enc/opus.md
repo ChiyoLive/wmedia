@@ -1,8 +1,24 @@
 # Opus encoder next to libopus
 
-The encoder of [`wmedia_opus`](../../../../wmedia_opus/README.md), which is rusty-opus 1.2.2 at complexity 10. The control is libopus in FFmpeg 9.1 with its defaults, also complexity 10. Repeat this with [`bench.py audio enc opus`](../../../README.md#follow-the-opus-codec).
+## Speech and low delay in the in-tree codec
 
-## Latest measurement
+[Choose the application](../../../../wmedia_opus/README.md#choose-an-encoder) before comparing rates. Voice and audio need 312 samples of pre-skip at 48 kHz. The original constructor uses CELT with 120 samples. Compare at equal **actual** rate as well as equal **target** rate. Include the drain when counting bytes. The [harness](../../../README.md#follow-the-opus-codec) documents both the regular FFmpeg tests and the separate voice measurements.
+
+Exploratory run on 2026-12-27, Windows, SER6 Pro (Ryzen 7 6800H), 20 ms, complexity 10, constrained VBR, no DTX or FEC. The input was 60 seconds of local synthetic speech in Mandarin and English at 22.05 kHz, resampled to 48 kHz and high-pass filtered at 30 Hz. These clips are outside the development set. SNR uses the declared delay. The short-time objective intelligibility measure ([STOI](https://sps.ewi.tudelft.nl/pubs/Taal2011_1.pdf), pystoi 0.4.1) uses the same alignment. It estimates speech intelligibility and does not measure listener preference.
+
+| Mono target in kbit/s | Payload in kbit/s | PCM16 ratio | SNR in dB | STOI | Encode speed, wmedia / libopus |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 15.293 | 50.22 | 6.402 | 0.98593 | 133 / 130 |
+| 24 | 22.012 | 34.89 | 6.625 | 0.99264 | 131 / 128 |
+| 32 | 29.033 | 26.45 | 6.709 | 0.99539 | 130 / 127 |
+
+The direct libopus 1.6.1 round trip gives the same figures to the precision shown for payload, ratio, SNR and STOI. Speed is a multiple of real time, median of five alternating runs pinned to one logical processor, 300 seconds per run. The timing includes the wmedia session calls and their copies. The control times calls to the optimized C library with interleaved buffers. Input preparation and file I/O are outside both timers. This differs from the FFmpeg process measurement below.
+
+At 96 kbit/s low delay on stereo speech (one language per channel), wmedia encoded at 220 times real time, direct libopus at 221 and the old encoder at 275. At matched payload near 96 kbit/s, SNR was 19.12, 19.15 and 20.28 dB respectively. The ear model gave transient noise of −12.94, −13.01 and −10.73 dB respectively. Lower noise is better. On the synthetic attacks from the harness, saving constrained-VBR bytes during digital silence and spending them on the next attack reduced transient noise to −16.82 dB against −13.70 for the old encoder at the same actual rate. Keep both tests. Quiet speech and exact digital silence require different treatment.
+
+## Historical baseline at 9c62a95
+
+The following sections describe the earlier dependency-based encoder at complexity 10. Its control used libopus through FFmpeg 9.1 at the same complexity. The restrictions on low bitrates below applied to that implementation.
 
 2026-12-26, Ryzen 7 3700X, Windows 11, the six development [sound clips](../../../datasets/README.md#sound-clips), 110 seconds. Measured before the first commit, so there is no record in a history file yet.
 
@@ -32,9 +48,9 @@ Typical frame of each clip, wmedia / libopus:
 
 - **Where the difference comes from.** Our rate is nearly constant. libopus spends between 83 and 152 kbit/s at a target of 96, depending on the clip, and is 7% to 9% above the target on average. It gives the difficult `triangle-roll` far more bits.
 - **At the same actual bitrate** both are about equal. In an earlier trial, where libopus got the target that led to our bitrate for each clip, we were 0.4 to 0.6 dB better in total.
-- **What this means.** Content with many high partials, such as `triangle-roll`, needs a higher target than with libopus. A better distribution of bits over time would close the gap, and has to come from rusty-opus.
+- **What this means.** Content with many high partials, such as `triangle-roll`, needs a higher target than with libopus. The old encoder left little room for redistributing bits over time.
 
-## Delay and range of bitrates
+### Delay and range of bitrates
 
 A decoder returns the input 120 samples late, found by shifting the output until it fits the input best. libopus needs 312. This holds only for packets of CELT:
 

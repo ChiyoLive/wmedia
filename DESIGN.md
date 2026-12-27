@@ -120,7 +120,7 @@ flowchart TD
 | `wmedia_format` | sans-IO containers and per-reader mappings. See [supported inputs and outputs](#72-formats-in-the-first-release) | core, aac, av1, h264, h265, vp9, opus headers |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
 | `wmedia_audio` | AAC-LC encoder, AAC-LC and HE-AAC decoder, stereo downmix; later resampling | core, aac |
-| `wmedia_opus` | Opus: `OpusHead`, packet headers, encoder and decoder. The codec inside is rusty-opus | core, `rusty-opus` |
+| `wmedia_opus` | Opus stream descriptions, packet framing and optional SILK, Hybrid and CELT sessions | core |
 | `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | Feature-gated facade | core, other components optional |
 | `wmedia_bench` | Benchmark, quality and conformance harness against OpenH264, x264 and FFmpeg (not published) | core, h264, h264_enc, h264_dec, h265, vp9, av1, hw, aac, audio, opus, format |
@@ -136,7 +136,7 @@ Do not reinvent the wheel. Depend on an existing library instead of writing our 
 - It passes our correctness checks for the format.
 - Its license and origin meet §2.
 
-Write our own only when there is no such library. For container input we maintain [selected Rust code under MIT](crates/wmedia_format/README.md#source-and-notices) in this repository. This lets us control range requests, streaming state, memory limits and configuration lifetimes. These readers follow wmedia's release cycle. Review any further ports against §2.
+Write our own only when there is no such library, with the Opus exception below. For container input we maintain [selected Rust code under MIT](crates/wmedia_format/README.md#source-and-notices) in this repository. This lets us control range requests, streaming state, memory limits and configuration lifetimes. These readers follow wmedia's release cycle. Review any further ports against §2.
 
 A bridge connects the library to the interfaces of `wmedia_core`, so that it works like a component of our own:
 
@@ -146,7 +146,7 @@ A bridge connects the library to the interfaces of `wmedia_core`, so that it wor
 - The bridge works around known problems of the library and lists them in its README.
 - A codec library is pinned to the version we measured. Repeat the correctness checks and speed measurements of the benchmark before an upgrade.
 
-The first example is [`wmedia_opus`](crates/wmedia_opus/README.md) on top of rusty-opus.
+For [Opus](crates/wmedia_opus/README.md), wmedia maintains the implementation in-tree. This lets us fix channel transitions, tune speech rate control and test loss recovery together with the session contract on our own schedule. The same correctness, performance and licensing requirements apply.
 
 ## 4. H.264 software encoder (`wmedia_h264_enc`)
 
@@ -525,8 +525,8 @@ The index is written at the end, so an interrupted recording has none. For a rec
 ### 8.2 `wmedia_audio`
 
 - Resampling: reference or depend on `rubato`.
-- Opus has a crate of its own, `wmedia_opus`, with the session interface of every other codec. The codec inside is [rusty-opus](https://github.com/Remade-With-Rust/rusty-opus) in pure Rust, chosen by the rules of §3.2. It decodes the RFC 8251 test vectors to the right samples and is faster than libopus.
-- The Opus encoder makes CELT packets of 20 ms at 48 kHz from 64 kbit/s. The decoder supports CELT, SILK, hybrid frames and lost packets.
+- `wmedia_opus` implements the core sessions in safe Rust. Its default `codec` feature adds the encoder and decoder. Header parsing and packet reframing also build without it.
+- Both directions use mono or stereo at 48 kHz. The existing constructor keeps 20 ms CELT packets and 120 samples of delay. Configurable speech and audio use 312 samples of delay and support SILK, Hybrid and CELT. Packet duration, bitrate, loss estimates, in-band FEC and DTX are session settings. The caller controls playout and reports gaps in samples.
 - AAC: a pure Rust AAC-LC encoder for 44.1 and 48 kHz, mono and stereo, is the same encoder on every platform. libxaac is the reference for tables and the psychoacoustic model.
 - The AAC decoder is our own as well, because Symphonia has no HE-AAC. It decodes AAC-LC and HE-AAC v1 and v2 with up to eight channels within the limits of the ISO conformance streams. libxaac is the reference for the HE-AAC tools. A separate function mixes surround sound to stereo.
 - Track the speed and sound quality of both encoders and the speed of both decoders in the benchmarks. FFmpeg with its own AAC codec and with libopus serves as the control.
@@ -579,8 +579,8 @@ The index is written at the end, so an interrupted recording has none. For a rec
 | libaom | BSD-2-Clause | 2026-12 | Its test streams check the AV1 decoder |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM demuxing |
 | nv-codec-headers | MIT (per header) | 13.1.15.0 / 2026-12 | NVENC API definitions, translated to Rust |
-| rusty-opus | BSD-3-Clause | 1.2.2 with decoder fixes, from [our fork](crates/wmedia_opus/README.md#the-library-behind-it) / 2026-12 | Opus encoding and decoding, as a dependency |
-| libopus (xiph/opus) | BSD-3-Clause | 2026-12 | Control for the speed and quality of Opus, through FFmpeg. Its test vectors check the decoder |
+| [kodecs-opus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 0.3.1 | Scalar Rust algorithms and tables adapted into `wmedia_opus` |
+| libopus (xiph/opus) | BSD-3-Clause | 1.6.1 | Source for Opus algorithms and codec controls. Independent reference for interoperability, speed and quality |
 | `openh264` crate (openh264 binding) | BSD-2-Clause | 0.9.10 / 2026-11 | Optional benchmark baseline |
 | bytes | MIT | 1.12.2 / 2026-11 | Data carrier for `Packet` |
 

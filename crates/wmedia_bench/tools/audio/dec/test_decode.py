@@ -43,8 +43,16 @@ class DecodeTests(unittest.TestCase):
                 self.assertEqual({(call.args[0][-1], Path(call.args[0][-3]).name) for call in run.call_args_list},
                                  {("1", "3.s16"), ("2", "2.s16")})
 
+    def test_only_official_opus_vectors_supply_a_reference_range(self):
+        done = subprocess.CompletedProcess([], 0, "", "samples=1920\nsnr_db=70\nlargest=0.5")
+        for provider, verify in [("opus", True), ("synthetic", False)]:
+            with patch.object(decode.subprocess, "run", return_value=done) as run:
+                self.assertEqual(decode.problem(self.args, self.row | {"provider": provider}, 2), "")
+                self.assertEqual("--check-final-range" in run.call_args.args[0], verify)
+
     def test_mono_may_differ_by_two_steps(self):
-        for largest, wrong in (("1.99", [2]), ("2.01", [1, 2])):
+        for largest, wrong in (("1", []), ("1.00390625", [2]), ("2", [2]),
+                               ("2.00341796875", [1, 2]), ("NaN", [1, 2])):
             done = subprocess.CompletedProcess([], 0, "", f"samples=1920\nsnr_db=70\nlargest={largest}")
             with patch.object(decode.subprocess, "run", return_value=done):
                 self.assertEqual([c for c in (1, 2) if decode.problem(self.args, self.row, c)], wrong)

@@ -143,7 +143,7 @@ Parts of wmedia are based on or inspired by these open-source projects. Thank yo
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | [MIT](crates/wmedia_format/LICENSE-matroska-demuxer) | Matroska and WebM elements, blocks and lacing |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | [MIT](crates/wmedia_format/LICENSE-mpeg2) | MPEG-TS synchronization, tables, PES and timestamps |
 | [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) (NVIDIA, FFmpeg) | [MIT](crates/wmedia_hw/LICENSE-nv-codec-headers) | Declarations of the NVENC interface, translated to Rust |
-| [rusty-opus](https://github.com/Remade-With-Rust/rusty-opus) | BSD-3-Clause | The Opus codec, as a dependency |
+| [kodecs-opus and libopus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | Opus scalar algorithms and tables |
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | Ideas for verifying encoder optimizations and testing screen scrolling |
 | [rav1e](https://github.com/xiph/rav1e) | BSD-2-Clause | Ideas for organizing DSP dispatch and lookahead |
 
@@ -162,7 +162,7 @@ To keep its licensing clean, wmedia follows a **clean-room** policy:
 - The AAC encoder and decoder include numeric tables and Rust adaptations from libxaac. Include [its Apache-2.0 notice](crates/wmedia_audio/LICENSE-libxaac) as well.
 - For the container readers, include the MIT notices for [mp4-rust](crates/wmedia_format/LICENSE-mp4-rust), [matroska-demuxer](crates/wmedia_format/LICENSE-matroska-demuxer) and [mpeg2](crates/wmedia_format/LICENSE-mpeg2).
 - The NVENC adapter includes declarations translated from nv-codec-headers. Include [its MIT notice](crates/wmedia_hw/LICENSE-nv-codec-headers) as well.
-- The Opus codec is the dependency rusty-opus, which derives from libopus. Include its BSD-3-Clause `LICENSE` and `NOTICE` in binary distributions that enable the `codec` feature of `wmedia_opus`.
+- For binaries that include the Opus codec, distribute the [BSD-3-Clause terms](crates/wmedia_opus/LICENSE-Opus) and [notices](crates/wmedia_opus/NOTICE) with them.
 - Every dependency must use a license compatible with Apache-2.0, enforced in CI by `cargo-deny`.
 
 **On patents**: media coding standards such as H.264, AAC and HEVC may be covered by patents. wmedia's license covers the copyright in its code only and grants no license to any third-party patent. Assess the patent risk in your jurisdiction before shipping a product that uses wmedia.

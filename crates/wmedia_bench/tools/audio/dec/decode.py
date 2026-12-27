@@ -81,7 +81,8 @@ def right_output(args, row, channels, folder):
 def problem(args, row, channels):
     """Decode once and compare all samples. Return what is wrong, or nothing."""
     with tempfile.TemporaryDirectory() as folder:
-        cmd = wmedia(args, "compare", streams.stream_path(row, args.root),
+        verify = ["--check-final-range"] if row.get("provider") == "opus" else []
+        cmd = wmedia(args, "compare", *verify, streams.stream_path(row, args.root),
                      right_output(args, row, channels, Path(folder)), *(["--channels", channels] if channels else []))
         done = subprocess.run(cmd, capture_output=True, text=True)
     if done.returncode:

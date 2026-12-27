@@ -1,25 +1,43 @@
-use crate::{Error, FRAMING, MAX_SAMPLES, Mode, Opus, OpusHead, PacketInfo, RATE, stereo};
-use std::{collections::VecDeque, sync::Arc};
+use crate::{Error, FRAMING, MAX_SAMPLES, Opus, OpusHead, OpusPacket, RATE, stereo};
+use std::sync::Arc;
 use wmedia_core::{
     Audio, Codec, Decoder, Output, Packet, PcmBlock, Rounding, Session, StreamDesc, SubmitError,
     TimeBase, Timestamp,
 };
 
+/// How the decoder produced a block of samples.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum DecodeSource {
+    /// A received packet, including short packets during DTX.
+    Packet,
+    /// Attempted in-band recovery using the next packet. Its redundant
+    /// data may cover only some channels or subframes.
+    Fec,
+    /// Packet loss concealment without redundant data.
+    Plc,
+}
+
 /// Opus decoder for all modes, frame lengths and bandwidths of RFC 6716.
 ///
 /// Each packet becomes one block at 48 kHz with the position of the packet,
 /// including the samples before the pre-skip of the stream. The decoder
-/// applies the gain of the stream.
+/// limits decoded samples to ±8.0 before applying the stream gain. Playback
+/// code must still handle peaks above full scale.
 ///
 /// [`lost`](Self::lost) fills in for missing packets.
 pub struct OpusDecoder {
     media: Audio,
-    codec: rusty_opus::OpusDecoder,
-    // The description of the last packet and its gain as a factor.
+    codec: crate::codec::Decoder,
+    // Cached description and gain of the most recently inspected packet.
     stream: Option<(Arc<StreamDesc<Audio>>, f32)>,
+    // Gaps use the gain of the preceding packet, even if a new description
+    // is queued. Before the first packet only the incoming gain is known.
+    playout_gain: Option<f32>,
+    last_source: Option<DecodeSource>,
     // Interleaved samples of the longest packet.
     pcm: Vec<f32>,
-    output: VecDeque<PcmBlock>,
+    front: Option<Front>,
     // Samples of lost packets that nothing replaces yet.
     gap: u32,
     // Position after the last block.
@@ -27,11 +45,23 @@ pub struct OpusDecoder {
     finished: bool,
 }
 
+// A packet separates two independent gaps. A later lost() must never
+// move that second gap ahead of a packet already accepted by send().
+enum Front {
+    Ready(PcmBlock),
+    Waiting {
+        packet: Packet<Audio>,
+        reserve: u32,
+        start: Option<i64>,
+        before: u32,
+    },
+}
+
 /// Which data replaces a lost packet.
 enum Source<'a> {
-    Packet(&'a [u8]),
+    Packet(&'a OpusPacket<'a>),
     /// The packet after the lost one can have a copy at a lower bitrate.
-    Following(&'a [u8]),
+    Following(&'a OpusPacket<'a>),
     Nothing,
 }
 
@@ -51,12 +81,43 @@ impl OpusDecoder {
             media,
             codec: open(media)?,
             stream: None,
+            playout_gain: None,
+            last_source: None,
             pcm: vec![0.; media.channels.get() as usize * MAX_SAMPLES],
-            output: VecDeque::new(),
+            front: None,
             gap: 0,
             next: None,
             finished: false,
         })
+    }
+
+    /// Final entropy range after the last decoded frame. Zero after reset
+    /// or packet loss concealment. Compare with the range in an Opus test vector.
+    pub fn final_range(&self) -> u32 {
+        self.codec.final_range()
+    }
+
+    /// Source of the last decoded block, or `None` after construction or reset.
+    /// Read this after each [Output::Ready] to distinguish FEC attempts from PLC.
+    pub fn last_source(&self) -> Option<DecodeSource> {
+        self.last_source
+    }
+
+    /// Allow phase inversion for stereo intensity bands in subsequently
+    /// decoded frames. Disable this before mixing a stereo stream to mono.
+    /// Stereo defaults to enabled and mono always has it disabled. A reset
+    /// keeps this setting.
+    pub fn set_phase_inversion(&mut self, enabled: bool) -> Result<(), Error> {
+        if self.finished {
+            return Err(Error::Finished);
+        }
+        if enabled && self.media.channels.get() == 1 {
+            return Err(Error::Unsupported {
+                setting: "phase inversion for mono output",
+            });
+        }
+        self.codec.set_phase_inversion(enabled);
+        Ok(())
     }
 
     /// Format of the blocks.
@@ -70,10 +131,16 @@ impl OpusDecoder {
     /// [`receive`](Decoder::receive) then returns blocks of the same length
     /// that continue the sound and fade to a soft noise. If the next packet is already
     /// there, send it first, because it can have a copy of the lost one.
-    /// Before the first packet the result is silence.
+    /// With no preceding audio and no copy the result is silence. If
+    /// playback has no timestamp yet, the next queued packet can locate
+    /// the start of the remaining loss on the 48 kHz clock.
     ///
-    /// The samples must be a multiple of 120, the shortest frame.
+    /// The samples must be a multiple of 120, the shortest frame. Each
+    /// receive produces at most 120 ms. After finish, returns [Error::Finished].
     pub fn lost(&mut self, samples: u32) -> Result<(), Error> {
+        if self.finished {
+            return Err(Error::Finished);
+        }
         if !samples.is_multiple_of(120) {
             return Err(Error::Invalid {
                 setting: "the length of a loss",
@@ -97,7 +164,10 @@ impl OpusDecoder {
         Ok(())
     }
 
-    fn decode(&mut self, packet: &Packet<Audio>) -> Result<(), Error> {
+    fn inspect<'a>(
+        &mut self,
+        packet: &'a Packet<Audio>,
+    ) -> Result<(OpusPacket<'a>, Option<i64>), Error> {
         let start = match packet.timing.pts {
             Some(ticks) => {
                 let time_base = packet.stream.time_base;
@@ -109,65 +179,92 @@ impl OpusDecoder {
             }
             None => None,
         };
-        let info = PacketInfo::read(&packet.data).map_err(|_| Error::Damaged)?;
+        let parsed = OpusPacket::parse(&packet.data).map_err(|_| Error::Damaged)?;
         self.describe(&packet.stream)?;
-        // The first frame of a speech packet can have a copy of the frame before
-        // it, which has the same length.
-        let copy = u32::from(info.frame_samples);
-        if info.mode != Mode::Celt && self.gap >= copy {
-            while self.gap > copy {
-                self.conceal(self.gap - copy)?;
-            }
-            // The gap stays if the packet turns out to be damaged.
-            self.run(Source::Following(&packet.data), copy)?;
-            self.gap = 0;
-        }
-        while self.gap > 0 {
-            self.conceal(self.gap)?;
-        }
-        if start.is_some() {
-            self.next = start;
-        }
-        self.run(Source::Packet(&packet.data), info.samples())
+        Ok((parsed, start))
     }
 
-    /// Replace up to `limit` samples of the gap by one block.
-    fn conceal(&mut self, limit: u32) -> Result<(), Error> {
-        let samples = limit.min(MAX_SAMPLES as u32);
-        self.gap -= samples;
-        self.run(Source::Nothing, samples)
+    fn packet(&mut self, packet: &OpusPacket<'_>, start: Option<i64>) -> Result<PcmBlock, Error> {
+        self.run(Source::Packet(packet), packet.info().samples(), start)
     }
 
-    /// Append one block.
-    fn run(&mut self, source: Source, samples: u32) -> Result<(), Error> {
+    fn receive_front(&mut self, front: Front) -> Result<PcmBlock, Error> {
+        let (packet, reserve, start, before) = match front {
+            Front::Ready(block) => return Ok(block),
+            Front::Waiting {
+                packet,
+                reserve,
+                start,
+                before,
+            } => (packet, reserve, start, before),
+        };
+        if before == 0 {
+            let parsed = OpusPacket::parse(&packet.data).map_err(|_| Error::Damaged)?;
+            return self.packet(&parsed, start);
+        }
+
+        let parsed;
+        let (source, n) = if before == reserve {
+            parsed = OpusPacket::parse(&packet.data).map_err(|_| Error::Damaged)?;
+            (Source::Following(&parsed), reserve)
+        } else {
+            (Source::Nothing, (before - reserve).min(MAX_SAMPLES as u32))
+        };
+        let block = self.run(source, n, None)?;
+        self.front = Some(Front::Waiting {
+            packet,
+            reserve,
+            start,
+            before: before - n,
+        });
+        Ok(block)
+    }
+
+    fn run(
+        &mut self,
+        source: Source<'_>,
+        samples: u32,
+        start: Option<i64>,
+    ) -> Result<PcmBlock, Error> {
         let n = samples as usize;
         let pcm = &mut self.pcm[..self.media.channels.get() as usize * n];
-        let done = match source {
-            Source::Packet(data) => self.codec.decode(data, n, pcm),
-            Source::Following(data) => self.codec.decode_fec(data, n, pcm),
-            Source::Nothing => self.codec.decode(&[], n, pcm),
+        let result = match source {
+            Source::Packet(data) => self.codec.decode(data, pcm, false),
+            Source::Following(data) => self.codec.decode(data, pcm, true),
+            Source::Nothing => self.codec.conceal(pcm),
         };
-        if done.ok() != Some(n) {
-            return Err(Error::Damaged);
-        }
-        let gain = self.stream.as_ref().map_or(1., |(_, gain)| *gain);
-        pcm.iter_mut().for_each(|v| *v *= gain);
+        result.map_err(|_| Error::Damaged)?;
+        let incoming = self.stream.as_ref().map_or(1., |(_, gain)| *gain);
+        let source = match source {
+            Source::Packet(_) => {
+                self.playout_gain = Some(incoming);
+                DecodeSource::Packet
+            }
+            Source::Following(_) => DecodeSource::Fec,
+            Source::Nothing => DecodeSource::Plc,
+        };
+        let gain = self.playout_gain.unwrap_or(incoming);
+        pcm.iter_mut()
+            .for_each(|v| *v = crate::bounded_sample(*v) * gain);
         let mut block =
             PcmBlock::from_interleaved(self.media, pcm).ok_or(Error::Codec("unexpected length"))?;
+        self.next = start.or(self.next);
         if let Some(next) = &mut self.next {
             block.pts = Some(Timestamp {
                 ticks: *next,
                 time_base: TimeBase::from_sample_rate(RATE),
             });
-            *next += i64::from(samples);
+            *next = next
+                .checked_add(i64::from(samples))
+                .ok_or(Error::Timestamp)?;
         }
-        self.output.push_back(block);
-        Ok(())
+        self.last_source = Some(source);
+        Ok(block)
     }
 }
 
-fn open(media: Audio) -> Result<rusty_opus::OpusDecoder, Error> {
-    rusty_opus::OpusDecoder::new(RATE.get() as i32, media.channels.get() as usize)
+fn open(media: Audio) -> Result<crate::codec::Decoder, Error> {
+    crate::codec::Decoder::new(media.channels.get() as usize)
         .map_err(|_| Error::Codec("cannot open the decoder"))
 }
 
@@ -180,9 +277,11 @@ impl Session for OpusDecoder {
     }
 
     fn reset(&mut self) -> Result<(), Error> {
-        self.codec = open(self.media)?;
+        self.codec.reset();
         self.stream = None;
-        self.output.clear();
+        self.playout_gain = None;
+        self.last_source = None;
+        self.front = None;
         self.gap = 0;
         self.next = None;
         self.finished = false;
@@ -205,23 +304,47 @@ impl Decoder for OpusDecoder {
         if codec.codec != Opus::ID || codec.framing != FRAMING {
             return Err(SubmitError::Unsupported(packet));
         }
-        if !self.output.is_empty() {
+        if self.front.is_some() {
             return Err(SubmitError::Full(packet));
         }
-        match self.decode(&packet) {
-            Ok(()) => Ok(()),
-            Err(e) => Err(SubmitError::Failed(packet, e)),
-        }
+        let (parsed, start) = match self.inspect(&packet) {
+            Ok(value) => value,
+            Err(e) => return Err(SubmitError::Failed(packet, e)),
+        };
+        self.front = Some(if self.gap == 0 {
+            match self.packet(&parsed, start) {
+                Ok(block) => Front::Ready(block),
+                Err(e) => return Err(SubmitError::Failed(packet, e)),
+            }
+        } else {
+            if self.next.is_none() {
+                // inspect limits the magnitude of start to 2^62 ticks.
+                self.next = start.map(|at| at - i64::from(self.gap));
+            }
+            Front::Waiting {
+                reserve: self.codec.recoverable_samples(&parsed, self.gap),
+                packet,
+                start,
+                before: std::mem::take(&mut self.gap),
+            }
+        });
+        Ok(())
     }
 
     fn receive(&mut self) -> Result<Output<PcmBlock>, Error> {
-        if self.output.is_empty() && self.gap > 0 {
-            self.conceal(self.gap)?;
+        if let Some(front) = self.front.take() {
+            return self.receive_front(front).map(Output::Ready);
         }
-        Ok(match self.output.pop_front() {
-            Some(block) => Output::Ready(block),
-            None if self.finished => Output::End,
-            None => Output::NeedInput,
+        if self.gap != 0 {
+            let n = self.gap.min(MAX_SAMPLES as u32);
+            let block = self.run(Source::Nothing, n, None)?;
+            self.gap -= n;
+            return Ok(Output::Ready(block));
+        }
+        Ok(if self.finished {
+            Output::End
+        } else {
+            Output::NeedInput
         })
     }
 }

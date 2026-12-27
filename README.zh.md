@@ -143,7 +143,7 @@ wmedia 的部分实现参考了以下开源项目。感谢所有作者。
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | [MIT](crates/wmedia_format/LICENSE-matroska-demuxer) | Matroska 和 WebM 元素、数据块与分帧 |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | [MIT](crates/wmedia_format/LICENSE-mpeg2) | MPEG-TS 同步、节目表、PES 与时间戳 |
 | [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers)（NVIDIA、FFmpeg） | [MIT](crates/wmedia_hw/LICENSE-nv-codec-headers) | 翻译成 Rust 的 NVENC 接口声明 |
-| [rusty-opus](https://github.com/Remade-With-Rust/rusty-opus) | BSD-3-Clause | Opus 编解码，作为依赖使用 |
+| [kodecs-opus and libopus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 移植的 Opus 标量算法和表格 |
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | 编码器优化的验证方法和屏幕滚动测试的思路 |
 | [rav1e](https://github.com/xiph/rav1e) | BSD-2-Clause | DSP 分发和前视组织方式的思路 |
 
@@ -162,7 +162,7 @@ wmedia 以 [Apache-2.0](LICENSE) 许可证发布。除非你另有明确声明�
 - AAC 编码器和解码器包含 libxaac 的数值表和以 Rust 改写的算法。请同样保留[它的 Apache-2.0 声明](crates/wmedia_audio/LICENSE-libxaac)。
 - 分发解封装器时，请保留 [mp4-rust](crates/wmedia_format/LICENSE-mp4-rust)、[matroska-demuxer](crates/wmedia_format/LICENSE-matroska-demuxer) 和 [mpeg2](crates/wmedia_format/LICENSE-mpeg2) 的 MIT 声明。
 - NVENC 适配层包含由 nv-codec-headers 翻译的声明。请同样保留[它的 MIT 声明](crates/wmedia_hw/LICENSE-nv-codec-headers)。
-- Opus 编解码来自依赖 rusty-opus，它衍生自 libopus。分发启用 `wmedia_opus` 的 `codec` 特性的二进制文件时，请附上它的 BSD-3-Clause `LICENSE` 和 `NOTICE`。
+- 分发包含 Opus 编解码内核的二进制文件时，请附上 [BSD-3-Clause 许可](crates/wmedia_opus/LICENSE-Opus)和[来源声明](crates/wmedia_opus/NOTICE)。
 - 所有依赖都必须使用与 Apache-2.0 兼容的许可证，并由 `cargo-deny` 在 CI 中检查。
 
 **关于专利**：H.264、AAC、HEVC 等编码标准可能受专利保护。wmedia 的许可证只涵盖代码的著作权，不授予任何第三方专利的许可。请在发布使用 wmedia 的产品之前，自行评估所在地区的专利风险。
