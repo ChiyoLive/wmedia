@@ -82,6 +82,7 @@ struct Played {
     frames: u64,
     media: Option<Audio>,
     first: Option<Timestamp>,
+    end: Option<Timestamp>,
 }
 
 impl Played {
@@ -101,7 +102,13 @@ impl Played {
                         );
                         self.media = Some(pcm.media());
                     }
-                    self.first = self.first.or(pcm.pts);
+                    let mut end = pcm.pts.ok_or("PCM without a timestamp")?;
+                    self.first.get_or_insert(end);
+                    end.ticks = end
+                        .ticks
+                        .checked_add(i64::try_from(pcm.frames())?)
+                        .ok_or("PCM time overflow")?;
+                    self.end = Some(end);
                     self.frames += pcm.frames() as u64;
                     // Forward pcm.channel(i) to the application's audio graph here.
                 }
@@ -192,10 +199,20 @@ fn main() -> Result<()> {
         let mut target = origin
             .rescale(clock, Rounding::Nearest)
             .ok_or("invalid start")?;
-        target.ticks = target
-            .ticks
-            .checked_add(i64::try_from(seek.unwrap_or(first.frames / 2))?)
-            .ok_or("seek overflow")?;
+        target.ticks = match seek {
+            Some(relative) => target
+                .ticks
+                .checked_add(i64::try_from(relative)?)
+                .ok_or("seek overflow")?,
+            None => {
+                // Frame counts alone are not durations when the output clock changes.
+                let end = first
+                    .end
+                    .and_then(|t| t.rescale(clock, Rounding::Nearest))
+                    .ok_or("invalid end")?;
+                target.ticks.midpoint(end.ticks)
+            }
+        };
         host.reader.seek(target)?;
         let tail = host.play(id, Some(target))?;
         println!(

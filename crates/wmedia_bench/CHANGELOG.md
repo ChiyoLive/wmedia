@@ -4,6 +4,7 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## Unreleased
 
+- File checks use the active PCM clock at each seek and verify late activation of SBR without overlapping output.
 - The `file_audio` probe identifies unsupported tracks with their original tag and reason and includes the declared audio clock.
 - `tools/file/interop.py` checks generated audio files and ISO extensions in both feature configurations.
 - `file check`, `file speed` and `file report` use the complete-file lock. Build the `file_audio` example with `he-aac` to include the extension vectors. `file/v1/process-audio` measures whole invocations separately from codec-only throughput.

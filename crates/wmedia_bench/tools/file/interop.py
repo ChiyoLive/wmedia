@@ -333,6 +333,28 @@ class Suite:
                         "HE-AAC timing or channel difference")
                 comparison.append(dict(start=a, end=b, stride=idx.step, error=error))
             self.save(name + "-external", comparison)
+            self.late_sbr(name, implicit, count, core)
+
+    def late_sbr(self, name, file, count, core):
+        """A silent LC access unit instead of the first SBR header delays detection."""
+        rate, channels = core
+        middle = count // 4  # Each of these two vectors next signals SBR halfway through.
+        cmd = ["ffprobe", "-v", "error", "-select_streams", "a:0", "-read_intervals", "%+#1",
+               "-show_entries", "packet=pos,size", "-of", "json", file]
+        packet = json.loads(subprocess.check_output(cmd, timeout=20))["packets"][0]
+        pos, size = int(packet["pos"]), int(packet["size"])
+        # SCE or CPE, tag 0, zero gain, long windows without bands or tools, ID_END.
+        silent = bytes.fromhex("00000007" if channels == 1 else "2000000000000e")
+        require(len(silent) <= size, "unexpected first packet")
+        edited = bytearray(file.read_bytes())
+        edited[pos:pos + size] = silent.ljust(size, b"\0")
+        path = self.tmp / f"late-{name}.m4a"
+        path.write_bytes(edited)
+        row = self.play(f"late-{name}", path, extra=(middle - 1, middle, middle + 1))[0]["sequence"]
+        expected = [(0, 0, rate, channels), (middle, middle * 2, rate * 2, 2)]
+        require(bench.formats(row) == expected and int(row["frames"]) == middle * 3
+                and abs(float(row["seconds"]) - count / (2 * rate)) < 1e-8,
+                "duplicated audio on late SBR start")
 
     def long_files(self):
         for name in ("indexed", "unindexed"):

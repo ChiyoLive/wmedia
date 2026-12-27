@@ -65,6 +65,12 @@ def offset(layout, position):
                    if a < position)
 
 
+def timestamp(layout, position):
+    """Map a cumulative frame count to time in its own segment, including the final endpoint."""
+    a, t, rate, _ = next(part for part in reversed(layout) if part[0] <= position)
+    return t + position - a, rate
+
+
 def tail_layout(layout, position, frames):
     if position >= frames:
         return []
@@ -133,8 +139,6 @@ def check_track(binary, path, track, reference, folder, *, window=0, evidence=No
     if not frames or int(seq["gaps"]) or not layout or full.stat().st_size != offset(layout, frames):
         raise ValueError(f"invalid PCM timeline ({frames} frames, {seq['gaps']} gaps, {layout})")
     _, first, rate, channels = layout[0]
-    if any(r != rate for _, _, r, _ in layout):
-        raise ValueError("mixed sample clocks require a generated timing oracle")
     if reference:
         if (frames, rate, channels, len(layout)) != (reference["valid_frames"], reference["sample_rate"],
                                                      reference["channels"], 1):
@@ -148,19 +152,20 @@ def check_track(binary, path, track, reference, folder, *, window=0, evidence=No
     other.unlink()
     scan = read("scan", window=window)
     at = min(24007, frames // 2)
-    seek = read("seek-first", window=window, seek=(first + at, rate))
-    if int(seek["first_pts"]) != first + at or int(seek["blocks"]) != 1:
+    target = timestamp(layout, at)
+    seek = read("seek-first", window=window, seek=target)
+    if int(seek["first_pts"]) != target[0] or int(seek["blocks"]) != 1:
         raise ValueError("first PCM after seek is displaced")
     checks = []
     for q in sorted({0, at, frames // 2 + 1, frames - 1, frames, frames + 1, *positions}):
         other = folder / f"seek-{q}.pcm"
-        row = read("seek", f"seek-{q}", seek=(first + q, rate), pcm=other, window=window)
+        row = read("seek", f"seek-{q}", seek=timestamp(layout, q), pcm=other, window=window)
         if (int(row["frames"]) != max(0, frames - q) or int(row["gaps"])
                 or formats(row) != tail_layout(layout, q, frames)):
             raise ValueError(f"seek {q} returned {row['frames']} frames, {formats(row)} instead of "
                              f"{max(0, frames - q)}, {tail_layout(layout, q, frames)}")
         diff = compare(full, other, offset(layout, min(q, frames)), exact=bool(reference))
-        checks.append(dict(target=q, frames=int(row["frames"]), **diff))
+        checks.append(dict(target=q, clock_position=timestamp(layout, q), frames=int(row["frames"]), **diff))
         other.unlink()
     if not keep:
         full.unlink()

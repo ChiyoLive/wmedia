@@ -9,7 +9,7 @@ use std::{
 };
 use wmedia_audio_file::FileDecoder;
 use wmedia_core::{
-    AnyStream, Audio, Bytes, Output, PcmBlock, Session, SubmitError, TimeBase, Timestamp,
+    AnyStream, Audio, Bytes, Output, PcmBlock, Rounding, Session, SubmitError, TimeBase, Timestamp,
 };
 use wmedia_format::demux::{Description, Error, Event, MediaReader, SeekState, Step, TrackKind};
 
@@ -217,7 +217,7 @@ impl Sink {
             self.changes += 1;
         }
         if let Some(prev) = self.next
-            && prev != pts
+            && prev.rescale(pts.time_base, Rounding::Nearest) != Some(pts)
         {
             self.gaps += 1;
         }

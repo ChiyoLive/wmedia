@@ -156,7 +156,7 @@ pub struct FileDecoder {
     engine: Engine,
     presentation: Option<Range<i64>>,
     target: Option<Timestamp>,
-    first: Option<Timestamp>,
+    extension_start: Option<Timestamp>,
     next: Option<Timestamp>,
     end: Option<Timestamp>,
     output: Option<PcmBlock>,
@@ -179,7 +179,7 @@ impl FileDecoder {
             engine,
             presentation: track.presentation.clone(),
             target,
-            first: None,
+            extension_start: None,
             next: None,
             end: None,
             output: None,
@@ -265,7 +265,6 @@ impl FileDecoder {
                         .is_some_and(|n| t.ticks >= at.ticks && t.ticks.abs_diff(at.ticks) >= n)
                 });
         let block = self.engine.decode(packet, preroll)?;
-        self.first.get_or_insert(at);
         self.trim = None;
         if let Some(block) = block {
             // An MP4 sample table can shorten the last AAC access unit even without an edit.
@@ -319,10 +318,11 @@ impl FileDecoder {
             start = start.max(tick(allowed.start)?);
             end = end.min(tick(allowed.end)?);
         }
-        if delay != 0
-            && let Some(first) = self.first
-        {
-            start = start.max(convert(first)?);
+        if delay != 0 {
+            // An implicit extension can first appear after ordinary LC blocks
+            // have already been delivered. Do not re-emit their final samples.
+            let origin = *self.extension_start.get_or_insert(at);
+            start = start.max(convert(origin)?);
         }
         if let Some(t) = self.target {
             start = start.max(convert(t)?);
@@ -417,7 +417,7 @@ impl Session for FileDecoder {
         self.finished = false;
         self.next = None;
         self.end = None;
-        self.first = None;
+        self.extension_start = None;
         self.target = None;
         self.output = None;
         self.trim = None;

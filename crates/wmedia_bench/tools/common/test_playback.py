@@ -31,6 +31,13 @@ class Playback(unittest.TestCase):
                          [(0, 317, 32000, 1), (175, 492, 32000, 2)])
         self.assertEqual(playback.tail_layout(layout, 200, 200), [])
 
+    def test_late_rate_change(self):
+        segments = [(0, 0, 16000, 1), (108544, 217088, 32000, 2)]
+        self.assertEqual(playback.timestamp(segments, 108543), (108543, 16000))
+        self.assertEqual(playback.timestamp(segments, 108544), (217088, 32000))
+        self.assertEqual(playback.timestamp(segments, 108545), (217089, 32000))
+        self.assertEqual(playback.timestamp(segments, 325632), (434176, 32000))
+
     def test_independent_tracks(self):
         row = dict(file_id="mixed", container="mp4", audio_tracks="2",
                    tracks_json=json.dumps([dict(kind="audio", codec="aac", track_id=2),
