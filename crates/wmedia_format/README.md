@@ -62,8 +62,9 @@ fn play(
 | MP4, MOV | `Exact` | The movie index at the start or the end |
 | fMP4 | `Declared` with `mehd` or `sidx`, otherwise `Exact` | `mfra` at the end, otherwise a `sidx` for the whole file, otherwise a scan that reads the header of each fragment |
 | MKV, WebM | `Declared` with the `Duration` element, otherwise unknown until a scan | Cues before the media or where a SeekHead names them, otherwise a scan that reads the header of each block |
+| FLV | `Estimated` from the last tags, otherwise `Declared` by `onMetaData`, `Exact` after a scan | The keyframe table in `onMetaData` if its last place is right, otherwise a scan that reads the header of each tag |
 
-An index that cannot be read counts as none. One that names wrong places gives an error after the seek, and the file can still be read from its start. A scan of a recording that was interrupted ends with the last complete part, and reading that file ends with `Error::Truncated` after the last packet. In Matroska a track without a language is English by definition and gives `eng`, and `und` gives `None`. An fMP4 whose fragments do not say when they start can only be read from its start.
+An index that cannot be read counts as none. One that names wrong places gives an error after the seek, and the file can still be read from its start. A scan of a recording that was interrupted ends with the last complete part, and reading that file ends with `Error::Truncated` after the last packet. In Matroska a track without a language is English by definition and gives `eng`, and `und` gives `None`. FLV has no durations, so the last packet counts as long as the one before. A new sequence header in the part that a seek leaves out is only known after a scan. An fMP4 whose fragments do not say when they start can only be read from its start.
 
 ## Read a container
 

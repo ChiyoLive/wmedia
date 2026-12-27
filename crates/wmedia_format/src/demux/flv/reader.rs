@@ -28,9 +28,23 @@ pub(super) struct Reader {
     tag: Option<Tag>,
     // Allocated only for a media tag spanning more than one input chunk.
     split: Vec<u8>,
+    /// Which tracks the file header names.
+    pub flags: u8,
+    /// Place of the first tag.
+    pub first: u64,
 }
 
 impl Reader {
+    /// Continue at a tag of the same file.
+    pub fn at_tag(from: &Self) -> Self {
+        Self {
+            part: Part::Header,
+            flags: from.flags,
+            first: from.first,
+            ..Self::default()
+        }
+    }
+
     fn fixed<const N: usize>(&mut self, input: &mut Bytes) -> Option<[u8; N]> {
         let n = (N - self.used).min(input.len());
         self.fixed[self.used..self.used + n].copy_from_slice(&input.split_to(n));
@@ -59,6 +73,7 @@ impl Reader {
                     let extra = offset
                         .checked_sub(9)
                         .ok_or(Error::Invalid("FLV DataOffset"))?;
+                    (self.flags, self.first) = (flags, u64::from(offset) + 4);
                     self.part = if extra == 0 {
                         Part::Previous(0)
                     } else {

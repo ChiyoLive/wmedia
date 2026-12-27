@@ -1,8 +1,8 @@
 //! One reader for all file formats. It finds out what a file contains and
 //! where to continue after a seek. The demuxers do the actual reading.
 use super::{
-    Error, Event, MatroskaDemuxer, Mp4Demuxer, Result, Step, Track, matroska::MatroskaFile,
-    mp4::window,
+    Error, Event, FlvDemuxer, MatroskaDemuxer, Mp4Demuxer, Result, Step, Track, flv::FlvFile,
+    matroska::MatroskaFile, mp4::window,
 };
 use std::ops::Range;
 use wmedia_core::{AnyStream, Bytes, Rounding, TimeBase, Timestamp};
@@ -343,6 +343,7 @@ pub struct MediaReader {
     demuxer: Option<Demuxer>,
     mp4: Mp4Demuxer,
     matroska: MatroskaFile,
+    flv: FlvFile,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -356,6 +357,7 @@ enum Phase {
 enum Demuxer {
     Mp4,
     Matroska,
+    Flv,
 }
 
 impl MediaReader {
@@ -368,6 +370,7 @@ impl MediaReader {
             demuxer: None,
             mp4: Mp4Demuxer::new(size),
             matroska: MatroskaFile::default(),
+            flv: FlvFile::default(),
         }
     }
 
@@ -383,6 +386,12 @@ impl MediaReader {
         self
     }
 
+    /// Change the settings for FLV.
+    pub fn with_flv(mut self, set: impl FnOnce(FlvDemuxer) -> FlvDemuxer) -> Self {
+        self.flv.demuxer = set(self.flv.demuxer);
+        self
+    }
+
     fn container(&mut self, input: Input<'_>) -> Reads<&mut dyn Container> {
         if self.demuxer.is_none() {
             self.demuxer = Some(recognize(input)?);
@@ -390,6 +399,7 @@ impl MediaReader {
         Ok(match self.demuxer {
             Some(Demuxer::Mp4) | None => &mut self.mp4,
             Some(Demuxer::Matroska) => &mut self.matroska,
+            Some(Demuxer::Flv) => &mut self.flv,
         })
     }
 
@@ -532,6 +542,9 @@ fn recognize(input: Input<'_>) -> Reads<Demuxer> {
     }
     if data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
         return Ok(Demuxer::Matroska);
+    }
+    if data.starts_with(b"FLV") {
+        return Ok(Demuxer::Flv);
     }
     Err(Error::Unsupported("file format").into())
 }

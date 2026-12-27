@@ -118,6 +118,27 @@ fn mp4() {
 }
 
 #[test]
+#[ignore = "requires ffmpeg with libx264 and ffprobe"]
+fn flv() {
+    for (name, options, seek) in [
+        ("plain.flv", "", SeekState::NeedsScan),
+        (
+            "table.flv",
+            "-flvflags add_keyframe_index",
+            SeekState::Ready,
+        ),
+    ] {
+        let (_, data) = generate(name, options);
+        let info = Source::new(&data).open(&mut MediaReader::new(data.len() as u64));
+        assert_eq!(info.seek, seek, "{name}");
+        // FFmpeg counts the duration from zero and not from the start.
+        let info = compare(name, options, AAC, 0.062);
+        assert_eq!(info.format, Format::Flv);
+        assert_eq!(info.tracks[0].frame_rate, Some((25, 1)), "{name}");
+    }
+}
+
+#[test]
 #[ignore = "requires ffmpeg with libx264, libvpx and libopus, and ffprobe"]
 fn matroska() {
     let tags = "-metadata:s:a:0 language=jpn -metadata:s:a:0 title=配音 -disposition:v:0 default -disposition:a:0 0";

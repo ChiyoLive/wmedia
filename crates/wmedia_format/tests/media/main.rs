@@ -1,5 +1,6 @@
 //! [MediaReader] with every container. What follows a seek is compared with
 //! reading the file from its start.
+mod flv;
 mod interop;
 mod matroska;
 mod mp4;
