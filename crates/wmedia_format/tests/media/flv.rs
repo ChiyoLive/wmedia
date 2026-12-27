@@ -28,6 +28,8 @@ struct Options {
     /// Change the sound to one channel here.
     change: Option<i64>,
     pictures: bool,
+    /// Bytes to add to each picture.
+    fill: usize,
 }
 
 const PLAIN: Options = Options {
@@ -35,6 +37,7 @@ const PLAIN: Options = Options {
     table: false,
     change: None,
     pictures: true,
+    fill: 0,
 };
 
 /// Ten seconds of VP8 in enhanced tags and AAC. The table is at the start.
@@ -100,6 +103,7 @@ fn file(options: Options) -> Vec<u8> {
                 0,
             ]);
             body.extend([i as u8, (i >> 8) as u8].repeat(60));
+            body.resize(body.len() + options.fill, 1);
             media.extend(tag(9, time, &body));
         }
         if options.change == Some(i) {
@@ -237,6 +241,34 @@ fn a_seek_uses_the_configuration_of_its_place() {
         assert_eq!(first.stream.media.channels.get(), channels, "{ms}");
         // The change on the way is announced, too.
         assert_eq!(sound.last().unwrap().stream.media.channels.get(), 1);
+    }
+}
+
+/// The description at the start and the picture are never in one read.
+#[test]
+fn a_seek_in_a_large_file_reads_two_places() {
+    for table in [true, false] {
+        let options = Options {
+            table,
+            change: Some(120),
+            fill: 5000,
+            ..PLAIN
+        };
+        let data = file(options).into();
+        let mut reader = MediaReader::new(Bytes::len(&data) as u64);
+        let mut source = Source::new(&data);
+        let mut info = source.open(&mut reader);
+        if !table {
+            reader.scan().unwrap();
+            info = source.open(&mut reader);
+        }
+        assert_eq!(info.seek, SeekState::Ready);
+        for ms in [9000, 3000, 7000] {
+            reader.seek(at_ms(ms)).unwrap();
+            source.reads.clear();
+            let units = by_track(source.rest(&mut reader));
+            assert_eq!(units[&1][0].pts, ms / 2000 * 2000 * 1_000_000);
+        }
     }
 }
 

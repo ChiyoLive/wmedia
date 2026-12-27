@@ -140,6 +140,7 @@ impl Mp4Demuxer {
             offset,
             data,
             size: self.size,
+            recent: &[],
             chunk: 0,
         };
         match self.step(input) {

@@ -18,6 +18,8 @@ const GOP: i64 = 50;
 enum Index {
     None,
     Tail,
+    /// More than one read.
+    Large,
     /// Named by a second SeekHead only.
     Chained,
     /// The positions are those of blocks.
@@ -93,10 +95,13 @@ fn file(index: Index, live: bool) -> Bytes {
         }
     }
     let end = start + clusters.len();
+    if index == Index::Large {
+        cues.extend(elem(0xec, vec![0; 200_000]));
+    }
     let cues = elem(0x1c53bb6b, cues);
     let (first, tail) = match index {
         Index::None => (seek(0, 0), vec![]),
-        Index::Tail | Index::Wrong => (seek(0x1c53bb6b, end), cues),
+        Index::Tail | Index::Large | Index::Wrong => (seek(0x1c53bb6b, end), cues),
         Index::Chained => {
             let next = seek(0x1c53bb6b, end + seek(0, 0).len());
             (seek(0x114d9b74, end), [next, cues].concat())
@@ -130,8 +135,10 @@ fn cues_are_found_and_blocks_replace_them() {
         // The last lace of sound can end after the pictures.
         assert!((10_000..10_043).contains(&times(&info).1), "{info:?}");
     }
-    let (_, units) = check(&file(Index::Chained, false), MediaReader::new, AAC);
-    assert!(units == wanted);
+    for index in [Index::Chained, Index::Large] {
+        let (_, units) = check(&file(index, false), MediaReader::new, AAC);
+        assert!(units == wanted);
+    }
 }
 
 #[test]

@@ -37,6 +37,7 @@ impl Source {
     }
 
     fn next(&mut self, reader: &mut MediaReader) -> Result<Option<Event>, Error> {
+        let before = self.reads.len();
         loop {
             match reader.poll(self.offset, &self.window)? {
                 Step::Event(event) => return Ok(Some(event)),
@@ -44,6 +45,9 @@ impl Source {
                 Step::Read(range) => {
                     assert!(range.start < range.end, "{range:?}");
                     assert!(range.end <= self.data.len() as u64, "{range:?}");
+                    // Bytes that were given are not asked for again and again.
+                    let same = self.reads[before..].iter().filter(|r| **r == range);
+                    assert!(same.count() < 3, "endless reads of {range:?}");
                     self.offset = range.start;
                     self.window = self.data.slice(range.start as usize..range.end as usize);
                     self.reads.push(range);

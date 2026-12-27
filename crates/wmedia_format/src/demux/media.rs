@@ -252,9 +252,19 @@ pub(super) struct Input<'a> {
     pub offset: u64,
     pub data: &'a Bytes,
     pub size: u64,
+    /// Windows from before in the same step.
+    pub recent: &'a [Window],
     /// How much to ask for where the needed length is not known yet.
     pub chunk: u64,
 }
+
+/// Bytes of the file and their position.
+pub(super) type Window = (u64, Bytes);
+
+/// A step starts again after each read. If it needs places that are far apart,
+/// it has to see all of them at once, or it asks for them in turn forever. The
+/// longest one looks at a picture and at the configurations of two tracks.
+const RECENT: usize = 4;
 
 /// Why a step did not finish. After a read it starts again and goes on.
 pub(super) enum Stop {
@@ -271,12 +281,28 @@ impl From<Error> for Stop {
 pub(super) type Reads<T> = std::result::Result<T, Stop>;
 
 impl Input<'_> {
+    /// All bytes from the start of this range on, if the range is at hand.
+    fn find(&self, range: &Range<u64>) -> Option<Bytes> {
+        let recent = self.recent.iter().rev().map(|(at, data)| (*at, data));
+        let mut windows = [(self.offset, self.data)].into_iter().chain(recent);
+        windows.find_map(|(offset, data)| {
+            window(offset, data, range)?;
+            Some(data.slice((range.start - offset) as usize..))
+        })
+    }
+
     /// These bytes and no others.
     pub fn get(&self, range: Range<u64>) -> Reads<Bytes> {
         if range.end > self.size {
             return Err(Error::Truncated.into());
         }
-        window(self.offset, self.data, &range).ok_or(Stop::Read(range))
+        if range.is_empty() {
+            return Ok(Bytes::new());
+        }
+        match self.find(&range) {
+            Some(data) => Ok(data.slice(..(range.end - range.start) as usize)),
+            None => Err(Stop::Read(range)),
+        }
     }
 
     /// All bytes at hand from `at` on, but at least `least` of them.
@@ -285,11 +311,13 @@ impl Input<'_> {
         if needed.end > self.size {
             return Err(Error::Truncated.into());
         }
-        if window(self.offset, self.data, &needed).is_none() {
-            let end = needed.end.max(at.saturating_add(self.chunk)).min(self.size);
-            return Err(Stop::Read(at..end));
+        if needed.is_empty() {
+            return Ok(Bytes::new());
         }
-        Ok(self.data.slice((at - self.offset) as usize..))
+        self.find(&needed).ok_or_else(|| {
+            let end = needed.end.max(at.saturating_add(self.chunk)).min(self.size);
+            Stop::Read(at..end)
+        })
     }
 }
 
@@ -343,6 +371,8 @@ pub struct MediaReader {
     size: u64,
     phase: Phase,
     info: Option<MediaInfo>,
+    /// What the unfinished step has read.
+    recent: Vec<Window>,
     demuxer: Option<Demuxer>,
     mp4: Mp4Demuxer,
     matroska: MatroskaFile,
@@ -372,6 +402,7 @@ impl MediaReader {
             size,
             phase: Phase::Open,
             info: None,
+            recent: Vec::new(),
             demuxer: None,
             mp4: Mp4Demuxer::new(size),
             matroska: MatroskaFile::default(),
@@ -420,17 +451,26 @@ impl MediaReader {
     /// empty window or the whole file. On [Step::Read] call again with at
     /// least the requested bytes, on [Step::Event] with the same window.
     pub fn poll(&mut self, offset: u64, data: &Bytes) -> Result<Step> {
+        let mut recent = std::mem::take(&mut self.recent);
         let input = Input {
             offset,
             data,
             size: self.size,
+            recent: &recent,
             chunk: CHUNK,
         };
         match self.step(input) {
             Ok(Some(event)) => Ok(Step::Event(event)),
             Ok(None) => Ok(Step::End),
-            Err(Stop::Read(range)) => Ok(Step::Read(range)),
             Err(Stop::Fail(error)) => Err(error),
+            Err(Stop::Read(range)) => {
+                if recent.len() == RECENT {
+                    recent.remove(0);
+                }
+                recent.push((offset, data.clone()));
+                self.recent = recent;
+                Ok(Step::Read(range))
+            }
         }
     }
 
@@ -512,6 +552,7 @@ impl MediaReader {
             offset: 0,
             data: &Bytes::new(),
             size: self.size,
+            recent: &[],
             chunk: CHUNK,
         };
         let Ok(container) = self.container(nowhere) else {
