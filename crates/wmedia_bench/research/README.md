@@ -68,6 +68,7 @@ The linked `results.csv` archives preserve the original measurements and their r
 - [GTE experiments](video/enc/gte/experiments.md), with the [plan](../../wmedia_h264_enc/RESEARCH.md)
 - [Track protocol](video/enc/protocols/tracks_protocol.md): the acceptance rules
 - [Regression inputs](video/enc/protocols/regression_inputs.md), [public inputs](video/enc/protocols/public_inputs.md) and the [source shortlist](video/enc/protocols/source_shortlist.md)
+- [Four software H.264 encoders](video/enc/protocols/encoder_comparison.md) compares one worker, a full host, concurrent sessions and presets.
 - [Single-slice test](video/enc/protocols/single_slice.md): comparisons that leave out threads and buffering
 
 ## Rules

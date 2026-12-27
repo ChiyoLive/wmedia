@@ -42,7 +42,7 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 - `process`、`sync` 和 `verify` 优先使用 `--root PATH`，其次读取环境变量 `WMEDIA_CORPUS_DIR`，未设置或为空时使用 `~/.cache/wmedia/corpus/`。默认缓存可在不同工作区间共享，`cargo clean` 不会清除它。原视频在 `sources/`，制备结果在 `clips/<pixel_sha256>/<clip_id>.yuv` 或 `clips/<audio_sha256>/<clip_id>.f32`。
 - 切换目录不会自动迁移文件。要复用旧缓存，可将 `target/corpus/public-v1/` 下的 `sources/` 和 `clips/` 一起复制到新目录，或用 `--root target/corpus/public-v1` 继续使用原目录。
 
-当前锁定 85 个片段，覆盖 62 个独立作品，其中 74 个有画面，11 个只有声音。完整同步约需 37 GB 源文件空间和 61 GB 制备空间，只同步声音约需 0.5 GB。
+当前锁定 115 个片段，覆盖 90 个独立作品，其中 104 个有画面，11 个只有声音。完整同步约需 41 GB 源文件空间和 88 GB 制备空间，只同步声音约需 0.5 GB。
 
 ## 画面与声音
 
@@ -124,6 +124,21 @@ python3 "$B/tools/bench.py" audio enc aac check --input synthetic
 
 想按内容挑选，可以先用 `corpus.py report` 加筛选条件列出候选，例如 `--category camera`。写结论时注明测了哪些片段。只有片段相同，两次的通过数才能直接比较。只测一部分不能代表整组通过。
 
+## 编码器公开横评
+
+`comparison` 分组专供 [H.264 编码器横评](../research/video/enc/protocols/encoder_comparison.md)比较冻结版本。调参和产品验收继续用各自的素材。
+
+主表使用维基共享资源上的 28 部独立作品。第一项标签标记场景，共七类，每类四部。每部连续取约 10 秒，保留原生尺寸和帧率，共 8,890 帧。其中 19 段为 1080p，9 段为 720p。18 段来自平台转码，另外 10 段也经过有损编码。画质指标衡量相对这些解码输入的新增损失。另取 `dean-baker-extended`、`wing-it-extended` 两段各 40 秒，与对应短窗不重叠，单独统计跨 GOP 并行效果。
+
+```sh
+C=crates/wmedia_bench/tools/common/corpus.py
+uv run --no-sync python "$C" report --split comparison
+uv run --no-sync python "$C" sync --split comparison
+uv run --no-sync python "$C" verify --split comparison
+```
+
+28 个源文件需约 4.4 GB 空间，30 段 I420 需约 26.8 GB。制备时要有 VP8、VP9 和 AV1 软件解码器。详见[作品、署名与许可](../research/video/enc/protocols/encoder_comparison.md#sources)。Git 只收录清单、锁文件和测量结论。
+
 ## 部分开发素材说明
 
 ### 长片段
@@ -188,12 +203,13 @@ python3 "$B/tools/bench.py" audio enc aac check --input synthetic
 
 ## 选片与隔离
 
-[冻结评测](../research/video/enc/mac/acceptance.md#what-the-held-out-set-showed)已使用 8 条验证素材对比 ZeroLatency 和 Live。复核时请使用存档数据，后续实验的媒体操作限定在 `--split dev` 或 `--split regression`。6 条最终测试素材继续封存，等 Recording 迭代完成后再开启。
+[冻结评测](../research/video/enc/mac/acceptance.md#what-the-held-out-set-showed)已使用 8 条验证素材对比 ZeroLatency 和 Live。复核时请使用存档数据，调参时的媒体操作限定在 `--split dev` 或 `--split regression`。6 条最终测试素材继续封存，等 Recording 迭代完成后再开启。
 
 | 分组 | 内容 | 用途 |
 |---|---|---|
 | regression | Foreman、SuperTux、维基编辑各两档，另有两个 YouTube 作品各两档 | 允许调参，保留[原六个输入的验收规则](../research/video/enc/protocols/regression_inputs.md)，平台转码单独报告 |
 | dev | 游戏、动画、真人节目、主播合成和虚拟主播 | 试算法和扫参数 |
+| comparison | 通话、桌面应用、动作游戏、带界面的游戏、动画、细节实拍和直播合成 | 仅用 `study` 横评冻结版本 |
 | validation | DOTA2、Euro Truck Simulator 2、Life、Debugging、MountainBike、TreesAndGrass、星之翼、Pukey Goddess Shot Trick | 比较少量候选方案 |
 | test | Minecraft、Witcher 3、Sniper、Spreadsheet、Slides1、WalkingInStreet | 固定发布候选方案后，每版只评估一次 |
 

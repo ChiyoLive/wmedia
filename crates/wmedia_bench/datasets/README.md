@@ -42,7 +42,7 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 - `process`, `sync` and `verify` use `--root PATH` first, then the `WMEDIA_CORPUS_DIR` environment variable. If unset or empty, the default is `~/.cache/wmedia/corpus/`. This shared cache survives `cargo clean`. Downloads live under `sources/` and prepared inputs under `clips/<pixel_sha256>/<clip_id>.yuv` or `clips/<audio_sha256>/<clip_id>.f32`.
 - Changing the cache directory does not migrate files. To reuse an existing cache, copy both `sources/` and `clips/` from `target/corpus/public-v1/` to the new directory or keep using `--root target/corpus/public-v1`.
 
-The 85 locked clips cover 62 distinct content IDs. There are 74 clips with pictures and 11 with sound. A full sync takes about 37 GB for the sources and 61 GB for the prepared clips. The sound clips alone take about 0.5 GB.
+The 115 locked clips cover 90 distinct content IDs. There are 104 clips with pictures and 11 with sound. A full sync takes about 41 GB for the sources and 88 GB for the prepared clips. The sound clips alone take about 0.5 GB.
 
 ## Pictures and sound
 
@@ -124,6 +124,21 @@ python3 "$B/tools/bench.py" audio enc aac check --input synthetic
 
 To choose by content, list the candidates with `corpus.py report` and its filters, such as `--category camera`. State which clips a result covers. Two pass counts are comparable only if they use the same clips. A partial run cannot certify a whole split.
 
+## Public encoder comparison
+
+The `comparison` split is reserved for [the H.264 study](../research/video/enc/protocols/encoder_comparison.md) of frozen encoders. Keep these measurements out of preset tuning and release acceptance.
+
+The main set has 28 distinct works from Wikimedia Commons. The first tag assigns each to one of seven groups of four. The recipe preserves dimensions and frame cadence. Each window covers about 10 seconds, for a total of 8,890 pictures. Nineteen clips are 1080p and nine are 720p. Eighteen are platform renditions and ten are other lossy sources. Scores measure loss relative to these decoded inputs. Two additional windows, `dean-baker-extended` and `wing-it-extended`, cover 40 seconds each without overlap. Count them separately when measuring parallelism across GOPs.
+
+```sh
+C=crates/wmedia_bench/tools/common/corpus.py
+uv run --no-sync python "$C" report --split comparison
+uv run --no-sync python "$C" sync --split comparison
+uv run --no-sync python "$C" verify --split comparison
+```
+
+Allow 4.4 GB for the 28 source files and 26.8 GB for all 30 I420 windows. Preparation needs VP8, VP9 and AV1 software decoding. See the [works, credits and licenses](../research/video/enc/protocols/encoder_comparison.md#sources). Only the recipe, lock and measurements belong in Git.
+
 ## Notes on some development clips
 
 ### Long windows
@@ -188,12 +203,13 @@ There is no game recording with lossless sound yet. The loud film scenes stand i
 
 ## Selection and isolation
 
-The [frozen comparison](../research/video/enc/mac/acceptance.md#what-the-held-out-set-showed) used the eight validation inputs once for ZeroLatency and Live. Use archived measurements for review. Keep the six final test inputs sealed until Recording iteration is complete. For new experiments, restrict media operations to `--split dev` or `--split regression`.
+The [frozen comparison](../research/video/enc/mac/acceptance.md#what-the-held-out-set-showed) used the eight validation inputs once for ZeroLatency and Live. Use archived measurements for review. Keep the six final test inputs sealed until Recording iteration is complete. For tuning, restrict media operations to `--split dev` or `--split regression`.
 
 | Split | Sources | Use |
 |---|---|---|
 | regression | Foreman, SuperTux and wiki editing at two sizes, plus two YouTube works at two sizes | Tune and preserve the [original six input gates](../research/video/enc/protocols/regression_inputs.md). Report platform renditions separately |
 | dev | Games, animation, camera programs, live composites and virtual presenters | Explore algorithms and sweep parameters |
+| comparison | Calls, desktop applications, action games, games with interfaces, animation, detailed footage and composites | Compare frozen encoders with `study` |
 | validation | DOTA2, Euro Truck Simulator 2, Life, Debugging, MountainBike, TreesAndGrass, Starward, Pukey Goddess Shot Trick | Compare shortlisted policies |
 | test | Minecraft, Witcher 3, Sniper, Spreadsheet, Slides1, WalkingInStreet | Evaluate a fixed release candidate once per holdout version |
 

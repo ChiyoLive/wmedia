@@ -4,6 +4,8 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## Unreleased
 
+- `video enc h264 study` compares wmedia, x264, OpenH264 and rusty_h264. It accepts a dedicated `comparison` split and the existing development inputs. It counts decoded pictures independently of the quality filters. `study-report` audits saved groups and exports point and curve tables offline. An optional `--memory-bin` replay measures peak RSS on Linux. The [public comparison](research/video/enc/protocols/encoder_comparison.md) leaves the product controls, acceptance rules and historical measurements unchanged.
+
 - The shared AAC and Opus `enc ... run --output` writer requires a new destination so it cannot truncate an input file. Opus comparisons report the full maximum sample error before applying the tolerance.
 
 - `enc opus measure` reports aligned SNR, payload size, PCM16 compression and encode/decode speed with optional packet loss. `enc opus run` also accepts speech settings, frame duration and rate control. Existing commands still default to 20 ms low-delay CELT.

@@ -68,6 +68,7 @@
 - [GTE 实验](video/enc/gte/experiments.md)，以及[研究计划](../../wmedia_h264_enc/RESEARCH.zh.md)
 - [三条产品线的测试协议](video/enc/protocols/tracks_protocol.md)：验收规则
 - [回归素材](video/enc/protocols/regression_inputs.md)、[公开素材](video/enc/protocols/public_inputs.md)和[素材候选](video/enc/protocols/source_shortlist.md)
+- [四款 H.264 软件编码器横评](video/enc/protocols/encoder_comparison.md)，分开看单线程、整机单路、多路并发和预设。
 - [单切片测试](video/enc/protocols/single_slice.md)：排除线程和缓冲影响的对比
 
 ## 管理规则

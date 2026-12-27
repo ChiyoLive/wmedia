@@ -560,7 +560,8 @@ def perform(args):
 ACTIONS = {"screen": "acceptance", "accept": "acceptance", "compare": "compare_builds",
            "sweep": "tracks", "join": "join_quality", "delay": "live_delay",
            "confirm": "confirm", "score": "scorecard", "summary": "report",
-           "headroom": "headroom", "delta": "quality_delta", "rusty": "rusty_tracks"}
+           "headroom": "headroom", "delta": "quality_delta", "rusty": "rusty_tracks",
+           "study": "study", "study-report": "study_report"}
 
 
 def main(argv, prog):
@@ -571,7 +572,7 @@ def main(argv, prog):
             return module.main(rest, f"{prog} {action}", action=action)
         return module.main(rest, f"{prog} {action}")
     parser = argparse.ArgumentParser(prog=prog, description=__doc__, epilog=(
-        "H.264 product runs: screen, accept. Diagnostics: compare, sweep, rusty. "
+        "H.264 product runs: screen, accept. Diagnostics: compare, sweep, rusty, study, study-report. "
         "Stages and archive analysis: join, delay, confirm, score, summary, headroom, delta. "
         "Use ACTION --help for each command."))
     driver.options(parser, quality=True, raw=True, encoded=True)

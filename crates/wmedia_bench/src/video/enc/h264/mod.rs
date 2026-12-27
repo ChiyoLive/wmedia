@@ -277,6 +277,8 @@ impl Run {
             )?;
         }
         let mut elapsed = std::time::Duration::ZERO;
+        // Match the external CLI's verbose frame events in the separate pipe probe.
+        let events = direct.is_some() && std::env::var_os("WMEDIA_PACKET_EVENTS").is_some();
         let mut t = 0;
         let mut last_idr = 0;
         let mut reduced_search = 0u32;
@@ -318,6 +320,9 @@ impl Run {
                 }
                 return Err("unexpected output or drain state".into());
             };
+            if events {
+                eprintln!("packet {t}");
+            }
             reduced_search += u32::from(reduced);
             let pts = packet.timing.pts.ok_or("missing PTS")?;
             let index = submitted

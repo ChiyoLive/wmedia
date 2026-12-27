@@ -33,6 +33,39 @@ Live and Recording write B pictures, so packets arrive in decode order. Pass bot
 
 A test compares short streams of all three modes with stored hashes. Speedups must leave them unchanged. Change them only together with a new quality comparison.
 
+## Choosing a software encoder
+
+The [four-encoder study](../wmedia_bench/research/video/enc/protocols/encoder_comparison.md) compares 28 public 720p and 1080p clips on AMD EPYC 7B13 and Google Axion. Each encoder ran alone on eight virtual CPUs. The [overview chart](../wmedia_h264/README.md#software-encoder-comparison) shows throughput and bitrate at equal VMAF for each task. [Release criteria](../wmedia_bench/research/video/enc/protocols/tracks_protocol.md) are separate.
+
+**WebRTC.** Check the profile and level negotiated by the peer. In ZeroLatency Baseline both wmedia and x264 veryfast with zerolatency met the [frame deadlines](../wmedia_bench/research/video/enc/protocols/encoder_comparison.md#one-session) on all 28 clips on both machines. In High, wmedia ran at 1.03× x264 on EPYC and 1.84× on Axion. On EPYC, x264 delivered on time on 28 clips, OpenH264 on 27 and wmedia on 25. OpenH264 used the least CPU time per High frame there, 9.7 ms against 24.6 for x264 and 33.0 for wmedia.
+
+**Broadcast.** Live and x264 veryfast both used ten frames of lookahead. Including reordering and buffering, the observed maximum wait was 12 later inputs for wmedia and 28 for the x264 CLI. At the timed settings, wmedia used a median 39% of the requested bitrate and x264 used 92%. On the [five clips where all four stayed close to target](../wmedia_bench/research/video/enc/protocols/encoder_comparison.md#rate-control), wmedia ran at 0.91× x264 on EPYC and 1.40× on Axion.
+
+**File export.** These are paired medians against x264 medium on the 25 clips where all five configurations reached VMAF 90 ±1. Higher speed shortens the export. Lower bitrate reduces file size. The [full results](../wmedia_bench/research/video/enc/protocols/encoder_comparison.md#exports-near-vmaf-90) include absolute speeds, memory, the measured quality band and [exceptions](../wmedia_bench/research/video/enc/protocols/encoder_comparison.md#exceptions).
+
+| Recording configuration | Matches | EPYC speed | EPYC bitrate | Axion speed | Axion bitrate |
+|---|---:|---:|---:|---:|---:|
+| wmedia | 27/28 | 1.17× | 0.95× | 1.83× | 0.95× |
+| x264 medium | 28/28 | 1.00× | 1.00× | 1.00× | 1.00× |
+| OpenH264 high complexity | 28/28 | 2.84× | 1.66× | 2.56× | 1.66× |
+| rusty_h264 Fast, adaptive B pictures | 26/28 | 0.63× | 1.40× | 0.33× | 1.41× |
+| rusty_h264 Fast, parallel GOPs | 28/28 | 1.20× | 1.40× | 0.73× | 1.41× |
+
+**Worker count.** The streaming API of rusty_h264 uses one encoder thread. Under the [one-worker I/P control](../wmedia_bench/research/video/enc/protocols/encoder_comparison.md#one-worker) at High QP 34, wmedia ran at 0.98× rusty_h264 Fast on EPYC and 2.19× on Axion. With ABR it ran at 3.97× and 5.08× while producing 0.47× the bitrate on both. For server sizing see the [concurrent sessions](../wmedia_bench/research/video/enc/protocols/encoder_comparison.md#concurrent-streams) and [per-clip data](../wmedia_bench/research/video/enc/protocols/encoder_comparison.csv).
+
+On [Apple M1](../wmedia_bench/research/video/enc/protocols/encoder_comparison.md#apple-m1-supplement) we repeated the four tasks on eight of the same clips. At VMAF 90 ±1, wmedia ran at 1.95× x264 medium and used 0.95× the bitrate. See the supplement for the other encoders and a comparison of all three machines on those eight works.
+
+### Integration and controls
+
+| Encoder | Integration and controls | Parallelism exercised | Declared code license |
+|---|---|---|---|
+| wmedia, `mac-dev4` | Rust, optional Rayon. [`request_idr` and `set_bitrate`](src/lib.rs) take effect on accepted input | Slices, plus a picture pipeline for Live and Recording | [Apache-2.0 AND BSD-2-Clause](Cargo.toml) |
+| x264 r3222 | External CLI. `--qpfile` and `--zones` schedule frame types and rate changes | Sliced threads with zerolatency, frame threads with lookahead | GPL-2.0-or-later as reported by `x264 --version` |
+| [OpenH264 2.7.0](https://github.com/cisco/openh264/releases/tag/v2.7.0) | C/C++, [`ForceIntraFrame`](https://github.com/cisco/openh264/blob/v2.7.0/codec/api/wels/codec_api.h#L323) and [`ENCODER_OPTION_BITRATE`](https://github.com/cisco/openh264/blob/v2.7.0/codec/api/wels/codec_app_def.h#L112) | Fixed slices, automatic worker count | [BSD-2-Clause](https://github.com/cisco/openh264/blob/v2.7.0/LICENSE) |
+| [rusty_h264 1.0.0](https://github.com/Remade-With-Rust/rusty_h264/tree/1561cf1be16e1c1724995518f817f2832894ff11) | Rust, default SIMD feature. [`request_keyframe`](https://github.com/Remade-With-Rust/rusty_h264/blob/1561cf1be16e1c1724995518f817f2832894ff11/crates/rusty_h264-encoder/src/lib.rs#L1023) and a configured bitrate | Serial immediate output, separate whole-clip paths with adaptive B pictures or parallel GOPs | [BSD-2-Clause](https://github.com/Remade-With-Rust/rusty_h264/blob/1561cf1be16e1c1724995518f817f2832894ff11/Cargo.toml) |
+
+These are the interfaces and builds used for comparison. The benchmark does not exercise live control changes or establish patent coverage. All reference encoders run in separate processes.
+
 ## Buffering and lookahead
 
 `EncodingMode::ZeroLatency` returns every packet at once. `Live` inspects ten future pictures and `Recording` forty. Provide at least 11 or 41 input pool slots respectively. A successful submission retains one frame until its packet is returned. Query `in_flight()` for the current count. When full, drain before retrying. Call `finish` and receive up to `Output::End` even for a short clip.
