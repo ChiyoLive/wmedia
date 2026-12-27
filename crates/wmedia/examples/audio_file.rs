@@ -2,8 +2,8 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use wmedia::audio_file::FileDecoder;
-use wmedia::core::{Audio, Bytes, Output, Rounding, Session, SubmitError, TimeBase, Timestamp};
-use wmedia::format::demux::{Event, MediaReader, SeekState, Step, TrackKind};
+use wmedia::core::{Audio, Bytes, Output, Rounding, Session, SubmitError, Timestamp};
+use wmedia::format::demux::{Description, Event, MediaReader, SeekState, Step, TrackKind};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -61,7 +61,9 @@ impl Host {
                     }
                     played.drain(d, false)?;
                 }
-                Event::Unsupported { track, reason } if track == id => return Err(reason.into()),
+                Event::Unsupported { track, reason } if track == id => {
+                    return Err(format!("track {track} unsupported ({reason})").into());
+                }
                 Event::Discontinuity { track } if track.is_none_or(|t| t == id) => {
                     return Err("reset after discontinuity".into());
                 }
@@ -141,29 +143,40 @@ fn main() -> Result<()> {
         info.format, info.start, info.duration, info.seek
     );
     for t in &info.tracks {
-        let codec = t.track().map(|t| match &t.stream {
-            wmedia::core::AnyStream::Audio(s) => s.codec.codec.0,
-            wmedia::core::AnyStream::Video(s) => s.codec.codec.0,
-        });
+        let tag = t.codec_tag.map(|tag| tag.to_string()).unwrap_or_default();
         println!(
-            "track {} {:?} {:?} {:?} {:?}",
-            t.id, t.kind, codec, t.codec_tag, t.duration
+            "track {} {:?} {} start {:?}, length {:?}",
+            t.id, t.kind, tag, t.start, t.duration
         );
+        match &t.description {
+            Description::Known(track) => {
+                if let wmedia::core::AnyStream::Audio(s) = &track.stream {
+                    println!(
+                        "  {} {:?} clock {:?} presentation {:?}",
+                        s.codec.codec.0, s.media, s.time_base, track.presentation
+                    );
+                }
+            }
+            Description::Unsupported(why) => println!("  unsupported ({why})"),
+            Description::Pending => println!("  awaiting configuration"),
+        }
     }
     let id = info
         .tracks
         .iter()
         .find(|t| {
             t.kind == TrackKind::Audio
-                && selected.is_none_or(|id| t.id == id)
-                && t.track().is_some()
+                && selected.map_or_else(|| t.track().is_some(), |id| t.id == id)
         })
         .ok_or("no readable audio track")?
         .id;
-    let start = info.start;
+    let start = info.start; // Convert to the actual output sample clock after the first pass.
     let first = host.play(id, None)?;
     println!("sequential {} frames at {:?}", first.frames, first.first);
-    let clock = TimeBase::from_sample_rate(first.media.ok_or("empty audio")?.sample_rate);
+    let clock = first
+        .first
+        .ok_or("missing first audio timestamp")?
+        .time_base;
     let origin = start.unwrap_or(Timestamp {
         ticks: 0,
         time_base: clock,

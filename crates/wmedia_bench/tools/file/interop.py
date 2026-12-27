@@ -368,6 +368,7 @@ class Suite:
         ogg = (self.tmp / "opus.ogg").read_bytes()
         unindexed = (self.tmp / "unindexed.mp3").read_bytes()
         for name, data, error, prefix in (
+                ("wave-signature", wave[:3], "Truncated", False),
                 ("wave-short", wave[:11], "Truncated", False),
                 ("wave-end", wave[:-1], "Truncated", False),
                 ("wave-forged", wave[:16] + b"\xff" * 4 + wave[20:], "Invalid", False),
@@ -389,7 +390,7 @@ class Suite:
         ffmpeg("-i", aac, "-map", "0:a", "-map", "0:a", "-c:a:0", "alac", "-c:a:1", "copy",
                "-movie_timescale", RATE, movie)
         probe = bench.run(self.binary, movie, phase="probe")
-        require("Mp4([97, 108, 97, 99])" in probe["track_1"], "missing ALAC fourcc")
+        require(probe["track_1"] == "Audio,unsupported,alac" and "MP4 audio" in probe["unsupported_1"], "missing ALAC fourcc")
         require(probe["audio_tracks"] == "2" and probe["audio_0"] == "1,unsupported"
                 and probe["audio_1"] == "2,aac", f"missing sound track: {probe}")
         self.fails("bad-alac", movie, "MP4 audio sample entry")

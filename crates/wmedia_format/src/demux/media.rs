@@ -107,6 +107,15 @@ pub enum CodecTag {
     Wave(u16),
 }
 
+impl std::fmt::Display for CodecTag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mp4(bytes) => write!(f, "{}", bytes.escape_ascii()),
+            Self::Wave(tag) => write!(f, "0x{tag:04x}"),
+        }
+    }
+}
+
 /// What a track carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackKind {

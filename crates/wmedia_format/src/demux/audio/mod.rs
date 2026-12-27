@@ -15,6 +15,14 @@ use wmedia_core::{
 };
 
 pub(super) fn recognize(data: &[u8]) -> Result<Option<Box<dyn Container + Send + Sync>>> {
+    if !data.is_empty()
+        && data.len() < 4
+        && [b"OggS".as_slice(), b"fLaC", b"RIFF", b"ID3"]
+            .iter()
+            .any(|magic| magic.starts_with(data))
+    {
+        return Err(Error::Truncated);
+    }
     if data.starts_with(b"OggS") {
         return Ok(Some(Box::<ogg::Ogg>::default()));
     }

@@ -1,10 +1,10 @@
 # wmedia_format
 
-Read MP4, fragmented MP4, QuickTime MOV, Matroska, WebM, MPEG-TS and FLV. Record fragmented MP4, flat MP4 and FLV. The caller owns IO, scheduling and backpressure. An interrupted flat MP4 can be [recovered](#recover-a-flat-mp4) from a journal.
+Read MP4, fragmented MP4, QuickTime MOV, Matroska, WebM, MPEG-TS, FLV, RIFF/WAVE, native FLAC, MP3 and single-stream Ogg. Record fragmented MP4, flat MP4 and FLV. The caller owns IO, scheduling and backpressure. An interrupted flat MP4 can be [recovered](#recover-a-flat-mp4) from a journal.
 
 ## Open a file
 
-`MediaReader` recognizes a file by its content, tells what is in it, and seeks. It needs the size of the file and asks for the ranges it wants, so nothing is loaded that is not used.
+`MediaReader` recognizes a file by its content, tells what is in it, and seeks. Supply the file size and a byte window covering each requested range. A probe can stop after the first `Event::Info` without creating a decoder.
 
 ```rust
 use std::{ops::Range, time::Duration};
@@ -55,7 +55,7 @@ fn play(
 - **Tracks.** `MediaInfo::tracks` lists all of them. One that cannot be read has `Description::Unsupported` with the reason, and the others stay usable. Name, language, enabled and default flag, group, first time, duration, rotation and frame rate are `None` where the file does not tell them. `TrackInfo::track` has the codec, size, sample rate, channels and `presentation`, the valid range in ticks of the track.
 - **Duration.** `Length::precision` says whether it comes from the samples (`Exact`), from a field of the file (`Declared`), or was calculated (`Estimated`). It counts from `MediaInfo::start`, the first valid time on the clock of the packets.
 - **Seek.** `seek` works while `MediaInfo::seek` is `Ready`. Going to the start always works, so any file can be looped. With `NeedsScan` the file has no index, and `scan` makes one if the application asks for it. The new `Event::Info` also brings the exact duration.
-- **Reads.** Each request is the least that is needed next, which in MP4 can be one sample. From a disk or network read at least 256 KiB from its start on, up to the end of the file. The media information of a flat MP4 needs its whole index at once, and other files need at most a few megabytes.
+- **Reads.** A request can be one MP4 sample or a 64 KiB read-ahead window. From a disk or network read at least 256 KiB from its start on, up to the end of the file. The media information of an MP4 needs its whole movie index at once, including embedded metadata such as cover art. The reader skips image decoding. Use `MediaReader::with_mp4` and a host window limit for large indexes.
 - **After a seek** all tracks are announced again. A picture track starts with the last random access picture at or before the time, and sound with what its decoder needs before that picture: one extra AAC unit, two for possible SBR, 200 ms for packetized Opus. With `he-aac`, MP4 and fMP4 start AAC tracks with declared SBR or core rates up to 24 kHz at the beginning to recover infrequent in-band extension headers. This can take time proportional to the target position. Reset the decoders, decode everything, and leave out what ends before the wanted time. A track that has ended by then delivers nothing. `presentation` and `discard_padding_ns` stay in force, also in a loop.
 
 | File | Duration | Index |
@@ -70,7 +70,7 @@ fn play(
 | FLV | `Estimated` from the last tags, otherwise `Declared` by `onMetaData`, `Exact` after a scan | The keyframe table in `onMetaData` if its last place is right, otherwise a scan that reads the header of each tag |
 | MPEG-TS | Always `Estimated` from the times at both ends | None. A seek halves the file until it is near the time, and then goes back to a key picture |
 
-For [audio playback](../wmedia_audio_file/README.md) select one ID. `TrackInfo::codec_tag` preserves the MP4 sample entry FourCC or WAVE format tag even for an unsupported codec. In flat MP4 the audio span intersects the edit with the sample table. The original mapped edit stays on `Track`. WAVE reads one PCM track in blocks of up to 1,024 frames, skipping unknown chunks and their pad bytes by offset (65,536 chunks maximum). WAVE is available through `MediaReader` only. RF64, AIFF and Monkey's Audio return `Unsupported`.
+For [audio playback](../wmedia_audio_file/README.md) select one ID. `TrackInfo::codec_tag` preserves the MP4 sample entry FourCC or WAVE format tag even for an unsupported codec. Display the tag alongside `Description::Unsupported` to show the actual FourCC (such as `alac`) or hexadecimal WAVE tag. A partial signature of WAVE, Ogg, FLAC or ID3 returns `Error::Truncated`. An empty file or unrecognized data returns `Error::Unsupported`. In flat MP4 the audio span intersects the edit with the sample table. The original mapped edit stays on `Track`. WAVE reads one PCM track in blocks of up to 1,024 frames, skipping unknown chunks and their pad bytes by offset (65,536 chunks maximum). WAVE is available through `MediaReader` only. RF64, AIFF and Monkey's Audio return `Unsupported`.
 
 Single-stream Ogg checks page sequence, continuation flags, serial and CRC before delivery. [RFC 3533](https://www.rfc-editor.org/rfc/rfc3533.html) pages are bounded by 65,307 bytes. The probe reads headers and the first completed audio page plus at most that much at the end for the final granule. A compressed packet may span pages (1 MiB maximum). Comment bodies are discarded while reading their pages (16 MiB packet limit). An explicit scan reads the stream, keeping up to 65,536 page anchors. Multiplexed or chained streams are unsupported. For [Opus](https://www.rfc-editor.org/rfc/rfc7845.html) use 48 kHz timestamps and the supplied presentation bounds.
 

@@ -34,7 +34,7 @@ use wmedia_core::{AnyPacket, AnyStream, Bytes, Packet, PacketFlags, PacketTiming
 #[derive(Debug, Clone)]
 pub struct Track {
     /// MP4 track ID, Matroska TrackNumber, MPEG-TS elementary PID
-    /// or FLV track number (1 for video, 2 for audio).
+    /// or FLV track number (1 for video, 2 for audio). Single-track audio files use 1.
     pub id: u32,
     /// The same snapshot that the following packets carry.
     pub stream: AnyStream,

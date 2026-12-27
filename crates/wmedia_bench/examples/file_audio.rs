@@ -11,7 +11,7 @@ use wmedia_audio_file::FileDecoder;
 use wmedia_core::{
     AnyStream, Audio, Bytes, Output, PcmBlock, Session, SubmitError, TimeBase, Timestamp,
 };
-use wmedia_format::demux::{Event, MediaReader, SeekState, Step, TrackKind};
+use wmedia_format::demux::{Description, Error, Event, MediaReader, SeekState, Step, TrackKind};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -161,7 +161,9 @@ impl Host {
                 Event::Discontinuity { track } if track.is_none_or(|v| v == id) => {
                     return Err("discontinuous stream".into());
                 }
-                Event::Unsupported { track, reason } if track == id => return Err(reason.into()),
+                Event::Unsupported { track, reason } if track == id => {
+                    return Err(Error::Unsupported(reason).into());
+                }
                 _ => {}
             }
         }
@@ -282,15 +284,27 @@ fn run(args: Args) -> Result<()> {
             .map_or_else(|| "unknown".into(), |s| s.ticks.to_string()),
         info.tracks.len()
     );
+    println!("duration={:?}", info.duration);
     let mut n = 0;
     let mut chosen = None;
     for t in &info.tracks {
         let codec = match t.track().map(|t| &t.stream) {
             Some(AnyStream::Audio(s)) => s.codec.codec.0,
             Some(AnyStream::Video(s)) => s.codec.codec.0,
+            None if matches!(t.description, Description::Pending) => "pending",
             None => "unsupported",
         };
-        println!("track_{}={:?},{codec},{:?}", t.id, t.kind, t.codec_tag);
+        let tag = t.codec_tag.map(|tag| tag.to_string()).unwrap_or_default();
+        println!("track_{}={:?},{codec},{tag}", t.id, t.kind);
+        if let Description::Unsupported(reason) = t.description {
+            println!("unsupported_{}={reason}", t.id);
+        }
+        if let Some(wmedia_core::AnyStream::Audio(s)) = t.track().map(|t| &t.stream) {
+            println!(
+                "declared_{}={},{},{:?}",
+                t.id, s.media.sample_rate, s.media.channels, s.time_base
+            );
+        }
         if t.kind == TrackKind::Audio {
             println!("audio_{n}={},{codec}", t.id);
             n += 1;
