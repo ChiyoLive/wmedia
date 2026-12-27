@@ -591,3 +591,199 @@ fn damaged_packets_never_stop_the_session() {
     }
     assert!(refused > 100 && accepted > 1000);
 }
+
+#[test]
+fn losses_drain_in_order_and_end_is_terminal() {
+    let stream = described(OpusHead::new(2).unwrap(), samples());
+    let mut d = OpusDecoder::new(stream.media).unwrap();
+    let silence = |pts| packet(&stream, &[0xfc, 0xff, 0xfe], Some(pts));
+    d.send(silence(-960)).unwrap();
+    d.lost(480_000).unwrap();
+    assert!(matches!(
+        d.send(silence(480_000)),
+        Err(SubmitError::Full(_))
+    ));
+    let Output::Ready(first) = d.receive().unwrap() else {
+        panic!()
+    };
+    assert_eq!(first.pts.unwrap().ticks, -960);
+    // A bad size table must leave the loss and the preceding clock intact.
+    let bad = packet(&stream, &[0xfe, 252], Some(4));
+    assert!(
+        matches!(d.send(bad), Err(SubmitError::Failed(p, Error::Damaged)) if p.data[..] == [0xfe, 252])
+    );
+    d.send(silence(480_000)).unwrap();
+    d.lost(120).unwrap();
+    d.finish().unwrap();
+    d.finish().unwrap();
+    assert_eq!(d.lost(120), Err(Error::Finished));
+    let mut at = 0;
+    let mut count = 0;
+    while let Output::Ready(block) = d.receive().unwrap() {
+        assert!(block.frames() <= 5760);
+        assert_eq!(block.pts.unwrap().ticks, at);
+        at += block.frames() as i64;
+        count += 1;
+    }
+    assert_eq!((at, count), (481_080, 86));
+    assert!(matches!(d.receive(), Ok(Output::End)));
+    assert_eq!(d.lost(120), Err(Error::Finished));
+    assert!(matches!(d.receive(), Ok(Output::End)));
+    d.reset().unwrap();
+    // The largest representable loss must take constant space, even with
+    // a following packet. Reset before draining the other 24 hours.
+    let max = u32::MAX / 120 * 120;
+    d.lost(max).unwrap();
+    assert_eq!(d.lost(120), Err(Error::Range));
+    d.send(silence(i64::from(max))).unwrap();
+    assert!(matches!(d.receive(), Ok(Output::Ready(b)) if b.frames() == 5760));
+    d.reset().unwrap();
+    assert!(matches!(d.receive(), Ok(Output::NeedInput)));
+}
+
+#[test]
+fn a_large_block_keeps_backpressure_until_its_last_complete_frame() {
+    let format = media(48_000, 2);
+    let mut e = OpusEncoder::new(format, 96_000).unwrap();
+    let pcm = music(2, FRAME * 101 + 63);
+    let block = PcmBlock::from_interleaved(format, &pcm).unwrap();
+    e.send(block.clone()).unwrap();
+    let mut out = Vec::new();
+    while let Output::Ready(p) = e.receive().unwrap() {
+        out.push(p);
+        if out.len() < 101 {
+            assert!(
+                matches!(e.send(block.clone()), Err(SubmitError::Full(b)) if b.frames() == block.frames())
+            );
+        }
+    }
+    assert_eq!(out.len(), 101);
+    e.finish().unwrap();
+    let Output::Ready(last) = e.receive().unwrap() else {
+        panic!()
+    };
+    out.push(last);
+    assert!(matches!(e.receive(), Ok(Output::End)));
+    e.reset().unwrap();
+    let chunks = encode(&mut e, &pcm, 431);
+    assert!(
+        chunks
+            .iter()
+            .map(|p| &p.data)
+            .eq(out.iter().map(|p| &p.data))
+    );
+}
+
+// Scalar libopus 1.6.1 (no intrinsics), two synthetic pulse packets per
+// configuration. VOIP 20k with 20% loss, VOIP 32k full band, low delay 64k.
+// Compare every eighth of a frame on both sides, in signed 16-bit units.
+#[test]
+fn external_packets_are_decoded_in_sequence() {
+    let mut d = OpusDecoder::new(media(48_000, 1)).unwrap();
+    for (mode, channels, index, fec, _range, bytes, checkpoints) in [
+        (
+            Mode::Silk,
+            1,
+            0,
+            false,
+            0x00ac03b2_u32,
+            &[
+                40, 131, 15, 222, 155, 10, 45, 183, 104, 153, 228, 232, 59, 120, 71, 131, 184, 149,
+                248, 20, 54, 36, 11, 135, 209, 17, 116, 124, 151, 45, 54,
+            ][..],
+            &[46, -205, -2938, 404, 293, 2322, -550, -245][..],
+        ),
+        (
+            Mode::Silk,
+            1,
+            1,
+            true,
+            0x0a501344,
+            &[
+                40, 196, 85, 94, 155, 10, 45, 183, 33, 70, 188, 67, 111, 61, 61, 54, 60, 74, 190,
+                47, 141, 170, 61, 27, 228, 31, 67, 45, 221, 114, 79, 158, 87, 123, 163, 148, 89,
+                168,
+            ][..],
+            &[-3300, -113, 742, 1810, 310, 2748, -1363, -330][..],
+        ),
+        (
+            Mode::Hybrid,
+            1,
+            0,
+            false,
+            0x11611800,
+            &[
+                120, 130, 225, 10, 253, 88, 81, 171, 247, 78, 108, 1, 239, 96, 53, 152, 124, 240,
+                47, 204, 41, 225, 180, 66, 88, 214, 77, 118, 151, 69, 76, 146, 89, 229, 146, 56,
+                167, 147, 224, 229, 17, 77, 80, 21, 81, 103, 62, 156, 23, 187, 208, 68, 255, 185,
+                242, 118, 176, 108, 47, 57, 132, 124,
+            ][..],
+            &[-23, 239, -2908, 518, 320, 2909, 94, -507][..],
+        ),
+        (
+            Mode::Hybrid,
+            1,
+            1,
+            false,
+            0x00aa2600,
+            &[
+                120, 167, 93, 250, 176, 190, 65, 202, 110, 188, 245, 12, 172, 33, 161, 76, 40, 145,
+                18, 252, 185, 63, 38, 24, 193, 150, 188, 81, 194, 115, 197, 93, 190, 59, 30, 35,
+                91, 100, 59, 28, 240, 98, 255, 9, 98, 35, 156, 175, 150, 49, 253, 253, 157, 38,
+                195, 39, 235, 192, 168,
+            ][..],
+            &[-3304, -398, 860, 1496, 362, 2930, -1150, -207][..],
+        ),
+        (
+            Mode::Celt,
+            2,
+            0,
+            false,
+            0x00b12f8a,
+            &[
+                228, 112, 60, 40, 132, 239, 40, 81, 245, 171, 214, 173, 147, 45, 8, 125, 183, 129,
+                236, 57, 122, 167, 131, 240, 238,
+            ][..],
+            &[
+                -33, 19, -48, 96, 241, -298, 421, 81, -396, 551, -738, 266, 733, -582, 776, 270,
+            ][..],
+        ),
+        (
+            Mode::Celt,
+            2,
+            1,
+            false,
+            0x5cdca740,
+            &[
+                228, 159, 190, 61, 11, 195, 193, 14, 68, 16, 209, 133, 102, 29, 254, 230, 201, 142,
+                192, 137, 29, 176, 118,
+            ][..],
+            &[
+                4835, 3396, -892, -2871, -3638, -1490, 1284, 2104, 1986, 467, -1696, -1453, -881,
+                42, 1422, 795,
+            ][..],
+        ),
+    ] {
+        let view = wmedia_opus::OpusPacket::parse(bytes).unwrap();
+        assert_eq!((view.info().mode, view.has_fec()), (mode, fec));
+        let head = OpusHead::new(channels).unwrap();
+        if index == 0 {
+            d = OpusDecoder::new(head.media()).unwrap();
+        }
+        d.send(packet(&described(head, samples()), bytes, None))
+            .unwrap();
+        let Output::Ready(b) = d.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(b.frames(), view.info().samples() as usize);
+        for (i, &expected) in checkpoints.iter().enumerate() {
+            let c = i % channels as usize;
+            let at = b.frames() * (i / channels as usize + 1) / 8 - 1;
+            let value = b.channel(c).unwrap()[at] * 32768.;
+            assert!(
+                (value - expected as f32).abs() <= 1.,
+                "{mode:?} frame {index}, {at}: {value} vs {expected}"
+            );
+        }
+    }
+}

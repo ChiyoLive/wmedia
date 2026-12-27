@@ -3,9 +3,11 @@
 
 mod decoder;
 mod encoder;
+mod packet;
 
 pub use decoder::OpusDecoder;
 pub use encoder::{OpusEncoder, PRIMING};
+pub use packet::{Bandwidth, OpusPacket};
 
 use std::num::NonZeroU32;
 use wmedia_core::{Audio, Bytes, Codec, CodecId, FramingId};
@@ -41,6 +43,8 @@ pub enum Error {
     Timestamp,
     /// The packet cannot be decoded. The session continues.
     Damaged,
+    /// Input was closed by `finish`. Call `reset` before sending more.
+    Finished,
     /// The codec library failed.
     Codec(&'static str),
 }
@@ -55,6 +59,7 @@ impl std::fmt::Display for Error {
             Self::Discontinuity => f.write_str("audio does not continue the previous block"),
             Self::Timestamp => f.write_str("timestamp out of range"),
             Self::Damaged => f.write_str("damaged Opus packet"),
+            Self::Finished => f.write_str("Opus input is closed"),
             Self::Codec(reason) => write!(f, "Opus codec failed: {reason}"),
         }
     }

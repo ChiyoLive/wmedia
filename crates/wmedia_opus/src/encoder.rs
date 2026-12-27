@@ -26,8 +26,9 @@ pub struct OpusEncoder {
     stream: Arc<StreamDesc<Audio>>,
     bitrate: u32,
     codec: rusty_opus::OpusEncoder,
-    // Interleaved input that no packet has yet.
+    // One interleaved frame and a cursor into the caller’s remaining samples.
     pcm: Vec<f32>,
+    remainder: Option<(PcmBlock, usize)>,
     // Position of the first input sample and the samples accepted since.
     origin: Option<i64>,
     accepted: u64,
@@ -60,7 +61,8 @@ impl OpusEncoder {
             stream: StreamDesc::for_codec::<Opus>(&head, TimeBase::from_sample_rate(RATE)),
             bitrate,
             codec: open(stereo, bitrate)?,
-            pcm: Vec::new(),
+            pcm: Vec::with_capacity(FRAME * media.channels.get() as usize),
+            remainder: None,
             origin: None,
             accepted: 0,
             packets: 0,
@@ -76,6 +78,26 @@ impl OpusEncoder {
     /// Values in the input of one packet.
     fn need(&self) -> usize {
         FRAME * self.stream.media.channels.get() as usize
+    }
+
+    fn fill(&mut self, block: PcmBlock, start: usize) {
+        let channels = block.media().channels.get() as usize;
+        let end = block
+            .frames()
+            .min(start + (self.need() - self.pcm.len()) / channels);
+        let limit = |x: &f32| if x.is_nan() { 0. } else { x.clamp(-8., 8.) };
+        let left = &block.channel(0).unwrap_or_default()[start..end];
+        match block.channel(1) {
+            Some(right) => self.pcm.extend(
+                left.iter()
+                    .zip(&right[start..end])
+                    .flat_map(|(l, r)| [limit(l), limit(r)]),
+            ),
+            None => self.pcm.extend(left.iter().map(limit)),
+        }
+        if end < block.frames() {
+            self.remainder = Some((block, end));
+        }
     }
 
     /// The position of the first sample ever, or that of this block.
@@ -135,6 +157,7 @@ impl Session for OpusEncoder {
     fn reset(&mut self) -> Result<(), Error> {
         self.codec = open(self.stream.media.channels.get() == 2, self.bitrate)?;
         self.pcm.clear();
+        self.remainder = None;
         self.origin = None;
         self.accepted = 0;
         self.packets = 0;
@@ -169,18 +192,16 @@ impl Encoder for OpusEncoder {
         if block.frames() == 0 {
             return Ok(());
         }
+        let Some(accepted) = self
+            .accepted
+            .checked_add(block.frames() as u64)
+            .filter(|&n| n < 1 << 62)
+        else {
+            return Err(SubmitError::Failed(block, Error::Timestamp));
+        };
         self.origin.get_or_insert(start);
-        self.accepted += block.frames() as u64;
-        let limit = |x: &f32| if x.is_nan() { 0. } else { x.clamp(-8., 8.) };
-        let left = block.channel(0).unwrap_or_default();
-        match block.channel(1) {
-            Some(right) => self.pcm.extend(
-                left.iter()
-                    .zip(right)
-                    .flat_map(|(l, r)| [limit(l), limit(r)]),
-            ),
-            None => self.pcm.extend(left.iter().map(limit)),
-        }
+        self.accepted = accepted;
+        self.fill(block, 0);
         Ok(())
     }
 
@@ -202,8 +223,11 @@ impl Encoder for OpusEncoder {
         }
         let mut data = vec![0; MAX_BYTES];
         let written = self.codec.encode(&self.pcm[..need], FRAME, &mut data);
-        self.pcm.drain(..need);
         let length = written.map_err(|_| Error::Codec("cannot encode a packet"))?;
+        self.pcm.clear();
+        if let Some((block, at)) = self.remainder.take() {
+            self.fill(block, at);
+        }
         data.truncate(length);
         let pts = self.origin.unwrap_or(0) + self.packets as i64 * FRAME as i64;
         let pts = Some(pts - i64::from(PRIMING));

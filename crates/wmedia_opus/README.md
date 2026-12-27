@@ -35,6 +35,7 @@ encoder.finish()?;
 - **Output.** Packets of 20 ms without a container. `encoder.stream()` describes them with an `OpusHead`. For RTP, send the packet bytes as the payload.
 - **Bitrate.** The rate is nearly constant, about 0.4 kbit/s above the target. Difficult passages get hardly more. A hard start can exceed the target by up to a fifth for a second.
 - **Time.** A packet's position is that of the samples that a decoder returns for it. The first one starts 120 samples before the input, which is also the `pre_skip` of the description. After `finish`, the last packet reaches up to 959 samples beyond the input. Neither is marked in the packets.
+- **Buffering.** The encoder keeps at most one partial frame plus the unconsumed part of the submitted block. Drain complete packets before sending more.
 - **Gaps.** Blocks must follow one another. A block with a position that does not match returns `Error::Discontinuity` and is handed back. Send silence, or drain and reset the session.
 
 Lower bitrates would switch to the speech part of the codec, which has a different delay. They are refused, and so are settings such as redundancy against packet loss.
@@ -44,10 +45,10 @@ Lower bitrates would switch to the speech part of the codec, which has a differe
 - **Streams.** All modes, bandwidths and frame lengths from 2.5 to 120 ms, with one or two channels. Surround streams are not supported. The stereo output matches the [RFC 8251 test vectors](../wmedia_bench/README.md#follow-the-opus-codec).
 - **Output.** You choose mono or stereo at 48 kHz, whatever the stream has. A block has the position of its packet, rounded to a sample. The first `pre_skip` samples of a stream are not removed. The gain of the description is applied.
 - **Without a header.** In RTP nothing describes the stream. Create the description with `OpusHead::new(2)`. Packets with one channel also work.
-- **Missing packets.** Call `lost` with the missing samples, then send the next packet if you already have it. If that one is speech with a copy of the lost sound, the copy is used. It covers one frame, and what was lost before it is concealed. Otherwise the sound continues and fades to a soft noise, which does not stop by itself. After a loss of more than about 100 ms, play silence instead. If the next packet is not there yet, `receive` fills the gap at once.
+- **Missing packets.** Call `lost` with the missing samples, then send the next packet if you already have it. If that one is speech with a copy of the lost sound, the copy is used. It covers one frame, and what was lost before it is concealed. Otherwise the sound continues and fades to a soft noise, which does not stop by itself. After a loss of more than about 100 ms, play silence instead. With no following packet, `receive` starts concealing immediately. Each call fills at most 120 ms. A long gap costs one counter and at most one following packet. `finish` closes both `send` and `lost`. Drain to `End` and call `reset` to start again.
 - **Damaged packets.** `send` hands back what cannot be decoded with `Error::Damaged`. Report it with `lost` and continue. Opus has no checksum, so most damage goes unnoticed and can be loud. Rely on that of the transport.
 
-`PacketInfo` reads the mode, channels and length of a packet without decoding it.
+`PacketInfo::read` reads only the mode, channels and duration. `OpusPacket::parse` also validates all frame boundaries and padding. It lends the compressed frames and reports the bandwidth and whether the first frame signals in-band FEC.
 
 ## The library behind it
 
