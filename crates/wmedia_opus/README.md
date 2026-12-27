@@ -1,65 +1,96 @@
 # wmedia_opus
 
-Opus stream descriptions, an encoder and a decoder with the session interface of `wmedia_core`. There is no platform code and no IO. The codec itself is [rusty-opus](https://github.com/Remade-With-Rust/rusty-opus), which is written in Rust and needs no C compiler. None of its types appear here.
+Opus packets and synchronous encoder and decoder sessions for [wmedia_core](../wmedia_core/README.md). The codec is maintained here in safe Rust. It has no platform code, C library, worker thread or file I/O. The default `codec` feature enables both sessions. With `default-features = false` you still get stream descriptions, packet inspection and reframing.
+
+## A voice call
 
 ```rust
+# #[cfg(feature = "codec")]
+# {
 use wmedia_core::{Audio, Decoder, Encoder, Output, PcmBlock, Session};
-use wmedia_opus::{OpusDecoder, OpusEncoder, PRIMING};
+use wmedia_opus::{Fec, OpusDecoder, OpusEncoder, OpusEncoderConfig};
 
 let format = Audio {
     sample_rate: 48_000.try_into()?,
-    channels: 2.try_into()?,
+    channels: 1.try_into()?,
 };
-let mut encoder = OpusEncoder::new(format, 96_000)?;
+let mut config = OpusEncoderConfig::voice(24_000);
+config.fec = Fec::On;
+config.packet_loss_percent = 10;
+config.dtx = true;
+config.max_packet_bytes = Some(1_200);
+let mut encoder = OpusEncoder::with_config(format, config)?;
 let mut decoder = OpusDecoder::new(format)?;
-// One second, interleaved left and right. Any block length works.
-for block in vec![0f32; 48_000 * 2].chunks(960) {
-    encoder.send(PcmBlock::from_interleaved(format, block).unwrap()).unwrap();
-    while let Output::Ready(packet) = encoder.receive()? {
-        decoder.send(packet).unwrap();
-        let Output::Ready(sound) = decoder.receive()? else {
-            panic!("each packet gives one block")
-        };
-        assert_eq!(sound.frames(), 960);
-        // Drop what comes before the input.
-        assert!(sound.pts.unwrap().ticks >= -i64::from(PRIMING));
-    }
+assert_eq!(encoder.lookahead(), 312);
+
+// Two 10 ms capture blocks supply a 20 ms packet.
+for _ in 0..2 {
+    let block = PcmBlock::from_interleaved(format, &[0.; 480]).unwrap();
+    encoder.send(block).unwrap();
 }
+let Output::Ready(packet) = encoder.receive()? else { panic!() };
+assert_eq!(packet.timing.pts, Some(-312));
+assert_eq!(packet.timing.duration, Some(960));
+decoder.send(packet).unwrap();
+let Output::Ready(block) = decoder.receive()? else { panic!() };
+assert_eq!(block.frames(), 960);
+assert_eq!(decoder.final_range(), encoder.final_range());
+
+// Apply feedback without resetting the clock or the prediction history.
+encoder.set_bitrate(32_000)?;
+encoder.set_packet_loss_percent(5)?;
 encoder.finish()?;
+while let Output::Ready(packet) = encoder.receive()? {
+    decoder.send(packet).unwrap();
+    while let Output::Ready(_block) = decoder.receive()? {}
+}
+decoder.finish()?;
+assert!(matches!(decoder.receive()?, Output::End));
+# }
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-## Encode
+## Choose an encoder
 
-- **Formats.** 48 kHz, mono and stereo, 64 to 510 kbit/s in total. Input is 32-bit float with full scale at ±1.0. Resample other rates first.
-- **Output.** Packets of 20 ms without a container. `encoder.stream()` describes them with an `OpusHead`. For RTP, send the packet bytes as the payload.
-- **Bitrate.** The rate is nearly constant, about 0.4 kbit/s above the target. Difficult passages get hardly more. A hard start can exceed the target by up to a fifth for a second.
-- **Time.** A packet's position is that of the samples that a decoder returns for it. The first one starts 120 samples before the input, which is also the `pre_skip` of the description. After `finish`, the last packet reaches up to 959 samples beyond the input. Neither is marked in the packets.
-- **Buffering.** The encoder keeps at most one partial frame plus the unconsumed part of the submitted block. Drain complete packets before sending more.
-- **Gaps.** Blocks must follow one another. A block with a position that does not match returns `Error::Discontinuity` and is handed back. Send silence, or drain and reset the session.
+| Constructor | Bitrate in bit/s | Modes | Delay at 48 kHz |
+|---|---:|---|---:|
+| `OpusEncoder::new(format, bitrate)` | 64,000–510,000 | CELT, 20 ms | 120 samples |
+| `OpusEncoderConfig::low_delay(bitrate)` | 6,000–510,000 | CELT | 120 samples |
+| `OpusEncoderConfig::voice(bitrate)` | 6,000–510,000 | SILK, Hybrid or CELT, speech hint | 312 samples |
+| `OpusEncoderConfig::audio(bitrate)` | 6,000–510,000 | SILK, Hybrid or CELT, automatic signal detection | 312 samples |
 
-Lower bitrates would switch to the speech part of the codec, which has a different delay. They are refused, and so are settings such as redundancy against packet loss.
+Pass a configuration to `OpusEncoder::with_config`. These are total rates across channels. A packet needs a budget of at least three bytes, so 2.5 ms needs at least 9,600 bit/s. Use mono or stereo at 48 kHz and resample other inputs first. Nominal full scale is ±1.0. Samples are limited to ±8.0 and NaN becomes silence.
 
-## Decode
+- Choose 2.5, 5, 10, 20, 40, 60, 80, 100 or 120 ms per packet. The shortest two durations use CELT. Long packets can contain several frames. The RTP timestamp increment is `frame_duration.samples()` per channel.
+- All presets start at 20 ms with constrained VBR and complexity 10. Lower complexity trades coding efficiency for CPU time. `BitrateMode::Variable` allows larger fluctuations. Constrained VBR bounds short-term CELT fluctuations. Low-delay sessions can reuse up to two frame budgets saved during digital silence on the next attack. `Constant` rounds the target to a whole number of bytes and pads packets. DTX can still produce short packets.
+- The payload limit takes priority over the target rate. Subtract transport, extension and security overhead before setting `max_packet_bytes`. Allow at least four bytes per 20 ms or shorter frame. A very small budget can lead to concealed audio.
+- Use `reconfigure` to change settings atomically for the next packet. An invalid update leaves the previous configuration in force. Change packet duration only with no buffered input. The application determines the delay and stays fixed. `reset` starts a new timeline at the current settings.
+- Submit contiguous blocks of any length. A timestamp gap returns the block with `Error::Discontinuity`. Send silence to fill the gap or drain and reset. Drain after each submission. On `SubmitError::Full` the caller keeps the input and can retry after receiving output. The encoder keeps one partial frame and a cursor into the last accepted block.
+- Packet positions include the delay in `encoder.lookahead()` and `OpusHead::pre_skip`. The first PTS is that many samples before the input. After `finish` drain to `End`. The last packet extends less than one packet beyond the input. A file writer needs the source length to trim the tail.
 
-- **Streams.** All modes, bandwidths and frame lengths from 2.5 to 120 ms, with one or two channels. Surround streams are not supported. The stereo output matches the [RFC 8251 test vectors](../wmedia_bench/README.md#follow-the-opus-codec).
-- **Output.** You choose mono or stereo at 48 kHz, whatever the stream has. A block has the position of its packet, rounded to a sample. The first `pre_skip` samples of a stream are not removed. The gain of the description is applied.
-- **Without a header.** In RTP nothing describes the stream. Create the description with `OpusHead::new(2)`. Packets with one channel also work.
-- **Missing packets.** Call `lost` with the missing samples, then send the next packet if you already have it. If that one is speech with a copy of the lost sound, the copy is used. It covers one frame, and what was lost before it is concealed. Otherwise the sound continues and fades to a soft noise, which does not stop by itself. After a loss of more than about 100 ms, play silence instead. With no following packet, `receive` starts concealing immediately. Each call fills at most 120 ms. A long gap costs one counter and at most one following packet. `finish` closes both `send` and `lost`. Drain to `End` and call `reset` to start again.
-- **Damaged packets.** `send` hands back what cannot be decoded with `Error::Damaged`. Report it with `lost` and continue. Opus has no checksum, so most damage goes unnoticed and can be loud. Rely on that of the transport.
+## RTP and loss
 
-`PacketInfo::read` reads only the mode, channels and duration. `OpusPacket::parse` also validates all frame boundaries and padding. It lends the compressed frames and reports the bandwidth and whether the first frame signals in-band FEC.
+For [RTP](https://www.rfc-editor.org/rfc/rfc7587.html) send the bytes of one packet as the payload. The application owns negotiation, sequence numbers, timestamps, reordering and playout. Use a 48 kHz clock for every coded bandwidth. When there is no container header, `OpusHead::new(2)` describes a stream that can carry either channel count. For mono-only negotiation choose mono coding. When a receiver must mix stereo output down to mono, `decoder.set_phase_inversion(false)` can prevent cancellation in intensity stereo bands. A mono decoder already disables phase inversion.
 
-## The library behind it
+The encoder starts with FEC and DTX off. Set `fec` and report a realistic `packet_loss_percent` to request in-band redundancy. Actual copies depend on the rate, mode and voice activity. `Fec::VoiceOnly` lets music remain in CELT. `OpusPacket::has_fec` reports the signal in the first compressed frame. It cannot promise coverage for all channels and subframes. With discontinuous transmission, keep polling for refresh packets and keep the RTP clock advancing over suppressed packets. A long packet can contain both empty and coded frames. Even if `encoder.in_dtx()` is true, check that `view.frames().all(|f| f.is_empty())` before suppressing a packet.
 
-We use one commit of [our fork](https://github.com/March-mitsuki/rusty-opus/tree/fix-mono-channel-switch). It is version 1.2.2 with two fixes to the decoder, which are proposed in [Remade-With-Rust/rusty-opus#51](https://github.com/Remade-With-Rust/rusty-opus/pull/51):
+Report a gap with `decoder.lost(samples)` in multiples of 120 samples per channel. For example, 20 ms is 960 samples. Choose when to drain.
 
-- Mono output is right when mono and stereo packets alternate. The released version fails six of the twelve test vectors.
-- The copy of a lost packet is found in stereo packets, in frames of 40 and 60 ms and in packets with several frames.
+- If the following packet is available, call `send` before `receive`. The decoder tries in-band FEC for the last missing frame when there is a usable copy. Otherwise it continues PLC with the previous mode and bandwidth. Waiting for a successor can cost one packet interval.
+- If the playout deadline has arrived, `receive` immediately uses packet loss concealment (PLC). Before the first packet this yields silence. A long loss fades to comfort noise, with each call producing at most 120 ms. The session tracks the remaining duration and keeps at most one following packet.
+- After each block use `decoder.last_source()` to distinguish a packet, a FEC attempt and PLC. A missing interval keeps the prior stream gain. Before the clock starts, a queued successor with a timestamp anchors the gap.
+- Drain the gap and the following packet in order. After `finish` both `send` and `lost` reject input until `reset`. Draining to `End` is permanent until then.
 
-Go back to a release once it has both fixes. Keep the commit reachable in the fork until then. The commit is exact, because the tests and [measurements](../wmedia_bench/research/audio/dec/opus.md) belong to it. Before changing it, run `check` and `speed` of the [Opus benchmarks](../wmedia_bench/README.md#follow-the-opus-codec). These properties matter here:
+## Decode and inspect
 
-- Mono output of a stereo stream is not always the average of both sides. Like libopus the decoder ignores the inverted phase of a side, so that its sound does not cancel out.
-- Its encoder has a delay of 120 samples at these bitrates. The reference encoder has 312.
+Choose mono or stereo output at 48 kHz independently of the stream. SILK, Hybrid and CELT packets can switch bandwidth and channel count. A mono decoder ignores phase inversion, so its result can differ from averaging a stereo decode. Blocks carry packet positions rounded to samples. The caller trims the pre-skip and end padding. The decoder limits extreme peaks to ±8.0 before applying `OpusHead::output_gain`. A playback device may still need a limiter.
 
-rusty-opus is under BSD-3-Clause. Keep its `LICENSE` and `NOTICE` with binary distributions. The NOTICE also names the royalty-free patent licenses for Opus.
+`PacketInfo::read` reads the mode, channel count and duration. `OpusPacket::parse` validates framing and padding without allocating. Use `frames` to borrow the compressed frames, `join` to combine compatible packets up to 120 ms, `select` to split at frame boundaries and `write_padded` for a fixed payload size. Reframing discards existing padding and extensions. Opus has no payload checksum. On `Error::Damaged` report the missing duration and continue. Use transport integrity checks to catch damaged packets with valid framing.
+
+This crate supports a single mono or stereo stream. Surround mappings, DRED and neural extensions are outside this implementation.
+
+## Sources and verification
+
+The scalar algorithms and tables are adapted from kodecs-opus 0.3.1 and libopus 1.6.1. wmedia maintains the controls, session integration, framing, loss handling and rate control here. Keep the [BSD terms](./LICENSE-Opus) and [attribution](./NOTICE) with distributions containing the codec.
+
+See the [benchmark commands](../wmedia_bench/README.md#follow-the-opus-codec), [encoder measurements](../wmedia_bench/research/audio/enc/opus.md) and [decoder checks](../wmedia_bench/research/audio/dec/opus.md). The final entropy range checks the coded decisions. Audio quality and packet loss recovery require separate tests.

@@ -27,7 +27,7 @@ pub struct Run {
     /// Bit/s on average
     #[arg(long)]
     bitrate: u32,
-    /// Write the packets with ADTS headers to this file
+    /// Write the packets with ADTS headers to a new file
     #[arg(long)]
     output: Option<PathBuf>,
 }
@@ -48,7 +48,7 @@ pub fn run(command: &Command) -> Result<()> {
         &run.input,
         1024,
         output,
-        |output, packet| {
+        |output, packet, _| {
             output.write_all(&adts(media, packet.data.len()))?;
             Ok(output.write_all(&packet.data)?)
         },

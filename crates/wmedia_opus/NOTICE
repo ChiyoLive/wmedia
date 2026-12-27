@@ -1,0 +1,15 @@
+Opus codec attribution
+
+The scalar Rust algorithms and tables under src/codec are adapted from
+kodecs-opus 0.3.1, by the kodecs contributors, licensed under BSD-3-Clause.
+https://github.com/moq-dev/kodecs/tree/206a671669e19ff987cd8c0cdb9755f6b3fa6bbe/kodecs-opus
+crates.io SHA-256 c28432ed0a3f9630c51ae15f1517e46b5c816ff09055147d812250e65a85100a
+
+These algorithms originate in the Xiph.Org reference codec. Additional
+adaptations for packet loss, in-band FEC, low delay and encoder controls
+follow src/opus_decoder.c, src/opus_encoder.c, silk/dec_API.c and
+silk/decode_frame.c in libopus 1.6.1.
+https://github.com/xiph/opus/tree/22244de5a79bd1d6d623c32e72bf1954b56235be
+
+See LICENSE-Opus for terms and patent grant links. Retain the copyright
+notices, conditions and disclaimer in source and binary distributions.

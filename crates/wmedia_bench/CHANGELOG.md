@@ -4,6 +4,11 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## Unreleased
 
+- The shared AAC and Opus `enc ... run --output` writer requires a new destination so it cannot truncate an input file. Opus comparisons report the full maximum sample error before applying the tolerance.
+
+- `enc opus measure` reports aligned SNR, payload size, PCM16 compression and encode/decode speed with optional packet loss. `enc opus run` also accepts speech settings, frame duration and rate control. Existing commands still default to 20 ms low-delay CELT.
+- Opus packet files now record the true final entropy range. The official vector check verifies it. Use `--check-final-range` for local streams with genuine range values. Older local files with zero placeholders are still readable without the flag.
+
 - [`tools/bench.py`](tools/bench.py) is the command for ongoing measurements and H.264 product runs. Choose inputs on every run. Historical reports require no cache. Corpus preparation stays in `tools/common/corpus.py` and `tools/common/streams.py`.
 
   | Previous entry under `tools/` | Arguments after `bench.py` |

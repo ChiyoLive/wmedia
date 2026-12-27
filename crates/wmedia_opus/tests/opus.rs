@@ -1,12 +1,13 @@
 //! Session contract, positions, lost packets and hostile input.
-use rusty_opus::{
-    Application, Bandwidth, OpusEncoder as Raw, SignalType, repacketizer::Repacketizer,
-};
+#[path = "opus/settings.rs"]
+mod settings;
+
 use std::sync::Arc;
 use wmedia_core::{
     Audio, CodecId, Decoder, Encoder, Output, Packet, PacketFlags, PacketTiming, PcmBlock, Session,
     StreamDesc, SubmitError, TimeBase, Timestamp,
 };
+use wmedia_opus::{Bandwidth, ChannelMode, Fec, FrameDuration, OpusEncoderConfig, OpusPacket};
 use wmedia_opus::{Error, Mode, Opus, OpusDecoder, OpusEncoder, OpusHead, PRIMING, PacketInfo};
 
 const FRAME: usize = 960;
@@ -97,34 +98,42 @@ fn snr(clean: &[f32], other: &[f32]) -> f64 {
     10. * (sum(&|a, _| a * a) / sum(&|a, b| (a - b).powi(2)).max(1e-20)).log10()
 }
 
-// Packets from the library itself, which can do more than our encoder.
-fn raw(channels: usize, bitrate: i32, frame: usize, voice: bool, copies: bool) -> Vec<Vec<u8>> {
-    let application = if voice {
-        Application::Voip
+// Stateful sequences for the session tests. Fixed, independently encoded
+// pulse packets below also check the decoder against scalar libopus.
+fn raw(channels: usize, bitrate: u32, frame: usize, voice: bool, copies: bool) -> Vec<Vec<u8>> {
+    let mut config = if voice {
+        OpusEncoderConfig::voice(bitrate)
     } else {
-        Application::Audio
+        OpusEncoderConfig::low_delay(bitrate)
     };
-    let mut e = Raw::new(48_000, channels, application).unwrap();
-    e.bitrate_bps = bitrate;
+    config.frame_duration = match frame {
+        120 => FrameDuration::Ms2_5,
+        480 => FrameDuration::Ms10,
+        960 => FrameDuration::Ms20,
+        1920 => FrameDuration::Ms40,
+        2880 => FrameDuration::Ms60,
+        _ => unreachable!(),
+    };
+    if channels == 2 {
+        config.channels = ChannelMode::Stereo;
+    }
     if voice {
-        e.signal_type = Some(SignalType::Voice);
+        config.bandwidth = Some(Bandwidth::Wide);
     }
     if copies {
-        (e.use_inband_fec, e.packet_loss_perc) = (true, 20);
-        // Without this 60 ms can become a packet of three frames.
-        e.force_bandwidth = Some(Bandwidth::Wideband);
+        config.fec = Fec::On;
+        config.packet_loss_percent = 20;
     }
+    let mut encoder = OpusEncoder::with_config(media(48_000, channels as u32), config).unwrap();
     let pcm = if copies {
         speech(channels, frame * 200)
     } else {
         music(channels, frame * 50)
     };
-    let mut data = [0; 4000];
-    pcm.chunks(frame * channels)
-        .map(|x| {
-            let n = e.encode(x, frame, &mut data).unwrap();
-            data[..n].to_vec()
-        })
+    encode(&mut encoder, &pcm, frame)
+        .into_iter()
+        .take(pcm.len() / (channels * frame))
+        .map(|p| p.data.to_vec())
         .collect()
 }
 
@@ -470,6 +479,162 @@ fn lost_packets_are_concealed_in_time() {
     assert!(matches!(d.receive(), Ok(Output::End)));
 }
 
+fn speech_and_copy() -> (&'static [u8], &'static [u8]) {
+    // Scalar libopus 1.6.1, two 10 ms speech packets with LBRR enabled.
+    let plain = &[
+        32, 131, 15, 194, 188, 198, 179, 41, 239, 164, 200, 218, 228, 191, 159,
+    ][..];
+    let copy = &[
+        32, 196, 85, 66, 188, 198, 179, 38, 155, 85, 205, 178, 64, 81, 246, 213, 30, 253, 107, 112,
+        252, 18, 193, 184,
+    ][..];
+    (plain, copy)
+}
+
+#[test]
+fn a_new_stream_gain_starts_with_the_following_packet() {
+    // Scalar libopus 1.6.1, every 120th sample after applying OpusHead gain.
+    // Keep one signed 16-bit step for rounding.
+    let check = |d: &mut OpusDecoder, range, samples: [i32; 4]| {
+        let Output::Ready(b) = d.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(b.frames(), 480);
+        assert_eq!(d.final_range(), range);
+        for (i, expected) in samples.into_iter().enumerate() {
+            let actual = b.channel(0).unwrap()[120 * i + 119] * 32768.;
+            assert!(
+                (actual - expected as f32).abs() <= 1.,
+                "{actual} vs {expected}"
+            );
+        }
+    };
+    let (plain, copy) = speech_and_copy();
+    let mut head = OpusHead::new(1).unwrap();
+    let mut d = OpusDecoder::new(head.media()).unwrap();
+    d.send(packet(&described(head, samples()), plain, Some(0)))
+        .unwrap();
+    check(&mut d, 0x7fea2a00, [32, -224, -2013, 454]);
+    d.lost(960).unwrap();
+    head.output_gain = -1541;
+    d.send(packet(&described(head, samples()), copy, Some(1440)))
+        .unwrap();
+    d.lost(480).unwrap();
+    // Both the concealed and the recovered 10 ms precede the new gain.
+    check(&mut d, 0, [-101, 276, 10, 13]);
+    check(&mut d, 0x16296a25, [74, -560, -3754, -102]);
+    check(&mut d, 0x056c03d8, [-7, 1008, 64, 78]);
+    check(&mut d, 0, [-753, -216, 170, 354]);
+
+    // After reset the first supplied OpusHead also governs its copy.
+    d.reset().unwrap();
+    head.output_gain = 1541;
+    d.lost(480).unwrap();
+    d.send(packet(&described(head, samples()), copy, Some(480)))
+        .unwrap();
+    check(&mut d, 0x16296a25, [190, -1348, -8711, -24]);
+    check(&mut d, 0x056c03d8, [120, 5399, 292, 236]);
+}
+
+#[test]
+fn an_unusable_copy_keeps_the_same_playout_as_immediate_concealment() {
+    let (plain, copy) = speech_and_copy();
+    let joined = OpusPacket::join(&[plain, copy]).unwrap();
+    let celt = &[0xfc, 0xff, 0xfe][..];
+    let stream = described(OpusHead::new(2).unwrap(), samples());
+    for channels in [1, 2] {
+        let mut d = OpusDecoder::new(media(48_000, channels)).unwrap();
+        for (prior, next, loss) in [
+            (None, plain, 480),
+            (Some(plain), joined.as_slice(), 960), // Only the second frame has a copy.
+            (Some(plain), &[32, 0x40][..], 960),   // A one-byte frame runs PLC.
+            (Some(celt), copy, 960),               // SILK cannot recover a CELT loss.
+            (Some(plain), copy, 120),              // The gap cannot hold a whole copy.
+        ] {
+            let mut play = |wait| {
+                d.reset().unwrap();
+                if let Some(data) = prior {
+                    decode(
+                        &mut d,
+                        &[packet(
+                            &stream,
+                            data,
+                            Some(-i64::from(PacketInfo::read(data).unwrap().samples())),
+                        )],
+                    );
+                }
+                d.lost(loss).unwrap();
+                let following = packet(&stream, next, Some(i64::from(loss)));
+                if wait {
+                    d.send(following.clone()).unwrap();
+                }
+                let Output::Ready(gap) = d.receive().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(gap.frames(), loss as usize);
+                assert_eq!(d.final_range(), 0);
+                assert_eq!(d.last_source(), Some(wmedia_opus::DecodeSource::Plc));
+                if !wait {
+                    d.send(following).unwrap();
+                }
+                let Output::Ready(after) = d.receive().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(after.pts.unwrap().ticks, i64::from(loss));
+                assert_eq!(d.last_source(), Some(wmedia_opus::DecodeSource::Packet));
+                [gap, after]
+            };
+            let early = play(false);
+            let queued = play(true);
+            for c in 0..channels as usize {
+                assert_eq!(channel(&early, c), channel(&queued, c));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_copy_can_cover_only_one_channel_or_part_of_a_long_frame() {
+    let stream = described(OpusHead::new(2).unwrap(), samples());
+    let mut d = OpusDecoder::new(stream.media).unwrap();
+    // Final ranges from scalar libopus 1.6.1 with decode_fec=1. The short
+    // synthetic frames signal just the side or just the middle. The 40 ms
+    // speech packet protects only the second half of the preceding frame.
+    for (data, range) in [
+        (&[0x44, 0x10, 0][..], 0x03dc24ac),
+        (&[0x44, 0x40, 0][..], 0x16bed0ec),
+        (
+            &[
+                80, 234, 133, 125, 30, 113, 146, 165, 188, 109, 7, 244, 126, 41, 130, 212, 221, 14,
+                235, 122, 180, 40, 221, 127, 6, 31, 244, 216, 30, 146, 153, 83, 152, 89, 78, 127,
+                251, 160, 163, 16, 217, 108, 170, 28, 252, 116, 164, 164, 42, 94, 14, 222, 207,
+                220, 41, 40, 144, 214, 190, 196, 165, 219, 45, 67, 229, 96, 215, 62, 218, 155, 164,
+                122, 74, 206,
+            ][..],
+            0x1febbd90,
+        ),
+    ] {
+        d.reset().unwrap();
+        let loss = PacketInfo::read(data).unwrap().samples();
+        d.lost(loss).unwrap();
+        d.send(packet(&stream, data, Some(i64::from(loss))))
+            .unwrap();
+        let Output::Ready(repaired) = d.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(d.final_range(), range);
+        assert_eq!(d.last_source(), Some(wmedia_opus::DecodeSource::Fec));
+        if loss == 1920 {
+            let samples = repaired.channel(0).unwrap();
+            assert!(samples[..960].iter().all(|&s| s == 0.));
+            assert_eq!(samples[1199] * 32768., 27.);
+        }
+        assert_eq!(blocks(&mut d).len(), 1);
+        d.reset().unwrap();
+        assert_eq!(d.last_source(), None);
+    }
+}
+
 #[test]
 fn the_next_packet_repairs_lost_speech() {
     let stream = described(OpusHead::new(2).unwrap(), samples());
@@ -485,13 +650,12 @@ fn the_next_packet_repairs_lost_speech() {
         (2, 960, 2),
     ] {
         let length = frame * frames;
-        let data = raw(channels, 16_000 * channels as i32, frame, true, true);
+        let data = raw(channels, 20_000 * channels as u32, frame, true, true);
         let packets: Vec<_> = data
             .chunks_exact(frames)
             .map(|parts| {
-                let mut join = Repacketizer::new();
-                parts.iter().for_each(|p| join.cat(p).unwrap());
-                packet(&stream, &join.out().unwrap(), None)
+                let pieces: Vec<_> = parts.iter().map(Vec::as_slice).collect();
+                packet(&stream, &OpusPacket::join(&pieces).unwrap(), None)
             })
             .collect();
         for p in &packets {
@@ -585,7 +749,14 @@ fn damaged_packets_never_stop_the_session() {
                 other => panic!("{other:?}"),
             }
             for b in blocks(&mut d) {
-                assert!(b.channel(0).unwrap().iter().all(|v| v.is_finite()));
+                for channel in 0..b.media().channels.get() {
+                    assert!(
+                        b.channel(channel as usize)
+                            .unwrap()
+                            .iter()
+                            .all(|v| v.abs() <= 8.)
+                    );
+                }
             }
         }
     }
@@ -636,9 +807,35 @@ fn losses_drain_in_order_and_end_is_terminal() {
     d.lost(max).unwrap();
     assert_eq!(d.lost(120), Err(Error::Range));
     d.send(silence(i64::from(max))).unwrap();
-    assert!(matches!(d.receive(), Ok(Output::Ready(b)) if b.frames() == 5760));
+    assert!(matches!(
+        d.receive(),
+        Ok(Output::Ready(b)) if b.frames() == 5760 && b.pts.unwrap().ticks == 0
+    ));
     d.reset().unwrap();
     assert!(matches!(d.receive(), Ok(Output::NeedInput)));
+}
+
+#[test]
+fn the_first_timestamp_can_anchor_a_queued_gap() {
+    let stream = described(OpusHead::new(1).unwrap(), TimeBase::new(1, 1000).unwrap());
+    let mut d = OpusDecoder::new(stream.media).unwrap();
+    let (_, copy) = speech_and_copy();
+    d.lost(12_000).unwrap();
+    d.send(packet(&stream, copy, Some(200))).unwrap();
+    let blocks = blocks(&mut d);
+    // Two 120 ms PLC blocks, one 10 ms copy, then the 10 ms main frame.
+    let offsets: Vec<_> = blocks.iter().map(|b| b.pts.unwrap().ticks).collect();
+    assert_eq!(offsets, [-2400, 3360, 9120, 9600]);
+    d.lost(480).unwrap();
+    // An explicit discontinuity moves the packet itself. It must not
+    // retroactively move a gap whose start is already known.
+    d.send(packet(&stream, copy, Some(1000))).unwrap();
+    for at in [10_080, 48_000] {
+        let Output::Ready(block) = d.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(block.pts.unwrap().ticks, at);
+    }
 }
 
 #[test]
@@ -680,7 +877,7 @@ fn a_large_block_keeps_backpressure_until_its_last_complete_frame() {
 #[test]
 fn external_packets_are_decoded_in_sequence() {
     let mut d = OpusDecoder::new(media(48_000, 1)).unwrap();
-    for (mode, channels, index, fec, _range, bytes, checkpoints) in [
+    for (mode, channels, index, fec, range, bytes, checkpoints) in [
         (
             Mode::Silk,
             1,
@@ -775,6 +972,7 @@ fn external_packets_are_decoded_in_sequence() {
         let Output::Ready(b) = d.receive().unwrap() else {
             panic!()
         };
+        assert_eq!(d.final_range(), range);
         assert_eq!(b.frames(), view.info().samples() as usize);
         for (i, &expected) in checkpoints.iter().enumerate() {
             let c = i % channels as usize;

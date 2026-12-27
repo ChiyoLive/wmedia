@@ -120,7 +120,7 @@ flowchart TD
 | `wmedia_format` | sans-IO 容器和独立格式映射，MP4、fMP4、FLV，之后 MKV 和 MPEG-TS | core, aac, h264 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
 | `wmedia_audio` | AAC-LC 编码器、AAC-LC 和 HE-AAC 解码器、混成立体声；之后加入重采样 | core, aac |
-| `wmedia_opus` | Opus：`OpusHead`、包头、编码器和解码器，底层编解码由 rusty-opus 完成 | core, `rusty-opus` |
+| `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core |
 | `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
 | `wmedia_bench` | 对比 OpenH264、x264 和 FFmpeg 的 benchmark、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, av1, hw, aac, audio, opus, format |
@@ -136,7 +136,7 @@ flowchart TD
 - 能通过我们对该格式的正确性检查。
 - 许可证和代码来源符合 §2。
 
-没有这样的库时才自研。
+除下文的 Opus 外，没有这样的库时才自研。
 
 依赖的库通过 `wmedia_core` 的接口桥接，用起来和自研的组件一样：
 
@@ -146,7 +146,7 @@ flowchart TD
 - 底层库的已知问题在桥接层处理，并写进该 crate 的 README。
 - 编解码库固定到实测过的版本，升级前重新运行 benchmark 的正确性检查和测速。
 
-第一个例子是 [`wmedia_opus`](crates/wmedia_opus/README.md)，底层是 rusty-opus。
+[Opus](crates/wmedia_opus/README.md) 由 wmedia 在仓内维护，便于按项目需求修复声道切换、调整语音码率控制，结合会话接口验证丢包恢复。正确性、性能和许可要求保持不变。
 
 ## 4. H.264 软件编码器（`wmedia_h264_enc`）
 
@@ -521,8 +521,8 @@ enc.request_idr();
 ### 8.2 `wmedia_audio`
 
 - 重采样：参考或依赖 `rubato`。
-- Opus 单独放在 `wmedia_opus`，会话接口与其他编解码器一致。底层是纯 Rust 的 [rusty-opus](https://github.com/Remade-With-Rust/rusty-opus)，按 §3.2 的规则选用。它解码 RFC 8251 测试向量得到正确的采样，速度超过 libopus。
-- Opus 编码器输出 48 kHz、20 ms 一包的 CELT，码率从 64 kbit/s 起。解码器支持 CELT、SILK、混合帧和丢包处理。
+- `wmedia_opus` 使用安全 Rust 实现 core 的会话接口。默认的 `codec` 特性开启编解码器。关闭后仍可解析包头和拆组包。
+- 编解码均采用 48 kHz，支持单、双声道。原构造函数保留 20 ms 的 CELT 包和 120 个采样的延迟。语音和通用音频配置的延迟为 312 个采样，支持 SILK、Hybrid 和 CELT。会话可调整包时长、码率、预计丢包率、带内纠错和静音抑制。调用方控制播放时机，按采样数报告丢包。
 - AAC：自研纯 Rust 的 AAC-LC 编码器，支持 44.1 和 48 kHz、单声道和立体声，各平台使用同一个编码器。数值表和心理声学模型参考 libxaac。
 - AAC 解码器同样自研，因为 Symphonia 不支持 HE-AAC。支持 AAC-LC 与 HE-AAC v1、v2，最多八个声道，误差在 ISO 一致性码流规定的范围内。HE-AAC 的工具参考 libxaac。另有一个函数把多声道混成立体声。
 - 两个编码器的速度和音质，以及两个解码器的速度，都在 benchmark 中持续跟踪。对照是 FFmpeg 自带的 AAC 编解码器和 FFmpeg 调用的 libopus。
@@ -572,8 +572,8 @@ enc.request_idr();
 | libaom | BSD-2-Clause | 2026-12 | 用它的测试码流检查 AV1 解码器 |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM 解封装 |
 | nv-codec-headers | MIT（见各头文件） | 13.1.15.0 / 2026-12 | NVENC 接口定义，翻译成 Rust |
-| rusty-opus | BSD-3-Clause | 1.2.2 加解码器修复，来自[我们的 fork](crates/wmedia_opus/README.md#the-library-behind-it) / 2026-12 | Opus 编解码，作为依赖 |
-| libopus（xiph/opus） | BSD-3-Clause | 2026-12 | 通过 FFmpeg 作为 Opus 速度和音质的对照。用它的测试向量检查解码器 |
+| [kodecs-opus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 0.3.1 | 移植到 `wmedia_opus` 的 Rust 标量算法和表格 |
+| libopus（xiph/opus） | BSD-3-Clause | 1.6.1 | Opus 算法和编解码控制的参考源码，另用于互通、速度和音质对照 |
 | `openh264` crate（openh264 绑定） | BSD-2-Clause | 0.9.10 / 2026-11 | 可选 benchmark 对照 |
 | bytes | MIT | 1.12.2 / 2026-11 | `Packet` 的数据载体 |
 

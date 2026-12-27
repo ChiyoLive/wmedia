@@ -1,7 +1,10 @@
 //! Single-stream framing, RFC 6716 §3. A TOC alone gives the duration.
 //! Validate the entire size table before handing any frame to the decoder.
 
+mod assemble;
 use crate::{Error, Mode, PacketInfo};
+#[cfg(feature = "codec")]
+pub(crate) use assemble::Frames;
 
 /// Coded audio bandwidth, in increasing order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -150,6 +153,34 @@ fn frame_len(n: usize) -> Result<u16, Error> {
         return Err(Error::Range);
     }
     Ok(n as u16)
+}
+
+/// Grow a freshly encoded, unpadded packet to the whole output slice.
+/// Code 3 can represent one to 48 frames. Its count byte alone can fill
+/// a one-byte gap when converting any of the shorter headers.
+pub(crate) fn pad(out: &mut [u8], length: usize) -> usize {
+    if length == out.len() {
+        return length;
+    }
+    let code = out[0] & 3;
+    let (header, flags) = match code {
+        0 => (1, 1),
+        1 => (1, 2),
+        2 => (1, 0x82),
+        _ => (2, out[1]),
+    };
+    let space = out.len() - length - (2 - header);
+    let size_bytes = space.div_ceil(255);
+    out.copy_within(header..length, 2 + size_bytes);
+    out[0] |= 3;
+    out[1] = flags;
+    if space > 0 {
+        out[1] |= 0x40;
+        out[2..1 + size_bytes].fill(255);
+        out[1 + size_bytes] = ((space - 1) % 255) as u8;
+        out[length + (2 - header) + size_bytes..].fill(0);
+    }
+    out.len()
 }
 
 #[cfg(test)]
