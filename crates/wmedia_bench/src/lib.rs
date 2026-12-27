@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod curve;
+pub mod demux;
 pub mod mux;
 pub mod video;
 

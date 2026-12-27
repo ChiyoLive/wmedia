@@ -69,7 +69,8 @@ def packets(path):
     found = defaultdict(list)
     for line in text.splitlines():
         track, pts, dts, flags = line.split(",")[:4]
-        found[int(track)].append((float(pts), float(dts), "K" in flags))
+        # Some pictures in Matroska have no decoding time.
+        found[int(track)].append((float(pts), float(pts if dts == "N/A" else dts), "K" in flags))
     return found
 
 

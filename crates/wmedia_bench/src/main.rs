@@ -3,7 +3,7 @@
 use clap::{Parser, Subcommand};
 use std::{collections::BTreeMap, io::stdin};
 use wmedia_bench::{
-    Point, Result, audio, bd_rate, mux,
+    Point, Result, audio, bd_rate, demux, mux,
     video::{dec, enc},
 };
 
@@ -26,6 +26,8 @@ enum Direction {
     Dec(Decoder),
     /// Record a raw stream into a container
     Mux(mux::Run),
+    /// Open a media file, seek in it and read it
+    Demux(demux::Run),
     /// Extra bitrate for the same quality in percent. Reads
     /// NAME,SIDE,RATE,QUALITY lines from stdin. SIDE is 0 for the reference
     /// and 1 for the candidate
@@ -92,6 +94,7 @@ fn main() -> Result<()> {
         Direction::Dec(Decoder::Aac(command)) => audio::dec::aac::run(&command),
         Direction::Dec(Decoder::Opus(command)) => audio::dec::opus::run(&command),
         Direction::Mux(run) => mux::run(&run),
+        Direction::Demux(run) => demux::run(&run),
         Direction::BdRate => bd_rates(),
     }
 }

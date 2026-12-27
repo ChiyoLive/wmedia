@@ -32,6 +32,7 @@ Use the `bench` function above for the examples below. The runner verifies the s
 | `audio enc aac`, `audio enc opus` | Audio from `av.enc.csv`, `--input synthetic`, or an unsaved local file | `check`, `speed`, `quality`, `report` |
 | `audio dec aac`, `audio dec opus` | Streams of the format from `av.dec.csv` | `check`, `speed`, `report` |
 | `mux mp4`, `mux fmp4`, `mux flv` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
+| `demux mp4`, `demux fmp4`, `demux flv`, `demux mkv`, `demux ts` | H.264 streams from `av.dec.csv`, from which it makes the file | `check`, `speed`, `report` |
 
 - For raw clips select `--split dev` or `--split regression`. Repeat the option to combine both. `--manifest PATH` requires a matching `.lock.csv`. Holdout media stay closed, including when a clip is named directly.
 - For encoded streams select `--set speed` or `--set conformance`. The latter exercises decoder support and rejection. Use the speed set for timing and muxing. Opus has only the conformance set, for both. VP8 has no speed stream yet.
@@ -57,9 +58,10 @@ Code, scripts, presets and notes share one order: audio or video, then `enc` or 
 | `src/video/dec` | `wmedia_bench dec FORMAT run`, `compare` and `damage`. A format or backend adds only its packets and settings |
 | `src/audio` | `wmedia_bench enc aac run`, `enc opus run`, `enc opus measure`, `dec aac` and `dec opus` with `run` and `compare`, and the ear model |
 | `src/mux.rs` | `wmedia_bench mux`, which records a raw stream into a container |
+| `src/demux.rs` | `wmedia_bench demux`, which opens a file, seeks in it and reads it |
 | `tools/common` | Corpus, streams, process measurement and the records of results |
 | `tools/video/enc`, `tools/video/dec`, `tools/audio/enc`, `tools/audio/dec` | Comparisons with other codecs |
-| `tools/mux` | Check and timing of the MP4 and FLV writers |
+| `tools/mux` | Check and timing of the MP4 and FLV writers and of the readers of all containers |
 | `datasets` | [Clips and encoded streams](datasets/README.md) |
 | `research` | [Results and what we learned](research/README.md) |
 
@@ -317,6 +319,26 @@ bench mux fmp4 report
 - **FFmpeg is only for orientation.** It copies the same hour with `-c copy`, but it also has to read an MP4 file, and its values contain that. `report` therefore compares with our own last record and fails with 10% less speed, 5% more memory or 0.5% more overhead or journal.
 
 The [notes](research/mux/mux.md) have the results, and [results.csv](research/mux/results.csv) holds the original records.
+
+## Follow the readers
+
+Open, seek in and read a file with the same content in each container. Our own writer makes MP4, fMP4 and FLV, and FFmpeg makes MKV and TS from our MP4. Install FFmpeg and FFprobe on PATH.
+
+```sh
+bench demux mp4 check --input bunny-60
+bench demux mp4 speed --input bunny-60 --save
+bench demux mp4 speed --input bunny-60 --seconds 7200 --tracks 33 --save
+bench demux ts report
+```
+
+- **Correctness.** All packets of a file of 20 seconds must have the same times and keyframes as FFprobe finds. After each of 200 seeks the first picture must be the last keyframe up to the time.
+- **File.** The default is 10 minutes at 60 pictures per second, which is about 600 MB for bunny-60. It is deleted after the run. Choose another folder with `--temp`. MKV and TS need twice the space for a moment.
+- **Open and seek.** `open` is the time until duration, tracks and seek state are known, and `scan` that of making an index, which only our FLV needs. `seek` is the mean of 200 seeks all over the file, each until the first picture is there, without decoding it. `*_reads` and `*_bytes` count what the reader asks for. The file was just written, so the disk hardly matters.
+- **Reading.** `fps` is how many pictures with their sound we deliver per second, reading at least 256 KiB at once.
+- **Memory.** `memory_seek` is the peak of a process that opens the file and seeks, `memory` that of one that reads everything.
+- **FFmpeg is only for orientation.** It reads the file with `-c copy -f null`. `report` compares with our own last record and fails with 10% less reading speed, 5% more memory, or 0.5% more reads or bytes. The short times of `open`, `scan` and `seek` are shown without a limit.
+
+The [notes](research/demux/demux.md) have the first results.
 
 ## Choose the coding tools
 

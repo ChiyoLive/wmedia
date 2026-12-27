@@ -12,6 +12,7 @@ The linked `results.csv` archives preserve the original measurements and their r
 |---|---|---|
 | [audio/enc](audio/enc/) | Audio encoders, one note per format, and [the original measurements](audio/enc/results.csv) | English |
 | [audio/dec](audio/dec/) | Audio decoders, one note per format | English |
+| [demux](demux/) | Readers of all containers | English |
 | [mux](mux/) | MP4 and FLV writers, and [the original measurements](mux/results.csv) | English |
 | [video/dec](video/dec/) | Video decoders, one note per format, and [the original measurements](video/dec/results.csv) | English |
 | [video/enc/protocols](video/enc/protocols/) | How to measure and what counts as a pass | English |
@@ -30,6 +31,10 @@ The linked `results.csv` archives preserve the original measurements and their r
 ### Muxers
 
 - [MP4 and FLV](mux/mux.md): time, memory and size of a long recording
+
+### Readers
+
+- [All containers](demux/demux.md): opening, seeking and reading, and a file of two hours with 33 sound tracks
 
 ### Video decoders
 

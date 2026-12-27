@@ -3,7 +3,7 @@ use crate::{Result, video::dec::h264::Units};
 use clap::{Args, ValueEnum};
 use std::{
     fs::{self, File},
-    io::{BufWriter, Write},
+    io::{BufWriter, Seek, SeekFrom, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
@@ -14,7 +14,7 @@ use wmedia_core::{
     Audio, Bytes, Codec, CodecParameters, Packet, PacketFlags, PacketTiming, StreamDesc, TimeBase,
     Video,
 };
-use wmedia_format::{AudioTrack, AudioWrite, Container, Journal, Recording, Recovery};
+use wmedia_format::{AudioTrack, AudioWrite, Container, Journal, Patch, Recording, Recovery};
 use wmedia_h264::{ANNEX_B, H264, ParameterStore, Pictures, SliceHeader, bits::BitReader, nal};
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -194,17 +194,22 @@ pub fn run(run: &Run) -> Result<()> {
     if run.abandon {
         return Ok(());
     }
-    let index = if let (Some(path), Index::Release) = (&run.journal, run.index) {
+    let (index, patch) = if let (Some(path), Index::Release) = (&run.journal, run.index) {
         drop(recording);
-        let index = media.recover(&fs::read(path)?)?;
+        let end = media.recover(&fs::read(path)?)?;
         media.keep = false;
-        index
+        end
     } else {
-        recording.finish()?.data
+        let end = recording.finish()?;
+        (end.data, end.patch)
     };
     media.write(index)?;
     let elapsed = start.elapsed();
     if let Some(output) = &mut media.output {
+        if let Some(patch) = patch {
+            output.seek(SeekFrom::Start(patch.offset))?;
+            output.write_all(&patch.data)?;
+        }
         output.flush()?;
     }
     if let Some(log) = &mut log {
@@ -251,8 +256,8 @@ impl Media {
         (self.output.as_mut()).map_or(Ok(()), |f| f.write_all(&data))
     }
 
-    /// The index that completes this file.
-    fn recover(&self, journal: &[u8]) -> Result<Bytes> {
+    /// The index that completes this file, and a change of its start.
+    fn recover(&self, journal: &[u8]) -> Result<(Bytes, Option<Patch>)> {
         let mut recovery = Recovery::new(journal, self.written)?;
         let first = self.written - self.last.len() as u64;
         while let Some(range) = recovery.next_read() {
@@ -268,7 +273,7 @@ impl Media {
         if recovered.media != self.written {
             return Err("the recovery lost something".into());
         }
-        Ok(recovered.data)
+        Ok((recovered.data, Some(recovered.patch)))
     }
 }
 
