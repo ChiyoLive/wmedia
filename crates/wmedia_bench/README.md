@@ -29,7 +29,7 @@ Use the `bench` function above for the examples below. The runner verifies the s
 | `video dec h264` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
 | `video dec h265`, `video dec vp9`, `video dec av1` | Streams of the format from `av.dec.csv`, only with `--backend d3d12` or `d3d11` | `check`, `speed`, `report` |
 | `audio enc aac`, `audio enc opus` | Audio from `av.enc.csv`, `--input synthetic`, or an unsaved local file | `check`, `speed`, `quality`, `report` |
-| `audio dec opus` | Opus streams from `av.dec.csv` | `check`, `speed`, `report` |
+| `audio dec aac`, `audio dec opus` | Streams of the format from `av.dec.csv` | `check`, `speed`, `report` |
 | `mux mp4`, `mux fmp4`, `mux flv` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
 
 - For raw clips select `--split dev` or `--split regression`. Repeat the option to combine both. `--manifest PATH` requires a matching `.lock.csv`. Holdout media stay closed, including when a clip is named directly.
@@ -54,7 +54,7 @@ Code, scripts, presets and notes share one order: audio or video, then `enc` or 
 |---|---|
 | `src/video/enc/h264` | `wmedia_bench enc h264 track` and `compare` to tune the software encoder, `run` for the presets and a GPU |
 | `src/video/dec` | `wmedia_bench dec FORMAT run`, `compare` and `damage`. A format or backend adds only its packets and settings |
-| `src/audio` | `wmedia_bench enc aac run`, `enc opus run`, `dec opus run` and `compare`, and the ear model |
+| `src/audio` | `wmedia_bench enc aac run`, `enc opus run`, `enc opus measure`, `dec aac` and `dec opus` with `run` and `compare`, and the ear model |
 | `src/mux.rs` | `wmedia_bench mux`, which records a raw stream into a container |
 | `tools/common` | Corpus, streams, process measurement and the records of results |
 | `tools/video/enc`, `tools/video/dec`, `tools/audio/enc`, `tools/audio/dec` | Comparisons with other codecs |
@@ -224,6 +224,24 @@ bench audio enc aac report
 
 The [AAC notes](research/audio/enc/aac.md) have the results, and [results.csv](research/audio/enc/results.csv) holds the original records.
 
+## Follow the AAC decoder
+
+Compare the decoder for AAC-LC and HE-AAC with the one of FFmpeg.
+
+```sh
+python3 "$B/tools/common/streams.py" sync --codec aac
+bench audio dec aac check --set conformance
+bench audio dec aac speed --set speed --save
+bench audio dec aac report
+```
+
+- **Correctness comes first.** 232 ISO streams must match the waves of the suite within the limits of the standard: noise of at most 2^-15/√12 of full scale and no sample further away than 2^-14. Our output may start with up to 2048 samples more, because the waves leave out the delay of the decoder. The two recordings in the speed set are compared with what FFmpeg decodes, with the same limits.
+- **Streams with substituted noise** cannot match sample by sample, because every decoder makes up its own noise. For those, `check` compares the energy in each octave and allows 0.1 dB.
+- **The goal is 90% of the speed of FFmpeg.**
+- **Speed** works [as for Opus](#follow-the-opus-codec) and counts only the codec. Our driver resets the session between repetitions, because HE-AAC data does not continue from the end of a stream to its start. FFmpeg gets one long Matroska file.
+
+See the [notes](research/audio/dec/aac.md).
+
 ## Follow the Opus codec
 
 Compare encoder and decoder with libopus, which FFmpeg calls. FFmpeg needs `libopus` for that.
@@ -239,11 +257,31 @@ bench audio dec opus speed --set conformance --save
 bench audio dec opus report
 ```
 
-- **Correctness comes first.** The decoder must return every sample of the 12 test vectors, within one step of 16 bits, for stereo and for mono. Mono counts next to the average of both sides. Streams of the encoder must decode with libopus to the right length and position.
+- **Correctness comes first.** The decoder must return every sample of the 12 test vectors, within one step of 16 bits for stereo and two for mono. The suite has a right output for each. That for mono has two sides, which are rounded before we average them. Streams of the encoder must decode with libopus to the right length and position.
 - **The goal is 90% of the speed of libopus.**
 - **Speed counts only the codec.** Both sides run hundreds of times faster than real time, so reading and converting samples in FFmpeg would flatter us. For libopus we take the CPU time of its thread in FFmpeg. For ours we take the time inside the calls of our session, including the copies of samples and packets. The input repeats until it has at least 300 seconds. `cpu` and `memory` still count the whole process.
 - **Platforms.** Only Windows and Linux tell the CPU time of a thread in another program, so `speed` does not run on macOS. `check` and `quality` do.
 - **Quality** works [as for AAC](#follow-the-aac-encoder), at 64, 96 and 128 kbit/s. libopus uses a different rate for the same target, so read the ratios next to the actual bitrate. Only the packets count for it, without a container.
+
+### Measure a call
+
+With a release build of `wmedia_bench`, feed the Rust command interleaved little-endian f32 PCM at 48 kHz. Use the same input for every comparison. Here `mic.wav` is a local voice recording.
+
+```sh
+ffmpeg -i mic.wav -ar 48000 -ac 1 -f f32le mic.f32
+B=target/release/wmedia_bench
+"$B" enc opus measure mic.f32 --application voip --channels 1 --bitrate 24000 --rounds 3 --header-bytes 40
+"$B" enc opus measure mic.f32 --application voip --channels 1 --bitrate 24000 --expected-loss 10 --fec --simulate-loss 10 --seed 6716 --decoded recovered.f32
+"$B" enc opus measure mic.f32 --application voip --channels 1 --bitrate 24000 --expected-loss 10 --fec --simulate-loss 10 --seed 6716 --plc-only --decoded concealed.f32
+```
+
+- `--expected-loss` informs the encoder. `--simulate-loss` drops packets after encoding with a seeded schedule. `--burst 3` chooses groups of three consecutive packets. Adjacent groups can touch and the last group can be short. Check the reported loss rate. Repeat with different seeds.
+- To compare recovery with immediate concealment on the same stream, keep `--fec` and toggle `--plc-only`. To measure the cost of sending redundancy on a clean link, keep the loss estimate and toggle `--fec` with simulated loss at zero. `fec_packets` counts packets signalling a copy.
+- `snr_db` is 10 log10 of input energy over squared error across all channels. Trim the advertised lookahead and final padding, with no gain correction or search for a more favorable delay. `active_p05_db` is the nearest-rank fifth percentile over complete 20 ms windows above −45 dBFS RMS. A silent input has no SNR. Higher values indicate closer waveform reproduction. Use `--decoded` to write aligned f32 to a new path for listening or an independent intelligibility metric.
+- `received_fec_after_loss` counts packets carrying an LBRR flag just after a loss, even if immediate playout already used PLC. `fec_attempts` counts the frames where the decoder actually used the FEC path. `fec_attempt_samples` and `plc_samples` count missing samples per channel before trimming. A FEC frame can still conceal individual channels or subframes.
+- `payload_kbps` and `pcm16_ratio` count encoded bytes before loss, including the flush and short packets. The ratio compares against 16-bit PCM at the same rate and channel count. `estimated_kbps` adds the optional overhead in `--header-bytes` to every packet. Use `p95_payload_bytes` and `max_payload_bytes` to check packet size. For a total transport budget allow separately for any retransmissions.
+- `encode_realtime` and `decode_realtime` divide the input duration by the median time in each session's data calls. Timing excludes file I/O, initial PCM construction, computing scores and writing results. A value of 100 means one second of audio takes 10 ms of work. These local measurements do not run the CPU load guard or update benchmark history.
+- `enc opus run` accepts the same encoding options and `--output FILE` writes packets with length and actual final range in big-endian order. `dec opus run FILE --check-final-range` and `dec opus compare` can check the range exactly, including zero. `bench audio dec opus check` enables this for the official vectors. Leave it off for files with placeholder ranges.
 
 See the notes on the [encoder](research/audio/enc/opus.md) and the [decoder](research/audio/dec/opus.md).
 

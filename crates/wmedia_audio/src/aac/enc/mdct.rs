@@ -1,129 +1,7 @@
 //! Forward MDCT with the window shapes and block sequences of AAC.
 //!
-//! An N-point transform folds into a DCT-IV of N/2 points, which is computed
-//! with one complex FFT of N/4 points.
-use std::f64::consts::PI;
-
-pub const FRAME: usize = 1024;
-pub const SHORT: usize = 128;
-// The first short window of a frame starts here.
-pub const SHORT_START: usize = 448;
-
-/// Window sequence, numbered as in the bitstream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Sequence {
-    Long = 0,
-    Start = 1,
-    Short = 2,
-    Stop = 3,
-}
-
-// Stockham radix-2 transform on split arrays. It needs no bit reversal and
-// its inner loops vectorize.
-struct Fft {
-    twiddles: Vec<(Vec<f32>, Vec<f32>)>,
-    re: Vec<f32>,
-    im: Vec<f32>,
-}
-
-impl Fft {
-    fn new(n: usize) -> Self {
-        assert!(n.is_power_of_two());
-        let mut twiddles = Vec::new();
-        let mut half = n / 2;
-        while half >= 1 {
-            let angle = |k: usize| -PI * k as f64 / half as f64;
-            twiddles.push((
-                (0..half).map(|k| angle(k).cos() as f32).collect(),
-                (0..half).map(|k| angle(k).sin() as f32).collect(),
-            ));
-            half /= 2;
-        }
-        Self {
-            twiddles,
-            re: vec![0.; n],
-            im: vec![0.; n],
-        }
-    }
-
-    fn run(&mut self, re: &mut Vec<f32>, im: &mut Vec<f32>) {
-        let n = re.len();
-        let mut stride = 1;
-        for (wr, wi) in &self.twiddles {
-            let half = n / 2;
-            let (ar, br) = re.split_at(half);
-            let (ai, bi) = im.split_at(half);
-            for (p, (&wr, &wi)) in wr.iter().zip(wi).enumerate() {
-                let from = p * stride..(p + 1) * stride;
-                let to = 2 * p * stride..2 * (p + 1) * stride;
-                let (ar, br) = (&ar[from.clone()], &br[from.clone()]);
-                let (ai, bi) = (&ai[from.clone()], &bi[from]);
-                let (sr, dr) = self.re[to.clone()].split_at_mut(stride);
-                let (si, di) = self.im[to].split_at_mut(stride);
-                for i in 0..stride {
-                    let (x, y) = (ar[i] - br[i], ai[i] - bi[i]);
-                    sr[i] = ar[i] + br[i];
-                    si[i] = ai[i] + bi[i];
-                    dr[i] = x * wr - y * wi;
-                    di[i] = x * wi + y * wr;
-                }
-            }
-            std::mem::swap(re, &mut self.re);
-            std::mem::swap(im, &mut self.im);
-            stride *= 2;
-        }
-    }
-}
-
-struct Dct4 {
-    fft: Fft,
-    // Rotation before and after the FFT.
-    pre: Vec<(f32, f32)>,
-    post: Vec<(f32, f32)>,
-    re: Vec<f32>,
-    im: Vec<f32>,
-}
-
-impl Dct4 {
-    fn new(m: usize) -> Self {
-        let rotation = |k: usize| {
-            let a = -PI * (8 * k + 1) as f64 / (8 * m) as f64;
-            (a.cos(), a.sin())
-        };
-        let single = |(c, s): (f64, f64)| (c as f32, s as f32);
-        Self {
-            fft: Fft::new(m / 2),
-            // Includes the factor of two in the AAC definition.
-            pre: (0..m / 2)
-                .map(|k| single((2. * rotation(k).0, 2. * rotation(k).1)))
-                .collect(),
-            post: (0..m / 2).map(|k| single(rotation(k))).collect(),
-            re: vec![0.; m / 2],
-            im: vec![0.; m / 2],
-        }
-    }
-
-    fn run(&mut self, x: &mut [f32]) {
-        let m = x.len();
-        for (n, &(c, s)) in self.pre.iter().enumerate() {
-            let (a, b) = (x[2 * n], x[m - 1 - 2 * n]);
-            self.re[n] = a * c - b * s;
-            self.im[n] = a * s + b * c;
-        }
-        self.fft.run(&mut self.re, &mut self.im);
-        for (k, &(c, s)) in self.post.iter().enumerate() {
-            let (a, b) = (self.re[k], self.im[k]);
-            x[2 * k] = a * c - b * s;
-            x[m - 1 - 2 * k] = -(a * s + b * c);
-        }
-    }
-}
-
-fn sine_slope(n: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| (PI * (i as f64 + 0.5) / (2 * n) as f64).sin() as f32)
-        .collect()
-}
+//! An N-point transform folds into a DCT-IV of N/2 points.
+use crate::aac::transform::{Dct4, FRAME, SHORT, SHORT_START, Sequence, sine_slope};
 
 /// All transforms of one frame. Windows are sine shaped, which is window
 /// shape 0 in the bitstream.
@@ -138,8 +16,9 @@ pub struct Mdct {
 impl Mdct {
     pub fn new() -> Self {
         Self {
-            long: Dct4::new(FRAME),
-            short: Dct4::new(SHORT),
+            // The factor of two belongs to the definition in the standard.
+            long: Dct4::new(FRAME, 2.),
+            short: Dct4::new(SHORT, 2.),
             long_slope: sine_slope(FRAME),
             short_slope: sine_slope(SHORT),
             window: vec![0.; 2 * FRAME],
@@ -208,6 +87,7 @@ fn fold(z: &[f32], u: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::PI;
 
     fn noise(n: usize) -> Vec<f32> {
         let mut s = 0x2545f491u32;

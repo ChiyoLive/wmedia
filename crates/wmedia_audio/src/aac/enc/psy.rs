@@ -4,7 +4,7 @@
 //! limit started from libxaac `encoder/ixheaace_psy_configuration.c` and
 //! `ixheaace_psy_utils.c`. The upward slope and the threshold in quiet were
 //! retuned with the ear model of the benchmark.
-use super::tables::{LONG_WIDTHS, SHORT_WIDTHS};
+use crate::aac::tables::{LONG_WIDTHS, SHORT_WIDTHS};
 
 /// Largest number of bands in one frame: 49 long, or 14 in each of 8 groups.
 pub const MAX_BANDS: usize = 112;

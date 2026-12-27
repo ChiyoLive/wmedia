@@ -1,11 +1,25 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "codec")]
+mod codec;
+#[cfg(feature = "codec")]
+mod config;
+#[cfg(feature = "codec")]
 mod decoder;
+#[cfg(feature = "codec")]
 mod encoder;
+mod packet;
 
-pub use decoder::OpusDecoder;
+#[cfg(feature = "codec")]
+pub use config::{
+    Application, BitrateMode, ChannelMode, Fec, FrameDuration, OpusEncoderConfig, Signal,
+};
+#[cfg(feature = "codec")]
+pub use decoder::{DecodeSource, OpusDecoder};
+#[cfg(feature = "codec")]
 pub use encoder::{OpusEncoder, PRIMING};
+pub use packet::{Bandwidth, OpusPacket};
 
 use std::num::NonZeroU32;
 use wmedia_core::{Audio, Bytes, Codec, CodecId, FramingId};
@@ -14,6 +28,17 @@ use wmedia_core::{Audio, Bytes, Codec, CodecId, FramingId};
 const RATE: NonZeroU32 = NonZeroU32::new(48_000).unwrap();
 /// A packet has at most 120 ms.
 const MAX_SAMPLES: usize = 5760;
+
+// Keep 18 dB of headroom above nominal full scale. A valid packet header
+// does not guarantee sensible band energies in a damaged payload.
+#[cfg(feature = "codec")]
+fn bounded_sample(value: f32) -> f32 {
+    if value.is_nan() {
+        0.
+    } else {
+        value.clamp(-8., 8.)
+    }
+}
 
 /// Errors of stream descriptions, packets and sessions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,7 +66,9 @@ pub enum Error {
     Timestamp,
     /// The packet cannot be decoded. The session continues.
     Damaged,
-    /// The codec library failed.
+    /// Input was closed by `finish`. Call `reset` before sending more.
+    Finished,
+    /// A codec operation failed.
     Codec(&'static str),
 }
 
@@ -55,6 +82,7 @@ impl std::fmt::Display for Error {
             Self::Discontinuity => f.write_str("audio does not continue the previous block"),
             Self::Timestamp => f.write_str("timestamp out of range"),
             Self::Damaged => f.write_str("damaged Opus packet"),
+            Self::Finished => f.write_str("Opus input is closed"),
             Self::Codec(reason) => write!(f, "Opus codec failed: {reason}"),
         }
     }

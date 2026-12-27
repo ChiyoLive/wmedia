@@ -8,8 +8,13 @@ description = "Opus stream descriptions, encoder and decoder."
 [lints]
 workspace = true
 
+[features]
+default = ["codec"]
+codec = []
+
+[[test]]
+name = "opus"
+required-features = ["codec"]
+
 [dependencies]
-# The codec itself, in pure Rust. The version is exact, because we measured
-# and tested this one. See the README before changing it.
-rusty-opus = "=1.2.2"
 wmedia_core.workspace = true

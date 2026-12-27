@@ -1,6 +1,6 @@
 //! Sequence parameter sets.
 use crate::{Bits, Error, Feature, ScalingLists, nal, ue, ue8};
-use wmedia_core::{ColorTags, Video};
+use wmedia_core::{ColorTags, TimeBase, Video};
 
 /// Sequence parameter set (clause 7.4.3.2). Sizes of blocks are binary
 /// logarithms.
@@ -195,14 +195,28 @@ impl ReferenceSet {
     }
 }
 
+type TimedSps = (Sps, Option<TimeBase>);
+
 impl Sps {
     /// Read a complete NAL unit.
     pub fn read(unit: &[u8]) -> Result<Self, Error> {
         Self::read_unit(unit)?.1
     }
 
+    /// Read a complete NAL unit and its nominal VUI timing when available.
+    /// This is the time for one POC step when signalled, otherwise one
+    /// clock tick. Prefer actual packet timing for presentation.
+    pub fn read_with_timing(unit: &[u8]) -> Result<(Self, Option<TimeBase>), Error> {
+        Self::parse(unit)?.1
+    }
+
     /// The ID, even if the rest cannot be read.
     pub(crate) fn read_unit(unit: &[u8]) -> Result<(u8, Result<Self, Error>), Error> {
+        let (id, parsed) = Self::parse(unit)?;
+        Ok((id, parsed.map(|(sps, _)| sps)))
+    }
+
+    fn parse(unit: &[u8]) -> Result<(u8, Result<TimedSps, Error>), Error> {
         if nal::Header::read(unit).is_none_or(|header| header.kind != nal::SPS) {
             return Err(Error::InvalidNal);
         }
@@ -216,7 +230,7 @@ impl Sps {
         Ok((id, Self::read_rest(bits, id, layers)))
     }
 
-    fn read_rest(bits: &mut Bits<'_>, id: u8, layers: usize) -> Result<Self, Error> {
+    fn read_rest(bits: &mut Bits<'_>, id: u8, layers: usize) -> Result<TimedSps, Error> {
         let chroma_format = ue8(bits, 3)?;
         let separate_planes = chroma_format == 3 && bits.flag()?;
         // No decoder has larger pictures.
@@ -324,9 +338,11 @@ impl Sps {
             range_extensions: false,
             screen_content: false,
         };
-        if bits.flag()? {
-            sps.read_vui(bits, layers)?;
-        }
+        let timing = if bits.flag()? {
+            sps.read_vui(bits, layers)?
+        } else {
+            None
+        };
         if bits.flag()? {
             let [range, multilayer, three_d, screen] =
                 [bits.flag()?, bits.flag()?, bits.flag()?, bits.flag()?];
@@ -335,11 +351,11 @@ impl Sps {
             sps.range_extensions = range && bits.bits(9)? != 0;
             sps.screen_content = screen && !multilayer && !three_d;
         }
-        Ok(sps)
+        Ok((sps, timing))
     }
 
     // Annex E. Only a part of it matters to decoders.
-    fn read_vui(&mut self, bits: &mut Bits<'_>, layers: usize) -> Result<(), Error> {
+    fn read_vui(&mut self, bits: &mut Bits<'_>, layers: usize) -> Result<Option<TimeBase>, Error> {
         if bits.flag()? && bits.bits(8)? == 255 {
             bits.skip(32)?;
         }
@@ -376,11 +392,19 @@ impl Sps {
                 bits.ue()?;
             }
         }
+        let mut timing = None;
         if bits.flag()? {
-            bits.skip(64)?;
-            if bits.flag()? {
-                bits.ue()?;
-            }
+            // H.265 E.3.1. Some encoders signal several ticks per POC step.
+            let units = bits.bits(32)?;
+            let scale = bits.bits(32)?;
+            let ticks = if bits.flag()? {
+                bits.ue()?.checked_add(1)
+            } else {
+                Some(1)
+            };
+            timing = ticks
+                .and_then(|n| units.checked_mul(n))
+                .and_then(|num| TimeBase::new(num, scale));
             if bits.flag()? {
                 reference_decoder(bits, layers)?;
             }
@@ -391,7 +415,7 @@ impl Sps {
                 bits.ue()?;
             }
         }
-        Ok(())
+        Ok(timing)
     }
 
     /// Visible size.
@@ -489,6 +513,10 @@ pub(crate) mod tests {
 
     /// A unit of a small stream with one set of references.
     pub(crate) fn unit(width: u32, bit_depth: u8, fields: bool) -> Vec<u8> {
+        with_timing(width, bit_depth, fields, None)
+    }
+
+    fn with_timing(width: u32, bit_depth: u8, fields: bool, ticks: Option<u32>) -> Vec<u8> {
         let mut w = BitWriter::default();
         w.bits(0, 4).unwrap();
         // Two temporal layers, the lower one with a level.
@@ -544,7 +572,19 @@ pub(crate) mod tests {
         w.flag(false);
         w.flag(false);
         w.flag(fields);
-        (0..4).for_each(|_| w.flag(false));
+        w.flag(false);
+        w.flag(false);
+        w.flag(ticks.is_some());
+        if let Some(n) = ticks {
+            w.bits(1001, 32).unwrap();
+            w.bits(60_000, 32).unwrap();
+            w.flag(n != 0);
+            if n != 0 {
+                w.ue(n - 1);
+            }
+            w.flag(false);
+        }
+        w.flag(false);
         w.flag(false);
         let mut data = Vec::new();
         wmedia_h264::nal::append_annex_b(
@@ -554,6 +594,20 @@ pub(crate) mod tests {
         )
         .unwrap();
         data.split_off(4)
+    }
+
+    #[test]
+    fn timing_preserves_fractional_rates_and_ticks_per_poc() {
+        for (ticks, rate) in [
+            (None, None),
+            (Some(0), Some(60_000)),
+            (Some(2), Some(30_000)),
+        ] {
+            let unit = with_timing(176, 8, false, ticks);
+            let (sps, timing) = Sps::read_with_timing(&unit).unwrap();
+            assert_eq!(sps, Sps::read(&unit).unwrap());
+            assert_eq!(timing, rate.and_then(|r| TimeBase::new(1001, r)));
+        }
     }
 
     #[test]

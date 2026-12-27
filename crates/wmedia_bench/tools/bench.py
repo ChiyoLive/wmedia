@@ -15,6 +15,7 @@ COMPONENTS = {
     "video dec av1": ("video/dec", "decode"),
     "audio enc aac": ("audio/enc", "encode"),
     "audio enc opus": ("audio/enc", "encode"),
+    "audio dec aac": ("audio/dec", "decode"),
     "audio dec opus": ("audio/dec", "decode"),
     "mux mp4": ("mux", "mux"),
     "mux fmp4": ("mux", "mux"),

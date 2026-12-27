@@ -21,14 +21,18 @@ fn encode<E>(
     input: &Path,
     frame: usize,
     output: Option<&Path>,
-    write: impl Fn(&mut BufWriter<File>, &Packet<Audio>) -> Result<()>,
+    write: impl Fn(&mut BufWriter<File>, &Packet<Audio>, &E) -> Result<()>,
 ) -> Result<()>
 where
     E: Encoder<Input = PcmBlock, Media = Audio> + Session<Error: std::error::Error + 'static>,
 {
     let media = encoder.stream().media;
     let mut input = BufReader::new(File::open(input)?);
-    let mut output = output.map(File::create).transpose()?.map(BufWriter::new);
+    // A misspelled destination can alias the input, even through a link.
+    let mut output = output
+        .map(File::create_new)
+        .transpose()?
+        .map(BufWriter::new);
     let mut block = vec![0; frame * media.channels.get() as usize * 4];
     let (mut packets, mut bytes, mut inside) = (0u64, 0, Duration::ZERO);
     loop {
@@ -40,7 +44,7 @@ where
                 packets += 1;
                 bytes += packet.data.len();
                 if let Some(output) = &mut output {
-                    write(output, &packet)?;
+                    write(output, &packet, encoder)?;
                 }
             }
             Output::NeedInput => {

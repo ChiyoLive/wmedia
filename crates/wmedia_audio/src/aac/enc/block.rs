@@ -3,7 +3,7 @@
 //!
 //! The high-pass filter, energy tracking and grouping follow libxaac
 //! `encoder/ixheaace_block_switch.c` and `ixheaace_rom.c`.
-use super::mdct::{SHORT, Sequence};
+use crate::aac::transform::{SHORT, Sequence};
 
 const MIN_ENERGY: f32 = 1e6;
 

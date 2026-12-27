@@ -2,7 +2,11 @@
 #![forbid(unsafe_code)]
 
 use std::num::NonZeroU32;
-use wmedia_core::{Audio, Bytes, Codec, CodecId, FramingId};
+use wmedia_core::{Audio, Bytes, Codec, CodecId, FramingId, Speaker};
+
+mod layout;
+use layout::Layout;
+pub use layout::{Channels, Element};
 
 /// Errors while reading or writing a stream description.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,7 +70,7 @@ pub struct Sbr {
 pub struct AudioSpecificConfig {
     profile: Profile,
     sample_rate: NonZeroU32,
-    channels: u8,
+    layout: Layout,
     short_frames: bool,
     sbr: Option<Sbr>,
 }
@@ -98,7 +102,7 @@ impl AudioSpecificConfig {
         Ok(Self {
             profile: Profile::Lc,
             sample_rate: media.sample_rate,
-            channels,
+            layout: Layout::Standard(channels),
             short_frames: false,
             sbr: None,
         })
@@ -120,13 +124,34 @@ impl AudioSpecificConfig {
         if self.short_frames { 960 } else { 1024 }
     }
 
+    /// Sample rate of the core stream, without bandwidth extension.
+    pub fn core_rate(&self) -> NonZeroU32 {
+        self.sample_rate
+    }
+
+    /// The elements of an access unit that carry sound, in their order.
+    pub fn elements(&self) -> Vec<Element> {
+        self.layout.elements()
+    }
+
+    /// Speakers of the decoded audio in the order of [`Speaker`]. A single
+    /// channel is the front center.
+    pub fn speakers(&self) -> Vec<Speaker> {
+        if self.sbr.is_some_and(|sbr| sbr.parametric_stereo) {
+            return vec![Speaker::FrontLeft, Speaker::FrontRight];
+        }
+        let mut speakers: Vec<_> = self
+            .elements()
+            .iter()
+            .flat_map(|e| e.channels.speakers())
+            .collect();
+        speakers.sort_unstable();
+        speakers
+    }
+
     /// Properties of the decoded audio.
     pub fn media(&self) -> Audio {
-        let channels = match (self.channels, self.sbr) {
-            (_, Some(sbr)) if sbr.parametric_stereo => 2,
-            (7, _) => 8,
-            (n, _) => n.into(),
-        };
+        let channels = self.speakers().len() as u32;
         Audio {
             sample_rate: self.sbr.map_or(self.sample_rate, |sbr| sbr.sample_rate),
             channels: NonZeroU32::new(channels).unwrap_or(NonZeroU32::MIN),
@@ -139,8 +164,8 @@ impl AudioSpecificConfig {
         let mut object = r.object()?;
         let sample_rate = r.rate()?;
         let channels = match r.bits(4)? {
-            0 | 11 | 12 | 14 => return Err(Error::Unsupported),
-            n @ 1..=7 => n as u8,
+            14 => return Err(Error::Unsupported),
+            n @ (0..=7 | 11 | 12) => n as u8,
             _ => return Err(Error::Range),
         };
         let mut sbr = None;
@@ -164,6 +189,10 @@ impl AudioSpecificConfig {
             r.bits(14)?; // coreCoderDelay
         }
         r.bits(1)?; // extensionFlag
+        let layout = match channels {
+            0 => Layout::read(&mut r)?,
+            n => Layout::Standard(n),
+        };
         if sbr.is_none() && r.left() >= 16 && r.bits(11)? == SYNC_SBR {
             // The backward compatible form can also say that SBR is absent.
             if r.object()? == SBR && r.bits(1)? != 0 {
@@ -175,13 +204,21 @@ impl AudioSpecificConfig {
                 });
             }
         }
-        if sbr.is_some_and(|sbr| sbr.parametric_stereo) && channels != 1 {
+        if sbr.is_some_and(|sbr| sbr.parametric_stereo)
+            && !matches!(
+                layout.elements()[..],
+                [Element {
+                    channels: Channels::Single(_),
+                    ..
+                }]
+            )
+        {
             return Err(Error::Range);
         }
         Ok(Self {
             profile,
             sample_rate,
-            channels,
+            layout,
             short_frames,
             sbr,
         })
@@ -205,13 +242,23 @@ impl AudioSpecificConfig {
             5,
         );
         w.rate(self.sample_rate);
-        w.bits(self.channels.into(), 4);
+        w.bits(
+            match self.layout {
+                Layout::Standard(n) => n.into(),
+                Layout::Program { .. } => 0,
+            },
+            4,
+        );
         if let Some(sbr) = self.sbr {
             w.rate(sbr.sample_rate);
             w.bits(object, 5);
         }
         w.bits(self.short_frames.into(), 1);
         w.bits(0, 2); // no core coder, no extension
+        if let Layout::Program { .. } = self.layout {
+            let rate = RATES.iter().position(|&r| r == self.sample_rate.get());
+            self.layout.write(&mut w, object, rate.unwrap_or(3) as u32);
+        }
         w.data
     }
 }
@@ -222,6 +269,10 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    fn align(&mut self) {
+        self.position = self.position.next_multiple_of(8);
+    }
+
     fn left(&self) -> usize {
         8 * self.data.len() - self.position
     }
@@ -262,6 +313,10 @@ struct Writer {
 }
 
 impl Writer {
+    fn align(&mut self) {
+        self.used = self.used.next_multiple_of(8);
+    }
+
     fn bits(&mut self, value: u32, count: usize) {
         for i in (0..count).rev() {
             if self.used.is_multiple_of(8) {
@@ -353,6 +408,42 @@ mod tests {
     }
 
     #[test]
+    fn channels_have_places() {
+        use Speaker::*;
+        let speakers = |bytes: &[u8]| AudioSpecificConfig::read(bytes).unwrap().speakers();
+        let front = [FrontLeft, FrontRight, FrontCenter];
+        assert_eq!(speakers(&[0x11, 0x88]), [FrontCenter]);
+        assert_eq!(speakers(&[0x11, 0x98]), front);
+        assert_eq!(
+            speakers(&[0x11, 0xb0]),
+            [&front[..], &[LowFrequency, BackLeft, BackRight]].concat()
+        );
+        assert_eq!(
+            speakers(&[0x11, 0xd8]),
+            [&front[..], &[LowFrequency, BackCenter, SideLeft, SideRight]].concat()
+        );
+        let surround = [LowFrequency, BackLeft, BackRight, SideLeft, SideRight];
+        assert_eq!(speakers(&[0x11, 0xe0]), [&front[..], &surround].concat());
+        // The description that the encoder of FFmpeg writes for 5.1 with
+        // side speakers, which its program calls back speakers.
+        let program = [
+            0x11, 0x80, 0x04, 0xc8, 0x05, 0x00, 0x01, 0x08, 0x80, 0x0d, 0x4c, 0x61, 0x76, 0x63,
+            0x36, 0x33, 0x2e, 0x32, 0x34, 0x2e, 0x31, 0x30, 0x30, 0x56, 0xe5, 0x00,
+        ];
+        let config = AudioSpecificConfig::read(&program).unwrap();
+        assert_eq!(
+            config.speakers(),
+            [&front[..], &[LowFrequency, BackLeft, BackRight]].concat()
+        );
+        assert_eq!(config.media(), media(48_000, 6));
+        assert_eq!(AudioSpecificConfig::read(&config.write()), Ok(config));
+        // Every truncated form is an error, and none panics.
+        for n in 0..12 {
+            assert!(AudioSpecificConfig::read(&program[..n]).is_err());
+        }
+    }
+
+    #[test]
     fn refuse_reserved_unsupported_and_short_descriptions() {
         for (bytes, error) in [
             (&[][..], Error::Truncated),
@@ -361,8 +452,17 @@ mod tests {
             // Reserved rate and channel configurations.
             (&[0x16, 0x90], Error::Range),
             (&[0x11, 0xc0], Error::Range),
-            // Channels in a program config element, error resilient LC, USAC.
-            (&[0x11, 0x80], Error::Unsupported),
+            // The program config element is missing.
+            (&[0x11, 0x80], Error::Truncated),
+            // Height channels in both ways, error resilient LC, USAC.
+            (
+                &[
+                    0x11, 0x80, 0x04, 0xcc, 0x05, 0x20, 0x01, 0x09, 0x44, 0x00, 0x03, 0xac, 0x04,
+                    0x2f,
+                ],
+                Error::Unsupported,
+            ),
+            (&[0x11, 0xf0], Error::Unsupported),
             (&[0x89, 0x90], Error::Unsupported),
             (&[0xf9, 0x46, 0x40], Error::Unsupported),
             // Parametric stereo on a stereo core.

@@ -24,6 +24,7 @@
 
 - [AAC](audio/enc/aac.md)：和其他编码器比较噪声与速度，以及哪些做法有效
 - [Opus 编码器](audio/enc/opus.md)：和 libopus 比较噪声与速度，以及码率分配的影响
+- [AAC 解码器](audio/dec/aac.md)：和 FFmpeg 比较速度，以及 ISO 码流和耗时分布
 - [Opus 解码器](audio/dec/opus.md)：和 libopus 比较速度，以及测试向量、丢包和损坏数据
 
 ### 封装器

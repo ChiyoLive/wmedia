@@ -1,8 +1,12 @@
-//! Read planar frames directly or decode a local clip through an external test tool.
+//! Input policy and planar readers. Compressed files go through the facade first.
+mod native;
+mod packets;
+
 use super::{Args, Result};
+use crate::cli::InputBackend;
 use std::{
     fs::File,
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Cursor, Read, Seek},
     path::Path,
     process::{Command, Stdio},
 };
@@ -80,21 +84,33 @@ fn line(reader: &mut dyn BufRead) -> Result<String> {
 }
 
 pub(crate) struct Source<'a> {
-    reader: &'a mut dyn BufRead,
+    frames: Frames<'a>,
     pub format: Format,
-    y4m: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub prefetch: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub decoder: Option<&'a mut std::process::Child>,
 }
 
+enum Frames<'a> {
+    Planar {
+        reader: &'a mut dyn BufRead,
+        y4m: bool,
+        pool: FramePool<Yuv420p>,
+    },
+    Native(Box<native::Reader>),
+}
+
 impl Source<'_> {
-    pub fn next(&mut self, pool: &mut FramePool<Yuv420p>) -> Result<Option<Frame<Yuv420p>>> {
-        if self.reader.fill_buf()?.is_empty() {
+    pub fn next(&mut self) -> Result<Option<Frame<Yuv420p>>> {
+        let (reader, y4m, pool) = match &mut self.frames {
+            Frames::Native(source) => return source.next(),
+            Frames::Planar { reader, y4m, pool } => (&mut **reader, *y4m, pool),
+        };
+        if reader.fill_buf()?.is_empty() {
             return Ok(None);
         }
-        if self.y4m && line(self.reader)?.split_ascii_whitespace().next() != Some("FRAME") {
+        if y4m && line(reader)?.split_ascii_whitespace().next() != Some("FRAME") {
             return Err("invalid Y4M frame header".into());
         }
         let mut frame = pool.try_acquire().ok_or("frame pool exhausted")?;
@@ -102,10 +118,10 @@ impl Source<'_> {
         for (i, width) in [w, w / 2, w / 2].into_iter().enumerate() {
             let (plane, stride) = frame.plane_mut(i).ok_or("missing I420 plane")?;
             if stride == width {
-                self.reader.read_exact(plane)?;
+                reader.read_exact(plane)?;
             } else {
                 for row in plane.chunks_exact_mut(stride) {
-                    self.reader.read_exact(&mut row[..width])?;
+                    reader.read_exact(&mut row[..width])?;
                 }
             }
         }
@@ -113,7 +129,104 @@ impl Source<'_> {
     }
 }
 
+// Keep the bytes consumed during format detection. A pipe has no second
+// chance to probe, seek or hand the original input to another program.
+enum Data {
+    File(File, u64),
+    Pipe(Box<dyn Read>),
+}
+
+impl Data {
+    fn open(path: &Path) -> Result<Self> {
+        if path == Path::new("-") {
+            return Ok(Self::Pipe(Box::new(io::stdin())));
+        }
+        let file = File::open(path)?;
+        Ok(
+            if let Ok(meta) = file.metadata()
+                && meta.is_file()
+            {
+                Self::File(file, meta.len())
+            } else {
+                Self::Pipe(Box::new(file))
+            },
+        )
+    }
+
+    fn reader(&mut self) -> &mut dyn Read {
+        match self {
+            Self::File(file, _) => file,
+            Self::Pipe(pipe) => pipe,
+        }
+    }
+
+    fn probe(mut self) -> Result<(Self, Vec<u8>)> {
+        let mut prefix = Vec::with_capacity(512);
+        self.reader().take(9).read_to_end(&mut prefix)?;
+        if prefix.first() == Some(&0x47) || prefix.get(4) == Some(&0x47) {
+            // Three TS sync bytes distinguish 188, 192 and 204 byte packets.
+            self.reader().take(503).read_to_end(&mut prefix)?;
+        }
+        let data = match self {
+            Self::File(mut file, size) => {
+                file.rewind()?;
+                Self::File(file, size)
+            }
+            Self::Pipe(pipe) => Self::Pipe(Box::new(Cursor::new(prefix.clone()).chain(pipe))),
+        };
+        Ok((data, prefix))
+    }
+}
+
 pub(crate) fn read<T>(args: &Args, encode: impl FnOnce(Source<'_>) -> Result<T>) -> Result<T> {
+    let stdin = args.input == Path::new("-");
+    let extension = super::extension(&args.input);
+    let planar = args.raw.is_some() || extension == "y4m";
+    if !planar && matches!(extension.as_str(), "yuv" | "i420") {
+        return Err("specify --raw WIDTHxHEIGHT@FPS for I420".into());
+    }
+    // A frame may be held by the encoder and another by its input worker.
+    let capacity = args.encoding().0.lookahead() + 2;
+    let mut direct = None;
+    if planar || args.input_backend != InputBackend::Ffmpeg {
+        let data = Data::open(&args.input)?;
+        let (data, prefix) = if planar {
+            (data, Vec::new())
+        } else {
+            data.probe()?
+        };
+        if planar || prefix.starts_with(b"YUV4MPEG2") {
+            if args.start.is_some() || args.duration.is_some() {
+                return Err("--start and --duration require compressed video input".into());
+            }
+            direct = Some(data);
+        } else {
+            let regular = matches!(data, Data::File(..));
+            let source = packets::Packets::open(data, &prefix, &extension)
+                .and_then(|packets| native::Reader::open(args, capacity, packets));
+            match source {
+                Ok(source) => {
+                    return encode(Source {
+                        format: source.format,
+                        frames: Frames::Native(Box::new(source)),
+                        #[cfg(not(target_arch = "wasm32"))]
+                        prefetch: regular,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        decoder: None,
+                    });
+                }
+                Err(error)
+                    if regular
+                        && args.input_backend == InputBackend::Auto
+                        && native::unavailable(error.as_ref()) =>
+                {
+                    eprintln!("wmedia input unavailable ({error}), using ffmpeg");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     let run =
         |input: &mut dyn BufRead, prefetch: bool, decoder: Option<&mut std::process::Child>| {
             #[cfg(target_arch = "wasm32")]
@@ -122,32 +235,25 @@ pub(crate) fn read<T>(args: &Args, encode: impl FnOnce(Source<'_>) -> Result<T>)
                 Some(format) => format,
                 None => Format::y4m(input)?,
             };
+            let pool = FramePool::new(format.size, capacity).ok_or("invalid frame pool")?;
             encode(Source {
-                reader: input,
                 format,
-                y4m: args.raw.is_none(),
+                frames: Frames::Planar {
+                    reader: input,
+                    y4m: args.raw.is_none(),
+                    pool,
+                },
                 #[cfg(not(target_arch = "wasm32"))]
                 prefetch,
                 #[cfg(not(target_arch = "wasm32"))]
                 decoder,
             })
         };
-    if args.raw.is_some() || args.input == Path::new("-") || super::extension(&args.input) == "y4m"
-    {
-        if args.start.is_some() || args.duration.is_some() {
-            return Err("--start and --duration require a video file input".into());
-        }
-        return if args.input == Path::new("-") {
-            run(&mut io::stdin().lock(), false, None)
-        } else {
-            let file = File::open(&args.input)?;
-            let regular = file.metadata().is_ok_and(|m| m.is_file());
-            run(&mut BufReader::new(file), regular, None)
-        };
+    if let Some(mut data) = direct {
+        let regular = matches!(data, Data::File(..));
+        return run(&mut BufReader::new(data.reader()), regular, None);
     }
-    if matches!(super::extension(&args.input).as_str(), "yuv" | "i420") {
-        return Err("specify --raw WIDTHxHEIGHT@FPS for I420".into());
-    }
+
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
         "-nostdin",
@@ -157,10 +263,17 @@ pub(crate) fn read<T>(args: &Args, encode: impl FnOnce(Source<'_>) -> Result<T>)
         "-protocol_whitelist",
         "file,pipe",
     ]);
-    if let Some(start) = args.start {
-        cmd.args(["-ss", &start.to_string()]);
+    if stdin {
+        cmd.args(["-i", "pipe:0"]);
+        if let Some(start) = args.start {
+            cmd.args(["-ss", &start.to_string()]);
+        }
+    } else {
+        if let Some(start) = args.start {
+            cmd.args(["-ss", &start.to_string()]);
+        }
+        cmd.arg("-i").arg(args.input.canonicalize()?);
     }
-    cmd.arg("-i").arg(args.input.canonicalize()?);
     if let Some(seconds) = args.duration {
         cmd.args(["-t", &seconds.to_string()]);
     }

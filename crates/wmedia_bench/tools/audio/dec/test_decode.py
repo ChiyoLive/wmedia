@@ -22,7 +22,8 @@ class DecodeTests(unittest.TestCase):
         self.root = Path(folder.name)
         self.args = SimpleNamespace(bin="wmedia_bench", format="opus", root=self.root, rounds=1, save=False,
                                     machine="cpu", results=self.root / "history.csv")
-        self.row = {"stream_id": "a", "codec": "opus", "frames": "1920", "stream_sha256": "1", "output_sha256": "2"}
+        self.row = {"stream_id": "a", "codec": "opus", "frames": "1920", "stream_sha256": "1", "output_sha256": "2",
+                    "mono_sha256": "3"}
         path = decode.streams.stream_path(self.row, self.root)
         path.parent.mkdir()
         path.write_bytes(VECTOR)
@@ -38,20 +39,37 @@ class DecodeTests(unittest.TestCase):
                   redirect_stdout(StringIO()) as out):
                 self.assertEqual(decode.check(self.args, {"a": self.row}), not text)
                 self.assertIn(text, out.getvalue())
-                self.assertEqual({call.args[0][-1] for call in run.call_args_list}, {"1", "2"})
+                # Each has its own right output.
+                self.assertEqual({(call.args[0][-1], Path(call.args[0][-3]).name) for call in run.call_args_list},
+                                 {("1", "3.s16"), ("2", "2.s16")})
+
+    def test_only_official_opus_vectors_supply_a_reference_range(self):
+        done = subprocess.CompletedProcess([], 0, "", "samples=1920\nsnr_db=70\nlargest=0.5")
+        for provider, verify in [("opus", True), ("synthetic", False)]:
+            with patch.object(decode.subprocess, "run", return_value=done) as run:
+                self.assertEqual(decode.problem(self.args, self.row | {"provider": provider}, 2), "")
+                self.assertEqual("--check-final-range" in run.call_args.args[0], verify)
+
+    def test_mono_may_differ_by_two_steps(self):
+        for largest, wrong in (("1", []), ("1.00390625", [2]), ("2", [2]),
+                               ("2.00341796875", [1, 2]), ("NaN", [1, 2])):
+            done = subprocess.CompletedProcess([], 0, "", f"samples=1920\nsnr_db=70\nlargest={largest}")
+            with patch.object(decode.subprocess, "run", return_value=done):
+                self.assertEqual([c for c in (1, 2) if decode.problem(self.args, self.row, c)], wrong)
 
     def test_speed_repeats_the_stream_and_refuses_wrong_decoders(self):
         seen = []
 
         def side(speed):
-            def run(_, stream, seconds):
-                packets = decode.ogg.read_vector(stream.read_bytes())
-                self.assertEqual(decode.ogg.read(stream.with_suffix(".ogg").read_bytes()), packets)
-                seen.append((len(packets), seconds))
+            def run(_, stream, count, seconds):
+                data = stream.read_bytes()
+                packets = len(decode.ogg.read(data)) if data.startswith(b"OggS") else count * 2
+                seen.append((packets, seconds))
                 return {"realtime": speed, "cpu": 1, "memory": 9}
             return run
         with (patch.object(decode, "SIDES", {"wmedia": side(300), "ffmpeg": side(200)}), patch.object(decode, "LONG", 1),
               patch.object(decode, "check", return_value=True) as check, patch.object(decode.threads, "clock"),
+              patch.object(decode, "sound", return_value=(1920, 48_000, 2)),
               patch.object(decode.records, "versions", return_value=version("a", "b")),
               patch.object(decode.process, "machine", return_value="cpu"),
               patch.object(decode.cpu_load, "host", lambda: None),
@@ -61,6 +79,34 @@ class DecodeTests(unittest.TestCase):
             self.assertIn("| a | 300 / 200 | 150% |", out.getvalue())
             check.return_value = False
             self.assertRaises(ValueError, decode.speed, self.args, {"a": self.row})
+
+    def test_aac_has_limits_for_each_kind_of_stream(self):
+        self.args.format = "aac"
+        good = {"samples": "4096", "missing": "2048", "largest": "0.3", "rms": "0.01", "bands_db": "0", "snr_db": "90"}
+        for name, change, text in (("a", {}, ""), ("a", {"missing": "0"}, "4096 samples for 2048"),
+                                   ("a", {"missing": "1024", "samples": "3072"}, "3072 samples"),
+                                   ("a", {"largest": "2.01"}, "up to 2.01"), ("a", {"rms": "0.3"}, "RMS 0.3"),
+                                   ("a", {"rms": "NaN"}, "RMS NaN"),
+                                   ("al18_48", {"largest": "9000", "rms": "800"}, ""),
+                                   ("al18_48", {"bands_db": "0.2"}, "noise that is 0.2 dB off")):
+            row = self.row | {"stream_id": name, "codec": "aac", "frames": "2048", "mono_sha256": ""}
+            done = subprocess.CompletedProcess([], 0, "", "\n".join(f"{k}={v}" for k, v in (good | change).items()))
+            with (self.subTest(name=name, change=change), patch.object(decode.subprocess, "run", return_value=done) as run,
+                  redirect_stdout(StringIO()) as out):
+                self.assertEqual(decode.check(self.args, {name: row}), not text)
+                self.assertIn(text, out.getvalue())
+                self.assertEqual(Path(run.call_args.args[0][-1]).name, "2.s24")
+
+    def test_ffmpeg_gives_the_right_output_of_a_cut(self):
+        self.args.format = "aac"
+        row = self.row | {"codec": "aac", "output_sha256": ""}
+        path = decode.streams.stream_path(row, self.root)
+        path.write_bytes(decode.aac.pack([bytes.fromhex("1190"), b"unit"]))
+        with patch.object(decode.subprocess, "run") as run:
+            out = decode.right_output(self.args, row, 0, self.root)
+        cmd = run.call_args.args[0]
+        self.assertEqual((cmd[0], cmd[-1]), ("ffmpeg", out))
+        self.assertIn(b"A_AAC", Path(cmd[cmd.index("-i") + 1]).read_bytes())
 
 
 if __name__ == "__main__":
