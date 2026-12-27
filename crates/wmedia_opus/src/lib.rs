@@ -1,10 +1,14 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "codec")]
 mod decoder;
+#[cfg(feature = "codec")]
 mod encoder;
 
+#[cfg(feature = "codec")]
 pub use decoder::OpusDecoder;
+#[cfg(feature = "codec")]
 pub use encoder::{OpusEncoder, PRIMING};
 
 use std::num::NonZeroU32;

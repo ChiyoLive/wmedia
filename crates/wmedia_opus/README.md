@@ -2,7 +2,11 @@
 
 Opus stream descriptions, an encoder and a decoder with the session interface of `wmedia_core`. There is no platform code and no IO. The codec itself is [rusty-opus](https://github.com/Remade-With-Rust/rusty-opus), which is written in Rust and needs no C compiler. None of its types appear here.
 
+Use `default-features = false` for just the stream description, `OpusHead` and `PacketInfo`. The default `codec` feature adds both sessions and their implementation.
+
 ```rust
+# #[cfg(feature = "codec")]
+# {
 use wmedia_core::{Audio, Decoder, Encoder, Output, PcmBlock, Session};
 use wmedia_opus::{OpusDecoder, OpusEncoder, PRIMING};
 
@@ -26,6 +30,7 @@ for block in vec![0f32; 48_000 * 2].chunks(960) {
     }
 }
 encoder.finish()?;
+# }
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
