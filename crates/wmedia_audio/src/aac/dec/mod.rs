@@ -53,6 +53,9 @@ pub struct AacDecoder {
     output: VecDeque<PcmBlock>,
     // Position after the last block, in seconds as ticks of its rate.
     next: Option<Timestamp>,
+    // If set, index perceptual noise by position relative to the first
+    // presented sample. Ordinary packet sessions keep a continuous generator.
+    noise_origin: Option<i64>,
     finished: bool,
 }
 
@@ -401,6 +404,16 @@ impl AacDecoder {
         Self::default()
     }
 
+    /// Make perceptual noise substitution repeatable across file seeks.
+    /// Pass the presentation origin in stream ticks. Timestamped access
+    /// units then depend on their position within the track, independent
+    /// of any noise bands skipped during a seek. Normal overlap preroll
+    /// still applies. Reset keeps this setting.
+    pub fn with_noise_origin(mut self, ticks: i64) -> Self {
+        self.noise_origin = Some(ticks);
+        self
+    }
+
     /// Filter-bank delay in samples at the current output rate. Zero before
     /// decoding, for a plain LC stream and when HE-AAC support is disabled.
     pub fn extension_delay(&self) -> usize {
@@ -469,6 +482,19 @@ impl AacDecoder {
             }
             None => self.next,
         };
+        if let (Some(origin), Some(pts)) = (self.noise_origin, packet.timing.pts) {
+            let delta = pts.checked_sub(origin).ok_or(Error::Timestamp)?;
+            let sample = packet
+                .stream
+                .time_base
+                .rescale(
+                    delta,
+                    TimeBase::from_sample_rate(state.core_rate),
+                    Rounding::Nearest,
+                )
+                .ok_or(Error::Timestamp)?;
+            state.random = Random::at(sample);
+        }
         if let Err(e) = state.read(&packet.data) {
             state.interrupt();
             // The next packet starts where this one would have ended.
@@ -493,6 +519,48 @@ impl AacDecoder {
 }
 
 const FINEST: NonZeroU32 = NonZeroU32::new(96_000).unwrap();
+
+#[test]
+fn noise_after_a_seek_depends_on_the_track_position() {
+    use crate::aac::enc::bits::Writer;
+    let mut bits = Writer::default();
+    bits.put(0, 7); // One mono element.
+    bits.put(150, 8);
+    bits.put(0, 4); // Long window.
+    bits.put(1, 6); // One band.
+    bits.put(0, 1);
+    bits.put(13, 4); // Noise substitution.
+    bits.put(1, 5);
+    bits.put(256, 9);
+    bits.put(0, 3); // No other tools.
+    bits.put(7, 3);
+    let config = AudioSpecificConfig::read(&[0x11, 0x88]).unwrap();
+    let mut packet = Packet {
+        stream: StreamDesc::for_codec::<Aac>(&config, TimeBase::new(1, 48_000).unwrap()),
+        data: bits.finish().into(),
+        timing: Default::default(),
+        flags: Default::default(),
+    };
+    let mut play = |origin, first| {
+        let mut decoder = AacDecoder::new().with_noise_origin(origin);
+        (first..6)
+            .map(|i| {
+                packet.timing.pts = Some(origin + i * 1024);
+                decoder.send(packet.clone()).unwrap();
+                let Output::Ready(block) = decoder.receive().unwrap() else {
+                    panic!()
+                };
+                block.channel(0).unwrap().to_vec()
+            })
+            .collect::<Vec<_>>()
+    };
+    let reference = play(0, -1);
+    assert_ne!(reference[4], reference[5]);
+    // One preceding access unit restores the filter bank overlap. An
+    // empty movie edit shifts packet times and the origin together.
+    assert_eq!(reference[4..], play(0, 2)[1..]);
+    assert_eq!(reference, play(12_000, -1));
+}
 
 #[test]
 fn in_band_extension_respects_feature() {

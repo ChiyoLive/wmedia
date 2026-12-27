@@ -149,6 +149,13 @@ impl Default for Random {
 }
 
 impl Random {
+    /// Use high product bits so equal 1024-sample steps vary even the low
+    /// bits of the initial state. The generator within a packet is unchanged.
+    pub(super) fn at(sample: i64) -> Self {
+        let mixed = (sample as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        Self(Self::default().0 ^ (mixed >> 32) as u32)
+    }
+
     fn next(&mut self) -> f32 {
         self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         self.0 as i32 as f32

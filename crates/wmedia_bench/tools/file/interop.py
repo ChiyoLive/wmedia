@@ -245,7 +245,8 @@ class Suite:
             ("vorbis", "ogg", "-c:a libvorbis -q:a 6"),
             ("opus", "ogg", "-c:a libopus -b:a 128k -frame_duration 20"),
             ("opus-short", "opus", "-c:a libopus -b:a 128k -frame_duration 20"),
-            ("lc", "m4a", "-c:a aac -b:a 192k -movie_timescale 48000"),
+            ("lc", "m4a", "-c:a aac -b:a 192k -aac_pns 0 -movie_timescale 48000"),
+            ("pns", "m4a", "-c:a aac -b:a 192k -aac_coder twoloop -aac_pns 1 -movie_timescale 48000"),
         ):
             source = short if name == "opus-short" else full
             if fmt == "mp3":
@@ -266,11 +267,27 @@ class Suite:
             error = relative(samples[:n], other[:n])
             print("minimum correlation", round(min(s["correlation"] for s in scores), 4),
                   "external relative RMS", error, "external frames", len(other) // 2, flush=True)
-            self.save(name + "-markers", dict(markers=scores, reference_frames=len(other) // 2,
-                                               compared=n // 2, relative_rms=error))
+            metrics = dict(markers=scores, reference_frames=len(other) // 2, compared=n // 2, relative_rms=error)
+            require(abs(len(other) - len(samples)) <= 2 * 1024, f"{name}: external length")
+            if name == "pns":
+                # Generated noise has a specified energy, but its samples
+                # depend on the decoder. Still require exact marker timing
+                # and the same strict seek error as for every other input.
+                def power(pcm, c):
+                    return sum(v * v for v in pcm[c:n:2])
+
+                db = [10 * math.log10(power(samples, c) / power(other, c)) for c in (0, 1)]
+                require(all(abs(v) < 0.5 for v in db), f"PNS channel energy difference {db} dB")
+                self.save(name + "-markers", dict(**metrics, channel_db=db))
+                shifted = self.tmp / "pns-edit.m4a"
+                shifted.write_bytes(late_movie(path.read_bytes()))
+                edit, edited_pcm = self.play("pns-edit", shifted, binary=self.args.lc_bin)
+                require(edited_pcm == data and bench.formats(edit["sequence"]) == [(0, RATE // 4, RATE, 2)],
+                        "empty edit changed synthesized noise")
+                continue
+            self.save(name + "-markers", metrics)
             limit = 0.02 if name.startswith("opus") else 0.001
-            require(abs(len(other) - len(samples)) <= 2 * 1024 and error < limit,
-                    f"{name}: external relative RMS {error} or a short reference")
+            require(error < limit, f"{name}: external relative RMS {error}")
             if name == "opus-short":
                 gain = self.tmp / "gain"
                 gain.write_bytes(gained_opus(path.read_bytes()))

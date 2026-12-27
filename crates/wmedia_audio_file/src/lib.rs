@@ -81,7 +81,7 @@ fn vorbis_error(e: wmedia_vorbis::Error) -> Error {
 }
 
 impl Engine {
-    fn new(stream: &StreamDesc<Audio>) -> Result<Self> {
+    fn new(stream: &StreamDesc<Audio>, presentation: Option<&Range<i64>>) -> Result<Self> {
         let c = &stream.codec;
         match (c.codec.0, c.framing.0) {
             ("vorbis", "vorbis/packet") => Ok(Self::Vorbis(Box::new(
@@ -99,7 +99,9 @@ impl Engine {
                 if config.sbr().is_some() && !cfg!(feature = "he-aac") {
                     return Err(Error::Unsupported("HE-AAC (enable he-aac)"));
                 }
-                Ok(Self::Aac(Box::default(), config.speakers()))
+                let start = presentation.map_or(0, |range| range.start);
+                let decoder = AacDecoder::new().with_noise_origin(start);
+                Ok(Self::Aac(Box::new(decoder), config.speakers()))
             }
             ("opus", "opus/packet") => {
                 let decoder = OpusDecoder::new(stream.media)
@@ -172,7 +174,7 @@ impl FileDecoder {
         let AnyStream::Audio(stream) = &track.stream else {
             return Err(Error::NotAudio);
         };
-        let engine = Engine::new(stream)?;
+        let engine = Engine::new(stream, track.presentation.as_ref())?;
         Ok(Self {
             id: track.id,
             stream: stream.clone(),
@@ -413,7 +415,7 @@ impl Session for FileDecoder {
     }
 
     fn reset(&mut self) -> Result<()> {
-        self.engine = Engine::new(&self.stream)?;
+        self.engine = Engine::new(&self.stream, self.presentation.as_ref())?;
         self.finished = false;
         self.next = None;
         self.end = None;

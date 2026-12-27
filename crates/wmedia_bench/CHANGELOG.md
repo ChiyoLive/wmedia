@@ -4,6 +4,7 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## Unreleased
 
+- The AAC-LC file generator explicitly checks both settings of perceptual noise substitution, including seek repeatability and an empty edit.
 - Generated CBR and VBR MP3 checks now separate exact source length from files whose end edits span a packet boundary. Both cases retain exact frame counts.
 - File checks use the active PCM clock at each seek and verify late activation of SBR without overlapping output.
 - The `file_audio` probe identifies unsupported tracks with their original tag and reason and includes the declared audio clock.
