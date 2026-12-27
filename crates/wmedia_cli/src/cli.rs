@@ -8,6 +8,13 @@ use std::{
 use wmedia::core::ColorTags;
 use wmedia::h264_enc::{EncodingMode, Profile, RateControl};
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum InputBackend {
+    Auto,
+    Wmedia,
+    Ffmpeg,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Mode {
     Recording,
@@ -40,8 +47,11 @@ enum Tune {
     override_usage = "wmedia [OPTIONS] <INPUT> (-o <FILE> | <OUTPUT>)"
 )]
 pub struct Args {
-    /// Local video via ffmpeg, .y4m or raw I420 ('-' for Y4M/I420 stdin)
+    /// Local video, .y4m or raw I420 ('-' for streaming input)
     pub input: PathBuf,
+    /// Compressed video input. Auto tries wmedia first. Use wmedia to forbid external decoding
+    #[arg(long, value_enum, default_value_t = InputBackend::Auto)]
+    pub input_backend: InputBackend,
     /// New .mp4, .h264 or .264 file
     output: Option<PathBuf>,
     /// New .mp4, .h264 or .264 file
@@ -83,10 +93,10 @@ pub struct Args {
     /// Live/zero bitrate (default 4M, also accepts 2500k)
     #[arg(long, value_name = "BPS", value_parser = bitrate, conflicts_with = "crf")]
     bitrate: Option<u32>,
-    /// Seek in a local video file
+    /// Skip to this time in compressed video
     #[arg(long, value_name = "SECONDS")]
     pub start: Option<f64>,
-    /// Limit a local video clip
+    /// Limit a compressed video clip
     #[arg(long, value_name = "SECONDS")]
     pub duration: Option<f64>,
     /// Read I420, e.g. 1920x1080@30000/1001

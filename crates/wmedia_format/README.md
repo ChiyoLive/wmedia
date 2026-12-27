@@ -1,6 +1,118 @@
 # wmedia_format
 
-Append-only, sans-IO recording for fragmented MP4, flat MP4 and FLV. The caller owns IO, scheduling and backpressure. An interrupted flat MP4 can be [recovered](#recover-a-flat-mp4) from a journal. No demuxer or network protocol is included.
+Read MP4, fragmented MP4, QuickTime MOV, Matroska, WebM, MPEG-TS and FLV. Record fragmented MP4, flat MP4 and FLV. The caller owns IO, scheduling and backpressure. An interrupted flat MP4 can be [recovered](#recover-a-flat-mp4) from a journal.
+
+## Read a container
+
+Choose a reader for the container and route `Event::Packet` by `sample.track`. Each `Event::Track` announces an input track or a new configuration. Its `AnyStream` and the following `AnyPacket` values share the same `Arc<StreamDesc<_>>`. Keep a packet as long as needed, including across later configuration changes. The track number is local to the input. A recording assigns its own `TrackId`.
+
+```rust
+use wmedia_core::{AnyPacket, Bytes};
+use wmedia_format::demux::{Error, Event, FlvDemuxer, MatroskaDemuxer, Mp4Demuxer, MpegTsDemuxer};
+
+fn route(event: Event) {
+    if let Event::Packet(sample) = event {
+        match sample.packet {
+            AnyPacket::Video(p) => println!("video {} {:?}", sample.track, p.timing.pts),
+            AnyPacket::Audio(p) => println!("audio {} {:?}", sample.track, p.timing.pts),
+        }
+    }
+}
+
+fn mp4_or_mov(file: &Bytes) -> Result<(), Error> {
+    Mp4Demuxer::read(file, route)
+}
+
+fn mkv_or_webm(chunks: impl IntoIterator<Item = Bytes>) -> Result<(), Error> {
+    let mut reader = MatroskaDemuxer::new();
+    for bytes in chunks {
+        reader.push(bytes, route)?;
+    }
+    reader.finish(route)
+}
+
+fn flv(chunks: impl IntoIterator<Item = Bytes>) -> Result<(), Error> {
+    let mut reader = FlvDemuxer::new();
+    for bytes in chunks {
+        reader.push(bytes, route)?;
+    }
+    reader.finish(route)
+}
+
+fn transport(chunks: impl IntoIterator<Item = Bytes>) -> Result<(), Error> {
+    let mut reader = MpegTsDemuxer::new();
+    for bytes in chunks {
+        reader.push(&bytes, route)?;
+    }
+    reader.finish(route)
+}
+```
+
+All timestamps and durations are integer ticks in the packet's `stream.time_base`. Times can be negative. `None` means unknown. Decode in the order delivered for each track. Check `flags.random_access` when joining or resuming video. Handle `Event::Unsupported` for an unmapped track and keep reading the others. After an input error, reset or replace the reader.
+
+| Input | Built-in mappings | Timing and positioning |
+|---|---|---|
+| MP4, MOV, fMP4 | H.264, HEVC, VP8, VP9, AV1, AAC, Opus | Track timescales, signed composition offsets and simple edits. `seek` uses sync samples in flat files once the movie index is available. |
+| MKV, WebM | H.264, HEVC, VP8, VP9, AV1, AAC, Opus | Nanoseconds with `CodecDelay` applied. Video DTS is unknown. `seek` returns an absolute byte offset using Cues already received, or `None`. |
+| MPEG-TS | H.264 and HEVC in Annex B, AAC in ADTS | 188, 192 and 204 byte packets. Video uses the unwrapped 90 kHz program clock. Each raw AAC packet uses the core sample clock. |
+| FLV | H.264 and AAC. Enhanced tags also support HEVC, VP8, VP9, AV1 and Opus | Milliseconds, signed composition offsets and 32-bit timestamp rollover. No per-packet duration. |
+
+H.264 and HEVC packets from MP4, Matroska and FLV use length prefixes with the original `avcC` or `hvcC` record. The TS reader splits pictures across PES boundaries and publishes the active parameter sets. An ADTS header becomes an `AudioSpecificConfig` shared by successive raw AAC units. A mapping describes compressed data. Decoding depends on the decoder you choose.
+
+### Range reads and streaming
+
+MP4 needs a known input size. To read a distant `moov` or skip an `mdat` without buffering the entire file, provide the requested windows. The application may read ahead. Retained packets share the input `Bytes`.
+
+```rust
+use std::ops::Range;
+use wmedia_core::Bytes;
+use wmedia_format::demux::{Event, Mp4Demuxer, Step};
+
+fn read_movie(
+    size: u64,
+    mut read: impl FnMut(Range<u64>) -> std::io::Result<Bytes>,
+    mut emit: impl FnMut(Event),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut movie = Mp4Demuxer::new(size);
+    let (mut offset, mut window) = (0, Bytes::new());
+    loop {
+        match movie.poll(offset, &window)? {
+            Step::Read(range) => {
+                offset = range.start;
+                window = read(range)?;
+            }
+            Step::Event(event) => emit(event),
+            Step::End => return Ok(()),
+        }
+    }
+}
+```
+
+- **MP4** keeps the flat index or one fragment index. Each `moov` or `moof` is limited to 64 MiB of metadata and 4,194,304 samples. An edit may include leading silence and one span at normal speed. Decode preroll, then trim to `Track::presentation` in track ticks. Fragmented input supports sequential playback. External data references, encrypted entries and complex edits are unsupported.
+- **Matroska** accepts arbitrary chunks of one segment, including live input of unknown length. It splits Xiph, fixed and EBML lacing and restores stripped headers. A SimpleBlock or BlockGroup may be up to 64 MiB. After seeking, resume at the returned offset and decode preroll. Keep `Sample::alpha` alongside the color packet when present. Apply `discard_padding_ns` to the decoded output. Laced alpha, dynamic `CodecState` and encrypted tracks are unsupported.
+- **MPEG-TS** selects the first program by default. `with_program` chooses a program number, `programs` lists the PAT and `select_program` switches at the next PMT. `Event::Discontinuity` reports transport loss and program changes. Drop affected decoder state and wait for a random access point. Input may come from a file, a TS segment or a transport supplied by the application. The reader handles up to 64 elementary streams per program. It does not parse playlists or open network connections. ADTS with in-band channel layout or several raw data blocks per frame is unsupported.
+- **FLV** accepts one video track (1) and one audio track (2). The reader checks the file header and each trailing `PreviousTagSize`, skips metadata, and buffers at most one incomplete tag body (up to 16 MiB minus one byte). A new sequence header can change the description. If the dimensions are in the bitstream, the reader waits for the first key frame. Filtered tags and enhanced multitrack packets report `Event::Unsupported` on the affected track. Pass a complete FLV byte stream, including the file header. The reader does not run an RTMP session.
+
+### Add a mapping
+
+Call `with_video_mapping` or `with_audio_mapping` on a reader before feeding input. The application chooses its adapters per instance.
+
+- MP4 uses `Mp4CodecMapping` with a four-byte sample entry type. The same adapter can record and read a private codec. See the [round trip](tests/interop.rs).
+- Matroska uses `MatroskaCodecMapping` with a CodecID. The adapter receives the entire TrackEntry payload and supplies the stream description for an unlaced frame.
+- TS uses `MpegTsCodecMapping` with a PMT stream type. A factory receives the descriptor loop and time base for each PID. If the PMT marks a known PID as private PES, use `with_private_stream_type` to select a parser. For example, `with_private_stream_type(0x1100, 0x0f)` selects ADTS AAC for that PID only. The parser consumes `PesInput` fragments and emits typed packets. See the [private PES test](tests/demux_ts.rs).
+- FLV uses `FlvCodecMapping` with a four-bit codec number or a four-byte FourCC. The adapter receives the complete sequence-start tag body. For a legacy codec without a sequence header it receives the first coded tag body. See the [mapping tests](tests/demux_flv.rs).
+
+### Source and notices
+
+The readers are maintained in this crate. The FLV reader follows Adobe's FLV file format and [Enhanced RTMP v2](https://github.com/veovera/enhanced-rtmp/blob/main/docs/enhanced/enhanced-rtmp-v2.md). The following Rust sources were adapted under MIT. Retain the three notices in distributions.
+
+| Source revision | Adapted parts | Notice |
+|---|---|---|
+| [mp4-rust 0.14.0](https://github.com/alfg/mp4-rust/tree/18f1718b70955e2982f81b9827aa396b533c4fbc) | Boxes, sample entries and tables, fragments | [MIT](LICENSE-mp4-rust) |
+| [matroska-demuxer 0.8.3](https://github.com/hasenbanck/matroska-demuxer/tree/11c7d04e8a51863a8759e6b0893b88db813bd671) | EBML values, block and lace parsing | [MIT](LICENSE-matroska-demuxer) |
+| [mpeg2 0.1.0](https://github.com/Streetblock/mpeg2-rs/tree/a901b554078cdd9b9d4777eadbbfde4a4d125c43) | Synchronization, transport packets, PAT, PMT, PES and clocks | [MIT](LICENSE-mpeg2) |
+
+## Record a container
 
 ```rust
 use wmedia_core::{Audio, Packet, Video};
@@ -151,7 +263,7 @@ The index needs 24 bytes of memory for each picture and 8 for each unit of sound
 
 For an external video codec, supply a local `Mp4CodecMapping` to `Recording::mapped_video`. The adapter supplies a complete sample entry and the application supplies ready-to-write MP4 samples with explicit durations. The writer checks entry framing and limits the entry to 16 MiB. The mapping owns codec-specific validation. See the [downstream test](tests/interop.rs).
 
-Run `cargo test --release --locked -p wmedia_format -- --include-ignored` with external ffprobe and FFmpeg installed to check playback and packet times. The [recording tests](tests/recording.rs) cover all containers, the [multi-track tests](tests/mp4/multitrack.rs) read the index independently and compare decoded sound with its source. The [recovery tests](tests/mp4/recovery.rs) cut and damage both files at every kind of place and kill a process that records.
+Run `cargo test --release --locked -p wmedia_format -- --include-ignored` with external ffprobe and FFmpeg installed to check playback and packet times. The [demuxer tests](tests/demux_interop.rs) generate short synthetic streams and compare packets, timestamps and flags with ffprobe. The [recording tests](tests/recording.rs) cover all containers, the [multi-track tests](tests/mp4/multitrack.rs) read the index independently and compare decoded sound with its source. The [recovery tests](tests/mp4/recovery.rs) cut and damage both files at every kind of place and kill a process that records.
 
 The AAC end tests check the edit list, track and media durations, each unit's duration and the indexed bytes against the input. These checks are exact. For playback the tests accept an exact cut or one of the [observed last-unit boundaries](#playback-at-the-end-of-an-aac-track). They check the decoded sample count before comparing the audible part with the source. To see each difference in samples, run
 

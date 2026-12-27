@@ -8,6 +8,8 @@ wmedia 是一套 Rust 原生的音视频处理生态，以 [Apache-2.0](LICENSE)
 
 [H.264 解码器](crates/wmedia_h264_dec/README.md)支持逐行 Baseline、Main 和 High 码流，在此范围内与 ITU 一致性码流的结果完全相同，也可以用应用提供的线程池同时解码多帧。在 Windows 上，显卡可以通过 Direct3D 12 或 11 [解码 H.264、HEVC、VP9 和 AV1](crates/wmedia_hw/README.md#decoding)，包括 10 位视频。
 
+[容器读取](crates/wmedia_format/README.md#read-a-container)已支持 MP4、fMP4、QuickTime MOV、MKV、带透明通道的 WebM、MPEG-TS 和 FLV。应用提供指定范围的字节或连续数据块，解封装器返回带时间戳和流描述的压缩包。启用 `format` 特性即可使用 `wmedia::format::demux`。
+
 P1 已提供[纯 Rust H.264 直播编码器](crates/wmedia_h264_enc/README.md)、[核心类型](crates/wmedia_core/README.md)和 [fMP4、MP4、FLV 录制](crates/wmedia_format/README.md)。[测试台](crates/wmedia_bench/README.md)分别测量全帧内和帧间编码。
 
 P2.2 增加可选的 Main Profile CABAC、四分之一像素运动估计、宏块模式决策和方差 AQ。默认仍为 CAVLC。[真实素材对照](crates/wmedia_bench/research/video/enc/mac/acceptance.md#before-the-presets)显示压缩效率已有改善，当前标量路径尚未达到 1080p60 直播目标。
@@ -79,7 +81,7 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 | 能力 | 内容 |
 |---|---|
 | 视频解码 | 纯 Rust 软件解码器：H.264（与编码器共享 SIMD kernel）、VP8 和 VP9（含透明通道） |
-| 封装 / 解封装 | MP4、fMP4、FLV 封装；MP4/MOV、MKV/WebM、MPEG-TS 解封装；sans-IO 设计 |
+| 封装 / 解封装 | 写入 MP4、fMP4 和 FLV，读取 MP4、fMP4、MOV、MKV、WebM、MPEG-TS 和 FLV。IO 由应用负责。 |
 | 像素处理 | yuv420p / nv12 / bgra / rgba 之间的转换与缩放 |
 | 音频 | 重采样；Opus 编解码；纯 Rust 的 AAC-LC 编码器；AAC-LC 和 HE-AAC 解码 |
 | 硬件加速 | NVENC 编码，D3D12 和 D3D11 解码 H.264、HEVC、VP9、AV1（Windows）、VideoToolbox（macOS）、WebCodecs（浏览器） |
@@ -99,7 +101,7 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 
 - **不复刻 FFmpeg 的 API。** 我们不追求让用户以低成本从 FFmpeg 迁移过来，而是设计更适合 Rust 的 API。没有 `AVCodecContext` 式的大结构体，也没有字符串形式的参数。
 - **不提供 filter graph。** wmedia 提供可组合的组件，如何串联由使用者决定。
-- **不维护面向用户的命令行产品。** 仓库内的 [wmedia CLI](crates/wmedia_cli/README.md) 仅用于在本地调用公开 API 做目视测试，不发布，也不承诺命令行兼容性。
+- **不维护面向用户的命令行产品。** 仓库内的 [wmedia CLI](crates/wmedia_cli/README.md) 仅用于在本地调用公开 API 做目视测试，不发布，也不承诺命令行兼容性。默认优先用 wmedia 读取视频文件，`--input-backend wmedia` 可禁用外部回退。
 - **不实现网络协议。** RTMP、SRT、WebRTC、HLS 等不在 wmedia 的范围内，它们适合作为基于 wmedia 的独立项目。
 - **第一版不追求格式覆盖面。** 软件编码只支持 8 位逐行 4:2:0 的 H.264。HEVC 和 AV1 只有显卡能解码时才能导入。不支持隔行视频。我们宁可把少数格式做到最好，也不做一堆“能用但不好用”的格式。
 - **不封装 FFmpeg。** wmedia 不会以任何形式链接或捆绑 FFmpeg、x264 等 (L)GPL 库。
@@ -122,8 +124,8 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 | P0 | 核心类型、H.264 码流写入、benchmark 测试台；只有 I 帧的编码器 |
 | P1 | P 帧、运动估计、码率控制；MP4 / fMP4 / FLV 封装 |
 | [P2](DESIGN.zh.md#101-p2-实施顺序与验证) | P2.1 标量优化 → P2.2 编码工具 → P2.3 性能分析与 DSP 分发 → P2.4 SIMD → P2.5 High 配置 → P2.6 分场景基线 → P2.7 时域分配 → P2.8 RDO → P2.9 预测与 GOP → P2.10 并行 → P2.11 量化 → P2.12 验收 |
-| P3 | 在 ChiyoCast 中验证集成；H.264 解码器、MP4 解封装、像素处理 |
-| P4 | 平台硬件后端、音频组件、MKV/WebM 和 MPEG-TS 解封装、VP8 和 VP9 解码 |
+| P3 | 在 ChiyoCast 中验证集成；H.264 解码、MP4/MOV 导入、像素处理 |
+| P4 | 平台硬件后端、音频组件、MKV/WebM 和 MPEG-TS 集成、VP8 和 VP9 解码 |
 | P5 | 录制调优和 psy-rd |
 
 ChiyoCast 是首个用于验证设计的实际应用。第一版的目标是补齐 ChiyoCast 移除 FFmpeg 所需的全部能力。
@@ -137,6 +139,9 @@ wmedia 的部分实现参考了以下开源项目。感谢所有作者。
 | [OpenH264](https://github.com/cisco/openh264)（Cisco） | [BSD-2-Clause](crates/wmedia_h264_enc/LICENSE-OpenH264) | [CABAC 数值表](crates/wmedia_h264/LICENSE-OpenH264)；用 Rust 改写的运动搜索候选和分区筛选 |
 | [libavc](https://android.googlesource.com/platform/external/libavc)（Ittiam、Android 开源项目） | [Apache-2.0](crates/wmedia_h264/LICENSE-libavc) | P 和 B 切片的 CABAC 初始状态 |
 | [libxaac](https://github.com/ittiam-systems/libxaac)（Ittiam、Android 开源项目） | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC 数值表；用 Rust 改写的心理声学模型和 HE-AAC 工具 |
+| [mp4-rust](https://github.com/alfg/mp4-rust) | [MIT](crates/wmedia_format/LICENSE-mp4-rust) | MP4 box、样本表和分片解析 |
+| [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | [MIT](crates/wmedia_format/LICENSE-matroska-demuxer) | Matroska 和 WebM 元素、数据块与分帧 |
+| [mpeg2](https://github.com/Streetblock/mpeg2-rs) | [MIT](crates/wmedia_format/LICENSE-mpeg2) | MPEG-TS 同步、节目表、PES 与时间戳 |
 | [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers)（NVIDIA、FFmpeg） | [MIT](crates/wmedia_hw/LICENSE-nv-codec-headers) | 翻译成 Rust 的 NVENC 接口声明 |
 | [kodecs-opus and libopus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 移植的 Opus 标量算法和表格 |
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | 编码器优化的验证方法和屏幕滚动测试的思路 |
@@ -155,6 +160,7 @@ wmedia 以 [Apache-2.0](LICENSE) 许可证发布。除非你另有明确声明�
 - H.264 相关 crate 包含 OpenH264 的 CABAC 数值表，编码器还包含以 Rust 改写的运动搜索逻辑。分发源码或二进制时，请一并保留 [Cisco 的 BSD-2-Clause 版权声明、条款和免责声明](crates/wmedia_h264/LICENSE-OpenH264)。
 - 另一部分 CABAC 初始状态来自 libavc。请同样保留[它的 Apache-2.0 声明](crates/wmedia_h264/LICENSE-libavc)。
 - AAC 编码器和解码器包含 libxaac 的数值表和以 Rust 改写的算法。请同样保留[它的 Apache-2.0 声明](crates/wmedia_audio/LICENSE-libxaac)。
+- 分发解封装器时，请保留 [mp4-rust](crates/wmedia_format/LICENSE-mp4-rust)、[matroska-demuxer](crates/wmedia_format/LICENSE-matroska-demuxer) 和 [mpeg2](crates/wmedia_format/LICENSE-mpeg2) 的 MIT 声明。
 - NVENC 适配层包含由 nv-codec-headers 翻译的声明。请同样保留[它的 MIT 声明](crates/wmedia_hw/LICENSE-nv-codec-headers)。
 - 分发包含 Opus 编解码内核的二进制文件时，请附上 [BSD-3-Clause 许可](crates/wmedia_opus/LICENSE-Opus)和[来源声明](crates/wmedia_opus/NOTICE)。
 - 所有依赖都必须使用与 Apache-2.0 兼容的许可证，并由 `cargo-deny` 在 CI 中检查。

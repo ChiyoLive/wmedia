@@ -26,7 +26,7 @@ wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据，�
 
 - H.264 解码（WebRTC/SRT 订阅、导入视频）
 - 导入 VP8、VP9 编码的 WebM（含透明通道），通过硬件解码导入 HEVC 和 AV1
-- MP4 / fMP4 / FLV 封装，MP4/MOV 解封装
+- MP4、fMP4、FLV 封装和 MP4、fMP4、MOV、MKV、WebM、MPEG-TS、FLV 解封装
 - 像素格式转换与缩放（yuv420p / nv12 / bgra / rgba）
 - 音频重采样、Opus 编解码、纯 Rust 的 AAC-LC 编码器与 AAC 解码器（§8.2）
 - 平台硬件编解码后端（NVENC、D3D12、D3D11、VideoToolbox、WebCodecs）
@@ -46,7 +46,7 @@ wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据，�
 
 - 不复刻 FFmpeg 的 API 和设计（不做 `AVCodecContext` 式的大结构体、不做字符串参数）。
 - 不做 filter graph。组件由用户自行组合。
-- 不维护命令行产品。仓库内的[测试 CLI](crates/wmedia_cli/README.md) 仅作为公开 API 的本地测试用例。
+- 不维护命令行产品。仓库内的[测试 CLI](crates/wmedia_cli/README.md) 仅作为公开 API 的本地测试用例。读取文件时优先调用公开的解封装和解码接口，可禁用外部解码。
 - 不做网络协议（RTMP、SRT、WebRTC、HLS 等），它们可以作为未来独立的 crate。
 - 不做 H.264 之外的视频编码器；不支持隔行扫描、10-bit、4:2:2/4:4:4。
 - 不做 HEVC 和 AV1 的软件解码。没有对应硬件解码器的电脑会得到明确的错误。第一版导入 MP4、MOV、MKV、WebM 视频，以及 MP3、WAV、FLAC、OGG 音频。
@@ -73,7 +73,7 @@ wmedia 以 **Apache-2.0** 发布，因此：
 
 Cargo workspace 采用 Rust 2024。门面 `wmedia` 默认仅导出 `wmedia_core`，通过同名模块 feature 启用其他组件，例如 `format`、`h264_enc`。默认软件实现保持纯 Rust，平台 API 和第三方原生库分别显式启用。任何路径都不链接或捆绑 FFmpeg、x264。
 
-当前已实现核心契约、CPU 帧池、时间换算、支持标量和 NEON 内核的 H.264 编码、[封装](crates/wmedia_format/README.md)与[性能测试台](crates/wmedia_bench/README.md)。保留 P0 全帧内构造函数。P1 直播路径采用 Constrained Baseline、单 slice、CAVLC、一个短期参考帧、16×16 整像素运动搜索、P_Skip 与环路去块。支持固定 QP、按画面细节调整的初版 CRF 和按标称帧间隔补充预算的 CBR/VBV。预算不足时提高 QP 重试，仍无法容纳时退回输入。没有 HRD 信令或基于实际采集间隔的码率保证。
+当前已实现核心契约、CPU 帧池、时间换算、支持标量和 NEON 内核的 H.264 编码、[封装与解封装](crates/wmedia_format/README.md)与[性能测试台](crates/wmedia_bench/README.md)。保留 P0 全帧内构造函数。P1 直播路径采用 Constrained Baseline、单 slice、CAVLC、一个短期参考帧、16×16 整像素运动搜索、P_Skip 与环路去块。支持固定 QP、按画面细节调整的初版 CRF 和按标称帧间隔补充预算的 CBR/VBV。预算不足时提高 QP 重试，仍无法容纳时退回输入。没有 HRD 信令或基于实际采集间隔的码率保证。
 
 P2.2 在 `H264Config` 中提供 profile 和 `Tools`。`H264Config::basic` 保留 CAVLC 和整像素基线。Main 和 High 使用 CABAC。亚像素搜索、模式决策和空间 AQ 可以独立启用。单线程标量路径的[实测结果](crates/wmedia_bench/research/video/enc/mac/acceptance.md#before-the-presets)用于评估码率、画质与计算量。[Apple Silicon 对照](crates/wmedia_bench/research/video/enc/mac/kernels.md)使用 High，启用 CABAC、4×4 与 8×8 亮度变换自适应选择和独立行 slice。所有 slice 合计符合 VBV 预算后才提交整帧，无跨帧队列。完整的跨参考帧并行和正式验收仍待完成。
 
@@ -117,7 +117,7 @@ flowchart TD
 | `wmedia_av1` | AV1 码流读取：OBU、`av1C`、序列头和图像头、tile、胶片颗粒参数、参考帧管理，以及除真正解码图像之外的整个解码流程 | core, h264 |
 | `wmedia_vpx_dec` | VP8 和 VP9 软件解码器（计划中） | core, dsp |
 | `wmedia_aac` | AAC 流描述：AudioSpecificConfig、profile、声道布局、`esds` 字节，以及编码、解码和容器共用的 codec 类型 | core |
-| `wmedia_format` | sans-IO 容器和独立格式映射，MP4、fMP4、FLV，之后 MKV 和 MPEG-TS | core, aac, h264 |
+| `wmedia_format` | sans-IO 容器和各实例独立的格式映射，支持范围见 §7.2 | core、aac、av1、h264、h265、vp9、opus 头部 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
 | `wmedia_audio` | AAC-LC 编码器、AAC-LC 和 HE-AAC 解码器、混成立体声；之后加入重采样 | core, aac |
 | `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core |
@@ -125,7 +125,7 @@ flowchart TD
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
 | `wmedia_bench` | 对比 OpenH264、x264 和 FFmpeg 的 benchmark、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, av1, hw, aac, audio, opus, format |
 
-[第三方测试 crate](tests/external_codec) 只依赖 core。[互操作测试](crates/wmedia_format/tests/interop.rs) 在外部实现映射，把合成样本写入 MP4 与 fMP4，另测重试、配置切换与快照共享。[录制测试](crates/wmedia_format/tests/recording.rs) 用真实 H.264 与预制 AAC-LC 验证 §11.2 的中途起录、取消、音频偏移、配置拒绝与停止，覆盖 fMP4 尾部截断后仅保留完整分片的场景。
+[第三方测试 crate](tests/external_codec) 只依赖 core。[互操作测试](crates/wmedia_format/tests/interop.rs) 用同一个第三方映射写入并读回 MP4 与 fMP4 样本，另测重试、配置切换与快照共享。[录制测试](crates/wmedia_format/tests/recording.rs) 用真实 H.264 与预制 AAC-LC 验证 §11.2 的中途起录、取消、音频偏移、配置拒绝与停止，覆盖 fMP4 尾部截断后仅保留完整分片的场景。
 
 ### 3.2 优先使用现成的 Rust 库
 
@@ -136,7 +136,7 @@ flowchart TD
 - 能通过我们对该格式的正确性检查。
 - 许可证和代码来源符合 §2。
 
-除下文的 Opus 外，没有这样的库时才自研。
+除下文的 Opus 外，没有这样的库时才自研。解封装器采用[按 MIT 许可移植的 Rust 代码](crates/wmedia_format/README.md#source-and-notices)，由本仓库独立维护，以便控制范围请求、流式状态、内存上限和配置生命周期。解封装器按 wmedia 的节奏发布。后续移植仍按 §2 审核。
 
 依赖的库通过 `wmedia_core` 的接口桥接，用起来和自研的组件一样：
 
@@ -475,17 +475,21 @@ enc.request_idr();
 - **demuxer**：输入字节 → 输出 packet / 事件（新流、需要 seek 到某偏移等）。
 - **muxer**：输入 packet → 输出字节块（以及需要回写的位置，如 mp4 的 `moov`）。
 
-这样同一套代码可以用于本地文件、SRT/RTMP 网络流、wasm 中的 `fetch`，并天然兼容同步和 async，不绑定运行时。提供 `std::io::Read/Write/Seek` 的便捷适配器。
+存储和传输由应用负责。本地文件、网络流与浏览器范围请求可复用同一套[读取接口](crates/wmedia_format/README.md#read-a-container)。
 
-为每个容器提供公开映射接口。[`Mp4CodecMapping`](crates/wmedia_format/src/lib.rs) 在轨道的 sample entry 和 `StreamDesc<M>` 之间双向转换。第三方在自己的适配器类型上实现接口，应用显式提供映射。码流负载转换独立于 sample entry，适配器需明确支持的表示和拒绝条件。FLV 同时开放序列头和单个音视频负载构造，供 RTMP 应用复用。
+- `Mp4Demuxer::poll` 请求绝对字节范围。应用可以跳过媒体数据寻找索引，预读并复用窗口，也可以在普通 MP4 和 MOV 中定位。`read` 接收完整的内存文件。
+- `MatroskaDemuxer`、`MpegTsDemuxer` 和 `FlvDemuxer` 用 `push` 接收连续数据块，用 `finish` 排空。Matroska 可根据已收到的 Cues 返回新的起读位置，TS 会报告节目变化和丢包。FLV 交付前校验每个标签，音视频共用毫秒时钟。
+- 输入轨道号来自容器。新描述生效前先发轨道事件，每个压缩包持有自己的描述快照。`AnyStream` 和 `AnyPacket` 用于发现和路由，选定的编解码器接收有具体媒体类型的包。
+
+为每个容器提供公开映射接口。[`Mp4CodecMapping`](crates/wmedia_format/src/lib.rs) 在轨道的 sample entry 和 `StreamDesc<M>` 之间双向转换。`MatroskaCodecMapping` 读取 TrackEntry，`MpegTsCodecMapping` 把 PES 数据分成有具体媒体类型的包，`FlvCodecMapping` 按旧版编码编号或增强型 FourCC 解析标签体。应用在解封装器实例上显式注册自己的适配器。码流负载转换独立于 sample entry，适配器需明确支持的表示和拒绝条件。FLV 同时开放序列头和单个音视频负载构造，供 RTMP 应用复用。
 
 ### 7.2 第一版支持的格式
 
 | 格式 | mux | demux | 用途 |
 |---|---|---|---|
 | fMP4 | ✅ | ✅ | **录制默认格式** |
-| MP4 / MOV | ✅ | ✅ | 多音轨录制、导入用户视频 |
-| FLV | ✅ | — | RTMP 推流 |
+| MP4 / MOV | 仅 MP4 | ✅ | MP4 多音轨录制、MP4 和 MOV 导入 |
+| FLV | ✅ | ✅ | 文件导入和 RTMP 推流 |
 | H.264 Annex B 裸流 | ✅ | ✅ | 调试、测试 |
 | MKV / WebM | — | ✅ | 导入视频，含 WebM 的透明通道 |
 | MPEG-TS | — | ✅ | SRT 输入 |
@@ -555,6 +559,9 @@ enc.request_idr();
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | [0.17.4](https://github.com/remade-with-rust/rusty_h264/pull/40) | [编码器优化验证方法](https://github.com/remade-with-rust/rusty_h264/blob/main/CHANGELOG.md)、[屏幕滚动回归测试](https://github.com/remade-with-rust/rusty_h264/commit/48405e5220eb988397bb1a3ec60c0d8c82583a58) |
 | less-avc | MIT OR Apache-2.0 | 0.1.6 / 2026-12 | 纯 Rust H.264 码流写入入门参考 |
 | h264-reader | MIT OR Apache-2.0 | 0.10.0 / 2026-12 | 推送式 NAL / SPS / PPS 解析器的 API 设计 |
+| [mp4-rust](https://github.com/alfg/mp4-rust) | MIT | 移植版本 0.14.0 | MP4 box、样本表和分片解析（MIT） |
+| [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | Zlib OR MIT OR Apache-2.0 | 移植版本 0.8.3 | Matroska 和 WebM 元素、数据块与分帧（MIT） |
+| [mpeg2](https://github.com/Streetblock/mpeg2-rs) | MIT OR Apache-2.0 | 移植版本 0.1.0 | MPEG-TS 同步、节目表、PES 与时间戳（MIT） |
 | scuffle（`scuffle-h264`/`-flv`/`-mp4`/`-amf0`/`-rtmp`） | 库：MIT OR Apache-2.0；**仓库中的可执行程序：AGPL-3.0** | 0.1–0.2 / 2025-05~06 | 基于 `bytes` 的零拷贝 mux/demux，直播场景。只能参考/依赖库 crate，不要碰其可执行程序代码 |
 | mp4parse（Mozilla） | MPL-2.0 | 0.17.0 / 2023-05 | MP4 解析的健壮性与 fuzz 经验（仅借鉴设计）。更新已不活跃 |
 | Symphonia | MPL-2.0 | 0.6.1 / 2026-08 | `FormatReader`/`Decoder` 的 trait 设计；其他音频格式的解码可作为依赖 |
@@ -589,7 +596,7 @@ enc.request_idr();
 
 许可证于 2026-12-15 通过 crates.io API（crate 的 `license` 字段）和各仓库 LICENSE 文件核对。引入依赖时仍需在 `cargo-deny` 中复核，因为版本更新可能改变许可证。
 
-参考优先级：编码器内核参考 rav1e；封装层参考 scuffle + h264-reader；trait 设计参考 Symphonia。
+编码器内核参考 rav1e，解封装参考[移植来源说明](crates/wmedia_format/README.md#source-and-notices)，其他容器工作参考 scuffle 和 h264-reader，trait 设计参考 Symphonia。
 
 ## 10. 里程碑
 
@@ -598,8 +605,8 @@ enc.request_idr();
 | **P0** | 核心类型与契约测试、H.264 码流写入、benchmark、纯 I 帧 CAVLC 编码器 | 独立 crate 互操作、帧池、时间与状态测试通过。外部 FFmpeg 能解码，重建逐字节一致，测试台输出 fps 与可比较的 BD-rate |
 | **P1** | 标量 P 帧、运动估计、去块、CBR/VBV/CRF、fMP4/MP4/FLV mux | 真实 H.264 配合预制 AAC 样本通过中途起录、停止与时间偏移测试（§11） |
 | **P2** | 标量算法、编码工具、性能分析、SIMD、并行（§10.1） | 按 §4.1 分场景验收 |
-| **P3** | 以 Universal 验证软件编码集成，H.264 解码、MP4/MOV demux、像素处理 | 验证 1080p60 直播与导入、seek、缩放、再编码。明确含重排帧的输入支持范围 |
-| **P4** | 硬件后端、音频组件、MKV/WebM 和 MPEG-TS 解封装、VP8/VP9 解码、解码性能 | 在声明支持的平台验证直播、录制和文件导入。分别公布纯 Rust、平台和可选原生能力 |
+| **P3** | 以 Universal 验证软件编码集成，H.264 解码、MP4/MOV 导入、像素处理 | 验证 1080p60 直播与导入、seek、缩放、再编码。明确含重排帧的输入支持范围 |
+| **P4** | 硬件后端、音频组件、MKV/WebM 和 MPEG-TS 集成、VP8/VP9 解码、解码性能 | 在声明支持的平台验证直播、录制和文件导入。分别公布纯 Rust、平台和可选原生能力 |
 | **P5** | 录制调优和 psy-rd | 对标 x264 `medium`，用于录制 |
 
 ### 10.1 P2 实施顺序与验证

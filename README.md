@@ -8,6 +8,8 @@ Parts of it are already in use, and proven, in our cross-platform cloud live pro
 
 The [H.264 decoder](crates/wmedia_h264_dec/README.md) covers progressive Baseline, Main and High streams, matches the ITU conformance streams in that range and can decode several pictures at once on an application thread pool. On Windows a GPU [decodes H.264, HEVC, VP9 and AV1](crates/wmedia_hw/README.md#decoding), including 10-bit video, through Direct3D 12 or 11.
 
+[Container input](crates/wmedia_format/README.md#read-a-container) reads MP4, fMP4, QuickTime MOV, MKV, WebM with alpha, MPEG-TS and FLV. Supply byte ranges or successive chunks and receive packets with their timestamps and stream descriptions. Enable the `format` feature for `wmedia::format::demux`.
+
 P1 provides a [pure Rust H.264 live encoder](crates/wmedia_h264_enc/README.md), [core types](crates/wmedia_core/README.md) and [fMP4, MP4 and FLV recording](crates/wmedia_format/README.md). The [benchmark harness](crates/wmedia_bench/README.md) measures intra and inter modes separately.
 
 P2.2 adds optional Main profile CABAC, quarter-pel motion estimation, macroblock mode decisions and variance AQ. CAVLC remains the default. [Real footage measurements](crates/wmedia_bench/research/video/enc/mac/acceptance.md#before-the-presets) show improved compression. The scalar encoder still falls short of the 1080p60 live target.
@@ -79,7 +81,7 @@ Around the encoder, the first release also provides what a complete application 
 | Capability | Scope |
 |---|---|
 | Video decoding | Pure Rust software decoders for H.264, which shares its SIMD kernels with the encoder, and for VP8 and VP9 with transparency |
-| Muxing / demuxing | MP4, fMP4 and FLV muxing; MP4/MOV, MKV/WebM and MPEG-TS demuxing; sans-IO design |
+| Muxing / demuxing | Write MP4, fMP4 and FLV. Read MP4, fMP4, MOV, MKV, WebM, MPEG-TS and FLV. The application handles IO. |
 | Pixel processing | Conversion and scaling between yuv420p / nv12 / bgra / rgba |
 | Audio | Resampling; Opus encoding and decoding; a pure Rust AAC-LC encoder; AAC-LC and HE-AAC decoding |
 | Hardware acceleration | NVENC encoding, D3D12 and D3D11 decoding of H.264, HEVC, VP9 and AV1 (Windows), VideoToolbox (macOS), WebCodecs (browsers) |
@@ -99,7 +101,7 @@ Writing down what we will not do matters as much as writing down what we will:
 
 - **We do not replicate FFmpeg's API.** Making migration from FFmpeg cheap is not a goal; designing APIs that fit Rust is. There are no `AVCodecContext`-style god structs and no string-typed options.
 - **No filter graph.** wmedia provides composable components; how to connect them is up to you.
-- **No supported command-line product.** The unpublished [wmedia CLI](crates/wmedia_cli/README.md) exercises the public library API for local visual tests. Its interface may change at any time.
+- **No supported command-line product.** The unpublished [wmedia CLI](crates/wmedia_cli/README.md) exercises the public library API for local visual tests. It reads supported video files through wmedia by default. Use `--input-backend wmedia` to disable the external fallback. Its interface may change at any time.
 - **No network protocols.** RTMP, SRT, WebRTC, HLS and the like are outside wmedia's scope; they are better suited to independent projects built on top of wmedia.
 - **No breadth of formats in the first release.** Software encoding covers 8-bit progressive H.264 in 4:2:0 only. HEVC and AV1 can be imported where the GPU decodes them. Interlaced video is out of scope. We would rather do a few formats really well than many formats that merely work.
 - **No FFmpeg wrapping.** wmedia will never link or bundle FFmpeg, x264 or other (L)GPL libraries in any form.
@@ -122,8 +124,8 @@ See the [design document](DESIGN.md) for the architecture and trade-offs in deta
 | P0 | Core types, H.264 bitstream writing, benchmark harness; an intra-only encoder |
 | P1 | P-frames, motion estimation, rate control; MP4 / fMP4 / FLV muxing |
 | [P2](DESIGN.md#101-p2-implementation-order-and-verification) | P2.1 scalar improvements → P2.2 coding tools → P2.3 profiling and DSP dispatch → P2.4 SIMD → P2.5 High profile → P2.6 per-mode baselines → P2.7 temporal allocation → P2.8 RDO → P2.9 prediction and GOP → P2.10 parallelism → P2.11 quantization → P2.12 acceptance |
-| P3 | Validate integration with ChiyoCast; H.264 decoder, MP4 demuxing, pixel processing |
-| P4 | Platform hardware backends, audio components, MKV/WebM and MPEG-TS demuxing, VP8 and VP9 decoding |
+| P3 | Validate integration with ChiyoCast; H.264 decoding, MP4/MOV import and pixel processing |
+| P4 | Platform hardware backends, audio components, MKV/WebM and MPEG-TS integration, VP8 and VP9 decoding |
 | P5 | Recording tuning and psy-rd |
 
 ChiyoCast is the first real-world application we use to validate the design. The first release aims to cover everything ChiyoCast needs to remove FFmpeg.
@@ -137,6 +139,9 @@ Parts of wmedia are based on or inspired by these open-source projects. Thank yo
 | [OpenH264](https://github.com/cisco/openh264) (Cisco) | [BSD-2-Clause](crates/wmedia_h264_enc/LICENSE-OpenH264) | [CABAC tables](crates/wmedia_h264/LICENSE-OpenH264); motion search candidates and partition screening, rewritten in Rust |
 | [libavc](https://android.googlesource.com/platform/external/libavc) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_h264/LICENSE-libavc) | Initial CABAC states of P and B slices |
 | [libxaac](https://github.com/ittiam-systems/libxaac) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC tables, the psychoacoustic model and the HE-AAC tools, rewritten in Rust |
+| [mp4-rust](https://github.com/alfg/mp4-rust) | [MIT](crates/wmedia_format/LICENSE-mp4-rust) | MP4 boxes, sample tables and fragment parsing |
+| [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | [MIT](crates/wmedia_format/LICENSE-matroska-demuxer) | Matroska and WebM elements, blocks and lacing |
+| [mpeg2](https://github.com/Streetblock/mpeg2-rs) | [MIT](crates/wmedia_format/LICENSE-mpeg2) | MPEG-TS synchronization, tables, PES and timestamps |
 | [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) (NVIDIA, FFmpeg) | [MIT](crates/wmedia_hw/LICENSE-nv-codec-headers) | Declarations of the NVENC interface, translated to Rust |
 | [kodecs-opus and libopus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | Opus scalar algorithms and tables |
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | Ideas for verifying encoder optimizations and testing screen scrolling |
@@ -155,6 +160,7 @@ To keep its licensing clean, wmedia follows a **clean-room** policy:
 - The H.264 crates include CABAC tables from OpenH264, and the encoder also Rust adaptations of its motion search. Include [Cisco’s BSD-2-Clause notices, terms and disclaimers](crates/wmedia_h264/LICENSE-OpenH264) in source and binary distributions.
 - Other CABAC states come from libavc. Include [its Apache-2.0 notice](crates/wmedia_h264/LICENSE-libavc) as well.
 - The AAC encoder and decoder include numeric tables and Rust adaptations from libxaac. Include [its Apache-2.0 notice](crates/wmedia_audio/LICENSE-libxaac) as well.
+- For the container readers, include the MIT notices for [mp4-rust](crates/wmedia_format/LICENSE-mp4-rust), [matroska-demuxer](crates/wmedia_format/LICENSE-matroska-demuxer) and [mpeg2](crates/wmedia_format/LICENSE-mpeg2).
 - The NVENC adapter includes declarations translated from nv-codec-headers. Include [its MIT notice](crates/wmedia_hw/LICENSE-nv-codec-headers) as well.
 - For binaries that include the Opus codec, distribute the [BSD-3-Clause terms](crates/wmedia_opus/LICENSE-Opus) and [notices](crates/wmedia_opus/NOTICE) with them.
 - Every dependency must use a license compatible with Apache-2.0, enforced in CI by `cargo-deny`.
