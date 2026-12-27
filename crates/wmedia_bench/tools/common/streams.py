@@ -299,6 +299,14 @@ def source(stream, codec):
 
 def count(stream, codec):
     """The number of pictures, or nothing if FFmpeg cannot decode them either."""
+    if codec in REFERENCE:
+        # ffprobe 6 and 7 cannot select a decoder with -c:v. Counting packets
+        # or using its default decoder also gives the wrong answer for VP9 SVC.
+        done = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1",
+                               *source(stream, codec), "-fps_mode", "passthrough", "-f", "null", "-"],
+                              stdout=subprocess.PIPE, text=True)
+        frames = re.findall(r"^frame=(\d+)$", done.stdout, re.MULTILINE)
+        return frames[-1] if not done.returncode and frames and int(frames[-1]) else ""
     text = subprocess.run(["ffprobe", "-v", "error", *source(stream, codec), "-count_frames", "-select_streams", "v:0",
                            "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"],
                           check=True, stdout=subprocess.PIPE, text=True).stdout
@@ -335,7 +343,8 @@ def confirmed(stream, codec, file):
 
 def neutral_chroma(stream, codec):
     """What FFmpeg leaves out of pictures without color, but the checksums cover."""
-    text = subprocess.run(["ffprobe", "-v", "error", *source(stream, codec), "-select_streams", "v:0", "-show_entries",
+    text = subprocess.run(["ffprobe", "-v", "error", "-f", CODECS[codec][0], "-i", stream,
+                           "-select_streams", "v:0", "-show_entries",
                            "stream=width,height,pix_fmt", "-of", "csv=p=0"],
                           check=True, stdout=subprocess.PIPE, text=True).stdout
     width, height, pixel_format = text.strip().split(",")[:3]

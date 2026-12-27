@@ -13,10 +13,12 @@ import tempfile
 import _common  # noqa: F401
 import cpu_load
 import driver
+import dual
 import selection
 import process
 import records
 import streams
+import vpx_reference
 
 RESULTS = records.BENCH / "research/video/dec/results.csv"
 UNITS = {"fps": "1/s", "cpu": "ms/frame", "memory": "MiB", "delay": "packets",
@@ -122,8 +124,9 @@ def run_wmedia(args, row, threads):
 
 
 def run_ffmpeg(args, row, threads):
+    decoder = ["-c:v", row["codec"]] if getattr(args, "reference", None) == "both" else []
     cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-benchmark", "-threads", threads,
-           *FFMPEG[args.backend], "-i", path_of(args, row), "-fps_mode", "passthrough", "-f", "null", "-"]
+           *FFMPEG[args.backend], *decoder, "-i", path_of(args, row), "-fps_mode", "passthrough", "-f", "null", "-"]
     with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
         _, cpu, memory = process.timed(cmd, log)
         log.seek(0)
@@ -167,6 +170,24 @@ def repeated(args, row, folder):
     path = Path(folder) / f"{row['stream_id']}.{row['codec']}"
     data = path_of(args, row).read_bytes()
     with path.open("wb") as file:
+        if getattr(args, "reference", "ffmpeg") != "ffmpeg":
+            # Keep IVF timestamps monotonically increasing across copies. Count packets,
+            # not visible pictures, since VP9 can have invisible frames.
+            if data[:4] != b"DKIF" or data[4:8] != b"\0\0\x20\0":
+                raise ValueError("expected a 32-byte IVF header")
+            packets, at = [], 32
+            while at < len(data):
+                size = int.from_bytes(data[at:at + 4], "little")
+                if not size or at + 12 + size > len(data):
+                    raise ValueError("invalid IVF packet length")
+                packets.append((at, size))
+                at += 12 + size
+            file.write(data[:24] + (len(packets) * REPEAT).to_bytes(4, "little") + data[28:32])
+            for index in range(REPEAT):
+                for number, (at, size) in enumerate(packets, index * len(packets)):
+                    file.write(size.to_bytes(4, "little") + number.to_bytes(8, "little"))
+                    file.write(data[at + 12:at + 12 + size])
+            return row | {"path": path, "frames": str(int(row["frames"]) * REPEAT)}
         file.write(data)
         # An IVF file has one header of 32 bytes.
         again = data[32:] if data.startswith(b"DKIF") else data
@@ -177,7 +198,15 @@ def repeated(args, row, folder):
 
 def measure(args, version, row, threads):
     """The rows of one stream and thread count."""
+    mode = getattr(args, "reference", "ffmpeg")
     cpu = cpu_load.host()
+    controls = DECODERS
+    if mode != "ffmpeg":
+        vpx_reference.check(args, row, path_of(args, row), threads)
+        controls = {records.OURS: run_wmedia,
+                    "libvpx": lambda a, r, t: vpx_reference.measure(a, r, path_of(a, r), t)}
+        if mode == "both":
+            controls["ffmpeg"] = run_ffmpeg
     with tempfile.TemporaryDirectory() as folder:
         # Starting takes as long as many pictures on a GPU and with many threads. The difference of two
         # lengths leaves it out. One software thread runs for seconds, where the start does not matter.
@@ -186,8 +215,15 @@ def measure(args, version, row, threads):
 
         def side(run):
             return lambda: [cpu_load.alone(cpu, lambda r=r: run(args, r, threads)) for r in lengths]
-        samples = records.alternate({decoder: side(run) for decoder, run in DECODERS.items()}, args.rounds)
+        samples = dual.trials({decoder: side(run) for decoder, run in controls.items()}, args.rounds)
     rows = []
+    protocol = f"{row['codec']}/decode/x{1 if single else REPEAT}/{LIVE_FPS}Hz"
+    if mode != "ffmpeg":
+        kind = "both" if mode == "both" else "direct"
+        codec = row["codec"]
+        row_mt = f"/row-mt={int(threads > 1)}" if codec == "vp9" else ""
+        ffmpeg = f"/ffmpeg={codec}" if mode == "both" else ""
+        protocol = f"{codec}/{kind}/x{1 if single else REPEAT}/{LIVE_FPS}Hz/ivf-stream{row_mt}{ffmpeg}/{args.identity}"
     for decoder, runs in samples.items():
         # First the medians, because the CPU time to start varies.
         result, *longer = map(records.middle, zip(*runs, strict=True))
@@ -199,12 +235,13 @@ def measure(args, version, row, threads):
             result |= cpu_load.alone(cpu, lambda: download(args, row, threads))
         rows += RECORDS.rows(args, version, result, decoder=decoder, backend=args.backend, stream_id=row["stream_id"],
                              stream_sha256=row["stream_sha256"], threads=str(threads),
-                             protocol=f"{row['codec']}/decode/x{1 if single else REPEAT}/{LIVE_FPS}Hz")
+                             protocol=protocol)
     return rows
 
 
 def speed(args, rows):
-    version = records.versions(args)
+    mode = getattr(args, "reference", "ffmpeg")
+    version = records.versions(args) if mode == "ffmpeg" else vpx_reference.prepare(args)
     lacking = [name for name, row in rows.items() if may_reject(args, row)]
     if lacking:
         raise ValueError(f"cannot time streams that a decoder may reject: {', '.join(lacking)}")
@@ -217,15 +254,18 @@ def speed(args, rows):
             measured += point
             print(f"{name} with {threads} threads", file=sys.stderr, flush=True)
             # What is done stays if another program disturbs the rest.
-            if args.save:
+            if args.save and mode != "both":
                 RECORDS.append(args.results, point)
+    if mode == "both":
+        return dual.finish(args, RECORDS, measured, "libvpx")
     print(table(measured))
     return True
 
 
 def table(rows):
     """Markdown with our value, FFmpeg's and the ratio of the speeds."""
-    lines = ["| Stream | Backend | Threads | fps, wmedia / FFmpeg | Ratio | CPU ms per frame | Memory MiB "
+    control = "libvpx" if any(row["decoder"] == "libvpx" for row in rows) else "FFmpeg"
+    lines = [f"| Stream | Backend | Threads | fps, wmedia / {control} | Ratio | CPU ms per frame | Memory MiB "
              "| Delay in packets | Latency p95 / p99 ms | Live latency p50 / p95 / p99 ms | Copy to memory p50 / p95 ms | First frame ms |",
              "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     ratios = defaultdict(list)
@@ -249,7 +289,7 @@ def table(rows):
                      f"| {ours['latency_p95']:.1f} / {ours['latency_p99']:.1f} "
                      f"| {optional('live', 50, 95, 99)} | {optional('download', 50, 95)} | {ours['first_frame']:.0f} |")
     means = ", ".join(f"{geometric_mean(v):.0%} for {k}" for k, v in ratios.items())
-    return "\n".join(lines) + f"\n\nMean speed relative to FFmpeg by backend and threads: {means}."
+    return "\n".join(lines) + f"\n\nMean speed relative to {control} by backend and threads: {means}."
 
 
 def describe(point):
@@ -268,6 +308,11 @@ def report(args, rows):
         return locked.get(row["stream_id"], {"codec": "h264"})["codec"]
 
     def wanted(row):
+        kind = row.get("protocol", "").split("/")[1:2]
+        mode = "both" if kind == ["both"] else "libvpx" if kind == ["direct"] else "ffmpeg"
+        expected = getattr(args, "reference", "ffmpeg") if row["backend"] == "software" else "ffmpeg"
+        if mode != expected:
+            return False
         return (codec(row) == args.codec and (rows is None or row["stream_id"] in rows)
                 and (not args.backend or row["backend"] == args.backend)
                 and (not args.threads or int(row["threads"]) in args.threads))
@@ -279,8 +324,13 @@ def report(args, rows):
     ok = True
     for backend in filter(recorded.__contains__, FFMPEG):
         print(f"## {backend}\n")
+        if backend == "software" and getattr(args, "reference", "ffmpeg") == "both":
+            ok &= dual.report(args, RECORDS, "libvpx", wanted, rows)
+            continue
+        control = "libvpx" if backend == "software" and getattr(args, "reference", "") == "libvpx" else "FFmpeg"
         ok &= RECORDS.report(args.results, args.machine,
-                             lambda row, b=backend: wanted(row) and row["backend"] == b, table, describe)
+                             lambda row, b=backend: wanted(row) and row["backend"] == b, table, describe,
+                             limit=f"more than {1 - records.SLOWER:.0%} slower relative to {control}")
         print()
     return ok
 
@@ -293,6 +343,15 @@ def thread_counts(text):
 
 
 def perform(args):
+    if args.codec in ("vp8", "vp9"):
+        if args.backend in (None, "software"):
+            if args.reference or args.require_target:
+                args.backend = "software"
+            dual.validate(args)
+        elif args.reference not in (None, "ffmpeg") or args.csv or args.require_target:
+            raise ValueError("GPU comparisons use FFmpeg only")
+        else:
+            args.reference = "ffmpeg"
     if args.damage is not None and args.action != "check":
         raise ValueError("damage injection is only for check")
     if args.action == "report":
@@ -310,6 +369,8 @@ def perform(args):
 def main(argv, prog, codec):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     driver.options(parser, encoded=True)
+    if codec in ("vp8", "vp9"):
+        dual.options(parser, "libvpx")
     parser.set_defaults(codec=codec)
     backends = [name for name in FFMPEG if codec not in (GPU_ONLY if name == "software" else SOFTWARE_ONLY)]
     default = "default software" if "software" in backends else "required to measure"

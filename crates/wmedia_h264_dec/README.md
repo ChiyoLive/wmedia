@@ -98,6 +98,10 @@ On five locked 1080p streams, all 30 combinations of stream, CPU and thread coun
 
 The slowest relative result was 92.33% on EPYC with one thread. The [research notes](../wmedia_bench/research/video/dec/h264.md#software-on-gcp) give the individual results, CPU time, buffering costs and checks on other streams. The five speed streams all use CABAC.
 
+### Apple Silicon
+
+On Apple M1 under macOS, all 15 combinations of the same streams and thread counts reached 90% of native FFmpeg 7.1.1. Geometric mean speed was 96.4% with one thread, 112.2% with four and 103.1% with eight. The lowest result was 92.24% on `bunny-60` with one thread. See the [M1 measurements](../wmedia_bench/research/video/dec/h264.md#software-on-apple-m1) for the timing procedure, CPU time and live latency.
+
 ### Earlier Windows measurements
 
 These measurements predate the row and motion changes. Each entry is the median fps of three runs of a 1080p stream on a Ryzen 7 3700X (8 cores) under Windows. The reference was FFmpeg 9.1 with the same number of threads.

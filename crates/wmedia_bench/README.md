@@ -13,7 +13,7 @@ Use Python 3.14 from the workspace root. Run the Rust build once before measurin
 
 ```sh
 cargo build --release --locked -p wmedia_bench --features rayon \
-  --bin wmedia_bench --example audio_quality --example track_bd
+  --bin wmedia_bench --example audio_quality --example track_bd --example opus_reference
 B=crates/wmedia_bench
 bench() { python3 "$B/tools/bench.py" "$@"; }
 bench --help
@@ -25,6 +25,7 @@ Use the `bench` function above for the examples below. The runner verifies the s
 
 | Component | Input | Actions |
 |---|---|---|
+| `references` | `libopus`, `libvpx` or both by default | [`sync`, `status`](#manage-native-references) |
 | `video enc h264` | Video from `av.enc.csv`, or H.264 streams for NVENC | `check`, `speed`, `quality`, `report`, [product runs and diagnostics](#compare-against-the-reference-encoders) |
 | `video dec h264` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
 | `video dec vp8`, `video dec vp9` | Streams of the format from `av.dec.csv` | `check`, `speed`, `report` |
@@ -35,8 +36,8 @@ Use the `bench` function above for the examples below. The runner verifies the s
 | `demux mp4`, `demux fmp4`, `demux flv`, `demux mkv`, `demux ts` | H.264 streams from `av.dec.csv`, from which it makes the file | `check`, `speed`, `report` |
 
 - For raw clips select `--split dev` or `--split regression`. Repeat the option to combine both. `--manifest PATH` requires a matching `.lock.csv`. Holdout media stay closed, including when a clip is named directly.
-- For encoded streams select `--set speed` or `--set conformance`. The latter exercises decoder support and rejection. Use the speed set for timing and muxing. Opus has only the conformance set, for both. VP8 has no speed stream yet.
-- `speed` checks correctness, then takes the median of three alternating rounds by default. `--rounds 1` is useful for a smoke test. Run one job at a time. Linux, macOS and Windows monitor other CPU activity. On Linux the monitor respects affinity and counts stolen VM time.
+- For encoded streams select `--set speed` or `--set conformance`. The latter exercises decoder support and rejection. Use the speed set for timing and muxing. Opus uses its conformance set for both.
+- `speed` checks correctness, then takes the median of three rounds by default. A single control allows `--rounds 1` for a smoke test. [Dual speed comparisons](#dual-speed-comparisons) require complete rotations. Run one job at a time. Linux, macOS and Windows monitor other CPU activity. Linux respects affinity and counts stolen VM time.
 - `quality` measures fidelity and actual bitrate outside speed trials. H.264 product decisions use [separate, fully verified measurements](#compare-against-the-reference-encoders).
 - `report` reads measurements without a media cache. Use `--machine "CPU name"` for a different processor. H.264 curve reports need the Rust driver for BD-rate integration. A regression returns a nonzero status.
 
@@ -57,6 +58,9 @@ Code, scripts, presets and notes share one order: audio or video, then `enc` or 
 | `src/video/enc/h264` | `wmedia_bench enc h264 track` and `compare` to tune the software encoder, `run` for the presets and a GPU |
 | `src/video/dec` | `wmedia_bench dec FORMAT run`, `compare` and `damage`. A format or backend adds only its packets and settings |
 | `src/audio` | `wmedia_bench enc aac run`, `enc opus run`, `enc opus measure`, `dec aac` and `dec opus` with `run` and `compare`, and the ear model |
+| [`examples/opus_reference`](examples/opus_reference/main.rs) | Standalone Rust timer for libopus calls |
+| [`tools/common/references.py`](tools/common/references.py) | Source pins, private builds and offline verification, including the standalone [libvpx driver](tools/common/vpx_reference.c) |
+| [`tools/common/dual.py`](tools/common/dual.py) | Scheduling, thresholds and history for two simultaneous speed targets |
 | `src/mux.rs` | `wmedia_bench mux`, which records a raw stream into a container |
 | `src/demux.rs` | `wmedia_bench demux`, which opens a file, seeks in it and reads it |
 | `tools/common` | Corpus, streams, process measurement and the records of results |
@@ -65,13 +69,66 @@ Code, scripts, presets and notes share one order: audio or video, then `enc` or 
 | `datasets` | [Clips and encoded streams](datasets/README.md) |
 | `research` | [Results and what we learned](research/README.md) |
 
+## External references
+
+The [project rules](../../DESIGN.md#2-license-and-intellectual-property-constraints) allow FFmpeg and x264 as external executables only. The distinction matters when comparing time spent in codec calls with time spent moving packets through a pipeline.
+
+| Component | What the speed comparison times |
+|---|---|
+| [Opus](#follow-the-opus-codec) | Both direct libopus calls and FFmpeg's libopus codec thread. The wrapper may use a different library build. |
+| AAC-LC and optional HE-AAC decoding | FFmpeg's native AAC decoder thread. AAC-LC encoding uses FFmpeg's elapsed time with startup removed. |
+| [VP8 and VP9 software decoding](#follow-the-decoders) | Both direct libvpx calls and FFmpeg's built-in `vp8` or `vp9` decoder. |
+| Other [video decoding](tools/video/dec/decode.py) | The FFmpeg command with the selected software or hardware backend. |
+| [H.264 encoding](tools/video/enc/encode.py) | FFmpeg with libx264 or NVENC for ongoing measurements. [Product comparisons](tools/video/enc/tracks.py) and the [encoder study](tools/video/enc/study.py) also use standalone controls. |
+| [MP4, fMP4 and FLV](tools/mux/mux.py) | FFmpeg remuxing encoded packets with stream copy. |
+
+Input preparation, probing, independent decoding and quality scoring can also require FFmpeg or ffprobe outside the timed region.
+
+## Manage native references
+
+Run setup on each measurement host. Use Python 3.14, a native C compiler, a POSIX shell, make and curl. Install NASM or Yasm for x86-64 libvpx. Use macOS 11 or later for libvpx and a native arm64 shell on Apple Silicon. On Windows use a MinGW-w64 environment with its shell and build tools on PATH. Set `CC` to a compiler executable if needed.
+
+```sh
+bench references sync                      # both libraries
+bench references sync libvpx --jobs 4      # or just one
+bench references status                    # offline check
+bench references sync --archive-dir /path/to/archives
+```
+
+The [manager](tools/common/references.py) pins [opus-1.6.1.tar.gz](https://www.opus-codec.org/release/stable/2026/01/14/libopus-1_6_1.html) and [libvpx-1.17.0.tar.gz](https://storage.googleapis.com/downloads.webmproject.org/releases/webm/libvpx-1.17.0.tar.gz) by SHA-256. It verifies a source before extraction, including when `--archive-dir` supplies both files offline. The default cache is `~/.cache/wmedia/references`. Use `WMEDIA_REFERENCE_DIR` for all commands, or `--root` on `references` only. The media cache is independent.
+
+Each host builds optimized native code with the upstream configure scripts. Setup checks for AVX2 on x86-64 or NEON on Arm and requires both decoders, threading and VP9 high bit depth in libvpx. The Opus example loads the verified shared library by absolute path. A separate program compiled with libvpx's own headers links its static library. Neither library enters the product or the Cargo dependency graph. Nothing is installed system-wide.
+
+The build directory contains `build.json`, the configuration header, notices, a build log and the library or executable. The identity covers the source digest, OS, architecture, compiler, recipe, native driver, configuration and artifact digests. A repeat sync reuses a matching build. A failed build leaves the previous selection intact. `status` and `speed` check the selected files without downloading or compiling. After changing a pin, review the license and rebuild, recheck output and establish a fresh baseline. Keep the build metadata with the results.
+
+Supply **FFmpeg separately on PATH**. Keep it fixed within a series. For Opus choose a build with libopus and named encoder and decoder threads. The tool fails if it cannot measure the selected thread. The historical row records the executable version and SHA-256. On systems with dynamic linking, also record the system library versions when publishing results.
+
+## Dual speed comparisons
+
+Opus encoding and decoding and software VP8 and VP9 decoding default to `--reference both`. On the same host, run wmedia, the native control and FFmpeg **serially**, rotating the first program each round. In three rounds each program runs first, second and last once. Use `--rounds 3`, `6` or another positive multiple of three. Apply the same background-load guard to all sides.
+
+Calculate one median per side. With throughputs W, N and F, an input passes when **W/N ≥ 0.90 and W/F ≥ 0.90**, before rounding. Check each bitrate, output layout and worker count separately. The table gives both ratios, pass counts and descriptive geometric means. A miss on one input remains a miss. A failed correctness check, missing control, duplicate metric or mismatched measurement context stops evaluation. A single-control trial cannot pass the dual target.
+
+- `speed` records a complete measurement even if a target is missed. Add `--require-target` to `speed` or `report` to return a failure on any miss. Independently, `report` fails if **either** ratio dropped by more than 5% against the previous compatible run. Select the same inputs and thread counts to check coverage.
+- `--save` requires a clean checkout and publishes the selection only after all points finish. Use `--csv PATH` for a new local evidence file, including on a dirty checkout. Read it with `report --results PATH` without the reference cache. Keep these local files outside Git.
+- All three sides share one run ID, input hash and protocol at each point. Schema 2 stores the native build ID and artifact hash in `CODEC/both/…`, alongside the FFmpeg identity and candidate digest. The Opus protocol also identifies its Rust helper. A sweep cannot switch binaries between inputs. Single-control comparisons use distinct histories within the schema. Select `--reference ffmpeg` to read earlier FFmpeg measurements or `--reference libopus` or `--reference libvpx` for direct trials.
+
+For example, record all VP8 speed streams on a development build and evaluate them offline. The second command below can fail even when the first one succeeded. Use a fresh path each time. To check for regressions, give `report` both the earlier and the new file with separate `--results` options.
+
+```sh
+bench video dec vp8 speed --set speed --threads 1,4,8 --csv target/vp8-run.csv
+bench video dec vp8 report --set speed --threads 1,4,8 --results target/vp8-run.csv --require-target
+```
+
+See the [three-host baseline](research/README.md#dual-speed-baseline) for input coverage and the separate six-round checks near the threshold.
+
 ## Add a component
 
 Register its command in [bench.py](tools/bench.py). Keep Rust work in `src` and external process orchestration in `tools`, organized by medium, direction and format. New Python drivers use [driver.py](tools/common/driver.py) for shared arguments, [selection.py](tools/common/selection.py) for locked inputs and [records.py](tools/common/records.py) for measurements. The component defines its correctness check, reference, point key, units and comparison rules. Include every setting that changes the work in the key or protocol. Tests should cover bad input, a failed check, timing order and an incompatible older record. Keep microbenchmarks of individual functions in `wmedia_dsp`.
 
 ## Follow the decoders
 
-Compare the [same streams](datasets/README.md#encoded-streams) against FFmpeg. The optional D3D11 and D3D12 backends require Windows.
+Compare the [same streams](datasets/README.md#encoded-streams) against FFmpeg and, for VP8 and VP9 software, libvpx. The optional D3D11 and D3D12 backends require Windows.
 
 ```sh
 python3 "$B/tools/common/streams.py" sync --stream bunny-60
@@ -79,6 +136,12 @@ bench video dec h264 check --input bunny-60
 bench video dec h264 check --input bunny-60 --damage 7
 bench video dec h264 speed --input bunny-60 --threads 1,8 --save
 bench video dec h264 report --threads 8
+bench references sync libvpx
+for codec in vp8 vp9; do
+  python3 "$B/tools/common/streams.py" sync --codec "$codec" --set speed
+  bench video dec "$codec" speed --set speed --threads 1,4,8 --save
+  bench video dec "$codec" report --backend software --set speed --threads 1,4,8
+done
 # On a Windows machine with the appropriate device
 bench video dec h264 speed --input bunny-60 --backend d3d12 --save
 bench video dec h265 check --set conformance --backend d3d12
@@ -86,10 +149,10 @@ bench video dec h265 speed --set speed --backend d3d12 --save
 ```
 
 - **Correctness comes first.** `speed` starts with `check` and stops if a sample is wrong. A stream with a feature outside our decoder must be refused by name.
-- **Compare ratios.** Both programs run on the same machine, in alternating order, and each value is the median of the rounds. `report` fails when the speed relative to FFmpeg drops by more than 5% from the last record of the same point, which is a stream, backend and thread count on one processor. Repeat such a measurement, then explain or fix it.
-- **The goal is 90% of FFmpeg's speed**, as for the encoders. It does not block a change yet.
+- **VP8 and VP9 software.** Check the SHA-256 of visible Y, U and V planes for all three programs at every requested worker count. The native timer includes decoder creation, reading IVF packets as needed, packet submission, collecting displayed frames and draining. Pixel verification runs separately. VP9 uses row multithreading above one worker. FFmpeg uses its built-in decoder with an explicit thread count. Every timed run must return the expected number of pictures.
+- **Compare ratios.** The software target is 90% of FFmpeg and, for VP8 and VP9, [90% of libvpx too](#dual-speed-comparisons). `report` checks the 5% regression limit separately at each stream, backend and thread count on one processor.
 - **Starting does not count.** Each round decodes a stream once and five times in a row. `fps` and `cpu` come from the difference between the two. With many threads a stream takes half a second, so the start would move the ratio by up to ten points, and on a GPU creating a decoder takes as long as many pictures. Only one software thread decodes each stream just once. That takes seconds, so the start hardly matters.
-- **Other programs.** A run counts only while they use less than one core in eight. The tool waits for that, repeats a disturbed run without looking at its speed, and gives up after ten in a row. With `--save` each finished point is kept. Choose the missing ones with `--input` and `--threads`.
+- **Other programs.** For eight CPUs the preflight limit is 0.8 busy cores and the trial limit is one. The limits scale with the CPU count. On macOS a rolling one-second window detects quiet intervals. After interference the tool cools down for ten seconds, discards the measurement without looking at its speed and retries up to ten trials. Single-control `--save` keeps each finished point. Dual comparisons save the whole selection together.
 - **Formats.** Each format is a component of its own with its own reports. H.265 and AV1 have no decoder in software, so `check` and `speed` require a `--backend`. VP8 has only one in software.
 - **On a GPU** the pictures of both programs stay in its memory. The goal is the same speed, because both wait for the same hardware.
 - **Records.** The [decoder archive](research/video/dec/results.csv) retains earlier measurements. Use `--save` for a new measurement series.
@@ -98,7 +161,7 @@ bench video dec h265 speed --set speed --backend d3d12 --save
 |---|---|
 | `fps` | Pictures per second while decoding, without starting the process. Except with one software thread also without creating the decoder. Nothing is written |
 | `cpu` | CPU time per picture. With one software thread it contains starting and ending the process. On a GPU it is rough, because the CPU time to start varies by hundreds of milliseconds |
-| `memory` | Peak memory of the whole process. The input is read as it is needed |
+| `memory` | Peak memory of the whole process. Video decoders read packets as needed |
 | `delay` | Most packets that went in after the one of a picture before it came out. Includes reordering |
 | `latency_p95`, `latency_p99` | From submitting a packet to receiving its picture when packets arrive as fast as possible |
 | `live_p50`, `live_p95`, `live_p99` | The same when 60 packets arrive per second, as from a live source. A late packet counts from when it was due. Measured with eight software threads and on a GPU. FFmpeg has no such number, so compare it with earlier records |
@@ -229,7 +292,7 @@ The [AAC notes](research/audio/enc/aac.md) have the results, and [results.csv](r
 
 ## Follow the AAC decoder
 
-The standard build measures AAC-LC against FFmpeg. Use explicit LC inputs, for example the 5.1 stream below. Decoder speed measurements need Linux or Windows.
+The standard build measures AAC-LC against FFmpeg. Use explicit LC inputs, for example the 5.1 stream below. Decoder thread timing supports Linux, Windows and macOS.
 
 ```sh
 python3 "$B/tools/common/streams.py" sync --stream al07_48
@@ -250,30 +313,46 @@ bench audio dec aac report
 - **Correctness comes first.** 232 ISO streams must match the waves of the suite within the limits of the standard: noise of at most 2^-15/√12 of full scale and no sample further away than 2^-14. Our output may start with up to 2048 samples more, because the waves leave out the delay of the decoder. The two recordings in the speed set are compared with what FFmpeg decodes, with the same limits.
 - **Streams with substituted noise** cannot match sample by sample, because every decoder makes up its own noise. For those, `check` compares the energy in each octave and allows 0.1 dB.
 - **The goal is 90% of the speed of FFmpeg.**
-- **Speed** works [as for Opus](#follow-the-opus-codec) and counts only the codec. Our driver resets the session between repetitions, because HE-AAC data does not continue from the end of a stream to its start. FFmpeg gets one long Matroska file.
+- **Speed** compares time inside our session calls with CPU time on FFmpeg's AAC decoder thread. Our driver resets the session between repetitions, because HE-AAC data does not continue from the end of a stream to its start. FFmpeg gets one long Matroska file.
 
 See the [notes](research/audio/dec/aac.md).
 
 ## Follow the Opus codec
 
-Compare encoder and decoder with libopus, which FFmpeg calls. FFmpeg needs `libopus` for that.
+Build the [Opus timer](examples/opus_reference/main.rs) and [prepare libopus](#manage-native-references) on each host. The default [dual comparison](#dual-speed-comparisons) requires FFmpeg with libopus as well.
 
 ```sh
-python3 "$B/tools/common/corpus.py" sync --media audio --split dev
+cargo build --release --locked -p wmedia_bench --features rayon --bin wmedia_bench --example opus_reference
+bench references sync libopus
+python3 "$B/tools/common/corpus.py" sync --media audio --clip triangle-roll --clip harpsichord
 python3 "$B/tools/common/streams.py" sync --codec opus
-bench audio enc opus check --split dev
-bench audio enc opus speed --split dev --save
-bench audio enc opus quality --split dev --save
-bench audio dec opus check --set conformance
+bench audio enc opus speed --input triangle-roll --input harpsichord --save
 bench audio dec opus speed --set conformance --save
-bench audio dec opus report
+bench audio dec opus speed --set conformance --channels 1 --save
+bench audio enc opus report
+bench audio dec opus report --set conformance
+bench audio dec opus report --set conformance --channels 1
 ```
 
-- **Correctness comes first.** The decoder must return every sample of the 12 test vectors, within one step of 16 bits for stereo and two for mono. The suite has a right output for each. That for mono has two sides, which are rounded before we average them. Streams of the encoder must decode with libopus to the right length and position.
-- **The goal is 90% of the speed of libopus.**
-- **Speed counts only the codec.** Both sides run hundreds of times faster than real time, so reading and converting samples in FFmpeg would flatter us. For libopus we take the CPU time of its thread in FFmpeg. For ours we take the time inside the calls of our session, including the copies of samples and packets. The input repeats until it has at least 300 seconds. `cpu` and `memory` still count the whole process.
-- **Platforms.** Only Windows and Linux tell the CPU time of a thread in another program, so `speed` does not run on macOS. `check` and `quality` do.
-- **Quality** works [as for AAC](#follow-the-aac-encoder), at 64, 96 and 128 kbit/s. libopus uses a different rate for the same target, so read the ratios next to the actual bitrate. Only the packets count for it, without a container.
+- **Correctness comes first.** The decoder must match all samples of the 12 vectors within one 16-bit step for stereo and two for mono. The suite supplies separate stereo and mono references. The mono reference has two rounded sides that the check averages. The encoder must produce packets that libopus can decode with the expected length and final entropy ranges.
+- **Timing.** Repeat each input to at least 300 seconds. Compare wall time in wmedia session calls, including copies, with time in `opus_encode_float` or `opus_decode_float` and CPU time of FFmpeg's named codec thread. File access, resets and final range checks stay outside the two call timers. FFmpeg's thread includes passing packets and samples. CPU time and peak memory in the resource columns cover each whole process.
+- **Encoding.** All three use low delay, 48 kHz stereo, 20 ms packets, constrained VBR, complexity 10 and 96 kbit/s by default. Choose one target with `--bitrate` in bit/s. Dual speed measures each selected clip separately and reports all three payload rates, including the drain. Local `--file` trials use the first 30 seconds and may write a local `--csv`. They cannot enter history with `--save`.
+- **Reusing local audio.** For comparisons across hosts, prepare uncompressed 48 kHz stereo float WAV files once and copy the same files to each host. Compare the recorded `input_sha256` values of the PCM before combining results. Decoding compressed audio separately can [change the samples](research/audio/enc/opus.md#dual-speed-baseline).
+- **Decoding.** Check both layouts before timing the requested output, stereo by default. The direct decoders reset between copies of the vector. FFmpeg sees one continuous Ogg stream with the same packets and the requested channel count in OpusHead. Check the length and output layout. The two reference paths therefore include different work.
+- **Single controls.** `--reference libopus` uses the managed library by default. For a local experiment, add `--libopus PATH` to load a trusted shared library instead. The direct protocol identifies the library and helper by SHA-256. `--reference ffmpeg` selects the earlier wrapper comparison and its `opus/libopus/` history. The single-control encoder retains the combined-input timing protocol. Reports work offline with the same layout and reference selection.
+- **Thread timing.** Linux reads scheduler time, macOS reads per-thread user and system time through libproc, and Windows measures thread cycles. The sampled clocks can miss the last few milliseconds. Use long trials. A missing thread is an error.
+
+```sh
+bench audio enc opus report --reference ffmpeg
+bench audio dec opus report --reference libopus
+bench audio enc opus check --input triangle-roll
+bench audio enc opus quality --input triangle-roll --save
+bench audio dec opus check --set conformance
+```
+
+The standalone encoder `check`, encoder `quality` and local `--file` conversion use FFmpeg. Direct-only timing on prepared inputs does not require it. The encoder report includes available quality measurements independently of the speed reference.
+
+**Quality** works [as for AAC](#follow-the-aac-encoder), at 64, 96 and 128 kbit/s. libopus uses a different rate for the same target, so read the ratios next to the actual bitrate. Only the packets count for it, without a container.
 
 ### Measure a call
 

@@ -4,6 +4,9 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## Unreleased
 
+- Opus encoding and decoding and software VP8/VP9 decoding now default to [two speed controls](README.md#dual-speed-comparisons). Use `bench.py references sync` first. This builds libopus 1.6.1 and libvpx 1.17.0 from checked archives. Build the Rust example `opus_reference` for Opus. Three programs run in rotating order for a multiple of three rounds. Each input must reach 90% of each control. Use `--require-target` for a failing exit status on a miss. Opus encoding measures each input separately. Use `--channels 1` for mono decoding. `--reference ffmpeg` reads earlier speed comparisons. Direct and dual measurements have separate protocols in schema 2. AAC, GPUs, encoder quality and H.264 keep their existing controls.
+- The audio codec thread timer now supports macOS. The Mac waits for a quiet second in a rolling window and retains the same CPU limits. The VP8 speed set gains two game streams and the VP9 set gains one. When locking IVF inputs, the selected FFmpeg decoder counts displayed frames. This also works with ffprobe versions that cannot select a decoder with `-c:v`.
+
 - AAC decoding defaults to LC. Build `wmedia_bench` with `--features he-aac` for the full AAC speed and conformance sets, or select LC streams with `--input`.
 
 - `video enc h264 study` compares wmedia, x264, OpenH264 and rusty_h264. It accepts a dedicated `comparison` split and the existing development inputs. It counts decoded pictures independently of the quality filters. `study-report` audits saved groups and exports point and curve tables offline. An optional `--memory-bin` replay measures peak RSS on Linux. The [public comparison](research/video/enc/protocols/encoder_comparison.md) leaves the product controls, acceptance rules and historical measurements unchanged.

@@ -66,7 +66,7 @@ uv run --no-sync python "$C" report --clip shaka-apex --clip shaka-driving
 ```sh
 S=crates/wmedia_bench/tools/common/streams.py
 python3 "$S" check                            # 核对两张表，可离线运行
-python3 "$S" sync                             # 制备全部码流，需下载 6.0 GB
+python3 "$S" sync                             # 制备全部码流，需下载约 6.2 GB
 python3 "$S" sync --set conformance --stream AUD_MW_E
 python3 "$S" sync --codec h265                 # 只要一种格式，0.8 GB
 ```
@@ -82,13 +82,22 @@ python3 "$S" sync --codec h265                 # 只要一种格式，0.8 GB
 | `conformance`、`aac` | ISO/IEC 14496-26 的 228 条码流：8 至 96 kHz、最多 7.1 声道的 AAC-LC，以及 HE-AAC v1 和 v2 | 官方附带的波形，误差不超过标准的限值。含替代噪声的码流（`al18`、`al19`）比较能量 |
 | `speed`、`h264` | 五条 1080p 码流，各 480 帧：动画、10 和 40 Mbps 的实拍、两种游戏 | FFmpeg 的解码结果 |
 | `speed`、`h265` | 同一段实拍的三条码流，各 480 帧：1080p 8 位 10 Mbps、1080p 10 位 40 Mbps、4K 10 位 120 Mbps | FFmpeg 的解码结果 |
-| `speed`、`vp9` | 一条实拍码流，263 帧：1080p 8 位 41 Mbps | FFmpeg 的解码结果 |
+| `speed`、`vp8` | 两条 8 位游戏码流，各 480 帧，分别为 1920×1080 和 1280×716 | FFmpeg 调用 libvpx 的解码结果 |
+| `speed`、`vp9` | 两条 1080p 8 位码流，一条游戏 480 帧，一条实拍 263 帧、41 Mbps | FFmpeg 调用 libvpx 的解码结果 |
 | `speed`、`av1` | 三条码流，各 480 帧：同一段素材的 10 位 1080p 10 Mbps 和 4K 40 Mbps，以及一段实拍的 1080p 8 位 4 Mbps | FFmpeg 的解码结果 |
 | `speed`、`aac` | 另外四条 ISO 码流，即 5.1 声道的 AAC-LC，以及立体声、5.1 声道和 v2 的 HE-AAC，再加两段游戏录像各 60 秒的声音 | 官方附带的波形。录像在每次检查时与 FFmpeg 的解码结果比较，`minetest-aac-44k` 比较能量 |
 
 `train-40m` 取自 [RN5004](https://commons.wikimedia.org/wiki/File:RN5004.webm)，作者 よこくさ，[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。`manuscript-4m` 取自 [A Rare Glimpse At The NYPL's Sylvia Plath Treasures](https://commons.wikimedia.org/wiki/File:A_Rare_Glimpse_At_The_NYPL%27s_Sylvia_Plath_Treasures.webm)，作者 Gothamist，[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。
 
-原始清单的各列：
+三条游戏码流沿用开发集的源文件。从定位时间之前最近的关键帧开始，把原始视频包复制到 IVF 中，保留原始尺寸。片段可能与编码器开发素材重叠，不能作为独立验证的依据。
+
+| 名称 | 来源 | 定位时间 | 许可 |
+|---|---|---:|---|
+| `freedoom-vp8` | [CapoFantasma97 录制的 Freedoom](https://commons.wikimedia.org/wiki/File:Freedoom_-_Short_gameplay.webm) | 19 秒 | CC BY-SA 4.0 |
+| `mini-metro-vp8` | [Dinosaur Polo Club 的 Mini Metro](https://commons.wikimedia.org/wiki/File:Mini_Metro-_Three_minutes_on_Hong_Kong.webm) | 83 秒 | CC BY 3.0 |
+| `zero-ad-vp9` | [PantheraLeo1359531 录制的 0 A.D.](https://commons.wikimedia.org/wiki/File:0_A.D._-_Gameplay-Test_15052019_Full-HD.webm) | 30 秒 | CC BY-SA 4.0 |
+
+下表列出原始清单的字段。
 
 | 字段 | 含义 |
 |---|---|
@@ -104,7 +113,7 @@ python3 "$S" sync --codec h265                 # 只要一种格式，0.8 GB
 
 | 生成的字段 | 计算方法 |
 |---|---|
-| `frames` | ffprobe 解出的帧数，声音则是正确输出每个声道的采样数。只取 AAC 文件的一段时，按每个包 1024 个采样计算。FFmpeg 也不支持时留空 |
+| `frames` | ffprobe 解出的帧数。IVF 使用指定的 FFmpeg 解码器统计显示帧，以正确处理隐藏帧和额外空间层。声音为正确输出每个声道的采样数。截取的 AAC 片段按每个包 1024 个采样计算。FFmpeg 也不支持时留空 |
 | `stream_sha256` | 制备好的码流的 SHA-256 |
 | `output_sha256` | 正确解码结果的 SHA-256。视频按输出顺序覆盖所有画面的可见部分，Opus 是 16 位立体声，AAC 是 24 位、所有声道交错。绝不用我们自己的解码器计算。官方只给 MD5 时，由 FFmpeg 解码，画面的 MD5 与官方不一致则 `process` 失败。官方没有附画面时留空，只有填了 `needs` 的码流才允许留空。AAC 文件的片段也留空，每次检查时由 FFmpeg 解码，因为它的浮点结果在不同机器上略有差别 |
 | `mono_sha256` | 只用于 Opus。单声道解码器正确结果的 SHA-256。文件同样有两个声道，比较时取平均。某个声道反相时，它不等于立体声结果的平均 |

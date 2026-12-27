@@ -1,5 +1,11 @@
 """Fixture builders for both generations of history in the component tests."""
 import csv
+import hashlib
+
+
+def native_identity(version, build="native"):
+    helper = "/helper=" + "c" * 64 if version.startswith("libopus ") else ""
+    return version + "@" + "d" * 64 + helper + "/build=" + hashlib.sha256(build.encode()).hexdigest()
 
 
 def version(commit="abc", ffmpeg="9"):

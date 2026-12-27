@@ -1,6 +1,6 @@
 # VP9 decoders
 
-The decoders of [`wmedia_hw`](../../../../wmedia_hw/README.md#vp9) on a GPU and of [`wmedia_vpx_dec`](../../../../wmedia_vpx_dec/README.md) in [software](#software), both for 4:2:0 chroma with 8 and 10 bits. Measured with [`bench.py video dec vp9`](../../../README.md#follow-the-decoders) on the [speed stream](../../../datasets/README.md#encoded-streams).
+The decoders of [`wmedia_hw`](../../../../wmedia_hw/README.md#vp9) on a GPU and of [`wmedia_vpx_dec`](../../../../wmedia_vpx_dec/README.md) in [software](#software), both for 4:2:0 chroma with 8 and 10 bits. Measured with [`bench.py video dec vp9`](../../../README.md#follow-the-decoders) on the [speed streams](../../../datasets/README.md#encoded-streams).
 
 ## Latest record on a GPU
 
@@ -13,7 +13,7 @@ The decoders of [`wmedia_hw`](../../../../wmedia_hw/README.md#vp9) on a GPU and 
 
 - **Speed.** The same as FFmpeg through each interface. Both programs are about 12% faster with Direct3D 11.
 - **Three to five rounds can be too few for Direct3D 11.** With five the CPU time per picture came out negative, as for [AV1](av1.md#latest-record), and the measurement stopped. It worked with `--rounds 9`.
-- The only stream has 263 pictures of 1080p with 8 bits at 41 Mbps. 4K and 10 bits have not been timed, because no such stream with a clear license was found.
+- The GPU run used only `train-40m`, 263 pictures of 1080p with 8 bits at 41 Mbps. 4K and 10 bits have not been timed, because no such stream with a clear license was found.
 
 ## Correctness on a GPU
 
@@ -42,7 +42,38 @@ Damaged copies of all streams with one seed neither crash nor hang, and the devi
 
 **Correctness.** 2026-12-28. Of the 314 streams of libvpx, 304 match in every sample with 1, 2 and 8 threads. The other ten are refused, nine for their chroma format and one for 12 bits. Copies of all streams damaged with three seeds neither crash nor hang.
 
-**Speed.** Not records yet, because other programs used about a quarter of the processor. Only the ratios mean something. 2026-12-28, Ryzen 7 3700X, Windows 11, FFmpeg 9.1 with its own decoder, release build, best of three runs in turns. The game and the animation are 1080p clips encoded with libvpx at 8 Mbps.
+### Dual speed baseline
+
+The [dual baseline](../../README.md#dual-speed-baseline) uses the [locked 1080p streams](../../../datasets/README.md#encoded-streams) with 8-bit samples. Zero AD has 480 displayed pictures and `train-40m` has 263. The controls are libvpx 1.17.0 with row multithreading above one thread and FFmpeg's built-in VP9 decoder. We checked the visible planes from each of the three programs at every thread count.
+
+**Ten of 18 points reached both targets.** Each ratio is wmedia throughput divided by the named control's throughput. Bold marks a miss. The [host table](../../README.md#dual-speed-baseline) gives the platform and build for each row.
+
+| Host | Input | Threads | fps, wmedia / libvpx / FFmpeg | vs libvpx / vs FFmpeg |
+|---|---|---:|---:|---:|
+| EPYC | `zero-ad-vp9` | 1 | 261.0 / 331.0 / 337.1 | **78.9%** / **77.4%** |
+| EPYC | `zero-ad-vp9` | 4 | 949.0 / 1055.9 / 623.0 | **89.9%** / 152.3% |
+| EPYC | `zero-ad-vp9` | 8 | 1093.0 / 925.0 / 605.7 | 118.2% / 180.5% |
+| EPYC | `train-40m` | 1 | 39.4 / 47.5 / 47.0 | **82.9%** / **83.9%** |
+| EPYC | `train-40m` | 4 | 155.6 / 163.6 / 133.5 | 95.2% / 116.6% |
+| EPYC | `train-40m` | 8 | 205.1 / 159.0 / 195.3 | 128.9% / 105.0% |
+| Axion | `zero-ad-vp9` | 1 | 277.6 / 363.7 / 384.0 | **76.3%** / **72.3%** |
+| Axion | `zero-ad-vp9` | 4 | 1026.1 / 1083.4 / 762.5 | 94.7% / 134.6% |
+| Axion | `zero-ad-vp9` | 8 | 1872.5 / 1478.8 / 827.2 | 126.6% / 226.4% |
+| Axion | `train-40m` | 1 | 43.9 / 54.9 / 53.6 | **79.9%** / **81.9%** |
+| Axion | `train-40m` | 4 | 176.1 / 184.3 / 152.8 | 95.5% / 115.2% |
+| Axion | `train-40m` | 8 | 350.1 / 215.9 / 264.7 | 162.2% / 132.3% |
+| M1 | `zero-ad-vp9` | 1 | 309.0 / 433.6 / 432.4 | **71.3%** / **71.5%** |
+| M1 | `zero-ad-vp9` | 4 | 1058.0 / 1322.3 / 721.0 | **80.0%** / 146.7% |
+| M1 | `zero-ad-vp9` | 8 | 1351.2 / 1121.5 / 745.1 | 120.5% / 181.4% |
+| M1 | `train-40m` | 1 | 46.9 / 57.8 / 54.7 | **81.2%** / **85.7%** |
+| M1 | `train-40m` | 4 | 172.4 / 177.0 / 143.4 | 97.4% / 120.2% |
+| M1 | `train-40m` | 8 | 245.4 / 182.7 / 224.8 | 134.3% / 109.2% |
+
+The six single-thread points missed both controls. At eight threads all six passed. At four threads, Zero AD fell short of libvpx on EPYC and M1 while exceeding FFmpeg on both. EPYC reached 89.87% of libvpx, then 89.65% in six fresh rounds. On M1 the ratio was 80.0%. Prioritize the single-thread decode path, then look at how evenly the Zero AD work is shared between four workers. These timings do not isolate any one kernel.
+
+### Earlier Windows estimate
+
+Other programs used about a quarter of the processor, so only the ratios mean something. 2026-12-28, Ryzen 7 3700X, Windows 11, FFmpeg 9.1 with its own decoder, release build, best of three runs in turns. The game and the animation are 1080p clips encoded with libvpx at 8 Mbps.
 
 | Stream | Threads | fps, wmedia / FFmpeg | Ratio |
 |---|---:|---:|---:|

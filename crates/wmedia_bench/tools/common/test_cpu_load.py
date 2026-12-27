@@ -60,6 +60,15 @@ class LoadTests(unittest.TestCase):
             cpu.background.return_value = 3
             self.assertRaises(cpu_load.BusyHost, cpu_load.alone, cpu, self.fail)
 
+    def test_mac_retry_waits_before_a_full_rolling_second(self):
+        cpu = Mock(spec=cpu_load.MacCpu)
+        cpu.read.side_effect = range(12)
+        cpu.background.side_effect = [.9, .8]
+        with patch.object(cpu_load.time, "sleep") as sleep:
+            cpu_load.idle(cpu, .8, True)
+        self.assertEqual([call.args for call in sleep.call_args_list], [(10,)] + [(.1,)] * 11)
+        self.assertEqual([call.args for call in cpu.background.call_args_list], [(0, 10), (1, 11)])
+
     def test_tick_wrap_and_process_cpu_subtraction(self):
         cpu = object.__new__(cpu_load.MacCpu)
         cpu.cores = 8

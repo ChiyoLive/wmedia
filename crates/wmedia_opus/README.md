@@ -93,4 +93,4 @@ This crate supports a single mono or stereo stream. Surround mappings, DRED and 
 
 The scalar algorithms and tables are adapted from kodecs-opus 0.3.1 and libopus 1.6.1. wmedia maintains the controls, session integration, framing, loss handling and rate control here. Keep the [BSD terms](./LICENSE-Opus) and [attribution](./NOTICE) with distributions containing the codec.
 
-See the [benchmark commands](../wmedia_bench/README.md#follow-the-opus-codec), [encoder measurements](../wmedia_bench/research/audio/enc/opus.md) and [decoder checks](../wmedia_bench/research/audio/dec/opus.md). The final entropy range checks the coded decisions. Audio quality and packet loss recovery require separate tests.
+See the [benchmark commands](../wmedia_bench/README.md#follow-the-opus-codec), [encoder measurements](../wmedia_bench/research/audio/enc/opus.md) and [decoder checks](../wmedia_bench/research/audio/dec/opus.md). Each speed test targets at least 90% of both direct libopus calls and FFmpeg's libopus codec thread on the same host. The final entropy range checks the coded decisions. Audio quality and packet loss recovery require separate tests.

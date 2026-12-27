@@ -120,13 +120,63 @@ class LinuxThreads:
         return spent
 
 
+class MacThreads:
+    """Read the named thread's user and system nanoseconds. Leave wait4 to process.timed."""
+
+    def __init__(self):
+        import ctypes as ct
+
+        class Info(ct.Structure):
+            # proc_threadinfo from sys/proc_info.h
+            _fields_ = [("user", ct.c_uint64), ("system", ct.c_uint64),
+                        ("state", ct.c_int32 * 8), ("name", ct.c_char * 64)]
+
+        self.info = Info
+        self.ct = ct
+        self.read = ct.CDLL("/usr/lib/libproc.dylib").proc_pidinfo
+        self.read.argtypes = [ct.c_int, ct.c_int, ct.c_uint64, ct.c_void_p, ct.c_int]
+        self.read.restype = ct.c_int
+
+    def ids(self, pid):
+        threads = (self.ct.c_uint64 * 256)()
+        size = self.read(pid, 6, 0, threads, self.ct.sizeof(threads))  # PROC_PIDLISTTHREADS
+        return threads[:max(size // 8, 0)]
+
+    def sample(self, pid, tid, name):
+        ct = self.ct
+        info = self.info()
+        if (self.read(pid, 5, tid, ct.byref(info), ct.sizeof(info)) == ct.sizeof(info)  # PROC_PIDTHREADINFO
+                and info.name == name):
+            return (info.user + info.system) / 1e9
+        return None
+
+    def watch(self, proc, name):
+        name = name.encode()
+        tid, spent = None, 0
+        while True:
+            if tid is None:
+                ids = self.ids(proc.pid)
+                if not ids:
+                    break
+                tid = next((i for i in ids if self.sample(proc.pid, i, name) is not None), None)
+            if tid is not None:
+                value = self.sample(proc.pid, tid, name)
+                if value is None:
+                    break
+                spent = max(spent, value)
+            time.sleep(.001)
+        return spent
+
+
 @cache
 def clock():
     if os.name == "nt":
         return WindowsThreads()
     if sys.platform == "linux":
         return LinuxThreads()
-    raise ValueError("only Windows and Linux tell the CPU time of a thread of FFmpeg")
+    if sys.platform == "darwin":
+        return MacThreads()
+    raise ValueError("the FFmpeg thread timer requires Windows, Linux or macOS")
 
 
 def timed(cmd, log, name):
