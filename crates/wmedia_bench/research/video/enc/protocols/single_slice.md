@@ -87,7 +87,7 @@ done
 Build a separate instrumented executable. Use a quality table from the **same encoder, preset and corpus**. Set Q to the directory of that table.
 
 ```sh
-cargo build --release --locked --features rayon,residual-stats -p wmedia_bench --bin wmedia_bench
+cargo build --release --locked --features rayon,residual_stats -p wmedia_bench --bin wmedia_bench
 cp target/release/wmedia_bench "$D/bin/stats"
 python3 "$B/tools/video/enc/track_stats.py" "$Q/quality.csv" "$D/stats.csv" camera720 exvs --encoder "$D/bin/stats" --openh264 "$D/bin/ohbench"
 ```

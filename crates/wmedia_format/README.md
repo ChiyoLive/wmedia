@@ -2,6 +2,8 @@
 
 Read MP4, fragmented MP4, QuickTime MOV, Matroska, WebM, MPEG-TS, FLV, RIFF/WAVE, native FLAC, MP3 and single-stream Ogg. Record fragmented MP4, flat MP4 and FLV. The caller owns IO, scheduling and backpressure. An interrupted flat MP4 can be [recovered](#recover-a-flat-mp4) from a journal.
 
+Each container has a feature and none is on by default: `mp4_demux`, `mkv_demux`, `flv_demux`, `mpeg_ts_demux`, `wave_demux`, `flac_demux`, `mp3_demux`, `ogg_demux`, `mp4_mux` and `flv_mux`. `mp4_demux` includes fMP4 and MOV, `mkv_demux` WebM. A file whose container is not enabled returns `Unsupported` with the name of the feature. `Container` lists only the enabled writers.
+
 ## Open a file
 
 `MediaReader` recognizes a file by its content, tells what is in it, and seeks. Supply the file size and a byte window covering each requested range. A probe can stop after the first `Event::Info` without creating a decoder.
@@ -56,7 +58,7 @@ fn play(
 - **Duration.** `Length::precision` says whether it comes from the samples (`Exact`), from a field of the file (`Declared`), or was calculated (`Estimated`). It counts from `MediaInfo::start`, the first valid time on the clock of the packets.
 - **Seek.** `seek` works while `MediaInfo::seek` is `Ready`. Going to the start always works, so any file can be looped. With `NeedsScan` the file has no index, and `scan` makes one if the application asks for it. The new `Event::Info` also brings the exact duration.
 - **Reads.** A request can be one MP4 sample or a 64 KiB read-ahead window. From a disk or network read at least 256 KiB from its start on, up to the end of the file. The media information of an MP4 needs its whole movie index at once, including embedded metadata such as cover art. The reader skips image decoding. Use `MediaReader::with_mp4` and a host window limit for large indexes.
-- **After a seek** all tracks are announced again. A picture track starts with the last random access picture at or before the time, and sound with what its decoder needs before that picture: one extra AAC unit, two for possible SBR, 200 ms for packetized Opus. With `he-aac`, MP4 and fMP4 start AAC tracks with declared SBR or core rates up to 24 kHz at the beginning to recover infrequent in-band extension headers. This can take time proportional to the target position. Reset the decoders, decode everything, and leave out what ends before the wanted time. A track that has ended by then delivers nothing. `presentation` and `discard_padding_ns` stay in force, also in a loop.
+- **After a seek** all tracks are announced again. A picture track starts with the last random access picture at or before the time, and sound with what its decoder needs before that picture: one extra AAC unit, two for possible SBR, 200 ms for packetized Opus. With `aac_dec` and `he_aac_dec`, MP4 and fMP4 start AAC tracks with declared SBR or core rates up to 24 kHz at the beginning to recover infrequent in-band extension headers. This can take time proportional to the target position. Reset the decoders, decode everything, and leave out what ends before the wanted time. A track that has ended by then delivers nothing. `presentation` and `discard_padding_ns` stay in force, also in a loop.
 
 | File | Duration | Index |
 |---|---|---|
@@ -369,10 +371,10 @@ The index needs 24 bytes of memory for each picture and 8 for each unit of sound
 
 For an external video codec, supply a local `Mp4CodecMapping` to `Recording::mapped_video`. The adapter supplies a complete sample entry and the application supplies ready-to-write MP4 samples with explicit durations. The writer checks entry framing and limits the entry to 16 MiB. The mapping owns codec-specific validation. See the [downstream test](tests/interop.rs).
 
-Run `cargo test --release --locked -p wmedia_format -- --include-ignored` with external ffprobe and FFmpeg installed to check playback and packet times. The [demuxer tests](tests/demux_interop.rs) generate short synthetic streams and compare packets, timestamps and flags with ffprobe. The [reader tests](tests/media/main.rs) seek to many places of each kind of file and compare what follows with reading from the start. The [recording tests](tests/recording.rs) cover all containers, the [multi-track tests](tests/mp4/multitrack.rs) read the index independently and compare decoded sound with its source. The [recovery tests](tests/mp4/recovery.rs) cut and damage both files at every kind of place and kill a process that records.
+Run `cargo test --release --locked --all-features -p wmedia_format -- --include-ignored` with external ffprobe and FFmpeg installed to check playback and packet times. The [demuxer tests](tests/demux_interop.rs) generate short synthetic streams and compare packets, timestamps and flags with ffprobe. The [reader tests](tests/media/main.rs) seek to many places of each kind of file and compare what follows with reading from the start. The [recording tests](tests/recording.rs) cover all containers, the [multi-track tests](tests/mp4/multitrack.rs) read the index independently and compare decoded sound with its source. The [recovery tests](tests/mp4/recovery.rs) cut and damage both files at every kind of place and kill a process that records.
 
 The AAC end tests check the edit list, track and media durations, each unit's duration and the indexed bytes against the input. These checks are exact. For playback the tests accept an exact cut or one of the [observed last-unit boundaries](#playback-at-the-end-of-an-aac-track). They check the decoded sample count before comparing the audible part with the source. To see each difference in samples, run
 
 ```sh
-cargo test --release --locked -p wmedia_format --test mp4 -- --include-ignored --nocapture multitrack
+cargo test --release --locked --all-features -p wmedia_format --test mp4 -- --include-ignored --nocapture multitrack
 ```

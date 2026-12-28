@@ -71,7 +71,7 @@ Rules:
 
 ## 3. Overall architecture
 
-The Rust 2024 Cargo workspace exposes `wmedia_core` by default through the `wmedia` facade. Enable other modules by feature, for example `format` or `h264_enc`. Default software implementations stay pure Rust. Platform APIs and native third-party libraries require separate opt-ins. No path links or bundles FFmpeg or x264.
+The Rust 2024 Cargo workspace exposes `wmedia_core` by default through the `wmedia` facade. Everything else is enabled by [feature](#features), for example `h264_enc` or `mp4_demux`. Default software implementations stay pure Rust. Platform APIs and native third-party libraries require separate opt-ins. No path links or bundles FFmpeg or x264.
 
 Core contracts, CPU pools, time conversion, H.264 encoding with scalar and NEON kernels, [muxing and demuxing](crates/wmedia_format/README.md) and the [benchmark harness](crates/wmedia_bench/README.md) are implemented. The P0 intra-only constructor remains available. P1 live encoding uses Constrained Baseline, one CAVLC slice, one short-term reference, 16×16 full-pel search, P_Skip and in-loop deblocking. Rate control includes fixed QP, an initial spatial-activity CRF heuristic and CBR/VBV refilled at the nominal frame interval. Retry over-budget pictures at higher QP and return the input if they still cannot fit. No HRD signalling or wall-clock rate guarantee is provided.
 
@@ -135,10 +135,24 @@ flowchart TD
 | `wmedia_vorbis` | Vorbis I modes, packet timing and optional mono and stereo synthesis | core, dsp |
 | `wmedia_audio_file` | Selected file track decoding and sample trimming | core, format, audio, aac, opus, vorbis |
 | `wmedia_audio` | AAC-LC encoder and decoder, optional HE-AAC decoder, stereo downmix; later resampling | core, aac, dsp |
-| `wmedia_opus` | Opus stream descriptions, packet framing and optional SILK, Hybrid and CELT sessions | core, dsp (with `codec`) |
+| `wmedia_opus` | Opus stream descriptions, packet framing and optional SILK, Hybrid and CELT sessions | core, dsp (with a codec) |
 | `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | Feature-gated facade | core, other components optional |
 | `wmedia_bench` | Private benchmark, quality and conformance harness against OpenH264, x264, FFmpeg, libopus and libvpx | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, audio_file, opus, format, scale |
+
+#### Features
+
+An application decides which codecs its binary contains, for example because of patents. The [complete table](crates/wmedia/README.md#features) lists all features. They follow these rules:
+
+- By default nothing but `wmedia_core` is compiled. Every codec and every container has to be enabled explicitly.
+- Each codec has a feature for each direction and implementation: `h264_enc` and `h264_dec` in software, `h264_nvenc` and `h264_dxva` on the GPU. Containers have `<name>_demux` and `<name>_mux`. Names use underscores and are the same in the facade and in the crate that has the code.
+- A feature enables the shared module that it needs, such as `hw` or `audio_file`. It never enables another codec or container.
+- `he_aac_dec` extends `aac_dec`. It has no effect alone and does not enable `aac_dec`.
+- Shared modules contain interfaces, stream descriptions and headers. If one of them needs code of a codec, that code goes behind a feature of its crate.
+- What is missing is an error at run time that names the feature. Nothing falls back to another codec.
+- Tools inside of a codec are settings and not features, for example CABAC, B pictures or parametric stereo.
+
+The [feature test](crates/wmedia/tests/features.rs) knows the code of every codec and container and checks what each feature alone compiles. A new feature has to be added to it. CI also builds each feature alone.
 
 For Opus encoding and decoding and software VP8 and VP9 decoding, the [speed target](crates/wmedia_bench/README.md#dual-speed-comparisons) applies to two controls on the same machine. Each input and setting must reach at least 90% of both the native library's median throughput and FFmpeg's. A missing control leaves the point incomplete. The harness builds pinned native libraries in a private cache and invokes separate programs. Product crates have no dependency on these controls.
 
@@ -282,7 +296,7 @@ Reordered sessions require strictly increasing rescaled PTS. Flat groups start D
 
 Native Rayon sessions have two independent opt-in policies on the application pool. `parallel_lookahead` overlaps analysis of the newest input with encoding only when the current decision is independent of that analysis. `parallel_b_frames` can encode two disposable B pictures sharing committed references, using one extra work picture and slice output. Recheck QP and VBV in decode order and encode again when necessary. Timing feedback disables both policies. All tasks join before receive returns. Input limits remain 11 or 41. Overlap across partially filtered reference rows remains open.
 
-The [P2.11 coefficient experiment](crates/wmedia_bench/research/video/enc/common/mode_decision.md#coefficient-rounding) adds a two-state trellis for High RDO P-picture 8×8 luma. `SearchTuning::inter8_rate` controls rate weighting. Its default of zero preserves existing quantization. The search estimates coefficient and scan termination costs using the current CABAC contexts. The optional `residual-stats` feature counts only committed residuals, excluding losing candidates, failed VBV attempts and discarded speculative work. Other transforms and picture types remain open.
+The [P2.11 coefficient experiment](crates/wmedia_bench/research/video/enc/common/mode_decision.md#coefficient-rounding) adds a two-state trellis for High RDO P-picture 8×8 luma. `SearchTuning::inter8_rate` controls rate weighting. Its default of zero preserves existing quantization. The search estimates coefficient and scan termination costs using the current CABAC contexts. The optional `residual_stats` feature counts only committed residuals, excluding losing candidates, failed VBV attempts and discarded speculative work. Other transforms and picture types remain open.
 
 ## 5. Performance architecture
 
@@ -561,10 +575,10 @@ At the end the patch turns the many small media boxes into one, so that players 
 For file playback, [`wmedia_audio_file`](crates/wmedia_audio_file/README.md) accepts samples for one selected track and applies preroll, codec delay, edits and seek trimming in the actual output clock. The host receives valid PCM and owns resampling and looping.
 
 - Resampling: reference or depend on `rubato`.
-- `wmedia_opus` implements the core sessions in safe Rust. Its default `codec` feature adds the encoder and decoder. Header parsing and packet reframing also build without it.
+- `wmedia_opus` implements the core sessions in safe Rust. The features `opus_enc` and `opus_dec` add the encoder and the decoder. Header parsing and packet reframing also build without them.
 - Both directions use mono or stereo at 48 kHz. The existing constructor keeps 20 ms CELT packets and 120 samples of delay. Configurable speech and audio use 312 samples of delay and support SILK, Hybrid and CELT. Packet duration, bitrate, loss estimates, in-band FEC and DTX are session settings. The caller controls playout and reports gaps in samples.
 - AAC: a pure Rust AAC-LC encoder for 44.1 and 48 kHz, mono and stereo, is the same encoder on every platform. libxaac is the reference for tables and the psychoacoustic model.
-- The AAC decoder is our own as well, because Symphonia has no HE-AAC. It decodes AAC-LC with up to eight channels. The optional `he-aac` feature adds HE-AAC v1 and v2. The default build omits the SBR and parametric stereo decoder. Both builds read stream descriptions and check decoded audio against the ISO conformance limits in tests. libxaac is the reference for the HE-AAC tools. A separate function mixes surround sound to stereo.
+- The AAC decoder is our own as well, because Symphonia has no HE-AAC. It decodes AAC-LC with up to eight channels. The optional `he_aac_dec` feature adds HE-AAC v1 and v2. A build without it omits the SBR and parametric stereo decoder. Both builds read stream descriptions and check decoded audio against the ISO conformance limits in tests. libxaac is the reference for the HE-AAC tools. A separate function mixes surround sound to stereo.
 - Track the speed and sound quality of both encoders and the speed of both decoders. Use FFmpeg's native AAC codec for AAC. For Opus speed, compare direct calls to the pinned libopus and FFmpeg's libopus codec thread. Keep FFmpeg for interoperability checks and encoder quality.
 
 ### 8.3 `wmedia_hw`

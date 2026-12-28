@@ -4,18 +4,22 @@ Decode one audio track from [MediaReader](../wmedia_format/README.md#open-a-file
 
 | Features on `wmedia` | Available to the application |
 |---|---|
-| `format` | Probe, list tracks, seek and read encoded packets |
-| `audio_file` | All of the above plus `audio_file::FileDecoder`, PCM, FLAC, MP3, AAC-LC, Ogg Opus and Ogg Vorbis |
-| `audio_file,he-aac` | Also decode SBR and parametric stereo (HE-AAC v1 and v2) |
+| `mp4_demux`, `mkv_demux`, `wave_demux`, `flac_demux`, `mp3_demux`, `ogg_demux` and [others](../wmedia/README.md#containers) | Probe, list tracks, seek and read encoded packets of this container |
+| `audio_file` | `audio_file::FileDecoder` with PCM |
+| `flac_dec`, `mp3_dec`, `vorbis_dec` | Also decode this codec. Each enables `audio_file` |
+| `aac_dec`, `opus_dec` | Also decode this codec, together with `audio_file` |
+| `he_aac_dec` | Also decode SBR and parametric stereo (HE-AAC v1 and v2), together with `aac_dec` |
+
+No feature enables a codec or container that it does not name. A track whose decoder is missing returns `Unsupported` with the name of the feature.
 
 ```sh
-cargo run --release --locked -p wmedia --features audio_file --example audio_file -- speech.wav 24007
-cargo run --release --locked -p wmedia --features audio_file,he-aac --example audio_file -- movie.mp4 24007 2
+cargo run --release --locked -p wmedia --features audio_file,wave_demux --example audio_file -- speech.wav 24007
+cargo run --release --locked -p wmedia --features audio_file,mp4_demux,aac_dec,he_aac_dec --example audio_file -- movie.mp4 24007 2
 ```
 
 Arguments after the path are an optional sample position relative to file start in the clock of the first PCM block, then a track ID. Without a position the example uses the elapsed-time midpoint, even when the output rate changes. The example reports each track’s original tag and timing, any reason for a disabled track and the declared audio clock. It counts a full pass, seeks in the clock of the first PCM block and plays to the end, then rewinds and repeats. Its read window limit is 64 MiB. An application may allow larger MP4 indexes.
 
-The [Matroska tests](tests/matroska.rs) cover AAC and Opus in MKV and Opus in WebM through `MediaReader`. Run `cargo test --release -p wmedia_audio_file --test matroska -- --include-ignored` with FFmpeg to include mixed video and audio files.
+The [Matroska tests](tests/matroska.rs) cover AAC and Opus in MKV and Opus in WebM through `MediaReader`. Run `cargo test --release --all-features -p wmedia_audio_file --test matroska -- --include-ignored` with FFmpeg to include mixed video and audio files.
 
 ## Session contract
 
@@ -36,8 +40,8 @@ The [Matroska tests](tests/matroska.rs) cover AAC and Opus in MKV and Opus in We
 - Ogg Opus timestamps count at 48 kHz whatever the input rate in OpusHead. The existing decoder applies output gain. The initial granule plus `pre_skip` and the verified end page bound the whole stream. Packet durations come from the TOC. Seeks start at a page with at least 3,840 samples of history, or at the beginning. The [cross-page test](tests/ogg.rs) decodes 51 × 960 frames, keeps [312,48325) and returns 48,013 frames. At relative sample 24,007 it starts at 24,319 and returns 24,006. Two full passes return 96,026. There is no second pre-skip on seek. This applies to Ogg files only.
 - Matroska AAC and Opus use the presentation start announced by `MediaReader`. Decode negative timestamps and seek preroll normally. The reader has subtracted `CodecDelay` once and aligned rounded packet times to the codec clock. Do not subtract OpusHead pre-skip again. Negative `DiscardPadding` trims the beginning of a block group, positive padding trims the end. A 48 kHz Opus stream with 51 × 960 samples, 312 samples of delay and 635 of end padding yields [0,48013). Seeking to 24,007 returns 24,006 samples. Preserve genuine gaps. The declared segment duration can include padding or a longer video track. Use the delivered PCM ranges for playback and loops. Without a signaled cut, retain complete AAC units.
 - MP4/M4A uses the edit list as mapped onto packet timestamps by the reader. An empty edit can place the first sound after file start. The duration of an AAC unit can shorten its last block even without an edit. A movie edit extending beyond the samples does not add PCM. An LC unit starting at −100 in a 48 kHz track valid from zero delivers 924 of its 1,024 frames.
-- With `he-aac`, use the PCM rate and channels, which may differ from the core. The file decoder subtracts only the extra SBR filter delay (962 output frames at double rate, 481 at core rate) and drains that delay at EOF. For a first doubled unit at zero it keeps [0,1086) of [−962,1086). The next starts at 1086. If in-band SBR is detected later, the first compensated block starts no earlier than the switch. For example, 108,544 frames at 16 kHz end at sample 217,088 on the new 32 kHz clock. A decoder must never return the same 962 samples of time twice. Encoder priming and file edits still apply. For a known producer whose edit already includes this whole filter delay, choose `with_sbr_delay_in_edit()`. The edit duration alone cannot identify such a producer. Without the feature explicit HE configurations return `Unsupported`, while implicit extensions in LC packets leave only the LC core.
-- In a build with `he-aac`, MP4/fMP4 seeks replay a track with declared SBR or with a core at or below 24 kHz from its first packet. The latter may contain implicit extensions. This restores rare PS headers, filter state and channel changes with bounded working memory. Cost can grow linearly with the target, including for low-rate LC. Host cancellation can stop between packets. Ordinary 44.1/48 kHz LC keeps indexed short preroll.
+- With `he_aac_dec`, use the PCM rate and channels, which may differ from the core. The file decoder subtracts only the extra SBR filter delay (962 output frames at double rate, 481 at core rate) and drains that delay at EOF. For a first doubled unit at zero it keeps [0,1086) of [−962,1086). The next starts at 1086. If in-band SBR is detected later, the first compensated block starts no earlier than the switch. For example, 108,544 frames at 16 kHz end at sample 217,088 on the new 32 kHz clock. A decoder must never return the same 962 samples of time twice. Encoder priming and file edits still apply. For a known producer whose edit already includes this whole filter delay, choose `with_sbr_delay_in_edit()`. The edit duration alone cannot identify such a producer. Without the feature explicit HE configurations return `Unsupported`, while implicit extensions in LC packets leave only the LC core.
+- In a build with `aac_dec` and `he_aac_dec`, MP4/fMP4 seeks replay a track with declared SBR or with a core at or below 24 kHz from its first packet. The latter may contain implicit extensions. This restores rare PS headers, filter state and channel changes with bounded working memory. Cost can grow linearly with the target, including for low-rate LC. Host cancellation can stop between packets. Ordinary 44.1/48 kHz LC keeps indexed short preroll.
 - AAC perceptual noise substitution uses the packet position relative to the presentation start. Replaying or seeking within a track reproduces the same noise without reading all the preceding packets. Other decoders can generate different noise for the same band energies.
 - Raw codec and transport sessions retain their original timing. In particular, decoding a packet alone does not apply file edits, and the ordinary AAC `finish()` adds no tail.
 

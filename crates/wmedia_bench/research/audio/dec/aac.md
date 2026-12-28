@@ -86,7 +86,7 @@ One thread, at least 300 seconds per round, after checking the reference audio. 
 
 At this stage the x86 5.1 margin was small. FFmpeg on `al07_48` varied from 606 to 713 across experiments, so the paired results above are better for tracking improvements. The 39-packet 7.1 stream missed 90% on x86, prompting the [surround tests](#aac-lc-surround-on-x86-64). The harness supports the FFmpeg timing comparison only on Linux and Windows.
 
-On M1 the default build passed nine LC checks (`al00_48`, `al01_48`, `al02_48`, `al04_48`, `al05_48`, `al07_44`, `al07_48`, `al18_48`, `al21_48`). With `he-aac` it also passed `al_sbr_cm_48_2` and `al_sbr_ps_06`. The full ISO results below predate this change.
+On M1 the default build passed nine LC checks (`al00_48`, `al01_48`, `al02_48`, `al04_48`, `al05_48`, `al07_44`, `al07_48`, `al18_48`, `al21_48`). With `he_aac_dec` it also passed `al_sbr_cm_48_2` and `al_sbr_ps_06`. The full ISO results below predate this change.
 
 ## Previous Windows measurement with FFmpeg 9.1
 

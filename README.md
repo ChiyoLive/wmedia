@@ -8,9 +8,11 @@ Parts of it are already in use, and proven, in our cross-platform cloud live pro
 
 The [H.264 decoder](crates/wmedia_h264_dec/README.md) covers progressive Baseline, Main and High streams, matches the ITU conformance streams in that range and can decode several pictures at once on an application thread pool. The [VP8 and VP9 decoder](crates/wmedia_vpx_dec/README.md) matches libvpx on its test streams and also decodes WebM video with transparency. On Windows a GPU [decodes H.264, HEVC, VP9 and AV1](crates/wmedia_hw/README.md#decoding), including 10-bit video, through Direct3D 12 or 11.
 
-[Container input](crates/wmedia_format/README.md#read-a-container) reads MP4, fMP4, QuickTime MOV, MKV, WebM with alpha, MPEG-TS and FLV. [`MediaReader`](crates/wmedia_format/README.md#open-a-file) opens any of these files, tells its duration and tracks, and seeks. Supply byte ranges or successive chunks and receive packets with their timestamps and stream descriptions. Enable the `format` feature for `wmedia::format::demux`.
+[Container input](crates/wmedia_format/README.md#read-a-container) reads MP4, fMP4, QuickTime MOV, MKV, WebM with alpha, MPEG-TS and FLV. [`MediaReader`](crates/wmedia_format/README.md#open-a-file) opens any of these files, tells its duration and tracks, and seeks. Supply byte ranges or successive chunks and receive packets with their timestamps and stream descriptions. Each container has its own feature, for example `mp4_demux`.
 
-Enable `audio_file` for [audio file import](crates/wmedia_audio_file/README.md). Standalone sound and audio tracks in movies share the same probe, track selection, seek and decode interface. It returns trimmed planar PCM. Inputs include WAVE, FLAC, MP3, Ogg Opus and Vorbis, AAC in M4A/MP4 or MKV, and Opus in MKV or WebM. See the examples for [file playback](crates/wmedia/examples/audio_file.rs) and [CPU frame conversion](crates/wmedia/examples/scale.rs).
+Enable `audio_file` with the containers and decoders you need for [audio file import](crates/wmedia_audio_file/README.md). Standalone sound and audio tracks in movies share the same probe, track selection, seek and decode interface. It returns trimmed planar PCM. Inputs include WAVE, FLAC, MP3, Ogg Opus and Vorbis, AAC in M4A/MP4 or MKV, and Opus in MKV or WebM. See the examples for [file playback](crates/wmedia/examples/audio_file.rs) and [CPU frame conversion](crates/wmedia/examples/scale.rs).
+
+wmedia has [fine-grained features](crates/wmedia/README.md#features). By default it compiles no implementation of any codec or container, and each one has to be enabled explicitly. wmedia grants no license to any third-party patent. Make your own assessment, then enable the combination you need.
 
 P1 provides a [pure Rust H.264 live encoder](crates/wmedia_h264_enc/README.md), [core types](crates/wmedia_core/README.md) and [fMP4, MP4 and FLV recording](crates/wmedia_format/README.md). The [benchmark harness](crates/wmedia_bench/README.md) measures intra and inter modes separately.
 
@@ -85,7 +87,7 @@ Around the encoder, the first release also provides what a complete application 
 | Video decoding | Pure Rust software decoders for H.264, which shares its SIMD kernels with the encoder, and for VP8 and VP9 with transparency |
 | Muxing / demuxing | Write MP4, fMP4 and FLV. Read MP4/M4A, fMP4, MOV, MKV, WebM, MPEG-TS, FLV, WAVE, FLAC, MP3 and single-stream Ogg. The application handles IO. |
 | Pixel processing | [CPU conversion and resizing](crates/wmedia_scale/README.md) between YUV420P, NV12, BGRA and RGBA with caller buffers or pooled frames. YUY2 and YUVA420P input to packed RGB |
-| Audio | Resampling; Opus encoding and decoding; pure Rust AAC-LC encoding and decoding; optional [HE-AAC decoding](crates/wmedia_audio/README.md#decode-aac) with `he-aac` |
+| Audio | Resampling; Opus encoding and decoding; pure Rust AAC-LC encoding and decoding; optional [HE-AAC decoding](crates/wmedia_audio/README.md#decode-aac) with `he_aac_dec` |
 | Hardware acceleration | NVENC encoding, D3D12 and D3D11 decoding of H.264, HEVC, VP9 and AV1 (Windows), VideoToolbox (macOS), WebCodecs (browsers) |
 
 ### Supported platforms
@@ -171,7 +173,7 @@ To keep its licensing clean, wmedia follows a **clean-room** policy:
 - For binaries that include the Opus codec, distribute the [BSD-3-Clause terms](crates/wmedia_opus/LICENSE-Opus) and [notices](crates/wmedia_opus/NOTICE) with them.
 - Every dependency must use a license compatible with Apache-2.0, enforced in CI by `cargo-deny`.
 
-**On patents**: media coding standards such as H.264, AAC and HEVC may be covered by patents. wmedia's license covers the copyright in its code only and grants no license to any third-party patent. Assess the patent risk in your jurisdiction before shipping a product that uses wmedia.
+**On patents**: media coding standards such as H.264, AAC and HEVC may be covered by patents. wmedia's license covers the copyright in its code only and grants no license to any third-party patent. Assess the patent risk in your jurisdiction before shipping a product that uses wmedia. Every codec has [a feature of its own](crates/wmedia/README.md#features) and is off by default.
 
 ## Contributing
 
