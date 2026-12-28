@@ -24,6 +24,24 @@ fn quarters(format: PixelFormat, colors: &[[u8; 3]; 4]) -> Image {
 }
 
 fn painted(format: PixelFormat, whole: (u32, u32), at: impl Fn(u32, u32) -> [u8; 3]) -> Image {
+    let whole_size = size(whole.0, whole.1);
+    let planes: Vec<_> = samples(format, whole, at)
+        .into_iter()
+        .enumerate()
+        .map(|(i, data)| SharedPlane {
+            data: Bytes::from(data),
+            stride: format.shape(whole_size, i).unwrap().0,
+        })
+        .collect();
+    Image::Frame(AnyFrame::from_planes(format, whole_size, &planes).unwrap())
+}
+
+/// The planes of an image without padding.
+pub(super) fn samples(
+    format: PixelFormat,
+    whole: (u32, u32),
+    at: impl Fn(u32, u32) -> [u8; 3],
+) -> Vec<Vec<u8>> {
     let (width, height) = whole;
     let mut planes = vec![Vec::new(); format.planes()];
     for y in 0..height {
@@ -41,6 +59,13 @@ fn painted(format: PixelFormat, whole: (u32, u32), at: impl Fn(u32, u32) -> [u8;
                         planes[if format == PixelFormat::Nv12 { 1 } else { 2 }].push(c);
                     }
                 }
+                // Ten bits in the upper part of each word.
+                PixelFormat::P010 => {
+                    planes[0].extend([0, a]);
+                    if (x | y) & 1 == 0 {
+                        planes[1].extend([0, b, 0, c]);
+                    }
+                }
                 PixelFormat::Yuv444p => {
                     for (plane, n) in planes.iter_mut().zip([a, b, c]) {
                         plane.push(n);
@@ -55,15 +80,7 @@ fn painted(format: PixelFormat, whole: (u32, u32), at: impl Fn(u32, u32) -> [u8;
             }
         }
     }
-    let planes: Vec<_> = planes
-        .into_iter()
-        .enumerate()
-        .map(|(i, data)| SharedPlane {
-            data: Bytes::from(data),
-            stride: format.shape(size(width, height), i).unwrap().0,
-        })
-        .collect();
-    Image::Frame(AnyFrame::from_planes(format, size(width, height), &planes).unwrap())
+    planes
 }
 
 /// Decoded Y, U and V in the middle of each quarter.

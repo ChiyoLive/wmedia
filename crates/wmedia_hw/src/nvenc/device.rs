@@ -4,7 +4,17 @@ use super::{
     config::raw_format, sys,
 };
 use crate::d3d::{self, Adapter, Device, Interface};
-use windows::{Win32::Graphics::Direct3D11::ID3D11Multithread, core::Interface as _};
+use windows::{
+    Win32::Graphics::{
+        Direct3D11::ID3D11Multithread,
+        Dxgi::Common::{
+            DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
+            DXGI_FORMAT_P010, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+        },
+    },
+    core::Interface as _,
+};
 use wmedia_core::PixelFormat;
 
 const NVIDIA: u32 = 0x10de;
@@ -20,9 +30,9 @@ pub struct Gpu {
     pub h264: Result<Capabilities, Error>,
 }
 
-/// List the NVIDIA adapters with the interface version and H.264 abilities,
-/// which do not depend on the version of Direct3D. Each entry briefly opens a
-/// session, so entries can report [Error::SessionLimit].
+/// List the NVIDIA adapters with the interface version and H.264 abilities.
+/// Only [Capabilities::textures] depends on the version of Direct3D. Each entry
+/// briefly opens a session, so entries can report [Error::SessionLimit].
 pub fn probe() -> Result<Vec<Gpu>, Error> {
     let api = ApiVersion::newest()?;
     let found: Vec<_> = d3d::adapters()?
@@ -157,7 +167,9 @@ macro_rules! capabilities {
         pub struct Capabilities {
             /// Interface version of the session that was asked.
             pub api: ApiVersion,
-            /// Input formats for H.264.
+            /// Input formats for H.264 in host memory. The driver reports the
+            /// same ones for both versions of Direct3D but takes fewer of them
+            /// as textures, see [Self::textures].
             pub formats: Vec<PixelFormat>,
             /// Ways to pass on yuv420p frames.
             pub plane_orders: Vec<PlaneOrder>,
@@ -167,6 +179,19 @@ macro_rules! capabilities {
         }
 
         impl Capabilities {
+            /// Texture formats that this GPU encodes with a version of
+            /// Direct3D, each with the input format to choose for it. The one
+            /// to prefer for RGB comes first among them.
+            ///
+            /// The driver has no such query. The formats are those that worked
+            /// in our tests, limited to the ones the GPU lists. Only P010 is
+            /// not tried yet, because no GPU of ours codes H.264 with 10 bits.
+            pub fn textures(&self, interface: Interface) -> Vec<(PixelFormat, DXGI_FORMAT)> {
+                textures(interface)
+                    .filter(|(input, _)| self.formats.contains(input))
+                    .collect()
+            }
+
             fn read(handle: &Handle) -> Result<Self, Error> {
                 let (formats, plane_orders) = formats(handle)?;
                 Ok(Self {
@@ -314,6 +339,27 @@ fn capability(handle: &Handle, cap: sys::NV_ENC_CAPS) -> Result<i32, Error> {
     Ok(value)
 }
 
+/// Texture formats that the driver registers, and whether it also does so with
+/// Direct3D 12. It refuses all others with an invalid or unsupported parameter,
+/// though it lists RGBA and creates a Direct3D 12 encoder for it.
+const TEXTURES: [(PixelFormat, DXGI_FORMAT, bool); 7] = [
+    (PixelFormat::Nv12, DXGI_FORMAT_NV12, true),
+    (PixelFormat::P010, DXGI_FORMAT_P010, true),
+    (PixelFormat::Ayuv, DXGI_FORMAT_AYUV, true),
+    (PixelFormat::Bgra, DXGI_FORMAT_B8G8R8A8_UNORM, true),
+    (PixelFormat::Rgba, DXGI_FORMAT_R8G8B8A8_UNORM, false),
+    (PixelFormat::Rgba, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, false),
+    (PixelFormat::Rgb10A2, DXGI_FORMAT_R10G10B10A2_UNORM, false),
+];
+
+/// Texture formats that some GPU encodes with a version of Direct3D.
+pub(crate) fn textures(interface: Interface) -> impl Iterator<Item = (PixelFormat, DXGI_FORMAT)> {
+    TEXTURES
+        .into_iter()
+        .filter(move |(.., direct3d12)| *direct3d12 || interface == Interface::D3d11)
+        .map(|(input, format, _)| (input, format))
+}
+
 fn formats(handle: &Handle) -> Result<(Vec<PixelFormat>, Vec<PlaneOrder>), Error> {
     let codec = sys::NV_ENC_CODEC_H264_GUID;
     let mut count = 0;
@@ -354,6 +400,27 @@ fn profiles(handle: &Handle) -> Result<Vec<Profile>, Error> {
     )?;
     raw.truncate(count as usize);
     Ok(raw.into_iter().filter_map(Profile::from_guid).collect())
+}
+
+#[test]
+fn direct3d_12_takes_fewer_texture_formats() {
+    let of = |interface| textures(interface).collect::<Vec<_>>();
+    let (old, new) = (of(Interface::D3d11), of(Interface::D3d12));
+    assert!(new.iter().all(|t| old.contains(t)));
+    for list in [&old, &new] {
+        let rgb = list.iter().find(|(input, _)| input.chroma().is_none());
+        assert_eq!(rgb, Some(&(PixelFormat::Bgra, DXGI_FORMAT_B8G8R8A8_UNORM)));
+    }
+    assert!(old.iter().any(|(input, _)| *input == PixelFormat::Rgba));
+    assert!(!new.iter().any(|(input, _)| *input == PixelFormat::Rgba));
+    let error = Error::TextureFormat {
+        format: PixelFormat::Rgba,
+        interface: Interface::D3d12,
+    };
+    assert_eq!(
+        error.to_string(),
+        "NVENC does not encode Rgba textures with Direct3D 12, use Bgra"
+    );
 }
 
 #[test]
