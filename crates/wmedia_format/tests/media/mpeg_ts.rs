@@ -82,6 +82,12 @@ struct Options {
     pictures: bool,
     /// Parameter sets come only once.
     once: bool,
+    /// The time of sound is in whole milliseconds.
+    rounded: bool,
+    /// Milliseconds without sound after 6 seconds.
+    gap: i64,
+    /// The sound has one channel from this unit on.
+    mono: i64,
 }
 
 const PLAIN: Options = Options {
@@ -89,6 +95,9 @@ const PLAIN: Options = Options {
     late: 0,
     pictures: true,
     once: false,
+    rounded: false,
+    gap: 0,
+    mono: i64::MAX,
 };
 
 /// Twelve seconds of large pictures and of sound.
@@ -134,9 +143,17 @@ fn file(options: Options) -> Vec<u8> {
             out.pes(VIDEO, dts + order * FRAME, dts, &data);
         }
         while unit * 1920 / 90 <= i * FRAME / 90 - options.late && unit * 1920 < count * FRAME {
-            let head = [0xff, 0xf1, 0x4c, 0x80, 1, 0x7f, 0xfc];
+            let channels = if unit < options.mono { 0x80 } else { 0x40 };
+            let head = [0xff, 0xf1, 0x4c, channels, 1, 0x7f, 0xfc];
             let body = [unit as u8, (unit >> 8) as u8, 1, 2];
-            let time = options.start + unit * 1920;
+            let mut time = unit * 1920;
+            if time >= 540_000 {
+                time += options.gap * 90;
+            }
+            if options.rounded {
+                time = (time + 45) / 90 * 90;
+            }
+            let time = options.start + time;
             out.pes(AUDIO, time, time, &[&head[..], &body].concat());
             unit += 1;
         }
@@ -201,6 +218,21 @@ fn only_a_small_part_of_the_file_is_read() {
 }
 
 #[test]
+fn the_info_describes_the_start_of_the_file() {
+    // The change is in the first read.
+    let data = file(Options {
+        pictures: false,
+        mono: 20,
+        ..PLAIN
+    });
+    let (info, _) = check(&data.into(), MediaReader::new, AAC);
+    let AnyStream::Audio(stream) = &info.tracks[0].track().unwrap().stream else {
+        panic!("no sound");
+    };
+    assert_eq!(stream.media.channels.get(), 2);
+}
+
+#[test]
 fn a_clock_that_jumps_back_gives_no_duration() {
     let first = file(Options {
         start: 90_000 * 1000,
@@ -255,4 +287,28 @@ fn damaged_and_cut_streams_end_a_seek_in_every_case() {
             source.reads.clear();
         }
     }
+}
+
+#[test]
+fn whole_milliseconds_are_put_back_on_the_sample_clock() {
+    for gap in [0, 100, 107] {
+        let data = file(Options {
+            rounded: true,
+            gap,
+            ..PLAIN
+        });
+        let (_, all) = check(&data.into(), MediaReader::new, AAC);
+        let sound = &all[&u32::from(AUDIO)];
+        let times: Vec<_> = sound.iter().map(|u| u.timing.pts.unwrap()).collect();
+        let gaps = times.windows(2).filter(|t| t[1] - t[0] != 1024).count();
+        assert_eq!((times[0], gaps), (48_000, usize::from(gap > 0)));
+    }
+    // A gap that does not fit the clock of the first unit keeps its length.
+    let data = file(Options { gap: 110, ..PLAIN });
+    let (_, all) = check(&data.into(), MediaReader::new, AAC);
+    let sound = &all[&u32::from(AUDIO)];
+    let times: Vec<_> = sound.iter().map(|u| u.timing.pts.unwrap()).collect();
+    let steps = times.windows(2).map(|t| t[1] - t[0]);
+    let gaps: Vec<_> = steps.filter(|&step| step != 1024).collect();
+    assert_eq!(gaps, [1024 + 110 * 48]);
 }

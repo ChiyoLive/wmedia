@@ -9,8 +9,8 @@ mod mpeg_ts;
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use wmedia_aac::{Aac, AudioSpecificConfig};
 use wmedia_core::{
-    AnyPacket, Audio, Bytes, Packet, PacketFlags, PacketTiming, StreamDesc, TimeBase, Timestamp,
-    Video,
+    AnyPacket, AnyStream, Audio, Bytes, Packet, PacketFlags, PacketTiming, StreamDesc, TimeBase,
+    Timestamp, Video,
 };
 use wmedia_format::demux::{
     Description, Error, Event, Format, MediaInfo, MediaReader, Precision, SeekState, Step,

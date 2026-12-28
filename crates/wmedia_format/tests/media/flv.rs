@@ -28,6 +28,9 @@ struct Options {
     /// Change the sound to one channel here.
     change: Option<i64>,
     pictures: bool,
+    sound: bool,
+    /// Tags at the end say that the tracks are over.
+    ended: bool,
     /// Bytes to add to each picture.
     fill: usize,
 }
@@ -37,6 +40,8 @@ const PLAIN: Options = Options {
     table: false,
     change: None,
     pictures: true,
+    sound: true,
+    ended: false,
     fill: 0,
 };
 
@@ -72,12 +77,16 @@ fn file(options: Options) -> Vec<u8> {
     } else {
         0
     };
-    let flags = if options.pictures { 5 } else { 4 };
+    let flags = u8::from(options.pictures) | u8::from(options.sound) << 2;
     let mut out = vec![b'F', b'L', b'V', 1, flags, 0, 0, 0, 9, 0, 0, 0, 0];
     let first = out.len();
     let mut media = Vec::new();
     let mut entries = Vec::new();
-    media.extend(tag(8, 0, &[0xaf, 0, 0x11, 0x90]));
+    if options.sound {
+        // FFmpeg begins with an empty configuration if it does not know it yet.
+        media.extend(tag(8, 0, &[0xaf, 0]));
+        media.extend(tag(8, 0, &[0xaf, 0, 0x11, 0x90]));
+    }
     let mut unit = 0;
     for i in 0..COUNT {
         let time = options.start + i * FRAME;
@@ -109,7 +118,7 @@ fn file(options: Options) -> Vec<u8> {
         if options.change == Some(i) {
             media.extend(tag(8, time, &[0xaf, 0, 0x11, 0x88]));
         }
-        while unit * 1024 / 48 <= i * FRAME {
+        while options.sound && unit * 1024 / 48 <= i * FRAME {
             let body = [0xaf, 1, unit as u8, (unit >> 8) as u8, 7];
             media.extend(tag(8, options.start + unit * 1024 / 48, &body));
             unit += 1;
@@ -122,6 +131,12 @@ fn file(options: Options) -> Vec<u8> {
             entry.1 += start.len() as f64;
         }
         media.splice(0..0, start);
+    }
+    if options.ended {
+        let time = options.start + COUNT * FRAME;
+        for (kind, body) in [(9, b"\x92vp08"), (8, b"\x92mp4a")] {
+            media.extend(tag(kind, time, body));
+        }
     }
     if options.table {
         out.extend(table(&entries));
@@ -241,6 +256,74 @@ fn a_seek_uses_the_configuration_of_its_place() {
         assert_eq!(first.stream.media.channels.get(), channels, "{ms}");
         // The change on the way is announced, too.
         assert_eq!(sound.last().unwrap().stream.media.channels.get(), 1);
+    }
+}
+
+/// The whole file is in the first read, or only its start.
+#[test]
+fn the_end_of_a_track_does_not_hide_it() {
+    for fill in [0, 5000] {
+        for (pictures, sound) in [(true, true), (true, false), (false, true)] {
+            for table in [false, true] {
+                let options = Options {
+                    pictures,
+                    sound,
+                    table: table && pictures,
+                    ended: true,
+                    fill,
+                    ..PLAIN
+                };
+                let table = options.table;
+                let data = file(options).into();
+                let info = Source::new(&data).open(&mut MediaReader::new(Bytes::len(&data) as u64));
+                assert_eq!(info.seek == SeekState::Ready, table);
+                assert!(info.tracks.iter().all(|t| t.track().is_some()));
+                let (_, all) = check(&data, MediaReader::new, AAC);
+                assert_eq!(all.len(), info.tracks.len());
+            }
+        }
+    }
+}
+
+/// A table makes a scan unnecessary, but not what was read on the way.
+#[test]
+fn a_change_that_was_read_is_known_with_a_table() {
+    let channels = |stream: &AnyStream| match stream {
+        AnyStream::Audio(stream) => stream.media.channels.get(),
+        _ => panic!("no sound"),
+    };
+    for fill in [0, 5000] {
+        let data: Bytes = file(Options {
+            table: true,
+            change: Some(120),
+            ended: true,
+            fill,
+            ..PLAIN
+        })
+        .into();
+        let mut reader = MediaReader::new(data.len() as u64);
+        let mut source = Source::new(&data);
+        // The start of the file is described, not the end of what was read.
+        let info = source.open(&mut reader);
+        assert_eq!(info.seek, SeekState::Ready);
+        assert_eq!(channels(&info.tracks[1].track().unwrap().stream), 2);
+        if fill > 0 {
+            // The change is not in the first read.
+            source.rest(&mut reader);
+        }
+        for (ms, wanted) in [(8000, 1), (3000, 2), (6100, 1), (0, 2)] {
+            reader.seek(at_ms(ms)).unwrap();
+            let first = loop {
+                match source.next(&mut reader).unwrap().unwrap() {
+                    Event::Packet(s) if s.track == 2 => break s,
+                    _ => {}
+                }
+            };
+            let AnyPacket::Audio(first) = first.packet else {
+                panic!("no sound");
+            };
+            assert_eq!(first.stream.media.channels.get(), wanted, "{ms}");
+        }
     }
 }
 

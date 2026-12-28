@@ -18,12 +18,16 @@ const VP9: FlvCodec = FourCc(*b"vp09");
 pub(super) const OPUS: FlvCodec = FourCc(*b"Opus");
 const AAC: FlvCodec = FourCc(*b"mp4a");
 
+pub(super) fn is_aac(codec: FlvCodec) -> bool {
+    matches!(codec, Legacy(10) | AAC)
+}
+
 /// For formats that omit dimensions from the sequence header, wait for
 /// a key picture before publishing a description or delivering frames.
 pub(super) fn sequence(video: bool, codec: FlvCodec, init: &[u8]) -> Result<Option<AnyStream>> {
     if !video {
         return match codec {
-            Legacy(10) | AAC => mapping::aac(Bytes::copy_from_slice(init), base()).map(Some),
+            _ if is_aac(codec) => mapping::aac(Bytes::copy_from_slice(init), base()).map(Some),
             OPUS if init.is_empty() => Ok(None),
             OPUS => mapping::opus(init, base()).map(Some),
             _ => Err(Error::Unsupported("FLV audio codec")),

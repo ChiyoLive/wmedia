@@ -1,5 +1,6 @@
 // Matroska IDs adapted from matroska-demuxer 0.8.3, src/element_id.rs
 // (MIT, see LICENSE-matroska-demuxer). Mapping targets wmedia snapshots.
+use super::super::clock::Clock;
 use super::ebml::{children, number, unsigned};
 use super::{Error, MAX_CONFIG, Result, Track, base, mapping};
 use std::collections::BTreeMap;
@@ -21,12 +22,6 @@ pub(super) struct Entry {
     pub lacing: bool,
     pub prefix: Bytes,
     pub clock: Clock,
-}
-
-pub(super) enum Clock {
-    Unknown,
-    Aac { samples: u32, rate: u32 },
-    Opus,
 }
 
 /// Fields for the user.
@@ -134,7 +129,7 @@ impl<'a> Fields<'a> {
             .transpose()?
             .unwrap_or_default();
         let (size, alpha) = video(self.video)?;
-        let mut clock = Clock::Unknown;
+        let mapped = mapper.is_some();
         // Track descriptions outlive an input chunk. Copy small records
         // so retaining them does not pin a whole file in memory.
         let stream = if let Some(map) = mapper {
@@ -153,22 +148,14 @@ impl<'a> Fields<'a> {
                     let size = size.ok_or(Error::Invalid("Matroska video dimensions"))?;
                     mapping::video(kind, size, base(), Bytes::copy_from_slice(self.private))?
                 }
-                (2, "A_AAC") => {
-                    let stream = mapping::aac(Bytes::copy_from_slice(self.private), base())?;
-                    if let Ok(config) = wmedia_aac::AudioSpecificConfig::read(self.private) {
-                        clock = Clock::Aac {
-                            samples: config.frame_samples(),
-                            rate: config.core_rate().get(),
-                        };
-                    }
-                    stream
-                }
-                (2, "A_OPUS") => {
-                    clock = Clock::Opus;
-                    mapping::opus(self.private, base())?
-                }
+                (2, "A_AAC") => mapping::aac(Bytes::copy_from_slice(self.private), base())?,
+                (2, "A_OPUS") => mapping::opus(self.private, base())?,
                 _ => return Err(Error::Unsupported("Matroska audio CodecID")),
             }
+        };
+        let clock = match &stream {
+            AnyStream::Audio(stream) if !mapped => Clock::of(stream),
+            _ => Clock::Unknown,
         };
         let mut track = Track::from_entry(self.number, stream)?;
         track.alpha = self.kind == 1 && alpha;

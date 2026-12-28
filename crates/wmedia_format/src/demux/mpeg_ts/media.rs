@@ -3,6 +3,7 @@
 //! the file until it is near the time, and goes back to a key picture.
 use super::{
     super::{
+        clock::{Clock, Timelines},
         feed::{Chunks, Feed, Skip},
         media::{
             CHUNK, Container, Description, Format, Input, MediaInfo, Precision, Reads, SeekState,
@@ -16,6 +17,9 @@ use std::collections::BTreeMap;
 use wmedia_core::{AnyPacket, AnyStream, Bytes, Rounding, Timestamp};
 
 const MS: i64 = 1_000_000;
+/// How far the times of sound can be off. The clock is finer, but a stream
+/// made from FLV or RTMP still has the rounding of these.
+const ROUNDED: u64 = 1_000_000;
 /// The 33 bits of the clock overflow after 26.5 hours.
 const PERIOD: i64 = 1 << 33;
 /// Sound can be in the file a moment before pictures of the same time.
@@ -27,6 +31,7 @@ const TAIL: std::ops::Range<u64> = 256 << 10..8 << 20;
 pub(in super::super) struct MpegTsFile {
     pub demuxer: MpegTsDemuxer,
     feed: Feed,
+    audio: Timelines,
     known: BTreeMap<u32, std::result::Result<Track, &'static str>>,
     /// How much of the end to look at.
     tail: u64,
@@ -359,6 +364,7 @@ impl MpegTsFile {
                 self.demuxer = self.demuxer.branch(to_ticks(target.at)?);
                 let tracks = self.known.values().flatten();
                 let tracks = tracks.map(|track| Event::Track(track.clone()));
+                self.audio.restart();
                 self.feed.go(place, skip, tracks);
                 Ok(())
             }
@@ -410,12 +416,14 @@ impl Container for MpegTsFile {
             return Ok(self.feed.end.unwrap_or(missing).and(missing)?);
         }
         if self.known.is_empty() {
+            // The first ones describe the start of the file.
             for event in self.feed.events() {
-                match event {
-                    Event::Track(track) => self.known.insert(track.id, Ok(track.clone())),
-                    &Event::Unsupported { track, reason } => self.known.insert(track, Err(reason)),
-                    _ => None,
+                let (id, track) = match event {
+                    Event::Track(track) => (track.id, Ok(track.clone())),
+                    &Event::Unsupported { track, reason } => (track, Err(reason)),
+                    _ => continue,
                 };
+                self.known.entry(id).or_insert(track);
             }
         }
         self.read_tail(input)
@@ -459,12 +467,29 @@ impl Container for MpegTsFile {
 
     fn next(&mut self, input: Input<'_>) -> Reads<Option<Event>> {
         self.resolve(input)?;
-        self.feed.next(input, &mut self.demuxer)
+        let Self {
+            feed,
+            demuxer,
+            audio,
+            ..
+        } = self;
+        feed.next_with(input, demuxer, |demuxer, first, sample| {
+            let mut streams = demuxer.program.streams.iter();
+            let adts = |s: &super::Elementary| {
+                u32::from(s.info.pid) == sample.track && matches!(s.codec, Codec::Aac(_))
+            };
+            let clock = match &sample.packet {
+                AnyPacket::Audio(packet) if streams.any(adts) => Clock::of(&packet.stream),
+                _ => return Ok(()),
+            };
+            audio.place(clock, first, ROUNDED, sample)
+        })
     }
 
     fn rewind(&mut self) -> Result<()> {
         self.target = None;
         self.demuxer.reset();
+        self.audio.restart();
         self.feed.go(0, BTreeMap::new(), std::iter::empty());
         Ok(())
     }

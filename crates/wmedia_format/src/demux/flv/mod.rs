@@ -6,7 +6,7 @@ mod reader;
 mod script;
 mod tag;
 
-use super::{Error, Event, MAX_CONFIG, Result, TIME, Track, mapping};
+use super::{Error, Event, MAX_CONFIG, Result, TIME, Track, mapping, media::nanoseconds};
 pub(super) use media::FlvFile;
 use reader::{Reader, Tag};
 use std::{collections::BTreeMap, sync::Arc};
@@ -65,6 +65,29 @@ struct Channel {
     state: State,
     /// Why the track cannot be read.
     reason: Option<&'static str>,
+    /// Give the times of codecs without a mapping in nanoseconds. A file
+    /// reader puts them on the codec clock.
+    fine: bool,
+    /// Only for a file that can be seeked in. It survives a reset.
+    index: Option<Box<Index>>,
+}
+
+/// What a seek needs to know of a track.
+#[derive(Default)]
+struct Index {
+    /// At the first packet. The state after a whole part of the file can
+    /// already be a later one, or none after the end of the track.
+    first: State,
+    /// Places of the sequence headers that were seen, in order.
+    starts: Vec<u64>,
+}
+
+impl Index {
+    fn add(&mut self, place: u64) {
+        if let Err(i) = self.starts.binary_search(&place) {
+            self.starts.insert(i, place);
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -85,7 +108,8 @@ impl State {
 
 /// Reads one FLV file from successive chunks.
 ///
-/// Video is track 1, audio is track 2. Packet times use milliseconds.
+/// Video is track 1, audio is track 2. Packet times use milliseconds, as in
+/// the file. [MediaReader](super::MediaReader) puts sound on its sample clock.
 /// FLV does not supply sample durations. Audio and video share the same
 /// unwrapped timestamp clock. A tag body is at most 16 MiB minus one byte.
 #[derive(Default)]
@@ -236,6 +260,12 @@ impl Channel {
             }
             Kind::Start => {
                 let init = &tag.body[header.offset..];
+                if self.is_blank(codec, init.len() as u64) {
+                    return Ok(());
+                }
+                if let Some(index) = &mut self.index {
+                    index.add(tag.place);
+                }
                 if init.len() > MAX_CONFIG {
                     return Err(Error::Limit("FLV configuration"));
                 }
@@ -292,22 +322,45 @@ impl Channel {
             }
         };
         *clock = Some(dts);
+        let unit = if self.is_fine(codec) { 1_000_000 } else { 1 };
+        let time = |ms: i64| ms.checked_mul(unit).ok_or(TIME);
         let timing = PacketTiming {
-            dts: Some(dts),
-            pts: Some(dts.checked_add(header.cts).ok_or(TIME)?),
+            dts: Some(time(dts)?),
+            pts: Some(time(dts.checked_add(header.cts).ok_or(TIME)?)?),
             duration: None,
         };
         emit(Event::Packet(track.sample(data, timing, header.key)));
+        if let Some(index) = &mut self.index
+            && matches!(index.first, State::Empty)
+        {
+            index.first = self.state.clone();
+        }
         Ok(())
+    }
+
+    /// Whether a sequence header says nothing. FFmpeg writes such a one if it
+    /// learns the configuration of AAC only from the first packet, and then
+    /// the real one before that packet.
+    fn is_blank(&self, codec: FlvCodec, len: u64) -> bool {
+        len == 0 && config::is_aac(codec) && !self.mappings.contains_key(&codec)
+    }
+
+    fn is_fine(&self, codec: FlvCodec) -> bool {
+        self.fine && !self.mappings.contains_key(&codec)
     }
 
     fn announce(
         &mut self,
         tag: &Tag,
         codec: FlvCodec,
-        stream: AnyStream,
+        mut stream: AnyStream,
         emit: &mut impl FnMut(Event),
     ) -> Result<()> {
+        if let AnyStream::Audio(stream) = &mut stream
+            && self.is_fine(codec)
+        {
+            Arc::make_mut(stream).time_base = nanoseconds();
+        }
         if let State::Active(c, track) = &self.state
             && *c == codec
         {
