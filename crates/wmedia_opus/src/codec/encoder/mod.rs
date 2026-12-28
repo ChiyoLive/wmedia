@@ -1417,29 +1417,7 @@ fn compute_frame_energy(pcm: &[f32]) -> f32 {
 fn compute_stereo_width(pcm: &[f32], frame_size: usize, fs: i32, mem: &mut StereoWidth) -> f32 {
     let frame_rate = fs / frame_size as i32;
     let short_alpha = 25.0 / 50.max(frame_rate) as f32;
-    let (mut xx, mut xy, mut yy) = (0.0f32, 0.0f32, 0.0f32);
-    // Four samples at a time; 2.5 ms at 12 kHz drops its last two.
-    let mut i = 0;
-    while i + 3 < frame_size {
-        let (mut pxx, mut pxy, mut pyy) = (0.0f32, 0.0f32, 0.0f32);
-        for j in 0..4 {
-            let x = pcm[2 * (i + j)];
-            let y = pcm[2 * (i + j) + 1];
-            if j == 0 {
-                pxx = x * x;
-                pxy = x * y;
-                pyy = y * y;
-            } else {
-                pxx += x * x;
-                pxy += x * y;
-                pyy += y * y;
-            }
-        }
-        xx += pxx;
-        xy += pxy;
-        yy += pyy;
-        i += 4;
-    }
+    let [mut xx, mut xy, mut yy] = wmedia_dsp::opus::stereo_moments(&pcm[..2 * frame_size]);
     if xx.is_nan() || xx >= 1e9 || yy.is_nan() || yy >= 1e9 {
         (xx, xy, yy) = (0.0, 0.0, 0.0);
     }

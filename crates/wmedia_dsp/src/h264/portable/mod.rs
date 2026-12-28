@@ -7,6 +7,7 @@ pub(super) mod blocks;
 mod cost;
 mod filter;
 mod prediction;
+pub(super) mod preview;
 mod quant;
 mod stats;
 mod transform;

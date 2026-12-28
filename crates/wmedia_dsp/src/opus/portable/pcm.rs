@@ -6,6 +6,23 @@
 use crate::vectors::baseline;
 use fearless_simd::{f32x4 as V, prelude::*};
 
+/// Return left energy, cross product and right energy for interleaved
+/// stereo. The Opus stereo-width estimator sums four frames at a time,
+/// in sample order, and ignores a final incomplete group.
+#[inline]
+pub fn stereo_moments(pcm: &[f32]) -> [f32; 3] {
+    let s = baseline();
+    let mut sums = [0.; 3];
+    for group in pcm.as_chunks::<8>().0 {
+        let (x, y) = V::from_slice(s, &group[..4]).deinterleave(V::from_slice(s, &group[4..]));
+        for (sum, v) in sums.iter_mut().zip([x * x, x * y, y * y]) {
+            let [a, b, c, d] = v.to_array();
+            *sum += ((a + b) + c) + d;
+        }
+    }
+    sums
+}
+
 /// Peak used by CELT silence detection. An unordered value resets both
 /// extrema in the codec comparison, so only samples after the last NaN count.
 #[inline]

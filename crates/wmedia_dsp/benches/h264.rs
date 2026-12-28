@@ -543,6 +543,36 @@ mod native {
         }
     }
 
+    fn preview(c: &mut Criterion) {
+        let mut group = c.benchmark_group("preview");
+        let a: [u8; 1920] = std::array::from_fn(|i| ((i * 101) ^ (i * i / 11)) as u8);
+        let b = a.map(|pixel| pixel.rotate_left(3));
+        let mut row = [0u8; 480];
+        group.bench_function("row", |ben| {
+            ben.iter(|| h264::preview_row(black_box(&mut row), black_box(&a), black_box(&b)))
+        });
+        // Keep the lengths known, as they are at the call sites.
+        fn sad<const N: usize>(a: &[u8], b: &[u8]) -> u32 {
+            let x = black_box(a.first_chunk::<N>().unwrap());
+            let y = black_box(b.first_chunk::<N>().unwrap());
+            h264::packed_sad(x, y)
+        }
+        group.bench_function("sad16", |ben| ben.iter(|| sad::<16>(&a, &b)));
+        group.bench_function("sad28", |ben| ben.iter(|| sad::<28>(&a, &b)));
+        group.bench_function("sad64", |ben| ben.iter(|| sad::<64>(&a, &b)));
+        group.bench_function("sad576", |ben| ben.iter(|| sad::<576>(&a, &b)));
+        let hist: [u16; 16] = std::array::from_fn(|i| i as u16 * 4 + 6);
+        let mut reverse = hist;
+        reverse.reverse();
+        group.bench_function("histogram", |ben| {
+            ben.iter(|| h264::histogram_sad(black_box(&hist), black_box(&reverse)))
+        });
+        group.bench_function("moments", |ben| {
+            ben.iter(|| h264::preview_moments(black_box(&a[..576]), black_box(&b[..576])))
+        });
+        group.finish();
+    }
+
     fn blocks(c: &mut Criterion) {
         let mut group = c.benchmark_group("blocks");
         let input = std::array::from_fn(|i| (i as i32 * 47) % 511 - 255);
@@ -630,6 +660,7 @@ mod native {
     pub(super) fn run() {
         let mut criterion = Criterion::default().configure_from_args();
         motion(&mut criterion);
+        preview(&mut criterion);
         blocks(&mut criterion);
         decoding(&mut criterion);
         criterion.final_summary();

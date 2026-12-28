@@ -8,12 +8,14 @@ The [SIMD comparison](experiments/simd/README.md) measures handwritten intrinsic
 
 Follow the [DSP module boundaries](../../DESIGN.md#dsp-module-boundaries). Keep each module's public names in `mod.rs`. Put input checks and backend selection in `dispatch.rs`, and group the portable computations by operation. Callers use the public API regardless of CPU. Platform code owns its own instruction and memory safety requirements.
 
+For direct callers of `Rotations`, `DspFns`, `BlockFns`, `Vp8Fns` and `Vp9Fns`, the old `scalar()` constructor is now `portable()`. It selects the shared implementation and can still use SIMD. For normal dispatch use `Sample::kernels()` for VP9 and `detect()` for the other four types.
+
 - [Opus](src/opus/mod.rs) groups [portable kernels](src/opus/portable/mod.rs) by operation. The [correlation entry point](src/opus/dispatch.rs) validates lengths and dispatches once per call. The other operations use the target’s guaranteed vector level directly.
 - [H.264](src/h264/mod.rs) uses two tables for [encoding](src/h264/dispatch.rs) and [decoding](src/h264/dispatch/blocks.rs). `portable()` selects [base kernels](src/h264/portable/mod.rs) at the compilation target’s guaranteed vector level. `detect()` retains the [AVX2](src/h264/x86/avx2.rs) and [NEON](src/h264/aarch64/neon.rs) overrides. Native unit tests force the library fallback. Integration tests exercise the ordinary build. Scalar code handles one sample or edge line, a 2×2 DC transform and short tails.
 - [Pixel](src/pixel/mod.rs) separates [sampling data](src/pixel/types.rs), [dispatch](src/pixel/dispatch.rs) and [portable kernels](src/pixel/portable/mod.rs). The only handwritten override is [AVX2 packing](src/pixel/x86/avx2.rs). Its private token can only be constructed after detecting AVX2. The common entry point rejects invalid lengths and finishes the final incomplete block.
 - `Layout::convert` accepts a `Conversion` with borrowed `Grid` views. The caller validates the planes and provides the output dimensions. No sample tables are copied and no backend is selected inside a pixel loop.
 
-The features `h264`, `vp8`, `vp9`, `pixel`, `audio`, `dct4`, `aac`, `opus`, `pcm`, `flac`, `mp3` and `vorbis` select the respective groups of kernels. None is on by default.
+The features `h264`, `vp8`, `vp9`, `pixel`, `audio`, `dct4`, `aac`, `aac_dec`, `he_aac_dec`, `opus`, `pcm`, `flac`, `mp3` and `vorbis` select the respective groups of kernels. None is on by default.
 
 ## Audio kernels
 
@@ -21,6 +23,8 @@ The features `h264`, `vp8`, `vp9`, `pixel`, `audio`, `dct4`, `aac`, `opus`, `pcm
 - [AAC](src/aac/mod.rs) uses `audio` and `dct4` for AAC-LC. The base folds the input, applies windows, combines overlapping blocks and processes bands. It keeps the four independent sums and whole-group limit of the encoder’s TNS estimator. The codec owns the psychoacoustic model, filter history, bit allocation and bitstream. The pre-echo limiter retains its [libxaac attribution](./NOTICE).
 - [HE-AAC](src/he_aac/mod.rs) is compiled only with **both** `aac_dec` and `he_aac_dec`. The former includes the AAC base. The latter alone enables no implementation. The kernels work across QMF slots and frequency bands for spectral band replication and parametric stereo. They preserve time order within each prediction or feedback chain. Keep the [libxaac notice](LICENSE-libxaac) with these kernels.
 - [Opus](src/opus/mod.rs) uses `audio` for SILK and CELT. The kernels include fixed- and floating-point prediction, sample conversion, pre-emphasis, mode transitions, band operations and the CELT MDCT. SILK history scaling narrows after the shift. The Q12 analysis filter wraps intermediate sums and saturates only its final result. The [mixed-radix FFT](src/opus/portable/fft.rs) uses the codec’s 480-point circle, packed at compile time for the four transform sizes. Intermediate groups store four real values followed by four imaginary values. The first and final stages keep ordinary complex samples at the API boundary. No per-frame table allocation or new transform buffer is required.
+
+The [stereo-width kernel](src/opus/portable/pcm.rs) accumulates left and right energies and their cross product. Each group of four stereo frames keeps sample order for all three sums. An incomplete final group contributes nothing, including the last two frames of a 2.5 ms input at 12 kHz.
 
 Opus kernels retain the [Opus attribution](./NOTICE) and [license](LICENSE-Opus).
 
@@ -69,6 +73,10 @@ cargo bench --locked -p wmedia_dsp --features pixel --bench pixel
 cargo test --locked -p wmedia_dsp --features dct4 --lib --test dct4
 cargo bench --locked -p wmedia_dsp --features dct4 --bench dct4
 ```
+
+## H.264 preview and chroma costs
+
+The [preview kernels](src/h264/portable/preview.rs) use the build target’s guaranteed vector level. They average the centre 2×2 pixels of each complete 4×4 cell and compute absolute differences, histogram distances and the five sums used for correlation. The encoder supplies the two centre rows, clips the visible edges and chooses sample positions. Chroma search uses the same packed absolute differences on contiguous 8×8 blocks. The [preview benchmarks](benches/h264.rs) keep each input length visible to the compiler as in the encoder.
 
 ## Motion prediction and search
 

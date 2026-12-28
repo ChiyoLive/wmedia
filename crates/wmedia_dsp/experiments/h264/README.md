@@ -94,3 +94,27 @@ The production change keeps the handwritten motion kernels above. We compared re
 Encoder columns give the geometric mean of the throughput ratios (new / old). Decoder columns give the change in time per frame, using the geometric mean of the old / new median frame rates for five speed streams. The decoder also used four alternating rounds with the harness load guard. These comparisons isolate the change and leave the external acceptance measurements intact.
 
 A diagnostic on the detected decoder table found smaller blocks sensitive to vector width. The 4×4 inverse-add saved 11%, 48% and 60% on EPYC, Axion and M1 respectively. The 8×8 inverse-add cost 17% more on EPYC and saved 3–5% on Arm. Scaling a 16×16 block saved 19–60%, while 8×8 scaling cost 10% more on EPYC and 18% more on M1. The probe used stride 32, scale 41, offset 1, shift 6 and signed residual coefficients from −255 to 255. It timed 300,000 calls per case over eight alternating rounds. The x86-64-v3 entry is limited to weighted prediction. Compiling every decoder operation for the wider vector level made inverse transforms slower. The base keeps wide accumulators for weights outside the proven 16-bit range.
+
+## Preview and chroma costs
+
+This follow-up compares the encoder at `d175529` with the [shared preview kernels](../../src/h264/portable/preview.rs). Both builds use the same handwritten motion kernels and the same presets. The encoder still owns sampling positions, border extension, scene decisions and search limits.
+
+The table gives the change in median time over ten alternating rounds of an isolated release probe. Each SAD input had the same compile-time length in both builds. The [Criterion cases](../../benches/h264.rs) exercise these lengths, 16 histogram bins, a 32×18 grid for the five correlation sums and a 1,920-pixel input for a 480-cell row.
+
+| Host | SAD 16 | SAD 28 | SAD 64 | SAD 576 | Histogram | Correlation sums | Preview row |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Linux EPYC 7B13 | −0.34% | +0.70% | −26.90% | +0.11% | −0.64% | −67.78% | −23.99% |
+| Linux Axion | +0.48% | +8.11% | +5.26% | −44.33% | −0.01% | −42.89% | −49.30% |
+| macOS Apple M1 | +0.27% | +13.36% | +7.41% | −3.67% | +0.04% | −43.95% | −62.71% |
+
+The 28-byte case occurs when checking a possible cut for camera motion. It rose from 1.21 to 1.38 ns on M1. The 64-byte chroma block rose from 1.36 to 1.46 ns there. Keep these cases visible when testing changes to the reduction. For the full grid the kernel accumulates two independent groups of 32 differences before summing across lanes.
+
+We then repeated [compare.sh](compare.sh) against `d175529` using normal dispatch. Each entry is the geometric mean of six throughput ratios (new / old) over four alternating rounds.
+
+| Host | ZeroLatency High | ZeroLatency Baseline | Live | Recording |
+|---|---:|---:|---:|---:|
+| Linux EPYC 7B13 | 1.007× | 1.008× | 1.018× | 1.012× |
+| Linux Axion | 1.006× | 1.005× | 1.019× | 1.012× |
+| macOS Apple M1 | 1.006× | 1.008× | 1.016× | 1.024× |
+
+For a separate correctness check we selected `DspFns::portable()` and `BlockFns::portable()` in a scratch build. One paired round against normal dispatch covered all 24 points on each host. Every stream hash agreed across dispatch paths, machines and the earlier comparison with `fda3e8c`. The portable decoder passed the same 418 checks per host. The scratch build supplies no timing evidence.

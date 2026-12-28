@@ -4,6 +4,7 @@ mod portable;
 mod types;
 
 pub use dispatch::{BlockFns, DspFns};
+pub use portable::preview::{histogram_sad, packed_sad, preview_moments, preview_row};
 pub use portable::transform8::inverse8;
 pub use portable::{forward, inverse, inverse_unrounded, satd};
 pub use types::{Chroma8, Luma16, Plane8, Quant4, Sampling};

@@ -175,6 +175,18 @@ All four FFT sizes and both MDCT directions, including strided input and output,
 
 Each host also checked all 12 Opus vectors in mono and stereo, including the final range. Decoded PCM matched the control exactly across 184,685,760 bytes. The AAC checks covered six cached streams on Linux (67,502,080 bytes) and thirteen on macOS, including HE-AAC (100,167,680 bytes). On each machine the two development inputs `triangle-roll` and `harpsichord` at three bitrates per codec produced the same packets and passed FFmpeg interoperability. These are migration checks. They do not change the external speed or quality thresholds.
 
+### Opus stereo width
+
+The follow-up against `d175529` moved the left and right energies and cross product into one [portable kernel](../../src/opus/portable/pcm.rs). Four interleaved frames form one group. The order of the products and sums matters when the two channels nearly cancel. A partial group is ignored just as in the previous estimator.
+
+| Host | Stereo statistics, 960 frames | Opus voice encode | Opus audio encode |
+|---|---:|---:|---:|
+| Linux EPYC 7B13 | −7.54% | +0.56% | −0.34% |
+| Linux Axion | −1.61% | +0.10% | −0.07% |
+| macOS Apple M1 | −15.46% | −0.04% | −0.25% |
+
+The first column gives the median time change in ten alternating rounds. The [Criterion case](../../benches/opus.rs) uses the same frame count. For the last two columns we ran [sessions.rs](sessions.rs) in eight alternating rounds. The changes in session time are too small to establish an improvement. All three hosts reproduced the 9,835,644 bytes from before the DCT-IV migration, including the unchanged Scale outputs. We repeated the packet, PCM and final-range checks above with no differences.
+
 ## File audio base kernels
 
 The comparison used the 13 relevant tracks in the locked `av.file` development split. Every full pass matched the preceding decoder's PCM and timeline. Each machine checked 33,351,784 PCM bytes, rewinds and 78 seek targets. The lossless PCM and FLAC files also matched their independent sample hashes. The lossy formats use interoperability tests alongside the previous-build comparison.
@@ -208,6 +220,14 @@ On each host the four selected development tracks matched the prior decoder's 19
 The first version gathered filter weights for every slot. It cost 1.22% on M1 for parametric stereo and 1.84% on repeat. Storing all eight real and imaginary weights together for each tap at initialization and inlining rotation, feedback and mixing removed the regression. The complex impulse test exercises every filter and tap. The [H.264 measurements](../h264/README.md#replacing-the-scalar-base) and the comparison here measure changes within wmedia. They leave the external acceptance criteria in place.
 
 ## Integrated checks
+
+For a direct comparison with `8373843` we kept the original executable and repeated the [session probe](sessions.rs) in eight alternating rounds on each machine. The entries are changes in median time for the full two-second generated input. The Opus voice case uses mono at 24 kbit/s. Opus audio and AAC-LC use stereo at 128 kbit/s. The decoder consumes the encoder's output. The results below include all audio migrations, without adding percentages from separate runs.
+
+| Host | AAC-LC encode | AAC-LC decode | Opus voice encode | Opus audio encode |
+|---|---:|---:|---:|---:|
+| Linux EPYC 7B13 | −6.50% | −18.56% | −0.06% | −1.50% |
+| Linux Axion | −5.25% | −21.98% | −1.98% | −4.31% |
+| macOS Apple M1 | −4.37% | −19.62% | −1.69% | −3.23% |
 
 The locked `av.file` development split has 23 files, including a WebM without audio. On each host the 22 audio tracks passed sequential playback, rewind and 132 seeks. Full output matched 55,438,616 bytes of PCM from the control before the file kernels changed. The file interoperability suite also exercises malformed inputs, with and without the HE-AAC extension.
 

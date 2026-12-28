@@ -212,3 +212,21 @@ fn transitions_keep_channels_together_at_a_partial_window_boundary() {
     assert_eq!(stereo[..30], [3., -3.].repeat(15));
     assert_eq!(stereo[30..], [0.; 4]);
 }
+
+#[test]
+fn stereo_width_products_preserve_grouping_and_discard_partial_frames() {
+    use super::stereo_moments;
+    let samples = [1., -3., -2., 2., 3., -1., 4., 4.].repeat(3);
+    for n in 0..=12 {
+        let groups = (n / 4) as f32;
+        assert_eq!(
+            stereo_moments(&samples[..n * 2]),
+            [30. * groups, 6. * groups, 30. * groups]
+        );
+    }
+    let distinct = [1., -2., 0., 0., 0., 0., 0., 0.];
+    assert_eq!(stereo_moments(&distinct), [1., -2., 4.]);
+    // The first unit rounds away before the large terms cancel.
+    let cancel = [4096., 4096., 1., 1., -4096., 4096., 1., 1.];
+    assert_eq!(stereo_moments(&cancel)[1], 1.);
+}

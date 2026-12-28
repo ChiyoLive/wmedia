@@ -6,6 +6,8 @@ The feature `opus_enc` compiles the encoder and `opus_dec` the decoder. Each use
 
 Callers use `wmedia_dsp::opus::pitch_xcorr` without selecting an instruction set. The kernel uses the same `fearless_simd` algorithm with and without hardware vectors. It computes the final one to three lags directly.
 
+The encoder estimates stereo width from [channel energies and cross products](../wmedia_dsp/src/opus/portable/pcm.rs) in groups of four frames. It keeps the smoothing state and channel decisions in the session. A partial final group does not affect this estimate.
+
 ## A voice call
 
 ```rust

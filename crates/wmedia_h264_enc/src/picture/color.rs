@@ -3,11 +3,7 @@ use super::{Chroma8, Mv, Picture, Plane, Prediction, Quant, decision};
 use wmedia_dsp::h264::{Plane8, Sampling};
 
 fn sad(src: &Chroma8, pred: &Chroma8) -> u32 {
-    src.as_flattened()
-        .iter()
-        .zip(pred.as_flattened())
-        .map(|(&a, &b)| u32::from(a.abs_diff(b)))
-        .sum()
+    wmedia_dsp::h264::packed_sad(src.as_flattened(), pred.as_flattened())
 }
 
 impl Picture {

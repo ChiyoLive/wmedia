@@ -4,6 +4,7 @@ use super::{Entry, Frame, Yuv420p};
 use crate::tuning::TemporalModel;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use wmedia_dsp::h264::{packed_sad, preview_row};
 
 mod visibility;
 
@@ -197,23 +198,10 @@ impl PanRows<'_> {
             let bottom = (4 * j + 2).min(height - 1);
             let a = &y.data[top * y.stride..][..width];
             let b = &y.data[bottom * y.stride..][..width];
-            // Keep the full cells free of edge clamps so the compiler can
-            // vectorize the horizontal reduction, including padded strides.
             let full = width / 4;
             let (cells, edge) = row.split_at_mut(full);
             let [lo, hi] = self.spans.get(j).copied().unwrap_or([0, full]);
-            for ((v, a), b) in cells[lo..hi.min(full)]
-                .iter_mut()
-                .zip(a[4 * lo..].as_chunks::<4>().0)
-                .zip(b[4 * lo..].as_chunks::<4>().0)
-            {
-                // Load whole cells so adjacent pairs share a vector load.
-                let pair = |cell| {
-                    let pixels = u32::from_le_bytes(cell);
-                    ((pixels >> 8) & 255) + ((pixels >> 16) & 255)
-                };
-                *v = ((pair(*a) + pair(*b) + 2) >> 2) as u8;
-            }
+            preview_row(&mut cells[lo..hi.min(full)], &a[4 * lo..], &b[4 * lo..]);
             for (i, v) in edge.iter_mut().enumerate() {
                 let i = full + i;
                 let l = (4 * i + 1).min(width - 1);
@@ -482,13 +470,7 @@ const MOTION_PENALTY: u32 = 4;
 
 #[inline]
 fn sad(a: [u8; 16], b: [u8; 16]) -> u32 {
-    // Keep the 16 differences in byte lanes through the reduction.
-    // Widening each pair first prevents a packed SAD on x86-64.
-    let mut differences = [0u8; 16];
-    for i in 0..16 {
-        differences[i] = a[i].max(b[i]) - a[i].min(b[i]);
-    }
-    differences.into_iter().map(u32::from).sum()
+    packed_sad(&a, &b)
 }
 
 impl Link {

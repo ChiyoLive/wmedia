@@ -3,7 +3,9 @@
 fn main() {
     use criterion::Criterion;
     use std::hint::black_box;
-    use wmedia_dsp::opus::{Complex, FftRotations, analysis_filter, fft, pitch_xcorr};
+    use wmedia_dsp::opus::{
+        Complex, FftRotations, analysis_filter, fft, pitch_xcorr, stereo_moments,
+    };
 
     let mut c = Criterion::default().configure_from_args();
     // SILK pitch search, CELT pitch search and linear prediction, then PLC.
@@ -26,6 +28,10 @@ fn main() {
         });
         group.finish();
     }
+    let stereo: [f32; 1920] = std::array::from_fn(|i| (i as f32 * 0.0625).sin());
+    c.bench_function("stereo_moments/960", |b| {
+        b.iter(|| stereo_moments(black_box(&stereo)))
+    });
     let mut group = c.benchmark_group("silk/analysis_filter");
     let x: [i16; 320] = std::array::from_fn(|i| (i * 433) as i16);
     let mut out = [0; 320];
