@@ -2,7 +2,7 @@
 
 Opus packets and synchronous encoder and decoder sessions for [wmedia_core](../wmedia_core/README.md). The codec is maintained here in safe Rust. It has no platform code, C library, worker thread or file I/O.
 
-The default `codec` feature enables both sessions and the [pitch correlation kernel](../wmedia_dsp/README.md#opus-pitch-correlation) in `wmedia_dsp`. The kernel uses the same `fearless_simd` algorithm with and without hardware vectors. It computes the final one to three lags directly. With `default-features = false` you still get stream descriptions, packet inspection and reframing without pulling in `wmedia_dsp` or `fearless_simd`.
+The default `codec` feature enables both sessions and the [pitch correlation kernel](../wmedia_dsp/README.md#opus-pitch-correlation) in `wmedia_dsp`. Callers use `wmedia_dsp::opus::pitch_xcorr` without selecting an instruction set. The kernel uses the same `fearless_simd` algorithm with and without hardware vectors. It computes the final one to three lags directly. With `default-features = false` you still get stream descriptions, packet inspection and reframing without pulling in `wmedia_dsp` or `fearless_simd`.
 
 ## A voice call
 

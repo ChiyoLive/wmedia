@@ -24,7 +24,7 @@ Keep the existing Opus library path. Evaluate DCT-IV on ARM as a separate candid
 - **Kernels.** One executable runs 20 rounds of four paths with balanced order. Each batch targets 5 ms after warmup. The same checked wrapper selects the path. Portable loops can auto-vectorize. The library uses a cached level for UV and DCT-IV and the original Opus entry point for pitch. The fourth path takes an already validated AVX2 or NEON token directly. All paths still pay for the experiment's outer selector.
 - **UV.** Pack and split 32, 640, 960 or 961 pairs. The last case starts one byte into each buffer. Both SIMD implementations process 32 pairs on AVX2 or 16 on NEON with identical scalar tails. Checks include empty rows, mismatched lengths, independent offsets and guard bytes.
 - **DCT-IV.** Rotate 64 or 512 complex values before and after the FFT. The handwritten control uses the production AVX2 functions or an [experimental NEON implementation](neon.rs). Production on ARM uses the portable code. Both SIMD paths pair opposite ends of the output. Checks include signed zeros, unaligned data and odd counts of AVX2 vectors.
-- **Pitch.** The [intrinsics version](pitch.rs) reproduces the two overlapping accumulators, 32-lag groups and exact tail partition of [Opus](../../src/opus.rs). Both use separate multiplies and additions. We compare every output bit for 700 sample-count and lag-count combinations, including empty inputs. Timings cover all seven shapes of the existing Opus microbenchmark.
+- **Pitch.** The [intrinsics version](pitch.rs) reproduces the two overlapping accumulators, 32-lag groups and exact tail partition of [Opus](../../src/opus/portable.rs). Both use separate multiplies and additions. We compare every output bit for 700 sample-count and lag-count combinations, including empty inputs. Timings cover all seven shapes of the existing Opus microbenchmark.
 - **Sessions.** Three builds use the same driver. We compare complete frame buffers, length-prefixed packets and decoded AAC PCM byte for byte on each host. Then we run the six possible binary orders three times, single-threaded. Each process starts with a warm run per case. Each timed frame case averages 400 calls to a prepared converter with tightly packed planes. The chroma inputs reuse the first half of the luma allocation. This models warm reads with a smaller working set than a frame with disjoint planes. The audio input is two seconds of deterministic pulses with noise bursts at 48 kHz. Each trial averages four Opus encodes (mono voice 24 or stereo audio 128 kbit/s), three stereo AAC-LC encodes at 128 kbit/s or 15 decodes of those packets. Audio times include session creation, buffer handling and drain. The audio decoder runs on the corresponding encoder's exact output.
 
 Use these comparisons for choosing an implementation. The proposed limits are 3% extra kernel time and 1% extra session time, with a repeat for marginal results. These probes use generated inputs and no external codec. The project's 90% reference checks, Windows and WebAssembly measurements remain separate.
@@ -102,3 +102,23 @@ On M1 the first 720p conversion in each group took longer whichever backend ran 
 | Split 1080p | 100.53 | 71.47 | −29.8% [−31.7, −27.4] |
 
 The split result reverses the single-row ordering. The converter includes the luma copy, reads many successive rows and uses a different working set. The cause of the reversal remains open. Recheck with disjoint planes, padded strides and an unchanged product control before claiming a user-visible speedup. The repeat gave +0.1% and −0.3% for Opus voice and stereo audio, −0.2% for AAC encoding and −2.6% for AAC decoding. Compared with the portable control, the median AAC decoding time fell from 1.061 to 0.977 ms on M1 and from 1.176 to 1.099 ms on Axion. These compare the three builds of this experiment only.
+
+## Backend separation in Opus and Scale
+
+This follow-up compares the [module split](../../README.md#backend-boundaries) with `d0cc635`. Both builds already used `fearless_simd` 1.4.0. Build both workspaces with the same Rust 1.100.1 release profile. Run the [Scale example](../../../wmedia_bench/examples/scale_cpu.rs) with the `wmedia` backend on generated 1080p frames. For Opus, copy [sessions.rs](sessions.rs) into the private bench examples in both workspaces and compare its mono voice and stereo music settings. Use the same host load guard and six alternating rounds per pair. Each Scale round processes 500 frames for UV layout and halving, 18 otherwise. Report the change in median elapsed time relative to the previous revision. Negative values mean less time.
+
+| Operation | EPYC | Axion | M1 |
+|---|---:|---:|---:|
+| `i420-nv12` | −0.09% | +0.16% | +0.07% |
+| `nv12-i420` | +0.53% | +1.51% | +2.38% |
+| `rgba-i420` | −25.54% | −30.53% | −31.34% |
+| `i420-half` | +0.85% | −6.12% | −2.91% |
+| `nv12-rgba` | +0.29% | −0.54% | −3.41% |
+| `opus-voice` | +0.23% | +0.04% | +0.12% |
+| `opus-audio` | +0.04% | +0.21% | −0.45% |
+
+**Keep the two RGB source readers separate.** The initial split still tested for a resize grid inside the pixel loop. On EPYC, `rgba-i420` took 3.13% longer and a 12-round repeat measured +3.04%. Selecting direct reads or filtered sampling once per conversion leaves the matrix, chroma averaging and rounding unchanged. With that change, 12-round repeats took 9.072 → 6.752 ms on EPYC (−25.57%), 5.685 → 3.925 ms on Axion (−30.96%) and 4.712 → 3.279 ms on M1 (−30.41%). This measures the same-size conversion. The external libyuv throughput target remains separate.
+
+A 12-round repeat of halving gave +0.77%, +0.13% and −2.98% in the same host order. The apparent Axion speedup did not repeat. On M1 the repeat of `nv12-rgba` gave −3.59%. The split direction `nv12-i420` reversed to −4.93%, so its small difference is inconclusive.
+
+On each host, all 4,920 Scale cases from the [conversion comparison](../../../wmedia_bench/research/video/scale/README.md#portable-simd-implementation) matched the control byte for byte, including padding. All five warmed Scale cases made zero allocations and matched the portable backend. Session outputs in check mode also matched, including packet lengths and payloads. The two Opus encoding inputs passed six checks per host. All 12 official decode vectors passed in both mono and stereo. Only the two Opus encoding settings above were timed in this follow-up.

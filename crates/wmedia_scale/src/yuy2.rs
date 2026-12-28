@@ -1,9 +1,8 @@
 use super::{
     Alpha, ColorTags, Error, Grid, Image, Options, PixelFormat, Plane, PlaneMut, Side, Video,
-    color, convert, dimensions, view,
+    color, dimensions, view,
 };
-use fearless_simd::{Level, Simd, SimdBase, dispatch, f32x4 as F};
-use wmedia_dsp::pixel::Matrix;
+use wmedia_dsp::pixel::{Conversion, Layout, Matrix};
 
 /// Camera input in Y0 U Y1 V byte order. This is a CPU-only borrowed layout.
 pub struct Yuy2Plan {
@@ -12,7 +11,7 @@ pub struct Yuy2Plan {
     luma: Grid,
     chroma: Grid,
     matrix: Matrix,
-    level: Level,
+    layout: Layout,
 }
 
 impl Yuy2Plan {
@@ -49,7 +48,11 @@ impl Yuy2Plan {
             input,
             output,
             matrix,
-            level: Level::baseline(),
+            layout: if options.portable {
+                Layout::portable()
+            } else {
+                Layout::detect()
+            },
             luma: Grid::full(input, output.size, options.filter)?,
             chroma: Grid::new(input, output.size, [2, 1], 1, options.filter)?,
         })
@@ -71,30 +74,19 @@ impl Yuy2Plan {
         let (w, h) = dimensions(self.output.size);
         view::check_plane(Side::Input, 0, src.data.len(), src.stride, 2 * sw, sh)?;
         view::check_plane(Side::Output, 0, dst.data.len(), dst.stride, 4 * w, h)?;
-        dispatch!(self.level, s => self.rows(s, src, &mut dst, w, h));
-        Ok(())
-    }
 
-    #[inline(always)]
-    fn rows<S: Simd>(&self, s: S, src: Plane<'_>, dst: &mut PlaneMut<'_>, w: usize, h: usize) {
-        let bgr = self.output.format == PixelFormat::Bgra;
-        for y in 0..h {
-            for (j, d) in convert::output(dst, y, w * 4).chunks_mut(16).enumerate() {
-                let x = convert::columns(j * 4, w);
-                let [l] = self.luma.sample(s, x, y, |col, row| {
-                    [F::from_fn(s, |i| {
-                        src.data[src.stride * row + 2 * col[i]] as f32
-                    })]
-                });
-                let [u, v] = self.chroma.sample(s, x, y, |col, row| {
-                    [1, 3].map(|k| {
-                        F::from_fn(s, |i| src.data[src.stride * row + 4 * col[i] + k] as f32)
-                    })
-                });
-                let [r, g, b] = self.matrix.rgb([l, u, v]);
-                wmedia_dsp::pixel::store(d, [r, g, b, F::splat(s, 255.)], bgr);
-            }
-        }
+        self.layout.convert(
+            Conversion::Yuy2 {
+                full: self.luma.view(),
+                chroma: self.chroma.view(),
+                matrix: self.matrix,
+                bgr: self.output.format == PixelFormat::Bgra,
+            },
+            [w, h],
+            &[src],
+            std::slice::from_mut(&mut dst),
+        );
+        Ok(())
     }
 }
 
@@ -124,7 +116,7 @@ mod tests {
             bytes
         };
         let detected = run(&plan);
-        plan.level = Level::fallback();
+        plan.layout = Layout::new(fearless_simd::Level::fallback());
         assert_eq!(detected, run(&plan));
     }
 }

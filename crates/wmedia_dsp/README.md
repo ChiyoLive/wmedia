@@ -4,6 +4,14 @@ Media kernels follow the [workspace DSP policy](../../DESIGN.md#dsp-policy-for-e
 
 The [SIMD comparison](experiments/simd/README.md) measures handwritten intrinsics and `fearless_simd` for UV layout, DCT-IV rotations and Opus pitch correlation in an isolated workspace. The [H.264 encoding experiment](experiments/h264/README.md) compares a shared vector implementation with the existing AVX2 and NEON paths.
 
+## Backend boundaries
+
+Follow the [DSP module boundaries](../../DESIGN.md#dsp-module-boundaries). Keep each module's public names in `mod.rs`. Put input checks and backend selection in `dispatch.rs`, and group the portable computations by operation. Callers use the public API regardless of CPU. Platform code owns its own instruction and memory safety requirements.
+
+- [Opus](src/opus/mod.rs) has a single [portable kernel](src/opus/portable.rs). Its [entry point](src/opus/dispatch.rs) validates lengths and dispatches once per correlation. No native override or function table is needed.
+- [Pixel](src/pixel/mod.rs) separates [sampling data](src/pixel/types.rs), [dispatch](src/pixel/dispatch.rs) and [portable kernels](src/pixel/portable/mod.rs). The only handwritten override is [AVX2 packing](src/pixel/x86/avx2.rs). Its private token can only be constructed after detecting AVX2. The common entry point rejects invalid lengths and finishes the final incomplete block.
+- `Layout::convert` accepts a `Conversion` with borrowed `Grid` views. The caller validates the planes and provides the output dimensions. No sample tables are copied and no backend is selected inside a pixel loop.
+
 ## Opus pitch correlation
 
 The optional `opus` feature provides `opus::pitch_xcorr` for SILK and CELT pitch search, linear prediction and packet loss concealment. For each lag `k`, it takes the inner product of `x` and `y[k..k + x.len()]`. Unaligned slices need no padding.

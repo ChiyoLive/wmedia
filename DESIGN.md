@@ -321,7 +321,21 @@ Use scalar code for short inputs, partial vectors, edge handling and inherently 
 2. **Verify specializations per platform.** Exercise supported backends on x86-64, AArch64 (including Apple M series) and wasm32. Run the same suite on native kernels and require bit-exact equality with the base on random and boundary inputs. External tolerances never relax internal equality. Prefer `std::arch` and reserve `asm!` for measured needs. Avoid nightly-only `portable_simd`.
 3. **Measure before retaining a specialization.** Provide a Criterion microbenchmark per kernel. Alternate runs on the same host with identical settings and check end-to-end impact. Measure time saved relative to median base time. Reject reproducible slowdowns. Prefer the simpler base through 3% savings. Above 3% through 5%, repeat and review the kernel's share of total time and the end-to-end gain. Above 5%, prefer a beneficial specialization. External acceptance remains independent. Each point must reach 90% of the applicable industry references' throughput and meet product quality requirements.
 
-Migrate Opus correlation and Scale first. The H.264 scalar tables and all remaining standalone scalar kernels in other packages must follow in later work. Keep qualifying specializations. No legacy package is exempt.
+#### DSP module boundaries
+
+Group kernels in `wmedia_dsp` by codec or shared operation, then by backend, then by task. Keep the public names in the parent module. Codecs and converters own stream state, scheduling, format validation and sampling plans. They pass data and parameters to DSP without selecting an instruction set.
+
+| Module | Responsibility |
+|---|---|
+| `mod.rs`, `types.rs` | Public exports, shared data, input contracts and constants |
+| `dispatch.rs` | Validate kernel inputs, select the backend, choose common fallbacks and handle shared tails |
+| `portable/` | Complete base kernels using `fearless_simd`, with no dependency on a native backend |
+| `x86/avx2`, `aarch64/neon`, `wasm/simd128`, … | Only measured overrides. Each backend owns instruction-specific preconditions and memory safety. Keep unsafe operations local to that backend |
+| Module tests and `tests/` | Independent expectations, forced fallback, cross-backend equality and buffer guards |
+
+Select capabilities once per session or plan where possible. For large sets, start with the portable function table and override individual entries. Optional batch accelerators can remain absent if the caller has an equivalent path. Keep dispatch outside the inner loop. A single portable kernel can use a direct call and a small module can omit unused layers. Backends do not call one another. Shared interfaces, dispatch and portable arithmetic use safe Rust.
+
+Separate structural moves from algorithm changes. Compare outputs and timings with the preceding revision before replacing a base or retiring a specialization. The first examples are [Opus correlation](crates/wmedia_dsp/src/opus/mod.rs) and [Scale's pixel kernels](crates/wmedia_dsp/src/pixel/mod.rs). The H.264 scalar tables and remaining standalone scalar kernels must follow. No legacy package is exempt.
 
 ### 5.2 Memory layout
 

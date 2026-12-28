@@ -37,7 +37,9 @@ cargo test --locked --release -p wmedia_dsp --features pixel --lib --test pixel
 
 ## Vector execution
 
-`wmedia_scale` enables the `pixel` feature of `wmedia_dsp`. The common `fearless_simd` implementation handles color matrices, sampling and UV layout, including targets without SIMD. The converter groups four adjacent output pixels, repeats the final valid column when necessary and stores only visible bytes. Short UV rows and leftover pairs use direct byte operations. For bilinear I420 reduction by exactly two with even output dimensions, all four samples have equal weight. Compute their sum with one final rounding step.
+`wmedia_scale` enables the [pixel kernels](../wmedia_dsp/README.md#backend-boundaries) of `wmedia_dsp`. The converter owns format checks, color and alpha policy, sampling coordinates and plane validation. `Plan` and `Yuy2Plan` lend their sampling tables to DSP for each conversion. DSP selects the backend and runs the pixel loops. Only tests in this crate need direct access to `fearless_simd` to force library fallback.
+
+The common `fearless_simd` implementation handles color matrices, sampling and UV layout, including targets without SIMD. The converter groups four adjacent output pixels, repeats the final valid column when necessary and stores only visible bytes. Short UV rows and leftover pairs use direct byte operations. For bilinear I420 reduction by exactly two with even output dimensions, all four samples have equal weight. Compute their sum with one final rounding step.
 
 Set `Options::portable` to bypass native specializations for comparison. This still permits library SIMD. Tests also force the library fallback and check independent color patches, chroma positions, filter weights, alpha and buffer limits. WebAssembly uses simd128 when enabled at build time.
 
