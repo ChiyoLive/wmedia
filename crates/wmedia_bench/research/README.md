@@ -6,6 +6,10 @@ What we tried in order to make the codecs faster or their output better, what wo
 
 The linked `results.csv` archives preserve the original measurements and their rules. New measurements go to a separate `history.csv` in each directory. Use the component’s `report --results PATH` with either version. H.264 acceptance keeps its own per-point evidence and scorecard.
 
+## File audio and CPU conversion
+
+The [integration report](../../wmedia/UNIVERSAL.md) covers the original development files, generated frame and sample checks, index costs, scalar and native layouts, and platform limits. Whole-process file timings are separate from the codec baselines.
+
 ## Dual speed baseline
 
 **44 of 120 points reached both controls.** With just FFmpeg, 101 would have passed. With just the native library, 51 would have passed. These are counts of individual configurations. Opus decoding accounts for 24 of 40 points per host, so totals should not be used to rank CPUs.

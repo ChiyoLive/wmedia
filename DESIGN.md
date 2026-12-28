@@ -307,8 +307,8 @@ Kernels in the first release:
 - Deblocking filter (luma/chroma, strong/weak)
 - Intra prediction (all directions)
 - Variance (for AQ)
-- Pixel format conversion (used by `wmedia_scale`)
-- DCT-IV rotations shared by AAC encoding and decoding. AVX2 handles eight complex samples at a time on x86-64. Other CPUs use the portable implementation.
+- [Pixel conversion](crates/wmedia_dsp/README.md#cpu-pixel-conversion) for `wmedia_scale`. AVX2 and little-endian NEON accelerate UV layout changes. Color transforms and filtering use portable code. The WebAssembly build currently uses the scalar path.
+- [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations) shared by AAC and Vorbis. AVX2 rotates eight complex samples at a time on x86-64. Other CPUs use the portable rotations.
 
 Every kernel must have:
 
@@ -518,6 +518,9 @@ Expose a public mapping interface per container. [`Mp4CodecMapping`](crates/wmed
 | Format | mux | demux | Purpose |
 |---|---|---|---|
 | fMP4 | ✅ | ✅ | **Default recording format** |
+| WAVE, native FLAC, MP3 | — | ✅ | Standalone sound through the file reader |
+| Ogg | — | ✅ | One Opus or Vorbis stream |
+| M4A | — | ✅ | AAC via the MP4 reader |
 | MP4 / MOV | MP4 | ✅ | Multi-track MP4 recording and MP4/MOV import |
 | FLV | ✅ | ✅ | File import and RTMP streaming |
 | Raw H.264 Annex B | ✅ | ✅ | Debugging, testing |
@@ -591,6 +594,7 @@ For file playback, [`wmedia_audio_file`](crates/wmedia_audio_file/README.md) acc
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | [0.17.4](https://github.com/remade-with-rust/rusty_h264/pull/40) | [Encoder optimization methodology](https://github.com/remade-with-rust/rusty_h264/blob/main/CHANGELOG.md) and [scroll regression tests](https://github.com/remade-with-rust/rusty_h264/commit/48405e5220eb988397bb1a3ec60c0d8c82583a58) |
 | less-avc | MIT OR Apache-2.0 | 0.1.6 / 2026-12 | Introductory reference for writing H.264 bitstreams in pure Rust |
 | h264-reader | MIT OR Apache-2.0 | 0.10.0 / 2026-12 | API design of a push-based NAL / SPS / PPS parser |
+| [mp3dec](https://github.com/raphlinus/mp3dec/tree/cdaaedc5ddff3304b340ef2f16914cc948f32edd/src) | MIT | 0.1.0 | Layer III tables, transforms and synthesis adapted for [file playback](crates/wmedia_audio_file/README.md#source-and-notices) |
 | [mp4-rust](https://github.com/alfg/mp4-rust) | MIT | Ported 0.14.0 | MP4 boxes, sample tables and fragment parsing (MIT) |
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | Zlib OR MIT OR Apache-2.0 | Ported 0.8.3 | Matroska and WebM elements, blocks and lacing (MIT) |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | MIT OR Apache-2.0 | Ported 0.1.0 | MPEG-TS synchronization, tables, PES and timestamps (MIT) |

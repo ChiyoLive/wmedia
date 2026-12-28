@@ -15,6 +15,8 @@ cargo run --release --locked -p wmedia --features audio_file,he-aac --example au
 
 Arguments after the path are an optional sample position relative to file start in the clock of the first PCM block, then a track ID. Without a position the example uses the elapsed-time midpoint, even when the output rate changes. The example reports each track’s original tag and timing, any reason for a disabled track and the declared audio clock. It counts a full pass, seeks in the clock of the first PCM block and plays to the end, then rewinds and repeats. Its read window limit is 64 MiB. An application may allow larger MP4 indexes.
 
+The [integration results](../wmedia/UNIVERSAL.md) cover standalone WAVE, FLAC, MP3 and single-stream Ogg, plus AAC in M4A and MP4. Limit mixed-file playback to MP4 for this integration. Matroska and WebM may expose negative packet times and rounded timestamps. Feeding those tracks directly to this decoder can deliver preroll or discontinuous PCM.
+
 ## Session contract
 
 1. Supply `MediaReader::new(size)` with the windows requested by `poll`. At `Event::Info`, a probe can stop. A readable description means the container can deliver packets. Call `FileDecoder::new(track, target)` to check decoder support independently of other tracks. `None` starts at the beginning.

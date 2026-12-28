@@ -307,8 +307,8 @@ kernel 清单（第一版）：
 - 去块滤波（亮度/色度，强/弱）
 - 帧内预测（各方向）
 - 方差计算（AQ）
-- 像素格式转换（供 `wmedia_scale` 使用）
-- AAC 编解码共用的 DCT-IV 前后旋转。x86-64 上的 AVX2 每次处理八个复数采样，其他 CPU 使用可移植实现。
+- 供 `wmedia_scale` 使用的[像素转换](crates/wmedia_dsp/README.md#cpu-pixel-conversion)。AVX2 和小端 NEON 加速 UV 布局变换。转色与滤波使用可移植代码，当前 WebAssembly 构建走标量路径。
+- AAC 与 Vorbis 共用 [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations)。x86-64 上的 AVX2 每次旋转八个复数采样，其他 CPU 使用可移植实现。
 
 每个 kernel 必须满足：
 
@@ -518,6 +518,9 @@ enc.request_idr();
 | 格式 | mux | demux | 用途 |
 |---|---|---|---|
 | fMP4 | ✅ | ✅ | **录制默认格式** |
+| WAVE、原生 FLAC、MP3 | — | ✅ | 文件读端导入独立音频 |
+| Ogg | — | ✅ | 单条 Opus 或 Vorbis 逻辑流 |
+| M4A | — | ✅ | 使用 MP4 读端导入 AAC |
 | MP4 / MOV | 仅 MP4 | ✅ | MP4 多音轨录制、MP4 和 MOV 导入 |
 | FLV | ✅ | ✅ | 文件导入和 RTMP 推流 |
 | H.264 Annex B 裸流 | ✅ | ✅ | 调试、测试 |
@@ -591,6 +594,7 @@ enc.request_idr();
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | [0.17.4](https://github.com/remade-with-rust/rusty_h264/pull/40) | [编码器优化验证方法](https://github.com/remade-with-rust/rusty_h264/blob/main/CHANGELOG.md)、[屏幕滚动回归测试](https://github.com/remade-with-rust/rusty_h264/commit/48405e5220eb988397bb1a3ec60c0d8c82583a58) |
 | less-avc | MIT OR Apache-2.0 | 0.1.6 / 2026-12 | 纯 Rust H.264 码流写入入门参考 |
 | h264-reader | MIT OR Apache-2.0 | 0.10.0 / 2026-12 | 推送式 NAL / SPS / PPS 解析器的 API 设计 |
+| [mp3dec](https://github.com/raphlinus/mp3dec/tree/cdaaedc5ddff3304b340ef2f16914cc948f32edd/src) | MIT | 0.1.0 | 为[文件播放](crates/wmedia_audio_file/README.md#source-and-notices)移植 Layer III 表、变换与合成 |
 | [mp4-rust](https://github.com/alfg/mp4-rust) | MIT | 移植版本 0.14.0 | MP4 box、样本表和分片解析（MIT） |
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | Zlib OR MIT OR Apache-2.0 | 移植版本 0.8.3 | Matroska 和 WebM 元素、数据块与分帧（MIT） |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | MIT OR Apache-2.0 | 移植版本 0.1.0 | MPEG-TS 同步、节目表、PES 与时间戳（MIT） |

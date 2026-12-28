@@ -10,7 +10,7 @@ wmedia 是一套 Rust 原生的音视频处理生态，以 [Apache-2.0](LICENSE)
 
 [容器读取](crates/wmedia_format/README.md#read-a-container)已支持 MP4、fMP4、QuickTime MOV、MKV、带透明通道的 WebM、MPEG-TS 和 FLV。[`MediaReader`](crates/wmedia_format/README.md#open-a-file) 可打开其中任何一种文件，报告时长和轨道，并支持跳转。应用提供指定范围的字节或连续数据块，解封装器返回带时间戳和流描述的压缩包。启用 `format` 特性即可使用 `wmedia::format::demux`。
 
-[音频文件导入](crates/wmedia_audio_file/README.md)通过 `audio_file` 特性提供。独立音频和视频文件内的音轨共用探测、选轨、定位和解码接口，返回已裁剪的分平面 PCM。支持 WAV、FLAC、MP3、Ogg Opus、Ogg Vorbis 和 M4A/MP4 内的 AAC。
+[音频文件导入](crates/wmedia_audio_file/README.md)通过 `audio_file` 特性提供。独立音频和视频文件内的音轨共用探测、选轨、定位和解码接口，返回已裁剪的分平面 PCM。支持 WAV、FLAC、MP3、Ogg Opus、Ogg Vorbis 和 M4A/MP4 内的 AAC。CPU 视频帧与音频文件的[示例和联调结果](crates/wmedia/UNIVERSAL.zh.md)可独立复现。
 
 P1 已提供[纯 Rust H.264 直播编码器](crates/wmedia_h264_enc/README.md)、[核心类型](crates/wmedia_core/README.md)和 [fMP4、MP4、FLV 录制](crates/wmedia_format/README.md)。[测试台](crates/wmedia_bench/README.md)分别测量全帧内和帧间编码。
 
@@ -83,8 +83,8 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 | 能力 | 内容 |
 |---|---|
 | 视频解码 | 纯 Rust 软件解码器：H.264（与编码器共享 SIMD kernel）、VP8 和 VP9（含透明通道） |
-| 封装 / 解封装 | 写入 MP4、fMP4 和 FLV，读取 MP4、fMP4、MOV、MKV、WebM、MPEG-TS 和 FLV。IO 由应用负责。 |
-| 像素处理 | 在调用方缓冲区或帧池中完成 YUV420P、NV12、BGRA、RGBA 之间的 [CPU 转换和缩放](crates/wmedia_scale/README.md) |
+| 封装 / 解封装 | 写入 MP4、fMP4 和 FLV，读取 MP4/M4A、fMP4、MOV、MKV、WebM、MPEG-TS、FLV、WAVE、FLAC、MP3 和单逻辑流 Ogg。IO 由应用负责。 |
+| 像素处理 | 在调用方缓冲区或帧池中完成 YUV420P、NV12、BGRA、RGBA 之间的 [CPU 转换和缩放](crates/wmedia_scale/README.md)，并将 YUY2、YUVA420P 转为 RGBA 或 BGRA |
 | 音频 | 重采样；Opus 编解码；纯 Rust 的 AAC-LC 编解码；通过 `he-aac` 可选启用 [HE-AAC 解码](crates/wmedia_audio/README.md#decode-aac) |
 | 硬件加速 | NVENC 编码，D3D12 和 D3D11 解码 H.264、HEVC、VP9、AV1（Windows）、VideoToolbox（macOS）、WebCodecs（浏览器） |
 
@@ -164,6 +164,7 @@ wmedia 以 [Apache-2.0](LICENSE) 许可证发布。除非你另有明确声明�
 - H.264 相关 crate 包含 OpenH264 的 CABAC 数值表，编码器还包含以 Rust 改写的运动搜索逻辑。分发源码或二进制时，请一并保留 [Cisco 的 BSD-2-Clause 版权声明、条款和免责声明](crates/wmedia_h264/LICENSE-OpenH264)。
 - 另一部分 CABAC 初始状态来自 libavc。请同样保留[它的 Apache-2.0 声明](crates/wmedia_h264/LICENSE-libavc)。
 - AAC 编码器和解码器包含 libxaac 的数值表和以 Rust 改写的算法。请同样保留[它的 Apache-2.0 声明](crates/wmedia_audio/LICENSE-libxaac)。
+- 分发 DSP crate 时，请保留 [libvpx 声明](crates/wmedia_dsp/LICENSE-libvpx)。
 - 分发音频文件解码器时，请保留 [mp3dec 的 MIT 声明](crates/wmedia_audio_file/LICENSE-mp3dec)。
 - 分发解封装器时，请保留 [mp4-rust](crates/wmedia_format/LICENSE-mp4-rust)、[matroska-demuxer](crates/wmedia_format/LICENSE-matroska-demuxer) 和 [mpeg2](crates/wmedia_format/LICENSE-mpeg2) 的 MIT 声明。
 - NVENC 适配层包含由 nv-codec-headers 翻译的声明。请同样保留[它的 MIT 声明](crates/wmedia_hw/LICENSE-nv-codec-headers)。
