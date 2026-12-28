@@ -10,9 +10,9 @@ English | [简体中文](DESIGN.zh.md)
 
 wmedia is a pure Rust audio and video processing ecosystem. Its goal is to provide FFmpeg-class capabilities entirely within the Rust ecosystem: encoding and decoding, muxing and demuxing, pixel and audio processing, and platform hardware acceleration.
 
-wmedia is independent. The [README](README.md) defines release scope. The native and browser apps in `chiyocast_universal` are the first integration reference. Use `chiyocast_desktop` for historical cases and regression tests. Shipping wmedia and removing FFmpeg from ChiyoCast have separate acceptance criteria.
+wmedia is independent. The [README](README.md) defines release scope. Native and browser applications can validate the library through its public APIs.
 
-**Ecosystem acceptance criterion.** A third party can implement a codec in an independent crate with `wmedia_core` as its only wmedia dependency and connect it through public APIs to components that support the format. New container mappings can ship independently. The library has no dependency on ChiyoCast's project model, clocks, networking or renderer.
+**Ecosystem acceptance criterion.** A third party can implement a codec in an independent crate with `wmedia_core` as its only wmedia dependency and connect it through public APIs to components that support the format. New container mappings can ship independently. The library has no dependency on the host application's project model, clocks, networking or renderer.
 
 ### 1.1 Core deliverable of the first release
 
@@ -338,7 +338,7 @@ The native H.264 encoder accepts an application-owned Rayon pool in `H264Config:
 
 The H.264 decoder takes the same `Threads` value in `H264DecoderConfig`. Each picture is one job. It parses, reconstructs and deblocks row by row and publishes finished rows. A job that needs unfinished rows of another picture is stored with that picture and scheduled again when they are ready, so it never blocks a pool thread. The buffers that grow this way are the only `unsafe` code of the crate. Output does not depend on the pool.
 
-- Encoders and decoders never create global thread pools of their own. A thread pool can be **injected from outside** (for example a shared rayon pool), so that multiple encoders in chiyocast do not each spawn their own threads and fight over the CPU.
+- Encoders and decoders never create global thread pools of their own. Applications can **supply a shared thread pool** (for example a rayon pool) to limit CPU contention across concurrent sessions.
 - Without an injected pool, support single-threaded operation or a bounded pool with explicit session lifetime. After warmup at fixed dimensions and capacity, measure allocations and copied bytes separately for pixels, shared handles, packets and the entire pipeline. Frame reuse alone cannot establish zero allocations across the pipeline.
 - Single-threaded wasm on stable is the baseline. Test an optional threaded artifact separately for `wasm-bindgen-rayon` toolchain, shared memory and page isolation requirements. The host selects the artifact and can always use the single-thread build without shared memory.
 
@@ -694,28 +694,24 @@ Verify the two classes of changes separately so that algorithm changes cannot ma
 - **Bitstream-preserving implementation changes**. Compare every encoded packet byte for byte on identical inputs, configuration and control events. Check timing, random access flags and reconstructed pictures.
 - **Bitstream-changing algorithms**. Require byte-exact agreement between each reconstructed frame and independent decoding. Report speed, bitrate and quality changes together. A synthetic fixture describes only its own workload.
 
-## 11. Integration with chiyocast_universal
+## 11. Application integration
 
 ### 11.1 Library and application responsibilities
 
-| Universal component | wmedia provides | Application owns |
+| Area | wmedia provides | Application owns |
 |---|---|---|
-| `chiyocast_core`, `chiyocast_audio` | Integer rescaling, sample counting, PCM blocks and delay information | Monotonic clock, global Audio Sample Time (AST), clock offset estimation, drift correction, mixing and synchronization policy |
-| `chiyocast_compositor` | CPU plane views, pools, layout conversion and device import capabilities | wgpu composition, resource and synchronization management, readback choices |
-| `chiyocast_media`, `apps/desktop` | Sessions, capability queries, snapshots, mux and demux | Device and session lifetimes, encoder sharing, broadcast queues, congestion policy, networking and file IO |
-| `apps/web` | Single-threaded wasm, optional WebCodecs adapters and readiness notifications | Event loop, browser permissions, cancellation and resource cleanup |
+| Audio and timing | Integer rescaling, sample counting, PCM blocks and delay information | Playback clock, mixing and synchronization |
+| Video | CPU plane views, frame pools, layout conversion and device import capabilities | Compositing, rendering and resource synchronization |
+| Media sessions | Capability queries, configuration snapshots, muxing and demuxing | Session lifetimes, scheduling, network and file IO |
+| Browser | Single-threaded wasm, optional WebCodecs adapters and readiness notifications | Event loop, permissions, cancellation and resource cleanup |
 
-Use the AST `sample_index` as the media position after range checking, with time base `1/sample_rate`. Keep `origin_us` as an application clock anchor to avoid rounding each block through microseconds. The application handles RTP wraparound, network clock mapping and playback catch-up. Keep project, device and network identifiers out of stream descriptions.
+Track audio positions in samples with time base `1/sample_rate`. Rescale cumulative positions when crossing clock domains to avoid accumulating rounding errors from individual blocks. Keep project, device and network identifiers out of stream descriptions.
 
 ### 11.2 Acceptance scenarios
 
 1. **Start recording mid-stream.** Share a running encoder. A streams continuously and B joins mid-GOP. B obtains the applicable configuration from packets, waits for or requests a decodable IDR and rebases both tracks against that picture. A retains its timeline and continues after B stops. Cover cancellation before the first IDR, full queues, loss of the first packet after reconfiguration, resolution changes and queued older samples. Applications choose queue limits and drop policy for slow consumers.
 2. **Import and transcode.** Demux MP4, decode, scale and re-encode video with compatible audio passthrough. Check preview, pause, no stale frames after seek, draining, release and reopening. Test decoder reordering separately from B-frame encoding.
 3. **Live controls and portability.** Force an IDR across backpressure and change bitrate without rebuilding the software encoder. Exercise delayed callbacks, hardware initialization failure and missing browser configurations. Verify fallback to a supported path and isolation of late callbacks from new sessions.
-
-### 11.3 Separate application migration criteria
-
-Universal replaces FFmpeg in one step, after the first wmedia release covers software recording and streaming, NVENC, WebRTC and SRT input, and file import including WebM with alpha. Intel and AMD hardware encoders are not covered. HEVC in 10 bits needs a renderer that accepts P010 and maps HDR to SDR. The application keeps virtual cameras, `libsrt`, build and distribution dependencies. Verify complete FFmpeg removal with a clean build without FFmpeg development files and an artifact dependency check.
 
 ## 12. Engineering conventions
 

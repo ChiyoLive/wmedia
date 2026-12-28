@@ -1,6 +1,7 @@
 // Adapted from matroska-demuxer 0.8.3, src/block.rs (MIT).
 // See LICENSE-matroska-demuxer. Replace Read + Seek and the frame queue
 // with bounds-checked slices, signed times and immediate packet delivery.
+use super::audio::Frames;
 use super::ebml::{children, lace_delta, number, signed, unsigned, vint};
 use super::track::{Clock, Entry};
 use super::{Error, Event, MAX_SAMPLE, Result, TIME};
@@ -162,12 +163,50 @@ impl<'a> Block<'a> {
         })
     }
 
+    /// A scan can count AAC from the lace header. Opus needs the TOC
+    /// of each packet, even in a fixed-size lace.
+    pub fn audio_frames(&self, entry: &Entry) -> Result<Option<Frames>> {
+        let mode = Lacing::from((self.flags & 6) >> 1);
+        if matches!(entry.clock, Clock::Unknown) {
+            return Ok(None);
+        }
+        if matches!(entry.clock, Clock::Aac { .. }) {
+            let mut frame = entry.clock.frames(&[]).unwrap();
+            if mode != Lacing::None {
+                frame.samples *= 1 + u32::from(*self.frames.first().ok_or(INVALID_LACE)?);
+            }
+            return Ok(Some(frame));
+        }
+        let mut data = self.frames;
+        let mut lengths = [0; 256];
+        let count = sizes(&mut data, mode, &mut lengths)?;
+        let mut total: Option<Frames> = None;
+        for &length in &lengths[..count] {
+            let packet = data.split_off(..length).ok_or(INVALID_LACE)?;
+            let head = match &entry.prefix[..] {
+                [] => packet,
+                &[first] if !packet.is_empty() => &[first, packet[0]],
+                prefix => prefix,
+            };
+            let Some(frame) = entry.clock.frames(head) else {
+                return Ok(None);
+            };
+            if let Some(sum) = &mut total {
+                sum.samples += frame.samples;
+            } else {
+                total = Some(frame);
+            }
+        }
+        Ok(total)
+    }
+
     pub fn emit(
         &self,
         payload: &Bytes,
         entry: &Entry,
         timestamp: u64,
         scale: u64,
+        file_audio: bool,
         emit: &mut impl FnMut(Event),
     ) -> Result<()> {
         if self.codec_state {
@@ -198,7 +237,15 @@ impl<'a> Block<'a> {
         if count > 1 && alpha.is_some() {
             return Err(Error::Unsupported("laced WebM alpha"));
         }
+        let codec_lace = file_audio && count > 1 && !matches!(entry.clock, Clock::Unknown);
         let mut samples = 0;
+        let mut elapsed = 0i64;
+        let lace_end = if codec_lace && self.padding > 0 {
+            self.audio_frames(entry)?
+                .map(|f| i64::from(f.samples) * 1_000_000_000 / i64::from(f.rate))
+        } else {
+            None
+        };
         for (i, &size) in lengths[..count].iter().enumerate() {
             let frame = frames.split_off(..size).ok_or(INVALID_LACE)?;
             let data = if entry.prefix.is_empty() {
@@ -209,7 +256,9 @@ impl<'a> Block<'a> {
                 data.extend_from_slice(frame);
                 Bytes::from(data)
             };
-            let duration = if let Some(ns) = total {
+            let duration = if codec_lace {
+                inferred_duration(&entry.clock, &data, &mut samples)
+            } else if let Some(ns) = total {
                 // Subtract rounded endpoints so the lace sums to BlockDuration.
                 let end = |n: usize| (u128::from(ns) * n as u128 / count as u128) as u64;
                 Some(end(i + 1) - end(i))
@@ -229,7 +278,18 @@ impl<'a> Block<'a> {
             };
             let mut sample = entry.track.sample(data, timing, self.key);
             sample.alpha = alpha.map(|a| payload.slice_ref(a));
-            if (self.padding < 0 && i == 0) || (self.padding > 0 && i + 1 == count) {
+            if codec_lace {
+                // DiscardPadding belongs to the entire BlockGroup. It can
+                // remove more than the first or last packet of a lace.
+                let end = elapsed + duration.unwrap_or(0) as i64;
+                if self.padding < 0 {
+                    sample.discard_padding_ns = (self.padding + elapsed).min(0);
+                } else if let Some(total) = lace_end {
+                    sample.discard_padding_ns =
+                        (self.padding - (total - end)).max(0).min(end - elapsed);
+                }
+                elapsed = end;
+            } else if (self.padding < 0 && i == 0) || (self.padding > 0 && i + 1 == count) {
                 sample.discard_padding_ns = self.padding;
             }
             emit(Event::Packet(sample));
@@ -246,14 +306,10 @@ impl<'a> Block<'a> {
 
 // In the absence of both kinds of Matroska duration use the codec clock.
 // Accumulate samples within a lace before converting them to nanoseconds.
-pub(super) fn inferred_duration(clock: &Clock, data: &[u8], samples: &mut u64) -> Option<u64> {
-    let (count, rate) = match *clock {
-        Clock::Unknown => return None,
-        Clock::Aac { samples, rate } => (samples, rate),
-        Clock::Opus => (wmedia_opus::PacketInfo::read(data).ok()?.samples(), 48_000),
-    };
-    let ns = |n: u64| n * 1_000_000_000 / u64::from(rate);
+fn inferred_duration(clock: &Clock, data: &[u8], samples: &mut u64) -> Option<u64> {
+    let frame = clock.frames(data)?;
+    let ns = |n: u64| n * 1_000_000_000 / u64::from(frame.rate);
     let start = ns(*samples);
-    *samples += u64::from(count);
+    *samples += u64::from(frame.samples);
     Some(ns(*samples) - start)
 }

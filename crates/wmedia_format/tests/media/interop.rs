@@ -52,6 +52,19 @@ fn compare(name: &str, options: &str, preroll: i64, slack: f64) -> MediaInfo {
     println!("{name}");
     let (info, all) = check(&data, MediaReader::new, preroll);
     let (start, duration) = probe(&file);
+    let start = if info.format == Format::Matroska {
+        // FFprobe can include decoder preroll in format.start_time.
+        let first = all.values().map(|track| track[0].pts).min().unwrap() as f64 / 1e9;
+        if start < 0.0 {
+            assert!(
+                (first - start).abs() <= slack,
+                "{name}: packet {first}, {start}"
+            );
+        }
+        start.max(0.0)
+    } else {
+        start
+    };
     let ours = info.start.unwrap().ticks as f64 / 1e9;
     assert!(
         (ours - start).abs() <= slack,
