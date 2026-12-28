@@ -135,7 +135,7 @@ flowchart TD
 | `wmedia_vorbis` | Vorbis I 包时长、模式、可选的单声道和立体声解码 | core, dsp |
 | `wmedia_audio_file` | 文件音轨解码与有效采样裁剪 | core, format, audio, aac, opus, vorbis |
 | `wmedia_audio` | AAC-LC 编解码、可选的 HE-AAC 解码、混成立体声；之后加入重采样 | core, aac, dsp |
-| `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core |
+| `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core，dsp（开启 `codec` 时） |
 | `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
 | `wmedia_bench` | 对比 OpenH264、x264、FFmpeg、libopus 和 libvpx 的性能、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, audio_file, opus, format, scale |
@@ -309,11 +309,12 @@ kernel 清单（第一版）：
 - 方差计算（AQ）
 - 供 `wmedia_scale` 使用的[像素转换](crates/wmedia_dsp/README.md#cpu-pixel-conversion)。AVX2 和小端 NEON 加速 UV 布局变换。转色与滤波使用可移植代码，当前 WebAssembly 构建走标量路径。
 - AAC 与 Vorbis 共用 [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations)。x86-64 上的 AVX2 每次旋转八个复数采样，其他 CPU 使用可移植实现。
+- SILK 和 CELT 共用的 [Opus 音高互相关](crates/wmedia_dsp/README.md#opus-pitch-correlation)。可选的 `opus` 特性通过 `fearless_simd` 选择指令集，并行计算多个延迟值。每个延迟值都保留标量实现的乘法和加法顺序。
 
 每个 kernel 必须满足：
 
 1. 有一个**标量参考实现**，作为正确性的唯一标准。
-2. 有 `std::arch` intrinsics 实现：AVX2（x86_64）、NEON（aarch64）、simd128（wasm32）。
+2. 有 AVX2（x86_64）、NEON（aarch64）和 simd128（wasm32）实现。可直接使用 `std::arch`，Opus 也可通过 `fearless_simd` 调用。
 3. 有 **proptest**：随机输入下 SIMD 实现与标量实现**逐位一致**。
 4. 有独立的 micro-benchmark（criterion）。
 
@@ -617,6 +618,7 @@ enc.request_idr();
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM 解封装 |
 | nv-codec-headers | MIT（见各头文件） | 13.1.15.0 / 2026-12 | NVENC 接口定义，翻译成 Rust |
 | [kodecs-opus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 0.3.1 | 移植到 `wmedia_opus` 的 Rust 标量算法和表格 |
+| [fearless_simd](https://github.com/linebender/fearless_simd) | Apache-2.0 OR MIT | 1.4.0 | 按 Apache-2.0 使用，为 Opus 音高互相关提供 SIMD 分发和向量运算 |
 | libopus（xiph/opus） | BSD-3-Clause | 1.6.1 | Opus 算法和编解码控制的参考源码，另用于互通、速度和音质对照 |
 | `openh264` crate（openh264 绑定） | BSD-2-Clause | 0.9.10 / 2026-11 | 可选 benchmark 对照 |
 | bytes | MIT | 1.12.2 / 2026-11 | `Packet` 的数据载体 |

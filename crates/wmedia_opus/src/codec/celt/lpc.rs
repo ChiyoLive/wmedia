@@ -2,7 +2,8 @@
 //! Linear prediction for packet loss concealment, from libopus's celt/celt_lpc.c.
 //! Copyright (c) 2009-2010 Xiph.Org Foundation and 2008-2009 Gregory Maxwell.
 
-use super::pitch::{pitch_xcorr, xcorr_kernel};
+use super::pitch::xcorr_kernel;
+use wmedia_dsp::opus::pitch_xcorr;
 
 /// Levinson-Durbin recursion from autocorrelation `ac` (one longer than `lpc`).
 #[expect(

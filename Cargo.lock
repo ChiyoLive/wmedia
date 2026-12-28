@@ -203,6 +203,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fearless_simd"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
+
+[[package]]
 name = "getrandom"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -794,6 +800,7 @@ name = "wmedia_dsp"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "fearless_simd",
  "proptest",
  "wmedia_core",
 ]
@@ -872,6 +879,7 @@ name = "wmedia_opus"
 version = "0.1.0"
 dependencies = [
  "wmedia_core",
+ "wmedia_dsp",
 ]
 
 [[package]]

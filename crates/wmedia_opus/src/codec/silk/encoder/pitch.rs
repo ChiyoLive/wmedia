@@ -11,7 +11,7 @@ use super::super::tables::{
     CB_LAGS_STAGE2, CB_LAGS_STAGE2_10_MS, CB_LAGS_STAGE3, CB_LAGS_STAGE3_10_MS,
 };
 use super::dsp::{energy, float2short, inner_product, log2, short2float};
-use crate::codec::celt::pitch_xcorr;
+use wmedia_dsp::opus::pitch_xcorr;
 
 const PE_SUBFR_LENGTH_MS: usize = 5;
 const PE_LTP_MEM_LENGTH_MS: usize = 4 * PE_SUBFR_LENGTH_MS;

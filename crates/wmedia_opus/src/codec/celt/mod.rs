@@ -27,7 +27,6 @@ pub(super) use decoder::{Decoder, Frame};
 pub(super) use encoder::{Analysis, Bitrate, Encoder, SilkInfo};
 pub(super) use fft::{Cpx, fft};
 pub(super) use math::exp2;
-pub(super) use pitch::pitch_xcorr;
 pub(super) use tables::FFT_STATES;
 pub(super) use tables::WINDOW;
 
