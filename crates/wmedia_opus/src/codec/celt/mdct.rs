@@ -47,38 +47,12 @@ fn backward_at<const SHIFT: usize>(
     // The preceding tables have lengths MAX_N/2, MAX_N/4, ... down to 4*n4.
     let trig = &MDCT_TWIDDLES[MAX_N - 4 * n4..];
 
-    // Pre-rotate, storing in bit-reversed order with real and imaginary swapped, since this
-    // runs a forward FFT where an inverse one belongs. The bit reversal is a permutation of
-    // `..n4`, so this overwrites every element the FFT reads.
-    for i in 0..n4 {
-        let rev = state.bitrev[i] as usize;
-        let x1 = input[2 * stride * i];
-        let x2 = input[stride * (n2 - 1 - 2 * i)];
-        let yr = x2 * trig[i] + x1 * trig[n4 + i];
-        let yi = x1 * trig[i] - x2 * trig[n4 + i];
-        scratch[rev] = Cpx { r: yi, i: yr };
-    }
     let scratch = &mut scratch[..n4];
+    wmedia_dsp::opus::inverse_input(input, stride, scratch, state.bitrev, trig);
     fft_impl(state, scratch);
-
-    // Post-rotate each bin directly into its two mirrored output positions.
     let samples = &mut out[OVERLAP / 2..OVERLAP / 2 + n2];
-    for (i, value) in scratch.iter().enumerate() {
-        let (re, im) = (value.i, value.r);
-        let (t0, t1) = (trig[i], trig[n4 + i]);
-        samples[2 * i] = re * t0 + im * t1;
-        samples[n2 - 1 - 2 * i] = re * t1 - im * t0;
-    }
-
-    // Mirror on both sides for TDAC.
-    let windows = WINDOW.iter().zip(WINDOW.iter().rev()).take(OVERLAP / 2);
-    for (front, (&w1, &w2)) in windows.enumerate() {
-        let back = OVERLAP - 1 - front;
-        let x1 = out[back];
-        let x2 = out[front];
-        out[front] = x2 * w2 - x1 * w1;
-        out[back] = x2 * w1 + x1 * w2;
-    }
+    wmedia_dsp::opus::mdct_output::<true>(scratch, samples, 1, trig);
+    wmedia_dsp::opus::overlap(out, &WINDOW);
 }
 
 /// Window and transform the `(1920 >> shift) / 2 + OVERLAP` samples of `input` into
@@ -108,51 +82,9 @@ fn forward_at<const SHIFT: usize>(
 ) {
     let state = &FFT_STATES[SHIFT];
     let n4 = state.nfft;
-    let n2 = 2 * n4;
     let trig = &MDCT_TWIDDLES[MAX_N - 4 * n4..];
-
-    // Consider the input as four blocks [a, b, c, d]: window, shuffle, and fold them, then
-    // pre-rotate and scale, in bit-reversed order for the FFT.
-    let input = &input[..n2 + OVERLAP];
-    let edge = OVERLAP.div_ceil(4);
-    for i in 0..n4 {
-        let x1 = OVERLAP / 2 + 2 * i;
-        let x2 = n2 - 1 + OVERLAP / 2 - 2 * i;
-        let (re, im) = if i < edge {
-            // The real part is -d-cR, the imaginary -b+aR.
-            let w1 = WINDOW[OVERLAP / 2 + 2 * i];
-            let w2 = WINDOW[OVERLAP / 2 - 1 - 2 * i];
-            (
-                input[x1 + n2] * w2 + input[x2] * w1,
-                input[x1] * w1 - input[x2 - n2] * w2,
-            )
-        } else if i < n4 - edge {
-            // The real part is a-bR, the imaginary -c-dR, unwindowed.
-            (input[x2], input[x1])
-        } else {
-            let k = i - (n4 - edge);
-            let w1 = WINDOW[2 * k];
-            let w2 = WINDOW[OVERLAP - 1 - 2 * k];
-            (
-                -(input[x1 - n2] * w1) + input[x2] * w2,
-                input[x1] * w2 + input[x2 + n2] * w1,
-            )
-        };
-        let (t0, t1) = (trig[i], trig[n4 + i]);
-        let yr = re * t0 - im * t1;
-        let yi = im * t0 + re * t1;
-        scratch[state.bitrev[i] as usize] = Cpx {
-            r: yr * state.scale,
-            i: yi * state.scale,
-        };
-    }
     let scratch = &mut scratch[..n4];
+    wmedia_dsp::opus::forward_input(input, scratch, state.bitrev, trig, &WINDOW, state.scale);
     fft_impl(state, scratch);
-
-    // Post-rotate, writing from both ends.
-    for (i, value) in scratch.iter().enumerate() {
-        let (t0, t1) = (trig[i], trig[n4 + i]);
-        out[2 * stride * i] = value.i * t1 - value.r * t0;
-        out[stride * (n2 - 1) - 2 * stride * i] = value.r * t1 + value.i * t0;
-    }
+    wmedia_dsp::opus::mdct_output::<false>(scratch, out, stride, trig);
 }

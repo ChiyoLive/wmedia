@@ -1,0 +1,12 @@
+Opus codec attribution
+
+The Opus kernels under src/opus/portable are adapted from
+kodecs-opus 0.3.1, by the kodecs contributors, licensed under BSD-3-Clause.
+https://github.com/moq-dev/kodecs/tree/206a671669e19ff987cd8c0cdb9755f6b3fa6bbe/kodecs-opus
+crates.io SHA-256 c28432ed0a3f9630c51ae15f1517e46b5c816ff09055147d812250e65a85100a
+
+The CELT and SILK kernels in src/opus/portable follow the same libopus
+1.6.1 algorithms. The adapted files retain their individual notices.
+
+See LICENSE-Opus for terms and patent grant links. Retain the copyright
+notices, conditions and disclaimer in source and binary distributions.

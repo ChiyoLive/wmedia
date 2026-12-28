@@ -92,6 +92,7 @@ flowchart TD
     audiofile --> opus["wmedia_opus"]
     audiofile --> vorbis["wmedia_vorbis"]
     vorbis --> dsp
+    opus --> dsp
     fmt --> vorbis
     audiofile --> aac
     audiofile --> core
@@ -323,6 +324,7 @@ Kernels in the first release:
 - Variance (for AQ)
 - [Pixel conversion](crates/wmedia_dsp/README.md#cpu-pixel-conversion) for `wmedia_scale`. UV layout, color transforms and filtering use a common `fearless_simd` base.
 - [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations) shared by AAC and Vorbis. The rotations, FFT and eight-lane plan use `fearless_simd`. On x86-64, the AVX2 override rotates eight complex samples at a time.
+- [Audio operations](crates/wmedia_dsp/README.md#audio-kernels) for mixing, windows, gain and ordered products. The `audio` feature alone enables no codec. AAC-LC uses `aac` for folding, overlap-add and spectral processing. SILK and CELT use `opus` for prediction, band operations and the CELT transform. Codec crates own the bitstream, tables, history and decisions.
 - [Opus pitch correlation](crates/wmedia_dsp/README.md#opus-pitch-correlation) for SILK and CELT. The optional `opus` feature uses `fearless_simd` for dispatch and vector operations across lags. Each lag preserves sample order and separate multiplication and addition. The final one to three lags use local scalar arithmetic.
 
 #### DSP policy for every package
@@ -648,7 +650,7 @@ For file playback, [`wmedia_audio_file`](crates/wmedia_audio_file/README.md) acc
 | libaom | BSD-2-Clause | 2026-12 | Its test streams check the AV1 decoder |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM demuxing |
 | nv-codec-headers | MIT (per header) | 13.1.15.0 / 2026-12 | NVENC API definitions, translated to Rust |
-| [kodecs-opus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 0.3.1 | Scalar Rust algorithms and tables adapted into `wmedia_opus` |
+| [kodecs-opus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 0.3.1 | Rust algorithms and tables adapted into `wmedia_opus` and [`wmedia_dsp`](crates/wmedia_dsp/NOTICE) |
 | [fearless_simd](https://github.com/linebender/fearless_simd) | Apache-2.0 OR MIT | 1.4.0 | DSP vectors, dispatch and fallback under Apache-2.0 |
 | libopus (xiph/opus) | BSD-3-Clause | 1.6.1 | Source for Opus algorithms and codec controls. Independent reference for interoperability, speed and quality |
 | `openh264` crate (openh264 binding) | BSD-2-Clause | 0.9.10 / 2026-11 | Optional benchmark baseline |

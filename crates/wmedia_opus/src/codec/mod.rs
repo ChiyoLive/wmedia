@@ -1,5 +1,5 @@
 // Adapted from kodecs-opus 0.3.1 (libopus 1.6.1). See LICENSE-Opus and NOTICE.
-//! Scalar, non-ML Opus core, ported from libopus 1.6.1.
+//! Non-ML Opus core, ported from libopus 1.6.1.
 
 // Encoder and decoder share files in which some functions serve only one of
 // them.

@@ -38,9 +38,7 @@ pub fn downmix_to_stereo(block: &PcmBlock, speakers: &[Speaker]) -> Option<PcmBl
         let samples = block.channel(c)?;
         for (out, gain) in out.iter_mut().zip(sides(speaker)) {
             if gain != 0. {
-                for (sum, v) in out.iter_mut().zip(samples) {
-                    *sum += gain * v;
-                }
+                wmedia_dsp::audio::mix(out, samples, gain);
             }
         }
     }

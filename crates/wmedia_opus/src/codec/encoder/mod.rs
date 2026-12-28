@@ -901,7 +901,12 @@ impl Encoder {
                 && pcm[pcm.len() - 2 * span..].iter().all(|&x| x == 0.)
             {
                 let start = input.len() - 2 * span;
-                gain_fade(&mut input[start..], 1.0, 0.0, OVERLAP, channels, fs);
+                fade(fs).gain(
+                    &mut input[start..start + OVERLAP * channels],
+                    channels,
+                    1.0,
+                    0.0,
+                );
                 input[start + span..].fill(0.);
                 self.state.hp_mem = [0.; 4];
             }
@@ -1006,7 +1011,7 @@ impl Encoder {
                 let quarter = fs as usize / 400;
                 let faded =
                     &mut self.delay_buffer[prefill_offset..prefill_offset + quarter * channels];
-                gain_fade(faded, 0.0, 1.0, quarter, channels, fs);
+                fade(fs).gain(&mut faded[..quarter * channels], channels, 0.0, 1.0);
                 self.delay_buffer[..prefill_offset].fill(0.0);
                 self.silk
                     .encode(
@@ -1105,13 +1110,11 @@ impl Encoder {
 
         // After the buffer copy, so the fades do not reach SILK.
         if self.state.prev_hb_gain < 1.0 || hb_gain < 1.0 {
-            gain_fade(
-                pcm_buf,
+            fade(fs).gain(
+                &mut pcm_buf[..frame_size * channels],
+                channels,
                 self.state.prev_hb_gain,
                 hb_gain,
-                frame_size,
-                channels,
-                fs,
             );
         }
         self.state.prev_hb_gain = hb_gain;
@@ -1131,7 +1134,7 @@ impl Encoder {
             {
                 let g1 = self.state.hybrid_stereo_width_q14 as f32 * (1.0 / 16384.0);
                 let g2 = self.silk_mode.stereo_width_q14 as f32 * (1.0 / 16384.0);
-                stereo_fade(pcm_buf, g1, g2, frame_size, channels, fs);
+                fade(fs).stereo(&mut pcm_buf[..frame_size * channels], g1, g2);
                 self.state.hybrid_stereo_width_q14 = self.silk_mode.stereo_width_q14;
             }
         }
@@ -1396,13 +1399,7 @@ fn bitrate_to_bits(bitrate: i32, fs: i32, frame_size: usize) -> i32 {
     bitrate * 6 / (6 * fs / frame_size as i32)
 }
 
-fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
-    let mut xy = 0.0f32;
-    for (&a, &b) in x.iter().zip(y) {
-        xy += a * b;
-    }
-    xy
-}
+use wmedia_dsp::audio::dot as inner_prod;
 
 fn is_digital_silence(pcm: &[f32], lsb_depth: u32) -> bool {
     // Input has already been limited to finite values. Stop at the first
@@ -1717,46 +1714,6 @@ fn dc_reject(
     }
 }
 
-/// The CELT window's squared value at `i` of an overlap at `fs`, for crossfades.
-fn fade_weight(i: usize, inc: usize) -> f32 {
-    let w = WINDOW[i * inc];
-    w * w
-}
-
-/// Narrow stereo from width `g1` to `g2` over the overlap, then hold `g2`, in place.
-fn stereo_fade(buf: &mut [f32], g1: f32, g2: f32, frame_size: usize, channels: usize, fs: i32) {
-    let inc = 1.max(48000 / fs as usize);
-    let overlap = OVERLAP / inc;
-    let g1 = 1.0 - g1;
-    let g2 = 1.0 - g2;
-    for i in 0..frame_size {
-        let g = if i < overlap {
-            let w = fade_weight(i, inc);
-            w * g2 + (1.0 - w) * g1
-        } else {
-            g2
-        };
-        let diff = 0.5 * (buf[i * channels] - buf[i * channels + 1]);
-        let diff = g * diff;
-        buf[i * channels] -= diff;
-        buf[i * channels + 1] += diff;
-    }
-}
-
-/// Fade the gain from `g1` to `g2` over the overlap, then hold `g2`, in place.
-fn gain_fade(buf: &mut [f32], g1: f32, g2: f32, frame_size: usize, channels: usize, fs: i32) {
-    let inc = 1.max(48000 / fs as usize);
-    let overlap = OVERLAP / inc;
-    for i in 0..overlap.min(frame_size) {
-        let w = fade_weight(i, inc);
-        let g = w * g2 + (1.0 - w) * g1;
-        for c in 0..channels {
-            buf[i * channels + c] *= g;
-        }
-    }
-    for c in 0..channels {
-        for i in overlap..frame_size {
-            buf[i * channels + c] *= g2;
-        }
-    }
+fn fade(fs: i32) -> wmedia_dsp::opus::Fade<'static> {
+    wmedia_dsp::opus::Fade::new(&WINDOW, 1.max(48000 / fs as usize))
 }

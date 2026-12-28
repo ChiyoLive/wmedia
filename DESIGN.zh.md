@@ -92,6 +92,7 @@ flowchart TD
     audiofile --> opus["wmedia_opus"]
     audiofile --> vorbis["wmedia_vorbis"]
     vorbis --> dsp
+    opus --> dsp
     fmt --> vorbis
     audiofile --> aac
     audiofile --> core
@@ -323,6 +324,7 @@ kernel 清单（第一版）：
 - 方差计算（AQ）
 - 供 `wmedia_scale` 使用的[像素转换](crates/wmedia_dsp/README.md#cpu-pixel-conversion)。UV 布局、转色和滤波以 `fearless_simd` 为基础。
 - AAC 与 Vorbis 共用 [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations)。旋转、FFT 与八路并行变换使用 `fearless_simd`。x86-64 保留 AVX2 特化，每次旋转八个复数采样。
+- [音频运算](crates/wmedia_dsp/README.md#audio-kernels)提供混音、加窗、增益与按原顺序累加的乘积。单独启用 `audio` 不会引入编解码器。AAC-LC 通过 `aac` 使用折叠、重叠相加和频谱处理。SILK 和 CELT 通过 `opus` 使用预测、频带处理和 CELT 变换。码流、表格、历史状态与决策由编解码器维护。
 - SILK 和 CELT 共用的 [Opus 音高互相关](crates/wmedia_dsp/README.md#opus-pitch-correlation)。可选的 `opus` 特性通过 `fearless_simd` 选择指令集，并行计算多个延迟值。每个延迟值均按采样顺序分别乘、加，剩余一至三个延迟值用局部标量运算处理。
 
 #### 所有包统一使用的 DSP 规则
@@ -648,7 +650,7 @@ enc.request_idr();
 | libaom | BSD-2-Clause | 2026-12 | 用它的测试码流检查 AV1 解码器 |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM 解封装 |
 | nv-codec-headers | MIT（见各头文件） | 13.1.15.0 / 2026-12 | NVENC 接口定义，翻译成 Rust |
-| [kodecs-opus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 0.3.1 | 移植到 `wmedia_opus` 的 Rust 标量算法和表格 |
+| [kodecs-opus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 0.3.1 | 移植到 `wmedia_opus` 和 [`wmedia_dsp`](crates/wmedia_dsp/NOTICE) 的 Rust 算法和表格 |
 | [fearless_simd](https://github.com/linebender/fearless_simd) | Apache-2.0 OR MIT | 1.4.0 | 按 Apache-2.0 使用，为 DSP 内核提供跨平台向量运算与回退 |
 | libopus（xiph/opus） | BSD-3-Clause | 1.6.1 | Opus 算法和编解码控制的参考源码，另用于互通、速度和音质对照 |
 | `openh264` crate（openh264 绑定） | BSD-2-Clause | 0.9.10 / 2026-11 | 可选 benchmark 对照 |

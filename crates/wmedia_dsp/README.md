@@ -1,6 +1,6 @@
 # wmedia_dsp
 
-Media kernels follow the [workspace DSP policy](../../DESIGN.md#dsp-policy-for-every-package). The H.264, [VP8 and VP9](#vp8-and-vp9), DCT-IV, Opus and pixel kernels share the library fallback across targets. The H.264 module provides 4×4 forward and inverse integer transforms, SATD, a 2×2 Hadamard transform for 4:2:0 chroma DC and strong and weak deblocking for a single edge line. Quantization policy belongs to the encoder.
+Media kernels follow the [workspace DSP policy](../../DESIGN.md#dsp-policy-for-every-package). The H.264, [VP8 and VP9](#vp8-and-vp9), audio and pixel kernels share the library fallback across targets. The H.264 module provides 4×4 forward and inverse integer transforms, SATD, a 2×2 Hadamard transform for 4:2:0 chroma DC and strong and weak deblocking for a single edge line. Quantization policy belongs to the encoder.
 
 The [SIMD comparison](experiments/simd/README.md) measures handwritten intrinsics and `fearless_simd` for UV layout, DCT-IV rotations and Opus pitch correlation in an isolated workspace. The [H.264 encoding experiment](experiments/h264/README.md) compares a shared vector implementation with the existing AVX2 and NEON paths.
 
@@ -8,12 +8,20 @@ The [SIMD comparison](experiments/simd/README.md) measures handwritten intrinsic
 
 Follow the [DSP module boundaries](../../DESIGN.md#dsp-module-boundaries). Keep each module's public names in `mod.rs`. Put input checks and backend selection in `dispatch.rs`, and group the portable computations by operation. Callers use the public API regardless of CPU. Platform code owns its own instruction and memory safety requirements.
 
-- [Opus](src/opus/mod.rs) has a single [portable kernel](src/opus/portable.rs). Its [entry point](src/opus/dispatch.rs) validates lengths and dispatches once per correlation. No native override or function table is needed.
+- [Opus](src/opus/mod.rs) groups [portable kernels](src/opus/portable/mod.rs) by operation. The [correlation entry point](src/opus/dispatch.rs) validates lengths and dispatches once per call. The other operations use the target’s guaranteed vector level directly.
 - [H.264](src/h264/mod.rs) uses two tables for [encoding](src/h264/dispatch.rs) and [decoding](src/h264/dispatch/blocks.rs). `portable()` selects [base kernels](src/h264/portable/mod.rs) at the compilation target’s guaranteed vector level. `detect()` retains the [AVX2](src/h264/x86/avx2.rs) and [NEON](src/h264/aarch64/neon.rs) overrides. Native unit tests force the library fallback. Integration tests exercise the ordinary build. Scalar code handles one sample or edge line, a 2×2 DC transform and short tails.
 - [Pixel](src/pixel/mod.rs) separates [sampling data](src/pixel/types.rs), [dispatch](src/pixel/dispatch.rs) and [portable kernels](src/pixel/portable/mod.rs). The only handwritten override is [AVX2 packing](src/pixel/x86/avx2.rs). Its private token can only be constructed after detecting AVX2. The common entry point rejects invalid lengths and finishes the final incomplete block.
 - `Layout::convert` accepts a `Conversion` with borrowed `Grid` views. The caller validates the planes and provides the output dimensions. No sample tables are copied and no backend is selected inside a pixel loop.
 
-Each group of kernels has a feature: `h264`, `vp8`, `vp9`, `opus`, `dct4` and `pixel`. None is on by default. The codecs enable what they need.
+The features `h264`, `vp8`, `vp9`, `pixel`, `audio`, `dct4`, `aac` and `opus` select the respective groups of kernels. None is on by default.
+
+## Audio kernels
+
+- [Shared sample operations](src/audio/mod.rs) cover gain, mixing, windowing, mid/side conversion and products. Independent products can run together. Reductions keep the codec’s addition order and precision. The `audio` feature alone enables no codec.
+- [AAC](src/aac/mod.rs) uses `audio` and `dct4` for AAC-LC. The base folds the input, applies windows, combines overlapping blocks and processes bands. It keeps the four independent sums and whole-group limit of the encoder’s TNS estimator. The codec owns the psychoacoustic model, filter history, bit allocation and bitstream.
+- [Opus](src/opus/mod.rs) uses `audio` for SILK and CELT. The kernels include fixed- and floating-point prediction, sample conversion, pre-emphasis, mode transitions, band operations and the CELT MDCT. SILK history scaling narrows after the shift. The Q12 analysis filter wraps intermediate sums and saturates only its final result. The [mixed-radix FFT](src/opus/portable/fft.rs) uses the codec’s 480-point circle, packed at compile time for the four transform sizes. Intermediate groups store four real values followed by four imaginary values. The first and final stages keep ordinary complex samples at the API boundary. No per-frame table allocation or new transform buffer is required.
+
+Opus kernels retain the [Opus attribution](NOTICE) and [license](LICENSE-Opus).
 
 ## Opus pitch correlation
 
@@ -129,6 +137,7 @@ For native differential tests and per-kernel benchmarks, run these commands from
 
 ```sh
 cargo test --locked -p wmedia_dsp --all-features
+cargo bench --locked -p wmedia_dsp --features opus --bench opus
 cargo bench --locked -p wmedia_dsp --features h264 --bench h264
 cargo bench --locked -p wmedia_dsp --features vp8,vp9 --bench vpx
 ```

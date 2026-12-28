@@ -1,8 +1,8 @@
 //! Inverse MDCT, windows and overlap of the core decoder.
 use crate::aac::transform::{Dct4, FRAME, SHORT, SHORT_START, Sequence, sine_slope};
 use std::f64::consts::PI;
+use wmedia_dsp::aac::silent;
 
-const HALF: usize = FRAME / 2;
 // Samples from the first short window to the end of the last one.
 const SHORT_SPAN: usize = 2 * FRAME - 2 * SHORT_START;
 
@@ -28,17 +28,6 @@ fn kaiser_slope(n: usize, alpha: f64) -> Vec<f32> {
         .iter()
         .map(|s| (s / total).sqrt() as f32)
         .collect()
-}
-
-// Most non-silent blocks have energy in the first few lines. Compare
-// complete groups so silent channels need only one branch per group.
-fn silent<const N: usize>(spectrum: &[f32; N]) -> bool {
-    const { assert!(N.is_multiple_of(16)) };
-    spectrum
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .all(|chunk| *chunk == [0.; 16])
 }
 
 /// Turns spectra into samples. The windows have two shapes, sine and
@@ -91,32 +80,7 @@ impl Filterbank {
         self.long.run(spectrum);
         let rise = &self.slopes[usize::from(sequence == Sequence::Stop)][shapes[0]];
         let fall = &self.slopes[usize::from(sequence == Sequence::Start)][shapes[1]];
-        // The transform gives half of the samples. The others repeat them
-        // backwards or with the other sign.
-        let (late, early) = spectrum.split_at(HALF);
-        let (rise_low, rise_high) = rise.split_at(HALF);
-        let (fall_low, fall_high) = fall.split_at(HALF);
-        let (out_low, out_high) = out.split_at_mut(HALF);
-        let (overlap_low, overlap_high) = overlap.split_at_mut(HALF);
-        for (((o, v), y), w) in out_low
-            .iter_mut()
-            .zip(&*overlap_low)
-            .zip(early)
-            .zip(rise_low)
-        {
-            *o = v + y * w;
-        }
-        let pairs = out_high.iter_mut().zip(&*overlap_high);
-        for (((o, v), y), w) in pairs.zip(early.iter().rev()).zip(rise_high) {
-            *o = v - y * w;
-        }
-        let pairs = overlap_low.iter_mut().zip(late.iter().rev());
-        for ((v, y), w) in pairs.zip(fall_high.iter().rev()) {
-            *v = -y * w;
-        }
-        for ((v, y), w) in overlap_high.iter_mut().zip(late).zip(fall_low.iter().rev()) {
-            *v = -y * w;
-        }
+        wmedia_dsp::aac::overlap(spectrum, rise, fall, overlap, out);
     }
 
     fn run_short(
@@ -134,20 +98,11 @@ impl Filterbank {
             self.short.run(spectrum);
             let rise = &self.short_slopes[shapes[usize::from(n > 0)]];
             let fall = &self.short_slopes[shapes[1]];
-            let (late, early) = spectrum.split_at(SHORT / 2);
-            let sum = &mut sum[n * SHORT..][..2 * SHORT];
-            for i in 0..SHORT / 2 {
-                sum[i] += early[i] * rise[i];
-                sum[SHORT - 1 - i] -= early[i] * rise[SHORT - 1 - i];
-                sum[3 * SHORT / 2 - 1 - i] -= late[i] * fall[SHORT / 2 + i];
-                sum[3 * SHORT / 2 + i] -= late[i] * fall[SHORT / 2 - 1 - i];
-            }
+            wmedia_dsp::aac::add_window(spectrum, rise, fall, &mut sum[n * SHORT..][..2 * SHORT]);
         }
         out.copy_from_slice(overlap);
         let (now, next) = sum.split_at(FRAME - SHORT_START);
-        for (o, s) in out[SHORT_START..].iter_mut().zip(now) {
-            *o += s;
-        }
+        wmedia_dsp::audio::mix(&mut out[SHORT_START..], now, 1.);
         overlap[..next.len()].copy_from_slice(next);
         overlap[next.len()..].fill(0.);
     }

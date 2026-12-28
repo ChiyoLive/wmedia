@@ -3,7 +3,7 @@ name = "wmedia_dsp"
 version.workspace = true
 edition.workspace = true
 license = "Apache-2.0 AND BSD-3-Clause"
-description = "Scalar and SIMD kernels for codecs and pixel processing. No stream or session management."
+description = "Portable and platform-specific kernels for codecs and pixel processing. No stream or session management."
 
 [lints]
 workspace = true
@@ -13,9 +13,11 @@ all-features = true
 
 [features]
 # Enabled by the crates that use the kernels. None is on by default.
+aac = ["audio", "dct4"]
+audio = ["dep:fearless_simd"]
 dct4 = ["dep:fearless_simd"]
 h264 = ["dep:fearless_simd", "dep:wmedia_core"]
-opus = ["dep:fearless_simd"]
+opus = ["audio"]
 pixel = ["dep:fearless_simd", "dep:wmedia_core"]
 vp8 = ["dep:fearless_simd"]
 vp9 = ["dep:fearless_simd"]
@@ -24,8 +26,10 @@ vp9 = ["dep:fearless_simd"]
 fearless_simd = { workspace = true, optional = true }
 wmedia_core = { workspace = true, optional = true }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+[dev-dependencies]
 fearless_simd = { workspace = true, features = ["force_support_fallback"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 criterion = { version = "0.5.1", default-features = false, features = ["cargo_bench_support"] }
 proptest = { version = "=1.9.0", default-features = false, features = ["std"] }
 

@@ -48,6 +48,7 @@ const CODE: &[(&str, &str, &[&str])] = &[
     ("wmedia_dsp", "vp8", &["vp8_dec"]),
     ("wmedia_dsp", "vp9", &["vp9_dec"]),
     ("wmedia_dsp", "opus", &["opus_enc", "opus_dec"]),
+    ("wmedia_dsp", "aac", &["aac_enc", "aac_dec"]),
     ("wmedia_dsp", "dct4", &["aac_enc", "aac_dec", "vorbis_dec"]),
     ("wmedia_dsp", "pixel", &["scale"]),
 ];

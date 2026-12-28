@@ -5,6 +5,7 @@
 //! `ixheaace_psy_utils.c`. The upward slope and the threshold in quiet were
 //! retuned with the ear model of the benchmark.
 use crate::aac::tables::{LONG_WIDTHS, SHORT_WIDTHS};
+pub use wmedia_dsp::aac::energy;
 
 /// Largest number of bands in one frame: 49 long, or 14 in each of 8 groups.
 pub const MAX_BANDS: usize = 112;
@@ -102,10 +103,8 @@ impl Model {
     /// Noise energy that stays inaudible in each band.
     pub fn thresholds(&self, energy: &[f32], out: &mut [f32]) {
         let out = &mut out[..self.bands];
-        for (t, e) in out.iter_mut().zip(energy) {
-            // 29 dB below the band itself.
-            *t = e * 0.001258925;
-        }
+        // 29 dB below the band itself.
+        wmedia_dsp::audio::scale_to(out, &energy[..self.bands], 0.001258925);
         for b in 1..out.len() {
             out[b] = out[b].max(out[b - 1] * self.up[b]);
         }
@@ -116,25 +115,4 @@ impl Model {
             *t = t.max(*q);
         }
     }
-}
-
-/// Hold back a threshold that rises faster than the ear can follow, since
-/// quantization noise also covers the time before the rise.
-pub fn limit_pre_echo(thresholds: &mut [f32], previous: &mut [f32]) {
-    for (t, p) in thresholds.iter_mut().zip(previous) {
-        let now = *t;
-        *t = now.min(2. * *p).max(0.03 * now);
-        *p = now;
-    }
-}
-
-/// Sum of squares.
-pub fn energy(x: &[f32]) -> f32 {
-    let mut sum = [0f32; 4];
-    for v in x.as_chunks::<4>().0 {
-        for (s, v) in sum.iter_mut().zip(v) {
-            *s += v * v;
-        }
-    }
-    sum.iter().sum()
 }

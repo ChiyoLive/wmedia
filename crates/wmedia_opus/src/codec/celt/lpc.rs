@@ -2,7 +2,7 @@
 //! Linear prediction for packet loss concealment, from libopus's celt/celt_lpc.c.
 //! Copyright (c) 2009-2010 Xiph.Org Foundation and 2008-2009 Gregory Maxwell.
 
-use super::pitch::xcorr_kernel;
+use wmedia_dsp::opus::accumulate_four;
 use wmedia_dsp::opus::pitch_xcorr;
 
 /// Levinson-Durbin recursion from autocorrelation `ac` (one longer than `lpc`).
@@ -56,7 +56,7 @@ pub(super) fn fir(buf: &[f32], num: &[f32], y: &mut [f32]) {
     let mut i = 0;
     while i + 3 < n {
         let mut sum = [x(i), x(i + 1), x(i + 2), x(i + 3)];
-        xcorr_kernel(rnum, &buf[i..], &mut sum, ord);
+        accumulate_four(rnum, &buf[i..], &mut sum);
         y[i..i + 4].copy_from_slice(&sum);
         i += 4;
     }
@@ -92,7 +92,7 @@ pub(super) fn iir(
     while i + 3 < n {
         // Unrolled by 4 as an FIR filter, then patched up for the feedback inside the block.
         let mut sum = [xy[i], xy[i + 1], xy[i + 2], xy[i + 3]];
-        xcorr_kernel(&rden, &y[i..], &mut sum, ORD);
+        accumulate_four(&rden, &y[i..], &mut sum);
         y[i + ORD] = -sum[0];
         xy[i] = sum[0];
         sum[1] += y[i + ORD] * den[0];
@@ -136,10 +136,7 @@ pub(super) fn autocorr(x: &[f32], ac: &mut [f32], window: Option<&[f32]>) {
         Some(window) => {
             let xx = &mut windowed[..n];
             xx.copy_from_slice(x);
-            for (i, &w) in window.iter().enumerate() {
-                xx[i] = x[i] * w;
-                xx[n - i - 1] = x[n - i - 1] * w;
-            }
+            wmedia_dsp::audio::window(xx, window);
             &windowed[..n]
         }
     };

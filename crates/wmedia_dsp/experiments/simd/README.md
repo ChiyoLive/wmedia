@@ -24,7 +24,7 @@ Keep the existing Opus library path. Evaluate DCT-IV on ARM as a separate candid
 - **Kernels.** One executable runs 20 rounds of four paths with balanced order. Each batch targets 5 ms after warmup. The same checked wrapper selects the path. Portable loops can auto-vectorize. The library uses a cached level for UV and DCT-IV and the original Opus entry point for pitch. The fourth path takes an already validated AVX2 or NEON token directly. All paths still pay for the experiment's outer selector.
 - **UV.** Pack and split 32, 640, 960 or 961 pairs. The last case starts one byte into each buffer. Both SIMD implementations process 32 pairs on AVX2 or 16 on NEON with identical scalar tails. Checks include empty rows, mismatched lengths, independent offsets and guard bytes.
 - **DCT-IV.** Rotate 64 or 512 complex values before and after the FFT. The handwritten control uses the production AVX2 functions or an [experimental NEON implementation](neon.rs). Production on ARM uses the portable code. Both SIMD paths pair opposite ends of the output. Checks include signed zeros, unaligned data and odd counts of AVX2 vectors.
-- **Pitch.** The [intrinsics version](pitch.rs) reproduces the two overlapping accumulators, 32-lag groups and exact tail partition of [Opus](../../src/opus/portable.rs). Both use separate multiplies and additions. We compare every output bit for 700 sample-count and lag-count combinations, including empty inputs. Timings cover all seven shapes of the existing Opus microbenchmark.
+- **Pitch.** The [intrinsics version](pitch.rs) reproduces the two overlapping accumulators, 32-lag groups and exact tail partition of [Opus](../../src/opus/portable/mod.rs). Both use separate multiplies and additions. We compare every output bit for 700 sample-count and lag-count combinations, including empty inputs. Timings cover all seven shapes of the existing Opus microbenchmark.
 - **Sessions.** Three builds use the same driver. We compare complete frame buffers, length-prefixed packets and decoded AAC PCM byte for byte on each host. Then we run the six possible binary orders three times, single-threaded. Each process starts with a warm run per case. Each timed frame case averages 400 calls to a prepared converter with tightly packed planes. The chroma inputs reuse the first half of the luma allocation. This models warm reads with a smaller working set than a frame with disjoint planes. The audio input is two seconds of deterministic pulses with noise bursts at 48 kHz. Each trial averages four Opus encodes (mono voice 24 or stereo audio 128 kbit/s), three stereo AAC-LC encodes at 128 kbit/s or 15 decodes of those packets. Audio times include session creation, buffer handling and drain. The audio decoder runs on the corresponding encoder's exact output.
 
 Use these comparisons for choosing an implementation. The proposed limits are 3% extra kernel time and 1% extra session time, with a repeat for marginal results. These probes use generated inputs and no external codec. The project's 90% reference checks, Windows and WebAssembly measurements remain separate.
@@ -150,3 +150,27 @@ The new tables retain the existing AVX2, NEON and simd128 schedules. VP8 and VP9
 The first three columns show the change in median elapsed time for a mix of portable operations over six alternating rounds. The last two show time per frame with normal dispatch, using the geometric mean across the two 8-bit speed streams per codec and four alternating rounds. All rounds used the benchmark load guard. Small end-to-end differences are inconclusive. The comparison uses the same decoder with the former and new base tables. It measures the migration independently of the external speed targets.
 
 For correctness, each machine ran the 64 VP8 and 316 VP9 streams at one and eight threads twice, first with normal detection and then with the native tables disabled in a scratch build. All 1,520 checks per host passed, including the ten expected VP9 refusals in each configuration. Separate module tests force the library fallback.
+
+## AAC-LC and Opus base kernels
+
+This comparison uses the preceding AAC and Opus paths as controls. Both builds already have the shared DCT-IV and Opus pitch kernels. The new code moves the remaining filter bank, band, gain and prediction operations to the portable base. The stream reader, mode decisions and recursive filter state stay in the codec.
+
+| Host | Generated AAC encode | Generated AAC decode | Opus voice encode | Opus audio encode | AAC-LC decode, 3 inputs | Opus decode, 4 inputs |
+|---|---:|---:|---:|---:|---:|---:|
+| Linux EPYC 7B13 | −6.17% | −4.71% | −0.05% | −1.57% | −3.26% | −3.19% |
+| Linux Axion | −4.76% | −1.11% | −2.07% | −4.25% | −0.52% | −2.75% |
+| macOS Apple M1 | −3.57% | −0.18% | −0.68% | −2.26% | +0.45% | −2.61% |
+
+Values are changes in median elapsed time. The first four columns use eight alternating rounds of [sessions.rs](sessions.rs). The last two use eight alternating rounds of the benchmark decoder with the load guard and the geometric mean of per-input time ratios. We used the AAC-LC speed inputs `al07_48`, `openarena-aac-48k` and `minetest-aac-44k` and the stereo Opus vectors 01, 05, 09 and 12. The timings exclude PCM comparisons. The complete session check matched all 9,835,644 bytes per machine.
+
+The first vector FFT gathered strided rotations and repeatedly interleaved the components. It took 38% more time at 480 points on EPYC and 36% more on Axion. Prepacking the unit circle and keeping real and imaginary lanes contiguous between stages removed this cost. The following diagnostic includes input permutation in the FFT. It uses six alternating rounds and about five million complex samples per shape per round.
+
+| Host | FFT, 480 points | Forward MDCT, 960 lines | Inverse MDCT, 960 lines |
+|---|---:|---:|---:|
+| Linux EPYC 7B13 | −16.70% | −12.65% | −15.22% |
+| Linux Axion | −7.11% | −6.95% | −10.74% |
+| macOS Apple M1 | −18.06% | −10.33% | −21.44% |
+
+All four FFT sizes and both MDCT directions, including strided input and output, reproduced the control's 81,280 bytes. The [Criterion cases](../../benches/opus.rs) isolate the in-place FFT and the SILK analysis filter. For AAC, the first window implementation cost up to 4.13% on the M1 AAC-LC speed inputs. Inlining the overlap and short-window loops exposes their fixed lengths at the caller. The largest remaining AAC-LC increase on M1 was 1.88% on `al07_48`. The silence check handles 16 spectral lines at a time, accepting either sign of zero.
+
+Each host also checked all 12 Opus vectors in mono and stereo, including the final range. Decoded PCM matched the control exactly across 184,685,760 bytes. The AAC checks covered six cached streams on Linux (67,502,080 bytes) and thirteen on macOS, including HE-AAC (100,167,680 bytes). On each machine the two development inputs `triangle-roll` and `harpsichord` at three bitrates per codec produced the same packets and passed FFmpeg interoperability. These are migration checks. They do not change the external speed or quality thresholds.

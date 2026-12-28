@@ -5,8 +5,14 @@
 )]
 #![deny(unsafe_code)]
 
-#[cfg(any(feature = "h264", feature = "vp8", feature = "vp9"))]
+#[cfg(any(feature = "audio", feature = "h264", feature = "vp8", feature = "vp9"))]
 mod vectors;
+
+#[cfg(feature = "audio")]
+pub mod audio;
+
+#[cfg(feature = "aac")]
+pub mod aac;
 
 /// 8-bit H.264 motion, transform and filtering kernels.
 #[cfg(feature = "h264")]
@@ -16,7 +22,7 @@ pub mod h264;
 #[cfg(feature = "dct4")]
 pub mod dct4;
 
-/// Pitch analysis shared by SILK and CELT.
+/// SILK and CELT kernels for Opus encoding and decoding.
 #[cfg(feature = "opus")]
 pub mod opus;
 

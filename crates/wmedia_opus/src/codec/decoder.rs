@@ -1,5 +1,5 @@
 // Adapted from kodecs-opus 0.3.1 (libopus 1.6.1). See LICENSE-Opus and NOTICE.
-//! The scalar float Opus stream decoder, from libopus 1.6.1's src/opus_decoder.c.
+//! The floating-point Opus stream decoder, from libopus 1.6.1's src/opus_decoder.c.
 //! Copyright (c) 2010-2011 Xiph.Org Foundation and Skype Limited.
 
 use super::celt::{self, Frame, WINDOW};
@@ -397,23 +397,12 @@ impl Stream {
     }
 
     fn fade(&self, pcm: &mut [f32], other: &[f32], toward_other: bool) {
-        let step = 48_000 / self.rate;
-        for (index, (pcm, other)) in pcm
-            .chunks_exact_mut(self.channels)
-            .zip(other.chunks_exact(self.channels))
-            .enumerate()
-        {
-            let window = WINDOW[index * step];
-            let weight = window * window;
-            for (sample, &other) in pcm.iter_mut().zip(other) {
-                let (from, to) = if toward_other {
-                    (*sample, other)
-                } else {
-                    (other, *sample)
-                };
-                *sample = weight * to + (1.0 - weight) * from;
-            }
-        }
+        wmedia_dsp::opus::Fade::new(&WINDOW, 48_000 / self.rate).blend(
+            pcm,
+            other,
+            self.channels,
+            toward_other,
+        );
     }
 }
 

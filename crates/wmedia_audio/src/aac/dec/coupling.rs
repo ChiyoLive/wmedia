@@ -130,9 +130,7 @@ impl Couplings {
             for target in &c.targets {
                 for ((p, n), list) in target.find(parts) {
                     let gain = c.gains[list][0][0];
-                    for (to, from) in parts[p].pcm[n].iter_mut().zip(&*c.pcm) {
-                        *to += from * gain;
-                    }
+                    wmedia_dsp::audio::mix(&mut parts[p].pcm[n][..], &c.pcm[..], gain);
                 }
             }
         }
@@ -249,9 +247,7 @@ impl Coupling {
                     let gain = gains[group][band];
                     let lines = window * SHORT + lines.start..window * SHORT + lines.end;
                     let from = &self.channel.spectrum[lines.clone()];
-                    for (to, from) in to.spectrum[lines].iter_mut().zip(from) {
-                        *to += from * gain;
-                    }
+                    wmedia_dsp::audio::mix(&mut to.spectrum[lines], from, gain);
                 });
         }
     }

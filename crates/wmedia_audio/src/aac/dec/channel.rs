@@ -390,7 +390,7 @@ impl Channel {
                             energy += *v * *v;
                         }
                         let gain = gain / energy.sqrt();
-                        out.iter_mut().for_each(|v| *v *= gain);
+                        wmedia_dsp::audio::scale(out, gain);
                     } else if !coder.band(bits, book, gain, out) {
                         return Err(Error::Damaged);
                     }
@@ -561,11 +561,9 @@ pub fn read_pair(
                 let lines = start + usize::from(edge[0])..start + usize::from(edge[1]);
                 let l = &mut left.spectrum[lines.clone()];
                 let r = &mut right.spectrum[lines];
-                for (l, r) in l.iter_mut().zip(r) {
-                    match factor {
-                        Some(factor) => *r = *l * factor,
-                        None => (*l, *r) = (*l + *r, *l - *r),
-                    }
+                match factor {
+                    Some(factor) => wmedia_dsp::audio::scale_to(r, l, factor),
+                    None => wmedia_dsp::audio::mid_side(l, r, 1.),
                 }
             }
         }

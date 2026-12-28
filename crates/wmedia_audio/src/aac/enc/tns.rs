@@ -102,13 +102,13 @@ impl Config {
         for i in a + 1..b {
             x[i] = (x[i] + x[i - 1]) * 0.5;
         }
-        for i in a..b {
-            x[i] *= spec[i];
-        }
+        wmedia_dsp::audio::multiply(&mut x[a..b], &spec[a..b]);
         let x = &x[a..b];
         let mut r = [0f32; MAX_ORDER + 1];
         for (lag, r) in r[..=self.max_order].iter_mut().enumerate() {
-            let sum: f32 = correlate(&x[lag..], x);
+            // The estimator uses only complete groups of four at each lag.
+            let n = (x.len() - lag) / 4 * 4;
+            let sum = wmedia_dsp::aac::correlate(&x[lag..lag + n], x);
             *r = sum * self.lag[lag];
         }
         if r[0].is_nan() || r[0] < 1e-10 {
@@ -165,16 +165,6 @@ fn extend(lpc: &mut [f32; MAX_ORDER], m: usize, k: f32) {
         lpc[i] += k * old[m - 1 - i];
     }
     lpc[m] = k;
-}
-
-fn correlate(a: &[f32], b: &[f32]) -> f32 {
-    let mut sum = [0f32; 4];
-    for (a, b) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
-        for i in 0..4 {
-            sum[i] += a[i] * b[i];
-        }
-    }
-    sum.iter().sum()
 }
 
 #[cfg(test)]

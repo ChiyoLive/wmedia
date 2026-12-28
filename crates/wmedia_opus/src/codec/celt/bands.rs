@@ -4,7 +4,7 @@
 //! Copyright (c) 2007-2008 CSIRO, 2007-2009 Xiph.Org Foundation, and 2008-2009 Gregory
 //! Maxwell.
 
-use std::f32::consts::{FRAC_1_SQRT_2, SQRT_2};
+use std::f32::consts::SQRT_2;
 
 use super::coder::{Coder, Snapshot};
 use super::energy::E_MEANS;
@@ -67,9 +67,7 @@ pub(super) fn normalise_bands(
         for i in 0..end {
             let g = 1.0 / (1e-27 + band_e[i + c * BANDS]);
             let bins = c * n + band_start(i, m)..c * n + band_start(i + 1, m);
-            for (x, &f) in x[bins.clone()].iter_mut().zip(&freq[bins]) {
-                *x = f * g;
-            }
+            wmedia_dsp::audio::scale_to(&mut x[bins.clone()], &freq[bins], g);
         }
     }
 }
@@ -106,9 +104,7 @@ pub(super) fn denormalise(
         let lg = log_e[i] + E_MEANS[i];
         let g = math::exp2(math::min(32.0, lg));
         let bins = band_start(i, m)..band_start(i + 1, m);
-        for (f, &x) in freq[bins.clone()].iter_mut().zip(&x[bins]) {
-            *f = x * g;
-        }
+        wmedia_dsp::audio::scale_to(&mut freq[bins.clone()], &x[bins], g);
     }
     freq[bound..n].fill(0.0);
 }
@@ -345,20 +341,10 @@ fn intensity_stereo(x: &mut [f32], y: &[f32], band_e: &[f32; 2 * BANDS], band: u
     let norm = EPSILON + math::sqrt(EPSILON + left * left + right * right);
     let a1 = left / norm;
     let a2 = right / norm;
-    for (x, &y) in x.iter_mut().zip(y) {
-        *x = a1 * *x + a2 * y;
-    }
+    wmedia_dsp::opus::intensity(x, y, a1, a2);
 }
 
-/// Rotate left and right into mid and side.
-fn stereo_split(x: &mut [f32], y: &mut [f32]) {
-    for (x, y) in x.iter_mut().zip(y.iter_mut()) {
-        let l = FRAC_1_SQRT_2 * *x;
-        let r = FRAC_1_SQRT_2 * *y;
-        *x = l + r;
-        *y = r - l;
-    }
-}
+use wmedia_dsp::opus::split as stereo_split;
 
 impl Ctx<'_, '_> {
     /// Code the angle splitting `n` bins between `x` and `y` (mid and side, or two halves),
@@ -848,9 +834,8 @@ impl Ctx<'_, '_> {
         // Scale the output for later folding.
         if let Some(out) = lowband_out {
             let scale = math::sqrt(n0 as f32);
-            for (out, &x) in out.iter_mut().zip(x.iter()) {
-                *out = scale * x;
-            }
+            let len = out.len().min(x.len());
+            wmedia_dsp::audio::scale_to(&mut out[..len], &x[..len], scale);
         }
         cm & ((1 << blocks) - 1)
     }
@@ -984,28 +969,10 @@ fn stereo_merge(x: &mut [f32], y: &mut [f32], mid: f32) {
     }
     let lgain = math::rsqrt(el);
     let rgain = math::rsqrt(er);
-    for (x, y) in x.iter_mut().zip(y.iter_mut()) {
-        // Apply the mid scaling; the side is already scaled.
-        let l = mid * *x;
-        let r = *y;
-        *x = lgain * (l - r);
-        *y = rgain * (l + r);
-    }
+    wmedia_dsp::opus::merge(x, y, mid, lgain, rgain);
 }
 
-/// One level of the Haar transform over `n0` bins interleaved by `stride`.
-pub(super) fn haar1(x: &mut [f32], n0: usize, stride: usize) {
-    for i in 0..stride {
-        for j in 0..n0 >> 1 {
-            let a = stride * 2 * j + i;
-            let b = stride * (2 * j + 1) + i;
-            let tmp1 = FRAC_1_SQRT_2 * x[a];
-            let tmp2 = FRAC_1_SQRT_2 * x[b];
-            x[a] = tmp1 + tmp2;
-            x[b] = tmp1 - tmp2;
-        }
-    }
-}
+pub(super) use wmedia_dsp::opus::haar as haar1;
 
 /// The ordery permutation of each Hadamard size from 2 to 16, starting at `stride - 2`: a
 /// bit-reversed Gray code, inverted to put DC last.

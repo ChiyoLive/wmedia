@@ -149,7 +149,7 @@ Parts of wmedia are based on or inspired by these open-source projects. Thank yo
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | [MIT](crates/wmedia_format/LICENSE-matroska-demuxer) | Matroska and WebM elements, blocks and lacing |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | [MIT](crates/wmedia_format/LICENSE-mpeg2) | MPEG-TS synchronization, tables, PES and timestamps |
 | [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) (NVIDIA, FFmpeg) | [MIT](crates/wmedia_hw/LICENSE-nv-codec-headers) | Declarations of the NVENC interface, translated to Rust |
-| [kodecs-opus and libopus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | Opus scalar algorithms and tables |
+| [kodecs-opus and libopus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | Opus algorithms and tables in the codec and [DSP kernels](crates/wmedia_dsp/NOTICE) |
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | Ideas for verifying encoder optimizations and testing screen scrolling |
 | [rav1e](https://github.com/xiph/rav1e) | BSD-2-Clause | Ideas for organizing DSP dispatch and lookahead |
 

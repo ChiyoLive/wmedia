@@ -149,7 +149,7 @@ wmedia 的部分实现参考了以下开源项目。感谢所有作者。
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | [MIT](crates/wmedia_format/LICENSE-matroska-demuxer) | Matroska 和 WebM 元素、数据块与分帧 |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | [MIT](crates/wmedia_format/LICENSE-mpeg2) | MPEG-TS 同步、节目表、PES 与时间戳 |
 | [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers)（NVIDIA、FFmpeg） | [MIT](crates/wmedia_hw/LICENSE-nv-codec-headers) | 翻译成 Rust 的 NVENC 接口声明 |
-| [kodecs-opus and libopus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 移植的 Opus 标量算法和表格 |
+| [kodecs-opus and libopus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 移植到编解码器和 [DSP 内核](crates/wmedia_dsp/NOTICE)的 Opus 算法和表格 |
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | 编码器优化的验证方法和屏幕滚动测试的思路 |
 | [rav1e](https://github.com/xiph/rav1e) | BSD-2-Clause | DSP 分发和前视组织方式的思路 |
 

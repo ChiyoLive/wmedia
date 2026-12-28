@@ -1,7 +1,7 @@
 // Adapted from kodecs-opus 0.3.1 (libopus 1.6.1). See LICENSE-Opus and NOTICE.
 use super::Error;
 
-/// The sample rates supported by the scalar codec.
+/// The sample rates supported by the codec.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub(super) enum SampleRate {

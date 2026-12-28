@@ -463,9 +463,7 @@ impl Channel {
 
             let gain_adj_q16 = if gain_q16 != self.prev_gain_q16 {
                 let adj = div32_varq(self.prev_gain_q16, gain_q16, 16);
-                for s in &mut s_lpc_q14[..MAX_LPC_ORDER] {
-                    *s = smulww(adj, *s);
-                }
+                wmedia_dsp::opus::rescale(&mut s_lpc_q14[..MAX_LPC_ORDER], adj);
                 adj
             } else {
                 1 << 16
@@ -506,14 +504,17 @@ impl Channel {
                         // Scale the LTP down to reduce the dependency between packets.
                         inv_gain_q31 = smulwb(inv_gain_q31, control.ltp_scale_q14) << 2;
                     }
-                    for i in 0..lag + LTP_ORDER / 2 {
-                        s_ltp_q15[ltp_index - i - 1] =
-                            smulwb(inv_gain_q31, s_ltp[ltp_mem - i - 1].into());
-                    }
+                    let n = lag + LTP_ORDER / 2;
+                    wmedia_dsp::opus::gain_from_short(
+                        &mut s_ltp_q15[ltp_index - n..ltp_index],
+                        &s_ltp[ltp_mem - n..ltp_mem],
+                        inv_gain_q31,
+                    );
                 } else if gain_adj_q16 != 1 << 16 {
-                    for s in &mut s_ltp_q15[ltp_index - lag - LTP_ORDER / 2..ltp_index] {
-                        *s = smulww(gain_adj_q16, *s);
-                    }
+                    wmedia_dsp::opus::rescale(
+                        &mut s_ltp_q15[ltp_index - lag - LTP_ORDER / 2..ltp_index],
+                        gain_adj_q16,
+                    );
                 }
 
                 // Long-term prediction.

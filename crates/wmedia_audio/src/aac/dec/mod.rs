@@ -339,7 +339,7 @@ impl State {
             }
             let count = part.count();
             for pcm in &mut part.pcm[..count] {
-                pcm.iter_mut().for_each(|v| *v *= SCALE);
+                wmedia_dsp::audio::scale(&mut pcm[..], SCALE);
             }
         }
         // Parametric stereo makes a second channel out of the only one.

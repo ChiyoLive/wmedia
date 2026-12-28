@@ -7,94 +7,14 @@ use super::lpc;
 use super::math;
 use wmedia_dsp::opus::pitch_xcorr;
 
-/// Accumulate four correlations of `x[..len]` against `y` at lags 0 to 3, in libopus's
-/// unrolled order.
-pub(super) fn xcorr_kernel(x: &[f32], y: &[f32], sum: &mut [f32; 4], len: usize) {
-    let mut xi = 0;
-    let mut yi = 0;
-    let next = |pos: &mut usize, data: &[f32]| {
-        let value = data[*pos];
-        *pos += 1;
-        value
-    };
-    let mut y0 = next(&mut yi, y);
-    let mut y1 = next(&mut yi, y);
-    let mut y2 = next(&mut yi, y);
-    let mut y3 = 0.0;
-    let mut j = 0;
-    while j + 3 < len {
-        let tmp = next(&mut xi, x);
-        y3 = next(&mut yi, y);
-        sum[0] += tmp * y0;
-        sum[1] += tmp * y1;
-        sum[2] += tmp * y2;
-        sum[3] += tmp * y3;
-        let tmp = next(&mut xi, x);
-        y0 = next(&mut yi, y);
-        sum[0] += tmp * y1;
-        sum[1] += tmp * y2;
-        sum[2] += tmp * y3;
-        sum[3] += tmp * y0;
-        let tmp = next(&mut xi, x);
-        y1 = next(&mut yi, y);
-        sum[0] += tmp * y2;
-        sum[1] += tmp * y3;
-        sum[2] += tmp * y0;
-        sum[3] += tmp * y1;
-        let tmp = next(&mut xi, x);
-        y2 = next(&mut yi, y);
-        sum[0] += tmp * y3;
-        sum[1] += tmp * y0;
-        sum[2] += tmp * y1;
-        sum[3] += tmp * y2;
-        j += 4;
-    }
-    if j < len {
-        let tmp = next(&mut xi, x);
-        y3 = next(&mut yi, y);
-        sum[0] += tmp * y0;
-        sum[1] += tmp * y1;
-        sum[2] += tmp * y2;
-        sum[3] += tmp * y3;
-    }
-    if j + 1 < len {
-        let tmp = next(&mut xi, x);
-        y0 = next(&mut yi, y);
-        sum[0] += tmp * y1;
-        sum[1] += tmp * y2;
-        sum[2] += tmp * y3;
-        sum[3] += tmp * y0;
-    }
-    if j + 2 < len {
-        let tmp = next(&mut xi, x);
-        y1 = next(&mut yi, y);
-        sum[0] += tmp * y2;
-        sum[1] += tmp * y3;
-        sum[2] += tmp * y0;
-        sum[3] += tmp * y1;
-    }
-}
-
-/// The inner product of `x` and the start of `y`.
-#[inline(always)]
-pub(super) fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
-    let mut xy = 0.0f32;
-    for (&a, &b) in x.iter().zip(y) {
-        xy += a * b;
-    }
-    xy
-}
+pub(super) use wmedia_dsp::audio::dot as inner_prod;
+use wmedia_dsp::opus::{correlate_delays, fir5};
 
 /// The correlations of `x` with `y` at lags `0..LAGS`, each summed in order from the first.
 #[inline(always)]
 fn lags<const LAGS: usize>(x: &[f32], y: &[f32]) -> [f32; LAGS] {
-    let y = &y[..x.len() + LAGS - 1];
-    let mut sum = [0.0f32; LAGS];
-    for (&x, y) in x.iter().zip(y.array_windows::<LAGS>()) {
-        for (sum, &y) in sum.iter_mut().zip(y) {
-            *sum += x * y;
-        }
-    }
+    let mut sum = [0.; LAGS];
+    pitch_xcorr(x, y, &mut sum);
     sum
 }
 
@@ -133,49 +53,10 @@ fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize) -> [usize; 2] {
     best_pitch
 }
 
-/// Five-tap FIR filter in place, `x[i] + num[0] * x[i - 1] + ... + num[4] * x[i - 5]` over
-/// the input, which starts from silence.
-///
-/// Each output reads only the inputs before it, so filtering from the end leaves them
-/// in place and lets outputs vectorize, each summed in the order of libopus's.
-fn fir5(x: &mut [f32], num: &[f32; 5]) {
-    let filter = |input: f32, mem: [f32; 5]| {
-        let mut sum = input;
-        for (&n, &m) in num.iter().zip(&mem) {
-            sum += n * m;
-        }
-        sum
-    };
-    for i in (5..x.len()).rev() {
-        x[i] = filter(x[i], [x[i - 1], x[i - 2], x[i - 3], x[i - 4], x[i - 5]]);
-    }
-    // The silence before the input still adds its zero terms, which can flip a zero's sign.
-    for i in (0..x.len().min(5)).rev() {
-        let mem = std::array::from_fn(|k| if k < i { x[i - 1 - k] } else { 0.0 });
-        x[i] = filter(x[i], mem);
-    }
-}
-
 /// Downsample the channels of `x` by two into `x_lp`, mixed and whitened by a fourth order
 /// predictor with an added zero.
 pub(super) fn pitch_downsample(x: &[&[f32]], x_lp: &mut [f32]) {
-    const FACTOR: usize = 2;
-    const OFFSET: usize = FACTOR / 2;
-    let len = x_lp.len();
-    for i in 1..len {
-        x_lp[i] = 0.25 * x[0][FACTOR * i - OFFSET]
-            + 0.25 * x[0][FACTOR * i + OFFSET]
-            + 0.5 * x[0][FACTOR * i];
-    }
-    x_lp[0] = 0.25 * x[0][OFFSET] + 0.5 * x[0][0];
-    if let Some(x1) = x.get(1) {
-        for i in 1..len {
-            x_lp[i] += 0.25 * x1[FACTOR * i - OFFSET]
-                + 0.25 * x1[FACTOR * i + OFFSET]
-                + 0.5 * x1[FACTOR * i];
-        }
-        x_lp[0] += 0.25 * x1[OFFSET] + 0.5 * x1[0];
-    }
+    wmedia_dsp::opus::pitch_downsample(x, x_lp);
     let mut ac = [0.0f32; 5];
     lpc::autocorr(x_lp, &mut ac, None);
     // A noise floor of -40 dB.
@@ -372,30 +253,6 @@ pub(super) fn remove_doubling(
     }
     let period = (2 * t).saturating_add_signed(offset).max(min_period0);
     (period, pg)
-}
-
-/// Correlate the `n` samples of `x` from `base` with themselves delayed by each of `delays`,
-/// into `out`.
-///
-/// Six lanes divide the maximum 30 delays evenly. Each sum follows the same
-/// sample order as [`inner_prod`].
-fn correlate_delays(x: &[f32], base: usize, n: usize, delays: &[usize], out: &mut [f32]) {
-    const LANES: usize = 6;
-    let frame = &x[base..base + n];
-    for (delays, out) in delays.chunks(LANES).zip(out.chunks_mut(LANES)) {
-        // Spare lanes repeat the first delay, and their sums go unused.
-        let lanes: [&[f32]; LANES] = std::array::from_fn(|lane| {
-            let delay = delays.get(lane).copied().unwrap_or(delays[0]);
-            &x[base - delay..base - delay + n]
-        });
-        let mut sum = [0.0f32; LANES];
-        for (j, &f) in frame.iter().enumerate() {
-            for (sum, lane) in sum.iter_mut().zip(&lanes) {
-                *sum += f * lane[j];
-            }
-        }
-        out.copy_from_slice(&sum[..out.len()]);
-    }
 }
 
 #[cfg(test)]

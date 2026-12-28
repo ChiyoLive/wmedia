@@ -14,8 +14,8 @@ workspace = true
 all-features = true
 
 [features]
-aac_enc = ["dep:wmedia_dsp", "dep:wmedia_aac"]
-aac_dec = ["dep:wmedia_dsp", "dep:wmedia_aac"]
+aac_enc = ["wmedia_dsp/aac", "dep:wmedia_aac"]
+aac_dec = ["wmedia_dsp/aac", "dep:wmedia_aac"]
 # HE-AAC v1 and v2. Only has an effect together with aac_dec.
 he_aac_dec = []
 
@@ -30,7 +30,7 @@ required-features = ["aac_enc", "aac_dec"]
 [dependencies]
 wmedia_aac = { workspace = true, optional = true }
 wmedia_core.workspace = true
-wmedia_dsp = { workspace = true, optional = true, features = ["dct4"] }
+wmedia_dsp = { workspace = true, features = ["audio"] }
 
 [dev-dependencies]
 wmedia_format = { workspace = true, features = ["flv_mux", "mp4_mux"] }

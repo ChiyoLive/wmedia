@@ -4,9 +4,7 @@
 //! Copyright (c) 2006-2011 Skype Limited.
 
 use super::MAX_LPC_ORDER;
-use super::fixed::{
-    clz32, inverse32_varq, rshift_round, rshift_round64, sat16, smlabb, smmul, smulbb, smulww,
-};
+use super::fixed::{clz32, inverse32_varq, rshift_round, rshift_round64, sat16, smmul, smulww};
 
 /// `SILK_FIX_CONST(0.99975, 24)`.
 const A_LIMIT: i32 = 16_773_022;
@@ -75,27 +73,7 @@ fn inverse_pred_gain_qa(a: &mut [i32]) -> i32 {
     inv_gain_q30
 }
 
-/// Filter `input` by the prediction error filter `b_q12` into `out`, zeroing the first
-/// `b_q12.len()` outputs.
-pub(super) fn analysis_filter(out: &mut [i16], input: &[i16], b_q12: &[i16]) {
-    let order = b_q12.len();
-    debug_assert!(order >= 6 && order.is_multiple_of(2) && order <= input.len());
-    for ix in order..input.len() {
-        // Two wraps can cancel each other; only invalid streams wrap at all.
-        let mut out32_q12 = 0i32;
-        for (j, &b) in b_q12.iter().enumerate() {
-            let x = i32::from(input[ix - 1 - j]);
-            out32_q12 = if j == 0 {
-                smulbb(x, b.into())
-            } else {
-                smlabb(out32_q12, x, b.into())
-            };
-        }
-        let out32_q12 = (i32::from(input[ix]) << 12).wrapping_sub(out32_q12);
-        out[ix] = sat16(rshift_round(out32_q12, 12));
-    }
-    out[..order].fill(0);
-}
+pub(super) use wmedia_dsp::opus::analysis_filter;
 
 /// Convert `a_qin` (in Q`q_in`) to 16-bit Q12 coefficients, bandwidth expanding it so none
 /// wraps.

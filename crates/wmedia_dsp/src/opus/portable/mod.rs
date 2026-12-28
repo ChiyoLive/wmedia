@@ -1,3 +1,11 @@
+pub(super) mod bands;
+pub(super) mod fft;
+pub(super) mod fixed;
+pub(super) mod mdct;
+pub(super) mod pcm;
+pub(super) mod pitch;
+pub(super) mod silk;
+
 use fearless_simd::{Simd, SimdBase, f32x4, f32x8, f32x16};
 
 #[inline(always)]

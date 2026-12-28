@@ -34,83 +34,21 @@ pub(super) fn comb_filter(
     new: Filter,
     window: Option<&[f32; OVERLAP]>,
 ) {
-    let in_place = out.is_none();
-    let mut write = |buf: &mut [f32], i: usize, value: f32| match out.as_deref_mut() {
-        Some(out) => out[i] = value,
-        None => buf[at + i] = value,
-    };
-    if old.gain == 0.0 && new.gain == 0.0 {
-        if !in_place {
-            for i in 0..n {
-                let value = buf[at + i];
-                write(buf, i, value);
-            }
-        }
-        return;
-    }
-    // A zero gain comes with a zero period, which needs to be at least 2 to read real data.
     let t0 = old.period.max(COMBFILTER_MINPERIOD);
     let t1 = new.period.max(COMBFILTER_MINPERIOD);
-    let g00 = old.gain * COMB_GAINS[old.tapset][0];
-    let g01 = old.gain * COMB_GAINS[old.tapset][1];
-    let g02 = old.gain * COMB_GAINS[old.tapset][2];
-    let g10 = new.gain * COMB_GAINS[new.tapset][0];
-    let g11 = new.gain * COMB_GAINS[new.tapset][1];
-    let g12 = new.gain * COMB_GAINS[new.tapset][2];
-    let x = |buf: &[f32], i: usize, back: usize| buf[at + i - back];
-    let mut x1 = buf[at + 1 - t1];
-    let mut x2 = buf[at - t1];
-    let mut x3 = buf[at - t1 - 1];
-    let mut x4 = buf[at - t1 - 2];
-    // An unchanged filter needs no cross-fade.
-    let overlap = match window {
-        Some(_) if old.gain == new.gain && t0 == t1 && old.tapset == new.tapset => 0,
-        Some(_) => OVERLAP,
-        None => 0,
+    let bypass = old.gain == 0. && new.gain == 0.;
+    let unchanged = old.gain == new.gain && t0 == t1 && old.tapset == new.tapset;
+    let fade = match window {
+        Some(w) if !bypass && !unchanged => &w[..],
+        _ => &[],
     };
-    let mut i = 0;
-    if let Some(window) = window {
-        while i < overlap {
-            let x0 = buf[at + i + 2 - t1];
-            let f = window[i] * window[i];
-            let value = buf[at + i]
-                + (1.0 - f) * g00 * x(buf, i, t0)
-                + (1.0 - f) * g01 * (buf[at + i + 1 - t0] + x(buf, i, t0 + 1))
-                + (1.0 - f) * g02 * (buf[at + i + 2 - t0] + x(buf, i, t0 + 2))
-                + f * g10 * x2
-                + f * g11 * (x1 + x3)
-                + f * g12 * (x0 + x4);
-            write(buf, i, value);
-            x4 = x3;
-            x3 = x2;
-            x2 = x1;
-            x1 = x0;
-            i += 1;
-        }
+    let active = if new.gain == 0.0 { fade.len() } else { n };
+    if let Some(dst) = out.as_deref_mut() {
+        dst[active..n].copy_from_slice(&buf[at + active..at + n]);
     }
-    if new.gain == 0.0 {
-        if !in_place {
-            for i in overlap..n {
-                let value = buf[at + i];
-                write(buf, i, value);
-            }
-        }
+    if active == 0 {
         return;
     }
-
-    // The constant filter, which rereads its history from the current position.
-    let mut x4 = buf[at + i - t1 - 2];
-    let mut x3 = buf[at + i - t1 - 1];
-    let mut x2 = buf[at + i - t1];
-    let mut x1 = buf[at + i + 1 - t1];
-    while i < n {
-        let x0 = buf[at + i + 2 - t1];
-        let value = buf[at + i] + g10 * x2 + g11 * (x1 + x3) + g12 * (x0 + x4);
-        write(buf, i, value);
-        x4 = x3;
-        x3 = x2;
-        x2 = x1;
-        x1 = x0;
-        i += 1;
-    }
+    let gains = [old, new].map(|f| COMB_GAINS[f.tapset].map(|g| f.gain * g));
+    wmedia_dsp::opus::comb(buf, at, out, active, [t0, t1], gains, fade);
 }

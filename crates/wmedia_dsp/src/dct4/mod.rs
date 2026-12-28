@@ -7,5 +7,5 @@ mod x86;
 
 pub use dispatch::{Dct4, Rotations};
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests;
