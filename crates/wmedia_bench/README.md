@@ -25,7 +25,7 @@ Use the `bench` function above for the examples below. The runner verifies the s
 
 | Component | Input | Actions |
 |---|---|---|
-| `references` | `libopus`, `libvpx` or both by default | [`sync`, `status`](#manage-native-references) |
+| `references` | `libopus`, `libvpx`, `libyuv` or all by default | [`sync`, `status`](#manage-native-references) |
 | `file` | [Original files](#file-playback) from `av.file.csv` | `check`, `speed`, `report` |
 | `video scale` | [Generated 1080p patterns](#cpu-pixel-conversion) | `check`, `speed`, `report` |
 | `video enc h264` | Video from `av.enc.csv`, or H.264 streams for NVENC | `check`, `speed`, `quality`, `report`, [product runs and diagnostics](#compare-against-the-reference-encoders) |
@@ -88,9 +88,28 @@ bench video scale check --input rgba-i420 --input nv12-rgba --input i420-nv12 --
 bench video scale speed --input rgba-i420 --input nv12-rgba --input i420-nv12 --input nv12-i420
 ```
 
-Each input is one operation. The [generator](examples/scale_cpu.rs) fills visible rows with a fixed pattern and poisons padding. Use 1920×1080 BT.709 limited YUV and full-range RGBA. NV12 uses 2048-byte strides. Only `nv12-rgba` resizes, to 640×360. All paths write directly into independent buffers with zero intermediate image copies. Compare every output byte against the portable implementation and fail on any warm allocation. For independent color and filtering checks run the [public API tests](../wmedia_scale/tests/conversion.rs).
+The [generator](examples/scale_cpu.rs) uses 1920×1080 full-range RGBA and BT.709 limited YUV, NV12 strides of 2048 and no trailing padding on the last row. Each run checks padding and compares visible bytes with the independent run of the other wmedia backend. The default scalar comparison retains the v1 protocol. Wmedia must match exactly and have zero allocations in three warm calls. See the [public API tests](../wmedia_scale/tests/conversion.rs) for independent checks.
 
-One worker measures plan construction separately, warms the converter, counts allocations over three calls and times `--frames 30` conversions with reused buffers. The transient allocation count must stay zero. Workspace is the peak bytes allocated for plan tables, excluding input and output. Layout width reports available chroma pairs per instruction group. The two color paths use identical portable arithmetic on both sides. `speed` alternates the detected backend and scalar reference with the normal load check. Use `--save` on a clean commit and `bench video scale report` to compare histories, with no absolute fps requirement.
+For a native control and optional, bench-only Rust candidates, run the following from the workspace root. Omit both `--features scale-candidates` and `--candidates` for the libyuv pair alone.
+
+```sh
+bench references sync libyuv
+cargo build --release --locked -p wmedia_bench --example scale_cpu --features scale-candidates
+bench video scale check --reference libyuv --candidates --input rgba-i420 --input i420-half --input nv12-rgba --input i420-nv12 --input nv12-i420
+bench video scale speed --reference libyuv --candidates --rounds 6 --frames 60 --input rgba-i420 --input i420-half --input nv12-rgba --input i420-nv12 --input nv12-i420 --csv scale.csv
+bench video scale report --reference libyuv --candidates --results scale.csv
+```
+
+| Input | Native control | Rust candidate |
+|---|---|---|
+| `rgba-i420` | `ARGBToI420Matrix` with ABGR register order and H709 coefficients | `yuv` Balanced, discard alpha |
+| `i420-half` | Bilinear `I420Scale` to 960×540 | `pic-scale` Bilinear, reusable plane plans and scratch |
+| `nv12-rgba` | Bilinear `NV12Scale` to 640×360, then matrix conversion | `pic-scale` luma and UV plans followed by `yuv` Balanced |
+| `i420-nv12`, `nv12-i420` | Direct layout conversion, exact bytes required | None |
+
+The [private driver](tools/common/yuv_reference.cc) receives the same planes through pipes. Only the library calls are timed. Setup, IPC, warm-up, output checks and allocation counting are outside that interval. Each implementation runs on one thread. Two sides alternate and three rotate in groups of three under the load guard. Report the median of each metric and divide median throughput by libyuv throughput. The protocol includes the native build ID and candidate versions. Candidate runs have a separate history selection. `--csv` writes a new local file even from a working snapshot. `--save` still requires a clean commit.
+
+Rust workspace bytes are peak setup allocations excluding caller buffers. A dash means unmeasured, including native allocations. Errors are absolute differences in visible byte codes against wmedia scalar, including alpha. `check` validates the harness and reports candidate incompatibilities. A flat asymmetric color checks UV order independently of filtering. The stride probe compares identical RGBA input with and without last-row padding. `--require-target` on speed rejects a stride mismatch, warm Rust allocation, incompatible sampling, error above one code or any throughput below 90%. The two-stage preview changes chroma placement and intermediate rounding, so its timing is diagnostic only. A speed label alone never qualifies a dependency. See the [results and limitations](research/video/scale/README.md).
 
 ## Keep a history
 
@@ -126,6 +145,7 @@ The [project rules](../../DESIGN.md#2-license-and-intellectual-property-constrai
 
 | Component | What the speed comparison times |
 |---|---|
+| [CPU pixels](#cpu-pixel-conversion) | Pinned libyuv, with optional Rust candidates. Scalar checks remain available. |
 | [Opus](#follow-the-opus-codec) | Both direct libopus calls and FFmpeg's libopus codec thread. The wrapper may use a different library build. |
 | AAC-LC and optional HE-AAC decoding | FFmpeg's native AAC decoder thread. AAC-LC encoding uses FFmpeg's elapsed time with startup removed. |
 | [VP8 and VP9 software decoding](#follow-the-decoders) | Both direct libvpx calls and FFmpeg's built-in `vp8` or `vp9` decoder. |
@@ -137,18 +157,18 @@ Input preparation, probing, independent decoding and quality scoring can also re
 
 ## Manage native references
 
-Run setup on each measurement host. Use Python 3.14, a native C compiler, a POSIX shell, make and curl. Install NASM or Yasm for x86-64 libvpx. Use macOS 11 or later for libvpx and a native arm64 shell on Apple Silicon. On Windows use a MinGW-w64 environment with its shell and build tools on PATH. Set `CC` to a compiler executable if needed.
+Run setup on each measurement host. Use Python 3.14, a native C compiler, a POSIX shell, make and curl. Install NASM or Yasm for x86-64 libvpx. For libyuv use CMake 3.16+ and a C++17 compiler (optionally set `CXX`). Use macOS 11 or later for libvpx and a native arm64 shell on Apple Silicon. On Windows use a MinGW-w64 environment with its shell and build tools on PATH. Set `CC` to a compiler executable if needed.
 
 ```sh
-bench references sync                      # both libraries
+bench references sync                      # all three libraries
 bench references sync libvpx --jobs 4      # or just one
 bench references status                    # offline check
 bench references sync --archive-dir /path/to/archives
 ```
 
-The [manager](tools/common/references.py) pins [opus-1.6.1.tar.gz](https://www.opus-codec.org/release/stable/2026/01/14/libopus-1_6_1.html) and [libvpx-1.17.0.tar.gz](https://storage.googleapis.com/downloads.webmproject.org/releases/webm/libvpx-1.17.0.tar.gz) by SHA-256. It verifies a source before extraction, including when `--archive-dir` supplies both files offline. The default cache is `~/.cache/wmedia/references`. Use `WMEDIA_REFERENCE_DIR` for all commands, or `--root` on `references` only. The media cache is independent.
+The [manager](tools/common/references.py) pins [libyuv 1991](https://deb.debian.org/debian/pool/main/liby/libyuv/libyuv_0.0.1991.20261209.orig.tar.xz), [opus-1.6.1.tar.gz](https://www.opus-codec.org/release/stable/2026/01/14/libopus-1_6_1.html) and [libvpx-1.17.0.tar.gz](https://storage.googleapis.com/downloads.webmproject.org/releases/webm/libvpx-1.17.0.tar.gz) by SHA-256. It verifies a source before extraction, including when `--archive-dir` supplies the requested files offline. The default cache is `~/.cache/wmedia/references`. Use `WMEDIA_REFERENCE_DIR` for all commands, or `--root` on `references` only. The media cache is independent.
 
-Each host builds optimized native code with the upstream configure scripts. Setup checks for AVX2 on x86-64 or NEON on Arm and requires both decoders, threading and VP9 high bit depth in libvpx. The Opus example loads the verified shared library by absolute path. A separate program compiled with libvpx's own headers links its static library. Neither library enters the product or the Cargo dependency graph. Nothing is installed system-wide.
+Each host builds Opus and VPX with their configure scripts. For libyuv, CMake builds the static Release library without JPEG. `LIBYUV_UNLIMITED_BT709` keeps the blue coefficient at 135/64 instead of clipping it to 128/64. The standalone timer verifies AVX2 or NEON at build time and on the host. Setup checks for AVX2 on x86-64 or NEON on Arm and requires both decoders, threading and VP9 high bit depth in libvpx. The Opus example loads the verified shared library by absolute path. A separate program compiled with libvpx's own headers links its static library. None of the native libraries enter the product or the Cargo dependency graph. Nothing is installed system-wide.
 
 The build directory contains `build.json`, the configuration header, notices, a build log and the library or executable. The identity covers the source digest, OS, architecture, compiler, recipe, native driver, configuration and artifact digests. A repeat sync reuses a matching build. A failed build leaves the previous selection intact. `status` and `speed` check the selected files without downloading or compiling. After changing a pin, review the license and rebuild, recheck output and establish a fresh baseline. Keep the build metadata with the results.
 

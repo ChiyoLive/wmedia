@@ -10,6 +10,9 @@ publish = false
 workspace = true
 
 [dependencies]
+# Private experiments only. Keep threading and Rayon out of the candidates.
+yuv = { version = "=0.8.23", optional = true }
+pic-scale = { version = "=0.7.18", default-features = false, features = ["neon", "rdm", "sse", "avx"], optional = true }
 clap.workspace = true
 wmedia_aac.workspace = true
 wmedia_audio.workspace = true
@@ -28,6 +31,7 @@ allocation-counter = "0.8.1"
 wmedia_scale.workspace = true
 
 [features]
+scale-candidates = ["dep:yuv", "dep:pic-scale"]
 he-aac = ["wmedia_audio/he-aac", "wmedia_audio_file/he-aac"]
 residual-stats = ["wmedia_h264_enc/residual-stats"]
 rayon = ["wmedia_h264_dec/rayon", "wmedia_h264_enc/rayon", "wmedia_vpx_dec/rayon", "dep:rayon-core"]

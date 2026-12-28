@@ -10,6 +10,8 @@ The linked `results.csv` archives preserve the original measurements and their r
 
 The [integration report](../../wmedia/UNIVERSAL.md) covers the original development files, generated frame and sample checks, index costs, scalar and native layouts, and platform limits. Whole-process file timings are separate from the codec baselines.
 
+[CPU pixel comparisons](video/scale/README.md) cover libyuv, the two Rust candidates, sampling differences and stride handling.
+
 ## Dual speed baseline
 
 **44 of 120 points reached both controls.** With just FFmpeg, 101 would have passed. With just the native library, 51 would have passed. These are counts of individual configurations. Opus decoding accounts for 24 of 40 points per host, so totals should not be used to rank CPUs.

@@ -553,7 +553,7 @@ enc.request_idr();
 ### 8.1 `wmedia_scale`
 
 - [CPU 转换](crates/wmedia_scale/README.md)覆盖 YUV420P、NV12、BGRA、RGBA 互转，也能将 YUY2 和 YUVA420P 转为打包 RGB。支持 BT.601、BT.709 和 BT.2020 非恒定亮度矩阵，全范围和有限范围。双线性和双三次缩放均可借用平面并复用转换计划。摄像头的 YUY2 布局不进入硬件能力列表。
-- kernel 放在 `wmedia_dsp`。可以参考或依赖 `yuvutils-rs`（BSD-3-Clause OR Apache-2.0）、`fast_image_resize`（MIT OR Apache-2.0）。
+- 转换内核放在 `wmedia_dsp`。按 §3.2 评估 `yuv`、`pic-scale` 和 `fast_image_resize`。前两者只在[测试台实验](crates/wmedia_bench/research/video/scale/README.zh.md)中启用。libyuv 仅作为独立的原生对照。
 
 ### 8.2 `wmedia_audio`
 
@@ -605,7 +605,8 @@ enc.request_idr();
 | GStreamer 核心 | LGPL-2.1-or-later | — | **仅设计**：caps 协商、buffer pool、GPU 内存抽象 |
 | gst-plugins-rs / gstreamer-rs 绑定 | MPL-2.0 OR Apache-2.0 OR MIT（三选一） | 0.25.4 / 2026-09 | Rust 侧插件的写法；可选 Apache-2.0 授权使用 |
 | cros-codecs | BSD-3-Clause | 0.0.6 / 2025-06 | 硬件编解码后端的分层设计、H.264 解析器 |
-| yuvutils-rs | BSD-3-Clause OR Apache-2.0 | 0.8.3 / 2025-04 | SIMD YUV ↔ RGB 转换 |
+| pic-scale | BSD-3-Clause OR Apache-2.0 | 0.7.18 / 2026-12 | SIMD 缩放 |
+| yuv (yuvutils-rs) | BSD-3-Clause OR Apache-2.0 | 0.8.23 / 2026-12 | SIMD YUV ↔ RGB 转换 |
 | fast_image_resize | MIT OR Apache-2.0 | 6.2.0 / 2026-11 | SIMD 缩放 |
 | rubato | MIT OR Apache-2.0 | 5.1.1 / 2026-12 | 音频重采样 |
 | libxaac（Ittiam） | Apache-2.0 | 2026-10 | AAC-LC 数值表、心理声学、长短块切换、TNS；解码用的 SBR 和参数立体声 |

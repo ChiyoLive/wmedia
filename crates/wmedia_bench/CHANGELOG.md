@@ -4,6 +4,8 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## Unreleased
 
+- `references sync` and `status` include libyuv 1991 by default. Name individual libraries to limit setup. `video scale` gains `--reference libyuv`, `--candidates`, `--csv`, `--require-target` and `i420-half`. The v2 protocol keeps native comparisons separate from the existing scalar histories.
+
 - The AAC-LC file generator explicitly checks both settings of perceptual noise substitution, including seek repeatability and an empty edit.
 - Generated CBR and VBR MP3 checks now separate exact source length from files whose end edits span a packet boundary. Both cases retain exact frame counts.
 - File checks use the active PCM clock at each seek and verify late activation of SBR without overlapping output.

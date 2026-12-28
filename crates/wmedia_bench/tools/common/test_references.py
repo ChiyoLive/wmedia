@@ -88,6 +88,15 @@ class ReferenceTests(unittest.TestCase):
             (old[0].parent / "build.json").write_text(json.dumps(old[2] | {"compiler": tools.return_value}))
             self.assertRaisesRegex(ValueError, "metadata", references.resolve, "libopus", self.cache)
 
+    def test_libyuv_requires_native_simd_and_pins_the_driver(self):
+        for arch, feature in (("x86_64", "AVX2"), ("arm64", "NEON")):
+            with patch.object(references.platform, "machine", return_value=arch):
+                spec = references.recipe("libyuv")
+            self.assertEqual(spec["driver"], corpus.digest(references.YUV_DRIVER))
+            self.assertIn("-DCMAKE_CXX_FLAGS=-DLIBYUV_UNLIMITED_BT709", spec["options"])
+            self.assertEqual(references.features(spec, f"#define HAVE_{feature} 1"), ["HAVE_" + feature])
+            self.assertRaises(ValueError, references.features, spec, "")
+
     def test_missing_simd_or_high_bit_depth_is_rejected(self):
         for arch, kernel in (("arm64", "NEON"), ("x86_64", "AVX2")):
             spec = {"name": "libvpx", "arch": arch}

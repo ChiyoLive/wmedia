@@ -553,7 +553,7 @@ At the end the patch turns the many small media boxes into one, so that players 
 ### 8.1 `wmedia_scale`
 
 - [CPU conversion](crates/wmedia_scale/README.md) between YUV420P, NV12, BGRA and RGBA, plus YUY2 and YUVA420P input to packed RGB. Support BT.601, BT.709 and BT.2020 non-constant luminance in full and limited range. Both bilinear and bicubic resizing work with borrowed planes and reusable plans. The camera layout stays outside hardware capability lists.
-- Kernels live in `wmedia_dsp`. `yuvutils-rs` (BSD-3-Clause OR Apache-2.0) and `fast_image_resize` (MIT OR Apache-2.0) may be referenced or depended on.
+- Kernels live in `wmedia_dsp`. Evaluate `yuv`, `pic-scale` and `fast_image_resize` under §3.2. The first two are enabled only for [bench experiments](crates/wmedia_bench/research/video/scale/README.md). libyuv runs as a separate native control.
 
 ### 8.2 `wmedia_audio`
 
@@ -605,7 +605,8 @@ For file playback, [`wmedia_audio_file`](crates/wmedia_audio_file/README.md) acc
 | GStreamer core | LGPL-2.1-or-later | — | **Design only**: caps negotiation, buffer pools, GPU memory abstraction |
 | gst-plugins-rs / gstreamer-rs bindings | MPL-2.0 OR Apache-2.0 OR MIT (choice of one) | 0.25.4 / 2026-09 | How plugins are written on the Rust side; usable under Apache-2.0 |
 | cros-codecs | BSD-3-Clause | 0.0.6 / 2025-06 | Layered design of hardware codec backends, H.264 parser |
-| yuvutils-rs | BSD-3-Clause OR Apache-2.0 | 0.8.3 / 2025-04 | SIMD YUV ↔ RGB conversion |
+| pic-scale | BSD-3-Clause OR Apache-2.0 | 0.7.18 / 2026-12 | SIMD scaling |
+| yuv (yuvutils-rs) | BSD-3-Clause OR Apache-2.0 | 0.8.23 / 2026-12 | SIMD YUV ↔ RGB conversion |
 | fast_image_resize | MIT OR Apache-2.0 | 6.2.0 / 2026-11 | SIMD scaling |
 | rubato | MIT OR Apache-2.0 | 5.1.1 / 2026-12 | Audio resampling |
 | libxaac (Ittiam) | Apache-2.0 | 2026-10 | AAC-LC tables, psychoacoustics, block switching, TNS; SBR and parametric stereo for decoding |
