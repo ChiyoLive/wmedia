@@ -3,6 +3,7 @@
 //! Ported in part from libvpx 1.17.0: the files in `vp9/common` and
 //! `vp9/decoder`. See `LICENSE-libvpx`.
 mod context;
+mod decoder;
 mod filter;
 mod job;
 mod parse;
@@ -33,9 +34,14 @@ use wmedia_core::{
 };
 use wmedia_vp9::{Header, decode::Start};
 
+pub use decoder::{Vp9Decoder, Vp9DecoderConfig};
 pub(crate) use job::Picture;
 
 pub(crate) type Pipeline = wmedia_vp9::decode::Pipeline<Software>;
+
+/// Samples with kernels for the processor.
+pub(crate) trait Sample: crate::picture::Sample + wmedia_dsp::vp9::Sample {}
+impl<S: crate::picture::Sample + wmedia_dsp::vp9::Sample> Sample for S {}
 
 type Context = Arc<Promise<Probabilities>>;
 

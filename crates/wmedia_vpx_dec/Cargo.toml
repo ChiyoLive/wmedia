@@ -10,17 +10,26 @@ workspace = true
 
 [dependencies]
 wmedia_core.workspace = true
-wmedia_dsp.workspace = true
-wmedia_vp9.workspace = true
+wmedia_dsp = { workspace = true, optional = true }
+wmedia_vp9 = { workspace = true, optional = true }
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 rayon = ["dep:rayon-core", "wmedia_core/rayon"]
+vp8_dec = ["dep:wmedia_dsp", "wmedia_dsp/vp8"]
+vp9_dec = ["dep:wmedia_dsp", "wmedia_dsp/vp9", "dep:wmedia_vp9", "wmedia_vp9/decode"]
+
+[[test]]
+name = "decoder"
+required-features = ["vp8_dec", "vp9_dec"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon-core = { version = "1.13", optional = true }
 
 [dev-dependencies]
-wmedia_format.workspace = true
+wmedia_format = { workspace = true, features = ["mkv_demux"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rayon-core = "1.13"

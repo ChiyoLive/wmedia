@@ -683,7 +683,7 @@ impl Pipeline {
     pub fn take(
         &mut self,
         rate: &mut Controller,
-        #[cfg(feature = "residual-stats")] stats: &mut crate::PictureStats,
+        #[cfg(feature = "residual_stats")] stats: &mut crate::PictureStats,
     ) -> Result<Option<(Packet<Video>, u8)>, Error> {
         let mut adjusted = false;
         let mut changed = false;
@@ -719,7 +719,7 @@ impl Pipeline {
                 }
                 self.costs.observe(p, data.len(), skip, rate.has_peak());
             }
-            #[cfg(feature = "residual-stats")]
+            #[cfg(feature = "residual_stats")]
             {
                 *stats = crate::PictureStats {
                     bidirectional: matches!(job.kind, Slice::Bidirectional(_)),

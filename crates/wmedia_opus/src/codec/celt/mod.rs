@@ -11,7 +11,9 @@ mod bands;
 mod coder;
 mod comb;
 mod cwrs;
+#[cfg(feature = "opus_dec")]
 mod decoder;
+#[cfg(feature = "opus_enc")]
 mod encoder;
 mod energy;
 mod fft;
@@ -23,10 +25,15 @@ mod rate;
 mod tables;
 mod vq;
 
+#[cfg(feature = "opus_dec")]
 pub(super) use decoder::{Decoder, Frame};
+#[cfg(feature = "opus_enc")]
 pub(super) use encoder::{Analysis, Bitrate, Encoder, SilkInfo};
+#[cfg(feature = "opus_enc")]
 pub(super) use fft::{Cpx, fft};
+#[cfg(feature = "opus_enc")]
 pub(super) use math::exp2;
+#[cfg(feature = "opus_enc")]
 pub(super) use tables::FFT_STATES;
 pub(super) use tables::WINDOW;
 

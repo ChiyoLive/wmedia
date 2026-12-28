@@ -4,11 +4,15 @@
 mod access;
 pub mod avc;
 pub mod bits;
+#[cfg(feature = "entropy")]
 pub mod cabac;
+#[cfg(feature = "entropy")]
 pub mod cavlc;
+#[cfg(feature = "decode")]
 pub mod decode;
 mod level;
 pub mod nal;
+#[cfg(feature = "decode")]
 mod pictures;
 mod pps;
 mod scaling;
@@ -19,6 +23,7 @@ mod sps;
 
 pub use access::AccessUnits;
 pub use level::Vbv;
+#[cfg(feature = "decode")]
 pub use pictures::{Kept, Pictures, Reference, Started};
 pub use pps::{Pps, WeightedB};
 pub use scaling::{ScalingList, ScalingLists, ScalingMatrices};

@@ -27,4 +27,5 @@ impl TryFrom<u32> for SampleRate {
     }
 }
 
+#[cfg(feature = "opus_enc")]
 pub(super) use crate::{Bandwidth, Mode};

@@ -68,6 +68,7 @@ impl Header {
         matches!(self.kind, 8 | 9)
     }
 
+    #[cfg(feature = "decode")]
     /// Whether the order count of later pictures builds on this one.
     pub(crate) fn anchors_order(&self) -> bool {
         // Leading pictures and those that their temporal layer does not refer

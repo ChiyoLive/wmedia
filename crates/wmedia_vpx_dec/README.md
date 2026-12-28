@@ -2,6 +2,8 @@
 
 Pure Rust decoders for VP8 and VP9 with 4:2:0 chroma. VP8 has 8 bits per sample, VP9 8 or 10. A second stream can add [transparency](#transparency), as in WebM. Prediction, transforms and the loop filter have [vector kernels](../wmedia_dsp/README.md#vp8-and-vp9) for AVX2, NEON and the simd128 of WebAssembly, and portable implementations for everything else. With 10 bits they are compiled for these instruction sets, but not written for them.
 
+The features `vp8_dec` and `vp9_dec` compile one decoder each. Neither is on by default.
+
 VP9 with 12 bits or another chroma format returns `Error::Vp9` with the name of the feature.
 
 ```rust

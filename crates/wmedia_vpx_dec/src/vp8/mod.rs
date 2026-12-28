@@ -2,6 +2,7 @@
 //!
 //! Ported in part from libvpx 1.17.0: the files in `vp8/common` and
 //! `vp8/decoder`. See `LICENSE-libvpx`.
+mod decoder;
 mod header;
 mod intra;
 mod job;
@@ -16,6 +17,8 @@ use crate::{
     job::{Completion, Progress, Runner},
     picture::{Layout, Pool, share},
 };
+pub use decoder::{Vp8Decoder, Vp8DecoderConfig};
+
 use header::{Header, Persistent, Source, Tag};
 use job::{Decoding, Input, Map, Picture};
 use std::{num::NonZero, sync::Arc, time::Duration};

@@ -397,6 +397,9 @@ fn a_possible_implicit_extension_can_depend_on_the_first_audio_packet() {
             .into_iter()
             .find(|p| p.track == id)
             .unwrap();
-        assert_eq!(after.pts == first.pts, cfg!(feature = "he-aac"));
+        assert_eq!(
+            after.pts == first.pts,
+            cfg!(all(feature = "aac_dec", feature = "he_aac_dec"))
+        );
     }
 }

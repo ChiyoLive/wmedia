@@ -18,9 +18,9 @@ use rdo::Basis;
 mod rdo;
 mod skip;
 mod snapshot;
-#[cfg(feature = "residual-stats")]
+#[cfg(feature = "residual_stats")]
 mod stats;
-#[cfg(feature = "residual-stats")]
+#[cfg(feature = "residual_stats")]
 pub use stats::PictureStats;
 mod sub;
 mod transform8;
@@ -64,7 +64,7 @@ pub(super) enum Trial {
 
 #[derive(Default, Clone, Copy)]
 struct Meta {
-    #[cfg(feature = "residual-stats")]
+    #[cfg(feature = "residual_stats")]
     cavlc_bits: [u32; 2],
     qp: u8,
     pcm: bool,
@@ -224,9 +224,9 @@ pub(super) struct Picture {
     anchor_spans: [u8; 4],
     // Coarse P suggestions are never exposed as decoded motion.
     guides: Vec<Mv>,
-    #[cfg(feature = "residual-stats")]
+    #[cfg(feature = "residual_stats")]
     pub(super) residual_q8: [u64; 4],
-    #[cfg(feature = "residual-stats")]
+    #[cfg(feature = "residual_stats")]
     search_stats: stats::SearchStats,
     pub(crate) inter8_rate: u8,
     pub(crate) inter4_trellis: bool,
@@ -1091,9 +1091,9 @@ impl Picture {
             independent: false,
             high: false,
             mode_decision: false,
-            #[cfg(feature = "residual-stats")]
+            #[cfg(feature = "residual_stats")]
             residual_q8: [0; 4],
-            #[cfg(feature = "residual-stats")]
+            #[cfg(feature = "residual_stats")]
             search_stats: stats::SearchStats::default(),
             inter8_rate: 0,
             inter4_trellis: false,
@@ -1786,7 +1786,7 @@ impl Picture {
             run = 0;
         }
         if let Some(c) = &mut state {
-            #[cfg(feature = "residual-stats")]
+            #[cfg(feature = "residual_stats")]
             {
                 self.residual_q8 = c.residual_q8;
             }
@@ -2277,7 +2277,7 @@ impl Picture {
                 w.se(i32::from(delta));
             }
         }
-        #[cfg(feature = "residual-stats")]
+        #[cfg(feature = "residual_stats")]
         let start = state
             .as_deref()
             .map_or_else(|| w.bit_len() as u64, |c| c.position(w));
@@ -2349,7 +2349,7 @@ impl Picture {
                 }
             }
         }
-        #[cfg(feature = "residual-stats")]
+        #[cfg(feature = "residual_stats")]
         let chroma_start = state
             .as_deref()
             .map_or_else(|| w.bit_len() as u64, |c| c.position(w));
@@ -2379,7 +2379,7 @@ impl Picture {
                 )?;
             }
         }
-        #[cfg(feature = "residual-stats")]
+        #[cfg(feature = "residual_stats")]
         if let Some(c) = state {
             let category = if intra {
                 0

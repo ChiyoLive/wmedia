@@ -9,15 +9,26 @@ description = "Opt-in platform codec adapters. No global backend selection polic
 [lints]
 workspace = true
 
+[features]
+# One for each codec and interface. None is on by default.
+h264_nvenc = ["dep:wmedia_h264"]
+h264_dxva = ["dxva", "dep:wmedia_h264", "wmedia_h264/decode"]
+h265_dxva = ["dxva", "dep:wmedia_h265", "wmedia_h265/decode"]
+vp9_dxva = ["dxva", "dep:wmedia_vp9", "wmedia_vp9/decode"]
+av1_dxva = ["dxva", "dep:wmedia_av1", "wmedia_av1/decode"]
+# What the decoders share. The features above enable it.
+dxva = []
+
 [package.metadata.docs.rs]
+all-features = true
 default-target = "x86_64-pc-windows-msvc"
 
 [target.'cfg(windows)'.dependencies]
 wmedia_core.workspace = true
-wmedia_h264.workspace = true
-wmedia_h265.workspace = true
-wmedia_vp9.workspace = true
-wmedia_av1.workspace = true
+wmedia_h264 = { workspace = true, optional = true }
+wmedia_h265 = { workspace = true, optional = true }
+wmedia_vp9 = { workspace = true, optional = true }
+wmedia_av1 = { workspace = true, optional = true }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -33,6 +44,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
-wmedia_format.workspace = true
+wmedia_format = { workspace = true, features = ["mp4_demux", "mp4_mux"] }
+wmedia_h264 = { workspace = true, features = ["entropy"] }
 wmedia_h264_dec.workspace = true
 wmedia_h264_enc.workspace = true

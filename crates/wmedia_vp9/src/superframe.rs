@@ -1,5 +1,6 @@
 use crate::Error;
 
+#[cfg(feature = "decode")]
 /// Most pictures in a superframe.
 pub(crate) const MOST_FRAMES: usize = 8;
 

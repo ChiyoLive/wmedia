@@ -4,6 +4,8 @@ Opt-in platform codec adapters. No global backend selection policy.
 
 Available now, on 64-bit Windows: H.264 encoding with NVENC, and decoding of H.264, H.265 (HEVC), VP9 and AV1 through Direct3D 12 and Direct3D 11. On other targets the crate is empty. VideoToolbox and WebCodecs are planned.
 
+Each codec has a feature and none is on by default: `h264_nvenc`, `h264_dxva`, `h265_dxva`, `vp9_dxva` and `av1_dxva`. Without any of them the crate has only the devices and textures of Direct3D. `dxva::Gpu` and `dxva::Format` list only the enabled codecs.
+
 ## Direct3D
 
 `d3d` holds what all codecs on Windows share: the list of adapters, devices of both Direct3D versions and textures with their fence. The application opens a codec with its own device or with a new one from `Device::on_adapter`.
@@ -213,7 +215,7 @@ For RGB input the GPU converts to YUV as `config.vui.color` says, in matrix and 
 The structure layouts are compared with those that MSVC computes from NVIDIA's header. The structures of DXVA are compared in the same way. The tests on the GPU need an NVIDIA GPU and FFmpeg:
 
 ```sh
-cargo test -p wmedia_hw --release --lib -- --ignored --test-threads 2
+cargo test -p wmedia_hw --all-features --release --lib -- --ignored --test-threads 2
 ```
 
 The tests of the encoder have run on an RTX 3060 with driver 610.88, forcing each of the three interface versions. No older driver and no other GPU has been tried. That GPU has no 10-bit or 4:2:2 H.264, no monochrome coding, no hierarchical B references and no block statistics, so these settings are only checked for a correct refusal, or not at all.

@@ -76,10 +76,10 @@ fn main() -> Result<()> {
     match Cli::parse().direction {
         Direction::BuildInfo => {
             println!(
-                "{} rayon={} residual-stats={}",
+                "{} rayon={} residual_stats={}",
                 env!("WMEDIA_BUILD"),
                 cfg!(feature = "rayon"),
-                cfg!(feature = "residual-stats")
+                cfg!(feature = "residual_stats")
             );
             Ok(())
         }

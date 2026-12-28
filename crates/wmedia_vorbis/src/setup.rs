@@ -1,5 +1,5 @@
 //! Parse and validate setup references in stream order (Vorbis I §4.2).
-#![cfg_attr(not(feature = "decode"), allow(dead_code))]
+#![cfg_attr(not(feature = "vorbis_dec"), allow(dead_code))]
 use super::{
     Bits, Error, Identification, Modes, Result,
     book::{Book, Budget},

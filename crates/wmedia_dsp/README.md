@@ -2,9 +2,11 @@
 
 Kernels for media processing, each with a portable reference. There are modules for H.264 and for [VP8 and VP9](#vp8-and-vp9). The H.264 module provides 4×4 forward and inverse integer transforms, SATD, a 2×2 Hadamard transform for 4:2:0 chroma DC and strong and weak deblocking for a single edge line. Quantization policy belongs to the encoder.
 
+Each group of kernels has a feature: `h264`, `vp8`, `vp9`, `opus`, `dct4` and `pixel`. None is on by default. The codecs enable what they need.
+
 ## Opus pitch correlation
 
-The optional `opus` feature provides `opus::pitch_xcorr` for SILK and CELT pitch search, linear prediction and packet loss concealment. For each lag `k`, it takes the inner product of `x` and `y[k..k + x.len()]`. Unaligned slices need no padding.
+The `opus` feature provides `opus::pitch_xcorr` for SILK and CELT pitch search, linear prediction and packet loss concealment. For each lag `k`, it takes the inner product of `x` and `y[k..k + x.len()]`. Unaligned slices need no padding.
 
 [`fearless_simd`](https://github.com/linebender/fearless_simd) selects the instruction set at runtime on x86 and at build time on AArch64 and WebAssembly. Each lane accumulates one lag in sample order with separate multiplication and addition. Two vectors cover up to 32 lags per pass. With five lags, for example, the vectors cover lags 0 through 3 and 1 through 4. Their common sums agree bit for bit. `opus::pitch_xcorr_scalar` keeps the portable implementation available for comparisons and for builds without SIMD.
 
@@ -22,8 +24,8 @@ cargo bench --locked -p wmedia_dsp --features opus --bench opus
 The [row tests](tests/pixel.rs) generate separate offsets for Cb, Cr and interleaved chroma. Both paths must reproduce the expected bytes and leave every guard untouched. The [microbenchmarks](benches/pixel.rs) use 960 and 961 pairs to cover full vectors and a short tail. They also time the portable BT.709, bilinear and bicubic kernels separately. For complete frames use the [scale benchmark](../wmedia_bench/README.md#cpu-pixel-conversion).
 
 ```sh
-cargo test --locked --release -p wmedia_dsp --test pixel
-cargo bench --locked -p wmedia_dsp --bench pixel
+cargo test --locked --release -p wmedia_dsp --features pixel --test pixel
+cargo bench --locked -p wmedia_dsp --features pixel --bench pixel
 ```
 
 ## DCT-IV rotations
@@ -35,8 +37,8 @@ cargo bench --locked -p wmedia_dsp --bench pixel
 `pre` pairs even and reversed odd samples and rotates them into split arrays for the FFT. `post` rotates the FFT output, negates and reverses the imaginary part, and interleaves it with the real part. Both backends keep the order of the floating-point operations and avoid fused multiply-add.
 
 ```sh
-cargo test --locked -p wmedia_dsp --test dct4
-cargo bench --locked -p wmedia_dsp --bench dct4
+cargo test --locked -p wmedia_dsp --features dct4 --test dct4
+cargo bench --locked -p wmedia_dsp --features dct4 --bench dct4
 ```
 
 ## Motion prediction and search
@@ -113,7 +115,7 @@ The kernels are ported in part from libvpx. See [LICENSE-libvpx](LICENSE-libvpx)
 For native differential tests and per-kernel benchmarks, run these commands from the workspace.
 
 ```sh
-cargo test --locked -p wmedia_dsp
-cargo bench --locked -p wmedia_dsp --bench h264
-cargo bench --locked -p wmedia_dsp --bench vpx
+cargo test --locked -p wmedia_dsp --all-features
+cargo bench --locked -p wmedia_dsp --features h264 --bench h264
+cargo bench --locked -p wmedia_dsp --features vp8,vp9 --bench vpx
 ```

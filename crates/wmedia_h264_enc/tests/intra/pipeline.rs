@@ -638,7 +638,7 @@ fn a_speculative_qp_51_picture_can_retry_with_committed_credit() {
         let mut tiles = [96u8; 240];
         let mut rng = 42u32;
         let (mut count, mut credit, mut fraction) = (0, 16_000, 0);
-        #[cfg(feature = "residual-stats")]
+        #[cfg(feature = "residual_stats")]
         let mut retried = false;
         for i in 0..=30 {
             if i == 30 {
@@ -672,7 +672,7 @@ fn a_speculative_qp_51_picture_can_retry_with_committed_credit() {
             while let Output::Ready(packet) = enc.receive()? {
                 let bits = packet.data.len() * 8;
                 assert!(bits <= credit);
-                #[cfg(feature = "residual-stats")]
+                #[cfg(feature = "residual_stats")]
                 {
                     let stats = enc.picture_stats().unwrap();
                     retried |= stats.initial_qp == 51 && stats.retries == 1 && stats.skips > 0;
@@ -683,7 +683,7 @@ fn a_speculative_qp_51_picture_can_retry_with_committed_credit() {
                 count += 1;
             }
         }
-        #[cfg(feature = "residual-stats")]
+        #[cfg(feature = "residual_stats")]
         assert!(retried);
         Ok(count)
     };
@@ -779,7 +779,7 @@ fn a_disposable_live_b_can_retry_at_qp_51_with_both_lists() {
                 if i == 8 {
                     assert_eq!(packet.timing.pts, Some(7));
                     assert_eq!(e.last_qp(), Some(51));
-                    #[cfg(feature = "residual-stats")]
+                    #[cfg(feature = "residual_stats")]
                     {
                         let stats = e.picture_stats().unwrap();
                         assert!(stats.bidirectional && !stats.reference);
@@ -957,7 +957,7 @@ fn vbv_replay_reconstructs_children_from_the_accepted_reference() {
     let mut credit = 9000;
     let mut stream = Vec::new();
     let mut frames = vec![Vec::new(); 54];
-    #[cfg(feature = "residual-stats")]
+    #[cfg(feature = "residual_stats")]
     let mut retried = false;
     for n in 0..64 {
         if n < 54 {
@@ -975,7 +975,7 @@ fn vbv_replay_reconstructs_children_from_the_accepted_reference() {
         let t = (0..54)
             .find(|&i| packet.timing.pts == Some(pts(i)))
             .unwrap();
-        #[cfg(feature = "residual-stats")]
+        #[cfg(feature = "residual_stats")]
         {
             let stats = e.picture_stats().unwrap();
             retried |= stats.retries > 0 && stats.reference && !packet.flags.random_access;
@@ -989,7 +989,7 @@ fn vbv_replay_reconstructs_children_from_the_accepted_reference() {
         }
     }
     assert_eq!(e.in_flight(), 0);
-    #[cfg(feature = "residual-stats")]
+    #[cfg(feature = "residual_stats")]
     assert!(retried);
     compare_decode(stream, &frames.concat(), W as usize, H as usize, &[0], 54);
 }

@@ -8,32 +8,69 @@ description = "Scalar and SIMD kernels for codecs and pixel processing. No strea
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
+# Enabled by the crates that use the kernels. None is on by default.
+dct4 = []
+h264 = ["dep:wmedia_core"]
 opus = ["dep:fearless_simd"]
+pixel = []
+vp8 = []
+vp9 = []
 
 [dependencies]
 fearless_simd = { version = "=1.4.0", optional = true }
-wmedia_core.workspace = true
+wmedia_core = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 criterion = { version = "0.5.1", default-features = false, features = ["cargo_bench_support"] }
 proptest = { version = "=1.9.0", default-features = false, features = ["std"] }
 
+[[test]]
+name = "dct4"
+required-features = ["dct4"]
+
+[[test]]
+name = "motion"
+required-features = ["h264"]
+
+[[test]]
+name = "opus"
+required-features = ["opus"]
+
+[[test]]
+name = "pixel"
+required-features = ["pixel"]
+
+[[test]]
+name = "vp8"
+required-features = ["vp8"]
+
+[[test]]
+name = "vp9"
+required-features = ["vp9"]
+
 [[bench]]
 name = "h264"
 harness = false
+required-features = ["h264"]
 
 [[bench]]
 name = "pixel"
 harness = false
+required-features = ["pixel"]
 
 [[bench]]
 name = "dct4"
 harness = false
+required-features = ["dct4"]
 
 [[bench]]
 name = "vpx"
 harness = false
+required-features = ["vp8", "vp9"]
 
 [[bench]]
 name = "opus"

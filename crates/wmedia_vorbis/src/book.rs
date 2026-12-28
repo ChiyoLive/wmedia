@@ -1,5 +1,5 @@
 //! Variable length codewords and vector lookup (Vorbis I §3).
-#![cfg_attr(not(feature = "decode"), allow(dead_code))]
+#![cfg_attr(not(feature = "vorbis_dec"), allow(dead_code))]
 
 use super::{Bits, Error, Result, ilog};
 
@@ -116,7 +116,7 @@ impl Book {
         Ok(Self { dim, tree, lookup })
     }
 
-    #[cfg(feature = "decode")]
+    #[cfg(feature = "vorbis_dec")]
     pub fn symbol(&self, b: &mut Bits<'_>) -> Result<usize> {
         let mut node = 0;
         loop {
@@ -131,7 +131,7 @@ impl Book {
         }
     }
 
-    #[cfg(feature = "decode")]
+    #[cfg(feature = "vorbis_dec")]
     pub fn vector(&self, b: &mut Bits<'_>, mut put: impl FnMut(usize, f32)) -> Result<()> {
         let lookup = self.lookup.as_ref().ok_or(Error::Invalid)?;
         let mut sym = self.symbol(b)?;

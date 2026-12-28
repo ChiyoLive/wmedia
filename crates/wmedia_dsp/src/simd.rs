@@ -7,7 +7,10 @@
 #![allow(unsafe_code, unused_unsafe)]
 #![allow(dead_code)]
 
-use crate::{vp8::Vp8Fns, vp9::Vp9Fns};
+#[cfg(feature = "vp8")]
+use crate::vp8::Vp8Fns;
+#[cfg(feature = "vp9")]
+use crate::vp9::Vp9Fns;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod arm;
@@ -169,6 +172,7 @@ pub(crate) fn shuffle<V: Copy>(v: &mut [V], zip: impl Fn(V, V) -> [V; 2] + Copy,
 }
 
 /// VP8 kernels for this processor.
+#[cfg(feature = "vp8")]
 pub(crate) fn vp8() -> Option<&'static Vp8Fns> {
     #[cfg(any(
         target_arch = "x86_64",
@@ -182,6 +186,7 @@ pub(crate) fn vp8() -> Option<&'static Vp8Fns> {
 }
 
 /// VP9 kernels for this processor and 8 and 10 bits.
+#[cfg(feature = "vp9")]
 pub(crate) fn vp9() -> Option<(&'static Vp9Fns<u8>, &'static Vp9Fns<u16>)> {
     #[cfg(any(
         target_arch = "x86_64",

@@ -326,16 +326,21 @@ impl Index {
     /// stream can update those headers only once. The AAC decoder can also
     /// discover implicit SBR at core rates up to 24 kHz. In an HE build
     /// start such tracks from the beginning until we have a state snapshot.
+    #[cfg(all(feature = "aac_dec", feature = "he_aac_dec"))]
     pub(super) fn needs_history(&self) -> bool {
-        cfg!(feature = "he-aac")
-            && self.descriptions.iter().flatten().any(|track| {
-                let wmedia_core::AnyStream::Audio(s) = &track.stream else {
-                    return false;
-                };
-                s.codec.codec.0 == "aac"
-                    && wmedia_aac::AudioSpecificConfig::read(&s.codec.init_data)
-                        .is_ok_and(|c| c.sbr().is_some() || c.core_rate().get() <= 24_000)
-            })
+        self.descriptions.iter().flatten().any(|track| {
+            let wmedia_core::AnyStream::Audio(s) = &track.stream else {
+                return false;
+            };
+            s.codec.codec.0 == "aac"
+                && wmedia_aac::AudioSpecificConfig::read(&s.codec.init_data)
+                    .is_ok_and(|c| c.sbr().is_some() || c.core_rate().get() <= 24_000)
+        })
+    }
+
+    #[cfg(not(all(feature = "aac_dec", feature = "he_aac_dec")))]
+    pub(super) fn needs_history(&self) -> bool {
+        false
     }
 
     /// The first sample of sound that starts after a time.

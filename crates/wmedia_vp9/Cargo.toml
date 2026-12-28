@@ -8,6 +8,13 @@ description = "VP9 bitstream syntax, superframes and reference pictures. Decodin
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# Enabled by the crates that decode. Not needed to read headers.
+decode = []
+
 [dependencies]
 wmedia_core.workspace = true
 wmedia_h264.workspace = true

@@ -153,7 +153,7 @@ impl Filterbank {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "aac_enc"))]
 mod tests {
     use super::*;
     use crate::aac::enc::mdct::Mdct;

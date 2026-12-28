@@ -8,23 +8,85 @@ description = "Byte-oriented container interfaces and independent codec mappings
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
-# HE-AAC extension headers can be arbitrarily far apart in MP4.
-he-aac = []
+# One for each container and direction. None is on by default.
+mp4_demux = ["demux"]
+mkv_demux = ["demux"]
+flv_demux = ["demux"]
+mpeg_ts_demux = ["demux"]
+wave_demux = ["demux"]
+flac_demux = ["demux"]
+mp3_demux = ["demux"]
+ogg_demux = ["demux", "dep:wmedia_vorbis"]
+mp4_mux = ["mux"]
+flv_mux = ["mux"]
+# What the containers share. The features above enable it.
+demux = [
+    "dep:wmedia_aac",
+    "dep:wmedia_av1",
+    "dep:wmedia_h264",
+    "dep:wmedia_h265",
+    "dep:wmedia_opus",
+    "dep:wmedia_vp9",
+]
+mux = ["dep:wmedia_aac", "dep:wmedia_h264"]
+# Seek HE-AAC tracks for a decoder of that format. Its extension headers can be
+# arbitrarily far apart in MP4. Only has an effect together with aac_dec.
+aac_dec = []
+he_aac_dec = []
+
+[[test]]
+name = "demux_flv"
+required-features = ["flv_demux", "flv_mux"]
+
+[[test]]
+name = "demux_interop"
+required-features = ["mp4_demux", "mkv_demux", "flv_demux", "mpeg_ts_demux", "mp4_mux"]
+
+[[test]]
+name = "demux_mp4"
+required-features = ["mp4_demux", "mp4_mux"]
+
+[[test]]
+name = "demux_ts"
+required-features = ["mpeg_ts_demux"]
+
+[[test]]
+name = "interop"
+required-features = ["mp4_demux", "mp4_mux"]
+
+[[test]]
+name = "mp4_index"
+required-features = ["mp4_demux"]
+
+[[test]]
+name = "recording"
+required-features = ["mp4_demux", "mp4_mux", "flv_mux"]
+
+[[test]]
+name = "media"
+required-features = ["mp4_demux", "mkv_demux", "flv_demux", "mpeg_ts_demux", "mp4_mux", "flv_mux"]
+
+[[test]]
+name = "mp4"
+required-features = ["mp4_demux", "mp4_mux", "flv_mux"]
 
 [dependencies]
-wmedia_aac.workspace = true
-wmedia_av1.workspace = true
 wmedia_core.workspace = true
-wmedia_h264.workspace = true
-wmedia_h265.workspace = true
-# Read OpusHead and packet lengths without linking an encoder or decoder.
-wmedia_opus = { version = "0.1.0", path = "../wmedia_opus", default-features = false }
-wmedia_vorbis = { version = "0.1.0", path = "../wmedia_vorbis", default-features = false }
-wmedia_vp9.workspace = true
+# Only for headers and packet lengths, without an encoder or decoder.
+wmedia_aac = { workspace = true, optional = true }
+wmedia_av1 = { workspace = true, optional = true }
+wmedia_h264 = { workspace = true, optional = true }
+wmedia_h265 = { workspace = true, optional = true }
+wmedia_opus = { workspace = true, optional = true }
+wmedia_vorbis = { workspace = true, optional = true }
+wmedia_vp9 = { workspace = true, optional = true }
 
 [dev-dependencies]
 external_codec = { path = "../../tests/external_codec" }
-wmedia_audio.workspace = true
+wmedia_audio = { workspace = true, features = ["aac_enc", "aac_dec"] }
 wmedia_h264_dec.workspace = true
 wmedia_h264_enc.workspace = true

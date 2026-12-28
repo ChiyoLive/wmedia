@@ -331,7 +331,7 @@ impl Run {
                 .ok_or("duplicate or unknown output PTS")?;
             let latency = submitted.remove(index).unwrap().1.elapsed();
             let dts = packet.timing.dts.ok_or("missing DTS")?;
-            #[cfg(feature = "residual-stats")]
+            #[cfg(feature = "residual_stats")]
             if let Some([intra, small, large, chroma]) = encoder.residual_bits_q8() {
                 eprintln!("residual_q8,{t},{pts},{intra},{small},{large},{chroma}");
             }
@@ -358,7 +358,7 @@ impl Run {
                 write!(timings, ",{},{pending}", latency.as_nanos())?;
             }
             let qp = encoder.last_qp().ok_or("missing slice QP")?;
-            #[cfg(feature = "residual-stats")]
+            #[cfg(feature = "residual_stats")]
             {
                 let s = encoder.picture_stats().ok_or("missing diagnostics")?;
                 let kind = match (idr, s.bidirectional, s.reference) {

@@ -3,7 +3,7 @@
 //! Copyright (c) 2006-2011 Skype Limited.
 
 use super::MAX_FRAME_LENGTH;
-use super::channel::SignalType;
+use super::params::SignalType;
 use super::range;
 use super::tables::*;
 

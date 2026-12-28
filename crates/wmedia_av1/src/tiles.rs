@@ -1,5 +1,6 @@
 //! Tiles, clauses 5.9.15 and 5.11 of the specification.
 use crate::{Bits, Error, below};
+#[cfg(feature = "decode")]
 use std::ops::RangeInclusive;
 
 /// How a picture is divided into tiles.
@@ -83,6 +84,7 @@ impl Tiles {
         self.widths.len() * self.heights.len()
     }
 
+    #[cfg(feature = "decode")]
     /// Read a group of tiles. Returns their numbers and data.
     pub(crate) fn group<'a>(
         &self,
@@ -155,6 +157,7 @@ fn uneven(bits: &mut Bits<'_>, blocks: u32, most: u32) -> Result<Vec<u16>, Error
     Ok(sizes)
 }
 
+#[cfg(feature = "decode")]
 #[test]
 fn tiles_have_sizes_and_groups() {
     // 1920x1080 with blocks of 64 samples and two flags for more columns.

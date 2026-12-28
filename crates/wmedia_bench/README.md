@@ -48,7 +48,7 @@ Use the `bench` function above for the examples below. The runner verifies the s
 Use the [complete-file lock](datasets/README.md#complete-files) for content recognition, range reads and individual audio tracks. The `file_audio` example hosts the public reader and file decoder. Prepare inputs explicitly before a run.
 
 ```sh
-cargo build --release --locked -p wmedia_bench --example file_audio --features he-aac
+cargo build --release --locked -p wmedia_bench --example file_audio --features he_aac_dec
 python3 "$B/tools/common/files.py" sync --split dev
 bench file check --split dev --evidence target/file-check
 bench file check --media audio --codec flac --input hires-flac --window 262144
@@ -68,7 +68,7 @@ Run both feature configurations on the same revision. Use a fresh evidence direc
 ```sh
 cargo build --release --locked -p wmedia_bench --example file_audio
 cp target/release/examples/file_audio target/file_audio_lc
-cargo build --release --locked -p wmedia_bench --example file_audio --features he-aac
+cargo build --release --locked -p wmedia_bench --example file_audio --features he_aac_dec
 python3 "$B/tools/common/files.py" sync --file iso-ps --file iso-sbr
 python3 "$B/tools/file/interop.py" --lc-bin target/file_audio_lc --evidence target/file-interop
 ```
@@ -90,11 +90,11 @@ bench video scale speed --input rgba-i420 --input nv12-rgba --input i420-nv12 --
 
 The [generator](examples/scale_cpu.rs) uses 1920×1080 full-range RGBA and BT.709 limited YUV, NV12 strides of 2048 and no trailing padding on the last row. Each run checks padding and compares visible bytes with the independent run of the other wmedia backend. The default scalar comparison retains the v1 protocol. Wmedia must match exactly and have zero allocations in three warm calls. See the [public API tests](../wmedia_scale/tests/conversion.rs) for independent checks.
 
-For a native control and optional, bench-only Rust candidates, run the following from the workspace root. Omit both `--features scale-candidates` and `--candidates` for the libyuv pair alone.
+For a native control and optional, bench-only Rust candidates, run the following from the workspace root. Omit both `--features scale_candidates` and `--candidates` for the libyuv pair alone.
 
 ```sh
 bench references sync libyuv
-cargo build --release --locked -p wmedia_bench --example scale_cpu --features scale-candidates
+cargo build --release --locked -p wmedia_bench --example scale_cpu --features scale_candidates
 bench video scale check --reference libyuv --candidates --input rgba-i420 --input i420-half --input nv12-rgba --input i420-nv12 --input nv12-i420
 bench video scale speed --reference libyuv --candidates --rounds 6 --frames 60 --input rgba-i420 --input i420-half --input nv12-rgba --input i420-nv12 --input nv12-i420 --csv scale.csv
 bench video scale report --reference libyuv --candidates --results scale.csv
@@ -371,10 +371,10 @@ bench audio dec aac check --input al07_48
 bench audio dec aac speed --input al07_48
 ```
 
-Both full sets also include HE-AAC. Build with `he-aac` for these commands. The driver checks every selected input, including extensions.
+Both full sets also include HE-AAC. Build with `he_aac_dec` for these commands. The driver checks every selected input, including extensions.
 
 ```sh
-cargo build --release --locked -p wmedia_bench --features rayon,he-aac --bin wmedia_bench
+cargo build --release --locked -p wmedia_bench --features rayon,he_aac_dec --bin wmedia_bench
 python3 "$B/tools/common/streams.py" sync --codec aac
 bench audio dec aac check --set conformance
 bench audio dec aac speed --set speed --save

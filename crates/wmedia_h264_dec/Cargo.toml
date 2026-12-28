@@ -10,8 +10,8 @@ workspace = true
 
 [dependencies]
 wmedia_core.workspace = true
-wmedia_dsp.workspace = true
-wmedia_h264.workspace = true
+wmedia_dsp = { workspace = true, features = ["h264"] }
+wmedia_h264 = { workspace = true, features = ["decode", "entropy"] }
 
 [features]
 rayon = ["dep:rayon-core", "wmedia_core/rayon"]

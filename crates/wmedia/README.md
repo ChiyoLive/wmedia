@@ -1,13 +1,90 @@
 # wmedia
 
-Feature-gated facade for wmedia components. Enable only the components your application uses.
+Feature-gated facade for wmedia components.
 
-The default build re-exports `wmedia_core` as `wmedia::core`. Optional features match the module names. `rayon` lets every enabled codec run on a thread pool of the application. Some modules are still placeholders.
+wmedia has fine-grained features. By default it compiles no implementation of any codec or container, and each one has to be enabled explicitly. wmedia grants no license to any third-party patent. Make your own assessment, then enable the combination you need. See the [patent notice](../../README.md#license-and-intellectual-property).
 
-Enable `scale` for [CPU pixel conversion and resizing](../wmedia_scale/README.md). The [analysis example](examples/scale.rs) needs only this feature. The [encoding example](examples/scale_encode.rs) also uses `h264_enc`.
+```toml
+# Play AAC-LC and Opus from MP4 and Matroska files
+wmedia = { git = "https://github.com/ChiyoLive/wmedia", features = ["mp4_demux", "mkv_demux", "audio_file", "aac_dec", "opus_dec"] }
+```
 
-Enable `audio` for [AAC-LC encoding and decoding](../wmedia_audio/README.md). The optional `he-aac` feature enables `audio` and adds HE-AAC v1 and v2 decoding. The separate `aac` feature exposes stream descriptions only.
+## Features
 
-Enable `format` for [recording and container input](../wmedia_format/README.md). `wmedia::format::demux` reads MP4, fMP4, MOV, MKV, WebM, MPEG-TS, FLV, WAVE, native FLAC, MP3 and single-stream Ogg and delivers packets from `wmedia::core`. Enable a decoder separately when you need decoded frames or sound.
+A feature enables the module it needs, but never another codec or container. To play an MP3 file, enable `mp3_dec` and `mp3_demux`. Without a feature its code is not part of the build. Files and tracks that need it return an error or a reason that names the missing feature.
 
-Enable `audio_file` for [file playback](../wmedia_audio_file/README.md). This includes `format` and adds a synchronous decoder for selected audio samples. The [example](examples/audio_file.rs) lists tracks, seeks and replays audio. Add `he-aac` to decode SBR and parametric stereo. It also enables full history when seeking MP4 tracks which may use those tools.
+### Codecs in software
+
+| Feature | Compiles | Module |
+|---|---|---|
+| `h264_enc` | [H.264 encoder](../wmedia_h264_enc/README.md) | `h264_enc` |
+| `h264_dec` | [H.264 decoder](../wmedia_h264_dec/README.md) | `h264_dec` |
+| `vp8_dec` | [VP8 decoder](../wmedia_vpx_dec/README.md) | `vpx_dec` |
+| `vp9_dec` | [VP9 decoder](../wmedia_vpx_dec/README.md) | `vpx_dec` |
+| `aac_enc` | [AAC-LC encoder](../wmedia_audio/README.md) | `audio` |
+| `aac_dec` | [AAC-LC decoder](../wmedia_audio/README.md#decode-aac), also for `audio_file` | `audio` |
+| `he_aac_dec` | HE-AAC v1 and v2 for `aac_dec`. Has no effect without it | |
+| `opus_enc` | [Opus encoder](../wmedia_opus/README.md) | `opus` |
+| `opus_dec` | [Opus decoder](../wmedia_opus/README.md), also for `audio_file` | `opus` |
+| `mp3_dec` | MP3 decoder for [files](../wmedia_audio_file/README.md) | `audio_file` |
+| `flac_dec` | FLAC decoder for files | `audio_file` |
+| `vorbis_dec` | Vorbis decoder for files | `audio_file` |
+
+### Codecs of the GPU
+
+These exist on 64-bit Windows. On other targets they compile nothing. See [wmedia_hw](../wmedia_hw/README.md).
+
+| Feature | Compiles | Module |
+|---|---|---|
+| `h264_nvenc` | H.264 encoding with NVENC | `hw::nvenc` |
+| `h264_dxva` | H.264 decoding through Direct3D 12 and 11 | `hw::dxva` |
+| `h265_dxva` | H.265 decoding through Direct3D 12 and 11 | `hw::dxva` |
+| `vp9_dxva` | VP9 decoding through Direct3D 12 and 11 | `hw::dxva` |
+| `av1_dxva` | AV1 decoding through Direct3D 12 and 11 | `hw::dxva` |
+
+### Containers
+
+All of them are in the module `format`. See [wmedia_format](../wmedia_format/README.md).
+
+| Feature | Compiles |
+|---|---|
+| `mp4_demux` | Reader for MP4, fMP4 and MOV |
+| `mkv_demux` | Reader for MKV and WebM |
+| `flv_demux` | Reader for FLV |
+| `mpeg_ts_demux` | Reader for MPEG-TS |
+| `wave_demux` | Reader for WAVE |
+| `flac_demux` | Reader for native FLAC |
+| `mp3_demux` | Reader for MP3 files |
+| `ogg_demux` | Reader for Ogg with one Opus or Vorbis stream |
+| `mp4_mux` | Writer for MP4 and fMP4, and recovery of interrupted recordings |
+| `flv_mux` | Writer for FLV |
+
+### Shared parts
+
+These contain interfaces, stream descriptions and headers. None of them has an encoder, a decoder or a container alone.
+
+| Feature | Compiles |
+|---|---|
+| `h264`, `h265`, `vp9`, `av1`, `aac`, `opus` | Stream descriptions and headers of the codec |
+| `format` | What the containers share |
+| `audio` | The [stereo downmix](../wmedia_audio/README.md) and what the AAC codecs share |
+| `audio_file` | [Playback of an audio track](../wmedia_audio_file/README.md) with trimming and seeks. Decodes only PCM alone. Enables `format` |
+| `hw` | Devices and textures of Direct3D |
+| `scale` | [CPU pixel conversion and resizing](../wmedia_scale/README.md) |
+| `dsp` | [Kernels](../wmedia_dsp/README.md) of the enabled codecs |
+| `rayon` | Lets every enabled video codec in software run on a thread pool of the application |
+
+## Check a build
+
+Cargo joins the features that all dependencies ask for. This lists what an application really compiles:
+
+```sh
+cargo tree -e features -i wmedia
+```
+
+The [feature test](tests/features.rs) enables each feature alone and checks that no other codec or container comes with it.
+
+## Examples
+
+- [scale.rs](examples/scale.rs) converts and resizes pictures and needs only `scale`. [scale_encode.rs](examples/scale_encode.rs) also uses `h264_enc`.
+- [audio_file.rs](examples/audio_file.rs) lists tracks, seeks and replays audio. It needs `audio_file` and the containers and decoders of the file.

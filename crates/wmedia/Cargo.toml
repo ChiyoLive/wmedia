@@ -8,26 +8,79 @@ description = "Feature-gated facade for wmedia components. Enable only the compo
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
+# Nothing is on by default. Each codec implementation and each container has a
+# feature of its own, and none of them enables another one. See the README.
 default = []
-dsp = ["dep:wmedia_dsp"]
-h264 = ["dep:wmedia_h264"]
-h264_enc = ["dep:wmedia_h264_enc"]
-# Thread pools for every enabled codec that supports them
-rayon = ["wmedia_core/rayon", "wmedia_h264_enc?/rayon", "wmedia_h264_dec?/rayon", "wmedia_vpx_dec?/rayon"]
-h264_dec = ["dep:wmedia_h264_dec"]
-h265 = ["dep:wmedia_h265"]
-vp9 = ["dep:wmedia_vp9"]
-vpx_dec = ["dep:wmedia_vpx_dec"]
-av1 = ["dep:wmedia_av1"]
-format = ["dep:wmedia_format"]
-scale = ["dep:wmedia_scale"]
+
+# Shared interfaces, stream descriptions and headers, without any codec.
 aac = ["dep:wmedia_aac"]
 audio = ["dep:wmedia_audio"]
 audio_file = ["format", "dep:wmedia_audio_file"]
-he-aac = ["audio", "wmedia_audio/he-aac", "wmedia_audio_file?/he-aac", "wmedia_format?/he-aac"]
-opus = ["dep:wmedia_opus"]
+av1 = ["dep:wmedia_av1"]
+dsp = ["dep:wmedia_dsp"]
+format = ["dep:wmedia_format"]
+h264 = ["dep:wmedia_h264"]
+h265 = ["dep:wmedia_h265"]
 hw = ["dep:wmedia_hw"]
+opus = ["dep:wmedia_opus"]
+scale = ["dep:wmedia_scale"]
+vp9 = ["dep:wmedia_vp9"]
+
+# Codecs in software.
+aac_dec = [
+    "audio",
+    "wmedia_audio/aac_dec",
+    "wmedia_audio_file?/aac_dec",
+    "wmedia_format?/aac_dec",
+]
+aac_enc = ["audio", "wmedia_audio/aac_enc"]
+flac_dec = ["audio_file", "wmedia_audio_file/flac_dec"]
+h264_dec = ["dep:wmedia_h264_dec"]
+h264_enc = ["dep:wmedia_h264_enc"]
+mp3_dec = ["audio_file", "wmedia_audio_file/mp3_dec"]
+opus_dec = ["opus", "wmedia_opus/opus_dec", "wmedia_audio_file?/opus_dec"]
+opus_enc = ["opus", "wmedia_opus/opus_enc"]
+vorbis_dec = ["audio_file", "wmedia_audio_file/vorbis_dec"]
+vp8_dec = ["dep:wmedia_vpx_dec", "wmedia_vpx_dec/vp8_dec"]
+vp9_dec = ["dep:wmedia_vpx_dec", "wmedia_vpx_dec/vp9_dec"]
+
+# Codecs of the GPU.
+av1_dxva = ["hw", "wmedia_hw/av1_dxva"]
+h264_dxva = ["hw", "wmedia_hw/h264_dxva"]
+h264_nvenc = ["hw", "wmedia_hw/h264_nvenc"]
+h265_dxva = ["hw", "wmedia_hw/h265_dxva"]
+vp9_dxva = ["hw", "wmedia_hw/vp9_dxva"]
+
+# Containers.
+flac_demux = ["format", "wmedia_format/flac_demux"]
+flv_demux = ["format", "wmedia_format/flv_demux"]
+flv_mux = ["format", "wmedia_format/flv_mux"]
+mkv_demux = ["format", "wmedia_format/mkv_demux"]
+mp3_demux = ["format", "wmedia_format/mp3_demux"]
+mp4_demux = ["format", "wmedia_format/mp4_demux"]
+mp4_mux = ["format", "wmedia_format/mp4_mux"]
+mpeg_ts_demux = ["format", "wmedia_format/mpeg_ts_demux"]
+ogg_demux = ["format", "wmedia_format/ogg_demux"]
+wave_demux = ["format", "wmedia_format/wave_demux"]
+
+# These change other features and have no effect alone.
+# HE-AAC v1 and v2 for aac_dec
+he_aac_dec = [
+    "wmedia_audio?/he_aac_dec",
+    "wmedia_audio_file?/he_aac_dec",
+    "wmedia_format?/he_aac_dec",
+]
+# Thread pools for every enabled codec that supports them
+rayon = [
+    "wmedia_core/rayon",
+    "wmedia_h264_enc?/rayon",
+    "wmedia_h264_dec?/rayon",
+    "wmedia_vpx_dec?/rayon",
+]
 
 [dependencies]
 wmedia_core.workspace = true

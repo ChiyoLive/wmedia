@@ -1098,7 +1098,7 @@ fn intra_midpoint(
             panic!("missing picture")
         };
         assert_eq!(packet.timing.pts, Some(pts as i64));
-        #[cfg(feature = "residual-stats")]
+        #[cfg(feature = "residual_stats")]
         if pts == 1 {
             let stats = encoder.picture_stats().unwrap();
             assert!(stats.bidirectional && !stats.reference);

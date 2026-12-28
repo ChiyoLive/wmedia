@@ -9,5 +9,14 @@ description = "H.264 bitstream syntax, parameter sets and framing. Encoding and 
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# Enabled by the crates that decode. Not needed to read headers.
+decode = []
+# Entropy coding of slice data, for software encoders and decoders.
+entropy = []
+
 [dependencies]
 wmedia_core.workspace = true

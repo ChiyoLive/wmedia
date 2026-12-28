@@ -29,6 +29,7 @@ pub(crate) struct State {
 }
 
 impl State {
+    #[cfg(any(test, feature = "vp8_dec"))]
     pub fn new(data: &[u8]) -> Self {
         Bits::new(data).suspend()
     }
@@ -118,6 +119,7 @@ impl<'a> Bits<'a> {
     }
 
     /// A number and its sign.
+    #[cfg(feature = "vp8_dec")]
     pub fn signed(&mut self, bits: u32) -> i32 {
         let v = self.number(bits) as i32;
         if self.bit() { -v } else { v }

@@ -32,7 +32,7 @@ The [second example](../wmedia/examples/scale_encode.rs) supplies an explicit al
 cargo run --locked --release -p wmedia --features scale --example scale
 cargo run --locked --release -p wmedia --features scale,h264_enc --example scale_encode
 cargo test --locked --release -p wmedia_scale -- --nocapture
-cargo test --locked --release -p wmedia_dsp --lib pixel
+cargo test --locked --release -p wmedia_dsp --features pixel --lib pixel
 ```
 
 ## Layout and ownership

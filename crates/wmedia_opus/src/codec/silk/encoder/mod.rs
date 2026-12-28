@@ -18,9 +18,9 @@ mod pulses;
 mod stereo;
 mod vad;
 
-pub(in crate::codec) use super::channel::SignalType;
-use super::channel::{Coding, Indices};
 use super::fixed::{limit, lin2log, rshift_round, smlawb, smulbb};
+pub(in crate::codec) use super::params::SignalType;
+use super::params::{Coding, Indices};
 use super::resampler::Resampler;
 use super::tables::{LBRR_FLAGS_2_ICDF, LBRR_FLAGS_3_ICDF, QUANTIZATION_OFFSETS_Q10};
 use super::{Error, range};
@@ -49,7 +49,7 @@ const FIND_PITCH_LPC_WIN_MAX: usize = FIND_PITCH_LPC_WIN_MS * 16;
 const SHAPE_LPC_WIN_MAX: usize = 15 * 16;
 /// The voice activity detector's bands.
 const VAD_N_BANDS: usize = 4;
-use super::channel::N_LEVELS_QGAIN;
+use super::params::N_LEVELS_QGAIN;
 /// 20 ms of input history, the frame, and the shaping look-ahead.
 const X_BUF_LENGTH: usize = 2 * MAX_FRAME_LENGTH + LA_SHAPE_MAX;
 /// `SILK_FIX_CONST( SPEECH_ACTIVITY_DTX_THRES, 8 )`: the activity below which a frame is

@@ -8,13 +8,16 @@ description = "Opus stream descriptions, encoder and decoder."
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
-default = ["codec"]
-codec = ["dep:wmedia_dsp"]
+opus_enc = ["dep:wmedia_dsp"]
+opus_dec = ["dep:wmedia_dsp"]
 
 [[test]]
 name = "opus"
-required-features = ["codec"]
+required-features = ["opus_enc", "opus_dec"]
 
 [dependencies]
 wmedia_core.workspace = true

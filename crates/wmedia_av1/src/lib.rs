@@ -1,13 +1,14 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "decode")]
 pub mod decode;
 mod grain;
 mod header;
 mod motion;
 mod record;
 mod sequence;
-#[cfg(test)]
+#[cfg(all(test, feature = "decode"))]
 mod tests;
 mod tiles;
 mod unit;

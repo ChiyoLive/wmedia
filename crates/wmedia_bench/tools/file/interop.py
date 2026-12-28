@@ -355,7 +355,7 @@ class Suite:
             implicit = self.tmp / f"{name}.m4a"
             implicit.write_bytes(original.replace(asc, asc[:-3] + bytes(3)))
             require(hashes(implicit) == hashes(file), "implicit variant changed AAC packets")
-            self.fails(name + "-off", file, "enable he-aac", binary=self.args.lc_bin)
+            self.fails(name + "-off", file, "enable the he_aac_dec feature", binary=self.args.lc_bin)
             extra = (216125, 216126, 227095) if name == "iso-ps" else ()
             result, data = self.play(name, file, extra=extra)
             require(int(result["sequence"]["frames"]) == count and bench.formats(result["sequence"]) == layout,
