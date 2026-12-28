@@ -1,4 +1,5 @@
 use super::{Error, Filter, Video, dimensions};
+use fearless_simd::{Simd, f32x4 as F};
 use wmedia_dsp::pixel::{self, Cubic, Tap};
 
 pub(super) enum Grid {
@@ -60,16 +61,17 @@ impl Grid {
         }
     }
 
-    #[inline]
-    pub(super) fn sample<const N: usize>(
+    #[inline(always)]
+    pub(super) fn sample<S: Simd, const N: usize>(
         &self,
-        x: usize,
+        s: S,
+        x: [usize; 4],
         y: usize,
-        get: impl Fn(usize, usize) -> [f32; N],
-    ) -> [f32; N] {
+        get: impl Fn([usize; 4], usize) -> [F<S>; N],
+    ) -> [F<S>; N] {
         match self {
-            Self::Linear(h, v) => pixel::sample(h[x], v[y], get),
-            Self::Cubic(h, v) => pixel::cubic(h[x], v[y], get),
+            Self::Linear(h, v) => pixel::sample(s, x.map(|i| h[i]), v[y], get),
+            Self::Cubic(h, v) => pixel::cubic(s, x.map(|i| h[i]), v[y], get),
         }
     }
 }

@@ -1,15 +1,17 @@
 # wmedia_dsp
 
-Kernels for media processing, each with a portable reference. There are modules for H.264 and for [VP8 and VP9](#vp8-and-vp9). The H.264 module provides 4×4 forward and inverse integer transforms, SATD, a 2×2 Hadamard transform for 4:2:0 chroma DC and strong and weak deblocking for a single edge line. Quantization policy belongs to the encoder.
+Media kernels follow the [workspace DSP policy](../../DESIGN.md#dsp-policy-for-every-package). The Opus and pixel kernels share the library fallback across targets. The standalone scalar paths in the other modules are pending migration. There are modules for H.264 and for [VP8 and VP9](#vp8-and-vp9). The H.264 module provides 4×4 forward and inverse integer transforms, SATD, a 2×2 Hadamard transform for 4:2:0 chroma DC and strong and weak deblocking for a single edge line. Quantization policy belongs to the encoder.
+
+The [SIMD comparison](experiments/simd/README.md) measures handwritten intrinsics and `fearless_simd` for UV layout, DCT-IV rotations and Opus pitch correlation in an isolated workspace. The [H.264 encoding experiment](experiments/h264/README.md) compares a shared vector implementation with the existing AVX2 and NEON paths.
 
 ## Opus pitch correlation
 
 The optional `opus` feature provides `opus::pitch_xcorr` for SILK and CELT pitch search, linear prediction and packet loss concealment. For each lag `k`, it takes the inner product of `x` and `y[k..k + x.len()]`. Unaligned slices need no padding.
 
-[`fearless_simd`](https://github.com/linebender/fearless_simd) selects the instruction set at runtime on x86 and at build time on AArch64 and WebAssembly. Each lane accumulates one lag in sample order with separate multiplication and addition. Two vectors cover up to 32 lags per pass. With five lags, for example, the vectors cover lags 0 through 3 and 1 through 4. Their common sums agree bit for bit. `opus::pitch_xcorr_scalar` keeps the portable implementation available for comparisons and for builds without SIMD.
+[`fearless_simd`](https://github.com/linebender/fearless_simd) selects the instruction set at runtime on x86 and at build time on AArch64 and WebAssembly. Each lane accumulates one lag in sample order with separate multiplication and addition. Two vectors cover up to 32 lags per pass. With five lags, for example, the vectors cover lags 0 through 3 and 1 through 4. Their common sums agree bit for bit. One to three remaining lags use a local inner product in sample order. On machines without SIMD the same algorithm runs through the library fallback. The [pitch tests](tests/opus.rs) check the mathematical definition bit for bit. A unit test forces fallback for lengths around the vector boundaries.
 
 ```sh
-cargo test --locked -p wmedia_dsp --features opus --test opus
+cargo test --locked -p wmedia_dsp --features opus --lib --test opus
 cargo bench --locked -p wmedia_dsp --features opus --bench opus
 ```
 
@@ -17,13 +19,13 @@ cargo bench --locked -p wmedia_dsp --features opus --bench opus
 
 `Tap::linear` and `Cubic::new` prepare two or four taps at each sample position. The cubic kernel uses Catmull-Rom weights and repeats edge samples. `Matrix` supports BT.601, BT.709 and BT.2020 non-constant luminance.
 
-`pixel::Layout::detect()` packs and splits chroma rows in groups of 32 pairs on AVX2 or 16 on little-endian NEON. The remainder uses `Layout::scalar()`. Pass only visible bytes. Length mismatches return false before touching either output. The portable matrix and interpolation kernels use continuous byte values, with one quantization at the end. The [converter](../wmedia_scale/README.md) owns the geometry, border policy and sampling tables.
+Enable the `pixel` feature directly or through `wmedia_scale` or `wmedia/dsp`. `pixel::Layout::portable()` uses `fearless_simd` with blocks of 32 pairs on x86-64 and 16 elsewhere. `Layout::detect()` permits native specializations. Both finish short chroma rows and tails one pair at a time. Pass only visible bytes. Length mismatches return false before touching either output. The portable matrix and interpolation kernels use continuous byte values, with one quantization at the end. The [converter](../wmedia_scale/README.md) owns the geometry, border policy and sampling tables.
 
-The [row tests](tests/pixel.rs) generate separate offsets for Cb, Cr and interleaved chroma. Both paths must reproduce the expected bytes and leave every guard untouched. The [microbenchmarks](benches/pixel.rs) use 960 and 961 pairs to cover full vectors and a short tail. They also time the portable BT.709, bilinear and bicubic kernels separately. For complete frames use the [scale benchmark](../wmedia_bench/README.md#cpu-pixel-conversion).
+The [row tests](tests/pixel.rs) generate separate offsets for Cb, Cr and interleaved chroma. The detected, portable and forced fallback paths must reproduce the expected bytes and leave every guard untouched. The [microbenchmarks](benches/pixel.rs) use 960 and 961 pairs to cover full vectors and a short tail. They also time the portable BT.709, bilinear and bicubic kernels separately. For complete frames use the [scale benchmark](../wmedia_bench/README.md#cpu-pixel-conversion).
 
 ```sh
-cargo test --locked --release -p wmedia_dsp --test pixel
-cargo bench --locked -p wmedia_dsp --bench pixel
+cargo test --locked --release -p wmedia_dsp --features pixel --test pixel
+cargo bench --locked -p wmedia_dsp --features pixel --bench pixel
 ```
 
 ## DCT-IV rotations

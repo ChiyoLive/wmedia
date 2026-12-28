@@ -288,7 +288,7 @@ High 缓存会话可在 `b_frames` 为 3 时启用 `b_pyramid`。完整组按 P4
 
 ### 5.1 DSP kernel 与运行时分发（`wmedia_dsp`）
 
-P2.3 在[三类素材的采样](crates/wmedia_bench/research/video/enc/mac/kernels.md#which-kernels-matter)中发现，插值和像素读取占开启全部工具时编码采样的 62–80%。编码会话初始化时调用一次 `wmedia_dsp::h264::DspFns::detect()`。小端 AArch64 在支持 NEON 时选用加速实现，其余平台使用 `DspFns::scalar()`。标量表可单独调用，供逐位验证。
+P2.3 在[三类素材的采样](crates/wmedia_bench/research/video/enc/mac/kernels.md#which-kernels-matter)中发现，插值和像素读取占开启全部工具时编码采样的 62–80%。编码会话初始化时调用一次 `wmedia_dsp::h264::DspFns::detect()`。小端 AArch64 在支持 NEON 时选用加速实现，x86-64 可选 AVX2，其他情况使用 `DspFns::scalar()`。标量表可单独调用，供逐位验证。
 
 [首批 NEON 内核](crates/wmedia_bench/research/video/enc/mac/kernels.md#motion-search-and-prediction)处理 4×4 亮度预测和宽度为 16 的全采样、交错采样 SAD。亮度块左上各需 2 个像素、右下各需 3 个像素的滤波余量。余量不足时回退到标量实现，外部平面无须额外填充。对角插值保留第一遍的有符号 16 位结果，第二遍乘加扩展到 32 位，最后才舍入和裁剪。
 
@@ -307,18 +307,21 @@ kernel 清单（第一版）：
 - 去块滤波（亮度/色度，强/弱）
 - 帧内预测（各方向）
 - 方差计算（AQ）
-- 供 `wmedia_scale` 使用的[像素转换](crates/wmedia_dsp/README.md#cpu-pixel-conversion)。AVX2 和小端 NEON 加速 UV 布局变换。转色与滤波使用可移植代码，当前 WebAssembly 构建走标量路径。
+- 供 `wmedia_scale` 使用的[像素转换](crates/wmedia_dsp/README.md#cpu-pixel-conversion)。UV 布局、转色和滤波以 `fearless_simd` 为基础。
 - AAC 与 Vorbis 共用 [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations)。x86-64 上的 AVX2 每次旋转八个复数采样，其他 CPU 使用可移植实现。
-- SILK 和 CELT 共用的 [Opus 音高互相关](crates/wmedia_dsp/README.md#opus-pitch-correlation)。可选的 `opus` 特性通过 `fearless_simd` 选择指令集，并行计算多个延迟值。每个延迟值都保留标量实现的乘法和加法顺序。
+- SILK 和 CELT 共用的 [Opus 音高互相关](crates/wmedia_dsp/README.md#opus-pitch-correlation)。可选的 `opus` 特性通过 `fearless_simd` 选择指令集，并行计算多个延迟值。每个延迟值均按采样顺序分别乘、加，剩余一至三个延迟值用局部标量运算处理。
 
-每个 kernel 必须满足：
+#### 所有包统一使用的 DSP 规则
 
-1. 有一个**标量参考实现**，作为正确性的唯一标准。
-2. 有 AVX2（x86_64）、NEON（aarch64）和 simd128（wasm32）实现。可直接使用 `std::arch`，Opus 也可通过 `fearless_simd` 调用。
-3. 有 **proptest**：随机输入下 SIMD 实现与标量实现**逐位一致**。
-4. 有独立的 micro-benchmark（criterion）。
+适合向量化的 DSP 内核统一以 `fearless_simd` 为基础实现。它负责跨平台运算、无 SIMD 时的回退、平台特化的输出对照和内部性能基准。**不单独维护纯标量实现**，测试目录也不复制一套完整算法。标量和向量代码都可能写错算法。另写一套标量代码不能证明正确性，还要重复维护库已经提供的回退机制。
 
-先全部用 intrinsics。只有 profile 证明必要时，才对个别 kernel 使用 `asm!`。不使用 `portable_simd`（需要 nightly）。
+短输入、不足一个向量的尾部、特殊边界以及存在串行依赖的计算，使用标量代码更简单或更快时可直接使用。这些局部路径属于同一个内核。测试应覆盖每种向量宽度的分界点，分组方式不应改变结果。
+
+1. **独立验证基础实现。** 根据公开标准、官方向量、独立推导的预期值和性质测试验证结果。标准未规定的舍入、边界和采样行为由包的契约确定。覆盖无 SIMD 回退、短输入、尾部、非对齐、裁剪、行跨度和缓冲区边界。不要把待测输出直接作为预期值。
+2. **按平台验证特化。** 在 x86-64、AArch64（含 Apple M 系列）和 wasm32 上验证各自支持的后端。特化实现必须通过同一套测试，并在随机和边界输入上与基础实现逐位一致。对外部参考允许的误差不能用于放宽内部一致性。优先使用 `std::arch`，仅在性能分析证明必要时使用 `asm!`。不用要求 nightly 的 `portable_simd`。
+3. **用性能决定是否保留特化。** 每个内核提供 Criterion 微基准。同机同配置交替测量，并复核端到端表现。以基础实现的中位耗时为分母，特化不能出现可重复的减速。节省不超过 3% 时优先保留维护成本较低的基础实现，超过 3% 至 5% 时复测并评估热点占比和端到端收益，超过 5% 时优先保留有收益的特化。外部验收独立执行，仍须逐点达到适用行业对照吞吐量的 90% 和各产品的质量要求。
+
+先迁移 Opus 互相关与 Scale。H.264 的标量表和其他包尚存的独立标量内核都必须后续迁移，保留达标的特化路径。历史实现没有永久例外。
 
 ### 5.2 内存布局
 
@@ -331,7 +334,7 @@ kernel 清单（第一版）：
 - 安全入口必须检查范围、stride、运算溢出及向量读取边界，或接收已验证的视图。使用 `get_unchecked` 必须证明所有构建下的边界条件，`debug_assert!` 仅作辅助。
 - `unsafe` 集中在 `wmedia_dsp` 和少数编解码器内部模块，每个 `unsafe` 块必须附 `// SAFETY:` 注释。
 - 依赖库（§3.2）自带的 SIMD 和 `unsafe` 不受上一条限制，用一致性测试和损坏数据测试把关。
-- CI 中用 Miri 跑标量路径，用 fuzz（cargo-fuzz）跑解码器和解封装器。
+- 用 Miri 检查可移植回退路径和标量尾部，用 fuzz（cargo-fuzz）跑解码器和解封装器。
 
 ### 5.4 线程模型
 
@@ -618,7 +621,7 @@ enc.request_idr();
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM 解封装 |
 | nv-codec-headers | MIT（见各头文件） | 13.1.15.0 / 2026-12 | NVENC 接口定义，翻译成 Rust |
 | [kodecs-opus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 0.3.1 | 移植到 `wmedia_opus` 的 Rust 标量算法和表格 |
-| [fearless_simd](https://github.com/linebender/fearless_simd) | Apache-2.0 OR MIT | 1.4.0 | 按 Apache-2.0 使用，为 Opus 音高互相关提供 SIMD 分发和向量运算 |
+| [fearless_simd](https://github.com/linebender/fearless_simd) | Apache-2.0 OR MIT | 1.4.0 | 按 Apache-2.0 使用，为 DSP 内核提供跨平台向量运算与回退 |
 | libopus（xiph/opus） | BSD-3-Clause | 1.6.1 | Opus 算法和编解码控制的参考源码，另用于互通、速度和音质对照 |
 | `openh264` crate（openh264 绑定） | BSD-2-Clause | 0.9.10 / 2026-11 | 可选 benchmark 对照 |
 | bytes | MIT | 1.12.2 / 2026-11 | `Packet` 的数据载体 |
@@ -719,6 +722,6 @@ P1 轻量审查确认正确性、架构边界与已知风险。保留 P1 作为�
 
 - Rust edition 2024，MSRV 在第一次发布时确定。[rust-toolchain.toml](rust-toolchain.toml) 为开发和 CI 固定一个稳定的次版本。
 - 命名：crate、模块、文件一律用下划线（`wmedia_h264_enc`）。
-- CI 骨架运行原生 release 测试、wasm 编译、clippy、rustfmt、rustdoc 和 cargo-deny 许可证检查。随实现加入 Miri 标量路径、定期 cargo-fuzz 和浏览器运行测试。
+- CI 骨架运行原生 release 测试、wasm 编译、clippy、rustfmt、rustdoc 和 cargo-deny 许可证检查。随实现加入 Miri 对回退路径和标量尾部的检查、定期 cargo-fuzz 和浏览器运行测试。
 - 性能回归：`wmedia_bench` 在固定机器上运行，PR 中报告 fps 与 BD-rate 变化。解码器和编码器报告相对 FFmpeg 的速度，软件编码器还报告同画质下的码率，并保留每次记录。
 - 文档：每个公开 API 需要 rustdoc；每个 crate 的 README 写明范围与非目标。

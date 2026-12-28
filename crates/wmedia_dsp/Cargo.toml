@@ -10,12 +10,14 @@ workspace = true
 
 [features]
 opus = ["dep:fearless_simd"]
+pixel = ["dep:fearless_simd"]
 
 [dependencies]
-fearless_simd = { version = "=1.4.0", optional = true }
+fearless_simd = { workspace = true, optional = true }
 wmedia_core.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+fearless_simd = { workspace = true, features = ["force_support_fallback"] }
 criterion = { version = "0.5.1", default-features = false, features = ["cargo_bench_support"] }
 proptest = { version = "=1.9.0", default-features = false, features = ["std"] }
 
@@ -25,6 +27,7 @@ harness = false
 
 [[bench]]
 name = "pixel"
+required-features = ["pixel"]
 harness = false
 
 [[bench]]

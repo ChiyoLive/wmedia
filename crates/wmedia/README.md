@@ -4,6 +4,8 @@ Feature-gated facade for wmedia components. Enable only the components your appl
 
 The default build re-exports `wmedia_core` as `wmedia::core`. Optional features match the module names. `rayon` lets every enabled codec run on a thread pool of the application. Some modules are still placeholders.
 
+Enable `dsp` to expose DSP kernels, including the `pixel` feature.
+
 Enable `scale` for [CPU pixel conversion and resizing](../wmedia_scale/README.md). The [analysis example](examples/scale.rs) needs only this feature. The [encoding example](examples/scale_encode.rs) also uses `h264_enc`.
 
 Enable `audio` for [AAC-LC encoding and decoding](../wmedia_audio/README.md). The optional `he-aac` feature enables `audio` and adds HE-AAC v1 and v2 decoding. The separate `aac` feature exposes stream descriptions only.

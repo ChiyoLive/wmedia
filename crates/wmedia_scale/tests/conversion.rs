@@ -644,3 +644,30 @@ fn s7_bicubic_matches_double_precision_piecewise_kernel() {
     }
     report("bicubic", &errors);
 }
+
+#[test]
+fn half_scale_rounds_once_across_blocks_and_tails() {
+    for width in [2, 14, 16, 18, 30, 32, 34, 66] {
+        let src = Image::new(size(2 * width, 12), I);
+        let dst = Image::new(size(width, 6), I);
+        let mut input = planes(src);
+        for (n, plane) in input.iter_mut().enumerate() {
+            for (k, byte) in plane.iter_mut().enumerate() {
+                *byte = (k * 47 + n * 59 + k / 7) as u8;
+            }
+        }
+        let plan = Plan::new(src, dst, Options::default()).unwrap();
+        let output = apply(&plan, &borrow(src, &input));
+        for (n, plane) in output.iter().enumerate() {
+            let row = src.format.shape(src.size, n).unwrap().0;
+            for (k, &value) in plane.iter().enumerate() {
+                let at = k / (row / 2) * row * 2 + k % (row / 2) * 2;
+                let total: u16 = [0, 1, row, row + 1]
+                    .map(|d| u16::from(input[n][at + d]))
+                    .iter()
+                    .sum();
+                assert_eq!(value, ((total + 2) / 4) as u8);
+            }
+        }
+    }
+}

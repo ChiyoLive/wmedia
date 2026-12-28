@@ -2,6 +2,38 @@
 
 English | [简体中文](README.zh.md)
 
+## Portable SIMD implementation
+
+Working snapshot based on `7be16dc`. EPYC and Axion on GCP Linux followed by M1. Rust 1.100.1 release, one thread, warm 1080p buffers and the host load guard. Six rounds rotated the previous build, this build and libyuv 1991. Times are medians per frame, 300 frames per round for layout changes and 12 for the other operations. The last column gives throughput relative to libyuv in a separate [bench](../../../README.md#cpu-pixel-conversion) run of six rounds of 300 frames each.
+
+| CPU | Operation | Previous µs | Current µs | Time change | Repeat vs libyuv |
+|---|---|---:|---:|---:|---:|
+| EPYC | `i420-nv12` | 82.77 | 81.71 | -1.3% | 98.2% |
+| Axion | `i420-nv12` | 120.95 | 117.0 | -3.3% | 96.6% |
+| M1 | `i420-nv12` | 81.34 | 80.6 | -0.9% | 105.3% |
+| EPYC | `nv12-i420` | 84.91 | 83.62 | -1.5% | 94.2% |
+| Axion | `nv12-i420` | 88.27 | 78.03 | -11.6% | 91.8% |
+| M1 | `nv12-i420` | 89.71 | 92.52 | 3.1% | 110.4% |
+| EPYC | `rgba-i420` | 16730.66 | 9007.82 | -46.2% | — |
+| Axion | `rgba-i420` | 11642.4 | 5723.53 | -50.8% | — |
+| M1 | `rgba-i420` | 9002.12 | 4744.1 | -47.3% | — |
+| EPYC | `i420-half` | 4732.79 | 74.25 | -98.4% | 95.5% |
+| Axion | `i420-half` | 3187.11 | 68.16 | -97.9% | 79.7% |
+| M1 | `i420-half` | 2825.88 | 47.32 | -98.3% | 106.9% |
+| EPYC | `nv12-rgba` | 5238.87 | 3259.99 | -37.8% | — |
+| Axion | `nv12-rgba` | 3935.86 | 2401.01 | -39.0% | — |
+| M1 | `nv12-rgba` | 3158.75 | 2145.25 | -32.1% | — |
+
+For exact bilinear halving with even output dimensions, sum each 2×2 cell and round once. This also removes general filter addressing, so SIMD alone cannot explain the gain. Axion still misses 90% in the repeat. The general floating-point RGBA to I420 path remains far behind libyuv. The two sampling orders for `nv12-rgba` differ, so compare only the two wmedia builds.
+
+Keep AVX2 interleaving on x86-64. On EPYC, Criterion estimated 29.01 ns for the portable kernel and 27.26 ns for AVX2 at 960 pairs per row, then 28.25 and 27.99 ns at 961 pairs. The frame effect is small. Splitting on both architectures and interleaving on ARM use the library implementation.
+
+Each host compared 4,920 conversions against the earlier build with the same seed. Cases included 11 dimensions, odd edges, padded rows with an unpadded last row, two filters, three color settings, YUVA and YUY2. All 34,723,908 output bytes per host including padding matched. Independent color, sampling and boundary tests check the rules. All five bench cases recorded zero maximum error against the portable implementation and zero allocations per conversion.
+
+On M1 the first NV12 split comparison cost 3.1% more. A separate 12-round rotation took 102.37 µs before and 104.07 µs after (+1.7%). The second measurement fell within the 3% band. Keep the common path and track this direction separately from packing.
+
+## Earlier third-party comparison
+
 **Keep the existing product converter.** The strongest candidate, `yuv` 0.8.23, was 42× faster than wmedia on EPYC for RGBA to I420. Only EPYC reached 90% of libyuv throughput. The same input with a shorter final row exposed a separate correctness problem. `pic-scale` 0.7.18 uses a different sampling rule for reductions. Both remain behind the private bench feature.
 
 ## Native measurements

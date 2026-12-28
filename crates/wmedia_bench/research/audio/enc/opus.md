@@ -1,5 +1,17 @@
 # Opus encoder next to libopus
 
+## Portable pitch correlation recheck
+
+Working snapshot based on `7be16dc`, after removing the separate scalar implementation. The kernel still accumulates one to three remaining lags directly. The [DSP tests](../../../../wmedia_dsp/tests/opus.rs) check sample order, rounding and short buffers. The codec tests passed on all three hosts.
+
+Three rounds per input with the stereo settings below. The two columns for each instrument compare wmedia throughput with direct libopus and the FFmpeg codec thread. All six points reached 90% of both. The game clips were outside this recheck, so keep the four-input baseline separate.
+
+| CPU | Triangle vs libopus | Triangle vs FFmpeg | Harpsichord vs libopus | Harpsichord vs FFmpeg |
+|---|---:|---:|---:|---:|
+| EPYC | 97.05% | 105.29% | 98.02% | 108.00% |
+| Axion | 121.44% | 131.90% | 123.25% | 130.57% |
+| M1 | 107.60% | 117.95% | 104.05% | 114.15% |
+
 ## Dual speed baseline
 
 The [baseline](../../README.md#dual-speed-baseline) separates the two instruments and the two game clips used in the [earlier study](#low-delay-stereo-on-three-cpus). A fast clip can otherwise hide a slow one. The locked inputs are `triangle-roll` and `harpsichord`. The two local WAV files are the same first 30 seconds of `openarena-aac-48k` and `minetest-aac-44k` decoded for the [AAC-LC measurements](aac.md#stereo-speed-on-three-cpus). The game audio had already been compressed, so we use it only for speed.

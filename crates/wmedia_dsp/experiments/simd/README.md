@@ -1,0 +1,104 @@
+# Handwritten SIMD and fearless_simd 1.4.0
+
+This experiment uses the DSP kernels at `7be16dc`. Run it from the repository root on Linux x86-64-v3 (AVX2 selected by the library) or little-endian Linux or macOS AArch64 with NEON. It rejects other instruction sets. Use the pinned Rust toolchain and Python 3.11 or newer.
+
+```sh
+# The archived driver patches the pre-migration DSP interfaces.
+snapshot=$(mktemp -d)
+git archive 7be16dc | tar -x -C "$snapshot"
+mkdir -p "$snapshot/crates/wmedia_dsp/experiments"
+cp -R crates/wmedia_dsp/experiments/simd "$snapshot/crates/wmedia_dsp/experiments/"
+(cd "$snapshot" && python3 -u crates/wmedia_dsp/experiments/simd/run.py)
+```
+
+Each invocation creates a directory under `target/simd-comparison`. Keep its path from the first line. The driver copies the workspace into that directory and changes only the copy. It exposes the existing AVX2 and NEON functions to the experiment, connects the chosen kernels to the converter, DCT-IV plan and Opus sessions, and builds with the workspace release profile and locked package versions. Check the source substitutions when rebasing. No product feature enables this experiment.
+
+To read the result again, pass the paths to `kernels.csv` and `sessions.csv` as arguments to the same command. Each line reports the median time in ns for portable Rust, handwritten SIMD and the library, followed by the median paired time change, its interquartile range and, for kernels, the paired change with a fixed instruction set. Inspect `load.csv` for retries. The [load guard](../../../wmedia_bench/tools/common/cpu_load.py) accepts a group based on CPU load alone. Raw trials and binaries stay outside Git.
+
+## Recommendation
+
+Keep the existing Opus library path. Evaluate DCT-IV on ARM as a separate candidate and keep the handwritten AVX2 post-rotation. UV performance depends on direction, row length and CPU. Require a full-frame comparison against the unmodified converter before changing its implementation.
+
+## Method
+
+- **Kernels.** One executable runs 20 rounds of four paths with balanced order. Each batch targets 5 ms after warmup. The same checked wrapper selects the path. Portable loops can auto-vectorize. The library uses a cached level for UV and DCT-IV and the original Opus entry point for pitch. The fourth path takes an already validated AVX2 or NEON token directly. All paths still pay for the experiment's outer selector.
+- **UV.** Pack and split 32, 640, 960 or 961 pairs. The last case starts one byte into each buffer. Both SIMD implementations process 32 pairs on AVX2 or 16 on NEON with identical scalar tails. Checks include empty rows, mismatched lengths, independent offsets and guard bytes.
+- **DCT-IV.** Rotate 64 or 512 complex values before and after the FFT. The handwritten control uses the production AVX2 functions or an [experimental NEON implementation](neon.rs). Production on ARM uses the portable code. Both SIMD paths pair opposite ends of the output. Checks include signed zeros, unaligned data and odd counts of AVX2 vectors.
+- **Pitch.** The [intrinsics version](pitch.rs) reproduces the two overlapping accumulators, 32-lag groups and exact tail partition of [Opus](../../src/opus.rs). Both use separate multiplies and additions. We compare every output bit for 700 sample-count and lag-count combinations, including empty inputs. Timings cover all seven shapes of the existing Opus microbenchmark.
+- **Sessions.** Three builds use the same driver. We compare complete frame buffers, length-prefixed packets and decoded AAC PCM byte for byte on each host. Then we run the six possible binary orders three times, single-threaded. Each process starts with a warm run per case. Each timed frame case averages 400 calls to a prepared converter with tightly packed planes. The chroma inputs reuse the first half of the luma allocation. This models warm reads with a smaller working set than a frame with disjoint planes. The audio input is two seconds of deterministic pulses with noise bursts at 48 kHz. Each trial averages four Opus encodes (mono voice 24 or stereo audio 128 kbit/s), three stereo AAC-LC encodes at 128 kbit/s or 15 decodes of those packets. Audio times include session creation, buffer handling and drain. The audio decoder runs on the corresponding encoder's exact output.
+
+Use these comparisons for choosing an implementation. The proposed limits are 3% extra kernel time and 1% extra session time, with a repeat for marginal results. These probes use generated inputs and no external codec. The project's 90% reference checks, Windows and WebAssembly measurements remain separate.
+
+## Implementation findings
+
+In the first EPYC build, a local closure inside the DCT-IV post-rotation remained out of line. Disassembly showed calls into individual vector operations. Its 512-pair time was 2,148 ns, against 170 ns with intrinsics. Using an always-inlined helper brought the library time down to 205 ns. The direct AVX2 probe also needs the full x86-64-v3 feature list expected by the library. An incomplete list prevented inlining even in the pitch test. Both issues were corrected before collecting the tables below.
+
+In the final EPYC binary, interleaving the reversed DCT-IV output used multiple 128-bit unpack instructions. The handwritten AVX2 version packs 256-bit vectors. Bypassing library dispatch still cost 21.5% on the long post-rotation. For 80×22 pitch correlation the difference largely disappeared when passing a token directly. The ARM DCT-IV pre-rotation generated loads and unzips in the library path and interleaved loads in the handwritten path. Apple M1 and Axion gave different relative timings for the same vector widths.
+
+## Build observations
+
+Each build below changed the selected implementation in the scratch workspace after building the kernel executable. Times include rebuilding dependent crates and thin LTO. Both session binaries use the same wrapper, existing dependency graph and toolchain. These single observations cannot isolate the cold build cost of adding the library to a new project.
+
+| Host | Hand build (s) | Library build (s) | Hand bytes | Library bytes |
+|---|---:|---:|---:|---:|
+| EPYC | 10.139 | 10.027 | 1,338,144 | 1,332,504 |
+| Axion | 9.226 | 9.205 | 1,290,368 | 1,290,328 |
+| M1 | 10.503 | 10.374 | 1,178,528 | 1,178,496 |
+
+## Timings on 2026-12-28
+
+Linux AMD EPYC 7B13 and Google Axion (Neoverse V2) passed first, then macOS Apple M1. Rust 1.100.1, release with thin LTO and one codegen unit. Each host matched 9,835,644 bytes across session builds. The tables use the load-checked trials only. A positive percentage means the library took longer. Compute each change as `100 × (library time / handwritten time − 1)` within a round, then take the median. Rounded column medians can give a different percentage.
+
+### Kernel time in ns
+
+Each cell gives portable / handwritten / library and the paired change. Row numbers count UV pairs or complex DCT-IV pairs. Pitch shapes are samples × lags.
+
+| Case | EPYC | Axion | M1 |
+|---|---:|---:|---:|
+| pack32 | 6.6 / 7.2 / 8.5 (+17.8%) | 3.6 / 3.7 / 3.7 (-0.1%) | 3.2 / 3.6 / 3.5 (-0.2%) |
+| split32 | 43.9 / 7.5 / 8.4 (+11.5%) | 4.2 / 4.1 / 4.1 (-0.2%) | 3.2 / 2.9 / 3.6 (+24.8%) |
+| pack640 | 32.1 / 17.9 / 19.6 (+9.5%) | 20.2 / 21.9 / 21.9 (+0.2%) | 21.4 / 23.3 / 18.6 (-19.8%) |
+| split640 | 824.8 / 25.3 / 20.1 (-20.5%) | 20.2 / 28.1 / 28.1 (+0.0%) | 21.3 / 18.9 / 20.7 (+9.4%) |
+| pack960 | 46.4 / 23.9 / 25.4 (+6.3%) | 27.0 / 29.7 / 29.9 (+0.5%) | 31.3 / 33.9 / 26.6 (-21.2%) |
+| split960 | 1232.4 / 35.6 / 27.9 (-21.8%) | 27.0 / 41.5 / 41.5 (+0.0%) | 31.1 / 27.2 / 29.9 (+10.7%) |
+| pack961 | 55.2 / 26.9 / 29.4 (+9.5%) | 41.4 / 39.9 / 40.0 (+0.3%) | 38.4 / 38.8 / 38.0 (-2.7%) |
+| split961 | 1231.8 / 75.7 / 69.9 (-7.7%) | 44.9 / 52.3 / 52.3 (+0.0%) | 44.3 / 46.7 / 44.0 (-6.9%) |
+| pre64 | 63.2 / 22.4 / 26.0 (+16.0%) | 45.9 / 30.0 / 26.6 (-11.3%) | 38.0 / 34.7 / 25.1 (-28.1%) |
+| post64 | 93.1 / 29.5 / 32.9 (+11.3%) | 65.0 / 28.4 / 28.8 (+1.4%) | 64.2 / 27.5 / 24.4 (-10.7%) |
+| pre512 | 434.1 / 147.0 / 150.6 (+2.4%) | 308.4 / 225.4 / 196.5 (-12.8%) | 253.3 / 254.6 / 172.0 (-32.5%) |
+| post512 | 677.8 / 165.1 / 205.3 (+24.3%) | 477.5 / 203.6 / 203.9 (+0.2%) | 479.5 / 188.6 / 167.7 (-10.8%) |
+| pitch40x65 | 200.8 / 113.7 / 115.0 (+1.2%) | 577.1 / 170.4 / 170.4 (+0.0%) | 441.1 / 142.9 / 141.3 (-1.1%) |
+| pitch80x22 | 239.1 / 87.9 / 92.8 (+5.8%) | 413.6 / 145.5 / 144.6 (-0.6%) | 346.6 / 112.4 / 111.5 (-0.7%) |
+| pitch120x244 | 1823.3 / 994.6 / 1002.8 (+0.5%) | 6316.4 / 1705.2 / 1704.2 (-0.1%) | 4743.9 / 1355.0 / 1354.6 (-0.1%) |
+| pitch240x244 | 3669.1 / 1993.2 / 1995.6 (+0.3%) | 12600.7 / 3426.3 / 3424.0 (-0.1%) | 9495.0 / 2689.3 / 2659.7 (-1.1%) |
+| pitch988x5 | 1681.1 / 849.7 / 852.2 (+0.2%) | 1430.0 / 672.9 / 673.2 (+0.0%) | 1840.7 / 912.3 / 912.0 (-0.6%) |
+| pitch332x155 | 3902.9 / 1724.3 / 1722.7 (-0.1%) | 11368.2 / 2959.5 / 2957.5 (-0.1%) | 8804.7 / 2293.9 / 2292.7 (-0.4%) |
+| pitch1000x25 | 2661.2 / 1019.6 / 1023.4 (+0.6%) | 5525.5 / 1775.2 / 1773.3 (-0.1%) | 4793.5 / 1379.2 / 1370.7 (-0.6%) |
+
+### Time per frame or audio session
+
+Each cell gives handwritten → library and the paired change [first quartile, third quartile] in percent. Frame times use µs and two-second audio sessions use ms.
+
+| Case | EPYC | Axion | M1 |
+|---|---:|---:|---:|
+| pack-720p | 37.055 → 37.644 (+0.7% [+0.5, +3.4]) | 31.276 → 31.569 (-1.6% [-4.7, +6.2]) | 26.084 → 25.756 (+0.7% [-60.2, +136.6]) |
+| split-720p | 36.225 → 36.429 (+0.7% [+0.1, +1.4]) | 27.956 → 28.009 (-0.2% [-2.8, +1.5]) | 43.691 → 30.195 (-29.5% [-60.2, +25.0]) |
+| pack-1080p | 82.187 → 82.863 (+0.5% [-0.4, +1.4]) | 76.047 → 74.883 (-2.0% [-3.3, +2.6]) | 65.215 → 62.550 (-4.8% [-12.8, +16.7]) |
+| split-1080p | 74.819 → 74.792 (-0.3% [-0.7, +0.6]) | 67.998 → 68.115 (+0.3% [-1.6, +1.5]) | 102.096 → 72.717 (-29.8% [-31.8, -26.6]) |
+| opus-voice | 19.826 → 19.821 (-0.1% [-0.2, +0.2]) | 16.657 → 16.647 (-0.1% [-0.2, -0.0]) | 14.559 → 14.601 (+0.1% [-0.5, +0.9]) |
+| opus-audio | 16.188 → 16.095 (-0.7% [-0.8, -0.5]) | 13.377 → 13.353 (-0.2% [-0.2, -0.1]) | 13.678 → 13.639 (-0.3% [-0.5, +0.6]) |
+| aac-encode | 33.607 → 33.800 (+0.6% [+0.4, +0.7]) | 28.089 → 28.059 (-0.1% [-0.2, -0.1]) | 25.879 → 25.911 (+0.2% [-0.1, +0.6]) |
+| aac-decode | 1.186 → 1.182 (-0.3% [-0.6, +0.1]) | 1.107 → 1.099 (-0.7% [-1.3, +0.1]) | 1.004 → 0.978 (-2.4% [-3.2, -1.4]) |
+
+### M1 repeat after warming the host
+
+On M1 the first 720p conversion in each group took longer whichever backend ran first. For example, median handwritten packing took 63.8 µs in first position and 25.5 and 25.2 µs in the next two. All six process orders occur equally often, but the first position still widens the paired range. For the second run we discarded one full process before each group, rotating the warmup backend. We kept the same binaries, 18 rounds and load limits. To reproduce this check once, pass `--warm` followed by the directory containing your own built binaries.
+
+| Case | Hand µs | Library µs | Paired change [Q1, Q3] |
+|---|---:|---:|---:|
+| Pack 720p | 24.71 | 24.54 | −1.0% [−3.7, +2.6] |
+| Split 720p | 41.54 | 28.60 | −31.2% [−32.7, −28.8] |
+| Pack 1080p | 62.13 | 61.06 | −1.2% [−5.9, +1.6] |
+| Split 1080p | 100.53 | 71.47 | −29.8% [−31.7, −27.4] |
+
+The split result reverses the single-row ordering. The converter includes the luma copy, reads many successive rows and uses a different working set. The cause of the reversal remains open. Recheck with disjoint planes, padded strides and an unchanged product control before claiming a user-visible speedup. The repeat gave +0.1% and −0.3% for Opus voice and stereo audio, −0.2% for AAC encoding and −2.6% for AAC decoding. Compared with the portable control, the median AAC decoding time fell from 1.061 to 0.977 ms on M1 and from 1.176 to 1.099 ms on Axion. These compare the three builds of this experiment only.

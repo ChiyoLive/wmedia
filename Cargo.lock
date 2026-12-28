@@ -886,6 +886,7 @@ dependencies = [
 name = "wmedia_scale"
 version = "0.1.0"
 dependencies = [
+ "fearless_simd",
  "wmedia_core",
  "wmedia_dsp",
 ]

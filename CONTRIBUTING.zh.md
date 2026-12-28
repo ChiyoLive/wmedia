@@ -37,7 +37,7 @@ cargo bench --locked -p wmedia_dsp --bench h264 --bench vpx -- --test
 ```
 
 - 升级 Rust 要单独开 PR，只在需要新功能或修复，或者准备发版时进行。版本只在 `rust-toolchain.toml` 里改，新版 Clippy 报的问题一并修好。编译器会影响速度，所以要重跑全部检查，并重新记录速度。
-- SIMD 保留标量参考实现，补充随机逐位一致性测试，覆盖边界、裁剪块和非紧凑行跨度。每个 `unsafe` 块都要说明安全前提。
+- 按 [DSP 规则](DESIGN.zh.md#所有包统一使用的-dsp-规则)用 `fearless_simd` 写基础实现，不另写整套标量后端。尾部、短输入、边界和串行计算可以使用局部标量代码。用独立测试验证基础实现和回退。特化必须逐位一致，覆盖随机输入、边界、裁剪块和非紧凑行跨度，并报告相对基础实现的耗时。每个 `unsafe` 块都要说明安全前提。
 - 性能改动请提供前后实测数据，注明 CPU、输入、构建选项、线程数和参数。附上码流或重建对比。如果改变编码决策，请报告画质与码率变化。基准冒烟测试只能验证程序可以运行。详见[基准指南](crates/wmedia_bench/README.md)。
 - 新增编解码器、封装、转换或硬件后端时，要同时在 `wmedia_bench` 里加上对应的测试项目：输入、正确性检查，以及与参考程序对比的速度和资源占用。单个函数的微基准放在 `wmedia_dsp`。修改测试台的命令或文件格式时，直接替换旧写法，并记入[变更记录](crates/wmedia_bench/CHANGELOG.md)。
 - 遵守[净室原则](DESIGN.zh.md#2-许可证与知识产权约束)。使用公开规范、论文和许可证兼容的资料。不得阅读或移植 FFmpeg、x264 等 GPL/LGPL 项目的源码，只能通过外部程序进行对照。新增依赖请运行 `cargo deny check licenses` 和 `cargo deny --config deny-dev.toml check licenses`。

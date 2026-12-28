@@ -12,6 +12,7 @@ pub mod dct4;
 pub mod opus;
 
 /// Color transforms, interpolation and 8-bit pixel layout kernels.
+#[cfg(feature = "pixel")]
 pub mod pixel;
 
 /// VP8 prediction, transform and filtering kernels.

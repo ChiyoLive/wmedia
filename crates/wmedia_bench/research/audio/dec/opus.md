@@ -1,5 +1,17 @@
 # Opus decoder next to libopus
 
+## Portable pitch correlation recheck
+
+Working snapshot based on `7be16dc`. Each host passed all 24 checks on the 12 official vectors with mono and stereo output. We timed stereo only, using three rounds with the dual controls and session settings below. Ratios are geometric means. The pass counts apply the 90% target to each vector separately.
+
+| CPU | vs libopus | vs FFmpeg | Pass both |
+|---|---:|---:|---:|
+| EPYC | 88.10% | 136.70% | 4/12 |
+| Axion | 83.52% | 139.61% | 0/12 |
+| M1 | 78.71% | 113.04% | 0/12 |
+
+All 36 points reached the FFmpeg threshold. Direct libopus remains the limiting control on all three hosts. The pass counts match the earlier stereo baseline. These session measurements alone cannot isolate the cost of pitch correlation.
+
 ## Dual speed baseline
 
 The [baseline](../../README.md#dual-speed-baseline) checks the 12 official vectors with mono and stereo output before timing either layout. Each trial decodes at least 300 seconds at 48 kHz on one thread. The [timers](../../../README.md#follow-the-opus-codec) cover wmedia session calls including copies, direct calls to `opus_decode_float` in libopus 1.6.1, and the named codec thread in FFmpeg. The two direct paths reset between copies. FFmpeg reads the same sequence of packets from a continuous Ogg stream with the requested channel count.

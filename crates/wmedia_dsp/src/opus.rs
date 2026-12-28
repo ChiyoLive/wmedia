@@ -8,41 +8,16 @@ use fearless_simd::{Level, Simd, SimdBase, dispatch, f32x4, f32x8, f32x16};
 /// If both `x` and `out` are nonempty and `y` has fewer than
 /// `x.len() + out.len() - 1` samples.
 pub fn pitch_xcorr(x: &[f32], y: &[f32], out: &mut [f32]) {
-    let level = Level::new();
-    if level.is_fallback() || x.is_empty() || out.len() < 4 {
-        return pitch_xcorr_scalar(x, y, out);
-    }
-    assert!(y.len() >= x.len() + out.len() - 1);
-    dispatch!(level, simd => correlate(simd, x, y, out));
+    run(Level::new(), x, y, out)
 }
 
-/// Portable reference for [`pitch_xcorr`] with the same slice requirements.
-pub fn pitch_xcorr_scalar(x: &[f32], y: &[f32], out: &mut [f32]) {
+fn run(level: Level, x: &[f32], y: &[f32], out: &mut [f32]) {
     if x.is_empty() || out.is_empty() {
         out.fill(0.0);
         return;
     }
     assert!(y.len() >= x.len() + out.len() - 1);
-    // Keep several independent sums in flight even on targets without SIMD.
-    let first = scalar_blocks::<16>(x, y, out, 0);
-    let first = scalar_blocks::<8>(x, y, out, first);
-    let first = scalar_blocks::<4>(x, y, out, first);
-    scalar_blocks::<1>(x, y, out, first);
-}
-
-#[inline(always)]
-fn scalar_blocks<const N: usize>(x: &[f32], y: &[f32], out: &mut [f32], mut first: usize) -> usize {
-    for dst in out[first..].as_chunks_mut::<N>().0 {
-        let mut sums = [0.0; N];
-        for (&a, row) in x.iter().zip(y[first..].array_windows::<N>()) {
-            for (sum, &b) in sums.iter_mut().zip(row) {
-                *sum += a * b;
-            }
-        }
-        *dst = sums;
-        first += N;
-    }
-    first
+    dispatch!(level, simd => correlate(simd, x, y, out));
 }
 
 #[inline(always)]
@@ -53,8 +28,14 @@ fn correlate<S: Simd>(simd: S, x: &[f32], y: &[f32], out: &mut [f32]) {
     }
     let y = &y[blocks.len() * 32..];
     match rest.len() {
-        0..=3 => {
-            scalar_blocks::<1>(x, y, rest, 0);
+        0 => (),
+        1..=3 => {
+            for (lag, value) in rest.iter_mut().enumerate() {
+                *value = x
+                    .iter()
+                    .zip(&y[lag..])
+                    .fold(0., |sum, (&a, &b)| sum + a * b);
+            }
         }
         4..=8 => pair::<_, f32x4<S>>(simd, x, y, rest),
         9..=16 => pair::<_, f32x8<S>>(simd, x, y, rest),
@@ -77,4 +58,25 @@ fn pair<S: Simd, V: SimdBase<S, Element = f32>>(simd: S, x: &[f32], y: &[f32], o
     }
     lo.store_slice(&mut out[..V::LEN]);
     hi.store_slice(&mut out[offset..]);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_matches_detection_including_partial_vectors() {
+        let y: Vec<_> = (0..320).map(|i| (i as f32 * 1.37).sin()).collect();
+        for n in 1..=128 {
+            for lags in 1..=96 {
+                let x = &y[..n];
+                let y = &y[..n + lags - 1];
+                let mut base = [0.; 96];
+                let mut fallback = [0.; 96];
+                pitch_xcorr(x, y, &mut base[..lags]);
+                run(Level::fallback(), x, y, &mut fallback[..lags]);
+                assert_eq!(base.map(f32::to_bits), fallback.map(f32::to_bits));
+            }
+        }
+    }
 }

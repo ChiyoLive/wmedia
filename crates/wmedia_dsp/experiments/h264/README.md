@@ -1,0 +1,80 @@
+# H.264 encoder SIMD comparison
+
+**Keep the production dispatch tables.** On 2026-12-28 this shared implementation increased process time in all 48 comparisons. The increase exceeded 5% in 19 of 24 cases on AMD EPYC 7B13 and all 24 on Google Axion (Neoverse V2). Even the best six-clip aggregate was +7.0%. This exceeded the 3% target and the 5% review range on both hosts, so we skipped the Mac run.
+
+## Scope
+
+The control uses the encoder at `7be16dc` with its existing AVX2 or NEON and dot-product paths. The [preparation script](prepare.py) creates an isolated workspace and directs the encoder's `DspFns::detect` to a new table. [The adapter](ops.rs) implements the operations in the [AVX2 schedule](../../src/h264/motion/avx2.rs) using the fixed-width vector types and operations of `fearless_simd` 1.4.0. The names preserve the original call sites. The candidate includes prediction, search, costs, transforms, quantization and filtering. It retains scalar fallbacks in that schedule, including 4×4 luma prediction. The decoder's `BlockFns` stays unchanged. Compiling the scratch copy emits dead-code warnings for the disconnected native encoder entries.
+
+This measures the cost of sharing a mature schedule. It cannot establish a minimum overhead for the library. The x86 test keeps the block grouping, but some operations require several library calls. On Arm the candidate splits wide vectors and uses different grouping from the existing NEON implementation. It preserves Arm's sparse diamond entry and single-block fallback on two axial half-pixel phases. The first Arm test caught the latter difference. We corrected the candidate and reran the original checks. The fixed compile-time CPU token avoids per-operation selection. No per-architecture tuning of the translation was performed.
+
+## Complete encodes
+
+Linux, rustc 1.100.1, release, thin LTO, one codegen unit, Rayon, eight workers and eight slices. Both builds used `-Ctarget-cpu=x86-64-v3` on EPYC and the default AArch64 target on Axion. We used the [six regression inputs](../../../wmedia_bench/research/video/enc/protocols/regression_inputs.md), 120 frames each, `mac-dev4`, streaming at 4 and 8 Mbit/s for 720p and 1080p respectively, and Recording at CRF 27. This is a screening experiment. It does not compare against external encoders or use any held-out material.
+
+Four paired rounds per point alternated order, with the benchmark load guard. All 384 encodes matched the corresponding SHA-256 across builds, repetitions and hosts. The candidate passed 39 DSP unit and 38 motion tests on EPYC, 42 and 38 on Axion. The process time changes below use the median control wall fps divided by median candidate wall fps minus one, then the geometric mean of ratios across clips. Positive means slower.
+
+| Profile | EPYC process | EPYC encode only | Axion process | Axion encode only |
+|---|---:|---:|---:|---:|
+| ZeroLatency Baseline | +9.0% | +10.7% | +20.3% | +22.9% |
+| ZeroLatency High | +9.5% | +10.6% | +21.7% | +24.2% |
+| Live High | +7.0% | +8.5% | +26.3% | +29.9% |
+| Recording High | +7.7% | +9.3% | +37.1% | +43.0% |
+
+| EPYC | Camera 720 | Camera 1080 | Game 720 | Game 1080 | Screen 720 | Screen 1080 | Geomean |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ZeroLatency Baseline | +11.5% | +12.3% | +10.7% | +12.6% | +2.3% | +5.1% | +9.0% |
+| ZeroLatency High | +10.5% | +12.2% | +9.1% | +10.4% | +5.9% | +8.9% | +9.5% |
+| Live | +10.4% | +10.3% | +8.4% | +9.4% | +1.2% | +2.8% | +7.0% |
+| Recording | +9.4% | +8.7% | +8.9% | +11.3% | +3.5% | +4.8% | +7.7% |
+
+| Axion | Camera 720 | Camera 1080 | Game 720 | Game 1080 | Screen 720 | Screen 1080 | Geomean |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ZeroLatency Baseline | +25.9% | +30.2% | +26.4% | +29.8% | +5.6% | +6.7% | +20.3% |
+| ZeroLatency High | +30.2% | +33.3% | +20.4% | +26.8% | +10.0% | +11.4% | +21.7% |
+| Live | +35.3% | +36.3% | +32.4% | +36.8% | +10.6% | +9.7% | +26.3% |
+| Recording | +39.5% | +38.5% | +41.9% | +54.5% | +25.6% | +24.8% | +37.1% |
+
+## Kernel diagnostics
+
+After the complete encodes, we ran the existing Criterion `motion/detected` cases separately, native then candidate. The table gives the central estimates in ns. These short runs locate large differences. They cannot apportion total time or establish small gains.
+
+| Kernel | EPYC native → shared | Axion native → shared |
+|---|---:|---:|
+| Integer SAD | 22.9 → 32.8 | 15.8 → 16.0 |
+| Early integer rejection | 21.2 → 20.3 | 15.8 → 7.3 |
+| Four-way diamond | 39.1 → 88.0 | 27.6 → 38.6 |
+| Axial batch | 60.7 → 111.9 | 110.5 → 179.4 |
+| Quarter-pixel SAD | 120.9 → 241.4 | 197.4 → 537.6 |
+| Chroma 8×8 | 32.2 → 39.2 | 17.4 → 34.9 |
+| Macroblock SATD | 20.1 → 35.3 | 28.1 → 117.9 |
+| Forward quadrant 8×8 | 24.2 → 29.7 | 23.6 → 34.4 |
+| Inter levels | 101.2 → 113.3 | 137.8 → 160.1 |
+| Vertical edge batch | 32.2 → 30.9 | 39.2 → 31.5 |
+
+The adapter computes byte SAD with maximum, minimum, subtraction and widening pairwise sums. In disassembly of symbols under the motion backends, EPYC had 167 static occurrences of `vpsadbw` in the control and one in the candidate. Axion had 93 `udot` instructions in the control and none in the candidate. These counts describe code generation only. They depend on inlining and do not measure instruction frequency. The Arm SATD result also includes the choice of a 256-bit lane schedule on a 128-bit target. A separate NEON-shaped implementation would be needed to isolate that effect.
+
+## Reproduce on the measured CPUs
+
+From the workspace root with the six regression inputs prepared, use a new output directory. The preparation script is specific to this revision. The two executable paths must be absolute.
+
+```bash
+set -eu
+exp="$PWD/crates/wmedia_dsp/experiments/h264"
+run=$(mktemp -d)
+if [ "$(uname -m)" = x86_64 ]; then
+    export RUSTFLAGS=-Ctarget-cpu=x86-64-v3
+fi
+python3 "$exp/prepare.py" "$PWD" "$run/candidate"
+(cd "$run/candidate" && cargo test --release --locked -p wmedia_dsp --features opus --lib --test motion)
+for tree in "$PWD" "$run/candidate"; do
+    (cd "$tree" && cargo build --release --locked -p wmedia_bench --features rayon --bin wmedia_bench)
+done
+bash "$exp/compare.sh" "$PWD/target/release/wmedia_bench" \
+    "$run/candidate/target/release/wmedia_bench" "$run/results"
+for tree in "$PWD" "$run/candidate"; do
+    (cd "$tree" && cargo bench --locked -p wmedia_dsp --features opus --bench h264 -- \
+        'motion/detected/(integer_sad|integer_reject|diamond_batch|quarter_sad|mb_satd|chroma_8x8|inter_levels|forward_quadrant_8x8|edge16_v_batch|axial_batch)$' \
+        --noplot --warm-up-time 0.15 --measurement-time 0.4 --sample-size 20)
+done
+```
