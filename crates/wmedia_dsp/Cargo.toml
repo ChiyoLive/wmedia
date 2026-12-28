@@ -20,6 +20,10 @@ name = "h264"
 harness = false
 
 [[bench]]
+name = "pixel"
+harness = false
+
+[[bench]]
 name = "dct4"
 harness = false
 

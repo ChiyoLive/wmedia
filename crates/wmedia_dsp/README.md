@@ -8,6 +8,13 @@ Kernels for media processing, each with a portable reference. There are modules 
 
 `pixel::Layout::detect()` packs and splits chroma rows in groups of 32 pairs on AVX2 or 16 on little-endian NEON. The remainder uses `Layout::scalar()`. Pass only visible bytes. Length mismatches return false before touching either output. The portable matrix and interpolation kernels use continuous byte values, with one quantization at the end. The [converter](../wmedia_scale/README.md) owns the geometry, border policy and sampling tables.
 
+The [row tests](tests/pixel.rs) generate separate offsets for Cb, Cr and interleaved chroma. Both paths must reproduce the expected bytes and leave every guard untouched. The [microbenchmarks](benches/pixel.rs) use 960 and 961 pairs to cover full vectors and a short tail. They also time the portable BT.709, bilinear and bicubic kernels separately. For complete frames use the [scale benchmark](../wmedia_bench/README.md#cpu-pixel-conversion).
+
+```sh
+cargo test --locked --release -p wmedia_dsp --test pixel
+cargo bench --locked -p wmedia_dsp --bench pixel
+```
+
 ## DCT-IV rotations
 
 `dct4::Dct4` prepares a scaled cosine transform of length 32 through 4096 (powers of two). AAC and Vorbis can share it. `run` reuses all storage, including FFT scratch. For 32 or 64 samples, `side_by_side` also supports eight transforms in parallel.
