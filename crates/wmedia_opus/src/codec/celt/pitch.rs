@@ -5,6 +5,7 @@
 
 use super::lpc;
 use super::math;
+use wmedia_dsp::opus::pitch_xcorr;
 
 /// Accumulate four correlations of `x[..len]` against `y` at lags 0 to 3, in libopus's
 /// unrolled order.
@@ -75,8 +76,6 @@ pub(super) fn xcorr_kernel(x: &[f32], y: &[f32], sum: &mut [f32; 4], len: usize)
 }
 
 /// The inner product of `x` and the start of `y`.
-///
-/// Inlined, as [`pitch_xcorr`]'s kernel calls it.
 #[inline(always)]
 pub(super) fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
     let mut xy = 0.0f32;
@@ -84,32 +83,6 @@ pub(super) fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
         xy += a * b;
     }
     xy
-}
-
-/// Correlate `x` against `y` at lags `0..xcorr.len()`: sixteen, eight, four or one at a time.
-///
-/// Each lag sums its products in order from the first, as libopus's kernel does, so computing
-/// several lags at once changes no result.
-pub(in crate::codec) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32]) {
-    let mut first = 0;
-    let (blocks, rest) = xcorr.as_chunks_mut::<16>();
-    for out in blocks {
-        *out = lags(x, &y[first..]);
-        first += 16;
-    }
-    let (eights, rest) = rest.as_chunks_mut::<8>();
-    for out in eights {
-        *out = lags(x, &y[first..]);
-        first += 8;
-    }
-    let (fours, rest) = rest.as_chunks_mut::<4>();
-    for out in fours {
-        *out = lags(x, &y[first..]);
-        first += 4;
-    }
-    for (i, out) in rest.iter_mut().enumerate() {
-        *out = inner_prod(x, &y[first + i..first + i + x.len()]);
-    }
 }
 
 /// The correlations of `x` with `y` at lags `0..LAGS`, each summed in order from the first.

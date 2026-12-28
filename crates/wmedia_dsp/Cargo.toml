@@ -8,7 +8,11 @@ description = "Scalar and SIMD kernels for codecs and pixel processing. No strea
 [lints]
 workspace = true
 
+[features]
+opus = ["dep:fearless_simd"]
+
 [dependencies]
+fearless_simd = { version = "=1.4.0", optional = true }
 wmedia_core.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
@@ -26,3 +30,8 @@ harness = false
 [[bench]]
 name = "vpx"
 harness = false
+
+[[bench]]
+name = "opus"
+harness = false
+required-features = ["opus"]

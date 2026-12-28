@@ -2,6 +2,17 @@
 
 Kernels for media processing, each with a portable reference. There are modules for H.264 and for [VP8 and VP9](#vp8-and-vp9). The H.264 module provides 4×4 forward and inverse integer transforms, SATD, a 2×2 Hadamard transform for 4:2:0 chroma DC and strong and weak deblocking for a single edge line. Quantization policy belongs to the encoder.
 
+## Opus pitch correlation
+
+The optional `opus` feature provides `opus::pitch_xcorr` for SILK and CELT pitch search, linear prediction and packet loss concealment. For each lag `k`, it takes the inner product of `x` and `y[k..k + x.len()]`. Unaligned slices need no padding.
+
+[`fearless_simd`](https://github.com/linebender/fearless_simd) selects the instruction set at runtime on x86 and at build time on AArch64 and WebAssembly. Each lane accumulates one lag in sample order with separate multiplication and addition. Two vectors cover up to 32 lags per pass. With five lags, for example, the vectors cover lags 0 through 3 and 1 through 4. Their common sums agree bit for bit. `opus::pitch_xcorr_scalar` keeps the portable implementation available for comparisons and for builds without SIMD.
+
+```sh
+cargo test --locked -p wmedia_dsp --features opus --test opus
+cargo bench --locked -p wmedia_dsp --features opus --bench opus
+```
+
 ## DCT-IV rotations
 
 `dct4::Rotations::detect()` selects AVX2 on x86-64 when available. `Rotations::scalar()` selects the portable reference. AAC uses both rotations for blocks of 128 and 1024 real samples. For a block of 2N samples, pass N pairs of cosine and sine weights and N samples each of the real and imaginary parts. N must be divisible by eight. Unaligned buffers need no padding.

@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 default = ["codec"]
-codec = []
+codec = ["dep:wmedia_dsp"]
 
 [[test]]
 name = "opus"
@@ -18,3 +18,4 @@ required-features = ["codec"]
 
 [dependencies]
 wmedia_core.workspace = true
+wmedia_dsp = { workspace = true, optional = true, features = ["opus"] }

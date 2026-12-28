@@ -46,6 +46,22 @@ Each cell gives wmedia / libopus in multiples of real time and the ratio. We use
 
 The measurements above used a standalone C timer. The [harness](../../../README.md#follow-the-opus-codec) now times the same library calls in a separate Rust program alongside FFmpeg. The dual measurements start a new series.
 
+## Pitch correlation on SER6 Pro
+
+On 2026-12-28 we compared the previous 16/8/4/1 lag loop with [the new kernel](../../../../wmedia_dsp/README.md#opus-pitch-correlation) on a Ryzen 7 6800H running Windows. Both builds used rustc 1.100.1, release, thin LTO and one codegen unit. AVX2 was detected. The [session timer](../../../README.md#measure-a-call) ran on one logical processor with 48 kHz input, 20 ms packets, constrained VBR and complexity 10. We repeated the locked stereo clips and a local recording of synthesized Mandarin and English speech. File I/O and scoring were outside the timer.
+
+We alternated build order within each input and rotated inputs across rounds. The first run used 12 pairs of 300 seconds each. After restoring grouped sums on targets without SIMD and adjusting the short-input path, we repeated six pairs of 100 seconds each. Both runs used the same original build. Speeds are medians in multiples of real time for the repeat. Changes are medians of the paired throughput ratios.
+
+| Input and target in kbit/s | Before | After | Repeat | First run |
+|---|---:|---:|---:|---:|
+| Mono VoIP, SILK 12 | 151.7 | 152.2 | +0.42% | +0.70% |
+| Mono VoIP, Hybrid 24 | 133.5 | 134.0 | +0.31% | +0.63% |
+| Mono VoIP, 24 with FEC and 10% estimated loss | 113.6 | 113.8 | +0.32% | +0.79% |
+| Stereo audio, `harpsichord` 128 | 191.8 | 196.3 | +2.44% | +1.98% |
+| Stereo low delay, `triangle-roll` 96 | 202.8 | 207.7 | +2.33% | +1.75% |
+
+In 18 alternating pairs with both kernels in one executable, the 240-sample, 244-lag CELT search fell from 3,157 to 1,588 ns. The 40-sample, 65-lag SILK search fell from 170 to 100 ns. This accounts for only part of frame time. All six [decode cases](../dec/opus.md#pitch-correlation-on-ser6-pro) produced byte-identical packets and final ranges across builds. These measurements compare two wmedia builds. The [dual speed baseline](#dual-speed-baseline) remains separate.
+
 ## Speech and low delay in the in-tree codec
 
 [Choose the application](../../../../wmedia_opus/README.md#choose-an-encoder) before comparing rates. Voice and audio need 312 samples of pre-skip at 48 kHz. The original constructor uses CELT with 120 samples. Compare at equal **actual** rate as well as equal **target** rate. Include the drain when counting bytes. The [harness](../../../README.md#measure-a-call) documents the separate voice measurements.

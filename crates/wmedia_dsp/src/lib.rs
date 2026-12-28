@@ -7,6 +7,10 @@ pub mod h264;
 /// Rotations before and after the complex FFT of a DCT-IV.
 pub mod dct4;
 
+/// Pitch analysis shared by SILK and CELT.
+#[cfg(feature = "opus")]
+pub mod opus;
+
 /// VP8 prediction, transform and filtering kernels.
 pub mod vp8;
 #[allow(clippy::too_many_arguments)]

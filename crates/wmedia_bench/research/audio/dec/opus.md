@@ -85,6 +85,12 @@ We used rustc 1.100.1 in release mode and repeated each vector to at least 300 s
 
 We used a standalone C timer for the direct measurements above. The harness now uses a Rust timer for libopus alongside the FFmpeg thread timer. The dual measurements start a new series.
 
+## Pitch correlation on SER6 Pro
+
+In the [paired encoder runs](../enc/opus.md#pitch-correlation-on-ser6-pro) on 2026-12-28, only CELT loss concealment showed a repeatable decoding gain. With 10% simulated loss on `triangle-roll`, 96 kbit/s, median paired throughput rose 1.63% in the 12-pair run and 1.77% in the six-pair repeat (666.8 to 679.1 times real time). All six repeat pairs improved. Clean packet decoding ranged from −0.31% to +0.31% across both runs. Mono VoIP at 24 kbit/s with FEC and 10% loss changed by −0.31% and +0.11%.
+
+Each run used the same loss positions for both builds (seed 6716). We compared the packet records, clean 16-bit output and delay-aligned float playout byte for byte, including playout after loss. All six cases agreed on 15,001 packets each in the first run and 5,001 each in the repeat. The final build also passed all 12 RFC 8251 vectors in mono and stereo, including the final range check for each packet.
+
 ## Independent checks for the in-tree codec
 
 The [decoder](../../../../wmedia_opus/README.md#rtp-and-loss) handles SILK, Hybrid and CELT. Compare the final entropy range of every packet before comparing samples. The [official suite](../../../datasets/README.md#encoded-streams) supplies both values. Run [the checks](../../../README.md#follow-the-opus-codec) separately for mono and stereo. The official range field is significant even when zero. A hand-made stream can have a placeholder in that field.

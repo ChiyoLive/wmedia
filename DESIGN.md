@@ -124,7 +124,7 @@ flowchart TD
 | `wmedia_format` | sans-IO containers and per-reader mappings. See [supported inputs and outputs](#72-formats-in-the-first-release) | core, aac, av1, h264, h265, vp9, opus headers |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
 | `wmedia_audio` | AAC-LC encoder and decoder, optional HE-AAC decoder, stereo downmix; later resampling | core, aac, dsp |
-| `wmedia_opus` | Opus stream descriptions, packet framing and optional SILK, Hybrid and CELT sessions | core |
+| `wmedia_opus` | Opus stream descriptions, packet framing and optional SILK, Hybrid and CELT sessions | core, dsp (with `codec`) |
 | `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | Feature-gated facade | core, other components optional |
 | `wmedia_bench` | Private benchmark, quality and conformance harness against OpenH264, x264, FFmpeg, libopus and libvpx | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, opus, format |
@@ -298,11 +298,12 @@ Kernels in the first release:
 - Variance (for AQ)
 - Pixel format conversion (used by `wmedia_scale`)
 - DCT-IV rotations shared by AAC encoding and decoding. AVX2 handles eight complex samples at a time on x86-64. Other CPUs use the portable implementation.
+- [Opus pitch correlation](crates/wmedia_dsp/README.md#opus-pitch-correlation) for SILK and CELT. The optional `opus` feature uses `fearless_simd` for dispatch and vector operations across lags. Each lag preserves the scalar order of multiplication and addition.
 
 Every kernel must have:
 
 1. A **scalar reference implementation**, the single source of truth for correctness.
-2. `std::arch` intrinsics implementations: AVX2 (x86_64), NEON (aarch64), simd128 (wasm32).
+2. SIMD implementations for AVX2 (x86_64), NEON (aarch64) and simd128 (wasm32), using `std::arch` directly or through `fearless_simd` for Opus.
 3. A **proptest** asserting that, on random inputs, the SIMD implementation is **bit-exact** with the scalar one.
 4. Its own micro-benchmark (criterion).
 
@@ -599,6 +600,7 @@ At the end the patch turns the many small media boxes into one, so that players 
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM demuxing |
 | nv-codec-headers | MIT (per header) | 13.1.15.0 / 2026-12 | NVENC API definitions, translated to Rust |
 | [kodecs-opus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 0.3.1 | Scalar Rust algorithms and tables adapted into `wmedia_opus` |
+| [fearless_simd](https://github.com/linebender/fearless_simd) | Apache-2.0 OR MIT | 1.4.0 | SIMD dispatch and vectors for Opus pitch correlation under Apache-2.0 |
 | libopus (xiph/opus) | BSD-3-Clause | 1.6.1 | Source for Opus algorithms and codec controls. Independent reference for interoperability, speed and quality |
 | `openh264` crate (openh264 binding) | BSD-2-Clause | 0.9.10 / 2026-11 | Optional benchmark baseline |
 | bytes | MIT | 1.12.2 / 2026-11 | Data carrier for `Packet` |
