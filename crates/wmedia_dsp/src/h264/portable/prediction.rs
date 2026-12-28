@@ -167,3 +167,21 @@ fn score<const EDGE: bool>(src: Plane8<'_>, r: Window<'_>, sampling: Sampling, l
     }
     sad
 }
+
+/// Intra16 plane prediction and its SAD. The encoder derives `[a, b, c]`
+/// from the top and left samples. For 8-bit luma both slopes are at
+/// most 717 in magnitude and each unshifted value fits in i16.
+#[inline]
+pub fn intra_plane(src: &Luma16, [a, b, c]: [i16; 3]) -> (Luma16, u32) {
+    let s = baseline();
+    let x = H::from_fn(s, |i| i as i16 - 7) * b;
+    let mut plane = [[0; 16]; 16];
+    let mut cost = 0;
+    for (j, (row, dst)) in src.iter().zip(&mut plane).enumerate() {
+        let v = x + (a + c * (j as i16 - 7) + 16);
+        let pixel = |v: H<_>| (v >> 5).clamp(0, 255).bitcast::<u16x8<_>>();
+        pixel(v).narrow(pixel(v + 8 * b)).store_slice(dst);
+        cost += preview::packed_sad(row, dst);
+    }
+    (plane, cost)
+}

@@ -543,6 +543,90 @@ mod native {
         }
     }
 
+    fn coefficients(c: &mut Criterion) {
+        let mut group = c.benchmark_group("coefficients");
+        let block = std::array::from_fn(|i| i as i32 * 47 - 255);
+        let coeff = std::array::from_fn::<_, 64, _>(|i| i as i32 * 29 - 1000);
+        let factors = std::array::from_fn::<_, 64, _>(|i| if i % 2 == 0 { 5243 } else { 13107 });
+        let src = std::array::from_fn(|y| std::array::from_fn(|x| (x * 23 + y * 37) as u8));
+        let pred = [[119; 16]; 16];
+        let top = std::array::from_fn(|i| i as u8 * 7);
+        group.bench_function("hadamard4", |b| {
+            b.iter(|| h264::hadamard4(black_box(block)))
+        });
+        group.bench_function("quantize_chroma_dc", |b| {
+            b.iter(|| {
+                h264::quantize(
+                    black_box(&[19, -420, -31, 707]),
+                    &[black_box(8192); 4],
+                    (1 << 19) / 3,
+                    19,
+                )
+            })
+        });
+        group.bench_function("inverse_chroma_dc", |b| {
+            b.iter(|| h264::inverse_chroma_dc(black_box([7, 0, -5, 3]), black_box(192), 1))
+        });
+        group.bench_function("quantize4", |b| {
+            b.iter(|| h264::quantize(black_box(&block), black_box(&[8192; 16]), (1 << 19) / 3, 19))
+        });
+        group.bench_function("quantize8", |b| {
+            b.iter(|| h264::quantize(black_box(&coeff), black_box(&factors), (1 << 20) / 3, 20))
+        });
+        group.bench_function("nearest8", |b| {
+            b.iter(|| h264::nearest_levels(black_box(&coeff), black_box(&factors), 20))
+        });
+        group.bench_function("rescale8", |b| {
+            b.iter(|| h264::rescale(black_box(&coeff), black_box(&[25; 64]), black_box(4), 2))
+        });
+        group.bench_function("inverse_step", |b| {
+            b.iter(|| h264::inverse_step(black_box(&block), black_box(&[2; 16]), black_box(-50)))
+        });
+        group.bench_function("intra_sad8", |b| {
+            b.iter(|| {
+                h264::intra_sad(
+                    black_box(&[[129; 8]; 8]),
+                    black_box([31; 8]),
+                    black_box([203; 8]),
+                    black_box(127),
+                )
+            })
+        });
+        group.bench_function("intra_sad16", |b| {
+            b.iter(|| {
+                h264::intra_sad(
+                    black_box(&src),
+                    black_box(top),
+                    black_box(top),
+                    black_box(127),
+                )
+            })
+        });
+        group.bench_function("intra_plane", |b| {
+            b.iter(|| h264::intra_plane(black_box(&src), black_box([4032, -101, 413])))
+        });
+        group.bench_function("residual_pairs", |b| {
+            b.iter(|| h264::residual_pairs(black_box(&src), black_box(&pred)))
+        });
+        group.bench_function("edge_strength", |b| {
+            b.iter(|| h264::edge_strength(black_box(&src)))
+        });
+        group.bench_function("reconstructed_error", |b| {
+            b.iter(|| {
+                h264::reconstructed_error(
+                    black_box(&[120; 16]),
+                    black_box(&[96; 16]),
+                    black_box(&block),
+                )
+            })
+        });
+        let mut dst = src;
+        group.bench_function("add_dc8", |b| {
+            b.iter(|| h264::add_dc8(black_box(&mut dst), black_box(3), black_box(-5)))
+        });
+        group.finish();
+    }
+
     fn preview(c: &mut Criterion) {
         let mut group = c.benchmark_group("preview");
         let a: [u8; 1920] = std::array::from_fn(|i| ((i * 101) ^ (i * i / 11)) as u8);
@@ -660,6 +744,7 @@ mod native {
     pub(super) fn run() {
         let mut criterion = Criterion::default().configure_from_args();
         motion(&mut criterion);
+        coefficients(&mut criterion);
         preview(&mut criterion);
         blocks(&mut criterion);
         decoding(&mut criterion);

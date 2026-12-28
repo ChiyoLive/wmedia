@@ -6,17 +6,15 @@ mod types;
 pub use dispatch::{BlockFns, DspFns};
 pub use portable::preview::{histogram_sad, packed_sad, preview_moments, preview_row};
 pub use portable::transform8::inverse8;
-pub use portable::{forward, inverse, inverse_unrounded, satd};
+pub use portable::{
+    add_dc8, edge_strength, forward, hadamard, hadamard4, intra_plane, intra_sad, inverse,
+    inverse_chroma_dc, inverse_step, inverse_unrounded, nearest_levels, quantize,
+    reconstructed_error, rescale, residual_pairs, satd,
+};
 pub use types::{Chroma8, Luma16, Plane8, Quant4, Sampling};
 
 /// Transform block in row-major order.
 pub type Block = [i32; 16];
-
-/// Unnormalized 2×2 chroma DC Hadamard, in raster order.
-#[inline]
-pub fn hadamard([a, b, c, d]: [i32; 4]) -> [i32; 4] {
-    [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d]
-}
 
 /// Luma interpolation at a quarter-pel phase (both components in 0..4).
 /// The callback reads edge-extended samples relative to the integer anchor.

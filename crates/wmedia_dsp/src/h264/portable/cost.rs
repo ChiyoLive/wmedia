@@ -114,3 +114,42 @@ pub(in crate::h264) fn quadrant_means(src: &Luma16) -> Luma16 {
     }
     flat
 }
+
+/// Vertical, horizontal and DC prediction SAD on an 8×8 or 16×16
+/// block. The encoder decides which neighbours and modes are legal.
+#[inline]
+pub fn intra_sad<const N: usize>(
+    src: &[[u8; N]; N],
+    top: [u8; N],
+    left: [u8; N],
+    dc: u8,
+) -> [u32; 3] {
+    const { assert!(N == 8 || N == 16) };
+    let s = baseline();
+    let read = |r: &[u8; N]| {
+        let mut bytes = [0; 16];
+        bytes[..N].copy_from_slice(r);
+        Bytes::load_array(s, bytes)
+    };
+    let (top, dc) = (read(&top), Bytes::splat(s, dc));
+    let mut sums = [u16x8::splat(s, 0); 3];
+    for (row, y) in src.iter().zip(left) {
+        let x = read(row);
+        for (sum, p) in sums.iter_mut().zip([top, Bytes::splat(s, y), dc]) {
+            let (lo, hi) = (x.max(p) - x.min(p)).widen();
+            *sum += if N == 8 { lo } else { lo + hi };
+        }
+    }
+    // The maximum cost is 256 * 255, which fits in u16.
+    sums.map(|v| u32::from(v.reduce_sum()))
+}
+
+/// Sum of squared errors after adding a reconstructed residual and
+/// clipping the resulting 4×4 prediction to the 8-bit sample range.
+#[inline]
+pub fn reconstructed_error(src: &Block, pred: &Block, residual: &Block) -> i32 {
+    let s = baseline();
+    let load = |a: &Block| fearless_simd::i32x16::from_slice(s, a);
+    let d = load(src) - (load(pred) + load(residual)).clamp(0, 255);
+    (d * d).reduce_sum()
+}

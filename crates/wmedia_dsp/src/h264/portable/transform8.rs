@@ -107,6 +107,22 @@ fn inverse<S: Simd>([a, b, c, d, e, f, g, h]: [W<S>; 8]) -> [W<S>; 8] {
     let (i, j, x, y) = (m + (k >> 2), n + (o >> 2), (n >> 2) - o, k - (m >> 2));
     [p + y, q + x, r + j, l + i, l - i, r - j, q - x, p - y]
 }
+
+/// Apply a constant residual after a DC-only inverse transform in
+/// one of the four raster-order 8×8 quadrants.
+#[inline]
+pub fn add_dc8(pred: &mut Luma16, q: usize, delta: i32) {
+    assert!(q < 4);
+    let (x, y) = (q % 2 * 8, q / 2 * 8);
+    let s = baseline();
+    let d = delta.clamp(-255, 255) as i16;
+    for row in &mut pred[y..y + 8] {
+        let p = &mut row[x..x + 8];
+        let v = (load::<_, 8>(s, p) + d).clamp(0, 255);
+        p.copy_from_slice(&pack(v).as_slice()[..8]);
+    }
+}
+
 #[test]
 fn inverse_add_matches_portable_for_signed_rounding_and_clipping() {
     let dsp = crate::h264::DspFns::detect();

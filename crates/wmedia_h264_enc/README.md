@@ -2,6 +2,8 @@
 
 A pure Rust H.264 encoder for 8-bit progressive YUV420P. Fractional luma motion search and prediction use AVX2 on supported x86-64 processors and NEON on supported little-endian AArch64 processors, with [portable `fearless_simd` kernels](../wmedia_dsp/src/h264/portable/mod.rs) for fallback. By default each accepted frame immediately produces one Annex B access unit. IDRs include SPS and PPS. The stream snapshot carries configuration for late consumers.
 
+The encoder owns quantization matrices, rounding biases, scan order, trellis decisions and mode selection. It calls the [shared DSP kernels](../wmedia_dsp/README.md#h264-coefficient-arithmetic) for DC transforms, coefficient arithmetic and prediction costs. The same kernels handle individual transform blocks and the portable batch quantizer.
+
 ## Default presets
 
 `H264Config::preset` returns the settings we recommend for a mode. Change what the application needs and pass the result to `H264Encoder::new`. The presets are frozen as `mac-dev4` and are the same on every platform. `ZeroLatency` defaults to Constrained High (`640cXX` with VUI `max_num_reorder_frames = 0` and immediate output); call `H264Config::preset_with_profile(EncodingMode::ZeroLatency, Profile::Baseline, rate)` for the Constrained Baseline WebRTC fallback. `H264Config::basic` starts from a plain Constrained Baseline configuration for experiments and older comparisons.

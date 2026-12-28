@@ -2,6 +2,8 @@
 
 A pure Rust H.264 decoder for progressive video with 8 bits per sample and 4:2:0 chroma. It covers the Baseline, Main and High profiles: I, P and B pictures, CAVLC and CABAC, the 8×8 transform, scaling lists, weighted prediction, PCM, several slices and long-term references. Prediction, transforms and deblocking use AVX2 on supported x86-64 processors. Little-endian AArch64 has NEON prediction and deblocking kernels. The [portable block kernels](../wmedia_dsp/src/h264/portable/blocks.rs) use `fearless_simd` and share the encoder’s prediction filters and transform arithmetic.
 
+The decoder supplies scaling lists and quantization parameters to the [shared DC transforms](../wmedia_dsp/README.md#h264-coefficient-arithmetic). Luma DC reconstruction rounds the final shift. Chroma DC reconstruction truncates toward negative infinity. Both paths preserve 32-bit wraparound when scaling damaged levels.
+
 Interlaced video, more than 8 bits, other chroma formats, slice groups, slices in arbitrary order, data partitions and SP and SI slices return `Error::Unsupported` with the name of the feature.
 
 ```rust

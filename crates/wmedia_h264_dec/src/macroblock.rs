@@ -5,7 +5,7 @@ use crate::{
     picture::MotionRows,
     slice::{Entropy, NO_SLOT, Slice, ZIGZAG_4X4, ZIGZAG_8X8, chroma_qp},
 };
-use wmedia_dsp::h264::hadamard;
+use wmedia_dsp::h264::{hadamard4, inverse_chroma_dc, rescale};
 use wmedia_h264::{Error, SliceKind};
 
 pub(crate) type Vector = [i16; 2];
@@ -927,10 +927,7 @@ impl<E: Entropy> Current<'_, E> {
             return Ok(());
         }
         if count > 0 {
-            dc = square_hadamard(dc).map(|v| {
-                let v = v.wrapping_mul(scale[0].into()).wrapping_shl(shift as u32);
-                v.wrapping_add(32) >> 6
-            });
+            dc = rescale(&hadamard4(dc), &[i32::from(scale[0]); 16], shift as u32, 6);
         }
         if self.pattern & 15 == 0 {
             // An Intra16x16 block without AC needs just one slot instead
@@ -981,7 +978,7 @@ impl<E: Entropy> Current<'_, E> {
             if count > 0 {
                 let qp = usize::from(self.mb.qp[c + 1]);
                 let scale = i32::from(scales[c][qp % 6][0]);
-                *dc = hadamard(*dc).map(|v| v.wrapping_mul(scale).wrapping_shl(qp as u32 / 6) >> 5);
+                *dc = inverse_chroma_dc(*dc, scale.wrapping_shl(qp as u32 / 6), 5);
             }
         }
         for (c, dc) in dc.into_iter().enumerate() {
@@ -1046,24 +1043,6 @@ fn four(level: i32, scale: u16, shift: usize) -> i16 {
     (value.wrapping_add(8) >> 4) as i16
 }
 
-// Clause 8.5.10.
-fn square_hadamard(mut b: [i32; 16]) -> [i32; 16] {
-    let pass = |[a, b, c, d]: [i32; 4]| {
-        let (s, t, u, v) = (a + b, a - b, c + d, c - d);
-        [s + u, s - u, t - v, t + v]
-    };
-    for row in b.as_chunks_mut::<4>().0 {
-        *row = pass(*row);
-    }
-    for x in 0..4 {
-        let column = pass([b[x], b[x + 4], b[x + 8], b[x + 12]]);
-        for (y, v) in column.into_iter().enumerate() {
-            b[x + 4 * y] = v;
-        }
-    }
-    b
-}
-
 /// Compact number of the picture behind a reference index.
 pub(crate) fn slot(slice: &Slice, list: usize, index: i8) -> u8 {
     usize::try_from(index).map_or(NO_SLOT, |i| slice.slots[list][i & 31])
@@ -1076,7 +1055,7 @@ fn dc_transform_has_the_rows_of_the_standard() {
         for (j, column) in rows.iter().enumerate() {
             let mut b = [0; 16];
             b[4 * i + j] = 3;
-            let out = square_hadamard(b);
+            let out = hadamard4(b);
             for (at, v) in out.into_iter().enumerate() {
                 assert_eq!(v, 3 * row[at / 4] * column[at % 4]);
             }

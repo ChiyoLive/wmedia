@@ -118,3 +118,53 @@ We then repeated [compare.sh](compare.sh) against `d175529` using normal dispatc
 | macOS Apple M1 | 1.006× | 1.008× | 1.016× | 1.024× |
 
 For a separate correctness check we selected `DspFns::portable()` and `BlockFns::portable()` in a scratch build. One paired round against normal dispatch covered all 24 points on each host. Every stream hash agreed across dispatch paths, machines and the earlier comparison with `fda3e8c`. The portable decoder passed the same 418 checks per host. The scratch build supplies no timing evidence.
+
+## Coefficient arithmetic and intra prediction
+
+The comparison starts at `862ea84`. The [encoder](../../../wmedia_h264_enc/src/quant.rs) still selects matrices, biases and levels. It shares DC transforms and inverse scaling with the decoder. The handwritten prediction and batch-transform kernels are unchanged.
+
+The tables give changes in median nanoseconds per call, with eight alternating rounds. The isolated release probe checks the result of each expression before timing. It compares the former codec-local expressions and the [portable kernels](../../src/h264/portable/mod.rs) in one binary, with the same fixed block sizes and runtime parameters. The [Criterion cases](../../benches/h264.rs) use the group `coefficients`.
+
+| Host | Luma DC transform | Chroma DC round trip | Quantize 4×4 | Quantize 8×8 | Nearest levels 8×8 | Rescale 8×8 | Inverse step |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Linux EPYC 7B13 | −47.57% | −16.77% | −39.73% | −29.35% | +0.47% | +0.21% | −0.91% |
+| Linux Axion | −77.31% | −15.35% | −22.29% | −10.88% | +5.30% | −6.00% | −1.84% |
+| macOS Apple M1 | −70.00% | −8.59% | −32.96% | −5.40% | −5.39% | −4.54% | −3.40% |
+
+| Host | Intra SAD 16×16 | Intra SAD 8×8 | Plane and SAD | Residual pairs | Edge strength | Reconstruction error 4×4 | Add DC 8×8 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Linux EPYC 7B13 | −60.08% | −61.69% | −79.27% | −33.41% | −96.94% | −2.39% | −19.92% |
+| Linux Axion | −49.19% | −71.63% | −68.07% | −8.22% | −87.14% | +0.62% | −51.28% |
+| macOS Apple M1 | −66.35% | −83.17% | −64.51% | −20.57% | −89.84% | +9.49% | −44.72% |
+
+Shifting the inverse factor before multiplying gives the same 32-bit result, even when a damaged stream causes wraparound. Scaling 8×8 blocks initially took 9.62% more time on Axion and 7.23% more on M1. Shifting the factor first eliminated those regressions. On M1 the 4×4 reconstruction error still took 2.08 ns per block, up from 1.90 ns.
+
+The first 8×8 nearest-level kernel processed four coefficients at a time. That raised the cost on EPYC by 20.60%. A separate width sweep found that 16 coefficients per group took 18.91 ns, matching the former 18.91 ns. The table shows the subsequent integrated kernel. Its increase on Axion amounts to 0.44 ns per block. The group size lets the compiler schedule independent products together. It does not imply that the CPU executes one 16-lane multiplication.
+
+### End-to-end checks
+
+For each comparison [compare.sh](compare.sh) encoded the six regression clips on each of four routes for four alternating rounds. Each row below represents 192 encodes across the two builds. Ratios are geometric means of the candidate's median frames per second divided by the control's median on each clip. The decoder columns give the change in time per frame over five speed streams.
+
+| Host | ZeroLatency High | ZeroLatency Baseline | Live | Recording | Decode, 1 thread | Decode, 8 threads |
+|---|---:|---:|---:|---:|---:|---:|
+| Linux EPYC 7B13 | 1.001× | 1.012× | 1.019× | 1.037× | −0.18% | −0.26% |
+| Linux Axion | 0.997× | 1.017× | 1.000× | 1.001× | −0.26% | −0.54% |
+| macOS Apple M1 | 1.012× | 1.009× | 1.017× | 1.007× | −0.45% | −0.17% |
+
+We repeated the encoder comparison directly against `fda3e8c`, before the first H.264 base migration, with the same toolchain, worker count, slice count and presets.
+
+| Host | ZeroLatency High | ZeroLatency Baseline | Live | Recording |
+|---|---:|---:|---:|---:|
+| Linux EPYC 7B13 | 1.010× | 1.030× | 1.040× | 1.050× |
+| Linux Axion | 0.985× | 1.012× | 1.018× | 1.005× |
+| macOS Apple M1 | 1.013× | 1.017× | 1.019× | 1.014× |
+
+The lowest and highest ratios below are for individual clips in the direct comparison. Each host contributed 24 points. The load guard discarded entire groups on busy runs and repeated them. Each accepted group contains four pairs.
+
+| Host | Lowest ratio | Highest ratio | Discarded groups |
+|---|---|---|---:|
+| Linux EPYC 7B13 | 0.999× ZeroLatency High, `game1080` | 1.091× Live, `camera1080` | 0 |
+| Linux Axion | 0.972× ZeroLatency High, `screen1080` | 1.032× Live, `camera1080` | 0 |
+| macOS Apple M1 | 0.991× ZeroLatency High, `camera1080` | 1.062× ZeroLatency Baseline, `screen1080` | 5 |
+
+All encodes for each point produced identical Annex B bytes. One additional round per host selected the portable tables explicitly and reproduced all 24 stream hashes. The detected and forced decoder tables each passed 418 checks per host on 209 streams at one and eight threads. The checks include the 103 streams with permitted refusals. The forced runs check equality only. These are regression comparisons within wmedia and leave external acceptance results unchanged.

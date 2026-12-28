@@ -4,6 +4,8 @@ use crate::vectors::baseline;
 use fearless_simd::{i32x4 as V, i32x8 as W, prelude::*};
 
 pub(super) mod blocks;
+#[cfg(test)]
+mod coeff_tests;
 mod cost;
 mod filter;
 mod prediction;
@@ -13,11 +15,18 @@ mod stats;
 mod transform;
 pub(super) mod transform8;
 pub(super) use cost::*;
+pub use cost::{intra_sad, reconstructed_error};
 pub(super) use filter::*;
+pub use prediction::intra_plane;
 pub(super) use prediction::*;
-pub(super) use quant::*;
+pub(super) use quant::{candidates, chroma_levels, intra16_levels, levels};
+pub use quant::{inverse_step, nearest_levels, quantize, rescale};
 pub(super) use stats::*;
-pub use transform::{forward, inverse, inverse_unrounded, satd};
+pub use stats::{edge_strength, residual_pairs};
+pub use transform::{
+    forward, hadamard, hadamard4, inverse, inverse_chroma_dc, inverse_unrounded, satd,
+};
+pub use transform8::add_dc8;
 
 use fearless_simd::{Bytes as _, i16x8 as H, u8x16 as Bytes, u16x8};
 

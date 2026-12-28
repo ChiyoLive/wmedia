@@ -22,10 +22,7 @@ pub(super) fn refine(
     }
 
     let distortion = |r: &Block| {
-        let mut sse = 0;
-        for i in 0..16 {
-            sse += (src[i] - (pred[i] + r[i]).clamp(0, 255)).pow(2);
-        }
+        let sse = wmedia_dsp::h264::reconstructed_error(src, pred, r);
         i64::from(sse) << 16
     };
     let lambda = price_q8(qp) as i64;

@@ -26,6 +26,31 @@ pub fn satd(residual: Block) -> u32 {
     (a.abs() + b.abs() + c.abs() + d.abs()).reduce_sum() as u32 / 2
 }
 
+/// Unnormalized 2×2 chroma DC Hadamard, in raster order.
+#[inline]
+pub fn hadamard([a, b, c, d]: [i32; 4]) -> [i32; 4] {
+    [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d]
+}
+
+/// Inverse 4:2:0 chroma DC transform. The supplied factor includes the
+/// QP multiplier. The final shift truncates toward negative infinity,
+/// unlike the rounded shift used for the luma DC grid.
+#[inline]
+pub fn inverse_chroma_dc(levels: [i32; 4], factor: i32, shift: u32) -> [i32; 4] {
+    assert!(shift < 32);
+    ((V::load_array(baseline(), hadamard(levels)) * factor) >> shift).to_array()
+}
+
+/// Unnormalized 4×4 luma DC transform in raster order (H.264 §8.5.10).
+/// Applying it twice multiplies each input by sixteen.
+#[inline]
+pub fn hadamard4(block: Block) -> Block {
+    flatten(passes(baseline(), block, |[a, b, c, d]| {
+        let (s, t, u, v) = (a + b, a - b, c + d, c - d);
+        [s + u, s - u, t - v, t + v]
+    }))
+}
+
 /// Forward core transform for 8-bit pixel differences in -255..=255.
 #[inline]
 pub fn forward(b: Block) -> Block {

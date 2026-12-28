@@ -159,3 +159,39 @@ pub(in crate::h264) fn block_error<const N: usize>(
     }
     sum.reduce_sum() as u32
 }
+
+/// Subtract a block prediction and sum the absolute pair sums and
+/// differences on rows 1, 5, 9 and 13. Swapping both pixels of each
+/// pair on a big-endian target leaves both totals unchanged.
+#[inline]
+pub fn residual_pairs(src: &Luma16, pred: &Luma16) -> [i32; 2] {
+    let s = baseline();
+    let mut sums = [H::splat(s, 0); 2];
+    for y in [1, 5, 9, 13] {
+        let words = |v: &Luma16| Bytes::load_array(s, v[y]).bitcast::<u16x8<_>>();
+        let (x, y) = (words(src), words(pred));
+        let lo = (x & 255).bitcast::<H<_>>() - (y & 255).bitcast::<H<_>>();
+        let hi = (x >> 8).bitcast::<H<_>>() - (y >> 8).bitcast::<H<_>>();
+        sums[0] += (lo + hi).abs();
+        sums[1] += (lo - hi).abs();
+    }
+    // Even all 32 pairs at full scale sum to 16,320.
+    sums.map(|v| i32::from(v.reduce_sum()))
+}
+
+/// Largest absolute step between adjacent luma samples, horizontally
+/// or vertically. Only compare neighbours inside the macroblock.
+#[inline]
+pub fn edge_strength(src: &Luma16) -> u8 {
+    let s = baseline();
+    let mut prev = Bytes::load_array(s, src[0]);
+    let mut worst = Bytes::splat(s, 0);
+    for row in src {
+        let x = Bytes::load_array(s, *row);
+        let left = Bytes::splat(s, row[0]).slide::<15>(x);
+        let diff = |p| x.max(p) - x.min(p);
+        worst = worst.max(diff(prev)).max(diff(left));
+        prev = x;
+    }
+    worst.reduce_max()
+}

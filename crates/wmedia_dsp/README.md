@@ -78,6 +78,14 @@ cargo bench --locked -p wmedia_dsp --features dct4 --bench dct4
 
 The [preview kernels](src/h264/portable/preview.rs) use the build target’s guaranteed vector level. They average the centre 2×2 pixels of each complete 4×4 cell and compute absolute differences, histogram distances and the five sums used for correlation. The encoder supplies the two centre rows, clips the visible edges and chooses sample positions. Chroma search uses the same packed absolute differences on contiguous 8×8 blocks. The [preview benchmarks](benches/h264.rs) keep each input length visible to the compiler as in the encoder.
 
+## H.264 coefficient arithmetic
+
+The encoder and decoder share [DC transforms](src/h264/portable/transform.rs). The unnormalized 4×4 luma transform operates on a raster grid. Applying it twice scales the input by 16. The 2×2 chroma butterfly combines four values directly. Its inverse scaling uses one vector and an arithmetic right shift without rounding.
+
+The [coefficient kernels](src/h264/portable/quant.rs) support blocks of 4, 16 or 64 coefficients. `quantize` preserves signs and uses the encoder's bias. For 4×4 and 8×8 trellis search, `nearest_levels` returns unsigned magnitudes rounded to the nearest level. `rescale` rounds halfway cases toward positive infinity and keeps 32-bit wraparound for damaged decoder inputs. `inverse_step` adds one basis contribution before rounding the reconstructed residual.
+
+For intra prediction, `intra_sad` returns vertical, horizontal and DC costs for an 8×8 or 16×16 block. `intra_plane` returns the 16×16 plane and its cost. The encoder decides which modes are legal and resolves ties. The [boundary tests](src/h264/portable/coeff_tests.rs) cover signed shifts, clipping, quadrant selection and worst-case sums.
+
 ## Motion prediction and search
 
 For variance AQ, `luma_variance` returns the population variance rounded down over the visible pixels of a full or cropped macroblock. It computes the sum and squared norm before dividing, preserving the fractional part of the mean. Full 16×16 blocks use AVX2 where available.
