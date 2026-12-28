@@ -1,7 +1,7 @@
 //! Lets [MediaReader](super::MediaReader) use a demuxer that takes successive
 //! chunks. It keeps the events of a chunk until they are wanted.
 use super::{
-    Event, Result,
+    Event, Result, Sample,
     media::{CHUNK, Input, Reads, Stop, ns_of},
 };
 use std::collections::{BTreeMap, VecDeque};
@@ -124,12 +124,26 @@ impl Feed {
     }
 
     pub fn next(&mut self, input: Input<'_>, demuxer: &mut impl Chunks) -> Reads<Option<Event>> {
+        self.next_with(input, demuxer, |_, _, _| Ok(()))
+    }
+
+    /// Also lets `read` see and change each packet once and in order,
+    /// including those that are left out. It gets the time of the first
+    /// packet of the track, too.
+    pub fn next_with<D: Chunks>(
+        &mut self,
+        input: Input<'_>,
+        demuxer: &mut D,
+        mut read: impl FnMut(&D, Option<i64>, &mut Sample) -> Result<()>,
+    ) -> Reads<Option<Event>> {
         loop {
-            while let Some(event) = self.queue.pop_front() {
-                if let Event::Packet(sample) = &event
-                    && let Some(skip) = self.skip.get(&sample.track)
-                {
-                    if !skip.passes(&sample.packet) {
+            while let Some(mut event) = self.queue.pop_front() {
+                if let Event::Packet(sample) = &mut event {
+                    let skip = self.skip.get(&sample.track);
+                    let wanted = skip.is_none_or(|skip| skip.passes(&sample.packet));
+                    let first = self.first.get(&sample.track).copied();
+                    read(demuxer, first, sample)?;
+                    if !wanted {
                         continue;
                     }
                     self.skip.remove(&sample.track);
