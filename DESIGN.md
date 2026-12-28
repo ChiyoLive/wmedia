@@ -86,6 +86,15 @@ flowchart TD
     facade --> scale["wmedia_scale"]
     facade --> fmt["wmedia_format"]
     facade --> audio["wmedia_audio"]
+    facade --> audiofile["wmedia_audio_file"]
+    audiofile --> fmt
+    audiofile --> audio
+    audiofile --> opus["wmedia_opus"]
+    audiofile --> vorbis["wmedia_vorbis"]
+    vorbis --> dsp
+    fmt --> vorbis
+    audiofile --> aac
+    audiofile --> core
     facade --> back["wmedia_hw"]
     enc --> syntax["wmedia_h264"]
     enc --> dsp["wmedia_dsp"]
@@ -121,13 +130,15 @@ flowchart TD
 | `wmedia_av1` | AV1 bitstream reading: OBUs, `av1C`, sequence and picture headers, tiles, film grain parameters, reference pictures, and the decoding process without the part that decodes pictures | core, h264 |
 | `wmedia_vpx_dec` | VP8 and VP9 software decoders with 4:2:0 chroma, VP9 also with 10 bits, and transparency from a second stream | core, dsp, vp9 |
 | `wmedia_aac` | AAC stream description: AudioSpecificConfig, profiles, channel layouts, `esds` bytes and the codec type shared by encoders, decoders and containers | core |
-| `wmedia_format` | sans-IO containers and per-reader mappings. See [supported inputs and outputs](#72-formats-in-the-first-release) | core, aac, av1, h264, h265, vp9, opus headers |
+| `wmedia_format` | sans-IO containers and per-reader mappings. See [supported inputs and outputs](#72-formats-in-the-first-release) | core, aac, av1, h264, h265, vp9, opus and vorbis headers |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
+| `wmedia_vorbis` | Vorbis I modes, packet timing and optional mono and stereo synthesis | core, dsp |
+| `wmedia_audio_file` | Selected file track decoding and sample trimming | core, format, audio, aac, opus, vorbis |
 | `wmedia_audio` | AAC-LC encoder and decoder, optional HE-AAC decoder, stereo downmix; later resampling | core, aac, dsp |
 | `wmedia_opus` | Opus stream descriptions, packet framing and optional SILK, Hybrid and CELT sessions | core |
 | `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | Feature-gated facade | core, other components optional |
-| `wmedia_bench` | Private benchmark, quality and conformance harness against OpenH264, x264, FFmpeg, libopus and libvpx | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, opus, format |
+| `wmedia_bench` | Private benchmark, quality and conformance harness against OpenH264, x264, FFmpeg, libopus and libvpx | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, audio_file, opus, format, scale |
 
 For Opus encoding and decoding and software VP8 and VP9 decoding, the [speed target](crates/wmedia_bench/README.md#dual-speed-comparisons) applies to two controls on the same machine. Each input and setting must reach at least 90% of both the native library's median throughput and FFmpeg's. A missing control leaves the point incomplete. The harness builds pinned native libraries in a private cache and invokes separate programs. Product crates have no dependency on these controls.
 
@@ -296,8 +307,8 @@ Kernels in the first release:
 - Deblocking filter (luma/chroma, strong/weak)
 - Intra prediction (all directions)
 - Variance (for AQ)
-- Pixel format conversion (used by `wmedia_scale`)
-- DCT-IV rotations shared by AAC encoding and decoding. AVX2 handles eight complex samples at a time on x86-64. Other CPUs use the portable implementation.
+- [Pixel conversion](crates/wmedia_dsp/README.md#cpu-pixel-conversion) for `wmedia_scale`. AVX2 and little-endian NEON accelerate UV layout changes. Color transforms and filtering use portable code. The WebAssembly build currently uses the scalar path.
+- [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations) shared by AAC and Vorbis. AVX2 rotates eight complex samples at a time on x86-64. Other CPUs use the portable rotations.
 
 Every kernel must have:
 
@@ -487,7 +498,7 @@ Muxers and demuxers never read or write files or sockets:
 
 The application owns storage and transport. It can use a file, a network stream or browser range requests with the same [reader interfaces](crates/wmedia_format/README.md#read-a-container).
 
-- `MediaReader` is the interface for files. It recognizes all five containers, tells what they contain and seeks in all of them the same way. The caller answers requests for byte ranges, so nothing is read that is not needed.
+- `MediaReader` is the interface for files. It recognizes video containers and standalone audio by content, tells what they contain and seeks in all of them the same way. The caller answers requests for byte ranges, so nothing is read that is not needed.
 - The readers of each container also work alone, for live input such as SRT that has no size and no end.
 - `Mp4Demuxer::poll` requests absolute byte ranges. A caller can skip media to find the index, keep a window for read-ahead and seek in a flat movie. `read` accepts a complete in-memory file.
 - `MatroskaDemuxer`, `MpegTsDemuxer` and `FlvDemuxer` accept successive chunks with `push` and drain on `finish`. Received Cues let Matroska request a new starting position. TS reports program changes and packet loss. FLV validates each tag before delivery and keeps both tracks on a shared millisecond clock.
@@ -507,6 +518,9 @@ Expose a public mapping interface per container. [`Mp4CodecMapping`](crates/wmed
 | Format | mux | demux | Purpose |
 |---|---|---|---|
 | fMP4 | ✅ | ✅ | **Default recording format** |
+| WAVE, native FLAC, MP3 | — | ✅ | Standalone sound through the file reader |
+| Ogg | — | ✅ | One Opus or Vorbis stream |
+| M4A | — | ✅ | AAC via the MP4 reader |
 | MP4 / MOV | MP4 | ✅ | Multi-track MP4 recording and MP4/MOV import |
 | FLV | ✅ | ✅ | File import and RTMP streaming |
 | Raw H.264 Annex B | ✅ | ✅ | Debugging, testing |
@@ -538,10 +552,12 @@ At the end the patch turns the many small media boxes into one, so that players 
 
 ### 8.1 `wmedia_scale`
 
-- First release: conversion between yuv420p / nv12 / bgra / rgba, BT.601 / BT.709, full / limited range; bilinear and bicubic scaling.
-- Kernels live in `wmedia_dsp`. `yuvutils-rs` (BSD-3-Clause OR Apache-2.0) and `fast_image_resize` (MIT OR Apache-2.0) may be referenced or depended on.
+- [CPU conversion](crates/wmedia_scale/README.md) between YUV420P, NV12, BGRA and RGBA, plus YUY2 and YUVA420P input to packed RGB. Support BT.601, BT.709 and BT.2020 non-constant luminance in full and limited range. Both bilinear and bicubic resizing work with borrowed planes and reusable plans. The camera layout stays outside hardware capability lists.
+- Kernels live in `wmedia_dsp`. Evaluate `yuv`, `pic-scale` and `fast_image_resize` under §3.2. The first two are enabled only for [bench experiments](crates/wmedia_bench/research/video/scale/README.md). libyuv runs as a separate native control.
 
 ### 8.2 `wmedia_audio`
+
+For file playback, [`wmedia_audio_file`](crates/wmedia_audio_file/README.md) accepts samples for one selected track and applies preroll, codec delay, edits and seek trimming in the actual output clock. The host receives valid PCM and owns resampling and looping.
 
 - Resampling: reference or depend on `rubato`.
 - `wmedia_opus` implements the core sessions in safe Rust. Its default `codec` feature adds the encoder and decoder. Header parsing and packet reframing also build without it.
@@ -578,6 +594,7 @@ At the end the patch turns the many small media boxes into one, so that players 
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | [0.17.4](https://github.com/remade-with-rust/rusty_h264/pull/40) | [Encoder optimization methodology](https://github.com/remade-with-rust/rusty_h264/blob/main/CHANGELOG.md) and [scroll regression tests](https://github.com/remade-with-rust/rusty_h264/commit/48405e5220eb988397bb1a3ec60c0d8c82583a58) |
 | less-avc | MIT OR Apache-2.0 | 0.1.6 / 2026-12 | Introductory reference for writing H.264 bitstreams in pure Rust |
 | h264-reader | MIT OR Apache-2.0 | 0.10.0 / 2026-12 | API design of a push-based NAL / SPS / PPS parser |
+| [mp3dec](https://github.com/raphlinus/mp3dec/tree/cdaaedc5ddff3304b340ef2f16914cc948f32edd/src) | MIT | 0.1.0 | Layer III tables, transforms and synthesis adapted for [file playback](crates/wmedia_audio_file/README.md#source-and-notices) |
 | [mp4-rust](https://github.com/alfg/mp4-rust) | MIT | Ported 0.14.0 | MP4 boxes, sample tables and fragment parsing (MIT) |
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | Zlib OR MIT OR Apache-2.0 | Ported 0.8.3 | Matroska and WebM elements, blocks and lacing (MIT) |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | MIT OR Apache-2.0 | Ported 0.1.0 | MPEG-TS synchronization, tables, PES and timestamps (MIT) |
@@ -588,7 +605,8 @@ At the end the patch turns the many small media boxes into one, so that players 
 | GStreamer core | LGPL-2.1-or-later | — | **Design only**: caps negotiation, buffer pools, GPU memory abstraction |
 | gst-plugins-rs / gstreamer-rs bindings | MPL-2.0 OR Apache-2.0 OR MIT (choice of one) | 0.25.4 / 2026-09 | How plugins are written on the Rust side; usable under Apache-2.0 |
 | cros-codecs | BSD-3-Clause | 0.0.6 / 2025-06 | Layered design of hardware codec backends, H.264 parser |
-| yuvutils-rs | BSD-3-Clause OR Apache-2.0 | 0.8.3 / 2025-04 | SIMD YUV ↔ RGB conversion |
+| pic-scale | BSD-3-Clause OR Apache-2.0 | 0.7.18 / 2026-12 | SIMD scaling |
+| yuv (yuvutils-rs) | BSD-3-Clause OR Apache-2.0 | 0.8.23 / 2026-12 | SIMD YUV ↔ RGB conversion |
 | fast_image_resize | MIT OR Apache-2.0 | 6.2.0 / 2026-11 | SIMD scaling |
 | rubato | MIT OR Apache-2.0 | 5.1.1 / 2026-12 | Audio resampling |
 | libxaac (Ittiam) | Apache-2.0 | 2026-10 | AAC-LC tables, psychoacoustics, block switching, TNS; SBR and parametric stereo for decoding |

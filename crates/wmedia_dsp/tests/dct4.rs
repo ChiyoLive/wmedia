@@ -74,3 +74,21 @@ fn incomplete_vector_is_rejected() {
 fn short_output_is_rejected() {
     Rotations::detect().post(&[0.; 8], &[0.; 8], &[[0.; 2]; 8], &mut [0.; 15]);
 }
+
+#[test]
+fn planned_cosine_sum_at_every_supported_length() {
+    use wmedia_dsp::dct4::Dct4;
+    for n in (5..=12).map(|i| 1usize << i) {
+        let mut dct = Dct4::new(n, 0.5);
+        for impulse in [0, n / 2, n - 1] {
+            let mut x = vec![0.; n];
+            x[impulse] = 1.;
+            dct.run(&mut x);
+            for (k, &value) in x.iter().enumerate() {
+                let angle =
+                    std::f64::consts::PI * (impulse as f64 + 0.5) * (k as f64 + 0.5) / n as f64;
+                assert!((value - 0.5 * angle.cos() as f32).abs() < 1e-6);
+            }
+        }
+    }
+}

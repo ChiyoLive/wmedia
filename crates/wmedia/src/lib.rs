@@ -4,6 +4,8 @@
 pub use wmedia_aac as aac;
 #[cfg(feature = "audio")]
 pub use wmedia_audio as audio;
+#[cfg(feature = "audio_file")]
+pub use wmedia_audio_file as audio_file;
 #[cfg(feature = "av1")]
 pub use wmedia_av1 as av1;
 pub use wmedia_core as core;

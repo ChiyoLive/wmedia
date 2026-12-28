@@ -4,6 +4,18 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## Unreleased
 
+- `references sync` and `status` include libyuv 1991 by default. Name individual libraries to limit setup. `video scale` gains `--reference libyuv`, `--candidates`, `--csv`, `--require-target` and `i420-half`. The v2 protocol keeps native comparisons separate from the existing scalar histories.
+
+- The AAC-LC file generator explicitly checks both settings of perceptual noise substitution, including seek repeatability and an empty edit.
+- Generated CBR and VBR MP3 checks now separate exact source length from files whose end edits span a packet boundary. Both cases retain exact frame counts.
+- File checks use the active PCM clock at each seek and verify late activation of SBR without overlapping output.
+- The `file_audio` probe identifies unsupported tracks with their original tag and reason and includes the declared audio clock.
+- `tools/file/interop.py` checks generated audio files and ISO extensions in both feature configurations.
+- `file check`, `file speed` and `file report` use the complete-file lock. Build the `file_audio` example with `he-aac` to include the extension vectors. `file/v1/process-audio` measures whole invocations separately from codec-only throughput.
+
+- `video scale` measures generated conversions against the portable kernels, including setup, workspace, warm allocations and frame time. Build the `scale_cpu` example first.
+- [Complete files](datasets/README.md#complete-files) use a third recipe and lock pair, `av.file.csv` and `av.file.lock.csv`. Each input keeps all original bytes. Clip and elementary stream protocols stay unchanged.
+
 - Opus encoding and decoding and software VP8/VP9 decoding now default to [two speed controls](README.md#dual-speed-comparisons). Use `bench.py references sync` first. This builds libopus 1.6.1 and libvpx 1.17.0 from checked archives. Build the Rust example `opus_reference` for Opus. Three programs run in rotating order for a multiple of three rounds. Each input must reach 90% of each control. Use `--require-target` for a failing exit status on a miss. Opus encoding measures each input separately. Use `--channels 1` for mono decoding. `--reference ffmpeg` reads earlier speed comparisons. Direct and dual measurements have separate protocols in schema 2. AAC, GPUs, encoder quality and H.264 keep their existing controls.
 - The audio codec thread timer now supports macOS. The Mac waits for a quiet second in a rolling window and retains the same CPU limits. The VP8 speed set gains two game streams and the VP9 set gains one. When locking IVF inputs, the selected FFmpeg decoder counts displayed frames. This also works with ffprobe versions that cannot select a decoder with `-c:v`.
 

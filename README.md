@@ -10,6 +10,8 @@ The [H.264 decoder](crates/wmedia_h264_dec/README.md) covers progressive Baselin
 
 [Container input](crates/wmedia_format/README.md#read-a-container) reads MP4, fMP4, QuickTime MOV, MKV, WebM with alpha, MPEG-TS and FLV. [`MediaReader`](crates/wmedia_format/README.md#open-a-file) opens any of these files, tells its duration and tracks, and seeks. Supply byte ranges or successive chunks and receive packets with their timestamps and stream descriptions. Enable the `format` feature for `wmedia::format::demux`.
 
+Enable `audio_file` for [audio file import](crates/wmedia_audio_file/README.md). Standalone sound and audio tracks in movies share the same probe, track selection, seek and decode interface. It returns trimmed planar PCM. Inputs include WAVE, FLAC, MP3, Ogg Opus, Ogg Vorbis and AAC in M4A/MP4. See the [examples and integration results](crates/wmedia/UNIVERSAL.md) for CPU video frames and file audio.
+
 P1 provides a [pure Rust H.264 live encoder](crates/wmedia_h264_enc/README.md), [core types](crates/wmedia_core/README.md) and [fMP4, MP4 and FLV recording](crates/wmedia_format/README.md). The [benchmark harness](crates/wmedia_bench/README.md) measures intra and inter modes separately.
 
 P2.2 adds optional Main profile CABAC, quarter-pel motion estimation, macroblock mode decisions and variance AQ. CAVLC remains the default. [Real footage measurements](crates/wmedia_bench/research/video/enc/mac/acceptance.md#before-the-presets) show improved compression. The scalar encoder still falls short of the 1080p60 live target.
@@ -81,8 +83,8 @@ Around the encoder, the first release also provides what a complete application 
 | Capability | Scope |
 |---|---|
 | Video decoding | Pure Rust software decoders for H.264, which shares its SIMD kernels with the encoder, and for VP8 and VP9 with transparency |
-| Muxing / demuxing | Write MP4, fMP4 and FLV. Read MP4, fMP4, MOV, MKV, WebM, MPEG-TS and FLV. The application handles IO. |
-| Pixel processing | Conversion and scaling between yuv420p / nv12 / bgra / rgba |
+| Muxing / demuxing | Write MP4, fMP4 and FLV. Read MP4/M4A, fMP4, MOV, MKV, WebM, MPEG-TS, FLV, WAVE, FLAC, MP3 and single-stream Ogg. The application handles IO. |
+| Pixel processing | [CPU conversion and resizing](crates/wmedia_scale/README.md) between YUV420P, NV12, BGRA and RGBA with caller buffers or pooled frames. YUY2 and YUVA420P input to packed RGB |
 | Audio | Resampling; Opus encoding and decoding; pure Rust AAC-LC encoding and decoding; optional [HE-AAC decoding](crates/wmedia_audio/README.md#decode-aac) with `he-aac` |
 | Hardware acceleration | NVENC encoding, D3D12 and D3D11 decoding of H.264, HEVC, VP9 and AV1 (Windows), VideoToolbox (macOS), WebCodecs (browsers) |
 
@@ -140,6 +142,7 @@ Parts of wmedia are based on or inspired by these open-source projects. Thank yo
 | [libavc](https://android.googlesource.com/platform/external/libavc) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_h264/LICENSE-libavc) | Initial CABAC states of P and B slices |
 | [libxaac](https://github.com/ittiam-systems/libxaac) (Ittiam, Android Open Source Project) | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC tables, the psychoacoustic model and the HE-AAC tools, rewritten in Rust |
 | [libvpx](https://chromium.googlesource.com/webm/libvpx) (WebM Project) | [BSD-3-Clause](crates/wmedia_vpx_dec/LICENSE-libvpx) | VP8 and VP9 tables, transforms, loop filters and the decoding process, rewritten in Rust |
+| [mp3dec](https://github.com/raphlinus/mp3dec) | [MIT](crates/wmedia_audio_file/LICENSE-mp3dec) | MP3 tables, bit reader, transforms and synthesis |
 | [mp4-rust](https://github.com/alfg/mp4-rust) | [MIT](crates/wmedia_format/LICENSE-mp4-rust) | MP4 boxes, sample tables and fragment parsing |
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | [MIT](crates/wmedia_format/LICENSE-matroska-demuxer) | Matroska and WebM elements, blocks and lacing |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | [MIT](crates/wmedia_format/LICENSE-mpeg2) | MPEG-TS synchronization, tables, PES and timestamps |
@@ -161,6 +164,8 @@ To keep its licensing clean, wmedia follows a **clean-room** policy:
 - The H.264 crates include CABAC tables from OpenH264, and the encoder also Rust adaptations of its motion search. Include [Cisco’s BSD-2-Clause notices, terms and disclaimers](crates/wmedia_h264/LICENSE-OpenH264) in source and binary distributions.
 - Other CABAC states come from libavc. Include [its Apache-2.0 notice](crates/wmedia_h264/LICENSE-libavc) as well.
 - The AAC encoder and decoder include numeric tables and Rust adaptations from libxaac. Include [its Apache-2.0 notice](crates/wmedia_audio/LICENSE-libxaac) as well.
+- Retain the [DSP libvpx notice](crates/wmedia_dsp/LICENSE-libvpx) when distributing the DSP crate.
+- For audio file decoding, include the [mp3dec MIT notice](crates/wmedia_audio_file/LICENSE-mp3dec).
 - For the container readers, include the MIT notices for [mp4-rust](crates/wmedia_format/LICENSE-mp4-rust), [matroska-demuxer](crates/wmedia_format/LICENSE-matroska-demuxer) and [mpeg2](crates/wmedia_format/LICENSE-mpeg2).
 - The NVENC adapter includes declarations translated from nv-codec-headers. Include [its MIT notice](crates/wmedia_hw/LICENSE-nv-codec-headers) as well.
 - For binaries that include the Opus codec, distribute the [BSD-3-Clause terms](crates/wmedia_opus/LICENSE-Opus) and [notices](crates/wmedia_opus/NOTICE) with them.

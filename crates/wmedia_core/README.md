@@ -6,6 +6,8 @@ Shared stream, packet, frame, time and codec contracts. No codec or platform dep
 
 This example writes a frame once, presents it twice and returns its slot to a bounded pool.
 
+For converters, `FrameMut::size()` gives the visible size and `planes_mut()` yields disjoint `PlaneMut` views in layout order. Each has its own byte stride. Assign timestamps, damage and color after freezing.
+
 ```rust
 use wmedia_core::{FramePool, Rgba, Rounding, TimeBase, Timestamp, Video};
 

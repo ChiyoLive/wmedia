@@ -23,6 +23,8 @@ wmedia_format = { version = "0.1.0", path = "crates/wmedia_format" }
 wmedia_scale = { version = "0.1.0", path = "crates/wmedia_scale" }
 wmedia_aac = { version = "0.1.0", path = "crates/wmedia_aac" }
 wmedia_audio = { version = "0.1.0", path = "crates/wmedia_audio" }
+wmedia_audio_file = { version = "0.1.0", path = "crates/wmedia_audio_file" }
+wmedia_vorbis = { version = "0.1.0", path = "crates/wmedia_vorbis" }
 wmedia_opus = { version = "0.1.0", path = "crates/wmedia_opus" }
 wmedia_hw = { version = "0.1.0", path = "crates/wmedia_hw" }
 

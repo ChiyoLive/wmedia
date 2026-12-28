@@ -86,6 +86,15 @@ flowchart TD
     facade --> scale["wmedia_scale"]
     facade --> fmt["wmedia_format"]
     facade --> audio["wmedia_audio"]
+    facade --> audiofile["wmedia_audio_file"]
+    audiofile --> fmt
+    audiofile --> audio
+    audiofile --> opus["wmedia_opus"]
+    audiofile --> vorbis["wmedia_vorbis"]
+    vorbis --> dsp
+    fmt --> vorbis
+    audiofile --> aac
+    audiofile --> core
     facade --> back["wmedia_hw"]
     enc --> syntax["wmedia_h264"]
     enc --> dsp["wmedia_dsp"]
@@ -121,13 +130,15 @@ flowchart TD
 | `wmedia_av1` | AV1 码流读取：OBU、`av1C`、序列头和图像头、tile、胶片颗粒参数、参考帧管理，以及除真正解码图像之外的整个解码流程 | core, h264 |
 | `wmedia_vpx_dec` | VP8 和 VP9 软件解码器，支持 4:2:0，VP9 另支持 10 位，并用第二条码流解出透明度 | core, dsp, vp9 |
 | `wmedia_aac` | AAC 流描述：AudioSpecificConfig、profile、声道布局、`esds` 字节，以及编码、解码和容器共用的 codec 类型 | core |
-| `wmedia_format` | sans-IO 容器和各实例独立的格式映射，支持范围见 §7.2 | core、aac、av1、h264、h265、vp9、opus 头部 |
+| `wmedia_format` | sans-IO 容器和各实例独立的格式映射，支持范围见 §7.2 | core、aac、av1、h264、h265、vp9、opus 和 vorbis 头部 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
+| `wmedia_vorbis` | Vorbis I 包时长、模式、可选的单声道和立体声解码 | core, dsp |
+| `wmedia_audio_file` | 文件音轨解码与有效采样裁剪 | core, format, audio, aac, opus, vorbis |
 | `wmedia_audio` | AAC-LC 编解码、可选的 HE-AAC 解码、混成立体声；之后加入重采样 | core, aac, dsp |
 | `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core |
 | `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
-| `wmedia_bench` | 对比 OpenH264、x264、FFmpeg、libopus 和 libvpx 的性能、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, opus, format |
+| `wmedia_bench` | 对比 OpenH264、x264、FFmpeg、libopus 和 libvpx 的性能、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, audio_file, opus, format, scale |
 
 Opus 编解码和 VP8、VP9 软件解码采用[双基准测速](crates/wmedia_bench/README.md#dual-speed-comparisons)。同一台机器上，每个输入和配置的吞吐量中位数都要分别达到原生库和 FFmpeg 的 90%。少一侧对照就记为不完整。测试台在独立缓存中构建锁定版本的原生库，通过独立进程运行对照。产品 crate 不依赖这些对照实现。
 
@@ -296,8 +307,8 @@ kernel 清单（第一版）：
 - 去块滤波（亮度/色度，强/弱）
 - 帧内预测（各方向）
 - 方差计算（AQ）
-- 像素格式转换（供 `wmedia_scale` 使用）
-- AAC 编解码共用的 DCT-IV 前后旋转。x86-64 上的 AVX2 每次处理八个复数采样，其他 CPU 使用可移植实现。
+- 供 `wmedia_scale` 使用的[像素转换](crates/wmedia_dsp/README.md#cpu-pixel-conversion)。AVX2 和小端 NEON 加速 UV 布局变换。转色与滤波使用可移植代码，当前 WebAssembly 构建走标量路径。
+- AAC 与 Vorbis 共用 [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations)。x86-64 上的 AVX2 每次旋转八个复数采样，其他 CPU 使用可移植实现。
 
 每个 kernel 必须满足：
 
@@ -487,7 +498,7 @@ enc.request_idr();
 
 存储和传输由应用负责。本地文件、网络流与浏览器范围请求可复用同一套[读取接口](crates/wmedia_format/README.md#read-a-container)。
 
-- `MediaReader` 是读取文件的接口。它识别全部五种容器，报告文件内容，并用同一种方式跳转。调用方按请求提供字节范围，不会读取不需要的数据。
+- `MediaReader` 是读取文件的接口。它按内容识别视频容器和独立音频文件，报告文件内容，并用同一种方式跳转。调用方按请求提供字节范围，不会读取不需要的数据。
 - 各容器的读取器也可以单独使用，用于 SRT 这类没有大小、没有结尾的直播输入。
 - `Mp4Demuxer::poll` 请求绝对字节范围。应用可以跳过媒体数据寻找索引，预读并复用窗口，也可以在普通 MP4 和 MOV 中定位。`read` 接收完整的内存文件。
 - `MatroskaDemuxer`、`MpegTsDemuxer` 和 `FlvDemuxer` 用 `push` 接收连续数据块，用 `finish` 排空。Matroska 可根据已收到的 Cues 返回新的起读位置，TS 会报告节目变化和丢包。FLV 交付前校验每个标签，音视频共用毫秒时钟。
@@ -507,6 +518,9 @@ enc.request_idr();
 | 格式 | mux | demux | 用途 |
 |---|---|---|---|
 | fMP4 | ✅ | ✅ | **录制默认格式** |
+| WAVE、原生 FLAC、MP3 | — | ✅ | 文件读端导入独立音频 |
+| Ogg | — | ✅ | 单条 Opus 或 Vorbis 逻辑流 |
+| M4A | — | ✅ | 使用 MP4 读端导入 AAC |
 | MP4 / MOV | 仅 MP4 | ✅ | MP4 多音轨录制、MP4 和 MOV 导入 |
 | FLV | ✅ | ✅ | 文件导入和 RTMP 推流 |
 | H.264 Annex B 裸流 | ✅ | ✅ | 调试、测试 |
@@ -538,10 +552,12 @@ enc.request_idr();
 
 ### 8.1 `wmedia_scale`
 
-- 第一版：yuv420p / nv12 / bgra / rgba 之间的转换，BT.601 / BT.709，full / limited range；双线性和 bicubic 缩放。
-- kernel 放在 `wmedia_dsp`。可以参考或依赖 `yuvutils-rs`（BSD-3-Clause OR Apache-2.0）、`fast_image_resize`（MIT OR Apache-2.0）。
+- [CPU 转换](crates/wmedia_scale/README.md)覆盖 YUV420P、NV12、BGRA、RGBA 互转，也能将 YUY2 和 YUVA420P 转为打包 RGB。支持 BT.601、BT.709 和 BT.2020 非恒定亮度矩阵，全范围和有限范围。双线性和双三次缩放均可借用平面并复用转换计划。摄像头的 YUY2 布局不进入硬件能力列表。
+- 转换内核放在 `wmedia_dsp`。按 §3.2 评估 `yuv`、`pic-scale` 和 `fast_image_resize`。前两者只在[测试台实验](crates/wmedia_bench/research/video/scale/README.zh.md)中启用。libyuv 仅作为独立的原生对照。
 
 ### 8.2 `wmedia_audio`
+
+文件播放另由 [`wmedia_audio_file`](crates/wmedia_audio_file/README.md) 接收单条选定音轨的样本，在实际输出时钟上统一处理预卷、编解码延迟、编辑区间和跳转裁剪。返回的 PCM 可直接交给宿主，宿主管理重采样和循环。
 
 - 重采样：参考或依赖 `rubato`。
 - `wmedia_opus` 使用安全 Rust 实现 core 的会话接口。默认的 `codec` 特性开启编解码器。关闭后仍可解析包头和拆组包。
@@ -578,6 +594,7 @@ enc.request_idr();
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | [0.17.4](https://github.com/remade-with-rust/rusty_h264/pull/40) | [编码器优化验证方法](https://github.com/remade-with-rust/rusty_h264/blob/main/CHANGELOG.md)、[屏幕滚动回归测试](https://github.com/remade-with-rust/rusty_h264/commit/48405e5220eb988397bb1a3ec60c0d8c82583a58) |
 | less-avc | MIT OR Apache-2.0 | 0.1.6 / 2026-12 | 纯 Rust H.264 码流写入入门参考 |
 | h264-reader | MIT OR Apache-2.0 | 0.10.0 / 2026-12 | 推送式 NAL / SPS / PPS 解析器的 API 设计 |
+| [mp3dec](https://github.com/raphlinus/mp3dec/tree/cdaaedc5ddff3304b340ef2f16914cc948f32edd/src) | MIT | 0.1.0 | 为[文件播放](crates/wmedia_audio_file/README.md#source-and-notices)移植 Layer III 表、变换与合成 |
 | [mp4-rust](https://github.com/alfg/mp4-rust) | MIT | 移植版本 0.14.0 | MP4 box、样本表和分片解析（MIT） |
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | Zlib OR MIT OR Apache-2.0 | 移植版本 0.8.3 | Matroska 和 WebM 元素、数据块与分帧（MIT） |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | MIT OR Apache-2.0 | 移植版本 0.1.0 | MPEG-TS 同步、节目表、PES 与时间戳（MIT） |
@@ -588,7 +605,8 @@ enc.request_idr();
 | GStreamer 核心 | LGPL-2.1-or-later | — | **仅设计**：caps 协商、buffer pool、GPU 内存抽象 |
 | gst-plugins-rs / gstreamer-rs 绑定 | MPL-2.0 OR Apache-2.0 OR MIT（三选一） | 0.25.4 / 2026-09 | Rust 侧插件的写法；可选 Apache-2.0 授权使用 |
 | cros-codecs | BSD-3-Clause | 0.0.6 / 2025-06 | 硬件编解码后端的分层设计、H.264 解析器 |
-| yuvutils-rs | BSD-3-Clause OR Apache-2.0 | 0.8.3 / 2025-04 | SIMD YUV ↔ RGB 转换 |
+| pic-scale | BSD-3-Clause OR Apache-2.0 | 0.7.18 / 2026-12 | SIMD 缩放 |
+| yuv (yuvutils-rs) | BSD-3-Clause OR Apache-2.0 | 0.8.23 / 2026-12 | SIMD YUV ↔ RGB 转换 |
 | fast_image_resize | MIT OR Apache-2.0 | 6.2.0 / 2026-11 | SIMD 缩放 |
 | rubato | MIT OR Apache-2.0 | 5.1.1 / 2026-12 | 音频重采样 |
 | libxaac（Ittiam） | Apache-2.0 | 2026-10 | AAC-LC 数值表、心理声学、长短块切换、TNS；解码用的 SBR 和参数立体声 |

@@ -31,6 +31,10 @@ AUDIO_CATEGORIES = ("music", "speech", "percussion", "game", "composite", "synth
 CATEGORIES = tuple(dict.fromkeys(VIDEO_CATEGORIES + AUDIO_CATEGORIES))
 NAME = r"[a-z0-9][a-z0-9_-]*"
 SOURCES = {
+    "wpt-media": r"[A-Za-z0-9_-]+\.(?:mp3|wav|mp4|webm|oga)",
+    "gecko-media": r"[A-Za-z0-9_-]+\.(?:mp3|wav|m4a|mp4|flac|ogg|opus)",
+    "test-audio": r"[0-9]+__[A-Za-z0-9_-]+\.(?:flac|wav|mp3|ogg)",
+    "flac-subset": r"\d\d - [A-Za-z0-9 (),_-]+\.flac",
     "youtube": r"[A-Za-z0-9_-]{11}",
     "aom": r"(?:a2_2k|a3_720p|b1_syn|b2_scc)/[A-Za-z0-9_-]+\.y4m",
     "xiph": r"(?:twitch/)?[A-Za-z0-9_-]+\.y4m",
@@ -49,6 +53,10 @@ SOURCES = {
     "iso": r"compressedMp4\.zip",
 }
 FOLDERS = {
+    "wpt-media": "https://raw.githubusercontent.com/web-platform-tests/wpt/4ad746aa56904f76f7ae069c404c66de1e30564d/media/",
+    "gecko-media": "https://raw.githubusercontent.com/mozilla/gecko-dev/5836a062726f715fda621338a17b51aff30d0a8c/dom/media/test/",
+    "test-audio": "https://raw.githubusercontent.com/ArtskydJ/test-audio/ba20d850a4ccdb1cb857c3d6a4ddb322ae3ab393/audio/",
+    "flac-subset": "https://raw.githubusercontent.com/ietf-wg-cellar/flac-test-files/aa7b0c6cf32994c106ae517a08134c28a96ff5b2/subset/",
     "aom": "https://media.xiph.org/video/aomctc/test_set/",
     "xiph-film": "https://media.xiph.org/",
     "itu": "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/",

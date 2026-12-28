@@ -3,8 +3,8 @@
 //! `sidx` box at its start, or found by reading the header of each fragment.
 use super::{
     super::media::{
-        Container, Description, Format, Input, MediaInfo, Precision, Reads, SeekState, Span, Stop,
-        TrackInfo, TrackKind, nanoseconds, ns_of, sound_before,
+        CodecTag, Container, Description, Format, Input, MediaInfo, Precision, Reads, SeekState,
+        Span, Stop, TrackInfo, TrackKind, nanoseconds, ns_of, sound_before,
     },
     Error, Event, MAX_FRAGMENT, MAX_SAMPLES, Mp4Demuxer, Result, TIME,
     boxes::{Cursor, Header, atoms, find},
@@ -450,6 +450,10 @@ impl Mp4Demuxer {
             if !track.enabled || track.video {
                 continue;
             }
+            if track.needs_history() {
+                start = 0;
+                continue;
+            }
             let before = (track.descriptions.iter().flatten())
                 .map(sound_before)
                 .max()
@@ -536,6 +540,7 @@ impl Container for Mp4Demuxer {
                 _ => TrackKind::Other,
             };
             let mut track = TrackInfo::new(index.id, kind, description);
+            track.codec_tag = index.first_entry.map(CodecTag::Mp4);
             let details = &index.details;
             track.name = details.name.clone();
             track.language = details.language.clone();
@@ -559,7 +564,17 @@ impl Container for Mp4Demuxer {
             } else {
                 Precision::Exact
             };
-            track.set_span(valid.or(samples), index.base, precision);
+            // An edit expressed in the movie clock can round past the last
+            // audio unit. Keep the edit on Track, report only covered time.
+            let span = match (valid, samples) {
+                (Some(edit), Some(raw)) if !movie.fragmented && kind == TrackKind::Audio => {
+                    let start = edit.start.max(raw.start);
+                    let end = edit.end.zip(raw.end).map(|(a, b)| a.min(b).max(start));
+                    Some(Span { start, end })
+                }
+                _ => valid.or(samples),
+            };
+            track.set_span(span, index.base, precision);
             if kind == TrackKind::Video {
                 track.frame_rate = index.frame_rate(places.and_then(|p| p.step));
             }

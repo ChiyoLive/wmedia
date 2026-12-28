@@ -8,6 +8,10 @@ description = "Byte-oriented container interfaces and independent codec mappings
 [lints]
 workspace = true
 
+[features]
+# HE-AAC extension headers can be arbitrarily far apart in MP4.
+he-aac = []
+
 [dependencies]
 wmedia_aac.workspace = true
 wmedia_av1.workspace = true
@@ -16,6 +20,7 @@ wmedia_h264.workspace = true
 wmedia_h265.workspace = true
 # Read OpusHead and packet lengths without linking an encoder or decoder.
 wmedia_opus = { version = "0.1.0", path = "../wmedia_opus", default-features = false }
+wmedia_vorbis = { version = "0.1.0", path = "../wmedia_vorbis", default-features = false }
 wmedia_vp9.workspace = true
 
 [dev-dependencies]

@@ -1,0 +1,24 @@
+file_id,group_id,content_id,split,provider,source_id,format_id,member,license,tags
+triangle-roll-wav,vcsl-triangle,vcsl-triangle,dev,vcsl,Idiophones/Struck Idiophones/Triangles/Triangle3_Roll_v2_rr1_Mid.wav,,,CC0-1.0,extra-chunk
+harpsichord-wav,vcsl-harpsichord,vcsl-harpsichord,dev,vcsl,"Chordophones/Zithers/Harpsichord, French/Sustains/Harpsi2_Normal_A#0_rr1_Main.wav",,,CC0-1.0,extra-chunk
+speech-wav,wpt-speech,wpt-speech,dev,wpt-media,speech.wav,,,unknown,speech
+sine-flac,gecko-sine,gecko-sine,dev,gecko-media,sin-441-1s-44100.flac,,,unknown,tone
+drippy-flac,corsica-drippy,corsica-drippy,dev,test-audio,30047__corsica-s__drippy.flac,,,unknown,short
+hires-flac,cellar-hires,cellar-subset,dev,flac-subset,"28 - high resolution audio, default settings.flac",,,CC0-1.0,high-resolution
+cover-flac,cellar-cover,cellar-subset,dev,flac-subset,50 - Extremely large PICTURE.flac,,,CC0-1.0,cover
+sine-lame,gecko-sine,gecko-sine,dev,gecko-media,sin-441-1s-44100-lame.mp3,,,unknown,tone
+sine-mp3,wpt-sine,wpt-sine,dev,wpt-media,sine440.mp3,,,unknown,tone
+speech-mp3,wpt-recognition,wpt-recognition,dev,wpt-media,recognition_context.mp3,,,unknown,speech
+bloibb-mp3,cfork-bloibb,cfork-bloibb,dev,test-audio,8000__cfork__cf-fx-bloibb.mp3,,,unknown,short
+sine-vorbis,gecko-sine,gecko-sine,dev,gecko-media,sin-441-1s-44100.ogg,,,unknown,tone
+drips-vorbis,smcameron-drips,smcameron-drips,dev,test-audio,50775__smcameron__drips2.ogg,,,unknown,short
+sine-opus,gecko-sine,gecko-sine,dev,gecko-media,sin-441-1s-44100.opus,,,unknown,tone
+phase-opus,gecko-phase,gecko-phase,dev,gecko-media,test-stereo-phase-inversion-180.opus,,,unknown,phase
+iso-al00-48,iso-al00-48,iso-al00,dev,iso,compressedMp4.zip,,al00_48.mp4,unknown,conformance
+iso-al05-48,iso-al05-48,iso-al05,dev,iso,compressedMp4.zip,,al05_48.mp4,unknown,conformance
+iso-sbr,iso-sbr-cm,iso-sbr,dev,iso,compressedMp4.zip,,al_sbr_cm_48_2.mp4,unknown,conformance;sbr
+iso-ps,iso-sbr-ps,iso-sbr,dev,iso,compressedMp4.zip,,al_sbr_ps_06.mp4,unknown,conformance;ps
+sine-aac,gecko-sine,gecko-sine,dev,gecko-media,sin-441-1s-44100-afconvert.mp4,,,unknown,tone
+bipbop,gecko-bipbop,gecko-bipbop,dev,gecko-media,bipbop.mp4,,,unknown,sync
+bipbop-late,gecko-bipbop,gecko-bipbop,dev,gecko-media,bipbop-lateaudio.mp4,,,unknown,sync;offset
+counting-webm,wpt-counting,wpt-counting,dev,wpt-media,counting.webm,,,unknown,video-only
