@@ -27,13 +27,7 @@ use windows::{
                 ID3D12Device, ID3D12Fence, ID3D12Resource,
             },
             Dxgi::{
-                Common::{
-                    DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_TYPELESS,
-                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_NV12,
-                    DXGI_FORMAT_P010, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
-                    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_TYPELESS,
-                    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC,
-                },
+                Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC},
                 CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIDevice,
                 IDXGIFactory1,
             },
@@ -41,7 +35,6 @@ use windows::{
     },
     core::Interface as _,
 };
-use wmedia_core::PixelFormat;
 
 /// Problems with an adapter or device, independent of the codec.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -321,8 +314,12 @@ impl Texture {
     }
 
     /// Width and height, if the texture belongs to the device and holds one
-    /// picture with this format.
-    pub(crate) fn size(&self, device: &Device, format: PixelFormat) -> Option<(u32, u32)> {
+    /// picture in a format that the codec takes.
+    pub(crate) fn size(
+        &self,
+        device: &Device,
+        takes: impl Fn(DXGI_FORMAT) -> bool,
+    ) -> Option<(u32, u32)> {
         match (self, device) {
             (
                 Self::D3d11 {
@@ -339,7 +336,7 @@ impl Texture {
                 };
                 let levels = desc.MipLevels.max(1);
                 let fits = owner.is_ok_and(|owner| owner.as_raw() == device.as_raw())
-                    && formats(format).contains(&desc.Format)
+                    && takes(desc.Format)
                     && subresource % levels == 0
                     && subresource / levels < desc.ArraySize
                     && desc.SampleDesc.Count == 1;
@@ -358,36 +355,12 @@ impl Texture {
                 };
                 let fits = mine
                     && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                    && formats(format).contains(&desc.Format)
+                    && takes(desc.Format)
                     && desc.SampleDesc.Count == 1;
                 fits.then_some((desc.Width as u32, desc.Height))
             }
             _ => None,
         }
-    }
-}
-
-/// Texture formats that hold this layout.
-fn formats(format: PixelFormat) -> &'static [DXGI_FORMAT] {
-    match format {
-        PixelFormat::Nv12 => &[DXGI_FORMAT_NV12],
-        PixelFormat::P010 => &[DXGI_FORMAT_P010],
-        PixelFormat::Ayuv => &[DXGI_FORMAT_AYUV],
-        PixelFormat::Bgra => &[
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-            DXGI_FORMAT_B8G8R8A8_TYPELESS,
-        ],
-        PixelFormat::Rgba => &[
-            DXGI_FORMAT_R8G8B8A8_UNORM,
-            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-            DXGI_FORMAT_R8G8B8A8_TYPELESS,
-        ],
-        PixelFormat::Rgb10A2 => &[
-            DXGI_FORMAT_R10G10B10A2_UNORM,
-            DXGI_FORMAT_R10G10B10A2_TYPELESS,
-        ],
-        _ => &[],
     }
 }
 

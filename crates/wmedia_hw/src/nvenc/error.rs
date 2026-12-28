@@ -1,6 +1,7 @@
-use super::{ApiVersion, sys};
-use crate::d3d;
+use super::{ApiVersion, device::textures, sys};
+use crate::d3d::{self, Interface};
 use std::fmt;
+use wmedia_core::PixelFormat;
 
 /// Why NVENC cannot do what was asked. Nothing here is retried or replaced
 /// with another encoder or setting. The application decides what to do next.
@@ -33,6 +34,15 @@ pub enum Error {
     Unsupported {
         /// Name of the setting.
         setting: &'static str,
+    },
+    /// The driver does not encode textures with this format through this
+    /// version of Direct3D. [Capabilities::textures](super::Capabilities::textures)
+    /// lists those it encodes.
+    TextureFormat {
+        /// The chosen input format.
+        format: PixelFormat,
+        /// Version of Direct3D of the session.
+        interface: Interface,
     },
     /// The value is invalid, or it conflicts with another setting.
     Invalid {
@@ -79,6 +89,24 @@ impl fmt::Display for Error {
                 needs.windows_driver()
             ),
             Self::Unsupported { setting } => write!(f, "this GPU does not support {setting}"),
+            Self::TextureFormat { format, interface } => {
+                let version = match interface {
+                    Interface::D3d11 => 11,
+                    Interface::D3d12 => 12,
+                };
+                write!(
+                    f,
+                    "NVENC does not encode {format:?} textures with Direct3D {version}, use"
+                )?;
+                let rgb = format.chroma().is_none();
+                let like =
+                    textures(*interface).filter(|(other, _)| other.chroma().is_none() == rgb);
+                for (n, (other, _)) in like.enumerate() {
+                    let or = if n == 0 { "" } else { " or" };
+                    write!(f, "{or} {other:?}")?;
+                }
+                Ok(())
+            }
             Self::Invalid { setting, reason } => write!(f, "invalid {setting}: {reason}"),
             Self::Device(error) => error.fmt(f),
             Self::Driver {

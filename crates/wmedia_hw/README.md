@@ -186,9 +186,23 @@ A setting that is newer than the open version returns `Error::NeedsNewerApi` wit
 
 - Host memory in all formats the GPU lists, as `wmedia_core` frames. `AnyFrame::from_planes` wraps existing memory.
 - `plane_order` of `H264Config` says how yuv420p frames reach the driver, as Y, V, U (`Yv12`, the default) or Y, U, V (`Iyuv`). The frames and the coded colors are the same, and both copy the same amount of memory. Choose `Iyuv` only without lookahead: on an RTX 3060 with driver 610.88 the combination lost the Direct3D device with `0x887A0006`, mostly at small sizes. NVIDIA's documentation names no such limit, and no other GPU has been tried. `Yv12` and the other formats did not show it.
-- Direct3D 11 textures without a copy.
-- Direct3D 12 textures without a copy. The caller passes the fence and the value that signal the end of its drawing.
+- Direct3D 11 and Direct3D 12 textures without a copy, in the formats of the next table. For Direct3D 12 the caller passes the fence and the value that signal the end of its drawing.
 - [Decoded frames](#decoding) of the same device without a copy.
+
+The driver takes fewer formats as textures than from host memory, and fewer with Direct3D 12:
+
+| Input format | Texture format | Direct3D 11 | Direct3D 12 |
+|---|---|---|---|
+| `Nv12` | `NV12` | Yes | Yes |
+| `P010` | `P010` | Not tried | Not tried |
+| `Ayuv` | `AYUV` | Yes | Yes |
+| `Bgra` | `B8G8R8A8_UNORM` | Yes | Yes |
+| `Rgba` | `R8G8B8A8_UNORM`, `R8G8B8A8_UNORM_SRGB` | Yes | No |
+| `Rgb10A2` | `R10G10B10A2_UNORM` | Yes, coded with 8 bits | No |
+
+`Capabilities::textures` returns this list for one version of Direct3D, limited to what the GPU lists, so an application can choose the format before it creates textures. Draw RGB into `B8G8R8A8_UNORM`, which works with both. Copying an RGBA texture into a BGRA one does not swap red and blue. `P010` is only listed if the GPU codes 10-bit H.264.
+
+Creating a Direct3D 12 encoder for any other format returns `Error::TextureFormat`. `send` returns a texture with another format as `SubmitError::Unsupported`, also typeless ones and `B8G8R8A8_UNORM_SRGB`, which the driver refuses with both versions. The table comes from tests on an RTX 3060 with driver 610.88, because the driver has no query for textures. It lists RGBA for Direct3D 12 as well, creates an encoder for it and then refuses to register the texture. The library does not try formats out at run time: in one of our tests the driver refused a `P010` texture and the whole Direct3D 12 device was lost, which the application shares.
 
 The encoder reads a texture in place. `Encoder::uses` tells when it can be written again. Decoded frames need no such care.
 

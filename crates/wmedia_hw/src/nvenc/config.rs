@@ -1,5 +1,6 @@
 //! H.264 settings, their translation and the tables of what they need.
-use super::{ApiVersion, Capabilities, Error, sys};
+use super::{ApiVersion, Capabilities, Error, device::textures, sys};
+use crate::d3d::Interface;
 use wmedia_core::{BitDepth, Chroma, ColorTags, PixelFormat, Video};
 
 /// Never insert pictures of this kind automatically.
@@ -1139,6 +1140,14 @@ impl H264Config {
     /// Reject settings that the interface version or the GPU lacks, and
     /// combinations that the driver would ignore.
     pub(crate) fn check(&self, caps: &Capabilities, direct3d12: bool) -> Result<(), Error> {
+        // Direct3D 12 sessions take nothing but textures.
+        let interface = Interface::D3d12;
+        if direct3d12 && !textures(interface).any(|(input, _)| input == self.input) {
+            return Err(Error::TextureFormat {
+                format: self.input,
+                interface,
+            });
+        }
         for (setting, needs, used) in SINCE {
             if used(self) && caps.api < *needs {
                 return Err(Error::NeedsNewerApi {

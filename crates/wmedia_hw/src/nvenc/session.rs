@@ -3,6 +3,7 @@ use super::{
     ApiVersion, AreaStatistics, Capabilities, Error, H264Config, Image, Nvenc, Payload, Picture,
     PictureKind, QpMap, RateMode, Report, Slices, Statistics, Status,
     api::{Handle, call},
+    device::textures,
     surface::{HostBuffer, OutputSlot, Target, Textures, fence, with_event},
     sys,
 };
@@ -582,15 +583,16 @@ impl Encoder {
 
     fn matches(&self, image: &Image) -> bool {
         let (size, format) = (self.dimensions(), self.config.input);
+        let takes = |found| textures(self.device.interface()).any(|t| t == (format, found));
         match image {
             Image::Frame(frame) => {
                 matches!(self.device, Device::D3d11(_))
                     && (frame.format(), frame.size()) == (format, self.size)
             }
-            Image::Texture(texture) => texture.size(&self.device, format) == Some(size),
+            Image::Texture(texture) => texture.size(&self.device, takes) == Some(size),
             // Decoders round the size of their textures up.
             Image::Decoded(frame) => {
-                let whole = frame.texture.size(&self.device, format);
+                let whole = frame.texture.size(&self.device, takes);
                 (frame.size, frame.crop) == (self.size, [0, 0])
                     && whole.is_some_and(|whole| whole.0 >= size.0 && whole.1 >= size.1)
             }

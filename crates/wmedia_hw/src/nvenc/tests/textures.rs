@@ -144,7 +144,10 @@ struct Direct3d12 {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     value: u64,
+    /// The GPU loses the device if one of these ends before its copy, also
+    /// the texture, which a refused picture returns at once.
     kept: Vec<(
+        ID3D12Resource,
         ID3D12Resource,
         ID3D12CommandAllocator,
         ID3D12GraphicsCommandList,
@@ -231,7 +234,10 @@ impl Direct3d12 {
             ..Default::default()
         };
         let texture = self.resource(&desc, false);
-        let planes = if format == DXGI_FORMAT_NV12 { 2 } else { 1 };
+        let planes = match format {
+            DXGI_FORMAT_NV12 | DXGI_FORMAT_P010 => 2,
+            _ => 1,
+        };
         let mut layouts = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
         let (mut rows, mut row_bytes, mut total) = ([0u32; 2], [0u64; 2], 0);
         // SAFETY: buffers have room for each plane as reported by the device,
@@ -314,7 +320,7 @@ impl Direct3d12 {
                 .ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             self.value += 1;
             self.queue.Signal(&self.fence, self.value).unwrap();
-            self.kept.push((buffer, allocator, list));
+            self.kept.push((texture.clone(), buffer, allocator, list));
         }
         Texture::D3d12 {
             texture,
@@ -349,81 +355,151 @@ fn direct3d12_textures_wait_for_their_fence() {
     }
 }
 
+/// A device of the interface and a function that makes textures on it.
+fn with_device(interface: Interface, work: impl FnOnce(Device, &mut Make)) {
+    match interface {
+        Interface::D3d11 => {
+            let device = device();
+            let Device::D3d11(d3d) = &device else {
+                unreachable!()
+            };
+            let mut make = |format, size: (u32, u32), pixels: &[u8]| {
+                let pitch = match format {
+                    DXGI_FORMAT_NV12 => size.0,
+                    DXGI_FORMAT_P010 => size.0 * 2,
+                    _ => size.0 * 4,
+                };
+                sized11(d3d, format, size, pixels, pitch)
+            };
+            work(device.clone(), &mut make);
+        }
+        Interface::D3d12 => {
+            let mut gpu = Direct3d12::new();
+            let device = Device::D3d12(gpu.device.clone());
+            work(device, &mut |format, size, pixels| {
+                gpu.sized(format, size, pixels)
+            });
+        }
+    }
+}
+
+type Make<'a> = dyn FnMut(DXGI_FORMAT, (u32, u32), &[u8]) -> Texture + 'a;
+
+const INTERFACES: [Interface; 2] = [Interface::D3d11, Interface::D3d12];
+
 /// Like the test of the same name for host memory.
 #[test]
 #[ignore = "requires an NVIDIA GPU"]
 fn small_textures_work_with_lookahead() {
-    let mut gpu = Direct3d12::new();
-    for small in SMALL {
-        let (width, height) = small;
-        let nv12 = |n: u64| {
-            let luma = (0..height).flat_map(|y| (0..width).map(move |x| sample(x, y, n)));
-            let chroma = std::iter::repeat_n(128, (width * height / 2) as usize);
-            luma.chain(chroma).collect::<Vec<_>>()
-        };
-        let device = device();
-        let Device::D3d11(d3d) = &device else {
-            unreachable!()
-        };
-        run(
-            &mut small_encoder(&device, PixelFormat::Nv12, small),
-            24,
-            |n| {
-                Picture::new(
-                    sized11(d3d, DXGI_FORMAT_NV12, small, &nv12(n), width),
-                    at(n),
-                )
-            },
-        );
-        let device = Device::D3d12(gpu.device.clone());
-        run(
-            &mut small_encoder(&device, PixelFormat::Nv12, small),
-            24,
-            |n| Picture::new(gpu.sized(DXGI_FORMAT_NV12, small, &nv12(n)), at(n)),
-        );
+    use super::session::samples;
+    for interface in INTERFACES {
+        for (input, format) in [
+            (PixelFormat::Nv12, DXGI_FORMAT_NV12),
+            (PixelFormat::Bgra, DXGI_FORMAT_B8G8R8A8_UNORM),
+        ] {
+            for small in SMALL {
+                // A new device each time, so that nothing hides a lost one.
+                with_device(interface, |device, make| {
+                    let mut encoder = small_encoder(&device, input, small);
+                    run(&mut encoder, 24, |n| {
+                        let planes = samples(input, small, |x, y| [sample(x, y, n), 110, 140]);
+                        Picture::new(make(format, small, &planes.concat()), at(n))
+                    });
+                    assert!(!device.lost(), "{interface:?} {input:?} {small:?}");
+                });
+            }
+        }
     }
 }
 
 /// Desktop capture delivers BGRA. The GPU converts it as the tags say.
 #[test]
 #[ignore = "requires an NVIDIA GPU and ffmpeg"]
-fn bgra_textures_are_converted_as_tagged() {
-    use super::session::{COLORS, convert, middles, quarter};
-    let pixels: Vec<u8> = (0..SIZE.1)
-        .flat_map(|y| (0..SIZE.0).map(move |x| COLORS[quarter(x, y)]))
-        .flat_map(|[r, g, b]| [b, g, r, 255])
-        .collect();
-    let mut gpu = Direct3d12::new();
-    for direct3d12 in [false, true] {
-        let device = if direct3d12 {
-            Device::D3d12(gpu.device.clone())
-        } else {
-            device()
-        };
-        let nvenc = Nvenc::open(device.clone()).unwrap();
-        let mut config = nvenc
-            .preset(Preset::P4, Tuning::LowLatency, PixelFormat::Bgra)
-            .unwrap();
-        config.rate.mode = RateMode::ConstantQp;
-        config.rate.constant_qp = Qp::all(8);
-        config.vui.color = Some(wmedia_core::ColorTags::BT709);
-        let mut encoder = nvenc
-            .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
-            .unwrap();
-        let (packets, _) = run(&mut encoder, 4, |n| {
-            let texture = if let Device::D3d11(d3d) = &device {
-                filled11(d3d, DXGI_FORMAT_B8G8R8A8_UNORM, &pixels, SIZE.0 * 4)
-            } else {
-                gpu.texture(DXGI_FORMAT_B8G8R8A8_UNORM, &pixels)
+fn every_listed_texture_format_keeps_its_colors() {
+    use super::session::{COLORS, convert, middles, quarter, samples};
+    for interface in INTERFACES {
+        with_device(interface, |device, make| {
+            let listed = |device: &Device| {
+                let nvenc = Nvenc::open(device.clone()).unwrap();
+                nvenc.capabilities().textures(interface)
             };
-            Picture::new(texture, at(n))
-        });
-        let seen = middles(&decode(stream(&packets), "yuv444p"));
-        for (rgb, seen) in COLORS.iter().zip(seen) {
-            for (want, seen) in convert(*rgb, 0.2126, 0.0722, false).iter().zip(seen) {
-                assert!((want - f64::from(seen)).abs() < 1.5, "{want} {seen}");
+            for (input, format) in listed(&device) {
+                let planes = samples(input, SIZE, |x, y| COLORS[quarter(x, y)]);
+                let texture = make(format, SIZE, &planes.concat());
+                for tuning in [Tuning::LowLatency, Tuning::HighQuality] {
+                    let nvenc = Nvenc::open(device.clone()).unwrap();
+                    let mut config = nvenc.preset(Preset::P4, tuning, input).unwrap();
+                    config.rate.mode = RateMode::ConstantQp;
+                    config.rate.constant_qp = Qp::all(8);
+                    config.vui.color = Some(wmedia_core::ColorTags::BT709);
+                    config.coding.depth = BitDepth::Eight;
+                    let mut encoder = nvenc
+                        .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
+                        .unwrap();
+                    // The same texture again and again.
+                    let (packets, _) =
+                        run(&mut encoder, 6, |n| Picture::new(texture.clone(), at(n)));
+                    assert!(!encoder.uses(&texture));
+                    let seen = middles(&decode(stream(&packets), "yuv444p"));
+                    println!("{interface:?} {format:?} {tuning:?} {seen:?}");
+                    for (color, seen) in COLORS.iter().zip(seen) {
+                        let (want, limit) = match input.chroma() {
+                            Some(_) => (color.map(f64::from), 2.5),
+                            None => (convert(*color, 0.2126, 0.0722, false), 1.5),
+                        };
+                        for (want, seen) in want.iter().zip(seen) {
+                            let error = (want - f64::from(seen)).abs();
+                            assert!(error < limit, "{interface:?} {format:?} {want} {seen}");
+                        }
+                    }
+                }
             }
-        }
+        });
+    }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn textures_that_the_driver_refuses_never_reach_it() {
+    use wmedia_core::SubmitError;
+    let pixels = vec![128; (SIZE.0 * SIZE.1 * 4) as usize];
+    for interface in INTERFACES {
+        with_device(interface, |device, make| {
+            let open = |input| {
+                let nvenc = Nvenc::open(device.clone()).unwrap();
+                let mut config = nvenc.preset(Preset::P1, Tuning::LowLatency, input).unwrap();
+                config.coding.depth = BitDepth::Eight;
+                nvenc.encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
+            };
+            for (input, format) in [
+                (PixelFormat::Bgra, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
+                (PixelFormat::Bgra, DXGI_FORMAT_B8G8R8A8_TYPELESS),
+                (PixelFormat::Rgba, DXGI_FORMAT_R8G8B8A8_TYPELESS),
+                (PixelFormat::Rgb10A2, DXGI_FORMAT_R10G10B10A2_TYPELESS),
+            ] {
+                let Ok(mut encoder) = open(input) else {
+                    assert_eq!(interface, Interface::D3d12);
+                    continue;
+                };
+                let texture = make(format, SIZE, &pixels);
+                let sent = encoder.send(Picture::new(texture, at(0)));
+                assert!(matches!(sent, Err(SubmitError::Unsupported(_))), "{sent:?}");
+            }
+            if interface == Interface::D3d12 {
+                let nvenc = Nvenc::open(device.clone()).unwrap();
+                let taken = nvenc.capabilities().textures(interface);
+                for input in PixelFormat::ALL {
+                    if !taken.iter().any(|t| t.0 == input) && input != PixelFormat::P010 {
+                        let refused = Error::TextureFormat {
+                            format: input,
+                            interface,
+                        };
+                        assert_eq!(open(input).err(), Some(refused));
+                    }
+                }
+            }
+            assert!(!device.lost());
+        });
     }
 }
 
