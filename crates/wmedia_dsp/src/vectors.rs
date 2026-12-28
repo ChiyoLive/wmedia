@@ -43,12 +43,12 @@ pub(crate) fn baseline() -> impl Simd {
     }
 }
 
-#[cfg(any(feature = "h264", feature = "vp8", feature = "vp9"))]
-use fearless_simd::{i32x4 as V, prelude::*};
-
-#[cfg(any(feature = "h264", feature = "vp8", feature = "vp9"))]
+#[cfg(any(feature = "h264", feature = "mp3", feature = "vp8", feature = "vp9"))]
 #[inline(always)]
-pub(crate) fn transpose<S: Simd>([a, b, c, d]: [V<S>; 4]) -> [V<S>; 4] {
+pub(crate) fn transpose<S: Simd, V: fearless_simd::SimdBase<S> + fearless_simd::SimdInto<V, S>>(
+    [a, b, c, d]: [V; 4],
+) -> [V; 4] {
+    const { assert!(V::LEN == 4) };
     let (ac0, ac1) = a.interleave(c);
     let (bd0, bd1) = b.interleave(d);
     let (a, b) = ac0.interleave(bd0);

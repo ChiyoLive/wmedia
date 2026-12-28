@@ -2,7 +2,7 @@
 name = "wmedia_dsp"
 version.workspace = true
 edition.workspace = true
-license = "Apache-2.0 AND BSD-3-Clause"
+license = "Apache-2.0 AND BSD-3-Clause AND MIT"
 description = "Portable and platform-specific kernels for codecs and pixel processing. No stream or session management."
 
 [lints]
@@ -16,9 +16,13 @@ all-features = true
 aac = ["audio", "dct4"]
 audio = ["dep:fearless_simd"]
 dct4 = ["dep:fearless_simd"]
+flac = ["dep:fearless_simd"]
 h264 = ["dep:fearless_simd", "dep:wmedia_core"]
+mp3 = ["audio"]
 opus = ["audio"]
+pcm = ["dep:fearless_simd"]
 pixel = ["dep:fearless_simd", "dep:wmedia_core"]
+vorbis = ["audio", "dct4"]
 vp8 = ["dep:fearless_simd"]
 vp9 = ["dep:fearless_simd"]
 

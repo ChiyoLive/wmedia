@@ -167,7 +167,7 @@ To keep its licensing clean, wmedia follows a **clean-room** policy:
 - Other CABAC states come from libavc. Include [its Apache-2.0 notice](crates/wmedia_h264/LICENSE-libavc) as well.
 - The AAC encoder and decoder include numeric tables and Rust adaptations from libxaac. Include [its Apache-2.0 notice](crates/wmedia_audio/LICENSE-libxaac) as well.
 - Retain the [DSP libvpx notice](crates/wmedia_dsp/LICENSE-libvpx) when distributing the DSP crate.
-- For audio file decoding, include the [mp3dec MIT notice](crates/wmedia_audio_file/LICENSE-mp3dec).
+- Retain the mp3dec MIT notice in the [audio file decoder](crates/wmedia_audio_file/LICENSE-mp3dec) and the [DSP synthesis kernels](crates/wmedia_dsp/LICENSE-mp3dec).
 - For the container readers, include the MIT notices for [mp4-rust](crates/wmedia_format/LICENSE-mp4-rust), [matroska-demuxer](crates/wmedia_format/LICENSE-matroska-demuxer) and [mpeg2](crates/wmedia_format/LICENSE-mpeg2).
 - The NVENC adapter includes declarations translated from nv-codec-headers. Include [its MIT notice](crates/wmedia_hw/LICENSE-nv-codec-headers) as well.
 - For binaries that include the Opus codec, distribute the [BSD-3-Clause terms](crates/wmedia_opus/LICENSE-Opus) and [notices](crates/wmedia_opus/NOTICE) with them.

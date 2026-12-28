@@ -8,7 +8,11 @@ use super::{
 };
 use std::f64::consts::FRAC_PI_2;
 use wmedia_core::PcmBlock;
-use wmedia_dsp::dct4::Dct4;
+use wmedia_dsp::{
+    audio,
+    dct4::Dct4,
+    vorbis::{decouple, lap, unfold},
+};
 
 fn line(x0: usize, x1: usize, y0: i32, y1: i32, x: usize) -> i32 {
     y0 + (y1 - y0) * (x - x0) as i32 / (x1 - x0) as i32
@@ -188,28 +192,8 @@ impl Plan {
     }
     fn inverse(&mut self, x: &mut [f32]) -> Vec<f32> {
         self.dct.run(x);
-        let (a, b) = x.split_at(x.len() / 2);
-        b.iter()
-            .copied()
-            .chain(x.iter().rev().map(|&v| -v))
-            .chain(a.iter().map(|&v| -v))
-            .collect()
+        unfold(x)
     }
-}
-
-fn lap(prev: &[f32], current: &[f32], slope: &[f32]) -> Vec<f32> {
-    let len = (prev.len() + current.len()) / 4;
-    let start = (prev.len() - slope.len() * 2) / 4;
-    let end = start + slope.len();
-    let mut out = Vec::with_capacity(len);
-    out.extend_from_slice(&prev[prev.len() / 2..prev.len() / 2 + start]);
-    let a = &prev[prev.len() / 2 + start..];
-    let b = &current[current.len() / 2 + start - len..];
-    for (i, &gain) in slope.iter().enumerate() {
-        out.push(a[i] * slope[slope.len() - 1 - i] + b[i] * gain);
-    }
-    out.extend_from_slice(&current[current.len() / 2 + end - len..current.len() / 2]);
-    out
 }
 
 /// Synthesis state for one Vorbis logical stream.
@@ -286,25 +270,15 @@ impl Decoder {
             }
         }
         for &(m, a) in mapping.pairs.iter().rev() {
-            for i in 0..n {
-                let (mag, angle) = (freq[m][i], freq[a][i]);
-                let delta = if mag > 0. { angle } else { -angle };
-                if angle > 0. {
-                    freq[a][i] = mag - delta;
-                } else {
-                    freq[m][i] = mag + delta;
-                    freq[a][i] = mag;
-                }
-            }
+            let [magnitude, angle] = freq.get_disjoint_mut([m, a]).map_err(|_| Error::Invalid)?;
+            decouple(magnitude, angle);
         }
         let mut blocks = Vec::with_capacity(channels);
         for (ch, (spectrum, floor)) in freq.iter_mut().zip(floors).enumerate() {
             if used[ch] {
-                for (x, scale) in spectrum.iter_mut().zip(floor) {
-                    *x *= scale;
-                }
+                audio::multiply(spectrum, &floor);
                 let block = self.plan[which].inverse(spectrum);
-                if block.iter().any(|x| !x.is_finite()) {
+                if !audio::finite(&block) {
                     return Err(Error::Invalid);
                 }
                 blocks.push(block);

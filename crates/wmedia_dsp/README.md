@@ -13,7 +13,7 @@ Follow the [DSP module boundaries](../../DESIGN.md#dsp-module-boundaries). Keep 
 - [Pixel](src/pixel/mod.rs) separates [sampling data](src/pixel/types.rs), [dispatch](src/pixel/dispatch.rs) and [portable kernels](src/pixel/portable/mod.rs). The only handwritten override is [AVX2 packing](src/pixel/x86/avx2.rs). Its private token can only be constructed after detecting AVX2. The common entry point rejects invalid lengths and finishes the final incomplete block.
 - `Layout::convert` accepts a `Conversion` with borrowed `Grid` views. The caller validates the planes and provides the output dimensions. No sample tables are copied and no backend is selected inside a pixel loop.
 
-The features `h264`, `vp8`, `vp9`, `pixel`, `audio`, `dct4`, `aac` and `opus` select the respective groups of kernels. None is on by default.
+The features `h264`, `vp8`, `vp9`, `pixel`, `audio`, `dct4`, `aac`, `opus`, `pcm`, `flac`, `mp3` and `vorbis` select the respective groups of kernels. None is on by default.
 
 ## Audio kernels
 
@@ -21,7 +21,16 @@ The features `h264`, `vp8`, `vp9`, `pixel`, `audio`, `dct4`, `aac` and `opus` se
 - [AAC](src/aac/mod.rs) uses `audio` and `dct4` for AAC-LC. The base folds the input, applies windows, combines overlapping blocks and processes bands. It keeps the four independent sums and whole-group limit of the encoder’s TNS estimator. The codec owns the psychoacoustic model, filter history, bit allocation and bitstream.
 - [Opus](src/opus/mod.rs) uses `audio` for SILK and CELT. The kernels include fixed- and floating-point prediction, sample conversion, pre-emphasis, mode transitions, band operations and the CELT MDCT. SILK history scaling narrows after the shift. The Q12 analysis filter wraps intermediate sums and saturates only its final result. The [mixed-radix FFT](src/opus/portable/fft.rs) uses the codec’s 480-point circle, packed at compile time for the four transform sizes. Intermediate groups store four real values followed by four imaginary values. The first and final stages keep ordinary complex samples at the API boundary. No per-frame table allocation or new transform buffer is required.
 
-Opus kernels retain the [Opus attribution](NOTICE) and [license](LICENSE-Opus).
+Opus kernels retain the [Opus attribution](./NOTICE) and [license](LICENSE-Opus).
+
+## File audio kernels
+
+[FileDecoder](../wmedia_audio_file/README.md) owns packet validation, track state, timing and presentation trimming. The `pcm` feature alone is sufficient for its uncompressed formats. The other formats are optional.
+
+- [PCM](src/pcm/mod.rs) converts unsigned 8-bit and little-endian signed 16/24/32-bit samples to interleaved f32. Float32 input keeps finite values, including negative zero. Incomplete samples and non-finite floats fail.
+- [FLAC](src/flac/mod.rs) reconstructs fixed and LPC subframes and decorrelates stereo. The nearest two taps feed the next two predictions. The remaining taps accumulate contributions to later samples in parallel. Narrow accumulators require a worst-case bound on every partial sum. A 33-bit side signal uses 64-bit products. One to three taps stay local.
+- [MP3](src/mp3/mod.rs) performs antialiasing, hybrid synthesis, frequency inversion and polyphase synthesis. Independent subbands or time slots share lanes. Mixed block boundaries and the last pair of slots keep their original order. Retain the [mp3dec license](LICENSE-mp3dec) and [attribution](./NOTICE).
+- [Vorbis](src/vorbis/mod.rs) covers channel decoupling, unfolding the shared DCT-IV and lapping short and long windows. The decoder chooses the windows and keeps the preceding block.
 
 ## Opus pitch correlation
 

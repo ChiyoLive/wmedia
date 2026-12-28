@@ -174,3 +174,21 @@ The first vector FFT gathered strided rotations and repeatedly interleaved the c
 All four FFT sizes and both MDCT directions, including strided input and output, reproduced the control's 81,280 bytes. The [Criterion cases](../../benches/opus.rs) isolate the in-place FFT and the SILK analysis filter. For AAC, the first window implementation cost up to 4.13% on the M1 AAC-LC speed inputs. Inlining the overlap and short-window loops exposes their fixed lengths at the caller. The largest remaining AAC-LC increase on M1 was 1.88% on `al07_48`. The silence check handles 16 spectral lines at a time, accepting either sign of zero.
 
 Each host also checked all 12 Opus vectors in mono and stereo, including the final range. Decoded PCM matched the control exactly across 184,685,760 bytes. The AAC checks covered six cached streams on Linux (67,502,080 bytes) and thirteen on macOS, including HE-AAC (100,167,680 bytes). On each machine the two development inputs `triangle-roll` and `harpsichord` at three bitrates per codec produced the same packets and passed FFmpeg interoperability. These are migration checks. They do not change the external speed or quality thresholds.
+
+## File audio base kernels
+
+The comparison used the 13 relevant tracks in the locked `av.file` development split. Every full pass matched the preceding decoder's PCM and timeline. Each machine checked 33,351,784 PCM bytes, rewinds and 78 seek targets. The lossless PCM and FLAC files also matched their independent sample hashes. The lossy formats use interoperability tests alongside the previous-build comparison.
+
+| Host | PCM, 3 tracks | FLAC, 4 tracks | MP3, 4 tracks | Vorbis, 2 tracks |
+|---|---:|---:|---:|---:|
+| Linux EPYC 7B13 | −40.83% | −11.30% | −14.40% | −12.23% |
+| Linux Axion | −33.69% | −8.58% | −16.41% | −5.97% |
+| macOS Apple M1 | −33.28% | −13.80% | −12.26% | −11.52% |
+
+Values show the change in time per pass of the `file_audio` example. Each input used the same pass count for both builds. The ratios use medians of eight alternating rounds with the load guard (ten for the final FLAC comparison), then a geometric mean by format. The PCM sample covers two 16-bit tracks and one 24-bit track. Other supported widths have correctness checks. On EPYC the individual `cover-flac` track took 1.65% longer. The other three FLAC tracks took 11.68% to 17.12% less time.
+
+The initial MP3 layout doubled the EPYC processing time. A four-band transpose and groups of four synthesis slots removed most of the repeated loads.
+
+For FLAC, the nearest two taps update the next two predictions while vector lanes apply the remaining taps to later samples. On each host this lowered the geometric mean of time ratios compared with keeping only the first tap on the dependency chain. The 32-bit path uses an absolute bound on every partial sum. Wider input, including 33-bit side signals, retains a 64-bit path. The [ramp test](../../src/flac/tests.rs) checks all 32 orders at three depths.
+
+We tried runtime selection of the vector level for prediction. On EPYC this cost 139.77% more than the original decoder on `hires-flac`. Restricting detection to 32-bit accumulators removed that loss but increased `cover-flac` time by 13.91%. The retained implementation uses the guaranteed vector level throughout.

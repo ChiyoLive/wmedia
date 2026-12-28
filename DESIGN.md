@@ -88,6 +88,7 @@ flowchart TD
     facade --> audio["wmedia_audio"]
     facade --> audiofile["wmedia_audio_file"]
     audiofile --> fmt
+    audiofile --> dsp
     audiofile --> audio
     audiofile --> opus["wmedia_opus"]
     audiofile --> vorbis["wmedia_vorbis"]
@@ -134,7 +135,7 @@ flowchart TD
 | `wmedia_format` | sans-IO containers and per-reader mappings. See [supported inputs and outputs](#72-formats-in-the-first-release) | core, aac, av1, h264, h265, vp9, opus and vorbis headers |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
 | `wmedia_vorbis` | Vorbis I modes, packet timing and optional mono and stereo synthesis | core, dsp |
-| `wmedia_audio_file` | Selected file track decoding and sample trimming | core, format, audio, aac, opus, vorbis |
+| `wmedia_audio_file` | Selected file track decoding and sample trimming | core, dsp, format, audio, aac, opus, vorbis |
 | `wmedia_audio` | AAC-LC encoder and decoder, optional HE-AAC decoder, stereo downmix; later resampling | core, aac, dsp |
 | `wmedia_opus` | Opus stream descriptions, packet framing and optional SILK, Hybrid and CELT sessions | core, dsp (with a codec) |
 | `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |

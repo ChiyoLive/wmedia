@@ -50,6 +50,14 @@ const CODE: &[(&str, &str, &[&str])] = &[
     ("wmedia_dsp", "opus", &["opus_enc", "opus_dec"]),
     ("wmedia_dsp", "aac", &["aac_enc", "aac_dec"]),
     ("wmedia_dsp", "dct4", &["aac_enc", "aac_dec", "vorbis_dec"]),
+    ("wmedia_dsp", "flac", &["flac_dec"]),
+    ("wmedia_dsp", "mp3", &["mp3_dec"]),
+    (
+        "wmedia_dsp",
+        "pcm",
+        &["audio_file", "flac_dec", "mp3_dec", "vorbis_dec"],
+    ),
+    ("wmedia_dsp", "vorbis", &["vorbis_dec"]),
     ("wmedia_dsp", "pixel", &["scale"]),
 ];
 
@@ -57,7 +65,6 @@ const CODE: &[(&str, &str, &[&str])] = &[
 const SHARED: &[&str] = &[
     "aac",
     "audio",
-    "audio_file",
     "av1",
     "dsp",
     "format",

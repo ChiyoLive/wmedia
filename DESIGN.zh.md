@@ -88,6 +88,7 @@ flowchart TD
     facade --> audio["wmedia_audio"]
     facade --> audiofile["wmedia_audio_file"]
     audiofile --> fmt
+    audiofile --> dsp
     audiofile --> audio
     audiofile --> opus["wmedia_opus"]
     audiofile --> vorbis["wmedia_vorbis"]
@@ -134,7 +135,7 @@ flowchart TD
 | `wmedia_format` | sans-IO 容器和各实例独立的格式映射，支持范围见 §7.2 | core、aac、av1、h264、h265、vp9、opus 和 vorbis 头部 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
 | `wmedia_vorbis` | Vorbis I 包时长、模式、可选的单声道和立体声解码 | core, dsp |
-| `wmedia_audio_file` | 文件音轨解码与有效采样裁剪 | core, format, audio, aac, opus, vorbis |
+| `wmedia_audio_file` | 文件音轨解码与有效采样裁剪 | core, dsp, format, audio, aac, opus, vorbis |
 | `wmedia_audio` | AAC-LC 编解码、可选的 HE-AAC 解码、混成立体声；之后加入重采样 | core, aac, dsp |
 | `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core，dsp（启用编解码时） |
 | `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |

@@ -5,7 +5,14 @@
 )]
 #![deny(unsafe_code)]
 
-#[cfg(any(feature = "audio", feature = "h264", feature = "vp8", feature = "vp9"))]
+#[cfg(any(
+    feature = "flac",
+    feature = "pcm",
+    feature = "audio",
+    feature = "h264",
+    feature = "vp8",
+    feature = "vp9"
+))]
 mod vectors;
 
 #[cfg(feature = "audio")]
@@ -13,6 +20,15 @@ pub mod audio;
 
 #[cfg(feature = "aac")]
 pub mod aac;
+
+#[cfg(feature = "flac")]
+pub mod flac;
+#[cfg(feature = "mp3")]
+pub mod mp3;
+#[cfg(feature = "pcm")]
+pub mod pcm;
+#[cfg(feature = "vorbis")]
+pub mod vorbis;
 
 /// 8-bit H.264 motion, transform and filtering kernels.
 #[cfg(feature = "h264")]

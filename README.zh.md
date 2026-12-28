@@ -167,7 +167,7 @@ wmedia 以 [Apache-2.0](LICENSE) 许可证发布。除非你另有明确声明�
 - 另一部分 CABAC 初始状态来自 libavc。请同样保留[它的 Apache-2.0 声明](crates/wmedia_h264/LICENSE-libavc)。
 - AAC 编码器和解码器包含 libxaac 的数值表和以 Rust 改写的算法。请同样保留[它的 Apache-2.0 声明](crates/wmedia_audio/LICENSE-libxaac)。
 - 分发 DSP crate 时，请保留 [libvpx 声明](crates/wmedia_dsp/LICENSE-libvpx)。
-- 分发音频文件解码器时，请保留 [mp3dec 的 MIT 声明](crates/wmedia_audio_file/LICENSE-mp3dec)。
+- 分发[音频文件解码器](crates/wmedia_audio_file/LICENSE-mp3dec)和 [DSP 合成内核](crates/wmedia_dsp/LICENSE-mp3dec)时，请保留 mp3dec 的 MIT 声明。
 - 分发解封装器时，请保留 [mp4-rust](crates/wmedia_format/LICENSE-mp4-rust)、[matroska-demuxer](crates/wmedia_format/LICENSE-matroska-demuxer) 和 [mpeg2](crates/wmedia_format/LICENSE-mpeg2) 的 MIT 声明。
 - NVENC 适配层包含由 nv-codec-headers 翻译的声明。请同样保留[它的 MIT 声明](crates/wmedia_hw/LICENSE-nv-codec-headers)。
 - 分发包含 Opus 编解码内核的二进制文件时，请附上 [BSD-3-Clause 许可](crates/wmedia_opus/LICENSE-Opus)和[来源声明](crates/wmedia_opus/NOTICE)。

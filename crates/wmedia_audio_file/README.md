@@ -2,6 +2,8 @@
 
 Decode one audio track from [MediaReader](../wmedia_format/README.md#open-a-file) to planar PCM. The host owns IO, selection, buffering, resampling and playback. No window, audio device or video decoder is required. See the [file example](../wmedia/examples/audio_file.rs).
 
+[File audio kernels](../wmedia_dsp/README.md#file-audio-kernels) convert PCM, reconstruct FLAC and synthesize Layer III and Vorbis samples. PCM conversion is always available here. Each compressed format still requires its decoder feature. The reader and decoder retain the sample clock, preroll, trim and seek state.
+
 | Features on `wmedia` | Available to the application |
 |---|---|
 | `mp4_demux`, `mkv_demux`, `wave_demux`, `flac_demux`, `mp3_demux`, `ogg_demux` and [others](../wmedia/README.md#containers) | Probe, list tracks, seek and read encoded packets of this container |
@@ -47,4 +49,4 @@ The [Matroska tests](tests/matroska.rs) cover AAC and Opus in MKV and Opus in We
 
 ## Source and notices
 
-Layer III entropy tables, scalefactors, stereo processing, transforms, filter bank and bit cache are adapted from [mp3dec 0.1.0](https://github.com/raphlinus/mp3dec/tree/cdaaedc5ddff3304b340ef2f16914cc948f32edd/src) (MIT, derived from the CC0 minimp3 implementation). Include [LICENSE-mp3dec](LICENSE-mp3dec) when distributing. wmedia supplies the native container reader, sample accounting and packet session. The decoder accepts individual Layer III packets and synthesizes f32 without the upstream integer rounding step.
+Layer III entropy tables, scalefactors, stereo processing, transforms, filter bank and bit cache are adapted from [mp3dec 0.1.0](https://github.com/raphlinus/mp3dec/tree/cdaaedc5ddff3304b340ef2f16914cc948f32edd/src) (MIT, derived from the CC0 minimp3 implementation). Include [LICENSE-mp3dec](LICENSE-mp3dec) when distributing. The [DSP crate](../wmedia_dsp/LICENSE-mp3dec) carries the same terms for its synthesis kernels. wmedia supplies the native container reader, sample accounting and packet session. The decoder accepts individual Layer III packets and synthesizes f32 without the upstream integer rounding step.
