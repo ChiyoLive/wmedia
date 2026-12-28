@@ -267,3 +267,87 @@ After the tonality migration we used the saved executable from `8373843` and rep
 The locked `av.file` development split has 23 files, including a WebM without audio. On each host the 22 audio tracks passed sequential playback, rewind and 132 seeks. Full output matched 55,438,616 bytes of PCM from the control before the file kernels changed. The file interoperability suite also exercises malformed inputs, with and without the HE-AAC extension.
 
 For WebAssembly, we ran the DSP unit tests in Node with SIMD128 disabled and enabled. A separate comparison with the prior implementations checked 4,469,632 bytes of VP8 and VP9 results, 8,192 bytes of H.264 blocks and 1,142,784 bytes of DCT-IV output in each build. The VP8 checks use the same five shapes as the native property tests. A probe with arbitrary widths also established that the old and new detected tables both require widths divisible by four. Test partial groups through the portable table. These checks measure correctness only.
+
+## Three builds after the portable migration
+
+**Keep the portable base and the video specializations.** On all 72 H.264 encode points, throughput rose and CPU time per frame fell from A to B and again from B to C. C led on all 153 video points. The largest repeatable regression in B was in H.264 software decoding.
+
+### Method
+
+On 2026-12-28 UTC we built three isolated trees. The earlier `run.py` covers a separate experiment.
+
+| Build | Revision | DSP selection |
+|---|---|---|
+| A | `54e0c70` | Old scalar base with LLVM auto-vectorization. Use the existing `pitch_xcorr_scalar` for Opus. |
+| B | `6b7a04e` | Portable base with the library's own vector backends. |
+| C | `6b7a04e` | Default runtime dispatch. |
+
+A and B forced the base in both H.264 tables, the VP8 and VP9 selectors, DCT-IV rotations and pixel layout. Separate probes verified actual dispatch. **B/A** includes algorithm changes during migration. **C/B** measures the extra benefit of platform paths. A release comparison would also need the parent with dispatch enabled.
+
+We ran Linux on AMD EPYC 7B13 (four cores, eight threads) and Google Axion Neoverse V2 (eight cores), then macOS on Apple M1 (eight cores). All used Rust 1.100.1, release, thin LTO, one codegen unit and default CPU targets. Fixed-width H.264 base kernels use SSE2 on EPYC and NEON on Arm. C can select AVX2 or handwritten NEON. The comparison cannot isolate library overhead at a fixed instruction set.
+
+Each host ran 114 cases yielding 121 metrics in all six orders (`ABC CBA BCA ACB CAB BAC`). We rejected whole rounds on [background load](../../../wmedia_bench/tools/common/cpu_load.py) alone. The primary and repeat runs yielded 2,412 accepted rounds. We discarded and reran 32 rounds on M1. Tables show geometric means of per-input throughput ratios from median rates. Higher is faster. A dash marks a shared B and C path. We used no holdout inputs and left external acceptance unchanged.
+
+### Throughput
+
+H.264 encoding used whole-process fps on [six inputs](../../../wmedia_bench/research/video/enc/protocols/regression_inputs.md), 120 frames each at 60 Hz, `mac-dev4`, Rayon, eight workers and eight slices. Streaming used 4 Mbit/s at 720p and 8 Mbit/s at 1080p. Recording used CRF 27. Across the 24 encoding points per host, B improved throughput over A by 20.9% on EPYC, 16.4% on Axion and 9.5% on M1.
+
+For each of the nine software decode speed streams, we timed the original length at one thread. At four and eight threads we subtracted the elapsed time for one copy from the time for five copies, using median rates for each length.
+
+| Task | Inputs | EPYC B/A | EPYC C/B | Axion B/A | Axion C/B | M1 B/A | M1 C/B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ZeroLatency Baseline | 6 | 1.205× | 3.325× | 1.135× | 3.170× | 1.070× | 3.345× |
+| ZeroLatency High | 6 | 1.238× | 3.481× | 1.190× | 3.394× | 1.101× | 3.690× |
+| Live | 6 | 1.173× | 3.618× | 1.156× | 3.425× | 1.090× | 3.821× |
+| Recording | 6 | 1.221× | 4.228× | 1.177× | 4.196× | 1.118× | 4.778× |
+| H.264 decode, 1 thread | 5 | 0.968× | 2.444× | 0.959× | 2.019× | 0.926× | 2.081× |
+| H.264 decode, 4 threads | 5 | 0.992× | 2.294× | 0.990× | 1.954× | 0.964× | 1.978× |
+| H.264 decode, 8 threads | 5 | 0.908× | 2.448× | 1.021× | 1.866× | 0.933× | 2.034× |
+| VP8 decode, 1 thread | 2 | 1.235× | 8.612× | 1.708× | 5.312× | 2.117× | 4.585× |
+| VP8 decode, 4 threads | 2 | 1.233× | 8.326× | 1.712× | 5.113× | 2.095× | 4.507× |
+| VP8 decode, 8 threads | 2 | 1.205× | 8.610× | 1.703× | 4.508× | 1.915× | 4.274× |
+| VP9 decode, 1 thread | 2 | 1.020× | 2.354× | 1.144× | 1.828× | 1.223× | 1.819× |
+| VP9 decode, 4 threads | 2 | 1.037× | 2.323× | 1.162× | 1.812× | 1.231× | 1.800× |
+| VP9 decode, 8 threads | 2 | 0.980× | 2.612× | 1.183× | 1.851× | 1.175× | 1.863× |
+
+AAC-LC and Opus encoded `triangle-roll`, `harpsichord`, `openarena` and `minetest` in 48 kHz stereo at 128 and 96 kbit/s respectively. Decode used three AAC-LC speed streams and twelve Opus vectors per channel count. File playback covered 22 development tracks, with HE-AAC enabled only for files.
+
+| Task | Inputs | EPYC B/A | EPYC C/B | Axion B/A | Axion C/B | M1 B/A | M1 C/B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| AAC-LC encode | 4 | 1.084× | 0.999× | 1.074× | — | 1.060× | — |
+| AAC-LC decode | 3 | 1.426× | 1.010× | 1.305× | — | 1.244× | — |
+| Opus encode | 4 | 1.042× | — | 1.165× | — | 1.128× | — |
+| Opus mono decode | 12 | 1.034× | — | 1.025× | — | 1.022× | — |
+| Opus stereo decode | 12 | 1.037× | — | 1.031× | — | 1.023× | — |
+| File, PCM | 3 | 1.707× | — | 1.524× | — | 1.486× | — |
+| File, FLAC | 4 | 1.125× | — | 1.101× | — | 1.161× | — |
+| File, MP3 | 4 | 1.170× | — | 1.196× | — | 1.139× | — |
+| File, Vorbis | 2 | 1.266× | 1.003× | 1.176× | — | 1.237× | — |
+| File, Opus | 2 | 1.017× | — | 1.015× | — | 1.011× | — |
+| File, AAC-LC | 5 | 1.211× | 1.001× | 1.156× | — | 1.144× | — |
+| File, HE-AAC | 2 | 1.202× | 0.993× | 1.390× | — | 1.320× | — |
+
+The [converter](../../../wmedia_bench/examples/scale_cpu.rs) used prepared plans and padded 1080p rows. Halving includes a dedicated 2×2 algorithm replacing a general sampling grid.
+
+| Task | Inputs | EPYC B/A | EPYC C/B | Axion B/A | Axion C/B | M1 B/A | M1 C/B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| I420 → NV12 | 1 | 1.013× | 1.023× | 1.099× | — | 1.008× | — |
+| NV12 → I420 | 1 | 8.951× | — | 1.106× | — | 0.956× | — |
+| I420 → half size | 1 | 65.150× | — | 43.606× | — | 56.592× | — |
+| RGBA → I420 | 1 | 2.520× | — | 2.898× | — | 2.735× | — |
+| NV12 → RGBA | 1 | 1.604× | — | 1.645× | — | 1.520× | — |
+
+### What to investigate
+
+We kept primary results separate and reversed the six orders for repeats. Triggers were at least 3% extra time for B or a specialization, over 3% through 5% time saved by a specialization, or a factor of at least 1.05 between builds sharing a path. We also repeated the conversions, [session probe](sessions.rs) and all 16 EPYC audio and file cases using DCT-IV overrides.
+
+- **H.264 decode.** All 26 points where B took at least 3% more time than A repeated the regression. B was slower in all 312 paired rounds on these points. B consistently trailed A on `bunny-60` and `minetest-60` and led on `openarena-30`. On the first two streams the luma block predictor accounted for about 35–38% of single-threaded B samples on Linux, up from 14–18% in A. A separate diagnostic build sampled every 997 µs of CPU time, counting matching inlined frames once.
+- **Luma interpolation.** B was slower than A for all 16 phases at widths 4, 8 and 16 on each host. For a 16×16 diagonal half-pixel block, B took 5.54× the time of A on EPYC, 9.59× on Axion and 8.04× on M1. A reused 21 unrounded horizontal rows. The [new loop](../../src/h264/portable/blocks.rs) calls [`quarter`](../../src/h264/portable/prediction.rs) per four pixels, computing six horizontal filters per output row. Test row reuse, one phase selection per block and whole-pixel copies first.
+- **M1 layout.** Tightly packed 720p I420 to NV12 throughput fell 7.6% and 8.2% in B and 6.4% and 10.0% in C versus A. Padded 1080p NV12 to I420 lost 4.4% and 4.8% in B, while C changed by +0.1% and −2.3% on the same kernel. Control for stride, alignment and buffer reuse.
+- **EPYC overrides.** AVX2 rotations gained 1.0% and 0.6% over B in AAC-LC decode. AVX2 packing gained 2.3% and 1.8% on padded frames. Recheck individual kernels alongside full sessions before deciding which overrides to retain.
+
+### Output checks
+
+Every timed H.264 encode matched frozen stream hashes and execution settings. At each thread count all builds matched 476 decoded video hashes and agreed on the 103 permitted H.264 and 10 VP9 refusals. They also matched 16 audio packet sequences, 252,187,840 decoded audio bytes, converter and session output and 59 decoder block checks.
+
+File playback matched across A, B and C on each host (55,438,616 PCM bytes, rewind and 132 seeks per build). Only `iso-ps` differed between macOS and Linux, including in A. The first 216,126 mono frames matched. In stereo the maximum absolute f32 difference was 2.98×10⁻⁸ and RMS was 4.89×10⁻¹⁰. Frame count and timeline agreed.
