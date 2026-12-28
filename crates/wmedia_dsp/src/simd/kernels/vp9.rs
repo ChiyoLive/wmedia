@@ -46,7 +46,7 @@ pub(in crate::simd) static TEN: Vp9Fns<u16> = table!(portable, u16);
 /// The portable kernels, translated for this instruction set.
 mod portable {
     use super::{Edge, Limits, Sample};
-    use crate::vp9::scalar;
+    use crate::vp9::portable as base;
 
     entry! {
         pub fn copy[S: Sample][S](
@@ -57,7 +57,7 @@ mod portable {
             size: [usize; 2],
             average: bool,
         ) {
-            scalar::copy(dst, dst_stride, src, stride, size, average);
+            base::copy(dst, dst_stride, src, stride, size, average);
         }
 
         pub fn horizontal[S: Sample][S](
@@ -69,7 +69,7 @@ mod portable {
             taps: &[i16; 8],
             average: bool,
         ) {
-            scalar::horizontal(dst, dst_stride, src, stride, size, taps, average);
+            base::horizontal(dst, dst_stride, src, stride, size, taps, average);
         }
 
         pub fn vertical[S: Sample][S](
@@ -81,7 +81,7 @@ mod portable {
             taps: &[i16; 8],
             average: bool,
         ) {
-            scalar::vertical(dst, dst_stride, src, stride, size, taps, average);
+            base::vertical(dst, dst_stride, src, stride, size, taps, average);
         }
 
         pub fn both[S: Sample][S](
@@ -93,7 +93,7 @@ mod portable {
             taps: [&[i16; 8]; 2],
             average: bool,
         ) {
-            scalar::both(dst, dst_stride, src, stride, size, taps, average);
+            base::both(dst, dst_stride, src, stride, size, taps, average);
         }
 
         pub fn inverse4[S: Sample, const KIND: usize][S, KIND](
@@ -102,7 +102,7 @@ mod portable {
             dst: &mut [S],
             stride: usize,
         ) {
-            scalar::inverse4::<S, KIND>(coefficients, extent, dst, stride);
+            base::inverse4::<S, KIND>(coefficients, extent, dst, stride);
         }
 
         pub fn inverse8[S: Sample, const KIND: usize][S, KIND](
@@ -111,7 +111,7 @@ mod portable {
             dst: &mut [S],
             stride: usize,
         ) {
-            scalar::inverse8::<S, KIND>(coefficients, extent, dst, stride);
+            base::inverse8::<S, KIND>(coefficients, extent, dst, stride);
         }
 
         pub fn inverse16[S: Sample, const KIND: usize][S, KIND](
@@ -120,7 +120,7 @@ mod portable {
             dst: &mut [S],
             stride: usize,
         ) {
-            scalar::inverse16::<S, KIND>(coefficients, extent, dst, stride);
+            base::inverse16::<S, KIND>(coefficients, extent, dst, stride);
         }
 
         pub fn inverse32[S: Sample][S](
@@ -129,7 +129,7 @@ mod portable {
             dst: &mut [S],
             stride: usize,
         ) {
-            scalar::inverse32(coefficients, extent, dst, stride);
+            base::inverse32(coefficients, extent, dst, stride);
         }
 
         pub fn intra[S: Sample, const N: usize, const MODE: usize][S, N, MODE](
@@ -138,7 +138,7 @@ mod portable {
             above: &[S],
             left: &[S],
         ) {
-            scalar::intra::<S, N, MODE>(dst, stride, above, left);
+            base::intra::<S, N, MODE>(dst, stride, above, left);
         }
 
         pub fn filter[S: Sample, const WIDTH: usize][S, WIDTH](
@@ -147,7 +147,7 @@ mod portable {
             edge: Edge,
             limits: &[Limits],
         ) {
-            scalar::filter::<S, WIDTH>(s, stride, edge, limits);
+            base::filter::<S, WIDTH>(s, stride, edge, limits);
         }
     }
 }

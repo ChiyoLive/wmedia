@@ -1,13 +1,6 @@
 use super::*;
 
-#[inline(always)]
-pub(super) fn transpose<S: Simd>([a, b, c, d]: [V<S>; 4]) -> [V<S>; 4] {
-    let (ac0, ac1) = a.interleave(c);
-    let (bd0, bd1) = b.interleave(d);
-    let (a, b) = ac0.interleave(bd0);
-    let (c, d) = ac1.interleave(bd1);
-    [a, b, c, d]
-}
+pub(super) use crate::vectors::transpose;
 
 #[inline(always)]
 fn passes<S: Simd>(s: S, block: Block, pass: impl Fn([V<S>; 4]) -> [V<S>; 4]) -> [V<S>; 4] {

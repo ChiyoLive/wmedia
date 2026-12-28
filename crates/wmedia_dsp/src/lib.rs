@@ -5,7 +5,7 @@
 )]
 #![deny(unsafe_code)]
 
-#[cfg(feature = "h264")]
+#[cfg(any(feature = "h264", feature = "vp8", feature = "vp9"))]
 mod vectors;
 
 /// 8-bit H.264 motion, transform and filtering kernels.

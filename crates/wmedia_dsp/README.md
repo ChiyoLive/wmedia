@@ -1,6 +1,6 @@
 # wmedia_dsp
 
-Media kernels follow the [workspace DSP policy](../../DESIGN.md#dsp-policy-for-every-package). The DCT-IV, H.264, Opus and pixel kernels share the library fallback across targets. The standalone scalar paths in the other modules are pending migration. There are modules for H.264 and for [VP8 and VP9](#vp8-and-vp9). The H.264 module provides 4×4 forward and inverse integer transforms, SATD, a 2×2 Hadamard transform for 4:2:0 chroma DC and strong and weak deblocking for a single edge line. Quantization policy belongs to the encoder.
+Media kernels follow the [workspace DSP policy](../../DESIGN.md#dsp-policy-for-every-package). The H.264, [VP8 and VP9](#vp8-and-vp9), DCT-IV, Opus and pixel kernels share the library fallback across targets. The H.264 module provides 4×4 forward and inverse integer transforms, SATD, a 2×2 Hadamard transform for 4:2:0 chroma DC and strong and weak deblocking for a single edge line. Quantization policy belongs to the encoder.
 
 The [SIMD comparison](experiments/simd/README.md) measures handwritten intrinsics and `fearless_simd` for UV layout, DCT-IV rotations and Opus pitch correlation in an isolated workspace. The [H.264 encoding experiment](experiments/h264/README.md) compares a shared vector implementation with the existing AVX2 and NEON paths.
 
@@ -117,7 +117,9 @@ For deblocking, use `luma_edge_offset` and `chroma_edge_offset` of `DspFns`, whi
 
 `vp8::Vp8Fns` and `vp9::Vp9Fns` hold the kernels of the [decoder](../wmedia_vpx_dec/README.md): prediction, inverse transforms and the loop filter, for VP9 also scaled and intra prediction. `Vp9Fns` is generic over the sample, `u8` for 8 bits and `u16` for 10. Choose a table once with `Vp8Fns::detect()` or `Sample::kernels()`.
 
-The vector kernels are written once over a small set of vector types with an implementation each for AVX2, NEON and the simd128 of WebAssembly. A browser cannot tell a module what it supports, so simd128 needs a build with `-C target-feature=+simd128`. Without vectors the portable kernels run. Intra prediction and everything with 10 bits have no vector code of their own. There the portable kernels are compiled for the instruction set.
+`Vp8Fns::portable()` and `Vp9Fns::portable()` select the [VP8](src/vp8/portable/mod.rs) and [VP9](src/vp9/portable/mod.rs) bases. Both use `fearless_simd`, including VP9 intra prediction and 10-bit samples. VP9 transforms run four columns at a time with 16-bit wrap for 8-bit pictures and wider intermediates for 10-bit pictures.
+
+The [native tables](src/simd.rs) retain the existing shared schedules and AVX2, NEON and WebAssembly simd128 operations. They call the same base for operations without an override. A browser needs a module built with `-C target-feature=+simd128` to use simd128. Otherwise the base runs through the library fallback.
 
 Both slices of a call have to contain the whole footprint of the kernel, or it panics. For prediction with a fraction this includes the samples around the block that the filter reads.
 

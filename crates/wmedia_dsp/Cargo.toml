@@ -17,8 +17,8 @@ dct4 = ["dep:fearless_simd"]
 h264 = ["dep:fearless_simd", "dep:wmedia_core"]
 opus = ["dep:fearless_simd"]
 pixel = ["dep:fearless_simd", "dep:wmedia_core"]
-vp8 = []
-vp9 = []
+vp8 = ["dep:fearless_simd"]
+vp9 = ["dep:fearless_simd"]
 
 [dependencies]
 fearless_simd = { workspace = true, optional = true }

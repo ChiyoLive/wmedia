@@ -136,3 +136,17 @@ The earlier probe replaced AVX2 rotations. For the production migration we kept 
 Changes are in median elapsed time over eight alternating, load-checked rounds on each host. The plan benchmark runs normalized transforms in place on 12 million samples per shape, rounded down to whole calls. The [Criterion cases](../../benches/dct4.rs) exercise the same shapes. The audio cases use the two-second generated stereo input of [sessions.rs](sessions.rs). Differences under 1% in encoding are inconclusive. This comparison measures the migration only. It does not replace external codec acceptance.
 
 On each machine, 32 successive outputs for every supported length and lane count matched the previous build byte for byte (1,142,784 bytes). The same held for the full session probe in check mode (9,835,644 bytes including the unchanged Scale and Opus cases). The [plan tests](../../src/dct4/tests.rs) exercise forced fallback and check the lane order against the cosine definition.
+
+## VP8 and VP9 portable tables
+
+The new tables retain the existing AVX2, NEON and simd128 schedules. VP8 and VP9 now share the four-lane integer transpose with H.264. In a release build on each host, 4,469,632 bytes from prediction, transforms and filters matched the former portable tables. Tests include independently specified constant, impulse and rounding cases.
+
+| Host | VP8 base | VP9 base, 8-bit | VP9 base, 10-bit | VP8 decode, 1 / 8 threads | VP9 decode, 1 / 8 threads |
+|---|---:|---:|---:|---:|---:|
+| Linux EPYC 7B13 | −7.26% | −9.96% | −6.11% | −0.25% / +0.40% | −0.09% / −0.71% |
+| Linux Axion | −10.48% | −16.35% | −4.51% | +0.25% / +0.02% | −0.45% / −0.96% |
+| macOS Apple M1 | −26.21% | −22.53% | −11.53% | −0.05% / −0.61% | +0.21% / −0.51% |
+
+The first three columns show the change in median elapsed time for a mix of portable operations over six alternating rounds. The last two show time per frame with normal dispatch, using the geometric mean across the two 8-bit speed streams per codec and four alternating rounds. All rounds used the benchmark load guard. Small end-to-end differences are inconclusive. The comparison uses the same decoder with the former and new base tables. It measures the migration independently of the external speed targets.
+
+For correctness, each machine ran the 64 VP8 and 316 VP9 streams at one and eight threads twice, first with normal detection and then with the native tables disabled in a scratch build. All 1,520 checks per host passed, including the ten expected VP9 refusals in each configuration. Separate module tests force the library fallback.
