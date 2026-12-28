@@ -32,7 +32,7 @@ pub(in super::super) struct FlvFile {
     audio: Timelines,
     stage: Stage,
     script: Script,
-    /// Of both channels after the start of the file.
+    /// Of both channels at the start of the file.
     states: Option<[State; 2]>,
     /// Decoding times in milliseconds and places of key pictures, or of
     /// sound in a file without pictures.
@@ -40,8 +40,6 @@ pub(in super::super) struct FlvFile {
     /// Ends of the tracks 1 and 2 in milliseconds.
     ends: [Option<i64>; 2],
     precision: Option<Precision>,
-    /// Sequence headers with their places, from a scan.
-    configs: Vec<(u64, bool)>,
     scan: Option<Scan>,
     target: Option<Target>,
 }
@@ -98,6 +96,7 @@ impl Head {
         let timestamp = u32::from_be_bytes([g, d, e, f]);
         let end = data.len().min(11 + len as usize);
         let tag = Tag {
+            place: 0,
             video: kind == 9,
             timestamp,
             filtered: kind & 0x20 != 0,
@@ -296,12 +295,18 @@ impl FlvFile {
         let (time, place) = entry;
         let mut tags = Vec::new();
         for video in [true, false] {
-            let mut before = self.configs.iter().filter(|c| c.0 < place && c.1 == video);
-            if let Some(&(at, _)) = before.next_back()
+            let channel = match video {
+                true => &self.demuxer.video,
+                false => &self.demuxer.audio,
+            };
+            let starts = channel.index.as_ref().map_or(&[][..], |i| &i.starts);
+            let before = starts.partition_point(|&at| at < place);
+            if let Some(&at) = starts[..before].last()
                 && let Some(head) = Head::at(input, at)?
             {
                 let body = input.get(at + 11..at + 11 + head.len)?;
                 let tag = Tag {
+                    place: at,
                     video,
                     timestamp: head.timestamp,
                     filtered: false,
@@ -311,7 +316,7 @@ impl FlvFile {
             }
         }
         let demuxer = &mut self.demuxer;
-        let reader = Reader::at_tag(&demuxer.reader);
+        let reader = Reader::at_tag(&demuxer.reader, place);
         demuxer.reset();
         if let Some([video, audio]) = self.states.clone() {
             (demuxer.video.state, demuxer.audio.state) = (video, audio);
@@ -332,8 +337,8 @@ impl FlvFile {
 
     /// Read everything from the first tag on.
     fn restart(&mut self, skip: BTreeMap<u32, Skip>) {
-        let reader = Reader::at_tag(&self.demuxer.reader);
-        let first = reader.first;
+        let first = self.demuxer.reader.first;
+        let reader = Reader::at_tag(&self.demuxer.reader, first);
         self.demuxer.reset();
         self.demuxer.reader = reader;
         self.audio.restart();
@@ -434,7 +439,17 @@ impl FlvFile {
                     scan.sound.push((dts, place));
                 }
             } else if let Some(header) = tag.packet.as_ref().filter(|h| h.kind == Kind::Start) {
-                if !video {
+                let channel = match video {
+                    true => &mut self.demuxer.video,
+                    false => &mut self.demuxer.audio,
+                };
+                let blank = channel.is_blank(header.codec, tag.len - header.offset as u64);
+                if let Some(index) = &mut channel.index
+                    && !blank
+                {
+                    index.add(place);
+                }
+                if !video && !blank {
                     let clock = if tag.len <= MAX_CONFIG as u64 {
                         let body = input.get(place + 11..end)?;
                         self.sound_clock(header.codec, &body[header.offset..])
@@ -443,7 +458,6 @@ impl FlvFile {
                     };
                     scan.sound_clock = Some((header.codec, clock));
                 }
-                self.configs.push((place, video));
             }
             (scan.at, scan.expected) = (end, 11 + tag.len as u32);
         }
@@ -489,6 +503,9 @@ fn frame_rate(rate: f64) -> Option<(u32, u32)> {
 impl Container for FlvFile {
     fn open(&mut self, input: Input<'_>) -> Reads<()> {
         self.demuxer.audio.fine = true;
+        for channel in [&mut self.demuxer.video, &mut self.demuxer.audio] {
+            channel.index.get_or_insert_default();
+        }
         self.feed.open(input, &mut self.demuxer, |demuxer, first| {
             // The file header names the tracks. Zero can be a lazy writer.
             let flags = match demuxer.reader.flags {
@@ -509,7 +526,11 @@ impl Container for FlvFile {
             return Err(e.into());
         }
         self.states.get_or_insert_with(|| {
-            [&self.demuxer.video, &self.demuxer.audio].map(|c| c.state.clone())
+            [&self.demuxer.video, &self.demuxer.audio].map(|c| match &c.index {
+                Some(index) if !index.first.is_empty() => index.first.clone(),
+                // There was no packet so far.
+                _ => c.state.clone(),
+            })
         });
         self.look_up(input)
     }
@@ -579,12 +600,9 @@ impl Container for FlvFile {
     }
 
     fn scan(&mut self, input: Input<'_>) -> Reads<()> {
-        let mut scan = self.scan.take().unwrap_or_else(|| {
-            self.configs.clear();
-            Scan {
-                at: self.demuxer.reader.first - 4,
-                ..Scan::default()
-            }
+        let mut scan = self.scan.take().unwrap_or_else(|| Scan {
+            at: self.demuxer.reader.first - 4,
+            ..Scan::default()
         });
         if let Err(stop) = self.walk(input, &mut scan) {
             self.scan = Some(scan);

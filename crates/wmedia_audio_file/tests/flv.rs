@@ -145,7 +145,16 @@ fn sound_after_a_seek_is_the_same() {
         ffmpeg("-i source.mp4 -c copy source.ts");
         // It keeps the milliseconds of FLV.
         ffmpeg("-i both.flv -c copy rounded.ts");
-        for name in ["sound.flv", "both.flv", "source.ts", "rounded.ts"] {
+        // It begins with an empty configuration of AAC.
+        ffmpeg("-i source.ts -c copy again.flv");
+        let files = [
+            "sound.flv",
+            "both.flv",
+            "source.ts",
+            "rounded.ts",
+            "again.flv",
+        ];
+        for name in files {
             let data = Bytes::from(std::fs::read(dir.join(name)).unwrap());
             let all = AudioFile::open(data.clone(), rate).play(None);
             let [whole] = &all.ranges[..] else {

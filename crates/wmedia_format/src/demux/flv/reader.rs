@@ -14,6 +14,8 @@ enum Part {
 }
 
 pub(super) struct Tag {
+    /// Position in the file.
+    pub place: u64,
     pub video: bool,
     pub timestamp: u32,
     pub filtered: bool,
@@ -32,15 +34,18 @@ pub(super) struct Reader {
     pub flags: u8,
     /// Place of the first tag.
     pub first: u64,
+    /// Place of the current tag, or of the next one between two tags.
+    place: u64,
 }
 
 impl Reader {
     /// Continue at a tag of the same file.
-    pub fn at_tag(from: &Self) -> Self {
+    pub fn at_tag(from: &Self, place: u64) -> Self {
         Self {
             part: Part::Header,
             flags: from.flags,
             first: from.first,
+            place,
             ..Self::default()
         }
     }
@@ -74,6 +79,7 @@ impl Reader {
                         .checked_sub(9)
                         .ok_or(Error::Invalid("FLV DataOffset"))?;
                     (self.flags, self.first) = (flags, u64::from(offset) + 4);
+                    self.place = offset.into();
                     self.part = if extra == 0 {
                         Part::Previous(0)
                     } else {
@@ -100,6 +106,7 @@ impl Reader {
                     let kind_id = kind & 0x1f;
                     if matches!(kind_id, 8 | 9) {
                         self.tag = Some(Tag {
+                            place: self.place,
                             video: kind_id == 9,
                             filtered: kind & 0x20 != 0,
                             timestamp: u32::from_be_bytes([g, d, e, f]),
@@ -143,6 +150,7 @@ impl Reader {
                         return Err(Error::Invalid("FLV PreviousTagSize"));
                     }
                     self.part = Part::Header;
+                    self.place += u64::from(expected) + 4;
                     // Never publish a packet until its trailing size agrees.
                     if self.tag.is_some() {
                         return Ok(self.tag.take());

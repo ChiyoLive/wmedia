@@ -86,6 +86,8 @@ struct Options {
     rounded: bool,
     /// Milliseconds without sound after 6 seconds.
     gap: i64,
+    /// The sound has one channel from this unit on.
+    mono: i64,
 }
 
 const PLAIN: Options = Options {
@@ -95,6 +97,7 @@ const PLAIN: Options = Options {
     once: false,
     rounded: false,
     gap: 0,
+    mono: i64::MAX,
 };
 
 /// Twelve seconds of large pictures and of sound.
@@ -140,7 +143,8 @@ fn file(options: Options) -> Vec<u8> {
             out.pes(VIDEO, dts + order * FRAME, dts, &data);
         }
         while unit * 1920 / 90 <= i * FRAME / 90 - options.late && unit * 1920 < count * FRAME {
-            let head = [0xff, 0xf1, 0x4c, 0x80, 1, 0x7f, 0xfc];
+            let channels = if unit < options.mono { 0x80 } else { 0x40 };
+            let head = [0xff, 0xf1, 0x4c, channels, 1, 0x7f, 0xfc];
             let body = [unit as u8, (unit >> 8) as u8, 1, 2];
             let mut time = unit * 1920;
             if time >= 540_000 {
@@ -211,6 +215,21 @@ fn only_a_small_part_of_the_file_is_read() {
     source.reads.clear();
     while !matches!(source.next(&mut reader), Ok(Some(Event::Packet(_)))) {}
     assert!(source.reads.len() <= 20, "{:?}", source.reads);
+}
+
+#[test]
+fn the_info_describes_the_start_of_the_file() {
+    // The change is in the first read.
+    let data = file(Options {
+        pictures: false,
+        mono: 20,
+        ..PLAIN
+    });
+    let (info, _) = check(&data.into(), MediaReader::new, AAC);
+    let AnyStream::Audio(stream) = &info.tracks[0].track().unwrap().stream else {
+        panic!("no sound");
+    };
+    assert_eq!(stream.media.channels.get(), 2);
 }
 
 #[test]
