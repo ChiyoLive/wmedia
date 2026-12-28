@@ -4,6 +4,7 @@
 //! another one reconstructs the picture row by row. Otherwise one job does
 //! both for each row of superblocks.
 use super::{
+    Sample,
     filter::{Masks, Strengths},
     parse::{Entropy, Frame, Grid, Motion, Parser, Symbols},
     probability::{Counts, Probabilities},
@@ -13,7 +14,7 @@ use crate::{
     bits::Bits,
     growing::Writer,
     job::{Blocked, Completion, Job, Progress, Runner, lock},
-    picture::{Planes, Reference, Sample},
+    picture::{Planes, Reference},
 };
 use std::{
     ops::Range,

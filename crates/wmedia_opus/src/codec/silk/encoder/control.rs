@@ -3,8 +3,8 @@
 //! control_audio_bandwidth.c, check_control_input.c, and HP_variable_cutoff.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
-use super::super::channel::SignalType;
 use super::super::fixed::{lin2log, smlawb, smulbb, smulwb};
+use super::super::params::SignalType;
 use super::super::resampler::Resampler;
 use super::super::{Error, MAX_LPC_ORDER, MAX_NB_SUBFR};
 use super::filters::TRANSITION_FRAMES;

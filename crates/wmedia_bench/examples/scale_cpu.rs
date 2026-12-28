@@ -6,7 +6,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
-#[cfg(feature = "scale-candidates")]
+#[cfg(feature = "scale_candidates")]
 #[path = "scale_cpu/candidates.rs"]
 mod candidates;
 use wmedia_core::{ColorTags, PixelFormat, Plane, PlaneMut, Video};
@@ -99,19 +99,19 @@ fn run(case: &str, src: Image, dst: Image, backend: &str, frames: u32) {
         native(case, frames, &planes, &mut targets)
     } else {
         let mut prepared = None;
-        #[cfg(feature = "scale-candidates")]
+        #[cfg(feature = "scale_candidates")]
         let mut candidate = None;
         let before = Instant::now();
         let prep = measure(|| {
             if ours {
                 prepared = Some(Plan::new(src, dst, options).unwrap());
             } else {
-                #[cfg(feature = "scale-candidates")]
+                #[cfg(feature = "scale_candidates")]
                 {
                     candidate = Some(candidates::Candidate::new(case));
                 }
-                #[cfg(not(feature = "scale-candidates"))]
-                panic!("rebuild with --features scale-candidates");
+                #[cfg(not(feature = "scale_candidates"))]
+                panic!("rebuild with --features scale_candidates");
             }
         });
         let setup = before.elapsed();
@@ -124,7 +124,7 @@ fn run(case: &str, src: Image, dst: Image, backend: &str, frames: u32) {
                 plan.convert(black_box(&planes), black_box(&mut targets))
                     .unwrap();
             } else {
-                #[cfg(feature = "scale-candidates")]
+                #[cfg(feature = "scale_candidates")]
                 candidate
                     .as_mut()
                     .unwrap()
@@ -210,7 +210,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", env!("WMEDIA_BUILD"));
         return Ok(());
     }
-    #[cfg(feature = "scale-candidates")]
+    #[cfg(feature = "scale_candidates")]
     if case == "probe-stride" {
         println!("stride_mismatches={}", candidates::missing_rows());
         return Ok(());

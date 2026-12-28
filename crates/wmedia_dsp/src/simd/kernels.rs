@@ -2,7 +2,7 @@
 //!
 //! Everything here has to be inlined into the entry points, see [crate::simd].
 use super::{Bytes, Widest, X16, shuffle};
-use crate::vp8::Limits;
+use crate::edge::Limits;
 
 /// Define functions that enable the instructions of the vectors, and their
 /// safe wrappers. The body has to be inlined everywhere. Type parameters come
@@ -23,7 +23,9 @@ macro_rules! entry {
     };
 }
 
+#[cfg(feature = "vp8")]
 pub(super) mod vp8;
+#[cfg(feature = "vp9")]
 pub(super) mod vp9;
 
 // Call a function for the parts of a row that fit in one vector. All widths

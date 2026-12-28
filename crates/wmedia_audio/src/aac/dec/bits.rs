@@ -61,7 +61,7 @@ impl<'a> Bits<'a> {
     }
 
     /// Bits before the end, or `None` beyond it.
-    #[cfg(any(feature = "he-aac", test))]
+    #[cfg(any(feature = "he_aac_dec", all(test, feature = "aac_enc")))]
     pub fn left(&self) -> Option<usize> {
         self.end.checked_sub(self.at)
     }
@@ -71,7 +71,7 @@ impl<'a> Bits<'a> {
     }
 
     /// Take the next `n` bits as a reader of their own.
-    #[cfg(feature = "he-aac")]
+    #[cfg(feature = "he_aac_dec")]
     pub fn split(&mut self, n: usize) -> Self {
         let part = Self {
             end: (self.at + n).min(self.end),
@@ -83,7 +83,7 @@ impl<'a> Bits<'a> {
 
     /// Walk a binary code tree. Negative entries are the complement of a
     /// symbol.
-    #[cfg(feature = "he-aac")]
+    #[cfg(feature = "he_aac_dec")]
     pub fn tree(&mut self, tree: &[[i16; 2]]) -> i32 {
         let mut node = 0;
         while node >= 0 {
@@ -343,7 +343,7 @@ impl Coder {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "aac_enc"))]
 mod tests {
     use super::*;
     use crate::aac::enc::bits::{Writer, put_band, put_scale};

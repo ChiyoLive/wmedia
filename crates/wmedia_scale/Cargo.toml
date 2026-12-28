@@ -10,4 +10,4 @@ workspace = true
 
 [dependencies]
 wmedia_core.workspace = true
-wmedia_dsp.workspace = true
+wmedia_dsp = { workspace = true, features = ["pixel"] }

@@ -3,8 +3,8 @@
 //! Copyright (c) 2006-2011 Skype Limited.
 
 use super::super::MAX_NB_SUBFR;
-use super::super::channel::{Coding, SignalType, gains_dequant};
 use super::super::fixed::{lshift_sat32, smulwb};
+use super::super::params::{Coding, SignalType, gains_dequant};
 use super::super::tables::QUANTIZATION_OFFSETS_Q10;
 use super::dsp::{max_float, min_float};
 use super::{

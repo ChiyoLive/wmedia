@@ -8,23 +8,46 @@
 //! Route by the input track number. It is independent of the [crate::TrackId]
 //! that each recording assigns on output.
 
+// The parts that the formats share have functions that not all of them use.
+#![cfg_attr(
+    not(all(
+        feature = "flac_demux",
+        feature = "flv_demux",
+        feature = "mkv_demux",
+        feature = "mp3_demux",
+        feature = "mp4_demux",
+        feature = "mpeg_ts_demux",
+        feature = "ogg_demux",
+        feature = "wave_demux",
+    )),
+    allow(dead_code)
+)]
+
 mod audio;
 mod feed;
+#[cfg(feature = "flv_demux")]
 mod flv;
 mod mapping;
+#[cfg(feature = "mkv_demux")]
 mod matroska;
 mod media;
+#[cfg(feature = "mp4_demux")]
 mod mp4;
+#[cfg(feature = "mpeg_ts_demux")]
 mod mpeg_ts;
 
 pub use audio::FlacHeader;
+#[cfg(feature = "flv_demux")]
 pub use flv::{FlvCodec, FlvCodecMapping, FlvDemuxer};
+#[cfg(feature = "mkv_demux")]
 pub use matroska::{MatroskaCodecMapping, MatroskaDemuxer};
 pub use media::{
-    CodecTag, Description, Format, Length, MediaInfo, MediaReader, Precision, SeekState, TrackInfo,
-    TrackKind,
+    CodecTag, Description, Format, Length, MediaInfo, MediaReader, Precision, SeekState, Step,
+    TrackInfo, TrackKind,
 };
-pub use mp4::{Mp4Demuxer, Step};
+#[cfg(feature = "mp4_demux")]
+pub use mp4::Mp4Demuxer;
+#[cfg(feature = "mpeg_ts_demux")]
 pub use mpeg_ts::{MpegTsCodecMapping, MpegTsDemuxer, PesInput};
 
 use std::{fmt, ops::Range};

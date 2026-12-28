@@ -3,7 +3,7 @@
 
 mod assemble;
 use crate::{Error, Mode, PacketInfo};
-#[cfg(feature = "codec")]
+#[cfg(feature = "opus_enc")]
 pub(crate) use assemble::Frames;
 
 /// Coded audio bandwidth, in increasing order.

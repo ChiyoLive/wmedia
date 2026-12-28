@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use wmedia_core::{Bytes, SharedPlane};
 
 /// Samples of 8 or of 10 bits.
-pub(crate) trait Sample: wmedia_dsp::vp9::Sample {
+pub(crate) trait Sample: Copy + Default + Send + Sync + 'static {
     /// The middle of the range.
     const GRAY: Self;
 }

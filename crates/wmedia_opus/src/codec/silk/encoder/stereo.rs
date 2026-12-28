@@ -7,7 +7,7 @@ use super::super::fixed::{
     div32_varq, limit, rshift_round, sat16, smlabb, smlawb, smulbb, smulwb, sqrt_approx,
     sum_sqr_shift,
 };
-use super::super::stereo::HALF_SUB_STEP_Q16;
+use super::super::params::HALF_SUB_STEP_Q16;
 use super::super::tables::{
     STEREO_ONLY_CODE_MID_ICDF, STEREO_PRED_JOINT_ICDF, STEREO_PRED_QUANT_Q13, UNIFORM3_ICDF,
     UNIFORM5_ICDF,

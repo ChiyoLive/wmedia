@@ -4,6 +4,8 @@
 //! Ported in part from libvpx 1.17.0: `vp8/common/filter.c`, `idctllm.c` and
 //! `loopfilter_filters.c`. See `LICENSE-libvpx`.
 
+pub use crate::edge::{Edge, Limits};
+
 // Destination and source with their strides, the size and the phase.
 pub(crate) type Predict = fn(&mut [u8], usize, &[u8], usize, [usize; 2], [u8; 2]);
 
@@ -22,26 +24,6 @@ pub(crate) const SIX_TAP: [[i32; 6]; 8] = [
     [1, -8, 36, 108, -11, 2],
     [0, -1, 12, 123, -6, 0],
 ];
-
-/// Thresholds of the loop filter.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Limits {
-    /// For the step at the edge.
-    pub edge: u8,
-    /// For the steps between other neighbors.
-    pub interior: u8,
-    /// Larger steps next to the edge count as detail.
-    pub variance: u8,
-}
-
-/// The direction of an edge.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Edge {
-    /// Between two columns.
-    Vertical,
-    /// Between two rows.
-    Horizontal,
-}
 
 pub(crate) type Filter = fn(&mut [u8], usize, Limits);
 pub(crate) type FilterPair = fn(&mut [u8], &mut [u8], usize, Limits);

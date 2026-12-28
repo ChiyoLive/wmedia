@@ -1,20 +1,31 @@
 //! Whole audio files with one independently timed track. The host owns all IO.
+#[cfg(feature = "flac_demux")]
 mod flac;
+mod flac_header;
+#[cfg(any(feature = "flac_demux", feature = "mp3_demux", feature = "ogg_demux"))]
 mod frames;
+#[cfg(feature = "mp3_demux")]
 mod mp3;
+#[cfg(feature = "ogg_demux")]
 mod ogg;
+#[cfg(feature = "wave_demux")]
 mod wave;
 
-pub use flac::FlacHeader;
+pub use flac_header::FlacHeader;
 
-use super::{Error, Result, Track, media::Container};
+use super::{
+    Error, Result, Track,
+    media::{Container, compiled},
+};
 use std::sync::Arc;
 use wmedia_core::{
     AnyStream, Audio, Bytes, CodecId, CodecParameters, FramingId, PacketTiming, StreamDesc,
     TimeBase,
 };
 
-pub(super) fn recognize(data: &[u8]) -> Result<Option<Box<dyn Container + Send + Sync>>> {
+type Reader = Box<dyn Container + Send + Sync>;
+
+pub(super) fn recognize(data: &[u8]) -> Result<Option<Reader>> {
     if !data.is_empty()
         && data.len() < 4
         && [b"OggS".as_slice(), b"fLaC", b"RIFF", b"ID3"]
@@ -24,17 +35,39 @@ pub(super) fn recognize(data: &[u8]) -> Result<Option<Box<dyn Container + Send +
         return Err(Error::Truncated);
     }
     if data.starts_with(b"OggS") {
-        return Ok(Some(Box::<ogg::Ogg>::default()));
+        return compiled!(
+            "ogg_demux",
+            "Ogg",
+            Some(Box::<ogg::Ogg>::default() as Reader)
+        );
     }
-    if data.starts_with(b"ID3") || mp3::looks_like_layer3(data) {
-        return Ok(Some(Box::<frames::Framed<mp3::Mp3>>::default()));
+    #[cfg(feature = "mp3_demux")]
+    let mp3 = mp3::looks_like_layer3(data);
+    #[cfg(not(feature = "mp3_demux"))]
+    let mp3 = false;
+    if mp3 || data.starts_with(b"ID3") {
+        return compiled!(
+            "mp3_demux",
+            "MP3",
+            Some(Box::<frames::Framed<mp3::Mp3>>::default() as Reader)
+        );
     }
     if data.starts_with(b"fLaC") {
-        return Ok(Some(Box::<frames::Framed<flac::Flac>>::default()));
+        return compiled!(
+            "flac_demux",
+            "FLAC",
+            Some(Box::<frames::Framed<flac::Flac>>::default() as Reader)
+        );
     }
     if data.starts_with(b"RIFF") {
         match data.get(8..12) {
-            Some(b"WAVE") => return Ok(Some(Box::<wave::Wave>::default())),
+            Some(b"WAVE") => {
+                return compiled!(
+                    "wave_demux",
+                    "WAVE",
+                    Some(Box::<wave::Wave>::default() as Reader)
+                );
+            }
             None => return Err(Error::Truncated),
             _ => {}
         }

@@ -15,7 +15,7 @@ mod lookahead;
 pub use lookahead::{EncodingMode, InputAnalyzer, PreparedFrame};
 mod picture;
 mod preset;
-#[cfg(feature = "residual-stats")]
+#[cfg(feature = "residual_stats")]
 pub use picture::PictureStats;
 mod quant;
 mod rate;
@@ -89,7 +89,7 @@ pub struct H264Encoder {
     next_reference: u8,
     force: bool,
     last_qp: Option<u8>,
-    #[cfg(feature = "residual-stats")]
+    #[cfg(feature = "residual_stats")]
     stats: PictureStats,
     id: u16,
     lookahead: Option<Box<lookahead::Lookahead>>,
@@ -246,7 +246,7 @@ impl H264Encoder {
             next_reference: 1,
             force: false,
             last_qp: None,
-            #[cfg(feature = "residual-stats")]
+            #[cfg(feature = "residual_stats")]
             stats: PictureStats::default(),
             id: 0,
             lookahead,
@@ -359,7 +359,7 @@ impl H264Encoder {
     }
 
     /// Diagnostics for the last committed output, or none before encoding or after reset.
-    #[cfg(feature = "residual-stats")]
+    #[cfg(feature = "residual_stats")]
     pub fn picture_stats(&self) -> Option<PictureStats> {
         self.last_qp.map(|_| self.stats)
     }
@@ -368,7 +368,7 @@ impl H264Encoder {
     /// The entries are intra luma, inter 4×4 luma, inter 8×8 luma and chroma.
     /// Excludes block patterns, QP deltas, PCM, termination and NAL escaping.
     /// Returns None before output, after reset and for CAVLC.
-    #[cfg(feature = "residual-stats")]
+    #[cfg(feature = "residual_stats")]
     pub fn residual_bits_q8(&self) -> Option<[u64; 4]> {
         let stats = self.picture_stats()?;
         (self.tools.entropy == Entropy::Cabac).then_some(stats.residual_q8)
@@ -617,7 +617,7 @@ impl H264Encoder {
         let peer_frame = peer.map(|p| p.frame.view());
         let mut next = None;
         let mut prepare = true;
-        #[cfg(feature = "residual-stats")]
+        #[cfg(feature = "residual_stats")]
         let mut retries = 0;
         loop {
             let split = bands.len() > 1;
@@ -776,7 +776,7 @@ impl H264Encoder {
                     {
                         planned = next;
                         qp = next;
-                        #[cfg(feature = "residual-stats")]
+                        #[cfg(feature = "residual_stats")]
                         {
                             retries += 1;
                         }
@@ -787,7 +787,7 @@ impl H264Encoder {
                     let feedback = if qp == planned { nominal } else { qp };
                     if rate.accept(&mut data, feedback, all_skip, idr) {
                         self.rate = rate;
-                        #[cfg(feature = "residual-stats")]
+                        #[cfg(feature = "residual_stats")]
                         {
                             // Snapshot before the DPB moves the accepted pictures.
                             // A disposable P never replaces the displayed anchor.
@@ -814,7 +814,7 @@ impl H264Encoder {
                     large_overshoot = true;
                 }
             }
-            #[cfg(feature = "residual-stats")]
+            #[cfg(feature = "residual_stats")]
             {
                 retries += 1;
             }

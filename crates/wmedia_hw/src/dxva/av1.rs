@@ -417,7 +417,14 @@ fn grain(p: &mut Fields, grain: Option<&Grain>, identity: bool) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "h264_dxva",
+    feature = "h265_dxva",
+    feature = "vp9_dxva",
+    feature = "av1_dxva",
+    feature = "h264_nvenc"
+))]
 mod tests {
     use super::*;
     use crate::dxva::tests::open::AV1_TEN_BIT;

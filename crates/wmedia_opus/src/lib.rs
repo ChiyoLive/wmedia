@@ -1,23 +1,27 @@
-#![doc = include_str!("../README.md")]
+// Its examples need these features, so other builds do not test them.
+#![cfg_attr(
+    any(not(doctest), all(feature = "opus_enc", feature = "opus_dec")),
+    doc = include_str!("../README.md")
+)]
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "codec")]
+#[cfg(any(feature = "opus_enc", feature = "opus_dec"))]
 mod codec;
-#[cfg(feature = "codec")]
+#[cfg(feature = "opus_enc")]
 mod config;
-#[cfg(feature = "codec")]
+#[cfg(feature = "opus_dec")]
 mod decoder;
-#[cfg(feature = "codec")]
+#[cfg(feature = "opus_enc")]
 mod encoder;
 mod packet;
 
-#[cfg(feature = "codec")]
+#[cfg(feature = "opus_enc")]
 pub use config::{
     Application, BitrateMode, ChannelMode, Fec, FrameDuration, OpusEncoderConfig, Signal,
 };
-#[cfg(feature = "codec")]
+#[cfg(feature = "opus_dec")]
 pub use decoder::{DecodeSource, OpusDecoder};
-#[cfg(feature = "codec")]
+#[cfg(feature = "opus_enc")]
 pub use encoder::{OpusEncoder, PRIMING};
 pub use packet::{Bandwidth, OpusPacket};
 
@@ -31,7 +35,7 @@ const MAX_SAMPLES: usize = 5760;
 
 // Keep 18 dB of headroom above nominal full scale. A valid packet header
 // does not guarantee sensible band energies in a damaged payload.
-#[cfg(feature = "codec")]
+#[cfg(any(feature = "opus_enc", feature = "opus_dec"))]
 fn bounded_sample(value: f32) -> f32 {
     if value.is_nan() {
         0.

@@ -31,7 +31,7 @@ fn drain(enc: &mut H264Encoder) -> (bool, usize) {
     (p.flags.random_access, p.data.len())
 }
 
-#[cfg(feature = "residual-stats")]
+#[cfg(feature = "residual_stats")]
 #[test]
 fn single_slice_mode_decision_skips_before_full_motion_search() {
     let time = TimeBase::new(1, 30).unwrap();
@@ -69,7 +69,7 @@ fn single_slice_mode_decision_skips_before_full_motion_search() {
     }
 }
 
-#[cfg(feature = "residual-stats")]
+#[cfg(feature = "residual_stats")]
 #[test]
 fn diagnostics_follow_the_committed_cavlc_picture() {
     let time = TimeBase::new(1, 30).unwrap();
@@ -629,7 +629,7 @@ fn pooled_pan_survives_retries_and_moving_slice_boundaries() {
             let Output::Ready(p) = enc.receive().unwrap() else {
                 panic!()
             };
-            #[cfg(feature = "residual-stats")]
+            #[cfg(feature = "residual_stats")]
             if i == 0 {
                 assert!(enc.picture_stats().unwrap().retries > 0);
             }

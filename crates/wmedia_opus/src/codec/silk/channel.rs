@@ -5,9 +5,10 @@
 //! Copyright (c) 2006-2011 Skype Limited.
 
 use super::fixed::{
-    add_sat32, div32_varq, inverse32_varq, limit, log2lin, lshift_sat32, rand, rshift_round, sat16,
-    smlawb, smulwb, smulww,
+    add_sat32, div32_varq, inverse32_varq, limit, lshift_sat32, rand, rshift_round, sat16, smlawb,
+    smulwb, smulww,
 };
+use super::params::*;
 use super::resampler::Resampler;
 use super::tables::*;
 use super::{
@@ -18,56 +19,7 @@ use super::{cng, lpc, nlsf, plc, pulses, range};
 
 /// `BWE_AFTER_LOSS_Q16`: the bandwidth expansion after a loss.
 const BWE_AFTER_LOSS_Q16: i32 = 63570;
-/// `QUANT_LEVEL_ADJUST_Q10`.
-pub(super) const QUANT_LEVEL_ADJUST_Q10: i32 = 80;
 const NLSF_QUANT_MAX_AMPLITUDE: usize = 4;
-pub(super) const N_LEVELS_QGAIN: i32 = 64;
-pub(super) const MIN_DELTA_GAIN_QUANT: i32 = -4;
-pub(super) const MAX_DELTA_GAIN_QUANT: i32 = 36;
-/// `((MIN_QGAIN_DB * 128) / 6 + 16 * 128)`, for a minimum of 2 dB.
-pub(super) const GAIN_OFFSET: i32 = 2090;
-/// `INV_SCALE_Q16`, for 64 levels from 2 to 88 dB.
-pub(super) const GAIN_INV_SCALE_Q16: i32 = 1_907_825;
-
-/// What a frame codes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::codec) enum SignalType {
-    #[default]
-    Inactive,
-    Unvoiced,
-    Voiced,
-}
-
-impl SignalType {
-    /// Whether the frame is voiced, as an index into tables split that way.
-    pub fn voiced_index(self) -> usize {
-        usize::from(self == Self::Voiced)
-    }
-}
-
-/// How a frame's parameters depend on the previous frame's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Coding {
-    Independent,
-    IndependentNoLtpScaling,
-    Conditional,
-}
-
-/// A frame's quantization indices.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Indices {
-    pub gains: [i8; MAX_NB_SUBFR],
-    pub ltp: [i8; MAX_NB_SUBFR],
-    pub nlsf: [i8; MAX_LPC_ORDER + 1],
-    pub lag: i16,
-    pub contour: i8,
-    pub signal_type: SignalType,
-    pub quant_offset_type: usize,
-    pub nlsf_interp_q2: i8,
-    pub per_index: usize,
-    pub ltp_scale: usize,
-    pub seed: i8,
-}
 
 /// The parameters a frame decodes to.
 #[derive(Clone, Copy, Debug, Default)]
@@ -621,32 +573,5 @@ fn short_term_prediction<const ORDER: usize>(
         let s = add_sat32(res, lshift_sat32(pred_q10, 4));
         s_lpc_q14[MAX_LPC_ORDER + i] = s;
         *out = sat16(rshift_round(smulww(s, gain_q10), 8));
-    }
-}
-
-/// Dequantize gain indices, uniform on a log scale, tracking the previous index.
-pub(super) fn gains_dequant(
-    gains_q16: &mut [i32],
-    indices: &[i8],
-    prev: &mut i8,
-    conditional: bool,
-) {
-    for (k, (gain, &index)) in gains_q16.iter_mut().zip(indices).enumerate() {
-        let mut level = i32::from(*prev);
-        if k == 0 && !conditional {
-            // The index may not fall more than 16 steps (about 21.8 dB).
-            level = i32::from(index).max(level - 16);
-        } else {
-            let delta = i32::from(index) + MIN_DELTA_GAIN_QUANT;
-            // Large increases take double steps, so the top level stays reachable.
-            let threshold = 2 * MAX_DELTA_GAIN_QUANT - N_LEVELS_QGAIN + level;
-            if delta > threshold {
-                level += (delta << 1) - threshold;
-            } else {
-                level += delta;
-            }
-        }
-        *prev = level.clamp(0, N_LEVELS_QGAIN - 1) as i8;
-        *gain = log2lin((smulwb(GAIN_INV_SCALE_Q16, (*prev).into()) + GAIN_OFFSET).min(3967));
     }
 }

@@ -2,11 +2,12 @@
 //! Comfort noise generation, from silk/CNG.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
-use super::channel::{Channel, FrameControl, SignalType};
+use super::channel::{Channel, FrameControl};
 use super::fixed::{
     add_sat32, lshift_sat32, rand, rshift_round, sat16, smlawb, smultt, smulwb, smulww, sqrt_approx,
 };
 use super::nlsf;
+use super::params::SignalType;
 use super::{MAX_FRAME_LENGTH, MAX_LPC_ORDER, Rate};
 
 /// 2^floor(log2(MAX_FRAME_LENGTH)) - 1.

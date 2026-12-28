@@ -10,15 +10,28 @@ description = "AAC-LC encoding and decoding, optional HE-AAC decoding, stereo do
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
-default = []
-he-aac = []
+aac_enc = ["dep:wmedia_dsp", "dep:wmedia_aac"]
+aac_dec = ["dep:wmedia_dsp", "dep:wmedia_aac"]
+# HE-AAC v1 and v2. Only has an effect together with aac_dec.
+he_aac_dec = []
+
+[[test]]
+name = "aac"
+required-features = ["aac_enc"]
+
+[[test]]
+name = "aac_decoder"
+required-features = ["aac_enc", "aac_dec"]
 
 [dependencies]
-wmedia_aac.workspace = true
+wmedia_aac = { workspace = true, optional = true }
 wmedia_core.workspace = true
-wmedia_dsp.workspace = true
+wmedia_dsp = { workspace = true, optional = true, features = ["dct4"] }
 
 [dev-dependencies]
-wmedia_format.workspace = true
+wmedia_format = { workspace = true, features = ["flv_mux", "mp4_mux"] }
 wmedia_h264_enc.workspace = true

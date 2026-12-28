@@ -11,7 +11,7 @@ mod media;
 mod movie;
 mod tables;
 
-use super::media::{Input, Reads, Stop};
+use super::media::{Input, Reads, Step, Stop};
 use super::{Error, Event, MAX_CONFIG, MAX_SAMPLE, MAX_TRACKS, Result, TIME, Track, mapping};
 use crate::Mp4CodecMapping;
 use boxes::Header;
@@ -29,17 +29,6 @@ const MAX_INDEX: u64 = 1 << 30;
 // Separate runs of mdat boxes. A fragment needs only those around it.
 const MAX_RUNS: usize = 4 << 20;
 const RECENT_RUNS: usize = 4096;
-
-/// Next action on a seekable movie.
-#[derive(Debug)]
-pub enum Step {
-    /// Supply a window containing this half-open absolute byte range.
-    Read(Range<u64>),
-    /// One complete track or packet notification.
-    Event(Event),
-    /// All available samples have been returned.
-    End,
-}
 
 /// MP4, QuickTime MOV or fragmented MP4 input of a known size.
 ///
@@ -314,13 +303,4 @@ impl Mp4Demuxer {
             .ok_or(Error::Unsupported("seek before moov"))?
             .seek(time)
     }
-}
-
-pub(super) fn window(offset: u64, data: &Bytes, range: &Range<u64>) -> Option<Bytes> {
-    if range.is_empty() {
-        return Some(Bytes::new());
-    }
-    let start = usize::try_from(range.start.checked_sub(offset)?).ok()?;
-    let end = usize::try_from(range.end.checked_sub(offset)?).ok()?;
-    (end <= data.len()).then(|| data.slice(start..end))
 }

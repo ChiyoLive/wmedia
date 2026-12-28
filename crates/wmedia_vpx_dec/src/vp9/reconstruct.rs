@@ -1,6 +1,7 @@
 //! Samples of blocks: prediction and residuals.
+use super::Sample;
 use super::parse::{Block, EIGHT, Frame, KINDS, POSITION_BITS, SIZES, Symbols, Vector};
-use crate::picture::{Reference, Sample};
+use crate::picture::Reference;
 use wmedia_dsp::vp9::{AROUND, BEFORE, Coefficient, FILTERS, Intra, Vp9Fns};
 
 /// A picture that blocks are predicted from.

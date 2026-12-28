@@ -1,5 +1,7 @@
+#[cfg(feature = "flv_mux")]
+use crate::flv;
 use crate::{
-    Checkpoint, Journal, TrackId, flv,
+    Checkpoint, Journal, TrackId,
     journal::{Event, Log},
     mp4::{self, SOUND_INDEX, UNIT_SAMPLES},
 };
@@ -16,14 +18,19 @@ const UNIT: i64 = UNIT_SAMPLES as i64;
 /// than the samples rounds the first unit and each later one.
 const SLACK: u64 = 1;
 
-/// Output layout for a single recording.
+/// Output layout for a single recording. Those whose feature is not enabled
+/// are missing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Container {
     /// One complete fragment per accepted access unit.
+    #[cfg(feature = "mp4_mux")]
     FragmentedMp4,
     /// Append sample data immediately and write the sample index on finish.
+    #[cfg(feature = "mp4_mux")]
     Mp4,
     /// AVC and AAC sequence headers followed by timestamped tags.
+    #[cfg(feature = "flv_mux")]
     Flv,
 }
 
@@ -47,11 +54,30 @@ impl Container {
     /// What this container can do.
     pub fn capabilities(self) -> Capabilities {
         Capabilities {
-            audio_tracks: (self == Self::Flv).then_some(1),
-            add_while_recording: self == Self::Mp4,
-            exact_range: self == Self::Mp4,
-            names: self != Self::Flv,
-            journal: self == Self::Mp4,
+            audio_tracks: self.is_flv().then_some(1),
+            add_while_recording: self.is_flat(),
+            exact_range: self.is_flat(),
+            names: !self.is_flv(),
+            journal: self.is_flat(),
+        }
+    }
+
+    /// MP4 with one index.
+    fn is_flat(self) -> bool {
+        match self {
+            #[cfg(feature = "mp4_mux")]
+            Self::Mp4 => true,
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+
+    fn is_flv(self) -> bool {
+        match self {
+            #[cfg(feature = "flv_mux")]
+            Self::Flv => true,
+            #[allow(unreachable_patterns)]
+            _ => false,
         }
     }
 }
@@ -409,7 +435,7 @@ impl Recording {
         stream: Arc<StreamDesc<Video>>,
         mapping: &impl crate::Mp4CodecMapping<Media = Video>,
     ) -> Result<Self, MuxError> {
-        if kind == Container::Flv {
+        if kind.is_flv() {
             return Err(MuxError::Unsupported);
         }
         let entry = mapping
@@ -487,6 +513,7 @@ impl Recording {
             .map_err(|_| MuxError::Timestamp)?;
 
         let stream = &pkt.stream;
+        #[cfg(feature = "mp4_mux")]
         let keep = self.keeps_index();
         let mut writer = self.writer;
         let mut out = Vec::new();
@@ -514,7 +541,8 @@ impl Recording {
                     return Err(MuxError::Unsupported);
                 }
                 let config = avc.record();
-                if self.kind == Container::Flv {
+                #[cfg(feature = "flv_mux")]
+                if self.kind.is_flv() {
                     out = flv::header(&config, self.sounds.first().map(|s| &*s.stream))?;
                 }
                 let entry = mp4::avc_entry(stream.media, &config, avc.sps().color())?;
@@ -522,7 +550,7 @@ impl Recording {
             };
             let mut track = mp4::Track::video(VIDEO.0, stream.media, d, &entry)?;
             writer.reserve_track(&track).ok_or(MuxError::Limit)?;
-            if self.kind != Container::Flv {
+            if !self.kind.is_flv() {
                 let chosen = chosen(self.kind, &self.sounds);
                 let mut tracks = vec![mp4::Entry {
                     track: &mut track,
@@ -539,7 +567,7 @@ impl Recording {
                         edit: None,
                     });
                 }
-                let fragmented = self.kind == Container::FragmentedMp4;
+                let fragmented = !self.kind.is_flat();
                 out = writer.header(fragmented.then_some(&mut tracks));
             }
             let at = |ticks| Timestamp {
@@ -598,10 +626,13 @@ impl Recording {
             bytes: &bytes,
         };
         match self.kind {
+            #[cfg(feature = "flv_mux")]
             Container::Flv => flv_tag(&sample, false, picture.track.scale(), &mut out)?,
+            #[cfg(feature = "mp4_mux")]
             Container::FragmentedMp4 => writer
                 .fragment(&mut picture.track, &sample, &mut out)
                 .ok_or(MuxError::Limit)?,
+            #[cfg(feature = "mp4_mux")]
             Container::Mp4 => {
                 writer.reserve(mp4::PICTURE_INDEX).ok_or(MuxError::Limit)?;
                 let offset = writer
@@ -678,7 +709,7 @@ impl Recording {
 
         let mut writer = self.writer;
         let mut out = Vec::new();
-        if self.kind != Container::Mp4 {
+        if !self.kind.is_flat() {
             if pts < from {
                 sound.trimmed = true;
                 return Ok(AudioWrite::Trimmed);
@@ -700,17 +731,22 @@ impl Recording {
                 key: true,
                 bytes: &pkt.data,
             };
-            if self.kind == Container::Flv {
-                flv_tag(&sample, true, sound.track.scale(), &mut out).map_err(|e| {
-                    fail(match e {
-                        MuxError::Limit => TrackError::Limit,
-                        _ => TrackError::Timestamp,
-                    })
-                })?;
-            } else {
-                writer
-                    .fragment(&mut sound.track, &sample, &mut out)
-                    .ok_or(fail(TrackError::Limit))?;
+            match self.kind {
+                #[cfg(feature = "flv_mux")]
+                Container::Flv => {
+                    flv_tag(&sample, true, sound.track.scale(), &mut out).map_err(|e| {
+                        fail(match e {
+                            MuxError::Limit => TrackError::Limit,
+                            _ => TrackError::Timestamp,
+                        })
+                    })?;
+                }
+                #[cfg(feature = "mp4_mux")]
+                _ => {
+                    writer
+                        .fragment(&mut sound.track, &sample, &mut out)
+                        .ok_or(fail(TrackError::Limit))?;
+                }
             }
             let written = sound.written.get_or_insert(Written {
                 anchor: pts,
@@ -812,7 +848,7 @@ impl Recording {
         let Some(picture) = &self.picture else {
             return Err(MuxError::NotStarted);
         };
-        let exact = self.kind == Container::Mp4;
+        let exact = self.kind.is_flat();
         let (covered, slack) = match &sound.written {
             Some(w) => (w.next, SLACK as i64),
             // Its sound is still on the way. Other containers may have
@@ -852,6 +888,7 @@ impl Recording {
                     valid: w.valid(),
                     preroll: (w.start - w.anchor) as u32,
                     packets: match self.kind {
+                        #[cfg(feature = "mp4_mux")]
                         Container::Mp4 => (w.valid().end.abs_diff(w.anchor)).div_ceil(UNIT as u64),
                         _ => w.packets,
                     },
@@ -883,7 +920,7 @@ impl Recording {
             return Err(MuxError::Journal);
         }
         let (mut data, mut patch, mut duration) = (Bytes::new(), None, 0);
-        if self.kind == Container::Mp4 {
+        if self.kind.is_flat() {
             let chosen = chosen(self.kind, &self.sounds);
             let mut entries = vec![mp4::Entry {
                 track: &mut picture.track,
@@ -916,6 +953,7 @@ impl Recording {
             let (index, end) = self.writer.finish(&mut entries);
             (data, duration) = (index.into(), end);
         }
+        #[cfg(feature = "mp4_mux")]
         if self.kind == Container::FragmentedMp4 {
             let mut tracks = vec![&picture.track];
             tracks.extend(self.sounds.iter().map(|s| &s.track));
@@ -932,6 +970,7 @@ impl Recording {
     }
 
     /// An empty flat MP4 for [Self::replay].
+    #[cfg(feature = "mp4_mux")]
     pub(crate) fn replayed(session: [u8; 16]) -> Self {
         let mut mux = Self::new(Container::Mp4);
         mux.writer = mp4::Writer::new(Some(session));
@@ -1108,7 +1147,7 @@ impl Sound {
 
 /// The default track. Only flat MP4 knows at the end which tracks have sound.
 fn chosen(kind: Container, sounds: &[Sound]) -> Option<usize> {
-    let there = |s: &Sound| kind != Container::Mp4 || s.sound().is_some();
+    let there = |s: &Sound| !kind.is_flat() || s.sound().is_some();
     sounds
         .iter()
         .position(|s| s.default && there(s))
@@ -1128,6 +1167,7 @@ fn movie_position(origin: &Timestamp, samples: TimeBase, at: i64) -> Option<u64>
     u64::try_from(position.max(0)).ok()
 }
 
+#[cfg(feature = "flv_mux")]
 fn flv_tag(s: &mp4::Sample, audio: bool, scale: u32, out: &mut Vec<u8>) -> Result<(), MuxError> {
     let millis = |t: u64| (u128::from(t) * 1000 + u128::from(scale) / 2) / u128::from(scale);
     let ms = millis(s.time);

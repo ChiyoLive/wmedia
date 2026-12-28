@@ -8,14 +8,47 @@ description = "Decode a selected file track to presentation-ready audio without 
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
-default = []
-he-aac = ["wmedia_audio/he-aac", "wmedia_format/he-aac"]
+aac_dec = ["dep:wmedia_aac", "dep:wmedia_audio", "wmedia_audio/aac_dec", "wmedia_format/aac_dec"]
+flac_dec = []
+# HE-AAC v1 and v2. Only has an effect together with aac_dec.
+he_aac_dec = ["wmedia_audio?/he_aac_dec", "wmedia_format/he_aac_dec"]
+mp3_dec = []
+opus_dec = ["dep:wmedia_opus", "wmedia_opus/opus_dec"]
+vorbis_dec = ["dep:wmedia_vorbis", "wmedia_vorbis/vorbis_dec"]
+
+[[test]]
+name = "flac"
+required-features = ["flac_dec"]
+
+[[test]]
+name = "matroska"
+required-features = ["aac_dec", "opus_dec"]
+
+[[test]]
+name = "mp3"
+required-features = ["mp3_dec"]
+
+[[test]]
+name = "ogg"
+required-features = ["opus_dec"]
 
 [dependencies]
-wmedia_aac.workspace = true
-wmedia_audio.workspace = true
+wmedia_aac = { workspace = true, optional = true }
+wmedia_audio = { workspace = true, optional = true }
 wmedia_core.workspace = true
-wmedia_format.workspace = true
-wmedia_opus.workspace = true
-wmedia_vorbis.workspace = true
+wmedia_format = { workspace = true, features = ["demux"] }
+wmedia_opus = { workspace = true, optional = true }
+wmedia_vorbis = { workspace = true, optional = true }
+
+[dev-dependencies]
+wmedia_format = { workspace = true, features = [
+    "flac_demux",
+    "mkv_demux",
+    "mp3_demux",
+    "ogg_demux",
+    "wave_demux",
+] }

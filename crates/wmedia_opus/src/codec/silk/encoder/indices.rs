@@ -3,7 +3,7 @@
 //! Copyright (c) 2006-2011 Skype Limited.
 
 use super::super::MAX_NB_SUBFR;
-use super::super::channel::{Indices, SignalType};
+use super::super::params::{Indices, SignalType};
 use super::super::tables::{
     DELTA_GAIN_ICDF, GAIN_ICDF, LTP_GAIN_ICDF_0, LTP_GAIN_ICDF_1, LTP_GAIN_ICDF_2,
     LTP_PER_INDEX_ICDF, LTP_SCALE_ICDF, NLSF_EXT_ICDF, NLSF_INTERPOLATION_FACTOR_ICDF,

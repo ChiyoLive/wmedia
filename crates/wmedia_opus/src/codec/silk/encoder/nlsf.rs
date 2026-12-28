@@ -5,10 +5,10 @@
 //! Copyright (c) 2006-2011 Skype Limited.
 
 use super::super::MAX_LPC_ORDER;
-use super::super::channel::{Indices, SignalType};
 use super::super::fixed::{div32_varq, lin2log, rshift_round, smlabb, smlawb, smlaww, smulbb};
 use super::super::lpc;
 use super::super::nlsf::{self, Codebook, QUANT_LEVEL_ADJUST_Q10, QUANT_MAX_AMPLITUDE};
+use super::super::params::{Indices, SignalType};
 use super::super::tables::LSF_COS_TAB_Q12;
 use super::Config;
 use super::dsp::float2int;
