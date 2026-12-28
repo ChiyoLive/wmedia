@@ -22,7 +22,7 @@ impl<S: Simd> Four<S> {
         }
     }
     #[inline(always)]
-    fn write(self, dst: &mut [Complex]) {
+    pub(super) fn write(self, dst: &mut [Complex]) {
         let dst = &mut dst[..4];
         let (re, im) = (self.r.to_array(), self.i.to_array());
         for k in 0..4 {

@@ -32,6 +32,60 @@ fn main() {
     c.bench_function("stereo_moments/960", |b| {
         b.iter(|| stereo_moments(black_box(&stereo)))
     });
+    let mut group = c.benchmark_group("tonality");
+    let mut mixed = [0.; 960];
+    for channels in [1, 2] {
+        group.bench_function(format!("mix/{channels}"), |b| {
+            b.iter(|| {
+                wmedia_dsp::opus::analysis_mix(
+                    black_box(&mut mixed),
+                    black_box(&stereo),
+                    channels,
+                    0,
+                    1..channels,
+                    32768.,
+                )
+            })
+        });
+    }
+    let mut windowed = [Complex::default(); 480];
+    let pcm: [f32; 720] = std::array::from_fn(|i| stereo[i]);
+    let slope = std::array::from_fn(|i| i as f32 / 240.);
+    group.bench_function("window", |b| {
+        b.iter(|| {
+            wmedia_dsp::opus::analysis_window(
+                black_box(&mut windowed),
+                black_box(&pcm),
+                black_box(&slope),
+            )
+        })
+    });
+    let basis = wmedia_dsp::opus::AnalysisDct::new(&std::array::from_fn(|i| stereo[i]));
+    group.bench_function("dct", |b| {
+        b.iter(|| {
+            black_box(&basis).project(
+                black_box(&stereo[..18]),
+                black_box(&stereo[18..36]),
+                black_box(&stereo[36..54]),
+            )
+        })
+    });
+    for (n, stride, inputs) in [(32, 32, 25), (24, 72, 32), (24, 72, 24), (2, 2, 24)] {
+        let weights: Vec<i8> = (0..stride * inputs).map(|j| (j * 19) as i8).collect();
+        let mut out = [0.; 32];
+        group.bench_function(format!("gemm/{n}x{inputs}"), |b| {
+            b.iter(|| {
+                wmedia_dsp::opus::gemm_accum(
+                    black_box(&mut out[..n]),
+                    black_box(&weights),
+                    stride,
+                    black_box(&stereo[..inputs]),
+                )
+            })
+        });
+    }
+    group.finish();
+
     let mut group = c.benchmark_group("silk/analysis_filter");
     let x: [i16; 320] = std::array::from_fn(|i| (i * 433) as i16);
     let mut out = [0; 320];

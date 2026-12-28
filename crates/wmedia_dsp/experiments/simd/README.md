@@ -187,6 +187,41 @@ The follow-up against `d175529` moved the left and right energies and cross prod
 
 The first column gives the median time change in ten alternating rounds. The [Criterion case](../../benches/opus.rs) uses the same frame count. For the last two columns we ran [sessions.rs](sessions.rs) in eight alternating rounds. The changes in session time are too small to establish an improvement. All three hosts reproduced the 9,835,644 bytes from before the DCT-IV migration, including the unchanged Scale outputs. We repeated the packet, PCM and final-range checks above with no differences.
 
+### Opus tonality analysis
+
+The [analysis kernels](../../src/opus/portable/analysis.rs) implement the mix, window, cepstral projection and matrix products used by the encoder. The codec still owns the model, filter state and mode choices. The control used the Opus and audio DSP code at `862ea84`. Both builds used the same non-audio source and release settings on each host.
+
+The first table gives changes in median time over eight alternating rounds. The isolated probe used the former codec-local calculations and the new kernels in one executable. The [Criterion group](../../benches/opus.rs) covers 960 samples per channel, two overlapping windows in 720 samples, 16 input energies and the four matrix shapes. Matrix dimensions are outputs × inputs. A gate row has a stride of 72 signed bytes.
+
+| Host | Mono mix | Stereo mix | Window | Projection | 32 × 25 | 24 × 32 | 24 × 24 | 2 × 24 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Linux EPYC 7B13 | −67.45% | −72.49% | −27.31% | −60.81% | −18.53% | −17.83% | −20.72% | −0.04% |
+| Linux Axion | −62.85% | −69.59% | +0.28% | −41.09% | −3.38% | −3.95% | −0.29% | −1.07% |
+| macOS Apple M1 | −67.87% | −73.86% | −29.90% | −46.22% | −40.82% | −54.50% | −55.87% | −31.72% |
+
+The first implementation repeatedly read and wrote every neuron for each input. It took 13–27% longer for the larger matrices on EPYC and 14–19% longer on Axion. Keeping the sums across inputs and widening eight adjacent signed weights together removed that cost. The final layer has two outputs. Reading both weights together in the short loop preserves accumulation order and avoids another pass over the inputs.
+
+The [session probe](sessions.rs) uses mono voice at 24 kbit/s and stereo audio at 128 kbit/s. Both use 48 kHz input and default complexity. The columns below give changes in median time over eight alternating rounds with 20 ms packets. The last two columns use a separate run with the control from before the whole migration.
+
+| Host | Voice vs `862ea84` | Audio vs `862ea84` | Voice vs `8373843` | Audio vs `8373843` |
+|---|---:|---:|---:|---:|
+| Linux EPYC 7B13 | −0.64% | −0.79% | −1.09% | −2.27% |
+| Linux Axion | −0.96% | −1.42% | −3.13% | −5.86% |
+| macOS Apple M1 | −0.91% | −1.00% | −2.66% | −4.25% |
+
+The `opus-check` mode takes the same two inputs, uses all nine packet durations from 2.5 through 120 ms, and runs each at complexity 6, 7 and 10. This covers the threshold at 7. It trims the input to the last complete packet and includes all output needed to drain the encoder delay. The 54 sessions produced 9,936 packets on each host. The lengths and bytes matched the control. To reproduce the check, copy the same probe into both disposable worktrees and compare the binary outputs.
+
+```sh
+for tree in "$control" "$candidate"; do
+    mkdir -p "$tree/target"
+    cp crates/wmedia_dsp/experiments/simd/sessions.rs "$tree/crates/wmedia_bench/examples/sessions_probe.rs"
+    (cd "$tree" && cargo run -q --locked --release -p wmedia_bench --example sessions_probe -- opus-check >target/opus-check.bin)
+done
+cmp "$control/target/opus-check.bin" "$candidate/target/opus-check.bin"
+```
+
+The three native hosts produced the same 1,068,991 bytes, including a four-byte little-endian length before each packet. The SHA-256 digest was `490558e4c2c6446fe5a67c6a37b59a18cef3394caa704524db82436c98aa71df`. We also ran the 54 sessions in Node using release builds of `wmedia_opus` for `wasm32-unknown-unknown` with SIMD128 disabled and enabled. Both builds matched the native output byte for byte. This check covers correctness only.
+
 ## File audio base kernels
 
 The comparison used the 13 relevant tracks in the locked `av.file` development split. Every full pass matched the preceding decoder's PCM and timeline. Each machine checked 33,351,784 PCM bytes, rewinds and 78 seek targets. The lossless PCM and FLAC files also matched their independent sample hashes. The lossy formats use interoperability tests alongside the previous-build comparison.
@@ -221,13 +256,13 @@ The first version gathered filter weights for every slot. It cost 1.22% on M1 fo
 
 ## Integrated checks
 
-For a direct comparison with `8373843` we kept the original executable and repeated the [session probe](sessions.rs) in eight alternating rounds on each machine. The entries are changes in median time for the full two-second generated input. The Opus voice case uses mono at 24 kbit/s. Opus audio and AAC-LC use stereo at 128 kbit/s. The decoder consumes the encoder's output. The results below include all audio migrations, without adding percentages from separate runs.
+After the tonality migration we used the saved executable from `8373843` and repeated the [session probe](sessions.rs) in eight alternating rounds on each machine. The entries are changes in median time for the full two-second generated input. The Opus voice case uses mono at 24 kbit/s. Opus audio and AAC-LC use stereo at 128 kbit/s. The decoder consumes the encoder's output. The results below include all audio migrations, without adding percentages from separate runs.
 
 | Host | AAC-LC encode | AAC-LC decode | Opus voice encode | Opus audio encode |
 |---|---:|---:|---:|---:|
-| Linux EPYC 7B13 | −6.50% | −18.56% | −0.06% | −1.50% |
-| Linux Axion | −5.25% | −21.98% | −1.98% | −4.31% |
-| macOS Apple M1 | −4.37% | −19.62% | −1.69% | −3.23% |
+| Linux EPYC 7B13 | −6.64% | −18.78% | −1.09% | −2.27% |
+| Linux Axion | −5.25% | −22.33% | −3.13% | −5.86% |
+| macOS Apple M1 | −4.48% | −19.37% | −2.66% | −4.25% |
 
 The locked `av.file` development split has 23 files, including a WebM without audio. On each host the 22 audio tracks passed sequential playback, rewind and 132 seeks. Full output matched 55,438,616 bytes of PCM from the control before the file kernels changed. The file interoperability suite also exercises malformed inputs, with and without the HE-AAC extension.
 

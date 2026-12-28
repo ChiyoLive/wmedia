@@ -135,11 +135,33 @@ fn save(packets: &[Packet<Audio>]) {
     }
 }
 
+fn check_analysis(format: Audio, mut config: OpusEncoderConfig, pcm: &[f32]) {
+    use wmedia_opus::FrameDuration::*;
+    for duration in [Ms2_5, Ms5, Ms10, Ms20, Ms40, Ms60, Ms80, Ms100, Ms120] {
+        config.frame_duration = duration;
+        let samples = duration.samples() as usize;
+        let size = samples * format.channels.get() as usize;
+        let complete = pcm.len() / size * size;
+        // Six bypasses the analysis. Seven enables it. Ten is the default.
+        for complexity in [6, 7, 10] {
+            config.complexity = complexity;
+            let encoder = OpusEncoder::with_config(format, config).unwrap();
+            let priming = encoder.lookahead() as usize;
+            let packets = encode(encoder, &pcm[..complete], samples);
+            assert_eq!(packets.len(), complete / size + priming.div_ceil(samples));
+            save(&packets);
+        }
+    }
+}
+
 fn main() {
-    let check = std::env::args().nth(1).unwrap() == "check";
-    for (w, h) in [(1280, 720), (1920, 1080)] {
-        frame(check, w, h, true);
-        frame(check, w, h, false);
+    let mode = std::env::args().nth(1).unwrap();
+    let check = mode == "check";
+    if mode != "opus-check" {
+        for (w, h) in [(1280, 720), (1920, 1080)] {
+            frame(check, w, h, true);
+            frame(check, w, h, false);
+        }
     }
     for channels in [1u32, 2] {
         let format = Audio {
@@ -163,6 +185,10 @@ fn main() {
         } else {
             (OpusEncoderConfig::audio(128000), "opus-audio")
         };
+        if mode == "opus-check" {
+            check_analysis(format, config, &pcm);
+            continue;
+        }
         let packets = time(check, name, 4, || {
             encode(OpusEncoder::with_config(format, config).unwrap(), &pcm, 960)
         });

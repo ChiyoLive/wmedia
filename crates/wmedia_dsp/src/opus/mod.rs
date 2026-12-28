@@ -7,6 +7,7 @@ mod tests;
 pub use dispatch::pitch_xcorr;
 
 pub use portable::{
+    analysis::*,
     bands::*,
     fft::{FftRotations, fft, fft_input},
     fixed::*,

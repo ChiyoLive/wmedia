@@ -26,6 +26,8 @@ The features `h264`, `vp8`, `vp9`, `pixel`, `audio`, `dct4`, `aac`, `aac_dec`, `
 
 The [stereo-width kernel](src/opus/portable/pcm.rs) accumulates left and right energies and their cross product. Each group of four stereo frames keeps sample order for all three sums. An incomplete final group contributes nothing, including the last two frames of a 2.5 ms input at 12 kHz.
 
+The [Opus analysis kernels](src/opus/portable/analysis.rs) mix interleaved PCM, apply a symmetric slope to two overlapping 480-sample windows and project 16 log energies onto eight cepstral coefficients. The network accumulates signed 8-bit weights in input order across 32 dense outputs or 24 gate outputs. The final layer has only two outputs and uses the local tail loop.
+
 Opus kernels retain the [Opus attribution](./NOTICE) and [license](LICENSE-Opus).
 
 ## File audio kernels

@@ -1,3 +1,4 @@
+pub(super) mod analysis;
 pub(super) mod bands;
 pub(super) mod fft;
 pub(super) mod fixed;

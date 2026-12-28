@@ -8,6 +8,8 @@ Callers use `wmedia_dsp::opus::pitch_xcorr` without selecting an instruction set
 
 The encoder estimates stereo width from [channel energies and cross products](../wmedia_dsp/src/opus/portable/pcm.rs) in groups of four frames. It keeps the smoothing state and channel decisions in the session. A partial final group does not affect this estimate.
 
+At complexity 7 and above, the encoder uses [portable analysis kernels](../wmedia_dsp/src/opus/portable/analysis.rs) for downmixing, windowing, cepstral projections and the neural network's matrix products. The encoder owns the analysis history, model weights, activation functions and decisions. Downmixing clips the sum of the two channels before averaging them.
+
 ## A voice call
 
 ```rust

@@ -230,3 +230,112 @@ fn stereo_width_products_preserve_grouping_and_discard_partial_frames() {
     let cancel = [4096., 4096., 1., 1., -4096., 4096., 1., 1.];
     assert_eq!(stereo_moments(&cancel)[1], 1.);
 }
+
+#[test]
+fn analysis_mix_clips_before_halving_and_selects_channels() {
+    use super::analysis_mix;
+    let mono = [
+        1.,
+        -3.,
+        f32::NAN,
+        -0.,
+        f32::INFINITY,
+        0.5,
+        -1.,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let expected: [f32; 9] = [
+        32768., -65536., 0., -0., 65536., 16384., -32768., -65536., 0.,
+    ];
+    let stereo = [
+        2.,
+        1.,
+        1.,
+        -1.,
+        -1.,
+        0.,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.25,
+        -0.75,
+    ];
+    for len in 0..=mono.len() {
+        let mut y = [12.; 10];
+        analysis_mix(&mut y[..len], &mono[..len], 1, 0, 1..1, 32768.);
+        assert_eq!(
+            y[..len].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            expected.map(f32::to_bits)[..len]
+        );
+        assert_eq!(y[len], 12.);
+    }
+    for len in 0..=5 {
+        let mut y = [11.; 6];
+        analysis_mix(&mut y[..len], &stereo[..2 * len], 2, 0, 1..2, 32768.);
+        assert_eq!(y[..len], [32768., 0., -16384., 0., -8192.][..len]);
+        assert_eq!(y[len], 11.);
+    }
+    let mut y = [0.; 5];
+    let data = std::array::from_fn::<_, 15, _>(|i| i as f32);
+    analysis_mix(&mut y, &data, 3, 2, 0..0, 1.);
+    assert_eq!(y, [2., 5., 8., 11., 14.]);
+    analysis_mix(&mut y, &data, 3, 0, 1..3, 1.);
+    assert_eq!(y, [3., 12., 21., 30., 39.]);
+    analysis_mix(&mut y, &data, 3, 0, 2..3, 1.);
+    assert_eq!(y, [1., 4., 7., 10., 13.]);
+}
+
+#[test]
+fn tonality_windows_reverse_the_slope_at_the_midpoint() {
+    use super::{Complex, analysis_window};
+    let pcm: [f32; 720] = std::array::from_fn(|i| i as f32 + 1.);
+    let slope = std::array::from_fn(|i| i as f32 + 1.);
+    let mut out = [Complex::default(); 480];
+    analysis_window(&mut out, &pcm, &slope);
+    assert_eq!(out[0], Complex { r: 1., i: 241. });
+    assert_eq!(
+        out[239],
+        Complex {
+            r: 240. * 240.,
+            i: 480. * 240.
+        }
+    );
+    assert_eq!(
+        out[240],
+        Complex {
+            r: 241. * 240.,
+            i: 481. * 240.
+        }
+    );
+    assert_eq!(out[479], Complex { r: 480., i: 720. });
+    for (j, p) in out.iter().enumerate() {
+        assert_eq!(p.i - p.r, 240. * (j + 1).min(480 - j) as f32);
+    }
+}
+
+#[test]
+fn analysis_basis_and_accumulation_order() {
+    use super::{AnalysisDct, gemm_accum};
+    let basis = std::array::from_fn(|i| if i % 16 == i / 16 + 8 { 1. } else { 0. });
+    let x = std::array::from_fn::<_, 16, _>(|i| i as f32);
+    let (y, z) = AnalysisDct::new(&basis).project(&x, &x, &[2.; 16]);
+    assert_eq!(y, [8., 9., 10., 11., 12., 13., 14., 15.]);
+    assert_eq!(z, [5., 5.5, 6., 6.5, 7., 7.5, 8., 8.5]);
+    let mut x = [0.; 16];
+    x[..4].copy_from_slice(&[1e12, 1., -1e12, 1.]);
+    assert_eq!(
+        AnalysisDct::new(&[1.; 128]).project(&x, &x, &x),
+        ([1.; 8], [1.; 8])
+    );
+    for n in 0..=32 {
+        let mut y = [0.; 33];
+        y[n] = 17.;
+        let stride = n + 5;
+        let mut weights = vec![1i8; stride * 3 + n];
+        weights[..n].fill(-128);
+        weights[2 * stride..2 * stride + n].fill(-128);
+        gemm_accum(&mut y[..n], &weights, stride, &x[..4]);
+        assert!(y[..n].iter().all(|&v| v == 1.));
+        assert_eq!(y[n], 17.);
+    }
+}

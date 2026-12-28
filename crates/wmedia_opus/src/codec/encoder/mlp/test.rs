@@ -2,23 +2,24 @@
 use super::*;
 use crate::codec::math::noise;
 
-/// The loop over inputs sums each output as libopus's loop over outputs does, bit for bit.
+/// An input impulse selects only one row of a strided gate matrix.
 #[test]
-fn gemm_accum_matches_reference() {
-    let (rows, stride, cols) = (24, 72, 25);
-    let weights: Vec<i8> = noise(stride * cols, 5)
+fn recurrent_gates_have_disjoint_weights() {
+    let (rows, stride) = (24, 72);
+    let weights: Vec<i8> = noise(stride * rows, 5)
         .iter()
-        .map(|v| (v * 127.0) as i8)
+        .map(|v| (v * 127.) as i8)
         .collect();
-    let x = noise(cols, 6);
-    let mut expected = noise(rows, 7);
-    let mut got = expected.clone();
-    for (i, out) in expected.iter_mut().enumerate() {
-        for (j, &x) in x.iter().enumerate() {
-            *out += f32::from(weights[j * stride + i]) * x;
+    for offset in [0, rows, 2 * rows] {
+        for i in [0, 1, rows - 1] {
+            let mut x = [0.; 24];
+            x[i] = -1.;
+            let mut out = [2.; 24];
+            gemm_accum(&mut out, &weights[offset..], stride, &x);
+            let start = i * stride + offset;
+            for (&got, &w) in out.iter().zip(&weights[start..]) {
+                assert_eq!(got, 2. - f32::from(w));
+            }
         }
     }
-    gemm_accum(&mut got, &weights, rows, stride, &x);
-    let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-    assert_eq!(bits(&got), bits(&expected));
 }
