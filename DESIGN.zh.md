@@ -73,7 +73,7 @@ wmedia 以 **Apache-2.0** 发布，因此：
 
 Cargo workspace 采用 Rust 2024。门面 `wmedia` 默认仅导出 `wmedia_core`，其他部分都通过 [feature](#feature-划分) 启用，例如 `h264_enc`、`mp4_demux`。默认软件实现保持纯 Rust，平台 API 和第三方原生库分别显式启用。任何路径都不链接或捆绑 FFmpeg、x264。
 
-当前已实现核心契约、CPU 帧池、时间换算、支持标量和 NEON 内核的 H.264 编码、[封装与解封装](crates/wmedia_format/README.md)与[性能测试台](crates/wmedia_bench/README.md)。保留 P0 全帧内构造函数。P1 直播路径采用 Constrained Baseline、单 slice、CAVLC、一个短期参考帧、16×16 整像素运动搜索、P_Skip 与环路去块。支持固定 QP、按画面细节调整的初版 CRF 和按标称帧间隔补充预算的 CBR/VBV。预算不足时提高 QP 重试，仍无法容纳时退回输入。没有 HRD 信令或基于实际采集间隔的码率保证。
+当前已实现核心契约、CPU 帧池、时间换算、支持可移植、NEON 和 AVX2 内核的 H.264 编码、[封装与解封装](crates/wmedia_format/README.md)与[性能测试台](crates/wmedia_bench/README.md)。保留 P0 全帧内构造函数。P1 直播路径采用 Constrained Baseline、单 slice、CAVLC、一个短期参考帧、16×16 整像素运动搜索、P_Skip 与环路去块。支持固定 QP、按画面细节调整的初版 CRF 和按标称帧间隔补充预算的 CBR/VBV。预算不足时提高 QP 重试，仍无法容纳时退回输入。没有 HRD 信令或基于实际采集间隔的码率保证。
 
 P2.2 在 `H264Config` 中提供 profile 和 `Tools`。`H264Config::basic` 保留 CAVLC 和整像素基线。Main 和 High 使用 CABAC。亚像素搜索、模式决策和空间 AQ 可以独立启用。单线程标量路径的[实测结果](crates/wmedia_bench/research/video/enc/mac/acceptance.md#before-the-presets)用于评估码率、画质与计算量。[Apple Silicon 对照](crates/wmedia_bench/research/video/enc/mac/kernels.md)使用 High，启用 CABAC、4×4 与 8×8 亮度变换自适应选择和独立行 slice。所有 slice 合计符合 VBV 预算后才提交整帧，无跨帧队列。完整的跨参考帧并行和正式验收仍待完成。
 
@@ -302,9 +302,9 @@ High 缓存会话可在 `b_frames` 为 3 时启用 `b_pyramid`。完整组按 P4
 
 ### 5.1 DSP kernel 与运行时分发（`wmedia_dsp`）
 
-P2.3 在[三类素材的采样](crates/wmedia_bench/research/video/enc/mac/kernels.md#which-kernels-matter)中发现，插值和像素读取占开启全部工具时编码采样的 62–80%。编码会话初始化时调用一次 `wmedia_dsp::h264::DspFns::detect()`。小端 AArch64 在支持 NEON 时选用加速实现，x86-64 可选 AVX2，其他情况使用 `DspFns::scalar()`。标量表可单独调用，供逐位验证。
+P2.3 在[三类素材的采样](crates/wmedia_bench/research/video/enc/mac/kernels.md#which-kernels-matter)中发现，插值和像素读取占开启全部工具时编码采样的 62–80%。编码会话初始化时调用一次 `wmedia_dsp::h264::DspFns::detect()`。小端 AArch64 在支持 NEON 时选用加速实现，x86-64 可选 AVX2，其他情况使用 `DspFns::portable()`。该表与解码器的 `BlockFns::portable()` 通过[共享基础实现](crates/wmedia_dsp/src/h264/portable/mod.rs)提供回退与逐位验证。基础实现采用编译目标保证可用的向量指令，无须逐块检测。
 
-[首批 NEON 内核](crates/wmedia_bench/research/video/enc/mac/kernels.md#motion-search-and-prediction)处理 4×4 亮度预测和宽度为 16 的全采样、交错采样 SAD。亮度块左上各需 2 个像素、右下各需 3 个像素的滤波余量。余量不足时回退到标量实现，外部平面无须额外填充。对角插值保留第一遍的有符号 16 位结果，第二遍乘加扩展到 32 位，最后才舍入和裁剪。
+[首批 NEON 内核](crates/wmedia_bench/research/video/enc/mac/kernels.md#motion-search-and-prediction)处理 4×4 亮度预测和宽度为 16 的全采样、交错采样 SAD。亮度块左上各需 2 个像素、右下各需 3 个像素的滤波余量。余量不足时回退到可移植实现，外部平面无须额外填充。对角插值保留第一遍的有符号 16 位结果，第二遍乘加扩展到 32 位，最后才舍入和裁剪。
 
 - `Plane8` 借用 `wmedia_core::Plane`，校验宽高、步长和末行长度。当前块只计可见区域，运动补偿使用完整编码参考图像。整数部分必须落在平面内，越界滤波抽头复制边缘像素。
 - `luma_4x4` 和 `chroma_4x4` 分别采用四分之一、八分之一采样间距的绝对坐标。每个分数像素预测块分发一次。整像素复制保留内联路径。
@@ -349,7 +349,7 @@ kernel 清单（第一版）：
 
 尽量在创建会话或计划时选择一次后端。大型内核集合从可移植函数表出发，逐项覆盖。若调用方有等价路径，可选批量加速入口可以缺省。分发放在内层循环之外。单一基础内核可以直接调用，小模块可以省略不需要的层次。各后端不相互调用。公共接口、分发和可移植计算使用安全 Rust。
 
-结构调整与算法改动分开进行。替换基础实现或移除特化前，先与上一版对照输出和耗时。首批示例为 [Opus 互相关](crates/wmedia_dsp/src/opus/mod.rs) 和 [Scale 的像素内核](crates/wmedia_dsp/src/pixel/mod.rs)。H.264 的标量表和其他包尚存的独立标量内核都必须后续迁移。历史实现没有永久例外。
+结构调整与算法改动分开进行。替换基础实现或移除特化前，先与上一版对照输出和耗时。首批示例为 [Opus 互相关](crates/wmedia_dsp/src/opus/mod.rs) 和 [Scale 的像素内核](crates/wmedia_dsp/src/pixel/mod.rs)。[H.264 函数表](crates/wmedia_dsp/src/h264/dispatch.rs)在编解码两端共享基础内核。其他包尚存的独立标量内核也要迁移。历史实现没有永久例外。
 
 ### 5.2 内存布局
 

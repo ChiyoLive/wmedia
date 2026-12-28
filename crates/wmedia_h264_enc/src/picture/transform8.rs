@@ -312,7 +312,7 @@ fn flat_residual_has_only_dc_and_reconstructs_at_qp_zero() {
 
 #[test]
 fn dc_shortcut_matches_full_inverse_at_every_qp() {
-    let dsp = DspFns::scalar();
+    let dsp = DspFns::portable();
     for qp in 0..=51 {
         let f = &FACTORS[usize::from(qp % 6)];
         let exp = qp / 6;

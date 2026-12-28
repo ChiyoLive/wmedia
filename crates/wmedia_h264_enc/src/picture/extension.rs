@@ -122,7 +122,7 @@ mod tests {
         }
     }
 
-    // Place a coded block at the centre of a larger scalar reference. The
+    // Place a coded block at the centre of a larger portable reference. The
     // whole outer ring is populated independently of the window builder.
     fn pattern(x: usize, y: usize) -> u8 {
         (x * 53 + y * 31 + x * y * 19) as u8
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn signed_phases_match_a_padded_reference_including_crop_pixels() {
         let mut reference = Picture::new(square(14), DspFns::detect());
-        let mut padded = Picture::new(square(80), DspFns::scalar());
+        let mut padded = Picture::new(square(80), DspFns::portable());
         reference.recording_rdo = true;
         for (small, large, n) in [
             (&mut reference.y, &mut padded.y, 16),
@@ -180,7 +180,7 @@ mod tests {
     fn extends_only_at_real_edges_and_respects_filter_support() {
         let mut result = [[0; 16]; 16];
         for margins in [[0, 16], [16, 16], [16, 0]] {
-            let mut r = Picture::band(square(16), DspFns::scalar(), margins);
+            let mut r = Picture::band(square(16), DspFns::portable(), margins);
             r.independent = true;
             let bottom = (r.y.rows as i32 - 16) * 4;
             assert!(r.project_luma([-1, 64], &mut result).is_none());

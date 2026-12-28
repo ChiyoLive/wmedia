@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn pan_needs_joint_support_across_the_entire_band() {
-        let mut p = picture(DspFns::scalar());
+        let mut p = picture(DspFns::portable());
         assert_eq!(p.motion.len(), 12);
         let v = Mv(-16, 0);
         p.motion[..8].fill(Some([v; 4]));
@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn position_and_velocity_follow_the_right_child_time_base() {
-        let mut future = picture(DspFns::scalar());
+        let mut future = picture(DspFns::portable());
         let mut s = Search::default();
         // An object at x=32 moved 32 pixels to the right over the P
         // interval. Its centre now projects one whole block to the left.
@@ -365,18 +365,18 @@ mod tests {
     }
 
     #[test]
-    fn independent_search_agrees_on_native_and_scalar_subpixel_costs() {
-        let scalar = picture(DspFns::scalar());
+    fn independent_search_agrees_on_native_and_portable_subpixel_costs() {
+        let portable = picture(DspFns::portable());
         let native = picture(DspFns::detect());
         for origin in [[0, 0], [16, 16], [48, 32]] {
             for phase in [[1, 3], [7, 0], [5, 5], [0, 2], [8, 8]] {
                 let mut pixels = [[0u8; 16]; 16];
                 let at =
                     [0, 1].map(|k| origin[k] * 4 + phase[k] - if origin[0] == 48 { 8 } else { 0 });
-                scalar
+                portable
                     .y
                     .dsp
-                    .luma_16x16(scalar.y.coded(), at, &mut pixels)
+                    .luma_16x16(portable.y.coded(), at, &mut pixels)
                     .unwrap();
                 let source = Plane8::new(
                     Plane {
@@ -411,7 +411,7 @@ mod tests {
                             assert!(list.position(mv).is_some());
                             mv
                         };
-                        assert_eq!(find(&scalar), find(&native));
+                        assert_eq!(find(&portable), find(&native));
                     }
                 }
             }

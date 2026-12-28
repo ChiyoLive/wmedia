@@ -1,71 +1,15 @@
 //! H.264 motion, transform and filtering kernels.
+mod dispatch;
+mod portable;
+mod types;
 
-mod blocks;
-mod motion;
-mod transform8;
-pub use blocks::BlockFns;
-pub use motion::{Chroma8, DspFns, Luma16, Plane8, Quant4, Sampling};
-pub use transform8::inverse8;
+pub use dispatch::{BlockFns, DspFns};
+pub use portable::transform8::inverse8;
+pub use portable::{forward, inverse, inverse_unrounded, satd};
+pub use types::{Chroma8, Luma16, Plane8, Quant4, Sampling};
 
 /// Transform block in row-major order.
 pub type Block = [i32; 16];
-
-#[inline]
-fn separable(mut b: Block, f: fn([i32; 4]) -> [i32; 4]) -> Block {
-    for y in 0..4 {
-        let i = 4 * y;
-        let row = f([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-        b[i..i + 4].copy_from_slice(&row);
-    }
-    for x in 0..4 {
-        [b[x], b[x + 4], b[x + 8], b[x + 12]] = f([b[x], b[x + 4], b[x + 8], b[x + 12]]);
-    }
-    b
-}
-
-/// Sum of absolute 4×4 Hadamard coefficients, normalized by two.
-#[inline]
-pub fn satd(residual: Block) -> u32 {
-    let transformed = separable(residual, |[a, b, c, d]| {
-        let (s, t, u, v) = (a + b, c + d, a - b, c - d);
-        [s + t, u + v, s - t, u - v]
-    });
-    transformed.iter().map(|v| v.unsigned_abs()).sum::<u32>() / 2
-}
-
-#[test]
-fn satd_flat_and_impulse() {
-    assert_eq!(satd([3; 16]), 24);
-    let mut b = [0; 16];
-    b[7] = -7;
-    assert_eq!(satd(b), 56);
-}
-
-/// Forward core transform for 8-bit pixel differences in -255..=255.
-#[inline]
-pub fn forward(b: Block) -> Block {
-    separable(b, |[a, b, c, d]| {
-        let (s, t, u, v) = (a + d, b + c, b - c, a - d);
-        [s + t, 2 * v + u, s - t, v - 2 * u]
-    })
-}
-
-/// Reconstruct residuals from scaled coefficients per H.264 §8.5.
-/// Input is restricted to valid dequantized 8-bit residual blocks.
-#[inline]
-pub fn inverse(b: Block) -> Block {
-    inverse_unrounded(b).map(|v| (v + 32) >> 6)
-}
-
-/// 4×4 inverse before the final rounding shift, in 1/64 residual units.
-/// The input restrictions are the same as for [`inverse`].
-#[inline]
-pub fn inverse_unrounded(b: Block) -> Block {
-    separable(b, |[a, b, c, d]| {
-        let (s, t, u, v) = (a + c, a - c, (b >> 1) - d, b + (d >> 1));
-        [s + v, t + u, t - u, s - v]
-    })
-}
 
 /// Unnormalized 2×2 chroma DC Hadamard, in raster order.
 #[inline]

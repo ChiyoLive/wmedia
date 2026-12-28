@@ -26,8 +26,8 @@ mod native {
             16,
         )
         .unwrap();
-        let mut kernels = vec![("scalar", DspFns::scalar())];
-        if !std::ptr::eq(DspFns::detect(), DspFns::scalar()) {
+        let mut kernels = vec![("portable", DspFns::portable())];
+        if !std::ptr::eq(DspFns::detect(), DspFns::portable()) {
             kernels.push(("detected", DspFns::detect()));
         }
         for (backend, table) in kernels {
@@ -573,8 +573,8 @@ mod native {
     // What decoders do with whole blocks in place.
     fn decoding(c: &mut Criterion) {
         let source: [u8; 32 * 21] = std::array::from_fn(|i| ((i * 101) ^ (i * i / 11)) as u8);
-        let mut kernels = vec![("scalar", BlockFns::scalar())];
-        if !std::ptr::eq(BlockFns::detect(), BlockFns::scalar()) {
+        let mut kernels = vec![("portable", BlockFns::portable())];
+        if !std::ptr::eq(BlockFns::detect(), BlockFns::portable()) {
             kernels.push(("detected", BlockFns::detect()));
         }
         for (backend, table) in kernels {

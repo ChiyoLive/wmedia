@@ -65,12 +65,12 @@ mod tests {
             pred.map(|row| std::array::from_fn(|x| if x < 8 { row[x] + 8 } else { row[x] - 8 }));
         for sparse in [false, true] {
             assert_eq!(
-                proposals(DspFns::scalar(), &src, &pred, Mv(-1, 2), 1, sparse),
+                proposals(DspFns::portable(), &src, &pred, Mv(-1, 2), 1, sparse),
                 [Mv(-1, 2), Mv(2, 2), Mv(-4, 2), Mv(-1, 5), Mv(-1, -1)]
             );
             assert_eq!(
                 proposals(
-                    DspFns::scalar(),
+                    DspFns::portable(),
                     &[[255; 16]; 16],
                     &[[0; 16]; 16],
                     Mv(4, -4),

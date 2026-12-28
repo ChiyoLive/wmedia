@@ -238,7 +238,7 @@ mod tests {
                     height: (height as u32).try_into().unwrap(),
                     ..size
                 };
-                let mut picture = Picture::new(band, wmedia_dsp::h264::DspFns::scalar());
+                let mut picture = Picture::new(band, wmedia_dsp::h264::DspFns::portable());
                 for contrast in [false, true] {
                     picture.prepare_aq(
                         Plane {
@@ -276,7 +276,7 @@ mod tests {
                 },
                 114,
                 16,
-                wmedia_dsp::h264::DspFns::scalar(),
+                wmedia_dsp::h264::DspFns::portable(),
                 contrast,
             );
             offsets
@@ -293,7 +293,7 @@ mod tests {
             width: 64.try_into().unwrap(),
             height: 16.try_into().unwrap(),
         };
-        let mut picture = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        let mut picture = Picture::new(size, wmedia_dsp::h264::DspFns::portable());
         picture.offsets = vec![-1, -2, -1, 1];
         let mut previous = 30;
         let actual = [0, 1, 2, 3].map(|i| {
@@ -312,7 +312,7 @@ mod tests {
                 width: 18.try_into().unwrap(),
                 height: 10.try_into().unwrap(),
             },
-            wmedia_dsp::h264::DspFns::scalar(),
+            wmedia_dsp::h264::DspFns::portable(),
         );
         let mut pixels = [0u8; 320];
         for row in pixels.as_chunks_mut::<32>().0 {

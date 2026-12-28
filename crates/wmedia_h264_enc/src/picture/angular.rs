@@ -273,7 +273,7 @@ mod tests {
                 width: 32.try_into().unwrap(),
                 height: 32.try_into().unwrap(),
             },
-            DspFns::scalar(),
+            DspFns::portable(),
         );
         for (i, v) in p.y.pixels.iter_mut().enumerate() {
             *v = (i % 32 * 3 + i / 32 * 5) as u8;
@@ -320,7 +320,7 @@ mod tests {
                 for predicted in 0..9 {
                     let penalty = [0, 1, 8, 38, 123, 400, 2048][(round + i + predicted) % 7];
                     p.y.modes.fill(predicted as u8);
-                    p.y.dsp = DspFns::scalar();
+                    p.y.dsp = DspFns::portable();
                     let expected = p.y.luma_prediction(x, y, &src, penalty);
                     let mode = p.y.modes[i];
                     seen[mode as usize] = true;
@@ -365,7 +365,7 @@ mod tests {
                 p.y.angular([x, y], src, predicted, penalty, u32::MAX)
                     .unwrap();
             seen[mode as usize] = true;
-            let cost = src.transformed_cost(&block, DspFns::scalar())
+            let cost = src.transformed_cost(&block, DspFns::portable())
                 + if mode == predicted { 0 } else { penalty };
             assert_eq!(
                 p.y.angular8([x, y], src, &e, predicted, penalty, cost),

@@ -4,7 +4,7 @@
 
 ## Scope
 
-The control uses the encoder at `7be16dc` with its existing AVX2 or NEON and dot-product paths. The [preparation script](prepare.py) creates an isolated workspace and directs the encoder's `DspFns::detect` to a new table. [The adapter](ops.rs) implements the operations in the [AVX2 schedule](../../src/h264/motion/avx2.rs) using the fixed-width vector types and operations of `fearless_simd` 1.4.0. The names preserve the original call sites. The candidate includes prediction, search, costs, transforms, quantization and filtering. It retains scalar fallbacks in that schedule, including 4×4 luma prediction. The decoder's `BlockFns` stays unchanged. Compiling the scratch copy emits dead-code warnings for the disconnected native encoder entries.
+The control uses the encoder at `7be16dc` with its existing AVX2 or NEON and dot-product paths. The [preparation script](prepare.py) creates an isolated workspace and directs the encoder's `DspFns::detect` to a new table. [The adapter](ops.rs) implements the operations in the [AVX2 schedule](../../src/h264/x86/avx2.rs) using the fixed-width vector types and operations of `fearless_simd` 1.4.0. The names preserve the original call sites. The candidate includes prediction, search, costs, transforms, quantization and filtering. It retains scalar fallbacks in that schedule, including 4×4 luma prediction. The decoder's `BlockFns` stays unchanged. Compiling the scratch copy emits dead-code warnings for the disconnected native encoder entries.
 
 This measures the cost of sharing a mature schedule. It cannot establish a minimum overhead for the library. The x86 test keeps the block grouping, but some operations require several library calls. On Arm the candidate splits wide vectors and uses different grouping from the existing NEON implementation. It preserves Arm's sparse diamond entry and single-block fallback on two axial half-pixel phases. The first Arm test caught the latter difference. We corrected the candidate and reran the original checks. The fixed compile-time CPU token avoids per-operation selection. No per-architecture tuning of the translation was performed.
 
@@ -78,3 +78,17 @@ for tree in "$PWD" "$run/candidate"; do
         --noplot --warm-up-time 0.15 --measurement-time 0.4 --sample-size 20)
 done
 ```
+
+## Replacing the scalar base
+
+The production change keeps the handwritten motion kernels above. We compared release builds of `fda3e8c` and the new base with rustc 1.100.1 and the workspace target settings. The encoder used [compare.sh](compare.sh) with six 120-frame regression clips per route, eight workers, eight slices and four alternating rounds. ZeroLatency High, ZeroLatency Baseline and Live used 4 or 8 Mbit/s according to resolution. Recording used CRF 27. Each host produced 192 encodes across both builds, with identical streams in all pairs. The decoder passed all 418 checks per host on 209 pinned streams with one and eight threads, including the 103 streams where a refusal is permitted.
+
+| Host | ZeroLatency High | ZeroLatency Baseline | Live | Recording | Decode, 1 thread | Decode, 8 threads |
+|---|---:|---:|---:|---:|---:|---:|
+| Linux EPYC 7B13 | 0.991× | 1.002× | 1.000× | 1.004× | +0.58% | +0.14% |
+| Linux Axion | 0.980× | 0.988× | 1.003× | 0.995× | −1.16% | −1.47% |
+| macOS Apple M1 | 1.007× | 1.007× | 1.005× | 1.000× | +0.34% | −1.21% |
+
+Encoder columns give the geometric mean of the throughput ratios (new / old). Decoder columns give the change in time per frame, using the geometric mean of the old / new median frame rates for five speed streams. The decoder also used four alternating rounds with the harness load guard. These comparisons isolate the change and leave the external acceptance measurements intact.
+
+A diagnostic on the detected decoder table found smaller blocks sensitive to vector width. The 4×4 inverse-add saved 11%, 48% and 60% on EPYC, Axion and M1 respectively. The 8×8 inverse-add cost 17% more on EPYC and saved 3–5% on Arm. Scaling a 16×16 block saved 19–60%, while 8×8 scaling cost 10% more on EPYC and 18% more on M1. The probe used stride 32, scale 41, offset 1, shift 6 and signed residual coefficients from −255 to 255. It timed 300,000 calls per case over eight alternating rounds. The x86-64-v3 entry is limited to weighted prediction. Compiling every decoder operation for the wider vector level made inverse transforms slower. The base keeps wide accumulators for weights outside the proven 16-bit range.

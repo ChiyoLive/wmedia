@@ -145,7 +145,7 @@ pub(super) static TABLE: DspFns = DspFns {
     fractional_sad: sad,
     luma_cross: Some(luma_cross),
     predict_mb,
-    ..super::SCALAR
+    ..super::PORTABLE
 };
 
 #[inline]

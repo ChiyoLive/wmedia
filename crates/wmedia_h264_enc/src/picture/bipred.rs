@@ -1949,7 +1949,7 @@ mod tests {
         let mut pair = Pair::new(mv, [[[0; 16]; 16]; 2], Mix::EVEN);
         let rates = MotionCost {
             prices: None,
-            metric: Metric::Sad(DspFns::scalar()),
+            metric: Metric::Sad(DspFns::portable()),
             tuning: Default::default(),
             predictor: [Mv(1, 2), Mv(-1, 1)],
             direct: Some(both),
@@ -1983,7 +1983,7 @@ mod tests {
             height: 16.try_into().unwrap(),
         };
         let make = |value| {
-            let mut p = Picture::new(size, DspFns::scalar());
+            let mut p = Picture::new(size, DspFns::portable());
             p.y.pixels.fill(value);
             for plane in &mut p.uv {
                 plane.pixels.fill(value);
@@ -2061,7 +2061,7 @@ mod tests {
             width: 48.try_into().unwrap(),
             height: 16.try_into().unwrap(),
         };
-        let mut anchor = Picture::new(size, DspFns::scalar());
+        let mut anchor = Picture::new(size, DspFns::portable());
         anchor.motion.fill(Some([Mv::default(); 4]));
         assert!(!anchor.prefers_temporal());
         anchor.motion[0].as_mut().unwrap()[2] = Mv(-4, 2);
@@ -2080,7 +2080,7 @@ mod tests {
             width: 48.try_into().unwrap(),
             height: 48.try_into().unwrap(),
         };
-        let mut anchor = Picture::new(size, DspFns::scalar());
+        let mut anchor = Picture::new(size, DspFns::portable());
         anchor.motion.fill(Some([Mv(4, 0); 4]));
         assert!(anchor.local_midpoints(100));
         anchor.meta[0].reference = 1;
@@ -2153,8 +2153,8 @@ mod tests {
             width: 32.try_into().unwrap(),
             height: 16.try_into().unwrap(),
         };
-        let mut past = Picture::new(size, DspFns::scalar());
-        let mut future = Picture::new(size, DspFns::scalar());
+        let mut past = Picture::new(size, DspFns::portable());
+        let mut future = Picture::new(size, DspFns::portable());
         past.y.pixels.fill(10);
         future.y.pixels.fill(111);
         let pair = Pair::new([Mv(0, 0); 2], [[[10; 16]; 16], [[111; 16]; 16]], Mix::EVEN);
@@ -2222,8 +2222,8 @@ mod tests {
             width: 48.try_into().unwrap(),
             height: 48.try_into().unwrap(),
         };
-        let mut past = Picture::new(size, DspFns::scalar());
-        let mut future = Picture::new(size, DspFns::scalar());
+        let mut past = Picture::new(size, DspFns::portable());
+        let mut future = Picture::new(size, DspFns::portable());
         past.y.pixels.fill(10);
         future.y.pixels.fill(111);
         let trial = LumaTrial {
@@ -2278,8 +2278,8 @@ mod tests {
             width: 48.try_into().unwrap(),
             height: 48.try_into().unwrap(),
         };
-        let mut past = Picture::new(size, DspFns::scalar());
-        let mut future = Picture::new(size, DspFns::scalar());
+        let mut past = Picture::new(size, DspFns::portable());
+        let mut future = Picture::new(size, DspFns::portable());
         for (i, v) in past.y.pixels.iter_mut().enumerate() {
             *v = (2 * (i % 48) + 2 * (i / 48)) as u8;
         }
@@ -2398,12 +2398,12 @@ mod tests {
             width: 16.try_into().unwrap(),
             height: 16.try_into().unwrap(),
         };
-        let anchor = Picture::new(size, DspFns::scalar());
+        let anchor = Picture::new(size, DspFns::portable());
         let refs = [&anchor, &anchor];
         let phase = Mv(1, 0);
         let rates = MotionCost {
             prices: None,
-            metric: Metric::Sad(DspFns::scalar()),
+            metric: Metric::Sad(DspFns::portable()),
             predictor: [phase; 2],
             direct: None,
             tuning: Default::default(),
@@ -2431,7 +2431,7 @@ mod tests {
             width: 32.try_into().unwrap(),
             height: 16.try_into().unwrap(),
         };
-        let mut anchor = Picture::new(size, DspFns::scalar());
+        let mut anchor = Picture::new(size, DspFns::portable());
         anchor.y.pixels.fill(0);
         // Moving one pixel right saves six SAD units and costs six
         // vector bits. A direct discount on list 0 breaks just that tie.
@@ -2483,8 +2483,8 @@ mod tests {
             width: 16.try_into().unwrap(),
             height: 16.try_into().unwrap(),
         };
-        let mut past = Picture::new(size, DspFns::scalar());
-        let mut future = Picture::new(size, DspFns::scalar());
+        let mut past = Picture::new(size, DspFns::portable());
+        let mut future = Picture::new(size, DspFns::portable());
         past.y.pixels.fill(32);
         future.y.pixels.fill(32);
         let predictor = [Mv::default(); 2];
@@ -2533,7 +2533,7 @@ mod tests {
             height: 50.try_into().unwrap(),
         };
         for dsp in [
-            wmedia_dsp::h264::DspFns::scalar(),
+            wmedia_dsp::h264::DspFns::portable(),
             wmedia_dsp::h264::DspFns::detect(),
         ] {
             let make = |value| {

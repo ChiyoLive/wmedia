@@ -5,6 +5,9 @@
 )]
 #![deny(unsafe_code)]
 
+#[cfg(feature = "h264")]
+mod vectors;
+
 /// 8-bit H.264 motion, transform and filtering kernels.
 #[cfg(feature = "h264")]
 pub mod h264;

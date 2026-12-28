@@ -35,7 +35,7 @@ fn inferred_b_motion_filters_internal_edges_and_touching_quadrants() {
         width: 32.try_into().unwrap(),
         height: 16.try_into().unwrap(),
     };
-    let mut picture = Picture::new(size, DspFns::scalar());
+    let mut picture = Picture::new(size, DspFns::portable());
     for meta in &mut picture.meta {
         meta.qp = 36;
         meta.skip = true;
@@ -63,7 +63,7 @@ fn skipped_b_quadrants_filter_internal_and_external_motion_steps() {
         width: 32.try_into().unwrap(),
         height: 16.try_into().unwrap(),
     };
-    let mut pic = Picture::new(size, DspFns::scalar());
+    let mut pic = Picture::new(size, DspFns::portable());
     for meta in &mut pic.meta {
         meta.skip = true;
         meta.qp = 36;

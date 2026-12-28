@@ -140,14 +140,14 @@ fn isolates_chroma_translation_and_keeps_the_predictor_for_signalling() {
         width: 48.try_into().unwrap(),
         height: 16.try_into().unwrap(),
     };
-    let mut reference = Picture::new(size, DspFns::scalar());
+    let mut reference = Picture::new(size, DspFns::portable());
     reference.y.pixels.fill(80);
     for component in &mut reference.uv {
         for (i, v) in component.pixels.iter_mut().enumerate() {
             *v = (i % 24 * 9) as u8;
         }
     }
-    let current = Picture::new(size, DspFns::scalar());
+    let current = Picture::new(size, DspFns::portable());
     let luma = Plane {
         data: &[80; 48 * 16],
         stride: 48,

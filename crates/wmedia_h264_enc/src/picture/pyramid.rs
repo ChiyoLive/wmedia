@@ -268,7 +268,7 @@ mod tests {
             width: 130.try_into().unwrap(),
             height: 66.try_into().unwrap(),
         };
-        let mut picture = Picture::new(size, DspFns::scalar());
+        let mut picture = Picture::new(size, DspFns::portable());
         picture.y.set_margins([6, 10]);
         // Two objects pass each other. A strip-wide translation would put
         // the wrong vector on one side. Use a different input stride and
@@ -304,7 +304,7 @@ mod tests {
                     width: size.width,
                     height: 18.try_into().unwrap(),
                 },
-                DspFns::scalar(),
+                DspFns::portable(),
             );
             work.load(plane, &small);
             work.estimate(&small, &small.hints, &mut field, true);
