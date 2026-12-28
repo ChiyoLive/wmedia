@@ -25,6 +25,10 @@ name = "flac"
 required-features = ["flac_dec"]
 
 [[test]]
+name = "flv"
+required-features = ["aac_dec", "opus_dec"]
+
+[[test]]
 name = "matroska"
 required-features = ["aac_dec", "opus_dec"]
 
@@ -47,8 +51,10 @@ wmedia_vorbis = { workspace = true, optional = true }
 [dev-dependencies]
 wmedia_format = { workspace = true, features = [
     "flac_demux",
+    "flv_demux",
     "mkv_demux",
     "mp3_demux",
+    "mpeg_ts_demux",
     "ogg_demux",
     "wave_demux",
 ] }

@@ -1,8 +1,9 @@
 //! File-level audio timing, independently of the muxer's reported Duration.
-use std::ops::Range;
-use wmedia_audio_file::FileDecoder;
-use wmedia_core::{Bytes, Output, Rounding, Session, TimeBase, Timestamp};
-use wmedia_format::demux::{Description, Event, MediaReader, SeekState, Step, TrackKind};
+mod common;
+
+use common::{AudioFile, seeks_agree};
+use wmedia_core::{Bytes, Rounding};
+use wmedia_format::demux::SeekState;
 
 fn elem(id: u32, payload: impl AsRef<[u8]>) -> Vec<u8> {
     let payload = payload.as_ref();
@@ -79,134 +80,6 @@ fn block(ms: i16, data: &[u8], padding: i64) -> Vec<u8> {
         group.extend(elem(0x75a2, padding.to_be_bytes()));
     }
     elem(0xa0, group)
-}
-
-struct AudioFile {
-    reader: MediaReader,
-    data: Bytes,
-    id: u32,
-    decoder: FileDecoder,
-    clock: TimeBase,
-}
-
-#[derive(Default)]
-struct Pass {
-    first_decoded: Option<i64>,
-    ranges: Vec<Range<i64>>,
-    pcm: Vec<f32>,
-}
-
-impl AudioFile {
-    fn open(data: Bytes, rate: u32) -> Self {
-        let mut reader = MediaReader::new(data.len() as u64);
-        assert!(matches!(
-            reader.poll(0, &data),
-            Ok(Step::Event(Event::Info))
-        ));
-        let info = reader.info().unwrap();
-        let t = info
-            .tracks
-            .iter()
-            .find(|t| t.kind == TrackKind::Audio)
-            .unwrap();
-        let Description::Known(track) = &t.description else {
-            panic!()
-        };
-        let decoder = FileDecoder::new(track, None).unwrap();
-        Self {
-            id: t.id,
-            reader,
-            data,
-            decoder,
-            clock: TimeBase::new(1, rate).unwrap(),
-        }
-    }
-
-    fn play(&mut self, at: Option<i64>) -> Pass {
-        let target = at.map(|ticks| Timestamp {
-            ticks,
-            time_base: self.clock,
-        });
-        if let Some(t) = target {
-            if self.reader.info().unwrap().seek == SeekState::NeedsScan {
-                self.reader.scan().unwrap();
-                assert!(matches!(
-                    self.reader.poll(0, &self.data),
-                    Ok(Step::Event(Event::Info))
-                ));
-            }
-            self.reader.seek(t).unwrap();
-            self.decoder.restart(target).unwrap();
-        }
-        let mut pass = Pass::default();
-        let mut announced = false;
-        loop {
-            match self.reader.poll(0, &self.data).unwrap() {
-                Step::Event(Event::Track(track)) if track.id == self.id => {
-                    let info = self.reader.info().unwrap();
-                    let t = info.tracks.iter().find(|t| t.id == self.id).unwrap();
-                    assert_eq!(
-                        track.presentation.as_ref().unwrap().start,
-                        t.start.unwrap().ticks
-                    );
-                    announced = true;
-                }
-                Step::Event(Event::Packet(p)) if p.track == self.id => {
-                    assert!(announced);
-                    self.decoder.send(p).unwrap();
-                    let trim = self.decoder.last_trim().unwrap();
-                    pass.first_decoded.get_or_insert(trim.decoded.start);
-                    match self.decoder.receive().unwrap() {
-                        Output::Ready(b) => {
-                            let t = b.pts.unwrap();
-                            assert_eq!(t.time_base, self.clock);
-                            let end = t.ticks + b.frames() as i64;
-                            if let Some(last) = pass.ranges.last_mut()
-                                && last.end == t.ticks
-                            {
-                                last.end = end;
-                            } else {
-                                pass.ranges.push(t.ticks..end);
-                            }
-                            pass.pcm.extend(b.channel(0).unwrap());
-                        }
-                        Output::NeedInput => {
-                            assert!(self.decoder.last_trim().unwrap().kept.is_empty())
-                        }
-                        _ => panic!(),
-                    }
-                }
-                Step::Event(_) => {}
-                Step::End => break,
-                Step::Read(r) => panic!("unexpected read {r:?}"),
-            }
-        }
-        self.decoder.finish().unwrap();
-        assert!(matches!(self.decoder.receive(), Ok(Output::End)));
-        pass
-    }
-
-    fn check(&mut self, first: Pass, span: Range<i64>, history: i64) {
-        assert_eq!(first.ranges, std::slice::from_ref(&span));
-        let mid = span.start + (span.end - span.start) / 2 + 7;
-        for pos in [mid, span.start + 1, span.end - 1, span.end, span.end + 12] {
-            let pass = self.play(Some(pos));
-            if pos == mid {
-                assert!(pass.first_decoded.unwrap() <= mid - history);
-            }
-            if pos < span.end {
-                assert_eq!(pass.ranges, std::slice::from_ref(&(pos..span.end)));
-                assert_eq!(pass.pcm.len() as i64, span.end - pos);
-            } else {
-                assert!(pass.pcm.is_empty());
-            }
-        }
-        for _ in 0..2 {
-            let again = self.play(Some(0));
-            assert_eq!(again.ranges, first.ranges);
-            assert_eq!(again.pcm, first.pcm);
-        }
-    }
 }
 
 const OPUS: &[u8] = b"OpusHead\x01\x018\x01\x80\xbb\x00\x00\x00\x00\x00";
@@ -346,22 +219,6 @@ fn opus_lace_uses_individual_lengths_and_shared_padding() {
         8_500_000
     );
     assert_eq!(f.play(Some(0)).pcm, pass.pcm);
-}
-
-/// Compare seeks of a new reader and of one that has read the file with what
-/// follows the same position from the start.
-fn seeks_agree(data: &Bytes, rate: u32, targets: &[i64]) -> Vec<Range<i64>> {
-    let mut warm = AudioFile::open(data.clone(), rate);
-    assert_eq!(warm.reader.info().unwrap().seek, SeekState::Ready);
-    let all = warm.play(None).ranges;
-    for &at in targets {
-        let rest = all.iter().filter(|r| r.end > at);
-        let rest: Vec<_> = rest.map(|r| at.max(r.start)..r.end).collect();
-        let mut cold = AudioFile::open(data.clone(), rate);
-        assert_eq!(cold.play(Some(at)).ranges, rest, "first seek to {at}");
-        assert_eq!(warm.play(Some(at)).ranges, rest, "later seek to {at}");
-    }
-    all
 }
 
 /// Units with times rounded to milliseconds, in Clusters of this many.

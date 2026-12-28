@@ -6,7 +6,7 @@ mod reader;
 mod script;
 mod tag;
 
-use super::{Error, Event, MAX_CONFIG, Result, TIME, Track, mapping};
+use super::{Error, Event, MAX_CONFIG, Result, TIME, Track, mapping, media::nanoseconds};
 pub(super) use media::FlvFile;
 use reader::{Reader, Tag};
 use std::{collections::BTreeMap, sync::Arc};
@@ -65,6 +65,9 @@ struct Channel {
     state: State,
     /// Why the track cannot be read.
     reason: Option<&'static str>,
+    /// Give the times of codecs without a mapping in nanoseconds. A file
+    /// reader puts them on the codec clock.
+    fine: bool,
 }
 
 #[derive(Clone, Default)]
@@ -85,7 +88,8 @@ impl State {
 
 /// Reads one FLV file from successive chunks.
 ///
-/// Video is track 1, audio is track 2. Packet times use milliseconds.
+/// Video is track 1, audio is track 2. Packet times use milliseconds, as in
+/// the file. [MediaReader](super::MediaReader) puts sound on its sample clock.
 /// FLV does not supply sample durations. Audio and video share the same
 /// unwrapped timestamp clock. A tag body is at most 16 MiB minus one byte.
 #[derive(Default)]
@@ -292,22 +296,33 @@ impl Channel {
             }
         };
         *clock = Some(dts);
+        let unit = if self.is_fine(codec) { 1_000_000 } else { 1 };
+        let time = |ms: i64| ms.checked_mul(unit).ok_or(TIME);
         let timing = PacketTiming {
-            dts: Some(dts),
-            pts: Some(dts.checked_add(header.cts).ok_or(TIME)?),
+            dts: Some(time(dts)?),
+            pts: Some(time(dts.checked_add(header.cts).ok_or(TIME)?)?),
             duration: None,
         };
         emit(Event::Packet(track.sample(data, timing, header.key)));
         Ok(())
     }
 
+    fn is_fine(&self, codec: FlvCodec) -> bool {
+        self.fine && !self.mappings.contains_key(&codec)
+    }
+
     fn announce(
         &mut self,
         tag: &Tag,
         codec: FlvCodec,
-        stream: AnyStream,
+        mut stream: AnyStream,
         emit: &mut impl FnMut(Event),
     ) -> Result<()> {
+        if let AnyStream::Audio(stream) = &mut stream
+            && self.is_fine(codec)
+        {
+            Arc::make_mut(stream).time_base = nanoseconds();
+        }
         if let State::Active(c, track) = &self.state
             && *c == codec
         {
