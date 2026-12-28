@@ -5,7 +5,7 @@ use wmedia_dsp::dct4::Rotations;
 
 fn check(x: &[f32], w: &[[f32; 2]]) {
     let n = w.len();
-    for backend in [Rotations::scalar(), Rotations::detect()] {
+    for backend in [Rotations::portable(), Rotations::detect()] {
         // Leave one guard sample on each side and vary the input alignment.
         let mut re = vec![123.; n + 2];
         let mut im = re.clone();

@@ -122,3 +122,17 @@ This follow-up compares the [module split](../../README.md#backend-boundaries) w
 A 12-round repeat of halving gave +0.77%, +0.13% and −2.98% in the same host order. The apparent Axion speedup did not repeat. On M1 the repeat of `nv12-rgba` gave −3.59%. The split direction `nv12-i420` reversed to −4.93%, so its small difference is inconclusive.
 
 On each host, all 4,920 Scale cases from the [conversion comparison](../../../wmedia_bench/research/video/scale/README.md#portable-simd-implementation) matched the control byte for byte, including padding. All five warmed Scale cases made zero allocations and matched the portable backend. Session outputs in check mode also matched, including packet lengths and payloads. The two Opus encoding inputs passed six checks per host. All 12 official decode vectors passed in both mono and stereo. Only the two Opus encoding settings above were timed in this follow-up.
+
+## DCT-IV portable base
+
+The earlier probe replaced AVX2 rotations. For the production migration we kept them and replaced the scalar rotations, FFT butterflies and eight-lane rotations with `fearless_simd`. The control is the same encoder and decoder with the previous array-based DCT-IV. Both use the workspace release profile and rustc 1.100.1. We kept the new base because each transform shape got faster and the output matched the control.
+
+| Host | 128 samples | 1024 samples | 8 × 64 samples | AAC-LC encode | AAC-LC decode |
+|---|---:|---:|---:|---:|---:|
+| Linux EPYC 7B13 | −28.64% | −47.33% | −15.80% | −0.42% | −16.07% |
+| Linux Axion | −58.13% | −50.12% | −59.23% | −0.81% | −21.06% |
+| macOS Apple M1 | −57.92% | −51.42% | −57.60% | −0.80% | −18.76% |
+
+Changes are in median elapsed time over eight alternating, load-checked rounds on each host. The plan benchmark runs normalized transforms in place on 12 million samples per shape, rounded down to whole calls. The [Criterion cases](../../benches/dct4.rs) exercise the same shapes. The audio cases use the two-second generated stereo input of [sessions.rs](sessions.rs). Differences under 1% in encoding are inconclusive. This comparison measures the migration only. It does not replace external codec acceptance.
+
+On each machine, 32 successive outputs for every supported length and lane count matched the previous build byte for byte (1,142,784 bytes). The same held for the full session probe in check mode (9,835,644 bytes including the unchanged Scale and Opus cases). The [plan tests](../../src/dct4/tests.rs) exercise forced fallback and check the lane order against the cosine definition.

@@ -3,7 +3,7 @@
 fn main() {
     use criterion::Criterion;
     use std::hint::black_box;
-    use wmedia_dsp::dct4::Rotations;
+    use wmedia_dsp::dct4::{Dct4, Rotations};
 
     let mut c = Criterion::default().configure_from_args();
     for n in [64, 512] {
@@ -17,7 +17,7 @@ fn main() {
         let mut re = vec![0.; n];
         let mut im = vec![0.; n];
         for (name, backend) in [
-            ("scalar", Rotations::scalar()),
+            ("portable", Rotations::portable()),
             ("detected", Rotations::detect()),
         ] {
             let mut group = c.benchmark_group(format!("dct4/{}/{name}", 2 * n));
@@ -29,6 +29,21 @@ fn main() {
             });
             group.finish();
         }
+        // A normalized DCT-IV is its own inverse. Reuse the buffers across iterations.
+        let len = 2 * n;
+        let mut plan = Dct4::new(len, (2.0 / len as f64).sqrt());
+        c.bench_function(&format!("dct4/{len}/plan"), |b| {
+            b.iter(|| plan.run(black_box(&mut x)))
+        });
+    }
+    for len in [32, 64] {
+        let mut plan = Dct4::side_by_side(len, (2.0 / len as f64).sqrt(), 8);
+        let mut x: Vec<[f32; 8]> = (0..len)
+            .map(|i| std::array::from_fn(|j| ((8 * i + j) as f32).sin()))
+            .collect();
+        c.bench_function(&format!("dct4/{len}/lanes"), |b| {
+            b.iter(|| plan.run_lanes(black_box(&mut x)))
+        });
     }
     c.final_summary();
 }

@@ -2,7 +2,7 @@
 
 AAC written in Rust: an encoder for AAC-LC, and a decoder for AAC-LC and optionally HE-AAC with up to eight channels. It also mixes surround sound to stereo. Resampling is planned. Opus is in [wmedia_opus](../wmedia_opus/README.md). Device management and mixing belong to the application.
 
-The encoder and decoder use the same [DCT-IV rotations](../wmedia_dsp/README.md#dct-iv-rotations). They select AVX2 on x86-64 when available. Other CPUs use the portable implementation.
+The encoder and decoder share a [DCT-IV plan](../wmedia_dsp/README.md#dct-iv-rotations) using `fearless_simd` for rotations and FFT butterflies. Single transforms keep the handwritten AVX2 rotations on supported x86-64 CPUs.
 
 ## Encode AAC-LC
 

@@ -322,7 +322,7 @@ Kernels in the first release:
 - Intra prediction (all directions)
 - Variance (for AQ)
 - [Pixel conversion](crates/wmedia_dsp/README.md#cpu-pixel-conversion) for `wmedia_scale`. UV layout, color transforms and filtering use a common `fearless_simd` base.
-- [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations) shared by AAC and Vorbis. AVX2 rotates eight complex samples at a time on x86-64. Other CPUs use the portable rotations.
+- [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations) shared by AAC and Vorbis. The rotations, FFT and eight-lane plan use `fearless_simd`. On x86-64, the AVX2 override rotates eight complex samples at a time.
 - [Opus pitch correlation](crates/wmedia_dsp/README.md#opus-pitch-correlation) for SILK and CELT. The optional `opus` feature uses `fearless_simd` for dispatch and vector operations across lags. Each lag preserves sample order and separate multiplication and addition. The final one to three lags use local scalar arithmetic.
 
 #### DSP policy for every package

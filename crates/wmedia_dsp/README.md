@@ -1,6 +1,6 @@
 # wmedia_dsp
 
-Media kernels follow the [workspace DSP policy](../../DESIGN.md#dsp-policy-for-every-package). The Opus and pixel kernels share the library fallback across targets. The standalone scalar paths in the other modules are pending migration. There are modules for H.264 and for [VP8 and VP9](#vp8-and-vp9). The H.264 module provides 4×4 forward and inverse integer transforms, SATD, a 2×2 Hadamard transform for 4:2:0 chroma DC and strong and weak deblocking for a single edge line. Quantization policy belongs to the encoder.
+Media kernels follow the [workspace DSP policy](../../DESIGN.md#dsp-policy-for-every-package). The DCT-IV, Opus and pixel kernels share the library fallback across targets. The standalone scalar paths in the other modules are pending migration. There are modules for H.264 and for [VP8 and VP9](#vp8-and-vp9). The H.264 module provides 4×4 forward and inverse integer transforms, SATD, a 2×2 Hadamard transform for 4:2:0 chroma DC and strong and weak deblocking for a single edge line. Quantization policy belongs to the encoder.
 
 The [SIMD comparison](experiments/simd/README.md) measures handwritten intrinsics and `fearless_simd` for UV layout, DCT-IV rotations and Opus pitch correlation in an isolated workspace. The [H.264 encoding experiment](experiments/h264/README.md) compares a shared vector implementation with the existing AVX2 and NEON paths.
 
@@ -42,12 +42,12 @@ cargo bench --locked -p wmedia_dsp --features pixel --bench pixel
 
 `dct4::Dct4` prepares a scaled cosine transform of length 32 through 4096 (powers of two). AAC and Vorbis can share it. `run` reuses all storage, including FFT scratch. For 32 or 64 samples, `side_by_side` also supports eight transforms in parallel.
 
-`dct4::Rotations::detect()` selects AVX2 on x86-64 when available. `Rotations::scalar()` selects the portable reference. AAC uses both rotations for blocks of 128 and 1024 real samples. For a block of 2N samples, pass N pairs of cosine and sine weights and N samples each of the real and imaginary parts. N must be divisible by eight. Unaligned buffers need no padding.
+`dct4::Rotations::detect()` selects AVX2 on x86-64 when available. `Rotations::portable()` uses the [common vector kernels](src/dct4/portable/mod.rs). The [plan](src/dct4/dispatch.rs) selects the library level once. Both paths use the same [FFT](src/dct4/portable/fft.rs), which computes four butterflies in parallel with `fearless_simd`. The eight-lane plan also rotates eight independent inputs at a time. AAC uses both rotations for blocks of 128 and 1024 real samples. For a block of 2N samples, pass N pairs of cosine and sine weights and N samples each of the real and imaginary parts. N must be divisible by eight. Unaligned buffers need no padding.
 
 `pre` pairs even and reversed odd samples and rotates them into split arrays for the FFT. `post` rotates the FFT output, negates and reverses the imaginary part, and interleaves it with the real part. Both backends keep the order of the floating-point operations and avoid fused multiply-add.
 
 ```sh
-cargo test --locked -p wmedia_dsp --features dct4 --test dct4
+cargo test --locked -p wmedia_dsp --features dct4 --lib --test dct4
 cargo bench --locked -p wmedia_dsp --features dct4 --bench dct4
 ```
 
