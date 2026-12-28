@@ -1,10 +1,15 @@
 //! One reader for all file formats. It finds out what a file contains and
 //! where to continue after a seek. The demuxers do the actual reading.
+#[cfg(feature = "mp4_demux")]
+use super::Mp4Demuxer;
+use super::{Error, Event, Result, Track};
+#[cfg(feature = "flv_demux")]
+use super::{FlvDemuxer, flv::FlvFile};
+#[cfg(feature = "mkv_demux")]
+use super::{MatroskaDemuxer, matroska::MatroskaFile};
+#[cfg(feature = "mpeg_ts_demux")]
 use super::{
-    Error, Event, FlvDemuxer, MatroskaDemuxer, Mp4Demuxer, MpegTsDemuxer, Result, Step, Track,
-    flv::FlvFile,
-    matroska::MatroskaFile,
-    mp4::window,
+    MpegTsDemuxer,
     mpeg_ts::{self, MpegTsFile},
 };
 use std::ops::Range;
@@ -35,6 +40,17 @@ pub enum Format {
     Flv,
     /// MPEG transport stream, also with 192 or 204 bytes per packet.
     MpegTs,
+}
+
+/// Next action of a reader.
+#[derive(Debug)]
+pub enum Step {
+    /// Supply a window containing this half-open absolute byte range.
+    Read(Range<u64>),
+    /// One complete track or packet notification.
+    Event(Event),
+    /// All available samples have been returned.
+    End,
 }
 
 /// Where a length comes from.
@@ -310,6 +326,15 @@ impl From<Error> for Stop {
 
 pub(super) type Reads<T> = std::result::Result<T, Stop>;
 
+fn window(offset: u64, data: &Bytes, range: &Range<u64>) -> Option<Bytes> {
+    if range.is_empty() {
+        return Some(Bytes::new());
+    }
+    let start = usize::try_from(range.start.checked_sub(offset)?).ok()?;
+    let end = usize::try_from(range.end.checked_sub(offset)?).ok()?;
+    (end <= data.len()).then(|| data.slice(start..end))
+}
+
 impl Input<'_> {
     /// All bytes from the start of this range on, if the range is at hand.
     fn find(&self, range: &Range<u64>) -> Option<Bytes> {
@@ -408,9 +433,13 @@ pub struct MediaReader {
     /// What the unfinished step has read.
     recent: Vec<Window>,
     demuxer: Option<Demuxer>,
+    #[cfg(feature = "mp4_demux")]
     mp4: Mp4Demuxer,
+    #[cfg(feature = "mkv_demux")]
     matroska: MatroskaFile,
+    #[cfg(feature = "flv_demux")]
     flv: FlvFile,
+    #[cfg(feature = "mpeg_ts_demux")]
     ts: MpegTsFile,
 }
 
@@ -423,9 +452,13 @@ enum Phase {
 
 enum Demuxer {
     Audio(Box<dyn Container + Send + Sync>),
+    #[cfg(feature = "mp4_demux")]
     Mp4,
+    #[cfg(feature = "mkv_demux")]
     Matroska,
+    #[cfg(feature = "flv_demux")]
     Flv,
+    #[cfg(feature = "mpeg_ts_demux")]
     MpegTs,
 }
 
@@ -438,47 +471,60 @@ impl MediaReader {
             info: None,
             recent: Vec::new(),
             demuxer: None,
+            #[cfg(feature = "mp4_demux")]
             mp4: Mp4Demuxer::new(size),
+            #[cfg(feature = "mkv_demux")]
             matroska: MatroskaFile::default(),
+            #[cfg(feature = "flv_demux")]
             flv: FlvFile::default(),
+            #[cfg(feature = "mpeg_ts_demux")]
             ts: MpegTsFile::default(),
         }
     }
 
     /// Change the settings for MP4, for example its mappings.
+    #[cfg(feature = "mp4_demux")]
     pub fn with_mp4(mut self, set: impl FnOnce(Mp4Demuxer) -> Mp4Demuxer) -> Self {
         self.mp4 = set(self.mp4);
         self
     }
 
     /// Change the settings for Matroska and WebM.
+    #[cfg(feature = "mkv_demux")]
     pub fn with_matroska(mut self, set: impl FnOnce(MatroskaDemuxer) -> MatroskaDemuxer) -> Self {
         self.matroska.demuxer = set(self.matroska.demuxer);
         self
     }
 
     /// Change the settings for FLV.
+    #[cfg(feature = "flv_demux")]
     pub fn with_flv(mut self, set: impl FnOnce(FlvDemuxer) -> FlvDemuxer) -> Self {
         self.flv.demuxer = set(self.flv.demuxer);
         self
     }
 
     /// Change the settings for MPEG-TS, for example the program.
+    #[cfg(feature = "mpeg_ts_demux")]
     pub fn with_mpeg_ts(mut self, set: impl FnOnce(MpegTsDemuxer) -> MpegTsDemuxer) -> Self {
         self.ts.demuxer = set(std::mem::take(&mut self.ts.demuxer));
         self
     }
 
     fn container(&mut self, input: Input<'_>) -> Reads<&mut dyn Container> {
-        if self.demuxer.is_none() {
-            self.demuxer = Some(recognize(input)?);
-        }
-        Ok(match self.demuxer.as_mut() {
-            Some(Demuxer::Audio(reader)) => reader.as_mut(),
-            Some(Demuxer::Mp4) | None => &mut self.mp4,
-            Some(Demuxer::Matroska) => &mut self.matroska,
-            Some(Demuxer::Flv) => &mut self.flv,
-            Some(Demuxer::MpegTs) => &mut self.ts,
+        let demuxer = match self.demuxer.take() {
+            Some(demuxer) => demuxer,
+            None => recognize(input)?,
+        };
+        Ok(match self.demuxer.insert(demuxer) {
+            Demuxer::Audio(reader) => reader.as_mut(),
+            #[cfg(feature = "mp4_demux")]
+            Demuxer::Mp4 => &mut self.mp4,
+            #[cfg(feature = "mkv_demux")]
+            Demuxer::Matroska => &mut self.matroska,
+            #[cfg(feature = "flv_demux")]
+            Demuxer::Flv => &mut self.flv,
+            #[cfg(feature = "mpeg_ts_demux")]
+            Demuxer::MpegTs => &mut self.ts,
         })
     }
 
@@ -620,6 +666,23 @@ impl MediaReader {
     }
 }
 
+// A reader, or an error that names the feature to enable for it.
+macro_rules! compiled {
+    ($feature:tt, $name:literal, $reader:expr) => {{
+        #[cfg(feature = $feature)]
+        let reader: $crate::demux::Result<_> = Ok($reader);
+        #[cfg(not(feature = $feature))]
+        let reader: $crate::demux::Result<_> = Err($crate::demux::Error::Unsupported(concat!(
+            $name,
+            " (enable the ",
+            $feature,
+            " feature)"
+        )));
+        reader
+    }};
+}
+pub(super) use compiled;
+
 /// Prefer the content to the name of a file.
 fn recognize(input: Input<'_>) -> Reads<Demuxer> {
     let data = input.ahead(0, input.size.min(1024))?;
@@ -630,15 +693,16 @@ fn recognize(input: Input<'_>) -> Reads<Demuxer> {
         data.get(4..8),
         Some(b"ftyp" | b"styp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")
     ) {
-        return Ok(Demuxer::Mp4);
+        return Ok(compiled!("mp4_demux", "MP4", Demuxer::Mp4)?);
     }
     if data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
-        return Ok(Demuxer::Matroska);
+        return Ok(compiled!("mkv_demux", "Matroska", Demuxer::Matroska)?);
     }
     if data.starts_with(b"FLV") {
-        return Ok(Demuxer::Flv);
+        return Ok(compiled!("flv_demux", "FLV", Demuxer::Flv)?);
     }
     // It can begin in the middle of a packet.
+    #[cfg(feature = "mpeg_ts_demux")]
     if mpeg_ts::find_packet(&data).is_some_and(|(at, size)| at < size) {
         return Ok(Demuxer::MpegTs);
     }

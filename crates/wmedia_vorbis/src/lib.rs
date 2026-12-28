@@ -3,10 +3,10 @@
 //! Header parsing is shared by the reader and the optional decoder.
 
 mod book;
-#[cfg(feature = "decode")]
+#[cfg(feature = "vorbis_dec")]
 mod decode;
 mod setup;
-#[cfg(feature = "decode")]
+#[cfg(feature = "vorbis_dec")]
 pub use decode::Decoder;
 use wmedia_core::Audio;
 

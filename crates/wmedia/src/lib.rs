@@ -29,5 +29,5 @@ pub use wmedia_opus as opus;
 pub use wmedia_scale as scale;
 #[cfg(feature = "vp9")]
 pub use wmedia_vp9 as vp9;
-#[cfg(feature = "vpx_dec")]
+#[cfg(any(feature = "vp8_dec", feature = "vp9_dec"))]
 pub use wmedia_vpx_dec as vpx_dec;

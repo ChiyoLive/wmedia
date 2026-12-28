@@ -168,6 +168,7 @@ fn late_join_and_stop() {
                 }
                 assert_eq!(atoms(&data[..data.len() - 1]).len(), 22);
             }
+            _ => unreachable!(),
         }
     }
 }

@@ -16,7 +16,7 @@ pub(super) struct State {
     // High bits hold pStateIdx, low bit holds valMPS.
     models: [u8; CONTEXTS],
     // Clone with the arithmetic state so losing RDO trials leave no trace.
-    #[cfg(feature = "residual-stats")]
+    #[cfg(feature = "residual_stats")]
     pub(super) residual_q8: [u64; 4],
     low: u64,
     range: u32,
@@ -172,7 +172,7 @@ impl State {
         Self {
             // P slices use cabac_init_idc zero.
             models: models(inter.then_some(0), qp),
-            #[cfg(feature = "residual-stats")]
+            #[cfg(feature = "residual_stats")]
             residual_q8: [0; 4],
             low: 0,
             range: 510,

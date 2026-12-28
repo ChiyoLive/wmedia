@@ -614,7 +614,7 @@ impl Lookahead {
             pool.install(|| self.schedule(encoder))?;
             let ready = encoder.frames.as_mut().unwrap().take(
                 &mut encoder.rate,
-                #[cfg(feature = "residual-stats")]
+                #[cfg(feature = "residual_stats")]
                 &mut encoder.stats,
             )?;
             return Ok(if let Some((packet, qp)) = ready {

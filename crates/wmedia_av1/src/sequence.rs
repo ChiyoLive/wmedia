@@ -229,11 +229,13 @@ impl Sequence {
         Ok(())
     }
 
+    #[cfg(feature = "decode")]
     /// The first operating point, which has the best quality.
     pub(crate) fn point(&self) -> OperatingPoint {
         self.points[0]
     }
 
+    #[cfg(feature = "decode")]
     /// Whether a temporal unit can have the same picture in several sizes.
     pub(crate) fn has_spatial_layers(&self) -> bool {
         (self.point().layers >> 8).count_ones() > 1

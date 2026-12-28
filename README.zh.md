@@ -8,9 +8,11 @@ wmedia 是一套 Rust 原生的音视频处理生态，以 [Apache-2.0](LICENSE)
 
 [H.264 解码器](crates/wmedia_h264_dec/README.md)支持逐行 Baseline、Main 和 High 码流，在此范围内与 ITU 一致性码流的结果完全相同，也可以用应用提供的线程池同时解码多帧。[VP8 和 VP9 解码器](crates/wmedia_vpx_dec/README.md)在 libvpx 的测试码流上与 libvpx 的结果完全相同，也能解码带透明通道的 WebM 视频。在 Windows 上，显卡可以通过 Direct3D 12 或 11 [解码 H.264、HEVC、VP9 和 AV1](crates/wmedia_hw/README.md#decoding)，包括 10 位视频。
 
-[容器读取](crates/wmedia_format/README.md#read-a-container)已支持 MP4、fMP4、QuickTime MOV、MKV、带透明通道的 WebM、MPEG-TS 和 FLV。[`MediaReader`](crates/wmedia_format/README.md#open-a-file) 可打开其中任何一种文件，报告时长和轨道，并支持跳转。应用提供指定范围的字节或连续数据块，解封装器返回带时间戳和流描述的压缩包。启用 `format` 特性即可使用 `wmedia::format::demux`。
+[容器读取](crates/wmedia_format/README.md#read-a-container)已支持 MP4、fMP4、QuickTime MOV、MKV、带透明通道的 WebM、MPEG-TS 和 FLV。[`MediaReader`](crates/wmedia_format/README.md#open-a-file) 可打开其中任何一种文件，报告时长和轨道，并支持跳转。应用提供指定范围的字节或连续数据块，解封装器返回带时间戳和流描述的压缩包。每种容器都有单独的 feature，例如 `mp4_demux`。
 
-[音频文件导入](crates/wmedia_audio_file/README.md)通过 `audio_file` 特性提供。独立音频和视频文件内的音轨共用探测、选轨、定位和解码接口，返回已裁剪的分平面 PCM。支持 WAV、FLAC、MP3、Ogg Opus 和 Vorbis、M4A/MP4 或 MKV 内的 AAC，以及 MKV 或 WebM 内的 Opus。参见[文件播放](crates/wmedia/examples/audio_file.rs)和 [CPU 视频帧转换](crates/wmedia/examples/scale.rs)示例。
+[音频文件导入](crates/wmedia_audio_file/README.md)通过 `audio_file` 特性提供，需要的容器和解码器另行启用。独立音频和视频文件内的音轨共用探测、选轨、定位和解码接口，返回已裁剪的分平面 PCM。支持 WAV、FLAC、MP3、Ogg Opus 和 Vorbis、M4A/MP4 或 MKV 内的 AAC，以及 MKV 或 WebM 内的 Opus。参见[文件播放](crates/wmedia/examples/audio_file.rs)和 [CPU 视频帧转换](crates/wmedia/examples/scale.rs)示例。
+
+wmedia 提供[细粒度的 feature](crates/wmedia/README.md#features)。默认不编译任何编解码器和容器的实现，每一项都需要显式启用。wmedia 不授予任何第三方专利许可，请自行评估后组合启用。
 
 P1 已提供[纯 Rust H.264 直播编码器](crates/wmedia_h264_enc/README.md)、[核心类型](crates/wmedia_core/README.md)和 [fMP4、MP4、FLV 录制](crates/wmedia_format/README.md)。[测试台](crates/wmedia_bench/README.md)分别测量全帧内和帧间编码。
 
@@ -85,7 +87,7 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 | 视频解码 | 纯 Rust 软件解码器：H.264（与编码器共享 SIMD kernel）、VP8 和 VP9（含透明通道） |
 | 封装 / 解封装 | 写入 MP4、fMP4 和 FLV，读取 MP4/M4A、fMP4、MOV、MKV、WebM、MPEG-TS、FLV、WAVE、FLAC、MP3 和单逻辑流 Ogg。IO 由应用负责。 |
 | 像素处理 | 在调用方缓冲区或帧池中完成 YUV420P、NV12、BGRA、RGBA 之间的 [CPU 转换和缩放](crates/wmedia_scale/README.md)，并将 YUY2、YUVA420P 转为 RGBA 或 BGRA |
-| 音频 | 重采样；Opus 编解码；纯 Rust 的 AAC-LC 编解码；通过 `he-aac` 可选启用 [HE-AAC 解码](crates/wmedia_audio/README.md#decode-aac) |
+| 音频 | 重采样；Opus 编解码；纯 Rust 的 AAC-LC 编解码；通过 `he_aac_dec` 可选启用 [HE-AAC 解码](crates/wmedia_audio/README.md#decode-aac) |
 | 硬件加速 | NVENC 编码，D3D12 和 D3D11 解码 H.264、HEVC、VP9、AV1（Windows）、VideoToolbox（macOS）、WebCodecs（浏览器） |
 
 ### 支持平台
@@ -171,7 +173,7 @@ wmedia 以 [Apache-2.0](LICENSE) 许可证发布。除非你另有明确声明�
 - 分发包含 Opus 编解码内核的二进制文件时，请附上 [BSD-3-Clause 许可](crates/wmedia_opus/LICENSE-Opus)和[来源声明](crates/wmedia_opus/NOTICE)。
 - 所有依赖都必须使用与 Apache-2.0 兼容的许可证，并由 `cargo-deny` 在 CI 中检查。
 
-**关于专利**：H.264、AAC、HEVC 等编码标准可能受专利保护。wmedia 的许可证只涵盖代码的著作权，不授予任何第三方专利的许可。请在发布使用 wmedia 的产品之前，自行评估所在地区的专利风险。
+**关于专利**：H.264、AAC、HEVC 等编码标准可能受专利保护。wmedia 的许可证只涵盖代码的著作权，不授予任何第三方专利的许可。请在发布使用 wmedia 的产品之前，自行评估所在地区的专利风险。每个编解码器都有[单独的 feature](crates/wmedia/README.md#features)，默认全部关闭。
 
 ## 参与贡献
 

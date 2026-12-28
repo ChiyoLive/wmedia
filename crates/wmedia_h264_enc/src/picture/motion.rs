@@ -937,7 +937,7 @@ impl Picture {
         // to recover. Use the same QP scale as the partition decisions.
         let simple_limit =
             price * (width * height) as u32 / u32::from(self.search_policy.early_exit_divisor);
-        #[cfg(feature = "residual-stats")]
+        #[cfg(feature = "residual_stats")]
         let seed_cost = lowest;
         let projected = self.search_policy.strategy.projected();
         // A regional motion estimate has already visited the coarse grid.
@@ -954,7 +954,7 @@ impl Picture {
                 if lowest <= simple_limit {
                     break;
                 }
-                #[cfg(feature = "residual-stats")]
+                #[cfg(feature = "residual_stats")]
                 {
                     self.search_stats.rounds += 1;
                 }
@@ -1013,7 +1013,7 @@ impl Picture {
                 }
             }
         }
-        #[cfg(feature = "residual-stats")]
+        #[cfg(feature = "residual_stats")]
         {
             self.search_stats.searches += 1;
             self.search_stats.improvements += u32::from(lowest < seed_cost);
@@ -1081,7 +1081,7 @@ impl Picture {
                 Subpixel::Cache(t) if width == 16 && height == 16 => Some(t),
                 _ => None,
             };
-            #[cfg(feature = "residual-stats")]
+            #[cfg(feature = "residual_stats")]
             {
                 self.search_stats.refinements += 1;
             }

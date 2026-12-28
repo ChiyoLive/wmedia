@@ -4,6 +4,7 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## Unreleased
 
+- Features now use underscores: `he-aac` is `he_aac_dec`, `residual-stats` is `residual_stats` and `scale-candidates` is `scale_candidates`. `file_audio` prints `he_aac_dec=` in its first line.
 - `video scale` defaults to `--reference portable`. Version 3 compares output with the common `fearless_simd` implementation. The native control remains libyuv. `--reference scalar` is available only to read historical v1 reports. Native v2 results retain their original error reference. Rebuild `scale_cpu` before use.
 
 - `references sync` and `status` include libyuv 1991 by default. Name individual libraries to limit setup. `video scale` gains `--reference libyuv`, `--candidates`, `--csv`, `--require-target` and `i420-half`. The v2 protocol keeps native comparisons separate from the existing scalar histories.

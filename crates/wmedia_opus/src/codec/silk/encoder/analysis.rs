@@ -4,8 +4,8 @@
 //! LTP_scale_ctrl_FLP.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
-use super::super::channel::{Coding, SignalType};
 use super::super::fixed::{log2lin, smulbb};
+use super::super::params::{Coding, SignalType};
 use super::super::tables::LTP_SCALES_Q14;
 use super::super::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR};
 use super::dsp::{self, MAX_PREDICTION_POWER_GAIN, Window, max_float};

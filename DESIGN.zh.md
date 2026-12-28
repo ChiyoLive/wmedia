@@ -71,7 +71,7 @@ wmedia 以 **Apache-2.0** 发布，因此：
 
 ## 3. 整体架构
 
-Cargo workspace 采用 Rust 2024。门面 `wmedia` 默认仅导出 `wmedia_core`，通过同名模块 feature 启用其他组件，例如 `format`、`h264_enc`。默认软件实现保持纯 Rust，平台 API 和第三方原生库分别显式启用。任何路径都不链接或捆绑 FFmpeg、x264。
+Cargo workspace 采用 Rust 2024。门面 `wmedia` 默认仅导出 `wmedia_core`，其他部分都通过 [feature](#feature-划分) 启用，例如 `h264_enc`、`mp4_demux`。默认软件实现保持纯 Rust，平台 API 和第三方原生库分别显式启用。任何路径都不链接或捆绑 FFmpeg、x264。
 
 当前已实现核心契约、CPU 帧池、时间换算、支持标量和 NEON 内核的 H.264 编码、[封装与解封装](crates/wmedia_format/README.md)与[性能测试台](crates/wmedia_bench/README.md)。保留 P0 全帧内构造函数。P1 直播路径采用 Constrained Baseline、单 slice、CAVLC、一个短期参考帧、16×16 整像素运动搜索、P_Skip 与环路去块。支持固定 QP、按画面细节调整的初版 CRF 和按标称帧间隔补充预算的 CBR/VBV。预算不足时提高 QP 重试，仍无法容纳时退回输入。没有 HRD 信令或基于实际采集间隔的码率保证。
 
@@ -135,10 +135,24 @@ flowchart TD
 | `wmedia_vorbis` | Vorbis I 包时长、模式、可选的单声道和立体声解码 | core, dsp |
 | `wmedia_audio_file` | 文件音轨解码与有效采样裁剪 | core, format, audio, aac, opus, vorbis |
 | `wmedia_audio` | AAC-LC 编解码、可选的 HE-AAC 解码、混成立体声；之后加入重采样 | core, aac, dsp |
-| `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core，dsp（开启 `codec` 时） |
+| `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core，dsp（启用编解码时） |
 | `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
 | `wmedia_bench` | 对比 OpenH264、x264、FFmpeg、libopus 和 libvpx 的性能、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, audio_file, opus, format, scale |
+
+#### feature 划分
+
+二进制里包含哪些编解码器由应用决定，例如出于专利方面的考虑。全部 feature 见[完整列表](crates/wmedia/README.md#features)，划分规则如下：
+
+- 默认只编译 `wmedia_core`。每个编解码器和容器都需要显式启用。
+- 编解码器按方向和实现方式各有一个 feature：软件的 `h264_enc`、`h264_dec`，显卡的 `h264_nvenc`、`h264_dxva`。容器为 `<名称>_demux` 和 `<名称>_mux`。名称使用下划线，在门面和代码所在的 crate 中相同。
+- feature 会带上自己需要的公共模块，例如 `hw`、`audio_file`，但不会带上别的编解码器或容器。
+- `he_aac_dec` 是对 `aac_dec` 的扩展，单独启用没有任何效果，也不会自动启用 `aac_dec`。
+- 公共模块只包含接口、流描述和头部解析。如果需要用到某个编解码器的代码，这部分代码放在所属 crate 的 feature 后面。
+- 缺少的部分在运行时报错，并说明需要哪个 feature，不会换用别的编解码器。
+- 同一编解码器内部的工具属于设置，不单独设 feature，例如 CABAC、B 帧和参数立体声。
+
+[feature 测试](crates/wmedia/tests/features.rs)列出了各编解码器和容器的代码，并检查每个 feature 单独启用时编译了什么。新增 feature 时必须同时加入这个测试。CI 还会逐个单独编译每个 feature。
 
 Opus 编解码和 VP8、VP9 软件解码采用[双基准测速](crates/wmedia_bench/README.md#dual-speed-comparisons)。同一台机器上，每个输入和配置的吞吐量中位数都要分别达到原生库和 FFmpeg 的 90%。少一侧对照就记为不完整。测试台在独立缓存中构建锁定版本的原生库，通过独立进程运行对照。产品 crate 不依赖这些对照实现。
 
@@ -282,7 +296,7 @@ High 缓存会话可在 `b_frames` 为 3 时启用 `b_pyramid`。完整组按 P4
 
 原生 Rayon 会话有两个独立的可选并行策略，均使用应用提供的共享线程池。只有当前决策不依赖最新输入的分析结果时，`parallel_lookahead` 才允许前视与编码重叠。`parallel_b_frames` 可并行编码两张只读已提交参考帧的非参考 B 帧，额外保留一张工作图像和一份切片输出。按解码顺序重新核对 QP 和 VBV，条件不符就重新编码。开启计时反馈时两种并行均停用。任务不会延续到 receive 返回后，输入上限仍为 11 或 41。依赖尚未滤波完成的参考行的帧级并行仍待验证。
 
-[P2.11 系数实验](crates/wmedia_bench/research/video/enc/common/mode_decision.md#coefficient-rounding)在 High RDO 的 P 帧 8×8 亮度变换上试验两状态 trellis。设置 `SearchTuning::inter8_rate` 可调整码率权重，默认值 0 保留原量化方式。候选选择按当前 CABAC 上下文估计系数和扫描终止代价。可选的 `residual-stats` 单独统计最终提交的残差，排除被淘汰的候选、VBV 重试和推测编码。该实验尚未覆盖其他变换和帧类型。
+[P2.11 系数实验](crates/wmedia_bench/research/video/enc/common/mode_decision.md#coefficient-rounding)在 High RDO 的 P 帧 8×8 亮度变换上试验两状态 trellis。设置 `SearchTuning::inter8_rate` 可调整码率权重，默认值 0 保留原量化方式。候选选择按当前 CABAC 上下文估计系数和扫描终止代价。可选的 `residual_stats` 单独统计最终提交的残差，排除被淘汰的候选、VBV 重试和推测编码。该实验尚未覆盖其他变换和帧类型。
 
 ## 5. 性能架构
 
@@ -578,10 +592,10 @@ enc.request_idr();
 文件播放另由 [`wmedia_audio_file`](crates/wmedia_audio_file/README.md) 接收单条选定音轨的样本，在实际输出时钟上统一处理预卷、编解码延迟、编辑区间和跳转裁剪。返回的 PCM 可直接交给宿主，宿主管理重采样和循环。
 
 - 重采样：参考或依赖 `rubato`。
-- `wmedia_opus` 使用安全 Rust 实现 core 的会话接口。默认的 `codec` 特性开启编解码器。关闭后仍可解析包头和拆组包。
+- `wmedia_opus` 使用安全 Rust 实现 core 的会话接口。`opus_enc` 和 `opus_dec` 分别启用编码器和解码器。都不启用时仍可解析包头和拆组包。
 - 编解码均采用 48 kHz，支持单、双声道。原构造函数保留 20 ms 的 CELT 包和 120 个采样的延迟。语音和通用音频配置的延迟为 312 个采样，支持 SILK、Hybrid 和 CELT。会话可调整包时长、码率、预计丢包率、带内纠错和静音抑制。调用方控制播放时机，按采样数报告丢包。
 - AAC：自研纯 Rust 的 AAC-LC 编码器，支持 44.1 和 48 kHz、单声道和立体声，各平台使用同一个编码器。数值表和心理声学模型参考 libxaac。
-- AAC 解码器同样自研，因为 Symphonia 不支持 HE-AAC。支持最多八个声道的 AAC-LC。默认不编译 SBR 和参数立体声解码器，可通过 `he-aac` 启用 HE-AAC v1、v2。两种构建都能读取流描述，测试按 ISO 一致性码流的误差上限检查解码结果。HE-AAC 的工具参考 libxaac。另有一个函数把多声道混成立体声。
+- AAC 解码器同样自研，因为 Symphonia 不支持 HE-AAC。支持最多八个声道的 AAC-LC。默认不编译 SBR 和参数立体声解码器，可通过 `he_aac_dec` 启用 HE-AAC v1、v2。两种构建都能读取流描述，测试按 ISO 一致性码流的误差上限检查解码结果。HE-AAC 的工具参考 libxaac。另有一个函数把多声道混成立体声。
 - 持续跟踪两个编码器的速度和音质，以及两个解码器的速度。AAC 对照 FFmpeg 自带的编解码器。Opus 测速同时对照直接调用的锁定版 libopus 和 FFmpeg 的 libopus 编解码线程。互通检查和编码音质评测继续使用 FFmpeg。
 
 ### 8.3 `wmedia_hw`

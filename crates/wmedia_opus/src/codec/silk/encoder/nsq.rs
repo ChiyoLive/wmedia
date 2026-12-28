@@ -3,12 +3,12 @@
 //! silk/float/wrappers_FLP.c's `silk_NSQ_wrapper_FLP`.
 //! Copyright (c) 2006-2011 Skype Limited.
 
-use super::super::channel::{Indices, QUANT_LEVEL_ADJUST_Q10, SignalType};
 use super::super::fixed::{
     add_sat32, div32_varq, inverse32_varq, limit, rand, rshift_round, sat16, smlabb, smlawb,
     smlawt, smulbb, smulwb, smulww,
 };
 use super::super::lpc;
+use super::super::params::{Indices, QUANT_LEVEL_ADJUST_Q10, SignalType};
 use super::super::tables::{LTP_SCALES_Q14, QUANTIZATION_OFFSETS_Q10};
 use super::super::{
     LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR, MAX_SUB_FRAME_LENGTH,

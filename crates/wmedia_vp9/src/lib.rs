@@ -1,10 +1,11 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "decode")]
 pub mod decode;
 mod header;
 mod superframe;
-#[cfg(test)]
+#[cfg(all(test, feature = "decode"))]
 mod tests;
 
 pub use header::{

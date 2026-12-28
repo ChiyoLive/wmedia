@@ -8,10 +8,12 @@ description = "Vorbis packet descriptions and optional mono and stereo decoding.
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
-default = ["decode"]
-decode = ["dep:wmedia_dsp"]
+vorbis_dec = ["dep:wmedia_dsp"]
 
 [dependencies]
 wmedia_core.workspace = true
-wmedia_dsp = { workspace = true, optional = true }
+wmedia_dsp = { workspace = true, optional = true, features = ["dct4"] }

@@ -33,12 +33,13 @@ For codec changes, install the external FFmpeg and x264 executables and run the 
 
 ```sh
 cargo test --locked --release --all-features -p wmedia_h264_enc -p wmedia_format -p wmedia_audio -- --include-ignored
-cargo bench --locked -p wmedia_dsp --bench h264 --bench vpx -- --test
+cargo bench --locked -p wmedia_dsp --all-features --bench h264 --bench vpx -- --test
 ```
 
 - Upgrade Rust in its own pull request, when we need a new feature or a fix, or before a release. Change the version only in `rust-toolchain.toml` and fix what the new Clippy finds. Repeat all checks and take new speed records, because the compiler changes the speed.
 - Follow the [DSP policy](DESIGN.md#dsp-policy-for-every-package). Use `fearless_simd` for the base without a second scalar backend. Local scalar code is fine for tails, small inputs, boundaries and sequential work. Test the base and fallback independently. Require bit-exact specializations on random inputs, edges, cropped blocks and unusual strides. Report their time relative to the base. Document the safety invariants of every `unsafe` block.
 - For performance changes, report measured before/after results with the CPU, inputs, build options, thread count and settings. Include bitstream or reconstruction comparisons, or quality and bitrate changes when coding decisions change. A benchmark smoke test alone cannot establish a speedup. See the [benchmark guide](crates/wmedia_bench/README.md).
+- A new codec or container gets [a feature of its own](DESIGN.md#features), an entry in the [table](crates/wmedia/README.md#features) and one in the [feature test](crates/wmedia/tests/features.rs). After changing features, run `cargo test --locked -p wmedia --test features -- --include-ignored`. It needs `rustup target add x86_64-pc-windows-msvc`.
 - A new codec, muxer, converter or backend comes with its track in `wmedia_bench`: inputs, a correctness check, speed and resource use next to a reference. Microbenchmarks of single functions belong in `wmedia_dsp`. When you change a command or file format of the harness, replace the old one and note it in the [changelog](crates/wmedia_bench/CHANGELOG.md).
 - Follow the [clean-room policy](DESIGN.md#2-license-and-intellectual-property-constraints). Use public specifications, papers and compatible sources. Do not read or port GPL/LGPL implementations such as FFmpeg or x264. Use their executables only for external comparisons. Check new dependencies with both `cargo deny check licenses` and `cargo deny --config deny-dev.toml check licenses`.
 - Review every line yourself, including AI-assisted changes. Submit only code you can explain, maintain and trace to permitted sources. The [project's Apache-2.0 contribution terms](README.md#license-and-intellectual-property) apply.

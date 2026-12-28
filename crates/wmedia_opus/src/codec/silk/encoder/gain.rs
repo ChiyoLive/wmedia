@@ -2,11 +2,11 @@
 //! Gain quantization, from silk/gain_quant.c's encoder half.
 //! Copyright (c) 2006-2011 Skype Limited.
 
-use super::super::channel::{
+use super::super::fixed::{limit, lin2log, log2lin, smulwb};
+use super::super::params::{
     GAIN_INV_SCALE_Q16 as INV_SCALE_Q16, GAIN_OFFSET as OFFSET, MAX_DELTA_GAIN_QUANT,
     MIN_DELTA_GAIN_QUANT, N_LEVELS_QGAIN,
 };
-use super::super::fixed::{limit, lin2log, log2lin, smulwb};
 
 /// `SCALE_Q16`, for 64 levels from 2 to 88 dB.
 const SCALE_Q16: i32 = 2251;

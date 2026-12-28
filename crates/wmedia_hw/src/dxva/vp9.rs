@@ -342,7 +342,14 @@ fn parameters(header: &Header, entry: u8, entries: &[Entry; SLOTS]) -> Vec<u8> {
     p.0
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "h264_dxva",
+    feature = "h265_dxva",
+    feature = "vp9_dxva",
+    feature = "av1_dxva",
+    feature = "h264_nvenc"
+))]
 mod tests {
     use super::*;
     use crate::dxva::tests::open::VP9_TEN_BIT;

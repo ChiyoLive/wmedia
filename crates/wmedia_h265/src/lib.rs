@@ -2,9 +2,11 @@
 #![forbid(unsafe_code)]
 
 mod access;
+#[cfg(feature = "decode")]
 pub mod decode;
 mod hvcc;
 pub mod nal;
+#[cfg(feature = "decode")]
 mod pictures;
 mod pps;
 mod scaling;
@@ -15,6 +17,7 @@ mod sps;
 
 pub use access::AccessUnits;
 pub use hvcc::HevcRecord;
+#[cfg(feature = "decode")]
 pub use pictures::{Current, Kept, Pictures, Reference, Started};
 pub use pps::{Pps, Tiles};
 pub use scaling::ScalingLists;

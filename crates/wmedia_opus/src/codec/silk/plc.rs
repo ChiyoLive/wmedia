@@ -2,12 +2,13 @@
 //! Packet loss concealment, from silk/PLC.c, without the deep PLC.
 //! Copyright (c) 2006-2011 Skype Limited.
 
-use super::channel::{Channel, FrameControl, SignalType};
+use super::channel::{Channel, FrameControl};
 use super::fixed::{
     add_sat32, clz32, inverse32_varq, lshift_sat32, rand, rshift_round, sat16, smlawb, smulbb,
     smulwb, smulww, sqrt_approx, sum_sqr_shift,
 };
 use super::lpc;
+use super::params::SignalType;
 use super::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_LTP_MEM_LENGTH, MAX_NB_SUBFR, Rate};
 
 /// `SILK_FIX_CONST(0.99, 16)`: the bandwidth expansion of concealed LPC.

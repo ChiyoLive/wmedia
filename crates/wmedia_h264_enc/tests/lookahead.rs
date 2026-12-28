@@ -600,7 +600,7 @@ fn spatial_probe_can_win_a_p_trial_with_the_regular_intra_search_pruned() {
         enc.send(input(&mut pool, 1, 128)).unwrap();
         enc.finish().unwrap();
         let lengths = [check(&mut enc, 0, true), check(&mut enc, 1, false)];
-        #[cfg(feature = "residual-stats")]
+        #[cfg(feature = "residual_stats")]
         assert_eq!(enc.picture_stats().unwrap().intra > 0, enabled);
         lengths
     };
@@ -1695,7 +1695,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             policy.motion.temporal_neighbors = true;
             assert!(enc.change(|c| c.search = policy).is_err());
             policy.motion.temporal_seed = true;
-            #[cfg(feature = "residual-stats")]
+            #[cfg(feature = "residual_stats")]
             assert_eq!(enc.residual_bits_q8(), None);
             policy.motion.subpartition_cost = Some(3);
             policy.b_prediction.partition_cost = Some(8);
@@ -1786,7 +1786,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
                         p.timing.dts,
                         p.data.to_vec(),
                         pixels,
-                        #[cfg(feature = "residual-stats")]
+                        #[cfg(feature = "residual_stats")]
                         {
                             let costs = enc.residual_bits_q8().unwrap();
                             assert!(costs.iter().sum::<u64>() <= (p.data.len() as u64) * 2048);
@@ -1809,7 +1809,7 @@ fn overlapped_temporal_analysis_preserves_order_and_bytes() {
             }
             assert!(matches!(enc.receive().unwrap(), Output::End));
             assert_eq!(output.len(), 108);
-            #[cfg(feature = "residual-stats")]
+            #[cfg(feature = "residual_stats")]
             {
                 assert!(output.iter().any(|p| p.4.0[0] > 0));
                 enc.reset().unwrap();

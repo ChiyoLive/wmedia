@@ -9,7 +9,7 @@ pub(crate) mod transform;
 
 use transform::Lane;
 
-pub use crate::vp8::{Edge, Limits};
+pub use crate::edge::{Edge, Limits};
 
 /// Rows and columns that a source window has before the block.
 pub const BEFORE: usize = 3;

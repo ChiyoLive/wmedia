@@ -1,18 +1,25 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "flac_dec")]
 mod flac;
+#[cfg(feature = "mp3_dec")]
 mod mp3;
 mod pcm;
 
 use std::{ops::Range, sync::Arc};
+#[cfg(feature = "aac_dec")]
 use wmedia_aac::{AudioSpecificConfig, Profile};
+#[cfg(feature = "aac_dec")]
 use wmedia_audio::aac::AacDecoder;
+#[cfg(any(feature = "aac_dec", feature = "opus_dec"))]
+use wmedia_core::Decoder;
 use wmedia_core::{
-    AnyPacket, AnyStream, Audio, CodecId, Decoder, Output, Packet, PcmBlock, Rounding, Session,
-    Speaker, StreamDesc, SubmitError, TimeBase, Timestamp,
+    AnyPacket, AnyStream, Audio, CodecId, Output, Packet, PcmBlock, Rounding, Session, Speaker,
+    StreamDesc, SubmitError, TimeBase, Timestamp,
 };
 use wmedia_format::demux::{Sample, Track};
+#[cfg(feature = "opus_dec")]
 use wmedia_opus::OpusDecoder;
 
 /// Failure of one selected audio track. Other tracks and the reader are independent.
@@ -64,14 +71,20 @@ pub struct Trim {
 }
 
 enum Engine {
+    #[cfg(feature = "flac_dec")]
     Flac,
+    #[cfg(feature = "vorbis_dec")]
     Vorbis(Box<wmedia_vorbis::Decoder>),
+    #[cfg(feature = "mp3_dec")]
     Mp3(Box<mp3::Decoder>),
     Pcm(pcm::Pcm),
+    #[cfg(feature = "aac_dec")]
     Aac(Box<AacDecoder>, Vec<Speaker>),
+    #[cfg(feature = "opus_dec")]
     Opus(Box<OpusDecoder>),
 }
 
+#[cfg(feature = "vorbis_dec")]
 fn vorbis_error(e: wmedia_vorbis::Error) -> Error {
     match e {
         wmedia_vorbis::Error::Limit(s) => Error::Limit(s),
@@ -81,57 +94,101 @@ fn vorbis_error(e: wmedia_vorbis::Error) -> Error {
 }
 
 impl Engine {
+    #[cfg_attr(not(feature = "aac_dec"), allow(unused_variables))]
     fn new(stream: &StreamDesc<Audio>, presentation: Option<&Range<i64>>) -> Result<Self> {
         let c = &stream.codec;
         match (c.codec.0, c.framing.0) {
+            #[cfg(feature = "vorbis_dec")]
             ("vorbis", "vorbis/packet") => Ok(Self::Vorbis(Box::new(
                 wmedia_vorbis::Decoder::new(&c.init_data).map_err(vorbis_error)?,
             ))),
+            #[cfg(feature = "mp3_dec")]
             ("mp3", "mp3/frame") => Ok(Self::Mp3(Box::default())),
+            #[cfg(feature = "flac_dec")]
             ("flac", "flac/frame") if c.init_data.len() == 34 => Ok(Self::Flac),
             ("pcm", _) => Ok(Self::Pcm(pcm::Pcm::new(stream)?)),
+            #[cfg(feature = "aac_dec")]
             ("aac", "aac/raw") => {
                 let config = AudioSpecificConfig::read(&c.init_data)
                     .map_err(|_| Error::Damaged("AAC configuration"))?;
                 if config.profile() != Profile::Lc || config.frame_samples() != 1024 {
                     return Err(Error::Unsupported("AAC profile or frame size"));
                 }
-                if config.sbr().is_some() && !cfg!(feature = "he-aac") {
-                    return Err(Error::Unsupported("HE-AAC (enable he-aac)"));
+                if config.sbr().is_some() && !cfg!(feature = "he_aac_dec") {
+                    return Err(Error::Unsupported("HE-AAC (enable the he_aac_dec feature)"));
                 }
                 let start = presentation.map_or(0, |range| range.start);
                 let decoder = AacDecoder::new().with_noise_origin(start);
                 Ok(Self::Aac(Box::new(decoder), config.speakers()))
             }
+            #[cfg(feature = "opus_dec")]
             ("opus", "opus/packet") => {
                 let decoder = OpusDecoder::new(stream.media)
                     .map_err(|_| Error::Unsupported("Opus layout"))?;
                 Ok(Self::Opus(Box::new(decoder)))
             }
-            _ => Err(Error::Codec(c.codec)),
+            (codec, _) => Err(match disabled(codec) {
+                Some(reason) => Error::Unsupported(reason),
+                None => Error::Codec(c.codec),
+            }),
         }
     }
 
+    fn is_mp3(&self) -> bool {
+        match self {
+            #[cfg(feature = "mp3_dec")]
+            Self::Mp3(_) => true,
+            _ => false,
+        }
+    }
+
+    fn is_aac(&self) -> bool {
+        match self {
+            #[cfg(feature = "aac_dec")]
+            Self::Aac(..) => true,
+            _ => false,
+        }
+    }
+
+    #[cfg_attr(not(feature = "mp3_dec"), allow(unused_variables))]
     fn decode(&mut self, packet: &Packet<Audio>, preroll: bool) -> Result<Option<PcmBlock>> {
         match self {
+            #[cfg(feature = "vorbis_dec")]
             Self::Vorbis(decoder) => decoder.decode(&packet.data).map_err(vorbis_error),
+            #[cfg(feature = "mp3_dec")]
             Self::Mp3(decoder) => decoder.decode(packet, preroll),
+            #[cfg(feature = "flac_dec")]
             Self::Flac => flac::decode(packet).map(Some),
             Self::Pcm(pcm) => pcm.decode(packet).map(Some),
+            #[cfg(feature = "aac_dec")]
             Self::Aac(d, _) => one(d.as_mut(), packet, "AAC access unit").map(Some),
+            #[cfg(feature = "opus_dec")]
             Self::Opus(d) => one(d.as_mut(), packet, "Opus packet").map(Some),
         }
     }
 
     fn delay(&self) -> usize {
-        if let Self::Aac(d, _) = self {
-            d.extension_delay()
-        } else {
-            0
+        match self {
+            #[cfg(feature = "aac_dec")]
+            Self::Aac(d, _) => d.extension_delay(),
+            _ => 0,
         }
     }
 }
 
+/// What to enable for a codec whose decoder was left out.
+fn disabled(codec: &str) -> Option<&'static str> {
+    Some(match codec {
+        "aac" if !cfg!(feature = "aac_dec") => "AAC (enable the aac_dec feature)",
+        "flac" if !cfg!(feature = "flac_dec") => "FLAC (enable the flac_dec feature)",
+        "mp3" if !cfg!(feature = "mp3_dec") => "MP3 (enable the mp3_dec feature)",
+        "opus" if !cfg!(feature = "opus_dec") => "Opus (enable the opus_dec feature)",
+        "vorbis" if !cfg!(feature = "vorbis_dec") => "Vorbis (enable the vorbis_dec feature)",
+        _ => return None,
+    })
+}
+
+#[cfg(any(feature = "aac_dec", feature = "opus_dec"))]
 fn one<D: Decoder<Media = Audio, Frame = PcmBlock>>(
     d: &mut D,
     packet: &Packet<Audio>,
@@ -202,6 +259,7 @@ impl FileDecoder {
     pub fn speakers(&self, media: Audio) -> Option<&[Speaker]> {
         match &self.engine {
             Engine::Pcm(p) if p.speakers.is_some() => p.speakers.as_deref(),
+            #[cfg(feature = "aac_dec")]
             Engine::Aac(_, s) if s.len() == media.channels.get() as usize => Some(s),
             _ => match media.channels.get() {
                 1 => Some(MONO),
@@ -255,7 +313,7 @@ impl FileDecoder {
             .map(|ticks| Timestamp { ticks, time_base })
             .or(self.next)
             .ok_or(Error::Timestamp)?;
-        let preroll = matches!(self.engine, Engine::Mp3(_))
+        let preroll = self.engine.is_mp3()
             && at.ticks > 0
             && self
                 .target
@@ -270,7 +328,7 @@ impl FileDecoder {
         self.trim = None;
         if let Some(block) = block {
             // An MP4 sample table can shorten the last AAC access unit even without an edit.
-            self.end = if matches!(self.engine, Engine::Aac(..))
+            self.end = if self.engine.is_aac()
                 && let Some(duration) = packet.timing.duration
             {
                 let end = at
@@ -381,6 +439,7 @@ impl FileDecoder {
         if !self.finished {
             return Ok(Output::NeedInput);
         }
+        #[cfg(feature = "aac_dec")]
         if let Engine::Aac(d, _) = &mut self.engine
             && let Output::Ready(block) = d.receive().map_err(|_| Error::Damaged("AAC drain"))?
         {
@@ -399,6 +458,7 @@ impl Session for FileDecoder {
 
     fn finish(&mut self) -> Result<()> {
         match &mut self.engine {
+            #[cfg(feature = "aac_dec")]
             Engine::Aac(d, _) => {
                 let done = if self.compensate {
                     d.finish_with_tail()
@@ -407,8 +467,9 @@ impl Session for FileDecoder {
                 };
                 done.map_err(|_| Error::Damaged("AAC drain"))?;
             }
+            #[cfg(feature = "opus_dec")]
             Engine::Opus(d) => d.finish().map_err(|_| Error::Damaged("Opus drain"))?,
-            Engine::Pcm(_) | Engine::Flac | Engine::Mp3(_) | Engine::Vorbis(_) => {}
+            _ => {}
         }
         self.finished = true;
         Ok(())

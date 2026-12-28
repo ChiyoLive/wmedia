@@ -408,9 +408,9 @@ fn main() {
         .is_some_and(|a| a == "build-info")
     {
         println!(
-            "{} file he-aac={}",
+            "{} file he_aac_dec={}",
             env!("WMEDIA_BUILD"),
-            cfg!(feature = "he-aac")
+            cfg!(feature = "he_aac_dec")
         );
         return;
     }

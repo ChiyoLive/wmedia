@@ -10,7 +10,7 @@ use std::{
     },
     time::Duration,
 };
-use wmedia_core::{Listener, decode::Outcome};
+use wmedia_core::{Listener, Threads, decode::Outcome};
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -97,6 +97,7 @@ pub(crate) struct Runner {
 
 impl Runner {
     /// Whether several jobs can run at once.
+    #[cfg(feature = "vp9_dec")]
     pub fn is_parallel(&self) -> bool {
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         if let Some(pool) = &self.pool {
@@ -173,6 +174,26 @@ impl Completion {
         let (outcome, _) = result.unwrap_or_else(PoisonError::into_inner);
         outcome.is_some()
     }
+}
+
+// Some pictures wait for rows of a reference. Let one more job per four
+// workers make progress then, within the usual memory bound.
+fn picture_depth(workers: usize, limit: Option<u8>) -> usize {
+    match limit {
+        _ if workers == 0 => 0,
+        Some(n) => usize::from(n),
+        None => (workers + workers / 4).min(16),
+    }
+}
+
+pub(crate) fn runner(threads: Threads) -> (Runner, usize) {
+    let depth = picture_depth(threads.workers(), threads.pictures);
+    let runner = Runner {
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        pool: threads.pool.filter(|_| depth > 0),
+        listener: Arc::default(),
+    };
+    (runner, depth)
 }
 
 #[cfg(test)]

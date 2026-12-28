@@ -1,5 +1,5 @@
 //! AAC-LC encoder for 44.1 and 48 kHz, mono and stereo, and a decoder for
-//! AAC-LC with up to eight channels. Enable `he-aac` for HE-AAC v1 and v2 decoding.
+//! AAC-LC with up to eight channels. Enable `he_aac_dec` for HE-AAC v1 and v2 decoding.
 //!
 //! Bitstream syntax and transforms follow ISO/IEC 14496-3. The code was
 //! written for wmedia. These parts adapt libxaac at revision 2fbadd57,
@@ -21,12 +21,18 @@
 //! In the encoder, the transforms, scalefactor search, codebook selection,
 //! mid/side choice and rate control are independent work. In the decoder,
 //! the core decoder and all filter banks are.
+#[cfg(feature = "aac_dec")]
 mod dec;
+#[cfg(feature = "aac_enc")]
 mod enc;
+// Some tables serve only the encoder or only the decoder.
+#[cfg_attr(not(all(feature = "aac_enc", feature = "aac_dec")), allow(dead_code))]
 mod tables;
 mod transform;
 
+#[cfg(feature = "aac_dec")]
 pub use dec::AacDecoder;
+#[cfg(feature = "aac_enc")]
 pub use enc::{AacEncoder, PRIMING};
 
 use std::fmt;

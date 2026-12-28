@@ -171,7 +171,7 @@ impl Job {
 }
 
 impl Band {
-    #[cfg(feature = "residual-stats")]
+    #[cfg(feature = "residual_stats")]
     pub(super) fn collect_stats(&self, stats: &mut crate::PictureStats) {
         self.work.current.collect_stats(stats);
     }
@@ -574,7 +574,7 @@ impl Inputs<'_> {
             initial,
             current.weights,
         )?;
-        #[cfg(feature = "residual-stats")]
+        #[cfg(feature = "residual_stats")]
         current.reset_search_stats();
         let trial = if b {
             let past = if job.branch == crate::Branch::Right {

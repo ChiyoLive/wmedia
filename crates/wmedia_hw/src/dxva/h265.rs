@@ -418,7 +418,14 @@ fn parameters(work: &Work, entries: &[u8], entry: u8, intra: bool) -> Vec<u8> {
     p.0
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "h264_dxva",
+    feature = "h265_dxva",
+    feature = "vp9_dxva",
+    feature = "av1_dxva",
+    feature = "h264_nvenc"
+))]
 mod tests {
     use super::*;
     use crate::dxva::tests::h265::SHAPES;

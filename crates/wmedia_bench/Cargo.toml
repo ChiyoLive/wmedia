@@ -15,25 +15,44 @@ yuv = { version = "=0.8.23", optional = true }
 pic-scale = { version = "=0.7.18", default-features = false, features = ["neon", "rdm", "sse", "avx"], optional = true }
 clap.workspace = true
 wmedia_aac.workspace = true
-wmedia_audio.workspace = true
+wmedia_audio = { workspace = true, features = ["aac_enc", "aac_dec"] }
 wmedia_core.workspace = true
-wmedia_format.workspace = true
-wmedia_h264.workspace = true
+wmedia_format = { workspace = true, features = [
+    "flv_demux",
+    "flv_mux",
+    "mkv_demux",
+    "mp4_demux",
+    "mp4_mux",
+    "mpeg_ts_demux",
+] }
+wmedia_h264 = { workspace = true, features = ["decode"] }
 wmedia_h264_dec.workspace = true
 wmedia_h264_enc.workspace = true
-wmedia_opus.workspace = true
+wmedia_opus = { workspace = true, features = ["opus_enc", "opus_dec"] }
 wmedia_vp9.workspace = true
-wmedia_vpx_dec.workspace = true
+wmedia_vpx_dec = { workspace = true, features = ["vp8_dec", "vp9_dec"] }
 
 [dev-dependencies]
-wmedia_audio_file.workspace = true
+wmedia_audio_file = { workspace = true, features = [
+    "aac_dec",
+    "flac_dec",
+    "mp3_dec",
+    "opus_dec",
+    "vorbis_dec",
+] }
+wmedia_format = { workspace = true, features = [
+    "flac_demux",
+    "mp3_demux",
+    "ogg_demux",
+    "wave_demux",
+] }
 allocation-counter = "0.8.1"
 wmedia_scale.workspace = true
 
 [features]
-scale-candidates = ["dep:yuv", "dep:pic-scale"]
-he-aac = ["wmedia_audio/he-aac", "wmedia_audio_file/he-aac"]
-residual-stats = ["wmedia_h264_enc/residual-stats"]
+scale_candidates = ["dep:yuv", "dep:pic-scale"]
+he_aac_dec = ["wmedia_audio/he_aac_dec", "wmedia_audio_file/he_aac_dec"]
+residual_stats = ["wmedia_h264_enc/residual_stats"]
 rayon = ["wmedia_h264_dec/rayon", "wmedia_h264_enc/rayon", "wmedia_vpx_dec/rayon", "dep:rayon-core"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -42,7 +61,13 @@ rayon-core = { version = "1.13", optional = true }
 [target.'cfg(windows)'.dependencies]
 wmedia_h265.workspace = true
 wmedia_av1.workspace = true
-wmedia_hw.workspace = true
+wmedia_hw = { workspace = true, features = [
+    "h264_nvenc",
+    "h264_dxva",
+    "h265_dxva",
+    "vp9_dxva",
+    "av1_dxva",
+] }
 
 [[example]]
 name = "shared"

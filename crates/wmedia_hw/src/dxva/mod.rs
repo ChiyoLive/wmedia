@@ -4,26 +4,45 @@
 //! Acceleration) and work with the GPUs of all vendors. [probe] tells what
 //! each adapter decodes. The application picks a device, and nothing here
 //! falls back to another one.
+// The parts that the decoders share have functions that not all of them use.
+#![cfg_attr(
+    not(all(
+        feature = "h264_dxva",
+        feature = "h265_dxva",
+        feature = "vp9_dxva",
+        feature = "av1_dxva"
+    )),
+    allow(dead_code)
+)]
+
+#[cfg(feature = "av1_dxva")]
 mod av1;
 mod d3d11;
 mod d3d12;
 mod data;
+#[cfg(feature = "h264_dxva")]
 mod h264;
+#[cfg(feature = "h265_dxva")]
 mod h265;
 mod surface;
+#[cfg(feature = "vp9_dxva")]
 mod vp9;
 
 use crate::d3d::{self, Adapter, Device, Interface};
 use std::{fmt, sync::Arc, task::Waker, time::Duration};
 use surface::{Picture, Pool, Slot};
 use windows::{Win32::Graphics::Dxgi::Common::DXGI_FORMAT, core::GUID};
+#[cfg(feature = "av1_dxva")]
 use wmedia_av1::{Av1, Av1Record};
 use wmedia_core::{
     Codec as _, Decoder, Listener, Output, Packet, Session, StreamDesc, SubmitError, Video,
     decode::Decoded,
 };
+#[cfg(feature = "h264_dxva")]
 use wmedia_h264::H264;
+#[cfg(feature = "h265_dxva")]
 use wmedia_h265::H265;
+#[cfg(feature = "vp9_dxva")]
 use wmedia_vp9::Vp9;
 
 /// Pictures that the device works on at once.
@@ -69,21 +88,29 @@ pub enum Error {
 #[non_exhaustive]
 pub enum Feature {
     /// Part of H.264.
+    #[cfg(feature = "h264_dxva")]
     H264(wmedia_h264::Feature),
     /// Part of H.265.
+    #[cfg(feature = "h265_dxva")]
     H265(wmedia_h265::Feature),
     /// Part of VP9.
+    #[cfg(feature = "vp9_dxva")]
     Vp9(wmedia_vp9::Feature),
     /// Part of AV1.
+    #[cfg(feature = "av1_dxva")]
     Av1(wmedia_av1::Feature),
 }
 
 impl fmt::Display for Feature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "h264_dxva")]
             Self::H264(feature) => feature.fmt(f),
+            #[cfg(feature = "h265_dxva")]
             Self::H265(feature) => feature.fmt(f),
+            #[cfg(feature = "vp9_dxva")]
             Self::Vp9(feature) => feature.fmt(f),
+            #[cfg(feature = "av1_dxva")]
             Self::Av1(feature) => feature.fmt(f),
         }
     }
@@ -119,6 +146,7 @@ impl From<d3d::Error> for Error {
     }
 }
 
+#[cfg(feature = "h264_dxva")]
 impl From<wmedia_h264::Error> for Error {
     fn from(error: wmedia_h264::Error) -> Self {
         match error {
@@ -129,6 +157,7 @@ impl From<wmedia_h264::Error> for Error {
     }
 }
 
+#[cfg(feature = "h265_dxva")]
 impl From<wmedia_h265::Error> for Error {
     fn from(error: wmedia_h265::Error) -> Self {
         match error {
@@ -139,6 +168,7 @@ impl From<wmedia_h265::Error> for Error {
     }
 }
 
+#[cfg(feature = "vp9_dxva")]
 impl From<wmedia_vp9::Error> for Error {
     fn from(error: wmedia_vp9::Error) -> Self {
         match error {
@@ -148,6 +178,7 @@ impl From<wmedia_vp9::Error> for Error {
     }
 }
 
+#[cfg(feature = "av1_dxva")]
 impl From<wmedia_av1::Error> for Error {
     fn from(error: wmedia_av1::Error) -> Self {
         match error {
@@ -163,44 +194,59 @@ impl From<wmedia_av1::Error> for Error {
 #[non_exhaustive]
 pub enum Format {
     /// H.264 with 8 bits per sample and 4:2:0 chroma.
+    #[cfg(feature = "h264_dxva")]
     H264,
     /// H.265 with 8 bits per sample and 4:2:0 chroma, as in the profile Main.
+    #[cfg(feature = "h265_dxva")]
     H265,
     /// H.265 with 10 bits per sample and 4:2:0 chroma, as in the profile
     /// Main 10.
+    #[cfg(feature = "h265_dxva")]
     H265TenBit,
     /// VP9 with 8 bits per sample and 4:2:0 chroma, as in profile 0.
+    #[cfg(feature = "vp9_dxva")]
     Vp9,
     /// VP9 with 10 bits per sample and 4:2:0 chroma, as in profile 2.
+    #[cfg(feature = "vp9_dxva")]
     Vp9TenBit,
     /// AV1 with 8 bits per sample and 4:2:0 chroma or none, as in the profile
     /// Main.
+    #[cfg(feature = "av1_dxva")]
     Av1,
     /// AV1 with 10 bits per sample and 4:2:0 chroma or none, as in the profile
     /// Main.
+    #[cfg(feature = "av1_dxva")]
     Av1TenBit,
 }
 
 /// An adapter with one version of Direct3D and what it decodes.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Gpu {
     /// The adapter.
     pub adapter: Adapter,
     /// Version of Direct3D.
     pub interface: Interface,
     /// See [Format::H264].
+    #[cfg(feature = "h264_dxva")]
     pub h264: Result<Capabilities, Error>,
     /// See [Format::H265].
+    #[cfg(feature = "h265_dxva")]
     pub h265: Result<Capabilities, Error>,
     /// See [Format::H265TenBit].
+    #[cfg(feature = "h265_dxva")]
     pub h265_ten_bit: Result<Capabilities, Error>,
     /// See [Format::Vp9].
+    #[cfg(feature = "vp9_dxva")]
     pub vp9: Result<Capabilities, Error>,
     /// See [Format::Vp9TenBit].
+    #[cfg(feature = "vp9_dxva")]
     pub vp9_ten_bit: Result<Capabilities, Error>,
     /// See [Format::Av1].
+    #[cfg(feature = "av1_dxva")]
     pub av1: Result<Capabilities, Error>,
     /// See [Format::Av1TenBit].
+    #[cfg(feature = "av1_dxva")]
     pub av1_ten_bit: Result<Capabilities, Error>,
 }
 
@@ -226,12 +272,19 @@ pub fn probe() -> Result<Vec<Gpu>, Error> {
             found.push(Gpu {
                 adapter: adapter.clone(),
                 interface,
+                #[cfg(feature = "h264_dxva")]
                 h264: ask(Format::H264),
+                #[cfg(feature = "h265_dxva")]
                 h265: ask(Format::H265),
+                #[cfg(feature = "h265_dxva")]
                 h265_ten_bit: ask(Format::H265TenBit),
+                #[cfg(feature = "vp9_dxva")]
                 vp9: ask(Format::Vp9),
+                #[cfg(feature = "vp9_dxva")]
                 vp9_ten_bit: ask(Format::Vp9TenBit),
+                #[cfg(feature = "av1_dxva")]
                 av1: ask(Format::Av1),
+                #[cfg(feature = "av1_dxva")]
                 av1_ten_bit: ask(Format::Av1TenBit),
             });
         }
@@ -255,12 +308,19 @@ pub fn capabilities(device: &Device, format: Format) -> Result<Capabilities, Err
     for [width, height] in SIZES {
         let size = [width.into(), height.into()];
         let supported = match format {
+            #[cfg(feature = "h264_dxva")]
             Format::H264 => h264::supports(device, size),
+            #[cfg(feature = "h265_dxva")]
             Format::H265 => h265::supports(device, 8, size),
+            #[cfg(feature = "h265_dxva")]
             Format::H265TenBit => h265::supports(device, 10, size),
+            #[cfg(feature = "vp9_dxva")]
             Format::Vp9 => vp9::supports(device, 8, size),
+            #[cfg(feature = "vp9_dxva")]
             Format::Vp9TenBit => vp9::supports(device, 10, size),
+            #[cfg(feature = "av1_dxva")]
             Format::Av1 => av1::supports(device, 8, size),
+            #[cfg(feature = "av1_dxva")]
             Format::Av1TenBit => av1::supports(device, 10, size),
         };
         match supported {
@@ -294,36 +354,54 @@ fn supports(
 }
 
 /// Whether the device decodes this stream, as far as its description tells.
+/// A codec whose feature is not enabled counts as
+/// [NoDecoder](Error::NoDecoder).
 ///
 /// Without parameter sets in the description, as in raw streams and always in
 /// VP9, this returns [MissingParameterSet](Error::MissingParameterSet).
+#[cfg_attr(
+    not(any(feature = "h264_dxva", feature = "h265_dxva", feature = "av1_dxva")),
+    allow(unused_variables)
+)]
 pub fn check(device: &Device, stream: &StreamDesc<Video>) -> Result<(), Error> {
-    let mut any = false;
-    if stream.codec.codec == H264::ID {
-        for pair in wmedia_h264::decode::parameter_sets(stream)?.pairs() {
-            let (sps, pps) = pair?;
-            sps.require_basic()?;
-            h264::require(pps)?;
-            h264::supports(device, h264::coded_size(sps))?;
-            any = true;
+    let any = match stream.codec.codec {
+        #[cfg(feature = "h264_dxva")]
+        H264::ID => {
+            let mut any = false;
+            for pair in wmedia_h264::decode::parameter_sets(stream)?.pairs() {
+                let (sps, pps) = pair?;
+                sps.require_basic()?;
+                h264::require(pps)?;
+                h264::supports(device, h264::coded_size(sps))?;
+                any = true;
+            }
+            any
         }
-    } else if stream.codec.codec == H265::ID {
-        for pair in wmedia_h265::decode::parameter_sets(stream)?.pairs() {
-            let (sps, pps) = pair?;
-            sps.require_basic()?;
-            pps.require_basic()?;
-            h265::check(device, sps)?;
-            any = true;
+        #[cfg(feature = "h265_dxva")]
+        H265::ID => {
+            let mut any = false;
+            for pair in wmedia_h265::decode::parameter_sets(stream)?.pairs() {
+                let (sps, pps) = pair?;
+                sps.require_basic()?;
+                pps.require_basic()?;
+                h265::check(device, sps)?;
+                any = true;
+            }
+            any
         }
-    } else if stream.codec.codec == Av1::ID {
-        let record = stream.codec.init_data.clone();
-        any = !record.is_empty();
-        if any {
-            av1::check(device, &Av1Record::read(record)?.sequence)?;
+        #[cfg(feature = "av1_dxva")]
+        Av1::ID => {
+            let record = stream.codec.init_data.clone();
+            let any = !record.is_empty();
+            if any {
+                av1::check(device, &Av1Record::read(record)?.sequence)?;
+            }
+            any
         }
-    } else if stream.codec.codec != Vp9::ID {
-        return Err(Error::NoDecoder);
-    }
+        #[cfg(feature = "vp9_dxva")]
+        Vp9::ID => false,
+        _ => return Err(Error::NoDecoder),
+    };
     if any {
         Ok(())
     } else {
@@ -534,6 +612,7 @@ macro_rules! decoder {
     };
 }
 
+#[cfg(feature = "h264_dxva")]
 decoder! {
     /// H.264 decoder on a GPU for progressive video with 8 bits per sample and
     /// 4:2:0 chroma. The frames have the format [Nv12](wmedia_core::PixelFormat::Nv12).
@@ -543,6 +622,7 @@ decoder! {
     H264Decoder, h264, wmedia_h264, [H264]
 }
 
+#[cfg(feature = "h265_dxva")]
 decoder! {
     /// H.265 decoder on a GPU for progressive video with 4:2:0 chroma.
     ///
@@ -553,6 +633,7 @@ decoder! {
     H265Decoder, h265, wmedia_h265, [H265, H265TenBit]
 }
 
+#[cfg(feature = "vp9_dxva")]
 decoder! {
     /// VP9 decoder on a GPU for video with 4:2:0 chroma.
     ///
@@ -563,6 +644,7 @@ decoder! {
     Vp9Decoder, vp9, wmedia_vp9, [Vp9, Vp9TenBit]
 }
 
+#[cfg(feature = "av1_dxva")]
 decoder! {
     /// AV1 decoder on a GPU for video with 4:2:0 chroma or without chroma.
     ///
@@ -613,5 +695,13 @@ fn frame(
     })
 }
 
-#[cfg(test)]
+// They need several of the backends together.
+#[cfg(all(
+    test,
+    feature = "h264_dxva",
+    feature = "h265_dxva",
+    feature = "vp9_dxva",
+    feature = "av1_dxva",
+    feature = "h264_nvenc"
+))]
 mod tests;

@@ -132,7 +132,7 @@ def main():
     parser.add_argument("quality", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("clips", nargs="+")
-    parser.add_argument("--encoder", type=Path, required=True, help="build with residual-stats")
+    parser.add_argument("--encoder", type=Path, required=True, help="build with residual_stats")
     parser.add_argument("--openh264", type=Path, help="also audit verified OpenH264 rates")
     parser.add_argument("--preset", choices=tracks.PRESETS, default="mac-v1")
     parser.add_argument("--manifest", type=Path, default=corpus.DEFAULT)

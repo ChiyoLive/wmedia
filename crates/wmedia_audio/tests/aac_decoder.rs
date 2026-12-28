@@ -203,9 +203,9 @@ fn he_aac_descriptions_require_the_feature() {
             flags: Default::default(),
         };
         let error = decode(&mut AacDecoder::new(), packet).unwrap_err();
-        #[cfg(not(feature = "he-aac"))]
+        #[cfg(not(feature = "he_aac_dec"))]
         assert!(matches!(error, Error::Unsupported { .. }), "{error}");
-        #[cfg(feature = "he-aac")]
+        #[cfg(feature = "he_aac_dec")]
         assert_eq!(error, Error::Damaged); // The description was accepted.
     }
 }
@@ -220,9 +220,9 @@ fn damaged_data_never_panics_and_stays_finite() {
         &[0x11, 0x90],
         &[0x11, 0xb0],
         &[0x11, 0xb8],
-        #[cfg(feature = "he-aac")]
+        #[cfg(feature = "he_aac_dec")]
         &[0x13, 0x10, 0x56, 0xe5, 0x98],
-        #[cfg(feature = "he-aac")]
+        #[cfg(feature = "he_aac_dec")]
         &[0xeb, 0x09, 0x88, 0x00],
     ]
     .map(stream);

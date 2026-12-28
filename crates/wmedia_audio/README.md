@@ -47,13 +47,13 @@ The encoder uses block switching, temporal noise shaping, mid/side stereo and a 
 
 See the [benchmark](../wmedia_bench/README.md#follow-the-aac-encoder) for speed and measured noise against other encoders.
 
-The AAC filter banks share the reusable [DCT-IV plan](../wmedia_dsp/README.md#dct-iv-rotations) with other audio transforms. SBR and PS remain behind `he-aac`.
+The AAC filter banks share the reusable [DCT-IV plan](../wmedia_dsp/README.md#dct-iv-rotations) with other audio transforms. SBR and PS remain behind `he_aac_dec`.
 
 ## Decode AAC
 
-The default build decodes AAC-LC. Enable the `he-aac` Cargo feature on `wmedia_audio` or the `wmedia` facade to compile SBR and parametric stereo for HE-AAC v1 and v2. The encoder always produces AAC-LC.
+The feature `aac_enc` compiles the encoder and `aac_dec` the decoder for AAC-LC. Neither is on by default. Add `he_aac_dec` to `aac_dec` to compile SBR and parametric stereo for HE-AAC v1 and v2. It has no effect alone. The names are the same on `wmedia_audio` and the `wmedia` facade. The encoder always produces AAC-LC.
 
-Without `he-aac`, the first packet whose AudioSpecificConfig announces HE-AAC returns `Error::Unsupported`. For streams described as AAC-LC the decoder skips fill elements and plays the LC core at its own sample rate and channel count. Stream descriptions remain readable with [wmedia_aac](../wmedia_aac/README.md).
+Without `he_aac_dec`, the first packet whose AudioSpecificConfig announces HE-AAC returns `Error::Unsupported`. For streams described as AAC-LC the decoder skips fill elements and plays the LC core at its own sample rate and channel count. Stream descriptions remain readable with [wmedia_aac](../wmedia_aac/README.md).
 
 For [file playback](../wmedia_audio_file/README.md), `AacDecoder::extension_delay()` reports the additional SBR delay in actual output samples. `finish_with_tail()` drains that delay so the file layer can compensate it. Ordinary `Session::finish()` keeps the existing access-unit count. Use one finishing method per session.
 
@@ -89,7 +89,7 @@ fn decode(packets: Vec<Packet<Audio>>) -> Result<Vec<PcmBlock>, Error> {
 - **Not supported.** AAC Main, SSR, LTP, the low delay and error resilient types, xHE-AAC, height speakers and frames of 960 samples. The first packet returns `Error::Unsupported`, or `Error::Description` if the description already cannot be read.
 - **Output.** One block of 1024 samples for each packet, or 2048 with SBR, with the position of the packet. Channels have the order of WAV files. `AudioSpecificConfig::speakers` tells which ones are present.
 - **Start and end.** The decoder does not remove samples that only prepare it, or those beyond the end. The container knows how many there are. SBR delays the sound by another 962 samples of its output rate, and the blocks do not account for that either.
-- **HE-AAC without an announcement (with `he-aac`).** Some streams describe only AAC-LC and have the extension in the packets. The blocks then have twice the sample rate, and stereo for v2, from the first packet with the data. Read the format from `PcmBlock::media`. This works for a core rate of up to 24 kHz. Above that the extension must be announced, or only the AAC-LC part plays.
+- **HE-AAC without an announcement (with `he_aac_dec`).** Some streams describe only AAC-LC and have the extension in the packets. The blocks then have twice the sample rate, and stereo for v2, from the first packet with the data. Read the format from `PcmBlock::media`. This works for a core rate of up to 24 kHz. Above that the extension must be announced, or only the AAC-LC part plays.
 - **Reset.** A decoder can reuse its transform tables, windows and scratch buffers across streams. Reset clears pending output, timestamps, overlap and all other stream state.
 - **Damaged packets.** `send` hands them back with `Error::Damaged`, and the next one can follow. The gap is not filled. AAC has no checksum by itself, so some damage goes unnoticed.
 - **Perceptual noise substitution.** Raw sessions keep a continuous noise generator. For timestamped file packets, `AacDecoder::with_noise_origin(ticks)` derives the noise in each access unit from its core sample position relative to the presentation start. Seeking with the usual filter bank preroll reproduces the samples. Moving both the origin and the packets by the same edit leaves the sound unchanged.

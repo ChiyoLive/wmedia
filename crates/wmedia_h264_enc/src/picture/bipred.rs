@@ -1029,7 +1029,7 @@ impl Picture {
                     let other = if self.recording_rdo {
                         // PictureStats counts only forward searches. Keep
                         // the search of list 1 out of all four counters.
-                        #[cfg(feature = "residual-stats")]
+                        #[cfg(feature = "residual_stats")]
                         let forward = std::mem::take(&mut self.search_stats);
                         let backward = self
                             .search(
@@ -1041,7 +1041,7 @@ impl Picture {
                                 None,
                             )
                             .mv[0];
-                        #[cfg(feature = "residual-stats")]
+                        #[cfg(feature = "residual_stats")]
                         {
                             self.search_stats = forward;
                         }
@@ -1541,7 +1541,7 @@ impl Picture {
                 self.filter_b_delayed(self.motion.len() - cols + col, col, filter_row, &block.mv);
             }
         }
-        #[cfg(feature = "residual-stats")]
+        #[cfg(feature = "residual_stats")]
         {
             self.residual_q8 = cabac.residual_q8;
         }
