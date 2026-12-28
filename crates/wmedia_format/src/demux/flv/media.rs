@@ -3,19 +3,20 @@
 //! one the header of each tag tells where they are.
 use super::{
     super::{
+        clock::{Clock, Frames, Timelines},
         feed::{Chunks, Feed, Skip},
         media::{
             Container, Description, Format, Input, MediaInfo, Precision, Reads, SeekState, Span,
-            TrackInfo, TrackKind, ns_of, sound_before,
+            TrackInfo, TrackKind, nanoseconds, ns_of, sound_before,
         },
     },
-    Channel, Error, Event, FlvDemuxer, Result, State, base,
+    Channel, Error, Event, FlvCodec, FlvDemuxer, MAX_CONFIG, Result, State, base, config,
     reader::{Reader, Tag},
     script::Script,
     tag::{Header, Kind},
 };
 use std::collections::BTreeMap;
-use wmedia_core::{Bytes, Timestamp};
+use wmedia_core::{AnyPacket, AnyStream, Bytes, Timestamp};
 
 /// Bytes at the end that are searched for the last times.
 const TAIL: u64 = 256 << 10;
@@ -28,6 +29,7 @@ const MS: i64 = 1_000_000;
 pub(in super::super) struct FlvFile {
     pub demuxer: FlvDemuxer,
     feed: Feed,
+    audio: Timelines,
     stage: Stage,
     script: Script,
     /// Of both channels after the start of the file.
@@ -79,6 +81,8 @@ struct Head {
     timestamp: u32,
     /// If it is a media tag that can be read.
     packet: Option<Header>,
+    /// The first bytes of the body.
+    body: Bytes,
 }
 
 impl Head {
@@ -105,6 +109,7 @@ impl Head {
             len: len.into(),
             timestamp,
             packet: packet.flatten(),
+            body: tag.body,
         })
     }
 
@@ -160,12 +165,38 @@ struct Scan {
     at: u64,
     expected: u32,
     clock: Option<i64>,
+    /// Of the sound, with its codec.
+    sound_clock: Option<(FlvCodec, Clock)>,
+    audio: Timelines,
     last: [Last; 2],
     pictures: Vec<(i64, u64)>,
     sound: Vec<(i64, u64)>,
 }
 
+impl Scan {
+    /// The samples of a tag with coded sound.
+    fn frames(&self, tag: &Head) -> Option<Frames> {
+        let header = tag.frame()?;
+        let (codec, clock) = self.sound_clock?;
+        let data = tag.body.get(header.offset..)?;
+        (codec == header.codec).then(|| clock.frames(data))?
+    }
+}
+
 impl FlvFile {
+    /// How sound is counted after a sequence header.
+    fn sound_clock(&self, codec: FlvCodec, init: &[u8]) -> Clock {
+        if self.demuxer.audio.mappings.contains_key(&codec) {
+            return Clock::Unknown;
+        }
+        match config::sequence(false, codec, init) {
+            Ok(Some(AnyStream::Audio(stream))) => Clock::of(&stream),
+            // The number of channels follows.
+            Ok(None) if codec == config::OPUS => Clock::Opus,
+            _ => Clock::Unknown,
+        }
+    }
+
     /// Find the keyframe table and the end.
     fn look_up(&mut self, input: Input<'_>) -> Reads<()> {
         loop {
@@ -294,6 +325,7 @@ impl FlvFile {
             State::Active(_, track) => Some(Event::Track(track.clone())),
             _ => None,
         });
+        self.audio.restart();
         self.feed.go(place, skip, tracks.into_iter().flatten());
         Ok(())
     }
@@ -304,6 +336,7 @@ impl FlvFile {
         let first = reader.first;
         self.demuxer.reset();
         self.demuxer.reader = reader;
+        self.audio.restart();
         self.feed.go(first, skip, std::iter::empty());
     }
 
@@ -359,14 +392,8 @@ impl FlvFile {
         Ok(())
     }
 
-    fn walk(&mut self, input: Input<'_>) -> Reads<()> {
-        let scan = self.scan.get_or_insert_with(|| {
-            self.configs.clear();
-            Scan {
-                at: self.demuxer.reader.first - 4,
-                ..Scan::default()
-            }
-        });
+    fn walk(&mut self, input: Input<'_>, scan: &mut Scan) -> Reads<()> {
+        let first = self.feed.first.get(&2).copied();
         loop {
             let left = input.size.saturating_sub(scan.at);
             if left < 4 + 11 {
@@ -393,6 +420,12 @@ impl FlvFile {
                 };
                 scan.clock = Some(dts);
                 scan.last[usize::from(!video)].add(dts, header.cts);
+                if !video && let Some(frames) = scan.frames(&tag) {
+                    // Remember the gaps. A seek can land behind them.
+                    let time = dts.checked_mul(MS).ok_or(super::TIME)?;
+                    let first = first.unwrap_or(time);
+                    scan.audio.align(2, frames, first, MS as u64, time)?;
+                }
                 // About one place for each second of sound will do.
                 let far = |e: &(i64, u64)| dts - e.0 >= 1000;
                 if video && header.key {
@@ -400,7 +433,16 @@ impl FlvFile {
                 } else if !video && scan.sound.last().is_none_or(far) {
                     scan.sound.push((dts, place));
                 }
-            } else if tag.packet.is_some_and(|h| h.kind == Kind::Start) {
+            } else if let Some(header) = tag.packet.as_ref().filter(|h| h.kind == Kind::Start) {
+                if !video {
+                    let clock = if tag.len <= MAX_CONFIG as u64 {
+                        let body = input.get(place + 11..end)?;
+                        self.sound_clock(header.codec, &body[header.offset..])
+                    } else {
+                        Clock::Unknown
+                    };
+                    scan.sound_clock = Some((header.codec, clock));
+                }
                 self.configs.push((place, video));
             }
             (scan.at, scan.expected) = (end, 11 + tag.len as u32);
@@ -446,6 +488,7 @@ fn frame_rate(rate: f64) -> Option<(u32, u32)> {
 
 impl Container for FlvFile {
     fn open(&mut self, input: Input<'_>) -> Reads<()> {
+        self.demuxer.audio.fine = true;
         self.feed.open(input, &mut self.demuxer, |demuxer, first| {
             // The file header names the tracks. Zero can be a lazy writer.
             let flags = match demuxer.reader.flags {
@@ -507,7 +550,18 @@ impl Container for FlvFile {
 
     fn next(&mut self, input: Input<'_>) -> Reads<Option<Event>> {
         self.resolve(input)?;
-        self.feed.next(input, &mut self.demuxer)
+        let Self {
+            feed,
+            demuxer,
+            audio,
+            ..
+        } = self;
+        feed.next_with(input, demuxer, |_, first, sample| match &sample.packet {
+            AnyPacket::Audio(packet) if packet.stream.time_base == nanoseconds() => {
+                audio.place(Clock::of(&packet.stream), first, MS as u64, sample)
+            }
+            _ => Ok(()),
+        })
     }
 
     fn rewind(&mut self) -> Result<()> {
@@ -525,14 +579,23 @@ impl Container for FlvFile {
     }
 
     fn scan(&mut self, input: Input<'_>) -> Reads<()> {
-        self.walk(input)?;
-        if let Some(scan) = self.scan.take() {
-            self.ends = scan.last.map(|l| l.end());
-            self.precision = Some(Precision::Exact);
-            self.entries = scan.pictures;
-            if self.state(1).is_empty() {
-                self.entries = scan.sound;
+        let mut scan = self.scan.take().unwrap_or_else(|| {
+            self.configs.clear();
+            Scan {
+                at: self.demuxer.reader.first - 4,
+                ..Scan::default()
             }
+        });
+        if let Err(stop) = self.walk(input, &mut scan) {
+            self.scan = Some(scan);
+            return Err(stop);
+        }
+        self.ends = scan.last.map(|l| l.end());
+        self.precision = Some(Precision::Exact);
+        self.audio = scan.audio;
+        self.entries = scan.pictures;
+        if self.state(1).is_empty() {
+            self.entries = scan.sound;
         }
         self.rewind()?;
         Ok(())

@@ -3,22 +3,21 @@
 //! each block tells where the key pictures are.
 use super::{
     super::{
+        clock::{Clock, Frames, Timelines},
         feed::{Chunks, Feed, Skip},
         media::{
             Container, Description, Format, Input, MediaInfo, Precision, Reads, SeekState, Span,
             TrackInfo, TrackKind, ns_of,
         },
     },
-    Error, Event, MAX_CONFIG, MAX_SAMPLE, MatroskaDemuxer, Result,
-    audio::{Frames, Timeline},
-    base,
+    Error, Event, MAX_CONFIG, MAX_SAMPLE, MatroskaDemuxer, Result, base,
     block::Block,
     ebml::{Header, children, signed, unsigned},
     reader::{BLOCK_GROUP, CLUSTER, CUE_POINT, CUES, SEEK_HEAD, SIMPLE_BLOCK, TIMESTAMP},
-    track::{Clock, Entry},
+    track::Entry,
 };
 use std::collections::BTreeMap;
-use wmedia_core::{AnyPacket, AnyStream, Bytes, Timestamp};
+use wmedia_core::{AnyStream, Bytes, Timestamp};
 
 const MAX_CUES: u64 = 64 << 20;
 const SECOND: i64 = 1_000_000_000;
@@ -27,7 +26,7 @@ const SECOND: i64 = 1_000_000_000;
 pub(in super::super) struct MatroskaFile {
     pub demuxer: MatroskaDemuxer,
     feed: Feed,
-    audio: BTreeMap<u32, Timeline>,
+    audio: Timelines,
     /// End of the last sample of each track, from a scan.
     ends: BTreeMap<u32, i64>,
     scan: Option<Scan>,
@@ -50,7 +49,7 @@ struct Scan {
     cluster: u64,
     timestamp: Option<u64>,
     group: Option<Group>,
-    audio: BTreeMap<u32, Timeline>,
+    audio: Timelines,
     /// Of each track: time and place of the last entry, and the last sample.
     entries: BTreeMap<u32, i64>,
     last: BTreeMap<u32, i64>,
@@ -156,9 +155,7 @@ impl MatroskaFile {
 
     fn go(&mut self, place: Option<u64>, skip: BTreeMap<u32, Skip>) {
         let demuxer = &mut self.demuxer;
-        for timeline in self.audio.values_mut() {
-            timeline.restart();
-        }
+        self.audio.restart();
         if let Some(place) = place {
             demuxer.reader.seek(place);
             demuxer.finished = false;
@@ -307,11 +304,7 @@ impl Scan {
         let time = i128::from(head.ticks) * i128::from(scale) - i128::from(entry.delay);
         let time = i64::try_from(time).map_err(|_| super::TIME)?;
         let (time, duration) = if let Some(frames) = head.audio {
-            let (at, len) = self
-                .audio
-                .entry(head.track)
-                .or_default()
-                .align(frames, time, scale, time)?;
+            let (at, len) = self.audio.align(head.track, frames, time, scale, time)?;
             (at, Some(len))
         } else {
             (time, head.length)
@@ -458,22 +451,10 @@ impl Container for MatroskaFile {
         } = self;
         // Packets before the target of a seek can have a gap as well.
         let mut event = feed.next_with(input, demuxer, |demuxer, first, sample| {
-            if let AnyPacket::Audio(packet) = &mut sample.packet
-                && let Some(Some(entry)) = demuxer.tracks.get(&sample.track)
-                && let Some(pts) = packet.timing.pts
-                && let Some(frames) = entry.clock.frames(&packet.data)
-            {
-                let (at, len) = audio.entry(sample.track).or_default().align(
-                    frames,
-                    first.unwrap_or(pts),
-                    demuxer.scale(),
-                    pts,
-                )?;
-                packet.timing.pts = Some(at);
-                packet.timing.dts = Some(at);
-                packet.timing.duration = Some(len);
+            match demuxer.tracks.get(&sample.track) {
+                Some(Some(entry)) => audio.place(entry.clock, first, demuxer.scale(), sample),
+                _ => Ok(()),
             }
-            Ok(())
         })?;
         if let Some(Event::Track(track)) = &mut event
             // Announcements buffered during open predate the first packet.

@@ -24,6 +24,12 @@
 )]
 
 mod audio;
+#[cfg(any(
+    feature = "flv_demux",
+    feature = "mkv_demux",
+    feature = "mpeg_ts_demux"
+))]
+mod clock;
 mod feed;
 #[cfg(feature = "flv_demux")]
 mod flv;

@@ -1,9 +1,9 @@
 // Adapted from matroska-demuxer 0.8.3, src/block.rs (MIT).
 // See LICENSE-matroska-demuxer. Replace Read + Seek and the frame queue
 // with bounds-checked slices, signed times and immediate packet delivery.
-use super::audio::Frames;
+use super::super::clock::{Clock, Frames};
 use super::ebml::{children, lace_delta, number, signed, unsigned, vint};
-use super::track::{Clock, Entry};
+use super::track::Entry;
 use super::{Error, Event, MAX_SAMPLE, Result, TIME};
 use wmedia_core::{AnyStream, Bytes, PacketTiming};
 
