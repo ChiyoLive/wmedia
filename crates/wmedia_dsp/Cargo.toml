@@ -14,10 +14,13 @@ all-features = true
 [features]
 # Enabled by the crates that use the kernels. None is on by default.
 aac = ["audio", "dct4"]
+aac_dec = ["aac"]
 audio = ["dep:fearless_simd"]
 dct4 = ["dep:fearless_simd"]
 flac = ["dep:fearless_simd"]
 h264 = ["dep:fearless_simd", "dep:wmedia_core"]
+# The extension has no code without the AAC decoder.
+he_aac_dec = []
 mp3 = ["audio"]
 opus = ["audio"]
 pcm = ["dep:fearless_simd"]

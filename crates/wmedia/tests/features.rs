@@ -48,6 +48,8 @@ const CODE: &[(&str, &str, &[&str])] = &[
     ("wmedia_dsp", "vp8", &["vp8_dec"]),
     ("wmedia_dsp", "vp9", &["vp9_dec"]),
     ("wmedia_dsp", "opus", &["opus_enc", "opus_dec"]),
+    ("wmedia_dsp", "aac_dec", &["aac_dec"]),
+    ("wmedia_dsp", "he_aac_dec", &[]),
     ("wmedia_dsp", "aac", &["aac_enc", "aac_dec"]),
     ("wmedia_dsp", "dct4", &["aac_enc", "aac_dec", "vorbis_dec"]),
     ("wmedia_dsp", "flac", &["flac_dec"]),
@@ -145,6 +147,13 @@ fn features_compile_only_their_own_code() {
 #[test]
 fn he_aac_needs_the_aac_decoder() {
     let he = ("wmedia_audio", "he_aac_dec");
+    let core = ("wmedia_dsp", "aac_dec");
+    let extension = ("wmedia_dsp", "he_aac_dec");
+    let both = compiled("aac_dec,he_aac_dec");
+    assert!(both.contains(&core) && both.contains(&extension));
+    assert!(!compiled("aac_dec").contains(&extension));
+    assert!(!compiled("audio,aac_enc,he_aac_dec").contains(&core));
+    assert!(!compiled("audio_file,he_aac_dec").contains(&extension));
     assert!(!compiled("audio,aac_enc,he_aac_dec").contains(&("wmedia_audio", "aac_dec")));
     assert!(!compiled("audio_file,he_aac_dec").contains(&he));
     assert!(compiled("aac_dec,he_aac_dec").contains(&he));
@@ -155,6 +164,7 @@ fn he_aac_needs_the_aac_decoder() {
 fn features_build_alone() {
     let pairs = [
         "aac_dec,he_aac_dec",
+        "audio,aac_enc,he_aac_dec",
         "audio_file,aac_dec",
         "audio_file,opus_dec",
         "audio_file,he_aac_dec",

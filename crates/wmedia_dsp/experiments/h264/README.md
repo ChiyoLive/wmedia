@@ -56,7 +56,7 @@ The adapter computes byte SAD with maximum, minimum, subtraction and widening pa
 
 ## Reproduce on the measured CPUs
 
-From the workspace root with the six regression inputs prepared, use a new output directory. The preparation script is specific to this revision. The two executable paths must be absolute.
+From the workspace root with the six regression inputs prepared, extract the control at `7be16dc`. The historical preparation script expects that revision's motion module and feature names. Keep the two executable paths absolute.
 
 ```bash
 set -eu
@@ -65,14 +65,16 @@ run=$(mktemp -d)
 if [ "$(uname -m)" = x86_64 ]; then
     export RUSTFLAGS=-Ctarget-cpu=x86-64-v3
 fi
-python3 "$exp/prepare.py" "$PWD" "$run/candidate"
+mkdir "$run/control"
+git archive 7be16dc | tar -x -C "$run/control"
+python3 "$exp/prepare.py" "$run/control" "$run/candidate"
 (cd "$run/candidate" && cargo test --release --locked -p wmedia_dsp --features opus --lib --test motion)
-for tree in "$PWD" "$run/candidate"; do
+for tree in "$run/control" "$run/candidate"; do
     (cd "$tree" && cargo build --release --locked -p wmedia_bench --features rayon --bin wmedia_bench)
 done
-bash "$exp/compare.sh" "$PWD/target/release/wmedia_bench" \
+bash "$exp/compare.sh" "$run/control/target/release/wmedia_bench" \
     "$run/candidate/target/release/wmedia_bench" "$run/results"
-for tree in "$PWD" "$run/candidate"; do
+for tree in "$run/control" "$run/candidate"; do
     (cd "$tree" && cargo bench --locked -p wmedia_dsp --features opus --bench h264 -- \
         'motion/detected/(integer_sad|integer_reject|diamond_batch|quarter_sad|mb_satd|chroma_8x8|inter_levels|forward_quadrant_8x8|edge16_v_batch|axial_batch)$' \
         --noplot --warm-up-time 0.15 --measurement-time 0.4 --sample-size 20)

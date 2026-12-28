@@ -21,6 +21,9 @@ pub mod audio;
 #[cfg(feature = "aac")]
 pub mod aac;
 
+#[cfg(all(feature = "aac_dec", feature = "he_aac_dec"))]
+pub mod he_aac;
+
 #[cfg(feature = "flac")]
 pub mod flac;
 #[cfg(feature = "mp3")]

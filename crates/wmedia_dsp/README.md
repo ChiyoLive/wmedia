@@ -18,7 +18,8 @@ The features `h264`, `vp8`, `vp9`, `pixel`, `audio`, `dct4`, `aac`, `opus`, `pcm
 ## Audio kernels
 
 - [Shared sample operations](src/audio/mod.rs) cover gain, mixing, windowing, mid/side conversion and products. Independent products can run together. Reductions keep the codec’s addition order and precision. The `audio` feature alone enables no codec.
-- [AAC](src/aac/mod.rs) uses `audio` and `dct4` for AAC-LC. The base folds the input, applies windows, combines overlapping blocks and processes bands. It keeps the four independent sums and whole-group limit of the encoder’s TNS estimator. The codec owns the psychoacoustic model, filter history, bit allocation and bitstream.
+- [AAC](src/aac/mod.rs) uses `audio` and `dct4` for AAC-LC. The base folds the input, applies windows, combines overlapping blocks and processes bands. It keeps the four independent sums and whole-group limit of the encoder’s TNS estimator. The codec owns the psychoacoustic model, filter history, bit allocation and bitstream. The pre-echo limiter retains its [libxaac attribution](./NOTICE).
+- [HE-AAC](src/he_aac/mod.rs) is compiled only with **both** `aac_dec` and `he_aac_dec`. The former includes the AAC base. The latter alone enables no implementation. The kernels work across QMF slots and frequency bands for spectral band replication and parametric stereo. They preserve time order within each prediction or feedback chain. Keep the [libxaac notice](LICENSE-libxaac) with these kernels.
 - [Opus](src/opus/mod.rs) uses `audio` for SILK and CELT. The kernels include fixed- and floating-point prediction, sample conversion, pre-emphasis, mode transitions, band operations and the CELT MDCT. SILK history scaling narrows after the shift. The Q12 analysis filter wraps intermediate sums and saturates only its final result. The [mixed-radix FFT](src/opus/portable/fft.rs) uses the codec’s 480-point circle, packed at compile time for the four transform sizes. Intermediate groups store four real values followed by four imaginary values. The first and final stages keep ordinary complex samples at the API boundary. No per-frame table allocation or new transform buffer is required.
 
 Opus kernels retain the [Opus attribution](./NOTICE) and [license](LICENSE-Opus).
@@ -132,7 +133,7 @@ For deblocking, use `luma_edge_offset` and `chroma_edge_offset` of `DspFns`, whi
 
 ## VP8 and VP9
 
-`vp8::Vp8Fns` and `vp9::Vp9Fns` hold the kernels of the [decoder](../wmedia_vpx_dec/README.md): prediction, inverse transforms and the loop filter, for VP9 also scaled and intra prediction. `Vp9Fns` is generic over the sample, `u8` for 8 bits and `u16` for 10. Choose a table once with `Vp8Fns::detect()` or `Sample::kernels()`.
+`vp8::Vp8Fns` and `vp9::Vp9Fns` hold the kernels of the [decoder](../wmedia_vpx_dec/README.md): prediction, inverse transforms and the loop filter, for VP9 also scaled and intra prediction. `Vp9Fns` is generic over the sample, `u8` for 8 bits and `u16` for 10. Choose a table once with `Vp8Fns::detect()` or `Sample::kernels()`. Use VP8 block widths of 4, 8 or 16 with the detected prediction kernels. Only the portable table supports widths that end in a partial group of four.
 
 `Vp8Fns::portable()` and `Vp9Fns::portable()` select the [VP8](src/vp8/portable/mod.rs) and [VP9](src/vp9/portable/mod.rs) bases. Both use `fearless_simd`, including VP9 intra prediction and 10-bit samples. VP9 transforms run four columns at a time with 16-bit wrap for 8-bit pictures and wider intermediates for 10-bit pictures.
 

@@ -48,6 +48,32 @@ mod tests {
         assert_eq!(dst, [64, 64, 0, 0, 0, 213, 213]);
     }
 
+    // The native property tests are unavailable on wasm32. Include all
+    // codec block shapes and phases in the module tests on every target.
+    #[test]
+    fn prediction_tables_agree_for_codec_blocks_and_preserve_padding() {
+        let src: [u8; 24 * 21] = std::array::from_fn(|i| ((i * 73) ^ (i * i / 7)) as u8);
+        for size in [[4, 4], [8, 4], [8, 8], [16, 8], [16, 16]] {
+            for phase in 0..64 {
+                let xy = [phase % 8, phase / 8];
+                for predict in [Vp8Fns::six_tap, Vp8Fns::bilinear] {
+                    let run = |table: &Vp8Fns| {
+                        let mut dst = [213; 16 * 19 + 2];
+                        predict(table, &mut dst[1..], 19, &src, 24, size, xy);
+                        assert_eq!(dst[0], 213);
+                        assert_eq!(dst[16 * 19 + 1], 213);
+                        for (row, line) in dst[1..].as_chunks::<19>().0.iter().enumerate() {
+                            let end = if row < size[1] { size[0] } else { 0 };
+                            assert!(line[end..].iter().all(|&x| x == 213));
+                        }
+                        dst
+                    };
+                    assert_eq!(run(Vp8Fns::portable()), run(Vp8Fns::detect()));
+                }
+            }
+        }
+    }
+
     #[test]
     fn dc_only_blocks_apply_independently() {
         let mut coefficients = [0; 32];

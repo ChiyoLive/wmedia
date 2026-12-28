@@ -18,6 +18,11 @@
 //! | `dec/sbr/high.rs` | `decoder/ixheaacd_sbrdec_lpfuncs.c`, `decoder/ixheaacd_esbr_envcal.c` | Prediction, envelope adjustment |
 //! | `dec/sbr/ps.rs` | `decoder/ixheaacd_ps_bitdec.c`, `decoder/ixheaacd_sbrdec_lpfuncs.c`, `decoder/ixheaacd_ps_dec_flt.c` | Parametric stereo |
 //!
+//! The encoder pre-echo limiter is in `wmedia_dsp/src/aac/portable/mod.rs`.
+//! The SBR prediction and envelope arithmetic and the stereo kernels now
+//! live in `wmedia_dsp/src/he_aac/portable/{sbr,ps}.rs`. The codec retains
+//! the control flow and history. Both crates carry LICENSE-libxaac.
+//!
 //! In the encoder, the transforms, scalefactor search, codebook selection,
 //! mid/side choice and rate control are independent work. In the decoder,
 //! the core decoder and all filter banks are.

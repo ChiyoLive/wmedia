@@ -6,6 +6,8 @@ use super::{
     tables::NOISE,
 };
 
+use wmedia_dsp::{audio, he_aac as dsp};
+
 /// Slots of the filter banks in one time slot of a grid.
 pub const RATE: usize = 2;
 /// Slots of the low band before the first one of the high band, for the
@@ -31,63 +33,6 @@ pub struct High {
     noise_index: usize,
     sine_index: usize,
     fresh: bool,
-}
-
-/// Coefficients of a linear prediction for each band of the low band.
-struct Prediction {
-    first: Slot,
-    second: Slot,
-}
-
-impl Prediction {
-    fn new(low: &[Slot], end: usize) -> Self {
-        // Sums of products of slots with the distances in their names.
-        let mut sums = [[0f32; BANDS]; 8];
-        let [
-            zero_one_re,
-            zero_one_im,
-            zero_two_re,
-            zero_two_im,
-            rest @ ..,
-        ] = &mut sums;
-        let [one_two_re, one_two_im, one_one, two_two] = rest;
-        for slots in low[..ANALYZED + BEFORE].windows(3) {
-            let [z, y, x] = slots else { continue };
-            for k in 1..end {
-                zero_one_re[k] += x.re[k] * y.re[k] + x.im[k] * y.im[k];
-                zero_one_im[k] += x.im[k] * y.re[k] - x.re[k] * y.im[k];
-                zero_two_re[k] += x.re[k] * z.re[k] + x.im[k] * z.im[k];
-                zero_two_im[k] += x.im[k] * z.re[k] - x.re[k] * z.im[k];
-                one_two_re[k] += y.re[k] * z.re[k] + y.im[k] * z.im[k];
-                one_two_im[k] += y.im[k] * z.re[k] - y.re[k] * z.im[k];
-                one_one[k] += y.re[k] * y.re[k] + y.im[k] * y.im[k];
-                two_two[k] += z.re[k] * z.re[k] + z.im[k] * z.im[k];
-            }
-        }
-        let (mut first, mut second) = (Slot::ZERO, Slot::ZERO);
-        for k in 1..end {
-            let (ar, ai) = (zero_one_re[k], zero_one_im[k]);
-            let (br, bi) = (zero_two_re[k], zero_two_im[k]);
-            let (cr, ci) = (one_two_re[k], one_two_im[k]);
-            let determinant = two_two[k] * one_one[k] - (cr * cr + ci * ci) / (1. + 1e-6);
-            let (mut sr, mut si) = (0., 0.);
-            if determinant != 0. {
-                sr = (ar * cr - ai * ci - br * one_one[k]) / determinant;
-                si = (ai * cr + ar * ci - bi * one_one[k]) / determinant;
-            }
-            let (mut fr, mut fi) = (0., 0.);
-            if one_one[k] != 0. {
-                fr = -(ar + sr * cr + si * ci) / one_one[k];
-                fi = -(ai + si * cr - sr * ci) / one_one[k];
-            }
-            // Written so that values that are not finite fail too.
-            if fr * fr + fi * fi < 16. && sr * sr + si * si < 16. {
-                (first.re[k], first.im[k]) = (fr, fi);
-                (second.re[k], second.im[k]) = (sr, si);
-            }
-        }
-        Self { first, second }
-    }
 }
 
 /// Values for each band of the high band in one envelope, from its start.
@@ -172,7 +117,7 @@ impl High {
         high: &mut [Slot],
         slots: std::ops::Range<usize>,
     ) {
-        let prediction = Prediction::new(low, tables.low_end);
+        let [first_pred, second_pred] = dsp::prediction(&low[..ANALYZED + BEFORE], tables.low_end);
         // Coefficients of the band that each one is copied from.
         let (mut first, mut second) = (Slot::ZERO, Slot::ZERO);
         for patch in &tables.patches {
@@ -181,10 +126,10 @@ impl High {
                 let ends = &tables.noise[1..];
                 let band = ends.partition_point(|&end| usize::from(end) <= to);
                 let chirp = self.chirp[band.min(MAX_NOISE - 1)];
-                first.re[to] = chirp * prediction.first.re[from];
-                first.im[to] = chirp * prediction.first.im[from];
-                second.re[to] = chirp * chirp * prediction.second.re[from];
-                second.im[to] = chirp * chirp * prediction.second.im[from];
+                first.re[to] = chirp * first_pred.re[from];
+                first.im[to] = chirp * first_pred.im[from];
+                second.re[to] = chirp * chirp * second_pred.re[from];
+                second.im[to] = chirp * chirp * second_pred.im[from];
             }
         }
         // The low band of a slot where its copies go.
@@ -201,17 +146,7 @@ impl High {
         let (a, b) = (&first, &second);
         for l in slots {
             let x = copied(&low[l + 2]);
-            high[l].re = std::array::from_fn(|k| {
-                x.re[k] + a.re[k] * y.re[k] - a.im[k] * y.im[k] + b.re[k] * z.re[k]
-                    - b.im[k] * z.im[k]
-            });
-            high[l].im = std::array::from_fn(|k| {
-                x.im[k]
-                    + a.im[k] * y.re[k]
-                    + a.re[k] * y.im[k]
-                    + b.im[k] * z.re[k]
-                    + b.re[k] * z.im[k]
-            });
+            high[l] = dsp::predict_slot(&x, &y, &z, a, b);
             (z, y) = (y, x);
         }
     }
@@ -277,19 +212,11 @@ impl High {
         let (start, end) = (tables.start(), tables.end());
         let mut levels = Levels {
             wanted: [0.; BANDS],
-            present: [0.; BANDS],
+            present: dsp::present(slots, start..end),
             gain: [0.; BANDS],
             noise: [0.; BANDS],
             sine: [0.; BANDS],
         };
-        for slot in slots {
-            let bands = slot.re[start..end].iter().zip(&slot.im[start..end]);
-            for (sum, (re, im)) in levels.present[start..end].iter_mut().zip(bands) {
-                *sum += re * re + im * im;
-            }
-        }
-        let share = 1. / slots.len() as f32;
-        levels.present.iter_mut().for_each(|v| *v *= share);
         let mut noise_band = 0;
         for (edge, &wanted) in edges.windows(2).zip(envelope) {
             let bands = usize::from(edge[0])..usize::from(edge[1]);
@@ -339,22 +266,11 @@ impl High {
             0.031_830_5,
         ];
         let smooth = smooth && !attack;
-        let weighted = |past: &Past, now: &[f32; BANDS]| {
-            let mut sum = [0f32; BANDS];
-            for k in 0..BANDS {
-                sum[k] = WEIGHTS[0] * now[k]
-                    + WEIGHTS[1] * past[0][k]
-                    + WEIGHTS[2] * past[1][k]
-                    + WEIGHTS[3] * past[2][k]
-                    + WEIGHTS[4] * past[3][k];
-            }
-            sum
-        };
         let (mut gain, mut noise) = (levels.gain, levels.noise);
         for slot in slots {
             if smooth {
-                gain = weighted(&self.gains, &levels.gain);
-                noise = weighted(&self.noises, &levels.noise);
+                gain = dsp::smooth(&levels.gain, &self.gains, WEIGHTS);
+                noise = dsp::smooth(&levels.noise, &self.noises, WEIGHTS);
             }
             for (past, now) in [
                 (&mut self.gains, &levels.gain),
@@ -363,13 +279,13 @@ impl High {
                 past.copy_within(..3, 1);
                 past[0] = *now;
             }
+            audio::multiply(&mut slot.re[bands.clone()], &gain[bands.clone()]);
+            audio::multiply(&mut slot.im[bands.clone()], &gain[bands.clone()]);
             let quarter = self.sine_index;
             self.sine_index = (quarter + 1) % 4;
             for k in bands.clone() {
                 self.noise_index = (self.noise_index + 1) % NOISE.len();
                 let (re, im) = (&mut slot.re[k], &mut slot.im[k]);
-                *re *= gain[k];
-                *im *= gain[k];
                 let sine = levels.sine[k];
                 if sine != 0. {
                     let turned = if k % 2 == 0 { sine } else { -sine };
@@ -419,10 +335,8 @@ fn limit(header: &Header, tables: &Tables, levels: &mut Levels, attack: bool) {
             }
         }
         let boost = ((wanted + TINY) / (result + TINY)).sqrt().min(BOOST);
-        for k in bands {
-            levels.gain[k] *= boost;
-            levels.noise[k] *= boost;
-            levels.sine[k] *= boost;
+        for plane in [&mut levels.gain, &mut levels.noise, &mut levels.sine] {
+            audio::scale(&mut plane[bands.clone()], boost);
         }
     }
 }

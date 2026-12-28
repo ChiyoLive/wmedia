@@ -604,6 +604,17 @@ mod native {
                 let weights = black_box([40, 24]);
                 b.iter(|| table.combine(&mut picture, 32, src, 32, [16, 16], weights, 0, 6))
             });
+            for width in [8, 16] {
+                let size = [width, width];
+                group.bench_function(format!("scale_{width}"), |b| {
+                    b.iter(|| table.scale(&mut picture, 32, size, black_box(41), 1, 6))
+                });
+                group.bench_function(format!("explicit_combine_{width}"), |b| {
+                    let src = black_box(&source);
+                    let weights = black_box([14, -70]);
+                    b.iter(|| table.combine(&mut picture, 32, src, 32, size, weights, 2, 7))
+                });
+            }
             let block: [i16; 64] = std::array::from_fn(|i| ((i * 47) % 511) as i16 - 255);
             group.bench_function("add_4x4", |b| {
                 let block = black_box(block.first_chunk().expect("64 values"));

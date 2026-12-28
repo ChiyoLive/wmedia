@@ -326,6 +326,7 @@ Kernels in the first release:
 - [Pixel conversion](crates/wmedia_dsp/README.md#cpu-pixel-conversion) for `wmedia_scale`. UV layout, color transforms and filtering use a common `fearless_simd` base.
 - [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations) shared by AAC and Vorbis. The rotations, FFT and eight-lane plan use `fearless_simd`. On x86-64, the AVX2 override rotates eight complex samples at a time.
 - [Audio operations](crates/wmedia_dsp/README.md#audio-kernels) for mixing, windows, gain and ordered products. The `audio` feature alone enables no codec. AAC-LC uses `aac` for folding, overlap-add and spectral processing. SILK and CELT use `opus` for prediction, band operations and the CELT transform. Codec crates own the bitstream, tables, history and decisions.
+- [HE-AAC](crates/wmedia_dsp/src/he_aac/mod.rs) requires both `aac_dec` and `he_aac_dec` in the decoder and the DSP crate. QMF, spectral band replication and parametric stereo kernels stay out of AAC-LC builds. The extension feature alone selects no decoder.
 - [Opus pitch correlation](crates/wmedia_dsp/README.md#opus-pitch-correlation) for SILK and CELT. The optional `opus` feature uses `fearless_simd` for dispatch and vector operations across lags. Each lag preserves sample order and separate multiplication and addition. The final one to three lags use local scalar arithmetic.
 
 #### DSP policy for every package
@@ -352,7 +353,7 @@ Group kernels in `wmedia_dsp` by codec or shared operation, then by backend, the
 
 Select capabilities once per session or plan where possible. For large sets, start with the portable function table and override individual entries. Optional batch accelerators can remain absent if the caller has an equivalent path. Keep dispatch outside the inner loop. A single portable kernel can use a direct call and a small module can omit unused layers. Backends do not call one another. Shared interfaces, dispatch and portable arithmetic use safe Rust.
 
-Separate structural moves from algorithm changes. Compare outputs and timings with the preceding revision before replacing a base or retiring a specialization. The first examples are [Opus correlation](crates/wmedia_dsp/src/opus/mod.rs) and [Scale's pixel kernels](crates/wmedia_dsp/src/pixel/mod.rs). The [H.264 tables](crates/wmedia_dsp/src/h264/dispatch.rs) share base kernels between the encoder and decoder. Remaining standalone scalar kernels must follow. No legacy package is exempt.
+Separate structural moves from algorithm changes. Compare outputs and timings with the preceding revision before replacing a base or retiring a specialization. The first examples are [Opus correlation](crates/wmedia_dsp/src/opus/mod.rs) and [Scale's pixel kernels](crates/wmedia_dsp/src/pixel/mod.rs). The [H.264 tables](crates/wmedia_dsp/src/h264/dispatch.rs) share base kernels between the encoder and decoder. The rule also covers [VP8](crates/wmedia_dsp/src/vp8/mod.rs), [VP9](crates/wmedia_dsp/src/vp9/mod.rs) and [file audio](crates/wmedia_dsp/README.md#file-audio-kernels). No legacy package is exempt.
 
 ### 5.2 Memory layout
 

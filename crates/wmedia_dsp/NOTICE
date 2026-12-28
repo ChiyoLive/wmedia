@@ -16,3 +16,17 @@ Layer III attribution
 The kernels under src/mp3/portable are adapted from mp3dec 0.1.0,
 src/lib.rs (cdaaedc5ddff3304b340ef2f16914cc948f32edd), derived in turn
 from minimp3 (CC0). Copyright (c) 2025 Raph Levien. See LICENSE-mp3dec.
+
+AAC attribution
+
+The pre-echo limiter in src/aac/portable/mod.rs follows the encoder's
+adaptation of encoder/ixheaace_psy_utils.c from libxaac.
+The SBR prediction and envelope adjustment in src/he_aac/portable/sbr.rs
+and the parametric stereo processing in src/he_aac/portable/ps.rs adapt
+parts of libxaac, revision 2fbadd57bca46693b7a077bcf1513131106d960c.
+The source files are decoder/ixheaacd_sbrdec_lpfuncs.c,
+decoder/ixheaacd_esbr_envcal.c and decoder/ixheaacd_ps_dec_flt.c.
+Copyright (C) 2018, 2023, 2024 The Android Open Source Project.
+Originally developed and contributed by Ittiam Systems Pvt. Ltd, Bangalore.
+Rewritten for wmedia with vector operations across bands.
+See LICENSE-libxaac for the Apache-2.0 terms.

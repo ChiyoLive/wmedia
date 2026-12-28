@@ -192,3 +192,23 @@ The initial MP3 layout doubled the EPYC processing time. A four-band transpose a
 For FLAC, the nearest two taps update the next two predictions while vector lanes apply the remaining taps to later samples. On each host this lowered the geometric mean of time ratios compared with keeping only the first tap on the dependency chain. The 32-bit path uses an absolute bound on every partial sum. Wider input, including 33-bit side signals, retains a 64-bit path. The [ramp test](../../src/flac/tests.rs) checks all 32 orders at three depths.
 
 We tried runtime selection of the vector level for prediction. On EPYC this cost 139.77% more than the original decoder on `hires-flac`. Restricting detection to 32-bit accumulators removed that loss but increased `cover-flac` time by 13.91%. The retained implementation uses the guaranteed vector level throughout.
+
+## HE-AAC decoder
+
+Only a build with both `aac_dec` and `he_aac_dec` contains the new kernels. The [feature tests](../../../wmedia/tests/features.rs) check the decoder, the encoder, file playback and the extension by itself. AAC-LC still works without the extension.
+
+On each host the four selected development tracks matched the prior decoder's 19,255,048 PCM bytes and passed 24 seeks. The table gives changes in median time per pass in twelve alternating, load-checked rounds of `file_audio`. Both binaries have HE-AAC enabled. The last two columns use AAC-LC files to check the effect on the core decoder.
+
+| Host | `iso-sbr` | `iso-ps` | `iso-al00-48` | `iso-al05-48` |
+|---|---:|---:|---:|---:|
+| Linux EPYC 7B13 | −5.62% | −11.98% | −0.01% | +0.53% |
+| Linux Axion | −4.89% | −10.73% | −0.06% | +0.37% |
+| macOS Apple M1 | −5.64% | −4.62% | +0.66% | +1.21% |
+
+The first version gathered filter weights for every slot. It cost 1.22% on M1 for parametric stereo and 1.84% on repeat. Storing all eight real and imaginary weights together for each tap at initialization and inlining rotation, feedback and mixing removed the regression. The complex impulse test exercises every filter and tap. The [H.264 measurements](../h264/README.md#replacing-the-scalar-base) and the comparison here measure changes within wmedia. They leave the external acceptance criteria in place.
+
+## Integrated checks
+
+The locked `av.file` development split has 23 files, including a WebM without audio. On each host the 22 audio tracks passed sequential playback, rewind and 132 seeks. Full output matched 55,438,616 bytes of PCM from the control before the file kernels changed. The file interoperability suite also exercises malformed inputs, with and without the HE-AAC extension.
+
+For WebAssembly, we ran the DSP unit tests in Node with SIMD128 disabled and enabled. A separate comparison with the prior implementations checked 4,469,632 bytes of VP8 and VP9 results, 8,192 bytes of H.264 blocks and 1,142,784 bytes of DCT-IV output in each build. The VP8 checks use the same five shapes as the native property tests. A probe with arbitrary widths also established that the old and new detected tables both require widths divisible by four. Test partial groups through the portable table. These checks measure correctness only.

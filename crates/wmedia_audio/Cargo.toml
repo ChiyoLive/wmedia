@@ -15,9 +15,9 @@ all-features = true
 
 [features]
 aac_enc = ["wmedia_dsp/aac", "dep:wmedia_aac"]
-aac_dec = ["wmedia_dsp/aac", "dep:wmedia_aac"]
+aac_dec = ["wmedia_dsp/aac_dec", "dep:wmedia_aac"]
 # HE-AAC v1 and v2. Only has an effect together with aac_dec.
-he_aac_dec = []
+he_aac_dec = ["wmedia_dsp/he_aac_dec"]
 
 [[test]]
 name = "aac"

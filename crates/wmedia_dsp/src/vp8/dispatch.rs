@@ -50,7 +50,8 @@ impl Vp8Fns {
     }
 
     /// Predict a block up to 16×16 with the six-tap filter, or copy it. The
-    /// phase is in eighths. The source is larger than the block by [crate::vp8::AROUND]
+    /// phase is in eighths. Use widths divisible by four with [Self::detect].
+    /// The source is larger than the block by [crate::vp8::AROUND]
     /// and begins [crate::vp8::BEFORE] rows above it and columns to the left.
     #[inline]
     pub fn six_tap(

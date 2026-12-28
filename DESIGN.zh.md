@@ -326,6 +326,7 @@ kernel 清单（第一版）：
 - 供 `wmedia_scale` 使用的[像素转换](crates/wmedia_dsp/README.md#cpu-pixel-conversion)。UV 布局、转色和滤波以 `fearless_simd` 为基础。
 - AAC 与 Vorbis 共用 [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations)。旋转、FFT 与八路并行变换使用 `fearless_simd`。x86-64 保留 AVX2 特化，每次旋转八个复数采样。
 - [音频运算](crates/wmedia_dsp/README.md#audio-kernels)提供混音、加窗、增益与按原顺序累加的乘积。单独启用 `audio` 不会引入编解码器。AAC-LC 通过 `aac` 使用折叠、重叠相加和频谱处理。SILK 和 CELT 通过 `opus` 使用预测、频带处理和 CELT 变换。码流、表格、历史状态与决策由编解码器维护。
+- [HE-AAC](crates/wmedia_dsp/src/he_aac/mod.rs) 在解码器和 DSP 包中都需要同时启用 `aac_dec` 与 `he_aac_dec`。仅构建 AAC-LC 时不编译 QMF、频谱带复制和参数立体声内核。单独启用扩展也不会引入解码器。
 - SILK 和 CELT 共用的 [Opus 音高互相关](crates/wmedia_dsp/README.md#opus-pitch-correlation)。可选的 `opus` 特性通过 `fearless_simd` 选择指令集，并行计算多个延迟值。每个延迟值均按采样顺序分别乘、加，剩余一至三个延迟值用局部标量运算处理。
 
 #### 所有包统一使用的 DSP 规则
@@ -352,7 +353,7 @@ kernel 清单（第一版）：
 
 尽量在创建会话或计划时选择一次后端。大型内核集合从可移植函数表出发，逐项覆盖。若调用方有等价路径，可选批量加速入口可以缺省。分发放在内层循环之外。单一基础内核可以直接调用，小模块可以省略不需要的层次。各后端不相互调用。公共接口、分发和可移植计算使用安全 Rust。
 
-结构调整与算法改动分开进行。替换基础实现或移除特化前，先与上一版对照输出和耗时。首批示例为 [Opus 互相关](crates/wmedia_dsp/src/opus/mod.rs) 和 [Scale 的像素内核](crates/wmedia_dsp/src/pixel/mod.rs)。[H.264 函数表](crates/wmedia_dsp/src/h264/dispatch.rs)在编解码两端共享基础内核。其他包尚存的独立标量内核也要迁移。历史实现没有永久例外。
+结构调整与算法改动分开进行。替换基础实现或移除特化前，先与上一版对照输出和耗时。首批示例为 [Opus 互相关](crates/wmedia_dsp/src/opus/mod.rs) 和 [Scale 的像素内核](crates/wmedia_dsp/src/pixel/mod.rs)。[H.264 函数表](crates/wmedia_dsp/src/h264/dispatch.rs)在编解码两端共享基础内核。[VP8](crates/wmedia_dsp/src/vp8/mod.rs)、[VP9](crates/wmedia_dsp/src/vp9/mod.rs) 和[文件音频](crates/wmedia_dsp/README.md#file-audio-kernels)也遵循此规则。历史实现没有永久例外。
 
 ### 5.2 内存布局
 

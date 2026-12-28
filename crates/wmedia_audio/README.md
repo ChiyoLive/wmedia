@@ -47,7 +47,7 @@ The encoder uses block switching, temporal noise shaping, mid/side stereo and a 
 
 See the [benchmark](../wmedia_bench/README.md#follow-the-aac-encoder) for speed and measured noise against other encoders.
 
-The AAC filter banks share the reusable [DCT-IV plan](../wmedia_dsp/README.md#dct-iv-rotations) with other audio transforms. SBR and PS remain behind `he_aac_dec`.
+The AAC filter banks share the reusable [DCT-IV plan](../wmedia_dsp/README.md#dct-iv-rotations) with other audio transforms. SBR and PS remain behind `he_aac_dec`. The decoder manages filter memory, windows, envelopes and delay. [HE-AAC kernels](../wmedia_dsp/src/he_aac/mod.rs) process QMF slots and independent frequency bands only when both decoder features are active.
 
 ## Decode AAC
 

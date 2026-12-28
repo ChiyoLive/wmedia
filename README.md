@@ -117,7 +117,7 @@ Writing down what we will not do matters as much as writing down what we will:
 - **sans-IO**: muxers and demuxers deal only in bytes and never touch files or sockets, so the same code works for files, network streams and the browser.
 - **Runtime-agnostic**: the core API is a synchronous send / receive model with no dependency on tokio or any async runtime, yet it fits easily into async code.
 - **Injectable thread pools**: codecs never create global threads of their own; several encoders can share one thread pool.
-- **Verifiable performance**: all packages are moving to a common `fearless_simd` base. Independent suites check correctness. Specializations must match the base bit for bit. Benchmarks track speed and quality.
+- **Verifiable performance**: vectorizable DSP kernels use a common `fearless_simd` base across packages. Independent suites check correctness. Specializations must match the base bit for bit. Benchmarks track speed and quality.
 
 See the [design document](DESIGN.md) for the architecture and trade-offs in detail.
 
